@@ -77,11 +77,15 @@
 - `requestId` 是**客户端生成、持久化到被接受的 user message** 的身份（`user-rpc` source 的 `rpcId`，`types.d.ts:386–401`）。
 - 实现 `prompt()` 先 `resolveAgent(request.sessionId)`（会 resume/激活），再用 `hasPromptRequest(agent, requestId)`
   查重；命中即直接返回 `{accepted:true}`（`lib/index.js:925–927、1128–1137`）。
-  ⇒ **响应丢失后可用同一 `requestId` 重试，不会产生重复消息。**
+- **查重与真正入队之间是异步的**：查重后还要做模型能力检查、附件/内容准入（`admitPromptContent`）等异步工作，
+  最后才 `agent.steer/followup`（`lib/index.js:927–951`；`lib/types/commands.js:302–329`）。
+  因此：**已入队/已持久化的消息**能按 `requestId` 查重；但两个重叠调用可能都先通过查重、随后各自入队，
+  不能仅靠 DSH 保证「同一 requestId 只入队一次」。bridge 必须在自身按 `(sessionId, requestId)` 合并在途调用
+  （并校验内容一致），重启后的保证范围见 protocol.md §4.4。
 - `mode === 'steer'` → `agent.steer(message)`；否则 `agent.followup(message)`（队列）（`lib/index.js:949–950`）。
 - 忙态/附件失败映射到 `session/agent-busy` / `session/attachment-invalid`（`lib/index.js:958–963`）。
 - 结论：`mobile/v1` 的 `send` 应映射为 `sessionController.prompt`，`mode` 由客户端选择（默认 queue；
-  「打断并引导」= steer），**不要**再实现一套发送/排队逻辑。
+  「打断并引导」= steer），**发送/排队逻辑**复用官方，但 **bridge 必须补在途幂等**。
 
 ### A5. `session/cancel`、`session/page`、`session/follow`、`session/control`、`session/projections`（✅源码确认）
 
@@ -164,6 +168,11 @@ bridge 新增能力，不能写成官方透传。**
 - `pendingRemoteEvents` 是 Gateway 进程内 Map（gateway `lib/index.js:758`）。
 - 新 owner `$events` 连接建立时，会收到**当前仍未结算的 live pending** 的瀑布帧重投
   （`lib/index.js:1014`）。普通 emit 通知不重放。
+- **重投时 `eventId` 不变，`clientId` 会变**：`pending.id` 是 Gateway 为 pending 分配并保存在 Map 里的
+  身份（`startRemoteEvent` 1067–1102），新 client 只是新的投递对象（`deliverRemoteEvent` 1110–1113），
+  frame 里的 `eventId` 仍是同一个 `pending.id`；`clientId` 属于当前 `$events` 连接代（`openRemoteEvents`
+  1002–1013）。所以 bridge 在同一个桥进程生命周期内可以按 `eventId` 复用 pending 映射，但不能假设
+  `clientId` 稳定。
 - 多 client 时：
   - 任一 client 返回 `{kind:'result'}` → `settleRemoteEvent` → 所有其他 client 收到 `cancel` 帧
     （1115–1154）。
@@ -172,13 +181,22 @@ bridge 新增能力，不能写成官方透传。**
   - client 返回 `{kind:'rejected'}` → `cancelRemoteEvent`，listener 被 reject（1123）；
     对 approval 来说最终表现为 `unavailable`（`ApprovalService.decide` 对 rejected promise 归一为
     `unavailable`，`dsh-user-approval/lib/index.js:172–189`）。
+- **`cancel` 帧不带原因/结果**：`finishRemoteEvent` 对「正常结算 / `next` 结算 / 异常取消 / signal abort /
+  Agent Context 释放 / Gateway 关闭」都只发 `{type:'cancel', eventId}`（1144–1159）。bridge 不能凭
+  `cancel` 判断「桌面已答」「用户已拒绝」或最终 outcome；必须另找 durable 证据（如
+  `approval/asked`+`approval/decided`、`userQuestions` 投影、会话事件），否则只能报「已关闭、原因未知」。
+- **迟到的 `$events/result` 可能被静默忽略，但 RPC 仍返回成功**：`receiveRemoteEventResult` 在
+  pending 不存在或该 client 没有 delivery 时直接 return（1115–1117）；`dispatchRpc` 对
+  `$events/result` 无条件返回 `{ok:true}`（961–975）。所以 HTTP 成功 ≠ 已结算。
 - client 断开：只移除 delivery，pending 保留在 Map 中（`removeRemoteEventClient`，1130–1134），
   新 client 可重投；直到 request signal abort、Agent Context 释放（1071–1084）或 Gateway 关闭/进程退出
-  （`closeRemoteEvents`，1156–1159）才 cancel。
+  （`closeRemoteEvents`，1156–1159）才 cancel。**DSH 进程重启 = pending 全部丢失**。
 - **审批审计 ID（`ApprovalRequestId`，在 `approval/asked`）与 Gateway 的 `eventId` 是两套随机身份，
-  没有映射**；日志里的审计 ID 不能拿来恢复 `$events/result` 的答复句柄。bridge 必须自己维护
-  「手机 pendingId ↔ 当前 gateway eventId/clientId」映射，并在重连/重投时按**持久身份**
-  （sessionId + agentId + 工具调用 callId/请求指纹）重新绑定，而不是依赖旧 eventId。
+  没有映射**；日志里的审计 ID 不能拿来恢复 `$events/result` 的答复句柄。
+- bridge 应把「一次 pending 发生」作为身份：`mobile pendingId` 由 bridge 分配并映射到
+  `eventId`（桥存活期间稳定；重投复用）；`clientId` 只用于当前投递。**不要用
+  `sessionId+agentId+callId` 推导 pending 身份**：`callId` 标识工具调用，不保证一次工具调用只产生一次
+  审批请求，内容相同也不代表同一次审批（源码没有「一 callId 一审批」约束）。
 
 ### B5. 提问的 open / continued 两条回答路径（✅源码确认）
 
@@ -221,18 +239,33 @@ bridge 新增能力，不能写成官方透传。**
   （`types.d.ts:487–503`）。
 - 帧：`start {attemptId, revision, startedAfterSeq, turn, step}` /
   `chunk {attemptId, revision, index, time, chunk}` / `end {attemptId, revision, index, outcome}`
-  （`types.d.ts:504–532`）；`revision` 在同一个 attached Agent lifecycle 内单调递增，替换后从 1 重新开始
-  （`@deepseek-ai/dsh-agent/lib/types/runtime-types.d.ts:106–137`）；`index` 是 attempt 内 **dense 0-based**。
+  （`types.d.ts:504–532`）。
+- **`revision` 是按帧递增的流序号，不是「流代次」**：
+  - 打开快照给出 baseline `revision=R`；之后**每个** assistant 帧（start/chunk/end）的 `revision`
+    都必须是上一帧 `+1`（R+1、R+2…）。官方客户端 transport 在 `revision !== expected` 时直接抛
+    `session assistant stream skipped revision`（`dsh-api-session-controller/lib/types/client/transport.js:75–107`）。
+  - 服务端累加器同样要求 `frame.revision === revision+1`；`start.revision === 1` 且此前 revision 非 0
+    表示新的 attached Agent lifecycle，重置为 1（`lib/types/assistant-stream.js:18–30`）。
+  - ⇒ **revision 正常递增不是 rebaseline 条件**；revision 跳号/回退才意味着流不一致，需要重新订阅。
+- `index`：chunk 是 attempt 内 **dense 0-based**（0,1,2…）；**`end.index` 是「已发出的 chunk 总数」**
+  （即下一个期望 index），不是最后一个 chunk 的 index（`@deepseek-ai/dsh-agent/lib/types/runtime-types.d.ts:106–137`；
+  官方折叠要求 `end.index === nextIndex`，`client/sessions/assistant-stream.js:127–134`）。
 - `end.outcome`：
   - `{kind:'committed', eventType:'assistant/message'|'assistant/attempt', seq}`：先提交了持久事件，再发 end；
   - `{kind:'abandoned'}`：失败/中断/无持久结算，直接丢弃临时行。
-- Web 客户端折叠规则（`dsh-api-session-controller/lib/types/client/sessions/assistant-stream.js`）：
-  - 打开时用 snapshot 的 `assistantStream` baseline 重建临时块（`replace`）；
-  - chunk 的 `index` 必须等于 `nextIndex`，否则 **rebaseline**（重新 follow 拿快照）；
-  - revision 变化、start 时残留在途 settlement、end 找不到对应已提交事件 → rebaseline；
-  - committed 的持久事件（`assistant/message`/`assistant/attempt`）到达时替换临时行（按 attemptId）；
-    successful 的临时行保留到 Step 结束，interrupted/failed/abandoned 立即退休。
-  ⇒ 手机端必须自己实现同样状态机；**不能用「按 seq 幂等合并」一句话覆盖 token 流**。
+- **持久 settlement 事件不带 `attemptId`**，官方折叠按以下条件关联（`client/sessions/assistant-stream.js:157–166`）：
+  - `event.type` 是 `assistant/message` 或 `assistant/attempt`；
+  - `assistant/message` 必须 `surfaceOp === 'append'`；
+  - `event.seq > attempt.startedAfterSeq`；
+  - `event.data.turn === attempt.turn` 且 `event.data.step === attempt.step`。
+  客户端按 `end.outcome.seq` + `eventType` 在已暂存的 settlement 中查找（`127–153`）。
+- **退休时机**（`client/sessions/assistant-stream.js:83–176`）：
+  - `assistant/message` 且非 `interrupted`：成功行**保留到 owning Step 的 `step/end` 事件**，届时才 retire；
+  - interrupted/failed 的 `assistant/message`、或 `assistant/attempt` 结算：立即退休；
+  - `abandoned`：立即丢弃；
+  - start 时已有 active/retained attempt 或 pending settlement、chunk/end 的 index 不符、找不到匹配
+    settlement → rebaseline（重新订阅拿快照），而不是继续拼接。
+- ⇒ 手机端必须实现同等的「持久事件 + 临时代谢 + 快照基线」状态机；**不能用「按 seq 幂等合并」一句话覆盖**。
 
 ### C3. 官方 has no lastSeq（✅源码确认）
 
@@ -360,19 +393,51 @@ bridge 新增能力，不能写成官方透传。**
 
 1. **会话适配**：`mobile/v1` 全部落到 `ctx.sessionController`；`send`=`prompt(mode)`，`stop`=`cancel`，
    `history`=`page`，`follow`=`follow`；列表用 `list`（含冷会话）。
-2. **事件模型**：持久事件（seq）+ 临时 assistant 流（attemptId/revision/index）+ 快照 baseline 三者分开；
+2. **事件模型**：持久事件（seq）+ 临时 assistant 流 + 快照 baseline 三者分开；assistant `revision` 是
+   **按帧 +1 的序号**（跳号才是错误），`end.index` 是 chunk 总数，`frame.type` 是官方字段名；持久 settlement
+   不带 `attemptId`，用 `surfaceOp/startedAfterSeq/turn/step` 关联，成功行保留到 `step/end`。
    首版恢复用 snapshot-first + page + assistant baseline，不承诺 lastSeq 增量。
 3. **审批/提问接入**：bridge 不注册第二套 answerer；在插件内起 **loopback 官方 owner 事件客户端**
    （`/connect` v2 + `$events` + `$events/result`），复用 DSH Gateway 的 first-result-wins/cancel 仲裁；
    提问的 `continued` 状态走 `ctx.userQuestions.answer`（bridge 直接调用 Host 服务），`open` 状态走 waterfall。
-   该方案标记为「待 P1 原型验证」。
+   pending 按「每次发生」分配 ID；`cancel` 无原因，`$events/result` ok ≠ settled，`answer()` true = 入队；
+   必须有 durable 证据才报 `settled`，否则 `closed-unconfirmed`。该方案标记为「待 P1 原型验证」。
 4. **LAN 接入（P1）**：bridge 自己监听 LAN 接口（TLS，自签证书 + QR 指纹固定），设备用配对换来的
    设备凭据（配对码一次性、可吊销），不把官方 owner cookie 给手机；官方接口只在进程内 loopback 使用。
-5. **Gateway 状态权威（P3）**：D1 = 持久事实（device/worker/binding/push/audit）；DO = 权威安全状态
-   （配对码核销、一次性 WS 票据、鉴权版本、限流计数、socket 路由）；KV 只允许缓存允许短暂旧值的数据。
+5. **Gateway 状态权威（P3）**：安全事实在**所属 DO 的存储事务内单点提交**（授权版本 + 吊销 + 传播 outbox）；
+   D1 是单调幂等投影（管理/审计/恢复），旧镜像不得回退版本；KV 只允许缓存允许短暂旧值的数据。
+   被 Gateway 管理的 binding 的 LAN 连接使用**授权租约**（到期关闭），不承诺离线 LAN 无限期可用。
 6. **吊销闭环**：授权版本（binding auth_epoch + device auth_epoch）为权威；吊销 = 提交版本 + 关闭存量 WS +
-   拒新连接 + 通知 bridge；bridge uplink 重连先同步授权再接受操作；单 binding 与整机吊销分开。
+   拒新连接 + 通知 bridge；bridge uplink 重连先同步授权再接受操作；单 binding 与整机吊销分开；
+   分区时 LAN 受租约约束（或 `offline-lan` 显式降级、不承诺时限）。
 7. **E2EE**：v1 不声称 E2EE；Gateway 是可信中继、可读内容；P4 才做 Worker 身份固定 + 认证握手 + 密钥确认。
 8. **阶段重排**：P0 收窄为协议事实验证；P1 = Host 适配原型（含断线恢复、审批/提问竞争、设备鉴权），
    先在 Node 测试客户端上闭环；P2 = Android App LAN MVP；P3 = Cloudflare Gateway + 多电脑 + 小米推送；
    P4 = 增强/E2EE/托盘/上架。
+9. **assistant 帧规则（第二轮修正）**：`frame.type`（start/chunk/end）；`revision` 每帧 +1（正常递增不是
+   rebaseline 条件）；`end.index` = chunk 总数；settlement 关联与退休规则见 C2。
+10. **prompt 在途幂等**：DSH 查重与异步入队之间有窗口；bridge 必须按 `(sessionId,requestId)` 合并在途调用并
+    校验内容一致；跨 bridge 崩溃不承诺严格 exactly-once。
+11. **配对状态机**：`available → claiming(claimId,devicePubKey) → claimed(certificate)`；核销与发证不能拆成
+    无中间态的两步；同设备重试接续原 claim。
+12. **展示契约**：v1 传原始 durable 事件（结构字段不裁剪，仅长叶子截断），手机 reducer 负责消息 DTO；
+    P2 前必须用 compaction/replace/工具结果/超长内容用例对拍。
+13. **Cloudflare 单点提交**：DO 事务是安全事实唯一提交点；D1 异步单调投影；LAN 授权租约用于限制分区窗口。
+14. **TLS 分支**：LAN 固定主机 SPKI；relay 校 Gateway 的 CA/主机名 + 主机 `hostPubKey` proof，不拿主机
+    LAN 证书 `tlsFp` 去校 Gateway。
+
+---
+
+## I. 第二轮复核结论核实（2026-10-18）
+
+> 复核对象：对 `protocol.md`（第一版）的六类问题。结论：**全部属实**；其中第 1、2 类是本机源码可直接
+> 证伪的静态规则错误，第 3、4 类是实现契约缺口，第 5、6 类是 P3 设计矛盾/边界错误。
+
+| # | 复核点 | 是否属实 | 源码/事实依据与修正 |
+|---|---|---|---|
+| 1 | assistant `revision` 规则写反；`end.index`/`frame.type`/settlement 关联错误 | **属实** | 官方客户端 transport 要求每帧 `revision = 上一帧 + 1`，跳号抛 `skipped revision`（`dsh-api-session-controller/lib/types/client/transport.js:75–107`）；服务端累加器同样检查（`lib/types/assistant-stream.js:18–30`）。`end.index` 是 chunk 总数（`@deepseek-ai/dsh-agent/lib/types/runtime-types.d.ts:106–137`；折叠 `client/sessions/assistant-stream.js:127–134`）。持久 settlement 不带 attemptId，用 `surfaceOp/startedAfterSeq/turn/step` 关联（157–166）；成功行保留到 `step/end`（`publish` 167–176）。已修正 protocol §6.3/§6.4、facts §C2、design §4.2/§4.9。 |
+| 2 | pending 身份/结算：callId 不唯一、eventId 稳定而 clientId 变、`cancel` 无原因、迟到 result 仍回 ok、continued 只入队 | **属实** | pending Map 的身份是 `pending.id`，重投 frame 的 `eventId` 不变、`clientId` 随新 `$events` 连接代变化（gateway `lib/index.js:1002–1013、1067–1113`）；`finishRemoteEvent` 对所有结算/取消都只发 `{type:'cancel', eventId}`（1144–1159）；`receiveRemoteEventResult` 对不存在/无 delivery 的迟到结果直接 return，`dispatchRpc` 仍回 ok（1115–1124、961–975）；`userQuestions.answer()` 只入队（`dsh-user-questions/lib/index.js:539–588`）。已修正 protocol §7.1/§7.3/§7.4/§7.5、design §4.3.2/§4.9。 |
+| 3 | prompt 幂等过强；配对缺少 claiming 中间态 | **属实（设计缺口）** | prompt 先查重、再做异步内容准入、最后入队（`dsh-api-session-controller/lib/index.js:925–951`），两个重叠调用可能都通过查重；需 bridge 在途合并。配对状态机为设计补充（不涉及 DSH 源码）。已修正 protocol §4.4/§3.2.3、security §5.3。 |
+| 4 | 原始事件裁剪与展示契约缺失 | **属实（设计缺口）** | snapshot/history 返回原始 `SessionPage.records`（`types.d.ts:533–537`），官方 surface 事件依赖 `surfaceOp/sourceEventSeqs` 做 append/replace；直接裁剪会破坏还原。已明确 v1 = 原始事件 + 手机 reducer（protocol §6.2.1、design §4.3.1）。 |
+| 5 | Cloudflare「D1+DO 原子更新」自相矛盾；分区时 LAN 不受吊销影响 | **属实（设计矛盾）** | 旧设计同时写「D1+DO 原子」与「DO 提交、D1 异步镜像」，二者不能同时成立；LAN 与 Gateway 分区时本地无新吊销版本。已改为 DO 单事务唯一提交点 + D1 单调幂等投影 + LAN 授权租约/`offline-lan` 显式降级（design §4.7/§4.8、security §6–§7、protocol §8.4/§8.5）。 |
+| 6 | P3 relay TLS 指纹校验会误拒 | **属实** | 旧 protocol §3.3.1 无条件要求 TLS SPKI == 主机绑定 `tlsFp`，但 relay 的手机 TLS 对端是 Gateway。已改为按 transport 分支：LAN 校主机 SPKI；relay 校 Gateway CA/主机名 + 主机 `hostPubKey` proof（protocol §3.3.1、security §4.2）。 |

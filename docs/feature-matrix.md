@@ -37,7 +37,7 @@
 |---|---|---|
 | **P0 协议事实验证** | V1–V3（仅验证） | 固定协议事实：官方 HTTP/WS 的一小片行为可被 Node 客户端消费；**不证明手机端/桥接可行** |
 | **P1 Host 适配原型** | C1、C2、E1、E2、E4a、E5、E6（LAN）、E7（LAN）、E9（LAN）、N3、A6 + 验收 R1–R5 与 R6（LAN 部分） | bridge 窄协议 + 局域网 TLS + 设备证书；`bridge-probe` 跑通发消息/流式/断线恢复/审批提问竞争/吊销 |
-| **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、A1、A5、G4 | 真机完成：扫码配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串 |
+| **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、S29、A1、A5、G4 | 真机完成：扫码配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串 |
 | **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、G1 + 验收 R6（Gateway）、R7（Gateway）、R8 | 4G 可用、多台电脑切换、**小米推送**审批、丢手机可吊销、DO 休眠唤醒恢复 |
 | **P4 增强** | C9–C12、C14、C15、S9/S10/S13–S28、A3、A7、A9、N1、N5、N6、E10、E11、G2、G3、G5–G8 | 附件/搜索/fork、通知动作、离线缓存、E2EE、电脑托盘、上架 |
 
@@ -84,23 +84,24 @@
 ## 4. 会话与对话（App 核心）
 
 > P1 用 `tools/bridge-probe`（假手机 Node 客户端）验证会话/事件语义；下表 App 交互条目在 P2 落地。
-> 映射关系见设计 §4.2（`sessions.list`/`session.follow`/`session.send`… → `ctx.sessionController`）。
+> 映射关系见设计 §4.2（`session/list`/`session/subscribe`/`session/send`… → `ctx.sessionController`）。
 
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
 | S1 | 会话列表（未读、最近活跃、搜索入口） | 每天第一眼 | M | `sessionController.list`、事件增量 | 列表水位/重连对齐；不用缓存做权限判断 | P2 |
-| S2 | 打开会话 + 历史分页（上滑加载） | 基础 | M | `session.follow`、`session.history`（throughSeq/beforeSeq） | 超长会话内存/渲染 | P2 |
-| S3 | **实时流式输出**（assistant 文本/推理/工具调用增量） | 核心爽点 | L | `session/subscribe`（DSH `session/follow {assistantStream:true}`） | 持久 seq + assistant `attemptId/revision/index` + snapshot baseline 三态机；**不能"按 seq 幂等合并"概括 token 流**；缺号/换 revision 要 rebaseline；RN 高频渲染性能 | P2 |
-| S4 | 发消息（文本；queue / steer） | 核心 | S | `session.send` → `sessionController.prompt` | 请求带客户端生成的 `requestId`：响应丢失可同一 ID 重试、幂等返回 accepted、不产生两条用户消息；忙态/队列语义 | P2 |
-| S5 | 停止当前回合 | 核心 | S | `session.stop` → `sessionController.cancel` | 只取消当前回合，保留 pending inbox | P2 |
-| S6 | 新建会话（选 workspace/cwd/preset） | 手机上开新任务 | M | `sessions.create` | `create` 无幂等键，响应丢失**不自动重试**；目录选择 UI 可简化 | P2 |
+| S2 | 打开会话 + 历史分页（上滑加载） | 基础 | M | `session/subscribe`、`session/history`（throughSeq/beforeSeq） | 超长会话内存/渲染 | P2 |
+| S3 | **实时流式输出**（assistant 文本/推理/工具调用增量） | 核心爽点 | L | `session/subscribe`（DSH `session/follow {assistantStream:true}`） | 持久 seq + assistant `attemptId/revision/index` + snapshot baseline 三态机；**revision 每帧 +1（跳号才是错）、`end.index`=chunk 总数、`frame.type` 为官方字段**；settlement 用 `surfaceOp/startedAfterSeq/turn/step` 关联，成功行保留到 step/end；RN 高频渲染性能 | P2 |
+| S4 | 发消息（文本；queue / steer） | 核心 | S | `session/send` → `sessionController.prompt` | 客户端 `requestId` 幂等重试；**bridge 必须按 `(sessionId,requestId)` 合并在途调用并校验内容一致**（官方查重与异步入队之间有窗口）；忙态/队列语义 | P2 |
+| S5 | 停止当前回合 | 核心 | S | `session/stop` → `sessionController.cancel` | 只取消当前回合，保留 pending inbox | P2 |
+| S6 | 新建会话（默认 cwd；workspace 列表待核实） | 手机上开新任务 | M | `session/create` | `create` 无幂等键，响应丢失**不自动重试**；workspace 枚举 API 未在 0.2.1-rc.2 核实，目录选择 UI 可简化 | P2 |
 | S7 | 工具调用卡片（基础折叠） | 看懂 agent 在干什么 | M | 事件渲染 | 事件 `data` 是自由 JSON，需自建 schema/兜底 | P2 |
 | S8 | 工具卡片详情：命令全文/diff/结果 | 审批和排错需要 | M | S7、bridge 从 `tool/call` 参数补齐 | 官方审批帧只有 toolName/reason/displayReason，diff 是 bridge enrichment | P3 |
+| S29 | **聊天事件 reducer / 展示契约**（原始事件 → 消息 DTO，覆盖 compaction/replace、工具配对、未知类型、超长截断） | 决定聊天 UI 正确性；bridge 不做 DTO | L | 协议 §6.2.1；真实会话对拍 | 不能用「seq 去重」代替 surface 语义；P2 前必须定稿并过用例 | P2 |
 | S9 | 消息排队编辑 / steer（打断并引导） | 高级交互 | M | `session.queueUpdate`（P4）/ `prompt(mode:'steer')` | 交互复杂，容易做错；协议层 steer 在 P1 映射里已具备 | P4 |
 | S10 | 模型切换 | 不同任务不同模型 | S | `models.catalog`/`models.select` | 模型列表可能长（搜索/分组） | P4 |
 | S11 | todo/goal 进度展示 | 长任务可见性 | S | 事件/投影 | — | P3 |
-| S12 | 会话重命名/归档/fork | 管理多任务 | M | `sessions.rename/fork` | rename/fork 无幂等键，响应丢失不自动重试 | P3 |
-| S13 | 消息搜索 | 找回历史 | M | `sessions.search` | 服务端索引可用性 | P4 |
+| S12 | 会话重命名/归档/fork | 管理多任务 | M | `session/rename`、`session/fork` | rename/fork 无幂等键，响应丢失不自动重试 | P3 |
+| S13 | 消息搜索 | 找回历史 | M | `session/search` | 服务端索引可用性；非 P1 必需 | P4 |
 | S14 | 图片发送（拍照/相册） | 截图/参考图 | M | `prompt` image(base64) | 压缩/流量 | P4 |
 | S15 | 文件发送/附件（receipt/上传） | 传代码/文档 | L | 独立 HTTP 路由 + 附件 | 分片、断点、大文件；别塞 WS | P4 |
 | S16 | 图片/文件预览与下载 | 看 agent 产物 | M | `session.attachment`、`workspaceFiles` | — | P4 |
@@ -123,12 +124,12 @@
 
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
-| A1 | App 内审批卡片（同意/拒绝） | **核心卖点**：人不在电脑前也能放行 | M | bridge 内部 owner 客户端的 `$events` waterfall + `$events/result` | 必须活跃 WS；超时/取消语义；**多端 first-result-wins，其余收 cancel**；`kind:'rejected'` 是 listener 异常、不是用户拒批 | P2 |
+| A1 | App 内审批卡片（同意/拒绝） | **核心卖点**：人不在电脑前也能放行 | M | bridge 内部 owner 客户端的 `$events` waterfall + `$events/result` | 必须活跃 WS；`cancel` 帧无原因，不能判「桌面已答」；答复先 `submitted`，有 durable 证据才 `settled`，否则 `closed-unconfirmed`；`kind:'rejected'` 是 listener 异常、不是用户拒批 | P2 |
 | A2 | 审批推送（锁屏收到，**小米推送**） | 真正"随时批" | M | Gateway、N2（Mi Push） | 仅覆盖小米系设备；通知只提醒，点开进 App | P3 |
 | A3 | 通知动作「同意/拒绝」直接处理 | 少点两层 | M | A2、通知 action | **Mi Push 通知按钮支持有限 → 降级**；后台完成 RPC 不可靠，失败需 fail-closed | P4 |
 | A4 | 审批详情（命令全文/diff/风险说明） | 敢批的前提 | M | S8、bridge enrichment | 官方帧信息有限，需 bridge 补 | P3 |
-| A5 | 提问回答（选项 + 自定义） | agent 卡住时救场 | M | `userQuestions` 投影；区分 **open / continued** | `open` 走当前 waterfall；`continued` 只能 `userQuestions.answer`（steer 新消息）；重复回答有明确错误；重开后从投影恢复 pending | P2 |
-| A6 | **多端审批/提问仲裁（谁有资格答）** | 避免桌面+手机抢答 | M | E2（bridge 内部 owner 事件客户端） | 复用官方 `$events` first-result-wins/cancel，bridge 与桌面是同级 owner client（⏳P1 原型验证）；pending 用持久指纹重绑定，**不能依赖 gateway eventId/审计 ID** | P1 |
+| A5 | 提问回答（选项 + 自定义） | agent 卡住时救场 | M | `userQuestions` 投影；区分 **open / continued** | `open` 走当前 waterfall；`continued` 只能 `userQuestions.answer`（steer 新消息）；`answer()` 成功仅入队，需投影/`user-question-reply` 才确认；open→continued 是同一 pending 的阶段转换，不关闭重开；重开后从投影恢复 pending | P2 |
+| A6 | **多端审批/提问仲裁（谁有资格答）** | 避免桌面+手机抢答 | M | E2（bridge 内部 owner 事件客户端） | 复用官方 `$events` first-result-wins/cancel，bridge 与桌面是同级 owner client（⏳P1 原型验证）；**每次 pending 发生一个 ID，eventId 稳定、clientId 换代**；不用 callId 合并；取消只代表关闭，结果需 durable 证据 | P1 |
 | A7 | 桌面在线时静默（不推手机） | 少打扰 | S | 桌面侧 presence 上报 | **当前没有现成的桌面在线 API**：需桌面 UI 插件上报，bridge 只能看到自己的连接；后置 | P4 |
 | A8 | 通知去重/冷却/分类 | 不轰炸 | S | Gateway/DO | 同一 pending 只推一次；遵守 Mi Push 配额 | P3 |
 | A9 | 高风险审批要求生物识别 | 防误触/丢手机 | S | Android BiometricPrompt | 增加操作成本 | P4 |
@@ -141,7 +142,7 @@
 |---|---|---|---|---|---|---|
 | N1 | FCM 推送（非小米/海外设备，可选） | Android 通用推送 | M | Gateway、Google 服务 | 首版不做：国内无 GMS 收不到；留作后续扩展 | **P4** |
 | N2 | **小米推送 Mi Push（首版选定）** | 小米系设备锁屏提醒 | L | 小米开放平台 AppID/AppKey/AppSecret + App 原生模块 + Gateway push provider | 只覆盖小米/Redmi/POCO；Expo Go 不支持；有配额/频次限制 | **P3（已定）** |
-| N3 | 前台/后台自动重连 + 断线恢复（AppState/网络切换/在线恢复） | 打开就能用、不丢消息 | M | bridge 恢复语义（R1/R3） | follow **没有 lastSeq**：恢复 = 重开 follow 拿新 snapshot + history 补旧页 + assistant baseline；seq 跳号直接失败、需 rebaseline；后台/退出后 pending 以 bridge/投影为准 | P1（协议/模拟）/ P2（App） |
+| N3 | 前台/后台自动重连 + 断线恢复（AppState/网络切换/在线恢复） | 打开就能用、不丢消息 | M | bridge 恢复语义（R1/R3） | follow **没有 lastSeq**：恢复 = 重开 follow 拿新 snapshot + history 补旧页 + assistant baseline；seq 跳号需重同步；assistant revision 正常每帧 +1，跳号/回退才重订阅；后台/退出后 pending 以 bridge/投影为准 | P1（协议/模拟）/ P2（App） |
 | N4 | 通知设置（按类型开关/免打扰时段） | 控制打扰 | S | N2 | — | P3 |
 | N5 | Android 前台服务常驻连接（"实时模式"开关） | 非小米设备/无推送时的替代 | M | — | 常驻通知、耗电、被 ROM 杀；只建议作为可选模式 | P4 |
 | N6 | 静默推送唤醒 | 努力保持实时 | S | — | 不可靠，别依赖 | P4 |
@@ -159,7 +160,7 @@
 |---|---|---|---|---|---|---|
 | E1 | 协议包（TS 类型 / codec / 版本协商 / 错误码） | 三端唯一协议真相源 | M | — | 版本不兼容策略要早定 | P1 |
 | E2 | **Host 插件骨架**（`mobile/v1` 白名单 + `ctx.sessionController` 映射 + 事件适配 + 内部 loopback 官方 owner 客户端 + LAN TLS 监听/配对/设备库） | 方案 C 的核心 | L | `ctx.sessionController`、`$events`、`userQuestions`、`ctx.webServer` | DSH 内部 API 变化快；只依赖稳定缝；官方接口只在 loopback 使用；owner 客户端方案 ⏳待原型验证 | P1 |
-| E3 | **Gateway 核心**（Cloudflare Worker + Durable Objects + D1：worker enrollment、配对、presence、帧转发、推送路由；无账号） | 外网与多设备的地基 | L | — | **D1 = 持久事实；DO = 配对码/票据/鉴权版本/限流等强一致状态 + socket 路由（每 worker 连接 DO + Registry DO）；KV 仅缓存**；CF 配额/DO 计费；本地 `wrangler dev` 开发 | P3 |
+| E3 | **Gateway 核心**（Cloudflare Worker + Durable Objects + D1：worker enrollment、配对、presence、帧转发、推送路由；无账号） | 外网与多设备的地基 | L | — | **安全事实只在所属 DO 存储事务内单点提交（版本+吊销+outbox）；D1 单调幂等投影、不能回退版本；KV 仅缓存**；gateway-managed LAN 使用授权租约；CF 配额/DO 计费；本地 `wrangler dev` 开发 | P3 |
 | E4a | **LAN 设备凭据**（Ed25519 设备密钥 + 主机签名绑定证书；挑战-响应；authEpoch；可吊销） | P1 手机鉴权的底线 | M | E2、C1 | 不复用官方 owner cookie；私钥只存 Android Keystore；证书轮换需重新配对 | P1 |
 | E4b | **Gateway 设备凭据**（短期 JWT + refresh 轮换 + 吊销） | 外网长期登录 + 可踢人 | L | E3 | 官方无此能力，必须自建且真吊销（授权版本 + 关闭存量 WS + 重连先同步）；JWT 短不等于存量连接失效 | P3 |
 | E5 | 方法白名单/角色（operator 默认；插件侧强制） | 手机≠全权 owner | M | E2 | 本版本 DSH 只有 owner principal，bridge 必须自己拦 | P1 |
@@ -196,14 +197,14 @@
 
 | ID | 验收项（设计 §7.2 简述） | 阶段与简要通过标准 |
 |---|---|---|
-| R1 | **断网恢复** | P1：输出中断网再恢复，临时文本与最终消息不重复、不丢最终内容（snapshot-first + history + assistant baseline） |
-| R2 | **发送丢响应** | P1：发消息响应丢失后重试有明确请求身份（`requestId`）与去重规则，不产生两条用户消息 |
+| R1 | **断网恢复** | P1：输出中断网再恢复，临时文本与最终消息不重复、不丢最终内容（snapshot-first + history + assistant baseline；revision 每帧 +1、end.index 正确、settlement 关联正确） |
+| R2 | **发送丢响应** | P1：重试有 `requestId` 与去重规则；并发同 requestId 只入队一次（bridge 在途合并）；内容不一致被拒 |
 | R3 | **后台/进程退出** | P1（协议/模拟）：后台或进程退出后重开仍能处理**仍有效**的 pending，失效项能解释原因；P3（真机推送） |
-| R4 | **审批竞争** | P1：桌面先审批 → 手机旧卡及时失效；重复回答不二次执行；手机先答反向同理（first-result-wins/cancel） |
+| R4 | **审批竞争** | P1：桌面先答后手机卡及时失效；`cancel` 不判结果，有 durable 证据才 `settled`，否则 `closed-unconfirmed`；重复答复不二次执行 |
 | R5 | **DSH 重启** | P1：旧交互句柄正确失效，界面能解释状态（`host-restarted`），不出现假按钮 |
-| R6 | **吊销生效** | P1（LAN）：已连接手机被吊销后旧 WS/旧凭据不能继续操作；P3（Gateway）：单 binding 与整机吊销行为符合定义 |
+| R6 | **吊销生效** | P1（LAN）：已连接手机被吊销后旧 WS/旧凭据不能继续操作；P3（Gateway）：单 binding 与整机吊销行为符合定义；gateway-managed LAN 租约到期关闭（`offline-lan` 标待同步） |
 | R7 | **多电脑隔离** | P2（LAN 双电脑）/ P3（Gateway）：切换时凭据、缓存、流式状态、pending 不串 |
-| R8 | **Gateway DO 休眠/重连** | P3：DO 休眠唤醒、uplink 重连后身份与路由正确恢复；pending 重投/取消不丢 |
+| R8 | **Gateway DO 休眠/重连** | P3：DO 休眠唤醒、uplink 重连后身份与路由正确恢复；pending 重投/取消不丢；DO 单点提交/D1 单调投影、relay TLS 分支符合安全模型 |
 
 > 设计 §5.4 的 P2 门槛：P2 完成时至少 R1–R5、R7 在真机通过，R6 在 LAN 路径通过；
 > R7 依赖 App 双机场景，不在 P1 验收范围；R8 与 R6 的 Gateway 语义在 P3 验证。

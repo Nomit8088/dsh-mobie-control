@@ -29,6 +29,9 @@
    代价是没有公网可达（P3 才补）。
 6. **P3 的信任扩大**：Gateway（以及其上的 Cloudflare）能看到明文内容；被攻陷的 Gateway 可能读、可能改帧。
    v1 用「bridge 本地校验 + 审计 + 最小化 + 自托管」降低影响，但**不消除**内容机密性风险；E2EE 留 P4（§10）。
+7. **安全状态单点提交**：配对/票据/授权版本/吊销只在所属 DO 的存储事务内一次提交；D1 是单调幂等投影，
+   KV 不参与安全判定（§6.3）。**gateway-managed 的 LAN 连接使用授权租约**，断网分区时租约到期即关闭；
+   `offline-lan` 是显式降级、不承诺全局吊销时限（§7.4）。
 
 ---
 
@@ -138,6 +141,9 @@
 
 - 手机 ↔ Gateway：标准公网 CA 证书校验（Cloudflare 托管域名），WSS；不在 v1 固定 Gateway 证书
   （可作为 P3+ 加固 ⏳，但注意轮换运维成本）。
+- **TLS 固定按 transport 分支**：LAN 固定主机 SPKI（`fp`）；relay 的手机 TLS 对端是 Gateway，
+  只校验 Gateway 的 CA/主机名，**不得**拿主机 LAN 证书指纹（绑定 `tlsFp`）去比 Gateway 证书。
+  主机身份仍由 `hostPubKey` + `hostProof` + 绑定证书保证（`protocol.md` §3.3.1）。
 - Gateway ↔ bridge：bridge **主动出站** WSS（不需要公网 IP/端口映射），worker 凭据鉴权；TLS + 凭据双要素。
 - 手机↔bridge 的业务帧仍由 bridge 再做一次设备签名鉴权（`protocol.md` §2.7 第 5 步），Gateway 只是转发通道。
 - 降级防护：客户端只接受 `relay/hello_ok` 之后由 bridge 发起的标准握手；任何「跳过 bridge challenge」的路径拒绝。
@@ -174,12 +180,14 @@
 
 ### 5.3 配对码与配对流程的安全要求
 
-- 码熵：Crockford Base32 8 字符 = 40 bit；有效期 60s；一次性；原子核销（单进程内 check+delete 之间无 `await`）；
-  常量时间比较哈希；码**不落盘、不入日志、不进 URL**（QR 里只在本地展示）。
-- 限速：每来源 IP 每分钟 ≤ 5 次失败；每次配对码只允许 1 次成功 claim；失败统一返回
+- 码熵：Crockford Base32 8 字符 = 40 bit；有效期 60s；一次性；**显式状态机
+  `available → claiming(claimId,devicePubKey) → claimed(certificate)`**（`protocol.md` §3.2.3）：
+  核销与发证必须在同一原子提交里记录中间态，不能「先消费、后异步发证」而没有 claiming 记录。
+- 限速：每来源 IP 每分钟 ≤ 5 次失败；每次配对码只允许绑定一个 `devicePubKey`；失败统一返回
   `auth/pairing-code-invalid`（不区分错误/过期/已用，防枚举）。
-- **claim 幂等窗口**：成功核销后保留 `{codeHash, devicePubKey, certificate}` 120s；同码+同公钥重试返回同一证书；
-  不同公钥 ⇒ `auth/pairing-code-used`。窗口只用于「响应丢失重试」，不是可重复绑定窗口。
+- **claim 幂等窗口**：`claimed` 保留 `{codeHash, devicePubKey, certificate}` 120s；同码+同公钥重试返回同一证书；
+  不同公钥 ⇒ `auth/pairing-code-used`。核销后发证失败/响应丢失时，同设备重试**接续原 claim**，
+  不得只回「码已使用」。
 - `claimProof`：设备对 `DSHMOBILE-PAIR-CLAIM-V1\n{code}\n{hostId}\n{deviceId}` 签名，
   证明 claimant 持有私钥（降低码泄露后的抢绑价值）。
 - **手填短码的局限（必须写清）**：没有扫 QR 就没有可信的 `fp`/`hk` 渠道，
@@ -235,6 +243,10 @@
   存储会话内容（保留策略，§9）。
 - 即使 Gateway 想「放宽」，bridge 的白名单/role/epoch 仍会拒绝；即使 bridge 想「无视吊销」，
   Gateway 关闭链路+拒发 token 也会阻断新准入/存量链路。**任一单方都不能同时完成「放行 + 越权」**。
+- **整机吊销权威在 RegistryDO**（deviceAuthEpoch + 吊销 outbox）；WorkerDO 必须应用
+  `epoch >= Registry 权威值` 才能继续转发该设备。Registry→WorkerDO 广播失败时，两个旧镜像
+  不能通过互相比版本证明「拿到了最新授权」；此时 relay 由 Gateway 拒绝，LAN 由授权租约到期关闭
+  （`offline-lan` 显式降级、不承诺时限）。
 
 ### 6.3 D1 / DO / KV 分工（依据 `implementation-facts.md` §E）
 
@@ -247,6 +259,13 @@
 
 - 分工原则：**D1 = 持久事实，DO = 瞬时安全状态 + socket，KV = 允许陈旧的缓存**；
   任何权限判定必须有**唯一权威位置**，不能两处各自决定权限（`implementation-facts.md` §E）。
+- **唯一持久提交点**：每个安全事实（配对 claim 状态、一次性票据、binding/device 的 `authEpoch`+吊销、
+  吊销传播 outbox）只在**所属 DO 的存储事务内**一次提交；吊销与版本递增必须同事务，不允许
+  「先 D1 后 DO」或「先 DO 后异步 D1」两种提交都成为权威。
+- **D1 是幂等投影，不是第二权威**：DO 提交后异步写 D1（管理查询/审计/恢复）；D1 写入必须带单调版本守卫
+  （拒绝低于已有 `authEpoch`/`deviceAuthEpoch` 的写入）。DO 重建时只能从 D1 恢复，并且**不得**因 D1 较旧而
+  回退版本；无法确认时 fail-closed。旧镜像不能恢复较低授权版本。
+- 读权限决定的一方必须是 DO（或由 DO 签发的快照）；**D1/KV 的旧值不得用于放行**。
 - P1 无 Gateway：所有一次性状态（配对码/限速/绑定）在 bridge 进程内存中，单进程单线程处理；
   bridge 重启丢失限速计数与未消费配对码（可接受：码本身 60s 过期；重启即全部失效更安全）。
 
@@ -302,11 +321,20 @@
 |---|---|
 | P1 LAN 单 binding / 本 host 整机 | 版本提交 + 主动关闭 socket 后：**当前连接立即失效**；逐请求检查兜底；最坏 1 网络 RTT（close 在途） |
 | P3 relay | 上限 = min(JWT 剩余 TTL, `revalidateIntervalMs` + 宽限)。建议 `revalidateIntervalMs = 60s`、宽限 10s；**不允许**把 JWT 最长 15 分钟当作吊销时间 |
-| P3 host 离线时吊销 | Gateway 立即生效（版本 + 拒 token/关链路）；host 上线 `auth/sync` 后本地生效 |
-| `auth/sync` 失败 | bridge **fail-closed**：拒绝新的 relayed link、关闭现存 relayed 连接（`bye{4010}`）；LAN 连接不受影响（本地权威仍可用） |
+| P3 gateway-managed 的 LAN 连接（整机吊销） | 上限 = 当前**授权租约**剩余时间 + 一次续租尝试（默认租约 10 分钟、60s 续租）；租约到期不可续 ⇒ 关闭 LAN 连接。见下方分区反例 |
+| P3 `offline-lan` 显式降级模式 | **不承诺**固定时间界限：全局吊销只能在 host 下次 `auth/sync` 后生效；UI/文档必须显示「待同步」，不得宣称已吊销 |
+| P3 host 离线时吊销 | Gateway 立即生效（版本 + 拒 token/关链路）；host 上线 `auth/sync` 后本地生效；host 持续离线则 LAN 受租约约束 |
+| `auth/sync` 失败 | relay：bridge **fail-closed**，拒绝新的 relayed link、关闭现存 relayed 连接（`bye{4010}`）；LAN：gateway-managed 模式服务到 `authLeaseExpiresAt` 后关闭并拒绝新 `req`；`offline-lan` 显式降级模式除外（不承诺全局吊销时效） |
 | 手机离线 | 无连接可关；下次连接被拒；本地凭据由用户手动清除（App 提供「移除设备」入口） |
 | 被吊销设备无视关闭继续发帧 | bridge 逐请求检查拒绝并关闭；P3 Gateway 已移除路由 |
 | bridge 重启 | 从持久记录恢复版本与吊销；未持久化的临时会话状态丢弃（不因重启放宽） |
+
+**分区反例（必须处理）**：手机与电脑保持 LAN、电脑断公网，此时从 Gateway 整机吊销。
+本地 bridge 收不到新版本，若 LAN 永久放行，吊销就不生效。v1 的默认策略是 **gateway-managed 的 LAN
+授权租约**：租约内可继续 LAN，租约到期即关闭并要求 `auth/sync`；这样「全局吊销」最坏在一个租约
+（不是无限期）内生效。代价是长时间断网的局域网会中断——这是**显式取舍**。若用户选择 `offline-lan`
+降级模式，则保留离线局域网可用性，但必须显示「待同步」，且不承诺任何全局吊销时限。Registry/WorkerDO
+的本地旧镜像不能通过互相比版本证明「拿到最新授权」；只能以 DO 的权威版本/租约为准。
 
 ### 7.5 关键结论：短 JWT 不能替代存量连接处理
 
@@ -565,17 +593,20 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 | 1 | 明文 `ws://` 被客户端拒绝；TLS pin 错误时中止且不发送设备身份 | ☐ | ☐ |
 | 2 | 伪造 `challenge.hostProof`/错误 `hostId` 被手机拒绝 | ☐ | ☐ |
 | 3 | 错误设备签名/nonce 重放/过期 nonce 被 bridge 拒绝 | ☐ | ☐ |
-| 4 | 配对码：过期、重复使用、并发 claim、错误码限速、claim 响应丢失后同公钥幂等重试 | ☐ | ☐ |
+| 4 | 配对码：过期、重复使用、并发 claim、错误码限速、claim 响应丢失后同公钥幂等重试；`available→claiming→claimed` 中间态可见/可恢复 | ☐ | ☐ |
 | 5 | `authEpoch` 不匹配连接被拒；版本变更后旧证书不能重连 | ☐ | ☐ |
 | 6 | 吊销：旧连接被关闭、逐请求检查拒绝、pending 撤销、重连被拒（`protocol.md` §8.5 全 8 条） | ☐ | ☐ |
 | 7 | P3：JWT 过期/伪造被拒；refresh 必须设备签名；吊销后 Gateway 拒发 token | — | ☐ |
-| 8 | P3：`auth/sync` 失败时 bridge fail-closed（拒绝新 relay），LAN 不受影响 | — | ☐ |
+| 8 | P3：`auth/sync` 失败时 relay fail-closed；**gateway-managed LAN 在租约到期后关闭**（不是无限可用）；`offline-lan` 模式明确显示「待同步」 | — | ☐ |
 | 9 | P3：`link/revalidate` 到期未通过时 link 被关闭（时间界限测试） | — | ☐ |
-| 10 | 审批/提问重复答复幂等、异值 conflict、`kind:'rejected'` 不显示成用户拒绝 | ☐ | ☐ |
+| 10 | 审批/提问答复：`submitted/queued/settled/closed-unconfirmed` 状态正确；重复答复幂等、异值 conflict、`kind:'rejected'` 不显示成用户拒绝、`cancel` 不被当成「桌面已答」 | ☐ | ☐ |
 | 11 | 存储检查：secure-store 中无明文、日志无 token/内容、QR 不落日志 | ☐ | ☐ |
 | 12 | 通知 payload 不含内容/命令/密钥；deep link 参数校验 | — | ☐ |
 | 13 | Gateway 日志/存储抽查：无会话内容、无 token、无配对码（代码审查+日志样本） | — | ☐ |
 | 14 | 断线/重连后无「吊销后仍可操作」窗口（按 §7.4 最坏路径测试） | ☐ | ☐ |
+| 15 | P3 relay TLS：网关证书校验通过、主机 `hostProof` 校验通过；**不会**用主机 LAN `tlsFp` 误拒 Gateway | — | ☐ |
+| 16 | 分区反例：LAN 在线、电脑断公网、Gateway 整机吊销 → 租约到期后 LAN 连接关闭（或 `offline-lan` 明确显示待同步） | — | ☐ |
+| 17 | DO 单点提交：吊销/版本在 DO 同事务提交；D1 投影旧值不能让 DO 回退授权版本 | — | ☐ |
 | 15 | 上游升级回归：follow/assistant/approval 安全相关用例不回归 | ☐ | ☐ |
 
 ---
