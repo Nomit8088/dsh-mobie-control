@@ -206,7 +206,7 @@ export class PairingManager {
       throw new BridgeError("auth/pairing-code-used");
     }
     if (decision.kind === "result") {
-      this.clearFailures(input.device.deviceId);
+      this.clearFailures(sourceIp);
       return this.resultFromRecord(decision.record, input, decision.duplicate);
     }
 
@@ -268,7 +268,7 @@ export class PairingManager {
       }
       return { record, duplicate: false };
     });
-    this.clearFailures(input.device.deviceId);
+    this.clearFailures(sourceIp);
     return this.resultFromRecord(finalized.record, input, finalized.duplicate);
   }
 

@@ -15,7 +15,7 @@ import {
 const HOST_ID = "h_paitest";
 const ROOT = join(process.cwd(), ".tmp", "unit-pairing", String(process.pid));
 
-function freshManager() {
+function freshManager(options = {}) {
   rmSync(ROOT, { recursive: true, force: true });
   mkdirSync(ROOT, { recursive: true });
   const store = new BridgeStore({ dataDir: ROOT });
@@ -41,6 +41,8 @@ function freshManager() {
       dshVersion: "0.2.1-rc.2",
       platform: "win32",
       bridgeVersion: "0.1.0",
+      pairTtlMs: options.pairTtlMs,
+      now: options.now,
     });
     return { store, manager };
   })();
@@ -116,4 +118,49 @@ test("20 rounds of 2-device races never leak a second binding", async () => {
     const bindings = Object.values(store.current.bindings);
     assert.equal(bindings.length, 1, "round " + round + ": exactly one binding expected, got " + bindings.length);
   }
+});
+
+
+test("expired pair code is rejected after the ttl", async () => {
+  let fakeNow = Date.now();
+  const { manager } = await freshManager({ pairTtlMs: 1000, now: () => fakeNow });
+  const device = await generateEd25519Identity();
+  const code = await manager.issue();
+  fakeNow += 2000;
+  const display = formatPairCode(code.normalizedCode);
+  const deviceId = await deriveDeviceId(device.publicKey);
+  const sig = await signText(device.privateKey, pairClaimContext(display, HOST_ID, deviceId));
+  await assert.rejects(
+    () => manager.claim({ code: display, device: { deviceId, pubKey: b64urlEncode(device.publicKey) }, claimProof: { alg: "Ed25519", sig } }, "127.0.0.1"),
+    (error) => error.code === "auth/pairing-code-invalid",
+  );
+});
+
+test("pairing failure rate limit rejects the sixth attempt from one IP", async () => {
+  const { manager } = await freshManager();
+  const bad = {
+    code: "AAAA-AAAA",
+    device: { deviceId: "d_" + "0".repeat(32), pubKey: b64urlEncode(new Uint8Array(32)) },
+    claimProof: { alg: "Ed25519", sig: b64urlEncode(new Uint8Array(64)) },
+  };
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await assert.rejects(() => manager.claim(bad, "10.0.0.9"), (error) => error.code === "auth/pairing-code-invalid");
+  }
+  await assert.rejects(() => manager.claim(bad, "10.0.0.9"), (error) => error.code === "auth/pairing-rate-limited");
+});
+
+test("a successful claim clears the source IP failure bucket", async () => {
+  const { manager } = await freshManager();
+  const bad = {
+    code: "AAAA-AAAA",
+    device: { deviceId: "d_" + "0".repeat(32), pubKey: b64urlEncode(new Uint8Array(32)) },
+    claimProof: { alg: "Ed25519", sig: b64urlEncode(new Uint8Array(64)) },
+  };
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await assert.rejects(() => manager.claim(bad, "10.0.0.10"), (error) => error.code === "auth/pairing-code-invalid");
+  }
+  const device = await generateEd25519Identity();
+  const code = await manager.issue();
+  await deviceClaim(manager, code, device);
+  await assert.rejects(() => manager.claim(bad, "10.0.0.10"), (error) => error.code === "auth/pairing-code-invalid");
 });

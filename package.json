@@ -12,7 +12,8 @@
     "probe": "node tools/protocol-probe/probe.mjs",
     "typecheck": "tsc -p tsconfig.base.json --noEmit",
     "probe:bridge": "node tools/bridge-probe/bridge-probe.mjs",
-    "test:unit": "node --test packages/dsh-mobile-bridge/test/*.test.mjs"
+    "test:unit": "node --test packages/dsh-mobile-bridge/test/*.test.mjs",
+    "stress:pairing": "node tools/bridge-probe/stress-pairing-race.mjs"
   },
   "dependencies": {
     "ws": "^8.22.0",

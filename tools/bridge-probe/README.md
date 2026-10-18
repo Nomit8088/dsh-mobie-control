@@ -28,13 +28,16 @@ node tools/bridge-probe/bridge-probe.mjs --keep       # 保留临时 dsh 实例�
 | q1-continued | timed 提问（1s）：open → continued 迁移（同 pendingId）→ userQuestions.answer → durable settled |
 | pair-race | 并发配对：8 路同设备同码 → 1 binding/同证书；两设备并发 → 仅一个成功 |
 | multi-device | 多设备 pending 广播、一方答复双方 settled；吊销设备收 interaction/closed revoked、其他设备仍可答 |
+| q1-nosub | 无会话订阅时，bridge 用 userQuestions 投影轮询完成 open→continued 迁移与 durable settled |
+| device-revoke | device 级吊销：绑定记录 revoked+epoch、binding/revoked(device-revoked)、4001、重连拒绝、其他设备不受影响 |
 | r5 | DSH 重启：TLS/设备身份持久、hostBootId 换代、旧 pendingId 失效 |
 | r6 | LAN 吊销（protocol §8.5 P1）：binding/revoked 带 authEpoch、逐请求拒绝、pending 撤销/interaction/revoked、active WS 4001、重连被拒、其他设备不受影响 |
 
 ## 单元测试（无需启动 DSH）
 
 ```powershell
-pnpm test:unit   # 并发配对/握手鉴权/提问结算/吊销撤销 共 19 个用例
+pnpm test:unit          # 25 个用例：并发配对/限速/过期、握手鉴权、提问结算/continued、吊销撤销、seq 缺口
+pnpm stress:pairing     # 配对并发压测（100×2 / 100×8 + 双设备 100 轮）
 ```
 
 ## 测试实例说明

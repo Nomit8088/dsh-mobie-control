@@ -1337,6 +1337,39 @@ scenario('q1-continued', 'q1 timed question: open -> continued migration, answer
   return { pendingId: question.pendingId, callId: question.callId, closedReason: closed.reason };
 });
 
+scenario('q1-nosub', 'q1 question without session subscription: projection polling settles it', async (ctx) => {
+  const mobile = ctx.mobile;
+  const sessionId = await createSession(mobile, 'q1-nosub');
+  // Deliberately no session/subscribe: the bridge must settle from userQuestions projection polling.
+  let mark = mobile.frames.length;
+  await sendPrompt(mobile, sessionId, PROMPT_QUESTION_TIMEOUT1, newRequestId('q1-nosub'));
+  let question;
+  try {
+    question = await waitQuestionFrame(mobile, mark, 120000);
+  } catch {
+    mark = mobile.frames.length;
+    await sendPrompt(mobile, sessionId, PROMPT_QUESTION_TIMEOUT1_RETRY, newRequestId('q1-nosub-retry'));
+    question = await waitQuestionFrame(mobile, mark, 120000);
+  }
+  assertStep('q1-nosub/frame', question.phase === 'open' && typeof question.callId === 'string', 'question opened without any subscription');
+  let continuedItem;
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    const list = await mobile.req('pending/list', {});
+    continuedItem = list.items.find((item) => item.pendingId === question.pendingId);
+    if (continuedItem !== undefined && continuedItem.phase === 'continued') break;
+    await sleep(300);
+  }
+  assertStep('q1-nosub/projection-migration', continuedItem !== undefined && continuedItem.phase === 'continued', 'bridge projection polling migrated open -> continued without session events (phase=' + (continuedItem && continuedItem.phase) + ')');
+  const respond = await mobile.req('question/respond', { pendingId: question.pendingId, answers: [{ id: 'q1', selected: ['B'] }] }, 20000);
+  assertStep('q1-nosub/queued', respond && respond.submitted === true, 'continued answer without subscription: ' + JSON.stringify(respond));
+  const closed = await mobile.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === question.pendingId, 60000).catch(() => undefined);
+  assertStep('q1-nosub/projection-settled', closed !== undefined && closed.reason === 'settled', 'bridge projection polling settled the continued answer without session events; reason=' + (closed && closed.reason));
+  const finalList = await mobile.req('pending/list', {});
+  assertStep('q1-nosub/not-listed', !finalList.items.some((item) => item.pendingId === question.pendingId), 'settled question removed from pending/list');
+  return { pendingId: question.pendingId, closedReason: closed.reason };
+});
+
 scenario('pair-race', 'concurrent pairing: 8 same-device claims -> one binding/certificate; two devices -> one winner', async (ctx) => {
   const adminInfo = await adminJson('/info');
   const issued = await adminJson('/pair/new');
@@ -1428,6 +1461,32 @@ scenario('multi-device', 'multi-device pending: broadcast to two phones, one ans
   await phoneB.unsubscribe(subB).catch(() => undefined);
   phoneB.close();
   return { firstPending: approval.pendingId, secondPending: approval2.pendingId };
+});
+
+scenario('device-revoke', 'device-level revocation: all bindings revoked, active WS closed, reconnect rejected', async (ctx) => {
+  const mobile = ctx.mobile;
+  const adminInfo = await adminJson('/info');
+  const device = await pairDevice(adminInfo);
+  const phone = new MobileClient(device, 'phone-device');
+  await phone.connect();
+  const before = await adminBindings();
+  const beforeBinding = before.items.find((item) => item.bindingId === device.certificate.bindingId);
+  assertStep('device-revoke/binding-before', beforeBinding !== undefined && beforeBinding.revokedAt === null, 'device binding live before revoke');
+  const mark = phone.frames.length;
+  await adminPost('/revoke', { deviceId: device.deviceId });
+  const revokedFrame = await waitAfter(phone, mark, (frame) => frame.t === 'binding/revoked', 10000, 'device binding/revoked').catch(() => undefined);
+  assertStep('device-revoke/frame', revokedFrame !== undefined && revokedFrame.reason === 'device-revoked' && revokedFrame.authEpoch === beforeBinding.authEpoch + 1, 'device-level binding/revoked carries reason+authEpoch: ' + JSON.stringify(revokedFrame));
+  const closed = await waitSocketClosed(phone, 10000);
+  assertStep('device-revoke/closed', closed !== undefined && closed.code === 4001, 'device revoked socket closed 4001: ' + JSON.stringify(closed));
+  const reconnectError = await new MobileClient(device, 'phone-device-2').connect().then(() => undefined, (error) => error);
+  assertStep('device-revoke/reconnect', reconnectError !== undefined && reconnectError.code === 'auth/binding-revoked', 'reconnect rejected with auth/binding-revoked');
+  const after = await adminBindings();
+  const afterBinding = after.items.find((item) => item.bindingId === device.certificate.bindingId);
+  assertStep('device-revoke/record', afterBinding !== undefined && afterBinding.revokedAt !== null && afterBinding.authEpoch === beforeBinding.authEpoch + 1, 'binding record revoked with incremented epoch');
+  const otherList = await mobile.req('session/list', {}, 20000);
+  assertStep('device-revoke/other-device', otherList && Array.isArray(otherList.items), 'the primary device is unaffected');
+  phone.close();
+  return { bindingId: device.certificate.bindingId, deviceId: device.deviceId, closeCode: closed && closed.code };
 });
 
 scenario('r6', 'R6 LAN revocation: protocol §8.5 P1 conditions 1-5 (+ client behavior note)', async (ctx) => {

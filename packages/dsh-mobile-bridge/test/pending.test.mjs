@@ -2,14 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PendingManager } from "../src/pending.ts";
 
-function createHarness() {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function createHarness(options = {}) {
   const frames = [];
   const sent = [];
   const answered = [];
   let nextOutcome = true;
   const manager = new PendingManager({
     owner: { respond: async () => ({ ok: nextOutcome }) },
-    userQuestions: { answer: () => true },
+    userQuestions: { answer: options.answerImpl ?? (() => true) },
     sessions: {
       projections: async () => ({ kind: "sequenced", asOfSeq: 10, values: { userQuestions: { active: [], settled: [] } } }),
       resolveAgent: async () => ({ id: "s1" }),
@@ -17,6 +19,7 @@ function createHarness() {
     broadcast: (frame) => frames.push(frame),
     sendTo: (connection, frame) => sent.push({ connection, frame }),
     log: () => undefined,
+    cancelGraceMs: options.cancelGraceMs,
   });
   return {
     manager,
@@ -130,4 +133,33 @@ test("building revocation notifies the revoked device without closing pendings f
   assert.equal(harness.sent[0].frame.reason, "revoked");
   assert.equal(harness.manager.list().items.length, 1, "pending stays live for other devices");
   assert.equal(harness.manager.list().items[0].pendingId, item.pendingId);
+});
+
+test("REPLY_QUEUED from userQuestions.answer maps to interaction/conflict", async () => {
+  const harness = createHarness({
+    answerImpl: () => {
+      const error = new Error("answer already queued");
+      error.code = "REPLY_QUEUED";
+      throw error;
+    },
+  });
+  harness.manager.onWaterfall(questionEvent);
+  harness.manager.onSessionEvent("s1", toolResultPending);
+  const item = harness.manager.list().items[0];
+  await assert.rejects(
+    () => harness.manager.respond("d1", "b1", item.pendingId, "question", { answers: [{ id: "q1", selected: ["A"] }] }),
+    (error) => error.code === "interaction/conflict",
+  );
+});
+
+test("cancel frame without durable evidence closes closed-unconfirmed after the grace", async () => {
+  const harness = createHarness({ cancelGraceMs: 20 });
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-cancel-1", agentId: "s1", request: { toolName: "pwsh" } });
+  const item = harness.manager.list().items[0];
+  harness.manager.onCancel("evt-cancel-1");
+  await sleep(70);
+  const closed = harness.frames.filter((frame) => frame.t === "interaction/closed" && frame.pendingId === item.pendingId);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].reason, "closed-unconfirmed");
+  assert.equal(harness.manager.list().items.length, 0);
 });

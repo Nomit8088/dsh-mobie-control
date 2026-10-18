@@ -185,7 +185,6 @@ function resolveDshBin() {
   const candidates = [];
   if (OPT.dshBin) candidates.push(OPT.dshBin);
   if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
-  candidates.push(path.join('C:', 'Users', 'nomit', 'AppData', 'Roaming', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate;
   throw new Error('cannot locate dsh lib/bin.js (tried: ' + candidates.join(' | ') + '); pass --dsh-bin <path>');
 }

@@ -71,6 +71,8 @@ export interface PendingManagerDeps {
   log(level: "info" | "warn" | "error", message: string): void;
   now?: () => number;
   retentionMs?: number;
+  /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */
+  cancelGraceMs?: number;
 }
 
 interface DurableApprovalAsked {
@@ -273,7 +275,7 @@ export class PendingManager {
     record.cancelTimer = setTimeout(() => {
       record.cancelTimer = undefined;
       void this.closeAfterEvidenceCheck(record, "closed-unconfirmed", { external: true });
-    }, 3000);
+    }, this.deps.cancelGraceMs ?? 3000);
     record.cancelTimer.unref?.();
   }
 
