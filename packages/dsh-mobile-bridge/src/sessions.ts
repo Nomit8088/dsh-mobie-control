@@ -80,10 +80,21 @@ export function mapUpstreamError(error: unknown): BridgeError {
   return new BridgeError("internal/upstream-error", message);
 }
 
-/** Map one host SessionSummary row to the mobile/v1 projection. */
+/**
+ * Map one host SessionSummary row to the mobile/v1 projection. Only the title
+ * is kept from the official projection block: the full projection hints make a
+ * 70-session list exceed the 1 MiB bridge->mobile frame budget.
+ */
 export function mapSessionSummary(row: Record<string, unknown>): SessionSummary {
-  const projections = row.projections as { values?: Record<string, unknown> } | undefined;
-  const title = projections?.values?.title;
+  const rawProjections = row.projections as { kind?: unknown; asOfSeq?: unknown; values?: Record<string, unknown> } | undefined;
+  const title = rawProjections?.values?.title;
+  const projections = rawProjections === undefined
+    ? undefined
+    : {
+        kind: rawProjections.kind === "sequenced" ? "sequenced" : "cached",
+        asOfSeq: typeof rawProjections.asOfSeq === "number" ? rawProjections.asOfSeq : 0,
+        values: typeof title === "string" ? { title } : {},
+      };
   return {
     sessionId: String(row.sessionId),
     ...(typeof title === "string" ? { title } : {}),
@@ -94,7 +105,7 @@ export function mapSessionSummary(row: Record<string, unknown>): SessionSummary 
     ...(row.origin === undefined ? {} : { origin: row.origin }),
     ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}),
     ...(typeof row.agentAvailable === "boolean" ? { agentAvailable: row.agentAvailable } : {}),
-    ...(row.projections === undefined ? {} : { projections: row.projections as Record<string, unknown> }),
+    ...(projections === undefined ? {} : { projections: projections as Record<string, unknown> }),
   };
 }
 

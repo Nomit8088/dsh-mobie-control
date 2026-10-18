@@ -252,7 +252,11 @@ export class MobileConnection {
   send(frame: OutboundFrame): boolean {
     if (this.socket.readyState !== WebSocket.OPEN) return false;
     const text = encodeFrame(frame);
-    if (frameByteLength(text) > DEFAULT_LIMITS.maxFrameBytes) return false;
+    if (frameByteLength(text) > DEFAULT_LIMITS.maxFrameBytes) {
+      this.transport.log("warn", "outbound frame exceeds maxFrameBytes; closing connection for resync");
+      this.closeWithError(new BridgeError("transport/backpressure", "outbound frame exceeds maxFrameBytes"));
+      return false;
+    }
     this.pendingFrames += 1;
     if (this.pendingFrames > OUTBOUND_BUFFER_MAX_FRAMES || this.socket.bufferedAmount > OUTBOUND_BUFFER_MAX_BYTES) {
       this.pendingFrames -= 1;
