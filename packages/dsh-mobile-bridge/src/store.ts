@@ -1,0 +1,175 @@
+/**
+ * Durable bridge state: host identity, TLS material, devices, bindings and
+ * pairing records. Writes are serialized and atomic (tmp file + rename).
+ *
+ * Security note (P1): the JSON file contains the host Ed25519 private key. It
+ * lives under the bridge data directory with best-effort 0600 permissions on
+ * POSIX; on Windows the ACL of the user profile is the effective boundary.
+ */
+import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { SignedBindingCertificate } from "../../mobile-protocol/src/cert.ts";
+import type { TlsMaterial } from "./types.ts";
+import type { Ed25519Identity } from "../../mobile-protocol/src/sign.ts";
+import { b64urlDecode, b64urlEncode, nowMs } from "../../mobile-protocol/src/util.ts";
+
+export const STORE_VERSION = 1;
+
+export interface StoredHost {
+  hostId: string;
+  hostName: string;
+  publicKey: string;
+  privateKey: string;
+  createdAt: number;
+}
+
+export type StoredTls = TlsMaterial;
+
+export interface StoredDevice {
+  deviceId: string;
+  publicKey: string;
+  name?: string;
+  platform?: string;
+  appVersion?: string;
+  createdAt: number;
+  revokedAt?: number;
+}
+
+export interface StoredBinding {
+  bindingId: string;
+  deviceId: string;
+  hostId: string;
+  role: "operator";
+  authEpoch: number;
+  certificateExpiresAt: number;
+  authMode: "lan-local";
+  createdAt: number;
+  revokedAt?: number;
+}
+
+export type PairingState = "available" | "claiming" | "claimed" | "expired";
+
+export interface StoredPairing {
+  codeHash: string;
+  state: PairingState;
+  createdAt: number;
+  expiresAt: number;
+  claimId?: string;
+  devicePubKey?: string;
+  deviceId?: string;
+  bindingId?: string;
+  claimedAt?: number;
+  certificate?: SignedBindingCertificate;
+}
+
+export interface StoreData {
+  version: typeof STORE_VERSION;
+  host: StoredHost;
+  tls: StoredTls;
+  devices: Record<string, StoredDevice>;
+  bindings: Record<string, StoredBinding>;
+  pairings: Record<string, StoredPairing>;
+  hostBootCount: number;
+}
+
+export interface StoreOptions {
+  dataDir: string;
+}
+
+export class BridgeStore {
+  readonly dataDir: string;
+  readonly filePath: string;
+  private data: StoreData | undefined;
+  private chain: Promise<void> = Promise.resolve();
+
+  constructor(options: StoreOptions) {
+    this.dataDir = options.dataDir;
+    this.filePath = join(options.dataDir, "bridge-state.json");
+  }
+
+  async load(): Promise<StoreData> {
+    if (this.data !== undefined) return this.data;
+    try {
+      const raw = await readFile(this.filePath, "utf8");
+      const parsed = JSON.parse(raw) as StoreData;
+      if (parsed.version !== STORE_VERSION) throw new Error("unsupported bridge store version " + String(parsed.version));
+      this.data = parsed;
+      return parsed;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") throw error;
+      throw new Error("bridge store does not exist; initialize it first");
+    }
+  }
+
+  /** Create a fresh store file when absent. */
+  async initialize(data: StoreData): Promise<void> {
+    await mkdir(this.dataDir, { recursive: true });
+    this.data = data;
+    await this.flush();
+  }
+
+  get current(): StoreData {
+    if (this.data === undefined) throw new Error("bridge store not loaded");
+    return this.data;
+  }
+
+  /** Serialize one read-modify-write mutation and flush atomically. */
+  async mutate<T>(mutator: (data: StoreData) => T): Promise<T> {
+    const run = this.chain.then(async () => {
+      const data = this.current;
+      const result = mutator(data);
+      await this.flush();
+      return result;
+    });
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async flush(): Promise<void> {
+    const data = this.current;
+    const text = JSON.stringify(data, null, 2) + "\n";
+    const tempPath = this.filePath + ".tmp";
+    await mkdir(dirname(this.filePath), { recursive: true });
+    await writeFile(tempPath, text, "utf8");
+    await rename(tempPath, this.filePath);
+    try {
+      await chmod(this.filePath, 0o600);
+    } catch {
+      // Best effort on platforms without POSIX modes.
+    }
+  }
+}
+
+export function identityFromStored(host: StoredHost): Ed25519Identity {
+  return { publicKey: b64urlDecode(host.publicKey), privateKey: b64urlDecode(host.privateKey) };
+}
+
+export function storedIdentity(publicKey: Uint8Array, privateKey: Uint8Array): { publicKey: string; privateKey: string } {
+  return { publicKey: b64urlEncode(publicKey), privateKey: b64urlEncode(privateKey) };
+}
+
+export function newStoreData(input: {
+  host: StoredHost;
+  tls: StoredTls;
+}): StoreData {
+  return {
+    version: STORE_VERSION,
+    host: input.host,
+    tls: input.tls,
+    devices: {},
+    bindings: {},
+    pairings: {},
+    hostBootCount: 0,
+  };
+}
+
+export function touchHostBoot(data: StoreData): number {
+  data.hostBootCount += 1;
+  return data.hostBootCount;
+}
+
+export { nowMs };

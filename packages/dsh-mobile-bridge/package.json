@@ -1,0 +1,15 @@
+{
+  "name": "@dsh-mobile/bridge",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "DSH Host plugin: mobile/v1 bridge over LAN TLS",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "selfsigned": "^5.5.0",
+    "ws": "^8.22.0"
+  }
+}

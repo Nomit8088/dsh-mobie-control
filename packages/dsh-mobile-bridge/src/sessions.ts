@@ -1,0 +1,430 @@
+/**
+ * DSH session adapter: maps mobile/v1 session methods onto
+ * ctx.sessionController, owns per-connection follow subscriptions and forwards
+ * raw durable events + assistant frames without changing seq/type
+ * (docs/protocol.md §5–§6).
+ */
+import { BridgeError, toWireError } from "../../mobile-protocol/src/errors.ts";
+import {
+  makeAssistantFrame,
+  makeEventFrame,
+  makeSubEnd,
+  type AssistantInnerFrame,
+  type EventFrame,
+  type OutboundFrame,
+  type RawSessionEvent,
+  type ResFrame,
+} from "../../mobile-protocol/src/frames.ts";
+import type { SessionRecord, SessionSnapshot, SessionSummary } from "../../mobile-protocol/src/methods.ts";
+
+export interface MobileSink {
+  readonly id: string;
+  send(frame: OutboundFrame): boolean;
+}
+
+export interface SessionControllerLike {
+  list(request: unknown, signal: AbortSignal): Promise<{ items: readonly Record<string, unknown>[] }>;
+  search(request: { query: string }, signal: AbortSignal): Promise<{ items: readonly Record<string, unknown>[]; hasMore: boolean }>;
+  create(request: Record<string, unknown>): Promise<{ sessionId: string; agentPreset?: string }>;
+  rename(request: { sessionId: string; title: string }): Promise<{ title: string; seq: number }>;
+  fork(request: { sessionId: string; atSeq?: number; allowMigration?: boolean }): Promise<{ sessionId: string }>;
+  prompt(request: Record<string, unknown>, signal: AbortSignal): Promise<{ accepted: true }>;
+  cancel(request: { sessionId: string }): { accepted: true };
+  page(request: Record<string, unknown>, signal: AbortSignal): Promise<{ records: readonly SessionRecord[]; hasMore: boolean }>;
+  follow(request: Record<string, unknown>, signal: AbortSignal): AsyncIterable<Record<string, unknown>>;
+  projections(request: { sessionId: string }, signal: AbortSignal): Promise<unknown>;
+  resolveAgent(sessionId: string): Promise<{ agent: unknown } | { error: { code?: string; message?: string } }>;
+}
+
+export interface SessionServiceOptions {
+  maxMessages?: number;
+  requestTimeoutMs?: number;
+  onSessionEvent?: (sessionId: string, event: RawSessionEvent) => void;
+}
+
+interface Subscription {
+  subId: string;
+  conn: MobileSink;
+  sessionId: string;
+  abort: AbortController;
+  lastSeq: number | null;
+  iterator: AsyncIterator<Record<string, unknown>>;
+}
+
+function requestSignal(ms: number): AbortSignal {
+  return AbortSignal.timeout(ms);
+}
+
+const KNOWN_SESSION_CODES = new Set([
+  "session/not-found",
+  "session/agent-busy",
+  "session/attachment-invalid",
+  "session/create-failed",
+  "session/fork-failed",
+  "session/rename-failed",
+  "session/stop-failed",
+  "session/history-unavailable",
+  "session/projection-unsupported",
+]);
+
+export function mapUpstreamError(error: unknown): BridgeError {
+  if (error instanceof BridgeError) return error;
+  const candidate = error as { code?: unknown; name?: unknown; message?: unknown };
+  const message = typeof candidate?.message === "string" ? candidate.message : String(error);
+  if (candidate?.name === "ApiSessionNotFound") return new BridgeError("session/not-found", message);
+  if (typeof candidate?.code === "string") {
+    if (KNOWN_SESSION_CODES.has(candidate.code)) return new BridgeError(candidate.code, message);
+    if (candidate.code === "session/writer-held") return new BridgeError("session/agent-busy", message);
+    if (candidate.code.startsWith("session/")) return new BridgeError("internal/upstream-error", candidate.code + ": " + message);
+  }
+  return new BridgeError("internal/upstream-error", message);
+}
+
+/** Map one host SessionSummary row to the mobile/v1 projection. */
+export function mapSessionSummary(row: Record<string, unknown>): SessionSummary {
+  const projections = row.projections as { values?: Record<string, unknown> } | undefined;
+  const title = projections?.values?.title;
+  return {
+    sessionId: String(row.sessionId),
+    ...(typeof title === "string" ? { title } : {}),
+    ...(typeof row.running === "boolean" ? { running: row.running } : {}),
+    ...(typeof row.blank === "boolean" ? { blank: row.blank } : {}),
+    ...(typeof row.updatedAt === "number" ? { updatedAt: row.updatedAt } : {}),
+    ...(typeof row.parentSessionId === "string" ? { parentSessionId: row.parentSessionId } : {}),
+    ...(row.origin === undefined ? {} : { origin: row.origin }),
+    ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}),
+    ...(typeof row.agentAvailable === "boolean" ? { agentAvailable: row.agentAvailable } : {}),
+    ...(row.projections === undefined ? {} : { projections: row.projections as Record<string, unknown> }),
+  };
+}
+
+/** Recursively cap long string leaves so one event frame stays under the wire limit. */
+export function truncateEventLeaves(event: RawSessionEvent, maxString = 128 * 1024): { event: RawSessionEvent; truncated: boolean } {
+  let truncated = false;
+  const visit = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      if (value.length > maxString) {
+        truncated = true;
+        return value.slice(0, maxString) + "…[truncated]";
+      }
+      return value;
+    }
+    if (Array.isArray(value)) return value.map(visit);
+    if (typeof value === "object" && value !== null) {
+      const out: Record<string, unknown> = {};
+      for (const [key, child] of Object.entries(value as Record<string, unknown>)) out[key] = visit(child);
+      return out;
+    }
+    return value;
+  };
+  return { event: visit(event) as RawSessionEvent, truncated };
+}
+
+export class SessionService {
+  private readonly controller: SessionControllerLike;
+  private readonly options: SessionServiceOptions;
+  private readonly subscriptions = new Map<string, Subscription>();
+  private subscriptionCounter = 0;
+  private readonly inFlightPrompts = new Map<string, { contentHash: string; promise: Promise<{ accepted: true }> }>();
+  private readonly recentPrompts = new Map<string, { contentHash: string; expiresAt: number }>();
+
+  constructor(controller: SessionControllerLike, options: SessionServiceOptions = {}) {
+    this.controller = controller;
+    this.options = options;
+  }
+
+  private get maxMessages(): number | undefined {
+    return this.options.maxMessages;
+  }
+
+  private get timeoutMs(): number {
+    return this.options.requestTimeoutMs ?? 15_000;
+  }
+
+  async list(): Promise<{ items: SessionSummary[] }> {
+    try {
+      const value = await this.controller.list({}, requestSignal(this.timeoutMs));
+      return { items: (value.items ?? []).map(mapSessionSummary) };
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  async search(args: { query: string }): Promise<{ items: SessionSummary[]; hasMore: boolean }> {
+    try {
+      const value = await this.controller.search({ query: args.query }, requestSignal(this.timeoutMs));
+      return { items: (value.items ?? []).map((item) => mapSessionSummary(item as unknown as Record<string, unknown>)), hasMore: value.hasMore };
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  async create(args: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }> {
+    try {
+      const request: Record<string, unknown> = {};
+      if (args.cwd !== undefined) request.cwd = args.cwd;
+      if (args.agentPreset !== undefined) request.agentPreset = args.agentPreset;
+      const value = await this.controller.create(request);
+      return value.agentPreset === undefined ? { sessionId: value.sessionId } : { sessionId: value.sessionId, agentPreset: value.agentPreset };
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  async rename(args: { sessionId: string; title: string }): Promise<{ title: string; seq: number }> {
+    try {
+      return await this.controller.rename({ sessionId: args.sessionId, title: args.title });
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  async fork(args: { sessionId: string; atSeq?: number; allowMigration?: boolean }): Promise<{ sessionId: string }> {
+    try {
+      const request: { sessionId: string; atSeq?: number; allowMigration?: boolean } = { sessionId: args.sessionId };
+      if (args.atSeq !== undefined) request.atSeq = args.atSeq;
+      if (args.allowMigration !== undefined) request.allowMigration = args.allowMigration;
+      return await this.controller.fork(request);
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  async page(args: { sessionId: string; throughSeq: number; beforeSeq?: number; maxMessages?: number; turnWindow?: unknown }): Promise<{ records: SessionRecord[]; hasMore: boolean }> {
+    try {
+      const request: Record<string, unknown> = {
+        address: { kind: "session", sessionId: args.sessionId },
+        throughSeq: args.throughSeq,
+      };
+      if (args.beforeSeq !== undefined) request.beforeSeq = args.beforeSeq;
+      if (args.maxMessages !== undefined) request.maxMessages = args.maxMessages;
+      if (args.turnWindow !== undefined) request.turnWindow = args.turnWindow;
+      const value = await this.controller.page(request, requestSignal(this.timeoutMs));
+      return { records: [...value.records], hasMore: value.hasMore };
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  async projections(args: { sessionId: string }): Promise<unknown> {
+    try {
+      return await this.controller.projections({ sessionId: args.sessionId }, requestSignal(this.timeoutMs));
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  /** Prompt with bridge-side in-flight coalescing keyed by (sessionId, requestId). */
+  async prompt(args: {
+    sessionId: string;
+    requestId: string;
+    mode: "queue" | "steer";
+    content: Array<{ type: "text"; text: string }>;
+    clientTimeZone?: string;
+  }): Promise<{ accepted: true; duplicate?: boolean }> {
+    const key = args.sessionId + "\u0000" + args.requestId;
+    const contentHash = JSON.stringify({ mode: args.mode, content: args.content, clientTimeZone: args.clientTimeZone ?? null });
+    const recent = this.recentPrompts.get(key);
+    if (recent !== undefined) {
+      if (recent.expiresAt <= Date.now()) {
+        this.recentPrompts.delete(key);
+      } else {
+        if (recent.contentHash !== contentHash) throw new BridgeError("session/request-id-conflict");
+        return { accepted: true, duplicate: true };
+      }
+    }
+    const existing = this.inFlightPrompts.get(key);
+    if (existing !== undefined) {
+      if (existing.contentHash !== contentHash) throw new BridgeError("session/request-id-conflict");
+      await existing.promise;
+      return { accepted: true, duplicate: true };
+    }
+    const promise = this.controller.prompt(
+      {
+        requestId: args.requestId,
+        sessionId: args.sessionId,
+        mode: args.mode,
+        content: args.content,
+        ...(args.clientTimeZone === undefined ? {} : { clientTimeZone: args.clientTimeZone }),
+      },
+      requestSignal(60_000),
+    );
+    this.inFlightPrompts.set(key, { contentHash, promise });
+    try {
+      const value = await promise;
+      void value;
+      // Keep a short accepted-idempotency window so a retry with different
+      // content cannot slip past DSH's accepted-message dedupe by requestId.
+      this.recentPrompts.set(key, { contentHash, expiresAt: Date.now() + 60_000 });
+      if (this.recentPrompts.size > 2000) {
+        const first = this.recentPrompts.keys().next().value;
+        if (first !== undefined) this.recentPrompts.delete(first);
+      }
+      return { accepted: true };
+    } catch (error) {
+      throw mapUpstreamError(error);
+    } finally {
+      if (this.inFlightPrompts.get(key)?.promise === promise) this.inFlightPrompts.delete(key);
+    }
+  }
+
+  async cancel(args: { sessionId: string }): Promise<{ accepted: true }> {
+    try {
+      const value = this.controller.cancel({ sessionId: args.sessionId });
+      return value.accepted === true ? { accepted: true } : { accepted: true };
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  async resolveAgent(sessionId: string): Promise<unknown> {
+    try {
+      const result = await this.controller.resolveAgent(sessionId);
+      if ("agent" in result) return result.agent;
+      throw new BridgeError("session/not-found", result.error.message ?? "agent unavailable");
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  /** Open a follow stream; resolves with the opening snapshot and then pumps frames. */
+  async subscribe(conn: MobileSink, args: { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: unknown }): Promise<{ subId: string; snapshot: SessionSnapshot }> {
+    const abort = new AbortController();
+    const request: Record<string, unknown> = {
+      address: { kind: "session", sessionId: args.sessionId },
+      assistantStream: args.assistantStream !== false,
+    };
+    const maxMessages = args.maxMessages ?? this.maxMessages;
+    if (maxMessages !== undefined) request.maxMessages = maxMessages;
+    if (args.turnWindow !== undefined) request.turnWindow = args.turnWindow;
+    let iterator: AsyncIterator<Record<string, unknown>>;
+    let first: IteratorResult<Record<string, unknown>>;
+    try {
+      iterator = this.controller.follow(request, abort.signal)[Symbol.asyncIterator]();
+      first = await withTimeout(iterator.next(), this.timeoutMs, "session/subscribe snapshot");
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+    if (first.done === true || typeof first.value !== "object" || first.value === null) {
+      throw new BridgeError("session/history-unavailable", "follow stream ended before its snapshot");
+    }
+    const frame = first.value as Record<string, unknown>;
+    if (frame.type !== "snapshot") throw new BridgeError("internal/upstream-error", "follow stream did not open with a snapshot");
+    this.subscriptionCounter += 1;
+    const subId = "s" + this.subscriptionCounter + "_" + Math.random().toString(36).slice(2, 8);
+    const snapshot: SessionSnapshot = {
+      header: frame.header,
+      cursor: Number(frame.cursor ?? 0),
+      records: (frame.records ?? []) as SessionRecord[],
+      hasMore: Boolean(frame.hasMore),
+      projections: (frame.projections ?? {}) as Record<string, unknown>,
+      ...(frame.assistantStream === undefined ? {} : { assistantStream: frame.assistantStream as SessionSnapshot["assistantStream"] }),
+    };
+    const subscription: Subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator };
+    this.subscriptions.set(subId, subscription);
+    // The opening res frame must reach the phone before any event/assistant frame.
+    setImmediate(() => {
+      void this.pump(subscription);
+    });
+    return { subId, snapshot };
+  }
+
+  private async pump(subscription: Subscription): Promise<void> {
+    try {
+      while (!subscription.abort.signal.aborted) {
+        const next = await subscription.iterator.next();
+        if (next.done === true) {
+          this.sendSubEnd(subscription, "unsubscribed");
+          break;
+        }
+        const frame = next.value;
+        if (frame.type === "event") {
+          const event = frame.event as RawSessionEvent;
+          if (typeof event?.seq === "number") {
+            if (subscription.lastSeq !== null && event.seq !== subscription.lastSeq + 1) {
+              this.sendSubEnd(subscription, "resync-required");
+              break;
+            }
+            subscription.lastSeq = event.seq;
+          }
+          this.options.onSessionEvent?.(subscription.sessionId, event);
+          const truncated = truncateEventLeaves(event);
+          const eventFrame: EventFrame = makeEventFrame({
+            subId: subscription.subId,
+            sessionId: subscription.sessionId,
+            seq: typeof event.seq === "number" ? event.seq : -1,
+            event: truncated.event,
+            ...(truncated.truncated ? { truncated: true } : {}),
+          });
+          if (!subscription.conn.send(eventFrame)) {
+            subscription.abort.abort();
+            break;
+          }
+        } else if (frame.type === "assistant-stream") {
+          const assistantFrame = makeAssistantFrame({
+            subId: subscription.subId,
+            sessionId: subscription.sessionId,
+            frame: frame.frame as AssistantInnerFrame,
+          });
+          if (!subscription.conn.send(assistantFrame)) {
+            subscription.abort.abort();
+            break;
+          }
+        }
+      }
+    } catch (error) {
+      if (!subscription.abort.signal.aborted) {
+        const wire = toWireError(mapUpstreamError(error));
+        subscription.conn.send(makeSubEnd({ subId: subscription.subId, reason: "error", message: wire.message }));
+      }
+    } finally {
+      this.subscriptions.delete(subscription.subId);
+    }
+  }
+
+  private sendSubEnd(subscription: Subscription, reason: "unsubscribed" | "resync-required" | "error"): void {
+    if (subscription.conn.send(makeSubEnd({ subId: subscription.subId, reason }))) {
+      // Keep the pump exiting; the client re-subscribes.
+    }
+  }
+
+  unsubscribe(connId: string, subId: string): Record<string, never> {
+    const subscription = this.subscriptions.get(subId);
+    if (subscription === undefined || subscription.conn.id !== connId) throw new BridgeError("stream/unknown-subscription");
+    subscription.abort.abort();
+    this.subscriptions.delete(subId);
+    subscription.conn.send(makeSubEnd({ subId, reason: "unsubscribed" }));
+    return {};
+  }
+
+  closeConnection(connId: string): void {
+    for (const subscription of [...this.subscriptions.values()]) {
+      if (subscription.conn.id !== connId) continue;
+      subscription.abort.abort();
+      this.subscriptions.delete(subscription.subId);
+    }
+  }
+
+  /** Current open subscription ids (diagnostics/tests). */
+  activeSubscriptionIds(): string[] {
+    return [...this.subscriptions.keys()];
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new BridgeError("internal/upstream-timeout", label)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+export type { ResFrame };

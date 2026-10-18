@@ -10,6 +10,16 @@
   },
   "scripts": {
     "probe": "node tools/protocol-probe/probe.mjs",
-    "typecheck": "tsc -p tsconfig.base.json --noEmit"
+    "typecheck": "tsc -p tsconfig.base.json --noEmit",
+    "probe:bridge": "node tools/bridge-probe/bridge-probe.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.22.0",
+    "selfsigned": "^5.5.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.0"
   }
 }

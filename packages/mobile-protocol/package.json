@@ -1,0 +1,10 @@
+{
+  "name": "@dsh-mobile/protocol",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "mobile/v1 protocol types, codecs and state machines",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

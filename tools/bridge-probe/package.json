@@ -1,0 +1,13 @@
+{
+  "name": "@dsh-mobile/bridge-probe",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "P1 fake-phone acceptance probe: mobile/v1 over pinned LAN TLS, sessions, streaming, idempotency, pending, revocation, DSH restart",
+  "dependencies": {
+    "ws": "^8.22.0"
+  },
+  "scripts": {
+    "start": "node bridge-probe.mjs"
+  }
+}

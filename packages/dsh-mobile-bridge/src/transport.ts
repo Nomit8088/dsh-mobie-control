@@ -1,0 +1,454 @@
+/**
+ * P1 mobile/v1 transport: HTTPS listener (pairing) + WSS listener (mobile/v1)
+ * with challenge/hello authentication, per-binding supersede, app-level ping,
+ * idle timeout and outbound backpressure (docs/protocol.md §2).
+ */
+import { createServer, type Server } from "node:https";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { WebSocket, WebSocketServer } from "ws";
+import { CLOSE_CODES, DEFAULT_LIMITS, MAX_CONNECTIONS_PER_HOST, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, PROTOCOL_VERSION, OUTBOUND_BUFFER_MAX_FRAMES } from "../../mobile-protocol/src/constants.ts";
+import { BridgeError, toWireError } from "../../mobile-protocol/src/errors.ts";
+import {
+  encodeFrame,
+  frameByteLength,
+  makeBye,
+  makeChallenge,
+  makeErrorFrame,
+  makeHelloOk,
+  makePong,
+  makeResError,
+  parseInboundFrame,
+  type BindingInfo,
+  type HelloFrame,
+  type InboundFrame,
+  type OutboundFrame,
+  type ReqFrame,
+  type ResFrame,
+} from "../../mobile-protocol/src/frames.ts";
+import type { Ed25519Identity } from "../../mobile-protocol/src/sign.ts";
+import { createChallenge, verifyHello, type AuthenticatedDevice, type ChallengeState } from "./auth.ts";
+import type { BridgeStore } from "./store.ts";
+import type { TlsMaterial } from "./types.ts";
+
+export interface TransportDeps {
+  store: BridgeStore;
+  hostIdentity: Ed25519Identity;
+  hostId: string;
+  hostName: string;
+  platform: string;
+  dshVersion: string;
+  bridgeVersion: string;
+  tls: TlsMaterial;
+  caps: readonly string[];
+  hostBootId: string;
+  bindHost: string;
+  port: number;
+  adminHost: string;
+  adminPort: number;
+  pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
+}
+
+export interface TransportCallbacks {
+  onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
+  onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
+  onClose(connection: MobileConnection, code: number, reason: string): void;
+}
+
+const CHALLENGE_TIMEOUT_MS = 30_000;
+const MAX_PAIR_BODY_BYTES = 64 * 1024;
+
+function jsonResponse(response: ServerResponse, status: number, value: unknown): void {
+  const text = JSON.stringify(value);
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  response.end(text);
+}
+
+function readBody(request: IncomingMessage, limit: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new BridgeError("transport/frame-too-large", "pairing request body too large"));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    request.on("error", reject);
+  });
+}
+
+function closeCodeFor(error: BridgeError): number {
+  switch (error.code) {
+    case "protocol/version-unsupported":
+    case "protocol/unsupported-capability":
+    case "protocol/bad-frame":
+      return CLOSE_CODES.versionUnsupported;
+    case "transport/frame-too-large":
+      return CLOSE_CODES.frameTooLarge;
+    case "transport/rate-limited":
+      return CLOSE_CODES.rateLimited;
+    case "transport/backpressure":
+      return CLOSE_CODES.backpressure;
+    case "transport/idle-timeout":
+      return CLOSE_CODES.idleTimeout;
+    case "auth/binding-revoked":
+      return CLOSE_CODES.revoked;
+    case "auth/challenge-expired":
+      return CLOSE_CODES.authTimeout;
+    default:
+      return CLOSE_CODES.authFailed;
+  }
+}
+
+export class MobileConnection {
+  readonly id: string;
+  readonly remoteIp: string;
+  readonly openedAt: number;
+  generation = 0;
+  state: "awaiting-hello" | "ready" | "closing" | "closed" = "awaiting-hello";
+  bindingId: string | undefined;
+  deviceId: string | undefined;
+  authEpoch: number | undefined;
+  private challenge: ChallengeState | undefined;
+  private challengeTimer: NodeJS.Timeout | undefined;
+  private idleTimer: NodeJS.Timeout | undefined;
+  private closedNotified = false;
+  private pendingFrames = 0;
+
+  readonly transport: MobileTransport;
+  private readonly socket: WebSocket;
+  private readonly now: () => number;
+
+  constructor(transport: MobileTransport, socket: WebSocket, remoteIp: string, now: () => number) {
+    this.transport = transport;
+    this.socket = socket;
+    this.now = now;
+    this.id = "conn_" + Math.random().toString(36).slice(2, 10);
+    this.remoteIp = remoteIp;
+    this.openedAt = now();
+    socket.on("message", (data, isBinary) => void this.handleMessage(data, isBinary));
+    socket.on("close", (code, reason) => this.handleSocketClose(code, reason.toString()));
+    socket.on("error", (error) => this.transport.log("warn", "mobile connection error: " + error.message));
+    void this.beginChallenge();
+  }
+
+  private async beginChallenge(): Promise<void> {
+    const challenge = await createChallenge(this.transport.hostIdentity, this.transport.hostId, "lan", this.now());
+    this.challenge = challenge.state;
+    this.challengeTimer = setTimeout(() => {
+      if (this.state === "awaiting-hello") this.closeWithError(new BridgeError("auth/challenge-expired"));
+    }, CHALLENGE_TIMEOUT_MS);
+    const frame = makeChallenge({
+      hostId: this.transport.hostId,
+      hostName: this.transport.hostName,
+      hostBootId: this.transport.hostBootId,
+      nonce: challenge.state.nonce,
+      issuedAt: challenge.state.issuedAt,
+      expiresAt: challenge.state.expiresAt,
+      transport: { kind: "lan" },
+      hostProof: challenge.hostProof,
+    });
+    this.send(frame);
+  }
+
+  private async handleMessage(data: WebSocket.RawData, isBinary: boolean): Promise<void> {
+    this.touchIdle();
+    if (isBinary) {
+      this.closeWithError(new BridgeError("protocol/bad-frame", "binary frames are not supported"));
+      return;
+    }
+    const text = data.toString();
+    let frame: InboundFrame;
+    try {
+      frame = parseInboundFrame(text);
+    } catch (error) {
+      this.closeWithError(error instanceof BridgeError ? error : new BridgeError("protocol/bad-frame"));
+      return;
+    }
+    try {
+      if (frame.t === "hello") {
+        await this.handleHello(frame);
+      } else if (frame.t === "ping") {
+        if (this.state !== "closed") this.send(makePong(frame.at));
+      } else if (frame.t === "bye") {
+        this.close(frame.code, frame.reason ?? "client bye", false);
+      } else if (frame.t === "req") {
+        await this.handleRequest(frame);
+      }
+    } catch (error) {
+      if (error instanceof BridgeError) this.closeWithError(error);
+      else this.closeWithError(new BridgeError("internal/bridge-error", error instanceof Error ? error.message : String(error)));
+    }
+  }
+
+  private async handleHello(frame: HelloFrame): Promise<void> {
+    if (this.state !== "awaiting-hello" || this.challenge === undefined) {
+      throw new BridgeError("protocol/bad-frame", "hello already handled");
+    }
+    const auth = await verifyHello({
+      data: this.transport.storeData,
+      hello: frame,
+      challenge: this.challenge,
+      hostId: this.transport.hostId,
+      caps: this.transport.deps.caps,
+      now: this.now(),
+    });
+    this.state = "ready";
+    this.bindingId = auth.binding.bindingId;
+    this.deviceId = auth.device.deviceId;
+    this.authEpoch = auth.binding.authEpoch;
+    if (this.challengeTimer !== undefined) clearTimeout(this.challengeTimer);
+    this.challengeTimer = undefined;
+    this.generation = this.transport.nextGeneration();
+    // Supersede any older live connection for the same binding.
+    this.transport.supersede(auth.binding.bindingId, this);
+    const binding: BindingInfo = {
+      bindingId: auth.binding.bindingId,
+      role: "operator",
+      authEpoch: auth.binding.authEpoch,
+      certificateExpiresAt: auth.certificateExpiresAt,
+      authMode: "lan-local",
+    };
+    this.send(
+      makeHelloOk({
+        hostBootId: this.transport.hostBootId,
+        generation: this.generation,
+        host: this.transport.hostDescriptor,
+        binding,
+        caps: [...this.transport.deps.caps],
+        limits: { ...DEFAULT_LIMITS },
+        time: this.now(),
+      }),
+    );
+    this.transport.callbacks.onReady(this, auth);
+  }
+
+  private async handleRequest(frame: ReqFrame): Promise<void> {
+    if (this.state !== "ready") {
+      this.send(makeResError(frame.id, new BridgeError("protocol/not-authenticated").toWire()));
+      return;
+    }
+    let response: ResFrame;
+    try {
+      response = await this.transport.callbacks.onRequest(this, frame);
+    } catch (error) {
+      response = makeResError(frame.id, toWireError(error));
+    }
+    this.send(response);
+  }
+
+  touchIdle(): void {
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (this.state === "ready") this.closeWithError(new BridgeError("transport/idle-timeout"));
+    }, DEFAULT_LIMITS.idleTimeoutMs);
+  }
+
+  send(frame: OutboundFrame): boolean {
+    if (this.socket.readyState !== WebSocket.OPEN) return false;
+    const text = encodeFrame(frame);
+    if (frameByteLength(text) > DEFAULT_LIMITS.maxFrameBytes) return false;
+    this.pendingFrames += 1;
+    if (this.pendingFrames > OUTBOUND_BUFFER_MAX_FRAMES || this.socket.bufferedAmount > OUTBOUND_BUFFER_MAX_BYTES) {
+      this.pendingFrames -= 1;
+      this.closeWithError(new BridgeError("transport/backpressure"));
+      return false;
+    }
+    this.socket.send(text, () => {
+      this.pendingFrames = Math.max(0, this.pendingFrames - 1);
+    });
+    return true;
+  }
+
+  closeWithError(error: BridgeError): void {
+    if (this.state === "closed" || this.state === "closing") return;
+    this.state = "closing";
+    this.send(makeErrorFrame(error.toWire()));
+    this.close(closeCodeFor(error), error.code, true);
+  }
+
+  close(code: number, reason: string, notify = true): void {
+    if (this.state === "closed") return;
+    if (this.state !== "closing" && notify) this.send(makeBye(code, reason));
+    this.state = "closing";
+    this.cleanupTimers();
+    try {
+      this.socket.close(code, reason.slice(0, 120));
+    } catch {
+      // Socket already gone.
+    }
+    this.state = "closed";
+    if (!this.closedNotified) {
+      this.closedNotified = true;
+      this.transport.callbacks.onClose(this, code, reason);
+    }
+  }
+
+  private handleSocketClose(code: number, reason: string): void {
+    const wasReady = this.state === "ready";
+    this.state = "closed";
+    this.cleanupTimers();
+    if (!this.closedNotified) {
+      this.closedNotified = true;
+      this.transport.callbacks.onClose(this, code, reason);
+    }
+    void wasReady;
+  }
+
+  private cleanupTimers(): void {
+    if (this.challengeTimer !== undefined) clearTimeout(this.challengeTimer);
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.challengeTimer = undefined;
+    this.idleTimer = undefined;
+  }
+
+  subscribeIdle(): void {
+    this.touchIdle();
+  }
+}
+
+export class MobileTransport {
+  readonly deps: TransportDeps;
+  readonly callbacks: TransportCallbacks;
+  private httpServer: Server | undefined;
+  private wss: WebSocketServer | undefined;
+  private readonly connections = new Set<MobileConnection>();
+  private generationCounter = 0;
+  private readonly now: () => number;
+  readonly log: (level: string, message: string) => void;
+
+  constructor(deps: TransportDeps, callbacks: TransportCallbacks, log: (level: string, message: string) => void, now: () => number = Date.now) {
+    this.deps = deps;
+    this.callbacks = callbacks;
+    this.log = log;
+    this.now = now;
+  }
+
+  get storeData() { return this.deps.store.current; }
+  get hostIdentity(): Ed25519Identity { return this.deps.hostIdentity; }
+  get hostId(): string { return this.deps.hostId; }
+  get hostName(): string { return this.deps.hostName; }
+  get hostBootId(): string { return this.deps.hostBootId; }
+  get hostDescriptor() {
+    return {
+      hostId: this.deps.hostId,
+      name: this.deps.hostName,
+      platform: this.deps.platform,
+      dshVersion: this.deps.dshVersion,
+      bridgeVersion: this.deps.bridgeVersion,
+    };
+  }
+  get caps(): readonly string[] { return this.deps.caps; }
+
+  nextGeneration(): number {
+    this.generationCounter += 1;
+    return this.generationCounter;
+  }
+
+  supersede(bindingId: string, current: MobileConnection): void {
+    for (const connection of this.connections) {
+      if (connection === current) continue;
+      if (connection.bindingId === bindingId && connection.state === "ready") {
+        connection.close(CLOSE_CODES.superseded, "superseded");
+      }
+    }
+  }
+
+  readyConnections(): MobileConnection[] {
+    return [...this.connections].filter((connection) => connection.state === "ready");
+  }
+
+  activeConnectionsForDevice(deviceId: string): MobileConnection[] {
+    return [...this.connections].filter((connection) => connection.state === "ready" && connection.deviceId === deviceId);
+  }
+
+  activeConnectionsForBinding(bindingId: string): MobileConnection[] {
+    return [...this.connections].filter((connection) => connection.state === "ready" && connection.bindingId === bindingId);
+  }
+
+  async start(): Promise<{ wsUrl: string; httpUrl: string; listenAddress: string; port: number }> {
+    const { certPem, keyPem } = this.deps.tls;
+    const httpsServer = createServer({ cert: certPem, key: keyPem }, (request, response) => void this.handleHttp(request, response));
+    const wss = new WebSocketServer({ noServer: true });
+    httpsServer.on("upgrade", (request, socket, head) => {
+      const url = request.url ?? "/";
+      if (url !== "/mobile/v1") {
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        if (this.connections.size >= MAX_CONNECTIONS_PER_HOST) {
+          try {
+            ws.close(CLOSE_CODES.rateLimited, "too many connections");
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        const remoteIp = request.socket.remoteAddress ?? "unknown";
+        const connection = new MobileConnection(this, ws, remoteIp, this.now);
+        this.connections.add(connection);
+        ws.on("close", () => this.connections.delete(connection));
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      httpsServer.once("error", reject);
+      httpsServer.listen(this.deps.port, this.deps.bindHost, () => resolve());
+    });
+    this.httpServer = httpsServer;
+    this.wss = wss;
+    const address = httpsServer.address() as AddressInfo | null;
+    const port = address?.port ?? this.deps.port;
+    const hostForUrl = this.deps.bindHost.includes(":") ? "[" + this.deps.bindHost + "]" : this.deps.bindHost;
+    this.log("info", "mobile/v1 listening on wss://" + hostForUrl + ":" + port + "/mobile/v1 (SPKI " + this.deps.tls.spkiFingerprint + ")");
+    this.log("info", "pairing admin listening on http://" + this.deps.adminHost + ":" + this.deps.adminPort + "/admin");
+    return {
+      wsUrl: "wss://" + hostForUrl + ":" + port + "/mobile/v1",
+      httpUrl: "https://" + hostForUrl + ":" + port,
+      listenAddress: this.deps.bindHost,
+      port,
+    };
+  }
+
+  private async handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const url = new URL(request.url ?? "/", "https://bridge.invalid");
+    if (request.method === "POST" && url.pathname === "/mobile/v1/pair/claim") {
+      try {
+        const bodyText = await readBody(request, MAX_PAIR_BODY_BYTES);
+        let body: unknown;
+        try {
+          body = JSON.parse(bodyText);
+        } catch {
+          throw new BridgeError("protocol/bad-frame", "pair/claim body is not JSON");
+        }
+        const value = await this.deps.pairingHandler(body, request.socket.remoteAddress ?? "unknown");
+        jsonResponse(response, 200, value);
+      } catch (error) {
+        const wire = toWireError(error);
+        jsonResponse(response, error instanceof BridgeError ? 400 : 500, { error: wire });
+      }
+      return;
+    }
+    jsonResponse(response, 404, { error: new BridgeError("protocol/not-found", "not found").toWire() });
+  }
+
+  async stop(): Promise<void> {
+    for (const connection of [...this.connections]) connection.close(CLOSE_CODES.hostRestart, "host-restart", false);
+    this.connections.clear();
+    const server = this.httpServer;
+    this.httpServer = undefined;
+    if (this.wss !== undefined) {
+      this.wss.close();
+      this.wss = undefined;
+    }
+    if (server !== undefined) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+}

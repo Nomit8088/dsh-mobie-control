@@ -1,0 +1,80 @@
+/** Frozen mobile/v1 constants (see docs/protocol.md §2–§4). */
+
+export const PROTOCOL_VERSION = "mobile/v1" as const;
+
+/** Defaults announced in hello_ok.limits; the server may narrow them. */
+export const DEFAULT_LIMITS = {
+  maxFrameBytes: 1024 * 1024,
+  pingIntervalMs: 25_000,
+  pongTimeoutMs: 10_000,
+  idleTimeoutMs: 75_000,
+  reqTimeoutMs: 15_000,
+  maxInFlight: 16,
+  pendingRetentionMs: 3_600_000,
+} as const;
+
+export interface Limits {
+  maxFrameBytes: number;
+  pingIntervalMs: number;
+  pongTimeoutMs: number;
+  idleTimeoutMs: number;
+  reqTimeoutMs: number;
+  maxInFlight: number;
+  pendingRetentionMs: number;
+}
+
+/** Capabilities the P1 bridge advertises in hello_ok (intersection with client caps). */
+export const BRIDGE_CAPABILITIES = [
+  "host/info",
+  "session/list",
+  "session/search",
+  "session/create",
+  "session/rename",
+  "session/fork",
+  "session/history",
+  "session/send",
+  "session/stop",
+  "session/subscribe",
+  "session/projections",
+  "session/assistantStream",
+  "pending/list",
+  "approval",
+  "question",
+] as const;
+
+/** WebSocket close codes reused as bye.code (protocol.md §2.8). */
+export const CLOSE_CODES = {
+  normal: 1000,
+  revoked: 4001,
+  versionUnsupported: 4002,
+  authFailed: 4003,
+  authTimeout: 4004,
+  superseded: 4005,
+  backpressure: 4006,
+  frameTooLarge: 4007,
+  idleTimeout: 4008,
+  hostRestart: 4009,
+  relayAuthSyncRequired: 4010,
+  rateLimited: 4011,
+  gatewayLinkRejected: 4012,
+  tlsRequired: 4013,
+} as const;
+
+/** Mobile->bridge frame limit; bridge->mobile limit is maxFrameBytes (1 MiB). */
+export const MAX_INBOUND_FRAME_BYTES = 256 * 1024;
+
+/** Nonce / challenge lifetime (protocol.md §3.3.1). */
+export const CHALLENGE_TTL_MS = 30_000;
+
+/** Pair code lifetime and claimed-record idempotency window (protocol.md §3.2.1/§3.2.3). */
+export const PAIR_CODE_TTL_MS = 60_000;
+export const PAIR_CLAIMED_RETENTION_MS = 120_000;
+export const PAIR_CLAIMING_TIMEOUT_MS = 30_000;
+export const PAIR_MAX_FAILURES_PER_MINUTE = 5;
+
+/** Binding certificate default validity (protocol.md §3.2.2). */
+export const BINDING_CERT_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+
+export const OUTBOUND_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
+export const OUTBOUND_BUFFER_MAX_FRAMES = 2000;
+export const MAX_CONNECTIONS_PER_HOST = 8;
