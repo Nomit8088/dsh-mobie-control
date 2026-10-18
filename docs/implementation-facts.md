@@ -401,7 +401,7 @@ bridge 新增能力，不能写成官方透传。**
    （`/connect` v2 + `$events` + `$events/result`），复用 DSH Gateway 的 first-result-wins/cancel 仲裁；
    提问的 `continued` 状态走 `ctx.userQuestions.answer`（bridge 直接调用 Host 服务），`open` 状态走 waterfall。
    pending 按「每次发生」分配 ID；`cancel` 无原因，`$events/result` ok ≠ settled，`answer()` true = 入队；
-   必须有 durable 证据才报 `settled`，否则 `closed-unconfirmed`。该方案标记为「待 P1 原型验证」。
+   必须有 durable 证据才报 `settled`，否则 `closed-unconfirmed`。✅ P1 已在真实 DSH 插件进程验证（bridge-probe R3/R4/q1-*；tools/owner-client-lab 独立复验）。
 4. **LAN 接入（P1）**：bridge 自己监听 LAN 接口（TLS，自签证书 + QR 指纹固定），设备用配对换来的
    设备凭据（配对码一次性、可吊销），不把官方 owner cookie 给手机；官方接口只在进程内 loopback 使用。
 5. **Gateway 状态权威（P3）**：安全事实在**所属 DO 的存储事务内单点提交**（授权版本 + 吊销 + 传播 outbox）；

@@ -129,7 +129,7 @@
 | A3 | 通知动作「同意/拒绝」直接处理 | 少点两层 | M | A2、通知 action | **Mi Push 通知按钮支持有限 → 降级**；后台完成 RPC 不可靠，失败需 fail-closed | P4 |
 | A4 | 审批详情（命令全文/diff/风险说明） | 敢批的前提 | M | S8、bridge enrichment | 官方帧信息有限，需 bridge 补 | P3 |
 | A5 | 提问回答（选项 + 自定义） | agent 卡住时救场 | M | `userQuestions` 投影；区分 **open / continued** | `open` 走当前 waterfall；`continued` 只能 `userQuestions.answer`（steer 新消息）；`answer()` 成功仅入队，需投影/`user-question-reply` 才确认；open→continued 是同一 pending 的阶段转换，不关闭重开；重开后从投影恢复 pending | P2 |
-| A6 | **多端审批/提问仲裁（谁有资格答）** | 避免桌面+手机抢答 | M | E2（bridge 内部 owner 事件客户端） | 复用官方 `$events` first-result-wins/cancel，bridge 与桌面是同级 owner client（⏳P1 原型验证）；**每次 pending 发生一个 ID，eventId 稳定、clientId 换代**；不用 callId 合并；取消只代表关闭，结果需 durable 证据 | P1 |
+| A6 | **多端审批/提问仲裁（谁有资格答）** | 避免桌面+手机抢答 | M | E2（bridge 内部 owner 事件客户端） | 复用官方 `$events` first-result-wins/cancel，bridge 与桌面是同级 owner client（✅ P1 已运行验证，见 P1 报告）；**每次 pending 发生一个 ID，eventId 稳定、clientId 换代**；不用 callId 合并；取消只代表关闭，结果需 durable 证据 | P1 |
 | A7 | 桌面在线时静默（不推手机） | 少打扰 | S | 桌面侧 presence 上报 | **当前没有现成的桌面在线 API**：需桌面 UI 插件上报，bridge 只能看到自己的连接；后置 | P4 |
 | A8 | 通知去重/冷却/分类 | 不轰炸 | S | Gateway/DO | 同一 pending 只推一次；遵守 Mi Push 配额 | P3 |
 | A9 | 高风险审批要求生物识别 | 防误触/丢手机 | S | Android BiometricPrompt | 增加操作成本 | P4 |

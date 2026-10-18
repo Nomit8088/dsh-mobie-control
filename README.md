@@ -101,6 +101,8 @@ pnpm install
 # bridge-probe 自行启动临时 dsh（3999）+ bridge 插件（3780）+ loopback 管理口（3781）
 # 跑完会自动 kill 并确认端口释放：
 pnpm probe:bridge
+pnpm test:unit          # 26 个单元/契约用例（无需 DSH）
+pnpm stress:pairing     # 配对并发压测（100×2/100×8 + 双设备 100 轮）
 ```
 
 > `bridge-probe` 是**假手机 Node 客户端**：Ed25519 配对、固定 SPKI 的 WSS、mobile/v1 帧、真实会话/审批/重启/吊销。

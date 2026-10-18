@@ -7,6 +7,55 @@
 ---
 ---
 
+## 2026-10-18 · P1 文档准确性修复（验收"有条件通过"项）+ 测试覆盖补强
+
+- 日期：2026-10-18
+- 范围：**docs / probe / bridge(test)**（无产品行为变更，除 rate-limit 桶缺陷外）
+- commit：`8ee0c3d`（测试/探针/脚本 + pairing 限速桶修复）；本文档所在 docs 提交见 `git log -1 -- docs/changelog.md`。
+- 触发：独立验收最终判定「P1 实现通过；文档有条件通过」，列出过期标记、过度声称、报告数字、测试覆盖缺口。
+
+### 行为变更
+
+- **修复配对失败限速桶缺陷**：失败计数按来源 IP 累积，但成功 claim 只清空 deviceId 键 → 5 次失败后同一 IP
+  的后续**合法** claim 也会被 `auth/pairing-rate-limited` 拒绝。新增提交的压测脚本（双设备 100 轮）复现后
+  修复为成功 claim 清零来源 IP，并加单测锁定（`pairing.test.mjs`）。
+- 新增 **7 个单元测试**（共 26）：配对过期 / 限速 / 成功清零；session seq 缺口 → `sub_end resync-required`
+  （且缺口事件不转发）；`REPLY_QUEUED` → `interaction/conflict`；cancel→`closed-unconfirmed` 宽限。
+- probe 新增两个**正式场景**：`q1-nosub`（无 session 订阅时提问靠投影轮询迁移/结算）、`device-revoke`
+  （device 级吊销：记录/帧 authEpoch/4001/重连/其他设备）。probe 共 **13 个场景**。
+- 新增仓库内压测脚本 `tools/bridge-probe/stress-pairing-race.mjs`（`pnpm stress:pairing`），替代不可复现的
+  `.tmp` 临时脚本；owner-client-lab 去除硬编码 `C:\Users\nomit` fallback。
+
+### 文档同步（对应验收反馈逐条）
+
+- 过期标记：protocol §2.1 P1 TLS 行、§5.3 content 映射、§7.3 answers 映射、§7.4 REPLY_QUEUED、
+  implementation-facts §H4 owner 客户端、feature-matrix A6 全部改为 ✅（并指向 P1 报告/测试）。
+- 过度声称：protocol §11.1 #6 的「限速/过期单测」与 #8 的「seq 缺口单测」现由真实测试文件支撑；
+  security §15 #4/#10 明确测试来源，并把 cancel→closed-unconfirmed 标注为**单测覆盖**（probe 只覆盖 durable settled 方向）；
+  §11.1 #3 与 §7.4 的 REPLY_QUEUED 说法统一（单测覆盖，probe 不构造）。
+- 报告数字：p1-bridge-report 修正时间戳双 Z；basic 会话数/r1 assistant 帧数改为「随环境变化 + 历史/本轮实际值」，
+  不再是旧运行数据；补充 13/13 场景与最终运行窗口。
+- changelog 旧条目中的 `.tmp` 压测脚本引用改为仓库内 `pnpm stress:pairing`。
+
+### 兼容 / 迁移
+
+- 无协议字段/配置变更；仅测试、脚本与文档。配对限速修复使合法 claim 不再被历史失败误伤。
+- `pnpm test:unit` 用例数从 19 增至 26；probe 场景从 11 增至 13。
+
+### 验证命令与实际结果
+
+```powershell
+npx tsc -p tsconfig.base.json --noEmit       # PASS
+pnpm test:unit                               # 26/26 PASS
+pnpm stress:pairing                          # same-device 100×2 / 100×8 + two-device 100：failures=0
+pnpm probe:bridge                            # 13/13 场景 PASS，exit 0（2026-10-18T15:10:17.871Z–15:11:37.988Z）
+```
+
+- 证据：`.tmp/bridge-probe/`（token 已脱敏）、[p1-bridge-report.md](./p1-bridge-report.md)、[handoff](./handoff/2026-10-18-p1-doc-accuracy.md)。
+
+
+---
+
 ## 2026-10-18 · P1 验收反馈修复（Blocking 1–3 + probe 断言/文档同步）
 
 - 日期：2026-10-18
@@ -64,7 +113,7 @@
 
 ```powershell
 pnpm test:unit                              # 19/19 PASS
-node .tmp\verify-pairing-race-loop.mjs      # parallel=2/8, 100 iterations, failures=0
+pnpm stress:pairing                          # tools/bridge-probe/stress-pairing-race.mjs，failures=0
 npx tsc -p tsconfig.base.json --noEmit       # 通过
 pnpm probe:bridge                           # 11/11 场景 PASS，exit 0
 ```

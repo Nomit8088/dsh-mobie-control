@@ -5,11 +5,13 @@
 - Node：`v24.18.0`（依赖默认 TypeScript 类型剥离）；pnpm `11.7.0`
 - 平台：Windows 11 x64（本机）
 - 代码基线：`13766a4`（feat: P1 bridge + probe）、`f7625d4`（fix: session-list 裁剪 / 超限帧显式失败）、
-  `b3bc278`（fix: 第二轮独立验收 blocking 1–3 + probe 断言/单元测试）
+  `b3bc278`（fix: 第二轮独立验收 blocking 1–3 + probe 断言/单元测试）、
+  `8ee0c3d`（test: 配对限速/seq 缺口/提问兜底/设备吊销覆盖 + 文档准确性修复配套）
 - 验收工具：`tools/bridge-probe/bridge-probe.mjs`（假手机 Node 客户端，自动拉起临时 `dsh --profile web`）
 - 结论：**P1 原型在真实 DSH 进程上通过 R1–R5 与 R6 的 LAN 部分**。第二轮独立验收反馈的 3 个 blocking
-  （提问未结算/continued 死代码、并发配对非原子、R6 只覆盖 3/8）已修复并重新验收：**11/11 场景 PASS**
-  （basic、r1–r6、q1-open、q1-continued、pair-race、multi-device），`pnpm test:unit` 19/19 PASS。
+  （提问未结算/continued 死代码、并发配对非原子、R6 只覆盖 3/8）已修复并重新验收；文档准确性反馈
+  （过期标记/过度声称/报告数字）也已修复。最终 **13/13 场景 PASS**（basic、r1–r6、q1-open、q1-continued、
+  q1-nosub、pair-race、multi-device、device-revoke），`pnpm test:unit` 26/26 PASS。
   R7（多电脑）与 R8（Gateway DO）不在 P1 范围；P2 的 App 交互/真机场景仍未做。
 
 ## 1. 交付范围（实现）
@@ -26,19 +28,21 @@
 
 ## 2. 验收矩阵（最终完整运行）
 
-运行：`pnpm probe:bridge`；第二轮修复后最终运行 `2026-10-18T14:55:55.769ZZ`–`2026-10-18T14:57:12.394ZZ`；退出码 0；证据 `.tmp/bridge-probe/`。
+运行：`pnpm probe:bridge`；最终运行 `2026-10-18T15:10:17.871Z`–`15:11:37.988Z`；退出码 0；证据 `.tmp/bridge-probe/`。
 
 | 场景 | 验收项 | 结果 | 实际证据摘要 |
 |---|---|---|---|
-| basic | 配对 + pinned TLS + challenge/hello + host/info + session/list | ✅PASS | 84 条会话；hello_ok generation/hostBootId/caps=15；配对证书验签通过 |
+| basic | 配对 + pinned TLS + challenge/hello + host/info + session/list | ✅PASS | `session/list` 通过（会话数随本机环境变化；历史运行 84、验收环境 132）；hello_ok 含 generation/hostBootId/caps；配对证书验签通过 |
 | r2 | R2 发送丢响应/幂等 | ✅PASS | 并发同 requestId 2/2 接受，其中 1 个 `duplicate:true`；durable user/message 计数=1；同 requestId 不同内容 1 ok + 1 `session/request-id-conflict` |
-| r1 | R1 断网恢复 | ✅PASS | 流式中断网（已见 chunk）；重连 snapshot cursor=21 ≥ 断前 20；live seq 连续无重复；assistant revision 每帧 +1、chunk index dense、end.index=chunk 数（phase1 2 帧、phase2 105 帧）；最终 assistant/message 唯一且含 DONE |
+| r1 | R1 断网恢复 | ✅PASS | 流式中断网（已见 chunk）；重连 snapshot cursor=21 ≥ 断前 20；live seq 连续、snapshot/live 边界正确；assistant revision 每帧 +1、chunk index dense、end.index=chunk 数（帧数随回合内容/时机变化，历史 run phase1=2/phase2=105，最终 run snapshot=22+live=5 事件、assistant/message 唯一）；最终消息含 DONE |
 | r3 | R3 后台/进程退出（模拟） | ✅PASS | 手机断开后 pending 仍在；重连 `pending/list`=1 项且 **断言收到重投帧**；答复先 `submitted`，durable `approval/decided` 后 `settled` outcome=allowed-once |
 | r4 | R4 审批竞争 | ✅PASS | 桌面先答：手机**必须**收到 durable settled（不接受 closed-unconfirmed 冒充）、outcome=allowed-once；eventId 与 mobile pendingId 的映射用 `/admin/debug` 断言；手机先答：桌面收到 cancel、手机 settled；重复 duplicate+settled、异值 conflict |
 | q1-open | 提问 open 结算 | ✅PASS | 真实 timed 提问 → `question/request(phase=open, callId)` → answer → `interaction/closed{reason:"settled", outcome.value.answers}`；`pending/list` 立即清空 |
 | q1-continued | 提问 continued | ✅PASS | timed 1s 提问超时 → **同一 pendingId** 迁移 `continued/answer` → `question/respond` 返回 `queued` → `user-question-reply` durable 证据后 settled |
 | pair-race | 配对并发 | ✅PASS | 8 路同设备同码并发：8×HTTP 200、同一 bindingId/同一证书、store 仅 1 条 binding；双设备并发：1 winner（loser `auth/pairing-code-used`） |
+| q1-nosub | 提问无订阅兜底 | ✅PASS | 不建立 session/subscribe：bridge 用 `userQuestions` 投影轮询完成 open→continued 迁移，并在 reply 后 durable settled、pending/list 清空 |
 | multi-device | 多设备 pending | ✅PASS | 两个在线设备收到同一 pending；一方答复后双方 settled；吊销设备收 `interaction/closed{revoked}` 且其他设备仍可答 |
+| device-revoke | device 级吊销 | ✅PASS | `binding/revoked{reason:device-revoked,authEpoch}`、4001 关闭、重连 `auth/binding-revoked`、binding 记录 revoked+epoch、其他设备不受影响 |
 | r6 | R6 吊销（LAN，§8.5 P1 1–5） | ✅PASS | `binding/revoked{authEpoch}`；逐请求拒绝（诊断开关下 socket 未断仍拒绝）→ 4001；答复 `interaction/revoked`；pending revoked 通知；重连 `auth/binding-revoked`；其他设备不受影响 |
 | r5 | R5 DSH 重启 | ✅PASS | TLS/设备身份持久（tlsFp 不变）；hostBootId 换代；旧 pendingId 消失、答复 `interaction/unknown-pending`；重启后 session/list 正常 |
 
@@ -95,6 +99,8 @@ Invoke-RestMethod http://127.0.0.1:3781/admin/pair/new
 4. owner 客户端重连竞态（首连失败同时触发外部重试与内部重连）→ 单飞 connect + 每次重连重新换 v2 cookie。
 5. 审批 durable outcome 多层嵌套 → `{value:{value:{value:...}}}`；统一为单层。
 6. 桌面先答时立即 `closed-unconfirmed` 会错过 durable 证据 → 增加 3s 宽限；probe R4 验证可 settled。
+7. 文档准确性复审发现：配对失败计数按 IP 累积但成功 claim 未清空该 IP 桶 → 5 次失败后可能误伤后续合法 claim（`stress-pairing-race.mjs` 双设备 100 轮复现）；修复为成功 claim 清零来源 IP 并补单测。
+8. 过期标记/过度声称/报告旧数据按验收反馈逐条修正；新增 `q1-nosub`、`device-revoke` 正式场景与配对压测脚本。
 
 ## 6.5 第二轮独立验收反馈修复（blocking 1–3）
 
@@ -119,6 +125,7 @@ evidence token 泄露、bridge 启动日志打印配对码；新增 `pnpm test:u
 - 管理 API loopback 无额外鉴权；单用户桌面假设。
 - 真机 LAN（Wi-Fi 防火墙/AP 隔离）、Android/Hermes、后台冻结/Doze 未验证。
 - 未测试大事件（>1 MiB 单事件）截断策略的端到端效果；未做弱网/高并发压测（多设备并发仅 2 设备场景）。
+- 审批 durable 证据仍按 `sessionId + toolName/callId` 匹配（非精确 eventId）；同一会话两个同工具审批**并发**时匹配存在残余风险（当前 R4 只有一个 pending），建议后续补「双审批并发」用例。
 - 伪造 hostProof/错误 hostId 的手机侧拒绝未单独注入（probe 用真实 hostProof 验证）；security §15 #2 记 ◐。
 - probe 使用默认 DSH profile（会创建测试会话，污染用户会话列表）；未做独立 `DSH_HOME` 隔离。
 - `bridge-probe` 首次 TLS pin 失败路径未在 probe 内构造（tls-lab 已单独验证 pin 不匹配时不会完成 WS 握手）。

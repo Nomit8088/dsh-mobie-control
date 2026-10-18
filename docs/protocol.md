@@ -126,7 +126,7 @@
 
 | 场景 | 传输 | TLS | 证书 | 状态 |
 |---|---|---|---|---|
-| P1 产品路径（LAN） | WSS，bridge 自有监听器 | TLS 1.2+ | 自签证书，手机按 QR 里的 SPKI 指纹固定 | ⏳ 待 P1 原型 |
+| P1 产品路径（LAN） | WSS，bridge 自有监听器 | TLS 1.2+ | 自签证书，手机按 QR 里的 SPKI 指纹固定 | ✅已运行验证（tls-lab pin 正/误 + bridge-probe pinned WSS R1–R6） |
 | P3 产品路径（外网） | WSS → Gateway；Gateway 出站 WSS → bridge | TLS 1.2+ | Gateway 用公网 CA 证书；Gateway↔bridge 用 worker 凭据 + TLS | ⏳ P3 |
 | 开发/测试 | `ws://127.0.0.1:<port>` 仅限本机测试客户端 | 无 | 无 | 允许；**不得**用于真机产品 |
 
@@ -777,7 +777,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - `mode`：`queue` ⇒ 官方 `agent.followup`（排队）；`steer` ⇒ 官方 `agent.steer`（打断并引导）。
   **`steer` 不是取消**；要停止当前回合用 `session/stop`。UI 必须把这两个动作分开。
 - `content`：v1 只承诺 `{"type":"text","text":"..."}`；`content` 映射到 DSH `PromptContentPart` 的细节
-  待 P1 原型核对 ⏳（`implementation-facts.md` §A4 只确认了 `PromptContentPart[]` 类型，未列 part 字段）。
+  已由 P1 实测：bridge 发送 `{type:'text',text}`，真实 prompt/回合正常（R1/R2/q1-*）。✅已运行验证。
 - 忙态/非法附件由官方映射为 `session/agent-busy` / `session/attachment-invalid`（§A4），bridge 原样转成错误码。
 - `clientTimeZone` 可选；bridge 透传，用于 DSH 的时间上下文。
 
@@ -1144,7 +1144,7 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
   `cancelled`/`unavailable` 是 DSH 侧产生的结局，不是手机可上报的值。
 - `answers[].id` 必须匹配 `question/request` 里的问题 id；`selected` 是选项 **label** 数组
   （与官方 `AskUserQuestionAnswerItem.selected` 语义一致；`multiSelect:false` 时长度 ≤1）；
-  `custom` 可选。与官方 `{answers:[{id, selected, custom?}]}` 的字段/类型映射待 P1 核对 ⏳。
+  `custom` 可选。与官方 `{answers:[{id, selected, custom?}]}` 的字段/类型映射已由 P1 实测（q1-open/q1-continued 的 durable answers 回读）。✅已运行验证。
 - 成功响应（**表示「已提交」，不等于已结算**）：
 
 ```jsonc
@@ -1181,7 +1181,8 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
   - bridge 注册表里已有该 `pendingId` 的答复记录且来自同一设备 ⇒ **幂等成功** `settleState:"queued"`（若已确认则
     `"settled"`），不重复调用；
   - 无本地记录但官方拒绝（可能被桌面/其它客户端回答）⇒ `interaction/unavailable` 或
-    `interaction/conflict`（依据 `REPLY_QUEUED` 的就近投影是否已关闭，P1 原型核对 ⏳）。
+    `interaction/conflict`。`REPLY_QUEUED` 的映射已实现并由 `pending.test.mjs` 单测覆盖（→ `interaction/conflict`）；
+    probe 主路径只覆盖正常回答，不构造 REPLY_QUEUED。✅映射已实现（单测）
 - **`open → continued` 是同一 pending 的阶段转换，不是「关闭后重开」**：
   - 当 timed 问题超时/无人 claim、投影把该 call 标成 `continued`（§B5）时，bridge 若仍能关联原
     `pendingId`，应广播 `question/request {phase:"continued", answerPath:"answer"}`（携带同一 `pendingId`），
@@ -1683,12 +1684,12 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 |---|---|---|
 | 1 | ✅已运行验证 | 插件内 loopback owner 客户端：`$events` ready、approval 答复、桌面/手机双向仲裁（R3/R4/r6；独立 lab 亦验证） |
 | 2 | ✅已运行验证 | 审批与提问答复全链路；`cancel` 不判结果；重复/迟到 result；DSH 重启旧句柄失效（R3/R4/R5/q1-*） |
-| 3 | ✅已运行验证（attachWait 除外） | timed 提问 open→continued 迁移、`userQuestions.answer`、`REPLY_QUEUED` 冲突映射（q1-continued）；timed 前台 `attachWait` 认领未实现，不声称支持 |
+| 3 | ✅已运行验证（attachWait 除外） | timed 提问 open→continued 迁移、`userQuestions.answer`（q1-continued/q1-nosub）；`REPLY_QUEUED`→`interaction/conflict` 由 `pending.test.mjs` 单测；timed 前台 `attachWait` 认领未实现，不声称支持 |
 | 4 | ✅已运行验证 | R1：assistant revision/index/end.index、committed/abandoned 规则；真实回合抓帧 |
 | 5 | ✅已运行验证 | tls-lab（pin 正确/错误、无握手）+ bridge-probe（pinned WSS 全链路） |
-| 6 | ✅已运行验证 | 并发 claim（unit 8 路 + probe pair-race）、同设备幂等同证书、不同设备单赢家、限速/过期逻辑单测 |
+| 6 | ✅已运行验证 | 并发 claim（unit 8 路 + probe pair-race）、同设备幂等同证书、不同设备单赢家；限速/过期/成功清零由 `pairing.test.mjs` 单测，另 `tools/bridge-probe/stress-pairing-race.mjs`（100×2/100×8 + 双设备 100 轮）压测 |
 | 7 | ✅已运行验证 | multi-device 场景：广播两设备、一方答复双方 settled；吊销设备收 revoked、其他设备可答 |
-| 8 | ✅已运行验证 | R1 断网重连 snapshot/seq/assistant baseline；R5 DSH 重启；seq 缺口→`sub_end resync-required` 代码路径单测 |
+| 8 | ✅已运行验证 | R1 断网重连 snapshot/seq/assistant baseline；R5 DSH 重启；seq 缺口→`sub_end resync-required` 由 `sessions.test.mjs` 单测（gap 不转发、连续事件正常转发） |
 | 9 | ⏳未验证 | Android/Hermes |
 | 10 | ⏳未实现 | P3 |
 | 11 | ⏳未实现 | P3 推送 |

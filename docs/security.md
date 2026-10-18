@@ -593,13 +593,13 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 | 1 | 明文 `ws://` 被客户端拒绝；TLS pin 错误时中止且不发送设备身份 | ✅（tls-lab 23/23：pin 错误零 WS upgrade；bridge-probe pinned WSS） | ☐ |
 | 2 | 伪造 `challenge.hostProof`/错误 `hostId` 被手机拒绝 | ◐（probe 用配对 hostPubKey 验真实 hostProof；伪造场景未单独注入，⏳） | ☐ |
 | 3 | 错误设备签名/nonce 重放/过期 nonce 被 bridge 拒绝 | ✅（unit：forged proof / nonce mismatch / expired challenge / epoch / revoked） | ☐ |
-| 4 | 配对码：过期、重复使用、并发 claim、错误码限速、claim 响应丢失后同公钥幂等重试；`available→claiming→claimed` 中间态可见/可恢复 | ✅（并发 8 路同设备=1 binding/同证书；双设备并发单赢家；reviewer 压测 100×2/100×8 failures=0；限速逻辑单测） | ☐ |
+| 4 | 配对码：过期、重复使用、并发 claim、错误码限速、claim 响应丢失后同公钥幂等重试；`available→claiming→claimed` 中间态可见/可恢复 | ✅（并发 8 路同设备=1 binding/同证书；双设备并发单赢家；`pairing.test.mjs` 覆盖过期/限速/成功清零；`stress-pairing-race.mjs` 100×2/100×8+双设备 100 轮 failures=0） | ☐ |
 | 5 | `authEpoch` 不匹配连接被拒；版本变更后旧证书不能重连 | ✅（hello.unit epoch-mismatch；R6 吊销后重连 auth/binding-revoked；逐请求 epoch 检查单测） | ☐ |
 | 6 | 吊销：旧连接被关闭、逐请求检查拒绝、pending 撤销、重连被拒（`protocol.md` §8.5 全 8 条） | ✅ P1 1–5（bridge-probe r6：撤销记录+epoch、4001、逐请求拒绝、pending/revoked 通知、interaction/revoked、重连拒绝）；#6/#7 P3；#8 App P2 | ☐ |
 | 7 | P3：JWT 过期/伪造被拒；refresh 必须设备签名；吊销后 Gateway 拒发 token | — | ☐ |
 | 8 | P3：`auth/sync` 失败时 relay fail-closed；**gateway-managed LAN 在租约到期后关闭**（不是无限可用）；`offline-lan` 模式明确显示「待同步」 | — | ☐ |
 | 9 | P3：`link/revalidate` 到期未通过时 link 被关闭（时间界限测试） | — | ☐ |
-| 10 | 审批/提问答复：`submitted/queued/settled/closed-unconfirmed` 状态正确；重复答复幂等、异值 conflict、`kind:'rejected'` 不显示成用户拒绝、`cancel` 不被当成「桌面已答」 | ✅（r4 双向仲裁 durable settled、重复幂等、异值 conflict、cancel→closed-unconfirmed 路径；q1-open/q1-continued 提问 settled） | ☐ |
+| 10 | 审批/提问答复：`submitted/queued/settled/closed-unconfirmed` 状态正确；重复答复幂等、异值 conflict、`kind:'rejected'` 不显示成用户拒绝、`cancel` 不被当成「桌面已答」 | ✅（r4 双向仲裁 durable settled、重复幂等、异值 conflict；q1-open/q1-continued/q1-nosub 提问 settled；`cancel→closed-unconfirmed` 由 `pending.test.mjs` 单测覆盖，probe 只覆盖 durable settled 方向） | ☐ |
 | 11 | 存储检查：secure-store 中无明文、日志无 token/内容、QR 不落日志 | ◐（probe evidence token 已脱敏、bridge 启动不再打印配对码/URI；host/TLS 私钥仍以 0600 文件存放在 `$DSH_HOME/mobile-bridge` ⏳） | ☐ |
 | 12 | 通知 payload 不含内容/命令/密钥；deep link 参数校验 | — | ☐ |
 | 13 | Gateway 日志/存储抽查：无会话内容、无 token、无配对码（代码审查+日志样本） | — | ☐ |
