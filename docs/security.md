@@ -624,3 +624,38 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 
 > 标记说明：✅源码确认 / ✅已运行验证 / ⏳待验证 / 【协议定义】/【P2】【P3】与 `protocol.md` §0.1 一致。
 > 本文不引入未核实的 DSH 行为断言；凡涉及 DSH 的结论均以上述事实文档节号为据。
+
+---
+
+## 17. P1 原型实现安全状态（2026-10-18）
+
+> 本节只记录 P1 原型（LAN + Host bridge）实际落地后的安全状态，作为 P2/P3 的起点；
+> 不改变 §1–§16 的威胁模型与 P3 结论。证据见 [p1-bridge-report.md](./p1-bridge-report.md)。
+
+### 17.1 ✅已运行验证的安全性质
+
+- **TLS + SPKI 固定**：bridge 监听 `wss://<lan-ip>:<port>/mobile/v1`（TLS 1.2+，自签 10 年证书）；
+  probe 在 TLS 层校验证书 SPKI SHA-256（base64url），pin 不匹配时主动断开，未发送任何设备身份帧。
+- **配对**：一次性码（Crockford Base32 8 字符 / 40 bit / 60s），`available→claiming→claimed` 原子状态机；
+  同设备同码重试幂等返回同一绑定证书；不同公钥复用已用码被拒（`auth/pairing-code-used`）；限速 5 次/IP/分钟。
+- **设备认证**：challenge（hostProof）→ hello（设备 Ed25519 签名绑定 nonce + hostId + deviceId + bindingId + authEpoch）→ hello_ok；
+  authEpoch 严格相等；绑定证书由主机身份密钥签名（证书链信任根 = QR 中的 hostPubKey）。
+- **吊销**：`POST /admin/revoke` 原子写 `revokedAt` + `authEpoch++`；现有 WS 先收 `binding/revoked` 再以 4001 关闭；
+  重连被 `auth/binding-revoked` 拒绝；其他设备不受影响（probe R6 实测）。
+- **权限**：手机只能访问 mobile/v1 白名单方法；官方 owner cookie 仅存在于 bridge 进程内的 loopback 客户端，
+  从未下发给手机（probe 只拿到设备绑定证书）。
+- **不暴露官方 API 到 LAN**：官方 Web 服务仍只监听 loopback；bridge 自建监听器。
+- **审批语义防火墙**：`kind:'rejected'` 不会被映射成用户拒批；`cancel` 帧不被当成结果；
+  无 durable 证据时只报 `closed-unconfirmed`（probe R4 覆盖桌面先答/手机先答两个方向）。
+
+### 17.2 实现选择与已知限制（⏳）
+
+- **主机身份私钥 / TLS 私钥**存放在 `$DSH_HOME/mobile-bridge/bridge-state.json`，文件以 0600 写入（POSIX best-effort）；
+  Windows 上依赖用户目录 ACL，**未接入 DSH credentials provider / OS keystore**；⏳ P2 前必须迁移或明确接受。
+- **管理 API 无鉴权**：`127.0.0.1:<adminPort>/admin` 仅依赖 loopback + 单用户桌面假设；
+  恶意本机进程仍可签发配对码/吊销设备。⏳ P2 增加桌面侧确认或本机能力鉴权。
+- **审计**：P1 只有 admin 诊断日志环（内存、非持久）；正式审计日志（设备/方法/审批结果、脱敏）尚未实现 ⏳。
+- **密钥轮换**：TLS 证书轮换=重新配对（P1 无平滑轮换）；绑定证书 180 天到期=重新配对（P2 再议续期）。
+- **重放防护**：challenge nonce 30s 一次性、每连接独立；未实现跨连接全局 nonce 缓存（P3 的 connection generation 方案另行设计）。
+- **第三方测试副作用**：bridge-probe 使用本机默认 DSH profile（未隔离 `DSH_HOME`），会在用户会话列表中产生测试会话；
+  这是测试工具的已知副作用，⏳ 后续用独立 profile/home 隔离。

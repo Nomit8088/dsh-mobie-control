@@ -1723,3 +1723,87 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 - 主设计文档（正在重写，其旧 §4.2 协议草案以本文为准）：[native-mobile-remote-design.md](./native-mobile-remote-design.md)
 - 功能取舍：[feature-matrix.md](./feature-matrix.md)
 - 视觉规范（与协议无关，App 渲染参考）：[mobile-ui-style.md](./mobile-ui-style.md)
+
+---
+
+## 14. P1 原型实现裁决与补充（2026-10-18）
+
+> 本节记录 P1 原型（`packages/mobile-protocol` + `packages/dsh-mobile-bridge` + `tools/bridge-probe`）
+> 在真实 DSH `0.2.1-rc.2` 上落地时，对前文未定/歧义处的**实现裁决**。凡与前面条款冲突，以本节为准；
+> 后续 App/Gateway 实现必须按本节生成/校验，不要各自发明。证据见 [p1-bridge-report.md](./p1-bridge-report.md)。
+
+### 14.1 配对载荷与签名规范化（补 §3.2.1/§3.3.4）
+
+- **QR URI 编码**：`dshmobile://pair/v1?` + `URLSearchParams`，参数按 `v,u,h,hn,hk,fp,c,exp` 顺序；
+  值做标准 URL 编码（`/` → `%2F`，空格 → `+`）。手填/裸字段形式不属于 P1 支持范围。
+- **配对码签名输入**使用 QR/展示形式（`XXXX-XXXX`，含连字符）；哈希/比较时先规范化（大写、去分隔符）。
+- **nonce / 签名编码**：nonce 是 32B 随机数的 base64url（无 padding）**文本**；签名输入为 UTF-8 文本
+  （`DSHMOBILE-*` 前缀 + LF + 字段，字段值就是 wire 上的文本/十进制数字），签名输出 Ed25519 raw 64B 的
+  base64url（无 padding）。不额外加入长度前缀/二进制 nonce。
+- **绑定证书签名输入**：§3.2.2 的固定字段序 JSON（无空白、无额外字段）+ `DSHMOBILE-CERT-V1\n` 前缀；
+  `hostPubKey`/`devicePubKey` 用 base64url 文本。
+- **配对码/claim 记录持久化**：P1 bridge 把 `available/claiming/claimed` 记录写入 `bridge-state.json`，
+  因此 bridge 重启后同设备同码重试仍可接续（比 §3.2.3「未持久化则不可恢复」更强）；claimed 证书与结果同事务落盘。
+
+### 14.2 P1 管理入口（补 §2.2/§3.2.1 的缺失）
+
+- bridge 在 **loopback** 起管理 HTTP：`http://127.0.0.1:<adminPort>/admin`（默认 3781，只接受 127.0.0.1/::1）：
+  - `GET /admin/info`：host 描述、hostPubKey、tlsFp、wsUrl、caps、pending 状态；
+  - `GET|POST /admin/pair/new`：签发配对码，返回 `{code, expiresAt, pairingUri, qr}`；
+  - `GET /admin/bindings`、`POST /admin/revoke {bindingId|deviceId}`；
+  - `GET /admin/debug`（诊断/日志环）与 `GET /admin/health`。
+- 管理面**不是** mobile/v1，不在 LAN 监听；桌面端（P2+ 的 Host UI/CLI）从 loopback 读取二维码/吊销。
+- P1 **不支持手填短码配对**：claim 需要 hostId/hostPubKey/tlsFp，这些只能由 QR 提供；手填留给后续阶段。
+
+### 14.3 帧上限与 caps（补 §2.4/§3.3.2/§3.5）
+
+- C→S 帧仍限制 256 KiB，超限按 `transport/frame-too-large` + `bye 4007` 处理；`hello_ok.limits.maxFrameBytes`
+  只描述 **S→C** 上限（1 MiB）。客户端必须自行约束上行；bridge 不接受超过 256 KiB 的入站帧。
+- `hello.caps` 是客户端**要求**的能力集合；其中任何一项 bridge 未启用 ⇒ `protocol/unsupported-capability` + `bye 4002`。
+- `hello_ok.caps` 是 bridge **启用**集合；客户端只使用双方交集（不额外下发交集字段）。
+- S→C 超出 1 MiB 的帧不得静默丢弃：bridge 关闭连接（`4006 backpressure`/resync），客户端重订阅。
+  session/list 的投影被裁剪到 `{kind,asOfSeq,values:{title?}}`（§5.1 允许裁剪），避免 70+ 会话列表超限；
+  订阅持久事件按 §6.2 只截断长叶子并置帧级 `truncated`。
+
+### 14.4 握手与吊销补充（补 §3.3/§3.6/§8）
+
+- `hello` 校验顺序固定：`v` → nonce 匹配/未过期 → `hostId` → proof.alg → binding 存在 → deviceId 匹配 →
+  未吊销 → 证书未过期 → `authEpoch` 严格相等 → caps 子集 → 设备签名。失败按 §3.6 错误码映射关闭码。
+- **pin 失败在客户端 TLS 层**：服务端没有可用 WS 连接，因此 `4013 tls-required` 在 P1 不会被 bridge 发出；
+  客户端本地报 `auth/tls-pin-mismatch` 并按安全错误处理（不降级）。4013 仅保留给未来可观测的明文/TLS 场景。
+- 吊销生效（P1）：bridge `POST /admin/revoke` 在同一 store 写入中置 `revokedAt` 并 `authEpoch++`；
+  主动关闭该 binding/device 的现有 WS（先发 `binding/revoked`，再 `bye 4001`）；重连 `hello` 返回
+  `auth/binding-revoked` 并关闭；其他设备不受影响。已提交的审批/提问以 `interaction/closed{reason:'revoked'}` 关闭。
+- `hostBootId` 每次 bridge 进程启动随机生成；`generation` 在同一进程内只在 `hello_ok` 时单调递增，
+  **每次新 WS 都是新 generation**（即使 hostBootId 不变）。
+
+### 14.5 Pending 与 durable 证据（补 §7）
+
+- `approval/request` 的 `displayReason` 在 DSH 是本地化对象（en/zh…），v1 字段是 string；P1 bridge 只在它是
+  string 时下发，否则省略（不透传 `[object Object]`）。
+- `question/request.callId` 取自 DSH 请求的 `wait.callId`；open 且非 timed 的提问可能没有 callId，P1 用空串展示，
+  `phase:"continued"` 的提问一定有真实 callId（否则返回 `interaction/answer-path-mismatch`）。
+- waterfall 的 `agentId` 就是 `sessionId`（`Agent.id === SessionId`），v1 帧仍分两个字段以便未来演进。
+- **结算证据**：P1 订阅流中可读到 `approval/asked` + `approval/decided` 审计对；bridge 以 `sessionId + toolName/callId`
+  匹配后把 `submitted` 升级为 `settled`，`outcome` 为 `approval/decided` 的 outcome 原值（`allowed-once`/`rejected`/…）。
+- 收到 Gateway `cancel` 帧不得立即判结果：P1 保留 3s 宽限等 durable 证据；无证据则 `closed-unconfirmed`（external:true）。
+- `interaction/closed.outcome` 统一为 `{value: <原始 outcome>}`（例如 `{value:"allowed-once"}`，不要多层嵌套）。
+- `bridge-restarted` 在「bridge 重启后」实际不可达（旧注册表随进程消失，新注册表没有旧 pending 的句柄）；
+  该 reason 保留给未来的持久化 pending 实现。当前 App 对旧卡片的解释依据 `host-restarted`/`pending/list` 对账。
+
+### 14.6 会话/订阅补充（补 §5/§6）
+
+- `SessionSummary` 的 `title` 由 `projections.values.title` 合成；bridge 裁剪 projections 后仍下发 `title` 字段。
+- `session/subscribe` 对冷会话会激活 Agent（官方 follow 的行为）；bridge 不额外阻止，客户端应知道订阅有副作用。
+- 上游 `cursor+1` 之外出现 seq 缺口/跳号时 bridge 发 `sub_end {reason:'resync-required'}` 并结束该订阅，
+  不补发、不猜测；客户端重新 subscribe。assistant revision/index 的 rebaseline 责任在客户端（bridge 只转发）。
+- `session/send` 幂等：bridge 维护（a）in-flight 表（同键请求共享结果 + 内容哈希）与（b）60s「已接受」表
+  （同键不同内容 ⇒ `session/request-id-conflict`；同内容重复 ⇒ `accepted:true, duplicate:true`，不再调用 DSH）。
+  这是 bridge 对官方「按 requestId 查重」窗口的补强，跨 bridge 崩溃仍不承诺 exactly-once（§4.4 不变）。
+
+### 14.7 兼容与迁移
+
+- v1 是新增协议，无旧数据迁移；bridge 状态文件 `bridge-state.json`（version=1）首次启动生成。
+- 依赖：Node >= 22.18（本机验证 24.18.0，依赖默认类型剥离）；DSH 0.2.1-rc.2（`peer` 范围待 P2 收紧）；
+  pnpm 11；TLS 证书/主机密钥持久化在 bridge dataDir（默认 `$DSH_HOME/mobile-bridge`）。
+- 重新生成 TLS 证书会使旧手机 pin 失效 = 必须重新配对；换 LAN IP 不影响 pin（身份由 SPKI+hostPubKey 固定）。

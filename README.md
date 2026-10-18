@@ -47,6 +47,9 @@ Android App ⇄(WSS)⇄ Cloudflare Gateway（Workers + Durable Objects + D1）�
 - 功能取舍表：[docs/feature-matrix.md](docs/feature-matrix.md)
 - 视觉规范（Neumorphism）：[docs/mobile-ui-style.md](docs/mobile-ui-style.md)
 - 阶段 0 协议事实验证报告：[docs/p0-probe-report.md](docs/p0-probe-report.md)
+- **P1 验收报告**：[docs/p1-bridge-report.md](docs/p1-bridge-report.md)
+- **变更记录（追加式）**：[docs/changelog.md](docs/changelog.md)
+- **会话交接索引**：[docs/handoff/README.md](docs/handoff/README.md)
 
 ## 当前进度
 
@@ -59,12 +62,13 @@ P2 Android App LAN MVP → P3 Cloudflare Gateway + 多电脑切换 + 小米推�
   `session/follow` 空闲会话 snapshot cursor=2086/records=735 → `session/control` baseline）。
   只覆盖 Node 客户端与空闲会话，**未验证** Android/Hermes、运行中 token 流、prompt/cancel、审批回答、
   断线恢复、多端仲裁、Host 插件与 Gateway——见 [p0 报告](docs/p0-probe-report.md)。
-- [ ] **阶段 1：Host 适配原型（bridge）+ LAN 设备鉴权 + 可靠性闭环**
-  - `packages/mobile-protocol` 类型 + `dsh-mobile-bridge`：LAN TLS 监听、配对/设备证书/吊销、
-    `ctx.sessionController` 适配、事件流、内部 loopback 官方 owner 客户端转发审批/提问；
-  - 断线恢复（follow snapshot + history + assistant baseline）、prompt `requestId` 幂等、
-    审批/提问多端竞争（复用 `$events` first-result-wins/cancel）；
-  - 用 **`tools/bridge-probe`（假手机 Node 测试客户端）** 在真实 DSH 上闭环验收 R1–R5 与 R6（LAN 部分）。
+- [x] **阶段 1：Host 适配原型（bridge）+ LAN 设备鉴权 + 可靠性闭环（2026-10-18 原型通过）**
+  - `packages/mobile-protocol`（帧/错误码/签名上下文/证书/QR/方法类型）+ `packages/dsh-mobile-bridge`（Host 插件）：
+    LAN TLS（SPKI 指纹固定）、Ed25519 配对与绑定证书、challenge/hello、`ctx.sessionController` 适配、
+    原始持久事件 + assistant 帧转发、内部 loopback 官方 owner 客户端转发审批/open 提问、LAN 吊销、loopback 管理 API；
+  - prompt `requestId` 在途合并 + 60s 已接受幂等表；审批 durable 证据（`approval/asked`+`approval/decided`）结算；
+  - **`tools/bridge-probe`（假手机 Node 客户端）在真实 DSH 上 R1–R5 + R6（LAN）全部通过**；详见
+    [P1 验收报告](docs/p1-bridge-report.md) 与 [变更记录](docs/changelog.md)。
 - [ ] **阶段 2：Android App LAN MVP** —— Expo/RN：扫码/手填配对、设备列表/切换基础、
   会话列表/聊天/流式渲染/审批提问卡、断网恢复、凭据安全存储；真机过 R1–R5、R7（LAN 双电脑）
 - [ ] **阶段 3：Cloudflare Gateway + 多电脑切换 + 小米推送** —— 外网中转、enrollment/配对/presence、
@@ -87,6 +91,18 @@ node tools/protocol-probe/probe.mjs "http://127.0.0.1:3999/?token=..."
 > `/api/remote.mux` 的 `$events` ready → `session/follow` 快照 → `session/control` baseline。
 > 它不是 App 产物、不是产品接入方式，也不证明 Android 端或桥接方案可行；
 > 正式接入走 bridge `mobile/v1` + LAN 设备证书（P1）/ Gateway（P3）。
+
+### 快速验证（阶段 1 · P1 原型）
+
+```powershell
+pnpm install
+# bridge-probe 自行启动临时 dsh（3999）+ bridge 插件（3780）+ loopback 管理口（3781）
+# 跑完会自动 kill 并确认端口释放：
+pnpm probe:bridge
+```
+
+> `bridge-probe` 是**假手机 Node 客户端**：Ed25519 配对、固定 SPKI 的 WSS、mobile/v1 帧、真实会话/审批/重启/吊销。
+> 输出矩阵为 R1–R6（LAN 部分），证据在 `.tmp/bridge-probe/`；报告见 [docs/p1-bridge-report.md](docs/p1-bridge-report.md)。
 
 ## 目录
 

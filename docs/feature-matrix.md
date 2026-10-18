@@ -209,6 +209,25 @@
 > 设计 §5.4 的 P2 门槛：P2 完成时至少 R1–R5、R7 在真机通过，R6 在 LAN 路径通过；
 > R7 依赖 App 双机场景，不在 P1 验收范围；R8 与 R6 的 Gateway 语义在 P3 验证。
 
+**P1 实现状态（2026-10-18，真实进程验证）**
+
+> 验收工具：[`tools/bridge-probe`](../tools/bridge-probe/bridge-probe.mjs)（假手机 Node 客户端，真实 `dsh --profile web` + bridge 插件）。
+> 报告：[docs/p1-bridge-report.md](./p1-bridge-report.md)（含命令、实际输出摘要、未验证项）。
+
+| 验收项 | 状态 | 说明 |
+|---|---|---|
+| R1 断网恢复 | ✅已运行验证（P1 wire 级） | 流式中断网→重连→新 snapshot：seq 连续、assistant revision/index/end.index 合规、最终消息不丢不重 |
+| R2 发送丢响应 | ✅已运行验证 | 并发同 requestId 只入队一次；不同内容被拒（bridge 在途+60s 已接受幂等表） |
+| R3 后台/进程退出 | ✅已运行验证（模拟） | 手机断开后 pending/list + 重投恢复；答复后 durable 证据才 settled |
+| R4 审批竞争 | ✅已运行验证 | 桌面先答→durable settled；手机先答→桌面收 cancel、手机 settled；重复/冲突答复正确 |
+| R5 DSH 重启 | ✅已运行验证 | TLS/设备身份持久、hostBootId 换代、旧 pendingId 失效、重连可用 |
+| R6 吊销（LAN 部分） | ✅已运行验证 | active WS 4001 关闭、重连被拒、其他设备不受影响 |
+| R7 多电脑隔离 | 未做 | P2（App 双电脑） |
+| R8 Gateway DO | 未做 | P3 |
+
+其余 P1 范围（E1/E2/E4a/E5/E6/E7/E9 的 LAN 部分、C1、C2 的 bridge 侧、N3 协议/模拟、A6）均已实现并随报告给出证据；
+P2 的 App 交互、扫码 UX、真机断网/双电脑仍待做。注意：P1 的 R1 是协议 wire 级验证，不等于手机 reducer/UI 正确（P2 用真实会话对拍 S29）。
+
 ---
 
 ## 10. 依赖关系（先做什么）

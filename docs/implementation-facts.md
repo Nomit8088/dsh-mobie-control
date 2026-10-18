@@ -441,3 +441,23 @@ bridge 新增能力，不能写成官方透传。**
 | 4 | 原始事件裁剪与展示契约缺失 | **属实（设计缺口）** | snapshot/history 返回原始 `SessionPage.records`（`types.d.ts:533–537`），官方 surface 事件依赖 `surfaceOp/sourceEventSeqs` 做 append/replace；直接裁剪会破坏还原。已明确 v1 = 原始事件 + 手机 reducer（protocol §6.2.1、design §4.3.1）。 |
 | 5 | Cloudflare「D1+DO 原子更新」自相矛盾；分区时 LAN 不受吊销影响 | **属实（设计矛盾）** | 旧设计同时写「D1+DO 原子」与「DO 提交、D1 异步镜像」，二者不能同时成立；LAN 与 Gateway 分区时本地无新吊销版本。已改为 DO 单事务唯一提交点 + D1 单调幂等投影 + LAN 授权租约/`offline-lan` 显式降级（design §4.7/§4.8、security §6–§7、protocol §8.4/§8.5）。 |
 | 6 | P3 relay TLS 指纹校验会误拒 | **属实** | 旧 protocol §3.3.1 无条件要求 TLS SPKI == 主机绑定 `tlsFp`，但 relay 的手机 TLS 对端是 Gateway。已改为按 transport 分支：LAN 校主机 SPKI；relay 校 Gateway CA/主机名 + 主机 `hostPubKey` proof（protocol §3.3.1、security §4.2）。 |
+
+---
+
+## J. P1 原型新增核实（2026-10-18，Host bridge + bridge-probe）
+
+> 本轮在**真实 `dsh --profile web` 进程**上验证了 Host 插件与内部 owner 客户端，不再只是源码推断。
+> 证据：bridge-probe 的真实运行输出（见 [docs/p1-bridge-report.md](./p1-bridge-report.md)）。
+
+| # | 事实 | 状态 | 依据 / 证据 |
+|---|---|---|---|
+| J1 | Host 插件可直接加载 TypeScript 源文件：Node 24 默认类型剥离，Cordis 通过 profile patch 的绝对路径 entry 加载 `.ts`；只支持可擦除语法（参数属性/enum 会失败） | ✅已运行验证 | 真实 dsh web + `--patch` insert 加载 `packages/dsh-mobile-bridge/src/index.ts`；参数属性首发失败（ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX），改为显式字段赋值后成功 |
+| J2 | 插件内 loopback owner 客户端可行：`ctx.webServer.getOrigin()` + `ctx.connection.authenticatedUrl()` → `GET /connect?token=…&interactions=answer`（302 + v2 cookie）→ WS `/api/remote.mux` → `$events` ready；答复走 `POST /api/$events/result` | ✅已运行验证 | bridge-probe 在插件进程内跑通审批/提问下发与答复（R3/R4）；独立 lab 也验证了同一路径（tools/owner-client-lab） |
+| J3 | `Agent.id === SessionId`（waterfall 帧的 `agentId` 即会话 id） | ✅源码确认 + ✅运行验证 | `dsh-agent/lib/types/types.d.ts`（`Agent.id: SessionId`）；bridge 把 waterfall `agentId` 直接作为 `sessionId`，pending/list 与 session/subscribe 对得上 |
+| J4 | `SessionSummary` 没有 `title` 字段；标题在投影 `projections.values.title`（string \| null） | ✅源码确认 | `dsh-api-session-controller/lib/types/types.d.ts:160–173`；`dsh-session-title/lib/types/types.d.ts:67–81` |
+| J5 | 审批请求的 `displayReason` 是对象（en/zh 等），不是 string；提问的 callId 在 `request.wait.callId`，不在 `request.callId` | ✅源码确认 | `dsh-user-approval` 的 `displayReason` 本地化对象；`AskUserQuestionRequestEvent.wait.callId`（`dsh-user-questions/lib/types/types.d.ts:117–135`） |
+| J6 | `session/follow` 会激活（promote）冷会话；`snapshot.projections` 是 `{asOfSeq, values}` 而不是空对象 | ✅源码确认 | `SessionFollowFrame`（`types.d.ts:539–550`）；follow 调用 `promote` 后打开 Agent；本轮 bridge 订阅冷会话时观察到 Agent 被激活 |
+| J7 | 内部 owner 客户端重连必须重新 `/connect`：旧 v2 cookie 的新 WS upgrade 返回 401；重新换 cookie 得到新 `clientId`，同一 pending 的 `eventId` 重投不变 | ✅已运行验证 | tools/owner-client-lab 的重连用例；bridge owner-client 每次重连都重新 exchange cookie |
+| J8 | 会话持久事件流包含 `approval/asked` 与 `approval/decided` 审计对，可用于把 `submitted` 升级为 `settled`（审批结果值就是 `allowed-once`/`rejected` 等） | ✅已运行验证 | lab 与 bridge-probe R3/R4：订阅流中 asked=1、decided=1；bridge pending 据此发 `interaction/closed{reason:"settled",outcome:{value}}` |
+| J9 | `cancel` 帧仍无 outcome；收到 `cancel` 后若在短窗口内等到 durable `approval/decided`，可以升级为 settled；否则按 `closed-unconfirmed` 关闭 | ✅已运行验证 | bridge-probe R4 桌面先答：mobile 收到 settled + durable outcome；无证据路径由 pending 的 3s 宽限实现 |
+| J10 | DSH 返回的审批 `displayReason` 本地化对象无法直接进 v1 string 字段；bridge 在 P1 省略该字段（不裁剪成 `[object Object]`） | ✅已运行验证 | bridge-probe R3/R4 的 approval/request 帧只带 toolName/callId/reason |
