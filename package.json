@@ -1,0 +1,15 @@
+{
+  "name": "dsh-mobile",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Native Android remote control for DeepSeek Harness (DSH): App + Host bridge plugin + Cloudflare Gateway",
+  "type": "module",
+  "packageManager": "pnpm@11.7.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "probe": "node tools/protocol-probe/probe.mjs",
+    "typecheck": "tsc -p tsconfig.base.json --noEmit"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@dsh-mobile/protocol-probe",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Phase-0 probe: authenticate with DSH web (v1 cookie), call unary RPC, open /api/remote.mux streams",
+  "dependencies": {
+    "ws": "^8.21.3"
+  },
+  "scripts": {
+    "start": "node probe.mjs"
+  }
+}
