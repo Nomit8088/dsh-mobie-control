@@ -71,8 +71,17 @@ P2 Android App LAN MVP → P3 Cloudflare Gateway + 多电脑切换 + 小米推�
     [P1 验收报告](docs/p1-bridge-report.md) 与 [变更记录](docs/changelog.md)。
   - 第二轮独立验收修复：提问 durable 结算/continued 迁移、并发配对原子性、逐请求吊销/pending 撤销全部补齐；
     probe 11 场景 + 19 个单测（`pnpm test:unit`）作为回归基线。
-- [ ] **阶段 2：Android App LAN MVP** —— Expo/RN：扫码/手填配对、设备列表/切换基础、
-  会话列表/聊天/流式渲染/审批提问卡、断网恢复、凭据安全存储；真机过 R1–R5、R7（LAN 双电脑）
+- [x] **阶段 2：Android App LAN MVP（2026-10-18 模拟器验收；真机 ⏳）**
+  - `apps/mobile`（Expo SDK 58 / RN 0.88 / Hermes v1 / New Architecture）：扫码（expo-camera）+ 手填配对、
+    电脑列表/切换（host 分区）、会话列表/新建、聊天流式/工具卡、发送（queue/steer）/停止、历史分页、
+    审批/提问卡、断线重连 + §6.6 恢复、吊销清凭据、深色/字号/简化阴影/无障碍基础；
+  - 纯 TS 协议客户端（`src/protocol`）+ S29 聊天 reducer（`src/chat`）+ 原生模块（`modules/dsh-mobile-native`：
+    pinned TLS/WSS、Android Keystore AES-GCM 包装的设备 Ed25519 签名，私钥不出原生）；
+  - 真实 DSH + 真实 bridge + App 协议客户端 e2e **10/10 PASS**（R1/R2/R3/R4/R5/R6/R7/S29）；
+    mobile 单测 **155/155**、`tsc` 0 error；真实会话夹具 4 个对拍 10/10 ok；
+  - **Android 模拟器**（API 36）实测：pinned TLS 配对/握手/Ed25519、会话/流式/发送、断线重连、吊销、
+    双 host 切换、pin 负向拒绝；**真机（Doze/Wi-Fi/相机/卸载清除）与 release 构建 ⏳**；
+  - 详见 [P2 验收报告](docs/p2-report.md)、[P2 spike 证据](docs/p2-spikes.md) 与 [变更记录](docs/changelog.md)。
 - [ ] **阶段 3：Cloudflare Gateway + 多电脑切换 + 小米推送** —— 外网中转、enrollment/配对/presence、
   device JWT+refresh+吊销闭环、多电脑切换、Mi Push 审批提醒、DO 休眠/重连（R6 Gateway/R8）
 - [ ] **阶段 4：增强** —— 附件/搜索/fork、模型切换、通知动作、E2EE、电脑托盘/自启、上架
@@ -108,13 +117,37 @@ pnpm stress:pairing     # 配对并发压测（100×2/100×8 + 双设备 100 轮
 > `bridge-probe` 是**假手机 Node 客户端**：Ed25519 配对、固定 SPKI 的 WSS、mobile/v1 帧、真实会话/审批/重启/吊销。
 > 输出矩阵为 R1–R6（LAN 部分），证据在 `.tmp/bridge-probe/`；报告见 [docs/p1-bridge-report.md](docs/p1-bridge-report.md)。
 
+### 快速验证（阶段 2 · Android App LAN MVP）
+
+```powershell
+# App 单测（协议客户端 / S29 reducer / store；无 DSH 依赖）
+pnpm --filter @dsh-mobile/mobile exec tsc --noEmit
+node --test apps/mobile/test/*.test.mjs        # 155/155
+
+# host 侧 e2e：真实 dsh+bridge + App 协议客户端（Node 传输；自动清理端口）
+node tools/mobile-e2e/run.mjs --port 3998 --bridge-port 3788 --admin-port 3789 `
+  --port2 3997 --bridge-port2 3787 --admin-port2 3786 --llm-timeout 420000
+
+# Android 构建 + 模拟器验收（需要 Android SDK/JDK17/AVD；见 tools/android-env/README.md）
+pwsh -File tools/android-env/setup-android-sdk.ps1
+pwsh -File tools/android-env/build-android.ps1
+pwsh -File tools/android-env/start-emulator.ps1
+pwsh -File tools/android-env/run-emulator-acceptance.ps1 -Mode basic -Apk <debug apk>
+```
+
+> P2 的 Android 证据来自**模拟器**（headless AVD + 真实 bridge + 真实 APK）；真机项见
+> [P2 报告](docs/p2-report.md) §6。模拟器通过 `adb reverse` 把 bridge loopback 端口映射进 guest，
+> **不是**真实 Wi-Fi LAN 拓扑。
+
 ## 目录
 
 ```
 packages/   mobile-protocol / dsh-mobile-bridge / mobile-push-xiaomi（P3）/ e2e（P2 起）
 apps/       gateway（Cloudflare Worker + DO + D1，P3）/ mobile（Expo App）
-tools/      protocol-probe（P0 验证）/ bridge-probe（P1 假手机测试客户端）
-docs/       方案 / 事实 / 协议 / 安全 / 功能 / 视觉 / P0 报告
+tools/      protocol-probe（P0 验证）/ bridge-probe（P1 假手机测试客户端）/
+            mobile-e2e（P2 真实 dsh+bridge+AppClient 场景）/ reducer-fixtures（S29 夹具）/
+            mobile-spikes（TLS/Ed25519/存储 spike）/ android-env（SDK/JDK/AVD/构建/模拟器验收）
+docs/       方案 / 事实 / 协议 / 安全 / 功能 / 视觉 / P0-P2 报告 / spike / handoff
 ```
 
 > 说明：DSH 正在快速迭代（本机验证版本 `0.2.1-rc.2`）。插件只依赖稳定缝，协议走 `mobile/v1` 隔离；

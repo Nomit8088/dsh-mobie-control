@@ -114,6 +114,11 @@ React Native 侧：
 - 低端机（Android Go/旧 GPU）：可全局开关「简化阴影」（单阴影或纯色块），在设置页提供。
 - 动效尊重系统「减少动态效果」开关（`AccessibilityInfo.isReduceMotionEnabled`）。
 
+> **P2 实现注记（2026-10-18）**：因 Windows 260 字符构建路径限制，P2 移除了 `react-native-safe-area-context`
+> （其 C++ codegen 在长 node_modules 路径下不可构建）。顶部安全区暂用 `StatusBar.currentHeight`，底部用固定
+> `12dp` inset；⏳ P2+ 恢复真正的 safe-area/原生 insets（真机刘海与手势导航适配）。其余 Neumorphism token/阴影/
+> 深色/字号/简化阴影按本文实现（`apps/mobile/src/theme/neumorphism.ts`、`src/ui/neu/*`）。
+
 ## 7. 与风格包的行号对照（便于核对）
 
 - 色板/阴影：`neumorphism-tokens.json`（colors/shadow）、`neumorphism-globals.css:1-56`、

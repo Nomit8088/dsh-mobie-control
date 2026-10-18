@@ -611,7 +611,9 @@ Node Gateway + Cloudflare Tunnel（代码层存储/传输做适配器）。
 | 推送/后台/安全存储 | ✅（dev build） | ✅ | ✅ |
 | 长期性能 | ✅ 足够 | ✅ | ✅ |
 
-**推荐 Expo（SDK 55，RN 0.83 / React 19.2）**；本轮只做 Android；iOS 暂不排期。
+**推荐 Expo（P2 实现采用 SDK 58，RN 0.88 / React 19.3 / Hermes v1 / New Architecture；设计时目标为 SDK 55）**；
+本轮只做 Android；iOS 暂不排期。P2 未用 expo-router（自研轻量导航）；因 Windows 260 字符构建路径限制，
+`react-native-safe-area-context` 暂移除（顶部 `StatusBar.currentHeight` + 底部固定 inset，⏳ 真机恢复）。
 Capacitor/WebView 只建议临时验证 + 边缘页面兜底，不做终态。
 
 ### 5.2 页面与导航（首版）

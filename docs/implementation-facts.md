@@ -466,3 +466,22 @@ bridge 新增能力，不能写成官方透传。**
 | J13 | 逐请求吊销检查可行：连接认证时的 authEpoch 与 store 当前 binding/device 状态可在每次 req 前复核；吊销后即使 socket 未断，下一 req 被拒 | ✅已运行验证 | bridge-probe r6（admin revoke `closeConnections:false` 后仍拒绝 → 4001）；单元测试覆盖 revoked/epoch/device |
 | J14 | 配对并发：串行化 claim + 事务内预留 bindingId 后，8 路同设备同码并发只产生 1 条 binding 且返回同一证书；双设备并发只有 1 个赢家 | ✅已运行验证 | `packages/dsh-mobile-bridge/test/pairing.test.mjs`（4 用例，含 20 轮双设备 race）；bridge-probe pair-race；reviewer 压测脚本 100×2/100×8 failures=0 |
 
+---
+
+## K. P2 App 平台事实核实（2026-10-18，Android/Hermes/Expo）
+
+> 核实对象：Expo SDK 58（expo 58.0.14 / react-native 0.88.0 / React 19.3.0）、本机 Android SDK 37 + JDK 17、
+> 官方 Hermes CLI（0.12.0/HBC96）。完整证据、源码行号与 24 个来源 URL 见 [docs/p2-spikes.md](./p2-spikes.md)；
+> 可复现脚本见 [tools/mobile-spikes](../tools/mobile-spikes/README.md)（pin-lab/static/hermes 三报告本轮重跑 PASS 9/9、18/18、9/9）。
+
+| # | 事实 | 状态 | 依据 / 证据 |
+|---|---|---|---|
+| K1 | RN 0.88 的 JS `WebSocket` 只接受 `{headers, devToolsId}`，Android 实现用进程级 `OkHttpClientProvider.getOkHttpClient()`；`fetch` 同 provider。JS 无法为单个连接设置自定义 trust store（只有 `@JvmStatic` 原生钩子），因此「RN 内置 fetch/WebSocket + SPKI pin」不可行 | ✅源码确认 | react-native 0.88 源码（`Libraries/WebSocket/WebSocket.js`、`ReactAndroid/.../OkHttpClientProvider.kt`）；P2 选定自研 Kotlin Expo Module（独立 OkHttp client + 自定义 `X509TrustManager` 校 leaf SPKI），已在 Android 模拟器上设备实测（pinned HTTPS claim + pinned WSS + hello_ok，见 p2-report §5.3） |
+| K2 | Hermes 无 WebCrypto：`crypto` 全局不存在、`getRandomValues`/`subtle` 不可用；`@noble/ed25519` v3 同步 API + `@noble/hashes` SHA-512 在 **官方 Hermes CLI** 中可运行，RFC 8032 向量与 §3.3.4 签名上下文逐字节与 Node/OpenSSL 一致 | ✅已运行验证（Hermes CLI）+ ✅模拟器设备运行时（APK 内 Hermes v1 实际跑 selftest/reducer） | tools/mobile-spikes/out/hermes-ed25519-report.json；同一 bundle 被 RN 0.88 `hermesc` 编译通过 |
+| K3 | **Android Keystore 不支持 Ed25519**（任何 API level，含 33/34/35/36 与 AOSP main）：AOSP `KeyProperties.KeyAlgorithmEnum` 无 ED25519、`KeyFactorySpi` 仅 RSA/EC、Conscrypt 未注册 Ed25519。因此「硬件 Keystore 内 Ed25519 签名」不可实现；P2 方案 = 原生模块生成软件 Ed25519 seed + Keystore AES-256-GCM 包装存储 + BouncyCastle 1.78.1 原生签名（seed 不出原生存储，JS 只发签名上下文/收签名；非硬件级，不得宣称硬件密钥） | ✅源码确认 + ✅已运行验证（BC RFC 8032/上下文向量 + JDK17 独立编译 + 模拟器端到端 ensureIdentity/signText/verifyText） | AOSP 源码引用见 docs/p2-spikes.md §2.4；apps/mobile/modules/dsh-mobile-native/README.md；JCA best-effort 探测失败即降级 |
+| K4 | `expo-secure-store` (58.0.2) Android = AES-256-GCM(Keystore key) 加密 SharedPreferences；单值建议 ≤2KB；应用卸载即删除；Android 自动备份需显式 `configureAndroidBackup:true`（P2 已在 app.json 启用，避免「证书能恢复、私钥不能」错位） | ✅源码确认 + ✅模拟器存储/读取路径实测（卸载重装 ⏳） | expo-secure-store 58.0.2 Android 源码；docs/p2-spikes.md §3；app.json plugin 配置 |
+| K5 | Expo SDK 58 构建要求：JDK 17、Gradle 9.4.1、AGP 9.2.1、Kotlin 2.2.10、`compileSdk 37`、`targetSdk 36`、`minSdk 24`、build-tools 37.0.0、Hermes v1、New Architecture；local Expo Module 放在 `apps/mobile/modules/<name>`，autolinking 自动发现，改原生后必须重新 `expo prebuild` | ✅源码确认 + ✅已运行验证（本机 debug APK 构建并在 AVD API36 运行） | expo 58.0.14/RN 0.88 模板与本地包源码；本机实际构建产物 `apps/mobile/android/app/build/outputs/apk/debug/` |
+| K6 | 模拟器网络口径：bridge 绑定 loopback 时，App（模拟器）用 `adb reverse tcp:<port> tcp:<port>` 把 `wss://127.0.0.1:<port>/mobile/v1` 映射到宿主 bridge，TLS pin/配对/握手全部真实；**真实 Wi-Fi LAN（防火墙/AP 隔离/证书 SAN 用 LAN IP）仍属真机 ⏳** | ✅已运行验证（模拟器，见 p2-report）+ ⏳（真机 LAN） | tools/android-env/run-emulator-acceptance.ps1；p2-report 的「真实 vs 模拟」章节 |
+| K7 | Java/Gradle 不继承 `HTTP_PROXY`：Windows 上若依赖本地代理下载 Maven/Gradle 依赖，必须显式传 `-Dhttp.proxyHost/Port -Dhttps.proxyHost/Port`（本仓库 `tools/android-env/build-android.ps1` 自动注入；`sdkmanager` 走 `JAVA_OPTS`）。代理抖动会表现为 `Remote host terminated the handshake`（Kotlin build-tools jar 下载），重试可恢复 | ✅已运行验证（本机构建故障与恢复） | tools/android-env/README.md；build3 日志证据 |
+
+

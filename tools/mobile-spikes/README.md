@@ -49,4 +49,18 @@ npm pack react-native-ssl-pinning@1.6.0 && mkdir ssl-pinning-extract && tar -xzf
 - `static/check-rn-and-build-facts.mjs`：**PASS 18/18**（`out/static-evidence-report.json`）
 - `hermes/run-hermes-spike.mjs`：**PASS 9/9**（`out/hermes-ed25519-report.json`）；Hermes 运行时 `0.12.0/HBC 96`，RN 0.88 `hermesc` 编译成功（HBC 99，71520 B）
 
-**未验证（⏳）**：真机/模拟器上的 OkHttp custom `X509TrustManager` 零帧中止、卸载/备份行为、Keystore AES-GCM 包装与原生签名、Hermes v1（RN 0.88 设备运行时）实机行为。详见 [docs/p2-spikes.md](../../docs/p2-spikes.md)。
+**未验证（⏳，见 docs/p2-spikes.md §7）**：真机 ROM/Doze/后台冻结、卸载清除、release/R8、GCM 篡改/卸载自检、签名性能。详见 [docs/p2-spikes.md](../../docs/p2-spikes.md)。
+
+## 模拟器验收回填（2026-10-19，由 Lead 执行，证据在 git-ignored `.tmp`）
+
+- 设备：AVD `dsh_p2` **API 36 x86_64**；真实 APK `dev.dshmobile.app`；真实 bridge。
+- 证据目录：`.tmp/android-env/acceptance-{basic,reconnect,dual-host,revoke,pin-negative}/`（每组含 `result.json`、
+  `acceptance.log`、`logcat.txt`、`final-screen.png`）；构建/安装日志 `.tmp/android-env/{build*.log,install.log,app-debug.apk}`。
+- 结论（已回填 docs/p2-spikes.md §1.5.1/§2.2.1/§2.4/§2.5/§3.3/§7）：
+  - TLS pin 正向：5 个独立 bridge 进程 pinned HTTPS+WSS 全 PASS（`tls.pin PASS`、`hello_ok … tls-pinned`）；
+  - TLS pin 负向：`fp` 翻转 → TLS 层中止，`result.json` `{pinRejected:true,bindingCount:0,claimReachedBridge:false,ok:true}`
+    （首轮曾出现 `pinRejected=False` 的脚本 flaky，重跑通过，已如实记录）；
+  - 原生身份：BouncyCastle 1.78.1 签名 + Keystore AES-GCM 包装 seed，`claimProof`/`hello` 被 bridge 验签通过；
+  - Hermes v1 设备运行时执行 selftest/reducer 全 PASS（basic/reconnect/dual-host/revoke）。
+- 仍 ⏳：真机 ROM/Doze/后台冻结、卸载清除、release/R8、GCM 篡改/卸载自检。
+

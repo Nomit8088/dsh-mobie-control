@@ -163,11 +163,18 @@
 
 - 算法：Ed25519（`protocol.md` §3.1/§3.3.4）；私钥只存在于手机安全存储；
   `deviceId = "d_" + sha256(pubKey)[0:32]`（公钥派生，换配对不变）。
-- **P1 现实（⏳）**：Expo/RN 的 `expo-secure-store` 能把密钥字节加密存储（Keystore 保护的密钥加密），
-  但「不可导出的 Keystore 私钥签名」需要原生模块；P1 原型允许**软件密钥**（生成后用 secure-store 加密保存、
-  使用时在 JS/原生内存中签名）。风险：被 root/恶意进程内存提取；这属于已知残余风险，不能宣称「硬件级」。
-  P2/P3 再评估把签名移入 Android Keystore（API 对 Ed25519 的支持因版本而异；若必须 ECDSA P-256，
-  属于算法迁移，需要协议 `alg` 字段与版本协商——**当前 v1 仅 Ed25519**，⏳）。
+- **P2 实现（Android，✅源码确认 + ✅已运行验证）**：**Android Keystore 不支持 Ed25519**（AOSP
+  `KeyProperties.KeyAlgorithmEnum`/`KeyFactorySpi`/Conscrypt 均无 ED25519，任何 API level；证据见
+  `docs/p2-spikes.md` §2.4）。因此 P2 采用自研原生 Expo Module（`DshMobileNative`）：
+  - 设备 Ed25519 私钥 seed 由**原生模块**生成并持久化，用 Android Keystore 的 AES-256-GCM 密钥包装后存放在
+    app-private 存储；签名在原生模块内完成，**JS 永远拿不到私钥**（只发签名上下文文本、收 base64url 签名）；
+  - 签名算法用 BouncyCastle 1.78.1 的 RFC 8032 实现（与 Node/OpenSSL 逐字节一致，见
+    `tools/mobile-spikes/out/hermes-ed25519-report.json`）；`expo-secure-store` 只存绑定证书/host 元数据；
+  - **残余风险**：这是「Keystore 包装的软件密钥」，**不是硬件密钥/不具备 attestation**；root/恶意进程内存提取
+    仍是风险，不能宣称「硬件级」。验证/验签路径可在 JS（Hermes + @noble/ed25519，已实测，见 `p2-spikes.md` §2.2），
+    私钥路径始终在原生。
+  - 未来若上游/ROM 提供 Ed25519 Keystore（不可依赖），只需替换 native 签名 provider，协议不变；若必须
+    ECDSA P-256 才是算法迁移（需 `alg` 字段与版本协商，当前 v1 仅 Ed25519）。
 - 不把设备密钥写入日志、崩溃报告、备份、剪贴板；`deviceId` 可公开，`deviceKey` 不行。
 
 ### 5.2 主机身份密钥
@@ -474,7 +481,8 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 
 - **凭据存储**：`deviceKey`、绑定证书、P3 token/refresh 全部走 secure-store（加密）；不写入
   AsyncStorage/日志/崩溃报告；不导出到剪贴板；不放进 WebView。
-- **签名**：P1 允许软件密钥（⏳ 见 §5.1），P2/P3 评估 Android Keystore/StrongBox；在完成前不得宣传「硬件密钥」。
+- **签名**：P2 已实现原生模块内签名（私钥不出原生安全存储；§5.1 更新）；Android Keystore 不支持 Ed25519，
+  故为「Keystore AES-GCM 包装的软件 Ed25519」——**不得宣传「硬件密钥/StrongBox」**；P3 再评估平台/ROM 扩展。
 - **截图/最近任务**：会议/审批界面默认不建议全局防截屏（体验差），但配对二维码、凭据详情页可禁止截屏；
   最近任务快照可遮罩敏感页面（P2）。
 - **通知**：默认不含敏感内容；锁屏可见性由用户选择；通知 deep link 只带 `pendingId/sessionId`，
@@ -667,4 +675,14 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 - **重放防护**：challenge nonce 30s 一次性、每连接独立；未做跨连接全局 nonce 缓存（P3 另行设计）。
 - **测试副作用**：bridge-probe 使用默认 DSH profile（未隔离 `DSH_HOME`），会新增测试会话；probe 的 timed preset
   覆盖只作用于临时实例。
-- **App 侧**：吊销后清除凭据/不自动重连、reducer 展示契约仍属 P2。
+- **App 侧（P2 已落地）**：吊销后清除凭据/不自动重连、reducer 展示契约已实现并在 Android 模拟器验证
+  （见 §17.3 与 [p2-report.md](./p2-report.md)）；真机 Doze/后台冻结仍 ⏳。
+
+### 17.3 P2 App 端安全状态（2026-10-18）
+
+- 设备身份/签名：原生模块实现（Keystore AES-GCM 包装软件 Ed25519；私钥不出原生）；TLS pin/WS 亦在原生模块
+  （独立 OkHttp + SPKI TrustManager）；P2 在模拟器上的实测状态见 [docs/p2-report.md](./p2-report.md)。
+- 绑定证书/host 列表存 `expo-secure-store`（Keystore 加密 SharedPreferences；app.json 已启用
+  `configureAndroidBackup:true` 的备份排除）；设备私钥不经过 secure-store。
+- App 不记录 token/配对码/私钥/帧内容；与 bridge 的日志纪律一致。
+- ⏳ 真机（Doze/后台冻结/卸载清除/root）与 release R8 仍待验证。

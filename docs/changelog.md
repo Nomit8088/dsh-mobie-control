@@ -7,6 +7,87 @@
 ---
 ---
 
+## 2026-10-18 · P2 Android App LAN MVP（Expo/RN 客户端 + S29 reducer + 原生 pinned TLS/Ed25519 模块）
+
+- 日期：2026-10-18（收尾至 2026-10-19 凌晨）
+- 范围：**apps/mobile（新增 App）+ tools（e2e/fixtures/spikes/android-env）+ docs**；
+  `packages/mobile-protocol` 与 `packages/dsh-mobile-bridge` 的 **wire 语义未变**（只复用 P1 协议与 bridge）
+- commit：`f2a9842`（代码/工具）；本文档所在 docs 提交见 `git log -1 -- docs/changelog.md`
+- 触发：P2 里程碑（Android App LAN MVP，只走 bridge `mobile/v1`；不做 Gateway/推送/账号/E2EE/多用户）
+- 基线：P1 已验收提交 `8ee0c3d`/`75279a0`；本机 DSH `0.2.1-rc.2`、Node `v24.18.0`、pnpm `11.7.0`、Windows 11 x64
+
+### 行为变更（P2 新增能力）
+
+- **Android App（Expo SDK 58 / RN 0.88 / Hermes v1 / New Architecture）**：扫码（expo-camera）+ 手填配对、
+  电脑列表/切换（凭据/缓存/pending/assistant 按 host 分区）、会话列表/新建（不自动重试）、聊天流式（assistant
+  start/chunk/end + 持久事件）、工具卡折叠、发送（queue/steer，同 requestId 重试）/停止、历史分页、审批/提问卡
+  （settled/closed-unconfirmed/revoked 区分，不显示假成功）、断线自动重连 + §6.6 恢复、吊销清凭据/停重连、
+  深色/字号/简化阴影/无障碍基础（自研轻量导航，无 expo-router）。
+- **纯 TS 协议客户端**（`apps/mobile/src/protocol`）：pinned HTTPS claim + 绑定证书验签、challenge/hello
+  设备签名、RPC/心跳、订阅 seq 连续性与 assistant revision/index/end.index 校验→rebaseline、pending 分发、
+  close-code 决策表、指数退避重连、§6.6 恢复顺序、send requestId 稳定 outbox；Node 传输仅供测试/e2e。
+- **S29 聊天 reducer**（`apps/mobile/src/chat`）：snapshot 重建、`surfaceOp` append/replace（compaction 删除
+  被替换区间 + notice）、工具 call/result 配对、未知/截断保留、assistant §6.4 状态机（committed 暂存→step/end
+  退休、abandoned 丢弃、违规 resync）、history prepend 去重；按真实夹具修正：注入型上下文消息不渲染为用户气泡、
+  reasoning-only 不产生空气泡。
+- **原生模块 `DshMobileNative`**（Kotlin Expo Module）：OkHttp + 自定义 `X509TrustManager` 的
+  **SPKI pinned TLS/WSS**（pin 失败在 TLS 层中止、不发身份帧）；设备 Ed25519（BouncyCastle 1.78.1）在原生签名，
+  seed 用 Android Keystore AES-256-GCM 包装，**私钥不出原生安全存储**。
+- **设备验收自检**：App 内置 `dshmobile://selftest?cfg=<base64url JSON>`（basic/reconnect/revoke/dual-host/
+  pin-negative），结果写屏幕 + logcat `[selftest] SUMMARY`；host 脚本 `tools/android-env/run-emulator-acceptance.ps1`
+  自动起真实 dsh+bridge、安装 APK、断言并清理。
+
+### 验证结果（2026-10-18 最终）
+
+- 单测/类型：根 `tsc` 0 error；bridge `pnpm test:unit` 26/26；App `tsc` 0 error、`node --test apps/mobile/test/*.test.mjs` **155/155**。
+- host e2e（真实 dsh+bridge + App 协议客户端 Node 传输）：**10/10 PASS**（smoke/basic/R1/R2/R3/R4/R5/R6/R7/S29），`processErrors=[]`。
+- S29 真实夹具：4 个（含 mid-attempt 重连、user-message 帧级截断），`verify.mjs` **10/10 ok**；
+  `chat.fixtures` 24/24 PASS（真实夹具按 .gitignore 不提交，可本地重抓）。
+- **Android 模拟器**（AVD `dsh_p2` API 36 x86_64，真实 APK `dev.dshmobile.app`，真实 bridge）：
+  basic 11/0、reconnect 14/0（R1 断流重连、final 不重复）、revoke 7/0（4001/停止重连）、dual-host 16/0（R7）、
+  pin-negative `ok=true`（pin 拒绝、bridge 0 binding/未收到 claim）。证据 `.tmp/android-env/acceptance-*/`。
+- P1 回归 `pnpm probe:bridge`：**13/13 PASS**（最终复跑；高负载期曾出现 q1-* 偶发 closed-unconfirmed，见 p2-report §6）。
+
+### 文档同步（先按实测改文档）
+
+- 新增 `docs/p2-report.md`（逐项 PASS/FAIL/未做，真实进程/模拟器/mock 分界、风险）与 `docs/p2-spikes.md`
+  （TLS pin / Hermes Ed25519 / Keystore / secure-store / SDK58 构建，含 24 个来源与本地证据）。
+- `docs/implementation-facts.md` 新增 §K（P2 平台事实：RN TLS 限制、Hermes/Ed25519、**Android Keystore 不支持
+  Ed25519**、secure-store、SDK58 构建、模拟器 `adb reverse` 网络口径、Gradle 代理）；K6 已按模拟器实测标记。
+- `docs/security.md` §5.1/§11/§17.3：设备签名落地为「原生软件 Ed25519 + Keystore AES-GCM 包装」，
+  **明确不得宣称硬件密钥**；备份排除、私钥不出原生。
+- `docs/protocol.md` §2.1/§3.1：补 Android 原生 pin 实现与私钥存储口径（wire 无变化）。
+- `docs/native-mobile-remote-design.md` §5.1：Expo SDK 55→**58**（RN 0.88/React 19.3）；`docs/mobile-ui-style.md`
+  记录 safe-area-context 因 Windows 构建移除的临时方案（⏳ 真机 safe-area）。
+- `README.md`/`docs/feature-matrix.md`：P2 进度、命令、R1–R7 状态与链接更新；handoff 索引新增 P2 条目。
+- **与桌面 transcript 的已知差异**：mobile/v1 §6.2.1 的 `surfaceOp.replace` 会收起被替换消息并显示 summary notice，
+  桌面 Chat 保留 append-origin 历史 + compaction 标记；P2 按协议实现，差异记录于 p2-report §6/§9，未改协议语义。
+
+### 兼容 / 迁移
+
+- **协议兼容**：mobile/v1 wire/错误码/签名上下文/QR 载荷无变化；P1 bridge 与 probe 原样可用（13/13 回归）。
+- **依赖**：`apps/mobile` 新增 expo 58.0.14/react-native 0.88.0/react 19.3.0、expo-camera/secure-store/crypto、
+  zustand、@noble/ed25519+hashes；移除 `react-native-safe-area-context`（Windows 构建长路径限制，见
+  `tools/android-env/README.md`）。根依赖未变。
+- **本机构建要求**：JDK 17 + Android SDK 37（compileSdk 37/build-tools 37）+ 短路径副本（`D:\m` 类）+ ninja 1.13.1；
+  `tools/android-env/` 提供引导/构建/模拟器/验收脚本，Windows 260 字符限制与 Gradle 代理问题已记录。
+- **数据/隐私**：真实会话夹具（multi-MB，含真实会话 payload）不入 git（`.gitignore`），只提交 synthetic 夹具与抓取工具；
+  `.tmp/` 证据与日志不入 git；代码/文档不含 token/配对码/私钥。
+
+### 验证命令与结果（复现见 p2-report §7）
+
+```powershell
+npx tsc -p tsconfig.base.json --noEmit           # 0 error
+pnpm test:unit                                   # 26/26
+node --test apps/mobile/test/*.test.mjs          # 155/155
+pnpm probe:bridge                                # 13/13 PASS（最终复跑）
+node tools/mobile-e2e/run.mjs --port 3998 --bridge-port 3788 --admin-port 3789 `
+  --port2 3997 --bridge-port2 3787 --admin-port2 3786 --llm-timeout 420000   # 10/10 PASS
+pwsh -File tools/android-env/run-emulator-acceptance.ps1 -Mode basic -Apk <debug apk>
+```
+
+---
+
 ## 2026-10-18 · P1 文档准确性修复（验收"有条件通过"项）+ 测试覆盖补强
 
 - 日期：2026-10-18

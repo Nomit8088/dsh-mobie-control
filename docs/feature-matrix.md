@@ -37,7 +37,7 @@
 |---|---|---|
 | **P0 协议事实验证** | V1–V3（仅验证） | 固定协议事实：官方 HTTP/WS 的一小片行为可被 Node 客户端消费；**不证明手机端/桥接可行** |
 | **P1 Host 适配原型** | C1、C2、E1、E2、E4a、E5、E6（LAN）、E7（LAN）、E9（LAN）、N3、A6 + 验收 R1–R5 与 R6（LAN 部分） | bridge 窄协议 + 局域网 TLS + 设备证书；`bridge-probe` 跑通发消息/流式/断线恢复/审批提问竞争/吊销 |
-| **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、S29、A1、A5、G4 | 真机完成：扫码配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串 |
+| **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、S29、A1、A5、G4 | 模拟器完成：扫码/手填配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串；真机 ⏳ |
 | **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、G1 + 验收 R6（Gateway）、R7（Gateway）、R8 | 4G 可用、多台电脑切换、**小米推送**审批、丢手机可吊销、DO 休眠唤醒恢复 |
 | **P4 增强** | C9–C12、C14、C15、S9/S10/S13–S28、A3、A7、A9、N1、N5、N6、E10、E11、G2、G3、G5–G8 | 附件/搜索/fork、通知动作、离线缓存、E2EE、电脑托盘、上架 |
 
@@ -222,8 +222,29 @@
 | R4 审批竞争 | ✅已运行验证 | 桌面先答→durable settled；手机先答→桌面收 cancel、手机 settled；重复/冲突答复正确 |
 | R5 DSH 重启 | ✅已运行验证 | TLS/设备身份持久、hostBootId 换代、旧 pendingId 失效、重连可用 |
 | R6 吊销（LAN 部分） | ✅已运行验证 | active WS 4001 关闭、重连被拒、其他设备不受影响 |
-| R7 多电脑隔离 | 未做 | P2（App 双电脑） |
+| R7 多电脑隔离 | ✅已运行验证（host-e2e + Android 模拟器） | App 侧 switchHost A→B→A、凭据/binding/pending/assistant 路由隔离；模拟器双 bridge（共享 DSH_HOME，不断言 session 列表互斥）；真机真 Wi-Fi 拓扑 ⏳ |
 | R8 Gateway DO | 未做 | P3 |
+
+**P2 App 状态（2026-10-18，详见 [p2-report.md](./p2-report.md)）**
+
+> 实现：`apps/mobile`（Expo SDK 58）+ 纯 TS 协议客户端 + S29 reducer + 原生模块（pinned TLS/WSS + Keystore 包装 Ed25519）。
+> 验证：mobile 单测 155/155；真实 dsh+bridge+AppClient e2e 10/10 PASS；Android 模拟器（API 36）basic/reconnect/revoke/
+> dual-host/pin-negative 场景（真实 APK + 真实 bridge）；**真机 ⏳**（Doze/后台冻结/Wi-Fi/相机/卸载清除/release）。
+
+| P2 功能 | 状态 | 说明 |
+|---|---|---|
+| C3 扫码配对（+ 手填兜底） | ✅逻辑/模拟器配对；⏳真机相机扫码 | QR 解析/校验单测；expo-camera 扫码 UI；手填要求 tlsFp+hostId |
+| C5/C6 电脑列表/切换 | ✅ | host 分区凭据/缓存/pending/assistant；切换先断旧再连新 |
+| S1/S2 会话列表 + 历史分页 | ✅ | 模拟器实测 session/list、snapshot、history beforeSeq |
+| S3/S4/S5/S6/S7 流式/发送/停止/新建/工具卡 | ✅ | 模拟器 assistant 帧 64 帧 dense revision；queue/steer、同 requestId 重试、create 不自动重试 |
+| S29 展示契约 | ✅ | 155 单测 + 4 个真实会话夹具（mid-attempt 重连/截断/工具/长文本）；compaction 仅 synthetic |
+| A1/A5 审批/提问卡 | ✅ 协议/UI；⏳真机竞争场景 | P1 已验证真实审批；App 端 pending 状态机单测 |
+| N3 重连恢复 | ✅ | host-e2e R1 + 模拟器 reconnect（disconnect→自动重连→§6.6→final 不重复） |
+| G4 深色/字号/无障碍/简化阴影 | ✅ 代码 + 单测；⏳视觉走查 | 自研轻量导航（无 expo-router）；safe-area 临时方案 ⏳ |
+| R1–R5（真机） | ✅ 模拟器 + host-e2e；⏳真机 | 真机 Doze/后台冻结等未验证 |
+| R6 LAN（App 侧清凭据/停重连） | ✅ host-e2e + 模拟器 | 模拟器 revoke：binding/revoked→phase revoked |
+| R7 LAN 双电脑 | ✅ host-e2e + 模拟器 | 真机真 Wi-Fi 拓扑 ⏳ |
+| 安全（pin 负向/私钥安全存储/日志） | ✅ 模拟器 + Node lab | pin 负向：App TLS 层中止、bridge 0 binding；日志无敏感内容 |
 
 第二轮独立验收（2026-10-18）修复后补充：提问 durable 结算与 open→continued 迁移（q1-open/q1-continued）、
 并发配对原子性（pair-race/单元测试）、逐请求吊销/pending 撤销/`binding/revoked.authEpoch`（r6）、多设备广播与撤销（multi-device）；

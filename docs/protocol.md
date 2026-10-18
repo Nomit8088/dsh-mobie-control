@@ -136,6 +136,11 @@
 - P1 的 TLS 固定目标是证书的 **SPKI SHA-256**（`fp`，QR 提供），不是 CA 链；固定失败即中止连接并且不发送任何设备身份帧。
 - P1 bridge 证书建议长有效期（如 10 年）并在证书 SAN 中带上当前 LAN IP；**不依赖**手机做主机名校验，
   因为 LAN IP 会变，身份由「TLS pin + 主机 Ed25519 公钥」双重固定（§3.2）。
+- **P2 Android 实现（✅已运行验证，模拟器）**：RN 内置 `fetch`/`WebSocket` 无法为单连接设置自定义 trust store
+  （RN 0.88 源码确认；依据见 `docs/p2-spikes.md` §1），因此 App 用自研 Kotlin Expo Module（独立 OkHttp client +
+  自定义 `X509TrustManager`）校验证书 leaf 的 SPKI SHA-256；`hostnameVerifier=true` 仅因身份由
+  pin + `hostPubKey` 固定（本条明确不依赖主机名校验）。pin 不匹配在 TLS 层中止，**不发送任何设备身份帧**；
+  不提供「忽略证书/明文降级」开关。
 - 证书轮换 = 重新配对（v1 明确不做平滑轮换；P2 再议）⏳。
 
 ### 2.2 端点与监听
@@ -274,7 +279,7 @@ Gateway↔bridge 内部帧（内部协议，不是 mobile/v1 的一部分）：
 
 | 身份 | 生成方 | 存储方 | 派生/格式 |
 |---|---|---|---|
-| 设备密钥对 `deviceKey` | 手机首次启动生成 | Android Keystore/安全存储（`expo-secure-store` 加密；P1 允许软件密钥 ⏳，见 `security.md` §5.1） | 私钥不出安全存储；公钥 `devicePubKey` = 32B Ed25519 |
+| 设备密钥对 `deviceKey` | 手机首次启动生成 | **P2 实现**：原生 Expo Module `DshMobileNative`（Ed25519 软件 seed + Android Keystore AES-256-GCM 包装；私钥不出原生安全存储；Keystore 本身不支持 Ed25519，见 `security.md` §5.1 / `docs/p2-spikes.md` §2.4） | 私钥不出安全存储；公钥 `devicePubKey` = 32B Ed25519 |
 | `deviceId` | 手机 | 手机 | `"d_" + lowercaseHex(sha256(devicePubKey))[0:32]` |
 | 主机身份密钥 `hostKey` | bridge 首次运行生成 | bridge 安全位置（P1 原型待定 ⏳：优先 DSH credentials provider，其次受保护文件；**永不打印/不入库**） | 主机 Ed25519 私钥；公钥随 QR 给手机 |
 | `hostId` | bridge | bridge（持久） | `"h_" + lowercaseHex(sha256(hostPubKey))[0:32]` |
@@ -1398,7 +1403,9 @@ P3 在 D1 增加 `device`（含 `deviceAuthEpoch`、push regId）与 binding 记
 **P1 实现与验收证据（2026-10-18）**：§8.5 的 P1 条件 1/2/3/4/5 已由 bridge-probe R6 实测：binding 记录
 `revokedAt`+epoch+1；`binding/revoked{authEpoch}` → 4001；逐请求检查（含 `closeConnections:false` 诊断开关下
 仍拒绝）；重连 `auth/binding-revoked`；被吊销设备的 pending 收 `interaction/closed{reason:"revoked"}`，
-答复返回 `interaction/revoked`，其他设备 pending 不受影响。#6/#7 属 P3；#8 的手机端清凭据/不自动重连在 P2 App 实现。
+答复返回 `interaction/revoked`，其他设备 pending 不受影响。#6/#7 属 P3；#8 的手机端清凭据/不自动重连
+**P2 已实现**（App：`binding/revoked`/4001 → 清该 binding 凭据/缓存、停止自动重连、提示重新配对；
+Android 模拟器 revoke 场景实测 `phase=revoked`，见 `docs/p2-report.md` §5.3）。
 
 > P1 的 LAN 有效性是**本地可验证**的；P3 的 relay 与 gateway-managed LAN 有效性依赖
 > 「Gateway/DO 权威 + bridge 同步 + 周期再校验 + 授权租约」四者，最终以 §8.5 的条件表验收，
