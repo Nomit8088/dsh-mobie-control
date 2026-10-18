@@ -4,46 +4,58 @@
 > 你可以直接按 ID 回复"要做哪些 / 不要哪些"，不需要逐条看长文。
 >
 > 前提（已拍板）：**Android 先行、不做 iOS**；架构采用**方案 C：原生 App + 窄协议 Host 插件 + Gateway 中转**；
-> **推送用小米 Mi Push**；**无账号体系**（扫码/手填一次性配对）；**多设备 = 多台电脑**。
-> 协议/架构细节见 [native-mobile-remote-design.md](./native-mobile-remote-design.md)。
+> **推送用小米 Mi Push**；**无账号体系**（一次性配对）；**多设备 = 多台电脑**。
+> 事实基准见 [implementation-facts.md](./implementation-facts.md)；方案与阶段见
+> [native-mobile-remote-design.md](./native-mobile-remote-design.md)（§7.1 阶段表 / §7.2 验收清单）；
+> 协议与安全分别见 [protocol.md](./protocol.md)、[security.md](./security.md)。
 
 ## 0. 口径
 
 - **不做人日/工期估算**；用「规模 S/M/L/XL」表示相对范围（S 小、M 中、L 大、XL 很大），仅用于横向比较。
 - 依赖列只写"必须先有"的东西；风险列只写会显著改变实现方式的点。
-- 建议档位（= 先后顺序）：
-  - **P0 验证**：用官方协议 + v1 cookie 直接在 Android 上跑通，验证协议/渲染假设。
-  - **P1 MVP**：局域网可用（会话/流式/发消息/审批），单机也能用。
-  - **P2 1.0**：4G 外网 + Gateway + 多设备切换 + 推送，产品可用。
-  - **P3 增强**：体验与效率，按需。
-  - **P4 暂缓/不做**：成本高或安全面过大，首年不建议。
-- 推进方式：**按 P0 → P1 → P2 → P3 顺序逐步做**，每步独立可验证。
+- **P0–P4 是阶段档位，与设计文档 §7.1 的「阶段 0–4」一一对应**（不再混用旧的「P0 验证 / P1 MVP / P2 1.0」口径）：
+  - **P0 协议事实验证（已完成、范围有限）**：`tools/protocol-probe`（Node 24 客户端）只固定官方 HTTP/WS 的
+    一小片协议事实；V1–V3 仅作验证工具，**不是产品路线**。
+  - **P1 Host 适配原型**：`mobile-protocol` 类型 + `dsh-mobile-bridge`（LAN TLS 监听、配对/设备证书、
+    `ctx.sessionController` 适配、事件流、内部 loopback 官方 owner 客户端转发审批/提问、设备吊销）+
+    `tools/bridge-probe`（假手机 Node 客户端）。**P1 的验收工具是 Node 测试客户端，不是 App。**
+  - **P2 Android App LAN MVP**：Expo/RN，配对扫码、设备列表/切换基础、会话/流式/发消息/停止、审批/提问卡、
+    断线恢复、凭据安全存储。
+  - **P3 Cloudflare Gateway**：Workers + DO + D1，enrollment/配对/presence/帧转发/推送 provider；
+    短期 JWT + refresh、多电脑切换、吊销闭环、DO 休眠验证。
+  - **P4 增强**：附件/搜索/fork、E2EE、托盘/自启、上架。
+- 每项「建议」列 = 该功能**第一次端到端可验收**的阶段：协议/桥接/鉴权/可靠性能力落 P1；
+  App 内交互落 P2；外网、多电脑、推送落 P3；增强项落 P4。
+- 推进方式：**P0（已完成）→ P1 → P2 → P3 → P4**；**完成 = 有可复现证据（测试记录/演示），不是代码写完**
+  （对应设计 §7.2 的 R1–R8，见本文 §9）。
 
 ---
 
-## 1. 先看结论：四档功能包
+## 1. 先看结论：五档功能包
 
 | 档位 | 包含 | 达到的效果 |
 |---|---|---|
-| **P0 验证** | V1–V3 | 局域网里用 Android 操控现有会话，验证官方协议可行 |
-| **P1 MVP** | P0 + C1、C2、S1–S7、A1、E1、E2、N3 | 在家/公司 WiFi 下：设备配对、会话列表、流式对话、发消息、新建会话、审批 |
-| **P2 1.0** | P1 + C3–C8、C13、S8–S12、A2、A4–A8、N2、N4、E3–E7、E11、E12、G1、G3、G4、G6 | 4G 可用、多台电脑切换、**小米推送**审批、设备吊销 |
-| **P3 增强** | C9–C12、C14、C15、S13–S24、A3、A9、N5–N6、E8–E10、G2、G5、G7、G8 | 附件/搜索/fork、通知动作、离线缓存、E2E、电脑托盘等 |
-| **P4 暂缓** | S25–S28、C11、N1 | 终端、设置/插件、账号/多账号、FCM（非小米设备） |
+| **P0 协议事实验证** | V1–V3（仅验证） | 固定协议事实：官方 HTTP/WS 的一小片行为可被 Node 客户端消费；**不证明手机端/桥接可行** |
+| **P1 Host 适配原型** | C1、C2、E1、E2、E4a、E5、E6（LAN）、E7（LAN）、E9（LAN）、N3、A6 + 验收 R1–R5 与 R6（LAN 部分） | bridge 窄协议 + 局域网 TLS + 设备证书；`bridge-probe` 跑通发消息/流式/断线恢复/审批提问竞争/吊销 |
+| **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、A1、A5、G4 | 真机完成：扫码配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串 |
+| **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、G1 + 验收 R6（Gateway）、R7（Gateway）、R8 | 4G 可用、多台电脑切换、**小米推送**审批、丢手机可吊销、DO 休眠唤醒恢复 |
+| **P4 增强** | C9–C12、C14、C15、S9/S10/S13–S28、A3、A7、A9、N1、N5、N6、E10、E11、G2、G3、G5–G8 | 附件/搜索/fork、通知动作、离线缓存、E2EE、电脑托盘、上架 |
 
 > 已定：N2 = **小米 Mi Push**；C11 账号体系不做（远期）；多设备按电脑。
+> 原 E4（设备级凭据）拆为 **E4a LAN 设备凭据（P1）/ E4b Gateway 设备凭据（P3）**，见 §7。
 
 ---
 
-## 2. 验证包（P0，可选捷径）
+## 2. 验证包（P0，仅验证）
 
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
-| V1 | Android 薄协议客户端：v1 cookie + `POST /api` + `/api/remote.mux`，跑通 `session/list` / `session/follow` / `session/prompt` | 用最小代码验证 DSH 协议可被原生端消费 | M | 手填 `dsh web` 打印的 `?token=` URL | 抓 Set-Cookie 需原生网络模块（RN fetch 看不到 303 中间响应） | P0 |
-| V2 | 扫码/手填 token URL 获取 v1 cookie（30 天） | 免改 DSH 的临时"配对" | M | V1 | token 每进程轮换、authority 变了失效、不能逐设备吊销 | P0 |
-| V3 | 最简聊天页：会话列表 + 流式 + 审批卡（只连一台） | 端到端体验验证 | L | V1、V2 | 事件 schema 要自建渲染；长会话性能 | P0 |
+| V1 | 薄协议客户端验证（Node 24）：v1 cookie + `POST /api` + `/api/remote.mux`，跑通 `session/list` / `follow` / `control` | 用最小代码确认官方协议可被原生端消费的**部分事实** | M | `tools/protocol-probe` | 只验证了 Node 客户端与空闲会话 snapshot；Android/Hermes、prompt、token 流未验证；抓 Set-Cookie 需禁止跟随 303 | P0（已完成，仅验证） |
+| V2 | 扫码/手填 `dsh web` 打印的 `?token=` URL 获取 v1 cookie（30 天） | 免改 DSH 的临时"配对"（仅实验） | S | V1 | 官方 cookie 是 **owner 全权限**、无设备身份、不可逐设备吊销、authority 变了失效； **不能作为手机长期凭据** | P0（仅验证） |
+| V3 | 最小交互验证：触发一次 `prompt`，观察 `assistant-stream` / `cancel` / `$events` waterfall | 验证运行中 token 流与审批帧的形态 | M | V1；需真实回合 | 本机尚未做；结论只能作为 P1 原型的输入，不能替代 P1 验收 | P0（可选补充） |
 
-> P0 的意义：不写 Host 插件、不写 Gateway，先证明"手机能舒服地看/发/批"。如果 P0 体验不达预期，及时改方案比 P1 后再返工便宜。
+> **P0 修正**：P0 只固定协议事实，**不证明"手机能舒服地看/发/批"**。正式路线从 P1 开始：
+> bridge 窄协议 `mobile/v1` + LAN 设备证书；旧 v1 cookie 直连只作对照实验，不进入产品。
 
 ---
 
@@ -51,56 +63,59 @@
 
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
-| C1 | 局域网直连（同 WiFi 直连 host） | 家庭/办公室主场景，零服务器成本 | S | host 用 `--host <LAN IP>` | 需同一网段；DSH 拒绝 `0.0.0.0` 绑定 | P1 |
-| C2 | 手填地址 + token 配对 | 兜底/开发调试 | S | — | 用户要会看终端打印的 URL | P1 |
-| C3 | 扫码配对（一次性码 + QR） | 上手体验（对标扫码登录） | M | Host 插件配对接口、Gateway（P2） | 无账号：码一次性/限时/限速；别把码/token 放 URL/log | P2 |
-| C4 | **Gateway 外网中转**（电脑 outbound WSS） | 4G/公司网可用，不开端口不配公网 IP | L | Gateway 服务（自建） | 需运维成本、限流/防滥用 | P2 |
-| C5 | 设备列表 + 在线状态（presence） | 多设备切换的基础 | M | Gateway | 心跳/TTL、断线误判 | P2 |
-| C6 | 设备切换器（当前操控哪台电脑） | **核心体验**（对标 ChatGPT/HA 多服务器） | M | C5 | 每主机独立凭据/缓存；切换要恢复 `lastSeq` | P2 |
-| C7 | 设备重命名/图标/排序 | 多设备可辨认 | S | C5 | — | P2 |
-| C8 | 设备解绑/吊销（踢掉某台手机） | 安全底线（丢手机/分享） | M | E4 | 必须真生效，不能依赖 30 天 cookie 自然过期 | P2 |
-| C9 | LAN ↔ 中转自动切换 | 回家自动走局域网，快且省流量 | M | C1、C4 | 探测/回退逻辑复杂 | P3 |
-| C10 | 恢复码/短码配对 | 所有手机丢失时自救；不方便扫码时 | M | C3 | 需防爆破；服务端只存哈希 | P3 |
+| C1 | **bridge LAN 监听（TLS + 设备证书）** | 家庭/办公室主场景，零服务器成本 | M | E2、E4a、E6、E9 | 自签证书需在配对时固定指纹；仅同网段；**不把官方 Web API/owner cookie 暴露到 LAN** | P1 |
+| C2 | 手填 LAN 地址 + 配对码配对 | 兜底/开发调试；P2 App 的配对入口之一 | S | C1、E4a | 用户需手动输入地址与一次性码；码限时限速、原子核销 | P1（bridge）/ P2（App UX） |
+| C3 | 扫码配对（QR：host/port/hostId/证书指纹/pairCode） | 上手体验（对标扫码登录） | M | C2、E4a、E9；P3：C13、E4b | 二维码才能同时固定主机身份；码一次性/限时/限速；别把码/凭据放 URL/log | P2（LAN）/ P3（Gateway 辅助） |
+| C4 | **Gateway 外网中转**（电脑 outbound WSS） | 4G/公司网可用，不开端口不配公网 IP | L | E3 | 运维成本、限流/防滥用；Gateway 只做帧转发 | P3 |
+| C5 | 设备列表 + 在线状态（presence） | 多设备切换的基础 | M | C2；P3 加 C4、E3 | LAN 基础列表在 P2；Gateway presence 有心跳/TTL、断线误判 | P2（LAN）/ P3（Gateway） |
+| C6 | 设备切换器（当前操控哪台电脑） | **核心体验**（对标 ChatGPT/HA 多服务器） | M | C5 | 每绑定独立凭据/缓存；切换恢复 = 重开 snapshot + page + assistant baseline（**无 lastSeq**），并清旧 assistant 流/pending 映射 | P2（切换基础）/ P3（多电脑） |
+| C7 | 设备重命名/图标/排序 | 多设备可辨认 | S | C5 | — | P3 |
+| C8 | 设备解绑/吊销（踢掉某台手机） | 安全底线（丢手机/分享） | M | E4a；P3 加 E4b、E3 | 授权版本权威 + 关闭存量 WS + 拒新连接 + 重连先同步；单 binding 与整机吊销分开；不能依赖凭据自然过期 | P1（LAN 撤销）/ P3（Gateway 闭环） |
+| C9 | LAN ↔ 中转自动切换 | 回家自动走局域网，快且省流量 | M | C1、C4 | 探测/回退逻辑复杂 | P4 |
+| C10 | 恢复码/短码配对 | 所有手机丢失时自救；不方便扫码时 | M | C3 | 需防爆破；服务端只存哈希 | P4 |
 | C11 | 账号自动绑定（电脑/手机登同一账号自动出现） | 零摩擦（像 ChatGPT） | L | 自建账号服务/OAuth | **已定不做**（无账号）；仅远期可选 | **P4** |
-| C12 | 多主机并行连接（后台同时连多台） | 切换更快、聚合提醒 | M | C6 | 费电、连接管理复杂；默认"只连当前一台"更稳 | P3 |
-| C13 | Gateway Cloudflare 部署（wrangler 配置 + D1/KV/DO + 文档） | 一键部署、降低门槛 | M | C4、E3 | 需要 CF 账号/域名；本地可先 wrangler dev | P2 |
-| C14 | 固定域名/TLS 反代指南（含 Nginx/Caddy 示例） | 公网稳定地址 | S | C4 | 证书/合规由用户负责 | P3 |
-| C15 | 电脑端托盘/开机自启/守护（可选） | 电脑开机即在线 | M | — | 不必须；`dsh web` 手动跑也能用 | P3 |
+| C12 | 多主机并行连接（后台同时连多台） | 切换更快、聚合提醒 | M | C6 | 费电、连接管理复杂；默认"只连当前一台"更稳 | P4 |
+| C13 | Gateway Cloudflare 部署（wrangler 配置 + Workers/DO/D1 + 文档） | 一键部署、降低门槛 | M | C4、E3 | 需 CF 账号/域名；本地可先 `wrangler dev` | P3 |
+| C14 | 固定域名/TLS 反代指南（含 Nginx/Caddy 示例） | 公网稳定地址 | S | C4 | 证书/合规由用户负责 | P4 |
+| C15 | 电脑端托盘/开机自启/守护（可选） | 电脑开机即在线 | M | — | 不必须；`dsh web` 手动跑也能用 | P4 |
 
 ---
 
 ## 4. 会话与对话（App 核心）
 
+> P1 用 `tools/bridge-probe`（假手机 Node 客户端）验证会话/事件语义；下表 App 交互条目在 P2 落地。
+> 映射关系见设计 §4.2（`sessions.list`/`session.follow`/`session.send`… → `ctx.sessionController`）。
+
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
-| S1 | 会话列表（未读、最近活跃、搜索入口） | 每天第一眼 | M | `session/list`、事件增量 | 列表水位/重连对齐 | P1 |
-| S2 | 打开会话 + 历史分页（上滑加载） | 基础 | M | `session/follow`、`session/page` | 超长会话内存/渲染 | P1 |
-| S3 | **实时流式输出**（assistant 文本/推理/工具调用增量） | 核心爽点 | L | `session/follow {assistantStream:true}` | RN 高频渲染性能；需按 seq 幂等合并 | P1 |
-| S4 | 发消息（文本） | 核心 | S | `session/prompt` | 忙态/队列语义 | P1 |
-| S5 | 停止当前回合 | 核心 | S | `session/cancel` | — | P1 |
-| S6 | 新建会话（选 workspace/cwd/preset） | 手机上开新任务 | M | `session/create`、`workspace/list` | 目录选择 UI（手机端可简化） | P1 |
-| S7 | 工具调用卡片（基础折叠） | 看懂 agent 在干什么 | M | 事件渲染 | 事件 `data` 是自由 JSON，需自建 schema/兜底 | P1 |
-| S8 | 工具卡片详情：命令全文/diff/结果 | 审批和排错需要 | M | S7、Host 插件补 context | 官方审批帧只有 toolName/reason，diff 需插件/文件 API 补 | P2 |
-| S9 | 消息排队编辑 / steer（打断并引导） | 高级交互 | M | `session/updateQueue` | 交互复杂，容易做错 | P2 |
-| S10 | 模型切换 | 不同任务不同模型 | S | `modelCatalog`/`selectModel` | 模型列表可能长（搜索/分组） | P2 |
-| S11 | todo/goal 进度展示 | 长任务可见性 | S | 事件/投影 | — | P2 |
-| S12 | 会话重命名/归档/fork | 管理多任务 | M | `session/rename/fork`、`workspace/*` | — | P2 |
-| S13 | 消息搜索 | 找回历史 | M | `session/search` | 服务端索引可用性 | P3 |
-| S14 | 图片发送（拍照/相册） | 截图/参考图 | M | `prompt` image(base64) | 压缩/流量 | P3 |
-| S15 | 文件发送/附件（receipt/上传） | 传代码/文档 | L | `session/uploadFileBinary`、file receipt | 分片、断点、大文件 | P3 |
-| S16 | 图片/文件预览与下载 | 看 agent 产物 | M | `session/attachment`、`workspaceFiles` | — | P3 |
-| S17 | 语音输入 | 走路/躺着发指令 | M | Android STT | 权限、方言/隐私 | P3 |
-| S18 | 消息复制/反馈/重试 | 日常小便利 | S | `messageFeedback` | — | P3 |
-| S19 | 子 agent 查看 | 复杂任务排查 | M | 事件/subagent API | UI 复杂 | P3 |
-| S20 | Job 列表 + kill | 管后台任务 | M | `job/list/follow/kill` | — | P3 |
-| S21 | 文件浏览（只读） | 看产物/仓库 | M | `workspaceFiles/*` | 安全面（路径/大文件） | P3 |
-| S22 | 定时任务 schedule 管理 | 定时跑任务 | M | `schedule/*` | —— | P3 |
-| S23 | 命令/skills 触发（/命令、技能） | 高级用户 | M | `commands/*`、`skills/list` | 发现性与 UI | P3 |
-| S24 | 会话分享/导出（markdown） | 交付/记录 | S | — | — | P3 |
-| S25 | 终端（交互式 attach） | 手机应急 | L | `terminal/attach` 双向流 | 小屏体验差、风险高（DSH 可执行代码） | **P4** |
-| S26 | 设置/插件管理 | 桌面功能 | M | `settings/*`、`pluginManager/*` | 权限面过大，手机无必要 | **P4** |
-| S27 | DeepSeek 账号/余额 | 桌面已有 | S | `account/*` | 这不是 App 登录账号；loopback 回调手机做不了 | **P4** |
-| S28 | 多账号登录（多个 DSH 身份） | 团队/多身份 | L | 账号体系 | 首版单人多设备，没必要 | **P4** |
+| S1 | 会话列表（未读、最近活跃、搜索入口） | 每天第一眼 | M | `sessionController.list`、事件增量 | 列表水位/重连对齐；不用缓存做权限判断 | P2 |
+| S2 | 打开会话 + 历史分页（上滑加载） | 基础 | M | `session.follow`、`session.history`（throughSeq/beforeSeq） | 超长会话内存/渲染 | P2 |
+| S3 | **实时流式输出**（assistant 文本/推理/工具调用增量） | 核心爽点 | L | `session/subscribe`（DSH `session/follow {assistantStream:true}`） | 持久 seq + assistant `attemptId/revision/index` + snapshot baseline 三态机；**不能"按 seq 幂等合并"概括 token 流**；缺号/换 revision 要 rebaseline；RN 高频渲染性能 | P2 |
+| S4 | 发消息（文本；queue / steer） | 核心 | S | `session.send` → `sessionController.prompt` | 请求带客户端生成的 `requestId`：响应丢失可同一 ID 重试、幂等返回 accepted、不产生两条用户消息；忙态/队列语义 | P2 |
+| S5 | 停止当前回合 | 核心 | S | `session.stop` → `sessionController.cancel` | 只取消当前回合，保留 pending inbox | P2 |
+| S6 | 新建会话（选 workspace/cwd/preset） | 手机上开新任务 | M | `sessions.create` | `create` 无幂等键，响应丢失**不自动重试**；目录选择 UI 可简化 | P2 |
+| S7 | 工具调用卡片（基础折叠） | 看懂 agent 在干什么 | M | 事件渲染 | 事件 `data` 是自由 JSON，需自建 schema/兜底 | P2 |
+| S8 | 工具卡片详情：命令全文/diff/结果 | 审批和排错需要 | M | S7、bridge 从 `tool/call` 参数补齐 | 官方审批帧只有 toolName/reason/displayReason，diff 是 bridge enrichment | P3 |
+| S9 | 消息排队编辑 / steer（打断并引导） | 高级交互 | M | `session.queueUpdate`（P4）/ `prompt(mode:'steer')` | 交互复杂，容易做错；协议层 steer 在 P1 映射里已具备 | P4 |
+| S10 | 模型切换 | 不同任务不同模型 | S | `models.catalog`/`models.select` | 模型列表可能长（搜索/分组） | P4 |
+| S11 | todo/goal 进度展示 | 长任务可见性 | S | 事件/投影 | — | P3 |
+| S12 | 会话重命名/归档/fork | 管理多任务 | M | `sessions.rename/fork` | rename/fork 无幂等键，响应丢失不自动重试 | P3 |
+| S13 | 消息搜索 | 找回历史 | M | `sessions.search` | 服务端索引可用性 | P4 |
+| S14 | 图片发送（拍照/相册） | 截图/参考图 | M | `prompt` image(base64) | 压缩/流量 | P4 |
+| S15 | 文件发送/附件（receipt/上传） | 传代码/文档 | L | 独立 HTTP 路由 + 附件 | 分片、断点、大文件；别塞 WS | P4 |
+| S16 | 图片/文件预览与下载 | 看 agent 产物 | M | `session.attachment`、`workspaceFiles` | — | P4 |
+| S17 | 语音输入 | 走路/躺着发指令 | M | Android STT | 权限、方言/隐私 | P4 |
+| S18 | 消息复制/反馈/重试 | 日常小便利 | S | `messageFeedback` | — | P4 |
+| S19 | 子 agent 查看 | 复杂任务排查 | M | 事件/subagent API | UI 复杂 | P4 |
+| S20 | Job 列表 + kill | 管后台任务 | M | `job/list/follow/kill` | — | P4 |
+| S21 | 文件浏览（只读） | 看产物/仓库 | M | `workspaceFiles/*` | 安全面（路径/大文件） | P4 |
+| S22 | 定时任务 schedule 管理 | 定时跑任务 | M | `schedule/*` | — | P4 |
+| S23 | 命令/skills 触发（/命令、技能） | 高级用户 | M | `commands/*`、`skills/list` | 发现性与 UI | P4 |
+| S24 | 会话分享/导出（markdown） | 交付/记录 | S | — | — | P4 |
+| S25 | 终端（交互式 attach） | 手机应急 | L | `terminal/attach` 双向流 | 小屏体验差、风险高（DSH 可执行代码） | **P4（不建议）** |
+| S26 | 设置/插件管理 | 桌面功能 | M | `settings/*`、`pluginManager/*` | 权限面过大，手机无必要 | **P4（不建议）** |
+| S27 | DeepSeek 账号/余额 | 桌面已有 | S | `account/*` | 这不是 App 登录账号；loopback 回调手机做不了 | **P4（不建议）** |
+| S28 | 多账号登录（多个 DSH 身份） | 团队/多身份 | L | 账号体系 | 首版单人多设备，没必要 | **P4（不建议）** |
 
 ---
 
@@ -108,15 +123,15 @@
 
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
-| A1 | App 内审批卡片（同意/拒绝） | **核心卖点**：人不在电脑前也能放行 | M | `$events` waterfall + `$events/result` | 必须活跃 WS；超时/取消语义 | P1 |
-| A2 | 审批推送（锁屏收到，**小米推送**） | 真正"随时批" | M | Gateway、N2（Mi Push） | 仅覆盖小米系设备；通知只提醒，点开进 App | P2 |
-| A3 | 通知动作「同意/拒绝」直接处理 | 少点两层 | M | A2、通知 action | **Mi Push 通知按钮支持有限 → 降级 P3**；后台完成 RPC 不可靠 | P3 |
-| A4 | 审批详情（命令全文/diff/风险说明） | 敢批的前提 | M | S8、Host 插件补 context | 官方帧信息有限，需插件补 | P2 |
-| A5 | 提问回答（选项 + 自定义） | agent 卡住时救场 | M | `userQuestions` waterfall | 超时/attachWait 语义 | P2 |
-| A6 | 多端审批仲裁（谁有资格答） | 避免桌面+手机抢答 | M | A1、presence | 官方是"广播抢答"语义，必须自己定规则 | P2 |
-| A7 | 桌面在线时静默（不推手机） | 少打扰 | S | presence | 需要桌面端上报活跃 | P2 |
-| A8 | 通知去重/冷却/分类 | 不轰炸 | S | Gateway | — | P2 |
-| A9 | 高风险审批要求生物识别 | 防误触/丢手机 | S | Android BiometricPrompt | 增加操作成本 | P3 |
+| A1 | App 内审批卡片（同意/拒绝） | **核心卖点**：人不在电脑前也能放行 | M | bridge 内部 owner 客户端的 `$events` waterfall + `$events/result` | 必须活跃 WS；超时/取消语义；**多端 first-result-wins，其余收 cancel**；`kind:'rejected'` 是 listener 异常、不是用户拒批 | P2 |
+| A2 | 审批推送（锁屏收到，**小米推送**） | 真正"随时批" | M | Gateway、N2（Mi Push） | 仅覆盖小米系设备；通知只提醒，点开进 App | P3 |
+| A3 | 通知动作「同意/拒绝」直接处理 | 少点两层 | M | A2、通知 action | **Mi Push 通知按钮支持有限 → 降级**；后台完成 RPC 不可靠，失败需 fail-closed | P4 |
+| A4 | 审批详情（命令全文/diff/风险说明） | 敢批的前提 | M | S8、bridge enrichment | 官方帧信息有限，需 bridge 补 | P3 |
+| A5 | 提问回答（选项 + 自定义） | agent 卡住时救场 | M | `userQuestions` 投影；区分 **open / continued** | `open` 走当前 waterfall；`continued` 只能 `userQuestions.answer`（steer 新消息）；重复回答有明确错误；重开后从投影恢复 pending | P2 |
+| A6 | **多端审批/提问仲裁（谁有资格答）** | 避免桌面+手机抢答 | M | E2（bridge 内部 owner 事件客户端） | 复用官方 `$events` first-result-wins/cancel，bridge 与桌面是同级 owner client（⏳P1 原型验证）；pending 用持久指纹重绑定，**不能依赖 gateway eventId/审计 ID** | P1 |
+| A7 | 桌面在线时静默（不推手机） | 少打扰 | S | 桌面侧 presence 上报 | **当前没有现成的桌面在线 API**：需桌面 UI 插件上报，bridge 只能看到自己的连接；后置 | P4 |
+| A8 | 通知去重/冷却/分类 | 不轰炸 | S | Gateway/DO | 同一 pending 只推一次；遵守 Mi Push 配额 | P3 |
+| A9 | 高风险审批要求生物识别 | 防误触/丢手机 | S | Android BiometricPrompt | 增加操作成本 | P4 |
 
 ---
 
@@ -125,16 +140,16 @@
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
 | N1 | FCM 推送（非小米/海外设备，可选） | Android 通用推送 | M | Gateway、Google 服务 | 首版不做：国内无 GMS 收不到；留作后续扩展 | **P4** |
-| N2 | **小米推送 Mi Push（首版选定）** | 小米系设备锁屏提醒 | L | 小米开放平台 AppID/AppKey/AppSecret + App 原生模块 + Gateway push provider | 只覆盖小米/Redmi/POCO；Expo Go 不支持；有配额/频次限制 | **P2（已定）** |
-| N3 | 前台/后台自动重连（AppState/网络切换/在线恢复） | 打开就能用 | M | — | 事件流不重放，需 follow/page 重建 | P1 |
-| N4 | 通知设置（按类型开关/免打扰时段） | 控制打扰 | S | — | — | P2 |
-| N5 | Android 前台服务常驻连接（"实时模式"开关） | 非小米设备/无推送时的替代 | M | — | 常驻通知、耗电、被 ROM 杀；只建议作为可选模式 | P3 |
-| N6 | 静默推送唤醒 | 努力保持实时 | S | — | 不可靠，别依赖 | P3 |
+| N2 | **小米推送 Mi Push（首版选定）** | 小米系设备锁屏提醒 | L | 小米开放平台 AppID/AppKey/AppSecret + App 原生模块 + Gateway push provider | 只覆盖小米/Redmi/POCO；Expo Go 不支持；有配额/频次限制 | **P3（已定）** |
+| N3 | 前台/后台自动重连 + 断线恢复（AppState/网络切换/在线恢复） | 打开就能用、不丢消息 | M | bridge 恢复语义（R1/R3） | follow **没有 lastSeq**：恢复 = 重开 follow 拿新 snapshot + history 补旧页 + assistant baseline；seq 跳号直接失败、需 rebaseline；后台/退出后 pending 以 bridge/投影为准 | P1（协议/模拟）/ P2（App） |
+| N4 | 通知设置（按类型开关/免打扰时段） | 控制打扰 | S | N2 | — | P3 |
+| N5 | Android 前台服务常驻连接（"实时模式"开关） | 非小米设备/无推送时的替代 | M | — | 常驻通知、耗电、被 ROM 杀；只建议作为可选模式 | P4 |
+| N6 | 静默推送唤醒 | 努力保持实时 | S | — | 不可靠，别依赖 | P4 |
 
 > **已定：N2 小米推送为主通道**。接入要点：① 小米开放平台注册应用（包名+签名）拿 AppID/AppKey/AppSecret；
 > ② App 内嵌 Mi Push SDK（Expo config plugin + dev build，**Expo Go 不可用**），注册得 `regId`；
-> ③ `regId` 随配对/启动上报 Gateway；④ Gateway 用 AppSecret 调小米服务端 API；⑤ 去重/冷却/合并，遵守配额。
-> 非小米设备收不到通知——接受该限制，provider 接口预留 FCM/其它厂商（N1/N5 兜底）。
+> ③ `regId` 随配对/启动上报 Gateway（D1 存 device 记录，变化要更新）；④ Gateway 用 AppSecret 调小米服务端 API；
+> ⑤ 去重/冷却/合并，遵守配额。非小米设备收不到通知——接受该限制，provider 接口预留 FCM/其它厂商（N1/N5 兜底）。
 
 ---
 
@@ -142,18 +157,19 @@
 
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
-| E1 | 协议包（TS 类型 / codec / 版本协商） | 三端唯一协议真相源 | M | — | 版本不兼容策略要早定 | P1 |
-| E2 | **Host 插件骨架**（`mobile/v1` 白名单 + 事件适配 + 审批 answerer） | 方案 C 的核心 | L | `ctx.sessions`/`ctx.approval` 等 | DSH 内部 API 变化快；只依赖稳定缝 | P1 |
-| E3 | **Gateway 核心**（Cloudflare Worker + Durable Object + D1/KV：worker enrollment、配对、presence、帧转发；无账号） | 外网与多设备的地基 | L | — | CF 配额/DO 计费；本地 `wrangler dev` 开发 | P2 |
-| E4 | 设备级凭据（短 JWT + refresh 轮换 + 吊销） | 长期登录 + 可踢人 | L | E3 | 官方无此能力，必须自建且真吊销 | P2 |
-| E5 | 方法白名单/角色（operator 默认；插件侧强制） | 手机≠全权 owner | M | E2 | 本版本 DSH 只有 owner，插件必须自己拦 | P2 |
-| E6 | TLS/WSS（证书校验） | 否则 cookie/内容明文 | S | — | 自签需证书固定 | P2 |
-| E7 | 配对/登录限速防爆破 | 公网暴露的底线 | S | E3 | — | P2 |
-| E12 | Gateway 自托管管理凭据（admin token / worker enrollment token） | 防止陌生人注册 worker、管理设备 | M | E3 | 无账号体系的必要安全层 | P2 |
-| E8 | 审计日志（设备操作/审批记录） | 事后追溯 | S | E2/E3 | 隐私边界 | P3 |
-| E9 | 证书固定（自签/自托管场景） | 防中间人 | S | E6 | 换证流程 | P3 |
-| E10 | 端到端加密（帧级，Gateway 只见密文） | "中转不存内容"可验证 | L | 配对公钥体系 | 复杂度高，可后置 | P3 |
-| E11 | 隐私政策/权限说明/安全提示 | 上架与信任 | S | — | — | P2 |
+| E1 | 协议包（TS 类型 / codec / 版本协商 / 错误码） | 三端唯一协议真相源 | M | — | 版本不兼容策略要早定 | P1 |
+| E2 | **Host 插件骨架**（`mobile/v1` 白名单 + `ctx.sessionController` 映射 + 事件适配 + 内部 loopback 官方 owner 客户端 + LAN TLS 监听/配对/设备库） | 方案 C 的核心 | L | `ctx.sessionController`、`$events`、`userQuestions`、`ctx.webServer` | DSH 内部 API 变化快；只依赖稳定缝；官方接口只在 loopback 使用；owner 客户端方案 ⏳待原型验证 | P1 |
+| E3 | **Gateway 核心**（Cloudflare Worker + Durable Objects + D1：worker enrollment、配对、presence、帧转发、推送路由；无账号） | 外网与多设备的地基 | L | — | **D1 = 持久事实；DO = 配对码/票据/鉴权版本/限流等强一致状态 + socket 路由（每 worker 连接 DO + Registry DO）；KV 仅缓存**；CF 配额/DO 计费；本地 `wrangler dev` 开发 | P3 |
+| E4a | **LAN 设备凭据**（Ed25519 设备密钥 + 主机签名绑定证书；挑战-响应；authEpoch；可吊销） | P1 手机鉴权的底线 | M | E2、C1 | 不复用官方 owner cookie；私钥只存 Android Keystore；证书轮换需重新配对 | P1 |
+| E4b | **Gateway 设备凭据**（短期 JWT + refresh 轮换 + 吊销） | 外网长期登录 + 可踢人 | L | E3 | 官方无此能力，必须自建且真吊销（授权版本 + 关闭存量 WS + 重连先同步）；JWT 短不等于存量连接失效 | P3 |
+| E5 | 方法白名单/角色（operator 默认；插件侧强制） | 手机≠全权 owner | M | E2 | 本版本 DSH 只有 owner principal，bridge 必须自己拦 | P1 |
+| E6 | TLS/WSS（证书校验） | 否则凭据/内容明文 | S | — | LAN 自签需指纹固定；Gateway 用正规证书 + WSS | P1（LAN）/ P3（Gateway） |
+| E7 | 配对/登录限速防爆破 | 暴露面的底线 | S | E3 | LAN 配对与 Gateway 配对都要限速 + 原子核销 | P1（LAN）/ P3（Gateway） |
+| E8 | 审计日志（设备操作/审批记录） | 事后追溯 | S | E2/E3 | 隐私边界；bridge 记录设备/方法/审批，Gateway 记录连接/吊销 | P3 |
+| E9 | 证书固定（自签/自托管场景） | 防中间人 | S | E6 | 二维码携带证书指纹；换证流程要提示重配对 | P1（LAN 指纹固定）/ P3（Gateway 可选） |
+| E10 | 端到端加密（帧级，Gateway 只见密文） | "中转不存内容"可验证 | L | Worker 身份固定 + 认证握手 | **v1 Gateway 是可信中继、内容可读**；E2EE 需二维码包含 Worker 公钥/指纹 + 认证握手与密钥确认，手填短码不足 | **P4** |
+| E11 | 隐私政策/权限说明/安全提示 | 上架与信任 | S | — | 需说明中转保留策略、非 E2EE | P4 |
+| E12 | Gateway 自托管管理凭据（admin token / worker enrollment token） | 防止陌生人注册 worker、管理设备 | M | E3 | 无账号体系的必要安全层；用 Workers Secrets | P3 |
 
 ---
 
@@ -161,75 +177,123 @@
 
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
-| G1 | e2e 测试（假手机 ↔ Gateway ↔ 真 DSH） | 防回归 | M | E1–E3 | 搭测试环境要投入 | P2 |
-| G2 | 本地缓存/离线只读 | 地铁/弱网可看 | M | S1–S3 | 按 `(host, session, seq)` 建模 | P3 |
-| G3 | 多语言（中/英） | 覆盖面 | S | — | — | P2 |
-| G4 | 深色模式/字号/无障碍 | 夜间/长辈 | S | — | — | P2 |
-| G5 | 崩溃/性能监控 | 线上排障 | S | — | 可选自建/第三方 | P3 |
-| G6 | 应用分发（内测 APK / 上架） | 装到手机 | M | — | 商店审核（远程控制类要说明定位） | P2 |
-| G7 | 桌面小组件（待审批数/最近会话） | 一眼可见 | M | — | — | P3 |
-| G8 | EAS 热更新（JS 层） | 快速修 bug | S | — | 审核政策 | P3 |
+| G1 | 桥接/e2e 测试（假手机 Node 客户端 ⇄ bridge ⇄ 真 DSH；P3 加 Gateway） | 防回归，R1–R8 的证据来源 | M | E1、E2；P3 加 E3 | `tools/bridge-probe` 先跑 P1；`packages/e2e` 从 P2 起；搭测试环境要投入 | P1（bridge-probe）/ P3（Gateway e2e） |
+| G2 | 本地缓存/离线只读 | 地铁/弱网可看 | M | S1–S3 | 按 `(host, session, seq)` 建模；临时 token 流不缓存为持久事实 | P4 |
+| G3 | 多语言（中/英） | 覆盖面 | S | — | — | P4 |
+| G4 | 深色模式/字号/无障碍 | 夜间/长辈 | S | — | 新拟物阴影在低端机需降级（简化阴影开关） | P2 |
+| G5 | 崩溃/性能监控 | 线上排障 | S | — | 可选自建/第三方 | P4 |
+| G6 | 应用分发（内测 APK / 上架） | 装到手机 | M | — | 商店审核（远程控制类要说明定位）；内测 APK 可随 P2 构建，正式上架在 P4 | P4 |
+| G7 | 桌面小组件（待审批数/最近会话） | 一眼可见 | M | — | — | P4 |
+| G8 | EAS 热更新（JS 层） | 快速修 bug | S | — | 审核政策 | P4 |
 
 ---
 
-## 9. 依赖关系（先做什么）
+## 9. 可靠性验收（对应设计 §7.2 的 8 条）
 
-```
-P0: V1 → V2 → V3
-P1: E1 → E2 → (C1/C2) → S1→S2→S3→S4/S5→S6 → A1
-                 S7 可并行；N3 在 S2 后加
-P2: E3 → E12/E7/E4/E5 → C3/C4/C5 → C6/C8
-    → N2（Mi Push 原生模块 + Gateway provider）→ A2/A5/A6 → A4、S8、S9–S12、G1/G6
-P3: C9/C10/C12/C14/C15、S13–S24、A3/A9、E8–E10、N5/N6、G2/G5/G7/G8
-```
+> 编号与设计文档 §7.2 完全一致；**P1 用 `tools/bridge-probe`（假手机 Node 客户端）验收**，
+> 涉及真机/推送/Gateway 的项在后续阶段验收。**完成 = 有可复现证据，不得把待验证写成通过**；
+> 半成品状态口径沿用 [p0-probe-report.md](./p0-probe-report.md) 的三分表。
 
-**关键路径**：E2（Host 插件）与 S3（流式渲染）决定"能不能用"；E3/E4/E12（Gateway/凭据/管理凭据）
-决定"敢不敢用"（公网）；N2（小米推送）决定小米用户"收不收得到通知"。
+| ID | 验收项（设计 §7.2 简述） | 阶段与简要通过标准 |
+|---|---|---|
+| R1 | **断网恢复** | P1：输出中断网再恢复，临时文本与最终消息不重复、不丢最终内容（snapshot-first + history + assistant baseline） |
+| R2 | **发送丢响应** | P1：发消息响应丢失后重试有明确请求身份（`requestId`）与去重规则，不产生两条用户消息 |
+| R3 | **后台/进程退出** | P1（协议/模拟）：后台或进程退出后重开仍能处理**仍有效**的 pending，失效项能解释原因；P3（真机推送） |
+| R4 | **审批竞争** | P1：桌面先审批 → 手机旧卡及时失效；重复回答不二次执行；手机先答反向同理（first-result-wins/cancel） |
+| R5 | **DSH 重启** | P1：旧交互句柄正确失效，界面能解释状态（`host-restarted`），不出现假按钮 |
+| R6 | **吊销生效** | P1（LAN）：已连接手机被吊销后旧 WS/旧凭据不能继续操作；P3（Gateway）：单 binding 与整机吊销行为符合定义 |
+| R7 | **多电脑隔离** | P2（LAN 双电脑）/ P3（Gateway）：切换时凭据、缓存、流式状态、pending 不串 |
+| R8 | **Gateway DO 休眠/重连** | P3：DO 休眠唤醒、uplink 重连后身份与路由正确恢复；pending 重投/取消不丢 |
+
+> 设计 §5.4 的 P2 门槛：P2 完成时至少 R1–R5、R7 在真机通过，R6 在 LAN 路径通过；
+> R7 依赖 App 双机场景，不在 P1 验收范围；R8 与 R6 的 Gateway 语义在 P3 验证。
 
 ---
 
-## 10. 如果不想逐项选：默认勾选建议
-
-**"先能用"最小集（推荐直接勾）**
+## 10. 依赖关系（先做什么）
 
 ```
-V1 V2 V3（可选合并进 P1）
-C1 C2
-S1 S2 S3 S4 S5 S6 S7
-A1
-E1 E2
-N3
+P0: V1 → V2（V3 可选；只固定协议事实）
+P1: E1 → E2 → (C1 + E4a + E5 + E6/E9 + C2) → N3/R1/R2/R3 → A6/R4/R5
+    → tools/bridge-probe 跑通发消息/流式/断网恢复/审批提问竞争；R6 的 LAN 部分随 C1/E4a
+P2: S1 → S2 → S3 → S4/S5 → S6 → S7、A1、A5；C3 扫码配对、C5/C6 LAN 基础
+    → 真机过 R1–R5、R7（两台电脑 LAN 隔离）
+P3: E3 → E12/E7/E4b → C4/C13 → C5/C6（Gateway）/C7/C8 → N2 → A2/A4/A8、S8/S11/S12、G1
+    → 验证 R6（Gateway）、R7（Gateway）、R8
+P4: 其余增强（C9–C12/C14/C15、S9/S10/S13–S28、A3/A7/A9、N1/N5/N6、E10/E11、G2/G3/G5–G8）
 ```
 
-**"可以对外说可用" 1.0 集**
+**关键路径**：
+- E2（Host 插件/会话与事件适配）+ S3（流式状态机）决定"能不能用"；
+- C1 + E4a + E9（LAN TLS/设备证书/指纹固定）决定"敢不敢在局域网用"；
+- R1–R5 与 R6（LAN 部分）（断线恢复/幂等/pending/多端竞争/重启/吊销）决定"用起来是否可靠"；
+- E3/E4b/E12/C8（Gateway/凭据/吊销）决定"敢不敢上公网"；
+- N2（小米推送）决定小米用户"收不收得到通知"。
+
+---
+
+## 11. 如果不想逐项选：默认勾选建议
+
+**P1 最小闭环（推荐直接勾，`bridge-probe` 验收）**
+
+```
+C1 C2 E1 E2 E4a E5 E6 E7 E9 N3 A6
++ 验收 R1 R2 R3 R4 R5，以及 R6 的 LAN 部分
+```
+
+**P2 局域网 MVP 集**
 
 ```
 上面的全部 +
-C3 C4 C5 C6 C7 C8 C13
-S8 S9 S10 S11 S12
-A2 A4 A5 A6 A7 A8
-N2 N4
-E3 E4 E5 E6 E7 E11 E12
-G1 G3 G4 G6
+C3 C5 C6（LAN 基础）
+S1 S2 S3 S4 S5 S6 S7 A1 A5 G4
++ 真机 R1–R5、R7（LAN 双电脑）
 ```
 
-> 按已定决策：N2=小米推送；A3（通知内直接同意/拒绝）移到 P3；N1（FCM）不做；C11（账号）不做。
+**P3 "可以对外说可用" 1.0 集**
+
+```
+上面的全部 +
+C4 C7 C8 C13
+S8 S11 S12
+A2 A4 A8
+N2 N4
+E3 E4b E8 E12
+G1
++ R6（Gateway）、R7（Gateway）、R8
+（C5/C6 的 Gateway presence/切换随 C4/E3 补；E6/E7 的 Gateway 部分随 E3 补）
+```
+
+**P4 增强集**
+
+```
+C9 C10 C11 C12 C14 C15
+S9 S10 S13–S28
+A3 A7 A9
+N1 N5 N6
+E10 E11
+G2 G3 G5 G6 G7 G8
+```
+
+> 按已定决策：N2=小米推送；A3 降级 P4；N1（FCM）不做；C11（账号）不做；
+> A7 依赖桌面侧 presence 上报（当前无现成 API，后置）。
 
 ---
 
-## 11. 决策状态与还需要你回复的
+## 12. 决策状态与还需要你回复的
 
-**已定**：方案 C（Host 插件 + Gateway）；Android 先行、iOS 不做；**推送以小米 Mi Push 为主、预留其它厂商
-provider**；**无账号**（扫码/手填一次性配对）；**多设备 = 多台电脑切换**；**Gateway 部署到 Cloudflare
-（Workers/DO/D1/KV）**；**按 P0→P1→P2→P3 逐步推进**；不做人日评估；视觉风格采用 neumorphism
-（见 [mobile-ui-style.md](./mobile-ui-style.md)）。
+**已定**：方案 C（Host 插件 + Gateway）；Android 先行、iOS 暂缓；**推送以小米 Mi Push 为主、预留其它厂商
+provider**；**无账号**（扫码/手填一次性配对，设备密钥 + 绑定证书）；**多设备 = 多台电脑切换**；
+**Gateway 部署到 Cloudflare（Workers/DO/D1，KV 仅缓存）**；**可靠性/鉴权前移**；
+**P1 先做 Host 适配原型，再展开完整 App 与 Gateway**；**按 P0→P4 顺序推进**；不做人日估算；
+视觉风格采用 neumorphism（见 [mobile-ui-style.md](./mobile-ui-style.md)）。
 
 **待你提供/确认**：
 
-1. **功能取舍**：P1 是否全做？P2/ P3 里要哪些？（按 ID 回复）
-2. **Cloudflare 配置**：账号 + API Token（Workers/D1/KV）+ 域名或 `workers.dev` 子域；也可先用本地
+1. **功能取舍**：P1/P2/P3/P4 里要哪些？（按 ID 回复）
+2. **Cloudflare 配置**：账号 + API Token（Workers/D1/DO）+ 域名或 `workers.dev` 子域；也可先用本地
    `wrangler dev` 开发、部署后补配置。
 3. **小米开放平台配置**：应用包名 + 签名、AppID/AppKey/AppSecret（Mi Push 必需）。
 4. **视觉确认**：先看 neumorphism 静态稿/组件预览，确认后固化 tokens。
 
-> 回复形如："P1 全做；P2 要 C3–C8/C13/A2/A4–A8/N2/N4/E3–E7/E11/E12/G1/G3/G4/G6，砍 S9/S12/A4；P3 暂缓"。
+> 回复形如："P1 全做；P2 全做；P3 要 C4/C7/C8/C13/A2/A4/A8/N2/N4/E3/E4b/E8/E12/G1，砍 S8/S11/S12；P4 暂缓"。

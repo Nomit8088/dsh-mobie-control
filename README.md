@@ -3,42 +3,77 @@
 用**原生 Android App** 远程控制跑在自己电脑上的 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness)，
 支持多台电脑之间切换、审批推送；不是浏览器方案（区别于 `dsh-pocket`）。
 
+> 本仓库以本机 DSH `0.2.1-rc.2` 的源码核实结论为事实基准，详见
+> [docs/implementation-facts.md](docs/implementation-facts.md)。DSH 迭代快，升级后需按该文档的方式复核。
+
 ## 架构（方案 C）
 
 ```
-Android App ⇄(WSS/局域网直连)⇄ Gateway ⇄(outbound WSS)⇄ 电脑端 Worker ⇄ DSH Host 插件 ⇄ ctx.sessions/approval/...
-   Expo/RN                  Cloudflare Workers           dsh 插件内 uplink        mobile/v1 协议
+P1/P2 · 局域网（P1 先用假手机 Node 客户端验证协议与可靠性）
+┌─────────────┐   WSS/HTTPS（TLS + 设备证书）   ┌──────────────────────────────┐
+│  Android    │ ⇄ ─────────────────────────── ⇄ │ Host 插件 dsh-mobile-bridge  │
+│  App        │      bridge LAN 监听器            │  ├ ctx.sessionController     │
+└─────────────┘                                  │  ├ $events owner 客户端      │
+                                                 │  └ LAN 设备鉴权/配对         │
+                                                 └──────────────┬───────────────┘
+                                                                │ 同进程
+                                                           DSH 进程
+
+P3 · 外网
+Android App ⇄(WSS)⇄ Cloudflare Gateway（Workers + Durable Objects + D1）⇄(outbound WSS)⇄ bridge uplink ⇄ DSH Host 插件
 ```
 
 - **手机 App**：Expo / React Native（Android 先行），Neumorphism 视觉风格。
-- **电脑端**：DSH Host 插件（Cordis）+ uplink；无需公网 IP、不开端口。
-- **Gateway**：Cloudflare Workers + Durable Objects + D1/KV（本地用 `wrangler dev`）。
-- **认证**：无账号；电脑生成一次性配对码 → 手机扫码/手填 → 设备凭据（短 JWT + refresh，可吊销）。
-- **推送**：小米 Mi Push 为主，预留其它厂商 provider。
-- **多设备**：多台电脑（worker）各自一条绑定，App 内切换。
+- **Host 插件（bridge）**：DSH Web profile 插件；`mobile/v1` 窄协议白名单。
+  - 会话业务入口是 **`ctx.sessionController`**（`prompt` / `cancel` / `page` / `follow` / `list` / `search` …）；
+    **`ctx.sessions` 只是内存 live SessionStore，不是业务入口**，不能承担会话列表/发消息/历史分页。
+  - 审批/提问**不另注册 answerer**，而是在插件内起 loopback 官方 owner 事件客户端，复用官方 `$events`
+    waterfall + `$events/result` 的 first-result-wins / cancel 仲裁（⏳待 P1 原型验证）。
+- **认证（无账号，设备证书而非官方 cookie）**：
+  - P1：**LAN 一次性配对**（TLS + 扫码/手填固定自签证书指纹；设备 Ed25519 密钥 + 主机签名的绑定证书，
+    挑战-响应认证，可吊销），**不把官方 owner cookie 给手机**；
+  - P3：**Cloudflare Gateway 短期 JWT + refresh 轮换 + 设备吊销闭环**（授权版本、关闭存量 WS、重连先同步）。
+- **Gateway**：Cloudflare Workers + Durable Objects + D1（本地用 `wrangler dev`）；权威安全状态放 DO，
+  持久事实放 D1，KV 只做允许短暂旧值的缓存。
+- **推送**：阶段 3 接小米 Mi Push，推送层做成 provider 接口预留其它厂商。
+- **多设备**：P2 做设备列表/切换基础与两台电脑的 LAN 数据隔离；阶段 3 做 Gateway 多电脑切换与吊销。
 
 ## 文档
 
 - 架构与方案：[docs/native-mobile-remote-design.md](docs/native-mobile-remote-design.md)
+- **实现事实基准**：[docs/implementation-facts.md](docs/implementation-facts.md)（DSH 0.2.1-rc.2 源码核实 + 修订决策）
+- 协议规范（`mobile/v1`）：[docs/protocol.md](docs/protocol.md)
+- 安全模型（凭据/配对/吊销/存储分工）：[docs/security.md](docs/security.md)
 - 功能取舍表：[docs/feature-matrix.md](docs/feature-matrix.md)
 - 视觉规范（Neumorphism）：[docs/mobile-ui-style.md](docs/mobile-ui-style.md)
-- 阶段 0 协议验证报告：[docs/p0-probe-report.md](docs/p0-probe-report.md)
-- 协议（mobile/v1）：docs/protocol.md（待写）
+- 阶段 0 协议事实验证报告：[docs/p0-probe-report.md](docs/p0-probe-report.md)
 
 ## 当前进度
 
-- [x] 方案设计、功能取舍表、视觉规范
-- [x] 仓库骨架（pnpm workspace）
-- [x] **阶段 0：协议验证** —— `tools/protocol-probe` 已在本机 DSH `0.2.1-rc.2` 跑通
+阶段顺序：P0 协议事实验证（已完成、范围有限）→ P1 Host 适配原型 + LAN 设备鉴权 + 可靠性闭环 →
+P2 Android App LAN MVP → P3 Cloudflare Gateway + 多电脑切换 + 小米推送 → P4 增强 / E2EE / 托盘 / 上架。
+
+- [x] 方案设计、实现事实核实、功能取舍表、视觉规范、仓库骨架
+- [x] **阶段 0：协议事实验证（部分范围）** —— `tools/protocol-probe` 在 Node 24 + 本机 DSH `0.2.1-rc.2` 跑通
   （v1 cookie → `/api/session/list` 44 条会话 → `/api/remote.mux` `$events` ready →
-  `session/follow` snapshot cursor=2086/records=735 → `session/control` baseline）
-- [ ] 阶段 1：`mobile-protocol` + Host 插件 + Expo MVP（局域网）
-- [ ] 阶段 2：Cloudflare Gateway + 配对 + presence + 小米推送 + 多设备
-- [ ] 阶段 3：增强/上架
+  `session/follow` 空闲会话 snapshot cursor=2086/records=735 → `session/control` baseline）。
+  只覆盖 Node 客户端与空闲会话，**未验证** Android/Hermes、运行中 token 流、prompt/cancel、审批回答、
+  断线恢复、多端仲裁、Host 插件与 Gateway——见 [p0 报告](docs/p0-probe-report.md)。
+- [ ] **阶段 1：Host 适配原型（bridge）+ LAN 设备鉴权 + 可靠性闭环**
+  - `packages/mobile-protocol` 类型 + `dsh-mobile-bridge`：LAN TLS 监听、配对/设备证书/吊销、
+    `ctx.sessionController` 适配、事件流、内部 loopback 官方 owner 客户端转发审批/提问；
+  - 断线恢复（follow snapshot + history + assistant baseline）、prompt `requestId` 幂等、
+    审批/提问多端竞争（复用 `$events` first-result-wins/cancel）；
+  - 用 **`tools/bridge-probe`（假手机 Node 测试客户端）** 在真实 DSH 上闭环验收 R1–R5 与 R6（LAN 部分）。
+- [ ] **阶段 2：Android App LAN MVP** —— Expo/RN：扫码/手填配对、设备列表/切换基础、
+  会话列表/聊天/流式渲染/审批提问卡、断网恢复、凭据安全存储；真机过 R1–R5、R7（LAN 双电脑）
+- [ ] **阶段 3：Cloudflare Gateway + 多电脑切换 + 小米推送** —— 外网中转、enrollment/配对/presence、
+  device JWT+refresh+吊销闭环、多电脑切换、Mi Push 审批提醒、DO 休眠/重连（R6 Gateway/R8）
+- [ ] **阶段 4：增强** —— 附件/搜索/fork、模型切换、通知动作、E2EE、电脑托盘/自启、上架
 
 ## 快速验证（阶段 0）
 
-需要本机安装 DSH（`npm i -g @deepseek-ai/dsh`）。
+需要本机安装 DSH（`npm i -g @deepseek-ai/dsh`）与 Node.js 24。
 
 ```powershell
 pnpm install
@@ -48,16 +83,19 @@ dsh --profile web --port 3999 --no-open
 node tools/protocol-probe/probe.mjs "http://127.0.0.1:3999/?token=..."
 ```
 
-探针会验证：v1 cookie 交换 → `POST /api/session/list` → `/api/remote.mux` 的 `$events` ready →
-`session/follow` 快照/事件 → `session/control` baseline。
+> 探针**只验证 Node 客户端的协议事实**：v1 cookie 交换 → `POST /api/session/list` →
+> `/api/remote.mux` 的 `$events` ready → `session/follow` 快照 → `session/control` baseline。
+> 它不是 App 产物、不是产品接入方式，也不证明 Android 端或桥接方案可行；
+> 正式接入走 bridge `mobile/v1` + LAN 设备证书（P1）/ Gateway（P3）。
 
 ## 目录
 
 ```
-packages/   mobile-protocol / dsh-mobile-bridge / mobile-push-xiaomi / e2e
-apps/       gateway（Cloudflare Worker）/ mobile（Expo App）
-tools/      protocol-probe（阶段 0）
-docs/       方案/功能/视觉文档
+packages/   mobile-protocol / dsh-mobile-bridge / mobile-push-xiaomi（P3）/ e2e（P2 起）
+apps/       gateway（Cloudflare Worker + DO + D1，P3）/ mobile（Expo App）
+tools/      protocol-probe（P0 验证）/ bridge-probe（P1 假手机测试客户端）
+docs/       方案 / 事实 / 协议 / 安全 / 功能 / 视觉 / P0 报告
 ```
 
-> 说明：DSH 正在快速迭代（本机验证版本 `0.2.1-rc.2`）。插件只依赖稳定缝，协议走 `mobile/v1` 隔离。
+> 说明：DSH 正在快速迭代（本机验证版本 `0.2.1-rc.2`）。插件只依赖稳定缝，协议走 `mobile/v1` 隔离；
+> 与官方 Web 协议的精确对应关系见 [protocol.md](docs/protocol.md)。
