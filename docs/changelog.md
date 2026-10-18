@@ -5,6 +5,74 @@
 > 与既有文档冲突时先按 DSH 源码/实测修正文档，再在此记录，禁止静默偏离。
 
 ---
+---
+
+## 2026-10-18 · P1 验收反馈修复（Blocking 1–3 + probe 断言/文档同步）
+
+- 日期：2026-10-18
+- 范围：**protocol / bridge / probe / docs**
+- commit：`b3bc278`（代码+测试+验收工具）；本文档所在 docs 提交见 `git log -1 -- docs/changelog.md`。
+- 触发：独立验收会话按 design §7.1 / protocol §11 复验 P1，提出 3 个 blocking 与 probe 断言、文档问题。
+
+### 行为变更（修复）
+
+- **提问结算（Blocking 1）**：bridge 现在对 open / continued 提问都做 durable 结算，不再只写 `submitted`：
+  - 新增证据源：会话事件 `tool/result`（`pending:true` → open→continued 迁移；`answers` → settled）、`userQuestions` 投影轮询（1.5s，作为无订阅/桌面作答的兜底）、`user/message` 的 `source.kind="user-question-reply"`（continued 回答的持久证据）；
+  - `question/respond` 前置路径复核：`phase=continued` 时走 `ctx.userQuestions.answer`，返回 `queued`，待 durable 证据后升级 `settled`；
+  - settled/closed 后从 `pending/list` 移除；`interaction/closed{reason:"settled", outcome:{value:{answers:[...]}}}`；
+  - timed 提问的 `open→continued` 迁移使用**同一 pendingId** 重新广播 `question/request{phase:"continued", answerPath:"answer"}`；
+  - 宽限：open/continued 答复后若 12s/20s 内无 durable 证据则 `closed-unconfirmed`（不伪造 settled）。
+- **配对并发原子性（Blocking 2）**：`PairingManager.claim` 串行化（per-manager 队列）+ 两阶段事务：
+  - `available→claiming` 在同一 store 事务内写 `claimId/devicePubKey/bindingId`（**预留 bindingId**）；
+  - 签名在事务外进行，`claiming→claimed` 再在事务内复核 `state/devicePubKey/bindingId` 并只创建一条 binding；
+  - 并发同设备：全部返回同一个 `bindingId`/同一证书（`duplicate:true`）；并发不同设备：仅一个成功，另一个 `auth/pairing-code-used|invalid`；
+  - 崩溃恢复：claiming 阶段已有预留 bindingId，重试续签同一 binding。
+- **吊销闭环（Blocking 3）**：补齐 protocol §8.5 P1 条件：
+  - **逐请求检查**：每个 `req` 分发前校验 binding 存在/未吊销/device 未吊销/`authEpoch` 严格相等（新 `checkConnectionAuthorization`），失败返回 auth 错误并关闭（4001/4003）；审批/提问答复在吊销后返回 `interaction/revoked`；
+  - **pending 撤销**：吊销 binding/device 时，已由该设备答复的 pending 全局关闭 `interaction/closed{reason:"revoked"}`；其余 live pending 只向被吊销设备的连接发 `interaction/closed{reason:"revoked"}`，不影响其他设备；
+  - **帧字段**：`binding/revoked` 新增必需 `authEpoch`（吊销后的新版本）；
+  - **诊断**：loopback admin `POST /admin/revoke` 新增 `closeConnections:false`（仅用于确定性地验证逐请求检查；不跳过吊销，下一请求仍拒绝）。
+- **验收工具修正**：probe 新增 q1-open、q1-continued、pair-race、multi-device 场景；R1/R3/R4/R6 断言改为可失败条件（raw 计数、cursor 边界、eventId 映射、精确错误码、settled 必达）；evidence 全量脱敏（token 不再写入日志）；probe 临时实例把 shipped `standard` preset 的 `tool-ask-user` 覆盖为 `mode: timed` 以真实触发 timed 提问；新增 `pnpm test:unit`（19 个用例：并发配对、握手/伪造签名/epoch、提问结算/continued、吊销撤销、逐请求授权）。
+- **安全**：不再在启动日志打印配对码/配对 URI（只提示从 loopback admin 读取）；恢复 `tools/owner-client-lab` 与 `tools/tls-lab` 验证工具，修正文档引用。
+
+### 协议字段/错误码/状态机（新增或明确）
+
+- 提问：`question/request.phase` 现在会真实从 `open` 迁移到 `continued`（同一个 pendingId）；`question/respond` 的 `settleState` 区分 `queued`（continued 已入队）与 `settled`（durable）；结算 `outcome.value={answers:[...]}`。
+- 错误码：新增使用 `interaction/revoked`（吊销后的答复/已关闭 pending）；逐请求 auth 失败使用 `auth/unknown-binding|auth/binding-revoked|auth/epoch-mismatch`。
+- `binding/revoked` 帧增加 `authEpoch:number`（协议 §8.6 既有示例的落地）。
+- 管理面：`/admin/debug` 的 pending 项新增 `eventId/callId/phase/answerPath`（loopback 诊断，用于 eventId 映射断言）。
+- 文档裁决见 protocol.md §14.8（提问结算证据、continued 迁移、逐请求授权、吊销顺序、admin 诊断开关、probe timed preset）。
+
+### 文档同步（修正/补充）
+
+- `docs/protocol.md`：§0.1/§1.3 的 P1 状态从「待原型」改为 ✅（bridge-probe 已运行验证）；§7.5.1 记录提问 durable 证据已实现；§8.5 记录 P1 逐请求/吊销证据与诊断开关；§11 逐条更新已运行验证项；新增 §14.8。
+- `docs/security.md`：§15 安全验收清单按本次真实证据逐项打勾/标注部分；§17 重写 P1 安全状态（并发原子性、提问结算、逐请求吊销、pending 撤销、authEpoch 帧；明确 attachWait/投影恢复/App 侧仍未做）。
+- `docs/implementation-facts.md`：D3 改为 ✅已运行验证；新增 §J 事实（timed 工具 preset、提问结算证据、逐请求吊销、并发配对实测）。
+- `docs/p1-bridge-report.md`：新增「验收反馈修复」章节，更新结论与未验证列表。
+- `docs/native-mobile-remote-design.md`、`README.md`、`docs/feature-matrix.md`：移除过期的「⏳待 P1 原型验证」标记，改指向 P1 验收报告。
+- `docs/handoff/README.md` + `docs/handoff/2026-10-18-p1-acceptance-fixes.md`：本次会话交接与复现步骤。
+- 修正 `docs/changelog.md` 历史条目中的坏链接（`../protocol.md` → `./protocol.md`）。
+
+### 兼容 / 迁移
+
+- 新增协议字段 `binding/revoked.authEpoch` 与真实 `question.phase=continued` 广播：P1 probe 已适配；未来 App 必须解析 `authEpoch` 并在收到 `interaction/revoked` 时清卡片。
+- admin `/revoke` 的 `closeConnections:false` 是 loopback 诊断选项，默认 true；不影响协议与手机。
+- 无旧数据迁移；既有 `bridge-state.json` 格式不变（pairing 记录已含 bindingId 字段）。
+- 定时提问/continued 仅当 DSH 的 `tool-ask-user` 为 `mode: timed` 时由 projection 跟踪；legacy 工具提问不进投影，若无 session 订阅则只能 `closed-unconfirmed`（⏳ 已知限制，见报告 §7）。
+
+### 验证命令与实际结果
+
+```powershell
+pnpm test:unit                              # 19/19 PASS
+node .tmp\verify-pairing-race-loop.mjs      # parallel=2/8, 100 iterations, failures=0
+npx tsc -p tsconfig.base.json --noEmit       # 通过
+pnpm probe:bridge                           # 11/11 场景 PASS，exit 0
+```
+
+- 完整 probe 运行（提交后复跑）：`2026-10-18T14:55:55.769ZZ`–`2026-10-18T14:57:12.394ZZ`，11 个场景全 PASS（basic/r1/r2/r3/r4/q1-open/q1-continued/pair-race/multi-device/r6/r5），端口清理正常；evidence 无 token。
+- 证据/报告：`.tmp/bridge-probe/`、[p1-bridge-report.md](./p1-bridge-report.md)、[handoff](./handoff/2026-10-18-p1-acceptance-fixes.md)。
+
+
 
 ## 2026-10-18 · P1 Host 适配原型 + LAN 设备鉴权 + 可靠性闭环
 
@@ -38,7 +106,7 @@
 
 ### 协议字段/错误码/状态机（新增或明确）
 
-- 协议实现裁决写入 [protocol.md](../protocol.md) §14：QR 的精确 URI 编码（显式 query 参数）、配对签名输入的规范化（UTF-8/LF/base64url、码用 `XXXX-XXXX` 形式）、
+- 协议实现裁决写入 [protocol.md](./protocol.md) §14：QR 的精确 URI 编码（显式 query 参数）、配对签名输入的规范化（UTF-8/LF/base64url、码用 `XXXX-XXXX` 形式）、
   P1 loopback 管理 API、C→S 256 KiB / S→C 1 MiB 的方向性、caps 语义（hello 请求子集 vs hello_ok 启用集）、
   pin 失败不走 4013、吊销帧序列、`hostBootId/generation` 语义、pending durable 证据与 `outcome` 单层形状、`bridge-restarted` 实际不可达、
   `session/send` 60s 已接受幂等表、`session/list` 投影裁剪、follow 激活冷会话等。

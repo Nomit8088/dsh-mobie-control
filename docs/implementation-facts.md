@@ -298,7 +298,7 @@ bridge 新增能力，不能写成官方透传。**
 - ⇒ 旧文档写「必须 loopback」是错的；但把官方 Web API 直接绑到 LAN（HTTP、owner 全权限、无设备吊销）
   不是产品方案。P1 的手机 LAN 接入应使用 bridge 自己的监听器 + 自己的设备凭据（见主文档 §4.6）。
 
-### D3. Host 插件如何复用官方「广播抢答」（✅源码可支持，⏳待原型验证）
+### D3. Host 插件如何复用官方「广播抢答」（✅源码确认 + ✅已运行验证）
 
 可用的公开能力：
 
@@ -359,7 +359,7 @@ bridge 新增能力，不能写成官方透传。**
 - 运行中回合的 `assistant-stream` 增量（需要触发一次 prompt）；
 - `session/prompt` / `cancel` / 审批 waterfall / `$events/result` / 提问回答；
 - 断线重连与 assistant rebaseline；多端（桌面+手机）竞争作答；
-- Host 插件内 loopback owner 客户端方案（D3）；
+- ~~Host 插件内 loopback owner 客户端方案（D3）~~ ✅ 已在 P1 原型（bridge-probe、tools/owner-client-lab）真实进程验证；
 - Gateway（Cloudflare）任何部分。
 
 ---
@@ -461,3 +461,8 @@ bridge 新增能力，不能写成官方透传。**
 | J8 | 会话持久事件流包含 `approval/asked` 与 `approval/decided` 审计对，可用于把 `submitted` 升级为 `settled`（审批结果值就是 `allowed-once`/`rejected` 等） | ✅已运行验证 | lab 与 bridge-probe R3/R4：订阅流中 asked=1、decided=1；bridge pending 据此发 `interaction/closed{reason:"settled",outcome:{value}}` |
 | J9 | `cancel` 帧仍无 outcome；收到 `cancel` 后若在短窗口内等到 durable `approval/decided`，可以升级为 settled；否则按 `closed-unconfirmed` 关闭 | ✅已运行验证 | bridge-probe R4 桌面先答：mobile 收到 settled + durable outcome；无证据路径由 pending 的 3s 宽限实现 |
 | J10 | DSH 返回的审批 `displayReason` 本地化对象无法直接进 v1 string 字段；bridge 在 P1 省略该字段（不裁剪成 `[object Object]`） | ✅已运行验证 | bridge-probe R3/R4 的 approval/request 帧只带 toolName/callId/reason |
+| J11 | timed `ask_user_question` 工具由 `tool-ask-user` 的 `mode:"timed"` 选择；参数名是 `timeout`（秒，1..2147483 或 -1），只有 timed schema 会让 `userQuestions` 投影跟踪该提问；legacy 工具提问不进投影 | ✅源码确认 + ✅已运行验证 | `dsh-tool-ask-user/lib/index.js`（TIMED_WAIT_PARAMETER="timeout"）、`dsh-user-questions/lib/index.js:185–266`；bridge-probe 用临时 preset 覆盖 `mode:timed` 后真实触发 timed 提问 |
+| J12 | 提问结算的 durable 证据：`tool/result.message`（toolCallId + content JSON 的 answers/pending）、`user/message` 的 `source.kind="user-question-reply"`、`userQuestions` 投影的 active/settled | ✅源码确认 + ✅已运行验证 | `dsh-session` tool/result 事件类型、`dsh-user-questions` 投影折叠；bridge-probe q1-open（answers→settled）与 q1-continued（pending→continued→reply→settled） |
+| J13 | 逐请求吊销检查可行：连接认证时的 authEpoch 与 store 当前 binding/device 状态可在每次 req 前复核；吊销后即使 socket 未断，下一 req 被拒 | ✅已运行验证 | bridge-probe r6（admin revoke `closeConnections:false` 后仍拒绝 → 4001）；单元测试覆盖 revoked/epoch/device |
+| J14 | 配对并发：串行化 claim + 事务内预留 bindingId 后，8 路同设备同码并发只产生 1 条 binding 且返回同一证书；双设备并发只有 1 个赢家 | ✅已运行验证 | `packages/dsh-mobile-bridge/test/pairing.test.mjs`（4 用例，含 20 轮双设备 race）；bridge-probe pair-race；reviewer 压测脚本 100×2/100×8 failures=0 |
+

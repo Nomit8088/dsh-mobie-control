@@ -28,7 +28,7 @@ Android App ⇄(WSS)⇄ Cloudflare Gateway（Workers + Durable Objects + D1）�
   - 会话业务入口是 **`ctx.sessionController`**（`prompt` / `cancel` / `page` / `follow` / `list` / `search` …）；
     **`ctx.sessions` 只是内存 live SessionStore，不是业务入口**，不能承担会话列表/发消息/历史分页。
   - 审批/提问**不另注册 answerer**，而是在插件内起 loopback 官方 owner 事件客户端，复用官方 `$events`
-    waterfall + `$events/result` 的 first-result-wins / cancel 仲裁（⏳待 P1 原型验证）。
+    waterfall + `$events/result` 的 first-result-wins / cancel 仲裁（✅ P1 已在真实 DSH 上验证，见 [P1 报告](docs/p1-bridge-report.md)）。
 - **认证（无账号，设备证书而非官方 cookie）**：
   - P1：**LAN 一次性配对**（TLS + 扫码/手填固定自签证书指纹；设备 Ed25519 密钥 + 主机签名的绑定证书，
     挑战-响应认证，可吊销），**不把官方 owner cookie 给手机**；
@@ -69,6 +69,8 @@ P2 Android App LAN MVP → P3 Cloudflare Gateway + 多电脑切换 + 小米推�
   - prompt `requestId` 在途合并 + 60s 已接受幂等表；审批 durable 证据（`approval/asked`+`approval/decided`）结算；
   - **`tools/bridge-probe`（假手机 Node 客户端）在真实 DSH 上 R1–R5 + R6（LAN）全部通过**；详见
     [P1 验收报告](docs/p1-bridge-report.md) 与 [变更记录](docs/changelog.md)。
+  - 第二轮独立验收修复：提问 durable 结算/continued 迁移、并发配对原子性、逐请求吊销/pending 撤销全部补齐；
+    probe 11 场景 + 19 个单测（`pnpm test:unit`）作为回归基线。
 - [ ] **阶段 2：Android App LAN MVP** —— Expo/RN：扫码/手填配对、设备列表/切换基础、
   会话列表/聊天/流式渲染/审批提问卡、断网恢复、凭据安全存储；真机过 R1–R5、R7（LAN 双电脑）
 - [ ] **阶段 3：Cloudflare Gateway + 多电脑切换 + 小米推送** —— 外网中转、enrollment/配对/presence、

@@ -1,5 +1,8 @@
 # 2026-10-18 · P1 Host bridge 原型（LAN 鉴权 + 可靠性 + bridge-probe 验收）
 
+> 后续更新：第二轮独立验收发现的提问结算/并发配对/吊销问题已在 `b3bc278` 修复，见
+> [2026-10-18-p1-acceptance-fixes.md](./2026-10-18-p1-acceptance-fixes.md)。本文保留首轮记录与证据。
+
 ## 1. 元信息
 
 - 完成时间：2026-10-18 22:27（Asia/Shanghai）

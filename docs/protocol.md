@@ -19,13 +19,14 @@
 | 标记 | 含义 | 适用范围 |
 |---|---|---|
 | ✅源码确认 | 在 DSH 0.2.1-rc.2 安装包类型/实现中直接读到（引用 `implementation-facts.md` 节号） | DSH 行为 |
-| ✅已运行验证 | `tools/protocol-probe` 实际跑通（`implementation-facts.md` §F、`p0-probe-report.md`） | DSH 行为 |
+| ✅已运行验证 | 真实 DSH 进程上的探针/桥接实测：`tools/protocol-probe`（P0 范围，§F、`p0-probe-report.md`）与 `tools/bridge-probe`（P1：协议/bridge 行为，`p1-bridge-report.md`） | DSH 行为 + P1 实现 |
 | ⏳待验证 | 只有设计推断，必须由 P1 原型或后续探针证明；**不得当成已实现保证** | 手机/ bridge /Gateway 机制 |
 | 【协议定义】 | 本文规定的 `mobile/v1` 规则，不依赖任何未核实的 DSH 事实；实现必须遵守 | mobile/v1 |
 | 【P2】/【P3】 | 非首版范围，仅预留形状 | 阶段 |
 
-**实现状态声明**：除标注 ✅ 的 DSH 事实外，本文所有 bridge / App / Gateway 行为都还是**规范要求**，
-尚未实现。P1 原型先在 Node 测试客户端上闭环（`implementation-facts.md` §H8），再进入 Android。
+**实现状态声明**：P1 阶段（bridge + Node 测试客户端）已实现并在真实 DSH 0.2.1-rc.2 上验收
+（R1–R6 LAN，见 [p1-bridge-report.md](./p1-bridge-report.md)）；**App（P2）与 Gateway（P3）仍未实现**，
+相关条款仍是规范要求。本版新增的 P1 实现裁决集中在 §14，状态更新见 §11。
 
 ### 0.2 首版范围（P1）
 
@@ -110,9 +111,9 @@
 | 设备身份 | Ed25519 密钥对 + 主机签名绑定证书 | 同一密钥/证书；另由 Gateway 用同一 device 公钥/绑定记录签发短期 access JWT + refresh |
 | 连接鉴权 | 主机直接验设备挑战签名 + 校验 `authEpoch` | Gateway 验 JWT + 设备签名后准入；**bridge 仍独立验设备签名 + `authEpoch`**（双端） |
 | 授权权威 | bridge 本地 binding 记录 | bridge 仍是**操作授权权威**；Gateway 镜像 `authEpoch`/吊销用于准入与路由 |
-| 一次性码核销 | bridge 进程内单线程原子核销 | DO 原子核销（D1 持久记录）⏳ |
+| 一次性码核销 | bridge 进程内串行化 + store 事务内复核（✅ P1 已验证并发 8 路） | DO 原子核销（D1 持久记录）⏳ |
 | 吊销 | 本地版本 + 立即关 WS | 再加 Gateway 关存量 WS + 拒发 token + bridge 先同步 |
-| 状态 | 待 P1 原型验证 ⏳ | 未实现（P3）⏳ |
+| 状态 | ✅ P1 LAN 已运行验证（bridge-probe R1–R6；含并发配对/逐请求吊销） | 未实现（P3）⏳ |
 
 **P1/P3 边界一句话**：P1 的 LAN 路径不依赖 Gateway；P3 只是把同一 mobile/v1 帧搬到一个可信中继上，
 并给中继增加「准入（JWT）+ 吊销传播」职责，**不把本地授权搬走**。
@@ -371,6 +372,9 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - 状态转换必须在 bridge 的同一存储事务/单线程临界区内完成：`available → claiming` 时**同时**记录
   `claimId`、`devicePubKey`、`codeHash`、开始时间；`claiming → claimed` 时**同时**持久化证书与结果。
   不允许「先消费码，再异步发证书」而没有 claiming 记录——否则发证失败/响应丢失后无法重试。
+- ✅ P1 实现（bridge-probe/unit 已验证）：claim 按 manager 串行化；`available→claiming` 在 store 事务内**同时预留
+  `bindingId`**；签名在事务外；`claiming→claimed` 事务内复核 `state/devicePubKey/bindingId` 后才创建 binding。
+  并发同设备返回同一 bindingId/证书；并发不同设备只允许一个赢家。
 - 校验配对码时哈希比较使用常量时间；码在 bridge 内存中单线程处理（P1 无 Gateway）。
 - 限速：每来源 IP 每分钟 ≤ 5 次失败尝试，超过则 `auth/pairing-rate-limited`；每码只允许绑定一次
   `devicePubKey`（同码同设备重试不算第二次）。
@@ -1230,6 +1234,9 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
   无法可靠匹配时 **不得**报 `settled`，只能 `closed-unconfirmed`（匹配策略是 P1 原型验证项 ⏳）。
 - **open 提问**：durable 证据是工具结果中的答案批次、或 `userQuestions` 投影的 settled 项；
   bridge 能读到投影/事件则确认，否则 `closed-unconfirmed`。
+  ✅ P1 已实现并验证：`tool/result` 的 answers/投影 settled 触发 `settled{outcome.value:{answers}}`；
+  timed 提问在 tool result pending 时迁移为 `continued`（同一 pendingId），继续走 `userQuestions.answer`，
+  由 `user-question-reply` 的 `user/message` 或投影 settled 结算（probe q1-open/q1-continued）。
 - **continued 提问**：`answer()` 返回 true 只表示**已入队**（§B5）；durable 证据是
   `user-question-reply` 的 `user/message` 事件被记录、或投影把该问题从 active 移入 settled。
   在证据到达前只能报 `settleState:"queued"`；超时未确认 ⇒ `closed-unconfirmed`，不报成功。
@@ -1386,6 +1393,11 @@ P3 在 D1 增加 `device`（含 `deviceAuthEpoch`、push regId）与 binding 记
 | bridge↔Gateway 同步 | 正常一个 uplink RTT；失败则按 §8.4 处理（relay fail-closed；LAN 受租约约束） |
 | host 离线时 P3 吊销 | Gateway 侧立即（DO 版本 + 拒发 token/关链）；host 上线并 `auth/sync` 后 LAN/bridge 侧生效；host 持续离线则见上一行租约约束 |
 | 手机重装/新 deviceId | 旧 binding 不会自动失效；必须由桌面端/ Gateway 吊销旧 binding（否则旧绑定仍可被其他持有者使用——见 `security.md` §5.4） |
+
+**P1 实现与验收证据（2026-10-18）**：§8.5 的 P1 条件 1/2/3/4/5 已由 bridge-probe R6 实测：binding 记录
+`revokedAt`+epoch+1；`binding/revoked{authEpoch}` → 4001；逐请求检查（含 `closeConnections:false` 诊断开关下
+仍拒绝）；重连 `auth/binding-revoked`；被吊销设备的 pending 收 `interaction/closed{reason:"revoked"}`，
+答复返回 `interaction/revoked`，其他设备 pending 不受影响。#6/#7 属 P3；#8 的手机端清凭据/不自动重连在 P2 App 实现。
 
 > P1 的 LAN 有效性是**本地可验证**的；P3 的 relay 与 gateway-managed LAN 有效性依赖
 > 「Gateway/DO 权威 + bridge 同步 + 周期再校验 + 授权租约」四者，最终以 §8.5 的条件表验收，
@@ -1640,7 +1652,7 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 ---
 
-## 11. 待原型验证清单（⏳，不得写成已实现）
+## 11. 待原型验证清单（P1 更新：✅ / ⏳ 状态见下）
 
 | # | 待验证项 | 为什么必须验 | 验收标准 |
 |---|---|---|---|
@@ -1664,6 +1676,29 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 | 18 | **P3 安全边界**：DO 单点持久提交/单调投影；LAN 授权租约到期关闭；relay TLS 分支（Gateway CA + 主机 proof，不拿主机 `tlsFp` 校 Gateway） | 否则原子性/分区/指纹校验在实现时冲突 | DO 故障注入 + 断网分区 + relay 真机连接 |
 
 ---
+
+### 11.1 P1 实现状态（2026-10-18 bridge-probe 更新）
+
+| # | 状态 | 证据/说明 |
+|---|---|---|
+| 1 | ✅已运行验证 | 插件内 loopback owner 客户端：`$events` ready、approval 答复、桌面/手机双向仲裁（R3/R4/r6；独立 lab 亦验证） |
+| 2 | ✅已运行验证 | 审批与提问答复全链路；`cancel` 不判结果；重复/迟到 result；DSH 重启旧句柄失效（R3/R4/R5/q1-*） |
+| 3 | ✅已运行验证（attachWait 除外） | timed 提问 open→continued 迁移、`userQuestions.answer`、`REPLY_QUEUED` 冲突映射（q1-continued）；timed 前台 `attachWait` 认领未实现，不声称支持 |
+| 4 | ✅已运行验证 | R1：assistant revision/index/end.index、committed/abandoned 规则；真实回合抓帧 |
+| 5 | ✅已运行验证 | tls-lab（pin 正确/错误、无握手）+ bridge-probe（pinned WSS 全链路） |
+| 6 | ✅已运行验证 | 并发 claim（unit 8 路 + probe pair-race）、同设备幂等同证书、不同设备单赢家、限速/过期逻辑单测 |
+| 7 | ✅已运行验证 | multi-device 场景：广播两设备、一方答复双方 settled；吊销设备收 revoked、其他设备可答 |
+| 8 | ✅已运行验证 | R1 断网重连 snapshot/seq/assistant baseline；R5 DSH 重启；seq 缺口→`sub_end resync-required` 代码路径单测 |
+| 9 | ⏳未验证 | Android/Hermes |
+| 10 | ⏳未实现 | P3 |
+| 11 | ⏳未实现 | P3 推送 |
+| 12 | ⏳未验证 | create/fork/rename 丢响应对账 |
+| 13 | ✅已运行验证 | R1 真实 assistant 帧 |
+| 14 | ✅已运行验证 | R1/R4：持久 settlement 关联由手机 reducer 负责（P2 仍需对拍） |
+| 15 | ✅已运行验证（跨 bridge 崩溃窗口除外） | R2 并发同 requestId / 不同内容冲突；bridge 崩溃窗口未做故障注入，仍如实保留 ⏳ |
+| 16 | ✅已运行验证 | 配对状态机单测 + probe 并发/幂等；发证失败注入未做，但 claiming+bindingId 预留可恢复 |
+| 17 | ⏳未验证 | P2 reducer 展示契约 |
+| 18 | ⏳未实现 | P3 |
 
 ## 12. 协议取舍记录（含 P1/P3 边界）
 
@@ -1807,3 +1842,49 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 - 依赖：Node >= 22.18（本机验证 24.18.0，依赖默认类型剥离）；DSH 0.2.1-rc.2（`peer` 范围待 P2 收紧）；
   pnpm 11；TLS 证书/主机密钥持久化在 bridge dataDir（默认 `$DSH_HOME/mobile-bridge`）。
 - 重新生成 TLS 证书会使旧手机 pin 失效 = 必须重新配对；换 LAN IP 不影响 pin（身份由 SPKI+hostPubKey 固定）。
+
+
+### 14.8 提问结算、continued 迁移、逐请求吊销与并发配对（2026-10-18 验收反馈修复）
+
+> 本节是 P1 原型第二轮（独立验收反馈）后的实现裁决；证据见 [p1-bridge-report.md](./p1-bridge-report.md)
+> 「验收反馈修复」章节与 `tools/bridge-probe` 的 q1-open / q1-continued / pair-race / multi-device / r6 场景。
+
+**提问（question）结算**
+
+- `question/respond` 的 `submitted/queued` 仍只是「已接收/已入队」；`interaction/closed{reason:"settled"}`
+  只在以下 durable 证据之一出现后发送：
+  1. 会话事件 `tool/result`：`message.toolCallId` 匹配 `callId`，内容 JSON 含 `answers` 批次；
+  2. `userQuestions` 投影 `settled` 项（bridge 每 1.5s 轮询一次作为兜底，覆盖手机未订阅会话/桌面作答）；
+  3. `user/message` 且 `source.kind="user-question-reply"`（continued 回答的持久记录）携带的 `answers`。
+- `settled` 的 `outcome.value` 统一为 `{answers:[{id,selected,custom?}]}`。
+- `pending/list` 只列 live pending；settled/closed 的项立即移除。
+- timed 提问：`tool/result` 返回 `pending:true` 时，bridge 把同一 `pendingId` 从 `open/waterfall` 迁移为
+  `continued/answer` 并重新广播 `question/request`；随后 `question/respond` 走
+  `ctx.userQuestions.answer(agent, callId, {answers})`，返回 `settleState:"queued"`，待 durable 证据后 settled。
+- 宽限：open 答复后 12s、continued 答复后 20s 仍无证据 ⇒ `closed-unconfirmed`（不伪造 settled）。
+- **P1 明确不实现**：timed 提问的 `ctx.userQuestions.attachWait` 前台认领；bridge 重启后从 `userQuestions`
+  投影恢复 pending（旧卡片按 `pending/list` 消失 + host-restarted 语义处理）。legacy（非 timed）工具提问
+  不进入 DSH 投影；若 bridge 没有任何该会话订阅事件，只能 `closed-unconfirmed`。
+
+**逐请求授权（protocol §8.3 / §8.5 #4）**
+
+- 每个 `req` 在方法分发前检查：binding 存在、binding 未吊销、device 未吊销、`authEpoch` 与连接认证时严格相等。
+- 失败：普通方法返回对应 auth 错误（`auth/unknown-binding|binding-revoked|epoch-mismatch`）并关闭连接
+  （吊销 → 4001，其余 → 4003）；`approval/respond`/`question/respond` 在吊销时返回 `interaction/revoked`。
+
+**吊销（pending 与帧）**
+
+- `binding/revoked` 必须携带吊销后的 `authEpoch`（number）。
+- 已由被吊销 binding/device 答复（submitted）的 pending：全局关闭 `interaction/closed{reason:"revoked"}`，
+  之后同 pending 的答复返回 `interaction/revoked`。
+- 未答复的 live pending：只向被吊销设备的连接发送 `interaction/closed{reason:"revoked"}`（作为失效通知），
+  **不**全局关闭；其他设备仍可答复并 settled。
+- `POST /admin/revoke` 的 `closeConnections:false` 是 loopback 诊断/测试开关（默认 true）；它不跳过吊销，
+  只保留 socket 以验证「下一请求被拒」。不得在桌面产品流程中使用。
+
+**并发配对（protocol §3.2.3 的落地）**
+
+- 同一 bridge 进程内 claim 串行化；`bindingId` 在 claiming 事务内预留；claimed 重试/并发重试返回同一证书
+  （`duplicate:true`）；不同公钥抢同一码只允许一个成功。
+- probe 的 timed 行为来自临时实例的 preset 覆盖（`tool-ask-user.mode:"timed"`），仅测试夹具使用，
+  不改变产品默认 preset；legacy/timed 两种工具在本协议下都允许，区别只在 continued 是否可被投影跟踪。

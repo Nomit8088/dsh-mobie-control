@@ -590,24 +590,24 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 
 | # | 验收项 | P1 | P3 |
 |---|---|---|---|
-| 1 | 明文 `ws://` 被客户端拒绝；TLS pin 错误时中止且不发送设备身份 | ☐ | ☐ |
-| 2 | 伪造 `challenge.hostProof`/错误 `hostId` 被手机拒绝 | ☐ | ☐ |
-| 3 | 错误设备签名/nonce 重放/过期 nonce 被 bridge 拒绝 | ☐ | ☐ |
-| 4 | 配对码：过期、重复使用、并发 claim、错误码限速、claim 响应丢失后同公钥幂等重试；`available→claiming→claimed` 中间态可见/可恢复 | ☐ | ☐ |
-| 5 | `authEpoch` 不匹配连接被拒；版本变更后旧证书不能重连 | ☐ | ☐ |
-| 6 | 吊销：旧连接被关闭、逐请求检查拒绝、pending 撤销、重连被拒（`protocol.md` §8.5 全 8 条） | ☐ | ☐ |
+| 1 | 明文 `ws://` 被客户端拒绝；TLS pin 错误时中止且不发送设备身份 | ✅（tls-lab 23/23：pin 错误零 WS upgrade；bridge-probe pinned WSS） | ☐ |
+| 2 | 伪造 `challenge.hostProof`/错误 `hostId` 被手机拒绝 | ◐（probe 用配对 hostPubKey 验真实 hostProof；伪造场景未单独注入，⏳） | ☐ |
+| 3 | 错误设备签名/nonce 重放/过期 nonce 被 bridge 拒绝 | ✅（unit：forged proof / nonce mismatch / expired challenge / epoch / revoked） | ☐ |
+| 4 | 配对码：过期、重复使用、并发 claim、错误码限速、claim 响应丢失后同公钥幂等重试；`available→claiming→claimed` 中间态可见/可恢复 | ✅（并发 8 路同设备=1 binding/同证书；双设备并发单赢家；reviewer 压测 100×2/100×8 failures=0；限速逻辑单测） | ☐ |
+| 5 | `authEpoch` 不匹配连接被拒；版本变更后旧证书不能重连 | ✅（hello.unit epoch-mismatch；R6 吊销后重连 auth/binding-revoked；逐请求 epoch 检查单测） | ☐ |
+| 6 | 吊销：旧连接被关闭、逐请求检查拒绝、pending 撤销、重连被拒（`protocol.md` §8.5 全 8 条） | ✅ P1 1–5（bridge-probe r6：撤销记录+epoch、4001、逐请求拒绝、pending/revoked 通知、interaction/revoked、重连拒绝）；#6/#7 P3；#8 App P2 | ☐ |
 | 7 | P3：JWT 过期/伪造被拒；refresh 必须设备签名；吊销后 Gateway 拒发 token | — | ☐ |
 | 8 | P3：`auth/sync` 失败时 relay fail-closed；**gateway-managed LAN 在租约到期后关闭**（不是无限可用）；`offline-lan` 模式明确显示「待同步」 | — | ☐ |
 | 9 | P3：`link/revalidate` 到期未通过时 link 被关闭（时间界限测试） | — | ☐ |
-| 10 | 审批/提问答复：`submitted/queued/settled/closed-unconfirmed` 状态正确；重复答复幂等、异值 conflict、`kind:'rejected'` 不显示成用户拒绝、`cancel` 不被当成「桌面已答」 | ☐ | ☐ |
-| 11 | 存储检查：secure-store 中无明文、日志无 token/内容、QR 不落日志 | ☐ | ☐ |
+| 10 | 审批/提问答复：`submitted/queued/settled/closed-unconfirmed` 状态正确；重复答复幂等、异值 conflict、`kind:'rejected'` 不显示成用户拒绝、`cancel` 不被当成「桌面已答」 | ✅（r4 双向仲裁 durable settled、重复幂等、异值 conflict、cancel→closed-unconfirmed 路径；q1-open/q1-continued 提问 settled） | ☐ |
+| 11 | 存储检查：secure-store 中无明文、日志无 token/内容、QR 不落日志 | ◐（probe evidence token 已脱敏、bridge 启动不再打印配对码/URI；host/TLS 私钥仍以 0600 文件存放在 `$DSH_HOME/mobile-bridge` ⏳） | ☐ |
 | 12 | 通知 payload 不含内容/命令/密钥；deep link 参数校验 | — | ☐ |
 | 13 | Gateway 日志/存储抽查：无会话内容、无 token、无配对码（代码审查+日志样本） | — | ☐ |
-| 14 | 断线/重连后无「吊销后仍可操作」窗口（按 §7.4 最坏路径测试） | ☐ | ☐ |
+| 14 | 断线/重连后无「吊销后仍可操作」窗口（按 §7.4 最坏路径测试） | ✅（逐请求检查 + 吊销后立即 4001；即使 socket 未断也会在下一次 req 被拒） | ☐ |
 | 15 | P3 relay TLS：网关证书校验通过、主机 `hostProof` 校验通过；**不会**用主机 LAN `tlsFp` 误拒 Gateway | — | ☐ |
 | 16 | 分区反例：LAN 在线、电脑断公网、Gateway 整机吊销 → 租约到期后 LAN 连接关闭（或 `offline-lan` 明确显示待同步） | — | ☐ |
 | 17 | DO 单点提交：吊销/版本在 DO 同事务提交；D1 投影旧值不能让 DO 回退授权版本 | — | ☐ |
-| 15 | 上游升级回归：follow/assistant/approval 安全相关用例不回归 | ☐ | ☐ |
+| 15 | 上游升级回归：follow/assistant/approval 安全相关用例不回归 | ✅（`pnpm test:unit` 19/19 + `pnpm probe:bridge` 11/11 作为回归基线） | ☐ |
 
 ---
 
@@ -627,35 +627,44 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 
 ---
 
-## 17. P1 原型实现安全状态（2026-10-18）
+## 17. P1 原型实现安全状态（2026-10-18，第二轮验收修复后）
 
-> 本节只记录 P1 原型（LAN + Host bridge）实际落地后的安全状态，作为 P2/P3 的起点；
-> 不改变 §1–§16 的威胁模型与 P3 结论。证据见 [p1-bridge-report.md](./p1-bridge-report.md)。
+> 本节记录 P1 原型（LAN + Host bridge）实际落地后的安全状态；不改变 §1–§16 的威胁模型与 P3 结论。
+> 证据：[p1-bridge-report.md](./p1-bridge-report.md)、`tools/bridge-probe`、`tools/owner-client-lab`、`tools/tls-lab`、
+> `packages/dsh-mobile-bridge/test/`。
 
 ### 17.1 ✅已运行验证的安全性质
 
 - **TLS + SPKI 固定**：bridge 监听 `wss://<lan-ip>:<port>/mobile/v1`（TLS 1.2+，自签 10 年证书）；
-  probe 在 TLS 层校验证书 SPKI SHA-256（base64url），pin 不匹配时主动断开，未发送任何设备身份帧。
-- **配对**：一次性码（Crockford Base32 8 字符 / 40 bit / 60s），`available→claiming→claimed` 原子状态机；
-  同设备同码重试幂等返回同一绑定证书；不同公钥复用已用码被拒（`auth/pairing-code-used`）；限速 5 次/IP/分钟。
-- **设备认证**：challenge（hostProof）→ hello（设备 Ed25519 签名绑定 nonce + hostId + deviceId + bindingId + authEpoch）→ hello_ok；
-  authEpoch 严格相等；绑定证书由主机身份密钥签名（证书链信任根 = QR 中的 hostPubKey）。
-- **吊销**：`POST /admin/revoke` 原子写 `revokedAt` + `authEpoch++`；现有 WS 先收 `binding/revoked` 再以 4001 关闭；
-  重连被 `auth/binding-revoked` 拒绝；其他设备不受影响（probe R6 实测）。
-- **权限**：手机只能访问 mobile/v1 白名单方法；官方 owner cookie 仅存在于 bridge 进程内的 loopback 客户端，
-  从未下发给手机（probe 只拿到设备绑定证书）。
-- **不暴露官方 API 到 LAN**：官方 Web 服务仍只监听 loopback；bridge 自建监听器。
-- **审批语义防火墙**：`kind:'rejected'` 不会被映射成用户拒批；`cancel` 帧不被当成结果；
-  无 durable 证据时只报 `closed-unconfirmed`（probe R4 覆盖桌面先答/手机先答两个方向）。
+  pin 错误时客户端在 TLS 层中止（tls-lab 实测零 WS upgrade/零设备帧）；bridge-probe 全链路使用 pinned WSS。
+- **配对原子性**：claim 串行化 + 两阶段 store 事务（预留 bindingId、事务内复核）。并发 8 路同设备只产生
+  1 条 binding 且返回同一证书；两设备并发只有 1 个赢家（unit + probe pair-race；reviewer 压测 100×2/100×8 全过）。
+- **设备认证**：challenge/hostProof + hello 设备签名（nonce/hostId/deviceId/bindingId/authEpoch）+ 严格 epoch 相等；
+  unit 覆盖 forged proof、nonce 不匹配、challenge 过期、epoch mismatch、revoked binding、未知 binding、非法 caps。
+- **逐请求授权**：每个 `req` 分发前检查 binding/device 未吊销且 `authEpoch` 未变；失败关闭（4001/4003），
+  被吊销设备的审批/提问答复返回 `interaction/revoked`（probe r6 用 `closeConnections:false` 诊断开关实测）。
+- **吊销闭环（P1 §8.5 1–5）**：binding `revokedAt`+epoch+1；`binding/revoked` 带 `authEpoch` 后 4001；
+  已答复 pending 全局关闭 revoked 且后续答复 `interaction/revoked`；未答复 pending 只向被吊销设备发
+  `interaction/closed{reason:"revoked"}`，其他设备仍可 settled；重连 `auth/binding-revoked`。
+- **审批/提问不假成功**：`submitted/queued` 不等于结算；只有 durable 证据（approval/asked+decided、
+  tool/result answers、userQuestions 投影 settled、user-question-reply）才发 `settled`；`cancel` 统一
+  进 `closed-unconfirmed` 路径（3s 宽限先取证）。probe R3/R4/q1-* 覆盖。
+- **日志/证据**：bridge 启动不再打印配对码/URI；probe evidence 对 token 全量脱敏（`token=…(redacted)`）；
+  测试运行证据已复核无原始 token。
 
 ### 17.2 实现选择与已知限制（⏳）
 
-- **主机身份私钥 / TLS 私钥**存放在 `$DSH_HOME/mobile-bridge/bridge-state.json`，文件以 0600 写入（POSIX best-effort）；
-  Windows 上依赖用户目录 ACL，**未接入 DSH credentials provider / OS keystore**；⏳ P2 前必须迁移或明确接受。
-- **管理 API 无鉴权**：`127.0.0.1:<adminPort>/admin` 仅依赖 loopback + 单用户桌面假设；
-  恶意本机进程仍可签发配对码/吊销设备。⏳ P2 增加桌面侧确认或本机能力鉴权。
-- **审计**：P1 只有 admin 诊断日志环（内存、非持久）；正式审计日志（设备/方法/审批结果、脱敏）尚未实现 ⏳。
-- **密钥轮换**：TLS 证书轮换=重新配对（P1 无平滑轮换）；绑定证书 180 天到期=重新配对（P2 再议续期）。
-- **重放防护**：challenge nonce 30s 一次性、每连接独立；未实现跨连接全局 nonce 缓存（P3 的 connection generation 方案另行设计）。
-- **第三方测试副作用**：bridge-probe 使用本机默认 DSH profile（未隔离 `DSH_HOME`），会在用户会话列表中产生测试会话；
-  这是测试工具的已知副作用，⏳ 后续用独立 profile/home 隔离。
+- **主机身份私钥 / TLS 私钥**仍在 `$DSH_HOME/mobile-bridge/bridge-state.json`（0600 best-effort）；Windows 依赖
+  用户目录 ACL，未接 DSH credentials provider/OS keystore。⏳ P2 前迁移或明确接受。
+- **管理 API 无鉴权**：`127.0.0.1:<adminPort>/admin` 依赖 loopback + 单用户桌面假设；`/admin/revoke` 的
+  `closeConnections:false` 仅诊断用途，恶意本机进程仍可签发配对码/吊销设备。⏳ P2 加本机能力鉴权。
+- **timed 提问的 attachWait 未实现**：bridge 不认领前台等待；open→continued 依赖 DSH 自身超时。
+  DSH 默认 preset 是 legacy 提问（不进 `userQuestions` 投影）；只有 timed 工具或存在会话订阅事件时，
+  bridge 才能拿到提问结算证据；两者都没有时只能 `closed-unconfirmed`（如实 fail-open 到未知）。
+- **bridge 重启后的提问投影恢复未实现**：旧 pending 不重建；手机按 `pending/list` 对账。
+- **审计**：仍只有 admin 内存日志环，无持久、脱敏审计日志 ⏳。
+- **密钥轮换**：TLS 轮换=重新配对；绑定证书 180 天到期=重新配对（P2 再议续期）。
+- **重放防护**：challenge nonce 30s 一次性、每连接独立；未做跨连接全局 nonce 缓存（P3 另行设计）。
+- **测试副作用**：bridge-probe 使用默认 DSH profile（未隔离 `DSH_HOME`），会新增测试会话；probe 的 timed preset
+  覆盖只作用于临时实例。
+- **App 侧**：吊销后清除凭据/不自动重连、reducer 展示契约仍属 P2。

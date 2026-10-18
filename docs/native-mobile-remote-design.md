@@ -155,7 +155,7 @@
   原生客户端可以不带 `Origin`。
 - Host 插件可拿到 `ctx.webServer.getOrigin()`、`ctx.connection.authenticatedUrl(baseUrl)`、
   `ctx.connection.createPeer(...)`；这为「bridge 在进程内起一个 loopback 官方 owner 客户端」提供了入口
-  （⏳待 P1 原型验证，见 §4.3）。
+  （✅ P1 已运行验证：插件内 loopback owner 客户端跑通审批/提问，见 [p1-bridge-report.md](./p1-bridge-report.md)）。
 
 #### 客户端 UI
 
@@ -310,7 +310,7 @@ P4  增强：附件/搜索/fork、E2EE、托盘/自启、上架
 `next()` 才轮到它；提前注册并 `next()` 并行竞速时，手机先答无法通过公开 API 取消桌面 pending，
 会留下悬挂卡片（详见 [implementation-facts.md](./implementation-facts.md) §B1/D3）。
 
-**采用：bridge 在插件内起一个 loopback 官方 owner 事件客户端（⏳ P1 原型验证）**
+**采用：bridge 在插件内起一个 loopback 官方 owner 事件客户端（✅ P1 已在真实 DSH 上验证）**
 
 1. 用 `ctx.webServer.getOrigin()` 取本机 root URL，用 `ctx.connection.authenticatedUrl()` 取 launch token URL；
 2. `GET /connect?token=...&interactions=answer` 换 v2 API operator cookie（独立 owner Peer，socket-lifetime）；

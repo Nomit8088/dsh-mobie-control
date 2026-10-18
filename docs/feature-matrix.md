@@ -159,7 +159,7 @@
 | ID | 功能 | 价值 | 成本 | 依赖 | 风险/限制 | 建议 |
 |---|---|---|---|---|---|---|
 | E1 | 协议包（TS 类型 / codec / 版本协商 / 错误码） | 三端唯一协议真相源 | M | — | 版本不兼容策略要早定 | P1 |
-| E2 | **Host 插件骨架**（`mobile/v1` 白名单 + `ctx.sessionController` 映射 + 事件适配 + 内部 loopback 官方 owner 客户端 + LAN TLS 监听/配对/设备库） | 方案 C 的核心 | L | `ctx.sessionController`、`$events`、`userQuestions`、`ctx.webServer` | DSH 内部 API 变化快；只依赖稳定缝；官方接口只在 loopback 使用；owner 客户端方案 ⏳待原型验证 | P1 |
+| E2 | **Host 插件骨架**（`mobile/v1` 白名单 + `ctx.sessionController` 映射 + 事件适配 + 内部 loopback 官方 owner 客户端 + LAN TLS 监听/配对/设备库） | 方案 C 的核心 | L | `ctx.sessionController`、`$events`、`userQuestions`、`ctx.webServer` | DSH 内部 API 变化快；只依赖稳定缝；官方接口只在 loopback 使用；owner 客户端方案 ✅已运行验证（bridge-probe，见 P1 报告） | P1 |
 | E3 | **Gateway 核心**（Cloudflare Worker + Durable Objects + D1：worker enrollment、配对、presence、帧转发、推送路由；无账号） | 外网与多设备的地基 | L | — | **安全事实只在所属 DO 存储事务内单点提交（版本+吊销+outbox）；D1 单调幂等投影、不能回退版本；KV 仅缓存**；gateway-managed LAN 使用授权租约；CF 配额/DO 计费；本地 `wrangler dev` 开发 | P3 |
 | E4a | **LAN 设备凭据**（Ed25519 设备密钥 + 主机签名绑定证书；挑战-响应；authEpoch；可吊销） | P1 手机鉴权的底线 | M | E2、C1 | 不复用官方 owner cookie；私钥只存 Android Keystore；证书轮换需重新配对 | P1 |
 | E4b | **Gateway 设备凭据**（短期 JWT + refresh 轮换 + 吊销） | 外网长期登录 + 可踢人 | L | E3 | 官方无此能力，必须自建且真吊销（授权版本 + 关闭存量 WS + 重连先同步）；JWT 短不等于存量连接失效 | P3 |
@@ -224,6 +224,10 @@
 | R6 吊销（LAN 部分） | ✅已运行验证 | active WS 4001 关闭、重连被拒、其他设备不受影响 |
 | R7 多电脑隔离 | 未做 | P2（App 双电脑） |
 | R8 Gateway DO | 未做 | P3 |
+
+第二轮独立验收（2026-10-18）修复后补充：提问 durable 结算与 open→continued 迁移（q1-open/q1-continued）、
+并发配对原子性（pair-race/单元测试）、逐请求吊销/pending 撤销/`binding/revoked.authEpoch`（r6）、多设备广播与撤销（multi-device）；
+probe 11 场景 + 19 单测作为回归基线。
 
 其余 P1 范围（E1/E2/E4a/E5/E6/E7/E9 的 LAN 部分、C1、C2 的 bridge 侧、N3 协议/模拟、A6）均已实现并随报告给出证据；
 P2 的 App 交互、扫码 UX、真机断网/双电脑仍待做。注意：P1 的 R1 是协议 wire 级验证，不等于手机 reducer/UI 正确（P2 用真实会话对拍 S29）。
