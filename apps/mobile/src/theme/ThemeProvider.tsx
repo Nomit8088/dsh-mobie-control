@@ -1,0 +1,180 @@
+/**
+ * Theme + accessibility settings provider.
+ *
+ * Owns the user-facing appearance settings (dark mode / font size / simplified
+ * shadows) and the system accessibility flags (reduce motion). Settings are
+ * persisted through the injected KeyValueStore (expo-secure-store on Android)
+ * under `dsh-mobile/settings/v1`; they are app-wide, never per host.
+ */
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AccessibilityInfo, useColorScheme } from "react-native";
+
+import type { KeyValueStore } from "../contracts/storage.ts";
+import {
+  makeNeuTokens,
+  type FontScaleName,
+  type NeuTokens,
+  type ResolvedScheme,
+  type ThemeMode,
+} from "./neumorphism.ts";
+
+/**
+ * Logical key inside the bootstrap-provided settings store
+ * (`createSecureStore("dsh-mobile/settings/v1/")` namespaces it physically).
+ */
+export const SETTINGS_STORAGE_KEY = "appearance";
+
+export interface AppearanceSettings {
+  mode: ThemeMode;
+  fontScale: FontScaleName;
+  simplifiedShadows: boolean;
+}
+
+const DEFAULT_SETTINGS: AppearanceSettings = {
+  mode: "system",
+  fontScale: "standard",
+  simplifiedShadows: false,
+};
+
+export interface ThemeContextValue {
+  tokens: NeuTokens;
+  settings: AppearanceSettings;
+  resolvedScheme: ResolvedScheme;
+  reduceMotion: boolean;
+  settingsLoaded: boolean;
+  setMode(mode: ThemeMode): void;
+  setFontScale(fontScale: FontScaleName): void;
+  setSimplifiedShadows(value: boolean): void;
+}
+
+const ThemeContext = createContext<ThemeContextValue | null>(null);
+
+function parseSettings(raw: string | null): AppearanceSettings {
+  if (raw === null) return DEFAULT_SETTINGS;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return DEFAULT_SETTINGS;
+    const record = parsed as Record<string, unknown>;
+    const mode = record.mode;
+    const fontScale = record.fontScale;
+    const simplifiedShadows = record.simplifiedShadows;
+    return {
+      mode: mode === "light" || mode === "dark" || mode === "system" ? mode : DEFAULT_SETTINGS.mode,
+      fontScale:
+        fontScale === "small" || fontScale === "standard" || fontScale === "large"
+          ? fontScale
+          : DEFAULT_SETTINGS.fontScale,
+      simplifiedShadows: typeof simplifiedShadows === "boolean" ? simplifiedShadows : DEFAULT_SETTINGS.simplifiedShadows,
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export interface ThemeProviderProps {
+  settingsStore: KeyValueStore;
+  children: ReactNode;
+}
+
+export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
+  const systemScheme = useColorScheme();
+  const [settings, setSettings] = useState<AppearanceSettings>(DEFAULT_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [reduceMotion, setReduceMotion] = useState(false);
+  const loadedRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    settingsStore
+      .get(SETTINGS_STORAGE_KEY)
+      .then((raw) => {
+        if (cancelled) return;
+        setSettings(parseSettings(raw));
+        loadedRef.current = true;
+        setSettingsLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        loadedRef.current = true;
+        setSettingsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsStore]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const apply = (value: boolean) => {
+      if (!cancelled) setReduceMotion(value);
+    };
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then(apply)
+      .catch(() => apply(false));
+    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", apply);
+    return () => {
+      cancelled = true;
+      subscription.remove();
+    };
+  }, []);
+
+  const persist = useCallback(
+    (next: AppearanceSettings) => {
+      // Fire-and-forget: a settings write failure must never block the UI.
+      void settingsStore.set(SETTINGS_STORAGE_KEY, JSON.stringify(next)).catch(() => undefined);
+    },
+    [settingsStore],
+  );
+
+  const update = useCallback(
+    (patch: Partial<AppearanceSettings>) => {
+      setSettings((current) => {
+        const next = { ...current, ...patch };
+        persist(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
+  const setMode = useCallback((mode: ThemeMode) => update({ mode }), [update]);
+  const setFontScale = useCallback((fontScale: FontScaleName) => update({ fontScale }), [update]);
+  const setSimplifiedShadows = useCallback(
+    (simplifiedShadows: boolean) => update({ simplifiedShadows }),
+    [update],
+  );
+
+  const resolvedScheme: ResolvedScheme =
+    settings.mode === "light" ? "light" : settings.mode === "dark" ? "dark" : systemScheme === "dark" ? "dark" : "light";
+
+  const tokens = useMemo(
+    () =>
+      makeNeuTokens(resolvedScheme, {
+        fontScale: settings.fontScale,
+        simplifiedShadows: settings.simplifiedShadows,
+      }),
+    [resolvedScheme, settings.fontScale, settings.simplifiedShadows],
+  );
+
+  const value = useMemo<ThemeContextValue>(
+    () => ({
+      tokens,
+      settings,
+      resolvedScheme,
+      reduceMotion,
+      settingsLoaded,
+      setMode,
+      setFontScale,
+      setSimplifiedShadows,
+    }),
+    [tokens, settings, resolvedScheme, reduceMotion, settingsLoaded, setMode, setFontScale, setSimplifiedShadows],
+  );
+
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
+}
+
+export function useTheme(): ThemeContextValue {
+  const value = useContext(ThemeContext);
+  if (value === null) throw new Error("useTheme() requires <ThemeProvider>");
+  return value;
+}

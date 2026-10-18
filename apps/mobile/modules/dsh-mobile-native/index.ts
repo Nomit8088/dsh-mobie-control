@@ -1,0 +1,129 @@
+/**
+ * JS bridge for the local Expo module `DshMobileNative`
+ * (`apps/mobile/modules/dsh-mobile-native/android/...`).
+ *
+ * Local-module convention (Expo SDK 58): the module directory contains
+ * `package.json`, `expo-module.config.json` and this entry file; autolinking is handled by
+ * `expo-modules-autolinking` from `<app>/modules`. This file only mirrors the native surface
+ * with types — the contract adapters live in `apps/mobile/src/native/index.ts`.
+ *
+ * Requires a development/release build (Expo Go cannot load custom native modules).
+ */
+import { requireNativeModule } from "expo";
+import type { EventEmitter } from "expo";
+
+/** TLS handshake facts of the pinned request (docs/protocol.md §2.1/§3.3.1). */
+export interface NativeTlsInfo {
+  protocol: string;
+  cipher: string;
+  /** base64url(sha256(SPKI DER)) of the peer certificate actually observed. */
+  peerSpkiB64: string;
+}
+
+export interface NativeHttpResponse {
+  status: number;
+  text: string;
+  tls: NativeTlsInfo;
+}
+
+/** Events emitted by the native WebSocket listener; `socketId` is allocated by JS. */
+export interface NativeSocketEvent {
+  socketId: number;
+  event: "open" | "text" | "close" | "error";
+  /** Text frame payload for `event === "text"`. */
+  text?: string;
+  /** WebSocket close code for `event === "close"` (1006 = abnormal/failure). */
+  code?: number;
+  /** Close/error description. */
+  reason?: string;
+  /** Human-readable failure detail for `event === "error"`. */
+  message?: string;
+  /** Stable native error code for `event === "error"` (e.g. `ERR_TLS_PIN_MISMATCH`). */
+  errorCode?: string;
+  expectedSpkiB64?: string;
+  actualSpkiB64?: string;
+}
+
+export interface NativeDeviceIdentity {
+  /** "d_" + sha256(raw public key)[0:32] (docs/protocol.md §3.1). */
+  deviceId: string;
+  /** Raw 32-byte Ed25519 public key, base64url without padding. */
+  publicKeyB64url: string;
+  /** "android-keystore-ed25519" | "software-ed25519-keystore-wrapped" (diagnostics only). */
+  storageMode: string;
+}
+
+/** Native module surface of `DshMobileNative` (Android only). */
+export interface DshMobileNativeApi {
+  // ---- pinned transport (contracts/transport.ts) -------------------------------------
+  /** HTTPS GET/POST over a TLS connection whose peer SPKI must equal `expectedSpkiB64`. */
+  request(
+    url: string,
+    expectedSpkiB64: string,
+    method: string,
+    headers: Record<string, string>,
+    body: string | null
+  ): Promise<NativeHttpResponse>;
+  /** Starts a pinned WSS connection; lifecycle arrives via `onSocketEvent` using `socketId`. */
+  openSocket(url: string, expectedSpkiB64: string, socketId: number): Promise<null>;
+  sendSocket(socketId: number, text: string): Promise<null>;
+  closeSocket(socketId: number, code: number, reason: string): Promise<null>;
+
+  // ---- device identity (contracts/crypto.ts) -----------------------------------------
+  ensureIdentity(): Promise<NativeDeviceIdentity>;
+  getIdentity(): Promise<NativeDeviceIdentity | null>;
+  deleteIdentity(): Promise<null>;
+  /** base64url(raw 64-byte Ed25519 signature) over the UTF-8 signing-context text. */
+  signText(context: string): Promise<string>;
+  verifyText(
+    publicKeyB64url: string,
+    context: string,
+    signatureB64url: string
+  ): Promise<boolean>;
+  /** base64url-encoded random bytes (JS adapter decodes to Uint8Array). */
+  randomBytes(length: number): Promise<string>;
+}
+
+export type DshMobileNativeEvents = {
+  onSocketEvent: (event: NativeSocketEvent) => void;
+};
+
+/**
+ * A native module instance is an event emitter (Expo runtime) plus the module functions.
+ * `NativeModule` from `expo` is a constructor type, so the instance surface is typed through
+ * `EventEmitter<TEventsMap>` instead.
+ */
+export type DshMobileNativeModule = EventEmitter<DshMobileNativeEvents> & DshMobileNativeApi;
+
+let cachedModule: DshMobileNativeModule | null = null;
+
+/**
+ * Returns the linked native module, or throws a diagnostic error when the app was built
+ * without the local module (e.g. Expo Go / a plain prebuild that skipped autolinking).
+ */
+export function getNativeModule(): DshMobileNativeModule {
+  if (cachedModule !== null) return cachedModule;
+  try {
+    cachedModule = requireNativeModule<DshMobileNativeModule>("DshMobileNative");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      "DshMobileNative native module is not linked into this build (" +
+        detail +
+        "). Build the app with `npx expo prebuild --platform android` + Gradle so " +
+        "expo-modules-autolinking picks up apps/mobile/modules/dsh-mobile-native; " +
+        "Expo Go cannot load local native modules."
+    );
+  }
+  return cachedModule;
+}
+
+/** True when the current build contains the Android native module. */
+export function isNativeModuleLinked(): boolean {
+  try {
+    getNativeModule();
+    return true;
+  } catch (error) {
+    return false;
+  }
+}

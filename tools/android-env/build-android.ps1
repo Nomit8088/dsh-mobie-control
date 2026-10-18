@@ -1,0 +1,73 @@
+# Build (and optionally install) the debug Android app.
+# Runs `expo prebuild` first so local Expo modules under apps/mobile/modules are linked.
+#
+# Usage:
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File tools/android-env/build-android.ps1
+#   pwsh ... -Install           # build + `adb install -r` the debug APK
+#   pwsh ... -Release           # assembleRelease (embedded JS bundle)
+#   pwsh ... -Clean             # delete apps/mobile/android before prebuild
+#   pwsh ... -Task :app:installDebug   # any explicit gradle task
+param(
+  [switch]$Install,
+  [switch]$Release,
+  [switch]$Clean,
+  [string]$Task,
+  [string]$SdkRoot = 'D:\dev\android-sdk',
+  [string]$JdkRoot = 'D:\dev\jdk-17'
+)
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$appRoot = Join-Path $repoRoot 'apps\mobile'
+
+$env:JAVA_HOME = $JdkRoot
+$env:ANDROID_HOME = $SdkRoot
+$env:ANDROID_SDK_ROOT = $SdkRoot
+$env:EXPO_NO_TELEMETRY = '1'
+$env:PATH = "$JdkRoot\bin;$SdkRoot\platform-tools;$SdkRoot\cmdline-tools\latest\bin;$env:PATH"
+
+# Java/Gradle do not inherit HTTP_PROXY; pass it as JVM flags. Avoid "|" in values:
+# gradlew.bat is a batch file and cmd treats it as a pipe.
+$gradleProxy = ''
+if ($env:HTTPS_PROXY -or $env:HTTP_PROXY) {
+  $raw = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } else { $env:HTTP_PROXY }
+  try {
+    $uri = [uri]$raw
+    if ($uri.Host) {
+      $gradleProxy = "-Dhttp.proxyHost=$($uri.Host) -Dhttp.proxyPort=$($uri.Port) -Dhttps.proxyHost=$($uri.Host) -Dhttps.proxyPort=$($uri.Port)"
+    }
+  } catch { Write-Host "WARN: cannot parse proxy '$raw'" }
+}
+if ($gradleProxy) {
+  $env:GRADLE_OPTS = if ($env:GRADLE_OPTS) { "$env:GRADLE_OPTS $gradleProxy" } else { $gradleProxy }
+  Write-Host "Gradle proxy flags: $gradleProxy"
+}
+
+if ($Clean) {
+  $androidDir = Join-Path $appRoot 'android'
+  if (Test-Path $androidDir) { Remove-Item $androidDir -Recurse -Force }
+}
+
+Push-Location $appRoot
+try {
+  Write-Host '=== expo prebuild ==='
+  & pnpm exec expo prebuild --platform android --no-install
+  if ($LASTEXITCODE -ne 0) { throw "expo prebuild failed ($LASTEXITCODE)" }
+
+  Push-Location (Join-Path $appRoot 'android')
+  try {
+    $gradleTask = $Task
+    if (-not $gradleTask) {
+      if ($Install) { $gradleTask = ':app:installDebug' }
+      elseif ($Release) { $gradleTask = ':app:assembleRelease' }
+      else { $gradleTask = ':app:assembleDebug' }
+    }
+    Write-Host "=== gradlew $gradleTask ==="
+    & .\gradlew.bat $gradleTask -x lint
+    if ($LASTEXITCODE -ne 0) { throw "gradle $gradleTask failed ($LASTEXITCODE)" }
+
+    $apkDir = if ($Release) { 'app\build\outputs\apk\release' } else { 'app\build\outputs\apk\debug' }
+    $apk = Get-ChildItem $apkDir -Filter '*.apk' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($apk) { Write-Host "APK: $($apk.FullName) ($([math]::Round($apk.Length / 1MB, 1)) MB)" }
+  } finally { Pop-Location }
+} finally { Pop-Location }

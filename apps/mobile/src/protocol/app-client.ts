@@ -1,0 +1,1029 @@
+/**
+ * High-level App facade: host switching, automatic reconnect with exponential
+ * backoff and the §6.6 recovery order.
+ *
+ * References: docs/protocol.md §2.3 (every new WS is a new generation), §2.5
+ * (heartbeat), §2.8 (close-code decision table), §6.5/§6.6 (gap + reconnect
+ * recovery), §7.6 (pending-first recovery), §8.6 (revocation), §4.4 (idempotent
+ * retries — session/send keeps its requestId; create/stop are never auto-retried).
+ *
+ * Snapshot delivery: `ClientEvents` has no snapshot callback, so recovery
+ * subscribes the active session first (ordered recovery) and buffers the fresh
+ * snapshot; `openSession()` then returns that buffered snapshot when the store
+ * reacts to `onResyncRequired(sessionId, "reconnected")` — no duplicate
+ * subscribe and no lost messages.
+ */
+import {
+  b64urlEncode,
+  type AnswerValue,
+  type ApprovalRequestFrame,
+  type AssistantFrame,
+  type BindingRevokedFrame,
+  type ByeFrame,
+  type EventFrame,
+  type HelloOkFrame,
+  type InteractionClosedFrame,
+  type MethodArgsMap,
+  type MethodValueMap,
+  type PendingItem,
+  type PendingItemApproval,
+  type PendingItemQuestion,
+  type QuestionAnswerItem,
+  type QuestionItem,
+  type QuestionRequestFrame,
+  type RespondValue,
+  type SendContentPart,
+  type SessionPage,
+  type SessionSnapshot,
+  type SessionSummary,
+  type SubEndFrame,
+} from "@dsh-mobile/protocol";
+import type { AppClient, ClientEvents, CreateAppClientOptions } from "../contracts/client.ts";
+import type { ConnectionPhase, HostBinding } from "../contracts/host.ts";
+import { createConnection, ProtocolConnection } from "./connection.ts";
+import {
+  ClientProtocolError,
+  isFatalClose,
+  isRepairRequiredClose,
+  isRetryableCloseCode,
+  isRevokedClose,
+  type CloseInfo,
+} from "./errors.ts";
+
+type TimerHandle = ReturnType<typeof setTimeout>;
+
+/** Default reconnect bounds from the design (§5.3): 500ms -> 10s. */
+const DEFAULT_BACKOFF_MIN_MS = 500;
+const DEFAULT_BACKOFF_MAX_MS = 10_000;
+const PENDING_SEND_TIMEOUT_MS = 120_000;
+
+function unrefTimer(handle: TimerHandle): void {
+  const candidate = handle as unknown as { unref?: () => void };
+  if (typeof candidate.unref === "function") candidate.unref();
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Exponential backoff with ±25% jitter, capped at `maxMs`.
+ * attempt 1 -> ~min (500ms), 2 -> ~1s, 3 -> ~2s ... cap 10s.
+ */
+export function computeBackoffDelay(attempt: number, minMs: number, maxMs: number, random: () => number = Math.random): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const base = Math.min(maxMs, minMs * Math.pow(2, safeAttempt - 1));
+  const jitter = 0.75 + random() * 0.5;
+  return Math.max(1, Math.round(Math.min(maxMs, base * jitter)));
+}
+
+interface BufferedSnapshot {
+  subId: string;
+  snapshot: SessionSnapshot;
+  generation: number;
+}
+
+interface PendingSend {
+  sessionId: string;
+  requestId: string;
+  content: SendContentPart[];
+  mode: "queue" | "steer";
+  /** hostBootId of the process that saw the first attempt (undefined = never sent). */
+  hostBootId?: string;
+  resolve: (value: MethodValueMap["session/send"]) => void;
+  reject: (error: ClientProtocolError) => void;
+  timer: TimerHandle;
+}
+
+function isSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+/** Key-order-insensitive JSON used for pending-frame dedupe across wire/list shapes. */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return "{" + keys.map((key) => JSON.stringify(key) + ":" + stableStringify(record[key])).join(",") + "}";
+}
+
+function approvalFrameFromItem(item: PendingItemApproval): ApprovalRequestFrame {
+  return {
+    t: "approval/request",
+    pendingId: item.pendingId,
+    sessionId: item.sessionId,
+    agentId: item.agentId,
+    toolName: item.toolName,
+    ...(item.callId === undefined ? {} : { callId: item.callId }),
+    ...(item.reason === undefined ? {} : { reason: item.reason }),
+    ...(item.displayReason === undefined ? {} : { displayReason: item.displayReason }),
+    createdAt: item.createdAt,
+    ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+    answerable: item.answerable,
+  };
+}
+
+function questionFrameFromItem(item: PendingItemQuestion): QuestionRequestFrame {
+  return {
+    t: "question/request",
+    pendingId: item.pendingId,
+    sessionId: item.sessionId,
+    agentId: item.agentId,
+    callId: item.callId,
+    phase: item.phase,
+    answerPath: item.answerPath,
+    questions: item.questions as QuestionItem[],
+    createdAt: item.createdAt,
+    ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+    answerable: item.answerable,
+  };
+}
+
+/**
+ * Concrete App client. Use `createAppClient()`; the class is exported so the
+ * bootstrap can type against additive helpers (renameSession/hostInfo/rpc).
+ */
+export class AppClientImpl implements AppClient {
+  readonly events: ClientEvents;
+
+  private readonly options: CreateAppClientOptions;
+  private readonly backoffMinMs: number;
+  private readonly backoffMaxMs: number;
+  private readonly now: () => number;
+
+  private currentHostValue: HostBinding | null = null;
+  private phaseValue: ConnectionPhase = { kind: "offline" };
+  private connection: ProtocolConnection | null = null;
+  private connectionToken = 0;
+  private attemptInFlight = false;
+  private stopped = true;
+  private foreground = true;
+  private reconnectingValue = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: TimerHandle | undefined;
+  private activeSessionIdValue: string | null = null;
+  private activeSubId: string | null = null;
+  private pendingRevisionValue = 0;
+  private sessionsValue: SessionSummary[] = [];
+  private readonly recoverySnapshots = new Map<string, BufferedSnapshot>();
+  private readonly sessionCursors = new Map<string, number>();
+  private readonly pendingSends = new Map<string, PendingSend>();
+  private readonly pendingFingerprints = new Map<string, string>();
+  private flushingSends = false;
+  private lastRebaselineAt: number | null = null;
+
+  constructor(options: CreateAppClientOptions) {
+    this.options = options;
+    this.events = options.events;
+    this.now = options.now ?? Date.now;
+    this.backoffMinMs = options.backoff?.minMs ?? DEFAULT_BACKOFF_MIN_MS;
+    this.backoffMaxMs = options.backoff?.maxMs ?? DEFAULT_BACKOFF_MAX_MS;
+  }
+
+  // ---- contracts/client.ts AppClient surface ----
+
+  get currentHost(): HostBinding | null {
+    return this.currentHostValue;
+  }
+
+  get phase(): ConnectionPhase {
+    return this.phaseValue;
+  }
+
+  get reconnecting(): boolean {
+    return this.reconnectingValue;
+  }
+
+  get activeSessionId(): string | null {
+    return this.activeSessionIdValue;
+  }
+
+  /** Additive: last `session/list` result (also refreshed by reconnect recovery). */
+  get sessions(): SessionSummary[] {
+    return this.sessionsValue;
+  }
+
+  /** Additive: last accepted pending/list revision (§7.6). */
+  get pendingRevision(): number {
+    return this.pendingRevisionValue;
+  }
+
+  private log(line: string): void {
+    const logger = this.options.logger;
+    if (logger === undefined) return;
+    try {
+      logger("[app-client] " + line);
+    } catch {
+      // Never let logging break connectivity.
+    }
+  }
+
+  private emit(callback: () => void): void {
+    try {
+      callback();
+    } catch (error) {
+      this.log("event callback threw: " + errorText(error));
+    }
+  }
+
+  private setPhase(phase: ConnectionPhase): void {
+    this.phaseValue = phase;
+    this.emit(() => this.events.onPhase(phase));
+  }
+
+  private readyPhase(connection: ProtocolConnection): ConnectionPhase {
+    const hello = connection.hello;
+    return {
+      kind: "ready",
+      generation: hello?.generation ?? 0,
+      hostBootId: hello?.hostBootId ?? "",
+      since: this.now(),
+    };
+  }
+
+  private isStale(connection: ProtocolConnection): boolean {
+    return this.connection !== connection;
+  }
+
+  // -------------------------------------------------------------------------
+  // Host lifecycle
+  // -------------------------------------------------------------------------
+
+  async connectHost(host: HostBinding): Promise<HelloOkFrame> {
+    this.teardownConnection("host-switch");
+    this.resetRuntimeState("host-switch");
+    this.currentHostValue = host;
+    this.stopped = false;
+    this.reconnectAttempt = 0;
+    const token = ++this.connectionToken;
+    return this.beginConnect(token, "initial");
+  }
+
+  async switchHost(host: HostBinding): Promise<void> {
+    this.teardownConnection("host-switch");
+    this.resetRuntimeState("host-switch");
+    this.currentHostValue = host;
+    this.stopped = false;
+    this.reconnectAttempt = 0;
+    const token = ++this.connectionToken;
+    await this.beginConnect(token, "initial");
+    // contracts/client.ts: switch = disconnect old -> connect new -> refresh list.
+    try {
+      await this.refreshSessions();
+    } catch (error) {
+      this.log("switchHost session refresh failed: " + errorText(error));
+    }
+  }
+
+  async disconnect(options: { reason?: string; stopReconnect?: boolean } = {}): Promise<void> {
+    const stopReconnect = options.stopReconnect !== false;
+    if (stopReconnect) {
+      this.stopped = true;
+      this.reconnectingValue = false;
+      this.clearReconnectTimer();
+    }
+    const connection = this.teardownConnection(options.reason ?? "client-disconnect");
+    if (connection !== null) connection.close();
+    this.rejectPendingSends(new ClientProtocolError("session/send-aborted", "连接已断开，未确认的发送已取消", { retryable: false }));
+    if (stopReconnect) {
+      this.setPhase({ kind: "offline" });
+      this.activeSubId = null;
+      this.recoverySnapshots.clear();
+      return;
+    }
+    if (this.currentHostValue !== null && this.foreground) {
+      this.scheduleReconnect({ code: 1006, reason: "client-disconnect", source: "client" });
+    }
+  }
+
+  setForeground(foreground: boolean): void {
+    this.foreground = foreground;
+    if (!foreground) {
+      // §2.5: do not reconnect while the App is backgrounded; the OS may freeze us.
+      this.clearReconnectTimer();
+      this.reconnectingValue = false;
+      if (this.phaseValue.kind === "reconnecting" || this.phaseValue.kind === "connecting") {
+        this.setPhase({ kind: "offline" });
+      }
+      return;
+    }
+    if (this.connection === null && !this.stopped && this.currentHostValue !== null) {
+      this.retryNow();
+    }
+  }
+
+  retryNow(): void {
+    if (this.stopped || !this.foreground || this.currentHostValue === null) return;
+    if (this.connection !== null || this.attemptInFlight) return;
+    this.clearReconnectTimer();
+    this.reconnectingValue = true;
+    const token = ++this.connectionToken;
+    void this.beginConnect(token, "reconnect").catch(() => {
+      // beginConnect already scheduled the next attempt / updated the phase.
+    });
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+  }
+
+  /** Detach the current connection so its callbacks become stale. */
+  private teardownConnection(reason: string): ProtocolConnection | null {
+    const connection = this.connection;
+    this.connection = null;
+    this.connectionToken += 1;
+    this.clearReconnectTimer();
+    this.reconnectingValue = false;
+    this.attemptInFlight = false;
+    if (connection !== null) {
+      this.log("teardown connection: " + reason);
+      connection.close();
+    }
+    return connection;
+  }
+
+  private resetRuntimeState(reason: string): void {
+    this.activeSessionIdValue = null;
+    this.activeSubId = null;
+    this.recoverySnapshots.clear();
+    this.sessionCursors.clear();
+    this.sessionsValue = [];
+    this.pendingRevisionValue = 0;
+    this.pendingFingerprints.clear();
+    this.lastRebaselineAt = null;
+    this.rejectPendingSends(
+      new ClientProtocolError("session/send-aborted", "已切换电脑或连接，未确认的发送已取消（" + reason + "）", { retryable: false }),
+    );
+  }
+
+  private scheduleReconnect(info: CloseInfo): void {
+    if (this.stopped || !this.foreground || this.currentHostValue === null) {
+      this.reconnectingValue = false;
+      this.setPhase({ kind: "offline" });
+      return;
+    }
+    this.reconnectingValue = true;
+    this.reconnectAttempt += 1;
+    const delay = computeBackoffDelay(this.reconnectAttempt, this.backoffMinMs, this.backoffMaxMs);
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      const token = ++this.connectionToken;
+      void this.beginConnect(token, "reconnect").catch(() => {
+        // beginConnect schedules the next attempt.
+      });
+    }, delay);
+    unrefTimer(this.reconnectTimer);
+    this.setPhase({
+      kind: "reconnecting",
+      attempt: this.reconnectAttempt,
+      nextRetryInMs: delay,
+      ...(isSafeInteger(info.code) ? { lastCloseCode: info.code } : {}),
+      ...(info.reason.length > 0 ? { lastReason: info.reason } : {}),
+    });
+    this.log(
+      "reconnect attempt " + String(this.reconnectAttempt) + " in " + String(delay) + "ms (close " + String(info.code) + ")",
+    );
+  }
+
+  private async beginConnect(token: number, mode: "initial" | "reconnect"): Promise<HelloOkFrame> {
+    const host = this.currentHostValue;
+    if (host === null) throw new ClientProtocolError("protocol/no-host", "尚未选择电脑", { retryable: false });
+    if (this.attemptInFlight) {
+      throw new ClientProtocolError("protocol/already-connected", "已有连接尝试进行中", { retryable: true });
+    }
+    this.attemptInFlight = true;
+    this.reconnectingValue = mode === "reconnect";
+    this.setPhase({ kind: "connecting", attempt: mode === "reconnect" ? Math.max(1, this.reconnectAttempt) : 1 });
+    const connection = createConnection({
+      transport: this.options.transport,
+      crypto: this.options.crypto,
+      binding: host,
+      platform: this.options.platform,
+      appVersion: this.options.appVersion,
+      ...(this.options.logger === undefined ? {} : { logger: this.options.logger }),
+      now: this.now,
+      callbacks: {
+        onEvent: (frame) => this.handleEvent(connection, frame),
+        onAssistant: (frame) => this.handleAssistant(connection, frame),
+        onSubEnd: (frame) => this.handleSubEnd(connection, frame),
+        onApproval: (frame) => {
+          this.rememberPending(frame.pendingId, frame);
+          this.forward(connection, () => this.events.onApproval(frame));
+        },
+        onQuestion: (frame) => {
+          this.rememberPending(frame.pendingId, frame);
+          this.forward(connection, () => this.events.onQuestion(frame));
+        },
+        onInteractionClosed: (frame) => this.handleInteractionClosed(connection, frame),
+        onBindingRevoked: (frame) => this.handleBindingRevoked(connection, frame),
+        onBye: (frame) => this.handleBye(connection, frame),
+        onResyncRequired: (sessionId, reason) => this.handleResyncRequired(connection, sessionId, reason),
+        onAssistantRebaseline: (sessionId, attemptId, reason) =>
+          this.handleAssistantRebaseline(connection, sessionId, attemptId, reason),
+        onClose: (info) => this.handleConnectionClosed(connection, token, info),
+      },
+    });
+    this.connection = connection;
+    this.setPhase({ kind: "handshaking" });
+    try {
+      const hello = await connection.connect();
+      if (token !== this.connectionToken || this.connection !== connection) {
+        connection.close();
+        throw new ClientProtocolError("protocol/superseded", "连接尝试已被新的连接取代", { retryable: false });
+      }
+      this.reconnectAttempt = 0;
+      this.reconnectingValue = false;
+      if (mode === "reconnect") {
+        await this.runRecovery(connection);
+      } else {
+        this.setPhase(this.readyPhase(connection));
+      }
+      void this.persistLastSeen(host.hostId);
+      this.log("connected to " + host.hostId + " generation=" + String(hello.generation));
+      return hello;
+    } catch (error) {
+      if (this.connection === connection) this.connection = null;
+      connection.close();
+      const normalized = this.normalizeError(error, connection.closeInfo);
+      this.handleConnectFailure(normalized);
+      throw normalized;
+    } finally {
+      this.attemptInFlight = false;
+    }
+  }
+
+  private normalizeError(error: unknown, close: CloseInfo | undefined): ClientProtocolError {
+    if (error instanceof ClientProtocolError) return error;
+    return new ClientProtocolError("transport/error", errorText(error), {
+      retryable: true,
+      ...(close === undefined ? {} : { close }),
+    });
+  }
+
+  private handleConnectFailure(error: ClientProtocolError): void {
+    const info = error.close;
+    this.log("connect failed: " + error.code + " (" + error.message + ")");
+    if (error.code === "auth/tls-pin-mismatch") {
+      this.handleFatal(error.code, error.message);
+      return;
+    }
+    if (info !== undefined) {
+      if (isRevokedClose(info)) {
+        this.handleRevoked(info);
+        return;
+      }
+      if (isFatalClose(info)) {
+        this.handleFatal(info.wireError?.code ?? String(info.code), error.message);
+        return;
+      }
+      if (isRepairRequiredClose(info)) {
+        this.handleRepairRequired(error.code, error.message);
+        return;
+      }
+      if (isRetryableCloseCode(info.code) || error.retryable) {
+        this.scheduleReconnect(info);
+        return;
+      }
+      this.handleFatal(error.code, error.message);
+      return;
+    }
+    if (error.code === "protocol/version-unsupported" || error.code === "protocol/unsupported-capability") {
+      this.handleFatal(error.code, error.message);
+      return;
+    }
+    if (error.code === "auth/binding-revoked" || error.code === "auth/unknown-binding") {
+      this.handleRevoked({ code: 4001, reason: error.code, source: "server", wireError: error.toWire() });
+      return;
+    }
+    if (
+      error.code === "auth/bad-proof" ||
+      error.code === "auth/epoch-mismatch" ||
+      error.code === "auth/certificate-expired" ||
+      error.code === "auth/role-forbidden"
+    ) {
+      this.handleRepairRequired(error.code, error.message);
+      return;
+    }
+    // Network/TLS/timeout failures are retryable; a permanent unknown failure
+    // would otherwise silently stop reconnecting, so default to backoff.
+    this.scheduleReconnect({ code: 1006, reason: error.code, source: "transport", wireError: error.toWire() });
+  }
+
+  private handleConnectionClosed(connection: ProtocolConnection, token: number, info: CloseInfo): void {
+    if (this.connection !== connection || token !== this.connectionToken) return;
+    this.connection = null;
+    this.attemptInFlight = false;
+    this.log("connection closed: code=" + String(info.code) + " reason=" + info.reason);
+    // `onBindingRevoked` already moved the client into a terminal phase; the
+    // socket close that follows the frame must not re-emit phase callbacks
+    // (the UI would clear host credentials twice).
+    if (this.phaseValue.kind === "revoked" || this.phaseValue.kind === "fatal") {
+      this.activeSubId = null;
+      return;
+    }
+    if (isRevokedClose(info)) {
+      this.handleRevoked(info);
+      return;
+    }
+    if (isFatalClose(info)) {
+      this.handleFatal(info.wireError?.code ?? String(info.code), info.reason.length > 0 ? info.reason : "连接已结束");
+      return;
+    }
+    if (isRepairRequiredClose(info)) {
+      this.handleRepairRequired(info.wireError?.code ?? String(info.code), info.reason.length > 0 ? info.reason : "需要重新配对");
+      return;
+    }
+    if (this.stopped) {
+      this.setPhase({ kind: "offline" });
+      return;
+    }
+    if (isRetryableCloseCode(info.code)) {
+      this.scheduleReconnect(info);
+      return;
+    }
+    // Close code 1000 without an explicit stop: the server closed normally
+    // (e.g. bridge shutdown without bye). Keep the App offline but reconnect on
+    // the next foreground/retry trigger instead of looping.
+    this.reconnectingValue = false;
+    this.setPhase({ kind: "offline" });
+  }
+
+  private handleRevoked(info: CloseInfo): void {
+    this.stopped = true;
+    this.reconnectingValue = false;
+    this.clearReconnectTimer();
+    this.rejectPendingSends(new ClientProtocolError("auth/binding-revoked", "绑定已被吊销，未确认的发送已取消", { retryable: false }));
+    this.activeSubId = null;
+    this.recoverySnapshots.clear();
+    this.setPhase({ kind: "revoked", reason: info.reason.length > 0 ? info.reason : "binding revoked" });
+    this.log("binding revoked: " + info.reason);
+  }
+
+  private handleRepairRequired(code: string, message: string): void {
+    this.stopped = true;
+    this.reconnectingValue = false;
+    this.clearReconnectTimer();
+    this.rejectPendingSends(new ClientProtocolError(code, "需要重新配对，未确认的发送已取消", { retryable: false }));
+    this.activeSubId = null;
+    this.recoverySnapshots.clear();
+    this.setPhase({ kind: "fatal", code, message: message + "（请重新配对这台电脑）" });
+  }
+
+  private handleFatal(code: string, message: string): void {
+    this.stopped = true;
+    this.reconnectingValue = false;
+    this.clearReconnectTimer();
+    this.rejectPendingSends(new ClientProtocolError(code, "连接已终止，未确认的发送已取消", { retryable: false }));
+    this.activeSubId = null;
+    this.recoverySnapshots.clear();
+    this.setPhase({ kind: "fatal", code, message });
+  }
+
+  private async persistLastSeen(hostId: string): Promise<void> {
+    try {
+      await this.options.store.set("client/" + hostId + "/lastSeenAt", String(this.now()));
+    } catch (error) {
+      this.log("persist lastSeenAt failed: " + errorText(error));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Connection callbacks + recovery
+  // -------------------------------------------------------------------------
+
+  private forward(connection: ProtocolConnection, callback: () => void): void {
+    if (this.isStale(connection)) return;
+    this.emit(callback);
+  }
+
+  private handleEvent(connection: ProtocolConnection, frame: EventFrame): void {
+    if (this.isStale(connection)) return;
+    if (isSafeInteger(frame.seq)) this.sessionCursors.set(frame.sessionId, frame.seq);
+    this.emit(() => this.events.onEvent(frame));
+  }
+
+  private handleAssistant(connection: ProtocolConnection, frame: AssistantFrame): void {
+    if (this.isStale(connection)) return;
+    this.emit(() => this.events.onAssistant(frame));
+  }
+
+  private handleSubEnd(connection: ProtocolConnection, frame: SubEndFrame): void {
+    if (this.isStale(connection)) return;
+    if (this.activeSubId === frame.subId) this.activeSubId = null;
+    this.emit(() => this.events.onSubEnd(frame));
+  }
+
+  private handleInteractionClosed(connection: ProtocolConnection, frame: InteractionClosedFrame): void {
+    if (this.isStale(connection)) return;
+    this.pendingFingerprints.delete(frame.pendingId);
+    this.emit(() => this.events.onInteractionClosed(frame));
+  }
+
+  private rememberPending(pendingId: string, frame: ApprovalRequestFrame | QuestionRequestFrame): void {
+    this.pendingFingerprints.set(pendingId, stableStringify(frame));
+  }
+
+  /** True when this exact pending frame was already dispatched (dedupe). */
+  private isPendingAlreadyDispatched(frame: ApprovalRequestFrame | QuestionRequestFrame): boolean {
+    return this.pendingFingerprints.get(frame.pendingId) === stableStringify(frame);
+  }
+
+  private handleBindingRevoked(connection: ProtocolConnection, frame: BindingRevokedFrame): void {
+    if (this.isStale(connection)) return;
+    this.emit(() => this.events.onBindingRevoked(frame));
+    this.handleRevoked({
+      code: 4001,
+      reason: frame.reason,
+      source: "server",
+      wireError: { code: "auth/binding-revoked", message: frame.reason, retryable: false },
+    });
+  }
+
+  private handleBye(connection: ProtocolConnection, frame: ByeFrame): void {
+    if (this.isStale(connection)) return;
+    this.emit(() => this.events.onBye?.(frame));
+  }
+
+  private handleResyncRequired(connection: ProtocolConnection, sessionId: string, reason: string): void {
+    if (this.isStale(connection)) return;
+    if (this.activeSessionIdValue === sessionId) this.activeSubId = null;
+    this.emit(() => this.events.onResyncRequired(sessionId, reason));
+  }
+
+  private handleAssistantRebaseline(
+    connection: ProtocolConnection,
+    sessionId: string,
+    attemptId: string,
+    reason: string,
+  ): void {
+    if (this.isStale(connection)) return;
+    this.emit(() => this.events.onAssistantRebaseline(sessionId, attemptId, reason));
+    if (this.activeSessionIdValue !== sessionId) return;
+    const now = this.now();
+    if (this.lastRebaselineAt !== null && now - this.lastRebaselineAt < 1_000) {
+      // Guard against a rebaseline loop; the reducer surfaced the event already.
+      this.log("suppressing repeated assistant rebaseline for " + sessionId);
+      return;
+    }
+    this.lastRebaselineAt = now;
+    void this.rebuildSession(connection, sessionId, reason).catch((error: unknown) => {
+      this.log("assistant rebaseline re-subscribe failed: " + errorText(error));
+    });
+  }
+
+  private async rebuildSession(connection: ProtocolConnection, sessionId: string, reason: string): Promise<void> {
+    const value = await connection.subscribe(sessionId, { assistantStream: true });
+    if (this.isStale(connection)) return;
+    this.activeSubId = value.subId;
+    this.sessionCursors.set(sessionId, value.snapshot.cursor);
+    this.recoverySnapshots.set(sessionId, {
+      subId: value.subId,
+      snapshot: value.snapshot,
+      generation: connection.hello?.generation ?? 0,
+    });
+    this.emit(() => this.events.onResyncRequired(sessionId, "assistant-rebaseline: " + reason));
+  }
+
+  /**
+   * §6.6 recovery order: pending/list -> current session subscribe -> session/list.
+   * The fresh snapshot is buffered for the store's `openSession()` re-open.
+   */
+  private async runRecovery(connection: ProtocolConnection): Promise<void> {
+    const host = this.currentHostValue;
+    // 1) pending cards first.
+    try {
+      const list = await connection.pendingList();
+      this.applyPendingList(list.revision, list.items);
+    } catch (error) {
+      this.log("recovery pending/list failed: " + errorText(error));
+    }
+    // 2) current active session snapshot (replace local transient view, §6.6).
+    const activeSessionId = this.activeSessionIdValue;
+    let rebuilt = false;
+    if (activeSessionId !== null) {
+      try {
+        const value = await connection.subscribe(activeSessionId, { assistantStream: true });
+        this.activeSubId = value.subId;
+        this.sessionCursors.set(activeSessionId, value.snapshot.cursor);
+        this.recoverySnapshots.set(activeSessionId, {
+          subId: value.subId,
+          snapshot: value.snapshot,
+          generation: connection.hello?.generation ?? 0,
+        });
+        rebuilt = true;
+      } catch (error) {
+        this.log("recovery subscribe failed: " + errorText(error));
+        this.activeSubId = null;
+        this.emit(() => this.events.onResyncRequired(activeSessionId, "recovery-subscribe-failed"));
+      }
+    }
+    // 3) session list refresh (after pending + snapshot, avoids UI flicker).
+    try {
+      this.sessionsValue = await connection.listSessions();
+    } catch (error) {
+      this.log("recovery session/list failed: " + errorText(error));
+    }
+    // 4) idempotent outbox: retry unconfirmed sends with their stable requestId.
+    void this.flushPendingSends(connection);
+    // 5) phase ready only after ordered recovery; then let the UI rebuild.
+    this.setPhase(this.readyPhase(connection));
+    if (rebuilt && activeSessionId !== null) {
+      this.emit(() => this.events.onResyncRequired(activeSessionId, "reconnected"));
+    }
+    if (host !== null) this.log("recovery complete for " + host.hostId);
+  }
+
+  private applyPendingList(revision: number, items: PendingItem[]): void {
+    if (revision < this.pendingRevisionValue) {
+      // §7.6: only accept a bigger revision; an older list must not overwrite.
+      this.log("ignoring stale pending/list revision " + String(revision) + " < " + String(this.pendingRevisionValue));
+      return;
+    }
+    this.pendingRevisionValue = revision;
+    for (const item of items) {
+      try {
+        if (item.kind === "approval") {
+          const frame = approvalFrameFromItem(item);
+          if (this.isPendingAlreadyDispatched(frame)) continue;
+          this.rememberPending(item.pendingId, frame);
+          this.emit(() => this.events.onApproval(frame));
+        } else {
+          const frame = questionFrameFromItem(item);
+          if (this.isPendingAlreadyDispatched(frame)) continue;
+          this.rememberPending(item.pendingId, frame);
+          this.emit(() => this.events.onQuestion(frame));
+        }
+      } catch (error) {
+        this.log("pending/list item dispatch failed: " + errorText(error));
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pending outbox (session/send idempotency, §4.4)
+  // -------------------------------------------------------------------------
+
+  private async newSendRequestId(): Promise<string> {
+    const random = await this.options.crypto.randomBytes(12);
+    return "r_" + b64urlEncode(random);
+  }
+
+  private enqueuePendingSend(input: {
+    sessionId: string;
+    requestId: string;
+    content: SendContentPart[];
+    mode: "queue" | "steer";
+    hostBootId?: string;
+  }): Promise<MethodValueMap["session/send"]> {
+    if (this.pendingSends.has(input.requestId)) {
+      throw new ClientProtocolError("session/request-id-conflict", "duplicate pending send for requestId " + input.requestId, {
+        retryable: false,
+      });
+    }
+    return new Promise<MethodValueMap["session/send"]>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const pending = this.pendingSends.get(input.requestId);
+        if (pending === undefined) return;
+        this.pendingSends.delete(input.requestId);
+        pending.reject(
+          new ClientProtocolError("session/send-unconfirmed", "发送结果未知（等待重连超时），请在会话中确认是否已送达", {
+            retryable: false,
+          }),
+        );
+      }, PENDING_SEND_TIMEOUT_MS);
+      unrefTimer(timer);
+      this.pendingSends.set(input.requestId, {
+        sessionId: input.sessionId,
+        requestId: input.requestId,
+        content: input.content,
+        mode: input.mode,
+        ...(input.hostBootId === undefined ? {} : { hostBootId: input.hostBootId }),
+        resolve,
+        reject,
+        timer,
+      });
+      this.log("queued session/send " + input.requestId + " for reconnect");
+    });
+  }
+
+  private rejectPendingSends(error: ClientProtocolError): void {
+    if (this.pendingSends.size === 0) return;
+    const pending = [...this.pendingSends.values()];
+    this.pendingSends.clear();
+    for (const entry of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+  }
+
+  private async flushPendingSends(connection: ProtocolConnection): Promise<void> {
+    if (this.flushingSends || this.pendingSends.size === 0) return;
+    this.flushingSends = true;
+    try {
+      const pending = [...this.pendingSends.values()];
+      for (const entry of pending) {
+        if (this.connection !== connection) return;
+        if (entry.hostBootId !== undefined && connection.hostBootId !== entry.hostBootId) {
+          // Bridge restarted: the in-flight idempotency table is gone; resending
+          // could duplicate a message. Fail honestly (§4.4).
+          this.pendingSends.delete(entry.requestId);
+          clearTimeout(entry.timer);
+          entry.reject(
+            new ClientProtocolError("session/send-interrupted", "电脑端已重启，未确认的发送可能已丢失；请在会话中确认后重发", {
+              retryable: false,
+            }),
+          );
+          continue;
+        }
+        try {
+          const value = await connection.send(entry.sessionId, entry.requestId, entry.content, entry.mode);
+          if (!this.pendingSends.has(entry.requestId)) continue;
+          this.pendingSends.delete(entry.requestId);
+          clearTimeout(entry.timer);
+          entry.resolve(value);
+        } catch (error) {
+          const normalized =
+            error instanceof ClientProtocolError
+              ? error
+              : new ClientProtocolError("transport/error", errorText(error), { retryable: true });
+          if (!normalized.retryable && this.pendingSends.delete(entry.requestId)) {
+            clearTimeout(entry.timer);
+            entry.reject(normalized);
+          }
+          // Retryable failures stay queued for the next reconnect (same requestId).
+        }
+      }
+    } finally {
+      this.flushingSends = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Session operations
+  // -------------------------------------------------------------------------
+
+  private requireConnection(): ProtocolConnection {
+    const connection = this.connection;
+    if (connection === null || !connection.isReady) {
+      throw new ClientProtocolError("protocol/not-ready", "尚未连接到电脑", { retryable: true });
+    }
+    return connection;
+  }
+
+  async refreshSessions(): Promise<SessionSummary[]> {
+    const connection = this.requireConnection();
+    this.sessionsValue = await connection.listSessions();
+    return this.sessionsValue;
+  }
+
+  async createSession(options: { cwd?: string; agentPreset?: string } = {}): Promise<{ sessionId: string; agentPreset?: string }> {
+    // Non-idempotent (§4.4): never auto-retried; the UI reconciles via list.
+    return this.requireConnection().createSession(options);
+  }
+
+  async openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot }> {
+    const connection = this.requireConnection();
+    const buffered = this.recoverySnapshots.get(sessionId);
+    const generation = connection.hello?.generation ?? 0;
+    if (buffered !== undefined && buffered.generation === generation) {
+      // Recovery already subscribed this session; hand the snapshot to the store
+      // instead of opening a second subscription.
+      this.recoverySnapshots.delete(sessionId);
+      this.activeSessionIdValue = sessionId;
+      this.activeSubId = buffered.subId;
+      this.sessionCursors.set(sessionId, buffered.snapshot.cursor);
+      return { subId: buffered.subId, snapshot: buffered.snapshot };
+    }
+    if (this.activeSessionIdValue !== null && this.activeSessionIdValue !== sessionId) {
+      await this.closeSession(this.activeSessionIdValue);
+    }
+    const value = await connection.subscribe(sessionId, { assistantStream: true });
+    this.activeSessionIdValue = sessionId;
+    this.activeSubId = value.subId;
+    this.sessionCursors.set(sessionId, value.snapshot.cursor);
+    return { subId: value.subId, snapshot: value.snapshot };
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    const connection = this.connection;
+    const activeSubId = this.activeSubId;
+    if (connection !== null && connection.isReady && this.activeSessionIdValue === sessionId && activeSubId !== null) {
+      try {
+        await connection.unsubscribe(activeSubId);
+      } catch (error) {
+        this.log("unsubscribe failed: " + errorText(error));
+      }
+    }
+    this.recoverySnapshots.delete(sessionId);
+    if (this.activeSessionIdValue === sessionId) {
+      this.activeSessionIdValue = null;
+      this.activeSubId = null;
+    }
+  }
+
+  async loadHistory(sessionId: string, beforeSeq: number): Promise<SessionPage> {
+    const connection = this.requireConnection();
+    const subId = connection.subIdForSession(sessionId);
+    const lastSeq = subId === null ? null : connection.lastSeqFor(subId);
+    const throughSeq = lastSeq ?? this.sessionCursors.get(sessionId);
+    if (throughSeq === undefined || throughSeq === null) {
+      throw new ClientProtocolError("protocol/no-subscription", "会话尚未打开，无法翻页", { retryable: false });
+    }
+    return connection.history({ sessionId, throughSeq, beforeSeq, maxMessages: 50 });
+  }
+
+  async sendMessage(
+    sessionId: string,
+    text: string,
+    mode: "queue" | "steer",
+    requestId?: string,
+  ): Promise<MethodValueMap["session/send"]> {
+    const connection = this.connection;
+    if (connection === null || !connection.isReady) {
+      if (this.currentHostValue === null || this.stopped) {
+        throw new ClientProtocolError("protocol/not-ready", "尚未连接到电脑", { retryable: true });
+      }
+      // Offline: queue with a stable requestId; flushed after reconnect.
+      const queuedId = requestId ?? (await this.newSendRequestId());
+      return this.enqueuePendingSend({ sessionId, requestId: queuedId, content: [{ type: "text", text }], mode });
+    }
+    const stableRequestId = requestId ?? (await this.newSendRequestId());
+    const content: SendContentPart[] = [{ type: "text", text }];
+    try {
+      return await connection.send(sessionId, stableRequestId, content, mode);
+    } catch (error) {
+      const normalized =
+        error instanceof ClientProtocolError
+          ? error
+          : new ClientProtocolError("transport/error", errorText(error), { retryable: true });
+      const transportFailure =
+        normalized.code === "transport/closed" || normalized.code === "transport/timeout" || normalized.code === "transport/error";
+      if (normalized.retryable && transportFailure) {
+        const hostBootId = connection.hostBootId;
+        return this.enqueuePendingSend({
+          sessionId,
+          requestId: stableRequestId,
+          content,
+          mode,
+          ...(hostBootId === undefined ? {} : { hostBootId }),
+        });
+      }
+      throw normalized;
+    }
+  }
+
+  stopSession(sessionId: string): Promise<MethodValueMap["session/stop"]> {
+    // §4.4: session/stop is never auto-retried.
+    return this.requireConnection().stop(sessionId);
+  }
+
+  async refreshPending(): Promise<{ revision: number; items: PendingItem[] }> {
+    const connection = this.requireConnection();
+    const list = await connection.pendingList();
+    if (list.revision >= this.pendingRevisionValue) this.pendingRevisionValue = list.revision;
+    return list;
+  }
+
+  answerApproval(pendingId: string, value: AnswerValue): Promise<RespondValue> {
+    return this.requireConnection().respondApproval(pendingId, value);
+  }
+
+  answerQuestion(pendingId: string, answers: QuestionAnswerItem[]): Promise<RespondValue> {
+    return this.requireConnection().respondQuestion(pendingId, answers);
+  }
+
+  // -------------------------------------------------------------------------
+  // Additive helpers for the UI / e2e (not part of contracts/client.ts)
+  // -------------------------------------------------------------------------
+
+  async renameSession(sessionId: string, title: string): Promise<MethodValueMap["session/rename"]> {
+    return this.requireConnection().rpc("session/rename", { sessionId, title }, 30_000);
+  }
+
+  async searchSessions(query: string): Promise<MethodValueMap["session/search"]> {
+    return this.requireConnection().rpc("session/search", { query }, 30_000);
+  }
+
+  async hostInfo(): Promise<MethodValueMap["host/info"]> {
+    return this.requireConnection().rpc("host/info", {}, 15_000);
+  }
+
+  /** Raw RPC escape hatch (mobile/v1 whitelist still applies on the bridge). */
+  async rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(
+    method: K,
+    args: MethodArgsMap[K],
+    timeoutMs?: number,
+  ): Promise<MethodValueMap[K]> {
+    return this.requireConnection().rpc(method, args, timeoutMs);
+  }
+}
+
+/** Create the App's mobile/v1 client facade (contracts/client.ts). */
+export function createAppClient(options: CreateAppClientOptions): AppClient {
+  return new AppClientImpl(options);
+}

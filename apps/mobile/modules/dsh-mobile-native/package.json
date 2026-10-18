@@ -1,0 +1,7 @@
+{
+  "name": "dsh-mobile-native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Expo module (Android): pinned TLS/WSS transport + non-exportable Ed25519 device identity for DSH Mobile",
+  "main": "index.ts"
+}

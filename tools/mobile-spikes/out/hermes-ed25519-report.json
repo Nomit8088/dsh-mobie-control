@@ -1,0 +1,280 @@
+{
+  "name": "mobile-spikes/hermes/run-hermes-spike",
+  "startedAt": "2026-10-18T15:40:40.778Z",
+  "node": "v24.18.0",
+  "engines": {
+    "hermesRuntime": {
+      "path": ".tmp\\mobile-spikes\\hermes\\hermes.exe",
+      "versionOutput": [
+        "LLVM (http://llvm.org/):",
+        "  LLVH version 8.0.0svn",
+        "  DEBUG build",
+        "",
+        "Hermes JavaScript compiler and Virtual Machine.",
+        "  Hermes release version: 0.12.0",
+        "  HBC bytecode version: 96",
+        ""
+      ],
+      "sourceUrl": "https://github.com/facebook/hermes/releases/download/v0.13.0/hermes-cli-windows.tar.gz",
+      "note": "official facebook/hermes Windows CLI. It is an older Hermes release than RN 0.88 Hermes v1; this spike proves the @noble JS surface works on a real Hermes runtime (no WebCrypto, no Node APIs), while the RN 0.88 hermesc compile below proves the same source passes the exact build compiler of Expo SDK 58."
+    },
+    "hermesCompiler": {
+      "path": ".tmp\\mobile-spikes\\hermes-compiler-extract\\package\\hermesc\\win64-bin\\hermesc.exe",
+      "versionOutput": [
+        "LLVM (http://llvm.org/):",
+        "  LLVH version 8.0.0svn",
+        "  DEBUG build",
+        "",
+        "Hermes JavaScript compiler.",
+        "  Hermes release version: 1.0.0",
+        "  HBC bytecode version: 99"
+      ],
+      "npmPackage": "hermes-compiler@260318099.0.4 (dependency of react-native@0.88.0, used by expo prebuild hermesCommand)"
+    }
+  },
+  "bundle": {
+    "path": ".tmp\\mobile-spikes\\hermes-build\\ed25519-hermes.bundle.js",
+    "bytes": 51814,
+    "sha256": "fc1bf9421bf97a492f733ebdc0b2902216a91bd86f21c86f75dd17d6d015ce8f",
+    "target": "es2016 (async lowered to generators for the old CLI; classes kept, RN 0.88 hermesc compiles it as well)"
+  },
+  "fixture": {
+    "seeds": {
+      "device": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "host": "f0e0d0c0b0a090807060504030201000ffeeddccbbaa99887766554433221100"
+    },
+    "deviceId": "d_56475aa75463474c0285df5dbf2bcab7",
+    "hostId": "h_d1f4d25836f6e71068ff41ab676c6804",
+    "nonceB64url": "ABEiM0RVZneImaq7zN3u_wARIjNEVWZ3iJmqu8zd7v8",
+    "pairCode": "K7Q2-M4XZ",
+    "bindingId": "b_0123456789abcdef0123456789abcdef",
+    "authEpoch": 1,
+    "note": "Fixed test-only seeds; Node/OpenSSL generated the reference/host signatures, Hermes/noble reproduced the device signatures byte-for-byte."
+  },
+  "hermesReport": {
+    "engine": {
+      "globalThis": "object",
+      "crypto": "undefined",
+      "cryptoSubtle": "undefined",
+      "textEncoder": "function",
+      "textDecoder": "undefined",
+      "bigint": "function",
+      "promise": "function",
+      "queueMicrotask": "undefined"
+    },
+    "checks": {
+      "engine.noWebCrypto": {
+        "passed": true,
+        "detail": {
+          "crypto": "undefined",
+          "note": "Hermes is a JS engine only; RN/Expo 58 expose no crypto.getRandomValues/crypto.subtle global (see static evidence report)."
+        }
+      },
+      "ed25519.asyncPathNeedsSubtleWiring": {
+        "passed": true,
+        "detail": {
+          "error": "crypto.subtle must be defined, consider polyfill"
+        }
+      },
+      "ed25519.randomSecretKeyRequiresNativeEntropy": {
+        "passed": true,
+        "detail": {
+          "error": "crypto.getRandomValues must be defined, consider polyfill",
+          "note": "Key generation entropy must come from a native source (Keystore AAR/native module or expo-crypto); signing itself is deterministic."
+        }
+      },
+      "rfc8032.test1.publicKey": {
+        "passed": true,
+        "detail": {
+          "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        }
+      },
+      "rfc8032.test1.signature": {
+        "passed": true,
+        "detail": {
+          "signature": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        }
+      },
+      "rfc8032.test1.verify": {
+        "passed": true
+      },
+      "rfc8032.test1.tamperedVerifyFalse": {
+        "passed": true
+      },
+      "identity.devicePub": {
+        "passed": true,
+        "detail": {
+          "devicePub": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+        }
+      },
+      "identity.deviceId": {
+        "passed": true,
+        "detail": {
+          "deviceId": "d_56475aa75463474c0285df5dbf2bcab7",
+          "expected": "d_56475aa75463474c0285df5dbf2bcab7"
+        }
+      },
+      "identity.hostId": {
+        "passed": true,
+        "detail": {
+          "hostId": "h_d1f4d25836f6e71068ff41ab676c6804",
+          "expected": "h_d1f4d25836f6e71068ff41ab676c6804"
+        }
+      },
+      "protocol.pairClaim.signatureMatchesNode": {
+        "passed": true,
+        "detail": {
+          "signature": "taspLYz_0uFw5m3cR1RDBBX9_mo-ZwoBcMiMCjrQuMGA7pFVyloGJtCchMpO2f7GiSE2VR7AaZgvs20M1NtZBQ"
+        }
+      },
+      "protocol.pairClaim.verify": {
+        "passed": true
+      },
+      "protocol.helloAuth.signatureMatchesNode": {
+        "passed": true,
+        "detail": {
+          "signature": "yRga6bmLYknQarO7poTNdnnXX1JVnkDm92qRBwfQwzWmMlpWWC1WOF6Kx06UlvbiQ1Jh0mVqKOmoIL7ZZPD9Ag"
+        }
+      },
+      "protocol.helloAuth.verify": {
+        "passed": true
+      },
+      "protocol.hostProof.verify": {
+        "passed": true
+      },
+      "protocol.hostProof.tamperedFalse": {
+        "passed": true
+      },
+      "protocol.bindingCertificate.verify": {
+        "passed": true
+      },
+      "protocol.bindingCertificate.tamperedFalse": {
+        "passed": true
+      }
+    },
+    "meta": {
+      "engineLabel": "facebook/hermes hermes.exe (CLI, source execution)",
+      "elapsedMs": 440,
+      "contexts": {
+        "pairClaimContext": "DSHMOBILE-PAIR-CLAIM-V1\nK7Q2-M4XZ\nh_d1f4d25836f6e71068ff41ab676c6804\nd_56475aa75463474c0285df5dbf2bcab7",
+        "authContext": "DSHMOBILE-AUTH-V1\nABEiM0RVZneImaq7zN3u_wARIjNEVWZ3iJmqu8zd7v8\nh_d1f4d25836f6e71068ff41ab676c6804\nd_56475aa75463474c0285df5dbf2bcab7\nb_0123456789abcdef0123456789abcdef\n1",
+        "hostProofContext": "DSHMOBILE-HOST-PROOF-V1\nABEiM0RVZneImaq7zN3u_wARIjNEVWZ3iJmqu8zd7v8\nh_d1f4d25836f6e71068ff41ab676c6804\nlan",
+        "certBodyJson": "{\"v\":\"mobile/v1\",\"kind\":\"binding-certificate\",\"hostId\":\"h_d1f4d25836f6e71068ff41ab676c6804\",\"hostName\":\"书房 PC\",\"hostPubKey\":\"1A4Pun-lbVo1w72cjWIq2WRNyVw-1DT4PehBGHINEts\",\"deviceId\":\"d_56475aa75463474c0285df5dbf2bcab7\",\"devicePubKey\":\"A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"bindingId\":\"b_0123456789abcdef0123456789abcdef\",\"role\":\"operator\",\"authEpoch\":1,\"tlsFp\":\"oF0jVPL21X0YsvnlZFste3l_neS7CjZvjCt5olb3q18\",\"issuedAt\":1760000000000,\"expiresAt\":1775520000000}"
+      },
+      "outputs": {
+        "devicePubB64": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "deviceId": "d_56475aa75463474c0285df5dbf2bcab7",
+        "hostId": "h_d1f4d25836f6e71068ff41ab676c6804",
+        "pairClaimSig": "taspLYz_0uFw5m3cR1RDBBX9_mo-ZwoBcMiMCjrQuMGA7pFVyloGJtCchMpO2f7GiSE2VR7AaZgvs20M1NtZBQ",
+        "helloAuthSig": "yRga6bmLYknQarO7poTNdnnXX1JVnkDm92qRBwfQwzWmMlpWWC1WOF6Kx06UlvbiQ1Jh0mVqKOmoIL7ZZPD9Ag"
+      }
+    },
+    "verdict": "PASS",
+    "failedChecks": []
+  },
+  "verifications": [
+    {
+      "id": "hermes.exit0",
+      "passed": true,
+      "detail": {
+        "status": 0
+      }
+    },
+    {
+      "id": "hermes.reportVerdict",
+      "passed": true,
+      "detail": {
+        "failed": []
+      }
+    },
+    {
+      "id": "hermes.engineHasNoWebCrypto",
+      "passed": true,
+      "detail": {
+        "passed": true,
+        "detail": {
+          "crypto": "undefined",
+          "note": "Hermes is a JS engine only; RN/Expo 58 expose no crypto.getRandomValues/crypto.subtle global (see static evidence report)."
+        }
+      }
+    },
+    {
+      "id": "hermes.pairClaimMatchesNode",
+      "passed": true,
+      "detail": {
+        "hermes": "taspLYz_0uFw5m3cR1RDBBX9_mo-ZwoBcMiMCjrQuMGA7pFVyloGJtCchMpO2f7GiSE2VR7AaZgvs20M1NtZBQ",
+        "node": "taspLYz_0uFw5m3cR1RDBBX9_mo-ZwoBcMiMCjrQuMGA7pFVyloGJtCchMpO2f7GiSE2VR7AaZgvs20M1NtZBQ"
+      }
+    },
+    {
+      "id": "hermes.helloAuthMatchesNode",
+      "passed": true,
+      "detail": {
+        "hermes": "yRga6bmLYknQarO7poTNdnnXX1JVnkDm92qRBwfQwzWmMlpWWC1WOF6Kx06UlvbiQ1Jh0mVqKOmoIL7ZZPD9Ag",
+        "node": "yRga6bmLYknQarO7poTNdnnXX1JVnkDm92qRBwfQwzWmMlpWWC1WOF6Kx06UlvbiQ1Jh0mVqKOmoIL7ZZPD9Ag"
+      }
+    },
+    {
+      "id": "hermes.hostProofAndCertificateVerify",
+      "passed": true,
+      "detail": {
+        "hostProof": {
+          "passed": true
+        },
+        "certificate": {
+          "passed": true
+        }
+      }
+    },
+    {
+      "id": "hermes.rfc8032Vector",
+      "passed": true,
+      "detail": {
+        "signature": {
+          "passed": true,
+          "detail": {
+            "signature": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+          }
+        }
+      }
+    },
+    {
+      "id": "hermes.entropyAndSubtleAbsentAsExpected",
+      "passed": true,
+      "detail": {
+        "rng": {
+          "passed": true,
+          "detail": {
+            "error": "crypto.getRandomValues must be defined, consider polyfill",
+            "note": "Key generation entropy must come from a native source (Keystore AAR/native module or expo-crypto); signing itself is deterministic."
+          }
+        },
+        "subtle": {
+          "passed": true,
+          "detail": {
+            "error": "crypto.subtle must be defined, consider polyfill"
+          }
+        }
+      }
+    },
+    {
+      "id": "hermesc.rn088.compile",
+      "passed": true,
+      "detail": {
+        "status": 0,
+        "stderr": "",
+        "hbc": {
+          "bytes": 71520,
+          "sha256": "1e60b1ff9bbd4f5d8878ac7f14a6c287d21aa0abecdfdd771cbf3336e3f674dd"
+        }
+      }
+    }
+  ],
+  "verdict": "PASS",
+  "failedVerifications": [],
+  "caveats": [
+    "Runtime semantics were proven on the official Hermes CLI (older 0.12/0.13 release line) because RN 0.88 ships Hermes v1 only as an Android/iOS binary; that CLI also needs -Xes6-class=true and cannot parse async arrow functions, so the runtime bundle is es2016 (async lowered to generators). The RN 0.88 hermesc compiles the same bundle with no flags. The Hermes v1 runtime itself must still be exercised on-device (⏳ P2 emulator run).",
+    "Bundle target is es2016 only: no optional chaining / no top-level await, matching conservative Hermes targets.",
+    "Pinning/identity bytes work without WebCrypto; device-key generation entropy must come from a native module (or expo-crypto Crypto.getRandomValues), never from pure JS."
+  ]
+}

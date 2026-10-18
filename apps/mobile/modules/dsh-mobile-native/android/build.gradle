@@ -1,0 +1,39 @@
+// DSH mobile native module (dev.dshmobile.nativemod).
+//
+// Local Expo Module, autolinked from <app>/modules per the Expo SDK 58 convention
+// (`expo-module.config.json` + this Gradle project). The `expo-module-gradle-plugin`
+// supplies com.android.library, kotlin-android, the Expo SDK/compileSdk/minSdk defaults
+// and the compileOnly dependency on :expo-modules-core.
+//
+// Protocol/security basis: docs/protocol.md §2.1 (pinned TLS/WSS), §2.4/§2.5 (frames,
+// heartbeat limits), §3.1/§3.3.4 (Ed25519 identity and signing), docs/security.md §5.1/§11.
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'dev.dshmobile.nativemod'
+version = '0.1.0'
+
+expoModule {
+  // Built from source inside the app; not published to a Maven repository.
+  canBePublished false
+}
+
+android {
+  namespace "dev.dshmobile.nativemod"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+}
+
+dependencies {
+  // Pinned HTTPS + WebSocket client. React Native already ships OkHttp, so this only pins
+  // the compile-time library version for this module.
+  implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+
+  // Software Ed25519 fallback (RFC 8032) used because Android's public KeyStore API exposes
+  // no Ed25519 signing key type. See README "Fallback strategy" and docs/security.md §5.1.
+  implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
+}

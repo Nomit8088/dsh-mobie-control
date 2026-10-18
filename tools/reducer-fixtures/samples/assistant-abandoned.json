@@ -1,0 +1,128 @@
+{
+  "schema": "dsh-mobile/reducer-fixture@1",
+  "scenario": "assistant-abandoned",
+  "sessionId": "s_abandoned",
+  "source": {
+    "kind": "synthetic",
+    "notes": "abandoned attempt is dropped immediately; no durable row"
+  },
+  "expect": {
+    "assistantMessages": 0,
+    "assistantItems": 0,
+    "assistantFrames": 3,
+    "toolCalls": {
+      "calls": 0,
+      "results": 0,
+      "paired": 0
+    },
+    "unknownEvents": 0,
+    "truncatedEvents": 0,
+    "resyncRequired": 0,
+    "finalItems": [
+      {
+        "kind": "user",
+        "seq": 2
+      }
+    ]
+  },
+  "steps": [
+    {
+      "kind": "snapshot",
+      "sessionId": "s_abandoned",
+      "snapshot": {
+        "header": {},
+        "cursor": 3,
+        "records": [
+          {
+            "type": "event",
+            "event": {
+              "type": "turn/start",
+              "seq": 1,
+              "time": 100,
+              "data": {
+                "turn": 1
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 2,
+              "time": 110,
+              "data": {
+                "role": "user",
+                "id": "msg_2",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "hello"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "step/start",
+              "seq": 3,
+              "time": 120,
+              "data": {
+                "turn": 1,
+                "step": 1
+              }
+            }
+          }
+        ],
+        "hasMore": false,
+        "projections": {},
+        "assistantStream": {
+          "revision": 0
+        }
+      }
+    },
+    {
+      "kind": "assistant",
+      "frame": {
+        "type": "start",
+        "attemptId": "a_abandon",
+        "revision": 1,
+        "startedAfterSeq": 3,
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "kind": "assistant",
+      "frame": {
+        "type": "chunk",
+        "attemptId": "a_abandon",
+        "revision": 2,
+        "index": 0,
+        "time": 130,
+        "chunk": {
+          "type": "text-delta",
+          "index": 0,
+          "text": "partial that must not become a message"
+        }
+      }
+    },
+    {
+      "kind": "assistant",
+      "frame": {
+        "type": "end",
+        "attemptId": "a_abandon",
+        "revision": 3,
+        "index": 1,
+        "outcome": {
+          "kind": "abandoned"
+        }
+      }
+    }
+  ]
+}

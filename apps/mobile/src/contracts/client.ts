@@ -1,0 +1,166 @@
+/**
+ * Public App client contract: the single facade the UI (screens + store) talks
+ * to. Implementations: the real mobile/v1 client (apps/mobile/src/protocol) and
+ * the fake client used by UI tests. Anyone implementing this interface must
+ * follow docs/protocol.md §2.3, §6, §7 and docs/native-mobile-remote-design.md §4.9.
+ */
+import type {
+  ApprovalRequestFrame,
+  AnswerValue,
+  AssistantFrame,
+  BindingRevokedFrame,
+  ByeFrame,
+  EventFrame,
+  HelloOkFrame,
+  InteractionClosedFrame,
+  Limits,
+  MethodArgsMap,
+  MethodValueMap,
+  PendingItem,
+  QuestionAnswerItem,
+  QuestionRequestFrame,
+  RespondValue,
+  SendContentPart,
+  SessionPage,
+  SessionSnapshot,
+  SessionSummary,
+  SubEndFrame,
+  WireError,
+} from "@dsh-mobile/protocol";
+import type { DeviceCrypto } from "./crypto.ts";
+import type { ConnectionPhase, HostBinding } from "./host.ts";
+import type { KeyValueStore } from "./storage.ts";
+import type { PinnedTransport, TlsInfo } from "./transport.ts";
+
+// ---------------------------------------------------------------------------
+// Pairing (C3)
+// ---------------------------------------------------------------------------
+
+/** Fields the QR / manual fallback provides before a device is bound. */
+export interface PairingTarget {
+  /** dshmobile://pair/v1?... (QR scan or manual paste). */
+  uri: string;
+}
+
+export interface PairingOutcome {
+  host: HostBinding;
+  tls?: TlsInfo;
+  duplicate?: boolean;
+  /** Rendered by the confirm screen before persisting (C3 UX). */
+  hostFingerprint: string;
+}
+
+export interface PairingApi {
+  /** Parse + validate the QR payload without touching the network. */
+  parse(uri: string): import("@dsh-mobile/protocol").PairingPayload;
+  /** Build a manual-fill URI-equivalent target from host/port/code + optional hostId/fp. */
+  manualTarget(input: { wsUrl: string; pairCode: string; hostId?: string; hostPubKey?: string; tlsFp?: string }): PairingTarget;
+  /**
+   * Pair over pinned TLS: HTTP claim -> verify host certificate -> persist a HostBinding.
+   * Must never downgrade TLS: pin mismatch aborts before any device-identifying byte.
+   * The implementation returned by bootstrap already binds the platform transport and
+   * device crypto; UI code never supplies them (keeps the native module out of screens).
+   */
+  claim(target: PairingTarget): Promise<PairingOutcome>;
+}
+
+// ---------------------------------------------------------------------------
+// Connection-level events consumed by the store (N3/G4 surfaces)
+// ---------------------------------------------------------------------------
+
+export interface ClientEvents {
+  onPhase(phase: ConnectionPhase): void;
+  /** Durable session events for a subscribed session. */
+  onEvent(frame: EventFrame): void;
+  /** Transient assistant stream frames (validated revision/index ordering). */
+  onAssistant(frame: AssistantFrame): void;
+  onSubEnd(frame: SubEndFrame): void;
+  onApproval(frame: ApprovalRequestFrame): void;
+  onQuestion(frame: QuestionRequestFrame): void;
+  onInteractionClosed(frame: InteractionClosedFrame): void;
+  onBindingRevoked(frame: BindingRevokedFrame): void;
+  onBye?(frame: ByeFrame): void;
+  /**
+   * The client detected a gap / revision break for a subscription and dropped it.
+   * The owner must call subscribe() again (protocol §6.5/§6.6).
+   */
+  onResyncRequired(sessionId: string, reason: string): void;
+  /** Stream rebaseline needed for a single attempt (protocol §6.5). */
+  onAssistantRebaseline(sessionId: string, attemptId: string, reason: string): void;
+}
+
+export interface MobileConnection {
+  readonly hello: HelloOkFrame | undefined;
+  readonly limits: Limits | undefined;
+  connect(): Promise<HelloOkFrame>;
+  close(): void;
+  rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(method: K, args: MethodArgsMap[K], timeoutMs?: number): Promise<MethodValueMap[K]>;
+  listSessions(): Promise<SessionSummary[]>;
+  /** Non-idempotent per protocol §4.4: callers must NOT auto-retry. */
+  createSession(options?: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }>;
+  subscribe(sessionId: string, options?: { maxMessages?: number; assistantStream?: boolean }): Promise<{ subId: string; snapshot: SessionSnapshot }>;
+  unsubscribe(subId: string): Promise<void>;
+  history(args: { sessionId: string; throughSeq: number; beforeSeq?: number; maxMessages?: number; turnWindow?: number }): Promise<SessionPage>;
+  send(sessionId: string, requestId: string, content: SendContentPart[], mode?: "queue" | "steer"): Promise<MethodValueMap["session/send"]>;
+  stop(sessionId: string): Promise<MethodValueMap["session/stop"]>;
+  pendingList(): Promise<{ revision: number; items: PendingItem[] }>;
+  respondApproval(pendingId: string, value: AnswerValue): Promise<RespondValue>;
+  respondQuestion(pendingId: string, answers: QuestionAnswerItem[]): Promise<RespondValue>;
+  /** Latest applied durable seq per subscription (resync bookkeeping, §6.6). */
+  lastSeqFor(subId: string): number | null;
+}
+
+/**
+ * High-level facade: owns host switching, auto-reconnect (N3) and the §6.6
+ * recovery order. UI calls connectHost/subscribeSession/... and receives all
+ * server push frames through ClientEvents.
+ */
+export interface AppClient {
+  readonly events: ClientEvents;
+  /** Current host binding, or null when nothing is selected. */
+  readonly currentHost: HostBinding | null;
+  readonly phase: ConnectionPhase;
+
+  /** Select + connect a host (disconnects the previous binding first). */
+  connectHost(host: HostBinding): Promise<HelloOkFrame>;
+  /** Switch host: disconnect old, connect new, refresh list, resubscribe current session. */
+  switchHost(host: HostBinding): Promise<void>;
+  disconnect(options?: { reason?: string; stopReconnect?: boolean }): Promise<void>;
+  /** Start/stop the automatic reconnect loop (AppState hooks call this). */
+  setForeground(foreground: boolean): void;
+  /** Ask for an immediate reconnect attempt (e.g. network regained). */
+  retryNow(): void;
+  /** True while a reconnect loop owns the socket. */
+  readonly reconnecting: boolean;
+
+  // Session operations (all require an authenticated connection unless noted).
+  refreshSessions(): Promise<SessionSummary[]>;
+  /** Non-idempotent (protocol §4.4): never auto-retried; UI offers an explicit retry. */
+  createSession(options?: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }>;
+  openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot }>;
+  closeSession(sessionId: string): Promise<void>;
+  loadHistory(sessionId: string, beforeSeq: number): Promise<SessionPage>;
+  sendMessage(sessionId: string, text: string, mode: "queue" | "steer", requestId?: string): Promise<MethodValueMap["session/send"]>;
+  stopSession(sessionId: string): Promise<MethodValueMap["session/stop"]>;
+  refreshPending(): Promise<{ revision: number; items: PendingItem[] }>;
+  answerApproval(pendingId: string, value: AnswerValue): Promise<RespondValue>;
+  answerQuestion(pendingId: string, answers: QuestionAnswerItem[]): Promise<RespondValue>;
+  /** The session currently subscribed through the UI (single active window in v1). */
+  readonly activeSessionId: string | null;
+}
+
+export interface CreateAppClientOptions {
+  transport: PinnedTransport;
+  crypto: DeviceCrypto;
+  store: KeyValueStore;
+  events: ClientEvents;
+  appVersion: string;
+  platform: string;
+  logger?: (line: string) => void;
+  /** Clock override for tests. */
+  now?: () => number;
+  /** Reconnect backoff bounds, defaults 500ms..10s (design §5.3). */
+  backoff?: { minMs?: number; maxMs?: number };
+}
+
+export type { WireError };

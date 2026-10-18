@@ -1,0 +1,214 @@
+{
+  "schema": "dsh-mobile/reducer-fixture@1",
+  "scenario": "assistant-committed-retained",
+  "sessionId": "s_committed",
+  "source": {
+    "kind": "synthetic",
+    "notes": "durable-before-end staging; successful row retired only by step/end"
+  },
+  "expect": {
+    "assistantMessages": 1,
+    "assistantItems": 1,
+    "assistantFrames": 4,
+    "toolCalls": {
+      "calls": 0,
+      "results": 0,
+      "paired": 0
+    },
+    "unknownEvents": 0,
+    "truncatedEvents": 0,
+    "resyncRequired": 0,
+    "finalItems": [
+      {
+        "kind": "user",
+        "seq": 2
+      },
+      {
+        "kind": "assistant",
+        "seq": 4
+      }
+    ]
+  },
+  "steps": [
+    {
+      "kind": "snapshot",
+      "sessionId": "s_committed",
+      "snapshot": {
+        "header": {},
+        "cursor": 3,
+        "records": [
+          {
+            "type": "event",
+            "event": {
+              "type": "turn/start",
+              "seq": 1,
+              "time": 100,
+              "data": {
+                "turn": 1
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 2,
+              "time": 110,
+              "data": {
+                "role": "user",
+                "id": "msg_2",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "go"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "step/start",
+              "seq": 3,
+              "time": 120,
+              "data": {
+                "turn": 1,
+                "step": 1
+              }
+            }
+          }
+        ],
+        "hasMore": false,
+        "projections": {},
+        "assistantStream": {
+          "revision": 0
+        }
+      }
+    },
+    {
+      "kind": "assistant",
+      "frame": {
+        "type": "start",
+        "attemptId": "a_commit",
+        "revision": 1,
+        "startedAfterSeq": 3,
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "kind": "assistant",
+      "frame": {
+        "type": "chunk",
+        "attemptId": "a_commit",
+        "revision": 2,
+        "index": 0,
+        "time": 130,
+        "chunk": {
+          "type": "text-delta",
+          "index": 0,
+          "text": "final "
+        }
+      }
+    },
+    {
+      "kind": "assistant",
+      "frame": {
+        "type": "chunk",
+        "attemptId": "a_commit",
+        "revision": 3,
+        "index": 1,
+        "time": 140,
+        "chunk": {
+          "type": "text-delta",
+          "index": 0,
+          "text": "answer"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "event": {
+        "type": "assistant/message",
+        "seq": 4,
+        "time": 150,
+        "data": {
+          "turn": 1,
+          "step": 1,
+          "message": {
+            "role": "assistant",
+            "id": "resp_4",
+            "content": [
+              {
+                "type": "text",
+                "text": "final answer"
+              }
+            ],
+            "source": {
+              "kind": "model",
+              "provider": "test-provider",
+              "model": "test-model"
+            }
+          },
+          "stream": [
+            {
+              "type": "text-chunks",
+              "time0": 150,
+              "index": 0,
+              "dt": [],
+              "texts": [
+                "final answer"
+              ]
+            }
+          ]
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "kind": "assistant",
+      "frame": {
+        "type": "end",
+        "attemptId": "a_commit",
+        "revision": 4,
+        "index": 2,
+        "outcome": {
+          "kind": "committed",
+          "eventType": "assistant/message",
+          "seq": 4
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "event": {
+        "type": "step/end",
+        "seq": 5,
+        "time": 160,
+        "data": {
+          "turn": 1,
+          "step": 1
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "event": {
+        "type": "turn/end",
+        "seq": 6,
+        "time": 170,
+        "data": {
+          "turn": 1,
+          "reason": {
+            "kind": "completed"
+          }
+        }
+      }
+    }
+  ]
+}

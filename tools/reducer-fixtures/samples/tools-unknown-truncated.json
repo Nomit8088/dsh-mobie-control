@@ -1,0 +1,298 @@
+{
+  "schema": "dsh-mobile/reducer-fixture@1",
+  "scenario": "tools-unknown-truncated",
+  "sessionId": "s_tools",
+  "source": {
+    "kind": "synthetic",
+    "notes": "tool pairing by callId, unknown placeholder, truncation flag"
+  },
+  "expect": {
+    "assistantMessages": 1,
+    "assistantItems": 1,
+    "toolCalls": {
+      "calls": 2,
+      "results": 2,
+      "paired": 2
+    },
+    "unknownEvents": 1,
+    "truncatedEvents": 1,
+    "resyncRequired": 0,
+    "finalItems": [
+      {
+        "kind": "user",
+        "seq": 2
+      },
+      {
+        "kind": "tool",
+        "seq": 4
+      },
+      {
+        "kind": "tool",
+        "seq": 6
+      },
+      {
+        "kind": "assistant",
+        "seq": 8
+      },
+      {
+        "kind": "unknown",
+        "seq": 10
+      },
+      {
+        "kind": "user",
+        "seq": 11
+      }
+    ]
+  },
+  "steps": [
+    {
+      "kind": "snapshot",
+      "sessionId": "s_tools",
+      "snapshot": {
+        "header": {},
+        "cursor": 9,
+        "records": [
+          {
+            "type": "event",
+            "event": {
+              "type": "turn/start",
+              "seq": 1,
+              "time": 100,
+              "data": {
+                "turn": 1
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 2,
+              "time": 110,
+              "data": {
+                "role": "user",
+                "id": "msg_2",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "run the tests"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "step/start",
+              "seq": 3,
+              "time": 120,
+              "data": {
+                "turn": 1,
+                "step": 1
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "tool/call",
+              "seq": 4,
+              "time": 130,
+              "data": {
+                "turn": 1,
+                "step": 1,
+                "callId": "call_1",
+                "name": "bash",
+                "arguments": "{\"command\":\"pnpm test\"}"
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "tool/result",
+              "seq": 5,
+              "time": 140,
+              "data": {
+                "turn": 1,
+                "step": 1,
+                "message": {
+                  "role": "tool",
+                  "id": "tr_5",
+                  "toolCallId": "call_1",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "tests passed"
+                    }
+                  ],
+                  "source": {
+                    "kind": "tool",
+                    "callId": "call_1"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "tool/call",
+              "seq": 6,
+              "time": 150,
+              "data": {
+                "turn": 1,
+                "step": 1,
+                "callId": "call_2",
+                "name": "read_file",
+                "arguments": "{\"path\":\"/etc/shadow\"}"
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "tool/result",
+              "seq": 7,
+              "time": 160,
+              "data": {
+                "turn": 1,
+                "step": 1,
+                "message": {
+                  "role": "tool",
+                  "id": "tr_7",
+                  "toolCallId": "call_2",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "permission denied"
+                    }
+                  ],
+                  "source": {
+                    "kind": "tool",
+                    "callId": "call_2"
+                  },
+                  "isError": true
+                },
+                "error": {
+                  "name": "EACCES",
+                  "code": "EACCES",
+                  "reason": "permission denied"
+                }
+              }
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 8,
+              "time": 170,
+              "data": {
+                "turn": 1,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_8",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "done"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 170,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "done"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "step/end",
+              "seq": 9,
+              "time": 180,
+              "data": {
+                "turn": 1,
+                "step": 1
+              }
+            }
+          }
+        ],
+        "hasMore": false,
+        "projections": {}
+      }
+    },
+    {
+      "kind": "event",
+      "event": {
+        "type": "future/telemetry",
+        "seq": 10,
+        "time": 190,
+        "data": {
+          "payload": {
+            "any": "shape"
+          }
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "event": {
+        "type": "user/message",
+        "seq": 11,
+        "time": 200,
+        "data": {
+          "role": "user",
+          "id": "msg_11",
+          "content": [
+            {
+              "type": "text",
+              "text": "very long prompt xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…[truncated]"
+            }
+          ],
+          "source": {
+            "kind": "user"
+          }
+        },
+        "surfaceOp": "append"
+      },
+      "truncated": true,
+      "originalBytes": 1048577
+    },
+    {
+      "kind": "event",
+      "event": {
+        "type": "turn/end",
+        "seq": 12,
+        "time": 210,
+        "data": {
+          "turn": 1,
+          "reason": {
+            "kind": "completed"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Pinned HTTPS/WSS to the LAN bridge (docs/protocol.md §2.1). Merged into the app manifest. -->
+  <uses-permission android:name="android.permission.INTERNET" />
+</manifest>

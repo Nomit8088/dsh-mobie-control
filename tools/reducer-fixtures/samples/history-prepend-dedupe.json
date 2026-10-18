@@ -1,0 +1,576 @@
+{
+  "schema": "dsh-mobile/reducer-fixture@1",
+  "scenario": "history-prepend-dedupe",
+  "sessionId": "s_history",
+  "source": {
+    "kind": "synthetic",
+    "notes": "whole-page prepend; overlapping seqs are deduped, hasMore follows the last page"
+  },
+  "expect": {
+    "assistantMessages": 6,
+    "assistantItems": 6,
+    "toolCalls": {
+      "calls": 0,
+      "results": 0,
+      "paired": 0
+    },
+    "unknownEvents": 0,
+    "truncatedEvents": 0,
+    "resyncRequired": 0,
+    "finalItems": [
+      {
+        "kind": "user",
+        "seq": 38
+      },
+      {
+        "kind": "assistant",
+        "seq": 39
+      },
+      {
+        "kind": "user",
+        "seq": 40
+      },
+      {
+        "kind": "assistant",
+        "seq": 41
+      },
+      {
+        "kind": "user",
+        "seq": 42
+      },
+      {
+        "kind": "assistant",
+        "seq": 43
+      },
+      {
+        "kind": "user",
+        "seq": 44
+      },
+      {
+        "kind": "user",
+        "seq": 45
+      },
+      {
+        "kind": "assistant",
+        "seq": 46
+      },
+      {
+        "kind": "user",
+        "seq": 47
+      },
+      {
+        "kind": "assistant",
+        "seq": 48
+      },
+      {
+        "kind": "user",
+        "seq": 49
+      },
+      {
+        "kind": "assistant",
+        "seq": 50
+      }
+    ]
+  },
+  "steps": [
+    {
+      "kind": "snapshot",
+      "sessionId": "s_history",
+      "snapshot": {
+        "header": {},
+        "cursor": 50,
+        "records": [
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 45,
+              "time": 450,
+              "data": {
+                "role": "user",
+                "id": "msg_45",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "mid 45"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 46,
+              "time": 460,
+              "data": {
+                "turn": 9,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_46",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "mid 46"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 460,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "mid 46"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 47,
+              "time": 470,
+              "data": {
+                "role": "user",
+                "id": "msg_47",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "mid 47"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 48,
+              "time": 480,
+              "data": {
+                "turn": 10,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_48",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "mid 48"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 480,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "mid 48"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 49,
+              "time": 490,
+              "data": {
+                "role": "user",
+                "id": "msg_49",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "mid 49"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 50,
+              "time": 500,
+              "data": {
+                "turn": 11,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_50",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "mid 50"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 500,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "mid 50"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          }
+        ],
+        "hasMore": true,
+        "projections": {}
+      }
+    },
+    {
+      "kind": "history",
+      "page": {
+        "records": [
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 40,
+              "time": 400,
+              "data": {
+                "role": "user",
+                "id": "msg_40",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "old 40"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 41,
+              "time": 410,
+              "data": {
+                "turn": 7,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_41",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "old 41"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 410,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "old 41"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 42,
+              "time": 420,
+              "data": {
+                "role": "user",
+                "id": "msg_42",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "old 42"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 43,
+              "time": 430,
+              "data": {
+                "turn": 8,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_43",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "old 43"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 430,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "old 43"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 44,
+              "time": 440,
+              "data": {
+                "role": "user",
+                "id": "msg_44",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "old 44"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          }
+        ],
+        "hasMore": true
+      }
+    },
+    {
+      "kind": "history",
+      "page": {
+        "records": [
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 38,
+              "time": 380,
+              "data": {
+                "role": "user",
+                "id": "msg_38",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "older 38"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 39,
+              "time": 390,
+              "data": {
+                "turn": 6,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_39",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "older 39"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 390,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "older 39"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "assistant/message",
+              "seq": 43,
+              "time": 430,
+              "data": {
+                "turn": 8,
+                "step": 1,
+                "message": {
+                  "role": "assistant",
+                  "id": "resp_43",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "old 43"
+                    }
+                  ],
+                  "source": {
+                    "kind": "model",
+                    "provider": "test-provider",
+                    "model": "test-model"
+                  }
+                },
+                "stream": [
+                  {
+                    "type": "text-chunks",
+                    "time0": 430,
+                    "index": 0,
+                    "dt": [],
+                    "texts": [
+                      "old 43"
+                    ]
+                  }
+                ]
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 44,
+              "time": 440,
+              "data": {
+                "role": "user",
+                "id": "msg_44",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "old 44"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          },
+          {
+            "type": "event",
+            "event": {
+              "type": "user/message",
+              "seq": 45,
+              "time": 450,
+              "data": {
+                "role": "user",
+                "id": "msg_45",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "mid 45"
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                }
+              },
+              "surfaceOp": "append"
+            }
+          }
+        ],
+        "hasMore": false
+      }
+    }
+  ]
+}

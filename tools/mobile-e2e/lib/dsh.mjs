@@ -1,0 +1,273 @@
+#!/usr/bin/env node
+/**
+ * Real-DSH process orchestration for the mobile e2e harness.
+ *
+ * Replicated from tools/bridge-probe/bridge-probe.mjs (P1 verified) with two
+ * changes required by P2:
+ *   - every port is a parameter (the harness also runs a second instance for R7);
+ *   - all paths are explicit (per-run output dirs, per-host bridge data dirs).
+ *
+ * Windows specifics preserved: `taskkill /PID <pid> /T /F` kill-tree and TCP
+ * port-release polling. Nothing here modifies the P1 probe.
+ */
+import { spawn, execFile } from 'node:child_process';
+import { createWriteStream, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { connect as netConnect } from 'node:net';
+import { promisify } from 'node:util';
+import { evidence, progress, redactText, sleep } from './evidence.mjs';
+
+const execFileAsync = promisify(execFile);
+
+// ---------------------------------------------------------------------------
+// ports
+// ---------------------------------------------------------------------------
+export function isPortOpen(port) {
+  return new Promise((resolve) => {
+    const socket = netConnect({ port, host: '127.0.0.1' });
+    let settled = false;
+    const done = (open) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(750);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+export async function waitPortClosed(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await isPortOpen(port))) return true;
+    await sleep(200);
+  }
+  return !(await isPortOpen(port));
+}
+
+export async function waitPortOpen(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await isPortOpen(port)) return true;
+    await sleep(200);
+  }
+  return isPortOpen(port);
+}
+
+/**
+ * Preflight: refuse to start when any configured port is already taken.
+ * The Lead's bridge-probe owns 3999/3780/3781 by default; an overlap means the
+ * evidence would be unattributable, so this fails fast instead of interfering.
+ */
+export async function ensurePortsFree(ports, label) {
+  const busy = [];
+  for (const port of ports) if (await isPortOpen(port)) busy.push(port);
+  if (busy.length > 0) {
+    const message =
+      label +
+      ': TCP port(s) already in use: ' +
+      busy.join(', ') +
+      '. Another bridge-probe/e2e instance may be running; pass --port/--bridge-port/--admin-port (and --port2/--bridge-port2/--admin-port2) to pick free ports, or wait for the other run to finish.';
+    evidence('port preflight failed', { label, busy, all: ports });
+    throw new Error(message);
+  }
+  progress('port preflight OK (' + label + '): ' + ports.join(', ') + ' free');
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// dsh binary / env
+// ---------------------------------------------------------------------------
+export function resolveDshBin() {
+  const candidates = [];
+  if (process.env.DSH_BIN) candidates.push(process.env.DSH_BIN);
+  if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  candidates.push('C:/Users/nomit/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/lib/bin.js');
+  for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate;
+  throw new Error('cannot locate dsh lib/bin.js (set DSH_BIN)');
+}
+
+export function dshVersion() {
+  try {
+    const bin = resolveDshBin();
+    const packageJson = path.join(bin, '..', '..', '..', 'package.json');
+    return JSON.parse(readFileSync(packageJson, 'utf8')).version;
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function buildChildEnv(extra = {}) {
+  const env = Object.assign({}, process.env);
+  // Do not inherit a parent DSH session's connection context. DSH_HOME is kept
+  // on purpose: the temporary instance reuses the machine's credentials and
+  // model config, exactly like the P1 probe (documented limitation).
+  for (const key of ['DSH_WEB_URL', 'DSH_SESSION_ID', 'DSH_SHELL', 'DSH_PROFILE', 'DSH_PROFILE_DIR']) delete env[key];
+  env.NO_COLOR = '1';
+  return Object.assign(env, extra);
+}
+
+export async function killTree(pid) {
+  if (!pid) return { skipped: true };
+  try {
+    const result = await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+    return { pid, ok: true, stdout: result.stdout.trim() };
+  } catch (error) {
+    return { pid, ok: false, stderr: String(error.message || error).trim() };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// bridge profile patch
+// ---------------------------------------------------------------------------
+export function installedStandardPresetPath() {
+  const dshRoot = path.dirname(path.dirname(resolveDshBin()));
+  return path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', 'standard.patch.yml');
+}
+
+/**
+ * Shipped `standard` preset plus tool-ask-user mode: timed.
+ * Only needed by ask_user_question scenarios (q1-* / S29 question fixtures); the
+ * preset file is used verbatim except for that one config block.
+ */
+export function buildStandardPresetOverride() {
+  const file = installedStandardPresetPath();
+  if (!existsSync(file)) throw new Error('cannot locate shipped standard preset at ' + file);
+  const lines = readFileSync(file, 'utf8').split('\n');
+  const presetIdLine = lines.findIndex((line) => line.trim() === '- id: preset-standard');
+  const configLine = lines.findIndex((line, index) => index > presetIdLine && line.trim() === 'config:');
+  if (presetIdLine < 0 || configLine < 0) throw new Error('unexpected standard preset layout in ' + file);
+  const configLines = lines.slice(configLine + 1).map((line) => (line.startsWith('    ') ? line.slice(4) : line));
+  const askUserLine = configLines.findIndex((line) => line.startsWith('      - id: tool-ask-user'));
+  if (askUserLine < 0) throw new Error('standard preset does not contain tool-ask-user');
+  let insertLine = askUserLine + 1;
+  while (insertLine < configLines.length && !configLines[insertLine].startsWith('      - id: ')) insertLine += 1;
+  configLines.splice(insertLine, 0, '        config:', '          mode: timed', '          timeout: 30');
+  return ['- id: preset-standard', '  config:', ...configLines].join('\n');
+}
+
+/**
+ * Write the bridge plugin patch for one temporary dsh instance.
+ * Entry path is absolute (`packages/dsh-mobile-bridge/src/index.ts`), loaded by
+ * Node 24 type stripping — the P1-verified mechanism (implementation-facts J1).
+ */
+export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir, hostName, timedAskUser = false }) {
+  const configLines = [
+    '- insert:',
+    '    - id: dsh-mobile-bridge',
+    '      name: "' + path.join(root, 'packages', 'dsh-mobile-bridge', 'src', 'index.ts').replace(/\\/g, '/') + '"',
+    '      config:',
+    '        host: "127.0.0.1"',
+    '        port: ' + bridgePort,
+    '        adminHost: "127.0.0.1"',
+    '        adminPort: ' + adminPort,
+    '        hostName: "' + String(hostName).replace(/"/g, "'") + '"',
+    '        dataDir: "' + dataDir.replace(/\\/g, '/') + '"',
+    '        dshVersion: "0.2.1-rc.2"',
+    '        maxMessages: 50',
+  ];
+  const lines = configLines.slice();
+  if (timedAskUser) {
+    lines.push('', buildStandardPresetOverride(), '');
+  } else {
+    lines.push('');
+  }
+  const yaml = lines.join('\n');
+  mkdirSync(path.dirname(patchPath), { recursive: true });
+  writeFileSync(patchPath, yaml);
+  evidence('bridge patch', { path: patchPath, timedAskUser, yaml: yaml.replace(/dataDir: "[^"]*"/, 'dataDir: "<run dir>"') });
+  return yaml;
+}
+
+// ---------------------------------------------------------------------------
+// dsh process
+// ---------------------------------------------------------------------------
+export class DshProcess {
+  constructor({ child, label, port, bridgePort, adminPort, outFile, errFile }) {
+    this.child = child;
+    this.pid = child.pid;
+    this.label = label;
+    this.port = port;
+    this.bridgePort = bridgePort;
+    this.adminPort = adminPort;
+    this.outFile = outFile;
+    this.errFile = errFile;
+    this.stdout = '';
+    this.stderr = '';
+    this.tokenUrl = undefined;
+    this.launchToken = undefined;
+    this.httpBase = undefined;
+    this.killed = false;
+    this.outStream = undefined;
+    this.errStream = undefined;
+  }
+
+  static async launch({ root, outDir, label, port, bridgePort, adminPort, patchPath, timeoutMs = 120000, env = {} }) {
+    mkdirSync(outDir, { recursive: true });
+    const dshBin = resolveDshBin();
+    const outFile = path.join(outDir, 'dsh-' + label + '-stdout.log');
+    const errFile = path.join(outDir, 'dsh-' + label + '-stderr.log');
+    const child = spawn(
+      process.execPath,
+      [dshBin, '--profile', 'web', '--patch', patchPath, '--port', String(port), '--no-open'],
+      { cwd: root, env: buildChildEnv(env), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+    const instance = new DshProcess({ child, label, port, bridgePort, adminPort, outFile, errFile });
+    instance.outStream = createWriteStream(outFile, { flags: 'w' });
+    instance.errStream = createWriteStream(errFile, { flags: 'w' });
+    const tokenUrl = await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(label + ': timed out after ' + timeoutMs + 'ms waiting for dsh web URL'));
+      }, timeoutMs);
+      child.stdout.on('data', (chunk) => {
+        instance.stdout += chunk;
+        instance.outStream.write(chunk);
+        const match = instance.stdout.match(/https?:\/\/\S*[?&]token=\S+/);
+        if (match && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(match[0].replace(/[)>\]]+$/, ''));
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        instance.stderr += chunk;
+        instance.errStream.write(chunk);
+      });
+      child.once('error', (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once('exit', (code, signal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(label + ': dsh exited before URL (code=' + code + ' signal=' + signal + ') stderr=' + instance.stderr.slice(-2000)));
+      });
+    });
+    instance.tokenUrl = tokenUrl;
+    instance.launchToken = new URL(tokenUrl).searchParams.get('token');
+    instance.httpBase = new URL(tokenUrl).origin;
+    progress('dsh[' + label + '] started pid=' + instance.pid + ' web=' + instance.httpBase + ' bridgePort=' + bridgePort + ' adminPort=' + adminPort + ' url=' + redactText(tokenUrl));
+    return instance;
+  }
+
+  /** Kill this instance's whole tree and wait for its web port to be released. */
+  async kill({ timeoutMs = 20000 } = {}) {
+    if (this.killed) return { pid: this.pid, ok: true, alreadyKilled: true };
+    this.killed = true;
+    const result = await killTree(this.pid);
+    try { this.outStream && this.outStream.end(); } catch { /* ignore */ }
+    try { this.errStream && this.errStream.end(); } catch { /* ignore */ }
+    const released = await waitPortClosed(this.port, timeoutMs);
+    progress('dsh[' + this.label + '] killed ' + JSON.stringify(result) + ' webPortReleased=' + released);
+    return Object.assign({}, result, { webPortReleased: released });
+  }
+}

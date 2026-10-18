@@ -1,0 +1,1422 @@
+/**
+ * App-wide zustand store (vanilla store + React hook in AppStoreProvider).
+ *
+ * Responsibilities (task P2 "UI"):
+ * - own the injected contracts: AppClient / HostStore / PairingApi / DeviceCrypto
+ *   (no transport/TLS/WS logic lives in the UI);
+ * - custom lightweight navigation state (no expo-router);
+ * - per-open-session ChatReducer instance wired to the client push frames;
+ * - host switching clears every transient (pending / streaming / subId);
+ * - pending centre state machine (pending -> submitted -> settled ...) with the
+ *   protocol's "no fake success" rules (§7.5/§7.5.1);
+ * - revoked / fatal / reconnecting phases, AppState foreground hook and the
+ *   Settings connection self-test.
+ *
+ * Deliberately imports no React Native modules so the whole store can run in
+ * `node --test` against the fake client.
+ */
+import { createStore, type StoreApi } from "zustand/vanilla";
+import type {
+  ApprovalRequestFrame,
+  AnswerValue,
+  AssistantFrame,
+  BindingRevokedFrame,
+  ByeFrame,
+  EventFrame,
+  InteractionClosedFrame,
+  QuestionAnswerItem,
+  QuestionRequestFrame,
+  RespondValue,
+  SessionSummary,
+  SubEndFrame,
+} from "@dsh-mobile/protocol";
+import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
+import type { ClientEvents } from "../contracts/client.ts";
+import type { ConnectionPhase, HostBinding } from "../contracts/host.ts";
+import type { AppDependencies, RunSelfTestRow, SelfTestOptions, SelfTestStep } from "./deps.ts";
+import {
+  activePendingCount,
+  allQuestionsAnswerable,
+  applyClosedToPending,
+  applyRespondResult,
+  applyRespondStarted,
+  buildQuestionAnswers,
+  checkPairingRaw,
+  clampText,
+  describeError,
+  describePairingError,
+  errorCodeOf,
+  formatOutcome,
+  hasManualPairingErrors,
+  isPairingPayloadExpired,
+  makeRequestId,
+  mergePendingList,
+  normalizePairCode,
+  pendingCardFromApproval,
+  pendingCardFromQuestion,
+  pendingStatusLabel,
+  pendingStatusTone,
+  redactSensitive,
+  sessionPendingCards,
+  sortPendingCards,
+  summarizeQuestionAnswers,
+  summarizeSelfTest,
+  validateManualPairing,
+  type DescribedError,
+  type ManualPairingInput,
+  type PendingCard,
+} from "./logic.ts";
+
+// ---------------------------------------------------------------------------
+// Navigation
+// ---------------------------------------------------------------------------
+
+export type ScreenRoute =
+  | { name: "hosts" }
+  | { name: "sessions" }
+  | { name: "chat"; sessionId: string; title?: string }
+  | { name: "pending" }
+  | { name: "settings" }
+  | { name: "pair"; mode?: "scan" | "manual" };
+
+// ---------------------------------------------------------------------------
+// State shape
+// ---------------------------------------------------------------------------
+
+export interface HostRow {
+  binding: HostBinding;
+  /** Only the current binding can be online in v1 (single active connection). */
+  online: boolean;
+  revoked: boolean;
+  revokedReason?: string;
+  lastActiveAt?: number;
+}
+
+export interface PairingDraft {
+  targetUri: string;
+  hostName: string;
+  hostId: string;
+  /** base64url SHA-256 of the TLS SPKI, from the QR / manual form. */
+  fingerprint: string;
+  expiresAt: number;
+  manual: boolean;
+  /** False for manual entry without hk/fp: identity cannot be pinned. */
+  identityPinned: boolean;
+  wsUrl: string;
+}
+
+export interface PairingState {
+  phase: "idle" | "confirm" | "claiming" | "error";
+  draft?: PairingDraft;
+  error?: DescribedError;
+}
+
+export interface ToastState {
+  id: number;
+  text: string;
+  tone: "info" | "success" | "warn" | "error";
+}
+
+export interface SelfCheckState {
+  running: boolean;
+  results: SelfTestStep[];
+  startedAt?: number;
+  finishedAt?: number;
+  ok?: boolean;
+  error?: string;
+}
+
+export interface LastClose {
+  code: number;
+  reason?: string;
+  at: number;
+}
+
+export interface LastSendAttempt {
+  sessionId: string;
+  text: string;
+  mode: "queue" | "steer";
+  requestId: string;
+}
+
+export interface AppState {
+  /** True once initial host data has been loaded (success or failure). */
+  ready: boolean;
+  bootError?: string;
+  routes: ScreenRoute[];
+
+  hosts: HostRow[];
+  currentHostId: string | null;
+  phase: ConnectionPhase;
+  phaseReceivedAt: number;
+  reconnecting: boolean;
+  lastClose?: LastClose;
+  lastConnectError?: string;
+
+  sessions: SessionSummary[];
+  sessionsLoading: boolean;
+  sessionsError?: string;
+  creatingSession: boolean;
+  sessionsLoadedAt?: number;
+
+  activeSessionId: string | null;
+  activeSessionTitle?: string;
+  chat: ChatViewState | null;
+  chatSubId: string | null;
+  loadingHistory: boolean;
+  sending: boolean;
+  sendError?: string;
+  sendHint?: string;
+  stopping: boolean;
+  lastSendAttempt?: LastSendAttempt;
+
+  pending: Record<string, PendingCard>;
+  pendingRevision: number;
+  pendingLoading: boolean;
+  pendingError?: string;
+
+  pairing: PairingState;
+  toast?: ToastState;
+  selfCheck: SelfCheckState;
+  /** Display-only app/build identity from the injected dependencies. */
+  appVersion?: string;
+  platform?: string;
+}
+
+export interface AppActions {
+  init(): Promise<void>;
+  dispose(): void;
+  navigate(route: ScreenRoute): void;
+  back(): void;
+  resetTo(route: ScreenRoute): void;
+  replaceTop(route: ScreenRoute): void;
+  showToast(text: string, tone?: ToastState["tone"]): void;
+  dismissToast(): void;
+
+  refreshHosts(): Promise<void>;
+  selectHost(hostId: string): Promise<void>;
+  connectCurrentHost(): Promise<void>;
+  forgetHost(hostId: string): Promise<void>;
+
+  startPairingFlow(mode?: "scan" | "manual"): void;
+  scanPairingPayload(raw: string): Promise<void>;
+  manualPairing(input: ManualPairingInput): Promise<void>;
+  confirmPairing(): Promise<void>;
+  resetPairing(): void;
+
+  refreshSessions(): Promise<void>;
+  createSession(): Promise<boolean>;
+  openSession(sessionId: string, title?: string): Promise<void>;
+  closeSession(): Promise<void>;
+
+  loadOlderHistory(): Promise<void>;
+  sendChatMessage(text: string, mode: "queue" | "steer"): Promise<boolean>;
+  retryLastSend(): Promise<boolean>;
+  stopCurrentSession(): Promise<void>;
+  clearStopping(): void;
+
+  refreshPending(): Promise<void>;
+  respondApproval(pendingId: string, value: AnswerValue): Promise<void>;
+  respondQuestion(pendingId: string, answers: QuestionAnswerItem[]): Promise<void>;
+  openPendingSession(pendingId: string): Promise<void>;
+
+  setForeground(foreground: boolean): void;
+  retryNow(): void;
+  disconnect(): Promise<void>;
+  runSelfCheck(options?: { includeSend?: boolean }): Promise<void>;
+  /** Deep-link entry (`dshmobile://selftest?...`): runs only the bootstrap suite. */
+  runSelftestSuite(options?: SelfTestOptions): Promise<void>;
+}
+
+export type AppStore = AppState & AppActions;
+export type AppStoreApi = StoreApi<AppStore>;
+
+const INITIAL_STATE: AppState = {
+  ready: false,
+  routes: [{ name: "hosts" }],
+  hosts: [],
+  currentHostId: null,
+  phase: { kind: "offline" },
+  phaseReceivedAt: 0,
+  reconnecting: false,
+  sessions: [],
+  sessionsLoading: false,
+  creatingSession: false,
+  activeSessionId: null,
+  chat: null,
+  chatSubId: null,
+  loadingHistory: false,
+  sending: false,
+  stopping: false,
+  pending: {},
+  pendingRevision: 0,
+  pendingLoading: false,
+  pairing: { phase: "idle" },
+  selfCheck: { running: false, results: [] },
+};
+
+let toastCounter = 0;
+
+const SETTLE_TO_VALID = new Set<string>([
+  "interaction/conflict",
+  "interaction/unknown-pending",
+  "interaction/unavailable",
+  "interaction/expired",
+  "interaction/turn-ended",
+  "interaction/revoked",
+]);
+
+// ---------------------------------------------------------------------------
+// Store factory
+// ---------------------------------------------------------------------------
+
+export function createAppStore(deps: AppDependencies): AppStoreApi {
+  let reducer: ChatReducer | null = null;
+  let reducerUnsubscribe: (() => void) | null = null;
+  let currentSubId: string | null = null;
+  let resyncInFlight = false;
+  let resyncAttempts = 0;
+  let unsubscribeClientEvents: (() => void) | null = null;
+  let revokeHandled = false;
+
+  const store = createStore<AppStore>((set, get) => {
+    // -- internal helpers -------------------------------------------------
+
+    function now(): number {
+      return Date.now();
+    }
+
+    function patchPending(pendingId: string, update: (card: PendingCard) => PendingCard): void {
+      const current = get().pending[pendingId];
+      if (current === undefined) return;
+      set({ pending: { ...get().pending, [pendingId]: update(current) } });
+    }
+
+    function setChatState(state: ChatViewState | null): void {
+      set({ chat: state });
+    }
+
+    function attachReducer(sessionId: string): ChatReducer {
+      detachReducer();
+      const created = deps.createChatReducer(sessionId);
+      reducer = created;
+      reducerUnsubscribe = created.subscribe((state) => {
+        setChatState(state);
+      });
+      return created;
+    }
+
+    function detachReducer(): void {
+      if (reducerUnsubscribe !== null) {
+        reducerUnsubscribe();
+        reducerUnsubscribe = null;
+      }
+      reducer = null;
+      currentSubId = null;
+      set({ chatSubId: null });
+    }
+
+    function clearTransientForHostSwitch(): void {
+      detachReducer();
+      set({
+        activeSessionId: null,
+        activeSessionTitle: undefined,
+        chat: null,
+        chatSubId: null,
+        loadingHistory: false,
+        sending: false,
+        sendError: undefined,
+        sendHint: undefined,
+        stopping: false,
+        lastSendAttempt: undefined,
+        pending: {},
+        pendingRevision: 0,
+        pendingLoading: false,
+        pendingError: undefined,
+        sessions: [],
+        sessionsError: undefined,
+        sessionsLoading: false,
+        sessionsLoadedAt: undefined,
+      });
+    }
+
+    async function subscribeSession(sessionId: string, title?: string): Promise<void> {
+      const opened = await deps.client.openSession(sessionId);
+      const created = attachReducer(sessionId);
+      currentSubId = opened.subId;
+      created.applySnapshot(opened.snapshot, sessionId);
+      set({
+        activeSessionId: sessionId,
+        activeSessionTitle: title ?? get().sessions.find((session) => session.sessionId === sessionId)?.title,
+        chat: created.getState(),
+        chatSubId: opened.subId,
+      });
+    }
+
+    async function resyncActiveSession(reason: string): Promise<void> {
+      const sessionId = get().activeSessionId;
+      if (sessionId === null || resyncInFlight) return;
+      if (resyncAttempts >= 5) {
+        get().showToast("会话同步多次失败，请返回会话列表重新进入", "error");
+        return;
+      }
+      resyncInFlight = true;
+      resyncAttempts += 1;
+      try {
+        // Protocol-dev: onResyncRequired is the single signal to rebuild the
+        // view. openSession() returns the client's already-recovered snapshot
+        // after a reconnect, and performs a fresh subscribe after a gap. Do
+        // NOT close the session first: that would drop the recovered sub.
+        await subscribeSession(sessionId, get().activeSessionTitle);
+        get().showToast(`会话已重新同步（${redactSensitive(reason)}）`, "info");
+      } catch (error) {
+        set({ sendError: `会话同步失败：${describeError(error)}` });
+      } finally {
+        resyncInFlight = false;
+      }
+    }
+
+    async function markHostRevoked(reason: string): Promise<void> {
+      if (revokeHandled) return;
+      revokeHandled = true;
+      const current = get().currentHostId ?? deps.client.currentHost?.hostId ?? null;
+      const rows = get().hosts.map((row) =>
+        row.binding.hostId === current ? { ...row, revoked: true, online: false, revokedReason: reason } : row,
+      );
+      detachReducer();
+      clearTransientForHostSwitch();
+      // Stop the reconnect loop first: its own phase events must not overwrite
+      // the terminal "revoked" phase below.
+      await deps.client.disconnect({ reason: "binding-revoked", stopReconnect: true }).catch(() => undefined);
+      if (current !== null) {
+        await deps.hostStore.remove(current).catch(() => undefined);
+        await deps.hostStore.setCurrentHostId(null).catch(() => undefined);
+      }
+      set({
+        hosts: rows.map((row) => ({ ...row, online: false })),
+        currentHostId: null,
+        phase: { kind: "revoked", reason },
+        phaseReceivedAt: now(),
+        reconnecting: false,
+        lastConnectError: undefined,
+      });
+      get().showToast("授权已被电脑吊销，请重新配对（本机凭据已清除）", "error");
+    }
+
+    function applyPhase(phase: ConnectionPhase): void {
+      const hostId = get().currentHostId;
+      set({
+        phase,
+        phaseReceivedAt: now(),
+        reconnecting: deps.client.reconnecting,
+        hosts: get().hosts.map((row) => ({
+          ...row,
+          online: row.binding.hostId === hostId && phase.kind === "ready",
+          lastActiveAt: row.binding.hostId === hostId && phase.kind === "ready" ? now() : row.lastActiveAt,
+        })),
+      });
+      if (phase.kind === "ready") {
+        revokeHandled = false;
+        set({ lastClose: undefined, lastConnectError: undefined });
+        const host = deps.client.currentHost;
+        if (host !== null) {
+          const binding: HostBinding = { ...host, lastSeenAt: now(), lastUsedAt: now() };
+          void deps.hostStore.upsert(binding).catch(() => undefined);
+          set({
+            hosts: get().hosts.map((row) =>
+              row.binding.hostId === binding.hostId ? { ...row, binding, online: true, lastActiveAt: now() } : row,
+            ),
+          });
+        }
+        const active = get().activeSessionId;
+        // On a new generation the AppClient performs the §6.6 recovery itself
+        // (pending -> active session subscribe -> list) and then emits
+        // onResyncRequired("reconnected"); the store rebuilds from there. Do
+        // not race it with an extra subscribe here.
+        void active;
+        if (get().sessions.length === 0) void get().refreshSessions();
+        resyncAttempts = 0;
+      } else if (phase.kind === "revoked") {
+        void markHostRevoked(phase.reason);
+      }
+    }
+
+    function isActiveSession(sessionId: string): boolean {
+      return get().activeSessionId === sessionId;
+    }
+
+    function onEvent(frame: EventFrame): void {
+      if (!isActiveSession(frame.sessionId)) return;
+      // Truncation metadata from the bridge frame is forwarded to the reducer
+      // (contracts/chat.ts applyEvent meta). The intersection cast keeps the
+      // store compatible until the contract file exposes the optional param.
+      const target = reducer as unknown as
+        | {
+            applyEvent(
+              event: EventFrame["event"],
+              meta?: { truncated?: boolean; originalBytes?: number },
+            ): void;
+          }
+        | null;
+      target?.applyEvent(frame.event, { truncated: frame.truncated, originalBytes: frame.originalBytes });
+    }
+
+    function onAssistant(frame: AssistantFrame): void {
+      if (!isActiveSession(frame.sessionId)) return;
+      reducer?.applyAssistant(frame.frame);
+    }
+
+    function onSubEnd(frame: SubEndFrame): void {
+      if (frame.subId !== currentSubId) return;
+      if (frame.reason === "unsubscribed") return;
+      void resyncActiveSession(`sub_end:${frame.reason}`);
+    }
+
+    function onApproval(frame: ApprovalRequestFrame): void {
+      const existing = get().pending[frame.pendingId];
+      const title = get().sessions.find((session) => session.sessionId === frame.sessionId)?.title;
+      const card = pendingCardFromApproval(frame);
+      set({
+        pending: { ...get().pending, [frame.pendingId]: { ...card, ...(title === undefined ? {} : { sessionTitle: title }) } },
+      });
+      if (existing === undefined) {
+        get().showToast(`收到审批请求：${frame.displayReason ?? frame.reason ?? frame.toolName}`, "warn");
+      }
+      void get().refreshPending();
+    }
+
+    function onQuestion(frame: QuestionRequestFrame): void {
+      const existing = get().pending[frame.pendingId];
+      const title = get().sessions.find((session) => session.sessionId === frame.sessionId)?.title;
+      const card = pendingCardFromQuestion(frame);
+      set({
+        pending: { ...get().pending, [frame.pendingId]: { ...card, ...(title === undefined ? {} : { sessionTitle: title }) } },
+      });
+      if (existing === undefined) {
+        get().showToast(`需要回答的问题（${frame.questions.length} 个）`, "warn");
+      }
+      void get().refreshPending();
+    }
+
+    function onClosed(frame: InteractionClosedFrame): void {
+      const existing = get().pending[frame.pendingId];
+      if (existing === undefined) return;
+      set({ pending: { ...get().pending, [frame.pendingId]: applyClosedToPending(existing, frame) } });
+    }
+
+    function onRevoked(frame: BindingRevokedFrame): void {
+      if (get().phase.kind === "revoked") return;
+      void markHostRevoked(frame.reason);
+    }
+
+    function onBye(frame: ByeFrame): void {
+      set({ lastClose: { code: frame.code, ...(frame.reason === undefined ? {} : { reason: frame.reason }), at: now() } });
+      // Safety net: a revoked close code must never leave an auto-reconnect loop.
+      if (frame.code === 4001 && get().phase.kind !== "revoked") void markHostRevoked(frame.reason ?? "revoked");
+    }
+
+    function wireEvents(): void {
+      if (unsubscribeClientEvents !== null) return;
+      subscribeClientEvents();
+    }
+
+    function subscribeClientEvents(): void {
+      const handlers: ClientEvents = {
+        onPhase: applyPhase,
+        onEvent,
+        onAssistant,
+        onInteractionClosed: onClosed,
+        onApproval,
+        onQuestion,
+        onBindingRevoked: onRevoked,
+        onBye,
+        onSubEnd,
+        onResyncRequired: (sessionId, reason) => {
+          if (!isActiveSession(sessionId)) return;
+          // Clear transient state (streaming/staged rows) immediately, then
+          // rebuild the durable window from a fresh snapshot.
+          reducer?.markResyncRequired("resync:" + reason);
+          void resyncActiveSession("resync:" + reason);
+        },
+        onAssistantRebaseline: (sessionId, _attemptId, reason) => {
+          if (!isActiveSession(sessionId)) return;
+          reducer?.markResyncRequired("rebaseline:" + reason);
+          void resyncActiveSession("rebaseline:" + reason);
+        },
+      };
+      unsubscribeClientEvents = deps.subscribeClientEvents(handlers);
+    }
+
+    async function connectHostInternal(binding: HostBinding): Promise<boolean> {
+      revokeHandled = false;
+      set({ lastConnectError: undefined });
+      try {
+        await deps.client.connectHost(binding);
+        await deps.hostStore.setCurrentHostId(binding.hostId).catch(() => undefined);
+        return true;
+      } catch (error) {
+        set({ lastConnectError: describeError(error) });
+        return false;
+      }
+    }
+
+    // -- public actions ---------------------------------------------------
+
+    return {
+      ...INITIAL_STATE,
+
+      async init() {
+        wireEvents();
+        set({
+          ...(deps.appVersion === undefined ? {} : { appVersion: deps.appVersion }),
+          ...(deps.platform === undefined ? {} : { platform: deps.platform }),
+        });
+        try {
+          const bindings = await deps.hostStore.list();
+          const storedCurrentId = await deps.hostStore.getCurrentHostId();
+          const currentHostId =
+            storedCurrentId !== null && bindings.some((binding) => binding.hostId === storedCurrentId)
+              ? storedCurrentId
+              : (bindings[0]?.hostId ?? null);
+          set({
+            hosts: bindings.map((binding) => ({ binding, online: false, revoked: false })),
+            currentHostId,
+            ready: true,
+          });
+          if (currentHostId !== null) {
+            const binding = bindings.find((candidate) => candidate.hostId === currentHostId);
+            if (binding !== undefined) await connectHostInternal(binding);
+          } else {
+            set({ phase: { kind: "offline" }, phaseReceivedAt: now() });
+          }
+        } catch (error) {
+          set({ ready: true, bootError: describeError(error), phase: { kind: "offline" }, phaseReceivedAt: now() });
+        }
+      },
+
+      dispose() {
+        detachReducer();
+        if (unsubscribeClientEvents !== null) {
+          unsubscribeClientEvents();
+          unsubscribeClientEvents = null;
+        }
+      },
+
+      navigate(route) {
+        set({ routes: [...get().routes, route] });
+      },
+      back() {
+        const routes = get().routes;
+        if (routes.length <= 1) return;
+        set({ routes: routes.slice(0, -1) });
+      },
+      resetTo(route) {
+        set({ routes: [route] });
+      },
+      replaceTop(route) {
+        const routes = get().routes;
+        if (routes.length === 0) {
+          set({ routes: [route] });
+          return;
+        }
+        set({ routes: [...routes.slice(0, -1), route] });
+      },
+      showToast(text, tone = "info") {
+        toastCounter += 1;
+        set({ toast: { id: toastCounter, text, tone } });
+        console.log(`[ui] toast(${tone}): ${text}`);
+      },
+      dismissToast() {
+        set({ toast: undefined });
+      },
+
+      async refreshHosts() {
+        try {
+          const bindings = await deps.hostStore.list();
+          const currentHostId = await deps.hostStore.getCurrentHostId();
+          const existingRows = new Map(get().hosts.map((row) => [row.binding.hostId, row]));
+          set({
+            hosts: bindings.map((binding) => {
+              const existing = existingRows.get(binding.hostId);
+              return {
+                binding,
+                online: existing?.online ?? false,
+                revoked: existing?.revoked ?? false,
+                ...(existing?.revokedReason === undefined ? {} : { revokedReason: existing.revokedReason }),
+                ...(existing?.lastActiveAt === undefined ? {} : { lastActiveAt: existing.lastActiveAt }),
+              };
+            }),
+            currentHostId,
+          });
+        } catch (error) {
+          get().showToast(`读取电脑列表失败：${describeError(error)}`, "error");
+        }
+      },
+
+      async selectHost(hostId) {
+        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
+        if (row === undefined) return;
+        if (row.revoked) {
+          get().showToast("这台电脑的授权已被吊销，请重新配对", "warn");
+          return;
+        }
+        if (get().currentHostId === hostId && get().phase.kind === "ready") {
+          get().resetTo({ name: "sessions" });
+          return;
+        }
+        clearTransientForHostSwitch();
+        resyncAttempts = 0;
+        set({ currentHostId: hostId, hosts: get().hosts.map((item) => ({ ...item, online: false })) });
+        await deps.hostStore.setCurrentHostId(hostId).catch(() => undefined);
+        let connected = false;
+        try {
+          await deps.client.switchHost(row.binding);
+          connected = get().phase.kind === "ready";
+        } catch (error) {
+          // switchHost may resolve while the client retries; a thrown error is
+          // reported but never swallowed.
+          set({ lastConnectError: describeError(error) });
+        }
+        if (connected) await get().refreshSessions();
+        get().resetTo({ name: "sessions" });
+      },
+
+      async connectCurrentHost() {
+        const hostId = get().currentHostId;
+        const row = hostId === null ? undefined : get().hosts.find((candidate) => candidate.binding.hostId === hostId);
+        if (row === undefined) {
+          set({ phase: { kind: "offline" }, phaseReceivedAt: now() });
+          return;
+        }
+        if (row.revoked) {
+          get().showToast("这台电脑的授权已被吊销，请重新配对", "warn");
+          return;
+        }
+        const connected = await connectHostInternal(row.binding);
+        if (connected) {
+          await get().refreshSessions();
+          await get().refreshPending();
+        }
+      },
+
+      async forgetHost(hostId) {
+        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
+        if (row === undefined) return;
+        const isCurrent = get().currentHostId === hostId;
+        if (isCurrent) {
+          detachReducer();
+          clearTransientForHostSwitch();
+          await deps.client.disconnect({ reason: "forget-host", stopReconnect: true }).catch(() => undefined);
+          await deps.hostStore.setCurrentHostId(null).catch(() => undefined);
+          set({ currentHostId: null, phase: { kind: "offline" }, phaseReceivedAt: now(), reconnecting: false });
+        }
+        await deps.hostStore.remove(hostId).catch(() => undefined);
+        set({ hosts: get().hosts.filter((candidate) => candidate.binding.hostId !== hostId) });
+        get().showToast(`已忘记「${row.binding.hostName}」的本机凭据`, "success");
+      },
+
+      startPairingFlow(mode = "scan") {
+        set({ pairing: { phase: "idle" } });
+        get().navigate({ name: "pair", mode });
+      },
+
+      async scanPairingPayload(raw) {
+        const checked = checkPairingRaw(raw);
+        if (!checked.ok) {
+          set({ pairing: { phase: "error", error: { title: checked.title, hint: checked.hint } } });
+          return;
+        }
+        let payload: ReturnType<AppDependencies["pairing"]["parse"]>;
+        try {
+          payload = deps.pairing.parse(checked.uri);
+        } catch (error) {
+          set({ pairing: { phase: "error", error: describePairingError(error) } });
+          return;
+        }
+        if (isPairingPayloadExpired(payload, now())) {
+          set({
+            pairing: {
+              phase: "error",
+              error: { title: "配对码已过期", hint: "配对码只有 60 秒有效期，请在电脑上重新生成后立即扫码。" },
+            },
+          });
+          return;
+        }
+        set({
+          pairing: {
+            phase: "confirm",
+            draft: {
+              targetUri: checked.uri,
+              hostName: payload.hn,
+              hostId: payload.h,
+              fingerprint: payload.fp,
+              expiresAt: payload.exp,
+              manual: false,
+              identityPinned: true,
+              wsUrl: payload.u,
+            },
+          },
+        });
+      },
+
+      async manualPairing(input) {
+        const errors = validateManualPairing(input);
+        if (hasManualPairingErrors(errors)) {
+          const first = Object.values(errors).find((value) => value !== undefined) ?? "手填信息不完整";
+          set({ pairing: { phase: "error", error: { title: "手填信息不完整", hint: first } } });
+          return;
+        }
+        const code = normalizePairCode(input.pairCode);
+        if (code === null) {
+          set({ pairing: { phase: "error", error: { title: "配对码格式不正确", hint: "配对码是 8 位字符，例如 K7Q2-M4XZ。" } } });
+          return;
+        }
+        const tlsFp = input.tlsFp?.trim() ?? "";
+        const hostId = input.hostId?.trim() ?? "";
+        const hostPubKey = input.hostPubKey?.trim() ?? "";
+        if (tlsFp.length === 0) {
+          set({
+            pairing: {
+              phase: "error",
+              error: {
+                title: "手填配对缺少证书指纹",
+                hint: "协议要求手填时必须提供电脑的 TLS 证书指纹 fp（用于固定连接，禁止降级）。请从电脑端 DSH Mobile bridge 页面复制。",
+              },
+            },
+          });
+          return;
+        }
+        if (hostId.length === 0) {
+          set({
+            pairing: {
+              phase: "error",
+              error: {
+                title: "手填配对缺少主机 ID",
+                hint: "手填配对需要主机 ID（h_…）；否则电脑端会以 pairing/host-id-required 拒绝。请扫码，或从电脑端复制主机 ID。",
+              },
+            },
+          });
+          return;
+        }
+        let target: { uri: string };
+        try {
+          target = deps.pairing.manualTarget({
+            wsUrl: input.wsUrl.trim(),
+            pairCode: code,
+            hostId,
+            ...(hostPubKey.length === 0 ? {} : { hostPubKey }),
+            tlsFp,
+          });
+        } catch (error) {
+          set({ pairing: { phase: "error", error: describePairingError(error) } });
+          return;
+        }
+        let payload: ReturnType<AppDependencies["pairing"]["parse"]>;
+        try {
+          payload = deps.pairing.parse(target.uri);
+        } catch (error) {
+          set({ pairing: { phase: "error", error: describePairingError(error) } });
+          return;
+        }
+        if (isPairingPayloadExpired(payload, now())) {
+          set({
+            pairing: {
+              phase: "error",
+              error: { title: "配对码已过期", hint: "请在电脑上重新生成配对码后手填。" },
+            },
+          });
+          return;
+        }
+        set({
+          pairing: {
+            phase: "confirm",
+            draft: {
+              targetUri: target.uri,
+              hostName: payload.hn,
+              hostId: payload.h,
+              fingerprint: payload.fp,
+              expiresAt: payload.exp,
+              manual: true,
+              // TLS pin is mandatory for manual entry (validated above); the
+              // host identity is only pinned when the optional host public key
+              // was supplied as well.
+              identityPinned: hostPubKey.length > 0,
+              wsUrl: payload.u,
+            },
+          },
+        });
+      },
+
+      async confirmPairing() {
+        const draft = get().pairing.draft;
+        if (draft === undefined || get().pairing.phase === "claiming") return;
+        set({ pairing: { phase: "claiming", draft } });
+        try {
+          // The injected PairingApi is already bound by bootstrap to the pinned
+          // native transport + device crypto (contracts/client.ts PairingApi).
+          const outcome = await deps.pairing.claim({ uri: draft.targetUri });
+          await deps.hostStore.upsert(outcome.host);
+          await deps.hostStore.setCurrentHostId(outcome.host.hostId);
+          set({
+            pairing: { phase: "idle" },
+            currentHostId: outcome.host.hostId,
+            hosts: [
+              ...get().hosts.filter((row) => row.binding.hostId !== outcome.host.hostId),
+              { binding: outcome.host, online: false, revoked: false },
+            ],
+            phase: { kind: "connecting", attempt: 1 },
+            phaseReceivedAt: now(),
+          });
+          get().showToast(`已配对「${outcome.host.hostName}」`, "success");
+          try {
+            await deps.client.connectHost(outcome.host);
+          } catch (error) {
+            set({ lastConnectError: describeError(error) });
+            get().showToast(`已保存配对，但连接失败：${describeError(error)}`, "warn");
+          }
+          await get().refreshSessions();
+          get().resetTo({ name: "sessions" });
+        } catch (error) {
+          set({ pairing: { phase: "error", draft, error: describePairingError(error) } });
+        }
+      },
+
+      resetPairing() {
+        set({ pairing: { phase: "idle" } });
+      },
+
+      async refreshSessions() {
+        if (get().sessionsLoading) return;
+        set({ sessionsLoading: true, sessionsError: undefined });
+        try {
+          const sessions = await deps.client.refreshSessions();
+          set({ sessions, sessionsLoadedAt: now() });
+        } catch (error) {
+          set({ sessionsError: `加载会话列表失败：${describeError(error)}` });
+        } finally {
+          set({ sessionsLoading: false });
+        }
+      },
+
+      async createSession() {
+        if (get().creatingSession) return false;
+        set({ creatingSession: true, sessionsError: undefined });
+        try {
+          const created = await deps.client.createSession();
+          await get().refreshSessions();
+          await get().openSession(created.sessionId);
+          return true;
+        } catch (error) {
+          // create has no idempotency key: never auto-retry (protocol §4.4).
+          set({ sessionsError: `新建会话失败（不会自动重试）：${describeError(error)}` });
+          return false;
+        } finally {
+          set({ creatingSession: false });
+        }
+      },
+
+      async openSession(sessionId, title) {
+        if (get().phase.kind !== "ready") {
+          get().showToast("尚未连接电脑，无法打开会话", "warn");
+          return;
+        }
+        try {
+          resyncAttempts = 0;
+          await subscribeSession(sessionId, title);
+          get().navigate({ name: "chat", sessionId, ...(title === undefined ? {} : { title }) });
+        } catch (error) {
+          get().showToast(`打开会话失败：${describeError(error)}`, "error");
+        }
+      },
+
+      async closeSession() {
+        const sessionId = get().activeSessionId;
+        detachReducer();
+        set({
+          activeSessionId: null,
+          activeSessionTitle: undefined,
+          chat: null,
+          chatSubId: null,
+          loadingHistory: false,
+          sending: false,
+          sendError: undefined,
+          stopping: false,
+          lastSendAttempt: undefined,
+        });
+        if (sessionId !== null) await deps.client.closeSession(sessionId).catch(() => undefined);
+      },
+
+      async loadOlderHistory() {
+        const chat = get().chat;
+        const sessionId = get().activeSessionId;
+        if (chat === null || sessionId === null || get().loadingHistory) return;
+        if (!chat.hasMore) {
+          get().showToast("没有更早的历史消息了", "info");
+          return;
+        }
+        const earliest = chat.items.length > 0 ? chat.items[0]?.seq : undefined;
+        const beforeSeq = earliest ?? chat.cursor;
+        set({ loadingHistory: true });
+        try {
+          const page = await deps.client.loadHistory(sessionId, beforeSeq);
+          reducer?.prependHistory(page);
+          const latest = reducer?.getState();
+          if (latest !== undefined) setChatState(latest);
+        } catch (error) {
+          get().showToast(`加载更早历史失败：${describeError(error)}`, "error");
+        } finally {
+          set({ loadingHistory: false });
+        }
+      },
+
+      async sendChatMessage(text, mode) {
+        const sessionId = get().activeSessionId;
+        if (sessionId === null) return false;
+        const trimmed = text.trim();
+        if (trimmed.length === 0) return false;
+        const requestId = makeRequestId();
+        set({ sending: true, sendError: undefined, sendHint: undefined });
+        try {
+          await deps.client.sendMessage(sessionId, trimmed, mode, requestId);
+          set({ lastSendAttempt: undefined, sendHint: mode === "steer" ? "已请求打断并引导" : "已加入队列" });
+          return true;
+        } catch (error) {
+          const code = errorCodeOf(error);
+          set({
+            sendError: describeError(error),
+            lastSendAttempt: { sessionId, text: trimmed, mode, requestId },
+            ...(code === "session/agent-busy"
+              ? { sendHint: "电脑端正在执行任务：可先「停止」，或用「打断并引导」发送。" }
+              : {}),
+          });
+          return false;
+        } finally {
+          set({ sending: false });
+        }
+      },
+
+      async retryLastSend() {
+        const attempt = get().lastSendAttempt;
+        if (attempt === undefined) return false;
+        if (attempt.sessionId !== get().activeSessionId) {
+          get().showToast("会话已切换，无法重试上一次发送", "warn");
+          return false;
+        }
+        set({ sending: true, sendError: undefined });
+        try {
+          // Stable requestId + identical content: the bridge merges in-flight
+          // prompts by requestId (protocol §4.4).
+          await deps.client.sendMessage(attempt.sessionId, attempt.text, attempt.mode, attempt.requestId);
+          set({ lastSendAttempt: undefined, sendHint: "已重试发送（同一请求 ID）" });
+          return true;
+        } catch (error) {
+          set({ sendError: describeError(error) });
+          return false;
+        } finally {
+          set({ sending: false });
+        }
+      },
+
+      async stopCurrentSession() {
+        const sessionId = get().activeSessionId;
+        if (sessionId === null || get().stopping) return;
+        // Never optimistically delete the streaming row / pending cards here:
+        // wait for interaction/closed or the stream end (protocol §5.4).
+        set({ stopping: true, sendError: undefined });
+        try {
+          await deps.client.stopSession(sessionId);
+          get().showToast("已请求停止当前回合，等待电脑确认…", "info");
+        } catch (error) {
+          set({ stopping: false, sendError: `停止失败：${describeError(error)}` });
+        }
+      },
+
+      clearStopping() {
+        if (get().stopping) set({ stopping: false });
+      },
+
+      async refreshPending() {
+        if (get().phase.kind !== "ready" || get().pendingLoading) return;
+        set({ pendingLoading: true, pendingError: undefined });
+        try {
+          const result = await deps.client.refreshPending();
+          const merged = mergePendingList(get().pending, get().pendingRevision, result.revision, result.items, now());
+          set({ pending: merged.cards, pendingRevision: merged.revision });
+        } catch (error) {
+          set({ pendingError: `加载待处理项失败：${describeError(error)}` });
+        } finally {
+          set({ pendingLoading: false });
+        }
+      },
+
+      async respondApproval(pendingId, value) {
+        const card = get().pending[pendingId];
+        if (card === undefined) return;
+        if (!card.answerable || card.status !== "pending") {
+          get().showToast("该审批已不可回答（请刷新）", "warn");
+          return;
+        }
+        patchPending(pendingId, (current) => applyRespondStarted(current));
+        try {
+          const result: RespondValue = await deps.client.answerApproval(pendingId, value);
+          patchPending(pendingId, (current) => ({
+            ...applyRespondResult(current, result, now()),
+            answeredSummary: value === "allowed-once" ? "允许一次" : "拒绝",
+          }));
+        } catch (error) {
+          const code = errorCodeOf(error);
+          if (code !== undefined && SETTLE_TO_VALID.has(code)) {
+            patchPending(pendingId, (current) => ({
+              ...current,
+              status: "invalid",
+              answerable: false,
+              statusDetail: `未能提交：${redactSensitive(describeError(error))}`,
+              updatedAt: now(),
+            }));
+          } else {
+            patchPending(pendingId, (current) => ({
+              ...current,
+              status: "failed",
+              statusDetail: `提交失败：${describeError(error)}`,
+              updatedAt: now(),
+            }));
+          }
+          get().showToast(`审批提交失败：${describeError(error)}`, "error");
+        }
+      },
+
+      async respondQuestion(pendingId, answers) {
+        const card = get().pending[pendingId];
+        if (card === undefined) return;
+        if (!card.answerable || card.status !== "pending") {
+          get().showToast("该问题已不可回答（请刷新）", "warn");
+          return;
+        }
+        patchPending(pendingId, (current) => applyRespondStarted(current));
+        try {
+          const result = await deps.client.answerQuestion(pendingId, answers);
+          patchPending(pendingId, (current) => ({
+            ...applyRespondResult(current, result, now()),
+            answeredSummary: summarizeQuestionAnswers(answers),
+          }));
+        } catch (error) {
+          const code = errorCodeOf(error);
+          patchPending(pendingId, (current) => ({
+            ...current,
+            status: code !== undefined && SETTLE_TO_VALID.has(code) ? "invalid" : "failed",
+            answerable: false,
+            statusDetail: `提交失败：${describeError(error)}`,
+            updatedAt: now(),
+          }));
+          get().showToast(`回答提交失败：${describeError(error)}`, "error");
+        }
+      },
+
+      async openPendingSession(pendingId) {
+        const card = get().pending[pendingId];
+        if (card === undefined) return;
+        if (get().activeSessionId !== card.sessionId) {
+          const title = get().sessions.find((session) => session.sessionId === card.sessionId)?.title;
+          await get().openSession(card.sessionId, title);
+        } else {
+          get().navigate({ name: "chat", sessionId: card.sessionId, ...(card.sessionTitle === undefined ? {} : { title: card.sessionTitle }) });
+        }
+      },
+
+      setForeground(foreground) {
+        deps.client.setForeground(foreground);
+        if (foreground) {
+          // A resumed app must not sit in an offline banner: ask the client for
+          // an immediate attempt, or connect if we never had a live socket.
+          if (get().phase.kind === "offline" && get().currentHostId !== null) {
+            void get().connectCurrentHost();
+          } else {
+            deps.client.retryNow();
+          }
+        }
+      },
+
+      retryNow() {
+        if (get().phase.kind === "offline" && get().currentHostId !== null) {
+          void get().connectCurrentHost();
+        } else {
+          deps.client.retryNow();
+          get().showToast("正在立即重试连接…", "info");
+        }
+      },
+
+      async disconnect() {
+        detachReducer();
+        set({
+          activeSessionId: null,
+          activeSessionTitle: undefined,
+          chat: null,
+          chatSubId: null,
+          pairing: { phase: "idle" },
+        });
+        await deps.client.disconnect({ reason: "user" }).catch(() => undefined);
+        get().showToast("已断开连接，自动重连已停止", "info");
+      },
+
+      async runSelfCheck(options) {
+        if (get().selfCheck.running) return;
+        const startedAt = now();
+        const steps: SelfTestStep[] = [];
+        const includeSend = options?.includeSend ?? false;
+        const add = (step: SelfTestStep): void => {
+          steps.push(step);
+          set({ selfCheck: { running: true, results: [...steps], startedAt } });
+          const detail = step.detail === undefined ? "" : ` :: ${step.detail}`;
+          // Keep this prefix stable: the Android acceptance flow greps
+          // `adb logcat` for `[selftest]`.
+          console.log(`[selftest] ${step.status.toUpperCase()} ${step.id} ${step.label}${detail}`);
+        };
+        const finish = (error?: string): void => {
+          const summary = summarizeSelfTest(steps);
+          set({
+            selfCheck: {
+              running: false,
+              results: [...steps],
+              startedAt,
+              finishedAt: now(),
+              ok: error === undefined ? summary.ok : false,
+              ...(error === undefined ? {} : { error }),
+            },
+          });
+          console.log(
+            `[selftest] SUMMARY ok=${String(summary.ok)} pass=${String(summary.passed)} fail=${String(summary.failed)} skip=${String(summary.skipped)}${error === undefined ? "" : ` error=${error}`}`,
+          );
+        };
+        set({ selfCheck: { running: true, results: [], startedAt } });
+
+        // 1. Binding / pairing info present.
+        let binding: HostBinding | null = deps.client.currentHost;
+        if (binding === null) {
+          const currentId = get().currentHostId ?? (await deps.hostStore.getCurrentHostId().catch(() => null));
+          binding = currentId === null ? null : await deps.hostStore.get(currentId).catch(() => null);
+        }
+        if (binding === null) {
+          add({ id: "binding", label: "本机存在电脑配对信息", status: "fail", detail: "没有已配对的电脑" });
+          finish("缺少配对信息，无法继续");
+          return;
+        }
+        add({
+          id: "binding",
+          label: "本机存在电脑配对信息",
+          status: "pass",
+          detail: `${binding.hostName} / ${binding.hostId}`,
+        });
+
+        // 2. Connect (or verify the current ready socket).
+        try {
+          const phaseBeforeConnect: ConnectionPhase = deps.client.phase;
+          if (phaseBeforeConnect.kind === "ready") {
+            add({
+              id: "connect",
+              label: "已建立并认证连接",
+              status: "pass",
+              detail: `phase=ready generation=${phaseBeforeConnect.generation}`,
+            });
+          } else {
+            await deps.client.connectHost(binding);
+            const phaseAfterConnect: ConnectionPhase = deps.client.phase;
+            add({
+              id: "connect",
+              label: "已建立并认证连接",
+              status: phaseAfterConnect.kind === "ready" ? "pass" : "fail",
+              detail: `phase=${phaseAfterConnect.kind}`,
+            });
+          }
+        } catch (error) {
+          add({ id: "connect", label: "已建立并认证连接", status: "fail", detail: describeError(error) });
+          finish("连接失败，后续步骤未执行");
+          return;
+        }
+
+        // 3. session/list.
+        let sessions: SessionSummary[] = [];
+        try {
+          sessions = await deps.client.refreshSessions();
+          add({ id: "session-list", label: "session/list 返回会话列表", status: "pass", detail: `${sessions.length} 个会话` });
+        } catch (error) {
+          add({ id: "session-list", label: "session/list 返回会话列表", status: "fail", detail: describeError(error) });
+        }
+
+        // 4. Open a session and load its snapshot.
+        let openedSessionId: string | null = null;
+        let openedTemporarily = false;
+        try {
+          const target = get().activeSessionId ?? sessions[0]?.sessionId;
+          if (target === undefined) {
+            add({ id: "open-session", label: "打开会话并取得快照", status: "skip", detail: "没有可打开的会话" });
+          } else {
+            openedTemporarily = get().activeSessionId === null;
+            const opened = await deps.client.openSession(target);
+            openedSessionId = target;
+            add({
+              id: "open-session",
+              label: "打开会话并取得快照",
+              status: "pass",
+              detail: `sessionId=${redactSensitive(target)} cursor=${String(opened.snapshot.cursor)} records=${String(opened.snapshot.records.length)}`,
+            });
+          }
+        } catch (error) {
+          add({ id: "open-session", label: "打开会话并取得快照", status: "fail", detail: describeError(error) });
+        } finally {
+          if (openedTemporarily && openedSessionId !== null) {
+            await deps.client.closeSession(openedSessionId).catch(() => undefined);
+          }
+        }
+
+        // 5. pending/list.
+        try {
+          const pending = await deps.client.refreshPending();
+          add({
+            id: "pending-list",
+            label: "pending/list 可读取待处理项",
+            status: "pass",
+            detail: `revision=${String(pending.revision)} items=${String(pending.items.length)}`,
+          });
+        } catch (error) {
+          add({ id: "pending-list", label: "pending/list 可读取待处理项", status: "fail", detail: describeError(error) });
+        }
+
+        // 6. Optional send probe (explicitly requested by the user).
+        if (includeSend) {
+          if (openedSessionId === null) {
+            add({ id: "send", label: "发送测试消息（可选）", status: "skip", detail: "没有可用会话，未发送" });
+          } else {
+            try {
+              const requestId = makeRequestId();
+              const result = await deps.client.sendMessage(
+                openedSessionId,
+                `DSH Mobile 连接自检 ${new Date(startedAt).toISOString()}`,
+                "queue",
+                requestId,
+              );
+              add({
+                id: "send",
+                label: "发送测试消息（可选）",
+                status: result.accepted ? "pass" : "fail",
+                detail: `accepted=${String(result.accepted)} requestId=${requestId}`,
+              });
+            } catch (error) {
+              add({ id: "send", label: "发送测试消息（可选）", status: "fail", detail: describeError(error) });
+            }
+          }
+        }
+
+        // 7. Optional bootstrap-provided advanced self test (R1-R7).
+        if (deps.runSelfTest !== undefined) {
+          try {
+            const rows = await deps.runSelfTest();
+            for (const row of rows) {
+              add({
+                id: `bootstrap:${row.id}`,
+                label: `bootstrap 自检 ${row.id}`,
+                status: row.status === "PASS" ? "pass" : row.status === "FAIL" ? "fail" : "skip",
+                detail: row.detail,
+              });
+            }
+          } catch (error) {
+            add({ id: "bootstrap:self-test", label: "bootstrap 高级自检", status: "fail", detail: describeError(error) });
+          }
+        }
+
+        finish();
+      },
+
+      async runSelftestSuite(options) {
+        if (get().selfCheck.running) return;
+        const startedAt = now();
+        const steps: SelfTestStep[] = [];
+        const addRow = (row: RunSelfTestRow): void => {
+          steps.push({
+            id: row.id,
+            label: row.id,
+            status: row.status === "PASS" ? "pass" : row.status === "FAIL" ? "fail" : "skip",
+            detail: row.detail,
+          });
+          // Stable format for `adb logcat` acceptance: [selftest] <id> <STATUS> <detail>
+          console.log(`[selftest] ${row.id} ${row.status} ${row.detail}`);
+          set({ selfCheck: { running: true, results: [...steps], startedAt } });
+        };
+        set({ selfCheck: { running: true, results: [], startedAt } });
+        get().navigate({ name: "settings" });
+        if (deps.runSelfTest === undefined) {
+          addRow({
+            id: "bootstrap:self-test",
+            status: "SKIP",
+            detail: "bootstrap 未注入 runSelfTest（深链自检不可用）",
+          });
+        } else {
+          try {
+            const rows = await deps.runSelfTest(options);
+            for (const row of rows) addRow(row);
+          } catch (error) {
+            addRow({ id: "bootstrap:self-test", status: "FAIL", detail: describeError(error) });
+          }
+        }
+        const failed = steps.some((step) => step.status === "fail");
+        set({
+          selfCheck: {
+            running: false,
+            results: [...steps],
+            startedAt,
+            finishedAt: now(),
+            ok: !failed && steps.length > 0,
+          },
+        });
+        console.log(`[selftest] SUMMARY-SUITE ok=${String(!failed)} steps=${String(steps.length)}`);
+      },
+    };
+  });
+
+  return store;
+}
+
+// ---------------------------------------------------------------------------
+// Selectors (plain functions; screens derive memoised views from raw slices)
+// ---------------------------------------------------------------------------
+
+export function selectCurrentHostRow(state: AppStore): HostRow | undefined {
+  if (state.currentHostId === null) return undefined;
+  return state.hosts.find((row) => row.binding.hostId === state.currentHostId);
+}
+
+export function selectActiveSessionPending(state: AppStore): PendingCard[] {
+  if (state.activeSessionId === null) return [];
+  return sessionPendingCards(state.pending, state.activeSessionId);
+}
+
+export function selectPendingCards(state: AppStore): PendingCard[] {
+  return sortPendingCards(Object.values(state.pending));
+}
+
+export function selectPendingBadgeCount(state: AppStore): number {
+  return activePendingCount(Object.values(state.pending));
+}
+
+export function selectUnreadableSessionsError(state: AppStore): string | undefined {
+  return state.sessionsError;
+}
+
+/** Utility used by the Chat screen composer (trim + max length guard). */
+export function prepareOutgoingText(text: string): { ok: true; text: string } | { ok: false; reason: string } {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return { ok: false, reason: "消息不能为空" };
+  // 256 KiB phone->bridge frame limit (protocol §2.4); keep a safe UI margin.
+  if (trimmed.length > 60_000) return { ok: false, reason: `消息过长（${String(trimmed.length)} 字符），请拆分发送` };
+  return { ok: true, text: clampText(trimmed, 60_000) };
+}
+
+/** Re-exported pure helpers used by screens (single import point). */
+export {
+  activePendingCount,
+  allQuestionsAnswerable,
+  buildQuestionAnswers,
+  formatOutcome,
+  pendingStatusLabel,
+  pendingStatusTone,
+  sortPendingCards,
+};

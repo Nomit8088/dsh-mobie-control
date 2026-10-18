@@ -1,0 +1,631 @@
+/**
+ * Fake AppClient for store/UI unit tests and for local UI work before the real
+ * mobile/v1 client is wired. It implements contracts/client.ts only; it never
+ * touches the network. The store treats it exactly like the real facade.
+ *
+ * Tests drive it through the `emit*` helpers (frames that a real bridge would
+ * push) and assert on the recorded `calls` log.
+ */
+import type { AppClient, ClientEvents, PairingApi } from "../contracts/client.ts";
+import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
+import type { DeviceCrypto } from "../contracts/crypto.ts";
+import type { ConnectionPhase, HostBinding, HostStore } from "../contracts/host.ts";
+import type { KeyValueStore } from "../contracts/storage.ts";
+import type { AppDependencies } from "./deps.ts";
+import { deviceCryptoStub, pairingApiStub } from "./fakes.ts";
+import type {
+  AnswerValue,
+  ApprovalRequestFrame,
+  AssistantFrame,
+  AssistantInnerFrame,
+  BindingRevokedFrame,
+  ByeFrame,
+  EventFrame,
+  HelloOkFrame,
+  InteractionClosedFrame,
+  Limits,
+  MethodValueMap,
+  PendingItem,
+  QuestionAnswerItem,
+  QuestionRequestFrame,
+  RawSessionEvent,
+  RespondValue,
+  SessionPage,
+  SessionSnapshot,
+  SessionSummary,
+  SubEndFrame,
+} from "@dsh-mobile/protocol";
+
+export interface FakeCall {
+  method: string;
+  args: unknown;
+}
+
+export interface FakeClientOptions {
+  hosts?: HostBinding[];
+  sessions?: SessionSummary[];
+  pending?: PendingItem[];
+  now?: () => number;
+  respondSettleState?: RespondValue["settleState"];
+  autoSettle?: boolean;
+  failConnect?: Error;
+  failSend?: Error;
+  failCreate?: Error;
+  snapshots?: Record<string, SessionSnapshot>;
+}
+
+export interface FakeClient extends AppClient {
+  /** Replace the handler bag (the store calls this when available). */
+  setEvents(events: ClientEvents): void;
+  readonly calls: FakeCall[];
+  readonly hosts: HostBinding[];
+  setSessions(sessions: SessionSummary[]): void;
+  setPending(items: PendingItem[], revision?: number): void;
+  /** Flip send failure for retry-semantics tests. */
+  setFailSend(error: Error | undefined): void;
+  emitPhase(phase: ConnectionPhase): void;
+  emitBye(frame: ByeFrame): void;
+  emitEvent(sessionId: string, event: RawSessionEvent): void;
+  emitEventFrame(frame: EventFrame): void;
+  emitAssistant(sessionId: string, frame: AssistantInnerFrame): void;
+  emitAssistantFrame(frame: AssistantFrame): void;
+  emitSubEnd(frame: SubEndFrame): void;
+  emitApproval(frame: ApprovalRequestFrame): void;
+  emitQuestion(frame: QuestionRequestFrame): void;
+  emitClosed(frame: InteractionClosedFrame): void;
+  emitRevoked(frame: BindingRevokedFrame): void;
+  emitResyncRequired(sessionId: string, reason: string): void;
+  emitAssistantRebaseline(sessionId: string, attemptId: string, reason: string): void;
+}
+
+const FAKE_LIMITS: Limits = {
+  maxFrameBytes: 1024 * 1024,
+  pingIntervalMs: 25_000,
+  pongTimeoutMs: 10_000,
+  idleTimeoutMs: 75_000,
+  reqTimeoutMs: 15_000,
+  maxInFlight: 16,
+  pendingRetentionMs: 3_600_000,
+};
+
+export function makeFakeHost(overrides: Partial<HostBinding> = {}): HostBinding {
+  const hostId = overrides.hostId ?? "h_0123456789abcdef0123456789abcdef";
+  const hostName = overrides.hostName ?? "书房 PC";
+  const hostPubKey = overrides.hostPubKey ?? "B".repeat(43);
+  const tlsFp = overrides.tlsFp ?? "A".repeat(43);
+  const bindingId = overrides.bindingId ?? "b_00112233445566778899aabbccddeeff";
+  const authEpoch = overrides.authEpoch ?? 1;
+  return {
+    hostId,
+    hostName,
+    platform: overrides.platform ?? "windows",
+    dshVersion: overrides.dshVersion ?? "0.2.1-rc.2",
+    bridgeVersion: overrides.bridgeVersion ?? "0.1.0",
+    wsUrl: overrides.wsUrl ?? "wss://192.168.1.8:3780/mobile/v1",
+    tlsFp,
+    hostPubKey,
+    bindingId,
+    role: "operator",
+    authEpoch,
+    certificate: {
+      v: "mobile/v1",
+      kind: "binding-certificate",
+      hostId,
+      hostName,
+      hostPubKey,
+      deviceId: "d_0123456789abcdef0123456789abcdef",
+      devicePubKey: "C".repeat(43),
+      bindingId,
+      role: "operator",
+      authEpoch,
+      tlsFp,
+      issuedAt: 1_760_000_000_000,
+      expiresAt: 1_776_000_000_000,
+      sig: { alg: "Ed25519", sig: "D".repeat(86) },
+    },
+    addedAt: overrides.addedAt ?? 1_760_000_000_000,
+    lastSeenAt: overrides.lastSeenAt,
+    lastUsedAt: overrides.lastUsedAt,
+  };
+}
+
+export function makeFakeSession(overrides: Partial<SessionSummary> & { sessionId: string }): SessionSummary {
+  return { title: "会话 " + overrides.sessionId, running: false, updatedAt: 1_760_000_000_000, ...overrides };
+}
+
+function emptyEvents(): ClientEvents {
+  return {
+    onPhase: () => undefined,
+    onEvent: () => undefined,
+    onAssistant: () => undefined,
+    onSubEnd: () => undefined,
+    onApproval: () => undefined,
+    onQuestion: () => undefined,
+    onInteractionClosed: () => undefined,
+    onBindingRevoked: () => undefined,
+    onResyncRequired: () => undefined,
+    onAssistantRebaseline: () => undefined,
+  };
+}
+
+export class FakeClientImpl implements FakeClient {
+  events: ClientEvents = emptyEvents();
+  currentHost: HostBinding | null = null;
+  phase: ConnectionPhase = { kind: "offline" };
+  reconnecting = false;
+  activeSessionId: string | null = null;
+  hello: HelloOkFrame | undefined = undefined;
+  limits: Limits | undefined = undefined;
+  readonly calls: FakeCall[] = [];
+
+  private readonly now: () => number;
+  private readonly respondSettleState: RespondValue["settleState"];
+  private readonly autoSettle: boolean;
+  private readonly failConnect: Error | undefined;
+  private failSend: Error | undefined;
+  private readonly failCreate: Error | undefined;
+  private readonly snapshots: Record<string, SessionSnapshot>;
+  private hostList: HostBinding[];
+  private sessionList: SessionSummary[];
+  private pendingItems: PendingItem[];
+  private pendingRevision = 1;
+  private generation = 0;
+  private subCounter = 0;
+  private createdCounter = 0;
+  private lastSubId: string | null = null;
+
+  constructor(options: FakeClientOptions = {}) {
+    this.now = options.now ?? (() => Date.now());
+    this.respondSettleState = options.respondSettleState ?? "submitted";
+    this.autoSettle = options.autoSettle ?? false;
+    this.failConnect = options.failConnect;
+    this.failSend = options.failSend;
+    this.failCreate = options.failCreate;
+    this.snapshots = options.snapshots ?? {};
+    this.hostList = options.hosts ?? [];
+    this.sessionList = options.sessions ?? [];
+    this.pendingItems = options.pending ?? [];
+  }
+
+  get hosts(): HostBinding[] {
+    return this.hostList;
+  }
+
+  setEvents(events: ClientEvents): void {
+    this.events = { ...this.events, ...events };
+  }
+
+  setSessions(sessions: SessionSummary[]): void {
+    this.sessionList = sessions;
+  }
+
+  setPending(items: PendingItem[], revision?: number): void {
+    this.pendingItems = items;
+    this.pendingRevision = revision ?? this.pendingRevision + 1;
+  }
+
+  setFailSend(error: Error | undefined): void {
+    this.failSend = error;
+  }
+
+  // -- connection ---------------------------------------------------------
+
+  private pushPhase(phase: ConnectionPhase): void {
+    this.phase = phase;
+    this.events.onPhase(phase);
+  }
+
+  emitPhase(phase: ConnectionPhase): void {
+    this.pushPhase(phase);
+  }
+
+  private readyFrame(host: HostBinding): HelloOkFrame {
+    this.generation += 1;
+    return {
+      t: "hello_ok",
+      v: "mobile/v1",
+      hostBootId: "boot-1",
+      generation: this.generation,
+      host: {
+        hostId: host.hostId,
+        name: host.hostName,
+        platform: host.platform,
+        dshVersion: host.dshVersion ?? "0.2.1-rc.2",
+        bridgeVersion: host.bridgeVersion ?? "0.1.0",
+      },
+      binding: {
+        bindingId: host.bindingId,
+        role: "operator",
+        authEpoch: host.authEpoch,
+        certificateExpiresAt: host.certificate.expiresAt,
+        authMode: "lan-local",
+      },
+      caps: [
+        "session/list",
+        "session/subscribe",
+        "session/send",
+        "session/stop",
+        "session/history",
+        "pending/list",
+        "approval",
+        "question",
+      ],
+      limits: { ...FAKE_LIMITS },
+      time: this.now(),
+    };
+  }
+
+  async connectHost(host: HostBinding): Promise<HelloOkFrame> {
+    this.calls.push({ method: "connectHost", args: host.hostId });
+    if (this.failConnect !== undefined) {
+      this.pushPhase({ kind: "fatal", message: this.failConnect.message });
+      throw this.failConnect;
+    }
+    this.currentHost = host;
+    this.pushPhase({ kind: "connecting", attempt: 1 });
+    this.pushPhase({ kind: "handshaking" });
+    const frame = this.readyFrame(host);
+    this.hello = frame;
+    this.limits = FAKE_LIMITS;
+    this.pushPhase({ kind: "ready", generation: frame.generation, hostBootId: frame.hostBootId, since: this.now() });
+    return frame;
+  }
+
+  async switchHost(host: HostBinding): Promise<void> {
+    this.calls.push({ method: "switchHost", args: host.hostId });
+    this.activeSessionId = null;
+    await this.connectHost(host);
+  }
+
+  async disconnect(options?: { reason?: string; stopReconnect?: boolean }): Promise<void> {
+    this.calls.push({ method: "disconnect", args: options ?? {} });
+    this.activeSessionId = null;
+    this.reconnecting = false;
+    this.pushPhase({ kind: "offline" });
+  }
+
+  setForeground(foreground: boolean): void {
+    this.calls.push({ method: "setForeground", args: foreground });
+  }
+
+  retryNow(): void {
+    this.calls.push({ method: "retryNow", args: {} });
+  }
+
+  // -- sessions -----------------------------------------------------------
+
+  async refreshSessions(): Promise<SessionSummary[]> {
+    this.calls.push({ method: "refreshSessions", args: {} });
+    return [...this.sessionList];
+  }
+
+  async createSession(options?: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }> {
+    this.calls.push({ method: "createSession", args: options ?? {} });
+    if (this.failCreate !== undefined) throw this.failCreate;
+    const sessionId = `s_created_${String(this.createdCounter + 1)}`;
+    this.createdCounter += 1;
+    this.sessionList = [
+      { sessionId, title: "新会话", running: false, updatedAt: this.now() },
+      ...this.sessionList,
+    ];
+    return options?.agentPreset === undefined ? { sessionId } : { sessionId, agentPreset: options.agentPreset };
+  }
+
+  private snapshotFor(sessionId: string): SessionSnapshot {
+    const configured = this.snapshots[sessionId];
+    if (configured !== undefined) return configured;
+    return {
+      cursor: 2,
+      records: [
+        {
+          type: "event",
+          event: { type: "user/message", seq: 1, time: this.now() - 60_000, data: { text: "你好，帮我看看构建" } },
+        },
+        {
+          type: "event",
+          event: { type: "assistant/message", seq: 2, time: this.now() - 55_000, data: { text: "好的，我先看构建日志。" } },
+        },
+      ],
+      hasMore: false,
+      projections: {},
+    };
+  }
+
+  async openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot }> {
+    this.calls.push({ method: "openSession", args: sessionId });
+    if (this.phase.kind !== "ready") throw new Error("fake client: not connected");
+    this.subCounter += 1;
+    const subId = `sub_${this.subCounter}_${sessionId}`;
+    this.activeSessionId = sessionId;
+    this.lastSubId = subId;
+    return { subId, snapshot: this.snapshotFor(sessionId) };
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    this.calls.push({ method: "closeSession", args: sessionId });
+    if (this.activeSessionId === sessionId) this.activeSessionId = null;
+  }
+
+  async loadHistory(sessionId: string, beforeSeq: number): Promise<SessionPage> {
+    this.calls.push({ method: "loadHistory", args: { sessionId, beforeSeq } });
+    return { records: [], hasMore: false };
+  }
+
+  async sendMessage(
+    sessionId: string,
+    text: string,
+    mode: "queue" | "steer",
+    requestId?: string,
+  ): Promise<MethodValueMap["session/send"]> {
+    this.calls.push({ method: "sendMessage", args: { sessionId, text, mode, requestId } });
+    if (this.failSend !== undefined) throw this.failSend;
+    return { accepted: true };
+  }
+
+  async stopSession(sessionId: string): Promise<MethodValueMap["session/stop"]> {
+    this.calls.push({ method: "stopSession", args: sessionId });
+    return { accepted: true };
+  }
+
+  // -- pending ------------------------------------------------------------
+
+  async refreshPending(): Promise<{ revision: number; items: PendingItem[] }> {
+    this.calls.push({ method: "refreshPending", args: {} });
+    return { revision: this.pendingRevision, items: [...this.pendingItems] };
+  }
+
+  private respond(pendingId: string, value: AnswerValue | QuestionAnswerItem[]): RespondValue {
+    const result: RespondValue = { submitted: true, settleState: this.respondSettleState };
+    if (this.respondSettleState === "settled") {
+      result.outcome = { value: Array.isArray(value) ? "answers" : value };
+    } else if (this.autoSettle) {
+      this.events.onInteractionClosed({
+        t: "interaction/closed",
+        pendingId,
+        kind: Array.isArray(value) ? "question" : "approval",
+        reason: "settled",
+        outcome: { value: Array.isArray(value) ? "answers" : value },
+        outcomeSource: "durable",
+        at: this.now(),
+      });
+    }
+    return result;
+  }
+
+  async answerApproval(pendingId: string, value: AnswerValue): Promise<RespondValue> {
+    this.calls.push({ method: "answerApproval", args: { pendingId, value } });
+    return this.respond(pendingId, value);
+  }
+
+  async answerQuestion(pendingId: string, answers: QuestionAnswerItem[]): Promise<RespondValue> {
+    this.calls.push({ method: "answerQuestion", args: { pendingId, answers } });
+    return this.respond(pendingId, answers);
+  }
+
+  // -- test helpers -------------------------------------------------------
+
+  emitBye(frame: ByeFrame): void {
+    this.events.onBye?.(frame);
+  }
+
+  emitEvent(sessionId: string, event: RawSessionEvent): void {
+    this.emitEventFrame({
+      t: "event",
+      subId: this.lastSubId ?? `sub_${this.subCounter}_${sessionId}`,
+      sessionId,
+      seq: event.seq,
+      event,
+    });
+  }
+
+  emitEventFrame(frame: EventFrame): void {
+    this.events.onEvent(frame);
+  }
+
+  emitAssistant(sessionId: string, frame: AssistantInnerFrame): void {
+    this.emitAssistantFrame({
+      t: "assistant",
+      subId: this.lastSubId ?? `sub_${this.subCounter}_${sessionId}`,
+      sessionId,
+      frame,
+    });
+  }
+
+  emitAssistantFrame(frame: AssistantFrame): void {
+    this.events.onAssistant(frame);
+  }
+
+  emitSubEnd(frame: SubEndFrame): void {
+    this.events.onSubEnd(frame);
+  }
+
+  emitApproval(frame: ApprovalRequestFrame): void {
+    const { t: _t, ...rest } = frame;
+    void _t;
+    this.pendingItems = [...this.pendingItems.filter((item) => item.pendingId !== frame.pendingId), { ...rest, kind: "approval" }];
+    this.pendingRevision += 1;
+    this.events.onApproval(frame);
+  }
+
+  emitQuestion(frame: QuestionRequestFrame): void {
+    const { t: _t, ...rest } = frame;
+    void _t;
+    this.pendingItems = [
+      ...this.pendingItems.filter((item) => item.pendingId !== frame.pendingId),
+      { ...rest, kind: "question", questions: frame.questions },
+    ];
+    this.pendingRevision += 1;
+    this.events.onQuestion(frame);
+  }
+
+  emitClosed(frame: InteractionClosedFrame): void {
+    // A real bridge drops closed interactions from pending/list (revision bump).
+    this.pendingItems = this.pendingItems.filter((item) => item.pendingId !== frame.pendingId);
+    this.pendingRevision += 1;
+    this.events.onInteractionClosed(frame);
+  }
+
+  emitRevoked(frame: BindingRevokedFrame): void {
+    this.events.onBindingRevoked(frame);
+  }
+
+  emitResyncRequired(sessionId: string, reason: string): void {
+    this.events.onResyncRequired(sessionId, reason);
+  }
+
+  emitAssistantRebaseline(sessionId: string, attemptId: string, reason: string): void {
+    this.events.onAssistantRebaseline(sessionId, attemptId, reason);
+  }
+}
+
+export function createFakeClient(options?: FakeClientOptions): FakeClient {
+  return new FakeClientImpl(options);
+}
+
+/**
+ * Minimal ChatReducer used by store tests. Chat semantics themselves are
+ * covered by src/chat's tests; here it just tracks items so the store can be
+ * driven end to end.
+ */
+export function createTestChatReducer(sessionId?: string): ChatReducer {
+  let state: ChatViewState = {
+    sessionId: sessionId ?? "",
+    items: [],
+    lastSeq: null,
+    cursor: 0,
+    hasMore: false,
+    loadingHistory: false,
+    resyncRequired: 0,
+    truncatedEvents: 0,
+    unknownEvents: 0,
+  };
+  const listeners = new Set<(value: ChatViewState) => void>();
+  const notify = (): void => {
+    for (const listener of listeners) listener(state);
+  };
+  return {
+    applySnapshot(snapshot, id) {
+      state = {
+        ...state,
+        sessionId: id,
+        items: snapshot.records.map((record, index) => ({
+          kind: "assistant" as const,
+          id: `i${String(index)}`,
+          seq: record.event.seq,
+          time: record.event.time,
+          text: record.event.type,
+        })),
+        lastSeq: snapshot.cursor,
+        cursor: snapshot.cursor,
+        hasMore: snapshot.hasMore,
+      };
+      notify();
+    },
+    applyEvent(event) {
+      state = {
+        ...state,
+        lastSeq: event.seq,
+        items: [...state.items, { kind: "unknown" as const, id: `e${String(event.seq)}`, seq: event.seq, time: event.time, eventType: event.type }],
+      };
+      notify();
+    },
+    applyAssistant() {
+      notify();
+    },
+    prependHistory(page) {
+      state = { ...state, hasMore: page.hasMore };
+      notify();
+    },
+    markResyncRequired(reason) {
+      state = { ...state, resyncRequired: state.resyncRequired + 1, lastError: reason };
+      notify();
+    },
+    getState() {
+      return state;
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    hasSettlement(eventType, seq) {
+      return state.items.some((item) => item.seq === seq && item.kind === "assistant");
+    },
+  };
+}
+
+/** Full fake AppDependencies for store tests, with in-memory host store. */
+export interface FakeDeps extends AppDependencies {
+  client: FakeClient;
+  hostStore: HostStore;
+  pairing: PairingApi;
+  crypto: DeviceCrypto;
+}
+
+export interface FakeDepsOptions extends FakeClientOptions {
+  currentHostId?: string | null;
+  claimError?: Error;
+}
+
+export function createFakeDeps(options: FakeDepsOptions = {}): FakeDeps {
+  const hosts = options.hosts ?? [makeFakeHost()];
+  const hostMap = new Map(hosts.map((host) => [host.hostId, host]));
+  let currentHostId = options.currentHostId === undefined ? hosts[0]?.hostId ?? null : options.currentHostId;
+  const memory = new Map<string, string>();
+  const client = createFakeClient(options);
+  const settingsStore: KeyValueStore = {
+    async get(key) {
+      return memory.get(key) ?? null;
+    },
+    async set(key, value) {
+      memory.set(key, value);
+    },
+    async delete(key) {
+      memory.delete(key);
+    },
+    async keys(prefix) {
+      return [...memory.keys()].filter((key) => prefix === undefined || key.startsWith(prefix));
+    },
+  };
+  return {
+    client,
+    hostStore: {
+      async list() {
+        return [...hostMap.values()];
+      },
+      async get(hostId) {
+        return hostMap.get(hostId) ?? null;
+      },
+      async upsert(host) {
+        hostMap.set(host.hostId, host);
+      },
+      async remove(hostId) {
+        hostMap.delete(hostId);
+        if (currentHostId === hostId) currentHostId = null;
+      },
+      async getCurrentHostId() {
+        return currentHostId;
+      },
+      async setCurrentHostId(hostId) {
+        currentHostId = hostId;
+      },
+    },
+    pairing: pairingApiStub({ ...(options.claimError === undefined ? {} : { claimError: options.claimError }) }),
+    crypto: deviceCryptoStub(),
+    createChatReducer: (sessionId: string) => createTestChatReducer(sessionId),
+    settingsStore,
+    subscribeClientEvents(handlers) {
+      const merged = { ...client.events, ...handlers };
+      client.setEvents(merged);
+      return () => {
+        // Restore the no-op defaults for the keys this subscriber installed.
+        const restored = { ...client.events };
+        for (const key of Object.keys(handlers) as Array<keyof typeof handlers>) {
+          delete (restored as Record<string, unknown>)[key];
+        }
+        client.setEvents({ ...emptyEvents(), ...restored });
+      };
+    },
+  };
+}
