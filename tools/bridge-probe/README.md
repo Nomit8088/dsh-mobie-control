@@ -23,9 +23,25 @@ node tools/bridge-probe/bridge-probe.mjs --keep       # 保留临时 dsh 实例�
 | r1 | 流式输出中断网重连：snapshot cursor、seq 连续、assistant revision/index/end.index、最终消息不丢不重 |
 | r2 | 同 requestId 并发只入队一次；同 requestId 不同内容被拒（bridge 在途+近期幂等） |
 | r3 | 审批 pending 在手机断开后仍可 pending/list + 重投恢复，答复后有 durable 证据才 settled |
-| r4 | 桌面先答（settled/durable）与手机先答（桌面收 cancel；手机 settled）；重复/冲突答复 |
+| r4 | 桌面先答（必须 durable settled）与手机先答（桌面收 cancel；手机 settled）；eventId 映射断言；重复/冲突答复 |
+| q1-open | 开放提问：waterfall 回答 → interaction/closed settled + durable answers，pending/list 清空 |
+| q1-continued | timed 提问（1s）：open → continued 迁移（同 pendingId）→ userQuestions.answer → durable settled |
+| pair-race | 并发配对：8 路同设备同码 → 1 binding/同证书；两设备并发 → 仅一个成功 |
+| multi-device | 多设备 pending 广播、一方答复双方 settled；吊销设备收 interaction/closed revoked、其他设备仍可答 |
 | r5 | DSH 重启：TLS/设备身份持久、hostBootId 换代、旧 pendingId 失效 |
-| r6 | LAN 吊销：active WS 4001 关闭、重连被拒、其他设备不受影响 |
+| r6 | LAN 吊销（protocol §8.5 P1）：binding/revoked 带 authEpoch、逐请求拒绝、pending 撤销/interaction/revoked、active WS 4001、重连被拒、其他设备不受影响 |
+
+## 单元测试（无需启动 DSH）
+
+```powershell
+pnpm test:unit   # 并发配对/握手鉴权/提问结算/吊销撤销 共 19 个用例
+```
+
+## 测试实例说明
+
+probe 会在临时 dsh 的 profile patch 中把 shipped `standard` agent preset 的 `tool-ask-user` 覆盖为
+`mode: timed`（其余 preset 配置原样复制），以便用真实 DSH 触发 `timeout: 1` 的 timed 提问，验证
+open→continued 迁移与 `userQuestions.answer` 路径。该覆盖只作用于 probe 拉起的临时实例，不改用户 profile。
 
 ## 产物
 

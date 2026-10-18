@@ -13,6 +13,7 @@ import { encodePairingUri } from "../../mobile-protocol/src/qr.ts";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "../../mobile-protocol/src/util.ts";
 import { generateEd25519Identity } from "../../mobile-protocol/src/sign.ts";
 import { AdminServer } from "./admin.ts";
+import { checkConnectionAuthorization } from "./auth.ts";
 import { PairingManager, type PairingClaimInput } from "./pairing.ts";
 import { PendingManager } from "./pending.ts";
 import { OwnerEventClient } from "./owner-client.ts";
@@ -252,8 +253,7 @@ export class Bridge {
 
     const pairingInfo = await this.issuePairing();
     this.log("info", "P1 bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
-    this.log("info", "pairing code: " + pairingInfo.code + " expires " + new Date(pairingInfo.expiresAt).toISOString());
-    this.log("info", "pairing uri: " + pairingInfo.pairingUri);
+    this.log("info", "pairing code issued (not logged; read it from the loopback admin API /admin/pair/new), expires " + new Date(pairingInfo.expiresAt).toISOString());
   }
 
   private async initializeStore(): Promise<BridgeStore> {
@@ -351,6 +351,22 @@ export class Bridge {
 
   private async handleRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> {
     const id = frame.id;
+    const store = this.store;
+    if (store === undefined) return makeResError(id, new BridgeError("internal/bridge-error", "store not ready").toWire());
+    const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
+    if (!authorization.ok) {
+      // docs/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
+      // Pending answers get the specific interaction/revoked code (§8.5 #5);
+      // every method then closes the still-open socket.
+      const isInteractionAnswer = frame.method === "approval/respond" || frame.method === "question/respond";
+      const failure = isInteractionAnswer && authorization.code === "auth/binding-revoked"
+        ? new BridgeError("interaction/revoked")
+        : new BridgeError(authorization.code);
+      setImmediate(() => {
+        connection.close(authorization.code === "auth/binding-revoked" ? 4001 : 4003, authorization.code, true);
+      });
+      return makeResError(id, failure.toWire());
+    }
     try {
       const args = frame.args;
       switch (frame.method) {
@@ -408,11 +424,11 @@ export class Bridge {
         case "approval/respond": {
           const value = requireString(args, "value");
           if (value !== "allowed-once" && value !== "rejected") throw new BridgeError("protocol/args-invalid", "approval value must be allowed-once or rejected");
-          return makeResOk(id, await this.requirePending().respond(connection.deviceId ?? "", requireString(args, "pendingId"), "approval", { value }));
+          return makeResOk(id, await this.requirePending().respond(connection.deviceId ?? "", connection.bindingId, requireString(args, "pendingId"), "approval", { value }));
         }
         case "question/respond": {
           if (!Array.isArray(args.answers)) throw new BridgeError("protocol/args-invalid", "answers must be an array");
-          return makeResOk(id, await this.requirePending().respond(connection.deviceId ?? "", requireString(args, "pendingId"), "question", { answers: args.answers as Array<{ id: string; selected: string[]; custom?: string }> }));
+          return makeResOk(id, await this.requirePending().respond(connection.deviceId ?? "", connection.bindingId, requireString(args, "pendingId"), "question", { answers: args.answers as Array<{ id: string; selected: string[]; custom?: string }> }));
         }
         default:
           throw new BridgeError("protocol/unknown-method", "unknown method " + frame.method);
@@ -500,10 +516,15 @@ export class Bridge {
     const bindingId = optionalString(body, "bindingId");
     const deviceId = optionalString(body, "deviceId");
     if (bindingId === undefined && deviceId === undefined) throw new BridgeError("protocol/args-invalid", "bindingId or deviceId required");
+    // Test/diagnostic hatch: keep sockets open so the per-request authorization
+    // check (§8.5 #4) can be exercised deterministically. It never skips the
+    // revocation itself; a revoked device's next request is still rejected.
+    const closeConnections = optionalBoolean(body, "closeConnections") !== false;
     const store = this.store;
     if (store === undefined) throw new BridgeError("internal/bridge-error", "store not ready");
     const revokedBindings: string[] = [];
     const revokedDevices: string[] = [];
+    const revokedEpochs = new Map<string, number>();
     await store.mutate((state) => {
       if (bindingId !== undefined) {
         const binding = state.bindings[bindingId];
@@ -511,6 +532,7 @@ export class Bridge {
         binding.revokedAt = nowMs();
         binding.authEpoch += 1;
         revokedBindings.push(bindingId);
+        revokedEpochs.set(bindingId, binding.authEpoch);
       }
       if (deviceId !== undefined) {
         const device = state.devices[deviceId];
@@ -522,33 +544,43 @@ export class Bridge {
           binding.revokedAt = nowMs();
           binding.authEpoch += 1;
           revokedBindings.push(binding.bindingId);
+          revokedEpochs.set(binding.bindingId, binding.authEpoch);
         }
       }
     });
+    let closedConnections = 0;
+    const revokeConnections = (bindingIdForFrame: string, connections: MobileConnection[], reason: "device-revoked" | "binding-revoked"): void => {
+      const epoch = revokedEpochs.get(bindingIdForFrame) ?? store.current.bindings[bindingIdForFrame]?.authEpoch ?? 0;
+      for (const connection of connections) {
+        connection.send({
+          t: "binding/revoked",
+          bindingId: connection.bindingId ?? bindingIdForFrame,
+          authEpoch: revokedEpochs.get(connection.bindingId ?? bindingIdForFrame) ?? epoch,
+          reason,
+          at: nowMs(),
+        });
+        if (closeConnections) {
+          connection.close(4001, "revoked");
+          closedConnections += 1;
+        }
+      }
+    };
     for (const revokedDevice of revokedDevices) {
-      for (const connection of this.transport?.activeConnectionsForDevice(revokedDevice) ?? []) {
-        connection.send({
-          t: "binding/revoked",
-          bindingId: connection.bindingId ?? "",
-          reason: "device-revoked",
-          at: nowMs(),
-        });
-        connection.close(4001, "revoked");
-      }
-      this.pending?.onRevoked(revokedDevice);
+      const connections = this.transport?.activeConnectionsForDevice(revokedDevice) ?? [];
+      this.pending?.onDeviceRevoked(revokedDevice, connections);
+      const deviceBindings = Object.values(store.current.bindings).filter((binding) => binding.deviceId === revokedDevice);
+      for (const binding of deviceBindings) revokeConnections(binding.bindingId, connections.filter((connection) => connection.bindingId === binding.bindingId), "device-revoked");
     }
+    const deviceBound = new Set(
+      revokedDevices.flatMap((revokedDevice) => Object.values(store.current.bindings).filter((binding) => binding.deviceId === revokedDevice).map((binding) => binding.bindingId)),
+    );
     for (const revokedBinding of revokedBindings) {
-      for (const connection of this.transport?.activeConnectionsForBinding(revokedBinding) ?? []) {
-        connection.send({
-          t: "binding/revoked",
-          bindingId: revokedBinding,
-          reason: "binding-revoked",
-          at: nowMs(),
-        });
-        connection.close(4001, "revoked");
-      }
+      if (deviceBound.has(revokedBinding)) continue;
+      const connections = this.transport?.activeConnectionsForBinding(revokedBinding) ?? [];
+      this.pending?.onBindingRevoked(revokedBinding, connections);
+      revokeConnections(revokedBinding, connections, "binding-revoked");
     }
-    return { revoked: true, bindings: revokedBindings, devices: revokedDevices };
+    return { revoked: true, bindings: revokedBindings, devices: revokedDevices, closeConnections, closedConnections };
   }
 
   private log(level: "info" | "warn" | "error", message: string): void {

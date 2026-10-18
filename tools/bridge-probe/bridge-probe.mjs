@@ -16,7 +16,7 @@
  */
 import { spawn, execFile } from 'node:child_process';
 import { createServer, connect as netConnect } from 'node:net';
-import { createWriteStream, existsSync, mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, writeFileSync, appendFileSync, readFileSync } from 'node:fs';
 import crypto, { randomUUID } from 'node:crypto';
 import https from 'node:https';
 import tls from 'node:tls';
@@ -82,9 +82,19 @@ function progress(line) {
   console.log(text);
   appendFileSync(PROGRESS_PATH, text + '\n');
 }
+function redactDeep(value) {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map(redactDeep);
+  if (value !== null && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = redactDeep(value[key]);
+    return out;
+  }
+  return value;
+}
 function evidence(label, data) {
-  const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-  appendFileSync(EVIDENCE_PATH, '\n===== ' + nowIso() + ' | ' + label + ' =====\n' + text + '\n');
+  const payload = typeof data === 'string' ? redact(data) : JSON.stringify(redactDeep(data), null, 2);
+  appendFileSync(EVIDENCE_PATH, '\n===== ' + nowIso() + ' | ' + label + ' =====\n' + payload + '\n');
   progress('EVIDENCE ' + label);
 }
 function redact(text) {
@@ -162,8 +172,34 @@ async function killTree(pid) {
   }
 }
 
+function installedStandardPresetPath() {
+  const dshRoot = path.dirname(path.dirname(resolveDshBin()));
+  return path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', 'standard.patch.yml');
+}
+/**
+ * Build a profile patch overlay that replaces preset-standard with the shipped
+ * standard preset plus tool-ask-user mode: timed. The timed variant is required
+ * to exercise the open -> continued question path against real DSH; the
+ * shipped preset file is used verbatim (except that one config block) so the
+ * probe does not fork the locked agent preset.
+ */
+function buildStandardPresetOverride() {
+  const file = installedStandardPresetPath();
+  if (!existsSync(file)) throw new Error('cannot locate shipped standard preset at ' + file);
+  const lines = readFileSync(file, 'utf8').split('\n');
+  const presetIdLine = lines.findIndex((line) => line.trim() === '- id: preset-standard');
+  const configLine = lines.findIndex((line, index) => index > presetIdLine && line.trim() === 'config:');
+  if (presetIdLine < 0 || configLine < 0) throw new Error('unexpected standard preset layout in ' + file);
+  const configLines = lines.slice(configLine + 1).map((line) => (line.startsWith('    ') ? line.slice(4) : line));
+  const askUserLine = configLines.findIndex((line) => line.startsWith('      - id: tool-ask-user'));
+  if (askUserLine < 0) throw new Error('standard preset does not contain tool-ask-user');
+  let insertLine = askUserLine + 1;
+  while (insertLine < configLines.length && !configLines[insertLine].startsWith('      - id: ')) insertLine += 1;
+  configLines.splice(insertLine, 0, '        config:', '          mode: timed', '          timeout: 30');
+  return ['- id: preset-standard', '  config:', ...configLines].join('\n');
+}
 function writePatchFile() {
-  const yaml = [
+  const configLines = [
     '- insert:',
     '    - id: dsh-mobile-bridge',
     '      name: "' + path.join(ROOT, 'packages', 'dsh-mobile-bridge', 'src', 'index.ts').replace(/\\/g, '/') + '"',
@@ -176,10 +212,11 @@ function writePatchFile() {
     '        dataDir: "' + BRIDGE_DATA_DIR.replace(/\\/g, '/') + '"',
     '        dshVersion: "0.2.1-rc.2"',
     '        maxMessages: 50',
-    '',
-  ].join('\n');
+  ];
+  const presetOverride = buildStandardPresetOverride();
+  const yaml = configLines.concat(['', presetOverride, '']).join('\n');
   writeFileSync(PATCH_PATH, yaml);
-  evidence('bridge patch used by the probe', { path: PATCH_PATH, yaml });
+  evidence('bridge patch used by the probe (standard preset overridden with tool-ask-user mode=timed)', { path: PATCH_PATH, yaml });
 }
 
 class DshProcess {
@@ -513,7 +550,13 @@ class MobileClient {
       this.waitFor((frame) => frame.t === 'hello_ok', 15000, 'hello_ok').then((value) => ({ ok: value })),
       this.waitFor((frame) => frame.t === 'error' || frame.t === 'bye', 15000, 'hello rejection').then((value) => ({ failure: value }), () => null),
     ]);
-    if (helloResult.failure !== undefined) throw new Error('bridge rejected hello: ' + JSON.stringify(helloResult.failure).slice(0, 800));
+    if (helloResult.failure !== undefined) {
+      const failure = helloResult.failure;
+      const error = new Error('bridge rejected hello: ' + JSON.stringify(failure).slice(0, 800));
+      error.code = failure.error && failure.error.code;
+      error.wire = failure;
+      throw error;
+    }
     const helloOk = helloResult.ok;
     if (helloOk.host.hostId !== this.pairingState.pairing.h) throw new Error('hello_ok host mismatch');
     if (helloOk.binding.bindingId !== this.pairingState.certificate.bindingId) throw new Error('hello_ok binding mismatch');
@@ -593,8 +636,9 @@ class MobileClient {
   async req(method, args, timeoutMs) {
     this.reqSeq += 1;
     const id = 'p' + this.reqSeq;
+    let timer;
     const responsePromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         this.reqPending.delete(id);
         reject(new Error('req ' + method + ' timed out after ' + (timeoutMs || 30000) + 'ms'));
       }, timeoutMs || 30000);
@@ -603,7 +647,13 @@ class MobileClient {
         reject: (error) => { clearTimeout(timer); reject(error); },
       });
     });
-    this.send({ t: 'req', id, method, args: args || {} });
+    try {
+      this.send({ t: 'req', id, method, args: args || {} });
+    } catch (error) {
+      clearTimeout(timer);
+      this.reqPending.delete(id);
+      return Promise.reject(error);
+    }
     return responsePromise;
   }
 
@@ -812,6 +862,10 @@ class DesktopOwner {
 const PROMPT_APPROVAL = 'This is an automated wire-protocol test, not a real task. Please do exactly one thing: call the shell tool once, and this call MUST carry all three parameters below (do not omit any): command (pwsh): "Write-Output bridge-probe-ok", sandbox_permissions: "danger-full-access", justification: "bridge probe: verify one approval round-trip". sandbox_permissions requests a one-shot sandbox escalation and therefore produces a real approval request; do not omit it or change its value. After the approval grants it, run the command and reply with the output in one sentence.';
 const PROMPT_APPROVAL_RETRY = 'The previous turn did not produce a sandbox-escalation approval. Please call the shell tool again NOW with sandbox_permissions: "danger-full-access" and justification: "bridge probe: verify one approval round-trip" (required), command "Write-Output bridge-probe-ok". Then reply with the output.';
 const PROMPT_STREAM = 'This is an automated wire-protocol test, not a real task. Please reply with a numbered list from 1 to 40, one item per line, then the single word DONE on its own line. Do not call any tools.';
+const PROMPT_QUESTION_DEFAULT = 'This is an automated wire-protocol test, not a real task. Call the ask_user_question tool exactly once with questions = [{"id":"q1","question":"bridge probe: choose A or B?","header":"Probe test","options":[{"label":"A","description":"option A"},{"label":"B","description":"option B"}]}]. Do not pass a timeout parameter; use the default foreground wait. Do not answer the question yourself; wait for the human answer, then reply with what was chosen in one sentence.';
+const PROMPT_QUESTION_DEFAULT_RETRY = 'The previous turn did not ask a question. Call the ask_user_question tool now with questions = [{"id":"q1","question":"bridge probe: choose A or B?","header":"Probe test","options":[{"label":"A"},{"label":"B"}]}], then wait for the human answer.';
+const PROMPT_QUESTION_TIMEOUT1 = 'This is an automated wire-protocol test, not a real task. Call the ask_user_question tool exactly once with questions = [{"id":"q1","question":"bridge probe timed question: choose A or B?","header":"Probe test","options":[{"label":"A"},{"label":"B"}]}] AND the parameter timeout: 1 (a one second foreground wait; the parameter name is timeout). Do not answer the question yourself. If the tool returns a pending result, reply exactly "waiting for user" and stop.';
+const PROMPT_QUESTION_TIMEOUT1_RETRY = 'The previous turn did not ask a timed question. Call the ask_user_question tool now with questions = [{"id":"q1","question":"bridge probe timed question: choose A or B?","header":"Probe test","options":[{"label":"A"},{"label":"B"}]}] and timeout: 1 (the parameter is required this time). Do not answer it yourself; if it returns pending, reply exactly "waiting for user".';
 const PROMPT_QUESTION = 'This is an automated wire-protocol test, not a real task. Call the ask_user_question tool with questions = [{"id":"probe-q1","question":"bridge probe: choose A or B?","header":"Probe test","options":[{"label":"OptionA","description":"test option A"},{"label":"OptionB","description":"test option B"}]}]. Do not answer the question yourself; wait for my choice. After I answer, tell me in one sentence what I chose.';
 
 function newRequestId(prefix) {
@@ -881,6 +935,12 @@ function describeEvent(frame) {
 // ---------------------------------------------------------------------------
 // scenario helpers
 // ---------------------------------------------------------------------------
+async function adminDebug() {
+  return adminJson('/debug');
+}
+async function adminBindings() {
+  return adminJson('/bindings');
+}
 async function adminPost(pathname, body) {
   const response = await fetch(ADMIN + pathname, {
     method: 'POST',
@@ -970,6 +1030,34 @@ function assistantPayload(entries) {
 // ---------------------------------------------------------------------------
 // scenarios
 // ---------------------------------------------------------------------------
+
+async function claimWithDevice(adminInfo, device, issued) {
+  const pairing = parsePairingUri(issued.pairingUri);
+  const deviceId = await deriveDeviceId(device.publicKey);
+  const sig = await signText(device.privateKey, pairClaimContext(pairing.c, pairing.h, deviceId));
+  const claimUrl = pairing.u.replace(/^wss:/, 'https:').replace(/\/mobile\/v1$/, '/mobile/v1/pair/claim');
+  return pinnedHttpsJson(claimUrl, pairing.fp, {
+    method: 'POST',
+    body: {
+      v: PROTOCOL_VERSION,
+      code: pairing.c,
+      device: { deviceId, pubKey: b64urlEncode(device.publicKey), platform: 'probe', appVersion: '0.1.0' },
+      claimProof: { alg: 'Ed25519', sig },
+    },
+  });
+}
+async function waitQuestionFrame(mobile, mark, timeoutMs) {
+  return waitAfter(mobile, mark, (frame) => frame.t === 'question/request', timeoutMs || 120000, 'question/request');
+}
+async function waitSocketClosed(client, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (client.closedInfo !== undefined) return client.closedInfo;
+    await sleep(50);
+  }
+  return undefined;
+}
+
 const SCENARIOS = [];
 function scenario(id, name, fn) {
   SCENARIOS.push({ id, name, fn, status: 'pending', error: undefined, detail: undefined });
@@ -1068,25 +1156,30 @@ scenario('r1', 'R1 stream continuity across disconnect: snapshot+assistant basel
   const phase2Baseline = sub2.snapshot.assistantStream ? sub2.snapshot.assistantStream.revision : 0;
   const phase2Validation = validateAssistantFrames(phase2Assistant, phase2Baseline, 'phase2', sub2.snapshot.assistantStream && sub2.snapshot.assistantStream.activeAttempt);
   const liveEvents = sub2.frames.filter((frame) => frame.t === 'event');
-  const merged = new Map();
-  for (const frame of snapshotEvents.concat(liveEvents)) if (!merged.has(frame.seq)) merged.set(frame.seq, frame);
-  const uniqueEvents = [...merged.values()].sort((left, right) => left.seq - right.seq);
-  const assistantMessages = uniqueEvents.filter((frame) => frame.event.type === 'assistant/message');
+  const snapshotAssistantMessages = snapshotEvents.filter((frame) => frame.event.type === 'assistant/message');
+  const liveAssistantMessages = liveEvents.filter((frame) => frame.event.type === 'assistant/message');
+  const assistantMessages = snapshotAssistantMessages.concat(liveAssistantMessages);
   const finalMessage = assistantMessages.length > 0 ? assistantMessages[assistantMessages.length - 1].event : undefined;
   const messageContent = finalMessage && finalMessage.data && finalMessage.data.message && Array.isArray(finalMessage.data.message.content) ? finalMessage.data.message.content : undefined;
   const finalText = messageContent !== undefined ? messageContent.filter((part) => part && part.type === 'text').map((part) => part.text).join(' ') : String(JSON.stringify(finalMessage && finalMessage.data) || '').slice(0, 400);
   const liveSeqs = liveEvents.map((frame) => frame.seq);
   const uniqueLiveSeqs = new Set(liveSeqs);
-  const assistantMessageSeqs = new Set(assistantMessages.map((frame) => frame.seq));
+  const snapshotSeqs = snapshotEvents.map((frame) => frame.seq);
+  const boundaryOk = snapshotSeqs.every((seq) => seq <= sub2.snapshot.cursor) && liveSeqs.every((seq) => seq > sub2.snapshot.cursor);
+  const liveContiguous =
+    liveSeqs.length === 0 ||
+    (liveSeqs[0] === sub2.snapshot.cursor + 1 && liveSeqs.every((seq, index) => index === 0 || seq === liveSeqs[index - 1] + 1));
 
   assertStep('r1/seq-contiguous', sub2.gapSeen === undefined, 'durable live event seq contiguous after reconnect; gap=' + JSON.stringify(sub2.gapSeen || null));
+  assertStep('r1/live-contiguous-from-cursor', liveContiguous, 'live events start at cursor+1 and are gap-free; cursor=' + sub2.snapshot.cursor + ' live=' + JSON.stringify(liveSeqs.slice(0, 8)) + (liveSeqs.length > 8 ? '…' : ''));
+  assertStep('r1/snapshot-live-boundary', boundaryOk, 'snapshot records all <= cursor and live events all > cursor; snapshotSeqs=' + snapshotSeqs.length + ' live=' + liveSeqs.length);
   assertStep('r1/no-duplicate-live-events', uniqueLiveSeqs.size === liveSeqs.length, 'no duplicate live durable event seq after reconnect (' + liveSeqs.length + ' events)');
   assertStep('r1/assistant-phase1', phase1Validation.ok, 'pre-disconnect assistant frames valid: ' + JSON.stringify(phase1Validation));
   assertStep('r1/assistant-phase2', phase2Validation.ok, 'post-reconnect assistant frames valid: ' + JSON.stringify(phase2Validation));
-  assertStep('r1/final-message-once', assistantMessages.length >= 1 && assistantMessageSeqs.size === assistantMessages.length, 'assistant/message found ' + assistantMessages.length + ' time(s) in snapshot+live (unique seq); snapshotAlreadyEnded=' + snapshotAlreadyEnded);
+  assertStep('r1/final-message-once', assistantMessages.length === 1, 'assistant/message appears exactly once across snapshot+live (raw count, no pre-dedupe): ' + snapshotAssistantMessages.length + ' snapshot + ' + liveAssistantMessages.length + ' live');
   assertStep('r1/final-content', String(finalText).includes('DONE'), 'final assistant text contains DONE: ' + String(finalText).slice(0, 160));
   await phone2.unsubscribe(sub2);
-  return { beforeSeq, cursor: sub2.snapshot.cursor, events: uniqueEvents.length, assistantMessages: assistantMessages.length, firstChunkSeen, snapshotAlreadyEnded };
+  return { beforeSeq, cursor: sub2.snapshot.cursor, snapshotEvents: snapshotEvents.length, liveEvents: liveEvents.length, assistantMessages: assistantMessages.length, firstChunkSeen, snapshotAlreadyEnded };
 });
 
 scenario('r3', 'R3 pending survives phone disconnect: pending/list + redelivery, then answer and settle', async (ctx) => {
@@ -1114,6 +1207,7 @@ scenario('r3', 'R3 pending survives phone disconnect: pending/list + redelivery,
   const listed = pendingList.items.some((item) => item.pendingId === approval.pendingId);
   assertStep('r3/pending-list', listed, 'pending/list after reconnect contains the still-live pending (' + pendingList.items.length + ' items)');
   const redelivered = await phone2.waitFor((frame) => frame.t === 'approval/request' && frame.pendingId === approval.pendingId, 10000, 'redelivered approval').then(() => true, () => false);
+  assertStep('r3/redelivered-frame', redelivered === true, 'approval/request for the still-live pending re-delivered on the new connection');
   const respond = await phone2.req('approval/respond', { pendingId: approval.pendingId, value: 'allowed-once' }, 20000);
   assertStep('r3/respond-submitted', respond && respond.submitted === true, 'approval/respond after reconnect returned ' + JSON.stringify(respond));
   const closed = await phone2.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === approval.pendingId, 25000).catch(() => undefined);
@@ -1142,14 +1236,14 @@ scenario('r4', 'R4 approval arbitration: desktop-first -> durable outcome; mobil
     approvalA = await waitApprovalFrame(mobile, mobileMark, 120000);
   }
   const waterfallA = await waitAfter(desktop, desktopMark, (frame) => frame.type === 'waterfall' && frame.event === 'approval/request', 30000, 'desktop approval waterfall');
-  assertStep('r4/same-event-both-clients', waterfallA.eventId === approvalA._eventId || waterfallA.eventId !== undefined, 'mobile pendingId=' + approvalA.pendingId + ' desktop eventId=' + waterfallA.eventId);
+  const debugA = await adminDebug();
+  const liveA = (debugA.pending && debugA.pending.live ? debugA.pending.live : []).find((entry) => entry.pendingId === approvalA.pendingId);
+  assertStep('r4/same-event-both-clients', liveA !== undefined && liveA.eventId === waterfallA.eventId, 'mobile pendingId=' + approvalA.pendingId + ' maps to eventId=' + (liveA && liveA.eventId) + '; desktop waterfall eventId=' + waterfallA.eventId);
   const desktopAnswerA = await desktop.answer(waterfallA.eventId, 'allowed-once');
   evidence('r4: desktop answered first', { eventId: waterfallA.eventId, desktopHttp: desktopAnswerA });
   const closedA = await mobile.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === approvalA.pendingId, 20000).catch(() => undefined);
-  assertStep('r4/desktop-first-outcome', closedA !== undefined && (closedA.reason === 'settled' || closedA.reason === 'closed-unconfirmed'), 'mobile outcome after desktop answered first: reason=' + (closedA && closedA.reason) + ' outcome=' + JSON.stringify(closedA && closedA.outcome));
-  if (closedA && closedA.reason === 'settled') {
-    assertStep('r4/desktop-first-durable-value', closedA.outcome && closedA.outcome.value === 'allowed-once', 'settled outcome=' + JSON.stringify(closedA.outcome));
-  }
+  assertStep('r4/desktop-first-settled', closedA !== undefined && closedA.reason === 'settled', 'desktop answered first: mobile must get a durable settled, not a guessed outcome; reason=' + (closedA && closedA.reason));
+  assertStep('r4/desktop-first-durable-value', closedA !== undefined && closedA.outcome && closedA.outcome.value === 'allowed-once', 'settled outcome=' + JSON.stringify(closedA && closedA.outcome));
   try { await collectUntil(() => sub.frames, (frames) => turnEnded(frames), 150000); } catch { progress('r4: first turn/end not observed'); }
 
   // --- mobile answers first --------------------------------------------------
@@ -1183,27 +1277,245 @@ scenario('r4', 'R4 approval arbitration: desktop-first -> durable outcome; mobil
   return { eventIdA: waterfallA.eventId, eventIdB: waterfallB.eventId, closedAReason: closedA && closedA.reason, closedBReason: closedB && closedB.reason };
 });
 
-scenario('r6', 'R6 LAN revocation: active WS closed, reconnect rejected, other device unaffected', async (ctx) => {
+scenario('q1-open', 'q1 open question: waterfall answer -> durable settled, pending/list cleared', async (ctx) => {
+  const mobile = ctx.mobile;
+  const sessionId = await createSession(mobile, 'q1-open');
+  const sub = await mobile.subscribe(sessionId);
+  let mark = mobile.frames.length;
+  await sendPrompt(mobile, sessionId, PROMPT_QUESTION_DEFAULT, newRequestId('q1-open'));
+  let question;
+  try {
+    question = await waitQuestionFrame(mobile, mark, 120000);
+  } catch {
+    mark = mobile.frames.length;
+    await sendPrompt(mobile, sessionId, PROMPT_QUESTION_DEFAULT_RETRY, newRequestId('q1-open-retry'));
+    question = await waitQuestionFrame(mobile, mark, 120000);
+  }
+  evidence('q1-open: question/request', { pendingId: question.pendingId, callId: question.callId, phase: question.phase, answerPath: question.answerPath, questions: question.questions });
+  assertStep('q1-open/frame', question.phase === 'open' && question.answerPath === 'waterfall' && typeof question.callId === 'string' && question.callId.length > 0, 'open watermark question with callId=' + question.callId);
+  const respond = await mobile.req('question/respond', { pendingId: question.pendingId, answers: [{ id: 'q1', selected: ['A'] }] }, 20000);
+  assertStep('q1-open/submitted', respond && respond.submitted === true, 'question/respond returned ' + JSON.stringify(respond));
+  const closed = await mobile.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === question.pendingId, 30000).catch(() => undefined);
+  assertStep('q1-open/settled', closed !== undefined && closed.reason === 'settled', 'question closed with reason=' + (closed && closed.reason));
+  const answerValues = closed && closed.outcome && closed.outcome.value && Array.isArray(closed.outcome.value.answers) ? closed.outcome.value.answers : [];
+  assertStep('q1-open/durable-answers', answerValues.length === 1 && answerValues[0].id === 'q1' && answerValues[0].selected[0] === 'A', 'settled outcome carries the durable answer batch: ' + JSON.stringify(answerValues));
+  const pendingList = await mobile.req('pending/list', {});
+  assertStep('q1-open/not-listed', !pendingList.items.some((item) => item.pendingId === question.pendingId), 'settled question no longer appears in pending/list (' + pendingList.items.length + ' items)');
+  try { await collectUntil(() => sub.frames, (frames) => turnEnded(frames), 120000); } catch { progress('q1-open: turn/end not observed within timeout'); }
+  await mobile.unsubscribe(sub);
+  return { pendingId: question.pendingId, callId: question.callId, closedReason: closed.reason, answers: answerValues };
+});
+
+scenario('q1-continued', 'q1 timed question: open -> continued migration, answer via userQuestions.answer, durable settled', async (ctx) => {
+  const mobile = ctx.mobile;
+  const sessionId = await createSession(mobile, 'q1-continued');
+  const sub = await mobile.subscribe(sessionId);
+  let mark = mobile.frames.length;
+  await sendPrompt(mobile, sessionId, PROMPT_QUESTION_TIMEOUT1, newRequestId('q1-continued'));
+  let question;
+  try {
+    question = await waitQuestionFrame(mobile, mark, 120000);
+  } catch {
+    mark = mobile.frames.length;
+    await sendPrompt(mobile, sessionId, PROMPT_QUESTION_TIMEOUT1_RETRY, newRequestId('q1-continued-retry'));
+    question = await waitQuestionFrame(mobile, mark, 120000);
+  }
+  assertStep('q1-continued/frame-open', question.phase === 'open' && typeof question.callId === 'string', 'timed question opened with wait.callId=' + question.callId);
+  const continued = await mobile.waitFor((frame) => frame.t === 'question/request' && frame.pendingId === question.pendingId && frame.phase === 'continued', 120000).catch(() => undefined);
+  assertStep('q1-continued/migrated', continued !== undefined && continued.answerPath === 'answer', 'same pendingId migrated open -> continued after the 1s timed wait expired');
+  const pendingList = await mobile.req('pending/list', {});
+  const listed = pendingList.items.find((item) => item.pendingId === question.pendingId);
+  assertStep('q1-continued/listed-as-continued', listed !== undefined && listed.phase === 'continued' && listed.answerPath === 'answer', 'pending/list reports phase=continued/answerPath=answer');
+  const respond = await mobile.req('question/respond', { pendingId: question.pendingId, answers: [{ id: 'q1', selected: ['B'] }] }, 20000);
+  assertStep('q1-continued/queued', respond && respond.submitted === true && (respond.settleState === 'queued' || respond.settleState === 'settled'), 'continued answer accepted: ' + JSON.stringify(respond));
+  const closed = await mobile.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === question.pendingId, 40000).catch(() => undefined);
+  assertStep('q1-continued/settled', closed !== undefined && closed.reason === 'settled', 'continued answer eventually settled from durable evidence; reason=' + (closed && closed.reason));
+  const after = await mobile.req('pending/list', {});
+  assertStep('q1-continued/not-listed', !after.items.some((item) => item.pendingId === question.pendingId), 'settled continued question removed from pending/list');
+  try { await collectUntil(() => sub.frames, (frames) => turnEnded(frames), 120000); } catch { progress('q1-continued: turn/end not observed within timeout'); }
+  await mobile.unsubscribe(sub);
+  return { pendingId: question.pendingId, callId: question.callId, closedReason: closed.reason };
+});
+
+scenario('pair-race', 'concurrent pairing: 8 same-device claims -> one binding/certificate; two devices -> one winner', async (ctx) => {
+  const adminInfo = await adminJson('/info');
+  const issued = await adminJson('/pair/new');
+  const device = await generateEd25519Identity();
+  const deviceId = await deriveDeviceId(device.publicKey);
+  const responses = await Promise.all(Array.from({ length: 8 }, () => claimWithDevice(adminInfo, device, issued)));
+  const successes = responses.filter((response) => response.status === 200 && response.json && response.json.certificate);
+  assertStep('pair-race/same-device-all-succeed', successes.length === 8, '8 concurrent same-device claims: HTTP 200 count=' + successes.length + ' statuses=' + JSON.stringify(responses.map((response) => response.status)));
+  const bindingIds = new Set(successes.map((response) => response.json.binding.bindingId));
+  const signatures = new Set(successes.map((response) => response.json.certificate.sig.sig));
+  assertStep('pair-race/same-device-one-binding', bindingIds.size === 1, 'all responses returned one bindingId (' + [...bindingIds].join(',') + ')');
+  assertStep('pair-race/same-device-one-certificate', signatures.size === 1, 'all responses returned the same certificate signature');
+  const bindingsAfterSame = await adminBindings();
+  const deviceBindings = bindingsAfterSame.items.filter((item) => item.deviceId === deviceId);
+  assertStep('pair-race/store-one-binding', deviceBindings.length === 1, 'admin/bindings shows exactly one binding for the device (got ' + deviceBindings.length + ')');
+
+  const issued2 = await adminJson('/pair/new');
+  const deviceA = await generateEd25519Identity();
+  const deviceB = await generateEd25519Identity();
+  const [responseA, responseB] = await Promise.all([claimWithDevice(adminInfo, deviceA, issued2), claimWithDevice(adminInfo, deviceB, issued2)]);
+  const winnerCount = [responseA, responseB].filter((response) => response.status === 200).length;
+  const loser = responseA.status === 200 ? responseB : responseA;
+  const loserCode = loser.json && loser.json.error ? loser.json.error.code : undefined;
+  assertStep('pair-race/different-devices-one-winner', winnerCount === 1, 'two devices racing one code: winners=' + winnerCount + '; loser HTTP=' + loser.status + ' code=' + loserCode);
+  const bindingsAfterRace = await adminBindings();
+  const winnerDeviceId = responseA.status === 200 ? await deriveDeviceId(deviceA.publicKey) : await deriveDeviceId(deviceB.publicKey);
+  const winnerBindings = bindingsAfterRace.items.filter((item) => item.deviceId === winnerDeviceId);
+  assertStep('pair-race/different-devices-one-binding', winnerBindings.length === 1, 'the winning device has exactly one binding');
+  return { sameDeviceResponses: responses.length, bindingId: [...bindingIds][0], differentDeviceLoser: loserCode ?? loser.status };
+});
+
+scenario('multi-device', 'multi-device pending: broadcast to two phones, one answer settles both; revoke notifies only that device', async (ctx) => {
+  const mobileA = ctx.mobile;
+  const adminInfo = await adminJson('/info');
+  const second = await pairDevice(adminInfo);
+  const phoneB = new MobileClient(second, 'phone-B');
+  await phoneB.connect();
+  const sessionId = await createSession(mobileA, 'multi-device');
+  const subA = await mobileA.subscribe(sessionId);
+  const subB = await phoneB.subscribe(sessionId);
+  let markA = mobileA.frames.length;
+  let markB = phoneB.frames.length;
+  await sendApprovalPrompt(mobileA, sessionId, false);
+  let approval;
+  try {
+    approval = await waitApprovalFrame(mobileA, markA, 120000);
+  } catch {
+    markA = mobileA.frames.length;
+    markB = phoneB.frames.length;
+    await sendApprovalPrompt(mobileA, sessionId, true);
+    approval = await waitApprovalFrame(mobileA, markA, 120000);
+  }
+  const frameB = await waitAfter(phoneB, markB, (frame) => frame.t === 'approval/request' && frame.pendingId === approval.pendingId, 15000, 'phone-B approval').catch(() => undefined);
+  assertStep('multi-device/broadcast-to-both', frameB !== undefined, 'same pendingId broadcast to both online devices');
+  const answered = await phoneB.req('approval/respond', { pendingId: approval.pendingId, value: 'allowed-once' }, 20000);
+  assertStep('multi-device/one-answer-submitted', answered && answered.submitted === true, 'phone-B answer submitted: ' + JSON.stringify(answered));
+  const closedA = await mobileA.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === approval.pendingId, 25000).catch(() => undefined);
+  const closedB = await phoneB.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === approval.pendingId, 25000).catch(() => undefined);
+  assertStep('multi-device/both-settled', closedA !== undefined && closedA.reason === 'settled' && closedB !== undefined && closedB.reason === 'settled', 'both devices see the durable settled outcome (A=' + (closedA && closedA.reason) + ', B=' + (closedB && closedB.reason) + ')');
+
+  // Second pending: revoke B (keep sockets open for the check) -> only B gets interaction/closed revoked; A can still answer.
+  markA = mobileA.frames.length;
+  markB = phoneB.frames.length;
+  await sendApprovalPrompt(mobileA, sessionId, false);
+  let approval2;
+  try {
+    approval2 = await waitApprovalFrame(mobileA, markA, 120000);
+  } catch {
+    markA = mobileA.frames.length;
+    markB = phoneB.frames.length;
+    await sendApprovalPrompt(mobileA, sessionId, true);
+    approval2 = await waitApprovalFrame(mobileA, markA, 120000);
+  }
+  await waitAfter(phoneB, markB, (frame) => frame.t === 'approval/request' && frame.pendingId === approval2.pendingId, 15000, 'phone-B second approval').catch(() => undefined);
+  await adminPost('/revoke', { bindingId: second.certificate.bindingId, closeConnections: false });
+  const revokedNotice = await waitAfter(phoneB, markB, (frame) => frame.t === 'interaction/closed' && frame.pendingId === approval2.pendingId, 15000, 'phone-B revoked notice').catch(() => undefined);
+  assertStep('multi-device/revoked-device-notified', revokedNotice !== undefined && revokedNotice.reason === 'revoked', 'revoked device got interaction/closed revoked for its pending');
+  const listA = await mobileA.req('pending/list', {});
+  assertStep('multi-device/pending-kept-for-other-device', listA.items.some((item) => item.pendingId === approval2.pendingId), 'pending stays live for the other device');
+  const perRequest = await phoneB.req('session/list', {}, 15000).then((value) => ({ ok: true, value }), (error) => ({ code: error.code }));
+  assertStep('multi-device/revoked-per-request', perRequest.code === 'auth/binding-revoked', 'revoked device request rejected before execution: ' + JSON.stringify(perRequest.code));
+  const closedB2 = await waitSocketClosed(phoneB, 10000);
+  assertStep('multi-device/revoked-socket-closed', closedB2 !== undefined && closedB2.code === 4001, 'revoked socket closed with 4001: ' + JSON.stringify(closedB2));
+  const answeredByA = await mobileA.req('approval/respond', { pendingId: approval2.pendingId, value: 'allowed-once' }, 20000);
+  assertStep('multi-device/other-device-can-answer', answeredByA && answeredByA.submitted === true, 'device A answered the pending the revoked device lost');
+  const closedA2 = await mobileA.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === approval2.pendingId, 25000).catch(() => undefined);
+  assertStep('multi-device/other-device-settled', closedA2 !== undefined && closedA2.reason === 'settled', 'device A got the durable settled outcome');
+  await mobileA.unsubscribe(subA);
+  await phoneB.unsubscribe(subB).catch(() => undefined);
+  phoneB.close();
+  return { firstPending: approval.pendingId, secondPending: approval2.pendingId };
+});
+
+scenario('r6', 'R6 LAN revocation: protocol §8.5 P1 conditions 1-5 (+ client behavior note)', async (ctx) => {
   const mobile = ctx.mobile;
   const adminInfo = await adminJson('/info');
   const second = await pairDevice(adminInfo);
   const phoneB = new MobileClient(second, 'phone-B');
   await phoneB.connect();
-  const mark = phoneB.frames.length;
-  await adminPost('/revoke', { bindingId: second.certificate.bindingId });
-  const revokedFrame = await waitAfter(phoneB, mark, (frame) => frame.t === 'binding/revoked', 10000, 'binding/revoked frame').catch(() => undefined);
-  await sleep(400);
-  assertStep('r6/revoked-frame', revokedFrame !== undefined && revokedFrame.bindingId === second.certificate.bindingId, 'revoked phone received binding/revoked and WS close code=' + JSON.stringify(phoneB.closedInfo));
-  assertStep('r6/active-ws-closed', phoneB.closedInfo !== undefined && phoneB.closedInfo.code === 4001, 'active WS ended with 4001 revoked, got ' + JSON.stringify(phoneB.closedInfo));
+  const sessionId = await createSession(mobile, 'r6');
+  const sub = await mobile.subscribe(sessionId);
+  let markA = mobile.frames.length;
+  await sendApprovalPrompt(mobile, sessionId, false);
+  let approval;
+  try {
+    approval = await waitApprovalFrame(mobile, markA, 120000);
+  } catch {
+    markA = mobile.frames.length;
+    await sendApprovalPrompt(mobile, sessionId, true);
+    approval = await waitApprovalFrame(mobile, markA, 120000);
+  }
 
+  // §8.5 #1: record is live before revocation.
+  const before = await adminBindings();
+  const beforeBinding = before.items.find((item) => item.bindingId === second.certificate.bindingId);
+  assertStep('r6/binding-live-before', beforeBinding !== undefined && beforeBinding.revokedAt === null && beforeBinding.authEpoch === 1, 'binding before revoke: ' + JSON.stringify(beforeBinding));
+
+  // Revoke B without closing its socket (diagnostic flag) to exercise #4/#5 deterministically.
+  const markB = phoneB.frames.length;
+  const revoked = await adminPost('/revoke', { bindingId: second.certificate.bindingId, closeConnections: false });
+  evidence('r6: revoke response', revoked);
+  const revokedFrame = await waitAfter(phoneB, markB, (frame) => frame.t === 'binding/revoked', 10000, 'binding/revoked').catch(() => undefined);
+  assertStep('r6/binding-revoked-frame', revokedFrame !== undefined && revokedFrame.bindingId === second.certificate.bindingId, 'revoked phone received binding/revoked');
+  assertStep('r6/frame-auth-epoch', revokedFrame !== undefined && revokedFrame.authEpoch === beforeBinding.authEpoch + 1, 'binding/revoked carries the new authEpoch=' + (revokedFrame && revokedFrame.authEpoch) + ' (was ' + beforeBinding.authEpoch + ')');
+
+  // §8.5 #4 and #5: a still-open revoked socket cannot execute anything; an
+  // interaction answer returns interaction/revoked, other reqs get auth/binding-revoked.
+  const answerAfterRevoke = await phoneB.req('approval/respond', { pendingId: approval.pendingId, value: 'allowed-once' }, 15000).then((value) => ({ ok: true, value }), (error) => ({ code: error.code }));
+  assertStep('r6/revoked-answer-interaction-revoked', answerAfterRevoke.code === 'interaction/revoked', 'answer attempt after revocation: ' + JSON.stringify(answerAfterRevoke));
+  const closedByPerRequest = await waitSocketClosed(phoneB, 10000);
+  assertStep('r6/per-request-check-closes', closedByPerRequest !== undefined && closedByPerRequest.code === 4001, 'revoked still-open socket was closed by the per-request check: ' + JSON.stringify(closedByPerRequest));
+
+  // §8.5 #2: reconnect is rejected with auth/binding-revoked.
   const phoneB2 = new MobileClient(second, 'phone-B2');
   const reconnectError = await phoneB2.connect().then(() => undefined, (error) => error);
-  assertStep('r6/reconnect-rejected', reconnectError !== undefined, 'reconnect with revoked binding rejected: ' + String(reconnectError && reconnectError.message).slice(0, 300));
-  const stillOk = await mobile.req('session/list', {}, 20000);
-  assertStep('r6/other-device-unaffected', stillOk && Array.isArray(stillOk.items), 'device A still authenticated after device B revocation');
+  assertStep('r6/reconnect-rejected', reconnectError !== undefined && reconnectError.code === 'auth/binding-revoked', 'reconnect error code=' + (reconnectError && reconnectError.code));
+
+  // §8.5 #1: the record reflects revocation + incremented epoch.
+  const after = await adminBindings();
+  const afterBinding = after.items.find((item) => item.bindingId === second.certificate.bindingId);
+  assertStep('r6/binding-record-updated', afterBinding !== undefined && afterBinding.revokedAt !== null && afterBinding.authEpoch === beforeBinding.authEpoch + 1, 'binding after revoke: ' + JSON.stringify(afterBinding));
+
+  // §8.5 #3 + #5: a second device with a live pending gets the pending revoked
+  // notice and a proactive 4001 close; the pending stays valid for other devices.
+  const third = await pairDevice(adminInfo);
+  const phoneC = new MobileClient(third, 'phone-C');
+  await phoneC.connect();
+  const frameC = await phoneC.waitFor((frame) => frame.t === 'approval/request' && frame.pendingId === approval.pendingId, 15000, 'phone-C pending snapshot').catch(() => undefined);
+  assertStep('r6/pending-delivered-to-C', frameC !== undefined, 'second device received the live pending on connect');
+  const markC = phoneC.frames.length;
+  await adminPost('/revoke', { bindingId: third.certificate.bindingId });
+  const noticeC = await waitAfter(phoneC, markC, (frame) => frame.t === 'interaction/closed' && frame.pendingId === approval.pendingId, 10000, 'phone-C revoked notice').catch(() => undefined);
+  assertStep('r6/pending-revoked-notice', noticeC !== undefined && noticeC.reason === 'revoked', 'revoked device received interaction/closed revoked for its pending');
+  const closeC = await waitSocketClosed(phoneC, 10000);
+  assertStep('r6/revoked-socket-closed-4001', closeC !== undefined && closeC.code === 4001, 'proactive close of the revoked socket: ' + JSON.stringify(closeC));
+
+  // Other devices keep their pending and can still answer/settle.
+  const listA = await mobile.req('pending/list', {});
+  assertStep('r6/other-device-pending-kept', listA.items.some((item) => item.pendingId === approval.pendingId), 'pending remains for device A');
+  const answerA = await mobile.req('approval/respond', { pendingId: approval.pendingId, value: 'allowed-once' }, 20000);
+  assertStep('r6/other-device-answer', answerA && answerA.submitted === true, 'device A answer submitted');
+  const closedA = await mobile.waitFor((frame) => frame.t === 'interaction/closed' && frame.pendingId === approval.pendingId, 25000).catch(() => undefined);
+  assertStep('r6/other-device-settled', closedA !== undefined && closedA.reason === 'settled', 'device A got the durable settled outcome');
+
+  const evidenceTable = {
+    condition1_record_revoked_epoch_incremented: { revokedAt: afterBinding && afterBinding.revokedAt, authEpoch: afterBinding && afterBinding.authEpoch },
+    condition2_reconnect_rejected: reconnectError && reconnectError.code,
+    condition3_active_ws_closed: closeC,
+    condition4_per_request_denied: { answerCode: answerAfterRevoke.code, socketCode: closedByPerRequest && closedByPerRequest.code },
+    condition5_pending_revoked: { notice: noticeC && noticeC.reason, answerAfterRevoke: answerAfterRevoke.code },
+    condition6_7_gateway: 'P3 only',
+    condition8_client_behavior: 'simulated phone received binding/revoked + 4001 and did not auto-reconnect; App-side credential clearing is P2',
+  };
+  evidence('r6: protocol §8.5 P1 evidence table', evidenceTable);
+  await mobile.unsubscribe(sub);
   phoneB.close();
   phoneB2.close();
-  return { revokedBinding: second.certificate.bindingId, closeCode: phoneB.closedInfo && phoneB.closedInfo.code };
+  phoneC.close();
+  return evidenceTable;
 });
 
 scenario('r5', 'R5 DSH restart: hostBootId changes, persisted identity survives, stale pending ids invalid', async (ctx) => {

@@ -95,8 +95,31 @@ export class PairingManager {
     return { code: formatPairCode(normalizedCode), normalizedCode, codeHash, expiresAt };
   }
 
-  /** Claim one code. Throws BridgeError for every protocol failure. */
+  private claimChain: Promise<void> = Promise.resolve();
+
+  /**
+   * Claim one code. Throws BridgeError for every protocol failure.
+   *
+   * Claims are serialized per manager instance (single bridge process) AND each
+   * store transition re-validates the record, so concurrent claims can never
+   * create more than one binding:
+   *   - same device: first caller transitions available -> claiming (reserving a
+   *     bindingId), signs, finalizes; later callers see claiming/claimed and get
+   *     the same certificate (duplicate:true);
+   *   - different device: only the first can transition; others get invalid/used.
+   * A crash after claiming but before signing is resumable with the same
+   * bindingId (signing failure leaves the record in claiming).
+   */
   async claim(input: PairingClaimInput, sourceIp: string): Promise<PairingClaimResult> {
+    const run = this.claimChain.then(() => this.claimSerialized(input, sourceIp));
+    this.claimChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async claimSerialized(input: PairingClaimInput, sourceIp: string): Promise<PairingClaimResult> {
     const now = this.now();
     if (!this.allowAttempt(sourceIp, now)) throw new BridgeError("auth/pairing-rate-limited");
     const normalized = normalizePairCode(input.code);
@@ -130,58 +153,64 @@ export class PairingManager {
       this.recordFailure(sourceIp, now);
       throw new BridgeError("auth/pairing-code-invalid", "claim proof did not verify");
     }
-
     const codeHash = await hashCode(normalized);
-    const data = this.store.current;
-    const existing = data.pairings[codeHash];
-    if (existing === undefined) {
-      this.recordFailure(sourceIp, now);
-      throw new BridgeError("auth/pairing-code-invalid");
-    }
-    if (existing.state === "expired" || (existing.state === "available" && existing.expiresAt <= now)) {
-      await this.markExpired(codeHash);
-      this.recordFailure(sourceIp, now);
-      throw new BridgeError("auth/pairing-code-invalid");
-    }
-    if (existing.state === "claimed") {
-      if (existing.devicePubKey === input.device.pubKey && existing.claimedAt !== undefined && now - existing.claimedAt <= PAIR_CLAIMED_RETENTION_MS) {
-        return this.resultFromRecord(existing, input, true);
+
+    // Phase 1: one atomic decision. Reserves bindingId when transitioning to claiming.
+    type Decision =
+      | { kind: "invalid" }
+      | { kind: "used" }
+      | { kind: "result"; record: StoredPairing; duplicate: boolean }
+      | { kind: "claim"; record: StoredPairing; bindingId: string };
+    const decision = await this.store.mutate<Decision>((state) => {
+      const record = state.pairings[codeHash];
+      const decisionNow = this.now();
+      if (record === undefined) return { kind: "invalid" };
+      if (record.state === "expired" || (record.state === "available" && record.expiresAt <= decisionNow)) {
+        record.state = "expired";
+        return { kind: "invalid" };
       }
+      if (record.state === "claimed") {
+        if (
+          record.devicePubKey === input.device.pubKey &&
+          record.claimedAt !== undefined &&
+          decisionNow - record.claimedAt <= PAIR_CLAIMED_RETENTION_MS &&
+          record.certificate !== undefined &&
+          record.bindingId !== undefined
+        ) {
+          return { kind: "result", record, duplicate: true };
+        }
+        return { kind: "used" };
+      }
+      if (record.state === "claiming") {
+        if (record.devicePubKey !== input.device.pubKey) return { kind: "invalid" };
+        if (record.certificate !== undefined && record.bindingId !== undefined) {
+          return { kind: "result", record, duplicate: true };
+        }
+        if (record.bindingId === undefined) record.bindingId = newBindingId();
+        return { kind: "claim", record, bindingId: record.bindingId };
+      }
+      // available -> claiming: reserve claimId + bindingId in the SAME transaction.
+      record.state = "claiming";
+      record.claimId = "cl_" + b64urlEncode(crypto.getRandomValues(new Uint8Array(8)));
+      record.devicePubKey = input.device.pubKey;
+      record.deviceId = input.device.deviceId;
+      record.bindingId = newBindingId();
+      return { kind: "claim", record, bindingId: record.bindingId };
+    });
+    if (decision.kind === "invalid") {
+      this.recordFailure(sourceIp, now);
+      throw new BridgeError("auth/pairing-code-invalid");
+    }
+    if (decision.kind === "used") {
       this.recordFailure(sourceIp, now);
       throw new BridgeError("auth/pairing-code-used");
     }
-    if (existing.state === "claiming") {
-      if (existing.devicePubKey !== input.device.pubKey) {
-        this.recordFailure(sourceIp, now);
-        throw new BridgeError("auth/pairing-code-invalid");
-      }
-      if (existing.claimedAt !== undefined) {
-        return this.resultFromRecord(existing, input, true);
-      }
-      return this.finalizeClaim(codeHash, existing, input, now);
+    if (decision.kind === "result") {
+      this.clearFailures(input.device.deviceId);
+      return this.resultFromRecord(decision.record, input, decision.duplicate);
     }
 
-    // available -> claiming (single atomic transition), then sign the certificate.
-    const claimId = "cl_" + b64urlEncode(crypto.getRandomValues(new Uint8Array(8)));
-    const claimedPairing = await this.store.mutate((state) => {
-      const record = state.pairings[codeHash] as StoredPairing;
-      record.state = "claiming";
-      record.claimId = claimId;
-      record.devicePubKey = input.device.pubKey;
-      record.deviceId = input.device.deviceId;
-      return record;
-    });
-    return this.finalizeClaim(codeHash, claimedPairing, input, now);
-  }
-
-  private async finalizeClaim(codeHash: string, record: StoredPairing, input: PairingClaimInput, now: number): Promise<PairingClaimResult> {
-    // Idempotent resume: if a previous attempt already issued the certificate, return it.
-    if (record.certificate !== undefined && record.bindingId !== undefined && record.deviceId === input.device.deviceId) {
-      return this.resultFromRecord(record, input, true);
-    }
-    const data = this.store.current;
-    const devicePubKey = b64urlDecode(input.device.pubKey);
-    const bindingId = record.bindingId ?? newBindingId();
+    const bindingId = decision.bindingId;
     const issuedAt = now;
     const expiresAt = now + BINDING_CERT_TTL_MS;
     const body: BindingCertificateBody = {
@@ -199,39 +228,48 @@ export class PairingManager {
       issuedAt,
       expiresAt,
     };
+    // Signing is async and therefore outside the store transaction; the reserved
+    // bindingId makes a retry after a failed sign resume the same identity.
     const certificate = await signBindingCertificate(this.options.hostIdentity, body);
-    const deviceRecord: StoredDevice = {
-      deviceId: input.device.deviceId,
-      publicKey: input.device.pubKey,
-      name: input.device.platform,
-      platform: input.device.platform,
-      appVersion: input.device.appVersion,
-      createdAt: data.devices[input.device.deviceId]?.createdAt ?? now,
-    };
-    const bindingRecord: StoredBinding = {
-      bindingId,
-      deviceId: input.device.deviceId,
-      hostId: this.options.hostId,
-      role: "operator",
-      authEpoch: 1,
-      certificateExpiresAt: expiresAt,
-      authMode: "lan-local",
-      createdAt: now,
-    };
-    const finalized = await this.store.mutate((state) => {
-      const pairing = state.pairings[codeHash] as StoredPairing;
-      pairing.state = "claimed";
-      pairing.bindingId = bindingId;
-      pairing.claimedAt = now;
-      pairing.certificate = certificate;
-      state.devices[deviceRecord.deviceId] = deviceRecord;
-      state.bindings[bindingId] = bindingRecord;
-      return pairing;
+
+    const finalized = await this.store.mutate<{ record: StoredPairing; duplicate: boolean }>((state) => {
+      const record = state.pairings[codeHash];
+      if (record === undefined) throw new BridgeError("auth/pairing-code-invalid");
+      if (record.state === "claimed" && record.certificate !== undefined && record.bindingId !== undefined) {
+        return { record, duplicate: record.devicePubKey === input.device.pubKey };
+      }
+      if (record.state !== "claiming" || record.devicePubKey !== input.device.pubKey || record.bindingId !== bindingId) {
+        throw new BridgeError("auth/pairing-code-invalid");
+      }
+      record.state = "claimed";
+      record.claimedAt = this.now();
+      record.certificate = certificate;
+      const existingDevice = state.devices[input.device.deviceId];
+      state.devices[input.device.deviceId] = {
+        deviceId: input.device.deviceId,
+        publicKey: input.device.pubKey,
+        name: input.device.platform,
+        platform: input.device.platform,
+        appVersion: input.device.appVersion,
+        createdAt: existingDevice?.createdAt ?? this.now(),
+      };
+      if (state.bindings[bindingId] === undefined) {
+        const bindingRecord: StoredBinding = {
+          bindingId,
+          deviceId: input.device.deviceId,
+          hostId: this.options.hostId,
+          role: "operator",
+          authEpoch: 1,
+          certificateExpiresAt: expiresAt,
+          authMode: "lan-local",
+          createdAt: this.now(),
+        };
+        state.bindings[bindingId] = bindingRecord;
+      }
+      return { record, duplicate: false };
     });
     this.clearFailures(input.device.deviceId);
-    void finalized;
-    void serializeCertificateBody(body);
-    return this.resultFromRecord(finalized, input, false);
+    return this.resultFromRecord(finalized.record, input, finalized.duplicate);
   }
 
   private resultFromRecord(record: StoredPairing, input: PairingClaimInput, duplicate: boolean): PairingClaimResult {

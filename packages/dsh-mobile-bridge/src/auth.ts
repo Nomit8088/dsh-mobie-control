@@ -88,6 +88,32 @@ export async function verifyHello(input: HelloVerificationInput): Promise<Authen
   return { device, binding, certificateExpiresAt: binding.certificateExpiresAt };
 }
 
+/**
+ * Lightweight per-request authorization check (docs/protocol.md §8.3): every
+ * request must still see a live, non-revoked binding at the exact authEpoch the
+ * connection authenticated with. Runs before any method dispatch.
+ */
+export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch";
+export type AuthorizationResult =
+  | { ok: true; binding: StoredBinding; device: StoredDevice }
+  | { ok: false; code: AuthorizationFailureCode };
+
+export function checkConnectionAuthorization(
+  data: StoreData,
+  bindingId: string | undefined,
+  currentAuthEpoch: number | undefined,
+): AuthorizationResult {
+  if (bindingId === undefined) return { ok: false, code: "auth/unknown-binding" };
+  const binding = data.bindings[bindingId];
+  if (binding === undefined) return { ok: false, code: "auth/unknown-binding" };
+  if (binding.revokedAt !== undefined) return { ok: false, code: "auth/binding-revoked" };
+  const device = data.devices[binding.deviceId];
+  if (device === undefined) return { ok: false, code: "auth/unknown-binding" };
+  if (device.revokedAt !== undefined) return { ok: false, code: "auth/binding-revoked" };
+  if (currentAuthEpoch === undefined || binding.authEpoch !== currentAuthEpoch) return { ok: false, code: "auth/epoch-mismatch" };
+  return { ok: true, binding, device };
+}
+
 export function hostPublicKeyB64(hostIdentity: Ed25519Identity): string {
   return b64urlEncode(hostIdentity.publicKey);
 }

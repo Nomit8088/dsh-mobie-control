@@ -207,6 +207,8 @@ export interface InteractionClosedFrame {
 export interface BindingRevokedFrame {
   t: "binding/revoked";
   bindingId: string;
+  /** Authorization epoch after the revocation (docs/protocol.md §8.6). */
+  authEpoch: number;
   reason: "device-revoked" | "binding-revoked" | "auth-epoch-changed";
   at: number;
 }

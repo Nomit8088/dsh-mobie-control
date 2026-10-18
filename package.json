@@ -11,7 +11,8 @@
   "scripts": {
     "probe": "node tools/protocol-probe/probe.mjs",
     "typecheck": "tsc -p tsconfig.base.json --noEmit",
-    "probe:bridge": "node tools/bridge-probe/bridge-probe.mjs"
+    "probe:bridge": "node tools/bridge-probe/bridge-probe.mjs",
+    "test:unit": "node --test packages/dsh-mobile-bridge/test/*.test.mjs"
   },
   "dependencies": {
     "ws": "^8.22.0",

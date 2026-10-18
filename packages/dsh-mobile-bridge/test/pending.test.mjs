@@ -1,0 +1,133 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { PendingManager } from "../src/pending.ts";
+
+function createHarness() {
+  const frames = [];
+  const sent = [];
+  const answered = [];
+  let nextOutcome = true;
+  const manager = new PendingManager({
+    owner: { respond: async () => ({ ok: nextOutcome }) },
+    userQuestions: { answer: () => true },
+    sessions: {
+      projections: async () => ({ kind: "sequenced", asOfSeq: 10, values: { userQuestions: { active: [], settled: [] } } }),
+      resolveAgent: async () => ({ id: "s1" }),
+    },
+    broadcast: (frame) => frames.push(frame),
+    sendTo: (connection, frame) => sent.push({ connection, frame }),
+    log: () => undefined,
+  });
+  return {
+    manager,
+    frames,
+    sent,
+    answered,
+    setOwnerOutcome(value) { nextOutcome = value; },
+  };
+}
+
+const questionEvent = {
+  type: "waterfall",
+  event: "user-questions/request",
+  eventId: "evt-q1",
+  agentId: "s1",
+  request: {
+    questions: [{ id: "q1", question: "choose?", options: [{ label: "A" }, { label: "B" }] }],
+    wait: { callId: "call-q1", timed: true },
+  },
+};
+
+const toolResultPending = {
+  type: "tool/result",
+  seq: 20,
+  time: Date.now(),
+  data: { message: { toolCallId: "call-q1", content: [{ type: "text", text: JSON.stringify({ pending: true, callId: "call-q1", message: "pending" }) }] } },
+};
+
+const toolResultAnswers = {
+  type: "tool/result",
+  seq: 21,
+  time: Date.now(),
+  data: { message: { toolCallId: "call-q1", content: [{ type: "text", text: JSON.stringify({ answers: [{ id: "q1", selected: ["A"] }] }) }] } },
+};
+
+test("timed open question settles from tool/result answers and leaves pending/list", () => {
+  const harness = createHarness();
+  harness.manager.onWaterfall(questionEvent);
+  const listed = harness.manager.list();
+  assert.equal(listed.items.length, 1);
+  const pendingId = listed.items[0].pendingId;
+  harness.manager.onSessionEvent("s1", toolResultPending);
+  const migrated = harness.frames.filter((frame) => frame.t === "question/request" && frame.phase === "continued");
+  assert.equal(migrated.length, 1, "open -> continued must be broadcast");
+  harness.manager.onSessionEvent("s1", toolResultAnswers);
+  const closed = harness.frames.filter((frame) => frame.t === "interaction/closed" && frame.pendingId === pendingId);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].reason, "settled");
+  assert.deepEqual(closed[0].outcome, { value: { answers: [{ id: "q1", selected: ["A"] }] } });
+  assert.equal(harness.manager.list().items.length, 0, "settled question must leave pending/list");
+});
+
+test("legacy open question settles from the ask_user_question tool result when it has no wait.callId", () => {
+  const harness = createHarness();
+  harness.manager.onSessionEvent("s1", { type: "tool/call", seq: 10, time: Date.now(), data: { name: "ask_user_question", callId: "call-legacy", arguments: "{}" } });
+  harness.manager.onWaterfall({ type: "waterfall", event: "user-questions/request", eventId: "evt-q2", agentId: "s1", request: { questions: [{ id: "q1", question: "legacy?" }] } });
+  const item = harness.manager.list().items[0];
+  assert.equal(item.callId, "call-legacy", "bridge correlates the tool/call id for a legacy question");
+  const respondPromise = harness.manager.respond("d1", "b1", item.pendingId, "question", { answers: [{ id: "q1", selected: ["B"] }] });
+  return respondPromise.then((value) => {
+    assert.equal(value.submitted, true);
+    harness.manager.onSessionEvent("s1", { type: "tool/result", seq: 11, time: Date.now(), data: { message: { toolCallId: "call-legacy", content: [{ type: "text", text: JSON.stringify({ answers: [{ id: "q1", selected: ["B"] }] }) }] } } });
+    const closed = harness.frames.filter((frame) => frame.t === "interaction/closed" && frame.reason === "settled");
+    assert.equal(closed.length, 1);
+    assert.equal(harness.manager.list().items.length, 0);
+  });
+});
+
+test("continued answer settles from user-question-reply user/message", async () => {
+  const harness = createHarness();
+  harness.manager.onWaterfall(questionEvent);
+  harness.manager.onSessionEvent("s1", toolResultPending);
+  const item = harness.manager.list().items[0];
+  const value = await harness.manager.respond("d1", "b1", item.pendingId, "question", { answers: [{ id: "q1", selected: ["A"] }] });
+  assert.equal(value.settleState, "queued");
+  harness.manager.onSessionEvent("s1", {
+    type: "user/message",
+    seq: 22,
+    time: Date.now(),
+    data: { source: { kind: "user-question-reply", callId: "call-q1", outcome: "answered" }, content: [{ type: "text", text: JSON.stringify({ answers: [{ id: "q1", selected: ["A"] }] }) }] },
+  });
+  const closed = harness.frames.filter((frame) => frame.t === "interaction/closed" && frame.reason === "settled");
+  assert.equal(closed.length, 1);
+  assert.equal(harness.manager.list().items.length, 0);
+});
+
+test("answered-by-binding pending closes revoked; a later answer returns interaction/revoked", async () => {
+  const harness = createHarness();
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-a1", agentId: "s1", request: { toolName: "pwsh" } });
+  const item = harness.manager.list().items[0];
+  const submitted = await harness.manager.respond("d1", "b1", item.pendingId, "approval", { value: "allowed-once" });
+  assert.equal(submitted.settleState, "submitted");
+  harness.manager.onBindingRevoked("b1", []);
+  const closed = harness.frames.filter((frame) => frame.t === "interaction/closed" && frame.pendingId === item.pendingId);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].reason, "revoked");
+  await assert.rejects(
+    () => harness.manager.respond("d1", "b1", item.pendingId, "approval", { value: "allowed-once" }),
+    (error) => error.code === "interaction/revoked",
+  );
+});
+
+test("building revocation notifies the revoked device without closing pendings for other devices", () => {
+  const harness = createHarness();
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-a2", agentId: "s1", request: { toolName: "pwsh" } });
+  const item = harness.manager.list().items[0];
+  const connection = { id: "conn-b", send: () => true };
+  harness.manager.onDeviceRevoked("device-b", [connection]);
+  assert.equal(harness.sent.length, 1);
+  assert.equal(harness.sent[0].connection.id, "conn-b");
+  assert.equal(harness.sent[0].frame.reason, "revoked");
+  assert.equal(harness.manager.list().items.length, 1, "pending stays live for other devices");
+  assert.equal(harness.manager.list().items[0].pendingId, item.pendingId);
+});
