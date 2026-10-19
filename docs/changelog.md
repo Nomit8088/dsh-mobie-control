@@ -7,6 +7,78 @@
 ---
 ---
 
+## 2026-10-19 · P3 部署形态改为自托管 Gateway（Node.js + SQLite，纯公网 IP + 自签 pin）
+
+- 日期：2026-10-19（Asia/Shanghai）
+- 范围：**docs 与 README**；**无代码变更**，无 wire 语义变化
+- 触发：P3 方案讨论定稿——**一次绑定后按在线状态选电脑，不再扫码**；用户提供自有服务器并明确不用域名、不用 Quick Tunnel
+
+### 决策变更（文档层面）
+
+- **P3 Gateway 主方案由 Cloudflare Workers + DO 改为自托管 Node.js + SQLite**；Cloudflare 降为备选。
+- **不使用 Quick Tunnel**：临时域名每次重建都变，手机无法稳定找到电脑；要补齐需再加地址登记服务，复杂度更高。
+- **不使用域名**：端点固定为 `wss://<gateway-ip>:8443`；TLS 采用**自签证书 + SPKI pin**。
+  依据：Let's Encrypt IP 证书自 2026-01 起可用，但**有效期仅 160 小时**，续期运维成本高
+  （<https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability>）。
+- **端口 8443 独立监听**，不改动服务器现有 443/Caddy（`timonstack.cloud`）业务。
+- **凭据模型**：原「短期 JWT + refresh 轮换」改为 **session token（默认 12h）+ 设备签名续期**；
+  `relay/hello` 字段由 `jwt` 改为 `sessionToken`，其余帧名与语义不变。
+- **安全状态权威**：由「DO 单事务 + D1 单调投影」简化为**同一 SQLite 事务**。
+
+### 新增验收门
+
+- **R9 免重扫**：电脑重启、DSH 重启、App 重启、Wi-Fi↔4G 切换、电脑换局域网后，均不需要重新扫码。
+- **R6-gw / R7-gw / R8-gw**：网关侧吊销、多电脑隔离、网关重启与 uplink 重连。
+
+### 服务器实测结论（只读采集，未改动服务器）
+
+以 `ubuntu` 账户 SSH 只读检查（未部署、未改配置；密码不入库）：
+
+| 项 | 实测 |
+|---|---|
+| 系统/内核 | Ubuntu 24.04.4 LTS / 6.8.0-124 x86_64 |
+| CPU / 内存 | 4 vCPU / 3.6 GiB（可用约 2.3 GiB） |
+| 磁盘 | 59 GB，可用 23 GB |
+| 运行时 | Node.js 22.23.1、Docker 29.6.2、Caddy 2.11.4 |
+| 端口 | 22 / 80 / 443 已占用（Caddy）；**8443 空闲** |
+| 防火墙 | UFW active；放行 22/80/443/18000，**8443 待放行** |
+| 现有容器 | xiaozhi-esp32-server、redink-web、redink-worker、mysql |
+| 网卡出流量 | 46 天累计 3.73 GB ≈ **2.5 GB/月** |
+| 负载 | 0.09 / 0.04 / 0.01 |
+
+**容量评估**：腾讯云轻量**流量包只计出流量**（<https://cloud.tencent.com/document/product/1207/44368>）。
+按文本流式 5 KB/s 估算，重度使用（8 小时/天）约 **4.4 GB/月**，加现有基线仍在个位数 GB，相对 500 GB 余量充足；
+**5 Mbps 峰值带宽**是真正约束，且与现有语音容器共享，需实测。
+
+### 文档同步
+
+- **新增** `docs/p3-selfhost-gateway.md`：决策表、部署环境实测、组件模型、寻址与身份、连接流程、数据模型、
+  presence/重连/幂等、吊销、容量与流量预算、安全、运维、分期、待验证。
+- `docs/protocol.md`：§1.3/§2.1/§2.7/§3.3.1/§8.1/§10.6/§12 的传输、凭据、吊销权威表述按新方案修订；
+  `relay/hello` 字段名改为 `sessionToken`。
+- `docs/security.md`：§1/§2/§4.2/§6.3/§7/§9.3/§9.4/§12/§13 的托管方、存储分工、证书校验表述改为自托管主方案，
+  Cloudflare 段落标注为备选。
+- `docs/native-mobile-remote-design.md`：§0/§4.1/§4.8/§6/§7.1/§7.3/§8 的部署、分期、风险条目同步；
+  新增 R9 与 R8-gw 口径。
+- `docs/feature-matrix.md`：C4/C13/E3/E4b/R8 与 P3 里程碑描述同步。
+- `README.md`：架构图、认证、Gateway、进度与文档索引同步。
+
+### 兼容 / 迁移
+
+- **无代码与数据迁移**：P3 尚未实现，本次只改设计与文档。
+- P1/P2 的 LAN 路径、`mobile/v1` 业务帧、bridge 行为**均不受影响**。
+- 服务器侧**尚未做任何变更**（未放行 8443、未部署服务、未生成证书）。
+
+### 未验证（不得写成已实现）
+
+- 蜂窝/公司网络到该服务器的实际 RTT 与丢包；
+- 5 Mbps 与现有语音容器共存时的可用带宽；
+- 自签 + pin 在 Android 公网场景的握手成功率（P2 仅验证 LAN）；
+- SQLite 在长连接高频小写入下的写放大；
+- 云厂商安全组是否与 UFW 形成双层限制。
+
+---
+
 ## 2026-10-18 · P2 Android App LAN MVP（Expo/RN 客户端 + S29 reducer + 原生 pinned TLS/Ed25519 模块）
 
 - 日期：2026-10-18（收尾至 2026-10-19 凌晨）

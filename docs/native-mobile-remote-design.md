@@ -8,6 +8,7 @@
 > [implementation-facts.md](./implementation-facts.md)，含包名与行号）。**实现时以该版本源码为准**；
 > 版本不同先按 facts 文档复核，再改映射。
 >
+> P3 公网接入（自托管 Gateway、纯 IP、自签 pin）见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)。
 > 协议级细节（帧格式、认证、流状态、错误码、吊销）见 [protocol.md](./protocol.md)；
 > 安全模型与信任边界见 [security.md](./security.md)。
 
@@ -216,7 +217,7 @@ App ⇄(WSS)⇄ Gateway ⇄(outbound WSS)⇄ Worker ⇄(in-process)⇄ DSH Host 
 P0  协议事实验证（已完成，范围有限，见 p0 报告）
 P1  Host 适配原型：bridge 插件 + LAN 设备鉴权 + 断线恢复/幂等/审批提问竞争（Node 测试客户端闭环）
 P2  Android App LAN MVP：真人可用的聊天 + 审批 + 配对/切换基础
-P3  Cloudflare Gateway：4G、多电脑切换、小米推送、吊销闭环、DO 休眠验证
+P3  自托管 Gateway：4G、多电脑切换、小米推送、吊销闭环、网关重启恢复
 P4  增强：附件/搜索/fork、E2EE、托盘/自启、上架
 ```
 
@@ -230,7 +231,7 @@ P4  增强：附件/搜索/fork、E2EE、托盘/自启、上架
 |---|---|---|
 | **Host 插件** `packages/dsh-mobile-bridge` | `mobile/v1` 服务端：LAN TLS 监听、配对/设备注册、会话适配（`ctx.sessionController`）、事件流、审批/提问转发、内部 loopback 官方 owner 客户端、设备吊销 | TS + Cordis；peerDeps `@deepseek-ai/dsh-*` |
 | **Worker / uplink**（首期内嵌插件） | 主动连 Gateway；本机 enroll；presence 上报；开机自启/托盘后置 | 先插件内；后 Tauri 2 / `dshc` |
-| **Gateway** | 单用户自托管：worker enrollment、配对、presence、帧转发、推送、限流；**无账号** | **Cloudflare Workers + Durable Objects + D1 + KV(仅缓存)**；本地 `wrangler dev`；备选 Node+Postgres |
+| **Gateway** | 单用户自托管：worker enrollment、配对、presence、帧转发、推送、限流；**无账号** | **Node.js 单进程 + SQLite（主方案，纯公网 IP + 自签 pin）**；备选 Cloudflare Workers + DO + D1 |
 | **手机 App** `apps/mobile` | 原生 UI、电脑列表/切换、会话聊天、审批/提问、推送、安全存储 | Expo/RN + TS；见 §5 |
 | **协议包** `packages/mobile-protocol` | 全系统唯一协议真相源（类型、codec、版本协商、错误码） | 纯 TS，不依赖 Node/DOM |
 
@@ -518,23 +519,26 @@ Host 插件「需要人决策」事件（approval/question）
   ⇒ 不得宣称「帧已加密 = 端到端」「Gateway 无法读取」；「Gateway 不持久化内容」只是保留策略。
 - **P1（LAN 直连）**：TLS 1.2+，自签证书 + 二维码 SPKI 指纹固定；设备认证用绑定证书 + 挑战签名；
   不暴露官方 Web API。
-- **P3（Gateway）**：WSS/TLS；手机 TLS 对端是 Gateway，按公网 CA 校验（不能拿主机 LAN 证书指纹去校），
-  主机身份仍由 `hostPubKey` + `hostProof` 保证；设备短期 JWT + refresh；worker uplink 用 enrollment
-  credential；Gateway 只按 binding 转发，不解析业务；管理接口用 admin/enroll Secrets。
+- **P3（Gateway）**：WSS/TLS；手机 TLS 对端是 Gateway，**固定 Gateway 自签证书 SPKI（gateway pin）**
+  （不能拿主机 LAN 证书指纹去校）；主机身份仍由 `hostPubKey` + `hostProof` 保证；设备用 session token +
+  设备签名续期；worker uplink 用接入码换取的 worker 凭据；Gateway 只按 binding 转发，不解析业务；
+  管理接口只监听 loopback。
 - **最小权限**：bridge 方法白名单；默认不暴露 terminal/settings/plugin-manager；角色在 bridge 侧强制。
 - **防重放**：每连接 nonce + 请求 id；P3 会话 generation/authEpoch；配对码一次性+限时+限速+原子核销。
 - **审计**：bridge 记录「哪台设备何时调用了什么方法/审批」；桌面端可查看/踢出；Gateway 记录连接/吊销审计。
-- **E2EE（P4 才做）**：若未来要求 Gateway 不可读，必须：二维码包含 **Worker 身份公钥/指纹**，
+- **E2EE（P4 才做）**：若未来要求 Gateway 不可读，必须：二维码包含 **Gateway 身份公钥/指纹**，
   设备固定该指纹；设计认证握手（如 Noise IK / 签名临时 ECDH）与密钥确认；Gateway 无法替换公钥；
   端点做会话代次/nonce 重放检测。手填短码不足以认证双方身份。
 - **合规**：应用商店说明「远程控制用户自己的电脑、代码执行发生在用户主机上」；隐私政策明确中转保留策略。
 
-### 4.8 部署：Cloudflare 优先
+### 4.8 部署：自托管 Node.js + SQLite（主方案）／Cloudflare（备选）
 
-**决策：Gateway 首选 Cloudflare**（用户提供配置前可本地 `wrangler dev`，不需要 CF 账号）。
+**决策（2026-10-19 修订）：P3 Gateway 首选自托管 Node.js + SQLite（纯公网 IP，自签 + pin）。**
+**Cloudflare Workers + DO 降为备选**，**不使用 Quick Tunnel**。完整设计见
+[p3-selfhost-gateway.md](./p3-selfhost-gateway.md)。以下 Cloudflare 段落保留为备选方案参考。
 **状态权威必须纠正**：KV 是最终一致存储，不能承担一次性核销/鉴权版本/限流计数。
 
-| 角色 | Cloudflare 组件 | 说明 |
+| 角色 | Cloudflare 组件（**备选方案**） | 说明 |
 |---|---|---|
 | Worker 入口 | Cloudflare Workers | `https://gw.<domain>/`，HTTP 配对/管理 + WS upgrade |
 | 每 worker 实时连接 | **Durable Object**（每 worker 一个） | 持有该 worker 的 uplink WS + 已连接设备 WS，做帧转发/presence；**用 WebSocket Hibernation** |
@@ -542,7 +546,7 @@ Host 插件「需要人决策」事件（approval/question）
 | 权威安全状态 | **Durable Object storage** | 配对码签发/过期/尝试次数/**原子核销**；一次性 WS 票据核销；强一致限流计数 |
 | 持久事实 | **D1** | device/worker/binding/pushRegId/审计（管理查询/恢复）；不单独裁决权限 |
 | 缓存 | **KV（可选）** | 只放允许短暂旧值的公开元数据；**绝不放配对码/票据/鉴权版本** |
-| 推送凭据 | **Workers Secrets** | 小米 AppID/AppKey/AppSecret |
+| 推送凭据 | **服务器环境变量** | 小米 AppID/AppKey/AppSecret（不入库、不下发客户端） |
 | 定时 | **Cron Triggers** | 清理过期配对码/离线 presence |
 
 **DO 与 D1 的职责边界**
@@ -563,11 +567,11 @@ Host 插件「需要人决策」事件（approval/question）
   `auth/sync` 计算，默认 10 分钟、60s 续租）；电脑断公网 + Gateway 整机吊销时，租约到期即关闭 LAN 连接，
   避免「局域网永久可用」。`offline-lan` 显式降级模式不承诺该时限，UI 标「待同步」。
 
-**部署所需配置（后续你提供）**：CF 账号 + API Token（Workers/D1/KV 权限）、域名或 `*.workers.dev` 子域、
-Worker 路由（如 `gw.example.com`）、小米 AppID/AppKey/AppSecret。
+**部署所需配置（主方案，已定）**：服务器 `114.132.184.78`（Ubuntu 24.04，UFW 需放行 8443）、自签证书与 gateway pin、
+小米 AppID/AppKey/AppSecret。Cloudflare 备选方案另需 CF 账号 + API Token + 域名。
 
-**注意**：DO 有套餐/配额限制；Worker 有 CPU/时长限制；出站小米 API 需确认可用；国内延迟不可接受时退回
-Node Gateway + Cloudflare Tunnel（代码层存储/传输做适配器）。
+**注意**：主方案的约束是服务器 5 Mbps 峰值带宽与 500 GB/月出流量（文本场景实测余量充足，见
+[p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §10）以及 IP 可能变更；Cloudflare 备选的约束是 DO 配额与 Worker 限额。
 
 ### 4.9 可靠性模型（断线 / 幂等 / 多端竞争）
 
@@ -668,7 +672,7 @@ dsh-mobile/                       # monorepo（pnpm workspace）
 │  ├─ mobile-push-xiaomi/         # Expo config plugin + Android 原生模块（Mi Push SDK 封装，P3）
 │  └─ e2e/                        # 假手机 ⇄ Gateway ⇄ Worker ⇄ 真 DSH 冒烟（P2 起）
 ├─ apps/
-│  ├─ gateway/                    # Cloudflare Workers + DO + D1（本地 wrangler dev，P3）
+│  ├─ gateway/                    # Node.js + SQLite 自托管 Gateway（P3；设计见 p3-selfhost-gateway.md）
 │  └─ mobile/                     # Expo/RN App（只依赖 mobile-protocol + push module）
 ├─ tools/
 │  ├─ protocol-probe/             # P0 验证：Node 客户端直连官方协议（已完成，范围有限）
@@ -684,7 +688,7 @@ dsh-mobile/                       # monorepo（pnpm workspace）
    └─ p0-probe-report.md               # 阶段 0 验证报告
 ```
 
-- 依赖：Node 22+、pnpm；Gateway 用 Cloudflare Workers + DO + D1（本地 `wrangler dev`），KV 仅缓存。
+- 依赖：Node 22+、pnpm；Gateway 用 Node.js 单进程 + SQLite（纯公网 IP + 自签 pin）。
 - 备选 Gateway：Node + Postgres（Docker/cloudflared），存储与传输适配器可切换。
 - App 用 Expo SDK；Mi Push 需 dev build/EAS。
 - 插件发布：`dsh plugin --profile web add @your/dsh-mobile-bridge -w`（或本地 link）。
@@ -704,7 +708,7 @@ dsh-mobile/                       # monorepo（pnpm workspace）
 | **P0 · 协议事实验证** | Node 探针：v1 cookie、`/api` RPC、`$events` ready、空闲会话 follow snapshot、control baseline | 报告如实列出 ✅源码确认/✅已运行验证/⏳未验证；**不**宣称手机/审批/恢复已通过 | 本机 DSH |
 | **P1 · Host 适配原型** | `mobile-protocol` 类型；`dsh-mobile-bridge`（LAN TLS 监听、配对/设备证书、sessionController 适配、事件流、内部 owner 客户端转发审批/提问、设备吊销）；按 protocol 修正后的 assistant/pending 规则实现（revision/end.index/settlement、pending 发生身份、submitted/settled/closed-unconfirmed、bridge 在途幂等）；`tools/bridge-probe`（假手机） | 在真实 DSH 上跑通：发消息→收持久事件+assistant token→中途断网重连不丢/不重；assistant 每帧 revision+1/end.index/settlement 正确；approval/question 可答且结算状态不假成功；桌面+手机竞争双向取消；DSH 重启后旧卡片失效；吊销后旧 WS/旧凭据被拒（§7.2 的 R1–R5、R6-LAN） | DSH 0.2.1-rc.2；无需 CF/小米 |
 | **P2 · Android App LAN MVP** | Expo App：配对扫码、设备列表/LAN 两台电脑切换基础、会话列表/聊天/流式渲染/审批提问卡、断线恢复、凭据存储 | 真机完成「配对→列表→流式→发送→停止→审批/提问→断网恢复」；LAN 下两台电脑切换数据不串；视觉走查 | P1；Android 构建环境 |
-| **P3 · Cloudflare Gateway** | Workers+DO+D1：enrollment/配对/presence/帧转发/推送 provider；短期 JWT+refresh；跨网络多电脑切换完整；吊销闭环；DO 休眠验证 | 4G 可用；两台电脑（含外网）切换；小米推送审批；丢手机可吊销（存量 WS 关闭）；DO 休眠唤醒后身份/路由恢复（§7.2 的 R6、R8） | CF 账号/域名；小米配置 |
+| **P3 · 自托管 Gateway** | Node.js + SQLite：host 接入码/设备 session/配对/presence/帧转发/推送 provider；跨网络多电脑切换；吊销闭环；进程重启恢复 | 4G 可用；**一次绑定后免重扫（R9）**；两台电脑（含外网）切换；丢手机可吊销（存量 WS 关闭）；网关重启后身份/路由恢复（R8-gw） | 自有服务器（已有）；小米配置 |
 | **P4 · 增强** | 附件、搜索/fork、模型切换、通知动作、E2EE、托盘/自启、上架 | 按功能表逐项验收 | P2/P3 |
 
 ### 7.2 验收清单（必须全部覆盖）
@@ -720,7 +724,7 @@ dsh-mobile/                       # monorepo（pnpm workspace）
 6. **R6 吊销生效**：已连接手机被吊销后，旧 WS 与旧凭据无法继续操作；单 binding 与整机吊销行为符合定义；
    P3 gateway-managed LAN 在授权租约到期后关闭（或 offline-lan 明确标待同步）。
 7. **R7 多电脑隔离**：两台电脑切换时，凭据、缓存、流式状态、pending 不串。
-8. **R8 Gateway DO 休眠/重连**：DO 休眠唤醒、uplink 重连后身份与路由正确恢复；pending 重投/取消不丢；
+8. **R8 Gateway 重启/重连**：Gateway 进程重启、uplink 重连后身份与路由正确恢复；pending 重投/取消不丢；
    DO 单点提交、D1 单调投影、relay TLS 分支符合安全模型。
 
 ### 7.3 明确待验证（不得写成已实现）
@@ -757,13 +761,13 @@ dsh-mobile/                       # monorepo（pnpm workspace）
 | **pending 假成功/错误合并** | 手机显示「已批准」但实际未结算；两次审批被合成一次 | 每次发生一个 pendingId；`cancel` 不判原因；`settled` 必须有 durable 证据，否则 `closed-unconfirmed` |
 | **配对核销后发证失败** | 手机永久卡在「码已用」 | `available→claiming→claimed` 状态机；同设备重试接续原 claim |
 | **聊天展示直接裁剪事件** | compaction/replace 后重复消息或还原错误 | v1 传原始事件 + 结构字段不裁剪；手机 reducer；P2 前对拍 compaction/replace/工具结果 |
-| **P3 TLS 指纹分支错误** | relay 连接被主机 LAN `tlsFp` 误拒 | relay 校 Gateway CA + 主机 `hostPubKey` proof；LAN 才校 `tlsFp` |
-| **CF 安全状态双写** | D1/DO 版本冲突、旧镜像恢复旧权限 | DO 单事务唯一提交点；D1 单调幂等投影，旧值不能回退版本 |
-| **v1 无 E2EE、Gateway 可读** | 隐私/信任 | 明确书面说明；不宣称密码学保证；P4 再做 Worker 身份固定 + 认证握手 |
+| **P3 TLS 指纹分支错误** | relay 连接被主机 LAN `tlsFp` 误拒 | relay 校 **gateway pin** + 主机 `hostPubKey` proof；LAN 才校 `tlsFp` |
+| **安全状态双写** | 两个存储各自裁决、旧值恢复旧权限 | 自托管：SQLite 单库单事务唯一提交点；Cloudflare 备选：DO 事务 + D1 单调投影 |
+| **v1 无 E2EE、Gateway 可读** | 隐私/信任 | 明确书面说明；不宣称密码学保证；P4 再做 Gateway 身份固定 + 认证握手 |
 | 推送只覆盖小米系 | 非小米设备无通知 | provider 接口 + 后续厂商/FCM；首版接受 |
 | Mi Push 需原生模块/资质 | Expo Go 不可用 | dev build/EAS；提前注册包名+签名 |
 | 无账号换机需重新配对 | 换机麻烦 | 接受；P4 恢复码/导出；远期账号 |
-| CF 套餐/配额/地区 | DO 计费/D1 写限/国内延迟 | 本地 wrangler dev；监控；退路 Node+Tunnel |
+| 服务器带宽/流量/IP | 5 Mbps 峰值与 500GB 出流量、IP 可能变更 | 已实测：文本场景余量充足（[p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §10）；IP 变更需手动更新端点 |
 | Android 后台/商店审核 | 推送不可靠/上架风险 | 服务端推送 + 前台恢复；明确定位「远程操作自己的电脑」 |
 | 多设备数据串扰 | 隐私/正确性 | per-binding 凭据/缓存/流状态隔离；切换清理 |
 | 用户期望「完整 DSH」 | 范围膨胀 | 首版只做聊天+审批+会话管理；桌面功能按功能表逐步补 |
@@ -772,11 +776,11 @@ dsh-mobile/                       # monorepo（pnpm workspace）
 
 - ✅ 已定：**方案 C**（窄协议 Host 插件 + Gateway）；**Android 先行、iOS 暂缓**；**小米 Mi Push 为主、
   预留其它厂商**；**无账号**（扫码/手填一次性配对）；**多设备 = 多台电脑**；
-  **Gateway 部署 Cloudflare（Workers/DO/D1，KV 仅缓存）**；**按 P0→P4 顺序推进、不做人日估算**；
+  **P3 Gateway 部署自托管 Node.js + SQLite（纯公网 IP，自签 + pin）**；**按 P0→P4 顺序推进、不做人日估算**；
   **可靠性/鉴权前移**；**P1 先做 Host 适配原型，再展开完整 App 与 Gateway**。
 - ⏳ 待你提供/确认：
   1. 功能取舍（feature-matrix 的 P1/P2/P3 ID 勾选）；
-  2. Cloudflare 配置（账号/API Token/域名；或先本地 `wrangler dev`）；
+  2. ~~Cloudflare 配置~~ → 已定：使用现有服务器 `114.132.184.78`（Ubuntu 24.04，8443 端口）；
   3. 小米开放平台配置（包名/签名、AppID/AppKey/AppSecret）；
   4. 视觉风格走查（[mobile-ui-style.md](./mobile-ui-style.md)）。
 
@@ -790,9 +794,10 @@ dsh-mobile/                       # monorepo（pnpm workspace）
 - 功能取舍：[feature-matrix.md](./feature-matrix.md)
 - 视觉风格：[mobile-ui-style.md](./mobile-ui-style.md)（Neumorphism，源自 style pack）
 - P0 报告：[p0-probe-report.md](./p0-probe-report.md)
-- Cloudflare：Workers <https://developers.cloudflare.com/workers/>、
+- P3 自托管 Gateway 设计（主方案）：[p3-selfhost-gateway.md](./p3-selfhost-gateway.md)
+- Cloudflare 备选：Workers <https://developers.cloudflare.com/workers/>、
   Durable Objects <https://developers.cloudflare.com/durable-objects/>、
-  D1 <https://developers.cloudflare.com/d1/>、KV <https://developers.cloudflare.com/kv/>
+  D1 <https://developers.cloudflare.com/d1/>
 - 本机 DSH 包（证据来源）：`@deepseek-ai/dsh-client-connection`、`dsh-api-gateway`、`dsh-api-remotes`、
   `dsh-api-remote-access`、`dsh-api-session-controller`、`dsh-session`、`dsh-user-approval`、
   `dsh-user-questions`、`dsh-host-webserver`、`dsh-typert-protocol`。

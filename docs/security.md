@@ -7,7 +7,8 @@
 > - DSH 源码事实一律引用 [implementation-facts.md](./implementation-facts.md)（✅/⏳ 标记同该文档）；
 >   协议帧与语义引用 [protocol.md](./protocol.md) 的章节。
 > - 已定方向不变：**方案 C**、**Android 先行**、**无账号**、**小米推送（P3）**、
->   **Cloudflare 部署 Gateway（P3）**、**多电脑切换**。
+>   **多电脑切换**。**P3 Gateway 部署形态已于 2026-10-19 改为自托管 Node.js + SQLite（纯公网 IP）**，
+>   Cloudflare Workers + DO 降为备选；见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)。
 > - **v1 安全结论（先说清楚）**：**不提供端到端加密（E2EE）**。P3 的 Gateway 是**可信中继**，
 >   **可以读取会话内容**。任何「中转看不到内容」「已经 E2EE」的说法在 v1 都是**错误声明**。
 >   v1 的「Gateway 不存内容」是**保留策略（retention policy）+ 实现约束**，不是密码学保证（§9）。
@@ -27,10 +28,10 @@
    （`link/revalidate`）+ bridge **逐请求授权检查**（`protocol.md` §8.3）。
 5. **P1 的 LAN 路径不依赖 Gateway**：LAN 安全性由「TLS pin + 主机签名 + 设备挑战签名 + `authEpoch`」闭环；
    代价是没有公网可达（P3 才补）。
-6. **P3 的信任扩大**：Gateway（以及其上的 Cloudflare）能看到明文内容；被攻陷的 Gateway 可能读、可能改帧。
+6. **P3 的信任扩大**：Gateway（自托管时即用户自己的服务器/VPS 提供方）能看到明文内容；被攻陷的 Gateway 可能读、可能改帧。
    v1 用「bridge 本地校验 + 审计 + 最小化 + 自托管」降低影响，但**不消除**内容机密性风险；E2EE 留 P4（§10）。
-7. **安全状态单点提交**：配对/票据/授权版本/吊销只在所属 DO 的存储事务内一次提交；D1 是单调幂等投影，
-   KV 不参与安全判定（§6.3）。**gateway-managed 的 LAN 连接使用授权租约**，断网分区时租约到期即关闭；
+7. **安全状态单点提交**：配对/票据/授权版本/吊销只在**单个存储事务**内一次提交（自托管为 SQLite 单库事务；
+   Cloudflare 备选为 DO 事务 + D1 单调投影），KV 不参与安全判定（§6.3）。**gateway-managed 的 LAN 连接使用授权租约**，断网分区时租约到期即关闭；
    `offline-lan` 是显式降级、不承诺全局吊销时限（§7.4）。
 
 ---
@@ -61,7 +62,7 @@
 | bridge（Host 插件） | 本地授权权威 + 官方 API 的进程内客户端 | 在 DSH 进程内运行，可信代码 |
 | 手机 App（operator） | 白名单方法：会话/交互 | role v1 只有 `operator`（`protocol.md` §5.1） |
 | Gateway（P3） | 准入、路由、吊销传播、推送 | 可信中继，可读内容 |
-| Cloudflare（P3） | Gateway 运行时与存储 | 子处理者（subprocessor） |
+| VPS/云服务器提供方（P3） | Gateway 运行时与存储 | 子处理者（subprocessor）；自托管模式下信任对象是服务器提供方 |
 | 小米推送（P3） | 通知投递 | 只应看到最小元数据 |
 | 局域网攻击者 / 恶意 Wi-Fi | 网络层 | 不信任 |
 | 丢失/被盗手机持有者 | 物理接触设备 | 直到吊销生效 |
@@ -80,9 +81,9 @@
       │                   │        loopback owner cookie / v2（桌面浏览器另有一条，全权限）        │
       │                   └──────────────────────────────────────────────────────────────────────┘
       │
-      │ P3：WSS（公网 CA）           ┌──────────── Gateway（可信中继，可读内容）────────────┐
+      │ P3：WSS（自签 + pin）        ┌──────────── Gateway（可信中继，可读内容）────────────┐
       └──────────────────────────────┤ DO：配对码核销/一次性票据/限流/版本镜像/socket 路由   │
-                                     │ D1：device/worker/binding/push/audit 持久事实         │
+                                     │ 持久库：device/host/binding/push/audit 元数据          │
                                      │ KV：仅非权威缓存（不得用于安全判定）                  │
                                      └───────────────┬───────────────────────────┬──────────┘
                                                      │ TLS + worker credential    │ HTTPS
@@ -95,7 +96,7 @@
 1. 主机操作系统与 DSH 进程本身可信；主机被攻陷 ⇒ 一切失效（不是本方案能解决的问题）。
 2. 手机操作系统 + Android Keystore/安全存储提供基本隔离；**越狱/root/恶意系统 App 不在防护范围**。
 3. QR 展示与扫描之间的视觉/物理通道可信（用户自己扫自己的屏幕；截图泄露见 §5.3）。
-4. 用户是单人所有者；Gateway 由用户自托管（P3），Cloudflare 是受信基础设施但不是「看不到内容」的保证。
+4. 用户是单人所有者；Gateway 由用户自托管（P3），服务器/VPS 提供方是受信基础设施但不是「看不到内容」的保证。
 5. 系统时间大致正确（协议以服务端时间为准，客户端时间仅参考）。
 6. 依赖包与构建链未被投毒（§13.4）。
 
@@ -112,7 +113,7 @@
 | T5 | JWT/refresh 被盗 | 设备被入侵、备份泄漏 | 冒充设备连 Gateway | access TTL ≤ 15 分钟（建议 10）；refresh 轮换且**刷新也需设备签名**；Gateway 可关链+拒发；binding 可吊销 | refresh 未轮换检测（P3 待做）；同设备恶意 App | P3 |
 | T6 | 重放 | 抓包、旧帧重发 | 冒充连接/重复结算 | 每次连接新 nonce（32B/30s/一次性）+ 域分隔签名；`authEpoch` 严格相等；`pendingId` 结算幂等；连接 generation | 时钟/实现 bug 导致的 nonce 复用（需测试） | P1 |
 | T7 | 恶意/被攻陷 Gateway | 平台账号被盗、供应链、运营者 | **读内容、改帧、注入答复、拒绝服务** | v1 明确「可信中继」；bridge 本地方法白名单+参数校验+逐请求授权；审批不可被 Gateway 凭空变成 `allowed-once` 之外的业务值？——**不能**：v1 的答复帧无逐帧签名，Gateway 可伪造/篡改（§9.6）；审计+自托管+最小化 | 机密性与完整性在 P3 依赖对 Gateway 的信任；**必须等 P4 E2EE/签名信封** | P3 |
-| T8 | 陌生人注册 worker/管理接口 | 公网 Gateway | 抢占/滥用 | 一次性 enrollment token（Workers Secrets/管理员生成）；admin 接口仅 admin token；限流；worker 凭据轮换 | 用户泄露 enrollment token | P3 |
+| T8 | 陌生人注册 worker/管理接口 | 公网 Gateway | 抢占/滥用 | 一次性 host 接入码（服务器本地生成）；admin 接口仅 loopback + admin token；限流；worker 凭据可轮换 | 用户泄露接入码 | P3 |
 | T9 | 被吊销设备继续操作 | 旧证书/旧 JWT/存量 WS | 吊销无效 | 版本递增 + 主动关 WS + 逐请求检查 + Gateway 关链/拒发 token + 周期再授权（`protocol.md` §8.3/§8.5） | 见 §7.4 时间界限（最坏受 revalidate 间隔约束） | P1/P3 |
 | T10 | 推送通道元数据/内容泄露 | 小米推送、通知栏 | 设备标识、任务摘要 | 通知只带 `kind/hostName/sessionTitle/pendingId` 等最小字段；不含代码/命令全文/问题详情；点开 App 拉取真实 pending | 锁屏通知的会话标题/主机名可见；provider 可见投递元数据 | P3 |
 | T11 | 公司/公共网络中的其他设备 | 同网段 | 探测/尝试连接 | 监听仅特定 LAN IP；TLS；设备级鉴权；无明文；可关闭 LAN 监听（仅 relay） | 端口/IP 可被发现 | P1 |
@@ -120,7 +121,7 @@
 | T13 | 手机拿到官方 owner 凭据 | 误把 `/api` 暴露给手机 | 手机获得 DSH 全权限（terminal/settings/plugin） | **不把官方 Web API 暴露给手机**；官方接口仅 bridge 进程内 loopback；手机只有 mobile/v1 白名单 | 若实现走捷径（如复用 v1 cookie）将直接破坏模型 | P1 |
 | T14 | 依赖/上游协议漂移 | DSH 升级、npm 供应链 | 行为变化/兼容失败 | 锁定 peer 范围 + 运行时 capability 探测 + 版本栅栏；lockfile；审查升级 | 上游语义变化（如 approval 机制）需回归 | 全程 |
 | T15 | 用户误批/UI 欺骗 | 审批卡片信息不足 | 误放行危险命令 | 卡片展示 `toolName/reason/displayReason`；不允许把 `unavailable` 伪装成拒绝（`protocol.md` §7.7）；高风险操作生物识别（P3）；富上下文（命令全文/diff）P2 | 官方审批帧信息有限（§B2：只有 toolName/reason 等） | P1/P2 |
-| T16 | 审计日志泄露/篡改 | 本地文件、D1 | 隐私、追溯失效 | 字段白名单、不记录内容/令牌、保留期、只读导出；P3 D1 权限最小化 | v1 审计无签名，非密码学不可篡改 | P1/P3 |
+| T16 | 审计日志泄露/篡改 | 本地文件、Gateway 库 | 隐私、追溯失效 | 字段白名单、不记录内容/令牌、保留期、只读导出；P3 库文件权限最小化 | v1 审计无签名，非密码学不可篡改 | P1/P3 |
 | T17 | 主机密钥丢失/重装 | 换机、磁盘损坏 | 所有手机需重配 | 明确「重装 = 重新配对」；不默认导出主机密钥；可选加密备份（P2+ ⏳） | 用户摩擦；错误备份反而泄露 | P1 |
 | T18 | 时序/时钟攻击 | 客户端时间被改 | nonce/证书有效期绕过 | 以服务端时间为准；nonce/证书窗口独立；dev 时钟偏差有上限 | 无 | P1 |
 
@@ -139,10 +140,10 @@
 
 ### 4.2 P3：Gateway 传输
 
-- 手机 ↔ Gateway：标准公网 CA 证书校验（Cloudflare 托管域名），WSS；不在 v1 固定 Gateway 证书
-  （可作为 P3+ 加固 ⏳，但注意轮换运维成本）。
+- 手机 ↔ Gateway：**自签证书 + SPKI pin（gateway pin）**，WSS；pin 随首次绑定二维码下发，之后的连接都必须匹配
+  （轮换 Gateway 证书 = 所有手机需重新 pin，见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §12.3）。
 - **TLS 固定按 transport 分支**：LAN 固定主机 SPKI（`fp`）；relay 的手机 TLS 对端是 Gateway，
-  只校验 Gateway 的 CA/主机名，**不得**拿主机 LAN 证书指纹（绑定 `tlsFp`）去比 Gateway 证书。
+  只校验 **Gateway 证书的 pin**，**不得**拿主机 LAN 证书指纹（绑定 `tlsFp`）去比 Gateway 证书。
   主机身份仍由 `hostPubKey` + `hostProof` + 绑定证书保证（`protocol.md` §3.3.1）。
 - Gateway ↔ bridge：bridge **主动出站** WSS（不需要公网 IP/端口映射），worker 凭据鉴权；TLS + 凭据双要素。
 - 手机↔bridge 的业务帧仍由 bridge 再做一次设备签名鉴权（`protocol.md` §2.7 第 5 步），Gateway 只是转发通道。
@@ -250,29 +251,33 @@
   存储会话内容（保留策略，§9）。
 - 即使 Gateway 想「放宽」，bridge 的白名单/role/epoch 仍会拒绝；即使 bridge 想「无视吊销」，
   Gateway 关闭链路+拒发 token 也会阻断新准入/存量链路。**任一单方都不能同时完成「放行 + 越权」**。
-- **整机吊销权威在 RegistryDO**（deviceAuthEpoch + 吊销 outbox）；WorkerDO 必须应用
-  `epoch >= Registry 权威值` 才能继续转发该设备。Registry→WorkerDO 广播失败时，两个旧镜像
-  不能通过互相比版本证明「拿到了最新授权」；此时 relay 由 Gateway 拒绝，LAN 由授权租约到期关闭
-  （`offline-lan` 显式降级、不承诺时限）。
+- **整机吊销权威在 Gateway 的持久库**（`deviceAuthEpoch` + 吊销记录，单事务提交）；各 Worker/链路必须应用
+  `epoch >= 权威值` 才能继续转发该设备。传播失败时不能靠「互相比版本」证明拿到了最新授权；
+  此时 relay 由 Gateway 拒绝，LAN 由授权租约到期关闭（`offline-lan` 显式降级、不承诺时限）。
 
-### 6.3 D1 / DO / KV 分工（依据 `implementation-facts.md` §E）
+### 6.3 存储分工（自托管 SQLite 为主；Cloudflare 为备选）
+
+> 2026-10-19 起 P3 主方案为**自托管 Node.js + SQLite**：一次性核销、授权版本、吊销都在**单库事务**内提交，
+> 不需要「投影/单调守卫」。下表保留 Cloudflare 备选方案的分工，仅作参考。
+> 自托管实现见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §7/§9。
 
 | 数据 | 存储 | 理由 | 禁止 |
 |---|---|---|---|
 | 配对码核销、一次性票据、限流计数、短时挑战、socket 路由、`authEpoch` 镜像 | **DO**（单线程、原子读改写） | 安全判定必须强一致、可原子 compare-and-delete；KV 最终一致会「一码多用」 | 不能放 KV；不能只放 D1 事务（不适合做一次性锁） |
 | device / worker / binding / push regId / 吊销记录 / 审计 | **D1**（SQLite） | 持久事实、可查询、可审计 | 不能把「一次性核销」的并发锁放 D1 |
 | 非权威缓存（worker 最后在线提示、静态配置快照） | **KV**（TTL） | 允许短暂陈旧、可重建 | **不得**用于配对/票据/鉴权版本/限流等安全判定 |
-| 小米 AppSecret、admin/enroll token | **Workers Secrets** | 不入库、不下发客户端 | 不写 D1/KV/日志 |
+| 小米 AppSecret、admin/enroll token | **服务器环境变量/受限文件**（Cloudflare 备选为 Workers Secrets） | 不入库、不下发客户端 | 不写库/日志 |
 
-- 分工原则：**D1 = 持久事实，DO = 瞬时安全状态 + socket，KV = 允许陈旧的缓存**；
+- 分工原则（**Cloudflare 备选**）：**D1 = 持久事实，DO = 瞬时安全状态 + socket，KV = 允许陈旧的缓存**；
   任何权限判定必须有**唯一权威位置**，不能两处各自决定权限（`implementation-facts.md` §E）。
 - **唯一持久提交点**：每个安全事实（配对 claim 状态、一次性票据、binding/device 的 `authEpoch`+吊销、
   吊销传播 outbox）只在**所属 DO 的存储事务内**一次提交；吊销与版本递增必须同事务，不允许
   「先 D1 后 DO」或「先 DO 后异步 D1」两种提交都成为权威。
-- **D1 是幂等投影，不是第二权威**：DO 提交后异步写 D1（管理查询/审计/恢复）；D1 写入必须带单调版本守卫
+  **自托管主方案**对应为：同一 SQLite 事务内完成吊销与版本递增，不存在第二权威。
+- **D1 是幂等投影，不是第二权威**（Cloudflare 备选）：DO 提交后异步写 D1（管理查询/审计/恢复）；D1 写入必须带单调版本守卫
   （拒绝低于已有 `authEpoch`/`deviceAuthEpoch` 的写入）。DO 重建时只能从 D1 恢复，并且**不得**因 D1 较旧而
   回退版本；无法确认时 fail-closed。旧镜像不能恢复较低授权版本。
-- 读权限决定的一方必须是 DO（或由 DO 签发的快照）；**D1/KV 的旧值不得用于放行**。
+- 读权限决定的一方必须是权威存储（自托管为 SQLite 主库；Cloudflare 备选为 DO 或其签发的快照）；**缓存旧值不得用于放行**。
 - P1 无 Gateway：所有一次性状态（配对码/限速/绑定）在 bridge 进程内存中，单进程单线程处理；
   bridge 重启丢失限速计数与未消费配对码（可接受：码本身 60s 过期；重启即全部失效更安全）。
 
@@ -295,14 +300,14 @@
 |---|---|---|---|---|
 | 单 binding 吊销（一台手机 ↔ 一台电脑） | bridge（本地 binding 记录） | bridge 内立即；P3 通知 Gateway 关链/拒 token | ✅ | ✅ |
 | 整机吊销（丢手机，本 host 范围） | bridge（本 host 全部 binding） | 同上 | ✅ | ✅ |
-| 整机吊销（丢手机，所有电脑） | Gateway（`deviceAuthEpoch`） | DO 关 socket；各 bridge `auth/sync` 镜像后本地拒绝 | — | ✅ |
+| 整机吊销（丢手机，所有电脑） | Gateway（`deviceAuthEpoch`） | Gateway 关 socket；各 bridge `auth/sync` 镜像后本地拒绝 | — | ✅ |
 | 主机身份重置 | bridge（admin/桌面端） | 旧证书签名失效；P3 通知 Gateway 该 host 全部 binding 失效 | ✅ | ✅ |
 | 取消吊销/恢复 | 不允许「恢复旧证书」；只能重新配对 | 版本再 +1 | ✅ | ✅ |
 
 ### 7.2 传播步骤（吊销一次完整动作）
 
-1. 权威侧写入吊销事实：`revokedAt` + 版本 +1（P3 在 D1/DO）。
-2. 关闭该 binding/device 的**全部存量 WS/link**（bridge 本地；Gateway 侧 DO 按 binding 索引关闭 relay link）。
+1. 权威侧写入吊销事实：`revokedAt` + 版本 +1（P3 在 Gateway 持久库的单事务内）。
+2. 关闭该 binding/device 的**全部存量 WS/link**（bridge 本地；Gateway 侧按 binding 索引关闭 relay link）。
 3. 通知手机（`binding/revoked` 帧 + `bye{4001}`）并清理 pending。
 4. 之后的每次操作：bridge 逐请求检查拒绝；P3 Gateway 拒绝新 JWT/refresh。
 5. P3 bridge uplink 重连时**先 `auth/sync`**，成功后才接受 relayed 操作（失败按 §7.4 fail-closed）。
@@ -341,7 +346,7 @@
 授权租约**：租约内可继续 LAN，租约到期即关闭并要求 `auth/sync`；这样「全局吊销」最坏在一个租约
 （不是无限期）内生效。代价是长时间断网的局域网会中断——这是**显式取舍**。若用户选择 `offline-lan`
 降级模式，则保留离线局域网可用性，但必须显示「待同步」，且不承诺任何全局吊销时限。Registry/WorkerDO
-的本地旧镜像不能通过互相比版本证明「拿到最新授权」；只能以 DO 的权威版本/租约为准。
+的本地旧镜像不能通过互相比版本证明「拿到最新授权」；只能以 Gateway 权威版本/租约为准。
 
 ### 7.5 关键结论：短 JWT 不能替代存量连接处理
 
@@ -399,20 +404,21 @@
 
 ### 9.3 数据最小化与保留策略（实现约束）
 
-- Gateway 不落盘会话帧；D1 只存 device/worker/binding/push/audit 元数据；DO 只存安全状态与 socket 路由。
+- Gateway 不落盘会话帧；持久库只存 device/host/binding/push/audit 元数据；socket 路由只在内存。
 - 日志字段白名单：`deviceId/hostId/bindingId/method/resultCode/duration/bytes/auth 事件/限流命中`；
   **禁止**记录帧 payload、审批 reason 正文、问题文本、命令全文、token、配对码。
-- 保留期：D1 审计建议 30 天（可配置）；DO 瞬时状态 TTL；内存缓冲有上限；崩溃转储不含内容。
+- 保留期：审计建议 30 天（可配置）；一次性状态 TTL；内存缓冲有上限；崩溃转储不含内容。
 - 删除/清理：吊销设备后清理其 push regId 与路由；Cron 清理过期配对/离线 presence（`implementation-facts.md` §E）。
 
-### 9.4 Cloudflare 作为子处理者（P3）
+### 9.4 托管方作为子处理者（P3）
 
-- 事实：Cloudflare 运行 Workers/DO/D1/KV；TLS 边缘终止；内容在边缘可见（与「可信中继」一致）。
-- 缓解：Cloudflare 账号强 2FA、最小权限 API Token（Workers/D1/DO 范围）、Workers Secrets 管理密钥、
-  关闭不必要的日志/分析；D1 中不放敏感内容；地区/合规按用户所在地评估。
-- 备选：自托管 Node Gateway + Cloudflare Tunnel（或自有 VPS）——代码层存储/传输做成可替换适配器；
-  自托管不改变「v1 无 E2EE」的性质，只是把信任对象从 Cloudflare 换成自己/VPS 提供方。
-- Cloudflare 具体实现细节（DO hibernation、attachment、D1 事务边界等）标 ⏳，以部署时文档为准。
+- **主方案（自托管）**：Gateway 跑在用户自己的服务器/VPS 上；信任对象是**服务器提供方**，不是 Cloudflare。
+  TLS 在 Gateway 进程终止，内容在 Gateway 可见（与「可信中继」一致）。
+- 缓解：服务器 SSH 仅密钥登录、防火墙最小放行、数据库与证书文件权限最小化、日志不含内容、
+  及时打补丁；管理面只监听 loopback（[p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §11）。
+- **备选（Cloudflare Workers/DO/D1）**：Cloudflare 运行 Worker/DO/D1；TLS 边缘终止；内容在边缘可见。
+  缓解为账号强 2FA、最小权限 API Token、Secrets 管理密钥、关闭不必要日志；细节标 ⏳。
+- 两者都不改变「v1 无 E2EE」的性质，只是把信任对象换成自己/VPS 提供方或 Cloudflare。
 
 ### 9.5 小米推送（P3）
 
@@ -529,7 +535,7 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 ### 12.4 保留、访问与完整性
 
 - P1：本地文件（bridge 日志/审计），保留默认 30 天（可配置），桌面端可查看/导出；文件权限最小化。
-- P3：D1 审计表（元数据）+ 保留 30 天（可配置）；管理接口需 admin 凭据；导出脱敏。
+- P3：Gateway 审计表（元数据）+ 保留 30 天（可配置）；管理接口需 admin 凭据且只监听 loopback；导出脱敏。
 - v1 审计**不是**密码学不可篡改日志（无签名/链）；若未来需要，可做 append-only + 定期哈希锚定（P4 ⏳）。
 - 隐私政策/商店说明中写清记录范围与保留期。
 
@@ -546,13 +552,13 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 
 ### 13.2 P3（Gateway）
 
-- **enrollment token**：一次性、限时、管理员生成、Workers Secrets/管理台；防止陌生人注册 worker。
+- **host 接入码**：一次性、限时、服务器本地生成；防止陌生人把电脑接入你的 Gateway。
 - **admin token**：独立于 worker/device 凭据；仅管理接口；最小权限；可轮换。
-- **Workers Secrets**：小米 AppSecret、admin/enroll token 等；不写 D1/KV、不进日志、不下发客户端。
+- **服务端密钥**：小米 AppSecret、admin/enroll token 等；只放服务器环境变量/受限文件，不入库、不进日志、不下发客户端。
 - **限流**：配对 claim、relay/hello、token refresh、连接数、消息速率分别限流；异常告警。
-- **Cloudflare 账号**：强 2FA、scoped API Token、审计 Cloudflare 账号活动、限制 wrangler 凭据；
-  DO/D1 配额监控；地区评估。
-- **D1 备份**：只含元数据；恢复流程演练；吊销记录不可因恢复而回退（恢复后校验版本）。
+- **服务器**：SSH 仅密钥登录并禁用密码、强 2FA（如有）、最小端口放行、系统与依赖及时更新；
+  磁盘/内存/出流量监控（[p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §12.4）。
+- **Gateway 库备份**：只含元数据；恢复流程演练；吊销记录不可因恢复而回退（恢复后校验版本）。
 - **事故响应**：发现 Gateway 被攻陷 ⇒ 轮换 Gateway 签名密钥/worker 凭据、吊销全部 device token、
   通知用户重新配对；LAN 路径可继续用（不依赖 Gateway）。
 
@@ -584,7 +590,7 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 9. **端点安全**：手机或主机被攻陷时，本方案不提供保护；root/越狱设备风险更高。
 10. **主机被攻陷 = 全失守**：DSH 本身可执行代码，这是产品前提而非缺陷。
 11. **审计非密码学不可篡改**：v1 只是日志与元数据记录（§12.4）。
-12. **P3 细节待验证**：CF DO 的原子性/hibernation、JWT 轮换、refresh 复用检测、吊销时间界限
+12. **P3 细节待验证**：Gateway 事务原子性、session token 续期、吊销时间界限、自签 pin 在公网的成功率
     均需 P3 原型实测 ⏳。
 13. **P1 限速/一次性状态在内存**：bridge 重启会丢失限速计数与未消费码（安全性更好，但会丢失幂等窗口内的证书重试）。
 14. **手填配对路径**：无身份保证，必须靠人工指纹比对或仅开发使用（§10.3）。
@@ -614,7 +620,7 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 | 14 | 断线/重连后无「吊销后仍可操作」窗口（按 §7.4 最坏路径测试） | ✅（逐请求检查 + 吊销后立即 4001；即使 socket 未断也会在下一次 req 被拒） | ☐ |
 | 15 | P3 relay TLS：网关证书校验通过、主机 `hostProof` 校验通过；**不会**用主机 LAN `tlsFp` 误拒 Gateway | — | ☐ |
 | 16 | 分区反例：LAN 在线、电脑断公网、Gateway 整机吊销 → 租约到期后 LAN 连接关闭（或 `offline-lan` 明确显示待同步） | — | ☐ |
-| 17 | DO 单点提交：吊销/版本在 DO 同事务提交；D1 投影旧值不能让 DO 回退授权版本 | — | ☐ |
+| 17 | 单点提交：吊销/版本在同一存储事务提交；不存在第二权威可回退授权版本 | — | ☐ |
 | 15 | 上游升级回归：follow/assistant/approval 安全相关用例不回归 | ✅（`pnpm test:unit` 19/19 + `pnpm probe:bridge` 11/11 作为回归基线） | ☐ |
 
 ---
@@ -624,7 +630,7 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 - DSH 实现事实（本文 ✅ 断言来源）：[implementation-facts.md](./implementation-facts.md)
   - §B 审批/提问的两层机制、`kind:'rejected'`、审计 ID 与 `eventId` 无映射；
   - §C 持久事件 vs assistant 临时流；§D 官方认证只有 cookie/无吊销、loopback owner 客户端 ⏳；
-  - §E Cloudflare KV/DO/D1 语义；§F P0 已运行验证范围；§G 评审结论；§H 修订决策
+  - §E Cloudflare KV/DO/D1 语义（备选方案）；§F P0 已运行验证范围；§G 评审结论；§H 修订决策
 - 协议规范：[protocol.md](./protocol.md)
 - 主设计文档（正在重写）：[native-mobile-remote-design.md](./native-mobile-remote-design.md)
 - 功能取舍：[feature-matrix.md](./feature-matrix.md)

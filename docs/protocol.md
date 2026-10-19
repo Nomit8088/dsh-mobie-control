@@ -8,7 +8,8 @@
 >   [implementation-facts.md](./implementation-facts.md) 为准（主设计文档正在重写，若章节编号变化以本文为准）。
 > - 安全模型见 [security.md](./security.md)；DSH 源码事实见 [implementation-facts.md](./implementation-facts.md)。
 > - 已定方向不变：**方案 C（原生 App + 窄协议 Host 插件 + Gateway 中继）**、**Android 先行**、**无账号**、
->   **小米推送（P3）**、**Cloudflare 部署 Gateway（P3）**、**多电脑切换**。本文不改变这些方向。
+>   **小米推送（P3）**、**多电脑切换**。**P3 Gateway 部署形态已于 2026-10-19 改为自托管 Node.js + SQLite（纯公网 IP）**，
+>   Cloudflare Workers + DO 降为备选；见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)。帧与握手语义不因此改变。
 > - 本文**不新增未核实的 DSH 断言**：所有 DSH 行为都引用 `implementation-facts.md` 的节号/包名/行号；
 >   凡是手机侧或 bridge 侧的新机制，一律标注为「协议定义」或「⏳待验证」。
 
@@ -107,16 +108,19 @@
 
 | 能力 | P1（LAN 直连） | P3（Gateway 中继） |
 |---|---|---|
-| 传输 | bridge 自监听 TLS（自签 + QR 指纹固定）⏳ | 手机 → Gateway（公网 CA）；Gateway ↔ bridge 出站 WSS ⏳ |
-| 设备身份 | Ed25519 密钥对 + 主机签名绑定证书 | 同一密钥/证书；另由 Gateway 用同一 device 公钥/绑定记录签发短期 access JWT + refresh |
-| 连接鉴权 | 主机直接验设备挑战签名 + 校验 `authEpoch` | Gateway 验 JWT + 设备签名后准入；**bridge 仍独立验设备签名 + `authEpoch`**（双端） |
+| 传输 | bridge 自监听 TLS（自签 + QR 指纹固定）✅ | 手机 → Gateway（**自签 + pin**）；Gateway ↔ bridge 出站 WSS（**自签 + pin**）⏳ 见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) |
+| 设备身份 | Ed25519 密钥对 + 主机签名绑定证书 | 同一密钥/证书；另由 Gateway 用同一 device 公钥/绑定记录签发 **session token（设备签名续期）** |
+| 连接鉴权 | 主机直接验设备挑战签名 + 校验 `authEpoch` | Gateway 验 session token + 设备签名后准入；**bridge 仍独立验设备签名 + `authEpoch`**（双端） |
 | 授权权威 | bridge 本地 binding 记录 | bridge 仍是**操作授权权威**；Gateway 镜像 `authEpoch`/吊销用于准入与路由 |
-| 一次性码核销 | bridge 进程内串行化 + store 事务内复核（✅ P1 已验证并发 8 路） | DO 原子核销（D1 持久记录）⏳ |
+| 一次性码核销 | bridge 进程内串行化 + store 事务内复核（✅ P1 已验证并发 8 路） | Gateway **SQLite 单库事务**原子核销 ⏳ |
 | 吊销 | 本地版本 + 立即关 WS | 再加 Gateway 关存量 WS + 拒发 token + bridge 先同步 |
 | 状态 | ✅ P1 LAN 已运行验证（bridge-probe R1–R6；含并发配对/逐请求吊销） | 未实现（P3）⏳ |
 
 **P1/P3 边界一句话**：P1 的 LAN 路径不依赖 Gateway；P3 只是把同一 mobile/v1 帧搬到一个可信中继上，
-并给中继增加「准入（JWT）+ 吊销传播」职责，**不把本地授权搬走**。
+并给中继增加「准入（session token）+ 吊销传播」职责，**不把本地授权搬走**。
+
+> P3 的部署形态已改为**自托管 Node.js + SQLite（纯公网 IP，自签 + pin）**，Cloudflare 降为备选；
+> 帧与握手语义不受影响。见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)。
 
 ---
 
@@ -127,7 +131,7 @@
 | 场景 | 传输 | TLS | 证书 | 状态 |
 |---|---|---|---|---|
 | P1 产品路径（LAN） | WSS，bridge 自有监听器 | TLS 1.2+ | 自签证书，手机按 QR 里的 SPKI 指纹固定 | ✅已运行验证（tls-lab pin 正/误 + bridge-probe pinned WSS R1–R6） |
-| P3 产品路径（外网） | WSS → Gateway；Gateway 出站 WSS → bridge | TLS 1.2+ | Gateway 用公网 CA 证书；Gateway↔bridge 用 worker 凭据 + TLS | ⏳ P3 |
+| P3 产品路径（外网） | WSS → Gateway；Gateway 出站 WSS → bridge | TLS 1.2+ | **两端均为自签证书 + SPKI pin**；Gateway↔bridge 另用 worker 凭据 | ⏳ P3（见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)） |
 | 开发/测试 | `ws://127.0.0.1:<port>` 仅限本机测试客户端 | 无 | 无 | 允许；**不得**用于真机产品 |
 
 规则【协议定义】：
@@ -226,9 +230,9 @@ P3 的连接分两段，**手机 ↔ bridge 的业务帧与 P1 完全相同**：
 
 1. 手机连 `wss://<gateway>/v1/connect`。
 2. Gateway 发 `relay/challenge {nonce, gatewayId, expiresAt}`。
-3. 手机发 `relay/hello {jwt, hostId, deviceId, bindingId, proof}`；Gateway：
-   - 验 JWT（签名/过期/`hostId`/`bindingId`/`authEpoch`/`deviceId` claim）；
-   - 用 D1 里的 binding 记录验设备签名（证明持有设备私钥，防 JWT 被窃后单纯重放）；
+3. 手机发 `relay/hello {sessionToken, hostId, deviceId, bindingId, proof}`；Gateway：
+   - 验 session token（哈希比对/过期/`deviceId` 归属）；
+   - 用 Gateway 库里的 binding 记录验设备签名（证明持有设备私钥，防 token 被窃后单纯重放）；
    - 查 host 在线（presence）与 binding 未吊销。
 4. Gateway → `relay/hello_ok {route:{hostId, linkId}, gateway:{id, version}}`，并向目标 host 的 uplink
    发 `link/open {linkId, bindingId, deviceId, authEpoch, deviceAuthEpoch, role}`。
@@ -427,7 +431,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   绑定证书未过期；`transport` 与当前路由一致（LAN/relay）。
   **TLS 校验必须按 transport 分支，不能无条件拿主机 LAN 证书指纹去比**：
   - `transport.kind === "lan"`：手机 TLS 对端是主机自己的监听器，要求证书 **SPKI 指纹 == 绑定 `tlsFp`**；
-  - `transport.kind === "relay"`：手机 TLS 对端是 **Gateway**（公网 CA 证书，见 `security.md` §4.2），
+  - `transport.kind === "relay"`：手机 TLS 对端是 **Gateway**（**自签证书 + gateway pin**，见 `security.md` §4.2 与
+    [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §4.1），
     校验 Gateway 证书链/主机名（可选额外固定 Gateway 公钥）；**不得**要求 Gateway 证书的 SPKI 等于
     主机 LAN 证书的 `tlsFp`。主机身份仍由第二层 `hostPubKey` + `hostProof` + 绑定证书保证。
   - `transport.kind` 与当前连接路径不一致、或 relay 下把 `tlsFp` 当 Gateway 指纹使用 → 直接失败。
@@ -1322,9 +1327,9 @@ bridge 本地持久记录（P1）【协议定义】：
 }
 ```
 
-P3 在 D1 增加 `device`（含 `deviceAuthEpoch`、push regId）与 binding 记录；Gateway 的 DO 只保存瞬时安全状态
-（配对码核销、一次性票据、限流计数、socket 路由、版本镜像）。依据：`implementation-facts.md` §E（KV 最终一致
-不可做原子核销；DO 单线程原子；D1 持久事实）。
+P3 的 Gateway 用**单库事务**保存 `device`（含 `deviceAuthEpoch`、push regId）与 binding 记录，以及配对码核销、
+一次性票据、限流计数；socket 路由只在内存。自托管 SQLite 方案见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §7；
+Cloudflare 备选方案下对应 DO 单事务 + D1 单调投影（`implementation-facts.md` §E）。
 
 ### 8.2 吊销操作
 
@@ -1332,7 +1337,7 @@ P3 在 D1 增加 `device`（含 `deviceAuthEpoch`、push regId）与 binding 记
 |---|---|---|---|
 | 解绑单个 binding（丢一台手机↔一台电脑） | `bindingId` | 桌面端 UI / 手机「解绑本机」 | `binding.authEpoch += 1`、`revokedAt` 写入；关闭该 binding 存量 WS；向该设备发 `binding/revoked` |
 | 整机吊销（丢手机，P1 单 host 版） | 本 host 上该 `deviceId` 的**全部** binding | 桌面端 UI | 同上，逐 binding 执行；P1 不跨 host |
-| 整机吊销（丢手机，P3 全量版） | 所有 host 上该 `deviceId` | Gateway（DO 事务；D1 投影） | `deviceAuthEpoch += 1` 与吊销/outbox 在所属 DO 同事务提交；DO 关闭该 device 全部 WS；拒发新 JWT/refresh；各 bridge `auth/sync` 后本地拒绝 |
+| 整机吊销（丢手机，P3 全量版） | 所有 host 上该 `deviceId` | Gateway（单库事务） | `deviceAuthEpoch += 1` 与吊销同事务提交；Gateway 关闭该 device 全部 WS；拒发新 session token；各 bridge `auth/sync` 后本地拒绝 |
 | 主机身份密钥重置 | 该 host 全部 binding | bridge 管理操作 | 生成新 `hostKey/hostId`（或同 hostId + 新公钥需显式迁移），旧绑定证书全部失效；**所有手机必须重新配对** |
 | 解除整机吊销（恢复） | 同上 | Gateway/桌面端 | `deviceAuthEpoch` 再 +1；手机必须重新配对（v1 不做「恢复旧证书」） |
 
@@ -1641,7 +1646,7 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 // Gateway → 手机
 {"t":"relay/challenge","v":"mobile/v1","gatewayId":"gw_01","nonce":"...","expiresAt":1760000030000}
 // 手机 → Gateway
-{"t":"relay/hello","v":"mobile/v1","jwt":"<accessJwt>","hostId":"h_3f9a...","deviceId":"d_8a1b...",
+{"t":"relay/hello","v":"mobile/v1","sessionToken":"<token>","hostId":"h_3f9a...","deviceId":"d_8a1b...",
  "bindingId":"b_5d2c...","proof":{"alg":"Ed25519","sig":"..."}}
 // Gateway → 手机（随后转发 bridge 的 challenge）
 {"t":"relay/hello_ok","route":{"hostId":"h_3f9a...","linkId":"lk_01"},"gateway":{"id":"gw_01","version":"0.1.0"}}
@@ -1673,7 +1678,7 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 | 7 | bridge ↔ 设备鉴权在**多设备/多手机**下的行为（广播 pending、first-wins、关闭帧语义） | DSH 只保证 owner 广播；多方仲裁由 bridge 实现 | 两台手机 + 桌面同时在线：只有一次结算；未能确认结果的一方收到 `closed-unconfirmed`（有证据才 `settled`） |
 | 8 | 断线重连 + seq 缺口 + assistant rebaseline 的端到端恢复（§6.5/§6.6） | 核心可靠性承诺 | 断网 30s、切前后台、bridge 重启三种场景均按 §6.6 流程恢复 |
 | 9 | Android/Hermes 上的 WS/JSON 行为、Native 模块、后台切换 | §F 未验证 | Android 真机通过上述场景 |
-| 10 | P3 全部（CF DO 配对码/票据/鉴权版本、JWT/refresh、relay link、周期再授权、吊销时间界限） | §E 为外部平台事实；CF 细节未实现 | 按 §8.5 验收表通过 |
+| 10 | P3 全部（Gateway 接入码核销/session token/relay link/周期再授权/吊销时间界限） | 自托管方案见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)；未实现 | 按 §8.5 验收表通过 |
 | 11 | 小米推送（P3）通知只带最小元数据、点开进 App 拉 pending | 已定首版接小米推送；通知内容安全边界须验证 | 通知不含代码/密钥；无通知直接作答（P3 降级） |
 | 12 | 会话 `create/fork/rename` 超时后的对账策略（列表/搜索是否足以判定结果） | 协议规定「不自动重试」，需要可操作的恢复步骤 | 用注入延迟/丢响应验证对账步骤可行 |
 | 13 | **assistant 帧字段与序号规则**：`type`（非 `kind`）、每帧 `revision+1`、`end.index=chunk 总数`、snapshot baseline 续接 | 规则写反会导致正常流不断重订阅或丢 token | 真实回合抓帧：逐帧校验 revision 连续、end.index 正确；模拟跳号触发重订阅 |
@@ -1681,7 +1686,7 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 | 15 | **在途 prompt 幂等**：并发同 `(sessionId,requestId)` 只入队一次；不同内容返回冲突；bridge 崩溃后的重复窗口 | DSH 查重与入队之间有异步窗口（§A4） | 并发重试压测 + 强制 kill bridge 后重试，记录是否重复及对账步骤 |
 | 16 | **配对状态机**：`available→claiming→claimed`；核销后发证失败/响应丢失同设备重试接续 | 否则手机可能被永久卡在「码已用」 | 注入发证失败/超时/重启，重试拿到同一证书或明确失败 |
 | 17 | **事件展示契约**：原始事件 reducer 覆盖 compaction/replace、工具配对、超长截断、未知事件 | 直接裁剪会破坏还原或重复显示 | P2 前用真实会话做 reducer 对拍（与桌面渲染比对消息序列） |
-| 18 | **P3 安全边界**：DO 单点持久提交/单调投影；LAN 授权租约到期关闭；relay TLS 分支（Gateway CA + 主机 proof，不拿主机 `tlsFp` 校 Gateway） | 否则原子性/分区/指纹校验在实现时冲突 | DO 故障注入 + 断网分区 + relay 真机连接 |
+| 18 | **P3 安全边界**：单库事务提交；LAN 授权租约到期关闭；relay TLS 分支（**gateway pin** + 主机 proof，不拿主机 `tlsFp` 校 Gateway） | 否则原子性/分区/指纹校验在实现时冲突 | 事务故障注入 + 断网分区 + relay 真机连接 |
 
 ---
 
@@ -1730,10 +1735,10 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
    `reason:"settled"` 必须有 durable 证据（§7.5.1）。
 7. **P1/P3 复用同一帧与同一握手**：P3 只增加 Gateway 预置（`relay/*`）与内部 uplink 控制面；
    业务帧一字不改。代价是 P3 需要在 bridge 侧保留「本地鉴权 + Gateway 断言」双检查——接受，因为吊销闭环需要双端。
-8. **P3 的 JWT 不是授权权威**：JWT 只负责 Gateway 准入与路由；bridge 仍是本地操作授权权威（方法白名单/role/
-   `authEpoch`）。因此 JWT 过期/伪造不会让 bridge 放行新操作；反过来 Gateway 吊销后 bridge 必须同步并拒绝（§8）。
+8. **P3 的 session token 不是授权权威**：token 只负责 Gateway 准入与路由；bridge 仍是本地操作授权权威（方法白名单/
+   role/`authEpoch`）。因此 token 过期/伪造不会让 bridge 放行新操作；反过来 Gateway 吊销后 bridge 必须同步并拒绝（§8）。
 9. **绑定证书由主机签名，不由 Gateway 签名**：信任根是 QR 里的主机公钥（TOFU），P3 不变。
-   Gateway 只签 JWT；这样即使 Gateway 被攻陷，攻击者也不能凭空给新设备签发「主机认可的绑定」。
+   Gateway 只签 session token；这样即使 Gateway 被攻陷，攻击者也不能凭空给新设备签发「主机认可的绑定」。
 10. **同 binding 单连接（supersede）**：v1 不做同设备多窗口/多连接；手机 App 单连接，简化 pending 广播与
     订阅一致性。多设备广播仍保留（多台手机互不 supersede）。
 11. **不暴露 workspace/模型/附件/terminal**：v1 方法表即全部能力；`host/info` 之外不额外发明 DSH 未核实接口。
@@ -1748,11 +1753,12 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
     compaction/replace、工具配对、未知事件与超长内容（§6.2.1，P2 前验收）。
 16. **配对是显式状态机**：`available→claiming(claimId,devicePubKey)→claimed(certificate)`；核销与发证
     不能拆成两个无中间态的步骤，同设备重试必须接续原 claim（§3.2.3）。
-17. **P3 安全状态单点提交 + LAN 授权租约**：权威安全事实在所属 DO 的存储事务内一次提交（授权版本 +
-    吊销 + 传播 outbox），D1 只做单调幂等投影（旧镜像不能回退版本）。被 Gateway 管理的 binding 的 LAN
-    连接带 `authLeaseExpiresAt`，断网租约到期即关闭；不承诺离线 LAN 无限期可操作（§8.3/§8.5）。
-18. **TLS 固定按 transport 分支**：LAN 固定主机 SPKI；relay 校验 Gateway 公网证书 + 主机 `hostPubKey`
-    proof，不拿主机 LAN 证书 `tlsFp` 去校 Gateway（§3.3.1）。
+17. **P3 安全状态单点提交 + LAN 授权租约**：权威安全事实在**单个存储事务**内一次提交（授权版本 + 吊销）。
+    自托管方案即 SQLite 单库事务（[p3-selfhost-gateway.md](./p3-selfhost-gateway.md) §9）；Cloudflare 备选方案为 DO 事务
+    + D1 单调投影（旧镜像不能回退版本）。被 Gateway 管理的 binding 的 LAN 连接带 `authLeaseExpiresAt`，
+    断网租约到期即关闭；不承诺离线 LAN 无限期可操作（§8.3/§8.5）。
+18. **TLS 固定按 transport 分支**：LAN 固定主机 SPKI；relay 固定 **Gateway 自签证书 SPKI（gateway pin）** 并校验主机
+    `hostPubKey` proof，**不拿主机 LAN 证书 `tlsFp` 去校 Gateway**（§3.3.1）。
 
 ---
 

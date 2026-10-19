@@ -20,7 +20,7 @@ P1/P2 · 局域网（P1 先用假手机 Node 客户端验证协议与可靠性�
                                                            DSH 进程
 
 P3 · 外网
-Android App ⇄(WSS)⇄ Cloudflare Gateway（Workers + Durable Objects + D1）⇄(outbound WSS)⇄ bridge uplink ⇄ DSH Host 插件
+Android App ⇄(WSS)⇄ 自托管 Gateway（Node.js + SQLite，纯公网 IP，自签 + pin）⇄(outbound WSS)⇄ bridge uplink ⇄ DSH Host 插件
 ```
 
 - **手机 App**：Expo / React Native（Android 先行），Neumorphism 视觉风格。
@@ -32,15 +32,17 @@ Android App ⇄(WSS)⇄ Cloudflare Gateway（Workers + Durable Objects + D1）�
 - **认证（无账号，设备证书而非官方 cookie）**：
   - P1：**LAN 一次性配对**（TLS + 扫码/手填固定自签证书指纹；设备 Ed25519 密钥 + 主机签名的绑定证书，
     挑战-响应认证，可吊销），**不把官方 owner cookie 给手机**；
-  - P3：**Cloudflare Gateway 短期 JWT + refresh 轮换 + 设备吊销闭环**（授权版本、关闭存量 WS、重连先同步）。
-- **Gateway**：Cloudflare Workers + Durable Objects + D1（本地用 `wrangler dev`）；权威安全状态放 DO，
-  持久事实放 D1，KV 只做允许短暂旧值的缓存。
+  - P3：**自托管 Gateway 的 session token + 设备签名续期 + 设备吊销闭环**（授权版本、关闭存量 WS、重连先同步）；
+    首次扫码绑定后按在线状态选电脑，**不需要重新扫码**。
+- **Gateway**：Node.js 单进程 + SQLite（设计见 [docs/p3-selfhost-gateway.md](docs/p3-selfhost-gateway.md)）；
+  权威安全状态（接入码核销、授权版本、吊销）只在单库事务内提交。
 - **推送**：阶段 3 接小米 Mi Push，推送层做成 provider 接口预留其它厂商。
 - **多设备**：P2 做设备列表/切换基础与两台电脑的 LAN 数据隔离；阶段 3 做 Gateway 多电脑切换与吊销。
 
 ## 文档
 
 - 架构与方案：[docs/native-mobile-remote-design.md](docs/native-mobile-remote-design.md)
+- **P3 公网接入（自托管 Gateway、纯 IP、自签 pin）**：[docs/p3-selfhost-gateway.md](docs/p3-selfhost-gateway.md)
 - **实现事实基准**：[docs/implementation-facts.md](docs/implementation-facts.md)（DSH 0.2.1-rc.2 源码核实 + 修订决策）
 - 协议规范（`mobile/v1`）：[docs/protocol.md](docs/protocol.md)
 - 安全模型（凭据/配对/吊销/存储分工）：[docs/security.md](docs/security.md)
@@ -54,7 +56,7 @@ Android App ⇄(WSS)⇄ Cloudflare Gateway（Workers + Durable Objects + D1）�
 ## 当前进度
 
 阶段顺序：P0 协议事实验证（已完成、范围有限）→ P1 Host 适配原型 + LAN 设备鉴权 + 可靠性闭环 →
-P2 Android App LAN MVP → P3 Cloudflare Gateway + 多电脑切换 + 小米推送 → P4 增强 / E2EE / 托盘 / 上架。
+P2 Android App LAN MVP → P3 自托管 Gateway + 多电脑切换 + 小米推送 → P4 增强 / E2EE / 托盘 / 上架。
 
 - [x] 方案设计、实现事实核实、功能取舍表、视觉规范、仓库骨架
 - [x] **阶段 0：协议事实验证（部分范围）** —— `tools/protocol-probe` 在 Node 24 + 本机 DSH `0.2.1-rc.2` 跑通
@@ -82,8 +84,8 @@ P2 Android App LAN MVP → P3 Cloudflare Gateway + 多电脑切换 + 小米推�
   - **Android 模拟器**（API 36）实测：pinned TLS 配对/握手/Ed25519、会话/流式/发送、断线重连、吊销、
     双 host 切换、pin 负向拒绝；**真机（Doze/Wi-Fi/相机/卸载清除）与 release 构建 ⏳**；
   - 详见 [P2 验收报告](docs/p2-report.md)、[P2 spike 证据](docs/p2-spikes.md) 与 [变更记录](docs/changelog.md)。
-- [ ] **阶段 3：Cloudflare Gateway + 多电脑切换 + 小米推送** —— 外网中转、enrollment/配对/presence、
-  device JWT+refresh+吊销闭环、多电脑切换、Mi Push 审批提醒、DO 休眠/重连（R6 Gateway/R8）
+- [ ] **阶段 3：自托管 Gateway + 多电脑切换 + 小米推送** —— 外网中转、host 接入码/配对/presence、
+  device session token+吊销闭环、多电脑切换、Mi Push 审批提醒、网关重启/重连（R6 Gateway/R8-gw）
 - [ ] **阶段 4：增强** —— 附件/搜索/fork、模型切换、通知动作、E2EE、电脑托盘/自启、上架
 
 ## 快速验证（阶段 0）
@@ -143,7 +145,7 @@ pwsh -File tools/android-env/run-emulator-acceptance.ps1 -Mode basic -Apk <debug
 
 ```
 packages/   mobile-protocol / dsh-mobile-bridge / mobile-push-xiaomi（P3）/ e2e（P2 起）
-apps/       gateway（Cloudflare Worker + DO + D1，P3）/ mobile（Expo App）
+apps/       gateway（Node.js + SQLite 自托管 Gateway，P3）/ mobile（Expo App）
 tools/      protocol-probe（P0 验证）/ bridge-probe（P1 假手机测试客户端）/
             mobile-e2e（P2 真实 dsh+bridge+AppClient 场景）/ reducer-fixtures（S29 夹具）/
             mobile-spikes（TLS/Ed25519/存储 spike）/ android-env（SDK/JDK/AVD/构建/模拟器验收）
