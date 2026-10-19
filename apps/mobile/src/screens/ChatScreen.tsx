@@ -6,6 +6,10 @@
  * Protocol rules reflected here:
  * - the streaming row is transient (never a durable message); stop keeps it
  *   until the computer confirms (no local optimistic delete);
+ * - rows are produced by `buildChatRows` so the streaming row only exists while
+ *   `isStreamingVisible` holds (a settled row must not render twice, §5.3);
+ * - the single stop entry point lives in the top bar and is driven by
+ *   `chatTurnActive`, so it survives a reconnect mid-tool (A10);
  * - "queue" and "steer" are separate actions with different copy; steer is not
  *   cancel (protocol §5.3);
  * - truncated content is marked, unknown event types get a placeholder;
@@ -14,6 +18,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FlatList, KeyboardAvoidingView, Platform, StatusBar, Text, View } from "react-native";
 
+import { buildChatRows, chatTurnActive, type ChatRowModel } from "../chat/index.ts";
 import type { ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import {
   formatClock,
@@ -35,10 +40,7 @@ import { ScreenScaffold } from "../ui/components/ScreenScaffold.tsx";
 import { ToolCard } from "../ui/components/ToolCard.tsx";
 import { useNow } from "../ui/hooks/useNow.ts";
 
-type ChatRow =
-  | { key: string; kind: "streaming" }
-  | { key: string; kind: "pending"; card: PendingCard }
-  | { key: string; kind: "item"; item: ChatItem };
+type ChatRow = ChatRowModel<PendingCard>;
 
 const RECENT_CLOSED_MS = 5 * 60_000;
 
@@ -74,7 +76,6 @@ export function ChatScreen() {
   const [steerVisible, setSteerVisible] = useState(false);
   const listRef = useRef<FlatList<ChatRow> | null>(null);
 
-  const streaming = chat?.streaming;
   const activePending = useMemo(
     () =>
       Object.values(pending).filter(
@@ -88,22 +89,19 @@ export function ChatScreen() {
     [pending, activeSessionId, now],
   );
 
-  useEffect(() => {
-    if (stopping && streaming === undefined) clearStopping();
-  }, [stopping, streaming, clearStopping]);
+  // The stop affordance must not depend on the streaming row being visible:
+  // after a reconnect/reopen the turn is only visible as a running tool card,
+  // and a settled-but-retained stream row is hidden by the display rules (A10).
+  const turnActive = chatTurnActive(chat);
 
-  const rows = useMemo<ChatRow[]>(() => {
-    const result: ChatRow[] = [];
-    if (streaming !== undefined) result.push({ key: "streaming", kind: "streaming" });
-    for (const card of activePending) result.push({ key: `pending:${card.pendingId}`, kind: "pending", card });
-    const items = chat?.items ?? [];
-    for (let index = items.length - 1; index >= 0; index -= 1) {
-      const item = items[index];
-      if (item === undefined) continue;
-      result.push({ key: `item:${item.kind}:${item.id}`, kind: "item", item });
-    }
-    return result;
-  }, [streaming, activePending, chat?.items]);
+  useEffect(() => {
+    if (stopping && !turnActive) clearStopping();
+  }, [stopping, turnActive, clearStopping]);
+
+  // Rows come from the reducer's display rules so a settled assistant row is
+  // never rendered twice (protocol §5.3): the streaming row exists only while
+  // `isStreamingVisible` is true.
+  const rows = useMemo<ChatRow[]>(() => buildChatRows(chat, activePending), [chat, activePending]);
 
   const hasMore = chat?.hasMore ?? false;
   const pendingTotal = activePending.filter(
@@ -132,11 +130,26 @@ export function ChatScreen() {
   return (
     <ScreenScaffold
       title={title ?? "会话"}
-      subtitle={`${phaseLabel(phase)}${streaming === undefined ? "" : " · 生成中"}`}
+      subtitle={`${phaseLabel(phase)}${turnActive ? " · 生成中" : ""}`}
       onBack={handleBack}
       backLabel="返回会话列表"
       right={
         <>
+          {/* Single stop entry point (A10): independent of the streaming row so
+              the round stays cancellable while a tool runs after a reconnect. */}
+          {turnActive ? (
+            <NeuButton
+              variant="danger"
+              size="sm"
+              loading={stopping}
+              disabled={stopping}
+              onPress={() => void stopCurrentSession()}
+              accessibilityLabel="停止当前回合"
+              accessibilityHint="只取消当前回合，不会本地删除消息，等待电脑确认"
+            >
+              {stopping ? "停止中…" : "停止"}
+            </NeuButton>
+          ) : null}
           <NeuIconButton
             glyph="✉"
             accessibilityLabel={pendingTotal > 0 ? `审批与提问中心，${String(pendingTotal)} 个待处理` : "审批与提问中心"}
@@ -192,26 +205,9 @@ export function ChatScreen() {
             }
             renderItem={({ item: row }) => {
               if (row.kind === "streaming") {
-                return (
-                  <NeuStreamingBubble
-                    text={streaming?.text ?? ""}
-                    footer={
-                      <View style={{ marginTop: tokens.space.x2 }}>
-                        <NeuButton
-                          variant="danger"
-                          size="sm"
-                          loading={stopping}
-                          disabled={stopping}
-                          onPress={() => void stopCurrentSession()}
-                          accessibilityLabel="停止当前回合"
-                          accessibilityHint="只取消当前回合，不会本地删除消息；等待电脑确认"
-                        >
-                          {stopping ? "等待电脑确认停止…" : "停止"}
-                        </NeuButton>
-                      </View>
-                    }
-                  />
-                );
+                // Text comes from streamingDisplayText via buildChatRows; the
+                // reasoning lane is not rendered by the P2 contract.
+                return <NeuStreamingBubble text={row.text} />;
               }
               if (row.kind === "pending") {
                 return (
@@ -307,7 +303,7 @@ export function ChatScreen() {
       >
         <NeuHintText>
           「打断并引导」（steer）会让电脑端中断当前正在执行的回合，立即处理你这条消息。它 ≠ 停止任务：
-          若你只想取消当前回合，请使用流式消息上的「停止」按钮。
+          若你只想取消当前回合，请使用顶部的「停止」按钮。
         </NeuHintText>
         <View style={{ flexDirection: "row", gap: tokens.space.x3, marginTop: tokens.space.x3 }}>
           <NeuButton variant="primary" style={{ flex: 1 }} onPress={() => void handleSend("steer")} accessibilityLabel="确认打断并引导">

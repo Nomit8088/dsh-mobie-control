@@ -90,6 +90,13 @@ internal class PinnedClient(expectedSpkiB64: String) {
     .sslSocketFactory(sslSocketFactory, trustManager)
     // See the file header: host identity = SPKI pin + host Ed25519 proof (protocol §2.1/§3.3.1).
     .hostnameVerifier { _, _ -> true }
+    // Never follow redirects. The pin is checked for the connection we opened, so a
+    // 3xx would either replay the request against a host that was never validated
+    // (HTTPS -> HTTP downgrade where cleartext is permitted) or silently turn a
+    // POST/claim into a GET without its body. A redirect is a protocol violation on
+    // this hop and is surfaced as an error by PinnedTransport.
+    .followRedirects(false)
+    .followSslRedirects(false)
     .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     .readTimeout(HTTP_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     .writeTimeout(HTTP_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)

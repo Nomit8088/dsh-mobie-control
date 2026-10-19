@@ -1,20 +1,27 @@
 # P2 emulator acceptance driver.
 #
-# Starts a real DSH + mobile bridge, pairs the installed App through the real
-# bridge admin API, launches the App with a `dshmobile://selftest` deep link
-# (one base64url `cfg` token), captures the in-App self-test rows from logcat,
-# and optionally triggers a host-side revocation.
+# Starts a real DSH + mobile bridge, launches the installed App with a
+# `dshmobile://selftest` deep link (one base64url `cfg` token), captures the
+# in-App self-test rows from logcat, and optionally triggers a host-side
+# revocation.
+#
+# The App must ALREADY be paired with the bridge before a mode runs: the deep link
+# never carries a pairing URI (A1), so pairing is the App's own scan/manual flow
+# against the bridge admin QR (`http://127.0.0.1:<AdminPort>/pair/new`). The script
+# prints that admin URL; `-KeepAppData` reuses a previous pairing.
 #
 # Usage:
-#   pwsh -NoProfile -ExecutionPolicy Bypass -File tools/android-env/run-emulator-acceptance.ps1 -Mode basic
-#   pwsh ... -Mode reconnect -SkipInstall
-#   pwsh ... -Mode revoke -SkipInstall
-#   pwsh ... -Mode dual-host -SkipInstall
-#   pwsh ... -Mode basic -Build          # build the debug APK first
+#   pwsh ... -File tools/android-env/run-emulator-acceptance.ps1 -Mode basic -KeepAppData
+#   pwsh ... -Mode reconnect -SkipInstall -KeepAppData
+#   pwsh ... -Mode revoke -SkipInstall -KeepAppData
+#   pwsh ... -Mode dual-host -SkipInstall -KeepAppData   # both hosts paired manually
+#   pwsh ... -Mode basic -Build             # build the debug APK first
+#   pwsh ... -Mode basic -FreshAppData      # wipe pairing, then pair manually
 #
 # Evidence goes to .tmp/android-env/acceptance-<mode>/ (logcat.txt, result.json,
-# screenshots, dsh logs). Everything started here is stopped again and the
-# ports are checked before the script returns.
+# screenshots, dsh logs). Pairing codes and deep-link payloads are redacted there.
+# Everything started here is stopped again and the ports are checked before the
+# script returns.
 param(
   [ValidateSet('basic', 'reconnect', 'revoke', 'dual-host', 'pin-negative')]
   [string]$Mode = 'basic',
@@ -33,24 +40,35 @@ param(
   [switch]$Build,
   [switch]$Keep,
   [switch]$KeepAppData,
+  # Wipe the App's pairing/identity (then pair manually); never implicit, because a
+  # wiped App has no binding and the selftest deep link cannot create one (A1).
+  [switch]$FreshAppData,
   [switch]$AllowBusyPorts
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $workDir = Join-Path $repoRoot ('.tmp/android-env/acceptance-' + $Mode)
 New-Item -ItemType Directory -Force -Path $workDir | Out-Null
-# Bridge state persists TLS material + bindings + pairing codes; start from a
-# clean data dir so each acceptance run pairs fresh (otherwise a stale binding
-# list can target an already-revoked binding in the revoke scenario).
-foreach ($label in @('a', 'b')) {
-  $staleDataDir = Join-Path $workDir ('bridge-data-' + $label)
-  if (Test-Path $staleDataDir) { Remove-Item $staleDataDir -Recurse -Force -ErrorAction SilentlyContinue }
-}
 $logPath = Join-Path $workDir 'acceptance.log'
 function Log($message) {
   $line = "[$(Get-Date -Format o)] $message"
   Add-Content -Path $logPath -Value $line
   Write-Host $line
+}
+# Bridge state persists TLS material + bindings + pairing codes.
+# -KeepAppData also keeps this state: the App still holds the binding, and a fresh
+# bridge identity (new hostId/tlsFp) would silently invalidate it. Every other run
+# starts clean, so a stale binding cannot target an already-revoked pairing.
+if (-not $KeepAppData) {
+  foreach ($label in @('a', 'b')) {
+    $staleDataDir = Join-Path $workDir ('bridge-data-' + $label)
+    if (Test-Path $staleDataDir) { Remove-Item $staleDataDir -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+} else {
+  Log 'keeping bridge data dirs: the App still holds the matching binding'
+  if (-not (Test-Path (Join-Path $workDir 'bridge-data-a'))) {
+    Log "WARN: no previous bridge data under $workDir; the App binding cannot match a fresh bridge — pair again with -FreshAppData"
+  }
 }
 $env:JAVA_HOME = $JdkRoot
 $env:ANDROID_HOME = $SdkRoot
@@ -132,7 +150,8 @@ function Start-Host([string]$label, [int]$dshPort, [int]$bridgePort, [int]$admin
   }
   if ($null -eq $info) { throw "dsh[$label] admin API did not become ready" }
   $pair = Invoke-RestMethod -Uri "$admin/pair/new" -TimeoutSec 5
-  Log "host[$label] ready hostId=$($info.host.hostId) pairCodeIssued=$($pair.code)"
+  # Never log the pairing code itself (one-time secret): length + masked prefix only.
+  Log "host[$label] ready hostId=$($info.host.hostId) pairCodeIssued=true pairCodeLength=$($pair.code.Length) pairCodeMasked=$(Mask-PairCode $pair.code)"
   return [pscustomobject]@{ label = $label; admin = $admin; info = $info; pair = $pair; pid = $child.Id }
 }
 function Stop-StartedProcesses() {
@@ -142,6 +161,39 @@ function Stop-StartedProcesses() {
   if ($null -ne $started.metroPid) {
     try { & taskkill /PID "$($started.metroPid)" /T /F *> $null } catch { }
   }
+}
+# Log hygiene: this driver mints one-time pairing codes / pairing URIs and puts
+# them into a deep link. None of that may reach the acceptance logs verbatim:
+#   - the pairing code is only logged as length + a short prefix;
+#   - the "am start" line is logged with the deep-link query redacted;
+#   - a logcat snapshot kept on disk is written through Remove-Secrets.
+function Mask-PairCode([string]$code) {
+  if ([string]::IsNullOrEmpty($code)) { return '<none>' }
+  if ($code.Length -le 4) { return '****' }
+  return $code.Substring(0, 2) + ('*' * ($code.Length - 2))
+}
+function Mask-DeepLink([string]$link) {
+  if ([string]::IsNullOrEmpty($link)) { return "" }
+  $questionMark = $link.IndexOf('?')
+  if ($questionMark -lt 0) { return $link }
+  return $link.Substring(0, $questionMark) + '?...(redacted)'
+}
+# Each pattern keeps the parameter name and replaces only the value, so a
+# redacted log line still explains what was there.
+$script:secretPatterns = @(
+  @{ Pattern = 'cfg=[A-Za-z0-9_-]+'; Replacement = 'cfg=<redacted>' },
+  @{ Pattern = 'pairstr=[A-Za-z0-9_-]+'; Replacement = 'pairstr=<redacted>' },
+  @{ Pattern = 'pair2str=[A-Za-z0-9_-]+'; Replacement = 'pair2str=<redacted>' },
+  @{ Pattern = '[?&]c=[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}'; Replacement = 'c=<redacted>' },
+  @{ Pattern = 'token=[A-Za-z0-9._~+/-]+=*'; Replacement = 'token=<redacted>' },
+  # Bare Crockford pairing code (K7Q2-M4XZ): same shape the App redacts in errors.
+  @{ Pattern = '\b[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}\b'; Replacement = '<pair-code>' }
+)
+function Remove-Secrets([string]$text) {
+  if ([string]::IsNullOrEmpty($text)) { return $text }
+  $result = $text
+  foreach ($entry in $script:secretPatterns) { $result = [regex]::Replace($result, $entry.Pattern, $entry.Replacement) }
+  return $result
 }
 function Base64Url([string]$text) {
   $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
@@ -256,28 +308,55 @@ try {
     Log ("adb install: " + ($install.Trim() -replace "`r?`n", ' '))
     if ($install -notmatch 'Success') { throw "adb install failed: $install" }
   }
-  # Deterministic runs: clear saved host bindings/device identity unless asked to
-  # keep them (R3-style "reopen the app" checks can pass -KeepAppData).
-  if (-not $KeepAppData) {
+  # Pairing is the App's own flow now (A1): the deep link cannot carry a pairing
+  # URI, so a run needs an already-paired App. Clearing app data would destroy that
+  # binding, so it is an explicit opt-in that then requires a manual re-pair.
+  if ($KeepAppData) {
+    Log "keeping app data: reusing the existing pairing (device identity + host list)"
+  } else {
+    Log "app data will be cleared (fresh device identity + empty host list)."
+    Log ("pair the App afterwards against " + (Remove-Secrets ("http://127.0.0.1:" + $AdminPort + "/pair/new")) + ", then re-run with -KeepAppData")
+  }
+  if (-not $KeepAppData -and -not $FreshAppData) {
+    throw ("this run needs an already-paired App: pass -KeepAppData to reuse the current pairing, " +
+      "or -FreshAppData to wipe it and pair manually afterwards (the selftest deep link no longer pairs). Pairing QR: " +
+      (Remove-Secrets ("http://127.0.0.1:" + $AdminPort + "/pair/new")))
+  }
+  if ($FreshAppData) {
     & $adb -s emulator-5554 shell pm clear $packageName 2>&1 | Out-Null
-    Log "cleared app data (pm clear $packageName): fresh device identity + empty host list"
+    Log "cleared app data (pm clear $packageName): fresh device identity + empty host list; pair manually before launching"
+    throw ("app data cleared: pair the App against " + (Remove-Secrets ("http://127.0.0.1:" + $AdminPort + "/pair/new")) + " and re-run with -KeepAppData")
   }
-  $cfg = [ordered]@{ mode = $Mode; pairUri = $hostA.pair.pairingUri; marker = ('P2-' + $Mode.ToUpper() + '-' + (Get-Date -Format 'HHmmss')) }
+  # The self-test deep link is a *local verification* entry point only (A1):
+  # selftest.ts rejects every payload that carries pairing material, so pairing
+  # always happens in the App itself (scan the QR from the bridge admin or paste
+  # the URI on the pairing screen, then confirm the fingerprint). This driver only
+  # drives the acceptance run against an already-paired host.
+  $cfg = [ordered]@{ mode = $Mode; marker = ('P2-' + $Mode.ToUpper() + '-' + (Get-Date -Format 'HHmmss')) }
   if ($Mode -eq 'pin-negative') {
-    # Pair with a corrupted pin; the App must abort in the TLS layer.
-    $cfg.mode = 'basic'
-    $cfg.pairUri = Corrupt-PairingFingerprint $hostA.pair.pairingUri
-    Log 'pin-negative: pairing URI carries a corrupted TLS SPKI fingerprint (last character flipped)'
+    # pin-negative must SHOW a corrupted fingerprint to the user (the App has to
+    # reject it at the TLS layer), which only the pairing screen can do now.
+    Log "pin-negative cannot run unattended: the deep link no longer carries pairing URIs (A1)."
+    Log ("pair manually with this corrupted URI, confirm the fingerprint, and expect a TLS SPKI mismatch: " +
+      (Remove-Secrets (Corrupt-PairingFingerprint $hostA.pair.pairingUri)))
+    throw "pin-negative requires manual pairing on the pairing screen (see acceptance.log)"
   }
-  if ($null -ne $hostB) { $cfg.uri2 = $hostB.pair.pairingUri }
+  if ($null -ne $hostB) {
+    # dual-host needs the second host paired before the run (pairing is manual now),
+    # and even then the run cannot switch to it: only a pairing URI makes the self
+    # test pair+switch host B, and the deep link no longer carries one (A1).
+    Log "dual-host: pair host B manually (QR from $($hostB.admin)/pair/new); the R7 switch is expected to SKIP because the deep link never carries a pairing URI"
+  }
   $cfgToken = Base64Url ($cfg | ConvertTo-Json -Compress)
   $deepLink = "dshmobile://selftest?cfg=$cfgToken"
   & $adb -s emulator-5554 logcat -c 2>&1 | Out-Null
   & $adb -s emulator-5554 shell am force-stop $packageName 2>&1 | Out-Null
   Start-Sleep -Milliseconds 500
   Log "launching App: mode=$Mode"
+  Log ("adb shell am start -W -n " + $activity + " -a android.intent.action.VIEW -d " + (Mask-DeepLink $deepLink))
   $launch = & $adb -s emulator-5554 shell am start -W -n $activity -a android.intent.action.VIEW -d $deepLink 2>&1 | Out-String
-  Log ("am start: " + ($launch.Trim() -replace "`r?`n", ' '))
+  # adb may echo the intent (deep link included): redact before logging.
+  Log ("am start: " + (Remove-Secrets (($launch.Trim()) -replace "`r?`n", ' ')))
 
   # -------------------------------------------------------------------------
   # watch logcat for self-test rows
@@ -324,8 +403,11 @@ try {
     }
   }
   & $adb -s emulator-5554 exec-out screencap -p > (Join-Path $workDir 'final-screen.png') 2>$null
+  # Redacted snapshot only: the raw buffer can contain the pairing code / deep
+  # link echoed by the framework, and .tmp/ is not a secret store.
   $logcat = & $adb -s emulator-5554 logcat -d 2>&1 | Out-String
-  Set-Content -Path (Join-Path $workDir 'logcat.txt') -Value $logcat -Encoding utf8NoBOM
+  Set-Content -Path (Join-Path $workDir 'logcat.txt') -Value (Remove-Secrets $logcat) -Encoding utf8NoBOM
+  Log 'logcat.txt written with pairing codes / deep-link payloads redacted'
   Set-Content -Path (Join-Path $workDir 'selftest-rows.txt') -Value ($rows -join "`n") -Encoding utf8NoBOM
 
   $pass = 0; $fail = 0; $skip = 0

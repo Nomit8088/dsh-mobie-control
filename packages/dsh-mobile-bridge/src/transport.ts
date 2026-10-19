@@ -6,7 +6,13 @@
 import { createServer, type Server } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { WebSocket, WebSocketServer } from "ws";
+import { createRequire } from "node:module";
+import type { WebSocket, WebSocketServer } from "ws";
+
+const require = createRequire(import.meta.url);
+const wsModule = require("ws");
+const RealWebSocket = (wsModule.WebSocket ?? wsModule) as typeof WebSocket;
+const RealWebSocketServer = (wsModule.WebSocketServer ?? wsModule.Server) as typeof WebSocketServer;
 import { CLOSE_CODES, DEFAULT_LIMITS, MAX_CONNECTIONS_PER_HOST, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, PROTOCOL_VERSION, OUTBOUND_BUFFER_MAX_FRAMES } from "../../mobile-protocol/src/constants.ts";
 import { BridgeError, toWireError } from "../../mobile-protocol/src/errors.ts";
 import {
@@ -29,6 +35,7 @@ import {
 import type { Ed25519Identity } from "../../mobile-protocol/src/sign.ts";
 import { createChallenge, verifyHello, type AuthenticatedDevice, type ChallengeState } from "./auth.ts";
 import type { BridgeStore } from "./store.ts";
+import { pickLanAddress } from "./tls.ts";
 import type { TlsMaterial } from "./types.ts";
 
 export interface TransportDeps {
@@ -250,7 +257,7 @@ export class MobileConnection {
   }
 
   send(frame: OutboundFrame): boolean {
-    if (this.socket.readyState !== WebSocket.OPEN) return false;
+    if (this.socket.readyState !== RealWebSocket.OPEN) return false;
     const text = encodeFrame(frame);
     if (frameByteLength(text) > DEFAULT_LIMITS.maxFrameBytes) {
       this.transport.log("warn", "outbound frame exceeds maxFrameBytes; closing connection for resync");
@@ -378,7 +385,7 @@ export class MobileTransport {
   async start(): Promise<{ wsUrl: string; httpUrl: string; listenAddress: string; port: number }> {
     const { certPem, keyPem } = this.deps.tls;
     const httpsServer = createServer({ cert: certPem, key: keyPem }, (request, response) => void this.handleHttp(request, response));
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new RealWebSocketServer({ noServer: true });
     httpsServer.on("upgrade", (request, socket, head) => {
       const url = request.url ?? "/";
       if (url !== "/mobile/v1") {
@@ -409,7 +416,9 @@ export class MobileTransport {
     this.wss = wss;
     const address = httpsServer.address() as AddressInfo | null;
     const port = address?.port ?? this.deps.port;
-    const hostForUrl = this.deps.bindHost.includes(":") ? "[" + this.deps.bindHost + "]" : this.deps.bindHost;
+    const isWildcard = this.deps.bindHost === "0.0.0.0" || this.deps.bindHost === "::" || this.deps.bindHost === "";
+    const advertisedHost = isWildcard ? pickLanAddress() : this.deps.bindHost;
+    const hostForUrl = advertisedHost.includes(":") ? "[" + advertisedHost + "]" : advertisedHost;
     this.log("info", "mobile/v1 listening on wss://" + hostForUrl + ":" + port + "/mobile/v1 (SPKI " + this.deps.tls.spkiFingerprint + ")");
     this.log("info", "pairing admin listening on http://" + this.deps.adminHost + ":" + this.deps.adminPort + "/admin");
     return {

@@ -26,6 +26,14 @@ $env:ANDROID_SDK_ROOT = $SdkRoot
 $env:EXPO_NO_TELEMETRY = '1'
 $env:PATH = "$JdkRoot\bin;$SdkRoot\platform-tools;$SdkRoot\cmdline-tools\latest\bin;$env:PATH"
 
+$shimPath = Join-Path $repoRoot '.tmpp2-acceptance
+ative-realpath.cjs'
+if (Test-Path $shimPath) {
+  $shimForward = $shimPath.Replace('', '/')
+  $env:NODE_OPTIONS = "--require $shimForward"
+  Write-Host "Injected Node realpath shim for pnpm junctions: $shimForward"
+}
+
 # Java/Gradle do not inherit HTTP_PROXY; pass it as JVM flags. Avoid "|" in values:
 # gradlew.bat is a batch file and cmd treats it as a pipe.
 $gradleProxy = ''

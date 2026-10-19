@@ -29,7 +29,7 @@ import { NeuBadge, NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
 import { ScreenScaffold } from "../ui/components/ScreenScaffold.tsx";
 import { useNow } from "../ui/hooks/useNow.ts";
 
-type Tab = "scan" | "manual";
+type Tab = "paste" | "scan" | "manual";
 
 export function PairScreen() {
   const { tokens } = useTheme();
@@ -39,9 +39,10 @@ export function PairScreen() {
   const confirmPairing = useAppStore((state) => state.confirmPairing);
   const resetPairing = useAppStore((state) => state.resetPairing);
   const back = useAppStore((state) => state.back);
-  const [tab, setTab] = useState<Tab>("scan");
+  const [tab, setTab] = useState<Tab>("paste");
   const [permission, requestPermission] = useCameraPermissions();
   const [manual, setManual] = useState({ wsUrl: "", pairCode: "", hostId: "", hostPubKey: "", tlsFp: "" });
+  const [pastedUri, setPastedUri] = useState("");
   // The real PairingApi.manualTarget needs a TLS pin (tlsFp) and a hostId, so
   // the advanced section starts expanded for the manual fallback.
   const [advanced, setAdvanced] = useState(true);
@@ -117,12 +118,54 @@ export function PairScreen() {
             onChange={setTab}
             accessibilityLabel="配对方式"
             options={[
-              { value: "scan", label: "扫码配对" },
-              { value: "manual", label: "手填配对码" },
+              { value: "paste", label: "🔗 粘贴链接(推荐)" },
+              { value: "scan", label: "📷 扫码配对" },
+              { value: "manual", label: "⌨️ 手填参数" },
             ]}
           />
 
-          {tab === "scan" ? (
+          {tab === "paste" ? (
+            <View style={{ gap: tokens.space.x3 }}>
+              <NeuCard spec="raised-md" style={{ gap: tokens.space.x3 }}>
+                <Text style={textStyle(tokens, "base", { fontWeight: tokens.font.weightSemibold })}>
+                  粘贴扫描结果或配对链接
+                </Text>
+                <NeuHintText>
+                  无论通过手机浏览器、微信或系统扫码工具识别出的配对二维码文本，直接粘贴到下方即可一键自动连接电脑：
+                </NeuHintText>
+                <NeuInput
+                  value={pastedUri}
+                  onChangeText={(text) => {
+                    setPastedUri(text);
+                    if (text.trim().startsWith("dshmobile://pair/v1")) {
+                      void scanPairingPayload(text.trim());
+                    }
+                  }}
+                  placeholder="在此粘贴 dshmobile://pair/v1?... 链接"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  accessibilityLabel="粘贴配对链接"
+                />
+                <NeuButton
+                  variant="primary"
+                  fullWidth
+                  onPress={() => {
+                    if (pastedUri.trim().length === 0) return;
+                    void scanPairingPayload(pastedUri.trim());
+                  }}
+                  disabled={pastedUri.trim().length === 0}
+                  accessibilityLabel="立即解析并连接电脑"
+                >
+                  🚀 立即解析并连接电脑
+                </NeuButton>
+              </NeuCard>
+              <NeuCard spec="inset-sm" style={{ gap: tokens.space.x2 }}>
+                <Text style={textStyle(tokens, "sm", { fontWeight: tokens.font.weightMedium })}>使用指南</Text>
+                <NeuHintText>• 推荐：用手机微信或浏览器扫电脑上的二维码，复制识别结果粘贴到上方。</NeuHintText>
+                <NeuHintText>• 也可点击「📷 扫码配对」使用 App 内相机，或点击「⌨️ 手填参数」逐项填报。</NeuHintText>
+              </NeuCard>
+            </View>
+          ) : tab === "scan" ? (
             <View style={{ gap: tokens.space.x3 }}>
               {permission === null ? (
                 <NeuCard style={{ alignItems: "center", gap: tokens.space.x2 }}>
@@ -154,10 +197,31 @@ export function PairScreen() {
                 </NeuCard>
               )}
               <NeuCard spec="inset-sm" style={{ gap: tokens.space.x2 }}>
-                <Text style={textStyle(tokens, "sm", { fontWeight: tokens.font.weightMedium })}>扫码步骤</Text>
-                <NeuHintText>1. 在电脑端 DSH Mobile bridge 打开配对页（二维码 60 秒内有效）。</NeuHintText>
-                <NeuHintText>2. 手机对准二维码，扫描后会先展示主机名与证书指纹。</NeuHintText>
-                <NeuHintText>3. 与电脑屏幕上的指纹核对一致后，再点击「开始配对」。</NeuHintText>
+                <Text style={textStyle(tokens, "sm", { fontWeight: tokens.font.weightMedium })}>扫码或粘贴配对链接</Text>
+                <NeuHintText>若相机扫码未触发，可直接在此粘贴浏览器或系统扫码得到的完整链接：</NeuHintText>
+                <NeuInput
+                  value={pastedUri}
+                  onChangeText={(text) => {
+                    setPastedUri(text);
+                    if (text.trim().startsWith("dshmobile://pair/v1")) {
+                      void scanPairingPayload(text.trim());
+                    }
+                  }}
+                  placeholder="在此粘贴 dshmobile://pair/v1?... 链接"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  accessibilityLabel="粘贴配对链接"
+                />
+                {pastedUri.trim().length > 0 ? (
+                  <NeuButton
+                    variant="primary"
+                    size="sm"
+                    onPress={() => void scanPairingPayload(pastedUri.trim())}
+                    accessibilityLabel="立即解析配对链接"
+                  >
+                    立即解析并配对
+                  </NeuButton>
+                ) : null}
               </NeuCard>
               <NeuButton
                 variant="ghost"
@@ -172,7 +236,13 @@ export function PairScreen() {
               <NeuInput
                 label="电脑地址"
                 value={manual.wsUrl}
-                onChangeText={(text) => setManual((current) => ({ ...current, wsUrl: text }))}
+                onChangeText={(text) => {
+                  if (text.trim().startsWith("dshmobile://pair/v1")) {
+                    void scanPairingPayload(text.trim());
+                    return;
+                  }
+                  setManual((current) => ({ ...current, wsUrl: text }));
+                }}
                 placeholder="wss://192.168.1.8:3780/mobile/v1"
                 autoCapitalize="none"
                 autoCorrect={false}

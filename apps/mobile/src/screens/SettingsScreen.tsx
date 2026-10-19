@@ -213,7 +213,10 @@ export function SettingsScreen() {
           <View style={{ flexDirection: "row", alignItems: "center", gap: tokens.space.x3 }}>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={textStyle(tokens, "sm", { fontWeight: tokens.font.weightMedium })}>包含测试消息发送</Text>
-              <NeuHintText>会在当前会话中真实发送一条标注为自检的消息。</NeuHintText>
+              <NeuHintText>
+                开启后会在当前会话中真实发送一条标注为自检的消息，并额外运行 basic 高级自检
+                （新建验收会话、发送、结束时断开连接）。关闭时既不发送也不断连。
+              </NeuHintText>
             </View>
             <NeuSwitch
               value={includeSend}

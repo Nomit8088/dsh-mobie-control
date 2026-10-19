@@ -72,6 +72,8 @@ export interface FakeClient extends AppClient {
   emitSubEnd(frame: SubEndFrame): void;
   emitApproval(frame: ApprovalRequestFrame): void;
   emitQuestion(frame: QuestionRequestFrame): void;
+  /** Emit the authoritative pending/list reconciliation (protocol §7.6, A5). */
+  emitPendingReconciled(list: { revision: number; items: PendingItem[]; scopeReset: boolean }): void;
   emitClosed(frame: InteractionClosedFrame): void;
   emitRevoked(frame: BindingRevokedFrame): void;
   emitResyncRequired(sessionId: string, reason: string): void;
@@ -145,6 +147,7 @@ function emptyEvents(): ClientEvents {
     onBindingRevoked: () => undefined,
     onResyncRequired: () => undefined,
     onAssistantRebaseline: () => undefined,
+    onPendingReconciled: () => undefined,
   };
 }
 
@@ -165,6 +168,7 @@ export class FakeClientImpl implements FakeClient {
   private failSend: Error | undefined;
   private readonly failCreate: Error | undefined;
   private readonly snapshots: Record<string, SessionSnapshot>;
+  private readonly bufferedEvents: Record<string, EventFrame[]> = {};
   private hostList: HostBinding[];
   private sessionList: SessionSummary[];
   private pendingItems: PendingItem[];
@@ -331,14 +335,28 @@ export class FakeClientImpl implements FakeClient {
     };
   }
 
-  async openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot }> {
+  async openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot; bufferedEvents?: EventFrame[] }> {
     this.calls.push({ method: "openSession", args: sessionId });
     if (this.phase.kind !== "ready") throw new Error("fake client: not connected");
     this.subCounter += 1;
     const subId = `sub_${this.subCounter}_${sessionId}`;
     this.activeSessionId = sessionId;
     this.lastSubId = subId;
-    return { subId, snapshot: this.snapshotFor(sessionId) };
+    const snapshot = this.snapshotFor(sessionId);
+    const bufferedEvents = this.bufferedEvents[sessionId];
+    return bufferedEvents === undefined ? { subId, snapshot } : { subId, snapshot, bufferedEvents };
+  }
+
+  /**
+   * Recovery-window events the next openSession() must return alongside the
+   * (older) buffered snapshot (contracts/client.ts openSession, A4).
+   */
+  setBufferedEvents(sessionId: string, frames: EventFrame[] | undefined): void {
+    if (frames === undefined) {
+      delete this.bufferedEvents[sessionId];
+      return;
+    }
+    this.bufferedEvents[sessionId] = [...frames];
   }
 
   async closeSession(sessionId: string): Promise<void> {
@@ -456,6 +474,12 @@ export class FakeClientImpl implements FakeClient {
     ];
     this.pendingRevision += 1;
     this.events.onQuestion(frame);
+  }
+
+  emitPendingReconciled(list: { revision: number; items: PendingItem[]; scopeReset: boolean }): void {
+    this.pendingItems = [...list.items];
+    this.pendingRevision = list.revision;
+    this.events.onPendingReconciled?.(list);
   }
 
   emitClosed(frame: InteractionClosedFrame): void {

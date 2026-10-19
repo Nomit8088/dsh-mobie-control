@@ -4,13 +4,22 @@
 # Usage:
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File tools/android-env/setup-android-sdk.ps1
 #   pwsh ... -SdkRoot D:\dev\android-sdk -JdkRoot D:\dev\jdk-17 -AvdName dsh_p2
+# Versions are pinned to what the project actually builds against:
+#   apps/mobile/android (generated) / expo SDK 58 + RN 0.88 -> compileSdk 37,
+#   build-tools 37.0.0, NDK 27.1.12297006.
 param(
   [string]$SdkRoot = 'D:\dev\android-sdk',
   [string]$JdkRoot = 'D:\dev\jdk-17',
   [string]$AvdName = 'dsh_p2',
   [string]$SystemImage = 'system-images;android-36;google_apis;x86_64',
-  [string]$Platform = 'platforms;android-36',
-  [string]$BuildTools = 'build-tools;36.0.0'
+  [string]$Platform = 'platforms;android-37',
+  [string]$BuildTools = 'build-tools;37.0.0',
+  # NDK is optional to install (RN builds using prebuilt .so only need it when a
+  # native module compiles C++); it is checked when present so a broken install
+  # cannot pass silently.
+  [string]$Ndk = 'ndk;27.1.12297006',
+  [switch]$SkipNdk,
+  [switch]$SkipEmulator
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -93,19 +102,49 @@ Log 'Accepting SDK licenses...'
 $yes = (1..40 | ForEach-Object { 'y' }) -join "`n"
 $yes | & $sdkmanager --sdk_root=$SdkRoot --licenses 2>&1 | ForEach-Object { Log "lic: $_" }
 
-foreach ($package in @('platform-tools', $Platform, $BuildTools, 'emulator', $SystemImage)) {
+$packages = @('platform-tools', $Platform, $BuildTools)
+if (-not $SkipEmulator) { $packages += @('emulator', $SystemImage) }
+if (-not $SkipNdk) { $packages += $Ndk }
+foreach ($package in $packages) {
   Log "Installing $package ..."
   & $sdkmanager --sdk_root=$SdkRoot --install $package 2>&1 | ForEach-Object { Log "sdk: $_" }
-  if ($LASTEXITCODE -ne 0) { Log "WARN: sdkmanager exited $LASTEXITCODE for $package" }
+  if ($LASTEXITCODE -ne 0) {
+    # Do not swallow this: it used to log a WARN and keep going, so a machine
+    # could finish "successfully" while missing compileSdk 37 / build-tools 37.
+    throw "sdkmanager failed for '$package' (exit $LASTEXITCODE); see $log"
+  }
+}
+
+# Verify the packages the Gradle build actually requires are on disk. The
+# directory layout is the SDK-manager contract:
+#   platforms/android-37/  build-tools/37.0.0/  ndk/27.1.12297006/
+function Assert-SdkPackage([string]$package, [string]$relativePath) {
+  $full = Join-Path $SdkRoot $relativePath
+  if (-not (Test-Path $full)) { return $false }
+  Log "verified $package at $full"
+  return $true
+}
+$missing = @()
+if (-not (Assert-SdkPackage $Platform 'platforms\android-37')) { $missing += "$Platform (platforms/android-37)" }
+if (-not (Assert-SdkPackage $BuildTools 'build-tools\37.0.0')) { $missing += "$BuildTools (build-tools/37.0.0)" }
+if (-not $SkipNdk) {
+  if (-not (Assert-SdkPackage $Ndk 'ndk\27.1.12297006')) { $missing += "$Ndk (ndk/27.1.12297006)" }
+}
+if ($missing.Count -gt 0) {
+  Log ('ERROR: required Android SDK packages are missing: ' + ($missing -join ', '))
+  [Console]::Error.WriteLine('required Android SDK packages are missing: ' + ($missing -join ', '))
+  exit 1
 }
 
 # 4) AVD
-$avdmanager = Join-Path $SdkRoot 'cmdline-tools\latest\bin\avdmanager.bat'
-$existing = & $avdmanager list avd 2>&1 | Out-String
-if ($existing -notmatch [regex]::Escape($AvdName)) {
-  Log "Creating AVD $AvdName ..."
-  'no' | & $avdmanager create avd -n $AvdName -k $SystemImage -d pixel_7 --force 2>&1 | ForEach-Object { Log "avd: $_" }
-} else { Log "AVD $AvdName already exists" }
+if (-not $SkipEmulator) {
+  $avdmanager = Join-Path $SdkRoot 'cmdline-tools\latest\bin\avdmanager.bat'
+  $existing = & $avdmanager list avd 2>&1 | Out-String
+  if ($existing -notmatch [regex]::Escape($AvdName)) {
+    Log "Creating AVD $AvdName ..."
+    'no' | & $avdmanager create avd -n $AvdName -k $SystemImage -d pixel_7 --force 2>&1 | ForEach-Object { Log "avd: $_" }
+  } else { Log "AVD $AvdName already exists" }
+} else { Log "Skipping AVD creation (-SkipEmulator)" }
 
 Log 'DONE'
 & $sdkmanager --sdk_root=$SdkRoot --list_installed 2>&1 | ForEach-Object { Log "installed: $_" }

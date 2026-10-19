@@ -6,9 +6,11 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
+import { renderPairingHtml } from "./admin-html.ts";
+
 export interface AdminDeps {
   info(): Promise<Record<string, unknown>>;
-  newPairing(): Promise<Record<string, unknown>>;
+  newPairing(ipOverride?: string): Promise<Record<string, unknown>>;
   bindings(): Record<string, unknown>;
   revoke(input: unknown): Promise<Record<string, unknown>>;
   debug(): Record<string, unknown>;
@@ -23,6 +25,11 @@ function isLoopback(address: string | undefined): boolean {
 function reply(response: import("node:http").ServerResponse, status: number, value: unknown): void {
   response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   response.end(JSON.stringify(value));
+}
+
+function replyHtml(response: import("node:http").ServerResponse, status: number, html: string): void {
+  response.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+  response.end(html);
 }
 
 function readBody(request: IncomingMessage): Promise<unknown> {
@@ -85,8 +92,28 @@ export class AdminServer {
         reply(response, 200, await this.deps.info());
         return;
       }
-      if ((request.method === "GET" || request.method === "POST") && url.pathname === "/admin/pair/new") {
-        reply(response, 200, await this.deps.newPairing());
+      const wantsHtml = request.headers.accept?.includes("text/html") && url.searchParams.get("format") !== "json";
+      const isPairNew = url.pathname === "/admin/pair/new" || url.pathname === "/admin/pair" || url.pathname === "/admin" || url.pathname === "/";
+      if ((request.method === "GET" || request.method === "POST") && isPairNew) {
+        const ip = url.searchParams.get("ip") || undefined;
+        const pairing = await this.deps.newPairing(ip);
+        if (wantsHtml) {
+          const qr = (pairing.qr as Record<string, unknown> | undefined) ?? {};
+          const pageData = {
+            code: String(pairing.code || ""),
+            expiresAt: Number(pairing.expiresAt || 0),
+            pairingUri: String(pairing.pairingUri || ""),
+            wsUrl: String(qr.u || ""),
+            hostName: String(qr.hn || "我的电脑"),
+            hostId: String(qr.h || ""),
+            tlsFp: String(qr.fp || ""),
+            lanAddresses: Array.isArray(pairing.lanAddresses) ? (pairing.lanAddresses as string[]) : [],
+            currentIp: ip || String(qr.u || "").replace(/^wss?:\/\/([^:/]+).*/, "$1"),
+          };
+          replyHtml(response, 200, renderPairingHtml(pageData));
+          return;
+        }
+        reply(response, 200, pairing);
         return;
       }
       if (request.method === "GET" && url.pathname === "/admin/debug") {

@@ -11,9 +11,33 @@ config.watchFolders = [workspaceRoot];
 config.resolver.nodeModulesPaths = [
   path.resolve(projectRoot, "node_modules"),
   path.resolve(workspaceRoot, "node_modules"),
+  path.resolve(workspaceRoot, "node_modules/.pnpm/node_modules"),
 ];
 // The shared protocol package uses explicit `.ts` import specifiers so that
 // Node's type stripping can load it directly; Metro must treat them as source.
 config.resolver.sourceExts = Array.from(new Set([...(config.resolver.sourceExts ?? []), "ts", "tsx"]));
+
+const defaultResolveRequest = config.resolver.resolveRequest;
+config.resolver.resolveRequest = (context, moduleName, platform) => {
+  try {
+    if (defaultResolveRequest) {
+      return defaultResolveRequest(context, moduleName, platform);
+    }
+    return context.resolveRequest(context, moduleName, platform);
+  } catch (error) {
+    try {
+      const originDir = context.originModulePath ? path.dirname(context.originModulePath) : projectRoot;
+      const resolved = require.resolve(moduleName, {
+        paths: [originDir, projectRoot, workspaceRoot, path.resolve(workspaceRoot, "node_modules/.pnpm/node_modules")],
+      });
+      return {
+        filePath: resolved,
+        type: "sourceFile",
+      };
+    } catch {
+      throw error;
+    }
+  }
+};
 
 module.exports = config;

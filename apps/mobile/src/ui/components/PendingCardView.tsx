@@ -19,6 +19,7 @@ import {
   buildQuestionAnswers,
   emptyQuestionDrafts,
   isPendingActionable,
+  isPendingRetryable,
   pendingCardTitle,
   pendingStatusLabel,
   pendingStatusTone,
@@ -51,7 +52,12 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card.pendingId, card.question?.phase]);
 
+  // A8: a card whose submit failed transiently (network timeout) is still
+  // answerable on the host, so the same buttons double as a retry entry. The
+  // store guards against double submits while a retry is in flight.
   const answerable = isPendingActionable(card);
+  const retryable = isPendingRetryable(card);
+  const respondable = answerable || retryable;
   const questionReady = useMemo(() => allQuestionsAnswerable(questions, drafts), [questions, drafts]);
   const tone = pendingStatusTone(card);
   const phaseHint =
@@ -116,8 +122,8 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
                         key={option.label}
                         accessibilityRole={question.multiSelect === true ? "checkbox" : "radio"}
                         accessibilityLabel={option.description === undefined ? option.label : `${option.label}，${option.description}`}
-                        accessibilityState={{ selected, disabled: !answerable }}
-                        disabled={!answerable}
+                        accessibilityState={{ selected, disabled: !respondable }}
+                        disabled={!respondable}
                         onPress={() =>
                           setDrafts((current) => ({
                             ...current,
@@ -157,7 +163,7 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
                     label="自定义回答（可选）"
                     placeholder={question.multiSelect === true ? "补充说明…" : "若选项不合适，可直接输入"}
                     value={draft.custom}
-                    editable={answerable}
+                    editable={respondable}
                     onChangeText={(text) =>
                       setDrafts((current) => ({
                         ...current,
@@ -198,43 +204,59 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
         </View>
       ) : null}
 
-      {card.kind === "approval" && answerable ? (
+      {card.kind === "approval" && respondable ? (
         <View style={{ flexDirection: "row", gap: tokens.space.x3 }}>
           <NeuButton
             variant="primary"
             style={{ flex: 1 }}
             onPress={() => onApprove("allowed-once")}
-            accessibilityLabel="允许一次，仅本次执行"
-            accessibilityHint="授权电脑执行这次工具调用，只生效一次"
+            accessibilityLabel={retryable ? "重试：允许一次，仅本次执行" : "允许一次，仅本次执行"}
+            accessibilityHint={
+              retryable
+                ? "上次提交失败；再次提交同一条审批答复（不会重复执行工具）"
+                : "授权电脑执行这次工具调用，只生效一次"
+            }
           >
-            允许一次
+            {retryable ? "重试：允许一次" : "允许一次"}
           </NeuButton>
           <NeuButton
             variant="secondary"
             style={{ flex: 1 }}
             onPress={() => onApprove("rejected")}
-            accessibilityLabel="拒绝本次工具调用"
+            accessibilityLabel={retryable ? "重试：拒绝本次工具调用" : "拒绝本次工具调用"}
           >
-            拒绝
+            {retryable ? "重试：拒绝" : "拒绝"}
           </NeuButton>
         </View>
       ) : null}
-      {card.kind === "approval" && !answerable && card.status === "pending" ? (
+      {card.kind === "approval" && retryable ? (
+        <NeuHintText tone="warn">上次提交失败，可以直接重试；不会重复执行工具。</NeuHintText>
+      ) : null}
+      {card.kind === "approval" && !answerable && !retryable && card.status === "pending" ? (
         <NeuHintText tone="warn">当前不可回答（{card.statusDetail ?? "电脑端状态已变化"}）。</NeuHintText>
       ) : null}
 
-      {card.kind === "question" && answerable ? (
+      {card.kind === "question" && respondable ? (
         <NeuButton
           variant="primary"
           disabled={!questionReady}
           onPress={() => onAnswer(buildQuestionAnswers(questions, drafts))}
-          accessibilityLabel="提交问题的回答"
-          accessibilityHint={questionReady ? undefined : "请先为每个问题选择一个选项或填写自定义回答"}
+          accessibilityLabel={retryable ? "重试提交问题的回答" : "提交问题的回答"}
+          accessibilityHint={
+            questionReady
+              ? retryable
+                ? "上次提交失败；再次提交同一份回答"
+                : undefined
+              : "请先为每个问题选择一个选项或填写自定义回答"
+          }
         >
-          提交回答
+          {retryable ? "重试提交回答" : "提交回答"}
         </NeuButton>
       ) : null}
-      {card.kind === "question" && !answerable && card.status === "pending" ? (
+      {card.kind === "question" && retryable ? (
+        <NeuHintText tone="warn">上次提交失败，可以直接重试提交同一份回答。</NeuHintText>
+      ) : null}
+      {card.kind === "question" && !answerable && !retryable && card.status === "pending" ? (
         <NeuHintText tone="warn">当前不可回答（{card.statusDetail ?? "电脑端状态已变化"}）。</NeuHintText>
       ) : null}
 

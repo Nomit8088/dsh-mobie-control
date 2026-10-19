@@ -56,6 +56,9 @@ type TimerHandle = ReturnType<typeof setTimeout>;
 const DEFAULT_BACKOFF_MIN_MS = 500;
 const DEFAULT_BACKOFF_MAX_MS = 10_000;
 const PENDING_SEND_TIMEOUT_MS = 120_000;
+const MAX_RECOVERY_BUFFERED_EVENTS = 500;
+const OUTBOX_RETRY_BASE_MS = 3000;
+const MAX_OUTBOX_RETRIES = 5;
 
 function unrefTimer(handle: TimerHandle): void {
   const candidate = handle as unknown as { unref?: () => void };
@@ -81,6 +84,8 @@ interface BufferedSnapshot {
   subId: string;
   snapshot: SessionSnapshot;
   generation: number;
+  bufferedEvents: EventFrame[];
+  overflow?: boolean;
 }
 
 interface PendingSend {
@@ -172,6 +177,9 @@ export class AppClientImpl implements AppClient {
   private readonly pendingFingerprints = new Map<string, string>();
   private flushingSends = false;
   private lastRebaselineAt: number | null = null;
+  private lastHostBootId: string | undefined;
+  private outboxRetryTimer: TimerHandle | undefined;
+  private outboxRetryAttempts = 0;
 
   constructor(options: CreateAppClientOptions) {
     this.options = options;
@@ -282,6 +290,7 @@ export class AppClientImpl implements AppClient {
       this.stopped = true;
       this.reconnectingValue = false;
       this.clearReconnectTimer();
+      this.clearOutboxRetryTimer();
     }
     const connection = this.teardownConnection(options.reason ?? "client-disconnect");
     if (connection !== null) connection.close();
@@ -337,6 +346,8 @@ export class AppClientImpl implements AppClient {
     this.connection = null;
     this.connectionToken += 1;
     this.clearReconnectTimer();
+    this.clearOutboxRetryTimer();
+    this.recoverySnapshots.clear();
     this.reconnectingValue = false;
     this.attemptInFlight = false;
     if (connection !== null) {
@@ -355,6 +366,8 @@ export class AppClientImpl implements AppClient {
     this.pendingRevisionValue = 0;
     this.pendingFingerprints.clear();
     this.lastRebaselineAt = null;
+    this.lastHostBootId = undefined;
+    this.clearOutboxRetryTimer();
     this.rejectPendingSends(
       new ClientProtocolError("session/send-aborted", "已切换电脑或连接，未确认的发送已取消（" + reason + "）", { retryable: false }),
     );
@@ -450,10 +463,15 @@ export class AppClientImpl implements AppClient {
       if (this.connection === connection) this.connection = null;
       connection.close();
       const normalized = this.normalizeError(error, connection.closeInfo);
+      if (token !== this.connectionToken) {
+        throw normalized;
+      }
       this.handleConnectFailure(normalized);
       throw normalized;
     } finally {
-      this.attemptInFlight = false;
+      if (token === this.connectionToken) {
+        this.attemptInFlight = false;
+      }
     }
   }
 
@@ -603,6 +621,20 @@ export class AppClientImpl implements AppClient {
 
   private handleEvent(connection: ProtocolConnection, frame: EventFrame): void {
     if (this.isStale(connection)) return;
+    const recovery = this.recoverySnapshots.get(frame.sessionId);
+    if (recovery !== undefined) {
+      if (recovery.overflow) return;
+      if (recovery.bufferedEvents.length >= MAX_RECOVERY_BUFFERED_EVENTS) {
+        recovery.overflow = true;
+        recovery.bufferedEvents = [];
+        this.log("recovery event buffer overflow for " + frame.sessionId + ", resync required");
+        this.emit(() => this.events.onResyncRequired(frame.sessionId, "recovery-buffer-overflow"));
+        return;
+      }
+      recovery.bufferedEvents.push(frame);
+      if (isSafeInteger(frame.seq)) this.sessionCursors.set(frame.sessionId, frame.seq);
+      return;
+    }
     if (isSafeInteger(frame.seq)) this.sessionCursors.set(frame.sessionId, frame.seq);
     this.emit(() => this.events.onEvent(frame));
   }
@@ -685,6 +717,7 @@ export class AppClientImpl implements AppClient {
       subId: value.subId,
       snapshot: value.snapshot,
       generation: connection.hello?.generation ?? 0,
+      bufferedEvents: [],
     });
     this.emit(() => this.events.onResyncRequired(sessionId, "assistant-rebaseline: " + reason));
   }
@@ -698,7 +731,22 @@ export class AppClientImpl implements AppClient {
     // 1) pending cards first.
     try {
       const list = await connection.pendingList();
+      const scopeReset =
+        this.lastHostBootId !== undefined &&
+        connection.hostBootId !== undefined &&
+        this.lastHostBootId !== connection.hostBootId;
+      this.lastHostBootId = connection.hostBootId;
+      if (scopeReset) {
+        this.pendingRevisionValue = 0;
+      }
       this.applyPendingList(list.revision, list.items);
+      this.emit(() =>
+        this.events.onPendingReconciled?.({
+          revision: list.revision,
+          items: list.items,
+          scopeReset,
+        }),
+      );
     } catch (error) {
       this.log("recovery pending/list failed: " + errorText(error));
     }
@@ -714,6 +762,7 @@ export class AppClientImpl implements AppClient {
           subId: value.subId,
           snapshot: value.snapshot,
           generation: connection.hello?.generation ?? 0,
+          bufferedEvents: [],
         });
         rebuilt = true;
       } catch (error) {
@@ -808,10 +857,14 @@ export class AppClientImpl implements AppClient {
         timer,
       });
       this.log("queued session/send " + input.requestId + " for reconnect");
+      if (this.connection !== null && this.connection.isReady) {
+        this.scheduleOutboxRetry(this.connection);
+      }
     });
   }
 
   private rejectPendingSends(error: ClientProtocolError): void {
+    this.clearOutboxRetryTimer();
     if (this.pendingSends.size === 0) return;
     const pending = [...this.pendingSends.values()];
     this.pendingSends.clear();
@@ -819,6 +872,35 @@ export class AppClientImpl implements AppClient {
       clearTimeout(entry.timer);
       entry.reject(error);
     }
+  }
+
+  private scheduleOutboxRetry(connection: ProtocolConnection): void {
+    if (this.outboxRetryTimer !== undefined) return;
+    if (this.outboxRetryAttempts >= MAX_OUTBOX_RETRIES) return;
+    if (this.connection !== connection || !connection.isReady || this.pendingSends.size === 0) return;
+
+    const attempt = this.outboxRetryAttempts + 1;
+    const base = Math.min(15_000, OUTBOX_RETRY_BASE_MS * Math.pow(1.5, attempt - 1));
+    const jitter = Math.random() * 1500;
+    const delay = Math.round(base + jitter);
+
+    this.outboxRetryTimer = setTimeout(() => {
+      this.outboxRetryTimer = undefined;
+      if (this.connection !== connection || !connection.isReady || this.pendingSends.size === 0) {
+        return;
+      }
+      this.outboxRetryAttempts += 1;
+      void this.flushPendingSends(connection);
+    }, delay);
+    unrefTimer(this.outboxRetryTimer);
+  }
+
+  private clearOutboxRetryTimer(): void {
+    if (this.outboxRetryTimer !== undefined) {
+      clearTimeout(this.outboxRetryTimer);
+      this.outboxRetryTimer = undefined;
+    }
+    this.outboxRetryAttempts = 0;
   }
 
   private async flushPendingSends(connection: ProtocolConnection): Promise<void> {
@@ -860,6 +942,11 @@ export class AppClientImpl implements AppClient {
       }
     } finally {
       this.flushingSends = false;
+      if (this.pendingSends.size === 0) {
+        this.clearOutboxRetryTimer();
+      } else if (this.connection === connection && connection.isReady) {
+        this.scheduleOutboxRetry(connection);
+      }
     }
   }
 
@@ -886,7 +973,7 @@ export class AppClientImpl implements AppClient {
     return this.requireConnection().createSession(options);
   }
 
-  async openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot }> {
+  async openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot; bufferedEvents?: EventFrame[] }> {
     const connection = this.requireConnection();
     const buffered = this.recoverySnapshots.get(sessionId);
     const generation = connection.hello?.generation ?? 0;
@@ -897,8 +984,13 @@ export class AppClientImpl implements AppClient {
       this.activeSessionIdValue = sessionId;
       this.activeSubId = buffered.subId;
       this.sessionCursors.set(sessionId, buffered.snapshot.cursor);
-      return { subId: buffered.subId, snapshot: buffered.snapshot };
+      return {
+        subId: buffered.subId,
+        snapshot: buffered.snapshot,
+        ...(buffered.bufferedEvents.length > 0 ? { bufferedEvents: buffered.bufferedEvents } : {}),
+      };
     }
+    this.recoverySnapshots.clear();
     if (this.activeSessionIdValue !== null && this.activeSessionIdValue !== sessionId) {
       await this.closeSession(this.activeSessionIdValue);
     }
@@ -985,7 +1077,22 @@ export class AppClientImpl implements AppClient {
   async refreshPending(): Promise<{ revision: number; items: PendingItem[] }> {
     const connection = this.requireConnection();
     const list = await connection.pendingList();
+    const scopeReset =
+      this.lastHostBootId !== undefined &&
+      connection.hostBootId !== undefined &&
+      this.lastHostBootId !== connection.hostBootId;
+    this.lastHostBootId = connection.hostBootId;
+    if (scopeReset) {
+      this.pendingRevisionValue = 0;
+    }
     if (list.revision >= this.pendingRevisionValue) this.pendingRevisionValue = list.revision;
+    this.emit(() =>
+      this.events.onPendingReconciled?.({
+        revision: list.revision,
+        items: list.items,
+        scopeReset,
+      }),
+    );
     return list;
   }
 

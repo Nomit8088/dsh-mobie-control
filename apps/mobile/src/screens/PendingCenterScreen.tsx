@@ -7,7 +7,7 @@
 import { useMemo, useState } from "react";
 import { FlatList, RefreshControl, Text, View } from "react-native";
 
-import { sortPendingCards } from "../store/logic.ts";
+import { isPendingActive, isPendingRespondable, sortPendingCards } from "../store/logic.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { textStyle } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
@@ -35,12 +35,12 @@ export function PendingCenterScreen() {
   const [filter, setFilter] = useState<Filter>("active");
 
   const allCards = useMemo(() => sortPendingCards(Object.values(pending)), [pending]);
-  const activeCards = useMemo(
-    () => allCards.filter((card) => card.status === "pending" || card.status === "submitting" || card.status === "submitted"),
-    [allCards],
-  );
+  // A8: a card whose submit failed transiently stays answerable on the host and
+  // can be retried, so it must not disappear from the default view.
+  const activeCards = useMemo(() => allCards.filter(isPendingActive), [allCards]);
   const cards = filter === "active" ? activeCards : allCards;
-  const actionableCount = allCards.filter((card) => card.status === "pending").length;
+  // Keep the header count honest: never-answered + retryable failures only.
+  const actionableCount = allCards.filter(isPendingRespondable).length;
 
   function titleForSession(sessionId: string): string | undefined {
     return sessions.find((session) => session.sessionId === sessionId)?.title;

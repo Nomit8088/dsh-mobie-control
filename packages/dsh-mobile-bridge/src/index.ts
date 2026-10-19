@@ -3,6 +3,7 @@
  * patch insert entry pointing at this file (DSH runs TypeScript natively on
  * Node 24). See docs/handoff for the exact patch YAML.
  */
+import "./patch-realpath.ts";
 import { Bridge, type BridgeContext } from "./bridge.ts";
 import type { BridgeConfig } from "./types.ts";
 

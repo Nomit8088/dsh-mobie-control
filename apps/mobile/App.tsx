@@ -13,7 +13,7 @@
  *   Normal `dshmobile://pair/v1?...` QR links never trigger the self test.
  */
 import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from "react";
-import { ActivityIndicator, AppState, Linking, Text, View } from "react-native";
+import { ActivityIndicator, Alert, AppState, Linking, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 
 import { createAppDependencies } from "./src/bootstrap.ts";
@@ -128,9 +128,24 @@ function ThemedShell({ store }: { store: AppStoreApi }) {
 }
 
 /**
- * Deep-link self test: `dshmobile://selftest?mode=basic&pairstr=...` (Lead's
- * selftest.ts parses the payload; pairing URIs are base64url-wrapped there).
- * Cold start URLs are queued until the store finished loading host data.
+ * Build-time gate for the deep-link self test.
+ *
+ * The self test drives a REAL acceptance run against the paired host (creates a
+ * session, sends a message, disconnects). That must never be reachable from a
+ * release build: any app on the device — or any web page — can fire a custom
+ * scheme intent without holding a permission. Development builds keep it for
+ * the e2e/emulator flows.
+ */
+const SELFTEST_DEEPLINK_ENABLED = typeof __DEV__ !== "undefined" && __DEV__ === true;
+
+/**
+ * Deep-link self test: `dshmobile://selftest?mode=basic&marker=...`
+ * (selftest.ts parses and validates the payload; a `cfg` carrying a pairing URI
+ * is rejected there). Cold start URLs are queued until the store finished
+ * loading host data.
+ *
+ * Two gates protect the run: the build flag above, and an explicit local
+ * confirmation below (a link must never send text or pair on its own).
  */
 function DeepLinkSelfTest({ store }: { store: AppStoreApi }) {
   const ready = useAppStore((state) => state.ready);
@@ -140,12 +155,24 @@ function DeepLinkSelfTest({ store }: { store: AppStoreApi }) {
     let cancelled = false;
     const handle = (url: string | null | undefined): void => {
       if (url === null || url === undefined) return;
+      if (url.startsWith("dshmobile://pair/v1")) {
+        void store.getState().scanPairingPayload(url);
+        store.getState().navigate({ name: "pair", mode: "scan" });
+        return;
+      }
+      if (!SELFTEST_DEEPLINK_ENABLED) return;
       const options = parseSelfTestDeepLink(url);
-      // parseSelfTestDeepLink returns null for normal pairing links and every
-      // other URL, so QR pairing is untouched.
       if (options === null) return;
       console.log(`[selftest] deeplink mode=${options.mode ?? "basic"}`);
-      setQueued(options);
+      // Local authorization: the operator must confirm before anything is sent.
+      Alert.alert(
+        "执行自检测试？",
+        "自检会在已配对电脑上创建会话并发送一条测试消息，结束时断开连接。仅在你本人发起时继续。",
+        [
+          { text: "取消", style: "cancel" },
+          { text: "开始自检", style: "destructive", onPress: () => setQueued(options) },
+        ],
+      );
     };
     void Linking.getInitialURL()
       .then((url) => {

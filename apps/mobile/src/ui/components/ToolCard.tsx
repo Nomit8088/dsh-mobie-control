@@ -23,6 +23,9 @@ export function ToolCard({ item }: ToolCardProps) {
   const [expanded, setExpanded] = useState(false);
   const statusTone = item.status === "running" ? "warn" : item.status === "error" ? "danger" : "success";
   const statusLabel = item.status === "running" ? "执行中" : item.status === "error" ? "失败" : "完成";
+  // A result that arrives before its `tool/call` (page boundary) has no tool
+  // name yet; show a neutral label instead of an empty header (A14).
+  const toolName = item.toolName.trim().length > 0 ? item.toolName : "工具调用";
   const args = item.argsText === undefined ? "" : clampText(item.argsText, MAX_DISPLAY_CHARS);
   const result = item.resultText === undefined ? "" : clampText(item.resultText, MAX_DISPLAY_CHARS);
   const showArgs = args.length > 0;
@@ -30,7 +33,7 @@ export function ToolCard({ item }: ToolCardProps) {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`工具调用 ${item.toolName}，${statusLabel}，${expanded ? "点击折叠" : "点击展开参数和结果"}`}
+      accessibilityLabel={`工具调用 ${toolName}，${statusLabel}，${expanded ? "点击折叠" : "点击展开参数和结果"}`}
       accessibilityState={{ expanded }}
       onPress={() => setExpanded((value) => !value)}
       style={[
@@ -47,7 +50,7 @@ export function ToolCard({ item }: ToolCardProps) {
       <View style={{ flexDirection: "row", alignItems: "center", gap: tokens.space.x2 }}>
         <Text style={{ color: tokens.colors.textMuted, fontSize: tokens.font.size.sm }}>⚙</Text>
         <Text numberOfLines={1} style={monoTextStyle(tokens, "sm")}>
-          {item.toolName}
+          {toolName}
         </Text>
         <View style={{ flex: 1 }} />
         <NeuBadge tone={statusTone}>{statusLabel}</NeuBadge>

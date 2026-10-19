@@ -24,6 +24,7 @@ import type {
   ByeFrame,
   EventFrame,
   InteractionClosedFrame,
+  PendingItem,
   QuestionAnswerItem,
   QuestionRequestFrame,
   RespondValue,
@@ -49,6 +50,9 @@ import {
   formatOutcome,
   hasManualPairingErrors,
   isPairingPayloadExpired,
+  isPendingActive,
+  isPendingRespondable,
+  isPendingRetryable,
   makeRequestId,
   mergePendingList,
   normalizePairCode,
@@ -190,7 +194,11 @@ export interface AppActions {
   back(): void;
   resetTo(route: ScreenRoute): void;
   replaceTop(route: ScreenRoute): void;
-  showToast(text: string, tone?: ToastState["tone"]): void;
+  /**
+   * Show a toast. `options.log` replaces the text written to the app log with a
+   * non-sensitive summary (approval bodies / commands must never be logged, A15).
+   */
+  showToast(text: string, tone?: ToastState["tone"], options?: { log?: string }): void;
   dismissToast(): void;
 
   refreshHosts(): Promise<void>;
@@ -278,12 +286,42 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
   let resyncAttempts = 0;
   let unsubscribeClientEvents: (() => void) | null = null;
   let revokeHandled = false;
+  /**
+   * Host boot id the local pendingRevision watermark belongs to. A host
+   * restart restarts its pending/list counter, so the watermark must be
+   * dropped when the boot id changes (A5).
+   */
+  let pendingScopeBootId: string | null = null;
 
   const store = createStore<AppStore>((set, get) => {
     // -- internal helpers -------------------------------------------------
 
     function now(): number {
       return Date.now();
+    }
+
+    /**
+     * Single authoritative pending/list merge entry point (A5). Every path —
+     * recovery reconciliation, explicit refresh, push-triggered refresh — goes
+     * through here so a scope reset cannot be missed and an empty list still
+     * invalidates the cards that vanished while the phone was offline.
+     */
+    function applyPendingList(revision: number, items: PendingItem[], options: { scopeReset: boolean }): void {
+      const currentRevision = options.scopeReset ? 0 : get().pendingRevision;
+      const merged = mergePendingList(get().pending, currentRevision, revision, items, now(), options);
+      set({ pending: merged.cards, pendingRevision: merged.revision });
+    }
+
+    function onPendingReconciled(list: { revision: number; items: PendingItem[]; scopeReset: boolean }): void {
+      if (list.scopeReset) {
+        // The host restarted between two of our reads: its revision restarted,
+        // so the local watermark must not reject the new (smaller) list. Re-arm
+        // the boot scope with the boot this list belongs to (the current ready
+        // phase) so later changes keep being detected.
+        const phase = get().phase;
+        pendingScopeBootId = phase.kind === "ready" ? phase.hostBootId : null;
+      }
+      applyPendingList(list.revision, list.items, { scopeReset: list.scopeReset });
     }
 
     function patchPending(pendingId: string, update: (card: PendingCard) => PendingCard): void {
@@ -318,6 +356,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     function clearTransientForHostSwitch(): void {
       detachReducer();
+      // The pending revision watermark belongs to the previous host/boot.
+      pendingScopeBootId = null;
       set({
         activeSessionId: null,
         activeSessionTitle: undefined,
@@ -340,17 +380,59 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       });
     }
 
+    /**
+     * Replay durable events the client received after taking the recovery
+     * snapshot but before the reducer was rebuilt (contracts/client.ts
+     * openSession().bufferedEvents). They are applied after the snapshot and in
+     * seq order, and only the ones beyond the snapshot cursor (no duplicates).
+     * A gap cannot be repaired locally: the reducer raises resyncRequired and
+     * the normal resync path rebuilds the window instead of silently dropping
+     * the increment (A4).
+     */
+    function replayBufferedEvents(
+      target: ChatReducer,
+      buffered: EventFrame[] | undefined,
+      cursor: number,
+    ): boolean {
+      if (buffered === undefined || buffered.length === 0) return false;
+      const before = target.getState();
+      const ordered = [...buffered].sort((left, right) => left.seq - right.seq);
+      for (const frame of ordered) {
+        if (frame.seq <= cursor) continue;
+        // Detect a hole ourselves: not every reducer implementation reports the
+        // gap, but a chat window with a missing seq must never be rendered.
+        const lastSeq = target.getState().lastSeq;
+        if (lastSeq !== null && frame.seq > lastSeq + 1) {
+          target.markResyncRequired("replay-gap:seq");
+          break;
+        }
+        try {
+          target.applyEvent(frame.event, { truncated: frame.truncated, originalBytes: frame.originalBytes });
+        } catch (error) {
+          target.markResyncRequired("replay:" + describeError(error));
+          break;
+        }
+      }
+      return target.getState().resyncRequired > before.resyncRequired;
+    }
+
     async function subscribeSession(sessionId: string, title?: string): Promise<void> {
       const opened = await deps.client.openSession(sessionId);
       const created = attachReducer(sessionId);
       currentSubId = opened.subId;
       created.applySnapshot(opened.snapshot, sessionId);
+      const replayGap = replayBufferedEvents(created, opened.bufferedEvents, opened.snapshot.cursor);
       set({
         activeSessionId: sessionId,
         activeSessionTitle: title ?? get().sessions.find((session) => session.sessionId === sessionId)?.title,
         chat: created.getState(),
         chatSubId: opened.subId,
       });
+      if (replayGap) {
+        // The buffered window is not continuous: rebuild it through the normal
+        // resync path instead of presenting a chat with a hole (A4).
+        await resyncActiveSession("replay-gap");
+      }
     }
 
     async function resyncActiveSession(reason: string): Promise<void> {
@@ -389,7 +471,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       // the terminal "revoked" phase below.
       await deps.client.disconnect({ reason: "binding-revoked", stopReconnect: true }).catch(() => undefined);
       if (current !== null) {
-        await deps.hostStore.remove(current).catch(() => undefined);
+        // A12-3: revocation already cleared the credentials on the host side; a
+        // local delete failure must be reported, not silently swallowed.
+        try {
+          await deps.hostStore.remove(current);
+        } catch (error) {
+          set({ bootError: `吊销后清除本机凭据失败：${redactSensitive(describeError(error))}` });
+        }
         await deps.hostStore.setCurrentHostId(null).catch(() => undefined);
       }
       set({
@@ -401,6 +489,17 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         lastConnectError: undefined,
       });
       get().showToast("授权已被电脑吊销，请重新配对（本机凭据已清除）", "error");
+    }
+
+    /**
+     * Track which host boot the local pending revision belongs to. Returns true
+     * when the boot changed, i.e. the revision sequence restarted and the local
+     * watermark must be dropped before merging the next pending/list.
+     */
+    function resetPendingScopeForBoot(hostBootId: string): boolean {
+      const previous = pendingScopeBootId;
+      pendingScopeBootId = hostBootId;
+      return previous !== null && previous !== hostBootId;
     }
 
     function applyPhase(phase: ConnectionPhase): void {
@@ -418,6 +517,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       if (phase.kind === "ready") {
         revokeHandled = false;
         set({ lastClose: undefined, lastConnectError: undefined });
+        // A5: the host restarted, so its pending/list revision restarted too.
+        // Drop the local watermark before any merge can see the new, smaller
+        // revision. Cards are NOT cleared: the bridge re-pushes its live
+        // pending frames and onPendingReconciled() is the authoritative
+        // reconciliation point (protocol §7.6).
+        if (resetPendingScopeForBoot(phase.hostBootId)) {
+          set({ pendingRevision: 0 });
+        }
         const host = deps.client.currentHost;
         if (host !== null) {
           const binding: HostBinding = { ...host, lastSeenAt: now(), lastUsedAt: now() };
@@ -480,7 +587,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         pending: { ...get().pending, [frame.pendingId]: { ...card, ...(title === undefined ? {} : { sessionTitle: title }) } },
       });
       if (existing === undefined) {
-        get().showToast(`收到审批请求：${frame.displayReason ?? frame.reason ?? frame.toolName}`, "warn");
+        // A15: the toast text is user-facing, but the approval body (commands,
+        // paths, business context) must not be copied into the app log.
+        get().showToast(`收到审批请求：${frame.displayReason ?? frame.reason ?? frame.toolName}`, "warn", {
+          log: `收到审批请求（${frame.toolName}${frame.callId === undefined ? "" : `，callId ${frame.callId}`}）`,
+        });
       }
       void get().refreshPending();
     }
@@ -531,6 +642,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         onBindingRevoked: onRevoked,
         onBye,
         onSubEnd,
+        onPendingReconciled,
         onResyncRequired: (sessionId, reason) => {
           if (!isActiveSession(sessionId)) return;
           // Clear transient state (streaming/staged rows) immediately, then
@@ -567,7 +679,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       async init() {
         wireEvents();
+        // A13: a retry from the boot-error screen must not keep rendering the
+        // stale error shell; clear it before touching the host store and again
+        // on success.
         set({
+          bootError: undefined,
           ...(deps.appVersion === undefined ? {} : { appVersion: deps.appVersion }),
           ...(deps.platform === undefined ? {} : { platform: deps.platform }),
         });
@@ -582,6 +698,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             hosts: bindings.map((binding) => ({ binding, online: false, revoked: false })),
             currentHostId,
             ready: true,
+            bootError: undefined,
           });
           if (currentHostId !== null) {
             const binding = bindings.find((candidate) => candidate.hostId === currentHostId);
@@ -621,10 +738,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         set({ routes: [...routes.slice(0, -1), route] });
       },
-      showToast(text, tone = "info") {
+      showToast(text, tone = "info", options) {
         toastCounter += 1;
         set({ toast: { id: toastCounter, text, tone } });
-        console.log(`[ui] toast(${tone}): ${text}`);
+        // A15: never copy user/approval content verbatim into the app log.
+        // Callers that know the content is sensitive pass a safe summary; the
+        // generic fallback still redacts pairing codes and clamps the length.
+        const logged = options?.log ?? clampText(redactSensitive(text), 120);
+        console.log(`[ui] toast(${tone}): ${clampText(redactSensitive(logged), 120)}`);
       },
       dismissToast() {
         set({ toast: undefined });
@@ -710,7 +831,15 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           await deps.hostStore.setCurrentHostId(null).catch(() => undefined);
           set({ currentHostId: null, phase: { kind: "offline" }, phaseReceivedAt: now(), reconnecting: false });
         }
-        await deps.hostStore.remove(hostId).catch(() => undefined);
+        // A12-3: never claim success for a removal that failed. The secure store
+        // now surfaces delete failures (secure-store.ts), so a swallowed error
+        // would leave the binding physically on disk while the UI said "已忘记".
+        try {
+          await deps.hostStore.remove(hostId);
+        } catch (error) {
+          get().showToast(`忘记「${row.binding.hostName}」失败：${redactSensitive(describeError(error))}`, "error");
+          return;
+        }
         set({ hosts: get().hosts.filter((candidate) => candidate.binding.hostId !== hostId) });
         get().showToast(`已忘记「${row.binding.hostName}」的本机凭据`, "success");
       },
@@ -811,37 +940,21 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           set({ pairing: { phase: "error", error: describePairingError(error) } });
           return;
         }
-        let payload: ReturnType<AppDependencies["pairing"]["parse"]>;
-        try {
-          payload = deps.pairing.parse(target.uri);
-        } catch (error) {
-          set({ pairing: { phase: "error", error: describePairingError(error) } });
-          return;
-        }
-        if (isPairingPayloadExpired(payload, now())) {
-          set({
-            pairing: {
-              phase: "error",
-              error: { title: "配对码已过期", hint: "请在电脑上重新生成配对码后手填。" },
-            },
-          });
-          return;
-        }
         set({
           pairing: {
             phase: "confirm",
             draft: {
               targetUri: target.uri,
-              hostName: payload.hn,
-              hostId: payload.h,
-              fingerprint: payload.fp,
-              expiresAt: payload.exp,
+              hostName: "电脑端 (手填)",
+              hostId,
+              fingerprint: tlsFp,
+              expiresAt: now() + 3600_000,
               manual: true,
               // TLS pin is mandatory for manual entry (validated above); the
               // host identity is only pinned when the optional host public key
               // was supplied as well.
               identityPinned: hostPubKey.length > 0,
-              wsUrl: payload.u,
+              wsUrl: input.wsUrl.trim(),
             },
           },
         });
@@ -857,6 +970,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           const outcome = await deps.pairing.claim({ uri: draft.targetUri });
           await deps.hostStore.upsert(outcome.host);
           await deps.hostStore.setCurrentHostId(outcome.host.hostId);
+          // A2: pairing a NEW host is a host switch like selectHost(): clear
+          // the previous host's chat / pending / pendingRevision / session list
+          // before the new connection can be reconciled. Otherwise the old
+          // host's cards stay answerable in the new host's context and its
+          // pendingRevision would also gate the new host's pending/list.
+          clearTransientForHostSwitch();
+          resyncAttempts = 0;
           set({
             pairing: { phase: "idle" },
             currentHostId: outcome.host.hostId,
@@ -1040,8 +1160,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         set({ pendingLoading: true, pendingError: undefined });
         try {
           const result = await deps.client.refreshPending();
-          const merged = mergePendingList(get().pending, get().pendingRevision, result.revision, result.items, now());
-          set({ pending: merged.cards, pendingRevision: merged.revision });
+          applyPendingList(result.revision, result.items, { scopeReset: false });
         } catch (error) {
           set({ pendingError: `加载待处理项失败：${describeError(error)}` });
         } finally {
@@ -1052,7 +1171,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       async respondApproval(pendingId, value) {
         const card = get().pending[pendingId];
         if (card === undefined) return;
-        if (!card.answerable || card.status !== "pending") {
+        // A double tap while a submit is in flight stays a silent no-op.
+        if (card.status === "submitting" || card.status === "submitted") return;
+        // A8: a card whose last submit failed transiently stays answerable on
+        // the host, so the user may retry it. submitted/settled never pass.
+        if (!isPendingRespondable(card)) {
           get().showToast("该审批已不可回答（请刷新）", "warn");
           return;
         }
@@ -1077,7 +1200,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             patchPending(pendingId, (current) => ({
               ...current,
               status: "failed",
-              statusDetail: `提交失败：${describeError(error)}`,
+              statusDetail: `提交失败（可重试）：${redactSensitive(describeError(error))}`,
               updatedAt: now(),
             }));
           }
@@ -1088,7 +1211,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       async respondQuestion(pendingId, answers) {
         const card = get().pending[pendingId];
         if (card === undefined) return;
-        if (!card.answerable || card.status !== "pending") {
+        if (card.status === "submitting" || card.status === "submitted") return;
+        // A8: same retry path as approvals; questions used to force
+        // answerable=false on failure, which made the card unrecoverable.
+        if (!isPendingRespondable(card)) {
           get().showToast("该问题已不可回答（请刷新）", "warn");
           return;
         }
@@ -1101,11 +1227,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           }));
         } catch (error) {
           const code = errorCodeOf(error);
+          const settled = code !== undefined && SETTLE_TO_VALID.has(code);
           patchPending(pendingId, (current) => ({
             ...current,
-            status: code !== undefined && SETTLE_TO_VALID.has(code) ? "invalid" : "failed",
-            answerable: false,
-            statusDetail: `提交失败：${describeError(error)}`,
+            status: settled ? "invalid" : "failed",
+            // A transient failure must not strip `answerable`: the host still
+            // lists the question, so the user has to be able to retry it (A8).
+            answerable: settled ? false : current.answerable,
+            statusDetail: `${settled ? "未能提交" : "提交失败（可重试）"}：${redactSensitive(describeError(error))}`,
             updatedAt: now(),
           }));
           get().showToast(`回答提交失败：${describeError(error)}`, "error");
@@ -1307,7 +1436,19 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
 
         // 7. Optional bootstrap-provided advanced self test (R1-R7).
-        if (deps.runSelfTest !== undefined) {
+        // A7: the bootstrap suite is the `basic` acceptance run: it creates a
+        // real session, sends a real prompt to the model and, in its finally
+        // block, disconnects with stopReconnect:true. It must therefore only
+        // run when the user explicitly enabled the send probe; otherwise the
+        // "no test message" choice would still create + send + disconnect.
+        if (deps.runSelfTest !== undefined && !includeSend) {
+          add({
+            id: "bootstrap:skipped",
+            label: "bootstrap 高级自检（需要开启“包含测试消息发送”）",
+            status: "skip",
+            detail: "高级自检会新建会话并真实发送一条消息，关闭发送时不执行，连接保持不断开",
+          });
+        } else if (deps.runSelfTest !== undefined) {
           try {
             const rows = await deps.runSelfTest();
             for (const row of rows) {
@@ -1416,6 +1557,9 @@ export {
   allQuestionsAnswerable,
   buildQuestionAnswers,
   formatOutcome,
+  isPendingActive,
+  isPendingRespondable,
+  isPendingRetryable,
   pendingStatusLabel,
   pendingStatusTone,
   sortPendingCards,

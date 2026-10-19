@@ -154,6 +154,66 @@ export function streamingDisplayReasoning(state: ChatViewState): string | undefi
   return row.reasoningText;
 }
 
+/**
+ * True while the app still owns a live turn for this view: either a transient
+ * assistant attempt exists (live, retained until step/end, or awaiting its
+ * settlement) or a tool card is still running. The stop affordance must not
+ * depend on the streaming row being *visible* (A10): after a reconnect or a
+ * session reopen the tool card is the only sign that a turn is in flight.
+ */
+export function chatTurnActive(state: ChatViewState | null | undefined): boolean {
+  if (state === null || state === undefined) return false;
+  if (state.streaming !== undefined) return true;
+  return state.items.some((item) => item.kind === "tool" && item.status === "running");
+}
+
+/** Minimal shape needed to key an inline pending (approval/question) card row. */
+export interface ChatRowPendingCard {
+  pendingId: string;
+}
+
+/**
+ * One rendered chat row: the transient streaming bubble, an inline pending
+ * card, or a durable item. Ordered newest first because the list is rendered
+ * `inverted`.
+ */
+export type ChatRowModel<Card extends ChatRowPendingCard = ChatRowPendingCard> =
+  | { key: string; kind: "streaming"; text: string; reasoningText?: string }
+  | { key: string; kind: "pending"; card: Card }
+  | { key: string; kind: "item"; item: ChatItem };
+
+/**
+ * Pure UI projection of the reducer state into chat rows (exported so the
+ * display rules stay testable without a React renderer). The streaming row is
+ * inserted only while `isStreamingVisible(state)` is true: a row retained
+ * until its `step/end` is already replaced by the durable assistant message,
+ * and rendering it again would duplicate the assistant text (protocol §5.3).
+ */
+export function buildChatRows<Card extends ChatRowPendingCard>(
+  state: ChatViewState | null | undefined,
+  pendingCards: readonly Card[],
+): ChatRowModel<Card>[] {
+  const rows: ChatRowModel<Card>[] = [];
+  if (state !== null && state !== undefined && isStreamingVisible(state)) {
+    const text = streamingDisplayText(state) ?? "";
+    const reasoningText = streamingDisplayReasoning(state);
+    rows.push({
+      key: "streaming",
+      kind: "streaming",
+      text,
+      ...(reasoningText === undefined ? {} : { reasoningText }),
+    });
+  }
+  for (const card of pendingCards) rows.push({ key: "pending:" + card.pendingId, kind: "pending", card });
+  const items = state === null || state === undefined ? [] : state.items;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item === undefined) continue;
+    rows.push({ key: "item:" + item.kind + ":" + item.id, kind: "item", item });
+  }
+  return rows;
+}
+
 /** Build one reducer for a session (Lead/UI integration factory). */
 export function createChatReducer(sessionId: string): ChatReducer {
   return new ChatReducerImpl(sessionId);
@@ -774,6 +834,25 @@ class ChatReducerImpl implements ChatReducer {
     const info = extractToolCall(event.data);
     const argsText = info.argsText;
     const truncated = argsText === undefined ? false : this.itemTruncatedFlag(argsText);
+    // A page boundary may have delivered the result first: a completed
+    // placeholder for this callId is already in the window (A14). Complete it
+    // in place instead of adding a second, forever-running card for the same
+    // call. `seq` order is preserved either way (the placeholder keeps its own).
+    const existingIndex = info.callId === "" ? -1 : this.findToolItemIndex(info.callId);
+    if (existingIndex >= 0) {
+      // One callId owns exactly one card: fill in what the placeholder could
+      // not know and keep its settlement (done/error) and result text.
+      const previous = this.state.items[existingIndex] as ChatToolItem;
+      const items = this.state.items.slice();
+      items[existingIndex] = {
+        ...previous,
+        ...(previous.toolName === "" && info.toolName !== "" ? { toolName: info.toolName } : {}),
+        ...(previous.argsText === undefined && argsText !== undefined && argsText !== "" ? { argsText } : {}),
+        ...(truncated || previous.truncated === true ? { truncated: true } : {}),
+      };
+      this.state = { ...this.state, items };
+      return;
+    }
     const item: ChatToolItem = {
       kind: "tool",
       id: "tool_" + (info.callId === "" ? seq : info.callId),

@@ -153,15 +153,43 @@ if (realFiles.length === 0) {
     test("real s29 fixture: reasoning-only step creates no empty bubble; tool card is paired", async () => {
       const { result } = await replayFixtureFile(s29);
       const state = result.state;
-      assert.deepEqual(state.items.map((item) => [item.kind, item.seq]), [
-        ["user", 10],
-        ["tool", 23],
-        ["assistant", 34],
-      ]);
+      // Assert the STRUCTURE, not absolute seq numbers: re-capturing a fixture
+      // shifts every seq (a later capture put the visible user turn at 8
+      // instead of 10), and a hardcoded transcript made a real, correct replay
+      // look like a product regression.
+      // Structure only: the exact interleaving of assistant bubbles around a
+      // tool call legitimately changes between captures, so assert invariants.
+      const kinds = state.items.map((item) => item.kind);
+      assert.equal(kinds.filter((kind) => kind === "user").length, 1, "one visible user turn");
+      assert.equal(kinds.filter((kind) => kind === "tool").length, 1, "one tool card");
+      assert.ok(kinds.includes("assistant"), "the reply is rendered");
+      assert.doesNotThrow(() => summarizeState(state));
+      const seqs = state.items.map((item) => item.seq);
+      assert.deepEqual(seqs, [...seqs].sort((left, right) => left - right), "items ordered by seq");
+      assert.equal(new Set(seqs).size, seqs.length, "no duplicated seqs");
       const tool = state.items.find((item) => item.kind === "tool");
-      assert.equal(tool.callId.startsWith("call_"), true);
-      assert.equal(tool.status, "error");
-      assert.equal(state.items.some((item) => item.kind === "assistant" && item.text === ""), false);
+      // The callId prefix is DSH-version specific ("call_" older, "call-" newer):
+      // what matters is that the card carries a real, non-empty call id.
+      assert.ok(tool.callId.length > 0, "tool card keeps its callId");
+      // Settled, and settled to the truth the bridge reported: the failure was
+      // specific to one capture (a later capture records isError:false). A tool
+      // card must never stay "running" after its result arrived.
+      const toolResult = result.rawEvents.find((event) => event.type === "tool/result");
+      assert.ok(toolResult, "the fixture records a tool/result");
+      assert.notEqual(tool.status, "running", "tool card is settled by its result");
+      assert.equal(tool.status, toolResult.data?.isError === true ? "error" : "done");
+      // The whole point of the fixture: a reasoning-only step must not leave an
+      // empty assistant bubble, and every rendered tool has its call paired.
+      assert.equal(state.items.some((item) => item.kind === "assistant" && item.text.trim() === ""), false);
+      // rawEvents spans the snapshot records AND the live steps, so the same
+      // durable event can appear twice; compare unique seqs instead.
+      const uniqueToolCalls = new Set(
+        result.rawEvents.filter((event) => event.type === "tool/call").map((event) => event.seq),
+      );
+      const toolCards = state.items.filter((item) => item.kind === "tool");
+      assert.equal(toolCards.length, uniqueToolCalls.size, "every tool/call collapses into exactly one card");
+      const callIds = toolCards.map((item) => item.callId);
+      assert.equal(new Set(callIds).size, callIds.length, "no duplicate cards for one callId");
     });
   }
 
@@ -170,13 +198,14 @@ if (realFiles.length === 0) {
     test("real r1 fixture: reconnect snapshot replaces the window without duplicating the final message", async () => {
       const { result } = await replayFixtureFile(r1);
       const state = result.state;
-      assert.deepEqual(state.items.map((item) => [item.kind, item.seq]), [
-        ["user", 10],
-        ["assistant", 22],
-      ]);
-      assert.equal(state.items.filter((item) => item.kind === "assistant").length, 1);
+      // Same reasoning as s29: structure, not absolute seq numbers.
+      assert.deepEqual(state.items.map((item) => item.kind), ["user", "assistant"]);
+      assert.equal(state.items.filter((item) => item.kind === "assistant").length, 1, "the replayed snapshot must not duplicate the final message");
       assert.equal(state.streaming, undefined);
       assert.match(state.items.find((item) => item.kind === "assistant").text, /DONE/);
+      assert.equal(state.resyncRequired, 0);
+      const seqs = state.items.map((item) => item.seq);
+      assert.equal(new Set(seqs).size, seqs.length, "no duplicated seqs");
     });
   }
 

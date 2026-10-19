@@ -8,20 +8,21 @@
  *
  * Triggered by:
  *  - the Settings "运行连接自检" button (options from the UI), and
- *  - the `dshmobile://selftest?uri=<pairingUri>&mode=basic|reconnect|revoke|dual-host&uri2=...`
- *    deep link used by `tools/mobile-e2e` / the emulator acceptance script.
+ *  - the `dshmobile://selftest?...` deep link. The deep link is a *local
+ *    verification* entry point: it may only carry a mode and a marker, never a
+ *    pairing URI. Binding a host always goes through the normal QR/manual pairing
+ *    screen with its fingerprint confirmation (A1).
  *
  * Modes:
- *  - basic: pair (optional) -> handshake -> session/list -> session/create ->
- *           subscribe snapshot -> send -> assistant stream -> reducer no-dup ->
- *           history paging.
+ *  - basic: handshake -> session/list -> session/create -> subscribe snapshot ->
+ *           send -> assistant stream -> reducer no-dup -> history paging.
  *  - reconnect: basic, then stream a long answer, drop the socket mid-stream,
  *           wait for automatic reconnect + §6.6 recovery, assert the final
  *           message appears exactly once and assistant state is rebuilt.
  *  - revoke: connect and wait for the host-side revocation to arrive
  *           (binding/revoked -> phase revoked); the host script triggers it.
- *  - dual-host: pair a second host, switch, verify sessions/pending do not leak
- *           across hosts (R7 App-side isolation), then switch back.
+ *  - dual-host: switch to a second paired host, verify sessions/pending do not
+ *           leak across hosts (R7 App-side isolation), then switch back.
  *
  * Honesty rules: nothing is reported PASS unless it was actually observed on
  * this device; missing preconditions are SKIP, never PASS.
@@ -32,9 +33,14 @@ import type { ClientEvents } from "./contracts/client.ts";
 import type { ConnectionPhase, HostBinding } from "./contracts/host.ts";
 
 export interface AcceptanceOptions {
-  /** One-time pairing URI from the bridge admin API (fresh pairing code required). */
+  /**
+   * One-time pairing URI from the bridge admin API (fresh pairing code required).
+   *
+   * Only the Settings button / in-App flows may set this. `parseSelfTestDeepLink`
+   * never produces it: a deep link must not be able to pair a host silently (A1).
+   */
   pairUri?: string;
-  /** Second host pairing URI (dual-host mode). */
+  /** Second host pairing URI (dual-host mode); same restriction as `pairUri`. */
   uri2?: string;
   mode?: "basic" | "reconnect" | "revoke" | "dual-host";
   /** Marker word the model is asked to echo; defaults to a random token. */
@@ -48,12 +54,14 @@ const DEFAULT_TIMEOUT_MS = 180_000;
 // ---------------------------------------------------------------------------
 // Deep-link acceptance protocol (used by tools/android-env/run-emulator-acceptance.ps1)
 //
-//   dshmobile://selftest?mode=basic&pairstr=<base64url(utf8(pairingUri))>
-//                        [&pair2str=<base64url(utf8(secondPairingUri))>]
-//                        [&marker=...]
+//   dshmobile://selftest?cfg=<base64url(utf8(json))>
+//   dshmobile://selftest?mode=basic&marker=...
 //
-// base64url keeps `+`, `/`, `=`, `&`, `?` and non-ASCII out of the shell/URL,
-// which makes `adb shell am start -d <url>` reliable on Windows.
+// The JSON payload may only contain `mode`, `marker` and `timeoutMs`: a deep
+// link can never carry a pairing URI (that would bypass the fingerprint
+// confirmation on the pairing screen — A1). base64url keeps `+`, `/`, `=`, `&`,
+// `?` and non-ASCII out of the shell/URL, which makes `adb shell am start -d
+// <url>` reliable on Windows.
 // ---------------------------------------------------------------------------
 
 const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -134,41 +142,121 @@ export function decodeDeepLinkParam(text: string): string {
   return utf8Decode(bytes);
 }
 
-/** Parse `dshmobile://selftest?...`; returns null for any other URL. */
-export function parseSelfTestDeepLink(url: string): AcceptanceOptions | null {
-  const prefix = "dshmobile://selftest";
-  if (typeof url !== "string" || !url.startsWith(prefix)) return null;
-  const queryStart = url.indexOf("?");
-  const query = queryStart >= 0 ? url.slice(queryStart + 1) : "";
-  const params = new Map<string, string>();
-  for (const part of query.split("&")) {
-    if (part.length === 0) continue;
-    const equals = part.indexOf("=");
-    const key = equals < 0 ? part : part.slice(0, equals);
-    const value = equals < 0 ? "" : part.slice(equals + 1);
-    params.set(decodeURIComponent(key), decodeURIComponent(value));
+const SELF_TEST_SCHEME = "dshmobile";
+const SELF_TEST_HOST = "selftest";
+const SELF_TEST_MODES: ReadonlySet<string> = new Set(["basic", "reconnect", "revoke", "dual-host"]);
+
+/** Upper bound for the externally supplied marker (it is sent to the host). */
+const MARKER_MAX_LENGTH = 128;
+/** Fields the deep link is allowed to set. A pairing URI is never one of them. */
+const DEEP_LINK_FIELDS: ReadonlySet<string> = new Set(["mode", "marker", "timeoutMs"]);
+
+type SelfTestMode = NonNullable<AcceptanceOptions["mode"]>;
+
+function isSelfTestMode(value: unknown): value is SelfTestMode {
+  return typeof value === "string" && SELF_TEST_MODES.has(value);
+}
+
+/**
+ * Validate one externally supplied marker.
+ *
+ * The marker ends up inside the prompt sent to the host, so it is restricted to a
+ * short single line: no newlines/control characters (prompt-injection framing),
+ * no leading/trailing whitespace oddities, and a hard length cap.
+ */
+function validateMarker(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (value.length === 0 || value.length > MARKER_MAX_LENGTH) return null;
+  // Printable ASCII only: the model is asked to echo it verbatim.
+  if (!/^[\x20-\x7e]+$/.test(value)) return null;
+  if (value.trim() !== value) return null;
+  return value;
+}
+
+function validateTimeout(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  if (value < 1_000 || value > 900_000) return undefined;
+  return Math.floor(value);
+}
+
+/**
+ * Build options from an untrusted plain object (the `cfg` token).
+ *
+ * Returns null when the payload asks for anything the deep link must not do:
+ * a pairing URI (`pairUri`/`uri2`/`pairstr`/`pair2str`) or any exotic field.
+ * Pairing needs the normal scan/manual flow and its on-screen fingerprint check.
+ */
+function optionsFromRecord(record: Record<string, unknown>): AcceptanceOptions | null {
+  if (record.pairUri !== undefined || record.uri2 !== undefined) return null;
+  for (const key of Object.keys(record)) if (!DEEP_LINK_FIELDS.has(key)) return null;
+  const options: AcceptanceOptions = {};
+  if (record.mode !== undefined) {
+    if (!isSelfTestMode(record.mode)) return null;
+    options.mode = record.mode;
   }
+  if (record.marker !== undefined) {
+    const marker = validateMarker(record.marker);
+    if (marker === null) return null;
+    options.marker = marker;
+  }
+  if (record.timeoutMs !== undefined) {
+    const timeoutMs = validateTimeout(record.timeoutMs);
+    if (timeoutMs === undefined) return null;
+    options.timeoutMs = timeoutMs;
+  }
+  return options;
+}
+
+/**
+ * Parse `dshmobile://selftest?...`; returns null for any other URL.
+ *
+ * Strict by construction (A1):
+ * - the URL must parse, the scheme must be `dshmobile` and the host must be
+ *   exactly `selftest` (so `dshmobile://selftestXYZ`, `dshmobilex://...` and
+ *   `dshmobile://pair/...` are all rejected);
+ * - the query is parsed by URLSearchParams, and every field is validated;
+ * - `pairUri`/`uri2` are rejected outright: a deep link must never pair silently.
+ */
+export function parseSelfTestDeepLink(url: string): AcceptanceOptions | null {
+  if (typeof url !== "string" || url.length === 0) return null;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsedUrl.protocol !== SELF_TEST_SCHEME + ":") return null;
+  if (parsedUrl.hostname !== SELF_TEST_HOST) return null;
+  // Only the root of the selftest host is meaningful; reject /anything paths.
+  if (parsedUrl.pathname !== "" && parsedUrl.pathname !== "/") return null;
+
+  const params = parsedUrl.searchParams;
   // Preferred form: one base64url(UTF-8 JSON) `cfg` token so shell/URL parsing
   // never has to deal with "&", "+", "/" or "=".
   const cfg = params.get("cfg");
-  if (cfg !== undefined) {
+  if (cfg !== null) {
+    let payload: unknown;
     try {
-      const parsed = JSON.parse(decodeDeepLinkParam(cfg)) as AcceptanceOptions;
-      return parsed;
+      payload = JSON.parse(decodeDeepLinkParam(cfg));
     } catch {
       return null;
     }
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+    return optionsFromRecord(payload as Record<string, unknown>);
   }
-  const options: AcceptanceOptions = {};
+
+  // Query form. `pairstr`/`pair2str` used to carry pairing URIs; they are refused
+  // now, exactly like `pairUri` in the cfg payload.
+  if (params.has("pairstr") || params.has("pair2str") || params.has("pairUri")) return null;
+  const record: Record<string, unknown> = {};
   const mode = params.get("mode");
-  if (mode === "basic" || mode === "reconnect" || mode === "revoke" || mode === "dual-host") options.mode = mode;
-  const pairStr = params.get("pairstr");
-  if (pairStr !== undefined) options.pairUri = decodeDeepLinkParam(pairStr);
-  const pair2Str = params.get("pair2str");
-  if (pair2Str !== undefined) options.uri2 = decodeDeepLinkParam(pair2Str);
+  if (mode !== null) record.mode = mode;
   const marker = params.get("marker");
-  if (marker !== undefined) options.marker = marker;
-  return options;
+  if (marker !== null) record.marker = marker;
+  const timeout = params.get("timeoutMs");
+  if (timeout !== null) record.timeoutMs = Number(timeout);
+  for (const key of params.keys()) if (!DEEP_LINK_FIELDS.has(key)) return null;
+  return optionsFromRecord(record);
 }
 
 function errorText(error: unknown): string {
@@ -253,7 +341,7 @@ export async function runAcceptance(
       if (current !== null) return current;
     }
     if (hosts.length > 0) return hosts[0] as HostBinding;
-    throw new Error("没有已配对电脑，且未提供 pairUri（dshmobile://selftest?uri=...）");
+    throw new Error("没有已配对电脑，且未提供 pairUri（请先在配对页扫码或手填配对）");
   };
 
   const collectSessionText = (state: ChatViewState): string =>

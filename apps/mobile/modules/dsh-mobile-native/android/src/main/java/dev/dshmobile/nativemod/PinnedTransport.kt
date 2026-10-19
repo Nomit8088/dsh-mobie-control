@@ -89,6 +89,16 @@ internal class PinnedTransport(
 
     try {
       pinnedClient.httpClient.newCall(request).execute().use { response ->
+        // Redirects are disabled on the client (see PinnedTls): a 3xx therefore means
+        // the peer asked us to go somewhere the pin does not cover, or to replay this
+        // request as a GET (claim bodies would be lost). Fail instead of following.
+        if (response.code in 300..399) {
+          // The Location header is deliberately not echoed: it is peer-controlled.
+          throw PinnedTransportException(
+            "ERR_REDIRECT",
+            "pinned HTTPS request was answered with HTTP " + response.code + "; redirects are never followed"
+          )
+        }
         return responseToMap(response)
       }
     } catch (error: IOException) {

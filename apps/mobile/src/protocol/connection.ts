@@ -294,7 +294,10 @@ export class ProtocolConnection {
   private rpcCounter = 0;
   private inFlight = 0;
   private slotWaiters: SlotWaiter[] = [];
+  private static readonly MAX_PENDING_SUB_EVENTS = 50;
+  private static readonly PENDING_SUB_EVENT_TTL_MS = 2_000;
   private readonly subs = new Map<string, SubscriptionState>();
+  private readonly pendingSubEvents = new Map<string, { timer: TimerHandle; frames: EventFrame[] }>();
   private readonly interactions = new Map<string, { kind: "approval" | "question"; fingerprint: string }>();
   private closeInfoValue: CloseInfo | undefined;
   private lastWireError: WireError | undefined;
@@ -851,6 +854,47 @@ export class ProtocolConnection {
       clearTimeout(this.closeFallbackTimer);
       this.closeFallbackTimer = undefined;
     }
+    this.clearAllPendingSubEvents();
+  }
+
+  private bufferPendingSubEvent(frame: EventFrame): void {
+    const existing = this.pendingSubEvents.get(frame.subId);
+    if (existing !== undefined) {
+      if (existing.frames.length < ProtocolConnection.MAX_PENDING_SUB_EVENTS) {
+        existing.frames.push(frame);
+      }
+      return;
+    }
+    if (this.pendingSubEvents.size >= 100) {
+      const firstKey = this.pendingSubEvents.keys().next().value;
+      if (firstKey !== undefined) {
+        this.clearPendingSubEventsFor(firstKey);
+      }
+    }
+    const timer = setTimeout(() => {
+      this.clearPendingSubEventsFor(frame.subId);
+      this.log("expired buffered events for unknown subscription " + frame.subId);
+    }, ProtocolConnection.PENDING_SUB_EVENT_TTL_MS);
+    unrefTimer(timer);
+    this.pendingSubEvents.set(frame.subId, {
+      timer,
+      frames: [frame],
+    });
+  }
+
+  private clearPendingSubEventsFor(subId: string): void {
+    const entry = this.pendingSubEvents.get(subId);
+    if (entry !== undefined) {
+      clearTimeout(entry.timer);
+      this.pendingSubEvents.delete(subId);
+    }
+  }
+
+  private clearAllPendingSubEvents(): void {
+    for (const entry of this.pendingSubEvents.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.pendingSubEvents.clear();
   }
 
   private failProtocol(code: string, message: string): void {
@@ -1142,7 +1186,7 @@ export class ProtocolConnection {
   private handleEventFrame(frame: EventFrame): void {
     const sub = this.subs.get(frame.subId);
     if (sub === undefined) {
-      this.log("ignoring event for unknown/closed subscription " + frame.subId);
+      this.bufferPendingSubEvent(frame);
       return;
     }
     if (frame.sessionId !== sub.sessionId) {
@@ -1165,6 +1209,7 @@ export class ProtocolConnection {
   }
 
   private dropSubscription(sub: SubscriptionState, reason: string): void {
+    this.clearPendingSubEventsFor(sub.subId);
     this.subs.delete(sub.subId);
     this.log("subscription " + sub.subId + " dropped: " + reason);
     this.callbacks.onResyncRequired?.(sub.sessionId, reason);
@@ -1173,9 +1218,11 @@ export class ProtocolConnection {
   private handleSubEnd(frame: SubEndFrame): void {
     const sub = this.subs.get(frame.subId);
     if (sub === undefined) {
+      this.clearPendingSubEventsFor(frame.subId);
       this.log("ignoring sub_end for unknown subscription " + frame.subId);
       return;
     }
+    this.clearPendingSubEventsFor(frame.subId);
     this.subs.delete(frame.subId);
     this.callbacks.onSubEnd?.(frame);
     if (frame.reason === "resync-required" || frame.reason === "host-restarted" || frame.reason === "error") {
@@ -1405,16 +1452,50 @@ export class ProtocolConnection {
     // A new subscription always replaces any previous local window for the same
     // session (old subId invalid after reconnect, §2.3).
     for (const [oldId, oldSub] of [...this.subs]) {
-      if (oldSub.sessionId === sessionId && oldId !== value.subId) this.subs.delete(oldId);
+      if (oldSub.sessionId === sessionId && oldId !== value.subId) {
+        this.clearPendingSubEventsFor(oldId);
+        this.subs.delete(oldId);
+      }
     }
-    this.subs.set(value.subId, {
+    const subState: SubscriptionState = {
       subId: value.subId,
       sessionId,
       lastSeq: snapshot.cursor,
       cursor: snapshot.cursor,
       assistant: buildAssistantTracking(snapshot.assistantStream),
       assistantInvalid: false,
-    });
+    };
+    this.subs.set(value.subId, subState);
+
+    // Replay any buffered frames received before this subscription registration
+    const buffered = this.pendingSubEvents.get(value.subId);
+    if (buffered !== undefined) {
+      clearTimeout(buffered.timer);
+      this.pendingSubEvents.delete(value.subId);
+      const frames = buffered.frames.slice().sort((a, b) => a.seq - b.seq);
+      for (const frame of frames) {
+        if (!this.subs.has(value.subId)) break;
+        if (frame.sessionId !== sessionId) {
+          this.dropSubscription(subState, "event sessionId mismatch");
+          break;
+        }
+        if (!isSafeInteger(frame.seq) || !isRecord(frame.event)) {
+          this.dropSubscription(subState, "malformed event frame");
+          break;
+        }
+        if (frame.seq <= (subState.lastSeq ?? snapshot.cursor)) {
+          continue;
+        }
+        const expected = subState.lastSeq === null ? frame.seq : subState.lastSeq + 1;
+        if (frame.seq !== expected) {
+          this.dropSubscription(subState, "seq gap: expected " + String(expected) + " got " + String(frame.seq));
+          break;
+        }
+        subState.lastSeq = frame.seq;
+        subState.cursor = frame.seq;
+        this.callbacks.onEvent?.(frame);
+      }
+    }
     return { subId: value.subId, snapshot };
   }
 
@@ -1425,6 +1506,7 @@ export class ProtocolConnection {
       // Idempotent (§4.4): a subscription the bridge already ended is fine.
       if (!(error instanceof ClientProtocolError) || error.code !== "stream/unknown-subscription") throw error;
     } finally {
+      this.clearPendingSubEventsFor(subId);
       this.subs.delete(subId);
     }
   }

@@ -11,6 +11,8 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import {
   initEvidence,
@@ -43,6 +45,47 @@ export const ROOT = path.resolve(HERE, '..', '..', '..');
 export const OUT_DIR = path.join(ROOT, '.tmp', 'mobile-e2e');
 const WORKSPACE_DIR = path.join(OUT_DIR, 'workspace');
 const REDUCER_FIXTURE_DIR = path.join(ROOT, 'tools', 'reducer-fixtures', 'real');
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * PIDs listening on `port` (Windows `netstat -ano`), excluding this process.
+ *
+ * Used only as a last-resort cleanup when a dsh child was spawned but never
+ * handed back to the harness (DshProcess.launch rejects before returning), so
+ * there is no pid to taskkill.
+ */
+async function listenerPids(port) {
+  let output;
+  try {
+    const result = await execFileAsync('netstat', ['-ano', '-p', 'TCP'], { windowsHide: true });
+    output = result.stdout;
+  } catch {
+    return [];
+  }
+  const pids = new Set();
+  for (const line of output.split(/\r?\n/)) {
+    const fields = line.trim().split(/\s+/);
+    // Proto  Local Address  Foreign Address  State  PID
+    if (fields.length < 5 || fields[0] !== 'TCP') continue;
+    if (fields[3] !== 'LISTENING') continue;
+    const local = fields[1];
+    const separator = local.lastIndexOf(':');
+    if (separator < 0) continue;
+    if (Number(local.slice(separator + 1)) !== port) continue;
+    const pid = Number(fields[4]);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    pids.add(pid);
+  }
+  return [...pids];
+}
+
+/** Current listeners of every port of one host (see [listenerPids]). */
+async function portsListeners(ports) {
+  const all = new Set();
+  for (const port of Object.values(ports ?? {})) for (const pid of await listenerPids(port)) all.add(pid);
+  return [...all];
+}
 
 const PARENT_PORT_HINT =
   '3999/3780/3781 belong to the default instance and are sometimes used by the Lead bridge-probe; ' +
@@ -120,9 +163,14 @@ class HostHandle {
     this.config = config;
     this.dir = dir;
     this.dsh = undefined;
+    this.launchError = undefined;
     this.adminInfo = undefined;
     this.desktop = undefined;
     this.killed = false;
+    /** PIDs already listening on our ports before launch (should be none). */
+    this.baselinePids = [];
+    /** True once launch() actually tried to spawn (guards the port fallback). */
+    this.launchAttempted = false;
   }
 
   get adminBase() {
@@ -136,6 +184,10 @@ class HostHandle {
   async launch() {
     const ctx = this.ctx;
     const config = this.config;
+    // Register the handle BEFORE spawning anything: this.hosts only holds fully
+    // provisioned hosts, so a failure between spawn and admin-ready would
+    // otherwise leak an unregistered dsh tree (A: process cleanup).
+    ctx.registerHost(this);
     mkdirSync(this.dir, { recursive: true });
     const patchPath = path.join(this.dir, 'bridge.patch.yml');
     const dataDir = path.join(this.dir, 'bridge-data');
@@ -149,17 +201,29 @@ class HostHandle {
       hostName: 'P2 E2E ' + this.label,
       timedAskUser: ctx.options.timedAskUser,
     });
-    this.dsh = await DshProcess.launch({
-      root: ROOT,
-      outDir: this.dir,
-      label: this.label,
-      port: config.port,
-      bridgePort: config.bridgePort,
-      adminPort: config.adminPort,
-      patchPath,
-      timeoutMs: ctx.options.bootTimeoutMs,
-    });
+    // DshProcess.launch only resolves after the child printed its web URL, so a
+    // failure before that leaves no pid in our hands. Snapshot who listens on the
+    // owned ports first: anything new on them afterwards belongs to this launch
+    // and can still be killed by port (kill()).
+    this.baselinePids = await portsListeners(this.ports);
+    this.launchAttempted = true;
     this.killed = false;
+    try {
+      this.dsh = await DshProcess.launch({
+        root: ROOT,
+        outDir: this.dir,
+        label: this.label,
+        port: config.port,
+        bridgePort: config.bridgePort,
+        adminPort: config.adminPort,
+        patchPath,
+        timeoutMs: ctx.options.bootTimeoutMs,
+      });
+    } catch (error) {
+      this.launchError = error;
+      throw error;
+    }
+    ctx.trackProcess(this.label, this.dsh);
     await waitAdminReady(this.adminBase, ctx.options.bootTimeoutMs, this.label + ' bridge admin');
     this.adminInfo = await adminInfo(this.adminBase);
     const info = this.adminInfo;
@@ -185,11 +249,40 @@ class HostHandle {
     return this;
   }
 
-  /** Kill the dsh tree and verify the three owned ports are released. */
+  /**
+   * Kill the dsh tree and verify the three owned ports are released.
+   *
+   * Also handles a host that never reached admin-ready (spawned, then the launch
+   * threw): the ports are still probed, and an un-released port is reported as
+   * `ok: false` instead of being left out of the cleanup evidence.
+   */
   async kill() {
-    const result = { label: this.label, pid: this.dsh && this.dsh.pid };
+    const result = { label: this.label, pid: this.dsh && this.dsh.pid, spawned: this.dsh !== undefined };
     if (this.dsh !== undefined && !this.dsh.killed) {
-      result.killed = await this.dsh.kill();
+      try {
+        result.killed = await this.dsh.kill();
+      } catch (error) {
+        result.killError = String(error && error.message ? error.message : error);
+      }
+    }
+    if (this.launchError !== undefined) {
+      result.launchError = String(this.launchError && this.launchError.message ? this.launchError.message : this.launchError);
+    }
+    // Fallback for a child that was spawned but never returned to us (launch
+    // rejected before the web URL arrived): kill whoever newly listens on the
+    // ports this handle owns. Only when a spawn was actually attempted.
+    const stray = this.launchAttempted
+      ? (await portsListeners(this.ports)).filter((pid) => !this.baselinePids.includes(pid))
+      : [];
+    if (stray.length > 0) {
+      result.strayPids = stray;
+      for (const pid of stray) {
+        try {
+          await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+        } catch (error) {
+          result.killError = String(error && error.message ? error.message : error);
+        }
+      }
     }
     this.dsh = undefined;
     this.killed = true;
@@ -198,7 +291,7 @@ class HostHandle {
       bridge: await waitPortClosed(this.config.bridgePort, 15000),
       admin: await waitPortClosed(this.config.adminPort, 15000),
     };
-    result.ok = Object.values(result.portsClosed).every(Boolean);
+    result.ok = Object.values(result.portsClosed).every(Boolean) && result.killError === undefined;
     return result;
   }
 
@@ -222,6 +315,12 @@ function createContext(options, runDir, appRuntime, fixtures) {
     workspaceDir: WORKSPACE_DIR,
     appRuntime,
     hosts: [],
+    /**
+     * Every host handle ever created for this run, in creation order, registered
+     * before it spawns anything. Cleanup iterates this list (not `hosts`), so a
+     * host whose launch failed after spawning still gets its process killed.
+     */
+    launchedHosts: [],
     fixtures,
     primaryPhones: new Map(),
     desktops: new Map(),
@@ -233,6 +332,19 @@ function createContext(options, runDir, appRuntime, fixtures) {
       const host = this.hosts[index];
       if (!host) throw new Error('host ' + index + ' not launched for this run (scenario needs.hosts=' + (this.currentScenario && this.currentScenario.needs.hosts) + ')');
       return host;
+    },
+
+    /** Register a handle before it spawns, so cleanup can always reach it. */
+    registerHost(handle) {
+      if (!this.launchedHosts.includes(handle)) this.launchedHosts.push(handle);
+      return handle;
+    },
+
+    /** Track the spawned dsh process immediately (before admin-readiness). */
+    trackProcess(label, instance) {
+      if (instance === undefined || instance === null) return;
+      progress('dsh[' + label + '] registered pid=' + instance.pid + ' for cleanup');
+      evidence('dsh process registered for cleanup', { label, pid: instance.pid, web: instance.httpBase });
     },
 
     async ensureHosts(count) {
@@ -410,6 +522,79 @@ function createContext(options, runDir, appRuntime, fixtures) {
 }
 
 // ---------------------------------------------------------------------------
+// cleanup
+// ---------------------------------------------------------------------------
+/**
+ * Release every host handle the run touched and report what actually happened.
+ *
+ * Deliberately works on `handles` (all registered handles) rather than
+ * `ctx.hosts` (only the ones that reached admin-ready): a host that spawned a
+ * dsh child and then failed to become ready must be killed and audited too.
+ *
+ * `cleanup.ok` is only true when each handle that owns (or may own) a process
+ * was killed AND all of its ports were reported closed; an empty port report can
+ * never produce a "ports released" claim.
+ */
+export async function releaseHosts(handles, options, ports = undefined) {
+  const probe = ports ?? defaultPortProbe;
+  const cleanup = { keep: options.keep, hosts: [], ports: {}, ok: true };
+  cleanup.registeredHosts = handles.map((host) => ({
+    label: host.label,
+    spawned: host.dsh !== undefined,
+    launchError: host.launchError ? String(host.launchError.message ?? host.launchError) : null,
+  }));
+  // Handles that may still own a process at cleanup time.
+  const hostsWithProcess = handles.filter((host) => host.dsh !== undefined || (host.baselinePids ?? []).length > 0).length;
+  if (!options.keep) {
+    for (const host of handles) {
+      try {
+        const hostCleanup = await host.kill();
+        cleanup.hosts.push(hostCleanup);
+        if (!hostCleanup.ok) cleanup.ok = false;
+      } catch (error) {
+        cleanup.hosts.push({ label: host.label, error: String(error && error.message ? error.message : error), ok: false });
+        cleanup.ok = false;
+      }
+    }
+    for (const host of handles) {
+      cleanup.ports[host.label] = await probe(host.config);
+      if (!Object.values(cleanup.ports[host.label]).every(Boolean)) cleanup.ok = false;
+    }
+    cleanup.portsChecked = Object.keys(cleanup.ports).length;
+    cleanup.nothingSpawned = hostsWithProcess === 0;
+    // A handle that owned a process must appear in the port report; otherwise the
+    // "ports released" line would be based on an empty set.
+    if (cleanup.portsChecked < hostsWithProcess) cleanup.ok = false;
+    evidence('cleanup: port release report', cleanup.ports);
+    const launchFailures = cleanup.registeredHosts.filter((host) => host.launchError !== null);
+    if (launchFailures.length > 0) progress('cleanup NOTE: ' + launchFailures.length + ' host(s) never reached admin-ready: ' + JSON.stringify(launchFailures));
+    if (!cleanup.ok) progress('cleanup WARNING: some ports/processes did not settle; see result.json');
+    // Let late socket close/error events surface before the result snapshot.
+    await sleep(500);
+  } else {
+    cleanup.hosts = handles.map((host) => ({
+      label: host.label,
+      pid: host.dsh ? host.dsh.pid : null,
+      web: host.dsh ? host.dsh.httpBase : null,
+      admin: host.adminBase,
+      bridgePort: host.config.bridgePort,
+    }));
+    cleanup.hints = 'kept running (--keep). Inspect, then kill with: taskkill /PID <pid> /T /F';
+    progress('cleanup skipped (--keep); kept hosts: ' + JSON.stringify(cleanup.hosts));
+  }
+  return cleanup;
+}
+
+/** Port-release probe used by [releaseHosts]. */
+async function defaultPortProbe(config) {
+  return {
+    dsh: await waitPortClosed(config.port, 30000),
+    bridge: await waitPortClosed(config.bridgePort, 15000),
+    admin: await waitPortClosed(config.adminPort, 15000),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // main runner
 // ---------------------------------------------------------------------------
 export async function runE2E({ options, scenarios, processErrors = [] }) {
@@ -532,40 +717,10 @@ export async function runE2E({ options, scenarios, processErrors = [] }) {
   } finally {
     await ctx.endScenario();
     await ctx.runGlobalCleanups();
-    const cleanup = { keep: options.keep, hosts: [], ports: {}, ok: true };
-    if (!options.keep) {
-      for (const host of ctx.hosts) {
-        try {
-          const hostCleanup = await host.kill();
-          cleanup.hosts.push(hostCleanup);
-        } catch (error) {
-          cleanup.hosts.push({ label: host.label, error: String(error && error.message ? error.message : error), ok: false });
-          cleanup.ok = false;
-        }
-      }
-      for (const host of ctx.hosts) {
-        cleanup.ports[host.label] = {
-          dsh: await waitPortClosed(host.config.port, 30000),
-          bridge: await waitPortClosed(host.config.bridgePort, 15000),
-          admin: await waitPortClosed(host.config.adminPort, 15000),
-        };
-        if (!Object.values(cleanup.ports[host.label]).every(Boolean)) cleanup.ok = false;
-      }
-      evidence('cleanup: ports released', cleanup.ports);
-      if (!cleanup.ok) progress('cleanup WARNING: some ports/processes did not settle; see result.json');
-      // Let late socket close/error events surface before the result snapshot.
-      await sleep(500);
-    } else {
-      cleanup.hosts = ctx.hosts.map((host) => ({
-        label: host.label,
-        pid: host.dsh ? host.dsh.pid : null,
-        web: host.dsh ? host.dsh.httpBase : null,
-        admin: host.adminBase,
-        bridgePort: host.config.bridgePort,
-      }));
-      cleanup.hints = 'kept running (--keep). Inspect, then kill with: taskkill /PID <pid> /T /F';
-      progress('cleanup skipped (--keep); kept hosts: ' + JSON.stringify(cleanup.hosts));
-    }
+    // Every handle ever registered, not just the fully provisioned ones: a host
+    // whose launch failed after spawning must be killed too (A: process cleanup).
+    const handles = ctx.launchedHosts.length > 0 ? ctx.launchedHosts : ctx.hosts;
+    const cleanup = await releaseHosts(handles, options);
     result.cleanup = cleanup;
     result.steps = getSteps();
     result.scenarios = scenarioEntries;
@@ -587,7 +742,16 @@ export async function runE2E({ options, scenarios, processErrors = [] }) {
     console.log('');
     console.log('summary: passed=' + passed + ' failed=' + failed + ' skipped=' + skipped);
     console.log('app protocol client: ' + appRuntime.status + (appRuntime.status === 'ready' ? '' : ' (' + appRuntime.reason + ')'));
-    console.log('cleanup: ' + (options.keep ? 'skipped (--keep)' : cleanup.ok ? 'ports released' : 'INCOMPLETE — see result.json'));
+    console.log(
+      'cleanup: ' +
+        (options.keep
+          ? 'skipped (--keep)'
+          : cleanup.ok
+            ? cleanup.nothingSpawned
+              ? 'nothing spawned (no process to release)'
+              : 'ports released (' + String(cleanup.portsChecked ?? 0) + ' host(s) checked)'
+            : 'INCOMPLETE — see result.json'),
+    );
     if (processErrors.length > 0) {
       console.log('process errors recorded (late socket close events; see result.json.processErrors): ' + processErrors.length);
       for (const error of processErrors.slice(0, 3)) console.log('  ' + error.kind + ': ' + error.message);

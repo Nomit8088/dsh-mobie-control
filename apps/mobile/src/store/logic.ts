@@ -718,6 +718,24 @@ export function isPendingActionable(card: PendingCard): boolean {
   return card.answerable && card.status === "pending";
 }
 
+/**
+ * A transient submit failure (network timeout / offline) leaves the card
+ * answerable on the host side: the user must be able to retry the same card
+ * instead of waiting for a reconnect that re-pushes it (A8).
+ */
+export function isPendingRetryable(card: PendingCard): boolean {
+  return card.answerable && card.status === "failed";
+}
+
+/**
+ * The card can be answered right now: either it was never submitted, or its
+ * last submit failed transiently and may be retried. Submitted / settled
+ * cards are never included (protocol §7.5: no fake retry, no fake success).
+ */
+export function isPendingRespondable(card: PendingCard): boolean {
+  return isPendingActionable(card) || isPendingRetryable(card);
+}
+
 export function pendingCardTitle(card: PendingCard): string {
   if (card.kind === "approval") return `审批 · ${card.approval?.toolName ?? "工具"}`;
   const count = card.question?.questions.length ?? 0;
@@ -725,17 +743,27 @@ export function pendingCardTitle(card: PendingCard): string {
   return `提问 · ${count} 个问题（${phase}）`;
 }
 
+/** Cards the user can or must still act on (a retryable failure included, A8). */
+export function isPendingActive(card: PendingCard): boolean {
+  return (
+    card.status === "pending" ||
+    card.status === "submitting" ||
+    card.status === "submitted" ||
+    isPendingRetryable(card)
+  );
+}
+
 export function sortPendingCards(cards: ReadonlyArray<PendingCard>): PendingCard[] {
   return [...cards].sort((left, right) => {
-    const leftActive = left.status === "pending" || left.status === "submitting" || left.status === "submitted";
-    const rightActive = right.status === "pending" || right.status === "submitting" || right.status === "submitted";
+    const leftActive = isPendingActive(left);
+    const rightActive = isPendingActive(right);
     if (leftActive !== rightActive) return leftActive ? -1 : 1;
     return right.createdAt - left.createdAt;
   });
 }
 
 export function activePendingCount(cards: ReadonlyArray<PendingCard>): number {
-  return cards.filter((card) => card.status === "pending" || card.status === "submitting").length;
+  return cards.filter((card) => card.status === "pending" || card.status === "submitting" || isPendingRetryable(card)).length;
 }
 
 export interface PendingMergeResult {
@@ -745,10 +773,19 @@ export interface PendingMergeResult {
   changed: boolean;
 }
 
+export interface PendingMergeOptions {
+  /**
+   * The host restarted: its pending/list revision sequence started over, so
+   * the local watermark must not reject the lower revision (A5).
+   */
+  scopeReset?: boolean;
+}
+
 /**
- * Merge pending/list (protocol §7.6): only accept a larger revision; cards that
- * vanish from the active list become read-only ("已失效") instead of being
- * silently deleted (the centre keeps a short history, protocol §7.8).
+ * Merge pending/list (protocol §7.6): only accept a larger revision (unless the
+ * host boot scope was reset); cards that vanish from the active list become
+ * read-only ("已失效") instead of being silently deleted (the centre keeps a
+ * short history, protocol §7.8).
  */
 export function mergePendingList(
   cards: Record<string, PendingCard>,
@@ -756,10 +793,20 @@ export function mergePendingList(
   revision: number,
   items: ReadonlyArray<PendingItem>,
   now: number = Date.now(),
+  options: PendingMergeOptions = {},
 ): PendingMergeResult {
-  if (revision < currentRevision) {
+  if (revision < currentRevision && options.scopeReset !== true) {
     return { cards, revision: currentRevision, changed: false };
   }
+  /**
+   * A card whose submit failed transiently can be retried while the host still
+   * lists it as answerable (A8). Never resurrect settled / submitted / invalid
+   * cards: their outcome is already authoritative.
+   */
+  const reviveFailed = (existing: PendingCard, fresh: PendingCard): PendingCard | null => {
+    if (!isPendingRetryable(existing) || !fresh.answerable) return null;
+    return { ...fresh, updatedAt: now };
+  };
   const next: Record<string, PendingCard> = { ...cards };
   const seen = new Set<string>();
   let changed = revision !== currentRevision;
@@ -768,8 +815,12 @@ export function mergePendingList(
     const existing = next[item.pendingId];
     if (item.kind === "approval") {
       const fresh = pendingCardFromApproval(item);
+      const revived = existing === undefined ? null : reviveFailed(existing, fresh);
       if (existing === undefined) {
         next[item.pendingId] = fresh;
+        changed = true;
+      } else if (revived !== null) {
+        next[item.pendingId] = revived;
         changed = true;
       } else if (existing.status === "settled" || existing.status === "invalid" || existing.status === "failed") {
         continue;
@@ -803,8 +854,12 @@ export function mergePendingList(
         ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
         answerable: item.answerable,
       });
+      const revived = existing === undefined ? null : reviveFailed(existing, fresh);
       if (existing === undefined) {
         next[item.pendingId] = fresh;
+        changed = true;
+      } else if (revived !== null) {
+        next[item.pendingId] = revived;
         changed = true;
       } else if (existing.status === "settled" || existing.status === "invalid" || existing.status === "failed") {
         continue;
@@ -818,7 +873,9 @@ export function mergePendingList(
   }
   for (const [pendingId, card] of Object.entries(next)) {
     if (seen.has(pendingId)) continue;
-    if (card.status === "pending" || card.status === "submitting" || card.status === "submitted") {
+    // A retryable failure vanishes with the interaction as well: the retry
+    // button must not survive an authoritative list that no longer has it.
+    if (isPendingActive(card)) {
       next[pendingId] = {
         ...card,
         status: "invalid",

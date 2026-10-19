@@ -5,7 +5,10 @@
  */
 import { createHash, createPublicKey, X509Certificate } from "node:crypto";
 import { networkInterfaces } from "node:os";
-import { generate } from "selfsigned";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const selfsignedModule = require("selfsigned");
+const generate = selfsignedModule.generate ?? selfsignedModule.default?.generate ?? selfsignedModule;
 import { b64urlEncode, sha256 } from "../../mobile-protocol/src/util.ts";
 import type { TlsMaterial } from "./types.ts";
 
@@ -24,7 +27,9 @@ export function localLanAddresses(): string[] {
 
 /** Choose the LAN address to advertise; explicit config wins, ignored addresses fall back to loopback. */
 export function pickLanAddress(configured?: string): string {
-  if (configured !== undefined && configured.length > 0) return configured;
+  if (configured !== undefined && configured.length > 0 && configured !== "0.0.0.0" && configured !== "::") {
+    return configured;
+  }
   return localLanAddresses()[0] ?? "127.0.0.1";
 }
 

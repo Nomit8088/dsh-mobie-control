@@ -232,7 +232,7 @@ export class Bridge {
 
     const admin = new AdminServer({
       info: async () => this.adminInfo(),
-      newPairing: async () => this.adminNewPairing(),
+      newPairing: async (ipOverride?: string) => this.adminNewPairing(ipOverride),
       bindings: () => this.adminBindings(),
       revoke: (input) => this.adminRevoke(input),
       debug: () => this.adminDebug(),
@@ -307,12 +307,22 @@ export class Bridge {
     });
   }
 
-  private async issuePairing(): Promise<{ code: string; expiresAt: number; pairingUri: string }> {
+  private async issuePairing(ipOverride?: string): Promise<{ code: string; expiresAt: number; pairingUri: string; wsUrl: string }> {
     if (this.pairing === undefined) throw new BridgeError("internal/bridge-error", "pairing manager not ready");
     const issued = await this.pairing.issue();
+    let wsUrl = this.wsUrl;
+    if (ipOverride) {
+      try {
+        const parsed = new URL(this.wsUrl);
+        parsed.hostname = ipOverride;
+        wsUrl = parsed.toString();
+      } catch {
+        // keep default
+      }
+    }
     const uri = encodePairingUri({
       v: PROTOCOL_VERSION,
-      u: this.wsUrl,
+      u: wsUrl,
       h: this.hostId,
       hn: this.hostName,
       hk: b64urlEncode(this.hostIdentity?.publicKey ?? new Uint8Array(32)),
@@ -320,7 +330,7 @@ export class Bridge {
       c: issued.code,
       exp: issued.expiresAt,
     });
-    return { code: issued.code, expiresAt: issued.expiresAt, pairingUri: uri };
+    return { code: issued.code, expiresAt: issued.expiresAt, pairingUri: uri, wsUrl };
   }
 
   private async handlePairClaim(body: unknown, remoteIp: string): Promise<Record<string, unknown>> {
@@ -470,15 +480,16 @@ export class Bridge {
     };
   }
 
-  private async adminNewPairing(): Promise<Record<string, unknown>> {
-    const issued = await this.issuePairing();
+  private async adminNewPairing(ipOverride?: string): Promise<Record<string, unknown>> {
+    const issued = await this.issuePairing(ipOverride);
     return {
       code: issued.code,
       expiresAt: issued.expiresAt,
       pairingUri: issued.pairingUri,
+      lanAddresses: localLanAddresses(),
       qr: {
         v: PROTOCOL_VERSION,
-        u: this.wsUrl,
+        u: issued.wsUrl,
         h: this.hostId,
         hn: this.hostName,
         hk: b64urlEncode(this.hostIdentity?.publicKey ?? new Uint8Array(32)),

@@ -87,6 +87,17 @@ export interface ClientEvents {
   onResyncRequired(sessionId: string, reason: string): void;
   /** Stream rebaseline needed for a single attempt (protocol §6.5). */
   onAssistantRebaseline(sessionId: string, attemptId: string, reason: string): void;
+  /**
+   * Authoritative pending/list reconciliation (protocol §7.6). The client fetched
+   * the whole list, so the store must merge it (add / replace / invalidate-missing)
+   * instead of only appending pushed cards. Emitted on recovery and on any
+   * explicit reconciliation, including an empty list.
+   *
+   * `scopeReset` is true when the host boot id changed: the revision sequence
+   * restarted, so the store must drop its own pendingRevision before merging
+   * (otherwise a lower revision from the new boot would be rejected forever).
+   */
+  onPendingReconciled?(list: { revision: number; items: PendingItem[]; scopeReset: boolean }): void;
 }
 
 export interface MobileConnection {
@@ -137,7 +148,13 @@ export interface AppClient {
   refreshSessions(): Promise<SessionSummary[]>;
   /** Non-idempotent (protocol §4.4): never auto-retried; UI offers an explicit retry. */
   createSession(options?: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }>;
-  openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot }>;
+  /**
+   * `bufferedEvents` carries durable events the client received after taking the
+   * snapshot but before the store rebuilt its reducer (recovery window). The
+   * store must apply the snapshot first and then replay these in order, so live
+   * increments are never lost to the buffered snapshot (§6.6).
+   */
+  openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot; bufferedEvents?: EventFrame[] }>;
   closeSession(sessionId: string): Promise<void>;
   loadHistory(sessionId: string, beforeSeq: number): Promise<SessionPage>;
   sendMessage(sessionId: string, text: string, mode: "queue" | "steer", requestId?: string): Promise<MethodValueMap["session/send"]>;

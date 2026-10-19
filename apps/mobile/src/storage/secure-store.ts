@@ -14,12 +14,22 @@
  *   signed certificate easily exceeds it. Values are therefore chunked into
  *   <1800-byte pieces with a small manifest, and transparently re-assembled on
  *   get(). Small values stay single-key.
+ *
+ * Update ordering (A11) and deletion honesty (A12):
+ * - every chunked write claims a fresh generation tag, so the pieces of the new
+ *   value never overwrite the pieces of the old one; the base key holds the
+ *   manifest and is written last, so it is the commit point. A failure before
+ *   that commit leaves the previous manifest and chunks byte-for-byte intact
+ *   (the not-yet-committed chunks are rolled back);
+ * - deleting a key removes its chunk records first and the manifest last, and a
+ *   real delete failure is propagated instead of being reported as success.
  */
 import * as SecureStore from "expo-secure-store";
 
 import type { KeyValueStore } from "../contracts/storage.ts";
 
 const CHUNK_SUFFIX = "_c";
+const GEN_SUFFIX = "_g";
 const SINGLE_VALUE_MAX_BYTES = 1800;
 const INDEX_LOGICAL_SUFFIX = "__dsh_kv_index";
 const TEXT_ENCODER_AVAILABLE = typeof TextEncoder !== "undefined";
@@ -69,25 +79,87 @@ export function physicalKey(logicalKey: string): string {
 
 interface ChunkManifest {
   __dsh_chunks: number;
+  /**
+   * Generation tag of a chunked value written by the "write new chunks first"
+   * path (A11). Absent on manifests written by the previous layout, whose chunks
+   * live at `<base>_c<i>`; tagged manifests use `<base>_g<gen>_c<i>`.
+   */
+  __dsh_gen?: string;
 }
+
+/** Generation tokens only use SecureStore's key alphabet (alphanumerics). */
+const GEN_PATTERN = /^[0-9a-z]{1,32}$/;
 
 function isChunkManifest(value: unknown): value is ChunkManifest {
   if (typeof value !== "object" || value === null) return false;
   const record = value as Record<string, unknown>;
-  return typeof record.__dsh_chunks === "number" && Number.isSafeInteger(record.__dsh_chunks) && record.__dsh_chunks > 0;
+  if (typeof record.__dsh_chunks !== "number" || !Number.isSafeInteger(record.__dsh_chunks) || record.__dsh_chunks <= 0) return false;
+  if (record.__dsh_gen === undefined) return true;
+  return typeof record.__dsh_gen === "string" && GEN_PATTERN.test(record.__dsh_gen);
 }
 
-async function safeDelete(key: string): Promise<void> {
+function chunkKeyFor(base: string, manifest: ChunkManifest, index: number): string {
+  const generation = manifest.__dsh_gen;
+  const prefix = generation === undefined ? base + CHUNK_SUFFIX : base + GEN_SUFFIX + generation + CHUNK_SUFFIX;
+  return prefix + String(index);
+}
+
+function newGeneration(): string {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+/**
+ * Deletes one physical key.
+ *
+ * A key that is already absent is deleted idempotently (nothing to do); a real
+ * storage failure is re-thrown so callers can report it instead of pretending the
+ * value is gone (A12). expo-secure-store does not distinguish "missing" from
+ * "failed" in its error, so the outcome is re-checked by reading the key.
+ */
+async function deletePhysical(key: string): Promise<void> {
   try {
     await SecureStore.deleteItemAsync(key);
-  } catch {
-    // Deleting a missing key must be idempotent.
+    return;
+  } catch (error) {
+    let remaining: string | null;
+    try {
+      remaining = await SecureStore.getItemAsync(key);
+    } catch {
+      throw error;
+    }
+    if (remaining === null) return;
+    throw error;
   }
 }
 
-async function deleteChunks(base: string, count: number): Promise<void> {
-  for (let index = 0; index < count; index += 1) {
-    await safeDelete(base + CHUNK_SUFFIX + String(index));
+/** Best-effort delete used only for records that must not fail the operation. */
+async function deleteQuietly(key: string): Promise<void> {
+  try {
+    await SecureStore.deleteItemAsync(key);
+  } catch {
+    // Abandoned/rolled-back records are unreachable legacy data, never the value
+    // the caller asked for: failing here would report a failed write that did
+    // commit (or a failed delete whose records are already gone).
+  }
+}
+
+/** Strictly delete every chunk of `manifest`, then the manifest (A12). */
+async function deleteChunkLayout(physical: string, manifest: ChunkManifest): Promise<void> {
+  for (let index = 0; index < manifest.__dsh_chunks; index += 1) {
+    await deletePhysical(chunkKeyFor(physical, manifest, index));
+  }
+  await deletePhysical(physical);
+}
+
+/** Read the manifest of the currently committed chunked layout, if any. */
+async function readCommittedManifest(physical: string): Promise<ChunkManifest | null> {
+  const raw = await SecureStore.getItemAsync(physical);
+  if (raw === null || !raw.startsWith("{") || !raw.includes("__dsh_chunks")) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isChunkManifest(parsed) ? parsed : null;
+  } catch {
+    return null;
   }
 }
 
@@ -104,7 +176,7 @@ async function readValue(physical: string): Promise<string | null> {
     if (!isChunkManifest(manifest)) return raw;
     let assembled = "";
     for (let index = 0; index < manifest.__dsh_chunks; index += 1) {
-      const chunk = await SecureStore.getItemAsync(physical + CHUNK_SUFFIX + String(index));
+      const chunk = await SecureStore.getItemAsync(chunkKeyFor(physical, manifest, index));
       if (chunk === null) return null;
       assembled += chunk;
     }
@@ -113,27 +185,47 @@ async function readValue(physical: string): Promise<string | null> {
   return raw;
 }
 
-async function writeValue(physical: string, value: string): Promise<void> {
-  // Remove any stale chunk layout before rewriting.
-  const oldManifestRaw = await SecureStore.getItemAsync(physical).catch(() => null);
-  if (oldManifestRaw !== null && oldManifestRaw.startsWith("{") && oldManifestRaw.includes("__dsh_chunks")) {
-    try {
-      const manifest: unknown = JSON.parse(oldManifestRaw);
-      if (isChunkManifest(manifest)) await deleteChunks(physical, manifest.__dsh_chunks);
-    } catch {
-      // Ignore corrupt manifest: the new value overwrites the base key.
-    }
+/** Drop the chunk records of a layout whose manifest is no longer the current one. */
+async function dropSupersededChunks(physical: string, manifest: ChunkManifest): Promise<void> {
+  for (let index = 0; index < manifest.__dsh_chunks; index += 1) {
+    await deleteQuietly(chunkKeyFor(physical, manifest, index));
   }
+}
+
+/**
+ * Write `value` at `physical` without ever destroying the committed value first.
+ *
+ * Chunked values are written under a fresh generation tag and the manifest is
+ * written last: until that manifest write succeeds, reads still resolve through
+ * the previous manifest and its chunks. A failure while writing chunks rolls the
+ * partially written generation back and re-throws, so the caller sees the error
+ * while the old binding stays readable (A11).
+ */
+async function writeValue(physical: string, value: string): Promise<void> {
+  const previous = await readCommittedManifest(physical).catch(() => null);
   if (utf8ByteLength(value) <= SINGLE_VALUE_MAX_BYTES) {
+    // Single-key path unchanged: the base key is the whole value and its write is
+    // the commit point.
     await SecureStore.setItemAsync(physical, value);
+    if (previous !== null) await dropSupersededChunks(physical, previous);
     return;
   }
   const chunks = splitUtf8Chunks(value, SINGLE_VALUE_MAX_BYTES);
-  for (let index = 0; index < chunks.length; index += 1) {
-    await SecureStore.setItemAsync(physical + CHUNK_SUFFIX + String(index), chunks[index] ?? "");
+  const manifest: ChunkManifest = { __dsh_chunks: chunks.length, __dsh_gen: newGeneration() };
+  const writtenKeys: string[] = [];
+  try {
+    for (let index = 0; index < chunks.length; index += 1) {
+      const chunkKey = chunkKeyFor(physical, manifest, index);
+      writtenKeys.push(chunkKey);
+      await SecureStore.setItemAsync(chunkKey, chunks[index] ?? "");
+    }
+    // Commit point: reads only switch to the new chunks once this succeeds.
+    await SecureStore.setItemAsync(physical, JSON.stringify(manifest));
+  } catch (error) {
+    for (const key of writtenKeys) await deleteQuietly(key);
+    throw error;
   }
-  const manifest: ChunkManifest = { __dsh_chunks: chunks.length };
-  await SecureStore.setItemAsync(physical, JSON.stringify(manifest));
+  if (previous !== null) await dropSupersededChunks(physical, previous);
 }
 
 /**
@@ -171,7 +263,16 @@ export function createSecureStore(prefix = ""): KeyValueStore {
       if (!index.includes(key)) await writeIndex([...index, key]);
     },
     async delete(key) {
-      await safeDelete(physicalFor(key));
+      // Delete the value first: chunk records, then the manifest. A real storage
+      // failure is propagated (and the index keeps the key) instead of reporting
+      // a success the user could rely on when the secret is still there (A12).
+      const physical = physicalFor(key);
+      const committed = await readCommittedManifest(physical);
+      if (committed !== null) {
+        await deleteChunkLayout(physical, committed);
+      } else {
+        await deletePhysical(physical);
+      }
       const index = await readIndex();
       await writeIndex(index.filter((item) => item !== key));
     },
