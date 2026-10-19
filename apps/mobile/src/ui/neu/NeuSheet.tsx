@@ -1,7 +1,7 @@
 /**
  * NeuSheet: bottom sheet built on RN Modal. Used for host management, switch
- * confirmations and approval detail. Overlay is a translucent scrim; the panel
- * itself is a raised (dual-shadow) neumorphic surface.
+ * confirmations and approval detail. The panel is a flat surface with a 1px
+ * border, a 24dp top radius and a grabber bar (ChatGPT mobile sheet).
  *
  * P2 uses a fixed bottom inset (12dp) instead of safe-area-context because that
  * dependency breaks the Windows path-length-limited build. ⏳ P2+ follow-up.
@@ -9,7 +9,7 @@
 import type { ReactNode } from "react";
 import { Modal, Pressable, ScrollView, Text, View, type StyleProp, type ViewStyle } from "react-native";
 
-import { surfaceStyle, textStyle } from "../../theme/neumorphism.ts";
+import { textStyle } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { NeuIconButton } from "./buttons.tsx";
 
@@ -67,18 +67,22 @@ export function NeuSheet({ visible, onClose, title, subtitle, children, footer, 
           testID={testID}
           style={[
             {
-              backgroundColor: tokens.colors.bg,
+              backgroundColor: tokens.colors.bgSoft,
               borderTopLeftRadius: tokens.radius.lg,
               borderTopRightRadius: tokens.radius.lg,
-              paddingTop: tokens.space.x5,
+              borderTopWidth: 1,
+              borderColor: tokens.colors.border,
+              paddingTop: tokens.space.x4,
               paddingHorizontal: tokens.space.x4,
               paddingBottom: BOTTOM_INSET + tokens.space.x3,
               maxHeight: "88%",
             },
-            surfaceStyle(tokens, "raised-xl"),
             style,
           ]}
         >
+          <View style={{ alignItems: "center", paddingBottom: tokens.space.x3 }}>
+            <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: tokens.colors.border }} />
+          </View>
           {scroll ? (
             <ScrollView
               keyboardShouldPersistTaps="handled"

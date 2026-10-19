@@ -2,7 +2,7 @@
 import type { ReactNode } from "react";
 import { Text, View } from "react-native";
 
-import { surfaceStyle, textStyle } from "../../theme/neumorphism.ts";
+import { textStyle } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { NeuButton, NeuButtonRow } from "../neu/buttons.tsx";
 import { NeuHintText } from "../neu/primitives.tsx";
@@ -35,10 +35,13 @@ export function ConfirmSheet({
   return (
     <NeuSheet visible={visible} onClose={onClose} title={title} scroll={false}>
       <View
-        style={[
-          { borderRadius: tokens.radius.md, padding: tokens.space.x3, backgroundColor: tokens.colors.bgSoft },
-          surfaceStyle(tokens, "inset-sm"),
-        ]}
+        style={{
+          borderRadius: tokens.radius.md,
+          padding: tokens.space.x3,
+          backgroundColor: tokens.colors.bgSecondary,
+          borderWidth: 1,
+          borderColor: tokens.colors.border,
+        }}
       >
         <Text style={textStyle(tokens, "base", { lineHeight: Math.round(tokens.font.size.base * 1.5) })}>{message}</Text>
       </View>

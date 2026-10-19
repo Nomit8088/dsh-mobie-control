@@ -1,14 +1,15 @@
 /**
- * Neumorphic form controls: NeuSwitch (settings toggles) and NeuSegmented
- * (mutually exclusive choice, e.g. dark mode / font size).
+ * Form controls: NeuSwitch (settings toggles) and NeuSegmented (mutually
+ * exclusive choice, e.g. dark mode / font size).
  *
- * The selected segment raises out of an inset track, matching the style pack.
+ * Flat styling: the segmented control is a neutral track with an inverted
+ * "ink" pill on the selection; the switch is a filled track with a knob.
  * Motion is intentionally omitted (no slide animation) so the reduced-motion
  * setting never needs a special case.
  */
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 
-import { MIN_TAP_TARGET, surfaceStyle, textStyle } from "../../theme/neumorphism.ts";
+import { MIN_TAP_TARGET, textStyle } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 
 export interface NeuSwitchProps {
@@ -33,24 +34,28 @@ export function NeuSwitch({ value, onValueChange, accessibilityLabel, accessibil
       style={{ minHeight: MIN_TAP_TARGET, minWidth: MIN_TAP_TARGET, justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
     >
       <View
-        style={[
-          {
-            width: 52,
-            height: 30,
-            borderRadius: 15,
-            padding: 4,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: value ? "flex-end" : "flex-start",
-          },
-          surfaceStyle(tokens, "inset-sm"),
-        ]}
+        style={{
+          width: 52,
+          height: 30,
+          borderRadius: 15,
+          padding: 4,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: value ? "flex-end" : "flex-start",
+          backgroundColor: value ? tokens.colors.accent : tokens.colors.bgSecondary,
+          borderWidth: 1,
+          borderColor: value ? tokens.colors.accent : tokens.colors.border,
+        }}
       >
         <View
-          style={[
-            { width: 22, height: 22, borderRadius: 11, backgroundColor: value ? tokens.colors.accent : tokens.colors.bg },
-            surfaceStyle(tokens, "raised-sm"),
-          ]}
+          style={{
+            width: 22,
+            height: 22,
+            borderRadius: 11,
+            backgroundColor: value ? tokens.colors.accentInk : tokens.colors.bg,
+            borderWidth: value ? 0 : 1,
+            borderColor: tokens.colors.border,
+          }}
         />
       </View>
     </Pressable>
@@ -92,8 +97,10 @@ export function NeuSegmented<T extends string>({
           borderRadius: tokens.radius.pill,
           padding: 4,
           gap: tokens.space.x1,
+          backgroundColor: tokens.colors.bgSecondary,
+          borderWidth: 1,
+          borderColor: tokens.colors.border,
         },
-        surfaceStyle(tokens, "inset-md"),
         style,
       ]}
     >
@@ -117,14 +124,14 @@ export function NeuSegmented<T extends string>({
                 paddingHorizontal: tokens.space.x2,
               },
               selected
-                ? [{ backgroundColor: tokens.colors.bg }, surfaceStyle(tokens, "raised-sm")]
+                ? { backgroundColor: tokens.colors.text, borderRadius: tokens.radius.pill }
                 : { backgroundColor: "transparent" },
             ]}
           >
             <Text
               numberOfLines={1}
               style={textStyle(tokens, "sm", {
-                color: selected ? tokens.colors.text : tokens.colors.textMuted,
+                color: selected ? tokens.colors.accentInk : tokens.colors.textMuted,
                 fontWeight: selected ? tokens.font.weightSemibold : tokens.font.weightRegular,
               })}
             >
@@ -142,7 +149,7 @@ export function NeuProgress({ ratio }: { ratio: number }) {
   const { tokens } = useTheme();
   const clamped = Math.max(0, Math.min(1, ratio));
   return (
-    <View style={[{ height: 10, borderRadius: 5, overflow: "hidden" }, surfaceStyle(tokens, "inset-sm")]}>
+    <View style={{ height: 8, borderRadius: 4, overflow: "hidden", backgroundColor: tokens.colors.bgSecondary }}>
       <View
         style={{
           width: `${Math.round(clamped * 100)}%`,

@@ -25,8 +25,8 @@ import { createAppStore, type AppStoreApi } from "./src/store/store.ts";
 import { AppNavigator } from "./src/screens/AppNavigator.tsx";
 import { ThemeProvider, useTheme } from "./src/theme/ThemeProvider.tsx";
 
-const BOOT_BG = "#e0e5ec";
-const BOOT_TEXT = "#333333";
+const BOOT_BG = "#000000";
+const BOOT_TEXT = "#ffffff";
 
 export default function App() {
   const [deps, setDeps] = useState<AppDependencies | null>(null);
@@ -73,19 +73,19 @@ function BootShell({ error, onRetry }: { error: string | null; onRetry: () => vo
       <Text style={{ color: BOOT_TEXT, fontSize: 18, fontWeight: "600" }}>DSH Mobile</Text>
       {error === null ? (
         <>
-          <ActivityIndicator color="#6d5dfc" />
-          <Text style={{ color: "#6b7280", fontSize: 14 }}>正在初始化安全存储与设备身份…</Text>
+          <ActivityIndicator color="#ffffff" />
+          <Text style={{ color: "#a1a1aa", fontSize: 14 }}>正在初始化安全存储与设备身份…</Text>
         </>
       ) : (
         <>
-          <Text style={{ color: "#c0363c", fontSize: 15, textAlign: "center" }}>初始化失败：{error}</Text>
+          <Text style={{ color: "#f87171", fontSize: 15, textAlign: "center" }}>初始化失败：{error}</Text>
           <Text
             accessibilityRole="button"
             accessibilityLabel="重试初始化"
             onPress={onRetry}
             style={{
-              color: "#ffffff",
-              backgroundColor: "#6d5dfc",
+              color: "#000000",
+              backgroundColor: "#ffffff",
               paddingHorizontal: 20,
               paddingVertical: 12,
               borderRadius: 999,
@@ -216,14 +216,14 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: BOOT_BG, padding: 24, gap: 12 }}>
         <Text style={{ color: BOOT_TEXT, fontSize: 18, fontWeight: "600" }}>界面渲染出错</Text>
-        <Text style={{ color: "#6b7280", fontSize: 14, textAlign: "center" }}>{this.state.message}</Text>
+        <Text style={{ color: "#a1a1aa", fontSize: 14, textAlign: "center" }}>{this.state.message}</Text>
         <Text
           accessibilityRole="button"
           accessibilityLabel="重启界面"
           onPress={() => this.setState({ message: null })}
           style={{
-            color: "#ffffff",
-            backgroundColor: "#6d5dfc",
+            color: "#000000",
+            backgroundColor: "#ffffff",
             paddingHorizontal: 20,
             paddingVertical: 12,
             borderRadius: 999,

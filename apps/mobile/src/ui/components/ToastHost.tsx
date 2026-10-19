@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import { Pressable, Text, View } from "react-native";
 
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
-import { surfaceStyle, textStyle } from "../../theme/neumorphism.ts";
+import { textStyle } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 
 export function ToastHost() {
@@ -27,7 +27,7 @@ export function ToastHost() {
           ? tokens.colors.success
           : tokens.colors.text;
   return (
-    <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 16, alignItems: "center" }}>
+    <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 88, alignItems: "center" }}>
       <Pressable
         accessibilityRole="alert"
         accessibilityLabel={toast.text}
@@ -37,10 +37,11 @@ export function ToastHost() {
             maxWidth: "92%",
             backgroundColor: tokens.colors.bgSoft,
             borderRadius: tokens.radius.md,
+            borderWidth: 1,
+            borderColor: tokens.colors.border,
             paddingHorizontal: tokens.space.x4,
             paddingVertical: tokens.space.x3,
           },
-          surfaceStyle(tokens, "raised-md"),
         ]}
       >
         <Text style={textStyle(tokens, "sm", { color, textAlign: "center" })}>{toast.text}</Text>

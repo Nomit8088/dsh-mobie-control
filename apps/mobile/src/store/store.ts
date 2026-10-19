@@ -1043,7 +1043,15 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         try {
           resyncAttempts = 0;
           await subscribeSession(sessionId, title);
-          get().navigate({ name: "chat", sessionId, ...(title === undefined ? {} : { title }) });
+          const openRoute = { name: "chat" as const, sessionId, ...(title === undefined ? {} : { title }) };
+          // The control surface is a single screen: switching sessions must not
+          // grow the navigation stack (otherwise Back looks like a no-op).
+          const topRoute = get().routes[get().routes.length - 1];
+          if (topRoute?.name === "hosts" || topRoute?.name === "sessions" || topRoute?.name === "chat") {
+            get().replaceTop(openRoute);
+          } else {
+            get().navigate(openRoute);
+          }
         } catch (error) {
           get().showToast(`打开会话失败：${describeError(error)}`, "error");
         }

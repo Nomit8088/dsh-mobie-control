@@ -61,7 +61,7 @@ function buttonColors(tokens: NeuTokens, variant: NeuButtonVariant): { bg: strin
       return { bg: "transparent", ink: tokens.colors.accent };
     case "secondary":
     default:
-      return { bg: tokens.colors.bg, ink: tokens.colors.text };
+      return { bg: tokens.scheme === "dark" ? tokens.colors.bgSecondary : tokens.colors.bg, ink: tokens.colors.text };
   }
 }
 
@@ -114,6 +114,7 @@ export function NeuButton({
       onPress={onPress}
       hitSlop={4}
       style={({ pressed }) => [
+        surfaceStyle(tokens, variant === "ghost" ? "flat" : pressed ? specs.pressed : specs.surface),
         {
           backgroundColor: colors.bg,
           borderRadius: tokens.radius.pill,
@@ -123,7 +124,6 @@ export function NeuButton({
           justifyContent: "center",
           ...(fullWidth ? { alignSelf: "stretch" as const, flexGrow: 1 } : {}),
         },
-        surfaceStyle(tokens, variant === "ghost" ? "flat" : pressed ? specs.pressed : specs.surface),
         disabledVisual,
         style,
       ]}
@@ -170,6 +170,7 @@ export function NeuIconButton({
       onPress={onPress}
       hitSlop={4}
       style={({ pressed }) => [
+        surfaceStyle(tokens, variant === "ghost" ? "flat" : pressed ? "inset-sm" : "raised-sm"),
         {
           width: Math.max(size, MIN_TAP_TARGET),
           height: Math.max(size, MIN_TAP_TARGET),
@@ -179,7 +180,6 @@ export function NeuIconButton({
           backgroundColor: bg,
           opacity: disabled ? 0.5 : 1,
         },
-        surfaceStyle(tokens, variant === "ghost" ? "flat" : pressed ? "inset-sm" : "raised-sm"),
         style,
       ]}
     >
@@ -209,6 +209,7 @@ export function NeuFab({ glyph, accessibilityLabel, onPress, disabled = false, s
       onPress={onPress}
       hitSlop={6}
       style={({ pressed }) => [
+        surfaceStyle(tokens, pressed ? "inset-md" : "raised-lg"),
         {
           width: 56,
           height: 56,
@@ -217,7 +218,6 @@ export function NeuFab({ glyph, accessibilityLabel, onPress, disabled = false, s
           alignItems: "center",
           justifyContent: "center",
         },
-        surfaceStyle(tokens, pressed ? "inset-md" : "raised-lg"),
         disabled ? { opacity: 0.5 } : {},
         style,
       ]}

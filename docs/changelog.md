@@ -7,6 +7,47 @@
 ---
 ---
 
+---
+
+## 2026-10-19 · 移动端控制界面重构为 ChatGPT / Codex 手机版风格
+
+- 日期：2026-10-19（Asia/Shanghai）
+- 范围：`apps/mobile` 前端与视觉；**无 wire 协议变化**，无 bridge/网关变更
+- 触发：用户指出「前端和 UI 展示逻辑太丑」，要求按 ChatGPT 手机版（截图）重构，且明确**不做聊天部分**，只做「手机控制」
+
+### 行为与结构变更
+
+- **单一控制首页**：新增 `screens/CodexControlScreen.tsx`，把原「我的电脑 + 会话列表」两页合并为
+  截图里的单屏结构——顶栏（菜单 / "Codex" + chevron / 搜索）、横向设备芯片、
+  离线「无法连接 · 主机名」列表、在线「待处理 / 会话」feed、底部悬浮输入胶囊。
+- **新增控件包** `src/ui/codex/`：`palette.ts`（纯色板，Node 与 RN 共用）、`tokens.ts`（`useCodexColors`）、
+  `icons.tsx`（View 现画的线性图标，无字体依赖）、`Primitives.tsx`、`AppBar.tsx`、`Composer.tsx`、`Sheet.tsx`、
+  `view-model.ts`（可单测的展示决策）。
+- **侧栏与弹层**：菜单抽屉（电脑列表 / 审批中心 / 设置 / 刷新 / 断开）、标题切换、「+」快速操作、
+  麦克风快捷控制，全部为纯平底部弹层（24dp 圆角 + grabber + hairline 行）。
+- **指令下发**：底部胶囊默认为「问问 Codex」；有文字时变发送箭头，走 `session/steer`；
+  未选中会话时自动新建或挂到最近会话后再投递。
+- **导航收敛**：`openSession` 在控制页上改为 `replaceTop`，切换会话不再堆栈（Back 不会出现"点了没反应"）。
+
+### 视觉变更
+
+- 弃用新拟物皮肤：`theme/neumorphism.ts` 色板改为中性灰阶，`surfaceStyle()` 改为
+  「纯色 + 1px 描边」，不再产生任何阴影；`NeuSheet` / `NeuInput` / `NeuSegmented` / `NeuSwitch`
+  同步去掉立体感。`Neu*` 命名保留以兼容既有组件与测试。
+- 深色为默认（`app.json` 启动页与 `ThemeProvider` 默认值），浅色主题映射同一套角色色。
+- 删除 `screens/HostsScreen.tsx`、`screens/SessionsScreen.tsx`、`screens/ChatScreen.tsx`、
+  `ui/neu/NeuBubble.tsx`、`ui/components/ToolCard.tsx`（聊天阅读面不再属于本产品范围）。
+
+### 测试与工具
+
+- 新增 `apps/mobile/test/ui.codex-view-model.test.mjs`（7 例）：芯片状态映射、设备芯片构建、
+  会话搜索、空态文案、composer 占位、运行计数、目录缩写。
+- `apps/mobile/test/store.app.test.mjs` 增加「切换会话不堆栈」用例（22 例全过）。
+- 新增 `tools/ui-preview/render.mjs`：直接用 `palette.ts` 生成 1200x2670 设计稿尺寸的 HTML 预览，
+  没有模拟器时也能逐项对照截图；输出目录已 gitignore。
+- 同步新增 `docs/mobile-ui-chatgpt-style.md`，并把 `docs/mobile-ui-style.md` 标记为已弃用。
+
+
 ## 2026-10-19 · P3 部署形态改为自托管 Gateway（Node.js + SQLite，纯公网 IP + 自签 pin）
 
 - 日期：2026-10-19（Asia/Shanghai）

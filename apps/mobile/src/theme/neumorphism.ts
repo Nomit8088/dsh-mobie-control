@@ -1,10 +1,15 @@
 /**
- * Neumorphism (new-skeuomorphism) design tokens for the DSH Mobile app.
+ * Design tokens for the DSH Mobile app.
  *
- * This is the React Native translation of docs/mobile-ui-style.md (StyleKit
- * Neumorphism 1.0.0). Rules that must hold:
- * - elements share the page background colour and get depth from a *dual*
- *   shadow (top-left light, bottom-right dark); never from borders;
+ * The palette is now a **flat monochrome system modelled on ChatGPT mobile**:
+ * a white (light) or black (dark) canvas, zinc-grey fills for controls, a
+ * hairline border instead of shadows, and a single inverted "ink" colour for
+ * primary actions. The historical `Neu*` names are kept so the existing
+ * component kit and its tests keep working; the visual rules they encode are
+ * now flat rather than neumorphic.
+ *
+ * Legacy rules that still hold:
+ * - no gradients and no large accent-coloured areas;
  * - pressed state switches raised -> inset; never translate/scale;
  * - large radii (12-24), no pure white/black large areas;
  * - accent #6d5dfc only for primary actions / selected state;
@@ -19,7 +24,7 @@
  * We fall back to the Android system UI font and the platform monospace face,
  * which reproduces the layout while keeping the native bundle small.
  */
-import { Platform, type TextStyle, type ViewStyle } from "react-native";
+import { Platform, StyleSheet, type TextStyle, type ViewStyle } from "react-native";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedScheme = "light" | "dark";
@@ -86,49 +91,47 @@ export const FONT_SCALE_FACTORS: Record<FontScaleName, number> = {
 };
 
 export const neuLightColors: NeuColors = {
-  bg: "#e0e5ec",
-  bgSoft: "#f0f0f3",
-  bgSecondary: "#d1d9e6",
-  text: "#333333",
-  textMuted: "#6b7280",
-  accent: "#6d5dfc",
+  bg: "#ffffff",
+  bgSoft: "#f7f7f8",
+  bgSecondary: "#f2f2f3",
+  text: "#0d0d0d",
+  textMuted: "#6b6b74",
+  accent: "#0d0d0d",
   accentInk: "#ffffff",
-  accentSoft: "rgba(109, 93, 252, 0.14)",
+  accentSoft: "rgba(13, 13, 13, 0.08)",
   // Status hues are darkened for 12-14sp text on the light surface so they
-  // still clear WCAG AA when used as badge text (style doc §6).
+  // still clear WCAG AA when used as badge text.
   danger: "#c0363c",
   dangerInk: "#ffffff",
   success: "#137a4c",
   info: "#2c7077",
   warn: "#7c5f14",
   warnInk: "#ffffff",
-  shadowDark: "#b8bcc2",
-  shadowLight: "#ffffff",
-  border: "#d1d9e6",
-  overlay: "rgba(38, 43, 54, 0.38)",
+  shadowDark: "#00000000",
+  shadowLight: "#00000000",
+  border: "#e6e6e8",
+  overlay: "rgba(0, 0, 0, 0.4)",
 };
 
 export const neuDarkColors: NeuColors = {
-  bg: "#2a2f38",
-  bgSoft: "#30353f",
-  bgSecondary: "#232830",
-  text: "#e6e9ef",
-  textMuted: "#9aa3b2",
-  accent: "#8b7dff",
-  accentInk: "#ffffff",
-  accentSoft: "rgba(139, 125, 255, 0.22)",
-  danger: "#ff8b8f",
-  dangerInk: "#2a1012",
-  success: "#5fe0a4",
-  info: "#6fd0d8",
-  warn: "#f4d582",
-  warnInk: "#2a2410",
-  // Dark neumorphism: highlight is only slightly brighter than the surface,
-  // the shadow is clearly darker. Keeps low-contrast depth without glare.
-  shadowDark: "#1e2228",
-  shadowLight: "#363c47",
-  border: "#3a414c",
-  overlay: "rgba(0, 0, 0, 0.52)",
+  bg: "#000000",
+  bgSoft: "#121214",
+  bgSecondary: "#1e1e20",
+  text: "#ffffff",
+  textMuted: "#a1a1aa",
+  accent: "#ffffff",
+  accentInk: "#000000",
+  accentSoft: "rgba(255, 255, 255, 0.12)",
+  danger: "#ef4444",
+  dangerInk: "#ffffff",
+  success: "#22c55e",
+  info: "#38bdf8",
+  warn: "#eab308",
+  warnInk: "#000000",
+  shadowDark: "#000000",
+  shadowLight: "#18181b",
+  border: "#27272a",
+  overlay: "rgba(0, 0, 0, 0.75)",
 };
 
 /** Tokens for one resolved colour scheme + user accessibility settings. */
@@ -180,48 +183,31 @@ export type SurfaceSpec =
   | "flat";
 
 /**
- * CSS boxShadow string (RN 0.88 New Architecture). `inset` is supported by the
- * RN box-shadow implementation; when it is not, the theme's "simplified
- * shadows" toggle (or the fallback below) removes the inset shadow instead of
- * faking a border. Components always pass a solid fallback background for
- * inset surfaces so they remain readable even if insets are ignored.
+ * Flat surface for both schemes (ChatGPT mobile look).
+ *
+ * The function keeps its historical name and signature because every legacy
+ * component calls it, but the styling is now deliberately flat: raised surfaces
+ * are a neutral fill with a hairline border, inset surfaces are the sunken
+ * "field" fill, and `flat` adds nothing. There are no neumorphic shadows any
+ * more, so `simplifiedShadows` is a no-op kept for settings compatibility.
  */
 export function surfaceStyle(tokens: NeuTokens, spec: SurfaceSpec): ViewStyle {
-  const { shadowLight: light, shadowDark: dark } = tokens.colors;
-  if (tokens.simplifiedShadows) {
-    if (spec === "flat" || spec.startsWith("inset")) {
-      return { backgroundColor: tokens.colors.bgSecondary, borderWidth: 1, borderColor: tokens.colors.border };
-    }
-    const blur = spec === "raised-xl" || spec === "raised-lg" ? 6 : 4;
-    const offset = spec === "raised-sm" ? 1 : 2;
-    return { boxShadow: `0px ${offset}px ${blur}px ${dark}` };
+  if (spec === "flat") return {};
+  if (spec.startsWith("inset")) {
+    return {
+      backgroundColor: tokens.colors.bgSecondary,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: tokens.colors.border,
+    };
   }
-  switch (spec) {
-    case "raised-sm":
-      return { boxShadow: `-3px -3px 6px ${light}, 3px 3px 6px ${dark}` };
-    case "raised-md":
-      return { boxShadow: `-6px -6px 12px ${light}, 6px 6px 12px ${dark}` };
-    case "raised-lg":
-      return { boxShadow: `-8px -8px 16px ${light}, 8px 8px 16px ${dark}` };
-    case "raised-xl":
-      return { boxShadow: `-12px -12px 24px ${light}, 12px 12px 24px ${dark}` };
-    case "inset-sm":
-      return {
-        boxShadow: `inset 2px 2px 5px ${dark}, inset -2px -2px 5px ${light}`,
-        backgroundColor: tokens.colors.bgSecondary,
-      };
-    case "inset-md":
-      return {
-        boxShadow: `inset 4px 4px 10px ${dark}, inset -4px -4px 10px ${light}`,
-        backgroundColor: tokens.colors.bgSecondary,
-      };
-    case "flat":
-    default:
-      return {};
-  }
+  return {
+    backgroundColor: tokens.colors.bgSoft,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: tokens.colors.border,
+  };
 }
 
-/** Text style with scaled size + generous line height (style doc: 1.45-1.6). */
+/** Text style with scaled size + comfortable line height. */
 export function textStyle(
   tokens: NeuTokens,
   size: keyof NeuFontSizes = "base",

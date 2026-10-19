@@ -11,7 +11,7 @@ import { Text, View } from "react-native";
 
 import { deriveConnectionBanner, type BannerTone } from "../../store/logic.ts";
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
-import { surfaceStyle, textStyle } from "../../theme/neumorphism.ts";
+import { textStyle } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { NeuButton } from "../neu/buttons.tsx";
 import { NeuBadge } from "../neu/primitives.tsx";
@@ -58,15 +58,14 @@ export function ConnectionBanner() {
     <View
       accessibilityLiveRegion="polite"
       accessibilityLabel={`${model.title}${model.detail === undefined ? "" : `。${model.detail}`}`}
-      style={[
-        {
-          borderRadius: tokens.radius.md,
-          padding: tokens.space.x3,
-          gap: tokens.space.x2,
-          backgroundColor: tokens.colors.bgSoft,
-        },
-        surfaceStyle(tokens, "inset-sm"),
-      ]}
+      style={{
+        borderRadius: tokens.radius.md,
+        padding: tokens.space.x3,
+        gap: tokens.space.x2,
+        backgroundColor: tokens.colors.bgSoft,
+        borderWidth: 1,
+        borderColor: tokens.colors.border,
+      }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: tokens.space.x2 }}>
         <NeuBadge tone={model.tone === "danger" ? "danger" : model.tone === "warn" ? "warn" : model.tone === "info" ? "info" : "success"}>

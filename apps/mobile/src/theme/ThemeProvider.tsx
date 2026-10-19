@@ -31,7 +31,7 @@ export interface AppearanceSettings {
 }
 
 const DEFAULT_SETTINGS: AppearanceSettings = {
-  mode: "system",
+  mode: "dark",
   fontScale: "standard",
   simplifiedShadows: false,
 };

@@ -118,9 +118,9 @@ export function PairScreen() {
             onChange={setTab}
             accessibilityLabel="配对方式"
             options={[
-              { value: "paste", label: "🔗 粘贴链接(推荐)" },
-              { value: "scan", label: "📷 扫码配对" },
-              { value: "manual", label: "⌨️ 手填参数" },
+              { value: "paste", label: "粘贴链接（推荐）" },
+              { value: "scan", label: "扫码配对" },
+              { value: "manual", label: "手填参数" },
             ]}
           />
 
@@ -128,7 +128,7 @@ export function PairScreen() {
             <View style={{ gap: tokens.space.x3 }}>
               <NeuCard spec="raised-md" style={{ gap: tokens.space.x3 }}>
                 <Text style={textStyle(tokens, "base", { fontWeight: tokens.font.weightSemibold })}>
-                  粘贴扫描结果或配对链接
+                  粘贴配对链接
                 </Text>
                 <NeuHintText>
                   无论通过手机浏览器、微信或系统扫码工具识别出的配对二维码文本，直接粘贴到下方即可一键自动连接电脑：
@@ -156,13 +156,13 @@ export function PairScreen() {
                   disabled={pastedUri.trim().length === 0}
                   accessibilityLabel="立即解析并连接电脑"
                 >
-                  🚀 立即解析并连接电脑
+                  立即解析并连接电脑
                 </NeuButton>
               </NeuCard>
               <NeuCard spec="inset-sm" style={{ gap: tokens.space.x2 }}>
                 <Text style={textStyle(tokens, "sm", { fontWeight: tokens.font.weightMedium })}>使用指南</Text>
                 <NeuHintText>• 推荐：用手机微信或浏览器扫电脑上的二维码，复制识别结果粘贴到上方。</NeuHintText>
-                <NeuHintText>• 也可点击「📷 扫码配对」使用 App 内相机，或点击「⌨️ 手填参数」逐项填报。</NeuHintText>
+                <NeuHintText>• 也可选择「扫码配对」使用 App 内相机，或选择「手填参数」逐项填报。</NeuHintText>
               </NeuCard>
             </View>
           ) : tab === "scan" ? (

@@ -1,6 +1,8 @@
 /**
- * ScreenScaffold: shared page frame (top bar + optional connection banner +
- * body). Keeps every screen on the same neumorphic rhythm.
+ * ScreenScaffold: shared page frame for the secondary screens (settings,
+ * pairing, pending centre). It follows the same flat ChatGPT-style chrome as
+ * the home screen: black canvas, a hairline under the bar, a thin back chevron
+ * and a 20sp semibold title. No shadows and no accent fills.
  *
  * Safe area: react-native-safe-area-context is intentionally NOT used in P2
  * (Windows 260-char build path limit breaks its codegen). The top inset is
@@ -8,11 +10,11 @@
  * P2+ follow-up. ⏳
  */
 import type { ReactNode } from "react";
-import { ScrollView, StatusBar, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
 
 import { textStyle } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { NeuIconButton } from "../neu/buttons.tsx";
+import { ChevronLeftIcon } from "../codex/icons.tsx";
 import { ConnectionBanner } from "./ConnectionBanner.tsx";
 import { ToastHost } from "./ToastHost.tsx";
 
@@ -74,14 +76,31 @@ export function ScreenScaffold({
           style={[
             styles.topBar,
             {
-              paddingHorizontal: tokens.space.x4,
-              paddingVertical: tokens.space.x3,
-              gap: tokens.space.x3,
+              paddingHorizontal: tokens.space.x2,
+              paddingVertical: tokens.space.x2,
+              gap: tokens.space.x1,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: tokens.colors.border,
             },
           ]}
         >
-          {onBack !== undefined ? <NeuIconButton glyph="←" accessibilityLabel={backLabel} onPress={onBack} /> : null}
-          <View style={{ flex: 1 }}>
+          {onBack !== undefined ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={backLabel}
+              onPress={onBack}
+              hitSlop={10}
+              style={({ pressed }) => [
+                { width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 20 },
+                pressed ? { backgroundColor: tokens.colors.bgSecondary } : null,
+              ]}
+            >
+              <ChevronLeftIcon size={18} color={tokens.colors.text} />
+            </Pressable>
+          ) : (
+            <View style={{ width: tokens.space.x3 }} />
+          )}
+          <View style={{ flex: 1, paddingHorizontal: tokens.space.x2 }}>
             <Text
               accessibilityRole="header"
               numberOfLines={1}
@@ -90,12 +109,12 @@ export function ScreenScaffold({
               {title}
             </Text>
             {subtitle !== undefined ? (
-              <Text numberOfLines={1} style={textStyle(tokens, "sm", { color: tokens.colors.textMuted })}>
+              <Text numberOfLines={1} style={textStyle(tokens, "xs", { color: tokens.colors.textMuted })}>
                 {subtitle}
               </Text>
             ) : null}
           </View>
-          {right !== undefined ? <View style={{ flexDirection: "row", gap: tokens.space.x2 }}>{right}</View> : null}
+          {right !== undefined ? <View style={{ flexDirection: "row", gap: tokens.space.x1 }}>{right}</View> : null}
         </View>
       )}
       <View style={{ flex: 1, paddingHorizontal: tokens.space.x4 }}>{body}</View>

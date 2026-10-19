@@ -1,0 +1,265 @@
+/**
+ * Monochrome row/pill primitives for the ChatGPT-style control surface.
+ *
+ * Everything here is deliberately flat: a monochrome canvas, 1px hairline
+ * dividers, pill chips and full-bleed list rows with a pressed tint. Colours
+ * come from the active palette (`useCodexColors`), so light mode works too.
+ */
+import type { ReactNode } from "react";
+import { Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
+
+import { useCodexColors, metrics, type CodexColors } from "./tokens.ts";
+
+export type TextOptions = Omit<TextStyle, "fontSize" | "fontWeight" | "fontFamily" | "letterSpacing"> & {
+  /** Shorthand for fontWeight (kept short at call sites). */
+  weight?: TextStyle["fontWeight"];
+  letterSpacing?: number;
+  /** Use the platform monospace face. */
+  mono?: boolean;
+};
+
+/**
+ * Flat text style helper. Accepts the handful of TextStyle props the control
+ * surface actually uses so call sites stay short and consistent.
+ */
+export function text(size: number, options?: TextOptions): TextStyle {
+  const { mono, weight, ...rest } = options ?? {};
+  return {
+    fontSize: size,
+    fontWeight: weight ?? "400",
+    ...(mono === true ? { fontFamily: "monospace" } : {}),
+    ...rest,
+  };
+}
+
+/** Full-width tappable row with hairline separator (the screenshot's list). */
+export function ListRow({
+  children,
+  onPress,
+  accessibilityLabel,
+  style,
+  divider = true,
+}: {
+  children: ReactNode;
+  onPress?: () => void;
+  accessibilityLabel?: string;
+  style?: StyleProp<ViewStyle>;
+  divider?: boolean;
+}) {
+  const colors = useCodexColors();
+  const base: StyleProp<ViewStyle> = [
+    {
+      paddingHorizontal: metrics.space.xl,
+      paddingVertical: metrics.space.lg,
+      borderBottomWidth: divider ? 1 : 0,
+      borderBottomColor: colors.hairline,
+    },
+    style,
+  ];
+  if (onPress === undefined) return <View style={base}>{children}</View>;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onPress}
+      style={({ pressed }) => [base, pressed ? { backgroundColor: colors.bgRow } : null]}
+    >
+      {children}
+    </Pressable>
+  );
+}
+
+export type PillTone = "active" | "idle" | "danger" | "success";
+
+export function Pill({
+  children,
+  onPress,
+  tone = "idle",
+  accessibilityLabel,
+  style,
+}: {
+  children: ReactNode;
+  onPress?: () => void;
+  tone?: PillTone;
+  accessibilityLabel?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const colors = useCodexColors();
+  const background =
+    tone === "active"
+      ? colors.bgPill
+      : tone === "danger"
+        ? colors.dangerSoft
+        : tone === "success"
+          ? colors.onlineSoft
+          : colors.bgPillIdle;
+  const border = tone === "active" ? colors.borderStrong : tone === "danger" ? colors.danger : colors.border;
+  const base: StyleProp<ViewStyle> = [
+    {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: metrics.space.sm,
+      height: 36,
+      paddingHorizontal: metrics.space.md + 2,
+      borderRadius: metrics.radius.chip,
+      backgroundColor: background,
+      borderWidth: 1,
+      borderColor: border,
+    },
+    style,
+  ];
+  if (onPress === undefined) return <View style={base}>{children}</View>;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onPress}
+      hitSlop={4}
+      style={({ pressed }) => [base, pressed ? { opacity: 0.7 } : null]}
+    >
+      {children}
+    </Pressable>
+  );
+}
+
+/** Solid "ink" button (primary) or neutral secondary button used inside cards. */
+export function ActionButton({
+  label,
+  onPress,
+  variant = "secondary",
+  disabled = false,
+  size = "md",
+  accessibilityLabel,
+  style,
+}: {
+  label: string;
+  onPress: () => void;
+  variant?: "primary" | "secondary" | "danger";
+  disabled?: boolean;
+  size?: "sm" | "md";
+  accessibilityLabel?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const colors = useCodexColors();
+  const background = variant === "primary" ? colors.text : variant === "danger" ? colors.danger : colors.bgPill;
+  const ink = variant === "primary" ? colors.invert : variant === "danger" ? "#ffffff" : colors.text;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [
+        {
+          backgroundColor: background,
+          paddingHorizontal: size === "sm" ? metrics.space.md : metrics.space.lg + 2,
+          paddingVertical: size === "sm" ? 7 : 10,
+          borderRadius: size === "sm" ? 14 : 16,
+          alignItems: "center",
+          justifyContent: "center",
+          opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
+        },
+        style,
+      ]}
+    >
+      <Text style={text(size === "sm" ? metrics.font.small : 14, { color: ink, weight: "600" })} numberOfLines={1}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+/** Section heading with optional trailing action ("会话 · 3   + 新建"). */
+export function SectionHeader({
+  title,
+  trailing,
+  tone = "default",
+}: {
+  title: string;
+  trailing?: ReactNode;
+  tone?: "default" | "alert";
+}) {
+  const colors = useCodexColors();
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        paddingHorizontal: metrics.space.xl,
+        paddingTop: metrics.space.xl,
+        paddingBottom: metrics.space.sm,
+        gap: metrics.space.sm,
+      }}
+    >
+      <Text
+        accessibilityRole="header"
+        style={text(metrics.font.title, { weight: "600", color: tone === "alert" ? colors.warn : colors.text })}
+      >
+        {title}
+      </Text>
+      {trailing}
+    </View>
+  );
+}
+
+/** Muted explanatory line (the screenshot's grey paragraph). */
+export function Hint({ children, style }: { children: ReactNode; style?: StyleProp<TextStyle> }) {
+  const colors = useCodexColors();
+  return (
+    <Text style={[text(metrics.font.body, { color: colors.textSecondary, lineHeight: 23 }), style]}>{children}</Text>
+  );
+}
+
+/** Card container used for sessions / fleet entries. */
+export function Card({
+  children,
+  style,
+  accent = false,
+}: {
+  children: ReactNode;
+  style?: StyleProp<ViewStyle>;
+  accent?: boolean;
+}) {
+  const colors = useCodexColors();
+  return (
+    <View
+      style={[
+        {
+          backgroundColor: colors.bgElevated,
+          borderRadius: metrics.radius.card,
+          borderWidth: 1,
+          borderColor: accent ? colors.borderStrong : colors.border,
+          padding: metrics.space.lg,
+          gap: metrics.space.sm + 2,
+        },
+        style,
+      ]}
+    >
+      {children}
+    </View>
+  );
+}
+
+export function Badge({ label, tone }: { label: string; tone: "running" | "idle" | "danger" | "online" | "offline" }) {
+  const colors = useCodexColors();
+  const map: Record<typeof tone, { bg: string; fg: string }> = {
+    running: { bg: colors.onlineSoft, fg: colors.online },
+    idle: { bg: colors.bgPill, fg: colors.textSecondary },
+    danger: { bg: colors.dangerSoft, fg: colors.danger },
+    online: { bg: colors.onlineSoft, fg: colors.online },
+    offline: { bg: colors.bgPill, fg: colors.textTertiary },
+  };
+  const chosen = map[tone];
+  return (
+    <View style={{ backgroundColor: chosen.bg, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 }}>
+      <Text style={text(metrics.font.tiny, { color: chosen.fg, weight: "600" })}>{label}</Text>
+    </View>
+  );
+}
+
+/** Convenience re-export so screens can destructure one hook. */
+export function useControlPalette(): CodexColors {
+  return useCodexColors();
+}

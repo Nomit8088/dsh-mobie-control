@@ -1,5 +1,10 @@
 # DSH Mobile 视觉规范：Neumorphism（新拟物）适配 Android
 
+> **[已弃用 / SUPERSEDED]** 2026-10-19 起，移动端控制界面改为 ChatGPT 手机版
+> 风格的中性灰阶纯平设计，规范见 [mobile-ui-chatgpt-style.md](./mobile-ui-chatgpt-style.md)。
+> 本文仅保留用于解释 `Neu*` 组件命名与历史决策；其中关于双重阴影、
+> 「凸起/凹陷」交互的规则**不再适用**（`surfaceStyle()` 现在只输出纯色 + 1px 描边）。
+
 > 来源：用户风格包 `D:\dev\source\neumorphism-style-pack`（StyleKit · Neumorphism 1.0.0：
 > tokens.json / globals.css / variables.css / shadcn-theme.json / tailwind-preset.js / SKILL.md）。
 > 官网风格参考：<https://www.stylekit.top>（风格包内标注）。

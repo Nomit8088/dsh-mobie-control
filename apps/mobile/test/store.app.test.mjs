@@ -127,6 +127,23 @@ test("openSession applies the snapshot and routes events only for the active ses
   store.getState().dispose();
 });
 
+test("switching sessions keeps the control surface a single route", async () => {
+  const { store } = await bootstrapped({
+    hosts: [makeFakeHost()],
+    sessions: [makeFakeSession({ sessionId: "s_1" }), makeFakeSession({ sessionId: "s_2" })],
+  });
+  await store.getState().openSession("s_1", "会话一");
+  const afterFirst = store.getState().routes.length;
+  await store.getState().openSession("s_2", "会话二");
+  const state = store.getState();
+  assert.equal(state.activeSessionId, "s_2");
+  // Re-opening a session from the control surface must not stack screens:
+  // the user stays on the same screen and Back never appears to do nothing.
+  assert.equal(state.routes.length, afterFirst);
+  assert.deepEqual(state.routes[state.routes.length - 1], { name: "chat", sessionId: "s_2", title: "会话二" });
+  store.getState().dispose();
+});
+
 test("send queue vs steer and retry reuses the same requestId", async () => {
   const { store, deps } = await bootstrapped({
     hosts: [makeFakeHost()],

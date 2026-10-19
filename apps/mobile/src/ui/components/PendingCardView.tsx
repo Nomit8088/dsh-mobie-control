@@ -70,7 +70,7 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
   return (
     <NeuCard
       spec="raised-md"
-      style={{ gap: tokens.space.x3, borderWidth: 0, borderColor: "transparent" }}
+      style={{ gap: tokens.space.x3 }}
       accessibilityLabel={`${pendingCardTitle(card)}，状态 ${pendingStatusLabel(card)}`}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: tokens.space.x2 }}>
@@ -138,14 +138,16 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
                             minHeight: 44,
                             justifyContent: "center",
                             gap: 2,
+                            borderWidth: 1,
+                            borderColor: selected ? tokens.colors.text : tokens.colors.border,
+                            backgroundColor: selected ? tokens.colors.bgSecondary : "transparent",
                           },
-                          surfaceStyle(tokens, selected ? "inset-sm" : "raised-sm"),
                         ]}
                       >
                         <Text
                           style={textStyle(tokens, "sm", {
                             fontWeight: selected ? tokens.font.weightSemibold : tokens.font.weightRegular,
-                            color: selected ? tokens.colors.accent : tokens.colors.text,
+                            color: tokens.colors.text,
                           })}
                         >
                           {selected ? "✓ " : ""}

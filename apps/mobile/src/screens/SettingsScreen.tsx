@@ -89,13 +89,13 @@ export function SettingsScreen() {
           <NeuDivider />
           <View style={{ flexDirection: "row", alignItems: "center", gap: tokens.space.x3 }}>
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={textStyle(tokens, "sm", { fontWeight: tokens.font.weightMedium })}>简化阴影</Text>
-              <NeuHintText>低端机/Android Go 上改为单层阴影与纯色块，减少绘制开销。</NeuHintText>
+              <Text style={textStyle(tokens, "sm", { fontWeight: tokens.font.weightMedium })}>低端机绘制优化</Text>
+              <NeuHintText>界面已改为纯平涂装，没有阴影与位移；该开关保留用于兼容旧设置。</NeuHintText>
             </View>
             <NeuSwitch
               value={settings.simplifiedShadows}
               onValueChange={setSimplifiedShadows}
-              accessibilityLabel="简化阴影"
+              accessibilityLabel="低端机绘制优化"
             />
           </View>
           <NeuHintText>

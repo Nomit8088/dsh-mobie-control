@@ -11,7 +11,7 @@
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#e0e5ec"
+      "backgroundColor": "#000000"
     },
     "ios": {
       "supportsTablet": false
@@ -25,6 +25,7 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
+      "userInterfaceStyle": "dark",
       "permissions": [
         "android.permission.CAMERA",
         "android.permission.INTERNET"

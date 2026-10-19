@@ -51,10 +51,10 @@ export const NeuInput = forwardRef<TextInputInstance, NeuInputProps>(function Ne
             borderRadius: tokens.radius.sm,
             paddingHorizontal: tokens.space.x3,
             minHeight,
-            borderWidth: focused ? 1 : 0,
+            borderWidth: 1,
             borderColor: border,
+            backgroundColor: tokens.colors.bgSecondary,
           },
-          surfaceStyle(tokens, "inset-md"),
         ]}
       >
         <TextInput

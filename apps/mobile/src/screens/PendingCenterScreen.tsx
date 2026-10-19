@@ -5,13 +5,13 @@
  * 结果未知 / 已失效. Closed cards stay read-only for a short history (§7.8).
  */
 import { useMemo, useState } from "react";
-import { FlatList, RefreshControl, Text, View } from "react-native";
+import { FlatList, Pressable, RefreshControl, Text, View } from "react-native";
 
 import { isPendingActive, isPendingRespondable, sortPendingCards } from "../store/logic.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { textStyle } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
-import { NeuIconButton } from "../ui/neu/buttons.tsx";
+import { RefreshIcon } from "../ui/codex/icons.tsx";
 import { NeuSegmented } from "../ui/neu/controls.tsx";
 import { NeuBadge, NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
 import { EmptyState } from "../ui/components/EmptyState.tsx";
@@ -52,7 +52,7 @@ export function PendingCenterScreen() {
       subtitle={`${String(actionableCount)} 个待处理 · 共 ${String(allCards.length)} 条记录`}
       onBack={back}
       backLabel="返回"
-      right={<NeuIconButton glyph="↻" accessibilityLabel="刷新待处理项" onPress={() => void refreshPending()} />}
+      right={<RefreshButton onPress={() => void refreshPending()} />}
     >
       <View style={{ flex: 1, gap: tokens.space.x3 }}>
         <NeuSegmented
@@ -112,5 +112,24 @@ export function PendingCenterScreen() {
         />
       </View>
     </ScreenScaffold>
+  );
+}
+
+/** Header refresh action: flat icon button in the ChatGPT chrome. */
+function RefreshButton({ onPress }: { onPress: () => void }) {
+  const { tokens } = useTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="刷新待处理项"
+      onPress={onPress}
+      hitSlop={8}
+      style={({ pressed }) => [
+        { width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 20 },
+        pressed ? { backgroundColor: tokens.colors.bgSecondary } : null,
+      ]}
+    >
+      <RefreshIcon size={17} color={tokens.colors.text} />
+    </Pressable>
   );
 }

@@ -1,0 +1,465 @@
+/**
+ * Line icons drawn with plain Views.
+ *
+ * The app intentionally ships no icon-font dependency (see the P2 dependency
+ * notes); the reference ChatGPT mobile chrome uses thin monochrome line icons,
+ * so these are drawn with bordered/rounded Views instead of emoji glyphs.
+ *
+ * Every icon resolves its own colour from the active palette unless the caller
+ * passes one explicitly, so icons stay legible in both light and dark mode.
+ */
+import { View, type StyleProp, type ViewStyle } from "react-native";
+
+import { useCodexColors } from "./tokens.ts";
+
+export interface IconProps {
+  size?: number;
+  /** Defaults to the palette's secondary text colour. */
+  color?: string;
+  style?: StyleProp<ViewStyle>;
+}
+
+type IconRole = "text" | "secondary" | "tertiary" | "danger" | "invert";
+
+function useIconColor(explicit: string | undefined, role: IconRole): string {
+  const colors = useCodexColors();
+  if (explicit !== undefined) return explicit;
+  switch (role) {
+    case "text":
+      return colors.text;
+    case "tertiary":
+      return colors.textTertiary;
+    case "danger":
+      return colors.danger;
+    case "invert":
+      return colors.invert;
+    default:
+      return colors.textSecondary;
+  }
+}
+
+/** ☰ three stacked bars. */
+export function MenuIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const barHeight = Math.max(1.6, size * 0.1);
+  return (
+    <View style={[{ width: size, gap: Math.max(3, size * 0.19) }, style]}>
+      {[0, 1, 2].map((index) => (
+        <View key={index} style={{ width: size, height: barHeight, borderRadius: barHeight, backgroundColor: ink }} />
+      ))}
+    </View>
+  );
+}
+
+/** Magnifier: ring + rotated handle. */
+export function SearchIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const ring = size * 0.78;
+  const stroke = Math.max(1.6, size * 0.1);
+  return (
+    <View style={[{ width: size, height: size }, style]}>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: ring,
+          height: ring,
+          borderRadius: ring / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          right: 0,
+          bottom: stroke * 0.4,
+          width: size * 0.42,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
+/** ＋ two crossing bars. */
+export function PlusIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.8, size * 0.11);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ position: "absolute", width: size, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+      <View style={{ position: "absolute", width: stroke, height: size, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** ⌄ chevron pointing down. */
+export function ChevronDownIcon({ size = 12, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.6, size * 0.14);
+  const arm = size * 0.72;
+  return (
+    <View style={[{ width: size, height: size * 0.6, justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: arm,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "45deg" }],
+          marginLeft: -arm * 0.12,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          right: 0,
+          width: arm,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "-45deg" }],
+          marginRight: -arm * 0.12,
+        }}
+      />
+    </View>
+  );
+}
+
+/** ✕ close. */
+export function CloseIcon({ size = 14, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.6, size * 0.12);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{ position: "absolute", width: size, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "45deg" }] }}
+      />
+      <View
+        style={{ position: "absolute", width: size, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "-45deg" }] }}
+      />
+    </View>
+  );
+}
+
+/** ↑ send arrow. */
+export function ArrowUpIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "invert");
+  const stroke = Math.max(1.9, size * 0.11);
+  const arm = size * 0.44;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ position: "absolute", width: stroke, height: size * 0.82, borderRadius: stroke, backgroundColor: ink }} />
+      <View
+        style={{
+          position: "absolute",
+          top: size * 0.1,
+          left: size * 0.12,
+          width: arm,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "-45deg" }],
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          top: size * 0.1,
+          right: size * 0.12,
+          width: arm,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
+/** Microphone: capsule + stand. */
+export function MicIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const stroke = Math.max(1.5, size * 0.09);
+  const bodyWidth = size * 0.42;
+  const bodyHeight = size * 0.62;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center" }, style]}>
+      <View
+        style={{
+          width: bodyWidth,
+          height: bodyHeight,
+          borderRadius: bodyWidth / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+          marginTop: size * 0.06,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          bottom: size * 0.24,
+          width: size * 0.62,
+          height: size * 0.34,
+          borderBottomLeftRadius: size * 0.31,
+          borderBottomRightRadius: size * 0.31,
+          borderWidth: stroke,
+          borderTopWidth: 0,
+          borderColor: ink,
+        }}
+      />
+      <View style={{ position: "absolute", bottom: 0, width: stroke, height: size * 0.2, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** Laptop outline used inside the device chips. */
+export function LaptopIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.3, size * 0.085);
+  const screenWidth = size * 0.86;
+  const screenHeight = size * 0.56;
+  return (
+    <View style={[{ width: size, height: size * 0.82, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: screenWidth,
+          height: screenHeight,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderRadius: size * 0.12,
+        }}
+      />
+      <View style={{ marginTop: size * 0.06, width: size, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** Small solid dot used for connection state. */
+export function DotIcon({ size = 6, color, style }: IconProps) {
+  const ink = useIconColor(color, "tertiary");
+  return <View style={[{ width: size, height: size, borderRadius: size / 2, backgroundColor: ink }, style]} />;
+}
+
+/** Rounded-rect "envelope": approvals inbox. */
+export function MailIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.09);
+  return (
+    <View style={[{ width: size, height: size * 0.74, borderWidth: stroke, borderColor: ink, borderRadius: size * 0.16 }, style]}>
+      <View
+        style={{
+          position: "absolute",
+          left: size * 0.1,
+          top: size * 0.16,
+          width: size * 0.62,
+          height: stroke,
+          backgroundColor: ink,
+          borderRadius: stroke,
+          transform: [{ rotate: "22deg" }],
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          right: size * 0.1,
+          top: size * 0.16,
+          width: size * 0.62,
+          height: stroke,
+          backgroundColor: ink,
+          borderRadius: stroke,
+          transform: [{ rotate: "-22deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
+/** Gear: a ring plus eight teeth drawn outside the ring. */
+export function GearIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.3, size * 0.1);
+  const ring = size * 0.56;
+  const tooth = size * 0.16;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      {[0, 45, 90, 135, 180, 225, 270, 315].map((angle) => (
+        <View
+          key={angle}
+          style={{
+            position: "absolute",
+            width: stroke,
+            height: size,
+            alignItems: "center",
+            transform: [{ rotate: `${String(angle)}deg` }],
+          }}
+        >
+          <View style={{ width: tooth, height: tooth, borderRadius: tooth * 0.3, backgroundColor: ink }} />
+        </View>
+      ))}
+      <View style={{ width: ring, height: ring, borderRadius: ring / 2, borderWidth: stroke, borderColor: ink }} />
+    </View>
+  );
+}
+
+/** Refresh: ring plus an arrow head at the top-right. */
+export function RefreshIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.1);
+  const ring = size * 0.74;
+  const head = size * 0.24;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ width: ring, height: ring, borderRadius: ring / 2, borderWidth: stroke, borderColor: ink }} />
+      <View
+        style={{
+          position: "absolute",
+          top: 0,
+          right: size * 0.02,
+          width: 0,
+          height: 0,
+          borderTopWidth: head,
+          borderBottomWidth: head,
+          borderLeftWidth: head * 1.4,
+          borderTopColor: "transparent",
+          borderBottomColor: "transparent",
+          borderLeftColor: ink,
+          transform: [{ rotate: "-18deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
+/** Square: stop. */
+export function StopIcon({ size = 14, color, style }: IconProps) {
+  const ink = useIconColor(color, "danger");
+  return <View style={[{ width: size, height: size, borderRadius: size * 0.18, backgroundColor: ink }, style]} />;
+}
+
+/** Filled circle with a bar: info. */
+export function InfoIcon({ size = 15, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.3, size * 0.09);
+  return (
+    <View
+      style={[
+        { width: size, height: size, borderRadius: size / 2, borderWidth: stroke, borderColor: ink, alignItems: "center", justifyContent: "center" },
+        style,
+      ]}
+    >
+      <View style={{ width: stroke, height: size * 0.34, backgroundColor: ink, borderRadius: stroke }} />
+      <View style={{ width: stroke, height: stroke, backgroundColor: ink, borderRadius: stroke, marginBottom: size * 0.1 }} />
+    </View>
+  );
+}
+
+/** Power: ring plus a stem above it. */
+export function PowerIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "danger");
+  const stroke = Math.max(1.4, size * 0.1);
+  const ring = size * 0.74;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "flex-end" }, style]}>
+      <View style={{ width: ring, height: ring, borderRadius: ring / 2, borderWidth: stroke, borderColor: ink, marginBottom: size * 0.02 }} />
+      <View style={{ position: "absolute", top: 0, width: stroke, height: size * 0.44, backgroundColor: ink, borderRadius: stroke }} />
+    </View>
+  );
+}
+
+/** Camera: body + lens. */
+export function CameraIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.09);
+  const lens = size * 0.42;
+  return (
+    <View
+      style={[
+        { width: size, height: size * 0.8, borderWidth: stroke, borderColor: ink, borderRadius: size * 0.18, alignItems: "center", justifyContent: "center" },
+        style,
+      ]}
+    >
+      <View style={{ width: lens, height: lens, borderRadius: lens / 2, borderWidth: stroke, borderColor: ink }} />
+    </View>
+  );
+}
+
+/** Keyboard: rounded body with key dots. */
+export function KeyboardIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.09);
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size * 0.7,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderRadius: size * 0.16,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: size * 0.09,
+        },
+        style,
+      ]}
+    >
+      {[0, 1, 2].map((key) => (
+        <View key={key} style={{ width: stroke * 1.4, height: stroke * 1.4, borderRadius: stroke, backgroundColor: ink }} />
+      ))}
+    </View>
+  );
+}
+
+/** Chevron pointing right (list disclosure). */
+export function ChevronRightIcon({ size = 12, color, style }: IconProps) {
+  const ink = useIconColor(color, "tertiary");
+  const stroke = Math.max(1.6, size * 0.14);
+  const arm = size * 0.7;
+  return (
+    <View style={[{ width: size * 0.6, height: size, justifyContent: "center", alignItems: "center" }, style]}>
+      <View style={{ width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "45deg" }], marginTop: -arm * 0.28 }} />
+      <View
+        style={{
+          position: "absolute",
+          width: arm,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "-45deg" }],
+          marginTop: arm * 0.28,
+        }}
+      />
+    </View>
+  );
+}
+
+/** Chevron pointing left (back). */
+export function ChevronLeftIcon({ size = 14, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const stroke = Math.max(1.8, size * 0.14);
+  const arm = size * 0.72;
+  return (
+    <View style={[{ width: size * 0.62, height: size, justifyContent: "center", alignItems: "center" }, style]}>
+      <View style={{ width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "-45deg" }], marginTop: -arm * 0.3 }} />
+      <View
+        style={{
+          position: "absolute",
+          width: arm,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "45deg" }],
+          marginTop: arm * 0.3,
+        }}
+      />
+    </View>
+  );
+}
