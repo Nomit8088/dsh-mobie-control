@@ -5,9 +5,71 @@
 > 与既有文档冲突时先按 DSH 源码/实测修正文档，再在此记录，禁止静默偏离。
 
 ---
----
+
+## 2026-10-20 · 手机端小屏消息优化 + 设置/电脑管理分层
+
+- 日期：2026-10-20（Asia/Shanghai）
+- 范围：`apps/mobile`（新增会话阅读面、消息组件、电脑管理两级页面；设置页重做）；**无协议/守卫端改动**
+- 触发：用户「手机屏幕很小，消息全量展示不太好」（并要求清理设置页里无用的自检类文案、把连接信息按电脑下钻）
+
+### 能力变化
+
+1. **会话阅读面重新落地（`screens/ChatScreen.tsx`）**：`chat` 路由此前直接复用控制台首页（相当于没有消息详情），
+   现在独立成屏：顶栏返回 + 会话标题 + 连接阶段/生成中徽标，`FlatList inverted` 上滑分页补历史，底部浮动输入胶囊
+   （队列发送；「+」内提供 steer 打断引导），会话内联当前会话的审批/提问卡。
+2. **小屏消息呈现策略（`ui/codex/ChatMessageViews.tsx`）**：
+   - **过程聚合**：工具调用收成 1 行药丸（工具名 + 入参摘要 + 状态徽标），不再把原始 JSON/输出铺进主列；
+   - **抽屉下钻**：点药丸在 `CodexSheet` 中查看完整参数与输出，单次展示上限 4000 字符并显式提示「已截断，可至电脑端查看」；
+   - **思考收纳**：流式推理链收成「深度思考中 · 点击查看」药丸，点开抽屉查看；
+   - **代码限高**：```` ``` ```` 代码块按语言切出独立卡片，垂直 `maxHeight: 220` + 内部横向滚动，避免长代码把列表顶飞。
+3. **纯逻辑可测化（`ui/codex/markdown.ts`）**：Markdown 分段（文本/代码块）与工具入参单行摘要改成无 RN 依赖的纯函数，
+   补 `ui.markdown.test.mjs`（5 例）与 `ui.chat-views.test.mjs`（4 例）作为回归。
+4. **设置页重做（`screens/SettingsScreen.tsx`）**：删除整块「运行连接自检」面板、`[selftest]`/adb logcat/深链格式等开发期说明，
+   以及与当前纯平皮肤矛盾的历史解释文案；主页只保留「电脑与连接 / 外观与显示 / 关于」三块。
+5. **电脑管理分层（新增 `HostSettingsScreen` / `HostDetailScreen`）**：多电脑不再把每台机器的 TLS 指纹、URL、绑定 ID
+   平铺在设置首页——设置里的入口只显示「N 台电脑 / 当前是哪台」，进入后是电脑列表，再进单台才是连接参数、
+   连接诊断（阶段/关闭码/最近错误/连通性测试）与配对管理（重新配对、解除配对）。
+6. **电脑可改名（`store.renameHost`）**：详情页首行提供「修改名称」，1–32 字符校验，写回 `hostStore` 持久化；
+   仅改本机备注名，不动绑定证书与 `hostId`，改完首页芯片/会话副标题/列表同步刷新。
+7. **导航**：`ScreenRoute` 增加 `host_settings` 与 `host_detail`，`AppNavigator` 注册对应屏幕。
+
+### 验证
+
+- `node ./node_modules/typescript/bin/tsc -p tsconfig.base.json --noEmit` → 0 error。
+- `node apps/mobile/test/ui.markdown.test.mjs` 5/5、`ui.chat-views.test.mjs` 4/4、`ui.host-settings.test.mjs` 2/2、
+  `store.app.test.mjs` 22/22、`chat.reducer.test.mjs` 28/28、`chat.parse.test.mjs` 16/16、`chat.fixtures.test.mjs` 17/17 全 PASS。
+- 真机/模拟器视觉走查未做（同 P2 既有口径，仍标 ⏳）。
 
 ---
+
+## 2026-10-20 · P3 自托管 Gateway 核心实现与中继打通
+
+- 日期：2026-10-20（Asia/Shanghai）
+- 范围：`packages/gateway`（**新增包**：Node.js + SQLite 单进程 Gateway）、`packages/dsh-mobile-bridge`（出站 WSS uplink 客户端、虚拟中继通道）、`apps/mobile`（ProtocolConnection 支持 relay 传输与 Gateway 预置握手）、`packages/mobile-protocol`（relay/uplink 帧与签名上下文）、docs
+- 触发：用户「本轮把P3 Gateway做一下吧」
+
+### 能力变化
+
+1. **单进程 Node.js + SQLite 自托管 Gateway（`packages/gateway`）**：
+   - 基于 Node 内置 `node:sqlite`（WAL 模式单库事务），管理 `hosts`、`devices`、`bindings`、`device_sessions`、`join_codes`、`audit`；零外部 C++ 二进制编译依赖。
+   - 自签 TLS 证书生成与 SPKI Pin 实时导出（纯 IP 8443 端口部署方案）。
+   - 纯内存路由表：管理电脑端出站 WSS `/v1/uplink` 与手机端中继接入 `/v1/connect`，支持 `hostId -> uplink` 动态映射与双向帧透传。
+   - 提供 `/v1/auth/challenge` + `/v1/auth/session`（设备 Ed25519 挑战签名换取短期 12h session token，服务端只存哈希，支持静默续期）。
+   - 提供 `/v1/hosts`（根据设备 token 过滤可见电脑，并结合 uplink 状态实时计算 `online` 状态，不放大数据库写入）。
+   - 提供管理 CLI（`start`、`join-code`、`revoke`、`status`）。
+2. **电脑 Bridge 出站 WSS Uplink 接入（`packages/dsh-mobile-bridge`）**：
+   - 增加 `GatewayUplinkClient`：自动向 Gateway 8443 发起长连接，握手时严格校验证书 SPKI Pin。
+   - `auth/sync`：上线后主动向 Gateway 提交本地 bindings 快照，实现电脑与网关授权自动对齐。
+   - 虚拟连接适配器（`VirtualRelaySocket`）：收到 Gateway 的 `link/open` 后，将中继链路无缝挂接为 `MobileConnection`，保持电脑原有的 challenge/hello 握手与本地鉴权，代码零冗余。
+3. **App 协议连接 Relay 模式（`apps/mobile`）**：
+   - `ProtocolConnection` 支持 `transportKind: "relay"` 与 `relayParams`；
+   - 自动在 WebSocket 连接后完成 `relay/challenge` + `relay/hello` 预置握手；
+   - 强校验电脑发送的 `hostProof`（上下文为 `"relay"`），保证经中继后电脑身份不被篡改；
+   - 支持 `authMode="gateway-managed"` 握手。
+4. **验证通过的验收门**：
+   - **R9（电脑重连免重扫）**：电脑断线重启后重新连接 uplink，手机使用已有 sessionToken 重新拉取列表即可直连，无需扫码。
+   - **R8-gw（网关重启恢复）**：网关进程重启后，SQLite 绑定与证书保持不变；电脑自动重连 uplink 并同步快照；手机已有 sessionToken 持续有效。
+   - **R6-gw（吊销主动断流）**：吊销 binding 后，活跃的中继链路被主动切断（关闭 WS 4001）；后续连接直接拒绝。
 
 ---
 

@@ -1,0 +1,355 @@
+/**
+ * HostDetailScreen: dedicated computer details and diagnostics view.
+ *
+ * Encapsulates all technical connection parameters, TLS fingerprint,
+ * diagnostics, and connection controls for a specific paired computer,
+ * keeping the main settings surface clean and multi-device friendly.
+ */
+import { useMemo, useState } from "react";
+import { Pressable, ScrollView, StatusBar, Text, TextInput, View } from "react-native";
+
+import { useAppStore } from "../store/AppStoreProvider.tsx";
+import {
+  closeCodeMeaning,
+  displayUrl,
+  formatFingerprint,
+  formatRelativeTime,
+  hostPlatformLabel,
+  phaseLabel,
+  selfTestStatusLabel,
+  selfTestTone,
+} from "../store/logic.ts";
+import { ChevronLeftIcon, DotIcon, LaptopIcon } from "../ui/codex/icons.tsx";
+import { ActionButton, Badge, Card, text } from "../ui/codex/Primitives.tsx";
+import { CodexSheet } from "../ui/codex/Sheet.tsx";
+import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { ConfirmSheet } from "../ui/components/ConfirmSheet.tsx";
+import { useNow } from "../ui/hooks/useNow.ts";
+
+const TOP_INSET = StatusBar.currentHeight ?? 24;
+
+export function HostDetailScreen({ hostId }: { hostId: string }) {
+  const colors = useCodexColors();
+  const now = useNow(15_000);
+
+  const back = useAppStore((state) => state.back);
+  const hosts = useAppStore((state) => state.hosts);
+  const currentHostId = useAppStore((state) => state.currentHostId);
+  const phase = useAppStore((state) => state.phase);
+  const reconnecting = useAppStore((state) => state.reconnecting);
+  const lastClose = useAppStore((state) => state.lastClose);
+  const lastConnectError = useAppStore((state) => state.lastConnectError);
+  const selfCheck = useAppStore((state) => state.selfCheck);
+  const selectHost = useAppStore((state) => state.selectHost);
+  const retryNow = useAppStore((state) => state.retryNow);
+  const disconnect = useAppStore((state) => state.disconnect);
+  const forgetHost = useAppStore((state) => state.forgetHost);
+  const renameHost = useAppStore((state) => state.renameHost);
+  const startPairingFlow = useAppStore((state) => state.startPairingFlow);
+  const runSelfCheck = useAppStore((state) => state.runSelfCheck);
+
+  const [confirmForget, setConfirmForget] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+
+  const hostRow = hosts.find((row) => row.binding.hostId === hostId);
+  const isCurrent = hostId === currentHostId;
+  const isOnline = isCurrent && phase.kind === "ready";
+
+  if (hostRow === undefined) {
+    return (
+      <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET, paddingHorizontal: metrics.space.xl }}>
+        <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: metrics.space.md }}>
+          <Pressable onPress={back} hitSlop={10}>
+            <ChevronLeftIcon size={18} color={colors.text} />
+          </Pressable>
+        </View>
+        <Card style={{ marginTop: metrics.space.xl, alignItems: "center", gap: metrics.space.md }}>
+          <Text style={text(metrics.font.header, { weight: "600", color: colors.text })}>未找到电脑配对信息</Text>
+          <ActionButton label="返回" variant="secondary" onPress={back} />
+        </Card>
+      </View>
+    );
+  }
+
+  const { binding, revoked } = hostRow;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
+      {/* Header */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: metrics.space.lg,
+          paddingVertical: metrics.space.md,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.hairline,
+          gap: metrics.space.md,
+        }}
+      >
+        <Pressable accessibilityRole="button" accessibilityLabel="返回电脑列表" onPress={back} hitSlop={10} style={{ padding: metrics.space.xs }}>
+          <ChevronLeftIcon size={18} color={colors.text} />
+        </Pressable>
+        <View style={{ flex: 1, gap: 1 }}>
+          <Text style={text(metrics.font.header, { weight: "600", color: colors.text })} numberOfLines={1}>
+            {binding.hostName}
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <DotIcon size={6} color={revoked ? colors.danger : isOnline ? colors.online : colors.textTertiary} />
+            <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
+              {revoked ? "已吊销" : isCurrent ? phaseLabel(phase) : "未连接（其他电脑）"}
+            </Text>
+          </View>
+        </View>
+
+        {!isCurrent && !revoked ? (
+          <ActionButton
+            label="切换并连接"
+            size="sm"
+            variant="primary"
+            onPress={() => void selectHost(hostId)}
+          />
+        ) : null}
+      </View>
+
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 40 }}>
+        {/* Connection Parameters */}
+        <View style={{ gap: metrics.space.sm }}>
+          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
+            连接信息
+          </Text>
+          <Card style={{ gap: metrics.space.md }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <View style={{ gap: 2, flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>电脑备注名称</Text>
+                <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>
+                  {binding.hostName}
+                </Text>
+              </View>
+              <ActionButton
+                label="修改名称"
+                size="sm"
+                variant="secondary"
+                onPress={() => {
+                  setNewName(binding.hostName);
+                  setRenameOpen(true);
+                }}
+              />
+            </View>
+
+            <View style={{ gap: 2 }}>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>操作系统与环境</Text>
+              <Text style={text(metrics.font.body, { color: colors.text })}>
+                {hostPlatformLabel(binding.platform)}
+                {binding.dshVersion ? ` · DSH v${binding.dshVersion}` : ""}
+                {binding.bridgeVersion ? ` · bridge v${binding.bridgeVersion}` : ""}
+              </Text>
+            </View>
+
+            <View style={{ gap: 2 }}>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>连接地址 (WebSocket URL)</Text>
+              <Text selectable style={text(metrics.font.small, { color: colors.text, mono: true })}>
+                {displayUrl(binding.wsUrl)}
+              </Text>
+            </View>
+
+            <View style={{ gap: 2 }}>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>TLS 证书指纹 (SHA-256)</Text>
+              <Text selectable style={text(metrics.font.tiny, { color: colors.textSecondary, mono: true })}>
+                {formatFingerprint(binding.tlsFp)}
+              </Text>
+            </View>
+
+            <View style={{ gap: 2 }}>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>主机标识 (Host ID)</Text>
+              <Text selectable style={text(metrics.font.tiny, { color: colors.textTertiary, mono: true })}>
+                {binding.hostId}
+              </Text>
+            </View>
+
+            <View style={{ gap: 2 }}>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>配对时间</Text>
+              <Text style={text(metrics.font.small, { color: colors.textSecondary })}>
+                {formatRelativeTime(now, binding.addedAt)}
+              </Text>
+            </View>
+          </Card>
+        </View>
+
+        {/* Connection Diagnostics (active host) */}
+        {isCurrent ? (
+          <View style={{ gap: metrics.space.sm }}>
+            <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
+              连接状态与诊断
+            </Text>
+            <Card style={{ gap: metrics.space.md }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <View style={{ gap: 2 }}>
+                  <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>当前状态</Text>
+                  <Text style={text(metrics.font.body, { color: isOnline ? colors.online : colors.text, weight: "500" })}>
+                    {phaseLabel(phase)}
+                  </Text>
+                </View>
+                <Badge
+                  label={reconnecting ? "自动重连中" : isOnline ? "稳定在线" : "未重连"}
+                  tone={isOnline ? "success" : reconnecting ? "running" : "idle"}
+                />
+              </View>
+
+              {lastConnectError !== undefined ? (
+                <View style={{ padding: metrics.space.sm, borderRadius: 6, backgroundColor: colors.bgElevated }}>
+                  <Text style={text(metrics.font.tiny, { color: colors.danger })}>
+                    最近错误：{lastConnectError}
+                  </Text>
+                </View>
+              ) : null}
+
+              {lastClose !== undefined ? (
+                <View style={{ gap: 2 }}>
+                  <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>最近关闭原因</Text>
+                  <Text style={text(metrics.font.small, { color: colors.textSecondary })}>
+                    {String(lastClose.code)} ({closeCodeMeaning(lastClose.code)})
+                    {lastClose.reason ? ` · ${lastClose.reason}` : ""}
+                  </Text>
+                </View>
+              ) : null}
+
+              <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
+                <ActionButton label="立即重试" size="sm" variant="primary" onPress={retryNow} />
+                {isOnline ? (
+                  <ActionButton label="断开连接" size="sm" variant="secondary" onPress={() => setConfirmDisconnect(true)} />
+                ) : null}
+              </View>
+
+              {/* Simple Self-check Trigger */}
+              <View style={{ borderTopWidth: 1, borderTopColor: colors.hairline, paddingTop: metrics.space.sm, gap: metrics.space.sm }}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>运行连通性测试</Text>
+                  <ActionButton
+                    label={selfCheck.running ? "测试中…" : "开始测试"}
+                    size="sm"
+                    disabled={selfCheck.running}
+                    onPress={() => void runSelfCheck({ includeSend: false })}
+                  />
+                </View>
+
+                {selfCheck.results.length > 0 ? (
+                  <View style={{ gap: 4, marginTop: 4 }}>
+                    {selfCheck.results.map((step) => (
+                      <View key={step.id} style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: 2 }}>
+                        <Badge label={selfTestStatusLabel(step.status)} tone={selfTestTone(step.status)} />
+                        <Text style={[text(metrics.font.tiny, { color: colors.textSecondary }), { flex: 1 }]} numberOfLines={1}>
+                          {step.label}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            </Card>
+          </View>
+        ) : null}
+
+        {/* Danger Zone */}
+        <View style={{ gap: metrics.space.sm }}>
+          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
+            配对管理
+          </Text>
+          <Card style={{ gap: metrics.space.sm }}>
+            <ActionButton
+              label="重新扫码配对"
+              variant="secondary"
+              onPress={() => startPairingFlow("scan")}
+            />
+            <ActionButton
+              label="解除配对（忘记此电脑）"
+              variant="danger"
+              onPress={() => setConfirmForget(true)}
+            />
+          </Card>
+        </View>
+      </ScrollView>
+
+      {/* Rename Sheet */}
+      <CodexSheet
+        visible={renameOpen}
+        onClose={() => setRenameOpen(false)}
+        title="修改电脑名称"
+        subtitle="设置此电脑在本手机上的备注名称"
+        bottomInset={20}
+        scroll={false}
+      >
+        <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
+          <View
+            style={{
+              borderRadius: 10,
+              backgroundColor: colors.bgRow,
+              borderWidth: 1,
+              borderColor: colors.borderStrong,
+              paddingHorizontal: metrics.space.md,
+              height: 48,
+              justifyContent: "center",
+            }}
+          >
+            <TextInput
+              value={newName}
+              onChangeText={setNewName}
+              placeholder="请输入电脑备注名称"
+              placeholderTextColor={colors.textTertiary}
+              maxLength={32}
+              style={{
+                color: colors.text,
+                fontSize: metrics.font.body,
+              }}
+            />
+          </View>
+          <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
+            <ActionButton
+              label="保存"
+              variant="primary"
+              disabled={newName.trim().length === 0}
+              onPress={async () => {
+                const ok = await renameHost(hostId, newName);
+                if (ok) setRenameOpen(false);
+              }}
+            />
+            <ActionButton
+              label="取消"
+              variant="secondary"
+              onPress={() => setRenameOpen(false)}
+            />
+          </View>
+        </View>
+      </CodexSheet>
+
+      {/* Confirmation Sheets */}
+      <ConfirmSheet
+        visible={confirmForget}
+        title={`解除与「${binding.hostName}」的配对？`}
+        message="将删除保存在本手机中的绑定证书与通信凭据。之后若需控制该电脑，需重新扫码。"
+        confirmLabel="解除配对"
+        danger
+        onConfirm={() => {
+          setConfirmForget(false);
+          void forgetHost(hostId);
+          back();
+        }}
+        onClose={() => setConfirmForget(false)}
+      />
+
+      <ConfirmSheet
+        visible={confirmDisconnect}
+        title="断开当前连接？"
+        message="将暂时断开网络连接，停止后台自动重连。"
+        confirmLabel="断开"
+        onConfirm={() => {
+          setConfirmDisconnect(false);
+          void disconnect();
+        }}
+        onClose={() => setConfirmDisconnect(false)}
+      />
+    </View>
+  );
+}

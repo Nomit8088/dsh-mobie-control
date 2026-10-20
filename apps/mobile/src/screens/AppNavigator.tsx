@@ -11,7 +11,10 @@ import { textStyle } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuButton } from "../ui/neu/buttons.tsx";
 import { NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
+import { ChatScreen } from "./ChatScreen.tsx";
 import { CodexControlScreen } from "./CodexControlScreen.tsx";
+import { HostDetailScreen } from "./HostDetailScreen.tsx";
+import { HostSettingsScreen } from "./HostSettingsScreen.tsx";
 import { PairScreen } from "./PairScreen.tsx";
 import { PendingCenterScreen } from "./PendingCenterScreen.tsx";
 import { SettingsScreen } from "./SettingsScreen.tsx";
@@ -65,12 +68,17 @@ export function AppNavigator() {
   switch (route.name) {
     case "hosts":
     case "sessions":
-    case "chat":
       return <CodexControlScreen />;
+    case "chat":
+      return <ChatScreen />;
     case "pending":
       return <PendingCenterScreen />;
     case "settings":
       return <SettingsScreen />;
+    case "host_settings":
+      return <HostSettingsScreen />;
+    case "host_detail":
+      return <HostDetailScreen hostId={route.hostId} />;
     case "pair":
       return <PairScreen />;
     default: {

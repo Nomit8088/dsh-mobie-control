@@ -104,6 +104,8 @@ export type ScreenRoute =
   | { name: "chat"; sessionId: string; title?: string }
   | { name: "pending" }
   | { name: "settings" }
+  | { name: "host_settings" }
+  | { name: "host_detail"; hostId: string }
   | { name: "pair"; mode?: "scan" | "manual" };
 
 // ---------------------------------------------------------------------------
@@ -241,6 +243,7 @@ export interface AppActions {
   selectHost(hostId: string): Promise<void>;
   connectCurrentHost(): Promise<void>;
   forgetHost(hostId: string): Promise<void>;
+  renameHost(hostId: string, newName: string): Promise<boolean>;
 
   startPairingFlow(mode?: "scan" | "manual"): void;
   scanPairingPayload(raw: string): Promise<void>;
@@ -893,6 +896,37 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         set({ hosts: get().hosts.filter((candidate) => candidate.binding.hostId !== hostId) });
         get().showToast(`已忘记「${row.binding.hostName}」的本机凭据`, "success");
+      },
+
+      async renameHost(hostId, newName) {
+        const trimmed = newName.trim();
+        if (trimmed.length === 0) {
+          get().showToast("电脑名称不能为空", "warn");
+          return false;
+        }
+        if (trimmed.length > 32) {
+          get().showToast("电脑名称不能超过 32 个字符", "warn");
+          return false;
+        }
+        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
+        if (row === undefined) {
+          get().showToast("未找到要修改的电脑", "error");
+          return false;
+        }
+        const nextBinding: HostBinding = { ...row.binding, hostName: trimmed };
+        try {
+          await deps.hostStore.upsert(nextBinding);
+        } catch (error) {
+          get().showToast(`修改电脑名称失败：${redactSensitive(describeError(error))}`, "error");
+          return false;
+        }
+        set({
+          hosts: get().hosts.map((candidate) =>
+            candidate.binding.hostId === hostId ? { ...candidate, binding: nextBinding } : candidate,
+          ),
+        });
+        get().showToast(`电脑名称已修改为「${trimmed}」`, "success");
+        return true;
       },
 
       startPairingFlow(mode = "scan") {

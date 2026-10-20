@@ -260,14 +260,33 @@ export function Card({
   );
 }
 
-export function Badge({ label, tone }: { label: string; tone: "running" | "idle" | "danger" | "online" | "offline" }) {
+/**
+ * Badge tones. `running`/`idle`/`danger`/`online`/`offline` are the canonical
+ * wire states; `success`/`alert`/`muted` are accepted aliases so screens can
+ * pass the domain tone helpers (e.g. `selfTestTone`) without re-mapping.
+ */
+export type BadgeTone =
+  | "running"
+  | "idle"
+  | "danger"
+  | "online"
+  | "offline"
+  | "success"
+  | "alert"
+  | "muted";
+
+export function Badge({ label, tone }: { label: string; tone: BadgeTone }) {
   const colors = useCodexColors();
-  const map: Record<typeof tone, { bg: string; fg: string }> = {
+  const map: Record<BadgeTone, { bg: string; fg: string }> = {
     running: { bg: colors.onlineSoft, fg: colors.online },
     idle: { bg: colors.bgPill, fg: colors.textSecondary },
     danger: { bg: colors.dangerSoft, fg: colors.danger },
     online: { bg: colors.onlineSoft, fg: colors.online },
     offline: { bg: colors.bgPill, fg: colors.textTertiary },
+    // aliases
+    success: { bg: colors.onlineSoft, fg: colors.online },
+    alert: { bg: colors.dangerSoft, fg: colors.danger },
+    muted: { bg: colors.bgPill, fg: colors.textTertiary },
   };
   const chosen = map[tone];
   return (

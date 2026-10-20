@@ -1,0 +1,552 @@
+/**
+ * Chat message components tailored for mobile screens.
+ *
+ * Design goals:
+ * 1. Compact Process: Tool calls and thinking are collapsed into 1-2 line pills
+ *    instead of spilling huge raw JSON / output across the limited phone viewport.
+ * 2. Bottom Sheet Drill-down: Tapping a tool pill or thinking pill reveals full
+ *    arguments, outputs, and diffs inside a full-width bottom sheet (CodexSheet).
+ * 3. Clamped Code & Output: Code blocks have vertical height limits (e.g. 240dp)
+ *    and horizontal scroll; tool results are clamped with explicit truncation warnings.
+ * 4. ChatGPT / Codex Visual Language: Monochrome, flat, hairline dividers, legible.
+ */
+import { useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
+
+import type { ChatItem, ChatToolItem } from "../../contracts/chat.ts";
+import { clampText, formatClock } from "../../store/logic.ts";
+import { parseMarkdownBlocks, summarizeToolArgs } from "./markdown.ts";
+import { CodexSheet } from "./Sheet.tsx";
+import { GearIcon, StopIcon } from "./icons.tsx";
+import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
+import { metrics, useCodexColors } from "./tokens.ts";
+
+const MAX_TOOL_RESULT_CHARS = 4000;
+
+// ---------------------------------------------------------------------------
+// 1. User Message Bubble
+// ---------------------------------------------------------------------------
+
+export function UserBubble({
+  text: content,
+  time,
+  truncated,
+}: {
+  text: string;
+  time?: number;
+  truncated?: boolean;
+}) {
+  const colors = useCodexColors();
+  return (
+    <View
+      style={{
+        alignSelf: "flex-end",
+        maxWidth: "86%",
+        marginVertical: metrics.space.xs,
+        paddingHorizontal: metrics.space.lg,
+        paddingVertical: metrics.space.md,
+        borderRadius: 18,
+        borderBottomRightRadius: 4,
+        backgroundColor: colors.bgRow,
+        borderWidth: 1,
+        borderColor: colors.borderStrong,
+        gap: 4,
+      }}
+    >
+      <Text
+        selectable
+        style={text(metrics.font.body, {
+          color: colors.text,
+          lineHeight: Math.round(metrics.font.body * 1.45),
+        })}
+      >
+        {content}
+      </Text>
+      {truncated === true ? (
+        <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
+      ) : null}
+      {time !== undefined ? (
+        <Text style={text(metrics.font.micro, { color: colors.textTertiary, textAlign: "right" })}>
+          {formatClock(time)}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Compact Tool Call Pill (1-2 lines on phone screen)
+// ---------------------------------------------------------------------------
+
+export function ToolCallPill({
+  item,
+  onPress,
+}: {
+  item: ChatToolItem;
+  onPress: (item: ChatToolItem) => void;
+}) {
+  const colors = useCodexColors();
+  const isRunning = item.status === "running";
+  const isError = item.status === "error";
+
+  const statusLabel = isRunning ? "执行中" : isError ? "失败" : "完成";
+  const statusTone = isRunning ? "running" : isError ? "alert" : "idle";
+
+  const summary = summarizeToolArgs(item.argsText);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`工具调用 ${item.toolName}，${statusLabel}，点击查看详情`}
+      onPress={() => onPress(item)}
+      style={({ pressed }) => [
+        {
+          alignSelf: "stretch",
+          marginVertical: 3,
+          paddingHorizontal: metrics.space.md,
+          paddingVertical: metrics.space.sm,
+          borderRadius: 10,
+          backgroundColor: colors.bgElevated,
+          borderWidth: 1,
+          borderColor: isError ? colors.danger : colors.border,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: metrics.space.sm,
+        },
+        pressed ? { opacity: 0.75 } : null,
+      ]}
+    >
+      <GearIcon size={14} color={isError ? colors.danger : colors.textSecondary} />
+      <Text style={text(metrics.font.small, { color: colors.text, mono: true, weight: "600" })}>
+        {item.toolName}
+      </Text>
+
+      {summary.length > 0 ? (
+        <Text
+          numberOfLines={1}
+          style={[text(metrics.font.tiny, { color: colors.textTertiary, mono: true }), { flex: 1 }]}
+        >
+          {summary}
+        </Text>
+      ) : (
+        <View style={{ flex: 1 }} />
+      )}
+
+      {item.truncated === true ? (
+        <Text style={text(metrics.font.micro, { color: colors.warn })}>截断</Text>
+      ) : null}
+
+      <Badge label={statusLabel} tone={statusTone} />
+      <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>▸</Text>
+    </Pressable>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tool Detail Bottom Sheet (Drill-down inspection)
+// ---------------------------------------------------------------------------
+
+export function ToolDetailSheet({
+  item,
+  visible,
+  onClose,
+  bottomInset,
+}: {
+  item: ChatToolItem | null;
+  visible: boolean;
+  onClose: () => void;
+  bottomInset: number;
+}) {
+  const colors = useCodexColors();
+  if (item === null) return null;
+
+  const statusText = item.status === "running" ? "执行中…" : item.status === "error" ? "执行出错" : "已完成";
+  const clampedResult = item.resultText ? clampText(item.resultText, MAX_TOOL_RESULT_CHARS) : "";
+  const isResultTruncated = item.truncated === true || (item.resultText !== undefined && item.resultText.length > MAX_TOOL_RESULT_CHARS);
+
+  return (
+    <CodexSheet
+      visible={visible}
+      onClose={onClose}
+      title={`工具 · ${item.toolName}`}
+      subtitle={`${statusText} · seq ${String(item.seq)}`}
+      bottomInset={bottomInset}
+      scroll
+    >
+      <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.lg }}>
+        {/* Arguments section */}
+        <View style={{ gap: metrics.space.xs }}>
+          <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "600" })}>
+            调用参数 (Arguments)
+          </Text>
+          <View
+            style={{
+              padding: metrics.space.md,
+              borderRadius: 8,
+              backgroundColor: colors.bgRow,
+              borderWidth: 1,
+              borderColor: colors.border,
+            }}
+          >
+            <Text
+              selectable
+              style={text(metrics.font.small, {
+                color: colors.text,
+                mono: true,
+                lineHeight: Math.round(metrics.font.small * 1.4),
+              })}
+            >
+              {item.argsText && item.argsText.trim().length > 0 ? item.argsText : "（无参数）"}
+            </Text>
+          </View>
+        </View>
+
+        {/* Output result section */}
+        <View style={{ gap: metrics.space.xs }}>
+          <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "600" })}>
+            执行输出 (Output)
+          </Text>
+          <View
+            style={{
+              padding: metrics.space.md,
+              borderRadius: 8,
+              backgroundColor: colors.bgRow,
+              borderWidth: 1,
+              borderColor: item.status === "error" ? colors.danger : colors.border,
+              gap: metrics.space.sm,
+            }}
+          >
+            <Text
+              selectable
+              style={text(metrics.font.small, {
+                color: item.status === "error" ? colors.danger : colors.text,
+                mono: true,
+                lineHeight: Math.round(metrics.font.small * 1.4),
+              })}
+            >
+              {clampedResult.length > 0
+                ? clampedResult
+                : item.status === "running"
+                  ? "（正在执行中，等待结果…）"
+                  : "（无输出内容）"}
+            </Text>
+
+            {isResultTruncated ? (
+              <View
+                style={{
+                  marginTop: metrics.space.xs,
+                  padding: metrics.space.sm,
+                  borderRadius: 6,
+                  backgroundColor: colors.bgElevated,
+                  borderWidth: 1,
+                  borderColor: colors.warn,
+                }}
+              >
+                <Text style={text(metrics.font.tiny, { color: colors.warn })}>
+                  ⚠️ 输出较长，已限制手机端展示；完整结果可至电脑端查看。
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        </View>
+
+        <ActionButton label="关闭" variant="secondary" onPress={onClose} />
+      </View>
+    </CodexSheet>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Assistant Bubble with Clamped Code Blocks
+// ---------------------------------------------------------------------------
+
+export function AssistantBubble({
+  text: rawText,
+  time,
+  truncated,
+}: {
+  text: string;
+  time?: number;
+  truncated?: boolean;
+}) {
+  const colors = useCodexColors();
+  const blocks = parseMarkdownBlocks(rawText);
+
+  return (
+    <View
+      style={{
+        alignSelf: "flex-start",
+        maxWidth: "94%",
+        marginVertical: metrics.space.xs,
+        paddingHorizontal: metrics.space.lg,
+        paddingVertical: metrics.space.md,
+        borderRadius: 18,
+        borderBottomLeftRadius: 4,
+        backgroundColor: colors.bg,
+        borderWidth: 1,
+        borderColor: colors.border,
+        gap: metrics.space.sm,
+      }}
+    >
+      {blocks.map((block, index) => {
+        if (block.type === "code") {
+          return (
+            <View
+              key={`code-${String(index)}`}
+              style={{
+                borderRadius: 8,
+                backgroundColor: colors.bgElevated,
+                borderWidth: 1,
+                borderColor: colors.border,
+                overflow: "hidden",
+                marginVertical: 4,
+              }}
+            >
+              {/* Code header bar */}
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  paddingHorizontal: metrics.space.md,
+                  paddingVertical: 5,
+                  backgroundColor: colors.bgRow,
+                  borderBottomWidth: 1,
+                  borderBottomColor: colors.border,
+                }}
+              >
+                <Text style={text(metrics.font.micro, { color: colors.textSecondary, mono: true, weight: "600" })}>
+                  {block.language ? block.language.toUpperCase() : "CODE"}
+                </Text>
+                <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
+                  ↕ 限高可滚动
+                </Text>
+              </View>
+
+              {/* Clamped vertical scroll with horizontal support */}
+              <ScrollView
+                nestedScrollEnabled
+                style={{ maxHeight: 220 }}
+                contentContainerStyle={{ padding: metrics.space.md }}
+              >
+                <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                  <Text
+                    selectable
+                    style={text(metrics.font.small, {
+                      color: colors.text,
+                      mono: true,
+                      lineHeight: Math.round(metrics.font.small * 1.45),
+                    })}
+                  >
+                    {block.content}
+                  </Text>
+                </ScrollView>
+              </ScrollView>
+            </View>
+          );
+        }
+
+        // Plain text block
+        return (
+          <Text
+            key={`txt-${String(index)}`}
+            selectable
+            style={text(metrics.font.body, {
+              color: colors.text,
+              lineHeight: Math.round(metrics.font.body * 1.45),
+            })}
+          >
+            {block.content}
+          </Text>
+        );
+      })}
+
+      {truncated === true ? (
+        <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
+      ) : null}
+
+      {time !== undefined ? (
+        <Text style={text(metrics.font.micro, { color: colors.textTertiary, textAlign: "left" })}>
+          {formatClock(time)}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Streaming Bubble & Collapsible Thinking Pill
+// ---------------------------------------------------------------------------
+
+export function StreamingBubble({
+  text: streamText,
+  reasoningText,
+  stopping,
+  onStop,
+  onOpenReasoning,
+}: {
+  text: string;
+  reasoningText?: string;
+  stopping?: boolean;
+  onStop: () => void;
+  onOpenReasoning?: (reasoning: string) => void;
+}) {
+  const colors = useCodexColors();
+  const hasReasoning = reasoningText !== undefined && reasoningText.trim().length > 0;
+  const hasText = streamText.trim().length > 0;
+
+  return (
+    <View
+      style={{
+        alignSelf: "flex-start",
+        maxWidth: "94%",
+        marginVertical: metrics.space.xs,
+        paddingHorizontal: metrics.space.lg,
+        paddingVertical: metrics.space.md,
+        borderRadius: 18,
+        borderBottomLeftRadius: 4,
+        backgroundColor: colors.bg,
+        borderWidth: 1,
+        borderColor: colors.borderStrong,
+        gap: metrics.space.sm,
+      }}
+    >
+      {/* Collapsed thinking indicator pill */}
+      {hasReasoning ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="查看思考过程"
+          onPress={() => onOpenReasoning?.(reasoningText ?? "")}
+          style={({ pressed }) => [
+            {
+              flexDirection: "row",
+              alignItems: "center",
+              gap: metrics.space.sm,
+              paddingHorizontal: metrics.space.md,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: colors.bgElevated,
+              borderWidth: 1,
+              borderColor: colors.border,
+            },
+            pressed ? { opacity: 0.7 } : null,
+          ]}
+        >
+          <Text style={{ fontSize: 13 }}>🧠</Text>
+          <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "500" })}>
+            深度思考中 · 点击查看
+          </Text>
+          <View style={{ flex: 1 }} />
+          <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>▸</Text>
+        </Pressable>
+      ) : null}
+
+      {/* Streaming body text */}
+      {hasText ? (
+        <Text
+          selectable
+          style={text(metrics.font.body, {
+            color: colors.text,
+            lineHeight: Math.round(metrics.font.body * 1.45),
+          })}
+        >
+          {streamText}
+          <Text style={{ color: colors.warn }}> ▍</Text>
+        </Text>
+      ) : !hasReasoning ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+          <Text style={text(metrics.font.body, { color: colors.textSecondary })}>正在组织回答…</Text>
+          <Text style={{ color: colors.warn }}>▍</Text>
+        </View>
+      ) : null}
+
+      {/* Stop turn action button */}
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingTop: metrics.space.xs }}>
+        <ActionButton
+          label={stopping ? "停止中…" : "停止回合"}
+          size="sm"
+          variant="danger"
+          onPress={onStop}
+          disabled={stopping}
+        />
+      </View>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Thinking Detail Sheet
+// ---------------------------------------------------------------------------
+
+export function ThinkingDetailSheet({
+  content,
+  visible,
+  onClose,
+  bottomInset,
+}: {
+  content: string;
+  visible: boolean;
+  onClose: () => void;
+  bottomInset: number;
+}) {
+  const colors = useCodexColors();
+  return (
+    <CodexSheet
+      visible={visible}
+      onClose={onClose}
+      title="思考过程"
+      subtitle="模型推理链预览"
+      bottomInset={bottomInset}
+      scroll
+    >
+      <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
+        <View
+          style={{
+            padding: metrics.space.md,
+            borderRadius: 8,
+            backgroundColor: colors.bgRow,
+            borderWidth: 1,
+            borderColor: colors.border,
+          }}
+        >
+          <Text
+            selectable
+            style={text(metrics.font.small, {
+              color: colors.textSecondary,
+              lineHeight: Math.round(metrics.font.small * 1.45),
+            })}
+          >
+            {content.trim().length > 0 ? content : "（暂无思考记录）"}
+          </Text>
+        </View>
+        <ActionButton label="关闭" variant="secondary" onPress={onClose} />
+      </View>
+    </CodexSheet>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Notice Bubble (Compaction / Info)
+// ---------------------------------------------------------------------------
+
+export function NoticeBubble({ content }: { content: string }) {
+  const colors = useCodexColors();
+  return (
+    <View style={{ alignItems: "center", marginVertical: metrics.space.sm, paddingHorizontal: metrics.space.xl }}>
+      <View
+        style={{
+          paddingHorizontal: metrics.space.md,
+          paddingVertical: 5,
+          borderRadius: 12,
+          backgroundColor: colors.bgElevated,
+          borderWidth: 1,
+          borderColor: colors.border,
+        }}
+      >
+        <Text style={text(metrics.font.micro, { color: colors.textTertiary, textAlign: "center" })}>
+          {content}
+        </Text>
+      </View>
+    </View>
+  );
+}

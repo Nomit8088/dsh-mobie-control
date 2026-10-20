@@ -518,7 +518,7 @@ export function CodexControlScreen() {
           note={actionable.length > 0 ? `${String(actionable.length)} 个待处理` : undefined}
           onPress={() => { setDrawerOpen(false); navigate({ name: "pending" }); }}
         />
-        <SheetRow icon={<GearIcon size={17} />} title="设置与连接自检" onPress={() => { setDrawerOpen(false); navigate({ name: "settings" }); }} />
+        <SheetRow icon={<GearIcon size={17} />} title="设置" onPress={() => { setDrawerOpen(false); navigate({ name: "settings" }); }} />
         <SheetRow icon={<RefreshIcon size={17} />} title="刷新全部状态" onPress={() => { setDrawerOpen(false); void refreshAll(); }} />
         {online ? (
           <SheetRow icon={<PowerIcon size={17} />} title="断开当前电脑" danger onPress={() => { setDrawerOpen(false); void disconnect(); }} />
@@ -553,7 +553,7 @@ export function CodexControlScreen() {
         <SheetRow icon={<PlusIcon size={16} color={colors.textSecondary} />} title="新建会话" note={`在电脑端创建新的工作会话${grouped ? `（${createTargetLabel}）` : ""}`} onPress={() => { setPlusOpen(false); void createSession(); }} />
         <SheetRow icon={<CameraIcon size={17} />} title="扫码添加电脑" note="扫描桌面端显示的配对二维码" onPress={() => { setPlusOpen(false); startPairingFlow("scan"); }} />
         <SheetRow icon={<KeyboardIcon size={17} />} title="手动输入配对" note="输入配对码与网络参数" onPress={() => { setPlusOpen(false); startPairingFlow("manual"); }} />
-        <SheetRow icon={<GearIcon size={17} />} title="连接自检" note="检查网络、证书固定与协议握手" onPress={() => { setPlusOpen(false); navigate({ name: "settings" }); }} />
+        <SheetRow icon={<GearIcon size={17} />} title="电脑设置与管理" note="查看电脑连接信息与诊断" onPress={() => { setPlusOpen(false); navigate({ name: "host_settings" }); }} />
       </CodexSheet>
 
       {/* Preset commands (mic) */}
