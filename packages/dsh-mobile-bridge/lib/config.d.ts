@@ -50,6 +50,14 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     defaultWorkspacePath: z<string, string, "volatile">;
     /** Create `defaultWorkspacePath` when it does not exist. */
     ensureDefaultWorkspace: z<boolean, boolean, "volatile-defined">;
+    /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443). */
+    gatewayUrl: z<string, string, "plain">;
+    /** P3 self-hosted Gateway SPKI pin (base64url). */
+    gatewayPin: z<string, string, "plain">;
+    /** Gateway worker credential. */
+    gatewayWorkerCredential: z<string, string, "plain">;
+    /** Enable outbound Gateway uplink connection. */
+    gatewayEnabled: z<boolean, boolean, "defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
@@ -82,5 +90,13 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     defaultWorkspacePath: z<string, string, "volatile">;
     /** Create `defaultWorkspacePath` when it does not exist. */
     ensureDefaultWorkspace: z<boolean, boolean, "volatile-defined">;
+    /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443). */
+    gatewayUrl: z<string, string, "plain">;
+    /** P3 self-hosted Gateway SPKI pin (base64url). */
+    gatewayPin: z<string, string, "plain">;
+    /** Gateway worker credential. */
+    gatewayWorkerCredential: z<string, string, "plain">;
+    /** Enable outbound Gateway uplink connection. */
+    gatewayEnabled: z<boolean, boolean, "defined">;
 }>>, "plain">;
 export type BridgeConfigSchema = ReturnType<typeof Config>;

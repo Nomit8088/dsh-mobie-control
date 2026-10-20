@@ -15,6 +15,7 @@
     "test:unit": "node --test packages/dsh-mobile-bridge/test/*.test.mjs",
     "stress:pairing": "node tools/bridge-probe/stress-pairing-race.mjs",
     "test:mobile": "node --test apps/mobile/test/*.test.mjs",
+    "test:gateway": "node --test packages/gateway/test/*.test.mjs",
     "typecheck:mobile": "pnpm --filter @dsh-mobile/mobile typecheck",
     "e2e:mobile": "node tools/mobile-e2e/run.mjs"
   },

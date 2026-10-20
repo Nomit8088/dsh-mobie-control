@@ -250,3 +250,112 @@ export declare function makeApprovalFrame(input: Omit<ApprovalRequestFrame, "t">
 export declare function makeQuestionFrame(input: Omit<QuestionRequestFrame, "t">): QuestionRequestFrame;
 export declare function makeInteractionClosed(input: Omit<InteractionClosedFrame, "t">): InteractionClosedFrame;
 export declare function makeBindingRevoked(input: Omit<BindingRevokedFrame, "t">): BindingRevokedFrame;
+export interface RelayChallengeFrame {
+    t: "relay/challenge";
+    v: typeof PROTOCOL_VERSION;
+    gatewayId: string;
+    nonce: string;
+    expiresAt: number;
+}
+export interface RelayHelloFrame {
+    t: "relay/hello";
+    v: typeof PROTOCOL_VERSION;
+    sessionToken: string;
+    hostId: string;
+    deviceId: string;
+    bindingId: string;
+    proof: {
+        alg: "Ed25519";
+        sig: string;
+    };
+}
+export interface RelayHelloOkFrame {
+    t: "relay/hello_ok";
+    route: {
+        hostId: string;
+        linkId: string;
+    };
+    gateway: {
+        id: string;
+        version: string;
+    };
+}
+export interface UplinkHelloFrame {
+    t: "uplink/hello";
+    workerCredential: string;
+    hostId: string;
+    hostName: string;
+    platform: string;
+    hostPubKey: string;
+    dshVersion?: string;
+    bridgeVersion?: string;
+    caps?: string[];
+}
+export interface UplinkHelloOkFrame {
+    t: "uplink/hello_ok";
+    gateway: {
+        id: string;
+        version: string;
+    };
+}
+export interface AuthSyncReqFrame {
+    t: "auth/sync";
+    op: "req";
+}
+export interface AuthSyncBindingItem {
+    bindingId: string;
+    deviceId: string;
+    devicePubKey: string;
+    deviceName?: string;
+    role: "operator";
+    authEpoch: number;
+    revokedAt?: number | null;
+}
+export interface AuthSyncResFrame {
+    t: "auth/sync";
+    op: "res";
+    hostId: string;
+    authEpoch: number;
+    bindings: AuthSyncBindingItem[];
+    revokedBindings?: string[];
+}
+export interface LinkOpenFrame {
+    t: "link/open";
+    linkId: string;
+    bindingId: string;
+    deviceId: string;
+    authEpoch: number;
+    deviceAuthEpoch?: number;
+    role: string;
+}
+export interface LinkCloseFrame {
+    t: "link/close";
+    linkId: string;
+    code?: number;
+    reason?: string;
+}
+export interface LinkFrameFrame {
+    t: "link/frame";
+    linkId: string;
+    frame: unknown;
+}
+export interface LinkRevalidateReqFrame {
+    t: "link/revalidate";
+    op: "req";
+    linkId: string;
+    bindingId: string;
+    authEpoch: number;
+}
+export interface LinkRevalidateResFrame {
+    t: "link/revalidate";
+    op: "res";
+    linkId: string;
+    valid: boolean;
+    reason?: string;
+}
+export declare function makeRelayChallenge(input: Omit<RelayChallengeFrame, "t" | "v">): RelayChallengeFrame;
+export declare function makeRelayHelloOk(input: Omit<RelayHelloOkFrame, "t">): RelayHelloOkFrame;
+export declare function makeUplinkHelloOk(input: Omit<UplinkHelloOkFrame, "t">): UplinkHelloOkFrame;
+export declare function makeLinkOpen(input: Omit<LinkOpenFrame, "t">): LinkOpenFrame;
+export declare function makeLinkClose(input: Omit<LinkCloseFrame, "t">): LinkCloseFrame;
+export declare function makeLinkFrame(linkId: string, frame: unknown): LinkFrameFrame;

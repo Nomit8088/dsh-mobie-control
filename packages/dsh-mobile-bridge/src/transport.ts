@@ -119,10 +119,21 @@ function closeCodeFor(error: BridgeError): number {
   }
 }
 
+export interface TransportSocketLike {
+  on(event: "message", cb: (data: WebSocket.RawData, isBinary: boolean) => void): this;
+  on(event: "close", cb: (code: number, reason: Buffer | string) => void): this;
+  on(event: "error", cb: (err: Error) => void): this;
+  send(data: string | Buffer, cb?: (err?: Error) => void): void;
+  close(code?: number, reason?: string): void;
+  readonly readyState: number;
+  readonly bufferedAmount?: number;
+}
+
 export class MobileConnection {
   readonly id: string;
   readonly remoteIp: string;
   readonly openedAt: number;
+  readonly transportKind: "lan" | "relay";
   generation = 0;
   state: "awaiting-hello" | "ready" | "closing" | "closed" = "awaiting-hello";
   bindingId: string | undefined;
@@ -135,13 +146,20 @@ export class MobileConnection {
   private pendingFrames = 0;
 
   readonly transport: MobileTransport;
-  private readonly socket: WebSocket;
+  private readonly socket: TransportSocketLike;
   private readonly now: () => number;
 
-  constructor(transport: MobileTransport, socket: WebSocket, remoteIp: string, now: () => number) {
+  constructor(
+    transport: MobileTransport,
+    socket: TransportSocketLike,
+    remoteIp: string,
+    now: () => number,
+    transportKind: "lan" | "relay" = "lan"
+  ) {
     this.transport = transport;
     this.socket = socket;
     this.now = now;
+    this.transportKind = transportKind;
     this.id = "conn_" + Math.random().toString(36).slice(2, 10);
     this.remoteIp = remoteIp;
     this.openedAt = now();
@@ -152,7 +170,7 @@ export class MobileConnection {
   }
 
   private async beginChallenge(): Promise<void> {
-    const challenge = await createChallenge(this.transport.hostIdentity, this.transport.hostId, "lan", this.now());
+    const challenge = await createChallenge(this.transport.hostIdentity, this.transport.hostId, this.transportKind, this.now());
     this.challenge = challenge.state;
     this.challengeTimer = setTimeout(() => {
       if (this.state === "awaiting-hello") this.closeWithError(new BridgeError("auth/challenge-expired"));
@@ -164,7 +182,7 @@ export class MobileConnection {
       nonce: challenge.state.nonce,
       issuedAt: challenge.state.issuedAt,
       expiresAt: challenge.state.expiresAt,
-      transport: { kind: "lan" },
+      transport: { kind: this.transportKind },
       hostProof: challenge.hostProof,
     });
     this.send(frame);
@@ -226,7 +244,7 @@ export class MobileConnection {
       role: "operator",
       authEpoch: auth.binding.authEpoch,
       certificateExpiresAt: auth.certificateExpiresAt,
-      authMode: "lan-local",
+      authMode: this.transportKind === "relay" ? "gateway-managed" : "lan-local",
     };
     this.send(
       makeHelloOk({
@@ -272,7 +290,7 @@ export class MobileConnection {
       return false;
     }
     this.pendingFrames += 1;
-    if (this.pendingFrames > OUTBOUND_BUFFER_MAX_FRAMES || this.socket.bufferedAmount > OUTBOUND_BUFFER_MAX_BYTES) {
+    if (this.pendingFrames > OUTBOUND_BUFFER_MAX_FRAMES || (this.socket.bufferedAmount ?? 0) > OUTBOUND_BUFFER_MAX_BYTES) {
       this.pendingFrames -= 1;
       this.closeWithError(new BridgeError("transport/backpressure"));
       return false;
@@ -388,6 +406,14 @@ export class MobileTransport {
   activeConnectionsForBinding(bindingId: string): MobileConnection[] {
     return [...this.connections].filter((connection) => connection.state === "ready" && connection.bindingId === bindingId);
   }
+
+  registerVirtualConnection(socket: TransportSocketLike, remoteIp = "gateway-relay", transportKind: "lan" | "relay" = "relay"): MobileConnection {
+    const connection = new MobileConnection(this, socket, remoteIp, this.now, transportKind);
+    this.connections.add(connection);
+    socket.on("close", () => this.connections.delete(connection));
+    return connection;
+  }
+
 
   async start(): Promise<{ wsUrl: string; httpUrl: string; listenAddress: string; port: number }> {
     const { certPem, keyPem } = this.deps.tls;

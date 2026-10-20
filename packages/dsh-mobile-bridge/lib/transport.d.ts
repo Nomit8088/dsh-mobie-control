@@ -25,10 +25,20 @@ export interface TransportCallbacks {
     onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
     onClose(connection: MobileConnection, code: number, reason: string): void;
 }
+export interface TransportSocketLike {
+    on(event: "message", cb: (data: WebSocket.RawData, isBinary: boolean) => void): this;
+    on(event: "close", cb: (code: number, reason: Buffer | string) => void): this;
+    on(event: "error", cb: (err: Error) => void): this;
+    send(data: string | Buffer, cb?: (err?: Error) => void): void;
+    close(code?: number, reason?: string): void;
+    readonly readyState: number;
+    readonly bufferedAmount?: number;
+}
 export declare class MobileConnection {
     readonly id: string;
     readonly remoteIp: string;
     readonly openedAt: number;
+    readonly transportKind: "lan" | "relay";
     generation: number;
     state: "awaiting-hello" | "ready" | "closing" | "closed";
     bindingId: string | undefined;
@@ -42,7 +52,7 @@ export declare class MobileConnection {
     readonly transport: MobileTransport;
     private readonly socket;
     private readonly now;
-    constructor(transport: MobileTransport, socket: WebSocket, remoteIp: string, now: () => number);
+    constructor(transport: MobileTransport, socket: TransportSocketLike, remoteIp: string, now: () => number, transportKind?: "lan" | "relay");
     private beginChallenge;
     private handleMessage;
     private handleHello;
@@ -83,6 +93,7 @@ export declare class MobileTransport {
     readyConnections(): MobileConnection[];
     activeConnectionsForDevice(deviceId: string): MobileConnection[];
     activeConnectionsForBinding(bindingId: string): MobileConnection[];
+    registerVirtualConnection(socket: TransportSocketLike, remoteIp?: string, transportKind?: "lan" | "relay"): MobileConnection;
     start(): Promise<{
         wsUrl: string;
         httpUrl: string;

@@ -35,6 +35,14 @@ export interface BridgeConfig {
    * `workspace/default-unavailable` instead of silently degrading.
    */
   ensureDefaultWorkspace?: boolean;
+  /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443) */
+  gatewayUrl?: string;
+  /** P3 self-hosted Gateway SPKI pin (base64url) */
+  gatewayPin?: string;
+  /** Gateway worker credential */
+  gatewayWorkerCredential?: string;
+  /** Enable outbound Gateway uplink connection */
+  gatewayEnabled?: boolean;
 }
 
 export interface TlsMaterial {

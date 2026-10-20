@@ -1,0 +1,259 @@
+import { EventEmitter } from "node:events";
+import { connect as tlsConnect } from "node:tls";
+import { createHash, X509Certificate } from "node:crypto";
+import { URL } from "node:url";
+import { WebSocket } from "ws";
+import { b64urlEncode, } from "@dsh-mobile/protocol";
+export function peerSpkiFingerprint(tlsSocket) {
+    const cert = tlsSocket.getPeerCertificate(true);
+    if (!cert || !cert.raw)
+        throw new Error("missing peer certificate");
+    const x509 = new X509Certificate(cert.raw);
+    const spki = x509.publicKey.export({ type: "spki", format: "der" });
+    const digest = createHash("sha256").update(spki).digest();
+    return b64urlEncode(new Uint8Array(digest));
+}
+export class VirtualRelaySocket extends EventEmitter {
+    linkId;
+    sendToGateway;
+    onCloseLink;
+    readyState = 1; // 1 = OPEN
+    bufferedAmount = 0;
+    constructor(linkId, sendToGateway, onCloseLink) {
+        super();
+        this.linkId = linkId;
+        this.sendToGateway = sendToGateway;
+        this.onCloseLink = onCloseLink;
+    }
+    send(data, cb) {
+        if (this.readyState !== 1) {
+            cb?.(new Error("socket not open"));
+            return;
+        }
+        const text = typeof data === "string" ? data : data.toString("utf8");
+        try {
+            const frame = JSON.parse(text);
+            this.sendToGateway({ t: "link/frame", linkId: this.linkId, frame });
+            cb?.();
+        }
+        catch (err) {
+            cb?.(err);
+        }
+    }
+    receiveFrame(frame) {
+        if (this.readyState !== 1)
+            return;
+        const buf = Buffer.from(JSON.stringify(frame));
+        this.emit("message", buf, false);
+    }
+    close(code = 1000, reason = "normal") {
+        if (this.readyState === 2 || this.readyState === 3)
+            return;
+        this.readyState = 3; // CLOSED
+        this.onCloseLink(this.linkId, code, reason);
+        this.emit("close", code, Buffer.from(reason));
+    }
+    handleRemoteClose(code = 1000, reason = "closed-by-gateway") {
+        if (this.readyState === 2 || this.readyState === 3)
+            return;
+        this.readyState = 3;
+        this.emit("close", code, Buffer.from(reason));
+    }
+}
+export class GatewayUplinkClient {
+    options;
+    ws = null;
+    virtualSockets = new Map();
+    virtualConnections = new Map();
+    pingTimer = null;
+    reconnectTimer = null;
+    isDisposed = false;
+    isConnected = false;
+    constructor(options) {
+        this.options = options;
+    }
+    log(level, message) {
+        this.options.log?.(level, `[gateway-uplink] ${message}`);
+    }
+    start() {
+        if (this.isDisposed)
+            return;
+        this.connect();
+    }
+    connect() {
+        if (this.isDisposed)
+            return;
+        try {
+            const parsed = new URL(this.options.gatewayUrl);
+            const port = parsed.port ? Number(parsed.port) : 8443;
+            const expectedPin = this.options.gatewayPin;
+            let pinFailed = false;
+            const ws = new WebSocket(new URL("/v1/uplink", parsed).toString(), {
+                createConnection: () => {
+                    const tlsSocket = tlsConnect({
+                        host: parsed.hostname,
+                        port,
+                        rejectUnauthorized: false,
+                        checkServerIdentity: () => undefined,
+                        minVersion: "TLSv1.2",
+                    });
+                    tlsSocket.on("error", () => undefined);
+                    tlsSocket.once("secureConnect", () => {
+                        try {
+                            const actualPin = peerSpkiFingerprint(tlsSocket);
+                            if (actualPin !== expectedPin) {
+                                pinFailed = true;
+                                tlsSocket.destroy(new Error(`gateway pin mismatch: expected ${expectedPin}, got ${actualPin}`));
+                            }
+                        }
+                        catch (err) {
+                            pinFailed = true;
+                            tlsSocket.destroy(err instanceof Error ? err : new Error(String(err)));
+                        }
+                    });
+                    return tlsSocket;
+                },
+            });
+            this.ws = ws;
+            ws.on("open", () => {
+                this.isConnected = true;
+                this.log("info", `connected to gateway ${this.options.gatewayUrl}`);
+                // Send uplink/hello
+                const hello = {
+                    t: "uplink/hello",
+                    workerCredential: this.options.workerCredential ?? "default-credential",
+                    hostId: this.options.transport.hostId,
+                    hostName: this.options.transport.hostName,
+                    platform: this.options.transport.hostDescriptor.platform,
+                    hostPubKey: b64urlEncode(this.options.transport.hostIdentity.publicKey),
+                    dshVersion: this.options.transport.hostDescriptor.dshVersion,
+                    bridgeVersion: this.options.transport.hostDescriptor.bridgeVersion,
+                    caps: [...this.options.transport.caps],
+                };
+                ws.send(JSON.stringify(hello));
+                // Start ping timer
+                this.pingTimer = setInterval(() => {
+                    if (ws.readyState === 1) {
+                        ws.send(JSON.stringify({ t: "ping", at: Date.now() }));
+                    }
+                }, 25000);
+            });
+            ws.on("message", (data) => {
+                try {
+                    const text = data.toString("utf8");
+                    const frame = JSON.parse(text);
+                    if (frame.t === "auth/sync" && frame.op === "req") {
+                        const bindings = this.options.getSyncBindings();
+                        const res = {
+                            t: "auth/sync",
+                            op: "res",
+                            hostId: this.options.transport.hostId,
+                            authEpoch: 1,
+                            bindings,
+                        };
+                        ws.send(JSON.stringify(res));
+                        this.log("info", `synchronized ${bindings.length} bindings with gateway`);
+                        return;
+                    }
+                    if (frame.t === "link/open") {
+                        const openFrame = frame;
+                        const { linkId } = openFrame;
+                        const vSocket = new VirtualRelaySocket(linkId, (outFrame) => {
+                            if (this.ws?.readyState === 1) {
+                                this.ws.send(JSON.stringify(outFrame));
+                            }
+                        }, (closedLinkId, code, reason) => {
+                            this.virtualSockets.delete(closedLinkId);
+                            this.virtualConnections.delete(closedLinkId);
+                            if (this.ws?.readyState === 1) {
+                                this.ws.send(JSON.stringify({ t: "link/close", linkId: closedLinkId, code, reason }));
+                            }
+                        });
+                        this.virtualSockets.set(linkId, vSocket);
+                        const conn = this.options.transport.registerVirtualConnection(vSocket, "gateway-relay", "relay");
+                        this.virtualConnections.set(linkId, conn);
+                        return;
+                    }
+                    if (frame.t === "link/frame") {
+                        const linkFrame = frame;
+                        const vSocket = this.virtualSockets.get(linkFrame.linkId);
+                        if (vSocket) {
+                            vSocket.receiveFrame(linkFrame.frame);
+                        }
+                        return;
+                    }
+                    if (frame.t === "link/close") {
+                        const linkClose = frame;
+                        const vSocket = this.virtualSockets.get(linkClose.linkId);
+                        if (vSocket) {
+                            vSocket.handleRemoteClose(linkClose.code ?? 1000, linkClose.reason);
+                            this.virtualSockets.delete(linkClose.linkId);
+                            this.virtualConnections.delete(linkClose.linkId);
+                        }
+                        return;
+                    }
+                }
+                catch (err) {
+                    this.log("warn", `failed to handle gateway frame: ${err.message}`);
+                }
+            });
+            ws.on("close", (code, reason) => {
+                this.isConnected = false;
+                if (this.pingTimer) {
+                    clearInterval(this.pingTimer);
+                    this.pingTimer = null;
+                }
+                // Close all existing virtual connections
+                for (const [linkId, vSocket] of Array.from(this.virtualSockets.entries())) {
+                    vSocket.handleRemoteClose(4012, "gateway-uplink-closed");
+                    this.virtualSockets.delete(linkId);
+                    this.virtualConnections.delete(linkId);
+                }
+                if (!this.isDisposed && !pinFailed) {
+                    this.log("warn", `uplink closed (${code} ${reason.toString()}); reconnecting in 3s...`);
+                    this.reconnectTimer = setTimeout(() => this.connect(), 3000);
+                }
+                else if (pinFailed) {
+                    this.log("error", `uplink TLS pin check failed; not reconnecting`);
+                }
+            });
+            ws.on("error", (err) => {
+                this.log("warn", `uplink socket error: ${err.message}`);
+            });
+        }
+        catch (err) {
+            this.log("error", `uplink setup error: ${err.message}`);
+            if (!this.isDisposed) {
+                this.reconnectTimer = setTimeout(() => this.connect(), 3000);
+            }
+        }
+    }
+    close() {
+        this.isDisposed = true;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        if (this.pingTimer) {
+            clearInterval(this.pingTimer);
+            this.pingTimer = null;
+        }
+        for (const vSocket of this.virtualSockets.values()) {
+            vSocket.close(1000, "bridge-disposed");
+        }
+        this.virtualSockets.clear();
+        this.virtualConnections.clear();
+        if (this.ws) {
+            try {
+                this.ws.close(1000, "normal");
+            }
+            catch {
+                // ignore
+            }
+            this.ws = null;
+        }
+    }
+    isUplinkConnected() {
+        return this.isConnected;
+    }
+}

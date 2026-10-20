@@ -36,6 +36,7 @@ export declare class Bridge {
     private pending;
     private workspaces;
     private transport;
+    private gatewayUplink;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/security.md §17.2). */
     private adminToken;

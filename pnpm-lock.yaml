@@ -70,6 +70,9 @@ importers:
 
   packages/dsh-mobile-bridge:
     dependencies:
+      '@deepseek-ai/cosmokit':
+        specifier: ~1.8.6
+        version: 1.8.6
       '@deepseek-ai/schemastery':
         specifier: ^3.18.5
         version: 3.18.5
@@ -82,6 +85,28 @@ importers:
       ws:
         specifier: ^8.22.0
         version: 8.22.0
+
+  packages/gateway:
+    dependencies:
+      '@dsh-mobile/protocol':
+        specifier: workspace:*
+        version: link:../mobile-protocol
+      selfsigned:
+        specifier: ^5.5.0
+        version: 5.5.0
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.2
+      '@types/ws':
+        specifier: ^8.18.0
+        version: 8.18.2
+      typescript:
+        specifier: ^5.9.0
+        version: 5.9.3
 
   packages/mobile-protocol: {}
 

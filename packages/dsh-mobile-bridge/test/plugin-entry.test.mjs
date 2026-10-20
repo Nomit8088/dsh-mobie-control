@@ -29,7 +29,17 @@ const EDITABLE = [
 ];
 
 /** Fields deliberately left config-file-only (infrastructure). */
-const NOT_EDITABLE = ["host", "adminHost", "dataDir", "dshVersion", "pairTtlMs"];
+const NOT_EDITABLE = [
+  "host",
+  "adminHost",
+  "dataDir",
+  "dshVersion",
+  "pairTtlMs",
+  "gatewayUrl",
+  "gatewayPin",
+  "gatewayWorkerCredential",
+  "gatewayEnabled",
+];
 
 test("entry module exports no default, so Config is not shadowed", async () => {
   const namespace = await import(ENTRY);

@@ -39,6 +39,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
+    "@deepseek-ai/cosmokit": "~1.8.6",
     "@deepseek-ai/schemastery": "^3.18.5",
     "@dsh-mobile/protocol": "workspace:*",
     "selfsigned": "^5.5.0",

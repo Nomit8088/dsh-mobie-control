@@ -24,12 +24,11 @@ $env:JAVA_HOME = $JdkRoot
 $env:ANDROID_HOME = $SdkRoot
 $env:ANDROID_SDK_ROOT = $SdkRoot
 $env:EXPO_NO_TELEMETRY = '1'
-$env:PATH = "$JdkRoot\bin;$SdkRoot\platform-tools;$SdkRoot\cmdline-tools\latest\bin;$env:PATH"
+$env:PATH = "$JdkRoot\bin;$SdkRoot\platform-tools;$SdkRoot\cmdline-tools\latest\bin;$SdkRoot\cmake\3.22.1\bin;$env:PATH"
 
-$shimPath = Join-Path $repoRoot '.tmpp2-acceptance
-ative-realpath.cjs'
+$shimPath = Join-Path $repoRoot '.tmp\p2-acceptance\native-realpath.cjs'
 if (Test-Path $shimPath) {
-  $shimForward = $shimPath.Replace('', '/')
+  $shimForward = $shimPath.Replace('\', '/')
   $env:NODE_OPTIONS = "--require $shimForward"
   Write-Host "Injected Node realpath shim for pnpm junctions: $shimForward"
 }

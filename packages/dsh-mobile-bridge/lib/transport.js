@@ -62,6 +62,7 @@ export class MobileConnection {
     id;
     remoteIp;
     openedAt;
+    transportKind;
     generation = 0;
     state = "awaiting-hello";
     bindingId;
@@ -75,10 +76,11 @@ export class MobileConnection {
     transport;
     socket;
     now;
-    constructor(transport, socket, remoteIp, now) {
+    constructor(transport, socket, remoteIp, now, transportKind = "lan") {
         this.transport = transport;
         this.socket = socket;
         this.now = now;
+        this.transportKind = transportKind;
         this.id = "conn_" + Math.random().toString(36).slice(2, 10);
         this.remoteIp = remoteIp;
         this.openedAt = now();
@@ -88,7 +90,7 @@ export class MobileConnection {
         void this.beginChallenge();
     }
     async beginChallenge() {
-        const challenge = await createChallenge(this.transport.hostIdentity, this.transport.hostId, "lan", this.now());
+        const challenge = await createChallenge(this.transport.hostIdentity, this.transport.hostId, this.transportKind, this.now());
         this.challenge = challenge.state;
         this.challengeTimer = setTimeout(() => {
             if (this.state === "awaiting-hello")
@@ -101,7 +103,7 @@ export class MobileConnection {
             nonce: challenge.state.nonce,
             issuedAt: challenge.state.issuedAt,
             expiresAt: challenge.state.expiresAt,
-            transport: { kind: "lan" },
+            transport: { kind: this.transportKind },
             hostProof: challenge.hostProof,
         });
         this.send(frame);
@@ -170,7 +172,7 @@ export class MobileConnection {
             role: "operator",
             authEpoch: auth.binding.authEpoch,
             certificateExpiresAt: auth.certificateExpiresAt,
-            authMode: "lan-local",
+            authMode: this.transportKind === "relay" ? "gateway-managed" : "lan-local",
         };
         this.send(makeHelloOk({
             hostBootId: this.transport.hostBootId,
@@ -215,7 +217,7 @@ export class MobileConnection {
             return false;
         }
         this.pendingFrames += 1;
-        if (this.pendingFrames > OUTBOUND_BUFFER_MAX_FRAMES || this.socket.bufferedAmount > OUTBOUND_BUFFER_MAX_BYTES) {
+        if (this.pendingFrames > OUTBOUND_BUFFER_MAX_FRAMES || (this.socket.bufferedAmount ?? 0) > OUTBOUND_BUFFER_MAX_BYTES) {
             this.pendingFrames -= 1;
             this.closeWithError(new BridgeError("transport/backpressure"));
             return false;
@@ -324,6 +326,12 @@ export class MobileTransport {
     }
     activeConnectionsForBinding(bindingId) {
         return [...this.connections].filter((connection) => connection.state === "ready" && connection.bindingId === bindingId);
+    }
+    registerVirtualConnection(socket, remoteIp = "gateway-relay", transportKind = "relay") {
+        const connection = new MobileConnection(this, socket, remoteIp, this.now, transportKind);
+        this.connections.add(connection);
+        socket.on("close", () => this.connections.delete(connection));
+        return connection;
     }
     async start() {
         const { certPem, keyPem } = this.deps.tls;

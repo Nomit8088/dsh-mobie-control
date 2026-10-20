@@ -87,6 +87,14 @@ export const Config = z.object({
     .default(false)
     .description("上面的目录不存在时自动创建；关闭时报错而不是静默降级。")
     .volatile(),
+  /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443). */
+  gatewayUrl: z.string(),
+  /** P3 self-hosted Gateway SPKI pin (base64url). */
+  gatewayPin: z.string(),
+  /** Gateway worker credential. */
+  gatewayWorkerCredential: z.string(),
+  /** Enable outbound Gateway uplink connection. */
+  gatewayEnabled: z.boolean().default(false),
 });
 
 export type BridgeConfigSchema = ReturnType<typeof Config>;

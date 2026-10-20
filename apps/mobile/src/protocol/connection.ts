@@ -28,12 +28,16 @@ import {
   b64urlEncode,
   frameByteLength,
   hostProofContext,
+  relayProofContext,
   type AnswerValue,
   type ApprovalRequestFrame,
   type AssistantFrame,
   type BindingRevokedFrame,
   type ByeFrame,
   type ChallengeFrame,
+  type RelayChallengeFrame,
+  type RelayHelloFrame,
+  type RelayHelloOkFrame,
   type ErrorFrame,
   type EventFrame,
   type HelloFrame,
@@ -166,11 +170,21 @@ export interface ConnectionOptions {
   /** ±20% ping jitter source, injectable for determinism (§2.5). */
   random?: () => number;
   handshakeTimeoutMs?: number;
+  /** P3: transport kind (defaults to "lan") */
+  transportKind?: "lan" | "relay";
+  /** P3: relay parameters when transportKind is "relay" */
+  relayParams?: {
+    gatewayUrl: string;
+    gatewayPin: string;
+    sessionToken: string;
+  };
 }
 
 /** Server→client frames; kept in one union for the onFrame tap. */
 export type ServerFrame =
   | ChallengeFrame
+  | RelayChallengeFrame
+  | RelayHelloOkFrame
   | HelloOkFrame
   | PongFrame
   | ResFrame
@@ -275,6 +289,7 @@ function certificateFailureCode(reason: CertificateFailure | undefined): string 
  */
 export class ProtocolConnection {
   readonly binding: HostBinding;
+  readonly transportKind: "lan" | "relay";
   private readonly options: ConnectionOptions;
   private readonly transport: PinnedTransport;
   private readonly crypto: DeviceCrypto;
@@ -316,6 +331,7 @@ export class ProtocolConnection {
   constructor(options: ConnectionOptions) {
     this.options = options;
     this.binding = options.binding;
+    this.transportKind = options.transportKind ?? "lan";
     this.transport = options.transport;
     this.crypto = options.crypto;
     this.callbacks = options.callbacks ?? {};
@@ -404,7 +420,14 @@ export class ProtocolConnection {
     }, this.handshakeTimeoutMs);
     unrefTimer(this.handshakeTimer);
     try {
-      this.socket = this.transport.openSocket(this.binding.wsUrl, this.binding.tlsFp, {
+      const targetUrl = this.transportKind === "relay"
+        ? `${this.options.relayParams!.gatewayUrl.replace(/\/+$/, "")}/v1/connect`
+        : this.binding.wsUrl;
+      const targetPin = this.transportKind === "relay"
+        ? this.options.relayParams!.gatewayPin
+        : this.binding.tlsFp;
+
+      this.socket = this.transport.openSocket(targetUrl, targetPin, {
         onOpen: () => this.handleSocketOpen(),
         onText: (text) => this.handleSocketText(text),
         onClose: (code, reason) => this.handleSocketClose(code, reason),
@@ -466,6 +489,15 @@ export class ProtocolConnection {
 
   private dispatchFrame(frame: ServerFrame): void {
     switch (frame.t) {
+      case "relay/challenge":
+        void this.handleRelayChallenge(frame as RelayChallengeFrame).catch((error: unknown) => {
+          if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
+          else this.failHandshake(new ClientProtocolError("protocol/bad-frame", errorText(error), { retryable: false }), 4003);
+        });
+        return;
+      case "relay/hello_ok":
+        this.handleRelayHelloOk(frame as RelayHelloOkFrame);
+        return;
       case "challenge":
         void this.handleChallenge(frame).catch((error: unknown) => {
           if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
@@ -522,6 +554,44 @@ export class ProtocolConnection {
     }
   }
 
+  private async handleRelayChallenge(challenge: RelayChallengeFrame): Promise<void> {
+    if (this.state !== "handshaking") {
+      throw new ClientProtocolError("protocol/bad-frame", "relay/challenge received outside the handshake", { retryable: false });
+    }
+    const relayParams = this.options.relayParams;
+    if (!relayParams) {
+      throw new ClientProtocolError("protocol/transport-mismatch", "missing relayParams for relay connection", { retryable: false });
+    }
+    const identity = this.identity;
+    if (!identity) {
+      throw new ClientProtocolError("auth/device-key-unavailable", "设备身份尚未加载", { retryable: false });
+    }
+
+    const context = relayProofContext(
+      challenge.nonce,
+      challenge.gatewayId,
+      this.binding.hostId,
+      identity.deviceId,
+      this.binding.bindingId
+    );
+    const sig = await this.crypto.signText(context);
+
+    this.sendFrame({
+      t: "relay/hello",
+      v: PROTOCOL_VERSION,
+      sessionToken: relayParams.sessionToken,
+      hostId: this.binding.hostId,
+      deviceId: identity.deviceId,
+      bindingId: this.binding.bindingId,
+      proof: { alg: "Ed25519", sig },
+    });
+  }
+
+  private handleRelayHelloOk(helloOk: RelayHelloOkFrame): void {
+    if (this.state !== "handshaking") return;
+    this.log("relay/hello_ok: route=" + helloOk.route.hostId + " linkId=" + helloOk.route.linkId);
+  }
+
   private async handleChallenge(challenge: ChallengeFrame): Promise<void> {
     if (this.state !== "handshaking") {
       throw new ClientProtocolError("protocol/bad-frame", "challenge received outside the handshake", { retryable: false });
@@ -537,9 +607,9 @@ export class ProtocolConnection {
         retryable: false,
       });
     }
-    if (!isRecord(challenge.transport) || challenge.transport.kind !== "lan") {
+    if (!isRecord(challenge.transport) || challenge.transport.kind !== this.transportKind) {
       const kind = isRecord(challenge.transport) ? String(challenge.transport.kind) : "missing";
-      throw new ClientProtocolError("protocol/transport-mismatch", "当前绑定要求 LAN 传输，但 bridge 声明 " + kind, {
+      throw new ClientProtocolError("protocol/transport-mismatch", `当前绑定要求 ${this.transportKind} 传输，但 bridge 声明 ` + kind, {
         retryable: false,
       });
     }
@@ -560,7 +630,7 @@ export class ProtocolConnection {
       hostId: this.binding.hostId,
       deviceId: identity.deviceId,
       devicePubKey: identity.publicKeyB64url,
-      tlsFp: this.binding.tlsFp,
+      tlsFp: this.transportKind === "relay" ? undefined : this.binding.tlsFp,
       now: this.now(),
     });
     if (!verification.ok) {
@@ -568,7 +638,7 @@ export class ProtocolConnection {
         retryable: false,
       });
     }
-    const hostProofContextText = hostProofContext(challenge.nonce, challenge.hostId, "lan");
+    const hostProofContextText = hostProofContext(challenge.nonce, challenge.hostId, this.transportKind);
     const hostProofOk = await this.crypto.verifyText(this.binding.hostPubKey, hostProofContextText, challenge.hostProof.sig);
     if (!hostProofOk) {
       throw new ClientProtocolError(
@@ -683,7 +753,7 @@ export class ProtocolConnection {
         throw new ClientProtocolError("protocol/unsupported-capability", "bridge 未启用必需能力 " + required, { retryable: false });
       }
     }
-    if (frame.binding.authMode !== "lan-local") {
+    if (this.transportKind === "lan" && frame.binding.authMode !== "lan-local") {
       // P1 LAN bindings are lan-local; gateway-managed leases are P3 (§3.3.3).
       throw new ClientProtocolError("protocol/unsupported-capability", "当前版本不支持 authMode=" + String(frame.binding.authMode), {
         retryable: false,
@@ -737,7 +807,7 @@ export class ProtocolConnection {
   // Socket lifecycle
   // -------------------------------------------------------------------------
 
-  private sendFrame(frame: HelloFrame | ReqFrame | ByeFrame | { t: "ping"; at: number }): void {
+  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | { t: "ping"; at: number }): void {
     const socket = this.socket;
     if (socket === undefined || this.state === "closed") {
       throw new ClientProtocolError("transport/closed", "connection is not open", { retryable: true });

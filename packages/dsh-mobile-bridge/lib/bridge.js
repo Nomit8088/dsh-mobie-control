@@ -24,6 +24,7 @@ import { BridgeStore, identityFromStored, newStoreData } from "./store.js";
 import { generateTlsMaterial, localLanAddresses, pickLanAddress, validateTlsMaterial } from "./tls.js";
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
+import { GatewayUplinkClient } from "./gateway-uplink.js";
 function asObject(value) {
     if (typeof value !== "object" || value === null || Array.isArray(value))
         throw new BridgeError("protocol/args-invalid");
@@ -91,6 +92,7 @@ export class Bridge {
     pending;
     workspaces;
     transport;
+    gatewayUplink;
     admin;
     /** Bearer token guarding every /admin/* route (docs/security.md §17.2). */
     adminToken = "";
@@ -279,6 +281,37 @@ export class Bridge {
         const pairingInfo = await this.issuePairing();
         this.log("info", "P1 bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
         this.log("info", "pairing code issued (not logged; read it from the loopback admin API /admin/pair/new), expires " + new Date(pairingInfo.expiresAt).toISOString());
+        if (this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin && this.transport) {
+            this.gatewayUplink = new GatewayUplinkClient({
+                gatewayUrl: this.config.gatewayUrl,
+                gatewayPin: this.config.gatewayPin,
+                workerCredential: this.config.gatewayWorkerCredential,
+                transport: this.transport,
+                getSyncBindings: () => {
+                    const data = this.store?.current;
+                    if (!data)
+                        return [];
+                    const out = [];
+                    for (const b of Object.values(data.bindings)) {
+                        const dev = data.devices[b.deviceId];
+                        if (dev) {
+                            out.push({
+                                bindingId: b.bindingId,
+                                deviceId: b.deviceId,
+                                devicePubKey: dev.publicKey,
+                                deviceName: dev.name ?? undefined,
+                                role: "operator",
+                                authEpoch: b.authEpoch,
+                                revokedAt: b.revokedAt,
+                            });
+                        }
+                    }
+                    return out;
+                },
+                log: (level, msg) => this.log(level, msg),
+            });
+            this.gatewayUplink.start();
+        }
     }
     async initializeStore() {
         await mkdir(this.dataDir, { recursive: true });
@@ -723,6 +756,7 @@ export class Bridge {
             clearTimeout(this.ownerRetryTimer);
         if (this.maintenanceTimer !== undefined)
             clearInterval(this.maintenanceTimer);
+        this.gatewayUplink?.close();
         await this.owner?.stop().catch(() => undefined);
         await this.transport?.stop().catch(() => undefined);
         await this.admin?.stop().catch(() => undefined);
