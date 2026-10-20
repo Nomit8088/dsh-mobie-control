@@ -4,8 +4,9 @@
  * raw durable events + assistant frames without changing seq/type
  * (docs/protocol.md §5–§6).
  */
-import { BridgeError, toWireError } from "../../mobile-protocol/src/errors.ts";
 import {
+  BridgeError,
+  toWireError,
   makeAssistantFrame,
   makeEventFrame,
   makeSubEnd,
@@ -14,8 +15,10 @@ import {
   type OutboundFrame,
   type RawSessionEvent,
   type ResFrame,
-} from "../../mobile-protocol/src/frames.ts";
-import type { SessionRecord, SessionSnapshot, SessionSummary } from "../../mobile-protocol/src/methods.ts";
+  type SessionRecord,
+  type SessionSnapshot,
+  type SessionSummary,
+} from "@dsh-mobile/protocol";
 
 export interface MobileSink {
   readonly id: string;
@@ -40,6 +43,16 @@ export interface SessionServiceOptions {
   maxMessages?: number;
   requestTimeoutMs?: number;
   onSessionEvent?: (sessionId: string, event: RawSessionEvent) => void;
+  /**
+   * Session → Workspace ownership (protocol §5.8). Absent when the host composes
+   * no workspace controller; the summary then simply carries no `workspaceId`.
+   */
+  workspaceOwnership?: () => Map<string, string>;
+  /**
+   * Archived session ids hidden from the phone (protocol §5.8.2). Read-side only:
+   * v1 exposes no archive verb.
+   */
+  archivedSessionIds?: () => readonly string[];
 }
 
 interface Subscription {
@@ -54,6 +67,10 @@ interface Subscription {
 function requestSignal(ms: number): AbortSignal {
   return AbortSignal.timeout(ms);
 }
+
+/** Bounds for bridge-owned settlement-evidence follows (see watchInternal). */
+const INTERNAL_WATCH_TTL_MS = 10 * 60_000;
+const MAX_INTERNAL_WATCHES = 16;
 
 const KNOWN_SESSION_CODES = new Set([
   "session/not-found",
@@ -81,11 +98,37 @@ export function mapUpstreamError(error: unknown): BridgeError {
 }
 
 /**
+ * Create-specific mapping: the Workspace verbs a create can fail through must
+ * stay distinguishable on the phone (protocol §5.9.3), because each one needs a
+ * different user action — refresh workspaces, fix host config, or nothing.
+ */
+export function mapCreateError(error: unknown): BridgeError {
+  const candidate = error as { code?: unknown; details?: unknown; message?: unknown };
+  const message = typeof candidate?.message === "string" ? candidate.message : String(error);
+  switch (candidate?.code) {
+    case "workspace/not-found":
+      return new BridgeError("workspace/not-found", message, asDetails(candidate.details));
+    case "session/workspace-attach-failed":
+      // The session exists but was not accounted: the phone must be able to say
+      // "created, but it landed in Ungrouped" instead of "create failed".
+      return new BridgeError("workspace/attach-failed", message, asDetails(candidate.details));
+    case "gateway/bad-request":
+      return new BridgeError("protocol/args-invalid", message);
+    default:
+      return mapUpstreamError(error);
+  }
+}
+
+function asDetails(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+/**
  * Map one host SessionSummary row to the mobile/v1 projection. Only the title
  * is kept from the official projection block: the full projection hints make a
  * 70-session list exceed the 1 MiB bridge->mobile frame budget.
  */
-export function mapSessionSummary(row: Record<string, unknown>): SessionSummary {
+export function mapSessionSummary(row: Record<string, unknown>, workspaceId?: string): SessionSummary {
   const rawProjections = row.projections as { kind?: unknown; asOfSeq?: unknown; values?: Record<string, unknown> } | undefined;
   const title = rawProjections?.values?.title;
   const projections = rawProjections === undefined
@@ -105,6 +148,7 @@ export function mapSessionSummary(row: Record<string, unknown>): SessionSummary 
     ...(row.origin === undefined ? {} : { origin: row.origin }),
     ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}),
     ...(typeof row.agentAvailable === "boolean" ? { agentAvailable: row.agentAvailable } : {}),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(projections === undefined ? {} : { projections: projections as Record<string, unknown> }),
   };
 }
@@ -138,6 +182,8 @@ export class SessionService {
   private subscriptionCounter = 0;
   private readonly inFlightPrompts = new Map<string, { contentHash: string; promise: Promise<{ accepted: true }> }>();
   private readonly recentPrompts = new Map<string, { contentHash: string; expiresAt: number }>();
+  /** Bridge-owned follow streams used only for settlement evidence (§7.5). */
+  private readonly internalWatches = new Map<string, { abort: AbortController; expiresAt: number }>();
 
   constructor(controller: SessionControllerLike, options: SessionServiceOptions = {}) {
     this.controller = controller;
@@ -152,33 +198,71 @@ export class SessionService {
     return this.options.requestTimeoutMs ?? 15_000;
   }
 
+  /** Sessions hidden from the phone: archived plus subagent children (protocol §5.8.2). */
+  private isVisible(summary: SessionSummary): boolean {
+    if (summary.origin === "subagent") return false;
+    const archived = this.options.archivedSessionIds?.();
+    if (archived !== undefined && archived.includes(summary.sessionId)) return false;
+    return true;
+  }
+
+  private mapVisible(row: Record<string, unknown>): SessionSummary | undefined {
+    const summary = mapSessionSummary(row, this.options.workspaceOwnership?.().get(String(row.sessionId)));
+    return this.isVisible(summary) ? summary : undefined;
+  }
+
   async list(): Promise<{ items: SessionSummary[] }> {
     try {
       const value = await this.controller.list({}, requestSignal(this.timeoutMs));
-      return { items: (value.items ?? []).map(mapSessionSummary) };
+      const items: SessionSummary[] = [];
+      for (const row of value.items ?? []) {
+        const mapped = this.mapVisible(row as unknown as Record<string, unknown>);
+        if (mapped !== undefined) items.push(mapped);
+      }
+      return { items };
     } catch (error) {
       throw mapUpstreamError(error);
     }
+  }
+
+  /** Visible sessions only — the source for `workspace/list` counts (§5.8.1). */
+  async listVisible(): Promise<SessionSummary[]> {
+    return (await this.list()).items;
   }
 
   async search(args: { query: string }): Promise<{ items: SessionSummary[]; hasMore: boolean }> {
     try {
       const value = await this.controller.search({ query: args.query }, requestSignal(this.timeoutMs));
-      return { items: (value.items ?? []).map((item) => mapSessionSummary(item as unknown as Record<string, unknown>)), hasMore: value.hasMore };
+      const items: SessionSummary[] = [];
+      for (const item of value.items ?? []) {
+        const mapped = this.mapVisible(item as unknown as Record<string, unknown>);
+        if (mapped !== undefined) items.push(mapped);
+      }
+      return { items, hasMore: value.hasMore };
     } catch (error) {
       throw mapUpstreamError(error);
     }
   }
 
-  async create(args: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }> {
+  async create(args: { workspaceId?: string; cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string; workspaceId?: string }> {
+    if (args.workspaceId !== undefined && args.cwd !== undefined) {
+      // Official create rejects both (implementation-facts.md §L3); fail locally
+      // so the phone gets protocol/args-invalid instead of a gateway/bad-request.
+      throw new BridgeError("protocol/args-invalid", "workspaceId and cwd are mutually exclusive");
+    }
     try {
       const request: Record<string, unknown> = {};
+      if (args.workspaceId !== undefined) request.workspaceId = args.workspaceId;
       if (args.cwd !== undefined) request.cwd = args.cwd;
       if (args.agentPreset !== undefined) request.agentPreset = args.agentPreset;
       const value = await this.controller.create(request);
-      return value.agentPreset === undefined ? { sessionId: value.sessionId } : { sessionId: value.sessionId, agentPreset: value.agentPreset };
+      return {
+        sessionId: value.sessionId,
+        ...(value.agentPreset === undefined ? {} : { agentPreset: value.agentPreset }),
+        ...(args.workspaceId === undefined ? {} : { workspaceId: args.workspaceId }),
+      };
     } catch (error) {
-      throw mapUpstreamError(error);
+      throw mapCreateError(error);
     }
   }
 
@@ -406,6 +490,70 @@ export class SessionService {
     this.subscriptions.delete(subId);
     subscription.conn.send(makeSubEnd({ subId, reason: "unsubscribed" }));
     return {};
+  }
+
+  /**
+   * Forward one session's durable events to the bridge itself, with no phone
+   * subscriber attached. Settlement evidence (`approval/decided`, `tool/result`,
+   * user-question replies) lives in the session log, so a desktop-side answer is
+   * only observable when somebody is following that session (protocol §7.5).
+   *
+   * Idempotent and self-limiting: at most `MAX_INTERNAL_WATCHES` sessions are
+   * followed, each for `INTERNAL_WATCH_TTL_MS`, and the sink drops every frame
+   * after feeding `onSessionEvent`.
+   */
+  async watchInternal(sessionId: string): Promise<void> {
+    const existing = this.internalWatches.get(sessionId);
+    if (existing !== undefined) {
+      existing.expiresAt = Date.now() + INTERNAL_WATCH_TTL_MS;
+      return;
+    }
+    if (this.internalWatches.size >= MAX_INTERNAL_WATCHES) {
+      // Evict the watch closest to expiry rather than refusing: the newest
+      // pending is the one the user is about to act on.
+      let oldestKey: string | undefined;
+      let oldest = Number.POSITIVE_INFINITY;
+      for (const [key, watch] of this.internalWatches) {
+        if (watch.expiresAt < oldest) {
+          oldest = watch.expiresAt;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey !== undefined) this.stopInternalWatch(oldestKey);
+    }
+    const abort = new AbortController();
+    const sink: MobileSink = {
+      id: "internal:" + sessionId,
+      send: () => true,
+    };
+    this.internalWatches.set(sessionId, { abort, expiresAt: Date.now() + INTERNAL_WATCH_TTL_MS });
+    try {
+      await this.subscribe(sink, { sessionId, assistantStream: false, maxMessages: 1 });
+    } catch (error) {
+      this.internalWatches.delete(sessionId);
+      throw mapUpstreamError(error);
+    }
+  }
+
+  private stopInternalWatch(sessionId: string): void {
+    const watch = this.internalWatches.get(sessionId);
+    if (watch === undefined) return;
+    watch.abort.abort();
+    this.internalWatches.delete(sessionId);
+    for (const [subId, subscription] of [...this.subscriptions]) {
+      if (subscription.conn.id === "internal:" + sessionId) {
+        subscription.abort.abort();
+        this.subscriptions.delete(subId);
+      }
+    }
+  }
+
+  /** Drop expired internal watches (called by the bridge maintenance timer). */
+  maintainInternalWatches(): void {
+    const now = Date.now();
+    for (const [sessionId, watch] of [...this.internalWatches]) {
+      if (watch.expiresAt <= now) this.stopInternalWatch(sessionId);
+    }
   }
 
   closeConnection(connId: string): void {

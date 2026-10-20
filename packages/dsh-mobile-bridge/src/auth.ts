@@ -3,11 +3,20 @@
  * The bridge is the local authorization authority; the binding record in the
  * store is the source of truth for epoch and revocation.
  */
-import { CHALLENGE_TTL_MS, PROTOCOL_VERSION } from "../../mobile-protocol/src/constants.ts";
-import { BridgeError } from "../../mobile-protocol/src/errors.ts";
-import { authProofContext, hostProofContext, signText, verifyText, type Ed25519Identity } from "../../mobile-protocol/src/sign.ts";
-import { b64urlDecode, b64urlEncode, randomBytes } from "../../mobile-protocol/src/util.ts";
-import type { HelloFrame } from "../../mobile-protocol/src/frames.ts";
+import {
+  CHALLENGE_TTL_MS,
+  PROTOCOL_VERSION,
+  BridgeError,
+  authProofContext,
+  hostProofContext,
+  signText,
+  verifyText,
+  b64urlDecode,
+  b64urlEncode,
+  randomBytes,
+  type Ed25519Identity,
+  type HelloFrame,
+} from "@dsh-mobile/protocol";
 import type { StoreData, StoredBinding, StoredDevice } from "./store.ts";
 
 export interface ChallengeState {

@@ -1,0 +1,92 @@
+/**
+ * Schemastery declaration of every configuration field the bridge accepts.
+ *
+ * Two reasons this file exists:
+ *
+ * 1. `@deepseek-ai/dsh-settings` builds its configuration forms from
+ *    `entry.fiber.runtime.Config` (`dsh-settings/lib/index.js`: `schema(entry)`).
+ *    A plugin that declares no schema gets no namespace, therefore no Plugins
+ *    page — so the Web configuration page shipped in `client/index.js` depends
+ *    on this export.
+ * 2. Only fields marked `.volatile()` are projected into a form
+ *    (`volatileForm(schema)`). Everything else stays config-file-only, which is
+ *    deliberate for infrastructure fields (`host`, `adminHost`, `dataDir`).
+ *
+ * `cordis.patch.yml` carries the defaults for the browser surface; the values
+ * here are the *documented* defaults the form shows before a user override.
+ * Keep this schema and {@link BridgeConfig} in step: `Config` must accept every
+ * key the bridge understands, or a valid patch file stops loading.
+ */
+import z from "@deepseek-ai/schemastery";
+
+export const Config = z.object({
+  /**
+   * Concrete local address to bind. Left unset the bridge picks the first
+   * non-internal IPv4. Not volatile: a wrong value takes the host off the LAN.
+   */
+  host: z.string(),
+  /** TLS listener port for the phone-facing `mobile/v1` WebSocket. */
+  port: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(65535)
+    .default(3780)
+    .description("手机连接的端口（TLS/WSS）。修改后需要重启 DSH 才会生效。")
+    .volatile(),
+  /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
+  hostName: z
+    .string()
+    .description("电脑在手机上显示的名称。留空则使用「DSH Host」。")
+    .volatile(),
+  /** Directory holding bridge-state.json and admin.token. */
+  dataDir: z.string(),
+  /** Admin listener address; loopback by default and never exposed on the LAN. */
+  adminHost: z.string(),
+  /** Admin listener port for the loopback management surface. */
+  adminPort: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(65535)
+    .default(3781)
+    .description("本机管理页面端口（仅 127.0.0.1）。修改后需要重启 DSH 才会生效。")
+    .volatile(),
+  /** Pairing code lifetime. */
+  pairTtlMs: z.number().step(1).min(1000),
+  /** Message window used for session subscribe and history. */
+  maxMessages: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(1000)
+    .default(50)
+    .description("聊天历史一次拉取的消息条数。")
+    .volatile(),
+  /** Per-message outbound backpressure budget. */
+  outboundMaxBytes: z
+    .number()
+    .step(1)
+    .min(1024)
+    .description("单条外发帧的字节上限；超过会断开连接让手机重新同步。")
+    .volatile(),
+  /** DSH version reported in host descriptors. */
+  dshVersion: z.string(),
+  /**
+   * Directory whose Workspace new phone sessions join by default. Volatile so
+   * it can be pointed at a real checkout from the Web page without editing the
+   * profile patch by hand.
+   */
+  defaultWorkspacePath: z
+    .string()
+    .description("手机新建会话默认加入的 Workspace 目录（留空则不分组）。")
+    .volatile(),
+  /** Create `defaultWorkspacePath` when it does not exist. */
+  ensureDefaultWorkspace: z
+    .boolean()
+    .default(false)
+    .description("上面的目录不存在时自动创建；关闭时报错而不是静默降级。")
+    .volatile(),
+});
+
+export type BridgeConfigSchema = ReturnType<typeof Config>;

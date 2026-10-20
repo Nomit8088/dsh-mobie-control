@@ -13,18 +13,22 @@
  *    projection; they settle from the ask_user_question tool/result answers
  *    event when a subscription forwards it, otherwise they close unconfirmed.
  */
-import { BridgeError } from "../../mobile-protocol/src/errors.ts";
 import {
+  BridgeError,
   makeApprovalFrame,
   makeInteractionClosed,
   makeQuestionFrame,
+  type AnswerValue,
   type InteractionClosedFrame,
   type OutboundFrame,
+  type PendingItem,
+  type QuestionAnswerItem,
   type QuestionItem,
   type QuestionPhase,
   type RawSessionEvent,
-} from "../../mobile-protocol/src/frames.ts";
-import type { AnswerValue, PendingItem, QuestionAnswerItem, RespondValue } from "../../mobile-protocol/src/methods.ts";
+  type RespondValue,
+  type SessionRecord,
+} from "@dsh-mobile/protocol";
 import type { MobileSink } from "./sessions.ts";
 import { SessionService } from "./sessions.ts";
 import type { OwnerEventClient, WaterfallFrame } from "./owner-client.ts";
@@ -69,6 +73,18 @@ export interface PendingManagerDeps {
   broadcast(frame: OutboundFrame): void;
   sendTo(connection: MobileSink, frame: OutboundFrame): void;
   log(level: "info" | "warn" | "error", message: string): void;
+  /**
+   * Session → Workspace id, so a pending card can be grouped/filtered by
+   * Workspace like the session list (protocol §5.8). Optional: hosts without a
+   * workspace controller simply omit the field.
+   */
+  workspaceIdForSession?: (sessionId: string) => string | undefined;
+  /**
+   * Ensure the bridge is forwarding durable events for this session, so an
+   * answer given elsewhere (desktop web) can still be resolved to a real
+   * outcome through `approval/decided` / `tool/result` (protocol §7.5).
+   */
+  watchSession?: (sessionId: string) => void;
   now?: () => number;
   retentionMs?: number;
   /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */
@@ -124,6 +140,21 @@ function parseAnswers(value: unknown): QuestionAnswerItem[] | undefined {
     });
   }
   return out;
+}
+
+/**
+ * Find the durable `approval/decided {id, outcome}` matching an audit id inside
+ * a page of session records. Returns the outcome value when present.
+ */
+function findDecidedOutcome(records: readonly SessionRecord[], auditId: string): unknown {
+  for (const record of records) {
+    const event = record.event;
+    if (event?.type !== "approval/decided") continue;
+    const data = event.data as { id?: unknown; outcome?: unknown } | undefined;
+    if (data === undefined || data.id !== auditId) continue;
+    return data.outcome;
+  }
+  return undefined;
 }
 
 /** One mobile pending identity per occurrence. */
@@ -217,6 +248,10 @@ export class PendingManager {
         return;
       }
     }
+    // Ask the bridge to forward this session's durable events. Settlement
+    // evidence lives in the session log, so without this an answer given on the
+    // desktop would only ever surface as `closed-unconfirmed` (protocol §7.5).
+    this.deps.watchSession?.(sessionId);
     const request = frame.request;
     if (isApproval) {
       const record: PendingRecord = {
@@ -284,8 +319,49 @@ export class PendingManager {
     if (record.kind === "question") {
       const settled = await this.trySettleQuestionFromProjection(record);
       if (settled || !this.live.has(record.pendingId)) return;
+    } else {
+      // An approval answered elsewhere settles from the durable
+      // approval/asked+approval/decided pair (§7.5.1). Give the forwarded
+      // session events one more chance before closing without an outcome.
+      const settled = await this.settleApprovalFromSessionEvents(record);
+      if (settled || !this.live.has(record.pendingId)) return;
     }
     if (this.live.has(record.pendingId)) this.close(record, reason, options);
+  }
+
+  /**
+   * Last-chance read of the session log for an approval's durable decision.
+   *
+   * The desktop may have answered while the phone was idle, in which case the
+   * `approval/decided` event predates our subscription. Reading the tail of the
+   * session through `session/history` is cold-safe and does not activate an Agent
+   * (implementation-facts.md §A5), so this is safe to do on the close path.
+   */
+  private async settleApprovalFromSessionEvents(record: PendingRecord): Promise<boolean> {
+    if (record.kind !== "approval") return false;
+    const tracked = [...this.asked.values()].find(
+      (entry) =>
+        entry.sessionId === record.sessionId &&
+        (record.callId === undefined || entry.callId === record.callId) &&
+        (record.toolName === undefined || entry.toolName === record.toolName),
+    );
+    if (tracked === undefined) return false;
+    try {
+      const page = await this.deps.sessions.page({
+        sessionId: record.sessionId,
+        throughSeq: Number.MAX_SAFE_INTEGER,
+        maxMessages: 50,
+      });
+      const decided = findDecidedOutcome(page.records, tracked.id);
+      if (decided === undefined) return false;
+      this.asked.delete(tracked.id);
+      // The phone did not answer this one: mark it external so the UI can say
+      // "handled on another client" alongside the recovered outcome.
+      this.settle(record, decided, "durable", { external: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async respond(
@@ -483,6 +559,8 @@ export class PendingManager {
   }
 
   listItem(record: PendingRecord): PendingItem {
+    const workspaceId = this.workspaceIdOf(record);
+    const workspacePart = workspaceId === undefined ? {} : { workspaceId };
     if (record.kind === "approval") {
       return {
         kind: "approval",
@@ -496,6 +574,7 @@ export class PendingManager {
         createdAt: record.createdAt,
         ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
         answerable: record.answerable,
+        ...workspacePart,
       };
     }
     return {
@@ -510,7 +589,13 @@ export class PendingManager {
       createdAt: record.createdAt,
       ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
       answerable: record.answerable,
+      ...workspacePart,
     };
+  }
+
+  /** Owning Workspace for a pending's session; undefined = Ungrouped / no workspace support. */
+  private workspaceIdOf(record: PendingRecord): string | undefined {
+    return this.deps.workspaceIdForSession?.(record.sessionId);
   }
 
   list(): { revision: number; items: PendingItem[] } {
@@ -610,6 +695,8 @@ export class PendingManager {
   }
 
   private frameFor(record: PendingRecord): OutboundFrame | undefined {
+    const workspaceId = this.workspaceIdOf(record);
+    const workspacePart = workspaceId === undefined ? {} : { workspaceId };
     if (record.kind === "approval") {
       return makeApprovalFrame({
         pendingId: record.pendingId,
@@ -622,6 +709,7 @@ export class PendingManager {
         createdAt: record.createdAt,
         ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
         answerable: record.answerable,
+        ...workspacePart,
       });
     }
     return makeQuestionFrame({
@@ -635,6 +723,7 @@ export class PendingManager {
       createdAt: record.createdAt,
       ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
       answerable: record.answerable,
+      ...workspacePart,
     });
   }
 
@@ -643,7 +732,12 @@ export class PendingManager {
     if (frame !== undefined) this.deps.broadcast(frame);
   }
 
-  private settle(record: PendingRecord, value: unknown, source: "durable" | "bridge"): void {
+  private settle(
+    record: PendingRecord,
+    value: unknown,
+    source: "durable" | "bridge",
+    options: { external?: boolean } = {},
+  ): void {
     if (record.settleTimer !== undefined) {
       clearTimeout(record.settleTimer);
       record.settleTimer = undefined;
@@ -657,7 +751,7 @@ export class PendingManager {
     record.outcomeSource = source;
     record.settledAt = this.now();
     record.answerable = false;
-    this.close(record, "settled", { external: false });
+    this.close(record, "settled", { external: options.external === true });
   }
 
   /** Revoke pendings answered by a binding, and notify that binding's sockets about the rest. */

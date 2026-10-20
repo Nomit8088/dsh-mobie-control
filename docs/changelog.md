@@ -9,6 +9,357 @@
 
 ---
 
+---
+
+## 2026-10-20 · 插件打包化 + DSH Web 配置页 + 设备管理页 + admin token
+
+- 日期：2026-10-20（Asia/Shanghai）
+- 范围：`packages/mobile-protocol`（构建产物）、`packages/dsh-mobile-bridge`（bundle 元数据、
+  `cordis.patch.yml`、`config.ts`、`client/index.js`、`admin.ts`/`admin-html.ts`/`admin-token.ts`）、
+  `tools/bridge-probe`、`tools/mobile-e2e`、docs
+- 触发：用户「当前 web 是不是还没有配套的设置页面?」→「都做」
+
+### 能力变化（不是文件清单）
+
+1. **插件可安装、可自动识别**：`@dsh-mobile/bridge` 之前是 `private: true` + `main: ./src/index.ts`，
+   按包名装进 profile 会在加载时 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`。现在：
+   - 去掉 `private`，加 `engines.dsh`（`>=0.2.1-rc.2 <0.3.0`）、`dsh.bundle.patch`、`files`、`main: lib/index.js`；
+   - `packages/mobile-protocol` 产出 `lib/*.js + *.d.ts`（`rewriteRelativeImportExtensions`），
+     bridge 的 32 处相对 import 改为 `@dsh-mobile/protocol` 包名；
+   - **实测**：`dsh plugin --profile web add <path>` → 无 warning、`dsh.profile.bundles` 自动出现
+     `@dsh-mobile/bridge`、`--dump-config` 出现 `# == @dsh-mobile/bridge` 层；
+     `engines.dsh` 不满足时安装被拒并回滚。
+2. **DSH Web 配置页**：侧边栏「插件」→ `@dsh-mobile/bridge` → 可编辑 `port`/`adminPort`/`hostName`/
+   `maxMessages`/`outboundMaxBytes`/`defaultWorkspacePath`/`ensureDefaultWorkspace`。写入当前 profile
+   的 `cordis.patch.yml`，重启 DSH 生效（bridge 在启动时快照配置，页面如实说明）。
+   **实测**：页面里把 port 改成 3799 → 保存 → 重启后 bridge 真实监听 3799（LAN IP）。
+3. **设备管理页**：`GET /admin/bindings?format=html&token=…` 列出 binding 并提供「解绑此绑定」/
+   「吊销此设备」+ 二次确认（勾选 + 输入设备名）。补齐 `security.md §13` 承诺的「桌面端 UI」。
+   如实标注 bridge 未采集「最后活跃时间 / IP 区域」，不编造字段。
+4. **admin token 鉴权**：`/admin/*` 全部要求 `Authorization: Bearer` 或 `?token=`，
+   `crypto.timingSafeEqual` 比较、等长检查在前，**loopback 检查在 token 之前**；token 存
+   `<dataDir>/admin.token`（32B base64url，重启复用，停机删文件即轮换）。probe/e2e/页面全部适配。
+   `POST /admin/revoke` 新增**可选** `confirm: <deviceName|deviceId>` 服务端校验；不带该字段行为不变
+   （旧脚本兼容）。
+5. **协议语义未变**：`mobile/v1` 帧/方法/关闭码零改动；改的只是宿主侧配置面与管理面。
+
+### 过程中发现并修复的 3 个自身缺陷（都是静默失败）
+
+1. **default 导出遮蔽 Config**：`cordis-plugin-loader` 取 `module.default ?? module`，首版 entry 写了
+   `export default { name, inject, apply }`，导致 `Config` 永远拿不到 → settings 无 namespace →
+   配置页静默消失。改为纯命名导出（与所有官方插件一致）。
+2. **volatile 字段是 `{ get() }` 访问器**：schemastery `.volatile()` 的字段运行时不是值，
+   bridge 直接当数字用 → `listen()` 拿到对象 → 端口不监听。改为构造时 `plainBridgeConfig()` 解包
+   （官方插件写 `config.x.get()`）。
+3. **主题 token 名写错**：用了不存在的 `--dsw-alias-fill-l1`/`--dsw-alias-state-business-primary`，
+   回退到白底 + 近白文字 → 输入内容不可见。改用真实 token
+   （`bg-layer-2`/`button-primary-fill`/`label-primary-inverted` 等）。
+
+### 验证
+
+- `node --test packages/dsh-mobile-bridge/test/*.test.mjs` → **61/61**（新增 8 个 client + 5 个 entry 契约测试）
+- `node tools/bridge-probe/admin-api-check.mjs` → **35/35**（无 token 401、错 token 401、header/query 200、
+  二次确认服务端校验、loopback 优先、JSON 形状不变）
+- 真实浏览器（Edge headless + CDP）：配置页在 Plugins 详情内渲染、无 console 错误；
+  改 port → 保存 → 重启 → `3799` 真实监听（全部在隔离 `DSH_HOME`，未触碰用户 `~/.dsh/profiles/web`）
+- 事实基准：[implementation-facts.md §M](implementation-facts.md)（12 条，标注源码确认/运行验证）
+
+## 2026-10-20 · P3 实现：工作区分类/筛选/默认工作区 + 审批中心按工作区分组 + 外部作答结果回填
+
+- 日期：2026-10-20（Asia/Shanghai）
+- 范围：`packages/mobile-protocol`、`packages/dsh-mobile-bridge`（含新 `workspaces.ts`）、
+  `apps/mobile`（store/UI/protocol client，含新 `store/workspaces.ts`）、`tools/bridge-probe`；
+  **行为变更**，协议按 2026-10-19 定稿实现
+- 触发：用户「直接解决了吧，开始执行」——把上一轮冻结的需求（工作区分类/筛选/默认工作区 +
+  审批中心分工作区 + 桌面先答时手机看不到结果）全部实现
+
+### 新增能力（可运行）
+
+1. **`workspace/list`（新方法）**：读 `ctx.workspaceRegistry.list()` 同步投影，
+   返回 `{items:[{workspaceId,title,path,sessionCount,createdAt,updatedAt}],
+   archivedSessionIds, defaultWorkspaceId?}`。每次现读，不订阅、不缓存。
+2. **`session/create` 支持 `workspaceId` / `allowUngrouped`**：与 `cwd` 互斥（bridge 本地拦截）；
+   响应回带实际生效的 `workspaceId`。解析顺序：显式 id > `cwd` > `allowUngrouped` >
+   bridge 配置默认 > 未分组。
+3. **默认工作区（bridge 配置）**：`defaultWorkspacePath` + `ensureDefaultWorkspace`。
+   **启动时主动解析一次**（`create({path})` 天然幂等），失败只 warn 不阻塞启动；
+   真正建会话时若目录不可用仍显式失败 `workspace/default-unavailable`。
+4. **可见性口径落地**：`session/list`、`session/search` 统一隐藏 `origin:"subagent"` 与
+   `archivedSessionIds` 成员；**blank 会话照常下发**（有意不对齐桌面，见 §11d）。
+5. **`SessionSummary.workspaceId`（bridge 派生）**：一次往返即可分组，手机不做 join。
+6. **审批中心按工作区分组**：`PendingItem` / `approval/request` / `question/request` 增加派生
+   `workspaceId`；审批中心与会话列表共用同一套分组逻辑。
+7. **外部作答结果回填**（此前是已知缺陷）：桌面先答时，bridge 在收到无原因 `cancel` 后的宽限期内
+   回读 `session/history` 尾部，按 audit id 找 `approval/decided`，查到则广播
+   `settled{outcome, outcomeSource:"durable", external:true}`；另外在收到 pending waterfall 时
+   主动 `watchInternal` 该会话（上限 16 个 / TTL 10 分钟），让在线期间的桌面作答直接走事件路径。
+   **无证据时仍保持 `closed-unconfirmed`，绝不猜测结果。**
+
+### App 侧
+
+- 会话列表：按工作区分组（顺序 = 注册表顺序，未分组固定最后），组头可折叠，
+  未分组超过 30 条默认折叠；「筛选」多选 sheet；`+ 新建` 旁的下拉箭头打开工作区选择器
+  （显示各工作区会话数、标记「电脑默认」）；选择器文案明确「仅对接下来新建的会话生效」。
+- 审批中心：按工作区分组渲染，扁平化为单 `FlatList` 保持虚拟化。
+- 无工作区能力的主机：`workspaces` 保持 `null`，UI 退化为平铺列表，**不报错、不禁用新建**。
+
+### 过程中发现并修复的 4 个缺陷
+
+1. **默认工作区启动未物化**（真实 DSH 首次运行即 FAIL）：首版只在 create 时才解析，
+   新主机首个 `workspace/list` 报不出 `defaultWorkspaceId`。改为启动即解析。
+2. **`settle()` 硬编码 `external:false`**：即使从 durable 证据推出结果，手机仍显示「结果未知」。
+   改为可传 `external`，回读路径传 `true`。
+3. **workspaces 失败归一化不一致**：`workspace/invalid-path` 等会原样冒泡给手机，
+   客户端无法区分「自己选错了」和「主机配置错」。统一归为 `workspace/default-unavailable`
+   并带上原始原因。
+4. **`bridge-probe` 未隔离 `DSH_HOME`**（安全/卫生问题）：probe 会写入用户真实
+   `~/.dsh/storages/workspace.json`。已补 `DSH_HOME=$OUT_DIR/dsh-home` 并验证：
+   跑完真实注册表仍为 8 个工作区，probe 记录落在 `.tmp/bridge-probe/dsh-home/`。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tsc -p tsconfig.base.json --noEmit` | ✅ 0 error |
+| `pnpm --filter @dsh-mobile/mobile exec tsc --noEmit` | ✅ 0 error |
+| bridge 单测 | ✅ 47/47（新增 `workspaces.test.mjs` 16 例 + `pending.test.mjs` 新增 5 例） |
+| mobile 单测 | ✅ 195/195（新增 `store.workspaces.test.mjs` 16 例 + `store.workspace-integration.test.mjs` 13 例） |
+| **真实 DSH e2e**（`bridge-probe --only r9,basic`） | ✅ **PASS**，r9 十项断言全过 |
+| probe 注册表隔离 | ✅ 真实 `~/.dsh` 未被写入 |
+
+### 未做（保持既有边界）
+
+归档/取消归档**动作**、工作区 create/rename/delete、pin、组内排序、`directoryPicker/*`、
+跨工作区迁移会话——均按 2026-10-19 定稿排除。
+
+
+## 2026-10-19 · 会话按工作区分类/筛选 + 新会话默认工作区（需求冻结 + 协议定稿）
+
+- 日期：2026-10-19（Asia/Shanghai）
+- 范围：`docs/implementation-facts.md`（新增 §L）、`docs/protocol.md`（§5.8/§5.9/错误码/caps/§12）、
+  `docs/feature-matrix.md`（S6 改写 + S6b/S30）、`docs/native-mobile-remote-design.md`（三处修正）、
+  `docs/handoff/`；**无代码变更，实现排 P3**
+- 触发：用户提出「(1) 会话按工作区分类 + 筛选（归档先不做）；(2) 为 dsh_mobie 建独立工作区，
+  新会话默认用它 + 支持选择」
+
+### 结论修正（旧文档过时）
+
+- 旧文三处写「workspace 枚举接口未在 0.2.1-rc.2 核实 / 不在核实范围」——**已过时**。
+  该版本有完整 Workspace Remote API（`workspace/create|rename|delete|insertBefore|insertSessionBefore|
+  archiveSession|unarchiveSession|pinSession|unpinSession|follow|initializeDefault`）。
+- 修正落点：`implementation-facts.md` 新增 §L（L1–L10，带包名与行号）；
+  `feature-matrix.md` S6 改写；`protocol.md` §12 取舍 11 就地标注「修正（2026-10-19）」；
+  `native-mobile-remote-design.md` §4.6 与 §5.2。
+
+### 新增协议能力（只读分类 + 创建时指定归属）
+
+- **`workspace/list`**（新方法，非流式）：数据源是 `ctx.workspaceRegistry.list()` 的**同步内存投影**
+  （不做持久化读），返回 `{items:[{workspaceId,title,path,sessionCount,createdAt,updatedAt}],
+  archivedSessionIds, defaultWorkspaceId?}`。每次现读，**不订阅 `workspace/follow`**——
+  订阅要引入 baseline/增量/重连三套状态，只换来省一次 RPC。
+- **`session/create` 增加 `workspaceId`**：与 `cwd` 互斥（bridge 本地先拦）；响应回带实际生效的
+  `workspaceId`。默认解析顺序 = 显式 `workspaceId` > `allowUngrouped:true` > bridge 配置默认 > 不传。
+- **新增错误码**：`workspace/not-found`、`workspace/default-unavailable`、
+  `workspace/attach-failed`、`workspace/unavailable`。
+- **caps**：`workspace/list` 为可选能力位；缺失时手机退回平铺列表。
+
+### 语义边界（写进协议，防止实现时误判）
+
+- **会话归属创建时定死，之后不可变更**：官方无跨工作区 attach 的 Remote 方法，
+  `insertSessionBefore` 只做组内排序；`attachSession` 要求 canonical cwd 与 workspace path 相等。
+  ⇒ 协议不设「移动会话」，UI 不得暗示可迁移。
+- **只有 `create {workspaceId}` 才记账**：这是手机新会话全部落「未分组」的根因；
+  不传归属参数时 DSH 用 `process.cwd()`，不是「默认工作区」。
+- **不复用 DSH 的 `initializeDefault` 做运行期默认**：它是「首次使用 + 空库」语义、由桌面客户端触发、
+  删过一次即永久禁用，且其 id 无公开读接口。手机默认只能来自 bridge 配置。
+- **可见性口径本期只做归档隐藏**：桌面还隐藏非当前 `blank` 会话，但手机隐藏刚建的空会话会造成
+  「刚建就消失」，故有意不对齐（写进 §5.8.2 与 §12-11d）。
+- **配置错误显式失败**：默认工作区目录不存在时返回 `workspace/default-unavailable`，
+  **不静默降级到未分组**——静默会把「配置写错」伪装成「功能正常」。
+
+### 用户已拍板
+
+| 决策点 | 选择 |
+|---|---|
+| 「独立工作区」含义 | 新建专用手机工作区目录（不复用 dsh_mobie 项目工作区） |
+| 列表口径 | 只读隐藏已归档；不隐藏 blank |
+| 新建交互 | 一键用默认 + 下拉箭头展开选择器 |
+| 本轮范围 | 先定协议 + 文档，实现放 P3 |
+
+### 未做（明确排除）
+
+- 归档 / 取消归档**动作**（只做读侧隐藏）；工作区 create/rename/delete；pin；组内排序；
+  `directoryPicker/*` 目录选择；跨工作区迁移会话。
+
+
+## 2026-10-19 · 模拟器改为默认「有窗口」+ 修复 Metro/App 启动顺序（红屏）
+
+- 日期：2026-10-19（Asia/Shanghai）
+- 范围：`tools/android-env/dev-ui.ps1`、`tools/android-env/start-emulator.ps1`、两份文档；
+  **无代码/协议变更**
+- 触发：用户问「关键是我电脑怎么看不到？我要怎么才能看到 app 界面？」
+
+### 缺陷 1：模拟器根本没有窗口
+
+- `start-emulator.ps1` 默认 `-no-window` 且用 `-WindowStyle Hidden` 启动，
+  进程名是 `qemu-system-x86_64-headless`、`MainWindowHandle` 为 0。
+  所以**电脑上不可能出现任何界面**，只能靠 `adb exec-out screencap` 截图。
+- 修复：`dev-ui.ps1` 默认改为有窗口模式（新增 `-Headless` 显式关闭）；
+  `start-emulator.ps1` 去掉 `-WindowStyle Hidden`，`-Windowed` 时不再传 `-no-window`/`-no-snapshot`。
+  有窗口时进程名变为 `qemu-system-x86_64`，标题 `Android Emulator - dsh_p2:5554`。
+
+### 缺陷 2：先起 App 后起 Metro → 必然红屏
+
+- 原顺序是「启动 App → 启动 Metro」。App 在启动瞬间就去取 bundle，
+  此时 8081 还没监听，于是显示红屏 `Unable to load script`；
+  Metro 随后才起来，但 App 不会自己重试。
+- 修复：改为后台启动 Metro → **轮询等端口就绪（最多 120s）** → 再启动 App。
+  实测修复后 `Android Bundled 3190ms ... (756 modules)`，界面正常。
+
+### 缺陷 3：`adb reverse` 成功被误判为失败
+
+- `adb reverse` 成功时**不输出任何内容**（exit 0），失败才写 stderr。
+  原代码用「输出里是否含端口号」判断，导致每次成功都被报成
+  `ERROR: adb reverse failed:`（冒号后为空）。
+- 修复：以退出码为准，并用 `adb reverse --list` 复核。已单独验证逻辑返回 True。
+
+### 缺陷 4：`start-emulator.ps1` 有同样的 `get-state` 误判
+
+- 与上一轮 `dev-ui.ps1` 相同的 bug：用 `get-state` 输出匹配 `device`，
+  而错误文本 `error: device '...' not found` 含 `device`。
+- 修复：同样改为解析 `adb devices` 的精确行。
+
+### 其它
+
+- Metro 日志改为增量流式输出（此前每 2 秒重复打印同样 3 行）。
+- 检测到「当前跑的是无头模拟器」时，明确提示如何重启成有窗口模式。
+- 顺带验证：模拟器跟随系统深色/浅色设置，浅色主题下全部文字同样可见
+  （说明上一轮的配色角色在两种主题下都成立）。
+
+### 验证
+
+- 有窗口模式：进程 `qemu-system-x86_64`、`MainWindowHandle=202050`、
+  标题 `Android Emulator - dsh_p2:5554`，窗口真实可见。
+- 完整链路：`start-emulator -Windowed` → `dev-ui -SkipEmulator` →
+  `Android Bundled` → 截图确认界面正常（浅色主题，文案与配色均正确）。
+- 两个脚本均通过 PowerShell 语法解析检查。
+
+
+## 2026-10-19 · 修复 `dev-ui.ps1` 模拟器在线检测误判（用户首次使用即命中）
+
+- 日期：2026-10-19（Asia/Shanghai）
+- 范围：`tools/android-env/dev-ui.ps1`、`tools/android-env/README.md`、
+  `docs/mobile-ui-chatgpt-style.md`；**无代码/协议变更**
+- 触发：用户首次运行 `dev-ui.ps1` 时输出「Emulator already running.」
+  紧接着却是 `adb.exe: device 'emulator-5554' not found`，之后 Metro 空转、看不到界面
+
+### 缺陷
+
+- 原判断写成 `$state = adb -s emulator-5554 get-state; if ($state -notmatch 'device')`。
+  模拟器**未运行**时 adb 返回的是错误文本
+  `error: device 'emulator-5554' not found`——其中含有 "device" 一词，
+  于是 `-match 'device'` 为真，脚本误判为「已在运行」，**跳过了启动模拟器**。
+- 连带后果：`adb reverse` 因设备不存在而失败，但脚本未检查返回值继续启动 Metro，
+  用户看到一个没有客户端的 Metro 界面，误以为热更新不工作。
+
+### 修复
+
+1. 用 `adb devices` 的精确行匹配 `<serial>  device` 取代输出子串匹配；
+   启动后再复检一次，避免「报告已启动但设备未注册」。
+2. App 未安装时**直接 `exit 1`** 并提示 `-Install`，不再启动无意义的 Metro。
+3. 检查 `adb reverse` 的退出码与回显，失败即报错退出。
+4. 新增「自动启动 App」（`force-stop` + `am start`），否则 Metro 没有客户端。
+5. 在输出里说明 Metro 的二维码只对物理手机有效。
+
+### 验证
+
+- 复现场景（模拟器未启动）：修复前误判「已运行」，修复后正确识别为离线。
+- `-SkipEmulator` + 未安装 App：输出 STOP 并 `exit 1`。
+- 完整路径（模拟器在线 + 已安装）：`adb reverse` → 启动 App → Metro
+  `Android Bundled ... (780 modules)` → 截图确认新 UI 显示正常。
+- 再次实测热更新：改一句文案 → 约 1 秒内模拟器文字变化 → 还原同样即时生效。
+
+
+## 2026-10-19 · 消除「文字隐形」结构性隐患 + 模拟器热更新开发循环
+
+- 日期：2026-10-19（Asia/Shanghai）
+- 范围：`apps/mobile/src/ui/codex/Primitives.tsx`、新增 `apps/mobile/test/ui.codex-text-color.test.mjs`、
+  新增 `tools/android-env/dev-ui.ps1`、`apps/mobile/test/chat.fixtures.test.mjs`（修正断言）；
+  **无 wire 协议变化**
+- 触发：上一轮只在个别页面手工补了 `color`，用户要求修复**结构性**隐患
+
+### 结构性修复（两层防线）
+
+1. **类型层**：`TextOptions.color` 由可选改为**必填**，`text()` 的 `options` 参数也改为必填。
+   漏写颜色现在直接 `tsc` 报错，而不是等到真机上文字消失。
+   已实测：故意删掉某处 `color` → `TS2345: Property 'color' is missing`；恢复后 0 error。
+2. **测试层**：新增 `ui.codex-text-color.test.mjs`（3 例），扫描 `apps/mobile/src` 下
+   ①所有裸 `<Text style={{...}}>` 是否声明颜色、②所有 `text()` 调用是否传色。
+   裸 `<Text>` 不走 `text()` helper，类型系统管不到，必须靠源码扫描兜底。
+   扫描器自带 self-check，防止重构后静默匹配不到任何东西。
+   已实测：投放一个违规 `<Text>` 文件 → 测试失败并打印 `文件:行号`；删除后恢复 3/3。
+
+### 修正一处既有测试错误（不是产品缺陷）
+
+- `chat.fixtures.test.mjs` 的 s29 用例读 `toolResult.data.isError`，但真实事件里
+  `isError` 位于 `data.message.isError`（见 `src/chat/parse.ts` 的注释与实现），
+  于是断言永远取到 `undefined`、恒判 `done`，而 reducer 正确算出 `error`。
+- 改为复用产品自己的 `extractToolResult()`，避免测试与实现各写一套解析再次分叉。
+- **更正**：上一轮 changelog 与交接文档把该失败写成「缺 `tools/reducer-fixtures/real/` 本地数据」，
+  这是错的——夹具文件都在，真因是断言读错字段。已在交接文档同步更正。
+
+### 开发循环工具
+
+- 新增 `tools/android-env/dev-ui.ps1`：一条命令完成「起模拟器 → `adb reverse` → 起 Metro」，
+  并处理三个实测过的坑：`CI`/`NO_COLOR` 置空会让 `expo start` 抛
+  `GetEnv.NoBoolean: is not a boolean` 秒退（必须删除而非置空）、旧 Metro 占端口先清理、
+  以及自动端口反向。支持 `-SkipEmulator` / `-Install` / `-Screenshot` / `-Stop`。
+- **热更新已实测**：改 `view-model.ts` 一句文案，约 1 秒内模拟器文字变化
+  （Metro 日志 `Android Bundled ... (1 module)`），改回同样即时；全程未重新编译。
+
+### 验证
+
+- `pnpm --filter @dsh-mobile/mobile exec tsc --noEmit` → 0 error
+- `node --test apps/mobile/test/*.test.mjs` → **166/166 通过**（此前 162/163，
+  现新增 3 个颜色守护用例 + 修正 1 个既有失败）
+- 模拟器（API 36 / AVD `dsh_p2`）实测热更新与还原
+
+
+## 2026-10-19 · 修复控制页 4 处文字无颜色（黑底隐形）+ 补充「不开真机怎么看新 UI」
+
+- 日期：2026-10-19（Asia/Shanghai）
+- 范围：`apps/mobile/src/screens/CodexControlScreen.tsx`、`docs/mobile-ui-chatgpt-style.md`；
+  **无 wire 协议变化**
+- 触发：在 Android 模拟器上实跑新 UI，发现静态预览正常、真机渲染却看不见的文字
+
+### 缺陷与修复
+
+- `CodexPrimitives.text()` 在未显式传 `color` 时**不设默认色**，React Native 回落到默认黑色；
+  深色主题画布是纯黑 `#000000`，于是这些文字等于隐形。静态 HTML 预览把颜色写死在 CSS 里，
+  覆盖了 palette 的取值路径，所以**预览看不出来**。
+- 共 4 处，全部补 `color: colors.text`：
+  - 空态标题「尚未配对电脑」（新用户第一次打开的唯一引导文案）
+  - 「当前电脑」卡片里的主机名
+  - 离线列表行「无法连接 · NOMI」「已吊销 · …」
+  - 会话列表行标题（`SessionRow`）
+- 已用脚本复核 `apps/mobile/src` 全部 `text()` 调用点：缺色调用 **0** 处。
+
+### 文档
+
+- `docs/mobile-ui-chatgpt-style.md` §5 重写为三层预览方案：
+  5.1 静态预览（含 Edge 无头截图命令）、5.2 **静态预览的盲区**（本次缺陷即为实例）、
+  5.3 模拟器预览（Metro + `adb reverse`，不需要真机）、5.4 三者如何取舍。
+
+### 验证
+
+- Android 模拟器（API 36，headless AVD `dsh_p2`）真实渲染：修复前后截图对比，
+  「尚未配对电脑」由不可见变为正常白色。
+- `apps/mobile` tsc 0 error；`ui.codex-view-model.test.mjs` 7/7 通过。
+- 全量 mobile 测试 162/163，唯一失败为既有问题
+  （`chat.fixtures.test.mjs` 的 real s29 fixture，缺 `tools/reducer-fixtures/real/` 本地数据，
+  与本次改动无关；stash 改动后单独复跑同样失败）。
+
+
 ## 2026-10-19 · 移动端控制界面重构为 ChatGPT / Codex 手机版风格
 
 - 日期：2026-10-19（Asia/Shanghai）

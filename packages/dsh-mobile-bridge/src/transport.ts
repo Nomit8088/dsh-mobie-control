@@ -13,9 +13,16 @@ const require = createRequire(import.meta.url);
 const wsModule = require("ws");
 const RealWebSocket = (wsModule.WebSocket ?? wsModule) as typeof WebSocket;
 const RealWebSocketServer = (wsModule.WebSocketServer ?? wsModule.Server) as typeof WebSocketServer;
-import { CLOSE_CODES, DEFAULT_LIMITS, MAX_CONNECTIONS_PER_HOST, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, PROTOCOL_VERSION, OUTBOUND_BUFFER_MAX_FRAMES } from "../../mobile-protocol/src/constants.ts";
-import { BridgeError, toWireError } from "../../mobile-protocol/src/errors.ts";
 import {
+  CLOSE_CODES,
+  DEFAULT_LIMITS,
+  MAX_CONNECTIONS_PER_HOST,
+  MAX_INBOUND_FRAME_BYTES,
+  OUTBOUND_BUFFER_MAX_BYTES,
+  PROTOCOL_VERSION,
+  OUTBOUND_BUFFER_MAX_FRAMES,
+  BridgeError,
+  toWireError,
   encodeFrame,
   frameByteLength,
   makeBye,
@@ -31,8 +38,8 @@ import {
   type OutboundFrame,
   type ReqFrame,
   type ResFrame,
-} from "../../mobile-protocol/src/frames.ts";
-import type { Ed25519Identity } from "../../mobile-protocol/src/sign.ts";
+  type Ed25519Identity,
+} from "@dsh-mobile/protocol";
 import { createChallenge, verifyHello, type AuthenticatedDevice, type ChallengeState } from "./auth.ts";
 import type { BridgeStore } from "./store.ts";
 import { pickLanAddress } from "./tls.ts";

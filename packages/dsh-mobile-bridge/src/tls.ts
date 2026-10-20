@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const selfsignedModule = require("selfsigned");
 const generate = selfsignedModule.generate ?? selfsignedModule.default?.generate ?? selfsignedModule;
-import { b64urlEncode, sha256 } from "../../mobile-protocol/src/util.ts";
+import { b64urlEncode, sha256 } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
 
 /** All non-internal IPv4 addresses of this host, stable order. */

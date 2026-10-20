@@ -84,6 +84,19 @@ P2 Android App LAN MVP → P3 自托管 Gateway + 多电脑切换 + 小米推送
   - **Android 模拟器**（API 36）实测：pinned TLS 配对/握手/Ed25519、会话/流式/发送、断线重连、吊销、
     双 host 切换、pin 负向拒绝；**真机（Doze/Wi-Fi/相机/卸载清除）与 release 构建 ⏳**；
   - 详见 [P2 验收报告](docs/p2-report.md)、[P2 spike 证据](docs/p2-spikes.md) 与 [变更记录](docs/changelog.md)。
+- [x] **阶段 2 增补：插件打包化 + 两个配置/管理页面（2026-10-20）**
+  - `@dsh-mobile/bridge` 现在是**可安装的 DSH bundle**：`engines.dsh` + `dsh.bundle.patch` + `cordis.patch.yml`
+    + `lib/`（`tsc` 产物）。`dsh plugin --profile web add <包>` 会**自动**加入 `dsh.profile.bundles` 并生效，
+    版本不兼容则在安装阶段就被拒绝；`packages/mobile-protocol` 同步加了构建产物与包名依赖
+    （Node 24 不允许剥离 `node_modules` 下的 `.ts`，这是硬前提）；
+  - **DSH Web 配置页**：侧边栏「插件」→ 点开 `@dsh-mobile/bridge` → 直接编辑端口/显示名/历史条数/
+    默认 Workspace 等（写入当前 profile，重启 DSH 生效）。浏览器半边是 `client/index.js`（手写
+    `__ModuleLoader__.load` 格式，无打包器依赖）；Host 侧用 schemastery `Config` + `.volatile()` 暴露可编辑字段；
+  - **设备管理页**：loopback `http://127.0.0.1:<adminPort>/admin/bindings?format=html&token=…`
+    —— 设备列表、解绑 binding、整机吊销 + 二次确认（勾选 + 输入设备名）；JSON 接口保持兼容；
+  - **admin token**：`/admin/*` 全部要求 `Bearer` 或 `?token=`（`timingSafeEqual`，loopback 检查在前），
+    token 存 `<dataDir>/admin.token`；probe/e2e/页面均已适配；破坏性操作另有服务端 `confirm` 兜底；
+  - 事实基准（5 个「静默失败」的坑）见 [implementation-facts.md §M](docs/implementation-facts.md)。
 - [ ] **阶段 3：自托管 Gateway + 多电脑切换 + 小米推送** —— 外网中转、host 接入码/配对/presence、
   device session token+吊销闭环、多电脑切换、Mi Push 审批提醒、网关重启/重连（R6 Gateway/R8-gw）
 - [ ] **阶段 4：增强** —— 附件/搜索/fork、模型切换、通知动作、E2EE、电脑托盘/自启、上架
@@ -144,12 +157,24 @@ pwsh -File tools/android-env/run-emulator-acceptance.ps1 -Mode basic -Apk <debug
 ## 目录
 
 ```
-packages/   mobile-protocol / dsh-mobile-bridge / mobile-push-xiaomi（P3）/ e2e（P2 起）
+packages/   mobile-protocol（+ lib/ 构建产物）/ dsh-mobile-bridge（Host 插件 + client/ 浏览器半边）/
+            mobile-push-xiaomi（P3）/ e2e（P2 起）
 apps/       gateway（Node.js + SQLite 自托管 Gateway，P3）/ mobile（Expo App）
-tools/      protocol-probe（P0 验证）/ bridge-probe（P1 假手机测试客户端）/
+tools/      protocol-probe（P0 验证）/ bridge-probe（P1 假手机测试客户端 + admin API 检查）/
             mobile-e2e（P2 真实 dsh+bridge+AppClient 场景）/ reducer-fixtures（S29 夹具）/
             mobile-spikes（TLS/Ed25519/存储 spike）/ android-env（SDK/JDK/AVD/构建/模拟器验收）
 docs/       方案 / 事实 / 协议 / 安全 / 功能 / 视觉 / P0-P2 报告 / spike / handoff
+```
+
+### 安装与配置（供参考）
+
+```powershell
+# 装进某个 profile：自动进 dsh.profile.bundles，重启后生效
+dsh plugin --profile web add @dsh-mobile/bridge     # 发布后
+dsh plugin --profile web add <本仓库>/packages/dsh-mobile-bridge   # 本地链接
+
+# 装完在 DSH Web：侧边栏「插件」→ @dsh-mobile/bridge → 编辑配置
+# 设备管理：http://127.0.0.1:3781/admin/bindings?format=html&token=…（token 在启动日志里）
 ```
 
 > 说明：DSH 正在快速迭代（本机验证版本 `0.2.1-rc.2`）。插件只依赖稳定缝，协议走 `mobile/v1` 隔离；

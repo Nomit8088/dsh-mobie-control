@@ -566,7 +566,12 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 
 - 插件安装/更新走可信来源；npm 2FA、lockfile、版本固定；
 - bridge 进程崩溃/重启后不得放宽授权；
-- 桌面端 UI 提供：设备列表（名称/平台/最后活跃/IP 区域）、解绑、整机吊销、主机身份重置入口，以及二次确认。
+- **桌面端 UI 已落地（P2）**：由 bridge 自己的 loopback 管理页提供
+  `http://127.0.0.1:<adminPort>/admin/bindings?format=html&token=…`——设备列表（设备名/截断 deviceId/平台/
+  角色/配对时间/证书到期/authEpoch/状态）、解绑单条 binding、「吊销此设备」（device 级）与二次确认
+  （勾选 + 输入设备名）。**没有**「最后活跃时间 / IP 区域」（bridge 不采集，页面如实标注而不是编造），
+  **没有**「主机身份重置」入口（需停机删 `bridge-state.json`，属 P3 待办）。
+  另有一个 DSH Web 内的插件配置页（侧边栏「插件」→ `@dsh-mobile/bridge`），只编辑端口等配置，不做吊销。
 
 ### 13.4 供应链与版本
 
@@ -670,8 +675,12 @@ Gateway 的可用性/拒绝服务、审计与合规要求。产品文案不能�
 
 - **主机身份私钥 / TLS 私钥**仍在 `$DSH_HOME/mobile-bridge/bridge-state.json`（0600 best-effort）；Windows 依赖
   用户目录 ACL，未接 DSH credentials provider/OS keystore。⏳ P2 前迁移或明确接受。
-- **管理 API 无鉴权**：`127.0.0.1:<adminPort>/admin` 依赖 loopback + 单用户桌面假设；`/admin/revoke` 的
-  `closeConnections:false` 仅诊断用途，恶意本机进程仍可签发配对码/吊销设备。⏳ P2 加本机能力鉴权。
+- ~~**管理 API 无鉴权**~~ **已缓解（P2）**：`127.0.0.1:<adminPort>/admin` 现在要求 admin token
+  （`Authorization: Bearer` 或 `?token=`，`crypto.timingSafeEqual` 比较，loopback 检查在前）。
+  token 存 `<dataDir>/admin.token`（POSIX 0600 / Windows 依赖用户目录 ACL）。仍然成立的剩余风险：
+  **同机同用户的进程可以读该文件**，因此这条防线只挡「本机其他用户 / 浏览器里的恶意页面」，
+  挡不住已在本用户下运行的恶意程序（那本来就能读 `bridge-state.json` 和 DSH 配置）。
+  破坏性操作另有服务端 `confirm` 校验与页面二次确认。`.tmp` 证据里的 token 已在日志中脱敏。
 - **timed 提问的 attachWait 未实现**：bridge 不认领前台等待；open→continued 依赖 DSH 自身超时。
   DSH 默认 preset 是 legacy 提问（不进 `userQuestions` 投影）；只有 timed 工具或存在会话订阅事件时，
   bridge 才能拿到提问结算证据；两者都没有时只能 `closed-unconfirmed`（如实 fail-open 到未知）。

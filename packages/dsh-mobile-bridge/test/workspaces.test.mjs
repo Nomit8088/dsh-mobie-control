@@ -1,0 +1,211 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { WorkspaceService } from "../src/workspaces.ts";
+import { SessionService, mapCreateError } from "../src/sessions.ts";
+import { BridgeError } from "../../mobile-protocol/src/errors.ts";
+
+function registry(workspaces, archived = []) {
+  return {
+    list: () => workspaces,
+    get: (id) => workspaces.find((workspace) => workspace.id === id),
+    archivedSessionIds: archived,
+  };
+}
+
+function workspace(id, path, sessionIds = []) {
+  return {
+    id,
+    path,
+    title: path.split(/[\\/]/).filter(Boolean).pop() ?? path,
+    createdAt: "2026-10-18T00:00:00.000Z",
+    updatedAt: "2026-10-19T00:00:00.000Z",
+    sessionIds,
+  };
+}
+
+/** Controller whose create() succeeds and echoes the canonical path. */
+function controller(resolvePath = (path) => path) {
+  const calls = [];
+  return {
+    calls,
+    async create(request) {
+      calls.push(request);
+      const canonical = resolvePath(request.path);
+      return { workspace: { workspaceId: "ws-created", path: canonical, title: "created" } };
+    },
+  };
+}
+
+test("list projects registry order and counts only visible sessions", () => {
+  const service = new WorkspaceService(
+    registry([workspace("w1", "D:/a", ["s1", "s2"]), workspace("w2", "D:/b", ["s3"])]),
+    controller(),
+  );
+  const value = service.list([
+    { sessionId: "s1", workspaceId: "w1" },
+    { sessionId: "s3", workspaceId: "w2" },
+    { sessionId: "s9" }, // Ungrouped: must not inflate any workspace count
+  ]);
+  assert.deepEqual(value.items.map((item) => item.workspaceId), ["w1", "w2"]);
+  assert.equal(value.items[0].sessionCount, 1, "archived/hidden sessions are already excluded from the input");
+  assert.equal(value.items[1].sessionCount, 1);
+});
+
+test("ownershipIndex maps accounted sessions and leaves strays ungrouped", () => {
+  const service = new WorkspaceService(registry([workspace("w1", "D:/a", ["s1", "s2"])]), controller());
+  const index = service.ownershipIndex();
+  assert.equal(index.get("s1"), "w1");
+  assert.equal(index.get("s2"), "w1");
+  assert.equal(index.get("s3"), undefined);
+  assert.equal(service.workspaceIdFor("s3"), undefined);
+});
+
+test("list reports the archived set from the registry", () => {
+  const service = new WorkspaceService(registry([workspace("w1", "D:/a")], ["gone-1", "gone-2"]), controller());
+  assert.deepEqual(service.list([]).archivedSessionIds, ["gone-1", "gone-2"]);
+});
+
+test("a configured default workspace is reported without any create call", () => {
+  const ctrl = controller();
+  const service = new WorkspaceService(registry([workspace("w1", "D:/projects/mobile")]), ctrl, {
+    defaultWorkspacePath: "D:/projects/mobile",
+  });
+  const value = service.list([]);
+  assert.equal(value.defaultWorkspaceId, "w1");
+  assert.equal(ctrl.calls.length, 0, "reporting a default must not create anything");
+});
+
+test("resolveDefault reuses an existing workspace for the configured path", async () => {
+  const ctrl = controller();
+  const service = new WorkspaceService(registry([workspace("w1", "D:/projects/mobile")]), ctrl, {
+    defaultWorkspacePath: "D:/projects/mobile",
+  });
+  assert.equal(await service.resolveDefault(), "w1");
+  assert.equal(ctrl.calls.length, 0);
+});
+
+test("resolveDefault creates the workspace when the path is not yet registered", async () => {
+  const ctrl = controller();
+  const service = new WorkspaceService(registry([]), ctrl, { defaultWorkspacePath: "D:/projects/mobile" });
+  assert.equal(await service.resolveDefault(), "ws-created");
+  assert.deepEqual(ctrl.calls, [{ path: "D:/projects/mobile" }]);
+});
+
+test("resolveDefault memoizes concurrent resolution into one create call", async () => {
+  const ctrl = controller();
+  const service = new WorkspaceService(registry([]), ctrl, { defaultWorkspacePath: "D:/projects/mobile" });
+  const results = await Promise.all([service.resolveDefault(), service.resolveDefault(), service.resolveDefault()]);
+  assert.deepEqual(results, ["ws-created", "ws-created", "ws-created"]);
+  assert.equal(ctrl.calls.length, 1, "concurrent resolves must share one create");
+});
+
+test("a failing create surfaces as workspace/default-unavailable, never as silence", async () => {
+  const failing = {
+    async create() {
+      throw new BridgeError("workspace/invalid-path", "no such directory");
+    },
+  };
+  const service = new WorkspaceService(registry([]), failing, { defaultWorkspacePath: "D:/missing" });
+  await assert.rejects(
+    () => service.resolveDefault(),
+    (error) => error.code === "workspace/default-unavailable" && error.details.path === "D:/missing",
+  );
+});
+
+test("a host without a workspace registry does not advertise the capability", () => {
+  const service = new WorkspaceService(undefined, undefined);
+  assert.equal(service.available, false);
+  assert.throws(() => service.list([]), (error) => error.code === "workspace/unavailable");
+  assert.deepEqual(service.archivedSessionIds(), []);
+  assert.equal(service.ownershipIndex().size, 0);
+});
+
+test("sessions carry the derived workspaceId and hide subagent rows", async () => {
+  const ctrl = {
+    async list() {
+      return {
+        items: [
+          { sessionId: "s1", cwd: "D:/a" },
+          { sessionId: "s2", cwd: "D:/a", origin: "subagent" },
+        ],
+      };
+    },
+  };
+  const service = new SessionService(ctrl, {
+    workspaceOwnership: () => new Map([["s1", "w1"]]),
+    archivedSessionIds: () => [],
+  });
+  const value = await service.list();
+  assert.equal(value.items.length, 1);
+  assert.equal(value.items[0].sessionId, "s1");
+  assert.equal(value.items[0].workspaceId, "w1");
+});
+
+test("archived sessions are hidden from list and search alike", async () => {
+  const ctrl = {
+    async list() {
+      return { items: [{ sessionId: "s1", cwd: "D:/a" }, { sessionId: "s2", cwd: "D:/a" }] };
+    },
+    async search() {
+      return { items: [{ sessionId: "s2", cwd: "D:/a" }], hasMore: false };
+    },
+  };
+  const service = new SessionService(ctrl, { archivedSessionIds: () => ["s2"] });
+  assert.deepEqual((await service.list()).items.map((row) => row.sessionId), ["s1"]);
+  assert.deepEqual((await service.search({ query: "x" })).items, []);
+});
+
+test("blank sessions stay visible: only archived and subagent rows are filtered", async () => {
+  const ctrl = {
+    async list() {
+      return { items: [{ sessionId: "s1", cwd: "D:/a", blank: true }] };
+    },
+  };
+  const service = new SessionService(ctrl, { archivedSessionIds: () => [] });
+  assert.equal((await service.list()).items.length, 1, "a fresh blank session must not vanish");
+});
+
+test("create rejects workspaceId together with cwd before calling upstream", async () => {
+  let called = false;
+  const ctrl = {
+    async create() {
+      called = true;
+      return { sessionId: "s1" };
+    },
+  };
+  const service = new SessionService(ctrl, {});
+  await assert.rejects(
+    () => service.create({ workspaceId: "w1", cwd: "D:/a" }),
+    (error) => error.code === "protocol/args-invalid",
+  );
+  assert.equal(called, false);
+});
+
+test("create reports the workspace it was given so the phone can place the row", async () => {
+  const ctrl = {
+    async create(request) {
+      assert.equal(request.workspaceId, "w1");
+      return { sessionId: "s1" };
+    },
+  };
+  const service = new SessionService(ctrl, {});
+  assert.deepEqual(await service.create({ workspaceId: "w1" }), { sessionId: "s1", workspaceId: "w1" });
+});
+
+test("create without a workspace omits the field instead of inventing one", async () => {
+  const ctrl = { async create() { return { sessionId: "s1" }; } };
+  const service = new SessionService(ctrl, {});
+  assert.deepEqual(await service.create({}), { sessionId: "s1" });
+});
+
+test("create maps workspace failures to distinct phone-facing codes", () => {
+  assert.equal(mapCreateError({ code: "workspace/not-found", message: "gone" }).code, "workspace/not-found");
+  const attach = mapCreateError({
+    code: "session/workspace-attach-failed",
+    message: "created but ungrouped",
+    details: { sessionId: "s1", workspaceId: "w1" },
+  });
+  assert.equal(attach.code, "workspace/attach-failed");
+  assert.deepEqual(attach.details, { sessionId: "s1", workspaceId: "w1" });
+  assert.equal(mapCreateError({ code: "gateway/bad-request", message: "both" }).code, "protocol/args-invalid");
+});

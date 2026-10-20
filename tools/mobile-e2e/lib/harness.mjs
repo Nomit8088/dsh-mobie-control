@@ -36,7 +36,7 @@ import {
   resolveDshBin,
   dshVersion,
 } from './dsh.mjs';
-import { adminBase, adminGet, adminPost, adminInfo, adminPairNew, adminBindings, adminDebug, waitAdminReady, describePairingIssue } from './admin.mjs';
+import { adminBase, adminGet, adminPost, adminInfo, adminPairNew, adminBindings, adminDebug, waitAdminReady, describePairingIssue, registerAdminToken } from './admin.mjs';
 import { DesktopOwner } from './owner-desktop.mjs';
 import { loadAppRuntime, createPhone, pairPhone, openProtocolConnection, createAppClientFor, createAppClientImplFor, closePhone, createMemoryStore } from './app.mjs';
 
@@ -192,6 +192,8 @@ class HostHandle {
     const patchPath = path.join(this.dir, 'bridge.patch.yml');
     const dataDir = path.join(this.dir, 'bridge-data');
     mkdirSync(dataDir, { recursive: true });
+    // The bridge writes <dataDir>/admin.token on start; every /admin/* call needs it.
+    registerAdminToken(this.adminBase, dataDir);
     writePatchFile({
       root: ROOT,
       patchPath,

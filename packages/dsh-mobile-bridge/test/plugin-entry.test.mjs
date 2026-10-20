@@ -1,0 +1,97 @@
+/**
+ * Regression guards for the two silent failures that keep the Web
+ * configuration page from appearing:
+ *
+ *   1. A `default` export shadows the named ones. `cordis-plugin-loader`'s
+ *      `unwrapExports()` resolves a plugin as `module.default ?? module`, so a
+ *      default object hides `Config` from `dsh-settings`; the Host then serves
+ *      no namespace and `whileServed()` never registers the page.
+ *   2. A field that is not `.volatile()` is dropped by `volatileForm()`, so it
+ *      disappears from the form without any error.
+ *
+ * Both failures are invisible in a normal boot, which is why they are asserted
+ * against the real entry module instead of a fixture.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+
+const ENTRY = new URL("../src/index.ts", import.meta.url).href;
+
+/** Fields the Plugins page is expected to edit. */
+const EDITABLE = [
+  "port",
+  "adminPort",
+  "hostName",
+  "maxMessages",
+  "outboundMaxBytes",
+  "defaultWorkspacePath",
+  "ensureDefaultWorkspace",
+];
+
+/** Fields deliberately left config-file-only (infrastructure). */
+const NOT_EDITABLE = ["host", "adminHost", "dataDir", "dshVersion", "pairTtlMs"];
+
+test("entry module exports no default, so Config is not shadowed", async () => {
+  const namespace = await import(ENTRY);
+  assert.equal(namespace.default, undefined, "a default export would shadow Config in cordis-plugin-loader");
+  for (const key of ["name", "inject", "apply", "Config"]) {
+    assert.ok(key in namespace, `named export ${key} is required`);
+  }
+  assert.equal(namespace.name, "dsh-mobile-bridge");
+});
+
+test("Config is a schemastery schema that settings can project", async () => {
+  const { Config } = await import(ENTRY);
+  assert.equal(typeof Config, "function");
+  assert.equal(typeof Config.toJSON, "function", "dsh-settings requires a schema with toJSON()");
+  assert.equal(typeof Config.dict, "object", "an object schema must expose its field schemas");
+  for (const field of EDITABLE.concat(NOT_EDITABLE)) {
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(Config.dict, field),
+      `Config must accept "${field}" or a profile patch setting it stops loading`,
+    );
+  }
+});
+
+test("every field meant for the Web page is declared volatile", async () => {
+  const { Config } = await import(ENTRY);
+  for (const field of EDITABLE) {
+    assert.equal(
+      Config.dict[field]?.meta?.volatile,
+      true,
+      `"${field}" must be .volatile() or dsh-settings drops it from the form`,
+    );
+  }
+  for (const field of NOT_EDITABLE) {
+    assert.notEqual(
+      Config.dict[field]?.meta?.volatile,
+      true,
+      `"${field}" is infrastructure and must stay config-file-only`,
+    );
+  }
+});
+
+test("Config carries the documented defaults", async () => {
+  const { Config } = await import(ENTRY);
+  assert.equal(Config.dict.port.meta.default, 3780);
+  assert.equal(Config.dict.adminPort.meta.default, 3781);
+  assert.equal(Config.dict.maxMessages.meta.default, 50);
+  assert.equal(Config.dict.ensureDefaultWorkspace.meta.default, false);
+});
+
+test("volatile config accessors are unwrapped before the bridge reads them", async () => {
+  const { readConfigField, plainBridgeConfig } = await import(new URL("../src/types.ts", import.meta.url).href);
+  // schemastery projects a `.volatile()` field as `{ get() }`; reading it as a
+  // value yields an object, which is how a configured port silently stops
+  // binding. Assert both the helper and the snapshot path.
+  const accessor = (value) => ({ get: () => value });
+  assert.equal(readConfigField(accessor(3799)), 3799);
+  assert.equal(readConfigField(0), 0, "a falsy plain value must survive");
+  assert.equal(readConfigField(false), false);
+  assert.equal(readConfigField(undefined), undefined);
+
+  const resolved = { port: accessor(3799), adminPort: accessor(3781), hostName: "desk", host: undefined };
+  const plain = plainBridgeConfig(resolved);
+  assert.deepEqual(plain, { port: 3799, adminPort: 3781, hostName: "desk" });
+  assert.equal(typeof plain.port, "number");
+});

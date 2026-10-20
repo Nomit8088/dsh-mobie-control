@@ -1,0 +1,190 @@
+/**
+ * Workspace classification and default-Workspace resolution for the phone.
+ *
+ * DSH facts this module is built on (docs/implementation-facts.md §L):
+ *  - `ctx.workspaceRegistry.list()` is a SYNCHRONOUS in-memory projection that
+ *    performs no persistence reads (§L6), so `workspace/list` needs no
+ *    subscription, cache or incremental reconciliation;
+ *  - session ownership is fixed at creation and there is no cross-workspace
+ *    attach verb (§L1), so this module never moves sessions;
+ *  - DSH's own "default Workspace" is a first-use/empty-history concept with no
+ *    public id accessor (§L5/§L8), so the phone default comes from bridge config.
+ *
+ * Everything here degrades gracefully: when the host composes no workspace
+ * controller (non-web profiles, §L9) the capability is simply not advertised.
+ */
+import { BridgeError, } from "@dsh-mobile/protocol";
+export class WorkspaceService {
+    registry;
+    controller;
+    options;
+    /** Canonical path → workspaceId, filled after a successful ensureDefault. */
+    defaultWorkspaceId;
+    ensurePromise;
+    constructor(registry, controller, options = {}) {
+        this.registry = registry;
+        this.controller = controller;
+        this.options = options;
+    }
+    /** True when this host can serve workspace grouping at all (protocol §3.5). */
+    get available() {
+        return this.registry !== undefined;
+    }
+    /** True when a default Workspace is configured at all. */
+    get configured() {
+        return this.options.defaultWorkspacePath !== undefined && this.options.defaultWorkspacePath.length > 0;
+    }
+    /** Sessions hidden from the phone because they are archived (protocol §5.8.2). */
+    archivedSessionIds() {
+        return this.registry?.archivedSessionIds ?? [];
+    }
+    /**
+     * Project every Workspace plus the archived set and the configured default.
+     *
+     * `sessionCount` is computed from the SAME filtered session list the phone
+     * receives (protocol §5.8.2), so a group header can never claim a count the
+     * phone cannot actually see.
+     */
+    list(visibleSessions) {
+        if (this.registry === undefined)
+            throw new BridgeError("workspace/unavailable");
+        const counts = new Map();
+        for (const session of visibleSessions) {
+            const workspaceId = session.workspaceId;
+            if (workspaceId === undefined)
+                continue;
+            counts.set(workspaceId, (counts.get(workspaceId) ?? 0) + 1);
+        }
+        const items = this.registry.list().map((workspace) => ({
+            workspaceId: String(workspace.id),
+            title: workspace.title,
+            path: workspace.path,
+            sessionCount: counts.get(String(workspace.id)) ?? 0,
+            createdAt: workspace.createdAt,
+            updatedAt: workspace.updatedAt,
+        }));
+        // Read from the registry, not from ensureDefault: a bridge that never served
+        // a create must still report a default it could resolve synchronously.
+        const resolved = this.resolveFromRegistry();
+        return {
+            items,
+            archivedSessionIds: [...this.registry.archivedSessionIds],
+            ...(resolved === undefined ? {} : { defaultWorkspaceId: resolved }),
+        };
+    }
+    /**
+     * Session id → owning Workspace id. Built from the registry's per-Workspace
+     * `sessionIds`; unknown sessions (unaccounted) produce no entry, which the
+     * phone renders as "Ungrouped".
+     */
+    ownershipIndex() {
+        const index = new Map();
+        if (this.registry === undefined)
+            return index;
+        for (const workspace of this.registry.list()) {
+            const workspaceId = String(workspace.id);
+            for (const sessionId of workspace.sessionIds) {
+                // First writer wins: a session is accounted exactly once (§L1 invariant),
+                // and this keeps the index stable if the upstream data ever disagrees.
+                if (!index.has(String(sessionId)))
+                    index.set(String(sessionId), workspaceId);
+            }
+        }
+        return index;
+    }
+    /** Workspace id for one session, when it is accounted. */
+    workspaceIdFor(sessionId) {
+        return this.ownershipIndex().get(sessionId);
+    }
+    /** Registry lookup of the configured default path (synchronous, no I/O). */
+    resolveFromRegistry() {
+        if (!this.configured || this.registry === undefined)
+            return undefined;
+        const path = this.options.defaultWorkspacePath;
+        if (path === undefined)
+            return undefined;
+        for (const workspace of this.registry.list()) {
+            if (samePath(workspace.path, path))
+                return String(workspace.id);
+        }
+        return this.defaultWorkspaceId;
+    }
+    /**
+     * Resolve (creating if necessary) the Workspace new sessions should join.
+     *
+     * `workspaceController.create({path})` is idempotent for an existing canonical
+     * path (§L6), so resolving on demand is cheap and safe. When the directory is
+     * missing and `ensureDefaultWorkspace` is false, this fails loudly with
+     * `workspace/default-unavailable` rather than silently dropping the session
+     * into "Ungrouped" — a misconfiguration must not look like normal operation.
+     */
+    async resolveDefault() {
+        if (!this.configured)
+            throw new BridgeError("workspace/unavailable", "no default workspace is configured");
+        const existing = this.resolveFromRegistry();
+        if (existing !== undefined)
+            return existing;
+        if (this.ensurePromise !== undefined) {
+            const pending = await this.ensurePromise;
+            if (pending !== undefined)
+                return pending;
+            throw this.unavailableError();
+        }
+        this.ensurePromise = this.ensureDefault();
+        try {
+            const resolved = await this.ensurePromise;
+            if (resolved !== undefined)
+                return resolved;
+            throw this.unavailableError();
+        }
+        finally {
+            this.ensurePromise = undefined;
+        }
+    }
+    async ensureDefault() {
+        const path = this.options.defaultWorkspacePath;
+        if (path === undefined || path.length === 0)
+            return undefined;
+        if (this.controller === undefined)
+            throw new BridgeError("workspace/unavailable");
+        try {
+            if (this.options.ensureDefaultWorkspace === true) {
+                const { mkdir } = await import("node:fs/promises");
+                await mkdir(path, { recursive: true });
+            }
+            const value = await this.controller.create({ path });
+            const workspaceId = String(value.workspace.workspaceId);
+            this.defaultWorkspaceId = workspaceId;
+            return workspaceId;
+        }
+        catch (error) {
+            // Any failure to materialize the configured default is the SAME operator
+            // problem (bad path, missing directory, unknown id) and must reach the
+            // phone as one actionable code. Leaking `workspace/invalid-path` would
+            // suggest the phone picked a bad Workspace, which it did not.
+            throw this.unavailableError(error);
+        }
+    }
+    unavailableError(cause) {
+        const detail = cause instanceof Error ? cause.message : cause === undefined ? undefined : String(cause);
+        return new BridgeError("workspace/default-unavailable", detail === undefined
+            ? "default workspace could not be created or resolved"
+            : "default workspace could not be created or resolved: " + detail, { path: this.options.defaultWorkspacePath ?? "" });
+    }
+}
+/** Compare two directory spellings case-insensitively on Windows. */
+function samePath(left, right) {
+    if (left === right)
+        return true;
+    if (process.platform !== "win32")
+        return left === right;
+    return left.toLowerCase() === right.toLowerCase();
+}
+/** Validate the workspace knobs of a bridge config. */
+export function normalizeWorkspaceOptions(options) {
+    const path = options.defaultWorkspacePath;
+    if (path !== undefined && (typeof path !== "string" || path.trim().length === 0)) {
+        return { ...options, defaultWorkspacePath: undefined };
+    }
+    return options;
+}

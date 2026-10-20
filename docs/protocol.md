@@ -37,6 +37,9 @@
 - 安全：设备 Ed25519 身份 + 主机签名的绑定证书 + QR 指纹固定 + 挑战-响应 + authEpoch。
 - 不做：终端、设置、插件管理、任意文件浏览、账号体系、E2EE（Gateway 在 v1 是可信中继，可读内容）。
 
+> **P3 追加（2026-10-19）**：`workspace/list` 与 `session/create.workspaceId`（工作区分类与选择，§5.8/§5.9）。
+> 只读分类 + 创建时指定归属，不含工作区增删改与归档动作。
+
 ### 0.3 非目标
 
 - 不透传 DSH 官方 Web 信封（`{type:'client-request', rpcId, method, payload}`、`/api/remote.mux` 的
@@ -59,7 +62,7 @@
 | `session.projections` / `session.queueUpdate`（P4） | `session/projections`（v1）；`session/queueUpdate` 不在 v1 白名单 |
 | `approval.respond` / `question.respond` | `approval/respond` / `question/respond` |
 | `pair.claim` / `devices.*` / `push.register`（P3） | HTTP `POST /mobile/v1/pair/claim`（§3.2.2）；`devices.*` 不在 v1 白名单；`push/register` 走 P3 Gateway HTTP |
-| （设计文档未列） | `host/info`、`pending/list`、`session/unsubscribe`、`session/subscribeControl`（P2）是本文新增的最小方法 |
+| （设计文档未列） | `host/info`、`pending/list`、`session/unsubscribe`、`session/subscribeControl`（P2）、`workspace/list`（P3）是本文新增的最小方法 |
 
 
 ---
@@ -530,7 +533,13 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   v1 能力位命名与方法名一致（斜杠），功能位用短名：`session/list`、`session/search`、`session/create`、
   `session/rename`、`session/fork`、`session/history`、`session/send`、`session/stop`、`session/subscribe`、
   `session/projections`、`session/assistantStream`、`pending/list`、`approval`、`question`、`host/info`；
-  预留：`session/subscribeControl`【P2】、`relay`/`push`【P3】。
+  预留：`session/subscribeControl`【P2】、`workspace/list`【P3】、`relay`/`push`【P3】。
+- **`workspace/list` 是可选能力位**（§5.8）：bridge 只有在该 Host 上确实存在 `workspaceController` 时
+  （web profile，§L9）才下发。手机在 caps 缺失时**必须退回平铺列表**，不得报错、不得禁用新建——
+  此时 `session/create` 只接受 `cwd`，`workspaceId` 会被 bridge 以 `workspace/unavailable` 拒绝。
+- `session/create` 带 `workspaceId` 的可用性**不单独设位**：由 `workspace/list` 位隐含
+  （能列就能建；二者共用同一个 `workspaceController`）。新增 `workspace/default-unavailable` /
+  `workspace/attach-failed` 等错误码对旧手机是可忽略的新 code（走 `internal/` 兜底展示）。
 - bridge 必须做 DSH 版本探测（`implementation-facts.md` §H8/§G）：不支持的 core 版本返回
   `internal/unsupported-dsh-version`，而不是让方法神秘失败。
 
@@ -645,6 +654,15 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/history-unavailable` | 历史分页不可用 | 是 | |
 | `session/projection-unsupported` | 投影不可用/迁移中 | 否 | §A5（`migration-required`） |
 
+**workspace/【P3】**
+
+| code | 含义 | retryable | 说明 |
+|---|---|---|---|
+| `workspace/not-found` | `workspaceId` 在电脑上不存在（可能在桌面被删） | 否 | 手机刷新 `workspace/list` 后让用户重选（§5.9.3） |
+| `workspace/default-unavailable` | 配置的默认工作区目录不存在且不允许自动创建 | 否 | `details.path`；Host 配置问题（§5.9.2） |
+| `workspace/attach-failed` | 会话已创建但归组失败 | 否 | `details.{sessionId,workspaceId}`；会话仍存在，落「未分组」（§5.9.3） |
+| `workspace/unavailable` | 该电脑没有 workspace controller | 否 | 非 web profile；正常应靠 caps 协商避免（§L9） |
+
 **stream/**
 
 | code | 含义 | retryable |
@@ -694,8 +712,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | 方法/操作 | 重试 | 身份键 | 规则 |
 |---|---|---|---|
 | `session/send` | ✅ 自动 | `requestId`（客户端生成，永久稳定） | 超时/断线后用**同一 `requestId` + 同一内容**重试；bridge 必须按 `(sessionId, requestId)` **合并在途调用**（见下） |
-| `session/list`、`session/search`、`session/history`、`session/projections`、`pending/list`、`host/info` | ✅ 自动 | 无 | 只读，安全 |
-| `session/create` | ❌ 不自动 | 无（v1） | 非幂等；超时后先 `session/list` 对账再决定（官方 create 可能复用空白会话，§A2） |
+| `session/list`、`session/search`、`session/history`、`session/projections`、`pending/list`、`host/info`、`workspace/list` | ✅ 自动 | 无 | 只读，安全（`workspace/list` 每次现读内存投影，§L6） |
+| `session/create` | ❌ 不自动 | 无（v1） | 非幂等；超时后先 `session/list` 对账再决定（官方 create 可能复用空白会话，§A2）；带 `workspaceId` 时同样不自动重试（§5.9） |
 | `session/fork` | ❌ 不自动 | 无（v1） | 同上；超时后对账 |
 | `session/rename` | ❌ 不自动 | 无（v1） | 超时后 `session/list` 对账 |
 | `session/stop` | ❌ 不自动 | 无 | 重复 cancel 可能误伤随后新开的回合；由用户手动重试 |
@@ -736,9 +754,10 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | mobile/v1 方法 | args | value | 官方映射（`implementation-facts.md`） |
 |---|---|---|---|
 | `host/info` | `{}` | `{host, caps, limits, authEpoch}` | bridge 本地元信息（不涉及 `modelCatalog`；v1 不做模型选择） |
-| `session/list` | `{}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`（§A3） |
+| `workspace/list`【P3】 | `{}` | `{items:[WorkspaceView], archivedSessionIds, defaultWorkspaceId?}` | `ctx.workspaceRegistry.list()` 同步投影（§L6）；**非流式**，每次现读 |
+| `session/list` | `{}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`（§A3）；bridge 附派生的 `workspaceId` 并按 §5.8 过滤 |
 | `session/search` | `{query}` | `{items, hasMore}` | `sessionController.search({query})`（§A3，响应形状已确认）；**非 P1 必需能力**，cap 位按后续阶段开放 |
-| `session/create` | `{cwd?, agentPreset?}` | `{sessionId, agentPreset?}` | `sessionController.create`；可能复用空白会话（§A2/§A3） |
+| `session/create` | `{workspaceId?, cwd?, agentPreset?}` | `{sessionId, agentPreset?, workspaceId?}` | `sessionController.create`；可能复用空白会话（§A2/§A3）；`workspaceId` 与 `cwd` **互斥**（§L3、§5.9） |
 | `session/rename` | `{sessionId, title}` | `{title, seq}` | `sessionController.rename`（§A3） |
 | `session/fork` | `{sessionId, atSeq?, allowMigration?}` | `{sessionId}` | `sessionController.fork`（§A3） |
 | `session/history` | `{sessionId, throughSeq, beforeSeq?, maxMessages?, turnWindow?}` | `{records, hasMore}` ✅ | `sessionController.page`（§A5；官方 `SessionPage` = `{records, hasMore}`，`records` 与订阅快照同构） |
@@ -753,10 +772,14 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `question/respond` | `{pendingId, answers}` | `{settled:true, duplicate?, outcome}` | `open`: waterfall；`continued`: `ctx.userQuestions.answer`（§B5） |
 
 - 方法名分隔符是 `/`；命名空间只用于分组，bridge 按完整字符串匹配白名单。
-- **v1 不暴露**：terminal、settings、pluginManager、任意文件浏览、workspace 枚举、模型选择、附件。
+- **v1 不暴露**：terminal、settings、pluginManager、任意文件浏览、模型选择、附件。
   这些属于桌面能力或需要另行核实 DSH API（不在 `implementation-facts.md` 结论内），不得在协议里先写死。
+- **v1 暴露 WorkSpace（P3）**：`workspace/list` 与 `session/create.workspaceId` 只做「分类 + 选择」，
+  **不做**工作区创建/重命名/删除、归档动作、pin、组内排序。依据见 §L；刻意不暴露 `workspace/follow`
+  （registry 是同步投影，见 §L6）与 `directoryPicker/*`（目录选择属桌面能力）。
 - `SessionSummary` 只下发手机需要的字段（bridge 裁剪）：`sessionId`、`title`、`running`、`blank`、
-  `updatedAt`、`parentSessionId`、`origin`、`cwd`（可脱敏为 basename）、`agentAvailable`、`projections`（裁剪后）。
+  `updatedAt`、`parentSessionId`、`origin`、`cwd`（可脱敏为 basename）、`agentAvailable`、`projections`（裁剪后）、
+  `workspaceId`（**bridge 派生**，见 §5.8）。
   官方字段全集见 §A2（`types.d.ts:160–173`）。
 
 ### 5.2 参数陷阱与 bridge 责任
@@ -765,6 +788,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   手机协议**不暴露**这些名字；bridge 负责组装官方 arg，手机侧只用业务字段。
 - bridge 必须做参数白名单校验（拒绝未知/多余字段或忽略未知可选字段）并映射为 `protocol/args-invalid`；
   不允许把手机 args 原样透传给 DSH 的严格 wire 校验（会因 arg 名/多键失败）。
+- `session/create` 的 `workspaceId` 与 `cwd` 互斥：bridge 必须在本地先拦（`protocol/args-invalid`），
+  不要把两个都传给 DSH 换取 `gateway/bad-request`（§L3）。
 - 所有方法必须在 `hello` 之后调用；否则 `protocol/not-authenticated`。
 
 ### 5.3 `session/send`（= DSH `prompt`）
@@ -864,6 +889,121 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - `assistantStream` 是**临时流 baseline**（§C2），不是持久事件；客户端用它重建正在流式的临时行。
 - 同一 `(connection, sessionId)` 建议只保持一个活跃订阅；bridge 不保证多个订阅的去重。
 - `session/unsubscribe` 终止订阅，bridge 关闭上游 follow；`sub_end` 也会因服务端原因结束订阅。
+
+### 5.8 工作区分类与筛选（P3）
+
+> **实现状态（2026-10-20）**：✅ 已实现并于真实 DSH 验证（`tools/bridge-probe` 场景 `r9`，10/10 断言通过）。
+
+#### 5.8.1 `workspace/list`
+
+```jsonc
+{ "t": "req", "id": "c_05", "method": "workspace/list", "args": {} }
+```
+
+```jsonc
+{
+  "t": "res", "id": "c_05", "ok": true,
+  "value": {
+    "items": [
+      { "workspaceId": "60bf536e-…", "title": "dsh_mobie",
+        "path": "D:\\dev\\agentPrograms\\dsh_mobie",
+        "sessionCount": 10, "createdAt": "2026-10-18T11:35:24.613Z",
+        "updatedAt": "2026-10-19T14:57:39.153Z" }
+    ],
+    "archivedSessionIds": ["session-…"],
+    "defaultWorkspaceId": "60bf536e-…"
+  }
+}
+```
+
+规则【协议定义】：
+
+- 数据源是 `ctx.workspaceRegistry.list()` 的**同步内存投影**，每次调用现读，**不是流**；
+  工作区变化后手机重调本方法即可（不需要订阅、不需要增量）。依据 §L6。
+- `items` 顺序 = 注册表权威顺序（`workspaceIds`），手机不得重排。
+- `path` 是 canonical 绝对路径（已 `fs.realpath`）。手机**只用于副标题展示**（可 `shortDir`），
+  不得用它反推或拼接文件路径。
+- `sessionCount` 是**过滤后**的计数：与 `session/list` 同口径（§5.8.2），即已排除归档与 subagent。
+  未分组的数量**不在本响应内**，由手机从 `session/list` 自行统计（`workspaceId === undefined`）。
+- `archivedSessionIds` 本期**只用于读侧隐藏**（§5.8.2）；v1 不提供归档/取消归档动作。
+- `defaultWorkspaceId` 是 **bridge 配置**的默认工作区（§5.9.2），不是 DSH 的首次使用默认工作区
+  （后者无公开读接口，见 §L8）。bridge 未配置时该字段缺省。
+- 能力缺失（非 web profile 无 workspace controller，§L9）⇒ 该能力位不出现在 `hello_ok.caps` 中；
+  手机在 caps 缺失时必须**退回平铺列表**，不得报错。
+
+#### 5.8.2 可见性口径（`session/list` 与 `session/search`）
+
+手机的默认可见性对齐桌面 `sessionVisible()`，但**本期只做归档隐藏**（用户已确认）：
+
+| 条件 | 是否下发 | 说明 |
+|---|---|---|
+| `origin === 'subagent'` | ❌ 隐藏 | 桌面同样隐藏；子 agent 走父会话 |
+| `sessionId ∈ archivedSessionIds` | ❌ 隐藏 | **本期唯一的读侧隐藏**；无归档动作 |
+| `blank === true` 且非当前会话 | ✅ **照常下发** | 与桌面不同：手机会话打开后才能看到刚建的空会话，隐藏会造成「刚建就消失」 |
+| 其他 | ✅ 下发 | |
+
+- 该口径必须在 `session/list` **和** `session/search` 上一致。
+- 过滤发生在 bridge，**不改 DSH 返回的 `seq`/事件结构**；`SessionSummary` 只少一行，不裁剪字段。
+- 若某 workspace 过滤后 `sessionCount === 0`，`workspace/list` 仍返回该 workspace（与桌面一致：
+  空工作区仍然显示为分组），由手机决定是否折叠。
+
+#### 5.8.3 手机侧分类与筛选（展示约定，非线格式约束）
+
+- 分组顺序 = `workspace/list.items` 顺序，「未分组」固定排最后。
+- 筛选是多选：选中集合为空 ≡ 全部；「未分组」可作为独立筛选项。
+- 筛选状态按 `(device, hostId)` 持久化在手机本地，**不上报 bridge**。
+- 新建会话的默认目标 = 手机上次选择 > `defaultWorkspaceId` > 不传（落未分组）。
+
+### 5.9 `session/create` 与默认工作区（P3）
+
+> **实现状态（2026-10-20）**：✅ 已实现并于真实 DSH 验证（`r9/create-joins-default`、
+> `r9/mutual-exclusion`、`r9/unknown-workspace`、`r9/ungrouped-escape`、`r9/counts-match`）。
+>
+> **实现补充（bridge 行为，协议未强制）**：bridge 启动时会**主动解析一次**配置的默认工作区
+> （调 `workspaceController.create({path})`，天然幂等）。原因：`workspace/list` 是纯读，
+> 若从不在启动时物化，新装主机上首个 `workspace/list` 会报不出 `defaultWorkspaceId`，
+> 手机的首次「新建」就得先触发一次隐式创建。解析失败只记 warn（不阻塞 bridge 启动），
+> 真正 `session/create` 时仍按 §5.9.2 显式失败。
+
+#### 5.9.1 请求与响应
+
+```jsonc
+{ "t": "req", "id": "c_06", "method": "session/create",
+  "args": { "workspaceId": "60bf536e-…" } }        // 或 { "cwd": "D:\\…" }，不可同时
+```
+
+```jsonc
+{ "t": "res", "id": "c_06", "ok": true,
+  "value": { "sessionId": "s_…", "workspaceId": "60bf536e-…" } }
+```
+
+规则【协议定义】：
+
+- `workspaceId` 与 `cwd` **互斥**（§L3）；同时出现 ⇒ `protocol/args-invalid`，bridge 本地拦截。
+- `value.workspaceId` 是**实际生效**的归属：不带 `workspaceId` 创建时该字段缺省（= 未分组）。
+  手机用它来立刻把新会话放进正确分组，不必等下一次 `session/list`。
+- 不传任何归属参数 ⇒ 沿用现状（DSH `defaultCwd` = 进程 cwd，§L4），会话落「未分组」。
+  **这是显式降级路径，不是默认路径**（默认路径见 §5.9.2）。
+- 与既有约束一致：`session/create` **无幂等键，不自动重试**（§4.4）。
+
+#### 5.9.2 默认工作区的解析顺序（bridge 责任）
+
+```text
+1. 手机本次显式传 workspaceId            → 用它
+2. 手机显式要求不归组（allowUngrouped）   → 不传归属参数
+3. bridge 配置的 defaultWorkspacePath 能解析出 workspace → 用它
+4. 以上都不满足                          → 不传归属参数（落未分组）
+```
+
+- 第 3 步的实现：bridge 启动（或首次需要时惰性）用配置的 `defaultWorkspacePath` 调
+  `workspaceController.create({path})`。该调用**天生幂等**（同 canonical path 复用既有 workspace），
+  因此每次解析都调也不会产生重复工作区。
+- `ensureDefaultWorkspace` 配置为 `true` 时允许 bridge `mkdir -p` 后再注册；
+  为 `false`（默认）时若目录不存在，bridge 记录 warn 并**让本次 create 失败**，
+  返回 `workspace/default-unavailable`（`details.path`）。**不得静默降级到未分组**——
+  静默会把「配置写错」伪装成「功能正常」。
+- 手机想显式降级时传 `{ "allowUngrouped": true }`，bridge 跳过第 3 步。
+- 错误码定义见 §4.3「workspace/」分组（此处不重复列表，避免两处漂移）。
 
 ---
 
@@ -1224,12 +1364,25 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
   - 若此前是手机提交的，先等 durable 证据（可能稍后到）；
   - 无证据 ⇒ `interaction/closed {reason:"closed-unconfirmed", external:true}`；
   - 若能从 durable 事件/投影确认结果 ⇒ `reason:"settled"` 并带 outcome。
+- **外部作答的结算增强（2026-10-20 已实现）**：收到 `cancel` 后的宽限期内，bridge 会
+  1. 对提问：读 `userQuestions` 投影（原逻辑）；
+  2. 对审批：**回读该会话的 `session/history` 尾部**，按 audit id 找
+     `approval/decided {id, outcome}`（§7.5.1）。
+  查到即广播 `settled` + `outcome` + `outcomeSource:"durable"` + `external:true`。
+  > 为什么需要回读：桌面作答时 bridge 若没在订阅该会话，`approval/decided` 事件从未经过
+  > bridge，只能事后从日志补。`session/history` 是冷读、不激活 Agent（§A5），可安全用于关闭路径。
+  >
+  > bridge 另外在收到任何 pending 的 waterfall 时**主动 follow 该会话**（`watchInternal`，
+  > 上限 16 个会话、TTL 10 分钟），让「手机在线期间的桌面作答」多数能直接走事件路径而非回读。
+  >
+  > 仍无证据时保持 `closed-unconfirmed`，**不得**猜测结果为 allowed/rejected。
+- **`external:true` 的语义**：该 pending 不是本机（这台手机）作答的。手机据此显示
+  「已在其他端处理」并**可以展示恢复出的 outcome**（此前只能显示「结果未知」）。
 - **关闭原因词表**（`interaction/closed.reason`，固定集合）：
 
 | reason | 产生条件 | 手机 UI |
 |---|---|---|
-| `settled` | bridge 已拿到 durable 证据（会话事件/投影）或自身可验证结算；必须带 `outcome` 与 `outcomeSource` | 显示结果（allowed-once / rejected / answers / cancelled），标记已处理 |
-| `closed-unconfirmed` | 收到官方 `cancel` 帧或连接关闭，但没有可验证 outcome（无法区分正常结算/撤销/异常） | 「已关闭，结果未知/可能已在其他端处理」；不显示成功或拒绝 |
+| `settled` | bridge 已拿到 durable 证据（会话事件/投影）或自身可验证结算；必须带 `outcome` 与 `outcomeSource` | 显示结果（allowed-once / rejected / answers / cancelled），标记已处理 || `closed-unconfirmed` | 收到官方 `cancel` 帧或连接关闭，但没有可验证 outcome（无法区分正常结算/撤销/异常） | 「已关闭，结果未知/可能已在其他端处理」；不显示成功或拒绝 |
 | `failed` | bridge 转发/官方调用失败，且没有 durable outcome（如 `$events/result` 报错、`answer()` 返回 false） | 「提交失败，可刷新后重试」；不显示成功 |
 | `cancelled` | bridge 明确知道请求被撤销（如 turn cancel 事件且无 outcome 证据） | 「已取消」 |
 | `turn-ended` | 所属回合结束、pending 不再可答（bridge 依据事件/投影判定） | 「回合已结束」 |
@@ -1741,8 +1894,23 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
    Gateway 只签 session token；这样即使 Gateway 被攻陷，攻击者也不能凭空给新设备签发「主机认可的绑定」。
 10. **同 binding 单连接（supersede）**：v1 不做同设备多窗口/多连接；手机 App 单连接，简化 pending 广播与
     订阅一致性。多设备广播仍保留（多台手机互不 supersede）。
-11. **不暴露 workspace/模型/附件/terminal**：v1 方法表即全部能力；`host/info` 之外不额外发明 DSH 未核实接口。
-    新建会话仅接受 `cwd/agentPreset`，目录选择 UI 留 P2 并另行核实 DSH workspace API（⏳）。
+11. **不暴露 workspace 写入面/模型/附件/terminal**：v1 方法表即全部能力；`host/info` 之外不额外发明 DSH
+    未核实接口。**修正（2026-10-19）**：旧文写「workspace 枚举接口未核实」已过时——0.2.1-rc.2 有完整
+    Workspace Remote API（`implementation-facts.md` §L）。v1 只开放**读分类 + 创建时指定归属**
+    （`workspace/list`、`session/create.workspaceId`），不开放 create/rename/delete/archive/pin/排序与
+    `directoryPicker/*`（§5.8、§5.9）。
+11a. **为什么不订阅 `workspace/follow`**：`ctx.workspaceRegistry.list()` 是同步内存投影、不做持久化读
+    （§L6），`workspace/list` 现读即最新；订阅流会引入 baseline/增量/重连三套状态，却只换来「省一次
+    RPC」。代价写清：手机在电脑端增删工作区后，必须**重新拉取**才能看到（刷新/重连时自然发生）。
+11b. **会话归属不可变更 → UI 不做迁移**：官方没有跨工作区 attach 的 Remote 方法，`insertSessionBefore`
+    只做组内排序（§L1）。因此协议层不设「移动会话」方法，手机 UI 也不得暗示可迁移；
+    换组只能新建会话。这条**不是实现遗漏，是上游语义**。
+11c. **默认工作区由 bridge 配置决定，不复用 `initializeDefault`**：DSH 的默认工作区是「首次使用 + 空库」
+    语义且删过一次就永久禁用（§L5），且其 id 无公开读接口（§L8）。手机的运行期默认只能来自配置
+    （§5.9.2）。配置错误时**显式失败**（`workspace/default-unavailable`），不静默降级到未分组。
+11d. **可见性口径本期只做归档隐藏**：桌面 `sessionVisible()` 还隐藏非当前 `blank` 会话（§L7），
+    但手机隐藏刚建的空会话会造成「刚建就消失」，故 v1 明确**不隐藏 blank**（§5.8.2）。
+    差异是有意为之，不是对齐遗漏。
 12. **错误码分层 + `retryable`**：客户端重试策略不靠字符串猜测；`internal/upstream-*` 与 HTTP 5xx 式错误
     必须带 `retryable` 并与幂等身份配合（§4.4）。
 13. **推送不进 WS 帧**：P3 的推送注册/发送走 Gateway HTTP/服务端，协议只约定「通知 deep link 目标是
@@ -1799,8 +1967,32 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 - bridge 在 **loopback** 起管理 HTTP：`http://127.0.0.1:<adminPort>/admin`（默认 3781，只接受 127.0.0.1/::1）：
   - `GET /admin/info`：host 描述、hostPubKey、tlsFp、wsUrl、caps、pending 状态；
   - `GET|POST /admin/pair/new`：签发配对码，返回 `{code, expiresAt, pairingUri, qr}`；
-  - `GET /admin/bindings`、`POST /admin/revoke {bindingId|deviceId}`；
+  - `GET /admin/bindings`：`{hostId, items[]}`；`?format=html` 返回设备管理页（见下）；
+  - `POST /admin/revoke {bindingId|deviceId}`；
   - `GET /admin/debug`（诊断/日志环）与 `GET /admin/health`。
+- **鉴权（P2 补强）**：所有 `/admin/*` 路由都要求 admin token，**loopback 检查在 token 之前**
+  （非 loopback 直接 403，不比较 token）：
+  - 凭据来源二选一：`Authorization: Bearer <token>`（JSON 客户端首选）或 `?token=<token>`
+    （HTML 页面必须走 query，因为浏览器地址栏无法加 header）；
+  - 失败：JSON 请求返回 `401 {"error":"unauthorized"}`；`Accept: text/html` 请求返回 401 提示页；
+  - token 存 `<bridge dataDir>/admin.token`：32 字节随机数 base64url（43 字符，末尾换行），首次启动生成、
+    之后复用（重启不轮换），POSIX 0600（Windows 依赖用户目录 ACL，best-effort）；
+  - 比较用 `crypto.timingSafeEqual`，等长检查在前（不等长直接拒绝，不抛异常）；
+  - 启动日志打印一次带 token 的本地 URL（`/admin/bindings?format=html&token=…`）；
+  - 轮换：停机删除该文件，下次启动重新生成（没有"在线轮换"端点）。
+- **HTML 页面**（同一套 Neumorphism 设计变量，见 `src/admin-html.ts` 的 `ADMIN_CSS`）：
+  - `GET /admin/pair/new?format=html&token=…`：配对二维码页（P1/P2 验收界面），右上角导航到设备列表；
+  - `GET /admin/bindings?format=html&token=…`：设备管理页——列出 binding（设备名/截断 deviceId/平台/角色/
+    配对时间/证书到期/authEpoch/状态徽章），active 项提供「解绑此绑定」（binding 级）与「吊销此设备」
+    （device 级，danger 色）两个入口，空态引导去配对页；
+  - **二次确认**：点击破坏性按钮弹出确认层，必须**同时**勾选确认框并**输入设备名**（无 deviceName 时输入
+    deviceId）才启用提交；`Esc` / 点遮罩取消。
+- **服务端可选确认**：`POST /admin/revoke` 可带 `confirm: <deviceName|deviceId>`；带该字段时 bridge 校验其必须
+  等于目标 binding 的 `deviceName` 或 `deviceId`，否则 400 且不执行吊销。**不带该字段时行为不变**
+  （probe/e2e 等脚本调用保持兼容）。页面总是带 `confirm`，因此浏览器路径有服务端兜底。
+- **页面数据形状**：`/admin/bindings` 的 `items[]` 字段为
+  `{bindingId, deviceId, deviceName|null, platform|null, role, authEpoch, createdAt, certificateExpiresAt, revokedAt|null}`。
+  **不含 lastSeen/IP 区域**——bridge 目前不采集该数据，页面如实标注「未记录」而不虚构字段。
 - 管理面**不是** mobile/v1，不在 LAN 监听；桌面端（P2+ 的 Host UI/CLI）从 loopback 读取二维码/吊销。
 - P1 **不支持手填短码配对**：claim 需要 hostId/hostPubKey/tlsFp，这些只能由 QR 提供；手填留给后续阶段。
 

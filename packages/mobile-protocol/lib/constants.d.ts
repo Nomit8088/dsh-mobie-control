@@ -1,0 +1,62 @@
+/** Frozen mobile/v1 constants (see docs/protocol.md §2–§4). */
+export declare const PROTOCOL_VERSION: "mobile/v1";
+/** Defaults announced in hello_ok.limits; the server may narrow them. */
+export declare const DEFAULT_LIMITS: {
+    readonly maxFrameBytes: number;
+    readonly pingIntervalMs: 25000;
+    readonly pongTimeoutMs: 10000;
+    readonly idleTimeoutMs: 75000;
+    readonly reqTimeoutMs: 15000;
+    readonly maxInFlight: 16;
+    readonly pendingRetentionMs: 3600000;
+};
+export interface Limits {
+    maxFrameBytes: number;
+    pingIntervalMs: number;
+    pongTimeoutMs: number;
+    idleTimeoutMs: number;
+    reqTimeoutMs: number;
+    maxInFlight: number;
+    pendingRetentionMs: number;
+}
+/**
+ * Capabilities the bridge advertises in hello_ok (intersection with client caps).
+ *
+ * `workspace/list` is conditional (protocol §3.5): it appears only when the Host
+ * actually composes a workspace controller. Phones MUST fall back to a flat
+ * session list when it is absent; they must not treat that as an error.
+ */
+export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "session/list", "session/search", "session/create", "session/rename", "session/fork", "session/history", "session/send", "session/stop", "session/subscribe", "session/projections", "session/assistantStream", "pending/list", "approval", "question"];
+/** Capability bit gating the workspace grouping surface (protocol §5.8). */
+export declare const CAP_WORKSPACE_LIST: "workspace/list";
+/** WebSocket close codes reused as bye.code (protocol.md §2.8). */
+export declare const CLOSE_CODES: {
+    readonly normal: 1000;
+    readonly revoked: 4001;
+    readonly versionUnsupported: 4002;
+    readonly authFailed: 4003;
+    readonly authTimeout: 4004;
+    readonly superseded: 4005;
+    readonly backpressure: 4006;
+    readonly frameTooLarge: 4007;
+    readonly idleTimeout: 4008;
+    readonly hostRestart: 4009;
+    readonly relayAuthSyncRequired: 4010;
+    readonly rateLimited: 4011;
+    readonly gatewayLinkRejected: 4012;
+    readonly tlsRequired: 4013;
+};
+/** Mobile->bridge frame limit; bridge->mobile limit is maxFrameBytes (1 MiB). */
+export declare const MAX_INBOUND_FRAME_BYTES: number;
+/** Nonce / challenge lifetime (protocol.md §3.3.1). */
+export declare const CHALLENGE_TTL_MS = 30000;
+/** Pair code lifetime and claimed-record idempotency window (protocol.md §3.2.1/§3.2.3). */
+export declare const PAIR_CODE_TTL_MS = 60000;
+export declare const PAIR_CLAIMED_RETENTION_MS = 120000;
+export declare const PAIR_CLAIMING_TIMEOUT_MS = 30000;
+export declare const PAIR_MAX_FAILURES_PER_MINUTE = 5;
+/** Binding certificate default validity (protocol.md §3.2.2). */
+export declare const BINDING_CERT_TTL_MS: number;
+export declare const OUTBOUND_BUFFER_MAX_BYTES: number;
+export declare const OUTBOUND_BUFFER_MAX_FRAMES = 2000;
+export declare const MAX_CONNECTIONS_PER_HOST = 8;

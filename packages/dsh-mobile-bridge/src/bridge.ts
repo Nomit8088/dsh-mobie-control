@@ -6,21 +6,23 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { BRIDGE_CAPABILITIES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "../../mobile-protocol/src/constants.ts";
-import { BridgeError, toWireError } from "../../mobile-protocol/src/errors.ts";
-import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "../../mobile-protocol/src/frames.ts";
-import { encodePairingUri } from "../../mobile-protocol/src/qr.ts";
-import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "../../mobile-protocol/src/util.ts";
-import { generateEd25519Identity } from "../../mobile-protocol/src/sign.ts";
+import { BRIDGE_CAPABILITIES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { BridgeError, toWireError } from "@dsh-mobile/protocol";
+import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobile/protocol";
+import { encodePairingUri } from "@dsh-mobile/protocol";
+import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
+import { generateEd25519Identity } from "@dsh-mobile/protocol";
 import { AdminServer } from "./admin.ts";
+import { loadOrCreateAdminToken } from "./admin-token.ts";
 import { checkConnectionAuthorization } from "./auth.ts";
 import { PairingManager, type PairingClaimInput } from "./pairing.ts";
 import { PendingManager } from "./pending.ts";
 import { OwnerEventClient } from "./owner-client.ts";
 import { SessionService, type MobileSink, type SessionControllerLike } from "./sessions.ts";
+import { WorkspaceService, type WorkspaceControllerLike, type WorkspaceRegistryLike } from "./workspaces.ts";
 import { BridgeStore, identityFromStored, newStoreData, type StoreData } from "./store.ts";
 import { generateTlsMaterial, localLanAddresses, pickLanAddress, validateTlsMaterial } from "./tls.ts";
-import { BRIDGE_VERSION, type BridgeConfig, type HostDescriptor } from "./types.ts";
+import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { MobileTransport, type MobileConnection } from "./transport.ts";
 
 export interface BridgeContext {
@@ -30,6 +32,13 @@ export interface BridgeContext {
   connection: { authenticatedUrl(baseUrl: string): string };
   logger: { info(message: string): void; warn(message: string): void; error(message: string): void };
   on(event: "dispose", callback: () => void): void;
+  /**
+   * Optional-service lookup (cordis `ctx.get`). Workspace services exist only on
+   * hosts composing the web app (implementation-facts.md §L9), so they are
+   * resolved lazily by name instead of being declared in `inject` — declaring
+   * them would stop the plugin from loading on profiles without them.
+   */
+  get(name: string): unknown;
 }
 
 interface ValidatedSend {
@@ -99,9 +108,14 @@ export class Bridge {
   private sessions: SessionService | undefined;
   private owner: OwnerEventClient | undefined;
   private pending: PendingManager | undefined;
+  private workspaces: WorkspaceService | undefined;
   private transport: MobileTransport | undefined;
   private admin: AdminServer | undefined;
-  private hostIdentity: import("../../mobile-protocol/src/sign.ts").Ed25519Identity | undefined;
+  /** Bearer token guarding every /admin/* route (docs/security.md §17.2). */
+  private adminToken = "";
+  private adminTokenPath = "";
+  private adminTokenCreated = false;
+  private hostIdentity: import("@dsh-mobile/protocol").Ed25519Identity | undefined;
   private hostId = "";
   private hostName = "";
   private hostBootId = "";
@@ -114,9 +128,11 @@ export class Bridge {
 
   constructor(ctx: BridgeContext, config: BridgeConfig) {
     this.ctx = ctx;
-    this.config = config;
+    // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
+    // every read below is a plain value. See plainBridgeConfig().
+    this.config = plainBridgeConfig(config);
     const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
-    this.dataDir = config.dataDir ?? join(dshHome, "mobile-bridge");
+    this.dataDir = this.config.dataDir ?? join(dshHome, "mobile-bridge");
   }
 
   get hostDescriptor(): HostDescriptor {
@@ -139,6 +155,10 @@ export class Bridge {
     this.hostId = data.host.hostId;
     this.hostName = data.host.hostName;
     this.hostBootId = newHostBootId();
+    const adminToken = await loadOrCreateAdminToken(this.dataDir);
+    this.adminToken = adminToken.token;
+    this.adminTokenPath = adminToken.path;
+    this.adminTokenCreated = adminToken.created;
     const tls = data.tls;
     const bindHost = pickLanAddress(this.config.host);
     const port = this.config.port ?? 3780;
@@ -158,9 +178,41 @@ export class Bridge {
     this.pairing = pairing;
 
     let pending: PendingManager | undefined;
+    const workspaces = new WorkspaceService(
+      this.optionalService<WorkspaceRegistryLike>("workspaceRegistry"),
+      this.optionalService<WorkspaceControllerLike>("workspaceController"),
+      {
+        ...(this.config.defaultWorkspacePath === undefined ? {} : { defaultWorkspacePath: this.config.defaultWorkspacePath }),
+        ...(this.config.ensureDefaultWorkspace === undefined ? {} : { ensureDefaultWorkspace: this.config.ensureDefaultWorkspace }),
+      },
+    );
+    this.workspaces = workspaces;
+    if (workspaces.available) {
+      this.log("info", "workspace grouping enabled (workspace/list advertised)");
+      // Materialize the configured default Workspace up front. `workspace/list`
+      // reports it without side effects, so without this eager resolve a fresh
+      // host would advertise a default it cannot yet name, and the phone's first
+      // "new session" would have to discover it (protocol §5.9.2).
+      if (workspaces.configured) {
+        void workspaces
+          .resolveDefault()
+          .then((workspaceId) => this.log("info", "default workspace resolved: " + workspaceId))
+          .catch((error: unknown) => {
+            this.log(
+              "warn",
+              "configured default workspace is unavailable: " +
+                (error instanceof Error ? error.message : String(error)),
+            );
+          });
+      }
+    } else {
+      this.log("info", "no workspace registry on this host: workspace/list will not be advertised");
+    }
     const sessions = new SessionService(this.ctx.sessionController, {
       maxMessages: this.config.maxMessages ?? 50,
       onSessionEvent: (sessionId, event) => pending?.onSessionEvent(sessionId, event),
+      ...(workspaces.available ? { workspaceOwnership: () => workspaces.ownershipIndex() } : {}),
+      ...(workspaces.available ? { archivedSessionIds: () => workspaces.archivedSessionIds() } : {}),
     });
     this.sessions = sessions;
 
@@ -192,6 +244,12 @@ export class Bridge {
         connection.send(frame);
       },
       log: (level, message) => this.log(level, message),
+      ...(workspaces.available ? { workspaceIdForSession: (sessionId: string) => workspaces.workspaceIdFor(sessionId) } : {}),
+      watchSession: (sessionId: string) => {
+        void sessions.watchInternal(sessionId).catch((error: unknown) => {
+          this.log("warn", "cannot watch session " + sessionId + " for settlement evidence: " + (error instanceof Error ? error.message : String(error)));
+        });
+      },
     });
     this.pending = pending;
 
@@ -205,7 +263,7 @@ export class Bridge {
         dshVersion: this.hostDescriptor.dshVersion,
         bridgeVersion: BRIDGE_VERSION,
         tls,
-        caps: [...BRIDGE_CAPABILITIES],
+        caps: this.capabilities(),
         hostBootId: this.hostBootId,
         bindHost,
         port,
@@ -236,13 +294,20 @@ export class Bridge {
       bindings: () => this.adminBindings(),
       revoke: (input) => this.adminRevoke(input),
       debug: () => this.adminDebug(),
+      token: () => this.adminToken,
       log: (level, message) => this.log(level, message),
     });
     this.admin = admin;
     await admin.start(adminHost, adminPort);
+    // Printed exactly once per start so the operator can click through to the
+    // device list. It is a local-only secret; §17.1 keeps it out of evidence logs
+    // (probe/e2e redact `token=`), and the token file itself is 0600 best-effort.
+    this.log("info", "admin UI (token required): " + admin.browserUrl);
+    if (this.adminTokenCreated) this.log("info", "generated new admin token at " + this.adminTokenPath);
 
     this.maintenanceTimer = setInterval(() => {
       void this.pairing?.maintain();
+      this.sessions?.maintainInternalWatches();
     }, 30_000);
     this.maintenanceTimer.unref?.();
 
@@ -383,10 +448,14 @@ export class Bridge {
         case "host/info":
           return makeResOk(id, {
             host: this.hostDescriptor,
-            caps: [...BRIDGE_CAPABILITIES],
+            caps: this.capabilities(),
             limits: { ...DEFAULT_LIMITS },
             authEpoch: connection.authEpoch ?? 0,
           });
+        case "workspace/list": {
+          const workspaceService = this.requireWorkspaces();
+          return makeResOk(id, workspaceService.list(await this.requireSessions().listVisible()));
+        }
         case "session/list":
           return makeResOk(id, await this.requireSessions().list());
         case "session/search":
@@ -394,7 +463,20 @@ export class Bridge {
         case "session/create": {
           const cwd = optionalString(args, "cwd");
           const agentPreset = optionalString(args, "agentPreset");
-          return makeResOk(id, await this.requireSessions().create({ ...(cwd === undefined ? {} : { cwd }), ...(agentPreset === undefined ? {} : { agentPreset }) }));
+          const explicitWorkspaceId = optionalString(args, "workspaceId");
+          const allowUngrouped = optionalBoolean(args, "allowUngrouped") === true;
+          if (explicitWorkspaceId !== undefined && cwd !== undefined) {
+            throw new BridgeError("protocol/args-invalid", "workspaceId and cwd are mutually exclusive");
+          }
+          const workspaceId = await this.resolveCreateWorkspace(explicitWorkspaceId, cwd, allowUngrouped);
+          return makeResOk(
+            id,
+            await this.requireSessions().create({
+              ...(workspaceId === undefined ? {} : { workspaceId }),
+              ...(cwd === undefined ? {} : { cwd }),
+              ...(agentPreset === undefined ? {} : { agentPreset }),
+            }),
+          );
         }
         case "session/rename":
           return makeResOk(id, await this.requireSessions().rename({ sessionId: requireString(args, "sessionId"), title: requireString(args, "title") }));
@@ -448,9 +530,68 @@ export class Bridge {
     }
   }
 
+  /**
+   * Look up an optional Host service by name. Returns undefined when the profile
+   * does not compose it; never throws (a missing optional service is a normal
+   * deployment shape, not an error).
+   */
+  private optionalService<T>(name: string): T | undefined {
+    try {
+      const value = this.ctx.get(name);
+      return value === undefined || value === null ? undefined : (value as T);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Capabilities this host can actually serve. `workspace/list` is conditional
+   * (protocol §3.5): a profile without a workspace controller must not advertise
+   * it, so the phone falls back to a flat list instead of calling a dead method.
+   */
+  private capabilities(): string[] {
+    const caps: string[] = [];
+    for (const cap of BRIDGE_CAPABILITIES) {
+      if (cap === "workspace/list" && this.workspaces?.available !== true) continue;
+      caps.push(cap);
+    }
+    return caps;
+  }
+
   private requireSessions(): SessionService {
     if (this.sessions === undefined) throw new BridgeError("internal/bridge-error", "session service not ready");
     return this.sessions;
+  }
+
+  private requireWorkspaces(): WorkspaceService {
+    if (this.workspaces === undefined || !this.workspaces.available) throw new BridgeError("workspace/unavailable");
+    return this.workspaces;
+  }
+
+  /**
+   * Decide which Workspace a new session joins (protocol §5.9.2), in order:
+   *  1. an explicit `workspaceId` from the phone;
+   *  2. an explicit `cwd` (the caller opted out of grouping by naming a path);
+   *  3. `allowUngrouped:true` — an explicit request to stay ungrouped;
+   *  4. the bridge-configured default Workspace;
+   *  5. nothing, which lands the session in Ungrouped.
+   *
+   * Step 4 fails loudly (`workspace/default-unavailable`) rather than silently
+   * falling through to Ungrouped: a broken host configuration must not look like
+   * normal operation.
+   */
+  private async resolveCreateWorkspace(
+    explicitWorkspaceId: string | undefined,
+    cwd: string | undefined,
+    allowUngrouped: boolean,
+  ): Promise<string | undefined> {
+    if (explicitWorkspaceId !== undefined) return explicitWorkspaceId;
+    if (cwd !== undefined) return undefined;
+    if (allowUngrouped) return undefined;
+    const workspaceService = this.workspaces;
+    if (workspaceService === undefined || !workspaceService.available) return undefined;
+    if (!workspaceService.configured) return undefined;
+    return workspaceService.resolveDefault();
   }
 
   private requirePending(): PendingManager {
@@ -474,7 +615,7 @@ export class Bridge {
       tlsFp: this.store?.current.tls.spkiFingerprint ?? "",
       wsUrl: this.wsUrl,
       adminUrl: this.admin?.url ?? "",
-      caps: [...BRIDGE_CAPABILITIES],
+      caps: this.capabilities(),
       pending: this.pending?.debugState() ?? null,
       startedAt: this.store?.current.hostBootCount ?? 0,
     };

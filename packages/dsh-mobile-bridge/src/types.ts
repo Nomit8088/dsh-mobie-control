@@ -23,6 +23,18 @@ export interface BridgeConfig {
   outboundMaxBytes?: number;
   /** DSH version reported in host descriptors; defaults to DSH_VERSION env or "unknown". */
   dshVersion?: string;
+  /**
+   * Fully qualified directory whose Workspace new phone sessions join by
+   * default (docs/protocol.md §5.9.2). Omit to let phone sessions land in
+   * "Ungrouped" unless the caller names a Workspace.
+   */
+  defaultWorkspacePath?: string;
+  /**
+   * Create `defaultWorkspacePath` (recursively) when it does not exist.
+   * Default false: a missing directory fails the create with
+   * `workspace/default-unavailable` instead of silently degrading.
+   */
+  ensureDefaultWorkspace?: boolean;
 }
 
 export interface TlsMaterial {
@@ -31,6 +43,42 @@ export interface TlsMaterial {
   spkiFingerprint: string;
   createdAt: number;
   hostName: string;
+}
+
+/**
+ * A schemastery field marked `.volatile()` does not project as a plain value:
+ * `Config({...})` yields `{ get() }` in its place so the Host can publish live
+ * updates. Every shipped DSH plugin reads such a field as `config.x.get()`;
+ * treating it as a value silently produces `[object Object]` where a number or
+ * string was expected (a port that never binds, a name that never shows).
+ */
+interface VolatileAccessor<T> {
+  get(): T;
+}
+
+function isVolatileAccessor<T>(value: unknown): value is VolatileAccessor<T> {
+  return value !== null && typeof value === "object" && typeof (value as VolatileAccessor<T>).get === "function";
+}
+
+/** Read one config field, unwrapping a volatile accessor when present. */
+export function readConfigField<T>(value: T | VolatileAccessor<T> | undefined): T | undefined {
+  return isVolatileAccessor<T>(value) ? value.get() : (value as T | undefined);
+}
+
+/**
+ * Snapshot a resolved Cordis Config into a plain {@link BridgeConfig}.
+ *
+ * The bridge intentionally snapshots: it binds a TLS listener, writes a host
+ * identity and reads the window sizes once per start, so a changed value is a
+ * restart, not a hot swap. The configuration page says so explicitly.
+ */
+export function plainBridgeConfig(config: BridgeConfig): BridgeConfig {
+  const plain: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(config)) {
+    const unwrapped = readConfigField(value as unknown);
+    if (unwrapped !== undefined) plain[key] = unwrapped;
+  }
+  return plain as BridgeConfig;
 }
 
 export interface HostDescriptor {

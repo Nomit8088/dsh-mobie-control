@@ -1,0 +1,106 @@
+/**
+ * P1 LAN TLS material: a persistent self-signed certificate whose SPKI
+ * SHA-256 fingerprint is the pairing trust anchor (docs/security.md §4.1,
+ * docs/protocol.md §2.1).
+ */
+import { createHash, createPublicKey, X509Certificate } from "node:crypto";
+import { networkInterfaces } from "node:os";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const selfsignedModule = require("selfsigned");
+const generate = selfsignedModule.generate ?? selfsignedModule.default?.generate ?? selfsignedModule;
+import { b64urlEncode, sha256 } from "@dsh-mobile/protocol";
+/** All non-internal IPv4 addresses of this host, stable order. */
+export function localLanAddresses() {
+    const out = [];
+    const interfaces = networkInterfaces();
+    for (const name of Object.keys(interfaces)) {
+        for (const entry of interfaces[name] ?? []) {
+            if (entry.family !== "IPv4" || entry.internal)
+                continue;
+            out.push(entry.address);
+        }
+    }
+    return out;
+}
+/** Choose the LAN address to advertise; explicit config wins, ignored addresses fall back to loopback. */
+export function pickLanAddress(configured) {
+    if (configured !== undefined && configured.length > 0 && configured !== "0.0.0.0" && configured !== "::") {
+        return configured;
+    }
+    return localLanAddresses()[0] ?? "127.0.0.1";
+}
+/** base64url(SHA-256(SubjectPublicKeyInfo DER)) of a PEM certificate. */
+export function spkiFingerprint(certPem) {
+    const certificate = new X509Certificate(certPem);
+    const spki = certificate.publicKey.export({ type: "spki", format: "der" });
+    const digest = createHash("sha256").update(spki).digest();
+    return b64urlEncode(new Uint8Array(digest));
+}
+/** Generate a fresh 10-year self-signed certificate with SANs for loopback and LAN addresses. */
+export async function generateTlsMaterial(hostName, lanAddresses) {
+    const altNames = [
+        { type: 2, value: "localhost" },
+        { type: 7, ip: "127.0.0.1" },
+    ];
+    for (const address of lanAddresses) {
+        if (address === "127.0.0.1")
+            continue;
+        if (!altNames.some((entry) => "ip" in entry && entry.ip === address))
+            altNames.push({ type: 7, ip: address });
+    }
+    const now = Date.now();
+    const pems = await generate([{ name: "commonName", value: "DSH Mobile Bridge" }], {
+        keySize: 2048,
+        algorithm: "sha256",
+        notBeforeDate: new Date(now - 24 * 60 * 60 * 1000),
+        notAfterDate: new Date(now + 10 * 365 * 24 * 60 * 60 * 1000),
+        extensions: [
+            { name: "basicConstraints", cA: false },
+            { name: "keyUsage", digitalSignature: true, keyEncipherment: true },
+            { name: "extKeyUsage", serverAuth: true },
+            { name: "subjectAltName", altNames },
+        ],
+    });
+    const material = {
+        certPem: pems.cert,
+        keyPem: pems.private,
+        spkiFingerprint: spkiFingerprint(pems.cert),
+        createdAt: now,
+        hostName,
+    };
+    return { material, certificate: new X509Certificate(pems.cert) };
+}
+/** Validate persisted material and that the stored fingerprint still matches the certificate. */
+export function validateTlsMaterial(material, now = Date.now()) {
+    try {
+        const certificate = new X509Certificate(material.certPem);
+        const validTo = Date.parse(certificate.validTo);
+        if (Number.isFinite(validTo) && validTo <= now)
+            return { ok: false, reason: "expired" };
+        const fingerprint = spkiFingerprint(material.certPem);
+        if (fingerprint !== material.spkiFingerprint)
+            return { ok: false, reason: "fingerprint-mismatch" };
+        return { ok: true };
+    }
+    catch {
+        return { ok: false, reason: "malformed" };
+    }
+}
+/** Derive an X.509 object for diagnostics (subject, SANs, validity). */
+export function describeCertificate(certPem) {
+    const certificate = new X509Certificate(certPem);
+    return {
+        subject: certificate.subject,
+        issuer: certificate.issuer,
+        validFrom: certificate.validFrom,
+        validTo: certificate.validTo,
+        subjectAltName: certificate.subjectAltName,
+        fingerprint256: certificate.fingerprint256,
+    };
+}
+/** Public key (PEM) derivation helper used by tests/diagnostics. */
+export function certificatePublicKeyPem(certPem) {
+    return createPublicKey(certPem).export({ type: "spki", format: "pem" }).toString();
+}
+export { sha256 };

@@ -1,0 +1,252 @@
+/**
+ * mobile/v1 wire frames: server-side constructors, client-side parsers and the
+ * exact frame shapes frozen by docs/protocol.md §2–§7.
+ */
+import { PROTOCOL_VERSION, type Limits } from "./constants.ts";
+import { type WireError } from "./errors.ts";
+export type TransportKind = "lan" | "relay";
+export interface HostInfo {
+    hostId: string;
+    name: string;
+    platform: string;
+    dshVersion: string;
+    bridgeVersion: string;
+}
+export interface BindingInfo {
+    bindingId: string;
+    role: "operator";
+    authEpoch: number;
+    certificateExpiresAt: number;
+    authMode: "lan-local" | "gateway-managed";
+    authLeaseExpiresAt?: number;
+}
+export interface ChallengeFrame {
+    t: "challenge";
+    v: typeof PROTOCOL_VERSION;
+    hostId: string;
+    hostName: string;
+    hostBootId: string;
+    nonce: string;
+    issuedAt: number;
+    expiresAt: number;
+    transport: {
+        kind: TransportKind;
+    };
+    hostProof: {
+        alg: "Ed25519";
+        sig: string;
+    };
+}
+export interface HelloFrame {
+    t: "hello";
+    v: string;
+    nonce: string;
+    hostId: string;
+    deviceId: string;
+    bindingId: string;
+    authEpoch: number;
+    proof: {
+        alg: string;
+        sig: string;
+    };
+    app?: {
+        name?: string;
+        version?: string;
+        platform?: string;
+    };
+    caps?: string[];
+}
+export interface HelloOkFrame {
+    t: "hello_ok";
+    v: typeof PROTOCOL_VERSION;
+    hostBootId: string;
+    generation: number;
+    host: HostInfo;
+    binding: BindingInfo;
+    caps: string[];
+    limits: Limits;
+    time: number;
+}
+export interface PingFrame {
+    t: "ping";
+    at: number;
+}
+export interface PongFrame {
+    t: "pong";
+    at: number;
+}
+export interface ReqFrame {
+    t: "req";
+    id: string;
+    method: string;
+    args: Record<string, unknown>;
+}
+export type ResFrame = {
+    t: "res";
+    id: string;
+    ok: true;
+    value?: unknown;
+} | {
+    t: "res";
+    id: string;
+    ok: false;
+    error: WireError;
+};
+export interface ErrorFrame {
+    t: "error";
+    error: WireError;
+}
+export interface ByeFrame {
+    t: "bye";
+    code: number;
+    reason?: string;
+}
+/** Raw durable DSH session event; structural fields must pass through unchanged. */
+export interface RawSessionEvent {
+    type: string;
+    seq: number;
+    time: number;
+    data: unknown;
+    surfaceOp?: unknown;
+    sourceEventSeqs?: number[];
+    [key: string]: unknown;
+}
+export interface EventFrame {
+    t: "event";
+    subId: string;
+    sessionId: string;
+    seq: number;
+    event: RawSessionEvent;
+    truncated?: boolean;
+    originalBytes?: number;
+}
+export type AssistantStartFrame = {
+    type: "start";
+    attemptId: string;
+    revision: number;
+    startedAfterSeq: number;
+    turn: number;
+    step: number;
+};
+export type AssistantChunkFrame = {
+    type: "chunk";
+    attemptId: string;
+    revision: number;
+    index: number;
+    time: number;
+    chunk: unknown;
+};
+export type AssistantEndFrame = {
+    type: "end";
+    attemptId: string;
+    revision: number;
+    index: number;
+    outcome: {
+        kind: "committed";
+        eventType: string;
+        seq: number;
+    } | {
+        kind: "abandoned";
+    };
+};
+export type AssistantInnerFrame = AssistantStartFrame | AssistantChunkFrame | AssistantEndFrame;
+export interface AssistantFrame {
+    t: "assistant";
+    subId: string;
+    sessionId: string;
+    frame: AssistantInnerFrame;
+}
+export interface SubEndFrame {
+    t: "sub_end";
+    subId: string;
+    reason: "unsubscribed" | "resync-required" | "host-restarted" | "error";
+    message?: string;
+}
+export interface ApprovalRequestFrame {
+    t: "approval/request";
+    pendingId: string;
+    sessionId: string;
+    agentId: string;
+    toolName: string;
+    callId?: string;
+    reason?: string;
+    displayReason?: string;
+    createdAt: number;
+    expiresAt?: number;
+    answerable: boolean;
+    /** Owning Workspace, derived by the bridge (protocol §5.8). Optional. */
+    workspaceId?: string;
+}
+export interface QuestionItem {
+    id: string;
+    question: string;
+    detail?: string;
+    header?: string;
+    options?: Array<{
+        label: string;
+        description?: string;
+    }>;
+    multiSelect?: boolean;
+    allowCustom?: boolean;
+    intent?: unknown;
+}
+export type QuestionPhase = "open" | "continued";
+export type QuestionAnswerPath = "waterfall" | "answer";
+export interface QuestionRequestFrame {
+    t: "question/request";
+    pendingId: string;
+    sessionId: string;
+    agentId: string;
+    callId: string;
+    phase: QuestionPhase;
+    answerPath: QuestionAnswerPath;
+    questions: QuestionItem[];
+    createdAt: number;
+    expiresAt?: number;
+    answerable: boolean;
+    unavailableReason?: "unavailable" | "expired" | "turn-ended" | "revoked";
+    /** Owning Workspace, derived by the bridge (protocol §5.8). Optional. */
+    workspaceId?: string;
+}
+export interface InteractionClosedFrame {
+    t: "interaction/closed";
+    pendingId: string;
+    kind: "approval" | "question";
+    reason: "settled" | "closed-unconfirmed" | "failed" | "cancelled" | "turn-ended" | "host-restarted" | "bridge-restarted" | "revoked" | "expired";
+    outcome?: {
+        value: unknown;
+    };
+    outcomeSource?: "durable" | "bridge";
+    byDeviceId?: string;
+    external?: boolean;
+    at: number;
+}
+export interface BindingRevokedFrame {
+    t: "binding/revoked";
+    bindingId: string;
+    /** Authorization epoch after the revocation (docs/protocol.md §8.6). */
+    authEpoch: number;
+    reason: "device-revoked" | "binding-revoked" | "auth-epoch-changed";
+    at: number;
+}
+export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame;
+export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame;
+export declare function encodeFrame(frame: OutboundFrame | InboundFrame): string;
+export declare function frameByteLength(text: string): number;
+/** Parse and validate one inbound client frame. */
+export declare function parseInboundFrame(text: string): InboundFrame;
+export declare function makeResOk(id: string, value?: unknown): ResFrame;
+export declare function makeResError(id: string, error: WireError): ResFrame;
+export declare function makeErrorFrame(error: WireError): ErrorFrame;
+export declare function makeBye(code: number, reason?: string): ByeFrame;
+export declare function makePong(at: number): PongFrame;
+export declare function makeHeads(): Limits;
+export declare function makeChallenge(input: Omit<ChallengeFrame, "t" | "v">): ChallengeFrame;
+export declare function makeHelloOk(input: Omit<HelloOkFrame, "t" | "v">): HelloOkFrame;
+export declare function makeEventFrame(input: Omit<EventFrame, "t">): EventFrame;
+export declare function makeAssistantFrame(input: Omit<AssistantFrame, "t">): AssistantFrame;
+export declare function makeSubEnd(input: Omit<SubEndFrame, "t">): SubEndFrame;
+export declare function makeApprovalFrame(input: Omit<ApprovalRequestFrame, "t">): ApprovalRequestFrame;
+export declare function makeQuestionFrame(input: Omit<QuestionRequestFrame, "t">): QuestionRequestFrame;
+export declare function makeInteractionClosed(input: Omit<InteractionClosedFrame, "t">): InteractionClosedFrame;
+export declare function makeBindingRevoked(input: Omit<BindingRevokedFrame, "t">): BindingRevokedFrame;

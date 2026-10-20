@@ -46,6 +46,13 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
 const OUT_DIR = path.join(ROOT, '.tmp', 'bridge-probe');
 const WORKSPACE = path.join(OUT_DIR, 'workspace');
+/** R9: dedicated default Workspace for sessions the probe creates. */
+const DEFAULT_WORKSPACE = path.join(OUT_DIR, 'default-workspace');
+/**
+ * Isolated DSH_HOME for the probe's dsh process. Uses a real profile directory
+ * (created below) so the probe never writes into the user's ~/.dsh registry.
+ */
+const PROBE_HOME = path.join(OUT_DIR, 'dsh-home');
 const PATCH_PATH = path.join(OUT_DIR, 'bridge.patch.yml');
 const BRIDGE_DATA_DIR = path.join(OUT_DIR, 'bridge-data');
 const PROGRESS_PATH = path.join(OUT_DIR, 'progress.log');
@@ -74,6 +81,7 @@ const ADMIN = 'http://127.0.0.1:' + OPT.adminPort + '/admin';
 
 mkdirSync(OUT_DIR, { recursive: true });
 mkdirSync(WORKSPACE, { recursive: true });
+mkdirSync(PROBE_HOME, { recursive: true });
 writeFileSync(PROGRESS_PATH, '');
 writeFileSync(EVIDENCE_PATH, '');
 
@@ -160,6 +168,10 @@ function buildChildEnv() {
   const env = Object.assign({}, process.env);
   for (const key of ['DSH_WEB_URL', 'DSH_SESSION_ID', 'DSH_SHELL', 'DSH_PROFILE', 'DSH_PROFILE_DIR']) delete env[key];
   env.NO_COLOR = '1';
+  // R9: keep the probe's sessions and Workspaces out of the user's real DSH
+  // home. Without this the probe would register its temporary directories in the
+  // user's permanent workspace registry.
+  env.DSH_HOME = PROBE_HOME;
   return env;
 }
 async function killTree(pid) {
@@ -212,6 +224,10 @@ function writePatchFile() {
     '        dataDir: "' + BRIDGE_DATA_DIR.replace(/\\/g, '/') + '"',
     '        dshVersion: "0.2.1-rc.2"',
     '        maxMessages: 50',
+    // R9: a dedicated default Workspace for probe-created sessions, so the
+    // "new session joins the configured default" path is exercised for real.
+    '        ensureDefaultWorkspace: true',
+    '        defaultWorkspacePath: "' + DEFAULT_WORKSPACE.replace(/\\/g, '/') + '"',
   ];
   const presetOverride = buildStandardPresetOverride();
   const yaml = configLines.concat(['', presetOverride, '']).join('\n');
@@ -296,8 +312,42 @@ class DshProcess {
   }
 }
 
+/**
+ * Admin token (docs/security.md §17.2): the bridge writes `<dataDir>/admin.token`
+ * on first start. Read it lazily and retry, because `waitAdminReady()` may poll
+ * before the file exists; after ADMIN_TOKEN_WAIT_MS we fail with a clear error
+ * instead of looping forever.
+ */
+const ADMIN_TOKEN_WAIT_MS = 30000;
+let adminTokenCache;
+async function adminToken() {
+  if (adminTokenCache) return adminTokenCache;
+  const tokenPath = path.join(BRIDGE_DATA_DIR, 'admin.token');
+  const deadline = Date.now() + ADMIN_TOKEN_WAIT_MS;
+  let lastError;
+  while (Date.now() < deadline) {
+    try {
+      const token = readFileSync(tokenPath, 'utf8').trim();
+      if (token.length > 0) {
+        adminTokenCache = token;
+        return token;
+      }
+      lastError = new Error('admin token file is empty');
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(150);
+  }
+  throw new Error('admin token not available at ' + tokenPath + ' after ' + ADMIN_TOKEN_WAIT_MS + 'ms: ' + (lastError && lastError.message));
+}
+async function adminFetch(pathname, options) {
+  const token = await adminToken();
+  const headers = Object.assign({}, (options && options.headers) || {}, { authorization: 'Bearer ' + token });
+  return fetch(ADMIN + pathname, Object.assign({}, options || {}, { headers }));
+}
+
 async function adminJson(pathname, options) {
-  const response = await fetch(ADMIN + pathname, options);
+  const response = await adminFetch(pathname, options);
   const text = await response.text();
   if (!response.ok) throw new Error('admin ' + pathname + ' HTTP ' + response.status + ': ' + text.slice(0, 500));
   return JSON.parse(text);
@@ -942,7 +992,7 @@ async function adminBindings() {
   return adminJson('/bindings');
 }
 async function adminPost(pathname, body) {
-  const response = await fetch(ADMIN + pathname, {
+  const response = await adminFetch(pathname, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body || {}),
@@ -1575,6 +1625,78 @@ scenario('r6', 'R6 LAN revocation: protocol §8.5 P1 conditions 1-5 (+ client be
   phoneB2.close();
   phoneC.close();
   return evidenceTable;
+});
+
+scenario('r9', 'R9 workspace grouping: list/default/grouped create/mutual exclusion/ungrouped escape', async (ctx) => {
+  const mobile = ctx.mobile;
+  const info = await mobile.req('host/info', {});
+  const caps = Array.isArray(info.caps) ? info.caps : [];
+  assertStep('r9/cap-advertised', caps.includes('workspace/list'), 'host/info advertises workspace/list (host composes a workspace controller)', { caps });
+
+  const list = await mobile.req('workspace/list', {}, 20000);
+  assertStep('r9/list-shape', list && Array.isArray(list.items) && Array.isArray(list.archivedSessionIds), 'workspace/list returns items + archivedSessionIds', {
+    itemCount: list && list.items ? list.items.length : null,
+  });
+  const defaultId = list && list.defaultWorkspaceId;
+  assertStep('r9/default-configured', typeof defaultId === 'string' && defaultId.length > 0, 'bridge-configured default workspace is reported', { defaultId });
+  const defaultRow = list && defaultId !== undefined ? list.items.find((item) => item.workspaceId === defaultId) : undefined;
+  assertStep('r9/default-registered', defaultRow !== undefined, 'the default workspace is registered in the registry', {
+    title: defaultRow && defaultRow.title,
+    path: defaultRow && defaultRow.path,
+  });
+
+  // Creating WITHOUT any location must join the configured default, not Ungrouped.
+  const created = await mobile.req('session/create', {}, 60000);
+  assertStep('r9/create-joins-default', created.workspaceId === defaultId, 'session/create with no workspace joins the configured default', {
+    sessionId: created.sessionId,
+    workspaceId: created.workspaceId,
+    defaultId,
+  });
+
+  // The session list must agree with the create response (bridge-derived id).
+  const sessions = await mobile.req('session/list', {});
+  const row = sessions.items.find((item) => item.sessionId === created.sessionId);
+  assertStep('r9/list-carries-workspace', row !== undefined && row.workspaceId === defaultId, 'session/list carries the derived workspaceId', {
+    workspaceId: row && row.workspaceId,
+  });
+
+  // workspaceId and cwd are mutually exclusive (§5.9.1) and rejected locally.
+  let exclusivityCode;
+  try {
+    await mobile.req('session/create', { workspaceId: defaultId, cwd: WORKSPACE }, 20000);
+  } catch (error) {
+    exclusivityCode = error && error.code;
+  }
+  assertStep('r9/mutual-exclusion', exclusivityCode === 'protocol/args-invalid', 'workspaceId + cwd rejected as protocol/args-invalid', { code: exclusivityCode });
+
+  // An unknown Workspace surfaces the dedicated error, not a generic failure.
+  let notFoundCode;
+  try {
+    await mobile.req('session/create', { workspaceId: 'workspace-does-not-exist' }, 20000);
+  } catch (error) {
+    notFoundCode = error && error.code;
+  }
+  assertStep('r9/unknown-workspace', notFoundCode === 'workspace/not-found', 'unknown workspaceId maps to workspace/not-found', { code: notFoundCode });
+
+  // The explicit Ungrouped escape hatch still works (§5.9.2 step 2).
+  const ungrouped = await mobile.req('session/create', { allowUngrouped: true }, 60000);
+  assertStep('r9/ungrouped-escape', ungrouped.workspaceId === undefined, 'allowUngrouped creates a session with no workspace', {
+    sessionId: ungrouped.sessionId,
+    workspaceId: ungrouped.workspaceId ?? null,
+  });
+
+  // Counts in workspace/list must match the visible sessions (same filter).
+  const after = await mobile.req('workspace/list', {}, 20000);
+  const afterDefault = after.items.find((item) => item.workspaceId === defaultId);
+  const visibleInDefault = after.items.length > 0
+    ? (await mobile.req('session/list', {})).items.filter((item) => item.workspaceId === defaultId).length
+    : 0;
+  assertStep('r9/counts-match', afterDefault !== undefined && afterDefault.sessionCount === visibleInDefault, 'workspace/list sessionCount equals the visible grouped sessions', {
+    sessionCount: afterDefault && afterDefault.sessionCount,
+    visibleInDefault,
+  });
+
+  return { defaultId, createdSession: created.sessionId };
 });
 
 scenario('r5', 'R5 DSH restart: hostBootId changes, persisted identity survives, stale pending ids invalid', async (ctx) => {

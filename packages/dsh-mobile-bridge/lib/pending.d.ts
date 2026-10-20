@@ -1,0 +1,156 @@
+/**
+ * Pending interaction registry: approvals and questions forwarded from the
+ * loopback owner client, broadcast to every online operator device, settled
+ * only from durable evidence, with honest submitted / settled /
+ * closed-unconfirmed states (docs/protocol.md §7).
+ *
+ * Question settlement sources (P1):
+ *  - timed questions: session events tool/result (pending -> continued, answers
+ *    -> settled) matched by toolCallId, plus a projection poll fallback so a
+ *    phone that is not subscribing to the session still gets a result;
+ *  - continued answers: user/message with source kind user-question-reply;
+ *  - legacy (non-timed) questions are not tracked by the DSH userQuestions
+ *    projection; they settle from the ask_user_question tool/result answers
+ *    event when a subscription forwards it, otherwise they close unconfirmed.
+ */
+import { type AnswerValue, type InteractionClosedFrame, type OutboundFrame, type PendingItem, type QuestionAnswerItem, type QuestionItem, type QuestionPhase, type RawSessionEvent, type RespondValue } from "@dsh-mobile/protocol";
+import type { MobileSink } from "./sessions.ts";
+import { SessionService } from "./sessions.ts";
+import type { OwnerEventClient, WaterfallFrame } from "./owner-client.ts";
+export type PendingSettleState = "pending" | "submitted" | "queued" | "settled" | "closed-unconfirmed" | "failed";
+export interface PendingRecord {
+    pendingId: string;
+    kind: "approval" | "question";
+    eventId?: string;
+    clientId?: string;
+    sessionId: string;
+    agentId: string;
+    callId?: string;
+    toolName?: string;
+    reason?: string;
+    displayReason?: string;
+    phase?: QuestionPhase;
+    answerPath?: "waterfall" | "answer";
+    questions?: QuestionItem[];
+    waitTimed?: boolean;
+    createdAt: number;
+    expiresAt?: number;
+    answerable: boolean;
+    settleState: PendingSettleState;
+    answer?: {
+        value: unknown;
+        deviceId: string;
+        bindingId?: string;
+        at: number;
+    };
+    outcome?: unknown;
+    outcomeSource?: "durable" | "bridge";
+    closedReason?: InteractionClosedFrame["reason"];
+    external?: boolean;
+    lastGeneration?: number;
+    cancelSeen?: boolean;
+    cancelTimer?: NodeJS.Timeout;
+    settleTimer?: NodeJS.Timeout;
+    settledAt?: number;
+}
+export interface PendingManagerDeps {
+    owner: OwnerEventClient;
+    userQuestions: {
+        answer(agent: unknown, callId: string, answer: unknown): boolean;
+    };
+    sessions: SessionService;
+    broadcast(frame: OutboundFrame): void;
+    sendTo(connection: MobileSink, frame: OutboundFrame): void;
+    log(level: "info" | "warn" | "error", message: string): void;
+    /**
+     * Session → Workspace id, so a pending card can be grouped/filtered by
+     * Workspace like the session list (protocol §5.8). Optional: hosts without a
+     * workspace controller simply omit the field.
+     */
+    workspaceIdForSession?: (sessionId: string) => string | undefined;
+    /**
+     * Ensure the bridge is forwarding durable events for this session, so an
+     * answer given elsewhere (desktop web) can still be resolved to a real
+     * outcome through `approval/decided` / `tool/result` (protocol §7.5).
+     */
+    watchSession?: (sessionId: string) => void;
+    now?: () => number;
+    retentionMs?: number;
+    /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */
+    cancelGraceMs?: number;
+}
+/** One mobile pending identity per occurrence. */
+export declare class PendingManager {
+    private readonly deps;
+    private readonly now;
+    private readonly live;
+    private readonly byEventId;
+    private readonly retained;
+    private revision;
+    private counter;
+    private ownerGeneration;
+    private readonly asked;
+    private readonly askCalls;
+    private redeliveryTimer;
+    private evidenceTimer;
+    private readonly awaitingRedelivery;
+    private polling;
+    constructor(deps: PendingManagerDeps);
+    get currentRevision(): number;
+    private nextPendingId;
+    private bumpRevision;
+    onOwnerReady(info: {
+        clientId: string;
+        generation: number;
+    }): void;
+    onOwnerDisconnect(reason: string): void;
+    private assignRecentAskCall;
+    onWaterfall(frame: WaterfallFrame): void;
+    onCancel(eventId: string): void;
+    private closeAfterEvidenceCheck;
+    /**
+     * Last-chance read of the session log for an approval's durable decision.
+     *
+     * The desktop may have answered while the phone was idle, in which case the
+     * `approval/decided` event predates our subscription. Reading the tail of the
+     * session through `session/history` is cold-safe and does not activate an Agent
+     * (implementation-facts.md §A5), so this is safe to do on the close path.
+     */
+    private settleApprovalFromSessionEvents;
+    respond(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", payload: {
+        value?: AnswerValue;
+        answers?: QuestionAnswerItem[];
+    }): Promise<RespondValue>;
+    private scheduleSettleGrace;
+    /** Migrate an open timed question to the continued answer path (same pendingId). */
+    private migrateToContinued;
+    private settleQuestion;
+    /** Poll the DSH userQuestions projection for timed questions (works without a phone subscription). */
+    private pollQuestionEvidence;
+    private projectionSubset;
+    private applyProjection;
+    private trySettleQuestionFromProjection;
+    private refreshQuestionPhase;
+    listItem(record: PendingRecord): PendingItem;
+    /** Owning Workspace for a pending's session; undefined = Ungrouped / no workspace support. */
+    private workspaceIdOf;
+    list(): {
+        revision: number;
+        items: PendingItem[];
+    };
+    sendSnapshotTo(connection: MobileSink): void;
+    /** Durable session-event evidence for approvals and questions. */
+    onSessionEvent(sessionId: string, event: RawSessionEvent): void;
+    private frameFor;
+    private broadcastRecord;
+    private settle;
+    /** Revoke pendings answered by a binding, and notify that binding's sockets about the rest. */
+    onBindingRevoked(bindingId: string, connections: MobileSink[]): void;
+    /** Revoke pendings answered by a device, and notify that device's sockets about the rest. */
+    onDeviceRevoked(deviceId: string, connections: MobileSink[]): void;
+    private revokeScoped;
+    private close;
+    private scheduleRetentionCleanup;
+    /** Diagnostics for the admin endpoint (includes eventId to prove arbitration mapping in tests). */
+    debugState(): Record<string, unknown>;
+}

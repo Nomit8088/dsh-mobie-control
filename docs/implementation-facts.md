@@ -484,4 +484,195 @@ bridge 新增能力，不能写成官方透传。**
 | K6 | 模拟器网络口径：bridge 绑定 loopback 时，App（模拟器）用 `adb reverse tcp:<port> tcp:<port>` 把 `wss://127.0.0.1:<port>/mobile/v1` 映射到宿主 bridge，TLS pin/配对/握手全部真实；**真实 Wi-Fi LAN（防火墙/AP 隔离/证书 SAN 用 LAN IP）仍属真机 ⏳** | ✅已运行验证（模拟器，见 p2-report）+ ⏳（真机 LAN） | tools/android-env/run-emulator-acceptance.ps1；p2-report 的「真实 vs 模拟」章节 |
 | K7 | Java/Gradle 不继承 `HTTP_PROXY`：Windows 上若依赖本地代理下载 Maven/Gradle 依赖，必须显式传 `-Dhttp.proxyHost/Port -Dhttps.proxyHost/Port`（本仓库 `tools/android-env/build-android.ps1` 自动注入；`sdkmanager` 走 `JAVA_OPTS`）。代理抖动会表现为 `Remote host terminated the handshake`（Kotlin build-tools jar 下载），重试可恢复 | ✅已运行验证（本机构建故障与恢复） | tools/android-env/README.md；build3 日志证据 |
 
+---
 
+## L. Workspace 事实核实（2026-10-19，手机端按工作区分类/选择的前置依据）
+
+> 起因：手机端「新建会话」不带任何归属信息，全部落进桌面端的「未分组」。
+> 本节修正旧结论「workspace 枚举接口不在本版本核实范围」——**0.2.1-rc.2 已有完整 Workspace Remote API**。
+>
+> 核实对象：`@deepseek-ai/dsh-api-workspace-controller`、`@deepseek-ai/dsh-workspace`、
+> `@deepseek-ai/dsh-api-session-controller`、`@deepseek-ai/dsh-client-ui-workspace`（0.2.1-rc.2），
+> 以及本机 `%USERPROFILE%\.dsh\storages\workspace.json` 的实际状态。
+
+### L1. 会话归属在创建时决定，之后**不能改**（✅源码确认）
+
+- `WorkspaceController` 的 Remote 方法全集只有：`create` / `initializeDefault` / `rename` / `delete` /
+  `insertBefore` / `insertSessionBefore` / `archiveSession` / `unarchiveSession` / `pinSession` /
+  `unpinSession` / `follow`（`dsh-api-workspace-controller/lib/types/index.d.ts:42–111`）。
+- **没有** attach/detach 类 Remote 方法。`ctx.workspaceRegistry` 的实体确有 `attachSession` /
+  `detachSession`（`dsh-workspace/lib/index.js:111、148`），但 attach 会校验 session header 的 `cwd`
+  经 `realpathNormalize` 后与 workspace path **字符串相等**（`lib/index.js:112–123`：
+  `canonical cwd '${path}' differs from workspace path '${record.path}'`）。
+  ⇒ **跨目录的「移动到工作区」在官方语义里不存在**。
+- `insertSessionBefore` 明确要求 session 已在记账内，否则 `WorkspaceMoveInvalidError` →
+  `workspace/move-invalid`（`types/commands.js:92–110`、`dsh-workspace/lib/index.js:130–142`）。
+  它只做**组内排序**。
+- 官方 Web UI 同样只允许同组拖拽：`sameGroupDrag = drag.accountKey === group.key`
+  （`dsh-client-ui-workspace/lib/client.js:3256`）。
+- ⇒ **手机端 UI 不得出现「移到其他工作区」**；要换组只能新建会话。
+
+### L2. 只有 `session/create {workspaceId}` 才会记账（✅源码确认）
+
+- `attachSession` 的调用点只有两处：`sessionController.create`（`dsh-api-session-controller/lib/index.js:776`，
+  仅当 `request.workspaceId !== void 0`）与 `fork`（`:903`）。
+- 用 `cwd` 创建（不传 `workspaceId`）**不会**加入任何 workspace；这类会话在桌面端落进「未分组」
+  （`dsh-client-ui-workspace/lib/client.js:3545–3549` 的 `ungroupedMemberIds` = 全部 session 减去各 workspace 记账）。
+- ⇒ 这是手机端新会话全部「未分组」的**根因**，也是需求「新会话默认进指定工作区」的唯一正确做法。
+
+### L3. `workspaceId` 与 `cwd` 互斥（✅源码确认）
+
+`SessionCommandController.create`（`dsh-api-session-controller/lib/index.js:755–787`）：
+
+```js
+if (request.workspaceId !== void 0 && request.cwd !== void 0)
+  throw new RemoteError("gateway/bad-request", "session.create accepts workspaceId or cwd, not both", {});
+...
+const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd;   // :762
+...
+if (workspace !== void 0) await workspace.attachSession(sessionId); // :776
+```
+
+- `workspaceId` 未知 ⇒ `workspace/not-found`（`:759–760`）。
+- attach 失败 ⇒ `session/workspace-attach-failed`，details `{sessionId, workspaceId}`
+  （`:777–782`；`types/types.d.ts:208–211`）。**此时会话已创建成功**，只是没归组。
+
+### L4. `defaultCwd` = DSH **进程启动目录**（✅源码确认）
+
+`new SessionCommandController(ctx, this.agents, process.cwd())`（`lib/index.js:2957`）。
+⇒ 手机端不传 `workspaceId`/`cwd` 时，会话落在 `dsh` 进程的 cwd，而不是「默认工作区」。
+
+### L5. 「默认工作区」是**首次使用语义**，不能当运行期默认（✅源码确认）
+
+- 目录固定：`<Documents>/deepseek-harness/default-workspace`（`dsh-api-workspace-controller/lib/index.js`
+  的 `DEFAULT_WORKSPACE_DIRECTORY`，「default-workspace」这个字面量同时被 UI 用于本地化标题，
+  见 `dsh-client-ui-workspace/lib/client.js:1736` 的 `workspaceDisplayTitle`）。
+- `workspaceRegistry.initializeDefault()`（`dsh-workspace/lib/index.js:421–437`）的生效条件极窄：
+  - `state.defaultWorkspaceId` 已存在 ⇒ 直接返回它（不再创建）；
+  - 否则要求 **workspaceIds 为空 且 archivedSessionIds 为空 且 无 live session 且 无任何持久化 session header**，
+    否则返回 `undefined`；
+  - **删过一次注册就永久禁用自动创建**（`dsh-workspace/lib/types/index.d.ts:148–159`）。
+- **触发方是桌面 Web 客户端，不是 Host**：`dsh-client-ui-workspace/lib/client.js:1625–1631`
+  （`restoreSelection` 里 `workspaces.items.length === 0 && sessions.ids.length === 0` 才调用）。
+- 桌面端「新对话」的落点规则：`workspaceId ?? currentWorkspaceId ?? recentWorkspace`
+  （`client.js:1499` 起 `startSession`；`recentWorkspace` 按 workspace 内最新 `updatedAt` 选，`:3270` 附近）。
+  ⇒ **桌面永远落在某个 workspace 里**，手机则完全没有这条规则。
+
+### L6. 同步内存投影：bridge 不需要订阅 `workspace/follow`（✅源码确认）
+
+- `ctx.workspaceRegistry.list()` 是**同步**投影，注释明确 "this method performs no persistence reads"
+  （`dsh-workspace/lib/types/index.d.ts:166–172`），返回的实体 `sessionIds` getter 已经用
+  canonical-cwd header 索引过滤过（`lib/index.js:102–104`、`candidateMatches`）。
+- 同步可读的还有 `archivedSessionIds`、`pinnedSessionIds`，以及 `defaultWorkspaceId`
+  （`lib/index.js:428` 内部可读；**public `.d.ts` 未导出该 getter**，见 L8）。
+- ⇒ bridge 每次 `workspace/list` 直接读 registry 即最新真相，**无需订阅、无需缓存、无需处理增量**。
+- `workspace/follow` 的 baseline 形状 `{items:[WorkspaceView], archivedSessionIds, pinnedSessionIds}`
+  正好是 v1 想要的契约形状（`lib/types/types.d.ts:143–148`），可作为字段命名依据，但不强制订阅。
+
+### L7. 手机 `session/list` 的口径与桌面**不一致**（✅源码确认 + 本机实测）
+
+`sessionController.list()` 不做任何归档/空白过滤（`lib/index.js:1965–2000`）：live 会话全收，
+冷会话仅要求 `header.cwd !== void 0`。桌面端 `sessionVisible()`
+（`dsh-client-ui-workspace/lib/client.js:964–973`）则额外隐藏：
+
+- `session.origin === 'subagent'`
+- `session.blank && session.id !== current`（只显示当前空白会话）
+- `archivedSessionIds` 内的会话（`archivedFilter` 默认 `default`；另有 `show` / `only`）
+
+本机实测（`%USERPROFILE%\.dsh`）：workspace 8 个、记账会话 42 个、`archivedSessionIds` 78 个，
+磁盘 session 目录 267 个（其中 182 个来自 `.tmp/*-workspace` 探针目录）。
+⇒ 不处理口径，手机「未分组」会一次性塞进 200+ 条噪音。
+
+### L8. 默认工作区 id 没有公开读接口（✅源码确认）
+
+`dsh-workspace/lib/types/index.d.ts` 的 `WorkspaceRegistry` 公开成员里**没有** `defaultWorkspaceId`
+（只有 `create` / `initializeDefault` / `get` / `list` / `delete` / `insertBefore` / 归档与 pin 相关）。
+域状态里虽有该字段（`lib/types/spec.d.ts`），但需要读 storage domain 才能拿到。
+⇒ bridge 若需要「DSH 层面的默认工作区」，只能通过配置项指定，**不能指望运行时读到**。
+
+### L9. 服务可用性：workspace controller 在 web profile 中存在（✅源码确认）
+
+`@deepseek-ai/dsh-web-app` 的 dependencies 含 `dsh-api-workspace-controller`、`dsh-workspace`、
+`dsh-client-ui-workspace`。`WorkspaceController` 的 `static inject = ["remoteAccess","typert","workspaceRegistry"]`
+（`lib/index.js:840–844`）。
+⇒ 在 `--profile web` 下必然可用；其他 profile 可能没有，故 bridge 必须**惰性 `ctx.get()` 而非写进 `inject`**，
+并在缺失时只在 `hello_ok.caps` 里省掉能力位。
+
+### L10. 结论对照表
+
+| # | 事实 | 对手机方案的影响 |
+|---|---|---|
+| L1 | 归属创建时定死，无跨组迁移 API | UI 不做「移动工作区」；换组 = 新建会话 |
+| L2 | 只有 `create {workspaceId}` 才记账 | 新会话必须带 `workspaceId` 才能脱离「未分组」 |
+| L3 | `workspaceId`/`cwd` 互斥；未知 id / attach 失败有专用错误码 | bridge 自己先拦互斥；映射 `workspace/not-found`、`workspace/attach-failed` |
+| L4 | 默认 cwd = 进程 cwd | 不传归组参数 = 未分组，不是「默认工作区」 |
+| L5 | 默认工作区是首次使用语义，且由桌面客户端触发 | 手机「默认工作区」必须由 bridge 配置决定，不能复用 `initializeDefault` |
+| L6 | registry 是同步内存投影 | `workspace/list` 无需订阅/缓存，实现成本极低 |
+| L7 | 官方 list 不过滤归档/空白 | bridge 需按桌面口径派生可见性（本期只做归档隐藏） |
+| L8 | 默认工作区 id 无公开读接口 | bridge 配置项是唯一可靠来源 |
+| L9 | web profile 必有 workspace controller | 惰性取服务 + caps 协商即可，不破坏现有 inject |
+
+### L11. `DSH_HOME` 可用作隔离（✅源码确认 + ✅已运行验证）
+
+`@deepseek-ai/dsh-home-paths/lib/index.js` 的 `resolveDshHome(configured, env)`：
+
+```
+优先级：显式 configured > $DSH_HOME > ~/.dsh
+```
+
+- `DSH_HOME_ENV = "DSH_HOME"`；空串/纯空白**视为未设置**（不会退化成 cwd）。
+- 同样机制另有 `DSH_AGENTS_HOME`（共享 agent 配置根）。
+- workspace 注册表就落在 `$DSH_HOME/storages/workspace.json`。
+
+⇒ **任何会创建会话/工作区的测试都必须设 `DSH_HOME`**，否则会写进用户真实注册表。
+`tools/bridge-probe` 已在 2026-10-20 补上该隔离（此前会污染真实 `~/.dsh`），验证结果：
+一次完整 r9 运行后真实注册表仍为 8 个工作区，probe 的工作区注册记录落在 `.tmp/bridge-probe/dsh-home/` 内。
+
+### L12. P3 实现验证（2026-10-20，✅已运行验证）
+
+`tools/bridge-probe` 新增场景 `r9`，在真实 `dsh --profile web`（0.2.1-rc.2）上跑通 10/10 断言：
+
+| 断言 | 结果 | 说明 |
+|---|---|---|
+| `r9/cap-advertised` | ✅ | `host/info.caps` 含 `workspace/list` |
+| `r9/list-shape` | ✅ | 返回 `items` + `archivedSessionIds` |
+| `r9/default-configured` | ✅ | 返回 bridge 配置的 `defaultWorkspaceId` |
+| `r9/default-registered` | ✅ | 默认工作区已在 registry 中 |
+| `r9/create-joins-default` | ✅ | 无参 create 落入默认工作区（非未分组） |
+| `r9/list-carries-workspace` | ✅ | `session/list` 行带派生 `workspaceId` |
+| `r9/mutual-exclusion` | ✅ | `workspaceId`+`cwd` ⇒ `protocol/args-invalid` |
+| `r9/unknown-workspace` | ✅ | 未知 id ⇒ `workspace/not-found` |
+| `r9/ungrouped-escape` | ✅ | `allowUngrouped` 建出无归属会话 |
+| `r9/counts-match` | ✅ | `sessionCount` 与可见会话数一致 |
+
+**过程中发现并修复的两个缺陷**（都属于「文档写对了、实现没做到」）：
+
+1. **默认工作区在启动时未物化**：首版只在 `session/create` 时才 `resolveDefault()`，
+   导致新主机首个 `workspace/list` 报不出 `defaultWorkspaceId`（probe 首次运行即 FAIL）。
+   修复：bridge 启动时主动解析一次（幂等），失败只 warn、不阻塞启动。
+2. **外部作答的结果被丢掉**：`settle()` 硬编码 `external:false`，即使从
+   `approval/decided` 推出了结果，手机也会显示「已关闭，结果未知」而不是真实结果。
+   修复：`settle()` 接受 `external` 选项；回读路径传 `true`。
+
+
+
+## M. Bundle 打包与 Web 配置页事实核实（2026-10-20，DSH 0.2.1-rc.2）
+
+本节全部来自**本机安装的 DSH 源码 + 真实运行验证**（隔离 `DSH_HOME`，未触碰用户 `~/.dsh/profiles/web`）。
+每条都标注「✅源码确认 / ✅已运行验证」。这些是「静默失败」——写错了不会报错，只是功能不出现，
+因此值得逐条记录。
+
+| # | 事实 | 状态 | 证据 |
+|---|---|---|---|
+| M1 | `dsh plugin --profile <p> add <path\|spec>` 装完后，`reconcile()` 读新依赖的 `package.json`：有 `dsh.bundle` 就**自动**追加进 `dsh.profile.bundles` 并加载其 patch；没有则只打印 `declares no dsh.bundle — installed as a plain dependency, not a profile layer` 并跳过 | ✅源码确认 + ✅已运行验证 | `dsh-plugin-manager/lib/index.js:322-350`；真实安装后 `bundles` 出现 `@dsh-mobile/bridge`，`--dump-config` 出现 `# == @dsh-mobile/bridge` |
+| M2 | `engines.dsh`（或 `@deepseek-ai/dsh*` peers）在**安装阶段**静态校验；不满足则整次安装回滚并 exit 1，提示 `allow-version` 精确版本豁免 | ✅已运行验证 | 伪造 `engines.dsh: ">=9.0.0"` → `installation rejected`，`package.json`/lockfile 回滚 |
+| M3 | profile 里 bundle 的 `name` 走**包名**解析（安装锚点优先，其次 profile 目录），不是绝对路径；开发期用绝对路径写 patch 仍可用，但发布形态必须用包名 | ✅源码确认 | `dsh-app-boot/lib/index.js` `resolveBundleDir()`/`packageDirFromAnchor()` |
+| M4 | Node 24 的类型剥离**不支持 `node_modules` 下的 `.ts`**（即使经由 junction/symlink 解析到真实路径也拒绝）。插件要能按包名安装，就必须产出 `.js`（+ `.d.ts`） | ✅已运行验证 | 直接 import 与 junction 两种方式均报 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`；`tsc` 的 `rewriteRelativeImportExtensions` 可把源码里的 `.ts` 说明符改写成 `.js` |
+| M5 | **`default` 导出会遮蔽命名导出**：`cordis-plugin-loader` 的 `unwrapExports()` 取 `module.default ?? module`，若写了 `export default { name, inject, apply }`，则 `Config` 永远拿不到 → `dsh-settings` 看不到该 entry 的 namespace → 配置页**静默消失**。官方插件一律纯命名导出 | ✅源码确认 + ✅已运行验证 | `cordis-plugin-loader/lib/index.js:666-672`；本项目实测「有 default → 无配置页 / 去掉 default → 配置页出现」 |
+| M6 | `dsh-settings` 的 namespace **就是 Cordis entry 的 `options.id`**，schema 取自 `entry.fiber.runtime.Config`，且只投影 `.volatile()` 字段（`volatileForm()`）；无 volatile 字段则整个 namespace 不出现 | ✅源码确认 | `dsh-settings/lib/index.js` `schema(entry)` / `describe()`（ns: entry.options.id）、`volatileForm()` |
+| M7 | schemastery 的 `.volatile()` 字段在**运行时不是值，而是 `{ get() }` 访问器**；直接当数字/字符串用会得到对象（端口 never binds 之类）。官方插件都写 `config.x.get()` | ✅源码确认 + ✅已运行验证 | `dsh-subagent/lib/index.js:3002,3026`；本项目实测 `typeof config.port === "object"` → 端口不监听，改为构造时解包后正常 |
+| M8 | Web 配置页注册：`ctx.configForms.whileServed([ns], () => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({ name:'plugins.bundle.config', key:<包名>, locale }, Component)))`。`whileServed` 是必要的降级守卫：Host 不 serve 该 namespace 时页面不该出现 | ✅源码确认 + ✅已运行验证 | 官方 `dsh-client-ui-settings-subagent/lib/client.js:839`；本项目配置页在 Plugins → bundle 详情内渲染 |
+| M9 | `plugins.bundle.config` 的 owner props **不含 `form`**（只有 row/item 详情由页面 `formFor()` 注入）。bundle 级配置页必须自己 `ctx.configForms.get(entryId)` | ✅源码确认 | `dsh-client-ui-plugin-manager/lib/client.js:2964`（`renderSlot(..., { entryKey })` 无 form）vs `:4143/:4180`（row/item 有 form） |
+| M10 | 浏览器 bundle 用手写 CJS 包装即可：`window.__ModuleLoader__.load({ id, factory: (require) => { var module={exports:{}}; ...; return module.exports } })`；只能 `require` 白名单模块（react、react/jsx-runtime、react-dom、@deepseek-ai/cordis、zod、@tanstack/react-virtual、dsh-client-store、dsh-client-ui-slots、dsh-client-ui-primitives、dsh-client-ui-dockkit）；`exports.apply/inject` 由 factory 返回 | ✅源码确认 + ✅已运行验证 | `dsh-client-modules/lib/index.js`（lazy CJS、`exports["./client"]` 解析、`/plugins/??<id>/client.js` 组合 URL）；Web boot payload 的 `entries` 出现 `@dsh-mobile/bridge`，`/plugins/??@dsh-mobile/bridge/client.js` 返回 200 且 console 无错误 |
+| M11 | 主题 token 名是 `--dsw-alias-*`：`label-primary/secondary/tertiary`、`bg-layer-1/2/3`、`bg-base`、`border-l1/l2`、`button-primary-fill`、`label-primary-inverted`、`state-error-primary`。**不存在** `--dsw-alias-fill-l1/l2`、`state-business-primary`、`text-primary`——写错不会报错，只是回退到 fallback（深色主题下可能变成白底白字） | ✅已运行验证 | 在运行中的 Web 里枚举 514 个自定义属性并逐个取 `getComputedStyle`；本项目首版用了错名导致输入框文字不可见，改真实 token 后修复 |
+| M12 | 挂载 `dsh-settings` 的页面才有配置页；profile 必须含 `@deepseek-ai/dsh-base`（`dsh-settings` + `dsh-client-ui-plugin-manager` 都在 base；仅 base 的 profile 缺 `webServer/connection`，bridge 会停在 `pending (waiting for services)`） | ✅已运行验证 | 临时 profile 只加 base + bridge → `pending`；换成 web profile 后正常 |

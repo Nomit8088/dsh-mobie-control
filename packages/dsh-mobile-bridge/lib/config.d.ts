@@ -1,0 +1,86 @@
+/**
+ * Schemastery declaration of every configuration field the bridge accepts.
+ *
+ * Two reasons this file exists:
+ *
+ * 1. `@deepseek-ai/dsh-settings` builds its configuration forms from
+ *    `entry.fiber.runtime.Config` (`dsh-settings/lib/index.js`: `schema(entry)`).
+ *    A plugin that declares no schema gets no namespace, therefore no Plugins
+ *    page — so the Web configuration page shipped in `client/index.js` depends
+ *    on this export.
+ * 2. Only fields marked `.volatile()` are projected into a form
+ *    (`volatileForm(schema)`). Everything else stays config-file-only, which is
+ *    deliberate for infrastructure fields (`host`, `adminHost`, `dataDir`).
+ *
+ * `cordis.patch.yml` carries the defaults for the browser surface; the values
+ * here are the *documented* defaults the form shows before a user override.
+ * Keep this schema and {@link BridgeConfig} in step: `Config` must accept every
+ * key the bridge understands, or a valid patch file stops loading.
+ */
+import z from "@deepseek-ai/schemastery";
+export declare const Config: z<Schemastery.ObjectS<NoInfer<{
+    /**
+     * Concrete local address to bind. Left unset the bridge picks the first
+     * non-internal IPv4. Not volatile: a wrong value takes the host off the LAN.
+     */
+    host: z<string, string, "plain">;
+    /** TLS listener port for the phone-facing `mobile/v1` WebSocket. */
+    port: z<number, number, "volatile-defined">;
+    /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
+    hostName: z<string, string, "volatile">;
+    /** Directory holding bridge-state.json and admin.token. */
+    dataDir: z<string, string, "plain">;
+    /** Admin listener address; loopback by default and never exposed on the LAN. */
+    adminHost: z<string, string, "plain">;
+    /** Admin listener port for the loopback management surface. */
+    adminPort: z<number, number, "volatile-defined">;
+    /** Pairing code lifetime. */
+    pairTtlMs: z<number, number, "plain">;
+    /** Message window used for session subscribe and history. */
+    maxMessages: z<number, number, "volatile-defined">;
+    /** Per-message outbound backpressure budget. */
+    outboundMaxBytes: z<number, number, "volatile">;
+    /** DSH version reported in host descriptors. */
+    dshVersion: z<string, string, "plain">;
+    /**
+     * Directory whose Workspace new phone sessions join by default. Volatile so
+     * it can be pointed at a real checkout from the Web page without editing the
+     * profile patch by hand.
+     */
+    defaultWorkspacePath: z<string, string, "volatile">;
+    /** Create `defaultWorkspacePath` when it does not exist. */
+    ensureDefaultWorkspace: z<boolean, boolean, "volatile-defined">;
+}>>, Schemastery.ObjectT<NoInfer<{
+    /**
+     * Concrete local address to bind. Left unset the bridge picks the first
+     * non-internal IPv4. Not volatile: a wrong value takes the host off the LAN.
+     */
+    host: z<string, string, "plain">;
+    /** TLS listener port for the phone-facing `mobile/v1` WebSocket. */
+    port: z<number, number, "volatile-defined">;
+    /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
+    hostName: z<string, string, "volatile">;
+    /** Directory holding bridge-state.json and admin.token. */
+    dataDir: z<string, string, "plain">;
+    /** Admin listener address; loopback by default and never exposed on the LAN. */
+    adminHost: z<string, string, "plain">;
+    /** Admin listener port for the loopback management surface. */
+    adminPort: z<number, number, "volatile-defined">;
+    /** Pairing code lifetime. */
+    pairTtlMs: z<number, number, "plain">;
+    /** Message window used for session subscribe and history. */
+    maxMessages: z<number, number, "volatile-defined">;
+    /** Per-message outbound backpressure budget. */
+    outboundMaxBytes: z<number, number, "volatile">;
+    /** DSH version reported in host descriptors. */
+    dshVersion: z<string, string, "plain">;
+    /**
+     * Directory whose Workspace new phone sessions join by default. Volatile so
+     * it can be pointed at a real checkout from the Web page without editing the
+     * profile patch by hand.
+     */
+    defaultWorkspacePath: z<string, string, "volatile">;
+    /** Create `defaultWorkspacePath` when it does not exist. */
+    ensureDefaultWorkspace: z<boolean, boolean, "volatile-defined">;
+}>>, "plain">;
+export type BridgeConfigSchema = ReturnType<typeof Config>;

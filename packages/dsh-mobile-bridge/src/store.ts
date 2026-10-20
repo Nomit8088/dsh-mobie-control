@@ -8,10 +8,14 @@
  */
 import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { SignedBindingCertificate } from "../../mobile-protocol/src/cert.ts";
+import {
+  b64urlDecode,
+  b64urlEncode,
+  nowMs,
+  type SignedBindingCertificate,
+  type Ed25519Identity,
+} from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
-import type { Ed25519Identity } from "../../mobile-protocol/src/sign.ts";
-import { b64urlDecode, b64urlEncode, nowMs } from "../../mobile-protocol/src/util.ts";
 
 export const STORE_VERSION = 1;
 

@@ -2,11 +2,31 @@
  * P1 LAN pairing: one-time code state machine (available -> claiming -> claimed)
  * with idempotent retries (docs/protocol.md §3.2.3).
  */
-import { BINDING_CERT_TTL_MS, PAIR_CLAIMED_RETENTION_MS, PAIR_CLAIMING_TIMEOUT_MS, PAIR_CODE_TTL_MS, PAIR_MAX_FAILURES_PER_MINUTE, PROTOCOL_VERSION } from "../../mobile-protocol/src/constants.ts";
-import { serializeCertificateBody, signBindingCertificate, type BindingCertificateBody, type SignedBindingCertificate } from "../../mobile-protocol/src/cert.ts";
-import { BridgeError } from "../../mobile-protocol/src/errors.ts";
-import { pairClaimContext, verifyText, type Ed25519Identity } from "../../mobile-protocol/src/sign.ts";
-import { b64urlDecode, b64urlEncode, deriveDeviceId, generatePairCode, newBindingId, normalizePairCode, nowMs, sha256Text, toHex } from "../../mobile-protocol/src/util.ts";
+import {
+  BINDING_CERT_TTL_MS,
+  PAIR_CLAIMED_RETENTION_MS,
+  PAIR_CLAIMING_TIMEOUT_MS,
+  PAIR_CODE_TTL_MS,
+  PAIR_MAX_FAILURES_PER_MINUTE,
+  PROTOCOL_VERSION,
+  serializeCertificateBody,
+  signBindingCertificate,
+  BridgeError,
+  pairClaimContext,
+  verifyText,
+  b64urlDecode,
+  b64urlEncode,
+  deriveDeviceId,
+  generatePairCode,
+  newBindingId,
+  normalizePairCode,
+  nowMs,
+  sha256Text,
+  toHex,
+  type BindingCertificateBody,
+  type SignedBindingCertificate,
+  type Ed25519Identity,
+} from "@dsh-mobile/protocol";
 import type { BridgeStore, StoredBinding, StoredDevice, StoredPairing } from "./store.ts";
 
 export interface PairingClaimInput {

@@ -3,16 +3,31 @@
  * Loopback bridge admin API helpers (protocol §14.2):
  *   GET  /admin/info        host descriptor + hostPubKey + tlsFp + wsUrl + caps
  *   GET|POST /admin/pair/new  one-time pairing code + dshmobile:// pairing URI
- *   GET  /admin/bindings
- *   POST /admin/revoke      {bindingId|deviceId, closeConnections?}
+ *   GET  /admin/bindings    JSON list, or the device-management HTML page
+ *   POST /admin/revoke      {bindingId|deviceId, closeConnections?, confirm?}
  *   GET  /admin/debug       owner/pending/subscription diagnostics
  *   GET  /admin/health
  *
  * Every helper accepts either the admin port number (127.0.0.1) or a full
  * `http://127.0.0.1:<port>/admin` base string so two hosts can be addressed
  * unambiguously (R7).
+ *
+ * Auth (docs/security.md §17.2): every route requires the bridge admin token.
+ * The harness calls `registerAdminToken(dataDir)` right after writing the bridge
+ * patch, and this module reads `<dataDir>/admin.token` lazily with retry, because
+ * `waitAdminReady()` polls before the bridge has necessarily written the file.
  */
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
 import { evidence, sleep, redactDeep } from './evidence.mjs';
+
+const ADMIN_TOKEN_WAIT_MS = 30000;
+
+/** normalized admin base -> bridge dataDir holding admin.token */
+const TOKEN_SOURCES = new Map();
+/** normalized admin base -> resolved token */
+const TOKEN_CACHE = new Map();
 
 export function adminBase(adminPort) {
   return 'http://127.0.0.1:' + adminPort + '/admin';
@@ -24,9 +39,49 @@ function normalizeBase(base) {
   throw new Error('invalid admin base: ' + String(base));
 }
 
+/** Point one admin base at the bridge dataDir that owns its admin.token. */
+export function registerAdminToken(base, dataDir) {
+  if (typeof dataDir !== 'string' || dataDir.length === 0) throw new Error('registerAdminToken: dataDir required');
+  TOKEN_SOURCES.set(normalizeBase(base), dataDir);
+}
+
+/** Test/relaunch helper: forget a cached token so the next call re-reads it. */
+export function forgetAdminToken(base) {
+  TOKEN_CACHE.delete(normalizeBase(base));
+}
+
+export async function readAdminToken(base) {
+  const normalized = normalizeBase(base);
+  const cached = TOKEN_CACHE.get(normalized);
+  if (cached !== undefined) return cached;
+  const dataDir = TOKEN_SOURCES.get(normalized);
+  if (dataDir === undefined) {
+    throw new Error('no admin token source registered for ' + normalized + ' (call registerAdminToken(base, dataDir) first)');
+  }
+  const tokenPath = path.join(dataDir, 'admin.token');
+  const deadline = Date.now() + ADMIN_TOKEN_WAIT_MS;
+  let lastError;
+  while (Date.now() < deadline) {
+    try {
+      const token = readFileSync(tokenPath, 'utf8').trim();
+      if (token.length > 0) {
+        TOKEN_CACHE.set(normalized, token);
+        return token;
+      }
+      lastError = new Error('admin token file is empty: ' + tokenPath);
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(150);
+  }
+  throw new Error('admin token not available at ' + tokenPath + ' after ' + ADMIN_TOKEN_WAIT_MS + 'ms: ' + (lastError && lastError.message));
+}
+
 export async function adminRequest(base, pathname, options = {}) {
   const normalized = normalizeBase(base);
-  const response = await fetch(normalized + pathname, options);
+  const token = await readAdminToken(normalized);
+  const headers = Object.assign({}, options.headers || {}, { authorization: 'Bearer ' + token });
+  const response = await fetch(normalized + pathname, Object.assign({}, options, { headers }));
   const text = await response.text();
   let json;
   try { json = JSON.parse(text); } catch { json = undefined; }

@@ -15,11 +15,14 @@ function createHarness(options = {}) {
     sessions: {
       projections: async () => ({ kind: "sequenced", asOfSeq: 10, values: { userQuestions: { active: [], settled: [] } } }),
       resolveAgent: async () => ({ id: "s1" }),
+      page: options.pageImpl ?? (async () => ({ records: [], hasMore: false })),
     },
     broadcast: (frame) => frames.push(frame),
     sendTo: (connection, frame) => sent.push({ connection, frame }),
     log: () => undefined,
     cancelGraceMs: options.cancelGraceMs,
+    ...(options.workspaceIdForSession === undefined ? {} : { workspaceIdForSession: options.workspaceIdForSession }),
+    ...(options.watchSession === undefined ? {} : { watchSession: options.watchSession }),
   });
   return {
     manager,
@@ -162,4 +165,72 @@ test("cancel frame without durable evidence closes closed-unconfirmed after the 
   assert.equal(closed.length, 1);
   assert.equal(closed[0].reason, "closed-unconfirmed");
   assert.equal(harness.manager.list().items.length, 0);
+});
+
+test("a pending card carries the derived workspaceId for grouping", () => {
+  const harness = createHarness({ workspaceIdForSession: (sessionId) => (sessionId === "s1" ? "w1" : undefined) });
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-ws-1", agentId: "s1", request: { toolName: "pwsh" } });
+  const frame = harness.frames.find((candidate) => candidate.t === "approval/request");
+  assert.equal(frame.workspaceId, "w1", "the pushed frame must let the phone group the card");
+  assert.equal(harness.manager.list().items[0].workspaceId, "w1", "pending/list must agree with the pushed frame");
+});
+
+test("a pending whose host has no workspace support simply omits workspaceId", () => {
+  const harness = createHarness();
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-ws-2", agentId: "s1", request: { toolName: "pwsh" } });
+  const frame = harness.frames.find((candidate) => candidate.t === "approval/request");
+  assert.equal("workspaceId" in frame, false);
+  assert.equal("workspaceId" in harness.manager.list().items[0], false);
+});
+
+test("an approval answered on the desktop settles from durable approval/decided", async () => {
+  const harness = createHarness({
+    cancelGraceMs: 10,
+    pageImpl: async () => ({
+      records: [
+        {
+          type: "event",
+          event: {
+            type: "approval/decided",
+            seq: 31,
+            time: Date.now(),
+            data: { id: "audit-1", outcome: "rejected" },
+          },
+        },
+      ],
+      hasMore: false,
+    }),
+  });
+  // The bridge learns the audit id from the forwarded approval/asked event.
+  harness.manager.onSessionEvent("s1", { type: "approval/asked", seq: 30, time: Date.now(), data: { id: "audit-1", toolName: "pwsh" } });
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-ext-1", agentId: "s1", request: { toolName: "pwsh" } });
+  const item = harness.manager.list().items[0];
+  // The desktop answers: our owner client only sees a reason-less cancel.
+  harness.manager.onCancel("evt-ext-1");
+  await sleep(120);
+  const closed = harness.frames.filter((frame) => frame.t === "interaction/closed" && frame.pendingId === item.pendingId);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].reason, "settled", "durable evidence upgrades the close to a real outcome");
+  assert.deepEqual(closed[0].outcome, { value: "rejected" }, "the phone learns what the desktop chose");
+  assert.equal(closed[0].outcomeSource, "durable");
+  assert.equal(closed[0].external, true);
+});
+
+test("without durable evidence an externally answered approval stays closed-unconfirmed", async () => {
+  const harness = createHarness({ cancelGraceMs: 10 });
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-ext-2", agentId: "s1", request: { toolName: "pwsh" } });
+  const item = harness.manager.list().items[0];
+  harness.manager.onCancel("evt-ext-2");
+  await sleep(120);
+  const closed = harness.frames.filter((frame) => frame.t === "interaction/closed" && frame.pendingId === item.pendingId);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].reason, "closed-unconfirmed", "no evidence must never be reported as settled");
+  assert.equal(closed[0].outcome, undefined);
+});
+
+test("a new pending asks the bridge to watch its session for settlement evidence", () => {
+  const watched = [];
+  const harness = createHarness({ watchSession: (sessionId) => watched.push(sessionId) });
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-watch-1", agentId: "s1", request: { toolName: "pwsh" } });
+  assert.deepEqual(watched, ["s1"], "settlement evidence lives in the session log");
 });

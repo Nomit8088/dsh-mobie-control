@@ -1,0 +1,94 @@
+import type { WebSocket } from "ws";
+import { BridgeError, type OutboundFrame, type ReqFrame, type ResFrame, type Ed25519Identity } from "@dsh-mobile/protocol";
+import { type AuthenticatedDevice } from "./auth.ts";
+import type { BridgeStore } from "./store.ts";
+import type { TlsMaterial } from "./types.ts";
+export interface TransportDeps {
+    store: BridgeStore;
+    hostIdentity: Ed25519Identity;
+    hostId: string;
+    hostName: string;
+    platform: string;
+    dshVersion: string;
+    bridgeVersion: string;
+    tls: TlsMaterial;
+    caps: readonly string[];
+    hostBootId: string;
+    bindHost: string;
+    port: number;
+    adminHost: string;
+    adminPort: number;
+    pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
+}
+export interface TransportCallbacks {
+    onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
+    onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
+    onClose(connection: MobileConnection, code: number, reason: string): void;
+}
+export declare class MobileConnection {
+    readonly id: string;
+    readonly remoteIp: string;
+    readonly openedAt: number;
+    generation: number;
+    state: "awaiting-hello" | "ready" | "closing" | "closed";
+    bindingId: string | undefined;
+    deviceId: string | undefined;
+    authEpoch: number | undefined;
+    private challenge;
+    private challengeTimer;
+    private idleTimer;
+    private closedNotified;
+    private pendingFrames;
+    readonly transport: MobileTransport;
+    private readonly socket;
+    private readonly now;
+    constructor(transport: MobileTransport, socket: WebSocket, remoteIp: string, now: () => number);
+    private beginChallenge;
+    private handleMessage;
+    private handleHello;
+    private handleRequest;
+    touchIdle(): void;
+    send(frame: OutboundFrame): boolean;
+    closeWithError(error: BridgeError): void;
+    close(code: number, reason: string, notify?: boolean): void;
+    private handleSocketClose;
+    private cleanupTimers;
+    subscribeIdle(): void;
+}
+export declare class MobileTransport {
+    readonly deps: TransportDeps;
+    readonly callbacks: TransportCallbacks;
+    private httpServer;
+    private wss;
+    private readonly connections;
+    private generationCounter;
+    private readonly now;
+    readonly log: (level: string, message: string) => void;
+    constructor(deps: TransportDeps, callbacks: TransportCallbacks, log: (level: string, message: string) => void, now?: () => number);
+    get storeData(): import("./store.ts").StoreData;
+    get hostIdentity(): Ed25519Identity;
+    get hostId(): string;
+    get hostName(): string;
+    get hostBootId(): string;
+    get hostDescriptor(): {
+        hostId: string;
+        name: string;
+        platform: string;
+        dshVersion: string;
+        bridgeVersion: string;
+    };
+    get caps(): readonly string[];
+    nextGeneration(): number;
+    supersede(bindingId: string, current: MobileConnection): void;
+    readyConnections(): MobileConnection[];
+    activeConnectionsForDevice(deviceId: string): MobileConnection[];
+    activeConnectionsForBinding(bindingId: string): MobileConnection[];
+    start(): Promise<{
+        wsUrl: string;
+        httpUrl: string;
+        listenAddress: string;
+        port: number;
+    }>;
+    private handleHttp;
+    stop(): Promise<void>;
+}

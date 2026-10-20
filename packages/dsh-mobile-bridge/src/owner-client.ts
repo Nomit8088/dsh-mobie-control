@@ -7,7 +7,7 @@
  * docs/implementation-facts.md §D3 / docs/protocol.md §7.
  */
 import WebSocket from "ws";
-import { BridgeError } from "../../mobile-protocol/src/errors.ts";
+import { BridgeError } from "@dsh-mobile/protocol";
 
 export interface WaterfallFrame {
   type: "waterfall";
