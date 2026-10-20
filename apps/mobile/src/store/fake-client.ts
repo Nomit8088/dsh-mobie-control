@@ -6,7 +6,13 @@
  * Tests drive it through the `emit*` helpers (frames that a real bridge would
  * push) and assert on the recorded `calls` log.
  */
-import type { AppClient, ClientEvents, PairingApi } from "../contracts/client.ts";
+import type {
+  AppClient,
+  ClientEvents,
+  CreateSessionOptions,
+  CreateSessionResult,
+  PairingApi,
+} from "../contracts/client.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { ConnectionPhase, HostBinding, HostStore } from "../contracts/host.ts";
@@ -34,6 +40,8 @@ import type {
   SessionSnapshot,
   SessionSummary,
   SubEndFrame,
+  WorkspaceListValue,
+  WorkspaceSummary,
 } from "@dsh-mobile/protocol";
 
 export interface FakeCall {
@@ -51,7 +59,13 @@ export interface FakeClientOptions {
   failConnect?: Error;
   failSend?: Error;
   failCreate?: Error;
+  failWorkspaces?: Error;
   snapshots?: Record<string, SessionSnapshot>;
+  /** When false the fake behaves like a host without a workspace controller. */
+  workspaceCapability?: boolean;
+  workspaces?: WorkspaceSummary[];
+  archivedSessionIds?: string[];
+  defaultWorkspaceId?: string;
 }
 
 export interface FakeClient extends AppClient {
@@ -60,6 +74,8 @@ export interface FakeClient extends AppClient {
   readonly calls: FakeCall[];
   readonly hosts: HostBinding[];
   setSessions(sessions: SessionSummary[]): void;
+  /** Replace the workspace list (tests simulating a host-side add/remove). */
+  setWorkspaces(workspaces: WorkspaceSummary[], options?: { defaultWorkspaceId?: string; archivedSessionIds?: string[] }): void;
   setPending(items: PendingItem[], revision?: number): void;
   /** Flip send failure for retry-semantics tests. */
   setFailSend(error: Error | undefined): void;
@@ -167,8 +183,13 @@ export class FakeClientImpl implements FakeClient {
   private readonly failConnect: Error | undefined;
   private failSend: Error | undefined;
   private readonly failCreate: Error | undefined;
+  private readonly failWorkspaces: Error | undefined;
   private readonly snapshots: Record<string, SessionSnapshot>;
   private readonly bufferedEvents: Record<string, EventFrame[]> = {};
+  private readonly workspaceCapability: boolean;
+  private workspaceList: WorkspaceSummary[];
+  private archivedSessionIds: string[];
+  private defaultWorkspaceId: string | undefined;
   private hostList: HostBinding[];
   private sessionList: SessionSummary[];
   private pendingItems: PendingItem[];
@@ -185,7 +206,12 @@ export class FakeClientImpl implements FakeClient {
     this.failConnect = options.failConnect;
     this.failSend = options.failSend;
     this.failCreate = options.failCreate;
+    this.failWorkspaces = options.failWorkspaces;
     this.snapshots = options.snapshots ?? {};
+    this.workspaceCapability = options.workspaceCapability ?? true;
+    this.workspaceList = options.workspaces ?? [];
+    this.archivedSessionIds = options.archivedSessionIds ?? [];
+    this.defaultWorkspaceId = options.defaultWorkspaceId;
     this.hostList = options.hosts ?? [];
     this.sessionList = options.sessions ?? [];
     this.pendingItems = options.pending ?? [];
@@ -201,6 +227,13 @@ export class FakeClientImpl implements FakeClient {
 
   setSessions(sessions: SessionSummary[]): void {
     this.sessionList = sessions;
+  }
+
+  /** Replace the workspace list (tests simulating a host-side add/remove). */
+  setWorkspaces(workspaces: WorkspaceSummary[], options: { defaultWorkspaceId?: string; archivedSessionIds?: string[] } = {}): void {
+    this.workspaceList = workspaces;
+    if (options.defaultWorkspaceId !== undefined) this.defaultWorkspaceId = options.defaultWorkspaceId;
+    if (options.archivedSessionIds !== undefined) this.archivedSessionIds = options.archivedSessionIds;
   }
 
   setPending(items: PendingItem[], revision?: number): void {
@@ -303,16 +336,37 @@ export class FakeClientImpl implements FakeClient {
     return [...this.sessionList];
   }
 
-  async createSession(options?: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }> {
-    this.calls.push({ method: "createSession", args: options ?? {} });
+  async refreshWorkspaces(): Promise<WorkspaceListValue | null> {
+    this.calls.push({ method: "refreshWorkspaces", args: {} });
+    if (this.failWorkspaces !== undefined) throw this.failWorkspaces;
+    if (!this.workspaceCapability) return null;
+    return {
+      items: [...this.workspaceList],
+      archivedSessionIds: [...this.archivedSessionIds],
+      ...(this.defaultWorkspaceId === undefined ? {} : { defaultWorkspaceId: this.defaultWorkspaceId }),
+    };
+  }
+
+  async createSession(options: CreateSessionOptions = {}): Promise<CreateSessionResult> {
+    this.calls.push({ method: "createSession", args: options });
     if (this.failCreate !== undefined) throw this.failCreate;
     const sessionId = `s_created_${String(this.createdCounter + 1)}`;
     this.createdCounter += 1;
     this.sessionList = [
-      { sessionId, title: "新会话", running: false, updatedAt: this.now() },
+      {
+        sessionId,
+        title: "新会话",
+        running: false,
+        updatedAt: this.now(),
+        ...(options.workspaceId === undefined ? {} : { workspaceId: options.workspaceId }),
+      },
       ...this.sessionList,
     ];
-    return options?.agentPreset === undefined ? { sessionId } : { sessionId, agentPreset: options.agentPreset };
+    return {
+      sessionId,
+      ...(options.agentPreset === undefined ? {} : { agentPreset: options.agentPreset }),
+      ...(options.workspaceId === undefined ? {} : { workspaceId: options.workspaceId }),
+    };
   }
 
   private snapshotFor(sessionId: string): SessionSnapshot {

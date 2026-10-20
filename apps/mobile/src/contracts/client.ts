@@ -26,6 +26,7 @@ import type {
   SessionSummary,
   SubEndFrame,
   WireError,
+  WorkspaceListValue,
 } from "@dsh-mobile/protocol";
 import type { DeviceCrypto } from "./crypto.ts";
 import type { ConnectionPhase, HostBinding } from "./host.ts";
@@ -100,6 +101,28 @@ export interface ClientEvents {
   onPendingReconciled?(list: { revision: number; items: PendingItem[]; scopeReset: boolean }): void;
 }
 
+// ---------------------------------------------------------------------------
+// Session creation (workspace-aware, protocol §5.9)
+// ---------------------------------------------------------------------------
+
+/** Options for `session/create`. `workspaceId` and `cwd` are mutually exclusive. */
+export interface CreateSessionOptions {
+  /** Join this Workspace (protocol §5.9.1). Mutually exclusive with `cwd`. */
+  workspaceId?: string;
+  /** Own this directory instead of joining a Workspace. */
+  cwd?: string;
+  agentPreset?: string;
+  /** Skip the host's configured default Workspace for this call only. */
+  allowUngrouped?: boolean;
+}
+
+export interface CreateSessionResult {
+  sessionId: string;
+  agentPreset?: string;
+  /** Workspace the session actually joined; absent when it landed Ungrouped. */
+  workspaceId?: string;
+}
+
 export interface MobileConnection {
   readonly hello: HelloOkFrame | undefined;
   readonly limits: Limits | undefined;
@@ -107,8 +130,16 @@ export interface MobileConnection {
   close(): void;
   rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(method: K, args: MethodArgsMap[K], timeoutMs?: number): Promise<MethodValueMap[K]>;
   listSessions(): Promise<SessionSummary[]>;
-  /** Non-idempotent per protocol §4.4: callers must NOT auto-retry. */
-  createSession(options?: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }>;
+  /**
+   * `workspace/list` (protocol §5.8.1). Only call after confirming the host
+   * advertises the `workspace/list` capability.
+   */
+  listWorkspaces(): Promise<WorkspaceListValue>;
+  /**
+   * Non-idempotent per protocol §4.4: callers must NOT auto-retry.
+   * `workspaceId` and `cwd` are mutually exclusive (§5.9.1).
+   */
+  createSession(options?: CreateSessionOptions): Promise<CreateSessionResult>;
   subscribe(sessionId: string, options?: { maxMessages?: number; assistantStream?: boolean }): Promise<{ subId: string; snapshot: SessionSnapshot }>;
   unsubscribe(subId: string): Promise<void>;
   history(args: { sessionId: string; throughSeq: number; beforeSeq?: number; maxMessages?: number; turnWindow?: number }): Promise<SessionPage>;
@@ -146,8 +177,10 @@ export interface AppClient {
 
   // Session operations (all require an authenticated connection unless noted).
   refreshSessions(): Promise<SessionSummary[]>;
+  /** `workspace/list` (protocol §5.8.1); null when the host does not advertise it. */
+  refreshWorkspaces(): Promise<WorkspaceListValue | null>;
   /** Non-idempotent (protocol §4.4): never auto-retried; UI offers an explicit retry. */
-  createSession(options?: { cwd?: string; agentPreset?: string }): Promise<{ sessionId: string; agentPreset?: string }>;
+  createSession(options?: CreateSessionOptions): Promise<CreateSessionResult>;
   /**
    * `bufferedEvents` carries durable events the client received after taking the
    * snapshot but before the store rebuilt its reducer (recovery window). The

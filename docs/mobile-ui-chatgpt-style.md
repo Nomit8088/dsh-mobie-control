@@ -49,13 +49,113 @@
 
 ## 5. 设计预览（无模拟器时）
 
+### 5.1 静态预览（秒级，不需要 Android 环境）
+
     node tools/ui-preview/render.mjs offline dark     # 截图里的离线态
     node tools/ui-preview/render.mjs connected dark   # 在线控制态
+    node tools/ui-preview/render.mjs empty dark       # 未配对空态
     node tools/ui-preview/render.mjs offline light    # 浅色
 
 输出 tools/ui-preview/out/control-*.html（已加入 .gitignore）。生成器直接
 import palette.ts，因此预览与 App 的颜色/间距不会漂移。窗口按 1200x2670
 设计稿尺寸渲染，便于与截图逐项对照。
+
+需要 PNG（贴 PR / 对比截图）时用本机 Edge 无头截图，不必装 puppeteer：
+
+```powershell
+$edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+& $edge --headless=new --disable-gpu --hide-scrollbars --no-first-run `
+  --user-data-dir="$env:TEMP\dsh-edge-shot" --window-size=1200,2670 `
+  --screenshot="tools/ui-preview/out/shot-offline-dark.png" `
+  "file:///D:/dev/agentPrograms/dsh_mobie/tools/ui-preview/out/control-offline-dark.html"
+```
+
+### 5.2 静态预览的盲区（必须用模拟器兜底）
+
+静态预览是**重画**的 HTML，不是 RN 渲染，因此它证明不了：
+
+| 证明不了的事 | 例子（2026-10-19 实际踩到） |
+|---|---|
+| RN 默认样式兜底 | `text()` 未显式给 `color` 时 RN 用默认黑色，黑底上文字隐形；静态预览里颜色被 CSS 写死，看不出问题 |
+| 布局引擎差异 | flex 计算、`numberOfLines` 截断、字体度量、`StatusBar.currentHeight` 内边距 |
+| 原生模块依赖 | 启动即走 `DshMobileNative`（pinned TLS/Ed25519），浏览器跑不了 |
+| 交互与手势 | 抽屉、底部弹层、`hitSlop`、Android 返回键 |
+
+### 5.3 模拟器预览（真实 RN 渲染，仍不需要真机）
+
+模拟器已装好（`tools/android-env/`），调试 APK **不内嵌 JS bundle**（`assets/` 里没有
+`index.android.bundle`），界面完全由 Metro 提供。**改代码会热更新到已运行的 App**，
+不需要重新编译、也不需要重启。
+
+一条命令搞定（推荐）：
+
+```powershell
+pwsh -File tools/android-env/dev-ui.ps1     # 有窗口的模拟器 + 自动起 App + Metro
+```
+
+**默认是「有窗口」模式**：模拟器会像普通程序一样在你的桌面上出现一个窗口，
+你在电脑上就能直接看到并操作 App。如果窗口没冒到最前面，去任务栏找
+「Android Emulator - dsh_p2」；它不是浏览器页面，是真正的 Android 屏幕。
+
+脚本依次处理：删掉会导致 expo 启动失败的 `CI`/`NO_COLOR` → 杀掉占用端口的旧 Metro →
+`adb reverse` → **先等 Metro 就绪** → 再拉起 App（顺序反了会红屏 `Unable to load script`）。
+
+常用变体：
+
+```powershell
+pwsh -File tools/android-env/dev-ui.ps1 -SkipEmulator   # 模拟器已开，只起 Metro + App
+pwsh -File tools/android-env/dev-ui.ps1 -Install        # 首次/改了原生模块，先编译安装
+pwsh -File tools/android-env/dev-ui.ps1 -Screenshot     # 顺便截图到 .tmp/android-env/shots/ui.png
+pwsh -File tools/android-env/dev-ui.ps1 -Headless       # 不开窗口，只为截图/CI
+pwsh -File tools/android-env/dev-ui.ps1 -Stop           # 关模拟器 + Metro
+```
+
+> 之前默认无窗口（`-no-window`），所以你只能靠截图看效果。想在电脑上看，
+> 必须用有窗口模式；已经以无头模式跑着的话，`-Stop` 后重新运行即可。
+
+手动等价步骤（想自己控制终端时）：
+
+```powershell
+pwsh -File tools/android-env/start-emulator.ps1 -Windowed   # 注意 -Windowed
+pwsh -File tools/android-env/build-android.ps1 -Install     # 首次或原生模块变更后
+adb reverse tcp:8081 tcp:8081
+pnpm --filter @dsh-mobile/mobile exec expo start --dev-client --port 8081
+adb shell am start -n dev.dshmobile.app/.MainActivity
+```
+
+**热更新验证（2026-10-19 实测）**：改 `src/ui/codex/view-model.ts` 里的一句文案，
+保存后约 1 秒内模拟器上的文字就变了，Metro 日志出现 `Android Bundled ... (1 module)`；
+再改回去同样立刻生效。全程没有重新编译。
+
+失效时的排查顺序（都实测过）：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 打印 `Emulator already running.` 但接着 `adb.exe: device 'emulator-5554' not found` | 旧版脚本用 `get-state` 输出匹配 `device`，而错误文本 `error: device '...' not found` 也含 `device` | **已修**：改用 `adb devices` 精确匹配 `<serial>  device` |
+| 打印 `STOP: ... is not installed` 并退出 | 模拟器里没装 App，Metro 空转无意义 | 跑一次 `dev-ui.ps1 -Install` |
+| expo 秒退，`GetEnv.NoBoolean: is not a boolean` | `CI`/`NO_COLOR` 被设成空字符串 | **删除**变量（不是置空），`dev-ui.ps1` 已内置 |
+| 界面是旧代码 | Metro 没连上 / bundle 没更新 | 确认 `adb reverse tcp:8081 tcp:8081` 成功 |
+| 改了原生代码（`modules/*`、`app.json` plugins）没反应 | JS 热更新只覆盖 JS | 重新 `build-android.ps1 -Install` |
+| 首启后弹 “System UI isn't responding” | 模拟器冷启动时 SystemUI 卡顿 | 点 Wait，或 `adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS` |
+| 想看某一屏 | — | `adb shell input tap <x> <y>` / `input keyevent 4`（返回），再 `adb exec-out screencap -p` |
+
+> Metro 打印的二维码和 `dshmobile://?__expo_url=...` 是给**物理手机**用的；
+> 模拟器走 `adb reverse`，忽略它即可。
+
+> 屏幕坐标按 1080x2400 取；`screencap` 前建议先 `force-stop` 再 `am start`，
+> 保证截到的是干净的首屏。
+
+### 5.4 三者怎么选
+
+- **只调颜色/间距/文案** → 5.1 静态预览足够快；
+- **调布局、字体、RN 默认样式、手势** → 5.3 模拟器（真机才需要的只剩相机扫码、Doze/Wi-Fi 真实网络、卸载清除凭据）。
+
+## 5.5 防止「文字隐形」回归
+
+`text()` 的 `color` 现在是**必填**（`TextOptions.color: string`），漏写直接 `tsc` 报错。
+裸 `<Text style={{...}}>` 绕过了这个 helper，所以另有
+`apps/mobile/test/ui.codex-text-color.test.mjs` 扫描源码兜底（已纳入 `pnpm test:mobile`）。
+两条防线都做过「故意写错 → 确认报错」的验证。
 
 ## 6. 与旧皮肤的差异（为什么删掉这些文件）
 

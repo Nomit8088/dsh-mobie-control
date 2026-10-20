@@ -37,8 +37,15 @@ import {
   type SessionSnapshot,
   type SessionSummary,
   type SubEndFrame,
+  type WorkspaceListValue,
 } from "@dsh-mobile/protocol";
-import type { AppClient, ClientEvents, CreateAppClientOptions } from "../contracts/client.ts";
+import type {
+  AppClient,
+  ClientEvents,
+  CreateAppClientOptions,
+  CreateSessionOptions,
+  CreateSessionResult,
+} from "../contracts/client.ts";
 import type { ConnectionPhase, HostBinding } from "../contracts/host.ts";
 import { createConnection, ProtocolConnection } from "./connection.ts";
 import {
@@ -171,6 +178,7 @@ export class AppClientImpl implements AppClient {
   private activeSubId: string | null = null;
   private pendingRevisionValue = 0;
   private sessionsValue: SessionSummary[] = [];
+  private workspacesValue: WorkspaceListValue | null = null;
   private readonly recoverySnapshots = new Map<string, BufferedSnapshot>();
   private readonly sessionCursors = new Map<string, number>();
   private readonly pendingSends = new Map<string, PendingSend>();
@@ -363,6 +371,7 @@ export class AppClientImpl implements AppClient {
     this.recoverySnapshots.clear();
     this.sessionCursors.clear();
     this.sessionsValue = [];
+    this.workspacesValue = null;
     this.pendingRevisionValue = 0;
     this.pendingFingerprints.clear();
     this.lastRebaselineAt = null;
@@ -968,7 +977,20 @@ export class AppClientImpl implements AppClient {
     return this.sessionsValue;
   }
 
-  async createSession(options: { cwd?: string; agentPreset?: string } = {}): Promise<{ sessionId: string; agentPreset?: string }> {
+  /**
+   * `workspace/list` (protocol §5.8.1). Returns null when the host does not
+   * advertise the capability, so callers fall back to a flat session list
+   * instead of surfacing an error the user cannot act on.
+   */
+  async refreshWorkspaces(): Promise<WorkspaceListValue | null> {
+    const connection = this.requireConnection();
+    const caps = connection.hello?.caps;
+    if (caps === undefined || !caps.includes("workspace/list")) return null;
+    this.workspacesValue = await connection.listWorkspaces();
+    return this.workspacesValue;
+  }
+
+  async createSession(options: CreateSessionOptions = {}): Promise<CreateSessionResult> {
     // Non-idempotent (§4.4): never auto-retried; the UI reconciles via list.
     return this.requireConnection().createSession(options);
   }

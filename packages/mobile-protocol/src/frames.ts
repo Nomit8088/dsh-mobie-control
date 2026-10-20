@@ -152,6 +152,8 @@ export interface ApprovalRequestFrame {
   createdAt: number;
   expiresAt?: number;
   answerable: boolean;
+  /** Owning Workspace, derived by the bridge (protocol §5.8). Optional. */
+  workspaceId?: string;
 }
 
 export interface QuestionItem {
@@ -181,6 +183,8 @@ export interface QuestionRequestFrame {
   expiresAt?: number;
   answerable: boolean;
   unavailableReason?: "unavailable" | "expired" | "turn-ended" | "revoked";
+  /** Owning Workspace, derived by the bridge (protocol §5.8). Optional. */
+  workspaceId?: string;
 }
 
 export interface InteractionClosedFrame {

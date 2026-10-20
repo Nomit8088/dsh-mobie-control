@@ -499,6 +499,12 @@ export interface PendingCard {
   answeredSummary?: string;
   /** Filled in by the store when the session list is available. */
   sessionTitle?: string;
+  /**
+   * Owning Workspace, forwarded by the bridge on the pending frame
+   * (protocol §5.8/§7.6). Absent means Ungrouped or a host without workspace
+   * support (implementation-facts.md §L9).
+   */
+  workspaceId?: string;
 }
 
 /**
@@ -524,6 +530,7 @@ export function pendingCardFromApproval(frame: ApprovalCardSource): PendingCard 
     answerable: frame.answerable,
     status: "pending",
     ...(frame.answerable ? {} : { statusDetail: "不可回答（电脑端标记为不可用）" }),
+    ...(frame.workspaceId === undefined ? {} : { workspaceId: frame.workspaceId }),
     approval: {
       toolName: frame.toolName,
       ...(frame.reason === undefined ? {} : { reason: frame.reason }),
@@ -547,6 +554,7 @@ export function pendingCardFromQuestion(frame: QuestionCardSource): PendingCard 
     ...(frame.answerable || frame.unavailableReason === undefined
       ? {}
       : { statusDetail: unavailableReasonText(frame.unavailableReason) }),
+    ...(frame.workspaceId === undefined ? {} : { workspaceId: frame.workspaceId }),
     question: {
       phase: frame.phase,
       answerPath: frame.answerPath,
@@ -853,6 +861,7 @@ export function mergePendingList(
         createdAt: item.createdAt,
         ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
         answerable: item.answerable,
+        ...(item.workspaceId === undefined ? {} : { workspaceId: item.workspaceId }),
       });
       const revived = existing === undefined ? null : reviveFailed(existing, fresh);
       if (existing === undefined) {

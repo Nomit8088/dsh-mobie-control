@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifyRealSession } from "../../../tools/reducer-fixtures/verify.mjs";
+import { extractToolResult } from "../src/chat/parse.ts";
 import {
   listFixtures,
   loadFixture,
@@ -177,7 +178,7 @@ if (realFiles.length === 0) {
       const toolResult = result.rawEvents.find((event) => event.type === "tool/result");
       assert.ok(toolResult, "the fixture records a tool/result");
       assert.notEqual(tool.status, "running", "tool card is settled by its result");
-      assert.equal(tool.status, toolResult.data?.isError === true ? "error" : "done");
+      assert.equal(tool.status, extractToolResult(toolResult.data).isError ? "error" : "done");
       // The whole point of the fixture: a reasoning-only step must not leave an
       // empty assistant bubble, and every rendered tool has its call paired.
       assert.equal(state.items.some((item) => item.kind === "assistant" && item.text.trim() === ""), false);

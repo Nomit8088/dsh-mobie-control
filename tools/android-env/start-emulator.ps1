@@ -1,9 +1,14 @@
-# Start the P2 emulator (headless by default) and wait until Android has booted.
+# Start the P2 emulator and wait until Android has booted.
 # Cleans stale locks/processes left by an interrupted previous launch.
+#
+# Default is HEADLESS (-no-window): there is no visible emulator window, which is
+# how the P2 acceptance evidence was captured (adb exec-out screencap). If you want
+# to actually WATCH the app on your desktop, pass -Windowed; the emulator window
+# then appears like a normal program.
 #
 # Usage:
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File tools/android-env/start-emulator.ps1
-#   pwsh ... -Windowed -Gpu auto
+#   pwsh ... -Windowed -Gpu auto     # visible window, watch the UI live
 param(
   [switch]$Windowed,
   [string]$Gpu = 'off',
@@ -37,17 +42,34 @@ Remove-Item (Join-Path $env:USERPROFILE '.android\avd\multiinstance.lock') -Recu
 
 $outLog = Join-Path $logDir 'emulator.out.log'
 $errLog = Join-Path $logDir 'emulator.err.log'
-$arguments = @('-avd', $AvdName, '-no-audio', '-no-boot-anim', '-no-metrics', '-no-snapshot', '-gpu', $Gpu)
-if (-not $Windowed) { $arguments += @('-no-window', '-netdelay', 'none', '-netspeed', 'full') }
+$arguments = @('-avd', $AvdName, '-no-audio', '-no-boot-anim', '-no-metrics', '-gpu', $Gpu)
+if ($Windowed) {
+  # A visible emulator window needs snapshots allowed and no -no-window.
+  $arguments += @('-netdelay', 'none', '-netspeed', 'full')
+} else {
+  $arguments += @('-no-window', '-no-snapshot', '-netdelay', 'none', '-netspeed', 'full')
+}
+# NOTE: do NOT use -WindowStyle Hidden here. It hides the console window, but for a
+# windowed emulator it also prevents the emulator UI from being visible/foreground,
+# which is exactly the "I can't see the app" symptom.
 Start-Process -FilePath (Join-Path $SdkRoot 'emulator\emulator.exe') -ArgumentList $arguments `
-  -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden
+  -RedirectStandardOutput $outLog -RedirectStandardError $errLog
 Write-Host "Emulator $AvdName starting (gpu=$Gpu, windowed=$Windowed)..."
+
+# Detect readiness with `adb devices`, not by substring-matching `get-state`:
+# a missing device yields `error: device '...' not found`, which contains "device".
+function Test-DeviceReady {
+  param([string]$Serial = 'emulator-5554')
+  foreach ($line in (& adb devices 2>&1)) {
+    if ($line -match ('^' + [regex]::Escape($Serial) + '\s+device\s*$')) { return $true }
+  }
+  return $false
+}
 
 $deadline = (Get-Date).AddSeconds($BootTimeoutSec)
 do {
   Start-Sleep -Seconds 5
-  $state = (& adb -s 'emulator-5554' get-state 2>&1) -join ''
-  if ($state -match 'device') {
+  if (Test-DeviceReady) {
     $booted = (& adb -s 'emulator-5554' shell getprop sys.boot_completed 2>&1) -join ''
     if ($booted.Trim() -eq '1') {
       Write-Host 'Android booted: emulator-5554'

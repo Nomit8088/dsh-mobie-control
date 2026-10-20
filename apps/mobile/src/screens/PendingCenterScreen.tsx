@@ -8,6 +8,7 @@ import { useMemo, useState } from "react";
 import { FlatList, Pressable, RefreshControl, Text, View } from "react-native";
 
 import { isPendingActive, isPendingRespondable, sortPendingCards } from "../store/logic.ts";
+import { groupPendingByWorkspace, shortWorkspacePath } from "../store/workspaces.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { textStyle } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
@@ -32,6 +33,7 @@ export function PendingCenterScreen() {
   const respondQuestion = useAppStore((state) => state.respondQuestion);
   const openPendingSession = useAppStore((state) => state.openPendingSession);
   const sessions = useAppStore((state) => state.sessions);
+  const workspaces = useAppStore((state) => state.workspaces);
   const [filter, setFilter] = useState<Filter>("active");
 
   const allCards = useMemo(() => sortPendingCards(Object.values(pending)), [pending]);
@@ -41,10 +43,34 @@ export function PendingCenterScreen() {
   const cards = filter === "active" ? activeCards : allCards;
   // Keep the header count honest: never-answered + retryable failures only.
   const actionableCount = allCards.filter(isPendingRespondable).length;
+  // Grouping mirrors the session list (protocol §5.8/§7.6); when the host has no
+  // workspace controller the single Ungrouped bucket renders exactly as before.
+  const groups = useMemo(() => groupPendingByWorkspace(cards, workspaces), [cards, workspaces]);
+  const grouped = workspaces !== null && workspaces.items.length > 0;
 
   function titleForSession(sessionId: string): string | undefined {
     return sessions.find((session) => session.sessionId === sessionId)?.title;
   }
+
+  // Flattened rows so one FlatList keeps virtualization for both layouts.
+  const rows = useMemo(() => {
+    if (!grouped) return cards.map((card) => ({ kind: "card" as const, card }));
+    const flattened: Array<
+      | { kind: "header"; key: string; title: string; path?: string; count: number }
+      | { kind: "card"; card: (typeof cards)[number] }
+    > = [];
+    for (const group of groups) {
+      flattened.push({
+        kind: "header",
+        key: `h:${group.key}`,
+        title: group.title,
+        ...(group.path === undefined ? {} : { path: group.path }),
+        count: group.cards.length,
+      });
+      for (const card of group.cards) flattened.push({ kind: "card", card });
+    }
+    return flattened;
+  }, [cards, groups, grouped]);
 
   return (
     <ScreenScaffold
@@ -72,8 +98,8 @@ export function PendingCenterScreen() {
           </NeuCard>
         ) : null}
         <FlatList
-          data={cards}
-          keyExtractor={(card) => card.pendingId}
+          data={rows}
+          keyExtractor={(row) => (row.kind === "header" ? row.key : row.card.pendingId)}
           contentContainerStyle={{ gap: tokens.space.x3, paddingBottom: 48 }}
           refreshControl={
             <RefreshControl
@@ -96,19 +122,36 @@ export function PendingCenterScreen() {
               <NeuHintText>pending/list revision {String(pendingRevision)}</NeuHintText>
             </View>
           }
-          renderItem={({ item: card }) => (
-            <View style={{ gap: tokens.space.x2 }}>
-              <Text style={textStyle(tokens, "xs", { color: tokens.colors.textMuted })} numberOfLines={1}>
-                会话：{titleForSession(card.sessionId) ?? card.sessionId}
-              </Text>
-              <PendingCardView
-                card={card}
-                onApprove={(value) => void respondApproval(card.pendingId, value)}
-                onAnswer={(answers) => void respondQuestion(card.pendingId, answers)}
-                onOpenSession={() => void openPendingSession(card.pendingId)}
-              />
-            </View>
-          )}
+          renderItem={({ item: row }) => {
+            if (row.kind === "header") {
+              return (
+                <View style={{ paddingTop: tokens.space.x2 }}>
+                  <Text style={textStyle(tokens, "xs", { color: tokens.colors.text })} numberOfLines={1}>
+                    {row.title} · {String(row.count)}
+                  </Text>
+                  {row.path === undefined ? null : (
+                    <Text style={textStyle(tokens, "xs", { color: tokens.colors.textMuted })} numberOfLines={1}>
+                      {shortWorkspacePath(row.path)}
+                    </Text>
+                  )}
+                </View>
+              );
+            }
+            const card = row.card;
+            return (
+              <View style={{ gap: tokens.space.x2 }}>
+                <Text style={textStyle(tokens, "xs", { color: tokens.colors.textMuted })} numberOfLines={1}>
+                  会话：{titleForSession(card.sessionId) ?? card.sessionId}
+                </Text>
+                <PendingCardView
+                  card={card}
+                  onApprove={(value) => void respondApproval(card.pendingId, value)}
+                  onAnswer={(answers) => void respondQuestion(card.pendingId, answers)}
+                  onOpenSession={() => void openPendingSession(card.pendingId)}
+                />
+              </View>
+            );
+          }}
         />
       </View>
     </ScreenScaffold>

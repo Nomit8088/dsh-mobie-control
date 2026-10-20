@@ -38,7 +38,7 @@
 | **P0 协议事实验证** | V1–V3（仅验证） | 固定协议事实：官方 HTTP/WS 的一小片行为可被 Node 客户端消费；**不证明手机端/桥接可行** |
 | **P1 Host 适配原型** | C1、C2、E1、E2、E4a、E5、E6（LAN）、E7（LAN）、E9（LAN）、N3、A6 + 验收 R1–R5 与 R6（LAN 部分） | bridge 窄协议 + 局域网 TLS + 设备证书；`bridge-probe` 跑通发消息/流式/断线恢复/审批提问竞争/吊销 |
 | **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、S29、A1、A5、G4 | 模拟器完成：扫码/手填配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串；真机 ⏳ |
-| **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、G1 + 验收 R6（Gateway）、R7（Gateway）、R8-gw、**R9** | 4G 可用、**一次绑定免重扫**、多台电脑切换、**小米推送**审批、丢手机可吊销、网关重启后恢复 |
+| **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、**S6b/S30**、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、G1 + 验收 R6（Gateway）、R7（Gateway）、R8-gw、**R9** | 4G 可用、**一次绑定免重扫**、多台电脑切换、**小米推送**审批、丢手机可吊销、网关重启后恢复；**会话按工作区分类/筛选 + 新会话默认进指定工作区** |
 | **P4 增强** | C9–C12、C14、C15、S9/S10/S13–S28、A3、A7、A9、N1、N5、N6、E10、E11、G2、G3、G5–G8 | 附件/搜索/fork、通知动作、离线缓存、E2EE、电脑托盘、上架 |
 
 > 已定：N2 = **小米 Mi Push**；C11 账号体系不做（远期）；多设备按电脑。
@@ -93,7 +93,11 @@
 | S3 | **实时流式输出**（assistant 文本/推理/工具调用增量） | 核心爽点 | L | `session/subscribe`（DSH `session/follow {assistantStream:true}`） | 持久 seq + assistant `attemptId/revision/index` + snapshot baseline 三态机；**revision 每帧 +1（跳号才是错）、`end.index`=chunk 总数、`frame.type` 为官方字段**；settlement 用 `surfaceOp/startedAfterSeq/turn/step` 关联，成功行保留到 step/end；RN 高频渲染性能 | P2 |
 | S4 | 发消息（文本；queue / steer） | 核心 | S | `session/send` → `sessionController.prompt` | 客户端 `requestId` 幂等重试；**bridge 必须按 `(sessionId,requestId)` 合并在途调用并校验内容一致**（官方查重与异步入队之间有窗口）；忙态/队列语义 | P2 |
 | S5 | 停止当前回合 | 核心 | S | `session/stop` → `sessionController.cancel` | 只取消当前回合，保留 pending inbox | P2 |
-| S6 | 新建会话（默认 cwd；workspace 列表待核实） | 手机上开新任务 | M | `session/create` | `create` 无幂等键，响应丢失**不自动重试**；workspace 枚举 API 未在 0.2.1-rc.2 核实，目录选择 UI 可简化 | P2 |
+| S6 | 新建会话（默认工作区 + 可选工作区） | 手机上开新任务 | M | `session/create {workspaceId?}`；`workspace/list` | `create` 无幂等键，响应丢失**不自动重试**；`workspaceId` 与 `cwd` 互斥；归属创建后**不可变更**（官方无跨组 attach，`implementation-facts.md` §L1/L3） | ✅ P3 已实现（probe r9） |
+| S6b | **默认工作区配置**（bridge 侧 `defaultWorkspacePath`，一键新建即落入该工作区） | 免去每次手选，手机产生的会话自动归类 | S | bridge 配置 + `workspaceController.create({path})`（天然幂等，§L6） | 目录不存在时**显式失败**不静默降级；DSH 的 `initializeDefault` 不能复用（首次使用语义 + 无公开读接口，§L5/L8） | ✅ P3 已实现（启动即解析 + r9） |
+| S30 | **会话按工作区分类 + 筛选**（分组渲染、多选筛选、未分组兜底；读侧隐藏已归档） | 会话一多就找不到人；这是 P2 后最痛的可用性缺口 | M | `workspace/list` → `ctx.workspaceRegistry.list()` 同步投影；`session/list` 附派生 `workspaceId` | 官方 list **不过滤归档/空白**（§L7），bridge 必须派生口径；本期只做归档隐藏，**不隐藏 blank**（§11d）；归档**动作**不做；不做跨组迁移 UI（§L1） | ✅ P3 已实现（会话列表 + 审批中心） |
+| S31 | **审批中心按工作区分组**（pending 帧带派生 `workspaceId`） | 多工作区并行时先看哪个 | S | `PendingItem.workspaceId`（bridge 派生） | 与 S30 共用分组逻辑；无 workspace 能力时退化为单桶 | ✅ P3 已实现 |
+| S32 | **外部作答结果回填**（桌面先答时手机也能看到结果，而非「结果未知」） | 多端并行审批的核心体验 | M | `session/history` 回读 `approval/decided` + `watchInternal` 主动 follow | 仍需 durable 证据；无证据时**必须**保持 `closed-unconfirmed`，不得猜测 | ✅ P3 已实现（§7.5） |
 | S7 | 工具调用卡片（基础折叠） | 看懂 agent 在干什么 | M | 事件渲染 | 事件 `data` 是自由 JSON，需自建 schema/兜底 | P2 |
 | S8 | 工具卡片详情：命令全文/diff/结果 | 审批和排错需要 | M | S7、bridge 从 `tool/call` 参数补齐 | 官方审批帧只有 toolName/reason/displayReason，diff 是 bridge enrichment | P3 |
 | S29 | **聊天事件 reducer / 展示契约**（原始事件 → 消息 DTO，覆盖 compaction/replace、工具配对、未知类型、超长截断） | 决定聊天 UI 正确性；bridge 不做 DTO | L | 协议 §6.2.1；真实会话对拍 | 不能用「seq 去重」代替 surface 语义；P2 前必须定稿并过用例 | P2 |

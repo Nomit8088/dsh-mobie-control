@@ -55,6 +55,8 @@ import {
   type SessionSummary,
   type SubEndFrame,
   type WireError,
+  type WorkspaceListValue,
+  type WorkspaceSummary,
 } from "@dsh-mobile/protocol";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { HostBinding } from "../contracts/host.ts";
@@ -65,6 +67,7 @@ import { ClientProtocolError, isRetryableCloseCode, type CloseInfo } from "./err
 /** Caps the App requires from the bridge; sent in hello (§3.3.2 / §3.5). */
 export const DEFAULT_CLIENT_CAPS: readonly string[] = [
   "host/info",
+  "workspace/list",
   "session/list",
   "session/create",
   "session/history",
@@ -1411,15 +1414,39 @@ export class ProtocolConnection {
   }
 
   /**
+   * `workspace/list` — read-only, re-read on every call (protocol §5.8.1).
+   * Callers must check the `workspace/list` capability first; a host without a
+   * workspace controller does not advertise it.
+   */
+  async listWorkspaces(): Promise<WorkspaceListValue> {
+    const value = await this.rpc("workspace/list", {}, 15_000);
+    if (!isRecord(value) || !Array.isArray(value.items)) {
+      throw new ClientProtocolError("protocol/bad-frame", "workspace/list response is malformed", { retryable: false });
+    }
+    return {
+      items: value.items as WorkspaceSummary[],
+      archivedSessionIds: Array.isArray(value.archivedSessionIds) ? (value.archivedSessionIds as string[]) : [],
+      ...(isNonEmptyString(value.defaultWorkspaceId) ? { defaultWorkspaceId: value.defaultWorkspaceId } : {}),
+    };
+  }
+
+  /**
    * `session/create` — non-idempotent (§4.4); the bridge may reuse a blank
    * session. Callers must not auto-retry: reconcile with session/list first.
+   *
+   * `workspaceId` and `cwd` are mutually exclusive (§5.9.1); `allowUngrouped`
+   * opts out of the host's configured default Workspace for this call only.
    */
-  async createSession(options: { cwd?: string; agentPreset?: string } = {}): Promise<{ sessionId: string; agentPreset?: string }> {
+  async createSession(
+    options: { workspaceId?: string; cwd?: string; agentPreset?: string; allowUngrouped?: boolean } = {},
+  ): Promise<{ sessionId: string; agentPreset?: string; workspaceId?: string }> {
     const value = await this.rpc(
       "session/create",
       {
+        ...(options.workspaceId === undefined ? {} : { workspaceId: options.workspaceId }),
         ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         ...(options.agentPreset === undefined ? {} : { agentPreset: options.agentPreset }),
+        ...(options.allowUngrouped === true ? { allowUngrouped: true } : {}),
       },
       60_000,
     );
@@ -1429,6 +1456,7 @@ export class ProtocolConnection {
     return {
       sessionId: value.sessionId,
       ...(isNonEmptyString(value.agentPreset) ? { agentPreset: value.agentPreset } : {}),
+      ...(isNonEmptyString(value.workspaceId) ? { workspaceId: value.workspaceId } : {}),
     };
   }
 

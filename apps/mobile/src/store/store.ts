@@ -30,6 +30,7 @@ import type {
   RespondValue,
   SessionSummary,
   SubEndFrame,
+  WorkspaceListValue,
 } from "@dsh-mobile/protocol";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { ClientEvents } from "../contracts/client.ts";
@@ -70,6 +71,28 @@ import {
   type ManualPairingInput,
   type PendingCard,
 } from "./logic.ts";
+import { UNGROUPED_KEY } from "./workspaces.ts";
+
+/**
+ * New-session failures need actionable copy: the three workspace codes each
+ * imply a different user action (refresh workspaces / fix host config / do
+ * nothing). Everything else keeps the generic non-retry warning (§4.4).
+ */
+function createSessionErrorText(error: unknown): string {
+  const code = errorCodeOf(error);
+  switch (code) {
+    case "workspace/not-found":
+      return "新建会话失败：目标工作区已不存在（请在电脑端确认后重选）";
+    case "workspace/default-unavailable":
+      return "新建会话失败：电脑端配置的默认工作区不可用（目录缺失或未注册）";
+    case "workspace/attach-failed":
+      return "会话已创建，但未能归入工作区（可在刷新后于「未分组」找到）";
+    case "workspace/unavailable":
+      return "新建会话失败：这台电脑不支持工作区分组";
+    default:
+      return `新建会话失败（不会自动重试）：${describeError(error)}`;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Navigation
@@ -163,6 +186,19 @@ export interface AppState {
   creatingSession: boolean;
   sessionsLoadedAt?: number;
 
+  /**
+   * Workspace grouping (protocol §5.8). `workspaces` is null when the host does
+   * not advertise the capability, which makes every groupings surface fall back
+   * to a flat list instead of failing.
+   */
+  workspaces: WorkspaceListValue | null;
+  workspacesLoading: boolean;
+  workspacesError?: string;
+  /** Workspace ids the user filtered to; empty means "everything". */
+  workspaceFilter: string[];
+  /** Where the next "new session" lands; undefined means the host default. */
+  createWorkspaceId?: string;
+
   activeSessionId: string | null;
   activeSessionTitle?: string;
   chat: ChatViewState | null;
@@ -213,7 +249,17 @@ export interface AppActions {
   resetPairing(): void;
 
   refreshSessions(): Promise<void>;
-  createSession(): Promise<boolean>;
+  /** `workspace/list`; a host without the capability leaves `workspaces` null. */
+  refreshWorkspaces(): Promise<void>;
+  /**
+   * Create a session. Without `workspaceId` the host's configured default
+   * Workspace applies (protocol §5.9.2); `allowUngrouped` opts out for one call.
+   */
+  createSession(options?: { workspaceId?: string; allowUngrouped?: boolean }): Promise<boolean>;
+  /** Filter target: `undefined` clears the filter, `null` selects only Ungrouped. */
+  setWorkspaceFilter(workspaceIds: string[] | undefined): void;
+  /** Choose where the next new session lands (`undefined` = host default). */
+  setCreateWorkspace(workspaceId: string | undefined): void;
   openSession(sessionId: string, title?: string): Promise<void>;
   closeSession(): Promise<void>;
 
@@ -250,6 +296,9 @@ const INITIAL_STATE: AppState = {
   sessions: [],
   sessionsLoading: false,
   creatingSession: false,
+  workspaces: null,
+  workspacesLoading: false,
+  workspaceFilter: [],
   activeSessionId: null,
   chat: null,
   chatSubId: null,
@@ -542,6 +591,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // not race it with an extra subscribe here.
         void active;
         if (get().sessions.length === 0) void get().refreshSessions();
+        void get().refreshWorkspaces();
         resyncAttempts = 0;
       } else if (phase.kind === "revoked") {
         void markHostRevoked(phase.reason);
@@ -816,6 +866,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         const connected = await connectHostInternal(row.binding);
         if (connected) {
           await get().refreshSessions();
+          await get().refreshWorkspaces();
           await get().refreshPending();
         }
       },
@@ -995,6 +1046,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             get().showToast(`已保存配对，但连接失败：${describeError(error)}`, "warn");
           }
           await get().refreshSessions();
+          await get().refreshWorkspaces();
           get().resetTo({ name: "sessions" });
         } catch (error) {
           set({ pairing: { phase: "error", draft, error: describePairingError(error) } });
@@ -1018,17 +1070,53 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
       },
 
-      async createSession() {
+      async refreshWorkspaces() {
+        if (get().workspacesLoading) return;
+        set({ workspacesLoading: true, workspacesError: undefined });
+        try {
+          const workspaces = await deps.client.refreshWorkspaces();
+          // Drop filter entries the host no longer reports so a deleted
+          // Workspace cannot silently keep the list empty forever.
+          const known = new Set(workspaces?.items.map((item) => item.workspaceId) ?? []);
+          const currentFilter = get().workspaceFilter;
+          const nextFilter = currentFilter.filter((id) => id === UNGROUPED_KEY || known.has(id));
+          set({
+            workspaces,
+            workspaceFilter: nextFilter.length === currentFilter.length ? currentFilter : nextFilter,
+          });
+        } catch (error) {
+          // A workspace failure must never block the session list itself.
+          set({ workspacesError: `加载工作区失败：${describeError(error)}` });
+        } finally {
+          set({ workspacesLoading: false });
+        }
+      },
+
+      setWorkspaceFilter(workspaceIds) {
+        set({ workspaceFilter: workspaceIds ?? [] });
+      },
+
+      setCreateWorkspace(workspaceId) {
+        set({ createWorkspaceId: workspaceId });
+      },
+
+      async createSession(options = {}) {
         if (get().creatingSession) return false;
         set({ creatingSession: true, sessionsError: undefined });
+        // Precedence (protocol §5.9.2): explicit argument > remembered choice >
+        // host default (achieved by sending no workspace at all).
+        const workspaceId = options.workspaceId ?? get().createWorkspaceId;
         try {
-          const created = await deps.client.createSession();
+          const created = await deps.client.createSession({
+            ...(workspaceId === undefined ? {} : { workspaceId }),
+            ...(options.allowUngrouped === true ? { allowUngrouped: true } : {}),
+          });
           await get().refreshSessions();
           await get().openSession(created.sessionId);
           return true;
         } catch (error) {
           // create has no idempotency key: never auto-retry (protocol §4.4).
-          set({ sessionsError: `新建会话失败（不会自动重试）：${describeError(error)}` });
+          set({ sessionsError: createSessionErrorText(error) });
           return false;
         } finally {
           set({ creatingSession: false });

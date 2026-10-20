@@ -10,7 +10,22 @@ import { Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle }
 
 import { useCodexColors, metrics, type CodexColors } from "./tokens.ts";
 
-export type TextOptions = Omit<TextStyle, "fontSize" | "fontWeight" | "fontFamily" | "letterSpacing"> & {
+/**
+ * Options for {@link text}.
+ *
+ * `color` is deliberately **required**, not optional. React Native falls back to
+ * a platform default (black) when no colour is given, which is invisible on this
+ * surface's `#000000` dark canvas. Making it a required property turns "I forgot
+ * the colour" into a compile error instead of a text that only disappears on a
+ * real device — the design preview cannot catch it because it hard-codes colours
+ * in CSS.
+ *
+ * Always pass a role from the active palette (`colors.text`, `colors.textSecondary`,
+ * `colors.textTertiary`, …) rather than a literal, so light mode keeps working.
+ */
+export type TextOptions = Omit<TextStyle, "fontSize" | "fontWeight" | "fontFamily" | "letterSpacing" | "color"> & {
+  /** Required ink colour, taken from the active palette. */
+  color: string;
   /** Shorthand for fontWeight (kept short at call sites). */
   weight?: TextStyle["fontWeight"];
   letterSpacing?: number;
@@ -21,9 +36,12 @@ export type TextOptions = Omit<TextStyle, "fontSize" | "fontWeight" | "fontFamil
 /**
  * Flat text style helper. Accepts the handful of TextStyle props the control
  * surface actually uses so call sites stay short and consistent.
+ *
+ * `options` is required and must carry `color` (see {@link TextOptions}); there is
+ * no implicit default, by design.
  */
-export function text(size: number, options?: TextOptions): TextStyle {
-  const { mono, weight, ...rest } = options ?? {};
+export function text(size: number, options: TextOptions): TextStyle {
+  const { mono, weight, ...rest } = options;
   return {
     fontSize: size,
     fontWeight: weight ?? "400",

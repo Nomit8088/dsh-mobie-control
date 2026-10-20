@@ -249,9 +249,10 @@ P4  增强：附件/搜索/fork、E2EE、托盘/自启、上架
 | mobile/v1 | DSH 真实接口 | 语义/注意 |
 |---|---|---|
 | `host/info` | bridge 元信息 | 版本/能力/limits/authEpoch |
-| `session/list` | `sessionController.list({}, signal)` | 含持久化未激活会话；返回 `agentAvailable/running/blank/updatedAt/...` |
+| `session/list` | `sessionController.list({}, signal)` | 含持久化未激活会话；返回 `agentAvailable/running/blank/updatedAt/...`；bridge 附派生 `workspaceId` 并按可见性口径过滤 |
+| `workspace/list`【P3】 | `ctx.workspaceRegistry.list()`（同步内存投影） | 工作区分类/筛选的数据源；**非流式**；依据 `implementation-facts.md` §L6 |
 | `session/search` | `sessionController.search({query}, signal)` | P4；不 resume Agent |
-| `session/create` | `sessionController.create(request)` | `{workspaceId? \| cwd?, sessionId?, agentPreset?}`；**不自动重试**（无幂等键） |
+| `session/create` | `sessionController.create(request)` | `{workspaceId? \| cwd?, sessionId?, agentPreset?}`；`workspaceId`/`cwd` **互斥**；**不自动重试**（无幂等键）；归属创建后不可变更（§L1/L3） |
 | `session/rename` | `sessionController.rename(request)` | 不自动重试 |
 | `session/fork` | `sessionController.fork(request)` | 不自动重试 |
 | `session/history` | `sessionController.page({address, throughSeq, beforeSeq?, maxMessages?, turnWindow?})` | `throughSeq` 来自订阅打开帧 |
@@ -395,7 +396,8 @@ P4  增强：附件/搜索/fork、E2EE、托盘/自启、上架
 - 配对核销/发证失败必须有显式中间态（claiming），不能出现「码已消费、证书没发出」的死锁。
 - 设备角色默认 `operator`：会话元数据、审批、提问；无终端/设置/插件管理/任意文件浏览
   （由 bridge 强制白名单，因为 DSH 0.2.1-rc.2 只有 owner principal，没有业务级受限 principal）。
-  workspace 枚举接口不在本版本核实范围；P2 如需目录选择，先补核实 DSH workspace API。
+  workspace 枚举接口**已于 2026-10-19 核实存在**（`implementation-facts.md` §L）：P3 开放只读的
+  `workspace/list` 与 `session/create.workspaceId`（分类/筛选/默认工作区），不开放工作区增删改与归档动作。
 
 #### P3：Gateway 下的设备凭据
 
@@ -623,7 +625,8 @@ Capacitor/WebView 只建议临时验证 + 边缘页面兜底，不做终态。
 ### 5.2 页面与导航（首版）
 
 1. **电脑页（首页）**：当前电脑卡片 + 切换器 + 在线状态 + 「添加电脑」（扫码/手填配对）
-2. **会话列表**：按电脑分区；搜索（P4）；新建会话（默认 cwd；workspace 选择需先核实 DSH workspace API）
+2. **会话列表**：按电脑分区；再按**工作区分组**（P3，可多选筛选，未分组兜底）；搜索（P4）；
+   新建会话（P3 默认进 bridge 配置的工作区，下拉箭头可另选）
 3. **会话详情**：流式 Markdown、代码高亮、工具卡片（折叠）、待办/goal、审批/提问内联卡片、
    输入框（文本/语音/附件）、停止/继续
 4. **审批中心**：跨会话 pending（审批 + 待答问题，区分 open/continued）

@@ -23,9 +23,16 @@ export interface Limits {
   pendingRetentionMs: number;
 }
 
-/** Capabilities the P1 bridge advertises in hello_ok (intersection with client caps). */
+/**
+ * Capabilities the bridge advertises in hello_ok (intersection with client caps).
+ *
+ * `workspace/list` is conditional (protocol §3.5): it appears only when the Host
+ * actually composes a workspace controller. Phones MUST fall back to a flat
+ * session list when it is absent; they must not treat that as an error.
+ */
 export const BRIDGE_CAPABILITIES = [
   "host/info",
+  "workspace/list",
   "session/list",
   "session/search",
   "session/create",
@@ -41,6 +48,9 @@ export const BRIDGE_CAPABILITIES = [
   "approval",
   "question",
 ] as const;
+
+/** Capability bit gating the workspace grouping surface (protocol §5.8). */
+export const CAP_WORKSPACE_LIST = "workspace/list" as const;
 
 /** WebSocket close codes reused as bye.code (protocol.md §2.8). */
 export const CLOSE_CODES = {
