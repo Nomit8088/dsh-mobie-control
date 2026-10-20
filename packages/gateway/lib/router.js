@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { makeLinkClose, makeLinkFrame, makeLinkOpen, makeRelayHelloOk, } from "@dsh-mobile/protocol";
+import { makeLinkClose, makeLinkFrame, makeLinkOpen, makeLinkRevalidateReq, makeRelayHelloOk, } from "@dsh-mobile/protocol";
 export class GatewayRouter {
     uplinks = new Map();
     links = new Map();
@@ -35,6 +35,62 @@ export class GatewayRouter {
         const client = this.uplinks.get(hostId);
         return Boolean(client && client.ws.readyState === 1 && client.authSynced);
     }
+    listUplinks() {
+        return [...this.uplinks.values()];
+    }
+    listLinks() {
+        return [...this.links.values()];
+    }
+    reapStaleUplinks(now = Date.now(), timeoutMs = 45_000) {
+        const closed = [];
+        for (const uplink of [...this.uplinks.values()]) {
+            if (now - uplink.lastPingAt > timeoutMs) {
+                try {
+                    uplink.ws.close(4012, "uplink-timeout");
+                }
+                catch {
+                    // ignore
+                }
+                this.removeUplink(uplink.hostId, uplink.ws);
+                closed.push(uplink.hostId);
+            }
+        }
+        return closed;
+    }
+    sendRevalidateRound(now = Date.now()) {
+        for (const link of this.links.values()) {
+            if (link.uplink.ws.readyState !== 1)
+                continue;
+            link.revalidateSentAt = now;
+            try {
+                link.uplink.ws.send(JSON.stringify(makeLinkRevalidateReq({
+                    linkId: link.linkId,
+                    bindingId: link.bindingId,
+                    authEpoch: link.authEpoch,
+                })));
+            }
+            catch {
+                // ignore
+            }
+        }
+    }
+    handleRevalidateRes(res) {
+        const link = this.links.get(res.linkId);
+        if (!link)
+            return;
+        link.revalidateSentAt = undefined;
+        link.lastRevalidateAt = Date.now();
+        if (!res.valid) {
+            this.closeLink(res.linkId, 4001, res.reason ?? "revalidate-failed");
+        }
+    }
+    reapStaleRevalidates(now = Date.now(), graceMs = 10_000) {
+        for (const link of [...this.links.values()]) {
+            if (link.revalidateSentAt !== undefined && now - link.revalidateSentAt > graceMs) {
+                this.closeLink(link.linkId, 4001, "revalidate-timeout");
+            }
+        }
+    }
     // --- Relay Link Management ---
     createLink(input) {
         const linkId = "lk_" + randomBytes(8).toString("hex");
@@ -43,9 +99,11 @@ export class GatewayRouter {
             hostId: input.hostId,
             deviceId: input.deviceId,
             bindingId: input.bindingId,
+            authEpoch: input.authEpoch,
             phoneWs: input.phoneWs,
             uplink: input.uplink,
             createdAt: Date.now(),
+            lastRevalidateAt: Date.now(),
         };
         this.links.set(linkId, link);
         // 1. Tell phone hello_ok

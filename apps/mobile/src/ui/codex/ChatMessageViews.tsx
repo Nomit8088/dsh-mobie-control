@@ -432,7 +432,7 @@ export function StreamingBubble({
             pressed ? { opacity: 0.7 } : null,
           ]}
         >
-          <Text style={{ fontSize: 13 }}>🧠</Text>
+          <Text style={{ fontSize: 13, color: colors.text }}>🧠</Text>
           <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "500" })}>
             深度思考中 · 点击查看
           </Text>

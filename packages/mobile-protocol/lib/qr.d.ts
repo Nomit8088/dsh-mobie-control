@@ -23,6 +23,10 @@ export interface PairingPayload {
     c: string;
     /** expiry, epoch milliseconds */
     exp: number;
+    /** Optional P3 Gateway WSS URL (wss://ip:8443). */
+    gu?: string;
+    /** Optional P3 Gateway SPKI pin (base64url). */
+    gp?: string;
 }
 export declare const PAIRING_URI_PREFIX = "dshmobile://pair/v1?";
 export declare function encodePairingUri(payload: PairingPayload): string;

@@ -442,7 +442,7 @@ export function CodexControlScreen() {
               return (
                 <ListRow
                   key={row.binding.hostId}
-                  accessibilityLabel={`无法连接 · ${row.binding.hostName}，点击重新连接`}
+                  accessibilityLabel={`${row.online ? "在线" : "无法连接"} · ${row.binding.hostName}，点击连接`}
                   onPress={() => {
                     if (!isCurrent) void selectHost(row.binding.hostId);
                     else void connectCurrentHost();
@@ -451,14 +451,24 @@ export function CodexControlScreen() {
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.md }}>
                     <View style={{ flex: 1, gap: 4 }}>
                       <Text style={text(metrics.font.header, { weight: "500", color: colors.text })} numberOfLines={1}>
-                        {row.revoked ? "已吊销 · " : "无法连接 · "}
+                        {row.revoked ? "已吊销 · " : row.online ? "在线 · " : "无法连接 · "}
                         {row.binding.hostName.toUpperCase()}
                       </Text>
                       <Text style={text(metrics.font.small, { color: colors.textTertiary })} numberOfLines={1}>
-                        {row.revoked ? (row.revokedReason ?? "需要重新配对") : phaseLabel(isCurrent ? phase : { kind: "offline" })}
+                        {row.revoked
+                          ? (row.revokedReason ?? "需要重新配对")
+                          : isCurrent
+                            ? phaseLabel(phase)
+                            : row.online
+                              ? "网关在线，点击连接"
+                              : "离线"}
                       </Text>
                     </View>
-                    <ActionButton label={row.revoked ? "重新配对" : "重试"} size="sm" onPress={() => (row.revoked ? startPairingFlow() : isCurrent ? connectCurrentHost() : void selectHost(row.binding.hostId))} />
+                    <ActionButton
+                      label={row.revoked ? "重新配对" : isCurrent ? "重试" : row.online ? "连接" : "重试"}
+                      size="sm"
+                      onPress={() => (row.revoked ? startPairingFlow() : isCurrent ? connectCurrentHost() : void selectHost(row.binding.hostId))}
+                    />
                   </View>
                 </ListRow>
               );
@@ -500,7 +510,7 @@ export function CodexControlScreen() {
               key={row.binding.hostId}
               icon={<LaptopIcon size={17} color={colors.textSecondary} />}
               title={row.binding.hostName}
-              note={isCurrent && online ? "已连接" : row.revoked ? "授权已吊销" : "无法连接"}
+              note={isCurrent && online ? "已连接" : row.revoked ? "授权已吊销" : row.online ? "在线（网关）" : "无法连接"}
               selected={isCurrent}
               onPress={() => {
                 setDrawerOpen(false);
@@ -538,7 +548,7 @@ export function CodexControlScreen() {
             key={row.binding.hostId}
             icon={<LaptopIcon size={17} color={colors.textSecondary} />}
             title={row.binding.hostName}
-            note={row.binding.hostId === currentHostId && online ? "当前已连接" : "离线 / 点击连接"}
+            note={row.binding.hostId === currentHostId && online ? "当前已连接" : row.online ? "在线 / 点击连接" : "离线 / 点击连接"}
             selected={scope === row.binding.hostId}
             onPress={() => {
               setSwitcherOpen(false);

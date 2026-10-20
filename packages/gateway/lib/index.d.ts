@@ -6,3 +6,6 @@ export * from "./routes.ts";
 export * from "./uplink.ts";
 export * from "./connect.ts";
 export * from "./server.ts";
+export * from "./credentials.ts";
+export * from "./rate-limit.ts";
+export * from "./admin.ts";

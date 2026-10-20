@@ -34,7 +34,7 @@ import type {
 } from "@dsh-mobile/protocol";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { ClientEvents } from "../contracts/client.ts";
-import type { ConnectionPhase, HostBinding } from "../contracts/host.ts";
+import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
 import type { AppDependencies, RunSelfTestRow, SelfTestOptions, SelfTestStep } from "./deps.ts";
 import {
   activePendingCount,
@@ -114,7 +114,10 @@ export type ScreenRoute =
 
 export interface HostRow {
   binding: HostBinding;
-  /** Only the current binding can be online in v1 (single active connection). */
+  /**
+   * Reachable via the current LAN/relay connection, or via Gateway presence
+   * for other enrolled hosts. Presence does not imply an active mobile/v1 socket.
+   */
   online: boolean;
   revoked: boolean;
   revokedReason?: string;
@@ -244,6 +247,10 @@ export interface AppActions {
   connectCurrentHost(): Promise<void>;
   forgetHost(hostId: string): Promise<void>;
   renameHost(hostId: string, newName: string): Promise<boolean>;
+  setPreferredTransport(hostId: string, transport: "lan" | "relay"): Promise<boolean>;
+  setHostGateway(hostId: string, input: { url: string; pin: string }): Promise<boolean>;
+  refreshGatewayPresence(): Promise<void>;
+  renameSession(sessionId: string, title: string): Promise<boolean>;
 
   startPairingFlow(mode?: "scan" | "manual"): void;
   scanPairingPayload(raw: string): Promise<void>;
@@ -562,7 +569,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         reconnecting: deps.client.reconnecting,
         hosts: get().hosts.map((row) => ({
           ...row,
-          online: row.binding.hostId === hostId && phase.kind === "ready",
+          online: row.binding.hostId === hostId ? phase.kind === "ready" : row.online,
           lastActiveAt: row.binding.hostId === hostId && phase.kind === "ready" ? now() : row.lastActiveAt,
         })),
       });
@@ -595,6 +602,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         void active;
         if (get().sessions.length === 0) void get().refreshSessions();
         void get().refreshWorkspaces();
+        void get().refreshGatewayPresence();
         resyncAttempts = 0;
       } else if (phase.kind === "revoked") {
         void markHostRevoked(phase.reason);
@@ -759,6 +767,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           } else {
             set({ phase: { kind: "offline" }, phaseReceivedAt: now() });
           }
+          void get().refreshGatewayPresence();
         } catch (error) {
           set({ ready: true, bootError: describeError(error), phase: { kind: "offline" }, phaseReceivedAt: now() });
         }
@@ -840,7 +849,16 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         clearTransientForHostSwitch();
         resyncAttempts = 0;
-        set({ currentHostId: hostId, hosts: get().hosts.map((item) => ({ ...item, online: false })) });
+        const previous = get().currentHostId;
+        set({
+          currentHostId: hostId,
+          hosts: get().hosts.map((item) => {
+            if (item.binding.hostId === previous && previous !== hostId) {
+              return { ...item, online: hostHasGateway(item.binding) ? item.online : false };
+            }
+            return item;
+          }),
+        });
         await deps.hostStore.setCurrentHostId(hostId).catch(() => undefined);
         let connected = false;
         try {
@@ -926,6 +944,141 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           ),
         });
         get().showToast(`电脑名称已修改为「${trimmed}」`, "success");
+        return true;
+      },
+
+      async setPreferredTransport(hostId, transport) {
+        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
+        if (row === undefined) {
+          get().showToast("未找到要修改的电脑", "error");
+          return false;
+        }
+        if (transport === "relay" && !hostHasGateway(row.binding)) {
+          get().showToast("请先配置网关端点再选择中继", "warn");
+          return false;
+        }
+        const nextBinding: HostBinding = { ...row.binding, preferredTransport: transport };
+        try {
+          await deps.hostStore.upsert(nextBinding);
+        } catch (error) {
+          get().showToast(`保存连接方式失败：${redactSensitive(describeError(error))}`, "error");
+          return false;
+        }
+        set({
+          hosts: get().hosts.map((candidate) =>
+            candidate.binding.hostId === hostId ? { ...candidate, binding: nextBinding } : candidate,
+          ),
+        });
+        if (get().currentHostId === hostId) {
+          try {
+            await deps.client.disconnect({ reason: "preferred-transport", stopReconnect: true });
+          } catch {
+            // Best-effort: connectCurrentHost uses the persisted binding.
+          }
+          void get().connectCurrentHost();
+        }
+        get().showToast(transport === "relay" ? "已改为优先走网关中继" : "已改为优先走局域网", "success");
+        return true;
+      },
+
+      async setHostGateway(hostId, input) {
+        const url = input.url.trim();
+        const pin = input.pin.trim();
+        if (url.length === 0 || pin.length === 0) {
+          get().showToast("请填写网关地址和证书指纹", "warn");
+          return false;
+        }
+        let gatewayUrl: string;
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "wss:") {
+            get().showToast("网关地址必须是 wss://", "warn");
+            return false;
+          }
+          if (parsed.username !== "" || parsed.password !== "") {
+            get().showToast("网关地址不能包含用户名或密码", "warn");
+            return false;
+          }
+          gatewayUrl = parsed.protocol + "//" + parsed.host;
+        } catch {
+          get().showToast("网关地址不是合法 URL", "warn");
+          return false;
+        }
+        if (!/^[A-Za-z0-9_-]{43}$/.test(pin)) {
+          get().showToast("网关证书指纹应是 43 位 base64url", "warn");
+          return false;
+        }
+        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
+        if (row === undefined) {
+          get().showToast("未找到要修改的电脑", "error");
+          return false;
+        }
+        const nextBinding: HostBinding = { ...row.binding, gatewayUrl, gatewayPin: pin };
+        try {
+          await deps.hostStore.upsert(nextBinding);
+        } catch (error) {
+          get().showToast(`保存网关配置失败：${redactSensitive(describeError(error))}`, "error");
+          return false;
+        }
+        set({
+          hosts: get().hosts.map((candidate) =>
+            candidate.binding.hostId === hostId ? { ...candidate, binding: nextBinding } : candidate,
+          ),
+        });
+        void get().refreshGatewayPresence();
+        get().showToast("已保存网关端点", "success");
+        return true;
+      },
+
+      async refreshGatewayPresence() {
+        const hosts = get().hosts.map((row) => row.binding);
+        if (!hosts.some((host) => hostHasGateway(host))) return;
+        try {
+          const items = await deps.client.refreshGatewayPresence(hosts);
+          if (items.length === 0) return;
+          const byId = new Map(items.map((item) => [item.hostId, item]));
+          const currentHostId = get().currentHostId;
+          const phase = get().phase;
+          set({
+            hosts: get().hosts.map((row) => {
+              const item = byId.get(row.binding.hostId);
+              if (item === undefined) return row;
+              const connected = row.binding.hostId === currentHostId && phase.kind === "ready";
+              return {
+                ...row,
+                online: connected || item.online,
+                ...(item.lastSeenAt === undefined ? {} : { lastActiveAt: item.lastSeenAt }),
+              };
+            }),
+          });
+        } catch (error) {
+          get().showToast(`刷新网关在线状态失败：${describeError(error)}`, "warn");
+        }
+      },
+
+      async renameSession(sessionId, title) {
+        const trimmed = title.trim();
+        if (trimmed.length === 0) {
+          get().showToast("会话名称不能为空", "warn");
+          return false;
+        }
+        if (trimmed.length > 80) {
+          get().showToast("会话名称不能超过 80 个字符", "warn");
+          return false;
+        }
+        try {
+          await deps.client.renameSession(sessionId, trimmed);
+        } catch (error) {
+          get().showToast(`重命名会话失败：${describeError(error)}`, "error");
+          return false;
+        }
+        set({
+          sessions: get().sessions.map((session) =>
+            session.sessionId === sessionId ? { ...session, title: trimmed } : session,
+          ),
+          ...(get().activeSessionId === sessionId ? { activeSessionTitle: trimmed } : {}),
+        });
+        get().showToast(`会话已重命名为「${trimmed}」`, "success");
         return true;
       },
 
@@ -1385,6 +1538,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       setForeground(foreground) {
         deps.client.setForeground(foreground);
         if (foreground) {
+          void get().refreshGatewayPresence();
           // A resumed app must not sit in an offline banner: ask the client for
           // an immediate attempt, or connect if we never had a live socket.
           if (get().phase.kind === "offline" && get().currentHostId !== null) {

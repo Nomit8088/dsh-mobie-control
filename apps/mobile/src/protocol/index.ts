@@ -35,6 +35,15 @@ export {
   type ResolvedPairingTarget,
 } from "./pairing.ts";
 export {
+  gatewayHttpsOrigin,
+  issueGatewaySession,
+  listGatewayHosts,
+  normalizeGatewayWssUrl,
+  type GatewayAuthDeps,
+  type GatewayHostItem,
+  type GatewaySession,
+} from "./gateway-auth.ts";
+export {
   ClientProtocolError,
   PairingError,
   isFatalClose,

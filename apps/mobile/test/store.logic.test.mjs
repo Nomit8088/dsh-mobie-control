@@ -159,6 +159,18 @@ test("describePairingError maps pin mismatch, code, rate limit and network error
   assert.ok(!leaky.hint.includes("ABCD-EFGH"));
 });
 
+test("approval card: commandText/diffText/displayReason pass through", () => {
+  const card = pendingCardFromApproval(
+    approvalFrame({
+      commandText: "pnpm test --filter mobile",
+      diffText: "--- a\n+++ b\n",
+    }),
+  );
+  assert.equal(card.approval.displayReason, "运行测试");
+  assert.equal(card.approval.commandText, "pnpm test --filter mobile");
+  assert.equal(card.approval.diffText, "--- a\n+++ b\n");
+});
+
 test("approval card: submitted is not success, settled is", () => {
   const card = pendingCardFromApproval(approvalFrame());
   assert.equal(card.status, "pending");

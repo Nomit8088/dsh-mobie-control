@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { HostRecord, DeviceRecord, BindingRecord, DeviceSessionRecord } from "./types.ts";
+import type { HostRecord, DeviceRecord, BindingRecord, DeviceSessionRecord, AuditRecord } from "./types.ts";
 export declare function hashToken(token: string): string;
 export declare class GatewayDb {
     readonly db: DatabaseSync;
@@ -8,6 +8,12 @@ export declare class GatewayDb {
     private init;
     getGatewayId(): string;
     recordAudit(kind: string, actor?: string | null, subject?: string | null, detail?: string | null): void;
+    listAudit(input?: {
+        since?: number;
+        kind?: string;
+        limit?: number;
+    }): AuditRecord[];
+    pruneAudit(olderThanMs: number): number;
     registerHost(host: {
         hostId: string;
         name: string;

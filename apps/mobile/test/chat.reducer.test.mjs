@@ -696,3 +696,56 @@ test("streaming helpers expose live text and hide a retained settled row", () =>
   assert.equal(streamingDisplayReasoning(reducer.getState()), "thinking");
   assert.equal(streamingDisplayText(reducer.getState()), "");
 });
+
+// --- S11: standing todo / goal progress projections -------------------------
+
+test("S11: todos projection becomes a readable checklist", () => {
+  const reducer = build();
+  reducer.applySnapshot(snapshot({
+    cursor: 1,
+    records: [turnStart(1, 100, 1)],
+    projections: {
+      todos: [
+        { content: "排查 Gateway 安全", status: "completed" },
+        { content: "补 App relay", status: "in_progress" },
+        { content: "写部署产物", status: "pending" },
+      ],
+    },
+  }), "s");
+  const todos = reducer.getState().todos;
+  assert.deepEqual(todos, [
+    { content: "排查 Gateway 安全", status: "completed" },
+    { content: "补 App relay", status: "in_progress" },
+    { content: "写部署产物", status: "pending" },
+  ]);
+});
+
+test("S11: missing todos projection is null, an explicit null is an empty list", () => {
+  const without = build();
+  without.applySnapshot(snapshot({ cursor: 1, records: [turnStart(1, 100, 1)] }), "s");
+  assert.equal(without.getState().todos, null);
+
+  const cleared = build();
+  cleared.applySnapshot(snapshot({ cursor: 1, records: [turnStart(1, 100, 1)], projections: { todos: null } }), "s");
+  assert.deepEqual(cleared.getState().todos, []);
+});
+
+test("S11: an unexpected todos shape degrades to null instead of emptying the checklist", () => {
+  const reducer = build();
+  reducer.applySnapshot(snapshot({
+    cursor: 1,
+    records: [turnStart(1, 100, 1)],
+    projections: { todos: { unexpected: true } },
+  }), "s");
+  assert.equal(reducer.getState().todos, null);
+});
+
+test("S11: goal projection surfaces objective and phase", () => {
+  const reducer = build();
+  reducer.applySnapshot(snapshot({
+    cursor: 1,
+    records: [turnStart(1, 100, 1)],
+    projections: { goal: { objective: "完成 P3 剩余项", phase: "active" } },
+  }), "s");
+  assert.deepEqual(reducer.getState().goal, { objective: "完成 P3 剩余项", phase: "active" });
+});

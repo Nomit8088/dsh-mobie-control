@@ -25,6 +25,10 @@ export interface PairingPayload {
   c: string;
   /** expiry, epoch milliseconds */
   exp: number;
+  /** Optional P3 Gateway WSS URL (wss://ip:8443). */
+  gu?: string;
+  /** Optional P3 Gateway SPKI pin (base64url). */
+  gp?: string;
 }
 
 export const PAIRING_URI_PREFIX = "dshmobile://pair/v1?";
@@ -39,6 +43,8 @@ export function encodePairingUri(payload: PairingPayload): string {
   params.set("fp", payload.fp);
   params.set("c", payload.c);
   params.set("exp", String(payload.exp));
+  if (payload.gu) params.set("gu", payload.gu);
+  if (payload.gp) params.set("gp", payload.gp);
   return PAIRING_URI_PREFIX + params.toString();
 }
 
@@ -71,5 +77,7 @@ export function parsePairingUri(uri: string): PairingPayload {
     fp: get("fp"),
     c: get("c").toUpperCase(),
     exp: parsePositiveInteger(Number(get("exp")), "exp"),
+    ...(url.searchParams.get("gu") ? { gu: url.searchParams.get("gu") as string } : {}),
+    ...(url.searchParams.get("gp") ? { gp: url.searchParams.get("gp") as string } : {}),
   };
 }

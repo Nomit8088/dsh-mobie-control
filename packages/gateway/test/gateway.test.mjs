@@ -19,6 +19,7 @@ import {
 import { GatewayServer, GatewayDb, GatewayRouter, getOrCreateGatewayTls } from "../src/index.ts";
 import { GatewayUplinkClient } from "../../dsh-mobile-bridge/src/gateway-uplink.ts";
 import https from "node:https";
+import http from "node:http";
 
 function createTempDir() {
   return mkdtempSync(join(tmpdir(), "gateway-test-"));
@@ -55,6 +56,46 @@ function requestHttps(url, options = {}) {
   });
 }
 
+function requestHttp(url, options = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const req = http.request({
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: parsed.pathname + parsed.search,
+      method: options.method ?? "GET",
+      headers: options.headers ?? {},
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        resolve({
+          status: res.statusCode,
+          json: () => (bodyText ? JSON.parse(bodyText) : {}),
+          text: () => bodyText,
+        });
+      });
+    });
+    req.on("error", reject);
+    if (options.body) {
+      req.write(typeof options.body === "string" ? options.body : JSON.stringify(options.body));
+    }
+    req.end();
+  });
+}
+
+function enrollHello(server, extra) {
+  const code = server.db.createJoinCode("host-enroll");
+  return {
+    t: "uplink/hello",
+    workerCredential: server.workerCredential,
+    enrollCode: extra.hostId && extra.existing ? undefined : code,
+    ...extra,
+  };
+}
+
 test("db: initializes tables and manages records", () => {
   const db = new GatewayDb(":memory:");
   const gwId = db.getGatewayId();
@@ -77,6 +118,12 @@ test("db: initializes tables and manages records", () => {
     hostPubKey: "hostkey-1",
   });
   assert.equal(host.host_id, "h_0123456789abcdef");
+  assert.throws(() => db.registerHost({
+    hostId: host.host_id,
+    name: "My PC",
+    platform: "win32",
+    hostPubKey: "hostkey-2",
+  }), /host-key-mismatch/);
 
   // Create binding
   const binding = db.upsertBinding({
@@ -127,7 +174,7 @@ test("gateway server: full flow (HTTP challenge/session/hosts + uplink + connect
     dataDir: dir,
   });
 
-  const { port, spkiFingerprint } = await server.start();
+  const { port, spkiFingerprint, adminPort, adminToken } = await server.start();
   assert.ok(port > 0);
   assert.ok(spkiFingerprint);
 
@@ -187,10 +234,7 @@ test("gateway server: full flow (HTTP challenge/session/hosts + uplink + connect
       uplinkWs.on("error", reject);
     });
 
-    // Send uplink/hello
-    uplinkWs.send(JSON.stringify({
-      t: "uplink/hello",
-      workerCredential: "test-credential",
+    uplinkWs.send(JSON.stringify(enrollHello(server, {
       hostId,
       hostName: "Office PC",
       platform: "linux",
@@ -198,7 +242,7 @@ test("gateway server: full flow (HTTP challenge/session/hosts + uplink + connect
       dshVersion: "0.2.1",
       bridgeVersion: "0.1.0",
       caps: ["session/list", "session/send"],
-    }));
+    })));
 
     // Expect uplink/hello_ok and auth/sync
     const uplinkHelloOk = await new Promise((resolve) => {
@@ -336,15 +380,42 @@ test("gateway server: full flow (HTTP challenge/session/hosts + uplink + connect
     assert.equal(uplinkReceivedReq.linkId, linkOpen.linkId);
     assert.equal(uplinkReceivedReq.frame.method, "session/list");
 
-    // 9. Revocation test (R6-gw)
-    // Revoke the binding via DB
-    server.db.revokeBinding("b_test_link");
-    server.router.closeLinksForBinding("b_test_link");
+    // 9. Revocation via admin HTTP (R6-gw) — must close live link AND refuse reconnect
+    const revokeRes = await requestHttp(`http://127.0.0.1:${adminPort}/admin/revoke-binding`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ bindingId: "b_test_link" }),
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal((await revokeRes.json()).ok, true);
 
     const phoneClosedCode = await new Promise((resolve) => {
       phoneWs.on("close", (code) => resolve(code));
     });
     assert.equal(phoneClosedCode, 4001);
+
+    const phoneWs2 = new WebSocket(`${wsBaseUrl}/v1/connect`, { rejectUnauthorized: false });
+    const relayChallenge2 = await new Promise((resolve) => {
+      phoneWs2.on("message", (raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (frame.t === "relay/challenge") resolve(frame);
+      });
+    });
+    const relayContext2 = relayProofContext(relayChallenge2.nonce, server.gatewayId, hostId, deviceId, "b_test_link");
+    const relaySig2 = await signText(deviceKey.privateKey, relayContext2);
+    phoneWs2.send(JSON.stringify({
+      t: "relay/hello",
+      v: "mobile/v1",
+      sessionToken: sessionData.sessionToken,
+      hostId,
+      deviceId,
+      bindingId: "b_test_link",
+      proof: { alg: "Ed25519", sig: relaySig2 },
+    }));
+    const reconnectCode = await new Promise((resolve) => {
+      phoneWs2.on("close", (code) => resolve(code));
+    });
+    assert.equal(reconnectCode, 4001);
 
     // Cleanup
     phoneWs.close();
@@ -391,14 +462,12 @@ test("gateway server: R8-gw (gateway restart recovery) & R9 (host reconnect with
     let uplinkWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
     await new Promise((res) => uplinkWs.on("open", res));
 
-    uplinkWs.send(JSON.stringify({
-      t: "uplink/hello",
-      workerCredential: "cred",
+    uplinkWs.send(JSON.stringify(enrollHello(server, {
       hostId,
       hostName: "Desktop 1",
       platform: "win32",
       hostPubKey: "hostpub-1",
-    }));
+    })));
 
     uplinkWs.on("message", (raw) => {
       const f = JSON.parse(raw.toString());
@@ -444,7 +513,7 @@ test("gateway server: R8-gw (gateway restart recovery) & R9 (host reconnect with
     await new Promise((res) => uplinkWs.on("open", res));
     uplinkWs.send(JSON.stringify({
       t: "uplink/hello",
-      workerCredential: "cred",
+      workerCredential: server.workerCredential,
       hostId,
       hostName: "Desktop 1",
       platform: "win32",
@@ -505,7 +574,7 @@ test("gateway server: R8-gw (gateway restart recovery) & R9 (host reconnect with
     await new Promise((res) => uplinkWs.on("open", res));
     uplinkWs.send(JSON.stringify({
       t: "uplink/hello",
-      workerCredential: "cred",
+      workerCredential: server.workerCredential,
       hostId,
       hostName: "Desktop 1",
       platform: "win32",
@@ -536,8 +605,83 @@ test("gateway server: R8-gw (gateway restart recovery) & R9 (host reconnect with
       headers: { Authorization: `Bearer ${s1.sessionToken}` },
     })).json();
     assert.equal(listFinal.items[0].online, true);
+    assert.equal(server.db.listHostsForDevice(deviceId).length, 1);
 
     uplinkWs.close();
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gateway security: admin is loopback+token, uplink needs worker credential, pubkey cannot rotate", async () => {
+  const dir = createTempDir();
+  const server = new GatewayServer({
+    port: 0,
+    dataDir: dir,
+  });
+  const started = await server.start();
+  const baseUrl = `https://127.0.0.1:${started.port}`;
+  const wsBaseUrl = `wss://127.0.0.1:${started.port}`;
+  try {
+    const publicAdmin = await requestHttps(`${baseUrl}/admin/join-code`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(publicAdmin.status, 404);
+
+    const noToken = await requestHttp(`http://127.0.0.1:${started.adminPort}/admin/status`);
+    assert.equal(noToken.status, 401);
+
+    const withToken = await requestHttp(`http://127.0.0.1:${started.adminPort}/admin/status`, {
+      headers: { Authorization: `Bearer ${started.adminToken}` },
+    });
+    assert.equal(withToken.status, 200);
+    assert.equal((await withToken.json()).gatewayId, server.gatewayId);
+
+    const audit = await requestHttp(`http://127.0.0.1:${started.adminPort}/admin/audit`, {
+      headers: { Authorization: `Bearer ${started.adminToken}` },
+    });
+    assert.equal(audit.status, 200);
+
+    const badUplink = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
+    await new Promise((res) => badUplink.on("open", res));
+    badUplink.send(JSON.stringify({
+      t: "uplink/hello",
+      workerCredential: "wrong",
+      hostId: "h_evil",
+      hostName: "evil",
+      platform: "linux",
+      hostPubKey: "pk",
+    }));
+    const badCode = await new Promise((resolve) => badUplink.on("close", (code) => resolve(code)));
+    assert.equal(badCode, 4003);
+
+    const hostWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
+    await new Promise((res) => hostWs.on("open", res));
+    hostWs.send(JSON.stringify(enrollHello(server, {
+      hostId: "h_real",
+      hostName: "real",
+      platform: "linux",
+      hostPubKey: "pk-real",
+    })));
+    await new Promise((resolve) => {
+      hostWs.on("message", (raw) => {
+        if (JSON.parse(raw.toString()).t === "uplink/hello_ok") resolve(undefined);
+      });
+    });
+    hostWs.close();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const rotateWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
+    await new Promise((res) => rotateWs.on("open", res));
+    rotateWs.send(JSON.stringify({
+      t: "uplink/hello",
+      workerCredential: server.workerCredential,
+      hostId: "h_real",
+      hostName: "real",
+      platform: "linux",
+      hostPubKey: "pk-other",
+    }));
+    const rotateCode = await new Promise((resolve) => rotateWs.on("close", (code) => resolve(code)));
+    assert.equal(rotateCode, 4003);
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });

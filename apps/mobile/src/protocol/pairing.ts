@@ -26,6 +26,7 @@ import { TlsPinMismatchError, TransportError, type PinnedTransport, type PinnedH
 import type { PairingApi, PairingOutcome, PairingTarget } from "../contracts/client.ts";
 import { PairingError } from "./errors.ts";
 import { formatHostFingerprint, isPublicKeyB64url, verifyBindingCertificate } from "./certificate.ts";
+import { normalizeGatewayWssUrl } from "./gateway-auth.ts";
 
 /** QR path: everything is present in the QR and validated strictly. */
 export interface PairingQrInput {
@@ -75,6 +76,10 @@ export interface ResolvedPairingTarget {
   hostPubKey?: string;
   tlsFp?: string;
   expiresAt?: number;
+  /** Optional P3 Gateway WSS URL from QR `gu` (not the pairing wsUrl). */
+  gatewayUrl?: string;
+  /** Optional P3 Gateway SPKI pin from QR `gp`. */
+  gatewayPin?: string;
 }
 
 interface ClaimHostJson {
@@ -182,6 +187,7 @@ export function resolvePairingUri(uri: string): ResolvedPairingTarget {
   if (payload.exp <= Date.now()) throw new PairingError("pairing/code-expired", "配对码已过期，请在电脑端重新生成");
   if (!isPublicKeyB64url(payload.hk)) throw new PairingError("pairing/host-key-invalid", "主机公钥格式无效");
   if (!isPublicKeyB64url(payload.fp)) throw new PairingError("pairing/tls-fingerprint-invalid", "TLS 指纹格式无效");
+  const gateway = resolveGatewayFields(payload.gu, payload.gp);
   return {
     source: "qr",
     wsUrl,
@@ -191,7 +197,18 @@ export function resolvePairingUri(uri: string): ResolvedPairingTarget {
     hostPubKey: payload.hk,
     tlsFp: payload.fp,
     expiresAt: payload.exp,
+    ...gateway,
   };
+}
+
+function resolveGatewayFields(gu: string | undefined, gp: string | undefined): { gatewayUrl?: string; gatewayPin?: string } {
+  if (!isNonEmptyString(gu) || !isNonEmptyString(gp)) return {};
+  if (!isPublicKeyB64url(gp)) return {};
+  try {
+    return { gatewayUrl: normalizeGatewayWssUrl(gu), gatewayPin: gp };
+  } catch {
+    return {};
+  }
 }
 
 function resolveManualUri(url: URL): ResolvedPairingTarget {
@@ -473,6 +490,8 @@ async function claimResolved(
     addedAt: now,
     lastSeenAt: now,
     lastUsedAt: now,
+    ...(resolved.gatewayUrl === undefined ? {} : { gatewayUrl: resolved.gatewayUrl }),
+    ...(resolved.gatewayPin === undefined ? {} : { gatewayPin: resolved.gatewayPin }),
   };
   return {
     host,

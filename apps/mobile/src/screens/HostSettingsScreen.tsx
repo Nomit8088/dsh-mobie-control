@@ -76,7 +76,7 @@ export function HostSettingsScreen() {
         ) : (
           hosts.map((row) => {
             const isCurrent = row.binding.hostId === currentHostId;
-            const isReady = isCurrent && phase.kind === "ready";
+            const isReady = isCurrent ? phase.kind === "ready" : row.online;
 
             return (
               <Pressable
@@ -122,7 +122,7 @@ export function HostSettingsScreen() {
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <DotIcon size={5} color={row.revoked ? colors.danger : isReady ? colors.online : colors.textTertiary} />
                     <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-                      {row.revoked ? "已吊销" : isCurrent ? phaseLabel(phase) : "离线"} · {hostPlatformLabel(row.binding.platform)}
+                      {row.revoked ? "已吊销" : isCurrent ? phaseLabel(phase) : row.online ? "在线" : "离线"} · {hostPlatformLabel(row.binding.platform)}
                     </Text>
                   </View>
                 </View>

@@ -6,6 +6,37 @@
 
 ---
 
+## 2026-10-20 · Gateway 安全加固 + C13 部署产物
+
+- 日期：2026-10-20（Asia/Shanghai）
+- 范围：`packages/gateway` / `packages/dsh-mobile-bridge`（本条记录已落地的行为，不复述测试计数）、`deploy/`（新增）、docs 纠偏
+- 触发：P3a 通道打通后补齐管理面暴露、uplink 准入与部署手册
+
+### 能力变化
+
+1. **管理面收口**：Admin HTTP **只绑 loopback `127.0.0.1:8444`**，且 **强制 Bearer**（fail-closed）。Token 文件 `<dataDir>/admin.token`。公网 `:8443` **不再**服务 `/admin/*`。
+2. **Uplink 准入**：`/v1/uplink` 必须带 `workerCredential`（文件 `<dataDir>/worker.credential`）。**首次** host 登记另需一次性 `enrollCode`（host-enroll）。**已存在** host：公钥不匹配直接拒绝，**无轮换**。
+3. **限速与连接卫生**：`/v1/join`、`/v1/auth/challenge`、`/v1/auth/session` 每 IP 5 次/分钟；WS `maxPayload` 1 MiB；`ws.on("error")`；challenge map 清扫；uplink presence 按 `lastPingAt` 45s 回收；`link/revalidate` 每 60s。
+4. **审计**：写入 + `GET /admin/audit` + CLI `audit`；启动时按 30 天修剪。CLI `start` 打印 gatewayId、SPKI pin、worker credential、admin loopback URL、admin token。
+5. **Bridge**：发送 workerCredential + 可选 `gatewayEnrollCode`；`auth/sync` 用真实 `authEpoch`（bindings 最大值）和 `revokedBindings`；`host/info` 可带 `{gateway:{url,pin}}`；配对 QR 可带 `gu`/`gp`；relay 声明 `authMode:gateway-managed` 且带 `authLeaseExpiresAt`（10 min），到期 bye/close 4010。S8：pending 可含 `displayReason` / `commandText` / `diffText`（从 `tool/call` 参数补）。
+6. **C13 部署产物**：`deploy/dsh-gateway.service`、`deploy/Dockerfile`、`deploy/docker-compose.yml`、`deploy/README.md`（ufw 8443、接入码、把 pin/worker credential 写入 bridge、备份三类分开、换 IP、换证=重新 pin）。
+
+### 仍未做（不得写成已通过）
+
+- 小米推送（A2 / A8 / N2 / N4）未做。
+- App 经 Gateway 的**真机 4G**未验收。R8-gw 只到**进程重启测试级**。
+- 即时切断存量 WS 的操作入口是**运行中进程**的 loopback admin（Bearer），不是公网 8443；CLI `revoke` 只写 SQLite，存量链路靠 revalidate / 下次握手收敛。
+- 本条**不声明**测试通过条数。
+
+### 文档同步
+
+- [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) 页头从「设计基线（未实现）」改为 P3a + 安全加固已落地；§14 仍全部 ⏳。
+- [protocol.md](./protocol.md) §1.3 / §2.1 LAN vs Gateway 状态行改为「核心已实现、推送未做、App relay 真机进行中」。
+- [feature-matrix.md](./feature-matrix.md) R8 行不再写「未做」。
+- [handoff/2026-10-20-p3-gateway-impl.md](./handoff/2026-10-20-p3-gateway-impl.md) 追加 R6-gw 纠偏（吊销入口是 admin/CLI，不是公网 admin）。
+
+---
+
 ## 2026-10-20 · 手机端小屏消息优化 + 设置/电脑管理分层
 
 - 日期：2026-10-20（Asia/Shanghai）

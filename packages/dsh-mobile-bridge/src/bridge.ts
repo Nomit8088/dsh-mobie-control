@@ -328,6 +328,7 @@ export class Bridge {
         gatewayUrl: this.config.gatewayUrl,
         gatewayPin: this.config.gatewayPin,
         workerCredential: this.config.gatewayWorkerCredential,
+        enrollCode: this.config.gatewayEnrollCode,
         transport: this.transport,
         getSyncBindings: () => {
           const data = this.store?.current;
@@ -348,6 +349,16 @@ export class Bridge {
             }
           }
           return out;
+        },
+        getRevokedBindingIds: () => {
+          const data = this.store?.current;
+          if (!data) return [];
+          return Object.values(data.bindings).filter((b) => b.revokedAt !== undefined).map((b) => b.bindingId);
+        },
+        hostAuthEpoch: () => {
+          const data = this.store?.current;
+          if (!data) return 1;
+          return Object.values(data.bindings).reduce((max, b) => Math.max(max, b.authEpoch), 1);
         },
         log: (level, msg) => this.log(level, msg),
       });
@@ -428,6 +439,9 @@ export class Bridge {
       fp: this.store?.current.tls.spkiFingerprint ?? "",
       c: issued.code,
       exp: issued.expiresAt,
+      ...(this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin
+        ? { gu: this.config.gatewayUrl, gp: this.config.gatewayPin }
+        : {}),
     });
     return { code: issued.code, expiresAt: issued.expiresAt, pairingUri: uri, wsUrl };
   }
@@ -462,7 +476,10 @@ export class Bridge {
     const id = frame.id;
     const store = this.store;
     if (store === undefined) return makeResError(id, new BridgeError("internal/bridge-error", "store not ready").toWire());
-    const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
+    const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
+      now: Date.now(),
+      authLeaseExpiresAt: connection.authLeaseExpiresAt,
+    });
     if (!authorization.ok) {
       // docs/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
       // Pending answers get the specific interaction/revoked code (§8.5 #5);
@@ -472,7 +489,12 @@ export class Bridge {
         ? new BridgeError("interaction/revoked")
         : new BridgeError(authorization.code);
       setImmediate(() => {
-        connection.close(authorization.code === "auth/binding-revoked" ? 4001 : 4003, authorization.code, true);
+        const closeCode = authorization.code === "auth/binding-revoked"
+          ? 4001
+          : authorization.code === "auth/lease-expired"
+            ? 4010
+            : 4003;
+        connection.close(closeCode, authorization.code, true);
       });
       return makeResError(id, failure.toWire());
     }
@@ -485,6 +507,9 @@ export class Bridge {
             caps: this.capabilities(),
             limits: { ...DEFAULT_LIMITS },
             authEpoch: connection.authEpoch ?? 0,
+            ...(this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin
+              ? { gateway: { url: this.config.gatewayUrl, pin: this.config.gatewayPin } }
+              : {}),
           });
         case "workspace/list": {
           const workspaceService = this.requireWorkspaces();

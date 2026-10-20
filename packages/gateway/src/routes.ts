@@ -10,6 +10,7 @@ import {
 } from "@dsh-mobile/protocol";
 import type { GatewayDb } from "./db.ts";
 import type { GatewayRouter } from "./router.ts";
+import { RateLimiter, clientIp } from "./rate-limit.ts";
 
 export interface ChallengeEntry {
   nonce: string;
@@ -24,7 +25,7 @@ export class HttpHandler {
   private readonly gatewayId: string;
   private readonly sessionTtlMs: number;
   private readonly challengeTtlMs: number;
-  private readonly adminToken?: string;
+  private readonly limiter: RateLimiter;
 
   constructor(
     db: GatewayDb,
@@ -32,14 +33,21 @@ export class HttpHandler {
     gatewayId: string,
     sessionTtlMs = 12 * 3600 * 1000,
     challengeTtlMs = 5 * 60 * 1000,
-    adminToken?: string
+    limiter?: RateLimiter,
   ) {
     this.db = db;
     this.router = router;
     this.gatewayId = gatewayId;
     this.sessionTtlMs = sessionTtlMs;
     this.challengeTtlMs = challengeTtlMs;
-    this.adminToken = adminToken;
+    this.limiter = limiter ?? new RateLimiter(5, 60_000);
+  }
+
+  sweep(now = Date.now()): void {
+    for (const [nonce, entry] of this.challenges) {
+      if (entry.expiresAt < now) this.challenges.delete(nonce);
+    }
+    this.limiter.sweep(now);
   }
 
   private sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -69,12 +77,11 @@ export class HttpHandler {
     return JSON.parse(raw);
   }
 
-  private verifyAdmin(req: IncomingMessage): boolean {
-    if (!this.adminToken) return true; // If no admin token configured, allow (e.g. bound to 127.0.0.1)
-    const auth = req.headers.authorization;
-    if (auth && auth.startsWith("Bearer ")) {
-      return auth.slice(7).trim() === this.adminToken;
-    }
+  private rateLimit(req: IncomingMessage, res: ServerResponse, bucket: string): boolean {
+    const key = `${clientIp(req)}:${bucket}`;
+    if (this.limiter.allow(key)) return true;
+    this.db.recordAudit("auth/rate-limit", clientIp(req), bucket, null);
+    this.sendError(res, 429, "gateway/rate-limited", "too many requests");
     return false;
   }
 
@@ -82,17 +89,6 @@ export class HttpHandler {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = url.pathname;
     const method = req.method?.toUpperCase();
-
-    // CORS preflight
-    if (method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      });
-      res.end();
-      return;
-    }
 
     try {
       if (method === "GET" && pathname === "/health") {
@@ -105,8 +101,8 @@ export class HttpHandler {
         return;
       }
 
-      // --- 1. GET /v1/auth/challenge?deviceId=d_... ---
       if (method === "GET" && pathname === "/v1/auth/challenge") {
+        if (!this.rateLimit(req, res, "challenge")) return;
         const deviceId = url.searchParams.get("deviceId");
         if (!deviceId || !deviceId.startsWith("d_")) {
           this.sendError(res, 400, "invalid-deviceId", "deviceId is required");
@@ -125,8 +121,8 @@ export class HttpHandler {
         return;
       }
 
-      // --- 2. POST /v1/auth/session ---
       if (method === "POST" && pathname === "/v1/auth/session") {
+        if (!this.rateLimit(req, res, "session")) return;
         const body = (await this.readJson(req)) as Record<string, unknown>;
         const { deviceId, nonce, sig, devicePubKey, name, platform } = body;
 
@@ -166,15 +162,14 @@ export class HttpHandler {
           return;
         }
 
-        // Verify Ed25519 signature
         const context = gatewayAuthContext(nonce, deviceId, this.gatewayId);
         const valid = await verifyText(b64urlDecode(device.device_pubkey), context, sig);
         if (!valid) {
+          this.db.recordAudit("auth/bad-signature", deviceId, null, null);
           this.sendError(res, 401, "bad-signature", "signature verification failed");
           return;
         }
 
-        // Nuclear nonce consumption
         this.challenges.delete(nonce);
 
         const session = this.db.createDeviceSession(deviceId, this.sessionTtlMs);
@@ -186,7 +181,6 @@ export class HttpHandler {
         return;
       }
 
-      // --- 3. GET /v1/hosts ---
       if (method === "GET" && pathname === "/v1/hosts") {
         const auth = req.headers.authorization;
         if (!auth || !auth.startsWith("Bearer ")) {
@@ -217,8 +211,8 @@ export class HttpHandler {
         return;
       }
 
-      // --- 4. POST /v1/join (claim join code) ---
       if (method === "POST" && pathname === "/v1/join") {
+        if (!this.rateLimit(req, res, "join")) return;
         const body = (await this.readJson(req)) as Record<string, unknown>;
         const { code, claimedBy } = body;
         if (typeof code !== "string" || typeof claimedBy !== "string") {
@@ -228,6 +222,7 @@ export class HttpHandler {
 
         const claim = this.db.claimJoinCode(code, claimedBy);
         if (!claim.ok) {
+          this.db.recordAudit("join-code-failed", claimedBy, claim.reason ?? "unknown", null);
           this.sendError(res, 400, `claim-failed:${claim.reason ?? "unknown"}`);
           return;
         }
@@ -237,68 +232,6 @@ export class HttpHandler {
           purpose: claim.purpose,
         });
         return;
-      }
-
-      // --- Admin endpoints ---
-      if (pathname.startsWith("/admin/")) {
-        if (!this.verifyAdmin(req)) {
-          this.sendError(res, 403, "forbidden", "admin authentication required");
-          return;
-        }
-
-        if (method === "POST" && pathname === "/admin/join-code") {
-          const body = (await this.readJson(req)) as Record<string, unknown>;
-          const purpose = body.purpose === "device-enroll" ? "device-enroll" : "host-enroll";
-          const code = this.db.createJoinCode(purpose);
-          this.sendJson(res, 200, { code, purpose });
-          return;
-        }
-
-        if (method === "POST" && pathname === "/admin/revoke-binding") {
-          const body = (await this.readJson(req)) as Record<string, unknown>;
-          const { bindingId } = body;
-          if (typeof bindingId !== "string") {
-            this.sendError(res, 400, "invalid-arguments", "bindingId is required");
-            return;
-          }
-          const ok = this.db.revokeBinding(bindingId);
-          if (ok) {
-            this.router.closeLinksForBinding(bindingId);
-          }
-          this.sendJson(res, 200, { ok });
-          return;
-        }
-
-        if (method === "POST" && pathname === "/admin/revoke-device") {
-          const body = (await this.readJson(req)) as Record<string, unknown>;
-          const { deviceId } = body;
-          if (typeof deviceId !== "string") {
-            this.sendError(res, 400, "invalid-arguments", "deviceId is required");
-            return;
-          }
-          const ok = this.db.revokeDevice(deviceId);
-          if (ok) {
-            this.router.closeLinksForDevice(deviceId);
-          }
-          this.sendJson(res, 200, { ok });
-          return;
-        }
-
-        if (method === "POST" && pathname === "/admin/revoke-host") {
-          const body = (await this.readJson(req)) as Record<string, unknown>;
-          const { hostId } = body;
-          if (typeof hostId !== "string") {
-            this.sendError(res, 400, "invalid-arguments", "hostId is required");
-            return;
-          }
-          const ok = this.db.revokeHost(hostId);
-          if (ok) {
-            this.router.closeLinksForHost(hostId);
-            this.router.removeUplink(hostId);
-          }
-          this.sendJson(res, 200, { ok });
-          return;
-        }
       }
 
       this.sendError(res, 404, "not-found", "endpoint not found");

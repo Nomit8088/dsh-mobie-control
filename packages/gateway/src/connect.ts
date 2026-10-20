@@ -53,6 +53,14 @@ export class ConnectHandler {
     });
     ws.send(JSON.stringify(challenge));
 
+    ws.on("error", () => {
+      try {
+        ws.close(4007, "socket-error");
+      } catch {
+        // ignore
+      }
+    });
+
     ws.on("message", async (raw: Buffer | string) => {
       try {
         const text = typeof raw === "string" ? raw : raw.toString("utf8");
@@ -117,8 +125,8 @@ export class ConnectHandler {
 
           // Check target host uplink online
           const uplink = this.router.getUplink(hostId);
-          if (!uplink || !this.router.isHostOnline(hostId)) {
-            ws.close(4012, "host-offline");
+          if (!uplink || !this.router.isHostOnline(hostId) || !uplink.authSynced) {
+            ws.close(uplink && !uplink.authSynced ? 4010 : 4012, uplink && !uplink.authSynced ? "auth-sync-required" : "host-offline");
             return;
           }
 

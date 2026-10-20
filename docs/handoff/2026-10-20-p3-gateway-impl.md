@@ -80,3 +80,15 @@ node packages/gateway/src/cli.ts start --port 8443 --data-dir ./data
 # 5. 生成单次接入码
 node packages/gateway/src/cli.ts join-code --purpose host-enroll --data-dir ./data
 ```
+
+---
+
+## 勘误（2026-10-20 晚些时候 · 安全加固后）
+
+> 不删上文历史。下文修正 R6-gw「重连被拒」的**操作入口**，并划清本轮仍未做的范围。
+
+1. **吊销不是公网 admin。** 公网 `:8443` 不再服务 `/admin/*`。即时关掉存量中继（WS 4001）走**正在运行的进程**的 loopback admin：`127.0.0.1:8444` + 强制 Bearer（`<dataDir>/admin.token`）。`POST /admin/revoke-binding`（以及 revoke-device / revoke-host）才会在本进程 `router.closeLinks*`。
+2. **CLI `revoke` 只写 SQLite。** 它另开 db 句柄，**不会**立刻关掉运行中 Gateway 的 socket。存量链路靠 `link/revalidate`（约 60s）或下一次握手失败收敛。「重连被拒」指库里 binding 已吊销之后的新连接，不是「任意 revoke 命令瞬间 4001」。
+3. **电脑侧 `auth/sync` 带 `revokedBindings`** 时，运行中 Gateway 会吊销并关链路——这是 uplink 路径，同样不是公网 `/admin/*`。
+4. **上文「全量 256/256 PASS」是当时记录，本勘误不复述、不更新该数字。** 安全加固后的行为以源码与 [deploy/README.md](../../deploy/README.md) 为准。
+5. **仍未做**：小米推送；App 经 Gateway 的真机 4G。不要把进程级 R8-gw 说成外网真机通过。

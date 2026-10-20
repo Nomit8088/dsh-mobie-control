@@ -93,6 +93,8 @@ export const Config = z.object({
   gatewayPin: z.string(),
   /** Gateway worker credential. */
   gatewayWorkerCredential: z.string(),
+  /** One-time host-enroll join code for first Gateway registration. */
+  gatewayEnrollCode: z.string(),
   /** Enable outbound Gateway uplink connection. */
   gatewayEnabled: z.boolean().default(false),
 });

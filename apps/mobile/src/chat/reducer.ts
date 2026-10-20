@@ -40,7 +40,9 @@ import type {
   ChatReducer,
   ChatToolItem,
   ChatViewState,
+  GoalProgressView,
   StreamingRow,
+  TodoItemView,
 } from "../contracts/chat.ts";
 import {
   applyChunkToBuffers,
@@ -330,6 +332,7 @@ class ChatReducerImpl implements ChatReducer {
       this.buffers = createTextBuffers();
     }
 
+    const projections = asRecord(asRecord(snapshot)?.projections);
     this.state = {
       ...this.state,
       sessionId,
@@ -340,6 +343,7 @@ class ChatReducerImpl implements ChatReducer {
       streaming,
       resyncRequired: 0,
       lastError: undefined,
+      ...readProgressProjections(projections),
     };
     this.emit();
   }
@@ -1117,6 +1121,61 @@ class ChatReducerImpl implements ChatReducer {
 // ---------------------------------------------------------------------------
 // module helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Read the standing `todos` / `goal` projections (S11) out of a snapshot.
+ *
+ * Both are opaque upstream values (protocol §5.7 keeps projections untyped for
+ * the phone), so this stays defensive: anything that does not look like a list
+ * or goal object is reported as `null` instead of being committed to state, so
+ * a future upstream shape cannot silently blank the checklist.
+ */
+function readProgressProjections(projections: Record<string, unknown> | undefined): {
+  todos?: TodoItemView[] | null;
+  goal?: GoalProgressView | null;
+} {
+  if (projections === undefined) return {};
+  const out: { todos?: TodoItemView[] | null; goal?: GoalProgressView | null } = {};
+
+  const rawTodos = projections["todos"];
+  if (rawTodos === undefined) {
+    out.todos = null;
+  } else if (rawTodos === null) {
+    out.todos = [];
+  } else {
+    const list = Array.isArray(rawTodos) ? rawTodos : asRecord(rawTodos)?.items;
+    if (Array.isArray(list)) {
+      const items: TodoItemView[] = [];
+      for (const entry of list) {
+        const record = asRecord(entry);
+        const content = record?.content ?? record?.text ?? record?.title;
+        if (typeof content !== "string") continue;
+        items.push({
+          content,
+          status: typeof record?.status === "string" ? record.status : "pending",
+        });
+      }
+      out.todos = items;
+    } else {
+      out.todos = null;
+    }
+  }
+
+  const rawGoal = projections["goal"];
+  if (rawGoal === undefined || rawGoal === null) {
+    out.goal = null;
+  } else {
+    const record = asRecord(rawGoal);
+    out.goal = record === undefined
+      ? null
+      : {
+          ...(typeof record.objective === "string" ? { objective: record.objective } : {}),
+          ...(typeof record.phase === "string" ? { phase: record.phase } : {}),
+        };
+  }
+
+  return out;
+}
 
 function settlementKey(eventType: string, seq: number): string {
   return eventType + "#" + String(seq);

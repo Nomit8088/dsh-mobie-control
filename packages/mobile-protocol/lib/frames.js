@@ -145,3 +145,9 @@ export function makeLinkClose(input) {
 export function makeLinkFrame(linkId, frame) {
     return { t: "link/frame", linkId, frame };
 }
+export function makeLinkRevalidateReq(input) {
+    return { t: "link/revalidate", op: "req", ...input };
+}
+export function makeLinkRevalidateRes(input) {
+    return { t: "link/revalidate", op: "res", ...input };
+}

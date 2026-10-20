@@ -31,7 +31,7 @@ import type {
 import type { DeviceCrypto } from "./crypto.ts";
 import type { ConnectionPhase, HostBinding } from "./host.ts";
 import type { KeyValueStore } from "./storage.ts";
-import type { PinnedTransport, TlsInfo } from "./transport.ts";
+import type { PinnedHttpResponse, PinnedRequestOptions, PinnedTransport, TlsInfo } from "./transport.ts";
 
 // ---------------------------------------------------------------------------
 // Pairing (C3)
@@ -197,6 +197,19 @@ export interface AppClient {
   answerQuestion(pendingId: string, answers: QuestionAnswerItem[]): Promise<RespondValue>;
   /** The session currently subscribed through the UI (single active window in v1). */
   readonly activeSessionId: string | null;
+  /** Rename a session (protocol `session/rename`). */
+  renameSession(sessionId: string, title: string): Promise<MethodValueMap["session/rename"]>;
+  /**
+   * C5: query Gateway presence for hosts that have `gatewayUrl`+`gatewayPin`.
+   * Hosts the gateway does not list are omitted so callers keep last-known.
+   */
+  refreshGatewayPresence(hosts: HostBinding[]): Promise<GatewayHostPresence[]>;
+}
+
+export interface GatewayHostPresence {
+  hostId: string;
+  online: boolean;
+  lastSeenAt?: number;
 }
 
 export interface CreateAppClientOptions {
@@ -211,6 +224,11 @@ export interface CreateAppClientOptions {
   now?: () => number;
   /** Reconnect backoff bounds, defaults 500ms..10s (design §5.3). */
   backoff?: { minMs?: number; maxMs?: number };
+  /**
+   * Optional Gateway HTTPS helper. Defaults to `transport.request` (pinned).
+   * Tests may inject a stub; production always pins with `gatewayPin`.
+   */
+  gatewayHttp?: (url: string, expectedSpkiB64: string, options?: PinnedRequestOptions) => Promise<PinnedHttpResponse>;
 }
 
 export type { WireError };

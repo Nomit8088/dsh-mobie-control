@@ -6,3 +6,6 @@ export * from "./routes.js";
 export * from "./uplink.js";
 export * from "./connect.js";
 export * from "./server.js";
+export * from "./credentials.js";
+export * from "./rate-limit.js";
+export * from "./admin.js";

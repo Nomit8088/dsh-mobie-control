@@ -75,7 +75,7 @@
 | C10 | 恢复码/短码配对 | 所有手机丢失时自救；不方便扫码时 | M | C3 | 需防爆破；服务端只存哈希 | P4 |
 | C11 | 账号自动绑定（电脑/手机登同一账号自动出现） | 零摩擦（像 ChatGPT） | L | 自建账号服务/OAuth | **已定不做**（无账号）；仅远期可选 | **P4** |
 | C12 | 多主机并行连接（后台同时连多台） | 切换更快、聚合提醒 | M | C6 | 费电、连接管理复杂；默认"只连当前一台"更稳 | P4 |
-| C13 | Gateway 部署（自托管 Node.js + SQLite + systemd/容器） | 部署简单、无平台配额 | M | C4、E3 | 需一台公网服务器；纯 IP + 自签 pin；IP 变更需更新端点 | P3 |
+| C13 | Gateway 部署（自托管 Node.js + SQLite + systemd/容器） | 部署简单、无平台配额 | M | C4、E3 | 需一台公网服务器；纯 IP + 自签 pin；IP 变更需更新端点。**产物已落 `deploy/`**（systemd / Dockerfile / compose / runbook）；公网主机尚未按手册实装 ⏳ | P3 |
 | C14 | 固定域名/TLS 反代指南（含 Nginx/Caddy 示例） | 公网稳定地址 | S | C4 | 证书/合规由用户负责 | P4 |
 | C15 | 电脑端托盘/开机自启/守护（可选） | 电脑开机即在线 | M | — | 不必须；`dsh web` 手动跑也能用 | P4 |
 
@@ -99,7 +99,7 @@
 | S31 | **审批中心按工作区分组**（pending 帧带派生 `workspaceId`） | 多工作区并行时先看哪个 | S | `PendingItem.workspaceId`（bridge 派生） | 与 S30 共用分组逻辑；无 workspace 能力时退化为单桶 | ✅ P3 已实现 |
 | S32 | **外部作答结果回填**（桌面先答时手机也能看到结果，而非「结果未知」） | 多端并行审批的核心体验 | M | `session/history` 回读 `approval/decided` + `watchInternal` 主动 follow | 仍需 durable 证据；无证据时**必须**保持 `closed-unconfirmed`，不得猜测 | ✅ P3 已实现（§7.5） |
 | S7 | 工具调用卡片（基础折叠） | 看懂 agent 在干什么 | M | 事件渲染 | 事件 `data` 是自由 JSON，需自建 schema/兜底 | P2 |
-| S8 | 工具卡片详情：命令全文/diff/结果 | 审批和排错需要 | M | S7、bridge 从 `tool/call` 参数补齐 | 官方审批帧只有 toolName/reason/displayReason，diff 是 bridge enrichment | P3 |
+| S8 | 工具卡片详情：命令全文/diff/结果 | 审批和排错需要 | M | S7、bridge 从 `tool/call` 参数补齐 | 官方审批帧只有 toolName/reason/displayReason，diff 是 bridge enrichment。**bridge pending 已可带 `displayReason` / `commandText` / `diffText`**；App 详情 UI / 真机 ⏳ | P3 |
 | S29 | **聊天事件 reducer / 展示契约**（原始事件 → 消息 DTO，覆盖 compaction/replace、工具配对、未知类型、超长截断） | 决定聊天 UI 正确性；bridge 不做 DTO | L | 协议 §6.2.1；真实会话对拍 | 不能用「seq 去重」代替 surface 语义；P2 前必须定稿并过用例 | P2 |
 | S9 | 消息排队编辑 / steer（打断并引导） | 高级交互 | M | `session.queueUpdate`（P4）/ `prompt(mode:'steer')` | 交互复杂，容易做错；协议层 steer 在 P1 映射里已具备 | P4 |
 | S10 | 模型切换 | 不同任务不同模型 | S | `models.catalog`/`models.select` | 模型列表可能长（搜索/分组） | P4 |
@@ -174,7 +174,7 @@
 | E9 | 证书固定（自签/自托管场景） | 防中间人 | S | E6 | 二维码携带证书指纹；换证流程要提示重配对 | P1（LAN 指纹固定）/ P3（Gateway 可选） |
 | E10 | 端到端加密（帧级，Gateway 只见密文） | "中转不存内容"可验证 | L | Gateway 身份固定 + 认证握手 | **v1 Gateway 是可信中继、内容可读**；E2EE 需二维码包含 Gateway 公钥/指纹 + 认证握手与密钥确认，手填短码不足 | **P4** |
 | E11 | 隐私政策/权限说明/安全提示 | 上架与信任 | S | — | 需说明中转保留策略、非 E2EE | P4 |
-| E12 | Gateway 自托管管理凭据（admin token / host 接入码） | 防止陌生人注册 worker、管理设备 | M | E3 | 无账号体系的必要安全层；管理面只监听 loopback，密钥放服务器环境变量 | P3 |
+| E12 | Gateway 自托管管理凭据（admin token / host 接入码） | 防止陌生人注册 worker、管理设备 | M | E3 | 无账号体系的必要安全层；管理面只监听 loopback（`127.0.0.1:8444` + 强制 Bearer，fail-closed）；密钥在 dataDir 的 `admin.token` / `worker.credential`（0600），公网 8443 不提供 `/admin/*` | P3 |
 
 ---
 
@@ -208,7 +208,7 @@
 | R5 | **DSH 重启** | P1：旧交互句柄正确失效，界面能解释状态（`host-restarted`），不出现假按钮 |
 | R6 | **吊销生效** | P1（LAN）：已连接手机被吊销后旧 WS/旧凭据不能继续操作；P3（Gateway）：单 binding 与整机吊销行为符合定义；gateway-managed LAN 租约到期关闭（`offline-lan` 标待同步） |
 | R7 | **多电脑隔离** | P2（LAN 双电脑）/ P3（Gateway）：切换时凭据、缓存、流式状态、pending 不串 |
-| R8 | **Gateway 重启/重连** | P3：Gateway 进程重启、uplink 重连后身份与路由正确恢复；pending 重投/取消不丢；单库事务提交、relay TLS（gateway pin）分支符合安全模型 |
+| R8 | **Gateway 重启/重连** | P3：Gateway 进程重启、uplink 重连后身份与路由正确恢复；pending 重投/取消不丢；单库事务提交、relay TLS（gateway pin）分支符合安全模型。**R8-gw 已在进程重启测试级落地**；App 真机 4G 未做 |
 
 > 设计 §5.4 的 P2 门槛：P2 完成时至少 R1–R5、R7 在真机通过，R6 在 LAN 路径通过；
 > R7 依赖 App 双机场景，不在 P1 验收范围；R8 与 R6 的 Gateway 语义在 P3 验证。
@@ -227,7 +227,7 @@
 | R5 DSH 重启 | ✅已运行验证 | TLS/设备身份持久、hostBootId 换代、旧 pendingId 失效、重连可用 |
 | R6 吊销（LAN 部分） | ✅已运行验证 | active WS 4001 关闭、重连被拒、其他设备不受影响 |
 | R7 多电脑隔离 | ✅已运行验证（host-e2e + Android 模拟器） | App 侧 switchHost A→B→A、凭据/binding/pending/assistant 路由隔离；模拟器双 bridge（共享 DSH_HOME，不断言 session 列表互斥）；真机真 Wi-Fi 拓扑 ⏳ |
-| R8 Gateway 重启 | 未做 | P3 |
+| R8 Gateway 重启 | **R8-gw 进程重启测试级已落地**（SQLite 绑定/证书保留，uplink 自动重连 + `auth/sync`）；**App 真机 4G 未做** | P3a 通道；非真机外网验收 |
 
 **P2 App 状态（2026-10-18，详见 [p2-report.md](./p2-report.md)）**
 

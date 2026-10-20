@@ -645,6 +645,8 @@ export async function makePairingQr(options) {
     fp: tlsFp,
     c: code,
     exp: expiresAt,
+    ...(options.gu === undefined ? {} : { gu: options.gu }),
+    ...(options.gp === undefined ? {} : { gp: options.gp }),
   });
   return { uri, hostIdentity, hostId, tlsFp, code, wsUrl, expiresAt, hostPubKey: b64urlEncode(hostIdentity.publicKey) };
 }

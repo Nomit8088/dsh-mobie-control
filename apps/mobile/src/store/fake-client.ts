@@ -11,6 +11,7 @@ import type {
   ClientEvents,
   CreateSessionOptions,
   CreateSessionResult,
+  GatewayHostPresence,
   PairingApi,
 } from "../contracts/client.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
@@ -61,6 +62,8 @@ export interface FakeClientOptions {
   failCreate?: Error;
   failWorkspaces?: Error;
   snapshots?: Record<string, SessionSnapshot>;
+  /** Stubbed Gateway presence results for C5 tests. */
+  gatewayPresence?: GatewayHostPresence[];
   /** When false the fake behaves like a host without a workspace controller. */
   workspaceCapability?: boolean;
   workspaces?: WorkspaceSummary[];
@@ -79,6 +82,7 @@ export interface FakeClient extends AppClient {
   setPending(items: PendingItem[], revision?: number): void;
   /** Flip send failure for retry-semantics tests. */
   setFailSend(error: Error | undefined): void;
+  setGatewayPresence(items: GatewayHostPresence[]): void;
   emitPhase(phase: ConnectionPhase): void;
   emitBye(frame: ByeFrame): void;
   emitEvent(sessionId: string, event: RawSessionEvent): void;
@@ -144,6 +148,9 @@ export function makeFakeHost(overrides: Partial<HostBinding> = {}): HostBinding 
     addedAt: overrides.addedAt ?? 1_760_000_000_000,
     lastSeenAt: overrides.lastSeenAt,
     lastUsedAt: overrides.lastUsedAt,
+    ...(overrides.gatewayUrl === undefined ? {} : { gatewayUrl: overrides.gatewayUrl }),
+    ...(overrides.gatewayPin === undefined ? {} : { gatewayPin: overrides.gatewayPin }),
+    ...(overrides.preferredTransport === undefined ? {} : { preferredTransport: overrides.preferredTransport }),
   };
 }
 
@@ -198,6 +205,7 @@ export class FakeClientImpl implements FakeClient {
   private subCounter = 0;
   private createdCounter = 0;
   private lastSubId: string | null = null;
+  private gatewayPresence: GatewayHostPresence[];
 
   constructor(options: FakeClientOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -215,6 +223,7 @@ export class FakeClientImpl implements FakeClient {
     this.hostList = options.hosts ?? [];
     this.sessionList = options.sessions ?? [];
     this.pendingItems = options.pending ?? [];
+    this.gatewayPresence = options.gatewayPresence ?? [];
   }
 
   get hosts(): HostBinding[] {
@@ -472,6 +481,23 @@ export class FakeClientImpl implements FakeClient {
   async answerQuestion(pendingId: string, answers: QuestionAnswerItem[]): Promise<RespondValue> {
     this.calls.push({ method: "answerQuestion", args: { pendingId, answers } });
     return this.respond(pendingId, answers);
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<MethodValueMap["session/rename"]> {
+    this.calls.push({ method: "renameSession", args: { sessionId, title } });
+    this.sessionList = this.sessionList.map((session) =>
+      session.sessionId === sessionId ? { ...session, title } : session,
+    );
+    return { title, seq: 1 };
+  }
+
+  async refreshGatewayPresence(hosts: HostBinding[]): Promise<GatewayHostPresence[]> {
+    this.calls.push({ method: "refreshGatewayPresence", args: hosts.map((host) => host.hostId) });
+    return [...this.gatewayPresence];
+  }
+
+  setGatewayPresence(items: GatewayHostPresence[]): void {
+    this.gatewayPresence = items;
   }
 
   // -- test helpers -------------------------------------------------------

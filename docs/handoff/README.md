@@ -5,6 +5,7 @@
 
 | 日期 | 主题 | 代码 commit | 状态 | 下一步 | 文件 |
 |---|---|---|---|---|---|
+| 2026-10-20 | **C13 部署产物 + P3 安全加固文档**：`deploy/` systemd/Docker/compose/runbook；admin loopback + bearer、worker credential、限速、审计；纠偏 P3a 已落地、推送/真机 4G 未做 | 未提交（docs + deploy） | ✅ 文档与部署产物；公网实装 / 真机 4G / 推送 ⏳ | 按 runbook 装 8443；真机 4G；Mi Push 仍未做 | [../deploy/README.md](../deploy/README.md) · [2026-10-20-p3-gateway-impl.md](./2026-10-20-p3-gateway-impl.md) |
 | 2026-10-20 | **插件打包化 + DSH Web 配置页 + 设备管理页 + admin token**：`dsh plugin add` 自动识别、Plugins 内配置页、`/admin/bindings` 设备管理、token 鉴权 | 未提交（工作区改动） | ✅ 单测 61/61、admin 35/35、真实浏览器 + 重启验证；未提交 ⏳ | 提交拆分；P3 Gateway；真机验收 | [2026-10-20-bundle-and-web-config.md](./2026-10-20-bundle-and-web-config.md) |
 | 2026-10-20 | **P3 实现**：工作区分类/筛选/默认工作区 + 审批中心分组 + 外部作答结果回填 | 未提交（工作区改动） | ✅ 真实 DSH r9 10/10；单测 47+195 全绿 | 模拟器/真机 UI 实测 | [2026-10-20-p3-workspace-impl.md](./2026-10-20-p3-workspace-impl.md) |
 | 2026-10-19 | 会话按工作区分类/筛选 + 新会话默认工作区：需求冻结 + 协议定稿（无代码） | 未提交（docs 改动） | ✅ 协议与事实定稿；实现 ✅ 已被 2026-10-20 接续 | （已完成） | [2026-10-19-workspace-selection.md](./2026-10-19-workspace-selection.md) |

@@ -4,8 +4,9 @@ import {
   makeLinkClose,
   makeLinkFrame,
   makeLinkOpen,
+  makeLinkRevalidateReq,
   makeRelayHelloOk,
-  type UplinkHelloOkFrame,
+  type LinkRevalidateResFrame,
 } from "@dsh-mobile/protocol";
 import type { RelayLink, UplinkClient } from "./types.ts";
 
@@ -48,6 +49,64 @@ export class GatewayRouter {
     return Boolean(client && client.ws.readyState === 1 && client.authSynced);
   }
 
+  listUplinks(): UplinkClient[] {
+    return [...this.uplinks.values()];
+  }
+
+  listLinks(): RelayLink[] {
+    return [...this.links.values()];
+  }
+
+  reapStaleUplinks(now = Date.now(), timeoutMs = 45_000): string[] {
+    const closed: string[] = [];
+    for (const uplink of [...this.uplinks.values()]) {
+      if (now - uplink.lastPingAt > timeoutMs) {
+        try {
+          uplink.ws.close(4012, "uplink-timeout");
+        } catch {
+          // ignore
+        }
+        this.removeUplink(uplink.hostId, uplink.ws);
+        closed.push(uplink.hostId);
+      }
+    }
+    return closed;
+  }
+
+  sendRevalidateRound(now = Date.now()): void {
+    for (const link of this.links.values()) {
+      if (link.uplink.ws.readyState !== 1) continue;
+      link.revalidateSentAt = now;
+      try {
+        link.uplink.ws.send(JSON.stringify(makeLinkRevalidateReq({
+          linkId: link.linkId,
+          bindingId: link.bindingId,
+          authEpoch: link.authEpoch,
+        })));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  handleRevalidateRes(res: LinkRevalidateResFrame): void {
+    const link = this.links.get(res.linkId);
+    if (!link) return;
+    link.revalidateSentAt = undefined;
+    link.lastRevalidateAt = Date.now();
+    if (!res.valid) {
+      this.closeLink(res.linkId, 4001, res.reason ?? "revalidate-failed");
+    }
+  }
+
+  reapStaleRevalidates(now = Date.now(), graceMs = 10_000): void {
+    for (const link of [...this.links.values()]) {
+      if (link.revalidateSentAt !== undefined && now - link.revalidateSentAt > graceMs) {
+        this.closeLink(link.linkId, 4001, "revalidate-timeout");
+      }
+    }
+  }
+
   // --- Relay Link Management ---
 
   createLink(input: {
@@ -66,9 +125,11 @@ export class GatewayRouter {
       hostId: input.hostId,
       deviceId: input.deviceId,
       bindingId: input.bindingId,
+      authEpoch: input.authEpoch,
       phoneWs: input.phoneWs,
       uplink: input.uplink,
       createdAt: Date.now(),
+      lastRevalidateAt: Date.now(),
     };
     this.links.set(linkId, link);
 

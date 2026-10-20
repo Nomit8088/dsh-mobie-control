@@ -14,6 +14,9 @@ const options = {
   "host-id": { type: "string" as const },
   "device-id": { type: "string" as const },
   "binding-id": { type: "string" as const },
+  kind: { type: "string" as const },
+  since: { type: "string" as const },
+  limit: { type: "string" as const, default: "50" },
   help: { type: "boolean" as const, short: "h" },
 };
 
@@ -35,6 +38,7 @@ Usage:
   node src/cli.ts join-code [--purpose host-enroll|device-enroll] [--data-dir ./data]
   node src/cli.ts revoke [--binding-id <id>] [--device-id <id>] [--host-id <id>] [--data-dir ./data]
   node src/cli.ts status [--data-dir ./data]
+  node src/cli.ts audit [--kind <kind>] [--since <epoch-ms>] [--limit 50] [--data-dir ./data]
 `);
     return;
   }
@@ -75,6 +79,20 @@ Usage:
     return;
   }
 
+  if (cmd === "audit") {
+    const db = new GatewayDb(resolve(dataDir, "gateway.sqlite"));
+    const items = db.listAudit({
+      kind: values.kind,
+      since: values.since ? Number(values.since) : 0,
+      limit: Number(values.limit ?? "50"),
+    });
+    for (const row of items) {
+      console.log(`${new Date(row.at).toISOString()}  ${row.kind}  actor=${row.actor ?? "-"}  subject=${row.subject ?? "-"}  ${row.detail ?? ""}`);
+    }
+    db.close();
+    return;
+  }
+
   if (cmd === "start") {
     const port = Number(values.port);
     const server = new GatewayServer({
@@ -88,9 +106,12 @@ Usage:
     console.log(`
 ======================================================
   DSH Mobile Gateway listening on ${values.host}:${info.port}
-  Gateway ID:   ${server.gatewayId}
-  SPKI Pin:     ${info.spkiFingerprint}
-  Database:     ${resolve(dataDir, "gateway.sqlite")}
+  Gateway ID:          ${info.gatewayId}
+  SPKI Pin:            ${info.spkiFingerprint}
+  Worker credential:   ${info.workerCredential}
+  Admin (loopback):    http://127.0.0.1:${info.adminPort}
+  Admin token:         ${info.adminToken}
+  Database:            ${resolve(dataDir, "gateway.sqlite")}
 ======================================================
 `);
 

@@ -57,6 +57,18 @@ export interface StreamingRow {
   retainedUntilStepEnd?: boolean;
 }
 
+/** One todo row from the `todos` session projection (S11). */
+export interface TodoItemView {
+  content: string;
+  status: "pending" | "in_progress" | "completed" | string;
+}
+
+/** Goal progress from the `goal` projection, when the host exposes one. */
+export interface GoalProgressView {
+  objective?: string;
+  phase?: string;
+}
+
 export interface ChatViewState {
   sessionId: string;
   /** Durable chat items ordered by seq ascending (replaced ranges already removed). */
@@ -73,6 +85,13 @@ export interface ChatViewState {
   truncatedEvents: number;
   unknownEvents: number;
   lastError?: string;
+  /**
+   * Standing todo list from the `todos` projection (S11). `null` means the host
+   * has no todo projection; an empty array means the list was cleared.
+   */
+  todos?: TodoItemView[] | null;
+  /** Goal progress from the `goal` projection, when available. */
+  goal?: GoalProgressView | null;
 }
 
 export interface ChatEventMeta {

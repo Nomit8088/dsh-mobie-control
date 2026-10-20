@@ -469,6 +469,8 @@ export interface PendingApprovalDetail {
   toolName: string;
   reason?: string;
   displayReason?: string;
+  commandText?: string;
+  diffText?: string;
   callId?: string;
 }
 
@@ -535,6 +537,8 @@ export function pendingCardFromApproval(frame: ApprovalCardSource): PendingCard 
       toolName: frame.toolName,
       ...(frame.reason === undefined ? {} : { reason: frame.reason }),
       ...(frame.displayReason === undefined ? {} : { displayReason: frame.displayReason }),
+      ...(frame.commandText === undefined ? {} : { commandText: frame.commandText }),
+      ...(frame.diffText === undefined ? {} : { diffText: frame.diffText }),
       ...(frame.callId === undefined ? {} : { callId: frame.callId }),
     },
   };

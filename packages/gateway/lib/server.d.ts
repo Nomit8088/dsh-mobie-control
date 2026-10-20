@@ -8,14 +8,23 @@ export declare class GatewayServer {
     readonly router: GatewayRouter;
     readonly gatewayId: string;
     tlsMaterial: GatewayTlsMaterial;
+    adminToken: string;
+    workerCredential: string;
+    private httpHandler?;
     private httpsServer?;
     private adminServer?;
     private uplinkWss?;
     private connectWss?;
+    private maintenanceTimer?;
+    private revalidateTimer?;
     constructor(config: GatewayConfig);
     start(): Promise<{
         port: number;
+        adminPort: number;
         spkiFingerprint: string;
+        adminToken: string;
+        workerCredential: string;
+        gatewayId: string;
     }>;
     close(): Promise<void>;
 }

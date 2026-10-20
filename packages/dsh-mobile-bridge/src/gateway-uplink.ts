@@ -5,11 +5,13 @@ import { URL } from "node:url";
 import { WebSocket } from "ws";
 import {
   b64urlEncode,
+  makeLinkRevalidateRes,
   type AuthSyncBindingItem,
   type AuthSyncResFrame,
   type LinkCloseFrame,
   type LinkFrameFrame,
   type LinkOpenFrame,
+  type LinkRevalidateReqFrame,
   type UplinkHelloFrame,
 } from "@dsh-mobile/protocol";
 import type { MobileConnection, MobileTransport, TransportSocketLike } from "./transport.ts";
@@ -80,8 +82,11 @@ export interface GatewayUplinkOptions {
   gatewayUrl: string;
   gatewayPin: string;
   workerCredential?: string;
+  enrollCode?: string;
   transport: MobileTransport;
   getSyncBindings: () => AuthSyncBindingItem[];
+  getRevokedBindingIds?: () => string[];
+  hostAuthEpoch?: () => number;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -94,6 +99,9 @@ export class GatewayUplinkClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private isDisposed = false;
   private isConnected = false;
+  private reconnectAttempt = 0;
+  private authSynced = false;
+  private enrollConsumed = false;
 
   constructor(options: GatewayUplinkOptions) {
     this.options = options;
@@ -151,7 +159,8 @@ export class GatewayUplinkClient {
         // Send uplink/hello
         const hello: UplinkHelloFrame = {
           t: "uplink/hello",
-          workerCredential: this.options.workerCredential ?? "default-credential",
+          workerCredential: this.options.workerCredential ?? "",
+          ...(!this.enrollConsumed && this.options.enrollCode ? { enrollCode: this.options.enrollCode } : {}),
           hostId: this.options.transport.hostId,
           hostName: this.options.transport.hostName,
           platform: this.options.transport.hostDescriptor.platform,
@@ -177,19 +186,48 @@ export class GatewayUplinkClient {
 
           if (frame.t === "auth/sync" && frame.op === "req") {
             const bindings = this.options.getSyncBindings();
+            const revokedBindings = this.options.getRevokedBindingIds?.() ?? bindings.filter((b) => b.revokedAt).map((b) => b.bindingId);
+            const authEpoch = this.options.hostAuthEpoch?.()
+              ?? bindings.reduce((max, item) => Math.max(max, item.authEpoch ?? 1), 1);
             const res: AuthSyncResFrame = {
               t: "auth/sync",
               op: "res",
               hostId: this.options.transport.hostId,
-              authEpoch: 1,
+              authEpoch,
               bindings,
+              revokedBindings,
             };
             ws.send(JSON.stringify(res));
+            this.authSynced = true;
+            this.enrollConsumed = true;
+            this.reconnectAttempt = 0;
             this.log("info", `synchronized ${bindings.length} bindings with gateway`);
             return;
           }
 
+          if (frame.t === "uplink/hello_ok") {
+            return;
+          }
+
+          if (frame.t === "link/revalidate" && frame.op === "req") {
+            const req = frame as LinkRevalidateReqFrame;
+            const bindings = this.options.getSyncBindings();
+            const match = bindings.find((item) => item.bindingId === req.bindingId);
+            const valid = Boolean(match && !match.revokedAt && match.authEpoch === req.authEpoch);
+            if (valid) this.virtualConnections.get(req.linkId)?.extendAuthLease();
+            ws.send(JSON.stringify(makeLinkRevalidateRes({
+              linkId: req.linkId,
+              valid,
+              ...(valid ? {} : { reason: "epoch-mismatch" }),
+            })));
+            return;
+          }
+
           if (frame.t === "link/open") {
+            if (!this.authSynced) {
+              this.log("warn", "ignoring link/open before auth/sync");
+              return;
+            }
             const openFrame = frame as LinkOpenFrame;
             const { linkId } = openFrame;
 
@@ -241,6 +279,7 @@ export class GatewayUplinkClient {
 
       ws.on("close", (code, reason) => {
         this.isConnected = false;
+        this.authSynced = false;
         if (this.pingTimer) {
           clearInterval(this.pingTimer);
           this.pingTimer = null;
@@ -254,8 +293,11 @@ export class GatewayUplinkClient {
         }
 
         if (!this.isDisposed && !pinFailed) {
-          this.log("warn", `uplink closed (${code} ${reason.toString()}); reconnecting in 3s...`);
-          this.reconnectTimer = setTimeout(() => this.connect(), 3000);
+          this.reconnectAttempt += 1;
+          const delay = Math.min(60_000, 3000 * 2 ** Math.min(this.reconnectAttempt - 1, 5));
+          const jitter = Math.floor(delay * 0.2 * Math.random());
+          this.log("warn", `uplink closed (${code} ${reason.toString()}); reconnecting in ${delay + jitter}ms...`);
+          this.reconnectTimer = setTimeout(() => this.connect(), delay + jitter);
         } else if (pinFailed) {
           this.log("error", `uplink TLS pin check failed; not reconnecting`);
         }
@@ -267,7 +309,9 @@ export class GatewayUplinkClient {
     } catch (err) {
       this.log("error", `uplink setup error: ${(err as Error).message}`);
       if (!this.isDisposed) {
-        this.reconnectTimer = setTimeout(() => this.connect(), 3000);
+        this.reconnectAttempt += 1;
+        const delay = Math.min(60_000, 3000 * 2 ** Math.min(this.reconnectAttempt - 1, 5));
+        this.reconnectTimer = setTimeout(() => this.connect(), delay);
       }
     }
   }

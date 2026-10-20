@@ -9,9 +9,9 @@
  * 5. ChatGPT / Codex visual style: Neutral monochrome, flat, hairline accents.
  */
 import { useMemo, useState } from "react";
-import { FlatList, KeyboardAvoidingView, Platform, Pressable, StatusBar, Text, View } from "react-native";
+import { FlatList, KeyboardAvoidingView, Platform, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
-import type { ChatItem, ChatToolItem } from "../contracts/chat.ts";
+import type { ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, type PendingCard } from "../store/logic.ts";
@@ -34,6 +34,60 @@ import { PendingCardView } from "../ui/components/PendingCardView.tsx";
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 const BOTTOM_INSET = 12;
 
+/**
+ * S11: standing todo/goal progress. Long agent turns otherwise look stuck on a
+ * phone; the `todos` projection already carries the checklist, so this is a
+ * pure render of host state — it never infers progress from chat events.
+ */
+function ProgressStrip({ todos, goal }: { todos: TodoItemView[] | null; goal: GoalProgressView | null }) {
+  const colors = useCodexColors();
+  const [expanded, setExpanded] = useState(false);
+  if (todos === null && goal === null) return null;
+  if (todos !== null && todos.length === 0 && goal === null) return null;
+
+  const done = todos?.filter((item) => item.status === "completed").length ?? 0;
+  const total = todos?.length ?? 0;
+  const active = todos?.find((item) => item.status === "in_progress");
+  const headline = goal?.objective ?? active?.content ?? (total > 0 ? `${String(done)}/${String(total)} 已完成` : "目标进行中");
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`任务进度：${headline}，点击${expanded ? "收起" : "展开"}`}
+      onPress={() => setExpanded((value) => !value)}
+      style={{
+        paddingHorizontal: metrics.space.lg,
+        paddingVertical: metrics.space.xs,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.hairline,
+        backgroundColor: colors.bgElevated,
+        gap: 2,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
+          {total > 0 ? `任务 ${String(done)}/${String(total)}` : "任务"}
+        </Text>
+        <Text style={text(metrics.font.micro, { color: colors.textSecondary, flex: 1 })} numberOfLines={1}>
+          {headline}
+        </Text>
+      </View>
+      {expanded && todos !== null
+        ? todos.map((item, index) => (
+            <Text
+              key={String(index) + item.content}
+              style={text(metrics.font.micro, {
+                color: item.status === "completed" ? colors.textTertiary : colors.textSecondary,
+              })}
+            >
+              {item.status === "completed" ? "✓" : item.status === "in_progress" ? "▶" : "○"} {item.content}
+            </Text>
+          ))
+        : null}
+    </Pressable>
+  );
+}
+
 export function ChatScreen() {
   const colors = useCodexColors();
 
@@ -54,8 +108,11 @@ export function ChatScreen() {
   const respondApproval = useAppStore((state) => state.respondApproval);
   const respondQuestion = useAppStore((state) => state.respondQuestion);
   const showToast = useAppStore((state) => state.showToast);
+  const renameSession = useAppStore((state) => state.renameSession);
 
   const [command, setCommand] = useState("");
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
   const [selectedTool, setSelectedTool] = useState<ChatToolItem | null>(null);
   const [selectedReasoning, setSelectedReasoning] = useState<string | null>(null);
   const [steerSheetOpen, setSteerSheetOpen] = useState(false);
@@ -147,7 +204,21 @@ export function ChatScreen() {
             <RefreshIcon size={16} color={colors.textSecondary} />
           </Pressable>
         ) : null}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="会话操作"
+          onPress={() => {
+            setRenameDraft(title ?? "");
+            setRenameOpen(true);
+          }}
+          hitSlop={8}
+          style={{ padding: metrics.space.xs }}
+        >
+          <Text style={text(metrics.font.header, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
+        </Pressable>
       </View>
+
+      <ProgressStrip todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
 
       <KeyboardAvoidingView
         style={{ flex: 1 }}
@@ -281,6 +352,51 @@ export function ChatScreen() {
             variant="secondary"
             onPress={() => setSteerSheetOpen(false)}
           />
+        </View>
+      </CodexSheet>
+
+      <CodexSheet
+        visible={renameOpen}
+        onClose={() => setRenameOpen(false)}
+        title="重命名会话"
+        subtitle="只改本机看到的会话标题；电脑端会同步"
+        bottomInset={20}
+        scroll={false}
+      >
+        <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
+          <View
+            style={{
+              borderRadius: 10,
+              backgroundColor: colors.bgRow,
+              borderWidth: 1,
+              borderColor: colors.borderStrong,
+              paddingHorizontal: metrics.space.md,
+              height: 48,
+              justifyContent: "center",
+            }}
+          >
+            <TextInput
+              value={renameDraft}
+              onChangeText={setRenameDraft}
+              placeholder="会话名称"
+              placeholderTextColor={colors.textTertiary}
+              maxLength={80}
+              style={{ color: colors.text, fontSize: metrics.font.body }}
+            />
+          </View>
+          <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
+            <ActionButton
+              label="保存"
+              variant="primary"
+              disabled={renameDraft.trim().length === 0 || activeSessionId === null}
+              onPress={async () => {
+                if (activeSessionId === null) return;
+                const ok = await renameSession(activeSessionId, renameDraft);
+                if (ok) setRenameOpen(false);
+              }}
+            />
+            <ActionButton label="取消" variant="secondary" onPress={() => setRenameOpen(false)} />
+          </View>
         </View>
       </CodexSheet>
     </View>

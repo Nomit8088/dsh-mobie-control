@@ -19,6 +19,10 @@ export function encodePairingUri(payload) {
     params.set("fp", payload.fp);
     params.set("c", payload.c);
     params.set("exp", String(payload.exp));
+    if (payload.gu)
+        params.set("gu", payload.gu);
+    if (payload.gp)
+        params.set("gp", payload.gp);
     return PAIRING_URI_PREFIX + params.toString();
 }
 export function parsePairingUri(uri) {
@@ -57,5 +61,7 @@ export function parsePairingUri(uri) {
         fp: get("fp"),
         c: get("c").toUpperCase(),
         exp: parsePositiveInteger(Number(get("exp")), "exp"),
+        ...(url.searchParams.get("gu") ? { gu: url.searchParams.get("gu") } : {}),
+        ...(url.searchParams.get("gp") ? { gp: url.searchParams.get("gp") } : {}),
     };
 }

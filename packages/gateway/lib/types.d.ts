@@ -10,6 +10,15 @@ export interface GatewayConfig {
     challengeTtlMs?: number;
     joinCodeTtlMs?: number;
     publicIp?: string;
+    /** Loopback admin bearer token. Loaded from dataDir/admin.token when omitted. */
+    adminToken?: string;
+    /** Shared uplink secret. Loaded from dataDir/worker.credential when omitted. */
+    workerCredential?: string;
+    rateLimitMax?: number;
+    rateLimitWindowMs?: number;
+    uplinkTimeoutMs?: number;
+    revalidateIntervalMs?: number;
+    revalidateGraceMs?: number;
     /** Custom TLS material if already loaded */
     tls?: {
         certPem: string;
@@ -85,7 +94,10 @@ export interface RelayLink {
     hostId: string;
     deviceId: string;
     bindingId: string;
+    authEpoch: number;
     phoneWs: WebSocket;
     uplink: UplinkClient;
     createdAt: number;
+    lastRevalidateAt: number;
+    revalidateSentAt?: number;
 }

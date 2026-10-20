@@ -75,6 +75,33 @@ test("pairing: QR claim succeeds over pinned HTTPS and returns a verified HostBi
   assert.equal(responder.calls.length, 1);
 });
 
+test("pairing: QR gu/gp are stored on HostBinding and do not replace LAN wsUrl", async () => {
+  const gp = "B".repeat(43);
+  const { qr, responder } = await makePairingState({
+    gu: "wss://10.0.0.2:8443",
+    gp,
+  });
+  const transport = new FakeTransport();
+  attachClaimResponder(transport, responder);
+  const crypto = createNodeCrypto();
+  const outcome = await pairWithQr({
+    uri: qr.uri,
+    transport,
+    crypto,
+    platform: "test",
+    appVersion: "0.0.1",
+  });
+  assert.equal(outcome.host.wsUrl, qr.wsUrl);
+  assert.equal(outcome.host.wsUrl.endsWith("/mobile/v1"), true);
+  assert.equal(outcome.host.gatewayUrl, "wss://10.0.0.2:8443");
+  assert.equal(outcome.host.gatewayPin, gp);
+  assert.equal(validatePairingWsUrl(outcome.host.wsUrl), outcome.host.wsUrl);
+  assert.throws(() => validatePairingWsUrl("wss://10.0.0.2:8443"), (error) => {
+    assert.equal(error.code, "pairing/ws-url-invalid");
+    return true;
+  });
+});
+
 test("pairing: duplicate claim retry propagates duplicate=true", async () => {
   const { qr } = await makePairingState({});
   const responder = makeClaimResponder({

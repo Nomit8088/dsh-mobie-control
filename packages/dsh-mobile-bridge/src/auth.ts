@@ -102,7 +102,7 @@ export async function verifyHello(input: HelloVerificationInput): Promise<Authen
  * request must still see a live, non-revoked binding at the exact authEpoch the
  * connection authenticated with. Runs before any method dispatch.
  */
-export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch";
+export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch" | "auth/lease-expired";
 export type AuthorizationResult =
   | { ok: true; binding: StoredBinding; device: StoredDevice }
   | { ok: false; code: AuthorizationFailureCode };
@@ -111,6 +111,7 @@ export function checkConnectionAuthorization(
   data: StoreData,
   bindingId: string | undefined,
   currentAuthEpoch: number | undefined,
+  options?: { now?: number; authLeaseExpiresAt?: number },
 ): AuthorizationResult {
   if (bindingId === undefined) return { ok: false, code: "auth/unknown-binding" };
   const binding = data.bindings[bindingId];
@@ -120,6 +121,9 @@ export function checkConnectionAuthorization(
   if (device === undefined) return { ok: false, code: "auth/unknown-binding" };
   if (device.revokedAt !== undefined) return { ok: false, code: "auth/binding-revoked" };
   if (currentAuthEpoch === undefined || binding.authEpoch !== currentAuthEpoch) return { ok: false, code: "auth/epoch-mismatch" };
+  if (options?.authLeaseExpiresAt !== undefined && (options.now ?? Date.now()) >= options.authLeaseExpiresAt) {
+    return { ok: false, code: "auth/lease-expired" };
+  }
   return { ok: true, binding, device };
 }
 

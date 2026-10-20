@@ -139,6 +139,7 @@ export class MobileConnection {
   bindingId: string | undefined;
   deviceId: string | undefined;
   authEpoch: number | undefined;
+  authLeaseExpiresAt: number | undefined;
   private challenge: ChallengeState | undefined;
   private challengeTimer: NodeJS.Timeout | undefined;
   private idleTimer: NodeJS.Timeout | undefined;
@@ -239,12 +240,15 @@ export class MobileConnection {
     this.generation = this.transport.nextGeneration();
     // Supersede any older live connection for the same binding.
     this.transport.supersede(auth.binding.bindingId, this);
+    const AUTH_LEASE_MS = 10 * 60 * 1000;
+    this.authLeaseExpiresAt = this.transportKind === "relay" ? this.now() + AUTH_LEASE_MS : undefined;
     const binding: BindingInfo = {
       bindingId: auth.binding.bindingId,
       role: "operator",
       authEpoch: auth.binding.authEpoch,
       certificateExpiresAt: auth.certificateExpiresAt,
       authMode: this.transportKind === "relay" ? "gateway-managed" : "lan-local",
+      ...(this.authLeaseExpiresAt === undefined ? {} : { authLeaseExpiresAt: this.authLeaseExpiresAt }),
     };
     this.send(
       makeHelloOk({
@@ -272,6 +276,11 @@ export class MobileConnection {
       response = makeResError(frame.id, toWireError(error));
     }
     this.send(response);
+  }
+
+  extendAuthLease(ttlMs = 10 * 60 * 1000): void {
+    if (this.transportKind !== "relay") return;
+    this.authLeaseExpiresAt = this.now() + ttlMs;
   }
 
   touchIdle(): void {

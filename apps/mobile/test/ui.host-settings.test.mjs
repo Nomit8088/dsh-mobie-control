@@ -72,3 +72,57 @@ test("renameHost updates host name, rejects empty strings and persists", async (
   const persisted = await deps.hostStore.get("h_1");
   assert.equal(persisted?.hostName, "主力开发机");
 });
+
+test("gateway presence can mark a non-current host online", async () => {
+  const lan = makeFakeHost({ hostId: "h_1", hostName: "LAN" });
+  const relay = makeFakeHost({
+    hostId: "h_2",
+    hostName: "Remote",
+    gatewayUrl: "wss://10.0.0.2:8443",
+    gatewayPin: "C".repeat(43),
+  });
+  const deps = createFakeDeps({
+    hosts: [lan, relay],
+    currentHostId: "h_1",
+    gatewayPresence: [{ hostId: "h_2", online: true, lastSeenAt: 1_760_000_100_000 }],
+  });
+  const store = createAppStore(deps);
+  await store.getState().init();
+  await store.getState().refreshGatewayPresence();
+  const remote = store.getState().hosts.find((row) => row.binding.hostId === "h_2");
+  assert.equal(remote?.online, true);
+  assert.equal(store.getState().currentHostId, "h_1");
+});
+
+test("setPreferredTransport persists lan/relay on the host binding", async () => {
+  const host = makeFakeHost({
+    hostId: "h_1",
+    hostName: "书房 PC",
+    gatewayUrl: "wss://10.0.0.2:8443",
+    gatewayPin: "C".repeat(43),
+  });
+  const deps = createFakeDeps({ hosts: [host] });
+  const store = createAppStore(deps);
+  await store.getState().init();
+  const ok = await store.getState().setPreferredTransport("h_1", "relay");
+  assert.equal(ok, true);
+  assert.equal(store.getState().hosts[0]?.binding.preferredTransport, "relay");
+  const persisted = await deps.hostStore.get("h_1");
+  assert.equal(persisted?.preferredTransport, "relay");
+});
+
+test("renameSession updates the session title", async () => {
+  const host = makeFakeHost({ hostId: "h_1" });
+  const deps = createFakeDeps({
+    hosts: [host],
+    sessions: [{ sessionId: "s_1", title: "旧标题" }],
+  });
+  const store = createAppStore(deps);
+  await store.getState().init();
+  store.setState({ sessions: [{ sessionId: "s_1", title: "旧标题" }], activeSessionId: "s_1", activeSessionTitle: "旧标题" });
+  const ok = await store.getState().renameSession("s_1", "新标题");
+  assert.equal(ok, true);
+  assert.equal(store.getState().sessions[0]?.title, "新标题");
+  assert.equal(store.getState().activeSessionTitle, "新标题");
+  assert.ok(deps.client.calls.some((call) => call.method === "renameSession"));
+});

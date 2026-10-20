@@ -7,22 +7,32 @@ import { GatewayRouter } from "./router.js";
 import { HttpHandler } from "./routes.js";
 import { UplinkHandler } from "./uplink.js";
 import { ConnectHandler } from "./connect.js";
+import { AdminHandler } from "./admin.js";
+import { RateLimiter } from "./rate-limit.js";
+import { loadOrCreateAdminToken, loadOrCreateWorkerCredential } from "./credentials.js";
 import { getOrCreateGatewayTls } from "./tls.js";
+const MAX_WS_PAYLOAD = 1024 * 1024;
+const AUDIT_RETENTION_MS = 30 * 24 * 3600 * 1000;
 export class GatewayServer {
     config;
     db;
     router;
     gatewayId;
     tlsMaterial;
+    adminToken = "";
+    workerCredential = "";
+    httpHandler;
     httpsServer;
     adminServer;
     uplinkWss;
     connectWss;
+    maintenanceTimer;
+    revalidateTimer;
     constructor(config) {
         this.config = {
             port: config.port ?? 8443,
             host: config.host ?? "0.0.0.0",
-            adminPort: config.adminPort ?? 8444,
+            adminPort: config.adminPort ?? (config.port === 0 ? 0 : 8444),
             adminHost: config.adminHost ?? "127.0.0.1",
             dataDir: config.dataDir,
             gatewayId: config.gatewayId ?? "",
@@ -30,6 +40,13 @@ export class GatewayServer {
             challengeTtlMs: config.challengeTtlMs ?? 5 * 60 * 1000,
             joinCodeTtlMs: config.joinCodeTtlMs ?? 10 * 60 * 1000,
             publicIp: config.publicIp ?? "",
+            adminToken: config.adminToken ?? "",
+            workerCredential: config.workerCredential ?? "",
+            rateLimitMax: config.rateLimitMax ?? 5,
+            rateLimitWindowMs: config.rateLimitWindowMs ?? 60_000,
+            uplinkTimeoutMs: config.uplinkTimeoutMs ?? 45_000,
+            revalidateIntervalMs: config.revalidateIntervalMs ?? 60_000,
+            revalidateGraceMs: config.revalidateGraceMs ?? 10_000,
             tls: config.tls ?? { certPem: "", keyPem: "", spkiFingerprint: "" },
         };
         const dbPath = this.config.dataDir === ":memory:" ? ":memory:" : join(this.config.dataDir, "gateway.sqlite");
@@ -38,22 +55,45 @@ export class GatewayServer {
         this.router = new GatewayRouter();
     }
     async start() {
+        if (this.config.dataDir !== ":memory:") {
+            if (!this.config.adminToken) {
+                const loaded = await loadOrCreateAdminToken(this.config.dataDir);
+                this.adminToken = loaded.value;
+            }
+            else {
+                this.adminToken = this.config.adminToken;
+            }
+            if (!this.config.workerCredential) {
+                const loaded = await loadOrCreateWorkerCredential(this.config.dataDir);
+                this.workerCredential = loaded.value;
+            }
+            else {
+                this.workerCredential = this.config.workerCredential;
+            }
+        }
+        else {
+            this.adminToken = this.config.adminToken || "test-admin-token";
+            this.workerCredential = this.config.workerCredential || "test-worker-credential";
+        }
+        this.db.pruneAudit(AUDIT_RETENTION_MS);
         if (this.config.tls.certPem && this.config.tls.keyPem) {
             this.tlsMaterial = this.config.tls;
         }
         else {
             this.tlsMaterial = await getOrCreateGatewayTls(this.config.dataDir, this.config.publicIp || undefined);
         }
-        const httpHandler = new HttpHandler(this.db, this.router, this.gatewayId, this.config.sessionTtlMs, this.config.challengeTtlMs);
-        const uplinkHandler = new UplinkHandler(this.db, this.router, this.gatewayId);
+        const limiter = new RateLimiter(this.config.rateLimitMax, this.config.rateLimitWindowMs);
+        this.httpHandler = new HttpHandler(this.db, this.router, this.gatewayId, this.config.sessionTtlMs, this.config.challengeTtlMs, limiter);
+        const uplinkHandler = new UplinkHandler(this.db, this.router, this.gatewayId, this.workerCredential);
         const connectHandler = new ConnectHandler(this.db, this.router, this.gatewayId);
-        this.uplinkWss = new WebSocketServer({ noServer: true });
-        this.connectWss = new WebSocketServer({ noServer: true });
+        const adminHandler = new AdminHandler(this.db, this.router, this.adminToken, this.gatewayId);
+        this.uplinkWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
+        this.connectWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
         this.httpsServer = createServer({
             cert: this.tlsMaterial.certPem,
             key: this.tlsMaterial.keyPem,
         }, (req, res) => {
-            httpHandler.handle(req, res).catch((err) => {
+            this.httpHandler.handle(req, res).catch((err) => {
                 res.writeHead(500, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ error: "server-error", message: err.message }));
             });
@@ -74,21 +114,50 @@ export class GatewayServer {
                 socket.destroy();
             }
         });
-        // Start HTTPS listener
         await new Promise((resolve, reject) => {
             this.httpsServer.listen(this.config.port, this.config.host, () => {
                 resolve();
             });
             this.httpsServer.on("error", reject);
         });
+        this.adminServer = createHttpServer((req, res) => {
+            adminHandler.handle(req, res).catch((err) => {
+                res.writeHead(500, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: "server-error", message: err.message }));
+            });
+        });
+        await new Promise((resolve, reject) => {
+            this.adminServer.listen(this.config.adminPort, this.config.adminHost, () => resolve());
+            this.adminServer.on("error", reject);
+        });
+        this.maintenanceTimer = setInterval(() => {
+            this.httpHandler?.sweep();
+            this.router.reapStaleUplinks(Date.now(), this.config.uplinkTimeoutMs);
+            this.router.reapStaleRevalidates(Date.now(), this.config.revalidateGraceMs);
+        }, 10_000);
+        this.maintenanceTimer.unref?.();
+        this.revalidateTimer = setInterval(() => {
+            this.router.sendRevalidateRound();
+        }, this.config.revalidateIntervalMs);
+        this.revalidateTimer.unref?.();
         const address = this.httpsServer.address();
         const actualPort = typeof address === "object" && address ? address.port : this.config.port;
+        const adminAddress = this.adminServer.address();
+        const actualAdminPort = typeof adminAddress === "object" && adminAddress ? adminAddress.port : this.config.adminPort;
         return {
             port: actualPort,
+            adminPort: actualAdminPort,
             spkiFingerprint: this.tlsMaterial.spkiFingerprint,
+            adminToken: this.adminToken,
+            workerCredential: this.workerCredential,
+            gatewayId: this.gatewayId,
         };
     }
     async close() {
+        if (this.maintenanceTimer)
+            clearInterval(this.maintenanceTimer);
+        if (this.revalidateTimer)
+            clearInterval(this.revalidateTimer);
         if (this.uplinkWss) {
             for (const client of this.uplinkWss.clients) {
                 try {

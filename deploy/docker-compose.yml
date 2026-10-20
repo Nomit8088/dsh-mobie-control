@@ -1,0 +1,25 @@
+# DSH Mobile Gateway. Run from the repository root:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Replace PUBLIC_IP before first start (cert SAN). Do not publish 8444:
+# admin HTTP is loopback-only inside the container (127.0.0.1:8444 + bearer).
+# Operator actions: docker compose exec gateway node src/cli.ts …
+
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: dsh-gateway:local
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    environment:
+      PUBLIC_IP: "<SETME>"
+    volumes:
+      - gateway-data:/var/lib/dsh-gateway
+    # data dir secrets: gateway.sqlite, gateway.cert, gateway.key,
+    # admin.token, worker.credential. Keep the volume private.
+
+volumes:
+  gateway-data:

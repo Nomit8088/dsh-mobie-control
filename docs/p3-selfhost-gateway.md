@@ -1,6 +1,10 @@
 # P3 自托管 Gateway 设计（Node.js + SQLite · 纯公网 IP）
 
-> 状态：**设计基线（未实现）**。本文只定义方案与验收口径，不含已落地代码。
+> 状态：**P3a 通道 + 安全加固已落地**（`packages/gateway` + bridge uplink；进程级验证）。
+> 本文仍是方案与验收口径；实现见 [handoff/2026-10-20-p3-gateway-impl.md](./handoff/2026-10-20-p3-gateway-impl.md)，
+> 部署见 [../deploy/README.md](../deploy/README.md)。
+> **未做**：小米推送（P3c / A2 / A8 / N2 / N4）、App 经 Gateway 的真机 4G。
+> **§14 经验项仍全部 ⏳**，不得写成已实现。
 > 标记沿用 [protocol.md](./protocol.md) §0.1：`✅源码确认` / `✅已运行验证` / `⏳待验证` / `【协议定义】`。
 >
 > 关系与边界：
@@ -10,7 +14,7 @@
 > - 业务协议不变：手机 ↔ bridge 仍走 [protocol.md](./protocol.md) 的 `mobile/v1`；
 >   Gateway 只增加准入、路由与吊销传播（§2.7 的 relay 预置握手）。
 > - 安全模型见 [security.md](./security.md)；DSH 源码事实见 [implementation-facts.md](./implementation-facts.md)。
-> - 决策日期：**2026-10-19**。
+> - 决策日期：**2026-10-19**；实现落地：**2026-10-20**。
 
 ---
 
@@ -448,13 +452,13 @@ Let's Encrypt 自 2026-01 起支持 IP 地址证书，但**必须是短有效期
 2. 生成自签证书与 gateway pin，**把 pin 记录到安全位置**。
 3. 启动 Gateway（systemd 或容器），确认监听 `0.0.0.0:8443`。
 4. 服务器侧生成一次性 `host-enroll` 接入码。
-5. 电脑插件填入端点 + gateway pin + 接入码 → 完成 uplink 注册。
+5. 电脑插件填入端点 + gateway pin + **worker credential** + 接入码（仅首次）→ 完成 uplink 注册。详见 [../deploy/README.md](../deploy/README.md)。
 6. 插件展示 QR（含 gateway pin / hostId / hostPubKey / pairCode）→ 手机扫码绑定。
 7. 手机拉 `/v1/hosts` 验证能看到该电脑且 `online=true`。
 
 ### 12.2 备份
 
-- 备份对象：**SQLite 数据库**（`bindings/devices/hosts`）+ **Gateway 证书与私钥**。
+- 备份对象：**SQLite 数据库**（`bindings/devices/hosts`）+ **Gateway 证书与私钥** + **`admin.token` / `worker.credential`（与库、证书分开存放）**。
 - 频率：变更后 + 每周；保留 ≥4 份。
 - 备份加密；**证书私钥与数据库分开存放**。
 - 恢复后**绑定关系仍有效**，无需重新扫码（这是 R9 的一部分）。
@@ -476,9 +480,9 @@ Let's Encrypt 自 2026-01 起支持 IP 地址证书，但**必须是短有效期
 
 | 阶段 | 范围 | 完成标志 |
 |---|---|---|
-| **P3a · 通道打通** | Gateway 骨架（TLS/自签/pin）、uplink、relay 转发、session 鉴权、`/v1/hosts` | 手机经公网 IP 连上家里电脑；能发消息、收流式、答审批 |
-| **P3b · 可用性闭环** | presence、吊销、重连、多电脑切换、审计、备份 | 通过 R6-gw / R7-gw / R8-gw / **R9** |
-| **P3c · 推送（可选）** | 小米推送 provider | 锁屏收到审批提醒 |
+| **P3a · 通道打通** | Gateway 骨架（TLS/自签/pin）、uplink、relay 转发、session 鉴权、`/v1/hosts` | 手机经公网 IP 连上家里电脑；能发消息、收流式、答审批。**2026-10-20：源码 + 进程级已落地**；真机 4G ⏳ |
+| **P3b · 可用性闭环** | presence、吊销、重连、多电脑切换、审计、备份 | 通过 R6-gw / R7-gw / R8-gw / **R9**。进程级 R8-gw / 审计 / loopback admin 已落地；R7-gw 真机与 R9 真机 4G ⏳ |
+| **P3c · 推送（可选）** | 小米推送 provider | 锁屏收到审批提醒。**未做** |
 
 ---
 

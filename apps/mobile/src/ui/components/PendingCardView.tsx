@@ -27,7 +27,7 @@ import {
   type PendingCard,
   type QuestionDrafts,
 } from "../../store/logic.ts";
-import { surfaceStyle, textStyle } from "../../theme/neumorphism.ts";
+import { monoTextStyle, surfaceStyle, textStyle } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { NeuButton } from "../neu/buttons.tsx";
 import { NeuCard, NeuHintText, NeuBadge, NeuDivider } from "../neu/primitives.tsx";
@@ -46,6 +46,7 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
   const { tokens } = useTheme();
   const questions = card.question?.questions ?? [];
   const [drafts, setDrafts] = useState<QuestionDrafts>(() => emptyQuestionDrafts(questions));
+  const [previewOpen, setPreviewOpen] = useState(false);
   useEffect(() => {
     setDrafts(emptyQuestionDrafts(questions));
     // Reset local answers when the underlying pending identity/phase changes.
@@ -92,6 +93,43 @@ export function PendingCardView({ card, onApprove, onAnswer, onOpenSession, comp
             <Text numberOfLines={3} style={textStyle(tokens, "xs", { color: tokens.colors.textMuted })}>
               {card.approval.reason}
             </Text>
+          ) : null}
+          {card.approval.commandText !== undefined || card.approval.diffText !== undefined ? (
+            <View style={{ gap: tokens.space.x2 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={previewOpen ? "收起命令预览" : "展开命令预览"}
+                onPress={() => setPreviewOpen((open) => !open)}
+                style={{ minHeight: 32, justifyContent: "center" }}
+              >
+                <Text style={textStyle(tokens, "xs", { color: tokens.colors.textMuted, fontWeight: tokens.font.weightSemibold })}>
+                  {previewOpen ? "收起命令 / 差异" : "查看命令 / 差异"}
+                </Text>
+              </Pressable>
+              {previewOpen ? (
+                <View
+                  style={[
+                    { borderRadius: tokens.radius.sm, padding: tokens.space.x2 + 2, gap: tokens.space.x2, backgroundColor: tokens.colors.bgSoft },
+                    surfaceStyle(tokens, "inset-sm"),
+                  ]}
+                >
+                  {card.approval.commandText !== undefined ? (
+                    <Text selectable style={monoTextStyle(tokens, "xs")}>
+                      {card.approval.commandText}
+                    </Text>
+                  ) : null}
+                  {card.approval.diffText !== undefined ? (
+                    <Text selectable style={monoTextStyle(tokens, "xs")}>
+                      {card.approval.diffText}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : (
+                <Text numberOfLines={3} selectable style={monoTextStyle(tokens, "xs", { color: tokens.colors.textMuted })}>
+                  {card.approval.commandText ?? card.approval.diffText ?? ""}
+                </Text>
+              )}
+            </View>
           ) : null}
           <Text style={textStyle(tokens, "xs", { color: tokens.colors.textMuted })}>
             {card.approval.callId === undefined ? "" : `callId ${card.approval.callId}`}

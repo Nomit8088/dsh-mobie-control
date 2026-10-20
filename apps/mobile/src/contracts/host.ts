@@ -29,6 +29,21 @@ export interface HostBinding {
   addedAt: number;
   lastSeenAt?: number;
   lastUsedAt?: number;
+  /** Optional P3 Gateway WSS URL (`wss://host:port`), never used as pairing `wsUrl`. */
+  gatewayUrl?: string;
+  /** Optional P3 Gateway SPKI pin (base64url SHA-256). */
+  gatewayPin?: string;
+  /** Preferred dial: LAN first unless explicitly `"relay"`. */
+  preferredTransport?: "lan" | "relay";
+}
+
+export function hostHasGateway(host: Pick<HostBinding, "gatewayUrl" | "gatewayPin">): boolean {
+  return (
+    typeof host.gatewayUrl === "string" &&
+    host.gatewayUrl.length > 0 &&
+    typeof host.gatewayPin === "string" &&
+    host.gatewayPin.length > 0
+  );
 }
 
 /** Connection lifecycle as surfaced to the UI. */

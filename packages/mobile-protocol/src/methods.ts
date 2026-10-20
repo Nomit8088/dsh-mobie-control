@@ -110,6 +110,8 @@ export interface PendingItemApproval {
   callId?: string;
   reason?: string;
   displayReason?: string;
+  commandText?: string;
+  diffText?: string;
   createdAt: number;
   expiresAt?: number;
   answerable: boolean;
@@ -160,7 +162,14 @@ export interface MethodArgsMap {
 }
 
 export type MethodValueMap = {
-  "host/info": { host: HostInfo; caps: string[]; limits: Limits; authEpoch: number };
+  "host/info": {
+    host: HostInfo;
+    caps: string[];
+    limits: Limits;
+    authEpoch: number;
+    /** Present when this host is enrolled on a self-hosted Gateway. */
+    gateway?: { url: string; pin: string };
+  };
   "workspace/list": WorkspaceListValue;
   "session/list": { items: SessionSummary[] };
   "session/search": { items: SessionSummary[]; hasMore: boolean };

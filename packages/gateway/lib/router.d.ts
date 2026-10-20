@@ -1,4 +1,5 @@
 import type { WebSocket } from "ws";
+import { type LinkRevalidateResFrame } from "@dsh-mobile/protocol";
 import type { RelayLink, UplinkClient } from "./types.ts";
 export declare class GatewayRouter {
     private readonly uplinks;
@@ -7,6 +8,12 @@ export declare class GatewayRouter {
     getUplink(hostId: string): UplinkClient | undefined;
     removeUplink(hostId: string, ws?: WebSocket): boolean;
     isHostOnline(hostId: string): boolean;
+    listUplinks(): UplinkClient[];
+    listLinks(): RelayLink[];
+    reapStaleUplinks(now?: number, timeoutMs?: number): string[];
+    sendRevalidateRound(now?: number): void;
+    handleRevalidateRes(res: LinkRevalidateResFrame): void;
+    reapStaleRevalidates(now?: number, graceMs?: number): void;
     createLink(input: {
         hostId: string;
         deviceId: string;

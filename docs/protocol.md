@@ -26,8 +26,9 @@
 | 【P2】/【P3】 | 非首版范围，仅预留形状 | 阶段 |
 
 **实现状态声明**：P1 阶段（bridge + Node 测试客户端）已实现并在真实 DSH 0.2.1-rc.2 上验收
-（R1–R6 LAN，见 [p1-bridge-report.md](./p1-bridge-report.md)）；**App（P2）与 Gateway（P3）仍未实现**，
-相关条款仍是规范要求。本版新增的 P1 实现裁决集中在 §14，状态更新见 §11。
+（R1–R6 LAN，见 [p1-bridge-report.md](./p1-bridge-report.md)）；**P2 App LAN MVP 已落地（模拟器；真机 ⏳）**；
+**P3a Gateway 通道已落地**（自托管 Node + SQLite，进程级；见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)），
+**App 经 Gateway 的真机 4G 与小米推送仍未做**。本版新增的 P1 实现裁决集中在 §14，状态更新见 §11。
 
 ### 0.2 首版范围（P1）
 
@@ -111,13 +112,13 @@
 
 | 能力 | P1（LAN 直连） | P3（Gateway 中继） |
 |---|---|---|
-| 传输 | bridge 自监听 TLS（自签 + QR 指纹固定）✅ | 手机 → Gateway（**自签 + pin**）；Gateway ↔ bridge 出站 WSS（**自签 + pin**）⏳ 见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) |
-| 设备身份 | Ed25519 密钥对 + 主机签名绑定证书 | 同一密钥/证书；另由 Gateway 用同一 device 公钥/绑定记录签发 **session token（设备签名续期）** |
-| 连接鉴权 | 主机直接验设备挑战签名 + 校验 `authEpoch` | Gateway 验 session token + 设备签名后准入；**bridge 仍独立验设备签名 + `authEpoch`**（双端） |
+| 传输 | bridge 自监听 TLS（自签 + QR 指纹固定）✅ | 手机 → Gateway（**自签 + pin**）；Gateway ↔ bridge 出站 WSS（**自签 + pin + workerCredential**）。**P3a 已落地**（源码 / 进程测试）；真机 4G ⏳ 见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md) |
+| 设备身份 | Ed25519 密钥对 + 主机签名绑定证书 | 同一密钥/证书；另由 Gateway 用同一 device 公钥/绑定记录签发 **session token（设备签名续期）** ✅源码确认 |
+| 连接鉴权 | 主机直接验设备挑战签名 + 校验 `authEpoch` | Gateway 验 session token + 设备签名后准入；**bridge 仍独立验设备签名 + `authEpoch`**（双端）；gateway-managed 租约 10 min ✅源码确认 |
 | 授权权威 | bridge 本地 binding 记录 | bridge 仍是**操作授权权威**；Gateway 镜像 `authEpoch`/吊销用于准入与路由 |
-| 一次性码核销 | bridge 进程内串行化 + store 事务内复核（✅ P1 已验证并发 8 路） | Gateway **SQLite 单库事务**原子核销 ⏳ |
-| 吊销 | 本地版本 + 立即关 WS | 再加 Gateway 关存量 WS + 拒发 token + bridge 先同步 |
-| 状态 | ✅ P1 LAN 已运行验证（bridge-probe R1–R6；含并发配对/逐请求吊销） | 未实现（P3）⏳ |
+| 一次性码核销 | bridge 进程内串行化 + store 事务内复核（✅ P1 已验证并发 8 路） | Gateway **SQLite 单库事务**原子核销 ✅源码确认（进程测试）；公网爆破面 ⏳ |
+| 吊销 | 本地版本 + 立即关 WS | 再加 Gateway 关存量 WS + 拒发 token + bridge 先同步。**操作入口是 loopback admin / CLI**，公网 8443 不提供 `/admin/*` |
+| 状态 | ✅ P1 LAN 已运行验证（bridge-probe R1–R6；含并发配对/逐请求吊销） | **P3a 通道已实现**（session / uplink / relay / SQLite）；**推送未做**；**App relay 真机 4G 未验收** ⏳ |
 
 **P1/P3 边界一句话**：P1 的 LAN 路径不依赖 Gateway；P3 只是把同一 mobile/v1 帧搬到一个可信中继上，
 并给中继增加「准入（session token）+ 吊销传播」职责，**不把本地授权搬走**。
@@ -134,7 +135,7 @@
 | 场景 | 传输 | TLS | 证书 | 状态 |
 |---|---|---|---|---|
 | P1 产品路径（LAN） | WSS，bridge 自有监听器 | TLS 1.2+ | 自签证书，手机按 QR 里的 SPKI 指纹固定 | ✅已运行验证（tls-lab pin 正/误 + bridge-probe pinned WSS R1–R6） |
-| P3 产品路径（外网） | WSS → Gateway；Gateway 出站 WSS → bridge | TLS 1.2+ | **两端均为自签证书 + SPKI pin**；Gateway↔bridge 另用 worker 凭据 | ⏳ P3（见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)） |
+| P3 产品路径（外网） | WSS → Gateway；Gateway 出站 WSS → bridge | TLS 1.2+ | **两端均为自签证书 + SPKI pin**；Gateway↔bridge 另用 worker 凭据 | **P3a 已落地**（进程级）；真机 4G / 推送 ⏳（见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)） |
 | 开发/测试 | `ws://127.0.0.1:<port>` 仅限本机测试客户端 | 无 | 无 | 允许；**不得**用于真机产品 |
 
 规则【协议定义】：
@@ -1831,7 +1832,7 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 | 7 | bridge ↔ 设备鉴权在**多设备/多手机**下的行为（广播 pending、first-wins、关闭帧语义） | DSH 只保证 owner 广播；多方仲裁由 bridge 实现 | 两台手机 + 桌面同时在线：只有一次结算；未能确认结果的一方收到 `closed-unconfirmed`（有证据才 `settled`） |
 | 8 | 断线重连 + seq 缺口 + assistant rebaseline 的端到端恢复（§6.5/§6.6） | 核心可靠性承诺 | 断网 30s、切前后台、bridge 重启三种场景均按 §6.6 流程恢复 |
 | 9 | Android/Hermes 上的 WS/JSON 行为、Native 模块、后台切换 | §F 未验证 | Android 真机通过上述场景 |
-| 10 | P3 全部（Gateway 接入码核销/session token/relay link/周期再授权/吊销时间界限） | 自托管方案见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)；未实现 | 按 §8.5 验收表通过 |
+| 10 | P3 全部（Gateway 接入码核销/session token/relay link/周期再授权/吊销时间界限） | 自托管方案见 [p3-selfhost-gateway.md](./p3-selfhost-gateway.md)；**P3a 通道已落地，推送与真机 4G 未做** | 按 §8.5 验收表通过 |
 | 11 | 小米推送（P3）通知只带最小元数据、点开进 App 拉 pending | 已定首版接小米推送；通知内容安全边界须验证 | 通知不含代码/密钥；无通知直接作答（P3 降级） |
 | 12 | 会话 `create/fork/rename` 超时后的对账策略（列表/搜索是否足以判定结果） | 协议规定「不自动重试」，需要可操作的恢复步骤 | 用注入延迟/丢响应验证对账步骤可行 |
 | 13 | **assistant 帧字段与序号规则**：`type`（非 `kind`）、每帧 `revision+1`、`end.index=chunk 总数`、snapshot baseline 续接 | 规则写反会导致正常流不断重订阅或丢 token | 真实回合抓帧：逐帧校验 revision 连续、end.index 正确；模拟跳号触发重订阅 |
@@ -1856,15 +1857,15 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 | 7 | ✅已运行验证 | multi-device 场景：广播两设备、一方答复双方 settled；吊销设备收 revoked、其他设备可答 |
 | 8 | ✅已运行验证 | R1 断网重连 snapshot/seq/assistant baseline；R5 DSH 重启；seq 缺口→`sub_end resync-required` 由 `sessions.test.mjs` 单测（gap 不转发、连续事件正常转发） |
 | 9 | ⏳未验证 | Android/Hermes |
-| 10 | ⏳未实现 | P3 |
-| 11 | ⏳未实现 | P3 推送 |
+| 10 | ✅源码确认 / 进程测试；⏳真机 4G | P3a 通道已落地（接入码 / session / relay / 吊销）；推送仍未做 |
+| 11 | ⏳未实现 | P3 推送（Mi Push / A2 / A8 / N2 / N4） |
 | 12 | ⏳未验证 | create/fork/rename 丢响应对账 |
 | 13 | ✅已运行验证 | R1 真实 assistant 帧 |
 | 14 | ✅已运行验证 | R1/R4：持久 settlement 关联由手机 reducer 负责（P2 仍需对拍） |
 | 15 | ✅已运行验证（跨 bridge 崩溃窗口除外） | R2 并发同 requestId / 不同内容冲突；bridge 崩溃窗口未做故障注入，仍如实保留 ⏳ |
 | 16 | ✅已运行验证 | 配对状态机单测 + probe 并发/幂等；发证失败注入未做，但 claiming+bindingId 预留可恢复 |
 | 17 | ⏳未验证 | P2 reducer 展示契约 |
-| 18 | ⏳未实现 | P3 |
+| 18 | ✅源码确认（relay TLS / gateway pin / 单库事务）；⏳真机分区 | P3a 安全边界已按设计落地；真机 4G 与故障注入未做 |
 
 ## 12. 协议取舍记录（含 P1/P3 边界）
 

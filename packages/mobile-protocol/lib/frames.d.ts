@@ -171,6 +171,10 @@ export interface ApprovalRequestFrame {
     callId?: string;
     reason?: string;
     displayReason?: string;
+    /** Bridge-enriched command / args preview (S8). Optional. */
+    commandText?: string;
+    /** Bridge-enriched diff / patch preview (S8). Optional. */
+    diffText?: string;
     createdAt: number;
     expiresAt?: number;
     answerable: boolean;
@@ -283,6 +287,8 @@ export interface RelayHelloOkFrame {
 export interface UplinkHelloFrame {
     t: "uplink/hello";
     workerCredential: string;
+    /** One-time host-enroll join code; required the first time this hostId registers. */
+    enrollCode?: string;
     hostId: string;
     hostName: string;
     platform: string;
@@ -359,3 +365,5 @@ export declare function makeUplinkHelloOk(input: Omit<UplinkHelloOkFrame, "t">):
 export declare function makeLinkOpen(input: Omit<LinkOpenFrame, "t">): LinkOpenFrame;
 export declare function makeLinkClose(input: Omit<LinkCloseFrame, "t">): LinkCloseFrame;
 export declare function makeLinkFrame(linkId: string, frame: unknown): LinkFrameFrame;
+export declare function makeLinkRevalidateReq(input: Omit<LinkRevalidateReqFrame, "t" | "op">): LinkRevalidateReqFrame;
+export declare function makeLinkRevalidateRes(input: Omit<LinkRevalidateResFrame, "t" | "op">): LinkRevalidateResFrame;

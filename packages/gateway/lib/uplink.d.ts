@@ -5,6 +5,7 @@ export declare class UplinkHandler {
     private readonly db;
     private readonly router;
     private readonly gatewayId;
-    constructor(db: GatewayDb, router: GatewayRouter, gatewayId: string);
+    private readonly workerCredentialHash;
+    constructor(db: GatewayDb, router: GatewayRouter, gatewayId: string, workerCredential: string);
     handleConnection(ws: WebSocket): void;
 }

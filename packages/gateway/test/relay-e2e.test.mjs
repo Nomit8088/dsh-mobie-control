@@ -63,7 +63,9 @@ test("relay e2e: Mobile ProtocolConnection connects to Bridge via Gateway (relay
     dataDir: dir,
   });
 
-  const { port, spkiFingerprint: gatewayPin } = await server.start();
+  const started = await server.start();
+  const { port, spkiFingerprint: gatewayPin } = started;
+  const enrollCode = server.db.createJoinCode("host-enroll");
   const baseUrl = `https://127.0.0.1:${port}`;
   const gatewayUrl = `wss://127.0.0.1:${port}`;
 
@@ -168,7 +170,8 @@ test("relay e2e: Mobile ProtocolConnection connects to Bridge via Gateway (relay
     uplink = new GatewayUplinkClient({
       gatewayUrl,
       gatewayPin,
-      workerCredential: "worker-cred",
+      workerCredential: server.workerCredential,
+      enrollCode,
       transport: mockTransport,
       getSyncBindings: () => [
         {

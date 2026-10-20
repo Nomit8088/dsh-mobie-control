@@ -46,6 +46,8 @@ export interface PendingRecord {
   toolName?: string;
   reason?: string;
   displayReason?: string;
+  commandText?: string;
+  diffText?: string;
   phase?: QuestionPhase;
   answerPath?: "waterfall" | "answer";
   questions?: QuestionItem[];
@@ -102,6 +104,32 @@ interface DurableApprovalAsked {
 const QUESTION_EVIDENCE_POLL_MS = 1500;
 const OPEN_QUESTION_SETTLE_GRACE_MS = 12_000;
 const CONTINUED_QUESTION_SETTLE_GRACE_MS = 20_000;
+
+function enrichFromToolArguments(raw: unknown): { commandText?: string; diffText?: string } {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return { commandText: raw.slice(0, 8000) };
+    }
+  }
+  if (value === null || value === undefined) return {};
+  if (typeof value !== "object") return { commandText: String(value).slice(0, 8000) };
+  const rec = value as Record<string, unknown>;
+  const command = rec.command ?? rec.cmd ?? rec.script ?? rec.code ?? rec.input;
+  const diff = rec.diff ?? rec.patch ?? rec.edits;
+  const commandText = typeof command === "string"
+    ? command
+    : command !== undefined
+      ? JSON.stringify(command)
+      : JSON.stringify(rec);
+  const diffText = typeof diff === "string" ? diff : diff !== undefined ? JSON.stringify(diff) : undefined;
+  return {
+    commandText: commandText.slice(0, 8000),
+    ...(diffText === undefined ? {} : { diffText: diffText.slice(0, 8000) }),
+  };
+}
 
 function textBlocks(content: unknown): string {
   if (!Array.isArray(content)) return "";
@@ -169,6 +197,7 @@ export class PendingManager {
   private ownerGeneration = 0;
   private readonly asked = new Map<string, DurableApprovalAsked>();
   private readonly askCalls = new Map<string, Array<{ callId: string; at: number; used: boolean }>>();
+  private readonly toolCalls = new Map<string, Array<{ callId: string; name?: string; arguments?: unknown; at: number }>>();
   private redeliveryTimer: NodeJS.Timeout | undefined;
   private evidenceTimer: NodeJS.Timeout | undefined;
   private readonly awaitingRedelivery = new Set<string>();
@@ -254,6 +283,11 @@ export class PendingManager {
     this.deps.watchSession?.(sessionId);
     const request = frame.request;
     if (isApproval) {
+      const callId = typeof request.callId === "string" ? request.callId : undefined;
+      const displayReason = typeof request.displayReason === "string" ? request.displayReason : undefined;
+      const expiresAt = typeof request.expiresAt === "number" ? request.expiresAt : undefined;
+      const recent = callId === undefined ? undefined : this.toolCalls.get(sessionId)?.find((entry) => entry.callId === callId);
+      const enriched = enrichFromToolArguments(recent?.arguments);
       const record: PendingRecord = {
         pendingId: this.nextPendingId(),
         kind: "approval",
@@ -261,9 +295,13 @@ export class PendingManager {
         sessionId,
         agentId: frame.agentId,
         toolName: typeof request.toolName === "string" ? request.toolName : undefined,
-        callId: typeof request.callId === "string" ? request.callId : undefined,
+        callId,
         reason: typeof request.reason === "string" ? request.reason : undefined,
+        displayReason,
+        commandText: enriched.commandText,
+        diffText: enriched.diffText,
         createdAt: this.now(),
+        expiresAt,
         answerable: true,
         settleState: "pending",
         lastGeneration: this.ownerGeneration,
@@ -571,6 +609,8 @@ export class PendingManager {
         ...(record.callId === undefined ? {} : { callId: record.callId }),
         ...(record.reason === undefined ? {} : { reason: record.reason }),
         ...(record.displayReason === undefined ? {} : { displayReason: record.displayReason }),
+        ...(record.commandText === undefined ? {} : { commandText: record.commandText }),
+        ...(record.diffText === undefined ? {} : { diffText: record.diffText }),
         createdAt: record.createdAt,
         ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
         answerable: record.answerable,
@@ -645,8 +685,13 @@ export class PendingManager {
       return;
     }
     if (event.type === "tool/call") {
-      const data = event.data as { name?: unknown; callId?: unknown } | undefined;
-      if (data === undefined || data.name !== "ask_user_question" || typeof data.callId !== "string") return;
+      const data = event.data as { name?: unknown; callId?: unknown; arguments?: unknown } | undefined;
+      if (data === undefined || typeof data.callId !== "string") return;
+      const recent = this.toolCalls.get(sessionId) ?? [];
+      recent.push({ callId: data.callId, name: typeof data.name === "string" ? data.name : undefined, arguments: data.arguments, at: this.now() });
+      if (recent.length > 50) recent.shift();
+      this.toolCalls.set(sessionId, recent);
+      if (data.name !== "ask_user_question") return;
       const calls = this.askCalls.get(sessionId) ?? [];
       calls.push({ callId: data.callId, at: this.now(), used: false });
       if (calls.length > 50) calls.shift();
@@ -706,6 +751,8 @@ export class PendingManager {
         ...(record.callId === undefined ? {} : { callId: record.callId }),
         ...(record.reason === undefined ? {} : { reason: record.reason }),
         ...(record.displayReason === undefined ? {} : { displayReason: record.displayReason }),
+        ...(record.commandText === undefined ? {} : { commandText: record.commandText }),
+        ...(record.diffText === undefined ? {} : { diffText: record.diffText }),
         createdAt: record.createdAt,
         ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
         answerable: record.answerable,

@@ -85,6 +85,8 @@ export class GatewayDb {
         subject TEXT,
         detail  TEXT
       );
+      CREATE INDEX IF NOT EXISTS audit_by_at ON audit(at);
+      CREATE INDEX IF NOT EXISTS audit_by_kind ON audit(kind, at);
     `);
     }
     getGatewayId() {
@@ -98,16 +100,32 @@ export class GatewayDb {
     recordAudit(kind, actor = null, subject = null, detail = null) {
         this.db.prepare("INSERT INTO audit (at, kind, actor, subject, detail) VALUES (?, ?, ?, ?, ?)").run(Date.now(), kind, actor, subject, detail);
     }
+    listAudit(input = {}) {
+        const since = input.since ?? 0;
+        const limit = Math.min(Math.max(input.limit ?? 100, 1), 500);
+        if (input.kind) {
+            return this.db.prepare("SELECT id, at, kind, actor, subject, detail FROM audit WHERE at >= ? AND kind = ? ORDER BY at DESC LIMIT ?").all(since, input.kind, limit);
+        }
+        return this.db.prepare("SELECT id, at, kind, actor, subject, detail FROM audit WHERE at >= ? ORDER BY at DESC LIMIT ?").all(since, limit);
+    }
+    pruneAudit(olderThanMs) {
+        const cutoff = Date.now() - olderThanMs;
+        const res = this.db.prepare("DELETE FROM audit WHERE at < ?").run(cutoff);
+        return Number(res.changes ?? 0);
+    }
     // --- Hosts ---
     registerHost(host) {
         const existing = this.getHost(host.hostId);
         const now = Date.now();
         if (existing) {
+            if (existing.host_pubkey !== host.hostPubKey) {
+                throw new Error("host-key-mismatch");
+            }
             this.db.prepare(`
         UPDATE hosts
-        SET name = ?, platform = ?, host_pubkey = ?, dsh_version = ?, bridge_version = ?, last_seen_at = ?
+        SET name = ?, platform = ?, dsh_version = ?, bridge_version = ?, last_seen_at = ?
         WHERE host_id = ?
-      `).run(host.name, host.platform, host.hostPubKey, host.dshVersion ?? null, host.bridgeVersion ?? null, now, host.hostId);
+      `).run(host.name, host.platform, host.dshVersion ?? null, host.bridgeVersion ?? null, now, host.hostId);
         }
         else {
             this.db.prepare(`

@@ -4,8 +4,11 @@ import {
   type AuthSyncResFrame,
   type LinkCloseFrame,
   type LinkFrameFrame,
+  type LinkRevalidateResFrame,
   type UplinkHelloFrame,
 } from "@dsh-mobile/protocol";
+import { hashToken } from "./db.ts";
+import { timingSafeEqualString } from "./credentials.ts";
 import type { GatewayDb } from "./db.ts";
 import type { GatewayRouter } from "./router.ts";
 import type { UplinkClient } from "./types.ts";
@@ -14,15 +17,18 @@ export class UplinkHandler {
   private readonly db: GatewayDb;
   private readonly router: GatewayRouter;
   private readonly gatewayId: string;
+  private readonly workerCredentialHash: string;
 
   constructor(
     db: GatewayDb,
     router: GatewayRouter,
-    gatewayId: string
+    gatewayId: string,
+    workerCredential: string,
   ) {
     this.db = db;
     this.router = router;
     this.gatewayId = gatewayId;
+    this.workerCredentialHash = hashToken(workerCredential);
   }
 
   handleConnection(ws: WebSocket): void {
@@ -37,19 +43,30 @@ export class UplinkHandler {
       }
     }, 10000);
 
+    ws.on("error", () => {
+      try {
+        ws.close(4007, "socket-error");
+      } catch {
+        // ignore
+      }
+    });
+
     ws.on("message", (raw: Buffer | string) => {
       try {
         const text = typeof raw === "string" ? raw : raw.toString("utf8");
         const frame = JSON.parse(text);
 
-        // Ping/Pong
         if (frame.t === "ping") {
           ws.send(JSON.stringify({ t: "pong", at: Date.now() }));
           if (client) client.lastPingAt = Date.now();
           return;
         }
 
-        // 1. Initial uplink/hello
+        if (frame.t === "pong") {
+          if (client) client.lastPingAt = Date.now();
+          return;
+        }
+
         if (!client) {
           if (frame.t !== "uplink/hello") {
             ws.close(4003, "expected-uplink-hello");
@@ -61,27 +78,53 @@ export class UplinkHandler {
           }
 
           const hello = frame as UplinkHelloFrame;
-          if (!hello.hostId || !hello.hostPubKey || !hello.hostName) {
+          if (!hello.hostId || !hello.hostPubKey || !hello.hostName || !hello.workerCredential) {
             ws.close(4003, "malformed-hello");
             return;
           }
 
-          // Check revocation
+          if (!timingSafeEqualString(hashToken(hello.workerCredential), this.workerCredentialHash)) {
+            this.db.recordAudit("uplink/bad-credential", hello.hostId, null, null);
+            ws.close(4003, "bad-worker-credential");
+            return;
+          }
+
           const existing = this.db.getHost(hello.hostId);
           if (existing && existing.revoked_at !== null) {
             ws.close(4001, "host-revoked");
             return;
           }
 
-          // Register or update host in db
-          this.db.registerHost({
-            hostId: hello.hostId,
-            name: hello.hostName,
-            platform: hello.platform ?? "unknown",
-            hostPubKey: hello.hostPubKey,
-            dshVersion: hello.dshVersion,
-            bridgeVersion: hello.bridgeVersion,
-          });
+          if (!existing) {
+            if (!hello.enrollCode) {
+              ws.close(4003, "enroll-code-required");
+              return;
+            }
+            const claim = this.db.claimJoinCode(hello.enrollCode, hello.hostId);
+            if (!claim.ok || claim.purpose !== "host-enroll") {
+              this.db.recordAudit("uplink/enroll-failed", hello.hostId, claim.reason ?? "unknown", null);
+              ws.close(4003, "enroll-code-invalid");
+              return;
+            }
+          }
+
+          try {
+            this.db.registerHost({
+              hostId: hello.hostId,
+              name: hello.hostName,
+              platform: hello.platform ?? "unknown",
+              hostPubKey: hello.hostPubKey,
+              dshVersion: hello.dshVersion,
+              bridgeVersion: hello.bridgeVersion,
+            });
+          } catch (err) {
+            if ((err as Error).message === "host-key-mismatch") {
+              this.db.recordAudit("uplink/host-key-mismatch", hello.hostId, null, null);
+              ws.close(4003, "host-key-mismatch");
+              return;
+            }
+            throw err;
+          }
 
           client = {
             ws,
@@ -99,22 +142,18 @@ export class UplinkHandler {
 
           this.router.registerUplink(client);
 
-          // Reply uplink/hello_ok
           ws.send(JSON.stringify(makeUplinkHelloOk({
             gateway: { id: this.gatewayId, version: "0.1.0" },
           })));
 
-          // Request auth/sync immediately
           ws.send(JSON.stringify({ t: "auth/sync", op: "req" }));
           return;
         }
 
-        // 2. Handshake complete; handle sync or link frames
         if (frame.t === "auth/sync" && frame.op === "res") {
           const sync = frame as AuthSyncResFrame;
           if (Array.isArray(sync.bindings)) {
             for (const b of sync.bindings) {
-              // Ensure device exists
               if (b.deviceId && b.devicePubKey) {
                 this.db.registerDevice({
                   deviceId: b.deviceId,
@@ -122,7 +161,6 @@ export class UplinkHandler {
                   devicePubKey: b.devicePubKey,
                 });
               }
-              // Upsert binding
               this.db.upsertBinding({
                 bindingId: b.bindingId,
                 hostId: client.hostId,
@@ -136,9 +174,16 @@ export class UplinkHandler {
           if (Array.isArray(sync.revokedBindings)) {
             for (const bId of sync.revokedBindings) {
               this.db.revokeBinding(bId);
+              this.router.closeLinksForBinding(bId);
             }
           }
           client.authSynced = true;
+          return;
+        }
+
+        if (frame.t === "link/revalidate" && frame.op === "res") {
+          const res = frame as LinkRevalidateResFrame;
+          this.router.handleRevalidateRes(res);
           return;
         }
 
@@ -154,7 +199,6 @@ export class UplinkHandler {
           return;
         }
       } catch (err) {
-        // malformed frame
         try {
           ws.close(4007, "bad-frame");
         } catch {
