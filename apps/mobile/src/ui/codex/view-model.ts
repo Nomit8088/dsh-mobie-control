@@ -24,6 +24,8 @@ export interface HostChipSource {
   hostId: string;
   hostName: string;
   revoked: boolean;
+  /** Gateway presence for a host that is not the active connection. */
+  online?: boolean;
   revokedReason?: string;
 }
 
@@ -65,10 +67,12 @@ export function buildDeviceChips(
       label: host.hostName.toUpperCase(),
       scope: "host" as const,
       selected: options.scope === host.hostId,
-      state: chipStateFor(options.phase, {
-        isCurrentHost: host.hostId === options.currentHostId,
-        revoked: false,
-      }),
+      state: host.hostId !== options.currentHostId && host.online === true
+        ? "online" as const
+        : chipStateFor(options.phase, {
+            isCurrentHost: host.hostId === options.currentHostId,
+            revoked: false,
+          }),
     }));
   return [all, ...perHost];
 }
@@ -89,9 +93,16 @@ export function emptySessionCopy(hostName: string | undefined): string {
   return `「${hostName}」上暂无会话，点击右上角新建，或在下方直接发送指令。`;
 }
 
-/** Composer placeholder mirrors ChatGPT's "问问 Codex". */
+/**
+ * Composer placeholder.
+ *
+ * Empty while connected: the capsule already sits under a visible send control
+ * and the input carries its own accessibility label, so a prompt phrase inside
+ * the box is noise. Offline keeps the message, because there the reason you
+ * cannot type is worth stating.
+ */
 export function composerPlaceholder(phase: ConnectionPhase): string {
-  return phase.kind === "ready" ? "问问 Codex" : "连接电脑后可发送指令";
+  return phase.kind === "ready" ? "" : "连接电脑后可发送指令";
 }
 
 /** Headline count line under the session section, e.g. "1 运行中". */

@@ -15,6 +15,8 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 
 import type { ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { clampText, formatClock } from "../../store/logic.ts";
+import type { AvatarState } from "../brand/avatar-state.ts";
+import { ReplySignature } from "../brand/WhaleAvatar.tsx";
 import { parseMarkdownBlocks, summarizeToolArgs } from "./markdown.ts";
 import { CodexSheet } from "./Sheet.tsx";
 import { GearIcon, StopIcon } from "./icons.tsx";
@@ -45,11 +47,11 @@ export function UserBubble({
         marginVertical: metrics.space.xs,
         paddingHorizontal: metrics.space.lg,
         paddingVertical: metrics.space.md,
-        borderRadius: 18,
-        borderBottomRightRadius: 4,
-        backgroundColor: colors.bgRow,
+        borderRadius: 22,
+        borderBottomRightRadius: 6,
+        backgroundColor: colors.accentSoft,
         borderWidth: 1,
-        borderColor: colors.borderStrong,
+        borderColor: colors.border,
         gap: 4,
       }}
     >
@@ -264,10 +266,16 @@ export function AssistantBubble({
   text: rawText,
   time,
   truncated,
+  signature,
 }: {
   text: string;
   time?: number;
   truncated?: boolean;
+  /**
+   * Live agent state. When supplied, the bubble carries the whale signature
+   * (avatar + product name + state) instead of an anonymous reply.
+   */
+  signature?: AvatarState;
 }) {
   const colors = useCodexColors();
   const blocks = parseMarkdownBlocks(rawText);
@@ -288,6 +296,7 @@ export function AssistantBubble({
         gap: metrics.space.sm,
       }}
     >
+      {signature === undefined ? null : <ReplySignature state={signature} size={20} style={{ marginBottom: 2 }} />}
       {blocks.map((block, index) => {
         if (block.type === "code") {
           return (

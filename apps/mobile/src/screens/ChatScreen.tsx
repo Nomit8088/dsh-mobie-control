@@ -8,8 +8,8 @@
  * 4. FlatList inverted pagination: Smooth pull-older-history on scroll to top.
  * 5. ChatGPT / Codex visual style: Neutral monochrome, flat, hairline accents.
  */
-import { useMemo, useState } from "react";
-import { FlatList, KeyboardAvoidingView, Platform, Pressable, StatusBar, Text, TextInput, View } from "react-native";
+import { useEffect, useMemo, useState } from "react";
+import { AppState, FlatList, KeyboardAvoidingView, Platform, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
 import type { ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
@@ -24,11 +24,15 @@ import {
   ToolDetailSheet,
   UserBubble,
 } from "../ui/codex/ChatMessageViews.tsx";
+import { DshSessionConfig } from "../ui/codex/DshControlPanel.tsx";
+import { SessionMetricsBar } from "../ui/codex/DshControls.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { ChevronLeftIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { COMPOSER_CLEARANCE, metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { avatarStateFor, type AvatarState } from "../ui/brand/avatar-state.ts";
+import { ReplySignature, WhaleAvatar } from "../ui/brand/WhaleAvatar.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
@@ -111,6 +115,32 @@ export function ChatScreen() {
   const renameSession = useAppStore((state) => state.renameSession);
 
   const [command, setCommand] = useState("");
+  const [composerHeight, setComposerHeight] = useState(COMPOSER_CLEARANCE);
+  const refreshSessionMetrics = useAppStore((state) => state.refreshSessionMetrics);
+  const refreshSessionSettings = useAppStore((state) => state.refreshSessionSettings);
+  const currentHostId = useAppStore((state) => state.currentHostId);
+  const workspaces = useAppStore((state) => state.workspaces);
+  const sessionWorkspaceId = useAppStore((state) => state.sessions.find((item) => item.sessionId === state.activeSessionId)?.workspaceId);
+  const workspaceLabel = workspaces?.items.find((item) => item.workspaceId === sessionWorkspaceId)?.title ?? "未分组";
+  const sessionSettings = useAppStore((state) => state.sessionSettings);
+  const catalog = useAppStore((state) => state.controlCatalog);
+  const projectedPreset = typeof chat?.projections?.agentPreset === "string" ? chat.projections.agentPreset : undefined;
+  const presetId = sessionSettings?.sessionId === activeSessionId ? sessionSettings.preset ?? projectedPreset : projectedPreset;
+  const preset = catalog?.presets.find((item) => item.id === presetId);
+  const presetLabel = preset?.label ?? presetId ?? "未提供";
+  useEffect(() => {
+    if (phase.kind !== "ready" || activeSessionId === null) return;
+    let active = true;
+    const refresh = () => {
+      if (!active || AppState.currentState !== "active") return;
+      void refreshSessionMetrics();
+      void refreshSessionSettings();
+    };
+    refresh();
+    const timer = setInterval(refresh, 5000);
+    const subscription = AppState.addEventListener("change", (next) => { if (next === "active") refresh(); });
+    return () => { active = false; clearInterval(timer); subscription.remove(); };
+  }, [phase.kind, activeSessionId, currentHostId, refreshSessionMetrics, refreshSessionSettings]);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [selectedTool, setSelectedTool] = useState<ChatToolItem | null>(null);
@@ -133,6 +163,28 @@ export function ChatScreen() {
 
   const isGenerating = chat?.streaming !== undefined;
   const hasMore = chat?.hasMore ?? false;
+
+  /**
+   * Live avatar state for the assistant identity: offline outranks everything,
+   * then anything waiting on the user, then what the agent is doing right now.
+   */
+  const avatarState = useMemo(() => {
+    const kinds = activePending
+      .map((card) =>
+        card.kind === "approval" ? ("approval" as const) : card.kind === "question" ? ("question" as const) : null,
+      )
+      .filter((kind): kind is "approval" | "question" => kind !== null);
+    const streaming = chat?.streaming;
+    const reasoningNow = (streaming?.reasoningText ?? "").trim().length > 0;
+    const writingNow = (streaming?.text ?? "").trim().length > 0;
+    return avatarStateFor({
+      online: phase.kind === "ready",
+      pendingKinds: kinds,
+      streaming: writingNow,
+      // While the agent reasons but has written nothing yet, it is thinking.
+      reasoning: reasoningNow && !writingNow,
+    });
+  }, [activePending, phase.kind, chat]);
 
   async function handleBack(): Promise<void> {
     await closeSession();
@@ -165,9 +217,10 @@ export function ChatScreen() {
           flexDirection: "row",
           alignItems: "center",
           paddingHorizontal: metrics.space.lg,
-          paddingVertical: metrics.space.sm,
+          paddingVertical: metrics.space.md,
+          backgroundColor: colors.bgElevated,
           borderBottomWidth: 1,
-          borderBottomColor: colors.hairline,
+          borderBottomColor: colors.border,
           gap: metrics.space.md,
         }}
       >
@@ -186,8 +239,10 @@ export function ChatScreen() {
             {title ?? "会话"}
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {/* The avatar doubles as the live agent indicator for this session. */}
+            <WhaleAvatar state={avatarState} size={18} variant="disc" />
             <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
-              {phaseLabel(phase)}
+              {avatarState.label} · {phaseLabel(phase)}
             </Text>
             {isGenerating ? <Badge label="生成中…" tone="running" /> : null}
           </View>
@@ -218,6 +273,8 @@ export function ChatScreen() {
         </Pressable>
       </View>
 
+      <SessionMetricsBar key={`${currentHostId}:${activeSessionId}`} {...(chat?.metrics ?? {})} workspaceLabel={workspaceLabel}
+        presetLabel={presetLabel} presetDescription={preset?.description} />
       <ProgressStrip todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
 
       <KeyboardAvoidingView
@@ -232,7 +289,7 @@ export function ChatScreen() {
           contentContainerStyle={{
             paddingHorizontal: metrics.space.lg,
             paddingTop: metrics.space.md,
-            paddingBottom: COMPOSER_CLEARANCE,
+            paddingBottom: composerHeight,
           }}
           onEndReachedThreshold={0.25}
           onEndReached={() => {
@@ -290,7 +347,7 @@ export function ChatScreen() {
               );
             }
 
-            return <ChatItemView item={row.item} onOpenTool={setSelectedTool} />;
+            return <ChatItemView item={row.item} onOpenTool={setSelectedTool} avatarState={avatarState} />;
           }}
         />
 
@@ -303,6 +360,8 @@ export function ChatScreen() {
           onMic={() => void handleSend("steer")}
           placeholder={isGenerating ? "追加指令（排队执行）…" : "发送消息…"}
           sending={sending}
+          accessory={<DshSessionConfig mode="session" />}
+          onHeightChange={setComposerHeight}
           bottomInset={BOTTOM_INSET}
         />
       </KeyboardAvoidingView>
@@ -406,16 +465,26 @@ export function ChatScreen() {
 function ChatItemView({
   item,
   onOpenTool,
+  avatarState,
 }: {
   item: ChatItem;
   onOpenTool: (tool: ChatToolItem) => void;
+  /** Live agent state, shown as the reply's signature. */
+  avatarState: AvatarState;
 }) {
   const colors = useCodexColors();
   switch (item.kind) {
     case "user":
       return <UserBubble text={item.text} time={item.time} truncated={item.truncated} />;
     case "assistant":
-      return <AssistantBubble text={item.text} time={item.time} truncated={item.truncated} />;
+      return (
+        <AssistantBubble
+          text={item.text}
+          time={item.time}
+          truncated={item.truncated}
+          signature={avatarState}
+        />
+      );
     case "tool":
       return <ToolCallPill item={item as ChatToolItem} onPress={onOpenTool} />;
     case "notice":

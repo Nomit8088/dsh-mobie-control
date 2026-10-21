@@ -65,6 +65,22 @@ test("selecting a host marks exactly one chip", () => {
   assert.equal(chips[0].selected, false);
 });
 
+test("device rail preserves gateway presence without masking current reconnect state", () => {
+  const chips = buildDeviceChips([
+    { hostId: "h_1", hostName: "nomit", revoked: false, online: true },
+    { hostId: "h_2", hostName: "daisy", revoked: false, online: true },
+    { hostId: "h_3", hostName: "offline", revoked: false, online: false },
+    { hostId: "h_4", hostName: "revoked", revoked: true, online: true },
+  ], {
+    scope: "h_1", currentHostId: "h_1",
+    phase: { kind: "reconnecting", attempt: 1, nextRetryInMs: 1000 },
+  });
+  assert.deepEqual(chips.slice(1).map(({ id, state }) => [id, state]), [
+    ["h_1", "reconnecting"], ["h_2", "online"], ["h_3", "offline"],
+  ]);
+  assert.deepEqual(chips.filter((chip) => chip.selected).map((chip) => chip.id), ["h_1"]);
+});
+
 test("session search matches title and cwd, case-insensitively", () => {
   const sessions = [
     { sessionId: "s_1", title: "Refactor Control Surface", cwd: "D:\\dev\\dsh-mobie-control" },
@@ -81,7 +97,9 @@ test("session search matches title and cwd, case-insensitively", () => {
 test("empty/offline copy and composer placeholder follow the connection", () => {
   assert.match(emptySessionCopy("NOMIT"), /NOMIT/);
   assert.equal(emptySessionCopy(undefined), "电脑端暂无会话。");
-  assert.equal(composerPlaceholder({ kind: "ready", generation: 1, hostBootId: "b", since: 0 }), "问问 Codex");
+  // Connected: no prompt phrase in the box at all.
+  assert.equal(composerPlaceholder({ kind: "ready", generation: 1, hostBootId: "b", since: 0 }), "");
+  // Offline keeps the explanation, because that is why typing is disabled.
   assert.equal(composerPlaceholder({ kind: "offline" }), "连接电脑后可发送指令");
 });
 

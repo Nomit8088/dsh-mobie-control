@@ -1,7 +1,7 @@
 /**
- * Floating bottom composer: the ChatGPT-style capsule with "+", the input
- * ("问问 Codex"), and the send arrow / microphone action.
+ * Slim floating Codex command capsule with quick actions and send control.
  */
+import type { ReactNode } from "react";
 import { Pressable, TextInput, View } from "react-native";
 
 import { ArrowUpIcon, MicIcon, PlusIcon } from "./icons.tsx";
@@ -17,6 +17,8 @@ export function CodexComposer({
   sending,
   disabled,
   bottomInset,
+  accessory,
+  onHeightChange,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -27,12 +29,15 @@ export function CodexComposer({
   sending?: boolean;
   disabled?: boolean;
   bottomInset: number;
+  accessory?: ReactNode;
+  onHeightChange?: (height: number) => void;
 }) {
   const colors = useCodexColors();
   const hasText = value.trim().length > 0;
   return (
     <View
       pointerEvents="box-none"
+      onLayout={(event) => onHeightChange?.(event.nativeEvent.layout.height + metrics.space.lg)}
       style={{
         position: "absolute",
         left: 0,
@@ -43,9 +48,10 @@ export function CodexComposer({
         paddingTop: metrics.space.sm,
       }}
     >
+      {accessory === undefined ? null : <View style={{ marginHorizontal: -metrics.space.lg, paddingBottom: metrics.space.sm, backgroundColor: colors.bg }}>{accessory}</View>}
       <View
         style={{
-          height: 54,
+          minHeight: 56,
           borderRadius: metrics.radius.capsule,
           backgroundColor: colors.capsule,
           borderWidth: 1,
@@ -53,6 +59,8 @@ export function CodexComposer({
           flexDirection: "row",
           alignItems: "center",
           paddingHorizontal: metrics.space.sm + 2,
+          paddingVertical: metrics.space.xs,
+          gap: 2,
         }}
       >
         <Pressable
@@ -61,7 +69,7 @@ export function CodexComposer({
           onPress={onPlus}
           hitSlop={6}
           style={({ pressed }) => [
-            { width: 36, height: 36, borderRadius: 18, backgroundColor: colors.bgPill, alignItems: "center", justifyContent: "center" },
+            { minWidth: 44, minHeight: 44, borderRadius: 22, backgroundColor: colors.bgPill, alignItems: "center", justifyContent: "center" },
             pressed ? { opacity: 0.65 } : null,
           ]}
         >
@@ -78,7 +86,7 @@ export function CodexComposer({
           returnKeyType="send"
           editable={!disabled}
           multiline={false}
-          style={{ flex: 1, height: 44, color: colors.text, fontSize: metrics.font.body, paddingHorizontal: metrics.space.md }}
+          style={{ flex: 1, minWidth: 0, minHeight: 44, color: colors.text, fontSize: metrics.font.body, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm }}
         />
 
         {hasText ? (
@@ -91,9 +99,9 @@ export function CodexComposer({
             hitSlop={6}
             style={({ pressed }) => [
               {
-                width: 36,
-                height: 36,
-                borderRadius: 18,
+                minWidth: 44,
+                minHeight: 44,
+                borderRadius: 22,
                 backgroundColor: colors.text,
                 alignItems: "center",
                 justifyContent: "center",
@@ -111,7 +119,7 @@ export function CodexComposer({
             onPress={onMic}
             hitSlop={6}
             style={({ pressed }) => [
-              { width: 36, height: 36, alignItems: "center", justifyContent: "center" },
+              { minWidth: 44, minHeight: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
               pressed ? { opacity: 0.6 } : null,
             ]}
           >

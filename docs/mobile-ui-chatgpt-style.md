@@ -1,22 +1,28 @@
 # 移动端控制界面视觉规范（ChatGPT / Codex 风格）
 
 > 参考：OpenAI ChatGPT 手机版主界面（用户提供的 1200x2670 截图）。
-> 目标：**只做「手机控制电脑」这一面**——不实现聊天阅读/输入体验，只把
-> 「电脑在线状态、待处理审批/提问、会话控制、指令下发」按 ChatGPT 的视觉语言重做。
+> 目标：以「手机控制电脑」为首页主线，显示电脑在线状态、待处理审批/提问、
+> 会话列表与新建任务输入；点击会话后进入已有的聊天详情页继续任务。
+> 2026-10-20 用户明确选择 ChatGPT 的 Codex 远程控制页作为逻辑与风格参考；
+> 移除此前新增的彩色工作台口号、统计卡片、会话图标底块和装饰性投影。
 > 旧的新拟物（Neumorphism）皮肤（见 git 历史里的 docs/mobile-ui-style.md）已弃用。
 
 ## 1. 结构对照（截图 -> 实现）
 
 | 截图元素 | 实现位置 |
 |---|---|
-| 顶栏 菜单 / "Codex" + chevron / 搜索 | src/ui/codex/AppBar.tsx -> CodexAppBar |
+| 顶栏 菜单 / 鲸鱼娘头像（纯图标）/ 搜索 | src/ui/codex/AppBar.tsx -> CodexAppBar（`avatar`）+ src/ui/brand/WhaleAvatar.tsx（`variant="plain"`） |
 | 搜索输入条 | CodexSearchBar（同一文件） |
 | 横向设备胶囊：全部 / 圆点+电脑名 / 添加电脑 | CodexChipRail + src/ui/codex/view-model.ts#buildDeviceChips |
 | 灰色说明句「连接到你的电脑，以加载最近的对话串。」 | CodexControlScreen 离线分区 |
 | 「无法连接 · NOMIT / DAISY」列表行 | CodexControlScreen 离线分区（ListRow） |
-| 底部悬浮胶囊：+ / 问问 Codex / 麦克风或发送 | src/ui/codex/Composer.tsx |
-| 滑出侧栏（左上菜单） | src/ui/codex/Sheet.tsx -> Drawer |
-| 底部弹层（标题切换、快速操作、快捷控制） | CodexSheet + SheetRow |
+| 底部悬浮胶囊：+ / 空输入框 / 麦克风或发送 | src/ui/codex/Composer.tsx |
+| 滑出侧栏（左上菜单） | src/ui/codex/Sheet.tsx -> Drawer（`brand` 槽位放锁标） |
+| 底部弹层（快速操作、快捷控制） | CodexSheet + SheetRow |
+| 助手回复署名（头像 + 产品名 + 实时状态） | src/ui/brand/WhaleAvatar.tsx -> ReplySignature |
+
+参考截图的产品名是 OpenAI 的 "Codex"，而本 App 控制的是 DeepSeek Harness。
+所有出现产品名的位置都换成 DSH 自己的品牌资产，规则见 §6。
 
 ## 2. 颜色与形状
 
@@ -38,7 +44,10 @@
 - 会话行：标题 + 运行中/当前徽标 + 「刚刚 · …/目录」，右侧细箭头。
 - 待处理卡：审批只有「允许一次 / 拒绝」两种答案；提交中不等于成功（协议 7.5）。
 - 底部胶囊：有文字时右侧变发送箭头，无文字时是麦克风（快捷控制）。
-- 指令发送走 session/steer；未选中会话时自动新建或挂到最近会话。
+- 首页输入始终先创建并打开一个新会话，再发送 `queue` 指令；不会自动选最近会话并打断它。
+- 新建失败、订阅失败或创建过程中切换电脑时，不发送指令；已有会话从列表进入，在聊天详情页继续。
+- 设备胶囊选择具体电脑时切换连接；再次选择当前离线电脑会重连。非当前电脑的已知网关在线状态保留。
+- 「全部」表示显示全部配对电脑；当前协议一次订阅一台电脑，会话与输入明确归属于当前连接的电脑，不宣称跨电脑汇总。
 
 ## 4. 可访问性
 
@@ -157,7 +166,99 @@ adb shell am start -n dev.dshmobile.app/.MainActivity
 `apps/mobile/test/ui.codex-text-color.test.mjs` 扫描源码兜底（已纳入 `pnpm test:mobile`）。
 两条防线都做过「故意写错 → 确认报错」的验证。
 
-## 6. 与旧皮肤的差异（为什么删掉这些文件）
+## 6. 品牌资产（DSH 鲸鱼标记 / 锁标 / 鲸鱼娘）
+
+参考截图的顶栏、侧栏标题和助手署名原样叫 "Codex"，在 DSH 上会造成"这是另一个
+产品"的割裂感。三处已按 DSH 品牌替换：
+
+| 位置 | 替换为 | 组件 |
+|---|---|---|
+| 首页顶栏标题（原 "Codex"） | 鲸鱼娘头像**纯图标**（无状态环/徽标/文字） | `WhaleAvatar variant="plain"` + `CodexAppBar avatar` |
+| 侧栏（抽屉）标题（原 "Codex"） | `deepseek` `HARNESS` 官方锁标 | `BrandLockup` + `Drawer brand` |
+| 助手回复署名（原 "Codex" 文字） | 鲸鱼娘头像（带状态环）+ DeepSeek Harness + 实时状态 | `ReplySignature` |
+| 输入框占位「问问 Codex」 | 直接**去掉**，不换成任何提示语 | `viewModel#composerPlaceholder` |
+
+顶栏是**纯图标**：只有一个角色头像，没有状态环、没有徽标、没有产品名文字，也没有下拉箭头——
+`CodexAppBar` 在有 `avatar` 时直接不渲染标题文字。头像是**静态展示**，不可点击：
+切换电脑由下方设备胶囊承担（`全部` / 各电脑），顶栏再放一个入口只是重复，而且去掉箭头后
+会变成"看不见的可点击区域"（点头像莫名弹出面板），所以整个 `onTitlePress` 与对应弹层都已移除。
+
+头像有两种变体，按位置选择：
+
+| 变体 | 外观 | 用在哪 |
+|---|---|---|
+| `plain`（默认） | 透明背景的纯角色图 | 顶栏——角色本身就是产品标记 |
+| `disc` | 透明图 + 强调色圆环 + 状态徽标 | 聊天页顶栏、回复署名——这些位置要说明 agent 在干什么 |
+
+判据是"这个位置要不要表达状态"：顶栏问的是"这是什么 App"，所以纯图标；
+聊天里问的是"它现在在干嘛"，所以带环。头像 PNG 本身四角全透明，`plain` 直接用
+`resizeMode="contain"` 铺满，不会出现底色方块。
+
+首页无"当前会话"，顶栏头像按整机汇总：离线 > 任一代办待处理 > 任一 `session.running`；
+`running` 来自电脑端投影，不在这屏根据事件猜。
+
+官方鲸鱼标记（`BrandMark` 单体版）在顶栏改头像后已无使用，随该组件一并移除；
+矢量数据仍保留在 `dsh-brand-geometry.ts` 里供锁标和预览使用。
+
+### 资产来源与再生成
+
+`tools/brand-assets/build.mjs` 从**已安装的 DSH Web GUI 包**里提取官方矢量
+（`FISH_LOGO_PATH` 与 `BrandWordmark` 组件的 SVG path），而不是手抄或截图裁切：
+
+- `apps/mobile/src/ui/brand/dsh-brand-geometry.ts`：精确矢量数据（生成文件，勿手改）
+- `apps/mobile/assets/brand/brand-mark{,-invert}.png`：只为 `<Image>` 用的位图
+- `apps/mobile/assets/brand/brand-lockup{,-invert}.png`：同上
+- `apps/mobile/assets/brand/whale-maid.png`：来自 `coucou/design/avatars/bundle/png/whale-maid-256.png`
+
+```sh
+node tools/brand-assets/build.mjs            # 重新提取 + 重新栅格化
+node tools/brand-assets/inspect-source.mjs   # 查看上游组件结构（排查用）
+```
+
+注意点（踩过的坑）：
+
+- 截图必须传 `--default-background-color=00000000`，否则 Chrome 会把透明背景
+  合成成白底，深色主题下露出一块白方块；`trim()` 会拒绝全不透明的产物。
+- 鲸鱼标记在锁标里是**平移**进 `23.16 × 17.04` 的槽位，不是缩放。
+- HARNESS 徽章是"填充药丸 + 反色字形 + clipPath"三层，只画字形会得到白底白字。
+- `j_="M…"` 的正则必须停在 `";`：停在 `",` 会把后面的组件源码一起吞进路径。
+
+### 鲸鱼娘状态（动作设计）
+
+参考 `coucou/desktop/src/mochi/engine.ts` 的 `BOT_STATES`：桌宠用「眼睛形状 +
+染色 + 徽标 + 运动」表达 agent 状态。手机只有一个位图，所以保留颜色/徽标/运动三样，
+眼睛形状放弃。映射在 `apps/mobile/src/ui/brand/avatar-state.ts`：
+
+| 状态 | 触发条件 | 强调色 | 徽标 | 动作 | 周期 | 幅度 |
+|---|---|---|---|---|---|---|
+| 电脑未连接 | `phase !== ready` | 灰蓝 | 无 | 呼吸（最慢） | 6000ms | 3% |
+| 等待你确认 | 有 approval | 琥珀 | `!` | 弹跳（最急） | 1400ms | 7% |
+| 有提问待回答 | 有 question | 青 | `?` | 左右歪头 | 2800ms | ±5° |
+| 出错了 | 回合失败 | 红 | 圆点 | 颤抖 | 1600ms | 3% |
+| 正在检索 | 工具在读/搜 | 靛蓝 | `···` | 左右扫视 | 2600ms | 5% |
+| 正在思考 | 只有 reasoning | 紫 | `···` | 呼吸 | 3200ms | 2.5% |
+| 正在处理 | 有正文输出 | 蓝 | `···` | 呼吸（偏快） | 2400ms | 3.5% |
+| 已完成 | 上一回合成功结束 | 绿 | 圆点 | 弹一下 | 1200ms | 9% |
+| 空闲 | 其它 | 灰 | 无 | 呼吸 | 3600ms | 1.5% |
+
+**每个状态都在动**——静止的头像会让人以为渲染坏了。但幅度都压在 10% 以内（歪头 ≤8°），
+因为这些头像会在会话列表里反复出现；桌宠那种大动作属于刘海区，不适合滚动列表。
+
+**节奏本身就带语义**：周期越短越急。`等待确认(1400) < 完成(1200~) < 出错(1600) < 处理(2400)`
+`< 检索(2600) < 思考(3200) < 空闲(3600) < 睡着(6000)`。空闲比睡着快，因为"在等"是醒着的、
+"离线"才是睡着了——这条由测试守着，防止有人把两个周期写反。
+
+动作定义只有一份，在 `AVATAR_MOTION`（`apps/mobile/src/ui/brand/avatar-state.ts`）。
+App 用 `Animated` 播放，预览页把它当数据读进来生成 `--dur` / `--amp` 与 `motion-*` 类，
+CSS 的 `@keyframes` 只负责形状。改一处，两边同步。
+
+优先级写死在 `AVATAR_RULES` 列表里：**离线 > 待用户处理 > 正在进行 > 上次结果 > 空闲**。
+HTML 预览不能 import 这个模块（它是被序列化进页面的），所以预览拿到的也是这份
+规则列表并同样遍历；`ui.brand-avatar.test.mjs` 穷举 8 个布尔信号的全部 256 种组合，
+断言"App 的推导"与"预览的推导"结果一致，并校验动作字段能完整穿过 JSON 序列化。
+
+
+## 7. 与旧皮肤的差异（为什么删掉这些文件）
 
 - 删除 screens/HostsScreen.tsx / screens/SessionsScreen.tsx：
   两个页面合并为单一 CodexControlScreen（对应截图只有一屏 + 侧栏/弹层）。

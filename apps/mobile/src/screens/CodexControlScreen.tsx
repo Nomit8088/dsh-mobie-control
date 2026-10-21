@@ -15,18 +15,20 @@ import type { SessionSummary } from "@dsh-mobile/protocol";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import {
-  displayUrl,
   formatRelativeTime,
-  hostPlatformLabel,
   isPendingRespondable,
   phaseLabel,
   sessionTitle,
   sortPendingCards,
 } from "../store/logic.ts";
 import { useNow } from "../ui/hooks/useNow.ts";
+import { avatarStateFor } from "../ui/brand/avatar-state.ts";
+import { BrandLockup } from "../ui/brand/BrandLockup.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { CodexAppBar, CodexChipRail, CodexSearchBar, type DeviceChip } from "../ui/codex/AppBar.tsx";
+import { sendNewThreadCommand } from "../ui/codex/control-actions.ts";
+import { DshSessionConfig, DshWorkspaceBar } from "../ui/codex/DshControlPanel.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import {
   CameraIcon,
@@ -58,9 +60,6 @@ import {
   filterSessionsByWorkspace,
   groupSessionsByWorkspace,
   groupStartsCollapsed,
-  pendingCreateWorkspace,
-  UNGROUPED_KEY,
-  workspaceFilterOptions,
 } from "../store/workspaces.ts";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
@@ -81,8 +80,6 @@ export function CodexControlScreen() {
   const workspaces = useAppStore((state) => state.workspaces);
   const workspaceFilter = useAppStore((state) => state.workspaceFilter);
   const createWorkspaceId = useAppStore((state) => state.createWorkspaceId);
-  const setWorkspaceFilter = useAppStore((state) => state.setWorkspaceFilter);
-  const setCreateWorkspace = useAppStore((state) => state.setCreateWorkspace);
   const pendingLoading = useAppStore((state) => state.pendingLoading);
   const pending = useAppStore((state) => state.pending);
   const creatingSession = useAppStore((state) => state.creatingSession);
@@ -110,13 +107,11 @@ export function CodexControlScreen() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [switcherOpen, setSwitcherOpen] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
-  const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-  const [filterOpen, setFilterOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [micOpen, setMicOpen] = useState(false);
   const [command, setCommand] = useState("");
+  const [composerHeight, setComposerHeight] = useState(COMPOSER_CLEARANCE);
 
   const effectiveHostId = scope === "all" ? currentHostId : scope;
   const activeHost = hosts.find((row) => row.binding.hostId === effectiveHostId);
@@ -129,6 +124,7 @@ export function CodexControlScreen() {
           hostId: row.binding.hostId,
           hostName: row.binding.hostName,
           revoked: row.revoked,
+          online: row.online,
         })),
         { scope, currentHostId, phase },
       ),
@@ -147,14 +143,8 @@ export function CodexControlScreen() {
     [searchedSessions, workspaceFilter, workspaces],
   );
   const groups = useMemo(() => groupSessionsByWorkspace(visibleSessions, workspaces), [visibleSessions, workspaces]);
-  const filterOptions = useMemo(
-    () => workspaceFilterOptions(searchedSessions, workspaces).filter((option) => option.sessionCount > 0 || workspaceFilter.includes(option.key)),
-    [searchedSessions, workspaces, workspaceFilter],
-  );
   const grouped = workspaces !== null && workspaces.items.length > 0;
   const createTargetLabel = createWorkspaceLabel(createWorkspaceId, workspaces);
-  const createTarget = pendingCreateWorkspace(createWorkspaceId, workspaces);
-  const filterActive = workspaceFilter.length > 0;
 
   function isGroupCollapsed(key: string, memberCount: number): boolean {
     const explicit = collapsedGroups[key];
@@ -167,55 +157,37 @@ export function CodexControlScreen() {
     setCollapsedGroups((previous) => ({ ...previous, [key]: !current }));
   }
 
-  function toggleFilterKey(key: string): void {
-    const next = workspaceFilter.includes(key)
-      ? workspaceFilter.filter((candidate) => candidate !== key)
-      : [...workspaceFilter, key];
-    setWorkspaceFilter(next.length === 0 ? undefined : next);
-  }
-
   async function refreshAll(): Promise<void> {
     await Promise.all([refreshHosts(), refreshSessions(), refreshPending()]);
   }
 
   async function pickScope(next: DeviceChip): Promise<void> {
     setScope(next.scope === "all" ? "all" : next.id);
-    if (next.scope === "host" && next.id !== currentHostId) {
-      await selectHost(next.id);
+    if (next.scope === "host") {
+      setCommand("");
+      if (next.id !== currentHostId) await selectHost(next.id);
+      else if (!online) await connectCurrentHost();
     }
   }
 
   async function runCommand(): Promise<void> {
-    const trimmed = command.trim();
-    if (trimmed.length === 0) return;
-    if (phase.kind !== "ready") {
-      showToast("电脑未连接，无法发送指令", "warn");
-      return;
-    }
-    // A command needs a target session. When none is open, create one (empty
-    // host) or attach to the most recent session, then steer it.
-    if (store.getState().activeSessionId === null) {
-      if (sessions.length === 0) {
-        const created = await createSession();
-        if (!created) {
-          showToast("新建会话失败，指令未发送", "error");
-          return;
-        }
-      } else {
-        const latest = sessions[0];
-        if (latest === undefined) {
-          showToast("没有可用的会话", "warn");
-          return;
-        }
-        await openSession(latest.sessionId, sessionTitle(latest));
-      }
-    }
-    const sent = await sendChatMessage(trimmed, "steer");
-    if (sent) {
+    const result = await sendNewThreadCommand(command, {
+      getState: () => {
+        const state = store.getState();
+        return { ...state, routeName: state.routes.at(-1)?.name ?? "hosts" };
+      },
+      createSession,
+      sendChatMessage,
+    });
+    if (result === "sent") {
       setCommand("");
       showToast("指令已投递到电脑", "success");
-    } else {
-      showToast("指令发送失败，请重试", "error");
+    } else if (result === "offline") {
+      showToast("电脑未连接，无法发送指令", "warn");
+    } else if (result === "open_failed") {
+      showToast("新建或打开会话失败，指令未发送", "error");
+    } else if (result === "send_failed") {
+      showToast("指令发送失败，请在会话中重试", "error");
     }
   }
 
@@ -229,12 +201,33 @@ export function CodexControlScreen() {
 
   const runningLabel = runningSummary(sessions);
 
+  /**
+   * Live avatar state for the app bar.
+   *
+   * The home surface has no single active chat, so it summarises the whole
+   * phone: offline wins, then anything waiting on the user, then whether any
+   * session is still running. It never claims "working" from a stale fetch —
+   * `session.running` is a host projection, not an inference from this screen.
+   */
+  const appBarAvatar = useMemo(() => {
+    const kinds = actionable
+      .map((card) =>
+        card.kind === "approval" ? ("approval" as const) : card.kind === "question" ? ("question" as const) : null,
+      )
+      .filter((kind): kind is "approval" | "question" => kind !== null);
+    return avatarStateFor({
+      online: phase.kind === "ready",
+      pendingKinds: kinds,
+      streaming: sessions.some((session) => session.running === true),
+    });
+  }, [actionable, phase.kind, sessions]);
+
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
       <CodexAppBar
-        title="Codex"
+        title="DSH"
+        avatar={appBarAvatar}
         onMenu={() => setDrawerOpen(true)}
-        onTitlePress={() => setSwitcherOpen(true)}
         onSearch={() => setSearchOpen((prev) => !prev)}
       />
       {searchOpen ? (
@@ -248,10 +241,13 @@ export function CodexControlScreen() {
         />
       ) : null}
       <CodexChipRail chips={chips} onSelect={(chip) => void pickScope(chip)} onAdd={() => startPairingFlow()} />
+      <DshWorkspaceBar />
 
       <ScrollView
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingBottom: COMPOSER_CLEARANCE }}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingBottom: composerHeight, paddingTop: metrics.space.md }}
         refreshControl={
           <RefreshControl refreshing={sessionsLoading || pendingLoading} onRefresh={() => void refreshAll()} tintColor={colors.text} colors={[colors.text]} progressBackgroundColor={colors.bgElevated} />
         }
@@ -301,6 +297,18 @@ export function CodexControlScreen() {
         {/* Connected: remote-control feed */}
         {hosts.length > 0 && online ? (
           <>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`当前电脑 ${activeHost?.binding.hostName ?? "未知电脑"}，点击管理`}
+              onPress={() => navigate({ name: "host_settings" })}
+              style={{ paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md, flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}
+            >
+              <DotIcon size={7} color={colors.online} />
+              <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, flex: 1 })}>
+                {activeHost?.binding.hostName ?? "当前电脑"} · 已连接
+              </Text>
+              <ChevronRightIcon size={13} color={colors.textTertiary} />
+            </Pressable>
             {actionable.length > 0 ? (
               <View style={{ paddingTop: metrics.space.md }}>
                 <SectionHeader title={`待处理 · ${String(actionable.length)}`} tone="alert" />
@@ -324,41 +332,15 @@ export function CodexControlScreen() {
               trailing={
                 <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
                   {runningLabel === undefined ? null : <Badge label={runningLabel} tone="running" />}
-                  {grouped ? (
-                    <ActionButton
-                      label={filterActive ? `筛选 ${String(workspaceFilter.length)}` : "筛选"}
-                      size="sm"
-                      variant={filterActive ? "primary" : "secondary"}
-                      onPress={() => setFilterOpen(true)}
-                    />
-                  ) : null}
                   <ActionButton
                     label={creatingSession ? "创建中…" : "+ 新建"}
                     size="sm"
                     onPress={() => void createSession()}
                     disabled={creatingSession}
                   />
-                  {grouped ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`新建会话到 ${createTargetLabel}`}
-                      onPress={() => setWorkspacePickerOpen(true)}
-                      disabled={creatingSession}
-                      hitSlop={8}
-                      style={{ paddingVertical: 4, paddingHorizontal: 2 }}
-                    >
-                      <ChevronRightIcon size={14} color={colors.textTertiary} />
-                    </Pressable>
-                  ) : null}
                 </View>
               }
             />
-
-            {grouped ? (
-              <View style={{ paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.sm }}>
-                <Hint>新建会话将进入「{createTargetLabel}」</Hint>
-              </View>
-            ) : null}
 
             {visibleSessions.length === 0 ? (
               <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.md }}>
@@ -409,25 +391,6 @@ export function CodexControlScreen() {
               ))
             )}
 
-            <View style={{ paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.lg }}>
-              <Card style={{ gap: metrics.space.sm }}>
-                <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>当前电脑</Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-                  <DotIcon size={7} color={colors.online} />
-                  <Text style={text(metrics.font.body, { weight: "500", color: colors.text })}>
-                    {activeHost?.binding.hostName ?? "未知电脑"}
-                  </Text>
-                  <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{hostPlatformLabel(activeHost?.binding.platform ?? "")}</Text>
-                </View>
-                <Text style={text(metrics.font.tiny, { color: colors.textTertiary, mono: true })} numberOfLines={1}>
-                  {activeHost === undefined ? "" : displayUrl(activeHost.binding.wsUrl)}
-                </Text>
-                <View style={{ flexDirection: "row", gap: metrics.space.sm, paddingTop: metrics.space.xs }}>
-                  <ActionButton label="刷新" size="sm" onPress={() => void refreshAll()} />
-                  <ActionButton label="断开连接" size="sm" variant="danger" onPress={() => void disconnect()} />
-                </View>
-              </Card>
-            </View>
           </>
         ) : null}
 
@@ -437,14 +400,15 @@ export function CodexControlScreen() {
             <View style={{ paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.lg }}>
               <Hint>连接到你的电脑，以加载最近的对话串。</Hint>
             </View>
-            {hosts.map((row) => {
+            {hosts.filter((row) => scope === "all" || row.binding.hostId === scope).map((row) => {
               const isCurrent = row.binding.hostId === currentHostId;
               return (
                 <ListRow
                   key={row.binding.hostId}
                   accessibilityLabel={`${row.online ? "在线" : "无法连接"} · ${row.binding.hostName}，点击连接`}
                   onPress={() => {
-                    if (!isCurrent) void selectHost(row.binding.hostId);
+                    if (row.revoked) startPairingFlow();
+                    else if (!isCurrent) void selectHost(row.binding.hostId);
                     else void connectCurrentHost();
                   }}
                 >
@@ -476,7 +440,7 @@ export function CodexControlScreen() {
             <View style={{ paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.lg }}>
               <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
                 <PlusIcon size={16} color={colors.textSecondary} />
-                <Text style={text(14, { color: colors.textSecondary })}>电脑不在线？确认 DSH 与 bridge 已启动，且手机与电脑在同一网络。</Text>
+                <Text style={text(14, { color: colors.textSecondary, flex: 1, lineHeight: 22 })}>电脑不在线？确认 DSH 与 bridge 已启动，且手机与电脑在同一网络。</Text>
               </Card>
             </View>
           </View>
@@ -490,7 +454,10 @@ export function CodexControlScreen() {
         onPlus={() => setPlusOpen(true)}
         onMic={() => setMicOpen(true)}
         placeholder={composerPlaceholder(phase)}
-        sending={sending}
+        accessory={<DshSessionConfig mode="new" />}
+        onHeightChange={setComposerHeight}
+        sending={sending || creatingSession}
+        disabled={!online || creatingSession || sending}
         bottomInset={BOTTOM_INSET}
       />
 
@@ -498,7 +465,8 @@ export function CodexControlScreen() {
       <Drawer
         visible={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        title="Codex 控制台"
+        brand={<BrandLockup size={17} />}
+        title="DSH 控制台"
         subtitle="DeepSeek Harness 远程控制"
         footer={<Text style={text(metrics.font.micro, { color: colors.textFaint, textAlign: "center" })}>DSH Mobile · v{appVersion ?? "0.2.1"}</Text>}
       >
@@ -535,29 +503,6 @@ export function CodexControlScreen() {
         ) : null}
       </Drawer>
 
-      {/* Title switcher */}
-      <CodexSheet visible={switcherOpen} onClose={() => setSwitcherOpen(false)} title="选择控制对象" subtitle="切换电脑或查看全部状态" bottomInset={BOTTOM_INSET}>
-        <SheetRow
-          title="全部电脑"
-          note="汇总所有配对电脑的待处理项与会话"
-          selected={scope === "all"}
-          onPress={() => { setSwitcherOpen(false); setScope("all"); }}
-        />
-        {hosts.map((row) => (
-          <SheetRow
-            key={row.binding.hostId}
-            icon={<LaptopIcon size={17} color={colors.textSecondary} />}
-            title={row.binding.hostName}
-            note={row.binding.hostId === currentHostId && online ? "当前已连接" : row.online ? "在线 / 点击连接" : "离线 / 点击连接"}
-            selected={scope === row.binding.hostId}
-            onPress={() => {
-              setSwitcherOpen(false);
-              void pickScope({ id: row.binding.hostId, label: row.binding.hostName, scope: "host", selected: true, state: "offline" });
-            }}
-          />
-        ))}
-      </CodexSheet>
-
       {/* Quick actions */}
       <CodexSheet visible={plusOpen} onClose={() => setPlusOpen(false)} title="快速操作" bottomInset={BOTTOM_INSET}>
         <SheetRow icon={<PlusIcon size={16} color={colors.textSecondary} />} title="新建会话" note={`在电脑端创建新的工作会话${grouped ? `（${createTargetLabel}）` : ""}`} onPress={() => { setPlusOpen(false); void createSession(); }} />
@@ -582,85 +527,6 @@ export function CodexControlScreen() {
         />
       </CodexSheet>
 
-      {/* Workspace filter (protocol §5.8.3): multi-select, empty = everything */}
-      <CodexSheet
-        visible={filterOpen}
-        onClose={() => setFilterOpen(false)}
-        title="按工作区筛选"
-        subtitle={filterActive ? `已选 ${String(workspaceFilter.length)} 项` : "未筛选：显示全部会话"}
-        bottomInset={BOTTOM_INSET}
-      >
-        <SheetRow
-          icon={<RefreshIcon size={16} />}
-          title="显示全部"
-          note="清除筛选"
-          selected={!filterActive}
-          onPress={() => {
-            setWorkspaceFilter(undefined);
-            setFilterOpen(false);
-          }}
-        />
-        {filterOptions.map((option) => (
-          <SheetRow
-            key={option.key}
-            title={option.title}
-            note={`${String(option.sessionCount)} 个会话`}
-            selected={workspaceFilter.includes(option.key)}
-            onPress={() => toggleFilterKey(option.key)}
-            trailing={
-              workspaceFilter.includes(option.key) ? (
-                <Text style={text(metrics.font.tiny, { color: colors.text, weight: "600" })}>✓</Text>
-              ) : undefined
-            }
-          />
-        ))}
-      </CodexSheet>
-
-      {/* New-session target (protocol §5.9.2): choosing here only changes where
-          the NEXT session lands; it never moves existing sessions (§L1). */}
-      <CodexSheet
-        visible={workspacePickerOpen}
-        onClose={() => setWorkspacePickerOpen(false)}
-        title="新建到哪个工作区"
-        subtitle="仅对接下来新建的会话生效；已有会话的归属无法更改"
-        bottomInset={BOTTOM_INSET}
-      >
-        {workspaces?.items.map((workspace) => {
-          const isDefault = workspaces.defaultWorkspaceId === workspace.workspaceId;
-          const selected = createWorkspaceId === undefined ? isDefault : createWorkspaceId === workspace.workspaceId;
-          return (
-            <SheetRow
-              key={workspace.workspaceId}
-              title={workspace.title}
-              note={`${shortDir(workspace.path)} · ${String(workspace.sessionCount)} 个会话${isDefault ? " · 电脑默认" : ""}`}
-              selected={selected}
-              onPress={() => {
-                // Picking the host default clears the override instead of
-                // pinning today's id, so a later host-side default change wins.
-                setCreateWorkspace(isDefault ? undefined : workspace.workspaceId);
-                setWorkspacePickerOpen(false);
-                void createSession();
-              }}
-            />
-          );
-        })}
-        <SheetRow
-          title="未分组"
-          note="不归入任何工作区"
-          selected={createWorkspaceId === UNGROUPED_KEY}
-          onPress={() => {
-            setCreateWorkspace(UNGROUPED_KEY);
-            setWorkspacePickerOpen(false);
-            void createSession({ allowUngrouped: true });
-          }}
-        />
-        {createTarget === undefined && createWorkspaceId !== UNGROUPED_KEY ? null : (
-          <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.md }}>
-            <Hint>当前目标：{createTargetLabel}</Hint>
-          </View>
-        )}
-      </CodexSheet>
-
       <ToastHost />
     </View>
   );
@@ -681,11 +547,11 @@ function SessionRow({
   const meta: string[] = [formatRelativeTime(now, session.updatedAt)];
   if (session.cwd !== undefined && session.cwd.length > 0) meta.push(shortDir(session.cwd));
   return (
-    <ListRow accessibilityLabel={`打开会话 ${sessionTitle(session)}`} onPress={onPress}>
+    <ListRow accessibilityLabel={`打开会话 ${sessionTitle(session)}`} onPress={onPress} style={active ? { backgroundColor: colors.bgRow } : undefined}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
-        <View style={{ flex: 1, gap: 5 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-            <Text style={text(metrics.font.header, { weight: "500", color: colors.text })} numberOfLines={1}>
+        <View style={{ flex: 1, gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
+            <Text style={text(metrics.font.title, { weight: "600", color: colors.text, flexShrink: 1 })} numberOfLines={2}>
               {sessionTitle(session)}
             </Text>
             {session.running === true ? <Badge label="运行中" tone="running" /> : null}

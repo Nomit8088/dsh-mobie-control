@@ -6,6 +6,149 @@
 
 ---
 
+## 2026-10-21 · 把界面里的 "Codex" 换成 DSH 自己的品牌（鲸鱼标记 / 锁标 / 鲸鱼娘）
+
+- 日期：2026-10-21（Asia/Shanghai）
+- 范围：`apps/mobile/src/ui/brand/`（新增）、`AppBar`、`Sheet`、`ChatScreen`、`ChatMessageViews`、`tools/ui-preview/render.mjs`
+- 触发：界面照 ChatGPT 的 Codex 页面做，但产品名、顶栏标题、抽屉标题、回复署名都还是 "Codex"，
+  而本 App 控制的是 DeepSeek Harness，出现"这是另一个产品"的割裂感
+
+### 改了什么
+
+1. **三处产品名替换**（对应参考截图的三个位置）：
+   - 首页顶栏：`Codex` → 鲸鱼娘头像**纯图标**（无状态环、无徽标、无文字、无下拉箭头；
+     `CodexAppBar` 新增 `avatar`，有头像时不再渲染标题文字）。顶栏头像为静态展示、不可点击，
+     切换电脑只保留下方设备胶囊这一个入口，原「选择控制对象」弹层与 `onTitlePress` 一并移除。
+   - 抽屉标题：`Codex` → `deepseek` `HARNESS` 官方锁标（`Drawer` 新增 `brand` 槽位）
+   - 助手回复署名：`Codex` 纯文字 → 鲸鱼娘头像 + `DeepSeek Harness` + 实时状态
+   - 输入框占位：`问问 Codex` → **直接去掉**（连线时为空，不换成别的提示语）。
+     离线时保留「连接电脑后可发送指令」，因为那是在解释"为什么打不了字"，不是装饰。
+2. **品牌资产从上游提取，不手抄**：`tools/brand-assets/build.mjs` 从已安装的 DSH Web GUI 包里
+   取出 `FISH_LOGO_PATH` 与 `BrandWordmark` 的 SVG path，生成
+   `dsh-brand-geometry.ts`（矢量，预览内联用）与 4 张透明 PNG（`<Image>` 用）。
+   鲸鱼娘位图取自 `coucou/design/avatars/bundle/png/whale-maid-256.png`。
+3. **鲸鱼娘"动作"移植**：参考桌宠 `mochi/engine.ts` 的 `BOT_STATES`（眼睛形状 + 染色 + 徽标 +
+   运动），手机端保留颜色/徽标/运动三项，映射成 9 个状态（离线/待确认/提问/出错/检索/思考/
+   处理/完成/空闲）。优先级固化为 `AVATAR_RULES` 列表：离线 > 待用户处理 > 正在进行 > 上次结果 > 空闲。
+   首页顶栏与聊天页顶栏、回复署名都用这一个头像来表达状态；首页无"当前会话"，按整机汇总
+   （离线 > 任一代办 > 任一会话 `running`）。
+   头像分两种变体：`plain`（透明纯图，顶栏用——角色即产品标记）、`disc`（加状态环与徽标，
+   聊天页顶栏与回复署名用）。
+   `BrandMark`（官方鲸鱼单体）在顶栏改用头像后已无引用，随组件一并删除；矢量数据仍保留。
+4. **每个状态都有动作，且动作只有一份定义**：动作表 `AVATAR_MOTION` 给出 9 种状态各自的
+   动作类型（呼吸/弹跳/扫视/歪头/颤抖/弹一下）、周期与幅度，App 用 `Animated` 播放，
+   预览页把它当数据生成 `--dur` / `--amp` / `motion-*` 类。此前只有三个布尔开关、
+   5 个状态完全静止，且预览只给 `disc` 变体加了写死的呼吸动画——顶栏的 `plain` 头像
+   在预览里居然不动。现在两边同源。节奏本身带语义（越急周期越短），并有测试守着
+   "空闲比睡着快""待确认最急"这类顺序，防止把周期写反。
+5. **HTML 预览同源**：预览页被序列化进 HTML，无法 import 模块，因此它收到的是同一份
+   `AVATAR_RULES` 与 `AVATAR_MOTION` 数据并遍历同一规则；测试穷举 256 种信号组合断言
+   两侧推导一致，并校验动作字段能完整穿过 JSON 序列化。
+
+### 修掉的两个坑（都会静默出错）
+
+- Chrome 截图默认把透明背景合成成**白底**，深色主题下品牌图会露出白方块；现在显式传
+  `--default-background-color=00000000`，且 `trim()` 拒绝全不透明产物。
+- 提取鲸鱼路径的正则停在 `",` 会把后续组件源码一起吞进 `d`，而 SVG 解析器遇到非法字符就停，
+  所以渲染看起来正常、数据其实已经污染。正则改停在 `";`，并校验每条路径以 `Z` 结尾。
+
+### 验证
+
+- `pnpm --filter @dsh-mobile/mobile typecheck` 通过
+- `node --test apps/mobile/test/*.test.mjs`：268 项全过（新增 13 项：avatar 状态 8 项 + 几何守卫 5 项）
+- 预览页逐屏截图核对：顶栏、抽屉、会话署名均已是 DSH 品牌
+
+---
+
+## 2026-10-20 · 修复「relay uplink 4003 malformed-hello」：缺凭证被静默降级
+
+- 日期：2026-10-20（Asia/Shanghai）
+- 范围：`packages/dsh-mobile-bridge`（uplink 启动前置校验与诊断）
+- 触发：bridge 日志持续 `[gateway-uplink] uplink closed (4003 malformed-hello)`，公网 relay 通道不可用
+
+### 根因
+
+不是凭证错误，是**凭证缺失**：
+
+1. 当时的 profile patch 配置了 `gatewayUrl` / `gatewayPin` / `gatewayEnabled`，
+   但**漏了 `gatewayWorkerCredential`**（线上 `cordis.patch.yml.bak-20261020-191828` 可证）。
+2. bridge 的启动条件只校验前三者（`bridge.ts`），因此 uplink **照常启动**。
+3. `gateway-uplink.ts` 把缺失的凭证写成 `workerCredential: this.options.workerCredential ?? ""`，
+   hello 帧里带的是空字符串。
+4. gateway 的字段存在性检查（`gateway/src/uplink.ts:81`）**先于**凭证比对执行，
+   空 `workerCredential` 直接命中 `4003 malformed-hello`。
+5. 4003 属于可重连类，客户端按指数退避无限重试——但重试永远不会凭空产生凭证。
+
+结果是：**一行配置遗漏，表现为一个协议错误**，并伴随无限重连噪声。
+
+### 能力变化
+
+1. **uplink 前置校验**：`GatewayUplinkClient.start()` 在无凭证时**拒绝连接**并输出一条可执行错误
+   （点名 `gatewayWorkerCredential`、说明它本会导致 `4003 malformed-hello`、指出重启 DSH 才生效）。不再进入重连循环。
+2. **bridge 层诊断**：`gatewayEnabled=true` 时统一列出**所有**缺失字段（`gatewayUrl` / `gatewayPin` /
+   `gatewayWorkerCredential`），而不是让 uplink 静默闲置。此前 url/pin 缺失是完全无声的。
+
+### 验证
+
+- 复现：用 `Config()` + `plainBridgeConfig()` 灌入「有三项、缺凭证」的真实配置，
+  得到 `gatewayWorkerCredential = undefined` → `hello.workerCredential = ""` → 判定 `malformed-hello`。
+  注入凭证后同一路径判定为「通过」。两端行为因此得到实证。
+- 运行时：修复后当前 boot 的 `malformed-hello` 计数为 **0**，`synchronized 1 bindings` 正常。
+- 新增 2 例单测（缺凭证必须报错且不发起连接；有凭证时不误报）。全量 **294 例通过**，`tsc --noEmit` 干净。
+
+### 仍未做
+
+- gateway 侧 `4003` 细分：`malformed-hello` 目前合并了「字段缺失」与「字段格式非法」，
+  运维无法从关闭码区分。理想做法是拆成 `missing-field` 带 `details.field`。
+- 未做凭证轮换（`worker.credential` 变更后需手工同步两端并重启）。
+
+---
+
+## 2026-10-20 · 修复「点进会话即断开」：快照/历史超出帧上限
+
+- 日期：2026-10-20（Asia/Shanghai）
+- 范围：`packages/dsh-mobile-bridge`（会话投递语义）、`packages/mobile-protocol`（记录级截断标记）、`apps/mobile`（错误文案）
+- 触发：真机稳定复现——会话列表正常，点进会话提示 `打开会话失败：transport/backpressure: transport/backpressure`
+
+### 根因
+
+`session/subscribe` 的 `res` 帧内嵌整个 snapshot。DSH 的 `maxMessages=50` 计的是**消息**，
+而一条 assistant 消息会连带 `turn/start`、`step/*`、`tool/call`、`tool/result`、`request/header`
+等一串 durable 事件；本机实测 279 个会话中，按 50 条消息取窗口有 **148 个超过 1 MiB**，
+最重的两个（`…/GoPrograms/bkunifylogbeat`）达 **11.52 MiB**。
+
+超限帧无法投递，`transport.send()` 直接 `closeWithError`。而该错误复用了
+`transport/backpressure`，手机侧把它归为 `retryable`，于是重连 → §6.6 恢复流程再次订阅同一会话
+→ 再次超限，形成稳定死循环。bridge 日志在 20 分钟内记录 7 次
+`outbound frame exceeds maxFrameBytes` 与 7 次 `code=4006`。
+
+### 能力变化
+
+1. **快照按字节预算降级**（`fitSnapshotToBudget`）：先按 §6.2 截断长叶子；仍超限则从**最旧**记录整体丢弃并置 `hasMore:true`，让手机用 `session/history` 向前补齐；`cursor` 始终不变，保留窗口 `seq` 严格连续、尾部止于 `cursor`。优先保**近期内容保真**而非窗口深度。
+2. **`session/history` 同预算**（`fitPageToBudget`）：翻页是补回被裁窗口的唯一路径，若不设限会在恢复时二次触发同类断开。方向相反——保**最旧**的领先记录，丢新端，并置 `hasMore` 让回滚继续。
+3. **实时事件帧同预算**（`fitEventFrame`）：单个超大事件（大工具输出 / 大 `request/header`）此前同样能撑爆整条连接，现在按需收紧叶子。
+4. **帧超限不再伪装成背压**：改用不可重试的 `transport/frame-too-large`。确定性的「帧太大」不能靠重连修复，否则只会重放同一份载荷。
+5. **`outboundMaxBytes` 配置真正生效**：此前该字段声明了但无人读取，`send()` 硬编码协议默认值。现由传输层、快照、分页共用同一预算，并通过 `hello_ok.limits.maxFrameBytes` 如实下发；补上 1 MiB 默认值。
+6. **记录级截断标记**：`SessionRecord` 新增 `truncated`/`originalBytes`，标记挂在**记录（帧）**上而非 `event` 内部，与 `EventFrame` 的既有约定一致；`type/seq/time/surfaceOp/sourceEventSeqs` 一律原样保留。
+7. **错误文案去重**：bridge 用 `error.code` 充当关闭原因，手机侧 `describeError` 曾拼成 `code: code` 的双写；现对 `message === code` 去重。
+
+### 验证
+
+- 真实会话回归：事故中失败的 5 个超限会话（11.52 / 11.52 / 7.30 / 5.82 / 3.14 MiB）
+  全部降到 0.78–0.94 MiB，且 `contiguous=true`、`tail@cursor=true`、`cursor` 不变、`hasMore=true`。
+- 新增 `packages/dsh-mobile-bridge/test/snapshot-budget.test.mjs`（12 例）覆盖：预算内原样返回、
+  真实 50 消息窗口收缩、尾部连续且止于 `cursor`、`hasMore` 置位、结构字段不被改写、
+  单个超大事件被裁剪而非丢弃、分页保旧丢新、极小预算仍可渲染。
+- 全量 292 例通过；`tsc --noEmit` 干净。
+
+### 仍未做
+
+- 该修复需**重启 DSH** 才生效（bridge 在启动时快照配置）。
+- 未压测弱网/高并发下的预算抖动；`hasMore` 驱动的多次翻页未做端到端真机回归。
+- 本条不声明 4006 已彻底消失：预算把「必然超限」转为「可降级」，但极端单事件仍可能触达上限。
+
+---
+
 ## 2026-10-20 · Gateway 安全加固 + C13 部署产物
 
 - 日期：2026-10-20（Asia/Shanghai）

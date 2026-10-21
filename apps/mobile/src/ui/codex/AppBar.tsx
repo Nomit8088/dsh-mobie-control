@@ -1,24 +1,28 @@
 /**
- * Top chrome of the ChatGPT-style control surface: the app bar
- * (menu / "Codex" + chevron / search), the expandable search field and the
- * horizontal device-chip rail.
+ * Minimal Codex mobile chrome, search and horizontal device selector.
  */
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
-import { ChevronDownIcon, CloseIcon, DotIcon, LaptopIcon, MenuIcon, PlusIcon, SearchIcon } from "./icons.tsx";
-import { Pill, text } from "./Primitives.tsx";
+import type { AvatarState } from "../brand/avatar-state.ts";
+import { WhaleAvatar } from "../brand/WhaleAvatar.tsx";
+import { CloseIcon, DotIcon, LaptopIcon, MenuIcon, PlusIcon, SearchIcon } from "./icons.tsx";import { Pill, text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
 export function CodexAppBar({
   title,
+  avatar,
   onMenu,
-  onTitlePress,
   onSearch,
   rightSlot,
 }: {
   title: string;
+  /**
+   * Live agent state. When supplied, the title centre shows the whale-maid
+   * character alone — the app's product mark — instead of a text title, and the
+   * avatar carries the agent's state through its motion.
+   */
+  avatar?: AvatarState;
   onMenu: () => void;
-  onTitlePress: () => void;
   onSearch: () => void;
   rightSlot?: React.ReactNode;
 }) {
@@ -32,6 +36,7 @@ export function CodexAppBar({
         paddingHorizontal: metrics.space.lg,
         paddingTop: metrics.space.sm,
         paddingBottom: metrics.space.sm,
+        gap: metrics.space.sm,
         backgroundColor: colors.bg,
       }}
     >
@@ -41,30 +46,41 @@ export function CodexAppBar({
         onPress={onMenu}
         hitSlop={10}
         style={({ pressed }) => [
-          { width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 20 },
+          { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 22 },
           pressed ? { backgroundColor: colors.bgRow } : null,
         ]}
       >
-        <MenuIcon />
+        <MenuIcon color={colors.text} />
       </Pressable>
 
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`当前控制对象：${title}，点击切换`}
-        onPress={onTitlePress}
-        hitSlop={8}
-        style={({ pressed }) => [
-          { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: metrics.space.md, paddingVertical: 6, borderRadius: 12 },
-          pressed ? { backgroundColor: colors.bgRow } : null,
-        ]}
+      {/*
+        The avatar is the app's mark, not a control: it is not tappable and has
+        no chevron. Switching computers lives in the device chip rail directly
+        below, so a second entry point here would only be a duplicate — and an
+        invisible one, since there is nothing left to indicate it is pressable.
+      */}
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          minHeight: 44,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 6,
+          paddingHorizontal: metrics.space.sm,
+        }}
       >
-        <Text style={text(metrics.font.header, { weight: "600", letterSpacing: 0.2, color: colors.text })} numberOfLines={1}>
-          {title}
-        </Text>
-        <ChevronDownIcon size={11} color={colors.textSecondary} />
-      </Pressable>
+        {avatar === undefined ? (
+          <Text style={[text(metrics.font.header, { weight: "600", color: colors.text }), { flexShrink: 1 }]} numberOfLines={1}>
+            {title}
+          </Text>
+        ) : (
+          <WhaleAvatar state={avatar} size={40} />
+        )}
+      </View>
 
-      <View style={{ flexDirection: "row", alignItems: "center" }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
         {rightSlot}
         <Pressable
           accessibilityRole="button"
@@ -72,11 +88,11 @@ export function CodexAppBar({
           onPress={onSearch}
           hitSlop={10}
           style={({ pressed }) => [
-            { width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 20 },
+            { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 22 },
             pressed ? { backgroundColor: colors.bgRow } : null,
           ]}
         >
-          <SearchIcon />
+          <SearchIcon color={colors.text} />
         </Pressable>
       </View>
     </View>
@@ -113,7 +129,7 @@ export function CodexSearchBar({
         autoCorrect={false}
         style={[
           text(metrics.font.body, { color: colors.text }),
-          { flex: 1, height: 40, backgroundColor: colors.bgRow, borderRadius: 20, paddingHorizontal: metrics.space.lg },
+          { flex: 1, minHeight: 44, backgroundColor: colors.bgRow, borderRadius: 22, paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm },
         ]}
       />
       <Pressable
@@ -121,9 +137,9 @@ export function CodexSearchBar({
         accessibilityLabel="关闭搜索"
         onPress={onClose}
         hitSlop={8}
-        style={{ padding: metrics.space.sm }}
+        style={({ pressed }) => ({ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 22, backgroundColor: pressed ? colors.bgRow : "transparent" })}
       >
-        <CloseIcon />
+        <CloseIcon color={colors.textSecondary} />
       </Pressable>
     </View>
   );
