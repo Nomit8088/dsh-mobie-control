@@ -6,7 +6,7 @@ import type { ChatItem } from "../../contracts/chat.ts";
 import { ActionButton, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
 import { ChevronLeftIcon, ChevronRightIcon, RefreshIcon } from "./icons.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useCodexColors } from "./tokens.ts";
 import { AssistantBubble, NoticeBubble, UserBubble } from "./ChatMessageViews.tsx";
 
 export interface ActivityEntry {
@@ -56,7 +56,14 @@ export interface SessionActivityProps {
   onStop: () => void;
 }
 
-/** Always reachable, even for an empty session or an older computer bridge. */
+/**
+ * Always reachable, even for an empty session or an older computer bridge.
+ *
+ * Styled as an inset card on the session card rail (`colors.bgSection`) rather
+ * than a full-bleed row: the chat page keeps three distinct surfaces — title
+ * bar / session cards / conversation canvas (docs/mobile-ui-chatgpt-style.md
+ * §2.1), so this entry must not blend into the message list.
+ */
 export function SessionActivityStrip({ agents, jobs, loading, online, supported, error, onPress }: {
   agents: ActivityEntry[]; jobs: ActivityEntry[]; loading: boolean; online: boolean;
   supported: boolean; error?: string; onPress: () => void;
@@ -68,8 +75,11 @@ export function SessionActivityStrip({ agents, jobs, loading, online, supported,
   return (
     <Pressable accessibilityRole="button" accessibilityLabel={`会话活动，${summary}，点击查看`}
       onPress={onPress} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 9,
-        paddingHorizontal: metrics.space.lg, minHeight: 44, borderBottomWidth: 1,
-        borderBottomColor: colors.hairline, backgroundColor: pressed ? colors.bgRow : colors.bg })}>
+        marginHorizontal: SECTION_CARD_INSET, marginTop: SECTION_CARD_GAP,
+        paddingHorizontal: metrics.space.md, minHeight: 44,
+        borderRadius: metrics.radius.card - 4, borderWidth: 1,
+        borderColor: pressed ? colors.borderStrong : colors.border,
+        backgroundColor: pressed ? colors.bgRow : colors.bgSection })}>
       <ActivityMark active={running > 0 && online} />
       <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "500" })}>会话活动</Text>
       <Text numberOfLines={1} style={text(metrics.font.tiny, { color: error ? colors.warn : colors.textTertiary, flex: 1 })}>{summary}</Text>

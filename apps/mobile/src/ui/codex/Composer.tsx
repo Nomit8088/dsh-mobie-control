@@ -166,6 +166,14 @@ export function CodexComposer({
         left: 0,
         right: 0,
         bottom: 0,
+        /*
+         * Opaque: the capsule floats over the message list, so without a fill the
+         * conversation scrolls visibly through the gaps around it (between the
+         * accessory chips and the capsule) and reads as a reply escaping the chat
+         * window. The fill is the canvas colour, so it looks like the list simply
+         * ends above the composer.
+         */
+        backgroundColor: colors.bg,
         paddingHorizontal: metrics.space.lg,
         paddingBottom: bottomInset + metrics.space.md,
         paddingTop: metrics.space.sm,

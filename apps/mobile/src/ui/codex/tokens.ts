@@ -8,7 +8,7 @@
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { codexColors, type CodexColors } from "./palette.ts";
 
-export { COMPOSER_CLEARANCE, codexColors, metrics, type CodexColors } from "./palette.ts";
+export { COMPOSER_CLEARANCE, codexColors, metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, type CodexColors } from "./palette.ts";
 
 /** Resolved palette for the current theme. */
 export function useCodexColors(): CodexColors {

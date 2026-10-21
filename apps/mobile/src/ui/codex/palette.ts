@@ -9,8 +9,30 @@ export const metrics = {
 
 export const COMPOSER_CLEARANCE = 128;
 
+/**
+ * Horizontal inset of the session cards on a detail page (task progress, session
+ * activity). Shared by the chat screen and the cards themselves so their edges
+ * line up and the conversation canvas below reads as a full-bleed layer.
+ */
+export const SECTION_CARD_INSET = 12;
+/** Gap between stacked session cards. */
+export const SECTION_CARD_GAP = 6;
+
 export interface CodexColors {
   bg: string;
+  /**
+   * Chrome band of a detail screen (the chat title bar). It has to be one step
+   * away from the canvas *and* from {@link CodexColors.bgSection}, because the
+   * session page stacks three surfaces: title bar / session cards / conversation
+   * canvas (docs/mobile-ui-chatgpt-style.md §2.1).
+   */
+  bgHeader: string;
+  /**
+   * Inset session cards above the conversation canvas (task progress, session
+   * activity). Deliberately distinct from {@link CodexColors.bg} so the cards do
+   * not dissolve into the message list.
+   */
+  bgSection: string;
   bgElevated: string;
   bgSheet: string;
   bgRow: string;
@@ -40,6 +62,8 @@ export interface CodexColors {
 export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
   dark: {
     bg: "#000000",
+    bgHeader: "#101013",
+    bgSection: "#24242B",
     bgElevated: "#121214",
     bgSheet: "#141416",
     bgRow: "#1C1C1F",
@@ -67,6 +91,8 @@ export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
   },
   light: {
     bg: "#FFFFFF",
+    bgHeader: "#F1F1F3",
+    bgSection: "#E4E4E9",
     bgElevated: "#F7F7F8",
     bgSheet: "#FFFFFF",
     bgRow: "#F4F4F5",

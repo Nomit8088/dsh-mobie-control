@@ -26,14 +26,15 @@ import {
 } from "../ui/codex/ChatMessageViews.tsx";
 import { DshSessionConfig } from "../ui/codex/DshControlPanel.tsx";
 import { SessionActivityPanel } from "../ui/codex/SessionActivityPanel.tsx";
-import { SessionMetricsBar } from "../ui/codex/DshControls.tsx";
 import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { useAttachmentDraft } from "../ui/codex/useAttachmentDraft.ts";
-import { ChevronLeftIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { ChevronLeftIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, text } from "../ui/codex/Primitives.tsx";
+import { SessionContextChip, SessionInfoSheet } from "../ui/codex/SessionInfo.tsx";
+import { buildSessionInfoRows } from "../ui/codex/session-info.ts";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
-import { COMPOSER_CLEARANCE, metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { COMPOSER_CLEARANCE, metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useCodexColors } from "../ui/codex/tokens.ts";
 import { avatarStateFor, type AvatarState } from "../ui/brand/avatar-state.ts";
 import { ReplySignature, WhaleAvatar } from "../ui/brand/WhaleAvatar.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
@@ -45,6 +46,10 @@ const BOTTOM_INSET = 12;
  * S11: standing todo/goal progress. Long agent turns otherwise look stuck on a
  * phone; the `todos` projection already carries the checklist, so this is a
  * pure render of host state — it never infers progress from chat events.
+ *
+ * Rendered as an inset card on the section rail (docs/mobile-ui-chatgpt-style.md
+ * §2.1): the chat page stacks title bar / session cards / conversation canvas,
+ * and the cards must not dissolve into the message list.
  */
 function ProgressStrip({ todos, goal }: { todos: TodoItemView[] | null; goal: GoalProgressView | null }) {
   const colors = useCodexColors();
@@ -62,14 +67,17 @@ function ProgressStrip({ todos, goal }: { todos: TodoItemView[] | null; goal: Go
       accessibilityRole="button"
       accessibilityLabel={`任务进度：${headline}，点击${expanded ? "收起" : "展开"}`}
       onPress={() => setExpanded((value) => !value)}
-      style={{
-        paddingHorizontal: metrics.space.lg,
-        paddingVertical: metrics.space.xs,
-        borderBottomWidth: 1,
-        borderBottomColor: colors.hairline,
-        backgroundColor: colors.bgElevated,
+      style={({ pressed }) => ({
+        marginHorizontal: SECTION_CARD_INSET,
+        marginTop: SECTION_CARD_GAP,
+        paddingHorizontal: metrics.space.md,
+        paddingVertical: metrics.space.sm,
+        borderRadius: metrics.radius.card - 4,
+        borderWidth: 1,
+        borderColor: pressed ? colors.borderStrong : colors.border,
+        backgroundColor: pressed ? colors.bgRow : colors.bgSection,
         gap: 2,
-      }}
+      })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
@@ -171,6 +179,7 @@ export function ChatScreen() {
   }, [currentHostId]);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
+  const [infoOpen, setInfoOpen] = useState(false);
   const [selectedTool, setSelectedTool] = useState<ChatToolItem | null>(null);
   const [selectedReasoning, setSelectedReasoning] = useState<string | null>(null);
   const [steerSheetOpen, setSteerSheetOpen] = useState(false);
@@ -191,6 +200,21 @@ export function ChatScreen() {
 
   const isGenerating = chat?.streaming !== undefined;
   const hasMore = chat?.hasMore ?? false;
+
+  /**
+   * Everything the header chip and its detail sheet show, computed once from
+   * authoritative projections (never from the loaded chat window).
+   */
+  const sessionInfo = useMemo(
+    () =>
+      buildSessionInfoRows({
+        metrics: chat?.metrics,
+        projections: chat?.projections,
+        workspaceLabel,
+        presetLabel,
+      }),
+    [chat?.metrics, chat?.projections, workspaceLabel, presetLabel],
+  );
 
   /**
    * Live avatar state for the assistant identity: offline outranks everything,
@@ -243,17 +267,21 @@ export function ChatScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
-      {/* Navigation Header */}
+      {/*
+        Title bar: its own surface tone (colors.bgHeader) so the three stacked
+        layers of this page stay readable — title bar / session cards /
+        conversation canvas (docs/mobile-ui-chatgpt-style.md §2.1).
+      */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          paddingHorizontal: metrics.space.lg,
-          paddingVertical: metrics.space.md,
-          backgroundColor: colors.bgElevated,
+          paddingHorizontal: metrics.space.md,
+          paddingVertical: metrics.space.sm,
+          backgroundColor: colors.bgHeader,
           borderBottomWidth: 1,
           borderBottomColor: colors.border,
-          gap: metrics.space.md,
+          gap: metrics.space.sm,
         }}
       >
         <Pressable
@@ -273,40 +301,33 @@ export function ChatScreen() {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             {/* The avatar doubles as the live agent indicator for this session. */}
             <WhaleAvatar state={avatarState} size={18} variant="disc" />
-            <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
+            <Text style={text(metrics.font.micro, { color: colors.textTertiary })} numberOfLines={1}>
               {avatarState.label} · {phaseLabel(phase)}
             </Text>
             {isGenerating ? <Badge label="生成中…" tone="running" /> : null}
           </View>
         </View>
 
-        {hasMore ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="拉取更早历史"
-            onPress={() => void loadOlderHistory()}
-            hitSlop={8}
-            style={{ padding: metrics.space.xs }}
-          >
-            <RefreshIcon size={16} color={colors.textSecondary} />
-          </Pressable>
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="会话操作"
+        {/*
+          Replaces the old refresh ring and "⋯": both were unclear on a phone and
+          their targets live elsewhere (history paging is in the list footer,
+          renaming is in the sheet). This states steps / speed / context and
+          opens the detail sheet.
+        */}
+        <SessionContextChip
+          info={sessionInfo}
           onPress={() => {
-            setRenameDraft(title ?? "");
-            setRenameOpen(true);
+            Keyboard.dismiss();
+            setInfoOpen(true);
           }}
-          hitSlop={8}
-          style={{ padding: metrics.space.xs }}
-        >
-          <Text style={text(metrics.font.header, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
-        </Pressable>
+        />
       </View>
 
-      <SessionMetricsBar key={`${currentHostId}:${activeSessionId}`} {...(chat?.metrics ?? {})} workspaceLabel={workspaceLabel}
-        presetLabel={presetLabel} presetDescription={preset?.description} />
+      {/*
+        Session card rail. Cards sit on colors.bgSection with a hairline border
+        and their own inset, so they read as cards instead of dissolving into
+        the chat canvas.
+      */}
       <ProgressStrip todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
       <SessionActivityPanel key={`activity:${currentHostId}:${activeSessionId}`} />
 
@@ -319,10 +340,16 @@ export function ChatScreen() {
           data={rows}
           keyExtractor={(row) => row.key}
           style={{ flex: 1 }}
+          /*
+            `inverted` flips the content container too, so `paddingTop` renders at
+            the *visual* bottom. The composer clearance therefore belongs in
+            paddingTop: putting it in paddingBottom pushed messages under the
+            floating composer, where the newest reply was hidden behind it.
+          */
           contentContainerStyle={{
             paddingHorizontal: metrics.space.lg,
-            paddingTop: metrics.space.md,
-            paddingBottom: composerHeight,
+            paddingTop: composerHeight,
+            paddingBottom: metrics.space.md,
           }}
           onEndReachedThreshold={0.25}
           onEndReached={() => {
@@ -438,6 +465,20 @@ export function ChatScreen() {
         visible={selectedReasoning !== null}
         onClose={() => setSelectedReasoning(null)}
         bottomInset={BOTTOM_INSET}
+      />
+
+      {/* Session context / metrics detail sheet (opened from the header chip) */}
+      <SessionInfoSheet
+        visible={infoOpen}
+        onClose={() => setInfoOpen(false)}
+        info={sessionInfo}
+        presetDescription={preset?.description}
+        bottomInset={BOTTOM_INSET}
+        onRename={() => {
+          setInfoOpen(false);
+          setRenameDraft(title ?? "");
+          setRenameOpen(true);
+        }}
       />
 
       {/* Steer / Mode Sheet */}
