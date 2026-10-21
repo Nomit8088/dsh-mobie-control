@@ -152,7 +152,8 @@ pnpm --filter @dsh-mobile/bridge build
 
 - 临时 e2e dsh/bridge/admin 进程已在场景结束时 kill，端口 3998/3788/3789 释放（cleanup 报告
   `ports released`）。Gradle daemon 由构建脚本自行管理；Metro 未启动。
-- 工作区改动未提交（working tree），提交拆分建议：
+- 工作区改动已随 `5aa6e04` 提交并推送到 `origin/master`（与并行的会话活动改动同提交；两者共享
+  protocol/bridge/store 文件与生成物，拆分提交会产生中间不可编译状态）。建议的后续拆分：
   1. `feat(protocol): attachment upload primitives (mobile/v1 §5.10)`
   2. `feat(bridge): staged attachments -> DSH image/file prompt parts`
   3. `feat(mobile): DeepSeek-style attachment dock + upload/send + chat metadata`
