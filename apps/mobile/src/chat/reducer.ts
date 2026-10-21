@@ -64,6 +64,7 @@ import {
   extractToolResult,
   extractTurnCoordinates,
   extractTurnEndNotice,
+  extractUserAttachments,
   extractUserText,
   hasTruncationFlag,
   hasTruncationMarker,
@@ -831,6 +832,7 @@ class ChatReducerImpl implements ChatReducer {
     const replacement = parseSurfaceOp(event.surfaceOp).kind === "replace";
     if (!replacement && !isHumanUserMessage(event.data)) return;
     const text = extractUserText(event.data);
+    const attachments = extractUserAttachments(event.data);
     this.upsertItem({
       kind: "user",
       id: "user_" + seq,
@@ -838,6 +840,7 @@ class ChatReducerImpl implements ChatReducer {
       time,
       text,
       ...(truncated ? { truncated: true } : {}),
+      ...(attachments.length === 0 ? {} : { attachments }),
     });
   }
 

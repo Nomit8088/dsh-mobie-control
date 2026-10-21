@@ -12,8 +12,10 @@ import { makeResError, makeResOk } from "@dsh-mobile/protocol";
 import { encodePairingUri } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
+import { ActivityService } from "./activity.js";
 import { AdminServer } from "./admin.js";
 import { loadOrCreateAdminToken } from "./admin-token.js";
+import { AttachmentService } from "./attachments.js";
 import { checkConnectionAuthorization } from "./auth.js";
 import { PairingManager } from "./pairing.js";
 import { PendingManager } from "./pending.js";
@@ -26,6 +28,13 @@ import { generateTlsMaterial, localLanAddresses, pickLanAddress, validateTlsMate
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
 import { GatewayUplinkClient } from "./gateway-uplink.js";
+/** Client-minted upload ids are URL-safe and stable across reconnects. */
+const UPLOAD_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
+/** Bridge-minted attachment ids cited by prompt content parts. */
+const ATTACHMENT_ID_PATTERN = /^att_[A-Za-z0-9_-]{8,96}$/;
+/** Guard rail for malformed clients; the 256 KiB inbound frame is the real cap. */
+const MAX_SEND_CONTENT_PARTS = 64;
+const IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 function asObject(value) {
     if (typeof value !== "object" || value === null || Array.isArray(value))
         throw new BridgeError("protocol/args-invalid");
@@ -72,15 +81,84 @@ function parseSendArgs(args) {
     const rawContent = args.content;
     if (!Array.isArray(rawContent) || rawContent.length === 0)
         throw new BridgeError("protocol/args-invalid", "content must be a non-empty array");
+    if (rawContent.length > MAX_SEND_CONTENT_PARTS)
+        throw new BridgeError("protocol/args-invalid", "content has too many parts");
     const content = [];
+    let sendable = false;
     for (const part of rawContent) {
         const item = asObject(part);
-        if (item.type !== "text" || typeof item.text !== "string")
-            throw new BridgeError("protocol/args-invalid", "only text content parts are supported");
-        content.push({ type: "text", text: part.text });
+        if (item.type === "text") {
+            if (typeof item.text !== "string")
+                throw new BridgeError("protocol/args-invalid", "text content part requires a string text");
+            content.push({ type: "text", text: item.text });
+            if (item.text.trim().length > 0)
+                sendable = true;
+            continue;
+        }
+        if (item.type === "image" || item.type === "file") {
+            if (typeof item.attachmentId !== "string" || !ATTACHMENT_ID_PATTERN.test(item.attachmentId)) {
+                throw new BridgeError("protocol/args-invalid", "attachmentId must match att_[A-Za-z0-9_-]{8,96}");
+            }
+            content.push(item.type === "image" ? { type: "image", attachmentId: item.attachmentId } : { type: "file", attachmentId: item.attachmentId });
+            sendable = true;
+            continue;
+        }
+        throw new BridgeError("protocol/args-invalid", "unsupported content part type");
     }
+    if (!sendable)
+        throw new BridgeError("protocol/args-invalid", "content must contain non-whitespace text or an attachment");
     const clientTimeZone = optionalString(args, "clientTimeZone");
     return { sessionId, requestId, mode, content, ...(clientTimeZone === undefined ? {} : { clientTimeZone }) };
+}
+function parseUploadId(args, key = "uploadId") {
+    const uploadId = requireString(args, key);
+    if (!UPLOAD_ID_PATTERN.test(uploadId)) {
+        throw new BridgeError("protocol/args-invalid", key + " must be 8-128 URL-safe characters");
+    }
+    return uploadId;
+}
+function parseAttachmentBeginArgs(args) {
+    const uploadId = parseUploadId(args);
+    const sessionId = requireString(args, "sessionId");
+    const kind = requireString(args, "kind");
+    if (kind !== "image" && kind !== "file")
+        throw new BridgeError("protocol/args-invalid", "kind must be image or file");
+    const byteLength = args.byteLength;
+    if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength <= 0) {
+        throw new BridgeError("protocol/args-invalid", "byteLength must be a positive safe integer");
+    }
+    const name = optionalString(args, "name");
+    if (name !== undefined && name.length === 0) {
+        throw new BridgeError("protocol/args-invalid", "name must be a non-empty display name");
+    }
+    let mediaType;
+    if (kind === "image") {
+        const raw = requireString(args, "mediaType");
+        if (!IMAGE_MEDIA_TYPES.includes(raw)) {
+            throw new BridgeError("protocol/args-invalid", "image mediaType must be image/png, image/jpeg, image/webp or image/gif");
+        }
+        mediaType = raw;
+    }
+    else if (args.mediaType !== undefined) {
+        throw new BridgeError("protocol/args-invalid", "file attachments must not carry a mediaType");
+    }
+    return {
+        uploadId,
+        sessionId,
+        kind,
+        ...(name === undefined ? {} : { name }),
+        ...(mediaType === undefined ? {} : { mediaType }),
+        byteLength,
+    };
+}
+function parseAttachmentChunkArgs(args) {
+    const uploadId = parseUploadId(args);
+    const index = args.index;
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
+        throw new BridgeError("protocol/args-invalid", "index must be a non-negative safe integer");
+    }
+    const data = requireString(args, "data");
+    return { uploadId, index, data };
 }
 function parseSettingsPatch(args) {
     if (Object.keys(args).some((key) => !["sessionId", "model", "preset", "permission"].includes(key))) {
@@ -111,12 +189,14 @@ function parseSettingsPatch(args) {
     return { sessionId, ...(model === undefined ? {} : { model }), ...(preset === undefined ? {} : { preset }), ...(permission === undefined ? {} : { permission }) };
 }
 export class Bridge {
+    activity;
     ctx;
     config;
     dataDir;
     store;
     pairing;
     sessions;
+    attachments;
     owner;
     pending;
     workspaces;
@@ -143,6 +223,10 @@ export class Bridge {
         // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
         // every read below is a plain value. See plainBridgeConfig().
         this.config = plainBridgeConfig(config);
+        this.activity = new ActivityService(ctx.sessionController, {
+            getService: (name) => this.optionalService(name),
+            ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
+        });
         const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
         this.dataDir = this.config.dataDir ?? join(dshHome, "mobile-bridge");
     }
@@ -223,6 +307,30 @@ export class Bridge {
             ...(workspaces.available ? { archivedSessionIds: () => workspaces.archivedSessionIds() } : {}),
         });
         this.sessions = sessions;
+        // `fileUploads` is a Host service that exists wherever `sessionController`
+        // does (implementation-facts.md §A4/§5.10). It stays optional structurally so
+        // an older/partial profile still loads; the attachment capability is then
+        // withheld instead of promising a dead method.
+        const fileUploadsCandidate = this.optionalService("fileUploads");
+        const fileUploads = fileUploadsCandidate !== undefined && typeof fileUploadsCandidate.uploadStream === "function"
+            ? fileUploadsCandidate
+            : undefined;
+        if (fileUploadsCandidate !== undefined && fileUploads === undefined) {
+            this.log("warn", "fileUploads service exposes no uploadStream(): file attachments withheld");
+        }
+        this.attachments = new AttachmentService({
+            ...(fileUploads === undefined ? {} : { fileUploads }),
+            limits: {
+                maxBytes: DEFAULT_LIMITS.attachmentMaxBytes,
+                chunkBytes: DEFAULT_LIMITS.attachmentChunkBytes,
+                maxCount: DEFAULT_LIMITS.attachmentMaxCount,
+                ttlMs: DEFAULT_LIMITS.attachmentTtlMs,
+            },
+            log: (level, message) => this.log(level, message),
+        });
+        if (!this.attachments.available) {
+            this.log("warn", "no fileUploads service on this host: file attachments unavailable and the attachment capability is withheld");
+        }
         const owner = new OwnerEventClient({
             getOrigin: () => this.ctx.webServer.getOrigin(),
             authenticatedUrl: (baseUrl) => this.ctx.connection.authenticatedUrl(baseUrl),
@@ -308,6 +416,7 @@ export class Bridge {
         this.maintenanceTimer = setInterval(() => {
             void this.pairing?.maintain();
             this.sessions?.maintainInternalWatches();
+            this.attachments?.maintain();
         }, 30_000);
         this.maintenanceTimer.unref?.();
         this.startOwnerWithRetry();
@@ -577,8 +686,21 @@ export class Bridge {
                     const maxMessages = optionalNumber(args, "maxMessages");
                     return makeResOk(id, await this.requireSessions().page({ sessionId: requireString(args, "sessionId"), throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }), ...(maxMessages === undefined ? {} : { maxMessages }), ...(args.turnWindow === undefined ? {} : { turnWindow: args.turnWindow }) }));
                 }
-                case "session/send":
-                    return makeResOk(id, await this.requireSessions().prompt(parseSendArgs(args)));
+                case "session/send": {
+                    const send = parseSendArgs(args);
+                    // Attachments are resolved *before* the idempotency table in
+                    // SessionService.prompt: the raw content (ids only) is what makes a
+                    // retry hash identical, while DSH receives the resolved bytes/receipt.
+                    const content = this.resolveSendContent(send, this.connectionScope(connection));
+                    return makeResOk(id, await this.requireSessions().prompt({
+                        sessionId: send.sessionId,
+                        requestId: send.requestId,
+                        mode: send.mode,
+                        content,
+                        contentHashMaterial: send.content,
+                        ...(send.clientTimeZone === undefined ? {} : { clientTimeZone: send.clientTimeZone }),
+                    }));
+                }
                 case "session/stop":
                     return makeResOk(id, await this.requireSessions().cancel({ sessionId: requireString(args, "sessionId") }));
                 case "session/subscribe": {
@@ -594,8 +716,24 @@ export class Bridge {
                 }
                 case "session/unsubscribe":
                     return makeResOk(id, this.requireSessions().unsubscribe(connection.id, requireString(args, "subId")));
+                case "session/activity":
+                    return makeResOk(id, await this.activity.list({ sessionId: requireString(args, "sessionId") }));
+                case "session/activity/history":
+                    return makeResOk(id, await this.activity.history({ sessionId: requireString(args, "sessionId"), childSessionId: requireString(args, "childSessionId"), throughSeq: optionalNumber(args, "throughSeq"), beforeSeq: optionalNumber(args, "beforeSeq"), maxMessages: optionalNumber(args, "maxMessages") }));
+                case "session/job/output":
+                    return makeResOk(id, await this.activity.output({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), from: optionalNumber(args, "from"), maxBytes: optionalNumber(args, "maxBytes") }));
+                case "session/job/kill":
+                    return makeResOk(id, await this.activity.kill({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), reason: optionalString(args, "reason") }));
                 case "session/projections":
                     return makeResOk(id, await this.requireSessions().projections({ sessionId: requireString(args, "sessionId") }));
+                case "attachment/begin":
+                    return makeResOk(id, this.requireAttachments().begin(parseAttachmentBeginArgs(args), this.connectionScope(connection)));
+                case "attachment/chunk":
+                    return makeResOk(id, this.requireAttachments().chunk(parseAttachmentChunkArgs(args), this.connectionScope(connection)));
+                case "attachment/commit":
+                    return makeResOk(id, await this.requireAttachments().commit({ uploadId: parseUploadId(args) }, this.connectionScope(connection)));
+                case "attachment/abort":
+                    return makeResOk(id, this.requireAttachments().abort({ uploadId: parseUploadId(args) }, this.connectionScope(connection)));
                 case "pending/list":
                     return makeResOk(id, this.requirePending().list());
                 case "approval/respond": {
@@ -638,7 +776,14 @@ export class Bridge {
      */
     capabilities() {
         const caps = [];
+        const activity = this.activity.support;
         for (const cap of BRIDGE_CAPABILITIES) {
+            if (cap === "session/activity/history" && !activity.subagents)
+                continue;
+            if (cap === "session/job/output" && !activity.jobOutput)
+                continue;
+            if (cap === "session/job/kill" && !activity.jobKill)
+                continue;
             if (cap === "workspace/list" && this.workspaces?.available !== true)
                 continue;
             if (["workspace/create", "workspace/rename", "workspace/remove"].includes(cap) && this.workspaces?.managementAvailable !== true)
@@ -647,9 +792,46 @@ export class Bridge {
                 continue;
             if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true)
                 continue;
+            if (cap === "attachment" && this.attachments?.available !== true)
+                continue;
             caps.push(cap);
         }
         return caps;
+    }
+    /**
+     * Identity every attachment operation is scoped to (protocol §5.10.2). The
+     * transport only calls request handlers on authenticated connections, but the
+     * guard keeps a future relay/unauthenticated path from reaching the staging
+     * area with an empty scope.
+     */
+    connectionScope(connection) {
+        if (connection.deviceId === undefined || connection.bindingId === undefined) {
+            throw new BridgeError("protocol/not-authenticated");
+        }
+        return { deviceId: connection.deviceId, bindingId: connection.bindingId };
+    }
+    /**
+     * Resolve `session/send` content into DSH prompt parts. A host with no
+     * attachment service (or before start in tests) still accepts text-only sends,
+     * but never an attachment reference it cannot map.
+     */
+    resolveSendContent(send, scope) {
+        const attachments = this.attachments;
+        if (attachments !== undefined) {
+            return attachments.resolvePromptContent({ sessionId: send.sessionId, content: send.content }, scope);
+        }
+        const parts = [];
+        for (const part of send.content) {
+            if (part.type !== "text")
+                throw new BridgeError("attachment/unavailable");
+            parts.push({ type: "text", text: part.text });
+        }
+        return parts;
+    }
+    requireAttachments() {
+        if (this.attachments === undefined)
+            throw new BridgeError("attachment/unavailable");
+        return this.attachments;
     }
     requireControls() {
         if (this.controls === undefined)
@@ -862,6 +1044,7 @@ export class Bridge {
         await this.owner?.stop().catch(() => undefined);
         await this.transport?.stop().catch(() => undefined);
         await this.admin?.stop().catch(() => undefined);
+        this.attachments?.dispose();
         this.started = false;
         this.log("info", "mobile bridge stopped");
     }

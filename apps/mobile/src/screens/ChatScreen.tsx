@@ -9,7 +9,7 @@
  * 5. ChatGPT / Codex visual style: Neutral monochrome, flat, hairline accents.
  */
 import { useEffect, useMemo, useState } from "react";
-import { AppState, FlatList, KeyboardAvoidingView, Platform, Pressable, StatusBar, Text, TextInput, View } from "react-native";
+import { AppState, FlatList, Keyboard, KeyboardAvoidingView, Platform, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
 import type { ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
@@ -25,8 +25,11 @@ import {
   UserBubble,
 } from "../ui/codex/ChatMessageViews.tsx";
 import { DshSessionConfig } from "../ui/codex/DshControlPanel.tsx";
+import { SessionActivityPanel } from "../ui/codex/SessionActivityPanel.tsx";
 import { SessionMetricsBar } from "../ui/codex/DshControls.tsx";
+import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
+import { useAttachmentDraft } from "../ui/codex/useAttachmentDraft.ts";
 import { ChevronLeftIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
@@ -113,6 +116,17 @@ export function ChatScreen() {
   const respondQuestion = useAppStore((state) => state.respondQuestion);
   const showToast = useAppStore((state) => state.showToast);
   const renameSession = useAppStore((state) => state.renameSession);
+  const attachmentCapability = useAppStore((state) => state.attachmentCapability);
+  const attachmentLimits = useAppStore((state) => state.attachmentLimits);
+  const attachmentUploads = useAppStore((state) => state.attachmentUploads);
+
+  const draft = useAttachmentDraft({
+    capability: attachmentCapability,
+    limits: attachmentLimits,
+    maxCount: attachmentLimits.maxCount,
+    uploads: attachmentUploads,
+    onError: (message) => showToast(message, "warn"),
+  });
 
   const [command, setCommand] = useState("");
   const [composerHeight, setComposerHeight] = useState(COMPOSER_CLEARANCE);
@@ -141,6 +155,12 @@ export function ChatScreen() {
     const subscription = AppState.addEventListener("change", (next) => { if (next === "active") refresh(); });
     return () => { active = false; clearInterval(timer); subscription.remove(); };
   }, [phase.kind, activeSessionId, currentHostId, refreshSessionMetrics, refreshSessionSettings]);
+  // Staged attachment ids are host-scoped (protocol §5.10): switching computers
+  // must never carry a draft (and its uploadId) to the new host.
+  useEffect(() => {
+    draft.clear();
+    draft.close();
+  }, [currentHostId]);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [selectedTool, setSelectedTool] = useState<ChatToolItem | null>(null);
@@ -193,18 +213,23 @@ export function ChatScreen() {
 
   async function handleSend(mode: "queue" | "steer" = "queue"): Promise<void> {
     const trimmed = command.trim();
-    if (trimmed.length === 0) return;
+    const attachments = draft.effectiveAttachments;
+    // Attachments-only is a valid prompt; duplicate-ignore only a fully empty send.
+    if (trimmed.length === 0 && attachments.length === 0) return;
     if (phase.kind !== "ready") {
       showToast("电脑未连接，无法发送", "warn");
       return;
     }
 
-    const ok = await sendChatMessage(trimmed, mode);
+    const ok = await sendChatMessage(trimmed, mode, attachments);
     if (ok) {
       setCommand("");
+      draft.clear();
+      draft.close();
       setSteerSheetOpen(false);
       showToast(mode === "steer" ? "已打断并发送指令" : "指令已发送", "success");
     } else {
+      // Keep text + drafts: the store already reports why, and the user may retry.
       showToast("发送失败，请重试", "error");
     }
   }
@@ -276,6 +301,7 @@ export function ChatScreen() {
       <SessionMetricsBar key={`${currentHostId}:${activeSessionId}`} {...(chat?.metrics ?? {})} workspaceLabel={workspaceLabel}
         presetLabel={presetLabel} presetDescription={preset?.description} />
       <ProgressStrip todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
+      <SessionActivityPanel key={`activity:${currentHostId}:${activeSessionId}`} />
 
       <KeyboardAvoidingView
         style={{ flex: 1 }}
@@ -356,11 +382,36 @@ export function ChatScreen() {
           value={command}
           onChange={setCommand}
           onSend={() => void handleSend("queue")}
-          onPlus={() => setSteerSheetOpen(true)}
+          onPlus={() => {
+            // Offline and "host lacks attachment support" are different answers.
+            if (phase.kind !== "ready") {
+              showToast("电脑未连接，无法添加附件", "warn");
+              return;
+            }
+            draft.toggle();
+            // DeepSeek keeps the input above the sheet; dismissing the keyboard
+            // leaves room for the cards instead of hiding them behind it.
+            if (!draft.open) Keyboard.dismiss();
+          }}
           onMic={() => void handleSend("steer")}
+          onSendLongPress={() => setSteerSheetOpen(true)}
           placeholder={isGenerating ? "追加指令（排队执行）…" : "发送消息…"}
           sending={sending}
-          accessory={<DshSessionConfig mode="session" />}
+          disabled={phase.kind !== "ready"}
+          plusExpanded={draft.open}
+          attachmentPanel={<AttachmentDock busy={draft.busy} onPick={(source) => void draft.pick(source)} />}
+          attachmentTray={
+            <AttachmentTray
+              attachments={draft.attachments}
+              uploads={attachmentUploads}
+              maxCount={attachmentLimits.maxCount}
+              onRemove={draft.remove}
+            />
+          }
+          hasAttachments={draft.attachments.length > 0}
+          canSend={command.trim().length > 0 || draft.attachments.length > 0}
+          attachmentsBusy={draft.busy}
+          accessory={draft.open ? undefined : <DshSessionConfig mode="session" />}
           onHeightChange={setComposerHeight}
           bottomInset={BOTTOM_INSET}
         />
@@ -403,7 +454,7 @@ export function ChatScreen() {
           <ActionButton
             label="立即打断并发送"
             variant="primary"
-            disabled={command.trim().length === 0}
+            disabled={command.trim().length === 0 && draft.attachments.length === 0}
             onPress={() => void handleSend("steer")}
           />
           <ActionButton
@@ -475,7 +526,7 @@ function ChatItemView({
   const colors = useCodexColors();
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} time={item.time} truncated={item.truncated} />;
+      return <UserBubble text={item.text} time={item.time} truncated={item.truncated} attachments={item.attachments} />;
     case "assistant":
       return (
         <AssistantBubble

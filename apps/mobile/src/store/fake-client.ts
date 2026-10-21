@@ -13,7 +13,10 @@ import type {
   CreateSessionResult,
   GatewayHostPresence,
   PairingApi,
+  UploadAttachmentInput,
 } from "../contracts/client.ts";
+import type { AttachmentLimits } from "../attachments/types.ts";
+import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import { normalizeSessionMetrics, sessionProjectionAsOfSeq, unwrapSessionProjections } from "../ui/codex/session-metrics.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
@@ -33,15 +36,18 @@ import type {
   InteractionClosedFrame,
   Limits,
   MethodValueMap,
+  MethodArgsMap,
   PendingItem,
   QuestionAnswerItem,
   QuestionRequestFrame,
   RawSessionEvent,
   RespondValue,
+  SendContentPart,
   SessionPage,
   SessionSnapshot,
   SessionSummary,
   SubEndFrame,
+  UploadedAttachment,
   ControlCatalog,
   SessionControlSettings,
   SessionSettingsPatch,
@@ -79,10 +85,33 @@ export interface FakeClientOptions {
   sessionSettings?: Record<string, SessionControlSettings>;
   projections?: Record<string, ProjectionValue>;
   failSettingsUpdate?: Error;
+  /** When false the fake behaves like a host without the `attachment` cap. */
+  attachmentCapability?: boolean;
+  /** Overrides merged over DEFAULT_ATTACHMENT_LIMITS. */
+  attachmentLimits?: Partial<AttachmentLimits>;
+  /** Thrown by uploadAttachment (retryable test paths). */
+  failUpload?: Error;
+  /** Thrown by sendContent (attachment prompt failures). */
+  failSendContent?: Error;
+  activity?: Record<string, MethodValueMap["session/activity"]>;
+  subagentHistories?: Record<string, MethodValueMap["session/activity/history"]>;
+  jobOutputs?: Record<string, MethodValueMap["session/job/output"]>;
 }
 
 export interface FakeClient extends AppClient {
   readonly capabilities: string[];
+  readonly attachmentLimits: AttachmentLimits;
+  uploadAttachment(
+    sessionId: string,
+    input: UploadAttachmentInput,
+    onProgress?: (received: number, total: number) => void,
+  ): Promise<UploadedAttachment>;
+  sendContent(
+    sessionId: string,
+    requestId: string,
+    content: SendContentPart[],
+    mode: "queue" | "steer",
+  ): Promise<MethodValueMap["session/send"]>;
   controlCatalog(): Promise<ControlCatalog | null>;
   sessionSettings(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
@@ -97,6 +126,10 @@ export interface FakeClient extends AppClient {
   setPending(items: PendingItem[], revision?: number): void;
   /** Flip send failure for retry-semantics tests. */
   setFailSend(error: Error | undefined): void;
+  /** Flip attachment upload failure for retry-semantics tests. */
+  setFailUpload(error: Error | undefined): void;
+  /** Flip attachment prompt (sendContent) failure for retry tests. */
+  setFailSendContent(error: Error | undefined): void;
   setGatewayPresence(items: GatewayHostPresence[]): void;
   emitPhase(phase: ConnectionPhase): void;
   emitBye(frame: ByeFrame): void;
@@ -123,6 +156,10 @@ const FAKE_LIMITS: Limits = {
   reqTimeoutMs: 15_000,
   maxInFlight: 16,
   pendingRetentionMs: 3_600_000,
+  attachmentMaxBytes: DEFAULT_ATTACHMENT_LIMITS.maxBytes,
+  attachmentChunkBytes: DEFAULT_ATTACHMENT_LIMITS.chunkBytes,
+  attachmentMaxCount: DEFAULT_ATTACHMENT_LIMITS.maxCount,
+  attachmentTtlMs: DEFAULT_ATTACHMENT_LIMITS.ttlMs,
 };
 
 export function makeFakeHost(overrides: Partial<HostBinding> = {}): HostBinding {
@@ -209,6 +246,10 @@ export class FakeClientImpl implements FakeClient {
   private failSend: Error | undefined;
   private readonly failCreate: Error | undefined;
   private readonly failWorkspaces: Error | undefined;
+  private readonly attachmentCapability: boolean;
+  private readonly attachmentLimitsValue: AttachmentLimits;
+  private failUpload: Error | undefined;
+  private failSendContent: Error | undefined;
   private readonly snapshots: Record<string, SessionSnapshot>;
   private readonly bufferedEvents: Record<string, EventFrame[]> = {};
   private readonly workspaceCapability: boolean;
@@ -233,6 +274,10 @@ export class FakeClientImpl implements FakeClient {
     this.failSend = options.failSend;
     this.failCreate = options.failCreate;
     this.failWorkspaces = options.failWorkspaces;
+    this.attachmentCapability = options.attachmentCapability ?? true;
+    this.attachmentLimitsValue = { ...DEFAULT_ATTACHMENT_LIMITS, ...options.attachmentLimits };
+    this.failUpload = options.failUpload;
+    this.failSendContent = options.failSendContent;
     this.snapshots = options.snapshots ?? {};
     this.workspaceCapability = options.workspaceCapability ?? true;
     this.workspaceList = options.workspaces ?? [];
@@ -277,6 +322,14 @@ export class FakeClientImpl implements FakeClient {
 
   setFailSend(error: Error | undefined): void {
     this.failSend = error;
+  }
+
+  setFailUpload(error: Error | undefined): void {
+    this.failUpload = error;
+  }
+
+  setFailSendContent(error: Error | undefined): void {
+    this.failSendContent = error;
   }
 
   // -- connection ---------------------------------------------------------
@@ -372,9 +425,15 @@ export class FakeClientImpl implements FakeClient {
     };
   }
 
+  get attachmentLimits(): AttachmentLimits {
+    return { ...this.attachmentLimitsValue };
+  }
+
   get capabilities(): string[] {
     return [...(this.options.capabilities ?? [
       "session/list", "session/create", "session/subscribe", "session/send", "session/stop", "session/history", "pending/list",
+      "session/activity", "session/activity/history", "session/job/output", "session/job/kill",
+      ...(this.attachmentCapability ? ["attachment"] : []),
       ...(this.fakeCatalog === null ? [] : ["control/catalog", "session/settings/get", "session/settings/update", "session/projections"]),
       ...(this.workspaceCapability ? ["workspace/list", "workspace/create", "workspace/rename", "workspace/remove"] : []),
     ])];
@@ -406,6 +465,35 @@ export class FakeClientImpl implements FakeClient {
     this.requireCapability("session/projections");
     this.calls.push({ method: "sessionProjections", args: { sessionId } });
     return this.options.projections?.[sessionId] ?? null;
+  }
+
+  async sessionActivity(sessionId: string): Promise<MethodValueMap["session/activity"]> {
+    this.requireCapability("session/activity");
+    this.calls.push({ method: "sessionActivity", args: { sessionId } });
+    return this.options.activity?.[sessionId] ?? { sessionId, support: { subagents: true, jobs: true, jobOutput: true, jobKill: true }, subagents: [], jobs: [], truncated: false };
+  }
+  async subagentHistory(args: MethodArgsMap["session/activity/history"]): Promise<MethodValueMap["session/activity/history"]> {
+    this.requireCapability("session/activity/history");
+    this.calls.push({ method: "subagentHistory", args });
+    const value = this.options.subagentHistories?.[args.childSessionId];
+    if (value === undefined) return { sessionId: args.sessionId, childSessionId: args.childSessionId, cursor: args.throughSeq ?? 0, records: [], hasMore: false, truncated: false };
+    const records = value.records.filter((record) => record.event.seq <= (args.throughSeq ?? value.cursor) && (args.beforeSeq === undefined || record.event.seq < args.beforeSeq));
+    const count = args.maxMessages ?? 50;
+    return { ...value, cursor: args.throughSeq ?? value.cursor, records: records.slice(-count), hasMore: records.length > count };
+  }
+  async jobOutput(args: MethodArgsMap["session/job/output"]): Promise<MethodValueMap["session/job/output"]> {
+    this.requireCapability("session/job/output");
+    this.calls.push({ method: "jobOutput", args });
+    const value = this.options.jobOutputs?.[args.jobId];
+    if (value === undefined) throw new Error("后台任务不存在");
+    return { ...value, chunks: value.chunks.filter((chunk) => chunk.at >= (args.from ?? 0)) };
+  }
+  async killJob(args: MethodArgsMap["session/job/kill"]): Promise<MethodValueMap["session/job/kill"]> {
+    this.requireCapability("session/job/kill");
+    this.calls.push({ method: "killJob", args });
+    const job = this.options.jobOutputs?.[args.jobId]?.job ?? this.options.activity?.[args.sessionId]?.jobs.find((item) => item.id === args.jobId);
+    if (job === undefined || job.owner !== args.sessionId) throw new Error("后台任务不存在");
+    return { sessionId: args.sessionId, jobId: args.jobId, status: job.status === "running" || job.status === "stopping" ? "requested" : "already-finished" };
   }
 
   async createSession(options: CreateSessionOptions = {}): Promise<CreateSessionResult> {
@@ -494,6 +582,51 @@ export class FakeClientImpl implements FakeClient {
     this.calls.push({ method: "sendMessage", args: { sessionId, text, mode, requestId } });
     if (this.failSend !== undefined) throw this.failSend;
     return { accepted: true };
+  }
+
+  async sendContent(
+    sessionId: string,
+    requestId: string,
+    content: SendContentPart[],
+    mode: "queue" | "steer",
+  ): Promise<MethodValueMap["session/send"]> {
+    this.calls.push({ method: "sendContent", args: { sessionId, requestId, content, mode } });
+    if (this.failSendContent !== undefined) throw this.failSendContent;
+    if (this.failSend !== undefined) throw this.failSend;
+    return { accepted: true };
+  }
+
+  async uploadAttachment(
+    sessionId: string,
+    input: UploadAttachmentInput,
+    onProgress?: (received: number, total: number) => void,
+  ): Promise<UploadedAttachment> {
+    this.calls.push({
+      method: "uploadAttachment",
+      args: {
+        sessionId,
+        localId: input.localId,
+        kind: input.kind,
+        name: input.name,
+        mediaType: input.mediaType,
+        byteLength: input.byteLength,
+        bytesLength: input.bytes.length,
+      },
+    });
+    if (this.failUpload !== undefined) throw this.failUpload;
+    const total = input.byteLength;
+    onProgress?.(0, total);
+    const half = Math.ceil(total / 2);
+    if (half > 0 && half < total) onProgress?.(half, total);
+    onProgress?.(total, total);
+    return {
+      attachmentId: "att_" + input.localId,
+      kind: input.kind,
+      name: input.name,
+      ...(input.mediaType === undefined ? {} : { mediaType: input.mediaType }),
+      byteLength: total,
+      expiresAt: this.now() + this.attachmentLimitsValue.ttlMs,
+    };
   }
 
   async stopSession(sessionId: string): Promise<MethodValueMap["session/stop"]> {

@@ -1,0 +1,552 @@
+/**
+ * Host-side attachment staging for `mobile/v1` (docs/protocol.md §5.10).
+ *
+ * The phone never sends attachment bytes inside `session/send`: it streams them
+ * with `attachment/begin|chunk|commit` and then cites the bridge-minted
+ * `attachmentId` from an image/file prompt part. This service owns that staging
+ * area:
+ *
+ *  - bytes are scoped to one authenticated device + binding and one session;
+ *  - a staged upload is resumable after a dropped connection (`begin` is
+ *    idempotent and returns `nextIndex`);
+ *  - memory is bounded (per attachment, per prompt, and globally) so a phone
+ *    cannot make the host pin unbounded buffers;
+ *  - images stay in memory as canonical base64 until they expire; files are
+ *    handed to the DSH Host `fileUploads` service at `commit` time and only the
+ *    returned `receiptId` is retained.
+ *
+ * The class is deliberately free of DSH imports (the `fileUploads` dependency is
+ * a structural interface) and of ambient time, so tests can drive it with a fake
+ * clock and a fake upload service.
+ */
+import { BridgeError, base64Decode, base64Encode, b64urlEncode, randomBytes, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
+import { mapUpstreamError } from "./sessions.js";
+const URL_SAFE_ID = /^[A-Za-z0-9._-]{8,128}$/;
+const IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const DEFAULT_MAX_ACTIVE_UPLOADS = 24;
+const DEFAULT_MAX_STAGED_BYTES = 64 * 1024 * 1024;
+const DEFAULT_EXPIRY_GRACE_MS = 10 * 60_000;
+/** File names are display metadata; never let a path or control chars through. */
+const MAX_NAME_LENGTH = 255;
+function invalidArgs(message) {
+    return new BridgeError("protocol/args-invalid", message);
+}
+/**
+ * Reduce a client display name to a single safe path segment. The phone may
+ * hand over a provider path (`content://…/IMG_1.jpg`) or a filename with
+ * separators; DSH expects a display name, and the bridge must never treat it as
+ * a host path (protocol §5.10.4).
+ */
+function sanitizeDisplayName(value) {
+    const base = value.split(/[/\\]/).pop() ?? value;
+    const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+    if (cleaned.length === 0)
+        return undefined;
+    return cleaned.length > MAX_NAME_LENGTH ? cleaned.slice(0, MAX_NAME_LENGTH) : cleaned;
+}
+function defaultName(kind, mediaType) {
+    if (kind === "image") {
+        const extension = mediaType === "image/jpeg" ? "jpg" : (mediaType ?? "image/png").slice("image/".length);
+        return "image." + extension;
+    }
+    return "attachment";
+}
+function keyFor(scope, uploadId) {
+    return scope.deviceId + "\u0000" + scope.bindingId + "\u0000" + uploadId;
+}
+function concatChunks(chunks, byteLength) {
+    const out = new Uint8Array(byteLength);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return out;
+}
+async function* chunksAsIterable(chunks) {
+    for (const chunk of chunks)
+        yield chunk;
+}
+export class AttachmentService {
+    fileUploads;
+    limits;
+    now;
+    maxActiveUploads;
+    maxStagedBytes;
+    expiryGraceMs;
+    newAttachmentId;
+    log;
+    /** uploadId lookups, keyed by device + binding + uploadId. */
+    uploads = new Map();
+    /** prompt lookups by bridge-minted attachment id (includes expired tombstones). */
+    attachmentIds = new Map();
+    /** Declared byte lengths reserved by staged uploads and committed images. */
+    reservedBytes = 0;
+    disposed = false;
+    constructor(options = {}) {
+        this.fileUploads = options.fileUploads;
+        this.limits = {
+            maxBytes: options.limits?.maxBytes ?? DEFAULT_LIMITS.attachmentMaxBytes,
+            chunkBytes: options.limits?.chunkBytes ?? DEFAULT_LIMITS.attachmentChunkBytes,
+            maxCount: options.limits?.maxCount ?? DEFAULT_LIMITS.attachmentMaxCount,
+            ttlMs: options.limits?.ttlMs ?? DEFAULT_LIMITS.attachmentTtlMs,
+        };
+        this.now = options.now ?? Date.now;
+        this.maxActiveUploads = options.maxActiveUploads ?? DEFAULT_MAX_ACTIVE_UPLOADS;
+        this.maxStagedBytes = options.maxStagedBytes ?? DEFAULT_MAX_STAGED_BYTES;
+        this.expiryGraceMs = options.expiryGraceMs ?? DEFAULT_EXPIRY_GRACE_MS;
+        this.newAttachmentId = options.newAttachmentId ?? (() => "att_" + b64urlEncode(randomBytes(16)));
+        this.log = options.log ?? (() => undefined);
+    }
+    /**
+     * True when this host can serve the whole attachment surface. Images are
+     * staged locally and do not need `fileUploads`, but the capability gates both
+     * kinds, so a profile without the service must not advertise it.
+     */
+    get available() {
+        return this.fileUploads !== undefined;
+    }
+    /** Protocol limit advertised in `hello_ok.limits.attachmentChunkBytes`. */
+    get chunkBytes() {
+        return this.limits.chunkBytes;
+    }
+    /** Number of staged (not yet committed) uploads; diagnostics/tests. */
+    get activeUploadCount() {
+        let count = 0;
+        for (const record of this.uploads.values())
+            if (record.state === "staged")
+                count += 1;
+        return count;
+    }
+    /** Reserved bytes across staged uploads and committed images; diagnostics/tests. */
+    get reservedByteCount() {
+        return this.reservedBytes;
+    }
+    /**
+     * Start or resume one upload (protocol §5.10.2). Repeating the call with the
+     * same uploadId, scope and parameters is idempotent; any identity mismatch is
+     * `attachment/conflict` so a stale retry cannot capture another upload.
+     */
+    begin(args, scope) {
+        this.assertUsable();
+        this.assertScope(scope);
+        this.sweep();
+        const uploadId = this.requireUploadId(args.uploadId);
+        const sessionId = requireNonEmptyString(args.sessionId, "sessionId");
+        if (args.kind !== "image" && args.kind !== "file")
+            throw invalidArgs("kind must be image or file");
+        const byteLength = requireByteLength(args.byteLength);
+        if (byteLength > this.limits.maxBytes)
+            throw new BridgeError("attachment/too-large", "attachment exceeds attachmentMaxBytes");
+        const mediaType = this.resolveMediaType(args.kind, args.mediaType);
+        if (args.name !== undefined && typeof args.name !== "string")
+            throw invalidArgs("name must be a string");
+        const sanitized = args.name === undefined ? undefined : sanitizeDisplayName(args.name);
+        const nameProvided = sanitized !== undefined;
+        const name = sanitized ?? defaultName(args.kind, mediaType);
+        const key = keyFor(scope, uploadId);
+        const existing = this.uploads.get(key);
+        if (existing !== undefined) {
+            if (existing.state === "expired")
+                throw new BridgeError("attachment/expired");
+            if (existing.state === "committed")
+                throw new BridgeError("attachment/conflict", "upload already committed");
+            if (existing.sessionId !== sessionId ||
+                existing.kind !== args.kind ||
+                existing.byteLength !== byteLength ||
+                existing.mediaType !== mediaType ||
+                existing.name !== name) {
+                throw new BridgeError("attachment/conflict", "uploadId already belongs to different upload parameters");
+            }
+            return {
+                uploadId,
+                received: existing.received,
+                nextIndex: existing.nextIndex,
+                chunkBytes: this.limits.chunkBytes,
+                expiresAt: existing.expiresAt,
+            };
+        }
+        if (this.activeUploadCount >= this.maxActiveUploads) {
+            throw new BridgeError("attachment/too-large", "too many concurrent attachment uploads");
+        }
+        if (this.reservedBytes + byteLength > this.maxStagedBytes) {
+            throw new BridgeError("attachment/too-large", "host attachment staging memory is full");
+        }
+        const record = {
+            key,
+            uploadId,
+            deviceId: scope.deviceId,
+            bindingId: scope.bindingId,
+            sessionId,
+            kind: args.kind,
+            name,
+            nameProvided,
+            ...(mediaType === undefined ? {} : { mediaType }),
+            byteLength,
+            chunks: [],
+            received: 0,
+            nextIndex: 0,
+            expiresAt: this.now() + this.limits.ttlMs,
+            state: "staged",
+            reserved: true,
+        };
+        this.uploads.set(key, record);
+        this.reservedBytes += byteLength;
+        return {
+            uploadId,
+            received: 0,
+            nextIndex: 0,
+            chunkBytes: this.limits.chunkBytes,
+            expiresAt: record.expiresAt,
+        };
+    }
+    /**
+     * Append one chunk. `index` must equal the served `nextIndex`; re-sending the
+     * previous index with byte-identical base64 returns the current progress
+     * instead of failing, so a response lost on the wire is retried safely.
+     */
+    chunk(args, scope) {
+        this.assertUsable();
+        this.assertScope(scope);
+        this.sweep();
+        const uploadId = this.requireUploadId(args.uploadId);
+        const index = requireChunkIndex(args.index);
+        const record = this.requireRecord(uploadId, scope);
+        if (record.state === "expired")
+            throw new BridgeError("attachment/expired");
+        if (record.state !== "staged")
+            throw new BridgeError("attachment/invalid-chunk", "upload is already committed");
+        if (typeof args.data !== "string" || args.data.length === 0)
+            throw new BridgeError("attachment/invalid-chunk", "chunk data must be non-empty base64");
+        if (index === record.nextIndex - 1 && record.lastChunkText === args.data) {
+            return { received: record.received, nextIndex: record.nextIndex };
+        }
+        if (index !== record.nextIndex) {
+            throw new BridgeError("attachment/invalid-chunk", "chunk index " + index + " does not match nextIndex " + record.nextIndex);
+        }
+        // Bound the encoded text before decoding so a hostile chunk cannot force a
+        // large allocation; base64 of n bytes is 4*ceil(n/3) characters.
+        const maxEncodedLength = 4 * Math.ceil(this.limits.chunkBytes / 3);
+        if (args.data.length > maxEncodedLength) {
+            throw new BridgeError("attachment/invalid-chunk", "chunk exceeds attachmentChunkBytes");
+        }
+        let bytes;
+        try {
+            bytes = base64Decode(args.data);
+        }
+        catch {
+            throw new BridgeError("attachment/invalid-chunk", "chunk data is not standard base64");
+        }
+        if (bytes.length === 0)
+            throw new BridgeError("attachment/invalid-chunk", "chunk data is empty");
+        if (bytes.length > this.limits.chunkBytes) {
+            throw new BridgeError("attachment/invalid-chunk", "chunk exceeds attachmentChunkBytes");
+        }
+        if (record.received + bytes.length > record.byteLength) {
+            throw new BridgeError("attachment/too-large", "upload exceeds its declared byteLength");
+        }
+        record.chunks.push(bytes);
+        record.received += bytes.length;
+        record.nextIndex += 1;
+        record.lastChunkText = args.data;
+        return { received: record.received, nextIndex: record.nextIndex };
+    }
+    /**
+     * Finalize an upload. Images are snapshotted as canonical base64; files are
+     * streamed once to the DSH `fileUploads` service and only the receipt is kept.
+     * Repeated calls return the same attachment id instead of uploading again.
+     */
+    async commit(args, scope) {
+        this.assertUsable();
+        this.assertScope(scope);
+        this.sweep();
+        const uploadId = this.requireUploadId(args.uploadId);
+        const record = this.requireRecord(uploadId, scope);
+        if (record.state === "expired")
+            throw new BridgeError("attachment/expired");
+        if (record.committed !== undefined)
+            return record.committed;
+        if (record.commitInFlight !== undefined)
+            return record.commitInFlight;
+        if (record.received !== record.byteLength) {
+            throw new BridgeError("attachment/invalid-chunk", "upload is incomplete: received " + record.received + "/" + record.byteLength);
+        }
+        const promise = this.finalize(record);
+        record.commitInFlight = promise;
+        try {
+            return await promise;
+        }
+        finally {
+            if (record.commitInFlight === promise)
+                record.commitInFlight = undefined;
+        }
+    }
+    /**
+     * Drop a staged upload. Idempotent: an unknown/foreign/committed id is a
+     * successful no-op, because abort may race with a retry or a completed commit.
+     */
+    abort(args, scope) {
+        this.assertUsable();
+        this.assertScope(scope);
+        this.sweep();
+        const uploadId = typeof args.uploadId === "string" ? args.uploadId : "";
+        if (!URL_SAFE_ID.test(uploadId))
+            return {};
+        const record = this.uploads.get(keyFor(scope, uploadId));
+        if (record === undefined || record.state !== "staged")
+            return {};
+        // If a commit is already uploading, let it finish but discard the result:
+        // the phone asked for the upload to disappear, and the receipt is unusable
+        // once no prompt can cite it.
+        record.aborted = true;
+        this.remove(record);
+        return {};
+    }
+    /**
+     * Map one `session/send` content array to the DSH prompt parts. Attachment
+     * parts are resolved from committed records of the same device/binding/session;
+     * bytes never travel in the `session/send` frame itself.
+     */
+    resolvePromptContent(args, scope) {
+        this.assertUsable();
+        this.assertScope(scope);
+        this.sweep();
+        const sessionId = requireNonEmptyString(args.sessionId, "sessionId");
+        if (!Array.isArray(args.content) || args.content.length === 0)
+            throw invalidArgs("content must be a non-empty array");
+        let attachmentCount = 0;
+        for (const part of args.content) {
+            const item = asRecord(part);
+            if (item.type === "image" || item.type === "file")
+                attachmentCount += 1;
+        }
+        if (attachmentCount > this.limits.maxCount) {
+            throw new BridgeError("attachment/too-large", "a prompt may cite at most " + this.limits.maxCount + " attachments");
+        }
+        const parts = [];
+        let sendable = false;
+        for (const part of args.content) {
+            const item = asRecord(part);
+            if (item.type === "text") {
+                if (typeof item.text !== "string")
+                    throw invalidArgs("text content part requires a string text");
+                parts.push({ type: "text", text: item.text });
+                if (item.text.trim().length > 0)
+                    sendable = true;
+                continue;
+            }
+            if (item.type === "image" || item.type === "file") {
+                if (typeof item.attachmentId !== "string")
+                    throw invalidArgs("attachment content part requires an attachmentId");
+                const record = this.attachmentIds.get(item.attachmentId);
+                if (record === undefined ||
+                    record.deviceId !== scope.deviceId ||
+                    record.bindingId !== scope.bindingId ||
+                    record.sessionId !== sessionId) {
+                    // Foreign and unknown ids are indistinguishable on purpose.
+                    throw new BridgeError("attachment/not-found");
+                }
+                if (record.state === "expired")
+                    throw new BridgeError("attachment/expired");
+                if (record.state !== "committed" || record.committed === undefined) {
+                    throw new BridgeError("attachment/not-found");
+                }
+                if (item.type === "image") {
+                    if (record.kind !== "image" || record.imageBase64 === undefined) {
+                        throw new BridgeError("attachment/not-found", "attachment is not an image");
+                    }
+                    parts.push({
+                        type: "image",
+                        mediaType: record.mediaType ?? "image/png",
+                        data: record.imageBase64,
+                        ...(record.nameProvided ? { name: record.name } : {}),
+                    });
+                }
+                else {
+                    if (record.kind !== "file" || record.receiptId === undefined) {
+                        throw new BridgeError("attachment/not-found", "attachment is not a file");
+                    }
+                    parts.push({ type: "file", receiptId: record.receiptId });
+                }
+                sendable = true;
+                continue;
+            }
+            throw invalidArgs("unsupported content part type");
+        }
+        if (!sendable)
+            throw invalidArgs("content must contain non-whitespace text or an attachment");
+        return parts;
+    }
+    /**
+     * Expire stale records. Payloads are dropped immediately (memory is the scarce
+     * resource) but a lightweight tombstone answers `attachment/expired` for a
+     * grace period. Called lazily by every operation and by the bridge's timer.
+     */
+    maintain() {
+        if (this.disposed)
+            return;
+        this.sweep();
+    }
+    /** Release all staged/committed bytes. Idempotent. */
+    dispose() {
+        this.disposed = true;
+        this.uploads.clear();
+        this.attachmentIds.clear();
+        this.reservedBytes = 0;
+    }
+    async finalize(record) {
+        const expiresAt = this.now() + this.limits.ttlMs;
+        let receiptId;
+        let imageBase64;
+        if (record.kind === "image") {
+            imageBase64 = base64Encode(concatChunks(record.chunks, record.byteLength));
+            record.chunks = [];
+            record.lastChunkText = undefined;
+            // The base64 snapshot replaces the raw chunks; keep the reservation.
+        }
+        else {
+            const uploads = this.fileUploads;
+            if (uploads === undefined)
+                throw new BridgeError("attachment/unavailable");
+            let result;
+            try {
+                result = await uploads.uploadStream({
+                    sessionId: record.sessionId,
+                    data: chunksAsIterable(record.chunks),
+                    name: record.name,
+                });
+            }
+            catch (error) {
+                // session/attachment-invalid and session/not-found keep their wire code.
+                throw mapUpstreamError(error);
+            }
+            if (typeof result?.receiptId !== "string" || result.receiptId.length === 0) {
+                throw new BridgeError("internal/upstream-error", "fileUploads.uploadStream returned no receiptId");
+            }
+            if (record.aborted) {
+                // abort() won the race while the bytes were in flight: drop the receipt
+                // so nothing can cite it (the reservation was already released).
+                throw new BridgeError("attachment/not-found");
+            }
+            if (this.disposed)
+                throw new BridgeError("attachment/unavailable", "attachment service disposed");
+            receiptId = result.receiptId;
+            record.chunks = [];
+            record.lastChunkText = undefined;
+            // The bytes now live in DSH; only the receipt stays in bridge memory.
+            this.releaseReservation(record);
+        }
+        const attachmentId = this.newAttachmentId();
+        const committed = {
+            attachmentId,
+            kind: record.kind,
+            name: record.name,
+            ...(record.mediaType === undefined ? {} : { mediaType: record.mediaType }),
+            byteLength: record.byteLength,
+            expiresAt,
+        };
+        record.attachmentId = attachmentId;
+        record.committed = committed;
+        record.expiresAt = expiresAt;
+        record.state = "committed";
+        if (record.kind === "image")
+            record.imageBase64 = imageBase64;
+        else
+            record.receiptId = receiptId;
+        this.attachmentIds.set(attachmentId, record);
+        this.log("info", "attachment committed uploadId=" + record.uploadId + " attachmentId=" + attachmentId + " kind=" + record.kind + " bytes=" + record.byteLength);
+        return committed;
+    }
+    requireRecord(uploadId, scope) {
+        const record = this.uploads.get(keyFor(scope, uploadId));
+        if (record === undefined)
+            throw new BridgeError("attachment/not-found");
+        return record;
+    }
+    requireUploadId(value) {
+        if (typeof value !== "string" || !URL_SAFE_ID.test(value)) {
+            throw invalidArgs("uploadId must be 8-128 URL-safe characters");
+        }
+        return value;
+    }
+    resolveMediaType(kind, value) {
+        if (kind === "file") {
+            if (value !== undefined)
+                throw invalidArgs("file attachments must not carry a mediaType");
+            return undefined;
+        }
+        if (typeof value !== "string" || !IMAGE_MEDIA_TYPES.includes(value)) {
+            throw invalidArgs("image mediaType must be image/png, image/jpeg, image/webp or image/gif");
+        }
+        return value;
+    }
+    assertScope(scope) {
+        if (typeof scope?.deviceId !== "string" || scope.deviceId.length === 0 || typeof scope?.bindingId !== "string" || scope.bindingId.length === 0) {
+            throw new BridgeError("protocol/not-authenticated");
+        }
+    }
+    assertUsable() {
+        if (this.disposed)
+            throw new BridgeError("attachment/unavailable", "attachment service disposed");
+    }
+    sweep() {
+        const now = this.now();
+        for (const record of [...this.uploads.values()]) {
+            if (record.state !== "expired" && now >= record.expiresAt) {
+                this.expire(record);
+                this.log("info", "attachment expired uploadId=" + record.uploadId + (record.attachmentId === undefined ? "" : " attachmentId=" + record.attachmentId));
+            }
+        }
+        for (const record of [...this.uploads.values()]) {
+            if (record.state === "expired" && now >= record.expiresAt + this.expiryGraceMs)
+                this.remove(record);
+        }
+    }
+    expire(record) {
+        record.chunks = [];
+        record.imageBase64 = undefined;
+        record.lastChunkText = undefined;
+        this.releaseReservation(record);
+        record.state = "expired";
+    }
+    releaseReservation(record) {
+        if (!record.reserved)
+            return;
+        record.reserved = false;
+        this.reservedBytes = Math.max(0, this.reservedBytes - record.byteLength);
+    }
+    remove(record) {
+        this.releaseReservation(record);
+        record.chunks = [];
+        record.imageBase64 = undefined;
+        record.lastChunkText = undefined;
+        record.state = "expired";
+        if (this.uploads.get(record.key) === record)
+            this.uploads.delete(record.key);
+        if (record.attachmentId !== undefined && this.attachmentIds.get(record.attachmentId) === record) {
+            this.attachmentIds.delete(record.attachmentId);
+        }
+    }
+}
+function asRecord(value) {
+    if (typeof value !== "object" || value === null || Array.isArray(value))
+        throw invalidArgs("content part must be an object");
+    return value;
+}
+function requireNonEmptyString(value, field) {
+    if (typeof value !== "string" || value.length === 0)
+        throw invalidArgs(field + " must be a non-empty string");
+    return value;
+}
+function requireByteLength(value) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+        throw invalidArgs("byteLength must be a positive safe integer");
+    }
+    return value;
+}
+function requireChunkIndex(value) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+        throw invalidArgs("index must be a non-negative safe integer");
+    }
+    return value;
+}

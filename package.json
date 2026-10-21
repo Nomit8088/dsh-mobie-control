@@ -13,6 +13,7 @@
     "typecheck": "tsc -p tsconfig.base.json --noEmit",
     "probe:bridge": "node tools/bridge-probe/bridge-probe.mjs",
     "test:unit": "node --test packages/dsh-mobile-bridge/test/*.test.mjs",
+    "test:protocol": "node --test packages/mobile-protocol/test/*.test.mjs",
     "stress:pairing": "node tools/bridge-probe/stress-pairing-race.mjs",
     "test:mobile": "node --test apps/mobile/test/*.test.mjs",
     "test:gateway": "node --test packages/gateway/test/*.test.mjs",

@@ -13,13 +13,14 @@
 import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 
-import type { ChatItem, ChatToolItem } from "../../contracts/chat.ts";
+import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
+import { formatByteSize } from "../../attachments/limits.ts";
 import { clampText, formatClock } from "../../store/logic.ts";
 import type { AvatarState } from "../brand/avatar-state.ts";
 import { ReplySignature } from "../brand/WhaleAvatar.tsx";
 import { parseMarkdownBlocks, summarizeToolArgs } from "./markdown.ts";
 import { CodexSheet } from "./Sheet.tsx";
-import { GearIcon, StopIcon } from "./icons.tsx";
+import { FileIcon, GalleryIcon, GearIcon, StopIcon } from "./icons.tsx";
 import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
@@ -33,12 +34,16 @@ export function UserBubble({
   text: content,
   time,
   truncated,
+  attachments,
 }: {
   text: string;
   time?: number;
   truncated?: boolean;
+  /** Image/file references from the durable prompt (protocol §5.10). */
+  attachments?: ChatAttachmentView[];
 }) {
   const colors = useCodexColors();
+  const hasText = content.trim().length > 0;
   return (
     <View
       style={{
@@ -55,15 +60,24 @@ export function UserBubble({
         gap: 4,
       }}
     >
-      <Text
-        selectable
-        style={text(metrics.font.body, {
-          color: colors.text,
-          lineHeight: Math.round(metrics.font.body * 1.45),
-        })}
-      >
-        {content}
-      </Text>
+      {attachments === undefined || attachments.length === 0 ? null : (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+          {attachments.map((attachment, index) => (
+            <UserAttachmentChip key={`${attachment.kind}:${attachment.name}:${String(index)}`} attachment={attachment} />
+          ))}
+        </View>
+      )}
+      {hasText ? (
+        <Text
+          selectable
+          style={text(metrics.font.body, {
+            color: colors.text,
+            lineHeight: Math.round(metrics.font.body * 1.45),
+          })}
+        >
+          {content}
+        </Text>
+      ) : null}
       {truncated === true ? (
         <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
       ) : null}
@@ -72,6 +86,46 @@ export function UserBubble({
           {formatClock(time)}
         </Text>
       ) : null}
+    </View>
+  );
+}
+
+/** Metadata-only attachment tile for a durable user message. */
+function UserAttachmentChip({ attachment }: { attachment: ChatAttachmentView }) {
+  const colors = useCodexColors();
+  const isImage = attachment.kind === "image";
+  const meta: string[] = [isImage ? "图片" : "文件"];
+  if (isImage) {
+    if (attachment.width !== undefined && attachment.height !== undefined) {
+      meta.push(`${String(attachment.width)}×${String(attachment.height)}`);
+    }
+  } else if (attachment.bytes !== undefined) {
+    meta.push(formatByteSize(attachment.bytes));
+  }
+  return (
+    <View
+      accessible
+      accessibilityLabel={`${isImage ? "图片附件" : "文件附件"} ${attachment.name}，${meta.join("，")}`}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: metrics.space.sm,
+        paddingHorizontal: metrics.space.sm + 2,
+        paddingVertical: metrics.space.sm,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.bg,
+        maxWidth: 220,
+      }}
+    >
+      {isImage ? <GalleryIcon size={17} color={colors.textSecondary} /> : <FileIcon size={17} color={colors.textSecondary} />}
+      <View style={{ flexShrink: 1, gap: 1 }}>
+        <Text numberOfLines={1} ellipsizeMode="middle" style={text(metrics.font.tiny, { color: colors.text })}>
+          {attachment.name}
+        </Text>
+        <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>{meta.join(" · ")}</Text>
+      </View>
     </View>
   );
 }

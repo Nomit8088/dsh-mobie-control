@@ -21,12 +21,24 @@ import {
   type SessionRecord,
   type SessionSnapshot,
   type SessionSummary,
+  type ImageMediaType,
 } from "@dsh-mobile/protocol";
 
 export interface MobileSink {
   readonly id: string;
   send(frame: OutboundFrame): boolean;
 }
+
+/**
+ * One already-resolved prompt content part (protocol §5.10.4). These are the
+ * exact shapes handed to `sessionController.prompt`: the bridge resolves
+ * `attachmentId` references into DSH image base64 / file receipts first, so the
+ * DSH API never sees bridge-internal ids.
+ */
+export type DsPromptContentPart =
+  | { type: "text"; text: string }
+  | { type: "image"; mediaType: ImageMediaType; data: string; name?: string }
+  | { type: "file"; receiptId: string };
 
 export interface SessionControllerLike {
   list(request: unknown, signal: AbortSignal): Promise<{ items: readonly Record<string, unknown>[] }>;
@@ -193,6 +205,25 @@ function byteLength(value: unknown): number {
 
 /** Frame-id placeholder with a realistic length, so byte accounting is not optimistic. */
 const BUDGET_FRAME_ID = "c_1_0123456789ab";
+
+/**
+ * Default payload-free hash material for `session/send` idempotency. Attachment
+ * image parts are reduced to metadata: hashing a 20 MiB base64 string on every
+ * retry would burn CPU and is unnecessary — the same attachment always yields
+ * the same media type/name/length.
+ */
+export function promptHashMaterial(content: readonly DsPromptContentPart[]): unknown {
+  return content.map((part) => {
+    if (part.type === "text") return { type: "text", text: part.text };
+    if (part.type === "file") return { type: "file", receiptId: part.receiptId };
+    return {
+      type: "image",
+      mediaType: part.mediaType,
+      ...(part.name === undefined ? {} : { name: part.name }),
+      dataLength: part.data.length,
+    };
+  });
+}
 
 /** Serialized size of the `session/subscribe` res frame carrying `records`. */
 function subscribeFrameBytes(subId: string, snapshot: SessionSnapshot): number {
@@ -502,11 +533,18 @@ export class SessionService {
     sessionId: string;
     requestId: string;
     mode: "queue" | "steer";
-    content: Array<{ type: "text"; text: string }>;
+    content: readonly DsPromptContentPart[];
+    /**
+     * Stable, payload-free material for the idempotency hash (protocol §5.10.4).
+     * The bridge passes the raw `SendContentPart[]` (attachment ids, not base64),
+     * so a retry with the same requestId always hashes identically.
+     */
+    contentHashMaterial?: unknown;
     clientTimeZone?: string;
   }): Promise<{ accepted: true; duplicate?: boolean }> {
     const key = args.sessionId + "\u0000" + args.requestId;
-    const contentHash = JSON.stringify({ mode: args.mode, content: args.content, clientTimeZone: args.clientTimeZone ?? null });
+    const hashMaterial = args.contentHashMaterial === undefined ? promptHashMaterial(args.content) : args.contentHashMaterial;
+    const contentHash = JSON.stringify({ mode: args.mode, content: hashMaterial, clientTimeZone: args.clientTimeZone ?? null });
     const recent = this.recentPrompts.get(key);
     if (recent !== undefined) {
       if (recent.expiresAt <= Date.now()) {

@@ -7,6 +7,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ACTIVITY_CSS, createActivityPreview } from "./activity.mjs";
+import { ATTACHMENT_CSS, createAttachmentPreview } from "./attachments.mjs";
 import { CODEX_COLORS, metrics } from "../../apps/mobile/src/ui/codex/palette.ts";
 import { AVATAR_RULES, AVATAR_STATES } from "../../apps/mobile/src/ui/brand/avatar-state.ts";
 import {
@@ -83,12 +85,18 @@ button,input{font:inherit}button{cursor:pointer}button:disabled{cursor:default;o
 @keyframes whale-shake{0%,100%{transform:translateX(0)}25%{transform:translateX(calc(var(--amp) * -1px))}50%{transform:translateX(calc(var(--amp) * 1px))}75%{transform:translateX(calc(var(--amp) * -0.6px))}}
 @keyframes whale-pop{0%{transform:scale(1)}40%{transform:scale(calc(1 + var(--amp)))}100%{transform:scale(1)}}
 }@media(max-width:870px){.previews{flex-wrap:wrap;gap:24px}.page{padding:0 12px}.phone{max-width:calc(100vw - 32px)}.page-head{flex-wrap:wrap}.toolbar{justify-content:center}.page-head h1{font-size:20px}}
+${ATTACHMENT_CSS}
+${ACTIVITY_CSS}
 `;
 
 // Serialized into each generated page. No external scripts, fonts or network calls.
-function previewRuntime(data) {
+function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
   const paths = {
+    camera: '<path d="M4 7h4l2-3h4l2 3h4v13H4Z"/><circle cx="12" cy="13" r="4"/>',
+    gallery: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1"/><path d="m3 17 6-6 4 4 3-3 5 5"/>',
+    file: '<path d="M6 3h8l4 4v14H6Z"/><path d="M14 3v5h4M9 12h6m-6 4h6"/>',
+    "circle-close": '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m-6 0 6-6"/>',
     menu: '<path d="M4 6h16M4 12h11M4 18h16"/>',
     search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
     laptop: '<rect x="4" y="3" width="16" height="13" rx="2"/><path d="M2 20h20M8 16v4m8-4v4"/>',
@@ -149,6 +157,8 @@ function previewRuntime(data) {
     { id: "tools", title: "整理开发工具脚本", time: "38 分钟前", date: "今天", host: "NOMIT", workspaceId: "ws-tools", presetId: "default", running: false, cwd: "…/tools" },
     { id: "docs", title: "整理项目文档", time: "昨天 18:42", date: "昨天", host: "DAISY", workspaceId: "ws-docs", presetId: "plan", running: false, cwd: "…/workspace/docs" },
   ];
+  const activity = createActivityPreview({ escapeHtml, icon, button });
+  const attachments = createAttachmentPreview({ escapeHtml, icon });
   const phones = new Map();
   let currentState = data.state;
   let currentTheme = data.theme;
@@ -160,6 +170,7 @@ function previewRuntime(data) {
         { id: "ws-tools", host: "NOMIT", title: "开发工具", path: "D:\\dev\\agent_dev\\tools" },
         { id: "ws-docs", host: "DAISY", title: "文档", path: "/home/daisy/workspace/docs" },
       ], currentWorkspaceId: "ws-app", modelId: "codex", effort: "high", newPresetId: null,
+      attachments: attachments.fresh(currentState === "connected" ? data.scenario : {}), activity: activity.fresh(),
       permissionId: "workspace-write", pendingPermissionId: null, selectionQuery: "", metricsExpanded: false, newWorkspaceId: null, phoneId: mode,
     };
   }
@@ -223,6 +234,7 @@ function previewRuntime(data) {
     return `<button type="button" class="metrics-toggle" data-action="metrics" aria-expanded="${s.metricsExpanded}" aria-label="展开或收起模拟会话指标"><span>Agent ${escapeHtml(presetLabel(sessionPreset(s)))}</span><span>轮次 ${values.turns} · 步数 ${values.steps}</span><span>${values.rate} tok/s</span><span>缓存 ${values.cache}</span><span>上下文 ${populated ? "47k / 128k" : "— / —"}</span>${icon(s.metricsExpanded ? "close" : "down", 11)}</button>${s.metricsExpanded ? `<div class="metrics-details">${details.map(([label, value]) => `<div class="metric-line"><span>${label}</span><span>${escapeHtml(value)}</span></div>`).join("")}<div class="row-sub">模拟快照；命中率为已提供字段，未按 Token 数量推算。— 表示尚无指标。</div></div>` : ""}`;
   }
   function overlayContent(s) {
+    if (s.overlay === "activity" && s.route) return activity.overlay(s);
     const hostRows = ["NOMIT", "DAISY"].map((host) => sheetRow(host, s.state === "connected" ? "模拟设备 · 点击切换" : "未连接 · 点击模拟连接", `host:${host}`, s.scope === host, "laptop")).join("");
     if (s.overlay === "menu") return `<div class="overlay drawer-overlay"><button class="scrim" aria-label="关闭菜单" data-action="close"></button><aside class="drawer" role="dialog" aria-modal="true" aria-label="DSH 菜单"><div class="drawer-brand">${brandLockup(17)}<h2>DSH 控制台</h2><p>DeepSeek Harness 远程控制</p>${iconButton("close", "关闭菜单", "close")}</div><div class="drawer-label">已配对电脑</div>${s.state === "empty" ? '<p class="sheet-copy">尚未添加电脑</p>' : hostRows}${sheetRow("添加电脑", "扫码或手动配对", "pair", false, "plus")}<div class="drawer-label">控制</div>${sheetRow("审批与提问中心", s.pending ? "1 个模拟待处理项" : "暂无待处理项", "pending")}${sheetRow("设置", "主题与设备设置预览", "settings", false, "gear")}<div class="drawer-footer">DSH Mobile · 交互预览<br>所有设备与操作均为模拟数据。</div></aside></div>`;
     let title = "快速操作";
@@ -303,7 +315,7 @@ function previewRuntime(data) {
       { user: true, text: `继续处理「${title}」，先告诉我目前进度。` },
       { user: false, text: "已完成主要改动，正在检查剩余事项。你可以继续发送指令，或返回列表处理审批。\n\n这段对话是模拟内容，用于查看会话页面与返回交互。" },
     ];
-    return `<div class="conversation"><p class="note">模拟会话 · 非真实电脑消息</p>${[...initialMessages, ...s.messages].map((message) => `<div class="message ${message.user ? "user" : "assistant"}">${message.user ? "" : replySignature(conversationAvatarState(s))}${escapeHtml(message.text)}</div>`).join("")}</div>`;
+    return `<div class="conversation"><p class="note">模拟会话 · 非真实电脑消息</p>${[...initialMessages, ...s.messages].map((message) => `<div class="message ${message.user ? "user" : "assistant"}">${message.user ? "" : replySignature(conversationAvatarState(s))}${attachments.message(message.attachments)}${escapeHtml(message.text)}</div>`).join("")}</div>`;
   }
   /**
    * Avatar state for the simulated conversation, derived from the same shared
@@ -352,7 +364,8 @@ function previewRuntime(data) {
     root.setAttribute("style", Object.entries(palette).map(([key, value]) => `--${key}:${value}`).join(";") + `;--bottomClearance:${s.route ? s.metricsExpanded ? 355 : 225 : 175}px`);
     root.setAttribute("aria-label", `${s.mode === "dark" ? "深色" : "浅色"} Codex 模拟预览`);
     const selected = s.sessions.find((session) => session.id === s.route);
-    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<span class="title-avatar" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span>` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["NOMIT", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>`}${s.state === "connected" && !s.route ? workspaceRail(s) : ""}${s.route ? `<div class="metrics-header">${metricPanel(s)}</div>` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main><div class="composer-wrap">${configPills(s)}<form class="composer">${iconButton("plus", "快速操作", "quick", "compose-plus")}<input aria-label="模拟指令" placeholder="" value="${escapeHtml(s.draft)}" data-draft autocomplete="off"><button type="${s.draft.trim() ? "submit" : "button"}" class="icon-btn ${s.draft.trim() ? "send-btn" : ""}" aria-label="${s.draft.trim() ? "发送模拟指令" : "快捷控制"}" ${s.draft.trim() ? "" : 'data-action="commands"'} data-send>${icon(s.draft.trim() ? "arrow" : "mic", 18)}</button></form></div><div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
+    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<span class="title-avatar" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span>` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["NOMIT", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>`}${s.state === "connected" && !s.route ? workspaceRail(s) : ""}${s.route ? `<div class="metrics-header">${metricPanel(s)}</div>${activity.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
+    root.style.setProperty("--bottomClearance", `${Math.ceil(root.querySelector(".composer-wrap").getBoundingClientRect().height) + 20}px`);
     root.querySelector(".scroll").scrollTop = scrollTop;
     const caption = root.parentElement.querySelector(".caption");
     if (caption) caption.textContent = s.mode === "dark" ? "深色模式 / DARK" : "浅色模式 / LIGHT";
@@ -366,7 +379,17 @@ function previewRuntime(data) {
   }
   function action(root, name) {
     const s = phones.get(root);
+    const handled = name.startsWith("activity") ? activity.action(s, name)
+      : name.startsWith("attachment") ? attachments.action(s, name) : false;
+    if (handled) {
+      if (typeof handled === "string") notify(root, handled); else render(root, true);
+      if (s.overlay) root.querySelector("[role=dialog] button")?.focus();
+      return;
+    }
     const [kind, value] = name.split(":");
+    if (["session", "back", "new", "disconnect"].includes(kind) || (["host", "scope"].includes(kind) && value !== "all" && value !== s.currentHost)) {
+      s.attachments = attachments.fresh(); s.activity = activity.fresh(); s.draft = ""; s.overlay = null;
+    }
     switch (kind) {
       case "workspaces": case "models": case "reasoning": case "permissions":
         if (s.state !== "connected") { notify(root, "请先连接模拟电脑；此预览不会调用真实接口。"); return; }
@@ -462,23 +485,18 @@ function previewRuntime(data) {
         }
         if (event.target.matches("[data-draft]")) {
           s.draft = event.target.value;
-          const send = root.querySelector("[data-send]");
-          const hasText = s.draft.trim().length > 0;
-          send.type = hasText ? "submit" : "button";
-          send.classList.toggle("send-btn", hasText);
-          send.setAttribute("aria-label", hasText ? "发送模拟指令" : "快捷控制");
-          if (hasText) delete send.dataset.action; else send.dataset.action = "commands";
-          send.innerHTML = icon(hasText ? "arrow" : "mic", 18);
+          attachments.syncSend(root, s);
         }
       });
       root.addEventListener("submit", (event) => {
         event.preventDefault();
         const s = phones.get(root);
         const content = s.draft.trim();
-        if (!content) return;
+        if (!attachments.canSend(s)) return;
         if (s.state !== "connected") { notify(root, "电脑未连接。此预览不会发送真实指令。"); return; }
         if (!s.route) { s.route = "new"; s.messages = []; s.newWorkspaceId = currentWorkspace(s); s.newPresetId = newSessionPreset(s); s.metricsExpanded = false; }
-        s.messages.push({ user: true, text: content }, { user: false, text: "模拟回复：已展示这条指令，未发送到真实电脑。" });
+        const selectedAttachments = attachments.take(s);
+        s.messages.push({ user: true, text: content, attachments: selectedAttachments }, { user: false, text: "模拟回复：已展示这条消息及附件，未上传或发送到真实电脑。" });
         s.draft = "";
         render(root);
         const scroll = root.querySelector(".scroll");
@@ -486,7 +504,7 @@ function previewRuntime(data) {
       });
       root.addEventListener("keydown", (event) => {
         const s = phones.get(root);
-        if (event.key === "Escape") { s.overlay = null; render(root, true); }
+        if (event.key === "Escape") { s.overlay = null; s.attachments.dockOpen = false; render(root, true); }
         if (event.key === "Tab" && s.overlay) {
           const controls = [...root.querySelectorAll('[role=dialog] button:not(:disabled),[role=dialog] input:not(:disabled)')];
           if (!controls.length) return;
@@ -505,11 +523,11 @@ function previewRuntime(data) {
   mount();
 }
 
-function documentHtml(state, theme, single = false, route = null, overlay = null, assets = {}) {
+function documentHtml(state, theme, single = false, route = null, overlay = null, scenario = {}) {
   const controls = `<div class="toolbar"><nav class="control-group" aria-label="切换模拟连接状态"><button data-state="connected">已连接</button><button data-state="offline">未连接</button><button data-state="empty">首次配对</button></nav><nav class="control-group" aria-label="切换预览主题"><button data-theme="both">深浅对照</button><button data-theme="dark">深色</button><button data-theme="light">浅色</button></nav></div>`;
-  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>试试当前工作区、模型与权限、设置里的新会话 Agent 预设，以及顶部只读会话信息。</p></div><span class="tag">模拟数据 · HTML 预览</span></div>${controls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
-  const data = JSON.stringify({ palettes: CODEX_COLORS, state, theme, route, overlay, brand: BRAND_DATA, avatars: AVATAR_STATES, avatarRules: AVATAR_RULES, assets: ASSET_URLS });
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data});</script></body></html>`;
+  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>试试「＋」附件菜单、会话活动、当前工作区，以及设置里的新会话 Agent 预设。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
+  const data = JSON.stringify({ palettes: CODEX_COLORS, state, theme, route, overlay, scenario, brand: BRAND_DATA, avatars: AVATAR_STATES, avatarRules: AVATAR_RULES, assets: ASSET_URLS });
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data},${createActivityPreview.toString()},${createAttachmentPreview.toString()});</script></body></html>`;
 }
 
 const out = resolve(here, "out");
@@ -523,6 +541,14 @@ for (const state of ["connected", "offline", "empty"]) {
 await writeFile(resolve(out, "preview.html"), documentHtml(initialState, "both"), "utf8");
 await writeFile(resolve(out, "preview-chat.html"), documentHtml("connected", "both", false, "pair"), "utf8");
 await writeFile(resolve(out, "preview-settings.html"), documentHtml("connected", "both", false, null, "settings"), "utf8");
+await writeFile(resolve(out, "preview-attachments.html"), documentHtml("connected", "both", false, "pair", null, { dockOpen: true, attachments: ["library", "files"] }), "utf8");
+await writeFile(resolve(out, "preview-activity.html"), documentHtml("connected", "both", false, "pair", "activity"), "utf8");
+// Keep the original unthemed file links current as aliases of the dark pages.
+for (const state of ["connected", "offline", "empty"]) {
+  await writeFile(resolve(out, `control-${state}.html`), documentHtml(state, "dark", true), "utf8");
+}
 console.log(resolve(out, "preview.html"));
-console.log(resolve(out, `control-${initialState}-${initialScheme}.html`));
-console.log("Generated nine simulated pages: six state/themes plus home, chat and settings previews.");
+console.log(resolve(out, "preview-chat.html"));
+console.log(resolve(out, "preview-attachments.html"));
+console.log(resolve(out, "preview-activity.html"));
+console.log("Generated fourteen simulated pages: six state/themes, three legacy aliases, and five scenario previews.");

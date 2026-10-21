@@ -676,3 +676,25 @@ if (workspace !== void 0) await workspace.attachSession(sessionId); // :776
 | M10 | 浏览器 bundle 用手写 CJS 包装即可：`window.__ModuleLoader__.load({ id, factory: (require) => { var module={exports:{}}; ...; return module.exports } })`；只能 `require` 白名单模块（react、react/jsx-runtime、react-dom、@deepseek-ai/cordis、zod、@tanstack/react-virtual、dsh-client-store、dsh-client-ui-slots、dsh-client-ui-primitives、dsh-client-ui-dockkit）；`exports.apply/inject` 由 factory 返回 | ✅源码确认 + ✅已运行验证 | `dsh-client-modules/lib/index.js`（lazy CJS、`exports["./client"]` 解析、`/plugins/??<id>/client.js` 组合 URL）；Web boot payload 的 `entries` 出现 `@dsh-mobile/bridge`，`/plugins/??@dsh-mobile/bridge/client.js` 返回 200 且 console 无错误 |
 | M11 | 主题 token 名是 `--dsw-alias-*`：`label-primary/secondary/tertiary`、`bg-layer-1/2/3`、`bg-base`、`border-l1/l2`、`button-primary-fill`、`label-primary-inverted`、`state-error-primary`。**不存在** `--dsw-alias-fill-l1/l2`、`state-business-primary`、`text-primary`——写错不会报错，只是回退到 fallback（深色主题下可能变成白底白字） | ✅已运行验证 | 在运行中的 Web 里枚举 514 个自定义属性并逐个取 `getComputedStyle`；本项目首版用了错名导致输入框文字不可见，改真实 token 后修复 |
 | M12 | 挂载 `dsh-settings` 的页面才有配置页；profile 必须含 `@deepseek-ai/dsh-base`（`dsh-settings` + `dsh-client-ui-plugin-manager` 都在 base；仅 base 的 profile 缺 `webServer/connection`，bridge 会停在 `pending (waiting for services)`） | ✅已运行验证 | 临时 profile 只加 base + bridge → `pending`；换成 web profile 后正常 |
+
+## N. 附件发送事实核实（2026-10-21，S14/S15 提前实现）
+
+> 起因：手机端「+」要改成拍照/相册/文件并真正发到电脑端。核实对象仍是本机 DSH **0.2.1-rc.2**
+> 安装包（`C:\Users\nomit\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\node_modules\@deepseek-ai\`）
+> 与真实 `dsh` + bridge 进程。
+
+| # | 事实 | 状态 | 依据 / 证据 |
+|---|---|---|---|
+| N1 | `SessionController.prompt` 的 content part 是 `{type:'text'} \| {type:'image',mediaType,data(base64),name?} \| {type:'file',receiptId}`；图片 base64 在 `attachments.admitPromptContent` 准入后持久化 | ✅源码确认 | `dsh-api-session-controller/lib/types/types.d.ts:79–90`；`commands.js:302–350` |
+| N2 | `ctx.fileUploads.uploadStream({sessionId, data: AsyncIterable<Uint8Array>, name?})` 返回 `{receiptId, file}`；receipt 属于接收 Agent 的同一 Session，prompt 用 `bindPrompt` 绑定并由 queue/history 观察回收 | ✅源码确认 + ✅已运行验证 | `dsh-client-file-upload/lib/index.js:214–284`；sessionController 的 inject 列表含 `fileUploads`；本仓库 `tools/mobile-e2e` attachments 场景 245 KiB 多分片文件 prompt 被接受且 durable `user/message` 带 `{type:'file',attachment}` |
+| N3 | 图片默认上限：单图 20 MiB、单条消息图片总量 200 MiB、`maxImageDimension` 8192；WS 入站 256 KiB 时不能把图片塞进 `session/send`，必须分片 | ✅源码确认 + ✅已运行验证 | `dsh-attachment-local/lib/index.js:896–1003`；`dsh-connection` 的 request body 预算；本项目 e2e 96 KiB chunk 上传 70 B PNG，`session/send` 仅带 `{type:'image',attachmentId}` |
+| N4 | 模型能力检查发生在 prompt 准入：模型 `inputModalities` 不含 `image` ⇒ `session/attachment-invalid`（`reason: MODEL_DOES_NOT_SUPPORT_IMAGES`） | ✅源码确认 + ✅已运行验证 | `dsh-api-session-controller/lib/types/commands.js:306–316`；本项目 e2e `attach/image-admission` 通过（本机模型接受图片） |
+| N5 | 文件在模型侧不是原始字节，而是 `fileHandleText`：给模型一个「已上传、只读路径、按需读取」的文本句柄；文件本身按字节持久化 | ✅源码确认 | `dsh-llm/lib/index.js:606–645`（`projectFilesToText`/`replaceFilesWithHandles`） |
+| N6 | 手机端文件选择**不应**直接用 `expo-file-system` 的 `File.pickFileAsync`：`File.name` 是 `Paths.basename(uri)`，SAF 文档会得到 `image:393493` 这类内容 URI 片段（不能当显示名/DSH leaf）。应使用 `expo-document-picker` 的 `getDocumentAsync({multiple:true, copyToCacheDirectory:true})` 取 provider 的 `DISPLAY_NAME`，再用 `File.bytes()` 读缓存拷贝的字节 | ✅源码确认 + ✅模拟器实测（SAF 选中 `dsh-attach-test.png`，File 路径显示 `image:...`，改用 DocumentPicker 后显示真实文件名） | `expo-file-system@58.0.10` `build/File.js` 的 `get name(){return Paths.basename(this.uri)}`；`expo-document-picker@58.0.4`；本仓库 `apps/mobile/src/attachments/picker.ts` |
+| N7 | `expo-image-picker` 的 config plugin 可只声明 photos/camera（`microphonePermission:false` 不会加 RECORD_AUDIO）；新增原生依赖必须 `expo prebuild` 后重新构建 APK | ✅已运行验证 | `pnpm --filter @dsh-mobile/mobile exec expo config --type public`；`tools/android-env/build-android.ps1` 的 prebuild + assembleDebug |
+
+**⇒ 实现结论**：`mobile/v1` 新增 `attachment/begin|chunk|commit|abort`（docs/protocol.md §5.10），
+bridge 按 device+binding（prompt 再按 session）暂存字节；图片 commit 后保留 base64，文件 commit 时交
+`ctx.fileUploads.uploadStream` 并只保留 receiptId；`session/send` 的 content part 只引用
+`{type:'image'|'file',attachmentId}`，由 bridge 解析成 DSH 的 content part。手机端用
+`expo-image-picker`（拍照/相册）+ `expo-file-system`（文件），图片压缩到 JPEG 长边 2048 后分片上传。

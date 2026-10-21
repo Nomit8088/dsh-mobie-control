@@ -28,6 +28,7 @@ import type {
   QuestionAnswerItem,
   QuestionRequestFrame,
   RespondValue,
+  SendContentPart,
   SessionSummary,
   SubEndFrame,
   WorkspaceListValue,
@@ -36,6 +37,14 @@ import type {
   SessionControlSettings,
   SessionSettingsPatch,
 } from "@dsh-mobile/protocol";
+import type { AttachmentLimits, AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
+import { buildSendContent, hasSendableContent } from "../attachments/types.ts";
+import {
+  ATTACHMENT_UNAVAILABLE_TEXT,
+  DEFAULT_ATTACHMENT_LIMITS,
+  attachmentCountError,
+  attachmentSizeError,
+} from "../attachments/limits.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { ClientEvents } from "../contracts/client.ts";
 import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
@@ -76,6 +85,7 @@ import {
   type PendingCard,
 } from "./logic.ts";
 import { UNGROUPED_KEY, resolveCurrentWorkspace } from "./workspaces.ts";
+import { INITIAL_ACTIVITY, createSessionActivityController, type SessionActivityState, type SessionActivityActions } from "./session-activity.ts";
 
 /**
  * New-session failures need actionable copy: the three workspace codes each
@@ -173,9 +183,20 @@ export interface LastSendAttempt {
   text: string;
   mode: "queue" | "steer";
   requestId: string;
+  /**
+   * Exact `session/send` content of the failed attempt (text + committed
+   * attachment ids). Retrying resends this with the same requestId, so the
+   * bridge's §4.4 idempotency merges it instead of duplicating the prompt.
+   */
+  content: SendContentPart[];
+  /**
+   * Drafts of the attempt with any already-committed `attachmentId` filled in.
+   * A retry only uploads the drafts that never reached commit.
+   */
+  attachments: DraftAttachment[];
 }
 
-export interface AppState {
+export interface AppState extends SessionActivityState {
   /** True once initial host data has been loaded (success or failure). */
   ready: boolean;
   bootError?: string;
@@ -228,6 +249,16 @@ export interface AppState {
   stopping: boolean;
   lastSendAttempt?: LastSendAttempt;
 
+  /**
+   * Attachment surface (protocol §5.10). `attachmentCapability` is true only
+   * while the connected host advertises the `attachment` cap; the composer must
+   * hide/disable attachment actions otherwise. `attachmentUploads` holds
+   * per-draft progress for the tray (keyed by DraftAttachment.localId).
+   */
+  attachmentCapability: boolean;
+  attachmentLimits: AttachmentLimits;
+  attachmentUploads: Record<string, AttachmentUploadState>;
+
   pending: Record<string, PendingCard>;
   pendingRevision: number;
   pendingLoading: boolean;
@@ -241,7 +272,7 @@ export interface AppState {
   platform?: string;
 }
 
-export interface AppActions {
+export interface AppActions extends SessionActivityActions {
   init(): Promise<void>;
   dispose(): void;
   navigate(route: ScreenRoute): void;
@@ -296,7 +327,13 @@ export interface AppActions {
   closeSession(): Promise<void>;
 
   loadOlderHistory(): Promise<void>;
-  sendChatMessage(text: string, mode: "queue" | "steer"): Promise<boolean>;
+  /**
+   * Send the composer content. Attachments are uploaded first (each draft
+   * without an `attachmentId`), then one `session/send` citing the committed
+   * ids. Attachments-only sends (empty text) are allowed; text-only sends keep
+   * the offline outbox behavior.
+   */
+  sendChatMessage(text: string, mode: "queue" | "steer", attachments?: readonly DraftAttachment[]): Promise<boolean>;
   retryLastSend(): Promise<boolean>;
   stopCurrentSession(): Promise<void>;
   clearStopping(): void;
@@ -318,6 +355,7 @@ export type AppStore = AppState & AppActions;
 export type AppStoreApi = StoreApi<AppStore>;
 
 const INITIAL_STATE: AppState = {
+  ...INITIAL_ACTIVITY,
   ready: false,
   routes: [{ name: "hosts" }],
   hosts: [],
@@ -342,6 +380,9 @@ const INITIAL_STATE: AppState = {
   loadingHistory: false,
   sending: false,
   stopping: false,
+  attachmentCapability: false,
+  attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
+  attachmentUploads: {},
   pending: {},
   pendingRevision: 0,
   pendingLoading: false,
@@ -384,6 +425,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     type ControlScope = { hostId: string; generation: number; epoch: number };
     let disposed = false;
+    const activity = createSessionActivityController(deps, set, get, () => disposed);
     let controlEpoch = 0;
     let subscriptionRequest = 0;
     let sessionsRequest = 0;
@@ -409,6 +451,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       return scope !== null && current !== null && current.hostId === scope.hostId && current.generation === scope.generation && current.epoch === scope.epoch;
     }
     function clearControls(clearChoices = true): void {
+      activity.reset();
       if (clearChoices) presetPreferenceRevision += 1;
       controlEpoch += 1;
       subscriptionRequest += 1;
@@ -487,6 +530,170 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       set({ chat: state });
     }
 
+    /**
+     * Refresh the attachment surface from the client (protocol §5.10.1).
+     * Called on every phase transition so the composer never offers an
+     * attachment action the connected host cannot serve: ready + `attachment`
+     * cap enables it, every other phase disables it.
+     */
+    function refreshAttachmentSurface(): void {
+      const limits = deps.client.attachmentLimits ?? DEFAULT_ATTACHMENT_LIMITS;
+      const caps = deps.client.capabilities;
+      const capability = get().phase.kind === "ready" && caps !== undefined && caps.includes("attachment");
+      set({ attachmentCapability: capability, attachmentLimits: { ...limits } });
+    }
+
+    function setAttachmentUpload(state: AttachmentUploadState): void {
+      if (disposed) return;
+      set({ attachmentUploads: { ...get().attachmentUploads, [state.localId]: state } });
+    }
+
+    function clearAttachmentUploads(localIds: Iterable<string>): void {
+      const uploads = { ...get().attachmentUploads };
+      let changed = false;
+      for (const localId of localIds) {
+        if (localId in uploads) {
+          delete uploads[localId];
+          changed = true;
+        }
+      }
+      if (changed) set({ attachmentUploads: uploads });
+    }
+
+    /** Localized, non-retryable attachment precondition failure. */
+    function attachmentFailure(text: string): false {
+      get().showToast(text, "warn");
+      set({ sendError: text });
+      return false;
+    }
+
+    /**
+     * Shared send path for the composer and `retryLastSend`.
+     *
+     * Attachments: every draft without an `attachmentId` is uploaded first
+     * (progress recorded per `localId`), so a retry after a partial failure
+     * reuses committed ids instead of re-sending bytes. The final
+     * `session/send` always uses the caller-supplied requestId, preserving the
+     * §4.4 idempotency contract for retries.
+     */
+    async function performSend(
+      sessionId: string,
+      text: string,
+      mode: "queue" | "steer",
+      attachments: readonly DraftAttachment[],
+      requestId: string,
+    ): Promise<boolean> {
+      const drafts = attachments.map((attachment) => ({ ...attachment }));
+      if (drafts.length > 0) {
+        // Attachments need a live upload path: never queue them behind an
+        // offline outbox (the bytes would expire before a reconnect).
+        if (get().phase.kind !== "ready") return attachmentFailure("附件需要先连接电脑再上传发送");
+        if (!get().attachmentCapability) return attachmentFailure(ATTACHMENT_UNAVAILABLE_TEXT);
+        const limits = get().attachmentLimits;
+        const countError = attachmentCountError(drafts.length, limits.maxCount);
+        if (countError !== undefined) return attachmentFailure(countError);
+        for (const draft of drafts) {
+          const sizeError = attachmentSizeError(draft.byteLength, limits.maxBytes, draft.kind);
+          if (sizeError !== undefined) return attachmentFailure(sizeError);
+        }
+        if (deps.readAttachmentBytes === undefined) {
+          return attachmentFailure("当前 App 无法读取本地附件内容，请更新 App 后重试");
+        }
+      }
+      const uploadStates = new Map<string, AttachmentUploadState>();
+      set({ sending: true, sendError: undefined, sendHint: undefined });
+      try {
+        const committed: DraftAttachment[] = [];
+        for (const draft of drafts) {
+          if (draft.attachmentId !== undefined) {
+            committed.push(draft);
+            continue;
+          }
+          const bytes = await deps.readAttachmentBytes!(draft);
+          const uploading: AttachmentUploadState = { localId: draft.localId, status: "uploading", progress: 0 };
+          uploadStates.set(draft.localId, uploading);
+          setAttachmentUpload(uploading);
+          const uploaded = await deps.client.uploadAttachment(
+            sessionId,
+            {
+              localId: draft.localId,
+              kind: draft.kind,
+              name: draft.name,
+              ...(draft.mediaType === undefined ? {} : { mediaType: draft.mediaType }),
+              byteLength: draft.byteLength,
+              bytes,
+            },
+            (received, total) => {
+              const progress = total > 0 ? Math.max(0, Math.min(1, received / total)) : 0;
+              const state: AttachmentUploadState = { localId: draft.localId, status: "uploading", progress };
+              uploadStates.set(draft.localId, state);
+              setAttachmentUpload(state);
+            },
+          );
+          draft.attachmentId = uploaded.attachmentId;
+          if (Number.isSafeInteger(uploaded.byteLength) && uploaded.byteLength > 0) draft.byteLength = uploaded.byteLength;
+          const done: AttachmentUploadState = {
+            localId: draft.localId,
+            status: "uploaded",
+            progress: 1,
+            attachmentId: uploaded.attachmentId,
+          };
+          uploadStates.set(draft.localId, done);
+          setAttachmentUpload(done);
+          committed.push(draft);
+        }
+        const content = buildSendContent(text, committed);
+        if (content.length === 0 || !hasSendableContent(text, committed)) {
+          throw new Error("没有可发送的内容");
+        }
+        // Text-only sends keep sendMessage() so existing queue/outbox behavior
+        // (and its audit trail) is unchanged; attachment sends use sendContent.
+        if (committed.length > 0) {
+          await deps.client.sendContent(sessionId, requestId, content, mode);
+        } else {
+          await deps.client.sendMessage(sessionId, text, mode, requestId);
+        }
+        // Clear every draft's progress entry, including attachments re-used
+        // from an earlier failed prompt (those never entered `uploadStates`).
+        clearAttachmentUploads(drafts.map((draft) => draft.localId));
+        set({
+          lastSendAttempt: undefined,
+          sendHint: mode === "steer" ? "已请求打断并引导" : "已加入队列",
+        });
+        return true;
+      } catch (error) {
+        const code = errorCodeOf(error);
+        const failedDraft = drafts.find((draft) => draft.attachmentId === undefined);
+        if (failedDraft !== undefined) {
+          const previous = uploadStates.get(failedDraft.localId);
+          setAttachmentUpload({
+            localId: failedDraft.localId,
+            status: "failed",
+            progress: previous?.progress ?? 0,
+            ...(previous?.attachmentId === undefined ? {} : { attachmentId: previous.attachmentId }),
+            error: redactSensitive(describeError(error)),
+          });
+        }
+        set({
+          sendError: describeError(error),
+          lastSendAttempt: {
+            sessionId,
+            text,
+            mode,
+            requestId,
+            content: buildSendContent(text, drafts.filter((draft) => draft.attachmentId !== undefined)),
+            attachments: drafts,
+          },
+          ...(code === "session/agent-busy"
+            ? { sendHint: "电脑端正在执行任务：可先「停止」，或用「打断并引导」发送。" }
+            : {}),
+        });
+        return false;
+      } finally {
+        set({ sending: false });
+      }
+    }
+
     function attachReducer(sessionId: string): ChatReducer {
       detachReducer();
       const created = deps.createChatReducer(sessionId);
@@ -523,6 +730,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         sendHint: undefined,
         stopping: false,
         lastSendAttempt: undefined,
+        attachmentUploads: {},
         pending: {},
         pendingRevision: 0,
         pendingLoading: false,
@@ -571,6 +779,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     async function subscribeSession(sessionId: string, title?: string): Promise<boolean> {
+      activity.reset();
       const scope = controlScope();
       const request = ++subscriptionRequest;
       settingsFlight = metricsFlight = saveFlight = null;
@@ -650,6 +859,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         lastConnectError: undefined,
       });
       get().showToast("授权已被电脑吊销，请重新配对（本机凭据已清除）", "error");
+      refreshAttachmentSurface();
     }
 
     /**
@@ -715,6 +925,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       } else if (phase.kind === "revoked") {
         void markHostRevoked(phase.reason);
       }
+      // Capability/limits follow the connection: ready -> from hello_ok,
+      // offline/revoked/fatal -> attachment send disabled.
+      refreshAttachmentSurface();
+      if (phase.kind !== "ready") activity.reset("offline");
     }
 
     function isActiveSession(sessionId: string): boolean {
@@ -902,9 +1116,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     return {
       ...INITIAL_STATE,
+      ...activity.actions,
 
       async init() {
         wireEvents();
+        // Offline defaults until the first hello_ok (labels/limits for pickers).
+        refreshAttachmentSurface();
         // A13: a retry from the boot-error screen must not keep rendering the
         // stale error shell; clear it before touching the host store and again
         // on success.
@@ -1628,6 +1845,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async closeSession() {
+        activity.reset();
         subscriptionRequest += 1;
         settingsFlight = metricsFlight = saveFlight = null;
         set({ sessionSettings: null, controlsSaving: false, controlsLoading: catalogFlight !== null });
@@ -1643,6 +1861,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           sendError: undefined,
           stopping: false,
           lastSendAttempt: undefined,
+          attachmentUploads: {},
         });
         if (sessionId !== null) await deps.client.closeSession(sessionId).catch(() => undefined);
       },
@@ -1670,30 +1889,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
       },
 
-      async sendChatMessage(text, mode) {
+      async sendChatMessage(text, mode, attachments) {
         const sessionId = get().activeSessionId;
         if (sessionId === null) return false;
         const trimmed = text.trim();
-        if (trimmed.length === 0) return false;
-        const requestId = makeRequestId();
-        set({ sending: true, sendError: undefined, sendHint: undefined });
-        try {
-          await deps.client.sendMessage(sessionId, trimmed, mode, requestId);
-          set({ lastSendAttempt: undefined, sendHint: mode === "steer" ? "已请求打断并引导" : "已加入队列" });
-          return true;
-        } catch (error) {
-          const code = errorCodeOf(error);
-          set({
-            sendError: describeError(error),
-            lastSendAttempt: { sessionId, text: trimmed, mode, requestId },
-            ...(code === "session/agent-busy"
-              ? { sendHint: "电脑端正在执行任务：可先「停止」，或用「打断并引导」发送。" }
-              : {}),
-          });
-          return false;
-        } finally {
-          set({ sending: false });
-        }
+        const drafts = attachments === undefined ? [] : [...attachments];
+        if (trimmed.length === 0 && drafts.length === 0) return false;
+        return performSend(sessionId, trimmed, mode, drafts, makeRequestId());
       },
 
       async retryLastSend() {
@@ -1703,19 +1905,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast("会话已切换，无法重试上一次发送", "warn");
           return false;
         }
-        set({ sending: true, sendError: undefined });
-        try {
-          // Stable requestId + identical content: the bridge merges in-flight
-          // prompts by requestId (protocol §4.4).
-          await deps.client.sendMessage(attempt.sessionId, attempt.text, attempt.mode, attempt.requestId);
-          set({ lastSendAttempt: undefined, sendHint: "已重试发送（同一请求 ID）" });
-          return true;
-        } catch (error) {
-          set({ sendError: describeError(error) });
-          return false;
-        } finally {
-          set({ sending: false });
-        }
+        // Same requestId + same content: the bridge merges §4.4 duplicates.
+        // Drafts that already committed an attachmentId are NOT re-uploaded.
+        return performSend(attempt.sessionId, attempt.text, attempt.mode, attempt.attachments, attempt.requestId);
       },
 
       async stopCurrentSession() {
@@ -1866,6 +2058,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           pairing: { phase: "idle" },
         });
         await deps.client.disconnect({ reason: "user" }).catch(() => undefined);
+        refreshAttachmentSurface();
         get().showToast("已断开连接，自动重连已停止", "info");
       },
 

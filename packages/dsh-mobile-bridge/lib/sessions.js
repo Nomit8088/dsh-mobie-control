@@ -120,6 +120,26 @@ function byteLength(value) {
 }
 /** Frame-id placeholder with a realistic length, so byte accounting is not optimistic. */
 const BUDGET_FRAME_ID = "c_1_0123456789ab";
+/**
+ * Default payload-free hash material for `session/send` idempotency. Attachment
+ * image parts are reduced to metadata: hashing a 20 MiB base64 string on every
+ * retry would burn CPU and is unnecessary — the same attachment always yields
+ * the same media type/name/length.
+ */
+export function promptHashMaterial(content) {
+    return content.map((part) => {
+        if (part.type === "text")
+            return { type: "text", text: part.text };
+        if (part.type === "file")
+            return { type: "file", receiptId: part.receiptId };
+        return {
+            type: "image",
+            mediaType: part.mediaType,
+            ...(part.name === undefined ? {} : { name: part.name }),
+            dataLength: part.data.length,
+        };
+    });
+}
 /** Serialized size of the `session/subscribe` res frame carrying `records`. */
 function subscribeFrameBytes(subId, snapshot) {
     return byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value: { subId, snapshot } });
@@ -413,7 +433,8 @@ export class SessionService {
     /** Prompt with bridge-side in-flight coalescing keyed by (sessionId, requestId). */
     async prompt(args) {
         const key = args.sessionId + "\u0000" + args.requestId;
-        const contentHash = JSON.stringify({ mode: args.mode, content: args.content, clientTimeZone: args.clientTimeZone ?? null });
+        const hashMaterial = args.contentHashMaterial === undefined ? promptHashMaterial(args.content) : args.contentHashMaterial;
+        const contentHash = JSON.stringify({ mode: args.mode, content: hashMaterial, clientTimeZone: args.clientTimeZone ?? null });
         const recent = this.recentPrompts.get(key);
         if (recent !== undefined) {
             if (recent.expiresAt <= Date.now()) {

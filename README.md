@@ -97,9 +97,22 @@ P2 Android App LAN MVP → P3 自托管 Gateway + 多电脑切换 + 小米推送
   - **admin token**：`/admin/*` 全部要求 `Bearer` 或 `?token=`（`timingSafeEqual`，loopback 检查在前），
     token 存 `<dataDir>/admin.token`；probe/e2e/页面均已适配；破坏性操作另有服务端 `confirm` 兜底；
   - 事实基准（5 个「静默失败」的坑）见 [implementation-facts.md §M](docs/implementation-facts.md)。
+- [x] **阶段 2 增补：附件发送（拍照 / 相册 / 文件）（2026-10-21）**
+  - 输入区左侧 `+` 改为 DeepSeek 手机版式附件面板：展开/收起、三张卡片、选中预览/移除/进度；
+    会话页「发送模式（Steer）」改为长按发送；
+  - `mobile/v1` 新增 `attachment/begin|chunk|commit|abort`（分片，不把大 base64 塞进 `session/send`），
+    bridge 图片转 DSH image base64、文件经 Host `fileUploads.uploadStream` 换 receipt；协议与事实见
+    [protocol.md §5.10](docs/protocol.md) 与 [implementation-facts.md §N](docs/implementation-facts.md)；
+  - 手机端 `expo-image-picker`（拍照/相册）+ `expo-document-picker`（文件，真实显示名）+
+    `expo-file-system`（读字节）+ `expo-image-manipulator`（JPEG 2048 压缩）；
+    `sendChatMessage(..., attachments?)` 先上传再发送，失败保留已提交 id 可重试；
+  - 真实进程 e2e：`tools/mobile-e2e` 的 `attachments` 场景 PASS（245 KiB 文件 3 分片、续传/幂等/作用域、
+    durable `user/message` 文件引用、图片 prompt 准入）；protocol 5/5、bridge 133/133、mobile 315/315（当前全量）；
+    gateway 5/5；Android debug/release 构建均通过（release 88 MB 级，内嵌 JS）；真机相机/相册/SAF 权限与 S16 字节预览仍 ⏳。
 - [ ] **阶段 3：自托管 Gateway + 多电脑切换 + 小米推送** —— 外网中转、host 接入码/配对/presence、
   device session token+吊销闭环、多电脑切换、Mi Push 审批提醒、网关重启/重连（R6 Gateway/R8-gw）
-- [ ] **阶段 4：增强** —— 附件/搜索/fork、模型切换、通知动作、E2EE、电脑托盘/自启、上架
+- [ ] **阶段 4：增强** —— 搜索/fork、模型切换、通知动作、E2EE、电脑托盘/自启、上架
+  （附件 S14/S15 已于 2026-10-21 提前落地；S16 字节预览/下载仍属 P4）
 
 ## 快速验证（阶段 0）
 

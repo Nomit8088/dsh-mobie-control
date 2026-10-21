@@ -9,6 +9,14 @@ export declare function fromUtf8(bytes: Uint8Array): string;
 export declare function concatBytes(...parts: Uint8Array[]): Uint8Array;
 export declare function b64urlEncode(bytes: Uint8Array): string;
 export declare function b64urlDecode(text: string): Uint8Array;
+/**
+ * Standard base64 (RFC 4648, with padding) that works on Node and Hermes
+ * without relying on `btoa`/`atob` being present in the JS runtime. Attachment
+ * chunks use this form because DSH prompt image parts expect canonical base64.
+ */
+export declare function base64Encode(bytes: Uint8Array): string;
+/** Strict standard-base64 decode: rejects non-canonical text and bad padding. */
+export declare function base64Decode(text: string): Uint8Array;
 export declare function randomBytes(length: number): Uint8Array;
 /** Copy into an ArrayBuffer-backed view (satisfies DOM BufferSource typings). */
 export declare function toBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer>;

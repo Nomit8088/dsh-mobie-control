@@ -30,6 +30,7 @@ export {
   TRUNCATION_MARKER,
   extractChunkDelta,
   extractUserText,
+  extractUserAttachments,
   extractAssistantText,
   extractToolCall,
   extractToolResult,

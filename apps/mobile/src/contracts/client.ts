@@ -8,10 +8,12 @@ import type {
   ApprovalRequestFrame,
   AnswerValue,
   AssistantFrame,
+  AttachmentKind,
   BindingRevokedFrame,
   ByeFrame,
   EventFrame,
   HelloOkFrame,
+  ImageMediaType,
   InteractionClosedFrame,
   Limits,
   MethodArgsMap,
@@ -25,6 +27,7 @@ import type {
   SessionSnapshot,
   SessionSummary,
   SubEndFrame,
+  UploadedAttachment,
   WireError,
   WorkspaceListValue,
   ControlCatalog,
@@ -32,6 +35,7 @@ import type {
   SessionSettingsPatch,
   ProjectionValue,
 } from "@dsh-mobile/protocol";
+import type { AttachmentLimits } from "../attachments/types.ts";
 import type { DeviceCrypto } from "./crypto.ts";
 import type { ConnectionPhase, HostBinding } from "./host.ts";
 import type { KeyValueStore } from "./storage.ts";
@@ -167,10 +171,20 @@ export interface AppClient {
   readonly currentHost: HostBinding | null;
   readonly phase: ConnectionPhase;
   readonly capabilities?: string[];
+  /**
+   * Attachment limits from `hello_ok.limits` (protocol §5.10.1); local
+   * defaults when offline. Safe to read before connecting (picker size caps).
+   */
+  readonly attachmentLimits: AttachmentLimits;
   controlCatalog?(): Promise<ControlCatalog | null>;
   sessionSettings?(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings?(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
   sessionProjections?(sessionId: string): Promise<ProjectionValue>;
+  /** Session activity reads preserve the main subscription and consuming job cursor. */
+  sessionActivity?(sessionId: string): Promise<MethodValueMap["session/activity"]>;
+  subagentHistory?(args: MethodArgsMap["session/activity/history"]): Promise<MethodValueMap["session/activity/history"]>;
+  jobOutput?(args: MethodArgsMap["session/job/output"]): Promise<MethodValueMap["session/job/output"]>;
+  killJob?(args: MethodArgsMap["session/job/kill"]): Promise<MethodValueMap["session/job/kill"]>;
 
   /** Select + connect a host (disconnects the previous binding first). */
   connectHost(host: HostBinding): Promise<HelloOkFrame>;
@@ -200,6 +214,30 @@ export interface AppClient {
   closeSession(sessionId: string): Promise<void>;
   loadHistory(sessionId: string, beforeSeq: number): Promise<SessionPage>;
   sendMessage(sessionId: string, text: string, mode: "queue" | "steer", requestId?: string): Promise<MethodValueMap["session/send"]>;
+  /**
+   * `session/send` with an explicit content array (protocol §5.3/§5.10).
+   * Shares the sendMessage offline outbox / timeout / requestId idempotency
+   * semantics: the same (sessionId, requestId) pair is merged by the bridge.
+   */
+  sendContent(
+    sessionId: string,
+    requestId: string,
+    content: SendContentPart[],
+    mode: "queue" | "steer",
+  ): Promise<MethodValueMap["session/send"]>;
+  /**
+   * Upload one attachment (protocol §5.10): idempotent `begin` (resumes from
+   * `nextIndex` after a dropped connection), sequential `attachment/chunk`
+   * frames, then `commit`. Non-retryable failures abort the staged upload;
+   * transport drops throw a retryable `transport/error` so the caller can retry
+   * with the same `localId` and resume. `onProgress(received, total)` is
+   * advisory and never makes the upload fail.
+   */
+  uploadAttachment(
+    sessionId: string,
+    input: UploadAttachmentInput,
+    onProgress?: (received: number, total: number) => void,
+  ): Promise<UploadedAttachment>;
   stopSession(sessionId: string): Promise<MethodValueMap["session/stop"]>;
   refreshPending(): Promise<{ revision: number; items: PendingItem[] }>;
   answerApproval(pendingId: string, value: AnswerValue): Promise<RespondValue>;
@@ -219,6 +257,25 @@ export interface GatewayHostPresence {
   hostId: string;
   online: boolean;
   lastSeenAt?: number;
+}
+
+/**
+ * One phone-minted attachment upload (protocol §5.10).
+ * `localId` doubles as the bridge `uploadId`, so a retry after a dropped
+ * connection resumes the staged upload instead of re-sending the bytes.
+ */
+export interface UploadAttachmentInput {
+  /** URL-safe uploadId, stable across retries (8-128 chars). */
+  localId: string;
+  kind: AttachmentKind;
+  /** Display filename; the bridge sanitizes it for durable file parts. */
+  name: string;
+  /** Required for images, absent for generic files. */
+  mediaType?: ImageMediaType;
+  /** Exact byte length of `bytes` as measured on the phone. */
+  byteLength: number;
+  /** Raw file bytes (never base64 — chunk encoding happens inside the client). */
+  bytes: Uint8Array;
 }
 
 export interface CreateAppClientOptions {

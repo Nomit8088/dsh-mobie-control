@@ -6,6 +6,89 @@
 
 ---
 
+## 2026-10-21 · 会话活动：子代理与后台任务查看（S19/S20）
+
+- 会话页新增紧凑活动入口和底部双栏面板：子代理目录/只读消息/历史分页；后台任务列表/输出续读/二次确认停止。复用 ChatGPT 手机版中性灰风格；本次不修改首页与设置 UI。
+- 协议新增 `session/activity`、`session/activity/history`、`session/job/output`、`session/job/kill`，按 capability 降级；精确校验会话归属，输出使用非消费式 `readAt`，详情不替换主会话订阅。
+- App 的 host/session/generation 变更与详情关闭会丢弃过期响应；子代理分页和刷新重放压缩语义，后台输出有界累积。inactive 不显示成功，停止请求受理不显示已停止。
+- 验证：移动端 315/315，桥接+协议 138/138，根/移动端类型检查与桥接构建通过；模拟器真实 RN 组件测试数据验证深浅色面板、子代理详情、输出和停止确认。未声称真实 DSH 全链路或真机验收。
+- 运行边界：需更新电脑端 bridge 和 App；本轮未生成 release APK。详情见 [交接记录](./handoff/2026-10-21-session-activity.md)。
+
+## 2026-10-21 · 附件发送（拍照 / 相册 / 文件）——「+」不再只是设置入口
+
+- 日期：2026-10-21（Asia/Shanghai）
+- 范围：`packages/mobile-protocol`、`packages/dsh-mobile-bridge`、`apps/mobile`（picker/protocol/store/UI/chat）、`tools/mobile-e2e`、docs
+- 触发：手机端底部输入区左侧 `+` 打开的是「快速操作/发送模式」等设置类弹层；参考 DeepSeek 手机版，
+  期望 `+` 展开为「拍照 / 相册 / 文件」卡片，选中后真正随消息发到电脑端 DSH。
+
+### 改了什么能力/语义
+
+1. **mobile/v1 新增附件上传原语**（`docs/protocol.md` §5.10，**协议扩展**；原 S14/S15 属 P4，现提前）：
+   `attachment/begin|chunk|commit|abort`。手机生成 `uploadId`，begin 幂等可续传；chunk 是标准 base64
+   分片（原始字节上限 96 KiB / 片，base64 后约 128 KiB，仍低于 256 KiB 入站帧上限）；commit 返回
+   bridge 生成的 `attachmentId`。`session/send` 的 content part 新增
+   `{type:'image'|'file', attachmentId}`，**不再把大 base64 塞进 send**。
+   `hello_ok.limits` 新增 `attachmentMaxBytes=20 MiB` / `attachmentChunkBytes=96 KiB` /
+   `attachmentMaxCount=6` / `attachmentTtlMs=30min`；caps 新增 `"attachment"`。
+2. **Bridge 新增 `AttachmentService`**（`packages/dsh-mobile-bridge/src/attachments.ts`）：
+   按 device+binding（prompt 再校验 session）暂存字节；图片 commit 后保留 canonical base64，
+   `session/send` 时解析成 DSH `{type:'image',mediaType,data,name?}`；文件 commit 时调用 Host
+   `fileUploads.uploadStream` 并只保留 `receiptId`，prompt 用 `{type:'file',receiptId}`。
+   TTL/并发/总内存上限、跨设备/跨会话隔离、请求哈希不含 base64。
+3. **手机端**：
+   - 新增 `expo-image-picker`（拍照/相册）、`expo-file-system`（读字节）、`expo-document-picker`
+     （文件选择：返回 provider 的真实显示名；`File.pickFileAsync` 的 SAF name 是 `image:393493`
+     这类内容 URI 片段，不能直接当文件名）、`expo-image-manipulator`（JPEG 长边 2048 + 质量阶梯）。
+   - `AppClient.uploadAttachment`（begin 续传 → chunk → commit，断线可重试）与 `sendContent`；
+     store 的 `sendChatMessage(text, mode, attachments?)` 负责先上传再发送，`attachmentUploads`
+     暴露逐附件进度/失败；`retryLastSend` 复用已提交 `attachmentId` 与同一 requestId。
+   - UI：`+` 点击展开/收起，展开时按钮变圆圈 ×，输入区上方出现 3 张卡片「拍照 / 相册 / 文件」；
+     选中项显示 64px 预览（图片缩略图/文件图标）、移除 ×、上传进度；支持纯附件发送；
+     聊天会话页「发送模式（Steer）」改为长按发送，不再被附件入口挤掉。
+   - 会话消息：durable `user/message` 的 image/file 引用会显示为附件元数据卡片，纯附件消息不再空白
+     （字节预览留给 S16）。
+
+### 设计/事实依据
+
+- DSH `PromptContentPart` 支持 text/image(base64)/file(receiptId)；`ctx.fileUploads.uploadStream`
+  返回 receipt，见 `docs/implementation-facts.md` §N（含源码行号与实测）。
+- 入站 WS 帧仍 256 KiB（`docs/protocol.md` §2.4），因此附件必须分片；不允许把 base64 直接塞进
+  `session/send`。
+- 图片是否可用由 prompt 准入时的模型 `inputModalities` 决定；不支持时映射
+  `session/attachment-invalid`（`MODEL_DOES_NOT_SUPPORT_IMAGES`），bridge 不吞错。
+- 文件在模型侧不是原始字节，而是「已上传只读路径」句柄（`dsh-llm` 的 `fileHandleText`）。
+
+### 验证
+
+- `pnpm typecheck`：通过（0 error）。
+- `pnpm test:protocol`：5/5；`pnpm test:unit`（bridge）：133/133；`node --test apps/mobile/test/*.test.mjs`：315/315
+  （当前工作树全量；其中附件新增 bridge 21 + mobile 27 + 聊天附件 2 个用例）。
+- **真实进程 e2e**：`node tools/mobile-e2e/run.mjs --only attachments ...` → **PASS**（13 个断言步骤）：
+  caps/limits、idempotent begin 续传、乱序分片拒绝、245,760 B 文件 3 分片 commit、重复 commit 同 id、
+  第二台设备无法 commit 别人的 uploadId、text+file prompt 被接受且 durable `user/message` 带文件引用、
+  同 requestId 重复发送 duplicate、70 B PNG commit、image prompt 准入通过。
+- **Android 模拟器（API 36）真实 UI 实测**：深链配对临时 bridge 后，`+` 展开
+  「拍照/相册/文件」三卡片；相册选图显示缩略图/移除/`附件 1/6`，发送后聊天页 durable 消息显示
+  `18.jpg · 图片 · 1024×1024` 附件卡片；文件选择发现 `File.pickFileAsync` 的 SAF name 是
+  `image:393493` 这类 URI 片段，已改用 `expo-document-picker`（真实显示名），复测 tile 显示
+  `dsh-...png`。截图 `.tmp/emu-dock.png`、`.tmp/emu-attached.png`、`.tmp/emu-sent2.png`、`.tmp/emu-file-fixed.png`。
+- Android：`expo prebuild` 重新生成原生工程（插件含 expo-image-picker，`microphonePermission:false`），
+  `assembleDebug` **BUILD SUCCESSFUL（8m 1s）**；`assembleRelease` **BUILD SUCCESSFUL（10m）**，
+  含内嵌 JS 的可安装包 `apps/mobile/android/app/build/outputs/apk/release/app-release.apk`（88 MB 级，debug keystore 签名）；
+  真机相机/相册/SAF 权限 ⏳。
+- 未覆盖：S16 图片/文件字节预览与下载；真机 Doze/大文件弱网；多附件并发上传 UI 细节。
+
+### 兼容/风险
+
+- 协议是**新增**能力：旧 bridge 不广告 `"attachment"`，新 App 会禁用附件入口（不会报错）；新 bridge +
+  旧 App 不受影响（只发 text）。
+- 附件暂存在 bridge 内存，bridge/DSH 重启即失效；手机端对已提交但过期的 `attachmentId` 会收到
+  `attachment/not-found`，需要移除后重新选择（不会静默重发）。
+- 图片保留 base64 的实际内存约为原始字节的 1.33×；bridge 的全局暂存上限按原始字节计，已在
+  `docs/protocol.md` §5.10 记录。
+
+---
+
 ## 2026-10-21 · 把界面里的 "Codex" 换成 DSH 自己的品牌（鲸鱼标记 / 锁标 / 鲸鱼娘）
 
 - 日期：2026-10-21（Asia/Shanghai）

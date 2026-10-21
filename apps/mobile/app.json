@@ -39,6 +39,14 @@
         }
       ],
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "读取相册中的照片，作为附件发送到你的电脑",
+          "cameraPermission": "拍摄照片，作为附件发送到你的电脑",
+          "microphonePermission": false
+        }
+      ],
+      [
         "expo-secure-store",
         {
           "configureAndroidBackup": true

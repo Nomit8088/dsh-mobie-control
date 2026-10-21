@@ -749,3 +749,26 @@ test("S11: goal projection surfaces objective and phase", () => {
   }), "s");
   assert.deepEqual(reducer.getState().goal, { objective: "完成 P3 剩余项", phase: "active" });
 });
+
+test("S14: an attachments-only user message still produces a visible row with metadata", () => {
+  const reducer = build();
+  reducer.applySnapshot(snapshot({
+    cursor: 1,
+    records: [event("user/message", 1, 100, {
+      role: "user",
+      id: "m_attach_only",
+      content: [
+        { type: "image", attachment: { attachmentId: "sha256:img", mediaType: "image/jpeg", bytes: 1234, width: 800, height: 600, name: "photo.jpg" } },
+        { type: "file", attachment: { attachmentId: "sha256:doc", name: "notes.txt", bytes: 99 } },
+      ],
+      source: { kind: "user" },
+    }, { surfaceOp: "append" })],
+  }), "s");
+  const items = itemsOfKind(reducer.getState(), "user");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].text, "");
+  assert.deepEqual(items[0].attachments, [
+    { kind: "image", name: "photo.jpg", mediaType: "image/jpeg", bytes: 1234, width: 800, height: 600 },
+    { kind: "file", name: "notes.txt", bytes: 99 },
+  ]);
+});

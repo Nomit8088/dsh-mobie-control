@@ -9,6 +9,16 @@ export const DEFAULT_LIMITS = {
     reqTimeoutMs: 15_000,
     maxInFlight: 16,
     pendingRetentionMs: 3_600_000,
+    /**
+     * Attachment upload (protocol §5.10). `attachmentChunkBytes` is the RAW byte
+     * count of one `attachment/chunk`; its base64 form plus the JSON envelope must
+     * still fit the 256 KiB inbound frame ceiling (§2.4), so 96 KiB is the ceiling
+     * the bridge accepts and the phone must never exceed the value it is given.
+     */
+    attachmentMaxBytes: 20 * 1024 * 1024,
+    attachmentChunkBytes: 96 * 1024,
+    attachmentMaxCount: 6,
+    attachmentTtlMs: 30 * 60_000,
 };
 /**
  * Capabilities the bridge advertises in hello_ok (intersection with client caps).
@@ -35,12 +45,19 @@ export const BRIDGE_CAPABILITIES = [
     "session/send",
     "session/stop",
     "session/subscribe",
+    "session/activity",
+    "session/activity/history",
+    "session/job/output",
+    "session/job/kill",
     "session/projections",
     "session/assistantStream",
+    "attachment",
     "pending/list",
     "approval",
     "question",
 ];
+/** Capability bit gating the attachment upload + prompt content surface. */
+export const CAP_ATTACHMENT = "attachment";
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export const CAP_WORKSPACE_LIST = "workspace/list";
 /** WebSocket close codes reused as bye.code (protocol.md §2.8). */

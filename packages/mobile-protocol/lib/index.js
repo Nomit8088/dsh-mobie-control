@@ -8,3 +8,4 @@ export * from "./qr.js";
 export * from "./frames.js";
 export * from "./controls.js";
 export * from "./methods.js";
+export * from "./activity.js";

@@ -26,12 +26,14 @@ export interface BridgeContext {
     get(name: string): unknown;
 }
 export declare class Bridge {
+    private readonly activity;
     private readonly ctx;
     private readonly config;
     private readonly dataDir;
     private store;
     private pairing;
     private sessions;
+    private attachments;
     private owner;
     private pending;
     private workspaces;
@@ -73,6 +75,20 @@ export declare class Bridge {
      * it, so the phone falls back to a flat list instead of calling a dead method.
      */
     private capabilities;
+    /**
+     * Identity every attachment operation is scoped to (protocol §5.10.2). The
+     * transport only calls request handlers on authenticated connections, but the
+     * guard keeps a future relay/unauthenticated path from reaching the staging
+     * area with an empty scope.
+     */
+    private connectionScope;
+    /**
+     * Resolve `session/send` content into DSH prompt parts. A host with no
+     * attachment service (or before start in tests) still accepts text-only sends,
+     * but never an attachment reference it cannot map.
+     */
+    private resolveSendContent;
+    private requireAttachments;
     private requireControls;
     private requireSessions;
     private requireWorkspaces;

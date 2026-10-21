@@ -4,11 +4,29 @@
  * raw durable events + assistant frames without changing seq/type
  * (docs/protocol.md §5–§6).
  */
-import { BridgeError, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary } from "@dsh-mobile/protocol";
+import { BridgeError, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type ImageMediaType } from "@dsh-mobile/protocol";
 export interface MobileSink {
     readonly id: string;
     send(frame: OutboundFrame): boolean;
 }
+/**
+ * One already-resolved prompt content part (protocol §5.10.4). These are the
+ * exact shapes handed to `sessionController.prompt`: the bridge resolves
+ * `attachmentId` references into DSH image base64 / file receipts first, so the
+ * DSH API never sees bridge-internal ids.
+ */
+export type DsPromptContentPart = {
+    type: "text";
+    text: string;
+} | {
+    type: "image";
+    mediaType: ImageMediaType;
+    data: string;
+    name?: string;
+} | {
+    type: "file";
+    receiptId: string;
+};
 export interface SessionControllerLike {
     list(request: unknown, signal: AbortSignal): Promise<{
         items: readonly Record<string, unknown>[];
@@ -104,6 +122,13 @@ export declare function truncateEventLeaves(event: RawSessionEvent, maxString?: 
     event: RawSessionEvent;
     truncated: boolean;
 };
+/**
+ * Default payload-free hash material for `session/send` idempotency. Attachment
+ * image parts are reduced to metadata: hashing a 20 MiB base64 string on every
+ * retry would burn CPU and is unnecessary — the same attachment always yields
+ * the same media type/name/length.
+ */
+export declare function promptHashMaterial(content: readonly DsPromptContentPart[]): unknown;
 /**
  * Shrink a subscribe snapshot until its `res` frame fits `budget` bytes.
  *
@@ -213,10 +238,13 @@ export declare class SessionService {
         sessionId: string;
         requestId: string;
         mode: "queue" | "steer";
-        content: Array<{
-            type: "text";
-            text: string;
-        }>;
+        content: readonly DsPromptContentPart[];
+        /**
+         * Stable, payload-free material for the idempotency hash (protocol §5.10.4).
+         * The bridge passes the raw `SendContentPart[]` (attachment ids, not base64),
+         * so a retry with the same requestId always hashes identically.
+         */
+        contentHashMaterial?: unknown;
         clientTimeZone?: string;
     }): Promise<{
         accepted: true;

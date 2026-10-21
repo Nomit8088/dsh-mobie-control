@@ -23,7 +23,7 @@
     断线恢复、凭据安全存储。
   - **P3 自托管 Gateway**：Node.js + SQLite（纯公网 IP，自签 + pin），host 接入码/配对/presence/帧转发/推送 provider；
     设备 session token、多电脑切换、吊销闭环、进程重启恢复。
-  - **P4 增强**：附件/搜索/fork、E2EE、托盘/自启、上架。
+  - **P4 增强**：搜索/fork、E2EE、托盘/自启、上架（附件 S14/S15 已于 2026-10-21 提前落地）。
 - 每项「建议」列 = 该功能**第一次端到端可验收**的阶段：协议/桥接/鉴权/可靠性能力落 P1；
   App 内交互落 P2；外网、多电脑、推送落 P3；增强项落 P4。
 - 推进方式：**P0（已完成）→ P1 → P2 → P3 → P4**；**完成 = 有可复现证据（测试记录/演示），不是代码写完**
@@ -39,7 +39,7 @@
 | **P1 Host 适配原型** | C1、C2、E1、E2、E4a、E5、E6（LAN）、E7（LAN）、E9（LAN）、N3、A6 + 验收 R1–R5 与 R6（LAN 部分） | bridge 窄协议 + 局域网 TLS + 设备证书；`bridge-probe` 跑通发消息/流式/断线恢复/审批提问竞争/吊销 |
 | **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、S29、A1、A5、G4 | 模拟器完成：扫码/手填配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串；真机 ⏳ |
 | **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、**S6b/S30**、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、G1 + 验收 R6（Gateway）、R7（Gateway）、R8-gw、**R9** | 4G 可用、**一次绑定免重扫**、多台电脑切换、**小米推送**审批、丢手机可吊销、网关重启后恢复；**会话按工作区分类/筛选 + 新会话默认进指定工作区** |
-| **P4 增强** | C9–C12、C14、C15、S9/S10/S13–S28、A3、A7、A9、N1、N5、N6、E10、E11、G2、G3、G5–G8 | 附件/搜索/fork、通知动作、离线缓存、E2EE、电脑托盘、上架 |
+| **P4 增强** | C9–C12、C14、C15、S9/S10/S13、S16–S28、A3、A7、A9、N1、N5、N6、E10、E11、G2、G3、G5–G8 | 搜索/fork、通知动作、离线缓存、E2EE、电脑托盘、上架；**S14/S15 已提前到 2026-10-21 落地** |
 
 > 已定：N2 = **小米 Mi Push**；C11 账号体系不做（远期）；多设备按电脑。
 > 原 E4（设备级凭据）拆为 **E4a LAN 设备凭据（P1）/ E4b Gateway 设备凭据（P3）**，见 §7。
@@ -106,13 +106,13 @@
 | S11 | todo/goal 进度展示 | 长任务可见性 | S | 事件/投影 | — | P3 |
 | S12 | 会话重命名/归档/fork | 管理多任务 | M | `session/rename`、`session/fork` | rename/fork 无幂等键，响应丢失不自动重试 | P3 |
 | S13 | 消息搜索 | 找回历史 | M | `session/search` | 服务端索引可用性；非 P1 必需 | P4 |
-| S14 | 图片发送（拍照/相册） | 截图/参考图 | M | `prompt` image(base64) | 压缩/流量 | P4 |
-| S15 | 文件发送/附件（receipt/上传） | 传代码/文档 | L | 独立 HTTP 路由 + 附件 | 分片、断点、大文件；别塞 WS | P4 |
-| S16 | 图片/文件预览与下载 | 看 agent 产物 | M | `session.attachment`、`workspaceFiles` | — | P4 |
+| S14 | 图片发送（拍照/相册） | 截图/参考图 | M | `prompt` image(base64)；`mobile/v1` `attachment/*`（§5.10） | 压缩/流量；图片需模型支持 vision，否则映射 `session/attachment-invalid` | ✅ **2026-10-21 提前实现**：拍照/相册→JPEG 2048 压缩→分片上传→prompt image part；e2e image 准入通过 |
+| S15 | 文件发送/附件（receipt/上传） | 传代码/文档 | L | 独立 HTTP 路由 + 附件 → **改为 WS 分片** + DSH `fileUploads` receipt | 分片、断点、大文件；不塞 `session/send` | ✅ **2026-10-21 提前实现**：`expo-document-picker` 选文件（真实显示名）→分片→bridge `fileUploads.uploadStream`→prompt file part；e2e 245 KiB 多分片 + 断点续传/幂等/作用域通过 |
+| S16 | 图片/文件预览与下载 | 看 agent 产物 | M | `session.attachment`、`workspaceFiles` | — | P4（当前聊天流只展示附件元数据卡片，不下载字节） |
 | S17 | 语音输入 | 走路/躺着发指令 | M | Android STT | 权限、方言/隐私 | P4 |
 | S18 | 消息复制/反馈/重试 | 日常小便利 | S | `messageFeedback` | — | P4 |
-| S19 | 子 agent 查看 | 复杂任务排查 | M | 事件/subagent API | UI 复杂 | P4 |
-| S20 | Job 列表 + kill | 管后台任务 | M | `job/list/follow/kill` | — | P4 |
+| S19 | 子 agent 查看 | 复杂任务排查 | M | `session/activity` / `session/activity/history` | external/异常记录仅显示状态；inactive 不代表成功 | ✅ 2026-10-21 已实现（仅会话页；只读历史/分页） |
+| S20 | Job 列表 + kill | 管后台任务 | M | `session/activity` / `session/job/output` / `session/job/kill` | 严格会话归属；输出有保留窗口；停止需后续确认 | ✅ 2026-10-21 已实现（仅会话页；非消费输出/停止） |
 | S21 | 文件浏览（只读） | 看产物/仓库 | M | `workspaceFiles/*` | 安全面（路径/大文件） | P4 |
 | S22 | 定时任务 schedule 管理 | 定时跑任务 | M | `schedule/*` | — | P4 |
 | S23 | 命令/skills 触发（/命令、技能） | 高级用户 | M | `commands/*`、`skills/list` | 发现性与 UI | P4 |

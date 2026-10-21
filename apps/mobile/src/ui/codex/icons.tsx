@@ -147,6 +147,33 @@ export function CloseIcon({ size = 14, color, style }: IconProps) {
   );
 }
 
+/** Circled ✕: the composer's expanded attachment toggle. */
+export function CircleCloseIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const stroke = Math.max(1.4, size * 0.08);
+  const bar = Math.max(1.6, size * 0.1);
+  const arm = size * 0.4;
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        style,
+      ]}
+    >
+      <View style={{ position: "absolute", width: arm, height: bar, borderRadius: bar, backgroundColor: ink, transform: [{ rotate: "45deg" }] }} />
+      <View style={{ position: "absolute", width: arm, height: bar, borderRadius: bar, backgroundColor: ink, transform: [{ rotate: "-45deg" }] }} />
+    </View>
+  );
+}
+
 /** ↑ send arrow. */
 export function ArrowUpIcon({ size = 18, color, style }: IconProps) {
   const ink = useIconColor(color, "invert");
@@ -386,6 +413,100 @@ export function CameraIcon({ size = 16, color, style }: IconProps) {
       ]}
     >
       <View style={{ width: lens, height: lens, borderRadius: lens / 2, borderWidth: stroke, borderColor: ink }} />
+    </View>
+  );
+}
+
+/** Gallery: rounded picture frame holding a sun and a mountain. */
+export function GalleryIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.3, size * 0.085);
+  const sun = Math.max(2, size * 0.15);
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size * 0.86,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderRadius: size * 0.18,
+          overflow: "hidden",
+        },
+        style,
+      ]}
+    >
+      <View
+        style={{
+          position: "absolute",
+          top: size * 0.12,
+          right: size * 0.14,
+          width: sun,
+          height: sun,
+          borderRadius: sun / 2,
+          backgroundColor: ink,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          bottom: 0,
+          left: size * 0.06,
+          width: 0,
+          height: 0,
+          borderLeftWidth: size * 0.3,
+          borderRightWidth: size * 0.3,
+          borderBottomWidth: size * 0.4,
+          borderLeftColor: "transparent",
+          borderRightColor: "transparent",
+          borderBottomColor: ink,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          bottom: 0,
+          right: 0,
+          width: 0,
+          height: 0,
+          borderLeftWidth: size * 0.2,
+          borderRightWidth: size * 0.2,
+          borderBottomWidth: size * 0.27,
+          borderLeftColor: "transparent",
+          borderRightColor: "transparent",
+          borderBottomColor: ink,
+          opacity: 0.7,
+        }}
+      />
+    </View>
+  );
+}
+
+/** File: page outline with text lines. */
+export function FileIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.3, size * 0.085);
+  const pageWidth = size * 0.74;
+  const pageHeight = size;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: pageWidth,
+          height: pageHeight,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderRadius: size * 0.14,
+          paddingHorizontal: pageWidth * 0.18,
+          paddingVertical: pageHeight * 0.2,
+          justifyContent: "center",
+          gap: Math.max(2, pageHeight * 0.1),
+        }}
+      >
+        <View style={{ width: "100%", height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+        <View style={{ width: "100%", height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+        <View style={{ width: "62%", height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+      </View>
     </View>
   );
 }

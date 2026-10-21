@@ -18,6 +18,7 @@ import type { KeyValueStore } from "./contracts/storage.ts";
 import type { AppDependencies, RunSelfTestRow } from "./store/deps.ts";
 import { createChatReducer } from "./chat/index.ts";
 import { createAppClient, pairWithQr, createPairingApi } from "./protocol/index.ts";
+import { readAttachmentBytes } from "./attachments/picker.ts";
 import { createHostStore } from "./store/host-store.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
 import { createNativeTransport, createNativeCrypto } from "./native/index.ts";
@@ -118,6 +119,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     settingsStore,
     subscribeClientEvents: hub.subscribe,
     runSelfTest,
+    // Only platform seam for attachments: the store stays React/Expo-free.
+    readAttachmentBytes,
     appVersion: APP_VERSION,
     platform: APP_PLATFORM,
   };

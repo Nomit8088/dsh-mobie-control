@@ -8,8 +8,8 @@
  * This is a *control* surface, not a chat surface: it shows connection state,
  * pending approvals/questions, and the sessions that can be controlled.
  */
-import { useMemo, useState } from "react";
-import { Pressable, RefreshControl, ScrollView, StatusBar, Text, View } from "react-native";
+import { useEffect, useMemo, useState } from "react";
+import { Keyboard, Pressable, RefreshControl, ScrollView, StatusBar, Text, View } from "react-native";
 
 import type { SessionSummary } from "@dsh-mobile/protocol";
 
@@ -27,16 +27,16 @@ import { BrandLockup } from "../ui/brand/BrandLockup.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { CodexAppBar, CodexChipRail, CodexSearchBar, type DeviceChip } from "../ui/codex/AppBar.tsx";
+import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
 import { sendNewThreadCommand } from "../ui/codex/control-actions.ts";
 import { DshSessionConfig, DshWorkspaceBar } from "../ui/codex/DshControlPanel.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
+import { useAttachmentDraft } from "../ui/codex/useAttachmentDraft.ts";
 import {
-  CameraIcon,
   ChevronRightIcon,
   DotIcon,
   GearIcon,
   InfoIcon,
-  KeyboardIcon,
   LaptopIcon,
   MailIcon,
   PlusIcon,
@@ -56,7 +56,6 @@ import {
   shortDir,
 } from "../ui/codex/view-model.ts";
 import {
-  createWorkspaceLabel,
   filterSessionsByWorkspace,
   groupSessionsByWorkspace,
   groupStartsCollapsed,
@@ -79,7 +78,6 @@ export function CodexControlScreen() {
   const sessionsLoading = useAppStore((state) => state.sessionsLoading);
   const workspaces = useAppStore((state) => state.workspaces);
   const workspaceFilter = useAppStore((state) => state.workspaceFilter);
-  const createWorkspaceId = useAppStore((state) => state.createWorkspaceId);
   const pendingLoading = useAppStore((state) => state.pendingLoading);
   const pending = useAppStore((state) => state.pending);
   const creatingSession = useAppStore((state) => state.creatingSession);
@@ -107,11 +105,27 @@ export function CodexControlScreen() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [plusOpen, setPlusOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [micOpen, setMicOpen] = useState(false);
   const [command, setCommand] = useState("");
   const [composerHeight, setComposerHeight] = useState(COMPOSER_CLEARANCE);
+
+  const attachmentCapability = useAppStore((state) => state.attachmentCapability);
+  const attachmentLimits = useAppStore((state) => state.attachmentLimits);
+  const attachmentUploads = useAppStore((state) => state.attachmentUploads);
+  const draft = useAttachmentDraft({
+    capability: attachmentCapability,
+    limits: attachmentLimits,
+    maxCount: attachmentLimits.maxCount,
+    uploads: attachmentUploads,
+    onError: (message) => showToast(message, "warn"),
+  });
+  // Staged attachment ids are host-scoped (protocol §5.10): switching computers
+  // must never carry a draft (and its uploadId) to the new host.
+  useEffect(() => {
+    draft.clear();
+    draft.close();
+  }, [currentHostId]);
 
   const effectiveHostId = scope === "all" ? currentHostId : scope;
   const activeHost = hosts.find((row) => row.binding.hostId === effectiveHostId);
@@ -144,7 +158,6 @@ export function CodexControlScreen() {
   );
   const groups = useMemo(() => groupSessionsByWorkspace(visibleSessions, workspaces), [visibleSessions, workspaces]);
   const grouped = workspaces !== null && workspaces.items.length > 0;
-  const createTargetLabel = createWorkspaceLabel(createWorkspaceId, workspaces);
 
   function isGroupCollapsed(key: string, memberCount: number): boolean {
     const explicit = collapsedGroups[key];
@@ -178,15 +191,18 @@ export function CodexControlScreen() {
       },
       createSession,
       sendChatMessage,
-    });
+    }, draft.effectiveAttachments);
     if (result === "sent") {
       setCommand("");
+      draft.clear();
+      draft.close();
       showToast("指令已投递到电脑", "success");
     } else if (result === "offline") {
       showToast("电脑未连接，无法发送指令", "warn");
     } else if (result === "open_failed") {
       showToast("新建或打开会话失败，指令未发送", "error");
     } else if (result === "send_failed") {
+      // Keep text and drafts on purpose; the user can retry from the session.
       showToast("指令发送失败，请在会话中重试", "error");
     }
   }
@@ -451,10 +467,31 @@ export function CodexControlScreen() {
         value={command}
         onChange={setCommand}
         onSend={() => void runCommand()}
-        onPlus={() => setPlusOpen(true)}
+        onPlus={() => {
+          // Offline and "host lacks attachment support" are different answers.
+          if (!online) {
+            showToast("电脑未连接，无法添加附件", "warn");
+            return;
+          }
+          draft.toggle();
+          if (!draft.open) Keyboard.dismiss();
+        }}
         onMic={() => setMicOpen(true)}
         placeholder={composerPlaceholder(phase)}
-        accessory={<DshSessionConfig mode="new" />}
+        accessory={draft.open ? undefined : <DshSessionConfig mode="new" />}
+        plusExpanded={draft.open}
+        attachmentPanel={<AttachmentDock busy={draft.busy} onPick={(source) => void draft.pick(source)} />}
+        attachmentTray={
+          <AttachmentTray
+            attachments={draft.attachments}
+            uploads={attachmentUploads}
+            maxCount={attachmentLimits.maxCount}
+            onRemove={draft.remove}
+          />
+        }
+        hasAttachments={draft.attachments.length > 0}
+        canSend={command.trim().length > 0 || draft.attachments.length > 0}
+        attachmentsBusy={draft.busy}
         onHeightChange={setComposerHeight}
         sending={sending || creatingSession}
         disabled={!online || creatingSession || sending}
@@ -502,14 +539,6 @@ export function CodexControlScreen() {
           <SheetRow icon={<PowerIcon size={17} />} title="断开当前电脑" danger onPress={() => { setDrawerOpen(false); void disconnect(); }} />
         ) : null}
       </Drawer>
-
-      {/* Quick actions */}
-      <CodexSheet visible={plusOpen} onClose={() => setPlusOpen(false)} title="快速操作" bottomInset={BOTTOM_INSET}>
-        <SheetRow icon={<PlusIcon size={16} color={colors.textSecondary} />} title="新建会话" note={`在电脑端创建新的工作会话${grouped ? `（${createTargetLabel}）` : ""}`} onPress={() => { setPlusOpen(false); void createSession(); }} />
-        <SheetRow icon={<CameraIcon size={17} />} title="扫码添加电脑" note="扫描桌面端显示的配对二维码" onPress={() => { setPlusOpen(false); startPairingFlow("scan"); }} />
-        <SheetRow icon={<KeyboardIcon size={17} />} title="手动输入配对" note="输入配对码与网络参数" onPress={() => { setPlusOpen(false); startPairingFlow("manual"); }} />
-        <SheetRow icon={<GearIcon size={17} />} title="电脑设置与管理" note="查看电脑连接信息与诊断" onPress={() => { setPlusOpen(false); navigate({ name: "host_settings" }); }} />
-      </CodexSheet>
 
       {/* Preset commands (mic) */}
       <CodexSheet visible={micOpen} onClose={() => setMicOpen(false)} title="快捷控制" subtitle={online ? "直接对当前会话生效" : "电脑离线时不可用"} bottomInset={BOTTOM_INSET}>

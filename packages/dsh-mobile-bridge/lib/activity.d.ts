@@ -1,0 +1,57 @@
+import { type SessionActivityValue, type SessionActivityHistoryValue, type SessionJobChunk, type SessionJobOutputValue, type SessionJobKillValue } from "@dsh-mobile/protocol";
+import { type SessionControllerLike } from "./sessions.ts";
+export interface SubagentsLike {
+    listDescendants(sessionId: string, signal?: AbortSignal): Promise<readonly Record<string, unknown>[]>;
+}
+export interface JobsLike {
+    list(caller?: string): readonly Record<string, unknown>[];
+    get(id: string, caller?: string): Record<string, unknown>;
+    readAt?(id: string, from: number, caller?: string): {
+        chunks: readonly SessionJobChunk[];
+        next: number;
+        lossy: boolean;
+    };
+    kill?(id: string, caller?: string, reason?: string): "requested" | "already-finished";
+}
+export interface ActivityOptions {
+    getService(name: string): unknown;
+    maxFrameBytes?: number;
+    timeoutMs?: number;
+}
+export declare class ActivityService {
+    private readonly controller;
+    private readonly options;
+    constructor(controller: SessionControllerLike, options: ActivityOptions);
+    private service;
+    private subagents;
+    private jobs;
+    get support(): SessionActivityValue["support"];
+    private get budget();
+    private signal;
+    /** Cold-safe existence check. No prompt, resolveAgent, or Agent activation. */
+    private assertSession;
+    private descendants;
+    private jobView;
+    private ownedJob;
+    list(args: {
+        sessionId: string;
+    }): Promise<SessionActivityValue>;
+    history(args: {
+        sessionId: string;
+        childSessionId: string;
+        throughSeq?: number;
+        beforeSeq?: number;
+        maxMessages?: number;
+    }): Promise<SessionActivityHistoryValue>;
+    output(args: {
+        sessionId: string;
+        jobId: string;
+        from?: number;
+        maxBytes?: number;
+    }): Promise<SessionJobOutputValue>;
+    kill(args: {
+        sessionId: string;
+        jobId: string;
+        reason?: string;
+    }): Promise<SessionJobKillValue>;
+}

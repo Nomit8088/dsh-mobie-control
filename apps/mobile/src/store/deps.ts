@@ -12,6 +12,7 @@ import type { ChatReducer } from "../contracts/chat.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
+import type { DraftAttachment } from "../attachments/types.ts";
 
 /** Creates the per-session reducer (contracts/chat.ts). Implemented by src/chat. */
 export type ChatReducerFactory = (sessionId: string) => ChatReducer;
@@ -63,6 +64,13 @@ export interface AppDependencies {
   subscribeClientEvents(handlers: Partial<ClientEvents>): () => void;
   /** Optional advanced self test provided by the bootstrap (Settings button). */
   runSelfTest?: RunSelfTestFn;
+  /**
+   * Read the raw bytes of a picked attachment for `uploadAttachment`.
+   * Bootstrap binds this to expo-file-system (`new File(uri).bytes()`); unit
+   * tests inject a fake. Absent => attachment sending is reported as
+   * unavailable instead of silently dropping the draft.
+   */
+  readAttachmentBytes?: (draft: DraftAttachment) => Promise<Uint8Array>;
   /** Display-only version strings. */
   appVersion?: string;
   platform?: string;

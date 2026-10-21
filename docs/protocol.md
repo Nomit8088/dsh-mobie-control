@@ -41,6 +41,19 @@
 > **P3 追加（2026-10-19）**：`workspace/list` 与 `session/create.workspaceId`（工作区分类与选择，§5.8/§5.9）。
 > 只读分类 + 创建时指定归属，不含工作区增删改与归档动作。
 
+### 2026-10-21 协议扩展：会话活动（S19/S20）
+
+只在 App 会话页使用。完整 request/value 类型见 `packages/mobile-protocol/src/activity.ts` 与 `methods.ts`；桥接实现见 `packages/dsh-mobile-bridge/src/activity.ts`。以下均为【协议定义】，接口匹配已安装 DSH 的 `subagents.listDescendants`、`sessionController.follow/page` 和 `jobs.list/get/readAt/kill` 源码与声明。
+
+| 方法 / 同名 capability | 参数 | 语义 |
+|---|---|---|
+| `session/activity` | `sessionId` | 返回子代理后代目录、精确归属当前会话的 jobs、各能力 support 与 truncated 标记；不含 unowned jobs |
+| `session/activity/history` | `sessionId, childSessionId, throughSeq?, beforeSeq?, maxMessages?` | 每次校验子代理后代归属；首读仅取临时 follow opening snapshot 后释放；后续固定 throughSeq 分页；不替换主订阅、不恢复子代理执行 |
+| `session/job/output` | `sessionId, jobId, from?, maxBytes?` | `readAt` 非消费读取；from/next 为绝对 UTF-8 字节偏移；lossy 表示保留窗口缺口，truncated 表示仍有下一段；响应按真实序列化字节限幅 |
+| `session/job/kill` | `sessionId, jobId, reason?` | 再校验绑定和精确 owner 后请求停止；requested 仅代表请求受理，实际终态需后续列表/输出确认 |
+
+`session/activity` 可在底层服务缺失时返回各 support=false；其余 capability 依服务实际能力公布。无能力的旧 bridge 不影响聊天。子代理 `inactive` 仅表示当前空闲，不代表成功；external/诊断条目无可读本地历史。job 输出不调用消费式 `jobs.read`，不取走模型的一次性结果。所有新方法均遵循既有绑定吊销检查与帧上限。历史 maxMessages 默认 30、上限 100，单次输出原始文本上限 64 KiB（还受帧预算与 chunk 数限制）。
+
 ### 0.3 非目标
 
 - 不透传 DSH 官方 Web 信封（`{type:'client-request', rpcId, method, payload}`、`/api/remote.mux` 的
@@ -191,13 +204,15 @@ P3（手机 → Gateway → bridge）：先走 Gateway 的 relay 预置握手（
 
 ### 2.4 帧格式、上限与编码
 
-- 只使用 WebSocket **文本帧**；每帧一个 JSON 对象（UTF-8）。二进制帧不接受（v1 无附件；后续大文件走独立 HTTP）。
+- 只使用 WebSocket **文本帧**；每帧一个 JSON 对象（UTF-8）。二进制帧不接受。附件以 JSON + 标准 base64
+  分片传输（§5.10），不另开 HTTP 路由。
 - 顶层必须有字符串字段 `t`（帧类型）。未知 `t` ⇒ `error {code:"protocol/bad-frame"}` 并关闭连接（4xxx）。
 - 帧大小上限（`hello_ok.limits.maxFrameBytes` 下发，默认值）：
 
 | 方向 | 上限 | 说明 |
 |---|---|---|
 | 手机 → bridge | 256 KiB | RPC args、答复足够；超限关闭 `4007` |
+| 手机 → bridge（`attachment/chunk`） | 96 KiB 原始字节/片（base64 后约 128 KiB） | 见 §5.10；`hello_ok.limits.attachmentChunkBytes` 以服务端下发为准 |
 | bridge → 手机 | 1 MiB | 单条超长工具输出等，按 §6.2 截断并标记 |
 
 - JSON 约束：对象嵌套深度 ≤ 64；不接受 `NaN/Infinity`；数字只用 IEEE-754 安全整数（时间戳毫秒）。
@@ -647,7 +662,13 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/not-found` | 会话不存在 | 否 | |
 | `session/agent-busy` | Agent 忙态拒收 | 否（由用户决定） | `implementation-facts.md` §A4（官方映射） |
 | `session/request-id-conflict` | 同 `requestId` 的在途请求内容不一致 | 否 | bridge 在途幂等表（§4.4） |
-| `session/attachment-invalid` | 附件非法（v1 无附件，预留） | 否 | §A4 |
+| `session/attachment-invalid` | 附件被 DSH 拒绝（模型不支持图片、图片解码/尺寸非法等） | 否 | §A4、§5.10 |
+| `attachment/not-found` | 上传标识不存在、不属于本设备/会话，或已被清理 | 否 | 重新选择并上传 |
+| `attachment/expired` | 上传/提交的附件超过 TTL | 否 | 重新选择并上传 |
+| `attachment/too-large` | 单附件或暂存总量超限（见 §5.10） | 否 | 手机在选图时先限大小 |
+| `attachment/conflict` | 同一 `uploadId` 已被不同参数/其它会话占用 | 否 | 生成新的 `uploadId` |
+| `attachment/invalid-chunk` | 分片序号不连续或 base64 非法 | 否 | 从 `nextIndex` 续传，不要乱序重发 |
+| `attachment/unavailable` | 电脑未组合附件服务（`fileUploads`/附件能力不可用） | 否 | 按 caps 协商避免 |
 | `session/create-failed` | 新建失败 | 否 | |
 | `session/fork-failed` | fork 失败（`atSeq` 非法等） | 否 | |
 | `session/rename-failed` | 重命名失败 | 否 | |
@@ -713,6 +734,10 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | 方法/操作 | 重试 | 身份键 | 规则 |
 |---|---|---|---|
 | `session/send` | ✅ 自动 | `requestId`（客户端生成，永久稳定） | 超时/断线后用**同一 `requestId` + 同一内容**重试；bridge 必须按 `(sessionId, requestId)` **合并在途调用**（见下） |
+| `attachment/begin` | ✅ 自动 | `uploadId`（客户端生成） | 幂等：同 `uploadId` 重新 `begin` 返回已收字节与 `nextIndex`；参数不一致 ⇒ `attachment/conflict` |
+| `attachment/chunk` | ✅ 自动 | `uploadId` + `index` | 从 `begin/前一片` 返回的 `nextIndex` 继续；同 index + 同内容的重发幂等；跳号/内容变化 ⇒ `attachment/invalid-chunk` |
+| `attachment/commit` | ✅ 自动 | `uploadId` | 重复 commit 返回同一 `attachmentId`；TTL 内有效 |
+| `attachment/abort` | ✅ 自动 | `uploadId` | 幂等；未知 id 返回成功（无副作用） |
 | `session/list`、`session/search`、`session/history`、`session/projections`、`pending/list`、`host/info`、`workspace/list` | ✅ 自动 | 无 | 只读，安全（`workspace/list` 每次现读内存投影，§L6） |
 | `session/create` | ❌ 不自动 | 无（v1） | 非幂等；超时后先 `session/list` 对账再决定（官方 create 可能复用空白会话，§A2）；带 `workspaceId` 时同样不自动重试（§5.9） |
 | `session/fork` | ❌ 不自动 | 无（v1） | 同上；超时后对账 |
@@ -768,13 +793,17 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/unsubscribe` | `{subId}` | `{}` | bridge 本地关闭上游 follow |
 | `session/projections` | `{sessionId}` | `{kind:'sequenced',asOfSeq,values}` / `{kind:'migration-required',values}` / `null` | `sessionController.projections`（§A5） |
 | `session/subscribeControl`【P2】 | `{}` | `{subId, baseline:{projections}}` | `sessionController.control`（§A5） |
+| `attachment/begin` | `{uploadId, sessionId, kind, name?, mediaType?, byteLength}` | `{uploadId, received, nextIndex, chunkBytes, expiresAt}` | bridge 本地暂存（§5.10）；文件在 `commit` 时交 DSH `fileUploads` |
+| `attachment/chunk` | `{uploadId, index, data}` | `{received, nextIndex}` | bridge 严格按序拼接 base64 字节（§5.10） |
+| `attachment/commit` | `{uploadId}` | `UploadedAttachment` | 图片保留 base64 待 prompt；文件落 DSH receipt（§5.10） |
+| `attachment/abort` | `{uploadId}` | `{}` | 丢弃暂存，幂等 |
 | `pending/list` | `{}` | `{revision, items:[Pending]}` | bridge 注册表 + `userQuestions` 投影（§B5、§7.6） |
 | `approval/respond` | `{pendingId, value}` | `{settled:true, duplicate?, outcome}` | `$events/result`（经 loopback owner 客户端 ⏳ §D3） |
 | `question/respond` | `{pendingId, answers}` | `{settled:true, duplicate?, outcome}` | `open`: waterfall；`continued`: `ctx.userQuestions.answer`（§B5） |
 
 - 方法名分隔符是 `/`；命名空间只用于分组，bridge 按完整字符串匹配白名单。
-- **v1 不暴露**：terminal、settings、pluginManager、任意文件浏览、模型选择、附件。
-  这些属于桌面能力或需要另行核实 DSH API（不在 `implementation-facts.md` 结论内），不得在协议里先写死。
+- **v1 不暴露**：terminal、settings、pluginManager、任意文件浏览、模型选择。附件只开放 §5.10 的
+  「用户选择的图片/文件上传 + prompt 引用」，**不是**任意路径浏览或读写；不要让协议新增 path 参数。
 - **v1 暴露 WorkSpace（P3）**：`workspace/list` 与 `session/create.workspaceId` 只做「分类 + 选择」，
   **不做**工作区创建/重命名/删除、归档动作、pin、组内排序。依据见 §L；刻意不暴露 `workspace/follow`
   （registry 是同步投影，见 §L6）与 `directoryPicker/*`（目录选择属桌面能力）。
@@ -802,7 +831,11 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
     "sessionId": "s_...",
     "requestId": "r_01J9Z8X3K2Q4",
     "mode": "queue",          // "queue"（默认）| "steer"
-    "content": [{ "type": "text", "text": "把 README 里的命令跑一遍" }],
+    "content": [
+      { "type": "text", "text": "这两张截图里哪张是报错？" },
+      { "type": "image", "attachmentId": "att_..." },   // 先经 §5.10 上传并 commit
+      { "type": "file", "attachmentId": "att_..." }
+    ],
     "clientTimeZone": "Asia/Shanghai"
   }
 }
@@ -812,8 +845,11 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   bridge 原样传给 `prompt.requestId`（它会持久化到被接受的 user message，§A4）。
 - `mode`：`queue` ⇒ 官方 `agent.followup`（排队）；`steer` ⇒ 官方 `agent.steer`（打断并引导）。
   **`steer` 不是取消**；要停止当前回合用 `session/stop`。UI 必须把这两个动作分开。
-- `content`：v1 只承诺 `{"type":"text","text":"..."}`；`content` 映射到 DSH `PromptContentPart` 的细节
-  已由 P1 实测：bridge 发送 `{type:'text',text}`，真实 prompt/回合正常（R1/R2/q1-*）。✅已运行验证。
+- `content`：至少一个非空白文本 part 或一个附件 part，顺序即用户选择顺序；文本 part 原样映射，
+  `image`/`file` part 的 `attachmentId` 必须先由同一个设备/绑定/会话在 §5.10 上传并 commit。
+  bridge 把 `image` 解析成 DSH `PromptContentPart {type:'image',mediaType,data(base64),name?}`，
+  把 `file` 解析成 `{type:'file',receiptId}`（receipt 由 DSH `fileUploads` 在 commit 时签发）。
+  DSH 的模型能力检查失败会映射为 `session/attachment-invalid`（`MODEL_DOES_NOT_SUPPORT_IMAGES` 等）。
 - 忙态/非法附件由官方映射为 `session/agent-busy` / `session/attachment-invalid`（§A4），bridge 原样转成错误码。
 - `clientTimeZone` 可选；bridge 透传，用于 DSH 的时间上下文。
 
@@ -1030,6 +1066,94 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   静默会把「配置写错」伪装成「功能正常」。
 - 手机想显式降级时传 `{ "allowUngrouped": true }`，bridge 跳过第 3 步。
 - 错误码定义见 §4.3「workspace/」分组（此处不重复列表，避免两处漂移）。
+
+### 5.10 附件上传与 prompt 引用（S14/S15）
+
+> 目标：手机拍照/相册/文件选择后，把字节真正送到电脑端 DSH，并作为 `prompt` 的 content part。
+> 约束：WS 入站帧 256 KiB、Dsh `prompt` 接受图片 base64 / 文件 receipt；因此**字节走分片、prompt 只引用
+> `attachmentId`**，避免把大 base64 直接塞进 `session/send`。
+
+#### 5.10.1 能力与限制
+
+- `hello_ok.caps` 含 `"attachment"` 才可用。手机在没有该能力时不得展示/启用附件入口。
+- 限制由 `hello_ok.limits` 下发，客户端必须按服务端值执行：
+
+| limit | 默认 | 含义 |
+|---|---|---|
+| `attachmentMaxBytes` | 20 MiB | 单个附件的原始字节上限 |
+| `attachmentChunkBytes` | 96 KiB | 每个 `attachment/chunk` 的**原始字节**上限；base64 后约 128 KiB |
+| `attachmentMaxCount` | 6 | 一条 prompt 的附件数量上限 |
+| `attachmentTtlMs` | 30 分钟 | 暂存/提交后的附件有效期；过期后必须重新上传 |
+
+- 图片 `mediaType` 只接受 `image/png`、`image/jpeg`、`image/webp`、`image/gif`；手机端建议先压缩成 JPEG
+  （长边 ≤ 2048）再上传。单个文件按原字节保存，不做内容转换。
+- `uploadId`、`attachmentId` 都是 URL-safe 标识；`uploadId` 由手机生成（8–128 字符），
+  `attachmentId` 由 bridge 生成（`att_...`）。
+
+#### 5.10.2 上传状态机
+
+```text
+begin(uploadId, sessionId, kind, name?, mediaType?, byteLength)
+  → received / nextIndex / chunkBytes / expiresAt
+chunk(uploadId, index=nextIndex, data=base64(bytes[offset..offset+chunkBytes]))
+  → received / nextIndex
+...（重复直到 received == byteLength）
+commit(uploadId) → UploadedAttachment { attachmentId, kind, name, mediaType?, byteLength, expiresAt }
+```
+
+- `begin` 幂等：断线重连后用**同一个 `uploadId` + 同样的参数**再次 `begin`，从 `nextIndex` 续传；
+  参数不一致（kind/session/byteLength/mediaType 等）⇒ `attachment/conflict`。
+- `chunk.index` 必须等于服务端返回的 `nextIndex`；同一 index + 同一 `data` 的重发幂等返回当前进度，
+  跳号/内容变化 ⇒ `attachment/invalid-chunk`。
+- `data` 是**标准 base64（带 `=` padding）**，不是 base64url；decode 后不得超过 `chunkBytes`。
+- `commit` 幂等：重复 commit 返回同一 `attachmentId`；`abort` 幂等丢弃暂存。
+- 暂存只在**同一个 authenticated device + binding + session** 内可见；跨连接/跨会话引用一律失败。
+- 建议上限（bridge 实现可更严格）：24 个并发上传、总暂存量 64 MiB；超限 `attachment/too-large`。
+
+#### 5.10.3 上传请求示例
+
+```jsonc
+// 1) 开始
+{"t":"req","id":"c_30","method":"attachment/begin","args":{
+  "uploadId":"u_01J9Z8X3K2Q4","sessionId":"s_01","kind":"image",
+  "name":"IMG_0001.jpg","mediaType":"image/jpeg","byteLength":184320}}
+{"t":"res","id":"c_30","ok":true,"value":{
+  "uploadId":"u_01J9Z8X3K2Q4","received":0,"nextIndex":0,"chunkBytes":98304,"expiresAt":1760001800000}}
+
+// 2) 分片（第 0 片）
+{"t":"req","id":"c_31","method":"attachment/chunk","args":{
+  "uploadId":"u_01J9Z8X3K2Q4","index":0,"data":"/9j/4AAQSkZJRgABAQ…"}}
+{"t":"res","id":"c_31","ok":true,"value":{"received":98304,"nextIndex":1}}
+// ...重复直到 received == byteLength
+
+// 3) 提交
+{"t":"req","id":"c_39","method":"attachment/commit","args":{"uploadId":"u_01J9Z8X3K2Q4"}}
+{"t":"res","id":"c_39","ok":true,"value":{
+  "attachmentId":"att_7Kp2…","kind":"image","name":"IMG_0001.jpg",
+  "mediaType":"image/jpeg","byteLength":184320,"expiresAt":1760003600000}}
+```
+
+然后发送（附件 part 只引用 id，不重复字节）：
+
+```jsonc
+{"t":"req","id":"c_40","method":"session/send","args":{
+  "sessionId":"s_01","requestId":"r_01J9Z8X4","mode":"queue",
+  "content":[{"type":"text","text":"看看这张截图"},
+             {"type":"image","attachmentId":"att_7Kp2…"}]}}
+```
+
+#### 5.10.4 bridge → DSH 映射（bridge 责任）
+
+- 图片：commit 时暂存原始字节（或规范化 base64）；`session/send` 时解析为
+  `{type:'image',mediaType,data:base64, name?}`，由 DSH `attachments.admitPromptContent` 校验/持久化。
+- 文件：commit 时调用 DSH Host `fileUploads.uploadStream({sessionId, data:AsyncIterable<Uint8Array>, name})`，
+  保存返回的 `receiptId`；`session/send` 时解析为 `{type:'file',receiptId}`。receipt 在同一 Session 内有效，
+  被 prompt 接受后由 DSH 的 queue/history 观察机制回收；未接受时 TTL 到期丢弃。
+- 内容哈希（§4.4 的 requestId 幂等）不得包含大 base64：用 `attachmentId + kind + name + byteLength`
+  计算稳定摘要即可；同一 requestId 重发必须得到相同摘要。
+- 附件用尽或 abort 后从暂存删除；bridge 重启会丢失暂存 ⇒ 手机必须重新上传（`attachment/not-found`）。
+- 安全：不得把附件写入可被其它设备读取的共享目录；日志只记录 `uploadId/attachmentId` 与字节数，
+  不打印 base64、文件名以外的路径或内容。
 
 ---
 
@@ -1699,16 +1823,18 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
  "bindingId":"b_5d2c...","authEpoch":3,
  "proof":{"alg":"Ed25519","sig":"MEQCIF..."},
  "app":{"name":"dsh-mobile","version":"0.1.0","platform":"android"},
- "caps":["session/list","session/send","session/subscribe","approval","question","pending/list"]}
+ "caps":["session/list","session/send","session/subscribe","attachment","approval","question","pending/list"]}
 
 // bridge → 手机
 {"t":"hello_ok","v":"mobile/v1","hostBootId":"hb_71c0...","generation":7,
  "host":{"hostId":"h_3f9a...","name":"书房 PC","platform":"windows","dshVersion":"0.2.1-rc.2","bridgeVersion":"0.1.0"},
  "binding":{"bindingId":"b_5d2c...","role":"operator","authEpoch":3,"certificateExpiresAt":1775520000000},
  "caps":["session/list","session/send","session/subscribe","session/assistantStream",
-         "approval","question","pending/list","host/info"],
+         "attachment","approval","question","pending/list","host/info"],
  "limits":{"maxFrameBytes":1048576,"pingIntervalMs":25000,"pongTimeoutMs":10000,
-           "idleTimeoutMs":75000,"reqTimeoutMs":15000,"maxInFlight":16,"pendingRetentionMs":3600000},
+           "idleTimeoutMs":75000,"reqTimeoutMs":15000,"maxInFlight":16,"pendingRetentionMs":3600000,
+           "attachmentMaxBytes":20971520,"attachmentChunkBytes":98304,
+           "attachmentMaxCount":6,"attachmentTtlMs":1800000},
  "time":1760000000123}
 
 // 心跳
@@ -1920,11 +2046,12 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
    Gateway 只签 session token；这样即使 Gateway 被攻陷，攻击者也不能凭空给新设备签发「主机认可的绑定」。
 10. **同 binding 单连接（supersede）**：v1 不做同设备多窗口/多连接；手机 App 单连接，简化 pending 广播与
     订阅一致性。多设备广播仍保留（多台手机互不 supersede）。
-11. **不暴露 workspace 写入面/模型/附件/terminal**：v1 方法表即全部能力；`host/info` 之外不额外发明 DSH
+11. **不暴露 workspace 写入面/模型/terminal**：v1 方法表即全部能力；`host/info` 之外不额外发明 DSH
     未核实接口。**修正（2026-10-19）**：旧文写「workspace 枚举接口未核实」已过时——0.2.1-rc.2 有完整
     Workspace Remote API（`implementation-facts.md` §L）。v1 只开放**读分类 + 创建时指定归属**
     （`workspace/list`、`session/create.workspaceId`），不开放 create/rename/delete/archive/pin/排序与
-    `directoryPicker/*`（§5.8、§5.9）。
+    `directoryPicker/*`（§5.8、§5.9）。**修正（2026-10-21）**：附件不再是「不暴露」——
+    只开放 §5.10 的「用户选择图片/文件上传 + prompt 引用」，仍不开放任意路径浏览/读写。
 11a. **为什么不订阅 `workspace/follow`**：`ctx.workspaceRegistry.list()` 是同步内存投影、不做持久化读
     （§L6），`workspace/list` 现读即最新；订阅流会引入 baseline/增量/重连三套状态，却只换来「省一次
     RPC」。代价写清：手机在电脑端增删工作区后，必须**重新拉取**才能看到（刷新/重连时自然发生）。
@@ -2026,6 +2153,8 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 - C→S 帧仍限制 256 KiB，超限按 `transport/frame-too-large` + `bye 4007` 处理；`hello_ok.limits.maxFrameBytes`
   只描述 **S→C** 上限（1 MiB）。客户端必须自行约束上行；bridge 不接受超过 256 KiB 的入站帧。
+  `attachment/chunk` 的原始字节上限由 `attachmentChunkBytes`（默认 96 KiB）另行列明，确保 base64+envelope
+  仍在 256 KiB 内。
 - `hello.caps` 是客户端**要求**的能力集合；其中任何一项 bridge 未启用 ⇒ `protocol/unsupported-capability` + `bye 4002`。
 - `hello_ok.caps` 是 bridge **启用**集合；客户端只使用双方交集（不额外下发交集字段）。
 - S→C 超出 1 MiB 的帧不得静默丢弃：bridge 关闭连接（`4007 frame-too-large`），客户端重订阅。

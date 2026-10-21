@@ -1,4 +1,5 @@
 /** mobile/v1 method args and values (docs/protocol.md §5, §7). */
+import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
 import type { HostInfo } from "./frames.ts";
 import type { Limits } from "./constants.ts";
 import type { ControlCatalog, SessionControlSettings, SessionSettingsPatch } from "./controls.ts";
@@ -85,9 +86,27 @@ export interface SessionSnapshot {
   assistantStream?: AssistantStreamBaseline;
 }
 
-export interface SendContentPart {
-  type: "text";
-  text: string;
+export type ImageMediaType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export type AttachmentKind = "image" | "file";
+
+/**
+ * The phone uploads bytes once; a prompt content part may then cite the opaque
+ * bridge attachment id instead of re-sending base64 (protocol §5.10).
+ */
+export type SendContentPart =
+  | { type: "text"; text: string }
+  | { type: "image"; attachmentId: string }
+  | { type: "file"; attachmentId: string };
+
+/** One finalized bridge-staged attachment (protocol §5.10.3). */
+export interface UploadedAttachment {
+  attachmentId: string;
+  kind: AttachmentKind;
+  name: string;
+  mediaType?: ImageMediaType;
+  byteLength: number;
+  expiresAt: number;
 }
 
 export type ProjectionValue =
@@ -147,6 +166,10 @@ export interface PendingItemQuestion {
 export type PendingItem = PendingItemApproval | PendingItemQuestion;
 
 export interface MethodArgsMap {
+  "session/activity": { sessionId: string };
+  "session/activity/history": { sessionId: string; childSessionId: string; throughSeq?: number; beforeSeq?: number; maxMessages?: number };
+  "session/job/output": { sessionId: string; jobId: string; from?: number; maxBytes?: number };
+  "session/job/kill": { sessionId: string; jobId: string; reason?: string };
   "host/info": Record<string, never>;
   "workspace/list": Record<string, never>;
   "workspace/create": { path: string };
@@ -171,12 +194,32 @@ export interface MethodArgsMap {
   "session/subscribe": { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: number };
   "session/unsubscribe": { subId: string };
   "session/projections": { sessionId: string };
+  /**
+   * Attachment upload (protocol §5.10). `uploadId` is client-minted and stable
+   * across retries; `begin` is idempotent so a dropped connection resumes from
+   * `nextIndex` instead of re-sending the whole file.
+   */
+  "attachment/begin": {
+    uploadId: string;
+    sessionId: string;
+    kind: AttachmentKind;
+    name?: string;
+    mediaType?: ImageMediaType;
+    byteLength: number;
+  };
+  "attachment/chunk": { uploadId: string; index: number; data: string };
+  "attachment/commit": { uploadId: string };
+  "attachment/abort": { uploadId: string };
   "pending/list": Record<string, never>;
   "approval/respond": { pendingId: string; value: AnswerValue };
   "question/respond": { pendingId: string; answers: QuestionAnswerItem[] };
 }
 
 export type MethodValueMap = {
+  "session/activity": SessionActivityValue;
+  "session/activity/history": SessionActivityHistoryValue;
+  "session/job/output": SessionJobOutputValue;
+  "session/job/kill": SessionJobKillValue;
   "host/info": {
     host: HostInfo;
     caps: string[];
@@ -203,6 +246,19 @@ export type MethodValueMap = {
   "session/subscribe": { subId: string; snapshot: SessionSnapshot };
   "session/unsubscribe": Record<string, never>;
   "session/projections": ProjectionValue;
+  "attachment/begin": {
+    uploadId: string;
+    /** Bytes already staged for this uploadId (0 for a fresh upload). */
+    received: number;
+    /** Index the next `attachment/chunk` must carry. */
+    nextIndex: number;
+    /** Accepted raw bytes per chunk; never exceed this. */
+    chunkBytes: number;
+    expiresAt: number;
+  };
+  "attachment/chunk": { received: number; nextIndex: number };
+  "attachment/commit": UploadedAttachment;
+  "attachment/abort": Record<string, never>;
   "pending/list": { revision: number; items: PendingItem[] };
   "approval/respond": RespondValue;
   "question/respond": RespondValue;

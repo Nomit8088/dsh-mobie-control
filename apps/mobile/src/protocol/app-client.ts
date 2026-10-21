@@ -14,7 +14,9 @@
  * subscribe and no lost messages.
  */
 import {
+  CAP_ATTACHMENT,
   b64urlEncode,
+  base64Encode,
   type AnswerValue,
   type ApprovalRequestFrame,
   type AssistantFrame,
@@ -37,12 +39,23 @@ import {
   type SessionSnapshot,
   type SessionSummary,
   type SubEndFrame,
+  type UploadedAttachment,
   type ControlCatalog,
   type SessionControlSettings,
   type SessionSettingsPatch,
   type ProjectionValue,
   type WorkspaceListValue,
 } from "@dsh-mobile/protocol";
+import type { AttachmentLimits } from "../attachments/types.ts";
+import {
+  ATTACHMENT_TOO_LARGE_TEXT,
+  ATTACHMENT_UNAVAILABLE_TEXT,
+  DEFAULT_ATTACHMENT_LIMITS,
+  attachmentSizeError,
+  formatByteSize,
+  isAttachmentLocalId,
+} from "../attachments/limits.ts";
+import { uploadChunkBytes } from "../attachments/bytes.ts";
 import type {
   AppClient,
   ClientEvents,
@@ -50,6 +63,7 @@ import type {
   CreateSessionOptions,
   CreateSessionResult,
   GatewayHostPresence,
+  UploadAttachmentInput,
 } from "../contracts/client.ts";
 import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
 import { createConnection, ProtocolConnection } from "./connection.ts";
@@ -1120,6 +1134,22 @@ export class AppClientImpl implements AppClient {
     return [...(this.connection?.hello?.caps ?? [])];
   }
 
+  /**
+   * Attachment limits (protocol §5.10.1). Values come from `hello_ok.limits`;
+   * before connecting (or on a host that advertised none) the frozen defaults
+   * apply so pickers can still cap image size locally.
+   */
+  get attachmentLimits(): AttachmentLimits {
+    const limits = this.connection?.limits;
+    if (limits === undefined) return { ...DEFAULT_ATTACHMENT_LIMITS };
+    return {
+      maxBytes: limits.attachmentMaxBytes,
+      chunkBytes: limits.attachmentChunkBytes,
+      maxCount: limits.attachmentMaxCount,
+      ttlMs: limits.attachmentTtlMs,
+    };
+  }
+
   private requireCapability(capability: string): ProtocolConnection {
     const connection = this.requireConnection();
     if (!connection.hello?.caps.includes(capability)) {
@@ -1146,6 +1176,31 @@ export class AppClientImpl implements AppClient {
 
   async sessionProjections(sessionId: string): Promise<ProjectionValue> {
     return this.requireCapability("session/projections").rpc("session/projections", { sessionId });
+  }
+
+  private activityConnection(capability: string): ProtocolConnection {
+    const connection = this.requireConnection();
+    if (!connection.hello?.caps.includes(capability)) {
+      throw new ClientProtocolError("activity/unsupported", "这台电脑不支持此会话活动功能", { retryable: false });
+    }
+    return connection;
+  }
+
+  async sessionActivity(sessionId: string): Promise<MethodValueMap["session/activity"]> {
+    return this.activityConnection("session/activity").rpc("session/activity", { sessionId });
+  }
+
+  async subagentHistory(args: MethodArgsMap["session/activity/history"]): Promise<MethodValueMap["session/activity/history"]> {
+    return this.activityConnection("session/activity/history").rpc("session/activity/history", args);
+  }
+
+  async jobOutput(args: MethodArgsMap["session/job/output"]): Promise<MethodValueMap["session/job/output"]> {
+    return this.activityConnection("session/job/output").rpc("session/job/output", args);
+  }
+
+  async killJob(args: MethodArgsMap["session/job/kill"]): Promise<MethodValueMap["session/job/kill"]> {
+    // Cancellation is admitted once; never auto-retry an ambiguous response.
+    return this.activityConnection("session/job/kill").rpc("session/job/kill", args);
   }
 
   async createSession(options: CreateSessionOptions = {}): Promise<CreateSessionResult> {
@@ -1215,19 +1270,51 @@ export class AppClientImpl implements AppClient {
     mode: "queue" | "steer",
     requestId?: string,
   ): Promise<MethodValueMap["session/send"]> {
+    const stableRequestId = requestId ?? (await this.newSendRequestId());
+    return this.sendContent(sessionId, stableRequestId, [{ type: "text", text }], mode);
+  }
+
+  /**
+   * `session/send` with an explicit content array (protocol §5.3/§5.10).
+   * Text-only sends delegate here, so both share the same offline outbox,
+   * 120s unconfirmed-send window and stable-requestId idempotency (§4.4).
+   */
+  async sendContent(
+    sessionId: string,
+    requestId: string,
+    content: SendContentPart[],
+    mode: "queue" | "steer",
+  ): Promise<MethodValueMap["session/send"]> {
+    if (!Array.isArray(content) || content.length === 0) {
+      throw new ClientProtocolError("protocol/args-invalid", "发送内容不能为空", { retryable: false });
+    }
+    for (const part of content) {
+      if (part.type === "text") {
+        if (typeof part.text !== "string" || part.text.trim().length === 0) {
+          throw new ClientProtocolError("protocol/args-invalid", "文本内容不能为空", { retryable: false });
+        }
+      } else if (part.type === "image" || part.type === "file") {
+        if (typeof part.attachmentId !== "string" || part.attachmentId.length === 0) {
+          throw new ClientProtocolError("protocol/args-invalid", "附件引用缺少 attachmentId", { retryable: false });
+        }
+      } else {
+        throw new ClientProtocolError("protocol/args-invalid", "未知的内容类型", { retryable: false });
+      }
+    }
+    if (typeof requestId !== "string" || !/^[A-Za-z0-9._-]{8,128}$/.test(requestId)) {
+      throw new ClientProtocolError("protocol/args-invalid", "requestId 无效", { retryable: false });
+    }
+    const stableContent = content.map((part) => ({ ...part }));
     const connection = this.connection;
     if (connection === null || !connection.isReady) {
       if (this.currentHostValue === null || this.stopped) {
         throw new ClientProtocolError("protocol/not-ready", "尚未连接到电脑", { retryable: true });
       }
       // Offline: queue with a stable requestId; flushed after reconnect.
-      const queuedId = requestId ?? (await this.newSendRequestId());
-      return this.enqueuePendingSend({ sessionId, requestId: queuedId, content: [{ type: "text", text }], mode });
+      return this.enqueuePendingSend({ sessionId, requestId, content: stableContent, mode });
     }
-    const stableRequestId = requestId ?? (await this.newSendRequestId());
-    const content: SendContentPart[] = [{ type: "text", text }];
     try {
-      return await connection.send(sessionId, stableRequestId, content, mode);
+      return await connection.send(sessionId, requestId, stableContent, mode);
     } catch (error) {
       const normalized =
         error instanceof ClientProtocolError
@@ -1239,14 +1326,147 @@ export class AppClientImpl implements AppClient {
         const hostBootId = connection.hostBootId;
         return this.enqueuePendingSend({
           sessionId,
-          requestId: stableRequestId,
-          content,
+          requestId,
+          content: stableContent,
           mode,
           ...(hostBootId === undefined ? {} : { hostBootId }),
         });
       }
       throw normalized;
     }
+  }
+
+  /**
+   * Upload one attachment (protocol §5.10): idempotent begin -> sequential
+   * chunks -> commit. A dropped connection keeps the bridge's staged bytes, so
+   * the caller retries with the same `localId` and this method resumes from the
+   * reported `nextIndex` instead of re-sending the whole file.
+   */
+  async uploadAttachment(
+    sessionId: string,
+    input: UploadAttachmentInput,
+    onProgress?: (received: number, total: number) => void,
+  ): Promise<UploadedAttachment> {
+    const connection = this.requireConnection();
+    if (!this.capabilities.includes(CAP_ATTACHMENT)) {
+      throw new ClientProtocolError("attachment/unavailable", ATTACHMENT_UNAVAILABLE_TEXT, { retryable: false });
+    }
+    const bytes = input.bytes;
+    const total = input.byteLength;
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+      throw new ClientProtocolError("protocol/args-invalid", "附件内容为空", { retryable: false });
+    }
+    if (!isAttachmentLocalId(input.localId)) {
+      throw new ClientProtocolError("protocol/args-invalid", "附件上传标识无效", { retryable: false });
+    }
+    if (typeof input.name !== "string" || input.name.trim().length === 0) {
+      throw new ClientProtocolError("protocol/args-invalid", "附件缺少文件名", { retryable: false });
+    }
+    if (input.kind !== "image" && input.kind !== "file") {
+      throw new ClientProtocolError("protocol/args-invalid", "附件类型无效", { retryable: false });
+    }
+    if (input.kind === "image" && input.mediaType === undefined) {
+      throw new ClientProtocolError("protocol/args-invalid", "图片附件缺少 mediaType", { retryable: false });
+    }
+    if (!isSafeInteger(total) || total !== bytes.length) {
+      throw new ClientProtocolError("protocol/args-invalid", "附件大小与内容不一致", { retryable: false });
+    }
+    const limits = this.attachmentLimits;
+    if (total > limits.maxBytes) {
+      throw new ClientProtocolError(
+        "attachment/too-large",
+        attachmentSizeError(total, limits.maxBytes, input.kind) ?? ATTACHMENT_TOO_LARGE_TEXT,
+        { retryable: false },
+      );
+    }
+    const reportProgress = (received: number, size: number): void => {
+      if (onProgress === undefined) return;
+      try {
+        onProgress(Math.max(0, Math.min(received, size)), size);
+      } catch {
+        // A progress observer must never fail the upload.
+      }
+    };
+
+    let begin: MethodValueMap["attachment/begin"];
+    try {
+      begin = await connection.attachmentBegin({
+        uploadId: input.localId,
+        sessionId,
+        kind: input.kind,
+        name: input.name,
+        ...(input.mediaType === undefined ? {} : { mediaType: input.mediaType }),
+        byteLength: total,
+      });
+    } catch (error) {
+      throw this.uploadFailure(error, connection, total, "开始附件上传失败");
+    }
+    // Never exceed the bridge's chunk budget (raw bytes) or the frozen 96 KiB.
+    const chunkBytes = uploadChunkBytes(begin.chunkBytes, limits.chunkBytes);
+    let received = begin.received;
+    let nextIndex = begin.nextIndex;
+    reportProgress(received, total);
+    try {
+      while (received < total) {
+        const slice = bytes.subarray(received, Math.min(received + chunkBytes, total));
+        if (slice.length === 0) {
+          throw new ClientProtocolError("protocol/bad-frame", "电脑端返回的续传位置超出附件长度", { retryable: false });
+        }
+        const advanced = await connection.attachmentChunk({
+          uploadId: input.localId,
+          index: nextIndex,
+          data: base64Encode(slice),
+        });
+        if (advanced.nextIndex <= nextIndex || advanced.received < received || advanced.received > total) {
+          throw new ClientProtocolError("protocol/bad-frame", "电脑端未推进附件分片序号", { retryable: false });
+        }
+        received = advanced.received;
+        nextIndex = advanced.nextIndex;
+        reportProgress(received, total);
+      }
+      return await connection.attachmentCommit({ uploadId: input.localId });
+    } catch (error) {
+      const normalized = this.normalizeError(error, connection.closeInfo);
+      if (normalized.retryable) {
+        throw this.uploadFailure(normalized, connection, total, "附件上传中断");
+      }
+      // A non-retryable failure leaves unusable staged bytes behind: abort them
+      // so a fresh pick can reuse a clean uploadId. not-found/expired/conflict
+      // mean the staging is already gone or belongs to another upload.
+      const code = normalized.code;
+      if (code !== "attachment/not-found" && code !== "attachment/expired" && code !== "attachment/conflict") {
+        await this.abortAttachment(connection, input.localId);
+      }
+      throw normalized;
+    }
+  }
+
+  /** Best-effort staged-byte discard; abort is idempotent (§5.10.2). */
+  private async abortAttachment(connection: ProtocolConnection, uploadId: string): Promise<void> {
+    try {
+      await connection.attachmentAbort({ uploadId });
+    } catch (error) {
+      this.log("attachment/abort failed: " + errorText(error));
+    }
+  }
+
+  /**
+   * Normalize an upload failure: transport drops become retryable
+   * `transport/error` (the staged bridge state makes resume safe), everything
+   * else keeps its frozen wire/client code.
+   */
+  private uploadFailure(error: unknown, connection: ProtocolConnection, total: number, prefix: string): ClientProtocolError {
+    const normalized = this.normalizeError(error, connection.closeInfo);
+    if (!normalized.retryable) return normalized;
+    return new ClientProtocolError(
+      "transport/error",
+      `${prefix}（${formatByteSize(total)}）：${normalized.message}。可重试，将从断点续传。`,
+      {
+        retryable: true,
+        ...(normalized.wire === undefined ? {} : { wire: normalized.wire }),
+        ...(normalized.close === undefined ? {} : { close: normalized.close }),
+      },
+    );
   }
 
   stopSession(sessionId: string): Promise<MethodValueMap["session/stop"]> {

@@ -15,6 +15,7 @@ import {
   extractToolCall,
   extractToolResult,
   extractUserText,
+  extractUserAttachments,
   expandAssistantStreamRecords,
   isCompactCheckpointMessage,
 } from "../src/chat/index.ts";
@@ -250,4 +251,31 @@ test("helpers never throw on hostile values", () => {
   // Truncated event payload as produced by the bridge (already truncated fields).
   const truncatedUser = userMessage(2, 0, "tail" + TRUNCATION_MARKER);
   assert.match(extractUserText(truncatedUser.data), /truncated/);
+});
+
+test("extractUserAttachments reads admitted image/file refs and tolerates junk", () => {
+  const data = {
+    message: {
+      content: [
+        { type: "text", text: "look" },
+        {
+          type: "image",
+          attachment: { attachmentId: "sha256:abc", mediaType: "image/png", bytes: 70, width: 1, height: 1, name: "shot.png" },
+        },
+        { type: "file", attachment: { attachmentId: "sha256:def", name: "notes.txt", bytes: 2048 } },
+        { type: "image" },
+        { type: "file", attachment: { name: 7, bytes: -1 } },
+        { type: "reasoning", text: "hidden" },
+      ],
+    },
+  };
+  const attachments = extractUserAttachments(data);
+  assert.equal(attachments.length, 3, JSON.stringify(attachments));
+  assert.deepEqual(attachments[0], { kind: "image", name: "shot.png", mediaType: "image/png", bytes: 70, width: 1, height: 1 });
+  assert.deepEqual(attachments[1], { kind: "file", name: "notes.txt", bytes: 2048 });
+  assert.deepEqual(attachments[2], { kind: "file", name: "文件" });
+  for (const value of [undefined, null, {}, [], { content: "plain" }, { message: { content: [null, 3] } }]) {
+    assert.doesNotThrow(() => extractUserAttachments(value));
+    assert.deepEqual(extractUserAttachments(value), []);
+  }
 });

@@ -31,6 +31,7 @@
  * throwing: a bad event must never crash the chat screen (protocol §6.2.1).
  */
 import type { RawSessionEvent } from "@dsh-mobile/protocol";
+import type { ChatAttachmentView } from "../contracts/chat.ts";
 
 /**
  * Suffix the P1 bridge appends to capped string leaves
@@ -216,6 +217,43 @@ export function extractUserText(data: unknown): string {
   const message = messageLikeData(data);
   if (message === undefined) return "";
   return textOfContent(message.content);
+}
+
+/**
+ * Attachment metadata of a durable `user/message` (protocol §5.10).
+ *
+ * DSH stores admitted image/file parts as `{type:'image'|'file', attachment}`
+ * references. The phone cannot render the bytes from the event alone, but an
+ * attachments-only prompt must still produce a visible chat row, so the reducer
+ * carries the reference metadata on the item.
+ */
+export function extractUserAttachments(data: unknown): ChatAttachmentView[] {
+  const message = messageLikeData(data);
+  const blocks = message === undefined ? undefined : asArray(message.content);
+  if (blocks === undefined) return [];
+  const attachments: ChatAttachmentView[] = [];
+  for (const block of blocks) {
+    const record = asRecord(block);
+    if (record === undefined) continue;
+    const kind = record.type === "image" ? "image" : record.type === "file" ? "file" : undefined;
+    if (kind === undefined) continue;
+    const attachment = asRecord(record.attachment);
+    if (attachment === undefined) continue;
+    const name = asString(attachment.name) ?? (kind === "image" ? "图片" : "文件");
+    const mediaType = asString(attachment.mediaType);
+    const bytes = asNonNegativeInt(attachment.bytes);
+    const width = asNonNegativeInt(attachment.width);
+    const height = asNonNegativeInt(attachment.height);
+    attachments.push({
+      kind,
+      name,
+      ...(mediaType === undefined ? {} : { mediaType }),
+      ...(bytes === undefined ? {} : { bytes }),
+      ...(width === undefined ? {} : { width }),
+      ...(height === undefined ? {} : { height }),
+    });
+  }
+  return attachments;
 }
 
 /** Text of an `assistant/message` data payload, falling back to its stream. */

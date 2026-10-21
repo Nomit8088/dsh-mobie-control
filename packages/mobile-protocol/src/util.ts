@@ -46,6 +46,66 @@ export function b64urlDecode(text: string): Uint8Array {
   return out;
 }
 
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * Standard base64 (RFC 4648, with padding) that works on Node and Hermes
+ * without relying on `btoa`/`atob` being present in the JS runtime. Attachment
+ * chunks use this form because DSH prompt image parts expect canonical base64.
+ */
+export function base64Encode(bytes: Uint8Array): string {
+  let out = "";
+  let index = 0;
+  for (; index + 2 < bytes.length; index += 3) {
+    const value = ((bytes[index] as number) << 16) | ((bytes[index + 1] as number) << 8) | (bytes[index + 2] as number);
+    out +=
+      B64_ALPHABET[(value >> 18) & 63] +
+      B64_ALPHABET[(value >> 12) & 63] +
+      B64_ALPHABET[(value >> 6) & 63] +
+      B64_ALPHABET[value & 63];
+  }
+  const remaining = bytes.length - index;
+  if (remaining === 1) {
+    const value = (bytes[index] as number) << 16;
+    out += B64_ALPHABET[(value >> 18) & 63] + B64_ALPHABET[(value >> 12) & 63] + "==";
+  } else if (remaining === 2) {
+    const value = ((bytes[index] as number) << 16) | ((bytes[index + 1] as number) << 8);
+    out +=
+      B64_ALPHABET[(value >> 18) & 63] +
+      B64_ALPHABET[(value >> 12) & 63] +
+      B64_ALPHABET[(value >> 6) & 63] +
+      "=";
+  }
+  return out;
+}
+
+const B64_REVERSE = (() => {
+  const table = new Int16Array(128).fill(-1);
+  for (let index = 0; index < B64_ALPHABET.length; index += 1) table[B64_ALPHABET.charCodeAt(index)] = index;
+  return table;
+})();
+
+/** Strict standard-base64 decode: rejects non-canonical text and bad padding. */
+export function base64Decode(text: string): Uint8Array {
+  if (text.length % 4 !== 0) throw new TypeError("invalid base64 length");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text)) throw new TypeError("invalid base64 characters");
+  const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  const output = new Uint8Array((text.length / 4) * 3 - padding);
+  let outIndex = 0;
+  for (let index = 0; index < text.length; index += 4) {
+    const a = B64_REVERSE[text.charCodeAt(index)] as number;
+    const b = B64_REVERSE[text.charCodeAt(index + 1)] as number;
+    const c = text[index + 2] === "=" ? 0 : (B64_REVERSE[text.charCodeAt(index + 2)] as number);
+    const d = text[index + 3] === "=" ? 0 : (B64_REVERSE[text.charCodeAt(index + 3)] as number);
+    if (a < 0 || b < 0 || c < 0 || d < 0) throw new TypeError("invalid base64 characters");
+    const value = (a << 18) | (b << 12) | (c << 6) | d;
+    if (outIndex < output.length) output[outIndex++] = (value >> 16) & 0xff;
+    if (outIndex < output.length) output[outIndex++] = (value >> 8) & 0xff;
+    if (outIndex < output.length) output[outIndex++] = value & 0xff;
+  }
+  return output;
+}
+
 export function randomBytes(length: number): Uint8Array {
   const out = new Uint8Array(length);
   globalThis.crypto.getRandomValues(out);

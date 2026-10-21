@@ -20,6 +20,21 @@ import type {
 
 export type ChatItemKind = "user" | "assistant" | "tool" | "notice" | "unknown";
 
+/**
+ * One attachment displayed on a durable user message (protocol §5.10).
+ * The phone intentionally carries metadata only: image bytes are fetched from
+ * the host on demand (`session/attachment` is a later S16 feature), so the
+ * bubble renders a labelled tile instead of a blank message.
+ */
+export interface ChatAttachmentView {
+  kind: "image" | "file";
+  name: string;
+  mediaType?: string;
+  bytes?: number;
+  width?: number;
+  height?: number;
+}
+
 export interface ChatToolItem {
   kind: "tool";
   id: string;
@@ -33,7 +48,7 @@ export interface ChatToolItem {
 }
 
 export type ChatItem =
-  | { kind: "user"; id: string; seq: number; time: number; text: string; truncated?: boolean }
+  | { kind: "user"; id: string; seq: number; time: number; text: string; truncated?: boolean; attachments?: ChatAttachmentView[] }
   | { kind: "assistant"; id: string; seq: number; time: number; text: string; truncated?: boolean }
   | ChatToolItem
   | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn" }

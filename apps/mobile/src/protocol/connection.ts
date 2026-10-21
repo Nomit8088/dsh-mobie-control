@@ -32,6 +32,7 @@ import {
   type AnswerValue,
   type ApprovalRequestFrame,
   type AssistantFrame,
+  type AttachmentKind,
   type BindingRevokedFrame,
   type ByeFrame,
   type ChallengeFrame,
@@ -42,6 +43,7 @@ import {
   type EventFrame,
   type HelloFrame,
   type HelloOkFrame,
+  type ImageMediaType,
   type InteractionClosedFrame,
   type Limits,
   type MethodArgsMap,
@@ -58,6 +60,7 @@ import {
   type SessionSnapshot,
   type SessionSummary,
   type SubEndFrame,
+  type UploadedAttachment,
   type WireError,
   type WorkspaceListValue,
   type WorkspaceSummary,
@@ -65,6 +68,7 @@ import {
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { HostBinding } from "../contracts/host.ts";
 import type { PinnedSocket, PinnedTransport } from "../contracts/transport.ts";
+import { isSupportedImageMediaType } from "../attachments/limits.ts";
 import { verifyBindingCertificate, type CertificateFailure } from "./certificate.ts";
 import { ClientProtocolError, isRetryableCloseCode, type CloseInfo } from "./errors.ts";
 
@@ -1626,6 +1630,93 @@ export class ProtocolConnection {
     mode: "queue" | "steer" = "queue",
   ): Promise<MethodValueMap["session/send"]> {
     return this.rpc("session/send", { sessionId, requestId, mode, content }, 60_000);
+  }
+
+  // -- attachment upload (protocol §5.10.2) --------------------------------
+
+  /**
+   * `attachment/begin`: idempotent for the same `uploadId`; a retried begin
+   * reports the bytes already staged plus the next chunk index, which is what
+   * makes resume after a dropped connection cheap.
+   */
+  async attachmentBegin(args: MethodArgsMap["attachment/begin"]): Promise<MethodValueMap["attachment/begin"]> {
+    const value = await this.rpc("attachment/begin", args, 30_000);
+    if (
+      !isRecord(value) ||
+      value.uploadId !== args.uploadId ||
+      !isSafeInteger(value.received) ||
+      value.received < 0 ||
+      value.received > args.byteLength ||
+      !isSafeInteger(value.nextIndex) ||
+      value.nextIndex < 0 ||
+      !isSafeInteger(value.chunkBytes) ||
+      value.chunkBytes <= 0 ||
+      !isSafeInteger(value.expiresAt) ||
+      value.expiresAt <= 0
+    ) {
+      throw new ClientProtocolError("protocol/bad-frame", "attachment/begin response is malformed", { retryable: false });
+    }
+    return {
+      uploadId: args.uploadId,
+      received: value.received,
+      nextIndex: value.nextIndex,
+      chunkBytes: value.chunkBytes,
+      expiresAt: value.expiresAt,
+    };
+  }
+
+  /** `attachment/chunk`: one sequential base64 chunk, index must match. */
+  async attachmentChunk(args: MethodArgsMap["attachment/chunk"]): Promise<MethodValueMap["attachment/chunk"]> {
+    if (!isSafeInteger(args.index) || args.index < 0 || !isNonEmptyString(args.data)) {
+      throw new ClientProtocolError("protocol/args-invalid", "attachment/chunk args are invalid", { retryable: false });
+    }
+    const value = await this.rpc("attachment/chunk", args, 60_000);
+    if (
+      !isRecord(value) ||
+      !isSafeInteger(value.received) ||
+      value.received < 0 ||
+      !isSafeInteger(value.nextIndex) ||
+      value.nextIndex < 0
+    ) {
+      throw new ClientProtocolError("protocol/bad-frame", "attachment/chunk response is malformed", { retryable: false });
+    }
+    return { received: value.received, nextIndex: value.nextIndex };
+  }
+
+  /**
+   * `attachment/commit`: finalizes the staged upload and returns the opaque
+   * attachmentId prompt content parts cite. Idempotent (same attachmentId).
+   */
+  async attachmentCommit(args: MethodArgsMap["attachment/commit"]): Promise<UploadedAttachment> {
+    const value = await this.rpc("attachment/commit", args, 180_000);
+    const kind = isRecord(value) ? value.kind : undefined;
+    const mediaType = isRecord(value) ? value.mediaType : undefined;
+    if (
+      !isRecord(value) ||
+      !isNonEmptyString(value.attachmentId) ||
+      !isNonEmptyString(value.name) ||
+      (kind !== "image" && kind !== "file") ||
+      !isSafeInteger(value.byteLength) ||
+      value.byteLength < 0 ||
+      !isSafeInteger(value.expiresAt) ||
+      value.expiresAt <= 0 ||
+      (mediaType !== undefined && !isSupportedImageMediaType(mediaType))
+    ) {
+      throw new ClientProtocolError("protocol/bad-frame", "attachment/commit response is malformed", { retryable: false });
+    }
+    return {
+      attachmentId: value.attachmentId,
+      kind: kind as AttachmentKind,
+      name: value.name,
+      ...(isSupportedImageMediaType(mediaType) ? { mediaType: mediaType as ImageMediaType } : {}),
+      byteLength: value.byteLength,
+      expiresAt: value.expiresAt,
+    } as UploadedAttachment;
+  }
+
+  /** `attachment/abort`: idempotent discard of staged bytes (best effort). */
+  async attachmentAbort(args: MethodArgsMap["attachment/abort"]): Promise<void> {
+    await this.rpc("attachment/abort", args, 10_000);
   }
 
   stop(sessionId: string): Promise<MethodValueMap["session/stop"]> {
