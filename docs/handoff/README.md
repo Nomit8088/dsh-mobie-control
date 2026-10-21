@@ -5,6 +5,7 @@
 
 | 日期 | 主题 | 代码 commit | 状态 | 下一步 | 文件 |
 |---|---|---|---|---|---|
+| 2026-10-21 | **会话返回导航修复**：从会话页返回卡在空会话页/返回键失效（`openSession` 对根路由 `replaceTop` 导致栈内只剩 chat） | 本次提交 | ✅ 25/25 单测 + 318/318 移动端套件 + 类型检查全通过；模拟器/真机 ⏳ | 模拟器/真机手动验证返回键 | [2026-10-21-chat-back-navigation.md](./2026-10-21-chat-back-navigation.md) |
 | 2026-10-21 | **会话活动（S19/S20）**：子代理目录/只读历史/分页；后台任务列表/非消费输出/二次确认停止；仅会话页 UI | `5aa6e04` | ✅ 移动端 315/315、桥接+协议 138/138、类型检查、模拟器真实组件深浅色交互；真实 DSH 全链路 ⏳ | 更新 bridge 与 App；物理设备验收 | [2026-10-21-session-activity.md](./2026-10-21-session-activity.md) |
 | 2026-10-21 | **附件发送（拍照/相册/文件）端到端**：`mobile/v1` 分片上传、bridge→DSH image/file content part、手机 picker/上传/store/UI、聊天附件元数据；真实 e2e PASS | `5aa6e04` | ✅ 单测/类型检查/e2e/Android debug 构建；真机相机/SAF/S16 预览 ⏳ | 真机验收；S16 字节预览；进度节流 | [2026-10-21-attachments.md](./2026-10-21-attachments.md) |
 | 2026-10-20 | **C13 部署产物 + P3 安全加固文档**：`deploy/` systemd/Docker/compose/runbook；admin loopback + bearer、worker credential、限速、审计；纠偏 P3a 已落地、推送/真机 4G 未做 | 未提交（docs + deploy） | ✅ 文档与部署产物；公网实装 / 真机 4G / 推送 ⏳ | 按 runbook 装 8443；真机 4G；Mi Push 仍未做 | [../deploy/README.md](../deploy/README.md) · [2026-10-20-p3-gateway-impl.md](./2026-10-20-p3-gateway-impl.md) |

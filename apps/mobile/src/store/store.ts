@@ -277,6 +277,12 @@ export interface AppActions extends SessionActivityActions {
   dispose(): void;
   navigate(route: ScreenRoute): void;
   back(): void;
+  /**
+   * Leave the chat screen: pop it and release its session subscription.
+   * Guarantees the navigation stack never ends up with `chat` as its only
+   * route (which used to leave an empty chat page that Back could not escape).
+   */
+  leaveChat(): void;
   resetTo(route: ScreenRoute): void;
   replaceTop(route: ScreenRoute): void;
   /**
@@ -1166,12 +1172,46 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       navigate(route) {
-        set({ routes: [...get().routes, route] });
+        const routes = get().routes;
+        const top = routes[routes.length - 1];
+        // Chat is a detail page: never stack two chat screens on top of each
+        // other, otherwise Back only swaps conversations instead of leaving.
+        if (route.name === "chat" && top?.name === "chat") {
+          set({ routes: [...routes.slice(0, -1), route] });
+          return;
+        }
+        set({ routes: [...routes, route] });
       },
       back() {
         const routes = get().routes;
-        if (routes.length <= 1) return;
+        if (routes.length <= 1) {
+          // Root of the stack: nothing to pop. A lone `chat` entry must never
+          // survive (see openSession); if one does, recover to the control
+          // surface instead of leaving the user on an empty chat page.
+          if (routes[0]?.name === "chat") {
+            set({ routes: [{ name: "sessions" }] });
+            void get().closeSession();
+          }
+          return;
+        }
+        const top = routes[routes.length - 1];
         set({ routes: routes.slice(0, -1) });
+        // Leaving the chat screen releases its subscription; otherwise the
+        // client keeps pushing frames into a reducer nobody renders.
+        if (top?.name === "chat") void get().closeSession();
+      },
+      leaveChat() {
+        const routes = get().routes;
+        const top = routes[routes.length - 1];
+        if (top?.name !== "chat") return;
+        if (routes.length > 1) {
+          set({ routes: routes.slice(0, -1) });
+        } else {
+          // Defensive: a chat route with no parent can only come from a stale
+          // persisted stack; fall back to the control surface.
+          set({ routes: [{ name: "sessions" }] });
+        }
+        void get().closeSession();
       },
       resetTo(route) {
         set({ routes: [route] });
@@ -1831,10 +1871,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           resyncAttempts = 0;
           if (!await subscribeSession(sessionId, title)) return;
           const openRoute = { name: "chat" as const, sessionId, ...(title === undefined ? {} : { title }) };
-          // The control surface is a single screen: switching sessions must not
-          // grow the navigation stack (otherwise Back looks like a no-op).
+          // The control surface is a single screen: switching from one chat to
+          // another must not grow the navigation stack (otherwise Back looks
+          // like a no-op). Opening a chat FROM the control surface, however,
+          // must push on top of it: replacing the root route used to leave the
+          // chat as the only entry, so Back had nothing to pop and the empty
+          // chat page could never be escaped.
           const topRoute = get().routes[get().routes.length - 1];
-          if (topRoute?.name === "hosts" || topRoute?.name === "sessions" || topRoute?.name === "chat") {
+          if (topRoute?.name === "chat") {
             get().replaceTop(openRoute);
           } else {
             get().navigate(openRoute);
@@ -2020,7 +2064,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         if (get().activeSessionId !== card.sessionId) {
           const title = get().sessions.find((session) => session.sessionId === card.sessionId)?.title;
           await get().openSession(card.sessionId, title);
-        } else {
+        } else if (get().routes[get().routes.length - 1]?.name !== "chat") {
+          // Same session already subscribed (e.g. opened before, then backed
+          // out to the pending centre): push its chat page back on top.
           get().navigate({ name: "chat", sessionId: card.sessionId, ...(card.sessionTitle === undefined ? {} : { title: card.sessionTitle }) });
         }
       },

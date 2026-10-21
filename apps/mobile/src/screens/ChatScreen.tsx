@@ -107,8 +107,7 @@ export function ChatScreen() {
   const stopping = useAppStore((state) => state.stopping);
   const loadingHistory = useAppStore((state) => state.loadingHistory);
 
-  const back = useAppStore((state) => state.back);
-  const closeSession = useAppStore((state) => state.closeSession);
+  const leaveChat = useAppStore((state) => state.leaveChat);
   const loadOlderHistory = useAppStore((state) => state.loadOlderHistory);
   const sendChatMessage = useAppStore((state) => state.sendChatMessage);
   const stopCurrentSession = useAppStore((state) => state.stopCurrentSession);
@@ -142,6 +141,15 @@ export function ChatScreen() {
   const presetId = sessionSettings?.sessionId === activeSessionId ? sessionSettings.preset ?? projectedPreset : projectedPreset;
   const preset = catalog?.presets.find((item) => item.id === presetId);
   const presetLabel = preset?.label ?? presetId ?? "未提供";
+
+  // A chat screen is only reachable through a live subscription. `chat` is
+  // briefly null while a resync/reconnect rebuilds the window, so the guard is
+  // deliberately keyed on the *session* being released (which only
+  // closeSession/host switch do), never on transient empty data.
+  const sessionReleased = activeSessionId === null;
+  useEffect(() => {
+    if (sessionReleased) leaveChat();
+  }, [sessionReleased, leaveChat]);
   useEffect(() => {
     if (phase.kind !== "ready" || activeSessionId === null) return;
     let active = true;
@@ -206,9 +214,8 @@ export function ChatScreen() {
     });
   }, [activePending, phase.kind, chat]);
 
-  async function handleBack(): Promise<void> {
-    await closeSession();
-    back();
+  function handleBack(): void {
+    leaveChat();
   }
 
   async function handleSend(mode: "queue" | "steer" = "queue"): Promise<void> {
@@ -252,7 +259,7 @@ export function ChatScreen() {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="返回会话列表"
-          onPress={() => void handleBack()}
+          onPress={handleBack}
           hitSlop={10}
           style={{ padding: metrics.space.xs }}
         >

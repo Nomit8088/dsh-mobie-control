@@ -5,7 +5,8 @@
  * Covers: init/connect, session open + event routing, create/send/stop,
  * queue vs steer copy, retry with the same requestId, pending centre states,
  * host-switch transient cleanup, revocation handling, foreground hooks,
- * self-check PASS/FAIL rows (never fabricated) and the pairing flow.
+ * self-check PASS/FAIL rows (never fabricated), pairing flow and the chat
+ * back-navigation invariants (chat always has a parent route to return to).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -124,6 +125,66 @@ test("openSession applies the snapshot and routes events only for the active ses
   assert.equal(state.activeSessionId, null);
   assert.equal(state.chat, null);
   assert.ok(deps.client.calls.some((call) => call.method === "closeSession"));
+  store.getState().dispose();
+});
+
+test("opening a session from the control surface pushes chat on top of it", async () => {
+  const { store } = await bootstrapped({
+    hosts: [makeFakeHost()],
+    sessions: [makeFakeSession({ sessionId: "s_1" })],
+  });
+  // Regression: openSession() used to replaceTop() the root route, leaving
+  // ["chat"] as the whole stack. Back then had nothing to pop, so the user was
+  // stuck on the (now empty) chat page.
+  assert.deepEqual(store.getState().routes, [{ name: "hosts" }]);
+  await store.getState().openSession("s_1", "构建会话");
+  const routes = store.getState().routes;
+  assert.equal(routes.length, 2);
+  assert.equal(routes[0].name, "hosts");
+  assert.deepEqual(routes[1], { name: "chat", sessionId: "s_1", title: "构建会话" });
+
+  store.getState().leaveChat();
+  assert.deepEqual(store.getState().routes, [{ name: "hosts" }]);
+  assert.equal(store.getState().activeSessionId, null);
+  store.getState().dispose();
+});
+
+test("chat can always be left, even from a stale single-route chat stack", async () => {
+  const { store, deps } = await bootstrapped({
+    hosts: [makeFakeHost()],
+    sessions: [makeFakeSession({ sessionId: "s_1" })],
+  });
+  await store.getState().openSession("s_1");
+  // Simulate the corrupted stack the old replaceTop() produced.
+  store.getState().resetTo({ name: "chat", sessionId: "s_1" });
+  assert.equal(store.getState().routes.length, 1);
+  store.getState().leaveChat();
+  assert.deepEqual(store.getState().routes, [{ name: "sessions" }]);
+  assert.equal(store.getState().activeSessionId, null);
+  assert.ok(deps.client.calls.some((call) => call.method === "closeSession"));
+
+  // And the same recovery through the generic back() action.
+  await store.getState().openSession("s_1");
+  store.getState().resetTo({ name: "chat", sessionId: "s_1" });
+  store.getState().back();
+  assert.deepEqual(store.getState().routes, [{ name: "sessions" }]);
+  assert.equal(store.getState().activeSessionId, null);
+  store.getState().dispose();
+});
+
+test("back() from chat releases the subscription but never pops past the root", async () => {
+  const { store, deps } = await bootstrapped({
+    hosts: [makeFakeHost()],
+    sessions: [makeFakeSession({ sessionId: "s_1" })],
+  });
+  await store.getState().openSession("s_1");
+  store.getState().back();
+  assert.deepEqual(store.getState().routes, [{ name: "hosts" }]);
+  assert.equal(store.getState().activeSessionId, null);
+  assert.ok(deps.client.calls.some((call) => call.method === "closeSession"));
+  // Root: back() is a no-op, never an exception or an empty stack.
+  store.getState().back();
+  assert.deepEqual(store.getState().routes, [{ name: "hosts" }]);
   store.getState().dispose();
 });
 

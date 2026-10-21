@@ -6,6 +6,26 @@
 
 ---
 
+## 2026-10-21 · 会话返回导航修复（从会话页返回后卡在空会话页）
+
+- 触发：用户反馈「点进会话后再点返回，会返回一个空的会话页面，此时再点返回也不能返回，会一直卡在这个页面」。
+- 根因（源码确认）：`store.openSession()` 无论当前栈顶是什么都用 `replaceTop()`，而初始栈只有
+  `[{name:"hosts"}]`，于是进入会话后整个栈变成 `[{name:"chat"}]`。`back()` 在 `routes.length <= 1` 时直接
+  return，`AppNavigator` 的 Android 返回键也在 `routes.length <= 1` 时返回 false，所以会话页成了没有
+  上级、也无法退出的死胡同；`ChatScreen.handleBack()` 又先 `closeSession()` 再 `back()`，会话数据被清空，
+  页面就渲染成「标题在、内容为空」的会话壳。
+- 修复（`apps/mobile/src/store/store.ts`、`screens/ChatScreen.tsx`、`screens/AppNavigator.tsx`）：
+  1. `openSession` 只在**栈顶已经是 chat** 时 `replaceTop`（会话间切换不堆栈），从控制页进入改为 `navigate` push，
+     保证会话页下面永远有一层可返回的列表。
+  2. 新增 `leaveChat()`：统一「退出会话页」语义——弹栈（若 chat 竟是根路由则兜底回 `sessions`）并释放订阅；
+     `ChatScreen` 顶栏返回、`openPendingSession` 等入口复用。
+  3. `back()` 增加兜底：根路由若是残留的 `chat`，重置为 `sessions` 并关闭会话；普通弹栈遇到 chat 也释放订阅。
+  4. `navigate()` 禁止叠加两个 chat；`AppNavigator` 的系统返回键在 chat 上永远走 `leaveChat()`，不再受 `routes.length` 限制。
+  5. `ChatScreen` 在 `activeSessionId` 已释放（仅 `closeSession`/换电脑触发，重同步瞬间不算）时自动 `leaveChat()`，不再渲染幽灵会话页。
+- 验证：新增 4 个单测（从控制页进入必须 push、残留单 chat 栈可退出、`back()` 释放订阅且不越界、切换会话不堆栈）
+  覆盖原缺陷路径。`node --test apps/mobile/test/store.app.test.mjs` 25/25、完整移动端套件 318/318、
+  `pnpm typecheck:mobile` 与根 `pnpm typecheck` 全部通过；模拟器/真机手工复验 ⏳。
+
 ## 2026-10-21 · 会话活动：子代理与后台任务查看（S19/S20）
 
 - 会话页新增紧凑活动入口和底部双栏面板：子代理目录/只读消息/历史分页；后台任务列表/输出续读/二次确认停止。复用 ChatGPT 手机版中性灰风格；本次不修改首页与设置 UI。
@@ -698,6 +718,9 @@
 - **指令下发**：底部胶囊默认为「问问 Codex」；有文字时变发送箭头，走 `session/steer`；
   未选中会话时自动新建或挂到最近会话后再投递。
 - **导航收敛**：`openSession` 在控制页上改为 `replaceTop`，切换会话不再堆栈（Back 不会出现"点了没反应"）。
+  ⚠️ 该结论在 2026-10-21 被推翻：对**根路由**（`hosts`/`sessions`）也 `replaceTop` 会把整个栈替换成
+  唯一的 `chat`，返回键无上级可弹，会话页变成走不出去的空页；正确做法是"只替换栈顶 chat，从控制页进入必须 push"，
+  详见本文件顶部《2026-10-21 · 会话返回导航修复（从会话页返回后卡在空会话页）》。
 
 ### 视觉变更
 

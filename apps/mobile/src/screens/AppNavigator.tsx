@@ -30,9 +30,15 @@ export function AppNavigator() {
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       const state = store.getState();
-      if (state.routes.length <= 1) return false;
       const top = state.routes[state.routes.length - 1];
-      if (top?.name === "chat") void state.closeSession();
+      if (top?.name === "chat") {
+        // Chat is a detail page: the hardware back button must always take the
+        // user back to the list it was opened from, even if a stale stack left
+        // chat as the root route (previously this was a dead end).
+        state.leaveChat();
+        return true;
+      }
+      if (state.routes.length <= 1) return false;
       state.back();
       return true;
     });
