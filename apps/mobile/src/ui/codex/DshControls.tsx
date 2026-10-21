@@ -1,0 +1,169 @@
+/** DSH controls sharing the current GPT grayscale visual language. */
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Pressable, ScrollView, Text, TextInput, View, useWindowDimensions, type TextStyle } from "react-native";
+import { text } from "./Primitives.tsx";
+import { CodexSheet, SheetRow } from "./Sheet.tsx";
+import { metrics, useCodexColors } from "./tokens.ts";
+
+export type DshControlAction = void | Promise<unknown>;
+export interface DshConfigItem {
+  key: string;
+  label: string;
+  accessibilityLabel?: string;
+  disabled?: boolean;
+  onPress: () => void;
+}
+export interface DshConfigBarProps { items: readonly DshConfigItem[] }
+
+/** The primary controls share the available width; extra reasoning options scroll. */
+export function DshConfigBar({ items }: DshConfigBarProps) {
+  const colors = useCodexColors();
+  const { width } = useWindowDimensions();
+  const primaryCount = Math.max(1, Math.min(2, items.length));
+  const itemMaxWidth = Math.max(86, (width - metrics.space.lg * 2 - metrics.space.sm * (primaryCount - 1)) / primaryCount);
+  return <ScrollView horizontal style={{ flexGrow: 0 }} showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+    contentContainerStyle={{ paddingHorizontal: metrics.space.lg, gap: metrics.space.sm, alignItems: "center" }}>
+    {items.map((item) => <Pressable key={item.key} accessibilityRole="button" accessibilityLabel={item.accessibilityLabel ?? item.label}
+      accessibilityState={{ disabled: item.disabled === true }} disabled={item.disabled} onPress={item.onPress}
+      style={({ pressed }) => ({ minHeight: 44, maxWidth: itemMaxWidth, flexDirection: "row", alignItems: "center", gap: 4,
+        justifyContent: "center", paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm,
+        borderRadius: metrics.radius.chip, borderWidth: 1, borderColor: colors.border,
+        backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle, opacity: item.disabled ? 0.45 : 1 })}>
+      <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.label}</Text>
+      <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>▾</Text>
+    </Pressable>)}
+  </ScrollView>;
+}
+
+export interface DshSelectionOption { id: string; label: string; description?: string; selected?: boolean; disabled?: boolean }
+export interface DshSelectionSheetProps {
+  visible: boolean;
+  title: string;
+  subtitle?: string;
+  options: readonly DshSelectionOption[];
+  busy?: boolean;
+  error?: string | null;
+  onSelect: (id: string) => DshControlAction;
+  onClose: () => void;
+  footer?: ReactNode;
+}
+
+function ErrorLine({ message }: { message?: string | null }) {
+  const colors = useCodexColors();
+  if (!message) return null;
+  return <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.danger, lineHeight: 21 })}>{message}</Text>;
+}
+
+/** Search only the actual host catalog; callbacks own every mutation. */
+export function DshSelectionSheet({ visible, title, subtitle, options, busy = false, error, onSelect, onClose, footer }: DshSelectionSheetProps) {
+  const colors = useCodexColors();
+  const [query, setQuery] = useState("");
+  const [selecting, setSelecting] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const lock = useRef(false);
+  const blocked = busy || selecting;
+  useEffect(() => { if (!visible) { setQuery(""); setLocalError(null); } }, [visible]);
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLocaleLowerCase();
+    return options.filter((option) => `${option.label} ${option.description ?? ""}`.toLocaleLowerCase().includes(needle));
+  }, [options, query]);
+  async function select(option: DshSelectionOption): Promise<void> {
+    if (busy || lock.current || option.disabled) return;
+    lock.current = true;
+    setSelecting(true);
+    setLocalError(null);
+    try { await onSelect(option.id); }
+    catch (cause) { setLocalError(cause instanceof Error ? cause.message : "选择失败，请重试。"); }
+    finally { lock.current = false; setSelecting(false); }
+  }
+  return <CodexSheet visible={visible} title={title} subtitle={subtitle} bottomInset={12} scroll
+    onClose={() => { if (!busy && !lock.current) onClose(); }}>
+    <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm, paddingBottom: metrics.space.md }}>
+      <TextInput accessibilityLabel={`搜索${title}`} placeholder="搜索名称或说明" placeholderTextColor={colors.textTertiary}
+        value={query} onChangeText={setQuery} autoCorrect={false} editable={!blocked}
+        style={[text(metrics.font.body, { color: colors.text }), { minHeight: 44, paddingHorizontal: metrics.space.md,
+          paddingVertical: metrics.space.md, borderRadius: metrics.radius.chip, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border }]} />
+      <ErrorLine message={error || localError} />
+      {blocked ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>正在加载…</Text> : null}
+    </View>
+    {filtered.length === 0 ? <Text style={text(metrics.font.body, { color: colors.textSecondary, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.lg })}>
+      {options.length === 0 ? "暂无可选项" : "没有匹配的选项"}
+    </Text> : filtered.map((option) => blocked || option.disabled ? <View key={option.id} accessible accessibilityRole="button"
+      accessibilityLabel={`${option.label}${option.description ? `，${option.description}` : ""}`}
+      accessibilityState={{ disabled: true, selected: option.selected === true }}
+      style={{ minHeight: 44, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md + 2,
+        borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: 4, opacity: 0.45, backgroundColor: option.selected ? colors.bgRow : "transparent" }}>
+      <Text style={text(metrics.font.body, { color: colors.text, weight: option.selected ? "600" : "400" })}>{option.label}{option.selected ? " ✓" : ""}</Text>
+      {option.description ? <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{option.description}</Text> : null}
+    </View> : <SheetRow key={option.id} title={option.label} note={option.description} selected={option.selected}
+      onPress={() => void select(option)} trailing={option.selected ? <Text style={text(metrics.font.body, { color: colors.text })}>✓</Text> : undefined} />)}
+    {footer === undefined ? null : <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.lg }}>{footer}</View>}
+  </CodexSheet>;
+}
+
+export interface SessionMetricsBarProps {
+  turns?: number | null;
+  steps?: number | null;
+  tokensPerSecond?: number | null;
+  cacheHitPercent?: number | null;
+  contextTokens?: number | null;
+  contextLimit?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  cachedTokens?: number | null;
+  cost?: number | string | null;
+  workspaceLabel?: string | null;
+  presetLabel?: string | null;
+  presetDescription?: string | null;
+}
+function formatNumber(value: number | null | undefined, fractionDigits = 2): string {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value.toLocaleString(undefined, { maximumFractionDigits: fractionDigits }) : "—";
+}
+function formatCount(value: number | null | undefined): string { return formatNumber(value, 0); }
+
+/** The session's own Agent preset is read-only context, never a composer control. */
+export function SessionMetricsBar({ turns, steps, tokensPerSecond, cacheHitPercent, contextTokens, contextLimit,
+  inputTokens, outputTokens, cachedTokens, cost, workspaceLabel, presetLabel, presetDescription }: SessionMetricsBarProps) {
+  const colors = useCodexColors();
+  const [expanded, setExpanded] = useState(false);
+  const cache = typeof cacheHitPercent === "number" && cacheHitPercent <= 100 && cacheHitPercent >= 0 && Number.isFinite(cacheHitPercent)
+    ? cacheHitPercent < 100 && cacheHitPercent.toFixed(2) === "100.00" ? "<100%" : `${formatNumber(cacheHitPercent)}%` : "—";
+  const costLabel = typeof cost === "string" ? cost.trim() || "—" : formatNumber(cost, 6);
+  const rows: Array<[string, string]> = [
+    ["Agent 预设", presetLabel?.trim() || "未提供"], ["工作区", workspaceLabel?.trim() || "—"],
+    ["轮数", formatCount(turns)], ["步数", formatCount(steps)],
+    ["生成速度", `${formatNumber(tokensPerSecond)} tok/s`], ["缓存命中率", cache],
+    ["上下文 Token（估计）", formatCount(contextTokens)], ["上下文上限", formatCount(contextLimit)],
+    ["输入 Token", formatCount(inputTokens)], ["输出 Token", formatCount(outputTokens)], ["缓存 Token", formatCount(cachedTokens)],
+    ...(cost === null || cost === undefined ? [] : [["费用", costLabel] as [string, string]]),
+  ];
+  const summary = `轮 ${formatCount(turns)} · 步 ${formatCount(steps)} · ${formatNumber(tokensPerSecond)} tok/s · 缓存 ${cache} · 上下文 ${formatCount(contextTokens)}/${formatCount(contextLimit)}`;
+  const statStyle: TextStyle = text(metrics.font.tiny, { color: colors.textSecondary, lineHeight: 20 });
+  return <View style={{ borderTopWidth: 1, borderTopColor: colors.hairline }}>
+    <Pressable accessibilityRole="button" accessibilityLabel={`上下文与会话信息，Agent 预设 ${presetLabel ?? "未提供"}，${summary}，点击${expanded ? "收起" : "展开"}详情`}
+      accessibilityState={{ expanded }} onPress={() => setExpanded((value) => !value)}
+      style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm,
+        justifyContent: "center", backgroundColor: pressed ? colors.bgRow : "transparent" })}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm, marginBottom: 2 }}>
+        <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, flex: 1 })}>Agent · {presetLabel?.trim() || "未提供"}</Text>
+        <Text style={statStyle}>{expanded ? "▴" : "▾"}</Text>
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm }}>
+        <Text style={statStyle}>轮 {formatCount(turns)} · 步 {formatCount(steps)}</Text>
+        <Text style={statStyle}>{formatNumber(tokensPerSecond)} tok/s</Text>
+        <Text style={statStyle}>缓存 {cache}</Text>
+        <Text style={statStyle}>上下文 ≈{formatCount(contextTokens)}/{formatCount(contextLimit)}</Text>
+      </View>
+    </Pressable>
+    {expanded ? <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.md, gap: metrics.space.sm }}>
+      {rows.map(([label, value]) => <View key={label} style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: metrics.space.sm }}>
+        <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{label}</Text>
+        <Text selectable style={text(metrics.font.small, { color: colors.text, flexShrink: 1 })}>{value}</Text>
+      </View>)}
+      {presetDescription ? <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{presetDescription}</Text> : null}
+      <Text style={text(metrics.font.tiny, { color: colors.textTertiary, lineHeight: 19 })}>新会话的默认 Agent 预设可在设置中选择。</Text>
+      <Text style={text(metrics.font.tiny, { color: colors.textTertiary, lineHeight: 19 })}>— 表示电脑未提供该指标。速率为生成 Token / 解码时间；缓存命中只计算输入侧。上下文为下一次请求的估计占用，不是累计费用。</Text>
+    </View> : null}
+  </View>;
+}

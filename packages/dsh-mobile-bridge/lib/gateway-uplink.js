@@ -3,7 +3,7 @@ import { connect as tlsConnect } from "node:tls";
 import { createHash, X509Certificate } from "node:crypto";
 import { URL } from "node:url";
 import { WebSocket } from "ws";
-import { b64urlEncode, } from "@dsh-mobile/protocol";
+import { b64urlEncode, makeLinkRevalidateRes, } from "@dsh-mobile/protocol";
 export function peerSpkiFingerprint(tlsSocket) {
     const cert = tlsSocket.getPeerCertificate(true);
     if (!cert || !cert.raw)
@@ -69,6 +69,9 @@ export class GatewayUplinkClient {
     reconnectTimer = null;
     isDisposed = false;
     isConnected = false;
+    reconnectAttempt = 0;
+    authSynced = false;
+    enrollConsumed = false;
     constructor(options) {
         this.options = options;
     }
@@ -78,6 +81,16 @@ export class GatewayUplinkClient {
     start() {
         if (this.isDisposed)
             return;
+        // The gateway rejects an uplink whose `workerCredential` is empty with
+        // `4003 malformed-hello`, which reads like a protocol bug rather than the
+        // configuration gap it actually is. Catching it here also stops the
+        // pointless reconnect loop: no retry can invent a credential.
+        if (!this.options.workerCredential) {
+            this.log("error", "gatewayWorkerCredential is not configured; refusing to open the uplink " +
+                "(the gateway would close it with 4003 malformed-hello). " +
+                "Set gatewayWorkerCredential to the gateway's worker.credential, then restart DSH.");
+            return;
+        }
         this.connect();
     }
     connect() {
@@ -121,7 +134,10 @@ export class GatewayUplinkClient {
                 // Send uplink/hello
                 const hello = {
                     t: "uplink/hello",
-                    workerCredential: this.options.workerCredential ?? "default-credential",
+                    // start() refuses to connect without a credential, so an empty string
+                    // here would mean a programming error rather than a deployment gap.
+                    workerCredential: this.options.workerCredential ?? "",
+                    ...(!this.enrollConsumed && this.options.enrollCode ? { enrollCode: this.options.enrollCode } : {}),
                     hostId: this.options.transport.hostId,
                     hostName: this.options.transport.hostName,
                     platform: this.options.transport.hostDescriptor.platform,
@@ -144,18 +160,46 @@ export class GatewayUplinkClient {
                     const frame = JSON.parse(text);
                     if (frame.t === "auth/sync" && frame.op === "req") {
                         const bindings = this.options.getSyncBindings();
+                        const revokedBindings = this.options.getRevokedBindingIds?.() ?? bindings.filter((b) => b.revokedAt).map((b) => b.bindingId);
+                        const authEpoch = this.options.hostAuthEpoch?.()
+                            ?? bindings.reduce((max, item) => Math.max(max, item.authEpoch ?? 1), 1);
                         const res = {
                             t: "auth/sync",
                             op: "res",
                             hostId: this.options.transport.hostId,
-                            authEpoch: 1,
+                            authEpoch,
                             bindings,
+                            revokedBindings,
                         };
                         ws.send(JSON.stringify(res));
+                        this.authSynced = true;
+                        this.enrollConsumed = true;
+                        this.reconnectAttempt = 0;
                         this.log("info", `synchronized ${bindings.length} bindings with gateway`);
                         return;
                     }
+                    if (frame.t === "uplink/hello_ok") {
+                        return;
+                    }
+                    if (frame.t === "link/revalidate" && frame.op === "req") {
+                        const req = frame;
+                        const bindings = this.options.getSyncBindings();
+                        const match = bindings.find((item) => item.bindingId === req.bindingId);
+                        const valid = Boolean(match && !match.revokedAt && match.authEpoch === req.authEpoch);
+                        if (valid)
+                            this.virtualConnections.get(req.linkId)?.extendAuthLease();
+                        ws.send(JSON.stringify(makeLinkRevalidateRes({
+                            linkId: req.linkId,
+                            valid,
+                            ...(valid ? {} : { reason: "epoch-mismatch" }),
+                        })));
+                        return;
+                    }
                     if (frame.t === "link/open") {
+                        if (!this.authSynced) {
+                            this.log("warn", "ignoring link/open before auth/sync");
+                            return;
+                        }
                         const openFrame = frame;
                         const { linkId } = openFrame;
                         const vSocket = new VirtualRelaySocket(linkId, (outFrame) => {
@@ -199,6 +243,7 @@ export class GatewayUplinkClient {
             });
             ws.on("close", (code, reason) => {
                 this.isConnected = false;
+                this.authSynced = false;
                 if (this.pingTimer) {
                     clearInterval(this.pingTimer);
                     this.pingTimer = null;
@@ -210,8 +255,11 @@ export class GatewayUplinkClient {
                     this.virtualConnections.delete(linkId);
                 }
                 if (!this.isDisposed && !pinFailed) {
-                    this.log("warn", `uplink closed (${code} ${reason.toString()}); reconnecting in 3s...`);
-                    this.reconnectTimer = setTimeout(() => this.connect(), 3000);
+                    this.reconnectAttempt += 1;
+                    const delay = Math.min(60_000, 3000 * 2 ** Math.min(this.reconnectAttempt - 1, 5));
+                    const jitter = Math.floor(delay * 0.2 * Math.random());
+                    this.log("warn", `uplink closed (${code} ${reason.toString()}); reconnecting in ${delay + jitter}ms...`);
+                    this.reconnectTimer = setTimeout(() => this.connect(), delay + jitter);
                 }
                 else if (pinFailed) {
                     this.log("error", `uplink TLS pin check failed; not reconnecting`);
@@ -224,7 +272,9 @@ export class GatewayUplinkClient {
         catch (err) {
             this.log("error", `uplink setup error: ${err.message}`);
             if (!this.isDisposed) {
-                this.reconnectTimer = setTimeout(() => this.connect(), 3000);
+                this.reconnectAttempt += 1;
+                const delay = Math.min(60_000, 3000 * 2 ** Math.min(this.reconnectAttempt - 1, 5));
+                this.reconnectTimer = setTimeout(() => this.connect(), delay);
             }
         }
     }

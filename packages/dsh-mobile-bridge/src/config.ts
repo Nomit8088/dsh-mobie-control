@@ -63,12 +63,22 @@ export const Config = z.object({
     .default(50)
     .description("聊天历史一次拉取的消息条数。")
     .volatile(),
-  /** Per-message outbound backpressure budget. */
+  /**
+   * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`).
+   *
+   * Payloads that can grow without bound — the session/subscribe snapshot and
+   * session/history pages — are fitted under this budget, so an oversized
+   * session degrades into a shorter, pageable window instead of a frame the
+   * transport refuses. Raising it only helps if the phone can receive larger
+   * frames; lowering it costs window depth, never correctness.
+   */
   outboundMaxBytes: z
     .number()
     .step(1)
     .min(1024)
-    .description("单条外发帧的字节上限；超过会断开连接让手机重新同步。")
+    .max(64 * 1024 * 1024)
+    .default(1024 * 1024)
+    .description("单条外发帧的字节上限（默认 1 MiB）。会话快照与历史分页会按此预算自动收缩窗口。")
     .volatile(),
   /** DSH version reported in host descriptors. */
   dshVersion: z.string(),

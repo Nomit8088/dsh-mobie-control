@@ -27,6 +27,10 @@ import type {
   SubEndFrame,
   WireError,
   WorkspaceListValue,
+  ControlCatalog,
+  SessionControlSettings,
+  SessionSettingsPatch,
+  ProjectionValue,
 } from "@dsh-mobile/protocol";
 import type { DeviceCrypto } from "./crypto.ts";
 import type { ConnectionPhase, HostBinding } from "./host.ts";
@@ -162,6 +166,11 @@ export interface AppClient {
   /** Current host binding, or null when nothing is selected. */
   readonly currentHost: HostBinding | null;
   readonly phase: ConnectionPhase;
+  readonly capabilities?: string[];
+  controlCatalog?(): Promise<ControlCatalog | null>;
+  sessionSettings?(sessionId: string): Promise<SessionControlSettings | null>;
+  updateSessionSettings?(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
+  sessionProjections?(sessionId: string): Promise<ProjectionValue>;
 
   /** Select + connect a host (disconnects the previous binding first). */
   connectHost(host: HostBinding): Promise<HelloOkFrame>;

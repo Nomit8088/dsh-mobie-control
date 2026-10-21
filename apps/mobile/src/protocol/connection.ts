@@ -71,7 +71,8 @@ import { ClientProtocolError, isRetryableCloseCode, type CloseInfo } from "./err
 /** Caps the App requires from the bridge; sent in hello (§3.3.2 / §3.5). */
 export const DEFAULT_CLIENT_CAPS: readonly string[] = [
   "host/info",
-  "workspace/list",
+  // Workspace and DSH configuration verbs are discovered from hello_ok.caps.
+  // Do not require them during hello: old/non-web hosts reject unknown caps.
   "session/list",
   "session/create",
   "session/history",

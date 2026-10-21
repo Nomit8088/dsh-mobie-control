@@ -64,11 +64,13 @@ test("a host without the capability leaves workspaces null instead of erroring",
   assert.equal(state.workspacesError, undefined, "a missing capability is not an error");
 });
 
-test("create sends no workspaceId so the host default applies", async () => {
+test("create uses the same resolved current workspace as the visible session list", async () => {
   const { deps, store } = await connectedStore();
   await store.getState().createSession();
   const call = lastCall(deps, "createSession");
-  assert.deepEqual(call.args, {}, "the host decides the default (§5.9.2)");
+  assert.deepEqual(call.args, { workspaceId: "w1" });
+  assert.deepEqual(store.getState().workspaceFilter, ["w1"]);
+  assert.equal(store.getState().createWorkspaceId, "w1");
 });
 
 test("an explicit workspaceId wins over the host default", async () => {
@@ -137,12 +139,14 @@ test("a missing configured default is reported, never silently ignored", async (
   assert.match(store.getState().sessionsError ?? "", /默认工作区不可用/);
 });
 
-test("filter state round-trips and clears", async () => {
+test("selectWorkspace switches both the filter and the new-session target", async () => {
   const { store } = await connectedStore();
-  store.getState().setWorkspaceFilter(["w2"]);
+  store.getState().selectWorkspace("w2");
   assert.deepEqual(store.getState().workspaceFilter, ["w2"]);
-  store.getState().setWorkspaceFilter(undefined);
-  assert.deepEqual(store.getState().workspaceFilter, [], "empty means everything");
+  assert.equal(store.getState().createWorkspaceId, "w2");
+  store.getState().selectWorkspace(undefined);
+  assert.deepEqual(store.getState().workspaceFilter, ["w1"]);
+  assert.equal(store.getState().createWorkspaceId, "w1");
 });
 
 test("a refreshed list drops filter entries for workspaces that disappeared", async () => {
@@ -159,6 +163,36 @@ test("the Ungrouped sentinel survives a refresh as a filter entry", async () => 
   deps.client.setWorkspaces?.([workspaceRow("w1", "alpha", 1)]);
   await store.getState().refreshWorkspaces();
   assert.deepEqual(store.getState().workspaceFilter, [UNGROUPED_KEY]);
+});
+
+test("first creation waits for workspace list reconciliation and uses the first fallback when host default vanished", async () => {
+  let resolve;
+  const list = new Promise((yes) => { resolve = yes; });
+  const deps = createFakeDeps();
+  deps.client.refreshWorkspaces = () => list;
+  const store = createAppStore(deps);
+  try {
+    await store.getState().init();
+    const created = store.getState().createSession();
+    await flush();
+    assert.equal(deps.client.calls.some((call) => call.method === "createSession"), false);
+    resolve({ items: [workspaceRow("w2", "beta"), workspaceRow("w3", "gamma")], defaultWorkspaceId: "removed", archivedSessionIds: [] });
+    assert.equal(await created, true);
+    assert.equal(store.getState().createWorkspaceId, "w2");
+    assert.deepEqual(store.getState().workspaceFilter, ["w2"]);
+    assert.deepEqual(lastCall(deps, "createSession").args, { workspaceId: "w2" });
+  } finally { store.getState().dispose(); }
+});
+
+test("explicit ungrouped selection filters unowned sessions and opts out on creation", async () => {
+  const { deps, store } = await connectedStore();
+  try {
+    store.getState().selectWorkspace(UNGROUPED_KEY);
+    assert.equal(store.getState().createWorkspaceId, UNGROUPED_KEY);
+    assert.deepEqual(store.getState().workspaceFilter, [UNGROUPED_KEY]);
+    assert.equal(await store.getState().createSession(), true);
+    assert.deepEqual(lastCall(deps, "createSession").args, { allowUngrouped: true });
+  } finally { store.getState().dispose(); }
 });
 
 test("pending cards keep the workspace forwarded by the bridge", async () => {

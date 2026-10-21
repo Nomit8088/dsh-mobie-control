@@ -60,6 +60,13 @@ export interface TransportDeps {
   port: number;
   adminHost: string;
   adminPort: number;
+  /**
+   * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). Defaults to
+   * {@link DEFAULT_LIMITS}. Callers that build payloads (session snapshots,
+   * history pages) must budget against the same value, or a payload that fits
+   * their assumption still aborts the connection here.
+   */
+  maxFrameBytes?: number;
   pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
 }
 
@@ -257,7 +264,9 @@ export class MobileConnection {
         host: this.transport.hostDescriptor,
         binding,
         caps: [...this.transport.deps.caps],
-        limits: { ...DEFAULT_LIMITS },
+        // Advertise the ceiling actually enforced by send(), so the phone can
+        // budget its own payloads against the same number.
+        limits: { ...DEFAULT_LIMITS, maxFrameBytes: this.transport.maxFrameBytes },
         time: this.now(),
       }),
     );
@@ -293,9 +302,12 @@ export class MobileConnection {
   send(frame: OutboundFrame): boolean {
     if (this.socket.readyState !== RealWebSocket.OPEN) return false;
     const text = encodeFrame(frame);
-    if (frameByteLength(text) > DEFAULT_LIMITS.maxFrameBytes) {
+    if (frameByteLength(text) > this.transport.maxFrameBytes) {
+      // A frame that is simply too big is a deterministic failure: reconnecting
+      // and re-subscribing would rebuild the very same payload, so this must NOT
+      // masquerade as retryable backpressure (4006) or the phone loops forever.
       this.transport.log("warn", "outbound frame exceeds maxFrameBytes; closing connection for resync");
-      this.closeWithError(new BridgeError("transport/backpressure", "outbound frame exceeds maxFrameBytes"));
+      this.closeWithError(new BridgeError("transport/frame-too-large", "outbound frame exceeds maxFrameBytes"));
       return false;
     }
     this.pendingFrames += 1;
@@ -389,6 +401,11 @@ export class MobileTransport {
     };
   }
   get caps(): readonly string[] { return this.deps.caps; }
+
+  /** Effective bridge→mobile frame ceiling (config override or protocol default). */
+  get maxFrameBytes(): number {
+    return this.deps.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;
+  }
 
   nextGeneration(): number {
     this.generationCounter += 1;

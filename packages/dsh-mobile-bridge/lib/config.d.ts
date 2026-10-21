@@ -38,8 +38,16 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     pairTtlMs: z<number, number, "plain">;
     /** Message window used for session subscribe and history. */
     maxMessages: z<number, number, "volatile-defined">;
-    /** Per-message outbound backpressure budget. */
-    outboundMaxBytes: z<number, number, "volatile">;
+    /**
+     * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`).
+     *
+     * Payloads that can grow without bound — the session/subscribe snapshot and
+     * session/history pages — are fitted under this budget, so an oversized
+     * session degrades into a shorter, pageable window instead of a frame the
+     * transport refuses. Raising it only helps if the phone can receive larger
+     * frames; lowering it costs window depth, never correctness.
+     */
+    outboundMaxBytes: z<number, number, "volatile-defined">;
     /** DSH version reported in host descriptors. */
     dshVersion: z<string, string, "plain">;
     /**
@@ -56,6 +64,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     gatewayPin: z<string, string, "plain">;
     /** Gateway worker credential. */
     gatewayWorkerCredential: z<string, string, "plain">;
+    /** One-time host-enroll join code for first Gateway registration. */
+    gatewayEnrollCode: z<string, string, "plain">;
     /** Enable outbound Gateway uplink connection. */
     gatewayEnabled: z<boolean, boolean, "defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
@@ -78,8 +88,16 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     pairTtlMs: z<number, number, "plain">;
     /** Message window used for session subscribe and history. */
     maxMessages: z<number, number, "volatile-defined">;
-    /** Per-message outbound backpressure budget. */
-    outboundMaxBytes: z<number, number, "volatile">;
+    /**
+     * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`).
+     *
+     * Payloads that can grow without bound — the session/subscribe snapshot and
+     * session/history pages — are fitted under this budget, so an oversized
+     * session degrades into a shorter, pageable window instead of a frame the
+     * transport refuses. Raising it only helps if the phone can receive larger
+     * frames; lowering it costs window depth, never correctness.
+     */
+    outboundMaxBytes: z<number, number, "volatile-defined">;
     /** DSH version reported in host descriptors. */
     dshVersion: z<string, string, "plain">;
     /**
@@ -96,6 +114,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     gatewayPin: z<string, string, "plain">;
     /** Gateway worker credential. */
     gatewayWorkerCredential: z<string, string, "plain">;
+    /** One-time host-enroll join code for first Gateway registration. */
+    gatewayEnrollCode: z<string, string, "plain">;
     /** Enable outbound Gateway uplink connection. */
     gatewayEnabled: z<boolean, boolean, "defined">;
 }>>, "plain">;

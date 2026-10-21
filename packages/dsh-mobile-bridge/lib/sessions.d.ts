@@ -76,6 +76,15 @@ export interface SessionServiceOptions {
      * v1 exposes no archive verb.
      */
     archivedSessionIds?: () => readonly string[];
+    /**
+     * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). The subscribe
+     * snapshot is fitted under this budget so an oversized session degrades into a
+     * shorter window instead of a `4006` connection abort. Defaults to
+     * {@link DEFAULT_LIMITS}.
+     */
+    maxFrameBytes?: number;
+    /** Bridge logger, so a trimmed snapshot is visible in the admin debug log. */
+    log?: (level: string, message: string) => void;
 }
 export declare function mapUpstreamError(error: unknown): BridgeError;
 /**
@@ -95,6 +104,42 @@ export declare function truncateEventLeaves(event: RawSessionEvent, maxString?: 
     event: RawSessionEvent;
     truncated: boolean;
 };
+/**
+ * Shrink a subscribe snapshot until its `res` frame fits `budget` bytes.
+ *
+ * The window DSH hands back is budgeted in *messages* (`maxMessages`), but one
+ * message drags along every `turn/start`, `step/*`, `tool/call`, `tool/result`
+ * and `request/header` event of its turn, so a 50-message window routinely
+ * reaches several megabytes. A frame over `maxFrameBytes` is not deliverable at
+ * all — the transport aborts the whole connection (`4006`) — so the bridge must
+ * degrade the *window* instead of shipping an unsendable frame.
+ *
+ * Degradation order, most to least valuable:
+ *
+ *  1. clip long leaves (§6.2) — every record survives, only oversized leaves
+ *     lose their tail, and each clipped record reports `truncated`/`originalBytes`;
+ *  2. drop the OLDEST records wholesale and set `hasMore: true`, which is the
+ *     signal the phone already uses to page backwards through `session/history`.
+ *     Recent fidelity beats window depth: a deep window of gutted messages is
+ *     worse than a short window of intact ones;
+ *  3. only if the newest record alone still does not fit, clip its leaves hard;
+ *  4. if even a structure-only record cannot fit, return an empty window with
+ *     `hasMore: true` rather than a frame that would kill the connection.
+ *
+ * `cursor` is never touched: the tail must stay contiguous from `cursor+1`, and
+ * the erased prefix is recoverable by paging. Structural fields (`type`, `seq`,
+ * `time`, `surfaceOp`, `sourceEventSeqs`) are preserved per §6.2.
+ */
+export declare function fitSnapshotToBudget(subId: string, snapshot: SessionSnapshot, budget: number, log?: (level: string, message: string) => void): SessionSnapshot;
+/**
+ * Fit a `session/history` page under the frame budget.
+ *
+ * Paging walks backwards from `beforeSeq`, so the records the caller cares about
+ * are the OLDEST in the page — the opposite of a snapshot, whose tail is
+ * authoritative. When the page is too big, drop from the NEW end and report
+ * `hasMore` so the phone keeps moving backwards instead of stalling.
+ */
+export declare function fitPageToBudget(records: SessionRecord[], budget: number): SessionRecord[];
 export declare class SessionService {
     private readonly controller;
     private readonly options;
@@ -107,6 +152,12 @@ export declare class SessionService {
     constructor(controller: SessionControllerLike, options?: SessionServiceOptions);
     private get maxMessages();
     private get timeoutMs();
+    /**
+     * Byte budget for the `session/subscribe` res frame. Defaults to the protocol
+     * default (1 MiB) and is deliberately a little under `maxFrameBytes` so the
+     * envelope/id overhead can never push a fitted snapshot back over the limit.
+     */
+    private get snapshotBudgetBytes();
     /** Sessions hidden from the phone: archived plus subagent children (protocol §5.8.2). */
     private isVisible;
     private mapVisible;
@@ -189,6 +240,13 @@ export declare class SessionService {
     }>;
     private pump;
     private sendSubEnd;
+    /**
+     * Build one live `event` frame under the same byte budget the transport
+     * enforces. A single durable event can exceed the whole limit on its own
+     * (a large tool result, a big `request/header`); sending it unclipped would
+     * abort the connection, so the leaves are tightened until it fits.
+     */
+    private fitEventFrame;
     unsubscribe(connId: string, subId: string): Record<string, never>;
     /**
      * Forward one session's durable events to the bridge itself, with no phone

@@ -31,6 +31,10 @@ import type {
   SessionSummary,
   SubEndFrame,
   WorkspaceListValue,
+  ControlCatalog,
+  ModelSelection,
+  SessionControlSettings,
+  SessionSettingsPatch,
 } from "@dsh-mobile/protocol";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { ClientEvents } from "../contracts/client.ts";
@@ -71,7 +75,7 @@ import {
   type ManualPairingInput,
   type PendingCard,
 } from "./logic.ts";
-import { UNGROUPED_KEY } from "./workspaces.ts";
+import { UNGROUPED_KEY, resolveCurrentWorkspace } from "./workspaces.ts";
 
 /**
  * New-session failures need actionable copy: the three workspace codes each
@@ -199,10 +203,19 @@ export interface AppState {
   workspaces: WorkspaceListValue | null;
   workspacesLoading: boolean;
   workspacesError?: string;
-  /** Workspace ids the user filtered to; empty means "everything". */
+  /** The one current workspace; [] is the legacy host default-directory fallback. */
   workspaceFilter: string[];
-  /** Where the next "new session" lands; undefined means the host default. */
+  /** Same current workspace used by the session list and all default creates. */
   createWorkspaceId?: string;
+  controlCatalog: ControlCatalog | null;
+  controlsLoading: boolean;
+  controlsSaving: boolean;
+  controlsError?: string;
+  sessionSettings: SessionControlSettings | null;
+  createModel?: ModelSelection;
+  createPreset?: string;
+  createPermission?: string;
+  presetPreferenceLoading: boolean;
 
   activeSessionId: string | null;
   activeSessionTitle?: string;
@@ -258,6 +271,15 @@ export interface AppActions {
   confirmPairing(): Promise<void>;
   resetPairing(): void;
 
+  refreshControlCatalog(): Promise<void>;
+  refreshSessionSettings(): Promise<void>;
+  refreshSessionMetrics(): Promise<void>;
+  setCreateModel(value: ModelSelection | undefined): void;
+  setCreatePreset(value: string | undefined): void;
+  setCreatePermission(value: string | undefined): void;
+  updateSessionSettings(patch: Omit<SessionSettingsPatch, "sessionId">): Promise<boolean>;
+  /** Select the one workspace used for both the session list and new tasks. */
+  selectWorkspace(workspaceId?: string): void;
   refreshSessions(): Promise<void>;
   /** `workspace/list`; a host without the capability leaves `workspaces` null. */
   refreshWorkspaces(): Promise<void>;
@@ -266,9 +288,9 @@ export interface AppActions {
    * Workspace applies (protocol §5.9.2); `allowUngrouped` opts out for one call.
    */
   createSession(options?: { workspaceId?: string; allowUngrouped?: boolean }): Promise<boolean>;
-  /** Filter target: `undefined` clears the filter, `null` selects only Ungrouped. */
+  /** Compatibility alias; only the first supplied workspace is selected. */
   setWorkspaceFilter(workspaceIds: string[] | undefined): void;
-  /** Choose where the next new session lands (`undefined` = host default). */
+  /** Compatibility alias for selectWorkspace; never an independent creation target. */
   setCreateWorkspace(workspaceId: string | undefined): void;
   openSession(sessionId: string, title?: string): Promise<void>;
   closeSession(): Promise<void>;
@@ -309,6 +331,11 @@ const INITIAL_STATE: AppState = {
   workspaces: null,
   workspacesLoading: false,
   workspaceFilter: [],
+  controlCatalog: null,
+  controlsLoading: false,
+  controlsSaving: false,
+  sessionSettings: null,
+  presetPreferenceLoading: false,
   activeSessionId: null,
   chat: null,
   chatSubId: null,
@@ -354,6 +381,73 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
   const store = createStore<AppStore>((set, get) => {
     // -- internal helpers -------------------------------------------------
+
+    type ControlScope = { hostId: string; generation: number; epoch: number };
+    let disposed = false;
+    let controlEpoch = 0;
+    let subscriptionRequest = 0;
+    let sessionsRequest = 0;
+    let workspacesRequest = 0;
+    let catalogFlight: object | null = null;
+    let settingsFlight: object | null = null;
+    let metricsFlight: object | null = null;
+    let saveFlight: object | null = null;
+    let pendingCatalog: Promise<void> | null = null;
+    let pendingWorkspaces: Promise<void> | null = null;
+    let presetPreferenceRevision = 0;
+    let presetHydration: { token: object; scope: ControlScope; promise: Promise<void> } | null = null;
+    let presetPreferenceError: string | undefined;
+    const presetWrites = new Map<string, Promise<void>>();
+
+    function controlScope(): ControlScope | null {
+      const state = get();
+      return !disposed && state.currentHostId !== null && state.phase.kind === "ready"
+        ? { hostId: state.currentHostId, generation: state.phase.generation, epoch: controlEpoch } : null;
+    }
+    function currentScope(scope: ControlScope | null): boolean {
+      const current = controlScope();
+      return scope !== null && current !== null && current.hostId === scope.hostId && current.generation === scope.generation && current.epoch === scope.epoch;
+    }
+    function clearControls(clearChoices = true): void {
+      if (clearChoices) presetPreferenceRevision += 1;
+      controlEpoch += 1;
+      subscriptionRequest += 1;
+      catalogFlight = settingsFlight = metricsFlight = saveFlight = null;
+      presetHydration = null;
+      pendingWorkspaces = null;
+      pendingCatalog = null;
+      presetPreferenceError = undefined;
+      set({
+        controlCatalog: null, sessionSettings: null, controlsLoading: false, controlsSaving: false,
+        controlsError: undefined, presetPreferenceLoading: false, workspacesLoading: false, sessionsLoading: false, creatingSession: false,
+        ...(clearChoices ? { createModel: undefined, createPreset: undefined, createPermission: undefined,
+          workspaces: null, workspacesLoading: false, workspacesError: undefined,
+          workspaceFilter: [], createWorkspaceId: undefined, creatingSession: false } : {}),
+      });
+    }
+    function validateSelection(patch: Omit<SessionSettingsPatch, "sessionId">): void {
+      const catalog = get().controlCatalog;
+      if (patch.model !== undefined && (!catalog?.canSelectModel || !catalog.models.some((option) =>
+        option.provider === patch.model!.provider && option.model === patch.model!.model &&
+        (patch.model!.reasoningEffort === undefined || option.reasoningEffort === patch.model!.reasoningEffort || option.reasoningEfforts?.includes(patch.model!.reasoningEffort))))) {
+        throw new Error("这台电脑不支持所选模型或推理强度，请刷新后重选");
+      }
+      if (patch.preset !== undefined && (!catalog?.canSelectPreset || !catalog.presets.some((option) => option.id === patch.preset))) {
+        throw new Error("这台电脑不支持所选预设，请刷新后重选");
+      }
+      if (patch.permission !== undefined && (!catalog?.canSelectPermission || !catalog.permissions.some((option) => option.id === patch.permission))) {
+        throw new Error("这台电脑不支持所选权限模式，请刷新后重选");
+      }
+    }
+    function validateApplied(value: SessionControlSettings, patch: SessionSettingsPatch): void {
+      if (value.sessionId !== patch.sessionId ||
+        (patch.model !== undefined && (value.model?.provider !== patch.model.provider || value.model?.model !== patch.model.model ||
+          (patch.model.reasoningEffort !== undefined && value.model?.reasoningEffort !== patch.model.reasoningEffort))) ||
+        (patch.preset !== undefined && value.preset !== patch.preset) ||
+        (patch.permission !== undefined && value.permission !== patch.permission)) {
+        throw new Error("电脑返回的设置未应用所选选项，指令尚未发送");
+      }
+    }
 
     function now(): number {
       return Date.now();
@@ -414,6 +508,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function clearTransientForHostSwitch(): void {
+      clearControls();
       detachReducer();
       // The pending revision watermark belongs to the previous host/boot.
       pendingScopeBootId = null;
@@ -475,8 +570,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       return target.getState().resyncRequired > before.resyncRequired;
     }
 
-    async function subscribeSession(sessionId: string, title?: string): Promise<void> {
+    async function subscribeSession(sessionId: string, title?: string): Promise<boolean> {
+      const scope = controlScope();
+      const request = ++subscriptionRequest;
+      settingsFlight = metricsFlight = saveFlight = null;
+      set({ sessionSettings: null, controlsSaving: false, controlsLoading: catalogFlight !== null });
       const opened = await deps.client.openSession(sessionId);
+      if (!currentScope(scope) || request !== subscriptionRequest) return false;
       const created = attachReducer(sessionId);
       currentSubId = opened.subId;
       created.applySnapshot(opened.snapshot, sessionId);
@@ -492,6 +592,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // resync path instead of presenting a chat with a hole (A4).
         await resyncActiveSession("replay-gap");
       }
+      void get().refreshSessionSettings();
+      return true;
     }
 
     async function resyncActiveSession(reason: string): Promise<void> {
@@ -562,6 +664,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function applyPhase(phase: ConnectionPhase): void {
+      if (disposed) return;
+      const previous = get().phase;
+      if (phase.kind !== "ready" || previous.kind !== "ready" || phase.generation !== previous.generation || phase.hostBootId !== previous.hostBootId) clearControls(false);
       const hostId = get().currentHostId;
       set({
         phase,
@@ -601,7 +706,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // not race it with an extra subscribe here.
         void active;
         if (get().sessions.length === 0) void get().refreshSessions();
+        const preferenceScope = controlScope();
+        if (preferenceScope !== null) void hydratePresetPreference(preferenceScope);
         void get().refreshWorkspaces();
+        void get().refreshControlCatalog();
         void get().refreshGatewayPresence();
         resyncAttempts = 0;
       } else if (phase.kind === "revoked") {
@@ -733,6 +841,63 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       }
     }
 
+    function presetPreferenceKey(hostId: string): string {
+      return `dsh-mobile.create-preset.${hostId}`;
+    }
+
+    function hydratePresetPreference(scope: ControlScope): Promise<void> {
+      if (presetHydration !== null && currentScope(presetHydration.scope)) return presetHydration.promise;
+      const token = {};
+      const revision = presetPreferenceRevision;
+      const key = presetPreferenceKey(scope.hostId);
+      presetPreferenceError = undefined;
+      set({ presetPreferenceLoading: true });
+      const promise = (async () => {
+        try {
+          await presetWrites.get(key);
+          const stored = await deps.settingsStore.get(key);
+          if (currentScope(scope) && revision === presetPreferenceRevision) {
+            set({ createPreset: stored === null || stored.length === 0 ? undefined : stored });
+          }
+        } catch (error) {
+          if (currentScope(scope) && revision === presetPreferenceRevision) {
+            presetPreferenceError = `读取新会话预设偏好失败：${describeError(error)}`;
+            set({ controlsError: presetPreferenceError });
+          }
+        } finally {
+          if (presetHydration?.token === token && currentScope(scope)) set({ presetPreferenceLoading: false });
+        }
+      })();
+      presetHydration = { token, scope, promise };
+      return promise;
+    }
+
+    function setPresetPreference(value: string | undefined): void {
+      presetPreferenceRevision += 1;
+      presetPreferenceError = undefined;
+      set({ createPreset: value, controlsError: undefined });
+      const hostId = get().currentHostId;
+      if (hostId === null || disposed) return;
+      const key = presetPreferenceKey(hostId);
+      const revision = presetPreferenceRevision;
+      const previous = presetWrites.get(key) ?? Promise.resolve();
+      const write = previous.catch(() => undefined).then(async () => {
+        if (value === undefined) await deps.settingsStore.delete(key);
+        else await deps.settingsStore.set(key, value);
+      });
+      presetWrites.set(key, write);
+      void write.catch((error: unknown) => {
+        if (!disposed && get().currentHostId === hostId && revision === presetPreferenceRevision) {
+          set({ controlsError: `保存新会话预设偏好失败：${describeError(error)}` });
+        }
+      });
+    }
+
+    function selectWorkspace(workspaceId?: string): void {
+      const selected = resolveCurrentWorkspace(workspaceId, get().workspaces);
+      set({ createWorkspaceId: selected, workspaceFilter: selected === undefined ? [] : [selected] });
+    }
+
     // -- public actions ---------------------------------------------------
 
     return {
@@ -774,6 +939,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       dispose() {
+        disposed = true;
+        clearControls();
         detachReducer();
         if (unsubscribeClientEvents !== null) {
           unsubscribeClientEvents();
@@ -1244,69 +1411,197 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         set({ pairing: { phase: "idle" } });
       },
 
+      setCreateModel(value) { set({ createModel: value, controlsError: undefined }); },
+      setCreatePreset(value) { setPresetPreference(value); },
+      setCreatePermission(value) { set({ createPermission: value, controlsError: undefined }); },
+      selectWorkspace,
+
+      refreshControlCatalog() {
+        const scope = controlScope();
+        if (scope === null) return Promise.resolve();
+        if (pendingCatalog !== null) return pendingCatalog;
+        const token = {};
+        catalogFlight = token;
+        set({ controlsLoading: true, controlsError: undefined });
+        const pending = (async () => {
+          try {
+            const value = await deps.client.controlCatalog?.() ?? null;
+            if (currentScope(scope)) set({ controlCatalog: value });
+          } catch (error) {
+            if (currentScope(scope)) set({ controlsError: `读取控制选项失败：${describeError(error)}` });
+          } finally {
+            if (catalogFlight === token) { catalogFlight = null; if (currentScope(scope)) set({ controlsLoading: settingsFlight !== null }); }
+          }
+        })().finally(() => { if (pendingCatalog === pending) pendingCatalog = null; });
+        pendingCatalog = pending;
+        return pending;
+      },
+
+      async refreshSessionSettings() {
+        const scope = controlScope();
+        const sessionId = get().activeSessionId;
+        if (scope === null || sessionId === null || settingsFlight !== null || get().controlsSaving) return;
+        const token = {};
+        settingsFlight = token;
+        set({ controlsLoading: true });
+        try {
+          const value = await deps.client.sessionSettings?.(sessionId) ?? null;
+          if (currentScope(scope) && get().activeSessionId === sessionId && settingsFlight === token) {
+            if (value !== null && value.sessionId !== sessionId) throw new Error("会话设置响应不匹配");
+            set({ sessionSettings: value });
+          }
+        } catch (error) {
+          if (currentScope(scope) && get().activeSessionId === sessionId && settingsFlight === token) set({ controlsError: `读取会话设置失败：${describeError(error)}` });
+        } finally {
+          if (settingsFlight === token) { settingsFlight = null; if (currentScope(scope)) set({ controlsLoading: catalogFlight !== null }); }
+        }
+      },
+
+      async updateSessionSettings(patch) {
+        const scope = controlScope();
+        const sessionId = get().activeSessionId;
+        if (scope === null || sessionId === null || saveFlight !== null || get().creatingSession) return false;
+        const token = {};
+        saveFlight = token;
+        settingsFlight = null;
+        set({ controlsSaving: true, controlsLoading: catalogFlight !== null, controlsError: undefined });
+        try {
+          validateSelection(patch);
+          if (deps.client.updateSessionSettings === undefined) throw new Error("这台电脑不支持修改会话设置");
+          const value = await deps.client.updateSessionSettings({ ...patch, sessionId });
+          if (!currentScope(scope) || get().activeSessionId !== sessionId || saveFlight !== token) return false;
+          validateApplied(value, { ...patch, sessionId });
+          set({ sessionSettings: value });
+          return true;
+        } catch (error) {
+          if (currentScope(scope) && get().activeSessionId === sessionId && saveFlight === token) set({ controlsError: `修改设置失败（不会自动重试）：${describeError(error)}` });
+          return false;
+        } finally {
+          if (saveFlight === token) { saveFlight = null; if (currentScope(scope)) set({ controlsSaving: false }); }
+        }
+      },
+
+      async refreshSessionMetrics() {
+        const scope = controlScope();
+        const sessionId = get().activeSessionId;
+        const target = reducer;
+        if (scope === null || sessionId === null || target === null || metricsFlight !== null || deps.client.sessionProjections === undefined ||
+            (deps.client.capabilities !== undefined && !deps.client.capabilities.includes("session/projections"))) return;
+        const token = {};
+        metricsFlight = token;
+        try {
+          const value = await deps.client.sessionProjections(sessionId);
+          if (value !== null && currentScope(scope) && get().activeSessionId === sessionId && reducer === target && metricsFlight === token) target.applyProjections(value);
+        } catch (error) {
+          if (currentScope(scope) && get().activeSessionId === sessionId && reducer === target && metricsFlight === token) set({ controlsError: `读取会话统计失败：${describeError(error)}` });
+        } finally {
+          if (metricsFlight === token) metricsFlight = null;
+        }
+      },
+
       async refreshSessions() {
-        if (get().sessionsLoading) return;
+        const scope = controlScope();
+        if (scope === null || get().sessionsLoading) return;
+        const request = ++sessionsRequest;
         set({ sessionsLoading: true, sessionsError: undefined });
         try {
           const sessions = await deps.client.refreshSessions();
-          set({ sessions, sessionsLoadedAt: now() });
+          if (currentScope(scope) && request === sessionsRequest) set({ sessions, sessionsLoadedAt: now() });
         } catch (error) {
-          set({ sessionsError: `加载会话列表失败：${describeError(error)}` });
+          if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载会话列表失败：${describeError(error)}` });
         } finally {
-          set({ sessionsLoading: false });
+          if (currentScope(scope) && request === sessionsRequest) set({ sessionsLoading: false });
         }
       },
 
-      async refreshWorkspaces() {
-        if (get().workspacesLoading) return;
+      refreshWorkspaces() {
+        const scope = controlScope();
+        if (scope === null) return Promise.resolve();
+        if (pendingWorkspaces !== null) return pendingWorkspaces;
+        const request = ++workspacesRequest;
         set({ workspacesLoading: true, workspacesError: undefined });
-        try {
-          const workspaces = await deps.client.refreshWorkspaces();
-          // Drop filter entries the host no longer reports so a deleted
-          // Workspace cannot silently keep the list empty forever.
-          const known = new Set(workspaces?.items.map((item) => item.workspaceId) ?? []);
-          const currentFilter = get().workspaceFilter;
-          const nextFilter = currentFilter.filter((id) => id === UNGROUPED_KEY || known.has(id));
-          set({
-            workspaces,
-            workspaceFilter: nextFilter.length === currentFilter.length ? currentFilter : nextFilter,
-          });
-        } catch (error) {
-          // A workspace failure must never block the session list itself.
-          set({ workspacesError: `加载工作区失败：${describeError(error)}` });
-        } finally {
-          set({ workspacesLoading: false });
-        }
+        const pending = (async () => {
+          try {
+            const workspaces = await deps.client.refreshWorkspaces();
+            if (!currentScope(scope) || request !== workspacesRequest) return;
+            const selected = resolveCurrentWorkspace(get().createWorkspaceId, workspaces);
+            set({ workspaces, createWorkspaceId: selected, workspaceFilter: selected === undefined ? [] : [selected] });
+          } catch (error) {
+            if (currentScope(scope) && request === workspacesRequest) set({ workspacesError: `加载工作区失败：${describeError(error)}` });
+          } finally {
+            if (currentScope(scope) && request === workspacesRequest) set({ workspacesLoading: false });
+          }
+        })().finally(() => { if (pendingWorkspaces === pending) pendingWorkspaces = null; });
+        pendingWorkspaces = pending;
+        return pending;
       },
 
       setWorkspaceFilter(workspaceIds) {
-        set({ workspaceFilter: workspaceIds ?? [] });
+        selectWorkspace(workspaceIds?.[0]);
       },
 
       setCreateWorkspace(workspaceId) {
-        set({ createWorkspaceId: workspaceId });
+        selectWorkspace(workspaceId);
       },
 
       async createSession(options = {}) {
-        if (get().creatingSession) return false;
-        set({ creatingSession: true, sessionsError: undefined });
-        // Precedence (protocol §5.9.2): explicit argument > remembered choice >
-        // host default (achieved by sending no workspace at all).
-        const workspaceId = options.workspaceId ?? get().createWorkspaceId;
+        const scope = controlScope();
+        if (scope === null || get().creatingSession || get().controlsSaving) return false;
+        set({ creatingSession: true, sessionsError: undefined, controlsError: undefined });
         try {
+          await hydratePresetPreference(scope);
+          if (!currentScope(scope)) return false;
+          if (presetPreferenceError !== undefined) throw new Error(presetPreferenceError);
+          await Promise.all([get().refreshWorkspaces(), pendingCatalog ?? Promise.resolve()]);
+          if (!currentScope(scope)) return false;
+          if (get().workspacesError !== undefined) throw new Error("当前工作区尚未确认，请刷新后重试");
+          const selection = { model: get().createModel, preset: get().createPreset, permission: get().createPermission };
+          const rawWorkspaceId = options.workspaceId ?? get().createWorkspaceId;
+          const allowUngrouped = options.allowUngrouped === true || rawWorkspaceId === UNGROUPED_KEY;
+          const workspaceId = allowUngrouped ? undefined : rawWorkspaceId;
+          validateSelection(selection);
+          const needsUpdate = selection.model !== undefined || selection.permission !== undefined;
+          if (needsUpdate && (deps.client.updateSessionSettings === undefined ||
+              (deps.client.capabilities !== undefined && !deps.client.capabilities.includes("session/settings/update")))) {
+            throw new Error("这台电脑不能应用所选模型或权限，未创建会话");
+          }
           const created = await deps.client.createSession({
             ...(workspaceId === undefined ? {} : { workspaceId }),
-            ...(options.allowUngrouped === true ? { allowUngrouped: true } : {}),
+            ...(allowUngrouped ? { allowUngrouped: true } : {}),
+            ...(selection.preset === undefined ? {} : { agentPreset: selection.preset }),
           });
+          if (!currentScope(scope)) return false;
+          if (selection.preset !== undefined && created.agentPreset !== undefined && created.agentPreset !== selection.preset) throw new Error("新会话未应用所选预设，指令未发送");
           await get().refreshSessions();
+          if (!currentScope(scope)) return false;
           await get().openSession(created.sessionId);
-          return true;
+          if (!currentScope(scope) || get().activeSessionId !== created.sessionId) throw new Error("新会话未能打开，指令未发送");
+          const openedRequest = subscriptionRequest;
+          if (selection.preset !== undefined && created.agentPreset === undefined) {
+            const confirmed = await deps.client.sessionSettings?.(created.sessionId);
+            if (!currentScope(scope) || get().activeSessionId !== created.sessionId || subscriptionRequest !== openedRequest) return false;
+            if (confirmed?.preset !== selection.preset) throw new Error("无法确认新会话已应用所选预设，指令未发送");
+            set({ sessionSettings: confirmed });
+          }
+          if (needsUpdate) {
+            settingsFlight = null;
+            set({ controlsSaving: true, controlsLoading: catalogFlight !== null });
+            const patch: SessionSettingsPatch = {
+              sessionId: created.sessionId,
+              ...(selection.model === undefined ? {} : { model: selection.model }),
+              ...(selection.permission === undefined ? {} : { permission: selection.permission }),
+            };
+            const value = await deps.client.updateSessionSettings!(patch);
+            if (!currentScope(scope) || get().activeSessionId !== created.sessionId || subscriptionRequest !== openedRequest) return false;
+            validateApplied(value, patch);
+            set({ sessionSettings: value });
+          }
+          return currentScope(scope);
         } catch (error) {
-          // create has no idempotency key: never auto-retry (protocol §4.4).
-          set({ sessionsError: createSessionErrorText(error) });
+          if (currentScope(scope)) set({ sessionsError: createSessionErrorText(error), controlsError: describeError(error) });
           return false;
         } finally {
-          set({ creatingSession: false });
+          if (currentScope(scope)) set({ creatingSession: false, controlsSaving: false });
         }
       },
 
@@ -1317,7 +1612,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         try {
           resyncAttempts = 0;
-          await subscribeSession(sessionId, title);
+          if (!await subscribeSession(sessionId, title)) return;
           const openRoute = { name: "chat" as const, sessionId, ...(title === undefined ? {} : { title }) };
           // The control surface is a single screen: switching sessions must not
           // grow the navigation stack (otherwise Back looks like a no-op).
@@ -1333,6 +1628,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async closeSession() {
+        subscriptionRequest += 1;
+        settingsFlight = metricsFlight = saveFlight = null;
+        set({ sessionSettings: null, controlsSaving: false, controlsLoading: catalogFlight !== null });
         const sessionId = get().activeSessionId;
         detachReducer();
         set({

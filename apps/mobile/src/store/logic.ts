@@ -247,7 +247,11 @@ export function describeError(error: unknown): string {
   const code = errorCodeOf(error);
   const message = errorMessage(error);
   const base = message.length > 0 ? redactSensitive(message) : "未知错误";
-  return code !== undefined ? `${code}: ${base}` : base;
+  // The bridge reuses the wire code as the close reason, so a close-carried
+  // error can arrive with `message === code`; printing "code: code" reads like
+  // a bug report rather than a diagnosis.
+  if (code !== undefined && base !== code && base.length > 0) return `${code}: ${base}`;
+  return code !== undefined ? code : base;
 }
 
 // ---------------------------------------------------------------------------

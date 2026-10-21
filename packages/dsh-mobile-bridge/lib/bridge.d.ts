@@ -35,6 +35,7 @@ export declare class Bridge {
     private owner;
     private pending;
     private workspaces;
+    private controls;
     private transport;
     private gatewayUplink;
     private admin;
@@ -72,6 +73,7 @@ export declare class Bridge {
      * it, so the phone falls back to a flat list instead of calling a dead method.
      */
     private capabilities;
+    private requireControls;
     private requireSessions;
     private requireWorkspaces;
     /**

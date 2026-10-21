@@ -38,7 +38,7 @@ export declare function verifyHello(input: HelloVerificationInput): Promise<Auth
  * request must still see a live, non-revoked binding at the exact authEpoch the
  * connection authenticated with. Runs before any method dispatch.
  */
-export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch";
+export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch" | "auth/lease-expired";
 export type AuthorizationResult = {
     ok: true;
     binding: StoredBinding;
@@ -47,6 +47,9 @@ export type AuthorizationResult = {
     ok: false;
     code: AuthorizationFailureCode;
 };
-export declare function checkConnectionAuthorization(data: StoreData, bindingId: string | undefined, currentAuthEpoch: number | undefined): AuthorizationResult;
+export declare function checkConnectionAuthorization(data: StoreData, bindingId: string | undefined, currentAuthEpoch: number | undefined, options?: {
+    now?: number;
+    authLeaseExpiresAt?: number;
+}): AuthorizationResult;
 export declare function hostPublicKeyB64(hostIdentity: Ed25519Identity): string;
 export declare function decodePublicKey(text: string): Uint8Array;

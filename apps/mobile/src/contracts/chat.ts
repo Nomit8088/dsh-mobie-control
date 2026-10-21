@@ -69,8 +69,36 @@ export interface GoalProgressView {
   phase?: string;
 }
 
+/** Whole-session figures supplied by authoritative DSH projections.
+ * Missing fields mean unknown; they must never be guessed from the loaded page.
+ */
+export interface SessionMetrics {
+  turns?: number;
+  steps?: number;
+  /** Whole-session decode throughput; TTFT is excluded from the denominator. */
+  tokensPerSecond?: number;
+  /** cacheRead / (uncachedInput + cacheRead + cacheWrite) * 100. */
+  cacheHitPercent?: number;
+  /** Approximate next-request occupancy, falling back to last measured pressure. */
+  contextTokens?: number;
+  contextLimit?: number;
+  /** All three disjoint prompt-side billing buckets, excluding output. */
+  inputTokens?: number;
+  outputTokens?: number;
+  /** Read-cache tokens only; cache writes are not cache hits. */
+  cachedTokens?: number;
+  /** Reserved for a provider-reported cost; no price is inferred from token totals. */
+  cost?: number;
+}
+
 export interface ChatViewState {
   sessionId: string;
+  /** Whole-session metrics, null until at least one authoritative figure exists. */
+  metrics: SessionMetrics | null;
+  /** Unwrapped raw projection values, including timing and context breakdown. */
+  projections?: Record<string, unknown>;
+  /** Watermark of the last accepted canonical sequenced projection block. */
+  projectionAsOfSeq?: number;
   /** Durable chat items ordered by seq ascending (replaced ranges already removed). */
   items: ChatItem[];
   /** reducer's applied seq watermark (null before the first snapshot). */
@@ -103,6 +131,8 @@ export interface ChatEventMeta {
 
 export interface ChatReducer {
   applySnapshot(snapshot: SessionSnapshot, sessionId: string): void;
+  /** Replace full authoritative projection values without replaying chat/history. */
+  applyProjections(value: Record<string, unknown>): void;
   applyEvent(event: RawSessionEvent, meta?: ChatEventMeta): void;
   applyAssistant(frame: AssistantInnerFrame): void;
   prependHistory(page: SessionPage): void;

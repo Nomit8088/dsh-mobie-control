@@ -68,6 +68,7 @@ export class MobileConnection {
     bindingId;
     deviceId;
     authEpoch;
+    authLeaseExpiresAt;
     challenge;
     challengeTimer;
     idleTimer;
@@ -167,12 +168,15 @@ export class MobileConnection {
         this.generation = this.transport.nextGeneration();
         // Supersede any older live connection for the same binding.
         this.transport.supersede(auth.binding.bindingId, this);
+        const AUTH_LEASE_MS = 10 * 60 * 1000;
+        this.authLeaseExpiresAt = this.transportKind === "relay" ? this.now() + AUTH_LEASE_MS : undefined;
         const binding = {
             bindingId: auth.binding.bindingId,
             role: "operator",
             authEpoch: auth.binding.authEpoch,
             certificateExpiresAt: auth.certificateExpiresAt,
             authMode: this.transportKind === "relay" ? "gateway-managed" : "lan-local",
+            ...(this.authLeaseExpiresAt === undefined ? {} : { authLeaseExpiresAt: this.authLeaseExpiresAt }),
         };
         this.send(makeHelloOk({
             hostBootId: this.transport.hostBootId,
@@ -180,7 +184,9 @@ export class MobileConnection {
             host: this.transport.hostDescriptor,
             binding,
             caps: [...this.transport.deps.caps],
-            limits: { ...DEFAULT_LIMITS },
+            // Advertise the ceiling actually enforced by send(), so the phone can
+            // budget its own payloads against the same number.
+            limits: { ...DEFAULT_LIMITS, maxFrameBytes: this.transport.maxFrameBytes },
             time: this.now(),
         }));
         this.transport.callbacks.onReady(this, auth);
@@ -199,6 +205,11 @@ export class MobileConnection {
         }
         this.send(response);
     }
+    extendAuthLease(ttlMs = 10 * 60 * 1000) {
+        if (this.transportKind !== "relay")
+            return;
+        this.authLeaseExpiresAt = this.now() + ttlMs;
+    }
     touchIdle() {
         if (this.idleTimer !== undefined)
             clearTimeout(this.idleTimer);
@@ -211,9 +222,12 @@ export class MobileConnection {
         if (this.socket.readyState !== RealWebSocket.OPEN)
             return false;
         const text = encodeFrame(frame);
-        if (frameByteLength(text) > DEFAULT_LIMITS.maxFrameBytes) {
+        if (frameByteLength(text) > this.transport.maxFrameBytes) {
+            // A frame that is simply too big is a deterministic failure: reconnecting
+            // and re-subscribing would rebuild the very same payload, so this must NOT
+            // masquerade as retryable backpressure (4006) or the phone loops forever.
             this.transport.log("warn", "outbound frame exceeds maxFrameBytes; closing connection for resync");
-            this.closeWithError(new BridgeError("transport/backpressure", "outbound frame exceeds maxFrameBytes"));
+            this.closeWithError(new BridgeError("transport/frame-too-large", "outbound frame exceeds maxFrameBytes"));
             return false;
         }
         this.pendingFrames += 1;
@@ -305,6 +319,10 @@ export class MobileTransport {
         };
     }
     get caps() { return this.deps.caps; }
+    /** Effective bridge→mobile frame ceiling (config override or protocol default). */
+    get maxFrameBytes() {
+        return this.deps.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;
+    }
     nextGeneration() {
         this.generationCounter += 1;
         return this.generationCounter;

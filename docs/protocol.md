@@ -268,7 +268,7 @@ Gateway↔bridge 内部帧（内部协议，不是 mobile/v1 的一部分）：
 | 4003 | `auth-failed`（挑战/签名/证书/epoch 失败） | 见 §3.6；epoch 不匹配则提示重新配对 |
 | 4004 | `auth-timeout`（challenge 后未按时 hello） | 重连 |
 | 4005 | `superseded`（同 binding 新连接） | 不重连（另一条连接在跑） |
-| 4006 | `backpressure` | 重连 + 按 §6.6 重同步 |
+| 4006 | `backpressure` | 重连 + 按 §6.6 重同步（**出站缓冲溢出**：瞬时拥塞，重连有意义） |
 | 4007 | `frame-too-large` | 说明客户端 bug；修复前不重试同一帧 |
 | 4008 | `idle-timeout` | 前台恢复时重连 |
 | 4009 | `host-restart`（bridge/DSH 重启） | 自动重连 + 重同步 |
@@ -634,7 +634,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 
 | code | 含义 | retryable |
 |---|---|---|
-| `transport/frame-too-large` | 超帧上限 | 否 |
+| `transport/frame-too-large` | 超帧上限（**含出站单帧超 `maxFrameBytes`**） | 否（重连只会重放同一份载荷，见 §5.7.1） |
 | `transport/rate-limited` | 请求速率超限 | 是（退避） |
 | `transport/backpressure` | 出站缓冲溢出（伴随 4006） | 是（重连+重同步） |
 | `transport/idle-timeout` | 空闲超时 | 是 |
@@ -890,6 +890,31 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - `assistantStream` 是**临时流 baseline**（§C2），不是持久事件；客户端用它重建正在流式的临时行。
 - 同一 `(connection, sessionId)` 建议只保持一个活跃订阅；bridge 不保证多个订阅的去重。
 - `session/unsubscribe` 终止订阅，bridge 关闭上游 follow；`sub_end` 也会因服务端原因结束订阅。
+
+#### 5.7.1 快照与分页的字节预算【协议定义】
+
+`res` 帧不得超 `maxFrameBytes`（§2.4，默认 1 MiB）。**超限帧无法投递**：bridge 必须按
+`transport/frame-too-large` 关闭连接（不可重连修复，见 §2.8），但关闭连接会连带毁掉整条链路，
+所以产生方（`session/subscribe`、`session/history`、单条 `event` 帧）有义务把载荷压进预算。
+
+关键前提：DSH 的 `maxMessages` 计的是**消息**，一条 assistant 消息会连带其回合内的
+`turn/start`、`step/*`、`tool/call`、`tool/result`、`request/header` 等一串 durable 事件。
+因此「50 条消息」实际可达数千事件、数 MB，不能当作 50 个事件的预算。
+
+降级顺序（内容保真优先于窗口深度）：
+
+1. **截断长叶子**（§6.2）。所有记录保留，`seq` 不变；被裁剪的记录在**记录层**置
+   `truncated:true` 与可选 `originalBytes`，不得写进 `event` 内部。
+2. **整体丢弃最旧记录**并置 `hasMore:true`。`snapshot.cursor` **不得变动**，保留窗口仍须
+   `seq` 严格连续且尾部止于 `cursor`；被丢掉的区间由手机用 `session/history` 向前补齐。
+3. 若最新一条记录单独仍超限，才对其叶子做硬裁剪。
+4. 若连一条都放不下，返回空 `records` + `hasMore:true`，而不是一份会把连接打死的大帧。
+
+`session/history` 同样受限，但方向相反：翻页从 `beforeSeq` 往前，**保最旧、丢新端**，
+并置 `hasMore:true` 让回滚继续。否则「快照裁剪 + 翻页超限」会让恢复路径本身再次断开。
+
+预算值取 `outboundMaxBytes`（默认 1 MiB），与传输层实际执行的上限同源，并在
+`hello_ok.limits.maxFrameBytes` 中如实下发。
 
 ### 5.8 工作区分类与筛选（P3）
 
@@ -2003,7 +2028,9 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
   只描述 **S→C** 上限（1 MiB）。客户端必须自行约束上行；bridge 不接受超过 256 KiB 的入站帧。
 - `hello.caps` 是客户端**要求**的能力集合；其中任何一项 bridge 未启用 ⇒ `protocol/unsupported-capability` + `bye 4002`。
 - `hello_ok.caps` 是 bridge **启用**集合；客户端只使用双方交集（不额外下发交集字段）。
-- S→C 超出 1 MiB 的帧不得静默丢弃：bridge 关闭连接（`4006 backpressure`/resync），客户端重订阅。
+- S→C 超出 1 MiB 的帧不得静默丢弃：bridge 关闭连接（`4007 frame-too-large`），客户端重订阅。
+  **产生方必须先按 §5.7.1 把载荷压进预算**：快照/分页降级窗口，单条事件收紧叶子。用 4006 表达
+  「帧太大」是错的——4006 被定义为可重试，会让手机把同一份超限载荷反复重放成本死循环。
   session/list 的投影被裁剪到 `{kind,asOfSeq,values:{title?}}`（§5.1 允许裁剪），避免 70+ 会话列表超限；
   订阅持久事件按 §6.2 只截断长叶子并置帧级 `truncated`。
 

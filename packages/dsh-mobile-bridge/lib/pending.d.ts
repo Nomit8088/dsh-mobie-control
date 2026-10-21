@@ -29,6 +29,8 @@ export interface PendingRecord {
     toolName?: string;
     reason?: string;
     displayReason?: string;
+    commandText?: string;
+    diffText?: string;
     phase?: QuestionPhase;
     answerPath?: "waterfall" | "answer";
     questions?: QuestionItem[];
@@ -91,6 +93,7 @@ export declare class PendingManager {
     private ownerGeneration;
     private readonly asked;
     private readonly askCalls;
+    private readonly toolCalls;
     private redeliveryTimer;
     private evidenceTimer;
     private readonly awaitingRedelivery;

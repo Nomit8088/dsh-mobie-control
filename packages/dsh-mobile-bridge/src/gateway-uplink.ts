@@ -113,6 +113,19 @@ export class GatewayUplinkClient {
 
   start(): void {
     if (this.isDisposed) return;
+    // The gateway rejects an uplink whose `workerCredential` is empty with
+    // `4003 malformed-hello`, which reads like a protocol bug rather than the
+    // configuration gap it actually is. Catching it here also stops the
+    // pointless reconnect loop: no retry can invent a credential.
+    if (!this.options.workerCredential) {
+      this.log(
+        "error",
+        "gatewayWorkerCredential is not configured; refusing to open the uplink " +
+          "(the gateway would close it with 4003 malformed-hello). " +
+          "Set gatewayWorkerCredential to the gateway's worker.credential, then restart DSH.",
+      );
+      return;
+    }
     this.connect();
   }
 
@@ -159,6 +172,8 @@ export class GatewayUplinkClient {
         // Send uplink/hello
         const hello: UplinkHelloFrame = {
           t: "uplink/hello",
+          // start() refuses to connect without a credential, so an empty string
+          // here would mean a programming error rather than a deployment gap.
           workerCredential: this.options.workerCredential ?? "",
           ...(!this.enrollConsumed && this.options.enrollCode ? { enrollCode: this.options.enrollCode } : {}),
           hostId: this.options.transport.hostId,

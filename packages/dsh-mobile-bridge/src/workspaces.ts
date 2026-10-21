@@ -13,6 +13,7 @@
  * Everything here degrades gracefully: when the host composes no workspace
  * controller (non-web profiles, §L9) the capability is simply not advertised.
  */
+import { isAbsolute } from "node:path";
 import {
   BridgeError,
   type SessionSummary,
@@ -39,6 +40,8 @@ export interface WorkspaceRegistryLike {
 /** Minimal shape of the `workspaceController` Remote service we consume. */
 export interface WorkspaceControllerLike {
   create(request: { path: string }): Promise<{ workspace: { workspaceId: string; path: string; title: string } }>;
+  rename?(request: { workspaceId: string; title: string }): Promise<{ workspace: { workspaceId: string; path: string; title: string } }>;
+  delete?(request: { workspaceId: string }): Promise<{ deleted: true }>;
 }
 
 export interface WorkspaceServiceOptions {
@@ -76,6 +79,56 @@ export class WorkspaceService {
   /** True when this host can serve workspace grouping at all (protocol §3.5). */
   get available(): boolean {
     return this.registry !== undefined;
+  }
+
+  /** True only when the composed host supports all registration mutations. */
+  get managementAvailable(): boolean {
+    return this.registry !== undefined && typeof this.controller?.create === "function" &&
+      typeof this.controller.rename === "function" && typeof this.controller.delete === "function";
+  }
+
+  /** Adopt an existing absolute host directory; the controller canonicalizes it. */
+  async create(request: { path: string }): Promise<{ workspaceId: string }> {
+    this.requireManagement();
+    const path = this.validateText(request.path, "path", 4096);
+    if (!isAbsolute(path)) throw new BridgeError("workspace/invalid-path", "an absolute host directory is required");
+    const result = await this.controller!.create({ path });
+    return { workspaceId: this.validateText(result.workspace.workspaceId, "workspaceId", 256) };
+  }
+
+  async rename(request: { workspaceId: string; title: string }): Promise<{ workspaceId: string }> {
+    this.requireManagement();
+    const workspaceId = this.requireWorkspace(request.workspaceId);
+    const title = this.validateText(request.title, "title", 256);
+    const result = await this.controller!.rename!({ workspaceId, title });
+    return { workspaceId: this.validateText(result.workspace.workspaceId, "workspaceId", 256) };
+  }
+
+  /** Delete the registration only; never remove directories or Session history. */
+  async remove(request: { workspaceId: string }): Promise<{ workspaceId: string }> {
+    this.requireManagement();
+    const workspaceId = this.requireWorkspace(request.workspaceId);
+    const result = await this.controller!.delete!({ workspaceId });
+    if (result.deleted !== true) throw new BridgeError("workspace/delete-failed", "workspace deletion was not confirmed");
+    if (this.defaultWorkspaceId === workspaceId) this.defaultWorkspaceId = undefined;
+    return { workspaceId };
+  }
+
+  private requireManagement(): void {
+    if (!this.managementAvailable) throw new BridgeError("workspace/unavailable", "workspace management unavailable");
+  }
+
+  private validateText(value: unknown, field: string, max: number): string {
+    if (typeof value !== "string" || value.trim().length === 0 || value.trim() !== value || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) {
+      throw new BridgeError(field === "path" ? "workspace/invalid-path" : "workspace/invalid-params", `invalid ${field}`);
+    }
+    return value;
+  }
+
+  private requireWorkspace(value: unknown): string {
+    const workspaceId = this.validateText(value, "workspaceId", 256);
+    if (this.registry?.get(workspaceId) === undefined) throw new BridgeError("workspace/not-found");
+    return workspaceId;
   }
 
   /** True when a default Workspace is configured at all. */

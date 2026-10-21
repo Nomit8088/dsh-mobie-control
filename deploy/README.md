@@ -113,6 +113,10 @@ curl -sS -H "Authorization: Bearer $(sudo cat /var/lib/dsh-gateway/admin.token)"
 - **第一次**登记该 `hostId` 还要 `enrollCode`。
 - **已存在**的 host：公钥不匹配直接拒绝，**没有**轮换通道。要换钥就当新 host 重新 enroll。
 - 配对 QR 可带 `gu` / `gp`（Gateway URL + pin）；`host/info` 可带 `{gateway:{url,pin}}`。
+- ⚠️ **`gatewayWorkerCredential` 漏填不会报"缺配置"**：bridge 会照常启动 uplink，hello 帧带空字符串，
+  Gateway 因**字段存在性检查先于凭证比对**而回 `4003 malformed-hello`，客户端随后无限重连。
+  现在的 bridge 会在启动时直接点名缺失字段并拒绝发起连接；看到这条错误就补配置再重启 DSH。
+- ⚠️ 只填 `gatewayEnabled` 而不填 `gatewayUrl` / `gatewayPin` 时，uplink **不会启动**（同样会输出缺失清单）。
 
 ---
 

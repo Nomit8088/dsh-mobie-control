@@ -1,9 +1,6 @@
 /**
- * Monochrome row/pill primitives for the ChatGPT-style control surface.
- *
- * Everything here is deliberately flat: a monochrome canvas, 1px hairline
- * dividers, pill chips and full-bleed list rows with a pressed tint. Colours
- * come from the active palette (`useCodexColors`), so light mode works too.
+ * Neutral rows, pills and typography for the Codex mobile control surface.
+ * Colours resolve from the active palette for light and dark themes.
  */
 import type { ReactNode } from "react";
 import { Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
@@ -15,7 +12,7 @@ import { useCodexColors, metrics, type CodexColors } from "./tokens.ts";
  *
  * `color` is deliberately **required**, not optional. React Native falls back to
  * a platform default (black) when no colour is given, which is invisible on this
- * surface's `#000000` dark canvas. Making it a required property turns "I forgot
+ * dark canvas. Making it a required property turns "I forgot
  * the colour" into a compile error instead of a text that only disappears on a
  * real device — the design preview cannot catch it because it hard-codes colours
  * in CSS.
@@ -50,7 +47,7 @@ export function text(size: number, options: TextOptions): TextStyle {
   };
 }
 
-/** Full-width tappable row with hairline separator (the screenshot's list). */
+/** Full-width tappable list row with an optional hairline divider. */
 export function ListRow({
   children,
   onPress,
@@ -67,6 +64,7 @@ export function ListRow({
   const colors = useCodexColors();
   const base: StyleProp<ViewStyle> = [
     {
+      minHeight: 44,
       paddingHorizontal: metrics.space.xl,
       paddingVertical: metrics.space.lg,
       borderBottomWidth: divider ? 1 : 0,
@@ -117,7 +115,8 @@ export function Pill({
       flexDirection: "row",
       alignItems: "center",
       gap: metrics.space.sm,
-      height: 36,
+      minHeight: 40,
+      paddingVertical: metrics.space.sm,
       paddingHorizontal: metrics.space.md + 2,
       borderRadius: metrics.radius.chip,
       backgroundColor: background,
@@ -131,6 +130,7 @@ export function Pill({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ selected: tone === "active" }}
       onPress={onPress}
       hitSlop={4}
       style={({ pressed }) => [base, pressed ? { opacity: 0.7 } : null]}
@@ -140,7 +140,7 @@ export function Pill({
   );
 }
 
-/** Solid "ink" button (primary) or neutral secondary button used inside cards. */
+/** Solid neutral primary action with secondary and destructive variants. */
 export function ActionButton({
   label,
   onPress,
@@ -159,8 +159,8 @@ export function ActionButton({
   style?: StyleProp<ViewStyle>;
 }) {
   const colors = useCodexColors();
-  const background = variant === "primary" ? colors.text : variant === "danger" ? colors.danger : colors.bgPill;
-  const ink = variant === "primary" ? colors.invert : variant === "danger" ? "#ffffff" : colors.text;
+  const background = variant === "primary" ? colors.text : variant === "danger" ? colors.dangerSoft : colors.bgPill;
+  const ink = variant === "primary" ? colors.invert : variant === "danger" ? colors.danger : colors.text;
   return (
     <Pressable
       accessibilityRole="button"
@@ -172,7 +172,9 @@ export function ActionButton({
         {
           backgroundColor: background,
           paddingHorizontal: size === "sm" ? metrics.space.md : metrics.space.lg + 2,
-          paddingVertical: size === "sm" ? 7 : 10,
+          paddingVertical: size === "sm" ? 9 : 13,
+          minHeight: size === "sm" ? 38 : 46,
+          borderWidth: 0,
           borderRadius: size === "sm" ? 14 : 16,
           alignItems: "center",
           justifyContent: "center",
@@ -181,7 +183,7 @@ export function ActionButton({
         style,
       ]}
     >
-      <Text style={text(size === "sm" ? metrics.font.small : 14, { color: ink, weight: "600" })} numberOfLines={1}>
+      <Text style={text(size === "sm" ? metrics.font.small : 14, { color: ink, weight: "600", textAlign: "center" })}>
         {label}
       </Text>
     </Pressable>
@@ -205,6 +207,7 @@ export function SectionHeader({
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "space-between",
+        flexWrap: "wrap",
         paddingHorizontal: metrics.space.xl,
         paddingTop: metrics.space.xl,
         paddingBottom: metrics.space.sm,

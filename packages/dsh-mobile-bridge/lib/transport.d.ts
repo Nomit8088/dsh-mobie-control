@@ -18,6 +18,13 @@ export interface TransportDeps {
     port: number;
     adminHost: string;
     adminPort: number;
+    /**
+     * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). Defaults to
+     * {@link DEFAULT_LIMITS}. Callers that build payloads (session snapshots,
+     * history pages) must budget against the same value, or a payload that fits
+     * their assumption still aborts the connection here.
+     */
+    maxFrameBytes?: number;
     pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
 }
 export interface TransportCallbacks {
@@ -44,6 +51,7 @@ export declare class MobileConnection {
     bindingId: string | undefined;
     deviceId: string | undefined;
     authEpoch: number | undefined;
+    authLeaseExpiresAt: number | undefined;
     private challenge;
     private challengeTimer;
     private idleTimer;
@@ -57,6 +65,7 @@ export declare class MobileConnection {
     private handleMessage;
     private handleHello;
     private handleRequest;
+    extendAuthLease(ttlMs?: number): void;
     touchIdle(): void;
     send(frame: OutboundFrame): boolean;
     closeWithError(error: BridgeError): void;
@@ -88,6 +97,8 @@ export declare class MobileTransport {
         bridgeVersion: string;
     };
     get caps(): readonly string[];
+    /** Effective bridge→mobile frame ceiling (config override or protocol default). */
+    get maxFrameBytes(): number;
     nextGeneration(): number;
     supersede(bindingId: string, current: MobileConnection): void;
     readyConnections(): MobileConnection[];

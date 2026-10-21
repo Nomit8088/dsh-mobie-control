@@ -76,11 +76,9 @@ export function ScreenScaffold({
           style={[
             styles.topBar,
             {
-              paddingHorizontal: tokens.space.x2,
-              paddingVertical: tokens.space.x2,
-              gap: tokens.space.x1,
-              borderBottomWidth: StyleSheet.hairlineWidth,
-              borderBottomColor: tokens.colors.border,
+              paddingHorizontal: tokens.space.x4,
+              paddingVertical: tokens.space.x4,
+              gap: tokens.space.x2,
             },
           ]}
         >
@@ -91,7 +89,7 @@ export function ScreenScaffold({
               onPress={onBack}
               hitSlop={10}
               style={({ pressed }) => [
-                { width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 20 },
+                { width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 22 },
                 pressed ? { backgroundColor: tokens.colors.bgSecondary } : null,
               ]}
             >

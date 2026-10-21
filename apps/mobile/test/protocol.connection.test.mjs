@@ -100,6 +100,29 @@ test("connection: handshake validates challenge, hello proof and hello_ok caps/l
   harness.connection.close();
 });
 
+test("connection: optional workspace/settings capabilities do not become login requirements", async () => {
+  const required = ["host/info", "session/list", "session/create", "session/history", "session/send", "session/stop", "session/subscribe", "session/projections", "pending/list", "approval", "question"];
+  const harness = await makeConnection({ bridgeOptions: { caps: required } });
+  try {
+    const hello = await harness.connection.connect();
+    assert.equal(harness.connection.isReady, true);
+    assert.deepEqual(hello.caps, required);
+    for (const cap of ["workspace/list", "workspace/create", "control/catalog", "session/settings/get", "session/settings/update"]) {
+      assert.equal(harness.bridge.hellos[0].caps.includes(cap), false);
+    }
+  } finally { harness.connection.close(); }
+});
+
+test("connection: new hosts advertise optional controls after a baseline-only login", async () => {
+  const harness = await makeConnection();
+  try {
+    const hello = await harness.connection.connect();
+    assert.ok(hello.caps.includes("control/catalog"));
+    assert.ok(hello.caps.includes("workspace/create"));
+    assert.equal(harness.bridge.hellos[0].caps.includes("control/catalog"), false);
+  } finally { harness.connection.close(); }
+});
+
 test("connection: challenge with a foreign hostProof is rejected before hello is sent", async () => {
   const attacker = await generateEd25519Identity();
   const harness = await makeConnection({

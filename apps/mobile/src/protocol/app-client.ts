@@ -37,6 +37,10 @@ import {
   type SessionSnapshot,
   type SessionSummary,
   type SubEndFrame,
+  type ControlCatalog,
+  type SessionControlSettings,
+  type SessionSettingsPatch,
+  type ProjectionValue,
   type WorkspaceListValue,
 } from "@dsh-mobile/protocol";
 import type {
@@ -1110,6 +1114,38 @@ export class AppClientImpl implements AppClient {
     if (caps === undefined || !caps.includes("workspace/list")) return null;
     this.workspacesValue = await connection.listWorkspaces();
     return this.workspacesValue;
+  }
+
+  get capabilities(): string[] {
+    return [...(this.connection?.hello?.caps ?? [])];
+  }
+
+  private requireCapability(capability: string): ProtocolConnection {
+    const connection = this.requireConnection();
+    if (!connection.hello?.caps.includes(capability)) {
+      throw new ClientProtocolError("control/unsupported", `这台电脑不支持 ${capability}`, { retryable: false });
+    }
+    return connection;
+  }
+
+  async controlCatalog(): Promise<ControlCatalog | null> {
+    this.requireConnection();
+    if (!this.capabilities.includes("control/catalog")) return null;
+    return this.requireCapability("control/catalog").rpc("control/catalog", {});
+  }
+
+  async sessionSettings(sessionId: string): Promise<SessionControlSettings | null> {
+    this.requireConnection();
+    if (!this.capabilities.includes("session/settings/get")) return null;
+    return this.requireCapability("session/settings/get").rpc("session/settings/get", { sessionId });
+  }
+
+  async updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings> {
+    return this.requireCapability("session/settings/update").rpc("session/settings/update", patch);
+  }
+
+  async sessionProjections(sessionId: string): Promise<ProjectionValue> {
+    return this.requireCapability("session/projections").rpc("session/projections", { sessionId });
   }
 
   async createSession(options: CreateSessionOptions = {}): Promise<CreateSessionResult> {

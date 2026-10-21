@@ -40,6 +40,8 @@ export interface BridgeConfig {
     gatewayPin?: string;
     /** Gateway worker credential */
     gatewayWorkerCredential?: string;
+    /** One-time host-enroll join code (consumed on first successful uplink). */
+    gatewayEnrollCode?: string;
     /** Enable outbound Gateway uplink connection */
     gatewayEnabled?: boolean;
 }

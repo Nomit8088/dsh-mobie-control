@@ -13,6 +13,7 @@ import type { FontScaleName, ThemeMode } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuSegmented, NeuSwitch } from "../ui/neu/controls.tsx";
 import { ChevronLeftIcon, ChevronRightIcon, DotIcon, LaptopIcon } from "../ui/codex/icons.tsx";
+import { AgentPresetSettings } from "../ui/codex/AgentPresetSettings.tsx";
 import { Badge, Card, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 
@@ -54,7 +55,7 @@ export function SettingsScreen() {
         </Text>
       </View>
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 40 }}>
+      <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 40 }}>
         {/* Computer Management Section */}
         <View style={{ gap: metrics.space.sm }}>
           <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
@@ -111,6 +112,8 @@ export function SettingsScreen() {
             <ChevronRightIcon size={14} color={colors.textTertiary} />
           </Pressable>
         </View>
+
+        <AgentPresetSettings />
 
         {/* Appearance Section */}
         <View style={{ gap: metrics.space.sm }}>

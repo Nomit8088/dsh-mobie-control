@@ -1,22 +1,13 @@
-/**
- * Pure colour + metric data for the ChatGPT-style control surface.
- *
- * Deliberately free of React / React Native imports so both the app and the
- * Node-based design previewer (`tools/ui-preview/render.mjs`) can use the exact
- * same values — the preview can never silently drift from the app.
- *
- * Getter for runtime: `tokens.ts` exposes `useCodexColors()`.
+/** Neutral colour and spacing tokens for the Codex-style remote-control UI.
+ * Pure data shared by native screens and the HTML design preview.
  */
-
-/** Shape / spacing / type scale. Colour-independent. */
 export const metrics = {
   radius: { chip: 18, card: 16, sheet: 24, capsule: 28 },
   space: { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, xxl: 24 },
   font: { micro: 11, tiny: 12, small: 13, body: 15, title: 16, header: 18, large: 20 },
 } as const;
 
-/** Bottom clearance so scrolling content never hides under the composer. */
-export const COMPOSER_CLEARANCE = 112;
+export const COMPOSER_CLEARANCE = 128;
 
 export interface CodexColors {
   bg: string;
@@ -33,69 +24,73 @@ export interface CodexColors {
   textTertiary: string;
   textFaint: string;
   invert: string;
+  accent: string;
+  accentInk: string;
+  accentSoft: string;
   online: string;
   onlineSoft: string;
   warn: string;
   danger: string;
   dangerSoft: string;
   overlay: string;
-  /** Surface used for the composer capsule. */
   capsule: string;
   capsuleBorder: string;
 }
 
-/**
- * Palette by scheme. Dark reproduces the reference screenshot 1:1; light maps
- * the same roles onto white/zinc surfaces so the layout stays readable.
- */
 export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
   dark: {
     bg: "#000000",
     bgElevated: "#121214",
     bgSheet: "#141416",
-    bgRow: "#1c1c1f",
-    bgPill: "#27272a",
+    bgRow: "#1C1C1F",
+    bgPill: "#27272A",
     bgPillIdle: "#121214",
-    border: "#27272a",
-    borderStrong: "#3f3f46",
-    hairline: "#18181b",
-    text: "#ffffff",
-    textSecondary: "#a1a1aa",
-    textTertiary: "#71717a",
-    textFaint: "#52525b",
+    border: "#27272A",
+    borderStrong: "#3F3F46",
+    hairline: "#18181B",
+    text: "#FFFFFF",
+    textSecondary: "#A1A1AA",
+    textTertiary: "#91919A",
+    textFaint: "#81818B",
     invert: "#000000",
-    online: "#22c55e",
-    onlineSoft: "#052e16",
-    warn: "#f59e0b",
-    danger: "#ef4444",
-    dangerSoft: "#2b0b0b",
+    accent: "#FFFFFF",
+    accentInk: "#000000",
+    accentSoft: "#27272A",
+    online: "#4ADE80",
+    onlineSoft: "#052E16",
+    warn: "#FBBF24",
+    danger: "#F87171",
+    dangerSoft: "#2B0B0B",
     overlay: "rgba(0, 0, 0, 0.72)",
-    capsule: "#1e1e20",
-    capsuleBorder: "#2e2e31",
+    capsule: "#1E1E20",
+    capsuleBorder: "#2E2E31",
   },
   light: {
-    bg: "#ffffff",
-    bgElevated: "#ffffff",
-    bgSheet: "#ffffff",
-    bgRow: "#f4f4f5",
-    bgPill: "#f4f4f5",
-    bgPillIdle: "#ffffff",
-    border: "#e4e4e7",
-    borderStrong: "#d4d4d8",
-    hairline: "#f0f0f1",
-    text: "#0d0d0d",
-    textSecondary: "#52525b",
-    textTertiary: "#71717a",
-    textFaint: "#a1a1aa",
-    invert: "#ffffff",
-    online: "#16a34a",
-    onlineSoft: "#dcfce7",
-    warn: "#b45309",
-    danger: "#dc2626",
-    dangerSoft: "#fee2e2",
+    bg: "#FFFFFF",
+    bgElevated: "#F7F7F8",
+    bgSheet: "#FFFFFF",
+    bgRow: "#F4F4F5",
+    bgPill: "#EDEDEE",
+    bgPillIdle: "#FFFFFF",
+    border: "#E4E4E7",
+    borderStrong: "#D4D4D8",
+    hairline: "#F0F0F1",
+    text: "#0D0D0D",
+    textSecondary: "#52525B",
+    textTertiary: "#6B6B74",
+    textFaint: "#71717A",
+    invert: "#FFFFFF",
+    accent: "#0D0D0D",
+    accentInk: "#FFFFFF",
+    accentSoft: "#EDEDEE",
+    online: "#15803D",
+    onlineSoft: "#DCFCE7",
+    warn: "#92400E",
+    danger: "#B91C1C",
+    dangerSoft: "#FEE2E2",
     overlay: "rgba(0, 0, 0, 0.32)",
-    capsule: "#f4f4f5",
-    capsuleBorder: "#e4e4e7",
+    capsule: "#F4F4F5",
+    capsuleBorder: "#E4E4E7",
   },
 };
 

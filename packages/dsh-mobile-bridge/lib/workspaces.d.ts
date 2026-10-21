@@ -1,18 +1,3 @@
-/**
- * Workspace classification and default-Workspace resolution for the phone.
- *
- * DSH facts this module is built on (docs/implementation-facts.md §L):
- *  - `ctx.workspaceRegistry.list()` is a SYNCHRONOUS in-memory projection that
- *    performs no persistence reads (§L6), so `workspace/list` needs no
- *    subscription, cache or incremental reconciliation;
- *  - session ownership is fixed at creation and there is no cross-workspace
- *    attach verb (§L1), so this module never moves sessions;
- *  - DSH's own "default Workspace" is a first-use/empty-history concept with no
- *    public id accessor (§L5/§L8), so the phone default comes from bridge config.
- *
- * Everything here degrades gracefully: when the host composes no workspace
- * controller (non-web profiles, §L9) the capability is simply not advertised.
- */
 import { BridgeError, type SessionSummary, type WorkspaceListValue } from "@dsh-mobile/protocol";
 /** Minimal shape of `ctx.workspaceRegistry` (a Workspace entity accessor). */
 interface WorkspaceEntityLike {
@@ -39,6 +24,21 @@ export interface WorkspaceControllerLike {
             title: string;
         };
     }>;
+    rename?(request: {
+        workspaceId: string;
+        title: string;
+    }): Promise<{
+        workspace: {
+            workspaceId: string;
+            path: string;
+            title: string;
+        };
+    }>;
+    delete?(request: {
+        workspaceId: string;
+    }): Promise<{
+        deleted: true;
+    }>;
 }
 export interface WorkspaceServiceOptions {
     /** Fully qualified path whose Workspace new phone sessions join by default. */
@@ -62,6 +62,29 @@ export declare class WorkspaceService {
     constructor(registry: WorkspaceRegistryLike | undefined, controller: WorkspaceControllerLike | undefined, options?: WorkspaceServiceOptions);
     /** True when this host can serve workspace grouping at all (protocol §3.5). */
     get available(): boolean;
+    /** True only when the composed host supports all registration mutations. */
+    get managementAvailable(): boolean;
+    /** Adopt an existing absolute host directory; the controller canonicalizes it. */
+    create(request: {
+        path: string;
+    }): Promise<{
+        workspaceId: string;
+    }>;
+    rename(request: {
+        workspaceId: string;
+        title: string;
+    }): Promise<{
+        workspaceId: string;
+    }>;
+    /** Delete the registration only; never remove directories or Session history. */
+    remove(request: {
+        workspaceId: string;
+    }): Promise<{
+        workspaceId: string;
+    }>;
+    private requireManagement;
+    private validateText;
+    private requireWorkspace;
     /** True when a default Workspace is configured at all. */
     get configured(): boolean;
     /** Sessions hidden from the phone because they are archived (protocol §5.8.2). */

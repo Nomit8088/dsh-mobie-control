@@ -1,30 +1,9 @@
-/**
- * Design tokens for the DSH Mobile app.
- *
- * The palette is now a **flat monochrome system modelled on ChatGPT mobile**:
- * a white (light) or black (dark) canvas, zinc-grey fills for controls, a
- * hairline border instead of shadows, and a single inverted "ink" colour for
- * primary actions. The historical `Neu*` names are kept so the existing
- * component kit and its tests keep working; the visual rules they encode are
- * now flat rather than neumorphic.
- *
- * Legacy rules that still hold:
- * - no gradients and no large accent-coloured areas;
- * - pressed state switches raised -> inset; never translate/scale;
- * - large radii (12-24), no pure white/black large areas;
- * - accent #6d5dfc only for primary actions / selected state;
- * - body text >= 14sp, tap targets >= 44dp, WCAG AA for body text;
- * - dark mode derives its own neumorphic shadow pair (the upstream dark theme
- *   is a regular shadcn dark palette without neumorphic shadows);
- * - "simplified shadows" degrades to a single soft shadow / flat fill for
- *   low-end Android devices (settings toggle).
- *
- * Font note: the style pack references Inter / JetBrains Mono, but this app
- * deliberately ships no custom-font dependency (no expo-font / asset fonts).
- * We fall back to the Android system UI font and the platform monospace face,
- * which reproduces the layout while keeping the native bundle small.
+/** Shared neutral design tokens for the Codex-style DSH Mobile interface.
+ * Historical Neu component names are retained for compatibility.
+ * Both schemes use calm layered surfaces, clear borders and accessible text.
  */
 import { Platform, StyleSheet, type TextStyle, type ViewStyle } from "react-native";
+import { codexColors } from "../ui/codex/palette.ts";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedScheme = "light" | "dark";
@@ -90,49 +69,32 @@ export const FONT_SCALE_FACTORS: Record<FontScaleName, number> = {
   large: 1.18,
 };
 
-export const neuLightColors: NeuColors = {
-  bg: "#ffffff",
-  bgSoft: "#f7f7f8",
-  bgSecondary: "#f2f2f3",
-  text: "#0d0d0d",
-  textMuted: "#6b6b74",
-  accent: "#0d0d0d",
-  accentInk: "#ffffff",
-  accentSoft: "rgba(13, 13, 13, 0.08)",
-  // Status hues are darkened for 12-14sp text on the light surface so they
-  // still clear WCAG AA when used as badge text.
-  danger: "#c0363c",
-  dangerInk: "#ffffff",
-  success: "#137a4c",
-  info: "#2c7077",
-  warn: "#7c5f14",
-  warnInk: "#ffffff",
-  shadowDark: "#00000000",
-  shadowLight: "#00000000",
-  border: "#e6e6e8",
-  overlay: "rgba(0, 0, 0, 0.4)",
-};
+function sharedColors(scheme: ResolvedScheme): NeuColors {
+  const colors = codexColors(scheme);
+  return {
+    bg: colors.bg,
+    bgSoft: colors.bgElevated,
+    bgSecondary: colors.bgRow,
+    text: colors.text,
+    textMuted: colors.textSecondary,
+    accent: colors.accent,
+    accentInk: colors.accentInk,
+    accentSoft: colors.accentSoft,
+    danger: colors.danger,
+    dangerInk: scheme === "dark" ? "#30171D" : "#FFFFFF",
+    success: colors.online,
+    info: scheme === "dark" ? "#92C9E9" : "#276580",
+    warn: colors.warn,
+    warnInk: scheme === "dark" ? "#30240F" : "#FFFFFF",
+    shadowDark: "#00000000",
+    shadowLight: "#00000000",
+    border: colors.border,
+    overlay: colors.overlay,
+  };
+}
 
-export const neuDarkColors: NeuColors = {
-  bg: "#000000",
-  bgSoft: "#121214",
-  bgSecondary: "#1e1e20",
-  text: "#ffffff",
-  textMuted: "#a1a1aa",
-  accent: "#ffffff",
-  accentInk: "#000000",
-  accentSoft: "rgba(255, 255, 255, 0.12)",
-  danger: "#ef4444",
-  dangerInk: "#ffffff",
-  success: "#22c55e",
-  info: "#38bdf8",
-  warn: "#eab308",
-  warnInk: "#000000",
-  shadowDark: "#000000",
-  shadowLight: "#18181b",
-  border: "#27272a",
-  overlay: "rgba(0, 0, 0, 0.75)",
-};
+export const neuLightColors: NeuColors = sharedColors("light");
+export const neuDarkColors: NeuColors = sharedColors("dark");
 
 /** Tokens for one resolved colour scheme + user accessibility settings. */
 export function makeNeuTokens(

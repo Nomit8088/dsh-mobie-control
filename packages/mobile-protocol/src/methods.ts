@@ -1,6 +1,7 @@
 /** mobile/v1 method args and values (docs/protocol.md §5, §7). */
 import type { HostInfo } from "./frames.ts";
 import type { Limits } from "./constants.ts";
+import type { ControlCatalog, SessionControlSettings, SessionSettingsPatch } from "./controls.ts";
 
 export interface SessionSummary {
   sessionId: string;
@@ -48,6 +49,14 @@ export interface SessionRecord {
     sourceEventSeqs?: number[];
     [key: string]: unknown;
   };
+  /**
+   * Long leaves of `event` were clipped to keep the enclosing frame under the
+   * bridge's byte budget (protocol §6.2). The flag rides on the record — the
+   * frame — not inside `event`, mirroring `EventFrame.truncated`.
+   */
+  truncated?: boolean;
+  /** Pre-clip size of `event`, when the bridge measured it. */
+  originalBytes?: number;
 }
 
 export interface SessionPage {
@@ -140,6 +149,12 @@ export type PendingItem = PendingItemApproval | PendingItemQuestion;
 export interface MethodArgsMap {
   "host/info": Record<string, never>;
   "workspace/list": Record<string, never>;
+  "workspace/create": { path: string };
+  "workspace/rename": { workspaceId: string; title: string };
+  "workspace/remove": { workspaceId: string };
+  "control/catalog": Record<string, never>;
+  "session/settings/get": { sessionId: string };
+  "session/settings/update": SessionSettingsPatch;
   "session/list": Record<string, never>;
   "session/search": { query: string };
   /**
@@ -171,6 +186,12 @@ export type MethodValueMap = {
     gateway?: { url: string; pin: string };
   };
   "workspace/list": WorkspaceListValue;
+  "workspace/create": { workspaceId: string };
+  "workspace/rename": { workspaceId: string };
+  "workspace/remove": { workspaceId: string };
+  "control/catalog": ControlCatalog;
+  "session/settings/get": SessionControlSettings;
+  "session/settings/update": SessionControlSettings;
   "session/list": { items: SessionSummary[] };
   "session/search": { items: SessionSummary[]; hasMore: boolean };
   "session/create": { sessionId: string; agentPreset?: string; workspaceId?: string };

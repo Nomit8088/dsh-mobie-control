@@ -33,6 +33,12 @@ export interface Limits {
 export const BRIDGE_CAPABILITIES = [
   "host/info",
   "workspace/list",
+  "workspace/create",
+  "workspace/rename",
+  "workspace/remove",
+  "control/catalog",
+  "session/settings/get",
+  "session/settings/update",
   "session/list",
   "session/search",
   "session/create",

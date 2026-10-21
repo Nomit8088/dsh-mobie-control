@@ -18,6 +18,17 @@ import type { SessionSummary, WorkspaceListValue, WorkspaceSummary } from "@dsh-
  */
 export const UNGROUPED_KEY = "__ungrouped__";
 
+/** One current workspace drives both filtering and new tasks. Legacy hosts
+ * without workspace/list keep their original default-directory behavior. */
+export function resolveCurrentWorkspace(selected: string | undefined, workspaces: WorkspaceListValue | null): string | undefined {
+  if (selected === UNGROUPED_KEY) return UNGROUPED_KEY;
+  if (workspaces === null) return undefined;
+  if (selected !== undefined && workspaces.items.some((workspace) => workspace.workspaceId === selected)) return selected;
+  const configured = workspaces.defaultWorkspaceId;
+  if (configured !== undefined && workspaces.items.some((workspace) => workspace.workspaceId === configured)) return configured;
+  return workspaces.items[0]?.workspaceId ?? UNGROUPED_KEY;
+}
+
 export interface SessionGroup {
   /** Workspace id, or {@link UNGROUPED_KEY}. */
   key: string;
@@ -138,7 +149,7 @@ export function pendingCreateWorkspace(
   workspaces: WorkspaceListValue | null,
 ): WorkspaceSummary | undefined {
   if (workspaces === null) return undefined;
-  const targetId = remembered ?? workspaces.defaultWorkspaceId;
+  const targetId = resolveCurrentWorkspace(remembered, workspaces);
   if (targetId === undefined) return undefined;
   return workspaces.items.find((workspace) => workspace.workspaceId === targetId);
 }
@@ -148,6 +159,7 @@ export function createWorkspaceLabel(
   remembered: string | undefined,
   workspaces: WorkspaceListValue | null,
 ): string {
+  if (remembered === UNGROUPED_KEY) return "未分组";
   if (workspaces === null) return "电脑默认";
   const target = pendingCreateWorkspace(remembered, workspaces);
   if (target !== undefined) return target.title;

@@ -6,4 +6,5 @@ export * from "./sign.js";
 export * from "./cert.js";
 export * from "./qr.js";
 export * from "./frames.js";
+export * from "./controls.js";
 export * from "./methods.js";

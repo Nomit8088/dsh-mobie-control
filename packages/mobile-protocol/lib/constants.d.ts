@@ -26,7 +26,7 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "session/list", "session/search", "session/create", "session/rename", "session/fork", "session/history", "session/send", "session/stop", "session/subscribe", "session/projections", "session/assistantStream", "pending/list", "approval", "question"];
+export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "session/settings/get", "session/settings/update", "session/list", "session/search", "session/create", "session/rename", "session/fork", "session/history", "session/send", "session/stop", "session/subscribe", "session/projections", "session/assistantStream", "pending/list", "approval", "question"];
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export declare const CAP_WORKSPACE_LIST: "workspace/list";
 /** WebSocket close codes reused as bye.code (protocol.md §2.8). */

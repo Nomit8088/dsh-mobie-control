@@ -4,7 +4,7 @@
  * raw durable events + assistant frames without changing seq/type
  * (docs/protocol.md §5–§6).
  */
-import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, } from "@dsh-mobile/protocol";
+import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
 function requestSignal(ms) {
     return AbortSignal.timeout(ms);
 }
@@ -115,6 +115,148 @@ export function truncateEventLeaves(event, maxString = 128 * 1024) {
     };
     return { event: visit(event), truncated };
 }
+function byteLength(value) {
+    return utf8(JSON.stringify(value)).length;
+}
+/** Frame-id placeholder with a realistic length, so byte accounting is not optimistic. */
+const BUDGET_FRAME_ID = "c_1_0123456789ab";
+/** Serialized size of the `session/subscribe` res frame carrying `records`. */
+function subscribeFrameBytes(subId, snapshot) {
+    return byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value: { subId, snapshot } });
+}
+/**
+ * Clip one record's long leaves until it fits `maxBytes`, preferring the largest
+ * leaf cap that fits one (so the newest records keep as much detail as possible).
+ */
+function clipRecordTo(record, maxBytes, originalBytes) {
+    if (byteLength(record) <= maxBytes)
+        return record;
+    const build = (maxString) => {
+        const { event, truncated } = truncateEventLeaves(record.event, maxString);
+        if (!truncated && byteLength({ ...record, event }) <= maxBytes)
+            return record;
+        return { ...record, event, truncated: true, originalBytes };
+    };
+    let low = 0;
+    let high = 128 * 1024;
+    let best = build(0);
+    while (low <= high) {
+        const mid = Math.floor((low + high) / 2);
+        const probe = build(mid);
+        if (byteLength(probe) <= maxBytes) {
+            best = probe;
+            low = mid + 1;
+        }
+        else {
+            high = mid - 1;
+        }
+    }
+    return best;
+}
+/**
+ * Shrink a subscribe snapshot until its `res` frame fits `budget` bytes.
+ *
+ * The window DSH hands back is budgeted in *messages* (`maxMessages`), but one
+ * message drags along every `turn/start`, `step/*`, `tool/call`, `tool/result`
+ * and `request/header` event of its turn, so a 50-message window routinely
+ * reaches several megabytes. A frame over `maxFrameBytes` is not deliverable at
+ * all — the transport aborts the whole connection (`4006`) — so the bridge must
+ * degrade the *window* instead of shipping an unsendable frame.
+ *
+ * Degradation order, most to least valuable:
+ *
+ *  1. clip long leaves (§6.2) — every record survives, only oversized leaves
+ *     lose their tail, and each clipped record reports `truncated`/`originalBytes`;
+ *  2. drop the OLDEST records wholesale and set `hasMore: true`, which is the
+ *     signal the phone already uses to page backwards through `session/history`.
+ *     Recent fidelity beats window depth: a deep window of gutted messages is
+ *     worse than a short window of intact ones;
+ *  3. only if the newest record alone still does not fit, clip its leaves hard;
+ *  4. if even a structure-only record cannot fit, return an empty window with
+ *     `hasMore: true` rather than a frame that would kill the connection.
+ *
+ * `cursor` is never touched: the tail must stay contiguous from `cursor+1`, and
+ * the erased prefix is recoverable by paging. Structural fields (`type`, `seq`,
+ * `time`, `surfaceOp`, `sourceEventSeqs`) are preserved per §6.2.
+ */
+export function fitSnapshotToBudget(subId, snapshot, budget, log) {
+    const sizeOf = (records) => subscribeFrameBytes(subId, { ...snapshot, records });
+    if (sizeOf(snapshot.records) <= budget)
+        return snapshot;
+    const originalBytes = snapshot.records.map((record) => byteLength(record));
+    // Step 1: clip long leaves everywhere. Cheap, and keeps every `seq` intact.
+    const clipped = snapshot.records.map((record, index) => {
+        const { event, truncated } = truncateEventLeaves(record.event);
+        if (!truncated)
+            return record;
+        return { ...record, event, truncated: true, originalBytes: originalBytes[index] };
+    });
+    if (sizeOf(clipped) <= budget) {
+        log?.("warn", "session snapshot long leaves clipped to fit " + budget + " bytes (all records kept)");
+        return { ...snapshot, records: clipped };
+    }
+    // Step 2: keep the deepest contiguous tail that fits, erase the rest.
+    let start = clipped.length - 1;
+    let selected = [clipped[start]];
+    while (start > 0) {
+        const next = [clipped[start - 1], ...selected];
+        if (sizeOf(next) > budget)
+            break;
+        selected = next;
+        start -= 1;
+    }
+    // Step 3: the newest record may itself be bigger than the budget.
+    if (sizeOf(selected) > budget) {
+        const envelope = sizeOf([]);
+        const room = Math.max(1, Math.floor((budget - envelope) / Math.max(1, selected.length)));
+        selected = selected.map((record, index) => clipRecordTo(record, room, originalBytes[start + index] ?? byteLength(record)));
+        log?.("warn", "session snapshot newest record(s) clipped hard to fit " + budget + " bytes");
+    }
+    const dropped = selected.length < snapshot.records.length;
+    // Step 4: nothing deliverable fits. An empty, pageable window is a far better
+    // outcome than a frame that aborts the connection and traps the phone in a
+    // reconnect/re-subscribe loop.
+    if (sizeOf(selected) > budget) {
+        log?.("error", "session snapshot cannot fit " + budget + " bytes even after clipping; serving an empty window so the phone can page via session/history");
+        return { ...snapshot, records: [], hasMore: true };
+    }
+    const result = { ...snapshot, records: selected, hasMore: snapshot.hasMore || dropped };
+    if (dropped) {
+        log?.("warn", "session snapshot window trimmed to " + selected.length + "/" + snapshot.records.length + " records (" + sizeOf(selected) + "B, budget " + budget + "B); the phone pages the rest via session/history");
+    }
+    return result;
+}
+/**
+ * Fit a `session/history` page under the frame budget.
+ *
+ * Paging walks backwards from `beforeSeq`, so the records the caller cares about
+ * are the OLDEST in the page — the opposite of a snapshot, whose tail is
+ * authoritative. When the page is too big, drop from the NEW end and report
+ * `hasMore` so the phone keeps moving backwards instead of stalling.
+ */
+export function fitPageToBudget(records, budget) {
+    const sizeOf = (candidate) => byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value: { records: candidate, hasMore: true } });
+    if (sizeOf(records) <= budget)
+        return records;
+    const clipped = records.map((record) => {
+        const { event, truncated } = truncateEventLeaves(record.event);
+        if (!truncated)
+            return record;
+        return { ...record, event, truncated: true, originalBytes: byteLength(record) };
+    });
+    if (sizeOf(clipped) <= budget)
+        return clipped;
+    // Keep the leading (oldest) run that fits.
+    let end = 1;
+    while (end < clipped.length && sizeOf(clipped.slice(0, end + 1)) <= budget)
+        end += 1;
+    const kept = clipped.slice(0, end);
+    if (sizeOf(kept) <= budget)
+        return kept;
+    // Even the oldest record alone is too large: clip it hard.
+    const room = Math.max(1, budget - sizeOf([]));
+    return [clipRecordTo(kept[0], room, byteLength(kept[0]))];
+}
 export class SessionService {
     controller;
     options;
@@ -133,6 +275,15 @@ export class SessionService {
     }
     get timeoutMs() {
         return this.options.requestTimeoutMs ?? 15_000;
+    }
+    /**
+     * Byte budget for the `session/subscribe` res frame. Defaults to the protocol
+     * default (1 MiB) and is deliberately a little under `maxFrameBytes` so the
+     * envelope/id overhead can never push a fitted snapshot back over the limit.
+     */
+    get snapshotBudgetBytes() {
+        const limit = this.options.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;
+        return Math.max(16 * 1024, Math.floor(limit * 0.95));
     }
     /** Sessions hidden from the phone: archived plus subagent children (protocol §5.8.2). */
     isVisible(summary) {
@@ -240,7 +391,12 @@ export class SessionService {
             if (args.turnWindow !== undefined)
                 request.turnWindow = args.turnWindow;
             const value = await this.controller.page(request, requestSignal(this.timeoutMs));
-            return { records: [...value.records], hasMore: value.hasMore };
+            // `session/history` is the path the phone uses to read back a window that
+            // was trimmed from the snapshot, so it must obey the same frame budget or
+            // the recovery itself aborts the connection. Paging prepends the OLDEST
+            // records, so here the newest end is the one to drop.
+            const records = fitPageToBudget([...value.records], this.snapshotBudgetBytes);
+            return { records, hasMore: value.hasMore || records.length < value.records.length };
         }
         catch (error) {
             throw mapUpstreamError(error);
@@ -354,7 +510,7 @@ export class SessionService {
             throw new BridgeError("internal/upstream-error", "follow stream did not open with a snapshot");
         this.subscriptionCounter += 1;
         const subId = "s" + this.subscriptionCounter + "_" + Math.random().toString(36).slice(2, 8);
-        const snapshot = {
+        const rawSnapshot = {
             header: frame.header,
             cursor: Number(frame.cursor ?? 0),
             records: (frame.records ?? []),
@@ -362,6 +518,10 @@ export class SessionService {
             projections: (frame.projections ?? {}),
             ...(frame.assistantStream === undefined ? {} : { assistantStream: frame.assistantStream }),
         };
+        // A window DSH sizes in *messages* can carry megabytes of durable events;
+        // an unfittable `res` frame would abort the connection (4006) instead of
+        // failing one call, so degrade the window here (see fitSnapshotToBudget).
+        const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
         const subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator };
         this.subscriptions.set(subId, subscription);
         // The opening res frame must reach the phone before any event/assistant frame.
@@ -389,14 +549,7 @@ export class SessionService {
                         subscription.lastSeq = event.seq;
                     }
                     this.options.onSessionEvent?.(subscription.sessionId, event);
-                    const truncated = truncateEventLeaves(event);
-                    const eventFrame = makeEventFrame({
-                        subId: subscription.subId,
-                        sessionId: subscription.sessionId,
-                        seq: typeof event.seq === "number" ? event.seq : -1,
-                        event: truncated.event,
-                        ...(truncated.truncated ? { truncated: true } : {}),
-                    });
+                    const eventFrame = this.fitEventFrame(subscription, event);
                     if (!subscription.conn.send(eventFrame)) {
                         subscription.abort.abort();
                         break;
@@ -429,6 +582,44 @@ export class SessionService {
         if (subscription.conn.send(makeSubEnd({ subId: subscription.subId, reason }))) {
             // Keep the pump exiting; the client re-subscribes.
         }
+    }
+    /**
+     * Build one live `event` frame under the same byte budget the transport
+     * enforces. A single durable event can exceed the whole limit on its own
+     * (a large tool result, a big `request/header`); sending it unclipped would
+     * abort the connection, so the leaves are tightened until it fits.
+     */
+    fitEventFrame(subscription, event) {
+        const build = (candidate, truncated) => makeEventFrame({
+            subId: subscription.subId,
+            sessionId: subscription.sessionId,
+            seq: typeof event.seq === "number" ? event.seq : -1,
+            event: candidate,
+            ...(truncated ? { truncated: true } : {}),
+        });
+        const sizeOf = (frame) => utf8(encodeFrame(frame)).length;
+        const budget = this.snapshotBudgetBytes;
+        const clipped = truncateEventLeaves(event);
+        const frame = build(clipped.event, clipped.truncated);
+        if (sizeOf(frame) <= budget)
+            return frame;
+        const originalBytes = utf8(JSON.stringify(event)).length;
+        let low = 0;
+        let high = 128 * 1024;
+        let best = build(truncateEventLeaves(event, 0).event, true);
+        while (low <= high) {
+            const mid = Math.floor((low + high) / 2);
+            const probe = build(truncateEventLeaves(event, mid).event, true);
+            if (sizeOf(probe) <= budget) {
+                best = probe;
+                low = mid + 1;
+            }
+            else {
+                high = mid - 1;
+            }
+        }
+        this.options.log?.("warn", "session event seq=" + String(event.seq ?? "?") + " (" + originalBytes + "B) clipped to fit the frame budget");
+        return { ...best, originalBytes };
     }
     unsubscribe(connId, subId) {
         const subscription = this.subscriptions.get(subId);

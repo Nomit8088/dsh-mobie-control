@@ -15,6 +15,7 @@ import type {
   PairingApi,
 } from "../contracts/client.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
+import { normalizeSessionMetrics, sessionProjectionAsOfSeq, unwrapSessionProjections } from "../ui/codex/session-metrics.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { ConnectionPhase, HostBinding, HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -41,6 +42,10 @@ import type {
   SessionSnapshot,
   SessionSummary,
   SubEndFrame,
+  ControlCatalog,
+  SessionControlSettings,
+  SessionSettingsPatch,
+  ProjectionValue,
   WorkspaceListValue,
   WorkspaceSummary,
 } from "@dsh-mobile/protocol";
@@ -69,9 +74,19 @@ export interface FakeClientOptions {
   workspaces?: WorkspaceSummary[];
   archivedSessionIds?: string[];
   defaultWorkspaceId?: string;
+  capabilities?: string[];
+  controlCatalog?: ControlCatalog | null;
+  sessionSettings?: Record<string, SessionControlSettings>;
+  projections?: Record<string, ProjectionValue>;
+  failSettingsUpdate?: Error;
 }
 
 export interface FakeClient extends AppClient {
+  readonly capabilities: string[];
+  controlCatalog(): Promise<ControlCatalog | null>;
+  sessionSettings(sessionId: string): Promise<SessionControlSettings | null>;
+  updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
+  sessionProjections(sessionId: string): Promise<ProjectionValue>;
   /** Replace the handler bag (the store calls this when available). */
   setEvents(events: ClientEvents): void;
   readonly calls: FakeCall[];
@@ -184,6 +199,9 @@ export class FakeClientImpl implements FakeClient {
   limits: Limits | undefined = undefined;
   readonly calls: FakeCall[] = [];
 
+  private readonly options: FakeClientOptions;
+  private readonly settingsBySession: Record<string, SessionControlSettings>;
+  private readonly fakeCatalog: ControlCatalog | null;
   private readonly now: () => number;
   private readonly respondSettleState: RespondValue["settleState"];
   private readonly autoSettle: boolean;
@@ -223,6 +241,13 @@ export class FakeClientImpl implements FakeClient {
     this.hostList = options.hosts ?? [];
     this.sessionList = options.sessions ?? [];
     this.pendingItems = options.pending ?? [];
+    this.options = options;
+    this.settingsBySession = { ...options.sessionSettings };
+    this.fakeCatalog = options.controlCatalog === undefined ? {
+      models: [{ id: "fake-default", label: "Fake model", provider: "fake", model: "default", reasoningEfforts: ["low", "high"] }],
+      presets: [{ id: "default", label: "Default" }], permissions: [{ id: "ask", label: "Ask" }, { id: "auto", label: "Auto" }],
+      canSelectModel: true, canSelectPreset: true, canSelectPermission: true, canManageWorkspaces: this.workspaceCapability,
+    } : options.controlCatalog;
     this.gatewayPresence = options.gatewayPresence ?? [];
   }
 
@@ -286,16 +311,7 @@ export class FakeClientImpl implements FakeClient {
         certificateExpiresAt: host.certificate.expiresAt,
         authMode: "lan-local",
       },
-      caps: [
-        "session/list",
-        "session/subscribe",
-        "session/send",
-        "session/stop",
-        "session/history",
-        "pending/list",
-        "approval",
-        "question",
-      ],
+      caps: this.capabilities,
       limits: { ...FAKE_LIMITS },
       time: this.now(),
     };
@@ -356,6 +372,42 @@ export class FakeClientImpl implements FakeClient {
     };
   }
 
+  get capabilities(): string[] {
+    return [...(this.options.capabilities ?? [
+      "session/list", "session/create", "session/subscribe", "session/send", "session/stop", "session/history", "pending/list",
+      ...(this.fakeCatalog === null ? [] : ["control/catalog", "session/settings/get", "session/settings/update", "session/projections"]),
+      ...(this.workspaceCapability ? ["workspace/list", "workspace/create", "workspace/rename", "workspace/remove"] : []),
+    ])];
+  }
+  private requireCapability(cap: string): void {
+    if (this.phase.kind !== "ready") throw new Error("fake client: not connected");
+    if (!this.capabilities.includes(cap)) throw new Error(`unsupported capability: ${cap}`);
+  }
+  async controlCatalog(): Promise<ControlCatalog | null> {
+    this.calls.push({ method: "controlCatalog", args: {} });
+    if (!this.capabilities.includes("control/catalog")) return null;
+    return this.fakeCatalog;
+  }
+  async sessionSettings(sessionId: string): Promise<SessionControlSettings | null> {
+    this.calls.push({ method: "sessionSettings", args: { sessionId } });
+    if (!this.capabilities.includes("session/settings/get")) return null;
+    return this.settingsBySession[sessionId] ?? { sessionId, blank: false, running: false };
+  }
+  async updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings> {
+    this.requireCapability("session/settings/update");
+    this.calls.push({ method: "updateSessionSettings", args: patch });
+    if (this.options.failSettingsUpdate !== undefined) throw this.options.failSettingsUpdate;
+    const previous = await this.sessionSettings(patch.sessionId) ?? { sessionId: patch.sessionId, blank: true, running: false };
+    const value = { ...previous, ...patch };
+    this.settingsBySession[patch.sessionId] = value;
+    return value;
+  }
+  async sessionProjections(sessionId: string): Promise<ProjectionValue> {
+    this.requireCapability("session/projections");
+    this.calls.push({ method: "sessionProjections", args: { sessionId } });
+    return this.options.projections?.[sessionId] ?? null;
+  }
+
   async createSession(options: CreateSessionOptions = {}): Promise<CreateSessionResult> {
     this.calls.push({ method: "createSession", args: options });
     if (this.failCreate !== undefined) throw this.failCreate;
@@ -371,6 +423,7 @@ export class FakeClientImpl implements FakeClient {
       },
       ...this.sessionList,
     ];
+    this.settingsBySession[sessionId] = { sessionId, blank: true, running: false, ...(options.agentPreset === undefined ? {} : { preset: options.agentPreset }) };
     return {
       sessionId,
       ...(options.agentPreset === undefined ? {} : { agentPreset: options.agentPreset }),
@@ -594,6 +647,7 @@ export function createFakeClient(options?: FakeClientOptions): FakeClient {
 export function createTestChatReducer(sessionId?: string): ChatReducer {
   let state: ChatViewState = {
     sessionId: sessionId ?? "",
+    metrics: null,
     items: [],
     lastSeq: null,
     cursor: 0,
@@ -608,6 +662,14 @@ export function createTestChatReducer(sessionId?: string): ChatReducer {
     for (const listener of listeners) listener(state);
   };
   return {
+    applyProjections(value) {
+      const projections = unwrapSessionProjections(value);
+      if (projections === undefined) return;
+      const asOfSeq = sessionProjectionAsOfSeq(value);
+      if (asOfSeq !== undefined && state.projectionAsOfSeq !== undefined && asOfSeq < state.projectionAsOfSeq) return;
+      state = { ...state, projections, projectionAsOfSeq: asOfSeq, metrics: normalizeSessionMetrics(projections) };
+      notify();
+    },
     applySnapshot(snapshot, id) {
       state = {
         ...state,

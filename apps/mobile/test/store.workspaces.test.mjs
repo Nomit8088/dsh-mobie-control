@@ -7,6 +7,7 @@ import {
   groupPendingByWorkspace,
   groupSessionsByWorkspace,
   groupStartsCollapsed,
+  resolveCurrentWorkspace,
   pendingCreateWorkspace,
   shortWorkspacePath,
   UNGROUPED_KEY,
@@ -131,9 +132,20 @@ test("the create target prefers the remembered choice over the host default", ()
 test("the create label explains where a new session will land", () => {
   const workspaces = list([workspace("w1", "alpha")], { defaultWorkspaceId: "w1" });
   assert.equal(createWorkspaceLabel(undefined, workspaces), "alpha");
-  assert.equal(createWorkspaceLabel("w-unknown", workspaces), "未分组");
+  assert.equal(createWorkspaceLabel("w-unknown", workspaces), "alpha");
+  assert.equal(createWorkspaceLabel(UNGROUPED_KEY, workspaces), "未分组");
   assert.equal(createWorkspaceLabel(undefined, null), "电脑默认");
   assert.equal(createWorkspaceLabel(undefined, list([])), "电脑默认");
+});
+
+test("current workspace resolves selected, host default, first registered, and legacy fallback in order", () => {
+  const rows = [workspace("w1", "alpha"), workspace("w2", "beta")];
+  assert.equal(resolveCurrentWorkspace("w2", list(rows, { defaultWorkspaceId: "w1" })), "w2");
+  assert.equal(resolveCurrentWorkspace(undefined, list(rows, { defaultWorkspaceId: "w2" })), "w2");
+  assert.equal(resolveCurrentWorkspace("gone", list(rows, { defaultWorkspaceId: "missing" })), "w1");
+  assert.equal(resolveCurrentWorkspace(undefined, list([])), UNGROUPED_KEY);
+  assert.equal(resolveCurrentWorkspace(undefined, null), undefined);
+  assert.equal(resolveCurrentWorkspace(UNGROUPED_KEY, list(rows)), UNGROUPED_KEY);
 });
 
 test("pending cards group by their session's workspace", () => {

@@ -19,8 +19,11 @@ export interface GatewayUplinkOptions {
     gatewayUrl: string;
     gatewayPin: string;
     workerCredential?: string;
+    enrollCode?: string;
     transport: MobileTransport;
     getSyncBindings: () => AuthSyncBindingItem[];
+    getRevokedBindingIds?: () => string[];
+    hostAuthEpoch?: () => number;
     log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 export declare class GatewayUplinkClient {
@@ -32,6 +35,9 @@ export declare class GatewayUplinkClient {
     private reconnectTimer;
     private isDisposed;
     private isConnected;
+    private reconnectAttempt;
+    private authSynced;
+    private enrollConsumed;
     constructor(options: GatewayUplinkOptions);
     private log;
     start(): void;

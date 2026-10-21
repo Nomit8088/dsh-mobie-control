@@ -24,9 +24,10 @@ import { AppStoreProvider, useAppStore, useAppStoreApi } from "./src/store/AppSt
 import { createAppStore, type AppStoreApi } from "./src/store/store.ts";
 import { AppNavigator } from "./src/screens/AppNavigator.tsx";
 import { ThemeProvider, useTheme } from "./src/theme/ThemeProvider.tsx";
+import { CODEX_COLORS } from "./src/ui/codex/palette.ts";
 
-const BOOT_BG = "#000000";
-const BOOT_TEXT = "#ffffff";
+const BOOT_BG = CODEX_COLORS.dark.bg;
+const BOOT_TEXT = CODEX_COLORS.dark.text;
 
 export default function App() {
   const [deps, setDeps] = useState<AppDependencies | null>(null);
@@ -85,7 +86,7 @@ function BootShell({ error, onRetry }: { error: string | null; onRetry: () => vo
             onPress={onRetry}
             style={{
               color: "#000000",
-              backgroundColor: "#ffffff",
+              backgroundColor: CODEX_COLORS.dark.accent,
               paddingHorizontal: 20,
               paddingVertical: 12,
               borderRadius: 999,
@@ -223,7 +224,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
           onPress={() => this.setState({ message: null })}
           style={{
             color: "#000000",
-            backgroundColor: "#ffffff",
+            backgroundColor: CODEX_COLORS.dark.accent,
             paddingHorizontal: 20,
             paddingVertical: 12,
             borderRadius: 999,

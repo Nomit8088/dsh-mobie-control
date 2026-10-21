@@ -45,6 +45,11 @@ import type {
   TodoItemView,
 } from "../contracts/chat.ts";
 import {
+  normalizeSessionMetrics,
+  sessionProjectionAsOfSeq,
+  unwrapSessionProjections,
+} from "../ui/codex/session-metrics.ts";
+import {
   applyChunkToBuffers,
   asArray,
   asNonNegativeInt,
@@ -120,6 +125,7 @@ const MAX_COMPACTION_SUMMARIES = 8;
 export function createEmptyChatState(sessionId: string): ChatViewState {
   return {
     sessionId,
+    metrics: null,
     items: [],
     lastSeq: null,
     cursor: 0,
@@ -279,6 +285,23 @@ class ChatReducerImpl implements ChatReducer {
     this.emit();
   }
 
+  applyProjections(value: Record<string, unknown>): void {
+    const projections = unwrapSessionProjections(value);
+    if (projections === undefined) return;
+    const asOfSeq = sessionProjectionAsOfSeq(value);
+    // Compare only projection watermarks, never the chat window's cursor:
+    // a poll can legitimately trail newly delivered durable events.
+    if (asOfSeq !== undefined && this.state.projectionAsOfSeq !== undefined && asOfSeq < this.state.projectionAsOfSeq) return;
+    this.state = {
+      ...this.state,
+      projections: { ...projections },
+      projectionAsOfSeq: asOfSeq,
+      metrics: normalizeSessionMetrics(projections),
+      ...readProgressProjections(projections),
+    };
+    this.emit();
+  }
+
   /** UI may flag an in-flight history request; `prependHistory` clears it. */
   setLoadingHistory(loading: boolean): void {
     if (this.state.loadingHistory === loading) return;
@@ -332,7 +355,7 @@ class ChatReducerImpl implements ChatReducer {
       this.buffers = createTextBuffers();
     }
 
-    const projections = asRecord(asRecord(snapshot)?.projections);
+    const projections = unwrapSessionProjections(record.projections);
     this.state = {
       ...this.state,
       sessionId,
@@ -343,6 +366,9 @@ class ChatReducerImpl implements ChatReducer {
       streaming,
       resyncRequired: 0,
       lastError: undefined,
+      projectionAsOfSeq: sessionProjectionAsOfSeq(record.projections),
+      projections: projections === undefined ? undefined : { ...projections },
+      metrics: normalizeSessionMetrics(projections),
       ...readProgressProjections(projections),
     };
     this.emit();

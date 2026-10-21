@@ -19,13 +19,14 @@ import { PairingManager, type PairingClaimInput } from "./pairing.ts";
 import { PendingManager } from "./pending.ts";
 import { OwnerEventClient } from "./owner-client.ts";
 import { SessionService, type MobileSink, type SessionControllerLike } from "./sessions.ts";
+import { ControlSettingsService } from "./control-settings.ts";
 import { WorkspaceService, type WorkspaceControllerLike, type WorkspaceRegistryLike } from "./workspaces.ts";
 import { BridgeStore, identityFromStored, newStoreData, type StoreData } from "./store.ts";
 import { generateTlsMaterial, localLanAddresses, pickLanAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { MobileTransport, type MobileConnection } from "./transport.ts";
 import { GatewayUplinkClient } from "./gateway-uplink.ts";
-import type { AuthSyncBindingItem } from "@dsh-mobile/protocol";
+import type { AuthSyncBindingItem, SessionSettingsPatch } from "@dsh-mobile/protocol";
 
 export interface BridgeContext {
   sessionController: SessionControllerLike;
@@ -101,6 +102,34 @@ function parseSendArgs(args: Record<string, unknown>): ValidatedSend {
   return { sessionId, requestId, mode, content, ...(clientTimeZone === undefined ? {} : { clientTimeZone }) };
 }
 
+function parseSettingsPatch(args: Record<string, unknown>): SessionSettingsPatch {
+  if (Object.keys(args).some((key) => !["sessionId", "model", "preset", "permission"].includes(key))) {
+    throw new BridgeError("protocol/args-invalid", "unknown session setting");
+  }
+  const sessionId = requireString(args, "sessionId");
+  const preset = optionalString(args, "preset");
+  const permission = optionalString(args, "permission");
+  if ([preset, permission].some((value) => value !== undefined && (value.trim().length === 0 || value.length > 256))) {
+    throw new BridgeError("protocol/args-invalid", "setting id must be 1-256 characters");
+  }
+  let model: SessionSettingsPatch["model"];
+  if (args.model !== undefined) {
+    const value = asObject(args.model);
+    if (Object.keys(value).some((key) => !["provider", "model", "reasoningEffort"].includes(key))) {
+      throw new BridgeError("protocol/args-invalid", "unknown model selection field");
+    }
+    const provider = requireString(value, "provider");
+    const modelId = requireString(value, "model");
+    const reasoningEffort = optionalString(value, "reasoningEffort");
+    if (provider.length > 256 || modelId.length > 512 || (reasoningEffort !== undefined && (reasoningEffort.length === 0 || reasoningEffort.length > 128))) {
+      throw new BridgeError("protocol/args-invalid", "model selection too long or empty");
+    }
+    model = { provider, model: modelId, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) };
+  }
+  if (model === undefined && preset === undefined && permission === undefined) throw new BridgeError("protocol/args-invalid", "empty setting change");
+  return { sessionId, ...(model === undefined ? {} : { model }), ...(preset === undefined ? {} : { preset }), ...(permission === undefined ? {} : { permission }) };
+}
+
 export class Bridge {
   private readonly ctx: BridgeContext;
   private readonly config: BridgeConfig;
@@ -111,6 +140,7 @@ export class Bridge {
   private owner: OwnerEventClient | undefined;
   private pending: PendingManager | undefined;
   private workspaces: WorkspaceService | undefined;
+  private controls: ControlSettingsService | undefined;
   private transport: MobileTransport | undefined;
   private gatewayUplink: GatewayUplinkClient | undefined;
   private admin: AdminServer | undefined;
@@ -190,6 +220,7 @@ export class Bridge {
       },
     );
     this.workspaces = workspaces;
+    this.controls = new ControlSettingsService(this.ctx, this.ctx.sessionController);
     if (workspaces.available) {
       this.log("info", "workspace grouping enabled (workspace/list advertised)");
       // Materialize the configured default Workspace up front. `workspace/list`
@@ -213,6 +244,10 @@ export class Bridge {
     }
     const sessions = new SessionService(this.ctx.sessionController, {
       maxMessages: this.config.maxMessages ?? 50,
+      // Keep the subscribe snapshot under the same ceiling the transport
+      // enforces; without this an oversized session aborts the connection.
+      ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
+      log: (level, message) => this.log(level as "info" | "warn" | "error", message),
       onSessionEvent: (sessionId, event) => pending?.onSessionEvent(sessionId, event),
       ...(workspaces.available ? { workspaceOwnership: () => workspaces.ownershipIndex() } : {}),
       ...(workspaces.available ? { archivedSessionIds: () => workspaces.archivedSessionIds() } : {}),
@@ -272,6 +307,7 @@ export class Bridge {
         port,
         adminHost,
         adminPort,
+        ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
         pairingHandler: (body, remoteIp) => this.handlePairClaim(body, remoteIp),
       },
       {
@@ -322,6 +358,26 @@ export class Bridge {
     const pairingInfo = await this.issuePairing();
     this.log("info", "P1 bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
     this.log("info", "pairing code issued (not logged; read it from the loopback admin API /admin/pair/new), expires " + new Date(pairingInfo.expiresAt).toISOString());
+
+    // `gatewayEnabled` alone is not enough to open the uplink: the endpoint, the
+    // pin and the worker credential are all required. Report exactly which one
+    // is missing — a silently idle uplink looks identical to a healthy one
+    // until someone notices relay is down.
+    if (this.config.gatewayEnabled && this.transport) {
+      const missing = [
+        this.config.gatewayUrl ? undefined : "gatewayUrl",
+        this.config.gatewayPin ? undefined : "gatewayPin",
+        this.config.gatewayWorkerCredential ? undefined : "gatewayWorkerCredential",
+      ].filter((field): field is string => field !== undefined);
+      if (missing.length > 0) {
+        this.log(
+          "error",
+          "gatewayEnabled is true but " +
+            missing.join(", ") +
+            " is empty; the uplink will not start (copy the gateway's worker.credential and pin into the bridge config).",
+        );
+      }
+    }
 
     if (this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin && this.transport) {
       this.gatewayUplink = new GatewayUplinkClient({
@@ -515,6 +571,18 @@ export class Bridge {
           const workspaceService = this.requireWorkspaces();
           return makeResOk(id, workspaceService.list(await this.requireSessions().listVisible()));
         }
+        case "workspace/create":
+          return makeResOk(id, await this.requireWorkspaces().create({ path: requireString(args, "path") }));
+        case "workspace/rename":
+          return makeResOk(id, await this.requireWorkspaces().rename({ workspaceId: requireString(args, "workspaceId"), title: requireString(args, "title") }));
+        case "workspace/remove":
+          return makeResOk(id, await this.requireWorkspaces().remove({ workspaceId: requireString(args, "workspaceId") }));
+        case "control/catalog":
+          return makeResOk(id, { ...await this.requireControls().catalog(), canManageWorkspaces: this.workspaces?.managementAvailable === true });
+        case "session/settings/get":
+          return makeResOk(id, await this.requireControls().get({ sessionId: requireString(args, "sessionId") }));
+        case "session/settings/update":
+          return makeResOk(id, await this.requireControls().update(parseSettingsPatch(args)));
         case "session/list":
           return makeResOk(id, await this.requireSessions().list());
         case "session/search":
@@ -612,9 +680,17 @@ export class Bridge {
     const caps: string[] = [];
     for (const cap of BRIDGE_CAPABILITIES) {
       if (cap === "workspace/list" && this.workspaces?.available !== true) continue;
+      if (["workspace/create", "workspace/rename", "workspace/remove"].includes(cap) && this.workspaces?.managementAvailable !== true) continue;
+      if (cap === "control/catalog" && this.controls?.available !== true && this.workspaces?.managementAvailable !== true) continue;
+      if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true) continue;
       caps.push(cap);
     }
     return caps;
+  }
+
+  private requireControls(): ControlSettingsService {
+    if (this.controls === undefined) throw new BridgeError("control/unavailable", "电脑尚未提供配置控制");
+    return this.controls;
   }
 
   private requireSessions(): SessionService {

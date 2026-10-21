@@ -1,8 +1,5 @@
 /**
- * Bottom sheet + slide-in drawer for the ChatGPT-style control surface.
- *
- * Both are plain RN Modals with a scrim: rows are flat, divided by hairlines,
- * and the sheet uses a grabber bar and a 24dp top radius.
+ * Minimal Codex mobile sheets and drawer with plain list rows.
  */
 import type { ReactNode } from "react";
 import { Modal, Pressable, ScrollView, Text, View } from "react-native";
@@ -53,14 +50,15 @@ export function CodexSheet({ visible, onClose, title, subtitle, children, bottom
                 flexDirection: "row",
                 alignItems: "center",
                 paddingHorizontal: metrics.space.xl,
-                paddingBottom: metrics.space.md,
+                paddingTop: metrics.space.sm,
+                paddingBottom: metrics.space.lg,
                 gap: metrics.space.md,
               }}
             >
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={text(metrics.font.header, { weight: "600", color: colors.text })}>{title}</Text>
+              <View style={{ flex: 1, gap: 5 }}>
+                <Text accessibilityRole="header" style={text(metrics.font.header, { weight: "600", color: colors.text })}>{title}</Text>
                 {subtitle === undefined ? null : (
-                  <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{subtitle}</Text>
+                  <Text style={text(metrics.font.tiny, { color: colors.textSecondary, lineHeight: 19 })}>{subtitle}</Text>
                 )}
               </View>
               <Pressable
@@ -68,7 +66,7 @@ export function CodexSheet({ visible, onClose, title, subtitle, children, bottom
                 accessibilityLabel="关闭"
                 onPress={onClose}
                 hitSlop={8}
-                style={{ padding: metrics.space.sm }}
+                style={({ pressed }) => ({ minWidth: 44, minHeight: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? colors.bgRow : "transparent" })}
               >
                 <CloseIcon size={16} color={colors.textSecondary} />
               </Pressable>
@@ -121,6 +119,7 @@ export function SheetRow({
           flexDirection: "row",
           alignItems: "center",
           gap: metrics.space.md,
+          minHeight: 44,
           paddingHorizontal: metrics.space.xl,
           paddingVertical: metrics.space.md + 2,
           borderBottomWidth: 1,
@@ -132,7 +131,7 @@ export function SheetRow({
     >
       {icon === undefined ? null : <View style={{ width: 26, alignItems: "center" }}>{icon}</View>}
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={text(metrics.font.body, { weight: "500", color: danger ? colors.danger : colors.text })}>{title}</Text>
+        <Text style={text(metrics.font.body, { weight: selected ? "600" : "500", color: danger ? colors.danger : colors.text })}>{title}</Text>
         {note === undefined ? null : <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{note}</Text>}
       </View>
       {trailing}
@@ -145,6 +144,7 @@ export function Drawer({
   onClose,
   title,
   subtitle,
+  brand,
   children,
   footer,
 }: {
@@ -152,6 +152,8 @@ export function Drawer({
   onClose: () => void;
   title: string;
   subtitle?: string;
+  /** Optional mark rendered above the title, e.g. the product lockup. */
+  brand?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
 }) {
@@ -169,7 +171,8 @@ export function Drawer({
             paddingBottom: metrics.space.xl,
           }}
         >
-          <View style={{ paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.lg, gap: 2 }}>
+          <View style={{ paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.lg, gap: 6 }}>
+            {brand === undefined ? null : <View style={{ paddingBottom: 4 }}>{brand}</View>}
             <Text style={text(metrics.font.large, { weight: "700", color: colors.text })}>{title}</Text>
             {subtitle === undefined ? null : (
               <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{subtitle}</Text>

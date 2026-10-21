@@ -63,7 +63,7 @@ export async function verifyHello(input) {
         fail("auth/bad-proof");
     return { device, binding, certificateExpiresAt: binding.certificateExpiresAt };
 }
-export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch) {
+export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch, options) {
     if (bindingId === undefined)
         return { ok: false, code: "auth/unknown-binding" };
     const binding = data.bindings[bindingId];
@@ -78,6 +78,9 @@ export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch) 
         return { ok: false, code: "auth/binding-revoked" };
     if (currentAuthEpoch === undefined || binding.authEpoch !== currentAuthEpoch)
         return { ok: false, code: "auth/epoch-mismatch" };
+    if (options?.authLeaseExpiresAt !== undefined && (options.now ?? Date.now()) >= options.authLeaseExpiresAt) {
+        return { ok: false, code: "auth/lease-expired" };
+    }
     return { ok: true, binding, device };
 }
 export function hostPublicKeyB64(hostIdentity) {
