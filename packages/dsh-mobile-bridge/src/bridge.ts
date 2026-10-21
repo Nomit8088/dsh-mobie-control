@@ -6,6 +6,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { BRIDGE_CAPABILITIES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobile/protocol";
@@ -20,7 +21,7 @@ import { checkConnectionAuthorization } from "./auth.ts";
 import { PairingManager, type PairingClaimInput } from "./pairing.ts";
 import { PendingManager } from "./pending.ts";
 import { OwnerEventClient } from "./owner-client.ts";
-import { SessionService, type DsPromptContentPart, type MobileSink, type SessionControllerLike } from "./sessions.ts";
+import { SessionService, type DsPromptContentPart, type ManualOrderStore, type MobileSink, type SessionControllerLike } from "./sessions.ts";
 import { ControlSettingsService } from "./control-settings.ts";
 import { WorkspaceService, type WorkspaceControllerLike, type WorkspaceRegistryLike } from "./workspaces.ts";
 import { BridgeStore, identityFromStored, newStoreData, type StoreData } from "./store.ts";
@@ -28,13 +29,34 @@ import { generateTlsMaterial, localLanAddresses, pickLanAddress, validateTlsMate
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { MobileTransport, type MobileConnection } from "./transport.ts";
 import { GatewayUplinkClient } from "./gateway-uplink.ts";
-import type { AuthSyncBindingItem, AttachmentKind, ImageMediaType, SendContentPart, SessionSettingsPatch } from "@dsh-mobile/protocol";
+import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.ts";
+import type { ArchivedFilter, AuthSyncBindingItem, AttachmentKind, ImageMediaType, SendContentPart, SessionSettingsPatch } from "@dsh-mobile/protocol";
 
 export interface BridgeContext {
   sessionController: SessionControllerLike;
   userQuestions: { answer(agent: unknown, callId: string, answer: unknown): boolean };
-  webServer: { getOrigin(): string };
-  connection: { authenticatedUrl(baseUrl: string): string };
+  /**
+   * The Host's HTTP carrier. `register`/`protocol` are read structurally and
+   * stay optional: a headless profile composes a web server with neither, and
+   * the in-GUI pages are then simply not registered — the loopback admin
+   * listener still works, so nothing becomes unreachable.
+   */
+  webServer: {
+    getOrigin(): string;
+    protocol?: "http:" | "https:";
+    register?(route: {
+      kind: "exact" | "prefix";
+      path: string;
+      handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>;
+    }): () => void;
+  };
+  connection: {
+    authenticatedUrl(baseUrl: string): string;
+    /** Verifies an existing browser session cookie; absent on non-browser hosts. */
+    isAuthenticated?(request: IncomingMessage, secure?: boolean): boolean;
+    /** Mints/verifies the browser session cookie; absent on non-browser hosts. */
+    authorizeIndex?(request: IncomingMessage, response: ServerResponse, secure?: boolean): boolean;
+  };
   logger: { info(message: string): void; warn(message: string): void; error(message: string): void };
   on(event: "dispose", callback: () => void): void;
   /**
@@ -61,6 +83,21 @@ const ATTACHMENT_ID_PATTERN = /^att_[A-Za-z0-9_-]{8,96}$/;
 /** Guard rail for malformed clients; the 256 KiB inbound frame is the real cap. */
 const MAX_SEND_CONTENT_PARTS = 64;
 const IMAGE_MEDIA_TYPES: readonly ImageMediaType[] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const ARCHIVED_FILTERS: readonly ArchivedFilter[] = ["hide", "show", "only"];
+
+/**
+ * Capabilities that need the whole Workspace-organization surface (protocol
+ * §2.3): the archive and pin sets live in the registry, and reorder needs the
+ * registry session-move verb. Advertised only when all of them exist, so the
+ * phone never renders an affordance that would call a dead method.
+ */
+const ORGANIZATION_CAPS: readonly string[] = [
+  "session/archive",
+  "session/unarchive",
+  "session/pin",
+  "session/unpin",
+  "session/reorder",
+];
 
 function asObject(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new BridgeError("protocol/args-invalid");
@@ -92,6 +129,21 @@ function optionalBoolean(args: Record<string, unknown>, key: string): boolean | 
   if (value === undefined) return undefined;
   if (typeof value !== "boolean") throw new BridgeError("protocol/args-invalid", key + " must be a boolean");
   return value;
+}
+
+/**
+ * Optional `archived` argument of `session/list` and `session/search`
+ * (protocol §5.8.2). Absent keeps the v1 behaviour of hiding archived rows; an
+ * unknown value is a client bug and must not be silently downgraded to the
+ * default, because that would hide rows the caller explicitly asked to see.
+ */
+function parseArchivedFilter(args: Record<string, unknown>): ArchivedFilter | undefined {
+  const value = args.archived;
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !ARCHIVED_FILTERS.includes(value as ArchivedFilter)) {
+    throw new BridgeError("protocol/args-invalid", "archived must be hide, show or only");
+  }
+  return value as ArchivedFilter;
 }
 
 function parseSendArgs(args: Record<string, unknown>): ValidatedSend {
@@ -243,6 +295,7 @@ export class Bridge {
   private wsUrl = "";
   private maintenanceTimer: NodeJS.Timeout | undefined;
   private ownerRetryTimer: NodeJS.Timeout | undefined;
+  private shutdownDisposers: Array<() => void> = [];
   private stopped = false;
   private started = false;
   private readonly recentLogs: string[] = [];
@@ -303,12 +356,30 @@ export class Bridge {
     this.pairing = pairing;
 
     let pending: PendingManager | undefined;
+    /**
+     * Bridge-owned manual session order (protocol §5.8.4). DSH's registry array
+     * carries membership, not display order — its own list sorts by `updatedAt`
+     * and its manual-order mode is browser-local — so the order the user drags on
+     * the phone has no host-side home and is persisted here instead.
+     */
+    const manualOrder: ManualOrderStore = {
+      get: (key) => store.current.manualOrders?.[key],
+      set: async (key, sessionIds) => {
+        await store.mutate((state) => {
+          const orders = state.manualOrders ?? {};
+          orders[key] = [...sessionIds];
+          state.manualOrders = orders;
+        });
+      },
+    };
     const workspaces = new WorkspaceService(
       this.optionalService<WorkspaceRegistryLike>("workspaceRegistry"),
       this.optionalService<WorkspaceControllerLike>("workspaceController"),
       {
         ...(this.config.defaultWorkspacePath === undefined ? {} : { defaultWorkspacePath: this.config.defaultWorkspacePath }),
         ...(this.config.ensureDefaultWorkspace === undefined ? {} : { ensureDefaultWorkspace: this.config.ensureDefaultWorkspace }),
+        manualOrder,
+        log: (level, message) => this.log(level as "info" | "warn" | "error", message),
       },
     );
     this.workspaces = workspaces;
@@ -341,8 +412,14 @@ export class Bridge {
       ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
       log: (level, message) => this.log(level as "info" | "warn" | "error", message),
       onSessionEvent: (sessionId, event) => pending?.onSessionEvent(sessionId, event),
-      ...(workspaces.available ? { workspaceOwnership: () => workspaces.ownershipIndex() } : {}),
-      ...(workspaces.available ? { archivedSessionIds: () => workspaces.archivedSessionIds() } : {}),
+      ...(workspaces.available
+        ? {
+            workspaceOwnership: () => workspaces.ownershipIndex(),
+            archivedSessionIds: () => workspaces.archivedSessionIds(),
+            pinnedSessionIds: () => workspaces.pinnedSessionIds(),
+          }
+        : {}),
+      manualOrder,
     });
     this.sessions = sessions;
 
@@ -455,12 +532,37 @@ export class Bridge {
       log: (level, message) => this.log(level, message),
     });
     this.admin = admin;
-    await admin.start(adminHost, adminPort);
-    // Printed exactly once per start so the operator can click through to the
-    // device list. It is a local-only secret; §17.1 keeps it out of evidence logs
-    // (probe/e2e redact `token=`), and the token file itself is 0600 best-effort.
-    this.log("info", "admin UI (token required): " + admin.browserUrl);
-    if (this.adminTokenCreated) this.log("info", "generated new admin token at " + this.adminTokenPath);
+    // The admin listener must never be able to take the rest of the bridge down
+    // with it. It binds a configurable port, and a second DSH instance (or a
+    // leftover probe) on that port would otherwise throw EADDRINUSE here and
+    // abort start() — which is exactly how the in-GUI pages and the pairing QR
+    // used to become unreachable without a single visible error.
+    try {
+      await admin.start(adminHost, adminPort);
+      // Printed exactly once per start so the operator can click through to the
+      // device list. It is a local-only secret; §17.1 keeps it out of evidence
+      // logs (probe/e2e redact `token=`), and the token file is 0600 best-effort.
+      //
+      // `ctx.logger.info` has NO visible sink in DSH 0.2.1-rc.2: cordis's default
+      // exporter only buffers, and app-boot forwards warn/error into its startup
+      // report. An info line is therefore invisible in a normal `dsh web` run —
+      // which is exactly how the operator ended up with a plugin they could not
+      // enter. Anything the user must SEE goes through console.log.
+      this.announce("mobile-bridge admin (loopback only): " + admin.browserUrl);
+      if (this.adminTokenCreated) this.log("info", "generated new admin token at " + this.adminTokenPath);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.log(
+        "error",
+        "admin port " + adminHost + ":" + adminPort + " is unavailable (" + detail + "); " +
+          "the loopback admin page is off. The in-GUI pages under /mobile-bridge keep working, " +
+          "and another DSH may be holding that port. Change adminPort in the plugin configuration if this one needs it.",
+      );
+    }
+
+    // Registered OUTSIDE the block above on purpose: the GUI entry point is the
+    // primary way in, and it does not depend on the loopback listener binding.
+    this.registerGuiPages();
 
     this.maintenanceTimer = setInterval(() => {
       void this.pairing?.maintain();
@@ -476,7 +578,7 @@ export class Bridge {
 
     const pairingInfo = await this.issuePairing();
     this.log("info", "P1 bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
-    this.log("info", "pairing code issued (not logged; read it from the loopback admin API /admin/pair/new), expires " + new Date(pairingInfo.expiresAt).toISOString());
+    this.log("info", "pairing code issued (not logged; open " + WEB_PAGES_PATH + "/pair in the DSH Web UI or GET /admin/pair/new on the admin port), expires " + new Date(pairingInfo.expiresAt).toISOString());
 
     // `gatewayEnabled` alone is not enough to open the uplink: the endpoint, the
     // pin and the worker credential are all required. Report exactly which one
@@ -702,10 +804,17 @@ export class Bridge {
           return makeResOk(id, await this.requireControls().get({ sessionId: requireString(args, "sessionId") }));
         case "session/settings/update":
           return makeResOk(id, await this.requireControls().update(parseSettingsPatch(args)));
-        case "session/list":
-          return makeResOk(id, await this.requireSessions().list());
-        case "session/search":
-          return makeResOk(id, await this.requireSessions().search({ query: requireString(args, "query") }));
+        case "session/list": {
+          const archived = parseArchivedFilter(args);
+          return makeResOk(id, await this.requireSessions().list({ ...(archived === undefined ? {} : { archived }) }));
+        }
+        case "session/search": {
+          const archived = parseArchivedFilter(args);
+          return makeResOk(
+            id,
+            await this.requireSessions().search({ query: requireString(args, "query"), ...(archived === undefined ? {} : { archived }) }),
+          );
+        }
         case "session/create": {
           const cwd = optionalString(args, "cwd");
           const agentPreset = optionalString(args, "agentPreset");
@@ -730,6 +839,45 @@ export class Bridge {
           const atSeq = optionalNumber(args, "atSeq");
           const allowMigration = optionalBoolean(args, "allowMigration");
           return makeResOk(id, await this.requireSessions().fork({ sessionId: requireString(args, "sessionId"), ...(atSeq === undefined ? {} : { atSeq }), ...(allowMigration === undefined ? {} : { allowMigration }) }));
+        }
+        case "session/archive": {
+          const stopActivity = optionalBoolean(args, "stopActivity");
+          return makeResOk(
+            id,
+            await this.requireWorkspaces().archiveSession({
+              sessionId: requireString(args, "sessionId"),
+              ...(stopActivity === undefined ? {} : { stopActivity }),
+            }),
+          );
+        }
+        case "session/unarchive":
+          return makeResOk(id, await this.requireWorkspaces().unarchiveSession({ sessionId: requireString(args, "sessionId") }));
+        case "session/pin":
+          return makeResOk(id, await this.requireWorkspaces().pinSession({ sessionId: requireString(args, "sessionId") }));
+        case "session/unpin":
+          return makeResOk(id, await this.requireWorkspaces().unpinSession({ sessionId: requireString(args, "sessionId") }));
+        case "session/reorder": {
+          // Validate before the membership lookup: a malformed request must not
+          // trigger an upstream list call.
+          const sessionId = requireString(args, "sessionId");
+          const beforeSessionId = optionalString(args, "beforeSessionId");
+          const requestedWorkspaceId = optionalString(args, "workspaceId");
+          // Container membership is the COMPLETE membership (`show`), not the
+          // caller's current filter: the saved order has to be stable no matter
+          // which archive view the drag happened in, and a member the caller
+          // cannot see would otherwise be dropped from the container.
+          const containerSessions = await this.requireSessions().list({ archived: "show" });
+          return makeResOk(
+            id,
+            await this.requireWorkspaces().reorderSession(
+              {
+                sessionId,
+                ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
+                ...(requestedWorkspaceId === undefined ? {} : { workspaceId: requestedWorkspaceId }),
+              },
+              containerSessions.items,
+            ),
+          );
         }
         case "session/history": {
           const throughSeq = optionalNumber(args, "throughSeq");
@@ -836,6 +984,7 @@ export class Bridge {
       if (cap === "session/job/kill" && !activity.jobKill) continue;
       if (cap === "workspace/list" && this.workspaces?.available !== true) continue;
       if (["workspace/create", "workspace/rename", "workspace/remove"].includes(cap) && this.workspaces?.managementAvailable !== true) continue;
+      if (ORGANIZATION_CAPS.includes(cap) && this.workspaces?.organizationAvailable !== true) continue;
       if (cap === "control/catalog" && this.controls?.available !== true && this.workspaces?.managementAvailable !== true) continue;
       if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true) continue;
       if (cap === "attachment" && this.attachments?.available !== true) continue;
@@ -1074,11 +1223,100 @@ export class Bridge {
     }
   }
 
+  /**
+   * Print an operator-facing line to the process stdout.
+   *
+   * `ctx.logger.info` is invisible in a default `dsh web` run (cordis buffers it
+   * and app-boot only surfaces warn/error), so anything the user is expected to
+   * read — above all the entry point they cannot otherwise discover — must go
+   * through `console.log`, the same way `dsh web:` announces its own URL.
+   */
+  private announce(message: string): void {
+    this.recentLogs.push(new Date().toISOString() + " info " + message);
+    if (this.recentLogs.length > 500) this.recentLogs.shift();
+    try {
+      console.log("[mobile-bridge] " + message);
+    } catch {
+      // Never let a closed stdout break start-up.
+    }
+  }
+
+  /**
+   * Serve the pairing and device pages from the DSH Web server, so the GUI has
+   * an entry point a user can actually click (see web-pages.ts for why). Both
+   * halves are optional: without a route registry or the browser-session guard
+   * the plugin keeps working through the loopback admin listener alone.
+   */
+  private registerGuiPages(): void {
+    // Narrow to the non-optional shapes once; both are read structurally because
+    // a headless profile may compose a web server without them.
+    type RegisterFn = NonNullable<BridgeContext["webServer"]["register"]>;
+    type AuthorizeFn = NonNullable<BridgeContext["connection"]["authorizeIndex"]>;
+    type IsAuthenticatedFn = NonNullable<BridgeContext["connection"]["isAuthenticated"]>;
+    const candidate = { webServer: this.ctx.webServer, connection: this.ctx.connection };
+    if (typeof candidate.webServer.register !== "function" || typeof candidate.connection.authorizeIndex !== "function") {
+      this.log("warn", "host has no web route registry or browser-session guard: /mobile-bridge pages are not registered (use the loopback admin URL)");
+      return;
+    }
+    // Prefer the real service object as the receiver (prototype methods read
+    // private state off `this`); only widen the static type where the optional
+    // checks above have already proven the member exists.
+    const webServer = candidate.webServer as { getOrigin(): string; register: RegisterFn };
+    const connection = candidate.connection as {
+      authenticatedUrl(baseUrl: string): string;
+      authorizeIndex: AuthorizeFn;
+      isAuthenticated?: IsAuthenticatedFn;
+    };
+    let base: string;
+    try {
+      base = this.ctx.webServer.getOrigin();
+    } catch (error) {
+      this.log("warn", "web server has no origin yet: /mobile-bridge pages are not registered (" + (error instanceof Error ? error.message : String(error)) + ")");
+      return;
+    }
+    try {
+      const dispose = registerWebPages({
+        // Pass the SERVICE objects, not lifted methods: `register`/`authorizeIndex`
+        // are prototype methods that read `this.exact` / `this.prefixes` /
+        // `this.secret`, so calling them off a `{ register }` wrapper throws
+        // "Cannot read properties of undefined (reading 'has')" at register time.
+        webServer,
+        connection,
+        // `getOrigin`'s protocol is the listener's own, never a forwarded
+        // header, so it is the only honest source for the cookie's Secure flag.
+        secure: base.startsWith("https:"),
+        deps: {
+          newPairing: (ipOverride?: string) => this.adminNewPairing(ipOverride),
+          bindings: () => this.adminBindings(),
+          revoke: (input) => this.adminRevoke(input),
+          hostInfo: () => this.adminInfo(),
+          log: (level, message) => this.log(level, message),
+        },
+      });
+      this.shutdownDisposers.push(dispose);
+      const url = base + WEB_PAGES_PATH + "/pair";
+      this.announce("pairing QR in the DSH Web UI: " + url);
+    } catch (error) {
+      // A duplicate route means another bridge instance already claimed the
+      // prefix; the admin listener below is still a working fallback.
+      this.log("warn", "could not register /mobile-bridge pages: " + (error instanceof Error ? error.message : String(error)));
+    }
+  }
+
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
     if (this.ownerRetryTimer !== undefined) clearTimeout(this.ownerRetryTimer);
     if (this.maintenanceTimer !== undefined) clearInterval(this.maintenanceTimer);
+    // Release the Web routes before the listeners die, otherwise a restart would
+    // race the old registration and fail with a duplicate-path error.
+    for (const dispose of this.shutdownDisposers.splice(0)) {
+      try {
+        dispose();
+      } catch {
+        // A disposer that fails must not block shutdown of the rest.
+      }
+    }
     this.gatewayUplink?.close();
     await this.owner?.stop().catch(() => undefined);
     await this.transport?.stop().catch(() => undefined);

@@ -7,6 +7,7 @@
 import type {
   ApprovalRequestFrame,
   AnswerValue,
+  ArchivedFilter,
   AssistantFrame,
   AttachmentKind,
   BindingRevokedFrame,
@@ -131,13 +132,22 @@ export interface CreateSessionResult {
   workspaceId?: string;
 }
 
+/** Options for the session-list reads (protocol §5.8.2). */
+export interface ListSessionsOptions {
+  /**
+   * Archived-row visibility; absent means `hide`, which keeps the v1 behaviour
+   * of archived rows staying invisible.
+   */
+  archived?: ArchivedFilter;
+}
+
 export interface MobileConnection {
   readonly hello: HelloOkFrame | undefined;
   readonly limits: Limits | undefined;
   connect(): Promise<HelloOkFrame>;
   close(): void;
   rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(method: K, args: MethodArgsMap[K], timeoutMs?: number): Promise<MethodValueMap[K]>;
-  listSessions(): Promise<SessionSummary[]>;
+  listSessions(options?: ListSessionsOptions): Promise<SessionSummary[]>;
   /**
    * `workspace/list` (protocol §5.8.1). Only call after confirming the host
    * advertises the `workspace/list` capability.
@@ -199,7 +209,12 @@ export interface AppClient {
   readonly reconnecting: boolean;
 
   // Session operations (all require an authenticated connection unless noted).
-  refreshSessions(): Promise<SessionSummary[]>;
+  /**
+   * `session/list` using the caller's archived-row visibility. `options` is
+   * absent only for internal recovery (protocol §6.6), which must behave like
+   * the v1 default (`hide`).
+   */
+  refreshSessions(options?: ListSessionsOptions): Promise<SessionSummary[]>;
   /** `workspace/list` (protocol §5.8.1); null when the host does not advertise it. */
   refreshWorkspaces(): Promise<WorkspaceListValue | null>;
   /** Non-idempotent (protocol §4.4): never auto-retried; UI offers an explicit retry. */
@@ -246,6 +261,27 @@ export interface AppClient {
   readonly activeSessionId: string | null;
   /** Rename a session (protocol `session/rename`). */
   renameSession(sessionId: string, title: string): Promise<MethodValueMap["session/rename"]>;
+  /**
+   * Session organization (protocol §5.8.2/§5.8.4). All five mutate host state
+   * and are non-idempotent per protocol §4.4: they are never auto-retried and
+   * failures surface as `WireError` so the caller decides.
+   *
+   * Each returns the host's complete set after the mutation — the phone must
+   * replace its cached set with it instead of patching locally.
+   */
+  archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<string[]>;
+  unarchiveSession(sessionId: string): Promise<string[]>;
+  pinSession(sessionId: string): Promise<string[]>;
+  unpinSession(sessionId: string): Promise<string[]>;
+  /**
+   * Move one session within its ordering container (protocol `session/reorder`).
+   * `beforeSessionId` absent means "move to the end". The bridge derives the
+   * container from registry ownership; the sentinel container id it returns
+   * (`"__ungrouped__"` for ungrouped sessions) is opaque to the phone.
+   */
+  reorderSession(sessionId: string, beforeSessionId?: string): Promise<{ workspaceId: string; sessionIds: string[] }>;
+  /** Fork a session; the returned id is the new session (protocol `session/fork`). */
+  forkSession(sessionId: string): Promise<{ sessionId: string }>;
   /**
    * C5: query Gateway presence for hosts that have `gatewayUrl`+`gatewayPin`.
    * Hosts the gateway does not list are omitted so callers keep last-known.

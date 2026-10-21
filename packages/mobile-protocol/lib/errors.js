@@ -36,6 +36,15 @@ export const ERROR_DEFINITIONS = {
     "session/fork-failed": { retryable: false, message: "session fork failed" },
     "session/rename-failed": { retryable: false, message: "session rename failed" },
     "session/stop-failed": { retryable: false, message: "session stop failed" },
+    "session/archive-failed": { retryable: false, message: "session archive failed" },
+    "session/unarchive-failed": { retryable: false, message: "session unarchive failed" },
+    "session/pin-failed": { retryable: false, message: "session pin failed" },
+    "session/unpin-failed": { retryable: false, message: "session unpin failed" },
+    "session/reorder-failed": { retryable: false, message: "session reorder failed" },
+    /** The session is running and refuses archival until its work is stopped. */
+    "session/active": { retryable: false, message: "会话正在运行，需先停止其中的回合与后台任务" },
+    /** The session belongs to no Workspace, so it has no saved order to move in. */
+    "session/not-grouped": { retryable: false, message: "该会话不属于任何工作区，无法调整顺序" },
     "session/history-unavailable": { retryable: true, message: "session history unavailable" },
     "session/projection-unsupported": { retryable: false, message: "session projection unsupported" },
     "activity/unavailable": { retryable: false, message: "当前电脑未提供此项活动查看能力" },

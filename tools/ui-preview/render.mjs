@@ -60,8 +60,32 @@ const css = `
 body{margin:0;background:#e9e9eb;color:#18181b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
 button,input{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.45}button:focus-visible,input:focus-visible{outline:2px solid currentColor;outline-offset:3px}svg{flex-shrink:0;vertical-align:middle;pointer-events:none}[hidden]{display:none!important}
 .page{max-width:960px;margin:28px auto;padding:0 24px}.page-head{display:flex;align-items:start;justify-content:space-between;gap:16px}.page-head h1{font-size:22px;font-weight:600;margin:0 0 8px;letter-spacing:-.4px}.page-head p,.footnote{font-size:12px;color:#606069;line-height:1.8;margin:0}.tag{font-size:11px;border:1px solid #c8c8cd;border-radius:99px;padding:6px 10px;white-space:nowrap}.toolbar{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:20px 0}.control-group{display:flex;gap:4px;padding:3px;border:1px solid #ceced2;border-radius:11px;background:#f4f4f5}.control-group button{padding:7px 12px;border:0;background:transparent;color:#62626b;border-radius:8px;font-size:12px}.control-group button[aria-pressed="true"]{color:#fff;background:#27272a}.previews{display:flex;align-items:start;justify-content:center;gap:36px}.caption{text-align:center;font-size:11px;color:#64646d;margin-bottom:12px;letter-spacing:1px}.footnote{text-align:center;margin-top:20px}.single{padding:24px;display:flex;justify-content:center}
-.phone{width:390px;height:844px;position:relative;isolation:isolate;overflow:hidden;border-radius:28px;outline:1px solid #77777740;background:var(--bg);color:var(--text);font-size:15px;display:flex;flex-direction:column}.phone button{color:inherit}.status{height:32px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 23px;font-size:12px;font-weight:600}.signals{font-size:10px;letter-spacing:1px}.appbar{height:60px;flex-shrink:0;display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;padding:0 12px;gap:8px}.icon-btn{width:44px;min-height:44px;display:flex;align-items:center;justify-content:center;border:0;background:transparent;border-radius:22px;padding:0}.icon-btn:active{background:var(--bgRow)}.title-avatar{max-width:100%;min-width:0;justify-self:center;display:flex;align-items:center;justify-content:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:44px;padding:0 12px;font-size:18px;font-weight:600}.searchbar{display:flex;gap:6px;align-items:center;padding:4px 16px 8px}.searchbar input{flex:1;min-width:0;min-height:40px;background:var(--bgRow);color:var(--text);border:0;border-radius:20px;padding:10px 16px;font-size:14px}.searchbar input::placeholder{color:var(--textTertiary)}.rail{display:flex;align-items:center;gap:8px;overflow:auto;scrollbar-width:none;padding:10px 16px;border-bottom:1px solid var(--hairline);flex-shrink:0}.rail::-webkit-scrollbar{display:none}.chip{display:flex;align-items:center;gap:7px;min-height:36px;flex-shrink:0;padding:8px 13px;border:1px solid var(--border);border-radius:${metrics.radius.chip}px;background:var(--bgPillIdle);color:var(--textSecondary)!important;font-size:14px;line-height:18px;white-space:nowrap}.chip[aria-pressed="true"]{background:var(--bgPill);border-color:var(--borderStrong);color:var(--text)!important;font-weight:600}.chip.add{padding:8px 10px}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--textTertiary);flex-shrink:0}.dot.online{background:var(--online)}.scroll{flex:1;min-height:0;overflow:auto;scrollbar-width:none;padding-bottom:116px}.scroll::-webkit-scrollbar{display:none}.intro{padding:22px 20px 24px;color:var(--textSecondary);font-size:15px;line-height:24px;margin:0}.connection-line{display:flex;align-items:center;gap:8px;padding:18px 20px 6px;color:var(--textSecondary);font-size:12px}.connection-line strong{color:var(--text);font-weight:500}.text-btn{border:0;background:transparent;min-height:36px;padding:7px 8px;color:var(--textSecondary)!important;font-size:12px}.connection-line .text-btn{margin-left:auto}.section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:18px 20px 8px}.section-head h2{margin:0;font-size:16px;font-weight:600}.small-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:8px 13px;border:0;border-radius:16px;background:var(--bgPill);color:var(--text);font-size:13px;font-weight:600;white-space:nowrap}.small-btn.primary{background:var(--text);color:var(--invert)}.small-btn.danger{background:var(--dangerSoft);color:var(--danger)}.small-btn:active{opacity:.7}.date{padding:16px 20px 5px;font-size:12px;color:var(--textTertiary)}.row{width:100%;display:flex;align-items:center;gap:12px;min-height:78px;padding:16px 20px;border:0;border-bottom:1px solid var(--hairline);background:transparent;text-align:left}.row:active,.sheet-row:active{background:var(--bgRow)}.row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:7px}.row-title{font-size:16px;font-weight:500;line-height:22px;overflow-wrap:anywhere}.row-top{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row-sub{font-size:12px;color:var(--textTertiary);line-height:19px}.chev{color:var(--textTertiary)}.badge{font-size:10px;padding:3px 7px;border-radius:7px;color:var(--textSecondary);background:var(--bgPill);font-weight:500}.pending{margin:0 16px;padding:14px 16px;border:1px solid var(--border);border-radius:${metrics.radius.card}px;background:var(--bgElevated);display:flex;flex-direction:column;gap:8px}.pending-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--textSecondary)}.pending b{font-size:14px;font-weight:500}.pending code{font-family:Consolas,monospace;font-size:12px;color:var(--textSecondary)}.actions{display:flex;justify-content:flex-end;gap:8px}.empty{margin:0 20px;border:1px solid var(--border);border-radius:${metrics.radius.card}px;padding:24px 20px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px}.empty svg{color:var(--textTertiary)}.empty b{font-size:16px;font-weight:600}.empty p{font-size:14px;color:var(--textSecondary);line-height:23px;margin:0}.empty .small-btn{min-height:44px;padding:12px 18px}.no-results{padding:24px 20px;color:var(--textSecondary);font-size:14px}.composer-wrap{position:absolute;bottom:12px;left:0;right:0;padding:0 16px 8px}.composer{display:flex;align-items:center;gap:2px;min-height:54px;padding:5px 9px;border:1px solid var(--capsuleBorder);border-radius:${metrics.radius.capsule}px;background:var(--capsule)}.composer .icon-btn{width:36px;min-height:36px;flex-shrink:0}.compose-plus{background:var(--bgPill)!important}.composer input{flex:1;min-width:0;min-height:40px;border:0;background:transparent;color:var(--text);font-size:15px;padding:8px 10px;outline-offset:-2px}.composer input::placeholder{color:var(--textTertiary)}.send-btn{background:var(--text)!important;color:var(--invert)!important}.home-indicator{position:absolute;bottom:5px;left:calc(50% - 50px);height:3px;width:100px;border-radius:3px;background:var(--textFaint)}.conversation{padding:14px 20px 0}.conversation .note{font-size:11px;color:var(--textTertiary);text-align:center;margin:0 0 24px}.message{font-size:15px;line-height:25px;white-space:pre-wrap;margin-bottom:24px;overflow-wrap:anywhere}.message.user{background:var(--bgRow);border-radius:20px;padding:12px 16px;max-width:86%;margin-left:auto}.message-label{font-size:11px;color:var(--textTertiary);margin-bottom:7px}.toast{position:absolute;left:20px;right:20px;bottom:88px;padding:12px 14px;border:1px solid var(--borderStrong);border-radius:12px;color:var(--text);background:var(--bgSheet);font-size:12px;line-height:19px;z-index:5}.overlay{position:absolute;inset:0;z-index:10;display:flex;align-items:flex-end}.scrim{position:absolute;inset:0;border:0;background:var(--overlay);cursor:pointer}.sheet{position:relative;width:100%;max-height:84%;overflow:auto;scrollbar-width:none;background:var(--bgSheet);border-top:1px solid var(--border);border-radius:${metrics.radius.sheet}px ${metrics.radius.sheet}px 0 0;padding:10px 0 28px}.grabber{width:36px;height:4px;border-radius:2px;background:var(--borderStrong);margin:0 auto 10px}.sheet-head{padding:4px 20px 12px;display:flex;align-items:center;gap:8px}.sheet-head h2{font-size:18px;font-weight:600;margin:0;flex:1}.sheet-head .icon-btn{width:36px;min-height:36px}.sheet-copy{font-size:13px;line-height:22px;color:var(--textSecondary);padding:0 20px 12px;margin:0}.sheet-row{display:flex;align-items:center;gap:12px;min-height:56px;padding:12px 20px;width:100%;background:transparent;border:0;border-bottom:1px solid var(--hairline);text-align:left}.sheet-row.selected{background:var(--bgRow)}.sheet-row .row-title{font-size:15px}.drawer-overlay{align-items:stretch}.drawer{position:relative;display:flex;flex-direction:column;width:84%;background:var(--bgElevated);padding:48px 0 20px;border-right:1px solid var(--border);overflow:auto}.drawer .sheet-head{padding:0 20px 14px}.drawer .sheet-head h2{font-size:20px}.drawer-label{font-size:11px;color:var(--textTertiary);padding:20px 20px 8px}.drawer-footer{margin-top:auto;padding:24px 20px 0;color:var(--textFaint);font-size:11px;line-height:19px}.pair-placeholder{margin:8px 20px 16px;padding:28px 20px;border:1px dashed var(--borderStrong);border-radius:12px;text-align:center;font-size:13px;color:var(--textSecondary);line-height:24px}
-.workspace-rail,.config-row{display:flex;align-items:center;gap:7px;overflow:auto;scrollbar-width:none;flex-shrink:0;padding:5px 16px;border-bottom:1px solid var(--hairline)}.workspace-rail button,.config-row button{min-height:44px;flex-shrink:0;padding:8px 11px;font-size:12px;border:1px solid var(--border);background:var(--bgPillIdle);border-radius:18px;white-space:nowrap}.workspace-rail button[aria-pressed="true"]{background:var(--bgPill)}.config-row{padding:0 0 6px;border:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px;overflow:visible}.config-row button{min-height:36px;min-width:0;background:var(--bg);font-size:11px;width:100%;padding:7px 11px;overflow:hidden;text-overflow:ellipsis}.scroll{padding-bottom:var(--bottomClearance,180px)}.selection-search,.form-field{display:block;width:calc(100% - 40px);margin:0 20px 12px;padding:12px;min-height:44px;border:1px solid var(--border);border-radius:12px;background:var(--bgRow);color:var(--text);font-size:14px}.selection-search::placeholder,.form-field::placeholder{color:var(--textTertiary)}.form-label{display:block;margin:12px 20px 7px;font-size:12px;color:var(--textSecondary)}.form-actions{display:flex;gap:8px;flex-wrap:wrap;margin:8px 20px 16px}.small-btn,.text-btn{min-height:44px}.workspace-entry{border-top:1px solid var(--hairline);padding:14px 20px}.workspace-entry .sheet-row{padding:0;border:0}.workspace-entry .row-sub{overflow-wrap:anywhere}.workspace-entry .form-field{margin:8px 0;width:100%}.workspace-entry .form-actions{margin:10px 0 0;justify-content:flex-start}.workspace-entry .sheet-copy{padding:8px 0}.confirm-box{padding:12px 20px;border-top:1px solid var(--hairline)}.confirm-box p{font-size:13px;line-height:22px;color:var(--textSecondary)}.confirm-box .form-actions{margin:10px 0 0}.sheet-error{margin:8px 20px;font-size:13px;line-height:21px;color:var(--danger)}.metrics-header{flex-shrink:0;padding:0 16px;border-bottom:1px solid var(--hairline)}.metrics-toggle{width:100%;min-height:44px;display:flex;gap:7px;flex-wrap:wrap;align-items:center;border:0;background:var(--bg);padding:7px 3px;font-size:11px;color:var(--textSecondary)!important;text-align:left}.metrics-details{max-height:160px;overflow:auto;background:var(--bg);padding:6px 3px 12px;font-size:12px}.metric-line{display:flex;justify-content:space-between;gap:10px;margin:6px 0;color:var(--textSecondary)}.metric-line span:last-child{color:var(--text)}.current-workspace{color:var(--textSecondary);font-size:12px;line-height:21px;padding:8px 20px}.sheet-row[disabled]{opacity:.45}.pill-target{font-size:10px;background:var(--bgPill);padding:3px 6px;border-radius:6px;white-space:nowrap}.composer-wrap{padding-top:8px;background:var(--bg)}
+.phone{width:390px;height:844px;position:relative;isolation:isolate;overflow:hidden;border-radius:28px;outline:1px solid #77777740;background:var(--bg);color:var(--text);font-size:15px;display:flex;flex-direction:column}.phone button{color:inherit}.status{height:32px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 23px;font-size:12px;font-weight:600}.signals{font-size:10px;letter-spacing:1px}.appbar{height:60px;flex-shrink:0;display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;padding:0 12px;gap:8px}.appbar.is-chat{grid-template-columns:40px minmax(0,1fr) auto;background:var(--bgHeader);border-bottom:1px solid var(--border);height:auto;min-height:56px;padding:4px 8px 4px 4px;gap:6px}.title-avatar.is-chat{justify-self:start;text-align:left;font-size:16px;font-weight:600;padding:0}.appbar.is-chat .icon-btn[data-action="search"]{display:none}.icon-btn{width:44px;min-height:44px;display:flex;align-items:center;justify-content:center;border:0;background:transparent;border-radius:22px;padding:0}.icon-btn:active{background:var(--bgRow)}.title-avatar{max-width:100%;min-width:0;justify-self:center;display:flex;align-items:center;justify-content:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:44px;padding:0 12px;font-size:18px;font-weight:600}.searchbar{display:flex;gap:6px;align-items:center;padding:4px 16px 8px}.searchbar input{flex:1;min-width:0;min-height:40px;background:var(--bgRow);color:var(--text);border:0;border-radius:20px;padding:10px 16px;font-size:14px}.searchbar input::placeholder{color:var(--textTertiary)}.rail{display:flex;align-items:center;gap:8px;overflow:auto;scrollbar-width:none;padding:10px 16px;border-bottom:1px solid var(--hairline);flex-shrink:0}.rail::-webkit-scrollbar{display:none}.chip{display:flex;align-items:center;gap:7px;min-height:36px;flex-shrink:0;padding:8px 13px;border:1px solid var(--border);border-radius:${metrics.radius.chip}px;background:var(--bgPillIdle);color:var(--textSecondary)!important;font-size:14px;line-height:18px;white-space:nowrap}.chip[aria-pressed="true"]{background:var(--bgPill);border-color:var(--borderStrong);color:var(--text)!important;font-weight:600}.chip.add{padding:8px 10px}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--textTertiary);flex-shrink:0}.dot.online{background:var(--online)}.scroll{flex:1;min-height:0;overflow:auto;scrollbar-width:none;padding-bottom:116px}.scroll::-webkit-scrollbar{display:none}.intro{padding:22px 20px 24px;color:var(--textSecondary);font-size:15px;line-height:24px;margin:0}.connection-line{display:flex;align-items:center;gap:8px;padding:18px 20px 6px;color:var(--textSecondary);font-size:12px}.connection-line strong{color:var(--text);font-weight:500}.text-btn{border:0;background:transparent;min-height:36px;padding:7px 8px;color:var(--textSecondary)!important;font-size:12px}.connection-line .text-btn{margin-left:auto}.section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:18px 20px 8px}.section-head h2{margin:0;font-size:16px;font-weight:600}.small-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:8px 13px;border:0;border-radius:16px;background:var(--bgPill);color:var(--text);font-size:13px;font-weight:600;white-space:nowrap}.small-btn.primary{background:var(--text);color:var(--invert)}.small-btn.danger{background:var(--dangerSoft);color:var(--danger)}.small-btn:active{opacity:.7}.date{padding:16px 20px 5px;font-size:12px;color:var(--textTertiary)}.row{width:100%;display:flex;align-items:center;gap:12px;min-height:78px;padding:16px 20px;border:0;border-bottom:1px solid var(--hairline);background:transparent;text-align:left}.row:active,.sheet-row:active{background:var(--bgRow)}.row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:7px}.row-title{font-size:16px;font-weight:500;line-height:22px;overflow-wrap:anywhere}.row-top{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row-sub{font-size:12px;color:var(--textTertiary);line-height:19px}.chev{color:var(--textTertiary)}.badge{font-size:10px;padding:3px 7px;border-radius:7px;color:var(--textSecondary);background:var(--bgPill);font-weight:500}.pending{margin:0 16px;padding:14px 16px;border:1px solid var(--border);border-radius:${metrics.radius.card}px;background:var(--bgElevated);display:flex;flex-direction:column;gap:8px}.pending-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--textSecondary)}.pending b{font-size:14px;font-weight:500}.pending code{font-family:Consolas,monospace;font-size:12px;color:var(--textSecondary)}.actions{display:flex;justify-content:flex-end;gap:8px}.empty{margin:0 20px;border:1px solid var(--border);border-radius:${metrics.radius.card}px;padding:24px 20px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px}.empty svg{color:var(--textTertiary)}.empty b{font-size:16px;font-weight:600}.empty p{font-size:14px;color:var(--textSecondary);line-height:23px;margin:0}.empty .small-btn{min-height:44px;padding:12px 18px}.no-results{padding:24px 20px;color:var(--textSecondary);font-size:14px}.composer-wrap{position:absolute;bottom:12px;left:0;right:0;padding:0 16px 8px}.composer{display:flex;align-items:center;gap:2px;min-height:54px;padding:5px 9px;border:1px solid var(--capsuleBorder);border-radius:${metrics.radius.capsule}px;background:var(--capsule)}.composer .icon-btn{width:36px;min-height:36px;flex-shrink:0}.compose-plus{background:var(--bgPill)!important}.composer input{flex:1;min-width:0;min-height:40px;border:0;background:transparent;color:var(--text);font-size:15px;padding:8px 10px;outline-offset:-2px}.composer input::placeholder{color:var(--textTertiary)}.send-btn{background:var(--text)!important;color:var(--invert)!important}.home-indicator{position:absolute;bottom:5px;left:calc(50% - 50px);height:3px;width:100px;border-radius:3px;background:var(--textFaint)}.conversation{padding:14px 20px 0}.conversation .note{font-size:11px;color:var(--textTertiary);text-align:center;margin:0 0 24px}.message{font-size:15px;line-height:25px;white-space:pre-wrap;margin-bottom:24px;overflow-wrap:anywhere}.message.user{background:var(--bgRow);border-radius:20px;padding:12px 16px;max-width:86%;margin-left:auto}.message-label{font-size:11px;color:var(--textTertiary);margin-bottom:7px}.toast{position:absolute;left:20px;right:20px;bottom:88px;padding:12px 14px;border:1px solid var(--borderStrong);border-radius:12px;color:var(--text);background:var(--bgSheet);font-size:12px;line-height:19px;z-index:5}.overlay{position:absolute;inset:0;z-index:10;display:flex;align-items:flex-end}.scrim{position:absolute;inset:0;border:0;background:var(--overlay);cursor:pointer}.sheet{position:relative;width:100%;max-height:84%;overflow:auto;scrollbar-width:none;background:var(--bgSheet);border-top:1px solid var(--border);border-radius:${metrics.radius.sheet}px ${metrics.radius.sheet}px 0 0;padding:10px 0 28px}.grabber{width:36px;height:4px;border-radius:2px;background:var(--borderStrong);margin:0 auto 10px}.sheet-head{padding:4px 20px 12px;display:flex;align-items:center;gap:8px}.sheet-head h2{font-size:18px;font-weight:600;margin:0;flex:1}.sheet-head .icon-btn{width:36px;min-height:36px}.sheet-copy{font-size:13px;line-height:22px;color:var(--textSecondary);padding:0 20px 12px;margin:0}.sheet-row{display:flex;align-items:center;gap:12px;min-height:56px;padding:12px 20px;width:100%;background:transparent;border:0;border-bottom:1px solid var(--hairline);text-align:left}.sheet-row.selected{background:var(--bgRow)}.sheet-row .row-title{font-size:15px}.drawer-overlay{align-items:stretch}.drawer{position:relative;display:flex;flex-direction:column;width:84%;background:var(--bgElevated);padding:48px 0 20px;border-right:1px solid var(--border);overflow:auto}.drawer .sheet-head{padding:0 20px 14px}.drawer .sheet-head h2{font-size:20px}.drawer-label{font-size:11px;color:var(--textTertiary);padding:20px 20px 8px}.drawer-footer{margin-top:auto;padding:24px 20px 0;color:var(--textFaint);font-size:11px;line-height:19px}.pair-placeholder{margin:8px 20px 16px;padding:28px 20px;border:1px dashed var(--borderStrong);border-radius:12px;text-align:center;font-size:13px;color:var(--textSecondary);line-height:24px}
+.workspace-rail,.config-row{display:flex;align-items:center;gap:7px;overflow:auto;scrollbar-width:none;flex-shrink:0;padding:5px 16px;border-bottom:1px solid var(--hairline)}.workspace-rail button,.config-row button{min-height:44px;flex-shrink:0;padding:8px 11px;font-size:12px;border:1px solid var(--border);background:var(--bgPillIdle);border-radius:18px;white-space:nowrap}.workspace-rail button[aria-pressed="true"]{background:var(--bgPill)}.config-row{padding:0 0 6px;border:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px;overflow:visible}.config-row button{min-height:36px;min-width:0;background:var(--bg);font-size:11px;width:100%;padding:7px 11px;overflow:hidden;text-overflow:ellipsis}
+/* Home list: workspace groups with a per-group switcher, the archive filter and
+   a left drag grip. Mirrors SessionGroupHeader.tsx and SessionRow.tsx. */
+.scroll{padding-bottom:var(--bottomClearance,180px)}
+.group{position:relative}
+.group-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:14px 16px 4px}
+.group-toggle{display:flex;align-items:center;gap:7px;min-height:44px;border:0;background:transparent;padding:0;color:var(--textTertiary);font-size:12px;font-weight:600;letter-spacing:.6px;text-align:left}
+.group-toggle[aria-expanded="true"] svg{transform:rotate(180deg)}
+.group-title{overflow-wrap:anywhere}
+.group-path{flex:1;min-width:50px;font-size:11px;color:var(--textFaint);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.group-head .group-current,.group-head .group-set{min-height:44px;display:inline-flex;align-items:center;border-radius:8px}
+.group-set{border:0;background:transparent;color:var(--textSecondary);font-size:12px;font-weight:600;padding:0 8px}
+.list-row{display:flex;align-items:stretch;background:transparent}
+.list-row .row{padding-left:4px;flex:1;min-width:0}
+.grip{width:44px;min-height:44px;flex-shrink:0;display:flex;align-items:center;justify-content:center;border:0;background:transparent;color:var(--textTertiary);padding:0;border-bottom:1px solid var(--hairline);cursor:grab;touch-action:none}
+.grip:active{cursor:grabbing;color:var(--textSecondary)}
+.list-row.floating{position:relative;z-index:12;background:var(--bgElevated);border-radius:16px;box-shadow:0 8px 18px rgba(0,0,0,.35);opacity:.96}
+.list-row.floating .grip,.list-row.floating .row{border-bottom-color:transparent}
+.badge.muted{color:var(--textTertiary)}
+.row-title.archived{color:var(--textTertiary)}
+.head-actions{display:flex;align-items:center;gap:12px}
+.filter-btn{position:relative;flex-shrink:0;border-radius:22px}
+.filter-btn.is-active{color:var(--text)}
+.status-dot{position:absolute;top:9px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--online)}
+.selection-search,.form-field{display:block;width:calc(100% - 40px);margin:0 20px 12px;padding:12px;min-height:44px;border:1px solid var(--border);border-radius:12px;background:var(--bgRow);color:var(--text);font-size:14px}.selection-search::placeholder,.form-field::placeholder{color:var(--textTertiary)}.form-label{display:block;margin:12px 20px 7px;font-size:12px;color:var(--textSecondary)}.form-actions{display:flex;gap:8px;flex-wrap:wrap;margin:8px 20px 16px}.small-btn,.text-btn{min-height:44px}.workspace-entry{border-top:1px solid var(--hairline);padding:14px 20px}.workspace-entry .sheet-row{padding:0;border:0}.workspace-entry .row-sub{overflow-wrap:anywhere}.workspace-entry .form-field{margin:8px 0;width:100%}.workspace-entry .form-actions{margin:10px 0 0;justify-content:flex-start}.workspace-entry .sheet-copy{padding:8px 0}.confirm-box{padding:12px 20px;border-top:1px solid var(--hairline)}.confirm-box p{font-size:13px;line-height:22px;color:var(--textSecondary)}.confirm-box .form-actions{margin:10px 0 0}.sheet-error{margin:8px 20px;font-size:13px;line-height:21px;color:var(--danger)}.progress-strip{display:flex;flex-direction:column;gap:2px;flex-shrink:0;margin:6px 12px 0;padding:8px 12px;border:1px solid var(--border);border-radius:12px;background:var(--bgSection);border:1px solid var(--border);text-align:left;color:var(--textSecondary)!important;cursor:pointer}.progress-strip:active{background:var(--bgRow);border-color:var(--borderStrong)}.progress-head{display:flex;align-items:center;gap:6px;min-width:0}.progress-count{font-size:11px;color:var(--textTertiary);white-space:nowrap}.progress-headline{font-size:11px;color:var(--textSecondary);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.progress-item{font-size:11px;color:var(--textSecondary);overflow-wrap:anywhere}.progress-item.done{color:var(--textTertiary)}.context-chip{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:2px;min-height:44px;min-width:96px;max-width:136px;padding:4px 8px;border:0;border-radius:12px;background:transparent;color:var(--textTertiary)!important;text-align:right;cursor:pointer}.context-chip:active{background:var(--bgRow)}.context-headline{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}.context-line{display:flex;align-items:center;gap:5px;align-self:stretch}.context-percent{font-size:11px;font-weight:600;color:var(--textSecondary);white-space:nowrap;margin-left:auto}.context-track{display:flex;gap:1px;flex:1;min-width:18px;height:4px;border-radius:2px;background:var(--bgPill);overflow:hidden}.context-track.wide{height:8px;border-radius:4px;margin:10px 0 12px}.context-track i{display:block;height:100%;background:var(--textSecondary)}.context-track i:nth-child(1){background:var(--textFaint)}.context-track i.mid{background:var(--text)}.context-panel{padding:0 20px;display:flex;flex-direction:column;gap:14px}.context-figures{display:flex;align-items:baseline;justify-content:space-between;gap:8px}.context-figure-label{font-size:13px;color:var(--textSecondary)}.context-figure-label b{font-size:16px;color:var(--text);margin-left:4px}.context-figure-value{font-size:13px;font-weight:500;color:var(--text)}.context-legend{display:flex;flex-direction:column;gap:6px}.context-legend-row{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--textSecondary)}.context-legend-row i{width:8px;height:8px;border-radius:2px;background:var(--textSecondary);flex-shrink:0}.context-legend-row i.sys{background:var(--textFaint)}.context-legend-row i.tools{background:var(--text)}.context-legend-row span{flex:1}.context-legend-row b{font-weight:500;color:var(--text)}.metric-lines{display:flex;flex-direction:column;gap:8px;padding-top:12px;border-top:1px solid var(--hairline)}.context-note{font-size:11px;line-height:19px;color:var(--textTertiary);margin:0}.metric-line{display:flex;justify-content:space-between;gap:10px;color:var(--textSecondary);font-size:13px}.metric-line span:last-child{color:var(--text)}.current-workspace{color:var(--textSecondary);font-size:12px;line-height:21px;padding:8px 20px}.sheet-row[disabled]{opacity:.45}.pill-target{font-size:10px;background:var(--bgPill);padding:3px 6px;border-radius:6px;white-space:nowrap}.composer-wrap{padding-top:8px;background:var(--bg)}
 .sheet-head .icon-btn,.composer .icon-btn{width:44px;min-height:44px}.workspace-rail button,.config-row button{touch-action:manipulation}
 
 .drawer-brand{display:grid;grid-template-columns:minmax(0,1fr) 36px;grid-template-areas:"lockup close" "title title" "sub sub";align-items:center;gap:4px 8px;padding:0 20px 14px;color:var(--text)}.drawer-brand>svg{grid-area:lockup;justify-self:start}.drawer-brand .icon-btn{grid-area:close;justify-self:end;width:36px;min-height:36px}.drawer-brand h2{grid-area:title;font-size:20px;font-weight:700;margin:0}.drawer-brand p{grid-area:sub;font-size:11px;color:var(--textTertiary);margin:0}
@@ -109,6 +133,11 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8"/>',
     check: '<path d="m5 12 4 4L19 6"/>',
     gear: '<path d="m9 3-1 3-3 1 1 3-2 2 2 2-1 3 3 1 1 3h6l1-3 3-1-1-3 2-2-2-2 1-3-3-1-1-3Z"/><circle cx="12" cy="12" r="3"/>',
+    // The home list's session grip, archive filter and menu rows.
+    grip: '<circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/>',
+    archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
+    pin: '<path d="M9 3h6l-1 6 4 3v2H6v-2l4-3-1-6Z"/><path d="M12 14v7"/>',
+    fork: '<path d="M12 3v7"/><path d="M12 10 6 15v6M12 10l6 5v6"/>',
   };
   const icon = (name, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] ?? paths.plus}</svg>`;
 
@@ -151,11 +180,14 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     `<div class="reply-sig">${whaleAvatar(state, 20, "disc")}<b>DeepSeek Harness</b><span style="color:${state.accent}">${escapeHtml(state.label)}</span></div>`;
   const button = (label, action, type = "") => `<button type="button" class="small-btn ${type}" data-action="${action}">${escapeHtml(label)}</button>`;
   const iconButton = (name, label, action, extra = "") => `<button type="button" class="icon-btn ${extra}" aria-label="${label}" data-action="${action}">${icon(name)}</button>`;
+  // `archived` is explicit on every sample: the bridge only omits it for hosts
+  // without archive support, while these samples all come from the same host.
   const samples = [
-    { id: "ui", title: "重构移动端 UI 布局", time: "刚刚", date: "今天", host: "NOMIT", workspaceId: "ws-app", presetId: "default", running: true, cwd: "…/dsh-mobie-control" },
-    { id: "pair", title: "修复配对二维码解析", time: "12 分钟前", date: "今天", host: "NOMIT", workspaceId: "ws-app", presetId: "review", running: false, cwd: "…/dsh-mobie-control" },
-    { id: "tools", title: "整理开发工具脚本", time: "38 分钟前", date: "今天", host: "NOMIT", workspaceId: "ws-tools", presetId: "default", running: false, cwd: "…/tools" },
-    { id: "docs", title: "整理项目文档", time: "昨天 18:42", date: "昨天", host: "DAISY", workspaceId: "ws-docs", presetId: "plan", running: false, cwd: "…/workspace/docs" },
+    { id: "ui", title: "重构移动端 UI 布局", time: "刚刚", date: "今天", host: "NOMIT", workspaceId: "ws-app", presetId: "default", running: true, pinned: true, archived: false, cwd: "…/dsh-mobie-control" },
+    { id: "pair", title: "修复配对二维码解析", time: "12 分钟前", date: "今天", host: "NOMIT", workspaceId: "ws-app", presetId: "review", running: false, archived: false, cwd: "…/dsh-mobie-control" },
+    { id: "tools", title: "整理开发工具脚本", time: "38 分钟前", date: "今天", host: "NOMIT", workspaceId: "ws-tools", presetId: "default", running: false, archived: false, cwd: "…/tools" },
+    { id: "legacy", title: "归档：旧版登录流程", time: "周一 09:12", date: "周一", host: "NOMIT", workspaceId: "ws-app", presetId: "default", running: false, archived: true, cwd: "…/dsh-mobie-control" },
+    { id: "docs", title: "整理项目文档", time: "昨天 18:42", date: "昨天", host: "DAISY", workspaceId: "ws-docs", presetId: "plan", running: false, archived: false, cwd: "…/workspace/docs" },
   ];
   const activity = createActivityPreview({ escapeHtml, icon, button });
   const attachments = createAttachmentPreview({ escapeHtml, icon });
@@ -170,8 +202,9 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
         { id: "ws-tools", host: "NOMIT", title: "开发工具", path: "D:\\dev\\agent_dev\\tools" },
         { id: "ws-docs", host: "DAISY", title: "文档", path: "/home/daisy/workspace/docs" },
       ], currentWorkspaceId: "ws-app", modelId: "codex", effort: "high", newPresetId: null,
+      archivedFilter: "hide", collapsedGroups: {}, menuSessionId: null, draggingSessionId: null, dragOffset: 0,
       attachments: attachments.fresh(currentState === "connected" ? data.scenario : {}), activity: activity.fresh(),
-      permissionId: "workspace-write", pendingPermissionId: null, selectionQuery: "", metricsExpanded: false, newWorkspaceId: null, phoneId: mode,
+      permissionId: "workspace-write", pendingPermissionId: null, selectionQuery: "", metricsExpanded: false, progressExpanded: false, newWorkspaceId: null, phoneId: mode,
     };
   }
   function sheetRow(title, note, action, selected = false, iconName = "", disabled = false) {
@@ -193,7 +226,41 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   ];
   const modelFor = (s) => modelOptions.find((option) => option.id === s.modelId) ?? modelOptions[0];
   const permissionFor = (s) => permissionOptions.find((option) => option.id === s.permissionId) ?? permissionOptions[0];
+  /**
+   * Archive-visibility modes, mirroring `ARCHIVED_FILTER_OPTIONS` in
+   * apps/mobile/src/ui/codex/session-organization.ts. `hide` is the default.
+   */
+  const archivedFilterOptions = [
+    { mode: "hide", label: "隐藏已归档", note: "默认：归档会话不出现在列表里" },
+    { mode: "show", label: "全部对话（显示已归档）", note: "归档会话一并显示，并标注「已归档」" },
+    { mode: "only", label: "仅显示已归档", note: "只看归档会话；可以在此取消归档" },
+  ];
+  const archivedFilterLabel = (mode) => archivedFilterOptions.find((option) => option.mode === mode)?.label ?? "隐藏已归档";
+  /**
+   * Whether a row is visible under one archive mode. Mirrors the bridge rule in
+   * handoff §1.2: `hide` drops archived rows, `show` keeps everything, `only`
+   * keeps archived rows alone. A host that never sets the flag only ever has
+   * non-archived rows, so those stay visible in `hide` and `show`.
+   */
+  const archivedVisible = (mode, archived) =>
+    mode === "show" ? true : mode === "only" ? archived === true : archived !== true;
   const hostWorkspaces = (s) => s.workspaces.filter((workspace) => workspace.host === s.currentHost);
+  /** Sessions of one API host, in sample order. */
+  const hostSessions = (s, host = s.currentHost) => s.sessions.filter((session) => session.host === host);
+  /** The Ungrouped bucket: sessions the host registry does not account for. */
+  const isUngrouped = (s, session) => !hostWorkspaces(s).some((workspace) => workspace.id === session.workspaceId);
+  /**
+   * Workspaces of the current host in registry order, with Ungrouped last.
+   *
+   * Datasets stay on `data-group` so the drag handler can address one container.
+   */
+  function hostGroups(s) {
+    const groups = hostWorkspaces(s).map((workspace) => ({ id: workspace.id, title: workspace.title, path: workspace.path }));
+    if (hostSessions(s).some((session) => isUngrouped(s, session))) groups.push({ id: "ungrouped", title: "未分组", path: "" });
+    return groups;
+  }
+  const groupSessions = (s, groupId) => hostSessions(s).filter((session) =>
+    groupId === "ungrouped" ? isUngrouped(s, session) : session.workspaceId === groupId);
   const sessionFor = (s) => s.sessions.find((session) => session.id === s.route);
   const workspaceName = (s, id) => s.workspaces.find((workspace) => workspace.id === id)?.title ?? "未分组";
   const currentWorkspace = (s) => s.currentWorkspaceId === "ungrouped" ? null : hostWorkspaces(s).find((workspace) => workspace.id === s.currentWorkspaceId)?.id ?? hostWorkspaces(s)[0]?.id ?? null;
@@ -224,14 +291,37 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   function configPills(s) {
     return `<nav class="config-row" aria-label="会话配置"><button type="button" data-action="models" title="${escapeHtml(modelFor(s).label)}">模型 · ${escapeHtml(modelFor(s).label)} ▾</button><button type="button" data-action="permissions">权限 · ${escapeHtml(permissionFor(s).label)} ▾</button></nav>`;
   }
-  function workspaceRail(s) {
-    return `<nav class="workspace-rail" aria-label="当前工作区"><button type="button" data-action="workspaces" aria-label="当前工作区 ${escapeHtml(currentWorkspaceLabel(s))}，切换会同时用于会话列表和新会话">工作区 · ${escapeHtml(currentWorkspaceLabel(s))} ▾</button></nav>`;
+  /**
+   * Standing task progress card (mirrors ProgressStrip in ChatScreen.tsx).
+   * Sits on the session card rail with the same inset card treatment.
+   */
+  function progressStrip(s) {
+    if (!s.route) return "";
+    return `<button type="button" class="progress-strip" data-action="progress" aria-expanded="${s.progressExpanded}" aria-label="模拟任务进度，点击展开或收起"><span class="progress-head"><span class="progress-count">任务 2/5</span><span class="progress-headline">修复会话页返回后卡在空会话页</span></span>${s.progressExpanded ? '<span class="progress-item done">✓ 定位 openSession 的 replaceTop</span><span class="progress-item">▶ 补充返回路径单测</span><span class="progress-item">○ 模拟器手工复验</span>' : ""}</button>`;
   }
+  /**
+   * Chat title-bar context chip: steps / rate over a context track.
+   * Mirrors SessionContextChip (apps/mobile/src/ui/codex/SessionInfo.tsx).
+   */
+  function contextChip(s) {
+    const populated = s.route !== "new" || s.messages.length > 0;
+    const percent = populated ? 14 : null;
+    const headline = populated ? "步 12 · 38.2 tok/s" : "步 —";
+    const track = percent === null ? "" : `<span class="context-track" aria-hidden="true"><i style="width:29%"></i><i style="width:52%"></i><i style="width:19%" class="mid"></i></span>`;
+    return `<button type="button" class="context-chip" data-action="metrics" aria-expanded="${s.metricsExpanded}" aria-label="模拟会话信息，${escapeHtml(headline)}，${percent === null ? "上下文占用未知" : `上下文已用 ${percent}%`}，点击查看详情"><span class="context-headline">${escapeHtml(headline)}</span><span class="context-line">${track}<span class="context-percent">${percent === null ? "上下文 —" : `上下文 ${percent}%`}</span></span></button>`;
+  }
+  /**
+   * Session info sheet opened by the chip: authoritative occupancy header plus
+   * the heuristic composition, then the whole-session rows.
+   * Mirrors SessionInfoSheet (same file as the chip).
+   */
   function metricPanel(s) {
+    if (!s.metricsExpanded) return "";
     const populated = s.route !== "new" || s.messages.length > 0;
     const values = populated ? { turns: "4", steps: "12", rate: "38.2", cache: "83.7%", context: "47,000", limit: "128,000", input: "56,320", output: "6,420", cached: "47,140" } : { turns: "—", steps: "—", rate: "—", cache: "—", context: "—", limit: "—", input: "—", output: "—", cached: "—" };
-    const details = [["工作区", workspaceName(s, s.route === "new" ? s.newWorkspaceId : sessionFor(s)?.workspaceId)], ["Agent 预设（只读）", presetLabel(sessionPreset(s))], ["轮次 / 步数", `${values.turns} / ${values.steps}`], ["生成速度", `${values.rate} tok/s`], ["缓存命中率", values.cache], ["上下文", `${values.context} / ${values.limit}`], ["输入 / 输出 Token", `${values.input} / ${values.output}`], ["缓存 Token", values.cached]];
-    return `<button type="button" class="metrics-toggle" data-action="metrics" aria-expanded="${s.metricsExpanded}" aria-label="展开或收起模拟会话指标"><span>Agent ${escapeHtml(presetLabel(sessionPreset(s)))}</span><span>轮次 ${values.turns} · 步数 ${values.steps}</span><span>${values.rate} tok/s</span><span>缓存 ${values.cache}</span><span>上下文 ${populated ? "47k / 128k" : "— / —"}</span>${icon(s.metricsExpanded ? "close" : "down", 11)}</button>${s.metricsExpanded ? `<div class="metrics-details">${details.map(([label, value]) => `<div class="metric-line"><span>${label}</span><span>${escapeHtml(value)}</span></div>`).join("")}<div class="row-sub">模拟快照；命中率为已提供字段，未按 Token 数量推算。— 表示尚无指标。</div></div>` : ""}`;
+    const rows = [["Agent 预设", presetLabel(sessionPreset(s))], ["工作区", workspaceName(s, s.route === "new" ? s.newWorkspaceId : sessionFor(s)?.workspaceId)], ["轮数", values.turns], ["步数", values.steps], ["生成速度", `${values.rate} tok/s`], ["缓存命中率", values.cache], ["输入 Token", values.input], ["输出 Token", values.output], ["缓存 Token", values.cached]];
+    const breakdown = populated ? [["系统提示词", "~2.2K", "sys"], ["工具定义", "~153K", "tools"], ["对话消息", "~74.2K", "msgs"]] : [];
+    return `<div class="overlay"><button class="scrim" aria-label="关闭会话信息" data-action="close"></button><section class="sheet" role="dialog" aria-modal="true" aria-label="模拟会话信息"><div class="grabber"></div><div class="sheet-head"><h2>会话信息</h2>${iconButton("close", "关闭会话信息", "close")}</div><div class="context-panel"><div class="context-figures"><span class="context-figure-label">上下文已用 <b>${populated ? "14%" : "—"}</b></span><span class="context-figure-value">${populated ? "~47K / 128K" : "— / —"}</span></div><div class="context-track wide" aria-hidden="true">${populated ? '<i style="width:29%"></i><i style="width:52%"></i><i style="width:19%" class="mid"></i>' : ""}</div>${breakdown.length === 0 ? '<p class="sheet-copy">这台电脑未提供上下文的组成估算；占用比例仍来自电脑上报的实际用量。</p>' : `<div class="context-legend">${breakdown.map(([label, value, kind]) => `<div class="context-legend-row"><i class="${kind}"></i><span>${label}</span><b>${value}</b></div>`).join("")}</div>`}<div class="metric-lines">${rows.map(([label, value]) => `<div class="metric-line"><span>${label}</span><span>${escapeHtml(value)}</span></div>`).join("")}</div><p class="context-note">模拟快照；命中率为已提供字段，未按 Token 数量推算。组成估算为启发式，与占用总数不相等属正常。</p>${button("重命名会话", "rename")}</div></section></div>`;
   }
   function overlayContent(s) {
     if (s.overlay === "activity" && s.route) return activity.overlay(s);
@@ -260,6 +350,17 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
         title = "权限预设";
         body = '<p class="sheet-copy">以下为示例权限预设，由电脑实际清单决定。沙箱限制与审批策略分别显示，切换需要确认。</p>' + permissionOptions.map((option) => sheetRow(option.label, `${option.description} 沙箱 ${option.sandbox} / 审批 ${option.approval}`, `permission-request:${option.id}`, s.permissionId === option.id)).join("");
         break;
+      case "filter":
+        title = "筛选会话";
+        body = '<p class="sheet-copy">归档只影响手机列表是否显示；会话本身仍保留在电脑上。</p>' + archivedFilterOptions.map((option) => sheetRow(option.label, option.mode === s.archivedFilter ? `当前选择 · ${option.note}` : option.note, `archived-filter:${option.mode}`, s.archivedFilter === option.mode)).join("");
+        break;
+      case "session-menu": {
+        const target = s.sessions.find((session) => session.id === s.menuSessionId);
+        if (!target) return "";
+        title = target.title;
+        body = '<p class="sheet-copy">排序、归档与分叉都在电脑端生效。此预览不会发送真实请求。</p>' + sheetRow(target.pinned ? "取消置顶" : "置顶会话", target.pinned ? "从置顶集合移回常规顺序" : "置于列表顶部，可再次取消", "menu-pin", false, "pin") + sheetRow("重命名", "只改手机上看到的标题", "menu-rename", false, "grip") + sheetRow("分叉会话", "从当前进度复制出一个可继续的新会话", "menu-fork", false, "fork") + sheetRow(target.archived ? "取消归档" : "归档会话", target.archived ? "重新出现在已有列表里" : target.running ? "运行中：会先停止当前回合与后台任务" : "从常规列表移入归档", "menu-archive", false, "archive");
+        break;
+      }
       case "permission-confirm": {
         const permission = permissionOptions.find((option) => option.id === s.pendingPermissionId);
         if (!permission) { s.overlay = "permissions"; return overlayContent(s); }
@@ -294,19 +395,188 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   function pendingCard() {
     return `<div class="pending"><div class="pending-head"><span>审批 · 需要确认</span><span>刚刚</span></div><b>运行项目构建</b><code>pnpm build</code><div class="actions">${button("拒绝", "reject")}${button("允许一次", "approve", "primary")}</div></div>`;
   }
+  /**
+   * Home list: workspace-grouped session cards with a per-group switcher and a
+   * trailing archive filter control. Mirrors `CodexControlScreen` +
+   * `SessionRow.tsx` (handoff §4.2–§4.4).
+   */
   function homeContent(s) {
     if (s.state === "empty") return `<p class="intro">连接到你的电脑，以加载最近的会话并远程控制 Agent。</p><div class="empty">${icon("laptop", 34)}<b>尚未配对电脑</b><p>在电脑上打开 DSH Mobile bridge，生成二维码后用手机扫描即可配对。</p>${button("扫码添加电脑", "pair", "primary")}</div>`;
     if (s.state === "offline") return `<p class="intro">连接到你的电脑，以加载最近的对话串。</p>${["NOMIT", "DAISY"].filter((host) => s.scope === "all" || s.scope === host).map((host) => `<div class="row"><span class="row-main"><span class="row-title">无法连接 · ${host}</span><span class="row-sub">离线</span></span>${button("重试", `host:${host}`)}</div>`).join("")}`;
-    const visible = s.sessions.filter((session) => session.host === s.currentHost &&
-      (session.workspaceId ?? null) === currentWorkspace(s) &&
-      `${session.title} ${session.cwd}`.toLowerCase().includes(s.query.toLowerCase()));
-    let lastDate = "";
-    const rows = visible.map((session) => {
-      const date = lastDate !== session.date ? `<div class="date">${session.date}</div>` : "";
-      lastDate = session.date;
-      return `${date}<button type="button" class="row" data-action="session:${session.id}"><span class="row-main"><span class="row-top"><span class="row-title">${session.title}</span>${session.running ? '<span class="badge">运行中</span>' : ""}</span><span class="row-sub">${session.time} · ${session.cwd}</span></span><span class="chev">${icon("chevron", 14)}</span></button>`;
+    const query = s.query.toLowerCase();
+    const searching = query.length > 0;
+    const visibleOf = (group) => groupSessions(s, group.id)
+      .filter((session) => archivedVisible(s.archivedFilter, session.archived))
+      .filter((session) => `${session.title} ${session.cwd}`.toLowerCase().includes(query));
+    // Search results keep the host's relevance order, so they are never regrouped.
+    const groups = searching ? [{ id: "search", title: "搜索结果", path: "" }] : hostGroups(s);
+    const groupMembers = (group) => searching
+      ? s.sessions.filter((session) => session.host === s.currentHost
+        && archivedVisible(s.archivedFilter, session.archived)
+        && `${session.title} ${session.cwd}`.toLowerCase().includes(query))
+      : visibleOf(group);
+    let count = 0;
+    const sections = groups.map((group) => {
+      const visible = groupMembers(group);
+      count += visible.length;
+      const collapsed = !searching && s.collapsedGroups[group.id] === true;
+      const current = currentWorkspace(s) === group.id || (currentWorkspace(s) === null && group.id === "ungrouped");
+      const rows = visible.map((session) => sessionRow(s, session)).join("");
+      const empty = `<div class="no-results">这个工作区没有匹配的会话。</div>`;
+      const pathLabel = group.path ? `…/${group.path.split(/[\\/]/).filter(Boolean).slice(-2).join("/")}` : "";
+      const control = current
+        ? `<button type="button" class="badge group-current" data-action="workspaces" aria-label="当前工作区 ${escapeHtml(group.title)}，点击切换工作区">当前</button>`
+        : `<button type="button" class="text-btn group-set" data-action="workspace-pick:${group.id}" aria-label="设为当前工作区 ${escapeHtml(group.title)}">设为当前</button>`;
+      return `<div class="group" data-group="${group.id}" data-order="${visible.map((session) => session.id).join(",")}">${groupHeader(group, visible.length, current, pathLabel, control, collapsed)}${collapsed ? "" : (rows || empty)}</div>`;
     }).join("");
-    return `<div class="connection-line"><i class="dot online"></i><strong>${s.currentHost}</strong><span>已连接 · 模拟</span><button type="button" class="text-btn" data-action="settings">管理</button></div>${s.pending ? `<div class="section-head"><h2>待处理 · 1</h2></div>${pendingCard()}` : ""}<div class="section-head"><h2>会话 · ${visible.length}</h2>${button("+ 新建", "new")}</div>${rows || '<div class="no-results">没有匹配的会话。</div>'}`;
+    const filterControl = `<button type="button" class="icon-btn filter-btn ${s.archivedFilter === "hide" ? "" : "is-active"}" aria-label="筛选会话，当前 ${escapeHtml(archivedFilterLabel(s.archivedFilter))}" aria-pressed="${s.archivedFilter !== "hide"}" data-action="filter">${icon("archive", 18)}${s.archivedFilter === "hide" ? "" : '<i class="status-dot"></i>'}</button>`;
+    return `${s.pending ? `<div class="section-head"><h2>待处理 · 1</h2></div>${pendingCard()}` : ""}<div class="section-head"><h2>会话 · ${count}</h2><div class="head-actions"><span class="badge running-badge">1 运行中</span>${filterControl}${button("+ 新建", "new")}</div></div>${sections}`;
+  }
+  /** One workspace group header: disclosure, title, path, and switch control. */
+  function groupHeader(group, memberCount, current, pathLabel, control, collapsed) {
+    return `<div class="group-head"><button type="button" class="group-toggle" data-action="group:${group.id}" aria-expanded="${!collapsed}" aria-label="${escapeHtml(group.title)}，${memberCount} 个会话，点击${collapsed ? "展开" : "折叠"}">${icon("down", 12)}<span class="group-title">${escapeHtml(group.title)} · ${memberCount}</span></button>${pathLabel ? `<span class="group-path">${escapeHtml(pathLabel)}</span>` : ""}${control}</div>`;
+  }
+  /**
+   * One draggable session card: grip, title, badges, relative time only.
+   *
+   * The grip is always rendered — it is the menu's only entry point, so a search
+   * (which disables dragging) must not remove it (T5-F3). The hint says which
+   * gesture is available, matching SessionRow.tsx's accessibility copy.
+   */
+  function sessionRow(s, session) {
+    const badges = `${session.pinned ? '<span class="badge">已置顶</span>' : ""}${session.running ? '<span class="badge">运行中</span>' : ""}${session.archived ? '<span class="badge muted">已归档</span>' : ""}`;
+    const dragging = s.draggingSessionId === session.id;
+    const style = dragging ? ` style="transform:translateY(${s.dragOffset}px)"` : "";
+    const dragHint = (s.query ?? "").length > 0
+      ? "点击打开会话菜单；搜索或宿主不支持时不能拖动排序"
+      : "点击打开会话菜单，长按并拖动可调整顺序";
+    return `<div class="list-row${dragging ? " floating" : ""}"${style} data-session-row="${session.id}"><button type="button" class="grip" draggable="false" data-action="session-menu:${session.id}" aria-label="会话操作：${escapeHtml(session.title)}" title="${escapeHtml(dragHint)}">${icon("grip", 16)}</button><button type="button" class="row" data-action="session:${session.id}"><span class="row-main"><span class="row-top"><span class="row-title${session.archived ? " archived" : ""}">${escapeHtml(session.title)}</span>${badges}</span><span class="row-sub">${escapeHtml(session.time)}</span></span><span class="chev">${icon("chevron", 14)}</span></button></div>`;
+  }
+  /** Sessions of one group in visible order, i.e. the array a reorder would rewrite. */
+  function visibleOrder(s, groupId) {
+    return s.sessions.filter((session) => session.host === s.currentHost
+      && (groupId === "ungrouped"
+        ? !hostWorkspaces(s).some((workspace) => workspace.id === session.workspaceId)
+        : session.workspaceId === groupId)
+      && archivedVisible(s.archivedFilter, session.archived));
+  }
+  // ── Drag to reorder (preview only) ─────────────────────────────────────────
+  // The device uses PanResponder + Animated; the preview mirrors the gesture with
+  // pointer events and the same 250 ms hold, and resolves the drop with the same
+  // "remove, then insert at the target slot" rule as `dropBeforeSessionId`.
+  const DRAG_HOLD_MS = 250;
+  function rowStep(element) {
+    return element ? element.getBoundingClientRect().height + 1 : 76;
+  }
+  /** Insert-slot index for a pointer offset, clamped to the group. */
+  function targetSlotAt(startSlot, offset, step, count) {
+    return Math.min(Math.max(startSlot + Math.round(offset / Math.max(1, step)), 0), Math.max(0, count - 1));
+  }
+  /** One phone's in-flight drag. Per phone, so two previews cannot share a drag. */
+  function createDragController(root) {
+    const drag = { timer: null, sessionId: null, groupId: null, element: null, startY: 0, offset: 0, suppressClick: false };
+    function begin(element, sessionId, groupId, pointY) {
+      drag.sessionId = sessionId;
+      drag.groupId = groupId;
+      drag.element = element;
+      drag.startY = pointY;
+      drag.offset = 0;
+      element.classList.add("floating");
+    }
+    function move(pointY) {
+      drag.offset = pointY - drag.startY;
+      drag.element.style.transform = `translateY(${drag.offset}px)`;
+    }
+    function end(s) {
+      const { sessionId, groupId, element, offset } = drag;
+      drag.sessionId = null;
+      drag.groupId = null;
+      drag.element = null;
+      drag.suppressClick = true;
+      setTimeout(() => { drag.suppressClick = false; }, 50);
+      if (!sessionId || !groupId) return;
+      const order = visibleOrder(s, groupId);
+      const startSlot = order.findIndex((session) => session.id === sessionId);
+      if (startSlot >= 0 && Math.abs(offset) > 2) {
+        const target = targetSlotAt(startSlot, offset, rowStep(element), order.length);
+        const message = applyReorder(s, groupId, sessionId, target);
+        render(root, true);
+        if (message) notify(root, message);
+        return;
+      }
+      render(root, true);
+    }
+    function attach() {
+      root.addEventListener("pointerdown", (event) => {
+        const grip = event.target.closest(".grip");
+        if (!grip || !root.contains(grip)) return;
+        const row = grip.closest("[data-session-row]");
+        const group = grip.closest(".group");
+        if (!row || !group) return;
+        const s = phones.get(root);
+        if ((s.query ?? "").length > 0) return;
+        clearTimeout(drag.timer);
+        drag.timer = setTimeout(() => {
+          begin(row, row.dataset.sessionRow, group.dataset.group, event.clientY);
+        }, DRAG_HOLD_MS);
+      });
+      root.addEventListener("pointermove", (event) => {
+        if (!drag.sessionId) return;
+        event.preventDefault();
+        move(event.clientY);
+      });
+      const finish = (event) => {
+        clearTimeout(drag.timer);
+        if (!drag.sessionId) return;
+        end(phones.get(root));
+        event.preventDefault();
+      };
+      root.addEventListener("pointerup", finish);
+      root.addEventListener("pointercancel", finish);
+    }
+    return { attach, get suppressClick() { return drag.suppressClick; } };
+  }
+  /** One controller per mounted phone; `pointerdown` handlers bind to one root. */
+  const dragControllers = new Map();
+  /**
+   * Drop resolution, mirroring `dropBeforeSessionId` in
+   * apps/mobile/src/ui/codex/session-organization.ts (T5-F1).
+   *
+   * `targetIndex` is the **final** index the row should occupy (matching
+   * `dropTargetIndex`). The row is removed first, then inserted at `slot` in the
+   * reduced array — inserting before `order[slot]` puts it at final index `slot`.
+   * Returning the follower *and* the new order from one place keeps the preview's
+   * drag honest: an off-by-one here used to make every downward drag a no-op.
+   */
+  function moveSession(order, draggedId, targetIndex) {
+    const sourceIndex = order.findIndex((session) => session.id === draggedId);
+    if (sourceIndex < 0) return null;
+    const slot = Math.min(Math.max(targetIndex, 0), order.length - 1);
+    if (slot === sourceIndex) return null; // no movement: no request, no reorder
+    const without = [...order.slice(0, sourceIndex), ...order.slice(sourceIndex + 1)];
+    // Past the end of the reduced array means "append", i.e. no beforeSessionId.
+    const follower = slot >= without.length ? undefined : without[slot];
+    const next = [...without];
+    next.splice(slot, 0, order[sourceIndex]);
+    return { follower, next };
+  }
+  /** Reorder the simulated list so the preview shows the same result the host would. */
+  function applyReorder(s, groupId, draggedId, targetIndex) {
+    const order = visibleOrder(s, groupId);
+    const moved = moveSession(order, draggedId, targetIndex);
+    if (moved === null) return null;
+    const { follower, next } = moved;
+    // Write the group's new order back into the sample array, keeping the slots
+    // the group already occupied so other hosts' rows stay where they were.
+    const groupIds = new Set(order.map((session) => session.id));
+    const slots = s.sessions.map((session, index) => (groupIds.has(session.id) ? index : -1)).filter((index) => index >= 0);
+    const rewritten = [...s.sessions];
+    slots.forEach((slot, position) => { rewritten[slot] = next[position]; });
+    s.sessions = rewritten;
+    // `undefined` means "no beforeSessionId", i.e. the row is now last in its
+    // container — which is also how a no-op is expressed, but a no-op returns
+    // early above, so reaching here with `undefined` really is the group's end.
+    return `已移动到「${follower === undefined ? "分组末尾" : follower.title}」之前`;
   }
   function conversation(s) {
     const selected = s.sessions.find((session) => session.id === s.route);
@@ -364,7 +634,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     root.setAttribute("style", Object.entries(palette).map(([key, value]) => `--${key}:${value}`).join(";") + `;--bottomClearance:${s.route ? s.metricsExpanded ? 355 : 225 : 175}px`);
     root.setAttribute("aria-label", `${s.mode === "dark" ? "深色" : "浅色"} Codex 模拟预览`);
     const selected = s.sessions.find((session) => session.id === s.route);
-    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<span class="title-avatar" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span>` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["NOMIT", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>`}${s.state === "connected" && !s.route ? workspaceRail(s) : ""}${s.route ? `<div class="metrics-header">${metricPanel(s)}</div>${activity.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
+    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar${s.route ? " is-chat" : ""}">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<span class="title-avatar is-chat" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span>${contextChip(s)}` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["NOMIT", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>`}${s.route ? `${progressStrip(s)}${activity.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
     root.style.setProperty("--bottomClearance", `${Math.ceil(root.querySelector(".composer-wrap").getBoundingClientRect().height) + 20}px`);
     root.querySelector(".scroll").scrollTop = scrollTop;
     const caption = root.parentElement.querySelector(".caption");
@@ -394,6 +664,54 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
       case "workspaces": case "models": case "reasoning": case "permissions":
         if (s.state !== "connected") { notify(root, "请先连接模拟电脑；此预览不会调用真实接口。"); return; }
         s.selectionQuery = ""; s.overlay = kind; break;
+      case "filter":
+        s.overlay = "filter"; break;
+      case "archived-filter": {
+        if (!archivedFilterOptions.some((option) => option.mode === value)) return;
+        // Like the other list pickers the sheet stays open, so the list behind it
+        // can be compared across modes before the user closes it.
+        s.archivedFilter = value;
+        s.overlay = "filter";
+        break;
+      }
+      case "group": {
+        if (!hostGroups(s).some((group) => group.id === value)) return;
+        s.collapsedGroups = { ...s.collapsedGroups, [value]: !s.collapsedGroups[value] };
+        break;
+      }
+      case "workspace-pick": {
+        if (value !== "ungrouped" && !hostWorkspaces(s).some((workspace) => workspace.id === value)) return;
+        s.currentWorkspaceId = value;
+        notify(root, `当前工作区：${workspaceName(s, value)}。列表与新会话同步使用此工作区，已有会话不会迁移。`);
+        return;
+      }
+      case "session-menu": {
+        if (!s.sessions.some((session) => session.id === value)) return;
+        s.menuSessionId = value; s.overlay = "session-menu"; break;
+      }
+      case "menu-pin":
+      case "menu-rename":
+      case "menu-fork":
+      case "menu-archive": {
+        const target = s.sessions.find((session) => session.id === s.menuSessionId);
+        if (!target) { s.overlay = null; return; }
+        s.overlay = null;
+        if (kind === "menu-pin") {
+          target.pinned = !target.pinned;
+          notify(root, target.pinned ? "模拟置顶：电脑端会把它排到列表顶部。" : "模拟取消置顶：回到常规顺序。");
+          return;
+        }
+        if (kind === "menu-rename") { notify(root, "模拟重命名：真实 App 中会打开重命名面板。"); return; }
+        if (kind === "menu-fork") { notify(root, "模拟分叉：电脑端会复制出一个新会话。"); return; }
+        target.archived = !target.archived;
+        if (target.archived && target.running) {
+          target.running = false;
+          notify(root, "模拟归档：已先停止运行中的回合与后台任务。");
+          return;
+        }
+        notify(root, target.archived ? "模拟归档：移入归档，可在此处取消。" : "模拟取消归档：重新出现在常规列表。");
+        return;
+      }
       case "new-presets":
         s.selectionQuery = ""; s.overlay = "new-presets"; break;
       case "workspace-select":
@@ -423,6 +741,8 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
         s.permissionId = s.pendingPermissionId; s.pendingPermissionId = null; s.overlay = null;
         notify(root, "已切换模拟权限预设；未修改真实电脑的沙箱或审批策略。"); return;
       case "metrics": s.metricsExpanded = !s.metricsExpanded; break;
+      case "progress": s.progressExpanded = !s.progressExpanded; break;
+      case "rename": s.overlay = null; notify(root, "模拟重命名：真实 App 中会打开重命名面板。"); return;
       case "menu": case "quick": case "commands": case "pair": case "settings": case "pending": s.overlay = kind; break;
       case "close": s.overlay = null; break;
       case "scope":
@@ -438,13 +758,13 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
       case "search": s.route = null; s.search = !s.search; break;
       case "search-close": s.search = false; s.query = ""; break;
       case "theme": s.mode = value; s.overlay = null; break;
-      case "session": s.route = value; s.messages = []; s.search = false; s.metricsExpanded = false; break;
-      case "back": s.route = null; break;
+      case "session": s.route = value; s.messages = []; s.search = false; s.metricsExpanded = false; s.progressExpanded = false; break;
+      case "back": s.route = null; s.metricsExpanded = false; s.progressExpanded = false; break;
       case "session-info": notify(root, "当前是模拟会话，仅用于交互预览。"); return;
       case "new":
         s.overlay = null;
         if (s.state !== "connected") { notify(root, "请先选择已连接状态，或点击设备模拟连接。"); return; }
-        s.route = "new"; s.messages = []; s.newWorkspaceId = currentWorkspace(s); s.newPresetId = newSessionPreset(s); s.metricsExpanded = false; break;
+        s.route = "new"; s.messages = []; s.newWorkspaceId = currentWorkspace(s); s.newPresetId = newSessionPreset(s); s.metricsExpanded = false; s.progressExpanded = false; break;
       case "approve": case "reject":
         s.pending = false; s.overlay = null; notify(root, kind === "approve" ? "模拟审批：已选择允许一次，未发送到电脑。" : "模拟审批：已选择拒绝，未发送到电脑。"); return;
       case "preset": s.draft = value; s.overlay = null; break;
@@ -463,11 +783,17 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     container.innerHTML = modes.map((mode) => `<div><div class="caption">${mode === "dark" ? "深色模式 / DARK" : "浅色模式 / LIGHT"}</div><section class="phone" data-phone="${mode}"></section></div>`).join("");
     container.querySelectorAll("[data-phone]").forEach((root) => {
       phones.set(root, fresh(root.dataset.phone));
+      const drag = createDragController(root);
+      dragControllers.set(root, drag);
       render(root);
       root.addEventListener("click", (event) => {
         const target = event.target.closest("[data-action]");
-        if (target && root.contains(target)) action(root, target.dataset.action);
+        if (!target || !root.contains(target)) return;
+        // A completed drag must not also open the session menu.
+        if (drag.suppressClick && target.classList.contains("grip")) { event.preventDefault(); return; }
+        action(root, target.dataset.action);
       });
+      drag.attach();
       root.addEventListener("input", (event) => {
         const s = phones.get(root);
         if (event.target.matches("[data-selection-search]")) {
@@ -494,7 +820,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
         const content = s.draft.trim();
         if (!attachments.canSend(s)) return;
         if (s.state !== "connected") { notify(root, "电脑未连接。此预览不会发送真实指令。"); return; }
-        if (!s.route) { s.route = "new"; s.messages = []; s.newWorkspaceId = currentWorkspace(s); s.newPresetId = newSessionPreset(s); s.metricsExpanded = false; }
+        if (!s.route) { s.route = "new"; s.messages = []; s.newWorkspaceId = currentWorkspace(s); s.newPresetId = newSessionPreset(s); s.metricsExpanded = false; s.progressExpanded = false; }
         const selectedAttachments = attachments.take(s);
         s.messages.push({ user: true, text: content, attachments: selectedAttachments }, { user: false, text: "模拟回复：已展示这条消息及附件，未上传或发送到真实电脑。" });
         s.draft = "";

@@ -1,0 +1,165 @@
+/**
+ * Pure rules for the home screen's session organisation surface
+ * (docs/handoff/2026-10-21-session-organization.md §4.3, §4.4).
+ *
+ * Kept free of React / React Native imports — like `view-model.ts` and
+ * `store/logic.ts` — so the archived-filter menu, the reorder gate and the
+ * drop-target derivation can be unit tested with `node --test`.
+ *
+ * The bridge owns persistence and ordering; this module only decides what the
+ * UI offers and which `beforeSessionId` a drop means.
+ */
+import type { ArchivedFilter, SessionSummary } from "@dsh-mobile/protocol";
+
+/** One row of the 「筛选会话」 sheet. */
+export interface ArchivedFilterOption {
+  mode: ArchivedFilter;
+  /** Sheet row title; the default (hide) row is the short form. */
+  label: string;
+  /** Backwards-compatible alias of {@link label}. */
+  title: string;
+}
+
+/**
+ * The three archive-visibility modes, in sheet order (reference screenshot 二).
+ *
+ * `hide` is the default and keeps v1 behaviour, so it is also the only row whose
+ * label needs no parenthetical explanation.
+ */
+export const ARCHIVED_FILTER_OPTIONS: readonly ArchivedFilterOption[] = [
+  { mode: "hide", label: "隐藏已归档", title: "隐藏已归档" },
+  { mode: "show", label: "全部对话（显示已归档）", title: "全部对话（显示已归档）" },
+  { mode: "only", label: "仅显示已归档", title: "仅显示已归档" },
+];
+
+/** Label for one mode; unknown modes fall back to the `hide` copy. */
+export function archivedFilterLabel(mode: ArchivedFilter): string {
+  return ARCHIVED_FILTER_OPTIONS.find((option) => option.mode === mode)?.label ?? "隐藏已归档";
+}
+
+/** The sheet row title for one mode, with no parenthetical shortening. */
+export function archivedFilterRawLabel(mode: ArchivedFilter): string {
+  return ARCHIVED_FILTER_OPTIONS.find((option) => option.mode === mode)?.title ?? "隐藏已归档";
+}
+
+/** Whether the selected row has no effect (no trailing status dot in the header). */
+export function isDefaultArchivedFilter(mode: ArchivedFilter): boolean {
+  return mode === "hide";
+}
+
+/**
+ * Whether the dragged row may be dropped on `groupKey`.
+ *
+ * Drag is confined to one workspace group, and a drop into the Ungrouped bucket
+ * is allowed: the bridge stores manual order for it under its own container.
+ */
+export function canDropIntoGroup(sourceGroupKey: string, groupKey: string): boolean {
+  return sourceGroupKey === groupKey;
+}
+
+/**
+ * Final index the dragged row should occupy after a drop that carries it `dRow`
+ * rows down (positive) or up (negative) from `sourceIndex`.
+ *
+ * "Final index" is the index in the list *after* the move, so a one-row downward
+ * drag lands on `sourceIndex + 1` (starting from `[a,b,c,d]`, dragging `a` one row
+ * down yields `[b,a,c,d]`, where `a` sits at index 1). `dropBeforeSessionId` reads
+ * this argument with exactly that meaning.
+ *
+ * The result is clamped to the group: dragging past either end parks the row on
+ * the first/last slot instead of reporting an out-of-range target.
+ */
+export function dropTargetIndex(sourceIndex: number, dRow: number, count: number): number {
+  if (count <= 0) return 0;
+  const raw = sourceIndex + Math.trunc(dRow);
+  return Math.min(count - 1, Math.max(0, raw));
+}
+
+/**
+ * The `beforeSessionId` a drop means, or `undefined` when the drop changes nothing.
+ *
+ * `ordered` is the group's current order *including* the dragged row, and
+ * `targetIndex` is the **final index** the row should occupy (see
+ * {@link dropTargetIndex}): replaying the returned follower leaves the row exactly
+ * there.
+ *
+ * The row is removed first and then inserted at index `targetIndex` of the reduced
+ * array — no direction-dependent adjustment. Inserting *before* `ordered[targetIndex]`
+ * is what lands the row on final index `targetIndex`, because removing it already
+ * shifted the rows below it left by one.
+ *
+ * An insertion point at or past the end of the reduced array means the row lands at
+ * the group's end, which the protocol expresses by omitting `beforeSessionId`: the
+ * same `undefined` a no-op returns, because reordering onto the current position is
+ * not a change. Callers that need to tell the two apart compare `targetIndex` with
+ * the row's current index (as `handleDragEnd` does) before calling the host.
+ */
+export function dropBeforeSessionId(
+  ordered: ReadonlyArray<string>,
+  draggedSessionId: string,
+  targetIndex: number,
+): string | undefined {
+  const sourceIndex = ordered.indexOf(draggedSessionId);
+  if (sourceIndex < 0) return undefined;
+  const slot = Math.min(Math.max(targetIndex, 0), ordered.length - 1);
+  // Dropping onto the slot the row already occupies changes nothing.
+  if (slot === sourceIndex) return undefined;
+  const without = [...ordered.slice(0, sourceIndex), ...ordered.slice(sourceIndex + 1)];
+  // `slot` indexes the original array: inserting before `ordered[slot]` puts the
+  // row at final index `slot` after the removal shifted things left.
+  const insertAt = slot;
+  if (insertAt >= without.length) return undefined; // end of the group
+  const follower = without[insertAt];
+  if (follower === undefined || follower === draggedSessionId) return undefined;
+  return follower;
+}
+
+/**
+ * Whether long-press reorder is offered for the whole list.
+ *
+ * The host must advertise `session/reorder`; an active search result keeps the
+ * upstream relevance order (`session/search` never re-sorts), so dragging is
+ * disabled while a query is present.
+ *
+ * This gates **dragging only**. The grip itself stays visible because it is also
+ * the session menu's only entry point, so pin/rename/fork/archive stay reachable
+ * while searching (T5-F3).
+ */
+export function canReorderGroup(options: {
+  reorderCapability: boolean;
+  searching: boolean;
+}): boolean {
+  return options.reorderCapability && !options.searching;
+}
+
+/** Whether the pin/unpin row is offered for this session. */
+export function canPinSession(options: { pinCapability: boolean }): boolean {
+  return options.pinCapability;
+}
+
+/** Whether the archive/unarchive row is offered for this session. */
+export function canArchiveSession(options: { archiveCapability: boolean }): boolean {
+  return options.archiveCapability;
+}
+
+/**
+ * Whether the 「筛选会话」 button is shown at all.
+ *
+ * A host that advertises no archive collection (no `workspace/list`) has no
+ * archived rows to filter, so the control is hidden rather than shown inert.
+ */
+export function showArchivedFilterButton(options: { workspacesAvailable: boolean }): boolean {
+  return options.workspacesAvailable;
+}
+
+/**
+ * Whether a row must render as archived (dimmed title + 「已归档」 badge).
+ *
+ * Deliberately independent of {@link ArchivedFilter}: the flag is a property of
+ * the row itself. If a filter switch fails and the host keeps serving the rows it
+ * returned for the previous mode, those stale archived rows must still be marked
+ * as archived rather than passing for ordinary sessions (T5-F2).
+ */
+export function isArchivedSession(session: Pick<SessionSummary, "archived">): boolean {
+  return session.archived === true;
+}

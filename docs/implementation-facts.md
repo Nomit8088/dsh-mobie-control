@@ -677,8 +677,18 @@ if (workspace !== void 0) await workspace.attachSession(sessionId); // :776
 | M11 | 主题 token 名是 `--dsw-alias-*`：`label-primary/secondary/tertiary`、`bg-layer-1/2/3`、`bg-base`、`border-l1/l2`、`button-primary-fill`、`label-primary-inverted`、`state-error-primary`。**不存在** `--dsw-alias-fill-l1/l2`、`state-business-primary`、`text-primary`——写错不会报错，只是回退到 fallback（深色主题下可能变成白底白字） | ✅已运行验证 | 在运行中的 Web 里枚举 514 个自定义属性并逐个取 `getComputedStyle`；本项目首版用了错名导致输入框文字不可见，改真实 token 后修复 |
 | M12 | 挂载 `dsh-settings` 的页面才有配置页；profile 必须含 `@deepseek-ai/dsh-base`（`dsh-settings` + `dsh-client-ui-plugin-manager` 都在 base；仅 base 的 profile 缺 `webServer/connection`，bridge 会停在 `pending (waiting for services)`） | ✅已运行验证 | 临时 profile 只加 base + bridge → `pending`；换成 web profile 后正常 |
 
-## N. 附件发送事实核实（2026-10-21，S14/S15 提前实现）
+### M13–M18 · 宿主可见性与 Web 路由（2026-10-22 补充，修「启用插件后不知道去哪扫码」）
 
+| # | 事实 | 状态 | 证据 |
+|---|---|---|---|
+| M13 | `ctx.logger.info` 在 `dsh web` 里**没有任何可见出口**：cordis 的 `LoggerService` 默认只注册一个"进内存 buffer"的 exporter（`bufferSize: 1e3`），`dsh-app-boot` 的启动 exporter 是 `levels: { default: 2 }`——只收 warn/error。**因此任何"启动日志打印一次"的 info 提示用户都看不到**，必须用 `console.log`（`dsh web:` 自己就是 console.log） | ✅源码确认 + ✅已运行验证 | `cordis/lib/index.js:582-600`（默认 exporter）、`dsh-app-boot/lib/index.js:4512`（`levels: { default: 2 }`）；本项目旧代码的 admin URL 提示从未出现，改 `console.log` 后两行都出现在 stdout |
+| M14 | Web 插件共享同一个 origin 时，从 GUI 页面 `fetch('/<prefix>/...')` 会自动带浏览器会话 cookie，无需额外凭据；新增业务页面应挂在 Host 的 `webServer` 上（`kind:'prefix'`），路由冲突会**同步抛错**（`webserver: duplicate prefix route "..."`），便于启动期发现 | ✅源码确认 + ✅已运行验证 | `dsh-host-webserver/lib/index.js:326-334`；headless Edge 内 `fetch('/mobile-bridge/pair')` → 200 |
+| M15 | `connection.authorizeIndex(req,res,secure)` **只在 pathname 恰好为 `/` 时**才用 `?token=` 铸造 cookie 并 303 到 `./`；其它路径上它仅**校验**已有 cookie，失败即 401（正文 `dsh web authentication required; reopen the URL printed by dsh web.`）。所以子路径页面拿不到"换 cookie"能力，必须先经 `/` 登录 | ✅源码确认 + ✅已运行验证 | `dsh-client-connection/lib/index.js:458-498`；真实 `dsh web` 上 `/mobile-bridge/pair?token=…` 仍 401，先用 `/` 换 cookie 后 200 |
+| M16 | `connection.isAuthenticated(req,secure)` 是只读校验（不写响应、不铸造），适合"先看有没有会话"；cookie 名按 authority（`dsh-auth-<base64url(sha256(authority))>`）区分，属性含 `HttpOnly; SameSite=Strict; Path=/`，`Secure` 只在监听器自身为 TLS 时加 | ✅源码确认 | `dsh-client-connection/lib/index.js:335-352, 546-576` |
+| M17 | cordis 的 service 方法是**原型方法**，读 `this.exact/this.prefixes/this.secret` 等私有字段。把 `ctx.webServer.register` 取出来放进 `{ register }` 包装对象再调用会丢 `this` → `Cannot read properties of undefined (reading 'has')`。**必须传 service 对象本身**（或在取用时 `.bind(service)`） | ✅已运行验证 | 本项目实测：包装调用时 `start()` 只记一条 warn、路由静默缺失；改传真实 service 后 `/mobile-bridge/pair` 200 |
+| M18 | 一个可选服务（`adminPort` 监听）失败**不得**让整个插件 `start()` 抛出：抛出后同一函数里后续注册（Web 路由、配对码签发）全部跳过，且 info 日志不可见 → 表现为"插件装了但什么都没发生"。正确做法是局部 try/catch + `ctx.logger.error`（error 级**能**出现在启动报告里） | ✅已运行验证 | 隔离环境里 `adminPort` 被残留 probe 占用 → 旧代码整体失败（无 GUI 页、无配对码）；加 try/catch 后 admin 报错但 GUI 路由与配对码正常 |
+
+## N. 附件发送事实核实（2026-10-21，S14/S15 提前实现）
 > 起因：手机端「+」要改成拍照/相册/文件并真正发到电脑端。核实对象仍是本机 DSH **0.2.1-rc.2**
 > 安装包（`C:\Users\nomit\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\node_modules\@deepseek-ai\`）
 > 与真实 `dsh` + bridge 进程。

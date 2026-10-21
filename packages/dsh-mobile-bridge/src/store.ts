@@ -74,6 +74,19 @@ export interface StoreData {
   bindings: Record<string, StoredBinding>;
   pairings: Record<string, StoredPairing>;
   hostBootCount: number;
+  /**
+   * Bridge-owned manual session order per container (docs/protocol.md §5.8.4),
+   * keyed by workspaceId or the `__ungrouped__` sentinel, and holding the
+   * complete membership order the user dragged into place.
+   *
+   * DSH's own list is ordered by `updatedAt` and `WorkspaceView.sessionIds`
+   * supplies membership rather than display order, so the phone's drag order has
+   * no host-side home and lives here instead. Absent in stores written before
+   * this feature; readers treat a missing map as "no manual order anywhere" and
+   * `STORE_VERSION` is unchanged on purpose, so an older bridge can still read
+   * the file it never wrote.
+   */
+  manualOrders?: Record<string, string[]>;
 }
 
 export interface StoreOptions {

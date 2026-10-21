@@ -41,9 +41,13 @@ export interface SessionGroup {
 /**
  * Group sessions by Workspace.
  *
- * Order follows `workspace/list.items` (registry order, §5.8.1) with the
- * Ungrouped bucket last — matching the desktop's grouping surface. Within a
- * group the incoming order is preserved (the bridge sorts by activity).
+ * GROUP order follows `workspace/list.items` (registry order, §5.8.1) with the
+ * Ungrouped bucket last — matching the desktop's grouping surface. This governs
+ * only the order of the group headers: within a group the incoming order is
+ * preserved verbatim. That incoming order is the bridge's own projection
+ * (pinned first, then upstream activity order, overridden by the bridge's saved
+ * manual order — handoff §2.2), NOT the registry's `sessionIds` array order,
+ * which is membership only and is not a display order on any surface.
  *
  * Sessions whose `workspaceId` is not in the list still appear, under Ungrouped:
  * a stale membership must never make a session disappear from the UI.

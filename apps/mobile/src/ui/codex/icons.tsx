@@ -584,3 +584,88 @@ export function ChevronLeftIcon({ size = 14, color, style }: IconProps) {
     </View>
   );
 }
+
+/** Six-dot grip: the session card's drag handle. */
+export function GripIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "tertiary");
+  const dot = Math.max(2, size * 0.16);
+  return (
+    <View style={[{ width: size * 0.72, height: size, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }, style]}>
+      {[0, 1].map((column) => (
+        <View key={column} style={{ height: size, justifyContent: "space-between" }}>
+          {[0, 1, 2].map((row) => (
+            <View key={row} style={{ width: dot, height: dot, borderRadius: dot / 2, backgroundColor: ink }} />
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/** Archive box: lid, body and a slot. Used by the 「筛选会话」 control. */
+export function ArchiveIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.5, size * 0.095);
+  const lidHeight = size * 0.2;
+  const bodyWidth = size * 0.78;
+  const bodyHeight = size * 0.62;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ width: size, height: lidHeight, borderWidth: stroke, borderColor: ink, borderRadius: size * 0.1 }} />
+      <View
+        style={{
+          width: bodyWidth,
+          height: bodyHeight,
+          borderWidth: stroke,
+          borderTopWidth: 0,
+          borderColor: ink,
+          borderBottomLeftRadius: size * 0.12,
+          borderBottomRightRadius: size * 0.12,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <View style={{ width: size * 0.34, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+      </View>
+    </View>
+  );
+}
+
+/** Pin: a slanted needle over a rounded head. */
+export function PinIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.1);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: size * 0.44,
+          height: size * 0.44,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderRadius: size * 0.14,
+          transform: [{ rotate: "45deg" }],
+          marginBottom: size * 0.1,
+        }}
+      />
+      <View style={{ position: "absolute", bottom: 0, width: stroke, height: size * 0.42, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** Fork: one line splitting into two. */
+export function ForkIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.1);
+  const arm = size * 0.36;
+  const forkY = size * 0.46;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ position: "absolute", top: 0, width: stroke, height: forkY, borderRadius: stroke, backgroundColor: ink }} />
+      <View style={{ position: "absolute", top: forkY, left: 0, width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "-40deg" }] }} />
+      <View style={{ position: "absolute", top: forkY, right: 0, width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "40deg" }] }} />
+      <View style={{ position: "absolute", top: forkY + arm * 0.6, left: size * 0.1, width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
+      <View style={{ position: "absolute", top: forkY + arm * 0.6, right: size * 0.1, width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}

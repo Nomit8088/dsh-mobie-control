@@ -1,3 +1,4 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
 export interface BridgeContext {
@@ -5,11 +6,27 @@ export interface BridgeContext {
     userQuestions: {
         answer(agent: unknown, callId: string, answer: unknown): boolean;
     };
+    /**
+     * The Host's HTTP carrier. `register`/`protocol` are read structurally and
+     * stay optional: a headless profile composes a web server with neither, and
+     * the in-GUI pages are then simply not registered — the loopback admin
+     * listener still works, so nothing becomes unreachable.
+     */
     webServer: {
         getOrigin(): string;
+        protocol?: "http:" | "https:";
+        register?(route: {
+            kind: "exact" | "prefix";
+            path: string;
+            handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>;
+        }): () => void;
     };
     connection: {
         authenticatedUrl(baseUrl: string): string;
+        /** Verifies an existing browser session cookie; absent on non-browser hosts. */
+        isAuthenticated?(request: IncomingMessage, secure?: boolean): boolean;
+        /** Mints/verifies the browser session cookie; absent on non-browser hosts. */
+        authorizeIndex?(request: IncomingMessage, response: ServerResponse, secure?: boolean): boolean;
     };
     logger: {
         info(message: string): void;
@@ -52,6 +69,7 @@ export declare class Bridge {
     private wsUrl;
     private maintenanceTimer;
     private ownerRetryTimer;
+    private shutdownDisposers;
     private stopped;
     private started;
     private readonly recentLogs;
@@ -112,5 +130,21 @@ export declare class Bridge {
     private adminBindings;
     private adminRevoke;
     private log;
+    /**
+     * Print an operator-facing line to the process stdout.
+     *
+     * `ctx.logger.info` is invisible in a default `dsh web` run (cordis buffers it
+     * and app-boot only surfaces warn/error), so anything the user is expected to
+     * read — above all the entry point they cannot otherwise discover — must go
+     * through `console.log`, the same way `dsh web:` announces its own URL.
+     */
+    private announce;
+    /**
+     * Serve the pairing and device pages from the DSH Web server, so the GUI has
+     * an entry point a user can actually click (see web-pages.ts for why). Both
+     * halves are optional: without a route registry or the browser-session guard
+     * the plugin keeps working through the loopback admin listener alone.
+     */
+    private registerGuiPages;
     stop(): Promise<void>;
 }

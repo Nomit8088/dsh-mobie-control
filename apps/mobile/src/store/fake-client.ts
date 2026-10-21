@@ -27,6 +27,7 @@ import { deviceCryptoStub, pairingApiStub } from "./fakes.ts";
 import type {
   AnswerValue,
   ApprovalRequestFrame,
+  ArchivedFilter,
   AssistantFrame,
   AssistantInnerFrame,
   BindingRevokedFrame,
@@ -79,6 +80,11 @@ export interface FakeClientOptions {
   workspaceCapability?: boolean;
   workspaces?: WorkspaceSummary[];
   archivedSessionIds?: string[];
+  /**
+   * Pin set projected by `workspace/list`. Undefined models an older host that
+   * exposes no pin set at all (the phone must then hide every pin affordance).
+   */
+  pinnedSessionIds?: string[];
   defaultWorkspaceId?: string;
   capabilities?: string[];
   controlCatalog?: ControlCatalog | null;
@@ -96,6 +102,16 @@ export interface FakeClientOptions {
   activity?: Record<string, MethodValueMap["session/activity"]>;
   subagentHistories?: Record<string, MethodValueMap["session/activity/history"]>;
   jobOutputs?: Record<string, MethodValueMap["session/job/output"]>;
+  /**
+   * Session ids the fake host reports as running (`session.running`). Archiving
+   * one without `stopActivity` is refused with `session/active`, exactly like
+   * the host verb (§1.4).
+   */
+  organizationSessionActive?: string[];
+  /** Thrown by every organization mutation (archive/unarchive/pin/unpin/reorder). */
+  failOrganization?: Error;
+  /** Thrown by `forkSession` only. */
+  failFork?: Error;
 }
 
 export interface FakeClient extends AppClient {
@@ -116,13 +132,23 @@ export interface FakeClient extends AppClient {
   sessionSettings(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
   sessionProjections(sessionId: string): Promise<ProjectionValue>;
+  /** Session organization (protocol §5.8.2/§5.8.4); mutates the fake host sets. */
+  archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<string[]>;
+  unarchiveSession(sessionId: string): Promise<string[]>;
+  pinSession(sessionId: string): Promise<string[]>;
+  unpinSession(sessionId: string): Promise<string[]>;
+  reorderSession(sessionId: string, beforeSessionId?: string): Promise<{ workspaceId: string; sessionIds: string[] }>;
+  forkSession(sessionId: string): Promise<{ sessionId: string }>;
   /** Replace the handler bag (the store calls this when available). */
   setEvents(events: ClientEvents): void;
   readonly calls: FakeCall[];
   readonly hosts: HostBinding[];
   setSessions(sessions: SessionSummary[]): void;
   /** Replace the workspace list (tests simulating a host-side add/remove). */
-  setWorkspaces(workspaces: WorkspaceSummary[], options?: { defaultWorkspaceId?: string; archivedSessionIds?: string[] }): void;
+  setWorkspaces(
+    workspaces: WorkspaceSummary[],
+    options?: { defaultWorkspaceId?: string; archivedSessionIds?: string[]; pinnedSessionIds?: string[] },
+  ): void;
   setPending(items: PendingItem[], revision?: number): void;
   /** Flip send failure for retry-semantics tests. */
   setFailSend(error: Error | undefined): void;
@@ -210,6 +236,27 @@ export function makeFakeSession(overrides: Partial<SessionSummary> & { sessionId
   return { title: "会话 " + overrides.sessionId, running: false, updatedAt: 1_760_000_000_000, ...overrides };
 }
 
+/**
+ * Simplified bridge projection (protocol §2.2): pinned sessions first in pin
+ * order (most recently pinned first), then everything else in upstream order.
+ * Sessions with no pin set keep the upstream order untouched.
+ */
+function sortedSessionList<Row>(
+  rows: readonly Row[],
+  pinnedSessionIds: readonly string[] | undefined,
+  sessionIdOf: (row: Row) => string,
+): Row[] {
+  if (pinnedSessionIds === undefined || pinnedSessionIds.length === 0) return [...rows];
+  const byId = new Map(rows.map((row) => [sessionIdOf(row), row]));
+  const pinned: Row[] = [];
+  for (const sessionId of pinnedSessionIds) {
+    const row = byId.get(sessionId);
+    if (row !== undefined && !pinned.includes(row)) pinned.push(row);
+  }
+  const pinnedSet = new Set(pinned);
+  return [...pinned, ...rows.filter((row) => !pinnedSet.has(row))];
+}
+
 function emptyEvents(): ClientEvents {
   return {
     onPhase: () => undefined,
@@ -255,6 +302,8 @@ export class FakeClientImpl implements FakeClient {
   private readonly workspaceCapability: boolean;
   private workspaceList: WorkspaceSummary[];
   private archivedSessionIds: string[];
+  private pinnedSessionIds: string[] | undefined;
+  private runningSessionIds: Set<string>;
   private defaultWorkspaceId: string | undefined;
   private hostList: HostBinding[];
   private sessionList: SessionSummary[];
@@ -282,6 +331,8 @@ export class FakeClientImpl implements FakeClient {
     this.workspaceCapability = options.workspaceCapability ?? true;
     this.workspaceList = options.workspaces ?? [];
     this.archivedSessionIds = options.archivedSessionIds ?? [];
+    this.pinnedSessionIds = options.pinnedSessionIds;
+    this.runningSessionIds = new Set(options.organizationSessionActive ?? []);
     this.defaultWorkspaceId = options.defaultWorkspaceId;
     this.hostList = options.hosts ?? [];
     this.sessionList = options.sessions ?? [];
@@ -309,10 +360,14 @@ export class FakeClientImpl implements FakeClient {
   }
 
   /** Replace the workspace list (tests simulating a host-side add/remove). */
-  setWorkspaces(workspaces: WorkspaceSummary[], options: { defaultWorkspaceId?: string; archivedSessionIds?: string[] } = {}): void {
+  setWorkspaces(
+    workspaces: WorkspaceSummary[],
+    options: { defaultWorkspaceId?: string; archivedSessionIds?: string[]; pinnedSessionIds?: string[] } = {},
+  ): void {
     this.workspaceList = workspaces;
     if (options.defaultWorkspaceId !== undefined) this.defaultWorkspaceId = options.defaultWorkspaceId;
     if (options.archivedSessionIds !== undefined) this.archivedSessionIds = options.archivedSessionIds;
+    if (options.pinnedSessionIds !== undefined) this.pinnedSessionIds = options.pinnedSessionIds;
   }
 
   setPending(items: PendingItem[], revision?: number): void {
@@ -409,9 +464,40 @@ export class FakeClientImpl implements FakeClient {
 
   // -- sessions -----------------------------------------------------------
 
-  async refreshSessions(): Promise<SessionSummary[]> {
-    this.calls.push({ method: "refreshSessions", args: {} });
-    return [...this.sessionList];
+  /**
+   * `session/list` with the request's archived-row visibility (§5.8.2), so the
+   * store's filter plumbing is exercised end to end. Ordering is a simplified
+   * version of the bridge projection (§2.2): pinned sessions first in pin order,
+   * then the rest in insertion order.
+   */
+  private sessionListFor(archived: ArchivedFilter): SessionSummary[] {
+    const isArchived = (sessionId: string): boolean => this.archivedSessionIds.includes(sessionId);
+    const visible = this.sessionList.filter((session) => {
+      const archivedRow = isArchived(session.sessionId);
+      if (archived === "hide") return !archivedRow;
+      return archived === "only" ? archivedRow : true;
+    });
+    const ordered = sortedSessionList(visible, this.pinnedSessionIds, (session) => session.sessionId);
+    const pinnedSet = new Set(this.pinnedSessionIds ?? []);
+    return ordered.map((session) => {
+      const archivedRow = isArchived(session.sessionId);
+      return {
+        ...session,
+        // The real bridge omits `archived` for non-archived rows and only sets
+        // it to true when the row is in the archived set, so the double must do
+        // the same instead of fabricating `archived: false` (§1.1).
+        ...(archived === "hide" || !archivedRow ? {} : { archived: true as const }),
+        ...(this.pinnedSessionIds === undefined ? {} : { pinned: pinnedSet.has(session.sessionId) }),
+      };
+    });
+  }
+
+  async refreshSessions(options: { archived?: ArchivedFilter } = {}): Promise<SessionSummary[]> {
+    const archived = options.archived ?? "hide";
+    // Record the raw payload, not the normalized mode: tests assert on what a
+    // caller actually puts on the wire (an omitted `archived` stays omitted).
+    this.calls.push({ method: "refreshSessions", args: { ...options } });
+    return this.sessionListFor(archived);
   }
 
   async refreshWorkspaces(): Promise<WorkspaceListValue | null> {
@@ -421,6 +507,8 @@ export class FakeClientImpl implements FakeClient {
     return {
       items: [...this.workspaceList],
       archivedSessionIds: [...this.archivedSessionIds],
+      // §5.8.4: an absent pin set stays absent — never fabricate an empty array.
+      ...(this.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: [...this.pinnedSessionIds] }),
       ...(this.defaultWorkspaceId === undefined ? {} : { defaultWorkspaceId: this.defaultWorkspaceId }),
     };
   }
@@ -436,6 +524,14 @@ export class FakeClientImpl implements FakeClient {
       ...(this.attachmentCapability ? ["attachment"] : []),
       ...(this.fakeCatalog === null ? [] : ["control/catalog", "session/settings/get", "session/settings/update", "session/projections"]),
       ...(this.workspaceCapability ? ["workspace/list", "workspace/create", "workspace/rename", "workspace/remove"] : []),
+      "session/rename",
+      // Forks need no Workspace registry, so the fake always advertises it.
+      "session/fork",
+      // The five organization verbs are gated on the registry (§2.3): a host
+      // without one must not advertise them.
+      ...(this.workspaceCapability
+        ? ["session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder"]
+        : []),
     ])];
   }
   private requireCapability(cap: string): void {
@@ -501,6 +597,7 @@ export class FakeClientImpl implements FakeClient {
     if (this.failCreate !== undefined) throw this.failCreate;
     const sessionId = `s_created_${String(this.createdCounter + 1)}`;
     this.createdCounter += 1;
+    this.runningSessionIds.delete(sessionId);
     this.sessionList = [
       {
         sessionId,
@@ -675,6 +772,115 @@ export class FakeClientImpl implements FakeClient {
       session.sessionId === sessionId ? { ...session, title } : session,
     );
     return { title, seq: 1 };
+  }
+
+  // -- session organization (protocol §5.8.2/§5.8.4) ----------------------
+
+  private requireOrganization(): void {
+    this.requireCapability("workspace/list");
+  }
+
+  private organizationMutation(method: string, args: unknown): void {
+    this.calls.push({ method, args });
+    if (this.options.failOrganization !== undefined) throw this.options.failOrganization;
+  }
+
+  /** The session id a host would order/report; missing ids stay "not-found". */
+  private knownSession(sessionId: string): boolean {
+    return this.sessionList.some((session) => session.sessionId === sessionId);
+  }
+
+  private markStopped(sessionId: string): void {
+    this.runningSessionIds.delete(sessionId);
+    this.sessionList = this.sessionList.map((session) =>
+      session.sessionId === sessionId ? { ...session, running: false } : session,
+    );
+  }
+
+  async archiveSession(sessionId: string, options: { stopActivity?: boolean } = {}): Promise<string[]> {
+    this.requireOrganization();
+    this.organizationMutation("archiveSession", { sessionId, ...(options.stopActivity === true ? { stopActivity: true } : {}) });
+    if (!this.knownSession(sessionId)) throw new Error("session/not-found");
+    const running = this.runningSessionIds.has(sessionId);
+    if (running && options.stopActivity !== true) {
+      // §1.4: the host refuses unless the caller stops the activity in the same call.
+      throw Object.assign(new Error("session/active"), { code: "session/active" });
+    }
+    if (running) this.markStopped(sessionId);
+    if (!this.archivedSessionIds.includes(sessionId)) this.archivedSessionIds = [...this.archivedSessionIds, sessionId];
+    return [...this.archivedSessionIds];
+  }
+
+  async unarchiveSession(sessionId: string): Promise<string[]> {
+    this.requireOrganization();
+    this.organizationMutation("unarchiveSession", { sessionId });
+    if (!this.knownSession(sessionId)) throw new Error("session/not-found");
+    this.archivedSessionIds = this.archivedSessionIds.filter((id) => id !== sessionId);
+    return [...this.archivedSessionIds];
+  }
+
+  async pinSession(sessionId: string): Promise<string[]> {
+    this.requireOrganization();
+    this.organizationMutation("pinSession", { sessionId });
+    if (!this.knownSession(sessionId)) throw new Error("session/not-found");
+    // §5.8.4: most recently pinned first.
+    this.pinnedSessionIds = [sessionId, ...(this.pinnedSessionIds ?? []).filter((id) => id !== sessionId)];
+    return [...this.pinnedSessionIds];
+  }
+
+  async unpinSession(sessionId: string): Promise<string[]> {
+    this.requireOrganization();
+    this.organizationMutation("unpinSession", { sessionId });
+    if (!this.knownSession(sessionId)) throw new Error("session/not-found");
+    this.pinnedSessionIds = (this.pinnedSessionIds ?? []).filter((id) => id !== sessionId);
+    return [...this.pinnedSessionIds];
+  }
+
+  /**
+   * `session/reorder`. The container is the session's Workspace id, or the
+   * `"__ungrouped__"` sentinel — exactly the shape the bridge returns (§2.2).
+   */
+  async reorderSession(sessionId: string, beforeSessionId?: string): Promise<{ workspaceId: string; sessionIds: string[] }> {
+    this.requireOrganization();
+    this.organizationMutation("reorderSession", {
+      sessionId,
+      ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
+    });
+    const target = this.sessionList.find((session) => session.sessionId === sessionId);
+    if (target === undefined) throw new Error("session/not-found");
+    const workspaceId = target.workspaceId ?? "__ungrouped__";
+    const members = this.sessionList
+      .filter((session) => (session.workspaceId ?? "__ungrouped__") === workspaceId)
+      .map((session) => session.sessionId)
+      .filter((id) => id !== sessionId);
+    const before = beforeSessionId === undefined ? -1 : members.indexOf(beforeSessionId);
+    const insertAt = before === -1 ? members.length : before;
+    const ordered = [...members.slice(0, insertAt), sessionId, ...members.slice(insertAt)];
+    const byId = new Map(this.sessionList.map((session) => [session.sessionId, session]));
+    const rest = this.sessionList.filter((session) => !ordered.includes(session.sessionId));
+    const reordered = ordered.map((id) => byId.get(id)).filter((row): row is SessionSummary => row !== undefined);
+    this.sessionList = [...reordered, ...rest];
+    return { workspaceId, sessionIds: ordered };
+  }
+
+  async forkSession(sessionId: string): Promise<{ sessionId: string }> {
+    this.calls.push({ method: "forkSession", args: { sessionId } });
+    if (this.options.failFork !== undefined) throw this.options.failFork;
+    if (!this.knownSession(sessionId)) throw new Error("session/not-found");
+    const source = this.sessionList.find((session) => session.sessionId === sessionId);
+    this.createdCounter += 1;
+    const newSessionId = `s_fork_${String(this.createdCounter)}`;
+    this.sessionList = [
+      {
+        sessionId: newSessionId,
+        title: source?.title === undefined ? "分叉会话" : `${source.title}（分叉）`,
+        running: false,
+        updatedAt: this.now(),
+        ...(source?.workspaceId === undefined ? {} : { workspaceId: source.workspaceId }),
+      },
+      ...this.sessionList,
+    ];
+    return { sessionId: newSessionId };
   }
 
   async refreshGatewayPresence(hosts: HostBinding[]): Promise<GatewayHostPresence[]> {

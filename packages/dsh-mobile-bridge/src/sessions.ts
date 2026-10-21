@@ -13,6 +13,7 @@ import {
   encodeFrame,
   utf8,
   DEFAULT_LIMITS,
+  type ArchivedFilter,
   type AssistantInnerFrame,
   type EventFrame,
   type OutboundFrame,
@@ -64,10 +65,23 @@ export interface SessionServiceOptions {
    */
   workspaceOwnership?: () => Map<string, string>;
   /**
-   * Archived session ids hidden from the phone (protocol §5.8.2). Read-side only:
-   * v1 exposes no archive verb.
+   * Archived session ids as the host registry reports them (protocol §5.8.2).
+   * Authoritative for both the archived-row filter below and
+   * `SessionSummary.archived`. Absent when the host composes no registry: no
+   * session is then treated as archived.
    */
   archivedSessionIds?: () => readonly string[];
+  /**
+   * Registry-global pin set, most recently pinned first (protocol §5.8.4).
+   * `undefined` means the host exposes no pin set at all, which the phone must
+   * distinguish from an empty one; the summaries then carry no `pinned` flag.
+   */
+  pinnedSessionIds?: () => readonly string[] | undefined;
+  /**
+   * Bridge-owned manual session order (protocol §5.8.4). Absent only in hosts
+   * with no bridge store; the list then keeps pure upstream order.
+   */
+  manualOrder?: ManualOrderStore;
   /**
    * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). The subscribe
    * snapshot is fitted under this budget so an oversized session degrades into a
@@ -175,6 +189,127 @@ export function mapSessionSummary(row: Record<string, unknown>, workspaceId?: st
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(projections === undefined ? {} : { projections: projections as Record<string, unknown> }),
   };
+}
+
+/**
+ * Container key for sessions the workspace registry does not account
+ * (docs/protocol.md §5.8.4). These render under "Ungrouped"; they have no
+ * workspaceId, yet they still get a bridge-owned manual order of their own, so
+ * the sentinel is a first-class container id on the wire.
+ */
+export const UNGROUPED_CONTAINER_KEY = "__ungrouped__";
+
+/**
+ * Read/write port for the bridge-owned manual session order (protocol §5.8.4).
+ * bridge.ts implements it over `BridgeStore.manualOrders`, which keeps the
+ * ordering logic below free of storage concerns and directly unit-testable.
+ */
+export interface ManualOrderStore {
+  get(key: string): readonly string[] | undefined;
+  set(key: string, sessionIds: readonly string[]): Promise<void>;
+}
+
+/** The one container a session belongs to: its Workspace, or the ungrouped sentinel. */
+export function containerKeyFor(workspaceId: string | undefined): string {
+  return workspaceId ?? UNGROUPED_CONTAINER_KEY;
+}
+
+/**
+ * Effective display order of one container (protocol §5.8.4):
+ *
+ *   [...members the saved order does not know (upstream relative order), ...saved members still present]
+ *
+ * A session created after the user last dragged has no saved slot, so it
+ * surfaces first instead of being buried under an order that predates it. Ids
+ * that left the container are dropped, which is also what keeps a stale store
+ * from resurrecting a deleted session. The result holds exactly the same id
+ * multiset as `members`, so the caller can map it back onto the slots the
+ * container already occupies.
+ */
+export function effectiveContainerOrder(members: readonly string[], saved: readonly string[] | undefined): string[] {
+  if (saved === undefined || saved.length === 0) return [...members];
+  const savedIds = new Set(saved);
+  const remaining = new Map<string, number>();
+  for (const id of members) remaining.set(id, (remaining.get(id) ?? 0) + 1);
+  const out: string[] = [];
+  for (const id of members) if (!savedIds.has(id)) out.push(id);
+  for (const id of saved) {
+    const left = remaining.get(id) ?? 0;
+    if (left <= 0) continue;
+    out.push(id);
+    remaining.set(id, left - 1);
+  }
+  return out;
+}
+
+/**
+ * DOM-insertBefore-like move inside one container. `beforeSessionId` absent means
+ * "move to the end"; an anchor equal to the moved session is a no-op rather than
+ * an accidental move to the end.
+ */
+export function reorderContainer(members: readonly string[], sessionId: string, beforeSessionId: string | undefined): string[] {
+  if (beforeSessionId === sessionId) return [...members];
+  const without = members.filter((id) => id !== sessionId);
+  if (beforeSessionId === undefined) return [...without, sessionId];
+  const index = without.indexOf(beforeSessionId);
+  if (index === -1) return [...without, sessionId];
+  return [...without.slice(0, index), sessionId, ...without.slice(index)];
+}
+
+/**
+ * `session/list` order projection (protocol §5.8.2):
+ *
+ *  1. pinned sessions first, in `pinnedSessionIds` order (most recently pinned first);
+ *  2. every other session keeps its upstream position — the bridge never re-sorts
+ *     the host list, because DSH orders sessions by `updatedAt` and a
+ *     registry-order projection would flip the phone to "oldest created first";
+ *  3. a saved manual order permutes the members of its own container *within the
+ *     slots that container already occupies*, so containers without a saved order
+ *     — and hosts that never dragged anything — come out in upstream order.
+ */
+export function projectSessionOrder(
+  items: readonly SessionSummary[],
+  pinnedSessionIds: readonly string[] | undefined,
+  savedOrders?: Record<string, readonly string[]> | undefined,
+): SessionSummary[] {
+  const byId = new Map<string, SessionSummary>();
+  for (const item of items) if (!byId.has(item.sessionId)) byId.set(item.sessionId, item);
+  const pinned: SessionSummary[] = [];
+  const placed = new Set<string>();
+  for (const sessionId of pinnedSessionIds ?? []) {
+    if (placed.has(sessionId)) continue;
+    const item = byId.get(sessionId);
+    if (item === undefined) continue;
+    placed.add(sessionId);
+    pinned.push(item);
+  }
+  const rest = items.filter((item) => !placed.has(item.sessionId));
+  if (savedOrders === undefined || Object.keys(savedOrders).length === 0) return [...pinned, ...rest];
+  // The slots each container holds in the upstream remainder, in upstream order.
+  const slots = new Map<string, number[]>();
+  for (let index = 0; index < rest.length; index += 1) {
+    const key = containerKeyFor(rest[index].workspaceId);
+    const bucket = slots.get(key);
+    if (bucket === undefined) slots.set(key, [index]);
+    else bucket.push(index);
+  }
+  const projected = [...rest];
+  for (const [key, positions] of slots) {
+    const saved = savedOrders[key];
+    if (saved === undefined) continue;
+    const members = positions.map((position) => rest[position]);
+    const ordered = effectiveContainerOrder(members.map((item) => item.sessionId), saved);
+    const pool = new Map<string, SessionSummary[]>();
+    for (const item of members) {
+      const bucket = pool.get(item.sessionId);
+      if (bucket === undefined) pool.set(item.sessionId, [item]);
+      else bucket.push(item);
+    }
+    for (let offset = 0; offset < ordered.length; offset += 1) {
+      projected[positions[offset]] = pool.get(ordered[offset])!.shift()!;
+    }
+  }
+  return [...pinned, ...projected];
 }
 
 /** Recursively cap long string leaves so one event frame stays under the wire limit. */
@@ -412,44 +547,101 @@ export class SessionService {
     return Math.max(16 * 1024, Math.floor(limit * 0.95));
   }
 
-  /** Sessions hidden from the phone: archived plus subagent children (protocol §5.8.2). */
-  private isVisible(summary: SessionSummary): boolean {
-    if (summary.origin === "subagent") return false;
-    const archived = this.options.archivedSessionIds?.();
-    if (archived !== undefined && archived.includes(summary.sessionId)) return false;
-    return true;
+  /** The archive set the host reports for this call (protocol §5.8.2). */
+  private archivedSet(): readonly string[] {
+    return this.options.archivedSessionIds?.() ?? [];
   }
 
-  private mapVisible(row: Record<string, unknown>): SessionSummary | undefined {
-    const summary = mapSessionSummary(row, this.options.workspaceOwnership?.().get(String(row.sessionId)));
-    return this.isVisible(summary) ? summary : undefined;
+  /** Saved manual order for every container present in `items`, when any exists. */
+  private savedOrdersFor(items: readonly SessionSummary[]): Record<string, readonly string[]> | undefined {
+    const store = this.options.manualOrder;
+    if (store === undefined) return undefined;
+    const keys = new Set<string>();
+    for (const item of items) keys.add(containerKeyFor(item.workspaceId));
+    const savedOrders: Record<string, readonly string[]> = {};
+    let any = false;
+    for (const key of keys) {
+      const saved = store.get(key);
+      if (saved === undefined) continue;
+      savedOrders[key] = saved;
+      any = true;
+    }
+    return any ? savedOrders : undefined;
   }
 
-  async list(): Promise<{ items: SessionSummary[] }> {
+  /**
+   * Project one upstream row for the phone (protocol §5.8.2). `origin:
+   * "subagent"` rows are never returned; archived rows follow `mode`; a returned
+   * row is marked `archived` and/or `pinned` so the phone never has to re-derive
+   * a set the host owns.
+   */
+  private mapVisible(
+    row: Record<string, unknown>,
+    mode: ArchivedFilter,
+    archivedSet: readonly string[],
+    pinnedSet: readonly string[] | undefined,
+    ownership: Map<string, string> | undefined,
+  ): SessionSummary | undefined {
+    const summary = mapSessionSummary(row, ownership?.get(String(row.sessionId)));
+    if (summary.origin === "subagent") return undefined;
+    const archived = archivedSet.includes(summary.sessionId);
+    if (archived && mode === "hide") return undefined;
+    if (!archived && mode === "only") return undefined;
+    return {
+      ...summary,
+      ...(archived ? { archived: true } : {}),
+      ...(pinnedSet?.includes(summary.sessionId) === true ? { pinned: true } : {}),
+    };
+  }
+
+  /**
+   * List the sessions the phone may see, in the order it shows them (protocol
+   * §5.8.2): the pinned block first, then upstream order with each container's
+   * saved manual order applied in place.
+   */
+  async list(args: { archived?: ArchivedFilter } = {}): Promise<{ items: SessionSummary[] }> {
+    const mode = args.archived ?? "hide";
     try {
       const value = await this.controller.list({}, requestSignal(this.timeoutMs));
+      const ownership = this.options.workspaceOwnership?.();
+      const archivedSet = this.archivedSet();
+      const pinnedSet = this.options.pinnedSessionIds?.();
       const items: SessionSummary[] = [];
       for (const row of value.items ?? []) {
-        const mapped = this.mapVisible(row as unknown as Record<string, unknown>);
+        const mapped = this.mapVisible(row as unknown as Record<string, unknown>, mode, archivedSet, pinnedSet, ownership);
         if (mapped !== undefined) items.push(mapped);
       }
-      return { items };
+      return { items: projectSessionOrder(items, pinnedSet, this.savedOrdersFor(items)) };
     } catch (error) {
       throw mapUpstreamError(error);
     }
   }
 
-  /** Visible sessions only — the source for `workspace/list` counts (§5.8.1). */
+  /**
+   * Visible sessions under the DEFAULT filter — the source for `workspace/list`
+   * counts (§5.8.1). `workspace/list` carries no `archived` argument, so its
+   * counts describe what a client that never sends the field sees; that keeps
+   * them consistent with the list every v1 client gets.
+   */
   async listVisible(): Promise<SessionSummary[]> {
     return (await this.list()).items;
   }
 
-  async search(args: { query: string }): Promise<{ items: SessionSummary[]; hasMore: boolean }> {
+  /**
+   * Search keeps the upstream relevance order (protocol §5.8.2): visibility and
+   * the `archived`/`pinned` flags apply, but neither the pinned block nor a
+   * saved manual order is projected onto a relevance ranking.
+   */
+  async search(args: { query: string; archived?: ArchivedFilter }): Promise<{ items: SessionSummary[]; hasMore: boolean }> {
+    const mode = args.archived ?? "hide";
     try {
       const value = await this.controller.search({ query: args.query }, requestSignal(this.timeoutMs));
+      const ownership = this.options.workspaceOwnership?.();
+      const archivedSet = this.archivedSet();
+      const pinnedSet = this.options.pinnedSessionIds?.();
       const items: SessionSummary[] = [];
-      for (const item of value.items ?? []) {
-        const mapped = this.mapVisible(item as unknown as Record<string, unknown>);
+      for (const row of value.items ?? []) {
+        const mapped = this.mapVisible(row as unknown as Record<string, unknown>, mode, archivedSet, pinnedSet, ownership);
         if (mapped !== undefined) items.push(mapped);
       }
       return { items, hasMore: value.hasMore };

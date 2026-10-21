@@ -19,6 +19,7 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 import type {
   ApprovalRequestFrame,
   AnswerValue,
+  ArchivedFilter,
   AssistantFrame,
   BindingRevokedFrame,
   ByeFrame,
@@ -106,6 +107,40 @@ function createSessionErrorText(error: unknown): string {
     default:
       return `新建会话失败（不会自动重试）：${describeError(error)}`;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Session organization (归档筛选 / 置顶 / 排序 / 分叉)
+// ---------------------------------------------------------------------------
+
+/**
+ * Capability strings gating the three organization affordances (protocol
+ * §1.3/§2.3). The bridge advertises them only when its Workspace registry can
+ * serve them, so a host without a registry never shows the matching UI.
+ */
+const CAP_SESSION_ARCHIVE = "session/archive";
+const CAP_SESSION_PIN = "session/pin";
+const CAP_SESSION_REORDER = "session/reorder";
+
+/**
+ * Failure copy for one organization mutation. `session/active` and
+ * `session/not-grouped` are the two codes the user can act on, so they must not
+ * be flattened into the generic "不会自动重试" warning (§1.4).
+ */
+function organizationErrorText(prefix: string, error: unknown): string {
+  switch (errorCodeOf(error)) {
+    case "session/active":
+      return "归档失败：会话正在运行，请先停止其中的回合与后台任务";
+    case "session/not-grouped":
+      return "调整顺序失败：该会话不属于任何工作区，无法调整顺序";
+    default:
+      return `${prefix}（不会自动重试）：${describeError(error)}`;
+  }
+}
+
+/** Uniform "this host cannot do that" refusal for an unavailable capability. */
+function organizationUnsupportedText(action: string): string {
+  return `这台电脑不支持${action}，请升级电脑端的 DSH Mobile bridge 后重试`;
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +259,20 @@ export interface AppState extends SessionActivityState {
   workspaces: WorkspaceListValue | null;
   workspacesLoading: boolean;
   workspacesError?: string;
+  /**
+   * Archived-row visibility for `session/list` (protocol §5.8.2). Default
+   * "hide" preserves the v1 behaviour; the three-way filter only ever changes
+   * what the bridge returns, never how the phone re-filters rows.
+   */
+  archivedFilter: ArchivedFilter;
+  /**
+   * Organization capabilities, recomputed on every phase change: a
+   * disconnected/offline host is treated as "unknown" (false), so no
+   * affordance is offered until a connected host actually advertises it.
+   */
+  archiveCapability: boolean;
+  pinCapability: boolean;
+  reorderCapability: boolean;
   /** The one current workspace; [] is the legacy host default-directory fallback. */
   workspaceFilter: string[];
   /** Same current workspace used by the session list and all default creates. */
@@ -321,6 +370,26 @@ export interface AppActions extends SessionActivityActions {
   /** `workspace/list`; a host without the capability leaves `workspaces` null. */
   refreshWorkspaces(): Promise<void>;
   /**
+   * Switch the archived-row visibility, then re-read the session list with the
+   * new mode. Must never be applied by locally re-filtering `sessions`: the
+   * bridge owns visibility (protocol §5.8.2).
+   */
+  setArchivedFilter(mode: ArchivedFilter): Promise<void>;
+  /**
+   * Archive/unarchive/pin/unpin/reorder/fork (protocol §5.8.2/§5.8.4). All are
+   * non-idempotent and never auto-retried: success updates the cached
+   * authoritative set (or re-reads the order) plus the session list and returns
+   * true; failure toasts the reason and returns false.
+   */
+  archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<boolean>;
+  unarchiveSession(sessionId: string): Promise<boolean>;
+  pinSession(sessionId: string): Promise<boolean>;
+  unpinSession(sessionId: string): Promise<boolean>;
+  /** Move a session; the bridge derives the ordering container from ownership. */
+  reorderSession(sessionId: string, beforeSessionId?: string): Promise<boolean>;
+  /** Fork a session and return the new session id (undefined on failure). */
+  forkSession(sessionId: string): Promise<string | undefined>;
+  /**
    * Create a session. Without `workspaceId` the host's configured default
    * Workspace applies (protocol §5.9.2); `allowUngrouped` opts out for one call.
    */
@@ -375,6 +444,10 @@ const INITIAL_STATE: AppState = {
   workspaces: null,
   workspacesLoading: false,
   workspaceFilter: [],
+  archivedFilter: "hide",
+  archiveCapability: false,
+  pinCapability: false,
+  reorderCapability: false,
   controlCatalog: null,
   controlsLoading: false,
   controlsSaving: false,
@@ -547,6 +620,22 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       const caps = deps.client.capabilities;
       const capability = get().phase.kind === "ready" && caps !== undefined && caps.includes("attachment");
       set({ attachmentCapability: capability, attachmentLimits: { ...limits } });
+    }
+
+    /**
+     * Recompute the organization capabilities (protocol §2.3). Like the
+     * attachment surface this follows the connection: only a ready connection
+     * whose hello_ok advertised the cap enables an affordance, so a
+     * disconnected host is treated as "unknown" rather than "supported".
+     */
+    function refreshOrganizationSurface(): void {
+      const caps = get().phase.kind === "ready" ? deps.client.capabilities : undefined;
+      const has = (capability: string): boolean => caps !== undefined && caps.includes(capability);
+      set({
+        archiveCapability: has(CAP_SESSION_ARCHIVE),
+        pinCapability: has(CAP_SESSION_PIN),
+        reorderCapability: has(CAP_SESSION_REORDER),
+      });
     }
 
     function setAttachmentUpload(state: AttachmentUploadState): void {
@@ -866,6 +955,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       });
       get().showToast("授权已被电脑吊销，请重新配对（本机凭据已清除）", "error");
       refreshAttachmentSurface();
+      refreshOrganizationSurface();
     }
 
     /**
@@ -934,6 +1024,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       // Capability/limits follow the connection: ready -> from hello_ok,
       // offline/revoked/fatal -> attachment send disabled.
       refreshAttachmentSurface();
+      // Same rule for the organization affordances: a session/archive call on a
+      // host that never advertised it would fail with control/unsupported.
+      refreshOrganizationSurface();
       if (phase.kind !== "ready") activity.reset("offline");
     }
 
@@ -1116,6 +1209,65 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     function selectWorkspace(workspaceId?: string): void {
       const selected = resolveCurrentWorkspace(workspaceId, get().workspaces);
       set({ createWorkspaceId: selected, workspaceFilter: selected === undefined ? [] : [selected] });
+    }
+
+    // -- session organization (归档 / 置顶 / 排序 / 分叉) -------------------
+
+    /**
+     * Replace the authoritative archived/pinned sets with a mutation response
+     * (protocol §5.8.2/§5.8.4). The host returns the *complete* set, so the
+     * cached `workspaces` copy is replaced, never patched locally.
+     */
+    function applyOrganizationSets(sets: { archivedSessionIds?: string[]; pinnedSessionIds?: string[] }): void {
+      const current = get().workspaces;
+      if (current === null) return;
+      set({
+        workspaces: {
+          ...current,
+          ...(sets.archivedSessionIds === undefined ? {} : { archivedSessionIds: [...sets.archivedSessionIds] }),
+          ...(sets.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: [...sets.pinnedSessionIds] }),
+        },
+      });
+    }
+
+    /**
+     * Re-read the authoritative organization sets after a successful mutation.
+     * A host without a workspace registry keeps `workspaces === null` and gets
+     * its state from the refreshed session list alone. Read failures are
+     * non-fatal: the mutation already succeeded, and the caller's own
+     * `refreshSessions()` still surfaces the new rows.
+     */
+    async function syncOrganizationSets(): Promise<void> {
+      try {
+        await get().refreshWorkspaces();
+      } catch (error) {
+        // refreshWorkspaces() records its own error surface; only log here.
+        console.log(`[organization] workspace resync failed: ${describeError(error)}`);
+      }
+    }
+
+    /**
+     * Shared mutation path. Runs `mutate`, then mirrors the host's new
+     * authoritative set (or re-reads the order via the session list) and returns
+     * the action's result. Non-idempotent per protocol §4.4: a failure toasts
+     * the actionable reason and returns false instead of retrying.
+     */
+    async function runOrganizationMutation<T>(
+      capability: boolean,
+      unsupportedText: string,
+      failurePrefix: string,
+      mutate: () => Promise<T>,
+    ): Promise<{ ok: true; value: T } | { ok: false }> {
+      if (!capability) {
+        get().showToast(unsupportedText, "warn");
+        return { ok: false };
+      }
+      try {
+        return { ok: true, value: await mutate() };
+      } catch (error) {
+        get().showToast(organizationErrorText(failurePrefix, error), "error");
+        return { ok: false };
+      }
     }
 
     // -- public actions ---------------------------------------------------
@@ -1762,12 +1914,126 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         const request = ++sessionsRequest;
         set({ sessionsLoading: true, sessionsError: undefined });
         try {
-          const sessions = await deps.client.refreshSessions();
+          // The archived-row visibility is part of the request, not a local
+          // filter: the bridge owns it (protocol §5.8.2). Without this the
+          // filter would silently reset to the v1 default on every refresh.
+          // "hide" is the bridge's own default, so it is sent as an omission —
+          // that keeps a filtered-mode refresh explicit while a plain one still
+          // looks exactly like v1 on the wire.
+          const mode = get().archivedFilter;
+          const sessions = await deps.client.refreshSessions(mode === "hide" ? {} : { archived: mode });
           if (currentScope(scope) && request === sessionsRequest) set({ sessions, sessionsLoadedAt: now() });
         } catch (error) {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载会话列表失败：${describeError(error)}` });
         } finally {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsLoading: false });
+        }
+      },
+
+      async setArchivedFilter(mode) {
+        set({ archivedFilter: mode });
+        // Re-read through the bridge so the visible rows and the local
+        // archived/pinned sets always describe the same mode.
+        await Promise.all([get().refreshWorkspaces(), get().refreshSessions()]);
+      },
+
+      async archiveSession(sessionId, options) {
+        const result = await runOrganizationMutation(
+          get().archiveCapability,
+          organizationUnsupportedText("归档会话"),
+          "归档会话失败",
+          () => deps.client.archiveSession(sessionId, options),
+        );
+        if (!result.ok) return false;
+        applyOrganizationSets({ archivedSessionIds: result.value });
+        await syncOrganizationSets();
+        await get().refreshSessions();
+        return true;
+      },
+
+      async unarchiveSession(sessionId) {
+        const result = await runOrganizationMutation(
+          get().archiveCapability,
+          organizationUnsupportedText("归档会话"),
+          "取消归档失败",
+          () => deps.client.unarchiveSession(sessionId),
+        );
+        if (!result.ok) return false;
+        applyOrganizationSets({ archivedSessionIds: result.value });
+        await syncOrganizationSets();
+        await get().refreshSessions();
+        return true;
+      },
+
+      async pinSession(sessionId) {
+        const result = await runOrganizationMutation(
+          get().pinCapability,
+          organizationUnsupportedText("置顶会话"),
+          "置顶会话失败",
+          () => deps.client.pinSession(sessionId),
+        );
+        if (!result.ok) return false;
+        applyOrganizationSets({ pinnedSessionIds: result.value });
+        await syncOrganizationSets();
+        await get().refreshSessions();
+        return true;
+      },
+
+      async unpinSession(sessionId) {
+        const result = await runOrganizationMutation(
+          get().pinCapability,
+          organizationUnsupportedText("置顶会话"),
+          "取消置顶失败",
+          () => deps.client.unpinSession(sessionId),
+        );
+        if (!result.ok) return false;
+        applyOrganizationSets({ pinnedSessionIds: result.value });
+        await syncOrganizationSets();
+        await get().refreshSessions();
+        return true;
+      },
+
+      async reorderSession(sessionId, beforeSessionId) {
+        // Ownership (which container a session belongs to) still comes from the
+        // bridge's Workspace registry, but its `sessionIds` is membership only —
+        // never a display order (handoff §2.2). So there is deliberately no local
+        // `workspaceId` precondition here: an ungrouped session is reorderable
+        // too (its container is the "__ungrouped__" sentinel, which the phone
+        // never interprets).
+        const result = await runOrganizationMutation(
+          get().reorderCapability,
+          organizationUnsupportedText("拖拽排序"),
+          "调整会话顺序失败",
+          () =>
+            deps.client.reorderSession(
+              sessionId,
+              ...(beforeSessionId === undefined ? [] : [beforeSessionId]),
+            ),
+        );
+        if (!result.ok) return false;
+        // `sessionIds` is the container's new manual order, which the BRIDGE
+        // keeps for itself in `manualOrders` (handoff §2.2 as revised on
+        // 2026-10-21). The list baseline is NOT the registry's array order: DSH
+        // desktop sorts by `updatedAt` descending and never displays that array
+        // order, so projecting it would regress the phone to "oldest activity
+        // first". The bridge therefore re-derives the order as pinned-first +
+        // upstream order, overriding a container's members with its saved manual
+        // order once the user has dragged — which is exactly what a re-read
+        // returns. Re-reading is what actually moves the row; the phone never
+        // reorders locally.
+        await get().refreshSessions();
+        return true;
+      },
+
+      async forkSession(sessionId) {
+        try {
+          const forked = await deps.client.forkSession(sessionId);
+          await get().refreshSessions();
+          get().showToast("已分叉会话", "success");
+          return forked.sessionId;
+        } catch (error) {
+          get().showToast(`分叉会话失败（不会自动重试）：${describeError(error)}`, "error");
+          return undefined;
         }
       },
 
@@ -1855,6 +2121,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           }
           return currentScope(scope);
         } catch (error) {
+          // The home banner renders `sessionsError` and reloads the list. That is
+          // the right recovery for a create failure too: `session/create` is
+          // non-idempotent (protocol §4.4), so a lost response must be reconciled
+          // by listing — never by retrying the create — and a reload answers
+          // "did it actually get created?" in one step.
           if (currentScope(scope)) set({ sessionsError: createSessionErrorText(error), controlsError: describeError(error) });
           return false;
         } finally {

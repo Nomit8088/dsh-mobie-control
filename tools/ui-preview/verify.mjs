@@ -45,7 +45,10 @@ async function evaluate(expression) {
   return result.result?.value;
 }
 async function page(file) {
-  await send("Page.navigate", { url: pathToFileURL(join(out, file)).href });
+  // The generated pages are plain files, so a reload inside one browser session
+  // can otherwise be served from the HTTP/file cache and verified stale.
+  await send("Network.setCacheDisabled", { cacheDisabled: true });
+  await send("Page.navigate", { url: pathToFileURL(join(out, file)).href + "?cb=" + String(Date.now()) });
   for (let attempt = 0; attempt < 100; attempt++) {
     if (await evaluate('document.readyState === "complete" && document.querySelector("[data-phone] .composer") !== null')) return;
     await delay(100);
@@ -56,6 +59,8 @@ const root = '[data-phone="dark"]';
 const query = (selector) => `document.querySelector(${JSON.stringify(root + " " + selector)})`;
 async function click(selector) { await evaluate(`(() => { const target = ${query(selector)}; if (!target) throw new Error('missing target'); target.click(); })()`); }
 async function text(selector) { return evaluate(`${query(selector)}?.textContent ?? ''`); }
+/** `text`/`click` above scope their selector to the dark phone; this one does not. */
+const pageQuery = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
 async function screenshot(name) {
   const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   await writeFile(join(out, name), Buffer.from(shot.data, "base64"));
@@ -77,7 +82,7 @@ try {
     }
     if (value.method === "Runtime.exceptionThrown") errors.push(value.params.exceptionDetails.exception?.description ?? value.params.exceptionDetails.text);
   });
-  await send("Runtime.enable"); await send("Page.enable");
+  await send("Runtime.enable"); await send("Page.enable"); await send("Network.enable");
   await send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 1150, deviceScaleFactor: 1, mobile: false });
   await page("preview-attachments.html");
   check("attachments scenario opens both themes with two selected fixtures", await evaluate('document.querySelectorAll(".attachment-dock").length === 2 && document.querySelectorAll(".attachment-tile").length === 4'));
@@ -118,8 +123,73 @@ try {
   await click('[data-action="attachments"]'); await click('[data-action="attachment-pick:files"]'); await click('[data-send]');
   check("home attachment send creates a new simulated session", (await text('[aria-label="当前会话标题"]')).includes("新会话") && (await text(".conversation")).includes("需求说明.pdf"));
   await click('[data-action="back"]');
+  // Home layout handoff §4.1–§4.4: one chip rail only, no connection row, a
+  // workspace switcher per group header, an archive filter, and gripped cards.
+  check("home top is a single chip rail with no connected-computer row", await evaluate(`${query('.rail')} !== null && ${query('.connection-line')} === null && ${query('.workspace-rail')} === null && document.querySelectorAll(${JSON.stringify(root + ' .rail')}).length === 1`));
+  check("each workspace group header carries a switch control and its path", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' .group-head')}).length >= 2 && document.querySelectorAll(${JSON.stringify(root + ' .group-head .group-current, ' + root + ' .group-head .group-set')}).length === document.querySelectorAll(${JSON.stringify(root + ' .group-head')}).length && document.querySelectorAll(${JSON.stringify(root + ' .group-path')}).length >= 1`));
+  check("session cards have a grip handle", await evaluate(`${query('.list-row .grip')} !== null && ${query('[data-session-row="pair"] .grip')} !== null`));
+  check("session card meta is relative time only, with no project path", await evaluate(`(() => { const meta = ${query('[data-session-row="pair"] .row-sub')}; return meta !== null && meta.textContent.trim() === '12 分钟前' && !meta.textContent.includes('/'); })()`));
+  check("archived sessions stay hidden until the filter admits them", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' [data-session-row="legacy"]')}).length === 0`));
+  await screenshot("preview-home.png");
+  await click('[data-action="filter"]');
+  check("archive filter sheet offers the three modes and marks the current one", await evaluate(`document.querySelectorAll('[role="dialog"] .sheet-row').length === 3 && document.querySelector('[role="dialog"]').textContent.includes("隐藏已归档") && document.querySelector('[role="dialog"]').textContent.includes("全部对话（显示已归档）") && document.querySelector('[role="dialog"]').textContent.includes("仅显示已归档") && document.querySelector('[role="dialog"] [aria-current="true"]').textContent.includes("隐藏已归档")`));
+  await click('[data-action="archived-filter:show"]');
+  check("each filter row explains its own mode and only the current one says so", await evaluate(`(() => { const rows = [...document.querySelectorAll('[role="dialog"] .sheet-row')].map((row) => row.textContent); return rows.length === 3 && rows[0].includes("默认") && rows[1].includes("当前选择") && rows[2].includes("只看归档") && !rows[0].includes("当前选择") && !rows[2].includes("当前选择"); })()`));
+  check("choosing show archived reveals the archived card with a badge and a header status dot", await evaluate(`${query('[data-session-row="legacy"]')} !== null && ${query('[data-session-row="legacy"] .badge.muted')}.textContent.includes("已归档") && ${query('.filter-btn .status-dot')} !== null && ${query('.filter-btn')}.getAttribute('aria-pressed') === 'true'`));
+  await click('[data-action="archived-filter:only"]');
+  check("only-archived keeps the archived card and drops the active ones", await evaluate(`${query('[data-session-row="legacy"]')} !== null && ${query('[data-session-row="pair"]')} === null`));
+  await screenshot("preview-home-archived.png");
+  await click('[data-action="archived-filter:hide"]');
+  await click('[data-action="close"]');
+  check("the default filter restores the live cards", await evaluate(`${query('[data-session-row="pair"]')} !== null && ${query('[data-session-row="legacy"]')} === null`));
+  await click('[data-action="session-menu:pair"]');
+  check("grip opens the session action sheet without a copy-session-id row", await evaluate(`(() => { const sheet = ${pageQuery('[role="dialog"]')}; if (!sheet) return false; const copy = sheet.textContent; return ${pageQuery('[role="dialog"]')} !== null && copy.includes("置顶会话") && copy.includes("重命名") && copy.includes("分叉会话") && copy.includes("归档会话") && !copy.includes("复制 Session ID"); })()`));
+  await click('[data-action^="menu-pin"]');
+  check("pinning from the sheet marks the card", await evaluate(`${query('[data-session-row="pair"] .badge')}.textContent.includes("已置顶")`));
+  // T5-F1 regression at the gesture level: hold the grip and drag DOWN one row.
+  // The preview keeps its own copy of the drop maths, so an off-by-one there would
+  // make the row snap back (or move the wrong distance). The dragged row must have
+  // a visible successor, otherwise "down one" is already the end of the group.
+  const dragPlan = await evaluate(`(() => {
+    const group = document.querySelector('[data-phone="dark"] .group[data-group="ws-app"]');
+    const before = group.getAttribute('data-order').split(',');
+    const index = 0;
+    const id = before[index];
+    const row = group.querySelector('[data-session-row="' + id + '"]');
+    const expected = [...before];
+    expected.splice(index, 1);
+    expected.splice(index + 1, 0, id); // down exactly one finished slot
+    return { id, before: before.join(','), expected: expected.join(','), rowTop: row.getBoundingClientRect().top, step: row.getBoundingClientRect().height + 1, index };
+  })()`);
+  await evaluate(`(() => {
+    const root = document.querySelector('[data-phone="dark"]');
+    const grip = root.querySelector('[data-session-row="' + ${JSON.stringify(dragPlan.id)} + '"] .grip');
+    const top = ${JSON.stringify(dragPlan.rowTop)};
+    const step = ${JSON.stringify(dragPlan.step)};
+    const fire = (type, y) => grip.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: 20, clientY: y, pointerId: 1 }));
+    fire("pointerdown", top + step / 2);
+    return new Promise((resolve) => setTimeout(() => {
+      const target = top + step / 2 + step * ${JSON.stringify(dragPlan.index + 1)} * 0.98;
+      fire("pointermove", target);
+      fire("pointerup", target);
+      resolve(true);
+    }, 300));
+  })()`);
+  const afterDrag = await evaluate(`document.querySelector('[data-phone="dark"] .group[data-group="ws-app"]').getAttribute('data-order')`);
+  check("holding the grip and dragging down one row moves it one slot (T5-F1)", afterDrag === dragPlan.expected && afterDrag !== dragPlan.before);
+  await screenshot("preview-home-reordered.png");
+  // T5-F3 regression: searching disables the drag but must NOT remove the grip —
+  // it is the only entry point to the session menu.
+  await click('[data-action="search"]');
+  const searchGrip = await evaluate(`(() => { const grip = document.querySelector('[data-phone="dark"] [data-session-row="pair"] .grip'); return grip === null ? null : { label: grip.getAttribute('aria-label'), hint: grip.getAttribute('title') }; })()`);
+  check("searching keeps the session grip visible with its menu label (T5-F3)", searchGrip !== null && searchGrip.label.includes("会话操作") && searchGrip.hint.includes("点击打开会话菜单"));
+  await click('[data-action="session-menu:pair"]');
+  check("the session menu is still reachable while searching (T5-F3)", await evaluate(`document.querySelector('[role="dialog"]').textContent.includes("归档会话")`));
+  await click('[data-action="close"]');
+  await click('[data-action="search-close"]');
   await click('[data-action="menu"]'); await click('[data-action="settings"]');
   check("settings preview and preset preference remain available", (await text('[role="dialog"]')).includes("新会话 Agent 预设"));
+  await click('[data-action="close"]');
   await page("control-offline-dark.html"); await click('[data-action="attachments"]');
   check("offline selection displays connection hint without opening dock", await evaluate(`${query('.attachment-dock')} === null`) && (await text(".toast")).includes("电脑未连接"));
   await page("preview-activity.html");

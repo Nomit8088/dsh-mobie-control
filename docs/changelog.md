@@ -6,6 +6,186 @@
 
 ---
 
+## 2026-10-22 · GUI 内扫码入口 + 启动可见提示（修「启用插件后不知道去哪扫码」）
+
+- 触发：用户报告「当前项目的插件是不是没有设置里可以打开的页面？启用了插件都不知道怎么扫码」。
+  核实结论：**有配置页，但确实没有任何可点的扫码入口**，而且比表面更深——本机 3080 那个 profile 里
+  根本没装这个插件（`dsh.profile.bundles` 无 `@dsh-mobile/bridge`，`~/.dsh` 下也没有 `admin.token`）；
+  3780/3781/3999 属于一次 bridge-probe 残留进程（`result.json` 里 `cleanup.skipped: true`）。
+- 改了什么能力/语义：
+  1. **新增 DSH Web 内的页面路由**（`src/web-pages.ts`，新文件）：把配对页/设备页注册到 **DSH Web 自己的
+     origin** 的 `/mobile-bridge` 前缀下。`GET /mobile-bridge` → 302 `/mobile-bridge/pair`；
+     `/pair`、`/pair/new`、`/bindings`、`/revoke`、`/info` 与 `/admin/*` 同形（`?format=json` 同样可用）。
+     **鉴权改为 DSH 浏览器会话**（`connection.isAuthenticated` / `authorizeIndex`），页面文档里
+     **不渲染任何 token**；loopback admin 监听器完全保留，供 headless/脚本使用。
+  2. **`authorizeIndex` 的真实约束**（实测得出，写进注释与文档）：它只在 pathname 恰好为 `/` 时才用
+     `?token=` 铸造 cookie，**子路径只能校验、不能换取**。因此未持 cookie 的 HTML 导航被 303 到
+     `/?next=<目标>`，非 HTML 请求返回与 DSH 同文案的 401；`admit()` 不再假设"守卫一定会写响应"，
+     否则会挂住 socket（这是第一版测试实际踩到的）。
+  3. **配置页新增真实入口**：顶部「➜ 打开扫码配对页」是指向 `/mobile-bridge/pair` 的 `<a>`
+     （同源相对路径，可穿透代理前缀，不带凭据）；原先那行假 token 占位符降级为兜底文字，
+     并补上 token 文件位置说明。契约测试保证该链接排在 admin 提示之前。
+  4. **启动时可见**：`ctx.logger.info` 在 DSH 0.2.1-rc.2 里没有可见出口（cordis 只缓冲、app-boot
+     只把 warn/error 收进启动报告），所以改用 `console.log` 打印两行，与 `dsh web:` 同一通道：
+     `[mobile-bridge] mobile-bridge admin (loopback only): http://127.0.0.1:<adminPort>/admin/bindings?format=html&token=…`
+     `[mobile-bridge] pairing QR in the DSH Web UI: <origin>/mobile-bridge/pair`
+  5. **两个会让入口整体消失的故障一并修掉**：
+     - `admin.start()` 失败（典型：`adminPort` 被另一个 DSH/残留进程占用）原本会让整个 `start()` 抛出，
+       于是 GUI 路由和配对码一起消失且无可见报错；现在只记录 error 并继续注册 GUI 路由；
+     - 把 `webServer.register` / `connection.authorizeIndex` 取出来塞进 `{ register }` 包装对象调用会丢
+       `this`，抛 `Cannot read properties of undefined (reading 'has')`，被 catch 后静默——现在传入
+       **真实 service 对象**，并加了「必须绑定调用」的回归测试（用真正依赖 `this` 的假类，鸭子类型桩抓不到）。
+  6. 抽出 `src/admin-shared.ts`：`reply/replyHtml/readBody/wantsHtml/projectBindings/assertRevokeConfirmation`
+     由两个面共用，避免"confirm 必须匹配目标设备"这类规则在两处漂移；`admin-html.ts` 的链接表改为
+     `AdminPageLinks` 注入（`loopbackLinks()` 保持旧 URL 逐字节不变），token 变为可选，缺失时构造即抛错
+     而不是渲染死链。
+- 证据：
+  - `packages/dsh-mobile-bridge/test/web-pages.test.mjs`（新，17 例）：真实 `node:http` 请求驱动真实路由，
+    覆盖 302 入口、鉴权门、cookie 复用（不重复 authorize）、拒绝必产生响应、Secure 跟随监听器、
+    QR/一次性码/IP 列表、无凭据泄漏、链接前缀相对、二次确认、404、dispose 释放前缀、绑定调用回归；
+  - `client-bundle.test.mjs` 增 2 例守卫"必须是真链接、必须排在 admin 提示之前、同源且无凭据"；
+  - 全量：bridge **186/186**、`tsc`（build 配置）0 error、`lib/` 重建后 0 处 `.ts` 残留；
+  - 既有 `tools/bridge-probe/admin-api-check.mjs` **35/35**（loopback 面无回归）；
+  - 隔离 `DSH_HOME`（`%TEMP%\mb-gui-accept`）真实 `dsh plugin --profile web add` → bundles 自动含该包 →
+    真实 `dsh web` 启动打印上述两行 → 用 launch token 换 cookie 后 `/mobile-bridge/pair` 200（32 KB，
+    一次性码 `DJBX-KKVN`、二维码库内联、IP 选择器在、无 token 泄漏）、`/bindings` 200、
+    `?format=json` 200、无 cookie 时 401；
+  - headless Edge（CDP）实测：二维码真实生成为 `220x220` canvas、倒计时走动、IP 显示
+    「192.168.1.6 (推荐)」、设备页空态与二次确认 DOM 齐全；GUI 页面内同源 fetch
+    `/mobile-bridge/pair` 与 `/bindings` 均 200（即侧边栏「插件」里的链接可以直接跳）；
+  - 截图：`%TEMP%\mb-gui-accept\{pair-page,bindings-page,gui-home}.png`；验收后进程与端口已清理，
+    用户自己的 3080 未被触碰。
+
+---
+
+## 2026-10-21 · 首页会话组织改造（药丸精简 / 工作区切换器 / 归档筛选 / 会话手柄菜单与拖拽）
+
+- 触发：用户对 App 首页提出 5 点调整——(1) 顶部药丸太多，保留（全部/我的电脑/添加电脑），
+  把「工作区 · xxx」药丸改成别的 UI；(2) 删掉「电脑 · 已连接」卡片，连接设置去设置页、
+  或在已选中的电脑卡片上再点一次；(3) 缺少归档会话筛选，已归档会话会以「未命名会话」混在列表里；
+  (4) 会话卡片左侧要有排序按钮——长按拖拽排序、点击弹菜单（置顶/重命名/分叉/归档）；
+  (5) 删掉会话卡片上的项目地址。设计取舍见 `docs/handoff/2026-10-21-session-organization.md`。
+- 改了什么能力/语义：
+  1. **协议新增会话组织面**（`packages/mobile-protocol`，additive 且 capability 门控）：
+     `session/list|search` 增 `archived?: "hide"|"show"|"only"`（缺省 `hide`，保持 v1 行为）；
+     新增 `session/archive|unarchive|pin|unpin|reorder`；`SessionSummary` 增 `archived`/`pinned`；
+     `workspace/list` 增可选 `pinnedSessionIds`；新增 5 个 cap 与 7 个错误码
+     （含 `session/active`、`session/*-failed`）。`lib/**` 是被跟踪的运行期产物，已随之重建。
+  2. **桥接**：归档三态过滤与 `archived`/`pinned` 标记；`workspace/list` 输出置顶集合；
+     5 个组织动词（上游 `workspace/session-active` → `session/active`，置顶已归档 →
+     `session/pin-failed`）；cap 仅在 registry 与 5 个 controller 方法齐备时广告。
+  3. **顺序语义（含一次设计修正）**：原计划把列表按 DSH registry `sessionIds` 投影，
+     核查 DSH 源码与本机 `workspace.json` 后**否决**——该数组是 membership，基线是「创建时间倒序」，
+     而 DSH 桌面默认按 `updatedAt` 排序、其「手动排序」状态在浏览器本地，`insertSessionBefore`
+     只改 registry 数组且默认视图看不到。照原方案会让手机列表从「最近更新在前」退化成
+     「按创建时间」，属明显回归。最终：列表基线**保持上游顺序**，置顶按 `pinnedSessionIds` 前置；
+     用户拖动后的顺序由**桥接自持**并持久化在 `bridge-state.json` 的 `manualOrders`
+     （容器为 workspaceId 或未归属哨兵 `__ungrouped__`），accounted 会话另做 best-effort
+     的 registry 镜像写入。**已知边界**：DSH 桌面默认排序不显示该顺序——手机与桥接一致，
+     不与桌面显示顺序一致（当前 DSH 没有跨端可达的手动顺序通道），已在 §5.8.4 写明。
+  4. **首页 UI**：顶部只留一行药丸；删除「已连接」行，改为「再次点击已选中的在线电脑 chip」
+     进入连接设置（设置页入口保留）；工作区切换下沉到会话分组标题行
+     （当前组显示「当前」徽标、点击打开选择弹层以保证空工作区可选；其他组显示「设为当前」）；
+     `会话 · N` 行新增归档筛选按钮（三态弹层，非默认模式带状态点；归档行标题降级并标「已归档」）；
+     会话卡片左侧新增 6 点手柄（点击弹菜单、长按 250ms 拖拽排序，使用 RN 核心
+     `PanResponder`+`Animated`，未引入新依赖），卡片 meta 只保留相对时间。
+     按用户确认**不做**「复制 Session ID」（RN 0.88 无核心剪贴板，不为此引入依赖或原生模块）。
+- 验证：`pnpm typecheck`、`test:protocol` 5、`test:unit` 167、`test:mobile` 373、`test:gateway` 5 全绿；
+  `node tools/ui-preview/render.mjs connected dark` + `verify.mjs` 33 checks 通过，
+  首页产物 `tools/ui-preview/out/preview-home.png`、`preview-home-archived.png`（生成物，不提交）。
+  真机手势（拖拽/长按）与拖拽边缘自动滚动仍是盲区，需模拟器手工确认。
+
+---
+
+## 2026-10-21 · App 数据层：归档筛选模式与归档/置顶/排序/分叉
+
+- 触发：首页会话组织改造（`docs/handoff/2026-10-21-session-organization.md` §3），
+  界面侧由 UI 任务并行落地；本条只记数据层能力与语义。
+- 改了什么能力/语义：
+  1. **归档行可见性由桥接决定，App 不再本地二次过滤**：`listSessions` /
+     `refreshSessions` 接受 `{ archived?: "hide" | "show" | "only" }`；缺省即 v1 行为
+     （归档行不可见）。store 的 `refreshSessions()` 每次都带上当前 `archivedFilter`，
+     否则筛选模式会在任何一次刷新/重连后被静默重置回默认；`"hide"` 作为桥接自身的缺省
+     以「省略该字段」发出，所以未筛选时的线上报文与 v1 完全一致。
+  2. **归档/置顶集合是权威值，不做本地增量补丁**：`session/archive|unarchive|pin|unpin`
+     返回主机**变更后的完整集合**，App 用它整体替换 `state.workspaces.archivedSessionIds` /
+     `pinnedSessionIds`；`workspace/list` 的 `pinnedSessionIds` 缺省时保持 `undefined`
+     （旧宿主没有置顶集合），**不伪造空数组**——否则会谎称「没有任何会话被置顶」。
+  3. **`session/reorder` 的容器对 App 不透明**：App 只传 `sessionId` +
+     可选 `beforeSessionId`（`workspaceId` 由桥接从归属推导）；返回的 `workspaceId` 允许是
+     未归属哨兵 `"__ungrouped__"`，App 不校验、不展示，也不按 `session.workspaceId`
+     做前置拦截——未归属会话同样可排序。排序结果由桥接**自持的手动顺序**投影给出
+     （无手动顺序时与上游顺序完全一致，不被重排），因此成功后重新 `session/list`，
+     而不是本地重排数组。
+  4. **`session/fork`**：`forkSession(sessionId)` 返回新会话 id，成功后刷新列表并 toast。
+  5. **能力门控**：新增 `archiveCapability` / `pinCapability` / `reorderCapability`，
+     只在 ready 且 `hello_ok.caps` 含对应 cap 时为 true；断线按「能力未知」处理（false），
+     未广告时相应动作直接拒绝并提示，不会去调用死方法。
+  6. **失败语义**：这 6 个变更动作都按协议 §4.4 **不自动重试**；失败 toast 并返回
+     false/undefined。`session/active`（会话运行中拒绝归档）的文案明确要求「先停止其中的
+     回合与后台任务」；`session/not-grouped` 不再作为 App 的前置判断。
+- 验证：`pnpm typecheck` 通过；`pnpm test:mobile` 373/373（新增
+  `apps/mobile/test/store.organization.test.mjs` 21 项、
+  `apps/mobile/test/protocol.organization.test.mjs` 12 项，覆盖三种筛选模式传参、
+  变更成功/失败路径、`session/active` 文案、`session/reorder` 哨兵容器、fork、
+  能力门控与断线降级）。
+
+---
+
+## 2026-10-21 · 会话详情页信息层级调整（顶栏上下文信息 / 卡片分层 / 回答不越界）
+
+- 触发：用户反馈会话详情页三处问题——(1) 顶部「会话信息条 + 会话活动条」与下方消息列表
+  没有颜色区分、辨识度低，顶栏右侧的圆圈与「⋯」意义不明；(2) 希望参考 DSH Web 会话底部
+  的做法，默认只显示步数/速率与上下文占比，点击再看详细会话信息；(3) 底部输入区之上的
+  会话内容会挡住模型回答，回答看起来「突破了问答窗口」。
+- 改了什么语义：
+  1. **顶栏右侧换成上下文信息控件**（`SessionContextChip`，新文件
+     `apps/mobile/src/ui/codex/SessionInfo.tsx`）。原「刷新圆圈」与「⋯」删除：圆圈在手机上
+     读作「重载页面」，实际只分页更早历史，而列表底部已有同一入口；「⋯」单独只做重命名。
+     现在两行显示 `步 N · R tok/s` 与迷你轨道 + `上下文 P%`，点击打开 `SessionInfoSheet`：
+     占用头部（百分比 + `~已用 / 上限` + 分段条）、启发式组成（系统提示词 / 工具定义 /
+     对话消息）、全部权威指标，以及**重命名入口**——能力没有丢，只是从顶栏移进弹层。
+  2. **口径与 DSH 对齐**：占用 = `contextPressure.projectedTokens ?? pressureTokens` ÷
+     `contextWindow`（与 `dsh-client-ui-conversation` 的 `contextOccupancy` 相同），
+     `contextBreakdown` 三桶按比例**缩放**到该百分比上，只作为组成展示，不当作第二个总数。
+     未知项显示 `—`，速率未知时不输出悬空分隔符，分子或上限缺失时不画轨道。
+     纯函数在 `apps/mobile/src/ui/codex/session-info.ts`，10 个单测覆盖。
+  3. **会话页三层表面**：新增 `bgHeader`（标题栏）与 `bgSection`（会话卡片）两个 palette
+     token，与画布 `bg` 构成「标题栏 / 会话卡片 / 会话画布」三色同系分层。任务进度卡与
+     会话活动条由整行分隔线样式改为**内缩圆角卡片**（`SECTION_CARD_INSET` /
+     `SECTION_CARD_GAP` 从 palette 导出），不再与消息列表糊在一起。
+  4. **回答不再越界**：`FlatList inverted` 的 `contentContainerStyle` 把
+     `composerHeight` 从 `paddingBottom` 移到 `paddingTop`——inverted 会翻转容器，原写法把
+     留白加在了屏幕顶部，最新消息因此压在悬浮输入胶囊之下；同时输入胶囊容器改为不透明
+     `bg` 填充，消息不再从胶囊与附件条之间的缝隙透出。
+- 顺带修复：`apps/mobile` 的四个附件用 expo 原生模块（document-picker / file-system /
+  image-manipulator / image-picker）只有 lockfile 条目、没链接进 `node_modules`，导致
+  `tsc` 报 4 个 TS2307 且设备上一启动就 `Cannot find native module 'ExpoDocumentPicker'`。
+  `pnpm install` 补齐链接后 `pnpm typecheck:mobile` 干净通过。
+- 验证：
+  - 单测：新增 `apps/mobile/test/ui.session-info.test.mjs` 10 项（占用需分子+上限、组成三桶
+    缺一即未知、分段条按占用百分比缩放而非求和、`—` 占位、速率不带千分位、`<100%` 缓存
+    边界），本次相关 5 个测试文件 35/35；合并并行工作后整包 373/373。
+  - 预览：`node tools/ui-preview/verify.mjs` **21/21 PASS**（预览已同步成新顶栏 + 卡片分层）。
+  - **模拟器实机**（Pixel 7 / API 36，x86_64 debug APK）：会话页顶栏为 `bgHeader`、活动条为
+    `bgSection` 内缩卡片、消息区为画布黑，三层肉眼可分；顶栏显示 `步 26 · 225000 tok/s` +
+    迷你轨道 + `上下文 14%`；点击弹层显示 `上下文已用 14%`、`~139K / 1M`、分段条、组成
+    `~2.2K / ~153K / ~74.2K`、全部权威指标与「重命名会话」；无投影时全部显示 `—` 且给出
+    「电脑未提供组成估算」说明；最新消息不再被输入胶囊遮挡。
+  - 实机截图：`.tmp/ui-shots/app-metrics-5.png`（顶栏 + 卡片）、`app-sheet-data.png`（有数据弹层）、
+    `app-chat-sheet.png`（无数据弹层）。`.tmp/` 不入 git。
+- 本机构建的两个已知阻塞（本次已绕过，未改仓库脚本）：① `expo-modules-core@58.0.22` 的
+  `buildCMakeDebug` 在 CMake 3.22.1 + 本机环境下稳定触发
+  `ninja: error: manifest 'build.ninja' still dirty after 100 tries`（已确认与 `.cxx` 缓存、
+  系统时间、短路径、`unpackExpoModulesV2Cpp` 均无关，是该包 v2 C++ 子系统的配置-重生成循环）；
+  ② `androidx` 若干 AAR 偶发 `Remote host terminated the handshake`。本次实机验证采用
+  `-PreactNativeArchitectures=x86_64` + 代理 JVM 参数 + **临时** `-DEXPO_MODULES_V2_CPP_DIR=`
+  （仅本地，验证后已还原为上游值）完成构建。后续若要固化本机可复现构建，需要单独排查该
+  第三方循环，或升级/锁定 CMake 与 expo-modules-core 版本。
+- 文档同步：`docs/mobile-ui-chatgpt-style.md` 新增 §2.1（三层表面与三条约束）、§3.1
+  （顶栏控件语义）、§3.2（上下文指标口径）；`docs/mobile-dsh-controls.md` 的「指标口径」
+  改为控件 + 弹层结构并补 `contextBreakdown` 一行。
+
 ## 2026-10-21 · 会话返回导航修复（从会话页返回后卡在空会话页）
 
 - 触发：用户反馈「点进会话后再点返回，会返回一个空的会话页面，此时再点返回也不能返回，会一直卡在这个页面」。

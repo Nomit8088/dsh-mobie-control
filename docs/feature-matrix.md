@@ -95,7 +95,7 @@
 | S5 | 停止当前回合 | 核心 | S | `session/stop` → `sessionController.cancel` | 只取消当前回合，保留 pending inbox | P2 |
 | S6 | 新建会话（默认工作区 + 可选工作区） | 手机上开新任务 | M | `session/create {workspaceId?}`；`workspace/list` | `create` 无幂等键，响应丢失**不自动重试**；`workspaceId` 与 `cwd` 互斥；归属创建后**不可变更**（官方无跨组 attach，`implementation-facts.md` §L1/L3） | ✅ P3 已实现（probe r9） |
 | S6b | **默认工作区配置**（bridge 侧 `defaultWorkspacePath`，一键新建即落入该工作区） | 免去每次手选，手机产生的会话自动归类 | S | bridge 配置 + `workspaceController.create({path})`（天然幂等，§L6） | 目录不存在时**显式失败**不静默降级；DSH 的 `initializeDefault` 不能复用（首次使用语义 + 无公开读接口，§L5/L8） | ✅ P3 已实现（启动即解析 + r9） |
-| S30 | **会话按工作区分类 + 筛选**（分组渲染、多选筛选、未分组兜底；读侧隐藏已归档） | 会话一多就找不到人；这是 P2 后最痛的可用性缺口 | M | `workspace/list` → `ctx.workspaceRegistry.list()` 同步投影；`session/list` 附派生 `workspaceId` | 官方 list **不过滤归档/空白**（§L7），bridge 必须派生口径；本期只做归档隐藏，**不隐藏 blank**（§11d）；归档**动作**不做；不做跨组迁移 UI（§L1） | ✅ P3 已实现（会话列表 + 审批中心） |
+| S30 | **会话按工作区分类 + 筛选**（分组渲染、分组标题栏切换当前工作区、未分组兜底；归档三态筛选） | 会话一多就找不到人；这是 P2 后最痛的可用性缺口 | M | `workspace/list` → `ctx.workspaceRegistry.list()` 同步投影；`session/list` 附派生 `workspaceId` + `archived` 三态（§5.8.2） | 官方 list **不过滤归档/空白**（§L7），bridge 必须派生口径；**不隐藏 blank**（§11d）；归档动作、置顶、排序已实现（S12），未归属会话也能排序；不做跨组迁移 UI（§L1）；`workspace/list.sessionCount` 仍是默认 hide 口径，show/only 下由手机自行计数 | ✅ P3 分组/切换已实现；**2026-10-21** 补齐归档筛选与组织动作 |
 | S31 | **审批中心按工作区分组**（pending 帧带派生 `workspaceId`） | 多工作区并行时先看哪个 | S | `PendingItem.workspaceId`（bridge 派生） | 与 S30 共用分组逻辑；无 workspace 能力时退化为单桶 | ✅ P3 已实现 |
 | S32 | **外部作答结果回填**（桌面先答时手机也能看到结果，而非「结果未知」） | 多端并行审批的核心体验 | M | `session/history` 回读 `approval/decided` + `watchInternal` 主动 follow | 仍需 durable 证据；无证据时**必须**保持 `closed-unconfirmed`，不得猜测 | ✅ P3 已实现（§7.5） |
 | S7 | 工具调用卡片（基础折叠） | 看懂 agent 在干什么 | M | 事件渲染 | 事件 `data` 是自由 JSON，需自建 schema/兜底 | P2 |
@@ -104,7 +104,7 @@
 | S9 | 消息排队编辑 / steer（打断并引导） | 高级交互 | M | `session.queueUpdate`（P4）/ `prompt(mode:'steer')` | 交互复杂，容易做错；协议层 steer 在 P1 映射里已具备 | P4 |
 | S10 | 模型切换 | 不同任务不同模型 | S | `models.catalog`/`models.select` | 模型列表可能长（搜索/分组） | P4 |
 | S11 | todo/goal 进度展示 | 长任务可见性 | S | 事件/投影 | — | P3 |
-| S12 | 会话重命名/归档/fork | 管理多任务 | M | `session/rename`、`session/fork` | rename/fork 无幂等键，响应丢失不自动重试 | P3 |
+| S12 | 会话重命名/归档/fork/**置顶/排序** | 管理多任务 | M | `session/rename`、`session/fork`、`session/archive|unarchive|pin|unpin|reorder`（§5.8.2/§5.8.4） | rename/fork/组织动词均无幂等键，响应丢失不自动重试；**顺序**只能落在桥接自持的 `manualOrders`（DSH registry 数组是 membership，桌面默认按 updatedAt 排序，不显示该顺序）；`session/not-grouped` 不再使用（未归属会话也可排序） | ✅ **2026-10-21 实现**：App 手柄菜单（置顶/重命名/分叉/归档）+ 长按拖拽排序三端联通；桥接 34 例 + App 33 例单测 |
 | S13 | 消息搜索 | 找回历史 | M | `session/search` | 服务端索引可用性；非 P1 必需 | P4 |
 | S14 | 图片发送（拍照/相册） | 截图/参考图 | M | `prompt` image(base64)；`mobile/v1` `attachment/*`（§5.10） | 压缩/流量；图片需模型支持 vision，否则映射 `session/attachment-invalid` | ✅ **2026-10-21 提前实现**：拍照/相册→JPEG 2048 压缩→分片上传→prompt image part；e2e image 准入通过 |
 | S15 | 文件发送/附件（receipt/上传） | 传代码/文档 | L | 独立 HTTP 路由 + 附件 → **改为 WS 分片** + DSH `fileUploads` receipt | 分片、断点、大文件；不塞 `session/send` | ✅ **2026-10-21 提前实现**：`expo-document-picker` 选文件（真实显示名）→分片→bridge `fileUploads.uploadStream`→prompt file part；e2e 245 KiB 多分片 + 断点续传/幂等/作用域通过 |

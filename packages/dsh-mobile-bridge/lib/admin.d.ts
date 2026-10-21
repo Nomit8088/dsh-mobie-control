@@ -9,6 +9,11 @@ export interface AdminDeps {
     log(level: "info" | "warn" | "error", message: string): void;
 }
 export declare function isLoopback(address: string | undefined): boolean;
+/**
+ * The loopback admin surface. Both page renderers and the `?format=` rule are
+ * shared with the DSH Web routes (`web-pages.ts`); only the two gates and the
+ * URL table below are specific to this listener.
+ */
 export declare class AdminServer {
     private readonly deps;
     private server;
@@ -22,14 +27,4 @@ export declare class AdminServer {
     stop(): Promise<void>;
     private authorized;
     private handle;
-    /** Normalize `bindings()` (bridge.ts adminBindings) into the page's row shape. */
-    private bindingsPageData;
-    /**
-     * Optional server-side confirmation for destructive calls (defense in depth for
-     * the page's modal). Absent `confirm` keeps the historical behaviour so the
-     * bridge-probe / mobile-e2e admin clients keep working; when present it must
-     * match the target's deviceId or deviceName, which stops a script that has the
-     * token from revoking the wrong row by accident.
-     */
-    private assertRevokeConfirmation;
 }

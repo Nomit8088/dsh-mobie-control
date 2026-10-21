@@ -63,6 +63,7 @@ import type {
   CreateSessionOptions,
   CreateSessionResult,
   GatewayHostPresence,
+  ListSessionsOptions,
   UploadAttachmentInput,
 } from "../contracts/client.ts";
 import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
@@ -1111,9 +1112,11 @@ export class AppClientImpl implements AppClient {
     return connection;
   }
 
-  async refreshSessions(): Promise<SessionSummary[]> {
+  async refreshSessions(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
     const connection = this.requireConnection();
-    this.sessionsValue = await connection.listSessions();
+    this.sessionsValue = await connection.listSessions(
+      options.archived === undefined ? {} : { archived: options.archived },
+    );
     return this.sessionsValue;
   }
 
@@ -1510,6 +1513,43 @@ export class AppClientImpl implements AppClient {
 
   async renameSession(sessionId: string, title: string): Promise<MethodValueMap["session/rename"]> {
     return this.requireConnection().rpc("session/rename", { sessionId, title }, 30_000);
+  }
+
+  // -------------------------------------------------------------------------
+  // Session organization (protocol §5.8.2/§5.8.4)
+  // -------------------------------------------------------------------------
+  //
+  // Non-idempotent per §4.4: no auto-retry here. The store owns the user-facing
+  // retry/undo decision, and a failure propagates the frozen WireError code
+  // (`session/active` when the host refuses to archive a running session).
+
+  async archiveSession(sessionId: string, options: { stopActivity?: boolean } = {}): Promise<string[]> {
+    return this.requireConnection().archiveSession(sessionId, options);
+  }
+
+  async unarchiveSession(sessionId: string): Promise<string[]> {
+    return this.requireConnection().unarchiveSession(sessionId);
+  }
+
+  async pinSession(sessionId: string): Promise<string[]> {
+    return this.requireConnection().pinSession(sessionId);
+  }
+
+  async unpinSession(sessionId: string): Promise<string[]> {
+    return this.requireConnection().unpinSession(sessionId);
+  }
+
+  /**
+   * `session/reorder`. The bridge derives the container from registry ownership
+   * and returns it (possibly the `"__ungrouped__"` sentinel); the phone treats
+   * it as opaque and re-reads the authoritative order via `session/list`.
+   */
+  async reorderSession(sessionId: string, beforeSessionId?: string): Promise<{ workspaceId: string; sessionIds: string[] }> {
+    return this.requireConnection().reorderSession(sessionId, beforeSessionId);
+  }
+
+  async forkSession(sessionId: string): Promise<{ sessionId: string }> {
+    return this.requireConnection().forkSession(sessionId);
   }
 
   async refreshGatewayPresence(hosts: HostBinding[]): Promise<GatewayHostPresence[]> {

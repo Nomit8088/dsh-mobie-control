@@ -4,7 +4,7 @@
  * raw durable events + assistant frames without changing seq/type
  * (docs/protocol.md §5–§6).
  */
-import { BridgeError, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type ImageMediaType } from "@dsh-mobile/protocol";
+import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type ImageMediaType } from "@dsh-mobile/protocol";
 export interface MobileSink {
     readonly id: string;
     send(frame: OutboundFrame): boolean;
@@ -90,10 +90,23 @@ export interface SessionServiceOptions {
      */
     workspaceOwnership?: () => Map<string, string>;
     /**
-     * Archived session ids hidden from the phone (protocol §5.8.2). Read-side only:
-     * v1 exposes no archive verb.
+     * Archived session ids as the host registry reports them (protocol §5.8.2).
+     * Authoritative for both the archived-row filter below and
+     * `SessionSummary.archived`. Absent when the host composes no registry: no
+     * session is then treated as archived.
      */
     archivedSessionIds?: () => readonly string[];
+    /**
+     * Registry-global pin set, most recently pinned first (protocol §5.8.4).
+     * `undefined` means the host exposes no pin set at all, which the phone must
+     * distinguish from an empty one; the summaries then carry no `pinned` flag.
+     */
+    pinnedSessionIds?: () => readonly string[] | undefined;
+    /**
+     * Bridge-owned manual session order (protocol §5.8.4). Absent only in hosts
+     * with no bridge store; the list then keeps pure upstream order.
+     */
+    manualOrder?: ManualOrderStore;
     /**
      * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). The subscribe
      * snapshot is fitted under this budget so an oversized session degrades into a
@@ -117,6 +130,55 @@ export declare function mapCreateError(error: unknown): BridgeError;
  * 70-session list exceed the 1 MiB bridge->mobile frame budget.
  */
 export declare function mapSessionSummary(row: Record<string, unknown>, workspaceId?: string): SessionSummary;
+/**
+ * Container key for sessions the workspace registry does not account
+ * (docs/protocol.md §5.8.4). These render under "Ungrouped"; they have no
+ * workspaceId, yet they still get a bridge-owned manual order of their own, so
+ * the sentinel is a first-class container id on the wire.
+ */
+export declare const UNGROUPED_CONTAINER_KEY = "__ungrouped__";
+/**
+ * Read/write port for the bridge-owned manual session order (protocol §5.8.4).
+ * bridge.ts implements it over `BridgeStore.manualOrders`, which keeps the
+ * ordering logic below free of storage concerns and directly unit-testable.
+ */
+export interface ManualOrderStore {
+    get(key: string): readonly string[] | undefined;
+    set(key: string, sessionIds: readonly string[]): Promise<void>;
+}
+/** The one container a session belongs to: its Workspace, or the ungrouped sentinel. */
+export declare function containerKeyFor(workspaceId: string | undefined): string;
+/**
+ * Effective display order of one container (protocol §5.8.4):
+ *
+ *   [...members the saved order does not know (upstream relative order), ...saved members still present]
+ *
+ * A session created after the user last dragged has no saved slot, so it
+ * surfaces first instead of being buried under an order that predates it. Ids
+ * that left the container are dropped, which is also what keeps a stale store
+ * from resurrecting a deleted session. The result holds exactly the same id
+ * multiset as `members`, so the caller can map it back onto the slots the
+ * container already occupies.
+ */
+export declare function effectiveContainerOrder(members: readonly string[], saved: readonly string[] | undefined): string[];
+/**
+ * DOM-insertBefore-like move inside one container. `beforeSessionId` absent means
+ * "move to the end"; an anchor equal to the moved session is a no-op rather than
+ * an accidental move to the end.
+ */
+export declare function reorderContainer(members: readonly string[], sessionId: string, beforeSessionId: string | undefined): string[];
+/**
+ * `session/list` order projection (protocol §5.8.2):
+ *
+ *  1. pinned sessions first, in `pinnedSessionIds` order (most recently pinned first);
+ *  2. every other session keeps its upstream position — the bridge never re-sorts
+ *     the host list, because DSH orders sessions by `updatedAt` and a
+ *     registry-order projection would flip the phone to "oldest created first";
+ *  3. a saved manual order permutes the members of its own container *within the
+ *     slots that container already occupies*, so containers without a saved order
+ *     — and hosts that never dragged anything — come out in upstream order.
+ */
+export declare function projectSessionOrder(items: readonly SessionSummary[], pinnedSessionIds: readonly string[] | undefined, savedOrders?: Record<string, readonly string[]> | undefined): SessionSummary[];
 /** Recursively cap long string leaves so one event frame stays under the wire limit. */
 export declare function truncateEventLeaves(event: RawSessionEvent, maxString?: number): {
     event: RawSessionEvent;
@@ -183,16 +245,42 @@ export declare class SessionService {
      * envelope/id overhead can never push a fitted snapshot back over the limit.
      */
     private get snapshotBudgetBytes();
-    /** Sessions hidden from the phone: archived plus subagent children (protocol §5.8.2). */
-    private isVisible;
+    /** The archive set the host reports for this call (protocol §5.8.2). */
+    private archivedSet;
+    /** Saved manual order for every container present in `items`, when any exists. */
+    private savedOrdersFor;
+    /**
+     * Project one upstream row for the phone (protocol §5.8.2). `origin:
+     * "subagent"` rows are never returned; archived rows follow `mode`; a returned
+     * row is marked `archived` and/or `pinned` so the phone never has to re-derive
+     * a set the host owns.
+     */
     private mapVisible;
-    list(): Promise<{
+    /**
+     * List the sessions the phone may see, in the order it shows them (protocol
+     * §5.8.2): the pinned block first, then upstream order with each container's
+     * saved manual order applied in place.
+     */
+    list(args?: {
+        archived?: ArchivedFilter;
+    }): Promise<{
         items: SessionSummary[];
     }>;
-    /** Visible sessions only — the source for `workspace/list` counts (§5.8.1). */
+    /**
+     * Visible sessions under the DEFAULT filter — the source for `workspace/list`
+     * counts (§5.8.1). `workspace/list` carries no `archived` argument, so its
+     * counts describe what a client that never sends the field sees; that keeps
+     * them consistent with the list every v1 client gets.
+     */
     listVisible(): Promise<SessionSummary[]>;
+    /**
+     * Search keeps the upstream relevance order (protocol §5.8.2): visibility and
+     * the `archived`/`pinned` flags apply, but neither the pinned block nor a
+     * saved manual order is projected onto a relevance ranking.
+     */
     search(args: {
         query: string;
+        archived?: ArchivedFilter;
     }): Promise<{
         items: SessionSummary[];
         hasMore: boolean;

@@ -252,3 +252,40 @@ test("a non-integer number draft is refused, not coerced", () => {
   assert.equal(result.invalid, true);
   assert.deepEqual(result.ops, []);
 });
+
+test("the page links to the Host-served pairing page, not to an inert URL", () => {
+  // Regression: the page used to print `.../admin/bindings?format=html&token=…`
+  // as plain text — a URL nobody can click and whose token placeholder is fake.
+  // Enabling the plugin then left no discoverable way to scan the QR code.
+  const source = readFileSync(CLIENT, "utf8");
+  assert.match(source, /PAIR_PATH\s*=\s*"\/mobile-bridge\/pair"/, "the pairing entry must be a real route");
+  assert.match(source, /href:\s*PAIR_PATH/, "the page must render it as a link");
+  assert.match(source, /"a"/, "an anchor, not a span of text");
+  // The loopback hint stays (headless profiles still need it), but it must come
+  // AFTER the clickable entry — the pairing link is the primary path now.
+  const pairAt = source.indexOf("pairBox");
+  const adminAt = source.indexOf('t("adminHint")');
+  assert.ok(pairAt >= 0 && adminAt >= 0, "both entry points must exist");
+  assert.ok(pairAt < adminAt, "the pairing link must be offered before the loopback hint");
+  // Both dictionaries must carry the new keys, or the page renders raw ids.
+  for (const key of ["pairTitle", "pairHint", "pairOpen", "adminTokenHint"]) {
+    // Keys are plain identifiers in the dictionaries and quoted at use sites.
+    const declared = new RegExp("^\\s*" + key + ":\\s*\"", "gm");
+    assert.equal(
+      (source.match(declared) ?? []).length,
+      2,
+      `dictionary key ${key} needs a zh AND an en entry, else one locale shows a raw id`,
+    );
+    assert.ok(source.includes('t("' + key + '")'), `dictionary key ${key} is never rendered`);
+  }
+});
+
+test("the pairing link is same-origin and carries no credential", () => {
+  const source = readFileSync(CLIENT, "utf8");
+  const match = /PAIR_PATH\s*=\s*"([^"]+)"/.exec(source);
+  assert.ok(match, "PAIR_PATH must be declared");
+  const path = match[1];
+  assert.ok(path.startsWith("/"), "must be origin-relative so a proxy mount keeps working");
+  assert.doesNotMatch(path, /^https?:/, "must not hard-code an origin");
+  assert.ok(!path.includes("token="), "must never carry a credential in the URL");
+});

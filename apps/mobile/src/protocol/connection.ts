@@ -31,6 +31,7 @@ import {
   relayProofContext,
   type AnswerValue,
   type ApprovalRequestFrame,
+  type ArchivedFilter,
   type AssistantFrame,
   type AttachmentKind,
   type BindingRevokedFrame,
@@ -1479,8 +1480,12 @@ export class ProtocolConnection {
   // Public operations (contracts/client.ts MobileConnection)
   // -------------------------------------------------------------------------
 
-  listSessions(): Promise<SessionSummary[]> {
-    return this.rpc("session/list", {}, 15_000).then((value) => {
+  listSessions(options: { archived?: ArchivedFilter } = {}): Promise<SessionSummary[]> {
+    return this.rpc(
+      "session/list",
+      options.archived === undefined ? {} : { archived: options.archived },
+      15_000,
+    ).then((value) => {
       if (!isRecord(value) || !Array.isArray(value.items)) {
         throw new ClientProtocolError("protocol/bad-frame", "session/list response is malformed", { retryable: false });
       }
@@ -1501,8 +1506,87 @@ export class ProtocolConnection {
     return {
       items: value.items as WorkspaceSummary[],
       archivedSessionIds: Array.isArray(value.archivedSessionIds) ? (value.archivedSessionIds as string[]) : [],
+      // §5.8.4: an absent `pinnedSessionIds` means the host exposes no pin set
+      // at all, so the phone must hide every pin affordance. Never fabricate an
+      // empty array here: that would claim "no session is pinned".
+      ...(Array.isArray(value.pinnedSessionIds) ? { pinnedSessionIds: value.pinnedSessionIds as string[] } : {}),
       ...(isNonEmptyString(value.defaultWorkspaceId) ? { defaultWorkspaceId: value.defaultWorkspaceId } : {}),
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Session organization (protocol §5.8.2/§5.8.4)
+  // -------------------------------------------------------------------------
+  //
+  // All five mutations change host state and are non-idempotent per §4.4: they
+  // are never auto-retried, and a failure keeps the frozen wire code so the
+  // caller can act on it (`session/active` -> "stop the session first").
+
+  /** `session/archive`; `stopActivity` mirrors the host verb (§5.8.2). */
+  async archiveSession(sessionId: string, options: { stopActivity?: boolean } = {}): Promise<string[]> {
+    const value = await this.rpc(
+      "session/archive",
+      { sessionId, ...(options.stopActivity === true ? { stopActivity: true } : {}) },
+      30_000,
+    );
+    if (!isRecord(value) || !Array.isArray(value.archivedSessionIds)) {
+      throw new ClientProtocolError("protocol/bad-frame", "session/archive response is malformed", { retryable: false });
+    }
+    return value.archivedSessionIds as string[];
+  }
+
+  async unarchiveSession(sessionId: string): Promise<string[]> {
+    const value = await this.rpc("session/unarchive", { sessionId }, 30_000);
+    if (!isRecord(value) || !Array.isArray(value.archivedSessionIds)) {
+      throw new ClientProtocolError("protocol/bad-frame", "session/unarchive response is malformed", { retryable: false });
+    }
+    return value.archivedSessionIds as string[];
+  }
+
+  async pinSession(sessionId: string): Promise<string[]> {
+    const value = await this.rpc("session/pin", { sessionId }, 30_000);
+    if (!isRecord(value) || !Array.isArray(value.pinnedSessionIds)) {
+      throw new ClientProtocolError("protocol/bad-frame", "session/pin response is malformed", { retryable: false });
+    }
+    return value.pinnedSessionIds as string[];
+  }
+
+  async unpinSession(sessionId: string): Promise<string[]> {
+    const value = await this.rpc("session/unpin", { sessionId }, 30_000);
+    if (!isRecord(value) || !Array.isArray(value.pinnedSessionIds)) {
+      throw new ClientProtocolError("protocol/bad-frame", "session/unpin response is malformed", { retryable: false });
+    }
+    return value.pinnedSessionIds as string[];
+  }
+
+  /**
+   * `session/reorder`. `beforeSessionId` absent = move to the end of the
+   * container. The returned `workspaceId` is the ordering container — a real
+   * Workspace id for grouped sessions, the `"__ungrouped__"` sentinel for
+   * ungrouped ones — and is deliberately NOT validated against the known
+   * Workspace list.
+   */
+  async reorderSession(
+    sessionId: string,
+    beforeSessionId?: string,
+  ): Promise<{ workspaceId: string; sessionIds: string[] }> {
+    const value = await this.rpc(
+      "session/reorder",
+      { sessionId, ...(beforeSessionId === undefined ? {} : { beforeSessionId }) },
+      30_000,
+    );
+    if (!isRecord(value) || !isNonEmptyString(value.workspaceId) || !Array.isArray(value.sessionIds)) {
+      throw new ClientProtocolError("protocol/bad-frame", "session/reorder response is malformed", { retryable: false });
+    }
+    return { workspaceId: value.workspaceId, sessionIds: value.sessionIds as string[] };
+  }
+
+  async forkSession(sessionId: string): Promise<{ sessionId: string }> {
+    const value = await this.rpc("session/fork", { sessionId }, 60_000);
+    if (!isRecord(value) || !isNonEmptyString(value.sessionId)) {
+      throw new ClientProtocolError("protocol/bad-frame", "session/fork response is malformed", { retryable: false });
+    }
+    return { sessionId: value.sessionId };
   }
 
   /**

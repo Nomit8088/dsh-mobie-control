@@ -1,0 +1,404 @@
+/**
+ * Session organization store tests (docs/handoff/2026-10-21-session-organization.md §3.2):
+ * the three archived-filter modes, the archive/unarchive/pin/unpin/reorder/fork
+ * success + failure paths, and the capability gating that hides each affordance
+ * on a host whose bridge never advertised it (protocol §2.3).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { createAppStore } from "../src/store/store.ts";
+import { createFakeDeps, makeFakeHost, makeFakeSession } from "../src/store/fake-client.ts";
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function workspace(workspaceId, title) {
+  return {
+    workspaceId,
+    title,
+    path: `D:/projects/${title}`,
+    sessionCount: 0,
+    createdAt: "2026-10-18T00:00:00.000Z",
+    updatedAt: "2026-10-19T00:00:00.000Z",
+  };
+}
+
+async function fixture(options = {}) {
+  const deps = createFakeDeps({
+    sessions: [
+      makeFakeSession({ sessionId: "s_plain", workspaceId: "w1" }),
+      makeFakeSession({ sessionId: "s_archived", workspaceId: "w1" }),
+      makeFakeSession({ sessionId: "s_other", workspaceId: "w2" }),
+      makeFakeSession({ sessionId: "s_ungrouped" }),
+    ],
+    workspaces: [workspace("w1", "alpha"), workspace("w2", "beta")],
+    archivedSessionIds: ["s_archived"],
+    ...options,
+  });
+  const store = createAppStore(deps);
+  await store.getState().init();
+  await tick();
+  return { deps, store, state: () => store.getState() };
+}
+
+function lastCall(deps, method) {
+  return [...deps.client.calls].reverse().find((call) => call.method === method);
+}
+
+function sessionIds(state) {
+  return state.sessions.map((session) => session.sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// Archived filter (诉求 3)
+// ---------------------------------------------------------------------------
+
+test("archivedFilter defaults to hide and every refresh carries the current mode", async () => {
+  const { deps, state, store } = await fixture();
+  try {
+    assert.equal(state().archivedFilter, "hide");
+    // "hide" is the bridge default, so a plain refresh sends an argument-less
+    // request (identical to v1); the store must still pass it explicitly rather
+    // than dropping the filter, otherwise the filter would reset on reconnect.
+    assert.deepEqual(lastCall(deps, "refreshSessions").args, {});
+    assert.deepEqual(sessionIds(state()).sort(), ["s_other", "s_plain", "s_ungrouped"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("each of the three modes is sent to the bridge and re-projects the visible rows", async () => {
+  for (const mode of ["hide", "show", "only"]) {
+    const { deps, state } = await fixture();
+    try {
+      await state().setArchivedFilter(mode);
+      assert.equal(state().archivedFilter, mode);
+      const expected = mode === "hide" ? {} : { archived: mode };
+      assert.deepEqual(lastCall(deps, "refreshSessions").args, expected);
+      const ids = sessionIds(state());
+      if (mode === "hide") {
+        assert.equal(ids.includes("s_archived"), false, "hide must not return archived rows");
+      } else if (mode === "only") {
+        assert.deepEqual(ids, ["s_archived"]);
+      } else {
+        assert.equal(ids.includes("s_archived"), true);
+        assert.equal(ids.includes("s_plain"), true);
+      }
+    } finally {
+      state().dispose();
+    }
+  }
+});
+
+test("show mode marks archived rows instead of hiding them, and only mode keeps them marked", async () => {
+  const { state } = await fixture();
+  try {
+    await state().setArchivedFilter("show");
+    const archived = state().sessions.find((session) => session.sessionId === "s_archived");
+    assert.equal(archived.archived, true);
+    // The bridge omits the flag on non-archived rows (it never sends `false`),
+    // so the double must not fabricate one either (§1.1).
+    const plain = state().sessions.find((session) => session.sessionId === "s_plain");
+    assert.equal(plain.archived, undefined);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("only mode flags every returned row as archived", async () => {
+  const { state } = await fixture();
+  try {
+    await state().setArchivedFilter("only");
+    assert.deepEqual(sessionIds(state()), ["s_archived"]);
+    assert.equal(state().sessions.every((session) => session.archived === true), true);
+  } finally {
+    state().dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Archive / unarchive
+// ---------------------------------------------------------------------------
+
+test("archiveSession updates the authoritative set, re-reads workspaces and refreshes sessions", async () => {
+  const { deps, state } = await fixture();
+  try {
+    assert.equal(await state().archiveSession("s_plain"), true);
+    assert.deepEqual(lastCall(deps, "archiveSession").args, { sessionId: "s_plain" });
+    assert.deepEqual(state().workspaces.archivedSessionIds, ["s_archived", "s_plain"]);
+    assert.equal(deps.client.calls.some((call) => call.method === "refreshWorkspaces"), true);
+    assert.equal(
+      state().sessions.some((session) => session.sessionId === "s_plain"),
+      false,
+      "the refreshed hide-mode list must no longer contain the archived row",
+    );
+  } finally {
+    state().dispose();
+  }
+});
+
+test("archiving a running session without stopActivity is refused with the actionable reason", async () => {
+  const { deps, state } = await fixture({ organizationSessionActive: ["s_plain"] });
+  try {
+    assert.equal(await state().archiveSession("s_plain"), false);
+    assert.match(state().toast.text, /正在运行/);
+    assert.equal(state().toast.tone, "error");
+    assert.deepEqual(state().workspaces.archivedSessionIds, ["s_archived"], "a refused archive must not patch the cache");
+    assert.equal(state().sessions.some((session) => session.sessionId === "s_plain"), true);
+    // The caller retries explicitly with stopActivity; that call must carry it.
+    assert.equal(await state().archiveSession("s_plain", { stopActivity: true }), true);
+    assert.deepEqual(lastCall(deps, "archiveSession").args, { sessionId: "s_plain", stopActivity: true });
+    assert.deepEqual(state().workspaces.archivedSessionIds, ["s_archived", "s_plain"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a generic archive failure toasts the wire error and returns false without retrying", async () => {
+  const failure = Object.assign(new Error("host exploded"), { code: "session/archive-failed" });
+  const { deps, state } = await fixture({ failOrganization: failure });
+  try {
+    assert.equal(await state().archiveSession("s_plain"), false);
+    assert.match(state().toast.text, /session\/archive-failed/);
+    assert.match(state().toast.text, /不会自动重试/);
+    assert.equal(deps.client.calls.filter((call) => call.method === "archiveSession").length, 1);
+    assert.deepEqual(state().workspaces.archivedSessionIds, ["s_archived"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("unarchiveSession removes the row from the set and the row becomes visible again", async () => {
+  const { deps, state } = await fixture();
+  try {
+    assert.equal(await state().unarchiveSession("s_archived"), true);
+    assert.deepEqual(lastCall(deps, "unarchiveSession").args, { sessionId: "s_archived" });
+    assert.deepEqual(state().workspaces.archivedSessionIds, []);
+    assert.equal(state().sessions.some((session) => session.sessionId === "s_archived"), true);
+  } finally {
+    state().dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Pin / unpin
+// ---------------------------------------------------------------------------
+
+test("pin and unpin replace the cached pin set and reorder the visible list", async () => {
+  const { deps, state } = await fixture({ pinnedSessionIds: ["s_other"] });
+  try {
+    assert.equal(state().pinCapability, true);
+    assert.equal(state().sessions[0].sessionId, "s_other", "a pinned row is projected first (§2.2)");
+
+    assert.equal(await state().pinSession("s_plain"), true);
+    assert.deepEqual(lastCall(deps, "pinSession").args, { sessionId: "s_plain" });
+    assert.deepEqual(state().workspaces.pinnedSessionIds, ["s_plain", "s_other"]);
+    assert.deepEqual(sessionIds(state()).slice(0, 2), ["s_plain", "s_other"]);
+
+    assert.equal(await state().unpinSession("s_other"), true);
+    assert.deepEqual(state().workspaces.pinnedSessionIds, ["s_plain"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("an absent pin set stays absent: the phone must not fabricate an empty one", async () => {
+  const { deps, state } = await fixture();
+  try {
+    assert.equal("pinnedSessionIds" in state().workspaces, false);
+    assert.equal(await state().pinSession("s_plain"), true);
+    assert.deepEqual(lastCall(deps, "refreshWorkspaces").args, {}, "refreshWorkspaces never invents a pin set");
+  } finally {
+    state().dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Reorder (诉求 4, 长按拖拽)
+// ---------------------------------------------------------------------------
+
+test("reorderSession sends beforeSessionId and re-reads the authoritative order", async () => {
+  const { deps, state } = await fixture();
+  try {
+    // Default "hide": the archived member of w1 is not on screen at all.
+    assert.deepEqual(sessionIds(state()), ["s_plain", "s_other", "s_ungrouped"]);
+    assert.equal(await state().reorderSession("s_other", "s_plain"), true);
+    assert.deepEqual(lastCall(deps, "reorderSession").args, { sessionId: "s_other", beforeSessionId: "s_plain" });
+    // The bridge re-projects the order, so the session list must be re-read
+    // (with the current mode — "hide" travels as an omission, see above).
+    assert.deepEqual(lastCall(deps, "refreshSessions").args, {});
+    // w1 becomes [s_other, s_plain, s_archived]; the hidden member stays hidden.
+    assert.deepEqual(sessionIds(state()), ["s_other", "s_plain", "s_ungrouped"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("reorder without beforeSessionId moves the row to the end of its container", async () => {
+  const { deps, state } = await fixture();
+  try {
+    assert.equal(await state().reorderSession("s_plain"), true);
+    assert.deepEqual(lastCall(deps, "reorderSession").args, { sessionId: "s_plain" });
+    // w1 becomes [s_other, s_plain, s_archived]: s_plain still precedes the
+    // hidden archived member, which keeps the visible order unchanged.
+    assert.deepEqual(sessionIds(state()), ["s_plain", "s_other", "s_ungrouped"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("reorder respects the archived member when show mode is active", async () => {
+  const { state } = await fixture();
+  try {
+    await state().setArchivedFilter("show");
+    assert.deepEqual(sessionIds(state()), ["s_plain", "s_archived", "s_other", "s_ungrouped"]);
+    assert.equal(await state().reorderSession("s_other", "s_plain"), true);
+    assert.deepEqual(sessionIds(state()), ["s_other", "s_plain", "s_archived", "s_ungrouped"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("an ungrouped session is reorderable: no local workspaceId precondition blocks it", async () => {
+  const { deps, state } = await fixture();
+  try {
+    assert.equal(await state().reorderSession("s_ungrouped"), true);
+    // The bridge's container sentinel ("__ungrouped__") is irrelevant to the phone.
+    assert.deepEqual(deps.client.calls.findLast((call) => call.method === "reorderSession").args, { sessionId: "s_ungrouped" });
+    assert.equal(sessionIds(state()).includes("s_ungrouped"), true);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a reorder failure toasts and leaves the cached order untouched", async () => {
+  const failure = Object.assign(new Error("not grouped"), { code: "session/reorder-failed" });
+  const { state } = await fixture({ failOrganization: failure });
+  try {
+    const before = sessionIds(state());
+    assert.equal(await state().reorderSession("s_plain", "s_archived"), false);
+    assert.match(state().toast.text, /调整会话顺序失败/);
+    assert.deepEqual(sessionIds(state()), before);
+  } finally {
+    state().dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Fork
+// ---------------------------------------------------------------------------
+
+test("forkSession returns the new session id, refreshes the list and toasts success", async () => {
+  const { deps, state } = await fixture();
+  try {
+    const forked = await state().forkSession("s_plain");
+    assert.equal(typeof forked, "string");
+    assert.deepEqual(lastCall(deps, "forkSession").args, { sessionId: "s_plain" });
+    assert.equal(state().sessions.some((session) => session.sessionId === forked), true);
+    assert.equal(state().toast.tone, "success");
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a fork failure returns undefined and toasts the wire error", async () => {
+  const failure = Object.assign(new Error("fork rejected"), { code: "session/fork-failed" });
+  const { state } = await fixture({ failFork: failure });
+  try {
+    assert.equal(await state().forkSession("s_plain"), undefined);
+    assert.match(state().toast.text, /session\/fork-failed/);
+    assert.equal(state().toast.tone, "error");
+  } finally {
+    state().dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Capability gating (protocol §2.3)
+// ---------------------------------------------------------------------------
+
+test("a host with organization capabilities enables all three flags and calls through", async () => {
+  const { state } = await fixture();
+  try {
+    assert.equal(state().archiveCapability, true);
+    assert.equal(state().pinCapability, true);
+    assert.equal(state().reorderCapability, true);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a host without a workspace registry advertises none of them and never calls the method", async () => {
+  const { deps, state } = await fixture({ workspaceCapability: false });
+  try {
+    assert.equal(state().archiveCapability, false);
+    assert.equal(state().pinCapability, false);
+    assert.equal(state().reorderCapability, false);
+    assert.equal(await state().archiveSession("s_plain"), false);
+    assert.equal(await state().pinSession("s_plain"), false);
+    assert.equal(await state().reorderSession("s_plain"), false);
+    assert.match(state().toast.text, /不支持/);
+    for (const method of ["archiveSession", "pinSession", "reorderSession"]) {
+      assert.equal(deps.client.calls.some((call) => call.method === method), false, `${method} must not be sent`);
+    }
+  } finally {
+    state().dispose();
+  }
+});
+
+test("disconnecting downgrades the capabilities to unknown instead of keeping the last host's", async () => {
+  const hostA = makeFakeHost();
+  const { deps, state } = await fixture({ hosts: [hostA] });
+  try {
+    assert.equal(state().archiveCapability, true);
+    await deps.client.disconnect();
+    await tick();
+    assert.equal(state().archiveCapability, false);
+    assert.equal(state().pinCapability, false);
+    assert.equal(state().reorderCapability, false);
+    assert.equal(await state().archiveSession("s_plain"), false);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("an explicit capability list without the organization verbs still gates the actions", async () => {
+  const { deps, state } = await fixture({
+    capabilities: ["session/list", "workspace/list", "session/fork"],
+  });
+  try {
+    assert.equal(state().archiveCapability, false);
+    assert.equal(state().reorderCapability, false);
+    assert.equal(state().pinCapability, false);
+    assert.equal(await state().unarchiveSession("s_archived"), false);
+    assert.equal(await state().unpinSession("s_plain"), false);
+    assert.equal(deps.client.calls.some((call) => call.method === "unarchiveSession"), false);
+    // fork is advertised, so it still works on the same host.
+    assert.equal(typeof (await state().forkSession("s_plain")), "string");
+  } finally {
+    state().dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Host switch hygiene
+// ---------------------------------------------------------------------------
+
+test("switching hosts drops the previous host's organization sets", async () => {
+  const hostA = makeFakeHost();
+  const hostB = makeFakeHost({ hostId: "host-b", hostName: "B" });
+  const { deps, state } = await fixture({
+    hosts: [hostA, hostB],
+    workspaces: [],
+    archivedSessionIds: ["s_archived"],
+  });
+  try {
+    assert.deepEqual(state().workspaces.archivedSessionIds, ["s_archived"]);
+    deps.client.setWorkspaces([], { archivedSessionIds: [] });
+    await state().selectHost(hostB.hostId);
+    await tick();
+    assert.deepEqual(state().workspaces.archivedSessionIds, []);
+  } finally {
+    state().dispose();
+  }
+});

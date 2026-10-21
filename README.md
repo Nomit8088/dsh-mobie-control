@@ -97,6 +97,24 @@ P2 Android App LAN MVP → P3 自托管 Gateway + 多电脑切换 + 小米推送
   - **admin token**：`/admin/*` 全部要求 `Bearer` 或 `?token=`（`timingSafeEqual`，loopback 检查在前），
     token 存 `<dataDir>/admin.token`；probe/e2e/页面均已适配；破坏性操作另有服务端 `confirm` 兜底；
   - 事实基准（5 个「静默失败」的坑）见 [implementation-facts.md §M](docs/implementation-facts.md)。
+- [x] **阶段 2 增补：GUI 内扫码入口 + 启动可见提示（2026-10-22）**
+  - 修掉一个真实可用性缺陷：**启用插件后没有任何进入扫码的入口**。配对/设备页原先只挂在 loopback
+    admin 端口上，靠一个要手抄的 `admin.token` 进；配置页里那行地址是**纯文本**且 token 位置是假占位符，
+    而 DSH 的 `ctx.logger.info` 在默认 `dsh web` 里**没有任何可见出口**（cordis 只缓冲、
+    app-boot 只把 warn/error 收进启动报告），于是那行"启动日志打印一次"的提示从来没显示过；
+  - **新增 `/mobile-bridge/*` 路由**（`src/web-pages.ts`）：配对页与设备页注册到 **DSH Web 自己的 origin**，
+    鉴权走 DSH 浏览器会话 cookie（`connection.isAuthenticated` / `authorizeIndex`），页面里**不渲染任何凭据**；
+    `/mobile-bridge` → 302 到 `/mobile-bridge/pair`；`?format=json` 与 `/admin/*` 同形；
+  - **配置页顶部新增「➜ 打开扫码配对页」真实链接**（同源相对路径，可穿透代理前缀），
+    loopback 地址降级为文字兜底并补上 token 文件位置；
+  - **启动时用 `console.log` 打印两个入口**（与 `dsh web:` 同一可见通道）：admin 地址 + GUI 扫码页地址；
+  - 顺带修两个会让入口整体消失的故障：`adminPort` 被占用时 `start()` 不再整体失败（GUI 入口因此幸存），
+    以及把 cordis service 的 `register`/`authorizeIndex` 换成包装对象调用会因 `this` 丢失而静默失败；
+  - 验证：mobile-protocol/bridge 单测 **186/186**、`tsc` 0 error；既有 admin API 检查 **35/35**；
+    隔离 `DSH_HOME` 里真实 `dsh plugin add` + 真实 `dsh web`：启动输出两行入口、`/mobile-bridge/pair`
+    返回 200 且真实生成二维码（headless Edge 实测 220×220 canvas + 一次性码）、
+    `/mobile-bridge/bindings` 200、GUI 内同源 fetch 200、无凭据泄漏、无 cookie 时 401；
+    细节见 [changelog](docs/changelog.md) 与 [protocol §14.2.1](docs/protocol.md)。
 - [x] **阶段 2 增补：附件发送（拍照 / 相册 / 文件）（2026-10-21）**
   - 输入区左侧 `+` 改为 DeepSeek 手机版式附件面板：展开/收起、三张卡片、选中预览/移除/进度；
     会话页「发送模式（Steer）」改为长按发送；
@@ -186,8 +204,12 @@ docs/       方案 / 事实 / 协议 / 安全 / 功能 / 视觉 / P0-P2 报告 /
 dsh plugin --profile web add @dsh-mobile/bridge     # 发布后
 dsh plugin --profile web add <本仓库>/packages/dsh-mobile-bridge   # 本地链接
 
-# 装完在 DSH Web：侧边栏「插件」→ @dsh-mobile/bridge → 编辑配置
-# 设备管理：http://127.0.0.1:3781/admin/bindings?format=html&token=…（token 在启动日志里）
+# 装完重启 DSH，然后任选一种入口扫码：
+#   1) DSH Web 里：侧边栏「插件」→ @dsh-mobile/bridge → 顶部「➜ 打开扫码配对页」
+#   2) 直接开：http://127.0.0.1:<dsh 端口>/mobile-bridge/pair
+#      （走 DSH 浏览器会话鉴权，不需要额外 token；浏览器没登录过时会被弹回首页登录）
+#   3) 无 GUI 的 headless profile：用启动日志里的 loopback 地址
+#      [mobile-bridge] mobile-bridge admin (loopback only): http://127.0.0.1:3781/admin/bindings?format=html&token=…
 ```
 
 > 说明：DSH 正在快速迭代（本机验证版本 `0.2.1-rc.2`）。插件只依赖稳定缝，协议走 `mobile/v1` 隔离；

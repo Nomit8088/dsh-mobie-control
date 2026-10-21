@@ -549,10 +549,17 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   v1 能力位命名与方法名一致（斜杠），功能位用短名：`session/list`、`session/search`、`session/create`、
   `session/rename`、`session/fork`、`session/history`、`session/send`、`session/stop`、`session/subscribe`、
   `session/projections`、`session/assistantStream`、`pending/list`、`approval`、`question`、`host/info`；
-  预留：`session/subscribeControl`【P2】、`workspace/list`【P3】、`relay`/`push`【P3】。
+  【P3】另有条件位 `workspace/list` 与会话组织五位 `session/archive`、`session/unarchive`、`session/pin`、
+  `session/unpin`、`session/reorder`（见下）；预留：`session/subscribeControl`【P2】、`relay`/`push`【P3】。
 - **`workspace/list` 是可选能力位**（§5.8）：bridge 只有在该 Host 上确实存在 `workspaceController` 时
   （web profile，§L9）才下发。手机在 caps 缺失时**必须退回平铺列表**，不得报错、不得禁用新建——
   此时 `session/create` 只接受 `cwd`，`workspaceId` 会被 bridge 以 `workspace/unavailable` 拒绝。
+- **会话组织能力位（补，2026-10-21）**：`session/archive`、`session/unarchive`、`session/pin`、
+  `session/unpin`、`session/reorder` 五个位**同进同出**。bridge 只在「存在 workspace registry」
+  且「controller 同时具备 `archiveSession`、`unarchiveSession`、`pinSession`、`unpinSession`、
+  `insertSessionBefore` 五个方法」时下发；缺任意一个 ⇒ 五位全部不下发（对照 §5.8.4）。
+  手机必须按位隐藏归档/置顶/拖拽入口，**不得**调用未广告的方法。
+  该门控只影响写动作：只要 registry 存在，`workspace/list` 与 `session/create.workspaceId` 照常可用。
 - `session/create` 带 `workspaceId` 的可用性**不单独设位**：由 `workspace/list` 位隐含
   （能列就能建；二者共用同一个 `workspaceController`）。新增 `workspace/default-unavailable` /
   `workspace/attach-failed` 等错误码对旧手机是可忽略的新 code（走 `internal/` 兜底展示）。
@@ -673,6 +680,13 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/fork-failed` | fork 失败（`atSeq` 非法等） | 否 | |
 | `session/rename-failed` | 重命名失败 | 否 | |
 | `session/stop-failed` | 取消失败 | 否 | |
+| `session/archive-failed` | 归档失败（除「运行中」「未知会话」外的上游失败） | 否 | §5.8.2 |
+| `session/unarchive-failed` | 取消归档失败 | 否 | §5.8.2 |
+| `session/pin-failed` | 置顶失败 | 否 | §5.8.4；**置顶已归档会话**上游报 `gateway/bad-request`，也落到本码（文案需说明「需先取消归档」） |
+| `session/unpin-failed` | 取消置顶失败 | 否 | §5.8.4 |
+| `session/reorder-failed` | 组内排序失败 | 否 | §5.8.4 |
+| `session/active` | 会话仍在运行（回合/子代理/后台任务/活跃计划），拒绝归档 | 否（`stopActivity:true`，或先停止再归档） | `details.{sessionId,activity}`；上游 `workspace/session-active` 的翻译（§5.8.2） |
+| `session/not-grouped` | 会话不属于任何工作区，无可排序容器 | 否 | **保留定义但不再返回**：2026-10-21 起未归属会话用 `__ungrouped__` 容器同样可排序（§5.8.4） |
 | `session/history-unavailable` | 历史分页不可用 | 是 | |
 | `session/projection-unsupported` | 投影不可用/迁移中 | 否 | §A5（`migration-required`） |
 
@@ -743,6 +757,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/fork` | ❌ 不自动 | 无（v1） | 同上；超时后对账 |
 | `session/rename` | ❌ 不自动 | 无（v1） | 超时后 `session/list` 对账 |
 | `session/stop` | ❌ 不自动 | 无 | 重复 cancel 可能误伤随后新开的回合；由用户手动重试 |
+| `session/archive`、`session/unarchive`、`session/pin`、`session/unpin`、`session/reorder` | ❌ 不自动 | 无 | 会话组织写动作（§5.8.2/§5.8.4）；超时后先 `session/list`（+`workspace/list`）对账再决定。`unarchive`/`unpin` 在上游虽幂等，客户端仍**不得自动重放**（用户可能已改变意图） |
 | `session/subscribe` | ✅ 自动（重连后） | `sessionId` | 每次订阅都是新快照；旧 `subId` 失效 |
 | `session/unsubscribe` | ✅ 自动 | `subId` | 幂等 |
 | `approval/respond` | ✅ 条件重试 | `pendingId` + `value` | 同值重复 ⇒ `ok:true, value:{submitted:true, settleState, duplicate:true, outcome?}`；不同值 ⇒ `interaction/conflict`（见 §7.3/§7.5 的结算确认规则） |
@@ -780,12 +795,17 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | mobile/v1 方法 | args | value | 官方映射（`implementation-facts.md`） |
 |---|---|---|---|
 | `host/info` | `{}` | `{host, caps, limits, authEpoch}` | bridge 本地元信息（不涉及 `modelCatalog`；v1 不做模型选择） |
-| `workspace/list`【P3】 | `{}` | `{items:[WorkspaceView], archivedSessionIds, defaultWorkspaceId?}` | `ctx.workspaceRegistry.list()` 同步投影（§L6）；**非流式**，每次现读 |
-| `session/list` | `{}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`（§A3）；bridge 附派生的 `workspaceId` 并按 §5.8 过滤 |
-| `session/search` | `{query}` | `{items, hasMore}` | `sessionController.search({query})`（§A3，响应形状已确认）；**非 P1 必需能力**，cap 位按后续阶段开放 |
+| `workspace/list`【P3】 | `{}` | `{items:[WorkspaceView], archivedSessionIds, pinnedSessionIds?, defaultWorkspaceId?}` | `ctx.workspaceRegistry.list()` 同步投影（§L6）；**非流式**，每次现读 |
+| `session/list` | `{archived?}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`（§A3）；bridge 附派生的 `workspaceId`、按 §5.8.2 过滤、按 §5.8.4 投影顺序 |
+| `session/search` | `{query, archived?}` | `{items, hasMore}` | `sessionController.search({query})`（§A3，响应形状已确认）；**非 P1 必需能力**，cap 位按后续阶段开放；保持上游相关度顺序，不投影顺序 |
 | `session/create` | `{workspaceId?, cwd?, agentPreset?}` | `{sessionId, agentPreset?, workspaceId?}` | `sessionController.create`；可能复用空白会话（§A2/§A3）；`workspaceId` 与 `cwd` **互斥**（§L3、§5.9） |
 | `session/rename` | `{sessionId, title}` | `{title, seq}` | `sessionController.rename`（§A3） |
 | `session/fork` | `{sessionId, atSeq?, allowMigration?}` | `{sessionId}` | `sessionController.fork`（§A3） |
+| `session/archive`【条件】 | `{sessionId, stopActivity?}` | `{archivedSessionIds}` | `workspaceController.archiveSession`（§5.8.2）；`stopActivity` 只有 `=== true` 有效 |
+| `session/unarchive`【条件】 | `{sessionId}` | `{archivedSessionIds}` | `workspaceController.unarchiveSession`（§5.8.2）；上游幂等 |
+| `session/pin`【条件】 | `{sessionId}` | `{pinnedSessionIds}` | `workspaceController.pinSession`（§5.8.4）；集合顺序 = 最近置顶在前 |
+| `session/unpin`【条件】 | `{sessionId}` | `{pinnedSessionIds}` | `workspaceController.unpinSession`（§5.8.4）；上游幂等 |
+| `session/reorder`【条件】 | `{sessionId, beforeSessionId?, workspaceId?}` | `{workspaceId, sessionIds}` | bridge 自持手动顺序（§5.8.4）；accounted 会话额外 best-effort 同步 `insertSessionBefore` |
 | `session/history` | `{sessionId, throughSeq, beforeSeq?, maxMessages?, turnWindow?}` | `{records, hasMore}` ✅ | `sessionController.page`（§A5；官方 `SessionPage` = `{records, hasMore}`，`records` 与订阅快照同构） |
 | `session/send` | `{sessionId, requestId, mode, content, clientTimeZone?}` | `{accepted:true, duplicate?}` | `sessionController.prompt`（§A4） |
 | `session/stop` | `{sessionId}` | `{accepted:true}` | `sessionController.cancel`（§A5） |
@@ -804,12 +824,14 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - 方法名分隔符是 `/`；命名空间只用于分组，bridge 按完整字符串匹配白名单。
 - **v1 不暴露**：terminal、settings、pluginManager、任意文件浏览、模型选择。附件只开放 §5.10 的
   「用户选择的图片/文件上传 + prompt 引用」，**不是**任意路径浏览或读写；不要让协议新增 path 参数。
-- **v1 暴露 WorkSpace（P3）**：`workspace/list` 与 `session/create.workspaceId` 只做「分类 + 选择」，
-  **不做**工作区创建/重命名/删除、归档动作、pin、组内排序。依据见 §L；刻意不暴露 `workspace/follow`
-  （registry 是同步投影，见 §L6）与 `directoryPicker/*`（目录选择属桌面能力）。
+- **v1 暴露 WorkSpace（P3）**：`workspace/list`、`session/create.workspaceId`，以及 §5.8.4 的五个组织方法
+  （归档/取消归档/置顶/取消置顶/组内排序，条件能力位，见 §3.5）。v1 仍**不暴露**工作区
+  create/rename/delete、`workspace/follow`（registry 是同步投影，见 §L6）与 `directoryPicker/*`
+  （目录选择属桌面能力）。
 - `SessionSummary` 只下发手机需要的字段（bridge 裁剪）：`sessionId`、`title`、`running`、`blank`、
   `updatedAt`、`parentSessionId`、`origin`、`cwd`（可脱敏为 basename）、`agentAvailable`、`projections`（裁剪后）、
-  `workspaceId`（**bridge 派生**，见 §5.8）。
+  `workspaceId`（**bridge 派生**，见 §5.8）、`archived`（归档行，仅在筛选模式允许返回归档行时出现）、
+  `pinned`（在置顶集合中；顺序以 `workspace/list.pinnedSessionIds` 为准，该标记只标行）。
   官方字段全集见 §A2（`types.d.ts:160–173`）。
 
 ### 5.2 参数陷阱与 bridge 责任
@@ -955,6 +977,10 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 ### 5.8 工作区分类与筛选（P3）
 
 > **实现状态（2026-10-20）**：✅ 已实现并于真实 DSH 验证（`tools/bridge-probe` 场景 `r9`，10/10 断言通过）。
+>
+> **扩展（2026-10-21）**：归档三态筛选（`archived`）、归档/取消归档、置顶/取消置顶、组内排序
+> （§5.8.2、§5.8.4）。顺序基线仍是**上游顺序**；桥接自持的手动顺序存在 bridge 状态文件，对 DSH
+> registry 的写入只是 best-effort 镜像——原因见 §5.8.4 开头的核实结论。
 
 #### 5.8.1 `workspace/list`
 
@@ -973,6 +999,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
         "updatedAt": "2026-10-19T14:57:39.153Z" }
     ],
     "archivedSessionIds": ["session-…"],
+    "pinnedSessionIds": ["session-…"],
     "defaultWorkspaceId": "60bf536e-…"
   }
 }
@@ -985,29 +1012,61 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - `items` 顺序 = 注册表权威顺序（`workspaceIds`），手机不得重排。
 - `path` 是 canonical 绝对路径（已 `fs.realpath`）。手机**只用于副标题展示**（可 `shortDir`），
   不得用它反推或拼接文件路径。
-- `sessionCount` 是**过滤后**的计数：与 `session/list` 同口径（§5.8.2），即已排除归档与 subagent。
-  未分组的数量**不在本响应内**，由手机从 `session/list` 自行统计（`workspaceId === undefined`）。
-- `archivedSessionIds` 本期**只用于读侧隐藏**（§5.8.2）；v1 不提供归档/取消归档动作。
+- `sessionCount` 是**过滤后**的计数，口径 = `session/list` 的**默认模式**（`archived` 缺省 `hide`，§5.8.2）：
+  已排除归档行与 subagent。本方法**不带 `archived` 参数**，所以筛选模式为 `show`/`only` 时，
+  手机看到的行数会多于 `sessionCount`；**分组标题的计数必须由手机按当前筛选结果自行统计**，
+  不要拿 `sessionCount` 去对齐 `show`/`only` 的行数。未分组的数量**不在本响应内**
+  （同样由手机统计 `workspaceId === undefined`）。
+- `archivedSessionIds` 是**权威归档集合**（不再是「只读隐藏名单」）：三个筛选模式与
+  `SessionSummary.archived` 都以它为准；手机在归档/取消归档成功后用返回值原地更新它（§5.8.2）。
+  该数组是追加顺序，**不代表任何显示顺序**。
+- `pinnedSessionIds` 是**权威置顶集合，也是置顶块的显示顺序**（最近置顶在前，§5.8.4）。
+  **缺省 = 该宿主没有置顶集合**，手机必须隐藏所有置顶入口，不得当成空集合处理。
 - `defaultWorkspaceId` 是 **bridge 配置**的默认工作区（§5.9.2），不是 DSH 的首次使用默认工作区
   （后者无公开读接口，见 §L8）。bridge 未配置时该字段缺省。
 - 能力缺失（非 web profile 无 workspace controller，§L9）⇒ 该能力位不出现在 `hello_ok.caps` 中；
   手机在 caps 缺失时必须**退回平铺列表**，不得报错。
 
-#### 5.8.2 可见性口径（`session/list` 与 `session/search`）
+#### 5.8.2 可见性口径与归档写动作（`session/list` / `session/search` / `session/archive`）
 
-手机的默认可见性对齐桌面 `sessionVisible()`，但**本期只做归档隐藏**（用户已确认）：
+可见性对齐桌面 `sessionVisible()`：`origin === 'subagent'` **永不下发**；归档行由请求里的 `archived`
+参数决定（**缺省 `hide`**，与 v1 行为一致）：
 
-| 条件 | 是否下发 | 说明 |
-|---|---|---|
-| `origin === 'subagent'` | ❌ 隐藏 | 桌面同样隐藏；子 agent 走父会话 |
-| `sessionId ∈ archivedSessionIds` | ❌ 隐藏 | **本期唯一的读侧隐藏**；无归档动作 |
-| `blank === true` 且非当前会话 | ✅ **照常下发** | 与桌面不同：手机会话打开后才能看到刚建的空会话，隐藏会造成「刚建就消失」 |
-| 其他 | ✅ 下发 | |
+| `archived` | 语义（UI 文案） | 归档行 | 非归档行 |
+|---|---|---|---|
+| `"hide"`（缺省） | 隐藏已归档 | ❌ 不返回 | ✅ 返回 |
+| `"show"` | 全部对话（显示已归档） | ✅ 返回且 `archived: true` | ✅ 返回 |
+| `"only"` | 仅显示已归档 | ✅ 返回且 `archived: true` | ❌ 不返回 |
 
-- 该口径必须在 `session/list` **和** `session/search` 上一致。
-- 过滤发生在 bridge，**不改 DSH 返回的 `seq`/事件结构**；`SessionSummary` 只少一行，不裁剪字段。
+- `session/list` 与 `session/search` 必须使用**同一口径**。非法取值（不在三值内）⇒ `protocol/args-invalid`，
+  **不得静默当成缺省**——那会把「显式要求看归档」变成「看不到」。
+- `SessionSummary.archived` 只出现在允许返回归档行的模式下（`hide` 模式不返回归档行，也就不带该标记）；
+  `SessionSummary.pinned` 由置顶集合计算，与筛选模式无关（§5.8.4）。
+- `blank === true` 且非当前会话：✅ **照常下发**（与桌面不同：手机会话打开后才能看到刚建的空会话，
+  隐藏会造成「刚建就消失」）。
+- 过滤发生在 bridge，**不改 DSH 返回的 `seq`/事件结构**；`SessionSummary` 只是少一行，字段不裁剪。
 - 若某 workspace 过滤后 `sessionCount === 0`，`workspace/list` 仍返回该 workspace（与桌面一致：
-  空工作区仍然显示为分组），由手机决定是否折叠。
+  空工作区仍显示为分组），由手机决定是否折叠。
+- 宿主没有 registry（无 `workspace/list`）时 bridge 读不到归档集合，**不把任何会话当作归档行**：
+  `session/list` 按老行为返回全部非 subagent 行（§2.5 兼容）；此时手机也看不到归档筛选入口。
+
+归档写动作（条件能力位，见 §3.5）：
+
+```jsonc
+{ "t": "req", "id": "c_30", "method": "session/archive",
+  "args": { "sessionId": "s_…", "stopActivity": true } }        // stopActivity 可选
+{ "t": "res", "id": "c_30", "ok": true, "value": { "archivedSessionIds": ["s_…", "…"] } }
+```
+
+- `session/archive` / `session/unarchive` 都返回**变更后的完整归档集合**（权威），手机原地替换本地集合。
+  注意该数组是**追加顺序，不是「最近归档在前」**，不得当排序依据。
+- 会话仍在运行（回合 / 子代理 / 后台任务 / 活跃计划）且**未**传 `stopActivity: true` 时，上游以
+  `workspace/session-active` 拒绝；bridge 翻译为 `session/active`（`details` 保留 `{sessionId, activity}`），
+  手机据此提示「会话正在运行，需先停止」。传 `stopActivity: true` 时上游先写归档再请求停止，不再拒绝。
+  **只有 `=== true` 有效**：`false` 与省略等价，bridge 原样透传。
+- 未知 `sessionId` ⇒ `session/not-found`；其余失败 ⇒ `session/archive-failed` / `session/unarchive-failed`。
+- 取消归档是上游幂等操作（对未归档、甚至已删除的 id 也解析成功），不是错误。
+- 归档与置顶互斥：归档会在同一次上游写入中丢弃该会话的置顶（§5.8.4）。
 
 #### 5.8.3 手机侧分类与筛选（展示约定，非线格式约束）
 
@@ -1015,6 +1074,77 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - 筛选是多选：选中集合为空 ≡ 全部；「未分组」可作为独立筛选项。
 - 筛选状态按 `(device, hostId)` 持久化在手机本地，**不上报 bridge**。
 - 新建会话的默认目标 = 手机上次选择 > `defaultWorkspaceId` > 不传（落未分组）。
+- 归档筛选（§5.8.2）是**独立的三选一控件**，与工作区多选筛选互不影响；默认 `hide`，
+  该状态按 `(device, hostId)` 持久化在手机本地，不上报 bridge。
+
+#### 5.8.4 置顶、组内排序与顺序投影（`session/pin` / `session/unpin` / `session/reorder`）
+
+> **为什么顺序存在 bridge，而不是 DSH registry（2026-10-21 核实）**：
+> `WorkspaceView.sessionIds` 的语义是 **membership，不是显示顺序**（DSH README 原文如此）；
+> DSH 桌面列表默认按 `updatedAt` 倒序（`orderBy:"updated"`），其「手动排序」模式用的是
+> **浏览器本地存储**，不是 registry 数组；`insertSessionBefore` 只改 registry 数组，在桌面默认排序下
+> **看不到**。因此把 `sessionIds` 当显示顺序投影，会让手机列表从「最近更新在前」变成「最早创建在前」
+> ——明显回归。
+>
+> 结论：**`session/list` 的基线顺序 = 上游顺序**（`sessionController.list()` 返回什么就是什么），
+> bridge 只在**自己保存过手动顺序**的容器内应用它；没有手动顺序的宿主行为与今天完全一致。
+
+**顺序投影规则【协议定义】**（只作用于 `session/list`）：
+
+1. **置顶会话在最前**，按 `pinnedSessionIds` 的顺序（最近置顶在前）；
+2. 其余会话**保持上游顺序**——bridge 不得按 registry 顺序、创建时间或任何自有启发式重排；
+3. 仅当 bridge 保存过某容器的手动顺序时，才在该容器**已经占据的位置槽内**按手动顺序排列，
+   不移动其它容器的行。
+
+**手动顺序的持久化（bridge 内部实现，线格式不暴露）**：保存在 bridge 状态文件
+（`bridge-state.json` 的 `manualOrders`：容器 key → 完整成员顺序）。某容器的有效顺序为：
+
+```text
+effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序）, ...saved(key) 中仍存在的成员 ]
+```
+
+即**新会话排在该容器最前**，其余按用户拖动后的顺序；已消失的 id 被丢弃。宿主从未拖动过 ⇒ 完全不重排。
+
+**`session/search` 不做顺序投影**，保持上游相关度顺序（§5.8.2）。
+
+**`session/reorder`**：
+
+```jsonc
+{ "t": "req", "id": "c_31", "method": "session/reorder",
+  "args": { "sessionId": "s_…", "beforeSessionId": "s_…" } }   // beforeSessionId 缺省 = 移到该容器末尾
+{ "t": "res", "id": "c_31", "ok": true,
+  "value": { "workspaceId": "60bf536e-…", "sessionIds": ["s_…", "…"] } }
+```
+
+- **容器** = 会话的 `workspaceId`；**未归属**会话用哨兵容器 `"__ungrouped__"`。
+  `value.workspaceId` 允许且只允许取「真实 workspaceId」或该哨兵。
+  `args.workspaceId` 可选，bridge 只做**一致性校验**：与推导出的容器不一致 ⇒ `protocol/args-invalid`，
+  **不静默取其一**（手机通常回显它上次拿到的容器 key，含哨兵）。
+- **未归属会话同样可排序**（容器是哨兵），因此 bridge **不再返回 `session/not-grouped`**；
+  该错误码保留定义（§4.3）但本版不会被发出。
+- `value.sessionIds` 是**该容器移动后的完整顺序**（权威），手机可直接用它渲染该分组。
+- 容器成员来自当前会话列表（`show` 口径，即含归档行、不含 subagent），因此**与手机当前筛选无关**：
+  无论在哪个归档筛选下拖动，写回的手动顺序都是一致的完整成员顺序。
+- 对 accounted 会话，bridge 额外 **best-effort** 调用 `workspaceController.insertSessionBefore`
+  同步 registry 数组；**失败只记日志，不让请求失败**——手机可见顺序不依赖它，桌面默认排序也不显示它。
+  未归属会话没有 workspace 可写，因此不做这次调用。
+- 参数校验：`sessionId` 非空；`beforeSessionId` 必须与 `sessionId` 同容器，否则 `protocol/args-invalid`；
+  其余失败 ⇒ `session/reorder-failed`。
+- `session/reorder` **无幂等键，不自动重试**（§4.4）。
+
+**`session/pin` / `session/unpin`**：
+
+```jsonc
+{ "t": "req", "id": "c_32", "method": "session/pin", "args": { "sessionId": "s_…" } }
+{ "t": "res", "id": "c_32", "ok": true, "value": { "pinnedSessionIds": ["s_…", "…"] } }
+```
+
+- 返回值是**变更后的完整置顶集合，最近置顶在前**——它同时就是置顶块的显示顺序（与归档集合相反）。
+- 取消置顶是上游幂等操作。未知 `sessionId` ⇒ `session/not-found`。
+- **置顶已归档的会话会被上游拒绝**（`WorkspaceArchivedSessionPinError` → 上游报通用
+  `gateway/bad-request`）：bridge 映射为 `session/pin-failed`，手机应提示「需先取消归档」。
+  这是本版「置顶失败」唯一可操作场景，其余失败也是同一 code。
+- 宿主不广告 `session/pin`（§3.5）时，手机必须隐藏置顶/取消置顶入口，**不显示**这两种行。
 
 ### 5.9 `session/create` 与默认工作区（P3）
 
@@ -2048,21 +2178,27 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
     订阅一致性。多设备广播仍保留（多台手机互不 supersede）。
 11. **不暴露 workspace 写入面/模型/terminal**：v1 方法表即全部能力；`host/info` 之外不额外发明 DSH
     未核实接口。**修正（2026-10-19）**：旧文写「workspace 枚举接口未核实」已过时——0.2.1-rc.2 有完整
-    Workspace Remote API（`implementation-facts.md` §L）。v1 只开放**读分类 + 创建时指定归属**
-    （`workspace/list`、`session/create.workspaceId`），不开放 create/rename/delete/archive/pin/排序与
-    `directoryPicker/*`（§5.8、§5.9）。**修正（2026-10-21）**：附件不再是「不暴露」——
-    只开放 §5.10 的「用户选择图片/文件上传 + prompt 引用」，仍不开放任意路径浏览/读写。
+    Workspace Remote API（`implementation-facts.md` §L）。**修正（2026-10-21，会话组织）**：归档/取消归档/
+    置顶/取消置顶/组内排序**已开放**（§5.8.2、§5.8.4，条件能力位见 §3.5），但仍是「会话组织」而非
+    「工作区管理」——工作区 create/rename/delete 与 `directoryPicker/*` 继续不开放，会话跨工作区迁移
+    在官方语义中不存在（见 11b）。**修正（2026-10-21）**：附件也不再是「不暴露」——只开放 §5.10 的
+    「用户选择图片/文件上传 + prompt 引用」，仍不开放任意路径浏览/读写。
 11a. **为什么不订阅 `workspace/follow`**：`ctx.workspaceRegistry.list()` 是同步内存投影、不做持久化读
     （§L6），`workspace/list` 现读即最新；订阅流会引入 baseline/增量/重连三套状态，却只换来「省一次
     RPC」。代价写清：手机在电脑端增删工作区后，必须**重新拉取**才能看到（刷新/重连时自然发生）。
 11b. **会话归属不可变更 → UI 不做迁移**：官方没有跨工作区 attach 的 Remote 方法，`insertSessionBefore`
     只做组内排序（§L1）。因此协议层不设「移动会话」方法，手机 UI 也不得暗示可迁移；
     换组只能新建会话。这条**不是实现遗漏，是上游语义**。
+    **补充（2026-10-21）**：`insertSessionBefore` 改的是 registry 的 **membership 数组**，而桌面默认按
+    `updatedAt` 排序、其手动排序状态在浏览器本地，因此该数组**不是手机可见顺序**。手机拖拽顺序由
+    bridge 自持（`bridge-state.json` 的 `manualOrders`，§5.8.4），对 registry 的写入只是 **best-effort
+    镜像**（失败只记日志）。**不得**在手机侧把 registry 数组当作显示顺序。
 11c. **默认工作区由 bridge 配置决定，不复用 `initializeDefault`**：DSH 的默认工作区是「首次使用 + 空库」
     语义且删过一次就永久禁用（§L5），且其 id 无公开读接口（§L8）。手机的运行期默认只能来自配置
     （§5.9.2）。配置错误时**显式失败**（`workspace/default-unavailable`），不静默降级到未分组。
-11d. **可见性口径本期只做归档隐藏**：桌面 `sessionVisible()` 还隐藏非当前 `blank` 会话（§L7），
+11d. **可见性口径有意不隐藏 blank**：桌面 `sessionVisible()` 还隐藏非当前 `blank` 会话（§L7），
     但手机隐藏刚建的空会话会造成「刚建就消失」，故 v1 明确**不隐藏 blank**（§5.8.2）。
+    归档行则由请求的 `archived` 三态筛选决定（缺省隐藏，2026-10-21 起真归档/取消归档动作见 §5.8.2）。
     差异是有意为之，不是对齐遗漏。
 12. **错误码分层 + `retryable`**：客户端重试策略不靠字符串猜测；`internal/upstream-*` 与 HTTP 5xx 式错误
     必须带 `retryable` 并与幂等身份配合（§4.4）。
@@ -2148,6 +2284,29 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
   **不含 lastSeen/IP 区域**——bridge 目前不采集该数据，页面如实标注「未记录」而不虚构字段。
 - 管理面**不是** mobile/v1，不在 LAN 监听；桌面端（P2+ 的 Host UI/CLI）从 loopback 读取二维码/吊销。
 - P1 **不支持手填短码配对**：claim 需要 hostId/hostPubKey/tlsFp，这些只能由 QR 提供；手填留给后续阶段。
+
+#### 14.2.1 DSH Web 内的页面（`/mobile-bridge/*`，2026-10-22 补）
+
+上面那套 HTML 页面同时注册在 **DSH Web 服务器自己的 origin** 上，让 GUI 里有可点击的入口：
+
+| 路由 | 作用 |
+|---|---|
+| `GET /mobile-bridge` | 302 到 `/mobile-bridge/pair`（供配置页/外部链接直接指向） |
+| `GET\|POST /mobile-bridge/pair`、`/mobile-bridge/pair/new` | 配对二维码页；`?format=json` 返回同 `/admin/pair/new` 的 JSON，`?ip=` 覆写广播地址 |
+| `GET /mobile-bridge/bindings` | 设备管理页；`?format=json` 返回同 `/admin/bindings` 的 JSON |
+| `POST /mobile-bridge/revoke` | 同 `/admin/revoke`，含 `confirm` 服务端兜底 |
+| `GET /mobile-bridge/info` | 同 `/admin/info` |
+
+- **鉴权不同**：走 DSH 浏览器会话（`connection.isAuthenticated` / `authorizeIndex`），**不用 admin token**，
+  页面里也不渲染任何凭据。理由：两者信任级相同（都是"本机这个用户"），但 cookie 不需要用户手抄。
+- **子路径不能换 cookie**：DSH 的 `authorizeIndex` 只在 pathname 恰好为 `/` 时才用 `?token=` 铸造 cookie；
+  因此在 `/mobile-bridge/*` 上它只能**校验**已有会话。未持 cookie 的浏览器导航会被 303 到 `/?next=<目标>`，
+  非 HTML 请求返回 401（与 DSH 自己的 401 文案一致）。
+- **loopback 监听器保留不变**：headless/ACP profile 没有 Web 路由注册表时，`/admin/*` 仍是唯一入口；
+  两者共用 `src/admin-shared.ts` 的投影与 `confirm` 校验，渲染器共用 `src/admin-html.ts`。
+- **注册失败不致命**：`register` 抛错（前缀被占用）或 admin 端口被占用时，bridge 只记录并继续，
+  不会让 `start()` 整体失败——这是 2026-10-22 修掉的一个真实故障：
+  旧代码里一个被占用的 `adminPort` 会让整个 bridge 停在启动阶段，GUI 入口与配对码一起消失。
 
 ### 14.3 帧上限与 caps（补 §2.4/§3.3.2/§3.5）
 

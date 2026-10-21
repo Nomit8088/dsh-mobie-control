@@ -20,6 +20,13 @@ import {
   type WorkspaceListValue,
   type WorkspaceSummary,
 } from "@dsh-mobile/protocol";
+import {
+  UNGROUPED_CONTAINER_KEY,
+  containerKeyFor,
+  effectiveContainerOrder,
+  reorderContainer,
+  type ManualOrderStore,
+} from "./sessions.ts";
 
 /** Minimal shape of `ctx.workspaceRegistry` (a Workspace entity accessor). */
 interface WorkspaceEntityLike {
@@ -35,6 +42,12 @@ export interface WorkspaceRegistryLike {
   list(): WorkspaceEntityLike[];
   get(id: string): WorkspaceEntityLike | undefined;
   readonly archivedSessionIds: readonly string[];
+  /**
+   * Registry-global pin set, most recently pinned first (protocol §5.8.4).
+   * Optional because not every host exposes one: `undefined` means "no pin set",
+   * which the phone must not confuse with an empty one.
+   */
+  readonly pinnedSessionIds?: readonly string[];
 }
 
 /** Minimal shape of the `workspaceController` Remote service we consume. */
@@ -42,6 +55,21 @@ export interface WorkspaceControllerLike {
   create(request: { path: string }): Promise<{ workspace: { workspaceId: string; path: string; title: string } }>;
   rename?(request: { workspaceId: string; title: string }): Promise<{ workspace: { workspaceId: string; path: string; title: string } }>;
   delete?(request: { workspaceId: string }): Promise<{ deleted: true }>;
+  /**
+   * Session organization verbs (protocol §5.8.2/§5.8.4). Each is optional so a
+   * host that composes a partial controller still serves grouping; the matching
+   * capability is advertised only when every one of them is present.
+   */
+  archiveSession?(request: { sessionId: string; stopActivity?: boolean }): Promise<{ archivedSessionIds: readonly string[] }>;
+  unarchiveSession?(request: { sessionId: string }): Promise<{ archivedSessionIds: readonly string[] }>;
+  pinSession?(request: { sessionId: string }): Promise<{ pinnedSessionIds: readonly string[] }>;
+  unpinSession?(request: { sessionId: string }): Promise<{ pinnedSessionIds: readonly string[] }>;
+  /**
+   * Moves one accounted session inside the host registry array. Its receipt is
+   * deliberately unused: the host array is membership, not the phone's display
+   * order (see {@link WorkspaceService.reorderSession}).
+   */
+  insertSessionBefore?(request: { workspaceId: string; sessionId: string; beforeSessionId?: string }): Promise<unknown>;
 }
 
 export interface WorkspaceServiceOptions {
@@ -49,6 +77,10 @@ export interface WorkspaceServiceOptions {
   defaultWorkspacePath?: string;
   /** Create the default Workspace directory (recursively) when it is missing. */
   ensureDefaultWorkspace?: boolean;
+  /** Bridge-owned manual session order (protocol §5.8.4). */
+  manualOrder?: ManualOrderStore;
+  /** Bridge logger, so a failed registry mirror is visible in the admin log. */
+  log?: (level: string, message: string) => void;
 }
 
 /** Result of resolving the default Workspace for one create call. */
@@ -87,6 +119,22 @@ export class WorkspaceService {
       typeof this.controller.rename === "function" && typeof this.controller.delete === "function";
   }
 
+  /**
+   * True only when this host can serve session organization end to end
+   * (protocol §2.3): the archive and pin sets live in the Workspace registry,
+   * and the order mirror needs the registry's session-move verb. A partial
+   * controller keeps grouping working while the five capabilities stay hidden.
+   */
+  get organizationAvailable(): boolean {
+    const controller = this.controller;
+    return this.registry !== undefined && controller !== undefined &&
+      typeof controller.archiveSession === "function" &&
+      typeof controller.unarchiveSession === "function" &&
+      typeof controller.pinSession === "function" &&
+      typeof controller.unpinSession === "function" &&
+      typeof controller.insertSessionBefore === "function";
+  }
+
   /** Adopt an existing absolute host directory; the controller canonicalizes it. */
   async create(request: { path: string }): Promise<{ workspaceId: string }> {
     this.requireManagement();
@@ -112,6 +160,170 @@ export class WorkspaceService {
     if (result.deleted !== true) throw new BridgeError("workspace/delete-failed", "workspace deletion was not confirmed");
     if (this.defaultWorkspaceId === workspaceId) this.defaultWorkspaceId = undefined;
     return { workspaceId };
+  }
+
+  /**
+   * Archive one session (protocol §5.8.2). `stopActivity` is passed through
+   * verbatim: the host treats only `true` as "stop the running work instead of
+   * refusing", so `false` and omission already mean the same thing there and the
+   * bridge must not invent a third state.
+   */
+  async archiveSession(request: { sessionId: string; stopActivity?: boolean }): Promise<{ archivedSessionIds: string[] }> {
+    this.requireOrganization();
+    const sessionId = this.validateSessionId(request.sessionId);
+    const stopActivity = request.stopActivity;
+    if (stopActivity !== undefined && typeof stopActivity !== "boolean") {
+      throw new BridgeError("protocol/args-invalid", "stopActivity must be a boolean");
+    }
+    try {
+      const value = await this.controller!.archiveSession!({
+        sessionId,
+        ...(stopActivity === undefined ? {} : { stopActivity }),
+      });
+      return { archivedSessionIds: this.requireIdList(value.archivedSessionIds, "archivedSessionIds") };
+    } catch (error) {
+      throw mapOrganizationError(error, "session/archive-failed");
+    }
+  }
+
+  /**
+   * Restore one session to the grouping surfaces (protocol §5.8.2). The host
+   * treats this as idempotent and skips its existence check, so an already
+   * unarchived — or already deleted — id resolves instead of failing.
+   */
+  async unarchiveSession(request: { sessionId: string }): Promise<{ archivedSessionIds: string[] }> {
+    this.requireOrganization();
+    const sessionId = this.validateSessionId(request.sessionId);
+    try {
+      const value = await this.controller!.unarchiveSession!({ sessionId });
+      return { archivedSessionIds: this.requireIdList(value.archivedSessionIds, "archivedSessionIds") };
+    } catch (error) {
+      throw mapOrganizationError(error, "session/unarchive-failed");
+    }
+  }
+
+  /**
+   * Pin one session ahead of the unpinned block (protocol §5.8.4). The receipt
+   * order is "most recently pinned first" and IS the display order of the pinned
+   * block — unlike the archive set, whose order carries no meaning.
+   */
+  async pinSession(request: { sessionId: string }): Promise<{ pinnedSessionIds: string[] }> {
+    this.requireOrganization();
+    const sessionId = this.validateSessionId(request.sessionId);
+    try {
+      const value = await this.controller!.pinSession!({ sessionId });
+      return { pinnedSessionIds: this.requireIdList(value.pinnedSessionIds, "pinnedSessionIds") };
+    } catch (error) {
+      throw mapOrganizationError(error, "session/pin-failed");
+    }
+  }
+
+  async unpinSession(request: { sessionId: string }): Promise<{ pinnedSessionIds: string[] }> {
+    this.requireOrganization();
+    const sessionId = this.validateSessionId(request.sessionId);
+    try {
+      const value = await this.controller!.unpinSession!({ sessionId });
+      return { pinnedSessionIds: this.requireIdList(value.pinnedSessionIds, "pinnedSessionIds") };
+    } catch (error) {
+      throw mapOrganizationError(error, "session/unpin-failed");
+    }
+  }
+
+  /**
+   * Move one session inside its container's saved order (protocol §5.8.4).
+   *
+   * The DSH registry array is *membership*, not display order: the desktop list
+   * is ordered by `updatedAt`, and DSH's own manual-order mode keeps its state in
+   * browser storage. The durable order the phone drags therefore lives in the
+   * bridge store. `insertSessionBefore` is still called for accounted sessions to
+   * keep the host registry in step, but it is best effort — a failure there is
+   * logged and never fails the request, because the phone-visible order does not
+   * depend on it and the desktop does not render it in its default sort anyway.
+   *
+   * `containerSessions` is the COMPLETE membership the bridge knows for every
+   * container (the `show` view: archived rows included, subagents never), so the
+   * saved order is stable regardless of which archive filter the drag happened
+   * under. The moved session and its anchor are added if they are missing, which
+   * only matters for a row outside that membership (a stale phone row).
+   *
+   * Ungrouped sessions are reorderable too: the container key is then the
+   * `__ungrouped__` sentinel, and no host registry write happens because they
+   * have no Workspace to write to.
+   */
+  async reorderSession(
+    request: { sessionId: string; beforeSessionId?: string; workspaceId?: string },
+    containerSessions: readonly SessionSummary[],
+  ): Promise<{ workspaceId: string; sessionIds: string[] }> {
+    this.requireOrganization();
+    const store = this.requireManualOrder();
+    const sessionId = this.validateSessionId(request.sessionId);
+    const beforeSessionId = request.beforeSessionId === undefined ? undefined : this.validateSessionId(request.beforeSessionId);
+    const key = containerKeyFor(this.workspaceIdFor(sessionId));
+    if (request.workspaceId !== undefined) {
+      const explicit = this.validateText(request.workspaceId, "workspaceId", 256);
+      // The phone may echo the container id it was given; anything else would mean
+      // the caller and the registry disagree, which must never be resolved silently.
+      if (explicit !== key) {
+        throw new BridgeError("protocol/args-invalid", "workspaceId does not match the session's container");
+      }
+    }
+    if (beforeSessionId !== undefined && containerKeyFor(this.workspaceIdFor(beforeSessionId)) !== key) {
+      throw new BridgeError("protocol/args-invalid", "beforeSessionId is not in the same container");
+    }
+    const members: string[] = [];
+    for (const session of containerSessions) {
+      if (containerKeyFor(session.workspaceId) !== key) continue;
+      if (!members.includes(session.sessionId)) members.push(session.sessionId);
+    }
+    if (!members.includes(sessionId)) members.push(sessionId);
+    if (beforeSessionId !== undefined && beforeSessionId !== sessionId && !members.includes(beforeSessionId)) {
+      members.push(beforeSessionId);
+    }
+    const next = reorderContainer(effectiveContainerOrder(members, store.get(key)), sessionId, beforeSessionId);
+    await store.set(key, next);
+    if (key !== UNGROUPED_CONTAINER_KEY && beforeSessionId !== sessionId) {
+      try {
+        await this.controller!.insertSessionBefore!({
+          workspaceId: key,
+          sessionId,
+          ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
+        });
+      } catch (error) {
+        this.options.log?.(
+          "warn",
+          "session/reorder: host registry order not updated for " +
+            sessionId +
+            ": " +
+            (error instanceof Error ? error.message : String(error)),
+        );
+      }
+    }
+    return { workspaceId: key, sessionIds: next };
+  }
+
+  private requireOrganization(): void {
+    if (!this.organizationAvailable) throw new BridgeError("workspace/unavailable", "workspace organization unavailable");
+  }
+
+  private requireManualOrder(): ManualOrderStore {
+    const store = this.options.manualOrder;
+    if (store === undefined) throw new BridgeError("internal/bridge-error", "manual session order store is not available");
+    return store;
+  }
+
+  private validateSessionId(value: unknown): string {
+    if (typeof value !== "string" || value.length === 0 || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) {
+      throw new BridgeError("protocol/args-invalid", "invalid sessionId");
+    }
+    return value;
+  }
+
+  /** Host receipts are opaque at runtime; a malformed list must not reach the phone. */
+  private requireIdList(value: unknown, field: string): string[] {
+    if (!Array.isArray(value) || value.some((id) => typeof id !== "string")) {
+      throw new BridgeError("internal/upstream-error", "host returned an invalid " + field);
+    }
+    return [...(value as string[])];
   }
 
   private requireManagement(): void {
@@ -142,6 +354,15 @@ export class WorkspaceService {
   }
 
   /**
+   * The registry-global pin set, or `undefined` when this host exposes none
+   * (protocol §5.8.4). The distinction is load-bearing: an absent pin set must
+   * hide every pin affordance rather than render an empty one.
+   */
+  pinnedSessionIds(): readonly string[] | undefined {
+    return this.registry?.pinnedSessionIds;
+  }
+
+  /**
    * Project every Workspace plus the archived set and the configured default.
    *
    * `sessionCount` is computed from the SAME filtered session list the phone
@@ -167,9 +388,13 @@ export class WorkspaceService {
     // Read from the registry, not from ensureDefault: a bridge that never served
     // a create must still report a default it could resolve synchronously.
     const resolved = this.resolveFromRegistry();
+    const pinned = this.pinnedSessionIds();
     return {
       items,
       archivedSessionIds: [...this.registry.archivedSessionIds],
+      // Only when the registry really exposes a pin set; a host without one must
+      // not look like a host with an empty one (§5.8.4).
+      ...(pinned === undefined ? {} : { pinnedSessionIds: [...pinned] }),
       ...(resolved === undefined ? {} : { defaultWorkspaceId: resolved }),
     };
   }
@@ -269,6 +494,32 @@ export class WorkspaceService {
       { path: this.options.defaultWorkspacePath ?? "" },
     );
   }
+}
+
+/**
+ * Map one Workspace-organization failure onto the phone-facing code for the verb
+ * that caused it (docs/protocol.md §5.8.2/§5.8.4).
+ *
+ * Two translations are load-bearing: an unknown session becomes
+ * `session/not-found`, and the host's "the session is still running" refusal
+ * becomes `session/active` so the phone can tell the user to stop it first
+ * (the host's `activity` list rides along in the error details). Everything else
+ * — including a pin refused because the session is archived, which the host
+ * reports as a generic `gateway/bad-request` — lands on the verb's own
+ * `session/*-failed` code.
+ */
+export function mapOrganizationError(error: unknown, fallback: string): BridgeError {
+  if (error instanceof BridgeError) return error;
+  const candidate = error as { code?: unknown; message?: unknown; details?: unknown };
+  const message = typeof candidate?.message === "string" ? candidate.message : String(error);
+  const details = asRecord(candidate?.details);
+  if (candidate?.code === "session/not-found") return new BridgeError("session/not-found", message, details);
+  if (candidate?.code === "workspace/session-active") return new BridgeError("session/active", message, details);
+  return new BridgeError(fallback, message, details);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 /** Compare two directory spellings case-insensitively on Windows. */

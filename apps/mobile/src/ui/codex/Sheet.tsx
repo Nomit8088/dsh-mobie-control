@@ -98,6 +98,7 @@ export function SheetRow({
   selected = false,
   danger = false,
   trailing,
+  accessibilityLabel,
 }: {
   icon?: ReactNode;
   title: string;
@@ -106,12 +107,18 @@ export function SheetRow({
   selected?: boolean;
   danger?: boolean;
   trailing?: ReactNode;
+  /**
+   * Read-screen label. Defaults to `title`, which is right for a plain menu row;
+   * rows whose visible text is ambiguous out of context (or whose title is also
+   * a note elsewhere) should pass the fuller phrasing.
+   */
+  accessibilityLabel?: string;
 }) {
   const colors = useCodexColors();
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={title}
+      accessibilityLabel={accessibilityLabel ?? title}
       accessibilityState={{ selected }}
       onPress={onPress}
       style={({ pressed }) => [

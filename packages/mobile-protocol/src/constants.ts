@@ -58,6 +58,17 @@ export const BRIDGE_CAPABILITIES = [
   "session/create",
   "session/rename",
   "session/fork",
+  /**
+   * Session organization (protocol §5.8.2/§5.8.4). All five are conditional:
+   * the archived and pin sets belong to the Workspace registry, so a host
+   * without one must not advertise them and the phone must hide the matching
+   * affordances (archive/pin) instead of calling a dead method.
+   */
+  "session/archive",
+  "session/unarchive",
+  "session/pin",
+  "session/unpin",
+  "session/reorder",
   "session/history",
   "session/send",
   "session/stop",
