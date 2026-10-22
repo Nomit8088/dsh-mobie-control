@@ -1,7 +1,8 @@
 /**
  * Minimal Codex mobile chrome, search and horizontal device selector.
  */
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { useEffect, useRef } from "react";
+import { Animated, Easing, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
 import type { AvatarState } from "../brand/avatar-state.ts";
 import { WhaleAvatar } from "../brand/WhaleAvatar.tsx";
@@ -153,6 +154,36 @@ export interface DeviceChip {
   state: "online" | "reconnecting" | "offline" | "revoked";
 }
 
+function PulsingDot({ size = 7, color }: { size?: number; color: string }) {
+  const pulse = useRef(new Animated.Value(0.35)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, {
+          toValue: 1,
+          duration: 750,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulse, {
+          toValue: 0.35,
+          duration: 750,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pulse]);
+
+  return (
+    <Animated.View style={{ opacity: pulse }}>
+      <DotIcon size={size} color={color} />
+    </Animated.View>
+  );
+}
+
 export function CodexChipRail({
   chips,
   onSelect,
@@ -183,7 +214,13 @@ export function CodexChipRail({
             accessibilityLabel={`筛选：${chip.label}`}
             onPress={() => onSelect(chip)}
           >
-            {chip.scope === "host" ? <DotIcon size={7} color={dotColor[chip.state]} /> : null}
+            {chip.scope === "host" ? (
+              chip.state === "reconnecting" ? (
+                <PulsingDot size={7} color={dotColor[chip.state]} />
+              ) : (
+                <DotIcon size={7} color={dotColor[chip.state]} />
+              )
+            ) : null}
             {chip.scope === "host" ? (
               <LaptopIcon size={15} color={chip.selected ? colors.text : colors.textSecondary} />
             ) : null}

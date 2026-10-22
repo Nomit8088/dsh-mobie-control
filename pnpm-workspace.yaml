@@ -2,3 +2,10 @@ packages:
   - "packages/*"
   - "apps/*"
   - "tools/*"
+allowBuilds:
+  # ssh2/cpu-features are transitive deps of tooling added outside this feature.
+  # Explicit `false` keeps `pnpm install` from failing on pnpm's "ignored build
+  # scripts" guard without approving a native postinstall nobody vetted here.
+  # Flip to true deliberately if that tooling actually needs the native build.
+  cpu-features: false
+  ssh2: false

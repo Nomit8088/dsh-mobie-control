@@ -6,6 +6,197 @@
 
 ---
 
+## 2026-10-22 · 部署 gateway 更新路由 + 发布首个可更新 APK（0.2.0 / versionCode 2）
+
+- 触发：用户「帮我部署新代码，同时打一个新 apk 给我」。
+- **部署（✅服务器实测）**：
+  - 目标机 `114.132.184.78`，服务 `dsh-gateway`，真实部署形态与 `deploy/README.md` 旧描述**不同**：
+    跑的是**编译后的 `/opt/dsh-gateway/lib/*.js`**（不是 `src/*.ts`），数据在 `/opt/dsh-gateway/data`，
+    `node_modules/@dsh-mobile/protocol` 是指向 `/opt/dsh-gateway/protocol` 的**软链**。
+    本次按该真实结构部署，并已把差异补进部署手册。
+  - 先备份：`lib.bak-20261022-183209` / `protocol/lib.bak-20261022-183209`（回滚用）。
+  - 上传 gateway `lib/`（含新增 `updates.js`）与 protocol `lib/`，`install -d /opt/dsh-gateway/data/updates`，
+    `systemctl restart dsh-gateway` → `active`。
+  - 重启后验证：`/v1/updates/apk/manifest` 返回 **404 `not-published`**（路由存在、尚无发布）、
+    路径穿越 **400 `invalid-artifact-name`**、`/health` 200、`/admin/status` 200、
+    **`uplinks: 2`（两台电脑自动重连，重启未影响现有连接）**。
+  - ⚠️ 重启会**重新生成 `admin.token`**；使用旧 token 的本地脚本需重新读取。
+- **发布 APK（✅公网端到端实测）**：
+  - `app.json` version `0.1.0 → 0.2.0`、`android.versionCode 1 → 2`（必须递增，否则手机判 `not-newer`）。
+  - 构建：`:app:createBundleReleaseJsAndAssets` + `:app:assembleRelease` BUILD SUCCESSFUL → **88.9 MB**；
+    `aapt2` 实测 `versionCode='2' versionName='0.2.0'`，`apksigner` 实测
+    `CN=DSH Mobile, OU=release`（`8b57bfda…`），`REQUEST_INSTALL_PACKAGES` 已打进包。
+  - 发布：`publish.mjs` → `sha256 a77923375bd0d463…`，**先传 APK 后传 manifest**，服务器端 `sha256sum` 一致。
+  - **公网验证**（从本机走 `https://114.132.184.78:8443`，与手机同路径）：
+    清单 200/481B；`verifyApkUpdate` 对 v1 手机 `{ok:true}`、对 v2 手机 `not-newer`；
+    APK 下载 **93,218,938 字节**、`content-type: application/vnd.android.package-archive`、
+    **sha256 与清单一致**。
+- 交付：`D:\dev\agent_dev\dsh-mobile-release\dsh-mobile-0.2.0-vc2.apk`（88.9 MB）。
+- 迁移提醒：老包是 debug 签名，**必须卸载重装一次**（会清除 Keystore 设备密钥 ⇒ 需重新扫码配对）；
+  此后原地升级可行。`keystore.properties` 指向仓库外密钥，丢失即永久只能卸载重装。
+
+---
+
+## 2026-10-22 · App 在线更新（APK 层）
+
+- 触发：用户需求「帮我实现 app 在线更新功能」；确认范围为本轮**只做 APK 层**（JS 热更另议），
+  更新分发复用现有自建 gateway（不依赖 EAS/境外服务），签名 key 由本会话生成并交由用户确认保管。
+- 核心安全立场：**更新通道 = 远程代码执行通道**。因此清单必须**离线 Ed25519 签名**、公钥**编译进 App**，
+  网关只负责分发、不参与信任判定 —— 被攻破的网关只能「不下发/重放」，不能伪造更新。
+  签名口径完全沿用既有 `cert.ts`（固定字段序 canonical JSON + 冻结上下文串 + 验签先于任何字段信任）。
+- 实现（4 层）：
+  1. **`packages/mobile-protocol/src/update.ts`**：`dshmobile/update-apk/v1` 清单（versionCode/
+     versionName/fileUrl/sha256/sizeBytes/issuedAt/expiresAt/notes），`signApkUpdate` /
+     `verifyApkUpdate`（校验签名 → 时间窗（含 5 分钟时钟宽容，与 cert 一致）→ 严格更高 versionCode），
+     `fileUrl` 强制为路径（拒绝绝对 URL / `//host`，因为 App 只 pin 了网关这一个源）。
+     `UPDATE_SIGNING_PUBLIC_KEY` 编进 App。**只保留 APK 通道**：不做未演练的 JS 分支。
+  2. **`packages/gateway/src/updates.ts`**：匿名只读 `GET /v1/updates/apk/manifest` 与 `/…/<file>`。
+     manifest **字节直出**（重新序列化会改掉被签名的字节）、文件名白名单（单段、无分隔符 → 目录穿越
+     结构上不可能）、`lstat` 拒绝符号链接、独立限速桶、缺失时明确 404。
+  3. **`tools/release/publish.mjs`**：`aapt2 dump badging` **从 APK 里读真实 versionCode**（清单与 APK
+     不一致会导致每台手机反复提示更新），流式算 sha256，签名，写盘后**用公钥自验**再报告成功。
+  4. **App**：原生 `ApkUpdater.kt`（pin 住的 OkHttp 流式下载 → 边下边算 sha256 → 大小/摘要不符即丢弃
+     `.part` → FileProvider 交给系统安装器）；`contracts/update.ts` + `update/logic.ts`（纯决策层，
+     可单测）+ store `checkForUpdate` / `downloadAndInstallUpdate` + 设置页「应用更新」行。
+- **过程中被自己验证抓到的两个真 bug**（都已修 + 加回归）：
+  1. **签名倒置**：`build.gradle` 模板里 debug/release **都**写着 `signingConfigs.debug`，我最初的正则先命中了
+     `debug` 块，把 debug 改成 release、却让 release 继续用 debug —— 打出来的「release」APK 实际是
+     **debug 签名**（`apksigner` 实测 `CN=Android Debug`）。改为按块重写并在插件里**断言最终结果**，
+     重打后实测 `CN=DSH Mobile, OU=release` / `8b57bfda…`。**这正是换 key 后老版本无法覆盖安装的那类故障。**
+  2. **符号链接逃逸**：路由原本用 `stat()`（跟随软链）+ `isFile()`，publish 目录里一个指向外部的软链会被当作
+     合法 artifact 读取。改用 `lstat()`；测试先真实复现了 `OUTSIDE-PAYLOAD` 泄漏，修复后转为 404。
+- 端到端实测（非 mock）：真实 release APK **88.9 MB**（`CN=DSH Mobile`，V2 签名）→ `publish.mjs`
+  （aapt2 读出 `versionCode=1`）→ 产出 manifest → 用**编进 App 的公钥**验证：
+  - 旧版本手机（versionCode 0）→ `{ok:true}`；
+  - 同版本手机（versionCode 1）→ `not-newer`（UI 显示「已是最新」，不是报错）；
+  - 篡改 `fileUrl` → `signature` 拒绝。
+- 验证：根 `pnpm typecheck` 0 error、`pnpm typecheck:mobile` 0 error；**mobile 406/406**（新增 21 条）、
+  **protocol 15/15**（新增 10）、**gateway 15/15**（新增 10）、**release 工具 13/13**、bridge 190/190 无回归；
+  `:dsh-mobile-native:compileDebugKotlin` 与 `:app:assembleRelease` 均 BUILD SUCCESSFUL；
+  prebuild 产物已核对：`REQUEST_INSTALL_PACKAGES`、`FileProvider(dev.dshmobile.app.updatefiles)`、
+  `res/xml/dsh_update_paths.xml`、release 签名配置三者都在。
+- 兼容 / 迁移（**必须告知用户**）：
+  - 既有安装包是 **debug key** 签的；换成本次生成的 release key 后，**必须卸载重装一次**
+    （卸载会清掉 Keystore 包装的设备密钥 ⇒ 需重新扫码配对）。此后原地升级永久可行。
+  - 密钥材料在**仓库外** `D:\dev\agent_dev\dsh-mobile-secrets\`（keystore / 口令 / 清单私钥），
+    `apps/mobile/keystore.properties` 指向它且已 `.gitignore`。**丢失 keystore = 今后只能卸载重装**。
+- 未做 / 下一步：JS 热更（本轮明确不做）；更新包体积优化（88.9 MB 每次全量，后续可考虑 R8/资源裁剪）；
+  真机走一遍「下载 → 系统安装器 → 覆盖安装」；gateway 上尚未部署新路由（需重新部署）。
+
+---
+
+## 2026-10-22 · 冷启动不再白等：记住上次成功的连接通道（「每次都要认证」的真因）
+
+- 触发：用户问「为什么每次打开 App 都要认证，这一步可以跳过吗」。
+- 先给结论：**设备认证不是瓶颈，也跳不得**。实测本机运行中 bridge 的
+  `relay link opened` → `phone authenticated` 间隔只有 **63 / 82 / 83 / 88 / 152 / 258 ms**
+  （✅已运行验证，7 次采样）。真正的等待来自**冷启动先拨一个公网不可达的 LAN 地址**。
+- 根因（✅源码确认）：
+  1. `chooseTransport()` 的「上次用 relay」判断只在 `mode === "reconnect"` 生效；
+  2. `lastTransportByHost` 是**内存 Map**，App 一退出就空；
+  ⇒ 每次冷启动（`mode === "initial"`）都落到 `return "lan"`，去拨 `wss://10.10.41.210:3780`
+  （RFC1918 私有地址，蜂窝下 SYN 无去处），只能干等 `CONNECT_TIMEOUT_SECONDS = 10`
+  （`PinnedTls.kt`）才回退 relay，而 relay 本身 ~80ms 就能通。
+  3. 放大器：`setPhase({kind:"handshaking"})` 在**拨号之前**就设了（`app-client.ts`），
+  于是这段死等被 UI 显示成「正在进行设备认证…」—— 用户看到的"认证"其实是超时等待。
+  4. 会话列表以 `online = phase.kind === "ready"` 为硬门禁，等待期间整块不渲染，界面是空的。
+- 改了什么能力/语义：
+  1. **持久化上次成功的通道**（`app-client.ts`）：拨号成功后写
+     `client/<hostId>/lastTransport`；`beginConnect` 在选路前读一次（每进程每 host 只读一次，
+     失败/脏值静默降级为原来的 LAN 优先）。冷启动因此在蜂窝下**直接拨 relay**。
+     - 定位是**纯性能提示，永不参与授权**（对齐 [security.md](security.md) 「KV 不得用于安全判定」）：
+       可能陈旧（走回公司 LAN 又通了 → 下次 LAN 成功会覆盖它），也绝不会因此获得任何访问权。
+     - 与既有 `client/<hostId>/lastSeenAt` 同一 store、同样不做删除清理：忘记电脑后残留无害。
+  2. **回退改为按来源区分**（`beginConnect`）：
+     - LAN 失败 → 试 relay（原有行为不变）；
+     - **记忆**选出的 relay 失败 → 回退试 LAN。不加这一条会把用户**锁死在刚失败的通道上**
+       （网关重启期间连不上局域网），比修复前更糟；
+     - **显式**「优先网关中继」失败 → **不回退**，快速失败。那是用户在设置里的决定，
+       不该再花一个 connect timeout 去撞他明确拒绝的 LAN 地址。
+  3. `chooseTransport()` 去掉已无意义的 `mode` 参数（两条路径现在都尊重记忆）。
+- 未改动：设备认证流程本身、TLS pin、Ed25519 挑战-响应、session token 仍**只放内存不落盘**
+  （刻意不做「持久化 token 省一次往返」——那是安全降级）。
+- 验证：
+  - **类型检查按仓库惯例跑两条**：`pnpm typecheck`（根 `tsconfig.base.json`，`include` 只有
+    `packages/*/src`、`tools/*`，**不含 `apps/mobile`**）+ `pnpm typecheck:mobile`
+    （App 工程，更严，带 `noUncheckedIndexedAccess`）。两者均 0 error；
+  - mobile **391/391**（新增 8 条：冷启动走记忆 / 无记忆仍 LAN 优先 /
+    成功拨号被持久化 / 失败拨号不写记忆 / 显式偏好覆盖记忆 / 每进程只读一次且脏值忽略 /
+    记忆 relay 失败可回退 LAN / 显式 relay 失败不回退）；bridge 190/190、protocol 5/5、gateway 5/5。
+  - 全部**反向验证**：还原成旧 `mode === "reconnect"` 门控 → 3 条变红；改成「永远回退」→
+    显式偏好那条变红。
+- 待办 / 风险：
+  - **「等约 10 秒」是从源码推导**（`CONNECT_TIMEOUT_SECONDS = 10` + 私有地址不可路由），
+    ⏳尚未真机蜂窝实测确认；下一次真机回归应记录打开到列表可见的实际耗时。
+  - 用户若希望彻底不等，仍需在设置里把「优先连接方式」设为**网关中继**（`HostDetailScreen`）；
+    本次修复让「不设置」也能有正确行为。
+  - 网络侧断连根因（运营商/NAT 空闲回收）不在本次范围，见上一条里程碑与
+    [handoff 2026-10-22](handoff/2026-10-22-public-relay-diagnosis.md) §6。
+
+---
+
+## 2026-10-22 · 性能与体验修复：公网卡顿/断连 + 首页「隐藏已归档」失效
+
+- 触发：用户两条反馈 ——（1）手机 App 公网连接时网络卡顿严重、经常断连，点开会话要卡一两秒；
+  （2）首页归档筛选选了「隐藏已归档」，界面上仍以「未命名会话」形式显示已归档会话。
+- 证据（**实测自本机运行中的 bridge 日志**，非推断）：
+
+  ```
+  06:00:52 warn session snapshot window trimmed to 247/264 records (994836B, budget 996147B)
+  06:00:54 warn session snapshot window trimmed to 247/264 records (994836B, budget 996147B)
+  06:08:17 warn session snapshot window trimmed to 250/262 records (969542B, budget 996147B)
+  06:08:18 warn session snapshot window trimmed to 250/262 records (969542B, budget 996147B)
+  06:08:20 warn session snapshot window trimmed to 250/262 records (969542B, budget 996147B)
+  ```
+
+  即：**每次点开会话都要传约 1 MiB 首屏快照**，且同一会话在 1–3 秒内被重复订阅 2–3 次。
+  另核对了 `~/.dsh/storages/workspace.json`（归档 553 条 / 记账 557 条）与 `session_projcache.json`
+  （263 条）：**所有「无标题」行都是 `blank=true` 的会话，且这 4 条 blank 会话全部已在归档集合内**，
+  说明「未命名会话」与「已归档仍显示」是同一个泄漏的两种表现。
+
+- 改了什么能力/语义：
+  1. **`refreshSessions()` 不再因「已有刷新在途」而丢弃新刷新**（`apps/mobile/src/store/store.ts`）。
+     旧实现 `if (scope === null || get().sessionsLoading) return;` 会让「切换筛选模式」那次刷新被正在飞的
+     刷新吞掉，列表继续描述**上一个模式**。现在只按 `sessionsRequest` 取最新响应，重叠读只会替换旧读。
+  2. **渲染层兜底 `applyArchivedFilter()`**（`ui/codex/session-organization.ts` + `CodexControlScreen.tsx`）。
+     bridge 已按 `archived` 三态过滤（§5.8.2），成功读取时此函数不删任何行；它存在的理由是
+     **刷新失败时 store 会保留旧行**（公网抖动下必然发生），此时已归档行会滞留在「隐藏已归档」视图里。
+     该函数只依据 host 自己下发的 `archived` 标记重投影，不会臆造或清除该标记。
+  3. **新增 `snapshotMaxBytes`（默认 192 KiB）**（`sessions.ts` / `config.ts` / `types.ts` /
+     `mobile-protocol/constants.ts` 的 `DEFAULT_SNAPSHOT_MAX_BYTES`）：首屏快照预算与
+     `outboundMaxBytes`（帧上限 1 MiB）解耦。帧上限只说明「一帧能多重」，而点开会话是交互动作。
+     被裁掉的旧记录仍由 `session/history` 分页取回（手机向上滚动时已在调用）。
+  4. **`session/history` 继续用帧预算**（`frameBudgetBytes`）而非首屏预算：翻页是用户显式「加载更多」，
+     压小它只会让同一次回滚需要更多往返。
+  5. **`openSession()` 在途合并**（`app-client.ts`）：并发打开同一会话共享一次 `session/subscribe`；
+     连接拆除/状态重置时清空在途表，失败结果不缓存（下次重试会重新订阅）。
+  6. **TCP_NODELAY + keepAlive**：bridge 的 `/mobile/v1` 升级与 gateway 的 `/v1/uplink`、`/v1/connect`
+     升级处设置（`transport.ts` / `gateway/src/server.ts`）。mobile/v1 是小 JSON 帧的请求/响应 + 流式协议，
+     Nagle 会把小帧压到上一个段被 ACK 之后，在蜂窝或中继上直接表现为「每次点击慢一拍」。
+     （Android 侧 OkHttp 默认已开 `TCP_NODELAY`，原生模块无需改动。）
+- 量化效果（同一份日志形态复现：264 条记录 ≈ 995 KB）：
+  旧预算 0.95 MiB → **993 600 B / 262 条**；新预算 192 KiB → **193 592 B / 51 条**（**-81%**），
+  尾部仍连续且 `hasMore=true`（可翻页）。
+- 验证：
+  - **类型检查按仓库惯例必须跑两条**：`pnpm typecheck`（根 `tsconfig.base.json`，`include` 只覆盖
+    `packages/*/src`、`tools/*`，**不含 `apps/mobile`**）+ `pnpm typecheck:mobile`
+    （App 工程，更严：带 `noUncheckedIndexedAccess`）。两者均 0 error；
+  - **bridge 190/190、mobile 383/383、protocol 5/5、gateway 5/5**；
+  - 新增回归用例均可**在旧代码上失败**（已逐一反向验证）：
+    `store.organization`「a refresh is not dropped…」、`ui.session-organization` 的 `applyArchivedFilter` 两条、
+    `snapshot-budget` 的 `snapshotMaxBytes` 三条、`protocol.app-client` 的并发合并且失败不缓存两条；
+  - 用**真实** `workspace.json` 跑 `SessionService.list()`：上游 564 行 → `hide` 99 行
+    （**archived 泄漏 0、subagent 泄漏 0、blank 泄漏 0**）、`show` 563 行（标记 464）、`only` 464 行（全部标记），
+    三者自洽。
+- 待办 / 风险：
+  - 首屏预算调小意味着**同一屏能直接看到的更早消息变少**，需要向上翻页；这是刻意的取舍，
+    可在 DSH 插件配置页用 `snapshotMaxBytes` 调回（配置为 `.volatile()`，改后需重启 DSH 生效）。
+  - 断连的**网络侧根因**（运营商/NAT 空闲回收）不在本次范围；本次只降低单次传输量与重复传输，
+    并给两端套接字加 keepAlive。手机蜂窝复现仍按
+    [handoff 2026-10-22](handoff/2026-10-22-public-relay-diagnosis.md) §6 执行。
+
+---
+
 ## 2026-10-22 · 公网中继排查 + bridge 诊断增强（Gateway 本身健康）
 
 - 触发：用户报告「公网连接好像还是不可用，手机 App 只有局域网能用，切流量连不上」，并要求更新 DSH 插件。

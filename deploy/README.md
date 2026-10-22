@@ -60,6 +60,25 @@ sudo journalctl -u dsh-gateway -e
 
 确认监听 `0.0.0.0:8443`。Admin 只应出现在 `127.0.0.1:8444`。
 
+### 3.1 现有生产机的**实际**形态（与上面不同，以此为准）
+
+`114.132.184.78` 上的 `dsh-gateway` 不是按上面「源码目录 + `src/cli.ts`」跑的，而是**编译产物部署**：
+
+| 项 | 实际值 |
+|---|---|
+| 工作目录 | `/opt/dsh-gateway` |
+| 启动命令 | `/usr/bin/node lib/cli.js start --port 8443 --data-dir /opt/dsh-gateway/data --public-ip 114.132.184.78` |
+| 代码 | `/opt/dsh-gateway/lib/*.js`（**编译后的 JS**，不是 `.ts`） |
+| protocol 依赖 | `/opt/dsh-gateway/protocol/lib`；`node_modules/@dsh-mobile/protocol` 是**软链**指向它 |
+| 数据目录 | `/opt/dsh-gateway/data`（`gateway.sqlite` / `gateway.cert` / `gateway.key` / `admin.token` / `worker.credential`） |
+| 更新发布目录 | `/opt/dsh-gateway/data/updates`（公开只读，**不要放凭据**） |
+
+所以更新网关代码的正确姿势是：**本地 `pnpm --filter @dsh-mobile/gateway build` 后上传 `lib/`**，
+而不是在服务器上跑 `src/*.ts`。
+
+> ⚠️ 重启会**重新生成 `admin.token`**（`/opt/dsh-gateway/data/admin.token`）；缓存旧 token 的本地脚本需重新读取。
+> **重启不会断开电脑 uplink**：bridge 会自动重连（2026-10-22 实测重启后 `uplinks` 立即恢复为 2）。
+
 ---
 
 ## 4. Docker / Compose
@@ -221,3 +240,57 @@ DSH Web 登录后可直接打开 `http://127.0.0.1:<dsh 端口>/mobile-bridge/in
 > 因此该次「切流量连不上」的故障域在手机侧，不在 Gateway。详见
 > [docs/handoff/2026-10-22-public-relay-diagnosis.md](../docs/handoff/2026-10-22-public-relay-diagnosis.md)。
 
+
+---
+
+## App 在线更新（APK）的服务器侧
+
+更新分发复用本 Gateway，**不需要额外端口、不需要额外域名、不需要证书**（沿用 8443 的 SPKI pin）。
+
+### 目录
+
+```bash
+sudo install -d -m 0755 /var/lib/dsh-gateway/updates     # 与库/证书同数据目录
+```
+
+网关默认从 `<data-dir>/updates` 读取（`--data-dir` 已指向 `/var/lib/dsh-gateway`）。目录里只有两类文件：
+
+| 文件 | 说明 |
+|---|---|
+| `manifest` | 已签名的更新清单（由 `tools/release/publish.mjs` 生成，**不要手改**） |
+| `<name>.apk` | 与清单 `fileUrl`/`sha256`/`sizeBytes` 对应的安装包 |
+
+> 权限 **0755/0644**：这两个文件是**公开**的（任何人可下载），不是密钥。目录里**绝不能**放
+> `admin.token` / `worker.credential` / `gateway.key` —— 它们必须留在 0700 的数据目录根下。
+
+### 发布（在发布机上）
+
+```powershell
+node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --version-name 0.2.0 --notes "…"
+```
+
+产物在 `dist/updates/`（或 `--out`）。**先传 APK，再传 manifest**：
+
+```bash
+scp dsh-mobile-<N>.apk  root@<gw>:/var/lib/dsh-gateway/updates/
+scp manifest            root@<gw>:/var/lib/dsh-gateway/updates/manifest
+```
+
+manifest 每次请求现读，**无需重启** Gateway。
+
+### 验证
+
+```bash
+# 清单必须是"原始字节"（含末尾换行），不是重新格式化的 JSON
+curl -s https://<gw>:8443/v1/updates/apk/manifest | head -c 200; echo
+# 安装包可下载且大小与清单一致
+curl -sI https://<gw>:8443/v1/updates/apk/<name>.apk | grep -i 'content-length\|content-type'
+```
+
+- 未部署新版本时返回 404 `{"error":"not-published"}`，App 显示「已是最新」。
+- **本路由需要重新部署 gateway 代码后才存在**（`packages/gateway/src/updates.ts`）。
+
+### 回滚
+
+删掉 / 换回旧 `manifest` 即可（旧 APK 保留在目录里）。**不要**发一份 `versionCode` 更低的清单来"降级"：
+Android 不允许用低版本覆盖安装，App 也会判 `not-newer`。

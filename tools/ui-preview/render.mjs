@@ -24,8 +24,8 @@ import {
 const here = dirname(fileURLToPath(import.meta.url));
 const initialState = process.argv[2] ?? "offline";
 const initialScheme = process.argv[3] ?? "dark";
-if (!["connected", "offline", "empty"].includes(initialState) || !["dark", "light"].includes(initialScheme)) {
-  throw new Error("Usage: node render.mjs [offline|connected|empty] [dark|light]");
+if (!["connected", "offline", "empty", "handshaking"].includes(initialState) || !["dark", "light"].includes(initialScheme)) {
+  throw new Error("Usage: node render.mjs [offline|connected|empty|handshaking] [dark|light]");
 }
 
 /**
@@ -116,6 +116,22 @@ button,input{font:inherit}button{cursor:pointer}button:disabled{cursor:default;o
 @keyframes whale-shake{0%,100%{transform:translateX(0)}25%{transform:translateX(calc(var(--amp) * -1px))}50%{transform:translateX(calc(var(--amp) * 1px))}75%{transform:translateX(calc(var(--amp) * -0.6px))}}
 @keyframes whale-pop{0%{transform:scale(1)}40%{transform:scale(calc(1 + var(--amp)))}100%{transform:scale(1)}}
 }@media(max-width:870px){.previews{flex-wrap:wrap;gap:24px}.page{padding:0 12px}.phone{max-width:calc(100vw - 32px)}.page-head{flex-wrap:wrap}.toolbar{justify-content:center}.page-head h1{font-size:20px}}
+@keyframes spin{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}
+@keyframes pulse-breathe{0%,100%{opacity:.4}50%{opacity:1}}
+.spinner{width:13px;height:13px;border:1.8px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .75s linear infinite;display:inline-block;flex-shrink:0}
+.pulse-text{animation:pulse-breathe 1.5s ease-in-out infinite}
+.dot.reconnecting{background:var(--warn)!important;animation:pulse-breathe 1.5s ease-in-out infinite}
+.auth-badge{display:inline-flex;align-items:center;gap:6px;color:var(--accent);font-size:12px;font-weight:500}
+.auth-badge .pulse-text{color:var(--accent)}
+.card-notice{margin:16px 16px 0;padding:14px 16px;border:1px solid var(--border);border-radius:14px;background:var(--bgRow);display:flex;align-items:center;gap:12px;color:var(--textSecondary);font-size:13px;line-height:21px}
+.card-notice .spinner{color:var(--accent);width:16px;height:16px}
+.msg-wrap{display:flex;flex-direction:column;margin-bottom:16px}
+.msg-wrap.user{align-items:flex-end}
+.msg-wrap.assistant{align-items:flex-start}
+.msg-wrap .message{margin-bottom:0}
+.msg-time{font-size:11px;color:var(--textTertiary);margin-top:4px;padding:0 4px;line-height:14px}
+.thinking-pill{display:flex;align-items:center;gap:8px;padding:6px 12px;border-radius:8px;background:var(--bgElevated);border:1px solid var(--border);font-size:12px;color:var(--textSecondary);font-weight:500;margin-bottom:8px}
+.thinking-pill .chev{margin-left:auto;color:var(--textTertiary)}
 ${ATTACHMENT_CSS}
 ${ACTIVITY_CSS}
 `;
@@ -145,6 +161,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
     pin: '<path d="M9 3h6l-1 6 4 3v2H6v-2l4-3-1-6Z"/><path d="M12 14v7"/>',
     fork: '<path d="M12 3v7"/><path d="M12 10 6 15v6M12 10l6 5v6"/>',
+    info: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
   };
   const icon = (name, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] ?? paths.plus}</svg>`;
 
@@ -412,7 +429,16 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
    */
   function homeContent(s) {
     if (s.state === "empty") return `<p class="intro">连接到你的电脑，以加载最近的会话并远程控制 Agent。</p><div class="empty">${icon("laptop", 34)}<b>尚未配对电脑</b><p>在电脑上打开 DSH Mobile bridge，生成二维码后用手机扫描即可配对。</p>${button("扫码添加电脑", "pair", "primary")}</div>`;
-    if (s.state === "offline") return `<p class="intro">连接到你的电脑，以加载最近的对话串。</p>${["NOMIT", "DAISY"].filter((host) => s.scope === "all" || s.scope === host).map((host) => `<div class="row"><span class="row-main"><span class="row-title">无法连接 · ${host}</span><span class="row-sub">离线</span></span>${button("重试", `host:${host}`)}</div>`).join("")}`;
+    if (s.state === "offline" || s.state === "handshaking") {
+      const isAuth = s.state === "handshaking";
+      const hostList = ["我的电脑", "DAISY"];
+      const hostRows = hostList.filter((host) => s.scope === "all" || s.scope === host).map((host) => {
+        const isCurrent = host === "我的电脑" || host === s.currentHost;
+        return `<div class="row"><span class="row-main"><span class="row-title">${isAuth && isCurrent ? "在线" : isAuth ? "网关在线" : "无法连接"} · ${escapeHtml(host)}</span>${isCurrent && isAuth ? '<span class="auth-badge"><i class="spinner"></i><span class="pulse-text">认证中…</span></span>' : `<span class="row-sub">${isAuth ? "点击连接" : "离线"}</span>`}</span>${button(isCurrent && isAuth ? "认证中…" : "重试", `host:${host}`)}</div>`;
+      }).join("");
+      const noticeCard = `<div class="card-notice">${isAuth ? '<i class="spinner"></i>' : icon("info", 16)}<span>${isAuth ? "正在与电脑进行安全认证… 认证通过后将自动加载对话。（已支持公网远程及局域网连接）" : "电脑不在线？确认电脑端 DSH 与 bridge 已启动，并保持网络通畅（已支持局域网与公网远程连接）。"}</span></div>`;
+      return `<p class="intro">连接到你的电脑，以加载最近的对话串。</p>${hostRows}${noticeCard}`;
+    }
     const query = s.query.toLowerCase();
     const searching = query.length > 0;
     const visibleOf = (group) => groupSessions(s, group.id)
@@ -601,10 +627,34 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     const selected = s.sessions.find((session) => session.id === s.route);
     const title = selected?.title ?? "新会话";
     const initialMessages = s.route === "new" ? [] : [
-      { user: true, text: `继续处理「${title}」，先告诉我目前进度。` },
-      { user: false, text: "已完成主要改动，正在检查剩余事项。你可以继续发送指令，或返回列表处理审批。\n\n这段对话是模拟内容，用于查看会话页面与返回交互。" },
+      {
+        user: false,
+        text: "已确认配置会解析到本地目录。之前预览命令生成的未跟踪文件 `docs/archify/` 和 `preview.exe` 还在，复位不会删它们。",
+        time: "14:02",
+      },
+      {
+        user: true,
+        text: "重新整理一份提示词给我",
+        time: "14:05",
+      },
+      {
+        user: false,
+        text: "把下面这段整段贴到新会话里即可。它已经按现在的仓库状态改过：预览短进程那个提交已撤掉，依赖也已经指到本地。\n\n```text\n# DSH Mobile 开发指引已就绪\n```",
+        time: "14:06",
+        thinking: "深度思考中 · 点击查看",
+      },
     ];
-    return `<div class="conversation"><p class="note">模拟会话 · 非真实电脑消息</p>${[...initialMessages, ...s.messages].map((message) => `<div class="message ${message.user ? "user" : "assistant"}">${message.user ? "" : replySignature(conversationAvatarState(s))}${attachments.message(message.attachments)}${escapeHtml(message.text)}</div>`).join("")}</div>`;
+    return `<div class="conversation"><p class="note">模拟会话 · 时间标识已移至会话框外侧下方</p>${[...initialMessages, ...s.messages].map((message) => `
+      <div class="msg-wrap ${message.user ? "user" : "assistant"}">
+        <div class="message ${message.user ? "user" : "assistant"}">
+          ${message.user ? "" : replySignature(conversationAvatarState(s))}
+          ${message.thinking ? `<div class="thinking-pill"><span>🧠</span><span>${escapeHtml(message.thinking)}</span><span class="chev">▸</span></div>` : ""}
+          ${attachments.message(message.attachments)}
+          ${escapeHtml(message.text)}
+        </div>
+        <div class="msg-time">${message.time || "14:05"}</div>
+      </div>
+    `).join("")}</div>`;
   }
   /**
    * Avatar state for the simulated conversation, derived from the same shared
@@ -653,7 +703,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     root.setAttribute("style", Object.entries(palette).map(([key, value]) => `--${key}:${value}`).join(";") + `;--bottomClearance:${s.route ? s.metricsExpanded ? 355 : 225 : 175}px`);
     root.setAttribute("aria-label", `${s.mode === "dark" ? "深色" : "浅色"} Codex 模拟预览`);
     const selected = s.sessions.find((session) => session.id === s.route);
-    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar${s.route ? " is-chat" : ""}">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<span class="title-avatar is-chat" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span>${contextChip(s)}` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["NOMIT", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>${workspaceStrip(s)}`}${s.route ? `${progressStrip(s)}${activity.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
+    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar${s.route ? " is-chat" : ""}">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<span class="title-avatar is-chat" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span>${contextChip(s)}` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["我的电脑", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : s.state === "handshaking" ? "reconnecting" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>${workspaceStrip(s)}`}${s.route ? `${progressStrip(s)}${activity.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
     root.style.setProperty("--bottomClearance", `${Math.ceil(root.querySelector(".composer-wrap").getBoundingClientRect().height) + 20}px`);
     root.querySelector(".scroll").scrollTop = scrollTop;
     const caption = root.parentElement.querySelector(".caption");
@@ -869,7 +919,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
 }
 
 function documentHtml(state, theme, single = false, route = null, overlay = null, scenario = {}) {
-  const controls = `<div class="toolbar"><nav class="control-group" aria-label="切换模拟连接状态"><button data-state="connected">已连接</button><button data-state="offline">未连接</button><button data-state="empty">首次配对</button></nav><nav class="control-group" aria-label="切换预览主题"><button data-theme="both">深浅对照</button><button data-theme="dark">深色</button><button data-theme="light">浅色</button></nav></div>`;
+  const controls = `<div class="toolbar"><nav class="control-group" aria-label="切换模拟连接状态"><button data-state="connected">已连接</button><button data-state="handshaking">认证中（动效）</button><button data-state="offline">未连接</button><button data-state="empty">首次配对</button></nav><nav class="control-group" aria-label="切换预览主题"><button data-theme="both">深浅对照</button><button data-theme="dark">深色</button><button data-theme="light">浅色</button></nav></div>`;
   const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>试试「＋」附件菜单、会话活动、当前工作区，以及设置里的新会话 Agent 预设。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
   const data = JSON.stringify({ palettes: CODEX_COLORS, state, theme, route, overlay, scenario, brand: BRAND_DATA, avatars: AVATAR_STATES, avatarRules: AVATAR_RULES, assets: ASSET_URLS });
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data},${createActivityPreview.toString()},${createAttachmentPreview.toString()});</script></body></html>`;
@@ -878,7 +928,7 @@ function documentHtml(state, theme, single = false, route = null, overlay = null
 const out = resolve(here, "out");
 await mkdir(out, { recursive: true });
 // Regenerate every state/scheme so all existing shareable URLs stay current.
-for (const state of ["connected", "offline", "empty"]) {
+for (const state of ["connected", "handshaking", "offline", "empty"]) {
   for (const mode of ["dark", "light"]) {
     await writeFile(resolve(out, `control-${state}-${mode}.html`), documentHtml(state, mode, true), "utf8");
   }
@@ -889,7 +939,7 @@ await writeFile(resolve(out, "preview-settings.html"), documentHtml("connected",
 await writeFile(resolve(out, "preview-attachments.html"), documentHtml("connected", "both", false, "pair", null, { dockOpen: true, attachments: ["library", "files"] }), "utf8");
 await writeFile(resolve(out, "preview-activity.html"), documentHtml("connected", "both", false, "pair", "activity"), "utf8");
 // Keep the original unthemed file links current as aliases of the dark pages.
-for (const state of ["connected", "offline", "empty"]) {
+for (const state of ["connected", "handshaking", "offline", "empty"]) {
   await writeFile(resolve(out, `control-${state}.html`), documentHtml(state, "dark", true), "utf8");
 }
 console.log(resolve(out, "preview.html"));
