@@ -439,7 +439,12 @@ export class Bridge {
             pairingHandler: (body, remoteIp) => this.handlePairClaim(body, remoteIp),
         }, {
             onReady: (connection) => {
-                this.log("info", "phone authenticated: device=" + (connection.deviceId ?? "?") + " binding=" + (connection.bindingId ?? "?"));
+                this.log("info", "phone authenticated: device=" +
+                    (connection.deviceId ?? "?") +
+                    " binding=" +
+                    (connection.bindingId ?? "?") +
+                    " transport=" +
+                    connection.transportKind);
                 pending?.sendSnapshotTo(connection);
             },
             onRequest: (connection, frame) => this.handleRequest(connection, frame),
@@ -995,10 +1000,37 @@ export class Bridge {
     adminDebug() {
         return {
             logs: [...this.recentLogs],
+            gateway: this.gatewayUplinkStatus(),
             owner: this.owner?.diagnostics() ?? null,
             pending: this.pending?.debugState() ?? null,
             subscriptions: this.sessions?.activeSubscriptionIds() ?? [],
         };
+    }
+    /**
+     * Gateway uplink state for diagnostics. `configured:false` names the missing
+     * fields instead of silently omitting the uplink (the P3 deploy trap: an
+     * empty worker credential used to surface only as 4003 malformed-hello).
+     */
+    gatewayUplinkStatus() {
+        if (this.config.gatewayEnabled !== true)
+            return { enabled: false };
+        const missing = [];
+        if (!this.config.gatewayUrl)
+            missing.push("gatewayUrl");
+        if (!this.config.gatewayPin)
+            missing.push("gatewayPin");
+        if (!this.config.gatewayWorkerCredential)
+            missing.push("gatewayWorkerCredential");
+        const base = {
+            enabled: true,
+            configured: missing.length === 0,
+            ...(missing.length === 0 ? {} : { missing }),
+            ...(this.config.gatewayUrl ? { url: this.config.gatewayUrl } : {}),
+        };
+        if (this.gatewayUplink === undefined) {
+            return { ...base, connected: false, authSynced: false };
+        }
+        return { ...base, ...this.gatewayUplink.status() };
     }
     adminInfo() {
         return {
@@ -1008,6 +1040,7 @@ export class Bridge {
             wsUrl: this.wsUrl,
             adminUrl: this.admin?.url ?? "",
             caps: this.capabilities(),
+            gateway: this.gatewayUplinkStatus(),
             pending: this.pending?.debugState() ?? null,
             startedAt: this.store?.current.hostBootCount ?? 0,
         };

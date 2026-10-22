@@ -38,10 +38,28 @@ export declare class GatewayUplinkClient {
     private reconnectAttempt;
     private authSynced;
     private enrollConsumed;
+    private connectedAt;
+    private lastCloseAt;
+    private lastError;
     constructor(options: GatewayUplinkOptions);
     private log;
     start(): void;
     private connect;
     close(): void;
     isUplinkConnected(): boolean;
+    /**
+     * Operator-facing uplink state for the bridge admin surface. Never includes
+     * the worker credential; the gateway URL and pin are already public in the
+     * pairing QR.
+     */
+    status(): {
+        url: string;
+        connected: boolean;
+        authSynced: boolean;
+        reconnectAttempt: number;
+        lastError: string | null;
+        connectedAt: number | null;
+        lastCloseAt: number | null;
+        activeLinks: number;
+    };
 }

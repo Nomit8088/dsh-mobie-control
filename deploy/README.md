@@ -192,3 +192,27 @@ node src/cli.ts audit --data-dir /var/lib/dsh-gateway --limit 50
 - 小米推送（A2 / A8 / N2 / N4）未做。
 - App 经 Gateway 的**真机 4G**未验收；不要把进程级 R8-gw 说成真机外网通过。
 - 公网 RTT/丢包、与其它容器抢带宽等见设计文档 §14，全部 ⏳。
+
+---
+
+## 11. 公网中继排查（2026-10-22 实测口径）
+
+先分清三层，不要从「手机连不上」直接改 Gateway：
+
+| 检查 | 命令 / 入口 | 健康值 |
+|---|---|---|
+| Gateway 进程与端口 | `systemctl status dsh-gateway`；`ss -lntp \| grep 8443` | `active (running)`；`0.0.0.0:8443` + `127.0.0.1:8444` |
+| 防火墙 | `sudo ufw status` | 含 `8443/tcp ALLOW Anywhere` |
+| Gateway 在线数 | `curl -H "Authorization: Bearer $(sudo cat /opt/dsh-gateway/data/admin.token)" http://127.0.0.1:8444/admin/status` | `uplinks` ≥ 1（电脑在线）、`links` 为当前手机中继数 |
+| 电脑 uplink | DSH 终端或 bridge `/admin/info` 的 `gateway` 块 | `connected:true`、`authSynced:true` |
+| 公网 WSS | 手机/电脑外网执行 `wss://<IP>:8443/v1/connect` 握手 | 收到 `relay/challenge`，证书 SPKI 与 `gatewayPin` 一致 |
+| 手机是否真的到达 | bridge 日志（重启后）`relay link opened` + `phone authenticated … transport=relay` | 出现即手机已到电脑；没有则停在手机/运营商/Gateway 之前 |
+
+DSH Web 登录后可直接打开 `http://127.0.0.1:<dsh 端口>/mobile-bridge/info` 看 bridge 的 `gateway` 状态块；
+未配置时会列出 `missing: gatewayUrl|gatewayPin|gatewayWorkerCredential`，不会再静默重连。
+
+> 2026-10-22 实测：Gateway 自 10-20 起持续在线、公网 TCP/WSS 可达、电脑 uplink 自 10:03:58 起
+> `synchronized 1 bindings`；手机 11:47:44 拿到过 Gateway session，11:48:20 断线后未再到达 bridge。
+> 因此该次「切流量连不上」的故障域在手机侧，不在 Gateway。详见
+> [docs/handoff/2026-10-22-public-relay-diagnosis.md](../docs/handoff/2026-10-22-public-relay-diagnosis.md)。
+

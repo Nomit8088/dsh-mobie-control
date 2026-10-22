@@ -6,6 +6,32 @@
 
 ---
 
+## 2026-10-22 · 公网中继排查 + bridge 诊断增强（Gateway 本身健康）
+
+- 触发：用户报告「公网连接好像还是不可用，手机 App 只有局域网能用，切流量连不上」，并要求更新 DSH 插件。
+- 排查结论（服务器/电脑侧均健康；详见 [handoff](handoff/2026-10-22-public-relay-diagnosis.md)）：
+  - Gateway 自 10-20 18:03 起持续运行，`0.0.0.0:8443` + `127.0.0.1:8444`，UFW 已放行 8443；
+  - 启动打印的 SPKI pin 与 `gatewayPin` 一致、worker credential 与配置一致；公网 TCP 从 HK/SG/JP/Iran 均可连，
+    WSS `/v1/connect` 返回 `relay/challenge`（pin MATCH）；
+  - Gateway 库中 host/device/binding 齐全且未吊销；最新两条 `device_sessions` 在 **11:47:44**，
+    与 bridge 的 `phone authenticated: …` 时间吻合；11:48:20 发生 1006 断线后未再到达 bridge；
+  - Bridge uplink 自 10:03:58 起 `connected` + `synchronized 1 bindings`，之后一直在线（`uplinks=1`）。
+  - 因此不是「Gateway 没起/端口没开/未登记/host 不在线」，也不是「插件没编译」；剩余故障域是手机蜂窝路径或
+    App 的 LAN→relay 回退。
+- 代码改动（只增加可观测性，不改协议语义）：
+  1. `gateway-uplink.ts` 新增 `status()`（url/connected/authSynced/reconnectAttempt/lastError/connectedAt/lastCloseAt/activeLinks），
+     并记录连接时间与最近错误；
+  2. `link/open` 增加 `relay link opened: linkId=… device=… binding=… role=…` 日志；此前 LAN 与 relay 只能看到同一条
+     `phone authenticated`，无法区分；
+  3. `bridge.ts` 的 `phone authenticated` 追加 `transport=lan|relay`；`adminInfo()` / `adminDebug()` 增加 `gateway`
+     状态块，未配置时列出缺失字段（避免再次把「缺 worker credential」表现成无限重连）；
+  4. 新增 `test/gateway-uplink-status.test.mjs`。
+- 证据：根 `tsc` 0 error；bridge 单测 **187/187**、protocol **5/5**；`node -e import(lib/index.js)` 通过。
+- 待办：重启 DSH web 让新诊断生效（profile 无 HMR），再按 handoff §6 做一次手机蜂窝复现；
+  **不把 11:47 那次连接宣称为 4G 成功**（新日志上线前无法区分 LAN/relay）。
+
+---
+
 ## 2026-10-22 · UI 细化：工作区横条 + 会话信息控件改为环状读数
 
 - 触发：用户两条观感反馈 ——（1）首页「设为当前 / 当前」按钮太丑，希望把工作区筛选做成
