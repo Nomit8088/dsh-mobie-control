@@ -22,6 +22,7 @@ import {
   updateActionLabel,
   updateBusy,
 } from "../update/logic.ts";
+import { APP_VERSION_FALLBACK } from "../version.ts";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 
@@ -180,7 +181,7 @@ export function SettingsScreen() {
           </Text>
           <Card style={{ gap: 4 }}>
             <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>
-              Cetus v{appVersion ?? "0.2.1"}
+              Cetus v{appVersion ?? APP_VERSION_FALLBACK}
             </Text>
             <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
               DeepSeek Harness 原生移动端控制台

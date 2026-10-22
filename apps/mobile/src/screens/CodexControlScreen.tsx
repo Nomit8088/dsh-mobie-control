@@ -107,6 +107,7 @@ import {
   resolveCurrentWorkspace,
   workspaceStripOptions,
 } from "../store/workspaces.ts";
+import { APP_VERSION_FALLBACK } from "../version.ts";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 const BOTTOM_INSET = 12;
@@ -841,7 +842,7 @@ export function CodexControlScreen() {
         brand={<BrandLockup size={17} />}
         title="DSH 控制台"
         subtitle="DeepSeek Harness 远程控制"
-        footer={<Text style={text(metrics.font.micro, { color: colors.textFaint, textAlign: "center" })}>Cetus · v{appVersion ?? "0.2.1"}</Text>}
+        footer={<Text style={text(metrics.font.micro, { color: colors.textFaint, textAlign: "center" })}>Cetus · v{appVersion ?? APP_VERSION_FALLBACK}</Text>}
       >
         <DrawerSectionLabel>已配对电脑</DrawerSectionLabel>
         {hosts.map((row) => {

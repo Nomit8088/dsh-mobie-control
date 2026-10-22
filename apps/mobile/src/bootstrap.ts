@@ -15,6 +15,7 @@
  */
 import type { AppClient, ClientEvents } from "./contracts/client.ts";
 import type { KeyValueStore } from "./contracts/storage.ts";
+import type { ApkUpdateBridge } from "./contracts/update.ts";
 import type { AppDependencies, RunSelfTestRow } from "./store/deps.ts";
 import { createChatReducer } from "./chat/index.ts";
 import { createAppClient, pairWithQr, createPairingApi } from "./protocol/index.ts";
@@ -23,8 +24,8 @@ import { createHostStore } from "./store/host-store.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
 import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier } from "./native/index.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
+import { resolveAppVersion } from "./version.ts";
 
-export const APP_VERSION = "0.1.0";
 export const APP_PLATFORM = "android";
 
 type EventListener = Partial<ClientEvents>;
@@ -67,6 +68,22 @@ function createEventHub(): { events: ClientEvents; subscribe(handlers: EventList
 }
 
 /**
+ * The version this build reports, read from the platform.
+ *
+ * Deliberately not a literal: 关于, the drawer footer and the handshake must agree
+ * with the installed APK, which is what the update check compares (`version.ts`).
+ * A build that cannot ask the platform still gets the pinned fallback — this must
+ * never be the reason bootstrap fails.
+ */
+async function readInstalledAppVersion(update: ApkUpdateBridge): Promise<string> {
+  try {
+    return resolveAppVersion((await update.getBuildInfo()).versionName);
+  } catch {
+    return resolveAppVersion(undefined);
+  }
+}
+
+/**
  * Build the runtime dependency container. Async because the device identity is
  * created/loaded from Android secure storage on first launch.
  */
@@ -76,6 +93,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   // Ensure the device identity exists before the first pairing flow so the UI
   // can show the device id/fingerprint and pairing never blocks on keygen.
   await crypto.ensureIdentity();
+
+  // Created once: the update bridge is both the version source below and the
+  // store's APK self-update seam (docs/protocol.md §15).
+  const update = createNativeUpdateBridge();
+  const appVersion = await readInstalledAppVersion(update);
 
   const settingsStore: KeyValueStore = createSecureStore("dsh-mobile/settings/v1/");
   const hostStore = createHostStore(createSecureStore("dsh-mobile/hosts/v1/"));
@@ -91,7 +113,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     crypto,
     store: settingsStore,
     events: hub.events,
-    appVersion: APP_VERSION,
+    appVersion,
     platform: APP_PLATFORM,
     logger,
   });
@@ -103,7 +125,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       manualTarget: base.manualTarget,
       // Bind platform transport/crypto here: screens only pass the target.
       claim: (target: import("./contracts/client.ts").PairingTarget) =>
-        pairWithQr({ uri: target.uri, transport, crypto, platform: APP_PLATFORM, appVersion: APP_VERSION, logger }),
+        pairWithQr({ uri: target.uri, transport, crypto, platform: APP_PLATFORM, appVersion, logger }),
     };
   })();
 
@@ -124,9 +146,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     // APK self-update (docs/protocol.md §15): the store depends on the contract
     // only; a build without the native module reports "unsupported" instead of
     // offering a dead button.
-    update: createNativeUpdateBridge(),
+    update,
     verifyUpdateSignature: createNativeUpdateVerifier(),
-    appVersion: APP_VERSION,
+    appVersion,
     platform: APP_PLATFORM,
   };
   return dependencies;
