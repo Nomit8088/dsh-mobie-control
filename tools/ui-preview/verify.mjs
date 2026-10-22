@@ -123,10 +123,15 @@ try {
   await click('[data-action="attachments"]'); await click('[data-action="attachment-pick:files"]'); await click('[data-send]');
   check("home attachment send creates a new simulated session", (await text('[aria-label="当前会话标题"]')).includes("新会话") && (await text(".conversation")).includes("需求说明.pdf"));
   await click('[data-action="back"]');
-  // Home layout handoff §4.1–§4.4: one chip rail only, no connection row, a
-  // workspace switcher per group header, an archive filter, and gripped cards.
-  check("home top is a single chip rail with no connected-computer row", await evaluate(`${query('.rail')} !== null && ${query('.connection-line')} === null && ${query('.workspace-rail')} === null && document.querySelectorAll(${JSON.stringify(root + ' .rail')}).length === 1`));
-  check("each workspace group header carries a switch control and its path", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' .group-head')}).length >= 2 && document.querySelectorAll(${JSON.stringify(root + ' .group-head .group-current, ' + root + ' .group-head .group-set')}).length === document.querySelectorAll(${JSON.stringify(root + ' .group-head')}).length && document.querySelectorAll(${JSON.stringify(root + ' .group-path')}).length >= 1`));
+  // Home layout handoff §4.1–§4.4 + the workspace-rail revision: one chip rail
+  // only, no connection row, one workspace rail above the list (no per-group
+  // switch buttons left over), an archive filter, and gripped cards.
+  check("home top is a single chip rail with no connected-computer row", await evaluate(`${query('.rail')} !== null && ${query('.connection-line')} === null && document.querySelectorAll(${JSON.stringify(root + ' .rail')}).length === 1`));
+  check("a single workspace strip sits under the top bar and opens the picker", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' .workspace-strip')}).length === 1 && document.querySelectorAll(${JSON.stringify(root + ' .workspace-card')}).length === 0 && document.querySelector(${JSON.stringify(root + ' .workspace-strip')}).getAttribute('data-action') === 'workspaces'`));
+  await click('[data-action="workspaces"]');
+  check("the workspace strip opens the workspace picker sheet", await evaluate(`(() => { const sheet = document.querySelector('[role="dialog"]'); return sheet !== null && sheet.textContent.includes("当前工作区") && sheet.textContent.includes("未分组") && sheet.querySelector('input[aria-label="搜索工作区"]') !== null; })()`));
+  await click('[data-action="close"]');
+  check("group headers are pure disclosure: path shown, no switch buttons left", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' .group-head')}).length >= 2 && document.querySelectorAll(${JSON.stringify(root + ' .group-head .group-current, ' + root + ' .group-head .group-set')}).length === 0 && document.querySelectorAll(${JSON.stringify(root + ' .group-head .group-path')}).length >= 1`));
   check("session cards have a grip handle", await evaluate(`${query('.list-row .grip')} !== null && ${query('[data-session-row="pair"] .grip')} !== null`));
   check("session card meta is relative time only, with no project path", await evaluate(`(() => { const meta = ${query('[data-session-row="pair"] .row-sub')}; return meta !== null && meta.textContent.trim() === '12 分钟前' && !meta.textContent.includes('/'); })()`));
   check("archived sessions stay hidden until the filter admits them", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' [data-session-row="legacy"]')}).length === 0`));

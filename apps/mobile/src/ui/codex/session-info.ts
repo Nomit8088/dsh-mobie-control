@@ -167,9 +167,9 @@ export interface SessionInfoRows {
   occupancy: ContextOccupancy | null;
   breakdown: ContextBreakdownView | undefined;
   segments: ContextBarSegment[];
-  /** Chip headline: `步 N · R tok/s`. */
+  /** Title-bar reading: `2 轮 130 步 · 226 tok/s` (parts drop out when unknown). */
   headline: string;
-  /** Chip context label: `上下文 P%`, or `上下文 —` while unknown. */
+  /** Occupancy reading on the chip's second line: `21%`, or `—` while unknown. */
   contextLabel: string;
   /** Authoritative whole-session figures. */
   sessionRows: Array<[string, string]>;
@@ -215,11 +215,21 @@ export function buildSessionInfoRows(input: SessionInfoInput): SessionInfoRows {
   }
 
   const stepsLabel = `步 ${formatMetricCount(metrics?.steps)}`;
+  const turnsLabel = `轮 ${formatMetricCount(metrics?.turns)}`;
   const rateLabel = formatTokenRate(metrics?.tokensPerSecond);
-  // Drop the rate rather than print a dangling separator when the host has not
-  // reported decode timings: `步 3` is honest, `步 3 · —` reads as broken.
-  const headline = rateLabel === "—" ? stepsLabel : `${stepsLabel} · ${rateLabel}`;
-  const contextLabel = occupancy === null ? "上下文 —" : `上下文 ${String(occupancy.percent)}%`;
+  /**
+   * The reference screenshot reads `2 轮 130 步 · 226 tok/s`: turns first, then
+   * steps, then the rate. Unknown parts are dropped whole — `步 3 · —` reads as a
+   * broken control, while `轮 1 步 3` is honestly partial. The rate is dropped
+   * rather than printed as a dangling separator when the host reports no decode
+   * timings.
+   */
+  const counts: string[] = [];
+  if (metrics?.turns !== undefined) counts.push(turnsLabel);
+  if (metrics?.steps !== undefined) counts.push(stepsLabel);
+  if (counts.length === 0) counts.push(stepsLabel);
+  const headline = rateLabel === "—" ? counts.join(" ") : `${counts.join(" ")} · ${rateLabel}`;
+  const contextLabel = occupancy === null ? "—" : `${String(occupancy.percent)}%`;
 
   return { occupancy, breakdown, segments, headline, contextLabel, sessionRows };
 }

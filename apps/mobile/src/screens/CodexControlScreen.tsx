@@ -70,6 +70,7 @@ import {
   groupWorkspaceOptions,
   type GroupWorkspaceOption,
 } from "../ui/codex/SessionGroupHeader.tsx";
+import { WorkspaceStrip } from "../ui/codex/WorkspaceRail.tsx";
 import { SessionRow, type SessionDragSession } from "../ui/codex/SessionRow.tsx";
 import {
   ArchivedFilterSheet,
@@ -101,6 +102,7 @@ import {
   groupSessionsByWorkspace,
   groupStartsCollapsed,
   resolveCurrentWorkspace,
+  workspaceStripOptions,
 } from "../store/workspaces.ts";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
@@ -123,6 +125,8 @@ export function CodexControlScreen() {
   const sessionsLoading = useAppStore((state) => state.sessionsLoading);
   const sessionsError = useAppStore((state) => state.sessionsError);
   const workspaces = useAppStore((state) => state.workspaces);
+  const workspacesLoading = useAppStore((state) => state.workspacesLoading);
+  const workspacesError = useAppStore((state) => state.workspacesError);
   const workspaceFilter = useAppStore((state) => state.workspaceFilter);
   const createWorkspaceId = useAppStore((state) => state.createWorkspaceId);
   const archivedFilter = useAppStore((state) => state.archivedFilter);
@@ -269,6 +273,11 @@ export function CodexControlScreen() {
     );
     return groupWorkspaceOptions(workspaces, currentWorkspaceKey, hasUngrouped);
   }, [workspaces, currentWorkspaceKey, sessions]);
+
+  const railOptions = useMemo(
+    () => workspaceStripOptions(sessions, workspaces, currentWorkspaceKey),
+    [sessions, workspaces, currentWorkspaceKey],
+  );
 
   function isGroupCollapsed(key: string, memberCount: number): boolean {
     const explicit = collapsedGroups[key];
@@ -468,6 +477,19 @@ export function CodexControlScreen() {
         />
       ) : null}
       <CodexChipRail chips={chips} onSelect={(chip) => void pickScope(chip)} onAdd={() => startPairingFlow()} />
+      {hosts.length > 0 && online ? (
+        <WorkspaceStrip
+          options={railOptions}
+          currentKey={currentWorkspaceKey}
+          loading={workspacesLoading}
+          error={workspacesError}
+          online={online}
+          onPress={() => {
+            setSwitcherOpen(true);
+            void refreshWorkspaces();
+          }}
+        />
+      ) : null}
 
       <ScrollView
         ref={scrollView}
@@ -636,18 +658,12 @@ export function CodexControlScreen() {
             ) : grouped ? (
               groups.map((group) =>
                 group.sessions.length === 0 ? null : (
-                  <View key={group.key}>
+          <View key={group.key}>
                     <SessionGroupHeader
                       group={group}
                       collapsed={isGroupCollapsed(group.key, group.sessions.length)}
-                      current={group.key === currentWorkspaceKey}
                       pathLabel={group.path === undefined ? undefined : shortDir(group.path)}
                       onToggle={() => toggleGroup(group.key, group.sessions.length)}
-                      onOpenPicker={() => {
-                        setSwitcherOpen(true);
-                        void refreshWorkspaces();
-                      }}
-                      onSelect={() => switchWorkspace(group.key)}
                     />
                     {isGroupCollapsed(group.key, group.sessions.length)
                       ? null
@@ -762,13 +778,13 @@ export function CodexControlScreen() {
         bottomInset={BOTTOM_INSET}
       />
 
-      {/* Workspace picker, opened from the current group's 「当前」 badge (§4.2) */}
+      {/* Workspace picker, opened from the workspace strip above the list */}
       <DshSelectionSheet
         visible={switcherOpen}
         title="选择工作区"
         subtitle="会话列表与接下来新建的会话都跟随当前工作区。"
         busy={false}
-        error={workspaces === null ? "电脑未提供工作区列表，新会话将使用电脑默认目录。" : undefined}
+        error={workspacesError ?? (workspaces === null ? "电脑未提供工作区列表，新会话将使用电脑默认目录。" : undefined)}
         options={switcherOptions.map((option) => ({
           id: option.key,
           label: option.title,

@@ -142,6 +142,42 @@ export function workspaceFilterOptions(
   return options;
 }
 
+/**
+ * Rows for the home screen's workspace picker sheet (opened by the workspace
+ * strip under the top bar). Unlike {@link workspaceFilterOptions} the Ungrouped
+ * bucket only appears once it actually holds sessions (or is the current
+ * selection): a permanent "未分组 · 0" row next to real workspaces is noise.
+ *
+ * Every registered workspace is listed even when empty — selecting an empty
+ * workspace is the only way to create the first session in it (handoff
+ * 2026-10-19 §4 decision 3). Counts come from the unfiltered session list, so a
+ * row never disagrees with the number of rows the workspace can reveal.
+ */
+export function workspaceStripOptions(
+  sessions: ReadonlyArray<SessionSummary>,
+  workspaces: WorkspaceListValue | null,
+  currentKey: string | undefined,
+): WorkspaceFilterOption[] {
+  if (workspaces === null) return [];
+  const counts = new Map<string, number>();
+  const known = new Set(workspaces.items.map((workspace) => workspace.workspaceId));
+  for (const session of sessions) {
+    const workspaceId = session.workspaceId;
+    const key = workspaceId !== undefined && known.has(workspaceId) ? workspaceId : UNGROUPED_KEY;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const options: WorkspaceFilterOption[] = workspaces.items.map((workspace) => ({
+    key: workspace.workspaceId,
+    title: workspace.title,
+    sessionCount: counts.get(workspace.workspaceId) ?? 0,
+  }));
+  const ungrouped = counts.get(UNGROUPED_KEY) ?? 0;
+  if (ungrouped > 0 || currentKey === UNGROUPED_KEY) {
+    options.push({ key: UNGROUPED_KEY, title: "未分组", sessionCount: ungrouped });
+  }
+  return options;
+}
+
 /** Whether a group should start collapsed: the Ungrouped bucket grows unbounded. */
 export function groupStartsCollapsed(group: SessionGroup, threshold = 30): boolean {
   return group.key === UNGROUPED_KEY && group.sessions.length > threshold;

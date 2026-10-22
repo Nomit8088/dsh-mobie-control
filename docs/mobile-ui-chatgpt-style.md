@@ -16,7 +16,8 @@
 | 横向设备胶囊：全部 / 圆点+电脑名 / 添加电脑 | CodexChipRail + src/ui/codex/view-model.ts#buildDeviceChips |
 | 灰色说明句「连接到你的电脑，以加载最近的对话串。」 | CodexControlScreen 离线分区 |
 | 「无法连接 · NOMIT / DAISY」列表行 | CodexControlScreen 离线分区（ListRow） |
-| 会话分组标题行：`[▾/▸] [工作区 · N] [路径] [当前 / 设为当前]` | src/ui/codex/SessionGroupHeader.tsx（`SessionGroupHeader`） |
+| 顶栏下的工作区横条（点击开选择弹层） | src/ui/codex/WorkspaceRail.tsx（`WorkspaceStrip`） |
+| 会话分组标题行：`[▾/▸] [工作区 · N] [路径]` | src/ui/codex/SessionGroupHeader.tsx（`SessionGroupHeader`） |
 | 会话卡片左侧 6 点手柄（点击菜单 / 长按拖拽） | src/ui/codex/SessionRow.tsx（`GripIcon` + `PanResponder`） |
 | 「会话 · N」标题行的归档筛选按钮 | SessionRow 上方的 `CodexControlScreen` trailing + src/ui/codex/SessionSheets.tsx（`ArchivedFilterSheet`） |
 | 底部悬浮胶囊：+ / 空输入框 / 麦克风或发送 | src/ui/codex/Composer.tsx |
@@ -99,9 +100,17 @@
   宿主没有归档集合（无 `workspace/list`）时不显示该按钮。
 - 会话列表上方会在刷新失败时显示一条内联错误横幅（`sessionsError` + 「重试」按钮调
   `refreshSessions`），与「正在连接电脑」横幅同风格——失败时列表保留的是旧数据，必须让用户知道。
-- 会话列表按工作区分组时，分组标题行是 `[▾/▸] [工作区 · N] [路径] [切换控制]`：
-  当前工作区显示「当前」徽标，**点击打开工作区选择弹层**（空工作区也能被选中）；
-  其他分组显示「设为当前」，一步切换。「未分组」分组同理。
+- 工作区切换是**顶栏下方的一条横条**（`WorkspaceStrip`，src/ui/codex/WorkspaceRail.tsx），
+  与「会话活动」横条完全同款：同样的内缩卡片、44dp 高、`bgSection` 底 + 1px 描边，
+  结构为 `[工作区标记] 工作区  <当前工作区名>  <N 个工作区 · M 个会话>  ›`。
+  点整条打开底部弹层选择工作区（含搜索、路径、会话数、刷新、当前项打勾）。
+  - 刻意**不用**一排可选卡片：那会和会话列表抢注意力、把第一条会话往下推，还得另配一个
+    「管理」入口才能看路径；一条横条 + 一个弹层，与这一屏其它次级入口的交互一致。
+  - 弹层里空的工作区必须可选，否则无法在其中创建第一个会话（handoff 2026-10-19 §4 决策 3）；
+    「未分组」只在真的有未分组会话或正被选中时出现，常驻一行「未分组 · 0」只是噪音。
+  - 分组标题行因此只剩 `[▾/▸] [工作区 · N] [路径]` —— 纯展开/折叠，不再有「当前」/
+    「设为当前」两种长相不同的按钮重复出现。
+  - 工作区归属在创建时定死，**不提供**「移动到工作区」。
 - 归档一个 `running` 会话会先停止当前回合与后台任务，因此先弹确认再以
   `stopActivity: true` 提交；未运行的会话直接归档。
 - 待处理卡：审批只有「允许一次 / 拒绝」两种答案；提交中不等于成功（协议 7.5）。
@@ -119,14 +128,19 @@
 看起来像重载页面（实际只分页更早历史，而列表底部已有入口），「⋯」只做重命名
 （属于低频操作）。三个图标挤在标题右侧也压窄了标题。
 
-现在右侧是**一个**可读控件 `SessionContextChip`（src/ui/codex/SessionInfo.tsx）：
+现在右侧是**一个**可读控件 `SessionContextChip`（src/ui/codex/SessionInfo.tsx），
+排版对齐用户提供的参考图（环 + 两行读数）：
 
-- 第一行 `步 N · R tok/s`；第二行是小轨道 + `上下文 P%`。
+- 左侧 18dp 环形仪表（`ContextRing`）表示上下文占用，右侧两行读数：
+  第一行 `2 轮 130 步 · 226 tok/s`，第二行 `21%`。
+- 环用 20 根径向短刻度画（本项目没有 SVG / 图标字体依赖，所有图标都是 View 现画）：
+  已用比例内的刻度取 `textSecondary`，其余取 `bgPill`。占用未知时只画空环、读数为 `—`，
+  **不**编造一个 0%。
 - 点击打开 `SessionInfoSheet`：占用头部（百分比 + `~已用 / 上限` + 分段条）、
   启发式组成（系统提示词 / 工具定义 / 对话消息）、全部权威指标，以及
   「重命名会话」按钮——重命名能力没有丢，只是搬进了弹层。
-- 数据未知时显示 `—`（速率未知时连 `·` 都省略），**不**用 0 或猜测值填充。
-  上下文条只在分子与上限都存在时出现（见 §3.2）。
+- 数据未知时显示 `—`（速率未知时连 `·` 都省略，轮数未知时只写步数），**不**用 0 或
+  猜测值填充。上下文环只在分子与上限都存在时才有填充（见 §3.2）。
 
 ### 3.2 上下文指标的口径
 
@@ -167,8 +181,8 @@ import palette.ts，因此预览与 App 的颜色/间距不会漂移。窗口按
     node tools/ui-preview/verify.mjs
 
 `verify.mjs` 会断言首页的既有约束（顶部只有一行 chip 药丸、没有「已连接」整行、
-每个分组标题行都有切换控制、卡片有手柄且 meta 只有相对时间、归档筛选三种模式的
-可见性切换、手柄菜单不含「复制 Session ID」），并用真实 pointer 事件跑一次
+顶栏下方有一条可点的工作区横条（点击开选择弹层）、分组标题行只剩展开/折叠、卡片有手柄且 meta 只有相对时间、
+归档筛选三种模式的可见性切换、手柄菜单不含「复制 Session ID」），并用真实 pointer 事件跑一次
 **向下拖拽一格**的回归（T5-F1：曾经的 off-by-one 会让行回跳）与**搜索态手柄仍可达**
 （T5-F3），产出 `out/preview-home.png`、`out/preview-home-archived.png` 与
 `out/preview-home-reordered.png` 三张截图供人工核对。它同时禁用浏览器缓存，
@@ -251,6 +265,8 @@ adb shell am start -n dev.dshmobile.app/.MainActivity
 | 界面是旧代码 | Metro 没连上 / bundle 没更新 | 确认 `adb reverse tcp:8081 tcp:8081` 成功 |
 | 改了原生代码（`modules/*`、`app.json` plugins）没反应 | JS 热更新只覆盖 JS | 重新 `build-android.ps1 -Install` |
 | 首启后弹 “System UI isn't responding” | 模拟器冷启动时 SystemUI 卡顿 | 点 Wait，或 `adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS` |
+| Metro 报 `TreeFS: Failed to make parent directory entry for node_modules\.ignored_*` 并退出 | pnpm 在 Windows 留下的 `.ignored*` junction 树被 Metro 文件图当成普通目录 | **已修**：`metro.config.js` 把它们加入 `resolver.blockList`；如仍有残留，删掉 `node_modules/.ignored*` 与 `apps/mobile/node_modules/.ignored*` |
+| 界面是旧版本、且 APK 里带 `assets/index.android.bundle` | 装的是 **release** 包（内嵌 Hermes bundle），它不会从 Metro 取 JS | 用 `build-android.ps1 -Install` 重装 **debug** 包（debug 包不带 `index.android.bundle`） |
 | 想看某一屏 | — | `adb shell input tap <x> <y>` / `input keyevent 4`（返回），再 `adb exec-out screencap -p` |
 
 > Metro 打印的二维码和 `dshmobile://?__expo_url=...` 是给**物理手机**用的；

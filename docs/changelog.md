@@ -6,6 +6,57 @@
 
 ---
 
+## 2026-10-22 · UI 细化：工作区横条 + 会话信息控件改为环状读数
+
+- 触发：用户两条观感反馈 ——（1）首页「设为当前 / 当前」按钮太丑，希望把工作区筛选做成
+  顶栏下的一条横条，点开弹窗选择（**明确要求做成「会话活动」那种横条形式**）；
+  （2）会话右上角的会话信息展示不好看，希望改成参考图那种「环 + 轮/步/tok/s + 百分比」。
+- 改了什么能力/语义（纯展示层，协议/store 语义未变）：
+  1. **新增 `WorkspaceStrip`**（`apps/mobile/src/ui/codex/WorkspaceRail.tsx`）：位于设备胶囊下方，
+     与 `SessionActivityStrip` **完全同款**——同样的内缩卡片、44dp 高、`bgSection` 底 + 1px 描边，
+     结构为 `[标记] 工作区  <当前工作区名>  <N 个工作区 · M 个会话>  ›`。
+     点整条打开底部弹层选择工作区（搜索、路径、会话数、当前项打勾、刷新工作区）。
+     **不再**是一排可选卡片：卡片会和会话列表抢注意力、把第一条会话往下推，还要另配「管理」入口。
+  2. **`SessionGroupHeader` 去掉「当前 / 设为当前」**：分组头只剩 `[▾/▸] [工作区 · N] [路径]`，
+     切换入口唯一化，避免同一状态在一屏里出现 N 次两种样式的按钮。
+  3. **`workspaceStripOptions()`**（`apps/mobile/src/store/workspaces.ts`，纯函数）：列出全部
+     已注册工作区（**空工作区也列出**，否则无法在其中创建第一个会话），「未分组」仅在确有
+     未分组会话或正被选中时出现。
+  4. **`SessionContextChip` 重排**（`apps/mobile/src/ui/codex/SessionInfo.tsx`）：左侧 18dp
+     环状仪表（40 段径向弧拼成连续圆环，无 SVG 依赖），右侧两行读数
+     `2 轮 130 步 · 226 tok/s` / `21%`；点击仍打开 `SessionInfoSheet`
+     （占用头部、组成估算、全部指标、重命名）。
+  5. **读数口径调整**（`apps/mobile/src/ui/codex/session-info.ts`）：`headline` 由 `步 N · R tok/s`
+     改为 `轮 T 步 S · R tok/s`，`contextLabel` 由 `上下文 P%` 改为 `P%`；未知项整段省略
+     （轮数未知就只写步数，速率为空则不出现悬空 `·`），仍然不猜数。
+- 证据：
+  - `pnpm typecheck:mobile` 0 error；`pnpm test:mobile` **378/378** 通过
+    （新增 3 例：选择器包含空工作区、未分组按需出现、读数按上报项逐段省略；
+    并更新 2 处旧文案断言）；
+  - `tools/ui-preview` 同步：`.workspace-strip` 横条 + SVG 环的 `context-chip` 重绘，
+    `verify.mjs` 新增「顶栏下只有一条工作区横条且能打开选择弹层」「分组头不再有切换按钮」，
+    浏览器校验 **38/38 PASS**（含原有拖拽、归档筛选、搜索态手柄回归）；
+  - **Android 模拟器实测**（新构建 debug APK，JS 由 Metro 提供）：首页横条显示
+    「工作区 default-workspace · 2 个工作区 · 9 个会话 ›」；点开后弹层列出
+    `default-workspace`（带路径、打勾）与「未分组」；选「未分组」后横条变为「未分组」、
+    `会话 · 7`、分组头 `未分组 · 7` 同步切换；会话页顶栏右上为「环 + `轮 0 步 0` / `—`」，
+    点开正常弹出会话信息弹层。
+    实机截图：`.tmp/ui-shots/` 下的 `2026-10-22-workspace-strip-device.png`（横条）、
+    `2026-10-22-workspace-picker-device.png`（选择弹层）、`2026-10-22-workspace-switch-device.png`（切到未分组）、
+    `2026-10-22-session-chip-device.png`（会话控件）；预览截图 `tools/ui-preview/out/preview-home.png`、
+    `preview-chat.png` 为生成物。按仓库约定 `.tmp/` 与 `tools/ui-preview/out/` 均不入 git。
+- 兼容/风险：只动展示与纯函数；`selectWorkspace` / `workspaceFilter` / `createWorkspaceId` 的
+  语义与持久化未变，旧版 bridge 无 `workspace/list` 时横条显示「电脑默认工作区 · 0 个工作区」，
+  弹层给出「电脑未提供工作区列表」的说明。
+- 顺带修掉的开发环境问题（不改产品行为）：
+  - `apps/mobile/metro.config.js` 把 pnpm 在 Windows 留下的 `node_modules/.ignored*` junction 树
+    加入 `resolver.blockList`。此前这些目录一变动，Metro 就抛
+    `TreeFS: Failed to make parent directory entry …` 并退出，热更新会随机中断；
+  - `docs/mobile-ui-chatgpt-style.md` 补两条排障：装成 **release** 包（内嵌
+    `assets/index.android.bundle`）时不会从 Metro 取新代码；以及上面的 TreeFS 症状与处理。
+
+---
+
 ## 2026-10-22 · GUI 内扫码入口 + 启动可见提示（修「启用插件后不知道去哪扫码」）
 
 - 触发：用户报告「当前项目的插件是不是没有设置里可以打开的页面？启用了插件都不知道怎么扫码」。

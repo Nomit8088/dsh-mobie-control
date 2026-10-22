@@ -69,10 +69,17 @@ function ContextBar({
 }
 
 /**
- * Title-bar control: "步 N · R tok/s" over "上下文 P%" with a mini track.
+ * Title-bar control: a small gauge ring (context occupancy) beside a two-line
+ * reading — `2 轮 130 步 · 226 tok/s` over `21%`.
  *
- * It never fabricates a percentage: without both the numerator and the capacity
- * the context line renders `—` and the track stays empty.
+ * Layout follows the reference screenshot the user supplied: an icon-sized ring
+ * on the left, statistics stacked on the right, all in the same recessive grey as
+ * the rest of the title bar. It stays a single 44dp-tall tap target that opens
+ * {@link SessionInfoSheet}, so no capability is lost by dropping the old
+ * two-row-with-track chip.
+ *
+ * It never fabricates a number: without both the numerator and the capacity the
+ * ring is an empty track and the percentage reads `—`.
  */
 export function SessionContextChip({
   info,
@@ -91,32 +98,84 @@ export function SessionContextChip({
       onPress={onPress}
       hitSlop={6}
       style={({ pressed }) => ({
-        alignItems: "flex-end",
-        justifyContent: "center",
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "flex-end",
+        gap: 7,
         minHeight: 44,
-        minWidth: 104,
-        maxWidth: 148,
-        gap: 4,
+        maxWidth: 176,
         paddingHorizontal: metrics.space.sm,
         paddingVertical: metrics.space.xs,
         borderRadius: 12,
         backgroundColor: pressed ? colors.bgRow : "transparent",
       })}
     >
-      <Text numberOfLines={1} style={text(metrics.font.micro, { color: colors.textTertiary })}>
-        {info.headline}
-      </Text>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 5, alignSelf: "stretch" }}>
-        {occupancy === null ? null : (
-          <View style={{ flex: 1, minWidth: 32 }}>
-            <ContextBar segments={info.segments} height={4} trackColor={colors.bgPill} />
-          </View>
-        )}
-        <Text numberOfLines={1} style={text(metrics.font.micro, { color: colors.textSecondary, weight: "600" })}>
-          {info.contextLabel}
+      <ContextRing percent={occupancy?.percent ?? null} size={18} />
+      <View style={{ gap: 2, flexShrink: 1 }}>
+        <Text numberOfLines={1} style={text(metrics.font.micro, { color: colors.textTertiary })}>
+          {info.headline}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={text(metrics.font.micro, { color: occupancy === null ? colors.textFaint : colors.textSecondary, weight: "600" })}
+        >
+          {occupancy === null ? "—" : `${String(occupancy.percent)}%`}
         </Text>
       </View>
     </Pressable>
+  );
+}
+
+/**
+ * Context occupancy as a ring gauge, the way DSH's own ContextMeter draws it.
+ *
+ * React Native here ships no SVG dependency (every icon in `icons.tsx` is plain
+ * Views), so the arc is built from `TICKS` short segments laid around a circle:
+ * the leading `percent%` of them take the ink colour, the rest stay on the track
+ * colour. A segmented ring reads as a gauge at 18dp where a masked border would
+ * alias, and it needs no transform-origin tricks on either platform.
+ *
+ * Unknown occupancy draws the empty track only — never a made-up fill.
+ */
+const TICKS = 40;
+
+function ContextRing({ percent, size }: { percent: number | null; size: number }) {
+  const colors = useCodexColors();
+  const clamped = percent === null ? 0 : Math.max(0, Math.min(100, percent));
+  const lit = Math.round((clamped / 100) * TICKS);
+  const thickness = Math.max(2, size * 0.14);
+  // Each segment sits at the top of a rotated full-size container, so it lands on
+  // the circle's edge; the arc starts at 12 o'clock and runs clockwise. The gap
+  // is kept below a pixel so 40 segments read as one continuous ring.
+  const segmentLength = (2 * Math.PI * (size - thickness)) / TICKS - 0.25;
+  return (
+    <View
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }}
+    >
+      {Array.from({ length: TICKS }, (_, index) => (
+        <View
+          key={index}
+          style={{
+            position: "absolute",
+            width: size,
+            height: size,
+            alignItems: "center",
+            transform: [{ rotate: `${String((index * 360) / TICKS)}deg` }],
+          }}
+        >
+          <View
+            style={{
+              width: thickness,
+              height: Math.max(1.2, segmentLength),
+              borderRadius: thickness,
+              backgroundColor: index < lit ? colors.textSecondary : colors.bgPill,
+            }}
+          />
+        </View>
+      ))}
+    </View>
   );
 }
 
