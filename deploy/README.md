@@ -211,6 +211,11 @@ node src/cli.ts audit --data-dir /var/lib/dsh-gateway --limit 50
 DSH Web 登录后可直接打开 `http://127.0.0.1:<dsh 端口>/mobile-bridge/info` 看 bridge 的 `gateway` 状态块；
 未配置时会列出 `missing: gatewayUrl|gatewayPin|gatewayWorkerCredential`，不会再静默重连。
 
+> **`/mobile-bridge/pair` 返回 404 时先查运行进程，不要重装插件。** 该路由是 10-22 的
+> `web-pages.ts` 才加入的；如果 DSH 进程启动早于当前 `lib/` 的构建时间，仍会走旧的
+> 「read it from the loopback admin API」逻辑。重启 `dsh web` 后路由才会出现。重启前用
+> `/admin/pair?format=html&token=<admin.token>` 仍可扫码。
+
 > 2026-10-22 实测：Gateway 自 10-20 起持续在线、公网 TCP/WSS 可达、电脑 uplink 自 10:03:58 起
 > `synchronized 1 bindings`；手机 11:47:44 拿到过 Gateway session，11:48:20 断线后未再到达 bridge。
 > 因此该次「切流量连不上」的故障域在手机侧，不在 Gateway。详见

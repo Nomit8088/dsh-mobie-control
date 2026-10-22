@@ -86,6 +86,20 @@ App 的 `refreshGatewayPresence()` 只对 `hostHasGateway()` 为真的 host 发 
 
 ## 5. 重启后的查看方式
 
+> 如果现在打开 `http://127.0.0.1:3080/mobile-bridge/pair` 得到 **404**，不是路由写错，而是**运行中的 DSH 仍是 10:01 启动的旧进程**：
+> 旧 bridge 的启动日志还是 `pairing code issued (not logged; read it from the loopback admin API /admin/pair/new)`，
+> 而当前源码是 `...open /mobile-bridge/pair in the DSH Web UI...`；`/mobile-bridge/*` 路由是 10-22 02:07
+> 那次提交才加入 `lib/` 的，10:01 启动时加载的 `lib` 早于 10:06 的重建。重启 DSH 后路由才会出现。
+>
+> 重启前仍可用 loopback 管理页（无需重启）扫码：
+>
+> ```powershell
+> $t = (Get-Content 'D:\dev\agent_dev\dsh-mobie-control\.tmp\bridge-data\admin.token' -Raw).Trim()
+> Start-Process "http://127.0.0.1:3781/admin/pair?format=html&token=$t"
+> ```
+>
+> 该页 200 且带二维码（本轮实测 32.5 KB）；设备页把 `/pair` 换成 `/bindings`。
+
 ```powershell
 # 1) bridge 自己的 loopback admin
 $token = (Get-Content 'D:\dev\agent_dev\dsh-mobie-control\.tmp\bridge-data\admin.token' -Raw).Trim()
