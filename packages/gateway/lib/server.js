@@ -5,6 +5,7 @@ import { WebSocketServer } from "ws";
 import { GatewayDb } from "./db.js";
 import { GatewayRouter } from "./router.js";
 import { HttpHandler } from "./routes.js";
+import { UpdateRoutes } from "./updates.js";
 import { UplinkHandler } from "./uplink.js";
 import { ConnectHandler } from "./connect.js";
 import { AdminHandler } from "./admin.js";
@@ -48,6 +49,9 @@ export class GatewayServer {
             revalidateIntervalMs: config.revalidateIntervalMs ?? 60_000,
             revalidateGraceMs: config.revalidateGraceMs ?? 10_000,
             tls: config.tls ?? { certPem: "", keyPem: "", spkiFingerprint: "" },
+            // An explicit "" disables the update endpoints; only an ABSENT value derives
+            // the default, and a memory-only data dir has no directory to derive one from.
+            updatesDir: config.updatesDir ?? (config.dataDir === ":memory:" ? "" : join(config.dataDir, "updates")),
         };
         const dbPath = this.config.dataDir === ":memory:" ? ":memory:" : join(this.config.dataDir, "gateway.sqlite");
         this.db = new GatewayDb(dbPath);
@@ -87,19 +91,43 @@ export class GatewayServer {
         const uplinkHandler = new UplinkHandler(this.db, this.router, this.gatewayId, this.workerCredential);
         const connectHandler = new ConnectHandler(this.db, this.router, this.gatewayId);
         const adminHandler = new AdminHandler(this.db, this.router, this.adminToken, this.gatewayId);
+        // Public read-only APK distribution (docs/protocol.md §15). Kept separate from
+        // HttpHandler because it answers anonymously by design: a phone must be able to
+        // ask "is there a newer build?" before it holds any session token.
+        const updateRoutes = new UpdateRoutes({
+            updatesDir: this.config.updatesDir,
+            db: this.db,
+        });
         this.uplinkWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
         this.connectWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
         this.httpsServer = createServer({
             cert: this.tlsMaterial.certPem,
             key: this.tlsMaterial.keyPem,
         }, (req, res) => {
-            this.httpHandler.handle(req, res).catch((err) => {
+            // Update distribution is matched first and answers anonymously; it never
+            // reaches the auth/relay handlers below.
+            const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+            void updateRoutes.handle(req, res, pathname).then((handled) => {
+                if (handled)
+                    return;
+                this.httpHandler.handle(req, res).catch((err) => {
+                    res.writeHead(500, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ error: "server-error", message: err.message }));
+                });
+            }).catch((err) => {
                 res.writeHead(500, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ error: "server-error", message: err.message }));
             });
         });
         this.httpsServer.on("upgrade", (req, socket, head) => {
             const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+            // The gateway relays many small JSON frames per phone interaction. Nagle
+            // would batch them behind an ACK on every hop (phone → gateway → uplink),
+            // so a single tap pays two RTTs of added latency. TCP keepalive keeps a
+            // NAT/cellular idle path from silently dropping the relay socket.
+            const raw = req.socket;
+            raw.setNoDelay(true);
+            raw.setKeepAlive(true, 30_000);
             if (url.pathname === "/v1/uplink") {
                 this.uplinkWss.handleUpgrade(req, socket, head, (ws) => {
                     uplinkHandler.handleConnection(ws);

@@ -204,6 +204,18 @@ export class AppClientImpl implements AppClient {
   private workspacesValue: WorkspaceListValue | null = null;
   private readonly recoverySnapshots = new Map<string, BufferedSnapshot>();
   private readonly sessionCursors = new Map<string, number>();
+  /**
+   * In-flight `openSession` calls, keyed by sessionId.
+   *
+   * Opening a session used to issue a fresh `session/subscribe` every time, and
+   * the opening snapshot is the single most expensive frame in the protocol
+   * (docs/protocol.md §5.8.2). Two triggers overlap in practice — the store's
+   * `subscribeSession()` and the reconnect/resync path — and each one re-sent
+   * the whole window for a session that was already being opened. Coalescing on
+   * the sessionId means the second caller awaits the first request instead of
+   * paying for another multi-hundred-KB snapshot on a slow link.
+   */
+  private readonly openingSessions = new Map<string, Promise<{ subId: string; snapshot: SessionSnapshot; bufferedEvents?: EventFrame[] }>>();
   private readonly pendingSends = new Map<string, PendingSend>();
   private readonly pendingFingerprints = new Map<string, string>();
   private flushingSends = false;
@@ -214,6 +226,20 @@ export class AppClientImpl implements AppClient {
   /** In-memory Gateway sessions only; never persisted. Key is gatewayUrl + "\0" + pin. */
   private readonly gatewaySessions = new Map<string, GatewaySession>();
   private readonly lastTransportByHost = new Map<string, "lan" | "relay">();
+  /**
+   * Hosts whose last successful transport has been loaded from durable storage.
+   *
+   * `lastTransportByHost` alone is not enough: it is an in-memory Map, so it is
+   * empty on every cold start. `chooseTransport()` then falls back to `"lan"` for
+   * `mode === "initial"` — which, on cellular, means dialing a private LAN
+   * address (e.g. `wss://10.10.41.210:3780`) that is unroutable from the public
+   * internet. The SYN goes nowhere and the phone sits there until the transport's
+   * 10s connect timeout before it even tries the relay that would have answered in
+   * ~80ms. That wait is what users experience as "it authenticates every time I
+   * open the app" — the UI even labels it 「正在进行设备认证…」 because the phase is
+   * set before dialing.
+   */
+  private readonly transportMemoryLoaded = new Set<string>();
 
   constructor(options: CreateAppClientOptions) {
     this.options = options;
@@ -382,6 +408,9 @@ export class AppClientImpl implements AppClient {
     this.clearReconnectTimer();
     this.clearOutboxRetryTimer();
     this.recoverySnapshots.clear();
+    // Never hand a caller the in-flight open of a connection that just died:
+    // every path that invalidates the socket goes through here.
+    this.openingSessions.clear();
     this.reconnectingValue = false;
     this.attemptInFlight = false;
     if (connection !== null) {
@@ -395,6 +424,11 @@ export class AppClientImpl implements AppClient {
     this.activeSessionIdValue = null;
     this.activeSubId = null;
     this.recoverySnapshots.clear();
+    // A coalesced open belongs to the connection that is going away: dropping
+    // the entry here means a later open on the new connection starts fresh
+    // instead of awaiting a promise that will reject with a stale transport
+    // error (or, worse, hand back a snapshot from the old generation).
+    this.openingSessions.clear();
     this.sessionCursors.clear();
     this.sessionsValue = [];
     this.workspacesValue = null;
@@ -468,10 +502,52 @@ export class AppClientImpl implements AppClient {
     return session.sessionToken;
   }
 
-  private chooseTransport(host: HostBinding, mode: "initial" | "reconnect"): "lan" | "relay" {
+  private transportMemoryKey(hostId: string): string {
+    return "client/" + hostId + "/lastTransport";
+  }
+
+  /**
+   * Read the durable last-successful-transport for a host, at most once per host
+   * per process. Best effort: a read failure leaves the in-memory map untouched,
+   * which just means the next dial uses the pre-existing (LAN-first) behaviour.
+   *
+   * This is a **performance hint, never a security decision**: it may be stale
+   * (the user walked home and LAN works again — the LAN attempt then simply
+   * succeeds and overwrites it), and it can never grant access. docs/security.md
+   * keeps durable KV out of every authorization path for exactly this reason.
+   */
+  private async loadTransportMemory(hostId: string): Promise<void> {
+    if (this.transportMemoryLoaded.has(hostId)) return;
+    this.transportMemoryLoaded.add(hostId);
+    try {
+      const stored = await this.options.store.get(this.transportMemoryKey(hostId));
+      if (stored === "lan" || stored === "relay") this.lastTransportByHost.set(hostId, stored);
+    } catch (error) {
+      this.log("load transport memory failed: " + errorText(error));
+    }
+  }
+
+  private async persistTransportMemory(hostId: string, kind: "lan" | "relay"): Promise<void> {
+    try {
+      await this.options.store.set(this.transportMemoryKey(hostId), kind);
+    } catch (error) {
+      this.log("persist transport memory failed: " + errorText(error));
+    }
+  }
+
+  /**
+   * Which endpoint to dial first.
+   *
+   * The explicit per-host preference wins outright; otherwise the remembered
+   * last-successful transport decides, and `"lan"` is the fallback for a host
+   * this app has never reached. `mode` deliberately no longer changes the answer:
+   * reading the memory only in `reconnect` is what made every cold start pay the
+   * unroutable-LAN timeout.
+   */
+  private chooseTransport(host: HostBinding): "lan" | "relay" {
     if (host.preferredTransport === "relay" && hostHasGateway(host)) return "relay";
     if (host.preferredTransport === "lan") return "lan";
-    if (mode === "reconnect" && this.lastTransportByHost.get(host.hostId) === "relay" && hostHasGateway(host)) {
+    if (this.lastTransportByHost.get(host.hostId) === "relay" && hostHasGateway(host)) {
       return "relay";
     }
     return "lan";
@@ -519,7 +595,11 @@ export class AppClientImpl implements AppClient {
     this.attemptInFlight = true;
     this.reconnectingValue = mode === "reconnect";
     this.setPhase({ kind: "connecting", attempt: mode === "reconnect" ? Math.max(1, this.reconnectAttempt) : 1 });
-    const primary = this.chooseTransport(host, mode);
+    // Read the durable transport hint before choosing, so a cold start outside the
+    // LAN dials the relay straight away instead of timing out on a private IP.
+    // One awaited read per host per process (then cached); it is what saves ~10s.
+    await this.loadTransportMemory(host.hostId);
+    const primary = this.chooseTransport(host);
     const canRelay = hostHasGateway(host);
     try {
       try {
@@ -527,10 +607,26 @@ export class AppClientImpl implements AppClient {
       } catch (error) {
         const normalized = this.normalizeError(error, this.connection?.closeInfo);
         if (token !== this.connectionToken) throw normalized;
-        if (primary === "lan" && canRelay && this.isRetryableNetworkError(normalized)) {
-          this.log("LAN connect failed, trying gateway relay");
+        // Which endpoint to fall back to.
+        //
+        //  - LAN failed → try the relay (unchanged from before this feature).
+        //  - RELAY failed → try LAN, but only when the relay was chosen from the
+        //    remembered transport, not from an explicit user preference. The
+        //    memory is a heuristic and must be allowed to degrade, otherwise a
+        //    gateway restart would pin the phone to a path that just failed. An
+        //    explicit 「优先网关中继」 is a decision the user made: honouring it and
+        //    reporting the failure fast is better than silently spending another
+        //    connect timeout on a LAN address they deliberately declined.
+        const explicitRelay = host.preferredTransport === "relay";
+        const fallback = primary === "lan" && canRelay
+          ? "relay"
+          : primary === "relay" && !explicitRelay
+            ? "lan"
+            : undefined;
+        if (fallback !== undefined && this.isRetryableNetworkError(normalized)) {
+          this.log(primary + " connect failed, trying " + fallback);
           try {
-            return await this.dial(token, mode, host, "relay");
+            return await this.dial(token, mode, host, fallback);
           } catch (relayError) {
             const relayNorm = this.normalizeError(relayError, this.connection?.closeInfo);
             if (token !== this.connectionToken) throw relayNorm;
@@ -605,6 +701,7 @@ export class AppClientImpl implements AppClient {
       this.reconnectAttempt = 0;
       this.reconnectingValue = false;
       this.lastTransportByHost.set(host.hostId, transportKind);
+      void this.persistTransportMemory(host.hostId, transportKind);
       // Probe gateway discovery only on a fresh connect: a reconnect must keep
       // the §6.6 recovery order (pending/list first), so no extra RPC precedes it.
       if (mode === "initial") await this.applyHostInfo(connection);
@@ -1212,6 +1309,22 @@ export class AppClientImpl implements AppClient {
   }
 
   async openSession(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot; bufferedEvents?: EventFrame[] }> {
+    // Coalesce concurrent opens of the SAME session onto one subscription. The
+    // store's subscribe path and the reconnect/resync path can both ask within
+    // the same tick, and a duplicate `session/subscribe` costs a whole extra
+    // snapshot frame — the most expensive single transfer in the protocol.
+    const inFlight = this.openingSessions.get(sessionId);
+    if (inFlight !== undefined) return inFlight;
+    const opening = this.openSessionOnce(sessionId);
+    this.openingSessions.set(sessionId, opening);
+    try {
+      return await opening;
+    } finally {
+      if (this.openingSessions.get(sessionId) === opening) this.openingSessions.delete(sessionId);
+    }
+  }
+
+  private async openSessionOnce(sessionId: string): Promise<{ subId: string; snapshot: SessionSnapshot; bufferedEvents?: EventFrame[] }> {
     const connection = this.requireConnection();
     const buffered = this.recoverySnapshots.get(sessionId);
     const generation = connection.hello?.generation ?? 0;

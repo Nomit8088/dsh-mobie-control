@@ -367,3 +367,57 @@ test("app-client: sendMessage while offline is queued and flushed with a stable 
   assert.equal(requests[0].args.requestId, "r_offline_stable_01");
   await harness.client.disconnect();
 });
+
+// ---------------------------------------------------------------------------
+// Opening-snapshot coalescing
+// ---------------------------------------------------------------------------
+
+test("app-client: concurrent openSession calls share ONE session/subscribe", async () => {
+  // The opening snapshot is the most expensive single frame in mobile/v1, and two
+  // code paths (the store's subscribe and the reconnect/resync path) can ask for
+  // the same session in the same tick. Each duplicate used to re-transfer the
+  // whole window, which is exactly the "opening a session hangs" symptom.
+  const harness = await makeApp();
+  await harness.client.connectHost(harness.binding);
+  harness.bridge.snapshotFactory = () => ({
+    header: {},
+    cursor: 7,
+    records: [{ type: "event", event: { type: "user/message", seq: 7, time: 1, data: {} } }],
+    hasMore: true,
+    projections: {},
+  });
+  const before = harness.bridge.reqsFor("session/subscribe").length;
+  const [first, second, third] = await Promise.all([
+    harness.client.openSession("s_1"),
+    harness.client.openSession("s_1"),
+    harness.client.openSession("s_1"),
+  ]);
+  // One subscribe for all three callers, and every caller sees the same window.
+  assert.equal(harness.bridge.reqsFor("session/subscribe").length - before, 1);
+  assert.equal(first.subId, second.subId);
+  assert.equal(second.subId, third.subId);
+  assert.equal(first.snapshot.cursor, 7);
+  // A later, sequential open is a real open again: the coalescing only covers
+  // overlapping calls, never a stale result.
+  await harness.client.openSession("s_1");
+  assert.equal(harness.bridge.reqsFor("session/subscribe").length - before, 2);
+  await harness.client.disconnect();
+});
+
+test("app-client: a failed open is not cached for the next caller", async () => {
+  const harness = await makeApp();
+  await harness.client.connectHost(harness.binding);
+  harness.bridge.requestHook = (method) => {
+    if (method === "session/subscribe") throw wireError("session/not-found", "no such session");
+    return undefined;
+  };
+  const before = harness.bridge.reqsFor("session/subscribe").length;
+  const results = await Promise.allSettled([harness.client.openSession("s_404"), harness.client.openSession("s_404")]);
+  assert.equal(results.every((result) => result.status === "rejected"), true);
+  assert.equal(harness.bridge.reqsFor("session/subscribe").length - before, 1, "the two callers share one attempt");
+  // The failure must not be remembered: retrying issues a fresh subscribe.
+  harness.bridge.requestHook = () => undefined;
+  const retried = await harness.client.openSession("s_404");
+  assert.ok(retried.subId);
+  await harness.client.disconnect();
+});

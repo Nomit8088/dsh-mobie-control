@@ -33,6 +33,11 @@ dependencies {
   // the compile-time library version for this module.
   implementation 'com.squareup.okhttp3:okhttp:4.12.0'
 
+  // FileProvider, used to hand a downloaded APK to the system installer as a
+  // content:// URI (docs/protocol.md §15). React Native already pulls androidx.core
+  // in transitively; declared explicitly because ApkUpdater uses it directly.
+  implementation 'androidx.core:core-ktx:1.13.1'
+
   // Software Ed25519 fallback (RFC 8032) used because Android's public KeyStore API exposes
   // no Ed25519 signing key type. See README "Fallback strategy" and docs/security.md §5.1.
   implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'

@@ -4,6 +4,7 @@ export * from "./errors.ts";
 export * from "./util.ts";
 export * from "./sign.ts";
 export * from "./cert.ts";
+export * from "./update.ts";
 export * from "./qr.ts";
 export * from "./frames.ts";
 export * from "./controls.ts";

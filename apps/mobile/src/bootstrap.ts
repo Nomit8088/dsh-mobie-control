@@ -21,7 +21,7 @@ import { createAppClient, pairWithQr, createPairingApi } from "./protocol/index.
 import { readAttachmentBytes } from "./attachments/picker.ts";
 import { createHostStore } from "./store/host-store.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
-import { createNativeTransport, createNativeCrypto } from "./native/index.ts";
+import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier } from "./native/index.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
 
 export const APP_VERSION = "0.1.0";
@@ -121,6 +121,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     runSelfTest,
     // Only platform seam for attachments: the store stays React/Expo-free.
     readAttachmentBytes,
+    // APK self-update (docs/protocol.md §15): the store depends on the contract
+    // only; a build without the native module reports "unsupported" instead of
+    // offering a dead button.
+    update: createNativeUpdateBridge(),
+    verifyUpdateSignature: createNativeUpdateVerifier(),
     appVersion: APP_VERSION,
     platform: APP_PLATFORM,
   };

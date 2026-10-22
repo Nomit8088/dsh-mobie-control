@@ -1,0 +1,11 @@
+{
+  "name": "@dsh-mobile/release",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Publish a signed APK update manifest for the gateway's public /v1/updates/apk routes (docs/protocol.md §15)",
+  "scripts": {
+    "start": "node publish.mjs",
+    "test": "node --test publish.test.mjs"
+  }
+}

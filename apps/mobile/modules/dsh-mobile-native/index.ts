@@ -53,6 +53,21 @@ export interface NativeDeviceIdentity {
   storageMode: string;
 }
 
+export interface NativeAppBuildInfo {
+  packageName: string;
+  /** Android versionCode — the ONLY value the update decision compares. */
+  versionCode: number;
+  /** Display-only semver string. */
+  versionName: string;
+}
+
+export interface NativeDownloadedApk {
+  /** Absolute path inside the app cache; already SHA-256/size verified natively. */
+  path: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
@@ -82,6 +97,19 @@ export interface DshMobileNativeApi {
   ): Promise<boolean>;
   /** base64url-encoded random bytes (JS adapter decodes to Uint8Array). */
   randomBytes(length: number): Promise<string>;
+
+  // ---- app build info + APK update (contracts/update.ts, protocol §15) ----------------
+  getAppBuildInfo(): Promise<NativeAppBuildInfo>;
+  /** Streams to app cache, verifies sha256+size, returns the verified path. */
+  downloadUpdateApk(
+    url: string,
+    expectedSpkiB64: string,
+    expectedSha256: string,
+    expectedSizeBytes: number,
+    fileName: string
+  ): Promise<NativeDownloadedApk>;
+  installUpdateApk(path: string): Promise<null>;
+  clearUpdateFiles(): Promise<null>;
 }
 
 export type DshMobileNativeEvents = {
