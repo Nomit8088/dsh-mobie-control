@@ -6,6 +6,44 @@
 
 ---
 
+## 2026-10-23 · Cetus 品牌改版、whale-maid 启动动画与「单状态卡」连接改版（0.3.0 / versionCode 3）
+
+- 触发：用户「帮我提交当前代码，并且同步合并远端未同步代码，解决冲突后推送到远端，app 打一个新的版本」。
+- **同步合并**：`origin/master` 领先本地 **7 个提交**（更新路由、workspace rail、归档过滤、
+  bridge/gateway 诊断等），本地改动尚未提交。3 个文件冲突，其余全部自动合并：
+  - `apps/mobile/app.json`：保留本地 Cetus 改名（`name`/`slug`），版本号取远端的 0.2.0。
+    其余两项互不冲突地自动合并——`versionCode` 与 `withReleaseSigning` 插件来自远端，
+    `expo-splash-screen` 插件与「去掉 adaptive-icon `backgroundImage`」来自本地。
+  - `apps/mobile/src/ui/codex/SessionGroupHeader.tsx`：**取远端改版**。远端把每组
+    「当前」/「设为当前」开关整体移除、改由 `WorkspaceRail` 统一承载，并删掉了调用方
+    已不再传的 `current`/`onOpenPicker`/`onSelect`；本地对该文件的改动只有一行注释，
+    且描述的是**旧**的「顶部 chip rail」，已被远端重写。
+  - `apps/mobile/src/screens/CodexControlScreen.tsx`：三处冲突**均取本地**。本地「单状态卡」
+    改版（`hostConnectionCard`）已同时取代「列表内连接横幅」和「逐机离线列表」这两处远端
+    只做了润色的旧结构；该卡已覆盖 connecting / handshaking / reconnecting / fatal /
+    offline / revoked，因此没有任何连接状态丢失提示。远端自动合并进来的新增全部保留：
+    `WorkspaceStrip` + `railOptions`、`applyArchivedFilter`/`archivedSessions`、
+    `workspacesLoading`/`workspacesError`。顺手删掉随之变成死代码的
+    `AuthenticatingPhaseView` 及其 `Easing`/`ConnectionPhase` 导入。
+- **改了什么能力/语义**：
+  1. app 显示名与 slug 改为 **Cetus**（Android 包名 `dev.dshmobile.app` 不变，因此仍是
+     同一个 app 的升级，自更新链路不受影响）。
+  2. 启动画面改为「登场 + 呼吸 + 眨眼」三段式 whale-maid 动画：配置从旧的 `splash` 键
+     迁到 `expo-splash-screen` 插件；眨眼用**两张成品帧**做交叉淡入（不是缩放眼睛裁剪），
+     所以闭眼帧天然对齐，所有曲线在 React 之外算好并导出，循环与定时器在卸载时全部拆除。
+  3. 新增模型选择的应用守卫（最后一次点击时重查实时状态，含延迟的权限确认），以及
+     `KeyboardViewport` 键盘视口钩子（只收缩内层容器，不重复计算原生窗口 resize）。
+- **版本**：**0.3.0 / versionCode 3**。上一版为 0.2.0 / versionCode 2；更新清单按
+  「**严格更高** versionCode」判定，因此 versionCode 必须递增。发布仍走
+  `node tools/release/publish.mjs --apk <file.apk>`，清单中的 versionCode 由 **APK 内真实值**
+  经 aapt2 读出（该工具明确拒绝猜测）。发布前请确认服务器 `/opt/dsh-gateway/data/updates`
+  上已发布的最高 versionCode 仍低于 3。
+- **验证（实测）**：`pnpm typecheck`、`pnpm typecheck:mobile` 通过；
+  `test:mobile` 451/451、`test:unit` 190/190、`test:protocol` 15/15、
+  `test:gateway` 14 通过 + 1 skip（**0 失败**）。
+
+---
+
 ## 2026-10-22 · 部署 gateway 更新路由 + 发布首个可更新 APK（0.2.0 / versionCode 2）
 
 - 触发：用户「帮我部署新代码，同时打一个新 apk 给我」。
