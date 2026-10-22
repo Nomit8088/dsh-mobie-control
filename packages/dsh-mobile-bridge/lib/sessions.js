@@ -417,13 +417,34 @@ export class SessionService {
         return this.options.requestTimeoutMs ?? 15_000;
     }
     /**
-     * Byte budget for the `session/subscribe` res frame. Defaults to the protocol
-     * default (1 MiB) and is deliberately a little under `maxFrameBytes` so the
-     * envelope/id overhead can never push a fitted snapshot back over the limit.
+     * Byte budget for any bridge→phone payload that must stay inside one frame.
+     *
+     * A little under `maxFrameBytes` so the envelope/id overhead can never push a
+     * fitted payload back over the transport's own limit.
      */
-    get snapshotBudgetBytes() {
+    get frameBudgetBytes() {
         const limit = this.options.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;
         return Math.max(16 * 1024, Math.floor(limit * 0.95));
+    }
+    /**
+     * Byte budget for the OPENING `session/subscribe` snapshot.
+     *
+     * Two independent ceilings apply, whichever is smaller:
+     *
+     *  - {@link frameBudgetBytes}, so the frame is deliverable at all;
+     *  - `snapshotMaxBytes`, the interactive-open ceiling. This is what keeps
+     *    opening a session responsive on a slow link: a 50-message window reaches
+     *    ~1 MiB for a real conversation (see the bridge log "trimmed to 247/264
+     *    records (994836B)"), and moving/parsing that on every open is felt as
+     *    several seconds of "nothing happened" on cellular or through the relay.
+     *    The erased prefix stays reachable through `session/history`, which the
+     *    phone already calls when the user scrolls up.
+     */
+    get snapshotBudgetBytes() {
+        const openBudget = this.options.snapshotMaxBytes;
+        if (openBudget === undefined || openBudget <= 0)
+            return this.frameBudgetBytes;
+        return Math.max(16 * 1024, Math.min(this.frameBudgetBytes, Math.floor(openBudget)));
     }
     /** The archive set the host reports for this call (protocol §5.8.2). */
     archivedSet() {
@@ -586,10 +607,12 @@ export class SessionService {
                 request.turnWindow = args.turnWindow;
             const value = await this.controller.page(request, requestSignal(this.timeoutMs));
             // `session/history` is the path the phone uses to read back a window that
-            // was trimmed from the snapshot, so it must obey the same frame budget or
-            // the recovery itself aborts the connection. Paging prepends the OLDEST
-            // records, so here the newest end is the one to drop.
-            const records = fitPageToBudget([...value.records], this.snapshotBudgetBytes);
+            // was trimmed from the snapshot, so it must obey the frame budget or the
+            // recovery itself aborts the connection. It deliberately uses the FRAME
+            // ceiling, not the smaller interactive-open budget: paging is an explicit
+            // "load more" the user asked for, and shrinking it would just make the
+            // same scroll-back need more round trips.
+            const records = fitPageToBudget([...value.records], this.frameBudgetBytes);
             return { records, hasMore: value.hasMore || records.length < value.records.length };
         }
         catch (error) {

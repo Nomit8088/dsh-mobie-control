@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 
 import {
   ARCHIVED_FILTER_OPTIONS,
+  applyArchivedFilter,
   archivedFilterLabel,
   archivedFilterRawLabel,
   canDropIntoGroup,
@@ -200,4 +201,36 @@ test("archived styling follows the row's own flag, not the active filter (T5-F2)
   assert.equal(isArchivedSession({ archived: true }), true);
   assert.equal(isArchivedSession({ archived: false }), false);
   assert.equal(isArchivedSession({}), false);
+});
+
+// ---------------------------------------------------------------------------
+// Defensive re-application of the archived filter (首页「隐藏已归档」仍显示已归档)
+// ---------------------------------------------------------------------------
+
+test("applyArchivedFilter re-hides archived rows a failed refresh left on screen", () => {
+  // Regression for the reported symptom: the user picks 隐藏已归档, the bridge
+  // read fails, the store keeps the previous rows (by design — a transient
+  // network error must not blank the list), and the archived ones stay visible.
+  // Re-projecting the host's own per-row flag fixes that without a round trip.
+  const rows = [
+    { sessionId: "s_plain" },
+    { sessionId: "s_archived", archived: true },
+    { sessionId: "s_plain2" },
+  ];
+  assert.deepEqual(applyArchivedFilter(rows, "hide").map((row) => row.sessionId), ["s_plain", "s_plain2"]);
+  // `show` must keep everything, archived rows included.
+  assert.deepEqual(applyArchivedFilter(rows, "show").map((row) => row.sessionId), ["s_plain", "s_archived", "s_plain2"]);
+  // `only` is the mirror image of `hide`.
+  assert.deepEqual(applyArchivedFilter(rows, "only").map((row) => row.sessionId), ["s_archived"]);
+});
+
+test("applyArchivedFilter never invents or clears the archived flag", () => {
+  // A host that never sets `archived` (no workspace registry) must not lose rows
+  // to `hide`: absence of the flag means "not archived", not "unknown".
+  const rows = [{ sessionId: "a" }, { sessionId: "b", archived: false }];
+  assert.deepEqual(applyArchivedFilter(rows, "hide").map((row) => row.sessionId), ["a", "b"]);
+  assert.deepEqual(applyArchivedFilter(rows, "only"), []);
+  // It is a pure projection: the input array and its rows are untouched.
+  assert.equal(rows.length, 2);
+  assert.deepEqual(applyArchivedFilter([], "hide"), []);
 });

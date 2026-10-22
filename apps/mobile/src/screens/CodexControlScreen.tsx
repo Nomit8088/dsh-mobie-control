@@ -15,7 +15,9 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Animated,
+  Easing,
   Keyboard,
   Pressable,
   RefreshControl,
@@ -29,6 +31,7 @@ import {
 } from "react-native";
 
 import type { ArchivedFilter, SessionSummary } from "@dsh-mobile/protocol";
+import type { ConnectionPhase } from "../contracts/host.ts";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import {
@@ -79,6 +82,7 @@ import {
   SessionActionSheet,
 } from "../ui/codex/SessionSheets.tsx";
 import {
+  applyArchivedFilter,
   archivedFilterLabel,
   canArchiveSession,
   canPinSession,
@@ -112,6 +116,47 @@ const BOTTOM_INSET = 12;
 const ROW_STEP_FALLBACK = 76;
 
 type Scope = "all" | string;
+
+function AuthenticatingPhaseView({ phase }: { phase: ConnectionPhase }) {
+  const colors = useCodexColors();
+  const isHandshaking = phase.kind === "handshaking";
+  const pulseAnim = useRef(new Animated.Value(0.4)).current;
+
+  useEffect(() => {
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 1,
+          duration: 750,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 0.4,
+          duration: 750,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    pulse.start();
+    return () => pulse.stop();
+  }, [pulseAnim]);
+
+  const activeColor = isHandshaking ? colors.accent : colors.warn;
+  const label = phaseLabel(phase);
+
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <ActivityIndicator size="small" color={activeColor} style={{ transform: [{ scale: 0.75 }] }} />
+      <Animated.View style={{ opacity: pulseAnim }}>
+        <Text style={text(metrics.font.small, { color: activeColor, weight: "500" })}>
+          {label}…
+        </Text>
+      </Animated.View>
+    </View>
+  );
+}
 
 export function CodexControlScreen() {
   const now = useNow(15_000);
@@ -245,9 +290,21 @@ export function CodexControlScreen() {
   );
 
   const searchedSessions = useMemo(() => filterSessions(sessions, query), [sessions, query]);
+  /**
+   * Re-apply the archived-row visibility the store requested. The bridge already
+   * filters (§5.8.2), so on a healthy read this removes nothing; it exists for
+   * the case that produced the reported symptom — a failed refresh leaves the
+   * previous mode's rows on screen, archived ones included, and the filter looks
+   * broken. `archived` is the host's own per-row flag, so this can only drop
+   * rows the host already labelled archived.
+   */
+  const archivedSessions = useMemo(
+    () => applyArchivedFilter(searchedSessions, archivedFilter),
+    [searchedSessions, archivedFilter],
+  );
   const visibleSessions = useMemo(
-    () => filterSessionsByWorkspace(searchedSessions, workspaceFilter, workspaces),
-    [searchedSessions, workspaceFilter, workspaces],
+    () => filterSessionsByWorkspace(archivedSessions, workspaceFilter, workspaces),
+    [archivedSessions, workspaceFilter, workspaces],
   );
   const groups = useMemo(() => groupSessionsByWorkspace(visibleSessions, workspaces), [visibleSessions, workspaces]);
   const grouped = workspaces !== null && workspaces.items.length > 0;
@@ -505,7 +562,7 @@ export function CodexControlScreen() {
           <RefreshControl refreshing={sessionsLoading || pendingLoading} onRefresh={() => void refreshAll()} tintColor={colors.text} colors={[colors.text]} progressBackgroundColor={colors.bgElevated} />
         }
       >
-        {phase.kind === "reconnecting" || phase.kind === "connecting" ? (
+        {phase.kind === "reconnecting" || phase.kind === "connecting" || phase.kind === "handshaking" ? (
           <View
             style={{
               marginHorizontal: metrics.space.lg,
@@ -521,9 +578,22 @@ export function CodexControlScreen() {
               gap: metrics.space.md,
             }}
           >
-            <Text style={text(metrics.font.small, { color: colors.warn, weight: "500" })} numberOfLines={2}>
-              正在连接电脑 · {phaseLabel(phase)}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, flex: 1 }}>
+              <ActivityIndicator
+                size="small"
+                color={phase.kind === "handshaking" ? colors.accent : colors.warn}
+                style={{ transform: [{ scale: 0.8 }] }}
+              />
+              <Text
+                style={text(metrics.font.small, {
+                  color: phase.kind === "handshaking" ? colors.accent : colors.warn,
+                  weight: "500",
+                })}
+                numberOfLines={2}
+              >
+                正在连接电脑 · {phaseLabel(phase)}…
+              </Text>
+            </View>
             <ActionButton label="立即重连" size="sm" variant="primary" onPress={() => connectCurrentHost()} />
           </View>
         ) : null}
@@ -686,6 +756,7 @@ export function CodexControlScreen() {
             </View>
             {hosts.filter((row) => scope === "all" || row.binding.hostId === scope).map((row) => {
               const isCurrent = row.binding.hostId === currentHostId;
+              const isPendingPhase = isCurrent && (phase.kind === "handshaking" || phase.kind === "connecting" || phase.kind === "reconnecting");
               return (
                 <ListRow
                   key={row.binding.hostId}
@@ -702,15 +773,21 @@ export function CodexControlScreen() {
                         {row.revoked ? "已吊销 · " : row.online ? "在线 · " : "无法连接 · "}
                         {row.binding.hostName.toUpperCase()}
                       </Text>
-                      <Text style={text(metrics.font.small, { color: colors.textTertiary })} numberOfLines={1}>
-                        {row.revoked
-                          ? (row.revokedReason ?? "需要重新配对")
-                          : isCurrent
+                      {row.revoked ? (
+                        <Text style={text(metrics.font.small, { color: colors.danger })} numberOfLines={1}>
+                          {row.revokedReason ?? "需要重新配对"}
+                        </Text>
+                      ) : isPendingPhase ? (
+                        <AuthenticatingPhaseView phase={phase} />
+                      ) : (
+                        <Text style={text(metrics.font.small, { color: colors.textTertiary })} numberOfLines={1}>
+                          {isCurrent
                             ? phaseLabel(phase)
                             : row.online
                               ? "网关在线，点击连接"
                               : "离线"}
-                      </Text>
+                        </Text>
+                      )}
                     </View>
                     <ActionButton
                       label={row.revoked ? "重新配对" : isCurrent ? "重试" : row.online ? "连接" : "重试"}
@@ -723,8 +800,20 @@ export function CodexControlScreen() {
             })}
             <View style={{ paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.lg }}>
               <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
-                <PlusIcon size={16} color={colors.textSecondary} />
-                <Text style={text(14, { color: colors.textSecondary, flex: 1, lineHeight: 22 })}>电脑不在线？确认 DSH 与 bridge 已启动，且手机与电脑在同一网络。</Text>
+                {phase.kind === "handshaking" ? (
+                  <ActivityIndicator size="small" color={colors.accent} />
+                ) : phase.kind === "connecting" || phase.kind === "reconnecting" ? (
+                  <ActivityIndicator size="small" color={colors.warn} />
+                ) : (
+                  <InfoIcon size={16} color={colors.textSecondary} />
+                )}
+                <Text style={text(14, { color: colors.textSecondary, flex: 1, lineHeight: 22 })}>
+                  {phase.kind === "handshaking"
+                    ? "正在与电脑进行安全认证… 认证通过后将自动加载对话。（已支持公网远程及局域网连接）"
+                    : phase.kind === "connecting" || phase.kind === "reconnecting"
+                      ? "正在连接电脑… 连接成功后将自动加载对话。（已支持公网远程及局域网连接）"
+                      : "电脑不在线？确认电脑端 DSH 与 bridge 已启动，并保持网络通畅（已支持局域网与公网远程连接）。"}
+                </Text>
               </Card>
             </View>
           </View>

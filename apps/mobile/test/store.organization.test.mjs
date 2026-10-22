@@ -67,6 +67,52 @@ test("archivedFilter defaults to hide and every refresh carries the current mode
   }
 });
 
+test("a refresh is not dropped just because another one is still in flight", async () => {
+  // Regression for the reported "隐藏已归档 still shows archived rows" symptom.
+  // `refreshSessions()` used to bail out while `sessionsLoading` was set, so a
+  // filter switch that landed during an in-flight refresh was silently ignored:
+  // the list kept describing the PREVIOUS mode and archived rows stayed on
+  // screen. Overlapping reads are safe because `sessionsRequest` keeps only the
+  // newest response.
+  const { deps, state } = await fixture();
+  try {
+    // Simulate an in-flight refresh by parking the fake client's promise.
+    let releaseFirst;
+    const gate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const original = deps.client.refreshSessions.bind(deps.client);
+    let calls = 0;
+    deps.client.refreshSessions = async (options) => {
+      calls += 1;
+      if (calls === 1) await gate;
+      return original(options);
+    };
+    const first = state().refreshSessions();
+    await tick();
+    // The second call must reach the bridge with the NEW mode rather than
+    // returning early because the first one is still pending.
+    const second = state().setArchivedFilter("only");
+    await tick();
+    releaseFirst();
+    await Promise.all([first, second]);
+    assert.equal(state().archivedFilter, "only");
+    // The invariant that used to break: the gated call parked `sessionsLoading`,
+    // and the old implementation returned early while it was set, so the new
+    // mode NEVER reached the bridge. Other refreshes (readiness, workspace
+    // resync) may also fire, so assert the mode got requested rather than the
+    // exact call sequence.
+    const modes = deps.client.calls
+      .filter((call) => call.method === "refreshSessions")
+      .map((call) => call.args.archived ?? "hide");
+    assert.equal(modes.includes("only"), true, `expected an "only" request, got ${JSON.stringify(modes)}`);
+    // The newest response wins: only-mode rows are what remains on screen.
+    assert.deepEqual(sessionIds(state()), ["s_archived"]);
+  } finally {
+    state().dispose();
+  }
+});
+
 test("each of the three modes is sent to the bridge and re-projects the visible rows", async () => {
   for (const mode of ["hide", "show", "only"]) {
     const { deps, state } = await fixture();

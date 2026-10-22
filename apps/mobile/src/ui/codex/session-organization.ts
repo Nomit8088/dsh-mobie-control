@@ -163,3 +163,28 @@ export function showArchivedFilterButton(options: { workspacesAvailable: boolean
 export function isArchivedSession(session: Pick<SessionSummary, "archived">): boolean {
   return session.archived === true;
 }
+
+/**
+ * Defensive re-application of the archived-row visibility to the rows already
+ * held in memory.
+ *
+ * The bridge owns the filter (protocol §5.8.2) and `session/list` is requested
+ * with the current mode, so a *successful* read never needs this. The reason it
+ * exists anyway: a refresh that FAILS keeps the previous rows on screen (the
+ * store deliberately does not blank the list on a transient network error), so
+ * after switching 全部对话 → 隐藏已归档 on a flaky public relay the old rows —
+ * archived ones included — stay visible until some later read succeeds. Users
+ * read that as "the filter is broken", which is exactly the reported symptom.
+ *
+ * `archived` is a property of each row, set by the bridge whenever it returns an
+ * archived row (it is never inferred here), so re-projecting it locally can only
+ * remove rows the host already labelled. `hide`/`only` are therefore safe to
+ * apply again; `show` keeps everything.
+ */
+export function applyArchivedFilter<T extends Pick<SessionSummary, "archived">>(
+  sessions: ReadonlyArray<T>,
+  mode: ArchivedFilter,
+): T[] {
+  if (mode === "show") return [...sessions];
+  return sessions.filter((session) => (mode === "only" ? session.archived === true : session.archived !== true));
+}

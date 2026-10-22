@@ -38,6 +38,14 @@ import type {
   SessionControlSettings,
   SessionSettingsPatch,
 } from "@dsh-mobile/protocol";
+// Runtime helpers (not types): the update path verifies the manifest itself, so
+// these must be real imports or `verbatimModuleSyntax` erases them.
+import {
+  UPDATE_SIGNING_PUBLIC_KEY,
+  b64urlEncode,
+  verifyApkUpdate,
+  type SignedApkUpdateManifest,
+} from "@dsh-mobile/protocol";
 import type { AttachmentLimits, AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
 import { buildSendContent, hasSendableContent } from "../attachments/types.ts";
 import {
@@ -86,6 +94,16 @@ import {
   type PendingCard,
 } from "./logic.ts";
 import { UNGROUPED_KEY, resolveCurrentWorkspace } from "./workspaces.ts";
+import {
+  decideUpdate,
+  describeUpdateRefusal,
+  artifactFileName,
+  artifactUrl,
+  decodeBase64Url,
+  downloadMatchesManifest,
+  type UpdateStatus,
+} from "../update/logic.ts";
+import type { AppBuildInfo } from "../contracts/update.ts";
 import { INITIAL_ACTIVITY, createSessionActivityController, type SessionActivityState, type SessionActivityActions } from "./session-activity.ts";
 
 /**
@@ -319,6 +337,12 @@ export interface AppState extends SessionActivityState {
   /** Display-only app/build identity from the injected dependencies. */
   appVersion?: string;
   platform?: string;
+  /** APK update surface (docs/protocol.md §15); null when the build cannot self-update. */
+  updateStatus: UpdateStatus;
+  /** Installed build identity, read once at boot. */
+  appBuild?: AppBuildInfo;
+  /** True when the update bridge is present and this build can install updates. */
+  updateSupported: boolean;
 }
 
 export interface AppActions extends SessionActivityActions {
@@ -411,6 +435,18 @@ export interface AppActions extends SessionActivityActions {
   sendChatMessage(text: string, mode: "queue" | "steer", attachments?: readonly DraftAttachment[]): Promise<boolean>;
   retryLastSend(): Promise<boolean>;
   stopCurrentSession(): Promise<void>;
+
+  /**
+   * Check the gateway for a newer APK (docs/protocol.md §15).
+   *
+   * The manifest is verified against the release key COMPILED INTO THE APP before
+   * anything else happens; an unsigned/tampered/expired/stale feed only ever
+   * produces a status message, never a download. Returns the resulting status so
+   * tests and the UI can assert on it.
+   */
+  checkForUpdate(): Promise<UpdateStatus>;
+  /** Download the available APK (native, hash-checked) and hand it to the installer. */
+  downloadAndInstallUpdate(): Promise<UpdateStatus>;
   clearStopping(): void;
 
   refreshPending(): Promise<void>;
@@ -467,6 +503,9 @@ const INITIAL_STATE: AppState = {
   pendingLoading: false,
   pairing: { phase: "idle" },
   selfCheck: { running: false, results: [] },
+  updateStatus: { kind: "idle" },
+  appBuild: undefined,
+  updateSupported: false,
 };
 
 let toastCounter = 0;
@@ -1287,7 +1326,19 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           bootError: undefined,
           ...(deps.appVersion === undefined ? {} : { appVersion: deps.appVersion }),
           ...(deps.platform === undefined ? {} : { platform: deps.platform }),
+          // Nullable-module probe: calling it here also proves the update bridge is
+          // wired in this build, so the settings row can hide rather than fail.
+          updateSupported: deps.update !== undefined && deps.verifyUpdateSignature !== undefined,
         });
+        // Read the installed build identity once; it cannot change while running.
+        if (deps.update !== undefined) {
+          try {
+            const build = await deps.update.getBuildInfo();
+            if (!disposed) set({ appBuild: build });
+          } catch (error) {
+            console.log("[update] could not read build info: " + describeError(error));
+          }
+        }
         try {
           const bindings = await deps.hostStore.list();
           const storedCurrentId = await deps.hostStore.getCurrentHostId();
@@ -1910,7 +1961,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       async refreshSessions() {
         const scope = controlScope();
-        if (scope === null || get().sessionsLoading) return;
+        // A refresh already in flight must not swallow this one: the archived
+        // filter may have changed between the two, and dropping the newer call
+        // would leave the list describing the previous mode (T5-F2 regression).
+        // Overlapping reads are harmless because `sessionsRequest` keeps only
+        // the newest response, so this only ever *replaces* a stale read.
+        if (scope === null) return;
         const request = ++sessionsRequest;
         set({ sessionsLoading: true, sessionsError: undefined });
         try {
@@ -2326,6 +2382,124 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             updatedAt: now(),
           }));
           get().showToast(`回答提交失败：${describeError(error)}`, "error");
+        }
+      },
+
+      async checkForUpdate() {
+        const bridge = deps.update;
+        const verify = deps.verifyUpdateSignature;
+        if (bridge === undefined || verify === undefined) {
+          const status: UpdateStatus = { kind: "failed", message: "此版本不支持在线更新" };
+          set({ updateStatus: status });
+          return status;
+        }
+        const host = get().hosts.find((row) => row.binding.hostId === get().currentHostId)?.binding;
+        if (host === undefined || !hostHasGateway(host) || host.gatewayUrl === undefined || host.gatewayPin === undefined) {
+          // No pinned origin means no trustworthy source for a manifest. Refusing
+          // is the correct behaviour: an update must never come from an unpinned host.
+          const status: UpdateStatus = { kind: "failed", message: "当前电脑未配置网关，无法检查更新" };
+          set({ updateStatus: status });
+          return status;
+        }
+        set({ updateStatus: { kind: "checking" } });
+        try {
+          const build = get().appBuild ?? (await bridge.getBuildInfo());
+          if (!disposed) set({ appBuild: build });
+          const url = artifactUrl(host.gatewayUrl, "/v1/updates/apk/manifest");
+          const response = await bridge.requestManifest(url, host.gatewayPin);
+          if (response.status === 404) {
+            // Nothing published yet is a normal state, not an error.
+            const status: UpdateStatus = { kind: "up-to-date", versionName: build.versionName };
+            set({ updateStatus: status });
+            return status;
+          }
+          if (response.status !== 200 || response.json === undefined) {
+            const status: UpdateStatus = { kind: "failed", message: `检查更新失败（HTTP ${String(response.status)}）` };
+            set({ updateStatus: status });
+            return status;
+          }
+          const manifest = response.json as SignedApkUpdateManifest;
+          // Verify BEFORE reading any field from the manifest. The public key is
+          // the one compiled into this build, never one supplied by the server.
+          const verification = await verifyApkUpdate(
+            decodeBase64Url(UPDATE_SIGNING_PUBLIC_KEY),
+            manifest,
+            { currentVersionCode: build.versionCode },
+            (publicKeyRaw, message, signature) =>
+              verify(b64urlEncode(publicKeyRaw), new TextDecoder().decode(message), b64urlEncode(signature)),
+          );
+          const status = decideUpdate(verification, verification.ok ? manifest : null, build);
+          if (!disposed) set({ updateStatus: status });
+          return status;
+        } catch (error) {
+          const status: UpdateStatus = { kind: "failed", message: `检查更新失败：${describeError(error)}` };
+          set({ updateStatus: status });
+          return status;
+        }
+      },
+
+      async downloadAndInstallUpdate() {
+        const bridge = deps.update;
+        const verify = deps.verifyUpdateSignature;
+        if (bridge === undefined || verify === undefined) {
+          const status: UpdateStatus = { kind: "failed", message: "此版本不支持在线更新" };
+          set({ updateStatus: status });
+          return status;
+        }
+        const host = get().hosts.find((row) => row.binding.hostId === get().currentHostId)?.binding;
+        if (host === undefined || host.gatewayUrl === undefined || host.gatewayPin === undefined) {
+          const status: UpdateStatus = { kind: "failed", message: "当前电脑未配置网关，无法下载更新" };
+          set({ updateStatus: status });
+          return status;
+        }
+        set({ updateStatus: { kind: "downloading", totalBytes: 0 } });
+        try {
+          const build = get().appBuild ?? (await bridge.getBuildInfo());
+          // Fetch and VERIFY the manifest in the same breath as downloading it:
+          // the digest we check the bytes against must come from a manifest that
+          // was authenticated now, not from a status object left in state.
+          const response = await bridge.requestManifest(
+            artifactUrl(host.gatewayUrl, "/v1/updates/apk/manifest"),
+            host.gatewayPin,
+          );
+          if (response.status !== 200 || response.json === undefined) {
+            throw new Error(`获取更新信息失败（HTTP ${String(response.status)}）`);
+          }
+          const manifest = response.json as SignedApkUpdateManifest;
+          const verification = await verifyApkUpdate(
+            decodeBase64Url(UPDATE_SIGNING_PUBLIC_KEY),
+            manifest,
+            { currentVersionCode: build.versionCode },
+            (publicKeyRaw, message, signature) =>
+              verify(b64urlEncode(publicKeyRaw), new TextDecoder().decode(message), b64urlEncode(signature)),
+          );
+          if (!verification.ok) {
+            const status: UpdateStatus = { kind: "failed", message: describeUpdateRefusal(verification.reason) };
+            set({ updateStatus: status });
+            return status;
+          }
+          set({ updateStatus: { kind: "downloading", totalBytes: manifest.sizeBytes } });
+          await bridge.clearDownloads();
+          const download = await bridge.downloadApk({
+            url: artifactUrl(host.gatewayUrl, manifest.fileUrl),
+            expectedSpkiB64: host.gatewayPin,
+            expectedSha256: manifest.sha256,
+            expectedSizeBytes: manifest.sizeBytes,
+            fileName: artifactFileName(manifest.fileUrl),
+          });
+          if (!downloadMatchesManifest(download, manifest)) {
+            // Defence in depth: the native layer already checked, but a regression
+            // there must not become an installed file.
+            throw new Error("下载文件与更新信息不一致");
+          }
+          const ready: UpdateStatus = { kind: "ready-to-install", versionName: manifest.versionName };
+          set({ updateStatus: ready });
+          await bridge.installApk(download.path);
+          return ready;
+        } catch (error) {
+          const status: UpdateStatus = { kind: "failed", message: `下载安装包失败：${describeError(error)}` };
+          set({ updateStatus: status });
+          return status;
         }
       },
 

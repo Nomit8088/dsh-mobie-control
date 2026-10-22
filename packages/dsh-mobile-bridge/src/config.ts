@@ -80,6 +80,21 @@ export const Config = z.object({
     .default(1024 * 1024)
     .description("单条外发帧的字节上限（默认 1 MiB）。会话快照与历史分页会按此预算自动收缩窗口。")
     .volatile(),
+  /**
+   * Opening-snapshot budget (`session/subscribe`). Separate from
+   * `outboundMaxBytes` because the frame ceiling is a transport fact, while this
+   * is the interactive budget that decides how long a tap on a session blocks.
+   */
+  snapshotMaxBytes: z
+    .number()
+    .step(1)
+    .min(16 * 1024)
+    .max(64 * 1024 * 1024)
+    .default(192 * 1024)
+    .description(
+      "打开会话时首屏快照的字节预算（默认 192 KiB）。公网/蜂窝下过大的首屏会让点开会话卡顿数秒；被裁掉的历史仍可在会话内向上翻页加载。",
+    )
+    .volatile(),
   /** DSH version reported in host descriptors. */
   dshVersion: z.string(),
   /**

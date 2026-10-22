@@ -205,3 +205,95 @@ test("an oversized history page reports hasMore through SessionService.page", as
   assert.ok(page.records.length < big.length, "some records were trimmed");
   assert.equal(page.hasMore, true, "trimming a page must advertise that more exists, or back-scroll stalls");
 });
+
+// ---------------------------------------------------------------------------
+// Opening-snapshot budget (`snapshotMaxBytes`)
+//
+// The reported symptom was "tapping a session hangs for a second or two" on a
+// public connection. The bridge log showed why: every open produced a ~1 MiB
+// snapshot frame ("trimmed to 247/264 records (994836B, budget 996147B)") that
+// had to be built, serialized, relayed and parsed before the chat could render.
+// These tests lock in the separate, much smaller interactive budget.
+// ---------------------------------------------------------------------------
+
+function bigSessionRecords(count = 300, size = 9_000) {
+  const out = [];
+  for (let seq = 1; seq <= count; seq += 1) {
+    out.push({ type: "event", event: { type: "assistant/message", seq, time: 1, data: { text: "p".repeat(size) } } });
+  }
+  return out;
+}
+
+function stubController(records) {
+  return {
+    page: async () => ({ records, hasMore: false }),
+    list: async () => ({ items: [] }),
+    search: async () => ({ items: [], hasMore: false }),
+    create: async () => ({ sessionId: "s1" }),
+    rename: async () => ({ title: "t", seq: 1 }),
+    fork: async () => ({ sessionId: "s2" }),
+    prompt: async () => ({ accepted: true }),
+    cancel: () => ({ accepted: true }),
+    follow: () => (async function* () {
+      yield {
+        type: "snapshot",
+        header: { sessionId: "s1" },
+        cursor: records.length,
+        records,
+        hasMore: false,
+        projections: {},
+      };
+    })(),
+    projections: async () => null,
+    resolveAgent: async () => ({ agent: {} }),
+  };
+}
+
+function sink() {
+  return { id: "test-sink", send: () => true };
+}
+
+test("snapshotMaxBytes caps the opening frame well under the transport ceiling", async () => {
+  const { SessionService } = await import("../src/sessions.ts");
+  const records = bigSessionRecords();
+  const service = new SessionService(stubController(records), {
+    maxFrameBytes: MIB,
+    snapshotMaxBytes: 192 * 1024,
+  });
+  const opened = await service.subscribe(sink(), { sessionId: "s1" });
+  const bytes = bytesOf(opened.snapshot);
+  assert.ok(bytes <= 192 * 1024, `opening snapshot must respect the interactive budget, got ${bytes}B`);
+  assert.ok(bytes < MIB / 4, "and must be far smaller than the 1 MiB transport ceiling");
+  assert.ok(opened.snapshot.records.length > 0, "a pageable window is still served");
+  assert.ok(opened.snapshot.records.length < records.length, "the older prefix is deferred to session/history");
+  // The tail must stay contiguous from the cursor, or the phone cannot render.
+  assert.equal(opened.snapshot.cursor, records.length);
+  assert.equal(opened.snapshot.hasMore, true, "trimming must advertise that older records exist");
+});
+
+test("without snapshotMaxBytes the frame ceiling still applies (backwards compatible)", async () => {
+  const { SessionService } = await import("../src/sessions.ts");
+  const records = bigSessionRecords();
+  const service = new SessionService(stubController(records), { maxFrameBytes: MIB });
+  const opened = await service.subscribe(sink(), { sessionId: "s1" });
+  const bytes = bytesOf(opened.snapshot);
+  assert.ok(bytes <= MIB, "the transport ceiling is still honoured");
+  // Default behaviour is unchanged: the deeper frame ceiling governs, so this
+  // window keeps more records than the 192 KiB budget would.
+  assert.ok(opened.snapshot.records.length > 0);
+});
+
+test("history paging keeps the FRAME budget, not the smaller opening budget", async () => {
+  const { SessionService } = await import("../src/sessions.ts");
+  const records = bigSessionRecords();
+  const service = new SessionService(stubController(records), {
+    maxFrameBytes: MIB,
+    snapshotMaxBytes: 64 * 1024,
+  });
+  const page = await service.page({ sessionId: "s1", throughSeq: records.length });
+  const bytes = pageBytes(page.records);
+  // Paging is an explicit "load more": it must not be squeezed to the opening
+  // budget, or the same scroll-back would need many more round trips.
+  assert.ok(bytes > 64 * 1024, `history page should exceed the opening budget, got ${bytes}B`);
+  assert.ok(bytes <= MIB, "but it must still fit one frame");
+});

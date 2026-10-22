@@ -25,7 +25,7 @@ export interface TransportDeps {
      * their assumption still aborts the connection here.
      */
     maxFrameBytes?: number;
-    pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
+    pairingHandler: (body: unknown, remoteIp: string, reqHost?: string) => Promise<unknown>;
 }
 export interface TransportCallbacks {
     onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;

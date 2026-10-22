@@ -64,6 +64,20 @@ export declare const CLOSE_CODES: {
 };
 /** Mobile->bridge frame limit; bridge->mobile limit is maxFrameBytes (1 MiB). */
 export declare const MAX_INBOUND_FRAME_BYTES: number;
+/**
+ * Default byte budget for the OPENING `session/subscribe` snapshot
+ * (protocol.md §5.8.2).
+ *
+ * Deliberately far below `maxFrameBytes`: the frame ceiling only says what one
+ * frame may weigh, while opening a session is interactive. A 50-message window
+ * of real conversation routinely reaches ~1 MiB, and moving that over a
+ * cellular/relay path makes the open take seconds — the reported "tapping a
+ * session hangs for a second or two". 192 KiB keeps a healthy recent window
+ * (dozens of ordinary messages) while capping the worst case; the trimmed
+ * prefix is recoverable through `session/history`, which the phone already pages
+ * with when the user scrolls back.
+ */
+export declare const DEFAULT_SNAPSHOT_MAX_BYTES: number;
 /** Nonce / challenge lifetime (protocol.md §3.3.1). */
 export declare const CHALLENGE_TTL_MS = 30000;
 /** Pair code lifetime and claimed-record idempotency window (protocol.md §3.2.1/§3.2.3). */
