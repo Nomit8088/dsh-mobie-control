@@ -91,14 +91,17 @@ App 的 `refreshGatewayPresence()` 只对 `hostHasGateway()` 为真的 host 发 
 > 而当前源码是 `...open /mobile-bridge/pair in the DSH Web UI...`；`/mobile-bridge/*` 路由是 10-22 02:07
 > 那次提交才加入 `lib/` 的，10:01 启动时加载的 `lib` 早于 10:06 的重建。重启 DSH 后路由才会出现。
 >
-> 重启前仍可用 loopback 管理页（无需重启）扫码：
+> 重启前仍可用 loopback 管理页（无需重启）查看设备：
 >
 > ```powershell
 > $t = (Get-Content 'D:\dev\agent_dev\dsh-mobie-control\.tmp\bridge-data\admin.token' -Raw).Trim()
-> Start-Process "http://127.0.0.1:3781/admin/pair?format=html&token=$t"
+> Start-Process "http://127.0.0.1:3781/admin/bindings?format=html&token=$t"
 > ```
 >
-> 该页 200 且带二维码（本轮实测 32.5 KB）；设备页把 `/pair` 换成 `/bindings`。
+> **但不要在这个旧进程上重新配对手机**：旧进程 `/admin/pair/new` 的 `qr` 只有
+> `v,u,h,hn,hk,fp,c,exp`，**没有 `gu/gp`**；新 binding 也要等 uplink 重连（`auth/sync`）才会进 Gateway。
+> 现在重扫会得到一个「Gateway 不认识 + 二维码不带网关」的新 binding，反而让公网中继更坏。
+> 现有手机的 binding 已经在 Gateway 里，无需重配；重启后再扫码才会同时带上 `gu/gp` 并触发下一次 `auth/sync`。
 
 ```powershell
 # 1) bridge 自己的 loopback admin
