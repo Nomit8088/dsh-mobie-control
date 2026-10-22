@@ -6,7 +6,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { BRIDGE_CAPABILITIES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { BRIDGE_CAPABILITIES, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk } from "@dsh-mobile/protocol";
 import { encodePairingUri } from "@dsh-mobile/protocol";
@@ -286,7 +286,7 @@ export class Bridge {
         this.adminTokenPath = adminToken.path;
         this.adminTokenCreated = adminToken.created;
         const tls = data.tls;
-        const bindHost = pickLanAddress(this.config.host);
+        const bindHost = this.config.host ?? pickLanAddress();
         const port = this.config.port ?? 3780;
         const adminHost = this.config.adminHost ?? "127.0.0.1";
         const adminPort = this.config.adminPort ?? 3781;
@@ -350,6 +350,10 @@ export class Bridge {
             // Keep the subscribe snapshot under the same ceiling the transport
             // enforces; without this an oversized session aborts the connection.
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
+            // Opening a session is interactive, so the opening window gets its own,
+            // much smaller budget than the frame ceiling allows: a ~1 MiB snapshot is
+            // what makes a tap on the session list feel like a hang on cellular.
+            snapshotMaxBytes: this.config.snapshotMaxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES,
             log: (level, message) => this.log(level, message),
             onSessionEvent: (sessionId, event) => pending?.onSessionEvent(sessionId, event),
             ...(workspaces.available
@@ -436,10 +440,15 @@ export class Bridge {
             adminHost,
             adminPort,
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
-            pairingHandler: (body, remoteIp) => this.handlePairClaim(body, remoteIp),
+            pairingHandler: (body, remoteIp, reqHost) => this.handlePairClaim(body, remoteIp, reqHost),
         }, {
             onReady: (connection) => {
-                this.log("info", "phone authenticated: device=" + (connection.deviceId ?? "?") + " binding=" + (connection.bindingId ?? "?"));
+                this.log("info", "phone authenticated: device=" +
+                    (connection.deviceId ?? "?") +
+                    " binding=" +
+                    (connection.bindingId ?? "?") +
+                    " transport=" +
+                    connection.transportKind);
                 pending?.sendSnapshotTo(connection);
             },
             onRequest: (connection, frame) => this.handleRequest(connection, frame),
@@ -646,7 +655,7 @@ export class Bridge {
         });
         return { code: issued.code, expiresAt: issued.expiresAt, pairingUri: uri, wsUrl };
     }
-    async handlePairClaim(body, remoteIp) {
+    async handlePairClaim(body, remoteIp, reqHost) {
         const input = asObject(body);
         if (input.v !== PROTOCOL_VERSION)
             throw new BridgeError("protocol/version-unsupported");
@@ -665,11 +674,12 @@ export class Bridge {
         if (this.pairing === undefined)
             throw new BridgeError("internal/bridge-error", "pairing manager not ready");
         const result = await this.pairing.claim(claim, remoteIp);
+        const announcedWss = reqHost ? `wss://${reqHost}/mobile/v1` : this.wsUrl;
         return {
             host: result.host,
             binding: result.binding,
             certificate: result.certificate,
-            endpoints: { wss: this.wsUrl },
+            endpoints: { wss: announcedWss },
             ...(result.duplicate ? { duplicate: true } : {}),
         };
     }
@@ -995,10 +1005,37 @@ export class Bridge {
     adminDebug() {
         return {
             logs: [...this.recentLogs],
+            gateway: this.gatewayUplinkStatus(),
             owner: this.owner?.diagnostics() ?? null,
             pending: this.pending?.debugState() ?? null,
             subscriptions: this.sessions?.activeSubscriptionIds() ?? [],
         };
+    }
+    /**
+     * Gateway uplink state for diagnostics. `configured:false` names the missing
+     * fields instead of silently omitting the uplink (the P3 deploy trap: an
+     * empty worker credential used to surface only as 4003 malformed-hello).
+     */
+    gatewayUplinkStatus() {
+        if (this.config.gatewayEnabled !== true)
+            return { enabled: false };
+        const missing = [];
+        if (!this.config.gatewayUrl)
+            missing.push("gatewayUrl");
+        if (!this.config.gatewayPin)
+            missing.push("gatewayPin");
+        if (!this.config.gatewayWorkerCredential)
+            missing.push("gatewayWorkerCredential");
+        const base = {
+            enabled: true,
+            configured: missing.length === 0,
+            ...(missing.length === 0 ? {} : { missing }),
+            ...(this.config.gatewayUrl ? { url: this.config.gatewayUrl } : {}),
+        };
+        if (this.gatewayUplink === undefined) {
+            return { ...base, connected: false, authSynced: false };
+        }
+        return { ...base, ...this.gatewayUplink.status() };
     }
     adminInfo() {
         return {
@@ -1008,6 +1045,7 @@ export class Bridge {
             wsUrl: this.wsUrl,
             adminUrl: this.admin?.url ?? "",
             caps: this.capabilities(),
+            gateway: this.gatewayUplinkStatus(),
             pending: this.pending?.debugState() ?? null,
             startedAt: this.store?.current.hostBootCount ?? 0,
         };

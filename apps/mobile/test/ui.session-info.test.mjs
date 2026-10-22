@@ -120,8 +120,9 @@ test("info rows keep authoritative figures and composition apart", () => {
     workspaceLabel: "dsh_mobie",
     presetLabel: "standard",
   });
-  assert.equal(info.headline, "步 26 · 225.09 tok/s");
-  assert.equal(info.contextLabel, "上下文 14%");
+  // Reference reading: turns, then steps, then the rate (screenshot 2 轮 130 步 · 226 tok/s).
+  assert.equal(info.headline, "轮 1 步 26 · 225.09 tok/s");
+  assert.equal(info.contextLabel, "14%");
   assert.deepEqual(info.occupancy, { percent: 14, usedTokens: 138_564, contextWindow: 1_000_000 });
 
   const rows = new Map(info.sessionRows);
@@ -136,16 +137,26 @@ test("info rows keep authoritative figures and composition apart", () => {
   assert.ok(!info.sessionRows.some(([, value]) => value.includes("153")));
 });
 
-test("a host without context figures shows an unknown chip instead of a false zero", () => {
+test("a host without context figures shows an unknown reading instead of a false zero", () => {
   const info = buildSessionInfoRows({ metrics: { steps: 3 }, projections: undefined, presetLabel: null });
   assert.equal(info.occupancy, null);
-  assert.equal(info.contextLabel, "上下文 —");
-  // No dangling separator when the rate is unknown.
+  assert.equal(info.contextLabel, "—");
+  // No turns reported, so only the step count; and no dangling separator when
+  // the rate is unknown.
   assert.equal(info.headline, "步 3");
   assert.deepEqual(info.segments, []);
   assert.equal(new Map(info.sessionRows).get("Agent 预设"), "未提供");
   assert.equal(new Map(info.sessionRows).get("工作区"), "—");
   assert.equal(new Map(info.sessionRows).get("轮数"), "—");
+});
+
+test("the reading drops only the parts the host did not report", () => {
+  // Turns known, steps unknown: keep the turn count and do not print 步 —.
+  assert.equal(buildSessionInfoRows({ metrics: { turns: 2, tokensPerSecond: 226 } }).headline, "轮 2 · 226 tok/s");
+  // Steps known, turns unknown: the step count still carries the reading.
+  assert.equal(buildSessionInfoRows({ metrics: { steps: 130, tokensPerSecond: 226 } }).headline, "步 130 · 226 tok/s");
+  // Nothing at all: a single honest placeholder rather than an empty control.
+  assert.equal(buildSessionInfoRows({ metrics: null }).headline, "步 —");
 });
 
 test("composition legend covers exactly the three projection buckets", () => {

@@ -89,6 +89,20 @@ export interface SessionServiceOptions {
    * {@link DEFAULT_LIMITS}.
    */
   maxFrameBytes?: number;
+  /**
+   * Byte budget for the OPENING `session/subscribe` snapshot, independent of the
+   * frame ceiling (protocol §5.8.2).
+   *
+   * Why this is not just `maxFrameBytes`: the ceiling says what the transport can
+   * carry, not what a user should wait for. Opening a session is an interactive
+   * action, and a ~1 MiB window (the shape `maxMessages: 50` produces for a real
+   * conversation — see the bridge log "trimmed to 247/264 records (994836B)")
+   * costs a full second or more on a cellular/relay path, which reads as "the
+   * app is stuck". The snapshot is already pageable via `session/history`, so a
+   * smaller opening window trades depth for a responsive open and the phone
+   * fills in the rest as the user scrolls up.
+   */
+  snapshotMaxBytes?: number;
   /** Bridge logger, so a trimmed snapshot is visible in the admin debug log. */
   log?: (level: string, message: string) => void;
 }
@@ -538,13 +552,34 @@ export class SessionService {
   }
 
   /**
-   * Byte budget for the `session/subscribe` res frame. Defaults to the protocol
-   * default (1 MiB) and is deliberately a little under `maxFrameBytes` so the
-   * envelope/id overhead can never push a fitted snapshot back over the limit.
+   * Byte budget for any bridge→phone payload that must stay inside one frame.
+   *
+   * A little under `maxFrameBytes` so the envelope/id overhead can never push a
+   * fitted payload back over the transport's own limit.
    */
-  private get snapshotBudgetBytes(): number {
+  private get frameBudgetBytes(): number {
     const limit = this.options.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;
     return Math.max(16 * 1024, Math.floor(limit * 0.95));
+  }
+
+  /**
+   * Byte budget for the OPENING `session/subscribe` snapshot.
+   *
+   * Two independent ceilings apply, whichever is smaller:
+   *
+   *  - {@link frameBudgetBytes}, so the frame is deliverable at all;
+   *  - `snapshotMaxBytes`, the interactive-open ceiling. This is what keeps
+   *    opening a session responsive on a slow link: a 50-message window reaches
+   *    ~1 MiB for a real conversation (see the bridge log "trimmed to 247/264
+   *    records (994836B)"), and moving/parsing that on every open is felt as
+   *    several seconds of "nothing happened" on cellular or through the relay.
+   *    The erased prefix stays reachable through `session/history`, which the
+   *    phone already calls when the user scrolls up.
+   */
+  private get snapshotBudgetBytes(): number {
+    const openBudget = this.options.snapshotMaxBytes;
+    if (openBudget === undefined || openBudget <= 0) return this.frameBudgetBytes;
+    return Math.max(16 * 1024, Math.min(this.frameBudgetBytes, Math.floor(openBudget)));
   }
 
   /** The archive set the host reports for this call (protocol §5.8.2). */
@@ -702,10 +737,12 @@ export class SessionService {
       if (args.turnWindow !== undefined) request.turnWindow = args.turnWindow;
       const value = await this.controller.page(request, requestSignal(this.timeoutMs));
       // `session/history` is the path the phone uses to read back a window that
-      // was trimmed from the snapshot, so it must obey the same frame budget or
-      // the recovery itself aborts the connection. Paging prepends the OLDEST
-      // records, so here the newest end is the one to drop.
-      const records = fitPageToBudget([...value.records], this.snapshotBudgetBytes);
+      // was trimmed from the snapshot, so it must obey the frame budget or the
+      // recovery itself aborts the connection. It deliberately uses the FRAME
+      // ceiling, not the smaller interactive-open budget: paging is an explicit
+      // "load more" the user asked for, and shrinking it would just make the
+      // same scroll-back need more round trips.
+      const records = fitPageToBudget([...value.records], this.frameBudgetBytes);
       return { records, hasMore: value.hasMore || records.length < value.records.length };
     } catch (error) {
       throw mapUpstreamError(error);

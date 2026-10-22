@@ -72,6 +72,9 @@ export class GatewayUplinkClient {
     reconnectAttempt = 0;
     authSynced = false;
     enrollConsumed = false;
+    connectedAt = null;
+    lastCloseAt = null;
+    lastError = null;
     constructor(options) {
         this.options = options;
     }
@@ -130,6 +133,8 @@ export class GatewayUplinkClient {
             this.ws = ws;
             ws.on("open", () => {
                 this.isConnected = true;
+                this.connectedAt = Date.now();
+                this.lastError = null;
                 this.log("info", `connected to gateway ${this.options.gatewayUrl}`);
                 // Send uplink/hello
                 const hello = {
@@ -202,6 +207,9 @@ export class GatewayUplinkClient {
                         }
                         const openFrame = frame;
                         const { linkId } = openFrame;
+                        // P3 relay diagnostics: without this line a relayed phone and a
+                        // LAN phone look identical in the bridge log ("phone authenticated").
+                        this.log("info", `relay link opened: linkId=${linkId} device=${openFrame.deviceId} binding=${openFrame.bindingId} role=${openFrame.role}`);
                         const vSocket = new VirtualRelaySocket(linkId, (outFrame) => {
                             if (this.ws?.readyState === 1) {
                                 this.ws.send(JSON.stringify(outFrame));
@@ -244,6 +252,8 @@ export class GatewayUplinkClient {
             ws.on("close", (code, reason) => {
                 this.isConnected = false;
                 this.authSynced = false;
+                this.lastCloseAt = Date.now();
+                this.lastError = `uplink closed (${code} ${reason.toString()})`;
                 if (this.pingTimer) {
                     clearInterval(this.pingTimer);
                     this.pingTimer = null;
@@ -266,10 +276,12 @@ export class GatewayUplinkClient {
                 }
             });
             ws.on("error", (err) => {
+                this.lastError = `uplink socket error: ${err.message}`;
                 this.log("warn", `uplink socket error: ${err.message}`);
             });
         }
         catch (err) {
+            this.lastError = `uplink setup error: ${err.message}`;
             this.log("error", `uplink setup error: ${err.message}`);
             if (!this.isDisposed) {
                 this.reconnectAttempt += 1;
@@ -305,5 +317,22 @@ export class GatewayUplinkClient {
     }
     isUplinkConnected() {
         return this.isConnected;
+    }
+    /**
+     * Operator-facing uplink state for the bridge admin surface. Never includes
+     * the worker credential; the gateway URL and pin are already public in the
+     * pairing QR.
+     */
+    status() {
+        return {
+            url: this.options.gatewayUrl,
+            connected: this.isConnected,
+            authSynced: this.authSynced,
+            reconnectAttempt: this.reconnectAttempt,
+            lastError: this.lastError,
+            connectedAt: this.connectedAt,
+            lastCloseAt: this.lastCloseAt,
+            activeLinks: this.virtualConnections.size,
+        };
     }
 }

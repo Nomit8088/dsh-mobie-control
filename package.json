@@ -21,12 +21,13 @@
     "e2e:mobile": "node tools/mobile-e2e/run.mjs"
   },
   "dependencies": {
-    "ws": "^8.22.0",
-    "selfsigned": "^5.5.0"
+    "selfsigned": "^5.5.0",
+    "ws": "^8.22.0"
   },
   "devDependencies": {
-    "typescript": "^5.9.0",
     "@types/node": "^24.0.0",
-    "@types/ws": "^8.18.0"
+    "@types/ws": "^8.18.0",
+    "ssh2": "^1.17.0",
+    "typescript": "^5.9.0"
   }
 }

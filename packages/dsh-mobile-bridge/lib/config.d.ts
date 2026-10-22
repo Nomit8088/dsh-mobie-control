@@ -48,6 +48,12 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * frames; lowering it costs window depth, never correctness.
      */
     outboundMaxBytes: z<number, number, "volatile-defined">;
+    /**
+     * Opening-snapshot budget (`session/subscribe`). Separate from
+     * `outboundMaxBytes` because the frame ceiling is a transport fact, while this
+     * is the interactive budget that decides how long a tap on a session blocks.
+     */
+    snapshotMaxBytes: z<number, number, "volatile-defined">;
     /** DSH version reported in host descriptors. */
     dshVersion: z<string, string, "plain">;
     /**
@@ -98,6 +104,12 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * frames; lowering it costs window depth, never correctness.
      */
     outboundMaxBytes: z<number, number, "volatile-defined">;
+    /**
+     * Opening-snapshot budget (`session/subscribe`). Separate from
+     * `outboundMaxBytes` because the frame ceiling is a transport fact, while this
+     * is the interactive budget that decides how long a tap on a session blocks.
+     */
+    snapshotMaxBytes: z<number, number, "volatile-defined">;
     /** DSH version reported in host descriptors. */
     dshVersion: z<string, string, "plain">;
     /**

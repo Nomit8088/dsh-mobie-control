@@ -50,39 +50,51 @@ export function UserBubble({
         alignSelf: "flex-end",
         maxWidth: "86%",
         marginVertical: metrics.space.xs,
-        paddingHorizontal: metrics.space.lg,
-        paddingVertical: metrics.space.md,
-        borderRadius: 22,
-        borderBottomRightRadius: 6,
-        backgroundColor: colors.accentSoft,
-        borderWidth: 1,
-        borderColor: colors.border,
-        gap: 4,
+        alignItems: "flex-end",
       }}
     >
-      {attachments === undefined || attachments.length === 0 ? null : (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-          {attachments.map((attachment, index) => (
-            <UserAttachmentChip key={`${attachment.kind}:${attachment.name}:${String(index)}`} attachment={attachment} />
-          ))}
-        </View>
-      )}
-      {hasText ? (
-        <Text
-          selectable
-          style={text(metrics.font.body, {
-            color: colors.text,
-            lineHeight: Math.round(metrics.font.body * 1.45),
-          })}
-        >
-          {content}
-        </Text>
-      ) : null}
-      {truncated === true ? (
-        <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
-      ) : null}
+      <View
+        style={{
+          paddingHorizontal: metrics.space.lg,
+          paddingVertical: metrics.space.md,
+          borderRadius: 22,
+          borderBottomRightRadius: 6,
+          backgroundColor: colors.accentSoft,
+          borderWidth: 1,
+          borderColor: colors.border,
+          gap: 4,
+          maxWidth: "100%",
+        }}
+      >
+        {attachments === undefined || attachments.length === 0 ? null : (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+            {attachments.map((attachment, index) => (
+              <UserAttachmentChip key={`${attachment.kind}:${attachment.name}:${String(index)}`} attachment={attachment} />
+            ))}
+          </View>
+        )}
+        {hasText ? (
+          <Text
+            selectable
+            style={text(metrics.font.body, {
+              color: colors.text,
+              lineHeight: Math.round(metrics.font.body * 1.45),
+            })}
+          >
+            {content}
+          </Text>
+        ) : null}
+        {truncated === true ? (
+          <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
+        ) : null}
+      </View>
       {time !== undefined ? (
-        <Text style={text(metrics.font.micro, { color: colors.textTertiary, textAlign: "right" })}>
+        <Text
+          style={[
+            text(metrics.font.micro, { color: colors.textTertiary }),
+            { marginTop: 4, marginRight: 4 },
+          ]}
+        >
           {formatClock(time)}
         </Text>
       ) : null}
@@ -340,96 +352,108 @@ export function AssistantBubble({
         alignSelf: "flex-start",
         maxWidth: "94%",
         marginVertical: metrics.space.xs,
-        paddingHorizontal: metrics.space.lg,
-        paddingVertical: metrics.space.md,
-        borderRadius: 18,
-        borderBottomLeftRadius: 4,
-        backgroundColor: colors.bg,
-        borderWidth: 1,
-        borderColor: colors.border,
-        gap: metrics.space.sm,
+        alignItems: "flex-start",
       }}
     >
-      {signature === undefined ? null : <ReplySignature state={signature} size={20} style={{ marginBottom: 2 }} />}
-      {blocks.map((block, index) => {
-        if (block.type === "code") {
-          return (
-            <View
-              key={`code-${String(index)}`}
-              style={{
-                borderRadius: 8,
-                backgroundColor: colors.bgElevated,
-                borderWidth: 1,
-                borderColor: colors.border,
-                overflow: "hidden",
-                marginVertical: 4,
-              }}
-            >
-              {/* Code header bar */}
+      <View
+        style={{
+          paddingHorizontal: metrics.space.lg,
+          paddingVertical: metrics.space.md,
+          borderRadius: 18,
+          borderBottomLeftRadius: 4,
+          backgroundColor: colors.bg,
+          borderWidth: 1,
+          borderColor: colors.border,
+          gap: metrics.space.sm,
+          maxWidth: "100%",
+        }}
+      >
+        {signature === undefined ? null : <ReplySignature state={signature} size={20} style={{ marginBottom: 2 }} />}
+        {blocks.map((block, index) => {
+          if (block.type === "code") {
+            return (
               <View
+                key={`code-${String(index)}`}
                 style={{
-                  flexDirection: "row",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  paddingHorizontal: metrics.space.md,
-                  paddingVertical: 5,
-                  backgroundColor: colors.bgRow,
-                  borderBottomWidth: 1,
-                  borderBottomColor: colors.border,
+                  borderRadius: 8,
+                  backgroundColor: colors.bgElevated,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  overflow: "hidden",
+                  marginVertical: 4,
                 }}
               >
-                <Text style={text(metrics.font.micro, { color: colors.textSecondary, mono: true, weight: "600" })}>
-                  {block.language ? block.language.toUpperCase() : "CODE"}
-                </Text>
-                <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
-                  ↕ 限高可滚动
-                </Text>
-              </View>
-
-              {/* Clamped vertical scroll with horizontal support */}
-              <ScrollView
-                nestedScrollEnabled
-                style={{ maxHeight: 220 }}
-                contentContainerStyle={{ padding: metrics.space.md }}
-              >
-                <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                  <Text
-                    selectable
-                    style={text(metrics.font.small, {
-                      color: colors.text,
-                      mono: true,
-                      lineHeight: Math.round(metrics.font.small * 1.45),
-                    })}
-                  >
-                    {block.content}
+                {/* Code header bar */}
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    paddingHorizontal: metrics.space.md,
+                    paddingVertical: 5,
+                    backgroundColor: colors.bgRow,
+                    borderBottomWidth: 1,
+                    borderBottomColor: colors.border,
+                  }}
+                >
+                  <Text style={text(metrics.font.micro, { color: colors.textSecondary, mono: true, weight: "600" })}>
+                    {block.language ? block.language.toUpperCase() : "CODE"}
                   </Text>
+                  <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
+                    ↕ 限高可滚动
+                  </Text>
+                </View>
+
+                {/* Clamped vertical scroll with horizontal support */}
+                <ScrollView
+                  nestedScrollEnabled
+                  style={{ maxHeight: 220 }}
+                  contentContainerStyle={{ padding: metrics.space.md }}
+                >
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                    <Text
+                      selectable
+                      style={text(metrics.font.small, {
+                        color: colors.text,
+                        mono: true,
+                        lineHeight: Math.round(metrics.font.small * 1.45),
+                      })}
+                    >
+                      {block.content}
+                    </Text>
+                  </ScrollView>
                 </ScrollView>
-              </ScrollView>
-            </View>
+              </View>
+            );
+          }
+
+          // Plain text block
+          return (
+            <Text
+              key={`txt-${String(index)}`}
+              selectable
+              style={text(metrics.font.body, {
+                color: colors.text,
+                lineHeight: Math.round(metrics.font.body * 1.45),
+              })}
+            >
+              {block.content}
+            </Text>
           );
-        }
+        })}
 
-        // Plain text block
-        return (
-          <Text
-            key={`txt-${String(index)}`}
-            selectable
-            style={text(metrics.font.body, {
-              color: colors.text,
-              lineHeight: Math.round(metrics.font.body * 1.45),
-            })}
-          >
-            {block.content}
-          </Text>
-        );
-      })}
-
-      {truncated === true ? (
-        <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
-      ) : null}
+        {truncated === true ? (
+          <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
+        ) : null}
+      </View>
 
       {time !== undefined ? (
-        <Text style={text(metrics.font.micro, { color: colors.textTertiary, textAlign: "left" })}>
+        <Text
+          style={[
+            text(metrics.font.micro, { color: colors.textTertiary }),
+            { marginTop: 4, marginLeft: 4 },
+          ]}
+        >
           {formatClock(time)}
         </Text>
       ) : null}

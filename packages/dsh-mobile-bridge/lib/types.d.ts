@@ -20,6 +20,16 @@ export interface BridgeConfig {
     maxMessages?: number;
     /** Per-message outbound backpressure budget. */
     outboundMaxBytes?: number;
+    /**
+     * Byte budget for the OPENING session snapshot (docs/protocol.md §5.8.2).
+     *
+     * Separate from `outboundMaxBytes` on purpose: the frame ceiling is about what
+     * the transport can carry, while this is about how long opening a session may
+     * block. Defaults to {@link DEFAULT_SNAPSHOT_MAX_BYTES}; raise it for deep
+     * history on a fast link, lower it on a slow one. The trimmed prefix is always
+     * reachable through `session/history`.
+     */
+    snapshotMaxBytes?: number;
     /** DSH version reported in host descriptors; defaults to DSH_VERSION env or "unknown". */
     dshVersion?: string;
     /**

@@ -363,6 +363,15 @@ export class MobileTransport {
                 return;
             }
             wss.handleUpgrade(request, socket, head, (ws) => {
+                // mobile/v1 is a request/response + streaming protocol over small JSON
+                // frames, so Nagle's algorithm adds nothing but latency: it holds a
+                // small frame back until the previous segment is ACKed, which on a
+                // mobile/cellular RTT (or a relay hop) is felt directly as "every tap
+                // takes a second". Both knobs are no-ops once the socket is a WS stream,
+                // so they are set here on the raw TCP socket before the first frame.
+                const raw = request.socket;
+                raw.setNoDelay(true);
+                raw.setKeepAlive(true, 30_000);
                 if (this.connections.size >= MAX_CONNECTIONS_PER_HOST) {
                     try {
                         ws.close(CLOSE_CODES.rateLimited, "too many connections");
@@ -410,7 +419,7 @@ export class MobileTransport {
                 catch {
                     throw new BridgeError("protocol/bad-frame", "pair/claim body is not JSON");
                 }
-                const value = await this.deps.pairingHandler(body, request.socket.remoteAddress ?? "unknown");
+                const value = await this.deps.pairingHandler(body, request.socket.remoteAddress ?? "unknown", request.headers.host);
                 jsonResponse(response, 200, value);
             }
             catch (error) {

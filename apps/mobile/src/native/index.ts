@@ -10,6 +10,7 @@
  *  - the Ed25519 private key never crosses into JS; only signatures/public keys do.
  */
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
+import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
 import {
   TlsPinMismatchError,
   TransportError,
@@ -260,6 +261,80 @@ export function createNativeTransport(): PinnedTransport {
       };
     },
   };
+}
+
+// ---------------------------------------------------------------------------------------
+// APK update bridge (contracts/update.ts, docs/protocol.md §15)
+// ---------------------------------------------------------------------------------------
+
+/**
+ * Android `ApkUpdateBridge`.
+ *
+ * Trust split, deliberately:
+ *  - this layer transports bytes (small manifest JSON over the pinned request path,
+ *    the big APK streamed natively to disk) and reports facts;
+ *  - the DECISION (verify signature, compare versionCode) stays in the pure app
+ *    layer, so it is unit-testable and cannot be bypassed by native code.
+ */
+export function createNativeUpdateBridge(): ApkUpdateBridge {
+  const nativeModule = getNativeModule();
+
+  return {
+    async getBuildInfo() {
+      const info = await nativeModule.getAppBuildInfo();
+      return {
+        packageName: info.packageName,
+        versionCode: info.versionCode,
+        versionName: info.versionName,
+      };
+    },
+
+    async requestManifest(url: string, expectedSpkiB64: string) {
+      try {
+        const response = await nativeModule.request(url, expectedSpkiB64, "GET", { accept: "application/json" }, null);
+        const result: PinnedHttpResponse = {
+          status: response.status,
+          text: response.text,
+          tls: {
+            protocol: response.tls.protocol,
+            cipher: response.tls.cipher,
+            peerSpkiB64: response.tls.peerSpkiB64,
+          },
+        };
+        const json = tryParseJson(response.text);
+        if (json !== undefined) result.json = json;
+        return result;
+      } catch (error) {
+        throw toTransportError(error, expectedSpkiB64);
+      }
+    },
+
+    async downloadApk(input) {
+      const value = await nativeModule.downloadUpdateApk(
+        input.url,
+        input.expectedSpkiB64,
+        input.expectedSha256,
+        input.expectedSizeBytes,
+        input.fileName,
+      );
+      return { path: value.path, sizeBytes: value.sizeBytes, sha256: value.sha256 };
+    },
+
+    async installApk(path: string) {
+      await nativeModule.installUpdateApk(path);
+    },
+
+    async clearDownloads() {
+      await nativeModule.clearUpdateFiles();
+    },
+  };
+}
+
+/** Ed25519 verify for the update manifest, backed by the native module. */
+export function createNativeUpdateVerifier(): UpdateVerifier {
+  const nativeModule = getNativeModule();
+  return (publicKeyB64url, context, signatureB64url) =>
+    nativeModule.verifyText(publicKeyB64url, context, signatureB64url);
 }
 
 // ---------------------------------------------------------------------------------------

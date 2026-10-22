@@ -215,6 +215,14 @@ P3（手机 → Gateway → bridge）：先走 Gateway 的 relay 预置握手（
 | 手机 → bridge（`attachment/chunk`） | 96 KiB 原始字节/片（base64 后约 128 KiB） | 见 §5.10；`hello_ok.limits.attachmentChunkBytes` 以服务端下发为准 |
 | bridge → 手机 | 1 MiB | 单条超长工具输出等，按 §6.2 截断并标记 |
 
+- **首屏快照另有独立的交互预算（不占用 `limits`，bridge 侧配置 `snapshotMaxBytes`，默认 192 KiB）**：
+  `session/subscribe` 的 `res` 帧按此预算裁剪（§5.8.2）。`maxFrameBytes` 只说明「一帧能多重」，
+  而打开会话是交互动作——实测 50 条消息窗口可达 ≈1 MiB（`994836B/264 条`），在公网/中继上会让点开会话
+  卡顿数秒。被裁掉的旧记录仍由 `session/history` 取回，且 `session/history` **继续使用帧上限预算**，
+  不跟着缩小（翻页是用户显式「加载更多」）。
+- 客户端**必须把同一会话的并发 `openSession` 合并成一次 `session/subscribe`**：首屏快照是协议里最贵的
+  单帧，重复订阅会把一次打开变成 2–3 次全量传输。
+
 - JSON 约束：对象嵌套深度 ≤ 64；不接受 `NaN/Infinity`；数字只用 IEEE-754 安全整数（时间戳毫秒）。
 - 忽略策略：帧内**未知可选字段必须忽略**（为兼容小版本演进）；未知帧类型/未知 RPC 方法不忽略（报错）。
 
@@ -1049,6 +1057,12 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   空工作区仍显示为分组），由手机决定是否折叠。
 - 宿主没有 registry（无 `workspace/list`）时 bridge 读不到归档集合，**不把任何会话当作归档行**：
   `session/list` 按老行为返回全部非 subagent 行（§2.5 兼容）；此时手机也看不到归档筛选入口。
+- **手机侧必须把筛选模式放进每一次 `session/list` 请求**，且**不得因为「已有刷新在途」而丢弃一次带新模式
+  的刷新**：否则列表会继续描述上一个模式（`archived` 是请求参数，不是本地开关）。这是 2026-10-22 修复的
+  真实缺陷，回归用例见 `apps/mobile/test/store.organization.test.mjs`。
+- **手机可以在渲染层按 `SessionSummary.archived` 再投影一次**（`hide` 过滤掉、`only` 只留）：
+  bridge 已过滤时它不删任何行；它兜底的是「刷新失败时 store 保留旧行」这一情况——公网抖动下旧模式的行
+  （含已归档行）会滞留。该投影**只能依据 host 下发的标记**，不得本地臆造或清除 `archived`。
 
 归档写动作（条件能力位，见 §3.5）：
 
@@ -2410,3 +2424,93 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
   （`duplicate:true`）；不同公钥抢同一码只允许一个成功。
 - probe 的 timed 行为来自临时实例的 preset 覆盖（`tool-ask-user.mode:"timed"`），仅测试夹具使用，
   不改变产品默认 preset；legacy/timed 两种工具在本协议下都允许，区别只在 continued 是否可被投影跟踪。
+
+---
+
+## 15. App 在线更新（APK，2026-10-22）
+
+> 范围：本轮只做 **APK 层**。JS 热更（expo-updates）是独立决策，未实现，因此**没有** js 通道 ——
+> 不在信任路径里留未演练的分支。
+
+### 15.1 信任模型（先看这一节）
+
+更新通道是**远程代码执行通道**，所以：**网关不参与"更新是否可信"的判定**。
+
+| 环节 | 谁保证 | 机制 |
+|---|---|---|
+| 清单真实性 | 离线发布密钥 | Ed25519 签名；公钥 `UPDATE_SIGNING_PUBLIC_KEY` **编译进 App**，不经网络下发 |
+| 清单新鲜度 | App | `issuedAt`/`expiresAt`（含 5 分钟时钟宽容，与 §3.2.2 证书一致） |
+| 版本比较 | App | 严格比较 `versionCode`（不是版本名字符串） |
+| 安装包完整性 | App + 原生 | 清单里的 `sha256` 与 `sizeBytes`；原生边下边算，不符即丢弃 |
+| 分发可用性 | Gateway | 只负责把字节发出去；可拒绝/重放，但**无法伪造** |
+
+推论（安全性质，必须保持）：
+- 网关被攻破 ⇒ 攻击者可让用户**收不到**更新或**反复收到同一份已签名更新**，但不能下发任意 APK；
+- 清单私钥只存在于发布机（仓库外），**服务器上没有任何私钥**；
+- `fileUrl` 必须是**路径**（`/v1/...`）。绝对 URL / `//host` 一律判 `malformed`：App 只 pin 了网关这一个
+  源，允许绝对 URL 等于允许把安装包指向未经 pin 校验的主机。
+
+### 15.2 清单格式（`dshmobile/update-apk/v1`）
+
+字段顺序即签名顺序（canonical，无空白）。签名输入 = `"DSHMOBILE-APK-UPDATE-V1\n" + canonicalJson`。
+
+```jsonc
+{
+  "v": "dshmobile/update-apk/v1",
+  "kind": "apk-update",
+  "versionCode": 2,                  // Android versionCode，唯一的"是否更新"依据
+  "versionName": "0.2.0",            // 仅展示
+  "fileUrl": "/v1/updates/apk/dsh-mobile-2.apk",
+  "sha256": "<64 位小写 hex>",
+  "sizeBytes": 93218930,
+  "issuedAt": 1761117000000,
+  "expiresAt": 1763710000000,
+  "notes": "发布说明",
+  "sig": { "alg": "Ed25519", "sig": "<base64url>" }
+}
+```
+
+校验结果码（`verifyApkUpdate`）：`malformed` / `signature` / `expired` / `not-yet-valid` / `not-newer`。
+**签名先校验**，通过前不读任何字段。`not-newer` 在 UI 上显示为「已是最新」，**不是错误**。
+
+### 15.3 Gateway 路由（匿名、只读）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/HEAD | `/v1/updates/apk/manifest` | 清单**字节直出**（重新序列化会改变被签名的字节） |
+| GET/HEAD | `/v1/updates/apk/<file>` | APK；`Content-Type: application/vnd.android.package-archive` |
+
+- 文件名限制为**单段** `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`：不含 `/`、`\`、`..` ⇒ 目录穿越在结构上不可能；
+  百分号解码后再校验（`%2e%2e` 同样被拒）；`lstat` 拒绝符号链接（`stat` 会跟随软链读到目录外）。
+- 独立限速桶（默认 30 次/分/IP），拒绝写入审计。
+- 未配置发布目录时返回 `{"error":"updates-disabled"}`，**不会**回落到进程 CWD。
+- 默认发布目录 `<dataDir>/updates`；可用 `updatesDir` 覆盖（传 `""` 关闭）。
+
+### 15.4 发布流程（`tools/release/publish.mjs`）
+
+```powershell
+node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --version-name 0.2.0 --notes "..."
+```
+
+- `versionCode` **从 APK 里读**（`aapt2 dump badging`），并拒绝与 `--version-code` 不一致的输入：
+  清单与 APK 不一致会让每台手机反复提示更新（清单更高）或永远看不到更新（清单更低）。
+- 写盘后**用公钥自验**才报告成功（"自验通过"≠"手机上一定通过"，但能挡掉绝大多数错误）。
+- 上传顺序：**先 APK，后 manifest**（反向会让所有手机下载 404）。manifest 每次请求现读，无需重启网关。
+
+### 15.5 App 侧
+
+- `contracts/update.ts`（接口）+ `update/logic.ts`（**纯决策**，可单测）+ store
+  `checkForUpdate()` / `downloadAndInstallUpdate()` + 设置页「应用更新」行。
+- 原生 `ApkUpdater.kt`：pin 住的 OkHttp **流式**下载（88 MB 不过 JS 桥）→ 边下边算 SHA-256 → 大小/摘要
+  不符即删 `.part` 并拒绝 → `FileProvider` 交系统安装器（用户仍需在系统弹窗确认）。
+- 权限：`REQUEST_INSTALL_PACKAGES` + `FileProvider(dev.dshmobile.app.updatefiles)`，
+  由 `plugins/withReleaseSigning.js` 注入（`apps/mobile/android/` 是 `expo prebuild` 生成的，不能手改）。
+- 更新入口可关闭：构建里没有原生模块时 `updateSupported=false`，设置页**隐藏**该行而不是给一个死按钮。
+
+### 15.6 签名与迁移（重要）
+
+- release 签名走 `apps/mobile/keystore.properties`（**已 .gitignore**，指向仓库外的 keystore）。
+  **必须固定同一个 key**：Android 只允许同签名的 APK 覆盖安装。
+- 历史上 release 构建一直用 `debug.keystore`。切换到正式 key 后，**老安装包必须卸载重装一次**
+  （卸载会清掉 Keystore 包装的设备身份 ⇒ 需重新配对）；此后原地升级永久可行。
+- 丢失 keystore ⇒ 今后只能卸载重装（等同换 key）。口令与私钥均在仓库外备份。

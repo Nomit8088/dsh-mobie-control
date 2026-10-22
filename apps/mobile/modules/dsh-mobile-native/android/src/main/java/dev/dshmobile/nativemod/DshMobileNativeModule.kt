@@ -28,6 +28,10 @@ class DshMobileNativeModule : Module() {
     DeviceIdentityStore(appContext.applicationContext)
   }
 
+  private val updater: ApkUpdater by lazy {
+    ApkUpdater(appContext.applicationContext)
+  }
+
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
@@ -125,6 +129,79 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("randomBytes") { length: Int, promise: Promise ->
       try {
         promise.resolve(Base64Url.encode(identityStore.randomBytes(length)))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // App build info + APK update (contracts/update.ts, docs/protocol.md §15)
+    // ------------------------------------------------------------------------------------
+
+    /**
+     * The installed build's identity. `versionCode` is what the update decision
+     * compares against the signed manifest; `versionName` is display only.
+     */
+    AsyncFunction("getAppBuildInfo") { promise: Promise ->
+      try {
+        val context = appContext.reactContext ?: appContext.applicationContext
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        @Suppress("DEPRECATION")
+        val versionCode = if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+        promise.resolve(
+          mapOf(
+            "packageName" to context.packageName,
+            "versionCode" to versionCode,
+            "versionName" to (info.versionName ?: ""),
+          ),
+        )
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    /**
+     * Stream the APK at [url] (pinned to [expectedSpkiB64]) into app cache and verify
+     * its SHA-256/size against the signed manifest before returning the path.
+     */
+    AsyncFunction("downloadUpdateApk") {
+      url: String,
+      expectedSpkiB64: String,
+      expectedSha256: String,
+      expectedSizeBytes: Double,
+      fileName: String,
+      promise: Promise ->
+      try {
+        promise.resolve(
+          updater.download(
+            url = url,
+            expectedSpkiB64 = expectedSpkiB64,
+            expectedSha256 = expectedSha256,
+            expectedSizeBytes = expectedSizeBytes.toLong(),
+            fileName = fileName,
+            transport = transport,
+          ),
+        )
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    /** Hand a verified download to the system installer (the user still confirms). */
+    AsyncFunction("installUpdateApk") { path: String, promise: Promise ->
+      try {
+        updater.install(path)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    /** Delete leftover downloads; called before each new attempt. */
+    AsyncFunction("clearUpdateFiles") { promise: Promise ->
+      try {
+        updater.clear()
+        promise.resolve(null)
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }

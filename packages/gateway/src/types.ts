@@ -26,6 +26,13 @@ export interface GatewayConfig {
     keyPem: string;
     spkiFingerprint: string;
   };
+  /**
+   * Directory served by the public read-only APK update routes
+   * (docs/protocol.md §15). Defaults to `<dataDir>/updates`; pass an explicit
+   * empty string to disable the endpoints entirely (e.g. the in-memory test DB,
+   * where a relative default would resolve against the process CWD).
+   */
+  updatesDir?: string;
 }
 
 export interface HostRecord {

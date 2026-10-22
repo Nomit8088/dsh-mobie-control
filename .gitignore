@@ -42,6 +42,45 @@ tools/brand-assets/out/
 .tmp/
 *.log
 
+# release signing material — never commit. The keystore itself lives outside the
+# repo (see keystore.properties.example); this blocks the config that names it.
+apps/mobile/keystore.properties
+*.keystore
+*.jks
+!apps/mobile/android/app/debug.keystore
+
+# Ad-hoc remote-ops scripts (2026-10-22): several embed the server's SSH password
+# and the gateway worker credential in plaintext. They are one-off operator
+# scratch files, not part of the product, and must never enter history.
+tools/remote.mjs
+tools/test-remote.mjs
+tools/fetch-pair-page.mjs
+tools/generate-qr.mjs
+tools/save-qr.mjs
+tools/upload-packages.mjs
+tools/upload-and-extract.mjs
+tools/configure-remote-bridge.sh
+tools/deploy-and-test.sh
+tools/enroll-host-and-restart.sh
+tools/set-long-ttl-and-restart.sh
+tools/setup-remote-plugin.sh
+tools/install-pnpm-and-add-plugin.sh
+tools/restart-dsh.sh
+tools/sync-credentials.sh
+tools/test-claim-response.mjs
+tools/test-import.sh
+tools/test-listen.sh
+tools/query-db.sh
+tools/check-bridge-status.sh
+tools/check-gateway-hosts.sh
+tools/check-dsh-login.sh
+# stray artefacts from those scripts
+pair-qr.png
+pair.html
+pair.json
+packages.tar.gz
+packages/*/*.tgz
+
 # editors / os
 .DS_Store
 Thumbs.db

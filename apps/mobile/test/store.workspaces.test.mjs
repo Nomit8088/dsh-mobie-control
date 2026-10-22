@@ -12,6 +12,7 @@ import {
   shortWorkspacePath,
   UNGROUPED_KEY,
   workspaceFilterOptions,
+  workspaceStripOptions,
 } from "../src/store/workspaces.ts";
 
 function workspace(workspaceId, title, path = `D:/projects/${title}`, sessionCount = 0) {
@@ -111,6 +112,39 @@ test("filter options count exactly what is on screen and always include Ungroupe
     ["w2", 0],
     [UNGROUPED_KEY, 1],
   ]);
+});
+
+test("sheet rows list every registered workspace, empty ones included", () => {
+  const workspaces = list([workspace("w1", "alpha"), workspace("w2", "beta"), workspace("w3", "empty")]);
+  const options = workspaceStripOptions([session("s1", "w1"), session("s2", "w1")], workspaces, "w1");
+  assert.deepEqual(options.map((option) => [option.key, option.sessionCount]), [
+    ["w1", 2],
+    ["w2", 0],
+    ["w3", 0],
+  ]);
+  // Selecting an empty workspace is how its first session gets created, so it
+  // must never be pruned from the picker.
+  assert.ok(options.some((option) => option.key === "w3"));
+});
+
+test("sheet rows only add Ungrouped when it holds sessions or is current", () => {
+  const workspaces = list([workspace("w1", "alpha")]);
+  assert.deepEqual(
+    workspaceStripOptions([session("s1", "w1")], workspaces, "w1").map((option) => option.key),
+    ["w1"],
+    "a zero-count Ungrouped row is noise",
+  );
+  assert.deepEqual(
+    workspaceStripOptions([session("s1", "w1"), session("s9")], workspaces, "w1").map((option) => [option.key, option.sessionCount]),
+    [["w1", 1], [UNGROUPED_KEY, 1]],
+  );
+  // Selected while still empty: the row has to exist to show the selection.
+  assert.deepEqual(
+    workspaceStripOptions([], workspaces, UNGROUPED_KEY).map((option) => option.key),
+    ["w1", UNGROUPED_KEY],
+  );
+  // A host without a workspace registry has no picker rows at all.
+  assert.deepEqual(workspaceStripOptions([session("s1")], null, undefined), []);
 });
 
 test("the Ungrouped bucket starts collapsed only when it grows past the threshold", () => {

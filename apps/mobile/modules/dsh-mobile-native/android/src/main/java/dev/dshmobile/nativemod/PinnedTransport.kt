@@ -177,6 +177,15 @@ internal class PinnedTransport(
     }
   }
 
+  /**
+   * The pin-keyed HTTP client, for streaming a large body (an APK update) to disk.
+   *
+   * Exposed so the updater reuses the SAME trust manager as every other request:
+   * the download must ride the connection this app already pins, never a second
+   * client with its own (or default) trust decisions.
+   */
+  internal fun httpClientFor(expectedSpkiB64: String): okhttp3.OkHttpClient = clients.get(expectedSpkiB64).httpClient
+
   /** Cancels every live socket and releases the pin-keyed OkHttp clients (module teardown). */
   fun dispose() {
     sockets.values.forEach { webSocket ->

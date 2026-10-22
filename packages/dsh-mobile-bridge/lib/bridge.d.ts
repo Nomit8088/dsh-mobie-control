@@ -125,6 +125,12 @@ export declare class Bridge {
     private resolveCreateWorkspace;
     private requirePending;
     adminDebug(): Record<string, unknown>;
+    /**
+     * Gateway uplink state for diagnostics. `configured:false` names the missing
+     * fields instead of silently omitting the uplink (the P3 deploy trap: an
+     * empty worker credential used to surface only as 4003 malformed-hello).
+     */
+    private gatewayUplinkStatus;
     private adminInfo;
     private adminNewPairing;
     private adminBindings;

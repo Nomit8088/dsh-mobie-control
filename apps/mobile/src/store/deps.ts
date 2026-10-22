@@ -12,6 +12,7 @@ import type { ChatReducer } from "../contracts/chat.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
+import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
 import type { DraftAttachment } from "../attachments/types.ts";
 
 /** Creates the per-session reducer (contracts/chat.ts). Implemented by src/chat. */
@@ -74,6 +75,17 @@ export interface AppDependencies {
   /** Display-only version strings. */
   appVersion?: string;
   platform?: string;
+  /**
+   * APK update bridge (docs/protocol.md §15). Absent in unit tests that do not
+   * care about updates and in any build that predates the feature; the settings
+   * screen then hides the update row instead of offering a dead button.
+   */
+  update?: ApkUpdateBridge;
+  /**
+   * Ed25519 verify used to authenticate the update manifest. Production binds the
+   * native module's `verifyText`; a fake is injected in tests.
+   */
+  verifyUpdateSignature?: UpdateVerifier;
 }
 
 export type {
