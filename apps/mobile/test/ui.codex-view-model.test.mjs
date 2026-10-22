@@ -15,6 +15,7 @@ import {
   composerPlaceholder,
   emptySessionCopy,
   filterSessions,
+  hostConnectionCard,
   runningSummary,
   shortDir,
 } from "../src/ui/codex/view-model.ts";
@@ -37,32 +38,23 @@ test("chip state maps the connection phase for the current host", () => {
   assert.equal(chipStateFor({ kind: "ready", generation: 1, hostBootId: "b", since: 0 }, { isCurrentHost: false, revoked: false }), "offline");
 });
 
-test("device rail is 全部 plus the non-revoked hosts, uppercased", () => {
+test("device rail contains only non-revoked computers and selects the current host", () => {
   const chips = buildDeviceChips(hosts, {
-    scope: "all",
     currentHostId: "h_1",
     phase: { kind: "ready", generation: 1, hostBootId: "b", since: 0 },
   });
-  assert.deepEqual(
-    chips.map((chip) => chip.label),
-    ["全部", "NOMIT", "DAISY"],
-  );
+  assert.deepEqual(chips.map((chip) => chip.label), ["NOMIT", "DAISY"]);
   assert.equal(chips[0].selected, true);
-  assert.equal(chips[1].state, "online");
-  assert.equal(chips[2].state, "offline");
+  assert.equal(chips[0].state, "online");
+  assert.equal(chips[1].state, "offline");
 });
 
-test("selecting a host marks exactly one chip", () => {
-  const chips = buildDeviceChips(hosts, {
-    scope: "h_2",
-    currentHostId: "h_1",
-    phase: { kind: "offline" },
-  });
-  assert.deepEqual(
-    chips.filter((chip) => chip.selected).map((chip) => chip.id),
-    ["h_2"],
-  );
-  assert.equal(chips[0].selected, false);
+test("selection follows host changes and remains empty when no host is selected", () => {
+  for (const currentHostId of [null, "h_2"]) {
+    const chips = buildDeviceChips(hosts, { currentHostId, phase: { kind: "offline" } });
+    assert.deepEqual(chips.filter((chip) => chip.selected).map((chip) => chip.id), currentHostId === null ? [] : ["h_2"]);
+  }
+  assert.deepEqual(buildDeviceChips([], { currentHostId: null, phase: { kind: "offline" } }), []);
 });
 
 test("device rail preserves gateway presence without masking current reconnect state", () => {
@@ -72,13 +64,40 @@ test("device rail preserves gateway presence without masking current reconnect s
     { hostId: "h_3", hostName: "offline", revoked: false, online: false },
     { hostId: "h_4", hostName: "revoked", revoked: true, online: true },
   ], {
-    scope: "h_1", currentHostId: "h_1",
+    currentHostId: "h_1",
     phase: { kind: "reconnecting", attempt: 1, nextRetryInMs: 1000 },
   });
-  assert.deepEqual(chips.slice(1).map(({ id, state }) => [id, state]), [
+  assert.deepEqual(chips.map(({ id, state }) => [id, state]), [
     ["h_1", "reconnecting"], ["h_2", "online"], ["h_3", "offline"],
   ]);
   assert.deepEqual(chips.filter((chip) => chip.selected).map((chip) => chip.id), ["h_1"]);
+});
+
+test("one connection card separates active progress from retry actions", () => {
+  const host = { hostName: "daisy", revoked: false };
+  const ready = { kind: "ready", generation: 1, hostBootId: "b", since: 0 };
+  assert.equal(hostConnectionCard(ready, host), null);
+  for (const phase of [{ kind: "connecting", attempt: 1 }, { kind: "handshaking" }]) {
+    const card = hostConnectionCard(phase, host);
+    assert.equal(card.busy, true);
+    assert.equal(card.actionLabel, undefined);
+    assert.match(card.title, /DAISY/);
+    assert.doesNotMatch(card.title, /失败|无法连接/);
+  }
+  for (const phase of [{ kind: "offline" }, { kind: "fatal", message: "transport failure" }, { kind: "reconnecting", attempt: 2, nextRetryInMs: 1000 }]) {
+    const card = hostConnectionCard(phase, host);
+    assert.equal(card.busy, false);
+    assert.ok(card.actionLabel);
+  }
+  assert.equal(hostConnectionCard({ kind: "handshaking" }, host).title, "正在认证 · DAISY");
+});
+
+test("revocation overrides progress and offers pairing instead of reconnect", () => {
+  const host = { hostName: "daisy", revoked: false };
+  assert.equal(hostConnectionCard({ kind: "revoked", reason: "授权已失效" }, host).actionLabel, "重新配对");
+  assert.deepEqual(hostConnectionCard({ kind: "connecting", attempt: 1 }, { ...host, revoked: true, revokedReason: "电脑已撤销授权" }), {
+    title: "需要重新配对 · DAISY", description: "电脑已撤销授权", busy: false, actionLabel: "重新配对",
+  });
 });
 
 test("session search matches title and cwd, case-insensitively", () => {

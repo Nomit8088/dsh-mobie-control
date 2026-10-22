@@ -9,7 +9,7 @@
  * 5. ChatGPT / Codex visual style: Neutral monochrome, flat, hairline accents.
  */
 import { useEffect, useMemo, useState } from "react";
-import { AppState, FlatList, Keyboard, KeyboardAvoidingView, Platform, Pressable, StatusBar, Text, TextInput, View } from "react-native";
+import { AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
 import type { ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
@@ -38,6 +38,7 @@ import { COMPOSER_CLEARANCE, metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useC
 import { avatarStateFor, type AvatarState } from "../ui/brand/avatar-state.ts";
 import { ReplySignature, WhaleAvatar } from "../ui/brand/WhaleAvatar.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
+import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 const BOTTOM_INSET = 12;
@@ -331,10 +332,7 @@ export function ChatScreen() {
       <ProgressStrip todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
       <SessionActivityPanel key={`activity:${currentHostId}:${activeSessionId}`} />
 
-      <KeyboardAvoidingView
-        style={{ flex: 1 }}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-      >
+      <KeyboardViewport>
         <FlatList<ChatRowModel<PendingCard>>
           inverted
           data={rows}
@@ -449,7 +447,7 @@ export function ChatScreen() {
           onHeightChange={setComposerHeight}
           bottomInset={BOTTOM_INSET}
         />
-      </KeyboardAvoidingView>
+      </KeyboardViewport>
 
       {/* Tool Call Inspection Sheet */}
       <ToolDetailSheet

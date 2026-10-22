@@ -170,7 +170,7 @@ export function SettingsScreen() {
           </Text>
           <Card style={{ gap: 4 }}>
             <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>
-              DSH Mobile v{appVersion ?? "0.2.1"}
+              Cetus v{appVersion ?? "0.2.1"}
             </Text>
             <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
               DeepSeek Harness 原生移动端控制台

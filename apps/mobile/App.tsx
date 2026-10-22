@@ -12,9 +12,10 @@
  *   dependency) and show the acceptance self-test results in Settings.
  *   Normal `dshmobile://pair/v1?...` QR links never trigger the self test.
  */
-import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from "react";
-import { ActivityIndicator, Alert, AppState, Linking, Text, View } from "react-native";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { ActivityIndicator, Alert, Animated, AppState, Easing, Linking, StyleSheet, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import * as SplashScreen from "expo-splash-screen";
 
 import { createAppDependencies } from "./src/bootstrap.ts";
 import { parseSelfTestDeepLink } from "./src/selftest.ts";
@@ -24,15 +25,103 @@ import { AppStoreProvider, useAppStore, useAppStoreApi } from "./src/store/AppSt
 import { createAppStore, type AppStoreApi } from "./src/store/store.ts";
 import { AppNavigator } from "./src/screens/AppNavigator.tsx";
 import { ThemeProvider, useTheme } from "./src/theme/ThemeProvider.tsx";
+import { SplashAnimation } from "./src/ui/brand/SplashAnimation.tsx";
 import { CODEX_COLORS } from "./src/ui/codex/palette.ts";
+
+/** Product name, shown on the boot shell and wherever the app names itself. */
+const APP_NAME = "Cetus";
 
 const BOOT_BG = CODEX_COLORS.dark.bg;
 const BOOT_TEXT = CODEX_COLORS.dark.text;
+
+/**
+ * Hold the native splash until our own startup overlay is on screen.
+ *
+ * Called at module scope on purpose: from inside a component or effect it can
+ * run after Android has already dismissed the splash, which shows a black flash
+ * before the first frame. `playSplash` below is the other half and guarantees a
+ * matching dismissal, so the boot sequence can never wedge on this promise.
+ */
+void SplashScreen.preventAutoHideAsync().catch(() => undefined);
+
+/**
+ * One playback of the startup animation, with the native splash dismissal it
+ * owes. Split out of `App` so tapping "重试" re-mounts it and replays the whole
+ * sequence from frame one, instead of resuming a half-faded overlay.
+ *
+ * `ready` arrives as a prop rather than from the zustand store: this overlay is
+ * mounted above `AppStoreProvider` (it has to be, so a failing bootstrap still
+ * gets the branded start), where `useAppStore` has no provider to read.
+ */
+function BootSplash({ ready }: { ready: boolean }) {
+  const fade = useRef(new Animated.Value(1)).current;
+  const [settled, setSettled] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
+
+  const handleSettled = useCallback(() => setSettled(true), []);
+
+  useEffect(() => {
+    if (!ready || !settled) return;
+    // From here the overlay is decoration: the real UI is mounted underneath.
+    // Handing the native splash over at this exact moment is what keeps the
+    // crossfade seamless — the native window background is the same #000000.
+    SplashScreen.hide();
+    setDismissed(true);
+    Animated.timing(fade, {
+      toValue: 0,
+      duration: 260,
+      easing: Easing.out(Easing.quad),
+      useNativeDriver: true,
+    }).start();
+  }, [ready, settled, fade]);
+
+  return (
+    <Animated.View
+      // `pointerEvents` flips to "none" as the fade starts so a slow device
+      // cannot trap the first tap inside a transparent full-screen layer.
+      pointerEvents={dismissed ? "none" : "auto"}
+      style={[StyleSheet.absoluteFill, { opacity: fade }]}
+    >
+      <SplashAnimation onSettled={handleSettled} />
+    </Animated.View>
+  );
+}
+
+/**
+ * Monochrome boot stage shared by "initialising" and "failed".
+ *
+ * It stays transparent so the startup overlay painted on top of it is what the
+ * user actually sees; once the overlay has faded the same #000000 shows through,
+ * so the background reads as continuous in both directions.
+ */
+function BootStage({ children }: { children: ReactNode }) {
+  return (
+    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: BOOT_BG, padding: 24, gap: 16 }}>
+      {children}
+    </View>
+  );
+}
 
 export default function App() {
   const [deps, setDeps] = useState<AppDependencies | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [storeReady, setStoreReady] = useState(false);
+
+  // The store has to exist before `AppStoreProvider` can hand it to the tree,
+  // but the startup overlay is mounted *beside* that provider — so its "ready"
+  // signal is observed here, directly, and passed down as a plain boolean.
+  const store = useMemo(() => (deps === null ? null : createAppStore(deps)), [deps]);
+
+  useEffect(() => {
+    if (store === null) {
+      setStoreReady(false);
+      return;
+    }
+    const sync = (): void => setStoreReady(store.getState().ready);
+    sync();
+    return store.subscribe(sync);
+  }, [store]);
 
   useEffect(() => {
     let cancelled = false;
@@ -51,7 +140,14 @@ export default function App() {
   }, [attempt]);
 
   if (deps === null) {
-    return <BootShell error={error} onRetry={() => setAttempt((value) => value + 1)} />;
+    return (
+      <>
+        <BootShell error={error} onRetry={() => setAttempt((value) => value + 1)} />
+        {/* Mounted in the error state too, so a host that cannot be reached
+            still gets the branded startup instead of a bare spinner. */}
+        <BootSplash key={attempt} ready={false} />
+      </>
+    );
   }
   return (
     <ErrorBoundary>
@@ -61,8 +157,10 @@ export default function App() {
           are a P2+ follow-up. ⏳ */}
       <View style={{ flex: 1 }}>
         <ThemeProvider settingsStore={deps.settingsStore}>
-          <AppShell deps={deps} />
+          <AppShell store={store!} />
         </ThemeProvider>
+        {/* Rendered last so it paints above the mounted UI while it fades. */}
+        <BootSplash key={attempt} ready={storeReady} />
       </View>
     </ErrorBoundary>
   );
@@ -70,8 +168,8 @@ export default function App() {
 
 function BootShell({ error, onRetry }: { error: string | null; onRetry: () => void }) {
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: BOOT_BG, padding: 24, gap: 16 }}>
-      <Text style={{ color: BOOT_TEXT, fontSize: 18, fontWeight: "600" }}>DSH Mobile</Text>
+    <BootStage>
+      <Text style={{ color: BOOT_TEXT, fontSize: 18, fontWeight: "600" }}>{APP_NAME}</Text>
       {error === null ? (
         <>
           <ActivityIndicator color="#ffffff" />
@@ -98,12 +196,11 @@ function BootShell({ error, onRetry }: { error: string | null; onRetry: () => vo
           </Text>
         </>
       )}
-    </View>
+    </BootStage>
   );
 }
 
-function AppShell({ deps }: { deps: AppDependencies }) {
-  const store = useMemo(() => createAppStore(deps), [deps]);
+function AppShell({ store }: { store: AppStoreApi }) {
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (next) => {
       store.getState().setForeground(next === "active");

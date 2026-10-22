@@ -15,7 +15,7 @@ export type ChipState = "online" | "reconnecting" | "offline" | "revoked";
 export interface DeviceChipModel {
   id: string;
   label: string;
-  scope: "all" | "host";
+  scope: "host";
   selected: boolean;
   state: ChipState;
 }
@@ -45,28 +45,18 @@ export function chipStateFor(phase: ConnectionPhase, options: { isCurrentHost: b
   }
 }
 
-/**
- * Chips are "全部" first, then every non-revoked host uppercased — exactly the
- * rail shown in the reference screenshot ("全部", "● NOMIT", "● DAISY", "+").
- */
+/** Each chip selects one computer; the store owns the selected host. */
 export function buildDeviceChips(
   hosts: ReadonlyArray<HostChipSource>,
-  options: { scope: string; currentHostId: string | null; phase: ConnectionPhase },
+  options: { currentHostId: string | null; phase: ConnectionPhase },
 ): DeviceChipModel[] {
-  const all: DeviceChipModel = {
-    id: "all",
-    label: "全部",
-    scope: "all",
-    selected: options.scope === "all",
-    state: options.phase.kind === "ready" ? "online" : "offline",
-  };
-  const perHost = hosts
+  return hosts
     .filter((host) => !host.revoked)
     .map((host) => ({
       id: host.hostId,
       label: host.hostName.toUpperCase(),
       scope: "host" as const,
-      selected: options.scope === host.hostId,
+      selected: options.currentHostId === host.hostId,
       state: host.hostId !== options.currentHostId && host.online === true
         ? "online" as const
         : chipStateFor(options.phase, {
@@ -74,7 +64,48 @@ export function buildDeviceChips(
             revoked: false,
           }),
     }));
-  return [all, ...perHost];
+}
+
+export interface HostConnectionCard {
+  title: string;
+  description: string;
+  busy: boolean;
+  actionLabel?: string;
+}
+
+/** One status card owns progress and retry for the selected computer. */
+export function hostConnectionCard(
+  phase: ConnectionPhase,
+  host: Pick<HostChipSource, "hostName" | "revoked" | "revokedReason">,
+): HostConnectionCard | null {
+  const name = host.hostName.toUpperCase();
+  if (host.revoked || phase.kind === "revoked") {
+    return {
+      title: `需要重新配对 · ${name}`,
+      description: host.revokedReason ?? (phase.kind === "revoked" ? phase.reason : "这台电脑的授权已失效。"),
+      busy: false,
+      actionLabel: "重新配对",
+    };
+  }
+  switch (phase.kind) {
+    case "ready":
+      return null;
+    case "connecting":
+      return { title: `正在连接 · ${name}`, description: "正在建立连接，请稍候。", busy: true };
+    case "handshaking":
+      return { title: `正在认证 · ${name}`, description: "正在进行安全认证，通过后会自动加载会话。", busy: true };
+    case "reconnecting":
+      return {
+        title: `等待重连 · ${name}`,
+        description: "连接已中断，正在自动重试。也可以立即重连。",
+        busy: false,
+        actionLabel: "立即重连",
+      };
+    case "fatal":
+      return { title: `连接失败 · ${name}`, description: "请检查电脑上的 DSH、桥接插件和网络连接后重试。", busy: false, actionLabel: "重试连接" };
+    case "offline":
+      return { title: `未连接 · ${name}`, description: "连接这台电脑后，即可查看它的会话。", busy: false, actionLabel: "连接电脑" };
+  }
 }
 
 /** Search over session title and working directory (case-insensitive). */

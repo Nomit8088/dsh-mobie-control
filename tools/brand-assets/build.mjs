@@ -31,8 +31,16 @@ const here = dirname(fileURLToPath(import.meta.url));const repo = resolve(here, 
 const appAssets = join(repo, "apps/mobile/assets/brand");
 const geometryFile = join(repo, "apps/mobile/src/ui/brand/dsh-brand-geometry.ts");
 
+/**
+ * Whale-maid artwork. The design directory moved from `agent_dev` to
+ * `agent_env`, which silently reduced this script to a warning; the path lives
+ * in one place so the icon pipeline (`build-icons.mjs`) and this script cannot
+ * disagree about where the artwork is.
+ */
 const WHALE_MAID_SOURCE =
-  "D:/dev/agent_dev/coucou/design/avatars/bundle/png/whale-maid-256.png";
+  process.env.COUCOU_AVATARS_DIR !== undefined
+    ? join(process.env.COUCOU_AVATARS_DIR, "bundle/png/whale-maid-256.png")
+    : "D:/dev/agent_env/coucou/design/avatars/bundle/png/whale-maid-256.png";
 
 /** Locate the installed DSH Web frontend bundle that owns the official paths. */
 function findFrontendBundle() {

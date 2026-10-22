@@ -1,0 +1,220 @@
+{
+  "generator": "tools/brand-assets/build-icons.mjs + tools/brand-assets/build-blink-base.mjs",
+  "note": "8-bit RGBA PNG, non-interlaced. Artwork is the whale-maid design; plates, scale and the blink frames are composed here. Written by build-blink-base.mjs, which is the single writer of this file.",
+  "source": {
+    "path": "D:/dev/agent_env/coucou/design/avatars/bundle/png/whale-maid-1024.png",
+    "kind": "bundle-png",
+    "sha256": "bb540741793e7a5970448be2fa8640e44177b1f4240a94ea6ef9f49176b17357",
+    "width": 1024,
+    "height": 1024,
+    "alphaBounds": {
+      "minX": 3,
+      "minY": 87,
+      "maxX": 1020,
+      "maxY": 937
+    },
+    "alphaStats": {
+      "transparent": 513046,
+      "opaque": 531225,
+      "partial": 4305,
+      "total": 1048576
+    }
+  },
+  "geometry": {
+    "launcherOccupancy": 0.6111111111111112,
+    "launcherOccupancyFraction": "66/108",
+    "splashOccupancy": 0.62,
+    "scale": 0.6111111111111112,
+    "launcherArtworkBox": {
+      "dx": 199,
+      "dy": 199,
+      "w": 626,
+      "h": 626
+    },
+    "splashArtworkBox": {
+      "dx": 195,
+      "dy": 194,
+      "w": 635,
+      "h": 635
+    },
+    "artworkBoundsBefore": {
+      "minX": 3,
+      "minY": 87,
+      "maxX": 1020,
+      "maxY": 937
+    },
+    "artworkBoundsAfterLauncher": {
+      "minX": 201,
+      "minY": 252,
+      "maxX": 822,
+      "maxY": 771
+    }
+  },
+  "plates": [
+    {
+      "id": "porcelain",
+      "label": "A  #F7F8F6 soft porcelain",
+      "kind": "solid",
+      "color": "#F7F8F6"
+    },
+    {
+      "id": "navy",
+      "label": "B  #1B2A4A deep navy",
+      "kind": "solid",
+      "color": "#1B2A4A"
+    },
+    {
+      "id": "white",
+      "label": "C  #FFFFFF pure white",
+      "kind": "solid",
+      "color": "#FFFFFF"
+    },
+    {
+      "id": "hair-gradient",
+      "label": "D  hair gradient #46579F -> #729DD1",
+      "kind": "linear",
+      "top": "#46579F",
+      "bottom": "#729DD1"
+    }
+  ],
+  "recommendedPlate": "white",
+  "character": {
+    "path": "apps/mobile/assets/brand/whale-maid.png",
+    "width": 256,
+    "height": 256,
+    "bytes": 33610,
+    "note": "Box-filtered 256px export of the master, used by the chat avatar (WhaleAvatar.tsx). Its size is irrelevant to any eye ratio: every ratio is expressed against the 1024 master frame."
+  },
+  "eyes": {
+    "rect": {
+      "x": 317,
+      "y": 569,
+      "width": 378,
+      "height": 153
+    },
+    "padding": 6,
+    "eyeBounds": {
+      "left": {
+        "minX": 323,
+        "minY": 575,
+        "maxX": 405,
+        "maxY": 715
+      },
+      "right": {
+        "minX": 606,
+        "minY": 575,
+        "maxX": 688,
+        "maxY": 715
+      }
+    },
+    "blinkModel": {
+      "kind": "two-frame-crossfade",
+      "frames": {
+        "open": "apps/mobile/assets/brand/whale-maid-blink.png",
+        "closed": "apps/mobile/assets/brand/whale-maid-closed.png"
+      },
+      "why": "An earlier design scaled a small eye patch to close the lids. It needed the patch to be invisible at rest, to cover the ink exactly when open, and to stay inside the rect — three interacting properties that could only be checked by modelling the renderer, and which failed invisibly to code review (a band clipping the eyes; a derived-alpha cutout leaving a fringe). Two finished frames remove the geometry.",
+      "openFrame": "Byte-identical to the design master; verified 0 differing pixels against it.",
+      "closedFrame": "The master with the eye ink replaced by the surrounding skin. Verified: 0 pixels differ OUTSIDE the eye rect, and 0 eye-ink pixels survive inside it (min luminance ~220 where skin is ~240 and ink is ~40).",
+      "componentContract": "Draw the open frame, draw the closed frame absolutely on top at the same box and size, and animate only the top layer's opacity between 0 (eyes open) and 1 (eyes closed). No scaling or offsets: both frames share one geometry."
+    },
+    "fill": {
+      "method": "Multi-source BFS from bright skin pixels, so each ink pixel takes the colour of the nearest real skin instead of a flat patch (the face is a radial gradient). Antialiased rim pixels are corrected by their distance from skin.",
+      "seedTest": "Only clearly-bright skin seeds the flood. The eye sits under a translucent grey lens (~138,134,144); if those seed the fill, the eyelid comes out grey and banded."
+    }
+  },
+  "icons": {
+    "generator": {},
+    "note": {},
+    "source": {},
+    "launcher": {
+      "bytes": 130461,
+      "alphaStats": {
+        "transparent": 0,
+        "opaque": 1048576,
+        "partial": 0,
+        "total": 1048576
+      },
+      "alphaBounds": {
+        "minX": 0,
+        "minY": 0,
+        "maxX": 1023,
+        "maxY": 1023
+      }
+    },
+    "favicon": {
+      "bytes": 1783,
+      "alphaStats": {
+        "transparent": 0,
+        "opaque": 2304,
+        "partial": 0,
+        "total": 2304
+      },
+      "alphaBounds": {
+        "minX": 0,
+        "minY": 0,
+        "maxX": 47,
+        "maxY": 47
+      }
+    },
+    "foreground": {
+      "bytes": 152703,
+      "alphaStats": {
+        "transparent": 847812,
+        "opaque": 197977,
+        "partial": 2787,
+        "total": 1048576
+      },
+      "alphaBounds": {
+        "minX": 201,
+        "minY": 252,
+        "maxX": 823,
+        "maxY": 772
+      }
+    },
+    "monochrome": {
+      "bytes": 8118,
+      "alphaStats": {
+        "transparent": 848881,
+        "opaque": 199695,
+        "partial": 0,
+        "total": 1048576
+      },
+      "alphaBounds": {
+        "minX": 202,
+        "minY": 253,
+        "maxX": 822,
+        "maxY": 771
+      }
+    },
+    "splash": {
+      "bytes": 153371,
+      "alphaStats": {
+        "transparent": 842041,
+        "opaque": 203727,
+        "partial": 2808,
+        "total": 1048576
+      },
+      "alphaBounds": {
+        "minX": 197,
+        "minY": 248,
+        "maxX": 828,
+        "maxY": 775
+      }
+    }
+  },
+  "blink": {
+    "open": {
+      "path": "apps/mobile/assets/brand/whale-maid-blink.png",
+      "width": 1024,
+      "height": 1024,
+      "bytes": 258587
+    },
+    "closed": {
+      "path": "apps/mobile/assets/brand/whale-maid-closed.png",
+      "width": 1024,
+      "height": 1024,
+      "bytes": 256804
+    }
+  }
+}

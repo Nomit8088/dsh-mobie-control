@@ -148,7 +148,7 @@ export function CodexSearchBar({
 export interface DeviceChip {
   id: string;
   label: string;
-  scope: "all" | "host";
+  scope: "host";
   selected: boolean;
   state: "online" | "reconnecting" | "offline" | "revoked";
 }

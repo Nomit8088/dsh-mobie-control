@@ -15,7 +15,7 @@ export interface DshConfigItem {
 }
 export interface DshConfigBarProps { items: readonly DshConfigItem[] }
 
-/** The primary controls share the available width; extra reasoning options scroll. */
+/** The primary controls share the available width. */
 export function DshConfigBar({ items }: DshConfigBarProps) {
   const colors = useCodexColors();
   const { width } = useWindowDimensions();
@@ -35,7 +35,7 @@ export function DshConfigBar({ items }: DshConfigBarProps) {
   </ScrollView>;
 }
 
-export interface DshSelectionOption { id: string; label: string; description?: string; selected?: boolean; disabled?: boolean }
+export interface DshSelectionOption { id: string; label: string; description?: string; selected?: boolean; disabled?: boolean; valueLabel?: string; disclosure?: boolean }
 export interface DshSelectionSheetProps {
   visible: boolean;
   title: string;
@@ -46,6 +46,8 @@ export interface DshSelectionSheetProps {
   onSelect: (id: string) => DshControlAction;
   onClose: () => void;
   footer?: ReactNode;
+  onBack?: () => void;
+  showSearch?: boolean;
 }
 
 function ErrorLine({ message }: { message?: string | null }) {
@@ -55,14 +57,14 @@ function ErrorLine({ message }: { message?: string | null }) {
 }
 
 /** Search only the actual host catalog; callbacks own every mutation. */
-export function DshSelectionSheet({ visible, title, subtitle, options, busy = false, error, onSelect, onClose, footer }: DshSelectionSheetProps) {
+export function DshSelectionSheet({ visible, title, subtitle, options, busy = false, error, onSelect, onClose, footer, onBack, showSearch = true }: DshSelectionSheetProps) {
   const colors = useCodexColors();
   const [query, setQuery] = useState("");
   const [selecting, setSelecting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const lock = useRef(false);
   const blocked = busy || selecting;
-  useEffect(() => { if (!visible) { setQuery(""); setLocalError(null); } }, [visible]);
+  useEffect(() => { setQuery(""); setLocalError(null); }, [visible, title]);
   const filtered = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
     return options.filter((option) => `${option.label} ${option.description ?? ""}`.toLocaleLowerCase().includes(needle));
@@ -79,24 +81,40 @@ export function DshSelectionSheet({ visible, title, subtitle, options, busy = fa
   return <CodexSheet visible={visible} title={title} subtitle={subtitle} bottomInset={12} scroll
     onClose={() => { if (!busy && !lock.current) onClose(); }}>
     <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm, paddingBottom: metrics.space.md }}>
-      <TextInput accessibilityLabel={`搜索${title}`} placeholder="搜索名称或说明" placeholderTextColor={colors.textTertiary}
+      {onBack ? <Pressable accessibilityRole="button" accessibilityLabel="返回模型列表" disabled={blocked}
+        onPress={() => { if (!busy && !lock.current) onBack(); }}
+        style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", opacity: blocked ? 0.45 : 1, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
+        <Text style={text(metrics.font.body, { color: colors.textSecondary })}>‹ 返回模型列表</Text>
+      </Pressable> : null}
+      {showSearch ? <TextInput accessibilityLabel={`搜索${title}`} placeholder="搜索名称或说明" placeholderTextColor={colors.textTertiary}
         value={query} onChangeText={setQuery} autoCorrect={false} editable={!blocked}
         style={[text(metrics.font.body, { color: colors.text }), { minHeight: 44, paddingHorizontal: metrics.space.md,
-          paddingVertical: metrics.space.md, borderRadius: metrics.radius.chip, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border }]} />
+          paddingVertical: metrics.space.md, borderRadius: metrics.radius.chip, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border }]} /> : null}
       <ErrorLine message={error || localError} />
       {blocked ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>正在加载…</Text> : null}
     </View>
     {filtered.length === 0 ? <Text style={text(metrics.font.body, { color: colors.textSecondary, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.lg })}>
       {options.length === 0 ? "暂无可选项" : "没有匹配的选项"}
-    </Text> : filtered.map((option) => blocked || option.disabled ? <View key={option.id} accessible accessibilityRole="button"
-      accessibilityLabel={`${option.label}${option.description ? `，${option.description}` : ""}`}
-      accessibilityState={{ disabled: true, selected: option.selected === true }}
-      style={{ minHeight: 44, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md + 2,
-        borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: 4, opacity: 0.45, backgroundColor: option.selected ? colors.bgRow : "transparent" }}>
-      <Text style={text(metrics.font.body, { color: colors.text, weight: option.selected ? "600" : "400" })}>{option.label}{option.selected ? " ✓" : ""}</Text>
-      {option.description ? <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{option.description}</Text> : null}
-    </View> : <SheetRow key={option.id} title={option.label} note={option.description} selected={option.selected}
-      onPress={() => void select(option)} trailing={option.selected ? <Text style={text(metrics.font.body, { color: colors.text })}>✓</Text> : undefined} />)}
+    </Text> : filtered.map((option) => {
+      const accessibilityLabel = `${option.label}${option.description ? `，${option.description}` : ""}${option.valueLabel ? `，思考强度：${option.valueLabel}` : ""}${option.disclosure ? "，选择思考强度" : ""}`;
+      const trailing = <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, maxWidth: "48%" }}>
+        {option.valueLabel ? <Text style={text(metrics.font.small, { color: colors.textSecondary, flexShrink: 1 })}>{option.valueLabel}</Text> : null}
+        {option.selected ? <Text style={text(metrics.font.body, { color: colors.text })}>✓</Text> : null}
+        {option.disclosure ? <Text style={text(metrics.font.header, { color: colors.textTertiary })}>›</Text> : null}
+      </View>;
+      return blocked || option.disabled ? <View key={option.id} accessible accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+        accessibilityState={{ disabled: true, selected: option.selected === true }}
+        style={{ minHeight: 44, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md + 2,
+          borderBottomWidth: 1, borderBottomColor: colors.hairline, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
+          opacity: 0.45, backgroundColor: option.selected ? colors.bgRow : "transparent" }}>
+        <View style={{ flex: 1, gap: 4 }}>
+          <Text style={text(metrics.font.body, { color: colors.text, weight: option.selected ? "600" : "400" })}>{option.label}</Text>
+          {option.description ? <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{option.description}</Text> : null}
+        </View>
+        {trailing}
+      </View> : <SheetRow key={option.id} title={option.label} note={option.description} selected={option.selected}
+        accessibilityLabel={accessibilityLabel} onPress={() => void select(option)} trailing={trailing} />;
+    })}
     {footer === undefined ? null : <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.lg }}>{footer}</View>}
   </CodexSheet>;
 }

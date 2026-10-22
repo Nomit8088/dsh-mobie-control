@@ -15,6 +15,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Animated,
   Keyboard,
   Pressable,
@@ -39,6 +40,7 @@ import {
   sortPendingCards,
 } from "../store/logic.ts";
 import { useNow } from "../ui/hooks/useNow.ts";
+import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { avatarStateFor } from "../ui/brand/avatar-state.ts";
 import { BrandLockup } from "../ui/brand/BrandLockup.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
@@ -53,7 +55,6 @@ import { useAttachmentDraft } from "../ui/codex/useAttachmentDraft.ts";
 import {
   ArchiveIcon,
   ChevronRightIcon,
-  DotIcon,
   GearIcon,
   InfoIcon,
   LaptopIcon,
@@ -63,7 +64,7 @@ import {
   RefreshIcon,
   StopIcon,
 } from "../ui/codex/icons.tsx";
-import { ActionButton, Badge, Card, Hint, ListRow, SectionHeader, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, Badge, Card, Hint, SectionHeader, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, DrawerSectionLabel, SheetRow } from "../ui/codex/Sheet.tsx";
 import {
   SessionGroupHeader,
@@ -92,6 +93,7 @@ import {
   composerPlaceholder,
   emptySessionCopy,
   filterSessions,
+  hostConnectionCard,
   runningSummary,
   shortDir,
 } from "../ui/codex/view-model.ts";
@@ -108,8 +110,6 @@ const BOTTOM_INSET = 12;
 
 /** Rough row pitch for the drag preview; the real value comes from `onLayout`. */
 const ROW_STEP_FALLBACK = 76;
-
-type Scope = "all" | string;
 
 export function CodexControlScreen() {
   const now = useNow(15_000);
@@ -162,7 +162,6 @@ export function CodexControlScreen() {
   const reorderSession = useAppStore((state) => state.reorderSession);
   const forkSession = useAppStore((state) => state.forkSession);
 
-  const [scope, setScope] = useState<Scope>("all");
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -216,9 +215,13 @@ export function CodexControlScreen() {
     setSwitcherOpen(false);
   }, [currentHostId]);
 
-  const effectiveHostId = scope === "all" ? currentHostId : scope;
-  const activeHost = hosts.find((row) => row.binding.hostId === effectiveHostId);
-  const online = phase.kind === "ready";
+  const activeHost = hosts.find((row) => row.binding.hostId === currentHostId);
+  const online = activeHost !== undefined && !activeHost.revoked && phase.kind === "ready";
+  const connectionCard = activeHost === undefined ? null : hostConnectionCard(phase, {
+    hostName: activeHost.binding.hostName,
+    revoked: activeHost.revoked,
+    revokedReason: activeHost.revokedReason,
+  });
 
   const chips: DeviceChip[] = useMemo(
     () =>
@@ -229,9 +232,9 @@ export function CodexControlScreen() {
           revoked: row.revoked,
           online: row.online,
         })),
-        { scope, currentHostId, phase },
+        { currentHostId, phase },
       ),
-    [hosts, scope, currentHostId, phase],
+    [hosts, currentHostId, phase],
   );
 
   const cards = useMemo(() => sortPendingCards(Object.values(pending)), [pending]);
@@ -293,13 +296,10 @@ export function CodexControlScreen() {
    * offline still reconnects. Switching to a different computer is unchanged.
    */
   async function pickScope(next: DeviceChip): Promise<void> {
-    setScope(next.scope === "all" ? "all" : next.id);
-    if (next.scope === "host") {
-      setCommand("");
-      if (next.id !== currentHostId) await selectHost(next.id);
-      else if (online && next.selected) navigate({ name: "host_settings" });
-      else if (!online) await connectCurrentHost();
-    }
+    setCommand("");
+    if (next.id !== currentHostId) await selectHost(next.id);
+    else if (online) navigate({ name: "host_settings" });
+    else if (phase.kind !== "connecting" && phase.kind !== "handshaking") await connectCurrentHost();
   }
 
   function switchWorkspace(key: string | undefined): void {
@@ -469,6 +469,7 @@ export function CodexControlScreen() {
       ) : null}
       <CodexChipRail chips={chips} onSelect={(chip) => void pickScope(chip)} onAdd={() => startPairingFlow()} />
 
+      <KeyboardViewport>
       <ScrollView
         ref={scrollView}
         style={{ flex: 1 }}
@@ -483,29 +484,6 @@ export function CodexControlScreen() {
           <RefreshControl refreshing={sessionsLoading || pendingLoading} onRefresh={() => void refreshAll()} tintColor={colors.text} colors={[colors.text]} progressBackgroundColor={colors.bgElevated} />
         }
       >
-        {phase.kind === "reconnecting" || phase.kind === "connecting" ? (
-          <View
-            style={{
-              marginHorizontal: metrics.space.lg,
-              marginTop: metrics.space.md,
-              padding: metrics.space.md,
-              borderRadius: 12,
-              backgroundColor: colors.bgRow,
-              borderWidth: 1,
-              borderColor: colors.border,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: metrics.space.md,
-            }}
-          >
-            <Text style={text(metrics.font.small, { color: colors.warn, weight: "500" })} numberOfLines={2}>
-              正在连接电脑 · {phaseLabel(phase)}
-            </Text>
-            <ActionButton label="立即重连" size="sm" variant="primary" onPress={() => connectCurrentHost()} />
-          </View>
-        ) : null}
-
         {/* No paired computer at all */}
         {hosts.length === 0 ? (
           <View style={{ paddingTop: metrics.space.lg }}>
@@ -662,55 +640,42 @@ export function CodexControlScreen() {
           </>
         ) : null}
 
-        {/* Paired but offline: exactly the reference screenshot's copy */}
         {hosts.length > 0 && !online ? (
-          <View style={{ paddingTop: metrics.space.lg }}>
-            <View style={{ paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.lg }}>
-              <Hint>连接到你的电脑，以加载最近的对话串。</Hint>
-            </View>
-            {hosts.filter((row) => scope === "all" || row.binding.hostId === scope).map((row) => {
-              const isCurrent = row.binding.hostId === currentHostId;
-              return (
-                <ListRow
-                  key={row.binding.hostId}
-                  accessibilityLabel={`${row.online ? "在线" : "无法连接"} · ${row.binding.hostName}，点击连接`}
-                  onPress={() => {
-                    if (row.revoked) startPairingFlow();
-                    else if (!isCurrent) void selectHost(row.binding.hostId);
-                    else void connectCurrentHost();
-                  }}
+          <View style={{ padding: metrics.space.lg, gap: metrics.space.md }}>
+            {activeHost !== undefined && connectionCard !== null ? (
+              <Card style={{ gap: metrics.space.md }}>
+                <View
+                  accessibilityLiveRegion="polite"
+                  style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.md }}>
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={text(metrics.font.header, { weight: "500", color: colors.text })} numberOfLines={1}>
-                        {row.revoked ? "已吊销 · " : row.online ? "在线 · " : "无法连接 · "}
-                        {row.binding.hostName.toUpperCase()}
-                      </Text>
-                      <Text style={text(metrics.font.small, { color: colors.textTertiary })} numberOfLines={1}>
-                        {row.revoked
-                          ? (row.revokedReason ?? "需要重新配对")
-                          : isCurrent
-                            ? phaseLabel(phase)
-                            : row.online
-                              ? "网关在线，点击连接"
-                              : "离线"}
-                      </Text>
-                    </View>
-                    <ActionButton
-                      label={row.revoked ? "重新配对" : isCurrent ? "重试" : row.online ? "连接" : "重试"}
-                      size="sm"
-                      onPress={() => (row.revoked ? startPairingFlow() : isCurrent ? connectCurrentHost() : void selectHost(row.binding.hostId))}
-                    />
+                  {connectionCard.busy ? (
+                    <ActivityIndicator size="small" color={colors.textSecondary} />
+                  ) : (
+                    <LaptopIcon size={22} color={colors.textSecondary} />
+                  )}
+                  <View style={{ flex: 1, gap: metrics.space.sm }}>
+                    <Text style={text(metrics.font.header, { weight: "500", color: colors.text })}>
+                      {connectionCard.title}
+                    </Text>
+                    <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 22 })}>
+                      {connectionCard.description}
+                    </Text>
                   </View>
-                </ListRow>
-              );
-            })}
-            <View style={{ paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.lg }}>
-              <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
-                <PlusIcon size={16} color={colors.textSecondary} />
-                <Text style={text(14, { color: colors.textSecondary, flex: 1, lineHeight: 22 })}>电脑不在线？确认 DSH 与 bridge 已启动，且手机与电脑在同一网络。</Text>
+                </View>
+                {connectionCard.actionLabel === undefined ? null : (
+                  <ActionButton
+                    label={connectionCard.actionLabel}
+                    onPress={() => activeHost.revoked || phase.kind === "revoked" ? startPairingFlow() : void connectCurrentHost()}
+                  />
+                )}
               </Card>
-            </View>
+            ) : (
+              <Card style={{ gap: metrics.space.sm }}>
+                <Text style={text(metrics.font.header, { weight: "500", color: colors.text })}>选择一台电脑</Text>
+                <Hint>点击上方电脑名称，连接后查看该电脑的会话。</Hint>
+              </Card>
+            )}
+            <Hint>请确认电脑上的 DSH 与桥接插件已启动，且局域网或公网远程连接可用。</Hint>
           </View>
         ) : null}
       </ScrollView>
@@ -749,6 +714,7 @@ export function CodexControlScreen() {
         disabled={!online || creatingSession || sending}
         bottomInset={BOTTOM_INSET}
       />
+      </KeyboardViewport>
 
       {/* Archive visibility filter (requirement 3) */}
       <ArchivedFilterSheet
@@ -846,7 +812,7 @@ export function CodexControlScreen() {
         brand={<BrandLockup size={17} />}
         title="DSH 控制台"
         subtitle="DeepSeek Harness 远程控制"
-        footer={<Text style={text(metrics.font.micro, { color: colors.textFaint, textAlign: "center" })}>DSH Mobile · v{appVersion ?? "0.2.1"}</Text>}
+        footer={<Text style={text(metrics.font.micro, { color: colors.textFaint, textAlign: "center" })}>Cetus · v{appVersion ?? "0.2.1"}</Text>}
       >
         <DrawerSectionLabel>已配对电脑</DrawerSectionLabel>
         {hosts.map((row) => {

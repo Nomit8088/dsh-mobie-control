@@ -2,7 +2,7 @@
  * Workspace group header for the home session list
  * (docs/handoff/2026-10-21-session-organization.md §4.2).
  *
- * The top bar keeps a single chip rail (全部 / 我的电脑 / 添加电脑); the workspace
+ * The top bar keeps a single chip rail (我的电脑 / 添加电脑); the workspace
  * switch moved onto each group's title row:
  *
  *   [▾/▸] [title · count] [path, truncated] [switch control]
