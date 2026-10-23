@@ -15,6 +15,7 @@ import { NeuSegmented, NeuSwitch } from "../ui/neu/controls.tsx";
 import { ChevronLeftIcon, ChevronRightIcon, DotIcon, LaptopIcon } from "../ui/codex/icons.tsx";
 import { AgentPresetSettings } from "../ui/codex/AgentPresetSettings.tsx";
 import { Badge, Card, text } from "../ui/codex/Primitives.tsx";
+import { DeviceToolsCard } from "../ui/codex/DeviceToolsCard.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_VERSION_FALLBACK } from "../version.ts";
@@ -164,6 +165,33 @@ export function SettingsScreen() {
               />
             </View>
           </Card>
+
+          {/* Device tool grants (protocol §5.12, D1 read-only set). Self-hides
+              when the build carries no device-tools seam. */}
+          <DeviceToolsCard />
+
+          {/* On-device assistant (需求③, D3): offline skills + optional cloud. */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="打开本机助手"
+            onPress={() => navigate({ name: "local_assistant" })}
+            style={({ pressed }) => [
+              {
+                padding: metrics.space.lg,
+                borderRadius: 14,
+                backgroundColor: colors.bgRow,
+                borderWidth: 1,
+                borderColor: colors.border,
+                gap: metrics.space.xs,
+              },
+              pressed ? { opacity: 0.75 } : null,
+            ]}
+          >
+            <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>本机助手</Text>
+            <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
+              不依赖电脑也能用：日程草稿、短信草稿、打开链接、找照片（离线可用，云端可选）
+            </Text>
+          </Pressable>
         </View>
 
         {/* About Section */}

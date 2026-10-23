@@ -14,6 +14,30 @@ import type { HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
 import type { DraftAttachment } from "../attachments/types.ts";
+import type { DeliverableCache } from "../preview/cache.ts";
+import type { DeviceToolState } from "../device/executor.ts";
+import type { FileGrant } from "../device/file-policy.ts";
+
+/** Device tool administration surface for the settings UI (protocol §5.12). */
+export interface DeviceToolsApi {
+  /** Platform per-tool states (permissions etc.). */
+  states(): Promise<DeviceToolState[]>;
+  /** Fire the system dialog for one android permission; state refreshes after. */
+  ensurePermission(permission: string): Promise<boolean>;
+  /** Record a grant on the bridge (the only grant entry point). */
+  grant(toolId: string, scope: string): Promise<void>;
+  /** Drop grants for one tool (or all when toolId is omitted). */
+  revoke(toolId?: string): Promise<void>;
+  /** Re-report capabilities to the current host (after grant/permission change). */
+  refresh(): Promise<void>;
+  /** SAF folder grants (D2, 需求① 读写分离): pick/read/release persisted trees. */
+  saf?: {
+    /** SAF picker; null when cancelled. `writable=false` clips the WRITE bit. */
+    pick(writable: boolean): Promise<FileGrant | null>;
+    release(grantId: string): Promise<void>;
+    grants(): Promise<FileGrant[]>;
+  };
+}
 
 /** Creates the per-session reducer (contracts/chat.ts). Implemented by src/chat. */
 export type ChatReducerFactory = (sessionId: string) => ChatReducer;
@@ -72,6 +96,36 @@ export interface AppDependencies {
    * unavailable instead of silently dropping the draft.
    */
   readAttachmentBytes?: (draft: DraftAttachment) => Promise<Uint8Array>;
+  /**
+   * Deliverable preview support (protocol §5.11 / S16): the LRU byte cache and
+   * its key hash. Absent in unit tests; the preview screen then reports
+   * "unavailable" instead of silently doing nothing.
+   */
+  deliverablePreview?: {
+    cache: DeliverableCache;
+    cacheKey: (material: string) => Promise<string>;
+  };
+  /**
+   * Device tool administration (protocol §5.12). Absent in unit tests; the
+   * settings section hides itself instead of showing dead buttons.
+   */
+  deviceTools?: DeviceToolsApi;
+  /**
+   * On-device assistant (需求③, D3): T0 offline skills + T2 cloud loop over
+   * the same skill table. Absent in unit tests.
+   */
+  localAssistant?: {
+    /** T0 offline routing (no model, no host). */
+    matchOffline(input: string): { skillId: string; title: string; summary: string; risk: string; args: Record<string, unknown> } | null;
+    /** Execute one T0 skill directly (confirmation handled by the UI). */
+    runSkill(skillId: string, args: Record<string, unknown>): Promise<unknown>;
+    /** True when a DeepSeek API key is stored. */
+    hasApiKey(): Promise<boolean>;
+    setApiKey(key: string): Promise<void>;
+    clearApiKey(): Promise<void>;
+    /** T2 cloud loop; confirmations surface through the callback. */
+    runCloud(input: string, confirm: (skillId: string, summary: string) => Promise<boolean>): Promise<{ text: string; toolCalls: number }>;
+  };
   /** Display-only version strings. */
   appVersion?: string;
   platform?: string;

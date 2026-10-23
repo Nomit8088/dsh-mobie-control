@@ -13,8 +13,10 @@ import { NeuButton } from "../ui/neu/buttons.tsx";
 import { NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
 import { ChatScreen } from "./ChatScreen.tsx";
 import { CodexControlScreen } from "./CodexControlScreen.tsx";
+import { FilePreviewScreen } from "./FilePreviewScreen.tsx";
 import { HostDetailScreen } from "./HostDetailScreen.tsx";
 import { HostSettingsScreen } from "./HostSettingsScreen.tsx";
+import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { PairScreen } from "./PairScreen.tsx";
 import { PendingCenterScreen } from "./PendingCenterScreen.tsx";
 import { SettingsScreen } from "./SettingsScreen.tsx";
@@ -85,6 +87,17 @@ export function AppNavigator() {
       return <HostSettingsScreen />;
     case "host_detail":
       return <HostDetailScreen hostId={route.hostId} />;
+    case "file_preview":
+      return (
+        <FilePreviewScreen
+          sessionId={route.sessionId}
+          seq={route.seq}
+          index={route.index}
+          {...(route.title === undefined ? {} : { title: route.title })}
+        />
+      );
+    case "local_assistant":
+      return <LocalAssistantScreen />;
     case "pair":
       return <PairScreen />;
     default: {

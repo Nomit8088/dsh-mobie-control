@@ -1,0 +1,90 @@
+/**
+ * DeepSeek API adapter for the T2 loop (ondevice-agent-runtime §3.2).
+ *
+ * Rules encoded here (verified against the official docs during research):
+ *  - `tool_choice` is always `auto`: `required`/named choices 400 while
+ *    thinking is on, and the loop never needs forcing;
+ *  - thinking disabled by default (`reasoning_effort: "none"`) — tool calls
+ *    and latency matter more than deliberation on a phone;
+ *  - the API key lives in the injected secure store under one key; it is
+ *    NEVER logged and never enters the JS bundle (`EXPO_PUBLIC_*` is banned).
+ *  - fetch is injected so tests run without a network.
+ */
+import type { ModelTurnRequest, ModelTurnResponse } from "./loop.ts";
+
+export const DEEPSEEK_API_KEY_SETTING = "dsh-mobile/agent/deepseek-key";
+
+export const DEEPSEEK_DEFAULTS = {
+  baseUrl: "https://api.deepseek.com",
+  model: "deepseek-chat",
+  timeoutMs: 60_000,
+} as const;
+
+export interface DeepSeekOptions {
+  apiKey: string;
+  baseUrl?: string;
+  model?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+interface ChatCompletionResponse {
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+      tool_calls?: Array<{ id?: string; type?: string; function?: { name?: string; arguments?: string } }>;
+    };
+  }>;
+  error?: { message?: string };
+}
+
+export function createDeepSeekModel(options: DeepSeekOptions) {
+  const baseUrl = options.baseUrl ?? DEEPSEEK_DEFAULTS.baseUrl;
+  const model = options.model ?? DEEPSEEK_DEFAULTS.model;
+  const doFetch = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEEPSEEK_DEFAULTS.timeoutMs;
+  return async function callModel(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await doFetch(baseUrl + "/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer " + options.apiKey },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          messages: request.messages.map((message) => ({
+            role: message.role,
+            content: message.content,
+            ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
+            ...(message.tool_call_id === undefined ? {} : { tool_call_id: message.tool_call_id }),
+          })),
+          ...(request.tools.length === 0 ? {} : { tools: request.tools, tool_choice: "auto" }),
+          reasoning_effort: "none",
+        }),
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        throw new Error("DeepSeek API " + String(response.status) + ": " + clamp(text, 200));
+      }
+      const parsed = JSON.parse(text) as ChatCompletionResponse;
+      const message = parsed.choices?.[0]?.message;
+      return {
+        ...(message?.content === undefined || message.content === null ? {} : { text: message.content }),
+        ...(message?.tool_calls === undefined
+          ? {}
+          : {
+              tool_calls: message.tool_calls
+                .filter((call) => call.function?.name !== undefined)
+                .map((call) => ({ name: call.function!.name!, arguments: call.function?.arguments ?? "{}" })),
+            }),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+function clamp(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, max) + "…";
+}

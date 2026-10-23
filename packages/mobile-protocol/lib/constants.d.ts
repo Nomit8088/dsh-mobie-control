@@ -19,6 +19,22 @@ export declare const DEFAULT_LIMITS: {
     readonly attachmentChunkBytes: number;
     readonly attachmentMaxCount: 6;
     readonly attachmentTtlMs: number;
+    /**
+     * Deliverable file reads (protocol §5.11). `fileReadChunkBytes` is the RAW
+     * byte count of one `file/read` window; its base64 form (~4/3) plus the JSON
+     * envelope must fit the 1 MiB outbound frame ceiling with headroom, so 256 KiB
+     * is the default cap. The relay path adds no tighter bound: the Gateway's WS
+     * payload limit is also 1 MiB (gateway/src/server.ts MAX_WS_PAYLOAD).
+     */
+    readonly fileReadChunkBytes: number;
+    /** Whole-file cap: a deliverable larger than this is refused, never truncated. */
+    readonly fileMaxBytes: number;
+    /** Above this a text deliverable is download-only (no JS renderer). */
+    readonly filePreviewMaxBytes: number;
+    /** Per-connection concurrent `file/read` windows (maxInFlight is not enforced anywhere). */
+    readonly fileReadMaxInFlight: 4;
+    /** Cap on one `file/list` response. */
+    readonly fileListMaxItems: 64;
 };
 export interface Limits {
     maxFrameBytes: number;
@@ -32,6 +48,11 @@ export interface Limits {
     attachmentChunkBytes: number;
     attachmentMaxCount: number;
     attachmentTtlMs: number;
+    fileReadChunkBytes: number;
+    fileMaxBytes: number;
+    filePreviewMaxBytes: number;
+    fileReadMaxInFlight: number;
+    fileListMaxItems: number;
 }
 /**
  * Capabilities the bridge advertises in hello_ok (intersection with client caps).
@@ -40,9 +61,13 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "session/settings/get", "session/settings/update", "session/list", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/assistantStream", "attachment", "pending/list", "approval", "question"];
+export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "session/settings/get", "session/settings/update", "session/list", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "device"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_ATTACHMENT: "attachment";
+/** Capability bit gating the deliverable file read surface (protocol §5.11). */
+export declare const CAP_FILE: "file";
+/** Capability bit gating the device tool channel (protocol §5.12). */
+export declare const CAP_DEVICE: "device";
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export declare const CAP_WORKSPACE_LIST: "workspace/list";
 /** WebSocket close codes reused as bye.code (protocol.md §2.8). */

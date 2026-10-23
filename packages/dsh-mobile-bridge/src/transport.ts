@@ -33,6 +33,9 @@ import {
   makeResError,
   parseInboundFrame,
   type BindingInfo,
+  type ClientResFrame,
+  type DeviceToolProgressFrame,
+  type DeviceToolResultFrame,
   type HelloFrame,
   type InboundFrame,
   type OutboundFrame,
@@ -74,6 +77,12 @@ export interface TransportCallbacks {
   onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
   onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
   onClose(connection: MobileConnection, code: number, reason: string): void;
+  /** Phone reply to a bridge→phone device req (§5.12); unused ids are ignored. */
+  onDeviceRes?(connection: MobileConnection, frame: ClientResFrame): void;
+  /** Final outcome of one dispatched device call (§5.12). */
+  onDeviceResult?(connection: MobileConnection, frame: DeviceToolResultFrame): void;
+  /** Optional progress frames; dropped silently when no handler is set. */
+  onDeviceProgress?(connection: MobileConnection, frame: DeviceToolProgressFrame): void;
 }
 
 const CHALLENGE_TIMEOUT_MS = 30_000;
@@ -219,6 +228,14 @@ export class MobileConnection {
         this.close(frame.code, frame.reason ?? "client bye", false);
       } else if (frame.t === "req") {
         await this.handleRequest(frame);
+      } else if (frame.t === "res") {
+        if (this.state !== "ready") throw new BridgeError("protocol/bad-frame", "res before hello");
+        this.transport.callbacks.onDeviceRes?.(this, frame);
+      } else if (frame.t === "device/tool/result") {
+        if (this.state !== "ready") throw new BridgeError("protocol/bad-frame", "device result before hello");
+        this.transport.callbacks.onDeviceResult?.(this, frame);
+      } else if (frame.t === "device/tool/progress") {
+        this.transport.callbacks.onDeviceProgress?.(this, frame);
       }
     } catch (error) {
       if (error instanceof BridgeError) this.closeWithError(error);

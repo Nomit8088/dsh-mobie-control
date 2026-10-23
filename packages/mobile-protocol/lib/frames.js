@@ -73,6 +73,43 @@ export function parseInboundFrame(text) {
         case "ping": {
             return { t: "ping", at: asInt(frame.at, "at") };
         }
+        case "res": {
+            // Phone reply to a bridge→phone device req (§5.12). Same shape as the
+            // bridge's own res frames; id must match an outstanding h_* request.
+            const id = asString(frame.id, "id");
+            if (!REQUEST_ID_PATTERN.test(id))
+                throw new BridgeError("protocol/bad-frame", "invalid request id");
+            if (frame.ok === true)
+                return { t: "res", id, ok: true, ...(frame.value === undefined ? {} : { value: frame.value }) };
+            if (frame.ok === false) {
+                const error = asRecord(frame.error, "error");
+                return { t: "res", id, ok: false, error: error };
+            }
+            throw new BridgeError("protocol/bad-frame", "res.ok must be a boolean");
+        }
+        case "device/tool/result": {
+            const result = {
+                t: "device/tool/result",
+                callId: asString(frame.callId, "callId"),
+                ok: frame.ok === true,
+                ...(frame.value === undefined ? {} : { value: frame.value }),
+                ...(frame.error === undefined ? {} : { error: asRecord(frame.error, "error") }),
+                ...(frame.durationMs === undefined ? {} : { durationMs: asInt(frame.durationMs, "durationMs") }),
+            };
+            if (!result.ok && result.error === undefined)
+                throw new BridgeError("protocol/bad-frame", "failed result must carry error");
+            return result;
+        }
+        case "device/tool/progress": {
+            return {
+                t: "device/tool/progress",
+                callId: asString(frame.callId, "callId"),
+                seq: asInt(frame.seq, "seq"),
+                ...(frame.phase === undefined ? {} : { phase: String(frame.phase) }),
+                ...(frame.done === undefined ? {} : { done: asInt(frame.done, "done") }),
+                ...(frame.total === undefined ? {} : { total: asInt(frame.total, "total") }),
+            };
+        }
         case "bye": {
             const code = asInt(frame.code, "code");
             const reason = frame.reason === undefined ? undefined : String(frame.reason);
@@ -126,6 +163,12 @@ export function makeInteractionClosed(input) {
 }
 export function makeBindingRevoked(input) {
     return { t: "binding/revoked", ...input };
+}
+export function makeDeviceToolCall(input) {
+    return { t: "req", method: "device/tool/call", ...input };
+}
+export function makeDeviceToolCancel(input) {
+    return { t: "req", method: "device/tool/cancel", ...input };
 }
 export function makeRelayChallenge(input) {
     return { t: "relay/challenge", v: PROTOCOL_VERSION, ...input };

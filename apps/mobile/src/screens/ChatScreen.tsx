@@ -11,12 +11,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
-import type { ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
+import type { ChatDeliverableView, ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, type PendingCard } from "../store/logic.ts";
 import {
   AssistantBubble,
+  DeliverableCard,
   NoticeBubble,
   StreamingBubble,
   ThinkingDetailSheet,
@@ -117,6 +118,8 @@ export function ChatScreen() {
   const loadingHistory = useAppStore((state) => state.loadingHistory);
 
   const leaveChat = useAppStore((state) => state.leaveChat);
+  const navigate = useAppStore((state) => state.navigate);
+  const fileCapability = useAppStore((state) => state.fileCapability);
   const loadOlderHistory = useAppStore((state) => state.loadOlderHistory);
   const sendChatMessage = useAppStore((state) => state.sendChatMessage);
   const stopCurrentSession = useAppStore((state) => state.stopCurrentSession);
@@ -405,7 +408,18 @@ export function ChatScreen() {
               );
             }
 
-            return <ChatItemView item={row.item} onOpenTool={setSelectedTool} avatarState={avatarState} />;
+            return (
+              <ChatItemView
+                item={row.item}
+                onOpenTool={setSelectedTool}
+                deliverableEnabled={fileCapability}
+                onOpenDeliverable={(file) => {
+                  if (activeSessionId === null) return;
+                  navigate({ name: "file_preview", sessionId: activeSessionId, seq: file.seq, index: file.index, title: file.name });
+                }}
+                avatarState={avatarState}
+              />
+            );
           }}
         />
 
@@ -562,10 +576,15 @@ export function ChatScreen() {
 function ChatItemView({
   item,
   onOpenTool,
+  onOpenDeliverable,
+  deliverableEnabled,
   avatarState,
 }: {
   item: ChatItem;
   onOpenTool: (tool: ChatToolItem) => void;
+  /** Opens the deliverable preview route; absent capability greys the cards out. */
+  onOpenDeliverable: (file: ChatDeliverableView) => void;
+  deliverableEnabled: boolean;
   /** Live agent state, shown as the reply's signature. */
   avatarState: AvatarState;
 }) {
@@ -586,6 +605,8 @@ function ChatItemView({
       return <ToolCallPill item={item as ChatToolItem} onPress={onOpenTool} />;
     case "notice":
       return <NoticeBubble content={item.text} />;
+    case "deliverable":
+      return <DeliverableCard files={item.files} enabled={deliverableEnabled} onOpen={onOpenDeliverable} />;
     case "unknown":
     default:
       return (

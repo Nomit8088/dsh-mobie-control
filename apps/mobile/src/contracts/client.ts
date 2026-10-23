@@ -195,6 +195,23 @@ export interface AppClient {
   subagentHistory?(args: MethodArgsMap["session/activity/history"]): Promise<MethodValueMap["session/activity/history"]>;
   jobOutput?(args: MethodArgsMap["session/job/output"]): Promise<MethodValueMap["session/job/output"]>;
   killJob?(args: MethodArgsMap["session/job/kill"]): Promise<MethodValueMap["session/job/kill"]>;
+  /**
+   * Deliverable file reads (protocol §5.11). All three require the host's
+   * `file` capability; callers must check `capabilities.includes("file")`
+   * first and hide the preview affordance instead of calling a dead method.
+   */
+  fileStat?(args: MethodArgsMap["file/stat"]): Promise<MethodValueMap["file/stat"]>;
+  fileRead?(args: MethodArgsMap["file/read"]): Promise<MethodValueMap["file/read"]>;
+  fileReadAbort?(args: MethodArgsMap["file/read/abort"]): Promise<MethodValueMap["file/read/abort"]>;
+  /**
+   * Device tool channel (protocol §5.12). Requires the `device` capability.
+   * The executor binding is bootstrap-owned; the report rides every connect.
+   */
+  deviceCapabilities?(args: MethodArgsMap["device/capabilities"]): Promise<MethodValueMap["device/capabilities"]>;
+  deviceGrant?(args: MethodArgsMap["device/grant"]): Promise<MethodValueMap["device/grant"]>;
+  deviceRevoke?(args: MethodArgsMap["device/revoke"]): Promise<MethodValueMap["device/revoke"]>;
+  /** Route one device-call outcome to the active connection (executor sink). */
+  sendDeviceResult?(input: { callId: string; ok: boolean; value?: unknown; error?: { code: string; message?: string; retryable?: boolean }; durationMs?: number }): void;
 
   /** Select + connect a host (disconnects the previous binding first). */
   connectHost(host: HostBinding): Promise<HelloOkFrame>;

@@ -31,7 +31,7 @@
  * throwing: a bad event must never crash the chat screen (protocol §6.2.1).
  */
 import type { RawSessionEvent } from "@dsh-mobile/protocol";
-import type { ChatAttachmentView } from "../contracts/chat.ts";
+import type { ChatAttachmentView, ChatDeliverableView } from "../contracts/chat.ts";
 
 /**
  * Suffix the P1 bridge appends to capped string leaves
@@ -64,7 +64,6 @@ const SILENT_EVENT_TYPES: ReadonlySet<string> = new Set([
   "approval/asked",
   "approval/decided",
   "approval/policy",
-  "deliverables/presented",
   "feedback/message-delete",
   "feedback/message-put",
   "feedback/record",
@@ -179,6 +178,55 @@ export function hasTruncationFlag(event: RawSessionEvent, truncated?: boolean): 
 /** True when a visible string carries the bridge's long-leaf truncation hint. */
 export function hasTruncationMarker(text: string | undefined): boolean {
   return typeof text === "string" && text.includes(TRUNCATION_MARKER);
+}
+
+/** Trailing path segment; the host may be Windows, so both separators count. */
+export function presentedBasename(path: string): string {
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return cut === -1 ? path : path.slice(cut + 1);
+}
+
+/** Lowercased extension without the dot; "" for none/leading-dot names. UI hint only. */
+export function presentedExt(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 ? "" : name.slice(dot + 1).toLowerCase();
+}
+
+/**
+ * Extract deliverable file views from one `deliverables/presented` payload
+ * (protocol §5.11). Validation mirrors the official Web client
+ * (`isPresentedData`/`isPresentedFile` in dsh-client-ui-deliverables): a
+ * malformed payload yields an empty array instead of a throw — a bad event must
+ * never crash the chat screen (protocol §6.2.1).
+ */
+export function extractPresentedFiles(data: unknown, seq: number): ChatDeliverableView[] {
+  const record = asRecord(data);
+  if (record === undefined) return [];
+  const turn = record.turn;
+  if (typeof turn !== "number" || !Number.isSafeInteger(turn) || turn < 1) return [];
+  const callId = asString(record.callId);
+  if (callId === undefined || callId.length === 0) return [];
+  const files = asArray(record.files);
+  if (files === undefined) return [];
+  const views: ChatDeliverableView[] = [];
+  files.forEach((file, index) => {
+    const entry = asRecord(file);
+    if (entry === undefined) return;
+    const path = asString(entry.path);
+    if (path === undefined || path.trim().length === 0) return;
+    const description = asString(entry.description);
+    if (entry.description !== undefined && description === undefined) return;
+    const name = presentedBasename(path);
+    views.push({
+      seq,
+      index,
+      path,
+      name,
+      ext: presentedExt(name),
+      ...(description === undefined ? {} : { description }),
+    });
+  });
+  return views;
 }
 
 /**

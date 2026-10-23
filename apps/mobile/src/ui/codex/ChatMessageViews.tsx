@@ -13,14 +13,14 @@
 import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 
-import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
+import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { formatByteSize } from "../../attachments/limits.ts";
 import { clampText, formatClock } from "../../store/logic.ts";
 import type { AvatarState } from "../brand/avatar-state.ts";
 import { ReplySignature } from "../brand/WhaleAvatar.tsx";
 import { parseMarkdownBlocks, summarizeToolArgs } from "./markdown.ts";
 import { CodexSheet } from "./Sheet.tsx";
-import { FileIcon, GalleryIcon, GearIcon, StopIcon } from "./icons.tsx";
+import { ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, StopIcon } from "./icons.tsx";
 import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
@@ -634,6 +634,120 @@ export function NoticeBubble({ content }: { content: string }) {
           {content}
         </Text>
       </View>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Deliverable Card (protocol §5.11, S16)
+// ---------------------------------------------------------------------------
+
+/** Above this count a multi-file presentation collapses behind an expander. */
+const COLLAPSED_PRESENTED_COUNT = 4;
+
+function deliverableSubtitle(file: ChatDeliverableView): string {
+  if (file.description !== undefined && file.description.trim().length > 0) return file.description;
+  return file.ext.length > 0 ? file.ext.toUpperCase() : "文件";
+}
+
+function DeliverableRow({
+  file,
+  enabled,
+  onOpen,
+}: {
+  file: ChatDeliverableView;
+  enabled: boolean;
+  onOpen: (file: ChatDeliverableView) => void;
+}) {
+  const colors = useCodexColors();
+  const iconColor = enabled ? colors.accent : colors.textTertiary;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`交付文件 ${file.name}，${deliverableSubtitle(file)}${enabled ? "，点击预览" : "，当前电脑不支持预览"}`}
+      accessibilityState={{ disabled: !enabled }}
+      disabled={!enabled}
+      onPress={() => onOpen(file)}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: metrics.space.md,
+        // ≥44dp touch target (style.md G4): the row itself is the target.
+        minHeight: 48,
+        paddingHorizontal: metrics.space.md,
+        paddingVertical: metrics.space.sm,
+        borderRadius: 10,
+        backgroundColor: pressed && enabled ? colors.bgRow : "transparent",
+      })}
+    >
+      <FileIcon size={20} color={iconColor} />
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text numberOfLines={1} ellipsizeMode="middle" style={text(metrics.font.body, { color: enabled ? colors.text : colors.textTertiary })}>
+          {file.name}
+        </Text>
+        <Text numberOfLines={1} style={text(metrics.font.tiny, { color: colors.textTertiary })}>
+          {deliverableSubtitle(file)}
+        </Text>
+      </View>
+      <ChevronRightIcon size={14} color={enabled ? colors.textSecondary : colors.textTertiary} />
+    </Pressable>
+  );
+}
+
+/**
+ * Agent-declared deliverables from one `deliverables/presented` event. The
+ * subtitle falls back to the UPPERCASED extension — the same rule the official
+ * Web card uses ("MD" is the extension, never a size; there is no size in the
+ * event). Coordinates ride on each file; the preview screen addresses the host
+ * exclusively by `{sessionId, seq, index}`.
+ */
+export function DeliverableCard({
+  files,
+  enabled,
+  onOpen,
+}: {
+  files: ChatDeliverableView[];
+  enabled: boolean;
+  onOpen: (file: ChatDeliverableView) => void;
+}) {
+  const colors = useCodexColors();
+  const [expanded, setExpanded] = useState(false);
+  if (files.length === 0) return null;
+  const visible = expanded ? files : files.slice(0, COLLAPSED_PRESENTED_COUNT);
+  const hidden = files.length - visible.length;
+  return (
+    <View style={{ alignSelf: "flex-start", maxWidth: "86%", marginVertical: metrics.space.xs }}>
+      <View
+        style={{
+          borderRadius: 12,
+          backgroundColor: colors.bgElevated,
+          borderWidth: 1,
+          borderColor: colors.border,
+          paddingVertical: metrics.space.xs,
+          overflow: "hidden",
+        }}
+      >
+        {visible.map((file) => (
+          <DeliverableRow key={`${String(file.seq)}:${String(file.index)}`} file={file} enabled={enabled} onOpen={onOpen} />
+        ))}
+        {hidden > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`展开其余 ${String(hidden)} 个交付文件`}
+            onPress={() => setExpanded(true)}
+            style={{ minHeight: 44, alignItems: "center", justifyContent: "center" }}
+          >
+            <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>
+              还有 {String(hidden)} 个文件 · 展开
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+      {enabled ? null : (
+        <Text style={[text(metrics.font.micro, { color: colors.textTertiary }), { marginTop: 4, marginLeft: 4 }]}>
+          这台电脑的 bridge 未提供文件预览能力，仅展示文件名
+        </Text>
+      )}
     </View>
   );
 }

@@ -221,7 +221,63 @@ export interface BindingRevokedFrame {
   at: number;
 }
 
-export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame;
+// ---------------------------------------------------------------------------
+// Device tool channel (protocol §5.12): the one bridge→phone RPC direction.
+// ---------------------------------------------------------------------------
+
+/** Phone→bridge reply to a bridge→phone `req` (id namespace `h_*`). */
+export type ClientResFrame = ResFrame;
+
+/** bridge→phone: dispatch one device tool call (protocol §5.12.3). */
+export interface DeviceToolCallArgs {
+  /** Bridge-minted idempotency key; retries with the same id return the recorded outcome. */
+  callId: string;
+  /** Tool id as reported via `device/capabilities` (e.g. `fs.read`). */
+  tool: string;
+  /** The authorization scope this call is being made under. */
+  scope?: string;
+  /** Tool-specific arguments; validated by the phone executor. */
+  args: Record<string, unknown>;
+  /** Relative deadline; the bridge also runs a fallback timer. */
+  deadlineMs: number;
+}
+
+export interface DeviceToolCallFrame {
+  t: "req";
+  id: string;
+  method: "device/tool/call";
+  args: DeviceToolCallArgs;
+}
+
+/** bridge→phone: best-effort cancellation of an in-flight call. */
+export interface DeviceToolCancelFrame {
+  t: "req";
+  id: string;
+  method: "device/tool/cancel";
+  args: { callId: string; reason?: string };
+}
+
+/** phone→bridge: final outcome of a dispatched call (exactly once per callId). */
+export interface DeviceToolResultFrame {
+  t: "device/tool/result";
+  callId: string;
+  ok: boolean;
+  value?: unknown;
+  error?: WireError;
+  durationMs?: number;
+}
+
+/** phone→bridge: optional progress for long calls (only when stream was allowed). */
+export interface DeviceToolProgressFrame {
+  t: "device/tool/progress";
+  callId: string;
+  seq: number;
+  phase?: string;
+  done?: number;
+  total?: number;
+}
+
+export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame;
 export type OutboundFrame =
   | ChallengeFrame
   | HelloOkFrame
@@ -235,7 +291,9 @@ export type OutboundFrame =
   | ApprovalRequestFrame
   | QuestionRequestFrame
   | InteractionClosedFrame
-  | BindingRevokedFrame;
+  | BindingRevokedFrame
+  | DeviceToolCallFrame
+  | DeviceToolCancelFrame;
 
 export function encodeFrame(frame: OutboundFrame | InboundFrame): string {
   return JSON.stringify(frame);
@@ -302,6 +360,40 @@ export function parseInboundFrame(text: string): InboundFrame {
     }
     case "ping": {
       return { t: "ping", at: asInt(frame.at, "at") };
+    }
+    case "res": {
+      // Phone reply to a bridge→phone device req (§5.12). Same shape as the
+      // bridge's own res frames; id must match an outstanding h_* request.
+      const id = asString(frame.id, "id");
+      if (!REQUEST_ID_PATTERN.test(id)) throw new BridgeError("protocol/bad-frame", "invalid request id");
+      if (frame.ok === true) return { t: "res", id, ok: true, ...(frame.value === undefined ? {} : { value: frame.value }) };
+      if (frame.ok === false) {
+        const error = asRecord(frame.error, "error");
+        return { t: "res", id, ok: false, error: error as unknown as WireError };
+      }
+      throw new BridgeError("protocol/bad-frame", "res.ok must be a boolean");
+    }
+    case "device/tool/result": {
+      const result: DeviceToolResultFrame = {
+        t: "device/tool/result",
+        callId: asString(frame.callId, "callId"),
+        ok: frame.ok === true,
+        ...(frame.value === undefined ? {} : { value: frame.value }),
+        ...(frame.error === undefined ? {} : { error: asRecord(frame.error, "error") as unknown as WireError }),
+        ...(frame.durationMs === undefined ? {} : { durationMs: asInt(frame.durationMs, "durationMs") }),
+      };
+      if (!result.ok && result.error === undefined) throw new BridgeError("protocol/bad-frame", "failed result must carry error");
+      return result;
+    }
+    case "device/tool/progress": {
+      return {
+        t: "device/tool/progress",
+        callId: asString(frame.callId, "callId"),
+        seq: asInt(frame.seq, "seq"),
+        ...(frame.phase === undefined ? {} : { phase: String(frame.phase) }),
+        ...(frame.done === undefined ? {} : { done: asInt(frame.done, "done") }),
+        ...(frame.total === undefined ? {} : { total: asInt(frame.total, "total") }),
+      };
     }
     case "bye": {
       const code = asInt(frame.code, "code");
@@ -371,6 +463,14 @@ export function makeInteractionClosed(input: Omit<InteractionClosedFrame, "t">):
 
 export function makeBindingRevoked(input: Omit<BindingRevokedFrame, "t">): BindingRevokedFrame {
   return { t: "binding/revoked", ...input };
+}
+
+export function makeDeviceToolCall(input: Omit<DeviceToolCallFrame, "t" | "method">): DeviceToolCallFrame {
+  return { t: "req", method: "device/tool/call", ...input };
+}
+
+export function makeDeviceToolCancel(input: Omit<DeviceToolCancelFrame, "t" | "method">): DeviceToolCancelFrame {
+  return { t: "req", method: "device/tool/cancel", ...input };
 }
 
 export interface RelayChallengeFrame {

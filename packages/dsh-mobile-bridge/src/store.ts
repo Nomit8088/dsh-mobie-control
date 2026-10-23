@@ -87,6 +87,30 @@ export interface StoreData {
    * the file it never wrote.
    */
   manualOrders?: Record<string, string[]>;
+  /**
+   * Device tool grants (protocol §5.12.4), keyed by grant id. The bridge is
+   * the authorization authority: the phone's `device/capabilities` report is
+   * advisory and cross-checked against this table. Absent in stores written
+   * before the device channel existed — readers treat it as "no grants".
+   */
+  deviceGrants?: Record<string, StoredDeviceGrant>;
+}
+
+/** One user-issued device scope authorization (bridge-side truth). */
+export interface StoredDeviceGrant {
+  grantId: string;
+  bindingId: string;
+  deviceId: string;
+  /** Tool class, e.g. `fs.read`, `media.search`, `calendar.read`. */
+  toolId: string;
+  /** Scope expression, e.g. `fs.read:/DCIM`. */
+  scope: string;
+  grantedAt: number;
+  /** Absent = until revoked. */
+  expiresAt?: number;
+  grantedBy: "phone" | "desktop";
+  /** Grant is void once the binding's epoch moves past this value. */
+  authEpoch: number;
 }
 
 export interface StoreOptions {

@@ -136,6 +136,31 @@ export interface DshMobileNativeApi {
   /** Rechecks SHA-256/size; permission settings may open with ERR_UPDATE_INSTALL_PERMISSION. */
   installUpdateApk(path: string): Promise<null>;
   clearUpdateFiles(): Promise<null>;
+
+  // ---- device tool kernel (protocol §5.12, src/device/executor.ts) --------------------
+  /** Per-tool platform states (fs roots, media/calendar permission). */
+  devicePermissionStates(): Promise<Array<{ id: string; v: number; state: string; granted?: string[] }>>;
+  /** Fires the system dialog for one android permission; JS re-reads states on resume. */
+  ensureDevicePermission(permission: string): Promise<boolean>;
+  deviceFsList(root: string, max: number): Promise<Array<{ name: string; kind: string; bytes?: number }>>;
+  deviceFsRead(path: string, offset: number, maxBytes: number): Promise<{ data: string; bytes: number; eof: boolean }>;
+  deviceFsWrite(path: string, dataBase64: string, append: boolean): Promise<{ bytes: number }>;
+  deviceMediaRecent(limit: number, days?: number): Promise<Array<Record<string, unknown>>>;
+  deviceCalendarUpcoming(days: number, max: number): Promise<Array<Record<string, unknown>>>;
+  // ---- SAF tree grants (D2, docs/protocol.md §5.12 / android research §1.2) ------------
+  /** Opens ACTION_OPEN_DOCUMENT_TREE; resolves the tree URI or null on cancel. */
+  safPickTree(): Promise<string | null>;
+  /** Persists the picked grant; writable=false clips the WRITE bit (读写分离). */
+  safPersistTree(treeUri: string, writable: boolean): Promise<boolean>;
+  /** Drops one persisted tree grant. */
+  safReleaseTree(treeUri: string): Promise<boolean>;
+  safListTree(treeUri: string): Promise<Array<{ documentUri: string; name: string; kind: string; bytes: number }>>;
+  safReadDocument(documentUri: string, offset: number, maxBytes: number): Promise<{ data: string; bytes: number; eof: boolean }>;
+  safWriteDocument(documentUri: string, dataBase64: string, append: boolean): Promise<{ bytes: number }>;
+  // ---- T0 deterministic skills (D3, src/agent/skills.ts) — zero-permission Intents ----
+  openCalendarDraft(title: string, beginMs?: number, endMs?: number, note?: string): Promise<boolean>;
+  openSmsDraft(phoneNumber: string, body: string): Promise<boolean>;
+  openDeepLink(url: string): Promise<boolean>;
 }
 
 export type DshMobileNativeEvents = {

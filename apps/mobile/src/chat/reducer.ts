@@ -60,6 +60,7 @@ import {
   createTextBuffers,
   extractAssistantText,
   extractCompactionSummary,
+  extractPresentedFiles,
   extractToolCall,
   extractToolResult,
   extractTurnCoordinates,
@@ -697,6 +698,15 @@ class ChatReducerImpl implements ChatReducer {
       }
       case "compaction/summary": {
         this.rememberCompactionSummary(event);
+        return;
+      }
+      case "deliverables/presented": {
+        // DSH `present` tool output (protocol §5.11): agent-declared files the
+        // user can open. Rendered as one deliverable card row per event.
+        const files = extractPresentedFiles(event.data, seq);
+        if (files.length > 0) {
+          this.upsertItem({ kind: "deliverable", id: "deliverable_" + seq, seq, time, files });
+        }
         return;
       }
       default: {

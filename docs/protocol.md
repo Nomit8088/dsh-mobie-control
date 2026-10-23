@@ -1301,6 +1301,137 @@ commit(uploadId) → UploadedAttachment { attachmentId, kind, name, mediaType?, 
 
 ---
 
+### 5.11 交付物文件读取（S16，主机→手机字节通道）
+
+DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presented` 持久事件声明给会话
+（payload `{turn, callId, files:[{path, description?}]}`，无 size/mediaType；`path` 为主机解析后的
+绝对路径）。本节定义手机按需取这些文件字节的通道。事件经既有订阅原样转发（§6.2），手机把它渲染为
+交付物卡片；取字节时**只发坐标**。
+
+#### 5.11.1 能力与限额
+
+- 能力位：`hello_ok.caps` 含 **`"file"`** 才可用。bridge 在 Host 未组合 `fs` 服务时**不**广告该位。
+- 限额（`hello_ok.limits`，服务端可收窄）：
+
+| limit | 默认 | 说明 |
+|---|---|---|
+| `fileReadChunkBytes` | 256 KiB（原始字节） | 单个 `file/read` 窗口上限；base64 后 ≈341 KiB，落在 1 MiB 出站帧上限内。中继路径无更小上限（Gateway WS payload 亦为 1 MiB） |
+| `fileMaxBytes` | 64 MiB | 单文件总大小上限，**超限拒绝而非截断** |
+| `filePreviewMaxBytes` | 8 MiB | 「可预览」判定阈值；超过仅下载 |
+| `fileReadMaxInFlight` | 4 | 每连接并发窗口数（`maxInFlight` 无传输层强制点，此处自管） |
+| `fileListMaxItems` | 64 | `file/list` 单次返回上限 |
+
+#### 5.11.2 方法
+
+四个方法全部**只读、幂等、无状态**——主机不保存任何下载会话；断线后手机凭 `(target, nextOffset)` 重发。
+
+- `file/list {sessionId, turnWindow?, maxItems?}` → `{sessionId, workspaceRoot?, items:[…], truncated}`
+  ——「本会话声明过哪些交付物」的权威投影。item 含坐标 `{seq, turn, callId, index}`、`name`、
+  `description?`、`bytes?`、`kind`、`previewable`、`inWorkspace`、`absent?`。
+- `file/stat {sessionId, target:{seq,index}, expectedVersion?}` → `{path, name, bytes?, version?,
+  modified?, previewable, kind, inWorkspace?, eof?}` —— `version` 不透明（`FsInfo.version`），
+  消费者只做相等性判断。`inWorkspace:false` 时手机必须先经用户确认才可下载（见 5.11.4）。
+- `file/read {sessionId, target:{seq,index}, offset?, length?, purpose?, expectedVersion?}` →
+  `{path, offset, data(base64), length, version?, bytes?, eof, kind}`
+  —— 规则：`length` 超限**拒绝不缩短**（`file/too-large`）；`purpose:"preview"` 遇 `kind:"binary"`
+  拒绝（`file/binary-unsupported`）；`expectedVersion` 不符 ⇒ `file/conflict`（不是 not-found）；
+  `kind` 由主机对首 4 KiB 的 NUL 采样判定，**不用扩展名**。
+- `file/read/abort {sessionId, target}` → `{}` —— 幂等 no-op：仅对同连接仍在途的窗口发起协作取消。
+
+#### 5.11.3 授权模型（声明即能力 + 坐标寻址）
+
+一个文件对某会话可读，**当且仅当**该会话持久事件日志存在一条 `deliverables/presented` 声明指向它。
+手机**永远只发坐标** `{sessionId, seq, index}`，路径 100% 由主机从自己的事件日志解析——路径注入在此
+形式上不存在。这与官方 Web 客户端的坐标寻址一致。**不复用 `attachment/*`**（那是方向相反的上传
+状态机，含 20 MiB/条与 64 MiB 全局暂存预算、30 分钟 TTL）。逐请求授权闸门（§8.3）在方法分发之前
+执行，`file/*` 自动继承吊销/epoch/lease 检查。
+
+#### 5.11.4 威胁模型与安全规则
+
+`present` 接受主机上任意可读文件（含工作区外，如 `/tmp`、Downloads）——「模型可单方面扩大可取文件
+集合」是既有 DSH 语义；但本通道把字节**跨设备传出**（比 Web 的本机打开高一级暴露），故：
+
+1. `file/stat` 返回 `inWorkspace`；手机对 `inWorkspace:false` 的交付物在首次下载前必须弹显式确认，
+   展示**完整主机路径**（非 basename、非模型描述）。
+2. 审计只记坐标、offset、字节数、结果与 out-of-workspace 标志；**永不记录内容**。
+3. 超限一律拒绝而非截断；文本渲染上限由手机自理（防 OOM）。
+
+#### 5.11.5 错误码
+
+`file/not-found`（坐标无对应声明或文件已消失；坐标形式下越权与不存在**故意不可区分**）、
+`file/outside-workspace`、`file/too-large`、`file/not-regular-file`、`file/binary-unsupported`、
+`file/conflict`（retryable）、`file/revoked`、`file/unavailable`。均不加入 `FATAL_CODES`：
+文件读失败是方法级错误，不关闭连接。
+
+---
+
+### 5.12 设备工具通道（D1：让 DSH 操作手机）
+
+方向与 §5.11 相反：DSH 侧经 bridge 注册 `device_*` 工具，执行体在手机上。
+**首个 bridge→手机的 `req` 方向**（协议此前所有 req 都是手机→bridge）。
+
+#### 5.12.1 能力位与上报
+
+- 能力位：`hello_ok.caps` 含 **`"device"`**；bridge 未组合 `tools` 服务时不广告。
+- 手机每次连接成功后**必须**上报 `device/capabilities`（req，手机→bridge）：
+  `{tools:[{id, v, granted?, state}]}`，`state ∈ granted|partial|denied|unavailable|unsupported`。
+  报告按连接代作废——重连后 bridge 在收到新报告前拒绝一切派发（`device/not-ready`）。
+- **自报不算授权**：bridge 以 `StoredDeviceGrant`（持久于 bridge store，含 `authEpoch`——
+  epoch 前进即作废）为真相；有效工具集 = 手机报告 ∩ bridge 授权 ∩ 逐请求鉴权。
+- 授权入口（D1 唯一）：`device/grant {toolId, scope, expiresAt?}` / `device/revoke {toolId?, scope?}`
+  （req，手机→bridge，由手机设置页的「设备工具授权」卡片发起）。桌面侧授予（`grantedBy:"desktop"`）预留给管理界面。
+
+#### 5.12.2 scope 语法（读写分离）
+
+`<tool-class>.<verb>:<target>`，如 `fs.read:/DCIM`、`media.search:*`、`calendar.read:*`。
+**`fs.read` 不蕴含 `fs.write`**（反之亦然）；写 scope 与写工具属 D2，本版本不注册。
+覆盖判定：精确相等、`*` 全量、或按分隔符的路径前缀（`/DCIM` 覆盖 `/DCIM/Camera/x.jpg`，
+**不**覆盖 `/DCIM-evil`）。
+
+#### 5.12.3 帧与方法
+
+| 名称 | 方向 | 形状 |
+|---|---|---|
+| `device/capabilities`（req） | 手机→bridge | §5.12.1；返回 `{accepted, effectiveTools}` |
+| `device/tools/list`（req） | 手机→bridge | 返回 `{grants:[StoredDeviceGrant]}` |
+| `device/grant` / `device/revoke`（req） | 手机→bridge | §5.12.1 |
+| `device/tool/call`（**req，反向**） | bridge→手机 | `{callId:"dc_*", tool, scope?, args, deadlineMs}`；手机回 `{t:"res", id, ok, value:{accepted:true,callId}}`（受理）或错误（快速拒绝）；最终结果以 `device/tool/result` 为准 |
+| `device/tool/cancel`（req，反向） | bridge→手机 | 尽力取消；手机仍必须回一条结果（`device/cancelled`）；幂等 |
+| `device/tool/result`（push） | 手机→bridge | `{callId, ok, value?|error?, durationMs?}`——**每 callId 恰好一条** |
+| `device/tool/progress`（push） | 手机→bridge | 可选进度 `{callId, seq, phase?, done?, total?}`；丢号不失败 |
+
+结果帧受 256 KiB 入站上限约束：单结果 ≤180 KiB（base64 后），超限报 `device/too-large`。
+
+#### 5.12.4 派发语义
+
+- `callId` 由 bridge 生成（`dc_*`），bridge 侧保留结果供传输层幂等重放；同 callId 不同参数 ⇒ `device/conflict`。
+- 超时：`deadlineMs`（默认 30s，上限 120s）内无结果 ⇒ bridge 发 cancel 并判 `device/timeout`；此后迟到的结果记审计但丢弃。
+- 断线：手机连接断开 ⇒ 该连接全部在途调用立即 `device/offline`；不承诺跨重连恢复。
+- 吊销：派发前 bridge 重跑 `checkConnectionAuthorization`（§8.3 同一实现）——吊销后的 binding 不可经本通道触达。
+- DSH 工具执行必须观察 `exec.signal`：模型取消 ⇒ `device/tool/cancel` + `device/cancelled`。
+
+#### 5.12.5 D1 工具集（只读）
+
+| DSH 工具名 | tool id | scope | 说明 |
+|---|---|---|---|
+| `device_fs_list` | `fs.list` | `fs.read:<root>` | 列目录（D1 仅应用自有目录，SAF 根 D2 引入） |
+| `device_fs_read` | `fs.read` | `fs.read:<prefix>` | 窗口读文件（≤180 KiB base64） |
+| `device_media_recent` | `media.search` | `media.search:*` | MediaStore 最近照片/视频元数据（`READ_MEDIA_*`） |
+| `device_calendar_upcoming` | `calendar.read` | `calendar.read:*` | 日程只读（`READ_CALENDAR`） |
+
+手机侧执行器**再次校验**路径必须落在内核允许根内（bridge 的 scope 只是建议）；权限缺失映射
+`device/permission-denied`。审计纪律同 §5.3：只记 id/字节数/decision，永不记内容。
+
+#### 5.12.6 错误码
+
+`device/not-ready`(可重试)、`device/unknown-tool`、`device/scope-not-granted`、
+`device/permission-denied`、`device/special-access-required`、`device/timeout`(可重试)、
+`device/cancelled`、`device/conflict`、`device/offline`(可重试)、`device/too-large`、
+`device/not-foreground`(可重试)、`device/user-rejected`、`device/revoked`、`device/unavailable`。
+均不加入 `FATAL_CODES`。
+
+---
+
 ## 6. 订阅、持久事件与 assistant 流
 
 ### 6.1 订阅生命周期

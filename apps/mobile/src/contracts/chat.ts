@@ -18,7 +18,27 @@ import type {
   SessionSnapshot,
 } from "@dsh-mobile/protocol";
 
-export type ChatItemKind = "user" | "assistant" | "tool" | "notice" | "unknown";
+export type ChatItemKind = "user" | "assistant" | "tool" | "notice" | "unknown" | "deliverable";
+
+/**
+ * One file declared by a durable `deliverables/presented` event (DSH `present`
+ * tool, protocol §5.11). The coordinates are the ONLY thing the App may send
+ * back to the host; `path` is display context the host resolved itself.
+ */
+export interface ChatDeliverableView {
+  /** Durable seq of the owning `deliverables/presented` event. */
+  seq: number;
+  /** Index inside that event's `files` array. */
+  index: number;
+  /** Host-resolved path, shown for context only; never used to build a request. */
+  path: string;
+  /** Display basename (trailing path segment, both separators honored). */
+  name: string;
+  /** Lowercased extension without the dot, "" when none. UI hint only. */
+  ext: string;
+  /** Model-supplied description, when present. */
+  description?: string;
+}
 
 /**
  * One attachment displayed on a durable user message (protocol §5.10).
@@ -52,7 +72,8 @@ export type ChatItem =
   | { kind: "assistant"; id: string; seq: number; time: number; text: string; truncated?: boolean }
   | ChatToolItem
   | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn" }
-  | { kind: "unknown"; id: string; seq: number; time: number; eventType: string };
+  | { kind: "unknown"; id: string; seq: number; time: number; eventType: string }
+  | { kind: "deliverable"; id: string; seq: number; time: number; files: ChatDeliverableView[] };
 
 /** Transient assistant stream row (not a durable message until committed). */
 export interface StreamingRow {

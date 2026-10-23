@@ -255,6 +255,44 @@ export interface MethodArgsMap {
   "attachment/chunk": { uploadId: string; index: number; data: string };
   "attachment/commit": { uploadId: string };
   "attachment/abort": { uploadId: string };
+  /**
+   * Deliverable file reads (protocol §5.11). The phone addresses files ONLY by
+   * `{sessionId, seq, index}` coordinates into `deliverables/presented`
+   * declarations; the host resolves paths from its own durable log, so the
+   * phone can never inject a path. All four are read-only and idempotent.
+   */
+  "file/list": { sessionId: string; turnWindow?: number; maxItems?: number };
+  "file/stat": { sessionId: string; target: DeliverableTarget; expectedVersion?: string };
+  "file/read": {
+    sessionId: string;
+    target: DeliverableTarget;
+    /** 0-based byte offset; defaults to 0. */
+    offset?: number;
+    /** Max raw bytes; defaults to and never exceeds `limits.fileReadChunkBytes`. */
+    length?: number;
+    /** `preview` refuses binary content; `download` (default) never does. */
+    purpose?: "preview" | "download";
+    /** Version from a prior `file/stat`; mismatch ⇒ `file/conflict`. */
+    expectedVersion?: string;
+  };
+  "file/read/abort": { sessionId: string; target: DeliverableTarget };
+  /**
+   * Device tool channel (protocol §5.12). `device/capabilities` MUST be sent
+   * after `hello` and before any tool call can be dispatched to this phone;
+   * the report is per connection generation — a reconnect invalidates it.
+   */
+  "device/capabilities": {
+    deviceName?: string;
+    androidSdk?: number;
+    appVersionCode?: number;
+    tools: DeviceCapabilityReport[];
+    foreground?: boolean;
+    doze?: string;
+  };
+  "device/tools/list": Record<string, never>;
+  /** Phone-initiated grant administration (the only grant entry point, §5.12.4). */
+  "device/grant": { toolId: string; scope: string; expiresAt?: number };
+  "device/revoke": { toolId?: string; scope?: string };
   "pending/list": Record<string, never>;
   "approval/respond": { pendingId: string; value: AnswerValue };
   "question/respond": { pendingId: string; answers: QuestionAnswerItem[] };
@@ -312,12 +350,124 @@ export type MethodValueMap = {
   "attachment/chunk": { received: number; nextIndex: number };
   "attachment/commit": UploadedAttachment;
   "attachment/abort": Record<string, never>;
+  "file/list": FileListValue;
+  "file/stat": FileStatValue;
+  "file/read": FileReadValue;
+  "file/read/abort": Record<string, never>;
+  "device/capabilities": { accepted: true; effectiveTools: DeviceEffectiveTool[] };
+  "device/tools/list": { grants: DeviceGrantInfo[] };
+  "device/grant": Record<string, never>;
+  "device/revoke": Record<string, never>;
   "pending/list": { revision: number; items: PendingItem[] };
   "approval/respond": RespondValue;
   "question/respond": RespondValue;
 }
 
 export type MobileMethod = keyof MethodArgsMap;
+
+/**
+ * Deliverable address form (protocol §5.11): the seq of one
+ * `deliverables/presented` durable event plus the index of one file in its
+ * `files` array. `seq`/`index` are only meaningful inside the request's
+ * `sessionId`. The phone never sends a path.
+ */
+export interface DeliverableTarget {
+  seq: number;
+  index: number;
+}
+
+/** Content classification from the host's own sampling, never from extensions. */
+export type DeliverableKind = "text" | "binary" | "unknown";
+
+export interface FileListItem {
+  seq: number;
+  turn: number;
+  callId: string;
+  index: number;
+  /** Host-resolved absolute path. Display context only; never sent back. */
+  path: string;
+  name: string;
+  description?: string;
+  previewable: boolean;
+  bytes?: number;
+  kind: DeliverableKind;
+  /** `ctx.fs.contains(workspaceRoot, target)` — the phone uses this for the out-of-workspace warning. */
+  inWorkspace: boolean;
+  /** Present when the declaration survives but the file no longer stats. */
+  absent?: boolean;
+}
+
+export interface FileListValue {
+  sessionId: string;
+  /** Session working directory when resolvable; absent otherwise. */
+  workspaceRoot?: string;
+  items: FileListItem[];
+  truncated: boolean;
+}
+
+export interface FileStatValue {
+  path: string;
+  name: string;
+  bytes?: number;
+  /** Opaque `FsInfo.version`; equality only, never interpret (upstream contract). */
+  version?: string;
+  /** Relative to `expectedVersion` when both are present. */
+  modified?: boolean;
+  previewable: boolean;
+  kind: DeliverableKind;
+  /** False for declarations outside the session workspace — the phone must confirm before download. */
+  inWorkspace?: boolean;
+  eof?: boolean;
+}
+
+export interface FileReadValue {
+  path: string;
+  offset: number;
+  /** Standard base64 (with padding) of the returned window. */
+  data: string;
+  /** Decoded byte count of `data`. */
+  length: number;
+  version?: string;
+  /** Total file size when the backend reports one. */
+  bytes?: number;
+  eof: boolean;
+  kind: DeliverableKind;
+}
+
+// ---------------------------------------------------------------------------
+// Device tool channel (protocol §5.12)
+// ---------------------------------------------------------------------------
+
+/** One tool's runtime state as the phone reports it (self-report, advisory). */
+export interface DeviceCapabilityReport {
+  /** Tool id, e.g. `fs.read`, `calendar.read`, `notify`. */
+  id: string;
+  /** Per-tool schema revision, for independent evolution. */
+  v: number;
+  /** Self-reported scopes; the bridge cross-checks against its own grant store. */
+  granted?: string[];
+  state: "granted" | "partial" | "denied" | "unavailable" | "unsupported";
+}
+
+/** Bridge-side verdict after intersecting phone report and stored grants. */
+export interface DeviceEffectiveTool {
+  id: string;
+  v: number;
+  scopes: string[];
+  state: DeviceCapabilityReport["state"];
+}
+
+/** One stored device grant (bridge is the authorization authority, §5.12.4). */
+export interface DeviceGrantInfo {
+  bindingId: string;
+  deviceId: string;
+  toolId: string;
+  scope: string;
+  grantedAt: number;
+  expiresAt?: number;
+  grantedBy: "phone" | "desktop";
+  authEpoch: number;
+}
 
 /**
  * `workspace/list` value (protocol §5.8.1). Read-only, re-read on every call —

@@ -41,6 +41,8 @@ import type {
 // Runtime helpers (not types): the update path verifies the manifest itself, so
 // these must be real imports or `verbatimModuleSyntax` erases them.
 import {
+  CAP_DEVICE,
+  CAP_FILE,
   UPDATE_SIGNING_PUBLIC_KEY,
   b64urlEncode,
   verifyApkUpdate,
@@ -174,7 +176,11 @@ export type ScreenRoute =
   | { name: "settings" }
   | { name: "host_settings" }
   | { name: "host_detail"; hostId: string }
-  | { name: "pair"; mode?: "scan" | "manual" };
+  | { name: "pair"; mode?: "scan" | "manual" }
+  /** Deliverable preview (protocol §5.11): coordinates only, never a path. */
+  | { name: "file_preview"; sessionId: string; seq: number; index: number; title?: string }
+  /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
+  | { name: "local_assistant" };
 
 // ---------------------------------------------------------------------------
 // State shape
@@ -324,6 +330,12 @@ export interface AppState extends SessionActivityState {
    * per-draft progress for the tray (keyed by DraftAttachment.localId).
    */
   attachmentCapability: boolean;
+  /** Deliverable preview (protocol §5.11): true only on a ready connection whose bridge advertised `file`. */
+  fileCapability: boolean;
+  /** Device tools (protocol §5.12): true only on a ready connection whose bridge advertised `device`. */
+  deviceCapability: boolean;
+  /** Raw dependency container, exposed for screens that need optional seams (e.g. the preview cache). */
+  deps: AppDependencies;
   attachmentLimits: AttachmentLimits;
   attachmentUploads: Record<string, AttachmentUploadState>;
 
@@ -499,6 +511,9 @@ const INITIAL_STATE: AppState = {
   sending: false,
   stopping: false,
   attachmentCapability: false,
+  fileCapability: false,
+  deviceCapability: false,
+  deps: undefined as unknown as AppDependencies,
   attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
   attachmentUploads: {},
   pending: {},
@@ -714,8 +729,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     function refreshAttachmentSurface(): void {
       const limits = deps.client.attachmentLimits ?? DEFAULT_ATTACHMENT_LIMITS;
       const caps = deps.client.capabilities;
-      const capability = get().phase.kind === "ready" && caps !== undefined && caps.includes("attachment");
-      set({ attachmentCapability: capability, attachmentLimits: { ...limits } });
+      const ready = get().phase.kind === "ready";
+      const capability = ready && caps !== undefined && caps.includes("attachment");
+      const fileCapability = ready && caps !== undefined && caps.includes(CAP_FILE);
+      const deviceCapability = ready && caps !== undefined && caps.includes(CAP_DEVICE);
+      set({ attachmentCapability: capability, attachmentLimits: { ...limits }, fileCapability, deviceCapability });
     }
 
     /**
@@ -1370,6 +1388,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     return {
       ...INITIAL_STATE,
+      deps,
       ...activity.actions,
 
       async init() {

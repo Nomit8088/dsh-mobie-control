@@ -19,6 +19,22 @@ export const DEFAULT_LIMITS = {
     attachmentChunkBytes: 96 * 1024,
     attachmentMaxCount: 6,
     attachmentTtlMs: 30 * 60_000,
+    /**
+     * Deliverable file reads (protocol §5.11). `fileReadChunkBytes` is the RAW
+     * byte count of one `file/read` window; its base64 form (~4/3) plus the JSON
+     * envelope must fit the 1 MiB outbound frame ceiling with headroom, so 256 KiB
+     * is the default cap. The relay path adds no tighter bound: the Gateway's WS
+     * payload limit is also 1 MiB (gateway/src/server.ts MAX_WS_PAYLOAD).
+     */
+    fileReadChunkBytes: 256 * 1024,
+    /** Whole-file cap: a deliverable larger than this is refused, never truncated. */
+    fileMaxBytes: 64 * 1024 * 1024,
+    /** Above this a text deliverable is download-only (no JS renderer). */
+    filePreviewMaxBytes: 8 * 1024 * 1024,
+    /** Per-connection concurrent `file/read` windows (maxInFlight is not enforced anywhere). */
+    fileReadMaxInFlight: 4,
+    /** Cap on one `file/list` response. */
+    fileListMaxItems: 64,
 };
 /**
  * Capabilities the bridge advertises in hello_ok (intersection with client caps).
@@ -66,9 +82,17 @@ export const BRIDGE_CAPABILITIES = [
     "pending/list",
     "approval",
     "question",
+    /** Deliverable file preview/download surface (protocol §5.11). */
+    "file",
+    /** Device tool channel (protocol §5.12): DSH tools executing on the phone. */
+    "device",
 ];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export const CAP_ATTACHMENT = "attachment";
+/** Capability bit gating the deliverable file read surface (protocol §5.11). */
+export const CAP_FILE = "file";
+/** Capability bit gating the device tool channel (protocol §5.12). */
+export const CAP_DEVICE = "device";
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export const CAP_WORKSPACE_LIST = "workspace/list";
 /** WebSocket close codes reused as bye.code (protocol.md §2.8). */

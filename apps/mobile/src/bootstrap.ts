@@ -14,15 +14,26 @@
  * to transports, frame types or the native module directly.
  */
 import type { AppClient, ClientEvents } from "./contracts/client.ts";
+import { Alert } from "react-native";
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge } from "./contracts/update.ts";
 import type { AppDependencies, RunSelfTestRow } from "./store/deps.ts";
 import { createChatReducer } from "./chat/index.ts";
 import { createAppClient, pairWithQr, createPairingApi } from "./protocol/index.ts";
 import { readAttachmentBytes } from "./attachments/picker.ts";
+import { DeliverableCache } from "./preview/cache.ts";
+import { createExpoCacheOps, deliverableCacheKey } from "./preview/expo-cache.ts";
+import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
+import { createNativeDeviceKernel } from "./device/native-kernel.ts";
+import { FilePolicyEngine, createFilePolicyStore, type FileGrant } from "./device/file-policy.ts";
+import { T0_SKILLS, matchSkillOffline, validateSkillArgs } from "./agent/skills.ts";
+import { runAgentTurn } from "./agent/loop.ts";
+import { DEEPSEEK_API_KEY_SETTING, createDeepSeekModel } from "./agent/deepseek.ts";
+import { createNativeSkillContext } from "./agent/context.ts";
 import { createHostStore } from "./store/host-store.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
 import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier } from "./native/index.ts";
+import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
 import { resolveAppVersion } from "./version.ts";
 
@@ -118,6 +129,73 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     logger,
   });
 
+  // Device tool channel (protocol §5.12): the executor runs bridge-dispatched
+  // calls against the native kernel and reports outcomes over the same socket.
+  const nativeModule = getNativeModule();
+  // L2 file policy (需求① 读写分离): SAF/appdir grants + write tickets.
+  const filePolicy = new FilePolicyEngine(createFilePolicyStore(settingsStore));
+  const writeGate: WriteGate = {
+    confirmWrite: (path, bytes) =>
+      new Promise<boolean>((resolve) => {
+        // Phone-side confirmation (plan §1.3 gate ④②): structured target —
+        // full path and byte count, never a model-written description.
+        Alert.alert("确认写入手机文件", path + "（" + String(bytes) + " 字节）", [
+          { text: "拒绝", style: "cancel", onPress: () => resolve(false) },
+          { text: "允许", style: "destructive", onPress: () => resolve(true) },
+        ]);
+      }),
+    resolveWrite: (path, bytes) => filePolicy.resolveWrite(path, bytes),
+    approveWrite: (grantId, targetPrefix) => filePolicy.approveWrite(grantId, targetPrefix),
+    consumeTicket: (ticketId, target) => filePolicy.consumeTicket(ticketId, target),
+  };
+  const deviceExecutor = new DeviceExecutor(
+    createNativeDeviceKernel(nativeModule),
+    { sendDeviceResult: (input) => client!.sendDeviceResult?.(input) },
+    (line) => console.log("[device] " + line),
+    writeGate,
+  );
+  (client as unknown as { deviceExecutor: unknown }).deviceExecutor = deviceExecutor;
+  const deviceTools = {
+    states: () => deviceExecutor.toolStates(),
+    ensurePermission: (permission: string) => nativeModule.ensureDevicePermission(permission),
+    grant: async (toolId: string, scope: string) => {
+      await client!.deviceGrant?.({ toolId, scope });
+    },
+    revoke: async (toolId?: string) => {
+      await client!.deviceRevoke?.(toolId === undefined ? {} : { toolId });
+    },
+    refresh: async () => {
+      const tools = await deviceExecutor.toolStates();
+      await client!.deviceCapabilities?.({ tools });
+    },
+    // SAF folder grants (D2): pick → persist (READ, or READ|WRITE when the
+    // user chose writable) → L2 grant. Read/write separation is clipped at the
+    // persist step, not trusted to the picker.
+    saf: {
+      pick: async (writable: boolean) => {
+        const treeUri = await nativeModule.safPickTree();
+        if (treeUri === null) return null;
+        await nativeModule.safPersistTree(treeUri, writable);
+        const label = decodeURIComponent(treeUri.split(":").pop() ?? "文件夹");
+        const grant = await filePolicy.addGrant({
+          displayName: label + (writable ? "（可写）" : "（只读）"),
+          treeUri,
+          mode: writable ? "rw" : "ro",
+          source: "saf",
+          expiresAt: null,
+        });
+        return grant;
+      },
+      release: async (grantId: string) => {
+        const grants = await filePolicy.listGrants();
+        const grant = grants.find((row) => row.grantId === grantId);
+        if (grant?.treeUri !== undefined) await nativeModule.safReleaseTree(grant.treeUri).catch(() => undefined);
+        await filePolicy.revokeGrant(grantId);
+      },
+      grants: () => filePolicy.listGrants(),
+    },
+  };
+
   const pairing = (() => {
     const base = createPairingApi();
     return {
@@ -143,6 +221,60 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     runSelfTest,
     // Only platform seam for attachments: the store stays React/Expo-free.
     readAttachmentBytes,
+    // Deliverable preview (protocol §5.11): platform seam for the byte cache.
+    deliverablePreview: {
+      cache: new DeliverableCache(createExpoCacheOps()),
+      cacheKey: deliverableCacheKey,
+    },
+    deviceTools,
+    // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
+    localAssistant: (() => {
+      const deviceKernel = createNativeDeviceKernel(nativeModule);
+      const skillContext = createNativeSkillContext(nativeModule, deviceKernel);
+      const skillsById = new Map(T0_SKILLS.map((skill) => [skill.id, skill]));
+      return {
+        matchOffline(input: string) {
+          const now = Date.now();
+          const match = matchSkillOffline(input, now);
+          if (match === null) return null;
+          return {
+            skillId: match.skill.id,
+            title: match.skill.title,
+            summary: match.skill.summarize(match.args),
+            risk: match.skill.risk,
+            args: match.args,
+          };
+        },
+        async runSkill(skillId: string, args: Record<string, unknown>) {
+          const skill = skillsById.get(skillId);
+          if (skill === undefined) throw new Error("未知技能 " + skillId);
+          const validation = validateSkillArgs(skill, args);
+          if (!validation.ok) throw new Error(validation.error);
+          return await skill.execute(args, skillContext);
+        },
+        async hasApiKey() {
+          return (await settingsStore.get(DEEPSEEK_API_KEY_SETTING)) !== null;
+        },
+        async setApiKey(key: string) {
+          await settingsStore.set(DEEPSEEK_API_KEY_SETTING, key.trim());
+        },
+        async clearApiKey() {
+          await settingsStore.delete(DEEPSEEK_API_KEY_SETTING);
+        },
+        async runCloud(input: string, confirm: (skillId: string, summary: string) => Promise<boolean>) {
+          const key = await settingsStore.get(DEEPSEEK_API_KEY_SETTING);
+          if (key === null) throw new Error("未配置 DeepSeek API 密钥");
+          const callModel = createDeepSeekModel({ apiKey: key });
+          return await runAgentTurn({
+            input,
+            skills: T0_SKILLS,
+            context: skillContext,
+            callModel,
+            confirm: async (skill, args) => confirm(skill.id, skill.summarize(args)),
+          });
+        },
+      };
+    })(),
     // APK self-update (docs/protocol.md §15): the store depends on the contract
     // only; a build without the native module reports "unsupported" instead of
     // offering a dead button.

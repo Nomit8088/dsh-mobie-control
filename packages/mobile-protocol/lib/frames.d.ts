@@ -233,8 +233,57 @@ export interface BindingRevokedFrame {
     reason: "device-revoked" | "binding-revoked" | "auth-epoch-changed";
     at: number;
 }
-export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame;
-export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame;
+/** Phone→bridge reply to a bridge→phone `req` (id namespace `h_*`). */
+export type ClientResFrame = ResFrame;
+/** bridge→phone: dispatch one device tool call (protocol §5.12.3). */
+export interface DeviceToolCallArgs {
+    /** Bridge-minted idempotency key; retries with the same id return the recorded outcome. */
+    callId: string;
+    /** Tool id as reported via `device/capabilities` (e.g. `fs.read`). */
+    tool: string;
+    /** The authorization scope this call is being made under. */
+    scope?: string;
+    /** Tool-specific arguments; validated by the phone executor. */
+    args: Record<string, unknown>;
+    /** Relative deadline; the bridge also runs a fallback timer. */
+    deadlineMs: number;
+}
+export interface DeviceToolCallFrame {
+    t: "req";
+    id: string;
+    method: "device/tool/call";
+    args: DeviceToolCallArgs;
+}
+/** bridge→phone: best-effort cancellation of an in-flight call. */
+export interface DeviceToolCancelFrame {
+    t: "req";
+    id: string;
+    method: "device/tool/cancel";
+    args: {
+        callId: string;
+        reason?: string;
+    };
+}
+/** phone→bridge: final outcome of a dispatched call (exactly once per callId). */
+export interface DeviceToolResultFrame {
+    t: "device/tool/result";
+    callId: string;
+    ok: boolean;
+    value?: unknown;
+    error?: WireError;
+    durationMs?: number;
+}
+/** phone→bridge: optional progress for long calls (only when stream was allowed). */
+export interface DeviceToolProgressFrame {
+    t: "device/tool/progress";
+    callId: string;
+    seq: number;
+    phase?: string;
+    done?: number;
+    total?: number;
+}
+export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame;
+export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame;
 export declare function encodeFrame(frame: OutboundFrame | InboundFrame): string;
 export declare function frameByteLength(text: string): number;
 /** Parse and validate one inbound client frame. */
@@ -254,6 +303,8 @@ export declare function makeApprovalFrame(input: Omit<ApprovalRequestFrame, "t">
 export declare function makeQuestionFrame(input: Omit<QuestionRequestFrame, "t">): QuestionRequestFrame;
 export declare function makeInteractionClosed(input: Omit<InteractionClosedFrame, "t">): InteractionClosedFrame;
 export declare function makeBindingRevoked(input: Omit<BindingRevokedFrame, "t">): BindingRevokedFrame;
+export declare function makeDeviceToolCall(input: Omit<DeviceToolCallFrame, "t" | "method">): DeviceToolCallFrame;
+export declare function makeDeviceToolCancel(input: Omit<DeviceToolCancelFrame, "t" | "method">): DeviceToolCancelFrame;
 export interface RelayChallengeFrame {
     t: "relay/challenge";
     v: typeof PROTOCOL_VERSION;

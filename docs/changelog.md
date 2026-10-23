@@ -6,6 +6,66 @@
 
 ---
 
+## 2026-10-24 · D5 交付物预览全链路（S16）：`file/*` 协议 + 卡片 + 预览页 + LRU 缓存
+
+- 触发：用户评审通过设备能力/交付物预览需求包（评审结论「有条件通过」），要求按建议修复后分阶段开发直至完成。
+- **协议（§5.11 新增）**：`file/list|stat|read|read/abort` 四个只读幂等方法 + 能力位 `"file"` +
+  限额（chunk 256 KiB / 单文件 64 MiB / 预览 8 MiB / 在途 4 / list 64）+ 9 个 `file/*` 错误码
+  （不进 FATAL_CODES）。授权模型为**声明即能力 + 坐标寻址**：手机只发 `{sessionId, seq, index}`，
+  路径由主机从自己的持久事件解析。
+- **bridge**：新模块 `files.ts`（`FileSystemLike` 结构化接口，不 import `@deepseek-ai/*`）；
+  坐标→`deliverables/presented` 声明解析（按 seq 精确页读）；NUL 采样 kind 判定（不用扩展名）；
+  超限拒绝不截断；`expectedVersion`→`file/conflict`；每连接窗口信号量（整个读体含采样都在内）；
+  协作 abort；`inWorkspace` 上报。接线 `bridge.ts` switch + 条件能力位 + 连接释放钩子。
+- **App**：`deliverables/presented` 移出静默表 → reducer 具名 case → 交付物卡片（>4 折叠、
+  大写扩展名副标题与 Web 对齐）→ `file_preview` 路由 → 预览页（stat→确认→窗口下载→缓存→
+  文本围栏降级渲染 / 二进制 `File.canPreview()/File.preview()` 交系统）。**威胁模型闸**：
+  `inWorkspace:false` 时弹显式确认展示完整主机路径。缓存键 `sha256(hostId+sessionId+seq+index+version)`，
+  256 MiB LRU，`.part` 未过三重弱校验（size+version+eof）不得转正。
+- **评审修复落档**：`file/stale`→`file/conflict`、`mediaTypeHint` 移除、64 MiB/20 MiB 双预算澄清、
+  host 调研 errors.ts 包路径更正（唯一实现于 `packages/mobile-protocol/src/errors.ts`）、
+  relay 帧上限（Gateway `MAX_WS_PAYLOAD=1 MiB`，评审核实）、U1/U4/U11 关闭。
+- 验证：typecheck（root+mobile）零错；bridge 206 例（+16 `files.test.mjs`）、App 520 例
+  （+15 `deliverables.test.mjs`）全绿。真机验收（V3 卡片/V7 抓帧/V11 离线/V13 能力门）待跑。
+
+---
+
+## 2026-10-24 · D1 设备工具通道（§5.12）：DSH 首次能操作手机（只读集）
+
+- 触发：同上（阶段 2/4）。
+- **协议（§5.12 新增）**：`device` 能力位；手机→bridge 的 `device/capabilities|tools/list|grant|revoke`
+  与 **首个 bridge→手机反向 req**（`device/tool/call|cancel`，受理走对称 `res`，终值走
+  `device/tool/result` push，可选 `progress`）；scope 语法 `<class>.<verb>:<target>` 含读写分离
+  与路径前缀判定；14 个 `device/*` 错误码。
+- **bridge**：新模块 `device-tools.ts`——在 Host `tools` 运行时注册 4 个只读 DSH 工具
+  （`device_fs_list/fs_read/media_recent/calendar_upcoming`，结构化定义不 import `@deepseek-ai/*`）；
+  `StoredDeviceGrant` 持久授权（含 authEpoch 失效）；派发前重跑逐请求鉴权；deadline/cancel/
+  offline 语义；结果帧 180 KiB 预算。transport 新增 res/result/progress 路由。
+- **手机**：连接层处理反向 req 并回 res/result；`DeviceExecutor`（根包含二次校验、参数钳制、
+  每 callId 恰一条结果、协作取消）+ 原生内核（应用目录文件读写窗口、MediaStore 相册元数据、
+  CalendarContract 日程；`READ_CALENDAR/READ_MEDIA_*` 权限入模块 Manifest）；连接即自动上报
+  capabilities；设置页新增「设备工具授权」卡片（D1 唯一授权入口：系统权限弹窗 + `device/grant` +
+  重报）。
+- 验证：typecheck 全绿；新增 `device-channel.test.mjs` 10 例（根包含/scope 前缀/幂等冲突/取消/
+  帧解析），全套 530+206+15 通过。真机验收（工具经 DSH 实调、权限弹窗、吊销即时性）待跑。
+
+---
+
+## 2026-10-24 · D2 读写分离落地 + D3 本机助手（需求①③收口）
+
+- **D2 写路径（需求①）**：
+  - App 侧 `FilePolicyEngine`（`src/device/file-policy.ts`）：两级模型——OS 授权（SAF 树/应用目录）是能力来源，策略引擎是使用许可；最长前缀 + **最严者胜**（同深度 ro 压 rw）；写操作必须持短时 `WriteTicket`（10 分钟 / 50 次上限，`needs-confirm → approve → consume` 状态机）；吊销连带作废票据；审计只记 decision/字节/目标，永不记内容。9 例单测。
+  - bridge 新增 `device_fs_write` 工具（fs.write scope）+ `tools/pre-execute {kind:'ask'}` DSH 审批挂点——**双层确认**：DSH 审批（结构化 reason）→ 手机本机 Alert（展示完整路径+字节数）。
+  - Kotlin SAF 内核：`safPickTree`（ACTION_OPEN_DOCUMENT_TREE）、`safPersistTree`（**只读授权在持久化时裁掉 WRITE 位**——读写分离的 OS 级落点）、`safReleaseTree/List/Read/Write`（DocumentsContract 直查，无新增依赖）、`deviceFsWrite`。
+  - 设置页授权卡扩展：文件夹授权（添加只读/可写/移除），授权即同步 bridge `device/grant` + 重报 capabilities。
+- **D3 本机助手（需求③）**：
+  - T0 确定性技能层（`src/agent/skills.ts`）：新建日程（ACTION_INSERT 零权限）、短信草稿（ACTION_SENDTO 零权限）、打开深链、找最近照片（复用 D1 内核）——**全部离线可用**，零 LLM；离线路由（关键词+宽松时间解析「18:30/明天 9 点」，失败不猜）。
+  - T2 云端直连（`src/agent/loop.ts` + `deepseek.ts`）：DeepSeek API tool-calling 循环——工具参数**必须过 schema 校验**（官方明示参数可能是非法 JSON），非法即回喂不执行；`external/write-local` 技能强制结构化确认卡；调用数与轮数有上限；thinking 关闭 + `tool_choice:auto`（规避 400 限制）；密钥仅存 secure store。模型调用注入式——11 例单测全部离线跑。
+  - `LocalAssistantScreen`（设置页入口）：T0 命中即执行 → 未命中回落云端（未配密钥则明示离线边界）；`ondevice-agent-runtime` 的「离线不假装能完成任务」落为 UI 三态。
+- 验证：typecheck（root+mobile）零错；mobile 555 例（+50）、bridge 206 例（+16）全绿。真机验收清单见 feature-matrix D 系列。
+
+---
+
 ## 2026-10-23 · Cetus 品牌改版、whale-maid 启动动画与「单状态卡」连接改版（0.3.0 / versionCode 3）
 
 - 触发：用户「帮我提交当前代码，并且同步合并远端未同步代码，解决冲突后推送到远端，app 打一个新的版本」。

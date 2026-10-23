@@ -40,6 +40,11 @@ import {
   type RelayChallengeFrame,
   type RelayHelloFrame,
   type RelayHelloOkFrame,
+  type DeviceToolCallArgs,
+  type DeviceToolCallFrame,
+  type DeviceToolCancelFrame,
+  type DeviceToolProgressFrame,
+  type DeviceToolResultFrame,
   type ErrorFrame,
   type EventFrame,
   type HelloFrame,
@@ -159,6 +164,14 @@ export interface ConnectionCallbacks {
   onClose?: (info: CloseInfo) => void;
   /** Raw server frames, for e2e/wire assertions (not used by the App UI). */
   onFrame?: (frame: ServerFrame) => void;
+  /**
+   * Bridge→phone device tool call (§5.12). `respond` acknowledges or fast-
+   * refuses the dispatch; the final outcome goes through
+   * {@link MobileProtocolConnection.sendDeviceResult} exactly once.
+   */
+  onDeviceCall?: (args: DeviceToolCallArgs, respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void) => void;
+  /** Best-effort cancellation of an in-flight device call (§5.12). */
+  onDeviceCancel?: (callId: string, reason?: string) => void;
 }
 
 export interface ConnectionOptions {
@@ -202,7 +215,9 @@ export type ServerFrame =
   | ApprovalRequestFrame
   | QuestionRequestFrame
   | InteractionClosedFrame
-  | BindingRevokedFrame;
+  | BindingRevokedFrame
+  | DeviceToolCallFrame
+  | DeviceToolCancelFrame;
 
 interface PendingRpc {
   method: string;
@@ -547,6 +562,9 @@ export class ProtocolConnection {
       case "binding/revoked":
         this.handleBindingRevoked(frame);
         return;
+      case "req":
+        this.handleDeviceReqFrame(frame as unknown as ReqFrame);
+        return;
       default: {
         // Unknown server frame types are tolerated for forward compatibility of
         // optional additions (§2.4); a newer bridge may add notification frames.
@@ -813,7 +831,7 @@ export class ProtocolConnection {
   // Socket lifecycle
   // -------------------------------------------------------------------------
 
-  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | { t: "ping"; at: number }): void {
+  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | ResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | { t: "ping"; at: number }): void {
     const socket = this.socket;
     if (socket === undefined || this.state === "closed") {
       throw new ClientProtocolError("transport/closed", "connection is not open", { retryable: true });
@@ -826,6 +844,69 @@ export class ProtocolConnection {
       });
     }
     socket.send(text);
+  }
+
+  // -------------------------------------------------------------------------
+  // Device tool channel (§5.12): the one bridge→phone RPC direction
+  // -------------------------------------------------------------------------
+
+  private handleDeviceReqFrame(frame: ReqFrame): void {
+    if (this.state !== "ready") {
+      this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: "protocol/not-authenticated", message: "device req before ready", retryable: false } });
+      return;
+    }
+    if (frame.method === "device/tool/call") {
+      const raw = frame.args as Record<string, unknown>;
+      if (!isNonEmptyString(raw.callId) || !isNonEmptyString(raw.tool)) {
+        this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: "protocol/args-invalid", message: "callId and tool are required", retryable: false } });
+        return;
+      }
+      const args: DeviceToolCallArgs = {
+        callId: raw.callId,
+        tool: raw.tool,
+        ...(isNonEmptyString(raw.scope) ? { scope: raw.scope } : {}),
+        args: isRecord(raw.args) ? raw.args : {},
+        ...(isSafeInteger(raw.deadlineMs) ? { deadlineMs: raw.deadlineMs } : { deadlineMs: 30_000 }),
+      };
+      const respond = (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }): void => {
+        try {
+          if (outcome.ok) {
+            this.sendFrame({ t: "res", id: frame.id, ok: true, value: outcome.value ?? { accepted: true, callId: args.callId } });
+          } else {
+            this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: outcome.code, message: outcome.message ?? "device call refused", retryable: false } });
+          }
+        } catch (error) {
+          this.log("device call respond failed: " + errorText(error));
+        }
+      };
+      try {
+        this.callbacks.onDeviceCall?.(args, respond);
+      } catch (error) {
+        respond({ ok: false, code: "internal/upstream-error", message: errorText(error) });
+      }
+      return;
+    }
+    if (frame.method === "device/tool/cancel") {
+      const callId = frame.args.callId;
+      if (isNonEmptyString(callId)) this.callbacks.onDeviceCancel?.(callId, typeof frame.args.reason === "string" ? frame.args.reason : undefined);
+      this.sendFrame({ t: "res", id: frame.id, ok: true, value: {} });
+      return;
+    }
+    this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: "protocol/unknown-method", message: "unsupported device method " + frame.method, retryable: false } });
+  }
+
+  /** Final outcome of one dispatched device call; exactly once per callId. */
+  sendDeviceResult(input: Omit<DeviceToolResultFrame, "t">): void {
+    this.sendFrame({ t: "device/tool/result", ...input });
+  }
+
+  /** Optional progress for long-running device calls. */
+  sendDeviceProgress(input: Omit<DeviceToolProgressFrame, "t">): void {
+    try {
+      this.sendFrame({ t: "device/tool/progress", ...input });
+    } catch {
+      // Progress is advisory; a failed send must never fail the call.
+    }
   }
 
   private handleSocketClose(code: number, reason: string): void {

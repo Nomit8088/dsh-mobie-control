@@ -15,6 +15,7 @@
  */
 import {
   CAP_ATTACHMENT,
+  CAP_DEVICE,
   b64urlEncode,
   base64Encode,
   type AnswerValue,
@@ -22,6 +23,7 @@ import {
   type AssistantFrame,
   type BindingRevokedFrame,
   type ByeFrame,
+  type DeviceToolCallArgs,
   type EventFrame,
   type HelloOkFrame,
   type InteractionClosedFrame,
@@ -683,6 +685,8 @@ export class AppClientImpl implements AppClient {
         },
         onInteractionClosed: (frame) => this.handleInteractionClosed(connection, frame),
         onBindingRevoked: (frame) => this.handleBindingRevoked(connection, frame),
+        onDeviceCall: (args, respond) => this.handleDeviceCall(args, respond),
+        onDeviceCancel: (callId) => this.deviceExecutor?.cancel(callId),
         onBye: (frame) => this.handleBye(connection, frame),
         onResyncRequired: (sessionId, reason) => this.handleResyncRequired(connection, sessionId, reason),
         onAssistantRebaseline: (sessionId, attemptId, reason) =>
@@ -710,6 +714,10 @@ export class AppClientImpl implements AppClient {
       } else {
         this.setPhase(this.readyPhase(connection));
       }
+      // Device channel (§5.12): the capability report is per connection
+      // generation, so it rides every fresh connect — the bridge refuses
+      // dispatches until it has one.
+      void this.reportDeviceCapabilities(connection);
       void this.persistLastSeen(host.hostId);
       this.log(
         "connected to " + host.hostId + " generation=" + String(hello.generation) + " transport=" + transportKind,
@@ -1301,6 +1309,85 @@ export class AppClientImpl implements AppClient {
   async killJob(args: MethodArgsMap["session/job/kill"]): Promise<MethodValueMap["session/job/kill"]> {
     // Cancellation is admitted once; never auto-retry an ambiguous response.
     return this.activityConnection("session/job/kill").rpc("session/job/kill", args);
+  }
+
+  async fileStat(args: MethodArgsMap["file/stat"]): Promise<MethodValueMap["file/stat"]> {
+    return this.requireConnection().rpc("file/stat", args);
+  }
+
+  async fileRead(args: MethodArgsMap["file/read"]): Promise<MethodValueMap["file/read"]> {
+    // A window is bounded disk I/O over a pinned socket; 30s leaves room for
+    // relay latency without inviting an hour-long hang.
+    return this.requireConnection().rpc("file/read", args, 30_000);
+  }
+
+  async fileReadAbort(args: MethodArgsMap["file/read/abort"]): Promise<MethodValueMap["file/read/abort"]> {
+    // Idempotent cooperative no-op on the host; never auto-retried.
+    return this.requireConnection().rpc("file/read/abort", args);
+  }
+
+  /**
+   * Device tool execution seam (§5.12): bound by bootstrap to the
+   * DeviceExecutor over the native kernel. Absent ⇒ dispatched device calls
+   * are refused with device/unavailable instead of silently dropping.
+   */
+  deviceExecutor: { handle(args: { callId: string; tool: string; args: Record<string, unknown>; deadlineMs?: number }, respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void): Promise<void>; cancel(callId: string): void; toolStates(): Promise<Array<{ id: string; v: number; state: "granted" | "partial" | "denied" | "unavailable" | "unsupported"; granted?: string[] }>> } | null = null;
+
+  private handleDeviceCall(
+    args: DeviceToolCallArgs,
+    respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void,
+  ): void {
+    const executor = this.deviceExecutor;
+    if (executor === null) {
+      respond({ ok: false, code: "device/unavailable", message: "此构建未启用设备工具" });
+      return;
+    }
+    void executor.handle(args, respond).catch((error: unknown) => {
+      this.log("device call failed: " + (error instanceof Error ? error.message : String(error)));
+    });
+  }
+
+  /** Final device-call outcome for the active connection (executor sink). */
+  sendDeviceResult(input: { callId: string; ok: boolean; value?: unknown; error?: { code: string; message?: string; retryable?: boolean }; durationMs?: number }): void {
+    try {
+      this.connection?.sendDeviceResult({
+        callId: input.callId,
+        ok: input.ok,
+        ...(input.value === undefined ? {} : { value: input.value }),
+        ...(input.error === undefined
+          ? {}
+          : { error: { code: input.error.code, message: input.error.message ?? input.error.code, retryable: input.error.retryable ?? false } }),
+        ...(input.durationMs === undefined ? {} : { durationMs: input.durationMs }),
+      });
+    } catch (error) {
+      this.log("device result send failed: " + (error instanceof Error ? error.message : String(error)));
+    }
+  }
+
+  private async reportDeviceCapabilities(connection: ProtocolConnection): Promise<void> {
+    const executor = this.deviceExecutor;
+    if (executor === null) return;
+    const caps = connection.hello?.caps;
+    if (caps === undefined || !caps.includes(CAP_DEVICE)) return;
+    try {
+      const tools = await executor.toolStates();
+      await connection.rpc("device/capabilities", { tools });
+    } catch (error) {
+      this.log("device/capabilities report failed: " + (error instanceof Error ? error.message : String(error)));
+    }
+  }
+
+  /** Report per-tool platform states; the bridge intersects with its grants. */
+  async deviceCapabilities(args: MethodArgsMap["device/capabilities"]): Promise<MethodValueMap["device/capabilities"]> {
+    return this.requireConnection().rpc("device/capabilities", args);
+  }
+
+  async deviceGrant(args: MethodArgsMap["device/grant"]): Promise<MethodValueMap["device/grant"]> {
+    return this.requireConnection().rpc("device/grant", args);
+  }
+
+  async deviceRevoke(args: MethodArgsMap["device/revoke"]): Promise<MethodValueMap["device/revoke"]> {
+    return this.requireConnection().rpc("device/revoke", args);
   }
 
   async createSession(options: CreateSessionOptions = {}): Promise<CreateSessionResult> {

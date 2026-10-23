@@ -1,0 +1,430 @@
+/**
+ * Deliverable file reads (protocol §5.11): resolves `deliverables/presented`
+ * coordinates `{sessionId, seq, index}` against the session's durable log and
+ * serves bounded byte windows through the Host `fs` service.
+ *
+ * Design constraints (docs/research/file-preview-host.md):
+ *  - State-free: the host keeps no download sessions; reconnects resume by
+ *    re-sending `(offset, length)`. `file/read/abort` is therefore a
+ *    cooperative no-op that only aborts reads still in flight.
+ *  - Declaration-is-capability: a file is readable iff this session's durable
+ *    log carries a `deliverables/presented` declaration for it. The phone
+ *    never supplies a path, so path injection cannot occur. `inWorkspace` is
+ *    reported (not enforced) so the phone can warn on out-of-workspace
+ *    deliverables — the amplification of shipping host bytes across the wire
+ *    is a different exposure class from the Web's local open.
+ *  - Refuse, never truncate: an over-limit `length` or whole file fails with
+ *    `file/too-large`; a clipped window would read as a complete one.
+ *  - `maxInFlight` is defined but enforced nowhere in the transport, so this
+ *    service keeps its own per-connection window cap.
+ */
+import {
+  BridgeError,
+  DEFAULT_LIMITS,
+  type DeliverableKind,
+  type DeliverableTarget,
+  type FileListItem,
+  type FileListValue,
+  type FileReadValue,
+  type FileStatValue,
+  type SessionRecord,
+} from "@dsh-mobile/protocol";
+import type { SessionService } from "./sessions.ts";
+
+/**
+ * Structural view of the DSH Host `fs` service. We intentionally do not import
+ * `@deepseek-ai/*` packages by name: the bridge must keep loading on DSH
+ * versions whose type layout differs, and only the shape used here is required
+ * (same discipline as `FileUploadsLike` in attachments.ts). `FsTargetLike` is
+ * opaque on purpose — the upstream contract forbids parsing target keys.
+ */
+export interface FsTargetLike {
+  readonly __fsTarget: unique symbol;
+}
+
+export interface FsInfoLike {
+  version?: unknown;
+  type?: string;
+  size?: number;
+}
+
+export interface FsPathInfoLike {
+  version?: unknown;
+  type?: string;
+  size?: number;
+}
+
+export interface FileSystemLike {
+  resolve(path: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<FsTargetLike>;
+  processPath(target: FsTargetLike): string;
+  contains(parent: FsTargetLike, child: FsTargetLike): boolean;
+  stat(target: FsTargetLike, signal?: AbortSignal): Promise<FsInfoLike | undefined>;
+  readByteRange(target: FsTargetLike, range: { offset: number; length: number }, signal?: AbortSignal): Promise<Uint8Array>;
+}
+
+/** Identity every file operation is scoped to (protocol §5.11.2). */
+export interface FileScope {
+  deviceId: string;
+  bindingId: string;
+}
+
+export interface FileLimits {
+  chunkBytes: number;
+  maxBytes: number;
+  previewMaxBytes: number;
+  maxInFlight: number;
+  listMaxItems: number;
+}
+
+export interface FileServiceOptions {
+  fs: FileSystemLike;
+  sessions: SessionService;
+  limits?: Partial<FileLimits>;
+  /** Diagnostics only: coordinates and byte counts, never payload bytes or full paths. */
+  log?: (level: "info" | "warn" | "error", message: string) => void;
+}
+
+/** Mirrors `dsh-fs-local`'s binary heuristic: a NUL in the leading sample ⇒ binary. */
+const BINARY_SAMPLE_BYTES = 4096;
+/** Bounds the backwards scan behind `file/list` so one call cannot walk forever. */
+const MAX_LIST_PAGES = 10;
+const LIST_PAGE_MESSAGES = 200;
+
+interface ResolvedDeclaration {
+  path: string;
+  turn: number;
+  callId: string;
+  index: number;
+  seq: number;
+}
+
+/** FIFO semaphore keyed by connection id; the window cap is a resource guard, not a security invariant. */
+class WindowSemaphore {
+  private readonly counts = new Map<string, number>();
+  private readonly waiters = new Map<string, Array<() => void>>();
+  private readonly max: number;
+
+  constructor(max: number) {
+    this.max = max;
+  }
+
+  async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    while ((this.counts.get(key) ?? 0) >= this.max) {
+      const queue = this.waiters.get(key) ?? [];
+      this.waiters.set(key, queue);
+      await new Promise<void>((resolve) => queue.push(resolve));
+    }
+    this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const next = (this.counts.get(key) ?? 1) - 1;
+      if (next <= 0) this.counts.delete(key);
+      else this.counts.set(key, next);
+      this.waiters.get(key)?.shift()?.();
+    }
+  }
+
+  /** Drop waiter state for a gone connection; counts settle as their reads finish. */
+  forget(key: string): void {
+    this.waiters.delete(key);
+  }
+}
+
+/** Same validation shape as the official Web client (client.js isPresentedData/isPresentedFile). */
+function isPresentedFile(value: unknown): value is { path: string; description?: string } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const { path, description } = value as { path?: unknown; description?: unknown };
+  return typeof path === "string" && path.trim().length > 0 && (description === undefined || typeof description === "string");
+}
+
+function isPresentedData(value: unknown): value is { turn: number; callId: string; files: unknown[] } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const { turn, callId, files } = value as { turn?: unknown; callId?: unknown; files?: unknown };
+  return typeof turn === "number" && Number.isSafeInteger(turn) && turn >= 1 && typeof callId === "string" && callId.length > 0 && Array.isArray(files);
+}
+
+/** Trailing path segment; the host may be Windows, so both separators count. */
+export function basenameOf(path: string): string {
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return cut === -1 ? path : path.slice(cut + 1);
+}
+
+export class FileService {
+  readonly available: boolean;
+
+  private readonly fs: FileSystemLike;
+  private readonly sessions: SessionService;
+  private readonly limits: FileLimits;
+  private readonly log: FileServiceOptions["log"];
+  private readonly windows: WindowSemaphore;
+  /** Cooperative abort handles for reads still in flight, keyed by connection + coordinates. */
+  private readonly activeReads = new Map<string, AbortController>();
+
+  constructor(options: FileServiceOptions) {
+    this.fs = options.fs;
+    this.sessions = options.sessions;
+    this.limits = {
+      chunkBytes: options.limits?.chunkBytes ?? DEFAULT_LIMITS.fileReadChunkBytes,
+      maxBytes: options.limits?.maxBytes ?? DEFAULT_LIMITS.fileMaxBytes,
+      previewMaxBytes: options.limits?.previewMaxBytes ?? DEFAULT_LIMITS.filePreviewMaxBytes,
+      maxInFlight: options.limits?.maxInFlight ?? DEFAULT_LIMITS.fileReadMaxInFlight,
+      listMaxItems: options.limits?.listMaxItems ?? DEFAULT_LIMITS.fileListMaxItems,
+    };
+    this.log = options.log;
+    this.available = true;
+    this.windows = new WindowSemaphore(this.limits.maxInFlight);
+  }
+
+  async list(scope: FileScope, args: { sessionId: string; turnWindow?: number; maxItems?: number }): Promise<FileListValue> {
+    assertFileScope(scope);
+    const sessionId = args.sessionId;
+    const maxItems = clampInt(args.maxItems ?? this.limits.listMaxItems, 1, this.limits.listMaxItems, "maxItems");
+    const workspaceRoot = await this.workspaceRootOf(sessionId);
+    const declarations: Array<ResolvedDeclaration & { description?: string }> = [];
+    let truncated = false;
+    let beforeSeq: number | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+      const value = await this.sessions.page({ sessionId, throughSeq: 0, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+      const presented = value.records.filter((record) => record.event.type === "deliverables/presented");
+      for (const record of presented) {
+        const data = record.event.data;
+        if (!isPresentedData(data)) continue;
+        if (args.turnWindow !== undefined && data.turn < args.turnWindow) continue;
+        data.files.forEach((file, index) => {
+          if (declarations.length >= maxItems) return;
+          if (isPresentedFile(file)) {
+            declarations.push({ path: file.path, description: file.description, turn: data.turn, callId: data.callId, index, seq: record.event.seq });
+          }
+        });
+      }
+      if (declarations.length >= maxItems || !value.hasMore) break;
+      const oldest = value.records[0]?.event.seq;
+      if (oldest === undefined || value.records.length === 0) break;
+      beforeSeq = oldest;
+    }
+    if (declarations.length >= maxItems) truncated = true;
+    // Keep the newest declaration per path: later turns re-presenting the same
+    // file supersede older cards.
+    const byPath = new Map<string, ResolvedDeclaration & { description?: string }>();
+    for (const declaration of declarations) {
+      byPath.set(declaration.path, declaration);
+    }
+    const items: FileListItem[] = [];
+    for (const declaration of byPath.values()) {
+      const item = await this.itemFor(sessionId, workspaceRoot, declaration);
+      items.push(item);
+      if (items.length >= maxItems) break;
+    }
+    return { sessionId, ...(workspaceRoot === undefined ? {} : { workspaceRoot }), items, truncated };
+  }
+
+  async stat(scope: FileScope, args: { sessionId: string; target: DeliverableTarget; expectedVersion?: string }): Promise<FileStatValue> {
+    assertFileScope(scope);
+    const declaration = await this.declarationAt(args.sessionId, args.target);
+    const resolved = await this.resolveDeclared(args.sessionId, declaration.path);
+    const info = await this.fs.stat(resolved.target, undefined);
+    if (info === undefined) throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
+    if (info.type !== "file") throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
+    const kind = await this.detectKind(resolved.target, info);
+    const version = versionString(info.version);
+    const bytes = info.size;
+    return {
+      path: resolved.displayPath,
+      name: basenameOf(resolved.displayPath),
+      ...(bytes === undefined ? {} : { bytes }),
+      ...(version === undefined ? {} : { version }),
+      ...(args.expectedVersion !== undefined && version !== undefined ? { modified: args.expectedVersion !== version } : {}),
+      previewable: kind === "text" && (bytes ?? 0) <= this.limits.previewMaxBytes,
+      kind,
+      ...(resolved.inWorkspace === undefined ? {} : { inWorkspace: resolved.inWorkspace }),
+      ...(bytes === undefined ? {} : { eof: true }),
+    };
+  }
+
+  async read(
+    scope: FileScope,
+    connectionKey: string,
+    args: {
+      sessionId: string;
+      target: DeliverableTarget;
+      offset?: number;
+      length?: number;
+      purpose?: "preview" | "download";
+      expectedVersion?: string;
+    },
+  ): Promise<FileReadValue> {
+    assertFileScope(scope);
+    const offset = args.offset ?? 0;
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new BridgeError("protocol/args-invalid", "offset must be a non-negative integer");
+    const length = args.length ?? this.limits.chunkBytes;
+    if (!Number.isSafeInteger(length) || length <= 0) throw new BridgeError("protocol/args-invalid", "length must be a positive integer");
+    if (length > this.limits.chunkBytes) {
+      // Refuse, never shorten: a silently clipped window reads as the whole file.
+      throw new BridgeError("file/too-large", "length exceeds fileReadChunkBytes", { limit: this.limits.chunkBytes });
+    }
+    if (!Number.isSafeInteger(offset + length)) throw new BridgeError("protocol/args-invalid", "offset + length must be a safe integer");
+    const purpose = args.purpose ?? "download";
+    const abortKey = connectionKey + ":" + args.sessionId + ":" + args.target.seq + ":" + args.target.index;
+    const controller = new AbortController();
+    this.activeReads.set(abortKey, controller);
+    try {
+      // The whole read — resolve, stat, kind sampling and the window — runs
+      // under the per-connection cap: sampling is disk I/O just like the
+      // window, and an unguarded detectKind would bypass the budget.
+      return await this.windows.run(connectionKey, async (): Promise<FileReadValue> => {
+        const declaration = await this.declarationAt(args.sessionId, args.target);
+        const resolved = await this.resolveDeclared(args.sessionId, declaration.path);
+        const info = await this.fs.stat(resolved.target, controller.signal);
+        if (info === undefined) throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
+        if (info.type !== "file") throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
+        if (info.size !== undefined && info.size > this.limits.maxBytes) {
+          throw new BridgeError("file/too-large", "file exceeds fileMaxBytes", { limit: this.limits.maxBytes });
+        }
+        const version = versionString(info.version);
+        if (args.expectedVersion !== undefined && version !== undefined && args.expectedVersion !== version) {
+          throw new BridgeError("file/conflict", undefined, version === undefined ? {} : { version });
+        }
+        const kind = await this.detectKind(resolved.target, info, controller.signal);
+        if (purpose === "preview" && kind === "binary") {
+          throw new BridgeError("file/binary-unsupported", undefined, {});
+        }
+        const window = await this.fs.readByteRange(resolved.target, { offset, length }, controller.signal);
+        const data = Buffer.from(window.buffer, window.byteOffset, window.byteLength).toString("base64");
+        this.log?.(
+          "info",
+          "file/read served seq=" + args.target.seq + " index=" + args.target.index + " offset=" + offset + " bytes=" + window.length + " purpose=" + purpose + (resolved.inWorkspace === false ? " outOfWorkspace" : ""),
+        );
+        return {
+          path: resolved.displayPath,
+          offset,
+          data,
+          length: window.length,
+          ...(version === undefined ? {} : { version }),
+          ...(info.size === undefined ? {} : { bytes: info.size }),
+          eof: info.size === undefined ? window.length < length : offset + window.length >= info.size,
+          kind,
+        };
+      });
+    } finally {
+      this.activeReads.delete(abortKey);
+    }
+  }
+
+  /** Cooperative, idempotent no-op: aborts only reads still in flight for these coordinates. */
+  abort(_scope: FileScope, connectionKey: string, args: { sessionId: string; target: DeliverableTarget }): Record<string, never> {
+    const abortKey = connectionKey + ":" + args.sessionId + ":" + args.target.seq + ":" + args.target.index;
+    this.activeReads.get(abortKey)?.abort();
+    this.activeReads.delete(abortKey);
+    return {};
+  }
+
+  /** Drop per-connection resource state when a socket goes away. */
+  releaseConnection(connectionKey: string): void {
+    this.windows.forget(connectionKey);
+  }
+
+  private async declarationAt(sessionId: string, target: DeliverableTarget): Promise<ResolvedDeclaration & { description?: string }> {
+    if (!Number.isSafeInteger(target.seq) || target.seq < 0) throw new BridgeError("protocol/args-invalid", "target.seq must be a non-negative integer");
+    if (!Number.isSafeInteger(target.index) || target.index < 0) throw new BridgeError("protocol/args-invalid", "target.index must be a non-negative integer");
+    const page = await this.sessions.page({ sessionId, throughSeq: target.seq, beforeSeq: target.seq + 1, maxMessages: 1 });
+    const record = page.records.find((candidate) => candidate.event.seq === target.seq && candidate.event.type === "deliverables/presented");
+    if (record === undefined) throw new BridgeError("file/not-found", undefined, { seq: target.seq, index: target.index });
+    const data = record.event.data;
+    if (!isPresentedData(data)) throw new BridgeError("file/not-found", undefined, { seq: target.seq, index: target.index });
+    const file = data.files[target.index];
+    if (!isPresentedFile(file)) throw new BridgeError("file/not-found", undefined, { seq: target.seq, index: target.index });
+    return {
+      path: file.path,
+      ...(file.description === undefined ? {} : { description: file.description }),
+      turn: data.turn,
+      callId: data.callId,
+      index: target.index,
+      seq: target.seq,
+    };
+  }
+
+  private async resolveDeclared(sessionId: string, declaredPath: string): Promise<{ target: FsTargetLike; displayPath: string; inWorkspace?: boolean }> {
+    const workspaceRoot = await this.workspaceRootOf(sessionId);
+    // Legacy declarations may be relative; their base is the OWNING session's
+    // workspace (dsh-tool-present README), never this process's cwd.
+    const target = await this.fs.resolve(declaredPath, workspaceRoot === undefined ? {} : { cwd: workspaceRoot });
+    const displayPath = this.fs.processPath(target);
+    let inWorkspace: boolean | undefined;
+    if (workspaceRoot !== undefined) {
+      try {
+        const rootTarget = await this.fs.resolve(workspaceRoot);
+        inWorkspace = this.fs.contains(rootTarget, target);
+      } catch {
+        inWorkspace = undefined;
+      }
+    }
+    return { target, displayPath, inWorkspace };
+  }
+
+  private async workspaceRootOf(sessionId: string): Promise<string | undefined> {
+    try {
+      const { items } = await this.sessions.list({ archived: "show" });
+      return items.find((item) => item.sessionId === sessionId)?.cwd;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async detectKind(target: FsTargetLike, info: FsInfoLike, signal?: AbortSignal): Promise<DeliverableKind> {
+    const sampleLength = info.size === undefined ? BINARY_SAMPLE_BYTES : Math.min(BINARY_SAMPLE_BYTES, info.size);
+    if (sampleLength <= 0) return "text";
+    const sample = await this.fs.readByteRange(target, { offset: 0, length: sampleLength }, signal);
+    return sample.includes(0) ? "binary" : "text";
+  }
+
+  private async itemFor(sessionId: string, workspaceRoot: string | undefined, declaration: ResolvedDeclaration & { description?: string }): Promise<FileListItem> {
+    const base: FileListItem = {
+      seq: declaration.seq,
+      turn: declaration.turn,
+      callId: declaration.callId,
+      index: declaration.index,
+      path: declaration.path,
+      name: basenameOf(declaration.path),
+      ...(declaration.description === undefined ? {} : { description: declaration.description }),
+      previewable: false,
+      kind: "unknown",
+      inWorkspace: false,
+    };
+    try {
+      const stat = await this.stat({ deviceId: "list", bindingId: "list" }, { sessionId, target: { seq: declaration.seq, index: declaration.index } });
+      return {
+        ...base,
+        path: stat.path,
+        name: stat.name,
+        previewable: stat.previewable,
+        kind: stat.kind,
+        ...(stat.bytes === undefined ? {} : { bytes: stat.bytes }),
+        ...(stat.inWorkspace === undefined ? {} : { inWorkspace: stat.inWorkspace }),
+      };
+    } catch {
+      // Keep the row (the phone may already render its card) but mark it absent.
+      return { ...base, absent: true };
+    }
+  }
+}
+
+function assertFileScope(scope: FileScope): void {
+  if (scope.deviceId.length === 0 || scope.bindingId.length === 0) throw new BridgeError("protocol/not-authenticated");
+}
+
+function clampInt(value: number, min: number, max: number, field: string): number {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new BridgeError("protocol/args-invalid", field + " must be an integer in [" + min + ", " + max + "]");
+  }
+  return value;
+}
+
+function versionString(version: unknown): string | undefined {
+  return typeof version === "string" ? version : undefined;
+}
+
+/** Exposed for tests: page through records collecting presented declarations. */
+export function presentedRecordsOf(records: readonly SessionRecord[]): SessionRecord[] {
+  return records.filter((record) => record.event.type === "deliverables/presented");
+}
