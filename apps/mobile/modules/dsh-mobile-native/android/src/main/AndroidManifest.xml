@@ -1,4 +1,17 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <!-- Pinned HTTPS/WSS to the LAN bridge (docs/protocol.md §2.1). Merged into the app manifest. -->
   <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+  <application>
+    <service android:name="dev.dshmobile.nativemod.UpdateDownloadService"
+      android:exported="false" android:foregroundServiceType="dataSync" android:stopWithTask="false" />
+    <provider android:name="androidx.core.content.FileProvider"
+      android:authorities="${applicationId}.updatefiles"
+      android:exported="false" android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/dsh_update_paths" />
+    </provider>
+  </application>
 </manifest>

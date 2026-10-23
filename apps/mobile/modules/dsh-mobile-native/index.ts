@@ -68,6 +68,30 @@ export interface NativeDownloadedApk {
   sha256: string;
 }
 
+/** Persisted native task state; the event payload has this same shape. */
+export interface NativeUpdateDownloadState {
+  url: string;
+  expectedSpkiB64: string;
+  expectedSha256: string;
+  expectedSizeBytes: number;
+  fileName: string;
+  status: "downloading" | "verifying" | "ready" | "failed";
+  receivedBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number;
+  path?: string;
+  sha256?: string;
+  sizeBytes?: number;
+  message?: string;
+  taskId?: string;
+  eventSequence?: number;
+  updatedAt?: number;
+  attempt?: number;
+  errorCode?: string;
+  versionName?: string;
+  versionCode?: number;
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
@@ -108,12 +132,15 @@ export interface DshMobileNativeApi {
     expectedSizeBytes: number,
     fileName: string
   ): Promise<NativeDownloadedApk>;
+  getUpdateDownloadState(): Promise<NativeUpdateDownloadState | null>;
+  /** Rechecks SHA-256/size; permission settings may open with ERR_UPDATE_INSTALL_PERMISSION. */
   installUpdateApk(path: string): Promise<null>;
   clearUpdateFiles(): Promise<null>;
 }
 
 export type DshMobileNativeEvents = {
   onSocketEvent: (event: NativeSocketEvent) => void;
+  onUpdateDownloadEvent: (snapshot: NativeUpdateDownloadState) => void;
 };
 
 /**

@@ -4,8 +4,8 @@
  * The app talks to this interface only; the Android implementation lives in
  * `src/native/index.ts` and unit tests inject a fake. Keeping it a contract means
  * the *decision* logic (verify manifest → is it newer → what to tell the user) is
- * pure and testable, while only the three genuinely native actions (read build
- * info, stream the file, launch the installer) are platform code.
+ * pure and testable, while build info, persistent background transfer and installer
+ * interaction remain platform code.
  */
 import type { PinnedHttpResponse } from "./transport.ts";
 
@@ -25,6 +25,30 @@ export interface DownloadedApk {
   sha256: string;
 }
 
+export interface ApkDownloadInput {
+  url: string;
+  expectedSpkiB64: string;
+  expectedSha256: string;
+  expectedSizeBytes: number;
+  fileName: string;
+}
+
+/** Retained by Android so a resumed/recreated JS runtime can recover the task. */
+export interface ApkDownloadState extends ApkDownloadInput {
+  taskId?: string;
+  eventSequence?: number;
+  errorCode?: string;
+  status: "downloading" | "verifying" | "ready" | "failed";
+  receivedBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number;
+  path?: string;
+  sha256?: string;
+  sizeBytes?: number;
+  versionName?: string;
+  message?: string;
+}
+
 export interface ApkUpdateBridge {
   /** Read the installed build's identity. */
   getBuildInfo(): Promise<AppBuildInfo>;
@@ -38,16 +62,13 @@ export interface ApkUpdateBridge {
    * Stream the APK to app cache and verify it against the manifest's sha256/size.
    * Must reject rather than return an unverified file.
    */
-  downloadApk(input: {
-    url: string;
-    expectedSpkiB64: string;
-    expectedSha256: string;
-    expectedSizeBytes: number;
-    fileName: string;
-  }): Promise<DownloadedApk>;
+  downloadApk(input: ApkDownloadInput): Promise<DownloadedApk>;
+  /** Optional for older/test bridges. Reading a snapshot never starts a download. */
+  getDownloadState?(): Promise<ApkDownloadState | null>;
+  subscribeDownloadState?(listener: (state: ApkDownloadState) => void): () => void;
   /** Hand the verified file to the system installer (the user still confirms). */
   installApk(path: string): Promise<void>;
-  /** Delete leftovers before a new attempt. */
+  /** Explicit fresh-download action; must protect an active transfer/install check. */
   clearDownloads(): Promise<void>;
 }
 

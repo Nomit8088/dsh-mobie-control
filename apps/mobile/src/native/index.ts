@@ -9,6 +9,7 @@
  *  - TLS peer SPKI pin mismatch aborts before any frame/identity byte is written;
  *  - the Ed25519 private key never crosses into JS; only signatures/public keys do.
  */
+import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
 import {
@@ -310,6 +311,10 @@ export function createNativeUpdateBridge(): ApkUpdateBridge {
     },
 
     async downloadApk(input) {
+      if (Platform.OS === "android" && Number(Platform.Version) >= 33) {
+        // Permission belongs to the user's download action; denial does not block the service.
+        await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS).catch(() => undefined);
+      }
       const value = await nativeModule.downloadUpdateApk(
         input.url,
         input.expectedSpkiB64,
@@ -318,6 +323,15 @@ export function createNativeUpdateBridge(): ApkUpdateBridge {
         input.fileName,
       );
       return { path: value.path, sizeBytes: value.sizeBytes, sha256: value.sha256 };
+    },
+
+    async getDownloadState() {
+      return nativeModule.getUpdateDownloadState();
+    },
+
+    subscribeDownloadState(listener) {
+      const subscription = nativeModule.addListener("onUpdateDownloadEvent", listener);
+      return () => subscription.remove();
     },
 
     async installApk(path: string) {

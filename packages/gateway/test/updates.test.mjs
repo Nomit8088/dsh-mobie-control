@@ -9,8 +9,9 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync, symlinkSync, mkdirSync } from "node:fs";
+import { createServer, request } from "node:http";
+import fs, { mkdtempSync, rmSync, writeFileSync, symlinkSync, mkdirSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UpdateRoutes } from "../src/updates.ts";
@@ -45,17 +46,22 @@ async function withServer(updatesDir, run) {
   }
 }
 
-async function get(url, method = "GET") {
-  const response = await fetch(url, { method });
-  const body = method === "HEAD" ? "" : await response.text();
+async function get(url, method = "GET", headers = {}) {
+  const response = await fetch(url, { method, headers });
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const body = bytes.toString("utf8");
   return {
     status: response.status,
     body,
+    bytes,
     headers: {
       type: response.headers.get("content-type"),
       length: response.headers.get("content-length"),
       cache: response.headers.get("cache-control"),
       nosniff: response.headers.get("x-content-type-options"),
+      acceptRanges: response.headers.get("accept-ranges"),
+      contentRange: response.headers.get("content-range"),
+      lastModified: response.headers.get("last-modified"),
     },
   };
 }
@@ -232,6 +238,193 @@ test("HEAD answers with headers and no body", async () => {
       assert.equal(res.headers.length, "1234");
     });
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("APK single byte ranges return the exact requested bytes and metadata", async () => {
+  const dir = tempDir();
+  try {
+    const apk = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    writeFileSync(join(dir, "app.apk"), apk);
+    await withServer(dir, async (base) => {
+      const full = await get(base + "/v1/updates/apk/app.apk");
+      assert.equal(full.status, 200);
+      assert.equal(full.headers.acceptRanges, "bytes");
+      assert.equal(full.headers.contentRange, null);
+      assert.deepEqual(full.bytes, apk);
+      const cases = [
+        ["bytes=10-19", 10, 19],
+        ["bytes=128-", 128, 255], // Native downloader resumes from the saved size.
+        ["bytes=-16", 240, 255],
+        ["bytes=255-255", 255, 255],
+        ["bytes=0-0", 0, 0],
+        ["bytes=0-999999999999999999999999", 0, 255],
+        ["bytes=-999999999999999999999999", 0, 255],
+      ];
+      for (const [range, start, end] of cases) {
+        const res = await get(base + "/v1/updates/apk/app.apk", "GET", { Range: range });
+        assert.equal(res.status, 206, range);
+        assert.equal(res.headers.acceptRanges, "bytes", range);
+        assert.equal(res.headers.contentRange, `bytes ${start}-${end}/256`, range);
+        assert.equal(res.headers.length, String(end - start + 1), range);
+        assert.equal(res.headers.cache, "no-store", range);
+        assert.equal(res.headers.type, full.headers.type, range);
+        assert.equal(res.headers.nosniff, "nosniff", range);
+        assert.equal(res.headers.lastModified, full.headers.lastModified, range);
+        assert.deepEqual(res.bytes, apk.subarray(start, end + 1), range);
+      }
+      const resumed = await get(base + "/v1/updates/apk/app.apk", "GET", { Range: "bytes=128-" });
+      assert.deepEqual(Buffer.concat([apk.subarray(0, 128), resumed.bytes]), apk);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unsatisfiable APK ranges report 416 and the complete size", async () => {
+  const dir = tempDir();
+  try {
+    writeFileSync(join(dir, "app.apk"), "0123456789");
+    await withServer(dir, async (base) => {
+      for (const range of ["bytes=10-", "bytes=20-30", "bytes=-0", "bytes=999999999999999999999999-"]) {
+        const res = await get(base + "/v1/updates/apk/app.apk", "GET", { Range: range });
+        assert.equal(res.status, 416, range);
+        assert.equal(res.headers.contentRange, "bytes */10", range);
+        assert.equal(res.headers.acceptRanges, "bytes", range);
+        assert.equal(res.headers.length, "0", range);
+        assert.equal(res.headers.cache, "no-store", range);
+        assert.equal(res.body, "", range);
+      }
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("malformed, unsupported, and multiple ranges are ignored as complete GETs", async () => {
+  const dir = tempDir();
+  try {
+    writeFileSync(join(dir, "app.apk"), "0123456789");
+    await withServer(dir, async (base) => {
+      for (const range of ["bytes=", "bytes=-", "bytes=8-2", "bytes=1.5-2", "bytes=+1-2", "items=1-2", "bytes=1-2,4-5", "bytes=1 - 2"]) {
+        const res = await get(base + "/v1/updates/apk/app.apk", "GET", { Range: range });
+        assert.equal(res.status, 200, range);
+        assert.equal(res.headers.contentRange, null, range);
+        assert.equal(res.headers.length, "10", range);
+        assert.equal(res.body, "0123456789", range);
+      }
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("If-Range resumes only for the emitted Last-Modified validator", async () => {
+  const dir = tempDir();
+  try {
+    writeFileSync(join(dir, "app.apk"), "0123456789");
+    await withServer(dir, async (base) => {
+      const url = base + "/v1/updates/apk/app.apk";
+      const full = await get(url);
+      assert.ok(full.headers.lastModified);
+      const partial = await get(url, "GET", { Range: "bytes=4-", "If-Range": full.headers.lastModified });
+      assert.equal(partial.status, 206);
+      assert.equal(partial.body, "456789");
+      for (const validator of ["Wed, 01 Jan 2020 00:00:00 GMT", '"unknown-etag"', 'W/"weak"', "invalid-date"]) {
+        const res = await get(url, "GET", { Range: "bytes=4-", "If-Range": validator });
+        assert.equal(res.status, 200, validator);
+        assert.equal(res.headers.contentRange, null, validator);
+        assert.equal(res.body, "0123456789", validator);
+      }
+      const staleUnsatisfiable = await get(url, "GET", { Range: "bytes=10-", "If-Range": "invalid-date" });
+      assert.equal(staleUnsatisfiable.status, 200, "a failed If-Range ignores even an unsatisfiable Range");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("manifest and HEAD ignore Range and retain complete representation semantics", async () => {
+  const dir = tempDir();
+  try {
+    const manifest = "  " + MANIFEST_TEXT + "\n";
+    writeFileSync(join(dir, "manifest"), manifest);
+    writeFileSync(join(dir, "app.apk"), "0123456789");
+    await withServer(dir, async (base) => {
+      for (const range of ["bytes=2-4", "bytes=999999-"]) {
+        const res = await get(base + "/v1/updates/apk/manifest", "GET", { Range: range });
+        assert.equal(res.status, 200);
+        assert.equal(res.body, manifest);
+        assert.equal(res.headers.length, String(Buffer.byteLength(manifest)));
+        assert.equal(res.headers.cache, "no-cache");
+        assert.equal(res.headers.acceptRanges, null);
+        assert.equal(res.headers.contentRange, null);
+        for (const [name, size] of [["app.apk", 10], ["manifest", Buffer.byteLength(manifest)]]) {
+          const head = await get(base + "/v1/updates/apk/" + name, "HEAD", { Range: range });
+          assert.equal(head.status, 200, name);
+          assert.equal(head.body, "", name);
+          assert.equal(head.headers.length, String(size), name);
+          assert.equal(head.headers.contentRange, null, name);
+          assert.equal(head.headers.acceptRanges, name === "app.apk" ? "bytes" : null, name);
+        }
+      }
+      const missing = await get(base + "/v1/updates/apk/missing.apk", "HEAD", { Range: "bytes=2-" });
+      assert.equal(missing.status, 404);
+      assert.equal(missing.body, "");
+      assert.equal(missing.headers.contentRange, null);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("disconnecting an APK download closes its actual file stream", async (t) => {
+  const dir = tempDir();
+  const originalCreateReadStream = fs.createReadStream;
+  const streams = [];
+  t.mock.method(fs, "createReadStream", (...args) => {
+    const stream = originalCreateReadStream(...args);
+    streams.push(stream);
+    return stream;
+  });
+  syncBuiltinESMExports();
+  try {
+    // Large enough that the paused consumer cannot receive it all before aborting.
+    writeFileSync(join(dir, "app.apk"), Buffer.alloc(16 * 1024 * 1024, 0x5a));
+    await withServer(dir, async (base) => {
+      for (const headers of [{}, { Range: "bytes=1024-" }]) {
+        await new Promise((resolve, reject) => {
+          const req = request(base + "/v1/updates/apk/app.apk", { headers }, (res) => {
+            res.once("data", () => {
+              res.pause();
+              const stream = streams.at(-1);
+              assert.ok(stream, "an actual file stream was opened");
+              assert.equal(stream.readableEnded, false, "abort happens before the file is consumed");
+              const timeout = setTimeout(() => reject(new Error("file stream did not close after disconnect")), 3000);
+              stream.once("close", () => {
+                clearTimeout(timeout);
+                assert.equal(stream.destroyed, true);
+                assert.equal(stream.closed, true);
+                resolve();
+              });
+              res.destroy();
+            });
+            res.on("error", reject);
+          });
+          req.on("error", reject);
+          req.end();
+        });
+      }
+      assert.equal(streams.length, 2);
+      // A later download still works after both aborted transfers.
+      const res = await get(base + "/v1/updates/apk/app.apk", "GET", { Range: "bytes=0-3" });
+      assert.equal(res.status, 206);
+      assert.equal(res.body, "ZZZZ");
+    });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
     rmSync(dir, { recursive: true, force: true });
   }
 });

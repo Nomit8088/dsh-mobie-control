@@ -109,6 +109,18 @@ RFC 8032 向量验证），若后续需要减包可在 P3 替换并重新跑同�
 - `errorCode` 取值：`ERR_TLS_PIN_MISMATCH`、`ERR_TRANSPORT`、`ERR_UNEXPECTED_BINARY_FRAME`、`ERR_SOCKET_SEND_FAILED`、`ERR_SOCKET_UNKNOWN`、`ERR_INVALID_ARGUMENT`、`ERR_URL_NOT_SECURE`、`ERR_IDENTITY_NOT_INITIALIZED`、`ERR_IDENTITY_STORAGE`、`ERR_NATIVE`。
 - Promise 拒绝的 JS `Error` 上带 `code` 字段；`ERR_TLS_PIN_MISMATCH` 的 `message` 是实际观测到的 SPKI pin（供适配器构造 `TlsPinMismatchError(expected, actual)`）。
 
+## APK 后台下载与安装
+
+- `downloadUpdateApk(url, expectedSpkiB64, expectedSha256, expectedSizeBytes, fileName)` 保留原参数与 Promise 语义：ready 后 resolve（包含 `path/sha256/sizeBytes`），failed reject；下载与完整文件校验由独立 `dataSync` foreground service 工作线程执行，不占 Expo 串行 native 队列。同一活动任务重复调用会等待同一结果，不同任务返回 `ERR_UPDATE_BUSY`。
+- `getUpdateDownloadState(): Promise<NativeUpdateDownloadState | null>` 恢复最新 snapshot；`onUpdateDownloadEvent` 的 payload 就是同一 snapshot：`url/expectedSpkiB64/expectedSha256/expectedSizeBytes/fileName/status/receivedBytes/totalBytes/bytesPerSecond`，附带 `taskId/eventSequence/updatedAt/attempt`、ready 的 `path/sha256/sizeBytes`、失败的 `errorCode/message`，有效 APK 可附带 `versionName/versionCode`。普通进度每 350ms 发布一次，状态变化立即发布。
+- Application singleton 保存状态/监听器；模块销毁只解绑其事件与待决 Promise，服务继续运行。snapshot 与最近 32 条事件用 `AtomicFile` 保存到 app `noBackupFilesDir`。JS 重建后读取 snapshot；OS 普通过程回收后 `START_STICKY` 或前台 `getState` 可恢复任务。用户 force-stop、Android 后台启动限制及 Android 15+ dataSync 时限仍受系统约束，失败后可从应用重试。
+- 每个任务使用独立 pinned TLS client（与普通请求相同的 `PinnedClient` 信任规则，禁止重定向/明文回退），按实际 part 长度发 `Range: bytes=start-` 与 `Accept-Encoding: identity`。严格校验 206 的 Content-Range；200 重置文件；416 重置后有限重试。网络/408/429/5xx 最多 4 次尝试（1/2/4 秒等待），普通网络失败保留 part；pin/协议/完整性错误不自动重试。完整 SHA-256+size 通过后才原子提升为 `cache/updates/<sha256>.apk`，完整性失败清理该 digest 文件。
+- `installUpdateApk(path)` 只接受有保存 manifest 元数据的 digest 缓存，每次在独立线程重读整文件校验；只响应前台 JS 的显式安装操作。Android 8+ 未允许安装来源时打开系统设置并 reject `ERR_UPDATE_INSTALL_PERMISSION`，返回后由 JS 再次调用安装。下载完成不会自动打开 installer。
+- `clearUpdateFiles()` 跳过正在下载/校验及安装校验中的 digest。缓存 ready 可再次安装；若升级后安装版本已变化且达到 APK versionCode，只清旧 snapshot，保留可复用 artifact。
+- 服务通知包含下载进度，完成后点击回应用。Android 13+ 通知授权由 JS 适配层在用户操作时申请；拒绝通知不会阻止 FGS 下载，但通知栏不会显示完成提醒。权限、`dataSync` service 和 `updates/` FileProvider 路径随模块 manifest/resources 合并。
+
+原生验证：`scripts/test-updater.ps1` 使用现有 Gradle 依赖缓存、JDK17 和 Android36 编译全部 Kotlin，运行零额外依赖的 15 项 JVM 回归（输出到模块 `android/build/updater-jvm`）。常规 Android 检查：`:dsh-mobile-native:compileDebugKotlin :app:processDebugMainManifest`。JVM 回归覆盖续传/断流、200/206/416、错误 Range/长度、有限重试、pin 错误不重试及缓存篡改；屏幕关闭/进程回收/实际 installer 与 OEM 行为仍需设备验收。
+
 ## 4. TLS pin 设计（protocol §2.1 / §3.3.1）
 
 - 每个 pin 一个 `OkHttpClient`：`PinnedTrustManager(expectedPin)` 在 `checkServerTrusted` 中计算

@@ -2482,7 +2482,11 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 - 文件名限制为**单段** `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`：不含 `/`、`\`、`..` ⇒ 目录穿越在结构上不可能；
   百分号解码后再校验（`%2e%2e` 同样被拒）；`lstat` 拒绝符号链接（`stat` 会跟随软链读到目录外）。
-- 独立限速桶（默认 30 次/分/IP），拒绝写入审计。
+- APK 的 GET 支持单段 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`，返回 `206`、
+  `Content-Range` 和对应 `Content-Length`；有效但越界的范围返回 `416` 与 `bytes */size`。
+  206/416 不缓存；HEAD 与 manifest 忽略 Range。`If-Range` 仅接受与服务端发出的 Last-Modified 完全匹配的值，
+  否则返回完整 200；客户端断开后关闭文件流。
+- 独立限速桶（默认 30 次请求/分/IP，不限制传输字节速度），拒绝写入审计。
 - 未配置发布目录时返回 `{"error":"updates-disabled"}`，**不会**回落到进程 CWD。
 - 默认发布目录 `<dataDir>/updates`；可用 `updatesDir` 覆盖（传 `""` 关闭）。
 
@@ -2499,13 +2503,24 @@ node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --ve
 
 ### 15.5 App 侧
 
-- `contracts/update.ts`（接口）+ `update/logic.ts`（**纯决策**，可单测）+ store
-  `checkForUpdate()` / `downloadAndInstallUpdate()` + 设置页「应用更新」行。
-- 原生 `ApkUpdater.kt`：pin 住的 OkHttp **流式**下载（88 MB 不过 JS 桥）→ 边下边算 SHA-256 → 大小/摘要
-  不符即删 `.part` 并拒绝 → `FileProvider` 交系统安装器（用户仍需在系统弹窗确认）。
-- 权限：`REQUEST_INSTALL_PACKAGES` + `FileProvider(dev.dshmobile.app.updatefiles)`，
-  由 `plugins/withReleaseSigning.js` 注入（`apps/mobile/android/` 是 `expo prebuild` 生成的，不能手改）。
-- 更新入口可关闭：构建里没有原生模块时 `updateSupported=false`，设置页**隐藏**该行而不是给一个死按钮。
+- `contracts/update.ts`（接口）+ `update/logic.ts`（纯决策）+ store
+  `checkForUpdate()` / `downloadAndInstallUpdate()` / `installDownloadedUpdate()` + 设置页更新卡片。
+- `UpdateDownloadService` 以 Android foreground `dataSync` 服务在独立线程执行下载，不占用 Expo 原生调用队列；
+  下载不依赖电脑 WebSocket 连接。通知展示进度和完成状态，点击返回应用；后台完成不会主动打开安装器。
+- 使用独立的 pinned OkHttp 客户端，关闭重定向，64 KiB 流式写入按 SHA-256 命名的缓存文件。
+  普通网络错误最多尝试 4 次，以 1/2/4 秒退避续传；失败保留 `.part`，下一次点击继续下载会重新验证清单后续传。
+  服务端不支持 Range、返回完整 200 时安全重头写入；错误 Range、大小或最终 SHA-256 不符则清理损坏文件。
+- 任务快照原子持久化，原生事件约每 350 ms 上报已下载字节、总大小、速度和下载/校验阶段；
+  应用恢复前台、JS runtime 重建后读取快照。页面显示百分比、MB、速度、平滑进度条与轻量呼吸动效，
+  遵循系统减少动态效果和应用简化渲染设置。
+- 校验通过的 APK 保留在缓存中，关闭安装弹窗后仍显示「立即安装」「重新下载」。再次安装不要求网关在线，
+  原生每次重新验证文件大小和 SHA-256；文件丢失或损坏时恢复下载入口。只有显式重新下载才主动清理缓存。
+- 权限和 FileProvider 在原生模块 manifest 中声明并随 prebuild 合并：`FOREGROUND_SERVICE`、
+  `FOREGROUND_SERVICE_DATA_SYNC`、`WAKE_LOCK`、`POST_NOTIFICATIONS`、`REQUEST_INSTALL_PACKAGES`。
+  Android 13+ 在用户发起下载时申请通知权限，拒绝仍可下载；安装来源未授权时打开系统设置，返回后点击安装。
+  FileProvider 只暴露缓存的 `updates/` 子目录。
+- 系统强行停止应用不会被服务绕过；下次打开应用可恢复保存的任务/分片。完成通知依赖系统通知权限。
+- 更新入口可关闭：构建里没有原生模块时 `updateSupported=false`，设置页隐藏该行。
 
 ### 15.6 签名与迁移（重要）
 

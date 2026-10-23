@@ -28,17 +28,25 @@ class DshMobileNativeModule : Module() {
     DeviceIdentityStore(appContext.applicationContext)
   }
 
+  private val updateListenerOwner = Any()
   private val updater: ApkUpdater by lazy {
-    ApkUpdater(appContext.applicationContext)
+    ApkUpdater.get(appContext.applicationContext)
   }
 
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent")
+    Events("onSocketEvent", "onUpdateDownloadEvent")
+
+    OnCreate {
+      updater.addListener(updateListenerOwner) { snapshot ->
+        sendEvent("onUpdateDownloadEvent", snapshot)
+      }
+    }
 
     OnDestroy {
-      // Release OkHttp clients/sockets; the module is recreated with the runtime.
+      updater.removeListener(updateListenerOwner)
+      // Download service and its own pinned client survive JS/module recreation.
       transport.dispose()
     }
 
@@ -172,32 +180,37 @@ class DshMobileNativeModule : Module() {
       fileName: String,
       promise: Promise ->
       try {
-        promise.resolve(
-          updater.download(
-            url = url,
-            expectedSpkiB64 = expectedSpkiB64,
-            expectedSha256 = expectedSha256,
-            expectedSizeBytes = expectedSizeBytes.toLong(),
-            fileName = fileName,
-            transport = transport,
-          ),
-        )
+        val spec = UpdateDownloadRequest.create(url, expectedSpkiB64, expectedSha256, expectedSizeBytes, fileName)
+        updater.download(spec, updateListenerOwner) { result, error ->
+          if (error != null) promise.rejectNative(error) else promise.resolve(result)
+        }
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }
     }
 
-    /** Hand a verified download to the system installer (the user still confirms). */
+    AsyncFunction("getUpdateDownloadState") { promise: Promise ->
+      try {
+        promise.resolve(updater.getState())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    /** Explicit JS action only; rereads and hashes the cached APK before opening Android UI. */
     AsyncFunction("installUpdateApk") { path: String, promise: Promise ->
       try {
-        updater.install(path)
-        promise.resolve(null)
+        val activity = appContext.currentActivity
+          ?: throw PinnedTransportException("ERR_UPDATE_FOREGROUND_REQUIRED", "return to the app before installing")
+        updater.install(path, activity) { error ->
+          if (error != null) promise.rejectNative(error) else promise.resolve(null)
+        }
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }
     }
 
-    /** Delete leftover downloads; called before each new attempt. */
+    /** Clears cached downloads while protecting any active transfer or installation check. */
     AsyncFunction("clearUpdateFiles") { promise: Promise ->
       try {
         updater.clear()
@@ -222,6 +235,7 @@ private fun DeviceIdentity.toNativeMap(): Map<String, Any?> = mapOf(
  */
 private fun Promise.rejectNative(error: Throwable) {
   when (error) {
+    is UpdateIntegrityException -> reject(error.code, error.message, error)
     is PinnedTransportException -> reject(
       error.code,
       error.actualSpkiB64 ?: error.message,

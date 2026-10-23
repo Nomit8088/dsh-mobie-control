@@ -186,7 +186,7 @@ test("install is only reached after a verified download whose digest matches", a
   await tick();
   const ready = await store.getState().downloadAndInstallUpdate();
   assert.equal(ready.kind, "ready-to-install");
-  assert.equal(updateBridge.calls.clear.length, 1, "leftovers cleared before downloading");
+  assert.equal(updateBridge.calls.clear.length, 0, "normal download preserves resumable partials");
   assert.equal(updateBridge.calls.download.length, 1);
   assert.equal(updateBridge.calls.install.length, 1);
   assert.equal(updateBridge.calls.download[0].fileName, "dsh-mobile-7.apk");
@@ -212,4 +212,217 @@ test("a native download whose digest disagrees is never installed", async () => 
   const status = await store.getState().downloadAndInstallUpdate();
   assert.equal(status.kind, "failed");
   assert.equal(updateBridge.calls.install.length, 0, "an unverified file must never reach the installer");
+});
+
+async function updateFlow(overrides = {}, verifyUpdateSignature = async () => true) {
+  const manifest = await manifestFor(await generateEd25519Identity());
+  const bridge = Object.assign(makeUpdateBridge({ manifest }), overrides);
+  const deps = createFakeDeps({ sessions: [], workspaces: null });
+  const host = makeFakeHost({ gatewayUrl: "wss://updates.example:8443", gatewayPin: "H".repeat(43) });
+  deps.hostStore.list = async () => [host];
+  deps.hostStore.getCurrentHostId = async () => host.hostId;
+  const makeStore = () => createAppStore({ ...deps, update: bridge, verifyUpdateSignature });
+  const store = makeStore();
+  await store.getState().init();
+  return { store, bridge, manifest, makeStore };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function snapshotFor(input, extra = {}) {
+  return { ...input, status: "downloading", receivedBytes: 512, totalBytes: input.expectedSizeBytes, bytesPerSecond: 256, ...extra };
+}
+
+function nativeEvents() {
+  const listeners = new Set();
+  let snapshot = null;
+  return {
+    subscribeDownloadState(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    async getDownloadState() { return snapshot; },
+    emit(value) { snapshot = value; for (const listener of listeners) listener(value); },
+    listeners,
+  };
+}
+
+test("dismissing installer keeps an offline-capable install action and never downloads twice", async () => {
+  const { store, bridge } = await updateFlow();
+  const state = () => store.getState();
+  await state().downloadAndInstallUpdate();
+  // No connection or gateway is required to reopen a cached installer.
+  store.setState({ currentHostId: null, hosts: [] });
+  await state().checkForUpdate();
+  assert.equal(state().updateStatus.kind, "ready-to-install", "checking cannot hide the cached installer");
+  await state().installDownloadedUpdate();
+  await state().downloadAndInstallUpdate();
+  assert.equal(bridge.calls.install.length, 3);
+  assert.equal(bridge.calls.download.length, 1);
+  assert.equal(bridge.calls.manifest.length, 1);
+  store.getState().dispose();
+});
+
+test("redownload preflight failures retain the old offline installer", async () => {
+  let approve = true;
+  const { store, bridge } = await updateFlow({}, async () => approve);
+  await store.getState().downloadAndInstallUpdate();
+  approve = false;
+  let result = await store.getState().downloadAndInstallUpdate({ redownload: true });
+  assert.equal(result.kind, "ready-to-install", "a rejected fresh manifest cannot hide the old artifact");
+  assert.match(result.message, /仍可安装/);
+  approve = true;
+  bridge.requestManifest = async () => { throw new Error("network offline"); };
+  result = await store.getState().downloadAndInstallUpdate({ redownload: true });
+  assert.equal(result.kind, "ready-to-install", "a fetch error preserves the artifact");
+  store.setState({ currentHostId: null, hosts: [] });
+  result = await store.getState().downloadAndInstallUpdate({ redownload: true });
+  assert.equal(result.kind, "ready-to-install", "no gateway still permits the cached install");
+  await store.getState().installDownloadedUpdate();
+  assert.equal(bridge.calls.install.length, 2);
+  assert.equal(bridge.calls.download.length, 1);
+  assert.equal(bridge.calls.clear.length, 0);
+  store.getState().dispose();
+});
+
+test("permission settings and installer failures retain the APK for another attempt", async () => {
+  let fail = true;
+  const { store, bridge } = await updateFlow({ async installApk(path) {
+    if (fail) throw Object.assign(new Error("allow unknown sources"), { code: "ERR_UPDATE_INSTALL_PERMISSION" });
+    bridge.calls.install.push(path);
+  } });
+  const first = await store.getState().downloadAndInstallUpdate();
+  assert.equal(first.kind, "ready-to-install");
+  assert.match(first.message, /允许安装/);
+  fail = false;
+  await store.getState().installDownloadedUpdate();
+  assert.equal(bridge.calls.download.length, 1);
+  assert.equal(bridge.calls.install.length, 1);
+  assert.equal(store.getState().updateStatus.message, undefined);
+  store.getState().dispose();
+});
+
+test("progress survives background/disconnection and completion does not launch a background installer", async () => {
+  const events = nativeEvents();
+  const pending = deferred();
+  const { store, bridge, manifest } = await updateFlow(events);
+  bridge.downloadApk = async (input) => { bridge.calls.download.push(input); return pending.promise; };
+  const running = store.getState().downloadAndInstallUpdate();
+  await tick();
+  const input = bridge.calls.download[0];
+  assert.ok(input);
+  events.emit(snapshotFor(input));
+  assert.equal(store.getState().updateStatus.receivedBytes, 512);
+  assert.equal(store.getState().updateStatus.bytesPerSecond, 256);
+  // A stale task cannot redirect progress from the authenticated artifact.
+  events.emit(snapshotFor({ ...input, expectedSha256: "f".repeat(64) }, { receivedBytes: 12 }));
+  assert.equal(store.getState().updateStatus.receivedBytes, 512);
+  await store.getState().downloadAndInstallUpdate();
+  await store.getState().checkForUpdate();
+  assert.equal(bridge.calls.download.length, 1, "duplicate taps/checks must not replace the task");
+  store.getState().setForeground(false);
+  store.setState({ currentHostId: null });
+  events.emit(snapshotFor(input, { status: "verifying", receivedBytes: manifest.sizeBytes }));
+  assert.equal(store.getState().updateStatus.kind, "verifying");
+  pending.resolve({ path: "/cache/update.apk", sizeBytes: manifest.sizeBytes, sha256: manifest.sha256 });
+  await running;
+  assert.equal(store.getState().updateStatus.kind, "ready-to-install");
+  assert.equal(bridge.calls.install.length, 0);
+  store.getState().setForeground(true);
+  await tick();
+  assert.equal(bridge.calls.install.length, 0, "returning to the app leaves installation to the user");
+  await store.getState().installDownloadedUpdate();
+  assert.equal(bridge.calls.install.length, 1);
+  store.getState().dispose();
+  assert.equal(events.listeners.size, 0);
+});
+
+test("a recreated store restores the native task and ready APK without a new manifest request", async () => {
+  const events = nativeEvents();
+  const { store, bridge, manifest, makeStore } = await updateFlow(events);
+  const input = {
+    url: "https://updates.example:8443/v1/updates/apk/dsh-mobile-7.apk", expectedSpkiB64: "H".repeat(43),
+    expectedSha256: manifest.sha256, expectedSizeBytes: manifest.sizeBytes, fileName: "dsh-mobile-7.apk",
+  };
+  store.getState().dispose();
+  events.emit(snapshotFor(input));
+  const restored = makeStore();
+  await restored.getState().init();
+  assert.equal(restored.getState().updateStatus.receivedBytes, 512);
+  events.emit(snapshotFor(input, { status: "ready", path: "/cache/update.apk", sha256: manifest.sha256, sizeBytes: manifest.sizeBytes, versionName: "0.1.7" }));
+  assert.equal(restored.getState().updateStatus.kind, "ready-to-install");
+  await restored.getState().installDownloadedUpdate();
+  assert.equal(bridge.calls.install.length, 1);
+  assert.equal(bridge.calls.manifest.length, 0);
+  restored.getState().dispose();
+});
+
+test("network retry preserves partials and only explicit redownload clears them", async () => {
+  const { store, bridge } = await updateFlow();
+  const originalDownload = bridge.downloadApk;
+  bridge.downloadApk = async () => { throw new Error("network lost"); };
+  const failed = await store.getState().downloadAndInstallUpdate();
+  assert.equal(failed.retry, "download");
+  bridge.downloadApk = originalDownload;
+  await store.getState().downloadAndInstallUpdate();
+  assert.equal(bridge.calls.clear.length, 0);
+  await store.getState().downloadAndInstallUpdate({ redownload: true });
+  assert.equal(bridge.calls.clear.length, 1);
+  assert.equal(bridge.calls.download.length, 2);
+  assert.equal(bridge.calls.manifest.length, 3, "each transfer authenticates a fresh manifest");
+  store.getState().dispose();
+});
+
+test("inconsistent native completion facts revoke an early ready event", async () => {
+  const events = nativeEvents();
+  const { store, bridge, manifest } = await updateFlow(events);
+  bridge.downloadApk = async (input) => {
+    events.emit(snapshotFor(input, { status: "ready", path: "/cache/update.apk", sha256: manifest.sha256, sizeBytes: manifest.sizeBytes }));
+    return { path: "/cache/update.apk", sha256: "f".repeat(64), sizeBytes: manifest.sizeBytes };
+  };
+  const status = await store.getState().downloadAndInstallUpdate();
+  assert.equal(status.kind, "failed");
+  assert.equal(bridge.calls.install.length, 0);
+  await store.getState().installDownloadedUpdate();
+  assert.equal(bridge.calls.install.length, 0);
+  store.getState().dispose();
+});
+
+test("invalidated cache returns to download instead of an unusable ready state", async () => {
+  let fail = false;
+  const events = nativeEvents();
+  const { store, bridge } = await updateFlow({ ...events, async installApk() {
+    if (fail) {
+      events.emit(snapshotFor(bridge.calls.download[0], { status: "failed", message: "cached file changed", errorCode: "ERR_UPDATE_CACHE_MISSING" }));
+      throw Object.assign(new Error("bad digest"), { code: "ERR_UPDATE_DIGEST_MISMATCH" });
+    }
+  } });
+  await store.getState().downloadAndInstallUpdate();
+  fail = true;
+  const status = await store.getState().installDownloadedUpdate();
+  assert.equal(status.kind, "failed");
+  assert.equal(status.retry, "download");
+  store.getState().dispose();
+});
+
+test("late progress cannot replace a newer ready snapshot", async () => {
+  const events = nativeEvents();
+  const { store, manifest } = await updateFlow(events);
+  const input = { url: "https://updates.example/update.apk", expectedSpkiB64: "H".repeat(43), expectedSha256: manifest.sha256, expectedSizeBytes: manifest.sizeBytes, fileName: "update.apk" };
+  events.emit(snapshotFor(input, { eventSequence: 3, status: "ready", path: "/cache/update.apk", sha256: manifest.sha256, sizeBytes: manifest.sizeBytes }));
+  events.emit(snapshotFor(input, { eventSequence: 2 }));
+  assert.equal(store.getState().updateStatus.kind, "ready-to-install");
+  store.getState().dispose();
+});
+
+test("disposing JS during download never launches an installer", async () => {
+  const pending = deferred();
+  const { store, bridge, manifest } = await updateFlow({ downloadApk: async () => pending.promise });
+  const running = store.getState().downloadAndInstallUpdate();
+  await tick();
+  store.getState().dispose();
+  pending.resolve({ path: "/cache/update.apk", sizeBytes: manifest.sizeBytes, sha256: manifest.sha256 });
+  await running;
+  assert.equal(bridge.calls.install.length, 0);
 });

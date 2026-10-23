@@ -16,6 +16,12 @@ import {
   describeUpdateRefusal,
   downloadMatchesManifest,
   gatewayHttpsOrigin,
+  describeUpdateStatus,
+  updateActionKind,
+  updateActionLabel,
+  updateBusy,
+  updateProgress,
+  formatUpdateBytes,
 } from "../src/update/logic.ts";
 
 const build = { packageName: "dev.dshmobile.app", versionCode: 4, versionName: "0.1.4" };
@@ -94,4 +100,30 @@ test("decodeBase64Url round-trips and rejects malformed input", () => {
   }
   assert.equal(decodeBase64Url("Hy8TiL2O76S0Wqv2CKNCNWWSA9WoMhFn1feAUQtRPLk").length, 32);
   assert.throws(() => decodeBase64Url("a+b/"), /invalid base64url character/);
+});
+
+test("a cached APK always offers installation while downloading/verifying remain busy", () => {
+  const ready = { kind: "ready-to-install", versionName: "0.1.7" };
+  assert.equal(updateActionKind(ready), "install");
+  assert.equal(updateActionLabel(ready), "立即安装");
+  assert.match(describeUpdateStatus(ready), /随时点击安装/);
+  assert.equal(updateActionKind({ kind: "available" }), "download");
+  assert.equal(updateActionKind({ kind: "failed", message: "network lost", retry: "download" }), "download");
+  assert.equal(updateActionLabel({ kind: "failed", message: "network lost", retry: "download" }), "继续下载");
+  for (const status of [{ kind: "checking" }, { kind: "downloading", totalBytes: 100 }, { kind: "verifying", totalBytes: 100 }, { ...ready, installing: true }]) {
+    assert.equal(updateBusy(status), true);
+    assert.equal(updateActionKind(status), "none");
+    assert.equal(updateActionLabel(status), null);
+  }
+});
+
+test("download progress stays bounded and displays transferred bytes", () => {
+  assert.equal(updateProgress({ receivedBytes: 25, totalBytes: 100 }), 0.25);
+  assert.equal(updateProgress({ receivedBytes: 200, totalBytes: 100 }), 1);
+  assert.equal(updateProgress({ receivedBytes: -1, totalBytes: 100 }), 0);
+  assert.equal(updateProgress({ receivedBytes: NaN, totalBytes: 100 }), 0);
+  assert.equal(updateProgress({ receivedBytes: 1, totalBytes: 0 }), 0);
+  assert.equal(formatUpdateBytes(1.5 * 1024 * 1024), "1.5 MB");
+  assert.equal(formatUpdateBytes(NaN), "0 KB");
+  assert.match(describeUpdateStatus({ kind: "downloading", receivedBytes: 25, totalBytes: 100 }), /25%/);
 });

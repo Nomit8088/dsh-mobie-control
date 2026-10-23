@@ -39,9 +39,28 @@ export type UpdateStatus =
   | { kind: "checking" }
   | { kind: "up-to-date"; versionName: string }
   | { kind: "available"; versionCode: number; versionName: string; notes: string }
-  | { kind: "downloading"; receivedBytes?: number; totalBytes: number }
-  | { kind: "ready-to-install"; versionName: string }
-  | { kind: "failed"; message: string };
+  | { kind: "downloading"; receivedBytes?: number; totalBytes: number; bytesPerSecond?: number }
+  | { kind: "verifying"; totalBytes: number }
+  | { kind: "ready-to-install"; versionName: string; installing?: boolean; message?: string }
+  | { kind: "failed"; message: string; retry?: "download" };
+
+/** Native diagnostics stay native; the settings row explains what the user can do. */
+export function describeDownloadFailure(code?: string): string {
+  switch (code) {
+    case "ERR_UPDATE_CACHE_MISSING":
+    case "ERR_UPDATE_BAD_PATH": return "安装包缓存已失效，请重新下载";
+    case "ERR_UPDATE_DIGEST_MISMATCH":
+    case "ERR_UPDATE_SIZE_MISMATCH":
+    case "ERR_UPDATE_RANGE": return "安装包校验失败，请重新下载";
+    case "ERR_TLS_PIN_MISMATCH": return "更新服务器身份验证失败，已停止下载";
+    case "ERR_UPDATE_SERVICE": return "无法启动后台下载，请返回应用重试";
+    case "ERR_UPDATE_TIMEOUT":
+    case "ERR_UPDATE_INTERRUPTED": return "后台下载已停止，点击继续下载";
+    case "ERR_UPDATE_NETWORK": return "网络中断，已保留下载进度，点击继续下载";
+    case "ERR_UPDATE_HTTP": return "更新服务器暂时无法下载，请重试";
+    default: return "下载未完成，请重试";
+  }
+}
 
 /** Human-readable copy for a verification refusal (never leaks raw internals). */
 export function describeUpdateRefusal(reason: string | undefined): string {
@@ -139,10 +158,13 @@ export function describeUpdateStatus(status: UpdateStatus): string {
       return `发现新版本 ${status.versionName}`;
     case "downloading":
       return status.totalBytes > 0
-        ? `正在下载更新包…（${(status.totalBytes / 1024 / 1024).toFixed(0)} MB）`
-        : "正在下载更新包…";
+        ? `正在下载 · ${Math.floor(updateProgress(status) * 100)}%`
+        : "正在准备下载…";
+    case "verifying":
+      return "下载完成，正在校验安装包…";
     case "ready-to-install":
-      return `已下载 ${status.versionName}，请在系统弹窗中确认安装`;
+      return status.installing ? "正在打开系统安装器…"
+        : status.message ?? `已下载${status.versionName ? ` ${status.versionName}` : "安装包"}，可随时点击安装`;
     case "failed":
       return status.message;
     default:
@@ -150,33 +172,38 @@ export function describeUpdateStatus(status: UpdateStatus): string {
   }
 }
 
-/** Label for the row's action button, or null when no action is possible. */
+/** Label and action remain available after the system installer is dismissed. */
 export function updateActionLabel(status: UpdateStatus): string | null {
+  if (updateBusy(status)) return null;
   switch (status.kind) {
-    case "available":
-      return "下载并安装";
-    case "checking":
-    case "downloading":
-      return null;
-    case "failed":
-    case "up-to-date":
-    case "idle":
-    case "ready-to-install":
-      return "检查更新";
-    default:
-      return null;
+    case "available": return "下载并安装";
+    case "ready-to-install": return "立即安装";
+    case "failed": return status.retry === "download" ? "继续下载" : "重试";
+    default: return "检查更新";
   }
 }
 
-/** True while a check/download is in flight (button disabled). */
 export function updateBusy(status: UpdateStatus): boolean {
-  return status.kind === "checking" || status.kind === "downloading";
+  return status.kind === "checking" || status.kind === "downloading" || status.kind === "verifying"
+    || (status.kind === "ready-to-install" && status.installing === true);
 }
 
-/** What the action button should do, if anything. */
-export function updateActionKind(status: UpdateStatus): "check" | "install" | "none" {
-  if (updateBusy(status) || status.kind === "ready-to-install") return "none";
-  return status.kind === "available" ? "install" : "check";
+export function updateActionKind(status: UpdateStatus): "check" | "download" | "install" | "none" {
+  if (updateBusy(status)) return "none";
+  if (status.kind === "ready-to-install") return "install";
+  return status.kind === "available" || (status.kind === "failed" && status.retry === "download") ? "download" : "check";
+}
+
+/** Clamped for layout and accessibility even if a native event is malformed. */
+export function updateProgress(status: { receivedBytes?: number; totalBytes: number }): number {
+  if (!Number.isFinite(status.totalBytes) || status.totalBytes <= 0) return 0;
+  const received = status.receivedBytes ?? 0;
+  return Number.isFinite(received) ? Math.max(0, Math.min(1, received / status.totalBytes)) : 0;
+}
+
+export function formatUpdateBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+  return safe >= 1024 * 1024 ? `${(safe / 1024 / 1024).toFixed(1)} MB` : `${(safe / 1024).toFixed(0)} KB`;
 }
 
 /**

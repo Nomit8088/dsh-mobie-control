@@ -16,12 +16,7 @@ import { ChevronLeftIcon, ChevronRightIcon, DotIcon, LaptopIcon } from "../ui/co
 import { AgentPresetSettings } from "../ui/codex/AgentPresetSettings.tsx";
 import { Badge, Card, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
-import {
-  describeUpdateStatus,
-  updateActionKind,
-  updateActionLabel,
-  updateBusy,
-} from "../update/logic.ts";
+import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_VERSION_FALLBACK } from "../version.ts";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
@@ -36,10 +31,7 @@ export function SettingsScreen() {
   const currentHostId = useAppStore((state) => state.currentHostId);
   const phase = useAppStore((state) => state.phase);
   const appVersion = useAppStore((state) => state.appVersion);
-  const updateStatus = useAppStore((state) => state.updateStatus);
   const updateSupported = useAppStore((state) => state.updateSupported);
-  const checkForUpdate = useAppStore((state) => state.checkForUpdate);
-  const downloadAndInstallUpdate = useAppStore((state) => state.downloadAndInstallUpdate);
 
   const currentHost = hosts.find((row) => row.binding.hostId === currentHostId);
   const isOnline = phase.kind === "ready";
@@ -195,45 +187,7 @@ export function SettingsScreen() {
             (bad signature / expired / already newest), so a failed check never
             looks like a dead button.
           */}
-          {updateSupported ? (
-            <Card style={{ gap: metrics.space.sm }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>应用更新</Text>
-                  <Text style={text(metrics.font.tiny, { color: updateStatus.kind === "failed" ? colors.danger : colors.textTertiary })}>
-                    {describeUpdateStatus(updateStatus)}
-                  </Text>
-                </View>
-                {updateActionKind(updateStatus) === "none" ? null : (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={updateActionLabel(updateStatus) ?? "检查更新"}
-                    disabled={updateBusy(updateStatus)}
-                    onPress={() => {
-                      if (updateActionKind(updateStatus) === "install") void downloadAndInstallUpdate();
-                      else void checkForUpdate();
-                    }}
-                    style={{
-                      paddingHorizontal: metrics.space.md,
-                      paddingVertical: metrics.space.sm,
-                      borderRadius: 10,
-                      backgroundColor: colors.bgRow,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      opacity: updateBusy(updateStatus) ? 0.5 : 1,
-                    }}
-                  >
-                    <Text style={text(metrics.font.tiny, { weight: "600", color: colors.text })}>
-                      {updateActionLabel(updateStatus)}
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
-              {updateStatus.kind === "available" && updateStatus.notes.length > 0 ? (
-                <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>{updateStatus.notes}</Text>
-              ) : null}
-            </Card>
-          ) : null}
+          {updateSupported ? <AppUpdateCard /> : null}
         </View>
       </ScrollView>
     </View>

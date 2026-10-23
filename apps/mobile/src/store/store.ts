@@ -97,13 +97,14 @@ import { UNGROUPED_KEY, resolveCurrentWorkspace } from "./workspaces.ts";
 import {
   decideUpdate,
   describeUpdateRefusal,
+  describeDownloadFailure,
   artifactFileName,
   artifactUrl,
   decodeBase64Url,
   downloadMatchesManifest,
   type UpdateStatus,
 } from "../update/logic.ts";
-import type { AppBuildInfo } from "../contracts/update.ts";
+import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } from "../contracts/update.ts";
 import { INITIAL_ACTIVITY, createSessionActivityController, type SessionActivityState, type SessionActivityActions } from "./session-activity.ts";
 
 /**
@@ -446,7 +447,9 @@ export interface AppActions extends SessionActivityActions {
    */
   checkForUpdate(): Promise<UpdateStatus>;
   /** Download the available APK (native, hash-checked) and hand it to the installer. */
-  downloadAndInstallUpdate(): Promise<UpdateStatus>;
+  downloadAndInstallUpdate(options?: { redownload?: boolean }): Promise<UpdateStatus>;
+  /** Reopen the installer using the verified cached APK, including while offline. */
+  installDownloadedUpdate(): Promise<UpdateStatus>;
   clearStopping(): void;
 
   refreshPending(): Promise<void>;
@@ -543,6 +546,60 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     type ControlScope = { hostId: string; generation: number; epoch: number };
     let disposed = false;
+    let appForeground = true;
+    let updateOperation = false;
+    let updateRevision = 0;
+    let updateUnsubscribe: (() => void) | null = null;
+    let expectedDownload: ApkDownloadInput | null = null;
+    let downloadedUpdate: { apk: DownloadedApk; versionName: string } | null = null;
+    let downloadingVersionName = "";
+    let lastUpdateEventSequence = -1;
+
+    function applyUpdateDownload(snapshot: ApkDownloadState): void {
+      if (disposed || get().updateStatus.kind === "checking" || (updateOperation && expectedDownload === null)) return;
+      if (snapshot.eventSequence !== undefined && snapshot.eventSequence <= lastUpdateEventSequence) return;
+      if (expectedDownload !== null && (
+        new URL(snapshot.url).href !== new URL(expectedDownload.url).href || snapshot.expectedSpkiB64 !== expectedDownload.expectedSpkiB64
+        || snapshot.expectedSha256 !== expectedDownload.expectedSha256 || snapshot.expectedSizeBytes !== expectedDownload.expectedSizeBytes
+      )) return;
+      updateRevision += 1;
+      if (snapshot.eventSequence !== undefined) lastUpdateEventSequence = snapshot.eventSequence;
+      if (snapshot.status === "ready") {
+        if (typeof snapshot.path !== "string" || !snapshot.path || snapshot.sha256 !== snapshot.expectedSha256
+          || snapshot.sizeBytes !== snapshot.expectedSizeBytes) return;
+        downloadedUpdate = {
+          apk: { path: snapshot.path, sha256: snapshot.sha256, sizeBytes: snapshot.sizeBytes },
+          versionName: snapshot.versionName ?? downloadingVersionName,
+        };
+        const previous = get().updateStatus;
+        // A resume/snapshot read must not erase an install-permission message.
+        if (previous.kind !== "ready-to-install") {
+          set({ updateStatus: { kind: "ready-to-install", versionName: downloadedUpdate.versionName } });
+        }
+      } else if (snapshot.status === "failed") {
+        downloadedUpdate = null;
+        set({ updateStatus: { kind: "failed", message: describeDownloadFailure(snapshot.errorCode), retry: "download" } });
+      } else if (snapshot.status === "verifying") {
+        set({ updateStatus: { kind: "verifying", totalBytes: snapshot.totalBytes } });
+      } else {
+        set({ updateStatus: {
+          kind: "downloading", receivedBytes: snapshot.receivedBytes, totalBytes: snapshot.totalBytes,
+          bytesPerSecond: snapshot.bytesPerSecond,
+        } });
+      }
+    }
+
+    async function restoreUpdateDownload(): Promise<void> {
+      if (deps.update?.getDownloadState === undefined) return;
+      const revision = updateRevision;
+      try {
+        const snapshot = await deps.update.getDownloadState();
+        if (!disposed && revision === updateRevision && snapshot !== null) applyUpdateDownload(snapshot);
+      } catch (error) {
+        console.log("[update] could not restore download: " + describeError(error));
+      }
+    }
+
     const activity = createSessionActivityController(deps, set, get, () => disposed);
     let controlEpoch = 0;
     let subscriptionRequest = 0;
@@ -1317,6 +1374,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       async init() {
         wireEvents();
+        if (updateUnsubscribe === null && deps.update?.subscribeDownloadState !== undefined) {
+          updateUnsubscribe = deps.update.subscribeDownloadState(applyUpdateDownload);
+        }
         // Offline defaults until the first hello_ok (labels/limits for pickers).
         refreshAttachmentSurface();
         // A13: a retry from the boot-error screen must not keep rendering the
@@ -1339,6 +1399,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             console.log("[update] could not read build info: " + describeError(error));
           }
         }
+        await restoreUpdateDownload();
         try {
           const bindings = await deps.hostStore.list();
           const storedCurrentId = await deps.hostStore.getCurrentHostId();
@@ -1366,6 +1427,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       dispose() {
         disposed = true;
+        updateUnsubscribe?.();
+        updateUnsubscribe = null;
         clearControls();
         detachReducer();
         if (unsubscribeClientEvents !== null) {
@@ -2386,6 +2449,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async checkForUpdate() {
+        const current = get().updateStatus;
+        if (disposed || updateOperation || current.kind === "checking" || current.kind === "downloading"
+          || current.kind === "verifying" || current.kind === "ready-to-install") return current;
+        updateRevision += 1;
         const bridge = deps.update;
         const verify = deps.verifyUpdateSignature;
         if (bridge === undefined || verify === undefined) {
@@ -2438,7 +2505,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
       },
 
-      async downloadAndInstallUpdate() {
+      async downloadAndInstallUpdate(options) {
+        const current = get().updateStatus;
+        if (disposed || updateOperation || current.kind === "checking" || current.kind === "downloading" || current.kind === "verifying"
+          || (current.kind === "ready-to-install" && current.installing)) return current;
+        if (downloadedUpdate !== null && !options?.redownload) return get().installDownloadedUpdate();
         const bridge = deps.update;
         const verify = deps.verifyUpdateSignature;
         if (bridge === undefined || verify === undefined) {
@@ -2448,11 +2519,16 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         const host = get().hosts.find((row) => row.binding.hostId === get().currentHostId)?.binding;
         if (host === undefined || host.gatewayUrl === undefined || host.gatewayPin === undefined) {
-          const status: UpdateStatus = { kind: "failed", message: "当前电脑未配置网关，无法下载更新" };
+          const status: UpdateStatus = downloadedUpdate !== null
+            ? { kind: "ready-to-install", versionName: downloadedUpdate.versionName, message: "当前未配置网关，仍可安装已下载版本" }
+            : { kind: "failed", message: "当前电脑未配置网关，无法下载更新", retry: "download" };
           set({ updateStatus: status });
           return status;
         }
-        set({ updateStatus: { kind: "downloading", totalBytes: 0 } });
+        updateOperation = true;
+        updateRevision += 1;
+        expectedDownload = null;
+        set({ updateStatus: { kind: "downloading", receivedBytes: 0, totalBytes: 0 } });
         try {
           const build = get().appBuild ?? (await bridge.getBuildInfo());
           // Fetch and VERIFY the manifest in the same breath as downloading it:
@@ -2474,32 +2550,88 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
               verify(b64urlEncode(publicKeyRaw), new TextDecoder().decode(message), b64urlEncode(signature)),
           );
           if (!verification.ok) {
-            const status: UpdateStatus = { kind: "failed", message: describeUpdateRefusal(verification.reason) };
+            const status: UpdateStatus = downloadedUpdate !== null
+              ? { kind: "ready-to-install", versionName: downloadedUpdate.versionName, message: `无法获取新安装包，仍可安装已下载版本：${describeUpdateRefusal(verification.reason)}` }
+              : { kind: "failed", message: describeUpdateRefusal(verification.reason) };
             set({ updateStatus: status });
             return status;
           }
-          set({ updateStatus: { kind: "downloading", totalBytes: manifest.sizeBytes } });
-          await bridge.clearDownloads();
-          const download = await bridge.downloadApk({
+          if (disposed) return get().updateStatus;
+          downloadingVersionName = manifest.versionName;
+          if (options?.redownload) {
+            await bridge.clearDownloads();
+            lastUpdateEventSequence = -1;
+            downloadedUpdate = null;
+          }
+          expectedDownload = {
             url: artifactUrl(host.gatewayUrl, manifest.fileUrl),
             expectedSpkiB64: host.gatewayPin,
             expectedSha256: manifest.sha256,
             expectedSizeBytes: manifest.sizeBytes,
             fileName: artifactFileName(manifest.fileUrl),
-          });
+          };
+          set({ updateStatus: { kind: "downloading", receivedBytes: 0, totalBytes: manifest.sizeBytes } });
+          const download = await bridge.downloadApk(expectedDownload);
           if (!downloadMatchesManifest(download, manifest)) {
+            downloadedUpdate = null;
             // Defence in depth: the native layer already checked, but a regression
             // there must not become an installed file.
             throw new Error("下载文件与更新信息不一致");
           }
+          downloadedUpdate = { apk: download, versionName: manifest.versionName };
           const ready: UpdateStatus = { kind: "ready-to-install", versionName: manifest.versionName };
-          set({ updateStatus: ready });
-          await bridge.installApk(download.path);
+          if (!disposed) set({ updateStatus: ready });
+          // Background completion is announced by Android; launch UI only while active.
+          updateOperation = false;
+          if (!disposed && appForeground) return await get().installDownloadedUpdate();
           return ready;
         } catch (error) {
-          const status: UpdateStatus = { kind: "failed", message: `下载安装包失败：${describeError(error)}` };
+          // A requested fresh download may fail before clearing the old good file.
+          const currentFailure = get().updateStatus;
+          const code = errorCodeOf(error);
+          const failureMessage = currentFailure.kind === "failed" ? currentFailure.message
+            : code?.startsWith("ERR_") ? describeDownloadFailure(code) : `下载安装包失败：${describeError(error)}`;
+          const status: UpdateStatus = downloadedUpdate !== null
+            ? { kind: "ready-to-install", versionName: downloadedUpdate.versionName, message: `重新下载失败，仍可安装已下载版本：${describeError(error)}` }
+            : { kind: "failed", message: failureMessage, retry: "download" };
+          if (!disposed) set({ updateStatus: status });
+          return status;
+        } finally {
+          updateOperation = false;
+        }
+      },
+
+      async installDownloadedUpdate() {
+        const current = get().updateStatus;
+        if (disposed || updateOperation || (current.kind === "ready-to-install" && current.installing)) return current;
+        const cached = downloadedUpdate;
+        if (cached === null || deps.update === undefined) {
+          const status: UpdateStatus = { kind: "failed", message: "安装包不可用，请重新下载", retry: "download" };
           set({ updateStatus: status });
           return status;
+        }
+        set({ updateStatus: { kind: "ready-to-install", versionName: cached.versionName, installing: true } });
+        try {
+          await deps.update.installApk(cached.apk.path);
+          const ready: UpdateStatus = { kind: "ready-to-install", versionName: cached.versionName };
+          if (!disposed) set({ updateStatus: ready });
+          return ready;
+        } catch (error) {
+          const code = errorCodeOf(error);
+          if (downloadedUpdate === null || code === "ERR_UPDATE_BAD_PATH" || code === "ERR_UPDATE_DIGEST_MISMATCH" || code === "ERR_UPDATE_SIZE_MISMATCH") {
+            downloadedUpdate = null;
+            const failed: UpdateStatus = { kind: "failed", message: "安装包已失效，请重新下载", retry: "download" };
+            if (!disposed) set({ updateStatus: failed });
+            return failed;
+          }
+          const permission = code === "ERR_UPDATE_INSTALL_PERMISSION";
+          const ready: UpdateStatus = {
+            kind: "ready-to-install", versionName: cached.versionName,
+            message: permission ? "请允许安装此来源的应用，然后返回点击「立即安装」"
+              : `未能打开安装器，可再次安装或重新下载：${describeError(error)}`,
+          };
+          if (!disposed) set({ updateStatus: ready });
+          return ready;
         }
       },
 
@@ -2517,8 +2649,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       setForeground(foreground) {
+        appForeground = foreground;
         deps.client.setForeground(foreground);
         if (foreground) {
+          void restoreUpdateDownload();
           void get().refreshGatewayPresence();
           // A resumed app must not sit in an offline banner: ask the client for
           // an immediate attempt, or connect if we never had a live socket.
