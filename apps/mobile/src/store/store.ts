@@ -96,6 +96,7 @@ import {
   type PendingCard,
 } from "./logic.ts";
 import { UNGROUPED_KEY, resolveCurrentWorkspace } from "./workspaces.ts";
+import { isSameHostOrder, reorderHostIds } from "../ui/codex/host-organization.ts";
 import {
   decideUpdate,
   describeUpdateRefusal,
@@ -383,6 +384,17 @@ export interface AppActions extends SessionActivityActions {
   connectCurrentHost(): Promise<void>;
   forgetHost(hostId: string): Promise<void>;
   renameHost(hostId: string, newName: string): Promise<boolean>;
+  /**
+   * Move one computer in the paired-computer order (需求 1).
+   *
+   * `beforeHostId` is the row the moved computer lands in front of; omitting it
+   * means "move to the end" — the same rule the bridge applies to sessions. The
+   * order is a phone-local preference persisted through `HostStore.reorder`, so
+   * `state.hosts` (and with it the home chip rail and the drawer list) follows
+   * immediately. Returns false without touching storage when the move changes
+   * nothing or the host id is unknown; a failed write rolls the order back.
+   */
+  reorderHost(hostId: string, beforeHostId?: string): Promise<boolean>;
   setPreferredTransport(hostId: string, transport: "lan" | "relay"): Promise<boolean>;
   setHostGateway(hostId: string, input: { url: string; pin: string }): Promise<boolean>;
   refreshGatewayPresence(): Promise<void>;
@@ -1653,6 +1665,38 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           ),
         });
         get().showToast(`电脑名称已修改为「${trimmed}」`, "success");
+        return true;
+      },
+
+      async reorderHost(hostId, beforeHostId) {
+        const previous = get().hosts;
+        const ordered = previous.map((row) => row.binding.hostId);
+        // Same rule the bridge applies to session containers, so 「顺序」 means one
+        // thing on both ends: an omitted anchor appends, and a self-anchor is a
+        // no-op rather than an accidental move to the end.
+        const next = reorderHostIds(ordered, hostId, ...(beforeHostId === undefined ? [] : [beforeHostId]));
+        // No change means no write and no toast.
+        if (isSameHostOrder(ordered, next)) return false;
+
+        const byId = new Map(previous.map((row) => [row.binding.hostId, row]));
+        // A row with no matching computer cannot appear in `next`; the length guard
+        // keeps a partial projection from silently dropping a computer.
+        const reordered = next
+          .map((id) => byId.get(id))
+          .filter((row): row is HostRow => row !== undefined);
+        if (reordered.length !== previous.length) return false;
+
+        // Optimistic: the home chip rail and the drawer both derive from
+        // `state.hosts`, so the new order shows up the moment the store changes.
+        set({ hosts: reordered });
+        try {
+          await deps.hostStore.reorder(next);
+        } catch (error) {
+          // Never leave the UI claiming an order the secure store refused.
+          set({ hosts: previous });
+          get().showToast(`保存电脑顺序失败：${redactSensitive(describeError(error))}`, "error");
+          return false;
+        }
         return true;
       },
 

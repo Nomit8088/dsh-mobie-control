@@ -20,6 +20,8 @@ import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import { normalizeSessionMetrics, sessionProjectionAsOfSeq, unwrapSessionProjections } from "../ui/codex/session-metrics.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
+// Runtime value (not a type): the fake's declared limits reuse the host defaults.
+import { DEFAULT_LIMITS } from "@dsh-mobile/protocol";
 import type { ConnectionPhase, HostBinding, HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { AppDependencies } from "./deps.ts";
@@ -186,6 +188,14 @@ const FAKE_LIMITS: Limits = {
   attachmentChunkBytes: DEFAULT_ATTACHMENT_LIMITS.chunkBytes,
   attachmentMaxCount: DEFAULT_ATTACHMENT_LIMITS.maxCount,
   attachmentTtlMs: DEFAULT_ATTACHMENT_LIMITS.ttlMs,
+  // Deliverable-file caps (protocol §5.11) are not exercised by the fake's
+  // attachment path, so they mirror the host's declared defaults rather than
+  // inventing a second set of numbers the tests would then freeze.
+  fileReadChunkBytes: DEFAULT_LIMITS.fileReadChunkBytes,
+  fileMaxBytes: DEFAULT_LIMITS.fileMaxBytes,
+  filePreviewMaxBytes: DEFAULT_LIMITS.filePreviewMaxBytes,
+  fileReadMaxInFlight: DEFAULT_LIMITS.fileReadMaxInFlight,
+  fileListMaxItems: DEFAULT_LIMITS.fileListMaxItems,
 };
 
 export function makeFakeHost(overrides: Partial<HostBinding> = {}): HostBinding {
@@ -1075,7 +1085,7 @@ export interface FakeDepsOptions extends FakeClientOptions {
 
 export function createFakeDeps(options: FakeDepsOptions = {}): FakeDeps {
   const hosts = options.hosts ?? [makeFakeHost()];
-  const hostMap = new Map(hosts.map((host) => [host.hostId, host]));
+  let hostMap = new Map(hosts.map((host) => [host.hostId, host]));
   let currentHostId = options.currentHostId === undefined ? hosts[0]?.hostId ?? null : options.currentHostId;
   const memory = new Map<string, string>();
   const client = createFakeClient(options);
@@ -1108,6 +1118,29 @@ export function createFakeDeps(options: FakeDepsOptions = {}): FakeDeps {
       async remove(hostId) {
         hostMap.delete(hostId);
         if (currentHostId === hostId) currentHostId = null;
+      },
+      /**
+       * Mirrors host-store.ts: `hostIds` must be a permutation of the stored ids,
+       * and the new order is what `list()` returns afterwards — so a reorder
+       * really moves the chip rail in tests.
+       */
+      async reorder(hostIds) {
+        const next = [...hostIds];
+        const known = [...hostMap.keys()];
+        if (next.some((hostId) => typeof hostId !== "string" || hostId.length === 0)) {
+          throw Object.assign(new Error("电脑顺序包含无效标识"), { code: "host/reorder-invalid" });
+        }
+        if (next.length !== known.length || new Set(next).size !== next.length) {
+          throw Object.assign(new Error("电脑顺序与已配对电脑数量不一致"), { code: "host/reorder-invalid" });
+        }
+        const remaining = new Set(known);
+        for (const hostId of next) {
+          if (!remaining.has(hostId)) {
+            throw Object.assign(new Error("电脑顺序包含未知的电脑"), { code: "host/reorder-invalid" });
+          }
+          remaining.delete(hostId);
+        }
+        hostMap = new Map(next.map((hostId) => [hostId, hostMap.get(hostId)!]));
       },
       async getCurrentHostId() {
         return currentHostId;

@@ -54,15 +54,30 @@ export function createHostStore(kv: KeyValueStore): HostStore {
     await kv.set(INDEX_KEY, JSON.stringify([...new Set(hostIds)]));
   }
 
+  /** The bindings the index resolves to, in index order (what `list()` shows). */
+  async function readHosts(): Promise<HostBinding[]> {
+    const hostIds = await readIndex();
+    const hosts: HostBinding[] = [];
+    for (const hostId of hostIds) {
+      const parsed = parseJson(await kv.get(hostKey(hostId)));
+      if (isHostBinding(parsed)) hosts.push(parsed);
+    }
+    return hosts;
+  }
+
+  /**
+   * Ids the reorder must reproduce exactly. `list()` skips an index entry whose
+   * binding is unreadable, so the visible set — not the raw index — is the
+   * contract the UI's order is compared against; writing it back also prunes the
+   * dangling entry, which is what `remove()` would have done.
+   */
+  async function reorderableHostIds(): Promise<string[]> {
+    return (await readHosts()).map((host) => host.hostId);
+  }
+
   return {
     async list() {
-      const hostIds = await readIndex();
-      const hosts: HostBinding[] = [];
-      for (const hostId of hostIds) {
-        const parsed = parseJson(await kv.get(hostKey(hostId)));
-        if (isHostBinding(parsed)) hosts.push(parsed);
-      }
-      return hosts;
+      return readHosts();
     },
 
     async get(hostId) {
@@ -82,6 +97,27 @@ export function createHostStore(kv: KeyValueStore): HostStore {
       await writeIndex(hostIds.filter((item) => item !== hostId));
       const current = await kv.get(CURRENT_KEY);
       if (current === hostId) await kv.delete(CURRENT_KEY);
+    },
+
+    async reorder(hostIds) {
+      const next = Array.isArray(hostIds) ? [...hostIds] : [];
+      const known = await reorderableHostIds();
+      if (next.some((hostId) => typeof hostId !== "string" || hostId.length === 0)) {
+        throw Object.assign(new Error("电脑顺序包含无效标识"), { code: "host/reorder-invalid" });
+      }
+      // Same size and no duplicates: an order may neither drop a computer nor
+      // repeat one.
+      if (next.length !== known.length || new Set(next).size !== next.length) {
+        throw Object.assign(new Error("电脑顺序与已配对电脑数量不一致"), { code: "host/reorder-invalid" });
+      }
+      const remaining = new Set(known);
+      for (const hostId of next) {
+        if (!remaining.has(hostId)) {
+          throw Object.assign(new Error("电脑顺序包含未知的电脑"), { code: "host/reorder-invalid" });
+        }
+        remaining.delete(hostId);
+      }
+      await writeIndex(next);
     },
 
     async getCurrentHostId() {

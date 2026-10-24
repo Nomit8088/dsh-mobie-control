@@ -74,6 +74,13 @@ export interface HostStore {
   get(hostId: string): Promise<HostBinding | null>;
   upsert(host: HostBinding): Promise<void>;
   remove(hostId: string): Promise<void>;
+  /**
+   * Rewrite the saved computer order. `hostIds` is the **complete** new order —
+   * every paired host id, exactly once, in the sequence `list()` must return from
+   * now on. Implementations must reject anything that is not a permutation of the
+   * stored set, so a reorder can never drop a computer or invent an unknown one.
+   */
+  reorder(hostIds: string[]): Promise<void>;
   /** Current selected host id (null when none). */
   getCurrentHostId(): Promise<string | null>;
   setCurrentHostId(hostId: string | null): Promise<void>;
