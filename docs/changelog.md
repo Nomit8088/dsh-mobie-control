@@ -6,6 +6,36 @@
 
 ---
 
+## 2026-10-24 · 发布 Cetus 0.4.0（versionCode 4）：设备能力 + 交付物预览上线
+
+- 触发：用户「完成后 app 发一个新版，我要在手机 app 端动态更新」。
+- **版本**：`0.4.0` / **versionCode 4**（上一版 0.3.0 / vc3）。更新清单按「**严格更高** versionCode
+  判定」，故必须递增；`app.json`（prebuild 源头）与生成的 `apps/mobile/android/app/build.gradle`
+  **两处都要改** —— 后者的 `versionCode/versionName` 是生成时的硬编码值，不是构建时读 `app.json`。
+- **内容**：交付物预览（S16/D5）、设备工具通道 D1、手机文件读写分离 D2、本机助手 D3（T0+T2），
+  外加验收打回的 7 条阻塞缺陷修复（工具注册 schema 方言、bridge lib 陈旧、pre-execute 钩子、
+  Kotlin 三处编译阻塞、预览隐私门 fail-open、`tool_calls` 丢 id、roots 不失效且写工具默认注册）。
+- **构建（✅实测）**：`:app:assembleRelease` BUILD SUCCESSFUL（7m21s）→ **89.3 MB**
+  （93,602,003 B）；`aapt2 dump badging` 实测 `versionCode='4' versionName='0.4.0'`；
+  `apksigner` 实测 `CN=DSH Mobile, OU=release`、`SHA-256 8b57bfda…` —— 与 0.2.0/0.3.0
+  **同一把 release key**，故支持**原地覆盖升级**（无需卸载重装、不需重新配对）。
+- **发布（✅离线验签实测）**：`publish.mjs` 从 APK 读真实 versionCode → `sha256 f997fb04…`，
+  清单自验通过；再用**编进 App 的公钥**独立复验：vc3 手机 `{ok:true}`、vc4 手机 `not-newer`、
+  篡改 `fileUrl`/`sha256` → `signature`、过期 → `expired`；落盘 APK 的 sha256 与清单一致。
+- **产物**：`dist/updates/{dsh-mobile-4.apk, manifest}`（`dist/` 已 gitignore，不随仓库分发）；
+  交付副本 `D:\dev\agent_dev\dsh-mobile-release\dsh-mobile-0.4.0-vc4.apk`。
+- ⏳ **尚未上传 Gateway**（本机无 SSH 私钥与部署凭据，无法 scp）：线上 `/v1/updates/apk/manifest`
+  仍为 vc3，手机「检查更新」暂时看不到 0.4.0。上传须**先 APK 后 manifest**：
+  ```bash
+  scp dist/updates/dsh-mobile-4.apk root@114.132.184.78:/opt/dsh-gateway/data/updates/
+  scp dist/updates/manifest        root@114.132.184.78:/opt/dsh-gateway/data/updates/manifest
+  ```
+  （生产机目录是 `/opt/dsh-gateway/data/updates`，见 `deploy/README.md` §3.1；`publish.mjs` 提示语里的
+  `/var/lib/dsh-gateway/updates` 是手册前半部分的 systemd 形态，**不是**现网形态。manifest 每次请求
+  现读，无需重启 Gateway。）
+
+---
+
 ## 2026-10-24 · 验收打回后的阻塞缺陷修复（P0×7 + P1/P2）
 
 - 触发：`bda2c90` 验收结论「打回」——7 条阻塞缺陷：工具注册用错 schema 方言、bridge lib 陈旧、
