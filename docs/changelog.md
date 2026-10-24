@@ -24,15 +24,16 @@
   篡改 `fileUrl`/`sha256` → `signature`、过期 → `expired`；落盘 APK 的 sha256 与清单一致。
 - **产物**：`dist/updates/{dsh-mobile-4.apk, manifest}`（`dist/` 已 gitignore，不随仓库分发）；
   交付副本 `D:\dev\agent_dev\dsh-mobile-release\dsh-mobile-0.4.0-vc4.apk`。
-- ⏳ **尚未上传 Gateway**（本机无 SSH 私钥与部署凭据，无法 scp）：线上 `/v1/updates/apk/manifest`
-  仍为 vc3，手机「检查更新」暂时看不到 0.4.0。上传须**先 APK 后 manifest**：
-  ```bash
-  scp dist/updates/dsh-mobile-4.apk root@114.132.184.78:/opt/dsh-gateway/data/updates/
-  scp dist/updates/manifest        root@114.132.184.78:/opt/dsh-gateway/data/updates/manifest
-  ```
-  （生产机目录是 `/opt/dsh-gateway/data/updates`，见 `deploy/README.md` §3.1；`publish.mjs` 提示语里的
-  `/var/lib/dsh-gateway/updates` 是手册前半部分的 systemd 形态，**不是**现网形态。manifest 每次请求
-  现读，无需重启 Gateway。）
+- **上传并公网端到端验证（✅实测）**：按「**先 APK 后 manifest**」上传到生产机
+  `/opt/dsh-gateway/data/updates/`（该目录属主是 `ubuntu`，免 sudo 可写；生产目录以此为准，
+  见 `deploy/README.md` §3.1 —— `publish.mjs` 提示语里的 `/var/lib/dsh-gateway/updates` 是手册前半
+  部分的 systemd 形态，**不是**现网形态）。验证：服务端 `sha256sum dsh-mobile-4.apk` = `f997fb04…`
+  且与清单一致；公网 `GET /v1/updates/apk/manifest` → 200 / 547 B，与本地清单**字节相同**；
+  公网下载 APK → 200 / **93,602,003 B** / `content-type: application/vnd.android.package-archive`，
+  下载件 sha256 与清单一致（89.3 MB 用时 155 s）。manifest 每次请求现读，**无需重启 Gateway**。
+- **手机操作**：设置 → 应用更新 → 检查更新 → 下载 → 系统安装器弹窗确认 → 覆盖安装。
+  与 vc3 同一把 release key，**无需卸载重装、无需重新配对**；`versionCode` 严格更高，故会正常
+  提示更新（而不是「已是最新」）。
 
 ---
 
