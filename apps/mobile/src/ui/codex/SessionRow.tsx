@@ -12,7 +12,7 @@
  * (诉求 5) but stays searchable through `filterSessions`.
  */
 import { useRef, useState } from "react";
-import { Animated, Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { Animated, Text, View, type StyleProp, type ViewStyle } from "react-native";
 
 import type { SessionSummary } from "@dsh-mobile/protocol";
 
@@ -122,12 +122,14 @@ export function SessionRow({
     return dropTargetIndex(index, Math.round(deltaY / Math.max(1, stepRef.current)), rowCount);
   }
 
-  const { panHandlers, didDrag } = useLongPressDrag({
+  const { gripProps, pressed: gripPressed } = useLongPressDrag({
     draggable,
     rowId: session.sessionId,
     index,
     getRowStep: () => stepRef.current,
     targetSlotFor,
+    // The grip is the session menu's only entry point, so a tap always opens it.
+    onTap: () => onMenu?.(),
     onDragStart,
     onDragMove,
     onDragEnd,
@@ -137,30 +139,26 @@ export function SessionRow({
    * The grip is rendered for every row: it is the *only* way to reach the session
    * menu, so hiding it while searching would strand pin/rename/fork/archive
    * (T5-F3). Only the long-press drag is conditional, and the hint says which.
+   *
+   * A plain `View` on purpose — `Pressable` overwrites the responder props this
+   * gesture needs, which is what previously made the drag inert on device.
    */
   const grip = (
-    <Pressable
-      {...panHandlers}
-      accessibilityRole="button"
+    <View
+      {...gripProps}
       accessibilityLabel={`会话操作：${sessionTitle(session)}`}
       accessibilityHint={draggable ? "点击打开会话菜单，长按并拖动可调整顺序" : "点击打开会话菜单；搜索或宿主不支持时不能拖动排序"}
-      hitSlop={6}
-      onPress={() => {
-        // A completed reorder must not also open the menu.
-        if (didDrag()) return;
-        onMenu?.();
-      }}
-      style={({ pressed }) => ({
+      style={{
         width: 44,
         minHeight: 44,
         alignSelf: "stretch",
         alignItems: "center",
         justifyContent: "center",
-        opacity: pressed && !dragging ? 0.6 : 1,
-      })}
+        opacity: gripPressed && !dragging ? 0.6 : 1,
+      }}
     >
       <GripIcon size={16} color={dragging ? colors.textSecondary : colors.textTertiary} />
-    </Pressable>
+    </View>
   );
 
   return (

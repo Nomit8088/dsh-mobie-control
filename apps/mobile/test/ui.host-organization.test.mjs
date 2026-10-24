@@ -22,6 +22,7 @@ import {
   dropHostTargetIndex,
   dropHostTargetIndexFromCenters,
   hostRowPitch,
+  hostsHint,
   isSameHostOrder,
   reorderHostIds,
 } from "../src/ui/codex/host-organization.ts";
@@ -282,4 +283,33 @@ test("reordering needs at least two computers", () => {
   assert.equal(canReorderHosts(1), false);
   assert.equal(canReorderHosts(2), true);
   assert.equal(canReorderHosts(9), true);
+});
+
+// ---------------------------------------------------------------------------
+// the subtitle: the finding affordance
+// ---------------------------------------------------------------------------
+
+test("the list subtitle documents the grip in every state", () => {
+  // The grip is the only entry point to reordering, and a one-row list cannot be
+  // reordered — so the single-computer case must still *say* how the order is
+  // edited instead of omitting the feature (it previously read 「共 1 台电脑」 and
+  // users concluded the feature did not exist).
+  assert.match(hostsHint(1), /^共 1 台电脑 · /);
+  assert.match(hostsHint(1), /长按左侧手柄/);
+  assert.match(hostsHint(1), /再配对一台/);
+
+  assert.match(hostsHint(2), /^共 2 台电脑 · /);
+  assert.match(hostsHint(2), /长按左侧手柄/);
+  assert.match(hostsHint(2), /首页/);
+
+  assert.equal(hostsHint(0), "尚未配对电脑");
+  // The count is always carried by the string itself, never left to the caller.
+  assert.match(hostsHint(7), /^共 7 台电脑 · /);
+});
+
+test("the subtitle never promises a drag it cannot offer", () => {
+  // With one computer the wording must be conditional; with two or more it may
+  // state the drag outright. Otherwise the copy lies about what the grip does.
+  assert.ok(!/可排序/.test(hostsHint(1)), "one computer: no unconditional reorder claim");
+  assert.ok(/可排序/.test(hostsHint(2)), "two computers: the gesture is available");
 });

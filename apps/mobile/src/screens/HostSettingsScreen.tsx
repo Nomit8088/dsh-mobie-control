@@ -34,6 +34,7 @@ import {
   canReorderHosts,
   dropHostTargetIndexFromCenters,
   hostRowPitch,
+  hostsHint,
 } from "../ui/codex/host-organization.ts";
 import { useLongPressDrag } from "../ui/codex/useLongPressDrag.ts";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
@@ -48,6 +49,12 @@ const TOP_INSET = StatusBar.currentHeight ?? 24;
  * `hostRowPitch()`.
  */
 const LIST_GAP = metrics.space.md;
+
+/**
+ * Width of the drag grip. 44 matches the platform minimum touch target and the
+ * session list's grip, so the same gesture lives in the same place on both.
+ */
+const GRIP_WIDTH = 44;
 
 /** One in-flight reorder of the computer list. */
 interface HostDrag {
@@ -151,7 +158,7 @@ export function HostSettingsScreen() {
             已配对电脑
           </Text>
           <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-            {hosts.length > 1 ? `共 ${String(hosts.length)} 台电脑 · 长按左侧手柄可排序` : `共 ${String(hosts.length)} 台电脑`}
+            {hostsHint(hosts.length)}
           </Text>
         </View>
 
@@ -291,7 +298,7 @@ function HostOrderRow({
     return dropHostTargetIndexFromCenters(measureHeights(), gap, index, deltaY);
   }
 
-  const { panHandlers, didDrag } = useLongPressDrag({
+  const { gripProps, pressed: gripPressed } = useLongPressDrag({
     draggable,
     rowId: hostId,
     index,
@@ -299,10 +306,38 @@ function HostOrderRow({
     // drop maths and the other rows' shifts use.
     getRowStep: () => hostRowPitch(measureHeights()[index], gap),
     targetSlotFor,
+    // A tap on the grip means the same thing as a tap on the row.
+    onTap: onOpen,
     onDragStart,
     onDragMove: (deltaY, targetIndex) => onDragMove(hostId, deltaY, targetIndex),
     onDragEnd: (targetIndex, anchorIndex) => onDragEnd(hostId, targetIndex, anchorIndex),
   });
+
+  /**
+   * The grip is a plain `View`, deliberately not a `Pressable`: `Pressable`
+   * overwrites the responder props `useLongPressDrag` hands it (see
+   * PRESSABLE_RESERVED_KEYS), which would silently kill the drag. The tap and the
+   * accessibility activation come from `gripProps` instead.
+   */
+  const grip = (
+    <View
+      {...gripProps}
+      accessibilityLabel={`调整电脑顺序：${row.binding.hostName}`}
+      accessibilityHint={
+        draggable ? "长按并拖动可调整这台电脑的顺序，首页的电脑栏会同步；轻点查看详情" : "再配对一台电脑后即可长按拖动排序；点击查看电脑详情"
+      }
+      style={{
+        width: GRIP_WIDTH,
+        minHeight: GRIP_WIDTH,
+        alignSelf: "stretch",
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: gripPressed && !dragging ? 0.6 : 1,
+      }}
+    >
+      <GripIcon size={16} color={dragging ? colors.textSecondary : colors.textTertiary} />
+    </View>
+  );
 
   return (
     <Animated.View
@@ -335,28 +370,7 @@ function HostOrderRow({
         }}
       >
         {/* The grip is the drag origin; a tap behaves like a tap on the row. */}
-        <Pressable
-          {...panHandlers}
-          accessibilityRole="button"
-          accessibilityLabel={`调整电脑顺序：${row.binding.hostName}`}
-          accessibilityHint={
-            draggable ? "长按并拖动可调整这台电脑的顺序，首页的电脑栏会同步" : "再配对一台电脑后即可长按拖动排序；点击查看电脑详情"
-          }
-          hitSlop={6}
-          onPress={() => {
-            // A completed reorder must not also open the detail page.
-            if (didDrag()) return;
-            onOpen();
-          }}
-          style={({ pressed }) => ({
-            width: 44,
-            alignItems: "center",
-            justifyContent: "center",
-            opacity: pressed && !dragging ? 0.6 : 1,
-          })}
-        >
-          <GripIcon size={16} color={dragging ? colors.textSecondary : colors.textTertiary} />
-        </Pressable>
+        {grip}
 
         <Pressable
           accessibilityRole="button"

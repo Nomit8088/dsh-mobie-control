@@ -6,6 +6,47 @@
 
 ---
 
+## 2026-10-24 · 修复：电脑拖拽排序在真机上完全无效（`Pressable` 吞掉了 responder）
+
+- 现象：需求「设置页拖拽排序电脑、首页顺序同步」在 **0.4.0（versionCode 4）** 里能装、能看、但**点不动** ——
+  已配对电脑页每行左侧的 6 点手柄画得出来，长按 250ms 不进入拖拽，松手只是打开详情页。用户据此反馈
+  「UI 上没有这个功能」。已用**已发布 APK 的 Hermes bundle** 反查确认代码确实在包内
+  （`长按左侧手柄可排序` 以 UTF-16LE 存在于 `assets/index.android.bundle`），所以不是版本问题。
+- **根因（RN 安装源码层面，非猜测）**：手柄此前写成 `<Pressable {...panHandlers} onPress=…>`。`Pressable`
+  渲染的是 `<View {...restPropsWithDefaults} {...eventHandlers} />`
+  （`Libraries/Components/Pressable/Pressable.js`），而 `eventHandlers` 来自
+  `Pressability.getEventHandlers()`，它**无条件**展开自己的 `responderEventHandlers`；后者与
+  `PanResponder.panHandlers` 的键名**重名 6 个**：`onStartShouldSetResponder`、`onResponderGrant`、
+  `onResponderMove`、`onResponderRelease`、`onResponderTerminate`、`onResponderTerminationRequest`。
+  后写的 spread 覆盖先写的，`panHandlers` 被逐个丢弃 ⇒ `onPanResponderGrant` 从未执行 ⇒
+  **长按计时器从未启动**。同一写法也用在会话列表 `SessionRow`，所以首页会话拖拽同样只是「单测通过」。
+- 为什么没被发现：原先的验证只有纯函数单测（顺序数学、落点、像素↔槽换算）与手写的 HTML 预览 ——
+  **没有任何一条测试会去驱动 responder 回调**；而 HTML 预览是仿真页面，本来就没有这一屏，从预览验收
+  必然得出「没有」。更直接的原因：本轮之前 `docs/changelog.md` 与 `docs/handoff/` **完全没有提到过
+  电脑排序**，该功能上一次提交时没有留下任何真机验收结论（会话拖拽的真机手势也一直记为 ⏳）。
+- 修正：
+  - 手柄改为**纯 `View`**（`View` 不覆盖 responder prop）。`useLongPressDrag` 改为返回 `gripProps`
+    （responder bag + `accessibilityRole`/`accessibilityActions`/`onAccessibilityAction`）；点击由
+    `onPanResponderRelease` 在「未进入拖拽」时触发 `onTap`，因此不再需要 `didDrag()` 那种
+    「拖后吞掉一次点击」的补丁；拖拽进行中 `onPanResponderTerminationRequest` 返回 `false`，
+    防止 ScrollView 中途夺走手势（闲时仍让出，列表照常滚动）。
+  - 导出 `PRESSABLE_RESERVED_KEYS`（= 上述 6 个键的重名集合）作为该事实的单一出处。
+  - `SessionRow` 同步改用同一 `gripProps`（同一个 bug，同一修法）。
+  - 可发现性：列表副标题抽为 `hostsHint()`，**单台电脑时也说明**排序方式（原文案只有「共 1 台电脑」，
+    功能在 UI 上等于不存在）。
+- 验证：新增 `apps/mobile/test/ui.grip-gesture.test.mjs` **16 例**，用复刻的 hook 运行时驱动真实
+  `onPanResponder*` 回调（长按进入、位移取消、松手取**最后一次**位移而非最远点、被夺走回原位、
+  闲时让出/拖拽中不放、`draggable:false` 仍可点、TalkBack activate），并**读取 RN 安装源码**断言
+  `PRESSABLE_RESERVED_KEYS` 恰为两者交集、`Pressable` 的 spread 顺序、两个列表都不再把裸
+  `panHandlers` 展开到 `Pressable`；该守卫已用变异字符串证明**会失败**（不是恒真）。
+  另：`ui.host-organization` 增至 20 例（新增副标题两例）。
+  全量 `apps/mobile/test/*.test.mjs` 逐文件 **611 / 611 / 0 fail**（49 文件）；
+  `tsc -p apps/mobile/tsconfig.json` 与根 `tsc -p tsconfig.base.json` 均 **0**。
+- **未验证（须真机）**：触摸手感与边缘自动滚动、浅色主题下手柄对比度。上面的测试驱动的是回调契约，
+  不是 Android 触摸系统本身 —— 这类缺陷正是「只有真机能证伪」的那一类。
+
+---
+
 ## 2026-10-24 · 修正 `APP_VERSION_FALLBACK` 与 `app.json` 漂移（0.4.0 发布时漏改）
 
 - 现象：`apps/mobile/src/version.ts` 的 `APP_VERSION_FALLBACK` 仍是 `"0.3.0"`，而 `app.json` 已随 **0.4.0

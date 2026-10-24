@@ -146,3 +146,18 @@ export function hostRowPitch(height: number | undefined, gap: number): number {
 export function canReorderHosts(count: number): boolean {
   return count > 1;
 }
+
+/**
+ * The subtitle the computer list shows under its header.
+ *
+ * The drag affordance is the grip, and a grip cannot reorder one row — so with a
+ * single computer the list used to say only 「共 1 台电脑」 and never mention the
+ * feature. Users read that as the feature being absent. Every branch states the
+ * count **and** how the order is edited, so the affordance is documented
+ * whatever the state.
+ */
+export function hostsHint(count: number): string {
+  if (count <= 0) return "尚未配对电脑";
+  if (count === 1) return "共 1 台电脑 · 再配对一台后即可长按左侧手柄排序";
+  return `共 ${String(count)} 台电脑 · 长按左侧手柄可排序，首页电脑栏同步`;
+}
