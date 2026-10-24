@@ -5,9 +5,81 @@ import type { ControlModelOption, SessionSettingsPatch } from "@dsh-mobile/proto
 import { useAppStore, useAppStoreApi } from "../../store/AppStoreProvider.tsx";
 import { pendingCreateWorkspace, UNGROUPED_KEY } from "../../store/workspaces.ts";
 import { DshConfigBar, DshSelectionSheet, type DshSelectionOption } from "./DshControls.tsx";
+import {
+  InfoIcon,
+  PermissionAutoReviewIcon,
+  PermissionFullAccessIcon,
+  PermissionReadOnlyIcon,
+  PermissionWorkspaceWriteIcon,
+} from "./icons.tsx";
+import { NativeSelectSheet, type NativeSelectRow } from "./NativeSelectSheet.tsx";
+import {
+  permissionPresetConfirmation,
+  permissionPresetLabel,
+  permissionPresetRows,
+  type PermissionPresetRow,
+  type PermissionPresetGlyph,
+} from "./permission-labels.ts";
 import { ActionButton, text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 import { canApplyConfig, commitModelSelection, modelEffortLabel, sameModel, type ModelSelectionScope } from "./model-selection.ts";
+
+/**
+ * Glyph for one permission preset. Unknown Host presets get no icon, matching the
+ * desktop client, which also only draws the glyphs it ships.
+ */
+function permissionPresetIcon(glyph: PermissionPresetGlyph | undefined, color: string) {
+  switch (glyph) {
+    case "shield-check":
+      return <PermissionReadOnlyIcon size={18} color={color} />;
+    case "shield-edit":
+      return <PermissionWorkspaceWriteIcon size={18} color={color} />;
+    case "shield-alert":
+      return <PermissionFullAccessIcon size={18} color={color} />;
+    case "auto":
+      return <PermissionAutoReviewIcon size={18} color={color} />;
+    default:
+      return undefined;
+  }
+}
+
+/** Sheet rows for the permission picker, with the new-session default row first. */
+function permissionSelectRows(
+  rows: readonly PermissionPresetRow[],
+  options: {
+    color: string;
+    current: string | undefined;
+    withDefaultRow: boolean;
+    disabled: boolean;
+    /** The default row is a local-only choice, so it follows a weaker gate. */
+    defaultRowDisabled: boolean;
+  },
+): NativeSelectRow[] {
+  const mapped: NativeSelectRow[] = rows.map((row) => {
+    const icon = permissionPresetIcon(row.glyph, options.color);
+    return {
+      id: row.id,
+      label: row.label,
+      ...(row.description === undefined ? {} : { description: row.description }),
+      ...(icon === undefined ? {} : { icon }),
+      ...(row.badge === undefined ? {} : { badge: row.badge }),
+      selected: row.id === options.current,
+      disabled: options.disabled,
+    };
+  });
+  if (!options.withDefaultRow) return mapped;
+  return [
+    {
+      id: "default",
+      label: "跟随电脑默认",
+      description: "不在手机上覆盖权限，使用电脑端为新会话配置的默认权限",
+      icon: <InfoIcon size={18} color={options.color} />,
+      selected: options.current === undefined,
+      disabled: options.defaultRowDisabled,
+    },
+    ...mapped,
+  ];
+}
 
 /** One current workspace drives both the list and every new conversation. */
 export function DshWorkspaceBar() {
@@ -63,7 +135,12 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
   const modelOption = catalog?.models.find((item) => sameModel(item, model));
   const modelLabel = modelOption?.label ?? model?.model ?? (mode === "new" ? "电脑默认" : "未提供");
   const effortLabel = modelEffortLabel(model);
-  const permissionLabel = catalog?.permissions.find((item) => item.id === permission)?.label ?? permission ?? (mode === "new" ? "电脑默认" : "未提供");
+  // The Host name is only used when it is genuinely customised; otherwise the
+  // localized label wins (see permission-labels.ts).
+  const permissionHost = permission === undefined ? undefined : catalog?.permissions.find((item) => item.id === permission);
+  const permissionLabel = permission === undefined
+    ? (mode === "new" ? "电脑默认" : "未提供")
+    : permissionPresetLabel(permission, permissionHost?.label);
   const busy = state.controlsLoading || state.controlsSaving || state.creatingSession || state.sending;
   const blockedSession = mode === "session" && (settings === null || settings.sessionId !== state.activeSessionId || settings.running);
   // Scope is captured when opening, rather than taken from a later render's store.
@@ -105,6 +182,7 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
   const commonError = state.controlsError ?? (!catalog ? "电脑未提供配置清单。可刷新重试，或更新电脑上的桥接插件。" : undefined);
   const defaultOption = mode === "new" ? [{ id: "default", label: "跟随电脑默认", description: "不覆盖电脑端配置", disabled: blockedSession }] : [];
   const pendingModel = sheet?.kind === "reasoning" ? catalog?.models.find((item) => item.id === sheet.model.id && sameModel(item, sheet.model)) : undefined;
+  const permissionDisabled = !catalog?.canSelectPermission || blockedSession;
   let options: DshSelectionOption[] = [];
   let title = "";
   let subtitle = mode === "new" ? "用于接下来新建的会话。" : "修改当前会话；请等待执行中的回合结束。";
@@ -123,10 +201,39 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
     const disabled = !pendingModel || !catalog?.canSelectModel || blockedSession;
     options = [{ id: "default", label: "模型默认", description: "使用电脑端为该模型配置的默认强度", selected: selectedEffort === undefined, disabled },
       ...[...new Set(pendingModel?.reasoningEfforts ?? [])].map((effort) => ({ id: `effort:${effort}`, label: effort, selected: effort === selectedEffort, disabled }))];
-  } else if (sheet?.kind === "permission") {
-    title = "选择权限";
-    subtitle += " 名称与说明由电脑提供，同时定义文件访问范围与审批策略。";
-    options = [...defaultOption.map((item) => ({ ...item, selected: !permission })), ...(catalog?.permissions ?? []).map((item) => ({ ...item, selected: item.id === permission, disabled: !catalog?.canSelectPermission || blockedSession }))];
+  }
+  // Permission copy always comes from the localized preset table (the Host name
+  // wins only when it is genuinely customised); the sheet is the DSH-style picker
+  // rather than the generic search sheet.
+  const permissionVisible = scopeMatches && sheet?.kind === "permission";
+  const permissionRows = permissionVisible
+    ? permissionSelectRows(permissionPresetRows(catalog?.permissions), {
+      color: colors.textSecondary,
+      current: permission,
+      withDefaultRow: mode === "new",
+      disabled: permissionDisabled,
+      defaultRowDisabled: blockedSession,
+    })
+    : [];
+  const permissionSubtitle = `${subtitle} 每一档决定电脑上的文件访问范围与需要你确认的方式。`;
+  async function selectPermission(id: string, opened: ConfigSheet): Promise<void> {
+    if (id === "default" && mode === "new") {
+      store.getState().setCreatePermission(undefined); close(opened); return;
+    }
+    const hostOption = store.getState().controlCatalog?.permissions.find((item) => item.id === id);
+    // Without a Host catalog nothing is switchable; rows stay disabled, so this
+    // only guards a stale callback.
+    if (hostOption === undefined) return;
+    const confirmation = permissionPresetConfirmation(id, permissionPresetLabel(id, hostOption.label));
+    const scopeNote = mode === "new" ? "用于接下来新建的会话。" : "应用到当前会话。";
+    Alert.alert(confirmation.title, `${confirmation.message}\n${scopeNote}`, [
+      { text: confirmation.cancelLabel, style: "cancel" },
+      {
+        text: confirmation.confirmLabel,
+        style: confirmation.danger ? "destructive" : "default",
+        onPress: () => { void apply({ permission: id }, opened.scope).then((ok) => { if (ok) close(opened); }); },
+      },
+    ]);
   }
   async function select(id: string): Promise<void> {
     const opened = sheet;
@@ -139,24 +246,25 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
     } else if (opened.kind === "reasoning") {
       if (id !== "default" && !id.startsWith("effort:")) return;
       await commitModel(opened, opened.model, id === "default" ? undefined : id.slice("effort:".length));
-    } else if (opened.kind === "permission") {
-      if (id === "default" && mode === "new") {
-        store.getState().setCreatePermission(undefined); close(opened); return;
-      }
-      const option = store.getState().controlCatalog?.permissions.find((item) => item.id === id);
-      if (!option) return;
-      Alert.alert("确认切换权限", `${option.label}\n${option.description ?? "将采用电脑端此预设定义的文件访问和审批策略。"}\n${mode === "new" ? "用于接下来新建的会话。" : "应用到当前会话。"}`, [
-        { text: "取消", style: "cancel" },
-        { text: "确认切换", onPress: () => { void apply({ permission: id }, opened.scope).then((ok) => { if (ok) close(opened); }); } },
-      ]);
+    } else {
+      await selectPermission(id, opened);
     }
   }
   return <>
     <DshConfigBar items={[
       { key: "model", label: `模型 · ${modelLabel}${model ? ` · ${effortLabel}` : ""}`, accessibilityLabel: `当前模型：${modelLabel}，思考强度：${model ? effortLabel : "跟随电脑默认"}，选择模型和思考强度`, disabled: !online || busy, onPress: () => open("model") },
-      { key: "permission", label: `权限 · ${permissionLabel}`, disabled: !online || busy, onPress: () => open("permission") },
+      { key: "permission", label: `权限 · ${permissionLabel}`, accessibilityLabel: `当前权限：${permissionLabel}，选择权限`, disabled: !online || busy, onPress: () => open("permission") },
     ]} />
-    <DshSelectionSheet visible={scopeMatches} title={title} subtitle={subtitle} options={options} busy={busy}
+    <NativeSelectSheet visible={permissionVisible} title="选择权限" subtitle={permissionSubtitle}
+      rows={permissionRows} busy={busy} error={commonError} onClose={() => setSheet(null)} onSelect={(id) => { void select(id); }}
+      footer={<View style={{ gap: metrics.space.sm }}>
+        {blockedSession ? <Text style={text(13, { color: colors.textSecondary })}>会话忙碌或配置读取中；请等待本回合结束后刷新。</Text> : null}
+        <ActionButton label="刷新电脑配置" disabled={!online || busy} onPress={() => {
+          if (!sheet || !permissionVisible) return;
+          void store.getState().refreshControlCatalog(); if (mode === "session") void store.getState().refreshSessionSettings();
+        }} />
+      </View>} />
+    <DshSelectionSheet visible={scopeMatches && sheet?.kind !== "permission"} title={title} subtitle={subtitle} options={options} busy={busy}
       showSearch={sheet?.kind !== "reasoning"} onBack={sheet?.kind === "reasoning" ? () => setSheet((value) => value?.kind === "reasoning" ? { kind: "model", scope: value.scope } : value) : undefined}
       error={commonError} onClose={() => setSheet(null)} onSelect={select}
       footer={<View style={{ gap: metrics.space.sm }}>

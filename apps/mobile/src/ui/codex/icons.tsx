@@ -8,6 +8,7 @@
  * Every icon resolves its own colour from the active palette unless the caller
  * passes one explicitly, so icons stay legible in both light and dark mode.
  */
+import type { ReactNode } from "react";
 import { View, type StyleProp, type ViewStyle } from "react-native";
 
 import { useCodexColors } from "./tokens.ts";
@@ -666,6 +667,157 @@ export function ForkIcon({ size = 16, color, style }: IconProps) {
       <View style={{ position: "absolute", top: forkY, right: 0, width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "40deg" }] }} />
       <View style={{ position: "absolute", top: forkY + arm * 0.6, left: size * 0.1, width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
       <View style={{ position: "absolute", top: forkY + arm * 0.6, right: size * 0.1, width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/*
+ * Permission-preset icons below. Appended last on purpose: other features import
+ * the icons above by name, so the existing exports keep their positions.
+ */
+
+/**
+ * Shield outline shared by the permission-preset icons.
+ *
+ * A true shield needs an SVG path, and this app ships no icon dependency; a
+ * rounded crest with a strongly rounded bottom reads as a shield at these sizes
+ * and keeps the same thin monochrome stroke as the rest of the file.
+ */
+function ShieldFrame({ size, color, style, children }: {
+  /** Resolved pixel size; callers pass their own default. */
+  size: number;
+  color?: string;
+  style?: StyleProp<ViewStyle>;
+  children: ReactNode;
+}) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.3, size * 0.085);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          position: "absolute",
+          width: size * 0.9,
+          height: size * 0.96,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderTopLeftRadius: size * 0.22,
+          borderTopRightRadius: size * 0.22,
+          borderBottomLeftRadius: size * 0.46,
+          borderBottomRightRadius: size * 0.46,
+        }}
+      />
+      {children}
+    </View>
+  );
+}
+
+/** Shield with a check: read-only sandbox, nothing on disk may change. */
+export function PermissionReadOnlyIcon({ size = 20, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.1);
+  return (
+    <ShieldFrame size={size} color={color} style={style}>
+      <View style={{ width: size * 0.52, height: size * 0.4 }}>
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: "34%",
+            width: "42%",
+            height: stroke,
+            borderRadius: stroke,
+            backgroundColor: ink,
+            transform: [{ rotate: "45deg" }],
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            left: "24%",
+            top: "22%",
+            width: "76%",
+            height: stroke,
+            borderRadius: stroke,
+            backgroundColor: ink,
+            transform: [{ rotate: "-45deg" }],
+          }}
+        />
+      </View>
+    </ShieldFrame>
+  );
+}
+
+/** Shield with a pencil stroke: edits allowed, but only inside the workspace. */
+export function PermissionWorkspaceWriteIcon({ size = 20, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.1);
+  const nib = Math.max(2, size * 0.15);
+  return (
+    <ShieldFrame size={size} color={color} style={style}>
+      <View style={{ width: size * 0.56, height: size * 0.56 }}>
+        <View
+          style={{
+            position: "absolute",
+            left: "12%",
+            top: "44%",
+            width: "74%",
+            height: stroke,
+            borderRadius: stroke,
+            backgroundColor: ink,
+            transform: [{ rotate: "-45deg" }],
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            bottom: 0,
+            width: nib,
+            height: nib,
+            borderBottomLeftRadius: nib * 0.6,
+            backgroundColor: ink,
+          }}
+        />
+      </View>
+    </ShieldFrame>
+  );
+}
+
+/** Shield with an exclamation: the unrestricted preset, the one with real risk. */
+export function PermissionFullAccessIcon({ size = 20, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.1);
+  return (
+    <ShieldFrame size={size} color={color} style={style}>
+      <View style={{ alignItems: "center", gap: Math.max(1.6, size * 0.08) }}>
+        <View style={{ width: stroke, height: size * 0.26, borderRadius: stroke, backgroundColor: ink }} />
+        <View style={{ width: stroke, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+      </View>
+    </ShieldFrame>
+  );
+}
+
+/** Six-spoke spark: the experimental same-model auto-review preset (EXP). */
+export function PermissionAutoReviewIcon({ size = 20, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.09);
+  const arm = size * 0.66;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      {[0, 60, 120].map((angle) => (
+        <View
+          key={angle}
+          style={{
+            position: "absolute",
+            width: arm,
+            height: stroke,
+            borderRadius: stroke,
+            backgroundColor: ink,
+            transform: [{ rotate: `${String(angle)}deg` }],
+          }}
+        />
+      ))}
     </View>
   );
 }
