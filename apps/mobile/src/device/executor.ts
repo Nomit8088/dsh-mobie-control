@@ -7,10 +7,16 @@
  * (`DeviceKernel`) is bound to the native module in bootstrap. Security rules:
  *  - `fs.*` paths are validated against the kernel's ALLOWED ROOTS — the scope
  *    string from the bridge is advisory, the phone re-checks containment;
- *  - results are size-guarded: one result rides one ≤256 KiB inbound frame;
+ *  - reads additionally pass the L2 read policy (`ReadGate`), so a revoked or
+ *    never-granted root cannot be read just because the bridge asked;
+ *  - writes re-confirm on the phone EVERY time: a live WriteTicket is policy
+ *    authorisation only and never suppresses the physical-device alert;
+ *  - results are size-guarded (raw bytes): one result rides one ≤180 KiB
+ *    inbound frame;
  *  - permission failures map to `device/permission-denied`, never a generic
  *    error, so the model can tell the user what to enable.
  */
+import { DEVICE_TOOL_RESULT_MAX_BYTES } from "@dsh-mobile/protocol";
 
 /** One tool's platform state for `device/capabilities` reporting. */
 export interface DeviceToolState {
@@ -24,6 +30,11 @@ export interface DeviceToolState {
 export interface DeviceKernel {
   /** Directory roots fs.* calls may touch, as canonical absolute paths. */
   fsRoots(): string[];
+  /**
+   * Optional async refresh of {@link fsRoots}: SAF grants change while the
+   * session is live, so the executor re-reads before enforcing containment.
+   */
+  refreshFsRoots?(): Promise<void>;
   fsList(root: string, max: number): Promise<Array<{ name: string; kind: "file" | "directory"; bytes?: number }>>;
   fsRead(path: string, offset: number, maxBytes: number): Promise<{ data: string; bytes: number; eof: boolean }>;
   fsWrite?(path: string, dataBase64: string, append: boolean): Promise<{ bytes: number }>;
@@ -35,7 +46,11 @@ export interface DeviceKernel {
 
 /** Write-side collaborators (D2): policy truth + the human confirmation gate. */
 export interface WriteGate {
-  /** Phone-local confirm dialog; resolves false ⇒ device/user-rejected. */
+  /**
+   * Phone-local confirm dialog; resolves false ⇒ device/user-rejected.
+   * Called on EVERY write, including ticket-backed ones — the ticket is policy
+   * authorisation, not permission to skip the physical-device alert.
+   */
   confirmWrite(path: string, bytes: number): Promise<boolean>;
   /** L2 policy engine (FilePolicyEngine-shaped subset). */
   resolveWrite(path: string, bytes?: number): Promise<
@@ -47,8 +62,16 @@ export interface WriteGate {
   consumeTicket(ticketId: string, target: string): Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
+/**
+ * Read-side policy gate (L2 `FilePolicyEngine.resolveRead` subset). Structurally
+ * typed so the phone executor does not depend on the policy module.
+ */
+export interface ReadGate {
+  resolveRead(target: string): Promise<{ kind: "allow" } | { kind: "deny"; reason: string }>;
+}
+
 /** Upper bound mirroring the bridge's inbound frame budget with headroom. */
-export const DEVICE_RESULT_MAX_BYTES = 180 * 1024;
+export const DEVICE_RESULT_MAX_BYTES = DEVICE_TOOL_RESULT_MAX_BYTES;
 const DEFAULT_FS_READ_BYTES = 64 * 1024;
 
 export class DeviceExecutorError extends Error {
@@ -89,17 +112,20 @@ export class DeviceExecutor {
   private readonly sink: DeviceCallSink;
   private readonly log?: (line: string) => void;
   private readonly writeGate?: WriteGate;
+  private readonly readGate?: ReadGate;
 
   constructor(
     kernel: DeviceKernel,
     sink: DeviceCallSink,
     log?: (line: string) => void,
     writeGate?: WriteGate,
+    readGate?: ReadGate,
   ) {
     this.kernel = kernel;
     this.sink = sink;
     this.log = log;
     this.writeGate = writeGate;
+    this.readGate = readGate;
   }
 
   /** Bridge dispatch entry; must be answered with exactly one result. */
@@ -150,21 +176,44 @@ export class DeviceExecutor {
     return this.kernel.toolStates();
   }
 
+  /**
+   * Fresh allowed-roots view. A refresh failure keeps the last known snapshot:
+   * a read-side call must never become allowed because the permission probe
+   * itself failed.
+   */
+  private async allowedRoots(): Promise<readonly string[]> {
+    try {
+      await this.kernel.refreshFsRoots?.();
+    } catch {
+      // keep the last known view
+    }
+    return this.kernel.fsRoots();
+  }
+
+  /** Containment + L2 read policy for one read-side target. */
+  private async assertReadable(target: string, what: string): Promise<void> {
+    if (!pathWithinRoots(target, await this.allowedRoots())) {
+      throw new DeviceExecutorError("device/scope-not-granted", what + " outside the phone's allowed roots");
+    }
+    const gate = this.readGate;
+    if (gate === undefined) return;
+    const decision = await gate.resolveRead(target);
+    if (decision.kind === "deny") {
+      throw new DeviceExecutorError("device/scope-not-granted", what + " rejected by the read policy: " + decision.reason);
+    }
+  }
+
   private async run(tool: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     switch (tool) {
       case "fs.list": {
         const root = typeof args.root === "string" ? args.root : "";
-        if (!pathWithinRoots(root, this.kernel.fsRoots())) {
-          throw new DeviceExecutorError("device/scope-not-granted", "root outside the phone's allowed roots");
-        }
+        await this.assertReadable(root, "root");
         const max = clampInt(args.max, 1, 200, 50);
         return { ok: true, entries: await this.kernel.fsList(root, max) };
       }
       case "fs.read": {
         const path = typeof args.path === "string" ? args.path : "";
-        if (!pathWithinRoots(path, this.kernel.fsRoots())) {
-          throw new DeviceExecutorError("device/scope-not-granted", "path outside the phone's allowed roots");
-        }
+        await this.assertReadable(path, "path");
         const offset = args.offset === undefined ? 0 : clampInt(args.offset, 0, Number.MAX_SAFE_INTEGER, 0);
         const maxBytes = clampInt(args.maxBytes, 1, DEVICE_RESULT_MAX_BYTES, DEFAULT_FS_READ_BYTES);
         const value = await this.kernel.fsRead(path, offset, maxBytes);
@@ -174,7 +223,10 @@ export class DeviceExecutor {
       case "fs.write": {
         // Write gate (protocol §5.12 / plan §1.3): L2 policy + human confirm on
         // the phone. The DSH-side approval already happened (pre-execute ask);
-        // this is the second, physical-device confirmation.
+        // this is the second, physical-device confirmation. Two independent
+        // layers, so a live WriteTicket must NOT skip the alert: the ticket
+        // authorises the policy layer, the user authorises this particular
+        // write — every time.
         const gate = this.writeGate;
         const write = this.kernel.fsWrite;
         const path = typeof args.path === "string" ? args.path : "";
@@ -183,19 +235,24 @@ export class DeviceExecutor {
         if (gate === undefined || write === undefined) {
           throw new DeviceExecutorError("device/unavailable", "此构建不支持写手机文件");
         }
+        if (!pathWithinRoots(path, await this.allowedRoots())) {
+          throw new DeviceExecutorError("device/scope-not-granted", "path outside the phone's allowed roots");
+        }
         if (data.length === 0) throw new DeviceExecutorError("device/permission-denied", "空载荷");
+        // Budget is raw bytes; base64 is the transport encoding only.
         const rawBytes = Math.floor((data.length * 3) / 4);
         if (rawBytes > DEVICE_RESULT_MAX_BYTES) {
-          throw new DeviceExecutorError("device/too-large", "单次写入超过 180 KiB 上限");
+          throw new DeviceExecutorError("device/too-large", "单次写入超过 180 KiB（原始字节）上限");
         }
         const decision = await gate.resolveWrite(path, rawBytes);
         if (decision.kind === "deny") {
           throw new DeviceExecutorError("device/scope-not-granted", "写入被策略拒绝：" + decision.reason);
         }
+        // Policy allowed it (with or without a ticket) — still ask the human.
+        const confirmed = await gate.confirmWrite(path, rawBytes);
+        if (!confirmed) throw new DeviceExecutorError("device/user-rejected", "用户拒绝了本次写入");
         let ticketId: string | undefined = decision.kind === "allow" ? decision.viaTicket?.ticketId : undefined;
         if (decision.kind === "needs-confirm") {
-          const confirmed = await gate.confirmWrite(path, rawBytes);
-          if (!confirmed) throw new DeviceExecutorError("device/user-rejected", "用户拒绝了本次写入");
           const ticket = await gate.approveWrite(decision.grant.grantId, parentPrefix(path));
           ticketId = ticket.ticketId;
         }

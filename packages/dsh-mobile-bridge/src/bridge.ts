@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { BRIDGE_CAPABILITIES, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobile/protocol";
 import { encodePairingUri } from "@dsh-mobile/protocol";
@@ -298,6 +298,31 @@ function parseSettingsPatch(args: Record<string, unknown>): SessionSettingsPatch
   return { sessionId, ...(model === undefined ? {} : { model }), ...(preset === undefined ? {} : { preset }), ...(permission === undefined ? {} : { permission }) };
 }
 
+/**
+ * Adapter between the cordis `tools/pre-execute` waterfall and the device
+ * channel's single-argument gate handler.
+ *
+ * Cordis runs waterfall listeners outermost-first and a listener that does not
+ * call `next()` vetoes the rest of the chain; dsh-tools then reads the gate as
+ * `gate.kind`, so returning `undefined` is not a pass-through — it is a
+ * TypeError. Every tool this bridge does not gate (including tools owned by
+ * other plugins) must therefore be delegated with `next()`.
+ *
+ * Exported so the delegation contract is testable without booting a bridge.
+ */
+export function preExecuteAdapter(
+  handler: (toolName: string, args: Record<string, unknown>) => { kind: "ask"; reason: string; displayReason?: string } | undefined,
+): (exec: unknown, next: () => unknown) => unknown {
+  return (exec, next) => {
+    const record = (typeof exec === "object" && exec !== null ? exec : {}) as { name?: unknown; arguments?: unknown };
+    const result = handler(
+      String(record.name ?? ""),
+      (typeof record.arguments === "object" && record.arguments !== null ? record.arguments : {}) as Record<string, unknown>,
+    );
+    return result === undefined ? next() : result;
+  };
+}
+
 export class Bridge {
   private readonly activity: ActivityService;
   private readonly ctx: BridgeContext;
@@ -521,42 +546,50 @@ export class Bridge {
     // Device tool channel (protocol §5.12): optional `tools` runtime by the
     // same lazy-lookup rule — a profile without it loads fine and the `device`
     // capability is simply withheld.
+    //
+    // The channel is constructed here, inside start(), so a bad registration
+    // (unsupported schema, a `register()` that throws) must not be allowed to
+    // abort the rest of start(): that would leave the transport, the in-GUI
+    // pages and the pairing route unstarted while index.ts only logs one line.
+    // Degrading to "no device capability" keeps the bridge usable.
+    this.deviceTools = undefined;
     const toolsCandidate = this.optionalService<ToolRuntimeLike>("tools");
     const toolsRuntime =
       toolsCandidate !== undefined && typeof toolsCandidate.register === "function" ? toolsCandidate : undefined;
     if (toolsCandidate !== undefined && toolsRuntime === undefined) {
       this.log("warn", "tools service exposes no register(): device tool channel withheld");
     }
-    this.deviceTools =
-      toolsRuntime === undefined
-        ? undefined
-        : new DeviceToolChannel({
-            tools: toolsRuntime,
-            store,
-            authorize: (connection: DeviceConnectionInfo) =>
-              connection.bindingId === undefined
-                ? { ok: false, code: "protocol/not-authenticated" }
-                : checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
-                    now: Date.now(),
-                  }).ok
-                  ? { ok: true }
-                  : { ok: false, code: "auth/binding-revoked" },
-            // DSH approval hook for write tools: `{kind:'ask'}` per call (the
-            // official pre-execute waterfall calls ctx.approval.request).
-            registerPreExecute:
-              typeof this.ctx.on === "function"
-                ? (handler) => {
-                    this.ctx.on?.("tools/pre-execute", (exec: unknown) => {
-                      const record = (typeof exec === "object" && exec !== null ? exec : {}) as { name?: unknown; arguments?: unknown };
-                      return handler(
-                        String(record.name ?? ""),
-                        (typeof record.arguments === "object" && record.arguments !== null ? record.arguments : {}) as Record<string, unknown>,
-                      );
-                    });
-                  }
-                : undefined,
-            log: (level, message) => this.log(level, message),
-          });
+    if (toolsRuntime !== undefined) {
+      try {
+        this.deviceTools = new DeviceToolChannel({
+          tools: toolsRuntime,
+          store,
+          // Write tools are opt-in (config default false): read-only unless the
+          // operator explicitly enables the mutating surface.
+          writeEnabled: this.config.deviceWriteEnabled === true,
+          authorize: (connection: DeviceConnectionInfo) =>
+            connection.bindingId === undefined
+              ? { ok: false, code: "protocol/not-authenticated" }
+              : checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
+                  now: Date.now(),
+                }).ok
+                ? { ok: true }
+                : { ok: false, code: "auth/binding-revoked" },
+          // DSH approval hook for write tools: `{kind:'ask'}` per call (the
+          // official pre-execute waterfall calls ctx.approval.request).
+          registerPreExecute:
+            typeof this.ctx.on === "function"
+              ? (handler) => {
+                  this.ctx.on?.("tools/pre-execute", preExecuteAdapter(handler));
+                }
+              : undefined,
+          log: (level, message) => this.log(level, message),
+        });
+      } catch (error) {
+        this.deviceTools = undefined;
+        this.log("error", "device tool channel disabled: " + (error instanceof Error ? error.message : String(error)));
+      }
+    }
 
     const owner = new OwnerEventClient(
       {
@@ -634,8 +667,8 @@ export class Bridge {
           this.deviceTools?.clearConnection(connection.id);
           this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
         },
-        onDeviceRes: (_connection, frame) => this.deviceTools?.onClientRes(frame),
-        onDeviceResult: (_connection, frame) => this.deviceTools?.onResult(frame),
+        onDeviceRes: (connection, frame) => this.deviceTools?.onClientRes(frame, connection.id),
+        onDeviceResult: (connection, frame) => this.deviceTools?.onResult(frame, connection.id),
         onDeviceProgress: (connection, frame) => {
           this.log("info", "device progress callId=" + frame.callId + " seq=" + frame.seq + " phase=" + String(frame.phase ?? "?") + " from " + connection.id);
         },
@@ -1178,8 +1211,8 @@ export class Bridge {
       if (cap === "control/catalog" && this.controls?.available !== true && this.workspaces?.managementAvailable !== true) continue;
       if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true) continue;
       if (cap === "attachment" && this.attachments?.available !== true) continue;
-      if (cap === "file" && this.files?.available !== true) continue;
-      if (cap === "device" && this.deviceTools === undefined) continue;
+      if (cap === CAP_FILE && this.files?.available !== true) continue;
+      if (cap === CAP_DEVICE && this.deviceTools === undefined) continue;
       caps.push(cap);
     }
     return caps;

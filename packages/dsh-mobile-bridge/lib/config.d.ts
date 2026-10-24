@@ -74,6 +74,11 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     gatewayEnrollCode: z<string, string, "plain">;
     /** Enable outbound Gateway uplink connection. */
     gatewayEnabled: z<boolean, boolean, "defined">;
+    /**
+     * Register the write-capable device tools (`device_fs_write`). Default false:
+     * fail-closed, the read-only tool set is the shipped posture.
+     */
+    deviceWriteEnabled: z<boolean, boolean, "volatile-defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
@@ -130,5 +135,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     gatewayEnrollCode: z<string, string, "plain">;
     /** Enable outbound Gateway uplink connection. */
     gatewayEnabled: z<boolean, boolean, "defined">;
+    /**
+     * Register the write-capable device tools (`device_fs_write`). Default false:
+     * fail-closed, the read-only tool set is the shipped posture.
+     */
+    deviceWriteEnabled: z<boolean, boolean, "volatile-defined">;
 }>>, "plain">;
 export type BridgeConfigSchema = ReturnType<typeof Config>;

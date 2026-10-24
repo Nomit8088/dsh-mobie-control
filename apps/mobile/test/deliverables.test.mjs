@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { extractPresentedFiles, presentedBasename, presentedExt, isSilentEventType } from "../src/chat/parse.ts";
 import { createChatReducer } from "../src/chat/reducer.ts";
 import { decodeBase64, downloadDeliverable, purposeForKind } from "../src/preview/reader.ts";
-import { cacheKeyMaterial, evictionPlan } from "../src/preview/cache.ts";
+import { cacheKeyMaterial, evictionPlan, DeliverableCache } from "../src/preview/cache.ts";
 
 function presentedData(files, turn = 3) {
   return { turn, callId: "call_1", files };
@@ -200,4 +200,77 @@ test("cacheKeyMaterial joins with NUL so path parts cannot forge boundaries", ()
   const b = cacheKeyMaterial("h1", "s", 2, 0, "v1");
   assert.equal(a.includes("s/1"), true);
   assert.notEqual(a, b);
+});
+
+// ---------------------------------------------------------------------------
+// cache release path ("forget this computer")
+// ---------------------------------------------------------------------------
+
+function memoryOps() {
+  const files = new Map();
+  let index = [];
+  return {
+    files,
+    cleared: 0,
+    async appendPart(key, chunk) {
+      files.set(key + ".part", [...(files.get(key + ".part") ?? []), ...chunk]);
+    },
+    async discardPart(key) {
+      files.delete(key + ".part");
+    },
+    async promote(key, ext) {
+      const bytes = (files.get(key + ".part") ?? []).length;
+      files.delete(key + ".part");
+      files.set(key + "." + ext, bytes);
+      return bytes;
+    },
+    async readText() {
+      return "text";
+    },
+    async readBytes() {
+      return new Uint8Array();
+    },
+    async removeEntry(key, ext) {
+      files.delete(key + "." + ext);
+      files.delete(key + ".part");
+    },
+    async readIndex() {
+      return index;
+    },
+    async writeIndex(entries) {
+      index = entries;
+    },
+    now: () => 1,
+  };
+}
+
+test("DeliverableCache.clearAll drops entries and the index (fallback path)", async () => {
+  const ops = memoryOps();
+  await ops.writeIndex([{ key: "k1", name: "a.md", ext: "md", bytes: 3, lastAccessMs: 1, verified: true }]);
+  ops.files.set("k1.md", 3);
+  const cache = new DeliverableCache(ops);
+  assert.equal((await cache.lookup("k1")).key, "k1");
+
+  await cache.clearAll();
+  assert.deepEqual(await ops.readIndex(), []);
+  assert.equal(ops.files.has("k1.md"), false);
+  assert.equal(await cache.lookup("k1"), null); // nothing survives as a verified hit
+});
+
+test("DeliverableCache.clearAll prefers the adapter's wholesale wipe", async () => {
+  const ops = memoryOps();
+  await ops.writeIndex([{ key: "k1", name: "a.md", ext: "md", bytes: 3, lastAccessMs: 1, verified: true }]);
+  ops.files.set("k1.md", 3);
+  ops.files.set("orphan.part", 9); // in-flight part with no index entry
+  ops.clearAll = async () => {
+    ops.cleared += 1;
+    ops.files.clear();
+  };
+  const cache = new DeliverableCache(ops);
+
+  await cache.clearAll();
+  assert.equal(ops.cleared, 1);
+  assert.equal(ops.files.size, 0); // orphaned part removed too
+  assert.deepEqual(await ops.readIndex(), []);
+  assert.equal(await cache.lookup("k1"), null);
 });

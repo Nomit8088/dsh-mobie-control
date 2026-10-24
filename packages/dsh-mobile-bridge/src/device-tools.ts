@@ -1,8 +1,13 @@
 /**
- * Device tool channel (protocol §5.12): registers read-only device tools on
- * the Host `tools` runtime and dispatches their executions to the phone over
- * the existing WSS as bridge→phone `req` frames — the protocol's one reverse
- * RPC direction.
+ * Device tool channel (protocol §5.12): registers device tools on the Host
+ * `tools` runtime and dispatches their executions to the phone over the
+ * existing WSS as bridge→phone `req` frames — the protocol's one reverse RPC
+ * direction.
+ *
+ * Registered set: the four read-risk tools always; `fs.write` only when
+ * {@link DeviceToolChannelOptions.writeEnabled} is true (fail-closed: the
+ * shipped posture is read-only, so a misconfigured profile cannot hand the
+ * phone a write surface by accident).
  *
  * Authorization model (declaration ≠ self-report):
  *  - the phone reports per-tool state via `device/capabilities` (advisory);
@@ -11,19 +16,32 @@
  *  - a dispatch additionally re-runs the connection authorization check, so a
  *    revoked binding can never be reached through this channel either.
  *
- * Dispatch semantics: one `dc_*` callId per execution, idempotent at the
- * transport layer (a replayed callId with identical arguments returns the
- * recorded outcome; different arguments fail as `device/conflict`), bounded by
- * `deadlineMs` with a bridge-side fallback timer, cancellable via
- * `device/tool/cancel` or the DSH tool `exec.signal`. Connection loss fails
- * every pending call for that connection with `device/offline`.
+ * Dispatch semantics: one `dc_*` callId per execution, bounded by `deadlineMs`
+ * with a bridge-side fallback timer, cancellable via `device/tool/cancel` or
+ * the DSH tool `exec.signal`. Result frames are bound to the connection that
+ * received the call: a `res`/`result` frame arriving on another connection is
+ * ignored. Once a call settles it leaves `pending`, so a replayed result frame
+ * for the same callId is idempotently ignored. Connection loss fails every
+ * pending call for that connection with `device/offline`.
+ *
+ * Write payloads are size-checked *before* any frame is sent: the base64 `data`
+ * argument is converted back to its raw byte count and rejected as
+ * `device/too-large` above {@link DEVICE_TOOL_RESULT_MAX_BYTES}. Sending an
+ * oversized frame instead would trip the transport's fatal frame limit and drop
+ * the whole connection, so the check must happen on this side.
  *
  * The structural `ToolRuntimeLike` follows the repo discipline of never
- * importing `@deepseek-ai/*` by name: definitions are plain objects matching
- * the DSH tool DSL (see dsh-tool-present's `defineTool` output).
+ * importing `@deepseek-ai/*` by name: definitions carry the *compiled* raw JSON
+ * Schema subset the DSH tool registry validates, and {@link
+ * assertSupportedSchemaLike} re-checks that subset locally so a regression is
+ * caught here instead of at `register()`. The conversion author-DSL → raw
+ * (per-property `required: true` hoisted into an object-level `required` array,
+ * `type: "json"` becoming an empty annotation node) is reproduced literally —
+ * see the probe recorded in the task report.
  */
 import {
   BridgeError,
+  DEVICE_TOOL_RESULT_MAX_BYTES,
   makeDeviceToolCall,
   makeDeviceToolCancel,
   type ClientResFrame,
@@ -39,11 +57,16 @@ export interface ToolRuntimeLike {
   register(definition: ToolDefinitionLike): () => void;
 }
 
-/** Structural view of the DSH tool DSL definition object. */
+/** Structural view of a compiled DSH tool definition object. */
 export interface ToolDefinitionLike {
   name: string;
   description: string;
-  /** DSH ParameterSchemaSpec: implicit open object root, per-property required. */
+  /**
+   * The **compiled** raw JSON Schema object root (`{type:'object',properties,
+   * required}`), exactly what `defineTool` would produce from the author DSL.
+   * The registry runs `assertSupportedJsonSchema` on it and rejects the DSL
+   * shape (per-property `required: true`).
+   */
   parameters: Record<string, unknown>;
   output: {
     schema: Record<string, unknown>;
@@ -70,6 +93,11 @@ export interface DeviceConnectionInfo {
 export interface DeviceToolChannelOptions {
   tools: ToolRuntimeLike;
   store: BridgeStore;
+  /**
+   * Register the write-risk specs (`fs.write`). Defaults to false: fail-closed,
+   * because a write tool is a phone-mutating surface that must be opted into.
+   */
+  writeEnabled?: boolean;
   /** Per-dispatch authorization re-check for the picked connection (revocation/epoch/lease). */
   authorize: (connection: DeviceConnectionInfo) => { ok: true } | { ok: false; code: string };
   /**
@@ -84,27 +112,30 @@ export interface DeviceToolChannelOptions {
 
 interface PendingCall {
   callId: string;
+  /** Idempotency key of the outbound `req` frame; the matching `res` is looked up by it. */
+  requestId: string;
   toolId: string;
   connectionId: string;
-  argsJson: string;
   resolve: (value: unknown) => void;
   reject: (error: BridgeError) => void;
   timer: ReturnType<typeof setTimeout>;
-  accepted: boolean;
   abort?: () => void;
 }
 
-interface CompletedCall {
+interface CallOutcome {
   ok: boolean;
   value?: unknown;
   error?: { code: string; message?: string };
 }
 
-/** Upper bound for tool results that ride one phone→bridge frame (256 KiB inbound ceiling). */
-const DEVICE_RESULT_MAX_BYTES = 180 * 1024;
+/**
+ * Upper bound for device tool payloads that ride one frame, in **raw** bytes —
+ * both the phone→bridge `device/tool/result` value and the bridge→phone
+ * `fs.write` base64 `data` (compared after decoding to raw size).
+ */
+export const DEVICE_RESULT_LIMIT = DEVICE_TOOL_RESULT_MAX_BYTES;
 const DEFAULT_DEADLINE_MS = 30_000;
 const MAX_DEADLINE_MS = 120_000;
-const COMPLETED_RETENTION_MS = 3_600_000;
 const callCounter = { next: 0 };
 
 function newCallId(now: number): string {
@@ -114,6 +145,142 @@ function newCallId(now: number): string {
 
 function newRequestId(): string {
   return "h_" + Math.random().toString(36).slice(2, 10);
+}
+
+/**
+ * Raw byte count of a base64 payload, from its encoded length. Padding is
+ * stripped first so the exact figure is recovered (`4 encoded chars = 3 raw
+ * bytes`); the result is compared against the raw-byte frame budget.
+ */
+export function base64RawBytes(data: string): number {
+  const body = data.endsWith("==") ? data.slice(0, -2) : data.endsWith("=") ? data.slice(0, -1) : data;
+  return Math.floor((body.length * 3) / 4);
+}
+
+/** JSON Schema types the DSH validator accepts. */
+const SCHEMA_TYPES: readonly string[] = ["object", "array", "string", "number", "integer", "boolean", "null"];
+const SCALAR_TYPES: readonly string[] = ["string", "number", "integer", "boolean", "null"];
+const CONSTRAINT_KEYWORDS = new Set(["type", "oneOf", "properties", "required", "additionalProperties", "items", "enum", "const"]);
+const ANNOTATION_KEYWORDS = new Set(["description", "title", "default", "examples"]);
+/** Keywords that only make sense together with `type` or `oneOf`. */
+const TYPE_SIBLING_KEYWORDS: readonly string[] = ["properties", "required", "additionalProperties", "items", "enum", "const"];
+/** Where each non-type keyword is allowed, by the node's declared `type`. */
+const KEYWORD_TYPES: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["properties", ["object"]],
+  ["required", ["object"]],
+  ["additionalProperties", ["object"]],
+  ["items", ["array"]],
+  ["enum", SCALAR_TYPES],
+  ["const", SCALAR_TYPES],
+];
+
+/**
+ * Local mirror of the DSH registry's JSON Schema subset check (the one behind
+ * `unsupported JSON schema: …`). Deliberately re-implemented instead of
+ * imported: src never imports `@deepseek-ai/*` by name. Runs before every
+ * `register()` so a schema shaped like the old author DSL — property-level
+ * `required`, `type: "json"` — fails loudly here.
+ */
+export function assertSupportedSchemaLike(schema: unknown, path = "schema"): void {
+  const violations: string[] = [];
+  collectSchemaViolations(schema, path, violations);
+  if (violations.length > 0) throw new Error("unsupported JSON schema: " + violations.join("; "));
+}
+
+function collectSchemaViolations(node: unknown, path: string, violations: string[]): void {
+  if (typeof node !== "object" || node === null || Array.isArray(node)) {
+    violations.push(path + " must be a schema object");
+    return;
+  }
+  const record = node as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (CONSTRAINT_KEYWORDS.has(key) || ANNOTATION_KEYWORDS.has(key)) continue;
+    violations.push(path + "." + key + " is not a supported keyword");
+  }
+  if (Object.hasOwn(record, "description") && typeof record.description !== "string") violations.push(path + ".description must be a string");
+  if (Object.hasOwn(record, "title") && typeof record.title !== "string") violations.push(path + ".title must be a string");
+  const hasType = Object.hasOwn(record, "type");
+  const hasOneOf = Object.hasOwn(record, "oneOf");
+  if (hasType && hasOneOf) {
+    violations.push(path + " cannot declare both type and oneOf");
+    return;
+  }
+  if (!hasType && !hasOneOf) {
+    // Annotation-only node: the standard unconstrained-JSON form. No other
+    // keyword may ride along.
+    for (const key of TYPE_SIBLING_KEYWORDS) {
+      if (Object.hasOwn(record, key)) violations.push(path + "." + key + " requires type or oneOf");
+    }
+    return;
+  }
+  if (hasOneOf) {
+    const oneOf = record.oneOf;
+    if (!Array.isArray(oneOf) || oneOf.length < 2) {
+      violations.push(path + ".oneOf must be an array of at least two schemas");
+      return;
+    }
+    oneOf.forEach((entry, index) => collectSchemaViolations(entry, path + ".oneOf[" + index + "]", violations));
+    return;
+  }
+  const type = record.type;
+  if (typeof type !== "string" || !SCHEMA_TYPES.includes(type)) {
+    violations.push(path + ".type must be one of " + SCHEMA_TYPES.join("/"));
+    return;
+  }
+  for (const [key, types] of KEYWORD_TYPES) {
+    if (Object.hasOwn(record, key) && !types.includes(type)) violations.push(path + "." + key + ' is not supported on type "' + type + '"');
+  }
+  if (type === "object") {
+    if (Object.hasOwn(record, "properties")) {
+      const properties = record.properties;
+      if (typeof properties !== "object" || properties === null || Array.isArray(properties)) {
+        violations.push(path + ".properties must be an object of schemas");
+      } else {
+        for (const [name, child] of Object.entries(properties)) collectSchemaViolations(child, path + ".properties." + name, violations);
+      }
+    }
+    if (Object.hasOwn(record, "required")) {
+      const required = record.required;
+      if (!Array.isArray(required) || required.some((entry) => typeof entry !== "string")) {
+        violations.push(path + ".required must be an array of strings");
+      } else {
+        const declared = typeof record.properties === "object" && record.properties !== null && !Array.isArray(record.properties) ? (record.properties as Record<string, unknown>) : {};
+        for (const key of required as string[]) {
+          if (!Object.hasOwn(declared, key)) violations.push(path + '.required names "' + key + '" which is not in properties');
+        }
+      }
+    }
+    if (Object.hasOwn(record, "additionalProperties") && typeof record.additionalProperties !== "boolean") {
+      violations.push(path + ".additionalProperties must be a boolean");
+    }
+  }
+  if (type === "array" && Object.hasOwn(record, "items")) collectSchemaViolations(record.items, path + ".items", violations);
+}
+
+/**
+ * Build a compiled raw parameter schema: an open object root whose property
+ * `required: true` markers are hoisted into the object-level `required` array
+ * (the `defineTool` compilation step). No `additionalProperties` is emitted —
+ * `defineTool` does not emit one either.
+ */
+export function rawParams(properties: Record<string, { schema: Record<string, unknown>; required?: boolean }>): Record<string, unknown> {
+  const compiled: Record<string, unknown> = {};
+  const required: string[] = [];
+  for (const [name, property] of Object.entries(properties)) {
+    compiled[name] = property.schema;
+    if (property.required === true) required.push(name);
+  }
+  return { type: "object", properties: compiled, ...(required.length === 0 ? {} : { required }) };
+}
+
+/** Compiled result schema: `{ok: boolean}` plus one unconstrained hint key. */
+export function rawResultSchema(hint: string): Record<string, unknown> {
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: { ok: { type: "boolean" }, [hint]: {} },
+    required: ["ok"],
+  };
 }
 
 /**
@@ -133,27 +300,38 @@ export function scopeCovers(grantScope: string, requiredScope: string): boolean 
   return requiredTarget === grantTarget || requiredTarget.startsWith(grantTarget.endsWith("/") ? grantTarget : grantTarget + "/");
 }
 
-/** The D1 read-only tool set. Write tools arrive with D2 behind their own gates. */
+/**
+ * The device tool set. `risk: "write"` specs are omitted unless the channel is
+ * constructed with `writeEnabled: true`, so the default registration is the four
+ * read-only tools.
+ */
 export interface DeviceToolSpec {
   toolId: string;
   name: string;
   description: string;
+  /** Mutating tools are gated; read tools always register. */
+  risk: "read" | "write";
+  /** Compiled raw JSON Schema (see {@link rawParams}). */
   parameters: Record<string, unknown>;
   resultHint: string;
   /** Maps call arguments to the scope a grant must cover. */
   scopeFor: (args: Record<string, unknown>) => string;
 }
 
-export const READ_ONLY_DEVICE_TOOLS: readonly DeviceToolSpec[] = [
+export const DEVICE_TOOL_SPECS: readonly DeviceToolSpec[] = [
   {
     toolId: "fs.list",
     name: "device_fs_list",
     description:
       "List entries under one authorized phone directory root (scope fs.read:<root>). Returns names, kinds and sizes — never content.",
-    parameters: {
-      root: { type: "string", required: true, description: "Authorized root path, e.g. /DCIM (must match a granted fs.read scope)" },
-      max: { type: "integer", description: "Maximum entries to return (default 50, cap 200)" },
-    },
+    risk: "read",
+    parameters: rawParams({
+      root: {
+        schema: { type: "string", description: "Authorized root path, e.g. /DCIM (must match a granted fs.read scope)" },
+        required: true,
+      },
+      max: { schema: { type: "integer", description: "Maximum entries to return (default 50, cap 200)" } },
+    }),
     resultHint: "entries",
     scopeFor: (args) => "fs.read:" + String(args.root ?? ""),
   },
@@ -161,12 +339,13 @@ export const READ_ONLY_DEVICE_TOOLS: readonly DeviceToolSpec[] = [
     toolId: "fs.read",
     name: "device_fs_read",
     description:
-      "Read one file under an authorized phone directory (scope fs.read:<prefix>). Returns base64 bytes capped at 180 KiB — use offsets for larger files.",
-    parameters: {
-      path: { type: "string", required: true, description: "Absolute phone path under a granted fs.read scope" },
-      offset: { type: "integer", description: "Byte offset to start reading from (default 0)" },
-      maxBytes: { type: "integer", description: "Maximum raw bytes to return (default 64 KiB, cap 180 KiB)" },
-    },
+      "Read one file under an authorized phone directory (scope fs.read:<prefix>). Returns base64 bytes capped at 180 KiB raw — use offsets for larger files.",
+    risk: "read",
+    parameters: rawParams({
+      path: { schema: { type: "string", description: "Absolute phone path under a granted fs.read scope" }, required: true },
+      offset: { schema: { type: "integer", description: "Byte offset to start reading from (default 0)" } },
+      maxBytes: { schema: { type: "integer", description: "Maximum raw bytes to return (default 64 KiB, cap 180 KiB)" } },
+    }),
     resultHint: "bytes",
     scopeFor: (args) => "fs.read:" + String(args.path ?? ""),
   },
@@ -175,10 +354,11 @@ export const READ_ONLY_DEVICE_TOOLS: readonly DeviceToolSpec[] = [
     name: "device_media_recent",
     description:
       "List the most recent phone photos/videos (MediaStore, scope media.search). Requires READ_MEDIA_* on the phone; returns metadata, not bytes.",
-    parameters: {
-      limit: { type: "integer", description: "Maximum items (default 20, cap 100)" },
-      days: { type: "integer", description: "Only items taken within the last N days" },
-    },
+    risk: "read",
+    parameters: rawParams({
+      limit: { schema: { type: "integer", description: "Maximum items (default 20, cap 100)" } },
+      days: { schema: { type: "integer", description: "Only items taken within the last N days" } },
+    }),
     resultHint: "items",
     scopeFor: () => "media.search:*",
   },
@@ -187,10 +367,11 @@ export const READ_ONLY_DEVICE_TOOLS: readonly DeviceToolSpec[] = [
     name: "device_calendar_upcoming",
     description:
       "List upcoming phone calendar events (scope calendar.read). Requires READ_CALENDAR on the phone. Read-only.",
-    parameters: {
-      days: { type: "integer", description: "Window in days from now (default 7, cap 31)" },
-      max: { type: "integer", description: "Maximum events (default 20, cap 100)" },
-    },
+    risk: "read",
+    parameters: rawParams({
+      days: { schema: { type: "integer", description: "Window in days from now (default 7, cap 31)" } },
+      max: { schema: { type: "integer", description: "Maximum events (default 20, cap 100)" } },
+    }),
     resultHint: "events",
     scopeFor: () => "calendar.read:*",
   },
@@ -199,11 +380,12 @@ export const READ_ONLY_DEVICE_TOOLS: readonly DeviceToolSpec[] = [
     name: "device_fs_write",
     description:
       "Write bytes to one phone file under an authorized fs.write scope. Requires the DSH approval (asked per call) AND an explicit confirmation on the phone. Never auto-retried.",
-    parameters: {
-      path: { type: "string", required: true, description: "Absolute phone path under a granted fs.write scope" },
-      data: { type: "string", required: true, description: "Standard base64 payload (≤180 KiB raw)" },
-      append: { type: "boolean", description: "Append instead of overwrite (default false)" },
-    },
+    risk: "write",
+    parameters: rawParams({
+      path: { schema: { type: "string", description: "Absolute phone path under a granted fs.write scope" }, required: true },
+      data: { schema: { type: "string", description: "Standard base64 payload (≤180 KiB raw)" }, required: true },
+      append: { schema: { type: "boolean", description: "Append instead of overwrite (default false)" } },
+    }),
     resultHint: "written",
     scopeFor: (args) => "fs.write:" + String(args.path ?? ""),
   },
@@ -218,7 +400,6 @@ export class DeviceToolChannel {
   private readonly disposers: Array<() => void> = [];
   private readonly pending = new Map<string, PendingCall>();
   private readonly acceptedById = new Map<string, PendingCall>();
-  private readonly completed = new Map<string, CompletedCall & { at: number }>();
   /** Latest capability report per connection; invalidated on disconnect. */
   private readonly reports = new Map<string, { connection: DeviceConnectionInfo; report: DeviceCapabilityReport[]; at: number }>();
 
@@ -228,32 +409,30 @@ export class DeviceToolChannel {
     this.authorize = options.authorize;
     this.log = options.log;
     this.now = options.now ?? (() => Date.now());
-    for (const spec of READ_ONLY_DEVICE_TOOLS) {
-      this.disposers.push(
-        this.tools.register({
-          name: spec.name,
-          description: spec.description,
-          parameters: spec.parameters,
-          output: {
-            schema: {
-              type: "object",
-              additionalProperties: false,
-              properties: {
-                ok: { type: "boolean", required: true },
-                [spec.resultHint]: { type: "json" },
-              },
-            },
-            render: (_args, value) => {
-              const record = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
-              const summary = record[spec.resultHint];
-              const count = Array.isArray(summary) ? summary.length : typeof summary === "number" ? summary : "…";
-              return [{ type: "text", text: spec.name + " → " + String(count) }];
-            },
+    const writeEnabled = options.writeEnabled === true;
+    for (const spec of DEVICE_TOOL_SPECS) {
+      if (spec.risk === "write" && !writeEnabled) continue;
+      const definition = {
+        name: spec.name,
+        description: spec.description,
+        parameters: spec.parameters,
+        output: {
+          schema: rawResultSchema(spec.resultHint),
+          render: (_args: unknown, value: unknown) => {
+            const record = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+            const summary = record[spec.resultHint];
+            const count = Array.isArray(summary) ? summary.length : typeof summary === "number" ? summary : "…";
+            return [{ type: "text" as const, text: spec.name + " → " + String(count) }];
           },
-          timeoutMs: MAX_DEADLINE_MS,
-          execute: (args, exec) => this.execute(spec, args, exec),
-        }),
-      );
+        },
+        timeoutMs: MAX_DEADLINE_MS,
+        execute: (args: Record<string, unknown>, exec: ToolRunContextLike) => this.execute(spec, args, exec),
+      } satisfies ToolDefinitionLike;
+      // Fail here, not inside the registry: the DSH validator rejects the
+      // author-DSL shape outright and this channel is constructed in start().
+      assertSupportedSchemaLike(definition.parameters, definition.name + ".parameters");
+      assertSupportedSchemaLike(definition.output.schema, definition.name + ".output.schema");
+      this.disposers.push(this.tools.register(definition));
     }
     // Write tools additionally ride the DSH approval flow (§5.12 / plan §1.3):
     // one `ask` per call, before any byte leaves the host. The phone-side
@@ -268,6 +447,16 @@ export class DeviceToolChannel {
     });
   }
 
+  /** Test-visible: reverse calls awaiting a phone result. */
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  /** Test-visible: outbound req frames awaiting their `res`. */
+  get acceptedCount(): number {
+    return this.acceptedById.size;
+  }
+
   dispose(): void {
     for (const dispose of this.disposers) dispose();
     this.disposers.length = 0;
@@ -276,6 +465,7 @@ export class DeviceToolChannel {
       pending.reject(new BridgeError("device/unavailable", "bridge shutting down"));
     }
     this.pending.clear();
+    this.acceptedById.clear();
     this.reports.clear();
   }
 
@@ -309,23 +499,43 @@ export class DeviceToolChannel {
       if (pending.connectionId !== connectionId) continue;
       this.settle(pending, { ok: false, error: { code: "device/offline" } });
     }
-  }
-
-  /** Phone accepted (or fast-refused) a reverse req; only fast-fail matters. */
-  onClientRes(res: ClientResFrame): void {
-    const pending = this.acceptedById.get(res.id);
-    if (pending === undefined) return;
-    this.acceptedById.delete(res.id);
-    if (res.ok === false) {
-      this.settle(pending, { ok: false, error: { code: res.error.code, ...(res.error.message === undefined ? {} : { message: res.error.message }) } });
-    } else {
-      pending.accepted = true;
+    // Anything still keyed by request id belongs to the same dead connection.
+    for (const [requestId, pending] of [...this.acceptedById]) {
+      if (pending.connectionId === connectionId) this.acceptedById.delete(requestId);
     }
   }
 
-  onResult(frame: DeviceToolResultFrame): void {
+  /**
+   * Phone accepted (or fast-refused) a reverse req. An `ok` res only clears the
+   * req bookkeeping — the call stays pending until its `device/tool/result`
+   * frame; a refusal settles it immediately.
+   * `connectionId` is the connection the frame arrived on and must be the one
+   * the call was dispatched to.
+   */
+  onClientRes(res: ClientResFrame, connectionId: string): void {
+    const pending = this.acceptedById.get(res.id);
+    if (pending === undefined) return;
+    if (pending.connectionId !== connectionId) {
+      this.log?.("warn", "ignoring device res frame for " + res.id + " from connection " + connectionId);
+      return;
+    }
+    this.acceptedById.delete(res.id);
+    if (res.ok === false) {
+      this.settle(pending, { ok: false, error: { code: res.error.code, ...(res.error.message === undefined ? {} : { message: res.error.message }) } });
+    }
+  }
+
+  /**
+   * Phone result for one dispatched call. Bound to the dispatching connection:
+   * a frame carrying another connection's callId is ignored, never settled.
+   */
+  onResult(frame: DeviceToolResultFrame, connectionId: string): void {
     const pending = this.pending.get(frame.callId);
     if (pending === undefined) return;
+    if (pending.connectionId !== connectionId) {
+      this.log?.("warn", "ignoring device result frame for " + frame.callId + " from connection " + connectionId);
+      return;
+    }
     if (frame.ok) {
       this.settle(pending, { ok: true, value: frame.value });
     } else {
@@ -416,6 +626,12 @@ export class DeviceToolChannel {
   }
 
   private async execute(spec: DeviceToolSpec, args: Record<string, unknown>, exec: ToolRunContextLike): Promise<unknown> {
+    // Client-side size error: refuse before touching the device, so a payload
+    // that could never fit one frame never reaches the transport. Keyed to the
+    // only base64 payload tool today; a future payload-bearing tool needs its
+    // own pre-check here.
+    if (spec.toolId === "fs.write") assertWritePayloadFits(args);
+
     const connection = this.pickConnection(spec.toolId);
     if (connection === undefined) {
       throw new BridgeError(this.reports.size === 0 ? "device/not-ready" : "device/scope-not-granted", undefined, { tool: spec.toolId });
@@ -431,19 +647,17 @@ export class DeviceToolChannel {
     }
 
     const callId = newCallId(this.now());
-    const argsJson = JSON.stringify(args);
     const deadlineMs = Math.min(MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS);
     const requestId = newRequestId();
     const coveringScope = covering[0]?.scope;
     return await new Promise<unknown>((resolve, reject) => {
       const pending: PendingCall = {
         callId,
+        requestId,
         toolId: spec.toolId,
         connectionId: connection.id,
-        argsJson,
         resolve,
         reject,
-        accepted: false,
         timer: setTimeout(() => {
           this.sendCancel(connection, callId, "deadline");
           this.settle(pending, { ok: false, error: { code: "device/timeout" } });
@@ -470,23 +684,24 @@ export class DeviceToolChannel {
     connection.send(makeDeviceToolCancel({ id: newRequestId(), args: { callId, reason } }));
   }
 
-  private settle(pending: PendingCall, outcome: CompletedCall): void {
+  private settle(pending: PendingCall, outcome: CallOutcome): void {
     if (!this.pending.delete(pending.callId)) return;
     clearTimeout(pending.timer);
-    // Retain the outcome for transport-level idempotency replays.
-    const completed = { ...outcome, at: this.now() };
-    this.completed.set(pending.callId, completed);
-    if (this.completed.size > 256) {
-      const oldest = [...this.completed.entries()].sort((a, b) => a[1].at - b[1].at)[0];
-      if (oldest !== undefined) this.completed.delete(oldest[0]);
-    }
-    if (completed.ok) {
-      pending.resolve(completed.value ?? { ok: true });
+    this.acceptedById.delete(pending.requestId);
+    if (outcome.ok) {
+      pending.resolve(outcome.value ?? { ok: true });
     } else {
-      pending.reject(new BridgeError(completed.error?.code ?? "internal/upstream-error", completed.error?.message));
+      pending.reject(new BridgeError(outcome.error?.code ?? "internal/upstream-error", outcome.error?.message));
     }
   }
 }
 
-/** Size guard shared with the phone contract: results must fit one frame. */
-export const DEVICE_RESULT_LIMIT = DEVICE_RESULT_MAX_BYTES;
+/** Reject a base64 `data` argument whose raw size exceeds the frame budget. */
+function assertWritePayloadFits(args: Record<string, unknown>): void {
+  const data = args.data;
+  if (typeof data !== "string") throw new BridgeError("protocol/args-invalid", "data must be a base64 string");
+  const rawBytes = base64RawBytes(data);
+  if (rawBytes > DEVICE_RESULT_LIMIT) {
+    throw new BridgeError("device/too-large", "write payload exceeds the device frame budget", { limit: DEVICE_RESULT_LIMIT, bytes: rawBytes });
+  }
+}

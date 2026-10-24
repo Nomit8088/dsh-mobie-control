@@ -8,8 +8,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { T0_SKILLS, matchSkillOffline, parseLooseTime, validateSkillArgs } from "../src/agent/skills.ts";
+import { T0_SKILLS, matchSkillOffline, parseLooseTime, validateSkillArgs, isAllowedDeepLink } from "../src/agent/skills.ts";
 import { runAgentTurn } from "../src/agent/loop.ts";
+import { createDeepSeekModel } from "../src/agent/deepseek.ts";
 
 const NOW = new Date("2026-10-24T10:00:00").getTime();
 
@@ -202,4 +203,169 @@ test("loop: caps tool calls at the budget", async () => {
   });
   assert.ok(result.text.length > 0);
   assert.equal(result.toolCalls, 2);
+});
+
+// ---------------------------------------------------------------------------
+// tool_call id round-trip (OpenAI wire shape)
+// ---------------------------------------------------------------------------
+
+test("deepseek adapter round-trips tool_call ids in the OpenAI wire shape", async () => {
+  const bodies = [];
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    const first = bodies.length === 1;
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          choices: [
+            {
+              message: first
+                ? {
+                    content: null,
+                    tool_calls: [
+                      { id: "call_abc123", type: "function", function: { name: "photos.recent", arguments: JSON.stringify({ limit: 3 }) } },
+                    ],
+                  }
+                : { content: "找到 3 张" },
+            },
+          ],
+        }),
+    };
+  };
+  const callModel = createDeepSeekModel({ apiKey: "test-key", fetchImpl });
+  const result = await runAgentTurn({
+    input: "最近的照片",
+    skills: T0_SKILLS,
+    context: fakeContext({ mediaRecent: async () => [{ id: 1 }, { id: 2 }, { id: 3 }] }),
+    callModel,
+  });
+
+  assert.equal(result.text, "找到 3 张");
+  assert.equal(bodies.length, 2);
+
+  // The SECOND outbound request carries the assistant tool call + its result.
+  const messages = bodies[1].messages;
+  const assistant = messages.find((message) => message.role === "assistant");
+  assert.ok(assistant, "assistant message is sent back");
+  assert.equal(assistant.tool_calls.length, 1);
+  assert.equal(assistant.tool_calls[0].id, "call_abc123");
+  assert.equal(assistant.tool_calls[0].type, "function");
+  assert.equal(assistant.tool_calls[0].function.name, "photos.recent");
+  assert.equal(assistant.tool_calls[0].function.arguments, JSON.stringify({ limit: 3 }));
+  assert.equal(assistant.tool_calls[0].name, undefined); // never the flat loop shape
+
+  const tool = messages.find((message) => message.role === "tool");
+  assert.ok(tool, "tool result is sent back");
+  assert.equal(tool.tool_call_id, "call_abc123"); // real model id, not "name:N"
+  assert.match(tool.content, /"count":3/);
+});
+
+test("deepseek adapter synthesises a unique id when the API omits one", async () => {
+  const bodies = [];
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    const first = bodies.length === 1;
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          choices: [
+            {
+              message: first
+                ? {
+                    tool_calls: [
+                      { function: { name: "photos.recent", arguments: "{}" } },
+                      { function: { name: "photos.recent", arguments: "{}" } },
+                    ],
+                  }
+                : { content: "完成" },
+            },
+          ],
+        }),
+    };
+  };
+  const callModel = createDeepSeekModel({ apiKey: "test-key", fetchImpl });
+  await runAgentTurn({ input: "照片", skills: T0_SKILLS, context: fakeContext(), callModel });
+
+  const assistant = bodies[1].messages.find((message) => message.role === "assistant");
+  const ids = assistant.tool_calls.map((call) => call.id);
+  assert.equal(ids.length, 2);
+  assert.ok(ids.every((id) => typeof id === "string" && id.length > 0));
+  assert.notEqual(ids[0], ids[1]); // unique within the turn
+  const toolIds = bodies[1].messages.filter((message) => message.role === "tool").map((message) => message.tool_call_id);
+  assert.deepEqual(toolIds, ids); // tool_call_id mirrors the model call ids
+});
+
+test("loop: a transport without ids still gets matching tool_call_id values", async () => {
+  const senders = [];
+  let step = 0;
+  await runAgentTurn({
+    input: "最近的照片",
+    skills: T0_SKILLS,
+    context: fakeContext(),
+    callModel: async (request) => {
+      senders.push(request.messages);
+      step += 1;
+      return step === 1 ? { tool_calls: [{ name: "photos.recent", arguments: "{}" }] } : { text: "ok" };
+    },
+  });
+  const assistant = senders[1].find((message) => message.role === "assistant");
+  const tool = senders[1].find((message) => message.role === "tool");
+  assert.equal(typeof assistant.tool_calls[0].id, "string");
+  assert.equal(assistant.tool_calls[0].type, "function");
+  assert.equal(assistant.tool_calls[0].id, tool.tool_call_id);
+});
+
+// ---------------------------------------------------------------------------
+// deep-link scheme whitelist + confirmation card content
+// ---------------------------------------------------------------------------
+
+test("app.open only accepts the whitelisted URL schemes", async () => {
+  assert.equal(isAllowedDeepLink("https://example.com/x"), true);
+  assert.equal(isAllowedDeepLink("http://example.com"), true);
+  assert.equal(isAllowedDeepLink("mailto:a@b.c"), true);
+  assert.equal(isAllowedDeepLink("tel:+8613800138000"), true);
+  assert.equal(isAllowedDeepLink("sms:10086"), true);
+  assert.equal(isAllowedDeepLink("geo:31.2,121.5"), true);
+  assert.equal(isAllowedDeepLink("HTTPS://EXAMPLE.COM"), true); // scheme is case-insensitive
+
+  const refused = [
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "file:///data/data/com.example/db",
+    "content://com.android.contacts/data",
+    "intent://scan/#Intent;scheme=zxing;end",
+    "dshmobile://open",
+    "ftp://host/file",
+    "example.com", // bare host is not a URL at the skill boundary
+  ];
+  for (const url of refused) {
+    assert.equal(isAllowedDeepLink(url), false, "must refuse " + url);
+  }
+
+  const opened = [];
+  const skill = skillById("app.open");
+  const context = fakeContext({
+    openDeepLink: async (url) => {
+      opened.push(url);
+      return true;
+    },
+  });
+  await assert.rejects(() => skill.execute({ url: "javascript:alert(1)" }, context), /不支持的链接协议/);
+  assert.deepEqual(opened, []);
+  await skill.execute({ url: "https://example.com/x" }, context);
+  assert.deepEqual(opened, ["https://example.com/x"]);
+});
+
+test("sms.draft confirmation summary shows the structured body, not prose", () => {
+  const skill = skillById("sms.draft");
+  const summary = skill.summarize({ phoneNumber: "13800138000", body: "我晚点到，先开会" });
+  assert.match(summary, /13800138000/);
+  assert.match(summary, /我晚点到，先开会/);
+  // A model that hallucinates a huge body must not blow up the card.
+  const clipped = skill.summarize({ phoneNumber: "1", body: "x".repeat(500) });
+  assert.ok(clipped.length <= 120, "card text stays bounded: " + String(clipped.length));
 });

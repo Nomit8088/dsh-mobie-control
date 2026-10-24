@@ -114,9 +114,9 @@
 | S19 | 子 agent 查看 | 复杂任务排查 | M | `session/activity` / `session/activity/history` | external/异常记录仅显示状态；inactive 不代表成功 | ✅ 2026-10-21 已实现（仅会话页；只读历史/分页） |
 | S20 | Job 列表 + kill | 管后台任务 | M | `session/activity` / `session/job/output` / `session/job/kill` | 严格会话归属；输出有保留窗口；停止需后续确认 | ✅ 2026-10-21 已实现（仅会话页；非消费输出/停止） |
 | S21 | 文件浏览（只读） | 看产物/仓库 | M | `workspaceFiles/*` | 安全面（路径/大文件） | P4 |
-| D1 | DSH 操作手机（只读工具） | 期望② | L | `device/*` 通道（§5.12）+ `device_fs_list/fs_read/media_recent/calendar_upcoming` | 自报≠授权（StoredDeviceGrant 真相）；结果 ≤180 KiB | ✅ **2026-10-24 实现**：反向 req 通道 + 原生只读内核 + 设置页授权卡；bridge 206 例含 device 通道；真机验收待跑 |
-| D2 | 手机文件读写分离 | 期望① | L | SAF 树授权 + `FilePolicyEngine` + `device_fs_write` | 只读=持久化时裁 WRITE 位；写=DSH 审批+本机确认+WriteTicket 三闸 | ✅ **2026-10-24 实现**：策略引擎 9 例 + 写执行器 4 例 + SAF Kotlin；真机验收待跑 |
-| D3 | 不依赖远端 DSH 的本机能力 | 期望③ | L | T0 确定性技能 + T2 DeepSeek 直连（T1 端侧模型待真机实测） | 订票=槽位→深链预填→支付留给用户；离线不假装 | ✅ **2026-10-24 实现（T0+T2）**：4 个离线技能 + 云端循环 11 例；本机助手入口在设置页 |
+| D1 | DSH 操作手机（只读工具） | 期望② | L | `device/*` 通道（§5.12）+ `device_fs_list/fs_read/media_recent/calendar_upcoming` | 自报≠授权（StoredDeviceGrant 真相）；结果 ≤180 KiB **raw**（两端共用 `DEVICE_TOOL_RESULT_MAX_BYTES`） | ✅ **2026-10-24 实现 + 验收缺陷修复**：注册改**编译后 raw JSON Schema**（原 author DSL 形态被宿主校验器拒绝、致 bridge 半启动）；pre-execute 适配 `(exec,next)`；bridge lib 已重建；bridge 227 例；真机验收待跑 |
+| D2 | 手机文件读写分离 | 期望① | L | SAF 树授权 + `FilePolicyEngine` + `device_fs_write`（**默认关**，`deviceWriteEnabled`） | 只读=按**实得 flags** 裁 WRITE 位；写=DSH 审批 + **每次**本机确认 + WriteTicket 策略闸 | ✅ **2026-10-24 实现 + 验收缺陷修复**：Kotlin 改用 Expo58 `OnActivityResult`（原 API 在 58.0.22 不存在，该代码从未编译过）；`gradlew :dsh-mobile-native:compileReleaseKotlin` **BUILD SUCCESSFUL**；策略引擎 9 例 + 写执行器 + SAF；真机验收待跑 |
+| D3 | 不依赖远端 DSH 的本机能力 | 期望③ | L | T0 确定性技能 + T2 DeepSeek 直连（T1 端侧模型待真机实测） | 订票=槽位→深链预填→支付留给用户；离线不假装；深链 scheme 白名单 | ✅ **2026-10-24 实现（T0+T2）+ 验收缺陷修复**：4 个离线技能 + 云端循环；`tool_calls` 保留模型 `id`/`type` 并按 OpenAI 形状出站；App 571 例；真机验收待跑 |
 | S22 | 定时任务 schedule 管理 | 定时跑任务 | M | `schedule/*` | — | P4 |
 | S23 | 命令/skills 触发（/命令、技能） | 高级用户 | M | `commands/*`、`skills/list` | 发现性与 UI | P4 |
 | S24 | 会话分享/导出（markdown） | 交付/记录 | S | — | — | P4 |

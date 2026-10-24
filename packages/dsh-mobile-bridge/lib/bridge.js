@@ -6,7 +6,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { BRIDGE_CAPABILITIES, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk } from "@dsh-mobile/protocol";
 import { encodePairingUri } from "@dsh-mobile/protocol";
@@ -16,6 +16,8 @@ import { ActivityService } from "./activity.js";
 import { AdminServer } from "./admin.js";
 import { loadOrCreateAdminToken } from "./admin-token.js";
 import { AttachmentService } from "./attachments.js";
+import { DeviceToolChannel } from "./device-tools.js";
+import { FileService } from "./files.js";
 import { checkConnectionAuthorization } from "./auth.js";
 import { PairingManager } from "./pairing.js";
 import { PendingManager } from "./pending.js";
@@ -147,6 +149,30 @@ function parseUploadId(args, key = "uploadId") {
     }
     return uploadId;
 }
+/**
+ * Deliverable coordinates (protocol §5.11): `{seq, index}` only. The phone
+ * never supplies a path — the host resolves it from its own durable log.
+ */
+function parseDeliverableTarget(args) {
+    const target = args.target;
+    if (typeof target !== "object" || target === null || Array.isArray(target)) {
+        throw new BridgeError("protocol/args-invalid", "target must be {seq, index}");
+    }
+    const { seq, index } = target;
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new BridgeError("protocol/args-invalid", "target.seq must be a non-negative integer");
+    }
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
+        throw new BridgeError("protocol/args-invalid", "target.index must be a non-negative integer");
+    }
+    return { seq, index };
+}
+function parseFilePurpose(value) {
+    if (value !== "preview" && value !== "download") {
+        throw new BridgeError("protocol/args-invalid", "purpose must be preview or download");
+    }
+    return value;
+}
 function parseAttachmentBeginArgs(args) {
     const uploadId = parseUploadId(args);
     const sessionId = requireString(args, "sessionId");
@@ -218,6 +244,25 @@ function parseSettingsPatch(args) {
         throw new BridgeError("protocol/args-invalid", "empty setting change");
     return { sessionId, ...(model === undefined ? {} : { model }), ...(preset === undefined ? {} : { preset }), ...(permission === undefined ? {} : { permission }) };
 }
+/**
+ * Adapter between the cordis `tools/pre-execute` waterfall and the device
+ * channel's single-argument gate handler.
+ *
+ * Cordis runs waterfall listeners outermost-first and a listener that does not
+ * call `next()` vetoes the rest of the chain; dsh-tools then reads the gate as
+ * `gate.kind`, so returning `undefined` is not a pass-through — it is a
+ * TypeError. Every tool this bridge does not gate (including tools owned by
+ * other plugins) must therefore be delegated with `next()`.
+ *
+ * Exported so the delegation contract is testable without booting a bridge.
+ */
+export function preExecuteAdapter(handler) {
+    return (exec, next) => {
+        const record = (typeof exec === "object" && exec !== null ? exec : {});
+        const result = handler(String(record.name ?? ""), (typeof record.arguments === "object" && record.arguments !== null ? record.arguments : {}));
+        return result === undefined ? next() : result;
+    };
+}
 export class Bridge {
     activity;
     ctx;
@@ -227,6 +272,8 @@ export class Bridge {
     pairing;
     sessions;
     attachments;
+    files;
+    deviceTools;
     owner;
     pending;
     workspaces;
@@ -390,6 +437,82 @@ export class Bridge {
         if (!this.attachments.available) {
             this.log("warn", "no fileUploads service on this host: file attachments unavailable and the attachment capability is withheld");
         }
+        // The Host `fs` service backs deliverable file reads (protocol §5.11).
+        // Optional for the same reason as `fileUploads`: a partial profile still
+        // loads, the `file` capability is simply withheld instead of promising a
+        // dead method.
+        const fsCandidate = this.optionalService("fs");
+        const fs = fsCandidate !== undefined &&
+            typeof fsCandidate.resolve === "function" &&
+            typeof fsCandidate.readByteRange === "function" &&
+            typeof fsCandidate.stat === "function" &&
+            typeof fsCandidate.contains === "function" &&
+            typeof fsCandidate.processPath === "function"
+            ? fsCandidate
+            : undefined;
+        if (fsCandidate !== undefined && fs === undefined) {
+            this.log("warn", "fs service lacks resolve/readByteRange/stat/contains/processPath: deliverable file reads withheld");
+        }
+        this.files =
+            fs === undefined
+                ? undefined
+                : new FileService({
+                    fs,
+                    sessions,
+                    limits: {
+                        chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes,
+                        maxBytes: DEFAULT_LIMITS.fileMaxBytes,
+                        previewMaxBytes: DEFAULT_LIMITS.filePreviewMaxBytes,
+                        maxInFlight: DEFAULT_LIMITS.fileReadMaxInFlight,
+                        listMaxItems: DEFAULT_LIMITS.fileListMaxItems,
+                    },
+                    log: (level, message) => this.log(level, message),
+                });
+        // Device tool channel (protocol §5.12): optional `tools` runtime by the
+        // same lazy-lookup rule — a profile without it loads fine and the `device`
+        // capability is simply withheld.
+        //
+        // The channel is constructed here, inside start(), so a bad registration
+        // (unsupported schema, a `register()` that throws) must not be allowed to
+        // abort the rest of start(): that would leave the transport, the in-GUI
+        // pages and the pairing route unstarted while index.ts only logs one line.
+        // Degrading to "no device capability" keeps the bridge usable.
+        this.deviceTools = undefined;
+        const toolsCandidate = this.optionalService("tools");
+        const toolsRuntime = toolsCandidate !== undefined && typeof toolsCandidate.register === "function" ? toolsCandidate : undefined;
+        if (toolsCandidate !== undefined && toolsRuntime === undefined) {
+            this.log("warn", "tools service exposes no register(): device tool channel withheld");
+        }
+        if (toolsRuntime !== undefined) {
+            try {
+                this.deviceTools = new DeviceToolChannel({
+                    tools: toolsRuntime,
+                    store,
+                    // Write tools are opt-in (config default false): read-only unless the
+                    // operator explicitly enables the mutating surface.
+                    writeEnabled: this.config.deviceWriteEnabled === true,
+                    authorize: (connection) => connection.bindingId === undefined
+                        ? { ok: false, code: "protocol/not-authenticated" }
+                        : checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
+                            now: Date.now(),
+                        }).ok
+                            ? { ok: true }
+                            : { ok: false, code: "auth/binding-revoked" },
+                    // DSH approval hook for write tools: `{kind:'ask'}` per call (the
+                    // official pre-execute waterfall calls ctx.approval.request).
+                    registerPreExecute: typeof this.ctx.on === "function"
+                        ? (handler) => {
+                            this.ctx.on?.("tools/pre-execute", preExecuteAdapter(handler));
+                        }
+                        : undefined,
+                    log: (level, message) => this.log(level, message),
+                });
+            }
+            catch (error) {
+                this.deviceTools = undefined;
+                this.log("error", "device tool channel disabled: " + (error instanceof Error ? error.message : String(error)));
+            }
+        }
         const owner = new OwnerEventClient({
             getOrigin: () => this.ctx.webServer.getOrigin(),
             authenticatedUrl: (baseUrl) => this.ctx.connection.authenticatedUrl(baseUrl),
@@ -454,7 +577,14 @@ export class Bridge {
             onRequest: (connection, frame) => this.handleRequest(connection, frame),
             onClose: (connection, code, reason) => {
                 sessions.closeConnection(connection.id);
+                this.files?.releaseConnection(connection.id);
+                this.deviceTools?.clearConnection(connection.id);
                 this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
+            },
+            onDeviceRes: (connection, frame) => this.deviceTools?.onClientRes(frame, connection.id),
+            onDeviceResult: (connection, frame) => this.deviceTools?.onResult(frame, connection.id),
+            onDeviceProgress: (connection, frame) => {
+                this.log("info", "device progress callId=" + frame.callId + " seq=" + frame.seq + " phase=" + String(frame.phase ?? "?") + " from " + connection.id);
             },
         }, (level, message) => this.log(level, message));
         this.transport = transport;
@@ -855,6 +985,63 @@ export class Bridge {
                     return makeResOk(id, await this.requireAttachments().commit({ uploadId: parseUploadId(args) }, this.connectionScope(connection)));
                 case "attachment/abort":
                     return makeResOk(id, this.requireAttachments().abort({ uploadId: parseUploadId(args) }, this.connectionScope(connection)));
+                case "file/list":
+                    return makeResOk(id, await this.requireFiles().list(this.connectionScope(connection), {
+                        sessionId: requireString(args, "sessionId"),
+                        ...(optionalNumber(args, "turnWindow") === undefined ? {} : { turnWindow: optionalNumber(args, "turnWindow") }),
+                        ...(optionalNumber(args, "maxItems") === undefined ? {} : { maxItems: optionalNumber(args, "maxItems") }),
+                    }));
+                case "file/stat":
+                    return makeResOk(id, await this.requireFiles().stat(this.connectionScope(connection), {
+                        sessionId: requireString(args, "sessionId"),
+                        target: parseDeliverableTarget(args),
+                        ...(optionalString(args, "expectedVersion") === undefined ? {} : { expectedVersion: optionalString(args, "expectedVersion") }),
+                    }));
+                case "file/read":
+                    return makeResOk(id, await this.requireFiles().read(this.connectionScope(connection), connection.id, {
+                        sessionId: requireString(args, "sessionId"),
+                        target: parseDeliverableTarget(args),
+                        ...(optionalNumber(args, "offset") === undefined ? {} : { offset: optionalNumber(args, "offset") }),
+                        ...(optionalNumber(args, "length") === undefined ? {} : { length: optionalNumber(args, "length") }),
+                        ...(args.purpose === undefined ? {} : { purpose: parseFilePurpose(args.purpose) }),
+                        ...(optionalString(args, "expectedVersion") === undefined ? {} : { expectedVersion: optionalString(args, "expectedVersion") }),
+                    }));
+                case "file/read/abort":
+                    return makeResOk(id, this.requireFiles().abort(this.connectionScope(connection), connection.id, {
+                        sessionId: requireString(args, "sessionId"),
+                        target: parseDeliverableTarget(args),
+                    }));
+                case "device/capabilities": {
+                    if (!Array.isArray(args.tools))
+                        throw new BridgeError("protocol/args-invalid", "tools must be an array");
+                    const reports = args.tools.map((entry) => {
+                        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+                            throw new BridgeError("protocol/args-invalid", "tools[] entries must be objects");
+                        }
+                        const record = entry;
+                        const state = requireString(record, "state");
+                        if (state !== "granted" && state !== "partial" && state !== "denied" && state !== "unavailable" && state !== "unsupported") {
+                            throw new BridgeError("protocol/args-invalid", "tools[].state is not a known state");
+                        }
+                        const version = optionalNumber(record, "v");
+                        const granted = record.granted;
+                        return {
+                            id: requireString(record, "id"),
+                            v: version ?? 1,
+                            ...(granted === undefined || !Array.isArray(granted) ? {} : { granted: granted }),
+                            state,
+                        };
+                    });
+                    const value = await this.requireDeviceTools().setCapabilities({ id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, send: (frame) => connection.send(frame) }, reports);
+                    return makeResOk(id, value);
+                }
+                case "device/tools/list":
+                    return makeResOk(id, { grants: this.requireDeviceTools().listGrants() });
+                case "device/grant":
+                    return makeResOk(id, await this.requireDeviceTools().grant({ id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, send: (frame) => connection.send(frame) }, { toolId: requireString(args, "toolId"), scope: requireString(args, "scope"), ...(optionalNumber(args, "expiresAt") === undefined ? {} : { expiresAt: optionalNumber(args, "expiresAt") }) }));
+                case "device/revoke":
+                    await this.requireDeviceTools().revoke({ id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, send: (frame) => connection.send(frame) }, { ...(args.toolId === undefined ? {} : { toolId: requireString(args, "toolId") }), ...(args.scope === undefined ? {} : { scope: requireString(args, "scope") }) });
+                    return makeResOk(id, {});
                 case "pending/list":
                     return makeResOk(id, this.requirePending().list());
                 case "approval/respond": {
@@ -917,6 +1104,10 @@ export class Bridge {
                 continue;
             if (cap === "attachment" && this.attachments?.available !== true)
                 continue;
+            if (cap === CAP_FILE && this.files?.available !== true)
+                continue;
+            if (cap === CAP_DEVICE && this.deviceTools === undefined)
+                continue;
             caps.push(cap);
         }
         return caps;
@@ -955,6 +1146,16 @@ export class Bridge {
         if (this.attachments === undefined)
             throw new BridgeError("attachment/unavailable");
         return this.attachments;
+    }
+    requireFiles() {
+        if (this.files === undefined)
+            throw new BridgeError("file/unavailable");
+        return this.files;
+    }
+    requireDeviceTools() {
+        if (this.deviceTools === undefined)
+            throw new BridgeError("device/unavailable");
+        return this.deviceTools;
     }
     requireControls() {
         if (this.controls === undefined)
@@ -1279,6 +1480,7 @@ export class Bridge {
         await this.transport?.stop().catch(() => undefined);
         await this.admin?.stop().catch(() => undefined);
         this.attachments?.dispose();
+        this.deviceTools?.dispose();
         this.started = false;
         this.log("info", "mobile bridge stopped");
     }

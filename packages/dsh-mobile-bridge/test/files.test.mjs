@@ -281,3 +281,62 @@ test("abort cancels only the matching in-flight coordinates", async () => {
   await assert.rejects(() => pending);
   release();
 });
+
+test("file/list reports truncated when the page budget runs out with hasMore", async () => {
+  // The durable log still holds older records, but MAX_LIST_PAGES is spent:
+  // reporting truncated=false here would read as a complete list.
+  const filler = { type: "assistant/message", seq: 5, time: 1, data: {} };
+  let pages = 0;
+  const service = new FileService({
+    fs: fakeFs(new Map()),
+    sessions: {
+      page: async () => {
+        pages += 1;
+        return { records: [{ type: "event", event: filler }], hasMore: true };
+      },
+      list: async () => ({ items: [{ sessionId: "s_1", cwd: WORKSPACE }] }),
+    },
+    limits: { chunkBytes: 8, maxBytes: 1024, previewMaxBytes: 64, maxInFlight: 2, listMaxItems: 8 },
+  });
+  const value = await service.list(SCOPE, { sessionId: "s_1" });
+  assert.equal(value.items.length, 0);
+  assert.equal(pages, 10, "stops at the page budget");
+  assert.equal(value.truncated, true);
+});
+
+test("file/list is not truncated when the log is exhausted", async () => {
+  const service = makeService(new Map(), [presentedEvent(2, [{ path: "a.md" }])]);
+  const value = await service.list(SCOPE, { sessionId: "s_1" });
+  assert.equal(value.truncated, false);
+});
+
+test("releaseConnection rejects queued reads instead of parking them forever", async () => {
+  let releaseFirst;
+  const gate = new Promise((resolve) => (releaseFirst = resolve));
+  const files = new Map([
+    ["D:\\ws\\a.md", { version: "v1", bytes: TEXT_BYTES }],
+    ["D:\\ws\\b.md", { version: "v1", bytes: TEXT_BYTES }],
+  ]);
+  const base = fakeFs(files);
+  const service = new FileService({
+    fs: {
+      ...base,
+      readByteRange: async (target, range) => {
+        if (target.__path.endsWith("a.md")) await gate;
+        return base.readByteRange(target, range);
+      },
+    },
+    sessions: fakeSessions([presentedEvent(1, [{ path: "a.md" }]), presentedEvent(2, [{ path: "b.md" }])]),
+    limits: { chunkBytes: 8, maxBytes: 1024, previewMaxBytes: 64, maxInFlight: 1, listMaxItems: 8 },
+  });
+  const first = service.read(SCOPE, "conn1", { sessionId: "s_1", target: { seq: 1, index: 0 }, length: 4, purpose: "preview" });
+  first.catch(() => {});
+  // The semaphore admits one read per connection; this one queues.
+  const second = service.read(SCOPE, "conn1", { sessionId: "s_1", target: { seq: 2, index: 0 }, length: 4, purpose: "preview" });
+  await Promise.resolve();
+  service.releaseConnection("conn1");
+  await assert.rejects(() => second, (error) => error.code === "file/unavailable");
+  releaseFirst();
+  const value = await first;
+  assert.equal(value.length, 4);
+});

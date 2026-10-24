@@ -9,6 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { DeviceExecutor, pathWithinRoots } from "../src/device/executor.ts";
+import { createNativeDeviceKernel } from "../src/device/native-kernel.ts";
 import { scopeCovers } from "../../../packages/dsh-mobile-bridge/src/device-tools.ts";
 import { parseInboundFrame } from "@dsh-mobile/protocol";
 
@@ -205,6 +206,171 @@ test("fs.write: payload above the frame budget is refused pre-gate", async () =>
   const huge = "A".repeat(Math.ceil((180 * 1024 + 16) * 4 / 3));
   await executor.handle({ callId: "w5", tool: "fs.write", args: { path: "/data/app/files/a", data: huge } }, (o) => replies.push(o));
   assert.equal(replies[0].code, "device/too-large");
+});
+
+// ---------------------------------------------------------------------------
+// read policy gate + per-write confirmation + live roots
+// ---------------------------------------------------------------------------
+
+test("fs.read/fs.list pass the L2 read gate; deny ⇒ device/scope-not-granted", async () => {
+  const sink = recordingSink();
+  const targets = [];
+  const readGate = {
+    resolveRead: async (target) => {
+      targets.push(target);
+      return target === "/data/app/files/secret.txt" ? { kind: "deny", reason: "no-grant" } : { kind: "allow" };
+    },
+  };
+  const executor = new DeviceExecutor(fakeKernel(), sink, undefined, undefined, readGate);
+
+  const denied = [];
+  await executor.handle({ callId: "g1", tool: "fs.read", args: { path: "/data/app/files/secret.txt" } }, (o) => denied.push(o));
+  assert.equal(denied[0].code, "device/scope-not-granted");
+  assert.match(denied[0].message, /no-grant/);
+
+  const allowed = [];
+  await executor.handle({ callId: "g2", tool: "fs.read", args: { path: "/data/app/files/a.md" } }, (o) => allowed.push(o));
+  assert.equal(allowed[0].ok, true);
+
+  // Containment is checked first: an out-of-roots target never reaches the policy.
+  const outside = [];
+  await executor.handle({ callId: "g3", tool: "fs.read", args: { path: "/etc/passwd" } }, (o) => outside.push(o));
+  assert.equal(outside[0].code, "device/scope-not-granted");
+  assert.deepEqual(targets, ["/data/app/files/secret.txt", "/data/app/files/a.md"]);
+});
+
+test("fs.write is confirmed on the phone EVERY time, ticket or not", async () => {
+  const sink = recordingSink();
+  const confirmations = [];
+  const writes = [];
+  let resolutions = 0;
+  const gate = {
+    resolveWrite: async () => {
+      resolutions += 1;
+      return resolutions === 1
+        ? { kind: "needs-confirm", grant: { grantId: "g1" }, prompt: { path: "/data/app/files/n.txt" } }
+        : { kind: "allow", grant: { grantId: "g1" }, viaTicket: { ticketId: "wt_1" } };
+    },
+    approveWrite: async () => ({ ticketId: "wt_1" }),
+    consumeTicket: async () => ({ ok: true }),
+    confirmWrite: async (path, bytes) => {
+      confirmations.push([path, bytes]);
+      return true;
+    },
+  };
+  const kernel = fakeKernel({ fsWrite: async (path) => { writes.push(path); return { bytes: 3 }; } });
+  const executor = new DeviceExecutor(kernel, sink, undefined, gate);
+
+  const first = [];
+  await executor.handle({ callId: "c1", tool: "fs.write", args: { path: "/data/app/files/n.txt", data: "AAEC" } }, (o) => first.push(o));
+  const second = [];
+  await executor.handle({ callId: "c2", tool: "fs.write", args: { path: "/data/app/files/n.txt", data: "AAEC" } }, (o) => second.push(o));
+
+  assert.equal(first[0].ok, true);
+  assert.equal(second[0].ok, true);
+  assert.equal(confirmations.length, 2); // the live ticket must NOT skip the alert
+  assert.deepEqual(writes, ["/data/app/files/n.txt", "/data/app/files/n.txt"]);
+});
+
+test("fs.write: a ticket-backed write still refuses when the user declines", async () => {
+  const sink = recordingSink();
+  const writes = [];
+  let confirmed = 0;
+  const gate = {
+    resolveWrite: async () => ({ kind: "allow", grant: { grantId: "g1" }, viaTicket: { ticketId: "wt_1" } }),
+    approveWrite: async () => ({ ticketId: "wt_1" }),
+    consumeTicket: async () => ({ ok: true }),
+    confirmWrite: async () => {
+      confirmed += 1;
+      return false;
+    },
+  };
+  const executor = new DeviceExecutor(fakeKernel({ fsWrite: async (p) => { writes.push(p); return { bytes: 1 }; } }), sink, undefined, gate);
+  const replies = [];
+  await executor.handle({ callId: "c3", tool: "fs.write", args: { path: "/data/app/files/a", data: "AA==" } }, (o) => replies.push(o));
+  assert.equal(replies[0].code, "device/user-rejected");
+  assert.equal(confirmed, 1);
+  assert.equal(writes.length, 0);
+});
+
+test("fs.write refuses a target outside the kernel roots before any gate runs", async () => {
+  const sink = recordingSink();
+  let gateRuns = 0;
+  const gate = {
+    resolveWrite: async () => {
+      gateRuns += 1;
+      return { kind: "allow", grant: { grantId: "g1" }, viaTicket: { ticketId: "wt_1" } };
+    },
+    approveWrite: async () => ({ ticketId: "wt_1" }),
+    consumeTicket: async () => ({ ok: true }),
+    confirmWrite: async () => {
+      gateRuns += 1;
+      return true;
+    },
+  };
+  const writes = [];
+  const executor = new DeviceExecutor(fakeKernel({ fsWrite: async (p) => { writes.push(p); return { bytes: 1 }; } }), sink, undefined, gate);
+  const replies = [];
+  await executor.handle({ callId: "c4", tool: "fs.write", args: { path: "/data/other/x.txt", data: "AA==" } }, (o) => replies.push(o));
+  assert.equal(replies[0].code, "device/scope-not-granted");
+  assert.equal(gateRuns, 0);
+  assert.equal(writes.length, 0);
+});
+
+test("native kernel re-reads roots once the TTL expires (SAF grant added mid-session)", async () => {
+  const clock = { at: 0 };
+  const granted = ["/data/app/files"];
+  const native = {
+    devicePermissionStates: async () => [{ id: "fs.read", v: 1, state: "granted", granted: [...granted] }],
+    ensureDevicePermission: async () => true,
+    deviceFsList: async (root) => [{ name: root, kind: "directory" }],
+    deviceFsRead: async () => ({ data: "", bytes: 0, eof: true }),
+    deviceMediaRecent: async () => [],
+    deviceCalendarUpcoming: async () => [],
+  };
+  const kernel = createNativeDeviceKernel(native, { rootsTtlMs: 0, now: () => clock.at });
+  const executor = new DeviceExecutor(kernel, recordingSink());
+  const list = async (callId, root) => {
+    const replies = [];
+    await executor.handle({ callId, tool: "fs.list", args: { root } }, (o) => replies.push(o));
+    return replies[0];
+  };
+
+  // Nothing read yet ⇒ empty (fail-closed), not "everything is allowed".
+  assert.deepEqual(kernel.fsRoots(), []);
+  assert.equal((await list("r1", "/data/app/files")).ok, true);
+  assert.equal((await list("r2", "/data/app/other")).code, "device/scope-not-granted");
+
+  granted.push("/data/app/other");
+  clock.at += 10;
+  const after = await list("r3", "/data/app/other");
+  assert.equal(after.ok, true);
+  assert.deepEqual(kernel.fsRoots(), ["/data/app/files", "/data/app/other"]);
+});
+
+test("native kernel honours a positive TTL before refreshing roots", async () => {
+  const clock = { at: 0 };
+  const granted = ["/data/app/files"];
+  const native = {
+    devicePermissionStates: async () => [{ id: "fs.read", v: 1, state: "granted", granted: [...granted] }],
+    ensureDevicePermission: async () => true,
+    deviceFsList: async () => [],
+    deviceFsRead: async () => ({ data: "", bytes: 0, eof: true }),
+    deviceMediaRecent: async () => [],
+    deviceCalendarUpcoming: async () => [],
+  };
+  const kernel = createNativeDeviceKernel(native, { rootsTtlMs: 2000, now: () => clock.at });
+  await kernel.refreshFsRoots();
+  assert.deepEqual(kernel.fsRoots(), ["/data/app/files"]);
+
+  granted.push("/data/app/other");
+  clock.at += 100;
+  await kernel.refreshFsRoots(); // inside the TTL: cached
+  assert.deepEqual(kernel.fsRoots(), ["/data/app/files"]);
+
+  clock.at += 5000;
+  await kernel.refreshFsRoots(); // TTL expired: re-read
+  assert.deepEqual(kernel.fsRoots(), ["/data/app/files", "/data/app/other"]);
 });
 
 // ---------------------------------------------------------------------------

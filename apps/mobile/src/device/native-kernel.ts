@@ -18,23 +18,56 @@ interface NativeDeviceModule {
 
 const VALID_STATES = new Set(["granted", "partial", "denied", "unavailable", "unsupported"]);
 
-export function createNativeDeviceKernel(native: NativeDeviceModule): DeviceKernel {
+/** Default freshness window for the allowed-roots view. */
+export const DEFAULT_ROOTS_TTL_MS = 2_000;
+
+export interface NativeDeviceKernelOptions {
+  /**
+   * How long a roots snapshot may be reused. `0` disables caching entirely
+   * (read-through on every call) — the test hook for "a SAF folder added
+   * during the session becomes visible on the next call".
+   */
+  rootsTtlMs?: number;
+  /** Clock injection for TTL tests. */
+  now?: () => number;
+}
+
+/**
+ * Native-module adapter for the D1 read-only device kernel.
+ *
+ * Roots are NOT cached for the process lifetime: the user can add or revoke a
+ * SAF folder mid-session, so the containment view is re-read once the TTL
+ * expires (and always before `fs.*`, which run on the wire-triggered path).
+ */
+export function createNativeDeviceKernel(native: NativeDeviceModule, options: NativeDeviceKernelOptions = {}): DeviceKernel {
+  const rootsTtlMs = options.rootsTtlMs ?? DEFAULT_ROOTS_TTL_MS;
+  const now = options.now ?? (() => Date.now());
+  /** Last roots read; `null` means "nothing read yet", not "no roots". */
   let roots: string[] | null = null;
-  const fsRoots = (): string[] => {
-    // The app-owned root is stable for a process lifetime; the native side
-    // reports it with the fs tool states.
-    if (roots === null) return [];
-    return roots;
-  };
+  let rootsAt = 0;
+  let refreshing: Promise<void> | null = null;
+
   const refreshRoots = async (): Promise<void> => {
-    if (roots !== null) return;
-    const states = await native.devicePermissionStates();
-    const read = states.find((tool) => tool.id === "fs.read");
-    roots = read?.granted ?? [];
+    if (roots !== null && rootsTtlMs > 0 && now() - rootsAt < rootsTtlMs) return;
+    if (refreshing !== null) return refreshing;
+    refreshing = (async () => {
+      try {
+        const states = await native.devicePermissionStates();
+        const read = states.find((tool) => tool.id === "fs.read");
+        roots = read?.granted ?? [];
+        rootsAt = now();
+      } finally {
+        refreshing = null;
+      }
+    })();
+    return refreshing;
   };
-  void refreshRoots();
+
   return {
-    fsRoots: () => fsRoots(),
+    // Synchronous "best known" view for callers that cannot await; the
+    // executor refreshes through `refreshFsRoots` before it enforces scope.
+    fsRoots: () => roots ?? [],
+    refreshFsRoots: () => refreshRoots(),
     async fsList(root, max) {
       await refreshRoots();
       try {
@@ -59,6 +92,7 @@ export function createNativeDeviceKernel(native: NativeDeviceModule): DeviceKern
       ? {}
       : {
           async fsWrite(path: string, dataBase64: string, append: boolean) {
+            await refreshRoots();
             try {
               return await native.deviceFsWrite!(path, dataBase64, append);
             } catch (error) {
@@ -100,11 +134,11 @@ export function createNativeDeviceKernel(native: NativeDeviceModule): DeviceKern
 }
 
 class DeviceExecutorErrorCode extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
     super(message);
+    this.code = code;
     this.name = "DeviceExecutorErrorCode";
   }
 }

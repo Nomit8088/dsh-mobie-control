@@ -18,6 +18,13 @@ import type { FileStatValue } from "@dsh-mobile/protocol";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { clampText, describeError, errorCodeOf } from "../store/logic.ts";
 import { cacheFileName, cacheKeyMaterial } from "../preview/cache.ts";
+import {
+  needsWorkspaceConfirmation,
+  workspaceConfirmationHint,
+  workspaceConfirmationTitle,
+  workspaceRiskOf,
+  type WorkspaceRisk,
+} from "../preview/gate.ts";
 import { purposeForKind, type DeliverableFileApi } from "../preview/reader.ts";
 import { parseMarkdownBlocks } from "../ui/codex/markdown.ts";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
@@ -28,7 +35,7 @@ const MAX_RENDER_CHARS = 40_000;
 
 type ScreenPhase =
   | { kind: "loading" }
-  | { kind: "confirm-outside"; meta: FileStatValue }
+  | { kind: "confirm-outside"; meta: FileStatValue; risk: WorkspaceRisk }
   | { kind: "downloading"; meta: FileStatValue; received: number }
   | { kind: "text"; meta: FileStatValue; content: string; cached: boolean }
   | { kind: "binary"; meta: FileStatValue; cached: boolean }
@@ -43,7 +50,6 @@ function statErrorText(error: unknown): { message: string; retryable: boolean } 
     case "file/unavailable":
       return { message: "这台电脑的 bridge 未启用文件读取能力", retryable: false };
     case "auth/binding-revoked":
-    case "file/revoked":
       return { message: "授权已吊销，无法读取该文件", retryable: false };
     case "transport/error":
       return { message: "连接中断：" + describeError(error), retryable: true };
@@ -113,11 +119,14 @@ export function FilePreviewScreen({ sessionId, seq, index, title }: { sessionId:
           }
         };
         // Threat-model gate (plan §4): a declaration outside the session
-        // workspace may be sensitive; show the FULL host path before any byte
-        // leaves the machine, not just the basename the card displayed.
-        if (meta.inWorkspace === false) {
-          setPhase({ kind: "confirm-outside", meta });
-          Alert.alert("该文件位于会话工作区之外", meta.path, [
+        // workspace — or one whose location the host could NOT vouch for — may
+        // be sensitive; show the FULL host path before any byte leaves the
+        // machine, not just the basename the card displayed. Fail-closed:
+        // `inWorkspace` is optional, so only an explicit `true` skips this.
+        if (needsWorkspaceConfirmation(meta)) {
+          const risk = workspaceRiskOf(meta);
+          setPhase({ kind: "confirm-outside", meta, risk });
+          Alert.alert(workspaceConfirmationTitle(risk), meta.path, [
             { text: "取消", style: "cancel", onPress: () => back() },
             { text: "仍然下载", style: "destructive", onPress: () => void proceed() },
           ]);
@@ -177,7 +186,12 @@ export function FilePreviewScreen({ sessionId, seq, index, title }: { sessionId:
       </Text>
       {phase.kind === "loading" ? <Text style={text(metrics.font.small, { color: colors.textTertiary })}>正在读取文件信息…</Text> : null}
       {phase.kind === "confirm-outside" ? (
-        <Text style={text(metrics.font.small, { color: colors.warn })}>该文件位于会话工作区之外，等待确认…</Text>
+        <View style={{ gap: metrics.space.xs }}>
+          <Text style={text(metrics.font.small, { color: colors.warn })}>{workspaceConfirmationHint(phase.risk)}</Text>
+          <Text selectable style={text(metrics.font.micro, { color: colors.textTertiary, mono: true })}>
+            {phase.meta.path}
+          </Text>
+        </View>
       ) : null}
       {phase.kind === "downloading" ? (
         <View style={{ gap: metrics.space.sm }}>

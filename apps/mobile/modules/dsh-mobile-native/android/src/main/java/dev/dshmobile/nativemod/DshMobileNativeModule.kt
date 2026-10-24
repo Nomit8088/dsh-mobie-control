@@ -13,9 +13,12 @@
  */
 package dev.dshmobile.nativemod
 
+import android.app.Activity
+import android.content.Intent
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.util.concurrent.CompletableFuture
 
 class DshMobileNativeModule : Module() {
   private val transport: PinnedTransport by lazy {
@@ -33,6 +36,47 @@ class DshMobileNativeModule : Module() {
     ApkUpdater.get(appContext.applicationContext)
   }
 
+  /**
+   * Pending `safPickTree` request. The picker is user-paced and returns through the
+   * activity lifecycle, so `safPickTree` installs the waiter here, launches the system
+   * UI, and waits off the main thread; the `OnActivityResult` registration inside
+   * `definition()` completes it for [SAF_TREE_REQUEST_CODE]. Guarded by [treePickLock]
+   * because the writer runs on the module queue and the reader on the main thread.
+   */
+  private var pendingTreePick: CompletableFuture<Pair<Int, Intent?>>? = null
+  private val treePickLock = Any()
+
+  // ------------------------------------------------------------------------------------
+  // SAF picker plumbing
+  //
+  // `OnActivityResult` is registered once inside `definition()` (Expo only accepts
+  // module event listeners during definition). The legacy
+  // `expo.modules.core.ActivityResultListener` + `appContext.registerForActivityResult`
+  // pair does NOT exist in expo-modules-core 58.0.22 and was removed; the README
+  // records the verification trail.
+  // ------------------------------------------------------------------------------------
+
+  companion object {
+    /** Request code for ACTION_OPEN_DOCUMENT_TREE; the result callback keys on this. */
+    private const val SAF_TREE_REQUEST_CODE = 4712
+
+    /** `MediaStore.DATE_ADDED` is unix **seconds**; the JS contract carries milliseconds. */
+    private const val MILLIS_PER_SECOND = 1000L
+
+    // MediaStore column names, taken from the platform declarations rather than from
+    // Java interface constants: Images.Media/Video.Media only *declare* their own
+    // EXTERNAL_CONTENT_URI and inherit the rest from ImageColumns/VideoColumns ->
+    // MediaStore.MediaColumns -> BaseColumns, so re-deriving them here keeps every
+    // string verified against android.jar (values in the comment on each line).
+    private const val MEDIA_COLUMN_ID = "_id" // BaseColumns._ID
+    private const val MEDIA_COLUMN_DISPLAY_NAME = "_display_name" // MediaColumns.DISPLAY_NAME
+    private const val MEDIA_COLUMN_DATE_ADDED = "date_added" // MediaColumns.DATE_ADDED
+    private const val MEDIA_COLUMN_WIDTH = "width" // MediaColumns.WIDTH
+    private const val MEDIA_COLUMN_HEIGHT = "height" // MediaColumns.HEIGHT
+    private const val MEDIA_COLUMN_MIME_TYPE = "mime_type" // MediaColumns.MIME_TYPE
+    private const val MEDIA_COLUMN_SIZE = "_size" // MediaColumns.SIZE
+  }
+
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
@@ -48,6 +92,21 @@ class DshMobileNativeModule : Module() {
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
       transport.dispose()
+    }
+
+    /**
+     * SAF tree picker result. Any other request code is ignored so unrelated component
+     * results keep flowing to their own handlers.
+     */
+    OnActivityResult { _, payload ->
+      if (payload.requestCode == SAF_TREE_REQUEST_CODE) {
+        val future = synchronized(treePickLock) {
+          val current = pendingTreePick
+          pendingTreePick = null
+          current
+        }
+        future?.complete(payload.resultCode to payload.data)
+      }
     }
 
     // ------------------------------------------------------------------------------------
@@ -229,19 +288,11 @@ class DshMobileNativeModule : Module() {
     //  - media.search reads MediaStore and requires READ_MEDIA_IMAGES/VIDEO
     //    (or READ_EXTERNAL_STORAGE below API 33).
     //  - calendar.read requires READ_CALENDAR.
+    //
+    // `deviceFsRoot()`/`hasPermission()` are private MEMBER functions declared below the
+    // class body: `private` is not applicable to a local function, and members avoid
+    // rebuilding them on every `definition()` call.
     // ------------------------------------------------------------------------------------
-
-    /** Canonical app-owned root every fs.* call must stay inside. */
-    private fun deviceFsRoot(): String {
-      val context = appContext.reactContext ?: appContext.applicationContext
-      val dir = context.getExternalFilesDir(null) ?: context.filesDir
-      return dir.absolutePath
-    }
-
-    private fun hasPermission(name: String): Boolean {
-      val context = appContext.reactContext ?: appContext.applicationContext
-      return context.checkSelfPermission(name) == android.content.pm.PackageManager.PERMISSION_GRANTED
-    }
 
     AsyncFunction("devicePermissionStates") { promise: Promise ->
       try {
@@ -342,44 +393,83 @@ class DshMobileNativeModule : Module() {
       }
     }
 
-    /** Most recent media items (MediaStore). Metadata only — never bytes. */
+    /**
+     * Most recent media items (MediaStore), photos **and** video clips
+     * (docs/protocol.md §5.12.5 `device_media_recent`). Metadata only — never bytes.
+     *
+     * Images and video live in two separate MediaStore collections on Android (two
+     * distinct `EXTERNAL_CONTENT_URI` roots), so each is queried for the same bounded
+     * candidate window, tagged with its `kind`, then merged by `DATE_ADDED` descending
+     * and clipped to [limit]. The `days` filter is applied to both queries.
+     */
     AsyncFunction("deviceMediaRecent") { limit: Double, days: Double?, promise: Promise ->
       try {
         val context = appContext.reactContext ?: appContext.applicationContext
         val now = System.currentTimeMillis()
         val since = if (days != null) now - (days.toLong() * 86_400_000L) else 0L
-        val projection = arrayOf(
-          android.provider.MediaStore.Images.Media._ID,
-          android.provider.MediaStore.Images.Media.DISPLAY_NAME,
-          android.provider.MediaStore.Images.Media.DATE_ADDED,
-          android.provider.MediaStore.Images.Media.WIDTH,
-          android.provider.MediaStore.Images.Media.HEIGHT,
-          android.provider.MediaStore.Images.Media.MIME_TYPE,
-          android.provider.MediaStore.Images.Media.SIZE,
-        )
-        val selection = if (since > 0) "${android.provider.MediaStore.Images.Media.DATE_ADDED} >= ?" else null
-        val selectionArgs = if (since > 0) arrayOf((since / 1000).toString()) else null
-        val items = mutableListOf<Map<String, Any?>>()
-        context.contentResolver.query(
-          android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-          projection, selection, selectionArgs,
-          "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC",
-        )?.use { cursor ->
-          val count = limit.toInt().coerceAtMost(100)
-          while (cursor.moveToNext() && items.size < count) {
-            items.add(
-              mapOf(
-                "id" to cursor.getLong(0),
-                "name" to cursor.getString(1),
-                "dateAddedMs" to (cursor.getLong(2) * 1000L),
-                "width" to cursor.getInt(3),
-                "height" to cursor.getInt(4),
-                "mime" to cursor.getString(5),
-                "bytes" to cursor.getLong(6),
+        val count = limit.toInt().coerceAtMost(100)
+
+        /**
+         * One collection query. `collectionUri` is Images.Media or Video.Media
+         * `EXTERNAL_CONTENT_URI` (each declares its own); the projection is the shared
+         * MediaStore column set, so the same seven indices apply to both.
+         */
+        fun queryCollection(
+          collectionUri: android.net.Uri,
+          kind: String,
+        ): List<Map<String, Any?>> {
+          val projection = arrayOf(
+            MEDIA_COLUMN_ID,
+            MEDIA_COLUMN_DISPLAY_NAME,
+            MEDIA_COLUMN_DATE_ADDED,
+            MEDIA_COLUMN_WIDTH,
+            MEDIA_COLUMN_HEIGHT,
+            MEDIA_COLUMN_MIME_TYPE,
+            MEDIA_COLUMN_SIZE,
+          )
+          val selection = if (since > 0) "$MEDIA_COLUMN_DATE_ADDED >= ?" else null
+          val selectionArgs = if (since > 0) arrayOf((since / MILLIS_PER_SECOND).toString()) else null
+          val rows = mutableListOf<Map<String, Any?>>()
+          context.contentResolver.query(
+            collectionUri,
+            projection,
+            selection,
+            selectionArgs,
+            "$MEDIA_COLUMN_DATE_ADDED DESC",
+          )?.use { cursor ->
+            while (cursor.moveToNext() && rows.size < count) {
+              rows.add(
+                mapOf(
+                  "id" to cursor.getLong(0),
+                  "name" to cursor.getString(1),
+                  "dateAddedMs" to (cursor.getLong(2) * MILLIS_PER_SECOND),
+                  "width" to cursor.getInt(3),
+                  "height" to cursor.getInt(4),
+                  "mime" to cursor.getString(5),
+                  "bytes" to cursor.getLong(6),
+                  "kind" to kind,
+                )
               )
-            )
+            }
           }
+          return rows
         }
+
+        val images = queryCollection(
+          android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+          "image",
+        )
+        val videos = queryCollection(
+          android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+          "video",
+        )
+
+        // Each collection is already DATE_ADDED DESC; sort the merged list by the
+        // long-valued `dateAddedMs` (no cast) and clip once across both kinds.
+        val items = (images + videos)
+          .sortedByDescending { (it["dateAddedMs"] as? Long) ?: 0L }
+          .take(count)
+
         promise.resolve(items)
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -447,41 +537,74 @@ class DshMobileNativeModule : Module() {
     }
 
     /**
-     * SAF tree picker (D2 授权 UI): launches ACTION_OPEN_DOCUMENT_TREE and returns
-     * the picked tree URI, or null when the user cancelled. The persist step
-     * (safPersistTree) is separate so the caller decides read-only vs writable.
+     * SAF tree picker (D2 授权 UI): launches ACTION_OPEN_DOCUMENT_TREE and resolves
+     * `{ uri, flags }` for the picked tree, or null when the user cancelled.
+     *
+     * `flags` is the **actual** grant bitmask from the result Intent
+     * (`Intent.getFlags()`), never an assumed READ|WRITE pair: DocumentsUI may grant
+     * either bit, and the caller must clip the persist call to what was really handed
+     * out. The persist step (`safPersistTree`) is separate on purpose.
+     *
+     * Threading: `startActivityForResult` must run on the UI thread while the
+     * AsyncFunction body runs on the module queue, so the launch is posted to the main
+     * looper; the wait happens on a background thread and the promise resolves back on
+     * the main looper.
      */
     AsyncFunction("safPickTree") { promise: Promise ->
       try {
         val activity = appContext.currentActivity
-          ?: throw IllegalArgumentException("return to the app before picking a folder")
-        val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE)
+          ?: throw IllegalStateException("return to the app before picking a folder")
+        val future = CompletableFuture<Pair<Int, Intent?>>()
+        synchronized(treePickLock) {
+          if (pendingTreePick != null) {
+            throw IllegalStateException("a folder picker is already open")
+          }
+          pendingTreePick = future
+        }
+
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
         intent.addFlags(
-          android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
-            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-            android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
         )
-        val pending = java.util.concurrent.CompletableFuture<String?>()
-        val listener = object : expo.modules.core.ActivityResultListener {
-          override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?): Boolean {
-            if (requestCode != 4712) return false
-            val uri = data?.data
-            if (resultCode != android.app.Activity.RESULT_OK || uri == null) {
-              pending.complete(null)
-            } else {
-              pending.complete(uri.toString())
-            }
-            return true
+
+        // The AsyncFunction body runs on the module queue; the picker must be launched
+        // from the UI thread, so hop to the main looper first.
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+          try {
+            activity.startActivityForResult(intent, SAF_TREE_REQUEST_CODE)
+          } catch (error: Throwable) {
+            synchronized(treePickLock) { if (pendingTreePick === future) pendingTreePick = null }
+            future.completeExceptionally(error)
           }
         }
-        appContext.registerForActivityResult(listener)
-        activity.startActivityForResult(intent, 4712)
+
         Thread {
-          // The picker is user-paced; resolve off the JS thread and hop back.
-          val uri = try { pending.get(15, java.util.concurrent.TimeUnit.MINUTES) } catch (_: Exception) { null }
+          // Off the main thread so the result callback can still reach the looper.
+          val result = try {
+            future.get(15, java.util.concurrent.TimeUnit.MINUTES)
+          } catch (_: Exception) {
+            null
+          }
+          // A timed-out or abandoned pick must not block the next one.
+          synchronized(treePickLock) { if (pendingTreePick === future) pendingTreePick = null }
+
+          val pair = result
+          val uri = pair?.second?.data
           android.os.Handler(android.os.Looper.getMainLooper()).post {
-            appContext.unregisterForActivityResult(listener)
-            promise.resolve(uri)
+            if (pair == null || pair.first != Activity.RESULT_OK || uri == null) {
+              // Cancelled, timed out, or the picker returned no URI.
+              promise.resolve(null)
+            } else {
+              promise.resolve(
+                mapOf(
+                  "uri" to uri.toString(),
+                  // The real grant mask from the result Intent, not a guess.
+                  "flags" to (pair.second?.flags ?: 0),
+                )
+              )
+            }
           }
         }.start()
       } catch (error: Throwable) {
@@ -490,17 +613,23 @@ class DshMobileNativeModule : Module() {
     }
 
     /**
-     * Persist a picked tree grant. `writable=false` deliberately persists ONLY
-     * the READ flag — read/write separation is clipped here (android doc §1.2):
-     * DocumentsUI usually offers both; an ro root must never keep the WRITE bit.
+     * Persist a picked tree grant. [flags] is the grant bitmask observed on the result
+     * Intent; only the persistable READ/WRITE bits are kept and everything else is
+     * dropped. A read-only pick therefore persists READ alone — this never adds WRITE
+     * that the user did not grant (读写分离, android doc §1.2).
      */
-    AsyncFunction("safPersistTree") { treeUri: String, writable: Boolean, promise: Promise ->
+    AsyncFunction("safPersistTree") { treeUri: String, flags: Int, promise: Promise ->
       try {
+        val persistable = flags and (
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+          )
+        if (persistable == 0) {
+          throw SecurityException("the picker granted no persistable read/write permission")
+        }
         val context = appContext.reactContext ?: appContext.applicationContext
         val uri = android.net.Uri.parse(treeUri)
-        val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
-          (if (writable) android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
-        context.contentResolver.takePersistableUriPermission(uri, flags)
+        context.contentResolver.takePersistableUriPermission(uri, persistable)
         promise.resolve(true)
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -514,93 +643,16 @@ class DshMobileNativeModule : Module() {
         val uri = android.net.Uri.parse(treeUri)
         for (permission in context.contentResolver.persistedUriPermissions) {
           if (permission.uri == uri) {
-            context.contentResolver.releasePersistableUriPermission(uri, permission.persistedFlags)
+            // `UriPermission` exposes no persisted-flags getter (verified against
+            // android.jar: only getUri/isReadPermission/isWritePermission/
+            // getPersistedTime exist), so rebuild the mask from its two predicates.
+            var persistable = 0
+            if (permission.isReadPermission) persistable = persistable or Intent.FLAG_GRANT_READ_URI_PERMISSION
+            if (permission.isWritePermission) persistable = persistable or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.releasePersistableUriPermission(uri, persistable)
           }
         }
         promise.resolve(true)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }
-
-    /** List the direct children of a SAF tree root (DocumentsContract query). */
-    AsyncFunction("safListTree") { treeUri: String, promise: Promise ->
-      try {
-        val context = appContext.reactContext ?: appContext.applicationContext
-        val tree = android.net.Uri.parse(treeUri)
-        val rootDocId = android.provider.DocumentsContract.getTreeDocumentId(tree)
-        val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootDocId)
-        val projection = arrayOf(
-          android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-          android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-          android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
-          android.provider.DocumentsContract.Document.COLUMN_SIZE,
-        )
-        val entries = mutableListOf<Map<String, Any?>>()
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-          while (cursor.moveToNext() && entries.size < 200) {
-            val mime = cursor.getString(2)
-            entries.add(
-              mapOf(
-                "documentUri" to android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0)).toString(),
-                "name" to cursor.getString(1),
-                "kind" to when {
-                  mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR -> "directory"
-                  else -> "file"
-                },
-                "bytes" to cursor.getLong(3),
-              )
-            )
-          }
-        }
-        promise.resolve(entries)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }
-
-    /** Read one SAF document (window ≤180 KiB, standard base64 out). */
-    AsyncFunction("safReadDocument") { documentUri: String, offset: Double, maxBytes: Double, promise: Promise ->
-      try {
-        val context = appContext.reactContext ?: appContext.applicationContext
-        val uri = android.net.Uri.parse(documentUri)
-        val length = maxBytes.toLong().coerceAtMost(180 * 1024)
-        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { pfd ->
-          java.io.FileInputStream(pfd.fileDescriptor).use { input ->
-            val start = offset.toLong().coerceAtLeast(0)
-            val skipped = input.skip(start)
-            if (skipped < start) {
-              promise.resolve(mapOf("data" to "", "bytes" to pfd.length, "eof" to true))
-              return@AsyncFunction
-            }
-            val buffer = ByteArray(length.toInt())
-            val read = input.read(buffer)
-            val out = if (read <= 0) ByteArray(0) else buffer.copyOf(read)
-            promise.resolve(
-              mapOf(
-                "data" to android.util.Base64.encodeToString(out, android.util.Base64.NO_WRAP),
-                "bytes" to pfd.length,
-                "eof" to (start + out.size >= pfd.length),
-              )
-            )
-          }
-        } ?: throw IllegalArgumentException("document not readable")
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }
-
-    /** Write one SAF document ("wt" overwrite / "wa" append). */
-    AsyncFunction("safWriteDocument") { documentUri: String, dataBase64: String, append: Boolean, promise: Promise ->
-      try {
-        val context = appContext.reactContext ?: appContext.applicationContext
-        val uri = android.net.Uri.parse(documentUri)
-        val bytes = android.util.Base64.decode(dataBase64, android.util.Base64.NO_WRAP)
-        context.contentResolver.openOutputStream(uri, if (append) "wa" else "wt")?.use { out ->
-          out.write(bytes)
-          out.flush()
-        } ?: throw IllegalArgumentException("document not writable")
-        promise.resolve(mapOf("bytes" to bytes.size.toLong()))
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }
@@ -664,6 +716,25 @@ class DshMobileNativeModule : Module() {
         promise.rejectNative(error)
       }
     }
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Device tool-kernel helpers (used by the AsyncFunctions inside `definition()`).
+  // Declared as private members because a visibility modifier is not allowed on a
+  // local function, and members are not rebuilt on every `definition()` call.
+  // ------------------------------------------------------------------------------------
+
+  /** Canonical app-owned root every fs.* call must stay inside. */
+  private fun deviceFsRoot(): String {
+    val context = appContext.reactContext ?: appContext.applicationContext
+    val dir = context.getExternalFilesDir(null) ?: context.filesDir
+    return dir.absolutePath
+  }
+
+  /** True when one Android runtime permission is currently granted to this app. */
+  private fun hasPermission(name: String): Boolean {
+    val context = appContext.reactContext ?: appContext.applicationContext
+    return context.checkSelfPermission(name) == android.content.pm.PackageManager.PERMISSION_GRANTED
   }
 }
 

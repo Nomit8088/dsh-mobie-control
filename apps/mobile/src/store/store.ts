@@ -1633,6 +1633,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast(`忘记「${row.binding.hostName}」失败：${redactSensitive(describeError(error))}`, "error");
           return;
         }
+        // Deliverable bytes are cached per host and would otherwise outlive the
+        // binding they came from: after a forget those files are unreachable but
+        // still hold up to the whole cache budget. Clearing is best-effort — a
+        // failed unlink must not turn a successful forget into an error, and
+        // clearAll() empties its index first either way, so no stale hit can
+        // survive the failure.
+        await deps.deliverablePreview?.cache.clearAll().catch(() => undefined);
         set({ hosts: get().hosts.filter((candidate) => candidate.binding.hostId !== hostId) });
         get().showToast(`已忘记「${row.binding.hostName}」的本机凭据`, "success");
       },

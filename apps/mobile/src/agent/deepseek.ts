@@ -10,7 +10,7 @@
  *    NEVER logged and never enters the JS bundle (`EXPO_PUBLIC_*` is banned).
  *  - fetch is injected so tests run without a network.
  */
-import type { ModelTurnRequest, ModelTurnResponse } from "./loop.ts";
+import type { ModelTurnRequest, ModelTurnResponse, ToolCallRequest } from "./loop.ts";
 
 export const DEEPSEEK_API_KEY_SETTING = "dsh-mobile/agent/deepseek-key";
 
@@ -43,6 +43,8 @@ export function createDeepSeekModel(options: DeepSeekOptions) {
   const model = options.model ?? DEEPSEEK_DEFAULTS.model;
   const doFetch = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEEPSEEK_DEFAULTS.timeoutMs;
+  /** Only used when the API omits `tool_calls[].id` (it normally never does). */
+  let fallbackSeq = 0;
   return async function callModel(request: ModelTurnRequest): Promise<ModelTurnResponse> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -56,7 +58,10 @@ export function createDeepSeekModel(options: DeepSeekOptions) {
           messages: request.messages.map((message) => ({
             role: message.role,
             content: message.content,
-            ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
+            // OpenAI wire shape: {id, type:"function", function:{name,arguments}}.
+            // Sending the loop's flat {name,arguments} shape (or dropping `id`)
+            // makes every follow-up request that contains a tool result invalid.
+            ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls.map(serializeToolCall) }),
             ...(message.tool_call_id === undefined ? {} : { tool_call_id: message.tool_call_id }),
           })),
           ...(request.tools.length === 0 ? {} : { tools: request.tools, tool_choice: "auto" }),
@@ -76,12 +81,29 @@ export function createDeepSeekModel(options: DeepSeekOptions) {
           : {
               tool_calls: message.tool_calls
                 .filter((call) => call.function?.name !== undefined)
-                .map((call) => ({ name: call.function!.name!, arguments: call.function?.arguments ?? "{}" })),
+                .map((call, index) => ({
+                  id:
+                    typeof call.id === "string" && call.id.length > 0
+                      ? call.id
+                      : "call_" + String((fallbackSeq += 1)) + "_" + String(index),
+                  type: "function" as const,
+                  name: call.function!.name!,
+                  arguments: call.function?.arguments ?? "{}",
+                })),
             }),
       };
     } finally {
       clearTimeout(timer);
     }
+  };
+}
+
+/** One assistant tool call in the OpenAI wire shape. */
+function serializeToolCall(call: ToolCallRequest): { id: string; type: "function"; function: { name: string; arguments: string } } {
+  return {
+    id: call.id,
+    type: "function",
+    function: { name: call.name, arguments: call.arguments },
   };
 }
 

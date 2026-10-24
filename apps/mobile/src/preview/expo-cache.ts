@@ -56,6 +56,13 @@ export function createExpoCacheOps(): DeliverableCacheOps {
       const part = partFile(key);
       if (part.exists) part.delete();
     },
+    async clearAll() {
+      // Drop the whole directory: the only way to also remove orphaned `.part`
+      // files whose entry never reached the index. Recreated immediately so the
+      // rest of the app keeps a valid seam.
+      if (dir.exists) dir.delete();
+      dir.create({ idempotent: true });
+    },
     async readIndex(): Promise<DeliverableCacheEntry[]> {
       if (!indexFile.exists) return [];
       try {

@@ -1330,7 +1330,8 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
   `description?`、`bytes?`、`kind`、`previewable`、`inWorkspace`、`absent?`。
 - `file/stat {sessionId, target:{seq,index}, expectedVersion?}` → `{path, name, bytes?, version?,
   modified?, previewable, kind, inWorkspace?, eof?}` —— `version` 不透明（`FsInfo.version`），
-  消费者只做相等性判断。`inWorkspace:false` 时手机必须先经用户确认才可下载（见 5.11.4）。
+  消费者只做相等性判断。`inWorkspace` **非 `true`** 时（`false` 或字段缺失）手机必须先经用户
+  确认才可下载（见 5.11.4）。注意 `file/list` 的 item 里该字段是必填布尔，`file/stat` 里是可选的。
 - `file/read {sessionId, target:{seq,index}, offset?, length?, purpose?, expectedVersion?}` →
   `{path, offset, data(base64), length, version?, bytes?, eof, kind}`
   —— 规则：`length` 超限**拒绝不缩短**（`file/too-large`）；`purpose:"preview"` 遇 `kind:"binary"`
@@ -1351,17 +1352,29 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 `present` 接受主机上任意可读文件（含工作区外，如 `/tmp`、Downloads）——「模型可单方面扩大可取文件
 集合」是既有 DSH 语义；但本通道把字节**跨设备传出**（比 Web 的本机打开高一级暴露），故：
 
-1. `file/stat` 返回 `inWorkspace`；手机对 `inWorkspace:false` 的交付物在首次下载前必须弹显式确认，
-   展示**完整主机路径**（非 basename、非模型描述）。
+1. `file/stat` 返回 `inWorkspace`；手机**只有在 `inWorkspace === true` 时才可直接下载**。其余情况
+   ——`false` **或字段缺失**——都必须在首次下载前弹显式确认，展示**完整主机路径**（非 basename、
+   非模型描述）。"未知"绝不能被当成"在工作区内"（fail-closed）。
 2. 审计只记坐标、offset、字节数、结果与 out-of-workspace 标志；**永不记录内容**。
 3. 超限一律拒绝而非截断；文本渲染上限由手机自理（防 OOM）。
+
+`inWorkspace` 是**可选**字段：主机在解析不出会话工作区（会话已归档、主机未组合工作区控制器等）
+或包含判定抛错时**省略**它，而不是猜一个 `true`。
+
+**已知限制（有意为之）**：吊销与 epoch 变化只拦截**新请求**（§8.3 闸门在方法分发前执行）；已经
+开始的 `file/read` 窗口循环不会被中断，其余窗口会读完。协议因此**不定义** `file/revoked`
+（无发射点），客户端不应期待在读取中途收到该码。
 
 #### 5.11.5 错误码
 
 `file/not-found`（坐标无对应声明或文件已消失；坐标形式下越权与不存在**故意不可区分**）、
-`file/outside-workspace`、`file/too-large`、`file/not-regular-file`、`file/binary-unsupported`、
-`file/conflict`（retryable）、`file/revoked`、`file/unavailable`。均不加入 `FATAL_CODES`：
+`file/too-large`、`file/not-regular-file`、`file/binary-unsupported`、
+`file/conflict`（retryable）、`file/unavailable`。均不加入 `FATAL_CODES`：
 文件读失败是方法级错误，不关闭连接。
+
+本通道**只有坐标寻址**（没有任何方法接受路径入参），故不存在"路径在声明之外"这一失败形态；
+在途读的吊销反馈也未实现（§5.11.4 末），因此协议里既没有 `file/outside-workspace`，也没有
+`file/revoked`——写进契约却没有发射点的码会让客户端为不可能发生的情况写分支。
 
 ---
 
@@ -1384,7 +1397,8 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 #### 5.12.2 scope 语法（读写分离）
 
 `<tool-class>.<verb>:<target>`，如 `fs.read:/DCIM`、`media.search:*`、`calendar.read:*`。
-**`fs.read` 不蕴含 `fs.write`**（反之亦然）；写 scope 与写工具属 D2，本版本不注册。
+**`fs.read` 不蕴含 `fs.write`**（反之亦然）。写工具属 D2 且**默认不注册**：只有主机配置
+`deviceWriteEnabled: true` 时 `device_fs_write` 才出现在 DSH 工具表（fail-closed，见 §5.12.5）。
 覆盖判定：精确相等、`*` 全量、或按分隔符的路径前缀（`/DCIM` 覆盖 `/DCIM/Camera/x.jpg`，
 **不**覆盖 `/DCIM-evil`）。
 
@@ -1400,26 +1414,37 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 | `device/tool/result`（push） | 手机→bridge | `{callId, ok, value?|error?, durationMs?}`——**每 callId 恰好一条** |
 | `device/tool/progress`（push） | 手机→bridge | 可选进度 `{callId, seq, phase?, done?, total?}`；丢号不失败 |
 
-结果帧受 256 KiB 入站上限约束：单结果 ≤180 KiB（base64 后），超限报 `device/too-large`。
+载荷预算**按原始字节计**，两端共用同一常量 `DEVICE_TOOL_RESULT_MAX_BYTES`（180 KiB，定义在
+`packages/mobile-protocol/src/constants.ts`）：`device/tool/result` 的 `value` ≤180 KiB raw，
+`device_fs_write.data` 解码后亦 ≤180 KiB raw。180 KiB raw 经 base64 膨胀到 245,760 字节，
+仍低于 256 KiB 入站上限，留约 16 KiB 信封余量。两个方向都必须在**构造帧之前**拒绝超限
+（`device/too-large`），**不得截断**：截断会被当成"完整结果"，而超限帧会触发致命的
+`transport/frame-too-large` 直接关连接。
 
 #### 5.12.4 派发语义
 
-- `callId` 由 bridge 生成（`dc_*`），bridge 侧保留结果供传输层幂等重放；同 callId 不同参数 ⇒ `device/conflict`。
+- `callId` 由 bridge **每次派发新生成**（`dc_*`），故"同 callId 不同参数"在 bridge 侧不可达；
+  `device/conflict` 由**手机**在同一连接内收到重复 callId 时发出。已 settle 的 callId 再收到
+  result 帧按幂等忽略（bridge 只保留最近若干条结果用于诊断，不构成跨重连的重放承诺）。
 - 超时：`deadlineMs`（默认 30s，上限 120s）内无结果 ⇒ bridge 发 cancel 并判 `device/timeout`；此后迟到的结果记审计但丢弃。
 - 断线：手机连接断开 ⇒ 该连接全部在途调用立即 `device/offline`；不承诺跨重连恢复。
 - 吊销：派发前 bridge 重跑 `checkConnectionAuthorization`（§8.3 同一实现）——吊销后的 binding 不可经本通道触达。
 - DSH 工具执行必须观察 `exec.signal`：模型取消 ⇒ `device/tool/cancel` + `device/cancelled`。
 
-#### 5.12.5 D1 工具集（只读）
+#### 5.12.5 工具集（写工具默认关）
 
 | DSH 工具名 | tool id | scope | 说明 |
 |---|---|---|---|
 | `device_fs_list` | `fs.list` | `fs.read:<root>` | 列目录（D1 仅应用自有目录，SAF 根 D2 引入） |
-| `device_fs_read` | `fs.read` | `fs.read:<prefix>` | 窗口读文件（≤180 KiB base64） |
+| `device_fs_read` | `fs.read` | `fs.read:<prefix>` | 窗口读文件（默认 64 KiB，单次 ≤180 KiB 原始字节） |
 | `device_media_recent` | `media.search` | `media.search:*` | MediaStore 最近照片/视频元数据（`READ_MEDIA_*`） |
 | `device_calendar_upcoming` | `calendar.read` | `calendar.read:*` | 日程只读（`READ_CALENDAR`） |
+| `device_fs_write` | `fs.write` | `fs.write:<prefix>` | **仅当 `deviceWriteEnabled: true` 时注册**；失败关闭，见下 |
 
-手机侧执行器**再次校验**路径必须落在内核允许根内（bridge 的 scope 只是建议）；权限缺失映射
+`device_fs_write` 是唯一写工具，出现时受三重闸门：①DSH `tools/pre-execute` 的 `{kind:'ask'}`
+审批（每调用一次）；②手机侧 L2 策略引擎（rw grant + WriteTicket）；③**每一次**写都弹手机本机
+确认对话框（展示完整路径与字节数，票据只解决策略层授权，**不**免除人工确认）。手机侧执行器
+**再次校验**路径必须落在内核允许根内（bridge 的 scope 只是建议），写路径同样如此；权限缺失映射
 `device/permission-denied`。审计纪律同 §5.3：只记 id/字节数/decision，永不记内容。
 
 #### 5.12.6 错误码

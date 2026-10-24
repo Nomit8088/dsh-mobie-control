@@ -37,6 +37,13 @@ export interface DeliverableCacheOps {
   readText(key: string, ext: string): Promise<string>;
   readBytes(key: string, ext: string): Promise<Uint8Array>;
   removeEntry(key: string, ext: string): Promise<void>;
+  /**
+   * Optional wholesale wipe of the cache directory, including `.part` leftovers
+   * and `index.json`. Used by {@link DeliverableCache.clearAll} for the
+   * "forget this computer" release path; adapters that cannot wipe report
+   * absence and the cache falls back to per-entry removal.
+   */
+  clearAll?(): Promise<void>;
   readIndex(): Promise<DeliverableCacheEntry[]>;
   writeIndex(entries: DeliverableCacheEntry[]): Promise<void>;
   now(): number;
@@ -166,6 +173,30 @@ export class DeliverableCache {
 
   async readBytes(key: string, ext: string): Promise<Uint8Array> {
     return this.ops.readBytes(key, ext);
+  }
+
+  /**
+   * Release path: drop every cached deliverable — promoted entries, in-flight
+   * `.part` files and the index. Called when the user forgets the host that
+   * produced them; keeping those bytes would leave one computer's files on a
+   * phone that no longer trusts it.
+   *
+   * Best-effort per file (one undeletable file must not block the reset), but
+   * the index is ALWAYS cleared first, so nothing can be reported as a
+   * verified cache hit afterwards.
+   */
+  async clearAll(): Promise<void> {
+    const entries = await this.ensureIndex();
+    this.index = [];
+    await this.ops.writeIndex([]).catch(() => undefined);
+    if (this.ops.clearAll !== undefined) {
+      await this.ops.clearAll().catch(() => undefined);
+      return;
+    }
+    for (const entry of entries) {
+      await this.ops.discardPart(entry.key).catch(() => undefined);
+      await this.ops.removeEntry(entry.key, entry.ext).catch(() => undefined);
+    }
   }
 
   private async evict(keepKey: string): Promise<void> {

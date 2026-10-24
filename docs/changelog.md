@@ -6,6 +6,48 @@
 
 ---
 
+## 2026-10-24 · 验收打回后的阻塞缺陷修复（P0×7 + P1/P2）
+
+- 触发：`bda2c90` 验收结论「打回」——7 条阻塞缺陷：工具注册用错 schema 方言、bridge lib 陈旧、
+  `tools/pre-execute` 钩子写法错误、Kotlin 用了 SDK58 不存在的 Expo API、预览隐私门 fail-open、
+  云端档 `tool_calls` 丢 `id`、roots 不失效且只读阶段注册了写工具。
+- **P0-1 工具注册**：`ctx.tools.register()` 只接受 `defineTool` **编译后**的 raw JSON Schema；原先
+  传入的 author DSL 形态（属性内 `required:true`、`type:"json"`）被 `assertSupportedJsonSchema`
+  拒绝。已改为逐字对齐编译产物（`parameters` 使用对象级 `required`；`output.schema` 的 json 节点
+  编译为空注解 `{}`），并加注册前自检。变异验证：临时改回旧形态 → 13/17 用例失败。
+- **P0-2 构建产物**：重建并提交 `packages/dsh-mobile-bridge/lib`（新增 `files.js` / `device-tools.js`）。
+- **P0-3 pre-execute**：适配器改为 `(exec, next)`，非 `device_fs_write` 必须 `return next()`（否则
+  会以 `undefined` 否决 cordis waterfall 并让宿主所有工具调用 TypeError）；`DeviceToolChannel`
+  构造失败改为 try/catch 降级，不再拖死 transport/GUI/pairing。
+- **P0-4 原生（首次真实编译定论）**：SAF 改用 Expo58 `ModuleDefinition.OnActivityResult`
+  （`ActivityResultListener` 与 `appContext.registerForActivityResult` 在 `expo-modules-core@58.0.22`
+  中**不存在**）；另修 `UriPermission.persistedFlags`（该成员不存在）与两处 `private` 局部函数
+  （在 `ModuleDefinition{}` lambda 内非法）。这三类错在静态审阅下都看不出来 —— 该 Kotlin 自加入起
+  **从未编译过**。现在 `gradlew :dsh-mobile-native:compileReleaseKotlin --offline` →
+  **BUILD SUCCESSFUL**。`safPickTree` 返回结果 Intent 的**真实 flags**，只读根绝不保留 WRITE 位。
+- **P0-5 预览隐私门**：改为 `inWorkspace !== true` 即确认（fail-closed）——字段缺失（主机算不出
+  包含关系）不再被当成"工作区内"。
+- **P0-6 云端档**：`tool_calls` 保留模型 `id` 与 `type:"function"`，出站渲染为 OpenAI 形状
+  `{id,type:"function",function:{name,arguments}}`，`tool` 消息的 `tool_call_id` 用真实 id。
+- **P0-7 设备内核**：roots 改为可注入 TTL 的重读（不再进程内只读一次）；`fs.write` 补 roots 校验；
+  **写工具默认不注册**（新配置 `deviceWriteEnabled`，fail-closed），与 §5.12 文档口径一致。
+- **P1/P2**：每次写都弹手机确认（WriteTicket 只做策略层授权，不再免除人工确认）；新增 L2 读策略闸
+  `readGate`（`resolveRead` 不再是死代码）；bridge 派发前做 `fs.write` 载荷预检（超限报
+  `device/too-large`，不再触发致命的 `transport/frame-too-large` 关连接）；`acceptedById` 在
+  settle/断连/dispose 三处清理；结果与受理帧绑定来源连接；`file/list` 分页耗尽也报 `truncated`；
+  `WindowSemaphore` 排队者被唤醒而非永久挂起；媒体查询纳入视频；删除 3 个未接线的 SAF 函数；
+  删除 2 个**无发射点**的错误码（`file/outside-workspace`、`file/revoked`）——故本文件较早条目中的
+  「9 个 `file/*` 错误码」现为 **6 个**；180 KiB 预算提升为协议常量 `DEVICE_TOOL_RESULT_MAX_BYTES`
+  （**raw 字节**口径，两端共用，消除"base64 后"的歧义与两处重复魔数）；深链 scheme 白名单；
+  短信确认卡展示正文；缓存新增 `clearAll()` 并在「忘记电脑」时调用。
+- 验证：`pnpm typecheck`（root）与 `pnpm typecheck:mobile` 零错；JS 全绿 **protocol 29 / bridge 227 /
+  mobile 571**（本轮新增 51 例：protocol +14、bridge +21、mobile +16）；Kotlin 真实编译 BUILD SUCCESSFUL。
+- 仍未核实（需真机/联网）：DocumentsUI 实授 flags 与 `takePersistableUriPermission` 是否抛
+  `SecurityException`、`File.preview()` 实际可预览率、merged manifest；以及真实 DeepSeek API 对
+  修复后 `tool_calls` 形状的响应。
+
+---
+
 ## 2026-10-24 · D5 交付物预览全链路（S16）：`file/*` 协议 + 卡片 + 预览页 + LRU 缓存
 
 - 触发：用户评审通过设备能力/交付物预览需求包（评审结论「有条件通过」），要求按建议修复后分阶段开发直至完成。

@@ -92,6 +92,21 @@ export interface NativeUpdateDownloadState {
   versionCode?: number;
 }
 
+/**
+ * Result of the SAF folder picker.
+ *
+ * `flags` is the **real** grant bitmask from the picker's result Intent
+ * (`Intent.getFlags()`), not an assumed READ|WRITE pair — DocumentsUI may grant
+ * either bit, and the persist call must be clipped to what was actually handed out.
+ * Compare against the `Intent.FLAG_GRANT_*_URI_PERMISSION` constants (0x1 / 0x2).
+ */
+export interface NativeSafTree {
+  /** `content://` tree URI of the picked folder. */
+  uri: string;
+  /** Real persisted-grant bitmask observed on the result Intent. */
+  flags: number;
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
@@ -145,18 +160,19 @@ export interface DshMobileNativeApi {
   deviceFsList(root: string, max: number): Promise<Array<{ name: string; kind: string; bytes?: number }>>;
   deviceFsRead(path: string, offset: number, maxBytes: number): Promise<{ data: string; bytes: number; eof: boolean }>;
   deviceFsWrite(path: string, dataBase64: string, append: boolean): Promise<{ bytes: number }>;
+  /** Recent MediaStore metadata (protocol §5.12.5 photos **and** video clips). */
   deviceMediaRecent(limit: number, days?: number): Promise<Array<Record<string, unknown>>>;
   deviceCalendarUpcoming(days: number, max: number): Promise<Array<Record<string, unknown>>>;
   // ---- SAF tree grants (D2, docs/protocol.md §5.12 / android research §1.2) ------------
-  /** Opens ACTION_OPEN_DOCUMENT_TREE; resolves the tree URI or null on cancel. */
-  safPickTree(): Promise<string | null>;
-  /** Persists the picked grant; writable=false clips the WRITE bit (读写分离). */
-  safPersistTree(treeUri: string, writable: boolean): Promise<boolean>;
+  /** Opens ACTION_OPEN_DOCUMENT_TREE; resolves `{ uri, flags }`, or null on cancel. */
+  safPickTree(): Promise<NativeSafTree | null>;
+  /**
+   * Persists the picked grant using the flags the picker actually returned; only the
+   * READ/WRITE bits are persisted, so a read-only pick never keeps WRITE (读写分离).
+   */
+  safPersistTree(treeUri: string, flags: number): Promise<boolean>;
   /** Drops one persisted tree grant. */
   safReleaseTree(treeUri: string): Promise<boolean>;
-  safListTree(treeUri: string): Promise<Array<{ documentUri: string; name: string; kind: string; bytes: number }>>;
-  safReadDocument(documentUri: string, offset: number, maxBytes: number): Promise<{ data: string; bytes: number; eof: boolean }>;
-  safWriteDocument(documentUri: string, dataBase64: string, append: boolean): Promise<{ bytes: number }>;
   // ---- T0 deterministic skills (D3, src/agent/skills.ts) — zero-permission Intents ----
   openCalendarDraft(title: string, beginMs?: number, endMs?: number, note?: string): Promise<boolean>;
   openSmsDraft(phoneNumber: string, body: string): Promise<boolean>;

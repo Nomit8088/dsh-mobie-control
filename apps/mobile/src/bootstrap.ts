@@ -39,6 +39,17 @@ import { resolveAppVersion } from "./version.ts";
 
 export const APP_PLATFORM = "android";
 
+/**
+ * Android `Intent` grant flags, mirrored here because the flag mask travels across the
+ * native bridge as a plain number. Source: `android.content.Intent`
+ * (`FLAG_GRANT_READ_URI_PERMISSION` = 0x1, `FLAG_GRANT_WRITE_URI_PERMISSION` = 0x2).
+ *
+ * `safPickTree` reports the mask the picker *actually* granted; these are used to
+ * decide the real ro/rw mode and to clip what gets persisted.
+ */
+const FLAG_GRANT_READ_URI_PERMISSION = 0x1;
+const FLAG_GRANT_WRITE_URI_PERMISSION = 0x2;
+
 type EventListener = Partial<ClientEvents>;
 
 /** Fan-out used by the protocol client so several consumers observe one stream. */
@@ -153,6 +164,16 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     { sendDeviceResult: (input) => client!.sendDeviceResult?.(input) },
     (line) => console.log("[device] " + line),
     writeGate,
+    // Read side of L2 (读写分离): every fs/media read re-checks the policy so a
+    // revoked grant stops reads too, not just writes. `resolveRead` never returns
+    // `needs-confirm`, so any non-allow decision is a denial.
+    {
+      resolveRead: async (target: string) => {
+        const decision = await filePolicy.resolveRead(target);
+        if (decision.kind === "allow") return { kind: "allow" as const };
+        return { kind: "deny" as const, reason: decision.kind === "deny" ? decision.reason : "read-not-granted" };
+      },
+    },
   );
   (client as unknown as { deviceExecutor: unknown }).deviceExecutor = deviceExecutor;
   const deviceTools = {
@@ -168,19 +189,30 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const tools = await deviceExecutor.toolStates();
       await client!.deviceCapabilities?.({ tools });
     },
-    // SAF folder grants (D2): pick → persist (READ, or READ|WRITE when the
-    // user chose writable) → L2 grant. Read/write separation is clipped at the
-    // persist step, not trusted to the picker.
+    // SAF folder grants (D2): pick → persist → L2 grant. The picker reports the flags
+    // it really granted, so read/write separation follows the *actual* grant rather
+    // than the requested `writable`; the persist call never adds a bit the user did
+    // not hand out (only READ when write was not granted).
     saf: {
       pick: async (writable: boolean) => {
-        const treeUri = await nativeModule.safPickTree();
-        if (treeUri === null) return null;
-        await nativeModule.safPersistTree(treeUri, writable);
+        const picked = await nativeModule.safPickTree();
+        // Cancel and "no persistable grant" both land here; nothing to record.
+        if (picked === null) return null;
+        const canWrite = writable && (picked.flags & FLAG_GRANT_WRITE_URI_PERMISSION) !== 0;
+        // Persist exactly the READ/WRITE bits that are actually held; drop WRITE when
+        // the caller asked for read-only or the picker never granted it.
+        const persistFlags =
+          (picked.flags & FLAG_GRANT_READ_URI_PERMISSION) |
+          (canWrite ? FLAG_GRANT_WRITE_URI_PERMISSION : 0);
+        await nativeModule.safPersistTree(picked.uri, persistFlags);
+        const treeUri = picked.uri;
+        const mode = canWrite ? "rw" : "ro";
         const label = decodeURIComponent(treeUri.split(":").pop() ?? "文件夹");
         const grant = await filePolicy.addGrant({
-          displayName: label + (writable ? "（可写）" : "（只读）"),
+          // Label follows the real mode, not the requested one.
+          displayName: label + (canWrite ? "（可写）" : "（只读）"),
           treeUri,
-          mode: writable ? "rw" : "ro",
+          mode,
           source: "saf",
           expiresAt: null,
         });

@@ -101,7 +101,7 @@ interface ResolvedDeclaration {
 /** FIFO semaphore keyed by connection id; the window cap is a resource guard, not a security invariant. */
 class WindowSemaphore {
   private readonly counts = new Map<string, number>();
-  private readonly waiters = new Map<string, Array<() => void>>();
+  private readonly waiters = new Map<string, Array<{ resolve: () => void; reject: (error: unknown) => void }>>();
   private readonly max: number;
 
   constructor(max: number) {
@@ -112,7 +112,9 @@ class WindowSemaphore {
     while ((this.counts.get(key) ?? 0) >= this.max) {
       const queue = this.waiters.get(key) ?? [];
       this.waiters.set(key, queue);
-      await new Promise<void>((resolve) => queue.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        queue.push({ resolve, reject });
+      });
     }
     this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
     try {
@@ -121,13 +123,19 @@ class WindowSemaphore {
       const next = (this.counts.get(key) ?? 1) - 1;
       if (next <= 0) this.counts.delete(key);
       else this.counts.set(key, next);
-      this.waiters.get(key)?.shift()?.();
+      this.waiters.get(key)?.shift()?.resolve();
     }
   }
 
-  /** Drop waiter state for a gone connection; counts settle as their reads finish. */
+  /**
+   * Drop waiter state for a gone connection. Queued reads are rejected instead
+   * of parked forever: nothing will ever free a slot for a socket that is gone,
+   * so leaving them pending would leak one read promise per queued call.
+   */
   forget(key: string): void {
+    const queue = this.waiters.get(key);
     this.waiters.delete(key);
+    for (const waiter of queue ?? []) waiter.reject(new BridgeError("file/unavailable", "connection closed while queued"));
   }
 }
 
@@ -184,8 +192,12 @@ export class FileService {
     const declarations: Array<ResolvedDeclaration & { description?: string }> = [];
     let truncated = false;
     let beforeSeq: number | undefined;
+    // `hasMore` of the newest page fetched: true means the durable log still
+    // holds older records this call did not read.
+    let lastHasMore = false;
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
       const value = await this.sessions.page({ sessionId, throughSeq: 0, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+      lastHasMore = value.hasMore === true;
       const presented = value.records.filter((record) => record.event.type === "deliverables/presented");
       for (const record of presented) {
         const data = record.event.data;
@@ -203,7 +215,10 @@ export class FileService {
       if (oldest === undefined || value.records.length === 0) break;
       beforeSeq = oldest;
     }
-    if (declarations.length >= maxItems) truncated = true;
+    // Either the item cap clipped the set, or the page budget ran out while the
+    // log still had more to give: in both cases the caller must not read this
+    // list as complete.
+    if (declarations.length >= maxItems || lastHasMore) truncated = true;
     // Keep the newest declaration per path: later turns re-presenting the same
     // file supersede older cards.
     const byPath = new Map<string, ResolvedDeclaration & { description?: string }>();

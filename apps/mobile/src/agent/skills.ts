@@ -53,6 +53,28 @@ export class SkillError extends Error {
   }
 }
 
+/**
+ * Schemes the assistant may hand to the OS (`app.open` and any deep link).
+ * Everything else is refused: `javascript:`/`data:` execute in a WebView,
+ * `file:`/`content:` read local files, and `intent:` can reach app internals —
+ * none of them are things the user asked for when they said "打开 …".
+ */
+export const ALLOWED_DEEP_LINK_SCHEMES: readonly string[] = ["http:", "https:", "mailto:", "tel:", "sms:", "geo:"];
+
+const ALLOWED_DEEP_LINK_SET = new Set(ALLOWED_DEEP_LINK_SCHEMES);
+
+/** Scheme of a URL, lower-cased with the colon, or null when there is none. */
+export function deepLinkScheme(url: string): string | null {
+  const match = /^([a-z][a-z0-9+.-]*):/i.exec(url.trim());
+  return match === null ? null : match[1]!.toLowerCase() + ":";
+}
+
+/** Whitelist gate for every URL the app hands to the OS. */
+export function isAllowedDeepLink(url: string): boolean {
+  const scheme = deepLinkScheme(url);
+  return scheme !== null && ALLOWED_DEEP_LINK_SET.has(scheme);
+}
+
 function requireStringArg(args: Record<string, unknown>, key: string): string {
   const value = args[key];
   if (typeof value !== "string" || value.trim().length === 0) throw new SkillError("args-invalid", key + " 必须是非空字符串");
@@ -64,6 +86,11 @@ function optionalNumberArg(args: Record<string, unknown>, key: string): number |
   if (value === undefined) return undefined;
   if (typeof value !== "number" || !Number.isFinite(value)) throw new SkillError("args-invalid", key + " 必须是数字");
   return value;
+}
+
+/** Truncate display text for a confirmation card (never used for execution). */
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, max) + "…";
 }
 
 export const T0_SKILLS: readonly DeviceSkill[] = [
@@ -99,7 +126,10 @@ export const T0_SKILLS: readonly DeviceSkill[] = [
       phoneNumber: { type: "string", required: true, description: "收件人号码" },
       body: { type: "string", required: true, description: "短信内容" },
     },
-    summarize: (args) => "给 " + String(args.phoneNumber ?? "") + " 预填短信",
+    // The confirm card must show WHAT will be pre-filled, not just the target:
+    // the body is read from the structured args (never model prose).
+    summarize: (args) =>
+      "给 " + String(args.phoneNumber ?? "") + " 预填短信：" + clip(String(args.body ?? ""), 80),
     async execute(args, context) {
       if (context.openSmsDraft === undefined) throw new SkillError("unavailable", "此构建不支持短信草稿");
       const ok = await context.openSmsDraft(requireStringArg(args, "phoneNumber"), requireStringArg(args, "body"));
@@ -112,13 +142,15 @@ export const T0_SKILLS: readonly DeviceSkill[] = [
     description: "通过深链或网址打开目标页面（离开本应用）",
     risk: "external",
     fields: {
-      url: { type: "string", required: true, description: "https 链接或应用深链" },
+      url: { type: "string", required: true, description: "https 链接，或 mailto:/tel:/sms:/geo: 深链" },
     },
     summarize: (args) => "打开 " + String(args.url ?? ""),
     async execute(args, context) {
       if (context.openDeepLink === undefined) throw new SkillError("unavailable", "此构建不支持深链");
       const url = requireStringArg(args, "url");
-      if (!/^(https?:|dshmobile:|[a-z][a-z0-9+.-]*:)/i.test(url)) throw new SkillError("args-invalid", "url 必须是合法链接");
+      if (!isAllowedDeepLink(url)) {
+        throw new SkillError("args-invalid", "不支持的链接协议，仅允许 " + ALLOWED_DEEP_LINK_SCHEMES.join("/"));
+      }
       const ok = await context.openDeepLink(url);
       return { ok, opened: ok };
     },

@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import { BridgeError, type OutboundFrame, type ReqFrame, type ResFrame, type Ed25519Identity } from "@dsh-mobile/protocol";
+import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type DeviceToolResultFrame, type OutboundFrame, type ReqFrame, type ResFrame, type Ed25519Identity } from "@dsh-mobile/protocol";
 import { type AuthenticatedDevice } from "./auth.ts";
 import type { BridgeStore } from "./store.ts";
 import type { TlsMaterial } from "./types.ts";
@@ -31,6 +31,12 @@ export interface TransportCallbacks {
     onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
     onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
     onClose(connection: MobileConnection, code: number, reason: string): void;
+    /** Phone reply to a bridge→phone device req (§5.12); unused ids are ignored. */
+    onDeviceRes?(connection: MobileConnection, frame: ClientResFrame): void;
+    /** Final outcome of one dispatched device call (§5.12). */
+    onDeviceResult?(connection: MobileConnection, frame: DeviceToolResultFrame): void;
+    /** Optional progress frames; dropped silently when no handler is set. */
+    onDeviceProgress?(connection: MobileConnection, frame: DeviceToolProgressFrame): void;
 }
 export interface TransportSocketLike {
     on(event: "message", cb: (data: WebSocket.RawData, isBinary: boolean) => void): this;

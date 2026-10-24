@@ -33,7 +33,8 @@ export interface BridgeContext {
         warn(message: string): void;
         error(message: string): void;
     };
-    on(event: "dispose", callback: () => void): void;
+    /** Cordis event listener: `dispose` for lifecycle, `tools/pre-execute` for the DSH approval hook. */
+    on(event: string, handler: (...args: never[]) => unknown): void;
     /**
      * Optional-service lookup (cordis `ctx.get`). Workspace services exist only on
      * hosts composing the web app (implementation-facts.md §L9), so they are
@@ -42,6 +43,23 @@ export interface BridgeContext {
      */
     get(name: string): unknown;
 }
+/**
+ * Adapter between the cordis `tools/pre-execute` waterfall and the device
+ * channel's single-argument gate handler.
+ *
+ * Cordis runs waterfall listeners outermost-first and a listener that does not
+ * call `next()` vetoes the rest of the chain; dsh-tools then reads the gate as
+ * `gate.kind`, so returning `undefined` is not a pass-through — it is a
+ * TypeError. Every tool this bridge does not gate (including tools owned by
+ * other plugins) must therefore be delegated with `next()`.
+ *
+ * Exported so the delegation contract is testable without booting a bridge.
+ */
+export declare function preExecuteAdapter(handler: (toolName: string, args: Record<string, unknown>) => {
+    kind: "ask";
+    reason: string;
+    displayReason?: string;
+} | undefined): (exec: unknown, next: () => unknown) => unknown;
 export declare class Bridge {
     private readonly activity;
     private readonly ctx;
@@ -51,6 +69,8 @@ export declare class Bridge {
     private pairing;
     private sessions;
     private attachments;
+    private files;
+    private deviceTools;
     private owner;
     private pending;
     private workspaces;
@@ -107,6 +127,8 @@ export declare class Bridge {
      */
     private resolveSendContent;
     private requireAttachments;
+    private requireFiles;
+    private requireDeviceTools;
     private requireControls;
     private requireSessions;
     private requireWorkspaces;

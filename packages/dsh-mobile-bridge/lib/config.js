@@ -119,4 +119,13 @@ export const Config = z.object({
     gatewayEnrollCode: z.string(),
     /** Enable outbound Gateway uplink connection. */
     gatewayEnabled: z.boolean().default(false),
+    /**
+     * Register the write-capable device tools (`device_fs_write`). Default false:
+     * fail-closed, the read-only tool set is the shipped posture.
+     */
+    deviceWriteEnabled: z
+        .boolean()
+        .default(false)
+        .description("允许向手机写入文件（device_fs_write）注册到 DSH 工具运行时；关闭时只有只读工具可用。")
+        .volatile(),
 });

@@ -144,6 +144,24 @@ export const CLOSE_CODES = {
 export const MAX_INBOUND_FRAME_BYTES = 256 * 1024;
 
 /**
+ * Device tool payload budget in **raw** bytes (protocol §5.12.3), shared by both
+ * ends so neither side invents its own figure.
+ *
+ * It bounds two symmetric payloads: a `device/tool/result` value travelling
+ * phone→bridge, and the base64 `data` of a `fs.write` call travelling
+ * bridge→phone. Both cross a transport that closes the connection on an
+ * over-limit frame (`transport/frame-too-large` is fatal), so an over-budget
+ * payload must be REFUSED BY THE SENDER before any frame is built — a silent
+ * truncation would read as a complete result.
+ *
+ * 180 KiB raw encodes to ~240 KiB of base64, which stays under
+ * {@link MAX_INBOUND_FRAME_BYTES} even after the JSON envelope; both ends check
+ * the raw count (never the encoded length) so the figure means the same thing
+ * on the wire and in the audit log.
+ */
+export const DEVICE_TOOL_RESULT_MAX_BYTES = 180 * 1024;
+
+/**
  * Default byte budget for the OPENING `session/subscribe` snapshot
  * (protocol.md §5.8.2).
  *

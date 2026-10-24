@@ -138,6 +138,19 @@ export class MobileConnection {
             else if (frame.t === "req") {
                 await this.handleRequest(frame);
             }
+            else if (frame.t === "res") {
+                if (this.state !== "ready")
+                    throw new BridgeError("protocol/bad-frame", "res before hello");
+                this.transport.callbacks.onDeviceRes?.(this, frame);
+            }
+            else if (frame.t === "device/tool/result") {
+                if (this.state !== "ready")
+                    throw new BridgeError("protocol/bad-frame", "device result before hello");
+                this.transport.callbacks.onDeviceResult?.(this, frame);
+            }
+            else if (frame.t === "device/tool/progress") {
+                this.transport.callbacks.onDeviceProgress?.(this, frame);
+            }
         }
         catch (error) {
             if (error instanceof BridgeError)

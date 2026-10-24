@@ -45,6 +45,13 @@ export interface BridgeConfig {
    * `workspace/default-unavailable` instead of silently degrading.
    */
   ensureDefaultWorkspace?: boolean;
+  /**
+   * Register the write-capable device tools (`device_fs_write`) on the Host
+   * `tools` runtime. Default false: fail-closed, so a profile that never opted
+   * in cannot expose a phone-mutating tool. Read-only device tools register
+   * regardless.
+   */
+  deviceWriteEnabled?: boolean;
   /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443) */
   gatewayUrl?: string;
   /** P3 self-hosted Gateway SPKI pin (base64url) */

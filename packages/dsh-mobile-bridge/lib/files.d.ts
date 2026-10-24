@@ -1,0 +1,119 @@
+/**
+ * Deliverable file reads (protocol §5.11): resolves `deliverables/presented`
+ * coordinates `{sessionId, seq, index}` against the session's durable log and
+ * serves bounded byte windows through the Host `fs` service.
+ *
+ * Design constraints (docs/research/file-preview-host.md):
+ *  - State-free: the host keeps no download sessions; reconnects resume by
+ *    re-sending `(offset, length)`. `file/read/abort` is therefore a
+ *    cooperative no-op that only aborts reads still in flight.
+ *  - Declaration-is-capability: a file is readable iff this session's durable
+ *    log carries a `deliverables/presented` declaration for it. The phone
+ *    never supplies a path, so path injection cannot occur. `inWorkspace` is
+ *    reported (not enforced) so the phone can warn on out-of-workspace
+ *    deliverables — the amplification of shipping host bytes across the wire
+ *    is a different exposure class from the Web's local open.
+ *  - Refuse, never truncate: an over-limit `length` or whole file fails with
+ *    `file/too-large`; a clipped window would read as a complete one.
+ *  - `maxInFlight` is defined but enforced nowhere in the transport, so this
+ *    service keeps its own per-connection window cap.
+ */
+import { type DeliverableTarget, type FileListValue, type FileReadValue, type FileStatValue, type SessionRecord } from "@dsh-mobile/protocol";
+import type { SessionService } from "./sessions.ts";
+/**
+ * Structural view of the DSH Host `fs` service. We intentionally do not import
+ * `@deepseek-ai/*` packages by name: the bridge must keep loading on DSH
+ * versions whose type layout differs, and only the shape used here is required
+ * (same discipline as `FileUploadsLike` in attachments.ts). `FsTargetLike` is
+ * opaque on purpose — the upstream contract forbids parsing target keys.
+ */
+export interface FsTargetLike {
+    readonly __fsTarget: unique symbol;
+}
+export interface FsInfoLike {
+    version?: unknown;
+    type?: string;
+    size?: number;
+}
+export interface FsPathInfoLike {
+    version?: unknown;
+    type?: string;
+    size?: number;
+}
+export interface FileSystemLike {
+    resolve(path: string, opts?: {
+        cwd?: string;
+        signal?: AbortSignal;
+    }): Promise<FsTargetLike>;
+    processPath(target: FsTargetLike): string;
+    contains(parent: FsTargetLike, child: FsTargetLike): boolean;
+    stat(target: FsTargetLike, signal?: AbortSignal): Promise<FsInfoLike | undefined>;
+    readByteRange(target: FsTargetLike, range: {
+        offset: number;
+        length: number;
+    }, signal?: AbortSignal): Promise<Uint8Array>;
+}
+/** Identity every file operation is scoped to (protocol §5.11.2). */
+export interface FileScope {
+    deviceId: string;
+    bindingId: string;
+}
+export interface FileLimits {
+    chunkBytes: number;
+    maxBytes: number;
+    previewMaxBytes: number;
+    maxInFlight: number;
+    listMaxItems: number;
+}
+export interface FileServiceOptions {
+    fs: FileSystemLike;
+    sessions: SessionService;
+    limits?: Partial<FileLimits>;
+    /** Diagnostics only: coordinates and byte counts, never payload bytes or full paths. */
+    log?: (level: "info" | "warn" | "error", message: string) => void;
+}
+/** Trailing path segment; the host may be Windows, so both separators count. */
+export declare function basenameOf(path: string): string;
+export declare class FileService {
+    readonly available: boolean;
+    private readonly fs;
+    private readonly sessions;
+    private readonly limits;
+    private readonly log;
+    private readonly windows;
+    /** Cooperative abort handles for reads still in flight, keyed by connection + coordinates. */
+    private readonly activeReads;
+    constructor(options: FileServiceOptions);
+    list(scope: FileScope, args: {
+        sessionId: string;
+        turnWindow?: number;
+        maxItems?: number;
+    }): Promise<FileListValue>;
+    stat(scope: FileScope, args: {
+        sessionId: string;
+        target: DeliverableTarget;
+        expectedVersion?: string;
+    }): Promise<FileStatValue>;
+    read(scope: FileScope, connectionKey: string, args: {
+        sessionId: string;
+        target: DeliverableTarget;
+        offset?: number;
+        length?: number;
+        purpose?: "preview" | "download";
+        expectedVersion?: string;
+    }): Promise<FileReadValue>;
+    /** Cooperative, idempotent no-op: aborts only reads still in flight for these coordinates. */
+    abort(_scope: FileScope, connectionKey: string, args: {
+        sessionId: string;
+        target: DeliverableTarget;
+    }): Record<string, never>;
+    /** Drop per-connection resource state when a socket goes away. */
+    releaseConnection(connectionKey: string): void;
+    private declarationAt;
+    private resolveDeclared;
+    private workspaceRootOf;
+    private detectKind;
+    private itemFor;
+}
+/** Exposed for tests: page through records collecting presented declarations. */
+export declare function presentedRecordsOf(records: readonly SessionRecord[]): SessionRecord[];
