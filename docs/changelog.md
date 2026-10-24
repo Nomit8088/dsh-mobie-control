@@ -6,6 +6,19 @@
 
 ---
 
+## 2026-10-24 · 修正 `APP_VERSION_FALLBACK` 与 `app.json` 漂移（0.4.0 发布时漏改）
+
+- 现象：`apps/mobile/src/version.ts` 的 `APP_VERSION_FALLBACK` 仍是 `"0.3.0"`，而 `app.json` 已随 **0.4.0
+  发布**改为 `"0.4.0"`。该常量决定「平台报不出 `versionName` 时 UI 显示什么」（关于页、抽屉页脚），所以这类
+  设备会把 0.4.0 显示成 v0.3.0 —— 正是这个文件注释里写明「不能再悄悄漂移」的那件事。
+- 为什么没被发现：`apps/mobile/test/*.test.mjs` 本就有一条 `the fallback version matches app.json, so the
+  two cannot drift apart` 专门盯这个漂移；0.4.0 那次只改了 `app.json`，之后**没有重跑 mobile 套件**，
+  于是它一直红着。本轮跑全量套件时暴露。
+- 修正：常量改为 `"0.4.0"`，以 `app.json`（也就是已发布 APK 的 `versionName`）为准。
+- 验证：`node --test apps/mobile/test/*.test.mjs` → **571 / 571 / 0 fail**（修正前 570 / 571 / 1 fail）。
+
+---
+
 ## 2026-10-24 · Gateway APK 上传/管理面：发布不再是「scp 两个文件，顺序别错」
 
 - 触发：APK 在线更新（2026-10-22）做完后，**发布侧**仍然只有 `scp` —— 顺序要对，且**没有任何一处校验
