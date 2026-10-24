@@ -38,7 +38,7 @@
 | **P0 协议事实验证** | V1–V3（仅验证） | 固定协议事实：官方 HTTP/WS 的一小片行为可被 Node 客户端消费；**不证明手机端/桥接可行** |
 | **P1 Host 适配原型** | C1、C2、E1、E2、E4a、E5、E6（LAN）、E7（LAN）、E9（LAN）、N3、A6 + 验收 R1–R5 与 R6（LAN 部分） | bridge 窄协议 + 局域网 TLS + 设备证书；`bridge-probe` 跑通发消息/流式/断线恢复/审批提问竞争/吊销 |
 | **P2 Android App LAN MVP** | P1 + C3、C5/C6（LAN 基础）、S1–S7、S29、A1、A5、G4 | 模拟器完成：扫码/手填配对 → 列表 → 流式 → 发送/停止 → 审批/提问 → 断网恢复；两台电脑数据不串；真机 ⏳ |
-| **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、**S6b/S30**、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、G1 + 验收 R6（Gateway）、R7（Gateway）、R8-gw、**R9** | 4G 可用、**一次绑定免重扫**、多台电脑切换、**小米推送**审批、丢手机可吊销、网关重启后恢复；**会话按工作区分类/筛选 + 新会话默认进指定工作区** |
+| **P3 Gateway + 多电脑 + 推送** | P2 + C4、C5/C6（Gateway）、C7、C8、C13、S8/S11/S12、**S6b/S30**、A2、A4、A8、N2、N4、E3、E4b、E6/E7（Gateway）、E8、E12、**E13**、G1 + 验收 R6（Gateway）、R7（Gateway）、R8-gw、**R9** | 4G 可用、**一次绑定免重扫**、多台电脑切换、**小米推送**审批、丢手机可吊销、网关重启后恢复；**会话按工作区分类/筛选 + 新会话默认进指定工作区** |
 | **P4 增强** | C9–C12、C14、C15、S9/S10/S13、S16–S28、A3、A7、A9、N1、N5、N6、E10、E11、G2、G3、G5–G8 | 搜索/fork、通知动作、离线缓存、E2EE、电脑托盘、上架；**S14/S15 已提前到 2026-10-21 落地** |
 
 > 已定：N2 = **小米 Mi Push**；C11 账号体系不做（远期）；多设备按电脑。
@@ -178,6 +178,7 @@
 | E10 | 端到端加密（帧级，Gateway 只见密文） | "中转不存内容"可验证 | L | Gateway 身份固定 + 认证握手 | **v1 Gateway 是可信中继、内容可读**；E2EE 需二维码包含 Gateway 公钥/指纹 + 认证握手与密钥确认，手填短码不足 | **P4** |
 | E11 | 隐私政策/权限说明/安全提示 | 上架与信任 | S | — | 需说明中转保留策略、非 E2EE | P4 |
 | E12 | Gateway 自托管管理凭据（admin token / host 接入码） | 防止陌生人注册 worker、管理设备 | M | E3 | 无账号体系的必要安全层；管理面只监听 loopback（`127.0.0.1:8444` + 强制 Bearer，fail-closed）；密钥在 dataDir 的 `admin.token` / `worker.credential`（0600），公网 8443 不提供 `/admin/*` | P3 |
+| E13 | **网关 APK 上传/管理面**（loopback `/admin/updates*`：上传 → 校验 → 原子激活 + 激活账本 + 审计 + 撤回/删除；客户端 `tools/release/upload.mjs`） | 把「发布错误」挡在用户之前：顺序/一致性/版本/签名四类问题在字节成为「当前更新」前就被拒 | M | E3、E12；需离线签名流程（`tools/release/publish.mjs`） | **无账号体系的必要安全层**（同 E12）：只监听 loopback + 强制 Bearer，公网 8443 不提供；网关用**与 App 同一把 pin 公钥**做前置校验（**纵深防御，非信任锚**，服务器无任何私钥）；发布目录仍**公开可读**；`scp` 手工替换**绕过全部校验**；不支持断点续传；`allowDowngrade=1` **不是**回滚手段（Android 不允许低版本覆盖安装） | P3 |
 
 ---
 
@@ -270,7 +271,7 @@ P1: E1 → E2 → (C1 + E4a + E5 + E6/E9 + C2) → N3/R1/R2/R3 → A6/R4/R5
     → tools/bridge-probe 跑通发消息/流式/断网恢复/审批提问竞争；R6 的 LAN 部分随 C1/E4a
 P2: S1 → S2 → S3 → S4/S5 → S6 → S7、A1、A5；C3 扫码配对、C5/C6 LAN 基础
     → 真机过 R1–R5、R7（两台电脑 LAN 隔离）
-P3: E3 → E12/E7/E4b → C4/C13（自托管 Node+SQLite）→ C5/C6（Gateway）/C7/C8 → N2 → A2/A4/A8、S8/S11/S12、G1
+P3: E3 → E12/E13/E7/E4b → C4/C13（自托管 Node+SQLite）→ C5/C6（Gateway）/C7/C8 → N2 → A2/A4/A8、S8/S11/S12、G1
     → 验证 R6（Gateway）、R7（Gateway）、R8-gw、**R9 免重扫**
 P4: 其余增强（C9–C12/C14/C15、S9/S10/S13–S28、A3/A7/A9、N1/N5/N6、E10/E11、G2/G3/G5–G8）
 ```
@@ -279,7 +280,7 @@ P4: 其余增强（C9–C12/C14/C15、S9/S10/S13–S28、A3/A7/A9、N1/N5/N6、E
 - E2（Host 插件/会话与事件适配）+ S3（流式状态机）决定"能不能用"；
 - C1 + E4a + E9（LAN TLS/设备证书/指纹固定）决定"敢不敢在局域网用"；
 - R1–R5 与 R6（LAN 部分）（断线恢复/幂等/pending/多端竞争/重启/吊销）决定"用起来是否可靠"；
-- E3/E4b/E12/C8（Gateway/凭据/吊销）决定"敢不敢上公网"；
+- E3/E4b/E12/E13/C8（Gateway/凭据/吊销/更新发布面）决定"敢不敢上公网"；
 - N2（小米推送）决定小米用户"收不收得到通知"。
 
 ---
@@ -310,7 +311,7 @@ C4 C7 C8 C13
 S8 S11 S12
 A2 A4 A8
 N2 N4
-E3 E4b E8 E12
+E3 E4b E8 E12 E13
 G1
 + R6（Gateway）、R7（Gateway）、R8
 （C5/C6 的 Gateway presence/切换随 C4/E3 补；E6/E7 的 Gateway 部分随 E3 补）

@@ -27,12 +27,27 @@ export interface GatewayConfig {
     spkiFingerprint: string;
   };
   /**
-   * Directory served by the public read-only APK update routes
-   * (docs/protocol.md §15). Defaults to `<dataDir>/updates`; pass an explicit
-   * empty string to disable the endpoints entirely (e.g. the in-memory test DB,
-   * where a relative default would resolve against the process CWD).
+   * Directory served by the public read-only APK update routes and written by the
+   * loopback admin upload routes (docs/protocol.md §15). Defaults to
+   * `<dataDir>/updates`; pass an explicit empty string to disable both entirely
+   * (e.g. the in-memory test DB, where a relative default would resolve against
+   * the process CWD).
    */
   updatesDir?: string;
+  /**
+   * base64url Ed25519 release public key used to verify a manifest at activation
+   * time (docs/protocol.md §15.4). Defaults to the key the app pins, so the
+   * gateway and the phone can never disagree about authenticity. Override only
+   * when rotating the release key.
+   *
+   * `null` (JS callers only; TypeScript should just omit it) or `""` means "this
+   * gateway cannot verify": activation fails closed with
+   * `verification-unavailable` rather than silently accepting an unchecked
+   * manifest. Only an ABSENT value selects the pinned default — spelled out
+   * because `null ?? default` would otherwise turn an explicit "no key" into
+   * "verify with the pinned key".
+   */
+  updatePublicKey?: string | null;
 }
 
 export interface HostRecord {
@@ -89,6 +104,30 @@ export interface AuditRecord {
   actor: string | null;
   subject: string | null;
   detail: string | null;
+}
+
+/**
+ * One activation of a signed update manifest (docs/protocol.md §15.4).
+ *
+ * This is a ledger, not the source of truth: what is live is whatever the
+ * `manifest` file holds. Keeping the exact manifest bytes here is what makes a
+ * withdrawn release re-activatable without re-signing, which is the only remedy
+ * that exists after a bad build has already been shipped once.
+ */
+export interface UpdateReleaseRecord {
+  id: number;
+  versionCode: number;
+  versionName: string;
+  artifact: string;
+  sha256: string;
+  sizeBytes: number;
+  manifestSha256: string;
+  manifestText: string;
+  fileUrl: string;
+  expiresAt: number;
+  activatedAt: number;
+  deactivatedAt: number | null;
+  actor: string | null;
 }
 
 export interface UplinkClient {

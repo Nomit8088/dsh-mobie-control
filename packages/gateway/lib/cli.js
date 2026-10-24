@@ -16,6 +16,9 @@ const options = {
     kind: { type: "string" },
     since: { type: "string" },
     limit: { type: "string", default: "50" },
+    // Only needed when the release key is rotated: otherwise the gateway verifies
+    // update manifests with the same key the app pins (docs/protocol.md §15.4).
+    "update-public-key": { type: "string" },
     help: { type: "boolean", short: "h" },
 };
 async function main() {
@@ -31,6 +34,7 @@ DSH Mobile Gateway (Node.js + SQLite)
 
 Usage:
   node src/cli.ts start [--port 8443] [--data-dir ./data] [--public-ip <ip>]
+                       [--update-public-key <base64url>]
   node src/cli.ts join-code [--purpose host-enroll|device-enroll] [--data-dir ./data]
   node src/cli.ts revoke [--binding-id <id>] [--device-id <id>] [--host-id <id>] [--data-dir ./data]
   node src/cli.ts status [--data-dir ./data]
@@ -91,6 +95,9 @@ Usage:
             host: values.host,
             dataDir,
             publicIp: values["public-ip"],
+            // An explicit empty string cannot be expressed through the CLI; rotation is
+            // the only reason to pass this at all.
+            updatePublicKey: values["update-public-key"],
         });
         const info = await server.start();
         console.log(`

@@ -87,6 +87,23 @@ export class GatewayDb {
       );
       CREATE INDEX IF NOT EXISTS audit_by_at ON audit(at);
       CREATE INDEX IF NOT EXISTS audit_by_kind ON audit(kind, at);
+
+      CREATE TABLE IF NOT EXISTS update_releases (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        version_code    INTEGER NOT NULL,
+        version_name    TEXT NOT NULL,
+        artifact        TEXT NOT NULL,
+        sha256          TEXT NOT NULL,
+        size_bytes      INTEGER NOT NULL,
+        manifest_sha256 TEXT NOT NULL,
+        manifest_text   TEXT NOT NULL,
+        file_url        TEXT NOT NULL,
+        expires_at      INTEGER NOT NULL,
+        activated_at    INTEGER NOT NULL,
+        deactivated_at  INTEGER,
+        actor           TEXT
+      );
+      CREATE INDEX IF NOT EXISTS update_releases_by_activated ON update_releases(activated_at DESC);
     `);
     }
     getGatewayId() {
@@ -318,6 +335,62 @@ export class GatewayDb {
         }
         this.recordAudit("join-code-claimed", claimedBy, row.purpose, null);
         return { ok: true, purpose: row.purpose };
+    }
+    // --- Update releases (docs/protocol.md §15.4) ---
+    /**
+     * Append one activation to the ledger; returns its id.
+     *
+     * The previously live row is closed first, so `deactivated_at IS NULL` always
+     * means "this is the build the feed currently offers" and at most one row can
+     * satisfy it. Without that, every past activation would still look active and
+     * "what is live?" would be unanswerable from the ledger alone.
+     */
+    recordUpdateRelease(input) {
+        const now = Date.now();
+        // Before inserting: the new row would otherwise be the newest NULL row itself.
+        this.markLatestUpdateReleaseDeactivated(now);
+        const res = this.db.prepare(`
+      INSERT INTO update_releases (
+        version_code, version_name, artifact, sha256, size_bytes,
+        manifest_sha256, manifest_text, file_url, expires_at, activated_at, deactivated_at, actor
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+    `).run(input.versionCode, input.versionName, input.artifact, input.sha256, input.sizeBytes, input.manifestSha256, input.manifestText, input.fileUrl, input.expiresAt, now, input.actor ?? "admin");
+        return Number(res.lastInsertRowid ?? 0);
+    }
+    listUpdateReleases(limit = 20) {
+        const capped = Math.min(Math.max(Math.trunc(limit), 1), 200);
+        return this.db.prepare(`
+      SELECT
+        id              AS id,
+        version_code    AS versionCode,
+        version_name    AS versionName,
+        artifact        AS artifact,
+        sha256          AS sha256,
+        size_bytes      AS sizeBytes,
+        manifest_sha256 AS manifestSha256,
+        manifest_text   AS manifestText,
+        file_url        AS fileUrl,
+        expires_at      AS expiresAt,
+        activated_at    AS activatedAt,
+        deactivated_at  AS deactivatedAt,
+        actor           AS actor
+      FROM update_releases
+      ORDER BY activated_at DESC, id DESC
+      LIMIT ?
+    `).all(capped);
+    }
+    /**
+     * Close the newest still-live activation. Returns false when there is no such
+     * row (e.g. the manifest was placed by hand): the ledger records what this API
+     * did, and it never invents rows for out-of-band changes.
+     */
+    markLatestUpdateReleaseDeactivated(at = Date.now()) {
+        const row = this.db.prepare("SELECT id FROM update_releases WHERE deactivated_at IS NULL ORDER BY activated_at DESC, id DESC LIMIT 1").get();
+        if (!row)
+            return false;
+        this.db.prepare("UPDATE update_releases SET deactivated_at = ? WHERE id = ?").run(at, row.id);
+        return true;
     }
     close() {
         this.isOpen = false;

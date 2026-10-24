@@ -5,11 +5,13 @@ export class AdminHandler {
     router;
     adminToken;
     gatewayId;
-    constructor(db, router, adminToken, gatewayId) {
+    updates;
+    constructor(db, router, adminToken, gatewayId, updates) {
         this.db = db;
         this.router = router;
         this.adminToken = adminToken;
         this.gatewayId = gatewayId;
+        this.updates = updates;
     }
     sendJson(res, status, data) {
         const payload = JSON.stringify(data);
@@ -52,6 +54,19 @@ export class AdminHandler {
             return;
         }
         try {
+            // Update upload/management (docs/protocol.md §15.4). Delegated rather than
+            // inlined because it streams bodies: the generic handlers here read at most
+            // 1 MiB into memory, which is the wrong shape for a ~90 MB APK.
+            if (pathname === "/admin/updates" || pathname.startsWith("/admin/updates/")) {
+                if (!this.updates) {
+                    this.sendError(res, 409, "updates-disabled", "no update publish directory is configured on this gateway");
+                    return;
+                }
+                const handled = await this.updates.handle(req, res, url);
+                if (!handled)
+                    this.sendError(res, 404, "not-found", "endpoint not found");
+                return;
+            }
             if (method === "GET" && pathname === "/admin/status") {
                 this.sendJson(res, 200, {
                     gatewayId: this.gatewayId,

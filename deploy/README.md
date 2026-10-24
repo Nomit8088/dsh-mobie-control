@@ -250,10 +250,20 @@ DSH Web 登录后可直接打开 `http://127.0.0.1:<dsh 端口>/mobile-bridge/in
 ### 目录
 
 ```bash
-sudo install -d -m 0755 /var/lib/dsh-gateway/updates     # 与库/证书同数据目录
+# systemd 形态（本手册 §3）：与库/证书同数据目录
+sudo install -d -m 0755 /var/lib/dsh-gateway/updates
+# 现网生产机形态（§3.1，编译产物部署）—— 以此为准
+sudo install -d -m 0755 /opt/dsh-gateway/data/updates
 ```
 
-网关默认从 `<data-dir>/updates` 读取（`--data-dir` 已指向 `/var/lib/dsh-gateway`）。目录里只有两类文件：
+网关默认从 `<data-dir>/updates` 读写：
+
+| 部署形态 | 发布目录 |
+|---|---|
+| systemd（§3，`--data-dir /var/lib/dsh-gateway`） | `/var/lib/dsh-gateway/updates` |
+| **现网生产机** `114.132.184.78`（§3.1，`--data-dir /opt/dsh-gateway/data`） | `/opt/dsh-gateway/data/updates`（属主 `ubuntu`，免 sudo 可写） |
+
+目录里只有两类文件：
 
 | 文件 | 说明 |
 |---|---|
@@ -269,14 +279,121 @@ sudo install -d -m 0755 /var/lib/dsh-gateway/updates     # 与库/证书同数�
 node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --version-name 0.2.0 --notes "…"
 ```
 
-产物在 `dist/updates/`（或 `--out`）。**先传 APK，再传 manifest**：
+产物在 `dist/updates/`（或 `--out`）：`dsh-mobile-<N>.apk` + `manifest`。
+
+**推荐路径：走 loopback 管理面（上传 → 校验 → 原子激活）**
+
+管理面只监听**服务器本机**的 `127.0.0.1:8444`（§1 不放行 8444），所以跨机发布要先开人工隧道
+（**没有**内置隧道，`ssh -L` 就是全部）：
 
 ```bash
-scp dsh-mobile-<N>.apk  root@<gw>:/var/lib/dsh-gateway/updates/
-scp manifest            root@<gw>:/var/lib/dsh-gateway/updates/manifest
+ssh -L 8444:127.0.0.1:8444 <user>@<gw> -N
 ```
 
+另开一个终端，按**两步 HTTP 序列**发布（这是规范路径；`tools/release/upload.mjs` 只是同一套调用的
+封装，参数见 `--help`）。顺序就是安全顺序：① 先 stage **APK 原始字节**；② 再 activate **清单原始字节**。
+
+> 下面的 `bash` 段要用**真正的 curl**。在 Windows PowerShell 里 `curl` 是 `Invoke-WebRequest` 的别名，
+> **不支持** `-X` / `--data-binary`（会静默变成另一回事）——那种情况请直接用紧随其后的 PowerShell 写法。
+
+```bash
+TOKEN=$(sudo cat /opt/dsh-gateway/data/admin.token)   # 经隧道发布时改成你取回的本地 token
+
+# 1) stage：body 必须是 APK 原始字节（用 --data-binary；-d 的字符串语义会改动字节）
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
+  --data-binary @dist/updates/dsh-mobile-4.apk \
+  "http://127.0.0.1:8444/admin/updates/stage?artifact=dsh-mobile-4.apk"
+# → {"artifact":"dsh-mobile-4.apk","sha256":"…","sizeBytes":…,"alreadyPresent":false}
+
+# 2) activate：body 必须是清单原始字节（逐字节，含末尾换行；不要重新格式化 JSON）
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
+  --data-binary @dist/updates/manifest \
+  http://127.0.0.1:8444/admin/updates/activate
+# → {"ok":true,"versionCode":4,"previousVersionCode":null,"manifestSha256":"…",…}
+```
+
+PowerShell 等价（`Invoke-RestMethod -InFile` 按原始字节发送）：
+
+```powershell
+$token = (Get-Content -Raw <本地 token 文件>).Trim()
+$h = @{ Authorization = "Bearer $token" }
+Invoke-RestMethod -Method Post -Headers $h -InFile dist/updates/dsh-mobile-4.apk `
+  -Uri "http://127.0.0.1:8444/admin/updates/stage?artifact=dsh-mobile-4.apk"
+Invoke-RestMethod -Method Post -Headers $h -InFile dist/updates/manifest `
+  -Uri "http://127.0.0.1:8444/admin/updates/activate"
+```
+
+要点：
+
+- `artifact=` 必须是**清单自己 `fileUrl` 里的那个名字**（activate 拿它和清单对账）；名字规则与公开路由一致：
+  单段 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，且不能是 `manifest`。
+- 服务器把 body 流式写入隐藏 `.tmp-*` 临时名、`fsync` 后原子 `rename`，然后用**与 App 同一份**
+  `verifyApkUpdate` + **同一把** pin 公钥校验清单，通过才原子成为 live。半成品永远不可能被按名下载。
+- `activate` 默认要求 `versionCode` **严格大于**当前 live；给落后手机发上一版（或同版本续期）才加
+  `?allowDowngrade=1`。
+
+**应急/手工路径：`scp`（绕过全部校验）**
+
+```bash
+# 现网生产机路径；systemd 形态换成 /var/lib/dsh-gateway/updates
+scp dsh-mobile-<N>.apk  root@<gw>:/opt/dsh-gateway/data/updates/
+scp manifest            root@<gw>:/opt/dsh-gateway/data/updates/manifest
+```
+
+顺序必须是**先 APK、后 manifest**。这条路径**不经过管理面，因此不受任何校验**：顺序错、清单与 APK 的
+`sha256`/`sizeBytes` 对不上、`versionCode` 没递增、清单过期或签名不对，**都不会被拦住** —— 错误只在用户
+那里才可见（全部 404 / 白下载几十 MB / 更新对已升级手机不可见）。只在管理面不可用时手工使用。
+
 manifest 每次请求现读，**无需重启** Gateway。
+
+### 管理面端点与错误码
+
+全部端点只在 `127.0.0.1:<adminPort>`（默认 **8444**）、强制 `Authorization: Bearer <admin.token>`；
+公网 `:8443` **不提供** `/admin/*`。错误体统一为 `{"error":"<code>","message":"…"}`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/updates` | 库存：当前 live、目录内产物、激活账本 |
+| GET | `/admin/updates/artifact?name=<name>` | 单个产物的 `sizeBytes`/`mtime`/`sha256`（按需完整哈希） |
+| POST | `/admin/updates/stage?artifact=<name>[&overwrite=1]` | body = **APK 原始字节** |
+| POST | `/admin/updates/activate[?allowDowngrade=1]` | body = **清单原始字节** |
+| POST | `/admin/updates/deactivate` | 撤回 live 清单（幂等） |
+| POST | `/admin/updates/remove` | JSON `{"artifact":"x.apk"}`，删除**未被 live 引用**的产物 |
+
+| 码 | HTTP | 含义 |
+|---|---|---|
+| `updates-disabled` | 409 | 本网关没配置 `updatesDir` |
+| `invalid-artifact-name` | 400 | 名字不是单段平面文件名（或等于 `manifest`） |
+| `artifact-too-large` | 413 | 超过 256 MiB 上限 |
+| `artifact-exists` | 409 | 同名但内容不同；需 `overwrite=1` |
+| `empty-body` | 400 | body 为零字节 |
+| `manifest-too-large` | 400 | 清单超过 64 KiB |
+| `manifest-invalid` | 400 | 不是 JSON 对象 / 有未知字段 / 判别符或字段形状不对 |
+| `artifact-missing` | 409 | 清单引用的产物不在发布目录 |
+| `artifact-mismatch` | 409 | 清单的 `sizeBytes`/`sha256` 与磁盘字节不符 |
+| `signature` `expired` `not-yet-valid` `not-newer` `malformed` | 409 | **手机端判据原样透出**（同一份校验器） |
+| `verification-unavailable` | 409 | 本网关没有可用的校验公钥（fail-closed） |
+| `artifact-not-found` | 404 | 该名字未发布 |
+| `artifact-live` | 409 | 该产物被 live 清单引用，必须先 `deactivate` |
+| `invalid-arguments` / `body-too-large` | 400 | remove（非 JSON 对象 / body > 8 KiB） |
+| `method-not-allowed` | 405 | 方法不匹配 |
+| `not-found` | 404 | 未知的 `/admin/updates/<子路径>` |
+| `internal-error` | 500 | 本地文件系统 / SQLite 故障 |
+
+自检（在服务器本机跑）：
+
+```bash
+curl -sS -H "Authorization: Bearer $(sudo cat /opt/dsh-gateway/data/admin.token)" \
+  http://127.0.0.1:8444/admin/updates | head -c 400; echo
+```
+
+返回的 `live.manifest` 是**逐字节**的清单原文（可直接与本地那份比对），`live.versionCode`/`versionName`
+解析不出时为 `null`；`artifacts[]` **故意不含 `sha256`**（否则每次自检都要哈希所有 ~90 MB 产物），
+需要当下确认某个产物的字节用 `GET /admin/updates/artifact?name=<name>`。
+
+审计事件：`update-staged` / `update-activated` / `update-deactivated` / `update-removed`；拒绝路径为
+`update-rejected`（`subject` 是上面的错误码）。用 `GET /admin/audit` 或 CLI `audit` 查看（§9）。
+完整端点/错误码语义见 [`docs/protocol.md`](../docs/protocol.md) §15.4。
 
 ### 验证
 
@@ -288,9 +405,30 @@ curl -sI https://<gw>:8443/v1/updates/apk/<name>.apk | grep -i 'content-length\|
 ```
 
 - 未部署新版本时返回 404 `{"error":"not-published"}`，App 显示「已是最新」。
-- **本路由需要重新部署 gateway 代码后才存在**（`packages/gateway/src/updates.ts`）。
+- **本路由和管理面都需要重新部署 gateway 代码后才存在**（`packages/gateway/src/updates.ts`、
+  `update-admin.ts`）；生产机是编译产物部署，记得本地 build 后上传 `lib/`（§3.1）。
 
-### 回滚
+### 撤回与补救
 
-删掉 / 换回旧 `manifest` 即可（旧 APK 保留在目录里）。**不要**发一份 `versionCode` 更低的清单来"降级"：
-Android 不允许用低版本覆盖安装，App 也会判 `not-newer`。
+发错版本时**唯一**的补救是撤回（或发更高的 `versionCode`）：
+
+```bash
+TOKEN=$(sudo cat /opt/dsh-gateway/data/admin.token)
+
+# 撤回：删除对外 manifest，公开路由随即 404 not-published；幂等
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8444/admin/updates/deactivate
+# → {"ok":true,"removed":true,"previousVersionCode":4}
+
+# 删除未被 live 引用的产物
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"artifact":"dsh-mobile-3.apk"}' http://127.0.0.1:8444/admin/updates/remove
+```
+
+（`tools/release/upload.mjs` 把上面这些调用封装成了 `--status` / `--deactivate` / `--remove` 等参数。）
+
+- **未使用的产物**可以删；**被 live 清单引用的会被拒**（`409 artifact-live`），必须先 `deactivate`。
+- **不要**发一份 `versionCode` 更低的清单来"降级"：Android 不允许用低版本覆盖安装，App 也判 `not-newer`，
+  所以对**已经装上更高版本**的手机**无法回退**；把 live 换成更低的清单只会让它对所有人变成空操作。
+- `deactivate` 只停止新的下载，**不会**通知已经装上坏版本的手机。
+- 账本（`GET /admin/updates` 的 `releases[]`）保存每份已激活清单的**原文**，因此撤回后仍可用原文重新 activate
+  —— 这是"回到上一版"唯一可用的动作，且只对还没更新的手机有效。

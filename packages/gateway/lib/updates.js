@@ -25,9 +25,43 @@ import { RateLimiter, clientIp } from "./rate-limit.js";
  *    impossible rather than filtered.
  */
 /** Flat artifact name: no separator, no dot-only segments, bounded length. */
-const ARTIFACT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MANIFEST_SEGMENT = "manifest";
-const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
+export const ARTIFACT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const MANIFEST_SEGMENT = "manifest";
+export const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
+/**
+ * True when `name` is a publishable flat artifact name. Shared with the admin
+ * upload path (update-admin.ts) so a file the uploader accepts is always a file
+ * this route can serve — two independent regexes would eventually disagree, and
+ * the failure mode would be "uploaded but permanently 404".
+ *
+ * Note the leading-dot exclusion is load-bearing beyond traversal: the uploader
+ * writes into a hidden `.tmp-*` staging name first, so a partially written file
+ * is never reachable by name even mid-upload.
+ */
+export function isArtifactName(name) {
+    return name !== MANIFEST_SEGMENT && ARTIFACT_NAME.test(name);
+}
+/** Unsupported/malformed ranges are ignored; null means valid but unsatisfiable. */
+function parseRange(value, size) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(value.trim());
+    if (!match || (!match[1] && !match[2]))
+        return undefined;
+    // Header integers need not fit a JS number. Compare before converting/clamping.
+    const length = BigInt(size);
+    if (!match[1]) {
+        const suffix = BigInt(match[2]);
+        if (suffix === 0n || length === 0n)
+            return null;
+        return { start: Number(suffix >= length ? 0n : length - suffix), end: size - 1 };
+    }
+    const start = BigInt(match[1]);
+    const end = match[2] ? BigInt(match[2]) : length - 1n;
+    if (match[2] && end < start)
+        return undefined;
+    if (start >= length)
+        return null;
+    return { start: Number(start), end: Number(end < length ? end : length - 1n) };
+}
 export class UpdateRoutes {
     updatesDir;
     db;
@@ -78,7 +112,7 @@ export class UpdateRoutes {
                 this.json(res, 404, { error: "not-published" });
                 return true;
             }
-            await this.sendFile(res, join(this.updatesDir, MANIFEST_SEGMENT), "application/json; charset=utf-8", false, isHead);
+            await this.sendFile(req, res, join(this.updatesDir, MANIFEST_SEGMENT), "application/json; charset=utf-8", false, isHead);
             return true;
         }
         if (!ARTIFACT_NAME.test(segment)) {
@@ -89,10 +123,10 @@ export class UpdateRoutes {
             this.json(res, 400, { error: "invalid-artifact-name" });
             return true;
         }
-        await this.sendFile(res, join(this.updatesDir, segment), "application/vnd.android.package-archive", true, isHead);
+        await this.sendFile(req, res, join(this.updatesDir, segment), "application/vnd.android.package-archive", true, isHead);
         return true;
     }
-    async sendFile(res, path, contentType, isArtifact, isHead) {
+    async sendFile(req, res, path, contentType, isArtifact, isHead) {
         let info;
         try {
             // lstat (not stat): stat follows symlinks, so a link placed in the publish
@@ -114,19 +148,53 @@ export class UpdateRoutes {
             this.json(res, 500, { error: "artifact-size-invalid" });
             return;
         }
-        res.writeHead(200, {
+        const lastModified = info.mtime.toUTCString();
+        const headers = {
             "Content-Type": contentType,
             "Content-Length": String(info.size),
             "Cache-Control": isArtifact ? "public, max-age=86400" : "no-cache",
             // Honest identity for the transfer; the app still re-hashes the body.
             "X-Content-Type-Options": "nosniff",
-            "Last-Modified": info.mtime.toUTCString(),
-        });
+            "Last-Modified": lastModified,
+        };
+        if (isArtifact)
+            headers["Accept-Ranges"] = "bytes";
+        let range;
+        // Range applies only to GET APKs. A manifest must stay byte-for-byte complete,
+        // and HEAD describes the complete representation even when Range is present.
+        // No ETag is emitted: If-Range supports the exact Last-Modified value we emit;
+        // an unrecognized/mismatched date or an entity tag requests the full representation.
+        if (isArtifact && !isHead && typeof req.headers.range === "string"
+            && (req.headers["if-range"] === undefined || req.headers["if-range"] === lastModified)) {
+            range = parseRange(req.headers.range, info.size);
+        }
+        if (range === null) {
+            res.writeHead(416, {
+                ...headers,
+                "Content-Length": "0",
+                "Content-Range": `bytes */${info.size}`,
+                "Cache-Control": "no-store",
+            });
+            res.end();
+            return;
+        }
+        if (range) {
+            headers["Content-Range"] = `bytes ${range.start}-${range.end}/${info.size}`;
+            headers["Content-Length"] = String(range.end - range.start + 1);
+            // Do not let a cache accidentally reuse a partial body as the full APK.
+            headers["Cache-Control"] = "no-store";
+        }
+        res.writeHead(range ? 206 : 200, headers);
         if (isHead) {
             res.end();
             return;
         }
-        const stream = createReadStream(path);
+        if (res.destroyed)
+            return;
+        const stream = createReadStream(path, range ?? undefined);
+        const onClose = () => stream.destroy();
+        res.once("close", onClose);
+        stream.once("close", () => res.off("close", onClose));
         stream.on("error", () => {
             // Headers are already out; the only honest move is to cut the response so
             // the app's sha256 check fails instead of accepting a truncated file.

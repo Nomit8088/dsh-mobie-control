@@ -29,9 +29,23 @@ import { RateLimiter, clientIp } from "./rate-limit.ts";
  */
 
 /** Flat artifact name: no separator, no dot-only segments, bounded length. */
-const ARTIFACT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MANIFEST_SEGMENT = "manifest";
-const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
+export const ARTIFACT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const MANIFEST_SEGMENT = "manifest";
+export const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
+
+/**
+ * True when `name` is a publishable flat artifact name. Shared with the admin
+ * upload path (update-admin.ts) so a file the uploader accepts is always a file
+ * this route can serve — two independent regexes would eventually disagree, and
+ * the failure mode would be "uploaded but permanently 404".
+ *
+ * Note the leading-dot exclusion is load-bearing beyond traversal: the uploader
+ * writes into a hidden `.tmp-*` staging name first, so a partially written file
+ * is never reachable by name even mid-upload.
+ */
+export function isArtifactName(name: string): boolean {
+  return name !== MANIFEST_SEGMENT && ARTIFACT_NAME.test(name);
+}
 
 type ByteRange = { start: number; end: number };
 

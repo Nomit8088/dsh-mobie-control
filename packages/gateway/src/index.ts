@@ -4,6 +4,7 @@ export * from "./db.ts";
 export * from "./router.ts";
 export * from "./routes.ts";
 export * from "./updates.ts";
+export * from "./update-admin.ts";
 export * from "./uplink.ts";
 export * from "./connect.ts";
 export * from "./server.ts";

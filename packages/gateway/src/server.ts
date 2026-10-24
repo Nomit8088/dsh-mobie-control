@@ -6,6 +6,7 @@ import { GatewayDb } from "./db.ts";
 import { GatewayRouter } from "./router.ts";
 import { HttpHandler } from "./routes.ts";
 import { UpdateRoutes } from "./updates.ts";
+import { UpdatesAdmin, DEFAULT_UPDATE_PUBLIC_KEY } from "./update-admin.ts";
 import { UplinkHandler } from "./uplink.ts";
 import { ConnectHandler } from "./connect.ts";
 import { AdminHandler } from "./admin.ts";
@@ -57,6 +58,13 @@ export class GatewayServer {
       // An explicit "" disables the update endpoints; only an ABSENT value derives
       // the default, and a memory-only data dir has no directory to derive one from.
       updatesDir: config.updatesDir ?? (config.dataDir === ":memory:" ? "" : join(config.dataDir, "updates")),
+      // An explicit null/"" means "cannot verify", which fails activation closed
+      // rather than silently accepting an unchecked manifest. Only an ABSENT value
+      // derives the pinned release key that the app itself uses — `??` here would
+      // turn an explicit "no key" back into "verify with the pinned key".
+      updatePublicKey: config.updatePublicKey === undefined
+        ? DEFAULT_UPDATE_PUBLIC_KEY
+        : config.updatePublicKey,
     };
 
     const dbPath = this.config.dataDir === ":memory:" ? ":memory:" : join(this.config.dataDir, "gateway.sqlite");
@@ -110,7 +118,15 @@ export class GatewayServer {
     );
     const uplinkHandler = new UplinkHandler(this.db, this.router, this.gatewayId, this.workerCredential);
     const connectHandler = new ConnectHandler(this.db, this.router, this.gatewayId);
-    const adminHandler = new AdminHandler(this.db, this.router, this.adminToken, this.gatewayId);
+    // Authenticated write path for the same publish directory the anonymous route
+    // above only reads (docs/protocol.md §15.4). It lives on the loopback admin
+    // server, so the only writer is an operator who already holds admin.token.
+    const updatesAdmin = new UpdatesAdmin({
+      updatesDir: this.config.updatesDir,
+      db: this.db,
+      publicKey: this.config.updatePublicKey,
+    });
+    const adminHandler = new AdminHandler(this.db, this.router, this.adminToken, this.gatewayId, updatesAdmin);
     // Public read-only APK distribution (docs/protocol.md §15). Kept separate from
     // HttpHandler because it answers anonymously by design: a phone must be able to
     // ask "is there a newer build?" before it holds any session token.

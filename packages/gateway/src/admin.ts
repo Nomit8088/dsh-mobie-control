@@ -3,23 +3,27 @@ import { URL } from "node:url";
 import { timingSafeEqualString } from "./credentials.ts";
 import type { GatewayDb } from "./db.ts";
 import type { GatewayRouter } from "./router.ts";
+import type { UpdatesAdmin } from "./update-admin.ts";
 
 export class AdminHandler {
   private readonly db: GatewayDb;
   private readonly router: GatewayRouter;
   private readonly adminToken: string;
   private readonly gatewayId: string;
+  private readonly updates?: UpdatesAdmin;
 
   constructor(
     db: GatewayDb,
     router: GatewayRouter,
     adminToken: string,
     gatewayId: string,
+    updates?: UpdatesAdmin,
   ) {
     this.db = db;
     this.router = router;
     this.adminToken = adminToken;
     this.gatewayId = gatewayId;
+    this.updates = updates;
   }
 
   private sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -66,6 +70,19 @@ export class AdminHandler {
     }
 
     try {
+      // Update upload/management (docs/protocol.md §15.4). Delegated rather than
+      // inlined because it streams bodies: the generic handlers here read at most
+      // 1 MiB into memory, which is the wrong shape for a ~90 MB APK.
+      if (pathname === "/admin/updates" || pathname.startsWith("/admin/updates/")) {
+        if (!this.updates) {
+          this.sendError(res, 409, "updates-disabled", "no update publish directory is configured on this gateway");
+          return;
+        }
+        const handled = await this.updates.handle(req, res, url);
+        if (!handled) this.sendError(res, 404, "not-found", "endpoint not found");
+        return;
+      }
+
       if (method === "GET" && pathname === "/admin/status") {
         this.sendJson(res, 200, {
           gatewayId: this.gatewayId,

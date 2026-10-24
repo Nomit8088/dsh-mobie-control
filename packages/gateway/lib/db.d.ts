@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { HostRecord, DeviceRecord, BindingRecord, DeviceSessionRecord, AuditRecord } from "./types.ts";
+import type { HostRecord, DeviceRecord, BindingRecord, DeviceSessionRecord, AuditRecord, UpdateReleaseRecord } from "./types.ts";
 export declare function hashToken(token: string): string;
 export declare class GatewayDb {
     readonly db: DatabaseSync;
@@ -69,5 +69,32 @@ export declare class GatewayDb {
         purpose?: "host-enroll" | "device-enroll";
         reason?: string;
     };
+    /**
+     * Append one activation to the ledger; returns its id.
+     *
+     * The previously live row is closed first, so `deactivated_at IS NULL` always
+     * means "this is the build the feed currently offers" and at most one row can
+     * satisfy it. Without that, every past activation would still look active and
+     * "what is live?" would be unanswerable from the ledger alone.
+     */
+    recordUpdateRelease(input: {
+        versionCode: number;
+        versionName: string;
+        artifact: string;
+        sha256: string;
+        sizeBytes: number;
+        manifestSha256: string;
+        manifestText: string;
+        fileUrl: string;
+        expiresAt: number;
+        actor?: string | null;
+    }): number;
+    listUpdateReleases(limit?: number): UpdateReleaseRecord[];
+    /**
+     * Close the newest still-live activation. Returns false when there is no such
+     * row (e.g. the manifest was placed by hand): the ledger records what this API
+     * did, and it never invents rows for out-of-band changes.
+     */
+    markLatestUpdateReleaseDeactivated(at?: number): boolean;
     close(): void;
 }

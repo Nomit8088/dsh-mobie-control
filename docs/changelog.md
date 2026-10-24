@@ -6,6 +6,42 @@
 
 ---
 
+## 2026-10-24 · Gateway APK 上传/管理面：发布不再是「scp 两个文件，顺序别错」
+
+- 触发：APK 在线更新（2026-10-22）做完后，**发布侧**仍然只有 `scp` —— 顺序要对，且**没有任何一处校验
+  清单与 APK 是否自洽**。那条路上的每类错误都是「发布者无感、用户可见」：清单先到/漏传 ⇒ 所有手机 404；
+  清单 `sha256`/`sizeBytes` 与实际 APK 不符 ⇒ 用户下完几十 MB 才被丢弃；`versionCode` 没递增 ⇒ 更新对
+  已升级的手机不可见；清单过期或签名不对 ⇒ 所有手机拒绝更新。
+- **新增能力**：loopback 管理面 `/admin/updates*`（`127.0.0.1:8444` + 强制 Bearer；公网 8443 **不提供**
+  `/admin/*`）：`GET /admin/updates`（库存/live/激活账本）、`GET /admin/updates/artifact`（按需完整哈希）、
+  `POST stage`（body = APK 原始字节）、`POST activate`（body = 清单原始字节）、`POST deactivate`（撤回，幂等）、
+  `POST remove`（删除未被 live 引用的产物）。跨机发布用**人工** `ssh -L` 隧道（代码里**没有**内置隧道实现）。
+- **为什么可信（信任模型未变）**：网关依然**不是**更新真伪的权威。服务端校验复用**与 App 同一份**
+  `verifyApkUpdate` 与**同一把** pin 公钥，所以「网关接受」≈「手机会接受」；这是**纵深防御 / 操作安全**，
+  **不是信任锚**：服务器上**没有任何私钥**，网关被攻陷只能「让人收不到更新」或「重放同一份已签名更新」，
+  不能伪造。校验公钥不可用时 activate **fail-closed**（409 `verification-unavailable`），stage 仍可用。
+- **工程要点**：清单**逐字节**存储与分发（签名覆盖精确字节，绝不重新序列化）；产物先写隐藏 `.tmp-*`、
+  `fsync` 后原子 `rename`（公开路由的名字规则不允许前导点，半成品不可能被按名下载）；变更路径用进程内
+  promise 链串行化；同名同 `sha256` 的重复 stage 是**幂等 no-op**，不是冲突。
+- **版本策略与补救**：默认要求 `versionCode` **严格大于** live；`allowDowngrade=1` 才放开为 `<=`
+  （给落后手机发上一版，或清单过期后用同版本续期）。**不能靠「发一份更低的清单」回滚**：Android 不允许
+  低版本覆盖安装、App 也判 `not-newer`，所以对**已经装上更高版本**的手机**无法回退**；唯一补救是
+  `deactivate` 撤回，或发一个 `versionCode` 更高的新构建。
+- **审计**：`update-staged` / `update-activated` / `update-deactivated` / `update-removed`；所有拒绝路径统一为
+  `update-rejected`（`subject` 是错误码）。`GET /admin/audit` 或 CLI `audit` 可见。
+- **验证（✅实测）**：`pnpm typecheck` → **0 error（exit 0）**；
+  `node --test packages/gateway/test/*.test.mjs` → **70 例 / pass 69 / fail 0 / skip 1（exit 0）**。
+  唯一 skip 是「指向发布目录外的软链不被服务」——本机是 Windows，测试环境**无法创建软链**（`EPERM`），
+  用例自报跳过，**不是通过**。分文件：`update-admin.test.mjs` 49/49、`updates.test.mjs` 15（+1 skip）、
+  `gateway.test.mjs` 4/4、`relay-e2e.test.mjs` 1/1。Kotlin/App 侧本轮未跑（未改）。
+- **未验证**：生产机尚未部署该路由（需本地 build 后上传 `lib/`）；真机「经管理面发布 → 手机收到并安装」
+  整链路未跑；`ssh -L` 隧道发布未实测；上传**不支持断点续传**（中断即重传整个文件）。
+- **文档**：`deploy/README.md`（推荐发布路径 + `scp` 应急路径 + 管理面端点/错误码表 + 撤回与补救）、
+  `docs/security.md`（信任表加一行 + 残余风险 16/17）、`docs/feature-matrix.md`（新增 **E13**）、
+  `docs/protocol.md` §15.4、本记录与 [handoff](./handoff/2026-10-24-gateway-apk-upload.md)。
+
+---
+
 ## 2026-10-24 · 发布 Cetus 0.4.0（versionCode 4）：设备能力 + 交付物预览上线
 
 - 触发：用户「完成后 app 发一个新版，我要在手机 app 端动态更新」。
