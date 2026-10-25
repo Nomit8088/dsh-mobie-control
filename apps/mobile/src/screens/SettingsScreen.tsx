@@ -17,6 +17,7 @@ import { AgentPresetSettings } from "../ui/codex/AgentPresetSettings.tsx";
 import { Badge, Card, text } from "../ui/codex/Primitives.tsx";
 import { DeviceToolsCard } from "../ui/codex/DeviceToolsCard.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_VERSION_FALLBACK } from "../version.ts";
 
@@ -218,6 +219,16 @@ export function SettingsScreen() {
           {updateSupported ? <AppUpdateCard /> : null}
         </View>
       </ScrollView>
+
+      {/*
+        Toast host (the settings surface owns its chrome instead of using
+        ScreenScaffold). Without this, every `showToast` this screen triggers —
+        device-tool authorizations, folder grants, SAF picker cancellations —
+        only writes store state and expires unseen, so a pressed button looks
+        dead. Absolute-positioned and `pointerEvents="box-none"`, so it never
+        intercepts scroll or taps.
+      */}
+      <ToastHost />
     </View>
   );
 }

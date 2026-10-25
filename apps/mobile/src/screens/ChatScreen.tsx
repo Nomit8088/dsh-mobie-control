@@ -39,6 +39,7 @@ import { COMPOSER_CLEARANCE, metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useC
 import { avatarStateFor, type AvatarState } from "../ui/brand/avatar-state.ts";
 import { ReplySignature, WhaleAvatar } from "../ui/brand/WhaleAvatar.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
@@ -569,6 +570,15 @@ export function ChatScreen() {
           </View>
         </View>
       </CodexSheet>
+
+      {/*
+        Toast host. Like SettingsScreen, this screen owns its chrome instead of
+        using ScreenScaffold, so without this the store's `showToast` calls (send
+        blocked, approval answers, rename, attachment capability) write state that
+        expires unseen. Absolute + `pointerEvents="box-none"`: never intercepts a
+        scroll or tap.
+      */}
+      <ToastHost />
     </View>
   );
 }

@@ -11,6 +11,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Text, View } from "react-native";
 
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
+import { describeError } from "../../store/logic.ts";
 import { ActionButton, Card, text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
@@ -71,11 +72,13 @@ export function DeviceToolsCard() {
       }
       await api.grant(row.id, row.scope);
       await api.refresh();
-      await reload();
       showToast(`已授权：${row.label}`, "success");
     } catch (error) {
-      showToast("授权失败：" + (error instanceof Error ? error.message : String(error)), "error");
+      showToast("授权失败：" + describeError(error), "error");
     } finally {
+      // Always re-read: a half-applied grant (dialog asked, scope not recorded)
+      // must still show its real platform state instead of the stale one.
+      await reload();
       setBusy(false);
     }
   };
@@ -85,15 +88,29 @@ export function DeviceToolsCard() {
     try {
       await api.revoke(row.id);
       await api.refresh();
-      await reload();
       showToast(`已撤销：${row.label}`, "info");
     } catch (error) {
-      showToast("撤销失败：" + (error instanceof Error ? error.message : String(error)), "error");
+      showToast("撤销失败：" + describeError(error), "error");
     } finally {
+      await reload();
       setBusy(false);
     }
   };
 
+  /**
+   * Add one SAF folder root.
+   *
+   * Two authorities, deliberately reported apart:
+   *  - **本机**: `saf.pick` persists the OS grant and writes the L2 policy row. That
+   *    is already complete — the kernel enforces it, and no later network failure
+   *    takes it back.
+   *  - **电脑**: the bridge scope (`device/grant`) needs a ready connection
+   *    (`requireConnection` throws `protocol/not-ready` otherwise).
+   * Reporting the second failure as "folder authorization failed" was doubly wrong:
+   * the folder *was* added, and `reload()` then sat behind the throw, so the new row
+   * never appeared and the press looked dead. The local success is announced first
+   * and the unsynced scope is a distinct, actionable warning.
+   */
   const pickFolder = async (writable: boolean): Promise<void> => {
     if (api.saf === undefined) return;
     setBusy(true);
@@ -101,17 +118,25 @@ export function DeviceToolsCard() {
       const grantRow = await api.saf.pick(writable);
       if (grantRow === null) {
         showToast("已取消选择文件夹", "info");
-      } else {
-        // The bridge grant for fs.list/fs.read/fs.write covering this tree.
-        await api.grant("fs.read", "fs.read:" + (grantRow.treeUri ?? "*"));
-        if (grantRow.mode === "rw") await api.grant("fs.write", "fs.write:" + (grantRow.treeUri ?? "*"));
-        await api.refresh();
-        showToast(`已添加${writable ? "可写" : "只读"}文件夹：${grantRow.displayName}`, "success");
+        return;
       }
-      await reload();
+      showToast(`已添加${writable ? "可写" : "只读"}文件夹：${grantRow.displayName}`, "success");
+      // The bridge grant for fs.list/fs.read/fs.write covering this tree.
+      try {
+        await api.grant("fs.read", "fs.read:" + (grantRow.treeUri ?? "*"));
+        if (grantRow.mode === "rw") {
+          await api.grant("fs.write", "fs.write:" + (grantRow.treeUri ?? "*"));
+        }
+        await api.refresh();
+      } catch (error) {
+        // Honest about what is missing: the scope is not queued anywhere, so it
+        // only lands once a computer is connected and 「授权」 is pressed again.
+        showToast(`本机已授权，但未同步到电脑（${describeError(error)}）。连接电脑后请再点一次「授权」。`, "warn");
+      }
     } catch (error) {
-      showToast("文件夹授权失败：" + (error instanceof Error ? error.message : String(error)), "error");
+      showToast("文件夹授权失败：" + describeError(error), "error");
     } finally {
+      await reload();
       setBusy(false);
     }
   };
@@ -121,11 +146,11 @@ export function DeviceToolsCard() {
     setBusy(true);
     try {
       await api.saf.release(grantId);
-      await reload();
       showToast("已移除文件夹授权", "info");
     } catch (error) {
-      showToast("移除失败：" + (error instanceof Error ? error.message : String(error)), "error");
+      showToast("移除失败：" + describeError(error), "error");
     } finally {
+      await reload();
       setBusy(false);
     }
   };

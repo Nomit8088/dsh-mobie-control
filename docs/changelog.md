@@ -6,6 +6,49 @@
 
 ---
 
+## 2026-10-24 · 修复：设备工具授权「点了没反应」——toast 写进 store 却没人画
+
+- 现象（用户报告）：设置页 设备工具授权 里点 授权，四个授权按钮加下面两个文件夹按钮会**一起灰一下**，
+  然后没有任何反应；添加文件夹也看不见效果。
+- 根因 A（主因）：`showToast`（`src/store/store.ts`）只写 `state.toast`，真正画它的是
+  `<ToastHost />`（3.6s 后自己 dismiss）。原先只有 `CodexControlScreen` 和走 `ScreenScaffold` 的
+  页面有 host；`SettingsScreen` **自绘 chrome、没有 host**，`AppNavigator` 又直接返回它，上层也没有 ⇒
+  授权成功/失败/取消/已添加这 8 条反馈**全部写完即过期，永远不可见**。
+  「六个按钮一起灰」恰好证明点击是生效的：每个 handler 先 `setBusy(true)`，六个 `ActionButton` 都是
+  `disabled={busy}`，disabled 样式 `opacity: 0.45`。
+- 根因 B：`授权` 与 `添加文件夹` 这两条路**真的会抛错**，被 A 吞掉。截图那句「当前电脑的 bridge 未提供
+  设备工具能力」说明 `deviceCapability === false`；`grant()` → `deviceGrant` → `requireConnection()`
+  在未就绪时抛 `protocol/not-ready`（`src/protocol/app-client.ts`），`catch` 里只有 `showToast` ⇒ 无感。
+- 根因 C（顺序 bug）：`pickFolder` 里 `saf.pick()` **本地已经写完授权**（`takePersistableUriPermission` +
+  L2 策略行），紧接着需要网络的 `api.grant()` 抛错 ⇒ 成功提示和 `reload()`（都在 try 内）一起被跳过 ⇒
+  **文件夹其实加上了，列表却不刷新**，看起来像失败。
+- 修正：
+  - `SettingsScreen` / `ChatScreen`（同一类缺陷，也是自绘 chrome + 8 处直接 toast）根 `View`
+    末尾挂 `<ToastHost />`：绝对定位 + `pointerEvents="box-none"`，不拦滚动也不拦点击。
+  - `DeviceToolsCard.pickFolder` 把**本机已授权**与**未同步到电脑**拆成两条独立反馈：先报本机成功
+    （并立刻 `reload()` 出新行），网络失败降级为 warn 且写明下一步「连接电脑后再点一次 授权」；
+    四个 grant/revoke 与 releaseFolder 一律把 `reload()` 移到 `finally`，失败也刷新真实状态。
+  - 4 处 `error instanceof Error ? error.message : String(error)` 换成仓库既有的脱敏 helper
+    `describeError`（`src/store/logic.ts`，会 redact 配对码）。
+- 为什么之前没被发现：单测断言的是 `store.getState().toast`（状态层），**从来没有任何一条测试检查这一屏
+  到底有没有渲染者**；类型系统也只能保证 `showToast` 被调用。
+- 验证：新增 `apps/mobile/test/ui.toast-host.test.mjs` **3 例**——按屏扫描「调用 `showToast` 却既不渲染
+  `ToastHost` 也不用 `ScreenScaffold`」，并把本次回归**直接钉在 Settings 屏**上（该屏没有字面
+  `showToast`，通用扫描看不到这层配对，故单独断言它仍挂 `DeviceToolsCard`、仍不走 scaffold、且必须有 host），
+  外加自校验（含「扫描器确实能识别违例」与「卡片不得自带 host，host 归屏」的边界）。
+  已用 `git show HEAD:` 证实该守卫**在修复前会失败**（HEAD 的 SettingsScreen 无 host），不是恒真。
+  全量 `apps/mobile/test/*.test.mjs` 逐文件 **614 / 614 / 0 fail**（50 文件）；
+  `tsc -p apps/mobile/tsconfig.json` 与根 `tsc -p tsconfig.base.json` 均 **0**。
+- **未验证（须真机）**：toast 在设置屏底部与 `bottom: 88` 避让、以及系统权限弹窗回来后状态标签刷新。
+  新增的是「有没有人画」这一层静态保证，画得对不对仍要真机看。
+- **已知遗留（未在本条修）**：`HostSettingsScreen`、`HostDetailScreen`、`LocalAssistantScreen`、
+  `FilePreviewScreen` 同样没有 host（它们只经 store action 间接触发 toast，本扫描器看不见）；
+  更彻底的做法是在 `ThemedShell` 挂全局 host，但那会和 `CodexControlScreen` 底部 composer 抢
+  `bottom: 88`，需另行决策。另外「添加文件夹只能单选」不是 bug：原生没加
+  `EXTRA_ALLOW_MULTIPLE`、只读 `data` 单个 uri，多选的 `ClipData` 没取（`FilePolicyEngine` 本身支持任意多条）。
+
+---
+
 ## 2026-10-24 · 修复：电脑拖拽排序在真机上完全无效（`Pressable` 吞掉了 responder）
 
 - 现象：需求「设置页拖拽排序电脑、首页顺序同步」在 **0.4.0（versionCode 4）** 里能装、能看、但**点不动** ——
