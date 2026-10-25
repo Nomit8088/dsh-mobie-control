@@ -17,10 +17,12 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, type PendingCard } from "../store/logic.ts";
 import {
   AssistantBubble,
+  CompactionNotice,
   DeliverableCard,
   NoticeBubble,
   StreamingBubble,
   ThinkingDetailSheet,
+  ToolCallGroup,
   ToolCallPill,
   ToolDetailSheet,
   UserBubble,
@@ -188,6 +190,18 @@ export function ChatScreen() {
   const [selectedTool, setSelectedTool] = useState<ChatToolItem | null>(null);
   const [selectedReasoning, setSelectedReasoning] = useState<string | null>(null);
   const [steerSheetOpen, setSteerSheetOpen] = useState(false);
+  // Keep expansion outside virtualized rows and scope it to the host/session.
+  const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
+  const expansionScope = `${currentHostId ?? ""}:${activeSessionId ?? ""}:`;
+  function toggleRow(key: string): void {
+    const scopedKey = expansionScope + key;
+    setExpandedRows((previous) => {
+      const next = new Set(previous);
+      if (next.has(scopedKey)) next.delete(scopedKey);
+      else next.add(scopedKey);
+      return next;
+    });
+  }
 
   // Filter pending approvals or questions relevant to this active session
   const activePending = useMemo(
@@ -407,6 +421,13 @@ export function ChatScreen() {
                   />
                 </View>
               );
+            }
+
+            if (row.kind === "tool-group") {
+              return <ToolCallGroup items={row.items} expanded={expandedRows.has(expansionScope + row.key)} onToggle={() => toggleRow(row.key)} onOpenTool={setSelectedTool} />;
+            }
+            if (row.item.kind === "notice" && row.item.compaction !== undefined) {
+              return <CompactionNotice content={row.item.text} stats={row.item.compaction} truncated={row.item.truncated} expanded={expandedRows.has(expansionScope + row.key)} onToggle={() => toggleRow(row.key)} />;
             }
 
             return (

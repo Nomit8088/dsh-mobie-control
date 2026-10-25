@@ -9,6 +9,8 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACTIVITY_CSS, createActivityPreview } from "./activity.mjs";
 import { ATTACHMENT_CSS, createAttachmentPreview } from "./attachments.mjs";
+import { CHAT_CSS, buildChatFixtures, createChatPreview } from "./chat.mjs";
+import { permissionPresetRows, permissionPresetConfirmation } from "../../apps/mobile/src/ui/codex/permission-labels.ts";
 import { CODEX_COLORS, metrics } from "../../apps/mobile/src/ui/codex/palette.ts";
 import { AVATAR_RULES, AVATAR_STATES } from "../../apps/mobile/src/ui/brand/avatar-state.ts";
 import {
@@ -134,12 +136,19 @@ button,input{font:inherit}button{cursor:pointer}button:disabled{cursor:default;o
 .thinking-pill .chev{margin-left:auto;color:var(--textTertiary)}
 ${ATTACHMENT_CSS}
 ${ACTIVITY_CSS}
+${CHAT_CSS}
+.home-indicator{position:absolute;bottom:0;left:0;right:0;width:100%;height:16px;transform:none;border-radius:0;margin:0;background:var(--bg);z-index:12;display:grid;place-items:center}.home-indicator::after{content:"";display:block;width:132px;height:3px;background:var(--textTertiary);border-radius:2px}
+.chat-title{min-width:0;display:flex;flex-direction:column;gap:2px;overflow:hidden}.chat-title .title-avatar{display:block;min-height:0;font-size:18px;line-height:24px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.chat-title-state{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--textTertiary);min-width:0;height:22px;white-space:nowrap}.chat-title-state>span:last-child{overflow:hidden;text-overflow:ellipsis}.appbar.is-chat{min-height:70px;grid-template-columns:24px minmax(0,1fr) auto;padding:8px 12px;gap:8px}.appbar.is-chat>.icon-btn{width:24px;min-height:44px}.appbar.is-chat>.context-chip{max-width:148px}.context-headline{font-size:11px}.config-row{display:flex;gap:8px;padding:0 0 8px}.config-row button{min-height:44px;font-size:13px;flex:1;max-width:50%;border-radius:18px;padding:8px 12px}.permission-row{min-height:60px;align-items:flex-start;gap:12px}.permission-row .row-main{padding:2px 0}.permission-row .row-sub{white-space:normal;line-height:20px}.permission-glyph{display:grid;place-items:center;width:38px;height:38px;flex-shrink:0;border-radius:19px;border:1px solid var(--border);background:var(--bgRow)}.permission-row .row-title{font-size:16px}.permission-row .badge{margin-left:6px;font-size:10px}.sheet:has(.permission-row) .sheet-head h2{font-size:24px}.scroll{min-width:0;min-height:0}.conversation{min-width:0}
 `;
 
 // Serialized into each generated page. No external scripts, fonts or network calls.
-function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
+function previewRuntime(data, createActivityPreview, createAttachmentPreview, createChatPreview) {
   const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
   const paths = {
+    "shield-check": '<path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6Z"/><path d="m8 12 3 3 5-6"/>',
+    "shield-edit": '<path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6Z"/><path d="m9 14 5-5 2 2-5 5H9Z"/>',
+    "shield-alert": '<path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6Z"/><path d="M12 8v5m0 3h.01"/>',
+    auto: '<path d="m13 2-8 12h6l-1 8 9-13h-7Z"/>',
     camera: '<path d="M4 7h4l2-3h4l2 3h4v13H4Z"/><circle cx="12" cy="13" r="4"/>',
     gallery: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1"/><path d="m3 17 6-6 4 4 3-3 5 5"/>',
     file: '<path d="M6 3h8l4 4v14H6Z"/><path d="M14 3v5h4M9 12h6m-6 4h6"/>',
@@ -215,6 +224,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   ];
   const activity = createActivityPreview({ escapeHtml, icon, button });
   const attachments = createAttachmentPreview({ escapeHtml, icon });
+  const chat = createChatPreview({ escapeHtml, icon, fixtures: data.chatFixtures });
   const phones = new Map();
   let currentState = data.state;
   let currentTheme = data.theme;
@@ -227,7 +237,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
         { id: "ws-docs", host: "DAISY", title: "文档", path: "/home/daisy/workspace/docs" },
       ], currentWorkspaceId: "ws-app", modelId: "codex", effort: "high", newPresetId: null,
       archivedFilter: "hide", collapsedGroups: {}, menuSessionId: null, draggingSessionId: null, dragOffset: 0,
-      attachments: attachments.fresh(currentState === "connected" ? data.scenario : {}), activity: activity.fresh(),
+      attachments: attachments.fresh(currentState === "connected" ? data.scenario : {}), activity: activity.fresh(), chat: chat.fresh(), pendingModelId: null, configurations: {},
       permissionId: "workspace-write", pendingPermissionId: null, selectionQuery: "", metricsExpanded: false, progressExpanded: false, newWorkspaceId: null, phoneId: mode,
     };
   }
@@ -244,12 +254,14 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     { id: "review", label: "代码评审", description: "模拟预设 · 关注代码质量与回归" },
     { id: "plan", label: "方案分析", description: "模拟预设 · 先分析目标与执行步骤" },
   ];
-  const permissionOptions = [
-    { id: "workspace-write", label: "工作区写入", sandbox: "workspace-write", approval: "ask", description: "示例权限预设：限制为工作区写入，需审批时询问。" },
-    { id: "danger-full-access", label: "完全访问", sandbox: "danger-full-access", approval: "never", description: "示例权限预设：放开沙箱文件访问；需审批的请求自动拒绝，不是自动允许。" },
-  ];
-  const modelFor = (s) => modelOptions.find((option) => option.id === s.modelId) ?? modelOptions[0];
-  const permissionFor = (s) => permissionOptions.find((option) => option.id === s.permissionId) ?? permissionOptions[0];
+  const permissionOptions = data.permissionRows;
+  function configuration(s) {
+    const isNew = !s.route || s.route === "new";
+    const key = `${s.currentHost}:${isNew ? "new" : s.route}`;
+    return s.configurations[key] ??= isNew ? { modelId: null, effort: null, permissionId: null } : { modelId: "codex", effort: "high", permissionId: "workspace-write" };
+  }
+  const modelFor = (s) => modelOptions.find((option) => option.id === configuration(s).modelId) ?? { label: "电脑默认", efforts: [] };
+  const permissionFor = (s) => permissionOptions.find((option) => option.id === configuration(s).permissionId) ?? { label: "电脑默认" };
   /**
    * Archive-visibility modes, mirroring `ARCHIVED_FILTER_OPTIONS` in
    * apps/mobile/src/ui/codex/session-organization.ts. `hide` is the default.
@@ -313,7 +325,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   const matchesSelection = (s, label, description = "") => `${label} ${description}`.toLowerCase().includes(s.selectionQuery.trim().toLowerCase());
   const selectionSearch = (s, label) => `<input class="selection-search" type="search" aria-label="${label}" placeholder="${label}" value="${escapeHtml(s.selectionQuery)}" data-selection-search>`;
   function configPills(s) {
-    return `<nav class="config-row" aria-label="会话配置"><button type="button" data-action="models" title="${escapeHtml(modelFor(s).label)}">模型 · ${escapeHtml(modelFor(s).label)} ▾</button><button type="button" data-action="permissions">权限 · ${escapeHtml(permissionFor(s).label)} ▾</button></nav>`;
+    return `<nav class="config-row" aria-label="会话配置"><button type="button" data-action="models" title="${escapeHtml(modelFor(s).label)}">模型 · ${escapeHtml(modelFor(s).label)}${configuration(s).effort ? ` · ${escapeHtml(configuration(s).effort)}` : ""} ▾</button><button type="button" data-action="permissions">权限 · ${escapeHtml(permissionFor(s).label)} ▾</button></nav>`;
   }
   /**
    * Standing task progress card (mirrors ProgressStrip in ChatScreen.tsx).
@@ -321,7 +333,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
    */
   function progressStrip(s) {
     if (!s.route) return "";
-    return `<button type="button" class="progress-strip" data-action="progress" aria-expanded="${s.progressExpanded}" aria-label="模拟任务进度，点击展开或收起"><span class="progress-head"><span class="progress-count">任务 2/5</span><span class="progress-headline">修复会话页返回后卡在空会话页</span></span>${s.progressExpanded ? '<span class="progress-item done">✓ 定位 openSession 的 replaceTop</span><span class="progress-item">▶ 补充返回路径单测</span><span class="progress-item">○ 模拟器手工复验</span>' : ""}</button>`;
+    return `<button type="button" class="progress-strip" data-action="progress" aria-expanded="${s.progressExpanded}" aria-label="模拟任务进度，点击展开或收起"><span class="progress-head"><span class="progress-count">任务 2/3</span><span class="progress-headline">优化会话消息展示</span></span>${s.progressExpanded ? '<span class="progress-item done">✓ Markdown 与 compact 折叠</span><span class="progress-item done">✓ 连续工具调用合并</span><span class="progress-item">▶ 验证预览交互与截图</span>' : ""}</button>`;
   }
   /**
    * Chat title-bar context control: a ring gauge plus a two-line reading.
@@ -329,8 +341,8 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
    */
   function contextChip(s) {
     const populated = s.route !== "new" || s.messages.length > 0;
-    const percent = populated ? 21 : null;
-    const headline = populated ? "2 轮 130 步 · 226 tok/s" : "步 —";
+    const percent = populated ? 37 : null;
+    const headline = populated ? "4 轮 12 步 · 38.2 tok/s" : "步 —";
     const radius = 5.5;
     const circumference = 2 * Math.PI * radius;
     const dash = percent === null ? 0 : circumference * percent / 100;
@@ -348,9 +360,11 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     const values = populated ? { turns: "4", steps: "12", rate: "38.2", cache: "83.7%", context: "47,000", limit: "128,000", input: "56,320", output: "6,420", cached: "47,140" } : { turns: "—", steps: "—", rate: "—", cache: "—", context: "—", limit: "—", input: "—", output: "—", cached: "—" };
     const rows = [["Agent 预设", presetLabel(sessionPreset(s))], ["工作区", workspaceName(s, s.route === "new" ? s.newWorkspaceId : sessionFor(s)?.workspaceId)], ["轮数", values.turns], ["步数", values.steps], ["生成速度", `${values.rate} tok/s`], ["缓存命中率", values.cache], ["输入 Token", values.input], ["输出 Token", values.output], ["缓存 Token", values.cached]];
     const breakdown = populated ? [["系统提示词", "~2.2K", "sys"], ["工具定义", "~153K", "tools"], ["对话消息", "~74.2K", "msgs"]] : [];
-    return `<div class="overlay"><button class="scrim" aria-label="关闭会话信息" data-action="close"></button><section class="sheet" role="dialog" aria-modal="true" aria-label="模拟会话信息"><div class="grabber"></div><div class="sheet-head"><h2>会话信息</h2>${iconButton("close", "关闭会话信息", "close")}</div><div class="context-panel"><div class="context-figures"><span class="context-figure-label">上下文已用 <b>${populated ? "14%" : "—"}</b></span><span class="context-figure-value">${populated ? "~47K / 128K" : "— / —"}</span></div><div class="context-track wide" aria-hidden="true">${populated ? '<i style="width:29%"></i><i style="width:52%"></i><i style="width:19%" class="mid"></i>' : ""}</div>${breakdown.length === 0 ? '<p class="sheet-copy">这台电脑未提供上下文的组成估算；占用比例仍来自电脑上报的实际用量。</p>' : `<div class="context-legend">${breakdown.map(([label, value, kind]) => `<div class="context-legend-row"><i class="${kind}"></i><span>${label}</span><b>${value}</b></div>`).join("")}</div>`}<div class="metric-lines">${rows.map(([label, value]) => `<div class="metric-line"><span>${label}</span><span>${escapeHtml(value)}</span></div>`).join("")}</div><p class="context-note">模拟快照；命中率为已提供字段，未按 Token 数量推算。组成估算为启发式，与占用总数不相等属正常。</p>${button("重命名会话", "rename")}</div></section></div>`;
+    return `<div class="overlay"><button class="scrim" aria-label="关闭会话信息" data-action="close"></button><section class="sheet" role="dialog" aria-modal="true" aria-label="模拟会话信息"><div class="grabber"></div><div class="sheet-head"><h2>会话信息</h2>${iconButton("close", "关闭会话信息", "close")}</div><div class="context-panel"><div class="context-figures"><span class="context-figure-label">上下文已用 <b>${populated ? "37%" : "—"}</b></span><span class="context-figure-value">${populated ? "~47K / 128K" : "— / —"}</span></div><div class="context-track wide" aria-hidden="true">${populated ? '<i style="width:11%"></i><i style="width:19%"></i><i style="width:7%" class="mid"></i>' : ""}</div>${breakdown.length === 0 ? '<p class="sheet-copy">这台电脑未提供上下文的组成估算；占用比例仍来自电脑上报的实际用量。</p>' : `<div class="context-legend">${breakdown.map(([label, value, kind]) => `<div class="context-legend-row"><i class="${kind}"></i><span>${label}</span><b>${value}</b></div>`).join("")}</div>`}<div class="metric-lines">${rows.map(([label, value]) => `<div class="metric-line"><span>${label}</span><span>${escapeHtml(value)}</span></div>`).join("")}</div><p class="context-note">模拟快照；命中率为已提供字段，未按 Token 数量推算。组成估算为启发式，与占用总数不相等属正常。</p>${button("重命名会话", "rename")}</div></section></div>`;
   }
   function overlayContent(s) {
+    if (s.overlay === "metrics") return metricPanel(s);
+    if (s.overlay === "chat-tool") return chat.overlay(s);
     if (s.overlay === "activity" && s.route) return activity.overlay(s);
     const hostRows = ["NOMIT", "DAISY"].map((host) => sheetRow(host, s.state === "connected" ? "模拟设备 · 点击切换" : "未连接 · 点击模拟连接", `host:${host}`, s.scope === host, "laptop")).join("");
     if (s.overlay === "menu") return `<div class="overlay drawer-overlay"><button class="scrim" aria-label="关闭菜单" data-action="close"></button><aside class="drawer" role="dialog" aria-modal="true" aria-label="DSH 菜单"><div class="drawer-brand">${brandLockup(17)}<h2>DSH 控制台</h2><p>DeepSeek Harness 远程控制</p>${iconButton("close", "关闭菜单", "close")}</div><div class="drawer-label">已配对电脑</div>${s.state === "empty" ? '<p class="sheet-copy">尚未添加电脑</p>' : hostRows}${sheetRow("添加电脑", "扫码或手动配对", "pair", false, "plus")}<div class="drawer-label">控制</div>${sheetRow("审批与提问中心", s.pending ? "1 个模拟待处理项" : "暂无待处理项", "pending")}${sheetRow("设置", "主题与设备设置预览", "settings", false, "gear")}<div class="drawer-footer">DSH Mobile · 交互预览<br>所有设备与操作均为模拟数据。</div></aside></div>`;
@@ -363,19 +377,22 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
         break;
       case "models":
         title = "选择模型";
-        body = '<p class="sheet-copy">模拟 provider / model 清单；真实选项由已连接的电脑提供。</p>' + selectionSearch(s, "搜索模型或提供商") + modelOptions.filter((option) => matchesSelection(s, option.label, option.description)).map((option) => sheetRow(option.label, option.description, `model-select:${option.id}`, s.modelId === option.id)).join("") + sheetRow(`推理力度 · ${effortLabels[s.effort]}`, "仅展示当前模拟模型支持的力度", "reasoning");
+        body = '<p class="sheet-copy">点击模型选择思考强度，选定后一起应用。</p>' + selectionSearch(s, "搜索模型或提供商") + (!s.route || s.route === "new" ? sheetRow("跟随电脑默认", "不覆盖电脑端配置", "model-select:default", configuration(s).modelId === null) : "") + modelOptions.filter((option) => matchesSelection(s, option.label, option.description)).map((option) => sheetRow(option.label, `${option.description} · ${configuration(s).modelId === option.id ? configuration(s).effort ?? "模型默认" : "模型默认"} ›`, `model-select:${option.id}`, configuration(s).modelId === option.id)).join("");
         break;
-      case "reasoning":
-        title = "推理力度";
-        body = `<p class="sheet-copy">${escapeHtml(modelFor(s).label)} · 选项由模型支持情况决定。</p>` + modelFor(s).efforts.map((effort) => sheetRow(effortLabels[effort], `模拟值：${effort}`, `effort-select:${effort}`, s.effort === effort)).join("");
+      case "reasoning": {
+        const model = modelOptions.find((option) => option.id === s.pendingModelId);
+        if (!model) return "";
+        title = `${model.label} · 思考强度`;
+        body = '<p class="sheet-copy">选择后将模型与强度一起应用。</p>' + sheetRow("模型默认", "使用电脑端为该模型配置的默认强度", "effort-select:default", configuration(s).modelId === model.id && configuration(s).effort === null) + model.efforts.map((effort) => sheetRow(effort, "", `effort-select:${effort}`, configuration(s).modelId === model.id && configuration(s).effort === effort)).join("") + button("返回模型列表", "models");
         break;
+      }
       case "new-presets":
         title = "新会话 Agent 预设";
         body = `<p class="sheet-copy">仅用于此手机在 ${escapeHtml(s.currentHost)} 上接下来新建的会话。已有会话的 Agent 预设保持不变。</p>` + selectionSearch(s, "搜索 Agent 预设") + sheetRow("跟随电脑默认", `当前默认：${presetLabel(desktopPreset(s))}`, "new-preset-select:desktop", preferredPreset(s) === "desktop") + presetOptions.filter((option) => matchesSelection(s, option.label, option.description)).map((option) => sheetRow(option.label, option.description, `new-preset-select:${option.id}`, preferredPreset(s) === option.id)).join("");
         break;
       case "permissions":
-        title = "权限预设";
-        body = '<p class="sheet-copy">以下为示例权限预设，由电脑实际清单决定。沙箱限制与审批策略分别显示，切换需要确认。</p>' + permissionOptions.map((option) => sheetRow(option.label, `${option.description} 沙箱 ${option.sandbox} / 审批 ${option.approval}`, `permission-request:${option.id}`, s.permissionId === option.id)).join("");
+        title = "权限";
+        body = '<p class="sheet-copy">每一档决定电脑上的文件访问范围与需要你确认的方式。</p>' + (!s.route || s.route === "new" ? sheetRow("跟随电脑默认", "不在手机上覆盖权限，使用电脑端为新会话配置的默认权限", "permission-default", configuration(s).permissionId === null, "info") : "") + permissionOptions.map((option) => `<button type="button" class="sheet-row permission-row" data-action="permission-request:${option.id}"${configuration(s).permissionId === option.id ? ' aria-current="true"' : ""}><span class="permission-glyph">${icon(option.glyph, 18)}</span><span class="row-main"><span class="row-title">${escapeHtml(option.label)}${option.badge ? `<span class="badge">${escapeHtml(option.badge)}</span>` : ""}</span><span class="row-sub">${escapeHtml(option.description)}</span></span>${configuration(s).permissionId === option.id ? icon("check", 18) : ""}</button>`).join("");
         break;
       case "filter":
         title = "筛选会话";
@@ -391,8 +408,9 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
       case "permission-confirm": {
         const permission = permissionOptions.find((option) => option.id === s.pendingPermissionId);
         if (!permission) { s.overlay = "permissions"; return overlayContent(s); }
-        title = "确认切换权限";
-        body = `<div class="confirm-box"><b>${escapeHtml(permission.label)}</b><p>沙箱：${permission.sandbox}<br>审批：${permission.approval}</p><p>${permission.id === "danger-full-access" ? "完全访问放开沙箱文件访问边界。此示例同时使用 never 审批策略：需要人工审批的请求会自动拒绝，不会自动获准。" : "工作区写入限制文件写入范围；此示例使用 ask 策略，在需要审批时发起询问。"}</p><p>仅修改当前模拟会话配置，不会修改真实电脑权限。</p><div class="form-actions">${button("确认切换", "permission-confirm", "primary")}${button("取消", "permissions")}</div></div>`;
+        const confirmation = data.permissionConfirmations[permission.id];
+        title = confirmation.title;
+        body = `<div class="confirm-box"><b>${escapeHtml(permission.label)}</b><p>${escapeHtml(confirmation.message)}</p><p>仅修改当前模拟配置。</p><div class="form-actions">${button(confirmation.confirmLabel, "permission-confirm", "primary")}${button("取消", "permissions")}</div></div>`;
         break;
       }
       case "quick":
@@ -624,37 +642,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     return `已移动到「${follower === undefined ? "分组末尾" : follower.title}」之前`;
   }
   function conversation(s) {
-    const selected = s.sessions.find((session) => session.id === s.route);
-    const title = selected?.title ?? "新会话";
-    const initialMessages = s.route === "new" ? [] : [
-      {
-        user: false,
-        text: "已确认配置会解析到本地目录。之前预览命令生成的未跟踪文件 `docs/archify/` 和 `preview.exe` 还在，复位不会删它们。",
-        time: "14:02",
-      },
-      {
-        user: true,
-        text: "重新整理一份提示词给我",
-        time: "14:05",
-      },
-      {
-        user: false,
-        text: "把下面这段整段贴到新会话里即可。它已经按现在的仓库状态改过：预览短进程那个提交已撤掉，依赖也已经指到本地。\n\n```text\n# DSH Mobile 开发指引已就绪\n```",
-        time: "14:06",
-        thinking: "深度思考中 · 点击查看",
-      },
-    ];
-    return `<div class="conversation"><p class="note">模拟会话 · 时间标识已移至会话框外侧下方</p>${[...initialMessages, ...s.messages].map((message) => `
-      <div class="msg-wrap ${message.user ? "user" : "assistant"}">
-        <div class="message ${message.user ? "user" : "assistant"}">
-          ${message.user ? "" : replySignature(conversationAvatarState(s))}
-          ${message.thinking ? `<div class="thinking-pill"><span>🧠</span><span>${escapeHtml(message.thinking)}</span><span class="chev">▸</span></div>` : ""}
-          ${attachments.message(message.attachments)}
-          ${escapeHtml(message.text)}
-        </div>
-        <div class="msg-time">${message.time || "14:05"}</div>
-      </div>
-    `).join("")}</div>`;
+    return chat.render(s, replySignature(conversationAvatarState(s)), attachments.message);
   }
   /**
    * Avatar state for the simulated conversation, derived from the same shared
@@ -663,7 +651,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   function conversationAvatarState(s) {
     return avatarForSignals({
       offline: s.state !== "connected",
-      pendingApproval: s.pending === true,
+      pendingApproval: s.pending === true && s.route === "ui",
       pendingQuestion: false,
       failed: false,
       searching: false,
@@ -703,7 +691,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
     root.setAttribute("style", Object.entries(palette).map(([key, value]) => `--${key}:${value}`).join(";") + `;--bottomClearance:${s.route ? s.metricsExpanded ? 355 : 225 : 175}px`);
     root.setAttribute("aria-label", `${s.mode === "dark" ? "深色" : "浅色"} Codex 模拟预览`);
     const selected = s.sessions.find((session) => session.id === s.route);
-    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar${s.route ? " is-chat" : ""}">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<span class="title-avatar is-chat" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span>${contextChip(s)}` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["我的电脑", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : s.state === "handshaking" ? "reconnecting" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>${workspaceStrip(s)}`}${s.route ? `${progressStrip(s)}${activity.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
+    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar${s.route ? " is-chat" : ""}">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<div class="chat-title"><span class="title-avatar is-chat" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span><span class="chat-title-state">${whaleAvatar(conversationAvatarState(s), 18, "disc")}<span>${escapeHtml(conversationAvatarState(s).label)} · ${s.state === "connected" ? "已连接" : "未连接"}</span></span></div>${contextChip(s)}` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑"><button type="button" class="chip" data-action="scope:all" aria-pressed="${s.scope === "all"}">全部</button>${s.state === "empty" ? "" : ["我的电脑", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.scope === host}"><i class="dot ${s.state === "connected" ? "online" : s.state === "handshaking" ? "reconnecting" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>${workspaceStrip(s)}`}${s.route ? `${progressStrip(s)}${activity.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
     root.style.setProperty("--bottomClearance", `${Math.ceil(root.querySelector(".composer-wrap").getBoundingClientRect().height) + 20}px`);
     root.querySelector(".scroll").scrollTop = scrollTop;
     const caption = root.parentElement.querySelector(".caption");
@@ -718,7 +706,8 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
   }
   function action(root, name) {
     const s = phones.get(root);
-    const handled = name.startsWith("activity") ? activity.action(s, name)
+    const handled = name.startsWith("chat-") ? chat.action(s, name)
+      : name.startsWith("activity") ? activity.action(s, name)
       : name.startsWith("attachment") ? attachments.action(s, name) : false;
     if (handled) {
       if (typeof handled === "string") notify(root, handled); else render(root, true);
@@ -789,31 +778,39 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
         s.overlay = null;
         notify(root, `当前工作区：${currentWorkspaceLabel(s)}。列表与新会话同步使用此工作区，已有会话不会迁移。`); return;
       case "model-select": {
+        if (value === "default" && (!s.route || s.route === "new")) {
+          Object.assign(configuration(s), { modelId: null, effort: null }); s.overlay = null; break;
+        }
         const model = modelOptions.find((option) => option.id === value);
         if (!model) return;
-        s.modelId = value;
-        if (!model.efforts.includes(s.effort)) s.effort = model.efforts[0];
-        s.selectionQuery = ""; s.overlay = "models"; break;
+        s.pendingModelId = value;
+        s.selectionQuery = ""; s.overlay = "reasoning"; break;
       }
-      case "effort-select":
-        if (!modelFor(s).efforts.includes(value)) return;
-        s.effort = value; s.overlay = "models"; break;
+      case "effort-select": {
+        const model = modelOptions.find((option) => option.id === s.pendingModelId);
+        if (!model || (value !== "default" && !model.efforts.includes(value))) return;
+        Object.assign(configuration(s), { modelId: model.id, effort: value === "default" ? null : value });
+        s.pendingModelId = null; s.overlay = null; break;
+      }
       case "new-preset-select":
         if (!choosePresetPreference(s, value)) return;
         s.overlay = "settings";
         notify(root, "已保存此手机与电脑的新会话预设偏好，已有会话的预设保持不变。"); return;
+      case "permission-default":
+        if (s.route && s.route !== "new") return;
+        configuration(s).permissionId = null; s.overlay = null; break;
       case "permission-request":
         if (!permissionOptions.some((option) => option.id === value)) return;
         s.pendingPermissionId = value; s.overlay = "permission-confirm"; break;
       case "permission-confirm":
         if (!permissionOptions.some((option) => option.id === s.pendingPermissionId)) return;
-        s.permissionId = s.pendingPermissionId; s.pendingPermissionId = null; s.overlay = null;
+        configuration(s).permissionId = s.pendingPermissionId; s.pendingPermissionId = null; s.overlay = null;
         notify(root, "已切换模拟权限预设；未修改真实电脑的沙箱或审批策略。"); return;
-      case "metrics": s.metricsExpanded = !s.metricsExpanded; break;
+      case "metrics": s.metricsExpanded = true; s.overlay = "metrics"; break;
       case "progress": s.progressExpanded = !s.progressExpanded; break;
       case "rename": s.overlay = null; notify(root, "模拟重命名：真实 App 中会打开重命名面板。"); return;
       case "menu": case "quick": case "commands": case "pair": case "settings": case "pending": s.overlay = kind; break;
-      case "close": s.overlay = null; break;
+      case "close": s.overlay = null; s.metricsExpanded = false; s.pendingModelId = null; break;
       case "scope":
         s.scope = value;
         if (value !== "all") { s.currentHost = value; s.state = "connected"; s.draft = ""; s.currentWorkspaceId = hostWorkspaces(s)[0]?.id ?? "ungrouped"; }
@@ -920,9 +917,9 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview) {
 
 function documentHtml(state, theme, single = false, route = null, overlay = null, scenario = {}) {
   const controls = `<div class="toolbar"><nav class="control-group" aria-label="切换模拟连接状态"><button data-state="connected">已连接</button><button data-state="handshaking">认证中（动效）</button><button data-state="offline">未连接</button><button data-state="empty">首次配对</button></nav><nav class="control-group" aria-label="切换预览主题"><button data-theme="both">深浅对照</button><button data-theme="dark">深色</button><button data-theme="light">浅色</button></nav></div>`;
-  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>试试「＋」附件菜单、会话活动、当前工作区，以及设置里的新会话 Agent 预设。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
-  const data = JSON.stringify({ palettes: CODEX_COLORS, state, theme, route, overlay, scenario, brand: BRAND_DATA, avatars: AVATAR_STATES, avatarRules: AVATAR_RULES, assets: ASSET_URLS });
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data},${createActivityPreview.toString()},${createAttachmentPreview.toString()});</script></body></html>`;
+  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>试试回答 Markdown、compact 与工具调用折叠、模型强度选择和「＋」附件菜单。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
+  const data = JSON.stringify({ palettes: CODEX_COLORS, state, theme, route, overlay, scenario, brand: BRAND_DATA, avatars: AVATAR_STATES, avatarRules: AVATAR_RULES, assets: ASSET_URLS, chatFixtures: buildChatFixtures(), permissionRows: permissionPresetRows(["read-only", "workspace-write", "danger-full-access", "auto"].map((id) => ({ id }))), permissionConfirmations: Object.fromEntries(["read-only", "workspace-write", "danger-full-access", "auto"].map((id) => [id, permissionPresetConfirmation(id)])) });
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data},${createActivityPreview.toString()},${createAttachmentPreview.toString()},${createChatPreview.toString()});</script></body></html>`;
 }
 
 const out = resolve(here, "out");
@@ -946,4 +943,4 @@ console.log(resolve(out, "preview.html"));
 console.log(resolve(out, "preview-chat.html"));
 console.log(resolve(out, "preview-attachments.html"));
 console.log(resolve(out, "preview-activity.html"));
-console.log("Generated fourteen simulated pages: six state/themes, three legacy aliases, and five scenario previews.");
+console.log("Generated seventeen simulated pages: eight state/themes, four legacy aliases, and five scenario previews.");

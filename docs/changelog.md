@@ -6,6 +6,42 @@
 
 ---
 
+## 2026-10-25 · 会话页可读性：回答按 Markdown 渲染，工具调用与 compact 默认折叠
+
+- 现象：会话里回答的 Markdown 是**原样文字**（标题、列表、表格、粗斜体都不成形）；一个长回合里几十条
+  工具调用各占一行把正文冲散；上下文压缩（compact）标记只显示一行摘要，想核对细节无处可看。
+- 改了什么能力：
+  - **回答走真正的 Markdown 解析**。新增 `ui/codex/markdownParse.ts`（纯函数，无 RN 依赖）与
+    `MarkdownContent.tsx`（RN 渲染）：标题、段落、粗/斜体/删除线、行内代码、链接、引用、有序/无序/
+    任务列表、GFM 表格、围栏代码。围栏**未闭合时按代码继续渲染**，所以流式输出不会在结尾反复闪回纯文本。
+    代码区限高 220px 且可双向滚动，表格在卡片内横向滚动；正文按块渲染，仍可选中复制。
+    链接走白名单（`http`/`https`/`mailto`/`tel`，且拒绝带用户名密码或控制字符的 URL），
+    相对路径与 `javascript:`/`intent:` 之类一律降级为纯文本。
+    旧的 `parseMarkdownBlocks`（只分文本/代码块）保留为兼容入口；回答气泡与流式气泡都改用新渲染器，
+    两者共用同一份解析结果。
+  - **连续工具调用合并为「工具组」**。reducer 新增 `tool-group` 行：相邻的工具调用合成一行，组头显示
+    条数与「执行中/完成/失败」计数，**失败与执行中的工作始终在组头可见**，不会被折叠藏起来；
+    展开后按原始顺序列出每条调用（点单条仍打开原有详情 sheet）。组的 key 锚在**最早**一条调用上，
+    因此后续追加调用或结果**不会**把展开状态重置掉。单个调用仍按普通卡片渲染，通知/交付物会打断分组。
+  - **compact 默认一行**。`compaction/summary` 的 `recordCount`/`tokenCount` 现在是**可选**字段
+    （主机没给就不编造数字）；标记默认只显示一行标签，点开才渲染完整 Markdown 摘要与主机统计，
+    正文限高 360px 独立滚动。
+  - 展开状态放在列表渲染之外（`expandedRows`），并按「电脑 + 会话」作用域隔离，避免虚拟化行回收或
+    切换会话后串状态。
+- 验证：`ui.markdown.test.mjs` 由 5 例扩到 **15 例**，新增 `ui.markdown-content.test.mjs`（4）、
+  `ui.chat-collapse.test.mjs`（5）、`ui.chat-collapse-content.test.mjs`（3）——四个文件共 **27 例**（净增 22）。
+  覆盖解析边界（CRLF、转义、未闭合围栏、表格对齐与转义管道、URL 白名单、流式未完成的行内片段），
+  分组顺序与 key 稳定性（**追加调用/结果后展开态不丢**），以及折叠控件的真实渲染（默认折叠、展开后
+  回到原始调用、compact 未展开时不挂摘要、每个文本节点都取到主题色）。
+  全量：mobile 614、bridge 248、protocol 29、gateway 70、release 39，全部 **0 fail**；
+  `tsc -p apps/mobile/tsconfig.json` 与根 `tsc -p tsconfig.base.json` 均 **0**。
+- 交互预览同步：`tools/ui-preview/` 新增会话页 `chat.mjs`，**复用 App 自己的 `parseMarkdown` 与
+  `chat-presentation` 助手**（不另写一套解析，否则预览会和 App 漂移），生成页数 14 → 17，
+  README 的页面清单与口径一并更新。
+- **未验证（须真机）**：真机字体下表格/代码的横向滚动手感，以及超长回答（数百块 Markdown）的渲染耗时。
+
+---
+
 ## 2026-10-25 · 修复：uplink 握手之后新配对的手机连不上公网中继（`unknown-binding`）
 
 - 现象（用户报告）：电脑侧 `gateway.connected=true, authSynced=true`、网关 `/health` 显示 `uplinks=2`，

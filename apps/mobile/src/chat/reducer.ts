@@ -190,6 +190,7 @@ export interface ChatRowPendingCard {
 export type ChatRowModel<Card extends ChatRowPendingCard = ChatRowPendingCard> =
   | { key: string; kind: "streaming"; text: string; reasoningText?: string }
   | { key: string; kind: "pending"; card: Card }
+  | { key: string; kind: "tool-group"; items: ChatToolItem[] }
   | { key: string; kind: "item"; item: ChatItem };
 
 /**
@@ -219,6 +220,21 @@ export function buildChatRows<Card extends ChatRowPendingCard>(
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
     if (item === undefined) continue;
+    if (item.kind === "tool") {
+      const tools: ChatToolItem[] = [item];
+      while (index > 0) {
+        const previous = items[index - 1];
+        if (previous?.kind !== "tool") break;
+        tools.push(previous);
+        index -= 1;
+      }
+      tools.reverse();
+      if (tools.length > 1) {
+        // Anchor to the oldest call so appending calls/results never resets expansion.
+        rows.push({ key: "tool-group:" + tools[0]!.id, kind: "tool-group", items: tools });
+        continue;
+      }
+    }
     rows.push({ key: "item:" + item.kind + ":" + item.id, kind: "item", item });
   }
   return rows;
@@ -823,7 +839,8 @@ class ChatReducerImpl implements ChatReducer {
   private handleUserMessage(event: RawSessionEvent, seq: number, time: number): void {
     const truncated = this.itemTruncatedFlag(extractUserText(event.data));
     if (isCompactCheckpointMessage(event.data)) {
-      const text = this.compactionSummaryText(event) ?? extractUserText(event.data);
+      const info = this.compactionSummaryInfo(event);
+      const text = info?.text || extractUserText(event.data);
       this.upsertItem({
         kind: "notice",
         id: "notice_" + seq,
@@ -831,6 +848,11 @@ class ChatReducerImpl implements ChatReducer {
         time,
         text: text === "" ? "Context compacted" : text,
         severity: "info",
+        compaction: info === undefined ? {} : {
+          ...(info.recordCount === undefined ? {} : { recordCount: info.recordCount }),
+          ...(info.tokenCount === undefined ? {} : { tokenCount: info.tokenCount }),
+        },
+        ...(truncated || this.itemTruncatedFlag(text) ? { truncated: true } : {}),
       });
       return;
     }
@@ -1039,14 +1061,13 @@ class ChatReducerImpl implements ChatReducer {
     }
   }
 
-  private compactionSummaryText(event: RawSessionEvent): string | undefined {
+  private compactionSummaryInfo(event: RawSessionEvent): CompactionSummaryInfo | undefined {
     const data = asRecord(event.data);
     const message = data === undefined ? undefined : asRecord(data.message);
     const source = message === undefined ? asRecord(data?.source) : asRecord(message.source);
     const compactionId = source === undefined ? undefined : asString(source.compactionId);
     if (compactionId === undefined) return undefined;
-    const info = this.compactionSummaries.get(compactionId);
-    return info !== undefined && info.text !== "" ? info.text : undefined;
+    return this.compactionSummaries.get(compactionId);
   }
 
   // -------------------------------------------------------------------------

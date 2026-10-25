@@ -7,7 +7,7 @@ import { ActionButton, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
 import { ChevronLeftIcon, ChevronRightIcon, RefreshIcon } from "./icons.tsx";
 import { metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useCodexColors } from "./tokens.ts";
-import { AssistantBubble, NoticeBubble, UserBubble } from "./ChatMessageViews.tsx";
+import { AssistantBubble, CompactionNotice, NoticeBubble, UserBubble } from "./ChatMessageViews.tsx";
 
 export interface ActivityEntry {
   id: string;
@@ -210,6 +210,7 @@ function ActivityMessage({ item }: { item: ChatItem }) {
   const [expanded, setExpanded] = useState(false);
   if (item.kind === "user") return <UserBubble text={item.text} time={item.time} attachments={item.attachments} truncated={item.truncated} />;
   if (item.kind === "assistant") return <AssistantBubble text={item.text} time={item.time} truncated={item.truncated} />;
+  if (item.kind === "notice" && item.compaction !== undefined) return <CompactionNotice content={item.text} stats={item.compaction} truncated={item.truncated} expanded={expanded} onToggle={() => setExpanded((value) => !value)} />;
   if (item.kind === "notice") return <NoticeBubble content={item.text} />;
   if (item.kind !== "tool") return null;
   return <Pressable accessibilityRole="button" accessibilityLabel={`${item.toolName}，点击${expanded ? "收起" : "展开"}工具详情`}

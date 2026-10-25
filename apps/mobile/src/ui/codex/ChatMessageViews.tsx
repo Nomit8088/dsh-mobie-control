@@ -18,7 +18,9 @@ import { formatByteSize } from "../../attachments/limits.ts";
 import { clampText, formatClock } from "../../store/logic.ts";
 import type { AvatarState } from "../brand/avatar-state.ts";
 import { ReplySignature } from "../brand/WhaleAvatar.tsx";
-import { parseMarkdownBlocks, summarizeToolArgs } from "./markdown.ts";
+import { summarizeToolArgs } from "./markdown.ts";
+import { MarkdownContent } from "./MarkdownContent.tsx";
+import { compactionLabel, toolGroupSummary, type CompactionStats } from "./chat-presentation.ts";
 import { CodexSheet } from "./Sheet.tsx";
 import { ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, StopIcon } from "./icons.tsx";
 import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
@@ -185,8 +187,8 @@ export function ToolCallPill({
       ]}
     >
       <GearIcon size={14} color={isError ? colors.danger : colors.textSecondary} />
-      <Text style={text(metrics.font.small, { color: colors.text, mono: true, weight: "600" })}>
-        {item.toolName}
+      <Text numberOfLines={1} ellipsizeMode="middle" style={text(metrics.font.small, { color: colors.text, mono: true, weight: "600", flexShrink: 1, maxWidth: "42%" })}>
+        {item.toolName || "工具"}
       </Text>
 
       {summary.length > 0 ? (
@@ -207,6 +209,47 @@ export function ToolCallPill({
       <Badge label={statusLabel} tone={statusTone} />
       <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>▸</Text>
     </Pressable>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Consecutive calls share one collapsed header; each child still opens its sheet.
+// ---------------------------------------------------------------------------
+
+export function ToolCallGroup({ items, expanded, onToggle, onOpenTool }: {
+  items: ChatToolItem[];
+  expanded: boolean;
+  onToggle: () => void;
+  onOpenTool: (item: ChatToolItem) => void;
+}) {
+  const colors = useCodexColors();
+  const summary = toolGroupSummary(items);
+  const tone = summary.errors > 0 ? colors.danger : summary.running > 0 ? colors.accent : colors.textSecondary;
+  return (
+    <View style={{ marginVertical: 3, borderRadius: 10, borderWidth: 1, borderColor: summary.errors > 0 ? colors.danger : colors.border, backgroundColor: colors.bgElevated, overflow: "hidden" }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`工具调用 ${String(items.length)} 次，${summary.status}，${expanded ? "收起" : "展开"}`}
+        accessibilityState={{ expanded }}
+        onPress={onToggle}
+        style={({ pressed }) => ({ minHeight: 48, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, opacity: pressed ? 0.75 : 1 })}
+      >
+        <GearIcon size={14} color={tone} />
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.text, weight: "600" })}>
+            工具调用 · {String(items.length)} 次
+          </Text>
+          <Text numberOfLines={1} style={text(metrics.font.micro, { color: colors.textTertiary, mono: true })}>{summary.names}</Text>
+          <Text numberOfLines={2} style={text(metrics.font.micro, { color: tone })}>{summary.status}</Text>
+        </View>
+        <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{expanded ? "收起 ▾" : "展开 ▸"}</Text>
+      </Pressable>
+      {expanded ? (
+        <View style={{ borderTopWidth: 1, borderTopColor: colors.border, padding: metrics.space.sm }}>
+          {items.map((item) => <ToolCallPill key={item.id} item={item} onPress={onOpenTool} />)}
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -344,13 +387,12 @@ export function AssistantBubble({
   signature?: AvatarState;
 }) {
   const colors = useCodexColors();
-  const blocks = parseMarkdownBlocks(rawText);
 
   return (
     <View
       style={{
         alignSelf: "flex-start",
-        maxWidth: "94%",
+        width: "94%",
         marginVertical: metrics.space.xs,
         alignItems: "flex-start",
       }}
@@ -365,82 +407,11 @@ export function AssistantBubble({
           borderWidth: 1,
           borderColor: colors.border,
           gap: metrics.space.sm,
-          maxWidth: "100%",
+          width: "100%",
         }}
       >
         {signature === undefined ? null : <ReplySignature state={signature} size={20} style={{ marginBottom: 2 }} />}
-        {blocks.map((block, index) => {
-          if (block.type === "code") {
-            return (
-              <View
-                key={`code-${String(index)}`}
-                style={{
-                  borderRadius: 8,
-                  backgroundColor: colors.bgElevated,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  overflow: "hidden",
-                  marginVertical: 4,
-                }}
-              >
-                {/* Code header bar */}
-                <View
-                  style={{
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    paddingHorizontal: metrics.space.md,
-                    paddingVertical: 5,
-                    backgroundColor: colors.bgRow,
-                    borderBottomWidth: 1,
-                    borderBottomColor: colors.border,
-                  }}
-                >
-                  <Text style={text(metrics.font.micro, { color: colors.textSecondary, mono: true, weight: "600" })}>
-                    {block.language ? block.language.toUpperCase() : "CODE"}
-                  </Text>
-                  <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
-                    ↕ 限高可滚动
-                  </Text>
-                </View>
-
-                {/* Clamped vertical scroll with horizontal support */}
-                <ScrollView
-                  nestedScrollEnabled
-                  style={{ maxHeight: 220 }}
-                  contentContainerStyle={{ padding: metrics.space.md }}
-                >
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                    <Text
-                      selectable
-                      style={text(metrics.font.small, {
-                        color: colors.text,
-                        mono: true,
-                        lineHeight: Math.round(metrics.font.small * 1.45),
-                      })}
-                    >
-                      {block.content}
-                    </Text>
-                  </ScrollView>
-                </ScrollView>
-              </View>
-            );
-          }
-
-          // Plain text block
-          return (
-            <Text
-              key={`txt-${String(index)}`}
-              selectable
-              style={text(metrics.font.body, {
-                color: colors.text,
-                lineHeight: Math.round(metrics.font.body * 1.45),
-              })}
-            >
-              {block.content}
-            </Text>
-          );
-        })}
+        <MarkdownContent content={rawText} />
 
         {truncated === true ? (
           <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>
@@ -486,7 +457,7 @@ export function StreamingBubble({
     <View
       style={{
         alignSelf: "flex-start",
-        maxWidth: "94%",
+        width: "94%",
         marginVertical: metrics.space.xs,
         paddingHorizontal: metrics.space.lg,
         paddingVertical: metrics.space.md,
@@ -530,16 +501,10 @@ export function StreamingBubble({
 
       {/* Streaming body text */}
       {hasText ? (
-        <Text
-          selectable
-          style={text(metrics.font.body, {
-            color: colors.text,
-            lineHeight: Math.round(metrics.font.body * 1.45),
-          })}
-        >
-          {streamText}
-          <Text style={{ color: colors.warn }}> ▍</Text>
-        </Text>
+        <View style={{ alignSelf: "stretch", minWidth: 0 }}>
+          <MarkdownContent content={streamText} />
+          <Text style={text(metrics.font.small, { color: colors.warn })}>▍</Text>
+        </View>
       ) : !hasReasoning ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
           <Text style={text(metrics.font.body, { color: colors.textSecondary })}>正在组织回答…</Text>
@@ -615,6 +580,41 @@ export function ThinkingDetailSheet({
 // ---------------------------------------------------------------------------
 // 7. Notice Bubble (Compaction / Info)
 // ---------------------------------------------------------------------------
+
+export function CompactionNotice({ content, stats, truncated, expanded, onToggle }: {
+  content: string;
+  stats: CompactionStats;
+  truncated?: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const colors = useCodexColors();
+  const label = compactionLabel(stats);
+  return (
+    <View style={{ alignSelf: "stretch", marginVertical: metrics.space.sm, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bgElevated, overflow: "hidden" }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${label}，${expanded ? "收起" : "展开"}详情`}
+        accessibilityState={{ expanded }}
+        onPress={onToggle}
+        style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, opacity: pressed ? 0.75 : 1 })}
+      >
+        <Text style={text(metrics.font.small, { color: colors.textTertiary, mono: true })}>{expanded ? "⌄" : "›_"}</Text>
+        <Text numberOfLines={1} style={text(metrics.font.tiny, { color: colors.textSecondary, flex: 1 })}>{label}</Text>
+        <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>{expanded ? "收起" : "展开"}</Text>
+      </Pressable>
+      {expanded ? (
+        <View style={{ borderTopWidth: 1, borderTopColor: colors.border }}>
+          <ScrollView nestedScrollEnabled style={{ maxHeight: 360 }} contentContainerStyle={{ padding: metrics.space.md, gap: metrics.space.sm }}>
+            <Text selectable style={text(metrics.font.micro, { color: colors.textTertiary })}>{label}</Text>
+            <MarkdownContent content={content} />
+            {truncated ? <Text style={text(metrics.font.micro, { color: colors.warn })}>内容过长 · 已截断</Text> : null}
+          </ScrollView>
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
 export function NoticeBubble({ content }: { content: string }) {
   const colors = useCodexColors();

@@ -22,6 +22,9 @@ export interface CodeBlock {
   content: string;
 }
 
+export { parseMarkdown, parseMarkdownInline, safeMarkdownUrl } from "./markdownParse.ts";
+export type { MarkdownInline, MarkdownListItem, MarkdownNode } from "./markdownParse.ts";
+
 export type MarkdownBlock = TextBlock | CodeBlock;
 
 /** Match fenced code blocks with optional language tag. */

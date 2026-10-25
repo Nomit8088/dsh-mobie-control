@@ -65,6 +65,78 @@ async function screenshot(name) {
   const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   await writeFile(join(out, name), Buffer.from(shot.data, "base64"));
 }
+/** Scroll only the conversation canvas, keeping both phones and their composer fixed. */
+async function reveal(selector) {
+  await evaluate(`(() => { const target = ${query(selector)}; const scroll = ${query('.scroll')}; if (!target || !scroll) throw new Error('missing chat scroll target'); scroll.scrollTop += target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 8; })()`);
+}
+async function checkNarrowChat(name) {
+  const overflow = await evaluate(`(() => {
+    const phone = document.querySelector(${JSON.stringify(root)});
+    phone.style.width = '320px'; phone.style.maxWidth = '320px';
+    const bounds = phone.getBoundingClientRect();
+    const offenders = [...phone.querySelectorAll('.scroll,.conversation,.message,.chat-compact,.chat-tool-group,.config-row,.composer-wrap,.composer')]
+      .filter((element) => { const rect = element.getBoundingClientRect(); return rect.left < bounds.left - 1 || rect.right > bounds.right + 1 || element.scrollWidth > element.clientWidth + 1; })
+      .map((element) => element.className);
+    return { width: bounds.width, offenders };
+  })()`);
+  check(name, overflow.width === 320 && overflow.offenders.length === 0);
+}
+async function verifyChat() {
+  await page("preview-chat.html");
+  check("chat starts with compact and consecutive tool calls collapsed in both themes", await evaluate(`document.querySelectorAll('.chat-compact [data-action="chat-compact"],button.chat-compact[data-action="chat-compact"]').length === 2 && document.querySelectorAll('.chat-tool-group [data-action="chat-tools"],button.chat-tool-group[data-action="chat-tools"]').length === 2 && document.querySelectorAll('.chat-compact-body').length === 0 && document.querySelectorAll('.chat-tool-group .chat-tool-pill').length === 0`));
+  check("assistant Markdown renders semantic headings, emphasis, table and code", await evaluate(`${query('.markdown h1,.markdown h2,.markdown h3')} !== null && ${query('.markdown strong')} !== null && ${query('.md-table-scroll table')} !== null && ${query('.md-code-scroll code')} !== null`));
+  check("Markdown table scrolls horizontally and code is capped at 220 pixels", await evaluate(`['auto','scroll'].includes(getComputedStyle(${query('.md-table-scroll')}).overflowX) && parseFloat(getComputedStyle(${query('.md-code-scroll')}).maxHeight) === 220`));
+  await screenshot("preview-chat.png");
+  await checkNarrowChat("collapsed chat and composer fit a 320-pixel phone");
+  // Navigation rerenders from the shared palette, restoring the normal phone width.
+  await page("preview-chat.html");
+  await click('[data-action="chat-compact"]');
+  check("compact expands only in the dark phone and caps the summary at 360 pixels", await evaluate(`${query('.chat-compact-body')} !== null && document.querySelector('[data-phone="light"] .chat-compact-body') === null && parseFloat(getComputedStyle(${query('.chat-compact-body')}).maxHeight) === 360`));
+  await reveal('.chat-compact');
+  await screenshot("preview-chat-compact-expanded.png");
+  await checkNarrowChat("expanded compact fits a 320-pixel phone");
+  await click('[data-action="chat-compact"]');
+  check("compact can be collapsed again", await evaluate(`${query('.chat-compact-body')} === null`));
+  await click('[data-action="chat-tools"]');
+  check("tool group expands only in the dark phone and keeps every call inspectable", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' .chat-tool-group .chat-tool-pill')}).length >= 2 && document.querySelectorAll('[data-phone="light"] .chat-tool-group .chat-tool-pill').length === 0 && ${query('[data-action="chat-tool:read"]')} !== null`));
+  await reveal('.chat-tool-group');
+  await screenshot("preview-chat-tools-expanded.png");
+  await checkNarrowChat("expanded tool group fits a 320-pixel phone");
+  await click('[data-action="chat-tool:read"]');
+  check("one tool opens its argument/output detail sheet", await evaluate(`${query('[role="dialog"][aria-label="工具详情"]')} !== null && ${query('.chat-tool-output')} !== null && ${query('[role="dialog"][aria-label="工具详情"]')}.textContent.includes('调用参数')`));
+  await screenshot("preview-chat-tool-detail.png");
+  await click('[data-action="close"]');
+  await click('[data-action="chat-tools"]');
+  check("tool group can be collapsed again", await evaluate(`document.querySelectorAll(${JSON.stringify(root + ' .chat-tool-group .chat-tool-pill')}).length === 0`));
+  await reveal('.markdown');
+  await screenshot("preview-chat-markdown.png");
+  const modelBefore = await text('[data-action="models"]');
+  await click('[data-action="models"]');
+  check("current-session model picker has no host-default override row", !(await text('[role="dialog"]')).includes("跟随电脑默认"));
+  await screenshot("preview-chat-models.png");
+  await click('[data-action="model-select:general"]');
+  check("model tap opens thinking-strength selection without applying it", (await text('[role="dialog"]')).includes("思考强度") && (await text('[role="dialog"]')).includes("模型默认") && await text('[data-action="models"]') === modelBefore);
+  await screenshot("preview-chat-thinking.png");
+  await click('[data-action="effort-select:high"]');
+  check("choosing strength commits model and effort together and closes the picker", await evaluate(`${query('[role="dialog"]')} === null`) && (await text('[data-action="models"]')).includes("gpt-5.4") && (await text('[data-action="models"]')).includes("high"));
+  await click('[data-action="permissions"]');
+  const permissionCopy = await text('[role="dialog"]');
+  await screenshot("preview-chat-permissions.png");
+  check("permission picker uses current localized presets", permissionCopy.includes("仅可查看") && permissionCopy.includes("工作区内修改") && permissionCopy.includes("完全权限") && !permissionCopy.includes("跟随电脑默认"));
+  await click('[data-action="close"]');
+  await click('[data-action="back"]');
+  await click('[data-action="new"]');
+  check("new conversation does not inherit compact or tool expansion", await evaluate(`${query('.chat-compact-body')} === null && document.querySelectorAll(${JSON.stringify(root + ' .chat-tool-group .chat-tool-pill')}).length === 0 && ${query('[aria-label="当前会话标题"]')}.textContent.includes('新会话')`));
+  await click('[data-action="models"]');
+  check("new-session model picker offers the host default", (await text('[role="dialog"]')).includes("跟随电脑默认"));
+  await click('[data-action="close"]');
+  await click('[data-action="permissions"]');
+  check("new-session permission picker offers the host default", (await text('[role="dialog"]')).includes("跟随电脑默认"));
+  await click('[data-action="close"]');
+  // Leave the exact original pair fixture in place for the activity/title checks.
+  await page("preview-chat.html");
+}
+
 try {
   let port;
   for (let attempt = 0; attempt < 150; attempt++) {
@@ -99,7 +171,7 @@ try {
   check("six attachment limit disables further selection", await evaluate(`${query('.attachment-count')}.textContent.includes('6/6') && ${query('.attachment-choice')}.disabled`));
   await click('[data-send]');
   check("attachment-only send creates message cards and clears drafts", await evaluate(`${query('.message.user')} !== null && document.querySelectorAll(${JSON.stringify(root + ' .message-attachment')}).length === 6 && ${query('.attachment-tile')} === null`));
-  await page("preview-chat.html");
+  await verifyChat();
   await click('[data-action="activity"]');
   check("activity list opens inside chat with idle state distinguished", (await text(".activity-content")).includes("当前空闲"));
   await screenshot("preview-activity.png");
@@ -201,6 +273,15 @@ try {
   check("activity scenario opens automatically in both themes", await evaluate('document.querySelectorAll(".activity-sheet").length === 2'));
   check("activity sheet fits inside phone and scrolls independently", await evaluate(`${query('.activity-sheet')}.getBoundingClientRect().bottom <= document.querySelector(${JSON.stringify(root)}).getBoundingClientRect().bottom + 1 && getComputedStyle(${query('.activity-content')}).overflowY === 'auto'`));
   await screenshot("preview-activity.png");
+  await page("preview-settings.html");
+  check("settings scenario opens automatically in both themes", await evaluate('document.querySelectorAll("[role=dialog]").length === 2 && document.querySelector("[role=dialog]").textContent.includes("新会话 Agent 预设")'));
+  await screenshot("preview-settings.png");
+  await send("Emulation.setDeviceMetricsOverride", { width: 440, height: 920, deviceScaleFactor: 1, mobile: false });
+  for (const [state, scheme] of [["connected", "dark"], ["connected", "light"], ["offline", "dark"], ["empty", "dark"], ["handshaking", "dark"]]) {
+    await page(`control-${state}-${scheme}.html`);
+    check(`${state}/${scheme} single-theme page renders`, await evaluate(`document.querySelectorAll('[data-phone]').length === 1 && document.querySelector('[data-phone]').dataset.phone === ${JSON.stringify(scheme)}`));
+    await screenshot(`shot-${state}-${scheme}.png`);
+  }
   check("no browser runtime exceptions", errors.length === 0);
   await writeFile(join(out, "verification.json"), JSON.stringify({ passed: checks.length, checks, errors }, null, 2));
   console.log(`Verified ${checks.length} browser/script checks.`);

@@ -71,7 +71,7 @@ export type ChatItem =
   | { kind: "user"; id: string; seq: number; time: number; text: string; truncated?: boolean; attachments?: ChatAttachmentView[] }
   | { kind: "assistant"; id: string; seq: number; time: number; text: string; truncated?: boolean }
   | ChatToolItem
-  | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn" }
+  | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn"; compaction?: { recordCount?: number; tokenCount?: number }; truncated?: boolean }
   | { kind: "unknown"; id: string; seq: number; time: number; eventType: string }
   | { kind: "deliverable"; id: string; seq: number; time: number; files: ChatDeliverableView[] };
 

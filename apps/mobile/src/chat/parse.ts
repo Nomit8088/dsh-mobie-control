@@ -546,6 +546,8 @@ export function assistantStreamText(stream: unknown): string {
 export interface CompactionSummaryInfo {
   text: string;
   shadowedSeqs: number[];
+  recordCount?: number;
+  tokenCount?: number;
 }
 
 /** Parse a `compaction/summary` payload for the replacement marker row. */
@@ -558,7 +560,10 @@ export function extractCompactionSummary(data: unknown): CompactionSummaryInfo {
     const seq = asNonNegativeInt(value);
     if (seq !== undefined) shadowedSeqs.push(seq);
   }
-  return { text, shadowedSeqs };
+  const tokenCount = asNonNegativeInt(record.shadowedTokenCount);
+  const recordCount = asArray(record.shadowedSeqs)?.every((value) => asNonNegativeInt(value) !== undefined)
+    ? new Set(shadowedSeqs).size : undefined;
+  return { text, shadowedSeqs, ...(recordCount === undefined ? {} : { recordCount }), ...(tokenCount === undefined ? {} : { tokenCount }) };
 }
 
 export interface TurnCoordinates {
