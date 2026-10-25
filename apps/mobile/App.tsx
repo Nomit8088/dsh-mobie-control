@@ -13,7 +13,7 @@
  *   Normal `dshmobile://pair/v1?...` QR links never trigger the self test.
  */
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
-import { ActivityIndicator, Alert, Animated, AppState, Easing, Linking, StyleSheet, Text, View } from "react-native";
+import { AccessibilityInfo, ActivityIndicator, Alert, Animated, AppState, Easing, Linking, StyleSheet, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import * as SplashScreen from "expo-splash-screen";
 
@@ -26,6 +26,7 @@ import { createAppStore, type AppStoreApi } from "./src/store/store.ts";
 import { AppNavigator } from "./src/screens/AppNavigator.tsx";
 import { ThemeProvider, useTheme } from "./src/theme/ThemeProvider.tsx";
 import { SplashAnimation } from "./src/ui/brand/SplashAnimation.tsx";
+import { SPLASH_MIN_VISIBLE_MS } from "./src/ui/brand/splash-timeline.ts";
 import { CODEX_COLORS } from "./src/ui/codex/palette.ts";
 
 /** Product name, shown on the boot shell and wherever the app names itself. */
@@ -34,66 +35,89 @@ const APP_NAME = "Cetus";
 const BOOT_BG = CODEX_COLORS.dark.bg;
 const BOOT_TEXT = CODEX_COLORS.dark.text;
 
-/**
- * Hold the native splash until our own startup overlay is on screen.
- *
- * Called at module scope on purpose: from inside a component or effect it can
- * run after Android has already dismissed the splash, which shows a black flash
- * before the first frame. `playSplash` below is the other half and guarantees a
- * matching dismissal, so the boot sequence can never wedge on this promise.
- */
+/** Hold the native window until a full-size JS overlay (or error shell) lays out. */
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
-/**
- * One playback of the startup animation, with the native splash dismissal it
- * owes. Split out of `App` so tapping "重试" re-mounts it and replays the whole
- * sequence from frame one, instead of resuming a half-faded overlay.
- *
- * `ready` arrives as a prop rather than from the zustand store: this overlay is
- * mounted above `AppStoreProvider` (it has to be, so a failing bootstrap still
- * gets the branded start), where `useAppStore` has no provider to read.
- */
-function BootSplash({ ready }: { ready: boolean }) {
-  const fade = useRef(new Animated.Value(1)).current;
-  const [settled, setSettled] = useState(false);
-  const [dismissed, setDismissed] = useState(false);
+function hideNativeSplash(): void {
+  // Reloads and unsupported hosts may have no native splash left to dismiss.
+  void SplashScreen.hideAsync().catch(() => undefined);
+}
 
-  const handleSettled = useCallback(() => setSettled(true), []);
+/**
+ * One bounded playback per boot attempt. App readiness never hides the native
+ * splash or restarts this component: the JS stage must actually be visible while
+ * its timeline runs. Slow initialization reveals the loading shell afterwards;
+ * startup errors bypass the minimum so the retry controls remain reachable.
+ */
+function BootSplash({ failed }: { failed: boolean }) {
+  const fade = useRef(new Animated.Value(1)).current;
+  const [laidOut, setLaidOut] = useState(false);
+  const [minimumElapsed, setMinimumElapsed] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
+  const [removed, setRemoved] = useState(false);
+  // Start conservatively until the system preference arrives.
+  const [reduceMotion, setReduceMotion] = useState(true);
+
+  const handleLayout = useCallback(() => {
+    hideNativeSplash();
+    setLaidOut(true);
+  }, []);
 
   useEffect(() => {
-    if (!ready || !settled) return;
-    // From here the overlay is decoration: the real UI is mounted underneath.
-    // Handing the native splash over at this exact moment is what keeps the
-    // crossfade seamless — the native window background is the same #000000.
-    SplashScreen.hide();
+    if (removed) return;
+    let active = true;
+    let changed = false;
+    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", (enabled) => {
+      changed = true;
+      if (active) setReduceMotion(enabled);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
+      if (active && !changed) setReduceMotion(enabled);
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, [removed]);
+
+  useEffect(() => {
+    if (!laidOut || removed) return;
+    const timer = setTimeout(() => setMinimumElapsed(true), SPLASH_MIN_VISIBLE_MS);
+    return () => clearTimeout(timer);
+  }, [laidOut, removed]);
+
+  useEffect(() => {
+    if (!laidOut || (!failed && !minimumElapsed) || removed) return;
     setDismissed(true);
-    Animated.timing(fade, {
+    if (reduceMotion || failed) {
+      setRemoved(true);
+      return;
+    }
+    const exit = Animated.timing(fade, {
       toValue: 0,
       duration: 260,
       easing: Easing.out(Easing.quad),
       useNativeDriver: true,
-    }).start();
-  }, [ready, settled, fade]);
+    });
+    exit.start(({ finished }) => {
+      if (finished) setRemoved(true);
+    });
+    return () => exit.stop();
+  }, [laidOut, failed, minimumElapsed, reduceMotion, removed, fade]);
 
+  if (removed) return null;
   return (
     <Animated.View
-      // `pointerEvents` flips to "none" as the fade starts so a slow device
-      // cannot trap the first tap inside a transparent full-screen layer.
+      onLayout={handleLayout}
       pointerEvents={dismissed ? "none" : "auto"}
-      style={[StyleSheet.absoluteFill, { opacity: fade }]}
+      style={[StyleSheet.absoluteFill, { backgroundColor: BOOT_BG, opacity: fade }]}
     >
-      <SplashAnimation onSettled={handleSettled} />
+      <SplashAnimation still={reduceMotion || !laidOut} />
     </Animated.View>
   );
 }
 
-/**
- * Monochrome boot stage shared by "initialising" and "failed".
- *
- * It stays transparent so the startup overlay painted on top of it is what the
- * user actually sees; once the overlay has faded the same #000000 shows through,
- * so the background reads as continuous in both directions.
- */
+/** Loading and retry UI revealed when the bounded startup overlay exits. */
 function BootStage({ children }: { children: ReactNode }) {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: BOOT_BG, padding: 24, gap: 16 }}>
@@ -106,19 +130,16 @@ export default function App() {
   const [deps, setDeps] = useState<AppDependencies | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [storeReady, setStoreReady] = useState(false);
+  const [storeBootFailed, setStoreBootFailed] = useState(false);
 
-  // The store has to exist before `AppStoreProvider` can hand it to the tree,
-  // but the startup overlay is mounted *beside* that provider — so its "ready"
-  // signal is observed here, directly, and passed down as a plain boolean.
   const store = useMemo(() => (deps === null ? null : createAppStore(deps)), [deps]);
 
   useEffect(() => {
     if (store === null) {
-      setStoreReady(false);
+      setStoreBootFailed(false);
       return;
     }
-    const sync = (): void => setStoreReady(store.getState().ready);
+    const sync = (): void => setStoreBootFailed(store.getState().bootError !== undefined);
     sync();
     return store.subscribe(sync);
   }, [store]);
@@ -139,28 +160,21 @@ export default function App() {
     };
   }, [attempt]);
 
-  if (deps === null) {
-    return (
-      <>
-        <BootShell error={error} onRetry={() => setAttempt((value) => value + 1)} />
-        {/* Mounted in the error state too, so a host that cannot be reached
-            still gets the branded startup instead of a bare spinner. */}
-        <BootSplash key={attempt} ready={false} />
-      </>
-    );
-  }
   return (
     <ErrorBoundary>
-      {/* P2: react-native-safe-area-context was removed because the Windows
-          260-char build path limit breaks its C++ codegen objects. Top insets
-          are approximated with StatusBar.currentHeight; real safe-area insets
-          are a P2+ follow-up. ⏳ */}
-      <View style={{ flex: 1 }}>
-        <ThemeProvider settingsStore={deps.settingsStore}>
-          <AppShell store={store!} />
-        </ThemeProvider>
-        {/* Rendered last so it paints above the mounted UI while it fades. */}
-        <BootSplash key={attempt} ready={storeReady} />
+      {/* Keep this root and overlay stable when dependencies become available. */}
+      <View style={{ flex: 1, backgroundColor: BOOT_BG }}>
+        {deps === null ? (
+          <BootShell error={error} onRetry={() => {
+            setError(null);
+            setAttempt((value) => value + 1);
+          }} />
+        ) : (
+          <ThemeProvider settingsStore={deps.settingsStore}>
+            <AppShell store={store!} />
+          </ThemeProvider>
+        )}
+        <BootSplash key={attempt} failed={error !== null || storeBootFailed} />
       </View>
     </ErrorBoundary>
   );
@@ -312,7 +326,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
   render(): ReactNode {
     if (this.state.message === null) return this.props.children;
     return (
-      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: BOOT_BG, padding: 24, gap: 12 }}>
+      <View onLayout={hideNativeSplash} style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: BOOT_BG, padding: 24, gap: 12 }}>
         <Text style={{ color: BOOT_TEXT, fontSize: 18, fontWeight: "600" }}>界面渲染出错</Text>
         <Text style={{ color: "#a1a1aa", fontSize: 14, textAlign: "center" }}>{this.state.message}</Text>
         <Text

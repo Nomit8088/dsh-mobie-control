@@ -57,6 +57,15 @@ node tools/ui-preview/verify.mjs
 
 同时更新 `shot-connected-dark.png`、`shot-connected-light.png`、`shot-offline-dark.png`、`shot-empty-dark.png`、`shot-handshaking-dark.png` 单主题截图。
 
+## 开屏动效预览
+
+```powershell
+node tools/ui-preview/splash.mjs
+node tools/ui-preview/verify-splash.mjs
+```
+
+使用 Node 24+。第一条生成可离线打开的 [开屏交互预览](./out/splash-preview.html)，支持播放、暂停、重播、拖动时间轴和减少动态效果；第二条使用本机 Edge/Chromium 验证过渡、窄屏、横屏和无障碍状态，并生成 [四阶段分镜图](./out/splash-storyboard.png)。两者复用 App 头像原始 PNG 和歌词插值表；HTML 是效果重绘，原生启动交接与自动退出由 App 生命周期测试和 Android 模拟器另行验证。生成目录保持 gitignore。
+
 ## 源码职责
 
 - [render.mjs](./render.mjs)：生成页面，整体布局、配置和导航交互。

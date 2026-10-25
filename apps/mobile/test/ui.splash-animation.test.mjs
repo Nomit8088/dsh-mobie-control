@@ -30,11 +30,199 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
+import ts from "typescript";
+import { SPLASH_MIN_VISIBLE_MS } from "../src/ui/brand/splash-timeline.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const componentPath = join(here, "..", "src", "ui", "brand", "SplashAnimation.tsx");
 const source = readFileSync(componentPath, "utf8");
 const brandDir = join(here, "..", "assets", "brand");
+const appSource = readFileSync(join(here, "..", "App.tsx"), "utf8");
+
+// Execute the real BootSplash function with a deterministic hook/effect clock.
+// This tests the lifecycle without introducing a React Native renderer dependency.
+function bootFixture() {
+  const boot = appSource.slice(appSource.indexOf("function BootSplash("), appSource.indexOf("function BootStage("));
+  const compiled = ts.transpileModule(boot, {
+    compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "element", target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const hooks = [];
+  const timers = new Map();
+  const exits = [];
+  let cursor = 0;
+  let dirty = true;
+  let output;
+  let pendingEffects = [];
+  let failed = false;
+  let clock = 0;
+  let nextTimer = 0;
+  let hidden = 0;
+  let removedListener = 0;
+  let motionListener;
+  let resolveMotion;
+  const motionQuery = new Promise((resolve) => { resolveMotion = resolve; });
+  const react = {
+    useRef(value) {
+      const index = cursor++;
+      return hooks[index] ??= { current: value };
+    },
+    useState(value) {
+      const index = cursor++;
+      const hook = hooks[index] ??= { value };
+      return [hook.value, (next) => {
+        if (hook.value !== next) { hook.value = next; dirty = true; }
+      }];
+    },
+    useCallback(callback) { cursor++; return callback; },
+    useEffect(effect, deps) {
+      const index = cursor++;
+      const previous = hooks[index];
+      if (previous && deps.every((dep, i) => Object.is(dep, previous.deps[i]))) return;
+      pendingEffects.push(() => {
+        previous?.cleanup?.();
+        hooks[index] = { deps, cleanup: effect() };
+      });
+    },
+  };
+  const element = (type, props, ...children) => ({ type, props, children });
+  const Animated = {
+    Value: class { constructor(value) { this.value = value; } },
+    View: "Animated.View",
+    timing(value, config) {
+      const exit = { config, stopped: false, start(callback) { this.callback = callback; }, stop() { this.stopped = true; } };
+      exits.push(exit);
+      return exit;
+    },
+  };
+  const AccessibilityInfo = {
+    isReduceMotionEnabled: () => motionQuery,
+    addEventListener(name, callback) {
+      assert.equal(name, "reduceMotionChanged");
+      motionListener = callback;
+      return { remove: () => { removedListener++; } };
+    },
+  };
+  const BootSplash = new Function(
+    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "BOOT_BG", "hideNativeSplash", "setTimeout", "clearTimeout", "SPLASH_MIN_VISIBLE_MS",
+    `${compiled}\nreturn BootSplash;`,
+  )(
+    ...Object.values(react), Animated, AccessibilityInfo, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", "#000000", () => { hidden++; },
+    (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + delay }); return id; },
+    (id) => timers.delete(id), SPLASH_MIN_VISIBLE_MS,
+  );
+  const flush = () => {
+    let renders = 0;
+    while (dirty) {
+      assert.ok(++renders < 20, "boot effects must settle");
+      dirty = false;
+      cursor = 0;
+      output = BootSplash({ failed });
+      const effects = pendingEffects;
+      pendingEffects = [];
+      effects.forEach((effect) => effect());
+    }
+    return output;
+  };
+  flush();
+  return {
+    get output() { return output; }, get hidden() { return hidden; }, get removedListener() { return removedListener; }, timers, exits,
+    layout() { output.props.onLayout(); flush(); },
+    async motion(enabled) { resolveMotion(enabled); await Promise.resolve(); flush(); },
+    motionChanged(enabled) { motionListener(enabled); flush(); },
+    fail() { failed = true; dirty = true; flush(); },
+    advance(ms) {
+      clock += ms;
+      for (const [id, timer] of timers) {
+        if (timer.at <= clock) { timers.delete(id); timer.callback(); }
+      }
+      flush();
+    },
+    finishFade() { exits.at(-1).callback({ finished: true }); flush(); },
+    unmount() { hooks.forEach((hook) => hook?.cleanup?.()); },
+  };
+}
+
+test("native splash hands off on layout and the visible timeline lasts 3.5 seconds", async () => {
+  assert.match(appSource, /import \{ SPLASH_MIN_VISIBLE_MS \} from "\.\/src\/ui\/brand\/splash-timeline\.ts"/);
+  assert.equal(SPLASH_MIN_VISIBLE_MS, 3500);
+  const boot = bootFixture();
+  await boot.motion(false);
+  assert.equal(boot.hidden, 0);
+  assert.equal(boot.timers.size, 0, "time behind the native window must not consume playback");
+  boot.layout();
+  assert.equal(boot.hidden, 1);
+  assert.equal(boot.output.children[0].props.still, false);
+  boot.advance(3499);
+  assert.equal(boot.exits.length, 0);
+  boot.layout();
+  assert.equal(boot.timers.size, 1, "repeat layouts do not restart the timeline");
+  boot.advance(1);
+  assert.equal(boot.exits.length, 1);
+  assert.equal(boot.exits[0].config.duration, 260);
+  assert.equal(boot.output.props.pointerEvents, "none");
+  boot.finishFade();
+  assert.equal(boot.output, null, "the finished overlay and its animation loops unmount");
+  assert.equal(boot.removedListener, 1);
+  boot.unmount();
+});
+
+test("startup failures bypass the minimum and cancel pending playback", async () => {
+  const boot = bootFixture();
+  await boot.motion(false);
+  boot.layout();
+  boot.fail();
+  assert.equal(boot.output, null);
+  assert.equal(boot.timers.size, 0);
+  assert.equal(boot.exits.length, 0, "retry controls are exposed immediately");
+  boot.unmount();
+  const early = bootFixture();
+  early.fail();
+  assert.notEqual(early.output, null, "keep a laid-out surface for the native handoff");
+  early.layout();
+  assert.equal(early.hidden, 1);
+  assert.equal(early.output, null);
+  early.unmount();
+});
+
+test("system reduced motion shows still art and exits without a fade", async () => {
+  const boot = bootFixture();
+  await boot.motion(true);
+  boot.layout();
+  assert.equal(boot.output.children[0].props.still, true);
+  boot.advance(3500);
+  assert.equal(boot.output, null, "still mode does not depend on onSettled firing");
+  assert.equal(boot.exits.length, 0);
+  boot.unmount();
+  const changed = bootFixture();
+  changed.motionChanged(true);
+  await changed.motion(false);
+  changed.layout();
+  assert.equal(changed.output.children[0].props.still, true, "a stale initial query cannot override a live preference event");
+  changed.unmount();
+});
+
+test("live reduced motion changes stop the exit and early unmount clears the clock", async () => {
+  const boot = bootFixture();
+  await boot.motion(false);
+  boot.layout();
+  boot.advance(3500);
+  boot.motionChanged(true);
+  assert.equal(boot.output, null);
+  assert.equal(boot.exits[0].stopped, true);
+  boot.unmount();
+  const early = bootFixture();
+  early.layout();
+  early.unmount();
+  assert.equal(early.timers.size, 0);
+  assert.equal(early.removedListener, 1);
+});
+
+test("dependency readiness keeps one overlay and render errors release the native window", () => {
+  assert.equal([...appSource.matchAll(/<BootSplash\b/g)].length, 1);
+  assert.match(appSource, /<BootSplash key=\{attempt\} failed=\{error !== null \|\| storeBootFailed\}/);
+  assert.doesNotMatch(appSource, /ready=\{storeReady\}|ready=\{false\}/);
+  assert.match(appSource.slice(appSource.indexOf("class ErrorBoundary")), /onLayout=\{hideNativeSplash\}/);
+});
 
 /* -------------------------------------------------------------------------- */
 /* A minimal 8-bit RGBA PNG reader                                            */
@@ -190,8 +378,9 @@ test("the module's only bare imports are react and react-native", () => {
     [
       "../../../assets/brand/whale-maid-closed.png",
       "../../../assets/brand/whale-maid.png",
+      "./SplashPerformance.tsx",
     ],
-    "the settled character and the closed frame are the two required assets",
+    "the character assets and local performance component are the only relative imports",
   );
   // The abandoned scaled-overlay design must not come back: no eye crop, no scaleY.
   assert.doesNotMatch(source, /whale-maid-eyes/, "the retired overlay asset is not referenced");

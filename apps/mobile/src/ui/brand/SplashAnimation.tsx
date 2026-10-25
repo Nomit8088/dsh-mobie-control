@@ -1,11 +1,10 @@
 /**
  * Cetus startup (splash) stage: the whale-maid enters, then lives.
  *
- * The shape of the animation is deliberately austere. The user picked three
- * beats and nothing else — 登场 + 呼吸 + 眨眼 (entrance, breathe, blink) — so
- * there are no particles, no halo, no hair or bow secondary motion. The stage is
- * near-empty black and the character is the only thing on it, which is what makes
- * a startup screen read as "a product is thinking" instead of "a page is loading".
+ * The entrance, breathe and blink below preserve the original raster artwork.
+ * SplashPerformance adds a gentle singing sway and two speech layers, sharing
+ * timing with the standalone preview through splash-timeline.ts. The stage stays
+ * black and spacious, with neutral chat bubbles matching the app's palette.
  *
  * Timeline:
  *
@@ -57,6 +56,7 @@ import { Animated, Easing, Image, StyleSheet, View, useWindowDimensions } from "
 
 import whaleMaid from "../../../assets/brand/whale-maid.png";
 import whaleMaidClosed from "../../../assets/brand/whale-maid-closed.png";
+import { SplashPerformance } from "./SplashPerformance.tsx";
 
 export interface SplashAnimationProps {
   /**
@@ -490,6 +490,7 @@ export function SplashAnimation({ still = false, onSettled }: SplashAnimationPro
   // re-renders — this is the one input that must not be stale.
   const { width, height } = useWindowDimensions();
   const box = Math.min(width, height) * CHARACTER_SCALE;
+  const fittedBox = Math.min(box, Math.max(80, height - 192));
 
   const entrance = useRef(new Animated.Value(still ? 1 : 0)).current;
   const breathe = useRef(new Animated.Value(0)).current;
@@ -527,10 +528,11 @@ export function SplashAnimation({ still = false, onSettled }: SplashAnimationPro
       Animated.sequence(
         breatheKeyframes().map((stage) =>
           Animated.timing(breathe, {
-            toValue: stage.toValue,
+            toValue: (stage.toValue - 1) / BREATHE_AMPLITUDE,
             duration: stage.duration,
             easing: easingOf(stage),
             useNativeDriver: true,
+            isInteraction: false,
           }),
         ),
       ),
@@ -674,7 +676,8 @@ export function SplashAnimation({ still = false, onSettled }: SplashAnimationPro
       importantForAccessibility="no-hide-descendants"
       pointerEvents="none"
     >
-      <Animated.View style={[styles.box, { width: box, height: box }, entranceStyle]}>
+      <SplashPerformance still={still} size={fittedBox}>
+      <Animated.View style={[styles.box, entranceStyle]}>
         {/* The character and the blink share ONE breathe node, so the cross-fade can
             never drift against it: both layers are scaled by the same value because
             both are inside it.
@@ -705,6 +708,7 @@ export function SplashAnimation({ still = false, onSettled }: SplashAnimationPro
           </Animated.View>
         </Animated.View>
       </Animated.View>
+      </SplashPerformance>
     </View>
   );
 }
