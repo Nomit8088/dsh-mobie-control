@@ -6,6 +6,49 @@
 
 ---
 
+## 2026-10-25 · 发布 Cetus 0.5.0（versionCode 5）：会话可读性 + 网关绑定同步修复
+
+- 触发：用户「完成后提交并 push（按作用拆分 commit），并且打一个新的 apk 包推送上去网关」。
+- **版本**：`0.5.0` / **versionCode 5**（上一版 0.4.0 / vc4）。清单按「**严格更高** versionCode 判定」，
+  故必须递增。
+- **内容**（本轮两个提交 + 上一轮一个提交）：
+  - `feat(mobile)`：回答按 Markdown 渲染；连续工具调用合并为可折叠「工具组」；compact 标记默认一行
+    可展开（详见上一条）。
+  - `fix(bridge)`：握手后新配对的手机连不上公网中继（`unknown-binding`）——电脑侧在配对/吊销后
+    主动推送绑定快照（详见下一条）。
+  - `fix(mobile)`：设置页设备工具授权「点了没反应」——补齐被丢弃的 toast 渲染（更早一条）。
+- **构建（✅实测）**：`:app:assembleRelease` **BUILD SUCCESSFUL（5m16s）** → **89.3 MB**
+  （93,630,979 B，`sha256 32f99875…`）；`aapt2 dump badging` 实测
+  `versionCode='5' versionName='0.5.0'`，`REQUEST_INSTALL_PACKAGES` 已打进包；
+  `apksigner` 实测签名证书 `SHA-256 8b57bfda…` —— 与 0.2.0/0.3.0/0.4.0 **同一把 release key**，
+  故支持**原地覆盖升级**（无需卸载重装、不需重新配对）。
+- **prebuild 事实修正（对 0.4.0 那条的补充）**：0.4.0 记录说「`app.json` 与生成的
+  `apps/mobile/android/app/build.gradle` 两处都要改」。本次实测**不必手改 build.gradle**：
+  `android/` 是 gitignore 的生成目录，`npx expo prebuild --platform android` 会 **Clearing android →
+  重新生成**，`versionCode`/`versionName` 直接从 `app.json` 生成（本次生成结果即 `5` / `0.5.0`）。
+  只有当**跳过 prebuild、复用已存在的 `android/`** 时，才需要手改那两行——0.4.0 的写法在那种路径下成立。
+- **发布（✅离线验签 + 独立复验实测）**：`publish.mjs` 用 `aapt2` 从 APK 读真实 versionCode →
+  `sha256 32f99875…`、清单 **535 B**（`sha256 d4f4365c…`）、自验通过。随后**独立复验 11 项全过**
+  （复用 App 编译进去的同一份 `verifyApkUpdate` 与同一把 pin 公钥）：
+  签名 `{ok:true}`；vc4 手机 `{ok:true}`（会提示更新）；vc5 手机 `not-newer`（不会重复提示）；
+  篡改 `fileUrl` → `signature`（通道确实被认证）；落盘 APK 的 `sizeBytes`/`sha256` 与清单一致。
+- **产物**：`dist/updates/{dsh-mobile-5.apk, manifest}`（`dist/` 已 gitignore）；交付副本
+  `D:\dev\agent_dev\dsh-mobile-release\dsh-mobile-0.5.0-vc5.apk`。
+- **上传到网关（⏳ 未完成 —— 缺凭据，不是代码问题）**：生产机 `114.132.184.78` 的发布目录是
+  `/opt/dsh-gateway/data/updates/`，管理面只在 loopback `127.0.0.1:8444`，跨机发布**必须**
+  先开 `ssh -L 8444:127.0.0.1:8444 <user>@<gw>` 隧道并读取服务器上的 `admin.token`。
+  本次执行环境**没有任何 SSH 私钥/代理**（`~/.ssh` 仅 `known_hosts`；端口 22 可达但
+  `Permission denied (publickey,password)`），也没有 `DSH_GATEWAY_ADMIN_TOKEN`，因此这一步**未执行**。
+  未上传 = 手机的更新入口仍指向 vc4；不影响已构建的 APK 与清单本身（离线验签已通过）。
+  补齐凭据后按「**先 APK 后 manifest**」上传即可，或直接用 `tools/release/upload.mjs`
+  （`--apk dist/updates/dsh-mobile-5.apk --manifest dist/updates/manifest`）。
+- **回归**：全量 mobile 614、bridge 248、protocol 29、gateway 70、release 39，全部 **0 fail**；
+  `tsc -p apps/mobile/tsconfig.json` 与根 `tsc -p tsconfig.base.json` 均 **0**。
+- **手机操作**：设置 → 应用更新 → 检查更新 → 下载 → 系统安装器确认 → 覆盖安装。
+  **本轮未做真机安装验收**（与上一条相同的 ⏳ 项）。
+
+---
+
 ## 2026-10-25 · 会话页可读性：回答按 Markdown 渲染，工具调用与 compact 默认折叠
 
 - 现象：会话里回答的 Markdown 是**原样文字**（标题、列表、表格、粗斜体都不成形）；一个长回合里几十条
