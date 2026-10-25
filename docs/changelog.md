@@ -34,14 +34,25 @@
   篡改 `fileUrl` → `signature`（通道确实被认证）；落盘 APK 的 `sizeBytes`/`sha256` 与清单一致。
 - **产物**：`dist/updates/{dsh-mobile-5.apk, manifest}`（`dist/` 已 gitignore）；交付副本
   `D:\dev\agent_dev\dsh-mobile-release\dsh-mobile-0.5.0-vc5.apk`。
-- **上传到网关（⏳ 未完成 —— 缺凭据，不是代码问题）**：生产机 `114.132.184.78` 的发布目录是
-  `/opt/dsh-gateway/data/updates/`，管理面只在 loopback `127.0.0.1:8444`，跨机发布**必须**
-  先开 `ssh -L 8444:127.0.0.1:8444 <user>@<gw>` 隧道并读取服务器上的 `admin.token`。
-  本次执行环境**没有任何 SSH 私钥/代理**（`~/.ssh` 仅 `known_hosts`；端口 22 可达但
-  `Permission denied (publickey,password)`），也没有 `DSH_GATEWAY_ADMIN_TOKEN`，因此这一步**未执行**。
-  未上传 = 手机的更新入口仍指向 vc4；不影响已构建的 APK 与清单本身（离线验签已通过）。
-  补齐凭据后按「**先 APK 后 manifest**」上传即可，或直接用 `tools/release/upload.mjs`
-  （`--apk dist/updates/dsh-mobile-5.apk --manifest dist/updates/manifest`）。
+- **上传到网关（✅已上传并公网端到端实测；本条初稿曾记为 ⏳，已按实测更正）**：生产机
+  `114.132.184.78` 的发布目录是 `/opt/dsh-gateway/data/updates/`，管理面只在 loopback
+  `127.0.0.1:8444`，所以跨机发布必须能登到那台机器。**第一次尝试时确实缺凭据**：本机 `~/.ssh` 只有
+  `known_hosts`、没有私钥也没有 agent，端口 22 可达但 `Permission denied (publickey,password)`，
+  也没有 `DSH_GATEWAY_ADMIN_TOKEN`。**随后 `git fetch` 发现远端多了一条
+  `3a690d7 chore(tools): track remote-ops scripts, credentials read from the environment`**
+  —— 它把运维脚本（含 `tools/remote.mjs` 的 SSH 通道）纳入版本控制，凭据改为从环境读取（该提交明确
+  记录了「私钥库私有、保留回退值是有意决定」及其历史不可撤除的后果）。rebase 到该提交后即可登录，
+  上传按**管理面两步序列**完成（不是 `scp`，因此受全部校验）：
+  - `stage`（body = APK 原始字节）→ `{"artifact":"dsh-mobile-5.apk","sha256":"32f99875…",
+    "sizeBytes":93630979,"alreadyPresent":false}`；上传后先在服务器 `sha256sum` 对账，字节一致。
+  - `activate`（body = 清单原始字节）→ `{"ok":true,"versionCode":5,"versionName":"0.5.0",
+    "previousVersionCode":4,…}`；`/admin/updates` 读回 `live` 为 vc5 / `dsh-mobile-5.apk` / 同一 sha256。
+  - 服务器上的 `/tmp` 暂存副本已删除；无需重启 Gateway（manifest 每次请求现读）。
+- **公网端到端验证（✅实测，从发布机走 `https://114.132.184.78:8443`，与手机同路径）**：
+  清单 200，且与本地签名件**逐字节相同**（`sha256 d4f4365c…`）；用**编进 App 的公钥**复验
+  vc4 → `{ok:true}`、vc5 → `not-newer`；APK 下载 200 / **93,630,979 B** /
+  `content-type: application/vnd.android.package-archive`，**sha256 与清单一致**（89.3 MB，155 s）；
+  不存在的文件名 → 404。**唯一剩余 ⏳**：真机安装验收（见下）。
 - **回归**：全量 mobile 614、bridge 248、protocol 29、gateway 70、release 39，全部 **0 fail**；
   `tsc -p apps/mobile/tsconfig.json` 与根 `tsc -p tsconfig.base.json` 均 **0**。
 - **手机操作**：设置 → 应用更新 → 检查更新 → 下载 → 系统安装器确认 → 覆盖安装。
