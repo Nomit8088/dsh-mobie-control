@@ -46,6 +46,32 @@ export declare class GatewayUplinkClient {
     start(): void;
     private connect;
     close(): void;
+    /**
+     * Compose the current binding snapshot for the gateway. Shared by the
+     * handshake reply (a gateway-initiated `auth/sync req`) and by pushes after a
+     * local change, so both paths can never drift apart.
+     */
+    private buildSyncFrame;
+    /**
+     * Send the current binding snapshot. The gateway's `auth/sync res` handler is
+     * stateless — it registers/upserts whatever it is given and revokes whatever
+     * is listed — so sending it outside the handshake is valid.
+     */
+    private sendSync;
+    /**
+     * Push a fresh binding snapshot after the durable binding set changed: a phone
+     * claimed a pairing code, or a binding/device was revoked.
+     *
+     * The gateway asks for `auth/sync` exactly once per uplink handshake, so
+     * without this a binding created while the uplink stays connected would remain
+     * unknown to the gateway and every relay dial would fail with
+     * `unknown-binding` until the uplink happened to reconnect.
+     *
+     * Safe to call at any time: when the uplink is down, or the handshake's
+     * `auth/sync req` has not arrived yet, the next handshake sends a full
+     * snapshot anyway, so there is nothing to push.
+     */
+    notifyBindingsChanged(): void;
     isUplinkConnected(): boolean;
     /**
      * Operator-facing uplink state for the bridge admin surface. Never includes

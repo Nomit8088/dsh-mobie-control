@@ -6,6 +6,49 @@
 
 ---
 
+## 2026-10-25 · 修复：uplink 握手之后新配对的手机连不上公网中继（`unknown-binding`）
+
+- 现象（用户报告）：电脑侧 `gateway.connected=true, authSynced=true`、网关 `/health` 显示 `uplinks=2`，
+  但手机切蜂窝走中继报 `transport/closed: unknown-binding`；在局域网内重新扫码配对出新绑定时必现。
+- 根因（源码确认）：网关只在 uplink 握手成功后**发一次** `auth/sync req`
+  （`packages/gateway/src/uplink.ts:149`），电脑回一次**当时**的绑定快照并置 `authSynced`，
+  之后新产生的 binding 不再上报。手机连中继时网关按 `bindingId` 查库
+  （`packages/gateway/src/connect.ts:108-112`），查不到即 `4003 unknown-binding`。
+  因此「在握手之后完成的配对」必须等 uplink 重连才可能连上。
+- 修复（A 方案：电脑侧主动推送）：`gateway-uplink.ts` 抽出 `buildSyncFrame()` / `sendSync()`，
+  并新增公开 `notifyBindingsChanged()`，仅在 `connected && authSynced` 时推送，否则交给下一次握手的
+  全量同步；网关的 `auth/sync res` 处理本身是幂等 upsert/revoke，不要求先收到 `req`
+  （`packages/gateway/src/uplink.ts:153-181`）。`bridge.ts` 在**非重复**配对 claim 之后、
+  以及 admin 吊销产生变更之后调用它。
+- 验证：新增 `packages/dsh-mobile-bridge/test/gateway-uplink-sync-push.test.mjs`
+  （推送内容、每次推送重新取快照、未同步/断线/关闭中为 no-op、吊销列表随帧上报）；
+  另加 `packages/dsh-mobile-bridge/test/bridge-gateway-sync-hooks.test.mjs`，用最小 `Bridge` 桩驱动
+  `handlePairClaim` / `adminRevoke` 真实入口，保证两处调用点被删除时测试会失败
+  （只覆盖 client 方法时，删掉调用点整套测试仍然全绿——独立验证时实测过）。
+  `npm run test:unit` 238/238、`npm run typecheck` 0 error、`pnpm --filter @dsh-mobile/bridge build` 通过。
+- 追加（独立验证发现的三个残留，同一根因的收尾）：
+  - 新增 `packages/dsh-mobile-bridge/src/sync-bindings.ts`（纯函数 `buildSyncBindings`）承载"网关绑定快照"
+    的投影；device 记录缺失的 binding 依然被排除（没有设备公钥就无法验签），但**改为显式告警**，
+    不再静默丢弃。
+  - 推送改由显式 `bindingsChanged` 标志驱动：重复吊销同一 binding 不再重复 `authEpoch += 1`、不再重复推送
+    （该 binding 仍列在帧与返回值里，保证网关幂等收敛）；另外 `auth/sync` 只承载绑定集合，
+    所以"仅吊销 device 行、无任何绑定变化"时没有可传播内容，不再发无意义推送。
+  - 测试：新增 `test/sync-bindings.test.mjs`（投影规则：正常 / 空 store / device 缺失或为 `null` 被排除并上报 /
+    已吊销保留），并补三条 hook 行为测试（重复吊销只推一次、无活动绑定的 device 吊销不推、
+    device 缺失时确实写入 warn 日志），使"删掉推送调用点、短路条件或告警"都会让测试变红。
+    `npm run test:unit` 248/248。
+  - 最后一层：把 `start()` 里内联的 uplink 构造抽成 `createGatewayUplink()`，测试可直接驱动
+    `client.options.getSyncBindings()`；这样"调用点被改回内联投影、把 warning 丢掉"同样会让测试变红
+    （此前只有 seam 方法本身被测，调用点连线没有）。
+  - 独立验证追加发现并已修：device 记录为 `null`（手改/损坏的 store，`BridgeStore.load` 只校验 version）
+    必须与"缺失"同等处理。旧内联实现是真值判断，新投影一度只判 `undefined` 会抛 TypeError，已改回
+    `if (!device)`；调用点抽成具名 `gatewaySyncBindings()` 以便测试断言 warn 日志。
+- 生效条件：profile 无热加载，需**重启 DSH** 才会加载新的 `lib/`。
+- 现场处置（救急，非正常流程）：修复生效前用 `ss -K` 踢掉 8443 上已建立的 uplink 连接，
+  电脑自动重连并重新全量同步，网关随即拿到两个 binding；不写进部署流程。
+
+---
+
 ## 2026-10-24 · 修复：设备工具授权「点了没反应」——toast 写进 store 却没人画
 
 - 现象（用户报告）：设置页 设备工具授权 里点 授权，四个授权按钮加下面两个文件夹按钮会**一起灰一下**，

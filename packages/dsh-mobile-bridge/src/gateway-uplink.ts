@@ -205,23 +205,7 @@ export class GatewayUplinkClient {
           const frame = JSON.parse(text);
 
           if (frame.t === "auth/sync" && frame.op === "req") {
-            const bindings = this.options.getSyncBindings();
-            const revokedBindings = this.options.getRevokedBindingIds?.() ?? bindings.filter((b) => b.revokedAt).map((b) => b.bindingId);
-            const authEpoch = this.options.hostAuthEpoch?.()
-              ?? bindings.reduce((max, item) => Math.max(max, item.authEpoch ?? 1), 1);
-            const res: AuthSyncResFrame = {
-              t: "auth/sync",
-              op: "res",
-              hostId: this.options.transport.hostId,
-              authEpoch,
-              bindings,
-              revokedBindings,
-            };
-            ws.send(JSON.stringify(res));
-            this.authSynced = true;
-            this.enrollConsumed = true;
-            this.reconnectAttempt = 0;
-            this.log("info", `synchronized ${bindings.length} bindings with gateway`);
+            this.sendSync("handshake");
             return;
           }
 
@@ -369,6 +353,66 @@ export class GatewayUplinkClient {
       }
       this.ws = null;
     }
+  }
+
+  /**
+   * Compose the current binding snapshot for the gateway. Shared by the
+   * handshake reply (a gateway-initiated `auth/sync req`) and by pushes after a
+   * local change, so both paths can never drift apart.
+   */
+  private buildSyncFrame(): AuthSyncResFrame {
+    const bindings = this.options.getSyncBindings();
+    const revokedBindings = this.options.getRevokedBindingIds?.() ?? bindings.filter((b) => b.revokedAt).map((b) => b.bindingId);
+    const authEpoch = this.options.hostAuthEpoch?.()
+      ?? bindings.reduce((max, item) => Math.max(max, item.authEpoch ?? 1), 1);
+    return {
+      t: "auth/sync",
+      op: "res",
+      hostId: this.options.transport.hostId,
+      authEpoch,
+      bindings,
+      revokedBindings,
+    };
+  }
+
+  /**
+   * Send the current binding snapshot. The gateway's `auth/sync res` handler is
+   * stateless — it registers/upserts whatever it is given and revokes whatever
+   * is listed — so sending it outside the handshake is valid.
+   */
+  private sendSync(reason: "handshake" | "bindings-changed"): boolean {
+    const ws = this.ws;
+    if (this.isDisposed || ws === null || ws.readyState !== 1) return false;
+    const res = this.buildSyncFrame();
+    ws.send(JSON.stringify(res));
+    this.authSynced = true;
+    this.enrollConsumed = true;
+    this.reconnectAttempt = 0;
+    this.log(
+      "info",
+      reason === "handshake"
+        ? `synchronized ${res.bindings.length} bindings with gateway`
+        : `pushed ${res.bindings.length} bindings to gateway (bindings changed)`,
+    );
+    return true;
+  }
+
+  /**
+   * Push a fresh binding snapshot after the durable binding set changed: a phone
+   * claimed a pairing code, or a binding/device was revoked.
+   *
+   * The gateway asks for `auth/sync` exactly once per uplink handshake, so
+   * without this a binding created while the uplink stays connected would remain
+   * unknown to the gateway and every relay dial would fail with
+   * `unknown-binding` until the uplink happened to reconnect.
+   *
+   * Safe to call at any time: when the uplink is down, or the handshake's
+   * `auth/sync req` has not arrived yet, the next handshake sends a full
+   * snapshot anyway, so there is nothing to push.
+   */
+  notifyBindingsChanged(): void {
+    if (!this.isConnected || !this.authSynced) return;
+    this.sendSync("bindings-changed");
   }
 
   isUplinkConnected(): boolean {

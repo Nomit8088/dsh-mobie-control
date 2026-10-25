@@ -96,6 +96,16 @@ export declare class Bridge {
     constructor(ctx: BridgeContext, config: BridgeConfig);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
+    /**
+     * Build the gateway uplink for the current config, or `undefined` when the
+     * uplink is disabled or incompletely configured.
+     *
+     * Split out of `start()` so the wiring is reachable from tests without opening
+     * a socket: constructing the client has no side effects, and a test can assert
+     * that `getSyncBindings` really reaches `gatewaySyncBindings()` (and therefore
+     * the "never silent" warning) instead of merely that the seam method works.
+     */
+    private createGatewayUplink;
     private initializeStore;
     private startOwnerWithRetry;
     private issuePairing;
@@ -156,6 +166,13 @@ export declare class Bridge {
     private adminInfo;
     private adminNewPairing;
     private adminBindings;
+    /**
+     * The gateway's view of the local bindings. A binding whose device record is
+     * missing (or corrupted) can never authenticate, so it is left out of the
+     * snapshot — but never silently, or the phone only reports `unknown-binding`
+     * while the host log says nothing at all.
+     */
+    private gatewaySyncBindings;
     private adminRevoke;
     private log;
     /**

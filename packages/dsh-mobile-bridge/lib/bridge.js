@@ -26,6 +26,7 @@ import { SessionService } from "./sessions.js";
 import { ControlSettingsService } from "./control-settings.js";
 import { WorkspaceService } from "./workspaces.js";
 import { BridgeStore, identityFromStored, newStoreData } from "./store.js";
+import { buildSyncBindings } from "./sync-bindings.js";
 import { generateTlsMaterial, localLanAddresses, pickLanAddress, validateTlsMaterial } from "./tls.js";
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
@@ -658,50 +659,43 @@ export class Bridge {
                     " is empty; the uplink will not start (copy the gateway's worker.credential and pin into the bridge config).");
             }
         }
-        if (this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin && this.transport) {
-            this.gatewayUplink = new GatewayUplinkClient({
-                gatewayUrl: this.config.gatewayUrl,
-                gatewayPin: this.config.gatewayPin,
-                workerCredential: this.config.gatewayWorkerCredential,
-                enrollCode: this.config.gatewayEnrollCode,
-                transport: this.transport,
-                getSyncBindings: () => {
-                    const data = this.store?.current;
-                    if (!data)
-                        return [];
-                    const out = [];
-                    for (const b of Object.values(data.bindings)) {
-                        const dev = data.devices[b.deviceId];
-                        if (dev) {
-                            out.push({
-                                bindingId: b.bindingId,
-                                deviceId: b.deviceId,
-                                devicePubKey: dev.publicKey,
-                                deviceName: dev.name ?? undefined,
-                                role: "operator",
-                                authEpoch: b.authEpoch,
-                                revokedAt: b.revokedAt,
-                            });
-                        }
-                    }
-                    return out;
-                },
-                getRevokedBindingIds: () => {
-                    const data = this.store?.current;
-                    if (!data)
-                        return [];
-                    return Object.values(data.bindings).filter((b) => b.revokedAt !== undefined).map((b) => b.bindingId);
-                },
-                hostAuthEpoch: () => {
-                    const data = this.store?.current;
-                    if (!data)
-                        return 1;
-                    return Object.values(data.bindings).reduce((max, b) => Math.max(max, b.authEpoch), 1);
-                },
-                log: (level, msg) => this.log(level, msg),
-            });
-            this.gatewayUplink.start();
+        this.gatewayUplink = this.createGatewayUplink();
+        this.gatewayUplink?.start();
+    }
+    /**
+     * Build the gateway uplink for the current config, or `undefined` when the
+     * uplink is disabled or incompletely configured.
+     *
+     * Split out of `start()` so the wiring is reachable from tests without opening
+     * a socket: constructing the client has no side effects, and a test can assert
+     * that `getSyncBindings` really reaches `gatewaySyncBindings()` (and therefore
+     * the "never silent" warning) instead of merely that the seam method works.
+     */
+    createGatewayUplink() {
+        if (!(this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin && this.transport)) {
+            return undefined;
         }
+        return new GatewayUplinkClient({
+            gatewayUrl: this.config.gatewayUrl,
+            gatewayPin: this.config.gatewayPin,
+            workerCredential: this.config.gatewayWorkerCredential,
+            enrollCode: this.config.gatewayEnrollCode,
+            transport: this.transport,
+            getSyncBindings: () => this.gatewaySyncBindings(),
+            getRevokedBindingIds: () => {
+                const data = this.store?.current;
+                if (!data)
+                    return [];
+                return Object.values(data.bindings).filter((b) => b.revokedAt !== undefined).map((b) => b.bindingId);
+            },
+            hostAuthEpoch: () => {
+                const data = this.store?.current;
+                if (!data)
+                    return 1;
+                return Object.values(data.bindings).reduce((max, b) => Math.max(max, b.authEpoch), 1);
+            },
+            log: (level, msg) => this.log(level, msg),
+        });
     }
     async initializeStore() {
         await mkdir(this.dataDir, { recursive: true });
@@ -804,6 +798,11 @@ export class Bridge {
         if (this.pairing === undefined)
             throw new BridgeError("internal/bridge-error", "pairing manager not ready");
         const result = await this.pairing.claim(claim, remoteIp);
+        // A new binding has to reach the gateway right away: `auth/sync` is otherwise
+        // only answered during the uplink handshake, and a relay dial for a binding
+        // the gateway has never seen is rejected with `unknown-binding`.
+        if (!result.duplicate)
+            this.gatewayUplink?.notifyBindingsChanged();
         const announcedWss = reqHost ? `wss://${reqHost}/mobile/v1` : this.wsUrl;
         return {
             host: result.host,
@@ -1292,6 +1291,17 @@ export class Bridge {
             }),
         };
     }
+    /**
+     * The gateway's view of the local bindings. A binding whose device record is
+     * missing (or corrupted) can never authenticate, so it is left out of the
+     * snapshot — but never silently, or the phone only reports `unknown-binding`
+     * while the host log says nothing at all.
+     */
+    gatewaySyncBindings() {
+        return buildSyncBindings(this.store?.current, (bindingId, deviceId) => {
+            this.log("warn", "binding " + bindingId + " has no device record for " + deviceId + "; excluded from the gateway sync");
+        });
+    }
     async adminRevoke(input) {
         const body = asObject(input);
         const bindingId = optionalString(body, "bindingId");
@@ -1308,15 +1318,23 @@ export class Bridge {
         const revokedBindings = [];
         const revokedDevices = [];
         const revokedEpochs = new Map();
+        let bindingsChanged = false;
         await store.mutate((state) => {
             if (bindingId !== undefined) {
                 const binding = state.bindings[bindingId];
                 if (binding === undefined)
                     throw new BridgeError("auth/unknown-binding");
-                binding.revokedAt = nowMs();
-                binding.authEpoch += 1;
+                // An already-revoked binding is re-reported so a gateway that missed the
+                // earlier revoke still converges (its revoke is idempotent), but it is
+                // not a change: bumping the epoch again would invalidate live leases for
+                // nothing and push an identical snapshot.
+                if (binding.revokedAt === undefined) {
+                    binding.revokedAt = nowMs();
+                    binding.authEpoch += 1;
+                    revokedEpochs.set(bindingId, binding.authEpoch);
+                    bindingsChanged = true;
+                }
                 revokedBindings.push(bindingId);
-                revokedEpochs.set(bindingId, binding.authEpoch);
             }
             if (deviceId !== undefined) {
                 const device = state.devices[deviceId];
@@ -1331,9 +1349,17 @@ export class Bridge {
                     binding.authEpoch += 1;
                     revokedBindings.push(binding.bindingId);
                     revokedEpochs.set(binding.bindingId, binding.authEpoch);
+                    bindingsChanged = true;
                 }
             }
         });
+        // Propagate the revocation to the gateway now instead of waiting for the next
+        // uplink handshake, so a revoked binding cannot keep dialing the relay.
+        // `auth/sync` carries the binding set only: a device row revoked with no
+        // binding of its own has nothing to propagate, and the next handshake still
+        // sends a full snapshot.
+        if (bindingsChanged)
+            this.gatewayUplink?.notifyBindingsChanged();
         let closedConnections = 0;
         const revokeConnections = (bindingIdForFrame, connections, reason) => {
             const epoch = revokedEpochs.get(bindingIdForFrame) ?? store.current.bindings[bindingIdForFrame]?.authEpoch ?? 0;
