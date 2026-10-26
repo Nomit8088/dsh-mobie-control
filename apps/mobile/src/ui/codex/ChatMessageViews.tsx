@@ -10,8 +10,8 @@
  *    and horizontal scroll; tool results are clamped with explicit truncation warnings.
  * 4. ChatGPT / Codex Visual Language: Monochrome, flat, hairline dividers, legible.
  */
-import { useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Animated, Easing, Pressable, ScrollView, Text, View } from "react-native";
 
 import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { formatByteSize } from "../../attachments/limits.ts";
@@ -20,7 +20,7 @@ import type { AvatarState } from "../brand/avatar-state.ts";
 import { ReplySignature } from "../brand/WhaleAvatar.tsx";
 import { summarizeToolArgs } from "./markdown.ts";
 import { MarkdownContent } from "./MarkdownContent.tsx";
-import { compactionLabel, toolGroupSummary, type CompactionStats } from "./chat-presentation.ts";
+import { commandStatusLabel, compactionLabel, toolGroupSummary, type CompactionStats } from "./chat-presentation.ts";
 import { CodexSheet } from "./Sheet.tsx";
 import { ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, StopIcon } from "./icons.tsx";
 import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
@@ -612,6 +612,52 @@ export function CompactionNotice({ content, stats, truncated, expanded, onToggle
           </ScrollView>
         </View>
       ) : null}
+    </View>
+  );
+}
+
+export function CommandStatusRow({
+  name,
+  status,
+  text: outcome,
+}: {
+  name: string;
+  status: "running" | "success" | "error";
+  text?: string;
+}) {
+  const colors = useCodexColors();
+  const detail = commandStatusLabel({ name, status, ...(outcome === undefined ? {} : { text: outcome }) });
+  const pulse = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (status !== "running") {
+      pulse.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, { toValue: 0.4, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pulse, status]);
+  const detailColor = status === "error" ? colors.danger : colors.textSecondary;
+  return (
+    <View
+      accessibilityRole="text"
+      accessibilityLabel={`命令 ${name}，${detail}`}
+      style={{ flexDirection: "row", alignItems: "center", gap: 6, marginVertical: metrics.space.sm, minHeight: 28 }}
+    >
+      <Text style={text(metrics.font.small, { color: colors.textTertiary, mono: true })}>{">_"}</Text>
+      <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.text, weight: "600" })}>{name}</Text>
+      <Text style={text(metrics.font.small, { color: colors.textTertiary })}>·</Text>
+      <Animated.Text
+        numberOfLines={1}
+        style={[text(metrics.font.small, { color: detailColor, flex: 1 }), status === "running" ? { opacity: pulse } : null]}
+      >
+        {detail}
+      </Animated.Text>
     </View>
   );
 }

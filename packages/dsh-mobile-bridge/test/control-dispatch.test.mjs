@@ -69,5 +69,5 @@ test('capability advertisement omits unsupported control domains', () => {
   bridge.controls = { available: false, settingsAvailable: false };
   const caps = bridge.capabilities();
   assert.ok(caps.includes('workspace/list'));
-  for (const name of ['control/catalog', 'session/settings/get', 'session/settings/update', 'workspace/create', 'workspace/rename', 'workspace/remove']) assert.equal(caps.includes(name), false);
+  for (const name of ['control/catalog', 'session/settings/get', 'session/settings/update', 'workspace/create', 'workspace/rename', 'workspace/remove', 'command/list', 'command/execute', 'skill/list']) assert.equal(caps.includes(name), false);
 });

@@ -35,6 +35,9 @@ import type {
   SessionControlSettings,
   SessionSettingsPatch,
   ProjectionValue,
+  CommandExecuteValue,
+  HostCommandSummary,
+  HostSkillSummary,
 } from "@dsh-mobile/protocol";
 import type { AttachmentLimits } from "../attachments/types.ts";
 import type { DeviceCrypto } from "./crypto.ts";
@@ -187,6 +190,12 @@ export interface AppClient {
    */
   readonly attachmentLimits: AttachmentLimits;
   controlCatalog?(): Promise<ControlCatalog | null>;
+  /** Null when the host did not advertise `command/list`. */
+  commandList?(sessionId: string): Promise<{ commands: HostCommandSummary[]; truncated?: boolean } | null>;
+  /** Null when the host did not advertise `skill/list`. */
+  skillList?(sessionId: string): Promise<{ skills: HostSkillSummary[]; truncated?: boolean } | null>;
+  /** Non-idempotent. Callers must not retry an ambiguous failure with a new requestId. */
+  executeCommand?(args: MethodArgsMap["command/execute"]): Promise<CommandExecuteValue>;
   sessionSettings?(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings?(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
   sessionProjections?(sessionId: string): Promise<ProjectionValue>;

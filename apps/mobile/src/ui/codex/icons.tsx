@@ -87,6 +87,25 @@ export function SearchIcon({ size = 18, color, style }: IconProps) {
   );
 }
 
+/** A slash, used for host commands and skills. */
+export function SlashIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.8, size * 0.12);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: stroke,
+          height: size * 0.86,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "28deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
 /** ＋ two crossing bars. */
 export function PlusIcon({ size = 18, color, style }: IconProps) {
   const ink = useIconColor(color, "secondary");

@@ -72,6 +72,12 @@ export const BRIDGE_CAPABILITIES = [
   "workspace/rename",
   "workspace/remove",
   "control/catalog",
+  /** Host slash-command catalog for the current session. Conditional. */
+  "command/list",
+  /** Execute one catalogued host command. Conditional; same gate as command/list. */
+  "command/execute",
+  /** User-invocable skill names for the current session. Conditional. No skill bodies. */
+  "skill/list",
   "session/settings/get",
   "session/settings/update",
   "session/list",

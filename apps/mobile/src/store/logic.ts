@@ -1012,3 +1012,21 @@ export function selfTestTone(status: SelfTestStep["status"]): "success" | "dange
 export function selfTestStatusLabel(status: SelfTestStep["status"]): string {
   return status === "pass" ? "PASS" : status === "fail" ? "FAIL" : "SKIP";
 }
+
+/** Case-insensitive match on a command or skill name and its description. */
+export function paletteMatches(entry: { name: string; description: string }, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return true;
+  return entry.name.toLowerCase().includes(needle) || entry.description.toLowerCase().includes(needle);
+}
+
+/**
+ * Insert a host skill gesture into the composer. The host recognizes a
+ * whitespace-bounded `/name`; an existing gesture is left alone.
+ */
+export function skillInvocationDraft(current: string, name: string): string {
+  const gesture = new RegExp(`(^|\\s)/${name}(?=\\s|$)`);
+  if (gesture.test(current)) return current;
+  const trimmed = current.trim();
+  return trimmed.length === 0 ? `/${name} ` : `/${name} ${trimmed}`;
+}

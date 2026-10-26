@@ -23,6 +23,7 @@ import { PairingManager } from "./pairing.js";
 import { PendingManager } from "./pending.js";
 import { OwnerEventClient } from "./owner-client.js";
 import { SessionService } from "./sessions.js";
+import { CommandCatalogService } from "./command-catalog.js";
 import { ControlSettingsService } from "./control-settings.js";
 import { WorkspaceService } from "./workspaces.js";
 import { BridgeStore, identityFromStored, newStoreData } from "./store.js";
@@ -279,6 +280,7 @@ export class Bridge {
     pending;
     workspaces;
     controls;
+    commandCatalog;
     transport;
     gatewayUplink;
     admin;
@@ -374,6 +376,7 @@ export class Bridge {
         });
         this.workspaces = workspaces;
         this.controls = new ControlSettingsService(this.ctx, this.ctx.sessionController);
+        this.commandCatalog = new CommandCatalogService(this.ctx, this.ctx.sessionController);
         if (workspaces.available) {
             this.log("info", "workspace grouping enabled (workspace/list advertised)");
             // Materialize the configured default Workspace up front. `workspace/list`
@@ -863,6 +866,12 @@ export class Bridge {
                     return makeResOk(id, await this.requireWorkspaces().remove({ workspaceId: requireString(args, "workspaceId") }));
                 case "control/catalog":
                     return makeResOk(id, { ...await this.requireControls().catalog(), canManageWorkspaces: this.workspaces?.managementAvailable === true });
+                case "command/list":
+                    return makeResOk(id, await this.requireCommandCatalog().listCommands({ sessionId: requireString(args, "sessionId") }));
+                case "skill/list":
+                    return makeResOk(id, await this.requireCommandCatalog().listSkills({ sessionId: requireString(args, "sessionId") }));
+                case "command/execute":
+                    return makeResOk(id, await this.requireCommandCatalog().execute(args));
                 case "session/settings/get":
                     return makeResOk(id, await this.requireControls().get({ sessionId: requireString(args, "sessionId") }));
                 case "session/settings/update":
@@ -1098,6 +1107,10 @@ export class Bridge {
                 continue;
             if (cap === "control/catalog" && this.controls?.available !== true && this.workspaces?.managementAvailable !== true)
                 continue;
+            if ((cap === "command/list" || cap === "command/execute") && this.commandCatalog?.commandsAvailable !== true)
+                continue;
+            if (cap === "skill/list" && this.commandCatalog?.skillsAvailable !== true)
+                continue;
             if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true)
                 continue;
             if (cap === "attachment" && this.attachments?.available !== true)
@@ -1154,6 +1167,11 @@ export class Bridge {
         if (this.deviceTools === undefined)
             throw new BridgeError("device/unavailable");
         return this.deviceTools;
+    }
+    requireCommandCatalog() {
+        if (this.commandCatalog === undefined)
+            throw new BridgeError("command/unavailable");
+        return this.commandCatalog;
     }
     requireControls() {
         if (this.controls === undefined)

@@ -14,9 +14,10 @@ import { AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, Vi
 import type { ChatDeliverableView, ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { isPendingRespondable, phaseLabel, type PendingCard } from "../store/logic.ts";
+import { isPendingRespondable, phaseLabel, skillInvocationDraft, type PendingCard } from "../store/logic.ts";
 import {
   AssistantBubble,
+  CommandStatusRow,
   CompactionNotice,
   DeliverableCard,
   NoticeBubble,
@@ -30,6 +31,7 @@ import {
 import { DshSessionConfig } from "../ui/codex/DshControlPanel.tsx";
 import { SessionActivityPanel } from "../ui/codex/SessionActivityPanel.tsx";
 import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
+import { CommandPicker } from "../ui/codex/CommandPicker.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { useAttachmentDraft } from "../ui/codex/useAttachmentDraft.ts";
 import { ChevronLeftIcon } from "../ui/codex/icons.tsx";
@@ -143,6 +145,9 @@ export function ChatScreen() {
   });
 
   const [command, setCommand] = useState("");
+  const [commandSheetOpen, setCommandSheetOpen] = useState(false);
+  const loadSessionPalette = useAppStore((state) => state.loadSessionPalette);
+  const executeSessionCommand = useAppStore((state) => state.executeSessionCommand);
   const [composerHeight, setComposerHeight] = useState(COMPOSER_CLEARANCE);
   const refreshSessionMetrics = useAppStore((state) => state.refreshSessionMetrics);
   const refreshSessionSettings = useAppStore((state) => state.refreshSessionSettings);
@@ -467,7 +472,20 @@ export function ChatScreen() {
           sending={sending}
           disabled={phase.kind !== "ready"}
           plusExpanded={draft.open}
-          attachmentPanel={<AttachmentDock busy={draft.busy} onPick={(source) => void draft.pick(source)} />}
+          attachmentPanel={
+            <AttachmentDock
+              busy={draft.busy}
+              onPick={(source) => void draft.pick(source)}
+              onCommand={() => {
+                if (phase.kind !== "ready") {
+                  showToast("电脑未连接，无法使用命令", "warn");
+                  return;
+                }
+                Keyboard.dismiss();
+                setCommandSheetOpen(true);
+              }}
+            />
+          }
           attachmentTray={
             <AttachmentTray
               attachments={draft.attachments}
@@ -513,6 +531,21 @@ export function ChatScreen() {
           setRenameDraft(title ?? "");
           setRenameOpen(true);
         }}
+      />
+
+      <CommandPicker
+        visible={commandSheetOpen}
+        onClose={() => setCommandSheetOpen(false)}
+        bottomInset={BOTTOM_INSET}
+        load={loadSessionPalette}
+        execute={executeSessionCommand}
+        onInsertSkill={(name) => {
+          setCommand((current) => skillInvocationDraft(current, name));
+          setCommandSheetOpen(false);
+          draft.close();
+        }}
+        onExecuted={(message) => showToast(message, "success")}
+        onFailed={(message) => showToast(message, "warn")}
       />
 
       {/* Steer / Mode Sheet */}
@@ -636,6 +669,8 @@ function ChatItemView({
       return <ToolCallPill item={item as ChatToolItem} onPress={onOpenTool} />;
     case "notice":
       return <NoticeBubble content={item.text} />;
+    case "command":
+      return <CommandStatusRow name={item.name} status={item.status} text={item.text} />;
     case "deliverable":
       return <DeliverableCard files={item.files} enabled={deliverableEnabled} onOpen={onOpenDeliverable} />;
     case "unknown":

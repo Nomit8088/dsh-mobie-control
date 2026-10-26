@@ -59,6 +59,8 @@ import {
   baselineTextBuffers,
   createTextBuffers,
   extractAssistantText,
+  extractCommandDone,
+  extractCommandRun,
   extractCompactionSummary,
   extractPresentedFiles,
   extractToolCall,
@@ -217,9 +219,17 @@ export function buildChatRows<Card extends ChatRowPendingCard>(
   }
   for (const card of pendingCards) rows.push({ key: "pending:" + card.pendingId, kind: "pending", card });
   const items = state === null || state === undefined ? [] : state.items;
+  const foldedCommandSeqs = new Set<number>();
+  for (const item of items) {
+    const sourceSeq = item.kind === "notice" ? item.compaction?.sourceSeq : undefined;
+    if (sourceSeq !== undefined) foldedCommandSeqs.add(sourceSeq);
+  }
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
     if (item === undefined) continue;
+    if (item.kind === "command" && item.status === "success" && item.sourceSeq !== undefined && foldedCommandSeqs.has(item.sourceSeq)) {
+      continue;
+    }
     if (item.kind === "tool") {
       const tools: ChatToolItem[] = [item];
       while (index > 0) {
@@ -262,6 +272,9 @@ class ChatReducerImpl implements ChatReducer {
   private buffers: TextBuffers = createTextBuffers();
   private readonly compactionSummaries = new Map<string, CompactionSummaryInfo>();
   private compactionSummaryOrder: string[] = [];
+  /** Permission commands stay on the settings capsule, not in the transcript. */
+  private readonly hiddenCommandIds = new Set<string>();
+  private hiddenCommandOrder: string[] = [];
   private currentTurn: number | null = null;
   private currentStep: number | null = null;
   /** True while the current event is already counted in `truncatedEvents`. */
@@ -716,6 +729,14 @@ class ChatReducerImpl implements ChatReducer {
         this.rememberCompactionSummary(event);
         return;
       }
+      case "command/run": {
+        this.handleCommandRun(event, seq, time);
+        return;
+      }
+      case "command/done": {
+        this.handleCommandDone(event, seq, time);
+        return;
+      }
       case "deliverables/presented": {
         // DSH `present` tool output (protocol §5.11): agent-declared files the
         // user can open. Rendered as one deliverable card row per event.
@@ -851,6 +872,7 @@ class ChatReducerImpl implements ChatReducer {
         compaction: info === undefined ? {} : {
           ...(info.recordCount === undefined ? {} : { recordCount: info.recordCount }),
           ...(info.tokenCount === undefined ? {} : { tokenCount: info.tokenCount }),
+          ...(info.seq === undefined ? {} : { sourceSeq: info.seq }),
         },
         ...(truncated || this.itemTruncatedFlag(text) ? { truncated: true } : {}),
       });
@@ -1053,12 +1075,83 @@ class ChatReducerImpl implements ChatReducer {
     if (data === undefined) return;
     const compactionId = asString(data.compactionId);
     if (compactionId === undefined) return;
-    this.compactionSummaries.set(compactionId, extractCompactionSummary(data));
+    const seq = asNonNegativeInt(event.seq);
+    this.compactionSummaries.set(compactionId, {
+      ...extractCompactionSummary(data),
+      ...(seq === undefined ? {} : { seq }),
+    });
     this.compactionSummaryOrder.push(compactionId);
     while (this.compactionSummaryOrder.length > MAX_COMPACTION_SUMMARIES) {
       const oldest = this.compactionSummaryOrder.shift();
       if (oldest !== undefined) this.compactionSummaries.delete(oldest);
     }
+  }
+
+  private handleCommandRun(event: RawSessionEvent, seq: number, time: number): void {
+    const info = extractCommandRun(event.data);
+    if (info === undefined) return;
+    if (info.name === "permission") {
+      this.hideCommand(info.commandId);
+      return;
+    }
+    if (this.findCommandIndex(info.commandId) >= 0) return;
+    this.upsertItem({
+      kind: "command",
+      id: "command_" + info.commandId,
+      seq,
+      time,
+      commandId: info.commandId,
+      name: info.name,
+      status: "running",
+    });
+  }
+
+  private handleCommandDone(event: RawSessionEvent, seq: number, time: number): void {
+    const info = extractCommandDone(event.data);
+    if (info === undefined || this.hiddenCommandIds.has(info.commandId)) return;
+    const index = this.findCommandIndex(info.commandId);
+    if (index >= 0) {
+      const current = this.state.items[index];
+      if (current === undefined || current.kind !== "command" || current.status !== "running") return;
+      const items = this.state.items.slice();
+      items[index] = {
+        ...current,
+        status: info.kind,
+        ...(info.text === undefined ? {} : { text: info.text }),
+        ...(info.sourceSeq === undefined ? {} : { sourceSeq: info.sourceSeq }),
+      };
+      this.state = { ...this.state, items };
+      return;
+    }
+    this.upsertItem({
+      kind: "command",
+      id: "command_" + info.commandId,
+      seq,
+      time,
+      commandId: info.commandId,
+      name: "指令",
+      status: info.kind,
+      ...(info.text === undefined ? {} : { text: info.text }),
+      ...(info.sourceSeq === undefined ? {} : { sourceSeq: info.sourceSeq }),
+    });
+  }
+
+  private hideCommand(commandId: string): void {
+    if (this.hiddenCommandIds.has(commandId)) return;
+    this.hiddenCommandIds.add(commandId);
+    this.hiddenCommandOrder.push(commandId);
+    while (this.hiddenCommandOrder.length > MAX_SETTLEMENTS) {
+      const oldest = this.hiddenCommandOrder.shift();
+      if (oldest !== undefined) this.hiddenCommandIds.delete(oldest);
+    }
+  }
+
+  private findCommandIndex(commandId: string): number {
+    for (let index = this.state.items.length - 1; index >= 0; index -= 1) {
+      const item = this.state.items[index];
+      if (item !== undefined && item.kind === "command" && item.commandId === commandId) return index;
+    }
+    return -1;
   }
 
   private compactionSummaryInfo(event: RawSessionEvent): CompactionSummaryInfo | undefined {
@@ -1161,6 +1254,8 @@ class ChatReducerImpl implements ChatReducer {
     this.settledKeyOrder = [];
     this.compactionSummaries.clear();
     this.compactionSummaryOrder = [];
+    this.hiddenCommandIds.clear();
+    this.hiddenCommandOrder = [];
     this.currentTurn = null;
     this.currentStep = null;
     this.truncatedCounted = true;

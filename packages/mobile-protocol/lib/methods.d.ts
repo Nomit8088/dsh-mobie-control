@@ -180,6 +180,29 @@ export interface PendingItemQuestion {
     workspaceId?: string;
 }
 export type PendingItem = PendingItemApproval | PendingItemQuestion;
+/** One host slash command the phone may invoke by name. No handler, no raw line. */
+export interface HostCommandSummary {
+    name: string;
+    description: string;
+    /** Present when the command accepts free-form input. */
+    hint?: string;
+    /** The phone cannot supply attachments yet; these rows stay disabled. */
+    attachments?: boolean;
+}
+/** User-invocable skill metadata. Paths and instruction bodies stay on the host. */
+export interface HostSkillSummary {
+    name: string;
+    description: string;
+    modelInvocable: boolean;
+    /** A host command owns this name; the command wins and the skill row is not invocable. */
+    commandConflict?: boolean;
+}
+export interface CommandExecuteValue {
+    commandId?: string;
+    kind: "success" | "error";
+    text?: string;
+    duplicate?: boolean;
+}
 export interface MethodArgsMap {
     "session/activity": {
         sessionId: string;
@@ -215,6 +238,18 @@ export interface MethodArgsMap {
         workspaceId: string;
     };
     "control/catalog": Record<string, never>;
+    "command/list": {
+        sessionId: string;
+    };
+    "command/execute": {
+        sessionId: string;
+        requestId: string;
+        name: string;
+        args?: string;
+    };
+    "skill/list": {
+        sessionId: string;
+    };
     "session/settings/get": {
         sessionId: string;
     };
@@ -426,6 +461,15 @@ export type MethodValueMap = {
         workspaceId: string;
     };
     "control/catalog": ControlCatalog;
+    "command/list": {
+        commands: HostCommandSummary[];
+        truncated?: boolean;
+    };
+    "command/execute": CommandExecuteValue;
+    "skill/list": {
+        skills: HostSkillSummary[];
+        truncated?: boolean;
+    };
     "session/settings/get": SessionControlSettings;
     "session/settings/update": SessionControlSettings;
     "session/list": {

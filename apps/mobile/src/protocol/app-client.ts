@@ -1277,6 +1277,22 @@ export class AppClientImpl implements AppClient {
     return this.requireCapability("control/catalog").rpc("control/catalog", {});
   }
 
+  async commandList(sessionId: string): Promise<MethodValueMap["command/list"] | null> {
+    this.requireConnection();
+    if (!this.capabilities.includes("command/list")) return null;
+    return this.requireCapability("command/list").rpc("command/list", { sessionId });
+  }
+
+  async skillList(sessionId: string): Promise<MethodValueMap["skill/list"] | null> {
+    this.requireConnection();
+    if (!this.capabilities.includes("skill/list")) return null;
+    return this.requireCapability("skill/list").rpc("skill/list", { sessionId });
+  }
+
+  async executeCommand(args: MethodArgsMap["command/execute"]): Promise<MethodValueMap["command/execute"]> {
+    return this.requireCapability("command/execute").rpc("command/execute", args);
+  }
+
   async sessionSettings(sessionId: string): Promise<SessionControlSettings | null> {
     this.requireConnection();
     if (!this.capabilities.includes("session/settings/get")) return null;

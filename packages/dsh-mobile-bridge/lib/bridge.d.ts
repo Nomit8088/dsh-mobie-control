@@ -75,6 +75,7 @@ export declare class Bridge {
     private pending;
     private workspaces;
     private controls;
+    private commandCatalog;
     private transport;
     private gatewayUplink;
     private admin;
@@ -139,6 +140,7 @@ export declare class Bridge {
     private requireAttachments;
     private requireFiles;
     private requireDeviceTools;
+    private requireCommandCatalog;
     private requireControls;
     private requireSessions;
     private requireWorkspaces;

@@ -37,6 +37,9 @@ import type {
   ModelSelection,
   SessionControlSettings,
   SessionSettingsPatch,
+  CommandExecuteValue,
+  HostCommandSummary,
+  HostSkillSummary,
 } from "@dsh-mobile/protocol";
 // Runtime helpers (not types): the update path verifies the manifest itself, so
 // these must be real imports or `verbatimModuleSyntax` erases them.
@@ -408,6 +411,21 @@ export interface AppActions extends SessionActivityActions {
 
   refreshControlCatalog(): Promise<void>;
   refreshSessionSettings(): Promise<void>;
+  /**
+   * Command and skill catalogs for the open session. Null when offline.
+   * A missing capability is reported as unavailable instead of throwing.
+   */
+  loadSessionPalette(): Promise<{
+    commands: HostCommandSummary[];
+    skills: HostSkillSummary[];
+    commandsUnavailable: boolean;
+    skillsUnavailable: boolean;
+    commandsError?: string;
+    skillsError?: string;
+    truncated: boolean;
+  } | null>;
+  /** Runs one catalogued command. Does not retry. */
+  executeSessionCommand(input: { name: string; args?: string; requestId: string }): Promise<CommandExecuteValue>;
   refreshSessionMetrics(): Promise<void>;
   setCreateModel(value: ModelSelection | undefined): void;
   setCreatePreset(value: string | undefined): void;
@@ -2028,6 +2046,44 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         })().finally(() => { if (pendingCatalog === pending) pendingCatalog = null; });
         pendingCatalog = pending;
         return pending;
+      },
+
+      async loadSessionPalette() {
+        const sessionId = get().activeSessionId;
+        if (get().phase.kind !== "ready" || sessionId === null) return null;
+        const caps = deps.client.capabilities ?? [];
+        const commandsUnavailable = !caps.includes("command/list") || deps.client.commandList === undefined;
+        const skillsUnavailable = !caps.includes("skill/list") || deps.client.skillList === undefined;
+        const [commandsResult, skillsResult] = await Promise.allSettled([
+          commandsUnavailable ? Promise.resolve(null) : deps.client.commandList!(sessionId),
+          skillsUnavailable ? Promise.resolve(null) : deps.client.skillList!(sessionId),
+        ]);
+        if (get().activeSessionId !== sessionId || get().phase.kind !== "ready") return null;
+        const commands = commandsResult.status === "fulfilled" ? commandsResult.value?.commands ?? [] : [];
+        const skills = skillsResult.status === "fulfilled" ? skillsResult.value?.skills ?? [] : [];
+        const commandsError = !commandsUnavailable && commandsResult.status === "rejected" ? describeError(commandsResult.reason) : undefined;
+        const skillsError = !skillsUnavailable && skillsResult.status === "rejected" ? describeError(skillsResult.reason) : undefined;
+        const truncated = (commandsResult.status === "fulfilled" && commandsResult.value?.truncated === true)
+          || (skillsResult.status === "fulfilled" && skillsResult.value?.truncated === true);
+        return {
+          commands, skills, commandsUnavailable, skillsUnavailable, truncated,
+          ...(commandsError === undefined ? {} : { commandsError }),
+          ...(skillsError === undefined ? {} : { skillsError }),
+        };
+      },
+
+      async executeSessionCommand(input) {
+        const sessionId = get().activeSessionId;
+        if (get().phase.kind !== "ready" || sessionId === null) throw new Error("电脑未连接");
+        if (deps.client.executeCommand === undefined || !(deps.client.capabilities ?? []).includes("command/execute")) {
+          throw new Error("这台电脑不支持执行命令");
+        }
+        return deps.client.executeCommand({
+          sessionId,
+          requestId: input.requestId,
+          name: input.name,
+          ...(input.args === undefined || input.args.length === 0 ? {} : { args: input.args }),
+        });
       },
 
       async refreshSessionSettings() {

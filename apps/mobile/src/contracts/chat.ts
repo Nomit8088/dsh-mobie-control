@@ -18,7 +18,7 @@ import type {
   SessionSnapshot,
 } from "@dsh-mobile/protocol";
 
-export type ChatItemKind = "user" | "assistant" | "tool" | "notice" | "unknown" | "deliverable";
+export type ChatItemKind = "user" | "assistant" | "tool" | "notice" | "unknown" | "deliverable" | "command";
 
 /**
  * One file declared by a durable `deliverables/presented` event (DSH `present`
@@ -71,7 +71,8 @@ export type ChatItem =
   | { kind: "user"; id: string; seq: number; time: number; text: string; truncated?: boolean; attachments?: ChatAttachmentView[] }
   | { kind: "assistant"; id: string; seq: number; time: number; text: string; truncated?: boolean }
   | ChatToolItem
-  | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn"; compaction?: { recordCount?: number; tokenCount?: number }; truncated?: boolean }
+  | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn"; compaction?: { recordCount?: number; tokenCount?: number; sourceSeq?: number }; truncated?: boolean }
+  | { kind: "command"; id: string; seq: number; time: number; commandId: string; name: string; status: "running" | "success" | "error"; text?: string; sourceSeq?: number }
   | { kind: "unknown"; id: string; seq: number; time: number; eventType: string }
   | { kind: "deliverable"; id: string; seq: number; time: number; files: ChatDeliverableView[] };
 

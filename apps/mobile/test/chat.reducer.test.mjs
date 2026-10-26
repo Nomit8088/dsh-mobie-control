@@ -8,8 +8,10 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { commandStatusLabel } from "../src/ui/codex/chat-presentation.ts";
 import {
   CHAT_RESYNC_REASONS,
+  buildChatRows,
   createChatReducer,
   isStreamingVisible,
   streamingDisplayReasoning,
@@ -771,4 +773,49 @@ test("S14: an attachments-only user message still produces a visible row with me
     { kind: "image", name: "photo.jpg", mediaType: "image/jpeg", bytes: 1234, width: 800, height: 600 },
     { kind: "file", name: "notes.txt", bytes: 99 },
   ]);
+});
+
+test("command lifecycle stays one transcript row and folds a finished compact into its checkpoint", () => {
+  const reducer = build();
+  reducer.applySnapshot(snapshot({
+    cursor: 1,
+    records: [event("command/run", 1, 100, { commandId: "c_compact", name: "compact", source: { kind: "user" } })],
+  }), "s");
+  let command = itemsOfKind(reducer.getState(), "command")[0];
+  assert.equal(command.status, "running");
+  assert.equal(commandStatusLabel(command), "正在压缩…");
+  reducer.applyEvent(event("command/done", 2, 110, { commandId: "c_compact", kind: "success", sourceEventSeq: 3 }));
+  command = itemsOfKind(reducer.getState(), "command")[0];
+  assert.equal(command.seq, 1);
+  assert.equal(command.status, "success");
+  assert.equal(reducer.getState().items.filter((item) => item.kind === "command").length, 1);
+  reducer.applyEvent(compactionSummary(3, 120, { compactionId: "cmp_1", shadowedSeqs: [], shadowedTokenCount: 12 }));
+  reducer.applyEvent(compactionCheckpointMessage(4, 130, {
+    compactionId: "cmp_1",
+    startSeq: 20,
+    endSeq: 20,
+    shadowedSeqs: [],
+    sourceEventSeqs: [20],
+  }));
+  assert.equal(itemsOfKind(reducer.getState(), "command").length, 1);
+  const rows = buildChatRows(reducer.getState(), []);
+  assert.equal(rows.some((row) => row.kind === "item" && row.item.kind === "command"), false);
+  assert.equal(rows.some((row) => row.kind === "item" && row.item.kind === "notice"), true);
+
+  const other = build();
+  other.applySnapshot(snapshot({
+    cursor: 2,
+    records: [
+      event("command/run", 1, 100, { commandId: "c_goal", name: "goal", source: { kind: "user" } }),
+      event("command/run", 2, 101, { commandId: "c_perm", name: "permission", source: { kind: "user" } }),
+    ],
+  }), "s");
+  other.applyEvent(event("command/done", 3, 110, { commandId: "c_goal", kind: "error", text: "rejected\nsecret" }));
+  other.applyEvent(event("command/done", 4, 111, { commandId: "c_perm", kind: "success" }));
+  const goals = itemsOfKind(other.getState(), "command");
+  assert.equal(goals.length, 1);
+  assert.equal(goals[0].name, "goal");
+  assert.equal(goals[0].status, "error");
+  assert.equal(commandStatusLabel(goals[0]), "rejected secret");
+  assert.equal(commandStatusLabel({ name: "export", status: "running" }), "执行中…");
 });

@@ -55,8 +55,7 @@ const SILENT_EVENT_TYPES: ReadonlySet<string> = new Set([
   "turn/end",
   "step/start",
   "step/end",
-  "command/run",
-  "command/done",
+
   "llm/retry",
   "llm/retry-started",
   "agent/inbox/spliced",
@@ -548,6 +547,86 @@ export interface CompactionSummaryInfo {
   shadowedSeqs: number[];
   recordCount?: number;
   tokenCount?: number;
+  /** Seq of the `compaction/summary` event, used to fold a paired command row. */
+  seq?: number;
+}
+
+const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export interface CommandRunInfo {
+  commandId: string;
+  name: string;
+}
+
+export interface CommandDoneInfo {
+  commandId: string;
+  kind: "success" | "error";
+  text?: string;
+  sourceSeq?: number;
+}
+
+function commandIdOf(value: unknown): string | undefined {
+  const id = asString(value);
+  if (id === undefined || id.length === 0 || id.length > 128) return undefined;
+  for (let index = 0; index < id.length; index += 1) {
+    const code = id.charCodeAt(index);
+    if (code < 32 || code === 127) return undefined;
+  }
+  return id;
+}
+
+/** One-line outcome text safe to show on a command status row. */
+function commandOutcomeText(value: unknown): string | undefined {
+  const raw = asString(value);
+  if (raw === undefined) return undefined;
+  let text = "";
+  let pendingSpace = false;
+  let truncated = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    const code = raw.charCodeAt(index);
+    if (code <= 32 || code === 127) {
+      if (text.length > 0) pendingSpace = true;
+      continue;
+    }
+    if (text.length >= 159) {
+      truncated = true;
+      break;
+    }
+    if (pendingSpace) {
+      text += " ";
+      pendingSpace = false;
+    }
+    text += raw.charAt(index);
+  }
+  if (text.length === 0) return undefined;
+  return truncated ? text + "…" : text;
+}
+
+/** Parse `command/run`. Undefined when the payload cannot identify a command. */
+export function extractCommandRun(data: unknown): CommandRunInfo | undefined {
+  const record = asRecord(data);
+  if (record === undefined) return undefined;
+  const commandId = commandIdOf(record.commandId);
+  const name = asString(record.name);
+  if (commandId === undefined || name === undefined || !COMMAND_NAME.test(name)) return undefined;
+  return { commandId, name };
+}
+
+/** Parse `command/done`. `sourceSeq` links a success to its domain event. */
+export function extractCommandDone(data: unknown): CommandDoneInfo | undefined {
+  const record = asRecord(data);
+  if (record === undefined) return undefined;
+  const commandId = commandIdOf(record.commandId);
+  const kind = record.kind === "success" || record.kind === "error" ? record.kind : undefined;
+  if (commandId === undefined || kind === undefined) return undefined;
+  const text = commandOutcomeText(record.text);
+  const sourceSeq = asNonNegativeInt(record.sourceEventSeq);
+  return {
+    commandId,
+    kind,
+    ...(text === undefined ? {} : { text }),
+    ...(sourceSeq === undefined ? {} : { sourceSeq }),
+  };
 }
 
 /** Parse a `compaction/summary` payload for the replacement marker row. */

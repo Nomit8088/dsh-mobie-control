@@ -22,6 +22,8 @@ import {
   formatRelativeTime,
   isPairingPayloadExpired,
   makeRequestId,
+  paletteMatches,
+  skillInvocationDraft,
   mergePendingList,
   normalizePairCode,
   pendingCardFromApproval,
@@ -352,6 +354,15 @@ test("diagnostics and formatting helpers", () => {
   assert.match(formatRelativeTime(3_600_000 * 2, 0), /小时前/);
   const requestId = makeRequestId(1_760_000_000_000, () => 0.5);
   assert.match(requestId, /^[A-Za-z0-9._-]{8,128}$/);
+});
+
+test("skill gestures and palette filtering", () => {
+  assert.equal(skillInvocationDraft("", "obsidian-sync"), "/obsidian-sync ");
+  assert.equal(skillInvocationDraft("  帮我记一下  ", "obsidian-sync"), "/obsidian-sync 帮我记一下");
+  assert.equal(skillInvocationDraft("请用 /obsidian-sync 记一下", "obsidian-sync"), "请用 /obsidian-sync 记一下");
+  assert.equal(paletteMatches({ name: "compact", description: "压缩会话" }, "压"), true);
+  assert.equal(paletteMatches({ name: "compact", description: "压缩会话" }, "goal"), false);
+  assert.equal(paletteMatches({ name: "goal", description: "目标" }, "  "), true);
 });
 
 test("self test summaries", () => {

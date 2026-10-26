@@ -1,7 +1,7 @@
 /**
  * DeepSeek-app-style inline attachment UI for the composer block.
  *
- * {@link AttachmentDock} is the expanded three-card menu (拍照 / 相册 / 文件)
+ * {@link AttachmentDock} is the expanded menu (拍照 / 相册 / 文件, and 命令 when a session can open it)
  * rendered directly below the input capsule while the composer's `+` is
  * expanded (DeepSeek-mobile order: input → selected previews → cards).
  * {@link AttachmentTray} is the selected-attachment preview strip that stays
@@ -14,7 +14,7 @@ import type { ReactNode } from "react";
 import { Image, Pressable, ScrollView, Text, View } from "react-native";
 
 import type { AttachmentUploadState, DraftAttachment } from "../../attachments/types.ts";
-import { CameraIcon, CloseIcon, FileIcon, GalleryIcon } from "./icons.tsx";
+import { CameraIcon, CloseIcon, FileIcon, GalleryIcon, SlashIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
@@ -29,10 +29,13 @@ const PROGRESS_WIDTH = TILE_SIZE - PROGRESS_INSET * 2;
 export function AttachmentDock({
   busy = false,
   onPick,
+  onCommand,
 }: {
   /** A native picker is currently open; cards are disabled meanwhile. */
   busy?: boolean;
   onPick: (source: AttachmentDockSource) => void;
+  /** Session composer only. Opens the host command and skill picker. */
+  onCommand?: () => void;
 }) {
   const colors = useCodexColors();
   const actions: ReadonlyArray<{
@@ -78,6 +81,34 @@ export function AttachmentDock({
           </Pressable>
         ))}
       </View>
+      {onCommand === undefined ? null : (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="打开命令和技能"
+          accessibilityState={{ disabled: busy, busy }}
+          disabled={busy}
+          onPress={onCommand}
+          style={({ pressed }) => [
+            {
+              marginTop: metrics.space.md,
+              minHeight: 64,
+              borderRadius: metrics.radius.card,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.bgRow,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: metrics.space.sm,
+              opacity: busy ? 0.5 : 1,
+            },
+            pressed ? { opacity: 0.65 } : null,
+          ]}
+        >
+          <SlashIcon size={20} color={colors.text} />
+          <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>命令</Text>
+        </Pressable>
+      )}
       {busy ? (
         <Text style={text(metrics.font.micro, { color: colors.textTertiary, textAlign: "center", paddingTop: metrics.space.sm })}>
           正在打开选择器…

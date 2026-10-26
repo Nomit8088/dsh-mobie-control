@@ -553,6 +553,21 @@ export class FakeClientImpl implements FakeClient {
     if (!this.capabilities.includes("control/catalog")) return null;
     return this.fakeCatalog;
   }
+  async commandList(sessionId: string): Promise<MethodValueMap["command/list"] | null> {
+    this.calls.push({ method: "commandList", args: { sessionId } });
+    if (!this.capabilities.includes("command/list")) return null;
+    return { commands: [] };
+  }
+  async skillList(sessionId: string): Promise<MethodValueMap["skill/list"] | null> {
+    this.calls.push({ method: "skillList", args: { sessionId } });
+    if (!this.capabilities.includes("skill/list")) return null;
+    return { skills: [] };
+  }
+  async executeCommand(args: MethodArgsMap["command/execute"]): Promise<MethodValueMap["command/execute"]> {
+    this.requireCapability("command/execute");
+    this.calls.push({ method: "executeCommand", args });
+    return { kind: "success" };
+  }
   async sessionSettings(sessionId: string): Promise<SessionControlSettings | null> {
     this.calls.push({ method: "sessionSettings", args: { sessionId } });
     if (!this.capabilities.includes("session/settings/get")) return null;
