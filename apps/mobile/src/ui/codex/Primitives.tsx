@@ -265,8 +265,12 @@ export function Card({
 
 /**
  * Badge tones. `running`/`idle`/`danger`/`online`/`offline` are the canonical
- * wire states; `success`/`alert`/`muted` are accepted aliases so screens can
- * pass the domain tone helpers (e.g. `selfTestTone`) without re-mapping.
+ * wire states; `success`/`alert`/`warn`/`muted` are accepted aliases so screens
+ * can pass the domain tone helpers (e.g. `selfTestTone`) without re-mapping.
+ *
+ * `warn` exists for "waiting on the user" (待审批), which is amber throughout the
+ * app — the 待处理 section header already uses `colors.warn`, so the same state
+ * must not turn red just because it is drawn as a badge.
  */
 export type BadgeTone =
   | "running"
@@ -276,6 +280,7 @@ export type BadgeTone =
   | "offline"
   | "success"
   | "alert"
+  | "warn"
   | "muted";
 
 export function Badge({ label, tone }: { label: string; tone: BadgeTone }) {
@@ -289,6 +294,7 @@ export function Badge({ label, tone }: { label: string; tone: BadgeTone }) {
     // aliases
     success: { bg: colors.onlineSoft, fg: colors.online },
     alert: { bg: colors.dangerSoft, fg: colors.danger },
+    warn: { bg: colors.bgPill, fg: colors.warn },
     muted: { bg: colors.bgPill, fg: colors.textTertiary },
   };
   const chosen = map[tone];

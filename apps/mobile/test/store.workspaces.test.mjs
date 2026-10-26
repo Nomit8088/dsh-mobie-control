@@ -11,16 +11,18 @@ import {
   pendingCreateWorkspace,
   shortWorkspacePath,
   UNGROUPED_KEY,
+  workspaceActivity,
   workspaceFilterOptions,
   workspaceStripOptions,
 } from "../src/store/workspaces.ts";
 
-function workspace(workspaceId, title, path = `D:/projects/${title}`, sessionCount = 0) {
+function workspace(workspaceId, title, path = `D:/projects/${title}`, sessionCount = 0, runningCount) {
   return {
     workspaceId,
     title,
     path,
     sessionCount,
+    ...(runningCount === undefined ? {} : { runningCount }),
     createdAt: "2026-10-18T00:00:00.000Z",
     updatedAt: "2026-10-19T00:00:00.000Z",
   };
@@ -209,4 +211,111 @@ test("pending groups omit workspaces with no pending cards", () => {
 test("shortWorkspacePath keeps the last two segments", () => {
   assert.equal(shortWorkspacePath("D:\\dev\\agentPrograms\\dsh_mobie"), "…/agentPrograms/dsh_mobie");
   assert.equal(shortWorkspacePath("D:/a"), "D:/a");
+});
+
+// ---------------------------------------------------------------------------
+// Per-workspace activity (requirement: other workspaces must show 运行中/待审批)
+// ---------------------------------------------------------------------------
+
+function pendingCard(sessionId, workspaceId) {
+  return { sessionId, ...(workspaceId === undefined ? {} : { workspaceId }) };
+}
+
+test("running counts come from the host so unopened workspaces are not reported idle", () => {
+  // The phone only holds the CURRENT workspace's page, so `sessions` can say
+  // nothing about w2. Without the host count, w2 would look idle.
+  const workspaces = list([
+    workspace("w1", "alpha", undefined, 3, 1),
+    workspace("w2", "beta", undefined, 5, 2),
+  ]);
+  const activity = workspaceActivity([session("s1", "w1")], [], workspaces, "w1");
+  assert.equal(activity.byKey.get("w1").running, 1);
+  assert.equal(activity.byKey.get("w2").running, 2, "a workspace with no loaded rows must still report its running sessions");
+  assert.equal(activity.total.running, 3);
+});
+
+test("pending counts are exact for every workspace and come from the approval cards", () => {
+  const workspaces = list([workspace("w1", "alpha", undefined, 1, 0), workspace("w2", "beta", undefined, 1, 0)]);
+  const activity = workspaceActivity(
+    [],
+    [pendingCard("s1", "w1"), pendingCard("s2", "w2"), pendingCard("s3", "w2")],
+    workspaces,
+    "w1",
+  );
+  assert.equal(activity.byKey.get("w1").pending, 1);
+  assert.equal(activity.byKey.get("w2").pending, 2, "approvals in a workspace the user is not viewing are still counted");
+  assert.equal(activity.total.pending, 3);
+});
+
+test("a host that publishes no running count stays silent instead of inventing a zero", () => {
+  // `runningCount` absent = older bridge. The whole-computer total must be
+  // unknown rather than a smaller, confidently-wrong number.
+  const workspaces = list([workspace("w1", "alpha", undefined, 2), workspace("w2", "beta", undefined, 2)]);
+  const activity = workspaceActivity([session("s1", "w1")], [], workspaces, "w1");
+  assert.equal(activity.byKey.get("w1").running, undefined);
+  assert.equal(activity.byKey.get("w2").running, undefined);
+  assert.equal(activity.total.running, undefined, "a partial sum must never be presented as the total");
+});
+
+test("one uncounted workspace makes the whole-computer running total unknown", () => {
+  // Mixed host (a workspace row missing the field) must not produce a total that
+  // silently omits it.
+  const workspaces = list([workspace("w1", "alpha", undefined, 1, 2), workspace("w2", "beta", undefined, 1)]);
+  const activity = workspaceActivity([], [], workspaces, "w1");
+  assert.equal(activity.byKey.get("w1").running, 2);
+  assert.equal(activity.byKey.get("w2").running, undefined);
+  assert.equal(activity.total.running, undefined);
+});
+
+test("the loaded page is the fallback for the current workspace only", () => {
+  const workspaces = list([workspace("w1", "alpha", undefined, 2), workspace("w2", "beta", undefined, 2)]);
+  const running = [{ sessionId: "s1", workspaceId: "w1", running: true }];
+  const activity = workspaceActivity(running, [], workspaces, "w1");
+  assert.equal(activity.byKey.get("w1").running, 1, "the current workspace's own rows are authoritative enough to use");
+  assert.equal(activity.byKey.get("w2").running, undefined, "another workspace's rows were never loaded");
+});
+
+test("a running session whose workspace is unknown lands in Ungrouped", () => {
+  const workspaces = list([workspace("w1", "alpha", undefined, 1, 0)]);
+  const activity = workspaceActivity(
+    [{ sessionId: "s9", running: true }],
+    [pendingCard("s9")],
+    workspaces,
+    UNGROUPED_KEY,
+  );
+  assert.equal(activity.byKey.get(UNGROUPED_KEY).running, 1);
+  assert.equal(activity.byKey.get(UNGROUPED_KEY).pending, 1);
+  assert.equal(activity.total.running, 1);
+  assert.equal(activity.total.pending, 1);
+});
+
+test("Ungrouped activity is omitted while another workspace is current", () => {
+  // Matches `workspaceStripOptions`: Ungrouped only appears when it is selected,
+  // because otherwise its count would describe rows the list is not showing.
+  const workspaces = list([workspace("w1", "alpha", undefined, 1, 0)]);
+  const activity = workspaceActivity([{ sessionId: "s9", running: true }], [], workspaces, "w1");
+  assert.equal(activity.byKey.has(UNGROUPED_KEY), false);
+  assert.equal(activity.total.running, 0);
+});
+
+test("a host without workspaces reports nothing at all", () => {
+  const activity = workspaceActivity([session("s1")], [], null, undefined);
+  assert.equal(activity.byKey.size, 0);
+  assert.equal(activity.total.running, undefined);
+  assert.equal(activity.total.pending, 0);
+});
+
+test("a malformed host count is treated as unknown, never rendered", () => {
+  // `workspace/list` items are not field-validated by the client, so a bad
+  // runningCount must degrade to "silent" rather than reach a badge or the total.
+  const bad = [
+    { ...workspace("w1", "alpha", undefined, 1), runningCount: "3" },
+    { ...workspace("w2", "beta", undefined, 1), runningCount: -1 },
+    { ...workspace("w3", "gamma", undefined, 1), runningCount: 1.5 },
+  ];
+  const activity = workspaceActivity([], [], list(bad), "w1");
+  for (const key of ["w1", "w2", "w3"]) {
+    assert.equal(activity.byKey.get(key).running, undefined, `${key} must not surface a malformed count`);
+  }
+  assert.equal(activity.total.running, undefined);
 });

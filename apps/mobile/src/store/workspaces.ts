@@ -207,6 +207,130 @@ export function groupStartsCollapsed(group: SessionGroup, threshold = 30): boole
   return group.key === UNGROUPED_KEY && group.sessions.length > threshold;
 }
 
+// ---------------------------------------------------------------------------
+// Per-workspace activity (home screen strip + picker)
+// ---------------------------------------------------------------------------
+
+/**
+ * What is happening inside one workspace, stated without loading that
+ * workspace's session page.
+ *
+ * Two different sources, deliberately kept distinguishable:
+ *
+ *  - `pending` is **exact for every workspace**. The phone holds the complete
+ *    approval/question set (`pending/list` plus push frames, protocol §7.6) and
+ *    every card carries its owning `workspaceId`, so nothing has to be inferred.
+ *  - `running` is only knowable from the host. The session page loaded on the
+ *    phone describes the CURRENT workspace alone (protocol §5.8.5), so
+ *    `SessionSummary.running` can never answer "is anything running over
+ *    there?". `workspace/list.runningCount` is what makes that answer
+ *    possible; `undefined` means the host does not publish it and the surface
+ *    must stay silent instead of showing an invented zero.
+ */
+export interface WorkspaceActivity {
+  /** Running sessions, or `undefined` when this host cannot report a count. */
+  running?: number;
+  /** Approval/question cards waiting on the user; always exact. */
+  pending: number;
+}
+
+/** Activity for every workspace, plus the whole-computer totals. */
+export interface WorkspaceActivityIndex {
+  /** Keyed by workspace id (and {@link UNGROUPED_KEY} when it is current). */
+  byKey: Map<string, WorkspaceActivity>;
+  /**
+   * Totals across the registered workspaces.
+   *
+   * `running` is `undefined` unless EVERY registered workspace could be counted,
+   * because a partial sum reads as a smaller truth than the real one: showing
+   * "2 运行中" while three more workspaces are unknown would be a lie the user
+   * cannot detect. `pending` is always exact (see {@link WorkspaceActivity}).
+   */
+  total: WorkspaceActivity;
+}
+
+/**
+ * A host count, or `undefined` when it is not a usable number.
+ *
+ * `workspace/list` items cross the wire as-is (the client only checks that
+ * `items` is an array), so a malformed `runningCount` from a buggy host must not
+ * reach a badge: `"3"` or a negative number would otherwise render as text or
+ * silently poison the total. Anything unusable is treated exactly like an
+ * absent field — the surface stays silent.
+ */
+function hostCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Derive per-workspace activity for the strip and the picker sheet.
+ *
+ * `sessions` is whatever page the store currently holds — the current
+ * workspace's rows only. It is used solely as a fallback for the CURRENT
+ * workspace on hosts that predate `workspace/list.runningCount`, which is the
+ * same figure the session header already derives from those rows.
+ *
+ * `actionablePending` must be the same card set the pending centre shows, so the
+ * workspace rows can never disagree with the approval list about what is waiting.
+ */
+export function workspaceActivity(
+  sessions: ReadonlyArray<SessionSummary>,
+  actionablePending: ReadonlyArray<PendingWorkspaceMember>,
+  workspaces: WorkspaceListValue | null,
+  currentKey: string | undefined,
+): WorkspaceActivityIndex {
+  const known = new Set(workspaces?.items.map((workspace) => workspace.workspaceId) ?? []);
+
+  /** Loaded running rows, bucketed exactly like every other workspace count. */
+  const loadedRunning = new Map<string, number>();
+  for (const session of sessions) {
+    if (session.running !== true) continue;
+    const key = session.workspaceId !== undefined && known.has(session.workspaceId) ? session.workspaceId : UNGROUPED_KEY;
+    loadedRunning.set(key, (loadedRunning.get(key) ?? 0) + 1);
+  }
+
+  const pending = new Map<string, number>();
+  for (const card of actionablePending) {
+    const key = card.workspaceId !== undefined && known.has(card.workspaceId) ? card.workspaceId : UNGROUPED_KEY;
+    pending.set(key, (pending.get(key) ?? 0) + 1);
+  }
+
+  const byKey = new Map<string, WorkspaceActivity>();
+  let runningTotal = 0;
+  let runningComplete = workspaces !== null;
+  for (const workspace of workspaces?.items ?? []) {
+    const key = workspace.workspaceId;
+    // The host's count is complete. The loaded page is only a LOWER BOUND: it is
+    // paginated (protocol §5.8.5), so zero loaded running rows does not prove the
+    // workspace is idle — a running session may sit on a later page. It is used
+    // only when it observed something, and only for the current workspace, which
+    // is the sole page the phone actually holds.
+    const loaded = key === currentKey ? loadedRunning.get(key) ?? 0 : 0;
+    const running = hostCount(workspace.runningCount) ?? (loaded > 0 ? loaded : undefined);
+    if (running === undefined) runningComplete = false;
+    else runningTotal += running;
+    byKey.set(key, { ...(running === undefined ? {} : { running }), pending: pending.get(key) ?? 0 });
+  }
+
+  // Ungrouped is not a registered workspace, so it has no host-side count. It is
+  // only ever described while it is the current scope (the one case where the
+  // loaded page really is its membership) — matching `workspaceStripOptions`.
+  if (currentKey === UNGROUPED_KEY) {
+    const running = loadedRunning.get(UNGROUPED_KEY) ?? 0;
+    runningTotal += running;
+    byKey.set(UNGROUPED_KEY, { running, pending: pending.get(UNGROUPED_KEY) ?? 0 });
+  }
+
+  const pendingTotal = [...pending.values()].reduce((sum, value) => sum + value, 0);
+  return {
+    byKey,
+    total: {
+      ...(runningComplete ? { running: runningTotal } : {}),
+      pending: pendingTotal,
+    },
+  };
+}
+
 /** Resolve which Workspace a new session will join, for the composer/sheet copy. */
 export function pendingCreateWorkspace(
   remembered: string | undefined,

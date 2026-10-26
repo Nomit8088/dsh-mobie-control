@@ -18,6 +18,8 @@ import {
   hostConnectionCard,
   runningSummary,
   shortDir,
+  workspaceActivityBadges,
+  workspaceActivityLabel,
 } from "../src/ui/codex/view-model.ts";
 
 const hosts = [
@@ -125,6 +127,24 @@ test("empty/offline copy and composer placeholder follow the connection", () => 
 test("running summary only appears when something runs", () => {
   assert.equal(runningSummary([{ sessionId: "s_1" }]), undefined);
   assert.equal(runningSummary([{ sessionId: "s_1", running: true }, { sessionId: "s_2", running: true }]), "2 运行中");
+});
+
+test("workspace activity badges omit zeros and stay silent when running is unknown", () => {
+  // Nothing happening: no chips at all, so idle workspaces stay quiet.
+  assert.deepEqual(workspaceActivityBadges({ running: 0, pending: 0 }), []);
+  // Unknown running (older host) must not print a number the host never sent.
+  assert.deepEqual(workspaceActivityBadges({ pending: 0 }), []);
+  assert.deepEqual(workspaceActivityBadges({ running: 2, pending: 1 }), ["2 运行中", "1 待审批"]);
+  // Running is listed before pending: it is the state that changes on its own.
+  assert.deepEqual(workspaceActivityBadges({ running: 1, pending: 0 }), ["1 运行中"]);
+  assert.deepEqual(workspaceActivityBadges({ pending: 3 }), ["3 待审批"]);
+});
+
+test("workspace activity label is undefined when there is nothing to announce", () => {
+  // A dangling comma in a row's accessibility label would be worse than silence.
+  assert.equal(workspaceActivityLabel({ running: 0, pending: 0 }), undefined);
+  assert.equal(workspaceActivityLabel({ running: 2, pending: 1 }), "2 运行中，1 待审批");
+  assert.equal(workspaceActivityLabel({ running: 1, pending: 0 }), "1 运行中");
 });
 
 test("shortDir keeps the last two segments", () => {

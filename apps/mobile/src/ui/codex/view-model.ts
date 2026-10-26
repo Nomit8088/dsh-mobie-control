@@ -9,6 +9,7 @@ import type { SessionSummary } from "@dsh-mobile/protocol";
 
 import type { ConnectionPhase } from "../../contracts/host.ts";
 import { sessionTitle } from "../../store/logic.ts";
+import type { WorkspaceActivity } from "../../store/workspaces.ts";
 
 export type ChipState = "online" | "reconnecting" | "offline" | "revoked";
 
@@ -164,6 +165,32 @@ export function composerPlaceholder(phase: ConnectionPhase): string {
 export function runningSummary(sessions: ReadonlyArray<SessionSummary>): string | undefined {
   const running = sessions.filter((session) => session.running === true).length;
   return running === 0 ? undefined : `${String(running)} 运行中`;
+}
+
+/**
+ * Chip labels for one workspace's activity, in reading order.
+ *
+ * Zero counts are omitted entirely: a 「0 运行中」 chip on every idle workspace
+ * would be noise on a picker whose job is to answer "where is the work?". The
+ * running figure is dropped when the host cannot report it (`undefined`), while
+ * a pending count of zero is a real fact and simply draws no chip.
+ */
+export function workspaceActivityBadges(activity: WorkspaceActivity): string[] {
+  const labels: string[] = [];
+  if (activity.running !== undefined && activity.running > 0) labels.push(`${String(activity.running)} 运行中`);
+  if (activity.pending > 0) labels.push(`${String(activity.pending)} 待审批`);
+  return labels;
+}
+
+/**
+ * Spoken form of {@link workspaceActivityBadges} for one sheet row.
+ *
+ * `undefined` when there is nothing to announce, so the row's accessibility
+ * label keeps its plain shape instead of gaining a dangling comma.
+ */
+export function workspaceActivityLabel(activity: WorkspaceActivity): string | undefined {
+  const labels = workspaceActivityBadges(activity);
+  return labels.length === 0 ? undefined : labels.join("，");
 }
 
 /** Shorten a working directory for one-line metadata ("…/dsh-mobie-control"). */

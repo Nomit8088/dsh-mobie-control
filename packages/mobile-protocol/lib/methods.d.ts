@@ -76,6 +76,19 @@ export interface WorkspaceSummary {
     path: string;
     /** Sessions visible to the phone in this Workspace (same filter as session/list). */
     sessionCount: number;
+    /**
+     * Sessions in this Workspace whose agent is running right now (§5.8.1).
+     *
+     * Load-bearing for the workspace surfaces: the phone only ever loads the
+     * CURRENT workspace's session page, so without this count a workspace the
+     * user is not looking at could never show that something is running inside
+     * it. The host derives it from the same single session scan that produces
+     * {@link sessionCount}, so it costs nothing extra.
+     *
+     * Absent on hosts that predate the field; the phone must then show no
+     * running figure rather than an invented zero.
+     */
+    runningCount?: number;
     createdAt: string;
     updatedAt: string;
 }

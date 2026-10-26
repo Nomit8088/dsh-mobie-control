@@ -71,7 +71,7 @@ import {
   groupWorkspaceOptions,
   type GroupWorkspaceOption,
 } from "../ui/codex/SessionGroupHeader.tsx";
-import { WorkspaceStrip } from "../ui/codex/WorkspaceRail.tsx";
+import { WorkspaceActivityBadges, WorkspaceStrip } from "../ui/codex/WorkspaceRail.tsx";
 import { SessionRow, type SessionDragSession } from "../ui/codex/SessionRow.tsx";
 import {
   ArchivedFilterSheet,
@@ -100,6 +100,7 @@ import {
   hostConnectionCard,
   runningSummary,
   shortDir,
+  workspaceActivityBadges,
 } from "../ui/codex/view-model.ts";
 import {
   UNGROUPED_KEY,
@@ -107,6 +108,7 @@ import {
   groupSessionsByWorkspace,
   groupStartsCollapsed,
   resolveCurrentWorkspace,
+  workspaceActivity,
   workspaceRailOptions,
 } from "../store/workspaces.ts";
 import { APP_VERSION_FALLBACK } from "../version.ts";
@@ -319,6 +321,19 @@ export function CodexControlScreen() {
     [workspaces, currentWorkspaceKey],
   );
 
+  /**
+   * What each workspace is doing, for the strip and the picker.
+   *
+   * `actionable` is the same card set the 待处理 section renders, so the counts
+   * on a workspace row can never contradict the approvals actually listed. The
+   * running half comes from the host (`workspace/list.runningCount`), because the
+   * loaded `sessions` page only ever describes the current workspace.
+   */
+  const activity = useMemo(
+    () => workspaceActivity(sessions, actionable, workspaces, currentWorkspaceKey),
+    [sessions, actionable, workspaces, currentWorkspaceKey],
+  );
+
   function isGroupCollapsed(key: string, memberCount: number): boolean {
     const explicit = collapsedGroups[key];
     if (explicit !== undefined) return explicit;
@@ -524,6 +539,7 @@ export function CodexControlScreen() {
         <WorkspaceStrip
           options={railOptions}
           currentKey={currentWorkspaceKey}
+          activity={activity.total}
           loading={workspacesLoading}
           error={workspacesError}
           online={online}
@@ -815,12 +831,21 @@ export function CodexControlScreen() {
         subtitle="会话列表与接下来新建的会话都跟随当前工作区。"
         busy={false}
         error={workspacesError ?? (workspaces === null ? "电脑未提供工作区列表，新会话将使用电脑默认目录。" : undefined)}
-        options={switcherOptions.map((option) => ({
-          id: option.key,
-          label: option.title,
-          description: option.path === undefined ? `${String(option.sessionCount)} 个会话` : `${option.path} · ${String(option.sessionCount)} 个会话`,
-          selected: option.current,
-        }))}
+        options={switcherOptions.map((option) => {
+          // Every row reports its own workspace, so a workspace the user is not
+          // looking at can still say "2 运行中 / 1 待审批".
+          const rowActivity = activity.byKey.get(option.key);
+          const labels = rowActivity === undefined ? [] : workspaceActivityBadges(rowActivity);
+          return {
+            id: option.key,
+            label: option.title,
+            description: option.path === undefined ? `${String(option.sessionCount)} 个会话` : `${option.path} · ${String(option.sessionCount)} 个会话`,
+            selected: option.current,
+            ...(labels.length === 0
+              ? {}
+              : { badges: <WorkspaceActivityBadges activity={rowActivity} />, badgesLabel: labels.join("，") }),
+          };
+        })}
         onSelect={(id) => switchWorkspace(id)}
         onClose={() => setSwitcherOpen(false)}
         footer={<ActionButton label="刷新工作区" onPress={() => void refreshWorkspaces()} />}

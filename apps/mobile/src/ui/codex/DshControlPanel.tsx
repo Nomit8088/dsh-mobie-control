@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { Alert, Text, View } from "react-native";
 import type { ControlModelOption, SessionSettingsPatch } from "@dsh-mobile/protocol";
 import { useAppStore, useAppStoreApi } from "../../store/AppStoreProvider.tsx";
-import { pendingCreateWorkspace, UNGROUPED_KEY } from "../../store/workspaces.ts";
+import { isPendingRespondable } from "../../store/logic.ts";
+import { pendingCreateWorkspace, UNGROUPED_KEY, workspaceActivity } from "../../store/workspaces.ts";
 import { DshConfigBar, DshSelectionSheet, type DshSelectionOption } from "./DshControls.tsx";
 import {
   InfoIcon,
@@ -23,6 +24,8 @@ import {
 import { ActionButton, text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 import { canApplyConfig, commitModelSelection, modelEffortLabel, sameModel, type ModelSelectionScope } from "./model-selection.ts";
+import { workspaceActivityBadges } from "./view-model.ts";
+import { WorkspaceActivityBadges } from "./WorkspaceRail.tsx";
 
 /**
  * Glyph for one permission preset. Unknown Host presets get no icon, matching the
@@ -94,10 +97,24 @@ export function DshWorkspaceBar() {
   const ungrouped = state.createWorkspaceId === UNGROUPED_KEY;
   const label = ungrouped ? "未分组" : current?.title ?? (workspaces === null ? "电脑默认" : "选择工作区");
   const hasUngrouped = ungrouped || (workspaces !== null && (workspaces.items.length === 0 || state.sessions.some((session) => !workspaces.items.some((workspace) => workspace.workspaceId === session.workspaceId))));
-  const options = (workspaces?.items ?? []).map((workspace) => ({
-    id: workspace.workspaceId, label: workspace.title,
-    description: `${workspace.path} · ${workspace.sessionCount} 个会话`, selected: !ungrouped && workspace.workspaceId === current?.workspaceId,
-  }));
+  // Same activity index as the home strip, so both workspace pickers agree about
+  // which workspaces are busy (the pending half is exact for every workspace;
+  // the running half comes from the host — see `store/workspaces.ts`).
+  const activity = workspaceActivity(
+    state.sessions,
+    Object.values(state.pending).filter((card) => card.status === "pending" || card.status === "submitting" || isPendingRespondable(card)),
+    workspaces,
+    state.createWorkspaceId,
+  );
+  const options = (workspaces?.items ?? []).map((workspace) => {
+    const rowActivity = activity.byKey.get(workspace.workspaceId);
+    const labels = rowActivity === undefined ? [] : workspaceActivityBadges(rowActivity);
+    return {
+      id: workspace.workspaceId, label: workspace.title,
+      description: `${workspace.path} · ${workspace.sessionCount} 个会话`, selected: !ungrouped && workspace.workspaceId === current?.workspaceId,
+      ...(labels.length === 0 ? {} : { badges: <WorkspaceActivityBadges activity={rowActivity} />, badgesLabel: labels.join("，") }),
+    };
+  });
   return <View style={{ paddingVertical: 4 }}>
     <DshConfigBar items={[{
       key: "workspace", label: `工作区 · ${label}`, accessibilityLabel: `当前工作区：${label}，选择工作区`, disabled: !online || state.creatingSession || state.sending,

@@ -65,6 +65,38 @@ test("list reports the archived set from the registry", () => {
   assert.deepEqual(service.list([]).archivedSessionIds, ["gone-1", "gone-2"]);
 });
 
+test("runningCount rides on the same scan so unopened workspaces can report activity", () => {
+  // The phone loads only the current workspace's page, so this count is the only
+  // way a workspace the user is NOT looking at can show that an agent is working.
+  const service = new WorkspaceService(
+    registry([workspace("w1", "D:/a"), workspace("w2", "D:/b"), workspace("w3", "D:/c")]),
+    controller(),
+  );
+  const value = service.list([
+    { sessionId: "s1", workspaceId: "w1", running: true },
+    { sessionId: "s2", workspaceId: "w1", running: true },
+    { sessionId: "s3", workspaceId: "w1", running: false },
+    { sessionId: "s4", workspaceId: "w2", running: true },
+    // Ungrouped running sessions must not inflate any workspace.
+    { sessionId: "s9", running: true },
+  ]);
+  assert.deepEqual(value.items.map((item) => [item.workspaceId, item.sessionCount, item.runningCount]), [
+    ["w1", 3, 2],
+    ["w2", 1, 1],
+    // An idle workspace is a fact the host can see, so it is 0 — not absent.
+    ["w3", 0, 0],
+  ]);
+});
+
+test("runningCount counts only sessions the phone may actually see", () => {
+  // `list()` is fed the already-filtered visible rows (§5.8.2), so an archived
+  // running session is absent from the input and cannot be counted.
+  const service = new WorkspaceService(registry([workspace("w1", "D:/a")], ["s-archived"]), controller());
+  const value = service.list([{ sessionId: "s-live", workspaceId: "w1", running: true }]);
+  assert.equal(value.items[0].runningCount, 1);
+  assert.equal(value.items[0].sessionCount, 1);
+});
+
 test("a configured default workspace is reported without any create call", () => {
   const ctrl = controller();
   const service = new WorkspaceService(registry([workspace("w1", "D:/projects/mobile")]), ctrl, {

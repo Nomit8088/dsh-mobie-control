@@ -226,6 +226,13 @@ export declare class WorkspaceService {
      * `sessionCount` is computed from the SAME filtered session list the phone
      * receives (protocol §5.8.2), so a group header can never claim a count the
      * phone cannot actually see.
+     *
+     * `runningCount` rides on that same scan. It exists because the phone loads
+     * only the CURRENT workspace's session page (protocol §5.8.5), so
+     * `SessionSummary.running` is available exclusively for the workspace the user
+     * happens to be looking at — every other workspace would look idle even while
+     * an agent is working in it. Counting here costs one extra pass over rows the
+     * caller already materialized, so no second upstream read is introduced.
      */
     list(visibleSessions: readonly SessionSummary[]): WorkspaceListValue;
     /**

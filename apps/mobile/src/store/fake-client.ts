@@ -540,7 +540,20 @@ export class FakeClientImpl implements FakeClient {
     if (this.failWorkspaces !== undefined) throw this.failWorkspaces;
     if (!this.workspaceCapability) return null;
     return {
-      items: [...this.workspaceList],
+      // Mirror the real bridge (§5.8.1): `runningCount` is derived from the same
+      // visible-session scan that produces `sessionCount`, so the double cannot
+      // drift into reporting a count the host would never send. An explicit
+      // value on the row still wins, which is how a test simulates a host that
+      // publishes no count at all by omitting it from an idle workspace.
+      items: this.workspaceList.map((workspace) => {
+        const visible = this.sessionListFor("hide").filter(
+          (session) => session.workspaceId === workspace.workspaceId,
+        );
+        return {
+          ...workspace,
+          runningCount: workspace.runningCount ?? visible.filter((session) => session.running === true).length,
+        };
+      }),
       archivedSessionIds: [...this.archivedSessionIds],
       // §5.8.4: an absent pin set stays absent — never fabricate an empty array.
       ...(this.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: [...this.pinnedSessionIds] }),

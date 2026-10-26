@@ -368,20 +368,32 @@ export class WorkspaceService {
    * `sessionCount` is computed from the SAME filtered session list the phone
    * receives (protocol §5.8.2), so a group header can never claim a count the
    * phone cannot actually see.
+   *
+   * `runningCount` rides on that same scan. It exists because the phone loads
+   * only the CURRENT workspace's session page (protocol §5.8.5), so
+   * `SessionSummary.running` is available exclusively for the workspace the user
+   * happens to be looking at — every other workspace would look idle even while
+   * an agent is working in it. Counting here costs one extra pass over rows the
+   * caller already materialized, so no second upstream read is introduced.
    */
   list(visibleSessions: readonly SessionSummary[]): WorkspaceListValue {
     if (this.registry === undefined) throw new BridgeError("workspace/unavailable");
     const counts = new Map<string, number>();
+    const running = new Map<string, number>();
     for (const session of visibleSessions) {
       const workspaceId = session.workspaceId;
       if (workspaceId === undefined) continue;
       counts.set(workspaceId, (counts.get(workspaceId) ?? 0) + 1);
+      if (session.running === true) running.set(workspaceId, (running.get(workspaceId) ?? 0) + 1);
     }
     const items: WorkspaceSummary[] = this.registry.list().map((workspace) => ({
       workspaceId: String(workspace.id),
       title: workspace.title,
       path: workspace.path,
       sessionCount: counts.get(String(workspace.id)) ?? 0,
+      // Always emitted, zero included: the host CAN see every workspace, so a
+      // zero is a fact here, unlike the absent-field case on an older bridge.
+      runningCount: running.get(String(workspace.id)) ?? 0,
       createdAt: workspace.createdAt,
       updatedAt: workspace.updatedAt,
     }));

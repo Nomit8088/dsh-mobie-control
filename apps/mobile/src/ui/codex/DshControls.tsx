@@ -35,7 +35,19 @@ export function DshConfigBar({ items }: DshConfigBarProps) {
   </ScrollView>;
 }
 
-export interface DshSelectionOption { id: string; label: string; description?: string; selected?: boolean; disabled?: boolean; valueLabel?: string; disclosure?: boolean }
+export interface DshSelectionOption { id: string; label: string; description?: string; selected?: boolean; disabled?: boolean; valueLabel?: string; disclosure?: boolean;
+  /**
+   * Status chips drawn before the value/checkmark, e.g. the workspace picker's
+   * 「2 运行中」/「1 待审批」. Kept as a node so this generic sheet stays free of
+   * workspace-specific semantics.
+   */
+  badges?: ReactNode;
+  /**
+   * Spoken form of {@link badges}. A node cannot be read back, so the caller
+   * supplies the same facts as text and the row announces both; without it a
+   * screen-reader user would not learn that a workspace is busy.
+   */
+  badgesLabel?: string }
 export interface DshSelectionSheetProps {
   visible: boolean;
   title: string;
@@ -96,8 +108,9 @@ export function DshSelectionSheet({ visible, title, subtitle, options, busy = fa
     {filtered.length === 0 ? <Text style={text(metrics.font.body, { color: colors.textSecondary, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.lg })}>
       {options.length === 0 ? "暂无可选项" : "没有匹配的选项"}
     </Text> : filtered.map((option) => {
-      const accessibilityLabel = `${option.label}${option.description ? `，${option.description}` : ""}${option.valueLabel ? `，思考强度：${option.valueLabel}` : ""}${option.disclosure ? "，选择思考强度" : ""}`;
-      const trailing = <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, maxWidth: "48%" }}>
+      const accessibilityLabel = `${option.label}${option.description ? `，${option.description}` : ""}${option.badgesLabel ? `，${option.badgesLabel}` : ""}${option.valueLabel ? `，思考强度：${option.valueLabel}` : ""}${option.disclosure ? "，选择思考强度" : ""}`;
+      const trailing = <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, maxWidth: "52%" }}>
+        {option.badges}
         {option.valueLabel ? <Text style={text(metrics.font.small, { color: colors.textSecondary, flexShrink: 1 })}>{option.valueLabel}</Text> : null}
         {option.selected ? <Text style={text(metrics.font.body, { color: colors.text })}>✓</Text> : null}
         {option.disclosure ? <Text style={text(metrics.font.header, { color: colors.textTertiary })}>›</Text> : null}

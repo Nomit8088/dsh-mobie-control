@@ -1004,7 +1004,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
     "items": [
       { "workspaceId": "60bf536e-…", "title": "dsh_mobie",
         "path": "D:\\dev\\agentPrograms\\dsh_mobie",
-        "sessionCount": 10, "createdAt": "2026-10-18T11:35:24.613Z",
+        "sessionCount": 10, "runningCount": 2,
+        "createdAt": "2026-10-18T11:35:24.613Z",
         "updatedAt": "2026-10-19T14:57:39.153Z" }
     ],
     "archivedSessionIds": ["session-…"],
@@ -1026,6 +1027,13 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   手机看到的行数会多于 `sessionCount`；**分组标题的计数必须由手机按当前筛选结果自行统计**，
   不要拿 `sessionCount` 去对齐 `show`/`only` 的行数。未分组的数量**不在本响应内**
   （同样由手机统计 `workspaceId === undefined`）。
+- `runningCount` 是该 workspace 内**此刻有 Agent 在运行**的会话数，口径与 `sessionCount` 完全一致
+  （同一次扫描、同一过滤，`running === true` 的行）。它存在的唯一理由是：手机只加载**当前工作区**的
+  会话页（§5.8.5），`SessionSummary.running` 因此永远无法回答「另一个工作区里有没有在跑」——
+  首页工作区横条与选择弹窗的「N 运行中」只能来自这里。空闲工作区返回 `0`（宿主看得到，就是事实），
+  老 bridge **缺省该字段**，手机此时必须**不显示运行数**，不得当成 0。
+  注意：本字段只覆盖**运行中**。审批/提问的按工作区计数由手机用 `pending/list` + 推送帧自算
+  （每张卡都带 `workspaceId`，§7.6），不需要新增方法。
 - `archivedSessionIds` 是**权威归档集合**（不再是「只读隐藏名单」）：三个筛选模式与
   `SessionSummary.archived` 都以它为准；手机在归档/取消归档成功后用返回值原地更新它（§5.8.2）。
   该数组是追加顺序，**不代表任何显示顺序**。

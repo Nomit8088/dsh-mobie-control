@@ -22,20 +22,26 @@
  */
 import { Pressable, Text, View } from "react-native";
 
-import type { WorkspaceFilterOption } from "../../store/workspaces.ts";
+import type { WorkspaceActivity, WorkspaceFilterOption } from "../../store/workspaces.ts";
 import { ChevronRightIcon } from "./icons.tsx";
-import { text } from "./Primitives.tsx";
+import { Badge, text } from "./Primitives.tsx";
 import { metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useCodexColors } from "./tokens.ts";
+import { workspaceActivityBadges } from "./view-model.ts";
 
 /**
  * One-line workspace summary under the top bar.
  *
  * `label` is the current workspace's title; `detail` is the per-workspace
  * session counts, mirroring「子代理 4 · 后台任务 3」 on the activity strip.
+ *
+ * The activity badges are the point of this row: they report what is happening
+ * in the OTHER workspaces too, which the session list cannot do because it only
+ * ever holds the current workspace's page (see `store/workspaces.ts`).
  */
 export function WorkspaceStrip({
   options,
   currentKey,
+  activity,
   loading = false,
   error,
   online,
@@ -44,6 +50,8 @@ export function WorkspaceStrip({
   options: readonly WorkspaceFilterOption[];
   /** The workspace the list and new sessions follow; `undefined` = host default. */
   currentKey: string | undefined;
+  /** Whole-computer activity, shown so other workspaces stay visible. */
+  activity: WorkspaceActivity;
   loading?: boolean;
   /** Host-side failure to read `workspace/list`. */
   error?: string;
@@ -63,10 +71,15 @@ export function WorkspaceStrip({
   const detail = !online || error !== undefined || options.length === 0
     ? `${String(options.length)} 个工作区`
     : `${String(options.length)} 个工作区 · ${String(total)} 个会话`;
+  const showActivity = online && error === undefined;
+  const activityLabels = workspaceActivityBadges(activity);
+  const accessibilityActivity = !showActivity || activityLabels.length === 0
+    ? ""
+    : `，${activityLabels.join("，")}`;
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`工作区，当前 ${label}，${detail}，点击切换`}
+      accessibilityLabel={`工作区，当前 ${label}，${detail}${accessibilityActivity}，点击切换`}
       onPress={onPress}
       style={({ pressed }) => ({
         flexDirection: "row",
@@ -94,6 +107,7 @@ export function WorkspaceStrip({
       >
         {label}
       </Text>
+      {showActivity ? <WorkspaceActivityBadges activity={activity} /> : null}
       <Text numberOfLines={1} style={text(metrics.font.micro, { color: colors.textTertiary })}>
         {detail}
       </Text>
@@ -130,6 +144,30 @@ function WorkspaceMark() {
           backgroundColor: colors.textTertiary,
         }}
       />
+    </View>
+  );
+}
+
+/**
+ * The 「2 运行中」/「1 待审批」 chips for one workspace, or `null` when it is idle.
+ *
+ * Shared by the home strip, the home picker and the composer's workspace picker
+ * so the three surfaces cannot drift apart. Zero counts draw nothing at all: a
+ * row whose job is to answer "where is the work?" must not spend its width
+ * saying "nothing here" three times.
+ */
+export function WorkspaceActivityBadges({
+  activity,
+}: {
+  activity: WorkspaceActivity | undefined;
+}) {
+  if (activity === undefined) return null;
+  const running = activity.running ?? 0;
+  if (running === 0 && activity.pending === 0) return null;
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      {running > 0 ? <Badge label={`${String(running)} 运行中`} tone="running" /> : null}
+      {activity.pending > 0 ? <Badge label={`${String(activity.pending)} 待审批`} tone="warn" /> : null}
     </View>
   );
 }
