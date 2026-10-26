@@ -1,12 +1,13 @@
 /** A quiet singing idle: native-driver motion, two persistent speech layers. */
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Animated, Easing, StyleSheet, Text, View } from "react-native";
 import {
   MASCOT_INPUT, MASCOT_TILT, MASCOT_Y, SONG_COLORS, SONG_DELAY_MS,
-  SONG_INPUT, SONG_LINES, SONG_OPACITY, SONG_PERIOD_MS, SONG_TRANSITION_MS, SONG_Y,
+  SONG_INPUT, SONG_VERSES, SONG_OPACITY, SONG_PERIOD_MS, SONG_TRANSITION_MS, SONG_Y,
 } from "./splash-timeline.ts";
 
 export function SplashPerformance({ still, size, children }: { still: boolean; size: number; children: ReactNode }) {
+  const [songLines] = useState(() => SONG_VERSES[Math.floor(Math.random() * SONG_VERSES.length)]!);
   const clock = useRef(new Animated.Value(0)).current;
   const reveal = useRef(new Animated.Value(still ? 1 : 0)).current;
   useEffect(() => {
@@ -28,11 +29,11 @@ export function SplashPerformance({ still, size, children }: { still: boolean; s
 
   return (
     <View style={{ width: size, height: size }}>
-      <Animated.View style={[styles.lyrics, {
+      <Animated.View style={[styles.lyrics, { width: size * 0.76 }, {
         opacity: reveal,
         transform: [{ translateY: reveal.interpolate({ inputRange: [0, 1], outputRange: [12, 0] }) }],
       }]}>
-        {SONG_LINES.map((line, index) => (
+        {songLines.map((line, index) => (
           <Animated.View key={line} style={[styles.bubbleSlot, {
             opacity: clock.interpolate({ inputRange: SONG_INPUT, outputRange: SONG_OPACITY[index]! }),
             transform: [{ translateY: clock.interpolate({ inputRange: SONG_INPUT, outputRange: SONG_Y[index]! }) }],
@@ -55,9 +56,9 @@ export function SplashPerformance({ still, size, children }: { still: boolean; s
 }
 
 const styles = StyleSheet.create({
-  lyrics: { position: "absolute", bottom: "100%", left: -24, right: -24, height: 80, marginBottom: 12 },
-  bubbleSlot: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "flex-end", paddingBottom: 10 },
-  bubble: { backgroundColor: SONG_COLORS.bubble, borderColor: SONG_COLORS.border, borderWidth: 1, borderRadius: 22, paddingHorizontal: 22, paddingVertical: 13 },
-  lyric: { color: SONG_COLORS.text, fontSize: 18, lineHeight: 26, fontWeight: "500", letterSpacing: 0.2 },
-  tail: { position: "absolute", bottom: -6, alignSelf: "center", width: 10, height: 10, backgroundColor: SONG_COLORS.bubble, borderRightWidth: 1, borderBottomWidth: 1, borderColor: SONG_COLORS.border, transform: [{ rotate: "45deg" }] },
+  lyrics: { position: "absolute", bottom: "90%", left: "52%", maxWidth: 156, height: 76, zIndex: 1 },
+  bubbleSlot: { ...StyleSheet.absoluteFill, alignItems: "flex-start", justifyContent: "flex-end", paddingBottom: 8 },
+  bubble: { maxWidth: "100%", backgroundColor: SONG_COLORS.bubble, borderColor: SONG_COLORS.border, borderWidth: 1, borderRadius: 14, paddingHorizontal: 11, paddingVertical: 8 },
+  lyric: { color: SONG_COLORS.text, fontSize: 13, lineHeight: 18, fontWeight: "500" },
+  tail: { position: "absolute", bottom: -4, left: 14, width: 7, height: 7, backgroundColor: SONG_COLORS.bubble, borderRightWidth: 1, borderBottomWidth: 1, borderColor: SONG_COLORS.border, transform: [{ rotate: "45deg" }] },
 });

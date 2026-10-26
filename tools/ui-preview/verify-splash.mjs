@@ -89,6 +89,11 @@ async function layoutSnapshot() {
     });
     return { width: innerWidth, documentWidth: document.documentElement.scrollWidth, offenders, bubblesFit,
       phone: { width: bounds.width, height: bounds.height, color: getComputedStyle(stage).backgroundColor },
+      upperRight: [...stage.querySelectorAll('.bubble-slot')].every(el => {
+        if (Number(getComputedStyle(el).opacity) < .01) return true;
+        const r = el.querySelector('.bubble').getBoundingClientRect();
+        return r.left > (mascot.left + mascot.right) / 2 && r.bottom < mascot.top + mascot.height * .2 && r.width <= 157;
+      }),
       centered: Math.abs((mascot.left + mascot.right - bounds.left - bounds.right) / 2) < 1 && Math.abs((mascot.top + mascot.bottom - bounds.top - bounds.bottom) / 2) < 1,
     };
   })()`);
@@ -167,6 +172,20 @@ try {
   console.log('320px layout:', JSON.stringify(narrow));
   check('320px viewport has no page, stage or control overflow', narrow.documentWidth === 320 && narrow.offenders.length === 0 && narrow.bubblesFit && narrow.centered);
   check('mobile stage stays pure black with its avatar centered', narrow.phone.color === 'rgb(0, 0, 0)' && narrow.centered);
+  check('compact speech bubble sits at the upper right of the avatar', narrow.upperRight);
+  const verseCount = await evaluate('window.splashPreview.verseCount');
+  const seenVerses = new Set();
+  for (let verse = 0; verse < verseCount; verse++) {
+    await evaluate(`window.splashPreview.setVerse(${verse})`);
+    seenVerses.add(JSON.stringify((await layerSnapshot()).map(layer => layer.text)));
+    for (const time of [1450, midpoint, 2700]) {
+      await evaluate(`window.splashPreview.seek(${time})`);
+      const layout = await layoutSnapshot();
+      check(`verse ${verse + 1} fits the upper-right bubble at ${time} ms on a narrow screen`, layout.bubblesFit && layout.upperRight);
+    }
+  }
+  check('all ten song couplets are distinct', verseCount === 10 && seenVerses.size === verseCount);
+  await evaluate(`window.splashPreview.setVerse(0); window.splashPreview.seek(${midpoint})`);
   await metrics(844, 390);
   const landscape = await layoutSnapshot();
   console.log('Landscape layout:', JSON.stringify(landscape));
