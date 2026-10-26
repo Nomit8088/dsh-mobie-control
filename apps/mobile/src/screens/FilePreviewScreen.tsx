@@ -74,15 +74,16 @@ export function FilePreviewScreen({ sessionId, seq, index, title }: { sessionId:
   /** stat → (out-of-workspace gate) → download → render. */
   const load = useCallback(
     async (options?: { skipCache?: boolean }) => {
-      const stat = client.fileStat;
-      const read = client.fileRead;
       const cacheStore = preview?.cache;
       const cacheKey = preview?.cacheKey;
-      if (stat === undefined || read === undefined || cacheStore === undefined || cacheKey === undefined) {
+      if (client.fileStat === undefined || client.fileRead === undefined || cacheStore === undefined || cacheKey === undefined) {
         setPhase({ kind: "error", message: "此构建缺少预览支持（缓存或主机 API 不可用）", retryable: false });
         return;
       }
-      const api: DeliverableFileApi = { stat: (args) => stat(args), read: (args) => read(args) };
+      const api: DeliverableFileApi = {
+        stat: (args) => client.fileStat!(args),
+        read: (args) => client.fileRead!(args),
+      };
       const cache = cacheStore;
       abortRef.current?.abort();
       const controller = new AbortController();

@@ -696,6 +696,100 @@ function deliverableSubtitle(file: ChatDeliverableView): string {
   return file.ext.length > 0 ? file.ext.toUpperCase() : "文件";
 }
 
+function getExtBadgeTheme(ext: string): { bg: string; text: string } {
+  const normalized = ext.toLowerCase();
+  switch (normalized) {
+    case "md":
+    case "markdown":
+      return { bg: "#2563EB", text: "#FFFFFF" };
+    case "ts":
+    case "tsx":
+    case "js":
+    case "jsx":
+      return { bg: "#0284C7", text: "#FFFFFF" };
+    case "json":
+    case "yaml":
+    case "yml":
+    case "toml":
+      return { bg: "#D97706", text: "#FFFFFF" };
+    case "py":
+    case "python":
+      return { bg: "#059669", text: "#FFFFFF" };
+    case "pdf":
+      return { bg: "#DC2626", text: "#FFFFFF" };
+    case "html":
+    case "htm":
+    case "css":
+      return { bg: "#EA580C", text: "#FFFFFF" };
+    case "png":
+    case "jpg":
+    case "jpeg":
+    case "webp":
+    case "svg":
+    case "gif":
+      return { bg: "#7C3AED", text: "#FFFFFF" };
+    default:
+      return { bg: "#4F46E5", text: "#FFFFFF" };
+  }
+}
+
+/**
+ * File type badge matching the official DSH Web card (protocol §5.11 / Web parity).
+ * Renders a colored file icon badge with the uppercased extension text (e.g. "MD", "PDF", "TS").
+ */
+export function DeliverableTypeBadge({
+  ext,
+  enabled = true,
+}: {
+  ext: string;
+  enabled?: boolean;
+}) {
+  const colors = useCodexColors();
+  const theme = getExtBadgeTheme(ext);
+  const displayExt = (ext.trim().length > 0 ? ext.trim().toUpperCase() : "DOC").slice(0, 4);
+  const bgColor = enabled ? theme.bg : colors.bgRow;
+  const textColor = enabled ? theme.text : colors.textTertiary;
+
+  return (
+    <View
+      style={{
+        width: 38,
+        height: 44,
+        borderRadius: 8,
+        backgroundColor: bgColor,
+        alignItems: "center",
+        justifyContent: "center",
+        paddingHorizontal: 2,
+        position: "relative",
+        overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          position: "absolute",
+          top: 0,
+          right: 0,
+          width: 9,
+          height: 9,
+          borderBottomLeftRadius: 5,
+          backgroundColor: enabled ? "rgba(255, 255, 255, 0.4)" : colors.border,
+        }}
+      />
+      <Text
+        numberOfLines={1}
+        style={{
+          color: textColor,
+          fontSize: displayExt.length > 3 ? 9 : 11,
+          fontWeight: "700",
+          letterSpacing: 0.5,
+        }}
+      >
+        {displayExt}
+      </Text>
+    </View>
+  );
+}
+
 function DeliverableRow({
   file,
   enabled,
@@ -706,7 +800,6 @@ function DeliverableRow({
   onOpen: (file: ChatDeliverableView) => void;
 }) {
   const colors = useCodexColors();
-  const iconColor = enabled ? colors.accent : colors.textTertiary;
   return (
     <Pressable
       accessibilityRole="button"
@@ -718,20 +811,23 @@ function DeliverableRow({
         flexDirection: "row",
         alignItems: "center",
         gap: metrics.space.md,
-        // ≥44dp touch target (style.md G4): the row itself is the target.
-        minHeight: 48,
+        minHeight: 56,
         paddingHorizontal: metrics.space.md,
         paddingVertical: metrics.space.sm,
         borderRadius: 10,
         backgroundColor: pressed && enabled ? colors.bgRow : "transparent",
       })}
     >
-      <FileIcon size={20} color={iconColor} />
-      <View style={{ flex: 1, gap: 2 }}>
-        <Text numberOfLines={1} ellipsizeMode="middle" style={text(metrics.font.body, { color: enabled ? colors.text : colors.textTertiary })}>
+      <DeliverableTypeBadge ext={file.ext} enabled={enabled} />
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="middle"
+          style={text(metrics.font.body, { weight: "600", color: enabled ? colors.text : colors.textTertiary })}
+        >
           {file.name}
         </Text>
-        <Text numberOfLines={1} style={text(metrics.font.tiny, { color: colors.textTertiary })}>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={text(metrics.font.tiny, { color: colors.textSecondary })}>
           {deliverableSubtitle(file)}
         </Text>
       </View>
@@ -762,7 +858,7 @@ export function DeliverableCard({
   const visible = expanded ? files : files.slice(0, COLLAPSED_PRESENTED_COUNT);
   const hidden = files.length - visible.length;
   return (
-    <View style={{ alignSelf: "flex-start", maxWidth: "86%", marginVertical: metrics.space.xs }}>
+    <View style={{ alignSelf: "stretch", marginVertical: metrics.space.xs }}>
       <View
         style={{
           borderRadius: 12,
