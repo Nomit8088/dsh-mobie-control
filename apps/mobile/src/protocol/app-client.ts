@@ -405,6 +405,7 @@ export class AppClientImpl implements AppClient {
   /** Detach the current connection so its callbacks become stale. */
   private teardownConnection(reason: string): ProtocolConnection | null {
     const connection = this.connection;
+    this.deviceExecutor?.cancelAll?.();
     this.connection = null;
     this.connectionToken += 1;
     this.clearReconnectTimer();
@@ -685,8 +686,8 @@ export class AppClientImpl implements AppClient {
         },
         onInteractionClosed: (frame) => this.handleInteractionClosed(connection, frame),
         onBindingRevoked: (frame) => this.handleBindingRevoked(connection, frame),
-        onDeviceCall: (args, respond) => this.handleDeviceCall(args, respond),
-        onDeviceCancel: (callId) => this.deviceExecutor?.cancel(callId),
+        onDeviceCall: (args, respond) => this.handleDeviceCall(connection, args, respond),
+        onDeviceCancel: (callId) => { if (!this.isStale(connection)) this.deviceExecutor?.cancel(callId); },
         onBye: (frame) => this.handleBye(connection, frame),
         onResyncRequired: (sessionId, reason) => this.handleResyncRequired(connection, sessionId, reason),
         onAssistantRebaseline: (sessionId, attemptId, reason) =>
@@ -789,6 +790,7 @@ export class AppClientImpl implements AppClient {
 
   private handleConnectionClosed(connection: ProtocolConnection, token: number, info: CloseInfo): void {
     if (this.connection !== connection || token !== this.connectionToken) return;
+    this.deviceExecutor?.cancelAll?.();
     this.connection = null;
     this.attemptInFlight = false;
     this.log("connection closed: code=" + String(info.code) + " reason=" + info.reason);
@@ -827,6 +829,7 @@ export class AppClientImpl implements AppClient {
   }
 
   private handleRevoked(info: CloseInfo): void {
+    this.deviceExecutor?.cancelAll?.();
     this.stopped = true;
     this.reconnectingValue = false;
     this.clearReconnectTimer();
@@ -838,6 +841,7 @@ export class AppClientImpl implements AppClient {
   }
 
   private handleRepairRequired(code: string, message: string): void {
+    this.deviceExecutor?.cancelAll?.();
     this.stopped = true;
     this.reconnectingValue = false;
     this.clearReconnectTimer();
@@ -848,6 +852,7 @@ export class AppClientImpl implements AppClient {
   }
 
   private handleFatal(code: string, message: string): void {
+    this.deviceExecutor?.cancelAll?.();
     this.stopped = true;
     this.reconnectingValue = false;
     this.clearReconnectTimer();
@@ -1331,18 +1336,29 @@ export class AppClientImpl implements AppClient {
    * DeviceExecutor over the native kernel. Absent ⇒ dispatched device calls
    * are refused with device/unavailable instead of silently dropping.
    */
-  deviceExecutor: { handle(args: { callId: string; tool: string; args: Record<string, unknown>; deadlineMs?: number }, respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void): Promise<void>; cancel(callId: string): void; toolStates(): Promise<Array<{ id: string; v: number; state: "granted" | "partial" | "denied" | "unavailable" | "unsupported"; granted?: string[] }>> } | null = null;
+  deviceExecutor: { handle(args: { callId: string; tool: string; args: Record<string, unknown>; deadlineMs?: number }, respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void, sink?: { sendDeviceResult(input: { callId: string; ok: boolean; value?: unknown; error?: { code: string; message?: string; retryable?: boolean }; durationMs?: number }): void }): Promise<void>; cancel(callId: string): void; cancelAll?(): void; toolStates(): Promise<Array<{ id: string; v: number; state: "granted" | "partial" | "denied" | "unavailable" | "unsupported"; granted?: string[] }>> } | null = null;
 
   private handleDeviceCall(
+    connection: ProtocolConnection,
     args: DeviceToolCallArgs,
     respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void,
   ): void {
+    if (this.isStale(connection)) {
+      respond({ ok: false, code: "device/offline", message: "设备请求所属连接已结束" });
+      return;
+    }
     const executor = this.deviceExecutor;
     if (executor === null) {
       respond({ ok: false, code: "device/unavailable", message: "此构建未启用设备工具" });
       return;
     }
-    void executor.handle(args, respond).catch((error: unknown) => {
+    void executor.handle(args, respond, {
+      sendDeviceResult: (input) => {
+        // A late result never moves to the replacement connection.
+        if (this.isStale(connection)) return;
+        connection.sendDeviceResult({ callId: input.callId, ok: input.ok, value: input.value, durationMs: input.durationMs, ...(input.error === undefined ? {} : { error: { code: input.error.code, message: input.error.message ?? input.error.code, retryable: input.error.retryable ?? false } }) });
+      },
+    }).catch((error: unknown) => {
       this.log("device call failed: " + (error instanceof Error ? error.message : String(error)));
     });
   }

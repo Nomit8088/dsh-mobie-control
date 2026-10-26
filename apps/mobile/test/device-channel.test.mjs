@@ -348,7 +348,7 @@ test("native kernel re-reads roots once the TTL expires (SAF grant added mid-ses
   assert.deepEqual(kernel.fsRoots(), ["/data/app/files", "/data/app/other"]);
 });
 
-test("native kernel honours a positive TTL before refreshing roots", async () => {
+test("native kernel immediately refreshes explicit permission probes despite a positive TTL", async () => {
   const clock = { at: 0 };
   const granted = ["/data/app/files"];
   const native = {
@@ -365,8 +365,8 @@ test("native kernel honours a positive TTL before refreshing roots", async () =>
 
   granted.push("/data/app/other");
   clock.at += 100;
-  await kernel.refreshFsRoots(); // inside the TTL: cached
-  assert.deepEqual(kernel.fsRoots(), ["/data/app/files"]);
+  await kernel.refreshFsRoots(); // explicit probes observe grants inside the TTL
+  assert.deepEqual(kernel.fsRoots(), ["/data/app/files", "/data/app/other"]);
 
   clock.at += 5000;
   await kernel.refreshFsRoots(); // TTL expired: re-read

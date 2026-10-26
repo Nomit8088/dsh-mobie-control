@@ -77,6 +77,7 @@ export interface DeviceConnectionInfo {
     deviceId?: string;
     bindingId?: string;
     authEpoch?: number;
+    authLeaseExpiresAt?: number;
     send(frame: Parameters<MobileSink["send"]>[0]): boolean;
 }
 export interface DeviceToolChannelOptions {

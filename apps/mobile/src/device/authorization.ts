@@ -67,8 +67,11 @@ export class DeviceAuthorization {
     const grants = await this.load();
     return platform.map((row) => {
       const localGranted = (grants[row.id]?.length ?? 0) > 0;
-      return { ...row, platformState: row.state, localGranted,
-        state: !localGranted && (row.state === "granted" || row.state === "partial") ? "denied" : row.state };
+      const granted = row.id.startsWith("fs.") && row.granted !== undefined
+        ? row.granted.filter((root) => (grants[row.id] ?? []).some((scope) => deviceScopeCovers(scope, row.id + ":" + root)))
+        : row.granted;
+      return { ...row, ...(granted === undefined ? {} : { granted }), platformState: row.state, localGranted,
+        state: (!localGranted || (row.id.startsWith("fs.") && granted?.length === 0)) && (row.state === "granted" || row.state === "partial") ? "denied" : row.state };
     });
   }
 }

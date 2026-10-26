@@ -15,8 +15,8 @@ import { metrics, useCodexColors } from "./tokens.ts";
 
 /** D1 default scopes; SAF-rooted fs scopes arrive with D2. */
 const TOOL_ROWS: Array<{ id: string; label: string; scope: string; permission?: string }> = [
-  { id: "fs.list", label: "文件列表（应用目录）", scope: "fs.list:*" },
-  { id: "fs.read", label: "文件读取（应用目录）", scope: "fs.read:*" },
+  { id: "fs.list", label: "文件列表", scope: "fs.list:*" },
+  { id: "fs.read", label: "文件读取", scope: "fs.read:*" },
   { id: "media.search", label: "相册检索", scope: "media.search:*", permission: "android.permission.READ_MEDIA_IMAGES" },
   { id: "calendar.read", label: "日程读取", scope: "calendar.read:*", permission: "android.permission.READ_CALENDAR" },
 ];
@@ -159,7 +159,7 @@ export function DeviceToolsCard() {
       <View style={{ gap: 2 }}>
         <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>设备工具授权</Text>
         <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-          可分别授权文件列表、文件读取、相册和日程，随时撤销。本机授权与当前电脑授权分别显示。
+          可分别授权文件列表、文件读取、相册和日程，随时撤销。文件操作仅限已授权目录；本机授权与当前电脑授权分别显示。
         </Text>
       </View>
       {!deviceCapability ? (

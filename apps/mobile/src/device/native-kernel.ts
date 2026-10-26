@@ -9,7 +9,7 @@ import { DeviceExecutorError, type DeviceKernel, type DeviceToolState } from "./
 interface NativeDeviceModule {
   devicePermissionStates(): Promise<Array<{ id: string; v: number; state: string; granted?: string[] }>>;
   ensureDevicePermission(permission: string): Promise<boolean>;
-  deviceFsList(root: string, max: number): Promise<Array<{ name: string; kind: string; bytes?: number }>>;
+  deviceFsList(root: string, max: number): Promise<Array<{ name: string; path?: string; kind: string; bytes?: number }>>;
   deviceFsRead(path: string, offset: number, maxBytes: number): Promise<{ data: string; bytes: number; eof: boolean }>;
   deviceFsWrite?(path: string, dataBase64: string, append: boolean): Promise<{ bytes: number }>;
   deviceMediaRecent(limit: number, days?: number): Promise<Array<Record<string, unknown>>>;
@@ -47,14 +47,14 @@ export function createNativeDeviceKernel(native: NativeDeviceModule, options: Na
   let rootsAt = 0;
   let refreshing: Promise<void> | null = null;
 
-  const refreshRoots = async (): Promise<void> => {
-    if (roots !== null && rootsTtlMs > 0 && now() - rootsAt < rootsTtlMs) return;
-    if (refreshing !== null) return refreshing;
+  const refreshRoots = async (force = false): Promise<void> => {
+    if (!force && roots !== null && rootsTtlMs > 0 && now() - rootsAt < rootsTtlMs) return;
+    if (refreshing !== null) { await refreshing; if (!force) return; }
     refreshing = (async () => {
       try {
         const states = await native.devicePermissionStates();
-        const read = states.find((tool) => tool.id === "fs.read");
-        roots = read?.granted ?? [];
+        roots = [...new Set(states.filter((tool) => ["fs.list", "fs.read", "fs.write"].includes(tool.id) &&
+          (tool.state === "granted" || tool.state === "partial")).flatMap((tool) => tool.granted ?? []))];
         rootsAt = now();
       } finally {
         refreshing = null;
@@ -67,11 +67,12 @@ export function createNativeDeviceKernel(native: NativeDeviceModule, options: Na
     // Synchronous "best known" view for callers that cannot await; the
     // executor refreshes through `refreshFsRoots` before it enforces scope.
     fsRoots: () => roots ?? [],
-    refreshFsRoots: () => refreshRoots(),
+    refreshFsRoots: () => refreshRoots(true),
     async fsList(root, max) {
-      await refreshRoots();
+      await refreshRoots(true);
       try {
         return (await native.deviceFsList(root, max)).map((entry) => ({
+          ...(entry.path === undefined ? {} : { path: entry.path }),
           name: entry.name,
           kind: entry.kind === "directory" ? ("directory" as const) : ("file" as const),
           ...(entry.bytes === undefined ? {} : { bytes: entry.bytes }),
@@ -81,7 +82,7 @@ export function createNativeDeviceKernel(native: NativeDeviceModule, options: Na
       }
     },
     async fsRead(path, offset, maxBytes) {
-      await refreshRoots();
+      await refreshRoots(true);
       try {
         return await native.deviceFsRead(path, offset, maxBytes);
       } catch (error) {
@@ -92,7 +93,7 @@ export function createNativeDeviceKernel(native: NativeDeviceModule, options: Na
       ? {}
       : {
           async fsWrite(path: string, dataBase64: string, append: boolean) {
-            await refreshRoots();
+            await refreshRoots(true);
             try {
               return await native.deviceFsWrite!(path, dataBase64, append);
             } catch (error) {
@@ -120,7 +121,7 @@ export function createNativeDeviceKernel(native: NativeDeviceModule, options: Na
       }
     },
     async toolStates(): Promise<DeviceToolState[]> {
-      await refreshRoots();
+      await refreshRoots(true);
       const states = await native.devicePermissionStates();
       return states
         .filter((tool) => VALID_STATES.has(tool.state))

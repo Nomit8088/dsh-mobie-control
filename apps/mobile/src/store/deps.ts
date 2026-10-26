@@ -18,6 +18,8 @@ import type { DeliverableCache } from "../preview/cache.ts";
 import type { DeviceToolState } from "../device/executor.ts";
 import type { FileGrant } from "../device/file-policy.ts";
 import type { ModelConfig, ModelSettings } from "../agent/models.ts";
+import type { AgentEvent, AgentResult, ModelTurnRequest } from "../agent/loop.ts";
+import type { AssistantConversation } from "../agent/conversation.ts";
 
 /** Independent phone grant plus platform and current-host authorization. */
 export interface DeviceAuthorizationState extends DeviceToolState {
@@ -126,7 +128,12 @@ export interface AppDependencies {
     /** T0 offline routing (no model, no host). */
     matchOffline(input: string): { skillId: string; title: string; summary: string; risk: string; args: Record<string, unknown> } | null;
     /** Execute one T0 skill directly (confirmation handled by the UI). */
-    runSkill(skillId: string, args: Record<string, unknown>): Promise<unknown>;
+    runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+    conversation?: {
+      load(): Promise<AssistantConversation>;
+      save(value: AssistantConversation): Promise<void>;
+      clear(): Promise<void>;
+    };
     /** Secret-free projection of the selected model and account session. */
     getModelSettings(): Promise<ModelSettings & { signedIn: boolean }>;
     saveModelSettings(config: ModelConfig, apiKey?: string): Promise<void>;
@@ -135,7 +142,11 @@ export interface AppDependencies {
     signOut(): Promise<void>;
     clearApiKey(): Promise<void>;
     /** T2 cloud loop; confirmations surface through the callback. */
-    runCloud(input: string, confirm: (skillId: string, summary: string) => Promise<boolean>): Promise<{ text: string; toolCalls: number }>;
+    runCloud(input: string, confirm: (skillId: string, summary: string, signal?: AbortSignal) => Promise<boolean>, options?: {
+      signal?: AbortSignal;
+      history?: ModelTurnRequest["messages"];
+      onEvent?: (event: AgentEvent) => void;
+    }): Promise<AgentResult>;
   };
   /** Display-only version strings. */
   appVersion?: string;

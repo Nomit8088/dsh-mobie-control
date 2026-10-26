@@ -162,7 +162,8 @@ export interface DshMobileNativeApi {
   devicePermissionStates(): Promise<Array<{ id: string; v: number; state: string; granted?: string[] }>>;
   /** Fires the system dialog for one android permission; JS re-reads states on resume. */
   ensureDevicePermission(permission: string): Promise<boolean>;
-  deviceFsList(root: string, max: number): Promise<Array<{ name: string; kind: string; bytes?: number }>>;
+  /** Entries include a canonical logical path, reusable by deviceFsRead/deviceFsWrite. */
+  deviceFsList(root: string, max: number): Promise<Array<{ name: string; path?: string; kind: string; bytes?: number }>>;
   deviceFsRead(path: string, offset: number, maxBytes: number): Promise<{ data: string; bytes: number; eof: boolean }>;
   deviceFsWrite(path: string, dataBase64: string, append: boolean): Promise<{ bytes: number }>;
   /** Recent MediaStore metadata (protocol §5.12.5 photos **and** video clips). */

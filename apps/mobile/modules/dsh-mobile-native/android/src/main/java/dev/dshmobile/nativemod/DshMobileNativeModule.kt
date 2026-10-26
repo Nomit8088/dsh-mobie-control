@@ -85,6 +85,10 @@ class DshMobileNativeModule : Module() {
   // records the verification trail.
   // ------------------------------------------------------------------------------------
 
+  private fun safFiles(): SafFileAccess = SafFileAccess(
+    (appContext.reactContext ?: appContext.applicationContext).contentResolver,
+  )
+
   companion object {
     /** Request code for ACTION_OPEN_DOCUMENT_TREE; the result callback keys on this. */
     private const val SAF_TREE_REQUEST_CODE = 4712
@@ -354,8 +358,8 @@ class DshMobileNativeModule : Module() {
     // Device tool kernel, D1 read-only set (docs/protocol.md §5.12; src/device/executor.ts)
     //
     // Scope rules enforced here (the bridge's scope string is advisory):
-    //  - fs.* touches ONLY the app's own external files dir (no storage
-    //    permission needed). SAF roots arrive with D2 and extend fsRoots().
+    //  - fs.* touches the app's own files dir and persisted SAF tree grants.
+    //    SAF read/write roots reflect the permission bits Android actually holds.
     //  - media.search reads MediaStore and requires READ_MEDIA_IMAGES/VIDEO
     //    (or READ_EXTERNAL_STORAGE below API 33).
     //  - calendar.read requires READ_CALENDAR.
@@ -371,9 +375,9 @@ class DshMobileNativeModule : Module() {
         val calendarGranted = hasPermission(android.Manifest.permission.READ_CALENDAR)
         promise.resolve(
           listOf(
-            mapOf("id" to "fs.list", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot())),
-            mapOf("id" to "fs.read", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot())),
-            mapOf("id" to "fs.write", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot())),
+            mapOf("id" to "fs.list", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot()) + safFiles().roots(false)),
+            mapOf("id" to "fs.read", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot()) + safFiles().roots(false)),
+            mapOf("id" to "fs.write", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot()) + safFiles().roots(true)),
             mapOf("id" to "media.search", "v" to 1, "state" to mediaState),
             mapOf("id" to "calendar.read", "v" to 1, "state" to if (calendarGranted) "granted" else "denied"),
           )
@@ -409,6 +413,11 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("deviceFsList") { root: String, max: Double, promise: Promise ->
+      if (root.startsWith("content:")) {
+        try { promise.resolve(safFiles().list(root, max.toInt())) }
+        catch (error: Throwable) { promise.rejectNative(error) }
+        return@AsyncFunction
+      }
       try {
         val base = java.io.File(deviceFsRoot())
         val target = java.io.File(root)
@@ -424,6 +433,7 @@ class DshMobileNativeModule : Module() {
           ?.map { file ->
             mapOf(
               "name" to file.name,
+              "path" to file.absolutePath,
               "kind" to if (file.isDirectory) "directory" else "file",
               *(if (file.isFile) arrayOf("bytes" to file.length()) else emptyArray<Pair<String, Any>>()),
             )
@@ -437,6 +447,11 @@ class DshMobileNativeModule : Module() {
 
     /** Window read: at most `maxBytes` raw bytes, returned as standard base64. */
     AsyncFunction("deviceFsRead") { path: String, offset: Double, maxBytes: Double, promise: Promise ->
+      if (path.startsWith("content:")) {
+        try { promise.resolve(safFiles().read(path, offset.toLong(), maxBytes.toInt())) }
+        catch (error: Throwable) { promise.rejectNative(error) }
+        return@AsyncFunction
+      }
       try {
         val base = java.io.File(deviceFsRoot())
         val file = java.io.File(path)
@@ -595,6 +610,11 @@ class DshMobileNativeModule : Module() {
 
     /** Write bytes (standard base64) into one app-dir file. D2 write path for path-backed roots. */
     AsyncFunction("deviceFsWrite") { path: String, dataBase64: String, append: Boolean, promise: Promise ->
+      if (path.startsWith("content:")) {
+        try { promise.resolve(safFiles().write(path, dataBase64, append)) }
+        catch (error: Throwable) { promise.rejectNative(error) }
+        return@AsyncFunction
+      }
       try {
         val base = java.io.File(deviceFsRoot())
         val file = java.io.File(path)
@@ -706,7 +726,15 @@ class DshMobileNativeModule : Module() {
         }
         val context = appContext.reactContext ?: appContext.applicationContext
         val uri = android.net.Uri.parse(treeUri)
-        context.contentResolver.takePersistableUriPermission(uri, persistable)
+        val resolver = context.contentResolver
+        val held = resolver.persistedUriPermissions.firstOrNull { it.uri == uri }
+        val previousFlags = (if (held?.isReadPermission == true) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
+          (if (held?.isWritePermission == true) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+        val released = safPermissionBitsToRelease(previousFlags, persistable)
+        // takePersistableUriPermission adds bits; explicitly drop stale WRITE on a read-only re-pick.
+        // Any release/take failure reaches rejectNative, so the UI cannot report a false success.
+        if (released != 0) resolver.releasePersistableUriPermission(uri, released)
+        resolver.takePersistableUriPermission(uri, persistable)
         promise.resolve(true)
       } catch (error: Throwable) {
         promise.rejectNative(error)

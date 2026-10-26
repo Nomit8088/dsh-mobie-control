@@ -28,8 +28,9 @@ import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
 import { authorizeDeviceKernel, createDeviceToolsApi, DeviceAuthorization } from "./device/authorization.ts";
 import { createNativeDeviceKernel } from "./device/native-kernel.ts";
 import { FilePolicyEngine, createFilePolicyStore, type FileGrant } from "./device/file-policy.ts";
-import { T0_SKILLS, matchSkillOffline, validateSkillArgs } from "./agent/skills.ts";
-import { runAgentTurn } from "./agent/loop.ts";
+import { availableSkills, matchSkillOffline, validateSkillArgs } from "./agent/skills.ts";
+import { runAgentTurn, type AgentEvent, type ModelTurnRequest } from "./agent/loop.ts";
+import { createConversationStore } from "./agent/conversation.ts";
 import { createCompatibleModel, createModelSettings } from "./agent/models.ts";
 import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
@@ -149,14 +150,23 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   // L2 file policy (需求① 读写分离): SAF/appdir grants + write tickets.
   const filePolicy = new FilePolicyEngine(createFilePolicyStore(settingsStore));
   const writeGate: WriteGate = {
-    confirmWrite: (path, bytes) =>
+    confirmWrite: (path, bytes, options) =>
       new Promise<boolean>((resolve) => {
-        // Phone-side confirmation (plan §1.3 gate ④②): structured target —
-        // full path and byte count, never a model-written description.
-        Alert.alert("确认写入手机文件", path + "（" + String(bytes) + " 字节）", [
-          { text: "拒绝", style: "cancel", onPress: () => resolve(false) },
-          { text: "允许", style: "destructive", onPress: () => resolve(true) },
-        ]);
+        let settled = false;
+        const finish = (allowed: boolean) => {
+          if (settled) return;
+          settled = true;
+          options?.signal?.removeEventListener("abort", cancel);
+          resolve(allowed);
+        };
+        const cancel = () => finish(false);
+        if (options?.signal?.aborted) { finish(false); return; }
+        options?.signal?.addEventListener("abort", cancel, { once: true });
+        const mode = options?.append ? "追加到文件末尾" : "写入文件（已有文件将被覆盖）";
+        Alert.alert("确认写入手机文件", `${mode}\n${path}\n${bytes} 字节${options?.preview ? "\n内容预览：\n" + options.preview : ""}`, [
+          { text: "拒绝", style: "cancel", onPress: () => finish(false) },
+          { text: "允许", style: "destructive", onPress: () => finish(true) },
+        ], { cancelable: true, onDismiss: cancel });
       }),
     resolveWrite: (path, bytes) => filePolicy.resolveWrite(path, bytes),
     approveWrite: (grantId, targetPrefix) => filePolicy.approveWrite(grantId, targetPrefix),
@@ -192,7 +202,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     onGrant: async (toolId, scope) => {
       if ((toolId !== "fs.list" && toolId !== "fs.read") || scope !== toolId + ":*") return;
       const roots = (await platformKernel.toolStates()).find((row) => row.id === toolId)?.granted ?? [];
-      for (const absPath of roots) {
+      for (const absPath of roots.filter((root) => !root.startsWith("content://"))) {
         await filePolicy.addGrant({ displayName: "应用目录", absPath, mode: "ro", source: "appdir", expiresAt: null });
       }
     },
@@ -225,8 +235,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       release: async (grantId: string) => {
         const grants = await filePolicy.listGrants();
         const grant = grants.find((row) => row.grantId === grantId);
-        if (grant?.treeUri !== undefined) await nativeModule.safReleaseTree(grant.treeUri).catch(() => undefined);
         await filePolicy.revokeGrant(grantId);
+        if (grant?.treeUri !== undefined) await nativeModule.safReleaseTree(grant.treeUri);
+        await deviceTools.refresh();
       },
       grants: () => filePolicy.listGrants().then((rows) => rows.filter((row) => row.source === "saf")),
   };
@@ -264,8 +275,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     deviceTools,
     // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
-      const skillContext = createNativeSkillContext(nativeModule, deviceKernel);
-      const skillsById = new Map(T0_SKILLS.map((skill) => [skill.id, skill]));
+      const skillContext = createNativeSkillContext(nativeModule, deviceKernel, deviceExecutor);
+      const skills = availableSkills(skillContext);
+      const skillsById = new Map(skills.map((skill) => [skill.id, skill]));
       const models = createModelSettings(settingsStore);
       const account = createDeepSeekAccount({
         store: settingsStore,
@@ -290,6 +302,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         appVersion, osVersion: String(Platform.Version),
       });
       return {
+        conversation: createConversationStore(settingsStore),
         matchOffline(input: string) {
           const now = Date.now();
           const match = matchSkillOffline(input, now);
@@ -302,12 +315,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             args: match.args,
           };
         },
-        async runSkill(skillId: string, args: Record<string, unknown>) {
+        async runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal) {
           const skill = skillsById.get(skillId);
           if (skill === undefined) throw new Error("未知技能 " + skillId);
           const validation = validateSkillArgs(skill, args);
           if (!validation.ok) throw new Error(validation.error);
-          return await skill.execute(args, skillContext);
+          signal?.throwIfAborted();
+          return await skill.execute(args, skillContext, signal);
         },
         async getModelSettings() {
           return { ...(await models.get()), signedIn: await account.hasSession() };
@@ -317,7 +331,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         cancelSignIn: account.cancelSignIn,
         signOut: account.signOut,
         clearApiKey: models.clearKey,
-        async runCloud(input: string, confirm: (skillId: string, summary: string) => Promise<boolean>) {
+        async runCloud(input: string, confirm: (skillId: string, summary: string, signal?: AbortSignal) => Promise<boolean>, options: {
+          signal?: AbortSignal; history?: ModelTurnRequest["messages"]; onEvent?: (event: AgentEvent) => void;
+        } = {}) {
           const config = await models.get();
           const credential = config.source === "account" ? await account.getToken() : await models.key(config);
           if (!credential?.trim()) throw new Error(config.source === "account" ? "请先登录 DeepSeek" : "请先配置模型服务的 API Key");
@@ -327,10 +343,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           });
           return await runAgentTurn({
             input,
-            skills: T0_SKILLS,
+            skills,
             context: skillContext,
             callModel,
-            confirm: async (skill, args) => confirm(skill.id, skill.summarize(args)),
+            ...options,
+            confirm: async (skill, args, signal) => confirm(skill.id, skill.summarize(args), signal ?? options.signal),
           });
         },
       };

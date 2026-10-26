@@ -492,13 +492,12 @@ export class Bridge {
                     // Write tools are opt-in (config default false): read-only unless the
                     // operator explicitly enables the mutating surface.
                     writeEnabled: this.config.deviceWriteEnabled === true,
-                    authorize: (connection) => connection.bindingId === undefined
-                        ? { ok: false, code: "protocol/not-authenticated" }
-                        : checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
-                            now: Date.now(),
-                        }).ok
-                            ? { ok: true }
-                            : { ok: false, code: "auth/binding-revoked" },
+                    authorize: (connection) => {
+                        const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
+                            now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt,
+                        });
+                        return result.ok ? { ok: true } : { ok: false, code: result.code };
+                    },
                     // DSH approval hook for write tools: `{kind:'ask'}` per call (the
                     // official pre-execute waterfall calls ctx.approval.request).
                     registerPreExecute: typeof this.ctx.on === "function"
@@ -1031,7 +1030,7 @@ export class Bridge {
                             state,
                         };
                     });
-                    const value = await this.requireDeviceTools().setCapabilities({ id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, send: (frame) => connection.send(frame) }, reports);
+                    const value = await this.requireDeviceTools().setCapabilities({ id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, authLeaseExpiresAt: connection.authLeaseExpiresAt, send: (frame) => connection.send(frame) }, reports);
                     return makeResOk(id, value);
                 }
                 case "device/tools/list":

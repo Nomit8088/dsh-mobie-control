@@ -365,7 +365,7 @@ test("sms.draft confirmation summary shows the structured body, not prose", () =
   const summary = skill.summarize({ phoneNumber: "13800138000", body: "我晚点到，先开会" });
   assert.match(summary, /13800138000/);
   assert.match(summary, /我晚点到，先开会/);
-  // A model that hallucinates a huge body must not blow up the card.
-  const clipped = skill.summarize({ phoneNumber: "1", body: "x".repeat(500) });
-  assert.ok(clipped.length <= 120, "card text stays bounded: " + String(clipped.length));
+  // Confirmation is scrollable and must show the complete structured body.
+  const full = skill.summarize({ phoneNumber: "1", body: "x".repeat(500) });
+  assert.ok(full.includes("x".repeat(500)), "confirmation must not hide the end of the message");
 });

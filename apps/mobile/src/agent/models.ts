@@ -1,6 +1,6 @@
 import type { KeyValueStore } from "../contracts/storage.ts";
 import { DEEPSEEK_API_KEY_SETTING } from "./deepseek.ts";
-import type { ModelTurnRequest, ModelTurnResponse } from "./loop.ts";
+import { withAbortSignal, type ModelTurnRequest, type ModelTurnResponse } from "./loop.ts";
 
 export type ModelSource = "account" | "deepseek" | "custom";
 export type ModelProtocol = "openai-chat" | "anthropic";
@@ -95,8 +95,17 @@ export function createCompatibleModel(options: CompatibleModelOptions) {
   const endpoint = config.protocol === "anthropic" ? root + (root.endsWith("/v1") ? "/messages" : "/v1/messages") : root + "/chat/completions";
   return async (request: ModelTurnRequest): Promise<ModelTurnResponse> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 60_000);
+    const onAbort = () => controller.abort(request.signal?.reason);
+    request.signal?.addEventListener("abort", onAbort, { once: true });
+    if (request.signal?.aborted) onAbort();
+    const timer = setTimeout(() => {
+      const error = new Error("模型请求超时，请重试"); error.name = "TimeoutError";
+      controller.abort(error);
+    }, 60_000);
     try {
+      // Race the whole operation, including JSON and auth cleanup, even if a
+      // custom fetch implementation ignores the forwarded abort signal.
+      return await withAbortSignal(async () => {
       let response: Response;
       try {
         response = await fetchImpl(endpoint, {
@@ -106,8 +115,10 @@ export function createCompatibleModel(options: CompatibleModelOptions) {
             : openaiBody(request, config)),
         });
       } catch {
-        throw new Error(controller.signal.aborted ? "模型请求超时，请重试" : "无法连接模型服务，请检查网络与服务地址");
+        if (controller.signal.aborted) throw controller.signal.reason;
+        throw new Error("无法连接模型服务，请检查网络与服务地址");
       }
+      controller.signal.throwIfAborted();
       if (!response.ok) {
         if (response.status === 401) await options.onUnauthorized?.();
         throw new Error(response.status === 401 ? "模型认证已失效，请重新登录或更新密钥" : "模型服务请求失败（HTTP " + String(response.status) + "）");
@@ -134,7 +145,11 @@ export function createCompatibleModel(options: CompatibleModelOptions) {
         text: message.content ?? "",
         ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls.map((call) => ({ id: call.id, type: "function" as const, ...call.function })) }),
       };
-    } finally { clearTimeout(timer); }
+      }, controller.signal);
+    } finally {
+      clearTimeout(timer);
+      request.signal?.removeEventListener("abort", onAbort);
+    }
   };
 }
 
@@ -150,6 +165,15 @@ function openaiBody(request: ModelTurnRequest, config: ModelConfig) {
   };
 }
 
+/** An invalid prior call already has an error result; still keep its id paired. */
+function anthropicToolInput(raw: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch { /* Preserve invalid arguments as data so the model can repair them. */ }
+  return { invalid_tool_arguments: raw.slice(0, 24_000) };
+}
+
 function anthropicBody(request: ModelTurnRequest, model: string) {
   const messages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = [];
   for (const message of request.messages) {
@@ -159,7 +183,7 @@ function anthropicBody(request: ModelTurnRequest, model: string) {
       ? [{ type: "tool_result", tool_use_id: message.tool_call_id, content: message.content }]
       : [
         ...(message.content ? [{ type: "text", text: message.content }] : []),
-        ...(message.tool_calls ?? []).map((call) => ({ type: "tool_use", id: call.id, name: call.name, input: JSON.parse(call.arguments) as unknown })),
+        ...(message.tool_calls ?? []).map((call) => ({ type: "tool_use", id: call.id, name: call.name, input: anthropicToolInput(call.arguments) })),
       ];
     const previous = messages[messages.length - 1];
     if (previous?.role === role) previous.content.push(...content);

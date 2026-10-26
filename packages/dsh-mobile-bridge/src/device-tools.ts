@@ -87,6 +87,7 @@ export interface DeviceConnectionInfo {
   deviceId?: string;
   bindingId?: string;
   authEpoch?: number;
+  authLeaseExpiresAt?: number;
   send(frame: Parameters<MobileSink["send"]>[0]): boolean;
 }
 
@@ -120,6 +121,8 @@ interface PendingCall {
   reject: (error: BridgeError) => void;
   timer: ReturnType<typeof setTimeout>;
   abort?: () => void;
+  signal?: AbortSignal;
+  dispatched?: boolean;
 }
 
 interface CallOutcome {
@@ -463,8 +466,7 @@ export class DeviceToolChannel {
     for (const dispose of this.disposers) dispose();
     this.disposers.length = 0;
     for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(new BridgeError("device/unavailable", "bridge shutting down"));
+      this.settle(pending, { ok: false, error: { code: pending.toolId === "fs.write" && pending.dispatched ? "device/result-unknown" : "device/unavailable", message: "bridge shutting down" } });
     }
     this.pending.clear();
     this.acceptedById.clear();
@@ -499,7 +501,7 @@ export class DeviceToolChannel {
     this.reports.delete(connectionId);
     for (const pending of [...this.pending.values()]) {
       if (pending.connectionId !== connectionId) continue;
-      this.settle(pending, { ok: false, error: { code: "device/offline" } });
+      this.settle(pending, { ok: false, error: { code: pending.toolId === "fs.write" && pending.dispatched ? "device/result-unknown" : "device/offline" } });
     }
     // Anything still keyed by request id belongs to the same dead connection.
     for (const [requestId, pending] of [...this.acceptedById]) {
@@ -631,6 +633,7 @@ export class DeviceToolChannel {
   }
 
   private async execute(spec: DeviceToolSpec, args: Record<string, unknown>, exec: ToolRunContextLike): Promise<unknown> {
+    if (exec.signal.aborted) throw new BridgeError("device/cancelled");
     // Client-side size error: refuse before touching the device, so a payload
     // that could never fit one frame never reaches the transport. Keyed to the
     // only base64 payload tool today; a future payload-bearing tool needs its
@@ -642,7 +645,8 @@ export class DeviceToolChannel {
       throw new BridgeError(this.reports.size === 0 ? "device/not-ready" : "device/scope-not-granted", undefined, { tool: spec.toolId });
     }
     const authorization = this.authorize(connection);
-    if (!authorization.ok) throw new BridgeError("device/revoked");
+    if (!authorization.ok) throw new BridgeError(authorization.code);
+    if (connection.authLeaseExpiresAt !== undefined && this.now() >= connection.authLeaseExpiresAt) throw new BridgeError("auth/lease-expired");
 
     const requiredScope = spec.scopeFor(args);
     const grants = this.effectiveGrantsFor(connection);
@@ -652,7 +656,7 @@ export class DeviceToolChannel {
     }
 
     const callId = newCallId(this.now());
-    const deadlineMs = Math.min(MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS);
+    const deadlineMs = Math.min(MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS, connection.authLeaseExpiresAt === undefined ? MAX_DEADLINE_MS : Math.max(0, connection.authLeaseExpiresAt - this.now()));
     const requestId = newRequestId();
     const coveringScope = covering[0]?.scope;
     return await new Promise<unknown>((resolve, reject) => {
@@ -665,19 +669,23 @@ export class DeviceToolChannel {
         reject,
         timer: setTimeout(() => {
           this.sendCancel(connection, callId, "deadline");
-          this.settle(pending, { ok: false, error: { code: "device/timeout" } });
+          this.settle(pending, { ok: false, error: { code: spec.risk === "write" && pending.dispatched ? "device/result-unknown" : "device/timeout", message: spec.risk === "write" ? "写入结果未确认，请检查手机目标文件后再决定是否重试" : "设备操作已超时" } });
         }, deadlineMs),
       };
       const onAbort = (): void => {
         this.sendCancel(connection, callId, "caller-aborted");
-        this.settle(pending, { ok: false, error: { code: "device/cancelled" } });
+        this.settle(pending, { ok: false, error: { code: spec.risk === "write" && pending.dispatched ? "device/result-unknown" : "device/cancelled", message: spec.risk === "write" ? "写入请求已取消，但结果未确认，请先检查目标文件" : "设备操作已取消" } });
       };
       pending.abort = onAbort;
+      pending.signal = exec.signal;
       this.pending.set(callId, pending);
       this.acceptedById.set(requestId, pending);
       exec.signal.addEventListener("abort", onAbort, { once: true });
+      if (exec.signal.aborted) { onAbort(); return; }
+      pending.dispatched = true;
       const sent = connection.send(makeDeviceToolCall({ id: requestId, args: { callId, tool: spec.toolId, ...(coveringScope === undefined ? {} : { scope: coveringScope }), args, deadlineMs } }));
       if (!sent) {
+        pending.dispatched = false;
         this.settle(pending, { ok: false, error: { code: "device/offline" } });
         return;
       }
@@ -692,6 +700,7 @@ export class DeviceToolChannel {
   private settle(pending: PendingCall, outcome: CallOutcome): void {
     if (!this.pending.delete(pending.callId)) return;
     clearTimeout(pending.timer);
+    if (pending.abort) pending.signal?.removeEventListener("abort", pending.abort);
     this.acceptedById.delete(pending.requestId);
     if (outcome.ok) {
       pending.resolve(outcome.value ?? { ok: true });

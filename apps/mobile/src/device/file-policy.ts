@@ -117,13 +117,17 @@ export function selectGrant(grants: readonly FileGrant[], target: string, now: n
 function grantCovers(grant: FileGrant, target: string): boolean {
   if (grant.treeUri !== undefined) {
     // SAF roots: both sides are tree URIs; compare the tree prefix.
-    return target === grant.treeUri || target.startsWith(grant.treeUri + "/") || target.startsWith(grant.treeUri + "%2F") || target.startsWith(grant.treeUri + ":");
+    return target === grant.treeUri || target.startsWith(grant.treeUri + "/");
   }
   if (grant.absPath !== undefined) {
     const base = grant.absPath.endsWith("/") ? grant.absPath : grant.absPath + "/";
     return target === grant.absPath || target.startsWith(base);
   }
   return false;
+}
+
+function prefixCovers(prefix: string, target: string): boolean {
+  return target === prefix || target.startsWith(prefix.endsWith("/") ? prefix : prefix + "/");
 }
 
 function coverageDepth(grant: FileGrant, target: string): number {
@@ -211,7 +215,7 @@ export class FilePolicyEngine {
     const now = this.now();
     const grants = await this.store.loadGrants();
     const grant = grants.find((candidate) => candidate.grantId === grantId && candidate.revokedAt === undefined);
-    if (grant === undefined || grant.mode !== "rw") throw new Error("grant is not writable");
+    if (grant === undefined || grant.mode !== "rw" || (grant.expiresAt !== null && grant.expiresAt <= now) || !grantCovers(grant, targetPrefix)) throw new Error("grant is not writable");
     const ticket: WriteTicket = {
       ticketId: "wt_" + Math.random().toString(36).slice(2, 12),
       grantId,
@@ -236,7 +240,10 @@ export class FilePolicyEngine {
     const ticket = tickets.find((candidate) => candidate.ticketId === ticketId);
     if (ticket === undefined) return { ok: false, reason: "needs-ticket" };
     if (ticket.expiresAt <= now) return { ok: false, reason: "ticket-expired" };
-    if (!target.startsWith(ticket.targetPrefix)) return { ok: false, reason: "outside-root" };
+    if (!prefixCovers(ticket.targetPrefix, target)) return { ok: false, reason: "outside-root" };
+    const selected = selectGrant(await this.store.loadGrants(), target, now);
+    if ("deny" in selected) return { ok: false, reason: selected.deny };
+    if (selected.grant.grantId !== ticket.grantId || selected.grant.mode !== "rw") return { ok: false, reason: "read-only" };
     if (ticket.usedOps >= ticket.maxOps) return { ok: false, reason: "ticket-exhausted" };
     ticket.usedOps += 1;
     await this.store.saveTickets(tickets);
@@ -249,7 +256,7 @@ export class FilePolicyEngine {
 
   private liveTicket(tickets: readonly WriteTicket[], grantId: string, target: string, now: number): WriteTicket | undefined {
     return tickets.find(
-      (ticket) => ticket.grantId === grantId && ticket.expiresAt > now && target.startsWith(ticket.targetPrefix) && ticket.usedOps < ticket.maxOps,
+      (ticket) => ticket.grantId === grantId && ticket.expiresAt > now && prefixCovers(ticket.targetPrefix, target) && ticket.usedOps < ticket.maxOps,
     );
   }
 
