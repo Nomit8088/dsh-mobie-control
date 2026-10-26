@@ -59,6 +59,7 @@ export declare class OwnerEventClient {
     private connecting;
     private lastDisconnect;
     private reconnectCount;
+    private lifetime;
     constructor(deps: OwnerClientDeps, callbacks: OwnerClientCallbacks);
     diagnostics(): Record<string, unknown>;
     get ready(): boolean;

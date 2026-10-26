@@ -631,6 +631,7 @@ export class SessionService {
   private rawFlight: { epoch: number; promise: Promise<readonly Record<string, unknown>[]> } | undefined;
   private readonly listSnapshots = new Map<string, ListSnapshot>();
   private readonly subscriptions = new Map<string, Subscription>();
+  private readonly lifetime = new AbortController();
   private subscriptionCounter = 0;
   private readonly inFlightPrompts = new Map<string, { contentHash: string; promise: Promise<{ accepted: true }> }>();
   private readonly recentPrompts = new Map<string, { contentHash: string; expiresAt: number }>();
@@ -1090,7 +1091,9 @@ export class SessionService {
 
   /** Open a follow stream; resolves with the opening snapshot and then pumps frames. */
   async subscribe(conn: MobileSink, args: { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: unknown }): Promise<{ subId: string; snapshot: SessionSnapshot }> {
+    if (this.lifetime.signal.aborted) throw new BridgeError("interaction/unavailable", "bridge is stopping");
     const abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, this.lifetime.signal]);
     const request: Record<string, unknown> = {
       address: { kind: "session", sessionId: args.sessionId },
       assistantStream: args.assistantStream !== false,
@@ -1101,8 +1104,9 @@ export class SessionService {
     let iterator: AsyncIterator<Record<string, unknown>>;
     let first: IteratorResult<Record<string, unknown>>;
     try {
-      iterator = this.controller.follow(request, abort.signal)[Symbol.asyncIterator]();
+      iterator = this.controller.follow(request, signal)[Symbol.asyncIterator]();
       first = await withTimeout(iterator.next(), this.timeoutMs, "session/subscribe snapshot");
+      if (signal.aborted) throw new BridgeError("interaction/unavailable", "bridge is stopping");
     } catch (error) {
       throw mapUpstreamError(error);
     }
@@ -1138,6 +1142,7 @@ export class SessionService {
     try {
       while (!subscription.abort.signal.aborted) {
         const next = await subscription.iterator.next();
+        if (subscription.abort.signal.aborted || this.lifetime.signal.aborted) break;
         if (next.done === true) {
           this.sendSubEnd(subscription, "unsubscribed");
           break;
@@ -1308,6 +1313,15 @@ export class SessionService {
       subscription.abort.abort();
       this.subscriptions.delete(subscription.subId);
     }
+  }
+
+  /** Abort both phone subscriptions and internal settlement watches on unload. */
+  dispose(): void {
+    this.lifetime.abort();
+    for (const subscription of this.subscriptions.values()) subscription.abort.abort();
+    this.subscriptions.clear();
+    for (const watch of this.internalWatches.values()) watch.abort.abort();
+    this.internalWatches.clear();
   }
 
   /** Current open subscription ids (diagnostics/tests). */

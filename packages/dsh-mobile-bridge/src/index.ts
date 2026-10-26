@@ -28,12 +28,16 @@ export const name = "dsh-mobile-bridge";
  */
 export const inject = ["sessionController", "userQuestions", "webServer", "connection"] as const;
 
-export function apply(ctx: BridgeContext, config: BridgeConfig = {}): void {
+export async function apply(ctx: BridgeContext, config: BridgeConfig = {}): Promise<() => Promise<void>> {
   const bridge = new Bridge(ctx, config);
-  void bridge.start().catch((error: unknown) => {
-    ctx.logger.error("[mobile-bridge] failed to start: " + (error instanceof Error ? (error.stack ?? error.message) : String(error)));
-  });
-  ctx.on("dispose", () => {
-    void bridge.stop();
-  });
+  try {
+    await bridge.start();
+  } catch (error) {
+    await bridge.stop();
+    throw error;
+  }
+  // Cordis collects the returned disposer and awaits it before clearing the
+  // injected services or reapplying the plugin. `on("dispose")` is an ordinary
+  // event listener in current DSH, so it leaves sockets/timers alive on reload.
+  return () => bridge.stop();
 }

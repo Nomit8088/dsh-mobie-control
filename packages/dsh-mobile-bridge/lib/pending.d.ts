@@ -98,6 +98,8 @@ export declare class PendingManager {
     private evidenceTimer;
     private readonly awaitingRedelivery;
     private polling;
+    private disposed;
+    private readonly submitting;
     constructor(deps: PendingManagerDeps);
     get currentRevision(): number;
     private nextPendingId;
@@ -124,6 +126,7 @@ export declare class PendingManager {
         value?: AnswerValue;
         answers?: QuestionAnswerItem[];
     }): Promise<RespondValue>;
+    private respondOnce;
     private scheduleSettleGrace;
     /** Migrate an open timed question to the continued answer path (same pendingId). */
     private migrateToContinued;
@@ -154,6 +157,8 @@ export declare class PendingManager {
     private revokeScoped;
     private close;
     private scheduleRetentionCleanup;
+    /** Stop timers before Cordis releases the session services. */
+    dispose(): void;
     /** Diagnostics for the admin endpoint (includes eventId to prove arbitration mapping in tests). */
     debugState(): Record<string, unknown>;
 }

@@ -208,7 +208,7 @@ test("network/dependency/storage errors never leak sensitive response text, exce
     { store: { get: async () => { throw new Error(secret); }, set: async () => { throw new Error(secret); }, delete: async () => { throw new Error(secret); }, keys: async () => [] } },
   ]) await t.test("uses only stable account error", async () => {
     const f = fixture(options);
-    await assert.rejects(f.account.signIn(), (error) => /^account: (network|protocol|storage)$/.test(error.message) && !String(error.stack).includes(secret) && error.cause === undefined);
+    await assert.rejects(f.account.signIn(), (error) => /^account: (network|protocol|storage|service|browser)$/.test(error.message) && !String(error.stack).includes(secret) && error.cause === undefined);
   });
 });
 
@@ -476,4 +476,48 @@ test("TTL also prevents committing an exchange result after browser time was con
   await rejected;
   exchange.resolve(response(exchangeData()));
   assert.equal(await f.account.hasSession(), false);
+});
+
+test("Android account requests identify Cetus so the authorization edge does not see the blocked okhttp default", async () => {
+  const f = fixture({ fetchImpl: async (url, request) => {
+    assert.equal(request.headers["user-agent"], "Cetus/0.1.0 (Android; DeepSeek Harness)");
+    assert.equal(request.headers.accept, "application/json");
+    return response(url.endsWith("auth_init") ? initData() : exchangeData());
+  } });
+  const phases = [];
+  await f.account.signIn((phase) => phases.push(phase));
+  assert.deepEqual(phases, ["preparing", "opening-browser", "waiting-browser", "exchanging", "saving"]);
+  assert.deepEqual(f.opened, [initData().authorize_url]);
+  assert.equal(await f.account.hasSession(), true);
+});
+
+test("HTTP blocking, rate limits and service outages stay distinct from network failures", async (t) => {
+  for (const [status, contentType, code] of [
+    [429, "text/html; charset=utf-8", "blocked"],
+    [403, "application/json", "blocked"],
+    [429, "application/json", "rate-limited"],
+    [503, "text/html", "service"],
+    [500, "application/json", "service"],
+  ]) await t.test(`${status} ${contentType}`, async () => {
+    const f = fixture({ fetchImpl: async () => new Response("private upstream details", { status, headers: { "content-type": contentType } }) });
+    await assert.rejects(f.account.signIn(), { message: `account: ${code}` });
+    assert.equal(f.opened.length, 0);
+    assert.equal(await f.account.hasSession(), false);
+    assert.ok(f.events.includes("cancel"));
+    assert.equal(f.calls.length, 1);
+  });
+});
+
+test("missing browser is reported after init and cancels the remote authorization", async () => {
+  const f = fixture({ openBrowser: async () => { throw new Error("private browser failure"); } });
+  await assert.rejects(f.account.signIn(), { message: "account: browser" });
+  assert.equal(f.calls.some((call) => call.url.endsWith("auth_cancel")), true);
+  assert.equal(f.calls.some((call) => call.url.endsWith("auth_exchange")), false);
+  assert.equal(await f.account.hasSession(), false);
+});
+
+test("a failing progress observer cannot fail login", async () => {
+  const f = fixture();
+  await f.account.signIn(() => { throw new Error("UI observer failed"); });
+  assert.equal(await f.account.hasSession(), true);
 });

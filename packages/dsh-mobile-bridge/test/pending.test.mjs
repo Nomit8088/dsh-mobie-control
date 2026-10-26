@@ -10,7 +10,7 @@ function createHarness(options = {}) {
   const answered = [];
   let nextOutcome = true;
   const manager = new PendingManager({
-    owner: { respond: async () => ({ ok: nextOutcome }) },
+    owner: { respond: options.ownerImpl ?? (async () => ({ ok: nextOutcome })) },
     userQuestions: { answer: options.answerImpl ?? (() => true) },
     sessions: {
       projections: async () => ({ kind: "sequenced", asOfSeq: 10, values: { userQuestions: { active: [], settled: [] } } }),
@@ -32,6 +32,80 @@ function createHarness(options = {}) {
     setOwnerOutcome(value) { nextOutcome = value; },
   };
 }
+
+for (const kind of ["approval", "question"]) {
+  test(`${kind}: a failed first submission retries upstream instead of returning cached success`, async () => {
+    let attempts = 0;
+    const harness = createHarness({ ownerImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('cannot get required service "webServer" in inactive context');
+      return { ok: true };
+    } });
+    harness.manager.onWaterfall(kind === "question" ? { ...questionEvent, request: { ...questionEvent.request, wait: undefined } } : {
+      type: "waterfall", event: "approval/request", eventId: "evt-retry", agentId: "s1", request: { toolName: "pwsh" },
+    });
+    const pendingId = harness.manager.list().items[0].pendingId;
+    const payload = kind === "approval" ? { value: "allowed-once" } : { answers: [{ id: "q1", selected: ["A"] }] };
+    await assert.rejects(harness.manager.respond("d1", "b1", pendingId, kind, payload), /inactive context/);
+    assert.equal(harness.manager.debugState().live[0].settleState, "pending");
+    const retried = await harness.manager.respond("d1", "b1", pendingId, kind, payload);
+    assert.equal(attempts, 2, "retry must actually send to DSH");
+    assert.equal(retried.duplicate, false);
+    assert.equal(retried.settleState, "submitted");
+    const duplicate = await harness.manager.respond("d1", "b1", pendingId, kind, payload);
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(attempts, 2, "an acknowledged submission stays idempotent");
+    harness.manager.dispose();
+  });
+}
+
+test("concurrent identical answers wait for the same upstream acknowledgement; conflicting answers fail", async () => {
+  let finish;
+  let attempts = 0;
+  const harness = createHarness({ ownerImpl: () => {
+    attempts += 1;
+    return new Promise((resolve) => { finish = resolve; });
+  } });
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-parallel", agentId: "s1", request: {} });
+  const pendingId = harness.manager.list().items[0].pendingId;
+  const first = harness.manager.respond("d1", "b1", pendingId, "approval", { value: "allowed-once" });
+  let duplicateFinished = false;
+  const second = harness.manager.respond("d2", "b2", pendingId, "approval", { value: "allowed-once" }).then((value) => { duplicateFinished = true; return value; });
+  await Promise.resolve();
+  assert.equal(duplicateFinished, false, "in-flight is not an acknowledgement");
+  await assert.rejects(harness.manager.respond("d2", "b2", pendingId, "approval", { value: "rejected" }), (error) => error.code === "interaction/conflict");
+  finish({ ok: true });
+  assert.equal((await first).duplicate, false);
+  assert.equal((await second).duplicate, true);
+  assert.equal(attempts, 1);
+  harness.manager.dispose();
+});
+
+test("a rejected answer never becomes successful on a second click", async () => {
+  const harness = createHarness();
+  harness.setOwnerOutcome(false);
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-rejected", agentId: "s1", request: {} });
+  const pendingId = harness.manager.list().items[0].pendingId;
+  await assert.rejects(harness.manager.respond("d1", "b1", pendingId, "approval", { value: "allowed-once" }), (error) => error.code === "internal/upstream-error");
+  await assert.rejects(harness.manager.respond("d1", "b1", pendingId, "approval", { value: "allowed-once" }), (error) => error.code === "interaction/unavailable");
+  harness.manager.dispose();
+});
+
+test("revocation remains authoritative while matching answers are in flight", async () => {
+  let finish;
+  const harness = createHarness({ ownerImpl: () => new Promise((resolve) => { finish = resolve; }) });
+  harness.manager.onWaterfall({ type: "waterfall", event: "approval/request", eventId: "evt-revoke-race", agentId: "s1", request: {} });
+  const pendingId = harness.manager.list().items[0].pendingId;
+  const first = harness.manager.respond("d1", "b1", pendingId, "approval", { value: "allowed-once" });
+  const duplicate = harness.manager.respond("d2", "b2", pendingId, "approval", { value: "allowed-once" });
+  const firstRejected = assert.rejects(first, (error) => error.code === "interaction/revoked");
+  const duplicateRejected = assert.rejects(duplicate, (error) => error.code === "interaction/revoked");
+  harness.manager.onBindingRevoked("b1", []);
+  await assert.rejects(harness.manager.respond("d2", "b2", pendingId, "approval", { value: "allowed-once" }), (error) => error.code === "interaction/revoked");
+  finish({ ok: true });
+  await Promise.all([firstRejected, duplicateRejected]);
+  harness.manager.dispose();
+});
 
 const questionEvent = {
   type: "waterfall",

@@ -137,7 +137,7 @@ export interface AppDependencies {
     /** Secret-free projection of the selected model and account session. */
     getModelSettings(): Promise<ModelSettings & { signedIn: boolean }>;
     saveModelSettings(config: ModelConfig, apiKey?: string): Promise<void>;
-    signIn(): Promise<void>;
+    signIn(onProgress?: (phase: import("../agent/account.ts").AccountLoginPhase) => void): Promise<void>;
     cancelSignIn(): Promise<void>;
     signOut(): Promise<void>;
     clearApiKey(): Promise<void>;

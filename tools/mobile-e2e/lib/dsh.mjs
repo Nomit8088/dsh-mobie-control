@@ -185,6 +185,26 @@ export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir
 // ---------------------------------------------------------------------------
 // dsh process
 // ---------------------------------------------------------------------------
+/**
+ * The bridge can print its admin token URL before `dsh web:` when its async
+ * startup is awaited by Cordis. Only accept a completed official startup line
+ * for the configured web port; a partial stdout chunk can split the token.
+ */
+export function extractDshWebUrl(stdout, expectedPort) {
+  const plain = stdout.replace(/\x1b\[[0-9;]*m/g, '');
+  for (const match of plain.matchAll(/^dsh web:[ \t]+(https?:\/\/[^\s]+)[ \t]*\r?\n/gm)) {
+    try {
+      const url = new URL(match[1]);
+      if (!url.searchParams.get('token')) continue;
+      if (expectedPort !== undefined && Number(url.port || (url.protocol === 'https:' ? 443 : 80)) !== expectedPort) continue;
+      return url.href;
+    } catch {
+      // A startup diagnostic is not an authenticated URL.
+    }
+  }
+  return undefined;
+}
+
 export class DshProcess {
   constructor({ child, label, port, bridgePort, adminPort, outFile, errFile }) {
     this.child = child;
@@ -228,11 +248,11 @@ export class DshProcess {
       child.stdout.on('data', (chunk) => {
         instance.stdout += chunk;
         instance.outStream.write(chunk);
-        const match = instance.stdout.match(/https?:\/\/\S*[?&]token=\S+/);
-        if (match && !settled) {
+        const webUrl = extractDshWebUrl(instance.stdout, port);
+        if (webUrl !== undefined && !settled) {
           settled = true;
           clearTimeout(timer);
-          resolve(match[0].replace(/[)>\]]+$/, ''));
+          resolve(webUrl);
         }
       });
       child.stderr.on('data', (chunk) => {

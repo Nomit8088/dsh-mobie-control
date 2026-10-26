@@ -318,6 +318,7 @@ export declare class SessionService {
     private rawFlight;
     private readonly listSnapshots;
     private readonly subscriptions;
+    private readonly lifetime;
     private subscriptionCounter;
     private readonly inFlightPrompts;
     private readonly recentPrompts;
@@ -493,6 +494,8 @@ export declare class SessionService {
     /** Drop expired internal watches (called by the bridge maintenance timer). */
     maintainInternalWatches(): void;
     closeConnection(connId: string): void;
+    /** Abort both phone subscriptions and internal settlement watches on unload. */
+    dispose(): void;
     /** Current open subscription ids (diagnostics/tests). */
     activeSubscriptionIds(): string[];
 }

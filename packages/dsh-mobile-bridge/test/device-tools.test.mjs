@@ -246,7 +246,7 @@ test("the compiled shapes are byte-for-byte what defineTool produces", () => {
   assert.deepEqual(list.parameters, {
     type: "object",
     properties: {
-      root: { type: "string", description: "Authorized root path, e.g. /DCIM (must match a granted fs.read scope)" },
+      root: { type: "string", description: "Authorized root path, e.g. /DCIM (must match a granted fs.list scope)" },
       max: { type: "integer", description: "Maximum entries to return (default 50, cap 200)" },
     },
     required: ["root"],

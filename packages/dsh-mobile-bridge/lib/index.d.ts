@@ -25,4 +25,4 @@ export declare const name = "dsh-mobile-bridge";
  * (implementation-facts.md §L9).
  */
 export declare const inject: readonly ["sessionController", "userQuestions", "webServer", "connection"];
-export declare function apply(ctx: BridgeContext, config?: BridgeConfig): void;
+export declare function apply(ctx: BridgeContext, config?: BridgeConfig): Promise<() => Promise<void>>;

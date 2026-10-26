@@ -14,7 +14,8 @@ const MAX_RESPONSE_BYTES = 65_536;
 const RANDOM_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-type ErrorCode = "protocol" | "network" | "timeout" | "expired" | "cancelled" | "storage";
+export type AccountLoginPhase = "preparing" | "opening-browser" | "waiting-browser" | "exchanging" | "saving";
+type ErrorCode = "protocol" | "network" | "timeout" | "expired" | "cancelled" | "storage" | "blocked" | "rate-limited" | "service" | "browser";
 class AccountError extends Error {
   readonly code: ErrorCode;
   constructor(code: ErrorCode) {
@@ -42,7 +43,7 @@ export interface DeepSeekAccountOptions {
   fetchImpl?: typeof fetch;
 }
 export interface DeepSeekAccount {
-  signIn(): Promise<void>;
+  signIn(onProgress?: (phase: AccountLoginPhase) => void): Promise<void>;
   cancelSignIn(): Promise<void>;
   signOut(): Promise<void>;
   hasSession(): Promise<boolean>;
@@ -154,6 +155,11 @@ export function createDeepSeekAccount(options: DeepSeekAccountOptions): DeepSeek
   function clientHeaders(): Record<string, string> {
     if (!textValue(options.appVersion) || !textValue(options.osVersion)) throw new AccountError("protocol");
     return {
+      // The production authorization edge rejects Android's default okhttp UA
+      // with an HTML 429 before auth_init reaches the account API. Identify our
+      // app explicitly; do not impersonate the browser or an official client.
+      "user-agent": `Cetus/${options.appVersion} (Android; DeepSeek Harness)`,
+      "accept": "application/json",
       "x-client-bundle-id": "",
       // DSH enumerates only web/desktop. This is experimental compatibility.
       "x-client-platform": "web",
@@ -179,7 +185,11 @@ export function createDeepSeekAccount(options: DeepSeekAccountOptions): DeepSeek
         if (controller.signal.aborted) throw controller.signal.reason;
         if (!response.ok || response.redirected || (response.url && response.url !== url)) {
           void response.body?.cancel().catch(() => undefined);
-          throw new AccountError(response.ok ? "protocol" : "network");
+          if (response.redirected || (response.url && response.url !== url)) throw new AccountError("protocol");
+          const html = response.headers?.get("content-type")?.toLowerCase().includes("text/html");
+          if (response.status === 403 || (response.status === 429 && html)) throw new AccountError("blocked");
+          if (response.status === 429) throw new AccountError("rate-limited");
+          throw new AccountError("service");
         }
         // RN fetch may lack streams. Bound both supported representations.
         let text: string;
@@ -253,7 +263,9 @@ export function createDeepSeekAccount(options: DeepSeekAccountOptions): DeepSeek
     // Await any in-flight secure write and its cancellation rollback.
     await storage(() => Promise.resolve());
   }
-  async function signIn(): Promise<void> {
+  async function signIn(onProgress?: (phase: AccountLoginPhase) => void): Promise<void> {
+    const progress = (phase: AccountLoginPhase) => { try { onProgress?.(phase); } catch { /* UI observers do not own login. */ } };
+    progress("preparing");
     const previous = stop();
     const controller = new AbortController();
     let finish!: () => void;
@@ -293,8 +305,14 @@ export function createDeepSeekAccount(options: DeepSeekAccountOptions): DeepSeek
       // Arm before browser launch so a fast native callback is not lost.
       const callback = step(attempt, () => options.callback.waitForCallback());
       void callback.catch(() => undefined);
-      await step(attempt, () => options.openBrowser(authorize));
+      progress("opening-browser");
+      await step(attempt, async () => {
+        try { await options.openBrowser(authorize); }
+        catch { throw new AccountError("browser"); }
+      });
+      progress("waiting-browser");
       const code = await callback;
+      progress("exchanging");
       if (!textValue(code)) throw new AccountError("protocol");
       const device = await step(attempt, options.deviceId);
       if (!UUID.test(device)) throw new AccountError("protocol");
@@ -305,6 +323,7 @@ export function createDeepSeekAccount(options: DeepSeekAccountOptions): DeepSeek
       if (!record(exchanged) || !tokenValue(exchanged.token)) throw new AccountError("protocol");
       browserUrl(exchanged.authorized_url, "/dsh/authorized");
       const session: Session = { version: 1, issuer: ISSUER, token: exchanged.token };
+      progress("saving");
       await storage(async () => {
         check(attempt);
         await options.store.set(ACCOUNT_SESSION_SETTING, JSON.stringify(session));

@@ -4,6 +4,49 @@ import { SessionService } from "../src/sessions.ts";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+
+test("dispose aborts a pending snapshot and cannot resurrect its subscription", async () => {
+  let release;
+  let signal;
+  const service = new SessionService({ follow(_args, observedSignal) {
+    signal = observedSignal;
+    return { [Symbol.asyncIterator]() { return this; }, next: () => new Promise((resolve) => { release = resolve; }) };
+  } }, {});
+  const pending = service.subscribe(sink(), { sessionId: "s1" });
+  service.dispose();
+  assert.equal(signal.aborted, true);
+  release({ done: false, value: { type: "snapshot", cursor: 0, records: [], projections: {} } });
+  await assert.rejects(pending, /bridge is stopping/);
+  assert.deepEqual(service.activeSubscriptionIds(), []);
+});
+
+test("dispose closes internal and phone follows and drops late durable events", async () => {
+  const signals = [];
+  const late = [];
+  const events = [];
+  const service = new SessionService({ follow(_args, signal) {
+    signals.push(signal);
+    let opened = false;
+    return { [Symbol.asyncIterator]() { return this; }, next() {
+      if (!opened) { opened = true; return Promise.resolve({ done: false, value: { type: "snapshot", cursor: 0, records: [], projections: {} } }); }
+      return new Promise((resolve) => { late.push(resolve); });
+    } };
+  } }, { onSessionEvent: (_sessionId, event) => events.push(event) });
+  const target = sink();
+  await service.subscribe(target, { sessionId: "s1" });
+  await service.watchInternal("s2");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(service.activeSubscriptionIds().length, 2);
+  service.dispose();
+  assert.equal(signals.every((signal) => signal.aborted), true);
+  assert.deepEqual(service.activeSubscriptionIds(), []);
+  for (const resolve of late) resolve({ done: false, value: { type: "event", event: { type: "approval/decided", seq: 1, time: 1, data: {} } } });
+  await Promise.resolve();
+  assert.deepEqual(events, []);
+  assert.deepEqual(target.frames, []);
+});
+
+
 function sink() {
   return { id: "conn-test", frames: [], send(frame) { this.frames.push(frame); return true; } };
 }

@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, Text, TextInput, View } from "react-native";
 
+import type { AccountLoginPhase } from "../agent/account.ts";
 import { DEFAULT_MODEL_CONFIG, type ModelConfig, type ModelSettings, type ModelSource } from "../agent/models.ts";
 import { applyAssistantEvent, boundHistory, emptyConversation, summarizeSkillResult, type AssistantConversation, type AssistantEntry } from "../agent/conversation.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
@@ -18,12 +19,23 @@ function errorText(failure: unknown): string {
   const accountErrors: Record<string, string> = {
     "account: cancelled": "已取消登录", "account: expired": "登录已超时，请重新发起授权",
     "account: timeout": "登录服务响应超时，请重试", "account: network": "无法连接 DeepSeek 登录服务，请检查网络后重试",
+    "account: blocked": "DeepSeek 登录服务拒绝了本次连接，请稍后重试或更换网络",
+    "account: rate-limited": "DeepSeek 登录请求过于频繁，请稍后重试",
+    "account: service": "DeepSeek 登录服务暂不可用，请稍后重试",
+    "account: browser": "无法打开系统浏览器，请检查是否已安装并启用浏览器",
     "account: protocol": "DeepSeek 登录未完成；此兼容接入可能暂不可用，可在模型设置中使用 API 密钥",
     "account: storage": "无法保存登录状态，请重试",
   };
   return accountErrors[message] ?? message;
 }
 const TOP_INSET = StatusBar.currentHeight ?? 24;
+const LOGIN_PHASE_LABELS: Record<AccountLoginPhase, string> = {
+  preparing: "正在连接 DeepSeek 登录服务…",
+  "opening-browser": "正在打开 DeepSeek 官方登录页…",
+  "waiting-browser": "请在官方页面完成登录与授权，然后返回 App。",
+  exchanging: "已收到授权，正在完成登录…",
+  saving: "正在保存登录状态…",
+};
 const ACTION_LABELS: Record<string, string> = { waiting: "等待确认", running: "执行中", opened: "已打开", succeeded: "已完成", failed: "失败", cancelled: "未执行", unknown: "结果待确认" };
 
 export function LocalAssistantScreen() {
@@ -34,6 +46,7 @@ export function LocalAssistantScreen() {
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [loginPhase, setLoginPhase] = useState<AccountLoginPhase>("preparing");
   const [saving, setSaving] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [draft, setDraft] = useState<ModelConfig>({ ...DEFAULT_MODEL_CONFIG });
@@ -154,8 +167,8 @@ export function LocalAssistantScreen() {
   };
   const signIn = async () => {
     if (!assistant || signingIn) return;
-    setSigningIn(true); setError("");
-    try { await assistant.signIn(); await assistant.saveModelSettings({ ...DEFAULT_MODEL_CONFIG }); await reload(); push("info", "DeepSeek 账号已连接"); }
+    setSigningIn(true); setLoginPhase("preparing"); setError("");
+    try { await assistant.signIn((phase) => { if (mounted.current) setLoginPhase(phase); }); await assistant.saveModelSettings({ ...DEFAULT_MODEL_CONFIG }); await reload(); push("info", "DeepSeek 账号已连接"); }
     catch (failure) { if (mounted.current) setError(errorText(failure)); }
     finally { if (mounted.current) setSigningIn(false); }
   };
@@ -187,16 +200,16 @@ export function LocalAssistantScreen() {
           <Text style={text(metrics.font.small, { color: colors.text })}>{cloudReady ? "云端已连接 · " + settings.model : "离线技能随时可用"}</Text>
           <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>日程和短信草稿、打开链接、最近照片，以及已授权的文件和日程。云端理解会发送当前对话和必要工具结果；外部动作需确认，保存或发送请在目标应用完成。</Text>
           {(!cloudReady || settings?.source === "account") && !settingsOpen ? <View style={{ gap: metrics.space.xs }}>
-            <ActionButton label={signingIn ? "取消登录" : settings?.signedIn ? "退出 DeepSeek" : "登录 DeepSeek"} variant="secondary" disabled={busy || saving} onPress={() => void (signingIn ? cancelSignIn() : settings?.signedIn ? signOut() : signIn())} />
-            <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>账号登录为实验性兼容接入，使用系统浏览器授权。也可在模型设置中连接自定义服务。</Text>
+            <ActionButton label={signingIn ? "取消登录" : settings?.signedIn ? "退出 DeepSeek" : "前往 DeepSeek 官网登录"} variant="secondary" disabled={busy || saving} onPress={() => void (signingIn ? cancelSignIn() : settings?.signedIn ? signOut() : signIn())} />
+            <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>在系统浏览器打开官方页面，使用手机号验证码、微信等页面提供的方式登录并授权，完成后返回 App。账号接入为实验性兼容，也可在模型设置中连接自定义服务。</Text>
           </View> : null}
         </Card>
         {settingsOpen ? <Card style={{ gap: metrics.space.sm }}>
           <Text style={text(metrics.font.small, { color: colors.text, weight: "600" })}>模型设置</Text>
           <NeuSegmented<ModelSource> value={draft.source} onChange={selectSource} accessibilityLabel="模型来源" options={[{ value: "account", label: "账号登录" }, { value: "deepseek", label: "API 密钥" }, { value: "custom", label: "自定义" }]} />
           {draft.source === "account" ? <>
-            <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>DeepSeek 账号登录（实验性兼容）。授权凭证仅保存在本机，不需要输入 API Key。</Text>
-            <ActionButton label={signingIn ? "取消登录" : settings?.signedIn ? "退出 DeepSeek" : "登录 DeepSeek"} variant="secondary" disabled={busy || saving} onPress={() => void (signingIn ? cancelSignIn() : settings?.signedIn ? signOut() : signIn())} />
+            <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>在 DeepSeek 官方页面选择手机号验证码或微信等可用方式，授权凭证仅保存在本机，无需 API Key（实验性兼容接入）。</Text>
+            <ActionButton label={signingIn ? "取消登录" : settings?.signedIn ? "退出 DeepSeek" : "前往 DeepSeek 官网登录"} variant="secondary" disabled={busy || saving} onPress={() => void (signingIn ? cancelSignIn() : settings?.signedIn ? signOut() : signIn())} />
           </> : <>
             {draft.source === "custom" ? <>
               <NeuSegmented value={draft.protocol} onChange={(protocol) => setDraft({ ...draft, protocol })} accessibilityLabel="模型协议" options={[{ value: "openai-chat", label: "OpenAI Chat" }, { value: "anthropic", label: "Anthropic" }]} />
@@ -211,6 +224,7 @@ export function LocalAssistantScreen() {
             {settings?.source === draft.source && settings.hasApiKey ? <ActionButton label="移除密钥" variant="secondary" disabled={busy || saving || signingIn} onPress={() => void assistant?.clearApiKey().then(reload).catch(() => setError("移除密钥失败"))} /> : null}
           </View>
         </Card> : null}
+        {signingIn ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>{LOGIN_PHASE_LABELS[loginPhase]}</Text> : null}
         {error ? <Text accessibilityRole="alert" style={text(metrics.font.small, { color: colors.warn })}>{error}</Text> : null}
         {conversation.entries.map((entry) => entry.role === "action" ? <Card key={entry.id} style={{ gap: metrics.space.sm }}>
           <View style={{ flexDirection: "row", gap: metrics.space.sm, justifyContent: "space-between" }}>

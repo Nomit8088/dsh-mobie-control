@@ -54,6 +54,14 @@ node tools/mobile-e2e/run.mjs --only r7 `
 结束时 kill tree 并断言 dsh/bridge/admin 三个端口全部释放，`result.cleanup.ok` 为 false 时退出码非 0。
 不要与 Lead 的 probe/模拟器验收同时占用第一组端口。
 
+## 审批回答与 Cordis 重载回归
+
+```powershell
+node --test --test-isolation=none tools/mobile-e2e/approval-lifecycle.test.mjs
+```
+
+该用例加载本机已安装 DSH 自带的 `@deepseek-ai/cordis`，实际启动 bridge TLS/admin/owner socket，调用 `Fiber.restart()` 后确认旧 bridge 已停止、旧 owner socket 与 admin 端口释放，再验证新实例第一次提问回答确实发到上游并由持久事件结算。它使用随机端口和独立 `.tmp/approval-lifecycle-*` 数据目录，不启动 GUI 或调用模型。owner HTTP/WS 上游及持久事件由夹具提供，因此它证明真实 Cordis 生命周期与生产 bridge 转发，完整 DSH Gateway/LLM 链路仍由 r3/r4 验证。`DSH_BIN` 可指定安装位置。
+
 ## 当前验收结果（最近一次完整矩阵，2026-10-18）
 
 运行：`node tools/mobile-e2e/run.mjs --port 3998 --bridge-port 3788 --admin-port 3789 --port2 3997 --bridge-port2 3787 --admin-port2 3786 --llm-timeout 420000`

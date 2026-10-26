@@ -23,6 +23,7 @@ import tls from 'node:tls';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { extractDshWebUrl } from '../mobile-e2e/lib/dsh.mjs';
 import WebSocket from 'ws';
 import {
   PROTOCOL_VERSION,
@@ -270,11 +271,11 @@ class DshProcess {
       child.stdout.on('data', (chunk) => {
         instance.stdout += chunk;
         outStream.write(chunk);
-        const match = instance.stdout.match(/https?:\/\/\S*[?&]token=\S+/);
-        if (match && !settled) {
+        const webUrl = extractDshWebUrl(instance.stdout, OPT.port);
+        if (webUrl !== undefined && !settled) {
           settled = true;
           clearTimeout(timer);
-          resolve(match[0].replace(/[)>\]]+$/, ''));
+          resolve(webUrl);
         }
       });
       child.stderr.on('data', (chunk) => {

@@ -533,9 +533,13 @@ export class Bridge {
                 this.log("error", "device tool channel disabled: " + (error instanceof Error ? error.message : String(error)));
             }
         }
+        // Capture the injected services while this plugin activation owns them.
+        // Asynchronous owner callbacks must not resolve an inactive context.
+        const webServer = this.ctx.webServer;
+        const connection = this.ctx.connection;
         const owner = new OwnerEventClient({
-            getOrigin: () => this.ctx.webServer.getOrigin(),
-            authenticatedUrl: (baseUrl) => this.ctx.connection.authenticatedUrl(baseUrl),
+            getOrigin: () => webServer.getOrigin(),
+            authenticatedUrl: (baseUrl) => connection.authenticatedUrl(baseUrl),
             log: (level, message) => this.log(level, message),
         }, {
             onReady: (info) => {
@@ -656,9 +660,6 @@ export class Bridge {
         }, 30_000);
         this.maintenanceTimer.unref?.();
         this.startOwnerWithRetry();
-        this.ctx.on("dispose", () => {
-            void this.stop();
-        });
         const pairingInfo = await this.issuePairing();
         this.log("info", "P1 bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
         this.log("info", "pairing code issued (not logged; open " + WEB_PAGES_PATH + "/pair in the DSH Web UI or GET /admin/pair/new on the admin port), expires " + new Date(pairingInfo.expiresAt).toISOString());
@@ -1550,6 +1551,8 @@ export class Bridge {
                 // A disposer that fails must not block shutdown of the rest.
             }
         }
+        this.pending?.dispose();
+        this.sessions?.dispose();
         this.gatewayUplink?.close();
         await this.owner?.stop().catch(() => undefined);
         await this.transport?.stop().catch(() => undefined);

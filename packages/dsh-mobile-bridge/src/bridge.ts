@@ -610,10 +610,14 @@ export class Bridge {
       }
     }
 
+    // Capture the injected services while this plugin activation owns them.
+    // Asynchronous owner callbacks must not resolve an inactive context.
+    const webServer = this.ctx.webServer;
+    const connection = this.ctx.connection;
     const owner = new OwnerEventClient(
       {
-        getOrigin: () => this.ctx.webServer.getOrigin(),
-        authenticatedUrl: (baseUrl) => this.ctx.connection.authenticatedUrl(baseUrl),
+        getOrigin: () => webServer.getOrigin(),
+        authenticatedUrl: (baseUrl) => connection.authenticatedUrl(baseUrl),
         log: (level, message) => this.log(level, message),
       },
       {
@@ -748,9 +752,6 @@ export class Bridge {
     this.maintenanceTimer.unref?.();
 
     this.startOwnerWithRetry();
-    this.ctx.on("dispose", () => {
-      void this.stop();
-    });
 
     const pairingInfo = await this.issuePairing();
     this.log("info", "P1 bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
@@ -1651,6 +1652,8 @@ export class Bridge {
         // A disposer that fails must not block shutdown of the rest.
       }
     }
+    this.pending?.dispose();
+    this.sessions?.dispose();
     this.gatewayUplink?.close();
     await this.owner?.stop().catch(() => undefined);
     await this.transport?.stop().catch(() => undefined);

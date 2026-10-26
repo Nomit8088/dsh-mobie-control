@@ -26,6 +26,7 @@ export class OwnerEventClient {
     connecting;
     lastDisconnect;
     reconnectCount = 0;
+    lifetime = new AbortController();
     constructor(deps, callbacks) {
         this.deps = deps;
         this.callbacks = callbacks;
@@ -49,25 +50,31 @@ export class OwnerEventClient {
     }
     /** Connect once; failures reject. Reconnects after a previously successful start are automatic. */
     async start() {
+        if (this.stopped)
+            this.lifetime = new AbortController();
         this.stopped = false;
         await this.connect();
     }
     async stop() {
         this.stopped = true;
+        this.lifetime.abort();
         if (this.reconnectTimer !== undefined)
             clearTimeout(this.reconnectTimer);
         this.reconnectTimer = undefined;
         const socket = this.socket;
         this.socket = undefined;
-        if (socket !== undefined) {
-            try {
-                socket.close(1000, "bridge stopping");
-            }
-            catch {
-                // ignore
-            }
-        }
         this.clientId = undefined;
+        this.streamId = undefined;
+        this.cookie = undefined;
+        if (socket !== undefined && socket.readyState !== WebSocket.CLOSED) {
+            // Close the transport before Cordis releases this activation's services.
+            // terminate also handles a socket still in CONNECTING state.
+            await new Promise((resolve) => {
+                socket.once("close", () => resolve());
+                socket.terminate();
+            });
+        }
+        await this.connecting?.catch(() => undefined);
     }
     async connect() {
         if (this.stopped)
@@ -86,7 +93,11 @@ export class OwnerEventClient {
                         // ignore
                     }
                 }
+                this.clientId = undefined;
+                this.streamId = undefined;
                 await this.exchangeCookie();
+                if (this.stopped)
+                    return;
                 await this.openSocket();
                 this.reconnectDelay = RECONNECT_MIN_MS;
             }
@@ -109,6 +120,7 @@ export class OwnerEventClient {
             throw new BridgeError("internal/bridge-error", "authenticatedUrl carries no launch token");
         const response = await fetch(origin + "/connect?token=" + encodeURIComponent(token) + "&interactions=answer", {
             redirect: "manual",
+            signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10_000)]),
             headers: { accept: "application/json, text/plain, */*" },
         });
         if (response.status !== 302 && response.status !== 200) {
@@ -125,14 +137,24 @@ export class OwnerEventClient {
         const wsUrl = origin.replace(/^http/, "ws") + "/api/remote.mux";
         const socket = new WebSocket(wsUrl, { headers: { cookie: this.cookie ?? "" } });
         this.socket = socket;
-        socket.on("message", (data) => this.handleMessage(data.toString()));
-        socket.on("close", (code, reason) => this.handleClose(code, reason.toString()));
+        socket.on("message", (data) => {
+            if (this.socket === socket && !this.stopped)
+                this.handleMessage(data.toString());
+        });
+        socket.on("close", (code, reason) => {
+            if (this.socket === socket)
+                this.handleClose(code, reason.toString());
+        });
         socket.on("error", (error) => this.deps.log("warn", "owner $events socket error: " + error.message));
         await new Promise((resolve, reject) => {
             const timer = setTimeout(() => reject(new BridgeError("internal/upstream-timeout", "owner $events socket open timed out")), 10_000);
             socket.once("open", () => {
                 clearTimeout(timer);
                 resolve();
+            });
+            socket.once("close", () => {
+                clearTimeout(timer);
+                reject(new BridgeError("interaction/unavailable", "owner $events socket closed during connect"));
             });
             socket.once("error", (error) => {
                 clearTimeout(timer);
@@ -215,7 +237,7 @@ export class OwnerEventClient {
     async respond(eventId, outcome) {
         const clientId = this.clientId;
         const cookie = this.cookie;
-        if (clientId === undefined || cookie === undefined)
+        if (this.stopped || !this.ready || clientId === undefined || cookie === undefined)
             throw new BridgeError("interaction/unavailable", "owner event client is not ready");
         const origin = this.deps.getOrigin();
         this.rpcSequence += 1;
@@ -228,6 +250,7 @@ export class OwnerEventClient {
         };
         const response = await fetch(origin + "/api/$events/result", {
             method: "POST",
+            signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10_000)]),
             headers: { cookie, "content-type": "application/json" },
             body: JSON.stringify(body),
         });

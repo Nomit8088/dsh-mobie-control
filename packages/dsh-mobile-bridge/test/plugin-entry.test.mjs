@@ -17,6 +17,30 @@ import assert from "node:assert/strict";
 
 const ENTRY = new URL("../src/index.ts", import.meta.url).href;
 
+test("apply returns the async cleanup Cordis collects, without a dispose event listener", async (t) => {
+  const { Bridge } = await import(new URL("../src/bridge.ts", import.meta.url).href);
+  const { apply } = await import(ENTRY);
+  const calls = [];
+  t.mock.method(Bridge.prototype, "start", async function () { calls.push("started"); });
+  t.mock.method(Bridge.prototype, "stop", async function () { await Promise.resolve(); calls.push("stopped"); });
+  const dispose = await apply({ sessionController: {}, get() {}, on() { throw new Error("dispose is not a lifecycle event"); } });
+  assert.deepEqual(calls, ["started"]);
+  assert.equal(typeof dispose, "function");
+  await dispose();
+  assert.deepEqual(calls, ["started", "stopped"]);
+});
+
+test("apply closes partial startup and propagates the failure to Cordis", async (t) => {
+  const { Bridge } = await import(new URL("../src/bridge.ts", import.meta.url).href);
+  const { apply } = await import(ENTRY);
+  const failure = new Error("fixture startup failure");
+  let stopped = false;
+  t.mock.method(Bridge.prototype, "start", async function () { throw failure; });
+  t.mock.method(Bridge.prototype, "stop", async function () { stopped = true; });
+  await assert.rejects(apply({ sessionController: {}, get() {} }), (error) => error === failure);
+  assert.equal(stopped, true);
+});
+
 /** Fields the Plugins page is expected to edit. */
 const EDITABLE = [
   "port",

@@ -122,6 +122,8 @@ export class PendingManager {
     evidenceTimer;
     awaitingRedelivery = new Set();
     polling = false;
+    disposed = false;
+    submitting = new Map();
     constructor(deps) {
         this.deps = deps;
         this.now = deps.now ?? Date.now;
@@ -330,6 +332,57 @@ export class PendingManager {
         }
     }
     async respond(deviceId, bindingId, pendingId, kind, payload) {
+        if (this.disposed)
+            throw new BridgeError("interaction/unavailable", "bridge is stopping");
+        const record = this.live.get(pendingId) ?? this.retained.get(pendingId);
+        if (record === undefined)
+            throw new BridgeError("interaction/unknown-pending");
+        if (record.kind !== kind)
+            throw new BridgeError("protocol/args-invalid", "pending kind mismatch");
+        if (record.closedReason === "revoked")
+            throw new BridgeError("interaction/revoked");
+        if (record.settleState === "failed")
+            throw new BridgeError("interaction/unavailable", "the host rejected this answer");
+        const checkStillAvailable = () => {
+            if (this.disposed)
+                throw new BridgeError("interaction/unavailable", "bridge is stopping");
+            if (record.closedReason === "revoked")
+                throw new BridgeError("interaction/revoked");
+        };
+        const value = JSON.stringify({ kind, value: kind === "approval" ? payload.value : payload.answers });
+        const inFlight = this.submitting.get(pendingId);
+        if (inFlight !== undefined) {
+            if (inFlight.value !== value)
+                throw new BridgeError("interaction/conflict", "a different answer is being submitted");
+            const result = await inFlight.promise;
+            checkStillAvailable();
+            return { ...result, duplicate: true };
+        }
+        const previousAnswer = record.answer;
+        const promise = this.respondOnce(deviceId, bindingId, pendingId, kind, payload);
+        this.submitting.set(pendingId, { value, promise });
+        try {
+            const result = await promise;
+            checkStillAvailable();
+            return result;
+        }
+        catch (error) {
+            // A synchronous dependency failure or transport exception did not produce
+            // an upstream acknowledgement. Leave the live card retryable. Previously
+            // its answer survived the exception and retry returned duplicate success
+            // without ever contacting DSH. Durable settlement/revocation wins races.
+            if (record !== undefined && this.live.get(pendingId) === record && record.settleState === "submitted") {
+                record.answer = previousAnswer;
+                record.settleState = "pending";
+                this.bumpRevision();
+            }
+            throw error;
+        }
+        finally {
+            this.submitting.delete(pendingId);
+        }
+    }
+    async respondOnce(deviceId, bindingId, pendingId, kind, payload) {
         const live = this.live.get(pendingId);
         const retained = this.retained.get(pendingId);
         if (live === undefined && retained === undefined)
@@ -339,6 +392,8 @@ export class PendingManager {
             throw new BridgeError("protocol/args-invalid", "pending kind mismatch");
         if (record.closedReason === "revoked")
             throw new BridgeError("interaction/revoked");
+        if (record.settleState === "failed")
+            throw new BridgeError("interaction/unavailable", "the host rejected this answer");
         if (record.answer !== undefined) {
             const same = JSON.stringify(record.answer.value) === JSON.stringify(kind === "approval" ? payload.value : payload.answers);
             if (!same)
@@ -375,6 +430,9 @@ export class PendingManager {
         // may have migrated to continued since the card was rendered.
         if (record.phase !== "continued" && record.waitTimed === true) {
             await this.refreshQuestionPhase(record);
+        }
+        if (this.disposed || this.live.get(record.pendingId) !== record || !record.answerable) {
+            throw new BridgeError("interaction/unavailable", "question is no longer answerable");
         }
         if (record.phase === "continued" || record.answerPath === "answer") {
             if (record.callId === undefined)
@@ -413,6 +471,8 @@ export class PendingManager {
         return { submitted: true, settleState: "submitted", duplicate: false };
     }
     scheduleSettleGrace(record, ms) {
+        if (this.disposed || this.live.get(record.pendingId) !== record)
+            return;
         if (record.settleTimer !== undefined)
             clearTimeout(record.settleTimer);
         record.settleTimer = setTimeout(() => {
@@ -443,7 +503,7 @@ export class PendingManager {
     }
     /** Poll the DSH userQuestions projection for timed questions (works without a phone subscription). */
     async pollQuestionEvidence() {
-        if (this.polling)
+        if (this.disposed || this.polling)
             return;
         const tracked = [...this.live.values()].filter((record) => record.kind === "question" && (record.waitTimed === true || record.phase === "continued" || record.answer !== undefined));
         if (tracked.length === 0)
@@ -809,6 +869,20 @@ export class PendingManager {
                     this.retained.delete(pendingId);
             }
         }, Math.min(retention, 60_000)).unref?.();
+    }
+    /** Stop timers before Cordis releases the session services. */
+    dispose() {
+        this.disposed = true;
+        if (this.evidenceTimer !== undefined)
+            clearInterval(this.evidenceTimer);
+        if (this.redeliveryTimer !== undefined)
+            clearTimeout(this.redeliveryTimer);
+        for (const record of [...this.live.values(), ...this.retained.values()]) {
+            if (record.cancelTimer !== undefined)
+                clearTimeout(record.cancelTimer);
+            if (record.settleTimer !== undefined)
+                clearTimeout(record.settleTimer);
+        }
     }
     /** Diagnostics for the admin endpoint (includes eventId to prove arbitration mapping in tests). */
     debugState() {
