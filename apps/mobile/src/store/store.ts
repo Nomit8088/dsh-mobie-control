@@ -279,6 +279,34 @@ export interface AppState extends SessionActivityState {
   sessionsError?: string;
   creatingSession: boolean;
   sessionsLoadedAt?: number;
+  /**
+   * Scoped, snapshot-paginated session list (protocol §5.8.5).
+   *
+   * `sessions` holds the rows loaded so far for the CURRENT scope; `total` is
+   * the number of rows the host reports for that scope, so the list can say
+   * "showing 50 of 372" instead of pretending the page is the whole list.
+   */
+  sessionsTotal: number;
+  /** True when the host has more rows for this scope. */
+  sessionsHasMore: boolean;
+  /** Opaque continuation token; absent on the first page. */
+  sessionsNextCursor?: string;
+  /** The host is still recovering historical titles in the background. */
+  sessionsTitlesPending: boolean;
+  /** The search term the current page was loaded for. */
+  sessionsQuery: string;
+  /** True while an additional page is being appended. */
+  sessionsLoadingMore: boolean;
+  /**
+   * The latest known summary per session id, across every scope the phone has
+   * read.
+   *
+   * The list itself only holds the current scope's rows, but a title is needed
+   * for a session opened from the pending centre or a chat started in another
+   * workspace. This index keeps that lookup working without re-reading the
+   * whole host.
+   */
+  sessionIndex: Record<string, SessionSummary>;
 
   /**
    * Workspace grouping (protocol §5.8). `workspaces` is null when the host does
@@ -434,6 +462,10 @@ export interface AppActions extends SessionActivityActions {
   /** Select the one workspace used for both the session list and new tasks. */
   selectWorkspace(workspaceId?: string): void;
   refreshSessions(): Promise<void>;
+  /** Append the next page for the current scope (protocol §5.8.5). */
+  loadMoreSessions(): Promise<void>;
+  /** Search the host's indexed titles/ids/directories, not just the loaded page. */
+  searchSessions(query: string): Promise<void>;
   /** `workspace/list`; a host without the capability leaves `workspaces` null. */
   refreshWorkspaces(): Promise<void>;
   /**
@@ -521,6 +553,12 @@ const INITIAL_STATE: AppState = {
   reconnecting: false,
   sessions: [],
   sessionsLoading: false,
+  sessionsTotal: 0,
+  sessionsHasMore: false,
+  sessionsTitlesPending: false,
+  sessionsQuery: "",
+  sessionsLoadingMore: false,
+  sessionIndex: {},
   creatingSession: false,
   workspaces: null,
   workspacesLoading: false,
@@ -557,6 +595,13 @@ const INITIAL_STATE: AppState = {
 };
 
 let toastCounter = 0;
+
+/**
+ * Rows per scoped page (protocol §5.8.5). The host caps a page at 100; 50 keeps
+ * a first screen light on a cellular link while still covering a typical
+ * workspace in one request.
+ */
+const SESSION_PAGE_LIMIT = 50;
 
 const SETTLE_TO_VALID = new Set<string>([
   "interaction/conflict",
@@ -649,6 +694,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     let controlEpoch = 0;
     let subscriptionRequest = 0;
     let sessionsRequest = 0;
+    /**
+     * Bumped by a local mutation (a rename) so a list read that started BEFORE
+     * the mutation cannot overwrite it: the read's answer describes the old
+     * title, and applying it would silently undo the rename the user just made.
+     */
+    let sessionsMutation = 0;
     let workspacesRequest = 0;
     let catalogFlight: object | null = null;
     let settingsFlight: object | null = null;
@@ -1031,7 +1082,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       const replayGap = replayBufferedEvents(created, opened.bufferedEvents, opened.snapshot.cursor);
       set({
         activeSessionId: sessionId,
-        activeSessionTitle: title ?? get().sessions.find((session) => session.sessionId === sessionId)?.title,
+        activeSessionTitle: title ?? knownSession(sessionId)?.title,
         chat: created.getState(),
         chatSubId: opened.subId,
       });
@@ -1155,10 +1206,18 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // onResyncRequired("reconnected"); the store rebuilds from there. Do
         // not race it with an extra subscribe here.
         void active;
-        if (get().sessions.length === 0) void get().refreshSessions();
+        // The scope may have changed while the host was away (a session was
+        // archived on the desktop, the workspace selection changed, a search is
+        // active), so the list is re-read for the CURRENT scope instead of being
+        // kept as-is. Skipping this because "we already have rows" is what left
+        // archived sessions on screen after a reconnect.
+        //
+        // The workspace list is read FIRST: it names the scope (which workspace
+        // the page belongs to) and carries the authoritative archived set, so a
+        // session read before it would describe the previous scope.
         const preferenceScope = controlScope();
         if (preferenceScope !== null) void hydratePresetPreference(preferenceScope);
-        void get().refreshWorkspaces();
+        void get().refreshWorkspaces().then(() => get().refreshSessions());
         void get().refreshControlCatalog();
         void get().refreshGatewayPresence();
         resyncAttempts = 0;
@@ -1207,7 +1266,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     function onApproval(frame: ApprovalRequestFrame): void {
       const existing = get().pending[frame.pendingId];
-      const title = get().sessions.find((session) => session.sessionId === frame.sessionId)?.title;
+      const title = knownSession(frame.sessionId)?.title;
       const card = pendingCardFromApproval(frame);
       set({
         pending: { ...get().pending, [frame.pendingId]: { ...card, ...(title === undefined ? {} : { sessionTitle: title }) } },
@@ -1224,7 +1283,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     function onQuestion(frame: QuestionRequestFrame): void {
       const existing = get().pending[frame.pendingId];
-      const title = get().sessions.find((session) => session.sessionId === frame.sessionId)?.title;
+      const title = knownSession(frame.sessionId)?.title;
       const card = pendingCardFromQuestion(frame);
       set({
         pending: { ...get().pending, [frame.pendingId]: { ...card, ...(title === undefined ? {} : { sessionTitle: title }) } },
@@ -1355,6 +1414,87 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       set({ createWorkspaceId: selected, workspaceFilter: selected === undefined ? [] : [selected] });
     }
 
+    /**
+     * Read one page of the CURRENT scope (workspace + archive mode + query.
+     *
+     * A host that advertises `session/list/page` returns a scoped page and an
+     * opaque continuation token; an older host returns the whole list, which the
+     * phone filters locally exactly as before. Both paths return the same shape
+     * so the rest of the store does not care which host it talks to.
+     *
+     * The workspace scope is part of the request, so switching workspaces no
+     * longer re-reads every session on the host (protocol §5.8.5.
+     */
+    async function loadSessionScope(
+      scope: ControlScope,
+      mode: ArchivedFilter,
+      query: string,
+      cursor: string | undefined,
+    ): Promise<{ items: SessionSummary[]; total: number; hasMore: boolean; nextCursor?: string; titlesPending?: boolean }> {
+      const client = deps.client;
+      const scoped = currentSessionScopeWorkspace();
+      // A search is a cross-workspace lookup: limiting it to the selected
+      // workspace would hide a match the user knows exists. Without a search the
+      // list follows the selected workspace, which is what keeps a host with many
+      // workspaces cheap to read.
+      const workspaceId = query.length === 0 ? scoped : undefined;
+      if (client.refreshSessionPage === undefined || client.capabilities?.includes("session/list/page") !== true) {
+        // Legacy host: one full list, narrowed locally to the same scope the
+        // paged host would have served, so the count and the rows agree.
+        const all = await client.refreshSessions(mode === "hide" ? {} : { archived: mode });
+        const needle = query.toLocaleLowerCase();
+        const items = all.filter((session) =>
+          (workspaceId === undefined || (session.workspaceId ?? UNGROUPED_KEY) === workspaceId) &&
+          (needle.length === 0 ||
+            (session.title ?? "").toLocaleLowerCase().includes(needle) ||
+            session.sessionId.toLocaleLowerCase().includes(needle) ||
+            (session.cwd ?? "").toLocaleLowerCase().includes(needle)));
+        return { items, total: items.length, hasMore: false };
+      }
+      const page = await client.refreshSessionPage({
+        ...(mode === "hide" ? {} : { archived: mode }),
+        ...(workspaceId === undefined ? {} : { workspaceId }),
+        ...(query.length === 0 ? {} : { query }),
+        ...(cursor === undefined ? {} : { cursor }),
+        limit: SESSION_PAGE_LIMIT,
+      });
+      void scope;
+      return page;
+    }
+
+    /**
+     * The workspace the session list currently follows. `undefined` means the
+     * whole host, which is what a host without workspaces needs.
+     */
+    function currentSessionScopeWorkspace(): string | undefined {
+      const state = get();
+      if (state.workspaces === null) return undefined;
+      const selected = state.workspaceFilter[0] ?? state.createWorkspaceId;
+      if (selected === undefined) return undefined;
+      return selected === UNGROUPED_KEY ? UNGROUPED_KEY : selected;
+    }
+
+    /**
+     * The title of a session, wherever it was last seen.
+     *
+     * The list only holds the current scope's rows, but a pending card or an
+     * open chat can name a session from another scope; the index keeps that
+     * lookup available without re-reading the whole host.
+     */
+    function knownSession(sessionId: string): SessionSummary | undefined {
+      const index = get().sessionIndex[sessionId];
+      if (index !== undefined) return index;
+      return get().sessions.find((session) => session.sessionId === sessionId);
+    }
+
+    /** Remember the rows of a page so a later lookup can still name them. */
+    function rememberSessions(rows: readonly SessionSummary[]): void {
+      if (rows.length === 0) return;
+      const index = { ...get().sessionIndex };
+      for (const row of rows) index[row.sessionId] = row;
+      set({ sessionIndex: index });
+    }
+
     // -- session organization (归档 / 置顶 / 排序 / 分叉) -------------------
 
     /**
@@ -1372,6 +1512,31 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           ...(sets.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: [...sets.pinnedSessionIds] }),
         },
       });
+      // The authoritative set also corrects the rows already on screen: a row
+      // the host has archived must stop being presented as an ordinary session,
+//      and a row the host unarchived must stop being presented as archived.
+      // Without this, a stale row survives until the next successful read and the
+      // list contradicts the host's own state.
+      if (sets.archivedSessionIds !== undefined) applyArchivedSetToRows(sets.archivedSessionIds);
+    }
+
+    /** Re-project the authoritative archived set onto the loaded rows. */
+    function applyArchivedSetToRows(archivedSessionIds: readonly string[]): void {
+      const archived = new Set(archivedSessionIds);
+      const mode = get().archivedFilter;
+      const rows = get().sessions.map((session) => ({
+        ...session,
+        // The host never sends `archived: false`; a row that is not archived
+        // must not carry the key at all, exactly like the bridge's own rows.
+        ...(archived.has(session.sessionId) ? { archived: true as const } : { archived: undefined }),
+      }));
+      // `hide` drops archived rows, `only` keeps only them, `show` keeps all.
+      const visible = mode === "hide"
+        ? rows.filter((session) => session.archived !== true)
+        : mode === "only"
+          ? rows.filter((session) => session.archived === true)
+          : rows;
+      set({ sessions: visible });
     }
 
     /**
@@ -1850,10 +2015,21 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast(`重命名会话失败：${describeError(error)}`, "error");
           return false;
         }
+        // A rename is host state: any list read in flight describes the OLD
+        // title, so it must not be allowed to overwrite this one.
+        sessionsMutation += 1;
+        deps.client.invalidateSessionLists?.();
         set({
           sessions: get().sessions.map((session) =>
             session.sessionId === sessionId ? { ...session, title: trimmed } : session,
           ),
+          // The title also travels in the cross-scope index, so a session that
+          // is not on the current page keeps its new name.
+          sessionIndex: (() => {
+            const known = get().sessionIndex[sessionId];
+            if (known === undefined) return get().sessionIndex;
+            return { ...get().sessionIndex, [sessionId]: { ...known, title: trimmed } };
+          })(),
           ...(get().activeSessionId === sessionId ? { activeSessionTitle: trimmed } : {}),
         });
         get().showToast(`会话已重命名为「${trimmed}」`, "success");
@@ -2157,6 +2333,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // the newest response, so this only ever *replaces* a stale read.
         if (scope === null) return;
         const request = ++sessionsRequest;
+        const mutation = sessionsMutation;
         set({ sessionsLoading: true, sessionsError: undefined });
         try {
           // The archived-row visibility is part of the request, not a local
@@ -2166,13 +2343,68 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           // that keeps a filtered-mode refresh explicit while a plain one still
           // looks exactly like v1 on the wire.
           const mode = get().archivedFilter;
-          const sessions = await deps.client.refreshSessions(mode === "hide" ? {} : { archived: mode });
-          if (currentScope(scope) && request === sessionsRequest) set({ sessions, sessionsLoadedAt: now() });
+          const query = get().sessionsQuery.trim();
+          const page = await loadSessionScope(scope, mode, query, undefined);
+          if (!currentScope(scope) || request !== sessionsRequest) return;
+          // A rename that landed while this read was in flight wins: the read's
+          // answer still carries the old title, so applying it would undo it.
+          if (mutation !== sessionsMutation) return;
+          set({
+            sessions: page.items,
+            sessionsTotal: page.total,
+            sessionsHasMore: page.hasMore,
+            sessionsNextCursor: page.nextCursor,
+            sessionsTitlesPending: page.titlesPending === true,
+            sessionsLoadedAt: now(),
+          });
+          rememberSessions(page.items);
         } catch (error) {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载会话列表失败：${describeError(error)}` });
         } finally {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsLoading: false });
         }
+      },
+
+      async loadMoreSessions() {
+        const scope = controlScope();
+        if (scope === null) return;
+        const cursor = get().sessionsNextCursor;
+        // Without a cursor there is nothing more to load: the host says this
+        // scope is complete, and repeating the request would only re-send the
+        // first page.
+        if (cursor === undefined || get().sessionsLoadingMore) return;
+        const request = ++sessionsRequest;
+        set({ sessionsLoadingMore: true, sessionsError: undefined });
+        try {
+          const mode = get().archivedFilter;
+          const query = get().sessionsQuery.trim();
+          const page = await loadSessionScope(scope, mode, query, cursor);
+          if (!currentScope(scope) || request !== sessionsRequest) return;
+          // Append and de-duplicate: a session can move between pages when the
+          // host's order changes, and a row must never appear twice.
+          const merged = new Map<string, SessionSummary>();
+          for (const session of get().sessions) merged.set(session.sessionId, session);
+          for (const session of page.items) merged.set(session.sessionId, session);
+          set({
+            sessions: [...merged.values()],
+            sessionsTotal: page.total,
+            sessionsHasMore: page.hasMore,
+            sessionsNextCursor: page.nextCursor,
+            sessionsTitlesPending: page.titlesPending === true,
+          });
+          rememberSessions(page.items);
+        } catch (error) {
+          if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载更多会话失败：${describeError(error)}` });
+        } finally {
+          if (currentScope(scope) && request === sessionsRequest) set({ sessionsLoadingMore: false });
+        }
+      },
+
+      async searchSessions(query) {
+        const trimmed = query.trim();
+        if (trimmed === get().sessionsQuery.trim()) return;
+        set({ sessionsQuery: trimmed });
+        await get().refreshSessions();
       },
 
       async setArchivedFilter(mode) {
@@ -2294,6 +2526,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             if (!currentScope(scope) || request !== workspacesRequest) return;
             const selected = resolveCurrentWorkspace(get().createWorkspaceId, workspaces);
             set({ workspaces, createWorkspaceId: selected, workspaceFilter: selected === undefined ? [] : [selected] });
+            // The host's archived set is authoritative for the rows already on
+            // screen: a session archived on the desktop must stop being an
+            // ordinary row even when the list read has not caught up yet.
+            if (workspaces !== null) applyArchivedSetToRows(workspaces.archivedSessionIds);
           } catch (error) {
             if (currentScope(scope) && request === workspacesRequest) set({ workspacesError: `加载工作区失败：${describeError(error)}` });
           } finally {
@@ -2765,7 +3001,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         const card = get().pending[pendingId];
         if (card === undefined) return;
         if (get().activeSessionId !== card.sessionId) {
-          const title = get().sessions.find((session) => session.sessionId === card.sessionId)?.title;
+          const title = knownSession(card.sessionId)?.title;
           await get().openSession(card.sessionId, title);
         } else if (get().routes[get().routes.length - 1]?.name !== "chat") {
           // Same session already subscribed (e.g. opened before, then backed

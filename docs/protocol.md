@@ -804,6 +804,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 |---|---|---|---|
 | `host/info` | `{}` | `{host, caps, limits, authEpoch}` | bridge 本地元信息（不涉及 `modelCatalog`；v1 不做模型选择） |
 | `workspace/list`【P3】 | `{}` | `{items:[WorkspaceView], archivedSessionIds, pinnedSessionIds?, defaultWorkspaceId?}` | `ctx.workspaceRegistry.list()` 同步投影（§L6）；**非流式**，每次现读 |
+| `session/list/page` | `{archived?,workspaceId?,query?,cursor?,limit?}` | `{items,hasMore,total,nextCursor?,titlesPending?}` | 条件能力位同名；按工作区过滤、稳定快照分页，默认 50 条，上限 100 条（§5.8.5） |
 | `session/list` | `{archived?}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`（§A3）；bridge 附派生的 `workspaceId`、按 §5.8.2 过滤、按 §5.8.4 投影顺序 |
 | `session/search` | `{query, archived?}` | `{items, hasMore}` | `sessionController.search({query})`（§A3，响应形状已确认）；**非 P1 必需能力**，cap 位按后续阶段开放；保持上游相关度顺序，不投影顺序 |
 | `session/create` | `{workspaceId?, cwd?, agentPreset?}` | `{sessionId, agentPreset?, workspaceId?}` | `sessionController.create`；可能复用空白会话（§A2/§A3）；`workspaceId` 与 `cwd` **互斥**（§L3、§5.9） |
@@ -1060,9 +1061,9 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - **手机侧必须把筛选模式放进每一次 `session/list` 请求**，且**不得因为「已有刷新在途」而丢弃一次带新模式
   的刷新**：否则列表会继续描述上一个模式（`archived` 是请求参数，不是本地开关）。这是 2026-10-22 修复的
   真实缺陷，回归用例见 `apps/mobile/test/store.organization.test.mjs`。
-- **手机可以在渲染层按 `SessionSummary.archived` 再投影一次**（`hide` 过滤掉、`only` 只留）：
-  bridge 已过滤时它不删任何行；它兜底的是「刷新失败时 store 保留旧行」这一情况——公网抖动下旧模式的行
-  （含已归档行）会滞留。该投影**只能依据 host 下发的标记**，不得本地臆造或清除 `archived`。
+- **手机在渲染层重新应用归档可见性**：有最新 `workspace/list.archivedSessionIds` 时以该权威集合为准，
+  同步修正旧行的 `archived` 标记；集合缺失时才回退到行标记。空集合也具有权威性，能表达取消归档。
+  这同时覆盖刷新失败保留旧行，以及重连后工作区集合已更新但会话行仍旧的情况。
 
 归档写动作（条件能力位，见 §3.5）：
 
@@ -1085,11 +1086,12 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 #### 5.8.3 手机侧分类与筛选（展示约定，非线格式约束）
 
 - 分组顺序 = `workspace/list.items` 顺序，「未分组」固定排最后。
-- 筛选是多选：选中集合为空 ≡ 全部；「未分组」可作为独立筛选项。
-- 筛选状态按 `(device, hostId)` 持久化在手机本地，**不上报 bridge**。
-- 新建会话的默认目标 = 手机上次选择 > `defaultWorkspaceId` > 不传（落未分组）。
-- 归档筛选（§5.8.2）是**独立的三选一控件**，与工作区多选筛选互不影响；默认 `hide`，
-  该状态按 `(device, hostId)` 持久化在手机本地，不上报 bridge。
+- 新版手机以单个当前工作区驱动列表和新建会话；支持 §5.8.5 能力时将工作区 ID 放入分页请求，
+  搜索和归档模式也属于请求作用域。旧宿主仍返回全量摘要，由手机本地筛选。
+- 新建会话的默认目标 = 手机上次选择 > `defaultWorkspaceId` > 注册表首个工作区 > 未分组。
+- 归档筛选（§5.8.2）与工作区选择独立；默认 `hide`，每次列表读取都携带当前模式。
+- 重连 ready 后必须重新协调当前作用域的会话与工作区。不得因为 store 已有行而跳过同步，
+  也不得把客户端内部恢复的全局默认列表覆盖到另一个工作区或归档模式。
 
 #### 5.8.4 置顶、组内排序与顺序投影（`session/pin` / `session/unpin` / `session/reorder`）
 
@@ -1159,6 +1161,31 @@ effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序�
   `gateway/bad-request`）：bridge 映射为 `session/pin-failed`，手机应提示「需先取消归档」。
   这是本版「置顶失败」唯一可操作场景，其余失败也是同一 code。
 - 宿主不广告 `session/pin`（§3.5）时，手机必须隐藏置顶/取消置顶入口，**不显示**这两种行。
+
+#### 5.8.5 按工作区分页（2026-10-26）
+
+能力位 `session/list/page` 是可选扩展；旧手机继续使用 `session/list`，新手机在旧宿主上回退到全量读取。
+
+```jsonc
+{ "t": "req", "id": "c_page", "method": "session/list/page",
+  "args": { "workspaceId": "60bf536e-…", "archived": "hide", "limit": 50 } }
+{ "t": "res", "id": "c_page", "ok": true,
+  "value": { "items": [], "total": 120, "hasMore": true, "nextCursor": "opaque-token" } }
+```
+
+- `workspaceId` 缺省表示全局；`__ungrouped__` 表示未归属会话。`archived` 缺省 `hide`。
+- `query` 是对已索引标题、会话 ID、工作目录的字面量、不区分大小写检索，不限定在手机已加载的第一页。
+  尚未恢复的历史标题不会成为可搜索标题；摘要恢复后重新搜索可命中。
+- `limit` 默认为 50，只接受 1–100 的整数。响应还受帧字节预算约束，实际条数可以少于 limit。
+- `total` 是本次查询作用域的全部匹配数量；`hasMore` 为 true 时 `nextCursor` 必须存在。
+  手机显式加载更多，按 sessionId 去重追加；工作区选择器不得用当前页条数推导其他工作区为零。
+- `cursor` 是 bridge 持有的稳定快照续页令牌，绑定工作区、归档模式和 query，最多保留 60 秒、8 个快照。
+  组织状态改变、令牌过期或作用域不匹配时拒绝续页，手机重新加载第一页；不得复用旧页泄露已归档行。
+- bridge 将同一时段的上游列表读取合并，并短暂缓存原始摘要；`workspace/list` 的数量统计共享该结果。
+  本机会话变更后使缓存失效；归档、置顶和归属仍每次读取最新注册表，失效前的在途结果不得复活。
+- 历史标题恢复仅对当前页缺标题项进行，不激活 Agent。后台只读历史生成独立、可失效的持久化摘要；
+  读取较慢时返回 `titlesPending: true`，手机在当前作用域有限次重取已加载页，不阻塞首屏或丢弃已追加行。
+  已有上游标题始终优先；空会话没有可用文本时保持未命名。
 
 ### 5.9 `session/create` 与默认工作区（P3）
 

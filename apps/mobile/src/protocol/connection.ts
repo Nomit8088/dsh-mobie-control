@@ -65,6 +65,8 @@ import {
   type SessionPage,
   type SessionSnapshot,
   type SessionSummary,
+  type SessionListPageArgs,
+  type SessionListPageValue,
   type SubEndFrame,
   type UploadedAttachment,
   type WireError,
@@ -1579,6 +1581,18 @@ export class ProtocolConnection {
    * Callers must check the `workspace/list` capability first; a host without a
    * workspace controller does not advertise it.
    */
+  async listSessionPage(options: SessionListPageArgs = {}): Promise<SessionListPageValue> {
+    const value = await this.rpc("session/list/page", options, 15_000);
+    if (!isRecord(value) || !Array.isArray(value.items) || typeof value.hasMore !== "boolean" ||
+        typeof value.total !== "number" || !Number.isSafeInteger(value.total) || value.total < 0 ||
+        (value.nextCursor !== undefined && (typeof value.nextCursor !== "string" || value.nextCursor.length === 0)) ||
+        (value.hasMore && typeof value.nextCursor !== "string") ||
+        (value.titlesPending !== undefined && typeof value.titlesPending !== "boolean")) {
+      throw new ClientProtocolError("protocol/bad-frame", "session/list/page response is malformed", { retryable: false });
+    }
+    return value as unknown as SessionListPageValue;
+  }
+
   async listWorkspaces(): Promise<WorkspaceListValue> {
     const value = await this.rpc("workspace/list", {}, 15_000);
     if (!isRecord(value) || !Array.isArray(value.items)) {

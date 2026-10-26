@@ -40,6 +40,8 @@ import {
   type SessionPage,
   type SessionSnapshot,
   type SessionSummary,
+  type SessionListPageArgs,
+  type SessionListPageValue,
   type SubEndFrame,
   type UploadedAttachment,
   type ControlCatalog,
@@ -203,6 +205,8 @@ export class AppClientImpl implements AppClient {
   private activeSubId: string | null = null;
   private pendingRevisionValue = 0;
   private sessionsValue: SessionSummary[] = [];
+  private readonly sessionListReads = new Map<string, Promise<SessionSummary[] | SessionListPageValue>>();
+  private sessionListEpoch = 0;
   private workspacesValue: WorkspaceListValue | null = null;
   private readonly recoverySnapshots = new Map<string, BufferedSnapshot>();
   private readonly sessionCursors = new Map<string, number>();
@@ -338,12 +342,7 @@ export class AppClientImpl implements AppClient {
     this.reconnectAttempt = 0;
     const token = ++this.connectionToken;
     await this.beginConnect(token, "initial");
-    // contracts/client.ts: switch = disconnect old -> connect new -> refresh list.
-    try {
-      await this.refreshSessions();
-    } catch (error) {
-      this.log("switchHost session refresh failed: " + errorText(error));
-    }
+    // Workspace selection and list loading are owned by the store at ready.
   }
 
   async disconnect(options: { reason?: string; stopReconnect?: boolean } = {}): Promise<void> {
@@ -433,6 +432,7 @@ export class AppClientImpl implements AppClient {
     // error (or, worse, hand back a snapshot from the old generation).
     this.openingSessions.clear();
     this.sessionCursors.clear();
+    this.invalidateSessionLists();
     this.sessionsValue = [];
     this.workspacesValue = null;
     this.pendingRevisionValue = 0;
@@ -1032,10 +1032,13 @@ export class AppClientImpl implements AppClient {
       }
     }
     // 3) session list refresh (after pending + snapshot, avoids UI flicker).
-    try {
-      this.sessionsValue = await connection.listSessions();
-    } catch (error) {
-      this.log("recovery session/list failed: " + errorText(error));
+    if (!connection.hello?.caps.includes("session/list/page")) {
+      try {
+        this.sessionsValue = await connection.listSessions();
+        if (!this.isStale(connection)) this.emit(() => this.events.onSessionsReconciled?.(this.sessionsValue));
+      } catch (error) {
+        this.log("recovery session/list failed: " + errorText(error));
+      }
     }
     // 4) idempotent outbox: retry unconfirmed sends with their stable requestId.
     void this.flushPendingSends(connection);
@@ -1222,12 +1225,33 @@ export class AppClientImpl implements AppClient {
     return connection;
   }
 
+  invalidateSessionLists(): void {
+    this.sessionListEpoch += 1;
+    this.sessionListReads.clear();
+  }
+
+  private sessionListRead<T extends SessionSummary[] | SessionListPageValue>(key: string, read: () => Promise<T>): Promise<T> {
+    const existing = this.sessionListReads.get(key);
+    if (existing !== undefined) return existing as Promise<T>;
+    const pending = read().finally(() => { if (this.sessionListReads.get(key) === pending) this.sessionListReads.delete(key); });
+    this.sessionListReads.set(key, pending);
+    return pending;
+  }
+
   async refreshSessions(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
     const connection = this.requireConnection();
-    this.sessionsValue = await connection.listSessions(
-      options.archived === undefined ? {} : { archived: options.archived },
-    );
-    return this.sessionsValue;
+    const epoch = this.sessionListEpoch;
+    const key = JSON.stringify([epoch, connection.hello?.generation, "list", options.archived ?? "hide"]);
+    const items = await this.sessionListRead(key, () => connection.listSessions(options));
+    if (!this.isStale(connection) && epoch === this.sessionListEpoch) this.sessionsValue = items;
+    return items;
+  }
+
+  refreshSessionPage(options: SessionListPageArgs = {}): Promise<SessionListPageValue> {
+    const connection = this.requireCapability("session/list/page");
+    const key = JSON.stringify([this.sessionListEpoch, connection.hello?.generation, "page", options.archived ?? "hide",
+      options.workspaceId ?? null, options.query?.trim() ?? "", options.cursor ?? null, options.limit ?? 50]);
+    return this.sessionListRead(key, () => connection.listSessionPage(options));
   }
 
   /**

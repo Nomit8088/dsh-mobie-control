@@ -47,6 +47,28 @@ export interface SessionSummary {
  */
 export type ArchivedFilter = "hide" | "show" | "only";
 
+/** Scoped, snapshot-based listing; advertised by the `session/list/page` capability. */
+export interface SessionListPageArgs {
+  archived?: ArchivedFilter;
+  /** Absent = all workspaces; `__ungrouped__` selects sessions without an owner. */
+  workspaceId?: string;
+  /** Literal case-insensitive search of indexed title, session id and cwd. */
+  query?: string;
+  /** Opaque continuation bound to the same workspace, filter and query. */
+  cursor?: string;
+  /** Defaults to 50; the bridge accepts integers from 1 through 100. */
+  limit?: number;
+}
+
+export interface SessionListPageValue {
+  items: SessionSummary[];
+  hasMore: boolean;
+  total: number;
+  nextCursor?: string;
+  /** Some missing historical titles are still being recovered in the background. */
+  titlesPending?: boolean;
+}
+
 /**
  * One Workspace as projected for the phone (docs/protocol.md §5.8.1).
  * Mirrors the official WorkspaceView, minus `sessionIds` (the phone groups via
@@ -232,6 +254,7 @@ export interface MethodArgsMap {
   "session/settings/get": { sessionId: string };
   "session/settings/update": SessionSettingsPatch;
   "session/list": { archived?: ArchivedFilter };
+  "session/list/page": SessionListPageArgs;
   "session/search": { query: string; archived?: ArchivedFilter };
   /**
    * `workspaceId` and `cwd` are mutually exclusive (protocol §5.9.1); the
@@ -351,6 +374,7 @@ export type MethodValueMap = {
   "session/settings/get": SessionControlSettings;
   "session/settings/update": SessionControlSettings;
   "session/list": { items: SessionSummary[] };
+  "session/list/page": SessionListPageValue;
   "session/search": { items: SessionSummary[]; hasMore: boolean };
   "session/create": { sessionId: string; agentPreset?: string; workspaceId?: string };
   "session/rename": { title: string; seq: number };

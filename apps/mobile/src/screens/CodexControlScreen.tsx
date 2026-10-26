@@ -81,6 +81,7 @@ import {
 } from "../ui/codex/SessionSheets.tsx";
 import {
   applyArchivedFilter,
+  applyArchivedSet,
   archivedFilterLabel,
   canArchiveSession,
   canPinSession,
@@ -94,6 +95,7 @@ import {
   buildDeviceChips,
   composerPlaceholder,
   emptySessionCopy,
+  sessionCountLabel,
   filterSessions,
   hostConnectionCard,
   runningSummary,
@@ -105,7 +107,7 @@ import {
   groupSessionsByWorkspace,
   groupStartsCollapsed,
   resolveCurrentWorkspace,
-  workspaceStripOptions,
+  workspaceRailOptions,
 } from "../store/workspaces.ts";
 import { APP_VERSION_FALLBACK } from "../version.ts";
 
@@ -136,6 +138,9 @@ export function CodexControlScreen() {
   const pinCapability = useAppStore((state) => state.pinCapability);
   const reorderCapability = useAppStore((state) => state.reorderCapability);
   const pendingLoading = useAppStore((state) => state.pendingLoading);
+  const sessionsLoadingMore = useAppStore((state) => state.sessionsLoadingMore);
+  const sessionsHasMore = useAppStore((state) => state.sessionsHasMore);
+  const sessionsTotal = useAppStore((state) => state.sessionsTotal);
   const pending = useAppStore((state) => state.pending);
   const creatingSession = useAppStore((state) => state.creatingSession);
   const sending = useAppStore((state) => state.sending);
@@ -143,6 +148,8 @@ export function CodexControlScreen() {
 
   const selectHost = useAppStore((state) => state.selectHost);
   const refreshSessions = useAppStore((state) => state.refreshSessions);
+  const loadMoreSessions = useAppStore((state) => state.loadMoreSessions);
+  const searchSessions = useAppStore((state) => state.searchSessions);
   const refreshPending = useAppStore((state) => state.refreshPending);
   const refreshHosts = useAppStore((state) => state.refreshHosts);
   const refreshWorkspaces = useAppStore((state) => state.refreshWorkspaces);
@@ -170,6 +177,8 @@ export function CodexControlScreen() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
+  /** Debounced host-side search term; the store owns the authoritative one. */
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [micOpen, setMicOpen] = useState(false);
@@ -249,18 +258,32 @@ export function CodexControlScreen() {
     [cards],
   );
 
-  const searchedSessions = useMemo(() => filterSessions(sessions, query), [sessions, query]);
+  // The search is authoritative on the host (protocol §5.8.5): a local filter
+  // would only ever see the loaded page, so a match on page 3 would be
+  // invisible. The debounce keeps typing responsive without a request per
+  // keystroke, and the local pass still narrows what the host returned.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (debouncedQuery === query.trim()) return;
+      setDebouncedQuery(query.trim());
+      void searchSessions(query.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [query, debouncedQuery, searchSessions]);
+
+  const searchedSessions = useMemo(() => filterSessions(sessions, debouncedQuery), [sessions, debouncedQuery]);
   /**
    * Re-apply the archived-row visibility the store requested. The bridge already
    * filters (§5.8.2), so on a healthy read this removes nothing; it exists for
    * the case that produced the reported symptom — a failed refresh leaves the
    * previous mode's rows on screen, archived ones included, and the filter looks
-   * broken. `archived` is the host's own per-row flag, so this can only drop
-   * rows the host already labelled archived.
+   * broken. The host's own archived set (workspace/list) outranks the per-row
+   * flag, so a row the host archived stops being an ordinary session even when
+   * its own flag is stale.
    */
   const archivedSessions = useMemo(
-    () => applyArchivedFilter(searchedSessions, archivedFilter),
-    [searchedSessions, archivedFilter],
+    () => applyArchivedSet(searchedSessions, archivedFilter, workspaces?.archivedSessionIds),
+    [searchedSessions, archivedFilter, workspaces],
   );
   const visibleSessions = useMemo(
     () => filterSessionsByWorkspace(archivedSessions, workspaceFilter, workspaces),
@@ -292,8 +315,8 @@ export function CodexControlScreen() {
   }, [workspaces, currentWorkspaceKey, sessions]);
 
   const railOptions = useMemo(
-    () => workspaceStripOptions(sessions, workspaces, currentWorkspaceKey),
-    [sessions, workspaces, currentWorkspaceKey],
+    () => workspaceRailOptions(workspaces, currentWorkspaceKey),
+    [workspaces, currentWorkspaceKey],
   );
 
   function isGroupCollapsed(key: string, memberCount: number): boolean {
@@ -598,7 +621,7 @@ export function CodexControlScreen() {
             )}
 
             <SectionHeader
-              title={`会话 · ${String(visibleSessions.length)}`}
+              title={sessionCountLabel(visibleSessions.length, sessionsTotal)}
               trailing={
                 <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
                   {runningLabel === undefined ? null : <Badge label={runningLabel} tone="running" />}
@@ -666,6 +689,17 @@ export function CodexControlScreen() {
             ) : (
               visibleSessions.map((session, index) => renderSessionRow(session, index, visibleSessions.length))
             )}
+
+            {sessionsHasMore ? (
+              <View style={{ paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.md }}>
+                <ActionButton
+                  label={sessionsLoadingMore ? "加载中…" : `加载更多（已显示 ${String(visibleSessions.length)} / ${String(sessionsTotal)}）`}
+                  variant="secondary"
+                  disabled={sessionsLoadingMore}
+                  onPress={() => void loadMoreSessions()}
+                />
+              </View>
+            ) : null}
 
           </>
         ) : null}

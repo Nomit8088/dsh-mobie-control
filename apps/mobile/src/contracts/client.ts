@@ -27,6 +27,8 @@ import type {
   SessionPage,
   SessionSnapshot,
   SessionSummary,
+  SessionListPageArgs,
+  SessionListPageValue,
   SubEndFrame,
   UploadedAttachment,
   WireError,
@@ -111,6 +113,8 @@ export interface ClientEvents {
    * (otherwise a lower revision from the new boot would be rejected forever).
    */
   onPendingReconciled?(list: { revision: number; items: PendingItem[]; scopeReset: boolean }): void;
+  /** Legacy recovery list; emitted before ready so the store can reuse it. */
+  onSessionsReconciled?(items: SessionSummary[]): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +155,7 @@ export interface MobileConnection {
   close(): void;
   rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(method: K, args: MethodArgsMap[K], timeoutMs?: number): Promise<MethodValueMap[K]>;
   listSessions(options?: ListSessionsOptions): Promise<SessionSummary[]>;
+  listSessionPage?(options?: SessionListPageArgs): Promise<SessionListPageValue>;
   /**
    * `workspace/list` (protocol §5.8.1). Only call after confirming the host
    * advertises the `workspace/list` capability.
@@ -241,6 +246,10 @@ export interface AppClient {
    * the v1 default (`hide`).
    */
   refreshSessions(options?: ListSessionsOptions): Promise<SessionSummary[]>;
+  /** Available only when the host advertises session/list/page. */
+  refreshSessionPage?(options?: SessionListPageArgs): Promise<SessionListPageValue>;
+  /** Invalidate in-flight reads before and after a mutation. */
+  invalidateSessionLists?(): void;
   /** `workspace/list` (protocol §5.8.1); null when the host does not advertise it. */
   refreshWorkspaces(): Promise<WorkspaceListValue | null>;
   /** Non-idempotent (protocol §4.4): never auto-retried; UI offers an explicit retry. */

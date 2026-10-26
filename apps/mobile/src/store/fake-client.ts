@@ -49,6 +49,8 @@ import type {
   SessionPage,
   SessionSnapshot,
   SessionSummary,
+  SessionListPageArgs,
+  SessionListPageValue,
   SubEndFrame,
   UploadedAttachment,
   ControlCatalog,
@@ -510,6 +512,29 @@ export class FakeClientImpl implements FakeClient {
     return this.sessionListFor(archived);
   }
 
+  /**
+   * A host mutation retires the in-flight list reads: their answer describes
+   * the state before the mutation.
+   */
+  invalidateSessionLists(): void {
+    this.calls.push({ method: "invalidateSessionLists", args: {} });
+  }
+
+  async refreshSessionPage(options: SessionListPageArgs = {}): Promise<SessionListPageValue> {
+    this.requireCapability("session/list/page");
+    this.calls.push({ method: "refreshSessionPage", args: { ...options } });
+    const query = options.query?.trim().toLocaleLowerCase() ?? "";
+    const items = this.sessionListFor(options.archived ?? "hide").filter((session) =>
+      (options.workspaceId === undefined || (session.workspaceId ?? "__ungrouped__") === options.workspaceId) &&
+      (query.length === 0 || [session.title, session.cwd, session.sessionId].some((value) => value?.toLocaleLowerCase().includes(query))));
+    const offset = options.cursor === undefined ? 0 : Number(options.cursor);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("session/cursor-invalid");
+    const limit = Math.max(1, Math.min(100, options.limit ?? 50));
+    const next = offset + limit;
+    return { items: items.slice(offset, next), total: items.length, hasMore: next < items.length,
+      ...(next < items.length ? { nextCursor: String(next) } : {}) };
+  }
+
   async refreshWorkspaces(): Promise<WorkspaceListValue | null> {
     this.calls.push({ method: "refreshWorkspaces", args: {} });
     if (this.failWorkspaces !== undefined) throw this.failWorkspaces;
@@ -529,7 +554,7 @@ export class FakeClientImpl implements FakeClient {
 
   get capabilities(): string[] {
     return [...(this.options.capabilities ?? [
-      "session/list", "session/create", "session/subscribe", "session/send", "session/stop", "session/history", "pending/list",
+      "session/list", "session/list/page", "session/create", "session/subscribe", "session/send", "session/stop", "session/history", "pending/list",
       "session/activity", "session/activity/history", "session/job/output", "session/job/kill",
       ...(this.attachmentCapability ? ["attachment"] : []),
       ...(this.fakeCatalog === null ? [] : ["control/catalog", "session/settings/get", "session/settings/update", "session/projections"]),

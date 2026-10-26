@@ -108,20 +108,44 @@ export function hostConnectionCard(
   }
 }
 
-/** Search over session title and working directory (case-insensitive). */
+/**
+ * Local search over the loaded page.
+ *
+ * The authoritative search runs on the host (protocol §5.8.5), so a host that
+ * supports it already returns only matching rows. This local pass is the
+ * fallback for an older host, and it also narrows a page that a host searched
+ * by title only. Matching the session id keeps an untitled but existing session
+ * findable by its id.
+ */
 export function filterSessions(sessions: ReadonlyArray<SessionSummary>, query: string): SessionSummary[] {
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return [...sessions];
   return sessions.filter(
     (session) =>
-      sessionTitle(session).toLowerCase().includes(needle) || (session.cwd ?? "").toLowerCase().includes(needle),
+      sessionTitle(session).toLowerCase().includes(needle) ||
+      session.sessionId.toLowerCase().includes(needle) ||
+      (session.cwd ?? "").toLowerCase().includes(needle),
   );
 }
 
-/** Copy shown when a host is reachable but has no sessions yet. */
+/**
+ * Copy shown when a host is reachable but has no sessions yet.
+ */
 export function emptySessionCopy(hostName: string | undefined): string {
   if (hostName === undefined) return "电脑端暂无会话。";
   return `「${hostName}」上暂无会话，点击右上角新建，或在下方直接发送指令。`;
+}
+
+/**
+ * The session count line.
+ *
+ * A host that serves the whole list shows a plain count. A paged host reports
+ * the scope total, so the line says how many of them are on screen — claiming
+ * "372 sessions" while showing 50 would be a lie the user can count.
+ */
+export function sessionCountLabel(visible: number, total: number): string {
+  if (total > visible) return `会话 · ${String(visible)} / ${String(total)}`;
+  return `会话 · ${String(visible)}`;
 }
 
 /**

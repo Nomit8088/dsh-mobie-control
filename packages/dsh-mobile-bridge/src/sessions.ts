@@ -4,6 +4,7 @@
  * raw durable events + assistant frames without changing seq/type
  * (docs/protocol.md §5–§6).
  */
+import { randomBytes } from "node:crypto";
 import {
   BridgeError,
   toWireError,
@@ -22,6 +23,8 @@ import {
   type SessionRecord,
   type SessionSnapshot,
   type SessionSummary,
+  type SessionListPageArgs,
+  type SessionListPageValue,
   type ImageMediaType,
 } from "@dsh-mobile/protocol";
 
@@ -57,6 +60,12 @@ export interface SessionControllerLike {
 
 export interface SessionServiceOptions {
   maxMessages?: number;
+  now?: () => number;
+  /** Historical title recovery is only requested for a visible page. */
+  summaryEnricher?: {
+    enrich(items: readonly SessionSummary[]): Promise<{ items: SessionSummary[]; pending: boolean }>;
+    invalidate?(sessionId: string): void;
+  };
   requestTimeoutMs?: number;
   onSessionEvent?: (sessionId: string, event: RawSessionEvent) => void;
   /**
@@ -528,9 +537,29 @@ export function fitPageToBudget(records: SessionRecord[], budget: number): Sessi
   return [clipRecordTo(kept[0], room, byteLength(kept[0]))];
 }
 
+interface ListSnapshot {
+  key: string;
+  signature: string;
+  epoch: number;
+  expiresAt: number;
+  items: SessionSummary[];
+  cursors: Map<string, number>;
+}
+
+class SessionListCursorError extends BridgeError {
+  override readonly retryable = true;
+  constructor() {
+    super("protocol/args-invalid", "会话列表已变化或分页已过期，请从首页重新加载", { restart: true });
+  }
+}
+
 export class SessionService {
   private readonly controller: SessionControllerLike;
   private readonly options: SessionServiceOptions;
+  private listEpoch = 0;
+  private rawCache: { epoch: number; expiresAt: number; items: readonly Record<string, unknown>[] } | undefined;
+  private rawFlight: { epoch: number; promise: Promise<readonly Record<string, unknown>[]> } | undefined;
+  private readonly listSnapshots = new Map<string, ListSnapshot>();
   private readonly subscriptions = new Map<string, Subscription>();
   private subscriptionCounter = 0;
   private readonly inFlightPrompts = new Map<string, { contentHash: string; promise: Promise<{ accepted: true }> }>();
@@ -582,9 +611,42 @@ export class SessionService {
     return Math.max(16 * 1024, Math.min(this.frameBudgetBytes, Math.floor(openBudget)));
   }
 
-  /** The archive set the host reports for this call (protocol §5.8.2). */
-  private archivedSet(): readonly string[] {
-    return this.options.archivedSessionIds?.() ?? [];
+  /** Successful mutations retire scans and cursors before their reply is sent. */
+  invalidateList(sessionId?: string): void {
+    this.listEpoch += 1;
+    this.rawCache = undefined;
+    this.rawFlight = undefined;
+    this.listSnapshots.clear();
+    if (sessionId !== undefined) this.options.summaryEnricher?.invalidate?.(sessionId);
+  }
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now();
+  }
+
+  /** Share a scan across counts, legacy lists and pages for at most one second. */
+  private rawList(): Promise<readonly Record<string, unknown>[]> {
+    const epoch = this.listEpoch;
+    if (this.rawCache?.epoch === epoch && this.rawCache.expiresAt > this.now()) return Promise.resolve(this.rawCache.items);
+    if (this.rawFlight?.epoch === epoch) return this.rawFlight.promise;
+    const promise = this.controller.list({}, requestSignal(this.timeoutMs)).then(async (value) => {
+      // An old in-flight result must neither return nor resurrect pre-mutation rows.
+      if (epoch !== this.listEpoch) return this.rawList();
+      const items = [...(value.items ?? [])];
+      this.rawCache = { epoch, expiresAt: this.now() + 1000, items };
+      return items;
+    }).finally(() => {
+      if (this.rawFlight?.promise === promise) this.rawFlight = undefined;
+    });
+    this.rawFlight = { epoch, promise };
+    return promise;
+  }
+
+  private organization() {
+    const archivedIds = this.options.archivedSessionIds?.() ?? [];
+    const pinnedIds = this.options.pinnedSessionIds?.();
+    const ownership = this.options.workspaceOwnership?.();
+    return { archived: new Set(archivedIds), pinned: pinnedIds === undefined ? undefined : new Set(pinnedIds), pinnedIds, ownership };
   }
 
   /** Saved manual order for every container present in `items`, when any exists. */
@@ -613,19 +675,19 @@ export class SessionService {
   private mapVisible(
     row: Record<string, unknown>,
     mode: ArchivedFilter,
-    archivedSet: readonly string[],
-    pinnedSet: readonly string[] | undefined,
+    archivedSet: ReadonlySet<string>,
+    pinnedSet: ReadonlySet<string> | undefined,
     ownership: Map<string, string> | undefined,
   ): SessionSummary | undefined {
     const summary = mapSessionSummary(row, ownership?.get(String(row.sessionId)));
     if (summary.origin === "subagent") return undefined;
-    const archived = archivedSet.includes(summary.sessionId);
+    const archived = archivedSet.has(summary.sessionId);
     if (archived && mode === "hide") return undefined;
     if (!archived && mode === "only") return undefined;
     return {
       ...summary,
       ...(archived ? { archived: true } : {}),
-      ...(pinnedSet?.includes(summary.sessionId) === true ? { pinned: true } : {}),
+      ...(pinnedSet?.has(summary.sessionId) === true ? { pinned: true } : {}),
     };
   }
 
@@ -637,19 +699,117 @@ export class SessionService {
   async list(args: { archived?: ArchivedFilter } = {}): Promise<{ items: SessionSummary[] }> {
     const mode = args.archived ?? "hide";
     try {
-      const value = await this.controller.list({}, requestSignal(this.timeoutMs));
-      const ownership = this.options.workspaceOwnership?.();
-      const archivedSet = this.archivedSet();
-      const pinnedSet = this.options.pinnedSessionIds?.();
+      const rows = await this.rawList();
+      const state = this.organization();
       const items: SessionSummary[] = [];
-      for (const row of value.items ?? []) {
-        const mapped = this.mapVisible(row as unknown as Record<string, unknown>, mode, archivedSet, pinnedSet, ownership);
+      for (const row of rows) {
+        const mapped = this.mapVisible(row, mode, state.archived, state.pinned, state.ownership);
         if (mapped !== undefined) items.push(mapped);
       }
-      return { items: projectSessionOrder(items, pinnedSet, this.savedOrdersFor(items)) };
+      return { items: projectSessionOrder(items, state.pinnedIds, this.savedOrdersFor(items)) };
     } catch (error) {
       throw mapUpstreamError(error);
     }
+  }
+
+  private organizationSignature(items: readonly SessionSummary[]): string {
+    const state = this.organization();
+    return JSON.stringify({
+      archived: [...state.archived].sort(),
+      pinned: state.pinnedIds,
+      ownership: [...(state.ownership ?? [])].sort(([left], [right]) => left.localeCompare(right)),
+      orders: this.savedOrdersFor(items),
+    });
+  }
+
+  private validateListPage(args: SessionListPageArgs) {
+    const archived = args.archived ?? "hide";
+    if (archived !== "hide" && archived !== "show" && archived !== "only") throw new BridgeError("protocol/args-invalid", "invalid archived filter");
+    const text = (value: unknown, field: string, max: number): string | undefined => {
+      if (value === undefined) return undefined;
+      if (typeof value !== "string" || value.length === 0 || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) throw new BridgeError("protocol/args-invalid", "invalid " + field);
+      return value;
+    };
+    const workspaceId = text(args.workspaceId, "workspaceId", 512);
+    const query = args.query === "" ? "" : (text(args.query, "query", 512)?.trim().toLocaleLowerCase() ?? "");
+    let cursor: string | undefined;
+    try { cursor = text(args.cursor, "cursor", 128); } catch { throw new SessionListCursorError(); }
+    if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit <= 0)) throw new BridgeError("protocol/args-invalid", "limit must be a positive integer");
+    return { archived, workspaceId, query, cursor, limit: Math.min(args.limit ?? 50, 100), key: JSON.stringify([archived, workspaceId ?? null, query]) };
+  }
+
+  /** Stable, bounded snapshots; only this page can trigger cold-title recovery. */
+  async listPage(args: SessionListPageArgs = {}): Promise<SessionListPageValue> {
+    const request = this.validateListPage(args);
+    for (const [id, snapshot] of this.listSnapshots) if (snapshot.expiresAt <= this.now()) this.listSnapshots.delete(id);
+    let snapshot: ListSnapshot;
+    let snapshotId: string;
+    let offset = 0;
+    if (request.cursor !== undefined) {
+      const found = [...this.listSnapshots].find(([, candidate]) => candidate.cursors.has(request.cursor!));
+      if (found === undefined) throw new SessionListCursorError();
+      [snapshotId, snapshot] = found;
+      offset = snapshot.cursors.get(request.cursor)!;
+      if (snapshot.key !== request.key) throw new SessionListCursorError();
+    } else {
+      const rows = await this.rawList();
+      const state = this.organization();
+      const visible: SessionSummary[] = [];
+      for (const row of rows) {
+        const mapped = this.mapVisible(row, request.archived, state.archived, state.pinned, state.ownership);
+        if (mapped === undefined) continue;
+        if (request.workspaceId !== undefined && containerKeyFor(mapped.workspaceId) !== request.workspaceId) continue;
+        if (request.query !== "" && ![mapped.title, mapped.sessionId, mapped.cwd].some((value) => value?.toLocaleLowerCase().includes(request.query))) continue;
+        visible.push(mapped);
+      }
+      const items = projectSessionOrder(visible, state.pinnedIds, this.savedOrdersFor(visible));
+      snapshotId = randomBytes(18).toString("base64url");
+      snapshot = { key: request.key, signature: this.organizationSignature(items), epoch: this.listEpoch, expiresAt: this.now() + 60_000, items, cursors: new Map() };
+      while (this.listSnapshots.size >= 8) this.listSnapshots.delete(this.listSnapshots.keys().next().value!);
+      this.listSnapshots.set(snapshotId, snapshot);
+    }
+    const checkSnapshot = (): void => {
+      if (this.listSnapshots.get(snapshotId) !== snapshot || snapshot.expiresAt <= this.now() || snapshot.epoch !== this.listEpoch || snapshot.signature !== this.organizationSignature(snapshot.items)) {
+        this.listSnapshots.delete(snapshotId);
+        throw new SessionListCursorError();
+      }
+    };
+    checkSnapshot();
+    let items = snapshot.items.slice(offset, offset + request.limit);
+    let titlesPending = false;
+    if (items.length > 0 && this.options.summaryEnricher !== undefined) {
+      const enriched = await this.options.summaryEnricher.enrich(items);
+      titlesPending = enriched.pending;
+      const byId = new Map(enriched.items.map((item) => [item.sessionId, item]));
+      // Enrichment may fill a title, but can never replace upstream titles or the
+      // authoritative archive, ownership, origin and pin projection for this page.
+      items = items.map((item) => {
+        const title = item.title?.trim() ? item.title : byId.get(item.sessionId)?.title;
+        return title === undefined ? item : { ...item, title };
+      });
+    }
+    checkSnapshot();
+    // Bound exceptionally long summaries before measuring the page envelope.
+    items = items.map((item) => ({
+      ...item,
+      ...(item.title === undefined ? {} : { title: item.title.slice(0, 2048) }),
+      ...(item.cwd === undefined ? {} : { cwd: item.cwd.slice(0, 4096) }),
+      ...(item.projections === undefined ? {} : { projections: { ...item.projections, values: { title: item.title?.slice(0, 2048) } } }),
+    }));
+    let nextCursor = randomBytes(24).toString("base64url");
+    const response = (): SessionListPageValue => ({
+      items,
+      hasMore: offset + items.length < snapshot.items.length,
+      total: snapshot.items.length,
+      ...(offset + items.length < snapshot.items.length ? { nextCursor } : {}),
+      ...(titlesPending ? { titlesPending: true } : {}),
+    });
+    while (items.length > 1 && byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value: response() }) > this.frameBudgetBytes) items = items.slice(0, -1);
+    if (byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value: response() }) > this.frameBudgetBytes) throw new BridgeError("transport/frame-too-large", "session summary cannot fit the list page budget");
+    nextCursor = [...snapshot.cursors].find(([, position]) => position === offset + items.length)?.[0] ?? nextCursor;
+    const result = response();
+    if (result.nextCursor !== undefined) snapshot.cursors.set(result.nextCursor, offset + items.length);
+    return result;
   }
 
   /**
@@ -670,13 +830,18 @@ export class SessionService {
   async search(args: { query: string; archived?: ArchivedFilter }): Promise<{ items: SessionSummary[]; hasMore: boolean }> {
     const mode = args.archived ?? "hide";
     try {
-      const value = await this.controller.search({ query: args.query }, requestSignal(this.timeoutMs));
-      const ownership = this.options.workspaceOwnership?.();
-      const archivedSet = this.archivedSet();
-      const pinnedSet = this.options.pinnedSessionIds?.();
+      const [value, rows] = await Promise.all([
+        this.controller.search({ query: args.query }, requestSignal(this.timeoutMs)),
+        this.rawList(),
+      ]);
+      // Upstream search returns {sessionId, snippet}, not full summary rows.
+      const summaries = new Map(rows.map((row) => [String(row.sessionId), row]));
+      const state = this.organization();
       const items: SessionSummary[] = [];
-      for (const row of value.items ?? []) {
-        const mapped = this.mapVisible(row as unknown as Record<string, unknown>, mode, archivedSet, pinnedSet, ownership);
+      for (const match of value.items ?? []) {
+        const row = summaries.get(String(match.sessionId));
+        if (row === undefined) continue;
+        const mapped = this.mapVisible(row, mode, state.archived, state.pinned, state.ownership);
         if (mapped !== undefined) items.push(mapped);
       }
       return { items, hasMore: value.hasMore };
@@ -697,6 +862,7 @@ export class SessionService {
       if (args.cwd !== undefined) request.cwd = args.cwd;
       if (args.agentPreset !== undefined) request.agentPreset = args.agentPreset;
       const value = await this.controller.create(request);
+      this.invalidateList(value.sessionId);
       return {
         sessionId: value.sessionId,
         ...(value.agentPreset === undefined ? {} : { agentPreset: value.agentPreset }),
@@ -709,7 +875,9 @@ export class SessionService {
 
   async rename(args: { sessionId: string; title: string }): Promise<{ title: string; seq: number }> {
     try {
-      return await this.controller.rename({ sessionId: args.sessionId, title: args.title });
+      const value = await this.controller.rename({ sessionId: args.sessionId, title: args.title });
+      this.invalidateList(args.sessionId);
+      return value;
     } catch (error) {
       throw mapUpstreamError(error);
     }
@@ -720,7 +888,9 @@ export class SessionService {
       const request: { sessionId: string; atSeq?: number; allowMigration?: boolean } = { sessionId: args.sessionId };
       if (args.atSeq !== undefined) request.atSeq = args.atSeq;
       if (args.allowMigration !== undefined) request.allowMigration = args.allowMigration;
-      return await this.controller.fork(request);
+      const value = await this.controller.fork(request);
+      this.invalidateList(value.sessionId);
+      return value;
     } catch (error) {
       throw mapUpstreamError(error);
     }
@@ -802,6 +972,7 @@ export class SessionService {
     this.inFlightPrompts.set(key, { contentHash, promise });
     try {
       const value = await promise;
+      this.invalidateList(args.sessionId);
       void value;
       // Keep a short accepted-idempotency window so a retry with different
       // content cannot slip past DSH's accepted-message dedupe by requestId.

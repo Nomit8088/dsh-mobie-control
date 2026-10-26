@@ -59,6 +59,8 @@ export const BRIDGE_CAPABILITIES = [
     "session/settings/get",
     "session/settings/update",
     "session/list",
+    /** Scoped snapshot pagination; older phones keep using the full list. */
+    "session/list/page",
     "session/search",
     "session/create",
     "session/rename",

@@ -1,10 +1,4 @@
-/**
- * DSH session adapter: maps mobile/v1 session methods onto
- * ctx.sessionController, owns per-connection follow subscriptions and forwards
- * raw durable events + assistant frames without changing seq/type
- * (docs/protocol.md §5–§6).
- */
-import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type ImageMediaType } from "@dsh-mobile/protocol";
+import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type ImageMediaType } from "@dsh-mobile/protocol";
 export interface MobileSink {
     readonly id: string;
     send(frame: OutboundFrame): boolean;
@@ -82,6 +76,15 @@ export interface SessionControllerLike {
 }
 export interface SessionServiceOptions {
     maxMessages?: number;
+    now?: () => number;
+    /** Historical title recovery is only requested for a visible page. */
+    summaryEnricher?: {
+        enrich(items: readonly SessionSummary[]): Promise<{
+            items: SessionSummary[];
+            pending: boolean;
+        }>;
+        invalidate?(sessionId: string): void;
+    };
     requestTimeoutMs?: number;
     onSessionEvent?: (sessionId: string, event: RawSessionEvent) => void;
     /**
@@ -244,6 +247,10 @@ export declare function fitPageToBudget(records: SessionRecord[], budget: number
 export declare class SessionService {
     private readonly controller;
     private readonly options;
+    private listEpoch;
+    private rawCache;
+    private rawFlight;
+    private readonly listSnapshots;
     private readonly subscriptions;
     private subscriptionCounter;
     private readonly inFlightPrompts;
@@ -275,8 +282,12 @@ export declare class SessionService {
      *    phone already calls when the user scrolls up.
      */
     private get snapshotBudgetBytes();
-    /** The archive set the host reports for this call (protocol §5.8.2). */
-    private archivedSet;
+    /** Successful mutations retire scans and cursors before their reply is sent. */
+    invalidateList(sessionId?: string): void;
+    private now;
+    /** Share a scan across counts, legacy lists and pages for at most one second. */
+    private rawList;
+    private organization;
     /** Saved manual order for every container present in `items`, when any exists. */
     private savedOrdersFor;
     /**
@@ -296,6 +307,10 @@ export declare class SessionService {
     }): Promise<{
         items: SessionSummary[];
     }>;
+    private organizationSignature;
+    private validateListPage;
+    /** Stable, bounded snapshots; only this page can trigger cold-title recovery. */
+    listPage(args?: SessionListPageArgs): Promise<SessionListPageValue>;
     /**
      * Visible sessions under the DEFAULT filter — the source for `workspace/list`
      * counts (§5.8.1). `workspace/list` carries no `archived` argument, so its

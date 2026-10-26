@@ -68,6 +68,8 @@ export declare class Bridge {
     private store;
     private pairing;
     private sessions;
+    /** Cold-title recovery for historical sessions without a cached projection. */
+    private titleSummaries;
     private attachments;
     private files;
     private deviceTools;
@@ -142,6 +144,7 @@ export declare class Bridge {
     private requireDeviceTools;
     private requireCommandCatalog;
     private requireControls;
+    private withListInvalidation;
     private requireSessions;
     private requireWorkspaces;
     /**

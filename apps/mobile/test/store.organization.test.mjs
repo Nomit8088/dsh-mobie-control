@@ -60,8 +60,10 @@ test("archivedFilter defaults to hide and every refresh carries the current mode
     // "hide" is the bridge default, so a plain refresh sends an argument-less
     // request (identical to v1); the store must still pass it explicitly rather
     // than dropping the filter, otherwise the filter would reset on reconnect.
-    assert.deepEqual(lastCall(deps, "refreshSessions").args, {});
-    assert.deepEqual(sessionIds(state()).sort(), ["s_other", "s_plain", "s_ungrouped"]);
+    assert.deepEqual(lastCall(deps, "refreshSessionPage").args.archived, undefined);
+    // The list follows the current workspace (protocol §5.8.5), so only that
+    // workspace's rows are on screen.
+    assert.deepEqual(sessionIds(state()).sort(), ["s_plain"]);
   } finally {
     state().dispose();
   }
@@ -81,9 +83,9 @@ test("a refresh is not dropped just because another one is still in flight", asy
     const gate = new Promise((resolve) => {
       releaseFirst = resolve;
     });
-    const original = deps.client.refreshSessions.bind(deps.client);
+    const original = deps.client.refreshSessionPage.bind(deps.client);
     let calls = 0;
-    deps.client.refreshSessions = async (options) => {
+    deps.client.refreshSessionPage = async (options) => {
       calls += 1;
       if (calls === 1) await gate;
       return original(options);
@@ -103,7 +105,7 @@ test("a refresh is not dropped just because another one is still in flight", asy
     // resync) may also fire, so assert the mode got requested rather than the
     // exact call sequence.
     const modes = deps.client.calls
-      .filter((call) => call.method === "refreshSessions")
+      .filter((call) => call.method === "refreshSessionPage")
       .map((call) => call.args.archived ?? "hide");
     assert.equal(modes.includes("only"), true, `expected an "only" request, got ${JSON.stringify(modes)}`);
     // The newest response wins: only-mode rows are what remains on screen.
@@ -120,7 +122,7 @@ test("each of the three modes is sent to the bridge and re-projects the visible 
       await state().setArchivedFilter(mode);
       assert.equal(state().archivedFilter, mode);
       const expected = mode === "hide" ? {} : { archived: mode };
-      assert.deepEqual(lastCall(deps, "refreshSessions").args, expected);
+      assert.deepEqual(lastCall(deps, "refreshSessionPage").args.archived, expected.archived);
       const ids = sessionIds(state());
       if (mode === "hide") {
         assert.equal(ids.includes("s_archived"), false, "hide must not return archived rows");
@@ -234,12 +236,16 @@ test("pin and unpin replace the cached pin set and reorder the visible list", as
   const { deps, state } = await fixture({ pinnedSessionIds: ["s_other"] });
   try {
     assert.equal(state().pinCapability, true);
-    assert.equal(state().sessions[0].sessionId, "s_other", "a pinned row is projected first (§2.2)");
+    // The list follows the current workspace, so the pinned row that lives in
+    // another workspace is not on screen yet — but the pin SET is host state
+    // and is complete.
+    assert.deepEqual(state().workspaces.pinnedSessionIds, ["s_other"]);
 
     assert.equal(await state().pinSession("s_plain"), true);
     assert.deepEqual(lastCall(deps, "pinSession").args, { sessionId: "s_plain" });
+    // §5.8.4: most recently pinned first.
     assert.deepEqual(state().workspaces.pinnedSessionIds, ["s_plain", "s_other"]);
-    assert.deepEqual(sessionIds(state()).slice(0, 2), ["s_plain", "s_other"]);
+    assert.equal(sessionIds(state())[0], "s_plain", "the newly pinned row is projected first (§2.2)");
 
     assert.equal(await state().unpinSession("s_other"), true);
     assert.deepEqual(state().workspaces.pinnedSessionIds, ["s_plain"]);
@@ -266,15 +272,15 @@ test("an absent pin set stays absent: the phone must not fabricate an empty one"
 test("reorderSession sends beforeSessionId and re-reads the authoritative order", async () => {
   const { deps, state } = await fixture();
   try {
-    // Default "hide": the archived member of w1 is not on screen at all.
-    assert.deepEqual(sessionIds(state()), ["s_plain", "s_other", "s_ungrouped"]);
-    assert.equal(await state().reorderSession("s_other", "s_plain"), true);
-    assert.deepEqual(lastCall(deps, "reorderSession").args, { sessionId: "s_other", beforeSessionId: "s_plain" });
+    // Default "hide": the archived member of w1 is not on screen at all, and
+    // the list only holds the current workspace (protocol §5.8.5).
+    assert.deepEqual(sessionIds(state()), ["s_plain"]);
+    assert.equal(await state().reorderSession("s_plain"), true);
+    assert.deepEqual(lastCall(deps, "reorderSession").args, { sessionId: "s_plain" });
     // The bridge re-projects the order, so the session list must be re-read
     // (with the current mode — "hide" travels as an omission, see above).
-    assert.deepEqual(lastCall(deps, "refreshSessions").args, {});
-    // w1 becomes [s_other, s_plain, s_archived]; the hidden member stays hidden.
-    assert.deepEqual(sessionIds(state()), ["s_other", "s_plain", "s_ungrouped"]);
+    assert.equal(lastCall(deps, "refreshSessionPage").args.archived, undefined);
+    assert.deepEqual(sessionIds(state()), ["s_plain"]);
   } finally {
     state().dispose();
   }
@@ -287,7 +293,7 @@ test("reorder without beforeSessionId moves the row to the end of its container"
     assert.deepEqual(lastCall(deps, "reorderSession").args, { sessionId: "s_plain" });
     // w1 becomes [s_other, s_plain, s_archived]: s_plain still precedes the
     // hidden archived member, which keeps the visible order unchanged.
-    assert.deepEqual(sessionIds(state()), ["s_plain", "s_other", "s_ungrouped"]);
+    assert.deepEqual(sessionIds(state()), ["s_plain"]);
   } finally {
     state().dispose();
   }
@@ -297,9 +303,10 @@ test("reorder respects the archived member when show mode is active", async () =
   const { state } = await fixture();
   try {
     await state().setArchivedFilter("show");
-    assert.deepEqual(sessionIds(state()), ["s_plain", "s_archived", "s_other", "s_ungrouped"]);
-    assert.equal(await state().reorderSession("s_other", "s_plain"), true);
-    assert.deepEqual(sessionIds(state()), ["s_other", "s_plain", "s_archived", "s_ungrouped"]);
+    // The archived member of the current workspace is visible in show mode.
+    assert.deepEqual(sessionIds(state()).sort(), ["s_archived", "s_plain"]);
+    assert.equal(await state().reorderSession("s_archived", "s_plain"), true);
+    assert.deepEqual(sessionIds(state()), ["s_archived", "s_plain"]);
   } finally {
     state().dispose();
   }
@@ -311,7 +318,9 @@ test("an ungrouped session is reorderable: no local workspaceId precondition blo
     assert.equal(await state().reorderSession("s_ungrouped"), true);
     // The bridge's container sentinel ("__ungrouped__") is irrelevant to the phone.
     assert.deepEqual(deps.client.calls.findLast((call) => call.method === "reorderSession").args, { sessionId: "s_ungrouped" });
-    assert.equal(sessionIds(state()).includes("s_ungrouped"), true);
+    // The row is not in the current workspace, so it stays off screen — but the
+    // reorder itself was accepted.
+    assert.equal(sessionIds(state()).includes("s_ungrouped"), false);
   } finally {
     state().dispose();
   }

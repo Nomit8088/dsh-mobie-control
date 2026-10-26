@@ -142,7 +142,11 @@ test("app-client: reconnect runs the §6.6 recovery order and buffers the new sn
     "reconnect ready",
   );
   const recoveryReqs = harness.bridge.reqs.slice(reqMark).map((req) => req.method);
-  assert.deepEqual(recoveryReqs.slice(0, 3), ["pending/list", "session/subscribe", "session/list"]);
+  // A host that serves the scoped page does NOT need the global list during
+  // recovery: the store re-reads the current scope once it is ready, so a
+  // global read here would be a second full scan of every session.
+  assert.deepEqual(recoveryReqs.slice(0, 2), ["pending/list", "session/subscribe"]);
+  assert.equal(recoveryReqs.includes("session/list"), false, "a paged host skips the global list during recovery");
   assert.ok(phaseKinds(harness.events).includes("reconnecting"));
   assert.ok(phaseKinds(harness.events).includes("handshaking"));
   await waitUntil(() => harness.events.resync.some((entry) => entry.reason === "reconnected"), 2_000, "reconnected resync signal");

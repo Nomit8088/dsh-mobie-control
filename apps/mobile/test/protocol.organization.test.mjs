@@ -226,7 +226,14 @@ test("a host without workspace/list still gets a null workspaces value", async (
 // ---------------------------------------------------------------------------
 
 test("recovery's internal session/list keeps the omitted (v1 hide) default", async () => {
-  const { bridge, client } = await makeApp();
+  // This covers the LEGACY host shape: a host without `session/list/page`
+  // still gets the global list during recovery, and it must keep the v1
+  // default (no `archived` argument).
+  const { bridge, client } = await makeApp({
+    bridgeOptions: {
+      helloOkMutator: (frame) => ({ ...frame, caps: frame.caps.filter((cap) => cap !== "session/list/page") }),
+    },
+  });
   bridge.listItems = [];
   const before = bridge.reqsFor("session/list").length;
   bridge.drop(4009, "host-restart");
@@ -239,4 +246,19 @@ test("recovery's internal session/list keeps the omitted (v1 hide) default", asy
   // retry path back to ready.
   while (Date.now() < deadline && client.phase.kind !== "ready") await sleep(5);
   assert.equal(client.phase.kind, "ready");
+});
+
+test("a host that serves the scoped page skips the global list during recovery", async () => {
+  const { bridge, client } = await makeApp();
+  bridge.listItems = [];
+  const before = bridge.reqsFor("session/list").length;
+  bridge.drop(4009, "host-restart");
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline && client.phase.kind !== "ready") await sleep(5);
+  assert.equal(client.phase.kind, "ready");
+  assert.equal(
+    bridge.reqsFor("session/list").length,
+    before,
+    "the store reads the current scope instead of scanning every session",
+  );
 });

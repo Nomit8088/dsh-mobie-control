@@ -25,6 +25,7 @@ import { PairingManager, type PairingClaimInput } from "./pairing.ts";
 import { PendingManager } from "./pending.ts";
 import { OwnerEventClient } from "./owner-client.ts";
 import { SessionService, type DsPromptContentPart, type ManualOrderStore, type MobileSink, type SessionControllerLike } from "./sessions.ts";
+import { TitleSummaryService, type SessionSummaryPersistenceLike } from "./title-summary.ts";
 import { CommandCatalogService } from "./command-catalog.ts";
 import { ControlSettingsService } from "./control-settings.ts";
 import { WorkspaceService, type WorkspaceControllerLike, type WorkspaceRegistryLike } from "./workspaces.ts";
@@ -333,6 +334,8 @@ export class Bridge {
   private store: BridgeStore | undefined;
   private pairing: PairingManager | undefined;
   private sessions: SessionService | undefined;
+  /** Cold-title recovery for historical sessions without a cached projection. */
+  private titleSummaries: TitleSummaryService | undefined;
   private attachments: AttachmentService | undefined;
   private files: FileService | undefined;
   private deviceTools: DeviceToolChannel | undefined;
@@ -466,6 +469,16 @@ export class Bridge {
     } else {
       this.log("info", "no workspace registry on this host: workspace/list will not be advertised");
     }
+    // Cold history has no title projection, so the list would show it as an
+    // unnamed session. The recovery service reads the stored log read-only and
+    // only for the rows the phone actually asked for; a host without session
+    // persistence simply keeps the unnamed rows.
+    const titleSummaries = new TitleSummaryService({
+      dataDir: this.dataDir,
+      persistence: this.optionalService<SessionSummaryPersistenceLike>("sessionPersistence"),
+      log: (level, message) => this.log(level as "info" | "warn" | "error", message),
+    });
+    this.titleSummaries = titleSummaries;
     const sessions = new SessionService(this.ctx.sessionController, {
       maxMessages: this.config.maxMessages ?? 50,
       // Keep the subscribe snapshot under the same ceiling the transport
@@ -477,6 +490,10 @@ export class Bridge {
       snapshotMaxBytes: this.config.snapshotMaxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES,
       log: (level, message) => this.log(level as "info" | "warn" | "error", message),
       onSessionEvent: (sessionId, event) => pending?.onSessionEvent(sessionId, event),
+      summaryEnricher: {
+        enrich: (items) => titleSummaries.enrich(items),
+        invalidate: (sessionId) => titleSummaries.invalidate(sessionId),
+      },
       ...(workspaces.available
         ? {
             workspaceOwnership: () => workspaces.ownershipIndex(),
@@ -952,11 +969,11 @@ export class Bridge {
           return makeResOk(id, workspaceService.list(await this.requireSessions().listVisible()));
         }
         case "workspace/create":
-          return makeResOk(id, await this.requireWorkspaces().create({ path: requireString(args, "path") }));
+          return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().create({ path: requireString(args, "path") })));
         case "workspace/rename":
-          return makeResOk(id, await this.requireWorkspaces().rename({ workspaceId: requireString(args, "workspaceId"), title: requireString(args, "title") }));
+          return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().rename({ workspaceId: requireString(args, "workspaceId"), title: requireString(args, "title") })));
         case "workspace/remove":
-          return makeResOk(id, await this.requireWorkspaces().remove({ workspaceId: requireString(args, "workspaceId") }));
+          return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().remove({ workspaceId: requireString(args, "workspaceId") })));
         case "control/catalog":
           return makeResOk(id, { ...await this.requireControls().catalog(), canManageWorkspaces: this.workspaces?.managementAvailable === true });
         case "command/list":
@@ -969,6 +986,16 @@ export class Bridge {
           return makeResOk(id, await this.requireControls().get({ sessionId: requireString(args, "sessionId") }));
         case "session/settings/update":
           return makeResOk(id, await this.requireControls().update(parseSettingsPatch(args)));
+        case "session/list/page": {
+          const archived = parseArchivedFilter(args);
+          return makeResOk(id, await this.requireSessions().listPage({
+            ...(archived === undefined ? {} : { archived }),
+            ...(args.workspaceId === undefined ? {} : { workspaceId: requireString(args, "workspaceId") }),
+            ...(args.query === undefined ? {} : { query: optionalString(args, "query")! }),
+            ...(args.cursor === undefined ? {} : { cursor: optionalString(args, "cursor")! }),
+            ...(args.limit === undefined ? {} : { limit: optionalNumber(args, "limit")! }),
+          }));
+        }
         case "session/list": {
           const archived = parseArchivedFilter(args);
           return makeResOk(id, await this.requireSessions().list({ ...(archived === undefined ? {} : { archived }) }));
@@ -1009,18 +1036,18 @@ export class Bridge {
           const stopActivity = optionalBoolean(args, "stopActivity");
           return makeResOk(
             id,
-            await this.requireWorkspaces().archiveSession({
+            await this.withListInvalidation(this.requireWorkspaces().archiveSession({
               sessionId: requireString(args, "sessionId"),
               ...(stopActivity === undefined ? {} : { stopActivity }),
-            }),
+            })),
           );
         }
         case "session/unarchive":
-          return makeResOk(id, await this.requireWorkspaces().unarchiveSession({ sessionId: requireString(args, "sessionId") }));
+          return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().unarchiveSession({ sessionId: requireString(args, "sessionId") })));
         case "session/pin":
-          return makeResOk(id, await this.requireWorkspaces().pinSession({ sessionId: requireString(args, "sessionId") }));
+          return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().pinSession({ sessionId: requireString(args, "sessionId") })));
         case "session/unpin":
-          return makeResOk(id, await this.requireWorkspaces().unpinSession({ sessionId: requireString(args, "sessionId") }));
+          return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().unpinSession({ sessionId: requireString(args, "sessionId") })));
         case "session/reorder": {
           // Validate before the membership lookup: a malformed request must not
           // trigger an upstream list call.
@@ -1034,14 +1061,14 @@ export class Bridge {
           const containerSessions = await this.requireSessions().list({ archived: "show" });
           return makeResOk(
             id,
-            await this.requireWorkspaces().reorderSession(
+            await this.withListInvalidation(this.requireWorkspaces().reorderSession(
               {
                 sessionId,
                 ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
                 ...(requestedWorkspaceId === undefined ? {} : { workspaceId: requestedWorkspaceId }),
               },
               containerSessions.items,
-            ),
+            )),
           );
         }
         case "session/history": {
@@ -1281,6 +1308,12 @@ export class Bridge {
   private requireControls(): ControlSettingsService {
     if (this.controls === undefined) throw new BridgeError("control/unavailable", "电脑尚未提供配置控制");
     return this.controls;
+  }
+
+  private async withListInvalidation<T>(operation: Promise<T>): Promise<T> {
+    const value = await operation;
+    this.sessions?.invalidateList?.();
+    return value;
   }
 
   private requireSessions(): SessionService {
@@ -1624,6 +1657,7 @@ export class Bridge {
     await this.admin?.stop().catch(() => undefined);
     this.attachments?.dispose();
     this.deviceTools?.dispose();
+    await this.titleSummaries?.dispose().catch(() => undefined);
     this.started = false;
     this.log("info", "mobile bridge stopped");
   }

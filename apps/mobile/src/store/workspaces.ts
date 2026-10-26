@@ -143,6 +143,30 @@ export function workspaceFilterOptions(
 }
 
 /**
+ * Rows for the home screen's workspace rail.
+ *
+ * The counts come from the HOST (`workspace/list.sessionCount`), not from the
+ * rows on screen: the list is read per workspace (protocol §5.8.5), so the
+ * loaded page only ever describes the current workspace and every other
+ * workspace would otherwise be reported as empty.
+ */
+export function workspaceRailOptions(
+  workspaces: WorkspaceListValue | null,
+  currentKey: string | undefined,
+): WorkspaceFilterOption[] {
+  if (workspaces === null) return [];
+  const options: WorkspaceFilterOption[] = workspaces.items.map((workspace) => ({
+    key: workspace.workspaceId,
+    title: workspace.title,
+    sessionCount: workspace.sessionCount,
+  }));
+  // The Ungrouped bucket has no host-side count, and it is not a registered
+  // workspace, so it is listed without a number rather than with a wrong one.
+  if (currentKey === UNGROUPED_KEY) options.push({ key: UNGROUPED_KEY, title: "未分组", sessionCount: 0 });
+  return options;
+}
+
+/**
  * Rows for the home screen's workspace picker sheet (opened by the workspace
  * strip under the top bar). Unlike {@link workspaceFilterOptions} the Ungrouped
  * bucket only appears once it actually holds sessions (or is the current

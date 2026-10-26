@@ -188,3 +188,36 @@ export function applyArchivedFilter<T extends Pick<SessionSummary, "archived">>(
   if (mode === "show") return [...sessions];
   return sessions.filter((session) => (mode === "only" ? session.archived === true : session.archived !== true));
 }
+
+/**
+ * Re-project the host's authoritative archived set onto the rows on screen.
+ *
+ * `workspace/list.archivedSessionIds` is the host's own set (protocol §5.8.2), so
+ * it outranks the per-row `archived` flag: a row the host has archived must not
+ * keep showing as an ordinary session, and a row the host has unarchived must not
+ * keep looking archived. An absent set means the host does not publish one, and
+ * the row flags stay authoritative in that case.
+ *
+ * This is the difference between "the filter is broken" and "the filter is right":
+ * a refresh that failed keeps the previous rows, and only the authoritative set
+ * can say which of them are still visible.
+ */
+export function applyArchivedSet(
+  sessions: ReadonlyArray<SessionSummary>,
+  mode: ArchivedFilter,
+  archivedSessionIds: readonly string[] | undefined,
+): SessionSummary[] {
+  if (archivedSessionIds === undefined) return applyArchivedFilter(sessions, mode);
+  const archived = new Set(archivedSessionIds);
+  const marked: SessionSummary[] = sessions.map((session) => {
+    // The host never sends `archived: false`; a row that is not archived must
+    // not carry the key at all, exactly like the bridge's own rows.
+    if (!archived.has(session.sessionId)) {
+      const { archived: _ignored, ...rest } = session;
+      void _ignored;
+      return rest;
+    }
+    return { ...session, archived: true };
+  });
+  return applyArchivedFilter(marked, mode);
+}
