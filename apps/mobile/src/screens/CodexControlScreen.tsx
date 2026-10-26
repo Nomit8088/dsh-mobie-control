@@ -870,6 +870,7 @@ export function CodexControlScreen() {
           note={actionable.length > 0 ? `${String(actionable.length)} 个待处理` : undefined}
           onPress={() => { setDrawerOpen(false); navigate({ name: "pending" }); }}
         />
+        <SheetRow icon={<InfoIcon size={17} />} title="本机助手" note="离线技能与云端模型" onPress={() => { setDrawerOpen(false); navigate({ name: "local_assistant" }); }} />
         <SheetRow icon={<GearIcon size={17} />} title="设置" onPress={() => { setDrawerOpen(false); navigate({ name: "settings" }); }} />
         <SheetRow icon={<RefreshIcon size={17} />} title="刷新全部状态" onPress={() => { setDrawerOpen(false); void refreshAll(); }} />
         {online ? (

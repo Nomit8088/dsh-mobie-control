@@ -1,0 +1,177 @@
+import type { KeyValueStore } from "../contracts/storage.ts";
+import { DEEPSEEK_API_KEY_SETTING } from "./deepseek.ts";
+import type { ModelTurnRequest, ModelTurnResponse } from "./loop.ts";
+
+export type ModelSource = "account" | "deepseek" | "custom";
+export type ModelProtocol = "openai-chat" | "anthropic";
+export interface ModelConfig {
+  source: ModelSource;
+  protocol: ModelProtocol;
+  baseUrl: string;
+  model: string;
+}
+export interface ModelSettings extends ModelConfig { hasApiKey: boolean }
+export const MODEL_CONFIG_SETTING = "dsh-mobile/agent/model-config-v1";
+const CUSTOM_KEY_SETTING = "dsh-mobile/agent/custom-key-v1";
+export const DEFAULT_MODEL_CONFIG: ModelConfig = {
+  source: "account", protocol: "anthropic", baseUrl: "https://api.deepseek.com/anthropic", model: "deepseek-flash",
+};
+
+/** Authentication and endpoints are independent. Account tokens never follow a custom URL. */
+export function normalizeModelConfig(input: ModelConfig): ModelConfig {
+  if (!["account", "deepseek", "custom"].includes(input.source)) throw new Error("请选择模型来源");
+  if (!["openai-chat", "anthropic"].includes(input.protocol)) throw new Error("不支持的模型协议");
+  const model = input.model.trim();
+  if (model.length === 0 || model.length > 200 || /[\r\n]/.test(model)) throw new Error("请输入有效的模型 ID");
+  if (input.source === "account") return { ...DEFAULT_MODEL_CONFIG, model };
+  if (input.source === "deepseek") return { source: "deepseek", protocol: "openai-chat", baseUrl: "https://api.deepseek.com", model };
+  let url: URL;
+  try { url = new URL(input.baseUrl.trim()); } catch { throw new Error("请输入有效的 HTTPS 服务地址"); }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw new Error("服务地址须使用 HTTPS，且不能包含账号、查询参数或片段");
+  }
+  return { source: "custom", protocol: input.protocol, baseUrl: url.href.replace(/\/+$/, ""), model };
+}
+
+export function createModelSettings(store: KeyValueStore) {
+  const keyFor = (config: ModelConfig) => config.source === "custom"
+    ? CUSTOM_KEY_SETTING + "/" + encodeURIComponent(config.baseUrl)
+    : DEEPSEEK_API_KEY_SETTING;
+  const read = async (): Promise<ModelConfig> => {
+    const stored = await store.get(MODEL_CONFIG_SETTING);
+    if (stored !== null) return normalizeModelConfig(JSON.parse(stored) as ModelConfig);
+    // Existing API-key users keep working after the upgrade.
+    return (await store.get(DEEPSEEK_API_KEY_SETTING))?.trim()
+      ? { source: "deepseek", protocol: "openai-chat", baseUrl: "https://api.deepseek.com", model: "deepseek-flash" }
+      : { ...DEFAULT_MODEL_CONFIG };
+  };
+  return {
+    async get(): Promise<ModelSettings> {
+      const config = await read();
+      return { ...config, hasApiKey: config.source !== "account" && Boolean((await store.get(keyFor(config)))?.trim()) };
+    },
+    async save(input: ModelConfig, apiKey?: string): Promise<void> {
+      const config = normalizeModelConfig(input);
+      // Never reuse a custom key when its destination changes without explicit re-entry.
+      if (config.source === "custom") {
+        const previous = await read();
+        if ((previous.source !== "custom" || previous.baseUrl !== config.baseUrl) && !apiKey?.trim()) {
+          throw new Error("更换服务地址后请重新输入该服务的 API Key");
+        }
+      }
+      if (apiKey !== undefined && apiKey.trim().length > 0 && config.source !== "account") {
+        if (/[\r\n]/.test(apiKey)) throw new Error("API Key 格式无效");
+        await store.set(keyFor(config), apiKey.trim());
+      }
+      await store.set(MODEL_CONFIG_SETTING, JSON.stringify(config));
+    },
+    async key(config: ModelConfig): Promise<string | null> {
+      return config.source === "account" ? null : await store.get(keyFor(config));
+    },
+    async clearKey(): Promise<void> {
+      const config = await read();
+      if (config.source !== "account") await store.delete(keyFor(config));
+    },
+  };
+}
+
+export interface CompatibleModelOptions {
+  config: ModelConfig;
+  credential: string;
+  fetchImpl?: typeof fetch;
+  onUnauthorized?: () => Promise<void>;
+}
+
+/** RN-free transport for OpenAI Chat and Anthropic Messages, with auth scoped to source. */
+export function createCompatibleModel(options: CompatibleModelOptions) {
+  const config = normalizeModelConfig(options.config);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (config.source === "account") headers["x-dsh-auth-token"] = options.credential;
+  else if (config.protocol === "anthropic") headers["x-api-key"] = options.credential;
+  else headers.authorization = "Bearer " + options.credential;
+  if (config.protocol === "anthropic") headers["anthropic-version"] = "2023-06-01";
+  const root = config.baseUrl.replace(/\/+$/, "");
+  const endpoint = config.protocol === "anthropic" ? root + (root.endsWith("/v1") ? "/messages" : "/v1/messages") : root + "/chat/completions";
+  return async (request: ModelTurnRequest): Promise<ModelTurnResponse> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    try {
+      let response: Response;
+      try {
+        response = await fetchImpl(endpoint, {
+          method: "POST", headers, redirect: "error", signal: controller.signal,
+          body: JSON.stringify(config.protocol === "anthropic"
+            ? { ...anthropicBody(request, config.model), ...(config.source === "account" ? { thinking: { type: "disabled" } } : {}) }
+            : openaiBody(request, config)),
+        });
+      } catch {
+        throw new Error(controller.signal.aborted ? "模型请求超时，请重试" : "无法连接模型服务，请检查网络与服务地址");
+      }
+      if (!response.ok) {
+        if (response.status === 401) await options.onUnauthorized?.();
+        throw new Error(response.status === 401 ? "模型认证已失效，请重新登录或更新密钥" : "模型服务请求失败（HTTP " + String(response.status) + "）");
+      }
+      let value: unknown;
+      try { value = await response.json(); } catch { throw new Error("模型服务返回了无效响应"); }
+      if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("模型服务返回了无效响应");
+      const parsed = value as Record<string, unknown>;
+      if (config.protocol === "anthropic") {
+        if (!Array.isArray(parsed.content)) throw new Error("模型服务返回了无效的 Messages 响应");
+        const content = parsed.content as Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }>;
+        return {
+          text: content.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n"),
+          tool_calls: content.filter((block) => block.type === "tool_use").map((block) => {
+            if (!block.id || !block.name) throw new Error("模型服务返回了无效的工具调用");
+            return { id: block.id, type: "function" as const, name: block.name, arguments: JSON.stringify(block.input ?? {}) };
+          }),
+        };
+      }
+      const choices = parsed.choices as Array<{ message?: { content?: string; tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> } }> | undefined;
+      const message = choices?.[0]?.message;
+      if (message === undefined) throw new Error("模型服务返回了无效的 Chat 响应");
+      return {
+        text: message.content ?? "",
+        ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls.map((call) => ({ id: call.id, type: "function" as const, ...call.function })) }),
+      };
+    } finally { clearTimeout(timer); }
+  };
+}
+
+function openaiBody(request: ModelTurnRequest, config: ModelConfig) {
+  return {
+    model: config.model, stream: false,
+    messages: request.messages.map((message) => ({
+      ...message,
+      ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } })) }),
+    })),
+    ...(request.tools.length === 0 ? {} : { tools: request.tools, tool_choice: "auto" }),
+    ...(config.source === "deepseek" ? { thinking: { type: "disabled" } } : {}),
+  };
+}
+
+function anthropicBody(request: ModelTurnRequest, model: string) {
+  const messages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = [];
+  for (const message of request.messages) {
+    if (message.role === "system") continue;
+    const role = message.role === "assistant" ? "assistant" : "user";
+    const content: Array<Record<string, unknown>> = message.role === "tool"
+      ? [{ type: "tool_result", tool_use_id: message.tool_call_id, content: message.content }]
+      : [
+        ...(message.content ? [{ type: "text", text: message.content }] : []),
+        ...(message.tool_calls ?? []).map((call) => ({ type: "tool_use", id: call.id, name: call.name, input: JSON.parse(call.arguments) as unknown })),
+      ];
+    const previous = messages[messages.length - 1];
+    if (previous?.role === role) previous.content.push(...content);
+    else messages.push({ role, content });
+  }
+  return {
+    model, max_tokens: 4096, stream: false,
+    system: request.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n"),
+    messages,
+    ...(request.tools.length === 0 ? {} : {
+      tools: request.tools.map((tool) => ({ name: tool.function.name, description: tool.function.description, input_schema: tool.function.parameters })),
+      tool_choice: { type: "auto" },
+    }),
+  };
+}

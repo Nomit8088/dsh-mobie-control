@@ -123,6 +123,11 @@ export interface DshMobileNativeApi {
   sendSocket(socketId: number, text: string): Promise<null>;
   closeSocket(socketId: number, code: number, reason: string): Promise<null>;
 
+  // ---- browser account authorization (loopback callback, no token in native events) ---
+  startAccountLogin(state: string): Promise<{ redirectUri: string }>;
+  waitForAccountLogin(): Promise<string>;
+  cancelAccountLogin(): Promise<void>;
+
   // ---- device identity (contracts/crypto.ts) -----------------------------------------
   ensureIdentity(): Promise<NativeDeviceIdentity>;
   getIdentity(): Promise<NativeDeviceIdentity | null>;

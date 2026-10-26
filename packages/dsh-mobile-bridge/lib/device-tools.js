@@ -206,10 +206,12 @@ export function rawResultSchema(hint) {
 export function scopeCovers(grantScope, requiredScope) {
     if (grantScope === requiredScope)
         return true;
-    const grantTarget = grantScope.split(":")[1];
-    const requiredTarget = requiredScope.split(":")[1];
-    if (grantTarget === undefined || requiredTarget === undefined)
+    const grantSeparator = grantScope.indexOf(":");
+    const requiredSeparator = requiredScope.indexOf(":");
+    if (grantSeparator < 1 || requiredSeparator < 1 || grantScope.slice(0, grantSeparator) !== requiredScope.slice(0, requiredSeparator))
         return false;
+    const grantTarget = grantScope.slice(grantSeparator + 1);
+    const requiredTarget = requiredScope.slice(requiredSeparator + 1);
     if (grantTarget === "*")
         return true;
     if (grantTarget.endsWith("*")) {
@@ -221,17 +223,17 @@ export const DEVICE_TOOL_SPECS = [
     {
         toolId: "fs.list",
         name: "device_fs_list",
-        description: "List entries under one authorized phone directory root (scope fs.read:<root>). Returns names, kinds and sizes — never content.",
+        description: "List entries under one authorized phone directory root (scope fs.list:<root>). Returns names, kinds and sizes — never content.",
         risk: "read",
         parameters: rawParams({
             root: {
-                schema: { type: "string", description: "Authorized root path, e.g. /DCIM (must match a granted fs.read scope)" },
+                schema: { type: "string", description: "Authorized root path, e.g. /DCIM (must match a granted fs.list scope)" },
                 required: true,
             },
             max: { schema: { type: "integer", description: "Maximum entries to return (default 50, cap 200)" } },
         }),
         resultHint: "entries",
-        scopeFor: (args) => "fs.read:" + String(args.root ?? ""),
+        scopeFor: (args) => "fs.list:" + String(args.root ?? ""),
     },
     {
         toolId: "fs.read",
@@ -371,10 +373,10 @@ export class DeviceToolChannel {
         this.reports.set(connection.id, { connection, report: tools, at: this.now() });
         const grants = this.effectiveGrantsFor(connection);
         const effectiveTools = tools.map((tool) => {
-            const covered = grants.filter((grant) => grant.toolId === tool.id || scopeCovers(grant.scope, tool.id + ":*"));
+            const covered = grants.filter((grant) => grant.toolId === tool.id);
             const state = tool.state === "granted" || tool.state === "partial"
                 ? covered.length > 0
-                    ? "granted"
+                    ? tool.state
                     : "denied"
                 : tool.state;
             return { id: tool.id, v: tool.v, scopes: covered.map((grant) => grant.scope), state };
@@ -437,6 +439,9 @@ export class DeviceToolChannel {
     }
     /** Grant administration (`device/grant` / `device/revoke`, phone-initiated in D1). */
     async grant(connection, input) {
+        if (!input.scope.startsWith(input.toolId + ":")) {
+            throw new BridgeError("protocol/args-invalid", "scope must belong to toolId");
+        }
         const bindingId = connection.bindingId;
         const deviceId = connection.deviceId;
         const authEpoch = connection.authEpoch;

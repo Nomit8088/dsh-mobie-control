@@ -1,14 +1,12 @@
 /**
  * DeviceToolsCard (protocol §5.12, D1): the phone-side grant surface.
  *
- * The bridge holds the authorization truth (`StoredDeviceGrant`); this card is
- * the only grant entry point in D1. Per tool: platform state, one Grant/Revoke
- * pair. Media/calendar first fire their android permission dialog — the grant
- * then records the scope on the bridge and re-reports capabilities, so the
- * effective state the model sees updates in one round trip.
+ * Each row distinguishes phone-local consent, Android permission and the current
+ * computer's effective authorization. Permission requests settle before refresh.
  */
-import { useCallback, useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AppState, Text, View } from "react-native";
+import type { DeviceAuthorizationState } from "../../store/deps.ts";
 
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
 import { describeError } from "../../store/logic.ts";
@@ -35,30 +33,38 @@ export function DeviceToolsCard() {
   const colors = useCodexColors();
   const deps = useAppStore((state) => state.deps);
   const deviceCapability = useAppStore((state) => state.deviceCapability);
+  const phase = useAppStore((state) => state.phase);
+  const currentHostId = useAppStore((state) => state.currentHostId);
   const showToast = useAppStore((state) => state.showToast);
   const api = deps.deviceTools;
-  const [states, setStates] = useState<Record<string, string>>({});
+  const [states, setStates] = useState<Record<string, DeviceAuthorizationState>>({});
+  const reloadVersion = useRef(0);
   const [grants, setGrants] = useState<Array<{ grantId: string; displayName: string; mode: string }>>([]);
   const [busy, setBusy] = useState(false);
 
   const reload = useCallback(async () => {
     if (api === undefined) return;
-    try {
-      const rows = await api.states();
-      setStates(Object.fromEntries(rows.map((row) => [row.id, row.state])));
-    } catch {
-      // Platform state is best-effort display; the card never blocks settings.
-    }
-    try {
-      setGrants((await api.saf?.grants()) ?? []);
-    } catch {
-      setGrants([]);
-    }
+    const version = ++reloadVersion.current;
+    const [rows, folders] = await Promise.all([
+      api.states().catch(() => undefined),
+      api.saf?.grants().catch(() => []) ?? Promise.resolve([]),
+    ]);
+    // An older read must not overwrite the post-grant/revoke snapshot.
+    if (version !== reloadVersion.current) return;
+    if (rows !== undefined) setStates(Object.fromEntries(rows.map((row) => [row.id, row])));
+    setGrants(folders);
   }, [api]);
 
   useEffect(() => {
     void reload();
-  }, [reload, deviceCapability]);
+  }, [reload, deviceCapability, phase, currentHostId]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") void reload();
+    });
+    return () => { subscription.remove(); reloadVersion.current += 1; };
+  }, [reload]);
 
   if (api === undefined) return null;
 
@@ -66,13 +72,14 @@ export function DeviceToolsCard() {
     setBusy(true);
     try {
       if (row.permission !== undefined) {
-        await api.ensurePermission(row.permission);
-        // The dialog is async; the grant below still records the scope, and a
-        // later visit re-reads the platform state.
+        if (!(await api.ensurePermission(row.permission))) {
+          showToast("系统权限未授予，请允许权限后重试", "warn");
+          return;
+        }
       }
       await api.grant(row.id, row.scope);
       await api.refresh();
-      showToast(`已授权：${row.label}`, "success");
+      showToast(phase.kind === "ready" && deviceCapability ? `已授权：${row.label}` : `本机已授权：${row.label}，连接电脑后可同步授权`, "success");
     } catch (error) {
       showToast("授权失败：" + describeError(error), "error");
     } finally {
@@ -100,16 +107,8 @@ export function DeviceToolsCard() {
   /**
    * Add one SAF folder root.
    *
-   * Two authorities, deliberately reported apart:
-   *  - **本机**: `saf.pick` persists the OS grant and writes the L2 policy row. That
-   *    is already complete — the kernel enforces it, and no later network failure
-   *    takes it back.
-   *  - **电脑**: the bridge scope (`device/grant`) needs a ready connection
-   *    (`requireConnection` throws `protocol/not-ready` otherwise).
-   * Reporting the second failure as "folder authorization failed" was doubly wrong:
-   * the folder *was* added, and `reload()` then sat behind the throw, so the new row
-   * never appeared and the press looked dead. The local success is announced first
-   * and the unsynced scope is a distinct, actionable warning.
+   * The folder and per-tool consent are stored on the phone. When a computer
+   * is connected, the same scopes are synchronized to that computer as well.
    */
   const pickFolder = async (writable: boolean): Promise<void> => {
     if (api.saf === undefined) return;
@@ -123,15 +122,15 @@ export function DeviceToolsCard() {
       showToast(`已添加${writable ? "可写" : "只读"}文件夹：${grantRow.displayName}`, "success");
       // The bridge grant for fs.list/fs.read/fs.write covering this tree.
       try {
+        await api.grant("fs.list", "fs.list:" + (grantRow.treeUri ?? "*"));
         await api.grant("fs.read", "fs.read:" + (grantRow.treeUri ?? "*"));
         if (grantRow.mode === "rw") {
           await api.grant("fs.write", "fs.write:" + (grantRow.treeUri ?? "*"));
         }
         await api.refresh();
       } catch (error) {
-        // Honest about what is missing: the scope is not queued anywhere, so it
-        // only lands once a computer is connected and 「授权」 is pressed again.
-        showToast(`本机已授权，但未同步到电脑（${describeError(error)}）。连接电脑后请再点一次「授权」。`, "warn");
+        // Local grants survive a synchronization failure.
+        showToast(`本机已授权，电脑端同步未完成（${describeError(error)}）。连接电脑后可重试同步。`, "warn");
       }
     } catch (error) {
       showToast("文件夹授权失败：" + describeError(error), "error");
@@ -160,26 +159,34 @@ export function DeviceToolsCard() {
       <View style={{ gap: 2 }}>
         <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>设备工具授权</Text>
         <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-          授权后，电脑上的 DSH 可以在本机执行对应的只读工具（protocol §5.12）；读写分离，随时可撤销。
+          可分别授权文件列表、文件读取、相册和日程，随时撤销。本机授权与当前电脑授权分别显示。
         </Text>
       </View>
       {!deviceCapability ? (
         <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-          当前电脑的 bridge 未提供设备工具能力，以下授权在连接后生效。
+          当前未连接支持设备工具的电脑；可先管理本机授权，连接后再同步到电脑。
         </Text>
       ) : null}
       {TOOL_ROWS.map((row) => {
-        const state = states[row.id];
-        const grantedOnBridge = state === "granted" && deviceCapability;
+        const status = states[row.id];
+        const state = status?.state;
+        const localGranted = status?.localGranted === true;
+        const needsPermission = localGranted && status?.platformState === "denied";
+        const syncNeeded = localGranted && deviceCapability && phase.kind === "ready" &&
+          status?.bridgeState !== "granted" && status?.bridgeState !== "partial";
         return (
           <View key={row.id} style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, minHeight: 44 }}>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={text(metrics.font.small, { color: colors.text })}>{row.label}</Text>
               <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-                {STATE_LABELS[state ?? "unavailable"] ?? "未知"}
+                本机：{STATE_LABELS[state ?? "unavailable"] ?? "未知"}
+                {status?.bridgeState === "offline" ? " · 电脑未连接" : status?.bridgeState ? ` · 电脑：${STATE_LABELS[status.bridgeState] ?? "未知"}` : ""}
               </Text>
             </View>
-            {grantedOnBridge ? (
+            {syncNeeded || needsPermission ? (
+              <ActionButton label={needsPermission ? "允许系统权限" : "同步授权"} variant="primary" disabled={busy} onPress={() => void grant(row)} />
+            ) : null}
+            {localGranted ? (
               <ActionButton label="撤销" variant="secondary" disabled={busy} onPress={() => void revoke(row)} />
             ) : (
               <ActionButton label="授权" variant="primary" disabled={busy} onPress={() => void grant(row)} />

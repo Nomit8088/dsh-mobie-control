@@ -17,14 +17,22 @@ import type { DraftAttachment } from "../attachments/types.ts";
 import type { DeliverableCache } from "../preview/cache.ts";
 import type { DeviceToolState } from "../device/executor.ts";
 import type { FileGrant } from "../device/file-policy.ts";
+import type { ModelConfig, ModelSettings } from "../agent/models.ts";
+
+/** Independent phone grant plus platform and current-host authorization. */
+export interface DeviceAuthorizationState extends DeviceToolState {
+  platformState?: DeviceToolState["state"];
+  localGranted?: boolean;
+  bridgeState?: DeviceToolState["state"] | "offline";
+}
 
 /** Device tool administration surface for the settings UI (protocol §5.12). */
 export interface DeviceToolsApi {
-  /** Platform per-tool states (permissions etc.). */
-  states(): Promise<DeviceToolState[]>;
-  /** Fire the system dialog for one android permission; state refreshes after. */
+  /** Phone-local state intersected with OS permissions, plus the bridge report. */
+  states(): Promise<DeviceAuthorizationState[]>;
+  /** Await the system dialog and return its actual permission result. */
   ensurePermission(permission: string): Promise<boolean>;
-  /** Record a grant on the bridge (the only grant entry point). */
+  /** Persist one local tool grant and synchronize it to the current ready host. */
   grant(toolId: string, scope: string): Promise<void>;
   /** Drop grants for one tool (or all when toolId is omitted). */
   revoke(toolId?: string): Promise<void>;
@@ -119,9 +127,12 @@ export interface AppDependencies {
     matchOffline(input: string): { skillId: string; title: string; summary: string; risk: string; args: Record<string, unknown> } | null;
     /** Execute one T0 skill directly (confirmation handled by the UI). */
     runSkill(skillId: string, args: Record<string, unknown>): Promise<unknown>;
-    /** True when a DeepSeek API key is stored. */
-    hasApiKey(): Promise<boolean>;
-    setApiKey(key: string): Promise<void>;
+    /** Secret-free projection of the selected model and account session. */
+    getModelSettings(): Promise<ModelSettings & { signedIn: boolean }>;
+    saveModelSettings(config: ModelConfig, apiKey?: string): Promise<void>;
+    signIn(): Promise<void>;
+    cancelSignIn(): Promise<void>;
+    signOut(): Promise<void>;
     clearApiKey(): Promise<void>;
     /** T2 cloud loop; confirmations surface through the callback. */
     runCloud(input: string, confirm: (skillId: string, summary: string) => Promise<boolean>): Promise<{ text: string; toolCalls: number }>;

@@ -14,7 +14,8 @@
  * to transports, frame types or the native module directly.
  */
 import type { AppClient, ClientEvents } from "./contracts/client.ts";
-import { Alert } from "react-native";
+import { Alert, Linking, Platform } from "react-native";
+import * as ExpoCrypto from "expo-crypto";
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge } from "./contracts/update.ts";
 import type { AppDependencies, RunSelfTestRow } from "./store/deps.ts";
@@ -24,11 +25,13 @@ import { readAttachmentBytes } from "./attachments/picker.ts";
 import { DeliverableCache } from "./preview/cache.ts";
 import { createExpoCacheOps, deliverableCacheKey } from "./preview/expo-cache.ts";
 import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
+import { authorizeDeviceKernel, createDeviceToolsApi, DeviceAuthorization } from "./device/authorization.ts";
 import { createNativeDeviceKernel } from "./device/native-kernel.ts";
 import { FilePolicyEngine, createFilePolicyStore, type FileGrant } from "./device/file-policy.ts";
 import { T0_SKILLS, matchSkillOffline, validateSkillArgs } from "./agent/skills.ts";
 import { runAgentTurn } from "./agent/loop.ts";
-import { DEEPSEEK_API_KEY_SETTING, createDeepSeekModel } from "./agent/deepseek.ts";
+import { createCompatibleModel, createModelSettings } from "./agent/models.ts";
+import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
 import { createHostStore } from "./store/host-store.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
@@ -159,8 +162,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     approveWrite: (grantId, targetPrefix) => filePolicy.approveWrite(grantId, targetPrefix),
     consumeTicket: (ticketId, target) => filePolicy.consumeTicket(ticketId, target),
   };
+  const deviceAuthorization = new DeviceAuthorization(settingsStore);
+  const platformKernel = createNativeDeviceKernel(nativeModule);
+  const deviceKernel = authorizeDeviceKernel(platformKernel, deviceAuthorization);
   const deviceExecutor = new DeviceExecutor(
-    createNativeDeviceKernel(nativeModule),
+    deviceKernel,
     { sendDeviceResult: (input) => client!.sendDeviceResult?.(input) },
     (line) => console.log("[device] " + line),
     writeGate,
@@ -176,24 +182,22 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     },
   );
   (client as unknown as { deviceExecutor: unknown }).deviceExecutor = deviceExecutor;
-  const deviceTools = {
-    states: () => deviceExecutor.toolStates(),
-    ensurePermission: (permission: string) => nativeModule.ensureDevicePermission(permission),
-    grant: async (toolId: string, scope: string) => {
-      await client!.deviceGrant?.({ toolId, scope });
+  const deviceTools = createDeviceToolsApi({
+    client,
+    platform: platformKernel,
+    kernel: deviceKernel,
+    authorization: deviceAuthorization,
+    ensurePermission: (permission) => nativeModule.ensureDevicePermission(permission),
+    // App-owned files need an L2 grant as well as an independent list/read switch.
+    onGrant: async (toolId, scope) => {
+      if ((toolId !== "fs.list" && toolId !== "fs.read") || scope !== toolId + ":*") return;
+      const roots = (await platformKernel.toolStates()).find((row) => row.id === toolId)?.granted ?? [];
+      for (const absPath of roots) {
+        await filePolicy.addGrant({ displayName: "应用目录", absPath, mode: "ro", source: "appdir", expiresAt: null });
+      }
     },
-    revoke: async (toolId?: string) => {
-      await client!.deviceRevoke?.(toolId === undefined ? {} : { toolId });
-    },
-    refresh: async () => {
-      const tools = await deviceExecutor.toolStates();
-      await client!.deviceCapabilities?.({ tools });
-    },
-    // SAF folder grants (D2): pick → persist → L2 grant. The picker reports the flags
-    // it really granted, so read/write separation follows the *actual* grant rather
-    // than the requested `writable`; the persist call never adds a bit the user did
-    // not hand out (only READ when write was not granted).
-    saf: {
+  });
+  deviceTools.saf = {
       pick: async (writable: boolean) => {
         const picked = await nativeModule.safPickTree();
         // Cancel and "no persistable grant" both land here; nothing to record.
@@ -224,8 +228,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         if (grant?.treeUri !== undefined) await nativeModule.safReleaseTree(grant.treeUri).catch(() => undefined);
         await filePolicy.revokeGrant(grantId);
       },
-      grants: () => filePolicy.listGrants(),
-    },
+      grants: () => filePolicy.listGrants().then((rows) => rows.filter((row) => row.source === "saf")),
   };
 
   const pairing = (() => {
@@ -261,9 +264,31 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     deviceTools,
     // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
-      const deviceKernel = createNativeDeviceKernel(nativeModule);
       const skillContext = createNativeSkillContext(nativeModule, deviceKernel);
       const skillsById = new Map(T0_SKILLS.map((skill) => [skill.id, skill]));
+      const models = createModelSettings(settingsStore);
+      const account = createDeepSeekAccount({
+        store: settingsStore,
+        callback: {
+          start: (state) => nativeModule.startAccountLogin(state),
+          waitForCallback: () => nativeModule.waitForAccountLogin(),
+          cancel: () => nativeModule.cancelAccountLogin(),
+        },
+        randomToken: () => nativeModule.randomBytes(32),
+        sha256Base64url: async (value) => (await ExpoCrypto.digestStringAsync(
+          ExpoCrypto.CryptoDigestAlgorithm.SHA256, value, { encoding: ExpoCrypto.CryptoEncoding.BASE64 },
+        )).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+        deviceId: async () => {
+          const key = "dsh-mobile/agent/account-device-id";
+          const existing = await settingsStore.get(key);
+          if (existing !== null) return existing;
+          const id = ExpoCrypto.randomUUID();
+          await settingsStore.set(key, id);
+          return id;
+        },
+        openBrowser: (url) => Linking.openURL(url),
+        appVersion, osVersion: String(Platform.Version),
+      });
       return {
         matchOffline(input: string) {
           const now = Date.now();
@@ -284,19 +309,22 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           if (!validation.ok) throw new Error(validation.error);
           return await skill.execute(args, skillContext);
         },
-        async hasApiKey() {
-          return (await settingsStore.get(DEEPSEEK_API_KEY_SETTING)) !== null;
+        async getModelSettings() {
+          return { ...(await models.get()), signedIn: await account.hasSession() };
         },
-        async setApiKey(key: string) {
-          await settingsStore.set(DEEPSEEK_API_KEY_SETTING, key.trim());
-        },
-        async clearApiKey() {
-          await settingsStore.delete(DEEPSEEK_API_KEY_SETTING);
-        },
+        saveModelSettings: models.save,
+        signIn: account.signIn,
+        cancelSignIn: account.cancelSignIn,
+        signOut: account.signOut,
+        clearApiKey: models.clearKey,
         async runCloud(input: string, confirm: (skillId: string, summary: string) => Promise<boolean>) {
-          const key = await settingsStore.get(DEEPSEEK_API_KEY_SETTING);
-          if (key === null) throw new Error("未配置 DeepSeek API 密钥");
-          const callModel = createDeepSeekModel({ apiKey: key });
+          const config = await models.get();
+          const credential = config.source === "account" ? await account.getToken() : await models.key(config);
+          if (!credential?.trim()) throw new Error(config.source === "account" ? "请先登录 DeepSeek" : "请先配置模型服务的 API Key");
+          const callModel = createCompatibleModel({
+            config, credential,
+            ...(config.source === "account" ? { onUnauthorized: () => account.rejectToken(credential) } : {}),
+          });
           return await runAgentTurn({
             input,
             skills: T0_SKILLS,

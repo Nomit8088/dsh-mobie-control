@@ -4,7 +4,7 @@
  * unit-testable. Every native failure maps to a DeviceExecutorError whose code
  * follows the device/* namespace so the bridge and the model see stable codes.
  */
-import type { DeviceKernel, DeviceToolState } from "./executor.ts";
+import { DeviceExecutorError, type DeviceKernel, type DeviceToolState } from "./executor.ts";
 
 interface NativeDeviceModule {
   devicePermissionStates(): Promise<Array<{ id: string; v: number; state: string; granted?: string[] }>>;
@@ -103,8 +103,9 @@ export function createNativeDeviceKernel(native: NativeDeviceModule, options: Na
     async mediaRecent(limit, days) {
       try {
         const states = await native.devicePermissionStates();
-        if (states.find((tool) => tool.id === "media.search")?.state !== "granted") {
-          throw new DeviceExecutorErrorCode("device/permission-denied", "相册读取权限未授予");
+        const state = states.find((tool) => tool.id === "media.search")?.state;
+        if (state !== "granted" && state !== "partial") {
+          throw new DeviceExecutorError("device/permission-denied", "相册读取权限未授予");
         }
         return await native.deviceMediaRecent(limit, ...(days === undefined ? [] : [days]));
       } catch (error) {
@@ -133,23 +134,13 @@ export function createNativeDeviceKernel(native: NativeDeviceModule, options: Na
   };
 }
 
-class DeviceExecutorErrorCode extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-    this.name = "DeviceExecutorErrorCode";
-  }
-}
-
 function nativeError(error: unknown): unknown {
-  if (error instanceof DeviceExecutorErrorCode) return error;
+  if (error instanceof DeviceExecutorError) return error;
   // expo module failures carry a `code` ("ERR_…"); SecurityException-shaped
   // messages map to the permission code the protocol promises.
   const message = error instanceof Error ? error.message : String(error);
   if (/permission|SecurityException|not granted/i.test(message)) {
-    return new DeviceExecutorErrorCode("device/permission-denied", message);
+    return new DeviceExecutorError("device/permission-denied", message);
   }
-  return new DeviceExecutorErrorCode("internal/upstream-error", message);
+  return new DeviceExecutorError("internal/upstream-error", message);
 }

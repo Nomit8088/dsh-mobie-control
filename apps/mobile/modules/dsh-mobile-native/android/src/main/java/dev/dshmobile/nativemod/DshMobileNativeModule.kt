@@ -16,11 +16,23 @@ package dev.dshmobile.nativemod
 import android.app.Activity
 import android.content.Intent
 import expo.modules.kotlin.Promise
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.util.concurrent.CompletableFuture
 
 class DshMobileNativeModule : Module() {
+  private val accountLoginLock = Any()
+  private var accountLogin: DeepSeekLoginCallback? = null
+
+  private fun cancelPendingAccountLogin() {
+    val previous = synchronized(accountLoginLock) {
+      val current = accountLogin
+      accountLogin = null
+      current
+    }
+    previous?.cancel()
+  }
   private val transport: PinnedTransport by lazy {
     PinnedTransport(PinnedClientCache()) { event ->
       sendEvent("onSocketEvent", event)
@@ -44,6 +56,23 @@ class DshMobileNativeModule : Module() {
    * because the writer runs on the module queue and the reader on the main thread.
    */
   private var pendingTreePick: CompletableFuture<Pair<Int, Intent?>>? = null
+  private fun deviceMediaPermissions(): Array<String> {
+    if (android.os.Build.VERSION.SDK_INT < 33) return arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+    val permissions = mutableListOf(android.Manifest.permission.READ_MEDIA_IMAGES, android.Manifest.permission.READ_MEDIA_VIDEO)
+    if (android.os.Build.VERSION.SDK_INT >= 34) permissions.add(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+    return permissions.toTypedArray()
+  }
+
+  private fun deviceMediaState(): String {
+    if (android.os.Build.VERSION.SDK_INT < 33) {
+      return if (hasPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)) "granted" else "denied"
+    }
+    val images = hasPermission(android.Manifest.permission.READ_MEDIA_IMAGES)
+    val videos = hasPermission(android.Manifest.permission.READ_MEDIA_VIDEO)
+    val selected = android.os.Build.VERSION.SDK_INT >= 34 && hasPermission(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+    return if (images && videos) "granted" else if (images || videos || selected) "partial" else "denied"
+  }
+
   private val treePickLock = Any()
 
   // ------------------------------------------------------------------------------------
@@ -89,6 +118,7 @@ class DshMobileNativeModule : Module() {
     }
 
     OnDestroy {
+      cancelPendingAccountLogin()
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
       transport.dispose()
@@ -151,6 +181,47 @@ class DshMobileNativeModule : Module() {
     // ------------------------------------------------------------------------------------
     // Device identity (contracts/crypto.ts)
     // ------------------------------------------------------------------------------------
+
+    AsyncFunction("startAccountLogin") { state: String, promise: Promise ->
+      var created: DeepSeekLoginCallback? = null
+      try {
+        val callback = synchronized(accountLoginLock) {
+          check(accountLogin == null) { "Account login is already running" }
+          DeepSeekLoginCallback().also { accountLogin = it; created = it }
+        }
+        promise.resolve(callback.start(state))
+      } catch (error: Throwable) {
+        created?.let { callback ->
+          synchronized(accountLoginLock) { if (accountLogin === callback) accountLogin = null }
+          callback.cancel()
+        }
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("waitForAccountLogin") { promise: Promise ->
+      val callback = synchronized(accountLoginLock) { accountLogin }
+      if (callback == null) {
+        promise.reject("ERR_ACCOUNT_LOGIN", "Account login was not started", null)
+      } else {
+        // Never block the Expo queue: cancel must work while the browser is open.
+        Thread({
+          try {
+            promise.resolve(callback.waitForCallback())
+          } catch (error: Throwable) {
+            promise.rejectNative(error)
+          } finally {
+            callback.cancel()
+            synchronized(accountLoginLock) { if (accountLogin === callback) accountLogin = null }
+          }
+        }, "dsh-account-login").apply { isDaemon = true }.start()
+      }
+    }
+
+    AsyncFunction("cancelAccountLogin") { promise: Promise ->
+      cancelPendingAccountLogin()
+      promise.resolve(null)
+    }
 
     AsyncFunction("ensureIdentity") { promise: Promise ->
       try {
@@ -296,19 +367,14 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("devicePermissionStates") { promise: Promise ->
       try {
-        val sdk = android.os.Build.VERSION.SDK_INT
-        val mediaGranted = if (sdk >= 33) {
-          hasPermission(android.Manifest.permission.READ_MEDIA_IMAGES) ||
-            hasPermission(android.Manifest.permission.READ_MEDIA_VIDEO)
-        } else {
-          hasPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
+        val mediaState = deviceMediaState()
         val calendarGranted = hasPermission(android.Manifest.permission.READ_CALENDAR)
         promise.resolve(
           listOf(
             mapOf("id" to "fs.list", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot())),
             mapOf("id" to "fs.read", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot())),
-            mapOf("id" to "media.search", "v" to 1, "state" to if (mediaGranted) "granted" else "denied"),
+            mapOf("id" to "fs.write", "v" to 1, "state" to "granted", "granted" to listOf(deviceFsRoot())),
+            mapOf("id" to "media.search", "v" to 1, "state" to mediaState),
             mapOf("id" to "calendar.read", "v" to 1, "state" to if (calendarGranted) "granted" else "denied"),
           )
         )
@@ -317,24 +383,30 @@ class DshMobileNativeModule : Module() {
       }
     }
 
-    /** Runtime permission request for one android permission (media/calendar grant flow). */
+    /** Await Expo's permission callback; callers may refresh immediately afterward. */
     AsyncFunction("ensureDevicePermission") { permission: String, promise: Promise ->
       try {
-        val activity = appContext.currentActivity
-          ?: throw IllegalArgumentException("return to the app before granting permissions")
-        if (hasPermission(permission)) {
-          promise.resolve(true)
-          return@AsyncFunction
+        val permissions = when (permission) {
+          android.Manifest.permission.READ_MEDIA_IMAGES,
+          android.Manifest.permission.READ_MEDIA_VIDEO,
+          android.Manifest.permission.READ_EXTERNAL_STORAGE -> deviceMediaPermissions()
+          android.Manifest.permission.READ_CALENDAR -> arrayOf(permission)
+          else -> throw IllegalArgumentException("unsupported device permission")
         }
-        androidx.core.app.ActivityCompat.requestPermissions(
-          activity, arrayOf(permission), 4711
-        )
-        // The system dialog is async; JS re-reads devicePermissionStates on resume.
-        promise.resolve(false)
+        val manager = appContext.permissions
+          ?: throw IllegalStateException("permissions manager unavailable")
+        manager.askForPermissions({ _ ->
+          val granted = if (permission == android.Manifest.permission.READ_CALENDAR) {
+            hasPermission(permission)
+          } else {
+            deviceMediaState() != "denied"
+          }
+          promise.resolve(granted)
+        }, *permissions)
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }
-    }
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("deviceFsList") { root: String, max: Double, promise: Promise ->
       try {
@@ -404,6 +476,7 @@ class DshMobileNativeModule : Module() {
      */
     AsyncFunction("deviceMediaRecent") { limit: Double, days: Double?, promise: Promise ->
       try {
+        if (deviceMediaState() == "denied") throw SecurityException("media read permission not granted")
         val context = appContext.reactContext ?: appContext.applicationContext
         val now = System.currentTimeMillis()
         val since = if (days != null) now - (days.toLong() * 86_400_000L) else 0L
@@ -455,14 +528,18 @@ class DshMobileNativeModule : Module() {
           return rows
         }
 
-        val images = queryCollection(
+        val selected = android.os.Build.VERSION.SDK_INT >= 34 &&
+          hasPermission(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        val legacy = android.os.Build.VERSION.SDK_INT < 33 &&
+          hasPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+        val images = if (legacy || selected || hasPermission(android.Manifest.permission.READ_MEDIA_IMAGES)) queryCollection(
           android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
           "image",
-        )
-        val videos = queryCollection(
+        ) else emptyList()
+        val videos = if (legacy || selected || hasPermission(android.Manifest.permission.READ_MEDIA_VIDEO)) queryCollection(
           android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
           "video",
-        )
+        ) else emptyList()
 
         // Each collection is already DATE_ADDED DESC; sort the merged list by the
         // long-valued `dateAddedMs` (no cast) and clip once across both kinds.

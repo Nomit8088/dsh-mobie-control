@@ -171,28 +171,6 @@ export function SettingsScreen() {
               when the build carries no device-tools seam. */}
           <DeviceToolsCard />
 
-          {/* On-device assistant (需求③, D3): offline skills + optional cloud. */}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="打开本机助手"
-            onPress={() => navigate({ name: "local_assistant" })}
-            style={({ pressed }) => [
-              {
-                padding: metrics.space.lg,
-                borderRadius: 14,
-                backgroundColor: colors.bgRow,
-                borderWidth: 1,
-                borderColor: colors.border,
-                gap: metrics.space.xs,
-              },
-              pressed ? { opacity: 0.75 } : null,
-            ]}
-          >
-            <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>本机助手</Text>
-            <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-              不依赖电脑也能用：日程草稿、短信草稿、打开链接、找照片（离线可用，云端可选）
-            </Text>
-          </Pressable>
         </View>
 
         {/* About Section */}
