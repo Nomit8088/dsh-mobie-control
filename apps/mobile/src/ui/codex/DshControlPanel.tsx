@@ -111,6 +111,11 @@ export function DshWorkspaceBar() {
         if (currentState.currentHostId !== state.currentHostId || currentState.phase.kind !== "ready" || currentState.phase.generation !== generation || currentState.creatingSession || currentState.sending) return;
         if (id !== UNGROUPED_KEY && !currentState.workspaces?.items.some((workspace) => workspace.workspaceId === id)) return;
         state.selectWorkspace(id); setOpen(false);
+        // The list follows the selected workspace (§5.8.5), so the new scope has
+        // to be read: the rows on screen describe the workspace just left. The
+        // store paints a cached page first when it has one, so switching back to
+        // a workspace already visited does not wait on the host.
+        void state.refreshSessions();
       }}
       footer={<ActionButton label="刷新工作区" disabled={!online} onPress={() => void state.refreshWorkspaces()} />} />
   </View>;

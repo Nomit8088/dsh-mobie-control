@@ -351,6 +351,12 @@ export function CodexControlScreen() {
   function switchWorkspace(key: string | undefined): void {
     selectWorkspace(key);
     setSwitcherOpen(false);
+    // The rows on screen belong to the PREVIOUS scope, so without this the list
+    // filtered to the new workspace renders empty until something else happens
+    // to refresh. `refreshSessions` paints the cached page for the new scope
+    // synchronously when one exists, so the common case has no visible loading
+    // gap at all; the re-read behind it keeps the page correct.
+    void refreshSessions();
     if (key === UNGROUPED_KEY) showToast("已切换到「未分组」会话", "info");
   }
 
@@ -668,7 +674,17 @@ export function CodexControlScreen() {
 
             {visibleSessions.length === 0 ? (
               <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.md }}>
-                <Hint>{query.trim().length > 0 ? "没有匹配的会话。" : emptySessionCopy(activeHost?.binding.hostName)}</Hint>
+                {/* An empty list is only "empty" once the host has answered. While
+                    a scope read is in flight, say so — otherwise switching to a
+                    workspace that was never visited reads as "this workspace has
+                    no sessions", which is a different (and wrong) claim. */}
+                <Hint>
+                  {sessionsLoading
+                    ? "正在加载这个工作区的会话…"
+                    : query.trim().length > 0
+                      ? "没有匹配的会话。"
+                      : emptySessionCopy(activeHost?.binding.hostName)}
+                </Hint>
               </View>
             ) : grouped ? (
               groups.map((group) =>

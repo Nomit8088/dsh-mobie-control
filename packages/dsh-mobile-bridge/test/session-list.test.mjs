@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SessionService } from "../src/sessions.ts";
+import {
+  SessionService,
+  RAW_LIST_TTL_MS,
+  MAX_RAW_LIST_CACHE_ROWS,
+  LIST_SNAPSHOT_TTL_MS,
+  MAX_LIST_SNAPSHOTS,
+} from "../src/sessions.ts";
 import { WorkspaceService } from "../src/workspaces.ts";
 
 const row = (id, title = id) => ({ sessionId: id, cwd: "D:/project", projections: { kind: "cached", asOfSeq: 0, values: { title } } });
@@ -43,7 +49,7 @@ test("workspace counts, legacy list and first page share a concurrent scan and s
   assert.equal(enrichCalls, 1, "counts and full legacy rows must never recover titles");
   await f.service.list();
   assert.equal(f.scans, 1);
-  f.advance(1001);
+  f.advance(RAW_LIST_TTL_MS);
   await f.service.list();
   assert.equal(f.scans, 2);
 });
@@ -65,7 +71,7 @@ test("a mutation epoch cannot resurrect an older in-flight scan", async () => {
 test("snapshot page order survives upstream TTL refresh and cursor retries", async () => {
   const f = fixture();
   const first = await f.service.listPage({ limit: 20 });
-  f.advance(1001);
+  f.advance(RAW_LIST_TTL_MS);
   f.setRows([row("brand-new")]);
   const second = await f.service.listPage({ limit: 20, cursor: first.nextCursor });
   assert.deepEqual(ids(second), Array.from({ length: 20 }, (_, i) => `s${i + 20}`));
@@ -115,10 +121,10 @@ test("organization is checked again after asynchronous title enrichment", async 
 test("cursor expiry, capacity eviction and malformed cursor request a fresh first page", async () => {
   const f = fixture();
   const first = await f.service.listPage({ limit: 1 });
-  f.advance(60_000);
+  f.advance(LIST_SNAPSHOT_TTL_MS);
   await assert.rejects(f.service.listPage({ cursor: first.nextCursor }), restart);
   const evicted = await f.service.listPage({ limit: 1 });
-  for (let i = 0; i < 8; i += 1) await f.service.listPage({ limit: 1 });
+  for (let i = 0; i < MAX_LIST_SNAPSHOTS; i += 1) await f.service.listPage({ limit: 1 });
   await assert.rejects(f.service.listPage({ cursor: evicted.nextCursor }), restart);
   await assert.rejects(f.service.listPage({ cursor: "tampered" }), restart);
   await assert.rejects(f.service.listPage({ cursor: "" }), restart);
@@ -182,4 +188,158 @@ test("search joins snippets with summaries and preserves relevance and subagent 
   assert.deepEqual(ids(value), ["s1", "s0"]);
   assert.deepEqual(value.items.map((item) => item.title), ["one", "zero"]);
   assert.equal(value.hasMore, true);
+});
+
+/**
+ * Rows spread over `workspaces` hosts containers of `perWorkspace` sessions, plus
+ * the ownership map that puts each session in its workspace. The list scan is one
+ * upstream call regardless of how many containers it feeds, which is exactly the
+ * situation on a real host (~32 workspaces behind a single `controller.list()`).
+ */
+function workspaceRows(workspaces, perWorkspace = 4) {
+  const rows = [];
+  const ownership = new Map();
+  for (let w = 0; w < workspaces; w += 1) {
+    for (let i = 0; i < perWorkspace; i += 1) {
+      const id = `w${w}s${i}`;
+      rows.push(row(id));
+      ownership.set(id, `w${w}`);
+    }
+  }
+  return { rows, ownership };
+}
+
+/**
+ * Pin the cache policy's INTENT, not just its current value. The behavioural
+ * tests below are written against the exported constants so they track whatever
+ * the policy is; these bounds are what stop a future edit from quietly sliding
+ * the policy back to the values this change existed to fix (1 s scan cache,
+ * 8 snapshots). 1 s was measured to never survive a workspace switch; 8 was
+ * measured to be below this host's ~32 workspaces.
+ */
+test("cache policy constants keep the lifetime and capacity the host needs", () => {
+  assert.ok(RAW_LIST_TTL_MS >= 30_000, "the scan cache must outlive a human workspace switch");
+  assert.ok(RAW_LIST_TTL_MS <= 120_000, "and must stay short enough that outside changes converge");
+  assert.ok(LIST_SNAPSHOT_TTL_MS >= RAW_LIST_TTL_MS, "a snapshot must never expire before the scan that fed it");
+  assert.ok(MAX_LIST_SNAPSHOTS > 8, "8 snapshots cannot cover the workspaces a user pages through");
+  assert.ok(MAX_LIST_SNAPSHOTS >= 32, "capacity must cover this host's ~32 workspaces");
+  assert.ok(MAX_RAW_LIST_CACHE_ROWS >= 2_000, "a real 1028-session host must still be cacheable");
+});
+
+test("workspace/list counts and two different workspace pages share one cached scan", async () => {
+  const { rows, ownership } = workspaceRows(3);
+  const f = fixture({}, rows);
+  f.organization.ownership = ownership;
+  const workspaces = new WorkspaceService({
+    list: () => [{ id: "w0", title: "W0", path: "D:/w0", createdAt: 1, updatedAt: 2 }],
+    archivedSessionIds: [],
+  }, undefined);
+
+  // `workspace/list` reads counts from the scan, then a page reads rows from it.
+  const visible = await f.service.listVisible();
+  assert.equal(f.scans, 1);
+  assert.equal(workspaces.list(visible).items[0].sessionCount, 4);
+
+  // Switching workspace is the case the old 1 s cache failed at. Two seconds is
+  // longer than that TTL and ordinary for "user taps another workspace", yet it
+  // must still cost a single upstream scan for BOTH workspaces.
+  f.advance(2000);
+  const a = await f.service.listPage({ workspaceId: "w0", limit: 3 });
+  const b = await f.service.listPage({ workspaceId: "w1", limit: 3 });
+  assert.equal(f.scans, 1, "a workspace switch inside the TTL must reuse the scan");
+  assert.deepEqual(ids(a), ["w0s0", "w0s1", "w0s2"]);
+  assert.deepEqual(ids(b), ["w1s0", "w1s1", "w1s2"]);
+  assert.equal(a.total, 4);
+  assert.equal(b.total, 4);
+});
+
+test("the scan cache expires exactly at RAW_LIST_TTL_MS on the injected clock", async () => {
+  const f = fixture();
+  await f.service.listPage({ limit: 1 });
+  assert.equal(f.scans, 1);
+  f.advance(RAW_LIST_TTL_MS - 1);
+  await f.service.listPage({ limit: 1 });
+  assert.equal(f.scans, 1, "inside the TTL the scan is reused");
+  f.advance(1);
+  await f.service.listPage({ limit: 1 });
+  assert.equal(f.scans, 2, "at the TTL boundary the next read rescans");
+});
+
+test("a bridge mutation retires the cached scan and every live cursor before the next page", async () => {
+  const f = fixture();
+  const first = await f.service.listPage({ limit: 5 });
+  assert.equal(f.scans, 1);
+  await f.service.rename({ sessionId: "s0", title: "renamed" });
+  await assert.rejects(f.service.listPage({ limit: 5, cursor: first.nextCursor }), restart);
+  const next = await f.service.listPage({ limit: 5 });
+  assert.equal(f.scans, 2, "bridge-originated changes may never be served stale");
+  assert.deepEqual(ids(next), ["s0", "s1", "s2", "s3", "s4"]);
+});
+
+test("a snapshot for one workspace survives while another pages, and cursors never cross", async () => {
+  const { rows, ownership } = workspaceRows(2, 5);
+  const f = fixture({}, rows);
+  f.organization.ownership = ownership;
+  const a = await f.service.listPage({ workspaceId: "w0", limit: 2 });
+  const b = await f.service.listPage({ workspaceId: "w1", limit: 2 });
+  assert.deepEqual(ids(a), ["w0s0", "w0s1"]);
+  assert.deepEqual(ids(b), ["w1s0", "w1s1"]);
+  assert.equal(f.scans, 1, "both workspaces read the same cached scan");
+
+  // Age past the scan TTL before continuing: a snapshot owns its own copy of the
+  // rows, so the pending cursors must keep working (without rescanning for rows)
+  // even though the scan cache itself has just expired.
+  f.advance(RAW_LIST_TTL_MS + 1);
+  assert.deepEqual(ids(await f.service.listPage({ workspaceId: "w0", limit: 2, cursor: a.nextCursor })), ["w0s2", "w0s3"]);
+  assert.deepEqual(ids(await f.service.listPage({ workspaceId: "w1", limit: 2, cursor: b.nextCursor })), ["w1s2", "w1s3"]);
+  assert.equal(f.scans, 1, "continuations never rescan");
+
+  // A cursor belongs to its own scope: crossing them is a restart, never bad rows.
+  await assert.rejects(f.service.listPage({ workspaceId: "w1", limit: 2, cursor: a.nextCursor }), restart);
+  await assert.rejects(f.service.listPage({ workspaceId: "w0", limit: 2, cursor: b.nextCursor }), restart);
+});
+
+test("more than eight workspace snapshots stay live and never evict the workspace still paging", async () => {
+  // Deliberately a hard-coded count, not the constant: the point of this test is
+  // that a user paging ~a dozen workspaces must not lose one. Writing it against
+  // MAX_LIST_SNAPSHOTS would let a regression to 8 pass by shrinking the loop.
+  const PLAUSIBLE_WORKSPACES = 12;
+  assert.ok(PLAUSIBLE_WORKSPACES > 8, "the scenario must exceed the previous cap");
+  const { rows, ownership } = workspaceRows(PLAUSIBLE_WORKSPACES + 1, 3);
+  const f = fixture({}, rows);
+  f.organization.ownership = ownership;
+  const kept = await f.service.listPage({ workspaceId: "w0", limit: 1 });
+  // Every other workspace opens its own snapshot. With a cap of 8 the very next
+  // workspace would have evicted w0 and forced a spurious restart.
+  for (let w = 1; w < PLAUSIBLE_WORKSPACES; w += 1) await f.service.listPage({ workspaceId: `w${w}`, limit: 1 });
+  assert.deepEqual(ids(await f.service.listPage({ workspaceId: "w0", limit: 1, cursor: kept.nextCursor })), ["w0s1"]);
+  assert.equal(f.scans, 1, "all of those scopes came from one scan");
+
+  // FIFO still holds at the real boundary: one snapshot past the cap retires the
+  // oldest, so the cache can never grow without bound.
+  for (let w = PLAUSIBLE_WORKSPACES; w < MAX_LIST_SNAPSHOTS; w += 1) await f.service.listPage({ workspaceId: `w${w}`, limit: 1 });
+  await f.service.listPage({ workspaceId: "overflow", limit: 1 });
+  await assert.rejects(f.service.listPage({ workspaceId: "w0", limit: 1, cursor: kept.nextCursor }), restart);
+});
+
+test("a scan over MAX_RAW_LIST_CACHE_ROWS is served in full but never cached", async () => {
+  const over = MAX_RAW_LIST_CACHE_ROWS + 1;
+  const f = fixture({}, Array.from({ length: over }, (_, i) => row(`s${i}`)));
+  assert.equal((await f.service.listPage({ limit: 1 })).total, over);
+  assert.equal(f.scans, 1);
+  assert.equal((await f.service.listPage({ limit: 1 })).total, over);
+  assert.equal(f.scans, 2, "an over-cap scan falls back to per-call scans instead of pinning memory");
+
+  // The bound must never cost rows. Page the whole over-cap scan to EOF and check
+  // it yields every row exactly once, in order: correctness is unaffected, only
+  // the caching optimisation is skipped.
+  const seen = [];
+  let cursor;
+  do {
+    const page = await f.service.listPage({ limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+    seen.push(...ids(page));
+    cursor = page.nextCursor;
+  } while (cursor !== undefined);
+  assert.equal(seen.length, over, "an over-cap scan is never truncated");
+  assert.deepEqual(seen, Array.from({ length: over }, (_, i) => `s${i}`), "and stays complete and ordered");
 });

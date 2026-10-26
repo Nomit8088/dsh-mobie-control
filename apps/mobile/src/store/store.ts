@@ -298,6 +298,12 @@ export interface AppState extends SessionActivityState {
   /** True while an additional page is being appended. */
   sessionsLoadingMore: boolean;
   /**
+   * The rows on screen came from the per-scope cache and a re-read is still in
+   * flight. The screen uses this to keep the list visible (instead of an empty
+   * state) while the host confirms the page.
+   */
+  sessionsFromCache: boolean;
+  /**
    * The latest known summary per session id, across every scope the phone has
    * read.
    *
@@ -558,6 +564,7 @@ const INITIAL_STATE: AppState = {
   sessionsTitlesPending: false,
   sessionsQuery: "",
   sessionsLoadingMore: false,
+  sessionsFromCache: false,
   sessionIndex: {},
   creatingSession: false,
   workspaces: null,
@@ -602,6 +609,42 @@ let toastCounter = 0;
  * workspace in one request.
  */
 const SESSION_PAGE_LIMIT = 50;
+
+/**
+ * How many session-list scopes to remember at once.
+ *
+ * Switching workspace is a local UI gesture, but the rows for the new scope come
+ * from the host. Holding only the CURRENT scope's rows (the shape the previous
+ * scoping change left behind) meant every switch rendered an empty list until a
+ * round-trip finished — the "每次切换工作区都要重新加载会话" regression. This cache
+ * keeps the last few scopes so switching back is instant.
+ *
+ * Bounded because each entry holds up to `SESSION_PAGE_LIMIT` summaries: a host
+ * with 32 workspaces read over a long session would otherwise retain every page
+ * the user ever scrolled. 24 covers a realistic back-and-forth between the
+ * workspaces a person is actually working in; the oldest is dropped first.
+ */
+const MAX_SESSION_SCOPE_CACHE = 24;
+
+/** One cached page set, plus the mutation counter it was read under. */
+interface SessionScopeCacheEntry {
+  items: SessionSummary[];
+  total: number;
+  hasMore: boolean;
+  nextCursor?: string;
+  titlesPending: boolean;
+  /** `sessionsMutation` when this page was written; a later bump invalidates it. */
+  mutation: number;
+}
+
+/**
+ * Identity of one session-list scope. Mirrors the bridge's own snapshot key
+ * (`[archived, workspaceId, query]`) so a local cache hit corresponds to exactly
+ * one host-side scope and never mixes rows from another workspace or filter.
+ */
+function sessionScopeKey(mode: ArchivedFilter, workspaceId: string | undefined, query: string): string {
+  return JSON.stringify([mode, workspaceId ?? null, query]);
+}
 
 const SETTLE_TO_VALID = new Set<string>([
   "interaction/conflict",
@@ -700,6 +743,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
      * title, and applying it would silently undo the rename the user just made.
      */
     let sessionsMutation = 0;
+    /**
+     * Page sets remembered per scope, so returning to a workspace paints its
+     * rows immediately instead of waiting for the host (see
+     * {@link MAX_SESSION_SCOPE_CACHE}). Insertion order is the LRU order: a read
+     * or a cache hit re-inserts the key at the end, so the first key is always
+     * the coldest one to evict.
+     */
+    const sessionScopeCache = new Map<string, SessionScopeCacheEntry>();
     let workspacesRequest = 0;
     let catalogFlight: object | null = null;
     let settingsFlight: object | null = null;
@@ -1495,6 +1546,62 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       set({ sessionIndex: index });
     }
 
+    // -- per-scope page cache (workspace switching) --------------------------
+
+    /**
+     * Store one scope's page set, evicting the coldest entry past the cap.
+     *
+     * Re-inserting the key moves it to the end of the Map's iteration order, so
+     * the first key stays the least-recently-used one.
+     */
+    function writeScopeCache(key: string, entry: SessionScopeCacheEntry): void {
+      sessionScopeCache.delete(key);
+      sessionScopeCache.set(key, entry);
+      while (sessionScopeCache.size > MAX_SESSION_SCOPE_CACHE) {
+        const coldest = sessionScopeCache.keys().next().value;
+        if (coldest === undefined) break;
+        sessionScopeCache.delete(coldest);
+      }
+    }
+
+    /**
+     * Read one scope's page set, or undefined when it was never loaded (or was
+     * invalidated by a mutation since).
+     *
+     * The mutation check is what keeps the cache honest: a rename bumps
+     * `sessionsMutation`, so every entry written before it is ignored rather
+     * than repainting a stale title over the user's edit.
+     */
+    function readScopeCache(key: string): SessionScopeCacheEntry | undefined {
+      const entry = sessionScopeCache.get(key);
+      if (entry === undefined) return undefined;
+      if (entry.mutation !== sessionsMutation) {
+        sessionScopeCache.delete(key);
+        return undefined;
+      }
+      // A hit is a use: refresh its position so the LRU order stays meaningful.
+      sessionScopeCache.delete(key);
+      sessionScopeCache.set(key, entry);
+      return entry;
+    }
+
+    /** The cache key for the CURRENT scope, or undefined when not connected. */
+    function currentScopeCacheKey(mode: ArchivedFilter, query: string): string | undefined {
+      if (controlScope() === null) return undefined;
+      return sessionScopeKey(mode, currentSessionScopeWorkspace(), query);
+    }
+
+    /**
+     * Drop cached pages after a mutation.
+     *
+     * Bumping the shared counter already makes every entry stale (see
+     * {@link readScopeCache}); clearing the map as well just releases the rows
+     * promptly instead of waiting for each scope to be revisited.
+     */
+    function invalidateScopeCache(): void {
+      sessionScopeCache.clear();
+    }
+
     // -- session organization (归档 / 置顶 / 排序 / 分叉) -------------------
 
     /**
@@ -2019,6 +2126,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // title, so it must not be allowed to overwrite this one.
         sessionsMutation += 1;
         deps.client.invalidateSessionLists?.();
+        invalidateScopeCache();
         set({
           sessions: get().sessions.map((session) =>
             session.sessionId === sessionId ? { ...session, title: trimmed } : session,
@@ -2334,16 +2442,39 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         if (scope === null) return;
         const request = ++sessionsRequest;
         const mutation = sessionsMutation;
-        set({ sessionsLoading: true, sessionsError: undefined });
+        // The archived-row visibility is part of the request, not a local
+        // filter: the bridge owns it (protocol §5.8.2). Without this the
+        // filter would silently reset to the v1 default on every refresh.
+        // "hide" is the bridge's own default, so it is sent as an omission —
+        // that keeps a filtered-mode refresh explicit while a plain one still
+        // looks exactly like v1 on the wire.
+        const mode = get().archivedFilter;
+        const query = get().sessionsQuery.trim();
+        const cacheKey = sessionScopeKey(mode, currentSessionScopeWorkspace(), query);
+        // Paint the last known page for this scope BEFORE awaiting the host.
+        // This is the whole point of the cache: a workspace switch must show its
+        // rows immediately instead of an empty list and a spinner. `sessionsLoading`
+        // still turns on (a re-read IS in flight), but `sessionsFromCache` marks the
+        // rows as provisional so the screen keeps them visible instead of falling
+        // back to the empty state while that read runs.
+        const cached = readScopeCache(cacheKey);
+        set({
+          ...(cached === undefined
+            ? { sessionsFromCache: false }
+            : {
+                sessions: cached.items,
+                sessionsTotal: cached.total,
+                sessionsHasMore: cached.hasMore,
+                sessionsNextCursor: cached.nextCursor,
+                sessionsTitlesPending: cached.titlesPending,
+                sessionsFromCache: true,
+              }),
+          sessionsLoading: true,
+          sessionsError: undefined,
+        });
+        if (cached !== undefined) rememberSessions(cached.items);
         try {
-          // The archived-row visibility is part of the request, not a local
-          // filter: the bridge owns it (protocol §5.8.2). Without this the
-          // filter would silently reset to the v1 default on every refresh.
-          // "hide" is the bridge's own default, so it is sent as an omission —
-          // that keeps a filtered-mode refresh explicit while a plain one still
-          // looks exactly like v1 on the wire.
-          const mode = get().archivedFilter;
-          const query = get().sessionsQuery.trim();
+
           const page = await loadSessionScope(scope, mode, query, undefined);
           if (!currentScope(scope) || request !== sessionsRequest) return;
           // A rename that landed while this read was in flight wins: the read's
@@ -2356,8 +2487,17 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             sessionsNextCursor: page.nextCursor,
             sessionsTitlesPending: page.titlesPending === true,
             sessionsLoadedAt: now(),
+            sessionsFromCache: false,
           });
           rememberSessions(page.items);
+          writeScopeCache(cacheKey, {
+            items: page.items,
+            total: page.total,
+            hasMore: page.hasMore,
+            nextCursor: page.nextCursor,
+            titlesPending: page.titlesPending === true,
+            mutation,
+          });
         } catch (error) {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载会话列表失败：${describeError(error)}` });
         } finally {
@@ -2374,10 +2514,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // first page.
         if (cursor === undefined || get().sessionsLoadingMore) return;
         const request = ++sessionsRequest;
+        const mutation = sessionsMutation;
         set({ sessionsLoadingMore: true, sessionsError: undefined });
         try {
           const mode = get().archivedFilter;
           const query = get().sessionsQuery.trim();
+          const cacheKey = sessionScopeKey(mode, currentSessionScopeWorkspace(), query);
           const page = await loadSessionScope(scope, mode, query, cursor);
           if (!currentScope(scope) || request !== sessionsRequest) return;
           // Append and de-duplicate: a session can move between pages when the
@@ -2385,14 +2527,27 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           const merged = new Map<string, SessionSummary>();
           for (const session of get().sessions) merged.set(session.sessionId, session);
           for (const session of page.items) merged.set(session.sessionId, session);
+          const items = [...merged.values()];
+          const titlesPending = page.titlesPending === true;
           set({
-            sessions: [...merged.values()],
+            sessions: items,
             sessionsTotal: page.total,
             sessionsHasMore: page.hasMore,
             sessionsNextCursor: page.nextCursor,
-            sessionsTitlesPending: page.titlesPending === true,
+            sessionsTitlesPending: titlesPending,
           });
           rememberSessions(page.items);
+          // Page 2 belongs to the same scope, so the cache entry grows with it.
+          // Switching away and back then keeps everything already scrolled, not
+          // just the first page.
+          writeScopeCache(cacheKey, {
+            items,
+            total: page.total,
+            hasMore: page.hasMore,
+            nextCursor: page.nextCursor,
+            titlesPending,
+            mutation,
+          });
         } catch (error) {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载更多会话失败：${describeError(error)}` });
         } finally {

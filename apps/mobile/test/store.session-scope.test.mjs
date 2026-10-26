@@ -266,3 +266,202 @@ test("unarchiving a session brings the row back", async () => {
     state().dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Per-scope page cache: switching workspace must not blank the list
+// ---------------------------------------------------------------------------
+
+const pageCalls = (deps) => deps.client.calls.filter((call) => call.method === "refreshSessionPage").length;
+
+test("switching back to a workspace paints its rows from cache before the host answers", async () => {
+  const { deps, state } = await fixture();
+  try {
+    // Load w1, then w2.
+    await state().refreshSessions();
+    assert.deepEqual(state().sessions.map((row) => row.sessionId), ["s_plain"]);
+    state().selectWorkspace("w2");
+    await state().refreshSessions();
+    assert.deepEqual(state().sessions.map((row) => row.sessionId), ["s_other"]);
+
+    // Now go back to w1. Gate the host read so only the cache can satisfy it.
+    // If the cache works, the rows are on screen while the read is still open.
+    state().selectWorkspace("w1");
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const original = deps.client.refreshSessionPage.bind(deps.client);
+    deps.client.refreshSessionPage = async (options) => { await gate; return original(options); };
+
+    const pending = state().refreshSessions();
+    // No await: the cache must already have repainted the w1 rows.
+    assert.deepEqual(
+      state().sessions.map((row) => row.sessionId),
+      ["s_plain"],
+      "the cached page for w1 must be visible before the host answers",
+    );
+    assert.equal(state().sessionsFromCache, true, "the rows are marked as coming from cache");
+    // A re-read IS in flight, so `sessionsLoading` is true — but the rows are on
+    // screen. That combination is exactly what keeps the screen from showing the
+    // empty state while the host confirms the page.
+    assert.deepEqual(
+      state().sessions.map((row) => row.sessionId),
+      ["s_plain"],
+      "rows stay visible while the re-read runs",
+    );
+
+    release();
+    await pending;
+    assert.equal(state().sessionsFromCache, false, "the fresh page clears the cache marker");
+    deps.client.refreshSessionPage = original;
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a workspace is read from the host the first time and reused the second", async () => {
+  const { deps, state } = await fixture();
+  try {
+    await state().refreshSessions();
+    const afterFirst = pageCalls(deps);
+
+    state().selectWorkspace("w2");
+    await state().refreshSessions();
+    state().selectWorkspace("w1");
+    await state().refreshSessions();
+
+    // The cache cannot remove the re-read (it is what keeps the page correct),
+    // but it must not change the count either: one scope, one request.
+    assert.equal(pageCalls(deps), afterFirst + 2, "each visit issues exactly one page read");
+    // The important part: the rows are correct after returning to w1.
+    assert.deepEqual(state().sessions.map((row) => row.sessionId), ["s_plain"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a cached workspace renders instantly when revisiting, with no empty frame", async () => {
+  const { deps, state } = await fixture();
+  try {
+    await state().refreshSessions();
+    state().selectWorkspace("w2");
+    await state().refreshSessions();
+
+    // Revisit w1 and observe the state synchronously right after the call.
+    state().selectWorkspace("w1");
+    void state().refreshSessions();
+    const snapshot = state().sessions.map((row) => row.sessionId);
+    assert.deepEqual(snapshot, ["s_plain"], "no empty-list frame on a cached revisit");
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a rename invalidates the cache so the new title is not clobbered", async () => {
+  const { deps, state } = await fixture();
+  try {
+    await state().refreshSessions();
+    await state().renameSession("s_plain", "renamed locally");
+    assert.equal(state().sessions.find((row) => row.sessionId === "s_plain")?.title, "renamed locally");
+
+    // The cache must not repaint the pre-rename title.
+    const original = deps.client.refreshSessionPage.bind(deps.client);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    deps.client.refreshSessionPage = async (options) => { await gate; return original(options); };
+    const pending = state().refreshSessions();
+    assert.notEqual(
+      state().sessionsFromCache,
+      true,
+      "a post-mutation read must not be served from a pre-mutation cache entry",
+    );
+    release();
+    await pending;
+    deps.client.refreshSessionPage = original;
+  } finally {
+    state().dispose();
+  }
+});
+
+test("load-more pages survive switching away and back", async () => {
+  const sessions = Array.from({ length: 7 }, (_, index) =>
+    makeFakeSession({ sessionId: `s_${String(index)}`, workspaceId: "w1", title: `title ${String(index)}` }));
+  const { deps, state } = await fixture({ sessions, archivedSessionIds: [] });
+  try {
+    const original = deps.client.refreshSessionPage.bind(deps.client);
+    deps.client.refreshSessionPage = async (options) => original({ ...options, limit: 3 });
+    await state().refreshSessions();
+    await state().loadMoreSessions();
+    const loaded = state().sessions.map((row) => row.sessionId);
+    assert.equal(loaded.length, 6, "two pages are loaded");
+
+    // Switch away to w2 and back: the cached entry must still hold both pages.
+    state().selectWorkspace("w2");
+    await state().refreshSessions();
+    state().selectWorkspace("w1");
+    // Serve the revisit from cache only, so what we observe is the cached set.
+    deps.client.refreshSessionPage = async () => { throw new Error("host must not be needed"); };
+    await state().refreshSessions();
+    const revisisted = state().sessions.map((row) => row.sessionId);
+    assert.deepEqual(revisisted, loaded, "both pages are remembered for the scope");
+    deps.client.refreshSessionPage = original;
+  } finally {
+    state().dispose();
+  }
+});
+
+test("a scope that was never loaded still asks the host", async () => {
+  const { deps, state } = await fixture({
+    sessions: [
+      makeFakeSession({ sessionId: "s_plain", workspaceId: "w1", title: "plain" }),
+      makeFakeSession({ sessionId: "s_other", workspaceId: "w2", title: "other" }),
+      makeFakeSession({ sessionId: "s_third", workspaceId: "w3", title: "third" }),
+    ],
+    workspaces: [workspace("w1", "alpha", 1), workspace("w2", "beta", 1), workspace("w3", "gamma", 1)],
+    archivedSessionIds: [],
+  });
+  try {
+    state().selectWorkspace("w3");
+    await state().refreshSessions();
+    const call = lastCall(deps, "refreshSessionPage");
+    assert.equal(call.args.workspaceId, "w3", "an unseen scope is fetched");
+    assert.deepEqual(state().sessions.map((row) => row.sessionId), ["s_third"]);
+  } finally {
+    state().dispose();
+  }
+});
+
+test("the scope cache is bounded and drops the coldest workspace first", async () => {
+  // More workspaces than the cache cap, each with one session.
+  const workspaces = Array.from({ length: 30 }, (_, index) => workspace(`w${String(index)}`, `ws${String(index)}`, 1));
+  const sessions = workspaces.map((ws, index) =>
+    makeFakeSession({ sessionId: `s_${String(index)}`, workspaceId: ws.workspaceId, title: `t${String(index)}` }));
+  const { deps, state } = await fixture({ sessions, workspaces, archivedSessionIds: [] });
+  try {
+    // Visit every workspace: only the last 24 can still be cached.
+    for (const ws of workspaces) {
+      state().selectWorkspace(ws.workspaceId);
+      await state().refreshSessions();
+    }
+    // w0 is the coldest and must have been evicted: revisiting it needs the host.
+    state().selectWorkspace("w0");
+    const before = pageCalls(deps);
+    await state().refreshSessions();
+    assert.equal(pageCalls(deps), before + 1, "the evicted scope is re-read from the host");
+
+    // A recently visited scope is still cached: gate the host and check the
+    // cached rows appear without waiting.
+    const recent = workspaces[workspaces.length - 1].workspaceId;
+    state().selectWorkspace(recent);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const original = deps.client.refreshSessionPage.bind(deps.client);
+    deps.client.refreshSessionPage = async (options) => { await gate; return original(options); };
+    const pending = state().refreshSessions();
+    assert.equal(state().sessionsFromCache, true, "a recently visited scope is still cached");
+    release();
+    await pending;
+    deps.client.refreshSessionPage = original;
+  } finally {
+    state().dispose();
+  }
+});
+

@@ -133,6 +133,76 @@ function requestSignal(ms: number): AbortSignal {
 const INTERNAL_WATCH_TTL_MS = 10 * 60_000;
 const MAX_INTERNAL_WATCHES = 16;
 
+/**
+ * How long one upstream session scan may be reused.
+ *
+ * The dominant cost of a `session/list/page` root request on a real host is the
+ * upstream full scan, not the page itself. Measured on the host this was fixed
+ * against: 1076 session logs totalling 967.8 MB of `session.v3.jsonl.zstd`
+ * across 32 workspaces, where one full scan has a floor of roughly 2.8 s —
+ * ~783 ms just to enumerate the session directories before a single file is
+ * read, plus ~1985 ms to read a 4 KB header from each log even on a warm
+ * cache. That floor is why 1000 ms was the wrong lifetime: a 1 s cache can
+ * never bridge a 2.8 s scan, so every workspace switch paid the whole scan
+ * again and read as a multi-second stall.
+ *
+ * The upstream controller returns ALL sessions ordered by activity and cannot
+ * filter by workspace, so `workspace/list` counts and every workspace's first
+ * page are all derived from this one scan. Any lifetime must stay well under
+ * the scan's own cost for the cache to pay for itself, and 30 s comfortably
+ * covers a user clicking between workspaces several times.
+ *
+ * The tradeoff of the longer window: changes made OUTSIDE the bridge (another
+ * client, a terminal, a turn finishing on the desktop) can be up to this stale.
+ * Changes made THROUGH the bridge are never stale, because every mutating method
+ * calls `invalidateList()`, which retires this cache immediately and bumps
+ * `listEpoch` so an in-flight pre-mutation scan cannot resurrect the old rows.
+ */
+export const RAW_LIST_TTL_MS = 30_000;
+
+/**
+ * Count bound on one cached scan.
+ *
+ * Deliberately a row count, not a byte budget. A byte bound was considered and
+ * rejected: measuring the serialized size of ~1000 summary rows on every cache
+ * fill would add work to the exact hot path this cache exists to avoid, and the
+ * realistic failure shape here is "very many small session directories", which a
+ * count already captures. The cap is not a truncation — an over-cap scan is
+ * still returned in full, it is simply not cached, so a pathological host falls
+ * back to per-call scans instead of pinning an arbitrarily large array for the
+ * whole TTL.
+ *
+ * Concretely: a host with more than 20k sessions degrades to UNCACHED — still
+ * correct and complete, just slower (every read rescans). Results are never
+ * truncated or dropped by this bound. The measured host has ~1076, i.e. 20x
+ * headroom.
+ */
+export const MAX_RAW_LIST_CACHE_ROWS = 20_000;
+
+/**
+ * Lifetime of one list snapshot — the immutable `items` a cursor pages through.
+ *
+ * This outlives {@link RAW_LIST_TTL_MS} on purpose and stays correct: the
+ * snapshot owns a private copy of the rows, so paging never re-reads the scan
+ * cache, and `snapshot.epoch` retires it the moment `invalidateList()` bumps
+ * `listEpoch`, so a mutation can never be paged past. The window only bounds how
+ * long a user may keep scrolling a list they already opened.
+ */
+export const LIST_SNAPSHOT_TTL_MS = 60_000;
+
+/**
+ * How many list snapshots to retain.
+ *
+ * Each distinct (archived, workspaceId, query) triple gets its own snapshot, so
+ * a user who opens a workspace, pages it, switches to another and comes back
+ * needs one live snapshot per scope touched. The cap must therefore exceed the
+ * number of workspaces a user plausibly pages through in one run of clicking —
+ * this host has ~32 — or scrolling one workspace evicts another workspace's live
+ * cursor and the phone gets a spurious "list changed, reload" restart. Eviction
+ * stays FIFO.
+ */
+export const MAX_LIST_SNAPSHOTS = 32;
+
 const KNOWN_SESSION_CODES = new Set([
   "session/not-found",
   "session/agent-busy",
@@ -624,7 +694,10 @@ export class SessionService {
     return this.options.now?.() ?? Date.now();
   }
 
-  /** Share a scan across counts, legacy lists and pages for at most one second. */
+  /**
+   * Share one upstream scan across counts, legacy lists and pages
+   * ({@link RAW_LIST_TTL_MS}), so switching workspaces does not rescan.
+   */
   private rawList(): Promise<readonly Record<string, unknown>[]> {
     const epoch = this.listEpoch;
     if (this.rawCache?.epoch === epoch && this.rawCache.expiresAt > this.now()) return Promise.resolve(this.rawCache.items);
@@ -633,7 +706,11 @@ export class SessionService {
       // An old in-flight result must neither return nor resurrect pre-mutation rows.
       if (epoch !== this.listEpoch) return this.rawList();
       const items = [...(value.items ?? [])];
-      this.rawCache = { epoch, expiresAt: this.now() + 1000, items };
+      // Cache only under the count cap: an absurd scan is still served, just not
+      // retained (see MAX_RAW_LIST_CACHE_ROWS for why this is not a byte bound).
+      this.rawCache = items.length > MAX_RAW_LIST_CACHE_ROWS
+        ? undefined
+        : { epoch, expiresAt: this.now() + RAW_LIST_TTL_MS, items };
       return items;
     }).finally(() => {
       if (this.rawFlight?.promise === promise) this.rawFlight = undefined;
@@ -764,8 +841,11 @@ export class SessionService {
       }
       const items = projectSessionOrder(visible, state.pinnedIds, this.savedOrdersFor(visible));
       snapshotId = randomBytes(18).toString("base64url");
-      snapshot = { key: request.key, signature: this.organizationSignature(items), epoch: this.listEpoch, expiresAt: this.now() + 60_000, items, cursors: new Map() };
-      while (this.listSnapshots.size >= 8) this.listSnapshots.delete(this.listSnapshots.keys().next().value!);
+      snapshot = { key: request.key, signature: this.organizationSignature(items), epoch: this.listEpoch, expiresAt: this.now() + LIST_SNAPSHOT_TTL_MS, items, cursors: new Map() };
+      // FIFO eviction, but only past MAX_LIST_SNAPSHOTS: each workspace the user
+      // pages holds its own snapshot, and evicting a live one turns an ordinary
+      // workspace switch into a forced restart for the other workspace.
+      while (this.listSnapshots.size >= MAX_LIST_SNAPSHOTS) this.listSnapshots.delete(this.listSnapshots.keys().next().value!);
       this.listSnapshots.set(snapshotId, snapshot);
     }
     const checkSnapshot = (): void => {

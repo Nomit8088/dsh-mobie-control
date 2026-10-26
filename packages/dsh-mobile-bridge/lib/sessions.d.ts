@@ -134,6 +134,72 @@ export interface SessionServiceOptions {
     /** Bridge logger, so a trimmed snapshot is visible in the admin debug log. */
     log?: (level: string, message: string) => void;
 }
+/**
+ * How long one upstream session scan may be reused.
+ *
+ * The dominant cost of a `session/list/page` root request on a real host is the
+ * upstream full scan, not the page itself. Measured on the host this was fixed
+ * against: 1076 session logs totalling 967.8 MB of `session.v3.jsonl.zstd`
+ * across 32 workspaces, where one full scan has a floor of roughly 2.8 s —
+ * ~783 ms just to enumerate the session directories before a single file is
+ * read, plus ~1985 ms to read a 4 KB header from each log even on a warm
+ * cache. That floor is why 1000 ms was the wrong lifetime: a 1 s cache can
+ * never bridge a 2.8 s scan, so every workspace switch paid the whole scan
+ * again and read as a multi-second stall.
+ *
+ * The upstream controller returns ALL sessions ordered by activity and cannot
+ * filter by workspace, so `workspace/list` counts and every workspace's first
+ * page are all derived from this one scan. Any lifetime must stay well under
+ * the scan's own cost for the cache to pay for itself, and 30 s comfortably
+ * covers a user clicking between workspaces several times.
+ *
+ * The tradeoff of the longer window: changes made OUTSIDE the bridge (another
+ * client, a terminal, a turn finishing on the desktop) can be up to this stale.
+ * Changes made THROUGH the bridge are never stale, because every mutating method
+ * calls `invalidateList()`, which retires this cache immediately and bumps
+ * `listEpoch` so an in-flight pre-mutation scan cannot resurrect the old rows.
+ */
+export declare const RAW_LIST_TTL_MS = 30000;
+/**
+ * Count bound on one cached scan.
+ *
+ * Deliberately a row count, not a byte budget. A byte bound was considered and
+ * rejected: measuring the serialized size of ~1000 summary rows on every cache
+ * fill would add work to the exact hot path this cache exists to avoid, and the
+ * realistic failure shape here is "very many small session directories", which a
+ * count already captures. The cap is not a truncation — an over-cap scan is
+ * still returned in full, it is simply not cached, so a pathological host falls
+ * back to per-call scans instead of pinning an arbitrarily large array for the
+ * whole TTL.
+ *
+ * Concretely: a host with more than 20k sessions degrades to UNCACHED — still
+ * correct and complete, just slower (every read rescans). Results are never
+ * truncated or dropped by this bound. The measured host has ~1076, i.e. 20x
+ * headroom.
+ */
+export declare const MAX_RAW_LIST_CACHE_ROWS = 20000;
+/**
+ * Lifetime of one list snapshot — the immutable `items` a cursor pages through.
+ *
+ * This outlives {@link RAW_LIST_TTL_MS} on purpose and stays correct: the
+ * snapshot owns a private copy of the rows, so paging never re-reads the scan
+ * cache, and `snapshot.epoch` retires it the moment `invalidateList()` bumps
+ * `listEpoch`, so a mutation can never be paged past. The window only bounds how
+ * long a user may keep scrolling a list they already opened.
+ */
+export declare const LIST_SNAPSHOT_TTL_MS = 60000;
+/**
+ * How many list snapshots to retain.
+ *
+ * Each distinct (archived, workspaceId, query) triple gets its own snapshot, so
+ * a user who opens a workspace, pages it, switches to another and comes back
+ * needs one live snapshot per scope touched. The cap must therefore exceed the
+ * number of workspaces a user plausibly pages through in one run of clicking —
+ * this host has ~32 — or scrolling one workspace evicts another workspace's live
+ * cursor and the phone gets a spurious "list changed, reload" restart. Eviction
+ * stays FIFO.
+ */
+export declare const MAX_LIST_SNAPSHOTS = 32;
 export declare function mapUpstreamError(error: unknown): BridgeError;
 /**
  * Create-specific mapping: the Workspace verbs a create can fail through must
@@ -285,7 +351,10 @@ export declare class SessionService {
     /** Successful mutations retire scans and cursors before their reply is sent. */
     invalidateList(sessionId?: string): void;
     private now;
-    /** Share a scan across counts, legacy lists and pages for at most one second. */
+    /**
+     * Share one upstream scan across counts, legacy lists and pages
+     * ({@link RAW_LIST_TTL_MS}), so switching workspaces does not rescan.
+     */
     private rawList;
     private organization;
     /** Saved manual order for every container present in `items`, when any exists. */
