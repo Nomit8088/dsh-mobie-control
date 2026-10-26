@@ -12,14 +12,14 @@ export const SONG_SLIDE_PX = 16;
 export const SONG_VERSES = [
   ["let me go 🎶", "let me write 🎶"],
   ["let me think 🎶", "let me sing 🎶"],
-  ["哼着小曲想一想 ♪", "灵感马上就靠岸 ♫"],
-  ["一边想呀一边唱 ♪", "答案慢慢有形状 ♫"],
-  ["小鲸鱼呀游呀游 ♪", "捎个灵感就回头 ♫"],
-  ["代码一行又一行 ♪", "小曲轻轻接着唱 ♫"],
-  ["捡颗星星当音符 ♪", "串起脑海小思路 ♫"],
-  ["啦啦啦，想到了 ♪", "再把细节对一对 ♫"],
-  ["思路绕个小小弯 ♪", "哼着歌儿找答案 ♫"],
-  ["键盘滴答打个拍 ♪", "小鲸带着灵感来 ♫"],
+  ["hum a tune ♪", "a thought in bloom ♫"],
+  ["think it through ♪", "a song for you ♫"],
+  ["little whale ♪", "ready to sail ♫"],
+  ["line by line ♪", "we'll make it shine ♫"],
+  ["catch a star ♪", "here we are ♫"],
+  ["la la la ♪", "aha, there we are ♫"],
+  ["round we go ♪", "let ideas flow ♫"],
+  ["tap tap tap ♪", "a tiny code rap ♫"],
 ] as const;
 export const SONG_LINES = SONG_VERSES[0];
 export const SONG_COLORS = { bubble: "#1C1C1F", border: "#3F3F46", text: "#F4F4F5" } as const;
