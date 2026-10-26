@@ -6,6 +6,58 @@
 
 ---
 
+## 2026-10-26 · 工作区/会话加载优化：按工作区分页 + 重连归档同步 + 冷会话标题恢复
+
+- 触发：用户反馈「工作区多的电脑 App 加载慢」与「很多已归档会话显示为未命名会话」。
+- **列表改为按工作区分页**：新增可选能力 `session/list/page`，参数 `{archived?, workspaceId?,
+  query?, cursor?, limit?}`，返回 `{items,total,hasMore,nextCursor?,titlesPending?}`；
+  `limit` 默认 50 / 上限 100，游标绑定作用域且 60s 过期，失效返回 `details.restart:true`。
+  旧 `session/list` 完全保持兼容，手机在新宿主上自动使用分页。
+- **不再为拿工作区数量重复扫描全部会话**：`workspace/list` 与会话列表共享同一次上游读取
+  （在途合并 + 1 秒缓存 + epoch 失效）；归档/置顶判定由数组 `includes()` 改为 `Set`。
+- **修复重连后归档会话残留（本次用户可见缺陷）**：store 在 ready 时不再因「已有行」跳过同步，
+  而是先读工作区、再按当前工作域重读列表；工作区返回的权威归档集合会立即重投影已加载行。
+  用真实 `AppClient` 联调反向验证：修复前残留、修复后移除。
+- **新增冷会话标题恢复**：历史会话没有投影缓存时（本机实测 331/572 个归档会话），bridge 只读
+  `sessionPersistence` 扫描日志末尾取最新标题，并发 2、200ms 等待预算、结果持久化到
+  `session-summaries.json`；绝不激活 Agent，也不影响列表可用性。
+- **搜索与计数修正**：搜索改为主机侧检索（不再只搜已加载页）；工作区计数改用主机 `sessionCount`，
+  不再由分页行数推算；列表计数改为「已显示 N / 总数」。
+- 验证：`tsc`（根 + mobile）= 0；bridge 284/284、protocol 29/29、gateway 70/70；
+  会话列表相关 mobile 113/113；移动端全量仅 2 项既存失败（与本轮无关，已隔离证明）。
+  真机与 bridge `lib/` 重建 ⏳。详见 `docs/handoff/2026-10-26-session-list-scaling.md`。
+
+---
+
+## 2026-10-26 · 发布 Cetus 0.5.1（versionCode 6）
+
+- 版本：`0.5.1` / **versionCode 6**（上一版 0.5.0 / vc5）。清单按「**严格更高** versionCode 判定，
+  必须递增。
+- 内容：本次提交两条 ——
+  - `perf(sessions)`：会话列表按工作区分页 + 重连归档同步修复 + 冷会话标题恢复
+    （详见上一条）；
+  - `feat(mobile)`：交付物卡片视觉对齐 DSH Web（折叠角类型徽标）+ 预览 `this` 绑定修复。
+- 构建：`:app:assembleRelease`；版本号来自 `app.json`（`0.5.1` / vc6），
+  `expo prebuild` 重新生成 `android/` 后由 `build.gradle` 派生，**不手改** `build.gradle`。
+- 签名：沿用同一把 release key（`dsh-mobile-release.keystore`），支持原地覆盖升级，
+  无需卸载重装、不需重新配对。
+- 发布：`tools/release/publish.mjs`（`aapt2` 读真实 versionCode + sha256 + 离线签名）→
+  `tools/release/upload.mjs` 走网关 loopback 管理面 `stage` → `activate`。
+- 手机操作：设置 → 应用更新 → 检查更新 → 下载 → 系统安装器确认 → 覆盖安装。
+
+---
+
+
+## 2026-10-26 · 移动端交付物卡片视觉对齐 DSH Web 端与预览 this 绑定修复
+
+- **卡片布局与类型徽标（Web 视觉对齐）**：
+  - 修复 `DeliverableCard` 原 `alignSelf: "flex-start"` 导致的 Yoga 测量塌陷（宽度被压缩至约 70dp 且文件名完全不可见的问题），改为 `alignSelf: "stretch"` 并为文本容器补充 `minWidth: 0`。
+  - 新增 `DeliverableTypeBadge` 徽标组件：对齐 DSH Web 交付物卡片设计，呈现带右上角折角造型的彩色文件类型小卡片，居中大写展示扩展名（如 Markdown 显示为蓝色 `MD` 徽标），文件名加粗，副标题展示描述或文件类型。
+- **修复预览 `requireConnection` 异常**：
+  - 修复 `FilePreviewScreen` 中解构 `client.fileStat` / `client.fileRead` 导致的 `this` 丢失（运行时抛出 `Cannot read property 'requireConnection' of undefined`），改为直接调用实例方法保证 RPC 连通。
+
+---
+
 ## 2026-10-26 · 开屏头像唱歌动效与原生启动交接
 
 - 头像在黑色舞台上轻弹入场，保留呼吸、眨眼，并增加 4dp 悬浮与 ±2.5° 歪头；复用现有头像素材。
