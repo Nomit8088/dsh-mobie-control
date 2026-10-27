@@ -1,4 +1,5 @@
 /** Shared offline/model skills. Device reads and writes retain the executor's policy gates. */
+import { CONTROL_SKILLS, type LocalControlContext } from "./control-skills.ts";
 
 export interface SkillFieldSpec {
   type: "string" | "number" | "integer" | "boolean";
@@ -10,6 +11,8 @@ export type SkillRisk = "read" | "write-local" | "external";
 export interface SkillFileRoot { path: string; displayName?: string; writable?: boolean }
 
 export interface SkillContext {
+  /** Created by LocalTaskOwnerController, never assembled from model arguments. */
+  control?: LocalControlContext;
   mediaRecent?(limit: number, days?: number): Promise<Array<Record<string, unknown>>>;
   /** Opens an editor; does not prove that the user saved or sent anything. */
   openCalendarDraft?(title: string, beginMs?: number, endMs?: number, note?: string): Promise<boolean>;
@@ -31,6 +34,8 @@ export interface DeviceSkill {
   risk: SkillRisk;
   /** The executor owns the physical confirmation; the model loop must not ask twice. */
   selfConfirming?: boolean;
+  /** Calls the shared phone control service instead of the legacy generic confirmation. */
+  policyManaged?: boolean;
   fields: Record<string, SkillFieldSpec>;
   summarize(args: Record<string, unknown>): string;
   execute(args: Record<string, unknown>, context: SkillContext, signal?: AbortSignal): Promise<unknown>;
@@ -245,6 +250,7 @@ const SUPPORT_METHODS: Record<string, keyof SkillContext> = {
 };
 /** Only advertise callable capabilities; permissions remain checked at execution. */
 export function availableSkills(context: SkillContext): readonly DeviceSkill[] {
+  if (context.control) return CONTROL_SKILLS;
   return T0_SKILLS.filter((skill) => typeof context[SUPPORT_METHODS[skill.id]!] === "function");
 }
 

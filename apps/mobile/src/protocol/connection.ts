@@ -22,6 +22,10 @@
  */
 import {
   DEFAULT_LIMITS,
+  CAP_DEVICE_CONTROL_V2,
+  parseDeviceControlRequest,
+  type DeviceControlEventFrame,
+  type DeviceControlMethod,
   MAX_INBOUND_FRAME_BYTES,
   PROTOCOL_VERSION,
   authProofContext,
@@ -172,6 +176,8 @@ export interface ConnectionCallbacks {
    * {@link MobileProtocolConnection.sendDeviceResult} exactly once.
    */
   onDeviceCall?: (args: DeviceToolCallArgs, respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void) => void;
+  /** Control v2 is dispatched only after explicit bilateral negotiation. */
+  onDeviceControl?: (method: DeviceControlMethod, args: Record<string, unknown>, respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void) => void;
   /** Best-effort cancellation of an in-flight device call (§5.12). */
   onDeviceCancel?: (callId: string, reason?: string) => void;
 }
@@ -185,6 +191,8 @@ export interface ConnectionOptions {
   appName?: string;
   /** Capabilities required by the client (defaults to DEFAULT_CLIENT_CAPS). */
   caps?: readonly string[];
+  /** Optional extensions offered only when the authenticated host challenge advertises them. */
+  optionalCaps?: readonly string[];
   callbacks?: ConnectionCallbacks;
   logger?: (line: string) => void;
   now?: () => number;
@@ -320,6 +328,7 @@ export class ProtocolConnection {
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly requestedCaps: readonly string[];
+  private offeredCaps: readonly string[] = [];
   private readonly handshakeTimeoutMs: number;
 
   private identity: DeviceIdentity | undefined;
@@ -678,6 +687,10 @@ export class ProtocolConnection {
     const helloProof = await this.crypto.signText(
       authProofContext(challenge.nonce, this.binding.hostId, identity.deviceId, this.binding.bindingId, authEpoch),
     );
+    this.offeredCaps = [...new Set([
+      ...this.requestedCaps,
+      ...(this.options.optionalCaps ?? []).filter((cap) => challenge.caps?.includes(cap)),
+    ])];
     const hello: HelloFrame = {
       t: "hello",
       v: PROTOCOL_VERSION,
@@ -692,7 +705,7 @@ export class ProtocolConnection {
         version: this.options.appVersion,
         platform: this.options.platform,
       },
-      caps: [...this.requestedCaps],
+      caps: [...this.offeredCaps],
     };
     this.challengeReceived = true;
     try {
@@ -719,7 +732,7 @@ export class ProtocolConnection {
     this.helloOk = frame;
     this.limitsValue = normalizeLimits(frame.limits);
     const serverCaps = new Set(frame.caps);
-    this.negotiatedCaps = this.requestedCaps.filter((cap) => serverCaps.has(cap));
+    this.negotiatedCaps = this.offeredCaps.filter((cap) => serverCaps.has(cap));
     this.state = "ready";
     this.clearHandshakeTimer();
     const handshake = this.handshake;
@@ -833,7 +846,7 @@ export class ProtocolConnection {
   // Socket lifecycle
   // -------------------------------------------------------------------------
 
-  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | ResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | { t: "ping"; at: number }): void {
+  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | ResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame | { t: "ping"; at: number }): void {
     const socket = this.socket;
     if (socket === undefined || this.state === "closed") {
       throw new ClientProtocolError("transport/closed", "connection is not open", { retryable: true });
@@ -857,7 +870,33 @@ export class ProtocolConnection {
       this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: "protocol/not-authenticated", message: "device req before ready", retryable: false } });
       return;
     }
+    if (frame.method.startsWith("device/control/")) {
+      const respond = (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }): void => {
+        try {
+          this.sendFrame(outcome.ok
+            ? { t: "res", id: frame.id, ok: true, value: outcome.value ?? {} }
+            : { t: "res", id: frame.id, ok: false, error: { code: outcome.code, message: outcome.message ?? outcome.code, retryable: false } });
+        } catch { this.log("control response connection unavailable"); }
+      };
+      try {
+        const request = parseDeviceControlRequest(frame, this.negotiatedCaps);
+        if (!this.callbacks.onDeviceControl) {
+          respond({ ok: false, code: "device/unavailable", message: "手机控制内核未启用" });
+          return;
+        }
+        this.callbacks.onDeviceControl(request.method, request.args as Record<string, unknown>, respond);
+      } catch (error) {
+        const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "protocol/args-invalid";
+        respond({ ok: false, code, message: errorText(error) });
+      }
+      return;
+    }
     if (frame.method === "device/tool/call") {
+      // A v2 source must not retain a second path through the old global grants.
+      if (this.negotiatedCaps.includes(CAP_DEVICE_CONTROL_V2)) {
+        this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: "device/permission-denied", message: "此连接的设备访问必须使用来源任务授权", retryable: false } });
+        return;
+      }
       const raw = frame.args as Record<string, unknown>;
       if (!isNonEmptyString(raw.callId) || !isNonEmptyString(raw.tool)) {
         this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: "protocol/args-invalid", message: "callId and tool are required", retryable: false } });
@@ -895,6 +934,12 @@ export class ProtocolConnection {
       return;
     }
     this.sendFrame({ t: "res", id: frame.id, ok: false, error: { code: "protocol/unknown-method", message: "unsupported device method " + frame.method, retryable: false } });
+  }
+
+  /** Events remain tied to this authenticated socket and its task generation. */
+  sendDeviceControlEvent(frame: DeviceControlEventFrame): void {
+    if (!this.negotiatedCaps.includes(CAP_DEVICE_CONTROL_V2)) return;
+    this.sendFrame(frame);
   }
 
   /** Final outcome of one dispatched device call; exactly once per callId. */

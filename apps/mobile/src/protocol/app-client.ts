@@ -16,6 +16,9 @@
 import {
   CAP_ATTACHMENT,
   CAP_DEVICE,
+  CAP_DEVICE_CONTROL_V2,
+  CAP_SESSION_QUEUE,
+  type DeviceControlMethod,
   b64urlEncode,
   base64Encode,
   type AnswerValue,
@@ -50,6 +53,7 @@ import {
   type ProjectionValue,
   type WorkspaceListValue,
 } from "@dsh-mobile/protocol";
+import type { DeviceControlRuntime, ControlConnectionRuntime } from "../contracts/control-runtime.ts";
 import type { AttachmentLimits } from "../attachments/types.ts";
 import {
   ATTACHMENT_TOO_LARGE_TEXT,
@@ -81,6 +85,13 @@ import {
   type CloseInfo,
 } from "./errors.ts";
 import { issueGatewaySession, listGatewayHosts, type GatewaySession } from "./gateway-auth.ts";
+
+interface ControlConnectionEntry {
+  closed: boolean;
+  pending: Promise<ControlConnectionRuntime>;
+  runtime?: ControlConnectionRuntime;
+  unsubscribe?: () => void;
+}
 
 type TimerHandle = ReturnType<typeof setTimeout>;
 
@@ -195,6 +206,9 @@ export class AppClientImpl implements AppClient {
   private phaseValue: ConnectionPhase = { kind: "offline" };
   private connection: ProtocolConnection | null = null;
   private connectionToken = 0;
+  /** Bootstrap owns the adapter; model arguments never supply the caller identity. */
+  deviceControlRuntime: DeviceControlRuntime | null = null;
+  private readonly controlConnections = new Map<ProtocolConnection, ControlConnectionEntry>();
   private attemptInFlight = false;
   private stopped = true;
   private foreground = true;
@@ -404,6 +418,7 @@ export class AppClientImpl implements AppClient {
   /** Detach the current connection so its callbacks become stale. */
   private teardownConnection(reason: string): ProtocolConnection | null {
     const connection = this.connection;
+    if (connection) this.endControlConnection(connection);
     this.deviceExecutor?.cancelAll?.();
     this.connection = null;
     this.connectionToken += 1;
@@ -668,6 +683,7 @@ export class AppClientImpl implements AppClient {
       binding: host,
       platform: this.options.platform,
       appVersion: this.options.appVersion,
+      ...(this.deviceControlRuntime ? { optionalCaps: [CAP_DEVICE_CONTROL_V2] } : {}),
       ...(this.options.logger === undefined ? {} : { logger: this.options.logger }),
       now: this.now,
       transportKind,
@@ -687,6 +703,12 @@ export class AppClientImpl implements AppClient {
         onInteractionClosed: (frame) => this.handleInteractionClosed(connection, frame),
         onBindingRevoked: (frame) => this.handleBindingRevoked(connection, frame),
         onDeviceCall: (args, respond) => this.handleDeviceCall(connection, args, respond),
+        onDeviceControl: (method, args, respond) => {
+          void this.handleDeviceControl(connection, method, args).then(
+            (value) => respond({ ok: true, value }),
+            (error: unknown) => respond({ ok: false, code: typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "device/unavailable", message: errorText(error) }),
+          );
+        },
         onDeviceCancel: (callId) => { if (!this.isStale(connection)) this.deviceExecutor?.cancel(callId); },
         onBye: (frame) => this.handleBye(connection, frame),
         onResyncRequired: (sessionId, reason) => this.handleResyncRequired(connection, sessionId, reason),
@@ -725,6 +747,7 @@ export class AppClientImpl implements AppClient {
       );
       return hello;
     } catch (error) {
+      this.endControlConnection(connection);
       if (this.connection === connection) this.connection = null;
       connection.close();
       throw this.normalizeError(error, connection.closeInfo);
@@ -790,6 +813,7 @@ export class AppClientImpl implements AppClient {
 
   private handleConnectionClosed(connection: ProtocolConnection, token: number, info: CloseInfo): void {
     if (this.connection !== connection || token !== this.connectionToken) return;
+    this.endControlConnection(connection);
     this.deviceExecutor?.cancelAll?.();
     this.connection = null;
     this.attemptInFlight = false;
@@ -829,6 +853,7 @@ export class AppClientImpl implements AppClient {
   }
 
   private handleRevoked(info: CloseInfo): void {
+    if (this.connection) this.endControlConnection(this.connection);
     this.deviceExecutor?.cancelAll?.();
     this.stopped = true;
     this.reconnectingValue = false;
@@ -841,6 +866,7 @@ export class AppClientImpl implements AppClient {
   }
 
   private handleRepairRequired(code: string, message: string): void {
+    if (this.connection) this.endControlConnection(this.connection);
     this.deviceExecutor?.cancelAll?.();
     this.stopped = true;
     this.reconnectingValue = false;
@@ -852,6 +878,7 @@ export class AppClientImpl implements AppClient {
   }
 
   private handleFatal(code: string, message: string): void {
+    if (this.connection) this.endControlConnection(this.connection);
     this.deviceExecutor?.cancelAll?.();
     this.stopped = true;
     this.reconnectingValue = false;
@@ -938,6 +965,7 @@ export class AppClientImpl implements AppClient {
 
   private handleBye(connection: ProtocolConnection, frame: ByeFrame): void {
     if (this.isStale(connection)) return;
+    this.endControlConnection(connection);
     this.emit(() => this.events.onBye?.(frame));
   }
 
@@ -1331,6 +1359,18 @@ export class AppClientImpl implements AppClient {
     return this.requireCapability("session/projections").rpc("session/projections", { sessionId });
   }
 
+  /**
+   * Pending-inbox mutation (protocol §5.13).
+   *
+   * Gated on `session/queue` so a host that never advertised the verb is refused
+   * locally instead of answering `protocol/unknown-method`. Never auto-retried:
+   * the host commits the mutation durably, and a blind retry of a `steer` could
+   * interrupt a turn that already moved on.
+   */
+  async updateSessionQueue(args: MethodArgsMap["session/queue/update"]): Promise<MethodValueMap["session/queue/update"]> {
+    return this.requireCapability(CAP_SESSION_QUEUE).rpc("session/queue/update", args);
+  }
+
   private activityConnection(capability: string): ProtocolConnection {
     const connection = this.requireConnection();
     if (!connection.hello?.caps.includes(capability)) {
@@ -1378,6 +1418,64 @@ export class AppClientImpl implements AppClient {
    */
   deviceExecutor: { handle(args: { callId: string; tool: string; args: Record<string, unknown>; deadlineMs?: number }, respond: (outcome: { ok: true; value?: unknown } | { ok: false; code: string; message?: string }) => void, sink?: { sendDeviceResult(input: { callId: string; ok: boolean; value?: unknown; error?: { code: string; message?: string; retryable?: boolean }; durationMs?: number }): void }): Promise<void>; cancel(callId: string): void; cancelAll?(): void; toolStates(): Promise<Array<{ id: string; v: number; state: "granted" | "partial" | "denied" | "unavailable" | "unsupported"; granted?: string[] }>> } | null = null;
 
+  private async handleDeviceControl(connection: ProtocolConnection, method: DeviceControlMethod, args: Record<string, unknown>): Promise<unknown> {
+    if (this.isStale(connection) || !connection.isReady || !connection.caps.includes(CAP_DEVICE_CONTROL_V2)) {
+      throw new ClientProtocolError("device/offline", "控制请求所属连接已结束或未协商", { retryable: false });
+    }
+    const adapter = this.deviceControlRuntime;
+    const host = this.currentHostValue;
+    const hello = connection.hello;
+    if (!adapter || !host || !hello) throw new ClientProtocolError("device/unavailable", "控制内核不可用", { retryable: false });
+    let entry = this.controlConnections.get(connection);
+    if (!entry) {
+      const token = this.connectionToken;
+      const next: ControlConnectionEntry = {
+        closed: false,
+        pending: Promise.resolve().then(async () => {
+          const identity = await this.options.crypto.ensureIdentity();
+          if (next.closed || this.isStale(connection)) throw new ClientProtocolError("device/offline", "连接已结束", { retryable: false });
+          const runtime = await adapter.connect({
+            sourceId: "host:" + host.hostId + ":" + host.bindingId,
+            hostId: host.hostId, bindingId: host.bindingId,
+            hostBootId: hello.hostBootId,
+            connectionId: hello.hostBootId + ":" + hello.generation + ":" + token,
+            generation: hello.generation, deviceId: identity.deviceId,
+            authLeaseExpiresAt: Math.min(hello.binding.certificateExpiresAt, hello.binding.authLeaseExpiresAt ?? Number.MAX_SAFE_INTEGER),
+          });
+          next.runtime = runtime;
+          if (next.closed || this.isStale(connection)) {
+            await runtime.disconnect();
+            throw new ClientProtocolError("device/offline", "连接已结束", { retryable: false });
+          }
+          next.unsubscribe = runtime.subscribe((event) => {
+            if (next.closed || this.isStale(connection)) return;
+            try { connection.sendDeviceControlEvent(event); } catch { this.log("control event transport unavailable"); }
+          });
+          return runtime;
+        }),
+      };
+      entry = next;
+      this.controlConnections.set(connection, next);
+    }
+    const runtime = await entry.pending;
+    if (entry.closed || this.isStale(connection)) throw new ClientProtocolError("device/offline", "连接已结束", { retryable: false });
+    const result = await runtime.rpc(method, args);
+    if (entry.closed || this.isStale(connection)) throw new ClientProtocolError("device/offline", "结果所属连接已结束", { retryable: false });
+    return result;
+  }
+
+  private endControlConnection(connection: ProtocolConnection): void {
+    const entry = this.controlConnections.get(connection);
+    if (!entry || entry.closed) return;
+    entry.closed = true;
+    entry.unsubscribe?.();
+    this.controlConnections.delete(connection);
+    if (entry.runtime) {
+      try { void Promise.resolve(entry.runtime.disconnect()).catch(() => this.log("control cleanup failed")); }
+      catch { this.log("control cleanup failed"); }
+    }
+  }
+
   private handleDeviceCall(
     connection: ProtocolConnection,
     args: DeviceToolCallArgs,
@@ -1385,6 +1483,10 @@ export class AppClientImpl implements AppClient {
   ): void {
     if (this.isStale(connection)) {
       respond({ ok: false, code: "device/offline", message: "设备请求所属连接已结束" });
+      return;
+    }
+    if (this.deviceControlRuntime !== null) {
+      respond({ ok: false, code: "device/version-unsupported", message: "手机已启用按来源任务授权，请升级电脑端并使用 device-control/v2；旧的全局授权不能用于此调用" });
       return;
     }
     const executor = this.deviceExecutor;
@@ -1421,6 +1523,8 @@ export class AppClientImpl implements AppClient {
   }
 
   private async reportDeviceCapabilities(connection: ProtocolConnection): Promise<void> {
+    // v2 resource metadata is released only through its source-bound task view.
+    if (this.deviceControlRuntime !== null) return;
     const executor = this.deviceExecutor;
     if (executor === null) return;
     const caps = connection.hello?.caps;

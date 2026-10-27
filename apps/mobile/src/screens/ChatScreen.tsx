@@ -30,6 +30,7 @@ import {
 } from "../ui/codex/ChatMessageViews.tsx";
 import { DshSessionConfig } from "../ui/codex/DshControlPanel.tsx";
 import { SessionActivityPanel } from "../ui/codex/SessionActivityPanel.tsx";
+import { SessionQueuePanel } from "../ui/codex/SessionQueuePanel.tsx";
 import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
 import { CommandPicker } from "../ui/codex/CommandPicker.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
@@ -308,12 +309,26 @@ export function ChatScreen() {
           gap: metrics.space.sm,
         }}
       >
+        {/*
+          A real 44dp hit target (the same box every other screen's back button
+          uses — `ScreenScaffold.tsx`), not the bare chevron: this is the one
+          control that must stay reachable while a turn is generating, and a
+          ~19dp-wide target next to a status text is easy to miss on a phone.
+        */}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="返回会话列表"
+          accessibilityHint="退出会话并返回控制页"
           onPress={handleBack}
           hitSlop={10}
-          style={{ padding: metrics.space.xs }}
+          style={({ pressed }) => ({
+            minWidth: 44,
+            minHeight: 44,
+            alignItems: "center",
+            justifyContent: "center",
+            borderRadius: 22,
+            backgroundColor: pressed ? colors.bgRow : "transparent",
+          })}
         >
           <ChevronLeftIcon size={18} color={colors.text} />
         </Pressable>
@@ -354,6 +369,13 @@ export function ChatScreen() {
       */}
       <ProgressStrip todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
       <SessionActivityPanel key={`activity:${currentHostId}:${activeSessionId}`} />
+      {/*
+        Pending inbox queue (protocol §5.13): shows what is queued while a turn is
+        running, so "sent while busy" is visibly pending instead of silently lost.
+        Keyed by session so its sheet never leaks a row across sessions; the data
+        itself is authoritative (`inbox` projection), never local guesswork.
+      */}
+      <SessionQueuePanel key={`queue:${currentHostId}:${activeSessionId}`} />
 
       <KeyboardViewport>
         <FlatList<ChatRowModel<PendingCard>>

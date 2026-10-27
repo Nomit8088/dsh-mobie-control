@@ -4,6 +4,7 @@
  */
 import { PROTOCOL_VERSION, type Limits } from "./constants.ts";
 import { type WireError } from "./errors.ts";
+import { type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
 export type TransportKind = "lan" | "relay";
 export interface HostInfo {
     hostId: string;
@@ -36,6 +37,8 @@ export interface ChallengeFrame {
         alg: "Ed25519";
         sig: string;
     };
+    /** Optional extension offer; old peers need not send new hello capabilities. */
+    caps?: string[];
 }
 export interface HelloFrame {
     t: "hello";
@@ -282,12 +285,12 @@ export interface DeviceToolProgressFrame {
     done?: number;
     total?: number;
 }
-export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame;
-export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame;
+export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
+export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
 export declare function encodeFrame(frame: OutboundFrame | InboundFrame): string;
 export declare function frameByteLength(text: string): number;
 /** Parse and validate one inbound client frame. */
-export declare function parseInboundFrame(text: string): InboundFrame;
+export declare function parseInboundFrame(text: string, negotiatedCapabilities?: readonly string[]): InboundFrame;
 export declare function makeResOk(id: string, value?: unknown): ResFrame;
 export declare function makeResError(id: string, error: WireError): ResFrame;
 export declare function makeErrorFrame(error: WireError): ErrorFrame;

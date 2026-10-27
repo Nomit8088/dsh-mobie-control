@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const wsModule = require("ws");
 const RealWebSocket = (wsModule.WebSocket ?? wsModule);
 const RealWebSocketServer = (wsModule.WebSocketServer ?? wsModule.Server);
-import { CLOSE_CODES, DEFAULT_LIMITS, MAX_CONNECTIONS_PER_HOST, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, PROTOCOL_VERSION, OUTBOUND_BUFFER_MAX_FRAMES, BridgeError, toWireError, encodeFrame, frameByteLength, makeBye, makeChallenge, makeErrorFrame, makeHelloOk, makePong, makeResError, parseInboundFrame, } from "@dsh-mobile/protocol";
+import { CLOSE_CODES, DEFAULT_LIMITS, MAX_CONNECTIONS_PER_HOST, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, PROTOCOL_VERSION, OUTBOUND_BUFFER_MAX_FRAMES, BridgeError, toWireError, encodeFrame, frameByteLength, makeBye, makeChallenge, makeErrorFrame, makeHelloOk, makePong, makeResError, parseInboundFrame, CAP_DEVICE_CONTROL_V2, } from "@dsh-mobile/protocol";
 import { createChallenge, verifyHello } from "./auth.js";
 import { pickLanAddress } from "./tls.js";
 const CHALLENGE_TIMEOUT_MS = 30_000;
@@ -64,6 +64,7 @@ export class MobileConnection {
     openedAt;
     transportKind;
     generation = 0;
+    negotiatedCapabilities = [];
     state = "awaiting-hello";
     bindingId;
     deviceId;
@@ -106,6 +107,7 @@ export class MobileConnection {
             expiresAt: challenge.state.expiresAt,
             transport: { kind: this.transportKind },
             hostProof: challenge.hostProof,
+            ...(this.transport.deps.caps.includes(CAP_DEVICE_CONTROL_V2) ? { caps: [...this.transport.deps.caps] } : {}),
         });
         this.send(frame);
     }
@@ -118,7 +120,7 @@ export class MobileConnection {
         const text = data.toString();
         let frame;
         try {
-            frame = parseInboundFrame(text);
+            frame = parseInboundFrame(text, this.negotiatedCapabilities);
         }
         catch (error) {
             this.closeWithError(error instanceof BridgeError ? error : new BridgeError("protocol/bad-frame"));
@@ -148,6 +150,11 @@ export class MobileConnection {
                     throw new BridgeError("protocol/bad-frame", "device result before hello");
                 this.transport.callbacks.onDeviceResult?.(this, frame);
             }
+            else if (frame.t === "device/control/event") {
+                if (this.state !== "ready")
+                    throw new BridgeError("protocol/bad-frame", "control event before hello");
+                this.transport.callbacks.onDeviceControlEvent?.(this, frame);
+            }
             else if (frame.t === "device/tool/progress") {
                 this.transport.callbacks.onDeviceProgress?.(this, frame);
             }
@@ -172,6 +179,7 @@ export class MobileConnection {
             now: this.now(),
         });
         this.state = "ready";
+        this.negotiatedCapabilities = this.transport.deps.caps.filter((cap) => cap !== CAP_DEVICE_CONTROL_V2 || frame.caps?.includes(cap) === true);
         this.bindingId = auth.binding.bindingId;
         this.deviceId = auth.device.deviceId;
         this.authEpoch = auth.binding.authEpoch;
@@ -196,7 +204,7 @@ export class MobileConnection {
             generation: this.generation,
             host: this.transport.hostDescriptor,
             binding,
-            caps: [...this.transport.deps.caps],
+            caps: [...this.negotiatedCapabilities],
             // Advertise the ceiling actually enforced by send(), so the phone can
             // budget its own payloads against the same number.
             limits: { ...DEFAULT_LIMITS, maxFrameBytes: this.transport.maxFrameBytes },

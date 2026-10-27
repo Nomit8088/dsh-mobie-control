@@ -1,5 +1,6 @@
 import type { KeyValueStore } from "../contracts/storage.ts";
-import type { AgentEvent, ModelTurnRequest } from "./loop.ts";
+import { prepareHistory, type AgentEvent, type ModelTurnRequest } from "./loop.ts";
+import { cloneContent, validContent } from "./content.ts";
 
 export type ActionStatus = "waiting" | "running" | "opened" | "succeeded" | "failed" | "cancelled" | "unknown";
 export interface AssistantEntry {
@@ -14,15 +15,18 @@ export interface AssistantConversation {
   entries: AssistantEntry[];
   history: ModelTurnRequest["messages"];
 }
-const KEY = "dsh-mobile/assistant/conversation-v1";
+const LEGACY_KEY = "dsh-mobile/assistant/conversation-v1";
+const KEY = "dsh-mobile/assistant/conversation-v2";
 const LIMIT = 80;
 const MAX_CHARS = 64_000;
 export const emptyConversation = (): AssistantConversation => ({ entries: [], history: [] });
 
 /** Keep whole user turns so persisted tool results never lose their call IDs. */
 export function boundHistory(history: ModelTurnRequest["messages"]): ModelTurnRequest["messages"] {
+  let checked: ModelTurnRequest["messages"];
+  try { checked = prepareHistory(history); } catch { return []; }
   const turns: ModelTurnRequest["messages"][] = [];
-  for (const message of history) {
+  for (const message of checked) {
     if (message.role === "system") continue;
     if (message.role === "user") turns.push([]);
     if (turns.length === 0) continue;
@@ -49,27 +53,39 @@ function normalize(value: unknown, restore: boolean): AssistantConversation {
     ...(entry.status ? { status: restore && entry.status === "running" ? "unknown" as const : restore && entry.status === "waiting" ? "cancelled" as const : entry.status } : {}),
     ...(restore && entry.status === "running" ? { detail: "任务中断，结果未确认，请检查目标应用或文件后再重试" } : typeof entry.detail === "string" ? { detail: entry.detail.slice(0, 4_000) } : {}),
   })) : [];
-  const history = Array.isArray(data.history) ? data.history.filter((message) => message && ["user", "assistant", "tool"].includes(message.role) && typeof message.content === "string") : [];
+  const history = Array.isArray(data.history) ? data.history.map((message) => {
+    if (!message || !validContent(message.content)) return message;
+    // Task artifacts do not survive process restart. Keep every tool pairing,
+    // replacing only expired image evidence with an honest text marker.
+    const content = restore && Array.isArray(message.content) ? message.content.map((part) => part.type === "image"
+      ? { type: "text" as const, text: "[旧手机任务的图片已过期，需要重新观察]" } : { ...part }) : cloneContent(message.content);
+    return { ...message, content };
+  }) : [];
   return { entries, history: boundHistory(history) };
 }
 
 export function createConversationStore(store: KeyValueStore) {
   let writing = Promise.resolve();
+  let live: AssistantConversation | undefined;
+  const copy = (value: AssistantConversation): AssistantConversation => JSON.parse(JSON.stringify(value)) as AssistantConversation;
   return {
     async load(): Promise<AssistantConversation> {
       await writing;
-      const raw = await store.get(KEY);
-      if (raw === null) return emptyConversation();
-      try { return normalize(JSON.parse(raw), true); } catch { return emptyConversation(); }
+      if (live !== undefined) return copy(live);
+      const raw = await store.get(KEY) ?? await store.get(LEGACY_KEY);
+      if (raw === null) { live = emptyConversation(); return copy(live); }
+      try { live = normalize(JSON.parse(raw), true); } catch { live = emptyConversation(); }
+      return copy(live);
     },
     save(value: AssistantConversation): Promise<void> {
-      const serialized = JSON.stringify(normalize(value, false));
-      const next = writing.then(() => store.set(KEY, serialized));
+      const snapshot = normalize(value, false);
+      const serialized = JSON.stringify({ schemaVersion: 2, ...snapshot });
+      const next = writing.then(async () => { await store.set(KEY, serialized); live = copy(snapshot); });
       writing = next.catch(() => undefined);
       return next;
     },
     clear(): Promise<void> {
-      const next = writing.then(() => store.delete(KEY));
+      const next = writing.then(async () => { await store.delete(KEY); await store.delete(LEGACY_KEY); live = emptyConversation(); });
       writing = next.catch(() => undefined);
       return next;
     },
@@ -86,6 +102,8 @@ export function skillTitle(name: string): string { return TITLES[name] ?? name; 
 /** Result summaries describe observed effects instead of claiming external saves. */
 export function summarizeSkillResult(name: string, value: unknown): { status: ActionStatus; text: string } {
   const data = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  if (data.phase === "waiting" || typeof data.state === "string" && data.state.startsWith("waiting_")) return { status: "waiting", text: "等待手机授权或用户操作；当前任务仍有效" };
+  if (data.effect === "unknown") return { status: "unknown", text: "操作结果未确认，请先核验目标状态，不要直接重试" };
   if (data.ok === false) return { status: data.error === "device/result-unknown" ? "unknown" : "failed", text: data.error === "device/result-unknown" ? "写入结果未确认，请检查目标文件，勿直接重试" : typeof data.error === "string" ? data.error : "操作未完成，请检查权限或目标应用" };
   if (data.opened === true) return { status: "opened", text: name === "calendar.insert" ? "已打开日历编辑页，请在日历中确认保存" : name === "sms.draft" ? "已打开短信草稿，请在短信应用中确认发送" : "已打开目标页面" };
   if (data.opened === false) return { status: "failed", text: "无法打开目标应用，请检查是否已安装" };

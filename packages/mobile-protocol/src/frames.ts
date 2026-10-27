@@ -5,6 +5,7 @@
 import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION, type Limits } from "./constants.ts";
 import { BridgeError, type WireError } from "./errors.ts";
 import { utf8 } from "./util.ts";
+import { isDeviceControlMethod, validateDeviceControlArgs, parseDeviceControlEvent, type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
 
 export type TransportKind = "lan" | "relay";
 
@@ -36,6 +37,8 @@ export interface ChallengeFrame {
   expiresAt: number;
   transport: { kind: TransportKind };
   hostProof: { alg: "Ed25519"; sig: string };
+  /** Optional extension offer; old peers need not send new hello capabilities. */
+  caps?: string[];
 }
 
 export interface HelloFrame {
@@ -277,7 +280,7 @@ export interface DeviceToolProgressFrame {
   total?: number;
 }
 
-export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame;
+export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
 export type OutboundFrame =
   | ChallengeFrame
   | HelloOkFrame
@@ -293,7 +296,9 @@ export type OutboundFrame =
   | InteractionClosedFrame
   | BindingRevokedFrame
   | DeviceToolCallFrame
-  | DeviceToolCancelFrame;
+  | DeviceToolCancelFrame
+  | DeviceControlRequest
+  | DeviceControlEventFrame;
 
 export function encodeFrame(frame: OutboundFrame | InboundFrame): string {
   return JSON.stringify(frame);
@@ -321,7 +326,7 @@ function asInt(value: unknown, field: string): number {
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** Parse and validate one inbound client frame. */
-export function parseInboundFrame(text: string): InboundFrame {
+export function parseInboundFrame(text: string, negotiatedCapabilities?: readonly string[]): InboundFrame {
   if (frameByteLength(text) > MAX_INBOUND_FRAME_BYTES) throw new BridgeError("transport/frame-too-large");
   let decoded: unknown;
   try {
@@ -354,9 +359,12 @@ export function parseInboundFrame(text: string): InboundFrame {
     }
     case "req": {
       const id = asString(frame.id, "id");
-      if (!REQUEST_ID_PATTERN.test(id)) throw new BridgeError("protocol/bad-frame", "invalid request id");
+      const method = asString(frame.method, "method");
+      const control = isDeviceControlMethod(method);
+      if (!(control ? /^[A-Za-z0-9._:-]{1,64}$/ : REQUEST_ID_PATTERN).test(id)) throw new BridgeError("protocol/bad-frame", "invalid request id");
       const args = asRecord(frame.args, "args");
-      return { t: "req", id, method: asString(frame.method, "method"), args };
+      if (control) validateDeviceControlArgs(method, args);
+      return { t: "req", id, method, args };
     }
     case "ping": {
       return { t: "ping", at: asInt(frame.at, "at") };
@@ -365,13 +373,16 @@ export function parseInboundFrame(text: string): InboundFrame {
       // Phone reply to a bridge→phone device req (§5.12). Same shape as the
       // bridge's own res frames; id must match an outstanding h_* request.
       const id = asString(frame.id, "id");
-      if (!REQUEST_ID_PATTERN.test(id)) throw new BridgeError("protocol/bad-frame", "invalid request id");
+      if (!/^[A-Za-z0-9._:-]{1,64}$/.test(id)) throw new BridgeError("protocol/bad-frame", "invalid request id");
       if (frame.ok === true) return { t: "res", id, ok: true, ...(frame.value === undefined ? {} : { value: frame.value }) };
       if (frame.ok === false) {
         const error = asRecord(frame.error, "error");
         return { t: "res", id, ok: false, error: error as unknown as WireError };
       }
       throw new BridgeError("protocol/bad-frame", "res.ok must be a boolean");
+    }
+    case "device/control/event": {
+      return parseDeviceControlEvent(frame, negotiatedCapabilities ?? []);
     }
     case "device/tool/result": {
       const result: DeviceToolResultFrame = {

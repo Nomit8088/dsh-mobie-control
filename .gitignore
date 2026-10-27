@@ -63,6 +63,8 @@ packages.tar.gz
 packages/*/*.tgz
 
 # editors / os
+# Transient DSH file-operation bookkeeping, never project source.
+.dsh-ops-update-*.lock
 .DS_Store
 Thumbs.db
 .idea/

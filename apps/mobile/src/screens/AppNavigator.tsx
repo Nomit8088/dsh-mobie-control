@@ -19,6 +19,7 @@ import { HostSettingsScreen } from "./HostSettingsScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { PairScreen } from "./PairScreen.tsx";
 import { PendingCenterScreen } from "./PendingCenterScreen.tsx";
+import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsScreen } from "./SettingsScreen.tsx";
 
 export function AppNavigator() {
@@ -32,17 +33,22 @@ export function AppNavigator() {
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       const state = store.getState();
-      const top = state.routes[state.routes.length - 1];
+      const before = state.routes;
+      const top = before[before.length - 1];
       if (top?.name === "chat") {
         // Chat is a detail page: the hardware back button must always take the
         // user back to the list it was opened from, even if a stale stack left
         // chat as the root route (previously this was a dead end).
         state.leaveChat();
-        return true;
+      } else if (before.length > 1) {
+        // A route opened *by* the chat (deliverable preview) pops back into the
+        // chat first; only the next press leaves it.
+        state.back();
       }
-      if (state.routes.length <= 1) return false;
-      state.back();
-      return true;
+      // Only claim the key when it actually did something. Returning `true` for
+      // a no-op back press is indistinguishable from a frozen UI ("按了没反应"),
+      // so a press that changed nothing is handed back to the system instead.
+      return store.getState().routes !== before;
     });
     return () => subscription.remove();
   }, [store]);
@@ -83,6 +89,8 @@ export function AppNavigator() {
       return <PendingCenterScreen />;
     case "settings":
       return <SettingsScreen />;
+    case "device_control":
+      return <DeviceControlScreen />;
     case "host_settings":
       return <HostSettingsScreen />;
     case "host_detail":

@@ -36,6 +36,8 @@ import {
   type ClientResFrame,
   type DeviceToolProgressFrame,
   type DeviceToolResultFrame,
+  type DeviceControlEventFrame,
+  CAP_DEVICE_CONTROL_V2,
   type HelloFrame,
   type InboundFrame,
   type OutboundFrame,
@@ -83,6 +85,7 @@ export interface TransportCallbacks {
   onDeviceResult?(connection: MobileConnection, frame: DeviceToolResultFrame): void;
   /** Optional progress frames; dropped silently when no handler is set. */
   onDeviceProgress?(connection: MobileConnection, frame: DeviceToolProgressFrame): void;
+  onDeviceControlEvent?(connection: MobileConnection, frame: DeviceControlEventFrame): void;
 }
 
 const CHALLENGE_TIMEOUT_MS = 30_000;
@@ -151,6 +154,7 @@ export class MobileConnection {
   readonly openedAt: number;
   readonly transportKind: "lan" | "relay";
   generation = 0;
+  negotiatedCapabilities: readonly string[] = [];
   state: "awaiting-hello" | "ready" | "closing" | "closed" = "awaiting-hello";
   bindingId: string | undefined;
   deviceId: string | undefined;
@@ -201,6 +205,7 @@ export class MobileConnection {
       expiresAt: challenge.state.expiresAt,
       transport: { kind: this.transportKind },
       hostProof: challenge.hostProof,
+      ...(this.transport.deps.caps.includes(CAP_DEVICE_CONTROL_V2) ? { caps: [...this.transport.deps.caps] } : {}),
     });
     this.send(frame);
   }
@@ -214,7 +219,7 @@ export class MobileConnection {
     const text = data.toString();
     let frame: InboundFrame;
     try {
-      frame = parseInboundFrame(text);
+      frame = parseInboundFrame(text, this.negotiatedCapabilities);
     } catch (error) {
       this.closeWithError(error instanceof BridgeError ? error : new BridgeError("protocol/bad-frame"));
       return;
@@ -234,6 +239,9 @@ export class MobileConnection {
       } else if (frame.t === "device/tool/result") {
         if (this.state !== "ready") throw new BridgeError("protocol/bad-frame", "device result before hello");
         this.transport.callbacks.onDeviceResult?.(this, frame);
+      } else if (frame.t === "device/control/event") {
+        if (this.state !== "ready") throw new BridgeError("protocol/bad-frame", "control event before hello");
+        this.transport.callbacks.onDeviceControlEvent?.(this, frame);
       } else if (frame.t === "device/tool/progress") {
         this.transport.callbacks.onDeviceProgress?.(this, frame);
       }
@@ -256,6 +264,7 @@ export class MobileConnection {
       now: this.now(),
     });
     this.state = "ready";
+    this.negotiatedCapabilities = this.transport.deps.caps.filter((cap) => cap !== CAP_DEVICE_CONTROL_V2 || frame.caps?.includes(cap) === true);
     this.bindingId = auth.binding.bindingId;
     this.deviceId = auth.device.deviceId;
     this.authEpoch = auth.binding.authEpoch;
@@ -280,7 +289,7 @@ export class MobileConnection {
         generation: this.generation,
         host: this.transport.hostDescriptor,
         binding,
-        caps: [...this.transport.deps.caps],
+        caps: [...this.negotiatedCapabilities],
         // Advertise the ceiling actually enforced by send(), so the phone can
         // budget its own payloads against the same number.
         limits: { ...DEFAULT_LIMITS, maxFrameBytes: this.transport.maxFrameBytes },

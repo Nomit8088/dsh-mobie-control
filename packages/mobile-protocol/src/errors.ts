@@ -50,6 +50,19 @@ export const ERROR_DEFINITIONS: Record<string, ErrorDefinition> = {
   "session/fork-failed": { retryable: false, message: "session fork failed" },
   "session/rename-failed": { retryable: false, message: "session rename failed" },
   "session/stop-failed": { retryable: false, message: "session stop failed" },
+  /**
+   * Pending-inbox mutation (protocol §5.13). The item is no longer pending — it
+   * already ran, another client removed it, or the phone is looking at a stale
+   * `inbox` projection. The phone treats this as "reconcile", not as a scary
+   * failure: drop the optimistic row and re-read the projection.
+   */
+  "session/queue-item-not-found": { retryable: false, message: "这条消息已经不在队列里了" },
+  /**
+   * Steering is only legal for a `next-turn` item while the agent is still
+   * running; the turn ended (or the item sits in `next-step`) before the phone
+   * asked. Never retried blindly — the phone re-reads the queue and re-offers.
+   */
+  "session/steer-unavailable": { retryable: false, message: "当前回合已不接受打断，请刷新队列" },
   "session/archive-failed": { retryable: false, message: "session archive failed" },
   "session/unarchive-failed": { retryable: false, message: "session unarchive failed" },
   "session/pin-failed": { retryable: false, message: "session pin failed" },
@@ -124,6 +137,21 @@ export const ERROR_DEFINITIONS: Record<string, ErrorDefinition> = {
   "device/not-foreground": { retryable: true, message: "tool requires the app in the foreground" },
   "device/user-rejected": { retryable: false, message: "the device user declined this operation" },
   "device/revoked": { retryable: false, message: "device authorization was revoked" },
+  "device/permission-expired": { retryable: false, message: "task permission or authorization request expired" },
+  "device/permission-revoked": { retryable: false, message: "phone policy revoked access or paused model access" },
+  "device/stale-observation": { retryable: false, message: "observe again before using nodes or coordinates" },
+  "device/control-busy": { retryable: false, message: "another task holds the UI control lease" },
+  "device/locked": { retryable: false, message: "unlock the phone using system authentication" },
+  "device/model-unsupported": { retryable: false, message: "the active model route does not support image input" },
+  "device/capture-unavailable": { retryable: false, message: "screen capture is protected, unavailable or cannot be attributed safely" },
+  "device/submission-checkpoint-required": { retryable: false, message: "a verified submission checkpoint or user handoff is required" },
+  "device/intent-not-resolved": { retryable: false, message: "resource intent has no access rights until actual selection is verified" },
+  "device/selection-changed": { retryable: false, message: "selected resource differs from the request and needs a new confirmation" },
+  "device/continuation-invalid": { retryable: false, message: "continuation owner, generation, connection or lifetime is no longer valid" },
+  "device/result-unknown": { retryable: false, message: "operation was dispatched but its outcome is unknown; verify before acting again" },
+  "device/task-not-found": { retryable: false, message: "task is not available to this source" },
+  "device/task-ended": { retryable: false, message: "task has ended; execution cannot be resumed" },
+  "device/artifact-unavailable": { retryable: false, message: "artifact is expired, incomplete or unavailable to this task" },
   "device/unavailable": { retryable: false, message: "device tool channel unavailable" },
   "gateway/host-offline": { retryable: true, message: "target host is offline" },
   "gateway/route-failed": { retryable: true, message: "failed to route to host" },

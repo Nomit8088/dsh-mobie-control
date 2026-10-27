@@ -51,6 +51,7 @@ import {
 } from "@dsh-mobile/protocol";
 import type { MobileSink } from "./sessions.ts";
 import type { BridgeStore, StoredDeviceGrant } from "./store.ts";
+import type { HostAgent } from "./device-task-owners.ts";
 
 /** Structural view of the DSH Host `tools` runtime (register + disposer). */
 export interface ToolRuntimeLike {
@@ -70,7 +71,7 @@ export interface ToolDefinitionLike {
   parameters: Record<string, unknown>;
   output: {
     schema: Record<string, unknown>;
-    render: (args: unknown, value: unknown) => Array<{ type: "text"; text: string }>;
+    render: (args: unknown, value: unknown) => Array<{ type: "text"; text: string } | { type: "image"; attachment: unknown }>;
   };
   timeoutMs?: number;
   execute(args: Record<string, unknown>, exec: ToolRunContextLike): Promise<unknown>;
@@ -80,10 +81,14 @@ export interface ToolDefinitionLike {
 export interface ToolRunContextLike {
   signal: AbortSignal;
   callId?: string;
+  /** Supplied by the real Host tool runtime, never by tool arguments. */
+  agent?: HostAgent;
 }
 
 export interface DeviceConnectionInfo {
   id: string;
+  generation?: number;
+  capabilities?: readonly string[];
   deviceId?: string;
   bindingId?: string;
   authEpoch?: number;
@@ -420,7 +425,7 @@ export class DeviceToolChannel {
       const definition = {
         name: spec.name,
         description: spec.description,
-        parameters: spec.parameters,
+        parameters: { ...spec.parameters, properties: { ...(spec.parameters.properties as Record<string, unknown>), deviceId: { type: "string", description: "Exact paired phone deviceId; never inferred from connection recency" } }, required: [...(spec.parameters.required as string[] ?? []), "deviceId"] },
         output: {
           schema: rawResultSchema(spec.resultHint),
           render: (_args: unknown, value: unknown) => {
@@ -621,15 +626,15 @@ export class DeviceToolChannel {
     });
   }
 
-  private pickConnection(toolId: string): DeviceConnectionInfo | undefined {
-    let newest: { connection: DeviceConnectionInfo; report: DeviceCapabilityReport[]; at: number } | undefined;
-    for (const entry of this.reports.values()) {
-      if (newest === undefined || entry.at > newest.at) newest = entry;
-    }
-    if (newest === undefined) return undefined;
-    const reported = newest.report.find((tool) => tool.id === toolId);
-    if (reported === undefined || (reported.state !== "granted" && reported.state !== "partial")) return undefined;
-    return newest.connection;
+  private pickConnection(toolId: string, deviceId: unknown): DeviceConnectionInfo | undefined {
+    if (typeof deviceId !== "string" || !deviceId) throw new BridgeError("protocol/args-invalid", "An explicit deviceId is required");
+    const matches = [...this.reports.values()].filter((entry) => entry.connection.deviceId === deviceId);
+    if (matches.length > 1) throw new BridgeError("device/conflict", "Multiple connections match the device; no implicit selection is permitted");
+    const entry = matches[0];
+    if (!entry) return undefined;
+    if (entry.connection.capabilities?.includes("device-control/v2")) throw new BridgeError("device/owner-unavailable", "This source negotiated v2; use its trusted task tools instead of the legacy channel");
+    const reported = entry.report.find((tool) => tool.id === toolId);
+    return reported && (reported.state === "granted" || reported.state === "partial") ? entry.connection : undefined;
   }
 
   private async execute(spec: DeviceToolSpec, args: Record<string, unknown>, exec: ToolRunContextLike): Promise<unknown> {
@@ -638,9 +643,12 @@ export class DeviceToolChannel {
     // that could never fit one frame never reaches the transport. Keyed to the
     // only base64 payload tool today; a future payload-bearing tool needs its
     // own pre-check here.
-    if (spec.toolId === "fs.write") assertWritePayloadFits(args);
+    if (spec.toolId === "fs.write") {
+      assertWritePayloadFits(args);
+      throw new BridgeError("device/owner-unavailable", "Legacy writes have no trusted source/task context; use negotiated v2 task tools");
+    }
 
-    const connection = this.pickConnection(spec.toolId);
+    const connection = this.pickConnection(spec.toolId, args.deviceId);
     if (connection === undefined) {
       throw new BridgeError(this.reports.size === 0 ? "device/not-ready" : "device/scope-not-granted", undefined, { tool: spec.toolId });
     }

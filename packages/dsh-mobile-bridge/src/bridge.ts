@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobile/protocol";
 import { encodePairingUri } from "@dsh-mobile/protocol";
@@ -18,6 +18,8 @@ import { AdminServer } from "./admin.ts";
 import { loadOrCreateAdminToken } from "./admin-token.ts";
 import { AttachmentService, type AttachmentScope, type FileUploadsLike } from "./attachments.ts";
 import { DeviceToolChannel, type DeviceConnectionInfo, type ToolRuntimeLike } from "./device-tools.ts";
+import { DeviceControlChannel } from "./device-control.ts";
+import { CAP_DEVICE_CONTROL_V2 } from "@dsh-mobile/protocol";
 import type { DeviceCapabilityReport } from "@dsh-mobile/protocol";
 import { FileService, type FileSystemLike } from "./files.ts";
 import { checkConnectionAuthorization } from "./auth.ts";
@@ -36,7 +38,7 @@ import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescript
 import { MobileTransport, type MobileConnection } from "./transport.ts";
 import { GatewayUplinkClient } from "./gateway-uplink.ts";
 import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.ts";
-import type { ArchivedFilter, AttachmentKind, ImageMediaType, SendContentPart, SessionSettingsPatch } from "@dsh-mobile/protocol";
+import type { ArchivedFilter, AttachmentKind, ImageMediaType, QueueItemAction, SendContentPart, SessionSettingsPatch } from "@dsh-mobile/protocol";
 
 export interface BridgeContext {
   sessionController: SessionControllerLike;
@@ -151,6 +153,41 @@ function parseArchivedFilter(args: Record<string, unknown>): ArchivedFilter | un
     throw new BridgeError("protocol/args-invalid", "archived must be hide, show or only");
   }
   return value as ArchivedFilter;
+}
+
+/** Bound on one queue edit, matching the shared inbound-prompt shape. */
+const MAX_QUEUE_EDIT_CHARS = 32_000;
+
+/**
+ * Validate one `session/queue/update` action (protocol §5.13).
+ *
+ * Closed union: an unknown `kind` is a client bug, never something to forward to
+ * the host. `edit` is restricted to text blocks here as well as upstream
+ * (`session/attachment-invalid`), so the phone gets `protocol/args-invalid`
+ * before an attachment path could ever reach the queue.
+ */
+function parseQueueAction(args: Record<string, unknown>): QueueItemAction {
+  const raw = asObject(args.action);
+  if (raw.kind === "remove") return { kind: "remove" };
+  if (raw.kind === "steer") return { kind: "steer" };
+  if (raw.kind !== "edit") throw new BridgeError("protocol/args-invalid", "action.kind must be edit, remove or steer");
+  const rawContent = raw.content;
+  if (!Array.isArray(rawContent) || rawContent.length === 0) throw new BridgeError("protocol/args-invalid", "action.content must be a non-empty array");
+  let chars = 0;
+  const content: { type: "text"; text: string }[] = [];
+  for (const part of rawContent) {
+    const block = asObject(part);
+    if (block.type !== "text" || typeof block.text !== "string") {
+      throw new BridgeError("protocol/args-invalid", "queue edits accept text blocks only");
+    }
+    chars += block.text.length;
+    if (chars > MAX_QUEUE_EDIT_CHARS) throw new BridgeError("protocol/args-invalid", "queue edit content is too long");
+    content.push({ type: "text", text: block.text });
+  }
+  if (!content.some((block) => block.text.trim().length > 0)) {
+    throw new BridgeError("protocol/args-invalid", "action.content must include non-whitespace text");
+  }
+  return { kind: "edit", content };
 }
 
 function parseSendArgs(args: Record<string, unknown>): ValidatedSend {
@@ -339,6 +376,7 @@ export class Bridge {
   private attachments: AttachmentService | undefined;
   private files: FileService | undefined;
   private deviceTools: DeviceToolChannel | undefined;
+  private deviceControl: DeviceControlChannel | undefined;
   private owner: OwnerEventClient | undefined;
   private pending: PendingManager | undefined;
   private workspaces: WorkspaceService | undefined;
@@ -604,7 +642,21 @@ export class Bridge {
               : undefined,
           log: (level, message) => this.log(level, message),
         });
+        this.deviceControl = new DeviceControlChannel({
+          tools: toolsRuntime,
+          hostBootId: this.hostBootId,
+          authorize: (connection) => {
+            const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, { now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt });
+            return result.ok ? { ok: true } : { ok: false, code: result.code };
+          },
+          getService: (name) => this.optionalService(name),
+          on: (event, handler) => this.ctx.on(event, handler as (...args: never[]) => unknown),
+          log: (message) => this.log("warn", message),
+        });
       } catch (error) {
+        this.deviceControl?.dispose();
+        this.deviceControl = undefined;
+        this.deviceTools?.dispose();
         this.deviceTools = undefined;
         this.log("error", "device tool channel disabled: " + (error instanceof Error ? error.message : String(error)));
       }
@@ -682,15 +734,18 @@ export class Bridge {
               connection.transportKind,
           );
           pending?.sendSnapshotTo(connection);
+          this.deviceControl?.connect(this.deviceConnection(connection));
         },
         onRequest: (connection, frame) => this.handleRequest(connection, frame),
         onClose: (connection, code, reason) => {
+          this.deviceControl?.disconnect(connection.id);
           sessions.closeConnection(connection.id);
           this.files?.releaseConnection(connection.id);
           this.deviceTools?.clearConnection(connection.id);
           this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
         },
-        onDeviceRes: (connection, frame) => this.deviceTools?.onClientRes(frame, connection.id),
+        onDeviceRes: (connection, frame) => { this.deviceTools?.onClientRes(frame, connection.id); this.deviceControl?.onClientRes(frame, connection.id); },
+        onDeviceControlEvent: (connection, frame) => { void this.deviceControl?.onEvent(frame, connection.id).catch((error: unknown) => this.log("warn", "device control event rejected: " + (error instanceof Error ? error.message : String(error)))); },
         onDeviceResult: (connection, frame) => this.deviceTools?.onResult(frame, connection.id),
         onDeviceProgress: (connection, frame) => {
           this.log("info", "device progress callId=" + frame.callId + " seq=" + frame.seq + " phase=" + String(frame.phase ?? "?") + " from " + connection.id);
@@ -1099,6 +1154,17 @@ export class Bridge {
         }
         case "session/stop":
           return makeResOk(id, await this.requireSessions().cancel({ sessionId: requireString(args, "sessionId") }));
+        case "session/queue/update": {
+          const action = parseQueueAction(args);
+          return makeResOk(
+            id,
+            await this.requireSessions().updateQueue({
+              sessionId: requireString(args, "sessionId"),
+              itemId: requireString(args, "itemId"),
+              action,
+            }),
+          );
+        }
         case "session/subscribe": {
           const sessionId = requireString(args, "sessionId");
           const assistantStream = optionalBoolean(args, "assistantStream");
@@ -1177,7 +1243,7 @@ export class Bridge {
             };
           });
           const value = await this.requireDeviceTools().setCapabilities(
-            { id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, authLeaseExpiresAt: connection.authLeaseExpiresAt, send: (frame) => connection.send(frame) },
+            this.deviceConnection(connection),
             reports,
           );
           return makeResOk(id, value);
@@ -1233,6 +1299,15 @@ export class Bridge {
    * (protocol §3.5): a profile without a workspace controller must not advertise
    * it, so the phone falls back to a flat list instead of calling a dead method.
    */
+  private deviceConnection(connection: MobileConnection): DeviceConnectionInfo {
+    return { id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch,
+      get generation() { return connection.generation; },
+      get capabilities() { return connection.negotiatedCapabilities; },
+      get authLeaseExpiresAt() { return connection.authLeaseExpiresAt; },
+      send: (frame) => connection.send(frame),
+    };
+  }
+
   private capabilities(): string[] {
     const caps: string[] = [];
     const activity = this.activity.support;
@@ -1250,8 +1325,13 @@ export class Bridge {
       if (cap === "attachment" && this.attachments?.available !== true) continue;
       if (cap === CAP_FILE && this.files?.available !== true) continue;
       if (cap === CAP_DEVICE && this.deviceTools === undefined) continue;
+      // Pending-inbox mutation (protocol §5.13) is gated on the Host actually
+      // exposing the verb. Checked against the live controller every time rather
+      // than cached, so a host that gains/loses the service is reported honestly.
+      if (cap === CAP_SESSION_QUEUE && typeof this.ctx.sessionController?.updateQueue !== "function") continue;
       caps.push(cap);
     }
+    if (this.deviceControl?.available) caps.push(CAP_DEVICE_CONTROL_V2);
     return caps;
   }
 
@@ -1652,6 +1732,7 @@ export class Bridge {
         // A disposer that fails must not block shutdown of the rest.
       }
     }
+    this.deviceControl?.dispose();
     this.pending?.dispose();
     this.sessions?.dispose();
     this.gatewayUplink?.close();

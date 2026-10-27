@@ -310,7 +310,7 @@ export class DeviceToolChannel {
             const definition = {
                 name: spec.name,
                 description: spec.description,
-                parameters: spec.parameters,
+                parameters: { ...spec.parameters, properties: { ...spec.parameters.properties, deviceId: { type: "string", description: "Exact paired phone deviceId; never inferred from connection recency" } }, required: [...(spec.parameters.required ?? []), "deviceId"] },
                 output: {
                     schema: rawResultSchema(spec.resultHint),
                     render: (_args, value) => {
@@ -514,18 +514,19 @@ export class DeviceToolChannel {
             return true;
         });
     }
-    pickConnection(toolId) {
-        let newest;
-        for (const entry of this.reports.values()) {
-            if (newest === undefined || entry.at > newest.at)
-                newest = entry;
-        }
-        if (newest === undefined)
+    pickConnection(toolId, deviceId) {
+        if (typeof deviceId !== "string" || !deviceId)
+            throw new BridgeError("protocol/args-invalid", "An explicit deviceId is required");
+        const matches = [...this.reports.values()].filter((entry) => entry.connection.deviceId === deviceId);
+        if (matches.length > 1)
+            throw new BridgeError("device/conflict", "Multiple connections match the device; no implicit selection is permitted");
+        const entry = matches[0];
+        if (!entry)
             return undefined;
-        const reported = newest.report.find((tool) => tool.id === toolId);
-        if (reported === undefined || (reported.state !== "granted" && reported.state !== "partial"))
-            return undefined;
-        return newest.connection;
+        if (entry.connection.capabilities?.includes("device-control/v2"))
+            throw new BridgeError("device/owner-unavailable", "This source negotiated v2; use its trusted task tools instead of the legacy channel");
+        const reported = entry.report.find((tool) => tool.id === toolId);
+        return reported && (reported.state === "granted" || reported.state === "partial") ? entry.connection : undefined;
     }
     async execute(spec, args, exec) {
         if (exec.signal.aborted)
@@ -534,9 +535,11 @@ export class DeviceToolChannel {
         // that could never fit one frame never reaches the transport. Keyed to the
         // only base64 payload tool today; a future payload-bearing tool needs its
         // own pre-check here.
-        if (spec.toolId === "fs.write")
+        if (spec.toolId === "fs.write") {
             assertWritePayloadFits(args);
-        const connection = this.pickConnection(spec.toolId);
+            throw new BridgeError("device/owner-unavailable", "Legacy writes have no trusted source/task context; use negotiated v2 task tools");
+        }
+        const connection = this.pickConnection(spec.toolId, args.deviceId);
         if (connection === undefined) {
             throw new BridgeError(this.reports.size === 0 ? "device/not-ready" : "device/scope-not-granted", undefined, { tool: spec.toolId });
         }

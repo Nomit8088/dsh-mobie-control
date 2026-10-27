@@ -5,6 +5,7 @@
 import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "./constants.js";
 import { BridgeError } from "./errors.js";
 import { utf8 } from "./util.js";
+import { isDeviceControlMethod, validateDeviceControlArgs, parseDeviceControlEvent } from "./device-control.js";
 export function encodeFrame(frame) {
     return JSON.stringify(frame);
 }
@@ -28,7 +29,7 @@ function asInt(value, field) {
 }
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 /** Parse and validate one inbound client frame. */
-export function parseInboundFrame(text) {
+export function parseInboundFrame(text, negotiatedCapabilities) {
     if (frameByteLength(text) > MAX_INBOUND_FRAME_BYTES)
         throw new BridgeError("transport/frame-too-large");
     let decoded;
@@ -65,10 +66,14 @@ export function parseInboundFrame(text) {
         }
         case "req": {
             const id = asString(frame.id, "id");
-            if (!REQUEST_ID_PATTERN.test(id))
+            const method = asString(frame.method, "method");
+            const control = isDeviceControlMethod(method);
+            if (!(control ? /^[A-Za-z0-9._:-]{1,64}$/ : REQUEST_ID_PATTERN).test(id))
                 throw new BridgeError("protocol/bad-frame", "invalid request id");
             const args = asRecord(frame.args, "args");
-            return { t: "req", id, method: asString(frame.method, "method"), args };
+            if (control)
+                validateDeviceControlArgs(method, args);
+            return { t: "req", id, method, args };
         }
         case "ping": {
             return { t: "ping", at: asInt(frame.at, "at") };
@@ -77,7 +82,7 @@ export function parseInboundFrame(text) {
             // Phone reply to a bridge→phone device req (§5.12). Same shape as the
             // bridge's own res frames; id must match an outstanding h_* request.
             const id = asString(frame.id, "id");
-            if (!REQUEST_ID_PATTERN.test(id))
+            if (!/^[A-Za-z0-9._:-]{1,64}$/.test(id))
                 throw new BridgeError("protocol/bad-frame", "invalid request id");
             if (frame.ok === true)
                 return { t: "res", id, ok: true, ...(frame.value === undefined ? {} : { value: frame.value }) };
@@ -86,6 +91,9 @@ export function parseInboundFrame(text) {
                 return { t: "res", id, ok: false, error: error };
             }
             throw new BridgeError("protocol/bad-frame", "res.ok must be a boolean");
+        }
+        case "device/control/event": {
+            return parseDeviceControlEvent(frame, negotiatedCapabilities ?? []);
         }
         case "device/tool/result": {
             const result = {

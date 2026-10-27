@@ -118,6 +118,18 @@ export function SettingsScreen() {
           </Pressable>
         </View>
 
+        <View style={{ gap: metrics.space.sm }}>
+          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600" })}>手机能力与授权</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="进入手机能力与授权" onPress={() => navigate({ name: "device_control" })} style={({ pressed }) => ({ padding: metrics.space.lg, borderRadius: 14, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border, flexDirection: "row", alignItems: "center", gap: metrics.space.md, opacity: pressed ? 0.75 : 1 })}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>手机能力与授权</Text>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>屏幕、来源、应用与文件范围 · 待授权 · 暂停与停止</Text>
+            </View>
+            <ChevronRightIcon size={14} color={colors.textTertiary} />
+          </Pressable>
+          <DeviceToolsCard />
+        </View>
+
         <AgentPresetSettings />
 
         {/* Appearance Section */}
@@ -167,9 +179,6 @@ export function SettingsScreen() {
             </View>
           </Card>
 
-          {/* Device tool grants (protocol §5.12, D1 read-only set). Self-hides
-              when the build carries no device-tools seam. */}
-          <DeviceToolsCard />
 
         </View>
 

@@ -107,8 +107,58 @@ export interface NativeSafTree {
   flags: number;
 }
 
+/** Native control credentials come from the trusted policy adapter, never model arguments. */
+export interface NativeControlContext {
+  sourceId: string; taskId: string; generation: number; policyEpoch: number;
+  sourceKind?: "local" | "host"; settingsRevision: number; connectionId?: string; leaseFence?: number;
+}
+export interface NativeControlResource {
+  resourceId: string; kind: "app" | "file" | "directory" | "media" | "calendar"; actions: string[];
+  locator?: { uri?: string; path?: string; provider?: string; documentId?: string; parentUri?: string };
+  packageName?: string;
+  /** Real Android user serial, e.g. serial:0. Never inferred from a package name. */
+  userId?: string;
+}
+export interface NativeControlInstallContext extends NativeControlContext {
+  ownerId: string; ownerEpoch: number; deadlineAt: string | number; leaseExpiresAt?: string | number;
+  confirmFinalSubmission: boolean; resources: NativeControlResource[];
+  allowedApps?: Array<{ packageName: string; userId: string }>;
+}
+export interface NativeControlOutcome {
+  phase?: string; effect: "executed" | "not_started" | "unknown";
+  verification?: "passed" | "failed" | "not_checked"; result?: Record<string, unknown>;
+  error?: { code: string; message?: string; retryable?: boolean };
+}
+export interface NativeControlCapabilities {
+  apiLevel: number; accessibilityEnabled: boolean; screenshotSupported: boolean;
+  windowScreenshotSupported: boolean; profileSupported: boolean; userId: string | null;
+  workspacePath: string; submissionAdapters: string[]; mediaProjectionRequired: false;
+}
+export interface NativeControlDocument {
+  uri: string; flags: number; provider: string; documentId: string; displayName: string; mimeType: string;
+  userId: string; selection: "existing" | "create"; systemActions: string[];
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
+  deviceControlInstallContext(context: NativeControlInstallContext): Promise<void>;
+  deviceControlCheckContext(context: NativeControlContext): Promise<void>;
+  deviceControlInvalidateTask(taskId: string): Promise<void>;
+  deviceControlRevokeTask(taskId: string): Promise<void>;
+  deviceControlRevokeSource(sourceId: string): Promise<void>;
+  deviceControlPause(paused: boolean): Promise<void>;
+  deviceControlExecute(request: { context: NativeControlContext; operationId: string; operation: string; input: Record<string, unknown> }): Promise<NativeControlOutcome>;
+  deviceControlReadArtifact(context: NativeControlContext, artifactId: string, offset: number, maxBytes: number): Promise<{ artifactId: string; mediaType: "image/jpeg"; data: string; offset: number; bytes: number; length: number; totalBytes: number; eof: boolean; sha256: string }>;
+  /** Metadata only; caller authentication is enforced by the trusted adapter. */
+  deviceControlOperationGet(sourceId: string, taskId: string, operationId: string): Promise<Record<string, unknown> | null>;
+  deviceControlCapabilities(): Promise<NativeControlCapabilities>;
+  deviceControlListApps(): Promise<Array<{ packageName: string; userId: string; displayName: string }>>;
+  deviceControlOpenAccessibilitySettings(): Promise<void>;
+  /** Trusted phone UI only. Does not approve a grant. Late callbacks are fenced. */
+  deviceControlSelectDocument(options: { selection: "existing" | "create"; mimeTypes?: string[]; displayNameHint?: string }): Promise<NativeControlDocument | null>;
+  safPersistDocument(uri: string, flags: number): Promise<boolean>;
+  deviceControlPickDocument(context: NativeControlContext, options: { selection: "existing" | "create"; mimeTypes?: string[]; displayNameHint?: string }): Promise<NativeControlDocument | null>;
+
   /**
    * Persist the original app preference for native startup and Android 12+ system splash.
    * Call after settings hydration and whenever the preference changes. Resolves after

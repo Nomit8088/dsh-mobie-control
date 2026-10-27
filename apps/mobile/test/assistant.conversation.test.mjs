@@ -10,9 +10,15 @@ function memory() {
 }
 
 test('conversation restores waiting as cancelled and running as unknown without replaying actions', async () => {
-  const store = createConversationStore(memory());
+  const backing = memory();
+  const store = createConversationStore(backing);
   await store.save({ entries: [{ id:'w', role:'action', text:'write', status:'waiting' }, { id:'r', role:'action', text:'write', status:'running' }], history: [] });
-  const restored = await store.load();
+  const live = await store.load();
+  assert.equal(live.entries[0].status, 'waiting');
+  assert.equal(live.entries[1].status, 'running');
+  live.entries[0].status = 'failed';
+  assert.equal((await store.load()).entries[0].status, 'waiting');
+  const restored = await createConversationStore(backing).load();
   assert.equal(restored.entries[0].status, 'cancelled');
   assert.equal(restored.entries[1].status, 'unknown');
   assert.match(restored.entries[1].detail, /结果未确认/);

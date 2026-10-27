@@ -17,6 +17,7 @@ import type {
   SessionPage,
   SessionSnapshot,
 } from "@dsh-mobile/protocol";
+import type { SessionQueueView } from "../chat/queue.ts";
 
 export type ChatItemKind = "user" | "assistant" | "tool" | "notice" | "unknown" | "deliverable" | "command";
 
@@ -157,6 +158,18 @@ export interface ChatViewState {
   todos?: TodoItemView[] | null;
   /** Goal progress from the `goal` projection, when available. */
   goal?: GoalProgressView | null;
+  /**
+   * Pending inbox queue (protocol §5.13), derived from the `inbox` projection on
+   * every `applyProjections`/`applySnapshot`.
+   *
+   * `undefined` means "no projection has been applied yet" and is the only state
+   * in which the queue UI may be entirely absent. Once known it is always one of
+   * three explicit states — see {@link SessionQueueView}: the point of the union
+   * is that an unreadable queue can never be rendered as "0 条排队".
+   *
+   * It is derived state: nothing in the chat pipeline may invent entries here.
+   */
+  queue?: SessionQueueView;
 }
 
 export interface ChatEventMeta {

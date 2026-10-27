@@ -1,4 +1,4 @@
-import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type ImageMediaType } from "@dsh-mobile/protocol";
+import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type ImageMediaType, type QueueItemAction } from "@dsh-mobile/protocol";
 export interface MobileSink {
     readonly id: string;
     send(frame: OutboundFrame): boolean;
@@ -65,6 +65,25 @@ export interface SessionControllerLike {
     projections(request: {
         sessionId: string;
     }, signal: AbortSignal): Promise<unknown>;
+    /**
+     * Mutate one still-pending queued prompt (protocol §5.13).
+     *
+     * OPTIONAL on purpose: this is the gate for the `session/queue` capability. A
+     * host whose `sessionController` predates the verb simply lacks the property,
+     * the bridge withholds the bit, and the phone hides remove/steer instead of
+     * calling a method the host would answer with `protocol/unknown-method`.
+     *
+     * The upstream signature is `updateQueue(request)`; like `projections` it takes
+     * no AbortSignal, so the bridge cannot cancel an in-flight mutation — which is
+     * correct for a durable commit, the same way `cancel` is not cancellable.
+     */
+    updateQueue?(request: {
+        sessionId: string;
+        itemId: string;
+        action: unknown;
+    }): Promise<{
+        accepted: true;
+    }>;
     resolveAgent(sessionId: string): Promise<{
         agent: unknown;
     } | {
@@ -436,6 +455,28 @@ export declare class SessionService {
     projections(args: {
         sessionId: string;
     }): Promise<unknown>;
+    /**
+     * Mutate one still-pending queued prompt (protocol §5.13).
+     *
+     * Delegates to the host's own `updateQueue`, which is the only authority on
+     * whether an item is still pending and whether a steer is still admissible.
+     * The bridge adds no optimistic answer of its own: `accepted` is the host's
+     * receipt, and the phone's authoritative replacement is the next `inbox`
+     * projection. Both refusal codes keep their structured `{itemId}` details so
+     * the phone can reconcile exactly one row.
+     *
+     * The mutation is admitted at most once per request — it is a durable state
+     * change, so a transport retry must not silently double-apply it. Note the
+     * upstream call takes no AbortSignal, so this cannot be cut short; that is the
+     * same shape as `cancel`.
+     */
+    updateQueue(args: {
+        sessionId: string;
+        itemId: string;
+        action: QueueItemAction;
+    }): Promise<{
+        accepted: true;
+    }>;
     /** Prompt with bridge-side in-flight coalescing keyed by (sessionId, requestId). */
     prompt(args: {
         sessionId: string;

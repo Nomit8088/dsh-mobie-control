@@ -38,3 +38,17 @@ export {
   assistantStreamText,
   isCompactCheckpointMessage,
 } from "./parse.ts";
+export {
+  composeQueueRows,
+  parseInboxProjection,
+  parseSessionQueue,
+  queueEmptyExplanation,
+  queueStripSummary,
+  queueTargetLabel,
+  reconcilePendingQueue,
+} from "./queue.ts";
+export type {
+  QueuedMessageView,
+  QueueTarget,
+  SessionQueueView,
+} from "./queue.ts";

@@ -46,6 +46,7 @@ import type {
 import {
   CAP_DEVICE,
   CAP_FILE,
+  CAP_SESSION_QUEUE,
   UPDATE_SIGNING_PUBLIC_KEY,
   b64urlEncode,
   verifyApkUpdate,
@@ -60,6 +61,12 @@ import {
   attachmentSizeError,
 } from "../attachments/limits.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
+import {
+  composeQueueRows,
+  reconcilePendingQueue,
+  type QueuedMessageView,
+  type SessionQueueView,
+} from "../chat/queue.ts";
 import type { ClientEvents } from "../contracts/client.ts";
 import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
 import type { AppDependencies, RunSelfTestRow, SelfTestOptions, SelfTestStep } from "./deps.ts";
@@ -178,6 +185,7 @@ export type ScreenRoute =
   | { name: "chat"; sessionId: string; title?: string }
   | { name: "pending" }
   | { name: "settings" }
+  | { name: "device_control" }
   | { name: "host_settings" }
   | { name: "host_detail"; hostId: string }
   | { name: "pair"; mode?: "scan" | "manual" }
@@ -372,6 +380,44 @@ export interface AppState extends SessionActivityState {
   fileCapability: boolean;
   /** Device tools (protocol §5.12): true only on a ready connection whose bridge advertised `device`. */
   deviceCapability: boolean;
+
+  /**
+   * Pending-inbox queue mutation (protocol §5.13): true only on a ready
+   * connection whose bridge advertised `session/queue`.
+   *
+   * Gates remove/steer ONLY. The queue VIEW comes from the `inbox` projection
+   * (see `ChatViewState.queue`) and still renders read-only on a host that
+   * advertises no queue verb, so an older computer shows an honest list instead
+   * of a dead button.
+   */
+  queueCapability: boolean;
+  /**
+   * True only when the connected host advertises `session/projections`, i.e. the
+   * phone can read the `inbox` projection at all.
+   *
+   * Separate from {@link queueCapability} on purpose: reading the queue and
+   * mutating it are two different host capabilities, and a host can serve the
+   * first without the second. When this is false the UI must say "this computer
+   * cannot provide a queue" instead of showing an empty one.
+   */
+  queueViewCapability: boolean;
+  /**
+   * Locally queued messages awaiting the authoritative `inbox` projection
+   * (protocol §5.13).
+   *
+   * These are NOT a second source of truth: every row carries the client
+   * `requestId` of the send that created it and is dropped the moment the host
+   * either reports it (`rpcId` match) or the grace window expires. They exist
+   * only so the strip answers "did my send land?" within one poll instead of
+   * five seconds of unexplained silence.
+   */
+  pendingQueue: QueuedMessageView[];
+  /** Per-requestId arrival time, for the pending-row grace window. */
+  pendingQueueAt: Record<string, number>;
+  /** One in-flight queue mutation, keyed by item id, so a row cannot double-submit. */
+  queueBusy: string | null;
+  queueError?: string;
+
   /** Raw dependency container, exposed for screens that need optional seams (e.g. the preview cache). */
   deps: AppDependencies;
   attachmentLimits: AttachmentLimits;
@@ -518,6 +564,24 @@ export interface AppActions extends SessionActivityActions {
   stopCurrentSession(): Promise<void>;
 
   /**
+   * Remove one still-pending queued message (protocol §5.13).
+   *
+   * Requires `queueCapability`; refuses locally otherwise instead of calling a
+   * method the host never advertised. On success the row is dropped optimistically
+   * and the authoritative `inbox` projection is re-read, so the list converges on
+   * host state rather than on the phone's belief.
+   */
+  removeQueuedMessage(itemId: string): Promise<boolean>;
+  /**
+   * Promote one queued message into the running turn (protocol §5.13 "steer").
+   *
+   * Only legal while the agent is running and only for a `next-turn` item; the
+   * host answers `session/steer-unavailable` otherwise, which the store turns into
+   * a refresh plus an explanatory toast rather than a raw error.
+   */
+  steerQueuedMessage(itemId: string): Promise<boolean>;
+
+  /**
    * Check the gateway for a newer APK (docs/protocol.md §15).
    *
    * The manifest is verified against the release key COMPILED INTO THE APP before
@@ -588,6 +652,11 @@ const INITIAL_STATE: AppState = {
   attachmentCapability: false,
   fileCapability: false,
   deviceCapability: false,
+  queueCapability: false,
+  queueViewCapability: false,
+  pendingQueue: [],
+  pendingQueueAt: {},
+  queueBusy: null,
   deps: undefined as unknown as AppDependencies,
   attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
   attachmentUploads: {},
@@ -865,7 +934,16 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       const capability = ready && caps !== undefined && caps.includes("attachment");
       const fileCapability = ready && caps !== undefined && caps.includes(CAP_FILE);
       const deviceCapability = ready && caps !== undefined && caps.includes(CAP_DEVICE);
-      set({ attachmentCapability: capability, attachmentLimits: { ...limits }, fileCapability, deviceCapability });
+      const queueCapability = ready && caps !== undefined && caps.includes(CAP_SESSION_QUEUE);
+      const queueViewCapability = ready && caps !== undefined && caps.includes("session/projections");
+      set({
+        attachmentCapability: capability,
+        attachmentLimits: { ...limits },
+        fileCapability,
+        deviceCapability,
+        queueCapability,
+        queueViewCapability,
+      });
     }
 
     /**
@@ -887,6 +965,159 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     function setAttachmentUpload(state: AttachmentUploadState): void {
       if (disposed) return;
       set({ attachmentUploads: { ...get().attachmentUploads, [state.localId]: state } });
+    }
+
+    // -----------------------------------------------------------------------
+    // Pending inbox queue (protocol §5.13)
+    // -----------------------------------------------------------------------
+
+    /**
+     * How long a locally queued row survives without the host confirming it.
+     *
+     * The projection poll is 5s, so this must exceed one poll or every row would
+     * blink out before its durable counterpart arrives. 15s gives up to three
+     * polls of slack — enough for one dropped/slow request — while still
+     * guaranteeing a phantom row cannot outlive the feature's credibility.
+     */
+    const PENDING_QUEUE_GRACE_MS = 15_000;
+
+    /**
+     * Re-derive the renderable queue from the authoritative view plus the local
+     * optimistic rows, and retire the pending rows the host has now confirmed
+     * (or that have outlived their grace window).
+     *
+     * Called on every projection application and after each optimistic send, so
+     * the strip and the store can never disagree about what is queued.
+     */
+    function reconcileQueue(view: SessionQueueView | undefined): void {
+      const nowMs = now();
+      const kept = reconcilePendingQueue(
+        get().pendingQueue,
+        view ?? { status: "unknown", reason: "absent" },
+        nowMs,
+        PENDING_QUEUE_GRACE_MS,
+        (key) => get().pendingQueueAt[key],
+      );
+      const previous = get().pendingQueue;
+      const timeouts: Record<string, number> = {};
+      for (const row of kept) {
+        const key = row.rpcId ?? row.id;
+        const at = get().pendingQueueAt[key];
+        if (at !== undefined) timeouts[key] = at;
+      }
+      if (kept.length === previous.length && kept.every((row, index) => row.id === previous[index]?.id)) return;
+      set({ pendingQueue: kept, pendingQueueAt: timeouts });
+    }
+
+    /**
+     * Record one accepted send as a local queue row.
+     *
+     * Only while the turn is busy: an idle session's prompt starts a turn
+     * immediately, so there is no queue to be in and an optimistic row would be a
+     * lie. The row is keyed by the client `requestId`, which the host persists
+     * into the queued message's `source.rpcId`, so reconciliation is an exact id
+     * match rather than a text comparison.
+     */
+    function rememberQueuedSend(input: { text: string; requestId: string; mode: "queue" | "steer" }): void {
+      // A steer is promoted into the running turn immediately, never queued.
+      if (input.mode !== "queue") return;
+      const chat = get().chat;
+      const busy = chat?.streaming !== undefined;
+      if (!busy) return;
+      const trimmed = input.text.trim();
+      if (trimmed.length === 0) return;
+      const key = input.requestId;
+      const localId = `local:${input.requestId}`;
+      const next = get().pendingQueue.filter((row) => row.id !== localId);
+      next.push({ id: localId, text: trimmed, target: "next-turn", rpcId: input.requestId });
+      set({ pendingQueue: next, pendingQueueAt: { ...get().pendingQueueAt, [key]: now() } });
+    }
+
+    /** Forget every optimistic row: used on host switch/session release. */
+    function clearPendingQueue(): void {
+      if (get().pendingQueue.length === 0 && Object.keys(get().pendingQueueAt).length === 0) return;
+      set({ pendingQueue: [], pendingQueueAt: {}, queueBusy: null, queueError: undefined });
+    }
+
+    /**
+     * Re-read the authoritative queue after a mutation.
+     *
+     * The mutation reply is only a receipt (`{accepted:true}`); the durable truth
+     * is the `inbox` projection, which `refreshSessionMetrics` re-applies through
+     * the reducer. Awaiting it here means the sheet reflects the new queue before
+     * the toast, instead of showing the optimistic removal and then snapping back.
+     */
+    async function refreshQueueProjection(): Promise<void> {
+      await get().refreshSessionMetrics();
+    }
+
+    /**
+     * Shared remove/steer path (protocol §5.13).
+     *
+     * Behavioural rules, all of them about not lying to the user:
+     *  - refused locally (no dead call) when the host advertised no `session/queue`;
+     *  - one mutation at a time, so a double tap cannot clear two rows;
+     *  - optimistic removal of exactly one row by id, then an authoritative
+     *    refresh — the projection, never the guess, is what stays on screen;
+     *  - `session/queue-item-not-found` is a RECONCILE, not a failure: the item
+     *    already ran or was removed elsewhere. The row disappears and the user is
+     *    told it is no longer queued, with no scary error and no retry offer;
+     *  - `session/steer-unavailable` means the turn ended first: same treatment,
+     *    because the queue's real state is now different, not broken.
+     */
+    async function mutateQueue(
+      itemId: string,
+      action: { kind: "remove" } | { kind: "steer" },
+      successText: string,
+    ): Promise<boolean> {
+      const sessionId = get().activeSessionId;
+      if (sessionId === null) return false;
+      if (get().phase.kind !== "ready") {
+        get().showToast("电脑未连接，无法修改队列", "warn");
+        return false;
+      }
+      if (!get().queueCapability || deps.client.updateSessionQueue === undefined) {
+        get().showToast("这台电脑不支持修改队列，请升级电脑端的 DSH Mobile bridge", "warn");
+        return false;
+      }
+      if (get().queueBusy !== null) return false;
+      const isPendingRow = itemId.startsWith("local:");
+      // A local row has no host identity yet: removing/steering it would be a
+      // request about a message the host may not have queued under that id.
+      if (isPendingRow) {
+        get().showToast("这条消息还在等待电脑确认，请稍后再试", "info");
+        return false;
+      }
+      set({ queueBusy: itemId, queueError: undefined });
+      // Optimistic: drop the row now so the sheet reacts to the tap. A failure
+      // path below always refreshes, which restores it if the host disagrees.
+      const previousItems = get().pendingQueue;
+      try {
+        await deps.client.updateSessionQueue({ sessionId, itemId, action });
+        await refreshQueueProjection();
+        get().showToast(successText, "success");
+        return true;
+      } catch (error) {
+        const code = errorCodeOf(error);
+        if (code === "session/queue-item-not-found" || code === "session/steer-unavailable") {
+          // Reconcile: the queue moved on without us. Refresh so the sheet shows
+          // the host's actual pending list, and explain instead of alarming.
+          await refreshQueueProjection();
+          set({ queueError: undefined });
+          get().showToast(
+            code === "session/steer-unavailable"
+              ? "当前回合已结束，这条消息仍在队列中"
+              : "这条消息已经不在队列里了，已刷新队列",
+            "info",
+          );
+          return false;
+        }
+        set({ pendingQueue: previousItems, queueError: `队列操作失败：${describeError(error)}` });
+        get().showToast(`队列操作失败（不会自动重试）：${describeError(error)}`, "error");
+        return false;
+      } finally {
+        set({ queueBusy: null });
+      }
     }
 
     function clearAttachmentUploads(localIds: Iterable<string>): void {
@@ -997,6 +1228,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // Clear every draft's progress entry, including attachments re-used
         // from an earlier failed prompt (those never entered `uploadStates`).
         clearAttachmentUploads(drafts.map((draft) => draft.localId));
+        // Show the accepted prompt in the queue strip immediately, before the
+        // next projection poll can report it. Skipped when the turn is idle (the
+        // prompt starts a turn, it is not queued) and for a steer (it interrupts
+        // instead of waiting), so the strip never claims a queue entry that does
+        // not exist on the host.
+        rememberQueuedSend({ text, requestId, mode });
         set({
           lastSendAttempt: undefined,
           sendHint: mode === "steer" ? "已请求打断并引导" : "已加入队列",
@@ -1041,6 +1278,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       reducer = created;
       reducerUnsubscribe = created.subscribe((state) => {
         setChatState(state);
+        // Every reducer emission may carry a new `inbox` derivation, so the
+        // optimistic rows are reconciled here — one place, so the strip can never
+        // render a row the projection has already retired.
+        reconcileQueue(state.queue);
       });
       return created;
     }
@@ -1076,6 +1317,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         pendingRevision: 0,
         pendingLoading: false,
         pendingError: undefined,
+        // Optimistic queue rows are host-scoped: the requestId that keys them
+        // belongs to the previous computer, so they can never be confirmed there.
+        pendingQueue: [],
+        pendingQueueAt: {},
+        queueBusy: null,
+        queueError: undefined,
         sessions: [],
         sessionsError: undefined,
         sessionsLoading: false,
@@ -1789,15 +2036,26 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
       leaveChat() {
         const routes = get().routes;
-        const top = routes[routes.length - 1];
-        if (top?.name !== "chat") return;
-        if (routes.length > 1) {
-          set({ routes: routes.slice(0, -1) });
-        } else {
-          // Defensive: a chat route with no parent can only come from a stale
-          // persisted stack; fall back to the control surface.
-          set({ routes: [{ name: "sessions" }] });
+        // "Leave the session" means leaving the whole chat section, not just a
+        // chat screen that happens to be on top. The chat page opens child
+        // routes of its own (the deliverable preview, ChatScreen →
+        // `file_preview`); with the old top-must-be-chat test, leaving while one
+        // of those was on top was a silent no-op — the caller (the back button,
+        // or ChatScreen's released-session effect) asked to go home and nothing
+        // happened. Pop everything down to the chat's own parent instead, so one
+        // press always lands on the surface the chat was opened from.
+        let chatIndex = -1;
+        for (let index = routes.length - 1; index >= 0; index -= 1) {
+          if (routes[index]?.name === "chat") {
+            chatIndex = index;
+            break;
+          }
         }
+        if (chatIndex < 0) return; // Not in the chat section: nothing to leave.
+        const parent = routes.slice(0, chatIndex);
+        // Defensive: a chat route with no parent can only come from a stale
+        // persisted stack; fall back to the control surface.
+        set({ routes: parent.length > 0 ? parent : [{ name: "sessions" }] });
         void get().closeSession();
       },
       resetTo(route) {
@@ -2877,6 +3135,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       clearStopping() {
         if (get().stopping) set({ stopping: false });
+      },
+
+      async removeQueuedMessage(itemId) {
+        return mutateQueue(itemId, { kind: "remove" }, "已从队列移除");
+      },
+
+      async steerQueuedMessage(itemId) {
+        return mutateQueue(itemId, { kind: "steer" }, "已打断当前回合并发送");
       },
 
       async refreshPending() {

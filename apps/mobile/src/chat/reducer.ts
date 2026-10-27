@@ -49,6 +49,7 @@ import {
   sessionProjectionAsOfSeq,
   unwrapSessionProjections,
 } from "../ui/codex/session-metrics.ts";
+import { parseInboxProjection } from "./queue.ts";
 import {
   applyChunkToBuffers,
   asArray,
@@ -328,6 +329,11 @@ class ChatReducerImpl implements ChatReducer {
       projections: { ...projections },
       projectionAsOfSeq: asOfSeq,
       metrics: normalizeSessionMetrics(projections),
+      // The queue is derived, never accumulated: every accepted projection block
+      // REPLACES it. A transition to `unknown` (the host detached the agent, so
+      // the inbox left the projection set) therefore clears the rows instead of
+      // leaving earlier poll results on screen as if they were still queued.
+      queue: parseInboxProjection(projections.inbox),
       ...readProgressProjections(projections),
     };
     this.emit();
@@ -400,6 +406,9 @@ class ChatReducerImpl implements ChatReducer {
       projectionAsOfSeq: sessionProjectionAsOfSeq(record.projections),
       projections: projections === undefined ? undefined : { ...projections },
       metrics: normalizeSessionMetrics(projections),
+      // A fresh snapshot is a new baseline: the queue is re-derived from ITS
+      // projections, never carried over from the pre-resync window.
+      queue: parseInboxProjection(projections?.inbox),
       ...readProgressProjections(projections),
     };
     this.emit();

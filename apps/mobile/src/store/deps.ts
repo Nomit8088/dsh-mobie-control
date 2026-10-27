@@ -7,6 +7,7 @@
  * the same store can run against the real mobile/v1 client or the fake client
  * used by unit tests.
  */
+import type { DeviceControlApi } from "../contracts/device-control.ts";
 import type { AppClient, ClientEvents, PairingApi } from "../contracts/client.ts";
 import type { ChatReducer } from "../contracts/chat.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
@@ -120,13 +121,15 @@ export interface AppDependencies {
    * settings section hides itself instead of showing dead buttons.
    */
   deviceTools?: DeviceToolsApi;
+  /** Phone-owned v2 administration. UI never constructs a second policy engine. */
+  deviceControl?: DeviceControlApi;
   /**
    * On-device assistant (需求③, D3): T0 offline skills + T2 cloud loop over
    * the same skill table. Absent in unit tests.
    */
   localAssistant?: {
     /** T0 offline routing (no model, no host). */
-    matchOffline(input: string): { skillId: string; title: string; summary: string; risk: string; args: Record<string, unknown> } | null;
+    matchOffline(input: string): { skillId: string; title: string; summary: string; risk: string; policyManaged?: boolean; args: Record<string, unknown> } | null;
     /** Execute one T0 skill directly (confirmation handled by the UI). */
     runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
     conversation?: {
@@ -134,6 +137,12 @@ export interface AppDependencies {
       save(value: AssistantConversation): Promise<void>;
       clear(): Promise<void>;
     };
+    /** Stop the trusted logical task, including any waiting permission/continuation. */
+    cancel?(reason?: string): Promise<void>;
+    hasPending?(): boolean | Promise<boolean>;
+    /** Notification only: bootstrap resumes the original owner and persists history.
+     * UI reloads conversation; it never creates a user input or resumes by session. */
+    subscribeResume?(listener: (context: { taskId: string; generation: number; originInputId: string; reason: string }) => void): () => void;
     /** Secret-free projection of the selected model and account session. */
     getModelSettings(): Promise<ModelSettings & { signedIn: boolean }>;
     saveModelSettings(config: ModelConfig, apiKey?: string): Promise<void>;

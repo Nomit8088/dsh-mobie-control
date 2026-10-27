@@ -3,7 +3,7 @@ import { createServer as createHttpServer, type Server as HttpServer } from "nod
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { GatewayDb } from "./db.ts";
-import { GatewayRouter } from "./router.ts";
+import { GatewayRouter, RELAY_PHONE_FRAME_MAX_BYTES, RELAY_UPLINK_FRAME_MAX_BYTES } from "./router.ts";
 import { HttpHandler } from "./routes.ts";
 import { UpdateRoutes } from "./updates.ts";
 import { UpdatesAdmin, DEFAULT_UPDATE_PUBLIC_KEY } from "./update-admin.ts";
@@ -15,7 +15,6 @@ import { loadOrCreateAdminToken, loadOrCreateWorkerCredential } from "./credenti
 import { getOrCreateGatewayTls, type GatewayTlsMaterial } from "./tls.ts";
 import type { GatewayConfig } from "./types.ts";
 
-const MAX_WS_PAYLOAD = 1024 * 1024;
 const AUDIT_RETENTION_MS = 30 * 24 * 3600 * 1000;
 
 export class GatewayServer {
@@ -135,8 +134,8 @@ export class GatewayServer {
       db: this.db,
     });
 
-    this.uplinkWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
-    this.connectWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
+    this.uplinkWss = new WebSocketServer({ noServer: true, maxPayload: RELAY_UPLINK_FRAME_MAX_BYTES });
+    this.connectWss = new WebSocketServer({ noServer: true, maxPayload: RELAY_PHONE_FRAME_MAX_BYTES });
 
     this.httpsServer = createServer({
       cert: this.tlsMaterial.certPem,

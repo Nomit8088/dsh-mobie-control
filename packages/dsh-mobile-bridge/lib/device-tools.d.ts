@@ -42,6 +42,7 @@
 import { type ClientResFrame, type DeviceCapabilityReport, type DeviceEffectiveTool, type DeviceToolResultFrame } from "@dsh-mobile/protocol";
 import type { MobileSink } from "./sessions.ts";
 import type { BridgeStore, StoredDeviceGrant } from "./store.ts";
+import type { HostAgent } from "./device-task-owners.ts";
 /** Structural view of the DSH Host `tools` runtime (register + disposer). */
 export interface ToolRuntimeLike {
     register(definition: ToolDefinitionLike): () => void;
@@ -62,6 +63,9 @@ export interface ToolDefinitionLike {
         render: (args: unknown, value: unknown) => Array<{
             type: "text";
             text: string;
+        } | {
+            type: "image";
+            attachment: unknown;
         }>;
     };
     timeoutMs?: number;
@@ -71,9 +75,13 @@ export interface ToolDefinitionLike {
 export interface ToolRunContextLike {
     signal: AbortSignal;
     callId?: string;
+    /** Supplied by the real Host tool runtime, never by tool arguments. */
+    agent?: HostAgent;
 }
 export interface DeviceConnectionInfo {
     id: string;
+    generation?: number;
+    capabilities?: readonly string[];
     deviceId?: string;
     bindingId?: string;
     authEpoch?: number;

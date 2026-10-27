@@ -7,10 +7,37 @@
  * on both the home and chat surfaces. When expanded, the dock renders *below*
  * the input capsule (DeepSeek-mobile order: input -> selected previews -> cards);
  * the tray alone still renders above the capsule when the dock is closed.
+ *
+ * The input is multi-line and grows with its content up to a cap
+ * (`composer-layout.ts`), after which the TextInput scrolls its own text. It has
+ * to stay multi-line: a single-line input turns a long instruction into one
+ * horizontally-scrolling line the user cannot re-read or edit.
+ *
+ * Height contract with the screens: the wrapper below owns `onLayout` ->
+ * `onHeightChange`, and both screens use that number as list clearance. The
+ * growing TextInput is *inside* that wrapper, so every growth re-fires
+ * `onLayout` and the clearance follows without touching either screen.
  */
-import type { ReactNode } from "react";
-import { ActivityIndicator, Pressable, TextInput, View } from "react-native";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  ActivityIndicator,
+  Pressable,
+  TextInput,
+  useWindowDimensions,
+  View,
+  type TextInputProps,
+} from "react-native";
 
+import {
+  COMPOSER_INPUT_PADDING_VERTICAL,
+  COMPOSER_LINE_HEIGHT,
+  COMPOSER_MIN_INPUT_HEIGHT,
+  composerInputMaxHeight,
+  composerInputOverflow,
+  composerMeasurement,
+  composerResolvedInputHeight,
+  composerRowAlignment,
+} from "./composer-layout.ts";
 import { ArrowUpIcon, CircleCloseIcon, MicIcon, PlusIcon } from "./icons.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
@@ -72,6 +99,61 @@ export function CodexComposer({
     backgroundColor: colors.bg,
   };
 
+  const { height: windowHeight } = useWindowDimensions();
+  const maxInputHeight = composerInputMaxHeight(windowHeight);
+  /*
+   * Measured text height. Kept as its own state (not derived from `value`) so
+   * the height survives the re-renders the screens trigger while sending
+   * (`sending` / `disabled` flip): the stored value is only replaced through
+   * `composerMeasurement`, which ignores junk report and only lets an unchanged
+   * draft grow. It is dropped when the text is cleared.
+   */
+  const [contentHeight, setContentHeight] = useState<number | null>(null);
+
+  /* Height actually rendered: native measurement, raised by the newline floor. */
+  const inputHeight = composerResolvedInputHeight(
+    { contentHeight, maxHeight: maxInputHeight },
+    { text: value, maxHeight: maxInputHeight },
+  );
+  const inputOverflow = composerInputOverflow({ contentHeight, maxHeight: maxInputHeight });
+  const rowAlignment = composerRowAlignment(inputHeight);
+  /*
+   * The input is multi-line, so the hint has to say so: screen-reader users
+   * cannot see that Enter no longer sends. Once the cap is reached the content
+   * scrolls inside the box, and the hint says that too (the native multiline
+   * EditText scrolls its own text; there is nothing to tap).
+   */
+  const inputHint = inputOverflow
+    ? "多行输入，回车换行；内容已超过最大高度，可在输入框内上下拖动查看；发送请点右侧发送按钮"
+    : "多行输入，回车换行；发送请点右侧发送按钮";
+
+  /*
+   * Android fires `onContentSizeChange` only from the native text watcher, which
+   * is suppressed while the text is set from JS — a programmatic `setCommand`
+   * (skill draft inserted by the chat screen, or the clear after a send) can
+   * therefore leave a stale measurement behind. Dropping the measurement on
+   * empty text collapses the capsule back to one line; non-empty programmatic
+   * drafts are covered by the newline floor in `composerResolvedInputHeight`.
+   */
+  useEffect(() => {
+    if (value.length === 0) setContentHeight(null);
+  }, [value]);
+
+  /*
+   * The text the stored measurement describes. `onContentSizeChange` arrives
+   * asynchronously, so comparing the current text against this tells the ratchet
+   * whether a smaller report is a real deletion or just a re-render of the same
+   * draft (e.g. `disabled` flipping to true while a send is in flight).
+   */
+  const measuredText = useRef(value);
+  const handleContentSizeChange: NonNullable<TextInputProps["onContentSizeChange"]> = (event) => {
+    const textChanged = measuredText.current !== value;
+    measuredText.current = value;
+    setContentHeight((previous) =>
+      composerMeasurement({ previous, measured: event.nativeEvent.contentSize.height, textChanged }),
+    );
+  };
+
   const capsule = (
     <View
       style={{
@@ -81,7 +163,12 @@ export function CodexComposer({
         borderWidth: 1,
         borderColor: colors.capsuleBorder,
         flexDirection: "row",
-        alignItems: "center",
+        /*
+         * Centre the buttons while the input is one line; drop them to the
+         * bottom once it grows so they stay next to the caret instead of
+         * floating in the middle of a tall capsule.
+         */
+        alignItems: rowAlignment,
         paddingHorizontal: metrics.space.sm + 2,
         paddingVertical: metrics.space.xs,
         gap: 2,
@@ -107,11 +194,35 @@ export function CodexComposer({
         placeholderTextColor={colors.textTertiary}
         value={value}
         onChangeText={onChange}
-        onSubmitEditing={onSend}
-        returnKeyType="send"
+        /*
+         * Multi-line on purpose (see the module doc): Enter must insert a
+         * newline instead of sending. `submitBehavior="newline"` is the prop
+         * that actually decides this on both platforms — RN's Android
+         * `shouldSubmitOnReturn()`/`shouldBlurOnReturn()` return false for it,
+         * so the IME action falls through to the platform default (insert
+         * newline) and `onSubmitEditing` must not be used as a send path.
+         * `blurOnSubmit={false}` states the same intent for readers and keeps
+         * the keyboard up while composing.
+         */
+        multiline
+        submitBehavior="newline"
+        blurOnSubmit={false}
+        returnKeyType="default"
+        textAlignVertical="top"
+        onContentSizeChange={handleContentSizeChange}
         editable={!disabled}
-        multiline={false}
-        style={{ flex: 1, minWidth: 0, minHeight: 44, color: colors.text, fontSize: metrics.font.body, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm }}
+        accessibilityHint={inputHint}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          height: inputHeight,
+          minHeight: COMPOSER_MIN_INPUT_HEIGHT,
+          color: colors.text,
+          fontSize: metrics.font.body,
+          lineHeight: COMPOSER_LINE_HEIGHT,
+          paddingHorizontal: metrics.space.md,
+          paddingVertical: COMPOSER_INPUT_PADDING_VERTICAL,
+        }}
       />
 
       {canSendNow ? (

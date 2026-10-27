@@ -73,6 +73,7 @@ export declare class Bridge {
     private attachments;
     private files;
     private deviceTools;
+    private deviceControl;
     private owner;
     private pending;
     private workspaces;
@@ -125,6 +126,7 @@ export declare class Bridge {
      * (protocol §3.5): a profile without a workspace controller must not advertise
      * it, so the phone falls back to a flat list instead of calling a dead method.
      */
+    private deviceConnection;
     private capabilities;
     /**
      * Identity every attachment operation is scoped to (protocol §5.10.2). The

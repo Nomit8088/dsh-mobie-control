@@ -35,9 +35,14 @@ class DshMobileNativeModule : Module() {
   }
   private val transport: PinnedTransport by lazy {
     PinnedTransport(PinnedClientCache()) { event ->
+      if (event["event"] == "close" || event["event"] == "error")
+        (event["socketId"] as? Number)?.toInt()?.let { DeviceControlRuntime.existing()?.stopRemote(it) }
       sendEvent("onSocketEvent", event)
     }
   }
+
+  private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
+  private fun controlRuntime() = DeviceControlRuntime.get(appContext.applicationContext)
 
   private val identityStore: DeviceIdentityStore by lazy {
     DeviceIdentityStore(appContext.applicationContext)
@@ -131,6 +136,8 @@ class DshMobileNativeModule : Module() {
     }
 
     OnDestroy {
+      DeviceControlRuntime.existing()?.stopAll()
+      documentPicker.cancel()
       cancelPendingAccountLogin()
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
@@ -142,6 +149,7 @@ class DshMobileNativeModule : Module() {
      * results keep flowing to their own handlers.
      */
     OnActivityResult { _, payload ->
+      documentPicker.result(payload.requestCode, payload.resultCode, payload.data)
       if (payload.requestCode == SAF_TREE_REQUEST_CODE) {
         val future = synchronized(treePickLock) {
           val current = pendingTreePick
@@ -156,6 +164,64 @@ class DshMobileNativeModule : Module() {
     // Pinned transport (contracts/transport.ts)
     // ------------------------------------------------------------------------------------
 
+    // v2 control: only trusted orchestration/UI invokes context installation and selectors.
+    AsyncFunction("deviceControlInstallContext") { context: Map<String, Any?>, promise: Promise ->
+      try { controlRuntime().install(context); promise.resolve(null) } catch (e: Throwable) { promise.rejectNative(e) }
+    }
+    AsyncFunction("deviceControlCheckContext") { context: Map<String, Any?>, promise: Promise ->
+      try { controlRuntime().guard.check(context); promise.resolve(null) } catch(e: Throwable) { promise.rejectNative(e) }
+    }
+    AsyncFunction("deviceControlInvalidateTask") { taskId: String, promise: Promise ->
+      controlRuntime().invalidateTask(taskId); promise.resolve(null)
+    }
+    AsyncFunction("deviceControlRevokeTask") { taskId: String, promise: Promise ->
+      controlRuntime().stopTask(taskId); promise.resolve(null)
+    }
+    AsyncFunction("deviceControlRevokeSource") { sourceId: String, promise: Promise ->
+      controlRuntime().stopSource(sourceId); promise.resolve(null)
+    }
+    AsyncFunction("deviceControlPause") { paused: Boolean, promise: Promise ->
+      controlRuntime().pause(paused); promise.resolve(null)
+    }
+    AsyncFunction("deviceControlExecute") { request: Map<String, Any?>, promise: Promise ->
+      try { controlRuntime().execute(request) { promise.resolve(it) } } catch(e: Throwable) { promise.rejectNative(e) }
+    }
+    AsyncFunction("deviceControlReadArtifact") { context: Map<String, Any?>, artifactId: String, offset: Int, maxBytes: Int, promise: Promise ->
+      try { promise.resolve(controlRuntime().readArtifact(context, artifactId, offset, maxBytes)) } catch(e: Throwable) { promise.rejectNative(e) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("deviceControlCapabilities") { promise: Promise ->
+      try { promise.resolve(controlRuntime().capabilities()) } catch(e: Throwable) { promise.rejectNative(e) }
+    }
+    AsyncFunction("deviceControlListApps") { promise: Promise ->
+      try { promise.resolve(controlRuntime().listApps()) } catch(e: Throwable) { promise.rejectNative(e) }
+    }
+    AsyncFunction("deviceControlOperationGet") { sourceId: String, taskId: String, operationId: String, promise: Promise ->
+      try { promise.resolve(controlRuntime().operationGet(sourceId, taskId, operationId)) } catch(e: Throwable) { promise.rejectNative(e) }
+    }
+    AsyncFunction("deviceControlOpenAccessibilitySettings") { promise: Promise ->
+      try {
+        val activity = appContext.currentActivity ?: controlFail("device/foreground-required", "return to the app first")
+        activity.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        promise.resolve(null)
+      } catch(e: Throwable) { promise.rejectNative(e) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("deviceControlPickDocument") { context: Map<String, Any?>, options: Map<String, Any?>, promise: Promise ->
+      try { documentPicker.launch(appContext.currentActivity ?: controlFail("device/foreground-required", "return to the app first"), context, options, promise) }
+      catch(e: Throwable) { promise.rejectNative(e) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("deviceControlSelectDocument") { options: Map<String, Any?>, promise: Promise ->
+      try { documentPicker.launch(appContext.currentActivity ?: controlFail("device/foreground-required", "return to the app first"), null, options, promise) }
+      catch(e: Throwable) { promise.rejectNative(e) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("safPersistDocument") { uri: String, flags: Int, promise: Promise ->
+      try {
+        val bits = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        if (bits == 0) controlFail("device/permission-revoked", "no system grant was selected")
+        appContext.applicationContext.contentResolver.takePersistableUriPermission(android.net.Uri.parse(uri), bits)
+        promise.resolve(true)
+      } catch(e: Throwable) { promise.rejectNative(e) }
+    }
+
     AsyncFunction("request") { url: String, expectedSpkiB64: String, method: String, headers: Map<String, String>, body: String?, promise: Promise ->
       try {
         promise.resolve(transport.request(url, expectedSpkiB64, method, headers, body))
@@ -166,6 +232,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("openSocket") { url: String, expectedSpkiB64: String, socketId: Int, promise: Promise ->
       try {
+        controlRuntime().setRemoteSocket(socketId)
         transport.openSocket(url, expectedSpkiB64, socketId)
         promise.resolve(null)
       } catch (error: Throwable) {
@@ -865,6 +932,7 @@ private fun DeviceIdentity.toNativeMap(): Map<String, Any?> = mapOf(
  */
 private fun Promise.rejectNative(error: Throwable) {
   when (error) {
+    is DeviceControlException -> reject(error.code, error.message, null)
     is UpdateIntegrityException -> reject(error.code, error.message, error)
     is PinnedTransportException -> reject(
       error.code,

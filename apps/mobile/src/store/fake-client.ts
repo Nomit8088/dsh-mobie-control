@@ -116,6 +116,15 @@ export interface FakeClientOptions {
   failOrganization?: Error;
   /** Thrown by `forkSession` only. */
   failFork?: Error;
+  /**
+   * Projection value returned by `sessionProjections`. The queue tests set this
+   * to drive the `inbox` projection through the reducer, exactly as a real host
+   * would; leaving a session out models the cold/unattached case where `inbox`
+   * is absent from `values`.
+   */
+  sessionQueue?: Record<string, ProjectionValue>;
+  /** Thrown by `updateSessionQueue` (protocol §5.13 failure paths). */
+  failSessionQueue?: Error;
 }
 
 export interface FakeClient extends AppClient {
@@ -136,6 +145,10 @@ export interface FakeClient extends AppClient {
   sessionSettings(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
   sessionProjections(sessionId: string): Promise<ProjectionValue>;
+  /** Pending-inbox mutation (protocol §5.13); records the call for assertions. */
+  updateSessionQueue(args: MethodArgsMap["session/queue/update"]): Promise<MethodValueMap["session/queue/update"]>;
+  /** Replace the projection for one session (drives the queue through the reducer). */
+  setSessionQueue(sessionId: string, value: ProjectionValue | undefined): void;
   /** Session organization (protocol §5.8.2/§5.8.4); mutates the fake host sets. */
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<string[]>;
   unarchiveSession(sessionId: string): Promise<string[]>;
@@ -160,6 +173,8 @@ export interface FakeClient extends AppClient {
   setFailUpload(error: Error | undefined): void;
   /** Flip attachment prompt (sendContent) failure for retry tests. */
   setFailSendContent(error: Error | undefined): void;
+  /** Flip the pending-inbox mutation failure (protocol §5.13 test paths). */
+  setFailSessionQueue(error: Error | undefined): void;
   setGatewayPresence(items: GatewayHostPresence[]): void;
   emitPhase(phase: ConnectionPhase): void;
   emitBye(frame: ByeFrame): void;
@@ -399,6 +414,11 @@ export class FakeClientImpl implements FakeClient {
     this.failSendContent = error;
   }
 
+  /** Flip the pending-inbox mutation failure (protocol §5.13 test paths). */
+  setFailSessionQueue(error: Error | undefined): void {
+    (this.options as { failSessionQueue?: Error }).failSessionQueue = error;
+  }
+
   // -- connection ---------------------------------------------------------
 
   private pushPhase(phase: ConnectionPhase): void {
@@ -571,6 +591,10 @@ export class FakeClientImpl implements FakeClient {
       "session/activity", "session/activity/history", "session/job/output", "session/job/kill",
       ...(this.attachmentCapability ? ["attachment"] : []),
       ...(this.fakeCatalog === null ? [] : ["control/catalog", "session/settings/get", "session/settings/update", "session/projections"]),
+      // Pending-inbox mutation (protocol §5.13) is a separate conditional bit: a
+      // host can project the queue without being able to mutate it, so tests that
+      // want the read-only case pass an explicit `capabilities` array instead.
+      "session/queue",
       ...(this.workspaceCapability ? ["workspace/list", "workspace/create", "workspace/rename", "workspace/remove"] : []),
       "session/rename",
       // Forks need no Workspace registry, so the fake always advertises it.
@@ -623,7 +647,24 @@ export class FakeClientImpl implements FakeClient {
   async sessionProjections(sessionId: string): Promise<ProjectionValue> {
     this.requireCapability("session/projections");
     this.calls.push({ method: "sessionProjections", args: { sessionId } });
+    const explicit = this.options.sessionQueue?.[sessionId];
+    if (explicit !== undefined) return explicit;
     return this.options.projections?.[sessionId] ?? null;
+  }
+
+  async updateSessionQueue(args: MethodArgsMap["session/queue/update"]): Promise<MethodValueMap["session/queue/update"]> {
+    this.requireCapability("session/queue");
+    this.calls.push({ method: "updateSessionQueue", args });
+    if (this.options.failSessionQueue !== undefined) throw this.options.failSessionQueue;
+    return { accepted: true };
+  }
+
+  /** Replace the queue projection a test host reports (undefined drops the key). */
+  setSessionQueue(sessionId: string, value: ProjectionValue | undefined): void {
+    const next = { ...(this.options.sessionQueue ?? {}) };
+    if (value === undefined) delete next[sessionId];
+    else next[sessionId] = value;
+    (this.options as { sessionQueue?: Record<string, ProjectionValue> }).sessionQueue = next;
   }
 
   async sessionActivity(sessionId: string): Promise<MethodValueMap["session/activity"]> {

@@ -9,7 +9,8 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { ActionButton, Card, text } from "../ui/codex/Primitives.tsx";
 import { ChevronLeftIcon, GearIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
-import { NeuSegmented } from "../ui/neu/controls.tsx";
+import { NeuSegmented, NeuSwitch } from "../ui/neu/controls.tsx";
+import { changeModelRoute, needsLegacyConfirmation, stopLocalAssistant } from "./local-assistant-control.ts";
 
 type Settings = ModelSettings & { signedIn: boolean };
 function errorText(failure: unknown): string {
@@ -41,9 +42,12 @@ const ACTION_LABELS: Record<string, string> = { waiting: "等待确认", running
 export function LocalAssistantScreen() {
   const colors = useCodexColors();
   const back = useAppStore((state) => state.back);
+  const navigate = useAppStore((state) => state.navigate);
+  const deviceControl = useAppStore((state) => state.deps.deviceControl);
   const assistant = useAppStore((state) => state.deps.localAssistant);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [logicalPending, setLogicalPending] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [loginPhase, setLoginPhase] = useState<AccountLoginPhase>("preparing");
@@ -59,19 +63,27 @@ export function LocalAssistantScreen() {
   const pendingConfirmation = useRef<((allowed: boolean) => void) | null>(null);
   const active = useRef<AbortController | null>(null);
   const sequence = useRef(0);
+  const conversationSave = useRef<Promise<void>>(Promise.resolve());
+  const conversationReadVersion = useRef(0);
   const mounted = useRef(true);
   const nextId = () => `${Date.now().toString(36)}-${++sequence.current}`;
 
   const updateConversation = (change: (current: AssistantConversation) => AssistantConversation) => {
+    if (!mounted.current) return; // Bootstrap persists background execution/continuation.
     const next = change(conversationRef.current);
     next.entries = next.entries.slice(-80);
     next.history = boundHistory(next.history);
     conversationRef.current = next;
     if (mounted.current) setConversation(next);
-    void assistant?.conversation?.save(next).catch(() => { if (mounted.current) setError("对话记录保存失败，当前任务仍可继续"); });
+    conversationSave.current = conversationSave.current.then(() => assistant?.conversation?.save(next)).catch(() => { if (mounted.current) setError("对话记录保存失败，当前任务仍可继续"); });
   };
   const push = (role: AssistantEntry["role"], content: string) => {
     updateConversation((current) => ({ ...current, entries: [...current.entries, { id: nextId(), role, text: content }] }));
+  };
+  const refreshConversation = async () => {
+    const version = ++conversationReadVersion.current;
+    const value = await assistant?.conversation?.load();
+    if (value && mounted.current && version === conversationReadVersion.current) { conversationRef.current = value; setConversation(value); }
   };
   const reload = async () => {
     const value = await assistant?.getModelSettings();
@@ -85,9 +97,20 @@ export function LocalAssistantScreen() {
       if (disposed) return;
       conversationRef.current = value; setConversation(value); setLoaded(true);
     }).catch(() => { if (!disposed) { setError("无法恢复对话记录"); setLoaded(true); } });
+    void Promise.resolve(assistant?.hasPending?.() ?? false).then((pending) => { if (!disposed) setLogicalPending(pending); });
+    let refreshVersion = 0;
+    const unsubscribe = assistant?.subscribeResume?.(() => {
+      const version = ++refreshVersion;
+      void Promise.all([assistant.conversation?.load() ?? emptyConversation(), assistant.hasPending?.() ?? false]).then(([value, pending]) => {
+        if (disposed || version !== refreshVersion) return;
+        conversationRef.current = value; setConversation(value); setLogicalPending(pending);
+      }).catch(() => { if (!disposed) setError("任务状态已更新，对话刷新失败，请稍后重新进入"); });
+    });
     return () => {
-      disposed = true; mounted.current = false;
-      active.current?.abort(); pendingConfirmation.current?.(false);
+      disposed = true; mounted.current = false; unsubscribe?.();
+      // Navigating to authorization must not destroy a still-valid trusted owner.
+      if (!assistant?.cancel) active.current?.abort();
+      pendingConfirmation.current?.(false);
       void assistant?.cancelSignIn().catch(() => undefined);
     };
   }, [assistant]);
@@ -116,15 +139,15 @@ export function LocalAssistantScreen() {
     const turnId = nextId();
     const priorHistory = conversationRef.current.history;
     setInput(""); push("user", message); setBusy(true); setError("");
-    const timer = setTimeout(() => { const timeout = new Error("任务已超时"); timeout.name = "TimeoutError"; controller.abort(timeout); }, 120_000);
+    const timer = deviceControl ? undefined : setTimeout(() => { const timeout = new Error("任务已超时"); timeout.name = "TimeoutError"; controller.abort(timeout); }, 120_000);
     try {
       // Context-dependent followups must reach the model with the preceding turn.
       const offline = /刚才|上面|上一条|改成|改为/.test(message) ? null : assistant.matchOffline(message);
       if (offline !== null) {
         const id = turnId + ":offline";
-        const action: AssistantEntry = { id, role: "action", name: offline.skillId, text: offline.title, status: offline.risk === "read" ? "running" : "waiting", detail: offline.summary };
+        const action: AssistantEntry = { id, role: "action", name: offline.skillId, text: offline.title, status: needsLegacyConfirmation(offline) ? "waiting" : "running", detail: offline.summary };
         updateConversation((current) => ({ ...current, entries: [...current.entries, action] }));
-        if (offline.risk !== "read" && !(await confirmRisk(offline.summary, controller.signal))) {
+        if (needsLegacyConfirmation(offline) && !(await confirmRisk(offline.summary, controller.signal))) {
           controller.signal.throwIfAborted();
           updateConversation((current) => ({ ...current, entries: current.entries.map((entry) => entry.id === id ? { ...entry, status: "cancelled", detail: "已拒绝本次操作" } : entry) }));
           return;
@@ -144,25 +167,41 @@ export function LocalAssistantScreen() {
         if (mounted.current) setSettingsOpen(true);
         return;
       }
+      await conversationSave.current;
+      const bootstrapOwnsHistory = assistant.subscribeResume !== undefined;
       const result = await assistant.runCloud(message, async (_skillId, summary, signal) => confirmRisk(summary, signal ?? controller.signal), {
         signal: controller.signal, history: priorHistory,
-        onEvent: (event) => updateConversation((value) => ({ ...value, entries: applyAssistantEvent(value.entries, event, turnId) })),
+        onEvent: (event) => {
+          if (bootstrapOwnsHistory) void refreshConversation().catch(() => { if (mounted.current) setError("任务记录刷新失败"); });
+          else updateConversation((value) => ({ ...value, entries: applyAssistantEvent(value.entries, event, turnId) }));
+        },
       });
-      updateConversation((value) => ({ entries: [...value.entries, { id: nextId(), role: "assistant", text: result.text || `本次调用了 ${result.toolCalls} 个工具，请查看上方动作结果。` }], history: result.history ?? [...priorHistory, { role: "user", content: message }, { role: "assistant", content: result.text }] }));
+      if (bootstrapOwnsHistory) await refreshConversation();
+      else updateConversation((value) => ({ entries: [...value.entries, { id: nextId(), role: "assistant", text: result.text || `本次调用了 ${result.toolCalls} 个工具，请查看上方动作结果。` }], history: result.history ?? [...priorHistory, { role: "user", content: message }, { role: "assistant", content: result.text }] }));
     } catch (failure) {
       const detail = errorText(failure);
-      updateConversation((current) => ({ ...current, entries: current.entries.map((entry) => entry.id.startsWith(turnId + ":") && (entry.status === "running" || entry.status === "waiting") ? { ...entry, status: entry.status === "running" ? "unknown" : "cancelled", detail: entry.status === "running" ? "任务已结束；请核对目标应用，已开始的操作可能已生效" : "已取消，未执行" } : entry) }));
-      push(controller.signal.aborted ? "info" : "error", detail);
+      if (assistant.subscribeResume) {
+        await refreshConversation().catch(() => undefined);
+        if (mounted.current) setError(detail);
+      } else {
+        updateConversation((current) => ({ ...current, entries: current.entries.map((entry) => entry.id.startsWith(turnId + ":") && (entry.status === "running" || entry.status === "waiting") ? { ...entry, status: entry.status === "running" ? "unknown" : "cancelled", detail: entry.status === "running" ? "任务已结束；请核对目标应用，已开始的操作可能已生效" : "已取消，未执行" } : entry) }));
+        push(controller.signal.aborted ? "info" : "error", detail);
+      }
       await reload().catch(() => undefined);
     } finally {
-      clearTimeout(timer); pendingConfirmation.current?.(false);
+      if (timer !== undefined) clearTimeout(timer); pendingConfirmation.current?.(false);
       if (active.current === controller) active.current = null;
-      if (mounted.current) setBusy(false);
+      const pending = await Promise.resolve(assistant.hasPending?.() ?? false).catch(() => false);
+      if (mounted.current) { setBusy(false); setLogicalPending(pending); }
     }
   };
+  const stop = async () => {
+    pendingConfirmation.current?.(false);
+    try { await stopLocalAssistant(assistant ?? {}, active.current); if (mounted.current) setLogicalPending(false); }
+    catch (failure) { if (mounted.current) setError(errorText(failure)); }
+  };
   const clearConversation = async () => {
-    if (active.current) return;
-    try { await assistant?.conversation?.clear(); conversationRef.current = emptyConversation(); setConversation(emptyConversation()); setError(""); }
+    try { await stopLocalAssistant(assistant ?? {}, active.current, "conversation_cleared"); await conversationSave.current; await assistant?.conversation?.clear(); conversationRef.current = emptyConversation(); setConversation(emptyConversation()); setLogicalPending(false); setError(""); }
     catch { setError("清除对话记录失败，请重试"); }
   };
   const signIn = async () => {
@@ -198,7 +237,9 @@ export function LocalAssistantScreen() {
       <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.md }}>
         <Card style={{ gap: metrics.space.sm }}>
           <Text style={text(metrics.font.small, { color: colors.text })}>{cloudReady ? "云端已连接 · " + settings.model : "离线技能随时可用"}</Text>
-          <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>日程和短信草稿、打开链接、最近照片，以及已授权的文件和日程。云端理解会发送当前对话和必要工具结果；外部动作需确认，保存或发送请在目标应用完成。</Text>
+          <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{deviceControl ? "手机操作由手机能力与授权统一管理。范围内全自动；云端理解会发送当前对话与必要工具结果。可在手机权限中心查看待授权、暂停或停止任务。" : "日程和短信草稿、打开链接、最近照片，以及已授权的文件和日程。云端理解会发送当前对话和必要工具结果；外部动作需确认，保存或发送请在目标应用完成。"}</Text>
+          {deviceControl ? <ActionButton label="手机能力与授权" onPress={() => navigate({ name: "device_control" })} /> : null}
+          {logicalPending ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.tiny, { color: colors.warn })}>手机任务仍在等待授权或操作结算，可离开此页处理。批准后由原任务继续；新的消息会终止原目标。</Text> : null}
           {(!cloudReady || settings?.source === "account") && !settingsOpen ? <View style={{ gap: metrics.space.xs }}>
             <ActionButton label={signingIn ? "取消登录" : settings?.signedIn ? "退出 DeepSeek" : "前往 DeepSeek 官网登录"} variant="secondary" disabled={busy || saving} onPress={() => void (signingIn ? cancelSignIn() : settings?.signedIn ? signOut() : signIn())} />
             <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>在系统浏览器打开官方页面，使用手机号验证码、微信等页面提供的方式登录并授权，完成后返回 App。账号接入为实验性兼容，也可在模型设置中连接自定义服务。</Text>
@@ -212,12 +253,19 @@ export function LocalAssistantScreen() {
             <ActionButton label={signingIn ? "取消登录" : settings?.signedIn ? "退出 DeepSeek" : "前往 DeepSeek 官网登录"} variant="secondary" disabled={busy || saving} onPress={() => void (signingIn ? cancelSignIn() : settings?.signedIn ? signOut() : signIn())} />
           </> : <>
             {draft.source === "custom" ? <>
-              <NeuSegmented value={draft.protocol} onChange={(protocol) => setDraft({ ...draft, protocol })} accessibilityLabel="模型协议" options={[{ value: "openai-chat", label: "OpenAI Chat" }, { value: "anthropic", label: "Anthropic" }]} />
-              <TextInput accessibilityLabel="模型服务地址" value={draft.baseUrl} onChangeText={(baseUrl) => setDraft({ ...draft, baseUrl })} placeholder="https://example.com/v1" placeholderTextColor={colors.textTertiary} autoCapitalize="none" autoCorrect={false} style={fieldStyle} />
+              <NeuSegmented value={draft.protocol} onChange={(protocol) => setDraft(changeModelRoute(draft, { protocol }))} accessibilityLabel="模型协议" options={[{ value: "openai-chat", label: "OpenAI Chat" }, { value: "anthropic", label: "Anthropic" }]} />
+              <TextInput accessibilityLabel="模型服务地址" value={draft.baseUrl} onChangeText={(baseUrl) => setDraft(changeModelRoute(draft, { baseUrl }))} placeholder="https://example.com/v1" placeholderTextColor={colors.textTertiary} autoCapitalize="none" autoCorrect={false} style={fieldStyle} />
             </> : <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>使用你自己的 DeepSeek API 密钥，凭证保存在本机安全存储。</Text>}
             <TextInput accessibilityLabel="API Key" value={apiKey} onChangeText={setApiKey} placeholder={settings?.source === draft.source && settings.hasApiKey ? "已保存密钥；留空保留" : "输入此服务的 API Key"} placeholderTextColor={colors.textTertiary} autoCapitalize="none" autoCorrect={false} secureTextEntry style={fieldStyle} />
           </>}
-          <TextInput accessibilityLabel="模型 ID" value={draft.model} onChangeText={(model) => setDraft({ ...draft, model })} placeholder="模型 ID，例如 deepseek-flash" placeholderTextColor={colors.textTertiary} autoCapitalize="none" autoCorrect={false} style={fieldStyle} />
+          <TextInput accessibilityLabel="模型 ID" value={draft.model} onChangeText={(model) => setDraft(changeModelRoute(draft, { model }))} placeholder="模型 ID，例如 deepseek-flash" placeholderTextColor={colors.textTertiary} autoCapitalize="none" autoCorrect={false} style={fieldStyle} />
+          {draft.source === "custom" ? <View style={{ gap: metrics.space.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+              <View style={{ flex: 1 }}><Text style={text(metrics.font.small, { color: colors.text })}>当前模型路由支持图片</Text></View>
+              <NeuSwitch accessibilityLabel="当前模型路由支持图片" value={draft.inputModalities?.includes("image") === true} disabled={saving || busy || signingIn} onValueChange={(supported) => setDraft({ ...draft, inputModalities: supported ? ["text", "image"] : ["text"] })} />
+            </View>
+            <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>仅在确认此服务地址、协议和模型 ID 支持图片输入时开启。更换任一项后会关闭；先保存新路由，再重新开启。图片会发往此服务，未开启时拒绝视觉模式，结构化工具仍可用。</Text>
+          </View> : null}
           <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
             <ActionButton label={saving ? "保存中…" : "保存"} variant="primary" disabled={busy || signingIn || saving} onPress={() => void save()} />
             <ActionButton label="取消" variant="secondary" disabled={saving || signingIn} onPress={() => { if (settings) setDraft(settings); setApiKey(""); setSettingsOpen(false); setError(""); }} />
@@ -237,7 +285,8 @@ export function LocalAssistantScreen() {
       </ScrollView>
       <View style={{ padding: metrics.space.lg, borderTopWidth: 1, borderTopColor: colors.hairline, flexDirection: "row", gap: metrics.space.sm, alignItems: "center" }}>
         <TextInput accessibilityLabel="本机助手消息" value={input} onChangeText={setInput} placeholder="例如：明天下午3点提醒我开会" placeholderTextColor={colors.textTertiary} style={[fieldStyle, { flex: 1 }]} editable={!busy && loaded} maxLength={16_000} onSubmitEditing={() => void send()} />
-        {busy ? <ActionButton label="停止" variant="secondary" onPress={() => { active.current?.abort(); pendingConfirmation.current?.(false); }} /> : <ActionButton label="发送" variant="primary" disabled={!assistant || !loaded || signingIn || saving || !input.trim()} onPress={() => void send()} />}
+        {busy || logicalPending ? <ActionButton label="停止" variant="secondary" onPress={() => void stop()} /> : <ActionButton label="发送" variant="primary" disabled={!assistant || !loaded || signingIn || saving || !input.trim()} onPress={() => void send()} />}
+        {logicalPending && !busy ? <ActionButton label="发送新目标" variant="primary" disabled={!assistant || !loaded || !input.trim()} onPress={() => void send()} /> : null}
       </View>
       <Modal visible={confirmation !== null} transparent animationType="fade" onRequestClose={() => confirmation?.finish(false)}>
         <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.lg, backgroundColor: "rgba(0,0,0,0.5)" }}>

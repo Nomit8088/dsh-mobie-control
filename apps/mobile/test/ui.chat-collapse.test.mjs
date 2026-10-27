@@ -49,7 +49,7 @@ test("compact checkpoints retain clean summary and host counts for collapsed hea
   const item = reducer.getState().items[0];
   assert.equal(item.kind, "notice");
   assert.equal(item.text, "## Summary\n\n**Keep this detail**");
-  assert.deepEqual(item.compaction, { recordCount: 3, tokenCount: 122634 });
+  assert.deepEqual(item.compaction, { recordCount: 3, tokenCount: 122634, sourceSeq: 10 });
   assert.equal(compactionLabel(item.compaction), "compact · 已压缩 3 条历史记录（约 122634 tokens）");
 });
 

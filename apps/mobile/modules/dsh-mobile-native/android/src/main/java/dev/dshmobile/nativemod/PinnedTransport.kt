@@ -164,6 +164,7 @@ internal class PinnedTransport(
   }
 
   fun closeSocket(socketId: Int, code: Int, reason: String) {
+    DeviceControlRuntime.existing()?.stopRemote(socketId)
     val webSocket = sockets[socketId] ?: return // idempotent: already closed or never opened
     if (code == 1005 || code == 1006 || code == 1015 || code !in 1000..4999) {
       // Reserved/unsendable close codes or invalid values: abort the connection instead.
@@ -224,6 +225,7 @@ internal class PinnedTransport(
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+      DeviceControlRuntime.existing()?.stopRemote(socketId)
       // Complete the closing handshake; OkHttp then calls onClosed.
       try {
         webSocket.close(code, reason)

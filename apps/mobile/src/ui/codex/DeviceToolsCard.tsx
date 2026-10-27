@@ -31,6 +31,18 @@ const STATE_LABELS: Record<string, string> = {
 
 export function DeviceToolsCard() {
   const colors = useCodexColors();
+  const control = useAppStore((state) => state.deps.deviceControl);
+  const navigate = useAppStore((state) => state.navigate);
+  if (!control) return <LegacyDeviceToolsCard />;
+  return <Card>
+    <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>按来源管理手机权限</Text>
+    <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>旧全局授权不自动迁移到任何电脑。请在权限中心选择来源与实际资源；旧授权按钮已停用。</Text>
+    <ActionButton label="打开手机能力与授权" onPress={() => navigate({ name: "device_control" })} />
+  </Card>;
+}
+
+function LegacyDeviceToolsCard() {
+  const colors = useCodexColors();
   const deps = useAppStore((state) => state.deps);
   const deviceCapability = useAppStore((state) => state.deviceCapability);
   const phase = useAppStore((state) => state.phase);

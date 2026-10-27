@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type DeviceToolResultFrame, type OutboundFrame, type ReqFrame, type ResFrame, type Ed25519Identity } from "@dsh-mobile/protocol";
+import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type DeviceToolResultFrame, type DeviceControlEventFrame, type OutboundFrame, type ReqFrame, type ResFrame, type Ed25519Identity } from "@dsh-mobile/protocol";
 import { type AuthenticatedDevice } from "./auth.ts";
 import type { BridgeStore } from "./store.ts";
 import type { TlsMaterial } from "./types.ts";
@@ -37,6 +37,7 @@ export interface TransportCallbacks {
     onDeviceResult?(connection: MobileConnection, frame: DeviceToolResultFrame): void;
     /** Optional progress frames; dropped silently when no handler is set. */
     onDeviceProgress?(connection: MobileConnection, frame: DeviceToolProgressFrame): void;
+    onDeviceControlEvent?(connection: MobileConnection, frame: DeviceControlEventFrame): void;
 }
 export interface TransportSocketLike {
     on(event: "message", cb: (data: WebSocket.RawData, isBinary: boolean) => void): this;
@@ -53,6 +54,7 @@ export declare class MobileConnection {
     readonly openedAt: number;
     readonly transportKind: "lan" | "relay";
     generation: number;
+    negotiatedCapabilities: readonly string[];
     state: "awaiting-hello" | "ready" | "closing" | "closed";
     bindingId: string | undefined;
     deviceId: string | undefined;

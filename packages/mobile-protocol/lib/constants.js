@@ -78,6 +78,8 @@ export const BRIDGE_CAPABILITIES = [
     "session/reorder",
     "session/history",
     "session/send",
+    /** Pending-inbox mutation (protocol §5.13). Conditional: see CAP_SESSION_QUEUE. */
+    "session/queue",
     "session/stop",
     "session/subscribe",
     "session/activity",
@@ -101,8 +103,33 @@ export const CAP_ATTACHMENT = "attachment";
 export const CAP_FILE = "file";
 /** Capability bit gating the device tool channel (protocol §5.12). */
 export const CAP_DEVICE = "device";
+/** Optional extension: advertise only after the trusted controller is installed. */
+export const CAP_DEVICE_CONTROL_V2 = "device-control/v2";
+/** Conservative wire ceilings, not claims about measured device/ROM support. */
+export const DEVICE_CONTROL_LIMITS = {
+    artifactChunkBytes: 64 * 1024,
+    artifactMaxBytes: 8 * 1024 * 1024,
+    imageMaxPixels: 16 * 1024 * 1024,
+    imageMaxCount: 4,
+    maxOperationBytes: 64 * 1024,
+    maxInputTextChars: 16 * 1024,
+    maxListItems: 200,
+};
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export const CAP_WORKSPACE_LIST = "workspace/list";
+/**
+ * Capability bit gating pending-inbox mutation (protocol §5.13).
+ *
+ * Conditional on the Host actually exposing `sessionController.updateQueue`: a
+ * host that predates it must NOT advertise this bit, so the phone hides the
+ * remove/steer affordances instead of calling a method that would answer
+ * `protocol/unknown-method`.
+ *
+ * The queue VIEW is not gated on this bit — it is derived from the `inbox`
+ * projection, which the phone already reads through `session/projections`. That
+ * is what lets an older host still show an honest read-only queue.
+ */
+export const CAP_SESSION_QUEUE = "session/queue";
 /** WebSocket close codes reused as bye.code (protocol.md §2.8). */
 export const CLOSE_CODES = {
     normal: 1000,

@@ -204,6 +204,16 @@ export interface AppClient {
   sessionSettings?(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings?(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
   sessionProjections?(sessionId: string): Promise<ProjectionValue>;
+  /**
+   * Pending-inbox mutation (protocol §5.13). Requires the host's `session/queue`
+   * capability; callers must check `capabilities.includes("session/queue")` first
+   * and hide remove/steer instead of calling a dead method.
+   *
+   * Admitted at most once per call and never auto-retried: the mutation is a
+   * durable host state change, and `session/queue-item-not-found` means the item
+   * already left the queue (reconcile, do not resend).
+   */
+  updateSessionQueue?(args: MethodArgsMap["session/queue/update"]): Promise<MethodValueMap["session/queue/update"]>;
   /** Session activity reads preserve the main subscription and consuming job cursor. */
   sessionActivity?(sessionId: string): Promise<MethodValueMap["session/activity"]>;
   subagentHistory?(args: MethodArgsMap["session/activity/history"]): Promise<MethodValueMap["session/activity/history"]>;

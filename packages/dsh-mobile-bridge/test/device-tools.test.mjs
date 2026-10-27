@@ -170,7 +170,7 @@ async function dispatchRead(channel, harness, { connectionId = "c1", path = "/DC
   const connection = makeConnection(connectionId, harness.frames);
   await channel.setCapabilities(connection, [{ id: toolId, v: 1, state: "granted" }]);
   const definition = harness.definitionNamed("device_fs_read");
-  const pending = definition.execute({ path, offset: 0 }, { signal: new AbortController().signal });
+  const pending = definition.execute({ deviceId: "dev1", path, offset: 0 }, { signal: new AbortController().signal });
   pending.catch(() => {});
   assert.equal(harness.frames.length, 1, "exactly one device/tool/call frame");
   return { pending, callId: harness.frames[0].args.callId, requestId: harness.frames[0].id, connection };
@@ -248,8 +248,9 @@ test("the compiled shapes are byte-for-byte what defineTool produces", () => {
     properties: {
       root: { type: "string", description: "Authorized root path, e.g. /DCIM (must match a granted fs.list scope)" },
       max: { type: "integer", description: "Maximum entries to return (default 50, cap 200)" },
+      deviceId: { type: "string", description: "Exact paired phone deviceId; never inferred from connection recency" },
     },
-    required: ["root"],
+    required: ["root", "deviceId"],
   });
   assert.deepEqual(list.output.schema, {
     type: "object",
@@ -259,7 +260,7 @@ test("the compiled shapes are byte-for-byte what defineTool produces", () => {
   });
 
   const write = definitionNamed(WRITE_TOOL_NAME);
-  assert.deepEqual(write.parameters.required, ["path", "data"]);
+  assert.deepEqual(write.parameters.required, ["path", "data", "deviceId"]);
   assert.deepEqual(write.parameters.properties.append, { type: "boolean", description: "Append instead of overwrite (default false)" });
   assert.deepEqual(write.output.schema.properties.written, {});
 });
@@ -345,20 +346,16 @@ test("fs.write refuses an oversized payload before sending any frame", async () 
   assert.equal(harness.channel.acceptedCount, 0);
 });
 
-test("fs.write accepts a payload exactly at the raw-byte budget", async () => {
+test("legacy fs.write fails closed even when payload fits the raw-byte budget", async () => {
   const harness = makeChannel({ writeEnabled: true, grants: [{ toolId: "fs.write", scope: "fs.write:/" }] });
   const connection = makeConnection("c1", harness.frames);
   await harness.channel.setCapabilities(connection, [{ id: "fs.write", v: 1, state: "granted" }]);
   const write = harness.definitionNamed(WRITE_TOOL_NAME);
-
-  const pending = write.execute(
-    { path: "/DCIM/a.jpg", data: Buffer.alloc(DEVICE_TOOL_RESULT_MAX_BYTES).toString("base64") },
+  await assert.rejects(write.execute(
+    { deviceId: "dev1", path: "/DCIM/a.jpg", data: Buffer.alloc(DEVICE_TOOL_RESULT_MAX_BYTES).toString("base64") },
     { signal: new AbortController().signal },
-  );
-  pending.catch(() => {});
-  assert.equal(harness.frames.length, 1);
-  harness.channel.onResult({ t: "device/tool/result", callId: harness.frames[0].args.callId, ok: true, value: { ok: true, written: 1 } }, "c1");
-  assert.deepEqual(await pending, { ok: true, written: 1 });
+  ), { code: "device/owner-unavailable" });
+  assert.equal(harness.frames.length, 0);
 });
 
 /* ------------------------------------------------------------------ *

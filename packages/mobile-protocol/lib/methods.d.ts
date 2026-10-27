@@ -1,4 +1,5 @@
 /** mobile/v1 method args and values (docs/protocol.md §5, §7). */
+import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
 import type { HostInfo } from "./frames.ts";
 import type { Limits } from "./constants.ts";
@@ -168,6 +169,38 @@ export type ProjectionValue = {
     kind: "migration-required";
     values: Record<string, unknown>;
 } | null;
+/**
+ * One client-requested mutation of a still-pending queued prompt.
+ *
+ * Mirrors the host's `QueueAction` exactly (`@deepseek-ai/dsh-api-session-controller`
+ * `types.d.ts` `QueueAction`): `edit` accepts TEXT blocks only (`session/attachment-invalid`
+ * otherwise), `remove` drops the item, and `steer` promotes it into the running turn —
+ * which the host only allows for a `next-turn` item while the agent is running
+ * (`session/steer-unavailable`).
+ *
+ * `edit` is deliberately part of the wire type even though this App build only ships
+ * remove/steer: the capability is one method and the host already validates it, so a
+ * later edit UI is not a protocol change.
+ */
+export type QueueItemAction = {
+    kind: "edit";
+    content: {
+        type: "text";
+        text: string;
+    }[];
+} | {
+    kind: "remove";
+} | {
+    kind: "steer";
+};
+/**
+ * `session/queue/update` value (protocol §5.13). `accepted` is the host's own
+ * receipt — it means the mutation committed durably, not that the phone's optimistic
+ * guess was right; the authoritative replacement is the next `inbox` projection.
+ */
+export interface SessionQueueUpdateValue {
+    accepted: true;
+}
 export type AnswerValue = "allowed-once" | "rejected";
 export interface QuestionAnswerItem {
     id: string;
@@ -236,7 +269,7 @@ export interface CommandExecuteValue {
     text?: string;
     duplicate?: boolean;
 }
-export interface MethodArgsMap {
+export interface MethodArgsMap extends DeviceControlMethodArgsMap {
     "session/activity": {
         sessionId: string;
     };
@@ -363,6 +396,17 @@ export interface MethodArgsMap {
         content: SendContentPart[];
         clientTimeZone?: string;
     };
+    /**
+     * Mutate one still-pending queued prompt (protocol §5.13). Advertised as the
+     * `session/queue` capability, which is gated on the host actually exposing
+     * `updateQueue`; the phone must hide remove/steer when it is absent. `itemId` is
+     * the DSH `MessageId` of the queued `UserMessage` (the `inbox` projection id).
+     */
+    "session/queue/update": {
+        sessionId: string;
+        itemId: string;
+        action: QueueItemAction;
+    };
     "session/stop": {
         sessionId: string;
     };
@@ -468,7 +512,7 @@ export interface MethodArgsMap {
         answers: QuestionAnswerItem[];
     };
 }
-export type MethodValueMap = {
+export type MethodValueMap = DeviceControlMethodValueMap & {
     "session/activity": SessionActivityValue;
     "session/activity/history": SessionActivityHistoryValue;
     "session/job/output": SessionJobOutputValue;
@@ -550,6 +594,7 @@ export type MethodValueMap = {
         accepted: true;
         duplicate?: boolean;
     };
+    "session/queue/update": SessionQueueUpdateValue;
     "session/stop": {
         accepted: true;
     };

@@ -26,6 +26,7 @@ import {
   type SessionListPageArgs,
   type SessionListPageValue,
   type ImageMediaType,
+  type QueueItemAction,
 } from "@dsh-mobile/protocol";
 
 export interface MobileSink {
@@ -55,6 +56,19 @@ export interface SessionControllerLike {
   page(request: Record<string, unknown>, signal: AbortSignal): Promise<{ records: readonly SessionRecord[]; hasMore: boolean }>;
   follow(request: Record<string, unknown>, signal: AbortSignal): AsyncIterable<Record<string, unknown>>;
   projections(request: { sessionId: string }, signal: AbortSignal): Promise<unknown>;
+  /**
+   * Mutate one still-pending queued prompt (protocol §5.13).
+   *
+   * OPTIONAL on purpose: this is the gate for the `session/queue` capability. A
+   * host whose `sessionController` predates the verb simply lacks the property,
+   * the bridge withholds the bit, and the phone hides remove/steer instead of
+   * calling a method the host would answer with `protocol/unknown-method`.
+   *
+   * The upstream signature is `updateQueue(request)`; like `projections` it takes
+   * no AbortSignal, so the bridge cannot cancel an in-flight mutation — which is
+   * correct for a durable commit, the same way `cancel` is not cancellable.
+   */
+  updateQueue?(request: { sessionId: string; itemId: string; action: unknown }): Promise<{ accepted: true }>;
   resolveAgent(sessionId: string): Promise<{ agent: unknown } | { error: { code?: string; message?: string } }>;
 }
 
@@ -213,15 +227,39 @@ const KNOWN_SESSION_CODES = new Set([
   "session/stop-failed",
   "session/history-unavailable",
   "session/projection-unsupported",
+  /**
+   * Pending-inbox mutation (protocol §5.13). Both already exist verbatim on the
+   * phone's wire vocabulary (errors.ts), so they pass through unmapped and keep
+   * their structured `details` (`{itemId}`) below.
+   */
+  "session/queue-item-not-found",
+  "session/steer-unavailable",
+]);
+
+/**
+ * Codes whose upstream `details` the phone actually uses.
+ *
+ * Every other mapped code drops details: the upstream payload is a Host-internal
+ * structure and the phone renders a localized string anyway. The queue codes are
+ * the exception because `itemId` is what lets the phone reconcile the exact
+ * optimistic row instead of flushing the whole queue on one stale item.
+ */
+const DETAILED_SESSION_CODES = new Set([
+  "session/queue-item-not-found",
+  "session/steer-unavailable",
 ]);
 
 export function mapUpstreamError(error: unknown): BridgeError {
   if (error instanceof BridgeError) return error;
-  const candidate = error as { code?: unknown; name?: unknown; message?: unknown };
+  const candidate = error as { code?: unknown; name?: unknown; message?: unknown; details?: unknown };
   const message = typeof candidate?.message === "string" ? candidate.message : String(error);
   if (candidate?.name === "ApiSessionNotFound") return new BridgeError("session/not-found", message);
   if (typeof candidate?.code === "string") {
-    if (KNOWN_SESSION_CODES.has(candidate.code)) return new BridgeError(candidate.code, message);
+    if (KNOWN_SESSION_CODES.has(candidate.code)) {
+      return DETAILED_SESSION_CODES.has(candidate.code)
+        ? new BridgeError(candidate.code, message, asDetails(candidate.details))
+        : new BridgeError(candidate.code, message);
+    }
     if (candidate.code === "session/writer-held") return new BridgeError("session/agent-busy", message);
     if (candidate.code.startsWith("session/")) return new BridgeError("internal/upstream-error", candidate.code + ": " + message);
   }
@@ -1003,6 +1041,36 @@ export class SessionService {
   async projections(args: { sessionId: string }): Promise<unknown> {
     try {
       return await this.controller.projections({ sessionId: args.sessionId }, requestSignal(this.timeoutMs));
+    } catch (error) {
+      throw mapUpstreamError(error);
+    }
+  }
+
+  /**
+   * Mutate one still-pending queued prompt (protocol §5.13).
+   *
+   * Delegates to the host's own `updateQueue`, which is the only authority on
+   * whether an item is still pending and whether a steer is still admissible.
+   * The bridge adds no optimistic answer of its own: `accepted` is the host's
+   * receipt, and the phone's authoritative replacement is the next `inbox`
+   * projection. Both refusal codes keep their structured `{itemId}` details so
+   * the phone can reconcile exactly one row.
+   *
+   * The mutation is admitted at most once per request — it is a durable state
+   * change, so a transport retry must not silently double-apply it. Note the
+   * upstream call takes no AbortSignal, so this cannot be cut short; that is the
+   * same shape as `cancel`.
+   */
+  async updateQueue(args: { sessionId: string; itemId: string; action: QueueItemAction }): Promise<{ accepted: true }> {
+    const controller = this.controller;
+    if (typeof controller.updateQueue !== "function") throw new BridgeError("protocol/unknown-method", "this host does not support queue updates");
+    try {
+      const value = await controller.updateQueue({ sessionId: args.sessionId, itemId: args.itemId, action: args.action });
+      // A queue mutation changes what the session list should show (a queued
+      // turn may have been cancelled), but it does not change chat history, so
+      // only the list cache is retired.
+      this.invalidateList(args.sessionId);
+      return value.accepted === true ? { accepted: true } : { accepted: true };
     } catch (error) {
       throw mapUpstreamError(error);
     }

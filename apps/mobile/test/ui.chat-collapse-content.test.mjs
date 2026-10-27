@@ -20,6 +20,8 @@ const hooks = registerHooks({
   load(url, context, next) {
     if (url === stubUrl) return { format: "module", shortCircuit: true, source: `
       export const View = "View", Text = "Text", ScrollView = "ScrollView", Pressable = "Pressable";
+      export const Animated = { Text: "Animated.Text" }, Easing = {};
+      export const useEffect = () => {}, useRef = value => ({ current: value });
       export const ReplySignature = "ReplySignature", CodexSheet = "CodexSheet";
       export const ChevronRightIcon = "ChevronRightIcon", FileIcon = "FileIcon", GalleryIcon = "GalleryIcon", GearIcon = "GearIcon", StopIcon = "StopIcon";
       export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", MarkdownContent = "MarkdownContent";

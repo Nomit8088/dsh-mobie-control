@@ -58,7 +58,7 @@ function harness() {
   });
   const args = { "fs.list": { root: ROOT }, "fs.read": { path: ROOT + "/a.txt" }, "media.search": {}, "calendar.read": {} };
   const names = { "fs.list": "device_fs_list", "fs.read": "device_fs_read", "media.search": "device_media_recent", "calendar.read": "device_calendar_upcoming" };
-  const execute = (id) => definitions.get(names[id]).execute(args[id], { signal: new AbortController().signal });
+  const execute = (id) => definitions.get(names[id]).execute({ ...args[id], deviceId: "d1" }, { signal: new AbortController().signal });
   return { api, authorization, kernel, platformStates, calls, client, channel, execute, data, store };
 }
 

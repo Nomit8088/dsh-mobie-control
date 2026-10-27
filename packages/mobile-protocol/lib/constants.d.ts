@@ -61,15 +61,40 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "device"];
+export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "device"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_ATTACHMENT: "attachment";
 /** Capability bit gating the deliverable file read surface (protocol §5.11). */
 export declare const CAP_FILE: "file";
 /** Capability bit gating the device tool channel (protocol §5.12). */
 export declare const CAP_DEVICE: "device";
+/** Optional extension: advertise only after the trusted controller is installed. */
+export declare const CAP_DEVICE_CONTROL_V2: "device-control/v2";
+/** Conservative wire ceilings, not claims about measured device/ROM support. */
+export declare const DEVICE_CONTROL_LIMITS: {
+    readonly artifactChunkBytes: number;
+    readonly artifactMaxBytes: number;
+    readonly imageMaxPixels: number;
+    readonly imageMaxCount: 4;
+    readonly maxOperationBytes: number;
+    readonly maxInputTextChars: number;
+    readonly maxListItems: 200;
+};
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export declare const CAP_WORKSPACE_LIST: "workspace/list";
+/**
+ * Capability bit gating pending-inbox mutation (protocol §5.13).
+ *
+ * Conditional on the Host actually exposing `sessionController.updateQueue`: a
+ * host that predates it must NOT advertise this bit, so the phone hides the
+ * remove/steer affordances instead of calling a method that would answer
+ * `protocol/unknown-method`.
+ *
+ * The queue VIEW is not gated on this bit — it is derived from the `inbox`
+ * projection, which the phone already reads through `session/projections`. That
+ * is what lets an older host still show an honest read-only queue.
+ */
+export declare const CAP_SESSION_QUEUE: "session/queue";
 /** WebSocket close codes reused as bye.code (protocol.md §2.8). */
 export declare const CLOSE_CODES: {
     readonly normal: 1000;

@@ -27,11 +27,17 @@ import { createExpoCacheOps, deliverableCacheKey } from "./preview/expo-cache.ts
 import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
 import { authorizeDeviceKernel, createDeviceToolsApi, DeviceAuthorization } from "./device/authorization.ts";
 import { createNativeDeviceKernel } from "./device/native-kernel.ts";
+import { createControlService } from "./device/control-service.ts";
+import { createNativeControlAdapter } from "./device/control-native.ts";
+import { createControlAdministration, hostControlSourceId } from "./native/control-integration.ts";
+import { invalidateLegacyControlAuthority } from "./native/control-migration.ts";
+import type { DeviceControlRuntime } from "./contracts/control-runtime.ts";
+import { LocalTaskOwnerController, type LocalResumeContext } from "./agent/task-owner.ts";
 import { FilePolicyEngine, createFilePolicyStore, type FileGrant } from "./device/file-policy.ts";
 import { availableSkills, matchSkillOffline, validateSkillArgs } from "./agent/skills.ts";
-import { runAgentTurn, type AgentEvent, type ModelTurnRequest } from "./agent/loop.ts";
-import { createConversationStore } from "./agent/conversation.ts";
-import { createCompatibleModel, createModelSettings } from "./agent/models.ts";
+import { type AgentEvent, type AgentResult, type ModelTurnRequest } from "./agent/loop.ts";
+import { createConversationStore, applyAssistantEvent, boundHistory, summarizeSkillResult } from "./agent/conversation.ts";
+import { createCompatibleModel, createModelSettings, modelCapabilities, supportsModelImages } from "./agent/models.ts";
 import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
 import { createHostStore } from "./store/host-store.ts";
@@ -118,7 +124,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   const crypto = createNativeCrypto();
   // Ensure the device identity exists before the first pairing flow so the UI
   // can show the device id/fingerprint and pairing never blocks on keygen.
-  await crypto.ensureIdentity();
+  const deviceIdentity = await crypto.ensureIdentity();
 
   // Created once: the update bridge is both the version source below and the
   // store's APK self-update seam (docs/protocol.md §15).
@@ -148,7 +154,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   // calls against the native kernel and reports outcomes over the same socket.
   const nativeModule = getNativeModule();
   // L2 file policy (需求① 读写分离): SAF/appdir grants + write tickets.
-  const filePolicy = new FilePolicyEngine(createFilePolicyStore(settingsStore));
+  const legacyFileStore = createFilePolicyStore(settingsStore);
+  const filePolicy = new FilePolicyEngine(legacyFileStore);
   const writeGate: WriteGate = {
     confirmWrite: (path, bytes, options) =>
       new Promise<boolean>((resolve) => {
@@ -173,7 +180,33 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     consumeTicket: (ticketId, target) => filePolicy.consumeTicket(ticketId, target),
   };
   const deviceAuthorization = new DeviceAuthorization(settingsStore);
+  await invalidateLegacyControlAuthority(deviceAuthorization, legacyFileStore);
   const platformKernel = createNativeDeviceKernel(nativeModule);
+  const controlService = await createControlService({
+    storage: createSecureStore("dsh-mobile/control-authority/v2/"),
+    native: createNativeControlAdapter(nativeModule, { platformKernel }),
+    id: () => ExpoCrypto.randomUUID(),
+  });
+  const control = await createControlAdministration({
+    service: controlService, native: nativeModule, hostStore, client, platform: platformKernel,
+    migrationPending: async () => (await filePolicy.listGrants()).length > 0,
+    migrationDirectories: async () => {
+      const [grants, states] = await Promise.all([filePolicy.listGrants(), platformKernel.toolStates()]);
+      const roots = states.filter((row) => row.id === "fs.read" && (row.state === "granted" || row.state === "partial")).flatMap((row) => row.granted ?? []);
+      return grants.map((grant) => ({ displayName: grant.displayName, mode: grant.mode, available: roots.includes(grant.treeUri ?? grant.absPath ?? "") }));
+    },
+  });
+  (client as AppClient & { deviceControlRuntime: DeviceControlRuntime }).deviceControlRuntime = control.runtime;
+  // Removing a paired source takes effect on this phone, even while that host is offline.
+  const removeHost = hostStore.remove.bind(hostStore);
+  hostStore.remove = async (hostId) => {
+    const host = await hostStore.get(hostId);
+    if (host) {
+      await controlService.registerSource({ sourceId: hostControlSourceId(host), kind: "host", displayName: host.hostName });
+      await controlService.setSourceEnabled(hostControlSourceId(host), false);
+    }
+    await removeHost(hostId);
+  };
   const deviceKernel = authorizeDeviceKernel(platformKernel, deviceAuthorization);
   const deviceExecutor = new DeviceExecutor(
     deviceKernel,
@@ -273,11 +306,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       cacheKey: deliverableCacheKey,
     },
     deviceTools,
+    deviceControl: control.api,
     // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
       const skillContext = createNativeSkillContext(nativeModule, deviceKernel, deviceExecutor);
-      const skills = availableSkills(skillContext);
-      const skillsById = new Map(skills.map((skill) => [skill.id, skill]));
       const models = createModelSettings(settingsStore);
       const account = createDeepSeekAccount({
         store: settingsStore,
@@ -301,19 +333,86 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         openBrowser: (url) => Linking.openURL(url),
         appVersion, osVersion: String(Platform.Version),
       });
+      const conversation = createConversationStore(settingsStore);
+      const resumeListeners = new Set<(context: LocalResumeContext) => void>();
+      let lastCloud: { input: string; confirm: (skillId: string, summary: string, signal?: AbortSignal) => Promise<boolean>; options: { signal?: AbortSignal; history?: ModelTurnRequest["messages"]; onEvent?: (event: AgentEvent) => void } } | undefined;
+      let lastOffline: { skillId: string; args: Record<string, unknown> } | undefined;
+      let persistence: Promise<void> = Promise.resolve();
+      let ownerEpoch = 0;
+      const persist = (change: (value: Awaited<ReturnType<typeof conversation.load>>) => Awaited<ReturnType<typeof conversation.load>>) => {
+        const next = persistence.then(async () => { await conversation.save(change(await conversation.load())); });
+        persistence = next.catch(() => logger("assistant history persistence failed"));
+        return next;
+      };
+      const notifyResume = (context: LocalResumeContext) => { for (const listener of resumeListeners) { try { listener(context); } catch { /* UI cannot alter ownership. */ } } };
+      const controller = new LocalTaskOwnerController({
+        service: controlService, deviceId: deviceIdentity.deviceId, createId: () => ExpoCrypto.randomUUID(),
+        onError: (error) => { logger("local continuation failed"); void persist((value) => ({ ...value, entries: [...value.entries, { id: ExpoCrypto.randomUUID(), role: "error", text: error instanceof Error ? error.message : "手机任务续接失败" }] })); },
+        onResume: async (context) => {
+          const resumeEpoch = ownerEpoch;
+          if (!controller.isCurrent(context.taskId)) return;
+          if (lastOffline) {
+            const skill = skillsById.get(lastOffline.skillId);
+            if (skill) {
+              const result = await controller.executeSkill(skill, lastOffline.args, skillContext);
+              const summary = summarizeSkillResult(skill.id, result);
+              await persist((value) => ownerEpoch !== resumeEpoch ? value : ({ ...value, entries: [...value.entries, { id: ExpoCrypto.randomUUID(), role: "action", name: skill.id, text: skill.title, status: summary.status, detail: summary.text }] }));
+              await controller.finishIfIdle();
+            }
+          } else if (lastCloud) await runCloudOwned(lastCloud.input, lastCloud.confirm, { ...lastCloud.options, signal: undefined }, context.taskId);
+          if (resumeEpoch === ownerEpoch) notifyResume(context);
+        },
+      });
+      const skills = availableSkills(controller.context(skillContext));
+      const skillsById = new Map(skills.map((skill) => [skill.id, skill]));
+      const runCloudOwned = async (input: string, confirm: (skillId: string, summary: string, signal?: AbortSignal) => Promise<boolean>, options: {
+        signal?: AbortSignal; history?: ModelTurnRequest["messages"]; onEvent?: (event: AgentEvent) => void;
+      } = {}, resumeTaskId?: string): Promise<AgentResult> => {
+        const epoch = resumeTaskId ? ownerEpoch : ++ownerEpoch;
+        const turnId = "runtime:" + ExpoCrypto.randomUUID();
+        let expectedTaskId = resumeTaskId;
+        if (!resumeTaskId) {
+          lastOffline = undefined; lastCloud = { input, confirm, options };
+          expectedTaskId = (await controller.startGoal({ originInputId: ExpoCrypto.randomUUID(), input })).taskId;
+          await persist((value) => ownerEpoch !== epoch || value.entries.at(-1)?.role === "user" && value.entries.at(-1)?.text === input ? value : ({ ...value, entries: [...value.entries, { id: turnId + ":user", role: "user", text: input }] }));
+        }
+        if (ownerEpoch !== epoch || !expectedTaskId || !controller.isCurrent(expectedTaskId)) throw new Error("device/cancelled");
+        const config = await models.get();
+        const credential = config.source === "account" ? await account.getToken() : await models.key(config);
+        if (ownerEpoch !== epoch || !controller.isCurrent(expectedTaskId)) throw new Error("device/cancelled");
+        if (!credential?.trim()) { await controller.cancel("missing_model_credentials"); throw new Error(config.source === "account" ? "请先登录 DeepSeek" : "请先配置模型服务的 API Key"); }
+        controller.setImageSupport(supportsModelImages(config, modelCapabilities(config)));
+        const callModel = createCompatibleModel({ config, credential, capabilities: modelCapabilities(config), resolveArtifact: controller.artifactResolver(),
+          ...(config.source === "account" ? { onUnauthorized: () => account.rejectToken(credential) } : {}),
+        });
+        try {
+          const result = await controller.run({ skills, context: skillContext, callModel, signal: options.signal, history: options.history, expectedTaskId,
+            onHistory: (history) => { void persist((value) => ownerEpoch !== epoch ? value : ({ ...value, history: boundHistory(history) })); },
+            onEvent: (event) => { void persist((value) => ownerEpoch !== epoch ? value : ({ ...value, entries: applyAssistantEvent(value.entries, event, turnId) })).then(() => { if (ownerEpoch === epoch) options.onEvent?.(event); }); },
+            confirm: async (skill, args, signal) => confirm(skill.id, skill.summarize(args), signal ?? options.signal),
+          });
+          await persist((value) => ownerEpoch !== epoch ? value : ({ entries: [...value.entries, { id: turnId + ":result", role: "assistant", text: result.text || (result.pending ? "任务正在等待手机授权或操作结算。" : "本轮处理结束，请核对操作结果。") }], history: result.history }));
+          return result;
+        } catch (error) {
+          await persist((value) => ownerEpoch !== epoch ? value : ({ ...value, entries: [...value.entries, { id: turnId + ":error", role: "error", text: error instanceof Error ? error.message : "手机助手执行失败" }] }));
+          throw error;
+        }
+      };
       return {
-        conversation: createConversationStore(settingsStore),
+        conversation,
+        cancel: (reason?: string) => { ownerEpoch++; lastCloud = undefined; lastOffline = undefined; return controller.cancel(reason); },
+        hasPending: () => controller.hasPending,
+        subscribeResume: (listener: (context: LocalResumeContext) => void) => { resumeListeners.add(listener); return () => resumeListeners.delete(listener); },
         matchOffline(input: string) {
           const now = Date.now();
           const match = matchSkillOffline(input, now);
           if (match === null) return null;
-          return {
-            skillId: match.skill.id,
-            title: match.skill.title,
-            summary: match.skill.summarize(match.args),
-            risk: match.skill.risk,
-            args: match.args,
-          };
+          const mapped = match.skill.id === "photos.recent" ? { skillId: "device_media_search", args: { ...match.args, resourceId: "resource:media" } }
+            : match.skill.id === "calendar.upcoming" ? { skillId: "device_calendar_read", args: { resourceId: "resource:calendar", days: match.args.days, limit: match.args.max } }
+            : match.skill.id === "files.roots" ? { skillId: "device_task_status", args: {} } : null;
+          if (!mapped) return null;
+          const skill = skillsById.get(mapped.skillId)!;
+          return { skillId: skill.id, title: skill.title, summary: skill.summarize(mapped.args), risk: skill.risk, args: mapped.args, policyManaged: true };
         },
         async runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal) {
           const skill = skillsById.get(skillId);
@@ -321,34 +420,25 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           const validation = validateSkillArgs(skill, args);
           if (!validation.ok) throw new Error(validation.error);
           signal?.throwIfAborted();
-          return await skill.execute(args, skillContext, signal);
+          ownerEpoch++;
+          lastCloud = undefined; lastOffline = { skillId, args };
+          await controller.startGoal({ originInputId: ExpoCrypto.randomUUID(), input: skill.summarize(args) });
+          const result = await controller.executeSkill(skill, args, skillContext, signal);
+          await controller.finishIfIdle();
+          return result;
         },
         async getModelSettings() {
           return { ...(await models.get()), signedIn: await account.hasSession() };
         },
-        saveModelSettings: models.save,
+        saveModelSettings: async (...args: Parameters<typeof models.save>) => { ownerEpoch++; await controller.cancel("model_route_changed"); await models.save(...args); },
         signIn: account.signIn,
         cancelSignIn: account.cancelSignIn,
-        signOut: account.signOut,
-        clearApiKey: models.clearKey,
+        signOut: async () => { ownerEpoch++; await controller.cancel("signed_out"); await account.signOut(); },
+        clearApiKey: async () => { ownerEpoch++; await controller.cancel("credentials_removed"); await models.clearKey(); },
         async runCloud(input: string, confirm: (skillId: string, summary: string, signal?: AbortSignal) => Promise<boolean>, options: {
           signal?: AbortSignal; history?: ModelTurnRequest["messages"]; onEvent?: (event: AgentEvent) => void;
         } = {}) {
-          const config = await models.get();
-          const credential = config.source === "account" ? await account.getToken() : await models.key(config);
-          if (!credential?.trim()) throw new Error(config.source === "account" ? "请先登录 DeepSeek" : "请先配置模型服务的 API Key");
-          const callModel = createCompatibleModel({
-            config, credential,
-            ...(config.source === "account" ? { onUnauthorized: () => account.rejectToken(credential) } : {}),
-          });
-          return await runAgentTurn({
-            input,
-            skills,
-            context: skillContext,
-            callModel,
-            ...options,
-            confirm: async (skill, args, signal) => confirm(skill.id, skill.summarize(args), signal ?? options.signal),
-          });
+          return runCloudOwned(input, confirm, options);
         },
       };
     })(),

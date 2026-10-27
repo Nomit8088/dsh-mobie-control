@@ -11,6 +11,7 @@
  *  - fetch is injected so tests run without a network.
  */
 import type { ModelTurnRequest, ModelTurnResponse, ToolCallRequest } from "./loop.ts";
+import { hasImages, textOf, ImageContentError } from "./content.ts";
 
 export const DEEPSEEK_API_KEY_SETTING = "dsh-mobile/agent/deepseek-key";
 
@@ -46,6 +47,7 @@ export function createDeepSeekModel(options: DeepSeekOptions) {
   /** Only used when the API omits `tool_calls[].id` (it normally never does). */
   let fallbackSeq = 0;
   return async function callModel(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    if (request.messages.some((message) => hasImages(message.content))) throw new ImageContentError("device/model-unsupported", "此旧模型适配器未验证图片输入，请使用已配置能力的模型路由");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -57,7 +59,7 @@ export function createDeepSeekModel(options: DeepSeekOptions) {
           model,
           messages: request.messages.map((message) => ({
             role: message.role,
-            content: message.content,
+            content: textOf(message.content),
             // OpenAI wire shape: {id, type:"function", function:{name,arguments}}.
             // Sending the loop's flat {name,arguments} shape (or dropping `id`)
             // makes every follow-up request that contains a tool result invalid.
