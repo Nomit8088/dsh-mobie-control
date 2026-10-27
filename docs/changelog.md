@@ -6,6 +6,47 @@
 
 ---
 
+## 2026-10-27 · App UI 三项优化：多行输入、返回首页、繁忙发送与消息队列（本地构建，未发布）
+
+- 触发：用户反馈三条界面缺陷——① 会话输入框输入超过一行就锁死在一行，长消息没法看和改；
+  ② 会话过程中回不到首页，要求排查逻辑原因；③ 不支持「繁忙时的发送行为」，消息队列界面从未实现。
+- **① 输入框多行自适应（`Composer.tsx` + 新 `composer-layout.ts`）**：
+  根因是 `multiline={false}` 配 `returnKeyType="send"` 与固定 `minHeight: 44`——换行在渲染层被禁用，
+  长文本只能横向滚成一行。改为多行、按 `onContentSizeChange` 自适应从 1 行长到上限
+  （6 行 = 148dp，且不超过视口 28%，短屏自动降为约 4 行），到上限后**框内滚动**。
+  回车恢复为换行（`submitBehavior="newline"`，已对 RN 0.88 Android 源码核实其确实抑制 submit），
+  发送只经右侧按钮；长按发送仍开「打断并引导」。
+  高度经原 `onLayout → onHeightChange` 上报，两个屏幕的列表避让无需改动即跟随。
+- **② 会话中无法返回首页（四条独立根因，详见[交接](./handoff/2026-10-27-chat-back-navigation.md)）**：
+  - `leaveChat()` 原先要求**栈顶正好是 chat**，而会话页会压入子路由（交付物预览），
+    此时返回是**静默 no-op** → 改为「离开整个会话区」，弹到 chat 的父路由并始终释放订阅；
+  - `AppNavigator` 的硬件返回键在 `leaveChat()` 无效时**仍返回 `true` 消费按键**，
+    与卡死无法区分 → 改为仅在路由确实变化时消费，否则交还系统；
+  - 发送/设置在途时 `sending`/`controlsSaving` 会跨会话残留，回首页后撰写栏仍被禁用、
+    发指令只弹「忙」→ `closeSession()` 统一归零这些标志；
+  - `control/catalog`、`workspace/list` 只 cast 不深校验，非字符串标签会让
+    `buildSessionInfoRows` 在 **ChatScreen 渲染期抛错**，根 `ErrorBoundary` 随即整屏替换导航树
+    （页面里再无返回按钮）→ 新增 `labelOr()` 使标签渲染对任意输入不抛。
+  顶栏返回命中区同时从约 19dp 的裸 chevron 改为 44dp 标准按钮。
+- **③ 繁忙时发送行为与消息队列（全栈，协议 §5.13）**：
+  手机**早已每 5 秒收到含 `inbox` 的投影，只是从没有代码读它**——这就是「队列界面没实现」的直接原因。
+  新增 `session/queue/update`（`edit|remove|steer`）+ 能力位 `session/queue` + 错误码
+  `session/queue-item-not-found` / `session/steer-unavailable`；bridge 委托上游 `updateQueue`，
+  能力位按「宿主确实有该动词」实时判定，老宿主不广告、手机自动隐藏改写入口（只读队列仍可用）。
+  手机解析 `inbox → {"next-turn","next-step"}` 为三态判别联合
+  `{unsupported} | {unknown(absent|malformed)} | {ready, items}`，**绝不把「拿不到」当成「0 条」**：
+  仅在两数组都存在且为空时才显示「队列为空」，其余显示「无法获取队列」。
+  UI 沿用「会话活动」横条的视觉语汇（strip + Sheet），支持移除与对 running 回合的「立即打断并发送」；
+  繁忙发送默认排队、乐观行按 `rpcId` 与权威行对账，空闲发送与 steer 不产生队列行。
+- 验证：mobile **1083/1083**、协议 **55/55**、bridge **332/332**、网关 **85/85**，全部 0 失败；
+  根与 mobile `tsc` 均 **0 error**；`lib/` 已重建并核对新符号。
+  新增测试：composer 35、导航 13、队列 20+18+3+8、标签健壮性 1。
+- 未做：真机/模拟器手工验收（本机无 adb 设备与 Android SDK 模拟器）；未发布在线更新通道。
+  需人工确认：到上限后框内滚动**没有可见滚动条**（RN 0.88 的 `TextInput` 不支持
+  `showsVerticalScrollIndicator`）、生成中返回手感、以及 `inbox` 在真实宿主上的可用窗口。
+
+---
+
 ## 2026-10-27 · 开屏尺寸、眨眼图层与 App 深浅主题（本地构建，未发布）
 
 - 修复闭眼图层按原始尺寸溢出到右下角：开眼/闭眼改用同尺寸设计母版，各层均显式指定相同显示宽高。

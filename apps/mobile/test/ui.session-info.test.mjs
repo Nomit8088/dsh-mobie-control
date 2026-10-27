@@ -163,3 +163,27 @@ test("composition legend covers exactly the three projection buckets", () => {
   assert.deepEqual(CONTEXT_BREAKDOWN_ROWS.map((row) => row.field), ["systemTokens", "toolsTokens", "messageTokens"]);
   assert.deepEqual(CONTEXT_BREAKDOWN_ROWS.map((row) => row.key), ["system", "tools", "messages"]);
 });
+
+/*
+ * 需求2 (会话过程中无法返回首页) regression: the chat header must never be the
+ * thing that throws.
+ *
+ * `control/catalog` and `workspace/list` are cast by the client, not
+ * deep-validated, so a malformed host can hand us a non-string label. The sheet
+ * used to call `.trim()` on it directly; that throws during ChatScreen's render,
+ * and the root ErrorBoundary (App.tsx) then replaces the WHOLE navigator with a
+ * "界面渲染出错" screen that has no back affordance — i.e. the user cannot get
+ * home. A label is never worth that, so a bad one must degrade, not throw.
+ */
+test("a malformed host label degrades to the placeholder instead of throwing", () => {
+  for (const bad of [123, {}, [], true, null, undefined]) {
+    const rows = buildSessionInfoRows({ presetLabel: bad, workspaceLabel: bad });
+    assert.equal(rows.sessionRows[0][1], "未提供", `preset label ${JSON.stringify(bad)} must not throw or leak`);
+    assert.equal(rows.sessionRows[1][1], "—", `workspace label ${JSON.stringify(bad)} must not throw or leak`);
+  }
+  // Valid labels keep their exact previous behaviour (trimmed, blank -> fallback).
+  assert.equal(buildSessionInfoRows({ presetLabel: "  padded  " }).sessionRows[0][1], "padded");
+  assert.equal(buildSessionInfoRows({ presetLabel: "   " }).sessionRows[0][1], "未提供");
+  assert.equal(buildSessionInfoRows({ workspaceLabel: "   " }).sessionRows[1][1], "—");
+  assert.equal(buildSessionInfoRows({ workspaceLabel: "dsh" }).sessionRows[1][1], "dsh");
+});

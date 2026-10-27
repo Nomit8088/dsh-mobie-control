@@ -175,6 +175,20 @@ export interface SessionInfoRows {
   sessionRows: Array<[string, string]>;
 }
 
+/**
+ * Trim one host-supplied label, falling back when it is absent or unusable.
+ *
+ * The types say `string`, but the values come from `control/catalog` and
+ * `workspace/list`, which the client casts rather than deep-validates. Calling
+ * `.trim()` on a non-string throws, and a throw here happens during the chat
+ * screen's render — the root ErrorBoundary would then replace the whole
+ * navigator with a screen that has no way back to the home surface. A label is
+ * never worth that, so a malformed one degrades to the fallback instead.
+ */
+function labelOr(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value.trim() || fallback : fallback;
+}
+
 /** Legend rows of the heuristic composition, in bar-segment order. */
 export const CONTEXT_BREAKDOWN_ROWS: ReadonlyArray<{
   key: Exclude<ContextBreakdownKey, "total">;
@@ -200,8 +214,8 @@ export function buildSessionInfoRows(input: SessionInfoInput): SessionInfoRows {
   const segments = buildContextBarSegments(occupancy?.percent ?? 0, breakdown);
 
   const sessionRows: Array<[string, string]> = [
-    ["Agent 预设", input.presetLabel?.trim() || "未提供"],
-    ["工作区", input.workspaceLabel?.trim() || "—"],
+    ["Agent 预设", labelOr(input.presetLabel, "未提供")],
+    ["工作区", labelOr(input.workspaceLabel, "—")],
     ["轮数", formatMetricCount(metrics?.turns)],
     ["步数", formatMetricCount(metrics?.steps)],
     ["生成速度", formatTokenRate(metrics?.tokensPerSecond)],

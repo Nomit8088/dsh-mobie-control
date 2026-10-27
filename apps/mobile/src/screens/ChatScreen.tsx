@@ -155,13 +155,25 @@ export function ChatScreen() {
   const currentHostId = useAppStore((state) => state.currentHostId);
   const workspaces = useAppStore((state) => state.workspaces);
   const sessionWorkspaceId = useAppStore((state) => state.sessions.find((item) => item.sessionId === state.activeSessionId)?.workspaceId);
-  const workspaceLabel = workspaces?.items.find((item) => item.workspaceId === sessionWorkspaceId)?.title ?? "未分组";
+  const rawWorkspaceLabel = workspaces?.items.find((item) => item.workspaceId === sessionWorkspaceId)?.title;
+  const workspaceLabel = typeof rawWorkspaceLabel === "string" && rawWorkspaceLabel.length > 0 ? rawWorkspaceLabel : "未分组";
   const sessionSettings = useAppStore((state) => state.sessionSettings);
   const catalog = useAppStore((state) => state.controlCatalog);
   const projectedPreset = typeof chat?.projections?.agentPreset === "string" ? chat.projections.agentPreset : undefined;
   const presetId = sessionSettings?.sessionId === activeSessionId ? sessionSettings.preset ?? projectedPreset : projectedPreset;
   const preset = catalog?.presets.find((item) => item.id === presetId);
-  const presetLabel = preset?.label ?? presetId ?? "未提供";
+  /*
+   * Host-supplied labels are strings BY CONSTRUCTION, but only string-typed in
+   * the wire contract: `control/catalog` and `workspace/list` are cast, not
+   * deep-validated (`app-client.ts` `controlCatalog`). `buildSessionInfoRows`
+   * calls `.trim()` on both, so a non-string would throw during this screen's
+   * render — and the root ErrorBoundary (App.tsx) then replaces the WHOLE
+   * navigator with a "界面渲染出错" screen that has no back affordance at all.
+   * The header owns the only visible way home, so it must never be the thing
+   * that throws.
+   */
+  const rawPresetLabel = preset?.label ?? presetId;
+  const presetLabel = typeof rawPresetLabel === "string" && rawPresetLabel.length > 0 ? rawPresetLabel : "未提供";
 
   // A chat screen is only reachable through a live subscription. `chat` is
   // briefly null while a resync/reconnect rebuilds the window, so the guard is
