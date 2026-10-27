@@ -115,6 +115,15 @@ class DshMobileNativeModule : Module() {
 
     Events("onSocketEvent", "onUpdateDownloadEvent")
 
+    AsyncFunction("syncSplashTheme") { mode: String, promise: Promise ->
+      try {
+        SplashAppearance.sync(appContext.applicationContext, mode)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.reject("ERR_SPLASH_THEME", error.message ?: "Could not sync splash appearance", error)
+      }
+    }.runOnQueue(Queues.MAIN)
+
     OnCreate {
       updater.addListener(updateListenerOwner) { snapshot ->
         sendEvent("onUpdateDownloadEvent", snapshot)

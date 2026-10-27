@@ -1,12 +1,15 @@
 /** A quiet singing idle: native-driver motion, two persistent speech layers. */
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Animated, Easing, StyleSheet, Text, View } from "react-native";
+import { Animated, Easing, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import {
   MASCOT_INPUT, MASCOT_TILT, MASCOT_Y, SONG_COLORS, SONG_DELAY_MS,
   SONG_INPUT, SONG_VERSES, SONG_OPACITY, SONG_PERIOD_MS, SONG_TRANSITION_MS, SONG_Y,
 } from "./splash-timeline.ts";
 
-export function SplashPerformance({ still, size, children }: { still: boolean; size: number; children: ReactNode }) {
+export function SplashPerformance({ still, size, scheme, children }: { still: boolean; size: number; scheme: "light" | "dark"; children: ReactNode }) {
+  const colors = SONG_COLORS[scheme];
+  const { width } = useWindowDimensions();
+  const lyricWidth = Math.min(156, Math.max(0, width / 2 - size * 0.02 - 16));
   const [songLines] = useState(() => SONG_VERSES[Math.floor(Math.random() * SONG_VERSES.length)]!);
   const clock = useRef(new Animated.Value(0)).current;
   const reveal = useRef(new Animated.Value(still ? 1 : 0)).current;
@@ -29,7 +32,7 @@ export function SplashPerformance({ still, size, children }: { still: boolean; s
 
   return (
     <View style={{ width: size, height: size }}>
-      <Animated.View style={[styles.lyrics, { width: size * 0.76 }, {
+      <Animated.View style={[styles.lyrics, { width: lyricWidth }, {
         opacity: reveal,
         transform: [{ translateY: reveal.interpolate({ inputRange: [0, 1], outputRange: [12, 0] }) }],
       }]}>
@@ -38,9 +41,9 @@ export function SplashPerformance({ still, size, children }: { still: boolean; s
             opacity: clock.interpolate({ inputRange: SONG_INPUT, outputRange: SONG_OPACITY[index]! }),
             transform: [{ translateY: clock.interpolate({ inputRange: SONG_INPUT, outputRange: SONG_Y[index]! }) }],
           }]}>
-            <View style={styles.bubble}>
-              <Text maxFontSizeMultiplier={1.4} style={styles.lyric}>{line}</Text>
-              <View style={styles.tail} />
+            <View style={[styles.bubble, { backgroundColor: colors.bubble, borderColor: colors.border }]}>
+              <Text maxFontSizeMultiplier={1.4} style={[styles.lyric, { color: colors.text }]}>{line}</Text>
+              <View style={[styles.tail, { backgroundColor: colors.bubble, borderColor: colors.border }]} />
             </View>
           </Animated.View>
         ))}
@@ -58,7 +61,7 @@ export function SplashPerformance({ still, size, children }: { still: boolean; s
 const styles = StyleSheet.create({
   lyrics: { position: "absolute", bottom: "90%", left: "52%", maxWidth: 156, height: 76, zIndex: 1 },
   bubbleSlot: { ...StyleSheet.absoluteFill, alignItems: "flex-start", justifyContent: "flex-end", paddingBottom: 8 },
-  bubble: { maxWidth: "100%", backgroundColor: SONG_COLORS.bubble, borderColor: SONG_COLORS.border, borderWidth: 1, borderRadius: 14, paddingHorizontal: 11, paddingVertical: 8 },
-  lyric: { color: SONG_COLORS.text, fontSize: 13, lineHeight: 18, fontWeight: "500" },
-  tail: { position: "absolute", bottom: -4, left: 14, width: 7, height: 7, backgroundColor: SONG_COLORS.bubble, borderRightWidth: 1, borderBottomWidth: 1, borderColor: SONG_COLORS.border, transform: [{ rotate: "45deg" }] },
+  bubble: { maxWidth: "100%", borderWidth: 1, borderRadius: 14, paddingHorizontal: 11, paddingVertical: 8 },
+  lyric: { fontSize: 13, lineHeight: 18, fontWeight: "500" },
+  tail: { position: "absolute", bottom: -4, left: 14, width: 7, height: 7, borderRightWidth: 1, borderBottomWidth: 1, transform: [{ rotate: "45deg" }] },
 });

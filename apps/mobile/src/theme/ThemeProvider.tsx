@@ -9,6 +9,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AccessibilityInfo, useColorScheme } from "react-native";
 
+import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import {
   makeNeuTokens,
@@ -117,6 +118,17 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       subscription.remove();
     };
   }, []);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    try {
+      // Preserve the three-state preference: system must clear the app override.
+      // The native main queue serializes writes when the user changes modes quickly.
+      void getNativeModule().syncSplashTheme(settings.mode).catch(() => undefined);
+    } catch {
+      // Expo Go / preview hosts do not expose the local Android module.
+    }
+  }, [settingsLoaded, settings.mode]);
 
   const persist = useCallback(
     (next: AppearanceSettings) => {

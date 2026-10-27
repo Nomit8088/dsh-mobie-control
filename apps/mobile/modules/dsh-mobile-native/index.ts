@@ -109,6 +109,13 @@ export interface NativeSafTree {
 
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
+  /**
+   * Persist the original app preference for native startup and Android 12+ system splash.
+   * Call after settings hydration and whenever the preference changes. Resolves after
+   * the durable native cache and platform mode update; repeated modes are no-ops.
+   */
+  syncSplashTheme(mode: "light" | "dark" | "system"): Promise<void>;
+
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
   /** HTTPS GET/POST over a TLS connection whose peer SPKI must equal `expectedSpkiB64`. */
   request(

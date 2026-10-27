@@ -28,6 +28,9 @@ import { ThemeProvider, useTheme } from "./src/theme/ThemeProvider.tsx";
 import { SplashAnimation } from "./src/ui/brand/SplashAnimation.tsx";
 import { SPLASH_MIN_VISIBLE_MS } from "./src/ui/brand/splash-timeline.ts";
 import { CODEX_COLORS } from "./src/ui/codex/palette.ts";
+import { createSecureStore } from "./src/storage/secure-store.ts";
+
+const appearanceStore = createSecureStore("dsh-mobile/settings/v1/");
 
 /** Product name, shown on the boot shell and wherever the app names itself. */
 const APP_NAME = "Cetus";
@@ -50,6 +53,8 @@ function hideNativeSplash(): void {
  * startup errors bypass the minimum so the retry controls remain reachable.
  */
 function BootSplash({ failed }: { failed: boolean }) {
+  const { resolvedScheme, settingsLoaded } = useTheme();
+  const colors = CODEX_COLORS[resolvedScheme];
   const fade = useRef(new Animated.Value(1)).current;
   const [laidOut, setLaidOut] = useState(false);
   const [minimumElapsed, setMinimumElapsed] = useState(false);
@@ -59,9 +64,12 @@ function BootSplash({ failed }: { failed: boolean }) {
   const [reduceMotion, setReduceMotion] = useState(true);
 
   const handleLayout = useCallback(() => {
-    hideNativeSplash();
     setLaidOut(true);
   }, []);
+
+  useEffect(() => {
+    if (laidOut && (settingsLoaded || failed)) hideNativeSplash();
+  }, [laidOut, settingsLoaded, failed]);
 
   useEffect(() => {
     if (removed) return;
@@ -81,10 +89,10 @@ function BootSplash({ failed }: { failed: boolean }) {
   }, [removed]);
 
   useEffect(() => {
-    if (!laidOut || removed) return;
+    if (!laidOut || !settingsLoaded || removed) return;
     const timer = setTimeout(() => setMinimumElapsed(true), SPLASH_MIN_VISIBLE_MS);
     return () => clearTimeout(timer);
-  }, [laidOut, removed]);
+  }, [laidOut, settingsLoaded, removed]);
 
   useEffect(() => {
     if (!laidOut || (!failed && !minimumElapsed) || removed) return;
@@ -110,23 +118,37 @@ function BootSplash({ failed }: { failed: boolean }) {
     <Animated.View
       onLayout={handleLayout}
       pointerEvents={dismissed ? "none" : "auto"}
-      style={[StyleSheet.absoluteFill, { backgroundColor: BOOT_BG, opacity: fade }]}
+      style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg, opacity: fade }]}
     >
-      <SplashAnimation still={reduceMotion || !laidOut} />
+      <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
+      <SplashAnimation scheme={resolvedScheme} still={reduceMotion || !laidOut || !settingsLoaded} />
     </Animated.View>
   );
 }
 
 /** Loading and retry UI revealed when the bounded startup overlay exits. */
 function BootStage({ children }: { children: ReactNode }) {
+  const { resolvedScheme } = useTheme();
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: BOOT_BG, padding: 24, gap: 16 }}>
+    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: CODEX_COLORS[resolvedScheme].bg, padding: 24, gap: 16 }}>
       {children}
     </View>
   );
 }
 
 export default function App() {
+  return (
+    <ErrorBoundary>
+      <ThemeProvider settingsStore={appearanceStore}>
+        <BootApp />
+      </ThemeProvider>
+    </ErrorBoundary>
+  );
+}
+
+function BootApp() {
+  const { resolvedScheme, settingsLoaded } = useTheme();
+  const colors = CODEX_COLORS[resolvedScheme];
   const [deps, setDeps] = useState<AppDependencies | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -161,33 +183,30 @@ export default function App() {
   }, [attempt]);
 
   return (
-    <ErrorBoundary>
-      {/* Keep this root and overlay stable when dependencies become available. */}
-      <View style={{ flex: 1, backgroundColor: BOOT_BG }}>
-        {deps === null ? (
-          <BootShell error={error} onRetry={() => {
-            setError(null);
-            setAttempt((value) => value + 1);
-          }} />
-        ) : (
-          <ThemeProvider settingsStore={deps.settingsStore}>
-            <AppShell store={store!} />
-          </ThemeProvider>
-        )}
-        <BootSplash key={attempt} failed={error !== null || storeBootFailed} />
-      </View>
-    </ErrorBoundary>
+    <View style={{ flex: 1, backgroundColor: colors.bg }}>
+      {deps === null ? (
+        <BootShell error={error} onRetry={() => {
+          setError(null);
+          setAttempt((value) => value + 1);
+        }} />
+      ) : settingsLoaded ? (
+        <AppShell store={store!} />
+      ) : null}
+      <BootSplash key={attempt} failed={error !== null || storeBootFailed} />
+    </View>
   );
 }
 
 function BootShell({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+  const { resolvedScheme } = useTheme();
+  const colors = CODEX_COLORS[resolvedScheme];
   return (
     <BootStage>
-      <Text style={{ color: BOOT_TEXT, fontSize: 18, fontWeight: "600" }}>{APP_NAME}</Text>
+      <Text style={{ color: colors.text, fontSize: 18, fontWeight: "600" }}>{APP_NAME}</Text>
       {error === null ? (
         <>
-          <ActivityIndicator color="#ffffff" />
-          <Text style={{ color: "#a1a1aa", fontSize: 14 }}>正在初始化安全存储与设备身份…</Text>
+          <ActivityIndicator color={colors.text} />
+          <Text style={{ color: colors.textSecondary, fontSize: 14 }}>正在初始化安全存储与设备身份…</Text>
         </>
       ) : (
         <>

@@ -3,8 +3,8 @@
  *
  * The entrance, breathe and blink below preserve the original raster artwork.
  * SplashPerformance adds a gentle singing sway and two speech layers, sharing
- * timing with the standalone preview through splash-timeline.ts. The stage stays
- * black and spacious, with neutral chat bubbles matching the app's palette.
+ * timing with the standalone preview through splash-timeline.ts. The stage follows
+ * the saved app theme, with neutral chat bubbles matching its palette.
  *
  * Timeline:
  *
@@ -41,20 +41,15 @@
  * one-shot `onSettled` callback, and it is cleared on unmount before it can fire.
  *
  * Assets (`assets/brand/`, all square, so no layer needs scaling arithmetic):
- * - `whale-maid.png` is the settled character, drawn as the base layer.
- * - `whale-maid-closed.png` is the eyes-closed frame: the same image with the eye
- *   ink replaced by surrounding skin, differing from the open frame ONLY inside the
- *   eye rectangle. Cross-fading it in therefore reads as an eyelid close and cannot
- *   disturb anything else on the face.
- * - `whale-maid-blink.png` is the eyes-open frame the closed one was derived from.
- *   It is not drawn — it is pixel-identical to `whale-maid.png`, and the test pins
- *   that equality — but it is the artifact the closed frame is verified against, so
- *   it stays part of this asset set rather than being deleted as unused.
+ * - `whale-maid-blink.png` is the 1024px eyes-open design master.
+ * - `whale-maid-closed.png` is the matching eyes-closed frame, differing only at
+ *   the eyes. Both are displayed at explicit, identical dimensions.
+ * - `whale-maid.png` is the 256px icon derivative used elsewhere.
  */
 import { useEffect, useRef } from "react";
 import { Animated, Easing, Image, StyleSheet, View, useWindowDimensions } from "react-native";
 
-import whaleMaid from "../../../assets/brand/whale-maid.png";
+import whaleMaid from "../../../assets/brand/whale-maid-blink.png";
 import whaleMaidClosed from "../../../assets/brand/whale-maid-closed.png";
 import { SplashPerformance } from "./SplashPerformance.tsx";
 
@@ -64,6 +59,7 @@ export interface SplashAnimationProps {
    * screenshots and by the accessibility "reduce motion" path, and it is what
    * lets a store screenshot be pixel-stable.
    */
+  scheme?: "light" | "dark";
   still?: boolean;
   /**
    * Fired exactly once, when the entrance finishes. The caller uses this to drop
@@ -78,11 +74,8 @@ export interface SplashAnimationProps {
 /* Tuning                                                                     */
 /* -------------------------------------------------------------------------- */
 
-/** Full-screen black stage. Pure black so the white lace reads at the edges. */
-const STAGE_COLOR = "#000000";
-
 /** Character art as a fraction of `min(screenWidth, screenHeight)`. */
-export const CHARACTER_SCALE = 0.62;
+export const CHARACTER_SCALE = 0.18;
 
 /** One-shot entrance, ms. Short enough to feel like a launch, not a load. */
 export const ENTRANCE_DURATION_MS = 700;
@@ -483,14 +476,14 @@ export function blinkLoopDurationMs(gapMs: number = BLINK_PERIOD_MS): number {
  * on top of the app (and passes `onSettled` to retire the native splash), so this
  * file never touches navigation or the app's own layout.
  */
-export function SplashAnimation({ still = false, onSettled }: SplashAnimationProps) {
-  // `min(width, height) * 0.62`: on a tall phone the character should be sized by
-  // the narrow axis, otherwise it would grow past the comfortable reading size in
-  // landscape. `useWindowDimensions` (not `Dimensions.get`) so a rotation
-  // re-renders — this is the one input that must not be stale.
+export function SplashAnimation({ still = false, scheme = "dark", onSettled }: SplashAnimationProps) {
+  // Size by the narrow axis so portrait and landscape keep the same proportion.
   const { width, height } = useWindowDimensions();
   const box = Math.min(width, height) * CHARACTER_SCALE;
-  const fittedBox = Math.min(box, Math.max(80, height - 192));
+  const fittedBox = Math.min(box, 88, Math.max(0, height - 192));
+  // RN Image supplies intrinsic asset dimensions unless width/height are explicit.
+  // Both raster frames must fill this exact box, including during the crossfade.
+  const frameStyle = { position: "absolute" as const, top: 0, left: 0, width: fittedBox, height: fittedBox };
 
   const entrance = useRef(new Animated.Value(still ? 1 : 0)).current;
   const breathe = useRef(new Animated.Value(0)).current;
@@ -671,26 +664,18 @@ export function SplashAnimation({ still = false, onSettled }: SplashAnimationPro
     // the stage is decorative and short-lived, so it must not steal focus from the
     // app that is mounting underneath it or announce an image the user did not ask for.
     <View
-      style={styles.stage}
+      style={[styles.stage, { backgroundColor: scheme === "dark" ? "#000000" : "#FFFFFF" }]}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
       pointerEvents="none"
     >
-      <SplashPerformance still={still} size={fittedBox}>
-      <Animated.View style={[styles.box, entranceStyle]}>
-        {/* The character and the blink share ONE breathe node, so the cross-fade can
-            never drift against it: both layers are scaled by the same value because
-            both are inside it.
-
-            The base layer is the settled character and the closed frame is laid over
-            it, rather than cross-fading two blink frames: `whale-maid-blink.png` is
-            pixel-identical to `whale-maid.png` (the test pins that), so the two
-            choices are visually the same, and this one keeps the code honest about
-            which image is "the character". */}
-        <Animated.View style={[styles.box, breatheStyle]}>
+      <SplashPerformance still={still} size={fittedBox} scheme={scheme}>
+      <Animated.View style={[frameStyle, entranceStyle]}>
+        {/* Both full-frame images share one breathe node and one explicit box. */}
+        <Animated.View style={[frameStyle, breatheStyle]}>
           <Image
             source={whaleMaid}
-            style={styles.box}
+            style={frameStyle}
             resizeMode="stretch"
             accessibilityIgnoresInvertColors
           />
@@ -698,10 +683,10 @@ export function SplashAnimation({ still = false, onSettled }: SplashAnimationPro
               square and fills this box, so `stretch` and `contain` produce identical
               geometry; `stretch` is used for all of them so no layer can disagree
               about how its image fills the box. */}
-          <Animated.View style={[styles.box, blinkStyle]} pointerEvents="none">
+          <Animated.View style={[frameStyle, blinkStyle]} pointerEvents="none">
             <Image
               source={whaleMaidClosed}
-              style={styles.box}
+              style={frameStyle}
               resizeMode="stretch"
               accessibilityIgnoresInvertColors
             />
@@ -726,14 +711,7 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     alignItems: "center",
-    backgroundColor: STAGE_COLOR,
     justifyContent: "center",
-  },
-  box: {
-    // Each frame fills its parent exactly, so the two blink layers are pixel-aligned
-    // with each other by construction rather than by matching numbers.
-    ...StyleSheet.absoluteFill,
-    position: "absolute",
   },
 });
 

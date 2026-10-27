@@ -20,7 +20,7 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "userInterfaceStyle": "dark",
+      "userInterfaceStyle": "automatic",
       "permissions": [
         "android.permission.CAMERA",
         "android.permission.INTERNET"
@@ -52,14 +52,15 @@
         "expo-splash-screen",
         {
           "image": "./assets/splash-icon.png",
-          "imageWidth": 180,
+          "imageWidth": 72,
           "resizeMode": "contain",
-          "backgroundColor": "#000000",
+          "backgroundColor": "#ffffff",
           "dark": {
             "backgroundColor": "#000000"
           }
         }
-      ]
+      ],
+      "./plugins/withSplashAppearance.js"
     ],
     "web": {
       "favicon": "./assets/favicon.png"

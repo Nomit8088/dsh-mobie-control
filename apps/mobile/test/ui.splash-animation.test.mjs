@@ -41,7 +41,8 @@ const appSource = readFileSync(join(here, "..", "App.tsx"), "utf8");
 
 // Execute the real BootSplash function with a deterministic hook/effect clock.
 // This tests the lifecycle without introducing a React Native renderer dependency.
-function bootFixture() {
+function bootFixture({ loaded = true, scheme = "dark" } = {}) {
+  let theme = { settingsLoaded: loaded, resolvedScheme: scheme };
   const boot = appSource.slice(appSource.indexOf("function BootSplash("), appSource.indexOf("function BootStage("));
   const compiled = ts.transpileModule(boot, {
     compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "element", target: ts.ScriptTarget.ES2022 },
@@ -103,10 +104,10 @@ function bootFixture() {
     },
   };
   const BootSplash = new Function(
-    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "BOOT_BG", "hideNativeSplash", "setTimeout", "clearTimeout", "SPLASH_MIN_VISIBLE_MS",
+    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "useTheme", "CODEX_COLORS", "StatusBar", "hideNativeSplash", "setTimeout", "clearTimeout", "SPLASH_MIN_VISIBLE_MS",
     `${compiled}\nreturn BootSplash;`,
   )(
-    ...Object.values(react), Animated, AccessibilityInfo, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", "#000000", () => { hidden++; },
+    ...Object.values(react), Animated, AccessibilityInfo, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", () => theme, { dark: { bg: "#000000" }, light: { bg: "#FFFFFF" } }, "StatusBar", () => { hidden++; },
     (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + delay }); return id; },
     (id) => timers.delete(id), SPLASH_MIN_VISIBLE_MS,
   );
@@ -126,6 +127,7 @@ function bootFixture() {
   flush();
   return {
     get output() { return output; }, get hidden() { return hidden; }, get removedListener() { return removedListener; }, timers, exits,
+    themeLoaded(scheme) { theme = { settingsLoaded: true, resolvedScheme: scheme }; dirty = true; flush(); },
     layout() { output.props.onLayout(); flush(); },
     async motion(enabled) { resolveMotion(enabled); await Promise.resolve(); flush(); },
     motionChanged(enabled) { motionListener(enabled); flush(); },
@@ -151,7 +153,7 @@ test("native splash hands off on layout and the visible timeline lasts 3.5 secon
   assert.equal(boot.timers.size, 0, "time behind the native window must not consume playback");
   boot.layout();
   assert.equal(boot.hidden, 1);
-  assert.equal(boot.output.children[0].props.still, false);
+  assert.equal(boot.output.children[1].props.still, false);
   boot.advance(3499);
   assert.equal(boot.exits.length, 0);
   boot.layout();
@@ -163,6 +165,28 @@ test("native splash hands off on layout and the visible timeline lasts 3.5 secon
   boot.finishFade();
   assert.equal(boot.output, null, "the finished overlay and its animation loops unmount");
   assert.equal(boot.removedListener, 1);
+  boot.unmount();
+});
+
+test("saved appearance is ready before native handoff or visible playback starts", async () => {
+  const boot = bootFixture({ loaded: false });
+  await boot.motion(false);
+  boot.layout();
+  boot.advance(5000);
+  assert.equal(boot.hidden, 0);
+  assert.equal(boot.timers.size, 0);
+  assert.equal(boot.exits.length, 0);
+  assert.equal(boot.output.children[1].props.still, true);
+  boot.themeLoaded("light");
+  assert.equal(boot.hidden, 1);
+  assert.equal(boot.output.props.style[1].backgroundColor, "#FFFFFF");
+  assert.equal(boot.output.children[0].props.style, "dark");
+  assert.equal(boot.output.children[1].props.scheme, "light");
+  assert.equal(boot.output.children[1].props.still, false);
+  boot.advance(3499);
+  assert.equal(boot.exits.length, 0);
+  boot.advance(1);
+  assert.equal(boot.exits.length, 1);
   boot.unmount();
 });
 
@@ -184,11 +208,22 @@ test("startup failures bypass the minimum and cancel pending playback", async ()
   early.unmount();
 });
 
+test("startup failure releases the native window even while appearance is pending", () => {
+  const boot = bootFixture({ loaded: false });
+  boot.layout();
+  assert.equal(boot.hidden, 0);
+  boot.fail();
+  assert.equal(boot.hidden, 1);
+  assert.equal(boot.output, null);
+  assert.equal(boot.timers.size, 0);
+  boot.unmount();
+});
+
 test("system reduced motion shows still art and exits without a fade", async () => {
   const boot = bootFixture();
   await boot.motion(true);
   boot.layout();
-  assert.equal(boot.output.children[0].props.still, true);
+  assert.equal(boot.output.children[1].props.still, true);
   boot.advance(3500);
   assert.equal(boot.output, null, "still mode does not depend on onSettled firing");
   assert.equal(boot.exits.length, 0);
@@ -197,7 +232,7 @@ test("system reduced motion shows still art and exits without a fade", async () 
   changed.motionChanged(true);
   await changed.motion(false);
   changed.layout();
-  assert.equal(changed.output.children[0].props.still, true, "a stale initial query cannot override a live preference event");
+  assert.equal(changed.output.children[1].props.still, true, "a stale initial query cannot override a live preference event");
   changed.unmount();
 });
 
@@ -376,8 +411,8 @@ test("the module's only bare imports are react and react-native", () => {
   assert.deepEqual(
     relative.sort(),
     [
+      "../../../assets/brand/whale-maid-blink.png",
       "../../../assets/brand/whale-maid-closed.png",
-      "../../../assets/brand/whale-maid.png",
       "./SplashPerformance.tsx",
     ],
     "the character assets and local performance component are the only relative imports",
@@ -406,13 +441,12 @@ test("every animation leg opts into the native driver", () => {
   assert.doesNotMatch(source, /\bsetInterval\b/, "no polling timer drives the loop");
 });
 
-test("the stage is pure black and the character is centred at 0.62 of the short axis", () => {
-  assert.match(source, /STAGE_COLOR = "#000000"/, "the stage is pure black");
-  assert.match(source, /backgroundColor: STAGE_COLOR/, "and the stage uses it");
-  assert.match(source, /Math\.min\(width, height\) \* CHARACTER_SCALE/, "sized by the short axis");
-  assert.match(source, /CHARACTER_SCALE = 0\.62/, "at 0.62");
-  assert.match(source, /resizeMode="stretch"/, "the frames are stretched into their square box");
-  assert.match(source, /useWindowDimensions\(\)/, "a rotation re-renders the stage");
+test("the stage follows the app theme with a compact character on the short axis", () => {
+  assert.match(source, /backgroundColor: scheme === "dark" \? "#000000" : "#FFFFFF"/);
+  assert.match(source, /Math\.min\(width, height\) \* CHARACTER_SCALE/);
+  assert.match(source, /CHARACTER_SCALE = 0\.18/);
+  assert.match(source, /resizeMode="stretch"/);
+  assert.match(source, /useWindowDimensions\(\)/);
 });
 
 /* -------------------------------------------------------------------------- */
@@ -856,13 +890,13 @@ test("the two blink layers share one box and one breathe node", () => {
   // Both frames must be inside the SAME breathe node, or the cross-fade could drift
   // against the character. And both must fill the identical box, or the closed frame
   // would land off the open one.
-  assert.match(source, /<Animated\.View style=\{\[styles\.box, breatheStyle\]\}>/, "the pair shares one breathe");
+  assert.match(source, /<Animated\.View style=\{\[frameStyle, breatheStyle\]\}>/, "the pair shares one breathe");
   assert.match(source, /source=\{whaleMaid\}/, "the base layer is the settled character");
   assert.match(source, /source=\{whaleMaidClosed\}/, "the closed frame is drawn over it");
-  assert.match(source, /<Animated\.View style=\{\[styles\.box, blinkStyle\]\} pointerEvents="none">/);
+  assert.match(source, /<Animated\.View style=\{\[frameStyle, blinkStyle\]\} pointerEvents="none">/);
   // Both images use the same `styles.box` and the same resizeMode.
   assert.equal(
-    [...source.matchAll(/style=\{styles\.box\}/g)].length,
+    [...source.matchAll(/style=\{frameStyle\}/g)].length,
     2,
     "both frames fill the same style",
   );
@@ -871,7 +905,7 @@ test("the two blink layers share one box and one breathe node", () => {
     2,
     "both frames are stretched identically",
   );
-  assert.match(source, /box: \{[\s\S]*?\.\.\.StyleSheet\.absoluteFill/, "the box is the full layer");
+  assert.match(source, /const frameStyle = \{[^\n]*width: fittedBox, height: fittedBox/, "explicit dimensions override RN intrinsic image sizes");
   assert.match(source, /const box = Math\.min\(width, height\) \* CHARACTER_SCALE/, "sized once for both");
 });
 

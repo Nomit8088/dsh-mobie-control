@@ -22,7 +22,10 @@ export const SONG_VERSES = [
   ["tap tap tap ♪", "a tiny code rap ♫"],
 ] as const;
 export const SONG_LINES = SONG_VERSES[0];
-export const SONG_COLORS = { bubble: "#1C1C1F", border: "#3F3F46", text: "#F4F4F5" } as const;
+export const SONG_COLORS = {
+  dark: { bubble: "#1C1C1F", border: "#3F3F46", text: "#F4F4F5" },
+  light: { bubble: "#F4F4F5", border: "#D4D4D8", text: "#18181B" },
+} as const;
 
 /** Both bubbles stay mounted: the outgoing line rises as its successor rises in. */
 export const SONG_INPUT = [0, SONG_HOLD_MS, SONG_HOLD_MS + SONG_TRANSITION_MS, SONG_PERIOD_MS - SONG_TRANSITION_MS, SONG_PERIOD_MS].map((ms) => ms / SONG_PERIOD_MS);
