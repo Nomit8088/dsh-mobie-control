@@ -1,14 +1,14 @@
 /**
  * CodexControlScreen: the home surface of the remote-control app.
  *
- * Layout follows the ChatGPT mobile app (see docs/mobile-ui-chatgpt-style.md):
+ * Layout follows the ChatGPT mobile app (see docs/app/ui-style.md):
  * app bar (menu / "Codex" + chevron / search), the horizontal device-chip rail,
  * a plain hairline-separated list, and the floating composer capsule.
  *
  * This is a *control* surface, not a chat surface: it shows connection state,
  * pending approvals/questions, and the sessions that can be controlled.
  *
- * Session organisation (docs/handoff/2026-10-21-session-organization.md §4):
+ * Session organisation (docs/archive/handoff/2026-10-21-session-organization.md §4):
  * the top bar carries the chip rail *only*; workspace switching lives on each
  * group's title row, the section header carries the archive filter, and every
  * card has a grip that opens the action sheet on tap and reorders on hold.

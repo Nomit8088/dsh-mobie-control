@@ -1,5 +1,5 @@
 /**
- * Gateway admin upload CLI (docs/protocol.md §15).
+ * Gateway admin upload CLI (docs/shared/protocol.md §15).
  *
  * Two layers, deliberately:
  *

@@ -61,7 +61,7 @@ export interface SessionActivityProps {
  *
  * Styled as an inset card on the session card rail (`colors.bgSection`) rather
  * than a full-bleed row: the chat page keeps three distinct surfaces — title
- * bar / session cards / conversation canvas (docs/mobile-ui-chatgpt-style.md
+ * bar / session cards / conversation canvas (docs/app/ui-style.md
  * §2.1), so this entry must not blend into the message list.
  */
 export function SessionActivityStrip({ agents, jobs, loading, online, supported, error, onPress }: {

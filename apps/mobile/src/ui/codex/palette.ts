@@ -24,7 +24,7 @@ export interface CodexColors {
    * Chrome band of a detail screen (the chat title bar). It has to be one step
    * away from the canvas *and* from {@link CodexColors.bgSection}, because the
    * session page stacks three surfaces: title bar / session cards / conversation
-   * canvas (docs/mobile-ui-chatgpt-style.md §2.1).
+   * canvas (docs/app/ui-style.md §2.1).
    */
   bgHeader: string;
   /**

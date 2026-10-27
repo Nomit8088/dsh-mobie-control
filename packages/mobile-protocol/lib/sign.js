@@ -1,6 +1,6 @@
 /**
  * Ed25519 identities and the frozen mobile/v1 signing contexts.
- * Signing contexts are defined in docs/protocol.md §3.3.4; every context is a
+ * Signing contexts are defined in docs/shared/protocol.md §3.3.4; every context is a
  * newline-separated UTF-8 string with a fixed version prefix.
  */
 import { b64urlDecode, b64urlEncode, concatBytes, toBufferSource, utf8 } from "./util.js";

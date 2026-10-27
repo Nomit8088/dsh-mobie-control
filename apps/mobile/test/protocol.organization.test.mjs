@@ -1,6 +1,6 @@
 /**
  * App data-layer protocol tests for the session-organization contract
- * (docs/handoff/2026-10-21-session-organization.md §1.2/§3.1):
+ * (docs/archive/handoff/2026-10-21-session-organization.md §1.2/§3.1):
  * the `archived` filter on `session/list`, the five organization mutations and
  * session/fork at wire level, plus the §2.3 rule that an absent
  * `workspace/list.pinnedSessionIds` is never normalized into an empty array.

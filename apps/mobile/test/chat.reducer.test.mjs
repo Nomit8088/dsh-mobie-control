@@ -1,5 +1,5 @@
 /**
- * Chat reducer unit tests (S29 acceptance: docs/protocol.md §6.2.1/§6.4, §C2).
+ * Chat reducer unit tests (S29 acceptance: docs/shared/protocol.md §6.2.1/§6.4, §C2).
  *
  * Covers: snapshot rebuild, compaction replace, tool pairing, unknown events,
  * truncation, re-subscribe dedupe, assistant committed settlement + step/end

@@ -2,7 +2,7 @@
  * Display rules for the chat header's context chip and its detail sheet.
  *
  * These assertions protect the semantics documented in
- * docs/mobile-dsh-controls.md: occupancy comes from `contextPressure` only, the
+ * docs/archive/design/mobile-dsh-controls.md: occupancy comes from `contextPressure` only, the
  * `contextBreakdown` composition is heuristic and never a second total, and an
  * unknown figure is `—` rather than an inferred number.
  */

@@ -1,7 +1,7 @@
 /**
  * P1 LAN pairing payload and its dshmobile:// URI form.
  *
- * docs/protocol.md §3.2.1 fixes the fields but leaves the exact URI encoding
+ * docs/shared/protocol.md §3.2.1 fixes the fields but leaves the exact URI encoding
  * open; the P1 implementation uses explicit query parameters (v,u,h,hn,hk,fp,c,exp)
  * and this module is the single encoder/decoder for it. Any change here must be
  * reflected in protocol.md §3.2.1 and the changelog.

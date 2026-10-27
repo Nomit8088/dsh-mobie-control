@@ -1,5 +1,5 @@
 /**
- * Connection challenge and device authentication (docs/protocol.md §3.3).
+ * Connection challenge and device authentication (docs/shared/protocol.md §3.3).
  * The bridge is the local authorization authority; the binding record in the
  * store is the source of truth for epoch and revocation.
  */

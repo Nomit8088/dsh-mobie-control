@@ -4,13 +4,13 @@
  * pending-interaction fan-out.
  *
  * References:
- *   - docs/protocol.md §2.3/§2.5/§2.8 connection order, heartbeat, close codes
+ *   - docs/shared/protocol.md §2.3/§2.5/§2.8 connection order, heartbeat, close codes
  *   - §3.3.1–§3.3.4 challenge/hello/hello_ok and the frozen signing contexts
  *   - §4.1–§4.5 frames, errors, idempotency, ordering
  *   - §5/§6 subscribe + durable events + assistant revision/index rules
  *   - §7 pending frames
  *   - §8.6 revocation
- *   - docs/implementation-facts.md §C2 (assistant-stream revision/index/retire)
+ *   - docs/shared/implementation-facts.md §C2 (assistant-stream revision/index/retire)
  *
  * Security invariants:
  *   - the transport must already have verified the TLS SPKI pin before the

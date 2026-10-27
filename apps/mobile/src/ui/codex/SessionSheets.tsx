@@ -1,6 +1,6 @@
 /**
  * Session organisation sheets for the home screen
- * (docs/handoff/2026-10-21-session-organization.md §4.3, §4.4).
+ * (docs/archive/handoff/2026-10-21-session-organization.md §4.3, §4.4).
  *
  * Three small dialogs sit behind the session list's trailing filter control and
  * the per-card grip: the archive filter, the card action menu, and the rename

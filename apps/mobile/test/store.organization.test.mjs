@@ -1,5 +1,5 @@
 /**
- * Session organization store tests (docs/handoff/2026-10-21-session-organization.md §3.2):
+ * Session organization store tests (docs/archive/handoff/2026-10-21-session-organization.md §3.2):
  * the three archived-filter modes, the archive/unarchive/pin/unpin/reorder/fork
  * success + failure paths, and the capability gating that hides each affordance
  * on a host whose bridge never advertised it (protocol §2.3).

@@ -1,6 +1,6 @@
 /**
  * In-memory per-key token bucket used for Gateway public endpoints.
- * Default: 5 hits / 60s (docs/security.md T3 / E7).
+ * Default: 5 hits / 60s (docs/archive/design/security-v1-draft.md T3 / E7).
  */
 export declare class RateLimiter {
     private readonly hits;

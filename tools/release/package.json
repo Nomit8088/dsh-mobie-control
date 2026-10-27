@@ -3,9 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "Publish and upload signed APK updates (gateway /v1/updates/apk public routes + loopback /admin/updates admin surface; docs/protocol.md §15)",
+  "description": "Publish and upload signed APK updates (gateway /v1/updates/apk public routes + loopback /admin/updates admin surface; docs/shared/protocol.md §15)",
   "scripts": {
     "start": "node publish.mjs",
-    "test": "node --test publish.test.mjs upload.test.mjs"
+    "test": "node --test *.test.mjs"
   }
 }

@@ -1,0 +1,277 @@
+{
+  "schemaVersion": 1,
+  "reorganizedOn": "2026-10-27",
+  "note": "Original paths map to current locations. Historical claims remain tied to their recorded date; current guides are indexed by docs/README.md.",
+  "documents": [
+    {
+      "from": "docs/changelog.md",
+      "to": "docs/archive/changelog.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/device-capability-plan.md",
+      "to": "docs/archive/design/device-capability-plan.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/feature-matrix.md",
+      "to": "docs/archive/design/feature-matrix.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-18-p1-acceptance-fixes.md",
+      "to": "docs/archive/handoff/2026-10-18-p1-acceptance-fixes.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-18-p1-bridge-probe.md",
+      "to": "docs/archive/handoff/2026-10-18-p1-bridge-probe.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-18-p1-doc-accuracy.md",
+      "to": "docs/archive/handoff/2026-10-18-p1-doc-accuracy.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-18-p2-lan-mvp.md",
+      "to": "docs/archive/handoff/2026-10-18-p2-lan-mvp.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-19-ui-preview-vs-device.md",
+      "to": "docs/archive/handoff/2026-10-19-ui-preview-vs-device.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-19-workspace-selection.md",
+      "to": "docs/archive/handoff/2026-10-19-workspace-selection.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-20-bundle-and-web-config.md",
+      "to": "docs/archive/handoff/2026-10-20-bundle-and-web-config.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-20-p3-gateway-impl.md",
+      "to": "docs/archive/handoff/2026-10-20-p3-gateway-impl.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-20-p3-workspace-impl.md",
+      "to": "docs/archive/handoff/2026-10-20-p3-workspace-impl.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-21-attachments.md",
+      "to": "docs/archive/handoff/2026-10-21-attachments.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-21-chat-back-navigation.md",
+      "to": "docs/archive/handoff/2026-10-21-chat-back-navigation.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-21-session-activity.md",
+      "to": "docs/archive/handoff/2026-10-21-session-activity.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-21-session-organization.md",
+      "to": "docs/archive/handoff/2026-10-21-session-organization.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-21-verification.md",
+      "to": "docs/archive/handoff/2026-10-21-verification.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-22-apk-online-update.md",
+      "to": "docs/archive/handoff/2026-10-22-apk-online-update.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-22-cold-start-transport-memory.md",
+      "to": "docs/archive/handoff/2026-10-22-cold-start-transport-memory.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-22-gui-pairing-entry.md",
+      "to": "docs/archive/handoff/2026-10-22-gui-pairing-entry.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-22-perf-and-archive-filter.md",
+      "to": "docs/archive/handoff/2026-10-22-perf-and-archive-filter.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-22-public-relay-diagnosis.md",
+      "to": "docs/archive/handoff/2026-10-22-public-relay-diagnosis.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-22-workspace-rail-and-session-chip.md",
+      "to": "docs/archive/handoff/2026-10-22-workspace-rail-and-session-chip.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-24-gateway-apk-upload.md",
+      "to": "docs/archive/handoff/2026-10-24-gateway-apk-upload.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-26-device-control-reliability.md",
+      "to": "docs/archive/handoff/2026-10-26-device-control-reliability.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-26-local-assistant-authorization.md",
+      "to": "docs/archive/handoff/2026-10-26-local-assistant-authorization.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-26-login-and-answer-bugfix.md",
+      "to": "docs/archive/handoff/2026-10-26-login-and-answer-bugfix.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-26-session-list-scaling.md",
+      "to": "docs/archive/handoff/2026-10-26-session-list-scaling.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-26-workspace-activity.md",
+      "to": "docs/archive/handoff/2026-10-26-workspace-activity.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-27-chat-back-navigation.md",
+      "to": "docs/archive/handoff/2026-10-27-chat-back-navigation.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-27-phone-control-v2.md",
+      "to": "docs/archive/handoff/2026-10-27-phone-control-v2.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-27-send-while-busy-queue.md",
+      "to": "docs/archive/handoff/2026-10-27-send-while-busy-queue.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/2026-10-27-splash-appearance.md",
+      "to": "docs/archive/handoff/2026-10-27-splash-appearance.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/handoff/README.md",
+      "to": "docs/archive/handoff/README.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/implementation-facts.md",
+      "to": "docs/shared/implementation-facts.md",
+      "status": "maintained-reference"
+    },
+    {
+      "from": "docs/mobile-dsh-controls.md",
+      "to": "docs/archive/design/mobile-dsh-controls.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/mobile-file-preview-plan.md",
+      "to": "docs/archive/design/mobile-file-preview-plan.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/mobile-ui-chatgpt-style.md",
+      "to": "docs/app/ui-style.md",
+      "status": "maintained-reference"
+    },
+    {
+      "from": "docs/mobile-ui-style.md",
+      "to": "docs/archive/design/mobile-ui-style.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/native-mobile-remote-design.md",
+      "to": "docs/archive/design/native-mobile-remote-design.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/p0-probe-report.md",
+      "to": "docs/archive/reports/p0-probe-report.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/p1-bridge-report.md",
+      "to": "docs/archive/reports/p1-bridge-report.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/p2-acceptance-review-2026-10-19.md",
+      "to": "docs/archive/reports/p2-acceptance-review-2026-10-19.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/p2-report.md",
+      "to": "docs/archive/reports/p2-report.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/p2-spikes.md",
+      "to": "docs/archive/reports/p2-spikes.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/p3-selfhost-gateway.md",
+      "to": "docs/archive/design/p3-selfhost-gateway.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/protocol.md",
+      "to": "docs/shared/protocol.md",
+      "status": "maintained-reference"
+    },
+    {
+      "from": "docs/research/device-capabilities-android.md",
+      "to": "docs/archive/research/device-capabilities-android.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/research/device-tools-integration.md",
+      "to": "docs/archive/research/device-tools-integration.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/research/file-preview-host.md",
+      "to": "docs/archive/research/file-preview-host.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/research/file-preview-phone.md",
+      "to": "docs/archive/research/file-preview-phone.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/research/ondevice-agent-runtime.md",
+      "to": "docs/archive/research/ondevice-agent-runtime.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/security.md",
+      "to": "docs/archive/design/security-v1-draft.md",
+      "status": "archived"
+    },
+    {
+      "from": "docs/开发设计/【手机控制】视觉无障碍与权限管理技术实现方案.md",
+      "to": "docs/archive/design/【手机控制】视觉无障碍与权限管理技术实现方案.md",
+      "status": "archived"
+    }
+  ]
+}

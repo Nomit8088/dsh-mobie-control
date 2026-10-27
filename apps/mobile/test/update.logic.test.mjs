@@ -1,5 +1,5 @@
 /**
- * Pure update decision logic (docs/protocol.md §15).
+ * Pure update decision logic (docs/shared/protocol.md §15).
  *
  * These pin the user-visible behaviour: an older/equal manifest reads as "already
  * newest" (not an error), a bad signature is a refusal with a clear reason, and no

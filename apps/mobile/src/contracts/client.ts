@@ -2,7 +2,7 @@
  * Public App client contract: the single facade the UI (screens + store) talks
  * to. Implementations: the real mobile/v1 client (apps/mobile/src/protocol) and
  * the fake client used by UI tests. Anyone implementing this interface must
- * follow docs/protocol.md §2.3, §6, §7 and docs/native-mobile-remote-design.md §4.9.
+ * follow docs/shared/protocol.md §2.3, §6, §7 and docs/archive/design/native-mobile-remote-design.md §4.9.
  */
 import type {
   ApprovalRequestFrame,

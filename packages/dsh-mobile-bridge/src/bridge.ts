@@ -385,7 +385,7 @@ export class Bridge {
   private transport: MobileTransport | undefined;
   private gatewayUplink: GatewayUplinkClient | undefined;
   private admin: AdminServer | undefined;
-  /** Bearer token guarding every /admin/* route (docs/security.md §17.2). */
+  /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
   private adminToken = "";
   private adminTokenPath = "";
   private adminTokenCreated = false;
@@ -990,7 +990,7 @@ export class Bridge {
       authLeaseExpiresAt: connection.authLeaseExpiresAt,
     });
     if (!authorization.ok) {
-      // docs/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
+      // docs/shared/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
       // Pending answers get the specific interaction/revoked code (§8.5 #5);
       // every method then closes the still-open socket.
       const isInteractionAnswer = frame.method === "approval/respond" || frame.method === "question/respond";

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Publish a signed APK update for the gateway's public update routes
- * (docs/protocol.md §15).
+ * (docs/shared/protocol.md §15).
  *
  *   node tools/release/publish.mjs --apk <file.apk> [--version-name 0.1.7]
  *        [--notes "..."] [--out <dir>] [--ttl-days 90] [--artifact-name X]

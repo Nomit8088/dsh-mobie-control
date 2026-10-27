@@ -1,7 +1,7 @@
 /**
  * Connection tests: handshake validation, RPC/timeout/queue, heartbeat,
  * subscription seq continuity, assistant revision/index rules, pending frames
- * and revocation (docs/protocol.md §2–§7).
+ * and revocation (docs/shared/protocol.md §2–§7).
  */
 import assert from "node:assert/strict";
 import test from "node:test";

@@ -1,6 +1,6 @@
 /**
  * Workspace grouping and filtering for the phone session list
- * (docs/protocol.md §5.8.3).
+ * (docs/shared/protocol.md §5.8.3).
  *
  * Pure functions with no React / React Native imports, so the grouping rules are
  * unit-testable with `node --test` and shared by the session list and the pending

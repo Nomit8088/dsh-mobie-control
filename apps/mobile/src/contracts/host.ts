@@ -1,6 +1,6 @@
 /**
- * Host binding + per-host partition contracts (docs/native-mobile-remote-design.md
- * §4.5, §5.2; docs/protocol.md §2.3, §6.6).
+ * Host binding + per-host partition contracts (docs/archive/design/native-mobile-remote-design.md
+ * §4.5, §5.2; docs/shared/protocol.md §2.3, §6.6).
  *
  * The App may be paired with several computers, but only one mobile/v1
  * connection is active at a time (protocol §2.6). All per-host state — credentials,

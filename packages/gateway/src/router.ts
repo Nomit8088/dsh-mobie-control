@@ -11,7 +11,7 @@ import {
   makeRelayHelloOk,
   type LinkRevalidateResFrame,
 } from "@dsh-mobile/protocol";
-import type { RelayLink, UplinkClient } from "./types.ts";
+import { GATEWAY_VERSION, type RelayLink, type UplinkClient } from "./types.ts";
 
 /** Inner mobile/v1 limits remain directional; the uplink envelope is not content. */
 export const RELAY_PHONE_FRAME_MAX_BYTES = MAX_INBOUND_FRAME_BYTES;
@@ -151,7 +151,7 @@ export class GatewayRouter {
     // 1. Tell phone hello_ok
     const helloOk = makeRelayHelloOk({
       route: { hostId: input.hostId, linkId },
-      gateway: { id: input.gatewayId, version: input.gatewayVersion ?? "0.1.0" },
+      gateway: { id: input.gatewayId, version: input.gatewayVersion ?? GATEWAY_VERSION },
     });
     input.phoneWs.send(JSON.stringify(helloOk));
 

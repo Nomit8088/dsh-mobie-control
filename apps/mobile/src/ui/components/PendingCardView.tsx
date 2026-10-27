@@ -2,7 +2,7 @@
  * PendingCardView: one approval/question card, shared by the chat inline list
  * and the cross-session pending centre.
  *
- * Rules from docs/protocol.md §7:
+ * Rules from docs/shared/protocol.md §7:
  * - approval has exactly two answer values: allowed-once / rejected;
  * - question answers use option *labels*; multiSelect toggles; custom text is
  *   optional (bridge allowCustom);

@@ -1,6 +1,6 @@
 /**
  * mobile/v1 wire frames: server-side constructors, client-side parsers and the
- * exact frame shapes frozen by docs/protocol.md §2–§7.
+ * exact frame shapes frozen by docs/shared/protocol.md §2–§7.
  */
 import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "./constants.js";
 import { BridgeError } from "./errors.js";

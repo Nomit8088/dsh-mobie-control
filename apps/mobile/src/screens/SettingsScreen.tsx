@@ -197,7 +197,7 @@ export function SettingsScreen() {
           </Card>
 
           {/*
-            APK update (docs/protocol.md §15). Hidden entirely when the build cannot
+            APK update (docs/shared/protocol.md §15). Hidden entirely when the build cannot
             self-update, rather than showing a button that always fails. The status
             line is the single place that explains WHY an update was refused
             (bad signature / expired / already newest), so a failed check never

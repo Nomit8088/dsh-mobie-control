@@ -4,8 +4,8 @@
  * These helpers produce wire-shaped values (raw durable events, records,
  * snapshots, assistant frames) so unit tests and `samples/*.json` fixtures use
  * exactly the same shapes the bridge sends. Field shapes follow
- * docs/protocol.md §6.2/§6.3 and the DSH 0.2.1-rc.2 event payloads described in
- * docs/implementation-facts.md §C1/§C2.
+ * docs/shared/protocol.md §6.2/§6.3 and the DSH 0.2.1-rc.2 event payloads described in
+ * docs/shared/implementation-facts.md §C1/§C2.
  */
 
 /** Raw durable event. */

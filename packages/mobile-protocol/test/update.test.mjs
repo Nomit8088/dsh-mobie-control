@@ -1,5 +1,5 @@
 /**
- * APK update manifest trust core (docs/protocol.md §15).
+ * APK update manifest trust core (docs/shared/protocol.md §15).
  *
  * These are the cases that must NEVER regress on a remote-code-execution channel:
  * a wrong signature, a body edited after signing, a manifest for an older build,

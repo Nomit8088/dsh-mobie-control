@@ -1,5 +1,5 @@
 /**
- * Bridge attachment staging + DSH prompt mapping (docs/protocol.md §5.10).
+ * Bridge attachment staging + DSH prompt mapping (docs/shared/protocol.md §5.10).
  *
  * The service is driven with a fake clock and a fake `fileUploads`, so every
  * ordering / retry / expiry rule is deterministic and no real DSH is needed.

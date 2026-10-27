@@ -855,7 +855,7 @@ test("contract: the fingerprint tracks the configured key (not a constant)", asy
 });
 
 test("contract: /admin/updates is read-only — a non-GET/HEAD method is 405 and writes nothing", async () => {
-  // docs/protocol.md §15.4.5 lists `method-not-allowed | 405`. The point of the
+  // docs/shared/protocol.md §15.4.5 lists `method-not-allowed | 405`. The point of the
   // assertion is not just the status: a method that *looks* like a write must not
   // become one, so the directory is compared before and after.
   const dir = tmpdirNew();
@@ -1375,7 +1375,7 @@ test("contract: with no live release, any valid versionCode activates (including
 });
 
 test("contract: versionCode 0 is structurally legal but can never become an update (409 not-newer)", async () => {
-  // docs/protocol.md §15.4.3: structure requires only a NON-NEGATIVE integer, so 0
+  // docs/shared/protocol.md §15.4.3: structure requires only a NON-NEGATIVE integer, so 0
   // is structurally valid — and still always `not-newer`, because no phone is older
   // than 0 and the rule is strictly-greater. `allowDowngrade=1` only lowers the
   // comparison base to 0, so it cannot rescue it either.

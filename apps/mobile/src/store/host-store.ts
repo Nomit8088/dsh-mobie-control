@@ -1,6 +1,6 @@
 /**
  * HostStore implementation over an injected, already-namespaced KeyValueStore
- * (docs/native-mobile-remote-design.md §4.5: per-host partitions).
+ * (docs/archive/design/native-mobile-remote-design.md §4.5: per-host partitions).
  *
  * The bootstrap passes `createSecureStore("dsh-mobile/hosts/v1/")`, so this
  * store uses short logical keys and the namespace is applied by the storage

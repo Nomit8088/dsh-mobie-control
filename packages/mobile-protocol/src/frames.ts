@@ -1,6 +1,6 @@
 /**
  * mobile/v1 wire frames: server-side constructors, client-side parsers and the
- * exact frame shapes frozen by docs/protocol.md §2–§7.
+ * exact frame shapes frozen by docs/shared/protocol.md §2–§7.
  */
 import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION, type Limits } from "./constants.ts";
 import { BridgeError, type WireError } from "./errors.ts";
@@ -218,7 +218,7 @@ export interface InteractionClosedFrame {
 export interface BindingRevokedFrame {
   t: "binding/revoked";
   bindingId: string;
-  /** Authorization epoch after the revocation (docs/protocol.md §8.6). */
+  /** Authorization epoch after the revocation (docs/shared/protocol.md §8.6). */
   authEpoch: number;
   reason: "device-revoked" | "binding-revoked" | "auth-epoch-changed";
   at: number;

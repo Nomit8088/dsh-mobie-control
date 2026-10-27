@@ -1,6 +1,6 @@
 # tools/mobile-spikes — P2 技术 spike 证据（Node 侧 + 真实 Hermes）
 
-P2 spike（docs/p2-spikes.md 的证据目录）。**只读证据/实验脚本，不参与 App 构建**，不进 bundle、不新增仓库依赖。
+P2 spike（docs/archive/reports/p2-spikes.md 的证据目录）。**只读证据/实验脚本，不参与 App 构建**，不进 bundle、不新增仓库依赖。
 
 | 路径 | 作用 | 运行命令（仓库根目录） |
 |---|---|---|
@@ -49,14 +49,14 @@ npm pack react-native-ssl-pinning@1.6.0 && mkdir ssl-pinning-extract && tar -xzf
 - `static/check-rn-and-build-facts.mjs`：**PASS 18/18**（`out/static-evidence-report.json`）
 - `hermes/run-hermes-spike.mjs`：**PASS 9/9**（`out/hermes-ed25519-report.json`）；Hermes 运行时 `0.12.0/HBC 96`，RN 0.88 `hermesc` 编译成功（HBC 99，71520 B）
 
-**未验证（⏳，见 docs/p2-spikes.md §7）**：真机 ROM/Doze/后台冻结、卸载清除、release/R8、GCM 篡改/卸载自检、签名性能。详见 [docs/p2-spikes.md](../../docs/p2-spikes.md)。
+**未验证（⏳，见 docs/archive/reports/p2-spikes.md §7）**：真机 ROM/Doze/后台冻结、卸载清除、release/R8、GCM 篡改/卸载自检、签名性能。详见 [docs/archive/reports/p2-spikes.md](../../docs/archive/reports/p2-spikes.md)。
 
 ## 模拟器验收回填（2026-10-19，由 Lead 执行，证据在 git-ignored `.tmp`）
 
 - 设备：AVD `dsh_p2` **API 36 x86_64**；真实 APK `dev.dshmobile.app`；真实 bridge。
 - 证据目录：`.tmp/android-env/acceptance-{basic,reconnect,dual-host,revoke,pin-negative}/`（每组含 `result.json`、
   `acceptance.log`、`logcat.txt`、`final-screen.png`）；构建/安装日志 `.tmp/android-env/{build*.log,install.log,app-debug.apk}`。
-- 结论（已回填 docs/p2-spikes.md §1.5.1/§2.2.1/§2.4/§2.5/§3.3/§7）：
+- 结论（已回填 docs/archive/reports/p2-spikes.md §1.5.1/§2.2.1/§2.4/§2.5/§3.3/§7）：
   - TLS pin 正向：5 个独立 bridge 进程 pinned HTTPS+WSS 全 PASS（`tls.pin PASS`、`hello_ok … tls-pinned`）；
   - TLS pin 负向：`fp` 翻转 → TLS 层中止，`result.json` `{pinRejected:true,bindingCount:0,claimReachedBridge:false,ok:true}`
     （首轮曾出现 `pinRejected=False` 的脚本 flaky，重跑通过，已如实记录）；

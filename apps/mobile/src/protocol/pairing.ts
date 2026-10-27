@@ -2,7 +2,7 @@
  * P1 LAN pairing for the App client: QR/manual target parsing, the pinned HTTPS
  * `POST /mobile/v1/pair/claim` call and binding-certificate verification.
  *
- * References: docs/protocol.md §2.1 (pinned TLS only), §3.2.1 (QR payload),
+ * References: docs/shared/protocol.md §2.1 (pinned TLS only), §3.2.1 (QR payload),
  * §3.2.2 (claim request/response), §3.2.3 (idempotent retries), §3.3.4 (signing
  * contexts), §14.1 (field ordering / display-form pair code) and §14.2 (no
  * manual short-code pairing: hostId + TLS fingerprint are mandatory because
@@ -502,7 +502,7 @@ async function claimResolved(
 }
 
 /**
- * Run the pairing claim over a pinned transport (docs/protocol.md §3.2).
+ * Run the pairing claim over a pinned transport (docs/shared/protocol.md §3.2).
  * The App-facing entry point used by `bootstrap.ts`.
  */
 export async function pairWithQr(input: PairingQrInput): Promise<PairingOutcome> {

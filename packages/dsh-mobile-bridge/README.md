@@ -1,0 +1,54 @@
+# DSH Mobile Bridge
+
+安装在电脑 DSH 中的 Cordis 插件，将 Android App 的 `mobile/v1` 请求适配到宿主会话、工作区、审批和工具服务。支持局域网直连及通过自托管 Gateway 中继。
+
+当前源码版本为 **0.1.0**，对应模块 tag 命名 `bridge/v0.1.0`。这是源码版本与 tag 命名约定，不表示该 tag 已创建或该版本已发布。
+
+## 环境与兼容性
+
+- 推荐 Node.js 24、仓库锁定的 pnpm 版本。
+- 包声明的 DSH 范围为 **`>=0.2.1-rc.2 <0.3.0`**；历史实现事实基准为 `0.2.1-rc.2`。版本范围是安装约束，不代表范围内每个版本均已验证。
+- 依赖工作区包 `@dsh-mobile/protocol`，先构建协议包，再构建 bridge。
+
+## 构建、检查与安装
+
+以下命令在仓库根目录执行：
+
+```powershell
+pnpm install
+pnpm --filter @dsh-mobile/protocol build
+pnpm --filter @dsh-mobile/bridge build
+pnpm typecheck:bridge
+pnpm test:bridge
+pnpm test:protocol
+```
+
+构建生成本模块 `lib/*.js` 与 `lib/*.d.ts`；插件包入口是 [lib/index.js](lib/index.js)。修改 [src](src) 后需要重新构建，避免 DSH 继续加载旧产物。
+
+```powershell
+dsh plugin --profile web add ./packages/dsh-mobile-bridge
+```
+
+安装后重启对应 DSH profile，在「插件 → @dsh-mobile/bridge」打开配置及扫码入口。登录 DSH Web 后可直接访问同源路径 `/mobile-bridge/pair`；设备管理页为 `/mobile-bridge/bindings`。默认手机连接端口为 **3780（TLS/WSS）**，本机管理端口为 **3781**。
+
+## 当前能力
+
+- 固定 TLS SPKI 指纹、Ed25519 设备配对与挑战认证、绑定吊销。
+- 会话列表与工作区分页、搜索、新建、重命名、分叉、归档、置顶、排序；历史、持久事件和 assistant 流转发。
+- `queue` / `steer` 发送、发送请求幂等、停止与待发送队列更新。
+- 审批及提问转发、结果仲裁与恢复；子代理历史和后台任务活动。
+- 分片附件上传、会话 `present` 已声明的宿主交付物列表和读取、会话配置及命令/技能目录。
+- Gateway 主动 uplink、绑定同步、授权复查及中继断线恢复。
+- 手机设备工具及 `device-control/v2`：任务来源绑定、等待授权与续接、图片分片和操作结果接线。
+
+具体能力由宿主服务与手机握手共同决定；以实际协商到的 capability 为准。手机控制仍由手机端权限服务及 Android 原生模块决定执行范围。
+
+## 文档
+
+- [模块文档入口](../../docs/bridge/README.md)
+- [开发与配置](../../docs/bridge/development.md)
+- [变更记录](CHANGELOG.md)
+- [共享协议](../../docs/shared/protocol.md)、[安全与凭据分工](../../docs/shared/security.md)
+- [宿主实现事实](../../docs/shared/implementation-facts.md)
+
+当前文档描述源码实现。历史探针、模拟器或单元测试记录各自有明确覆盖范围；手机控制 v2 的真实 Android/模型全链路、目标 ROM 与生产部署验收应单独记录，详见[历史验证记录](../../docs/archive/handoff/2026-10-27-phone-control-v2.md)。

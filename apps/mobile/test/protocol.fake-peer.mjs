@@ -627,7 +627,7 @@ export function wireError(code, message = code, retryable = false, details) {
 // ---------------------------------------------------------------------------
 
 /**
- * Build a QR URI payload matching docs/protocol.md §3.2.1 / §14.1.
+ * Build a QR URI payload matching docs/shared/protocol.md §3.2.1 / §14.1.
  */
 export async function makePairingQr(options) {
   const hostIdentity = options.hostIdentity ?? (await generateEd25519Identity());

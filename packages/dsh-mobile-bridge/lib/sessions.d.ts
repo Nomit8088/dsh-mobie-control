@@ -234,7 +234,7 @@ export declare function mapCreateError(error: unknown): BridgeError;
 export declare function mapSessionSummary(row: Record<string, unknown>, workspaceId?: string): SessionSummary;
 /**
  * Container key for sessions the workspace registry does not account
- * (docs/protocol.md §5.8.4). These render under "Ungrouped"; they have no
+ * (docs/shared/protocol.md §5.8.4). These render under "Ungrouped"; they have no
  * workspaceId, yet they still get a bridge-owned manual order of their own, so
  * the sentinel is a first-class container id on the wire.
  */

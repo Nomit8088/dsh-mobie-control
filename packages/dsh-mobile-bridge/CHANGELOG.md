@@ -1,0 +1,26 @@
+# Bridge 变更记录
+
+本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **0.1.0**；下列内容归入未发布变更，不追认历史发布或 tag。
+
+## Unreleased
+
+### 当前源码能力基线
+
+- Cordis bundle 安装、DSH Web 配置与同源扫码/设备管理页，插件释放时清理连接与计时器。
+- LAN TLS、设备证书、一次性配对、挑战认证、绑定吊销和本机管理接口。
+- 会话/工作区组织、按工作区分页、标题恢复、首屏快照预算与共享扫描缓存。
+- 会话事件和流式消息、幂等发送、忙态队列更新、审批/提问仲裁、子代理及后台任务活动。
+- 附件分片上传、宿主文件预览读取、会话配置及命令/技能目录。
+- Gateway uplink、授权同步与复查、手机控制 v2 的来源/任务/续接和图片接线。
+- 建立模块 README、开发文档及独立变更记录。
+
+### 验证与历史依据
+
+- [P1 bridge 验收报告](../../docs/archive/reports/p1-bridge-report.md)：早期 LAN 原型范围。
+- [Gateway 初始实现交接](../../docs/archive/handoff/2026-10-20-p3-gateway-impl.md)。
+- [会话列表优化](../../docs/archive/handoff/2026-10-26-session-list-scaling.md)、[工作区活动](../../docs/archive/handoff/2026-10-26-workspace-activity.md)。
+- [发送队列交接](../../docs/archive/handoff/2026-10-27-send-while-busy-queue.md)。
+- [手机控制 v2 实施与验证](../../docs/archive/handoff/2026-10-27-phone-control-v2.md)及[真实 SDK 原型范围](SDK-PROTOTYPE.md)。
+- [归档总变更记录](../../docs/archive/changelog.md)。
+
+上述链接是对应时间的证据，不等于当前源码重新执行过全部验收。将来发布时，应将已完成条目归入实际版本，记录该次检查、产物与兼容范围。

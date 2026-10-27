@@ -82,7 +82,7 @@ export declare class Bridge {
     private transport;
     private gatewayUplink;
     private admin;
-    /** Bearer token guarding every /admin/* route (docs/security.md §17.2). */
+    /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
     private adminToken;
     private adminTokenPath;
     private adminTokenCreated;

@@ -2,7 +2,7 @@
  * Pending interaction registry: approvals and questions forwarded from the
  * loopback owner client, broadcast to every online operator device, settled
  * only from durable evidence, with honest submitted / settled /
- * closed-unconfirmed states (docs/protocol.md §7).
+ * closed-unconfirmed states (docs/shared/protocol.md §7).
  *
  * Question settlement sources (P1):
  *  - timed questions: session events tool/result (pending -> continued, answers

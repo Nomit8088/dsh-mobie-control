@@ -1,4 +1,4 @@
-/** mobile/v1 method args and values (docs/protocol.md §5, §7). */
+/** mobile/v1 method args and values (docs/shared/protocol.md §5, §7). */
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
 import type { HostInfo } from "./frames.ts";
@@ -17,20 +17,20 @@ export interface SessionSummary {
     projections?: Record<string, unknown>;
     /**
      * Owning Workspace, derived by the bridge from the workspace registry
-     * (docs/protocol.md §5.8). Absent means the session belongs to no Workspace
+     * (docs/shared/protocol.md §5.8). Absent means the session belongs to no Workspace
      * and renders under "Ungrouped". Not an official DSH SessionSummary field.
      */
     workspaceId?: string;
     /**
      * True when the bridge knows this session is in the host's archived set
-     * (docs/protocol.md §5.8.2). Only ever returned by `session/list` /
+     * (docs/shared/protocol.md §5.8.2). Only ever returned by `session/list` /
      * `session/search` when the request's {@link ArchivedFilter} admits archived
      * rows; the phone must style such rows as archived instead of hiding them
      * again locally.
      */
     archived?: boolean;
     /**
-     * True while the session is in the host's pin set (docs/protocol.md §5.8.4).
+     * True while the session is in the host's pin set (docs/shared/protocol.md §5.8.4).
      * The authoritative pin *order* is `workspace/list.pinnedSessionIds`; this
      * flag only marks the row.
      */
@@ -38,7 +38,7 @@ export interface SessionSummary {
 }
 /**
  * Archived-row visibility for `session/list` and `session/search`
- * (docs/protocol.md §5.8.2). Mirrors the host's own session filter:
+ * (docs/shared/protocol.md §5.8.2). Mirrors the host's own session filter:
  * `hide` = 隐藏已归档, `show` = 全部对话（显示已归档）, `only` = 仅显示已归档.
  *
  * Absent means `hide`, so a client that never sends the field keeps the v1
@@ -66,7 +66,7 @@ export interface SessionListPageValue {
     titlesPending?: boolean;
 }
 /**
- * One Workspace as projected for the phone (docs/protocol.md §5.8.1).
+ * One Workspace as projected for the phone (docs/shared/protocol.md §5.8.1).
  * Mirrors the official WorkspaceView, minus `sessionIds` (the phone groups via
  * the derived `SessionSummary.workspaceId` instead of shipping two lists).
  */

@@ -161,7 +161,7 @@ export interface AppDependencies {
   appVersion?: string;
   platform?: string;
   /**
-   * APK update bridge (docs/protocol.md §15). Absent in unit tests that do not
+   * APK update bridge (docs/shared/protocol.md §15). Absent in unit tests that do not
    * care about updates and in any build that predates the feature; the settings
    * screen then hides the update row instead of offering a dead button.
    */

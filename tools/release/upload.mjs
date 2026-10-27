@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Upload/activate a signed APK update through the gateway's LOOPBACK admin
- * surface (`/admin/updates*`, docs/protocol.md §15).
+ * surface (`/admin/updates*`, docs/shared/protocol.md §15).
  *
  *   node tools/release/upload.mjs --apk <file.apk> [--manifest <path>]
  *        [--admin-url http://127.0.0.1:8444]

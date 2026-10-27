@@ -434,7 +434,7 @@ export interface AppState extends SessionActivityState {
   /** Display-only app/build identity from the injected dependencies. */
   appVersion?: string;
   platform?: string;
-  /** APK update surface (docs/protocol.md §15); null when the build cannot self-update. */
+  /** APK update surface (docs/shared/protocol.md §15); null when the build cannot self-update. */
   updateStatus: UpdateStatus;
   /** Installed build identity, read once at boot. */
   appBuild?: AppBuildInfo;
@@ -582,7 +582,7 @@ export interface AppActions extends SessionActivityActions {
   steerQueuedMessage(itemId: string): Promise<boolean>;
 
   /**
-   * Check the gateway for a newer APK (docs/protocol.md §15).
+   * Check the gateway for a newer APK (docs/shared/protocol.md §15).
    *
    * The manifest is verified against the release key COMPILED INTO THE APP before
    * anything else happens; an unsigned/tampered/expired/stale feed only ever

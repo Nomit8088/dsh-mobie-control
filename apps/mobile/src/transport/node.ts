@@ -6,7 +6,7 @@
  * P1 bridge-probe fake phone (tools/bridge-probe/bridge-probe.mjs):
  *   - TLS: `rejectUnauthorized: false` + `checkServerIdentity` disabled, and the
  *     peer certificate SPKI SHA-256 must equal the paired `tlsFp` *before* any
- *     frame is written (docs/protocol.md §2.1, §14.4). There is no
+ *     frame is written (docs/shared/protocol.md §2.1, §14.4). There is no
  *     "ignore TLS" mode: a mismatch destroys the socket and reports 4013.
  *   - Ed25519: Node WebCrypto with an in-memory identity (optionally seeded for
  *     reconnect/restart tests).

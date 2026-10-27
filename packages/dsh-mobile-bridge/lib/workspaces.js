@@ -1,7 +1,7 @@
 /**
  * Workspace classification and default-Workspace resolution for the phone.
  *
- * DSH facts this module is built on (docs/implementation-facts.md §L):
+ * DSH facts this module is built on (docs/shared/implementation-facts.md §L):
  *  - `ctx.workspaceRegistry.list()` is a SYNCHRONOUS in-memory projection that
  *    performs no persistence reads (§L6), so `workspace/list` needs no
  *    subscription, cache or incremental reconciliation;
@@ -423,7 +423,7 @@ export class WorkspaceService {
 }
 /**
  * Map one Workspace-organization failure onto the phone-facing code for the verb
- * that caused it (docs/protocol.md §5.8.2/§5.8.4).
+ * that caused it (docs/shared/protocol.md §5.8.2/§5.8.4).
  *
  * Two translations are load-bearing: an unknown session becomes
  * `session/not-found`, and the host's "the session is still running" refusal

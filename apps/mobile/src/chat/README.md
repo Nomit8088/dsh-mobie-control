@@ -1,7 +1,7 @@
 # Chat reducer (S29)
 
-Implementation of `apps/mobile/src/contracts/chat.ts` for docs/protocol.md
-§6.2/§6.2.1/§6.3/§6.4 and docs/implementation-facts.md §C1/§C2.
+Implementation of `apps/mobile/src/contracts/chat.ts` for docs/shared/protocol.md
+§6.2/§6.2.1/§6.3/§6.4 and docs/shared/implementation-facts.md §C1/§C2.
 
 ```ts
 import { createChatReducer } from "./chat/index.ts";

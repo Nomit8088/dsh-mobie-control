@@ -451,7 +451,7 @@ export class GatewayDb {
     return { ok: true, purpose: row.purpose };
   }
 
-  // --- Update releases (docs/protocol.md §15.4) ---
+  // --- Update releases (docs/shared/protocol.md §15.4) ---
 
   /**
    * Append one activation to the ledger; returns its id.

@@ -1,7 +1,7 @@
 /**
  * P2 spike — Node reference lab for "pin-before-any-frame" TLS/SPKI behaviour.
  *
- * What this proves (docs/p2-spikes.md §1):
+ * What this proves (docs/archive/reports/p2-spikes.md §1):
  *  1. A client can complete a TLS 1.2+ handshake without chain/hostname
  *     validation and then enforce `sha256(peer SPKI) == QR fp` itself, and it
  *     must abort BEFORE any HTTP request bytes or WebSocket upgrade are sent.

@@ -2,7 +2,7 @@
  * Session context surface: the compact chip in the chat title bar and the
  * detail sheet it opens.
  *
- * Why this exists (docs/mobile-ui-chatgpt-style.md §2.1):
+ * Why this exists (docs/app/ui-style.md §2.1):
  * - The chat header used to carry two icon buttons whose purpose was unclear
  *   (a refresh that duplicated the list footer, and a "⋯" that only renamed).
  *   They are replaced by one readable control that states the things a phone
@@ -233,7 +233,7 @@ function OccupancyHeader({ info }: { info: SessionInfoRows }) {
  * Detail sheet opened from {@link SessionContextChip}.
  *
  * The occupancy header is authoritative; the composition rows are explicitly
- * labelled heuristic. Everything unknown renders `—` (docs/mobile-dsh-controls.md).
+ * labelled heuristic. Everything unknown renders `—` (docs/archive/design/mobile-dsh-controls.md).
  */
 export function SessionInfoSheet({
   visible,

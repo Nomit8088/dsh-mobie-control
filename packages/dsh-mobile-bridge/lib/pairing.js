@@ -1,6 +1,6 @@
 /**
  * P1 LAN pairing: one-time code state machine (available -> claiming -> claimed)
- * with idempotent retries (docs/protocol.md §3.2.3).
+ * with idempotent retries (docs/shared/protocol.md §3.2.3).
  */
 import { BINDING_CERT_TTL_MS, PAIR_CLAIMED_RETENTION_MS, PAIR_CLAIMING_TIMEOUT_MS, PAIR_CODE_TTL_MS, PAIR_MAX_FAILURES_PER_MINUTE, PROTOCOL_VERSION, serializeCertificateBody, signBindingCertificate, BridgeError, pairClaimContext, verifyText, b64urlDecode, b64urlEncode, deriveDeviceId, generatePairCode, newBindingId, normalizePairCode, nowMs, sha256Text, toHex, } from "@dsh-mobile/protocol";
 function hashCode(normalizedCode) {

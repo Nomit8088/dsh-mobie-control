@@ -52,4 +52,4 @@ open→continued 迁移与 `userQuestions.answer` 路径。该覆盖只作用于
 - `.tmp/bridge-probe/evidence.log`：关键帧/响应证据（token 已脱敏）
 - `.tmp/bridge-probe/result.json`：机器可读的场景矩阵与清理结果
 
-报告：[docs/p1-bridge-report.md](../../docs/p1-bridge-report.md)。
+报告：[docs/archive/reports/p1-bridge-report.md](../../docs/archive/reports/p1-bridge-report.md)。

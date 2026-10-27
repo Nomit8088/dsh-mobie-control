@@ -2,7 +2,7 @@
  * High-level App facade: host switching, automatic reconnect with exponential
  * backoff and the §6.6 recovery order.
  *
- * References: docs/protocol.md §2.3 (every new WS is a new generation), §2.5
+ * References: docs/shared/protocol.md §2.3 (every new WS is a new generation), §2.5
  * (heartbeat), §2.8 (close-code decision table), §6.5/§6.6 (gap + reconnect
  * recovery), §7.6 (pending-first recovery), §8.6 (revocation), §4.4 (idempotent
  * retries — session/send keeps its requestId; create/stop are never auto-retried).
@@ -229,7 +229,7 @@ export class AppClientImpl implements AppClient {
    *
    * Opening a session used to issue a fresh `session/subscribe` every time, and
    * the opening snapshot is the single most expensive frame in the protocol
-   * (docs/protocol.md §5.8.2). Two triggers overlap in practice — the store's
+   * (docs/shared/protocol.md §5.8.2). Two triggers overlap in practice — the store's
    * `subscribeSession()` and the reconnect/resync path — and each one re-sent
    * the whole window for a session that was already being opened. Coalescing on
    * the sessionId means the second caller awaits the first request instead of
@@ -531,7 +531,7 @@ export class AppClientImpl implements AppClient {
    *
    * This is a **performance hint, never a security decision**: it may be stale
    * (the user walked home and LAN works again — the LAN attempt then simply
-   * succeeds and overwrites it), and it can never grant access. docs/security.md
+   * succeeds and overwrites it), and it can never grant access. docs/archive/design/security-v1-draft.md
    * keeps durable KV out of every authorization path for exactly this reason.
    */
   private async loadTransportMemory(hostId: string): Promise<void> {

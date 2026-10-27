@@ -1,4 +1,4 @@
-/** mobile/v1 error codes and wire error envelopes (docs/protocol.md §4.3). */
+/** mobile/v1 error codes and wire error envelopes (docs/shared/protocol.md §4.3). */
 /** Every code the bridge may emit; keep in sync with protocol.md §4.3. */
 export const ERROR_DEFINITIONS = {
     "auth/challenge-expired": { retryable: true, message: "challenge expired" },

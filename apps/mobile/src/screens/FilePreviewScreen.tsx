@@ -236,7 +236,7 @@ function extOf(name: string): string {
 /**
  * Markdown degradation (first slice): fence-split into text/code blocks; the
  * prose is rendered flat — headings/bold/lists render literally until a real
- * renderer lands (docs/research/file-preview-phone.md §4.1).
+ * renderer lands (docs/archive/research/file-preview-phone.md §4.1).
  */
 function renderTextBlocks(content: string, colors: ReturnType<typeof useCodexColors>): ReactNode[] {
   const blocks = parseMarkdownBlocks(clampText(content, MAX_RENDER_CHARS));

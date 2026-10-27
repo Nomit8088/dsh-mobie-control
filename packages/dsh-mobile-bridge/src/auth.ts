@@ -1,5 +1,5 @@
 /**
- * Connection challenge and device authentication (docs/protocol.md §3.3).
+ * Connection challenge and device authentication (docs/shared/protocol.md §3.3).
  * The bridge is the local authorization authority; the binding record in the
  * store is the source of truth for epoch and revocation.
  */
@@ -98,7 +98,7 @@ export async function verifyHello(input: HelloVerificationInput): Promise<Authen
 }
 
 /**
- * Lightweight per-request authorization check (docs/protocol.md §8.3): every
+ * Lightweight per-request authorization check (docs/shared/protocol.md §8.3): every
  * request must still see a live, non-revoked binding at the exact authEpoch the
  * connection authenticated with. Runs before any method dispatch.
  */

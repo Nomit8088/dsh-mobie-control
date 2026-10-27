@@ -10,7 +10,7 @@
     "dsh-gateway": "./src/cli.ts"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "pnpm --filter @dsh-mobile/protocol build && tsc -p tsconfig.build.json",
     "start": "node src/cli.ts start",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs"

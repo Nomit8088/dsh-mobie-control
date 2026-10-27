@@ -127,7 +127,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   const deviceIdentity = await crypto.ensureIdentity();
 
   // Created once: the update bridge is both the version source below and the
-  // store's APK self-update seam (docs/protocol.md §15).
+  // store's APK self-update seam (docs/shared/protocol.md §15).
   const update = createNativeUpdateBridge();
   const appVersion = await readInstalledAppVersion(update);
 
@@ -442,7 +442,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
       };
     })(),
-    // APK self-update (docs/protocol.md §15): the store depends on the contract
+    // APK self-update (docs/shared/protocol.md §15): the store depends on the contract
     // only; a build without the native module reports "unsupported" instead of
     // offering a dead button.
     update,

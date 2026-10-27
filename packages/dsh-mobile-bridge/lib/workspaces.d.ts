@@ -260,7 +260,7 @@ export declare class WorkspaceService {
 }
 /**
  * Map one Workspace-organization failure onto the phone-facing code for the verb
- * that caused it (docs/protocol.md §5.8.2/§5.8.4).
+ * that caused it (docs/shared/protocol.md §5.8.2/§5.8.4).
  *
  * Two translations are load-bearing: an unknown session becomes
  * `session/not-found`, and the host's "the session is still running" refusal

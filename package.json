@@ -2,7 +2,7 @@
   "name": "dsh-mobile",
   "private": true,
   "version": "0.0.0",
-  "description": "Native Android remote control for DeepSeek Harness (DSH): App + Host bridge plugin + Cloudflare Gateway",
+  "description": "Native Android remote control for DSH: App + Host bridge plugin + self-hosted Node.js/SQLite Gateway",
   "type": "module",
   "packageManager": "pnpm@11.7.0",
   "engines": {
@@ -19,7 +19,21 @@
     "test:gateway": "node --test packages/gateway/test/*.test.mjs",
     "test:release": "node --test tools/release/*.test.mjs",
     "typecheck:mobile": "pnpm --filter @dsh-mobile/mobile typecheck",
-    "e2e:mobile": "node tools/mobile-e2e/run.mjs"
+    "e2e:mobile": "node tools/mobile-e2e/run.mjs",
+    "release:list": "node tools/release/module-release.mjs list",
+    "release:check": "node tools/release/module-release.mjs check",
+    "release:version": "node tools/release/module-release.mjs version",
+    "release:prepare": "node tools/release/module-release.mjs prepare",
+    "build:bridge": "pnpm --filter @dsh-mobile/bridge build",
+    "build:app": "pnpm --filter @dsh-mobile/mobile build",
+    "build:gateway": "pnpm --filter @dsh-mobile/gateway build",
+    "test:bridge": "pnpm --filter @dsh-mobile/bridge test",
+    "test:app": "pnpm --filter @dsh-mobile/mobile test",
+    "typecheck:bridge": "pnpm --filter @dsh-mobile/bridge typecheck",
+    "typecheck:app": "pnpm --filter @dsh-mobile/mobile typecheck",
+    "typecheck:gateway": "pnpm --filter @dsh-mobile/gateway typecheck",
+    "docs:check": "node tools/docs/check-links.mjs",
+    "test:docs": "node --test tools/docs/*.test.mjs"
   },
   "dependencies": {
     "selfsigned": "^5.5.0",

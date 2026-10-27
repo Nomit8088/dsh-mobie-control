@@ -1,6 +1,6 @@
 /**
  * Workspace group header for the home session list
- * (docs/handoff/2026-10-21-session-organization.md §4.2).
+ * (docs/archive/handoff/2026-10-21-session-organization.md §4.2).
  *
  *   [▾/▸] [title · count] [path, truncated]
  *

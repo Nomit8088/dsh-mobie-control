@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { UPDATE_MANIFEST_VERSION, UPDATE_SIGNING_PUBLIC_KEY, b64urlDecode, verifyApkUpdate, } from "@dsh-mobile/protocol";
 import { isArtifactName, MANIFEST_SEGMENT, MAX_ARTIFACT_BYTES } from "./updates.js";
 /**
- * Admin-plane APK update management (docs/protocol.md §15.4).
+ * Admin-plane APK update management (docs/shared/protocol.md §15.4).
  *
  * Why this exists: publishing used to mean `scp`-ing two files into the public
  * directory, in the documented order, with nothing checking that they agreed with

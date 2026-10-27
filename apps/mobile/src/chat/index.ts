@@ -1,5 +1,5 @@
 /**
- * Chat reducer public entry point (feature S29, docs/protocol.md §6.2.1).
+ * Chat reducer public entry point (feature S29, docs/shared/protocol.md §6.2.1).
  *
  * The UI/store is injected with `createChatReducer(sessionId)` (Lead
  * integration convention); it may also use the exported selectors below to

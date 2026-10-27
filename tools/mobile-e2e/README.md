@@ -182,7 +182,7 @@ node --test apps/mobile/test/chat.fixtures.test.mjs
 ## 已知限制 / flake（不得当成 PASS）
 
 - **真实 LLM 不确定性**：模型是否调用工具/发起审批可能波动；场景内置一次重试 prompt，仍失败则 FAIL。
-- **P1 遗留 flake**：q1-* 提问结算在高负载下偶发 `closed-unconfirmed`（`docs/p1-bridge-report.md` §7）。
+- **P1 遗留 flake**：q1-* 提问结算在高负载下偶发 `closed-unconfirmed`（`docs/archive/reports/p1-bridge-report.md` §7）。
   本矩阵**不跑 q1 场景**；如手工跑，须如实标 flake。
 - **R4 依赖真实审批**：机器繁忙时 LLM 首轮可能超时；用 `--llm-timeout` 放宽，超时即 FAIL（不伪造）。
 - **Node 传输层的 late socket 错误已修复**（protocol-dev：socket error 常驻监听 + request 结束 destroy + 去 IP servername）：

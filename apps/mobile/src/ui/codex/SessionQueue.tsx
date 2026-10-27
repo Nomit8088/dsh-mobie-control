@@ -4,7 +4,7 @@
  *
  * Deliberately mirrors `SessionActivityStrip` / `SessionActivitySheet`
  * (`./SessionActivity.tsx`): the chat page keeps three distinct surfaces — title
- * bar / session cards / conversation canvas (docs/mobile-ui-chatgpt-style.md
+ * bar / session cards / conversation canvas (docs/app/ui-style.md
  * §2.1) — so the queue entry must read as a card on the rail, not as a message.
  *
  * Every string here is derived from a three-state {@link SessionQueueView}:

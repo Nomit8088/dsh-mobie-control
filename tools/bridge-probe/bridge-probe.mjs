@@ -314,7 +314,7 @@ class DshProcess {
 }
 
 /**
- * Admin token (docs/security.md §17.2): the bridge writes `<dataDir>/admin.token`
+ * Admin token (docs/archive/design/security-v1-draft.md §17.2): the bridge writes `<dataDir>/admin.token`
  * on first start. Read it lazily and retry, because `waitAdminReady()` may poll
  * before the file exists; after ADMIN_TOKEN_WAIT_MS we fail with a clear error
  * instead of looping forever.

@@ -55,7 +55,7 @@ const BOTTOM_INSET = 12;
  * phone; the `todos` projection already carries the checklist, so this is a
  * pure render of host state — it never infers progress from chat events.
  *
- * Rendered as an inset card on the section rail (docs/mobile-ui-chatgpt-style.md
+ * Rendered as an inset card on the section rail (docs/app/ui-style.md
  * §2.1): the chat page stacks title bar / session cards / conversation canvas,
  * and the cards must not dissolve into the message list.
  */
@@ -307,7 +307,7 @@ export function ChatScreen() {
       {/*
         Title bar: its own surface tone (colors.bgHeader) so the three stacked
         layers of this page stay readable — title bar / session cards /
-        conversation canvas (docs/mobile-ui-chatgpt-style.md §2.1).
+        conversation canvas (docs/app/ui-style.md §2.1).
       */}
       <View
         style={{

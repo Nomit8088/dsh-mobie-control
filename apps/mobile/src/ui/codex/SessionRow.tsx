@@ -1,6 +1,6 @@
 /**
  * Draggable session row for the home screen
- * (docs/handoff/2026-10-21-session-organization.md §4.3, §4.4).
+ * (docs/archive/handoff/2026-10-21-session-organization.md §4.3, §4.4).
  *
  * The card keeps its v1 anatomy — title, badges, relative time, chevron — and
  * adds a six-dot grip on the left. The grip is the *only* drag origin: a tap

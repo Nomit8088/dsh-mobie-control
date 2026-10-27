@@ -1,0 +1,55 @@
+# 当前安全与权限模型
+
+状态：当前维护；依据当前源码。线协议字段见[协议](protocol.md)，宿主带版本事实见[实现事实](implementation-facts.md)。早期 JWT / Cloudflare / 推送设想保留在[历史草案](../archive/design/security-v1-draft.md)。
+
+## 身份与连接
+
+- 手机生成 Ed25519 设备身份；主机签发绑定证书。二维码携带主机公钥、TLS SPKI 指纹与一次性配对信息。
+- LAN 固定主机 SPKI；relay 固定 Gateway SPKI。relay 内部仍执行 bridge challenge/hello 和绑定校验。
+- bridge 握手检查设备、绑定、签名和证书期限；逐请求复核设备、绑定的吊销状态、`authEpoch` 及适用的连接授权租约。
+- 设备长期配对不依赖 DSH 浏览器 owner cookie；内部 owner 客户端只用于 bridge 对接宿主事件。
+
+源码：[bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)、[配对](../../packages/dsh-mobile-bridge/src/pairing.ts)、[App 证书校验](../../apps/mobile/src/protocol/certificate.ts)。
+
+## Gateway 准入与吊销
+
+Gateway 使用设备签名挑战取得 session token，服务端保存 token 哈希；当前 token 是服务端有状态 session，不能套用旧方案的 JWT/refresh 结论。设备、绑定、授权版本和吊销状态存入单个 SQLite 数据库。
+
+主机 uplink 使用 worker credential 等接入信息；同步完成前不作为可连接的在线主机。替换 uplink、超时或授权复查失败会影响对应中继链路。管理 HTTP 吊销路径联动当前在线路由；CLI 的直接数据库操作与在线断链有区别，见[运维指南](../gateway/operations.md)。
+
+公开 HTTPS/WSS 默认 8443；管理 HTTP 默认只监听 `127.0.0.1:8444`，要求 Bearer。有效 admin token 和 worker credential 正常重启复用；更换凭据需同步更新调用方。
+
+**中继信任边界**：当前 Gateway 可读取和转发会话内容。TLS 保护每段连接，尚未实现帧级 E2EE。默认会话转发不写成会话历史；数据库保存身份、绑定、session、审计与更新发布元数据。
+
+源码：[session 路由](../../packages/gateway/src/routes.ts)、[数据表](../../packages/gateway/src/db.ts)、[链路管理](../../packages/gateway/src/router.ts)、[凭据](../../packages/gateway/src/credentials.ts)。
+
+## 手机控制 v2
+
+手机统一权限服务是本地助手和配对电脑共同的最终执行权威。
+
+- 配对身份、系统权限、资源选择与动作授权分别判断；配对本身不授予手机文件或应用访问权。
+- 来源策略按本地助手或 `hostId + bindingId` 隔离，资源以真实选择的 app / file / directory 标识引用。
+- read/create/modify/rename/move/delete 和 observe/act 分开授权，删除单独决定。
+- 逻辑任务绑定 owner/origin、generation、策略版本、连接及 UI 租约；授权等待通过一次性凭据续接。
+- 停止、撤销、断线和新目标会使旧执行上下文失效；已经派发但未核实的操作记录为 `unknown`，不自动重放。
+- 原生操作账本在副作用前记录 dispatched；结果与截图内容释放时再次校验上下文。
+
+完整视觉路径需要 Android 11 / API 30+；多资料、遮挡、未知窗口等边界见[原生状态](../../apps/mobile/modules/dsh-mobile-native/CONTROL-V2.md)。当前严格提交模式采用人工接管，尚无通用的已验证最终提交适配器。
+
+源码：[ControlService](../../apps/mobile/src/device/control-service.ts)、[原生适配](../../apps/mobile/src/device/control-native.ts)、[原生 Runtime](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DeviceControlRuntime.kt)。
+
+## 文件、凭据与结果
+
+手机 Ed25519 seed 在 Android 原生生成并由 Keystore AES-GCM 包装；这是受 Keystore 保护的软件密钥，不能等同于硬件 Ed25519 attestation。绑定元数据与设置通过安全存储持久化。
+
+bridge 的持久 JSON 包含主机私钥、TLS 材料及绑定信息；POSIX 权限与 Windows 用户目录 ACL 是实际存储边界。Gateway 数据目录含 SQLite/WAL、TLS 私钥与管理凭据，部署时限制目录权限并一致备份；备份步骤见[网关运维](../gateway/operations.md)。
+
+主机交付物通过 `sessionId + seq + index` 寻址，App 对工作区外或未知位置先确认；它与模型访问手机文件的授权是两个方向的流程。日志不应写入私钥、令牌、配对码或会话正文；历史 `.tmp` 文件可能包含实测数据，不进入发布包。
+
+## APK 更新
+
+更新清单由发布者的离线 Ed25519 私钥签名，公钥编译进 App。Gateway 只持有校验公钥，执行 stage/activate 一致性检查后分发清单及 APK；App 再校验签名、版本、有效期、摘要及下载字节。Android 覆盖安装还受 APK 签名一致性和递增 versionCode 约束。
+
+源码：[更新协议](../../packages/mobile-protocol/src/update.ts)、[离线发布工具](../../tools/release/publish.mjs)、[网关管理](../../packages/gateway/src/update-admin.ts)、[App 更新逻辑](../../apps/mobile/src/update/logic.ts)。
+
+当前设备/ROM 验收、推送和 E2EE 状态统一见[现状与待办](feature-matrix.md)。

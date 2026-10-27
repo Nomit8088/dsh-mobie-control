@@ -1,7 +1,7 @@
 /**
  * P1 mobile/v1 transport: HTTPS listener (pairing) + WSS listener (mobile/v1)
  * with challenge/hello authentication, per-binding supersede, app-level ping,
- * idle timeout and outbound backpressure (docs/protocol.md §2).
+ * idle timeout and outbound backpressure (docs/shared/protocol.md §2).
  */
 import { createServer, type Server } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";

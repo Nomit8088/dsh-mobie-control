@@ -1,6 +1,6 @@
 /**
- * Chat event reducer (feature S29, docs/protocol.md §6.2/§6.2.1/§6.3/§6.4,
- * docs/implementation-facts.md §C1/§C2).
+ * Chat event reducer (feature S29, docs/shared/protocol.md §6.2/§6.2.1/§6.3/§6.4,
+ * docs/shared/implementation-facts.md §C1/§C2).
  *
  * Responsibilities:
  * - fold raw durable session events into `ChatViewState.items` (append/replace
@@ -497,7 +497,7 @@ class ChatReducerImpl implements ChatReducer {
       return;
     }
     // A `start` with revision 1 after any earlier revision is the attached
-    // Agent lifecycle replacement (docs/protocol.md §6.3 rule 2, §C2): drop the
+    // Agent lifecycle replacement (docs/shared/protocol.md §6.3 rule 2, §C2): drop the
     // old transient row and rebuild from this start instead of rebaselining.
     if (type === "start" && revision === 1 && this.assistantRevision !== 0) {
       this.clearTransientState();
@@ -889,7 +889,7 @@ class ChatReducerImpl implements ChatReducer {
     }
     // Model-visible injected context (agent instructions, runtime context,
     // skill catalog, time context, session recall, …) is not a chat message
-    // (docs/protocol.md §6.2.1 rule 6: never present model context as chat).
+    // (docs/shared/protocol.md §6.2.1 rule 6: never present model context as chat).
     // A replacement node is different: protocol §6.2.1 rule 3 requires it to be
     // inserted after its shadowed range was removed, whatever produced it.
     const replacement = parseSurfaceOp(event.surfaceOp).kind === "replace";

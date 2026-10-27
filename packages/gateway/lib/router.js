@@ -1,5 +1,17 @@
 import { randomBytes } from "node:crypto";
-import { makeLinkClose, makeLinkFrame, makeLinkOpen, makeLinkRevalidateReq, makeRelayHelloOk, } from "@dsh-mobile/protocol";
+import { DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, makeLinkClose, makeLinkFrame, makeLinkOpen, makeLinkRevalidateReq, makeRelayHelloOk, } from "@dsh-mobile/protocol";
+import { GATEWAY_VERSION } from "./types.js";
+/** Inner mobile/v1 limits remain directional; the uplink envelope is not content. */
+export const RELAY_PHONE_FRAME_MAX_BYTES = MAX_INBOUND_FRAME_BYTES;
+export const RELAY_HOST_FRAME_MAX_BYTES = DEFAULT_LIMITS.maxFrameBytes;
+export const RELAY_UPLINK_FRAME_MAX_BYTES = RELAY_HOST_FRAME_MAX_BYTES + 64 * 1024;
+export const RELAY_BUFFER_MAX_BYTES = OUTBOUND_BUFFER_MAX_BYTES;
+function frameText(frame) {
+    const text = typeof frame === "string" ? frame : JSON.stringify(frame);
+    if (typeof text !== "string")
+        throw new Error("invalid relay frame");
+    return text;
+}
 export class GatewayRouter {
     uplinks = new Map();
     links = new Map();
@@ -109,7 +121,7 @@ export class GatewayRouter {
         // 1. Tell phone hello_ok
         const helloOk = makeRelayHelloOk({
             route: { hostId: input.hostId, linkId },
-            gateway: { id: input.gatewayId, version: input.gatewayVersion ?? "0.1.0" },
+            gateway: { id: input.gatewayId, version: input.gatewayVersion ?? GATEWAY_VERSION },
         });
         input.phoneWs.send(JSON.stringify(helloOk));
         // 2. Tell host link/open
@@ -128,18 +140,69 @@ export class GatewayRouter {
     }
     forwardToHost(linkId, frame) {
         const link = this.links.get(linkId);
-        if (!link || link.uplink.ws.readyState !== 1)
+        if (!link)
             return false;
-        const msg = makeLinkFrame(linkId, frame);
-        link.uplink.ws.send(JSON.stringify(msg));
-        return true;
+        if (!this.relaySocketsOpen(link))
+            return false;
+        try {
+            if (Buffer.byteLength(frameText(frame), "utf8") > RELAY_PHONE_FRAME_MAX_BYTES) {
+                this.closeLink(linkId, 4007, "phone-frame-too-large");
+                return false;
+            }
+            const text = JSON.stringify(makeLinkFrame(linkId, frame));
+            if (Buffer.byteLength(text, "utf8") > RELAY_UPLINK_FRAME_MAX_BYTES) {
+                this.closeLink(linkId, 4007, "relay-envelope-too-large");
+                return false;
+            }
+            return this.sendRelayed(link, link.uplink.ws, text);
+        }
+        catch {
+            this.closeLink(linkId, 4007, "invalid-relay-frame");
+            return false;
+        }
     }
     forwardToPhone(linkId, frame) {
         const link = this.links.get(linkId);
-        if (!link || link.phoneWs.readyState !== 1)
+        if (!link)
             return false;
-        link.phoneWs.send(typeof frame === "string" ? frame : JSON.stringify(frame));
-        return true;
+        if (!this.relaySocketsOpen(link))
+            return false;
+        try {
+            const text = frameText(frame);
+            if (Buffer.byteLength(text, "utf8") > RELAY_HOST_FRAME_MAX_BYTES) {
+                this.closeLink(linkId, 4007, "host-frame-too-large");
+                return false;
+            }
+            return this.sendRelayed(link, link.phoneWs, text);
+        }
+        catch {
+            this.closeLink(linkId, 4007, "invalid-relay-frame");
+            return false;
+        }
+    }
+    relaySocketsOpen(link) {
+        if (link.phoneWs.readyState === 1 && link.uplink.ws.readyState === 1)
+            return true;
+        this.closeLink(link.linkId, 4012, "relay-offline");
+        return false;
+    }
+    /** A link cannot grow a destination queue without bound or escape send failures. */
+    sendRelayed(link, socket, text) {
+        if (socket.bufferedAmount + Buffer.byteLength(text, "utf8") > RELAY_BUFFER_MAX_BYTES) {
+            this.closeLink(link.linkId, 4006, "relay-backpressure");
+            return false;
+        }
+        try {
+            socket.send(text, (error) => {
+                if (error)
+                    this.closeLink(link.linkId, 4012, "relay-send-failed");
+            });
+            return this.links.has(link.linkId);
+        }
+        catch {
+            this.closeLink(link.linkId, 4012, "relay-send-failed");
+            return false;
+        }
     }
     closeLink(linkId, code = 1000, reason = "normal") {
         const link = this.links.get(linkId);
@@ -149,8 +212,11 @@ export class GatewayRouter {
         // Notify uplink that link is closed
         if (link.uplink.ws.readyState === 1) {
             try {
-                const frame = makeLinkClose({ linkId, code, reason });
-                link.uplink.ws.send(JSON.stringify(frame));
+                const frame = JSON.stringify(makeLinkClose({ linkId, code, reason }));
+                // Failure/overload cleanup must not enqueue more work into a full uplink.
+                if (link.uplink.ws.bufferedAmount + Buffer.byteLength(frame, "utf8") <= RELAY_BUFFER_MAX_BYTES) {
+                    link.uplink.ws.send(frame, () => { });
+                }
             }
             catch {
                 // ignore

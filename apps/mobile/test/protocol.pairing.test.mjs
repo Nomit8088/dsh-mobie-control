@@ -1,6 +1,6 @@
 /**
  * Pairing tests: QR parse -> pinned HTTPS claim -> binding-certificate
- * verification -> HostBinding (docs/protocol.md §3.2/§3.3.4/§14.1).
+ * verification -> HostBinding (docs/shared/protocol.md §3.2/§3.3.4/§14.1).
  */
 import assert from "node:assert/strict";
 import test from "node:test";

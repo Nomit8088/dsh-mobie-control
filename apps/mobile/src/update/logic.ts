@@ -1,5 +1,5 @@
 /**
- * Pure update decision logic (docs/protocol.md §15).
+ * Pure update decision logic (docs/shared/protocol.md §15).
  *
  * Everything here is free of React Native / native imports so `node --test` can
  * exercise it directly — the same convention as `store/logic.ts`. The trust

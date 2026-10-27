@@ -1,4 +1,4 @@
-/** Frozen mobile/v1 constants (see docs/protocol.md §2–§4). */
+/** Frozen mobile/v1 constants (see docs/shared/protocol.md §2–§4). */
 export const PROTOCOL_VERSION = "mobile/v1";
 /** Defaults announced in hello_ok.limits; the server may narrow them. */
 export const DEFAULT_LIMITS = {

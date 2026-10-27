@@ -1,7 +1,7 @@
 # owner-client-lab
 
 真实进程验证 **DSH 内部 owner 客户端**（internal owner client）可行性的一次性实验脚本。
-它回答的问题是（`docs/implementation-facts.md` §D3）：
+它回答的问题是（`docs/shared/implementation-facts.md` §D3）：
 
 > bridge 插件进程能否在进程内起一个 loopback 官方客户端
 > （`/connect` → v2 cookie → WS `/api/remote.mux` → `$events` → HTTP `$events/result`），

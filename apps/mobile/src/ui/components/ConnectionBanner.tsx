@@ -1,6 +1,6 @@
 /**
  * ConnectionBanner: surfaces ConnectionPhase to the user on every screen
- * (docs/native-mobile-remote-design.md §4.9 / UI task #5):
+ * (docs/archive/design/native-mobile-remote-design.md §4.9 / UI task #5):
  * - reconnecting with a live countdown + "立即重试";
  * - offline / fatal with an explicit retry;
  * - revoked -> "授权已被电脑吊销，请重新配对" + pair action;

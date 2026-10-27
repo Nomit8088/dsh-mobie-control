@@ -1,5 +1,5 @@
 /**
- * APK update contract (docs/protocol.md §15).
+ * APK update contract (docs/shared/protocol.md §15).
  *
  * The app talks to this interface only; the Android implementation lives in
  * `src/native/index.ts` and unit tests inject a fake. Keeping it a contract means

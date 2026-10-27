@@ -1,10 +1,10 @@
 /**
  * Defensive parsers for raw DSH durable events and assistant-stream payloads.
  *
- * The bridge forwards raw events without DTO-izing them (docs/protocol.md
+ * The bridge forwards raw events without DTO-izing them (docs/shared/protocol.md
  * §6.2/§6.2.1), so the reducer must read shapes that are only partly covered by
  * the wire contract. Field shapes below were verified against the shipped DSH
- * 0.2.1-rc.2 packages (docs/implementation-facts.md §B5/§C1/§C2):
+ * 0.2.1-rc.2 packages (docs/shared/implementation-facts.md §B5/§C1/§C2):
  *
  * - `user/message` data is a full `UserMessage` (`{role, id, content, source}`);
  *   `content` is an array of blocks (`{type:'text',text}`, `{type:'reasoning'}`
@@ -13,7 +13,7 @@
  *   (dsh-compaction-basic `commitCompactionBody`).
  * - `assistant/message` data is `{turn, step, message, stream, usage?,
  *   interrupted?}` with `message.content` blocks; `interrupted:true` marks a
- *   delivered prefix cut by a cancel (docs/protocol.md §6.4).
+ *   delivered prefix cut by a cancel (docs/shared/protocol.md §6.4).
  * - `tool/call` data is `{turn, step, callId, name, arguments}` (raw JSON text);
  *   `tool/result` data is `{turn, step, message:{role:'tool', toolCallId,
  *   isError?, content}, error?:{name,code,reason?}, meta?}`. Pair by callId.
@@ -138,7 +138,7 @@ export type SurfaceOpInfo =
   | { kind: "replace"; startSeq: number; endSeq: number }
   | { kind: "unknown" };
 
-/** Parse `surfaceOp` defensively (docs/protocol.md §6.2.1, §C1). */
+/** Parse `surfaceOp` defensively (docs/shared/protocol.md §6.2.1, §C1). */
 export function parseSurfaceOp(value: unknown): SurfaceOpInfo {
   if (value === "append") return { kind: "append" };
   const record = asRecord(value);
@@ -165,7 +165,7 @@ export function readSourceEventSeqs(event: RawSessionEvent): number[] {
  * Frame-level truncation flags: the client passes `EventFrame.truncated` through
  * the second `applyEvent` argument, and this also tolerates the same markers on
  * the event object for clients that only forward `RawSessionEvent`
- * (docs/protocol.md §6.2: `truncated` lives on the event *frame*).
+ * (docs/shared/protocol.md §6.2: `truncated` lives on the event *frame*).
  */
 export function hasTruncationFlag(event: RawSessionEvent, truncated?: boolean): boolean {
   if (truncated === true) return true;
@@ -325,7 +325,7 @@ export function isCompactCheckpointMessage(data: unknown): boolean {
  * prompt, a steer, or the `continued`-question reply) and therefore belong in
  * the chat transcript. Every other kind (`agent-instructions`,
  * `runtime-context`, `skill-catalog`, `time-context`, `session-reference`,
- * `cron`, …) is model-visible context, not a chat message: docs/protocol.md
+ * `cron`, …) is model-visible context, not a chat message: docs/shared/protocol.md
  * §6.2.1 rule 6 requires the reducer to never present model context as chat.
  */
 const HUMAN_USER_SOURCE_KINDS: ReadonlySet<string> = new Set(["user", "user-question-reply"]);
@@ -344,7 +344,7 @@ export interface ToolCallInfo {
   argsText?: string;
 }
 
-/** Parse a `tool/call` data payload (docs/implementation-facts.md §C1). */
+/** Parse a `tool/call` data payload (docs/shared/implementation-facts.md §C1). */
 export function extractToolCall(data: unknown): ToolCallInfo {
   const record = asRecord(data) ?? {};
   const message = asRecord(record.message);

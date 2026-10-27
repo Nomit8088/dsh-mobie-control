@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from "node:http";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { GatewayDb } from "./db.js";
-import { GatewayRouter } from "./router.js";
+import { GatewayRouter, RELAY_PHONE_FRAME_MAX_BYTES, RELAY_UPLINK_FRAME_MAX_BYTES } from "./router.js";
 import { HttpHandler } from "./routes.js";
 import { UpdateRoutes } from "./updates.js";
 import { UpdatesAdmin, DEFAULT_UPDATE_PUBLIC_KEY } from "./update-admin.js";
@@ -13,7 +13,6 @@ import { AdminHandler } from "./admin.js";
 import { RateLimiter } from "./rate-limit.js";
 import { loadOrCreateAdminToken, loadOrCreateWorkerCredential } from "./credentials.js";
 import { getOrCreateGatewayTls } from "./tls.js";
-const MAX_WS_PAYLOAD = 1024 * 1024;
 const AUDIT_RETENTION_MS = 30 * 24 * 3600 * 1000;
 export class GatewayServer {
     config;
@@ -99,7 +98,7 @@ export class GatewayServer {
         const uplinkHandler = new UplinkHandler(this.db, this.router, this.gatewayId, this.workerCredential);
         const connectHandler = new ConnectHandler(this.db, this.router, this.gatewayId);
         // Authenticated write path for the same publish directory the anonymous route
-        // above only reads (docs/protocol.md §15.4). It lives on the loopback admin
+        // above only reads (docs/shared/protocol.md §15.4). It lives on the loopback admin
         // server, so the only writer is an operator who already holds admin.token.
         const updatesAdmin = new UpdatesAdmin({
             updatesDir: this.config.updatesDir,
@@ -107,15 +106,15 @@ export class GatewayServer {
             publicKey: this.config.updatePublicKey,
         });
         const adminHandler = new AdminHandler(this.db, this.router, this.adminToken, this.gatewayId, updatesAdmin);
-        // Public read-only APK distribution (docs/protocol.md §15). Kept separate from
+        // Public read-only APK distribution (docs/shared/protocol.md §15). Kept separate from
         // HttpHandler because it answers anonymously by design: a phone must be able to
         // ask "is there a newer build?" before it holds any session token.
         const updateRoutes = new UpdateRoutes({
             updatesDir: this.config.updatesDir,
             db: this.db,
         });
-        this.uplinkWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
-        this.connectWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
+        this.uplinkWss = new WebSocketServer({ noServer: true, maxPayload: RELAY_UPLINK_FRAME_MAX_BYTES });
+        this.connectWss = new WebSocketServer({ noServer: true, maxPayload: RELAY_PHONE_FRAME_MAX_BYTES });
         this.httpsServer = createServer({
             cert: this.tlsMaterial.certPem,
             key: this.tlsMaterial.keyPem,

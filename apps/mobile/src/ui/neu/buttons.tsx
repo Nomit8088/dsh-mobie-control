@@ -2,7 +2,7 @@
  * Neumorphic action controls: NeuButton / NeuIconButton / NeuFab.
  *
  * Icons are rendered as system glyphs on purpose: the app intentionally adds
- * no icon/vector-font dependency (see docs/mobile-ui-style.md §4 and the P2
+ * no icon/vector-font dependency (see docs/archive/design/mobile-ui-style.md §4 and the P2
  * dependency notes). Pressed state switches raised -> inset shadows.
  */
 import type { ReactNode } from "react";

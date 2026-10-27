@@ -4,9 +4,9 @@ P2 原生模块：为 DSH Mobile 提供 **pinned TLS/WSS 传输** 与 **私钥�
 
 依据文档：
 
-- `docs/protocol.md` §2.1（WSS + SPKI 固定，禁止明文降级）、§2.4（只收文本帧）、§2.5（心跳/超时上限由协议层执行）、§3.1（Ed25519 身份与 `deviceId` 派生）、§3.3.4（签名上下文）、§14.1/§14.3（base64url 规范、帧上限）
-- `docs/security.md` §5.1（设备密钥存安全存储）、§11（签名在原生、禁 trust-all、pin 失败不降级）、§17（P1 安全状态与残余风险）
-- `docs/p2-spikes.md` §2.4/§2.5（Android Keystore 不支持 Ed25519 的 AOSP 源码结论；软件 Ed25519 + Keystore AES-GCM 包装方案）
+- `docs/shared/protocol.md` §2.1（WSS + SPKI 固定，禁止明文降级）、§2.4（只收文本帧）、§2.5（心跳/超时上限由协议层执行）、§3.1（Ed25519 身份与 `deviceId` 派生）、§3.3.4（签名上下文）、§14.1/§14.3（base64url 规范、帧上限）
+- `docs/archive/design/security-v1-draft.md` §5.1（设备密钥存安全存储）、§11（签名在原生、禁 trust-all、pin 失败不降级）、§17（P1 安全状态与残余风险）
+- `docs/archive/reports/p2-spikes.md` §2.4/§2.5（Android Keystore 不支持 Ed25519 的 AOSP 源码结论；软件 Ed25519 + Keystore AES-GCM 包装方案）
 
 对应契约（只读）：`apps/mobile/src/contracts/transport.ts`、`apps/mobile/src/contracts/crypto.ts`。
 JS 适配器：`apps/mobile/src/native/index.ts`（`createNativeTransport()` / `createNativeCrypto()`）。
@@ -72,7 +72,7 @@ cd apps/mobile
 | `org.bouncycastle:bcprov-jdk15to18` | 1.78.1 | 软件 Ed25519（Android 平台无可用 Keystore Ed25519）；jdk15to18 为单 release jar，D8 兼容性优于 jdk18on |
 
 BouncyCastle 会增大 debug APK（~8 MB 未压缩依赖；release R8 会裁剪未用类，需补 keep 规则验证）。
-`docs/p2-spikes.md` §2.5 建议更小的 `net.i2p.crypto:eddsa:0.3.0`（~100 KB）；P2 按 Lead 裁决沿用 BouncyCastle（已用
+`docs/archive/reports/p2-spikes.md` §2.5 建议更小的 `net.i2p.crypto:eddsa:0.3.0`（~100 KB）；P2 按 Lead 裁决沿用 BouncyCastle（已用
 RFC 8032 向量验证），若后续需要减包可在 P3 替换并重新跑同一组向量。
 
 不会注册 JCA Provider，不与 Android 内置的 `com.android.org.bouncycastle` 冲突；不使用 `androidx.security` 依赖。
@@ -145,7 +145,7 @@ DIGEST_NONE)`，并做一次签名自检后才采用。
 
 **现实结论（源码已确认，运行时 ⏳）**：AOSP `KeyProperties` 的公开常量没有 `ED25519`（KeyMint algorithm 也只有
 EC/RSA/AES/HMAC；`KeyMint EcCurve.CURVE_25519` 只用于 X25519 key agreement），`AndroidKeyStoreKeyFactorySpi` 也只处理
-RSA/EC（见 `docs/p2-spikes.md` §2.4 的源码行号）。因此该分支在现有 Android 上预期抛异常，模块自动删除 alias 并降级。
+RSA/EC（见 `docs/archive/reports/p2-spikes.md` §2.4 的源码行号）。因此该分支在现有 Android 上预期抛异常，模块自动删除 alias 并降级。
 即使某些 OEM 暴露了平台 `Signature.getInstance("Ed25519")`，也不能作为唯一实现（spike §2.4）；本模块的降级路径不依赖它。
 若未来平台补上 Keystore Ed25519，代码路径无需改动即可升级为不可导出密钥。
 

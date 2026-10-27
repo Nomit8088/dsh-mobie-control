@@ -1,5 +1,5 @@
 /**
- * Loopback-only admin HTML pages (docs/protocol.md §14.2, docs/security.md §13.3).
+ * Loopback-only admin HTML pages (docs/shared/protocol.md §14.2, docs/archive/design/security-v1-draft.md §13.3).
  *
  * Three pages share one design system:
  *   - renderPairingHtml      : one-time pairing QR (the P1/P2 acceptance surface)

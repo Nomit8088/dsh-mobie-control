@@ -4,7 +4,7 @@
  * abort. RN-free on purpose so the window loop, conflict rules and base64
  * decode stay unit-testable under `node --test`.
  *
- * Security invariants (docs/mobile-file-preview-plan.md §4/§5.4):
+ * Security invariants (docs/archive/design/mobile-file-preview-plan.md §4/§5.4):
  *  - the App sends ONLY `{sessionId, seq, index}` coordinates, never a path;
  *  - `kind === "binary"` must be requested with `purpose:"download"` — the
  *    host refuses `preview` anyway; the client refuses first to avoid a

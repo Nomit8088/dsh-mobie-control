@@ -1,0 +1,66 @@
+# Bridge 开发与配置
+
+命令均从仓库根目录执行。推荐 Node.js 24；依赖安装使用根锁文件与 pnpm 工作区。
+
+## 构建与检查
+
+```powershell
+pnpm install
+pnpm --filter @dsh-mobile/protocol build
+pnpm --filter @dsh-mobile/bridge build
+pnpm typecheck:bridge
+pnpm test:bridge
+pnpm test:protocol
+```
+
+[构建配置](../../packages/dsh-mobile-bridge/tsconfig.build.json)输出 `packages/dsh-mobile-bridge/lib`，同时生成类型声明并改写相对 `.ts` 导入。插件发行文件还包含 [client/index.js](../../packages/dsh-mobile-bridge/client/index.js) 和 [cordis.patch.yml](../../packages/dsh-mobile-bridge/cordis.patch.yml)。协议包导出编译产物，必须先构建；检查通过后也要重建 bridge，随后重启使用该插件的 DSH。
+
+已有真实进程探针命令是 `pnpm probe:bridge`，App 联调入口为 `pnpm e2e:mobile`。这些命令会启动隔离 DSH/bridge 并产生测试会话，应在需要真实联调时使用；普通模块测试使用上面的单元/协议命令。根 `pnpm typecheck` 覆盖各后端包与工具，不覆盖手机 App。
+
+## 安装与页面
+
+```powershell
+dsh plugin --profile web add ./packages/dsh-mobile-bridge
+```
+
+重启对应 DSH profile 后：
+
+- 「插件 → @dsh-mobile/bridge」：配置与配对入口。
+- DSH Web 同源 `/mobile-bridge/pair`：扫码配对；`/mobile-bridge/bindings`：设备管理。使用已登录浏览器的 DSH 会话鉴权。
+- 默认 `127.0.0.1:3781`：备用本机管理面，`/admin/*` 要求 admin token；可从启动提示进入。管理凭据保存在数据目录的 `admin.token`，不发送给手机。
+- 默认 LAN `3780`：手机 HTTPS/WSS，二维码携带地址和 SPKI pin。
+
+只有 DSH engines 满足 `>=0.2.1-rc.2 <0.3.0` 才符合包安装约束。历史宿主核实对象是 `0.2.1-rc.2`；升级后复核[实现事实](../shared/implementation-facts.md)，不要将 engines 范围视为全版本验收结论。
+
+## 配置
+
+字段定义以 [config.ts](../../packages/dsh-mobile-bridge/src/config.ts)、[types.ts](../../packages/dsh-mobile-bridge/src/types.ts) 和 [bridge.ts](../../packages/dsh-mobile-bridge/src/bridge.ts) 为准。Web 配置页展示 `.volatile()` 字段；基础设施与 Gateway 字段从 DSH profile 配置管理。配置在启动时取快照，修改后重启生效。
+
+| 字段 | 默认/用途 |
+| --- | --- |
+| `host` / `port` | 自动选非内部 IPv4 / `3780`，手机 TLS 监听 |
+| `adminHost` / `adminPort` | `127.0.0.1` / `3781`，本机管理面 |
+| `hostName` | 留空使用 `DSH Host` |
+| `dataDir` | `$DSH_HOME/mobile-bridge`；未设置 DSH_HOME 时按用户 DSH 目录派生 |
+| `pairTtlMs` | 默认 60 秒，一次性配对码有效期 |
+| `maxMessages` | 默认 50，订阅/历史消息窗口 |
+| `outboundMaxBytes` | 默认 1 MiB，单帧预算 |
+| `snapshotMaxBytes` | 默认 192 KiB，打开会话的首屏预算，旧历史可分页读取 |
+| `defaultWorkspacePath` / `ensureDefaultWorkspace` | 新会话默认目录；默认不自动创建缺失目录 |
+| `gatewayEnabled` | 默认 `false`；启用电脑主动出站 uplink |
+| `gatewayUrl` / `gatewayPin` | Gateway WSS 地址及核实的 SPKI 指纹 |
+| `gatewayWorkerCredential` / `gatewayEnrollCode` | Gateway 接入凭据与首次主机登记的一次性码 |
+| `deviceWriteEnabled` | 默认 `false`，旧写工具注册开关；手机控制 v2 另受手机来源、资源与任务权限约束 |
+
+数据目录含设备绑定和主机身份/TLS 材料，应随主机身份一并保护及备份；独立测试使用独立 `DSH_HOME`。更换身份或证书可能需要手机重新配对或更新 pin。
+
+## 开发约束与排障
+
+- `index.ts` 使用命名导出暴露 `Config` 和 `apply`，并返回异步 disposer。改变导出形状或遗漏释放会影响配置页和插件重载。
+- 会话发送适配 `sessionController.prompt`，bridge 按请求身份合并在途发送；审批采用 owner 事件流和 durable 结算。详见[共享协议](../shared/protocol.md)。
+- 配对页缺失：先查插件加载、engines、构建产物及宿主 Web 服务；本机 admin 端口占用不应让同源 GUI 入口一起消失。
+- 手机连接失败：核对二维码地址、LAN 可达性、端口和 SPKI pin；公网中继另查 Gateway 主机在线状态及授权同步。
+- 页面有入口但调用不可用：核对实际 capability、宿主可选服务和双方版本；队列、工作区及设备控制均有条件启用。
+- 修改源码未生效：检查加载的插件路径及 `lib` 是否已重建，并重启对应 profile。
+
+源码存在与自动化通过不能替代真机权限、ROM、后台恢复或完整模型链路验收。参考[控制 v2 验证范围](../archive/handoff/2026-10-27-phone-control-v2.md)逐项记录实际设备结果。

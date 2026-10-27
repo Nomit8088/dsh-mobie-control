@@ -2,7 +2,7 @@
  * Client-side error model and close-code classification for the mobile/v1 App
  * client.
  *
- * Wire errors keep the frozen envelope of docs/protocol.md §4.3; the codes in
+ * Wire errors keep the frozen envelope of docs/shared/protocol.md §4.3; the codes in
  * this file are *client-local* failures that never travel on the wire:
  *   - `transport/timeout`     an RPC did not receive `res` in time (§2.5/§4.2)
  *   - `transport/closed`      the connection was lost with RPCs in flight
@@ -13,7 +13,7 @@
  *   - `protocol/no-subscription` history was requested without an open sub
  *   - `auth/tls-pin-mismatch` the transport refused the peer certificate
  *
- * Close codes follow docs/protocol.md §2.8; `isRetryableCloseCode` encodes the
+ * Close codes follow docs/shared/protocol.md §2.8; `isRetryableCloseCode` encodes the
  * reconnect decision table used by app-client.ts. The mapping is deliberately
  * conservative: anything revoked/version/superseded/client-bug stops the loop.
  */
@@ -75,7 +75,7 @@ export class ClientProtocolError extends Error {
   }
 }
 
-/** Pairing failures (docs/protocol.md §3.2); codes mirror `auth/pairing-*` or are client-local `pairing/*`. */
+/** Pairing failures (docs/shared/protocol.md §3.2); codes mirror `auth/pairing-*` or are client-local `pairing/*`. */
 export class PairingError extends Error {
   readonly code: string;
   readonly retryable: boolean;
@@ -98,7 +98,7 @@ export class PairingError extends Error {
 
 /**
  * True when a close code means "this was transient, reconnect with backoff".
- * Implements the client column of docs/protocol.md §2.8 and §8.6:
+ * Implements the client column of docs/shared/protocol.md §2.8 and §8.6:
  *   4001 revoked        -> never (re-pair)
  *   4002 version        -> never (upgrade)
  *   4003 auth-failed    -> never (bad proof / re-pair)

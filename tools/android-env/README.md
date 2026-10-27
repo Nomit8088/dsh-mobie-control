@@ -1,7 +1,7 @@
 # Android build environment (P2)
 
 The P2 acceptance target is an Android emulator/device, so the repo carries the
-exact bootstrap used to produce the evidence in [docs/p2-report.md](../../docs/p2-report.md).
+exact bootstrap used to produce the evidence in [docs/archive/reports/p2-report.md](../../docs/archive/reports/p2-report.md).
 Everything installs under `D:\dev\...` without admin rights: the JDK is a portable
 Temurin zip and the Android SDK is a command-line-tools install.
 

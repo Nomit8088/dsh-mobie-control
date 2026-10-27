@@ -1,7 +1,7 @@
 /**
  * Binding certificate: a host-signed statement binding a device key to a host
  * and an authorization epoch. Field order and signing context are frozen by
- * docs/protocol.md §3.2.2 / §3.3.4.
+ * docs/shared/protocol.md §3.2.2 / §3.3.4.
  */
 import { PROTOCOL_VERSION } from "./constants.js";
 import { certificateContext, signBytes, verifyBytes } from "./sign.js";

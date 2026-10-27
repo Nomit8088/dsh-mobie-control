@@ -54,7 +54,7 @@ export class AdminHandler {
             return;
         }
         try {
-            // Update upload/management (docs/protocol.md §15.4). Delegated rather than
+            // Update upload/management (docs/shared/protocol.md §15.4). Delegated rather than
             // inlined because it streams bodies: the generic handlers here read at most
             // 1 MiB into memory, which is the wrong shape for a ~90 MB APK.
             if (pathname === "/admin/updates" || pathname.startsWith("/admin/updates/")) {

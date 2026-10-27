@@ -1,0 +1,48 @@
+# 功能现状与待办
+
+状态：当前维护；以 2026-10-27 仓库实现为整理基线。下表“已实现”表示存在代码和测试入口；具体设备、宿主和生产环境的验收必须另有对应记录。
+
+旧 P0–P4 功能编号与阶段取舍保留在[历史功能表](../archive/design/feature-matrix.md)，不继续用旧阶段档位判断是否实现。
+
+## 当前实现
+
+| 能力 | 责任模块 | 当前状态 / 依据 |
+| --- | --- | --- |
+| LAN TLS、扫码/手填配对、绑定及吊销 | bridge + App | 已实现；[插件指南](../bridge/development.md) |
+| 公网中继、主机在线状态、设备 session 与授权同步 | Gateway + bridge + App | 已实现；[网关指南](../gateway/operations.md)；真机网络恢复需目标环境验收 |
+| 会话创建、流式、历史分页、发送/停止 | bridge + App | 已实现；[App 使用](../app/usage.md) |
+| 工作区选择、分页会话列表、归档、置顶、排序 | bridge + App | 已实现；[分页记录](../archive/handoff/2026-10-26-session-list-scaling.md) |
+| 跨工作区运行中 / 待审批提示 | bridge + App | 已实现；[活动记录](../archive/handoff/2026-10-26-workspace-activity.md) |
+| 审批、提问与多端结果对账 | bridge + App | 已实现；回答受理和持久结算分别展示 |
+| 繁忙时排队 / steer、队列查看 / 移除 / 立即发送 | bridge + App | 已实现；[队列记录](../archive/handoff/2026-10-27-send-while-busy-queue.md)；依赖宿主 `session/queue` 能力 |
+| 模型、推理强度、权限及 Agent 预设选择 | bridge + App | 已实现；按宿主清单与能力开放 |
+| 子代理历史、后台 job 输出与请求停止 | bridge + App | 已实现；[会话活动记录](../archive/handoff/2026-10-21-session-activity.md) |
+| 图片 / 文件附件上传 | bridge + App | 已实现；[附件记录](../archive/handoff/2026-10-21-attachments.md) |
+| 主机 present 交付物读取、缓存与预览 | bridge + App | 已实现；[App 使用](../app/usage.md)；消息内附件字节预览仍可后续扩展 |
+| 本地助手、模型适配与账户授权流程 | App | 已实现；[本地助手与控制](../app/device-control.md)；真人账号推理与设备生命周期另验 |
+| 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；系统/ROM 实机矩阵待验 |
+| APK 离线签名、校验、分发、下载及安装入口 | App + Gateway | 已实现；[App 开发](../app/development.md)、[网关运维](../gateway/operations.md) |
+| 开屏、深浅色、字号和减少动态效果 | App | 已实现；[视觉规范](../app/ui-style.md)；目标设备冷启动仍需回归 |
+
+## 已实现但需环境验收
+
+| 验收项 | 归属 | 关闭条件 |
+| --- | --- | --- |
+| 手机控制 v2 真机调用链 | App / bridge | 实际设备验证观察/动作、ResourceIntent等待续接、撤销竞争、断线查账；覆盖目标 Android 版本和 ROM |
+| Android 生命周期与权限 | App | Wi-Fi/蜂窝、后台/Doze、锁屏/分屏、输入法、SAF 提供者及卸载后的身份重建 |
+| Gateway 网络恢复及发布管理 | Gateway / App | 目标部署验证 uplink 恢复、吊销传播、隧道上传/激活与手机更新整链路 |
+| 最新会话队列与导航 | App / bridge | 真实宿主忙态队列、返回导航及窄屏交互验收 |
+
+历史报告中的 PASS、失败与 skip 仅保留为原基线证据，发布时重跑本模块检查并记录本次结果。
+
+## 待开发 / 另行规划
+
+| 项目 | 主责 | 前置与验收要求 |
+| --- | --- | --- |
+| 小米推送、通知去重与通知设置 | App + Gateway | 接入真实 provider、注册标识生命周期、锁屏投递与点开恢复；当前无独立推送产品包 |
+| 帧级端到端加密 E2EE | 三模块 | 独立协议设计、密钥确认/轮换和三端兼容验证 |
+| 通用最终提交适配器 | App | 经过验证的特定应用检查点，先形成独立适配与设备矩阵 |
+| 更广的附件预览、递归检索、跨提供者文件移动 | App / bridge | 独立资源预算、权限和失败语义；不能从现有通道能力推断全部支持 |
+| 托盘、自启、商店上架与其他通知厂商 | 对应模块 | 独立需求与验收计划，不混入当前已实现说明 |
+
+新增待办应附需求、依赖与可验证的完成条件；实施细节进入模块 `plans/`，完成后更新当前指南和模块 CHANGELOG。

@@ -1,5 +1,5 @@
 /**
- * Close-code decision table (docs/protocol.md §2.8/§8.6), client error model and
+ * Close-code decision table (docs/shared/protocol.md §2.8/§8.6), client error model and
  * reconnect backoff bounds.
  */
 import assert from "node:assert/strict";

@@ -1,5 +1,5 @@
 /**
- * Store-level APK update flow (docs/protocol.md §15).
+ * Store-level APK update flow (docs/shared/protocol.md §15).
  *
  * The security-relevant claim these tests defend: a manifest the app cannot
  * authenticate NEVER produces a download or an install. So most cases below are

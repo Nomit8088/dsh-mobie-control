@@ -16,7 +16,7 @@ import type { GatewayDb } from "./db.ts";
 import { isArtifactName, MANIFEST_SEGMENT, MAX_ARTIFACT_BYTES } from "./updates.ts";
 
 /**
- * Admin-plane APK update management (docs/protocol.md §15.4).
+ * Admin-plane APK update management (docs/shared/protocol.md §15.4).
  *
  * Why this exists: publishing used to mean `scp`-ing two files into the public
  * directory, in the documented order, with nothing checking that they agreed with

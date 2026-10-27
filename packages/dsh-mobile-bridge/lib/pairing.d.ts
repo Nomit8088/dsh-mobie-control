@@ -1,6 +1,6 @@
 /**
  * P1 LAN pairing: one-time code state machine (available -> claiming -> claimed)
- * with idempotent retries (docs/protocol.md §3.2.3).
+ * with idempotent retries (docs/shared/protocol.md §3.2.3).
  */
 import { type SignedBindingCertificate, type Ed25519Identity } from "@dsh-mobile/protocol";
 import type { BridgeStore } from "./store.ts";

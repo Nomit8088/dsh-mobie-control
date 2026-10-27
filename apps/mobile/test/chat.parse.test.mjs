@@ -1,7 +1,7 @@
 /**
  * Defensive parser tests for the chat reducer (feature S29).
  *
- * The reducer receives raw DSH payloads (docs/implementation-facts.md §C1/§C2)
+ * The reducer receives raw DSH payloads (docs/shared/implementation-facts.md §C1/§C2)
  * and must never throw on unknown/newer shapes: every case below feeds a shape
  * variant and asserts a usable value or an empty fallback.
  */

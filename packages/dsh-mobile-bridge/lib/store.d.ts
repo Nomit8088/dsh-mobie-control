@@ -51,7 +51,7 @@ export interface StoreData {
     pairings: Record<string, StoredPairing>;
     hostBootCount: number;
     /**
-     * Bridge-owned manual session order per container (docs/protocol.md §5.8.4),
+     * Bridge-owned manual session order per container (docs/shared/protocol.md §5.8.4),
      * keyed by workspaceId or the `__ungrouped__` sentinel, and holding the
      * complete membership order the user dragged into place.
      *

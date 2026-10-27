@@ -12,7 +12,7 @@
 import { requireNativeModule } from "expo";
 import type { EventEmitter } from "expo";
 
-/** TLS handshake facts of the pinned request (docs/protocol.md §2.1/§3.3.1). */
+/** TLS handshake facts of the pinned request (docs/shared/protocol.md §2.1/§3.3.1). */
 export interface NativeTlsInfo {
   protocol: string;
   cipher: string;
@@ -45,7 +45,7 @@ export interface NativeSocketEvent {
 }
 
 export interface NativeDeviceIdentity {
-  /** "d_" + sha256(raw public key)[0:32] (docs/protocol.md §3.1). */
+  /** "d_" + sha256(raw public key)[0:32] (docs/shared/protocol.md §3.1). */
   deviceId: string;
   /** Raw 32-byte Ed25519 public key, base64url without padding. */
   publicKeyB64url: string;
@@ -226,7 +226,7 @@ export interface DshMobileNativeApi {
   /** Recent MediaStore metadata (protocol §5.12.5 photos **and** video clips). */
   deviceMediaRecent(limit: number, days?: number): Promise<Array<Record<string, unknown>>>;
   deviceCalendarUpcoming(days: number, max: number): Promise<Array<Record<string, unknown>>>;
-  // ---- SAF tree grants (D2, docs/protocol.md §5.12 / android research §1.2) ------------
+  // ---- SAF tree grants (D2, docs/shared/protocol.md §5.12 / android research §1.2) ------------
   /** Opens ACTION_OPEN_DOCUMENT_TREE; resolves `{ uri, flags }`, or null on cancel. */
   safPickTree(): Promise<NativeSafTree | null>;
   /**

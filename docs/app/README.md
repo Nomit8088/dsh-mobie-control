@@ -1,0 +1,15 @@
+# App 文档
+
+状态：当前维护。适用模块：[Android App / Cetus](../../apps/mobile/README.md)。
+
+| 文档 | 用途 |
+| --- | --- |
+| [使用说明](usage.md) | 配对、电脑切换、会话、附件/交付物、本地助手与更新 |
+| [开发与构建](development.md) | 目录、Expo/Android 开发、类型检查、测试、APK 产物 |
+| [手机控制](device-control.md) | 本地助手 / 远端 DSH 的来源、资源授权和设备验收 |
+| [视觉规范](ui-style.md) | 当前黑白灰 UI、品牌、交互与主题规范 |
+| [App CHANGELOG](../../apps/mobile/CHANGELOG.md) | 本模块的未发布变化及发布记录 |
+
+跨模块协议、安全和版本分别见[协议](../shared/protocol.md)、[权限模型](../shared/security.md)、[独立发布](../releases.md)。现状与待验收事项统一见[现状表](../shared/feature-matrix.md)。
+
+原文件预览方案、手机能力方案和旧拟态视觉设计已进入[历史设计](../archive/design/README.md)。既往测试与构建数字按日期查[历史交接](../archive/handoff/README.md)，不替代新版本验收。

@@ -4,7 +4,7 @@
  * token for a v2 API-operator cookie, opens the /api/remote.mux WebSocket and
  * subscribes to the $events stream; answers go to POST /api/$events/result.
  *
- * docs/implementation-facts.md §D3 / docs/protocol.md §7.
+ * docs/shared/implementation-facts.md §D3 / docs/shared/protocol.md §7.
  */
 import WebSocket from "ws";
 import { BridgeError } from "@dsh-mobile/protocol";

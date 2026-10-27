@@ -2,7 +2,7 @@
  * Loopback-only admin surface for the desktop side of P1/P2: show the pairing
  * QR payload, list bindings, and revoke them.
  *
- * Two independent gates, in this order (docs/security.md §17.2):
+ * Two independent gates, in this order (docs/archive/design/security-v1-draft.md §17.2):
  *   1. loopback-only peer check — a non-loopback peer is 403 before any token
  *      comparison, so the token is never even looked at from the LAN;
  *   2. admin token — `Authorization: Bearer <token>` or `?token=<token>`.

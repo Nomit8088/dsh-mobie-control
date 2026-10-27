@@ -18,7 +18,7 @@ const options = {
   since: { type: "string" as const },
   limit: { type: "string" as const, default: "50" },
   // Only needed when the release key is rotated: otherwise the gateway verifies
-  // update manifests with the same key the app pins (docs/protocol.md §15.4).
+  // update manifests with the same key the app pins (docs/shared/protocol.md §15.4).
   "update-public-key": { type: "string" as const },
   help: { type: "boolean" as const, short: "h" },
 };

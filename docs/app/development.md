@@ -1,0 +1,80 @@
+# App 开发、构建与交付
+
+状态：当前维护。适用 `apps/mobile`。版本规则见[独立发布](../releases.md)。
+
+## 环境与入口
+
+推荐 Node.js 24、pnpm 11.7.0；依赖固定在根 lockfile。技术栈为 Expo 58 / React Native 0.88 / React 19 / Zustand 5，原生模块通过 Expo Modules 接入。使用自有 Kotlin 能力，需要 development build 或正式 APK。
+
+从仓库根目录运行：
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm build:app
+pnpm typecheck:app
+pnpm test:app
+```
+
+`build:app` 先构建共享 protocol，再调用 Windows PowerShell 原生脚本生成 Release APK，需要 JDK/SDK 与发布签名配置。仅验证 JS 导出时使用 `pnpm --filter @dsh-mobile/mobile export:android`，JS 导出不是 APK。根 `pnpm typecheck` 只覆盖 packages/tools，完整类型检查需加 App 检查。
+
+## 开发与原生构建
+
+[Android 环境工具](../../tools/android-env/README.md)负责 SDK/JDK、模拟器、Metro 和 Gradle。脚本默认 Windows 路径可用参数覆盖。当前 RN 依赖的 compileSdk/build tools/NDK 以安装后的构建配置为准；环境工具 README 的 P2 版本表属于原验收环境。
+
+```powershell
+# 初次配置 Android 工具链
+pwsh -File tools/android-env/setup-android-sdk.ps1
+
+# Metro + 实际 Android 调试界面
+pwsh -File tools/android-env/dev-ui.ps1
+
+# debug APK；显式 -Install 才安装
+pwsh -File tools/android-env/build-android.ps1
+
+# release APK，内嵌 JS bundle
+pwsh -File tools/android-env/build-android.ps1 -Release
+```
+
+`apps/mobile/android/` 是生成目录。修改 native module、Expo plugin、app.json 或版本后，先 prebuild 再构建；现有构建脚本会先 prebuild。纯 TS/TSX 开发走 Metro；release APK 使用构建时内嵌的 JS。
+
+常规输出在 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建后核对实际 APK 的 versionName/versionCode 和签名，再决定发布。
+
+## 版本源与构建号
+
+App 的 package.json、app.json `expo.version` 与 `APP_VERSION_FALLBACK` 同步；Android 安装版本最终由 APK 决定。versionCode 每次发布新 APK 递增。用版本工具预览/更新，避免手改遗漏：
+
+```powershell
+pnpm release:version app 0.6.0 --android-version-code 8
+# 确认预览后才写入版本元数据
+pnpm release:version app 0.6.0 --android-version-code 8 --write
+pnpm --filter @dsh-mobile/mobile prebuild
+pnpm release:check app
+```
+
+更新工具不改生成的 Android 工程，也不重建旧 APK。版本检查会在生成工程仍持有旧版本时提示重新 prebuild。
+
+## APK 签名与在线更新
+
+发布配置见[keystore 示例](../../apps/mobile/keystore.properties.example)。签名私钥保存在仓库之外，实际配置不入 Git。
+
+1. 更新 App 版本、versionCode 和[CHANGELOG](../../apps/mobile/CHANGELOG.md)。
+2. 构建 release APK，核对版本与 APK 签名。
+3. 使用[离线发布工具](../../tools/release/publish.mjs)生成签名清单与 APK 发布目录；清单按实际 APK 构建号生成。
+4. 使用[上传工具](../../tools/release/upload.mjs)通过 Gateway loopback 管理接口 stage/activate，见[网关运维](../gateway/operations.md)。
+5. 真机校验查询更新、下载校验和覆盖安装；保留产物摘要及验证结果。
+
+```powershell
+node tools/release/publish.mjs --help
+node tools/release/upload.mjs --help
+```
+
+APK 签名与更新清单签名是两层不同身份。更换安装签名需要专门迁移，不能仅更换清单公钥解决 Android 覆盖安装要求。
+
+## 验证层级
+
+- App Node 测试覆盖 store、协议、聊天投影、UI 模型、授权和更新逻辑。
+- [mobile-e2e](../../tools/mobile-e2e/README.md)启动独立真实 DSH/bridge，以 Node 传输跑 AppClient 联调；这不等于 Android UI 验收。
+- [离线 UI 预览](../../tools/ui-preview/README.md)使用模拟 HTML，适合交互与排版复核。
+- Kotlin / Gradle 编译与[原生 JVM 测试](../../apps/mobile/modules/dsh-mobile-native/scripts/test-control.ps1)覆盖原生构建和纯逻辑；实际 ROM、系统选择器、无障碍、Doze/网络恢复仍需设备实测。
+
+历史证据见[手机控制 v2](../archive/handoff/2026-10-27-phone-control-v2.md)与[开屏记录](../archive/handoff/2026-10-27-splash-appearance.md)。发布时记录本次命令、基线、结果及未覆盖环境。

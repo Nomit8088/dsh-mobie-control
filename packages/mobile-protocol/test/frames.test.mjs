@@ -108,7 +108,9 @@ test('every file/* and device/* code is wire-defined and never fatal', () => {
   // Exact counts on purpose: adding or removing a code is a wire-contract change
   // and must be a deliberate edit to this test.
   assert.equal(fileCodes.length, 6, fileCodes.join(', '));
-  assert.equal(deviceCodes.length, 14, deviceCodes.join(', '));
+  // Legacy device tools (14) plus the 15 task/permission/observation errors
+  // introduced by device-control/v2; their behavior is covered in device-control.test.mjs.
+  assert.equal(deviceCodes.length, 29, deviceCodes.join(', '));
   for (const code of [...fileCodes, ...deviceCodes]) {
     assert.ok(ERROR_DEFINITIONS[code].message.length > 0, code);
     // A phone disconnection must never be caused by a phone-side operation.

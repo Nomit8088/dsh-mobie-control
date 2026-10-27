@@ -1,9 +1,11 @@
 # DSH Mobile Gateway 部署手册
 
+状态：当前部署操作参考，归属 Gateway；模块入口见[网关运维](../docs/gateway/operations.md)。§3.1 是原环境部署记录，其他机器应使用自己的路径与配置。
+
 自托管 **Node.js + SQLite** Gateway：公网只开 **8443/tcp**（WSS/HTTPS）。
 管理面是 **loopback `127.0.0.1:8444` + 强制 Bearer**，fail-closed；公网 `:8443` **不再**提供 `/admin/*`。
 
-本轮**未做**：小米推送、真机 4G 验收。通道与安全加固已落地；经验项见 [`docs/p3-selfhost-gateway.md`](../docs/p3-selfhost-gateway.md) §14（仍全部 ⏳）。
+本轮**未做**：小米推送、真机 4G 验收。通道与安全加固已落地；经验项见 [`docs/archive/design/p3-selfhost-gateway.md`](../docs/archive/design/p3-selfhost-gateway.md) §14（仍全部 ⏳）。
 
 要求：**Node.js ≥ 22.18**（直接跑 `src/cli.ts` 的类型剥离）。参考主机为 Ubuntu 24.04 + Node 22.23.1。
 
@@ -76,8 +78,8 @@ sudo journalctl -u dsh-gateway -e
 所以更新网关代码的正确姿势是：**本地 `pnpm --filter @dsh-mobile/gateway build` 后上传 `lib/`**，
 而不是在服务器上跑 `src/*.ts`。
 
-> ⚠️ 重启会**重新生成 `admin.token`**（`/opt/dsh-gateway/data/admin.token`）；缓存旧 token 的本地脚本需重新读取。
-> **重启不会断开电脑 uplink**：bridge 会自动重连（2026-10-22 实测重启后 `uplinks` 立即恢复为 2）。
+> 正常重启会**复用有效的 `admin.token` 与 `worker.credential`**；缺失或格式无效时才生成。若主动轮换凭据，调用方需重新读取并同步更新配置。
+> 重启会中断现有连接；bridge 随后自动重连并重新同步。2026-10-22 原环境记录中 uplink 恢复为 2，不代表所有部署均能无中断恢复。
 
 ---
 
@@ -238,7 +240,7 @@ DSH Web 登录后可直接打开 `http://127.0.0.1:<dsh 端口>/mobile-bridge/in
 > 2026-10-22 实测：Gateway 自 10-20 起持续在线、公网 TCP/WSS 可达、电脑 uplink 自 10:03:58 起
 > `synchronized 1 bindings`；手机 11:47:44 拿到过 Gateway session，11:48:20 断线后未再到达 bridge。
 > 因此该次「切流量连不上」的故障域在手机侧，不在 Gateway。详见
-> [docs/handoff/2026-10-22-public-relay-diagnosis.md](../docs/handoff/2026-10-22-public-relay-diagnosis.md)。
+> [docs/archive/handoff/2026-10-22-public-relay-diagnosis.md](../docs/archive/handoff/2026-10-22-public-relay-diagnosis.md)。
 
 
 ---
@@ -393,7 +395,7 @@ curl -sS -H "Authorization: Bearer $(sudo cat /opt/dsh-gateway/data/admin.token)
 
 审计事件：`update-staged` / `update-activated` / `update-deactivated` / `update-removed`；拒绝路径为
 `update-rejected`（`subject` 是上面的错误码）。用 `GET /admin/audit` 或 CLI `audit` 查看（§9）。
-完整端点/错误码语义见 [`docs/protocol.md`](../docs/protocol.md) §15.4。
+完整端点/错误码语义见 [`docs/shared/protocol.md`](../docs/shared/protocol.md) §15.4。
 
 ### 验证
 

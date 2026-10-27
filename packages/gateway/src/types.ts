@@ -1,5 +1,7 @@
 import type { WebSocket } from "ws";
 
+export const GATEWAY_VERSION = "0.0.0";
+
 export interface GatewayConfig {
   port?: number;
   host?: string;

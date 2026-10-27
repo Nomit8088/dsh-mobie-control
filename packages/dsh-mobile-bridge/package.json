@@ -36,7 +36,9 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json"
+    "build": "pnpm --filter @dsh-mobile/protocol build && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@deepseek-ai/cosmokit": "~1.8.6",

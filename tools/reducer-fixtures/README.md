@@ -1,6 +1,6 @@
 # Chat reducer fixtures (S29)
 
-Replay fixtures for `apps/mobile/src/chat` (feature S29, docs/protocol.md
+Replay fixtures for `apps/mobile/src/chat` (feature S29, docs/shared/protocol.md
 §6.2/§6.2.1/§6.4). A fixture is a recorded, ordered list of `mobile/v1` values:
 session snapshots, durable `event` frames, assistant `frame`s and history pages.
 The same file format is used by:
@@ -152,7 +152,7 @@ and compaction consistency; use it when new captures land.
 ## Verified event-shape assumptions
 
 Field shapes were verified against the shipped DSH 0.2.1-rc.2 packages
-(docs/implementation-facts.md §C1/§C2) and are parsed defensively:
+(docs/shared/implementation-facts.md §C1/§C2) and are parsed defensively:
 
 | Event | data shape used |
 |---|---|

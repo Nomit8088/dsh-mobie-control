@@ -104,7 +104,7 @@ export interface ManualPairingErrors {
 
 /**
  * Manual fallback cannot pin the host identity unless hk/fp are supplied:
- * docs/native-mobile-remote-design.md §4.4 ("手填短码不提供身份认证").
+ * docs/archive/design/native-mobile-remote-design.md §4.4 ("手填短码不提供身份认证").
  * Only wss:// is accepted: plaintext/ws downgrade is a protocol violation.
  */
 export function validateManualPairing(input: ManualPairingInput): ManualPairingErrors {

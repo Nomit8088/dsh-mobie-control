@@ -11,7 +11,7 @@ import { hashToken } from "./db.ts";
 import { timingSafeEqualString } from "./credentials.ts";
 import type { GatewayDb } from "./db.ts";
 import type { GatewayRouter } from "./router.ts";
-import type { UplinkClient } from "./types.ts";
+import { GATEWAY_VERSION, type UplinkClient } from "./types.ts";
 
 export class UplinkHandler {
   private readonly db: GatewayDb;
@@ -143,7 +143,7 @@ export class UplinkHandler {
           this.router.registerUplink(client);
 
           ws.send(JSON.stringify(makeUplinkHelloOk({
-            gateway: { id: this.gatewayId, version: "0.1.0" },
+            gateway: { id: this.gatewayId, version: GATEWAY_VERSION },
           })));
 
           ws.send(JSON.stringify({ t: "auth/sync", op: "req" }));

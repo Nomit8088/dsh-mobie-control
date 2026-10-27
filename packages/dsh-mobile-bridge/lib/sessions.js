@@ -2,7 +2,7 @@
  * DSH session adapter: maps mobile/v1 session methods onto
  * ctx.sessionController, owns per-connection follow subscriptions and forwards
  * raw durable events + assistant frames without changing seq/type
- * (docs/protocol.md §5–§6).
+ * (docs/shared/protocol.md §5–§6).
  */
 import { randomBytes } from "node:crypto";
 import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
@@ -183,7 +183,7 @@ export function mapSessionSummary(row, workspaceId) {
 }
 /**
  * Container key for sessions the workspace registry does not account
- * (docs/protocol.md §5.8.4). These render under "Ungrouped"; they have no
+ * (docs/shared/protocol.md §5.8.4). These render under "Ungrouped"; they have no
  * workspaceId, yet they still get a bridge-owned manual order of their own, so
  * the sentinel is a first-class container id on the wire.
  */

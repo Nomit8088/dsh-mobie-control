@@ -118,7 +118,7 @@ export class GatewayServer {
     const uplinkHandler = new UplinkHandler(this.db, this.router, this.gatewayId, this.workerCredential);
     const connectHandler = new ConnectHandler(this.db, this.router, this.gatewayId);
     // Authenticated write path for the same publish directory the anonymous route
-    // above only reads (docs/protocol.md §15.4). It lives on the loopback admin
+    // above only reads (docs/shared/protocol.md §15.4). It lives on the loopback admin
     // server, so the only writer is an operator who already holds admin.token.
     const updatesAdmin = new UpdatesAdmin({
       updatesDir: this.config.updatesDir,
@@ -126,7 +126,7 @@ export class GatewayServer {
       publicKey: this.config.updatePublicKey,
     });
     const adminHandler = new AdminHandler(this.db, this.router, this.adminToken, this.gatewayId, updatesAdmin);
-    // Public read-only APK distribution (docs/protocol.md §15). Kept separate from
+    // Public read-only APK distribution (docs/shared/protocol.md §15). Kept separate from
     // HttpHandler because it answers anonymously by design: a phone must be able to
     // ask "is there a newer build?" before it holds any session token.
     const updateRoutes = new UpdateRoutes({

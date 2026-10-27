@@ -1,5 +1,5 @@
 /**
- * Online update manifests (docs/protocol.md §15).
+ * Online update manifests (docs/shared/protocol.md §15).
  *
  * An update channel is a REMOTE CODE EXECUTION channel: whatever the app
  * downloads here ends up running on the phone. So this is not "fetch a JSON and

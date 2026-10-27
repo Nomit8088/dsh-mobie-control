@@ -1,6 +1,7 @@
 import { makeUplinkHelloOk, } from "@dsh-mobile/protocol";
 import { hashToken } from "./db.js";
 import { timingSafeEqualString } from "./credentials.js";
+import { GATEWAY_VERSION } from "./types.js";
 export class UplinkHandler {
     db;
     router;
@@ -116,7 +117,7 @@ export class UplinkHandler {
                     };
                     this.router.registerUplink(client);
                     ws.send(JSON.stringify(makeUplinkHelloOk({
-                        gateway: { id: this.gatewayId, version: "0.1.0" },
+                        gateway: { id: this.gatewayId, version: GATEWAY_VERSION },
                     })));
                     ws.send(JSON.stringify({ t: "auth/sync", op: "req" }));
                     return;

@@ -2,7 +2,7 @@
 /**
  * owner-client-lab - real-process verification of the DSH "internal owner client".
  *
- * Background (docs/implementation-facts.md D3, B3):
+ * Background (docs/shared/implementation-facts.md D3, B3):
  *   The P1 mobile bridge wants to reuse the OFFICIAL broadcast-answer channel of
  *   the DSH Gateway instead of registering a competing Cordis waterfall listener.
  *   The proposed path is: inside the Host plugin process, act as a loopback owner

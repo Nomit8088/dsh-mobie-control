@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { RateLimiter, clientIp } from "./rate-limit.js";
 /**
- * Public, read-only update distribution (docs/protocol.md §15).
+ * Public, read-only update distribution (docs/shared/protocol.md §15).
  *
  * Two endpoints, both anonymous by design: whether a new build exists is not a
  * secret, and a phone must be able to check before it has any session.

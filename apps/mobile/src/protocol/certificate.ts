@@ -3,7 +3,7 @@
  *
  * The App runs on Hermes, which has no `crypto.subtle`; therefore we cannot use
  * `verifyBindingCertificate` from @dsh-mobile/protocol (it calls WebCrypto
- * directly). The signing context is still frozen by docs/protocol.md §3.2.2 /
+ * directly). The signing context is still frozen by docs/shared/protocol.md §3.2.2 /
  * §3.3.4 and §14.1: `"DSHMOBILE-CERT-V1\n" + fixed-order JSON`, verified through
  * the injected `DeviceCrypto.verifyText` (native Ed25519).
  */

@@ -1,5 +1,5 @@
 /**
- * Release publishing tool (docs/protocol.md §15).
+ * Release publishing tool (docs/shared/protocol.md §15).
  *
  * The property that matters: what this tool writes must verify against the SAME
  * public key the app compiles in. A manifest that only "looks right" but fails on

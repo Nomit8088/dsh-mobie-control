@@ -7,7 +7,7 @@
  * - install providers: safe-area, theme (dark mode / font size / simplified
  *   shadows, persisted through the injected settings store), zustand app store;
  * - forward AppState foreground/background to the injected AppClient
- *   (`setForeground`) as required by docs/native-mobile-remote-design.md §5.3;
+ *   (`setForeground`) as required by docs/archive/design/native-mobile-remote-design.md §5.3;
  * - handle `dshmobile://selftest?...` deep links (RN Linking, no extra
  *   dependency) and show the acceptance self-test results in Settings.
  *   Normal `dshmobile://pair/v1?...` QR links never trigger the self test.

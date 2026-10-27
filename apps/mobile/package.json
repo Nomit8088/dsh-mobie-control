@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mobile/mobile",
-  "version": "0.1.0",
+  "version": "0.5.2",
   "private": true,
   "main": "index.ts",
   "scripts": {
@@ -8,7 +8,9 @@
     "android": "expo run:android",
     "prebuild": "expo prebuild --platform android",
     "typecheck": "tsc --noEmit",
-    "export:android": "expo export --platform android"
+    "export:android": "expo export --platform android",
+    "build": "pnpm --filter @dsh-mobile/protocol build && pwsh -NoProfile -File ../../tools/android-env/build-android.ps1 -Release",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@dsh-mobile/protocol": "workspace:*",

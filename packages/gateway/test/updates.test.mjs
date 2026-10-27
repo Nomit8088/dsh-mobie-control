@@ -1,5 +1,5 @@
 /**
- * Public APK update distribution (docs/protocol.md §15).
+ * Public APK update distribution (docs/shared/protocol.md §15).
  *
  * The two properties that matter here are not "does it serve files" but:
  *  - the manifest is returned BYTE-FOR-BYTE, because the release signature was
