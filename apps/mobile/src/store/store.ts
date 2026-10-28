@@ -61,6 +61,7 @@ import {
   attachmentSizeError,
 } from "../attachments/limits.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
+import { chatTurnActive } from "../chat/index.ts";
 import {
   composeQueueRows,
   reconcilePendingQueue,
@@ -416,6 +417,8 @@ export interface AppState extends SessionActivityState {
   pendingQueueAt: Record<string, number>;
   /** One in-flight queue mutation, keyed by item id, so a row cannot double-submit. */
   queueBusy: string | null;
+  /** Action for the in-flight row, so the UI distinguishes cancellation from steering. */
+  queueAction: "remove" | "steer" | null;
   queueError?: string;
 
   /** Raw dependency container, exposed for screens that need optional seams (e.g. the preview cache). */
@@ -567,9 +570,8 @@ export interface AppActions extends SessionActivityActions {
    * Remove one still-pending queued message (protocol §5.13).
    *
    * Requires `queueCapability`; refuses locally otherwise instead of calling a
-   * method the host never advertised. On success the row is dropped optimistically
-   * and the authoritative `inbox` projection is re-read, so the list converges on
-   * host state rather than on the phone's belief.
+   * method the host never advertised. After acceptance the authoritative `inbox`
+   * projection is re-read; until then the row remains visible with actions locked.
    */
   removeQueuedMessage(itemId: string): Promise<boolean>;
   /**
@@ -657,6 +659,7 @@ const INITIAL_STATE: AppState = {
   pendingQueue: [],
   pendingQueueAt: {},
   queueBusy: null,
+  queueAction: null,
   deps: undefined as unknown as AppDependencies,
   attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
   attachmentUploads: {},
@@ -825,6 +828,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     let settingsFlight: object | null = null;
     let metricsFlight: object | null = null;
     let saveFlight: object | null = null;
+    let queueFlight: object | null = null;
     let pendingCatalog: Promise<void> | null = null;
     let pendingWorkspaces: Promise<void> | null = null;
     let presetPreferenceRevision = 0;
@@ -843,6 +847,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
     function clearControls(clearChoices = true): void {
       activity.reset();
+      clearPendingQueue();
       if (clearChoices) presetPreferenceRevision += 1;
       controlEpoch += 1;
       subscriptionRequest += 1;
@@ -1018,12 +1023,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
      * into the queued message's `source.rpcId`, so reconciliation is an exact id
      * match rather than a text comparison.
      */
-    function rememberQueuedSend(input: { text: string; requestId: string; mode: "queue" | "steer" }): void {
-      // A steer is promoted into the running turn immediately, never queued.
-      if (input.mode !== "queue") return;
-      const chat = get().chat;
-      const busy = chat?.streaming !== undefined;
-      if (!busy) return;
+    function rememberQueuedSend(input: { text: string; requestId: string; mode: "queue" | "steer"; busy: boolean }): void {
+      // Steer is admitted to a step boundary in the running turn, not a queued turn.
+      if (input.mode !== "queue" || !input.busy) return;
       const trimmed = input.text.trim();
       if (trimmed.length === 0) return;
       const key = input.requestId;
@@ -1035,20 +1037,22 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     /** Forget every optimistic row: used on host switch/session release. */
     function clearPendingQueue(): void {
-      if (get().pendingQueue.length === 0 && Object.keys(get().pendingQueueAt).length === 0) return;
-      set({ pendingQueue: [], pendingQueueAt: {}, queueBusy: null, queueError: undefined });
+      queueFlight = null;
+      set({ pendingQueue: [], pendingQueueAt: {}, queueBusy: null, queueAction: null, queueError: undefined });
     }
 
-    /**
-     * Re-read the authoritative queue after a mutation.
-     *
-     * The mutation reply is only a receipt (`{accepted:true}`); the durable truth
-     * is the `inbox` projection, which `refreshSessionMetrics` re-applies through
-     * the reducer. Awaiting it here means the sheet reflects the new queue before
-     * the toast, instead of showing the optimistic removal and then snapping back.
-     */
-    async function refreshQueueProjection(): Promise<void> {
-      await get().refreshSessionMetrics();
+    /** Read after the write even when the metrics poll has a pre-write read in flight. */
+    async function refreshQueueProjection(sessionId: string, target: ChatReducer | null, isCurrent: () => boolean): Promise<boolean> {
+      if (target === null || deps.client.sessionProjections === undefined) return false;
+      try {
+        const value = await deps.client.sessionProjections(sessionId);
+        if (!isCurrent()) return false;
+        if (value !== null) target.applyProjections(value);
+        return true;
+      } catch (error) {
+        if (isCurrent()) set({ queueError: `队列刷新失败，请刷新确认结果：${describeError(error)}` });
+        return false;
+      }
     }
 
     /**
@@ -1057,8 +1061,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
      * Behavioural rules, all of them about not lying to the user:
      *  - refused locally (no dead call) when the host advertised no `session/queue`;
      *  - one mutation at a time, so a double tap cannot clear two rows;
-     *  - optimistic removal of exactly one row by id, then an authoritative
-     *    refresh — the projection, never the guess, is what stays on screen;
+     *  - keep rows visible while pending, then refresh the authoritative inbox;
+     *    `queueBusy` prevents a second action until that refresh finishes;
      *  - `session/queue-item-not-found` is a RECONCILE, not a failure: the item
      *    already ran or was removed elsewhere. The row disappears and the user is
      *    told it is no longer queued, with no scary error and no retry offer;
@@ -1071,8 +1075,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       successText: string,
     ): Promise<boolean> {
       const sessionId = get().activeSessionId;
+      const scope = controlScope();
+      const request = subscriptionRequest;
+      const target = reducer;
       if (sessionId === null) return false;
-      if (get().phase.kind !== "ready") {
+      if (scope === null) {
         get().showToast("电脑未连接，无法修改队列", "warn");
         return false;
       }
@@ -1088,22 +1095,27 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         get().showToast("这条消息还在等待电脑确认，请稍后再试", "info");
         return false;
       }
-      set({ queueBusy: itemId, queueError: undefined });
-      // Optimistic: drop the row now so the sheet reacts to the tap. A failure
-      // path below always refreshes, which restores it if the host disagrees.
-      const previousItems = get().pendingQueue;
+      const token = {};
+      queueFlight = token;
+      const isCurrent = () => currentScope(scope) && get().activeSessionId === sessionId &&
+        subscriptionRequest === request && reducer === target && queueFlight === token;
+      set({ queueBusy: itemId, queueAction: action.kind, queueError: undefined });
       try {
         await deps.client.updateSessionQueue({ sessionId, itemId, action });
-        await refreshQueueProjection();
+        if (!isCurrent()) return false;
+        await refreshQueueProjection(sessionId, target, isCurrent);
+        if (!isCurrent()) return false;
         get().showToast(successText, "success");
         return true;
       } catch (error) {
+        if (!isCurrent()) return false;
         const code = errorCodeOf(error);
         if (code === "session/queue-item-not-found" || code === "session/steer-unavailable") {
           // Reconcile: the queue moved on without us. Refresh so the sheet shows
           // the host's actual pending list, and explain instead of alarming.
-          await refreshQueueProjection();
-          set({ queueError: undefined });
+          const refreshed = await refreshQueueProjection(sessionId, target, isCurrent);
+          if (!isCurrent()) return false;
+          if (refreshed) set({ queueError: undefined });
           get().showToast(
             code === "session/steer-unavailable"
               ? "当前回合已结束，这条消息仍在队列中"
@@ -1112,11 +1124,16 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           );
           return false;
         }
-        set({ pendingQueue: previousItems, queueError: `队列操作失败：${describeError(error)}` });
+        set({ queueError: `队列操作失败：${describeError(error)}` });
         get().showToast(`队列操作失败（不会自动重试）：${describeError(error)}`, "error");
         return false;
       } finally {
-        set({ queueBusy: null });
+        if (queueFlight === token) {
+          queueFlight = null;
+          if (currentScope(scope) && get().activeSessionId === sessionId && subscriptionRequest === request && reducer === target) {
+            set({ queueBusy: null, queueAction: null });
+          }
+        }
       }
     }
 
@@ -1155,6 +1172,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       attachments: readonly DraftAttachment[],
       requestId: string,
     ): Promise<boolean> {
+      const queueScope = controlScope();
+      const queueRequest = subscriptionRequest;
       const drafts = attachments.map((attachment) => ({ ...attachment }));
       if (drafts.length > 0) {
         // Attachments need a live upload path: never queue them behind an
@@ -1220,6 +1239,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         // Text-only sends keep sendMessage() so existing queue/outbox behavior
         // (and its audit trail) is unchanged; attachment sends use sendContent.
+        const busy = chatTurnActive(get().chat);
         if (committed.length > 0) {
           await deps.client.sendContent(sessionId, requestId, content, mode);
         } else {
@@ -1233,7 +1253,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // prompt starts a turn, it is not queued) and for a steer (it interrupts
         // instead of waiting), so the strip never claims a queue entry that does
         // not exist on the host.
-        rememberQueuedSend({ text, requestId, mode });
+        if (currentScope(queueScope) && get().activeSessionId === sessionId && subscriptionRequest === queueRequest) {
+          rememberQueuedSend({ text, requestId, mode, busy });
+        }
         set({
           lastSendAttempt: undefined,
           sendHint: mode === "steer" ? "已请求打断并引导" : "已加入队列",
@@ -1322,6 +1344,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         pendingQueue: [],
         pendingQueueAt: {},
         queueBusy: null,
+        queueAction: null,
         queueError: undefined,
         sessions: [],
         sessionsError: undefined,
@@ -1368,6 +1391,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     async function subscribeSession(sessionId: string, title?: string): Promise<boolean> {
       activity.reset();
+      clearPendingQueue();
       const scope = controlScope();
       const request = ++subscriptionRequest;
       settingsFlight = metricsFlight = saveFlight = null;
@@ -3055,6 +3079,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       async closeSession() {
         activity.reset();
+        clearPendingQueue();
         subscriptionRequest += 1;
         settingsFlight = metricsFlight = saveFlight = null;
         set({ sessionSettings: null, controlsSaving: false, controlsLoading: catalogFlight !== null });
@@ -3138,11 +3163,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async removeQueuedMessage(itemId) {
-        return mutateQueue(itemId, { kind: "remove" }, "已从队列移除");
+        return mutateQueue(itemId, { kind: "remove" }, "已取消排队");
       },
 
       async steerQueuedMessage(itemId) {
-        return mutateQueue(itemId, { kind: "steer" }, "已打断当前回合并发送");
+        return mutateQueue(itemId, { kind: "steer" }, "已提交立即发送");
       },
 
       async refreshPending() {
