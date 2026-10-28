@@ -59,6 +59,8 @@ export interface PinnedSocketHandlers {
 }
 
 export interface PinnedSocket {
+  /** Trusted protocol runtime binds control authority to this exact native socket. */
+  bindControlIdentity?(identity: { connectionId: string; sourceId: string }): Promise<void>;
   send(text: string): void;
   close(code?: number, reason?: string): void;
 }

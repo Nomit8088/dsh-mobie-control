@@ -133,8 +133,12 @@ export async function verifyCurrentPages({ check, page, click, text, evaluate, s
   await page("preview-chat.html");
   check("activity and queue share a single compact rail", await evaluate(`${q('.session-rail [data-action="activity"]')} !== null && ${q('.session-rail [data-action="session-queue"]')} !== null`));
   check("model and permission controls are compact and retain 44-pixel targets", await evaluate(`(() => { const row=${q('.config-row')}; return [...row.querySelectorAll('button')].every(button => button.getBoundingClientRect().height >= 44 && getComputedStyle(button).borderTopWidth === '0px') && row.querySelector('.config-model') !== null && row.querySelector('.config-permission svg') !== null; })()`));
-  check("running empty composer exposes stop without a microphone", await evaluate(`${q('[data-send]')}.getAttribute('aria-label') === '停止当前回合'`));
+  check("running empty composer keeps a disabled send arrow beside the separate stop action", await evaluate(`${q('[data-send]')}.getAttribute('aria-label') === '发送模拟指令' && ${q('[data-send]')}.disabled && ${q('[data-action="stop"]')} !== null && ${q('.composer-submit')}.lastElementChild === ${q('[data-send]')}`));
+  await checkNarrowChat("empty composer with separate stop and send targets fits a 320-pixel phone");
+  await screenshot("preview-send-empty.png");
   await evaluate(`(() => { const input=${q('[data-draft]')}; input.value='优先检查这个问题'; input.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  check("typing enables the send arrow in the same rightmost position", await evaluate(`!${q('[data-send]')}.disabled && ${q('.composer-submit')}.lastElementChild === ${q('[data-send]')}`));
+  await checkNarrowChat("enabled send and mode targets fit a 320-pixel phone");
   check("busy composer shows a visible send-mode entry", await evaluate(`${q('[data-action="send-mode"]')} !== null`));
   await click('[data-action="send-mode"]');
   check("send-mode sheet includes queue and steer choices", await evaluate(`${q('[data-action="send-queue"]')} !== null && ${q('[data-action="send-steer"]')} !== null`));

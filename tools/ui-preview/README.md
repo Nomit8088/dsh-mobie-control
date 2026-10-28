@@ -62,7 +62,7 @@ node tools/ui-preview/verify.mjs
 ### 首页、会话与设置
 
 - 电脑标签使用与会话/工作区相同的稳定身份；已选在线电脑进入电脑管理，认证中不重复连接，离线显示当前电脑的连接入口。
-- 抽屉包含本机助手、设置、刷新和仅在线可用的断开。首页快捷控制改为滑杆图标；聊天空输入运行时显示停止方块，空闲显示命令 slash。有输入且运行时，发送箭头旁常驻发送模式入口；普通发送默认排队，面板提供排队发送与立即发送。
+- 抽屉包含本机助手、设置、刷新和仅在线可用的断开。发送箭头始终位于输入区最右侧，空内容或断线时置灰，输入文字或添加附件后启用，清空后仍保留。空输入时箭头左侧独立显示操作：首页滑杆打开快捷控制，聊天运行时为停止方块、空闲为命令 slash；有输入且运行时显示发送模式入口，普通发送默认排队，面板提供排队发送与立即发送。
 - 会话支持 Markdown、默认折叠的 compact 和连续工具组，单条工具可查看参数与输出；表格横滚，代码限高 220px，compact 正文限高 360px。
 - 模型与权限合并为无边框紧凑行：模型文字与箭头占剩余宽度，权限用盾牌、短标签及箭头，均保留 44px 命中范围。模型遵循「模型 → 思考强度 → 一次应用」，取消不提交；权限预设保留后果确认；Agent 预设偏好按电脑保存，只用于新会话。
 - 附件菜单支持拍照、相册、文件示例，最多六项；工作区、会话筛选、归档、置顶及长按拖动排序保留。
@@ -82,6 +82,7 @@ node tools/ui-preview/verify.mjs
 | `out/preview-goal-blocked.png`、`out/preview-goal-conflict.png`、`out/preview-goal-read-only.png`、`out/preview-goal-clear-confirm.png` | 受阻、CAS 草稿保留、只读及清除确认 |
 | `out/preview-queue.png`、`out/preview-queue-steered.png` | 队列卡与已提交插话状态 |
 | `out/preview-queue-edit.png`、`out/preview-queue-edited.png`、`out/preview-queue-edit-failed.png` | 多行编辑、原位保存与失败草稿 |
+| `out/preview-send-empty.png` | 空输入保留灰色发送箭头，与停止按钮分开 |
 | `out/preview-send-mode.png` | 可见发送模式入口及排队/立即发送选择 |
 | `out/preview-queue-read-only.png` | 缺队列操作能力的禁用提示 |
 | `out/preview-device-control.png`、`out/preview-phone-sources.png` | 手机授权总览与来源 |

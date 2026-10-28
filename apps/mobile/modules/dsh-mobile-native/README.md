@@ -109,6 +109,17 @@ RFC 8032 向量验证），若后续需要减包可在 P3 替换并重新跑同�
 - `errorCode` 取值：`ERR_TLS_PIN_MISMATCH`、`ERR_TRANSPORT`、`ERR_UNEXPECTED_BINARY_FRAME`、`ERR_SOCKET_SEND_FAILED`、`ERR_SOCKET_UNKNOWN`、`ERR_INVALID_ARGUMENT`、`ERR_URL_NOT_SECURE`、`ERR_IDENTITY_NOT_INITIALIZED`、`ERR_IDENTITY_STORAGE`、`ERR_NATIVE`。
 - Promise 拒绝的 JS `Error` 上带 `code` 字段；`ERR_TLS_PIN_MISMATCH` 的 `message` 是实际观测到的 SPKI pin（供适配器构造 `TlsPinMismatchError(expected, actual)`）。
 
+## 后台连接、系统通知与控制提示
+
+- `syncBackgroundState({ enabled, hostNames })` 启停独立 `specialUse` 前台服务，返回实际 `enabled/running`。服务只维持用户启用的既有连接运行时，不复用更新下载的 `dataSync` 服务，不注册开机启动，也不承诺进程回收后恢复。启用时持有有期限并续期的 partial wake lock；关闭、服务销毁、模块销毁均释放。
+- React Native 暂停 Activity 后会暂停普通 JS timers。调用方必须在启动前注册 `AppRegistry.registerHeadlessTask("CetusBackgroundConnection", () => async () => new Promise(() => {}))`；原生按服务生命周期启动/结束同一 ReactContext 的 Headless task，仅维持现有心跳/重连定时器，不创建新的会话或扩大控制租约。
+- `notificationPermission()` / `requestNotificationPermission()` 返回系统通知许可、`canAskAgain`、各 Android 通道实际状态、`backgroundRunning/backgroundRestricted/batteryOptimizationIgnored`。通知或对应通道关闭时 `showNotification` 拒绝，不将未显示写成成功。`openNotificationSettings/openBackgroundSettings` 只打开设置，由调用方返回后重读实际状态。
+- `showNotification({ id, title, body, hostId, bindingId, kind, sessionId?, pendingId?, expiresAt?, revision?, actions? })` 使用结果、交互、连接和控制四类通道。`control` 允许来源 ID 同时为空表示本地助手，其余远端消息必须有双身份。最多三个快捷操作；带操作必须有 1–128 字符 revision。通知内容默认私密锁屏展示。
+- 内容点击使用直接 launcher Activity PendingIntent，不走 receiver 启动 Activity 的 trampoline。快捷操作使用未导出的 receiver、不可变 PendingIntent、随机 256-bit 一次性凭据；身份、目的地和 revision 从私有记录读取，拒绝过期、身份变更、伪造及重复选择。更新/取消通知使旧凭据失效。锁屏不执行审批/回答/授权快捷操作，需解锁后再处理。
+- `onNotificationAction` 是唤醒信号，`drainNotificationActions()` 读取 AtomicFile 保存的未确认收件箱，不删除；调用方串行去重、核对当前绑定/请求/revision，受理或明确失效后调用 `ackNotificationActions(eventIds)`。普通内容 `actionId=open`；原生控制停止 `kind=control-stopped` 附 taskId/sourceId；服务异常停止 `kind=background-stopped`，主动关闭不生成此事件。
+- 原生屏幕操作在实际观察/动作前显示自己的 accessibility overlay 和持续通知。提示不获取或延长任何资源授权/UI lease；仅精确识别自己的提示窗，其他未知遮挡仍拒绝。图像坐标动作不能点击提示范围。“立即停止”先撤销原生上下文，再投递 JS 结算事件；结束、撤销、断线、租约过期时清理提示。没有可显示的提示时不开始操作。
+- `scripts/test-control.ps1` 包含控制、权限及通知凭据/锁屏/revision 纯 JVM 回归。FGS 生命周期、Headless timers、通知冷热启动、overlay 截图/触控与 HyperOS 省电仍需真机验收。
+
 ## APK 后台下载与安装
 
 - `downloadUpdateApk(url, expectedSpkiB64, expectedSha256, expectedSizeBytes, fileName)` 保留原参数与 Promise 语义：ready 后 resolve（包含 `path/sha256/sizeBytes`），failed reject；下载与完整文件校验由独立 `dataSync` foreground service 工作线程执行，不占 Expo 串行 native 队列。同一活动任务重复调用会等待同一结果，不同任务返回 `ERR_UPDATE_BUSY`。

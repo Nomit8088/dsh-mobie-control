@@ -235,6 +235,7 @@ function BootShell({ error, onRetry }: { error: string | null; onRetry: () => vo
 
 function AppShell({ store }: { store: AppStoreApi }) {
   useEffect(() => {
+    store.getState().setForeground(AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", (next) => {
       store.getState().setForeground(next === "active");
     });

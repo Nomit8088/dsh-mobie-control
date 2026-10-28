@@ -6,7 +6,7 @@
  * keeping the main settings surface clean and multi-device friendly.
  */
 import { useMemo, useState } from "react";
-import { Pressable, ScrollView, StatusBar, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, StatusBar, Switch, Text, TextInput, View } from "react-native";
 
 import { hostHasGateway } from "../contracts/host.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
@@ -50,6 +50,12 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
   const setHostGateway = useAppStore((state) => state.setHostGateway);
   const startPairingFlow = useAppStore((state) => state.startPairingFlow);
   const runSelfCheck = useAppStore((state) => state.runSelfCheck);
+  const notifications = useAppStore((state) => state.notifications);
+  const notificationSettingsBusy = useAppStore((state) => state.notificationSettingsBusy);
+  const setHostNotificationPreferences = useAppStore((state) => state.setHostNotificationPreferences);
+  const requestNotificationPermission = useAppStore((state) => state.requestNotificationPermission);
+  const openNotificationSettings = useAppStore((state) => state.openNotificationSettings);
+  const openBackgroundSettings = useAppStore((state) => state.openBackgroundSettings);
 
   const [confirmForget, setConfirmForget] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
@@ -79,6 +85,26 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
   }
 
   const { binding, revoked } = hostRow;
+  const notificationHost = notifications.hosts.find((row) => row.hostId === hostId && row.bindingId === binding.bindingId);
+  const notificationBusy = notificationSettingsBusy.includes(hostId);
+  const notificationsAvailable = notifications.supported && !revoked;
+  const channelLabels: Record<string, string> = {
+    "cetus-session-results": "会话结果",
+    "cetus-interactions": "审批、提问与手机授权",
+    "cetus-background-connection": "后台连接状态",
+    "cetus-phone-control": "手机查看与操作",
+  };
+  const closedChannels = Object.entries(notifications.channels ?? {}).filter(([, enabled]) => !enabled).map(([id]) => channelLabels[id] ?? "其他通知类别");
+  const notificationStatus = !notifications.supported ? "当前安装版本暂不支持系统消息提醒"
+    : !notifications.permissionGranted ? "系统通知尚未允许，提醒无法显示"
+    : closedChannels.length > 0 ? `系统通知已允许，但以下类别已关闭：${closedChannels.join("、")}。对应提醒无法显示，请在系统通知设置中开启。`
+    : "系统通知已允许";
+  const backgroundStatus = !notifications.supported ? "当前安装版本不支持后台运行"
+    : notificationHost?.background !== true ? "未开启后台连接"
+    : notificationHost.suspended ? "已暂停，请点击连接或重试恢复"
+    : !notifications.backgroundRunning ? "后台服务尚未运行，请检查通知权限和系统后台设置"
+    : notificationHost.connected ? "后台连接已建立"
+    : "后台服务运行中，正在连接这台电脑";
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
@@ -120,6 +146,49 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
       </View>
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 40 }}>
+        <View style={{ gap: metrics.space.sm }}>
+          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>消息与后台运行</Text>
+          <Card style={{ gap: metrics.space.md }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+              <View style={{ flex: 1, gap: 3 }}>
+                <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>接收消息提醒</Text>
+                <Text style={text(metrics.font.small, { color: colors.textSecondary })}>主会话结果、审批、提问和手机授权提醒</Text>
+              </View>
+              <Switch accessibilityLabel="接收这台电脑的消息提醒" value={notificationHost?.messages ?? false} disabled={!notificationsAvailable || notificationBusy}
+                onValueChange={(messages) => void setHostNotificationPreferences(hostId, { messages })} />
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+              <View style={{ flex: 1, gap: 3 }}>
+                <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>保持后台连接</Text>
+                <Text style={text(metrics.font.small, { color: colors.textSecondary })}>离开 App 后继续连接，可为多台电脑分别开启</Text>
+              </View>
+              <Switch accessibilityLabel="保持这台电脑的后台连接" value={notificationHost?.background ?? false} disabled={!notificationsAvailable || notificationBusy}
+                onValueChange={(background) => void setHostNotificationPreferences(hostId, { background })} />
+            </View>
+            <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{backgroundStatus}</Text>
+            <Text style={text(metrics.font.small, { color: notifications.permissionGranted && closedChannels.length === 0 ? colors.textSecondary : colors.danger })}>
+              {notificationStatus}
+            </Text>
+            {notifications.backgroundRestricted === true ? <Text style={text(metrics.font.small, { color: colors.danger })}>系统已限制 Cetus 后台运行，可能无法保持连接。请在后台与省电设置中允许后台运行。</Text> : null}
+            {notifications.batteryOptimizationIgnored === false ? <Text style={text(metrics.font.small, { color: colors.textSecondary })}>Cetus 当前受系统电池优化管理，锁屏后连接可能中断。可在后台与省电设置中调整。</Text> : null}
+            {notifications.batteryOptimizationIgnored === true ? <Text style={text(metrics.font.small, { color: colors.textSecondary })}>已不受系统电池优化限制，仍需留意手机系统的其他后台限制。</Text> : null}
+            {notifications.supported ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+                {!notifications.permissionGranted ? <ActionButton label="允许通知" size="sm" variant="secondary" onPress={() => void requestNotificationPermission()} /> : null}
+                <ActionButton label="系统通知设置" size="sm" variant="secondary" onPress={() => void openNotificationSettings()} />
+                <ActionButton label="后台与省电设置" size="sm" variant="secondary" onPress={() => void openBackgroundSettings()} />
+              </View>
+            ) : null}
+            {notificationHost?.messages && notificationHost.connected && !notificationHost.completionSupported ? (
+              <Text style={text(metrics.font.small, { color: colors.textSecondary })}>这台电脑暂不支持会话完成提醒，请更新电脑端组件。审批与提问提醒仍按实际能力提供。</Text>
+            ) : null}
+            {notifications.error ? <Text style={text(metrics.font.small, { color: colors.danger })}>{notifications.error}</Text> : null}
+            <Text style={text(metrics.font.small, { color: colors.textTertiary })}>
+              未开启后台连接时，需要保持 App 在前台并连接这台电脑才能接收提醒。后台运行会增加耗电；系统省电限制可能中断连接，App 被系统结束后不保证继续收取。连接本身不会授予查看或操作手机的权限。
+            </Text>
+          </Card>
+        </View>
+
         {/* Connection Parameters */}
         <View style={{ gap: metrics.space.sm }}>
           <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>

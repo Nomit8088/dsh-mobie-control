@@ -10,8 +10,11 @@ async function until(predicate) {
   while (Date.now() < deadline) { const value = predicate(); if (value) return value; await sleep(5); }
   throw new Error("condition did not settle");
 }
-async function setup({ advertise = true, rpc } = {}) {
+async function setup({ advertise = true, rpc, bind } = {}) {
   const transport = new FakeTransport();
+  const bindings = [];
+  const open = transport.openSocket.bind(transport);
+  transport.openSocket = (...args) => ({ ...open(...args), bindControlIdentity: async (identity) => { if (bind) await bind(identity); bindings.push(identity); } });
   const crypto = createNodeCrypto();
   const device = await crypto.ensureIdentity();
   const bridge = await createFakeBridge(transport, {
@@ -37,7 +40,7 @@ async function setup({ advertise = true, rpc } = {}) {
   } };
   client.deviceExecutor = { handle: async () => { seen.legacy++; }, cancel() {}, cancelAll() {}, toolStates: async () => [] };
   await client.connectHost(binding);
-  return { client, transport, bridge, binding, seen };
+  return { client, transport, bridge, binding, seen, bindings };
 }
 const owner = { ownerId: "owner:1", ownerEpoch: 1, originInputId: "input:1", hostBootId: "boot:1", sessionId: "session:1", agentId: "agent:1" };
 function request(transport, id, method = "device/control/open", args = { deviceId: "device:1", owner }) {
@@ -64,6 +67,8 @@ test("v2 binds caller to authenticated host/binding/socket and blocks the legacy
     assert.equal((await until(() => response(h.bridge, "rpc:open"))).ok, true);
     assert.equal(h.seen.identities[0].sourceId, `host:${h.binding.hostId}:${h.binding.bindingId}`);
     assert.ok(h.seen.identities[0].connectionId);
+    assert.ok(h.seen.identities[0].connectionId.length <= 128);
+    assert.deepEqual(h.bindings[0], { sourceId: h.seen.identities[0].sourceId, connectionId: h.seen.identities[0].connectionId });
     assert.equal(h.seen.calls[0].method, "device/control/open");
     request(h.transport, "rpc:bad", "device/control/execute", { taskId: "task:1", taskGeneration: 1, operationId: "op:1", operation: "ui.observe", input: { resourceId: "app:1", sourceId: "forged" } });
     assert.equal((await until(() => response(h.bridge, "rpc:bad"))).ok, false);
@@ -90,4 +95,26 @@ test("disconnect invalidates control once and never publishes a late result to a
   await sleep(20);
   assert.equal(h.bridge.frames.slice(nextTransportRecordCount).some((f) => JSON.stringify(f).includes("old-content")), false);
   assert.equal(h.bridge.frames.some((f) => f.t === "device/control/event"), false);
+});
+
+test("native binding failure refuses control before constructing phone authority", async () => {
+  const h = await setup({ bind: async () => { throw new Error("closed native socket"); } });
+  try {
+    request(h.transport, "bind-failed");
+    assert.equal((await until(() => response(h.bridge, "bind-failed"))).ok, false);
+    assert.equal(h.seen.identities.length, 0);
+    assert.equal(h.seen.calls.length, 0);
+  } finally { await h.client.disconnect(); }
+});
+
+test("socket closing during native binding cannot create control authority afterward", async () => {
+  let release, started = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = await setup({ bind: async () => { started = true; await gate; } });
+  request(h.transport, "bind-late");
+  await until(() => started);
+  await h.client.disconnect();
+  release(); await sleep(20);
+  assert.equal(h.seen.identities.length, 0);
+  assert.equal(h.seen.calls.length, 0);
 });

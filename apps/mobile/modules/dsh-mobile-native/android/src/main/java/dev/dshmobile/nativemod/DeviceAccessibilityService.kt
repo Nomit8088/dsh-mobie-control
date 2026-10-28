@@ -15,6 +15,15 @@ import android.os.Looper
 import android.os.Process
 import android.os.UserManager
 import android.view.Display
+import android.view.Gravity
+import android.view.WindowManager
+import android.view.View
+import android.view.ViewTreeObserver
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Button
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -25,6 +34,104 @@ import java.util.UUID
 class DeviceAccessibilityService : AccessibilityService() {
   private val main = Handler(Looper.getMainLooper())
   private var windowEpoch = 0L
+  private var controlBanner: LinearLayout? = null
+  private var controlBannerLabel: TextView? = null
+  private var controlBannerCaller: Map<String, Any?>? = null
+  private val bannerExpiry = object : Runnable {
+    override fun run() {
+      val caller = controlBannerCaller ?: return
+      val runtime = DeviceControlRuntime.existing()
+      if (runtime == null || runCatching { runtime.guard.check(caller, true) }.isFailure) {
+        hideControlIndicator(caller["taskId"] as? String)
+      } else main.postDelayed(this, 250)
+    }
+  }
+
+  /** Only this exact service-owned window is exempted from the unknown-overlay rejection. */
+  private fun isControlIndicator(window: AccessibilityWindowInfo): Boolean {
+    val view = controlBanner ?: return false
+    if (window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) return false
+    val own = view.createAccessibilityNodeInfo()
+    val root = window.root
+    return try { own.windowId == window.id && root?.packageName?.toString() == packageName }
+      finally { own.recycle(); root?.recycle() }
+  }
+
+  private fun bannerBounds(): Rect? = controlBanner?.let { view ->
+    if (!view.isAttachedToWindow) null else {
+      val position = IntArray(2); view.getLocationOnScreen(position)
+      Rect(position[0], position[1], position[0] + view.width, position[1] + view.height)
+    }
+  }
+
+  internal fun hideControlIndicator(taskId: String? = null) {
+    if (Looper.myLooper() != Looper.getMainLooper()) { main.post { hideControlIndicator(taskId) }; return }
+    val caller = controlBannerCaller ?: return
+    if (taskId != null && caller["taskId"] != taskId) return
+    val task = caller.controlString("taskId")
+    controlBannerCaller = null
+    main.removeCallbacks(bannerExpiry)
+    controlBanner?.let { runCatching { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeViewImmediate(it) } }
+    controlBanner = null; controlBannerLabel = null
+    CetusNotifications.get(this).cancel("control:$task")
+  }
+
+  private fun showControlIndicator(runtime: DeviceControlRuntime, supplied: Map<String, Any?>, operation: String, ready: () -> Unit) {
+    runtime.guard.check(supplied, true)
+    if ((getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
+      controlFail("device/locked", "unlock on the phone before using screen control")
+    val task = supplied.controlString("taskId")
+    val source = supplied.controlString("sourceId")
+    val mode = if (operation == "ui.observe") "observe" else "act"
+    val title = if (mode == "act") "Cetus 正在操作手机" else "Cetus 正在查看屏幕"
+    if (controlBannerCaller?.get("taskId") != task) hideControlIndicator()
+    controlBannerCaller = supplied.toMap()
+    if (controlBanner == null) {
+      val density = resources.displayMetrics.density
+      val layout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding((10 * density).toInt(), (5 * density).toInt(), (5 * density).toInt(), (5 * density).toInt())
+        setBackgroundColor(Color.rgb(30, 35, 43))
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+      }
+      val label = TextView(this).apply { setTextColor(Color.WHITE); textSize = 12f; text = title }
+      val stop = Button(this).apply {
+        text = "立即停止"; textSize = 12f
+        setOnClickListener {
+          val current = controlBannerCaller ?: return@setOnClickListener
+          val stoppedTask = current.controlString("taskId")
+          val stoppedSource = current.controlString("sourceId")
+          runtime.stopTask(stoppedTask)
+          hideControlIndicator(stoppedTask)
+          CetusNotifications.get(this@DeviceAccessibilityService).controlStopped(stoppedTask, stoppedSource)
+        }
+      }
+      layout.addView(label); layout.addView(stop)
+      controlBanner = layout; controlBannerLabel = label
+      try {
+        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(layout,
+          WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.END; y = (36 * density).toInt() })
+      } catch (error: Throwable) { hideControlIndicator(task); throw error }
+    }
+    val labelChanged = controlBannerLabel?.text?.toString() != title
+    controlBannerLabel?.text = title
+    CetusNotifications.get(this).showControl(task, source, mode)
+    main.removeCallbacks(bannerExpiry); main.postDelayed(bannerExpiry, 250)
+    val banner = controlBanner ?: controlFail("device/capture-unavailable", "Control indicator is unavailable")
+    // Do not read the screen or dispatch an action until the indicator has a visible layout.
+    if (banner.isLaidOut && !labelChanged) ready()
+    else banner.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+      override fun onPreDraw(): Boolean {
+        banner.viewTreeObserver.removeOnPreDrawListener(this)
+        main.post { ready() }
+        return true
+      }
+    })
+  }
   private val observations = mutableMapOf<String, Observation>()
   private data class Observation(val task: String, val generation: Long, val policy: Long, val epoch: Long,
     val window: Int, val rotation: Int, val resource: String, val expires: Long, val nodes: Map<String, AccessibilityNodeInfo>,
@@ -32,9 +139,16 @@ class DeviceAccessibilityService : AccessibilityService() {
     var scaleX: Double = 1.0, var scaleY: Double = 1.0, var offsetX: Int = 0, var offsetY: Int = 0)
 
   override fun onServiceConnected() { instance = this; invalidate() }
-  override fun onAccessibilityEvent(event: AccessibilityEvent?) { if (event != null) invalidate() }
+  override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+    if (event != null) {
+      val ownWindow = controlBanner?.createAccessibilityNodeInfo()
+      val own = ownWindow != null && ownWindow.windowId == event.windowId
+      ownWindow?.recycle()
+      if (!own) invalidate()
+    }
+  }
   override fun onInterrupt() { invalidate(); DeviceControlRuntime.existing()?.stopAll() }
-  override fun onDestroy() { invalidate(); if (instance === this) instance = null; DeviceControlRuntime.existing()?.stopAll(); super.onDestroy() }
+  override fun onDestroy() { hideControlIndicator(); invalidate(); if (instance === this) instance = null; DeviceControlRuntime.existing()?.stopAll(); super.onDestroy() }
   private fun invalidate() { windowEpoch++; observations.values.forEach { o -> o.nodes.values.forEach { it.recycle() } }; observations.clear() }
 
   private fun userId(): String {
@@ -69,7 +183,7 @@ class DeviceAccessibilityService : AccessibilityService() {
       val bounds = Rect(); target.getBoundsInScreen(bounds)
       // No verified auxiliary-window adapters yet: keyboards, dialogs and overlays require handoff.
       if (all.any { w ->
-        if (w.id == target.id) false else { val other = Rect(); w.getBoundsInScreen(other)
+        if (w.id == target.id || isControlIndicator(w)) false else { val other = Rect(); w.getBoundsInScreen(other)
           Rect.intersects(bounds, other) && (w.layer >= target.layer || w.type == AccessibilityWindowInfo.TYPE_APPLICATION) }
       }) controlFail("device/capture-unavailable", "overlapping or auxiliary window requires user handoff")
       if (target.isInPictureInPictureMode) controlFail("device/capture-unavailable", "picture in picture unsupported")
@@ -79,6 +193,7 @@ class DeviceAccessibilityService : AccessibilityService() {
 
   internal fun invalidateTask(taskId: String) {
     main.post {
+      hideControlIndicator(taskId)
       val ids = observations.filterValues { it.task == taskId }.keys.toList()
       ids.forEach { id -> observations.remove(id)?.nodes?.values?.forEach { it.recycle() } }
     }
@@ -92,11 +207,29 @@ class DeviceAccessibilityService : AccessibilityService() {
   internal fun execute(runtime: DeviceControlRuntime, supplied: Map<String, Any?>, operation: String, input: Map<String, Any?>,
     beforeDispatch: () -> Unit, complete: (Map<String, Any?>?, Throwable?) -> Unit) {
     main.post {
+      var started = false
+      val renderTimeout = Runnable {
+        if (!started) {
+          started = true
+          runtime.invalidateTask(supplied.controlString("taskId"))
+          complete(null, DeviceControlException("device/capture-unavailable", "Control indicator could not be displayed"))
+        }
+      }
       try {
         val resourceId = input.controlString("resourceId")
-        if (operation == "ui.observe") observe(runtime, supplied, resourceId, input, complete)
-        else act(runtime, supplied, resourceId, operation, input, beforeDispatch, complete)
-      } catch (e: Throwable) { complete(null, e) }
+        runtime.resource(runtime.guard.check(supplied, true), resourceId, if (operation == "ui.observe") "observe" else "act")
+        main.postDelayed(renderTimeout, 2_000)
+        showControlIndicator(runtime, supplied, operation) {
+          if (!started) {
+            started = true; main.removeCallbacks(renderTimeout)
+            try {
+              runtime.guard.check(supplied, true)
+              if (operation == "ui.observe") observe(runtime, supplied, resourceId, input, complete)
+              else act(runtime, supplied, resourceId, operation, input, beforeDispatch, complete)
+            } catch (e: Throwable) { complete(null, e) }
+          }
+        }
+      } catch (e: Throwable) { started = true; main.removeCallbacks(renderTimeout); complete(null, e) }
     }
   }
 
@@ -215,6 +348,7 @@ class DeviceAccessibilityService : AccessibilityService() {
         val y = (imageY * observation.scaleY + observation.offsetY).toFloat()
         val bounds = Rect(); window.getBoundsInScreen(bounds)
         if (!bounds.contains(x.toInt(), y.toInt())) controlFail("protocol/args-invalid", "point outside current window")
+        if (bannerBounds()?.contains(x.toInt(), y.toInt()) == true) controlFail("device/permission-revoked", "Control indicator is protected")
         val path = Path().apply { moveTo(x, y) }; beforeDispatch()
         val accepted = dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, if(operation == "ui.longPress") 600 else 80)).build(), object : GestureResultCallback() {
           override fun onCompleted(gestureDescription: GestureDescription?) { complete(mapOf("dispatched" to true, "verification" to "not_checked"), null) }

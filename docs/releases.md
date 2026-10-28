@@ -7,10 +7,18 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.1.0 | `bridge/v0.1.0` |
-| Android App | `@dsh-mobile/mobile` | 0.5.2 / versionCode 7 | `app/v0.5.2` |
+| Android App | `@dsh-mobile/mobile` | 0.5.3 / versionCode 8 | `app/v0.5.3` |
 | Gateway | `@dsh-mobile/gateway` | 0.0.0 | `gateway/v0.0.0` |
 
-当前版本是整理时的代码基线，上表不表示已经创建 tag 或完成发布。历史仓库没有产品 tag，本次不会给尚未提交的工作区补造 release。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit。
+上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
+
+### 2026-10-28 App 0.5.3 / versionCode 8 发布状态
+
+本轮仅发布 App，bridge 仍为 0.1.0，Gateway 仍为 0.0.0。用户授权提交当前改动并将新 APK 上传网关；不创建 tag、不推送 Git。签名 Release 构建、版本与签名核对、离线清单自验及网关 stage/activate 已完成，网关由 0.5.2 / vc7 激活至 0.5.3 / vc8，旧 APK 保留。公网清单逐字节一致、TLS SPKI、签名、完整 APK 字节数及摘要、Range 下载均已验证通过，网关健康检查正常且未重启；产物与测试证据集中记录在[App 变更记录](../apps/mobile/CHANGELOG.md)。[下载 0.5.3 / vc8 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-8.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。验证基线为 `4016cb1` 加本次已验证工作区，变更与证据纳入此次提交。
+
+本版包含 vc7 后新增的首期消息/后台连接、会话目标管理、输入区与队列交互等变化，详见[App 变更记录](../apps/mobile/CHANGELOG.md)。完成提醒要求电脑端广告 `notification/subscribe`，目标管理按 `session/goal/get` / `session/goal/update` 能力开放；旧电脑端仍可聊天并处理已有审批/提问。若宿主仍加载旧 bridge 产物，更新 App 不会自行更新或重启宿主插件。
+
+真实小米 15 的锁屏、Doze、切网、后台持续时间、通知点击与快捷处理、手机控制提示和停止仍待真机验收；本轮构建或网关投递不等于已在手机安装或通过设备验收。首期不含超级岛、MiPush 和进程回收后的独立推送。
 
 三个产品分别按稳定 `X.Y.Z` 管理，不强制同步版本。独立发布命令目前只接受稳定版本；预发布标记需后续扩展工具。Android versionCode 单调递增；同一 versionName 的内部重建仍需更高构建号，正式发布 tag 不复用、不覆盖，已占用时升新的产品版本。
 
@@ -42,8 +50,8 @@ pnpm release:check app --json
 pnpm release:version bridge 0.2.0
 pnpm release:version bridge 0.2.0 --write
 
-pnpm release:version app 0.6.0 --android-version-code 8
-pnpm release:version app 0.6.0 --android-version-code 8 --write
+pnpm release:version app 0.6.0 --android-version-code 9
+pnpm release:version app 0.6.0 --android-version-code 9 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 
 pnpm release:version gateway 0.1.0

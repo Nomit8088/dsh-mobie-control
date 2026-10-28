@@ -20,6 +20,10 @@ import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.util.concurrent.CompletableFuture
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.ReactContext
+import com.facebook.react.jstasks.HeadlessJsTaskConfig
+import com.facebook.react.jstasks.HeadlessJsTaskContext
 
 class DshMobileNativeModule : Module() {
   private val accountLoginLock = Any()
@@ -34,15 +38,44 @@ class DshMobileNativeModule : Module() {
     previous?.cancel()
   }
   private val transport: PinnedTransport by lazy {
-    PinnedTransport(PinnedClientCache()) { event ->
+    val runtime = controlRuntime()
+    PinnedTransport(PinnedClientCache(), runtime::stopRemote) { event ->
       if (event["event"] == "close" || event["event"] == "error")
-        (event["socketId"] as? Number)?.toInt()?.let { DeviceControlRuntime.existing()?.stopRemote(it) }
+        (event["socketId"] as? Number)?.toInt()?.let(runtime::stopRemote)
       sendEvent("onSocketEvent", event)
     }
   }
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
-  private fun controlRuntime() = DeviceControlRuntime.get(appContext.applicationContext)
+  private val moduleControlRuntime by lazy { DeviceControlRuntime.get(appContext.applicationContext) }
+  private fun controlRuntime() = moduleControlRuntime
+  private fun notifications() = CetusNotifications.get(appContext.applicationContext)
+  private val notificationListener: (Map<String, Any?>) -> Unit = { sendEvent("onNotificationAction", it) }
+  private var backgroundTaskContext: ReactContext? = null
+  private var backgroundTaskId: Int? = null
+
+  private fun startBackgroundTimers() {
+    if (backgroundTaskId != null) return
+    val context = appContext.reactContext as? ReactContext ?: throw IllegalStateException("React runtime is unavailable")
+    backgroundTaskContext = context
+    backgroundTaskId = HeadlessJsTaskContext.getInstance(context).startTask(
+      HeadlessJsTaskConfig("CetusBackgroundConnection", Arguments.createMap(), 0, true))
+    CetusBackgroundService.onStopped = { stopBackgroundTimers() }
+  }
+  private fun stopBackgroundTimers() {
+    val context = backgroundTaskContext
+    val id = backgroundTaskId
+    backgroundTaskId = null; backgroundTaskContext = null
+    if (context != null && id != null) HeadlessJsTaskContext.getInstance(context).finishTask(id)
+  }
+  private fun readNotificationPermission(complete: (Map<String, Any?>) -> Unit) {
+    if (android.os.Build.VERSION.SDK_INT < 33) { complete(notifications().permission()); return }
+    val permissions = appContext.permissions ?: throw IllegalStateException("Permissions manager unavailable")
+    permissions.getPermissions({ responses ->
+      complete(notifications().permission(!hasPermission(android.Manifest.permission.POST_NOTIFICATIONS) &&
+        responses[android.Manifest.permission.POST_NOTIFICATIONS]?.canAskAgain == true))
+    }, android.Manifest.permission.POST_NOTIFICATIONS)
+  }
 
   private val identityStore: DeviceIdentityStore by lazy {
     DeviceIdentityStore(appContext.applicationContext)
@@ -137,7 +170,56 @@ class DshMobileNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent", "onUpdateDownloadEvent")
+    Events("onSocketEvent", "onUpdateDownloadEvent", "onNotificationAction")
+
+    AsyncFunction("syncBackgroundState") { state: Map<String, Any?>, promise: Promise ->
+      try {
+        val enabled = state["enabled"] as? Boolean ?: throw IllegalArgumentException("enabled is required")
+        val names = (state["hostNames"] as? List<*>)?.map { it as? String ?: throw IllegalArgumentException("Invalid host name") }
+          ?: emptyList()
+        CetusBackgroundService.sync(appContext.applicationContext, enabled, names) { result ->
+          result.fold(onSuccess = { value ->
+            try {
+              if (enabled) startBackgroundTimers() else stopBackgroundTimers()
+              promise.resolve(value)
+            } catch (error: Throwable) {
+              CetusBackgroundService.stop(appContext.applicationContext)
+              promise.reject("ERR_BACKGROUND_RUNTIME", error.message, error)
+            }
+          }, onFailure = { error -> promise.reject("ERR_BACKGROUND_START", error.message, error) })
+        }
+      } catch (error: Throwable) { promise.reject("ERR_BACKGROUND_START", error.message, error) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("notificationPermission") { promise: Promise ->
+      try { readNotificationPermission { promise.resolve(it) } }
+      catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_PERMISSION", error.message, error) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("requestNotificationPermission") { promise: Promise ->
+      try {
+        if (android.os.Build.VERSION.SDK_INT < 33) readNotificationPermission { promise.resolve(it) }
+        else {
+          val permissions = appContext.permissions ?: throw IllegalStateException("Permissions manager unavailable")
+          readNotificationPermission { state ->
+            if (state["granted"] == true || state["canAskAgain"] != true) promise.resolve(state)
+            else permissions.askForPermissions({ _ -> readNotificationPermission { promise.resolve(it) } }, android.Manifest.permission.POST_NOTIFICATIONS)
+          }
+        }
+      } catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_PERMISSION", error.message, error) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("openNotificationSettings") { notifications().openSettings() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("openBackgroundSettings") { notifications().openBackgroundSettings() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("showNotification") { value: Map<String, Any?>, promise: Promise ->
+      try { notifications().show(value); promise.resolve(null) }
+      catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_SHOW", error.message, error) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("cancelNotification") { id: String -> notifications().cancel(id) }
+    AsyncFunction("drainNotificationActions") {
+      notifications().captureActivityIntent(appContext.currentActivity?.intent)
+      notifications().drain()
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("ackNotificationActions") { ids: List<String> -> notifications().ack(ids) }
+    OnNewIntent { intent -> notifications().captureActivityIntent(intent) }
+    OnActivityEntersForeground { notifications().captureActivityIntent(appContext.currentActivity?.intent) }
 
     AsyncFunction("syncSplashTheme") { mode: String, promise: Promise ->
       try {
@@ -149,18 +231,24 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     OnCreate {
+      notifications().addListener(notificationListener)
       updater.addListener(updateListenerOwner) { snapshot ->
         sendEvent("onUpdateDownloadEvent", snapshot)
       }
     }
 
     OnDestroy {
-      DeviceControlRuntime.existing()?.stopAll()
+      notifications().removeListener(notificationListener)
+      CetusBackgroundService.stop(appContext.applicationContext)
+      stopBackgroundTimers()
+      CetusBackgroundService.onStopped = null
+      controlRuntime().stopAll()
       documentPicker.cancel()
       cancelPendingAccountLogin()
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
       transport.dispose()
+      DeviceControlRuntime.release(controlRuntime())
     }
 
     /**
@@ -184,6 +272,10 @@ class DshMobileNativeModule : Module() {
     // ------------------------------------------------------------------------------------
 
     // v2 control: only trusted orchestration/UI invokes context installation and selectors.
+    AsyncFunction("deviceControlBindConnection") { socketId: Int, connectionId: String, sourceId: String, promise: Promise ->
+      try { controlRuntime().bindRemoteConnection(socketId, connectionId, sourceId); promise.resolve(null) }
+      catch (error: Throwable) { promise.rejectNative(error) }
+    }
     AsyncFunction("deviceControlInstallContext") { context: Map<String, Any?>, promise: Promise ->
       try { controlRuntime().install(context); promise.resolve(null) } catch (e: Throwable) { promise.rejectNative(e) }
     }

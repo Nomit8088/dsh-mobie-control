@@ -75,6 +75,7 @@ export declare class Bridge {
     private files;
     private deviceTools;
     private deviceControl;
+    private notifications;
     private owner;
     private pending;
     private workspaces;

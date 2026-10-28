@@ -13,10 +13,10 @@ export function createAttachmentPreview({ escapeHtml, icon, isBusy }) {
   const canSend = (s) => s.draft.trim().length > 0 || s.attachments.items.length > 0;
   function sendButton(s) {
     const sendable = canSend(s), busy = isBusy(s), chat = Boolean(s.route);
-    const name = sendable ? "arrow" : chat && busy ? "stop" : chat ? "slash" : "sliders";
-    const label = sendable ? "发送模拟指令" : chat && busy ? "停止当前回合" : chat ? "命令" : "快捷控制";
-    const action = sendable ? "" : ` data-action="${chat && busy ? "stop" : chat ? "command-picker" : "commands"}"`;
-    return `${sendable && busy ? `<button type="button" class="icon-btn send-mode" aria-label="选择发送模式" data-action="send-mode">${icon("sliders", 17)}</button>` : ""}<button type="${sendable ? "submit" : "button"}" class="icon-btn ${sendable ? "send-btn" : ""}" aria-label="${label}"${action} data-send>${icon(name, 18)}</button>`;
+    const name = chat && busy ? "stop" : chat ? "slash" : "sliders";
+    const label = chat && busy ? "停止当前回合" : chat ? "命令" : "快捷控制";
+    const action = chat && busy ? "stop" : chat ? "command-picker" : "commands";
+    return `${!sendable ? `<button type="button" class="icon-btn" aria-label="${label}" data-action="${action}">${icon(name, 18)}</button>` : ""}${sendable && busy ? `<button type="button" class="icon-btn send-mode" aria-label="选择发送模式" data-action="send-mode">${icon("sliders", 17)}</button>` : ""}<button type="submit" class="icon-btn send-btn" aria-label="发送模拟指令"${!sendable || s.state !== "connected" ? ' disabled aria-disabled="true" style="opacity:.5"' : ""} data-send>${icon("arrow", 18)}</button>`;
   }
   function tray(s) {
     const items = s.attachments.items;

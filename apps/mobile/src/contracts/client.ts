@@ -5,6 +5,9 @@
  * follow docs/shared/protocol.md §2.3, §6, §7 and docs/archive/design/native-mobile-remote-design.md §4.9.
  */
 import type {
+  NotificationCursor,
+  NotificationEventFrame,
+  NotificationSubscribeValue,
   ApprovalRequestFrame,
   AnswerValue,
   ArchivedFilter,
@@ -85,6 +88,7 @@ export interface PairingApi {
 
 export interface ClientEvents {
   onPhase(phase: ConnectionPhase): void;
+  onNotification?(frame: NotificationEventFrame): void;
   /** Durable session events for a subscribed session. */
   onEvent(frame: EventFrame): void;
   /** Transient assistant stream frames (validated revision/index ordering). */
@@ -246,6 +250,10 @@ export interface AppClient {
   disconnect(options?: { reason?: string; stopReconnect?: boolean }): Promise<void>;
   /** Start/stop the automatic reconnect loop (AppState hooks call this). */
   setForeground(foreground: boolean): void;
+  /** Native foreground service must be running before enabling background reconnect. */
+  setBackgroundEnabled?(enabled: boolean): void;
+  subscribeNotifications?(cursor?: NotificationCursor): Promise<NotificationSubscribeValue>;
+  unsubscribeNotifications?(): Promise<void>;
   /** Ask for an immediate reconnect attempt (e.g. network regained). */
   retryNow(): void;
   /** True while a reconnect loop owns the socket. */

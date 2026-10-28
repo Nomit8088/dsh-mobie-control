@@ -237,6 +237,11 @@ export function createNativeTransport(): PinnedTransport {
       });
 
       return {
+        async bindControlIdentity(identity) {
+          const current = socketStates.get(socketId);
+          if (!current || current.closed || current.closeRequested) throw new TransportError("控制连接已结束", false);
+          await nativeModule.deviceControlBindConnection(socketId, identity.connectionId, identity.sourceId);
+        },
         send(text: string): void {
           const current = socketStates.get(socketId);
           if (current === undefined || current.closeRequested) return;

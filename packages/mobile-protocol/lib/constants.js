@@ -45,6 +45,7 @@ export const DEFAULT_LIMITS = {
  */
 export const BRIDGE_CAPABILITIES = [
     "host/info",
+    "notification/subscribe",
     "workspace/list",
     "workspace/create",
     "workspace/rename",
@@ -121,6 +122,8 @@ export const DEVICE_CONTROL_LIMITS = {
 };
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export const CAP_WORKSPACE_LIST = "workspace/list";
+/** Optional host-wide, explicitly subscribed live notification stream. */
+export const CAP_NOTIFICATION_SUBSCRIBE = "notification/subscribe";
 /**
  * Capability bit gating pending-inbox mutation (protocol §5.13).
  *

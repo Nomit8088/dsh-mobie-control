@@ -29,20 +29,26 @@ internal class DeviceControlRuntime private constructor(private val context: Con
   private val workspace: File get() = File(context.filesDir, "device-workspace").apply { mkdirs() }.canonicalFile
 
   fun install(value: Map<String, Any?>) {
-    if(value["sourceKind"] == "host") socketBindings.attach(value.controlString("taskId"))
-    guard.install(value)
     val taskId = value.controlString("taskId")
-    taskSources[taskId] = value.controlString("sourceId")
-    if(value["sourceKind"] == "host") remoteTasks.add(taskId)
-    (value["connectionId"] as? String)?.let { connections[taskId] = it }
-    artifacts.entries.removeAll { it.value.caller["taskId"] == value["taskId"] && it.value.caller["generation"] != value["generation"] }
+    val sourceId = value.controlString("sourceId")
+    val install = {
+      guard.install(value)
+      taskSources[taskId] = sourceId
+      if(value["sourceKind"] == "host") remoteTasks.add(taskId)
+      (value["connectionId"] as? String)?.let { connections[taskId] = it }
+      artifacts.entries.removeAll { it.value.caller["taskId"] == value["taskId"] && it.value.caller["generation"] != value["generation"] }
+      Unit
+    }
+    if (value["sourceKind"] == "host") socketBindings.withAttachment(taskId, value.controlString("connectionId"), sourceId, install)
+    else install()
   }
-  fun stopTask(taskId: String) { guard.revokeTask(taskId); DeviceAccessibilityService.instance?.invalidateTask(taskId); connections.remove(taskId); artifacts.entries.removeAll { it.value.caller["taskId"] == taskId }; results.keys.removeAll { it.startsWith("$taskId\n") } }
+  fun stopTask(taskId: String) { guard.revokeTask(taskId); DeviceAccessibilityService.instance?.invalidateTask(taskId); CetusNotifications.get(context).cancel("control:$taskId"); connections.remove(taskId); artifacts.entries.removeAll { it.value.caller["taskId"] == taskId }; results.keys.removeAll { it.startsWith("$taskId\n") } }
   fun stopSource(source: String) { guard.revokeSource(source); taskSources.filterValues { it == source }.keys.toList().forEach(::stopTask) }
-  fun invalidateTask(taskId: String) { guard.invalidateTask(taskId); DeviceAccessibilityService.instance?.invalidateTask(taskId); artifacts.entries.removeAll { it.value.caller["taskId"] == taskId }; results.keys.removeAll { it.startsWith("$taskId\n") } }
-  fun setRemoteSocket(socketId: Int) { socketBindings.open(socketId).forEach(::stopTask) }
+  fun invalidateTask(taskId: String) { guard.invalidateTask(taskId); DeviceAccessibilityService.instance?.invalidateTask(taskId); CetusNotifications.get(context).cancel("control:$taskId"); artifacts.entries.removeAll { it.value.caller["taskId"] == taskId }; results.keys.removeAll { it.startsWith("$taskId\n") } }
+  fun setRemoteSocket(socketId: Int) { socketBindings.open(socketId) }
+  fun bindRemoteConnection(socketId: Int, connectionId: String, sourceId: String) { socketBindings.bind(socketId, connectionId, sourceId) }
   fun stopRemote(socketId: Int) { socketBindings.close(socketId).forEach(::stopTask) }
-  fun stopAll() { guard.clear(); socketBindings.clear(); connections.clear(); artifacts.clear(); results.clear() }
+  fun stopAll() { guard.clear(); taskSources.keys.toList().forEach(::stopTask); socketBindings.clear(); connections.clear(); artifacts.clear(); results.clear() }
   fun pause(value: Boolean) { guard.pause(value); if(value) stopAll() }
 
   @Suppress("UNCHECKED_CAST")
@@ -318,6 +324,14 @@ internal class DeviceControlRuntime private constructor(private val context: Con
     @Volatile private var singleton: DeviceControlRuntime? = null
     @Synchronized fun get(context: Context): DeviceControlRuntime = singleton ?: DeviceControlRuntime(context.applicationContext).also { singleton = it }
     fun existing(): DeviceControlRuntime? = singleton
+    /** Called only after this module's transport is disposed. Old callbacks retain the old instance. */
+    @Synchronized fun release(expected: DeviceControlRuntime) {
+      expected.guard.pause(true)
+      expected.stopAll()
+      expected.socketBindings.release()
+      expected.taskSources.clear(); expected.remoteTasks.clear()
+      if (singleton === expected) singleton = null
+    }
     fun hashBytes(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
   }
 }

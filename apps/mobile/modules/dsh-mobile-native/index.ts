@@ -146,8 +146,38 @@ export interface NativeDeviceSystemPermission {
   canAskAgain: boolean;
 }
 
+export interface NativeNotificationPermission {
+  granted: boolean; canAskAgain: boolean; notificationsEnabled: boolean;
+  /** Actual Android channel IDs mapped to their current enabled state. */
+  channels: Record<string, boolean>;
+  backgroundRestricted: boolean; batteryOptimizationIgnored: boolean; backgroundRunning: boolean;
+}
+export interface NativeNotification {
+  id: string; title: string; body: string; hostId: string; bindingId: string;
+  sessionId?: string; kind: string; pendingId?: string; expiresAt?: number; revision?: string;
+  actions?: Array<{ id: string; label: string }>;
+}
+export interface NativeNotificationAction {
+  eventId: string; id: string; hostId: string; bindingId: string; sessionId?: string;
+  kind: string; pendingId?: string; actionId: string; createdAt: number; revision?: string;
+  taskId?: string; sourceId?: string;
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
+  /** Only the current, explicitly enabled runtime; does not restart after process reclamation. */
+  syncBackgroundState(state: { enabled: boolean; hostNames: string[] }): Promise<{ enabled: boolean; running: boolean }>;
+  notificationPermission(): Promise<NativeNotificationPermission>;
+  requestNotificationPermission(): Promise<NativeNotificationPermission>;
+  openNotificationSettings(): Promise<void>;
+  openBackgroundSettings(): Promise<void>;
+  showNotification(notification: NativeNotification): Promise<void>;
+  cancelNotification(id: string): Promise<void>;
+  /** Returns unacknowledged actions without deleting them; event delivery is a wakeup hint. */
+  drainNotificationActions(): Promise<NativeNotificationAction[]>;
+  ackNotificationActions(eventIds: string[]): Promise<void>;
+  /** Trusted transport passes its real native socket handle after protocol authentication. */
+  deviceControlBindConnection(socketId: number, connectionId: string, sourceId: string): Promise<void>;
   deviceControlInstallContext(context: NativeControlInstallContext): Promise<void>;
   deviceControlCheckContext(context: NativeControlContext): Promise<void>;
   deviceControlInvalidateTask(taskId: string): Promise<void>;
@@ -254,6 +284,7 @@ export interface DshMobileNativeApi {
 }
 
 export type DshMobileNativeEvents = {
+  onNotificationAction: (action: NativeNotificationAction) => void;
   onSocketEvent: (event: NativeSocketEvent) => void;
   onUpdateDownloadEvent: (snapshot: NativeUpdateDownloadState) => void;
 };

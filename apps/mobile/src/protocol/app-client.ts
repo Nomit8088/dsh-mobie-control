@@ -13,7 +13,11 @@
  * reacts to `onResyncRequired(sessionId, "reconnected")` — no duplicate
  * subscribe and no lost messages.
  */
+import { sha256 } from "@noble/hashes/sha2.js";
 import {
+  CAP_NOTIFICATION_SUBSCRIBE,
+  type NotificationCursor,
+  type NotificationSubscribeValue,
   CAP_ATTACHMENT,
   CAP_DEVICE,
   CAP_DEVICE_CONTROL_V2,
@@ -212,6 +216,7 @@ export class AppClientImpl implements AppClient {
   private attemptInFlight = false;
   private stopped = true;
   private foreground = true;
+  private backgroundEnabled = false;
   private reconnectingValue = false;
   private reconnectAttempt = 0;
   private reconnectTimer: TimerHandle | undefined;
@@ -376,14 +381,29 @@ export class AppClientImpl implements AppClient {
       this.recoverySnapshots.clear();
       return;
     }
-    if (this.currentHostValue !== null && this.foreground) {
+    if (this.currentHostValue !== null && (this.foreground || this.backgroundEnabled)) {
       this.scheduleReconnect({ code: 1006, reason: "client-disconnect", source: "client" });
     }
   }
 
+  setBackgroundEnabled(enabled: boolean): void {
+    this.backgroundEnabled = enabled;
+    this.setForeground(this.foreground);
+  }
+
+  async subscribeNotifications(cursor?: NotificationCursor): Promise<NotificationSubscribeValue> {
+    const connection = this.connection;
+    if (!connection || !connection.hello?.caps.includes(CAP_NOTIFICATION_SUBSCRIBE)) throw new ClientProtocolError("protocol/unsupported", "此电脑版本不支持完成通知", { retryable: false });
+    return connection.rpc("notification/subscribe", cursor ? { cursor } : {});
+  }
+
+  async unsubscribeNotifications(): Promise<void> {
+    if (this.connection?.hello?.caps.includes(CAP_NOTIFICATION_SUBSCRIBE)) await this.connection.rpc("notification/unsubscribe", {});
+  }
+
   setForeground(foreground: boolean): void {
     this.foreground = foreground;
-    if (!foreground) {
+    if (!foreground && !this.backgroundEnabled) {
       // §2.5: do not reconnect while the App is backgrounded; the OS may freeze us.
       this.clearReconnectTimer();
       this.reconnectingValue = false;
@@ -398,7 +418,7 @@ export class AppClientImpl implements AppClient {
   }
 
   retryNow(): void {
-    if (this.stopped || !this.foreground || this.currentHostValue === null) return;
+    if (this.stopped || (!this.foreground && !this.backgroundEnabled) || this.currentHostValue === null) return;
     if (this.connection !== null || this.attemptInFlight) return;
     this.clearReconnectTimer();
     this.reconnectingValue = true;
@@ -461,7 +481,7 @@ export class AppClientImpl implements AppClient {
   }
 
   private scheduleReconnect(info: CloseInfo): void {
-    if (this.stopped || !this.foreground || this.currentHostValue === null) {
+    if (this.stopped || (!this.foreground && !this.backgroundEnabled) || this.currentHostValue === null) {
       this.reconnectingValue = false;
       this.setPhase({ kind: "offline" });
       return;
@@ -683,12 +703,13 @@ export class AppClientImpl implements AppClient {
       binding: host,
       platform: this.options.platform,
       appVersion: this.options.appVersion,
-      ...(this.deviceControlRuntime ? { optionalCaps: [CAP_DEVICE_CONTROL_V2] } : {}),
+      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
       ...(this.options.logger === undefined ? {} : { logger: this.options.logger }),
       now: this.now,
       transportKind,
       ...(relayParams === undefined ? {} : { relayParams }),
       callbacks: {
+        onNotification: (frame) => this.forward(connection, () => this.events.onNotification?.(frame)),
         onEvent: (frame) => this.handleEvent(connection, frame),
         onAssistant: (frame) => this.handleAssistant(connection, frame),
         onSubEnd: (frame) => this.handleSubEnd(connection, frame),
@@ -1442,11 +1463,15 @@ export class AppClientImpl implements AppClient {
         pending: Promise.resolve().then(async () => {
           const identity = await this.options.crypto.ensureIdentity();
           if (next.closed || this.isStale(connection)) throw new ClientProtocolError("device/offline", "连接已结束", { retryable: false });
+          const sourceId = "host:" + host.hostId + ":" + host.bindingId;
+          const connectionId = "conn:" + [...sha256(new TextEncoder().encode(JSON.stringify([host.hostId, host.bindingId, hello.hostBootId, hello.generation, token])))].map((n) => n.toString(16).padStart(2, "0")).join("");
+          await connection.bindControlIdentity({ sourceId, connectionId });
+          if (next.closed || this.isStale(connection)) throw new ClientProtocolError("device/offline", "连接已结束", { retryable: false });
           const runtime = await adapter.connect({
-            sourceId: "host:" + host.hostId + ":" + host.bindingId,
+            sourceId,
             hostId: host.hostId, bindingId: host.bindingId,
             hostBootId: hello.hostBootId,
-            connectionId: hello.hostBootId + ":" + hello.generation + ":" + token,
+            connectionId,
             generation: hello.generation, deviceId: identity.deviceId,
             authLeaseExpiresAt: Math.min(hello.binding.certificateExpiresAt, hello.binding.authLeaseExpiresAt ?? Number.MAX_SAFE_INTEGER),
           });

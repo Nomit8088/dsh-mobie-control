@@ -61,7 +61,7 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "device"];
+export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "device"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_SESSION_GOAL_GET: "session/goal/get";
 export declare const CAP_SESSION_GOAL_UPDATE: "session/goal/update";
@@ -84,6 +84,8 @@ export declare const DEVICE_CONTROL_LIMITS: {
 };
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export declare const CAP_WORKSPACE_LIST: "workspace/list";
+/** Optional host-wide, explicitly subscribed live notification stream. */
+export declare const CAP_NOTIFICATION_SUBSCRIBE: "notification/subscribe";
 /**
  * Capability bit gating pending-inbox mutation (protocol §5.13).
  *

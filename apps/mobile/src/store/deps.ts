@@ -12,6 +12,7 @@ import type { AppClient, ClientEvents, PairingApi } from "../contracts/client.ts
 import type { ChatReducer } from "../contracts/chat.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { HostStore } from "../contracts/host.ts";
+import type { NotificationRuntime } from "../contracts/notifications.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
 import type { DraftAttachment } from "../attachments/types.ts";
@@ -123,6 +124,8 @@ export interface AppDependencies {
   deviceTools?: DeviceToolsApi;
   /** Phone-owned v2 administration. UI never constructs a second policy engine. */
   deviceControl?: DeviceControlApi;
+  /** Optional phone notification and background-connection supervisor. */
+  notifications?: NotificationRuntime;
   /**
    * On-device assistant (需求③, D3): T0 offline skills + T2 cloud loop over
    * the same skill table. Absent in unit tests.

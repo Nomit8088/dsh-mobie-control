@@ -1,9 +1,10 @@
 # Android App / Cetus
 
-状态：当前维护。源码包 `@dsh-mobile/mobile`，当前产品版本 0.5.2，Android versionCode 7。模块独立 tag 使用 `app/vX.Y.Z`；版本号不代表已发布记录。
+状态：当前维护。源码包 `@dsh-mobile/mobile`，当前产品版本 0.5.3，Android versionCode 8。模块独立 tag 使用 `app/vX.Y.Z`；版本号不代表已发布记录。本轮签名构建、网关上传激活及公网完整下载校验已完成；不创建 tag 或推送 Git，结果见[CHANGELOG](CHANGELOG.md)。[下载 0.5.3 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-8.apk)，[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。
 
-- [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供编辑、取消排队与立即发送；任务卡保留状态清单，全部完成后默认收起，活动与队列共用紧凑入口。
+- [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供编辑、取消排队与立即发送；任务卡保留状态清单，全部完成后默认收起，活动与队列共用紧凑入口；输入区最右侧常驻发送箭头，无内容时置灰，空输入时停止/命令保持独立。
 - 会话目标独立于任务清单，支持按宿主能力暂停/恢复、编辑内容及轮数上限、确认清除；旧宿主只读，管理使用目标 ID/revision 防止多端覆盖。
+- [消息与后台连接](../../docs/app/usage.md)：按电脑独立开启系统消息提醒和后台运行，默认关闭；通知支持主回合结果、审批/提问及手机授权，点击准确导航、简单请求快捷处理，查看/操作手机有持续提示和本地停止。首期依赖 App 进程存活，主会话完成提醒需电脑端 `notification/subscribe` 能力，不含超级岛和 MiPush，小米 15 后台/锁屏表现待真机验收。
 - [开发与构建](../../docs/app/development.md)：Expo、Android、测试及 APK 发布。
 - [手机控制与本地助手](../../docs/app/device-control.md)：按来源进入可搜索的资源列表，在详情配置权限；系统权限与来源授权分开展示。
 - [CHANGELOG](CHANGELOG.md)：App 独立维护的变更记录。

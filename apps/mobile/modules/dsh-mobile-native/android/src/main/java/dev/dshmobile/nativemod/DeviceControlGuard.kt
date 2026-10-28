@@ -33,6 +33,7 @@ internal class DeviceControlGuard(private val now: () -> Long = System::currentT
     if (controlTime(context["deadlineAt"]) <= now()) controlFail("device/permission-expired", "task expired")
     if (context["confirmFinalSubmission"] !is Boolean) controlFail("protocol/args-invalid", "submission policy required")
     if (context["sourceKind"] !in listOf("local", "host")) controlFail("protocol/args-invalid", "sourceKind required")
+    if (context["sourceKind"] == "host") context.controlString("connectionId")
     val previous = previousContexts[task]
     if (previous != null) {
       for (key in listOf("sourceId", "ownerId", "ownerEpoch", "connectionId")) {

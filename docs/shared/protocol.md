@@ -13,6 +13,7 @@
 | 会话、队列、配置、活动与目标 | [methods](../../packages/mobile-protocol/src/methods.ts)、[controls](../../packages/mobile-protocol/src/controls.ts)、[activity](../../packages/mobile-protocol/src/activity.ts)、[goals](../../packages/mobile-protocol/src/goals.ts) | §5–§7；queue/update 使用能力位 session/queue；Goal 读写能力独立 |
 | 手机控制 v2 | [device-control](../../packages/mobile-protocol/src/device-control.ts) | [手机控制](../app/device-control.md)、[原生支持边界](../../apps/mobile/modules/dsh-mobile-native/CONTROL-V2.md) |
 | Gateway 接入与连接 | [HTTP routes](../../packages/gateway/src/routes.ts)、[connect](../../packages/gateway/src/connect.ts)、[router](../../packages/gateway/src/router.ts) | §2.7、§3.2.4、§8 与[网关指南](../gateway/operations.md) |
+| 主会话完成通知 | [notifications](../../packages/mobile-protocol/src/notifications.ts) | §5.15；可选 notification/subscribe，独立于聊天订阅 |
 | APK 更新 | [update](../../packages/mobile-protocol/src/update.ts) | §15 |
 
 ## 0. 标记与范围
@@ -248,7 +249,7 @@ P3（手机 → Gateway → bridge）：先走 Gateway 的 relay 预置握手（
   `bye{4005,"superseded"}` 并关闭；旧连接上的订阅随之结束。
 - 不同手机（不同 `deviceId`/`bindingId`）可同时连接同一 host；pending 交互按「广播给所有在线
   `operator` 设备、第一个答复者结算」处理（§7.5）。
-- 多电脑（多 host）是 App 侧的连接编排问题：同一时刻只连一台（v1），协议不涉及跨 host 路由。
+- 多电脑（多 host）由 App 侧编排：界面仍有一个当前电脑，通知监督器可为其他启用提醒或后台连接的电脑建立独立连接；协议不承载跨 host 路由。当前电脑复用其主业务连接，同一 host/binding 不能因通知另建竞争连接。
 
 ### 2.7 P3：Gateway 中继预置握手（同一 mobile/v1 帧，Gateway 只加路由/鉴权上下文）
 
@@ -595,6 +596,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `req` / `res` | 双向 | ready | §4.2 |
 | `error` | S→C | 任意 | 致命错误，随后 `bye`（RPC 级错误用 `res.ok=false`） |
 | `bye` | 双向 | 关闭 | §2.8 |
+| `notification/event` | S→C | 显式通知订阅 | 主会话实时回合终态，按独立 cursor 去重；旧客户端不被动接收（§5.15） |
 | `event` | S→C | 订阅 | 持久事件（§6.2） |
 | `assistant` | S→C | 订阅 | 临时 assistant 帧（§6.3） |
 | `sub_end` | S→C | 订阅 | 订阅结束及原因（§6.5） |
@@ -794,6 +796,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 
 | mobile/v1 方法 | args | value | 官方映射（`implementation-facts.md`） |
 |---|---|---|---|
+| `notification/subscribe` | `{cursor?:{hostBootId,seq}}` | `{cursor,events,reset}` | 可选同名能力；订阅主会话实时回合终态，恢复事件仅静默对账（§5.15） |
+| `notification/unsubscribe` | `{}` | `{}` | 取消当前连接的通知订阅，不影响聊天订阅 |
 | `host/info` | `{}` | `{host, caps, limits, authEpoch}` | bridge 本地元信息（不涉及 `modelCatalog`；v1 不做模型选择） |
 | `workspace/list`【P3】 | `{}` | `{items:[WorkspaceView], archivedSessionIds, pinnedSessionIds?, defaultWorkspaceId?}` | `ctx.workspaceRegistry.list()` 同步投影（§L6）；**非流式**，每次现读 |
 | `session/list/page` | `{archived?,workspaceId?,query?,cursor?,limit?}` | `{items,hasMore,total,nextCursor?,titlesPending?}` | 条件能力位同名；按工作区过滤、稳定快照分页，默认 50 条，上限 100 条（§5.8.5） |
@@ -1513,6 +1517,26 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 写入 action 为 `{kind:"edit",objective?,maxGoalRounds?}` 或 `{kind:"pause"|"resume"|"clear"}`。编辑至少提供一项；objective 为非空文本，移动通道上限 32000 字符，轮数上限为正安全整数，可低于已开始轮数。编辑保留原阶段和 activation；恢复仅在 active/paused/blocked 且预算有余时由宿主受理。暂停及清除不取消当前回合，clear 返回下一 revision 的 tombstone 并保留会话记录。此扩展不提供 create/complete/block。
 
 读写能力分别按本地服务方法公布，缺少能力时客户端只读。更新要求有效 operator 绑定，并传递界面打开时的目标引用做 CAS；`goal/stale-revision`、`goal/not-found` 与 `goal/invalid-transition` 后刷新权威状态、不自动重放。其他目标错误 `goal/invalid-params`、`goal/unavailable`、`goal/operation-failed` 同样不自动重试。跨主机、连接和会话的在途结果不得影响新范围。
+
+### 5.15 主会话回合结束通知
+
+类型与校验见 [notifications.ts](../../packages/mobile-protocol/src/notifications.ts)，bridge 实现见[通知服务](../../packages/dsh-mobile-bridge/src/notifications.ts)。`notification/subscribe` 为可选能力：客户端确认能力后显式订阅，服务端仅向已协商并订阅的有效连接发新帧。旧 App 不被动接收未知帧；旧 bridge 缺少能力时新 App 关闭完成提醒，既有审批/提问通道不受影响。Gateway 透明转发，不保存会话通知语义。
+
+`notification/subscribe` 接受空对象或上次游标，`notification/unsubscribe` 接受空对象并返回空对象；新连接需重新订阅。游标是 `{hostBootId:string,seq:非负安全整数}`，独立于聊天事件的 `seq`，按电脑/绑定保存。正常订阅与后续实时帧示例：
+
+```json
+{"t":"req","id":"n1","method":"notification/subscribe","args":{"cursor":{"hostBootId":"hb_demo","seq":28}}}
+{"t":"res","id":"n1","ok":true,"value":{"cursor":{"hostBootId":"hb_demo","seq":28},"events":[],"reset":false}}
+{"t":"notification/event","event":{"id":"hb_demo:29","cursor":{"hostBootId":"hb_demo","seq":29},"kind":"session/turn-ended","sessionId":"s_demo","turn":4,"seq":150,"at":1793192400000,"outcome":"succeeded","reason":"completed"}}
+```
+
+事件字段：`id` 为宿主启动代次内稳定身份，`cursor` 为通知流位置；`sessionId`、`turn`、`seq`、`at` 分别是源会话、回合、持久源事件序号及毫秒时间戳；`workspaceId` 可选；`reason` 保留宿主原因字符串。`outcome` 为 `succeeded | failed | error | cancelled | interrupted | unknown`，未知原因不冒充成功。
+
+bridge 只处理宿主实时提交的主会话 `turn/end`，排除子代理、恢复种子以及修复/分叉产生的合成结束；无须扫描历史、订阅每个会话或激活 Agent。`completed` 映射成功，`blocked/max-tokens` 映射失败，`error` 映射错误，用户 `aborted` 映射取消，其他中止映射 interrupted；其他原因保持 unknown。回合结束不等于自动继续目标完成，普通工具失败后仍继续运行不产生回合终止通知。
+
+事件环只保留当前 bridge 进程内最近至多 256 项，不是持久通知历史。正常重连返回游标后的 `events` 供静默恢复，不重新弹出历史完成提醒；首次订阅、启动代次变更或游标已超出事件环（含高于当前序号）时返回 `{cursor:当前游标,events:[],reset:true}`。例如传入旧 `hostBootId` 时应更新基线，不能据空 events 宣称离线期间没有任务完成。负数或非法 cursor 返回 `protocol/args-invalid`，非法事件帧返回 `protocol/bad-frame`。
+
+系统通知投递、可见会话抑制、通知按钮及手机待授权使用 App 运行时策略，审批/回答仍调用原有仲裁接口，手机授权仍进入 ControlService。首期只有 App 进程存活期连接，没有超级岛、厂商推送或进程结束后的送达承诺；用户说明见[App 使用](../app/usage.md)。
 
 ## 6. 订阅、持久事件与 assistant 流
 

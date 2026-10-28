@@ -15,6 +15,7 @@
  */
 import type { AppClient, ClientEvents } from "./contracts/client.ts";
 import { Alert, Linking, Platform } from "react-native";
+import { createNotificationRuntime } from "./native/notification-runtime.ts";
 import * as ExpoCrypto from "expo-crypto";
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge } from "./contracts/update.ts";
@@ -75,6 +76,9 @@ function createEventHub(): { events: ClientEvents; subscribe(handlers: EventList
     }
   };
   const events: ClientEvents = {
+    onNotification: (frame) => dispatch((h) => h.onNotification?.(frame)),
+    onPendingReconciled: (list) => dispatch((h) => h.onPendingReconciled?.(list)),
+    onSessionsReconciled: (items) => dispatch((h) => h.onSessionsReconciled?.(items)),
     onPhase: (phase) => dispatch((h) => h.onPhase?.(phase)),
     onEvent: (frame) => dispatch((h) => h.onEvent?.(frame)),
     onAssistant: (frame) => dispatch((h) => h.onAssistant?.(frame)),
@@ -286,6 +290,28 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     };
   })();
 
+  const notifications = typeof nativeModule.syncBackgroundState === "function" && typeof nativeModule.showNotification === "function"
+    ? createNotificationRuntime({
+      primary: client, subscribePrimary: hub.subscribe, hostStore, storage: settingsStore, control: control.api,
+      createClient(events) {
+        const observer = createAppClient({ transport, crypto, store: settingsStore, events, appVersion, platform: APP_PLATFORM, logger });
+        (observer as AppClient & { deviceControlRuntime: DeviceControlRuntime }).deviceControlRuntime = control.runtime;
+        return observer;
+      },
+      presenter: {
+        syncBackgroundState: (value) => nativeModule.syncBackgroundState(value),
+        notificationPermission: () => nativeModule.notificationPermission(),
+        requestNotificationPermission: () => nativeModule.requestNotificationPermission(),
+        openNotificationSettings: () => nativeModule.openNotificationSettings(),
+        openBackgroundSettings: () => nativeModule.openBackgroundSettings(),
+        showNotification: (value) => nativeModule.showNotification(value),
+        cancelNotification: (id) => nativeModule.cancelNotification(id),
+        drainNotificationActions: () => nativeModule.drainNotificationActions(),
+        ackNotificationActions: (ids) => nativeModule.ackNotificationActions(ids),
+        subscribeActions(listener) { const subscription = nativeModule.addListener("onNotificationAction", listener); return () => subscription.remove(); },
+      },
+    }) : undefined;
+
   let dependencies: AppDependencies;
   const runSelfTest = (options?: AcceptanceOptions): Promise<RunSelfTestRow[]> =>
     runAcceptance(dependencies, options ?? {});
@@ -307,6 +333,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     },
     deviceTools,
     deviceControl: control.api,
+    ...(notifications ? { notifications } : {}),
     // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
       const skillContext = createNativeSkillContext(nativeModule, deviceKernel, deviceExecutor);

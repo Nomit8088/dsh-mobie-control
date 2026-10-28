@@ -26,10 +26,14 @@ $connections = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\native
 $paging = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\DeviceControlPaging.kt'
 $permissionPolicy = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\DevicePermissionPolicy.kt'
 $permissionTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\DevicePermissionPolicyTest.kt'
+$notificationPolicy = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\NotificationActionPolicy.kt'
+$notificationTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\NotificationActionPolicyTest.kt'
 $classes = Join-Path $output 'classes'
-& (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClasspath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $classpath -d $classes $guard $connections $paging $test $permissionPolicy $permissionTest
+& (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClasspath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $classpath -d $classes $guard $connections $paging $test $permissionPolicy $permissionTest $notificationPolicy $notificationTest
 if ($LASTEXITCODE -ne 0) { throw "Native control test compilation failed ($LASTEXITCODE)" }
 & (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.DeviceControlGuardTest
 if ($LASTEXITCODE -ne 0) { throw "Native control fence tests failed ($LASTEXITCODE)" }
 & (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.DevicePermissionPolicyTest
 if ($LASTEXITCODE -ne 0) { throw "Native permission tests failed ($LASTEXITCODE)" }
+& (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.NotificationActionPolicyTest
+if ($LASTEXITCODE -ne 0) { throw "Native notification policy tests failed ($LASTEXITCODE)" }

@@ -39,6 +39,16 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 常规输出在 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建后核对实际 APK 的 versionName/versionCode 和签名，再决定发布。
 
+## 首期通知与后台运行
+
+[通知契约](../../apps/mobile/src/contracts/notifications.ts)隔离界面、运行时策略与 Android 展示；[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)在 bootstrap 接线，复用当前主连接并为其他已启用的电脑管理独立客户端，避免同一配对的主连接与通知连接相互顶替。设置按 `hostId + bindingId` 保存，默认不启用；通知与后台运行开关独立。
+
+用户启用后台连接后，原生前台服务和 Headless JS 定时运行维持进程存活期的心跳、重连与通知操作处理。前台服务使用 `specialUse` 类型，真实用途为用户主动开启的远端电脑连接、待处理交互及手机控制状态；后续商店分发需按当时平台政策重新核对声明和审核要求，不宣称永久保活。服务状态、通知权限与各电脑连接状态分别展示。
+
+通知点击/按钮通过原生操作队列交给同一运行时，校验配对、请求有效期及当前权威状态后处理；导航由 store 在当前连接 ready 后打开，离线时保留目标。App 同步初始 `AppState.currentState` 及后续生命周期；启动先恢复按绑定隔离的持久暂停状态，再决定是否连接当前电脑，避免冷启动短暂复连；读取失败时保留设置页面并显示错误，不自动连接，显式选择/重试也需先成功读取设置。手动断开经运行时持久暂停，普通返回前台不能清除暂停。
+
+主会话完成依赖可选 `notification/subscribe`，其恢复与兼容约定见[共享协议 §5.15](../shared/protocol.md)；没有能力的电脑继续使用审批/提问通道。系统通知和手机控制提示需要原生构建，JS 导出无法验证服务、通知按钮、跨 App 提示、锁屏及系统设置返回行为。小米 15、Doze、切网、省电限制、通知渠道被关闭和 App 被回收的实际表现仍需真机验收。首期没有超级岛、MiPush 或进程死亡后的独立推送。
+
 ## 版本源与构建号
 
 App 的 package.json、app.json `expo.version` 与 `APP_VERSION_FALLBACK` 同步；Android 安装版本最终由 APK 决定。versionCode 每次发布新 APK 递增。用版本工具预览/更新，避免手改遗漏：

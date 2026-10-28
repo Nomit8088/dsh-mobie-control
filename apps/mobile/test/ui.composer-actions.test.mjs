@@ -86,8 +86,14 @@ for (const [actionKind, actionLabel, expectedIcon] of [
       const action = byLabel(tree, actionLabel);
       assert.deepEqual(icons(action), [expectedIcon]);
       assert.equal(action.props.disabled, false);
-      assert.equal(buttons(tree).length, 2, "empty composer only has attachment and explicit action buttons");
-      assert.equal(buttons(tree).some(node => /发送|语音|录音|麦克风/.test(node.props.accessibilityLabel)), false);
+      assert.equal(buttons(tree).length, 3, "empty composer keeps separate attachment, action and send buttons");
+      const send = byLabel(tree, "发送指令");
+      assert.deepEqual(icons(send), ["ArrowUpIcon"]);
+      assert.equal(send.props.disabled, true);
+      assert.equal(send.props.onPress, undefined);
+      assert.equal(send.props.onLongPress, undefined);
+      assert.equal(send.props.accessibilityHint, "输入消息或添加附件后即可发送");
+      assert.equal(buttons(tree).some(node => /语音|录音|麦克风/.test(node.props.accessibilityLabel)), false);
       assert.deepEqual(calls, [], "rendering does not trigger an action");
       action.props.onPress();
       assert.deepEqual(calls, [["action"]]);
@@ -104,8 +110,34 @@ test("the default empty action is controls; explicit canSend=false keeps draft i
   assert.deepEqual(icons(byLabel(render(), "快捷控制")), ["SlidersIcon"]);
   const tree = render({ value: "尚不可发送的草稿", canSend: false, actionKind: "commands", actionLabel: "打开会话命令" });
   assert.deepEqual(icons(byLabel(tree, "打开会话命令")), ["SlashIcon"]);
-  assert.equal(buttons(tree).some(node => node.props.accessibilityLabel === "发送指令"), false);
+  assert.equal(byLabel(tree, "发送指令").props.disabled, true);
+  assert.equal(byLabel(tree, "发送指令").props.onPress, undefined);
   assert.deepEqual(calls, []);
+});
+
+test("send stays last and changes from disabled to enabled without replacing the action", () => {
+  for (const scheme of ["dark", "light"]) {
+    const { calls, render } = fixture(scheme);
+    for (const patch of [{}, { value: " \n " }, { value: "", canSend: true }, { value: "draft", disabled: true }]) {
+      const tree = render(patch);
+      const send = byLabel(tree, "发送指令");
+      assert.equal(buttons(tree).at(-1), send);
+      assert.equal(send.props.disabled, true);
+      assert.equal(send.props.onPress, undefined);
+      const style = send.props.style({ pressed: false });
+      assert.ok(style.minWidth >= 44 && style.minHeight >= 44);
+      assert.ok(style.opacity < 1);
+    }
+    const typed = render({ value: "继续" });
+    const send = byLabel(typed, "发送指令");
+    assert.equal(buttons(typed).at(-1), send);
+    assert.equal(send.props.disabled, false);
+    send.props.onPress();
+    assert.deepEqual(calls, [["send"]]);
+    const cleared = byLabel(render({ value: "" }), "发送指令");
+    assert.equal(cleared.props.disabled, true);
+    assert.deepEqual(icons(cleared), ["ArrowUpIcon"]);
+  }
 });
 
 test("actionDisabled and actionBusy independently expose unavailable and stopping states", () => {

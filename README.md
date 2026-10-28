@@ -9,10 +9,10 @@
 | 模块 | 源码与开发入口 | 当前源码版本 | Tag 规则 | 当前文档 |
 | --- | --- | --- | --- | --- |
 | DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.1.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
-| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.5.2 / Android versionCode 7 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
+| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.5.3 / Android versionCode 8 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
-表中是仓库版本基线，发布记录以对应模块 tag 和变更记录为准。新增功能不要求三个版本同步递增。
+表中是仓库版本基线，发布记录以对应模块 tag 和变更记录为准。新增功能不要求三个版本同步递增。App 0.5.3 / versionCode 8 已完成签名构建、网关上传激活及公网完整下载校验；bridge 和 Gateway 版本保持不变，不创建 tag 或推送 Git，进度见[App 变更记录](apps/mobile/CHANGELOG.md)。
 
 ## 架构
 
@@ -22,7 +22,7 @@ LAN：     App ── pinned HTTPS/WSS ── bridge ── DSH sessionControlle
 手机能力：本地助手 / 远端 DSH ── 手机统一权限服务 ── Android 原生模块
 ```
 
-Gateway 使用 Node.js + SQLite。当前中继可读取业务帧，E2EE 与小米推送列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
+Gateway 使用 Node.js + SQLite。当前中继可读取业务帧；App 已有按电脑开启的首期系统通知与进程存活期后台连接，目标 ROM 待设备验收，E2EE、厂商独立推送和超级岛仍列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
 
 ## 开发与验证
 
@@ -53,7 +53,7 @@ App 的 APK 构建见[开发指南](docs/app/development.md)。根 `pnpm typeche
 pnpm release:version bridge 0.2.0
 
 # App 同时指定递增的 Android 构建号
-pnpm release:version app 0.6.0 --android-version-code 8
+pnpm release:version app 0.6.0 --android-version-code 9
 
 # 在版本变更完成、验证并提交后的干净工作区检查发布目标
 pnpm release:prepare bridge

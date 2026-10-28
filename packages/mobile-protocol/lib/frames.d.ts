@@ -5,6 +5,7 @@
 import { PROTOCOL_VERSION, type Limits } from "./constants.ts";
 import { type WireError } from "./errors.ts";
 import { type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
+import type { NotificationEventFrame } from "./notifications.ts";
 export type TransportKind = "lan" | "relay";
 export interface HostInfo {
     hostId: string;
@@ -286,7 +287,7 @@ export interface DeviceToolProgressFrame {
     total?: number;
 }
 export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
-export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
+export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | NotificationEventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
 export declare function encodeFrame(frame: OutboundFrame | InboundFrame): string;
 export declare function frameByteLength(text: string): number;
 /** Parse and validate one inbound client frame. */

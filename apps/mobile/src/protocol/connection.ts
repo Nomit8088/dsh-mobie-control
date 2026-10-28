@@ -21,6 +21,9 @@
  *   - logs never contain tokens, pair codes, signatures or private keys.
  */
 import {
+  CAP_NOTIFICATION_SUBSCRIBE,
+  parseNotificationEventFrame,
+  type NotificationEventFrame,
   DEFAULT_LIMITS,
   CAP_DEVICE_CONTROL_V2,
   parseDeviceControlRequest,
@@ -157,6 +160,7 @@ export interface ConnectionCallbacks {
   onEvent?: (frame: EventFrame) => void;
   onAssistant?: (frame: AssistantFrame) => void;
   onSubEnd?: (frame: SubEndFrame) => void;
+  onNotification?: (frame: NotificationEventFrame) => void;
   onApproval?: (frame: ApprovalRequestFrame) => void;
   onQuestion?: (frame: QuestionRequestFrame) => void;
   onInteractionClosed?: (frame: InteractionClosedFrame) => void;
@@ -211,6 +215,7 @@ export interface ConnectionOptions {
 
 /** Server→client frames; kept in one union for the onFrame tap. */
 export type ServerFrame =
+  | NotificationEventFrame
   | ChallengeFrame
   | RelayChallengeFrame
   | RelayHelloOkFrame
@@ -374,6 +379,12 @@ export class ProtocolConnection {
   }
 
   // ---- public read-only surface (contracts/client.ts MobileConnection) ----
+
+  async bindControlIdentity(identity: { connectionId: string; sourceId: string }): Promise<void> {
+    if (this.state !== "ready" || !this.socket) throw new ClientProtocolError("device/offline", "控制连接已结束", { retryable: false });
+    if (this.transport.kind === "android" && !this.socket.bindControlIdentity) throw new ClientProtocolError("device/version-unsupported", "请更新手机 App 以安全绑定控制连接", { retryable: false });
+    await this.socket.bindControlIdentity?.(identity);
+  }
 
   get hello(): HelloOkFrame | undefined {
     return this.helloOk;
@@ -559,6 +570,12 @@ export class ProtocolConnection {
         return;
       case "sub_end":
         this.handleSubEnd(frame);
+        return;
+      case "notification/event":
+        if (this.state === "ready" && this.negotiatedCaps.includes(CAP_NOTIFICATION_SUBSCRIBE)) {
+          try { this.callbacks.onNotification?.(parseNotificationEventFrame(frame)); }
+          catch { this.log("ignoring invalid notification event"); }
+        }
         return;
       case "approval/request":
         this.handleInteractionFrame("approval", frame.pendingId, frame, () => this.callbacks.onApproval?.(frame));

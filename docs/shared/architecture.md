@@ -51,6 +51,16 @@ App / AppNavigator / screens / UI
 
 手机控制 v2 将本地助手与各 `hostId + bindingId` 区分为来源，任务绑定 owner/origin、连接和 generation。手机端[ControlService](../../apps/mobile/src/device/control-service.ts)为授权与任务权威，原生层执行前继续检查，SQLite 操作账本用于派发记录。详见[手机控制](../app/device-control.md)。
 
+## 消息提醒与后台连接
+
+App 的[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)负责按 `hostId + bindingId` 持久保存独立的消息/后台开关、连接编排、去重和快捷操作；[通知契约](../../apps/mobile/src/contracts/notifications.ts)供 store 与界面调用。当前正在查看的电脑复用主 AppClient，其他启用提醒或后台连接的电脑使用独立客户端；每个绑定仍只保留一个实际业务连接，不把通知层变成第二个授权权威。
+
+用户启用后台运行后，Android 前台服务和 Headless JS 维持 App 进程存活期的连接、心跳及重连，服务通知显示当前运行状态。未启用后台的连接在退后台时停止，返回前台可恢复；手动断开记录持久暂停，只有显式连接/重试解除。原生通知点击和按钮进入操作队列，运行时复核来源和最新请求，store 保留离线导航目标并在连接 ready 后打开。
+
+bridge 的[主会话通知服务](../../packages/dsh-mobile-bridge/src/notifications.ts)观察宿主实时持久事件，只把主会话 `turn/end` 转成可选 `notification/event`，不依赖打开聊天页，不扫描历史或激活 Agent。进程内有界事件环用于重连静默对账；首次订阅、主机启动代次变化和游标越界建立新基线。Gateway 继续透明路由，不持有通知业务状态。详见[协议 §5.15](protocol.md)。
+
+系统通知、控制中原生持续提示及本地停止是独立展示与执行边界；App 被系统结束后没有独立消息通道保证送达。超级岛和厂商推送尚未接入，具体 Android/ROM 后台表现需设备验收。
+
 ## 文件与更新
 
 - App → 主机附件：分片上传 `attachment/*`，bridge 转换为 DSH image part 或文件 receipt 后发送。

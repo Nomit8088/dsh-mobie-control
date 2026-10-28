@@ -42,9 +42,9 @@ export function CodexComposer({
   sendLabel?: string;
 }) {
   const colors = useCodexColors();
-  const canSendNow = canSend ?? (value.trim().length > 0 || hasAttachments);
+  const canSendNow = (value.trim().length > 0 || hasAttachments) && canSend !== false;
   const sendBusy = sending === true || attachmentsBusy;
-  const sendDisabled = sendBusy || disabled === true;
+  const sendDisabled = !canSendNow || sendBusy || disabled === true;
   const blockStyle = { marginHorizontal: -metrics.space.lg, backgroundColor: colors.bg };
   const { height: windowHeight } = useWindowDimensions();
   const maxInputHeight = composerInputMaxHeight(windowHeight);
@@ -91,22 +91,23 @@ export function CodexComposer({
         alignItems: "center", justifyContent: "center", opacity: sendDisabled ? 0.45 : pressed ? 0.65 : 1 })}>
       <SlidersIcon size={16} color={colors.textSecondary} />
     </Pressable> : null}
-    {canSendNow ? <Pressable accessibilityRole="button" accessibilityLabel={sendBusy ? "正在发送" : sendLabel}
-      accessibilityHint={onSendLongPress ? "长按选择发送模式" : undefined}
-      accessibilityState={{ busy: sendBusy, disabled: sendDisabled }} onPress={onSend} onLongPress={onSendLongPress}
-      delayLongPress={350} disabled={sendDisabled} hitSlop={6}
-      style={({ pressed }) => ({ minWidth: 44, minHeight: 44, borderRadius: 22,
-        backgroundColor: colors.text, alignItems: "center", justifyContent: "center",
-        opacity: sendDisabled ? 0.5 : pressed ? 0.8 : 1 })}>
-      {sendBusy ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={17} color={colors.invert} />}
-    </Pressable> : <Pressable accessibilityRole="button" accessibilityLabel={actionLabel}
-      accessibilityState={{ disabled: actionDisabled, busy: actionBusy }} disabled={actionDisabled} onPress={onAction} hitSlop={6}
+    {!canSendNow ? <Pressable accessibilityRole="button" accessibilityLabel={actionLabel}
+      accessibilityState={{ disabled: actionDisabled, busy: actionBusy }} disabled={actionDisabled} onPress={onAction}
       style={({ pressed }) => ({ minWidth: 44, minHeight: 44, borderRadius: 22,
         alignItems: "center", justifyContent: "center", opacity: actionDisabled ? 0.45 : pressed ? 0.6 : 1 })}>
       {actionBusy ? <ActivityIndicator size="small" color={colors.textSecondary} /> : actionKind === "stop"
         ? <StopIcon size={16} color={colors.text} /> : actionKind === "commands"
           ? <SlashIcon color={colors.text} /> : <SlidersIcon color={colors.text} />}
-    </Pressable>}
+    </Pressable> : null}
+    <Pressable accessibilityRole="button" accessibilityLabel={sendBusy ? "正在发送" : sendLabel}
+      accessibilityHint={!canSendNow ? "输入消息或添加附件后即可发送" : onSendLongPress ? "长按选择发送模式" : undefined}
+      accessibilityState={{ busy: sendBusy, disabled: sendDisabled }} onPress={sendDisabled ? undefined : onSend} onLongPress={sendDisabled ? undefined : onSendLongPress}
+      delayLongPress={350} disabled={sendDisabled}
+      style={({ pressed }) => ({ minWidth: 44, minHeight: 44, borderRadius: 22,
+        backgroundColor: colors.text, alignItems: "center", justifyContent: "center",
+        opacity: sendDisabled ? 0.5 : pressed ? 0.8 : 1 })}>
+      {sendBusy ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={17} color={colors.invert} />}
+    </Pressable>
   </View>;
   return <View pointerEvents="box-none" onLayout={(event) => onHeightChange?.(event.nativeEvent.layout.height + metrics.space.lg)}
     style={{ position: "absolute", left: 0, right: 0, bottom: 0,

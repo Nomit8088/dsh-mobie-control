@@ -68,6 +68,7 @@ import {
   type QueuedMessageView,
   type SessionQueueView,
 } from "../chat/queue.ts";
+import type { HostNotificationPreferences, NotificationDestination, NotificationRuntimeSnapshot } from "../contracts/notifications.ts";
 import type { ClientEvents } from "../contracts/client.ts";
 import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
 import type { AppDependencies, RunSelfTestRow, SelfTestOptions, SelfTestStep } from "./deps.ts";
@@ -276,6 +277,8 @@ export interface AppState extends SessionActivityState, SessionGoalState {
   bootError?: string;
   routes: ScreenRoute[];
 
+  notifications: NotificationRuntimeSnapshot;
+  notificationSettingsBusy: string[];
   hosts: HostRow[];
   currentHostId: string | null;
   phase: ConnectionPhase;
@@ -466,6 +469,10 @@ export interface AppActions extends SessionActivityActions, SessionGoalActions {
   showToast(text: string, tone?: ToastState["tone"], options?: { log?: string }): void;
   dismissToast(): void;
 
+  setHostNotificationPreferences(hostId: string, patch: Partial<HostNotificationPreferences>): Promise<boolean>;
+  requestNotificationPermission(): Promise<boolean>;
+  openBackgroundSettings(): Promise<void>;
+  openNotificationSettings(): Promise<void>;
   refreshHosts(): Promise<void>;
   selectHost(hostId: string): Promise<void>;
   connectCurrentHost(): Promise<void>;
@@ -621,6 +628,8 @@ const INITIAL_STATE: AppState = {
   ...INITIAL_ACTIVITY,
   ready: false,
   routes: [{ name: "hosts" }],
+  notifications: { supported: false, permissionGranted: false, backgroundRunning: false, hosts: [] },
+  notificationSettingsBusy: [],
   hosts: [],
   currentHostId: null,
   phase: { kind: "offline" },
@@ -749,12 +758,144 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
    */
   let pendingScopeBootId: string | null = null;
 
-  const store = createStore<AppStore>((set, get) => {
+  const store = createStore<AppStore>((set, get, api) => {
     // -- internal helpers -------------------------------------------------
 
     type ControlScope = { hostId: string; generation: number; epoch: number };
     let disposed = false;
     let appForeground = true;
+    let notificationsStarted = false;
+    let notificationStart: Promise<boolean> | null = null;
+    let notificationNavigationReady = false;
+    let notificationUnsubscribe: (() => void) | null = null;
+    let notificationNavigationUnsubscribe: (() => void) | null = null;
+    let notificationStoreUnsubscribe: (() => void) | null = null;
+    let notificationTarget: NotificationDestination | null = null;
+    let notificationNavigating = false;
+    const suspendedHosts = new Set<string>();
+
+    function updateNotificationSnapshot(): void {
+      if (!disposed && deps.notifications !== undefined) set({ notifications: deps.notifications.snapshot() });
+    }
+
+    function notificationFailure(error: unknown): void {
+      if (!disposed) set({ notifications: { ...get().notifications, error: describeError(error) } });
+    }
+
+    async function refreshNotificationHosts(): Promise<void> {
+      if (disposed || !notificationsStarted || deps.notifications === undefined) return;
+      try {
+        await deps.notifications.refreshHosts();
+        updateNotificationSnapshot();
+      } catch (error) { notificationFailure(error); }
+    }
+
+    function validNotificationHost(target: NotificationDestination): HostRow | undefined {
+      if (target.hostId === undefined || target.bindingId === undefined) return undefined;
+      return get().hosts.find((row) => !row.revoked && row.binding.hostId === target.hostId && row.binding.bindingId === target.bindingId);
+    }
+
+    async function drainNotificationNavigation(): Promise<void> {
+      if (disposed || !notificationNavigationReady || notificationNavigating || notificationTarget === null || !get().ready || !appForeground) return;
+      notificationNavigating = true;
+      const target = notificationTarget;
+      try {
+        if (target.screen === "device_control" && target.hostId === undefined && target.bindingId === undefined) {
+          notificationTarget = null;
+          get().navigate({ name: "device_control" });
+          return;
+        }
+        if (validNotificationHost(target) === undefined) {
+          notificationTarget = null;
+          get().showToast("该提醒的电脑配对已失效，请重新配对后查看", "warn");
+          return;
+        }
+        if (target.screen === "device_control" || target.screen === "host_detail") {
+          notificationTarget = null;
+          get().navigate(target.screen === "device_control" ? { name: "device_control" } : { name: "host_detail", hostId: target.hostId! });
+          return;
+        }
+        if (get().currentHostId !== target.hostId || get().phase.kind !== "ready") {
+          await get().selectHost(target.hostId!);
+        }
+        if (disposed || notificationTarget !== target) return;
+        if (validNotificationHost(target) === undefined) {
+          notificationTarget = null;
+          get().showToast("该提醒的电脑配对已失效，请重新配对后查看", "warn");
+          return;
+        }
+        // Keep an offline target until a later ready phase; never infer its result.
+        if (get().currentHostId !== target.hostId || get().phase.kind !== "ready") {
+          get().showToast("暂时无法连接这台电脑，连接恢复后会打开该提醒", "info");
+          return;
+        }
+        if (target.sessionId !== undefined) {
+          await get().openSession(target.sessionId);
+          if (disposed || notificationTarget !== target) return;
+          if (get().phase.kind !== "ready") return;
+          notificationTarget = null;
+          if (get().activeSessionId !== target.sessionId) {
+            get().navigate(target.screen === "pending" ? { name: "pending" } : { name: "sessions" });
+          }
+        } else {
+          notificationTarget = null;
+          get().navigate(target.screen === "pending" ? { name: "pending" } : { name: "sessions" });
+        }
+      } catch (error) {
+        if (!disposed) get().showToast(`暂时无法打开提醒：${describeError(error)}`, "warn");
+      } finally {
+        notificationNavigating = false;
+        if (!disposed && notificationTarget !== null && notificationTarget !== target) void drainNotificationNavigation();
+      }
+    }
+
+    function syncVisibleNotificationSession(): void {
+      if (disposed || deps.notifications === undefined) return;
+      const state = get();
+      const route = state.routes[state.routes.length - 1];
+      const visible = route?.name === "chat" && state.activeSessionId === route.sessionId;
+      deps.notifications.setVisibleSession(visible ? state.currentHostId : null, visible ? route.sessionId : route?.name === "device_control" ? "@device_control" : null);
+    }
+
+    async function startNotifications(): Promise<boolean> {
+      if (notificationStart !== null) return notificationStart;
+      notificationStart = initializeNotifications();
+      try { return await notificationStart; }
+      finally { notificationStart = null; }
+    }
+
+    async function initializeNotifications(): Promise<boolean> {
+      if (disposed) return false;
+      if (deps.notifications === undefined || notificationsStarted) return true;
+      notificationsStarted = true;
+      notificationUnsubscribe = deps.notifications.subscribe(updateNotificationSnapshot);
+      notificationNavigationUnsubscribe = deps.notifications.subscribeNavigation((target) => {
+        notificationTarget = { ...target };
+        void drainNotificationNavigation();
+      });
+      notificationStoreUnsubscribe = api.subscribe((state, previous) => {
+        if (state.routes !== previous.routes || state.currentHostId !== previous.currentHostId || state.activeSessionId !== previous.activeSessionId) syncVisibleNotificationSession();
+        if ((state.phase !== previous.phase && state.phase.kind === "ready") || state.hosts !== previous.hosts) void drainNotificationNavigation();
+      });
+      try {
+        deps.notifications.setForeground(appForeground);
+        syncVisibleNotificationSession();
+        await deps.notifications.start();
+        await refreshNotificationHosts();
+        updateNotificationSnapshot();
+        return true;
+      } catch (error) {
+        notificationFailure(error);
+        notificationsStarted = false;
+        notificationUnsubscribe?.();
+        notificationNavigationUnsubscribe?.();
+        notificationStoreUnsubscribe?.();
+        notificationUnsubscribe = notificationNavigationUnsubscribe = notificationStoreUnsubscribe = null;
+        // Unknown persisted connection preferences must never be treated as permission to reconnect.
+        return false;
+      }
+    }
+
     let updateOperation = false;
     let updateRevision = 0;
     let updateUnsubscribe: (() => void) | null = null;
@@ -1487,6 +1628,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         reconnecting: false,
         lastConnectError: undefined,
       });
+      await refreshNotificationHosts();
       get().showToast("授权已被电脑吊销，请重新配对（本机凭据已清除）", "error");
       refreshAttachmentSurface();
       refreshOrganizationSurface();
@@ -1684,6 +1826,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     async function connectHostInternal(binding: HostBinding): Promise<boolean> {
+      if (!await startNotifications()) {
+        get().showToast("无法读取消息与连接设置，暂未连接电脑，请重试", "warn");
+        return false;
+      }
+      notificationNavigationReady = true;
       revokeHandled = false;
       set({ lastConnectError: undefined });
       try {
@@ -2023,12 +2170,19 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             ready: true,
             bootError: undefined,
           });
-          if (currentHostId !== null) {
-            const binding = bindings.find((candidate) => candidate.hostId === currentHostId);
-            if (binding !== undefined) await connectHostInternal(binding);
-          } else {
+          // Restore persisted pauses before opening any main business connection.
+          const notificationReady = await startNotifications();
+          const binding = bindings.find((candidate) => candidate.hostId === currentHostId);
+          const suspended = binding !== undefined && get().notifications.hosts.some((host) => host.hostId === binding.hostId && host.bindingId === binding.bindingId && host.suspended);
+          if (binding !== undefined && notificationReady && !suspended) await connectHostInternal(binding);
+          else {
+            if (binding !== undefined) suspendedHosts.add(binding.hostId);
             set({ phase: { kind: "offline" }, phaseReceivedAt: now() });
           }
+          if (!notificationReady) set({ lastConnectError: "无法读取消息与连接设置，请点击重试连接" });
+          await refreshNotificationHosts();
+          notificationNavigationReady = notificationReady;
+          void drainNotificationNavigation();
           void get().refreshGatewayPresence();
         } catch (error) {
           set({ ready: true, bootError: describeError(error), phase: { kind: "offline" }, phaseReceivedAt: now() });
@@ -2037,6 +2191,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       dispose() {
         disposed = true;
+        notificationTarget = null;
+        notificationUnsubscribe?.();
+        notificationNavigationUnsubscribe?.();
+        notificationStoreUnsubscribe?.();
+        notificationUnsubscribe = notificationNavigationUnsubscribe = notificationStoreUnsubscribe = null;
+        deps.notifications?.dispose();
         updateUnsubscribe?.();
         updateUnsubscribe = null;
         clearControls();
@@ -2124,6 +2284,49 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         set({ toast: undefined });
       },
 
+      async setHostNotificationPreferences(hostId, patch) {
+        const runtime = deps.notifications;
+        const row = get().hosts.find((item) => item.binding.hostId === hostId && !item.revoked);
+        if (runtime === undefined || !get().notifications.supported || row === undefined || get().notificationSettingsBusy.includes(hostId)) return false;
+        set({ notificationSettingsBusy: [...get().notificationSettingsBusy, hostId] });
+        try {
+          await runtime.setHostPreferences(hostId, patch);
+          updateNotificationSnapshot();
+          return true;
+        } catch (error) {
+          notificationFailure(error);
+          get().showToast(`保存提醒设置失败：${describeError(error)}`, "error");
+          return false;
+        } finally {
+          if (!disposed) set({ notificationSettingsBusy: get().notificationSettingsBusy.filter((id) => id !== hostId) });
+        }
+      },
+
+      async requestNotificationPermission() {
+        if (deps.notifications === undefined) return false;
+        try {
+          const granted = await deps.notifications.requestPermission();
+          updateNotificationSnapshot();
+          if (!granted) get().showToast("尚未允许通知，可在系统设置中开启", "warn");
+          return granted;
+        } catch (error) { notificationFailure(error); return false; }
+      },
+
+      async openBackgroundSettings() {
+        const open = deps.notifications?.openBackgroundSettings;
+        if (open === undefined) {
+          get().showToast("当前版本无法直接打开后台设置，请从系统应用设置进入", "warn");
+          return;
+        }
+        try { await open.call(deps.notifications); }
+        catch (error) { get().showToast(`无法打开后台设置：${describeError(error)}`, "warn"); }
+      },
+
+      async openNotificationSettings() {
+        try { await deps.notifications?.openSettings(); }
+        catch (error) { get().showToast(`无法打开通知设置：${describeError(error)}`, "warn"); }
+      },
+
       async refreshHosts() {
         try {
           const bindings = await deps.hostStore.list();
@@ -2142,16 +2345,30 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             }),
             currentHostId,
           });
+          await refreshNotificationHosts();
         } catch (error) {
           get().showToast(`读取电脑列表失败：${describeError(error)}`, "error");
         }
       },
 
       async selectHost(hostId) {
+        if (!await startNotifications()) {
+          get().showToast("无法读取消息与连接设置，暂未连接电脑，请重试", "warn");
+          return;
+        }
+        notificationNavigationReady = true;
         const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
         if (row === undefined) return;
         if (row.revoked) {
           get().showToast("这台电脑的授权已被吊销，请重新配对", "warn");
+          return;
+        }
+        if (!notificationNavigating && notificationTarget?.hostId !== hostId) notificationTarget = null;
+        suspendedHosts.delete(hostId);
+        try { await deps.notifications?.resumeHost(hostId); }
+        catch (error) {
+          notificationFailure(error);
+          get().showToast("无法恢复这台电脑的连接设置，请重试", "warn");
           return;
         }
         if (get().currentHostId === hostId && get().phase.kind === "ready") {
@@ -2231,6 +2448,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // survive the failure.
         await deps.deliverablePreview?.cache.clearAll().catch(() => undefined);
         set({ hosts: get().hosts.filter((candidate) => candidate.binding.hostId !== hostId) });
+        if (notificationTarget?.hostId === hostId) notificationTarget = null;
+        suspendedHosts.delete(hostId);
+        await refreshNotificationHosts();
         get().showToast(`已忘记「${row.binding.hostName}」的本机凭据`, "success");
       },
 
@@ -2261,6 +2481,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             candidate.binding.hostId === hostId ? { ...candidate, binding: nextBinding } : candidate,
           ),
         });
+        await refreshNotificationHosts();
         get().showToast(`电脑名称已修改为「${trimmed}」`, "success");
         return true;
       },
@@ -2327,6 +2548,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           }
           void get().connectCurrentHost();
         }
+        await refreshNotificationHosts();
         get().showToast(transport === "relay" ? "已改为优先走网关中继" : "已改为优先走局域网", "success");
         return true;
       },
@@ -2376,6 +2598,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           ),
         });
         void get().refreshGatewayPresence();
+        await refreshNotificationHosts();
         get().showToast("已保存网关端点", "success");
         return true;
       },
@@ -2587,6 +2810,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             phase: { kind: "connecting", attempt: 1 },
             phaseReceivedAt: now(),
           });
+          await refreshNotificationHosts();
           get().showToast(`已配对「${outcome.host.hostName}」`, "success");
           try {
             await deps.client.connectHost(outcome.host);
@@ -3487,29 +3711,53 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       setForeground(foreground) {
         appForeground = foreground;
         deps.client.setForeground(foreground);
+        deps.notifications?.setForeground(foreground);
         if (foreground) {
           void restoreUpdateDownload();
           void get().refreshGatewayPresence();
-          // A resumed app must not sit in an offline banner: ask the client for
-          // an immediate attempt, or connect if we never had a live socket.
-          if (get().phase.kind === "offline" && get().currentHostId !== null) {
-            void get().connectCurrentHost();
-          } else {
-            deps.client.retryNow();
-          }
+          void refreshNotificationHosts();
+          const hostId = get().currentHostId;
+          const suspended = hostId !== null && (suspendedHosts.has(hostId) || get().notifications.hosts.some((host) => host.hostId === hostId && host.suspended));
+          // retryNow preserves the client's explicit stop flag; connectHost would reset it.
+          if (!suspended) deps.client.retryNow();
+          void drainNotificationNavigation();
         }
       },
 
       retryNow() {
-        if (get().phase.kind === "offline" && get().currentHostId !== null) {
-          void get().connectCurrentHost();
-        } else {
-          deps.client.retryNow();
-          get().showToast("正在立即重试连接…", "info");
-        }
+        const hostId = get().currentHostId;
+        if (hostId === null) return;
+        suspendedHosts.delete(hostId);
+        void (async () => {
+          if (!await startNotifications()) {
+            get().showToast("无法读取消息与连接设置，暂未连接电脑，请重试", "warn");
+            return;
+          }
+          notificationNavigationReady = true;
+          try { await deps.notifications?.resumeHost(hostId); }
+          catch (error) {
+            notificationFailure(error);
+            get().showToast("无法恢复这台电脑的连接设置，请重试", "warn");
+            return;
+          }
+          if (disposed || get().currentHostId !== hostId) return;
+          if (get().phase.kind === "offline") await get().connectCurrentHost();
+          else {
+            deps.client.retryNow();
+            get().showToast("正在立即重试连接…", "info");
+          }
+        })();
       },
 
       async disconnect() {
+        const hostId = get().currentHostId;
+        if (hostId !== null) {
+          suspendedHosts.add(hostId);
+          notificationTarget = null;
+          try { await deps.notifications?.suspendHost(hostId); }
+          catch (error) { notificationFailure(error); }
+          updateNotificationSnapshot();
+        }
         detachReducer();
         set({
           activeSessionId: null,
@@ -3518,7 +3766,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           chatSubId: null,
           pairing: { phase: "idle" },
         });
-        await deps.client.disconnect({ reason: "user" }).catch(() => undefined);
+        await deps.client.disconnect({ reason: "user", stopReconnect: true }).catch(() => undefined);
         refreshAttachmentSurface();
         get().showToast("已断开连接，自动重连已停止", "info");
       },

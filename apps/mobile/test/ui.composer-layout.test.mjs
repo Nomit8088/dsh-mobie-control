@@ -380,9 +380,9 @@ test("Enter no longer sends; the send button is the only send affordance", () =>
   // a multi-line input and would fire on top of the newline.
   assert.doesNotMatch(composerSource, /onSubmitEditing=\{onSend\}/);
   // The send Pressable still calls onSend, and long-press still opens the sheet.
-  const sendBlock = composerSource.slice(composerSource.indexOf("onPress={onSend}"));
+  const sendBlock = composerSource.slice(composerSource.indexOf("onPress={sendDisabled ? undefined : onSend}"));
   assert.ok(sendBlock.length > 0, "the send button is wired to onSend");
-  assert.match(sendBlock, /onLongPress=\{onSendLongPress\}/, "long-press (send-mode sheet) still works");
+  assert.match(sendBlock, /onLongPress=\{sendDisabled \? undefined : onSendLongPress\}/, "enabled long-press (send-mode sheet) still works");
   assert.match(sendBlock, /disabled=\{sendDisabled\}/, "in-flight sends still disable the button");
 });
 

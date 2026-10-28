@@ -13,6 +13,8 @@ import { encodePairingUri } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
 import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDATE } from "@dsh-mobile/protocol";
+import { NotificationService } from "./notifications.js";
+import { CAP_NOTIFICATION_SUBSCRIBE, parseNotificationSubscribeArgs } from "@dsh-mobile/protocol";
 import { GoalService } from "./goals.js";
 import { ActivityService } from "./activity.js";
 import { AdminServer } from "./admin.js";
@@ -323,6 +325,7 @@ export class Bridge {
     files;
     deviceTools;
     deviceControl;
+    notifications;
     owner;
     pending;
     workspaces;
@@ -423,6 +426,23 @@ export class Bridge {
             log: (level, message) => this.log(level, message),
         });
         this.workspaces = workspaces;
+        if (typeof this.ctx.on === "function") {
+            const notifications = new NotificationService({
+                hostBootId: this.hostBootId,
+                authorize: (sink) => {
+                    const connection = sink;
+                    const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
+                        now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt,
+                    });
+                    return authorization.ok && authorization.binding.role === "operator" && authorization.binding.deviceId === connection.deviceId && authorization.binding.certificateExpiresAt > Date.now();
+                },
+                ...(workspaces.available ? { workspaceIdForSession: (id) => workspaces.workspaceIdFor(id) } : {}),
+            });
+            this.notifications = notifications;
+            // Public live append event, with its actual two-argument signature. No
+            // history/follow scan and no dependency on the phone's selected session.
+            this.ctx.on("session/event", ((session, event) => notifications.onSessionEvent(session, event)));
+        }
         this.controls = new ControlSettingsService(this.ctx, this.ctx.sessionController);
         this.commandCatalog = new CommandCatalogService(this.ctx, this.ctx.sessionController);
         if (workspaces.available) {
@@ -661,6 +681,7 @@ export class Bridge {
             onRequest: (connection, frame) => this.handleRequest(connection, frame),
             onClose: (connection, code, reason) => {
                 this.deviceControl?.disconnect(connection.id);
+                this.notifications?.unsubscribe(connection.id);
                 sessions.closeConnection(connection.id);
                 this.files?.releaseConnection(connection.id);
                 this.deviceTools?.clearConnection(connection.id);
@@ -934,6 +955,23 @@ export class Bridge {
                             ? { gateway: { url: this.config.gatewayUrl, pin: this.config.gatewayPin } }
                             : {}),
                     });
+                case "notification/subscribe": {
+                    if (authorization.binding.role !== "operator")
+                        throw new BridgeError("auth/role-forbidden");
+                    if (authorization.binding.deviceId !== connection.deviceId)
+                        throw new BridgeError("auth/unknown-binding");
+                    if (authorization.binding.certificateExpiresAt <= Date.now())
+                        throw new BridgeError("auth/certificate-expired");
+                    if (!this.notifications || !connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_SUBSCRIBE))
+                        throw new BridgeError("protocol/unknown-method");
+                    return makeResOk(id, this.notifications.subscribe(connection, parseNotificationSubscribeArgs(args)));
+                }
+                case "notification/unsubscribe": {
+                    if (!this.notifications || !connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_SUBSCRIBE))
+                        throw new BridgeError("protocol/unknown-method");
+                    this.notifications.unsubscribe(connection.id);
+                    return makeResOk(id, {});
+                }
                 case "workspace/list": {
                     const workspaceService = this.requireWorkspaces();
                     return makeResOk(id, workspaceService.list(await this.requireSessions().listVisible()));
@@ -1205,6 +1243,8 @@ export class Bridge {
         const caps = [];
         const activity = this.activity.support;
         for (const cap of BRIDGE_CAPABILITIES) {
+            if (cap === CAP_NOTIFICATION_SUBSCRIBE && !this.notifications)
+                continue;
             if (cap === "session/activity/history" && !activity.subagents)
                 continue;
             if (cap === "session/job/output" && !activity.jobOutput)
@@ -1646,6 +1686,7 @@ export class Bridge {
                 // A disposer that fails must not block shutdown of the rest.
             }
         }
+        this.notifications?.dispose();
         this.deviceControl?.dispose();
         this.pending?.dispose();
         this.sessions?.dispose();

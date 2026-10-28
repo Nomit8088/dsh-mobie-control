@@ -12,3 +12,4 @@ export * from "./controls.js";
 export * from "./methods.js";
 export * from "./activity.js";
 export * from "./device-control.js";
+export * from "./notifications.js";

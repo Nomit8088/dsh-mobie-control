@@ -29,6 +29,9 @@ android {
 }
 
 dependencies {
+  // Direct API use of HeadlessJsTaskContext keeps RN timers active while our FGS is enabled.
+  // Version is supplied by the existing React Native Gradle plugin, not a second runtime.
+  implementation 'com.facebook.react:react-android'
   // Pinned HTTPS + WebSocket client. React Native already ships OkHttp, so this only pins
   // the compile-time library version for this module.
   implementation 'com.squareup.okhttp3:okhttp:4.12.0'

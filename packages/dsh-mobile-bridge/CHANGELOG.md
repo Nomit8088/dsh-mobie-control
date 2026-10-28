@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 新增可选 `notification/subscribe` / `notification/unsubscribe` 及 `notification/event`，观察宿主实时主会话 `turn/end`；排除子代理、恢复种子和合成修复/分叉结束，不扫描会话历史、不激活 Agent。
+- 以进程内有界事件环和独立 `hostBootId + seq` 游标支持重连静默对账，首次订阅、重启及游标失效返回 reset；仅向显式订阅且协商能力的有效连接发送新帧，旧客户端保持原有聊天、审批和提问行为。
+- 回合结果区分成功、失败、错误、取消、中断和未知；回合结束不表示自动继续目标完成，用户停止单独表达。LAN 与 Gateway 中继复用相同鉴权和通知语义，实际安装宿主及手机通知实达另行验收。
+
 - 新增独立能力 `session/goal/get` 与 `session/goal/update`，对接宿主本地 `goals` 服务的读取、编辑、暂停、恢复和清除；根据实际服务方法公布能力，无能力时维持旧客户端兼容。
 - 目标写入要求 operator 绑定及目标 ID/revision，完整参数校验在调用前完成；冲突、预算/阶段拒绝、目标不存在与服务不可用分别返回非自动重试错误。清除保留历史并返回下一 revision 的 tombstone，不调用停止或发送。
 

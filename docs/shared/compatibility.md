@@ -21,6 +21,10 @@ bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。已记录的事实基线为 `0.2.1-rc.
 
 目标管理使用新增的 `session/goal/get`（含运行时 activation）与 `session/goal/update` 独立能力。两者只在宿主本地 `goals` 服务具备相应方法时公布；旧 bridge 不影响聊天和 `goal` 投影只读展示，旧扁平目标因缺少完整 CAS 引用仅可查看。`goal` 的持久 phase 不等于当前进程已启用自动继续，重连后需重新读取 activation，不能从 active 猜测 armed。
 
+首期通知新增可选 `notification/subscribe`，客户端只有在电脑广告能力后才订阅 `notification/event`；bridge 仅向显式订阅且协商该能力的连接发送新帧，旧 App 不会被动收到未知类型。新 App 连接旧 bridge 时，完成提醒显示不支持，已有审批、提问及聊天保持可用。通知恢复使用独立的 `hostBootId + seq` 游标，旧游标、越界及重启均静默建立新基线，不把历史补偿当作新提醒。字段与示例集中在[协议 §5.15](protocol.md)。
+
+多电脑后台连接是 App 的可选编排能力，不改变单个 `hostId + bindingId` 只有一条业务连接的规则；主连接与通知客户端应交接所有权，不能依赖相互 supersede 保活。原生服务、通知与控制提示需要新 APK；源码或 JS 导出不表示旧安装包已具有该能力。首期不依赖小米服务，不包含超级岛和厂商独立推送，目标 Android/ROM 的设备验收另记。
+
 ## 变更与升级范围
 
 | 改动 | 版本与检查范围 |

@@ -6,7 +6,7 @@ import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION, type Limits 
 import { BridgeError, type WireError } from "./errors.ts";
 import { utf8 } from "./util.ts";
 import { isDeviceControlMethod, validateDeviceControlArgs, parseDeviceControlEvent, type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
-
+import type { NotificationEventFrame } from "./notifications.ts";
 export type TransportKind = "lan" | "relay";
 
 export interface HostInfo {
@@ -289,6 +289,7 @@ export type OutboundFrame =
   | ByeFrame
   | ResFrame
   | EventFrame
+  | NotificationEventFrame
   | AssistantFrame
   | SubEndFrame
   | ApprovalRequestFrame

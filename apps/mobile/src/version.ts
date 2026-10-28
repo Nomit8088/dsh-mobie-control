@@ -16,7 +16,7 @@
  * platform — no native module, or a PackageManager refusal. A test pins it to
  * `app.json`'s `expo.version` so it cannot silently drift again.
  */
-export const APP_VERSION_FALLBACK = "0.5.2";
+export const APP_VERSION_FALLBACK = "0.5.3";
 
 /**
  * Prefer the installed build's versionName; fall back when the platform reports

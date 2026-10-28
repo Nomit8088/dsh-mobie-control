@@ -3,6 +3,7 @@ import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
 import type { SessionGoalUpdateArgs, SessionGoalValue } from "./goals.ts";
 import type { HostInfo } from "./frames.ts";
+import type { NotificationSubscribeArgs, NotificationSubscribeValue } from "./notifications.ts";
 import type { Limits } from "./constants.ts";
 import type { ControlCatalog, SessionControlSettings, SessionSettingsPatch } from "./controls.ts";
 
@@ -289,6 +290,8 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap {
   "session/job/output": { sessionId: string; jobId: string; from?: number; maxBytes?: number };
   "session/job/kill": { sessionId: string; jobId: string; reason?: string };
   "host/info": Record<string, never>;
+  "notification/subscribe": NotificationSubscribeArgs;
+  "notification/unsubscribe": Record<string, never>;
   "workspace/list": Record<string, never>;
   "workspace/create": { path: string };
   "workspace/rename": { workspaceId: string; title: string };
@@ -406,6 +409,8 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap {
 }
 
 export type MethodValueMap = DeviceControlMethodValueMap & {
+  "notification/subscribe": NotificationSubscribeValue;
+  "notification/unsubscribe": Record<string, never>;
   "session/activity": SessionActivityValue;
   "session/activity/history": SessionActivityHistoryValue;
   "session/job/output": SessionJobOutputValue;
