@@ -50,6 +50,7 @@ import {
   unwrapSessionProjections,
 } from "../ui/codex/session-metrics.ts";
 import { parseInboxProjection } from "./queue.ts";
+import { goalHasRef, parseGoalChange, parseGoalProjection } from "./goal.ts";
 import {
   applyChunkToBuffers,
   asArray,
@@ -324,6 +325,8 @@ class ChatReducerImpl implements ChatReducer {
     // Compare only projection watermarks, never the chat window's cursor:
     // a poll can legitimately trail newly delivered durable events.
     if (asOfSeq !== undefined && this.state.projectionAsOfSeq !== undefined && asOfSeq < this.state.projectionAsOfSeq) return;
+    const progress = readProgressProjections(projections);
+    const acceptsGoal = this.state.goalAsOfSeq === undefined || asOfSeq !== undefined && asOfSeq >= this.state.goalAsOfSeq;
     this.state = {
       ...this.state,
       projections: { ...projections },
@@ -334,7 +337,8 @@ class ChatReducerImpl implements ChatReducer {
       // the inbox left the projection set) therefore clears the rows instead of
       // leaving earlier poll results on screen as if they were still queued.
       queue: parseInboxProjection(projections.inbox),
-      ...readProgressProjections(projections),
+      ...progress,
+      ...(acceptsGoal ? { goalAsOfSeq: asOfSeq } : { goal: this.state.goal }),
     };
     this.emit();
   }
@@ -410,6 +414,11 @@ class ChatReducerImpl implements ChatReducer {
       // projections, never carried over from the pre-resync window.
       queue: parseInboxProjection(projections?.inbox),
       ...readProgressProjections(projections),
+      goal: projections !== undefined && "goal" in projections && (this.state.goalAsOfSeq === undefined ||
+        sessionProjectionAsOfSeq(record.projections) !== undefined && sessionProjectionAsOfSeq(record.projections)! >= this.state.goalAsOfSeq)
+        ? parseGoalProjection(projections.goal) : this.state.goal ?? null,
+      goalAsOfSeq: sessionProjectionAsOfSeq(record.projections) === undefined ? this.state.goalAsOfSeq
+        : Math.max(this.state.goalAsOfSeq ?? -1, sessionProjectionAsOfSeq(record.projections)!),
     };
     this.emit();
   }
@@ -695,6 +704,20 @@ class ChatReducerImpl implements ChatReducer {
     const type: string = event.type;
     const seq: number = event.seq;
     const time = asTime(event.time) ?? 0;
+    if (seq > (this.state.goalAsOfSeq ?? -1)) {
+      if (type === "goal/change") {
+        const goal = parseGoalChange(event.data);
+        if (goal !== undefined) this.state = { ...this.state, goal, goalAsOfSeq: seq };
+      } else if (type === "user/message") {
+        const source = asRecord(asRecord(event.data)?.source);
+        const goal = this.state.goal;
+        const round = asNonNegativeInt(source?.round);
+        if (source?.kind === "goal" && goalHasRef(goal) && source.goalId === goal.id && source.revision === goal.revision &&
+          round !== undefined && round === (goal.roundsStarted ?? 0) + 1) {
+          this.state = { ...this.state, goal: { ...goal, roundsStarted: round }, goalAsOfSeq: seq };
+        }
+      }
+    }
 
     if (!rebuild && (type === "assistant/message" || type === "assistant/attempt")) {
       if (this.trySettlementEvent(event)) return;
@@ -1329,13 +1352,7 @@ function readProgressProjections(projections: Record<string, unknown> | undefine
   if (rawGoal === undefined || rawGoal === null) {
     out.goal = null;
   } else {
-    const record = asRecord(rawGoal);
-    out.goal = record === undefined
-      ? null
-      : {
-          ...(typeof record.objective === "string" ? { objective: record.objective } : {}),
-          ...(typeof record.phase === "string" ? { phase: record.phase } : {}),
-        };
+    out.goal = parseGoalProjection(rawGoal);
   }
 
   return out;

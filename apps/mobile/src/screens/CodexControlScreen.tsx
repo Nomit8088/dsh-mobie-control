@@ -789,7 +789,9 @@ export function CodexControlScreen() {
           draft.toggle();
           if (!draft.open) Keyboard.dismiss();
         }}
-        onMic={() => setMicOpen(true)}
+        onAction={() => setMicOpen(true)}
+        actionKind="controls"
+        actionLabel="打开快捷控制"
         placeholder={composerPlaceholder(phase)}
         accessory={draft.open ? undefined : <DshSessionConfig mode="new" />}
         plusExpanded={draft.open}

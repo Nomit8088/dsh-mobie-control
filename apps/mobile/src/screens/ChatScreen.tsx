@@ -12,6 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
 import type { ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
+import { chatTurnActive } from "../chat/index.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, skillInvocationDraft, type PendingCard } from "../store/logic.ts";
@@ -30,6 +31,7 @@ import {
 } from "../ui/codex/ChatMessageViews.tsx";
 import { DshSessionConfig } from "../ui/codex/DshControlPanel.tsx";
 import { SessionActivityPanel } from "../ui/codex/SessionActivityPanel.tsx";
+import { SessionGoalPanel } from "../ui/codex/SessionGoalPanel.tsx";
 import { SessionProgressCard } from "../ui/codex/SessionProgressCard.tsx";
 import { SessionQueuePanel } from "../ui/codex/SessionQueuePanel.tsx";
 import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
@@ -41,7 +43,7 @@ import { ActionButton, Badge, text } from "../ui/codex/Primitives.tsx";
 import { SessionContextChip, SessionInfoSheet } from "../ui/codex/SessionInfo.tsx";
 import { buildSessionInfoRows } from "../ui/codex/session-info.ts";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
-import { COMPOSER_CLEARANCE, metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { COMPOSER_CLEARANCE, metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useCodexColors } from "../ui/codex/tokens.ts";
 import { avatarStateFor, type AvatarState } from "../ui/brand/avatar-state.ts";
 import { ReplySignature, WhaleAvatar } from "../ui/brand/WhaleAvatar.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
@@ -176,6 +178,7 @@ export function ChatScreen() {
   const rows = useMemo(() => buildChatRows(chat, activePending), [chat, activePending]);
 
   const isGenerating = chat?.streaming !== undefined;
+  const turnActive = chatTurnActive(chat);
   const hasMore = chat?.hasMore ?? false;
 
   /**
@@ -235,7 +238,7 @@ export function ChatScreen() {
       draft.clear();
       draft.close();
       setSteerSheetOpen(false);
-      showToast(mode === "steer" ? "已打断并发送指令" : "指令已发送", "success");
+      showToast(mode === "steer" ? "已提交立即发送" : turnActive ? "已加入待发送队列" : "消息已发送", "success");
     } else {
       // Keep text + drafts: the store already reports why, and the user may retry.
       showToast("发送失败，请重试", "error");
@@ -319,15 +322,15 @@ export function ChatScreen() {
         and their own inset, so they read as cards instead of dissolving into
         the chat canvas.
       */}
-      <SessionProgressCard key={`progress:${currentHostId}:${activeSessionId}`} todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
-      <SessionActivityPanel key={`activity:${currentHostId}:${activeSessionId}`} />
-      {/*
-        Pending inbox queue (protocol §5.13): shows what is queued while a turn is
-        running, so "sent while busy" is visibly pending instead of silently lost.
-        Keyed by session so its sheet never leaks a row across sessions; the data
-        itself is authoritative (`inbox` projection), never local guesswork.
-      */}
-      <SessionQueuePanel key={`queue:${currentHostId}:${activeSessionId}`} />
+      <SessionGoalPanel key={`goal:${currentHostId}:${activeSessionId}`} />
+      <SessionProgressCard key={`progress:${currentHostId}:${activeSessionId}`} todos={chat?.todos ?? null} />
+      <View style={{ flexDirection: "row", marginHorizontal: SECTION_CARD_INSET, marginTop: SECTION_CARD_GAP,
+        borderRadius: metrics.radius.card - 4, borderWidth: 1, borderColor: colors.border,
+        backgroundColor: colors.bgSection, overflow: "hidden" }}>
+        <SessionActivityPanel compact key={`activity:${currentHostId}:${activeSessionId}`} />
+        <View style={{ width: 1, backgroundColor: colors.border, marginVertical: 10 }} />
+        <SessionQueuePanel compact key={`queue:${currentHostId}:${activeSessionId}`} />
+      </View>
 
       <KeyboardViewport>
         <FlatList<ChatRowModel<PendingCard>>
@@ -440,9 +443,18 @@ export function ChatScreen() {
             // leaves room for the cards instead of hiding them behind it.
             if (!draft.open) Keyboard.dismiss();
           }}
-          onMic={() => void handleSend("steer")}
-          onSendLongPress={() => setSteerSheetOpen(true)}
-          placeholder={isGenerating ? "追加指令（排队执行）…" : "发送消息…"}
+          onAction={() => {
+            if (turnActive) void stopCurrentSession();
+            else { Keyboard.dismiss(); setCommandSheetOpen(true); }
+          }}
+          actionKind={turnActive ? "stop" : "commands"}
+          actionLabel={stopping ? "正在停止" : turnActive ? "停止当前回合" : "打开会话命令"}
+          actionDisabled={phase.kind !== "ready" || stopping}
+          actionBusy={stopping}
+          showSendOptions={turnActive}
+          sendLabel={turnActive ? "排队发送" : "发送消息"}
+          onSendLongPress={() => { Keyboard.dismiss(); setSteerSheetOpen(true); }}
+          placeholder={turnActive ? "追加指令（排队执行）…" : "发送消息…"}
           sending={sending}
           disabled={phase.kind !== "ready"}
           plusExpanded={draft.open}
@@ -527,30 +539,25 @@ export function ChatScreen() {
         visible={steerSheetOpen}
         onClose={() => setSteerSheetOpen(false)}
         title="发送模式"
-        subtitle="选择如何投递这条指令"
         bottomInset={BOTTOM_INSET}
         scroll={false}
       >
         <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
-          <View style={{ gap: 4 }}>
-            <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>
-              打断并引导 (Steer)
-            </Text>
-            <Text style={text(metrics.font.small, { color: colors.textSecondary })}>
-              立即打断电脑端当前正在执行的回合，优先处理你刚才输入的内容。
-            </Text>
-          </View>
           <ActionButton
-            label="立即打断并发送"
+            label="排队发送"
             variant="primary"
-            disabled={command.trim().length === 0 && draft.attachments.length === 0}
-            onPress={() => void handleSend("steer")}
+            disabled={sending || (command.trim().length === 0 && draft.attachments.length === 0)}
+            onPress={() => void handleSend("queue")}
           />
-          <ActionButton
-            label="取消"
-            variant="secondary"
-            onPress={() => setSteerSheetOpen(false)}
-          />
+          {turnActive ? <>
+            <Text style={text(metrics.font.small, { color: colors.textSecondary })}>在下一个执行边界优先处理这条消息。</Text>
+            <ActionButton
+              label="立即发送"
+              variant="secondary"
+              disabled={sending || (command.trim().length === 0 && draft.attachments.length === 0)}
+              onPress={() => void handleSend("steer")}
+            />
+          </> : null}
         </View>
       </CodexSheet>
 

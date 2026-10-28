@@ -7,6 +7,7 @@ export * from "./cert.ts";
 export * from "./update.ts";
 export * from "./qr.ts";
 export * from "./frames.ts";
+export * from "./goals.ts";
 export * from "./controls.ts";
 export * from "./methods.ts";
 export * from "./activity.ts";

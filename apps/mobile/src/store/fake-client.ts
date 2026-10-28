@@ -124,6 +124,9 @@ export interface FakeClientOptions {
    */
   sessionQueue?: Record<string, ProjectionValue>;
   /** Thrown by `updateSessionQueue` (protocol §5.13 failure paths). */
+  sessionGoals?: Record<string, MethodValueMap["session/goal/get"]>;
+  failGoalRead?: Error;
+  failGoalUpdate?: Error;
   failSessionQueue?: Error;
 }
 
@@ -145,6 +148,9 @@ export interface FakeClient extends AppClient {
   sessionSettings(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
   sessionProjections(sessionId: string): Promise<ProjectionValue>;
+  sessionGoal(sessionId: string): Promise<MethodValueMap["session/goal/get"]>;
+  updateSessionGoal(args: MethodArgsMap["session/goal/update"]): Promise<MethodValueMap["session/goal/update"]>;
+  setSessionGoal(sessionId: string, value: MethodValueMap["session/goal/get"]): void;
   /** Pending-inbox mutation (protocol §5.13); records the call for assertions. */
   updateSessionQueue(args: MethodArgsMap["session/queue/update"]): Promise<MethodValueMap["session/queue/update"]>;
   /** Replace the projection for one session (drives the queue through the reducer). */
@@ -665,6 +671,44 @@ export class FakeClientImpl implements FakeClient {
     if (value === undefined) delete next[sessionId];
     else next[sessionId] = value;
     (this.options as { sessionQueue?: Record<string, ProjectionValue> }).sessionQueue = next;
+  }
+
+  setSessionGoal(sessionId: string, value: MethodValueMap["session/goal/get"]): void {
+    this.options.sessionGoals = { ...(this.options.sessionGoals ?? {}), [sessionId]: value };
+  }
+  async sessionGoal(sessionId: string): Promise<MethodValueMap["session/goal/get"]> {
+    this.requireCapability("session/goal/get");
+    this.calls.push({ method: "sessionGoal", args: { sessionId } });
+    if (this.options.failGoalRead) throw this.options.failGoalRead;
+    const value = this.options.sessionGoals?.[sessionId];
+    return { goal: value?.goal ? { ...value.goal } : null };
+  }
+  async updateSessionGoal(args: MethodArgsMap["session/goal/update"]): Promise<MethodValueMap["session/goal/update"]> {
+    this.requireCapability("session/goal/update");
+    this.calls.push({ method: "updateSessionGoal", args });
+    if (this.options.failGoalUpdate) throw this.options.failGoalUpdate;
+    const current = this.options.sessionGoals?.[args.sessionId]?.goal;
+    if (!current) throw Object.assign(new Error("目标已不存在"), { code: "goal/not-found" });
+    if (current.id !== args.ref.id || current.revision !== args.ref.revision) throw Object.assign(new Error("目标已变化"), { code: "goal/stale-revision" });
+    const action = args.action;
+    if (action.kind === "clear") {
+      this.setSessionGoal(args.sessionId, { goal: null });
+      return { goal: null, cleared: { id: current.id, revision: current.revision + 1 } };
+    }
+    if (action.kind === "pause" && current.phase !== "active" || action.kind === "resume" && (current.phase === "complete" || current.roundsStarted >= current.maxGoalRounds)) {
+      throw Object.assign(new Error("目标当前不能执行此操作"), { code: "goal/invalid-transition" });
+    }
+    const goal = { ...current, revision: current.revision + 1, updatedAt: this.now() };
+    if (action.kind === "edit") {
+      if (action.objective !== undefined) goal.objective = action.objective.trim();
+      if (action.maxGoalRounds !== undefined) goal.maxGoalRounds = action.maxGoalRounds;
+    } else {
+      goal.phase = action.kind === "pause" ? "paused" : "active";
+      goal.activation = action.kind === "pause" ? "disarmed" : "armed";
+      delete goal.blockedReason;
+    }
+    this.setSessionGoal(args.sessionId, { goal });
+    return { goal: { ...goal } };
   }
 
   async sessionActivity(sessionId: string): Promise<MethodValueMap["session/activity"]> {

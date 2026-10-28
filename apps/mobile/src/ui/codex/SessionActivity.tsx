@@ -64,9 +64,9 @@ export interface SessionActivityProps {
  * bar / session cards / conversation canvas (docs/app/ui-style.md
  * §2.1), so this entry must not blend into the message list.
  */
-export function SessionActivityStrip({ agents, jobs, loading, online, supported, error, onPress }: {
+export function SessionActivityStrip({ agents, jobs, loading, online, supported, error, onPress, compact = false }: {
   agents: ActivityEntry[]; jobs: ActivityEntry[]; loading: boolean; online: boolean;
-  supported: boolean; error?: string; onPress: () => void;
+  supported: boolean; error?: string; onPress: () => void; compact?: boolean;
 }) {
   const colors = useCodexColors();
   const running = [...agents, ...jobs].filter((entry) => entry.running).length;
@@ -75,15 +75,17 @@ export function SessionActivityStrip({ agents, jobs, loading, online, supported,
   return (
     <Pressable accessibilityRole="button" accessibilityLabel={`会话活动，${summary}，点击查看`}
       onPress={onPress} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 9,
-        marginHorizontal: SECTION_CARD_INSET, marginTop: SECTION_CARD_GAP,
+        marginHorizontal: compact ? 0 : SECTION_CARD_INSET, marginTop: compact ? 0 : SECTION_CARD_GAP, flex: compact ? 1 : undefined, minWidth: 0,
         paddingHorizontal: metrics.space.md, minHeight: 44,
-        borderRadius: metrics.radius.card - 4, borderWidth: 1,
+        borderRadius: compact ? 0 : metrics.radius.card - 4, borderWidth: compact ? 0 : 1,
         borderColor: pressed ? colors.borderStrong : colors.border,
-        backgroundColor: pressed ? colors.bgRow : colors.bgSection })}>
+        backgroundColor: pressed ? colors.bgRow : compact ? "transparent" : colors.bgSection })}>
       <ActivityMark active={running > 0 && online} />
-      <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "500" })}>会话活动</Text>
-      <Text numberOfLines={1} style={text(metrics.font.tiny, { color: error ? colors.warn : colors.textTertiary, flex: 1 })}>{summary}</Text>
-      {running > 0 && online ? <Text style={text(metrics.font.micro, { color: colors.textSecondary })}>{running} 项运行中</Text> : null}
+      <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, weight: "500", flex: compact ? 1 : undefined })}>
+        {compact ? `活动 · ${!online ? "离线" : !supported ? "不支持" : error ? "重试" : loading && agents.length + jobs.length === 0 ? "同步中" : running > 0 ? `${running} 运行中` : agents.length + jobs.length}` : "会话活动"}
+      </Text>
+      {!compact ? <Text numberOfLines={1} style={text(metrics.font.tiny, { color: error ? colors.warn : colors.textTertiary, flex: 1 })}>{summary}</Text> : null}
+      {!compact && running > 0 && online ? <Text style={text(metrics.font.micro, { color: colors.textSecondary })}>{running} 项运行中</Text> : null}
       <ChevronRightIcon size={12} color={colors.textTertiary} />
     </Pressable>
   );
@@ -110,7 +112,6 @@ export function SessionActivitySheet(props: SessionActivityProps) {
   const kindSupported = tab === "subagent" ? props.agentsSupported : props.jobsSupported;
   return (
     <CodexSheet visible={props.visible} onClose={props.onClose} title={detail ? detail.entry.title : "会话活动"}
-      subtitle={detail ? (detail.kind === "subagent" ? "子代理 · 只读对话" : "后台任务 · 运行输出") : "当前对话中的委派与执行"}
       bottomInset={12}>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -186,7 +187,6 @@ function ActivityDetail({ detail, online, onLoadOlder, onStop }: {
       {detail.hasMore ? <ActionButton label={detail.loading ? "正在加载…" : "加载更早的消息"} disabled={detail.loading || !online} onPress={onLoadOlder} /> : null}
       {(detail.items ?? []).map((item) => <ActivityMessage key={item.id} item={item} />)}
       {!detail.loading && !detail.error && !entry.unavailable && detail.items?.length === 0 ? <EmptyActivity title="暂时没有消息" message="子代理的对话记录将在这里更新。" /> : null}
-      <Text style={text(metrics.font.micro, { color: colors.textTertiary, lineHeight: 19 })}>此处只读查看，返回后可继续主会话。</Text>
     </> : <>
       <View style={{ backgroundColor: colors.bgRow, borderRadius: 12, padding: 14, minHeight: 120 }}>
         <Text selectable style={text(metrics.font.small, { color: colors.text, mono: true, lineHeight: 21 })}>

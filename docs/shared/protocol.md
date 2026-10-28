@@ -10,7 +10,7 @@
 | 接口族 | 权威类型 / 校验 | 实现和阅读入口 |
 | --- | --- | --- |
 | 帧、认证与 caps | [frames](../../packages/mobile-protocol/src/frames.ts)、[constants](../../packages/mobile-protocol/src/constants.ts)、[sign](../../packages/mobile-protocol/src/sign.ts) | 本文 §2–§4 |
-| 会话、队列、配置、活动 | [methods](../../packages/mobile-protocol/src/methods.ts)、[controls](../../packages/mobile-protocol/src/controls.ts)、[activity](../../packages/mobile-protocol/src/activity.ts) | §5–§7；queue/update 使用能力位 session/queue |
+| 会话、队列、配置、活动与目标 | [methods](../../packages/mobile-protocol/src/methods.ts)、[controls](../../packages/mobile-protocol/src/controls.ts)、[activity](../../packages/mobile-protocol/src/activity.ts)、[goals](../../packages/mobile-protocol/src/goals.ts) | §5–§7；queue/update 使用能力位 session/queue；Goal 读写能力独立 |
 | 手机控制 v2 | [device-control](../../packages/mobile-protocol/src/device-control.ts) | [手机控制](../app/device-control.md)、[原生支持边界](../../apps/mobile/modules/dsh-mobile-native/CONTROL-V2.md) |
 | Gateway 接入与连接 | [HTTP routes](../../packages/gateway/src/routes.ts)、[connect](../../packages/gateway/src/connect.ts)、[router](../../packages/gateway/src/router.ts) | §2.7、§3.2.4、§8 与[网关指南](../gateway/operations.md) |
 | APK 更新 | [update](../../packages/mobile-protocol/src/update.ts) | §15 |
@@ -1498,6 +1498,21 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 类型见 [methods.ts](../../packages/mobile-protocol/src/methods.ts)，实现与验证历史见[队列交接](../archive/handoff/2026-10-27-send-while-busy-queue.md)。
 
 ---
+
+### 5.14 会话目标管理
+
+可选接口与类型见 [goals.ts](../../packages/mobile-protocol/src/goals.ts)。此接口对接宿主本地 `ctx.goals`，通过 `sessionController.resolveAgent` 定位精确会话 Agent，不伪造用户消息或调用取消回合。
+
+| 方法 / 同名 capability | 参数 | 返回 |
+| --- | --- | --- |
+| `session/goal/get` | `{sessionId}` | `{goal: GoalView \| null}` |
+| `session/goal/update` | `{sessionId, ref:{id,revision}, action}` | `{goal: GoalView \| null, cleared?:{id,revision}}` |
+
+`GoalView` 包含 `id`、`revision`、`objective`、`phase`、`maxGoalRounds`、`roundsStarted`、`createdAt`、`updatedAt`、`activation`，受阻时有 `blockedReason:{code,message}`。持久 `goal` 投影保持宿主真实形状 `{goal:GoalSnapshot,roundsStarted,createdAt,updatedAt}`；`activation` 只来自直接服务读取，取 `armed` 或 `disarmed`，不能由持久 `phase` 推断。服务不可用、读取失败与无目标（`null`）分别表达。
+
+写入 action 为 `{kind:"edit",objective?,maxGoalRounds?}` 或 `{kind:"pause"|"resume"|"clear"}`。编辑至少提供一项；objective 为非空文本，移动通道上限 32000 字符，轮数上限为正安全整数，可低于已开始轮数。编辑保留原阶段和 activation；恢复仅在 active/paused/blocked 且预算有余时由宿主受理。暂停及清除不取消当前回合，clear 返回下一 revision 的 tombstone 并保留会话记录。此扩展不提供 create/complete/block。
+
+读写能力分别按本地服务方法公布，缺少能力时客户端只读。更新要求有效 operator 绑定，并传递界面打开时的目标引用做 CAS；`goal/stale-revision`、`goal/not-found` 与 `goal/invalid-transition` 后刷新权威状态、不自动重放。其他目标错误 `goal/invalid-params`、`goal/unavailable`、`goal/operation-failed` 同样不自动重试。跨主机、连接和会话的在途结果不得影响新范围。
 
 ## 6. 订阅、持久事件与 assistant 流
 

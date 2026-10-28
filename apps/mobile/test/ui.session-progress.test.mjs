@@ -53,17 +53,21 @@ const tasks = [
   { content: "运行 App 类型检查、队列回归及完整测试", status: "completed" },
   { content: "完成 Android JS 导出、文档检查和差异审阅", status: "completed" },
 ];
-const render = (todos = tasks, goal = null) => SessionProgressCard({ todos, goal });
+const render = (todos = tasks) => SessionProgressCard({ todos });
 const header = tree => nodes(tree).find(node => node.type === "Pressable");
 const rows = tree => nodes(tree).filter(node => node.props?.accessibilityRole === "text");
 function reset(scheme = "light") {
   globalThis.__progressHarness = { colors: codexColors(scheme), expanded: undefined };
 }
 
-test("the screenshot's completed task list opens with a count, green dots and full task text in both themes", () => {
+test("completed tasks start collapsed and can be opened with green dots and full text in both themes", () => {
   for (const theme of ["light", "dark"]) {
     reset(theme);
-    const tree = render();
+    let tree = render();
+    assert.equal(header(tree).props.accessibilityState.expanded, false);
+    assert.equal(rows(tree).length, 0);
+    header(tree).props.onPress();
+    tree = render();
     assert.equal(header(tree).props.accessibilityState.expanded, true);
     assert.match(visible(tree), /任务2 已完成/);
     assert.equal(rows(tree).length, 2);
@@ -83,23 +87,25 @@ test("the screenshot's completed task list opens with a count, green dots and fu
 
 test("header taps collapse and reopen the list while keeping its progress count", () => {
   reset();
-  let tree = render();
+  const activeTasks = [tasks[0], { content: "正在验证", status: "in_progress" }];
+  let tree = render(activeTasks);
   header(tree).props.onPress();
-  tree = render();
+  tree = render(activeTasks);
   assert.equal(header(tree).props.accessibilityState.expanded, false);
   assert.equal(rows(tree).length, 0);
   assert.equal(nodes(tree).some(node => node.type === "ScrollView"), false);
-  assert.match(visible(tree), /2 已完成/);
+  assert.match(visible(tree), /1 已完成 · 1 进行中/);
   assert.doesNotMatch(visible(tree), /运行 App/);
   header(tree).props.onPress();
-  tree = render();
+  tree = render(activeTasks);
   assert.equal(rows(tree).length, 2);
   assert.equal(header(tree).props.accessibilityState.expanded, true);
 });
 
 test("live updates preserve collapsed state and count only statuses actually supplied by the host", () => {
   reset();
-  header(render()).props.onPress();
+  const initial = [tasks[0], { content: "正在验证", status: "in_progress" }];
+  header(render(initial)).props.onPress();
   const mixed = [tasks[0], { content: "正在验证", status: "in_progress" }, { content: "等待发布", status: "pending" }, { content: "新宿主状态", status: "future" }];
   let tree = render(mixed);
   assert.equal(header(tree).props.accessibilityState.expanded, false);
@@ -113,13 +119,20 @@ test("live updates preserve collapsed state and count only statuses actually sup
   assert.equal(dots[3].props.style.backgroundColor, "transparent");
 });
 
-test("empty task projections hide the card and a standalone goal remains readable", () => {
+test("completion collapses automatically until the user chooses a fold state", () => {
+  reset();
+  const active = [tasks[0], { ...tasks[1], status: "in_progress" }];
+  assert.equal(header(render(active)).props.accessibilityState.expanded, true);
+  assert.equal(header(render(tasks)).props.accessibilityState.expanded, false);
+  header(render(tasks)).props.onPress();
+  assert.equal(header(render(active)).props.accessibilityState.expanded, true);
+  assert.equal(header(render(tasks)).props.accessibilityState.expanded, true);
+});
+
+test("empty task projections hide the card independently of the goal surface", () => {
   reset();
   assert.equal(render(null), null);
   assert.equal(render([]), null);
-  const goal = render([], { objective: "保留会话目标" });
-  assert.match(visible(goal), /目标.*保留会话目标/);
-  assert.equal(rows(goal).length, 0);
 });
 
 test("a long list scrolls within the card without truncating multi-line task content", () => {
@@ -127,7 +140,7 @@ test("a long list scrolls within the card without truncating multi-line task con
   const content = "第一行任务\n第二行说明";
   const tree = render(Array.from({ length: 30 }, () => ({ content, status: "pending" })));
   const scroll = nodes(tree).find(node => node.type === "ScrollView");
-  assert.equal(scroll.props.style.maxHeight, 240);
+  assert.equal(scroll.props.style.maxHeight, 160);
   assert.equal(scroll.props.nestedScrollEnabled, true);
   assert.equal(rows(tree).length, 30);
   assert.match(visible(tree), /第一行任务\n第二行说明/);

@@ -1355,6 +1355,14 @@ export class AppClientImpl implements AppClient {
     return this.requireCapability("session/settings/update").rpc("session/settings/update", patch);
   }
 
+  async sessionGoal(sessionId: string): Promise<MethodValueMap["session/goal/get"]> {
+    return this.requireCapability("session/goal/get").rpc("session/goal/get", { sessionId });
+  }
+
+  async updateSessionGoal(args: MethodArgsMap["session/goal/update"]): Promise<MethodValueMap["session/goal/update"]> {
+    return this.requireCapability("session/goal/update").rpc("session/goal/update", args);
+  }
+
   async sessionProjections(sessionId: string): Promise<ProjectionValue> {
     return this.requireCapability("session/projections").rpc("session/projections", { sessionId });
   }

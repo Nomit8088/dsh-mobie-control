@@ -5,7 +5,7 @@ import { chatTurnActive } from "../../chat/index.ts";
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
 import { SessionQueueSheet, SessionQueueStrip } from "./SessionQueue.tsx";
 
-export function SessionQueuePanel() {
+export function SessionQueuePanel({ compact = false }: { compact?: boolean } = {}) {
   const phase = useAppStore((s) => s.phase);
   const chat = useAppStore((s) => s.chat);
   const pending = useAppStore((s) => s.pendingQueue);
@@ -16,18 +16,21 @@ export function SessionQueuePanel() {
   const queueError = useAppStore((s) => s.queueError);
   const refreshMetrics = useAppStore((s) => s.refreshSessionMetrics);
   const removeQueued = useAppStore((s) => s.removeQueuedMessage);
+  const hostId = useAppStore((s) => s.currentHostId);
+  const editQueued = useAppStore((s) => s.editQueuedMessage);
   const steerQueued = useAppStore((s) => s.steerQueuedMessage);
   const [visible, setVisible] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const refreshFlight = useRef<object | null>(null);
   const sessionId = chat?.sessionId;
+  const scopeKey = `${hostId}:${phase.kind === "ready" ? `${phase.hostBootId}:${phase.generation}` : phase.kind}:${sessionId}`;
 
   useEffect(() => {
     setVisible(false);
     setRefreshing(false);
     refreshFlight.current = null;
     return () => { refreshFlight.current = null; };
-  }, [sessionId]);
+  }, [scopeKey]);
 
   const online = phase.kind === "ready";
   const busy = chatTurnActive(chat);
@@ -51,6 +54,7 @@ export function SessionQueuePanel() {
   return (
     <>
       <SessionQueueStrip
+        compact={compact}
         view={view}
         pending={pending}
         online={online}
@@ -66,6 +70,7 @@ export function SessionQueuePanel() {
         }}
       />
       <SessionQueueSheet
+        key={scopeKey}
         visible={visible}
         onClose={() => setVisible(false)}
         view={view}
@@ -79,6 +84,7 @@ export function SessionQueuePanel() {
         {...(queueError === undefined ? {} : { error: queueError })}
         loading={refreshing}
         onRefresh={() => void refresh()}
+        onEdit={(itemId, text) => editQueued(itemId, text)}
         onRemove={(itemId) => void removeQueued(itemId)}
         onSteer={(itemId) => void steerQueued(itemId)}
       />

@@ -149,7 +149,7 @@ test("the inbox projection becomes the queue, and absent means unknown not empty
     await state().refreshSessionMetrics();
     assert.deepEqual(state().chat.queue, {
       status: "ready",
-      items: [{ id: "m1", text: "排队一", target: "next-turn", rpcId: "r1" }],
+      items: [{ id: "m1", text: "排队一", target: "next-turn", textOnly: true, rpcId: "r1" }],
     });
 
     // The agent detaches: the projection no longer carries `inbox`.

@@ -2,19 +2,20 @@
 import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 
-import type { GoalProgressView, TodoItemView } from "../../contracts/chat.ts";
+import type { TodoItemView } from "../../contracts/chat.ts";
 import { ChevronDownIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useCodexColors } from "./tokens.ts";
 
-export function SessionProgressCard({ todos, goal }: {
+export function SessionProgressCard({ todos }: {
   todos: readonly TodoItemView[] | null;
-  goal: GoalProgressView | null;
 }) {
   const colors = useCodexColors();
-  const [expanded, setExpanded] = useState(true);
+  const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
   const items = todos ?? [];
-  if (items.length === 0 && goal === null) return null;
+  const allCompleted = items.length > 0 && items.every((item) => item.status === "completed");
+  const expanded = manualExpanded ?? !allCompleted;
+  if (items.length === 0) return null;
 
   const done = items.filter((item) => item.status === "completed").length;
   const active = items.filter((item) => item.status === "in_progress").length;
@@ -26,7 +27,7 @@ export function SessionProgressCard({ todos, goal }: {
     pending > 0 ? `${String(pending)} 待处理` : "",
     unknown > 0 ? `${String(unknown)} 状态未知` : "",
   ].filter(Boolean).join(" · ");
-  const title = items.length > 0 ? "任务" : "目标";
+  const title = "任务";
 
   return (
     <View style={{
@@ -42,7 +43,7 @@ export function SessionProgressCard({ todos, goal }: {
         accessibilityRole="button"
         accessibilityLabel={`${title}${summary ? `，${summary}` : ""}，${expanded ? "收起" : "展开"}`}
         accessibilityState={{ expanded }}
-        onPress={() => setExpanded((value) => !value)}
+        onPress={() => setManualExpanded(!expanded)}
         style={({ pressed }) => ({
           minHeight: 44,
           paddingHorizontal: metrics.space.lg,
@@ -69,16 +70,11 @@ export function SessionProgressCard({ todos, goal }: {
       </Pressable>
       {expanded ? (
         <ScrollView
-          style={{ maxHeight: 240 }}
+          style={{ maxHeight: 160 }}
           contentContainerStyle={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.md, gap: metrics.space.sm }}
           nestedScrollEnabled
           showsVerticalScrollIndicator
         >
-          {goal?.objective !== undefined || items.length === 0 ? (
-            <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>
-              {goal?.objective ?? "目标进行中"}
-            </Text>
-          ) : null}
           {items.map((item, index) => {
             const completed = item.status === "completed";
             const running = item.status === "in_progress";

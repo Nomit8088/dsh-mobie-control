@@ -22,6 +22,7 @@ button.phone-control-row:hover,button.phone-control-row:active,.phone-control-ic
 .phone-control-footer{flex-shrink:0;display:flex;flex-direction:column;gap:8px;padding:12px 16px 24px;border-top:1px solid var(--hairline);background:var(--bg)}
 .phone-control-banner{padding:8px 16px;font-size:12px;line-height:20px;color:var(--textSecondary);border-bottom:1px solid var(--hairline);flex-shrink:0;background:var(--bgRow)}
 .phone-control-empty{padding:20px 16px;color:var(--textSecondary);font-size:13px;line-height:22px}.phone-control-tag{font-size:11px;color:var(--online)}
+.phone-pending-card .phone-control-group{border-color:var(--warn)}.phone-pending-card .phone-control-value{color:var(--warn)}.phone-pending-dot{display:block;width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}
 `;
 
 export function createDeviceControlPreview({ escapeHtml, icon, button }) {
@@ -109,7 +110,7 @@ export function createDeviceControlPreview({ escapeHtml, icon, button }) {
   function permission(d, category, source) {
     const cap = d.capabilities[category];
     const label = cap.status === "not_required" ? "" : cap.status === "denied" && cap.canAskAgain ? "申请系统权限" : "前往系统权限设置";
-    return section("系统权限", row(capabilityLabels[category], "", cap.label) + note(cap.detail) + (label ? `<div class="phone-control-actions">${btn(label, "phone-system:" + category)}</div>` : "") + note(source ? "系统权限与此来源授权分别生效。开启系统权限不会自动允许来源访问。" : "系统权限与来源授权分别生效。请为具体来源另行授予资源范围。"));
+    return section("系统权限", row(capabilityLabels[category], "", cap.label) + note(cap.detail) + (label ? `<div class="phone-control-actions">${btn(label, "phone-system:" + category)}</div>` : "") + note("系统权限不会自动授予" + (source ? "此来源" : "来源") + "访问权。"));
   }
   function listPage(d, page) {
     const source = sourceFor(d, page.source);
@@ -118,39 +119,41 @@ export function createDeviceControlPreview({ escapeHtml, icon, button }) {
     const resources = d.resources.filter((r) => r.category === category && (!query || [r.name, r.identity].some((v) => v.toLocaleLowerCase().includes(query))));
     const placeholder = category === "apps" ? "搜索应用名称或包名" : "搜索资源名称";
     const searchInput = `<input class="phone-control-search" type="search" data-phone-search value="${escapeHtml(page.query || "")}" aria-label="${placeholder}" placeholder="${placeholder}" autocomplete="off">`;
-    const actions = page.kind === "requestResources" ? "" : category === "apps" ? btn("刷新应用列表", "phone-apps-refresh") : category === "files" ? `<div class="phone-control-actions">${btn("选择目录", "phone-pick:directory", "", !source.enabled)}${btn("选择单个文件", "phone-pick:file", "", !source.enabled)}</div>${muted("选择只登记资源；进入详情核对并保存后才授予访问权限。")}` : "";
+    const actions = page.kind === "requestResources" ? "" : category === "apps" ? btn("刷新应用列表", "phone-apps-refresh") : category === "files" ? `<div class="phone-control-actions">${btn("选择目录", "phone-pick:directory", "", !source.enabled)}${btn("选择单个文件", "phone-pick:file", "", !source.enabled)}</div>${muted("选择后仍需保存授权。")}` : "";
     const resourceRows = resources.map((resource) => row(resource.name, authorization(d, source.id, resource.id), resource.kind === "directory" ? "目录" : "", (page.kind === "requestResources" ? "phone-request-resource:" : "phone-resource:") + resource.id)).join("");
-    return muted(source.name + (page.kind === "requestResources" ? " · 选择后还需核对并批准当前任务" : " · 点入具体资源配置权限")) + searchInput + actions + section("", resourceRows || `<div class="phone-control-empty">${query ? "没有匹配的资源" : "没有可配置的资源"}</div>`);
+    return muted(source.name + (page.kind === "requestResources" ? " · 仅当前任务" : "")) + searchInput + actions + section("", resourceRows || `<div class="phone-control-empty">${query ? "没有匹配的资源" : "没有可配置的资源"}</div>`);
   }
   function overlay(s) {
     if (s.overlay !== "device-control") return "";
     const d = stateFor(s), page = current(d);
     let title = "手机能力与授权", body = "", footer = "";
     if (page.kind === "overview") {
-      body = section("能力总览", Object.keys(categoryLabels).map((category) => row(capabilityLabels[category], "", d.capabilities[category].status === "not_required" ? "可用" : d.capabilities[category].label, "phone-capability:" + category)).join("")) + section("访问管理", row("控制来源", "按本机助手或配对电脑分别授权", d.sources.length + " 个", "phone-sources") + row("待授权请求", "核对实际资源，仅对当前任务有效", pending(d).length + " 项", "phone-requests") + row("当前任务", d.tasks.find((task) => task.controlsUi)?.summary || "当前没有任务控制手机界面", d.tasks.length + " 项", "phone-tasks") + toggle("暂停全部模型访问", "保留已保存的授权，暂停后续访问", d.paused, "phone-paused")) + section("", row("执行策略", "", d.confirmFinalSubmission ? "提交前确认" : "授权范围内自动执行", "phone-policy") + row("数据与访问记录", "", d.audit.length + " 条", "phone-audit")) + muted("配对本身不授予手机能力。系统权限、来源授权与当前可用条件分别检查。");
+      const requests = pending(d);
+      const pendingCard = requests.length ? `<section class="phone-control-section phone-pending-card"><div class="phone-control-group"><button type="button" class="phone-control-row" data-action="phone-requests" aria-label="待授权请求"><span class="phone-control-main"><b class="phone-control-title">待授权请求</b></span><span class="phone-control-value">${requests.length} 项</span>${icon("chevron",14)}</button>${requests.slice(0,2).map(request => `<button type="button" class="phone-control-row" data-action="phone-request:${request.id}" aria-label="处理 ${escapeHtml(sourceFor(d,request.source).name)} 的授权请求：${escapeHtml(request.target)}"><i class="phone-pending-dot"></i><span class="phone-control-main"><span class="phone-control-title">${escapeHtml(sourceFor(d,request.source).name)}</span><span class="phone-control-sub">${escapeHtml(request.target)}</span><span class="phone-control-sub">${escapeHtml(summary(request.actions))} · 仅此任务</span></span>${icon("chevron",14)}</button>`).join("")}</div></section>` : "";
+      body = pendingCard + section("能力总览", Object.keys(categoryLabels).map((category) => row(capabilityLabels[category], "", d.capabilities[category].status === "not_required" ? "可用" : d.capabilities[category].label, "phone-capability:" + category)).join("")) + section("访问管理", row("控制来源", "按本机助手或配对电脑分别授权", d.sources.length + " 个", "phone-sources") + row("当前任务", d.tasks.find((task) => task.controlsUi)?.summary || "当前没有任务控制手机界面", d.tasks.length + " 项", "phone-tasks") + toggle("暂停全部模型访问", "保留已保存的授权，暂停后续访问", d.paused, "phone-paused")) + section("", row("执行策略", "", d.confirmFinalSubmission ? "提交前确认" : "授权范围内自动执行", "phone-policy") + row("数据与访问记录", "", d.audit.length + " 条", "phone-audit")) + muted("配对本身不授予手机能力。系统权限、来源授权与当前可用条件分别检查。");
     } else if (page.kind === "sources") {
       title = "控制来源";
-      body = muted("选择一个来源，单独配置它允许访问的应用、文件和其他能力。") + section("", d.sources.map((source) => row(source.name, source.kind === "local" ? "本机助手" : source.online ? "电脑在线" : "电脑离线，仍可管理授权", source.enabled ? "已启用" : "已停用", "phone-source:" + source.id)).join(""));
+      body = section("", d.sources.map((source) => row(source.name, source.kind === "local" ? "本机助手" : source.online ? "电脑在线" : "电脑离线，仍可管理授权", source.enabled ? "已启用" : "已停用", "phone-source:" + source.id)).join(""));
     } else if (page.kind === "source") {
       const source = sourceFor(d, page.source); title = source.name;
-      body = section("", toggle("允许此来源访问", "仍需逐项授予资源权限", source.enabled, "phone-source-enabled")) + section("资源权限", Object.keys(categoryLabels).map((category) => row(categoryLabels[category], "", categoryCount(d, source.id, category) + " 项长期授权", "phone-category:" + category)).join("")) + section("数据去向", note(source.destination)) + muted("其他来源不会继承这里的授权。来源离线不代表授权已撤销。");
+      body = section("", toggle("允许此来源访问", "仍需逐项授予资源权限", source.enabled, "phone-source-enabled")) + section("资源权限", Object.keys(categoryLabels).map((category) => row(categoryLabels[category], "", categoryCount(d, source.id, category) + " 项长期授权", "phone-category:" + category)).join("")) + section("数据去向", note(source.destination)) + muted("授权仅限此来源；离线仍保留。");
     } else if (page.kind === "resources" || page.kind === "requestResources") {
       title = page.kind === "requestResources" ? "为请求选择资源" : categoryLabels[page.category]; body = listPage(d, page);
     } else if (page.kind === "resource") {
       const resource = resourceFor(d, page.resource), source = sourceFor(d, page.source); title = resource.name;
-      body = section("授权对象", row(source.name, source.kind === "local" ? "本机助手" : "配对电脑", source.enabled ? "已启用" : "已停用") + note(resource.name + "\n" + resource.identity)) + section("此来源的长期权限", resource.actions.map((key) => toggle(actionLabels[key], key === "delete" ? "独立授权，默认关闭" : key === "act" ? "操作界面同时需要查看权限" : "", page.actions.includes(key), "phone-grant:" + key, !source.enabled)).join("")) + (!source.enabled ? muted("此来源已停用。返回来源页面启用后才能保存新授权。") : "") + permission(d, resource.category, source.id) + section("数据去向", note(source.destination)) + muted(resource.kind === "app" ? "应用界面与文件工具分别授权。允许文件管理器操作界面时，它仍可能修改文件。" : resource.category === "files" ? "这里的权限仅约束文件工具。保存前的选择和开关调整不会自动授予访问。" : "这里只授予上方来源读取此资源的权限，其他来源不会继承。");
+      body = section("授权对象", row(source.name, source.kind === "local" ? "本机助手" : "配对电脑", source.enabled ? "已启用" : "已停用") + note(resource.name + "\n" + resource.identity)) + section("此来源的长期权限", resource.actions.map((key) => toggle(actionLabels[key], key === "delete" ? "独立授权，默认关闭" : key === "act" ? "操作界面同时需要查看权限" : "", page.actions.includes(key), "phone-grant:" + key, !source.enabled)).join("")) + (!source.enabled ? muted("此来源已停用。返回来源页面启用后才能保存新授权。") : "") + permission(d, resource.category, source.id) + section("数据去向", note(source.destination)) + muted(resource.kind === "app" ? "应用界面与文件工具分别授权。允许文件管理器操作界面时，它仍可能修改文件。" : resource.category === "files" ? "仅限文件工具，保存后生效。" : "仅此来源可读取，其他来源不继承。");
       footer = btn("保存授权", "phone-grant-save", "primary", !source.enabled || !page.actions.length) + (persistent(d, source.id, resource.id) ? btn("撤销授权", "phone-grant-revoke", "danger") : "");
     } else if (page.kind === "capability") {
       title = capabilityLabels[page.category];
       body = permission(d, page.category) + section("来源授权", note("系统权限只决定手机能否提供此能力。需要在具体来源下另行配置允许的资源。") + d.sources.map((source) => row(source.name, "", categoryCount(d, source.id, page.category) + " 项长期授权", "phone-cap-source:" + source.id)).join(""));
     } else if (page.kind === "requests") {
       title = "待授权请求";
-      body = muted("批准只对原任务生效。请选择请求，核对来源、实际资源和数据去向。") + section("", pending(d).map((request) => row(request.target, sourceFor(d, request.source).name + " · " + (d.tasks.find((task) => task.id === request.task)?.summary || "原任务"), request.changed ? "需核对差异" : "待授权", "phone-request:" + request.id)).join("") || note("没有待处理请求"));
+      body = muted("批准仅对当前任务有效。") + section("", pending(d).map((request) => row(request.target, sourceFor(d, request.source).name + " · " + (d.tasks.find((task) => task.id === request.task)?.summary || "原任务"), request.changed ? "需核对差异" : "待授权", "phone-request:" + request.id)).join("") || note("没有待处理请求"));
     } else if (page.kind === "request") {
       title = "核对任务授权";
       const request = requestFor(d, page.request), source = sourceFor(d, request.source), resource = resourceFor(d, request.resource);
       const active = pending(d).includes(request);
-      body = section("来源与目标", row(source.name, d.tasks.find((task) => task.id === request.task)?.summary || "原任务已结束", request.state === "pending" ? "待授权" : request.state === "approved" ? "已批准" : "已结束") + note("申请目标：" + request.target + "\n操作：" + summary(request.actions) + "\n到期：当前模拟任务结束时")) + section("实际资源", note(resource ? resource.name + "\n" + resource.identity : "尚未选择真实资源；名称和位置提示不授予访问权。") + (request.changed ? note("选择存在差异：原申请「" + request.target + "」，实际选择「" + resource.name + "」。请明确核对后再批准。") + toggle("我确认按上述实际资源继续", "", request.confirmed, "phone-request-confirm", !active) : "") + `<div class="phone-control-actions">${btn(resource ? "重新选择真实资源" : "选择真实资源", "phone-request-select", "", !active)}</div>`) + section("数据去向", note(source.destination)) + muted("仅当前任务有效。批准后由原任务重新核验资源再继续；任务结束即清理临时授权。");
+      body = section("来源与目标", row(source.name, d.tasks.find((task) => task.id === request.task)?.summary || "原任务已结束", request.state === "pending" ? "待授权" : request.state === "approved" ? "已批准" : "已结束") + note("申请目标：" + request.target + "\n操作：" + summary(request.actions) + "\n到期：当前模拟任务结束时")) + section("实际资源", note(resource ? resource.name + "\n" + resource.identity : "尚未选择真实资源。") + (request.changed ? note("选择存在差异：原申请「" + request.target + "」，实际选择「" + resource.name + "」。请明确核对后再批准。") + toggle("我确认按上述实际资源继续", "", request.confirmed, "phone-request-confirm", !active) : "") + `<div class="phone-control-actions">${btn(resource ? "重新选择真实资源" : "选择真实资源", "phone-request-select", "", !active)}</div>`) + section("数据去向", note(source.destination)) + muted("仅当前任务有效。批准后由原任务重新核验资源再继续；任务结束即清理临时授权。");
       footer = btn(request.changed ? "批准实际资源，仅此任务" : "批准，仅此任务", "phone-request-approve", "primary", !active || !resource || request.changed && !request.confirmed || !source.enabled || d.paused) + btn("拒绝", "phone-request-deny", "danger", !active);
     } else if (page.kind === "tasks") {
       title = "当前任务";
@@ -158,7 +161,7 @@ export function createDeviceControlPreview({ escapeHtml, icon, button }) {
     } else if (page.kind === "policy") {
       title = "执行策略"; body = section("", toggle("最终提交前确认", "", d.confirmFinalSubmission, "phone-policy-confirm") + note("关闭时，在授权范围内自动执行，包括应用内最终提交。开启后，本机助手和电脑任务均受约束。") + note("已验证流程：示例记事本。其他无法验证的相关步骤需要人工接管。"));
     } else if (page.kind === "audit") {
-      title = "数据与访问记录"; body = muted("记录仅含来源、资源摘要、操作和决定。停止、撤销不能追回已发送内容。") + section("", [...d.audit].reverse().map((value) => row(value)).join(""));
+      title = "数据与访问记录"; body = muted("屏幕、文件等数据可能发送到来源指定的模型或电脑；停止、撤销无法追回已发送内容。") + section("", [...d.audit].reverse().map((value) => row(value)).join(""));
     }
     return `<div class="overlay phone-control-overlay"><section class="phone-control-sheet" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}" data-phone-page="${escapeHtml(page.kind)}"><header class="phone-control-head"><button type="button" class="phone-control-icon" data-action="phone-back" aria-label="${d.pages.length > 1 ? "返回上一级" : "返回设置"}">${icon("back", 20)}</button><h2>${escapeHtml(title)}</h2>${btn("刷新", "phone-refresh")}</header>${d.notice ? `<div class="phone-control-banner" role="status">${escapeHtml(d.notice)}</div>` : ""}<div class="phone-control-content" data-phone-content>${body}</div>${footer ? `<footer class="phone-control-footer">${footer}</footer>` : ""}</section></div>`;
   }
@@ -219,7 +222,7 @@ export function createDeviceControlPreview({ escapeHtml, icon, button }) {
       if (!resource) { resource = { id, name: kind === "directory" ? "新选工作目录" : "新选说明.txt", category: "files", kind, identity: "模拟系统选择器 · 仅登记资源，尚未授予来源权限", actions: kind === "directory" ? ["read", "create", "modify", "rename", "move", "delete"] : ["read", "modify", "delete"] }; d.resources.push(resource); }
       openResource(d, page.source, resource); return true;
     }
-    if (name.startsWith("phone-request:") && page.kind === "requests") { const request = requestFor(d, name.slice(14)); if (!pending(d).includes(request)) return false; push(d, { kind: "request", request: request.id }); return true; }
+    if (name.startsWith("phone-request:") && ["requests", "overview"].includes(page.kind)) { const request = requestFor(d, name.slice(14)); if (!pending(d).includes(request)) return false; push(d, { kind: "request", request: request.id }); return true; }
     if (name === "phone-request-select" && page.kind === "request") { const request = requestFor(d, page.request); if (!pending(d).includes(request)) return false; push(d, { kind: "requestResources", source: request.source, request: request.id, category: request.category, query: "" }); return true; }
     if (name.startsWith("phone-request-resource:") && page.kind === "requestResources") {
       const request = requestFor(d, page.request), resource = resourceFor(d, name.slice(23));

@@ -105,6 +105,14 @@ export interface TodoItemView {
 export interface GoalProgressView {
   objective?: string;
   phase?: string;
+  id?: string;
+  revision?: number;
+  roundsStarted?: number;
+  maxGoalRounds?: number;
+  blockedReason?: { code: string; message: string };
+  activation?: "armed" | "disarmed";
+  /** Legacy flat projections have no CAS identity and cannot be managed. */
+  readOnly?: boolean;
 }
 
 /** Whole-session figures supplied by authoritative DSH projections.
@@ -158,6 +166,8 @@ export interface ChatViewState {
   todos?: TodoItemView[] | null;
   /** Goal progress from the `goal` projection, when available. */
   goal?: GoalProgressView | null;
+  /** Goal facts may arrive before the next complete projections poll. */
+  goalAsOfSeq?: number;
   /**
    * Pending inbox queue (protocol §5.13), derived from the `inbox` projection on
    * every `applyProjections`/`applySnapshot`.

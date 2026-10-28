@@ -13,6 +13,8 @@ import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobi
 import { encodePairingUri } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
+import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDATE } from "@dsh-mobile/protocol";
+import { GoalService } from "./goals.ts";
 import { ActivityService } from "./activity.ts";
 import { AdminServer } from "./admin.ts";
 import { loadOrCreateAdminToken } from "./admin-token.ts";
@@ -365,6 +367,7 @@ export function preExecuteAdapter(
 
 export class Bridge {
   private readonly activity: ActivityService;
+  private readonly goals: GoalService;
   private readonly ctx: BridgeContext;
   private readonly config: BridgeConfig;
   private readonly dataDir: string;
@@ -403,6 +406,7 @@ export class Bridge {
 
   constructor(ctx: BridgeContext, config: BridgeConfig) {
     this.ctx = ctx;
+    this.goals = new GoalService(ctx, ctx.sessionController);
     // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
     // every read below is a plain value. See plainBridgeConfig().
     this.config = plainBridgeConfig(config);
@@ -1154,6 +1158,11 @@ export class Bridge {
         }
         case "session/stop":
           return makeResOk(id, await this.requireSessions().cancel({ sessionId: requireString(args, "sessionId") }));
+        case "session/goal/get":
+          return makeResOk(id, await this.goals.get({ sessionId: requireString(args, "sessionId") }));
+        case "session/goal/update":
+          if (authorization.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
+          return makeResOk(id, await this.goals.update(parseSessionGoalUpdateArgs(args)));
         case "session/queue/update": {
           const action = parseQueueAction(args);
           return makeResOk(
@@ -1328,6 +1337,8 @@ export class Bridge {
       // Pending-inbox mutation (protocol §5.13) is gated on the Host actually
       // exposing the verb. Checked against the live controller every time rather
       // than cached, so a host that gains/loses the service is reported honestly.
+      if (cap === CAP_SESSION_GOAL_GET && !this.goals.readAvailable) continue;
+      if (cap === CAP_SESSION_GOAL_UPDATE && !this.goals.updateAvailable) continue;
       if (cap === CAP_SESSION_QUEUE && typeof this.ctx.sessionController?.updateQueue !== "function") continue;
       caps.push(cap);
     }

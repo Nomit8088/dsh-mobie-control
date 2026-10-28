@@ -43,6 +43,8 @@ export interface QueuedMessageView {
   /** DSH `MessageId`; unique across both lists and stable across polls. */
   id: string;
   text: string;
+  /** True only when every authoritative content block is valid text. */
+  textOnly?: true;
   target: QueueTarget;
   /**
    * Client-minted `requestId` of the prompt that created this entry, when the
@@ -136,7 +138,11 @@ function parseList(value: unknown, target: QueueTarget, seen: Set<string>): Queu
     if (text.length === 0) continue;
     seen.add(id);
     const rpcId = rpcIdOf(message.source);
-    out.push({ id, text, target, ...(rpcId === undefined ? {} : { rpcId }) });
+    const textOnly = Array.isArray(message.content) && message.content.every((part) => {
+      const block = asRecord(part);
+      return block?.type === "text" && typeof block.text === "string";
+    });
+    out.push({ id, text, target, ...(textOnly ? { textOnly: true as const } : {}), ...(rpcId === undefined ? {} : { rpcId }) });
   }
   return out;
 }

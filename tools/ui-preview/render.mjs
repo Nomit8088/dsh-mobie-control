@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { ACTIVITY_CSS, createActivityPreview } from "./activity.mjs";
 import { ATTACHMENT_CSS, createAttachmentPreview } from "./attachments.mjs";
 import { SESSION_CSS, createSessionPreview } from "./session.mjs";
+import { GOAL_CSS, createGoalPreview } from "./goal.mjs";
 import { DEVICE_CONTROL_CSS, createDeviceControlPreview } from "./device-control.mjs";
 import { CHAT_CSS, buildChatFixtures, createChatPreview } from "./chat.mjs";
 import { permissionPresetRows, permissionPresetConfirmation } from "../../apps/mobile/src/ui/codex/permission-labels.ts";
@@ -141,15 +142,16 @@ ${ATTACHMENT_CSS}
 ${ACTIVITY_CSS}
 ${CHAT_CSS}
 ${SESSION_CSS}
+${GOAL_CSS}
 ${DEVICE_CONTROL_CSS}
 .settings-options{margin:0 20px;padding:16px;border:1px solid var(--border);border-radius:16px;background:var(--bgRow)}.settings-options p{font-size:13px;margin:0 0 8px}.settings-options p:not(:first-child){margin-top:16px}.settings-segments{display:flex;gap:4px;padding:3px;background:var(--bgPill);border-radius:12px}.settings-segments button{min-height:40px;flex:1;min-width:0;border:0;border-radius:9px;background:transparent;font-size:12px;padding:6px}.settings-segments button[aria-pressed=true]{background:var(--bgSheet);font-weight:600}.settings-switch{border:0;background:transparent;display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;width:100%;min-height:60px;padding:12px 0 0;font-size:13px}.settings-switch small{display:block;color:var(--textTertiary);margin-top:4px;font-size:11px}.sheet.app-screen{height:calc(100% - 32px);max-height:calc(100% - 32px);border-radius:0;border:0;padding-bottom:24px}.app-screen>.grabber{display:none}.app-screen>.sheet-head{position:sticky;top:0;background:var(--bgSheet);z-index:1;padding-top:16px}.assistant-body{padding:16px;overflow:auto;flex:1;min-height:0}.assistant-card{padding:16px;border:1px solid var(--border);border-radius:16px;margin-bottom:12px;background:var(--bgRow);display:flex;flex-direction:column;gap:8px}.assistant-card p{margin:0;color:var(--textTertiary);font-size:12px;line-height:20px}.assistant-card .form-field{margin:0;width:100%}.app-screen[aria-label="本机助手"]{display:flex;flex-direction:column;overflow:hidden}.assistant-compose{display:flex;gap:8px;padding:16px}.assistant-compose input{min-width:0;flex:1;border:1px solid var(--border);background:var(--bgRow);color:var(--text);border-radius:12px;padding:10px}.phone.reduced-rendering .whale img{animation:none}.phone[data-font-scale=large] .row-title,.phone[data-font-scale=large] .task-item,.phone[data-font-scale=large] .task-title{font-size:16px;line-height:24px}.phone[data-font-scale=small] .row-title,.phone[data-font-scale=small] .task-item{font-size:12px}
 
 .home-indicator{position:absolute;bottom:0;left:0;right:0;width:100%;height:16px;transform:none;border-radius:0;margin:0;background:var(--bg);z-index:12;display:grid;place-items:center}.home-indicator::after{content:"";display:block;width:132px;height:3px;background:var(--textTertiary);border-radius:2px}
-.chat-title{min-width:0;display:flex;flex-direction:column;gap:2px;overflow:hidden}.chat-title .title-avatar{display:block;min-height:0;font-size:18px;line-height:24px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.chat-title-state{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--textTertiary);min-width:0;height:22px;white-space:nowrap}.chat-title-state>span:last-child{overflow:hidden;text-overflow:ellipsis}.appbar.is-chat{min-height:70px;grid-template-columns:24px minmax(0,1fr) auto;padding:8px 12px;gap:8px}.appbar.is-chat>.icon-btn{width:24px;min-height:44px}.appbar.is-chat>.context-chip{max-width:148px}.context-headline{font-size:11px}.config-row{display:flex;gap:8px;padding:0 0 8px}.config-row button{min-height:44px;font-size:13px;flex:1;max-width:50%;border-radius:18px;padding:8px 12px}.permission-row{min-height:60px;align-items:flex-start;gap:12px}.permission-row .row-main{padding:2px 0}.permission-row .row-sub{white-space:normal;line-height:20px}.permission-glyph{display:grid;place-items:center;width:38px;height:38px;flex-shrink:0;border-radius:19px;border:1px solid var(--border);background:var(--bgRow)}.permission-row .row-title{font-size:16px}.permission-row .badge{margin-left:6px;font-size:10px}.sheet:has(.permission-row) .sheet-head h2{font-size:24px}.scroll{min-width:0;min-height:0}.conversation{min-width:0}
+.chat-title{min-width:0;display:flex;flex-direction:column;gap:2px;overflow:hidden}.chat-title .title-avatar{display:block;min-height:0;font-size:18px;line-height:24px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.chat-title-state{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--textTertiary);min-width:0;height:22px;white-space:nowrap}.chat-title-state>span:last-child{overflow:hidden;text-overflow:ellipsis}.appbar.is-chat{min-height:70px;grid-template-columns:24px minmax(0,1fr) auto;padding:8px 12px;gap:8px}.appbar.is-chat>.icon-btn{width:24px;min-height:44px}.appbar.is-chat>.context-chip{max-width:148px}.context-headline{font-size:11px}.config-row{display:flex;align-items:center;gap:2px;padding:0}.config-row button{width:auto;min-height:44px;font-size:12px;border:0;border-radius:0;background:transparent;display:flex;align-items:center;gap:5px;padding:4px 6px;min-width:0;max-width:none}.config-row .config-model{flex:1}.config-row .config-model span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.config-row .config-permission{flex:none;max-width:45%}.config-row .config-permission span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.permission-row{min-height:60px;align-items:flex-start;gap:12px}.permission-row .row-main{padding:2px 0}.permission-row .row-sub{white-space:normal;line-height:20px}.permission-glyph{display:grid;place-items:center;width:38px;height:38px;flex-shrink:0;border-radius:19px;border:1px solid var(--border);background:var(--bgRow)}.permission-row .row-title{font-size:16px}.permission-row .badge{margin-left:6px;font-size:10px}.sheet:has(.permission-row) .sheet-head h2{font-size:24px}.scroll{min-width:0;min-height:0}.conversation{min-width:0}
 `;
 
 // Serialized into each generated page. No external scripts, fonts or network calls.
-function previewRuntime(data, createActivityPreview, createAttachmentPreview, createChatPreview, createSessionPreview, createDeviceControlPreview) {
+function previewRuntime(data, createActivityPreview, createAttachmentPreview, createChatPreview, createSessionPreview, createDeviceControlPreview, createGoalPreview) {
   const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
   const paths = {
     "shield-check": '<path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6Z"/><path d="m8 12 3 3 5-6"/>',
@@ -169,7 +171,10 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
     plus: '<path d="M12 5v14M5 12h14"/>',
     close: '<path d="m6 6 12 12M6 18 18 6"/>',
     arrow: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
-    mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8"/>',
+    sliders: '<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--bg)"/><circle cx="16" cy="12" r="2" fill="var(--bg)"/><circle cx="10" cy="18" r="2" fill="var(--bg)"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
+    slash: '<path d="m15 4-6 16"/>',
+    edit: '<path d="m15 4 5 5-11 11H4v-5Z"/><path d="m13 6 5 5"/>',
     check: '<path d="m5 12 4 4L19 6"/>',
     tasks: '<circle cx="5" cy="7" r="2"/><circle cx="5" cy="17" r="2"/><path d="M11 7h9M11 17h9"/>',
     refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 12-2l2 2M4 17l2 2a7 7 0 0 0 12-2"/>',
@@ -232,9 +237,10 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
     { id: "docs", title: "整理项目文档", time: "昨天 18:42", date: "昨天", host: "DAISY", workspaceId: "ws-docs", presetId: "plan", running: false, archived: false, cwd: "…/workspace/docs" },
   ];
   const activity = createActivityPreview({ escapeHtml, icon, button });
-  const attachments = createAttachmentPreview({ escapeHtml, icon });
+  const attachments = createAttachmentPreview({ escapeHtml, icon, isBusy: s => Boolean(s.route) && session.stateFor(s).busy });
   const chat = createChatPreview({ escapeHtml, icon, fixtures: data.chatFixtures });
   const session = createSessionPreview({ escapeHtml, icon, render, notify });
+  const goals = createGoalPreview({ escapeHtml, icon, render, notify });
   const deviceControl = createDeviceControlPreview({ escapeHtml, icon, button });
   const phones = new Map();
   let currentState = data.state;
@@ -250,7 +256,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       archivedFilter: "hide", collapsedGroups: {}, menuSessionId: null, draggingSessionId: null, dragOffset: 0,
       attachments: attachments.fresh(currentState === "connected" ? data.scenario : {}), activity: activity.fresh(), chat: chat.fresh(), pendingModelId: null, configurations: {},
       permissionId: "workspace-write", pendingPermissionId: null, selectionQuery: "", metricsExpanded: false, newWorkspaceId: null, phoneId: mode,
-      session: session.fresh(data.scenario), deviceControl: deviceControl.fresh(), fontScale: "standard", reduceRendering: false, followSystem: false,
+      session: session.fresh(data.scenario), goalPreview: goals.fresh(data.scenario), deviceControl: deviceControl.fresh(), fontScale: "standard", reduceRendering: false, followSystem: false,
     };
   }
   function sheetRow(title, note, action, selected = false, iconName = "", disabled = false) {
@@ -337,7 +343,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
   const matchesSelection = (s, label, description = "") => `${label} ${description}`.toLowerCase().includes(s.selectionQuery.trim().toLowerCase());
   const selectionSearch = (s, label) => `<input class="selection-search" type="search" aria-label="${label}" placeholder="${label}" value="${escapeHtml(s.selectionQuery)}" data-selection-search>`;
   function configPills(s) {
-    return `<nav class="config-row" aria-label="会话配置"><button type="button" data-action="models" title="${escapeHtml(modelFor(s).label)}">模型 · ${escapeHtml(modelFor(s).label)}${configuration(s).effort ? ` · ${escapeHtml(configuration(s).effort)}` : ""} ▾</button><button type="button" data-action="permissions">权限 · ${escapeHtml(permissionFor(s).label)} ▾</button></nav>`;
+    return `<nav class="config-row" aria-label="会话配置"><button type="button" class="config-model" data-action="models" aria-label="选择模型：${escapeHtml(modelFor(s).label)}${configuration(s).effort ? ` · ${escapeHtml(configuration(s).effort)}` : ""}" title="${escapeHtml(modelFor(s).label)}"><span>${escapeHtml(modelFor(s).label.split(" / ").at(-1))}</span>${icon("down", 10)}</button><button type="button" class="config-permission" data-action="permissions" aria-label="选择权限：${escapeHtml(permissionFor(s).label)}">${icon(permissionFor(s).glyph ?? "shield-check", 15)}<span>${escapeHtml(permissionFor(s).label)}</span>${icon("down", 10)}</button></nav>`;
   }
   /**
    * Chat title-bar context control: a ring gauge plus a two-line reading.
@@ -367,6 +373,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
     return `<div class="overlay"><button class="scrim" aria-label="关闭会话信息" data-action="close"></button><section class="sheet" role="dialog" aria-modal="true" aria-label="模拟会话信息"><div class="grabber"></div><div class="sheet-head"><h2>会话信息</h2>${iconButton("close", "关闭会话信息", "close")}</div><div class="context-panel"><div class="context-figures"><span class="context-figure-label">上下文已用 <b>${populated ? "37%" : "—"}</b></span><span class="context-figure-value">${populated ? "~47K / 128K" : "— / —"}</span></div><div class="context-track wide" aria-hidden="true">${populated ? '<i style="width:11%"></i><i style="width:19%"></i><i style="width:7%" class="mid"></i>' : ""}</div>${breakdown.length === 0 ? '<p class="sheet-copy">这台电脑未提供上下文的组成估算；占用比例仍来自电脑上报的实际用量。</p>' : `<div class="context-legend">${breakdown.map(([label, value, kind]) => `<div class="context-legend-row"><i class="${kind}"></i><span>${label}</span><b>${value}</b></div>`).join("")}</div>`}<div class="metric-lines">${rows.map(([label, value]) => `<div class="metric-line"><span>${label}</span><span>${escapeHtml(value)}</span></div>`).join("")}</div><p class="context-note">模拟快照；命中率为已提供字段，未按 Token 数量推算。组成估算为启发式，与占用总数不相等属正常。</p>${button("重命名会话", "rename")}</div></section></div>`;
   }
   function overlayContent(s) {
+    if (s.overlay === "goal") return goals.overlay(s);
     if (s.overlay === "session-queue") return session.overlay(s);
     if (s.overlay === "device-control") return deviceControl.overlay(s);
     if (s.overlay === "local-assistant") return localAssistant(s);
@@ -384,13 +391,13 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
         break;
       case "models":
         title = "选择模型";
-        body = '<p class="sheet-copy">点击模型选择思考强度，选定后一起应用。</p>' + selectionSearch(s, "搜索模型或提供商") + (!s.route || s.route === "new" ? sheetRow("跟随电脑默认", "不覆盖电脑端配置", "model-select:default", configuration(s).modelId === null) : "") + modelOptions.filter((option) => matchesSelection(s, option.label, option.description)).map((option) => sheetRow(option.label, `${option.description} · ${configuration(s).modelId === option.id ? configuration(s).effort ?? "模型默认" : "模型默认"} ›`, `model-select:${option.id}`, configuration(s).modelId === option.id)).join("");
+        body = selectionSearch(s, "搜索模型或提供商") + (!s.route || s.route === "new" ? sheetRow("跟随电脑默认", "不覆盖电脑端配置", "model-select:default", configuration(s).modelId === null) : "") + modelOptions.filter((option) => matchesSelection(s, option.label, option.description)).map((option) => sheetRow(option.label, `${option.description} · ${configuration(s).modelId === option.id ? configuration(s).effort ?? "模型默认" : "模型默认"} ›`, `model-select:${option.id}`, configuration(s).modelId === option.id)).join("");
         break;
       case "reasoning": {
         const model = modelOptions.find((option) => option.id === s.pendingModelId);
         if (!model) return "";
         title = `${model.label} · 思考强度`;
-        body = '<p class="sheet-copy">选择后将模型与强度一起应用。</p>' + sheetRow("模型默认", "使用电脑端为该模型配置的默认强度", "effort-select:default", configuration(s).modelId === model.id && configuration(s).effort === null) + model.efforts.map((effort) => sheetRow(effort, "", `effort-select:${effort}`, configuration(s).modelId === model.id && configuration(s).effort === effort)).join("") + button("返回模型列表", "models");
+        body = sheetRow("模型默认", "使用电脑端为该模型配置的默认强度", "effort-select:default", configuration(s).modelId === model.id && configuration(s).effort === null) + model.efforts.map((effort) => sheetRow(effort, "", `effort-select:${effort}`, configuration(s).modelId === model.id && configuration(s).effort === effort)).join("") + button("返回模型列表", "models");
         break;
       }
       case "new-presets":
@@ -423,6 +430,14 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       case "quick":
         body = sheetRow("新建会话", `在「${currentWorkspaceLabel(s)}」开始新的模拟会话`, "new", false, "plus") + sheetRow("扫码添加电脑", "展示配对说明", "pair", false, "laptop") + sheetRow("手动输入配对", "展示配对说明", "pair") + sheetRow("电脑设置与管理", "查看模拟连接信息", "host-settings", false, "gear");
         break;
+      case "send-mode":
+        title = "发送模式";
+        body = `<p class="sheet-copy">在下一个执行边界优先处理这条消息。</p><div class="form-actions">${button("排队发送", "send-queue", "primary")}${button("立即发送", "send-steer")}</div>`;
+        break;
+      case "command-picker":
+        title = "命令";
+        body = sheetRow("压缩会话", "", "preview-command:compact") + sheetRow("计划", "", "preview-command:plan");
+        break;
       case "commands":
         title = "快捷控制";
         body = sheetRow("停止当前回合", "紧急打断 Agent 正在执行的任务", "stop") + sheetRow("新建会话", "在当前工作区新建", "new", false, "plus") + sheetRow("刷新会话与待处理项", "重新读取当前电脑状态", "refresh-all", false, "refresh") + sheetRow("查看连接状态", s.state === "connected" ? "已连接" : "未连接", "connection-state", false, "info");
@@ -445,7 +460,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
         break;
       case "settings":
         title = "设置";
-        body = `<div class="drawer-label">电脑与连接</div>` + sheetRow("电脑设置与管理", `2 台电脑 · 当前：${s.currentHost} · ${s.state === "connected" ? "已连接" : "未连接"}`, "host-settings", false, "laptop") + '<div class="drawer-label">手机能力与授权</div>' + sheetRow("手机能力与授权", "屏幕、来源、应用与文件范围 · 待授权 · 暂停与停止", "phone-control", false, "shield-check") + '<p class="sheet-copy">按来源管理手机访问，系统权限与来源授权分别显示。</p><div class="drawer-label">新会话</div>' + sheetRow("新会话 Agent 预设", s.state !== "connected" ? "连接电脑后设置" : preferredPreset(s) === "desktop" ? `跟随电脑默认 · ${presetLabel(desktopPreset(s))}` : presetLabel(preferredPreset(s)), "new-presets", false, "", s.state !== "connected") + '<div class="drawer-label">外观与显示</div><div class="settings-options"><p>深色模式</p><div class="settings-segments">' + [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([id, label]) => `<button type="button" aria-pressed="${id === "system" ? s.followSystem : !s.followSystem && s.mode === id}" data-action="${id === "system" ? "theme-system" : `theme:${id}`}">${label}</button>`).join("") + '</div><p>字号大小</p><div class="settings-segments">' + [["small", "小"], ["standard", "标准"], ["large", "大"]].map(([id, label]) => `<button type="button" aria-pressed="${s.fontScale === id}" data-action="font-scale:${id}">${label}</button>`).join("") + `</div><button type="button" class="settings-switch" data-action="reduce-rendering" role="switch" aria-checked="${s.reduceRendering}"><span>简化渲染<small>为低配置设备关闭复合图层效果</small></span><span>${s.reduceRendering ? "开" : "关"}</span></button></div><div class="drawer-label">关于</div><p class="sheet-copy">Cetus v${escapeHtml(data.appVersion)}<br>DeepSeek Harness 原生移动端控制台</p>`;
+        body = `<div class="drawer-label">电脑与连接</div>` + sheetRow("电脑设置与管理", `2 台电脑 · 当前：${s.currentHost} · ${s.state === "connected" ? "已连接" : "未连接"}`, "host-settings", false, "laptop") + sheetRow("手机能力与授权", "", "phone-control", false, "shield-check") + '<div class="drawer-label">新会话</div>' + sheetRow("新会话 Agent 预设", s.state !== "connected" ? "连接电脑后设置" : preferredPreset(s) === "desktop" ? `跟随电脑默认 · ${presetLabel(desktopPreset(s))}` : presetLabel(preferredPreset(s)), "new-presets", false, "", s.state !== "connected") + '<div class="drawer-label">外观与显示</div><div class="settings-options"><p>深色模式</p><div class="settings-segments">' + [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([id, label]) => `<button type="button" aria-pressed="${id === "system" ? s.followSystem : !s.followSystem && s.mode === id}" data-action="${id === "system" ? "theme-system" : `theme:${id}`}">${label}</button>`).join("") + '</div><p>字号大小</p><div class="settings-segments">' + [["small", "小"], ["standard", "标准"], ["large", "大"]].map(([id, label]) => `<button type="button" aria-pressed="${s.fontScale === id}" data-action="font-scale:${id}">${label}</button>`).join("") + `</div><button type="button" class="settings-switch" data-action="reduce-rendering" role="switch" aria-checked="${s.reduceRendering}"><span>简化渲染<small>减少阴影与图层效果</small></span><span>${s.reduceRendering ? "开" : "关"}</span></button></div><div class="drawer-label">关于</div><p class="sheet-copy">Cetus v${escapeHtml(data.appVersion)}<br>DeepSeek Harness 原生移动端控制台</p>`;
         break;
       default:
         return "";
@@ -706,7 +721,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
     root.classList.toggle("reduced-rendering", s.reduceRendering);
     root.setAttribute("aria-label", `${s.mode === "dark" ? "深色" : "浅色"} Codex 模拟预览`);
     const selected = s.sessions.find((session) => session.id === s.route);
-    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar${s.route ? " is-chat" : ""}">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<div class="chat-title"><span class="title-avatar is-chat" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span><span class="chat-title-state">${whaleAvatar(conversationAvatarState(s), 18, "disc")}<span>${escapeHtml(conversationAvatarState(s).label)} · ${s.state === "connected" ? "已连接" : "未连接"}</span></span></div>${contextChip(s)}` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑">${s.state === "empty" ? "" : ["NOMIT", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.currentHost === host}"><i class="dot ${host === s.currentHost && s.state === "connected" ? "online" : host === s.currentHost && s.state === "handshaking" ? "reconnecting" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>${workspaceStrip(s)}`}${s.route ? `${session.progress(s)}${activity.strip(s)}${session.strip(s)}` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
+    root.innerHTML = `<div class="status"><span>9:41</span><span class="signals">▰ ▰ ▰ &nbsp; ▰</span></div><header class="appbar${s.route ? " is-chat" : ""}">${iconButton(s.route ? "back" : "menu", s.route ? "返回会话列表" : "打开菜单", s.route ? "back" : "menu")}${s.route ? `<div class="chat-title"><span class="title-avatar is-chat" aria-label="当前会话标题">${escapeHtml(selected?.title ?? "新会话")}</span><span class="chat-title-state">${whaleAvatar(conversationAvatarState(s), 18, "disc")}<span>${escapeHtml(conversationAvatarState(s).label)} · ${s.state === "connected" ? "已连接" : "未连接"}</span></span></div>${contextChip(s)}` : `<span class="title-avatar" aria-label="DeepSeek Harness">${whaleAvatar(homeAvatarState(s), 40)}</span>`}${iconButton("search", "搜索会话", "search")}</header>${s.search && !s.route ? `<div class="searchbar"><input type="search" aria-label="搜索模拟会话" placeholder="搜索会话或工作目录" value="${escapeHtml(s.query)}" data-search>${iconButton("close", "关闭搜索", "search-close")}</div>` : ""}${s.route ? "" : `<nav class="rail" aria-label="选择电脑">${s.state === "empty" ? "" : ["NOMIT", "DAISY"].map((host) => `<button type="button" class="chip" data-action="scope:${host}" aria-pressed="${s.currentHost === host}"><i class="dot ${host === s.currentHost && s.state === "connected" ? "online" : host === s.currentHost && s.state === "handshaking" ? "reconnecting" : ""}"></i>${icon("laptop", 15)}${host}</button>`).join("")}<button type="button" class="chip add" data-action="pair" aria-label="添加电脑">${icon("plus", 16)}</button></nav>${workspaceStrip(s)}`}${s.route ? `${goals.bar(s)}${session.progress(s)}<div class="session-rail">${activity.strip(s)}${session.strip(s)}</div>` : ""}<main class="scroll">${s.route ? conversation(s) : homeContent(s)}</main>${attachments.composer(s, configPills(s))}<div class="home-indicator"></div>${s.toast ? `<div class="toast" role="status">${escapeHtml(s.toast)}</div>` : ""}${s.overlay ? overlayContent(s) : ""}`;
     root.style.setProperty("--bottomClearance", `${Math.ceil(root.querySelector(".composer-wrap").getBoundingClientRect().height) + 20}px`);
     root.querySelector(".scroll").scrollTop = scrollTop;
     const caption = root.parentElement.querySelector(".caption");
@@ -721,7 +736,8 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
   }
   function action(root, name) {
     const s = phones.get(root);
-    const handled = name.startsWith("phone-") ? deviceControl.action(s, name)
+    const handled = name.startsWith("goal-") ? goals.action(s, name, root)
+      : name.startsWith("phone-") ? deviceControl.action(s, name)
       : name.startsWith("session-") ? session.action(s, name, root)
       : name.startsWith("chat-") ? chat.action(s, name)
       : name.startsWith("activity") ? activity.action(s, name)
@@ -734,6 +750,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
     const [kind, value] = name.split(":");
     if (["session", "back", "new", "disconnect"].includes(kind) || (["host", "scope"].includes(kind) && value !== "all" && value !== s.currentHost)) {
       s.session = session.fresh({ sessionCase: s.session.case });
+      s.goalPreview = goals.fresh({ goalCase: s.goalPreview.case });
       s.attachments = attachments.fresh(); s.activity = activity.fresh(); s.draft = ""; s.overlay = null;
     }
     switch (kind) {
@@ -839,8 +856,13 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       case "metrics": s.metricsExpanded = true; s.overlay = "metrics"; break;
 
       case "rename": s.overlay = null; notify(root, "模拟重命名：真实 App 中会打开重命名面板。"); return;
+      case "send-mode": if (attachments.canSend(s) && session.stateFor(s).busy) s.overlay = "send-mode"; break;
+      case "send-queue": submitMessage(root, "queue"); return;
+      case "send-steer": submitMessage(root, "steer"); return;
+      case "preview-command": s.overlay = null; notify(root, `已执行 /${value}（模拟）`); return;
+      case "command-picker": s.overlay = "command-picker"; break;
       case "menu": case "quick": case "commands": case "pair": case "settings": case "pending": s.overlay = kind; break;
-      case "close": s.overlay = null; s.metricsExpanded = false; s.pendingModelId = null; break;
+      case "close": if (s.overlay === "session-queue") session.clearDraft(s); if (s.overlay === "goal") goals.clearDraft(s); s.overlay = null; s.metricsExpanded = false; s.pendingModelId = null; break;
       case "scope":
         if (value === s.currentHost && ["connected", "handshaking"].includes(s.state)) { if (s.state === "connected") s.overlay = "host-settings"; break; }
         s.scope = value;
@@ -866,12 +888,25 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       case "approve": case "reject":
         s.pending = false; s.overlay = null; notify(root, kind === "approve" ? "模拟审批：已选择允许一次，未发送到电脑。" : "模拟审批：已选择拒绝，未发送到电脑。"); return;
       case "preset": s.draft = value; s.overlay = null; break;
-      case "stop": s.overlay = null; notify(root, s.route ? "已请求停止当前回合，等待电脑确认…（模拟）" : "请先打开一个会话"); return;
+      case "stop": s.overlay = null; if (s.route) session.stateFor(s).busy = false; notify(root, s.route ? "已请求停止当前回合（模拟）" : "请先打开一个会话"); return;
       default: return;
     }
     render(root, true);
     if (kind === "search" && s.search) root.querySelector("[data-search]")?.focus();
     else if (s.overlay) root.querySelector("[role=dialog] button")?.focus();
+  }
+  function submitMessage(root, mode = "queue") {
+    const s = phones.get(root), content = s.draft.trim();
+    if (!attachments.canSend(s)) return;
+    if (s.state !== "connected") { notify(root, "电脑未连接"); return; }
+    if (!s.route) { s.route = "new"; s.messages = []; s.newWorkspaceId = currentWorkspace(s); s.newPresetId = newSessionPreset(s); s.metricsExpanded = false; s.session = session.fresh(); }
+    const selectedAttachments = attachments.take(s);
+    const queued = selectedAttachments.length === 0 && session.enqueue(s, content, root, mode);
+    s.messages.push({ user: true, text: content, attachments: selectedAttachments });
+    if (!queued) s.messages.push({ user: false, text: "模拟回复：已展示这条消息及附件，未发送到真实电脑。" });
+    s.draft = ""; s.overlay = null;
+    notify(root, mode === "steer" ? "已提交立即发送" : queued ? "已加入待发送队列" : "消息已发送（模拟）");
+    const scroll = root.querySelector(".scroll"); scroll.scrollTop = scroll.scrollHeight;
   }
   function mount() {
     const container = document.querySelector("[data-phones]");
@@ -886,7 +921,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       render(root);
       root.addEventListener("click", (event) => {
         const target = event.target.closest("[data-action]");
-        if (!target || !root.contains(target)) return;
+        if (!target || !root.contains(target) || target.disabled) return;
         // A completed drag must not also open the session menu.
         if (drag.suppressClick && target.classList.contains("grip")) { event.preventDefault(); return; }
         action(root, target.dataset.action);
@@ -894,6 +929,22 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       drag.attach();
       root.addEventListener("input", (event) => {
         const s = phones.get(root);
+        if (event.target.matches("[data-goal-objective],[data-goal-rounds]")) {
+          const field = event.target.matches("[data-goal-objective]") ? "objective" : "maxGoalRounds";
+          const start = event.target.selectionStart, end = event.target.selectionEnd;
+          goals.updateDraft(s, field, event.target.value);
+          render(root, true);
+          const replacement = root.querySelector(field === "objective" ? "[data-goal-objective]" : "[data-goal-rounds]");
+          replacement?.focus();
+          if (field === "objective" && start !== null) replacement?.setSelectionRange(start, end);
+          return;
+        }
+        if (event.target.matches("[data-queue-draft]")) {
+          session.updateDraft(s, event.target.value);
+          const save = root.querySelector('[data-action^="session-edit-save:"]');
+          if (save) save.disabled = !event.target.value.trim() || event.target.value.length > 32000 || !session.stateFor(s).canMutate || session.stateFor(s).busyId !== null;
+          return;
+        }
         if (event.target.matches("[data-phone-search]")) {
           deviceControl.search(s, event.target.value);
           render(root, true);
@@ -920,25 +971,13 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       });
       root.addEventListener("submit", (event) => {
         event.preventDefault();
-        const s = phones.get(root);
-        const content = s.draft.trim();
-        if (!attachments.canSend(s)) return;
-        if (s.state !== "connected") { notify(root, "电脑未连接。此预览不会发送真实指令。"); return; }
-        if (!s.route) { s.route = "new"; s.messages = []; s.newWorkspaceId = currentWorkspace(s); s.newPresetId = newSessionPreset(s); s.metricsExpanded = false; s.session = session.fresh(); }
-        const selectedAttachments = attachments.take(s);
-        const queued = selectedAttachments.length === 0 && session.enqueue(s, content, root);
-        s.messages.push({ user: true, text: content, attachments: selectedAttachments });
-        if (!queued) s.messages.push({ user: false, text: "模拟回复：已展示这条消息及附件，未上传或发送到真实电脑。" });
-        s.draft = "";
-        render(root);
-        const scroll = root.querySelector(".scroll");
-        scroll.scrollTop = scroll.scrollHeight;
+        submitMessage(root, "queue");
       });
       root.addEventListener("keydown", (event) => {
         const s = phones.get(root);
-        if (event.key === "Escape") { s.overlay = null; s.attachments.dockOpen = false; render(root, true); }
+        if (event.key === "Escape") { if (s.overlay === "session-queue") session.clearDraft(s); if (s.overlay === "goal") goals.clearDraft(s); s.overlay = null; s.attachments.dockOpen = false; render(root, true); }
         if (event.key === "Tab" && s.overlay) {
-          const controls = [...root.querySelectorAll('[role=dialog] button:not(:disabled),[role=dialog] input:not(:disabled)')];
+          const controls = [...root.querySelectorAll('[role=dialog] button:not(:disabled),[role=dialog] input:not(:disabled),[role=dialog] textarea:not(:disabled)')];
           if (!controls.length) return;
           const first = controls[0];
           const last = controls.at(-1);
@@ -956,15 +995,23 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
     for (const [root, s] of phones) { s.session = session.fresh({ sessionCase: button.dataset.sessionCase }); render(root, true); }
     document.querySelectorAll("[data-session-case]").forEach((choice) => choice.setAttribute("aria-pressed", String(choice === button)));
   }));
+  document.querySelectorAll("[data-task-state]").forEach(button => button.addEventListener("click", () => {
+    for (const [root, s] of phones) { session.action(s, button.dataset.taskState === "active" ? "session-tasks-active" : "session-tasks-complete", root); render(root, true); }
+  }));
+  document.querySelectorAll("[data-goal-case]").forEach(button => button.addEventListener("click", () => {
+    for (const [root, s] of phones) { s.goalPreview = goals.fresh({ goalCase: button.dataset.goalCase }); if (s.overlay === "goal") s.overlay = "goal"; render(root, true); }
+    document.querySelectorAll("[data-goal-case]").forEach(choice => choice.setAttribute("aria-pressed", String(choice === button)));
+  }));
   mount();
 }
 
 function documentHtml(state, theme, single = false, route = null, overlay = null, scenario = {}) {
   const controls = `<div class="toolbar"><nav class="control-group" aria-label="切换模拟连接状态"><button data-state="connected">已连接</button><button data-state="handshaking">认证中（动效）</button><button data-state="offline">未连接</button><button data-state="empty">首次配对</button></nav><nav class="control-group" aria-label="切换预览主题"><button data-theme="both">深浅对照</button><button data-theme="dark">深色</button><button data-theme="light">浅色</button></nav></div>`;
-  const sessionControls = route ? `<nav class="session-cases" aria-label="模拟队列场景"><span class="session-case-label">队列状态：</span>${[["running", "运行中"], ["idle", "空闲"], ["pending", "待确认"], ["read-only", "仅可查看"], ["unknown", "状态未知"], ["unsupported", "不支持"], ["failure", "请求失败"], ["empty", "空队列"], ["offline", "断线"]].map(([id, label]) => `<button type="button" data-session-case="${id}" aria-pressed="${id === (scenario.sessionCase ?? "running")}">${label}</button>`).join("")}</nav>` : "";
-  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>当前页面逻辑重绘：任务清单、待发送队列、按来源管理手机授权、电脑与会话操作。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话与任务</a><a href="preview-queue.html">待发送队列</a><a href="preview-tasks.html">任务清单</a><a href="preview-device-control.html">手机能力与授权</a><a href="preview-local-assistant.html">本机助手</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}${sessionControls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
+  const sessionControls = route ? `<nav class="session-cases" aria-label="模拟队列场景"><span class="session-case-label">队列状态：</span>${[["running", "运行中"], ["idle", "空闲"], ["pending", "待确认"], ["mixed", "含附件"], ["read-only", "仅可查看"], ["unknown", "状态未知"], ["unsupported", "不支持"], ["failure", "请求失败"], ["empty", "空队列"], ["offline", "断线"]].map(([id, label]) => `<button type="button" data-session-case="${id}" aria-pressed="${id === (scenario.sessionCase ?? "running")}">${label}</button>`).join("")}<span class="session-case-label">任务：</span><button type="button" data-task-state="active">进行中</button><button type="button" data-task-state="complete">全部完成</button></nav>` : "";
+  const goalControls = scenario.goalCase ? `<nav class="session-cases" aria-label="模拟目标场景"><span class="session-case-label">目标状态：</span>${[["armed", "自动继续"], ["disarmed", "待恢复"], ["paused", "已暂停"], ["blocked", "受阻"], ["limit", "轮数耗尽"], ["complete", "已完成"], ["unknown", "执行状态未知"], ["legacy", "旧投影"], ["readonly", "仅可查看"], ["offline", "断线"], ["conflict", "版本冲突"], ["failure", "写入失败"], ["read-failure", "读取失败"], ["none", "无目标"]].map(([id,label]) => `<button type="button" data-goal-case="${id}" aria-pressed="${id === scenario.goalCase}">${label}</button>`).join("")}</nav>` : "";
+  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>当前页面逻辑重绘：任务清单、待发送队列、按来源管理手机授权、电脑与会话操作。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话与任务</a><a href="preview-queue.html">待发送队列</a><a href="preview-tasks.html">任务清单</a><a href="preview-goal.html">目标管理</a><a href="preview-device-control.html">手机能力与授权</a><a href="preview-local-assistant.html">本机助手</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}${sessionControls}${goalControls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
   const data = JSON.stringify({ appVersion: APP_VERSION_FALLBACK, palettes: CODEX_COLORS, state, theme, route, overlay, scenario, brand: BRAND_DATA, avatars: AVATAR_STATES, avatarRules: AVATAR_RULES, assets: ASSET_URLS, chatFixtures: buildChatFixtures(), permissionRows: permissionPresetRows(["read-only", "workspace-write", "danger-full-access", "auto"].map((id) => ({ id }))), permissionConfirmations: Object.fromEntries(["read-only", "workspace-write", "danger-full-access", "auto"].map((id) => [id, permissionPresetConfirmation(id)])) });
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data},${createActivityPreview.toString()},${createAttachmentPreview.toString()},${createChatPreview.toString()},${createSessionPreview.toString()},${createDeviceControlPreview.toString()});</script></body></html>`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data},${createActivityPreview.toString()},${createAttachmentPreview.toString()},${createChatPreview.toString()},${createSessionPreview.toString()},${createDeviceControlPreview.toString()},${createGoalPreview.toString()});</script></body></html>`;
 }
 
 const out = resolve(here, "out");
@@ -981,6 +1028,7 @@ await writeFile(resolve(out, "preview-settings.html"), documentHtml("connected",
 await writeFile(resolve(out, "preview-attachments.html"), documentHtml("connected", "both", false, "pair", null, { dockOpen: true, attachments: ["library", "files"] }), "utf8");
 await writeFile(resolve(out, "preview-activity.html"), documentHtml("connected", "both", false, "pair", "activity"), "utf8");
 await writeFile(resolve(out, "preview-tasks.html"), documentHtml("connected", "both", false, "pair", null, { sessionCase: "empty" }), "utf8");
+await writeFile(resolve(out, "preview-goal.html"), documentHtml("connected", "both", false, "pair", null, { goalCase: "armed" }), "utf8");
 await writeFile(resolve(out, "preview-queue.html"), documentHtml("connected", "both", false, "pair", "session-queue"), "utf8");
 await writeFile(resolve(out, "preview-device-control.html"), documentHtml("connected", "both", false, null, "device-control"), "utf8");
 await writeFile(resolve(out, "preview-local-assistant.html"), documentHtml("connected", "both", false, null, "local-assistant"), "utf8");
@@ -991,7 +1039,7 @@ for (const state of ["connected", "handshaking", "offline", "empty"]) {
 const pages = [
   ...["connected", "handshaking", "offline", "empty"].flatMap(state => ["dark", "light"].map(mode => `control-${state}-${mode}.html`)),
   ...["connected", "handshaking", "offline", "empty"].map(state => `control-${state}.html`),
-  ...["preview", "preview-chat", "preview-settings", "preview-attachments", "preview-activity", "preview-tasks", "preview-queue", "preview-device-control", "preview-local-assistant"].map(name => `${name}.html`),
+  ...["preview", "preview-chat", "preview-settings", "preview-attachments", "preview-activity", "preview-tasks", "preview-goal", "preview-queue", "preview-device-control", "preview-local-assistant"].map(name => `${name}.html`),
 ];
 await writeFile(resolve(out, "preview-manifest.json"), JSON.stringify({ pages }, null, 2));
 console.log(resolve(out, "preview.html"));
@@ -1000,4 +1048,5 @@ console.log(resolve(out, "preview-attachments.html"));
 console.log(resolve(out, "preview-activity.html"));
 console.log(resolve(out, "preview-queue.html"));
 console.log(resolve(out, "preview-device-control.html"));
-console.log("Generated twenty-one simulated pages: eight state/themes, four legacy aliases, and nine scenario previews.");
+console.log(resolve(out, "preview-goal.html"));
+console.log("Generated twenty-two simulated pages: eight state/themes, four legacy aliases, and ten scenario previews.");

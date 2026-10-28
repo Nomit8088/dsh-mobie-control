@@ -200,7 +200,59 @@ test('duplicate saves are deduplicated and a late completion never closes anothe
 
 test('expired requests are absent from pending list even if a stale snapshot still lists their task',async()=>{
  const f=fixture({tasks:[{taskId:'task:one',sourceId:'local',summary:'任务',state:'waiting_authorization',controlsUi:false}],requests:[request({deadlineAt:new Date(0).toISOString()})]});
- try{await f.flush();await f.press('待授权请求');assert.match(f.visible(),/没有待处理请求/);assert.doesNotMatch(f.visible(),/账单.csv/)}finally{f.dispose()}
+ try{await f.flush();assert.equal(f.nodes().some(row=>row.props?.accessibilityLabel==='待授权请求'),false);assert.doesNotMatch(f.visible(),/账单.csv/)}finally{f.dispose()}
+});
+
+test('pending summary leads the overview, names each source and target, and opens the exact request without granting',async()=>{
+ const requests=[request(),request({requestId:'request:two',sourceId:'host:B',taskId:'task:two',targetSummary:'QQ',taskSummary:'核对聊天内容',selectionKind:'app',actions:['observe']}),request({requestId:'request:three',taskId:'task:three',targetSummary:'工作周报'})];
+ const tasks=requests.map(row=>({taskId:row.taskId,sourceId:row.sourceId,summary:row.taskSummary,state:'waiting_authorization',controlsUi:false}));
+ const f=fixture({requests,tasks});
+ try{
+  await f.flush();
+  assert.ok(f.visible().indexOf('待授权请求')<f.visible().indexOf('能力总览'));
+  assert.match(f.visible(),/待授权请求3 项/);
+  assert.match(f.visible(),/本机助手账单.csv读取 · 仅此任务/);
+  assert.match(f.visible(),/电脑 BQQ查看界面 · 仅此任务/);
+  assert.equal(f.nodes().filter(row=>row.props?.accessibilityLabel==='待授权请求').length,1);
+  assert.equal(f.nodes().filter(row=>/^处理 .* 的授权请求：/.test(row.props?.accessibilityLabel??'')).length,2);
+  assert.doesNotMatch(f.visible(),/工作周报/);
+  await f.press('处理 电脑 B 的授权请求：QQ');
+  assert.match(f.visible(),/核对任务授权/);
+  assert.match(f.visible(),/电脑 B核对聊天内容/);
+  assert.match(f.visible(),/申请目标：QQ/);
+  assert.equal(f.calls.filter(row=>row[0]==='save'||row[0]==='decide'||row[0]==='selectRequest').length,0);
+  await f.back();await f.press('待授权请求');
+  assert.match(f.visible(),/工作周报/);
+  await f.press('工作周报');assert.match(f.visible(),/申请目标：工作周报/);
+ }finally{f.dispose()}
+});
+
+test('overview adds pending summary on arrival and removes it after settlement or task loss, without zero-count navigation',async()=>{
+ const f=fixture();
+ try{
+  await f.flush();
+  assert.equal(f.nodes().some(row=>row.props?.accessibilityLabel==='待授权请求'),false);
+  assert.doesNotMatch(f.visible(),/分别检查|0 项待授权|点入具体资源/);
+  f.snapshot.tasks=[{taskId:'task:one',sourceId:'local',summary:'资料',state:'waiting_authorization',controlsUi:false}];
+  f.snapshot.requests=[request()];await f.emit();assert.match(f.visible(),/待授权请求1 项/);
+  f.snapshot.requests[0].state='denied';await f.emit();
+  assert.equal(f.nodes().some(row=>row.props?.accessibilityLabel==='待授权请求'),false);
+  f.snapshot.requests[0].state='pending';f.snapshot.tasks=[];await f.emit();
+  assert.equal(f.nodes().some(row=>row.props?.accessibilityLabel==='待授权请求'),false);
+  assert.ok(f.find('控制来源','Pressable'));assert.ok(f.find('当前任务','Pressable'));
+ }finally{f.dispose()}
+});
+
+test('pending count omits expired, replaced and settled requests while retaining actionable resource differences',async()=>{
+ const active=request({state:'superseded',selectionChanged:true,needsSelection:false,resolvedResource:file});
+ const values=[active,request({requestId:'expired',deadlineAt:new Date(0).toISOString()}),request({requestId:'settled',state:'approved'}),request({requestId:'original'}),request({requestId:'replacement',state:'denied',replacesRequestId:'original'})];
+ const f=fixture({tasks:[{taskId:'task:one',sourceId:'local',summary:'资料',state:'waiting_authorization',controlsUi:false}],requests:values});
+ try{
+  await f.flush();assert.match(f.visible(),/待授权请求1 项/);
+  await f.press('处理 本机助手 的授权请求：账单.csv');assert.match(f.visible(),/选择存在差异/);
+  assert.equal(f.find('批准实际资源，仅此任务','Pressable').props.disabled,true);
+  assert.equal(f.calls.filter(row=>row[0]==='decide').length,0);
+ }finally{f.dispose()}
 });
 
 test('late native request picker after cancellation neither navigates nor approves',async()=>{

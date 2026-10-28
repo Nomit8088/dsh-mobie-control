@@ -11,14 +11,27 @@ export interface DshConfigItem {
   label: string;
   accessibilityLabel?: string;
   disabled?: boolean;
+  icon?: ReactNode;
+  compactLabel?: string;
   onPress: () => void;
 }
-export interface DshConfigBarProps { items: readonly DshConfigItem[] }
+export interface DshConfigBarProps { items: readonly DshConfigItem[]; compact?: boolean }
 
 /** The primary controls share the available width. */
-export function DshConfigBar({ items }: DshConfigBarProps) {
+export function DshConfigBar({ items, compact = false }: DshConfigBarProps) {
   const colors = useCodexColors();
   const { width } = useWindowDimensions();
+  if (compact) return <View style={{ flexDirection: "row", paddingHorizontal: metrics.space.lg, alignItems: "center", minHeight: 36 }}>
+    {items.map((item, index) => <Pressable key={item.key} accessibilityRole="button" accessibilityLabel={item.accessibilityLabel ?? item.label} hitSlop={{ top: 4, bottom: 4 }}
+      accessibilityState={{ disabled: item.disabled === true }} disabled={item.disabled} onPress={item.onPress}
+      style={({ pressed }) => ({ minHeight: 36, minWidth: 44, flex: index === 0 ? 1 : undefined,
+        maxWidth: index === 0 ? undefined : "48%", flexDirection: "row", alignItems: "center", gap: 5,
+        paddingHorizontal: 6, borderRadius: 12, backgroundColor: pressed ? colors.bgRow : "transparent", opacity: item.disabled ? 0.45 : 1 })}>
+      {item.icon}
+      <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.compactLabel ?? item.label}</Text>
+      <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>⌄</Text>
+    </Pressable>)}
+  </View>;
   const primaryCount = Math.max(1, Math.min(2, items.length));
   const itemMaxWidth = Math.max(86, (width - metrics.space.lg * 2 - metrics.space.sm * (primaryCount - 1)) / primaryCount);
   return <ScrollView horizontal style={{ flexGrow: 0 }} showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"

@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 新增独立能力 `session/goal/get` 与 `session/goal/update`，对接宿主本地 `goals` 服务的读取、编辑、暂停、恢复和清除；根据实际服务方法公布能力，无能力时维持旧客户端兼容。
+- 目标写入要求 operator 绑定及目标 ID/revision，完整参数校验在调用前完成；冲突、预算/阶段拒绝、目标不存在与服务不可用分别返回非自动重试错误。清除保留历史并返回下一 revision 的 tombstone，不调用停止或发送。
+
 ### 当前源码能力基线
 
 - Cordis bundle 安装、DSH Web 配置与同源扫码/设备管理页，插件释放时清理连接与计时器。

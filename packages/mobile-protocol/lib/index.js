@@ -7,6 +7,7 @@ export * from "./cert.js";
 export * from "./update.js";
 export * from "./qr.js";
 export * from "./frames.js";
+export * from "./goals.js";
 export * from "./controls.js";
 export * from "./methods.js";
 export * from "./activity.js";

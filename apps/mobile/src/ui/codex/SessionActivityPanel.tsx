@@ -6,7 +6,7 @@ import { useAppStore } from "../../store/AppStoreProvider.tsx";
 import { jobEntry, jobOutputNote, subagentEntry } from "./activity-view-model.ts";
 import { SessionActivitySheet, SessionActivityStrip, type ActivityDetailView, type ActivityEntry } from "./SessionActivity.tsx";
 
-export function SessionActivityPanel() {
+export function SessionActivityPanel({ compact = false }: { compact?: boolean }) {
   const phase = useAppStore((s) => s.phase);
   const activity = useAppStore((s) => s.sessionActivity);
   const agentDetail = useAppStore((s) => s.subagentDetail);
@@ -108,7 +108,7 @@ export function SessionActivityPanel() {
 
   const error = value?.truncated ? [activity.error, "活动较多，仅显示部分条目。"].filter(Boolean).join(" ") : activity.error;
   return <>
-    <SessionActivityStrip agents={agents} jobs={jobs} loading={activity.status === "loading"}
+    <SessionActivityStrip compact={compact} agents={agents} jobs={jobs} loading={activity.status === "loading"}
       online={online} supported={supported} error={activity.error} onPress={() => { Keyboard.dismiss(); setVisible(true); }} />
     <SessionActivitySheet visible={visible} onClose={close} tab={tab} onTab={(next) => { backToList(); setTab(next); }}
       agents={agents} jobs={jobs} online={online} supported={supported}

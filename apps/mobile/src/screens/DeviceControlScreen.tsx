@@ -3,7 +3,7 @@ import { AppState, BackHandler, Pressable, ScrollView, StatusBar, Text, View } f
 import type { DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceGrantAction } from "../contracts/device-control.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { describeError } from "../store/logic.ts";
-import { ChevronLeftIcon } from "../ui/codex/icons.tsx";
+import { ChevronLeftIcon, ChevronRightIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -149,7 +149,7 @@ export function DeviceControlScreen() {
       <ControlRow title={cap.label} value={view.label} />
       {cap.detail ? <ControlNote>{cap.detail}</ControlNote> : null}
       {view.action !== "none" ? <View style={{ padding: 16, paddingTop: 0 }}><ActionButton label={busy("permission:" + capabilityId) ? "正在处理系统权限…" : view.actionLabel} disabled={busy("permission:" + capabilityId)} onPress={() => void permissionAction(capabilityId)} /></View> : null}
-      <ControlNote>{sourceId ? "系统权限与此来源授权分别生效。开启系统权限不会自动允许来源访问。" : "系统权限与来源授权分别生效。请为具体来源另行授予资源范围。"}</ControlNote>
+      <ControlNote>系统权限不会自动授予{sourceId ? "此来源" : "来源"}访问权。</ControlNote>
     </ControlSection>;
   }
 
@@ -160,10 +160,10 @@ export function DeviceControlScreen() {
   else if (!snapshot) content = <ControlNote>{error ?? "正在读取手机能力与系统权限…"}</ControlNote>;
   else if (page.kind === "overview") {
     content = <PageScroll>
+      {pending.length ? <PendingRequestsCard requests={pending} sourceName={sourceName} onOpen={openRequest} onAll={() => push({ kind: "requests" })} /> : null}
       <ControlSection title="能力总览">{snapshot.capabilities.map((cap) => <ControlRow key={cap.id} title={cap.label} value={CAPABILITY_LABELS[cap.status]} onPress={() => push({ kind: "capability", capabilityId: cap.id })} />)}</ControlSection>
       <ControlSection title="访问管理">
         <ControlRow title="控制来源" subtitle="按本机助手或配对电脑分别授权" value={snapshot.sources.length + " 个"} onPress={() => push({ kind: "sources" })} />
-        <ControlRow title="待授权请求" subtitle="核对实际资源，仅对当前任务有效" value={pending.length + " 项"} onPress={() => push({ kind: "requests" })} />
         <ControlRow title="当前任务" subtitle={snapshot.tasks.find((task) => task.controlsUi)?.summary ?? "当前没有任务控制手机界面"} value={snapshot.tasks.length + " 项"} onPress={() => push({ kind: "tasks" })} />
         <ControlToggle label="暂停全部模型访问" detail="保留已保存的授权，暂停后续访问" value={snapshot.settings.paused} disabled={busy("settings:paused")} onChange={(paused) => void run("settings:paused", () => api.updateSettings({ paused }))} />
       </ControlSection>
@@ -172,11 +172,11 @@ export function DeviceControlScreen() {
         <ControlRow title="数据与访问记录" value={snapshot.audit.length + " 条"} onPress={() => push({ kind: "audit" })} />
         {snapshot.migrationPending || snapshot.migrationDirectories?.length ? <ControlRow title="旧目录待迁移" value={(snapshot.migrationDirectories?.length ?? 0) + " 项"} onPress={() => push({ kind: "migration" })} /> : null}
       </ControlSection>
-      <ControlBody muted>配对本身不授予手机能力。系统权限、来源授权与当前可用条件分别检查。</ControlBody>
+
     </PageScroll>;
   } else if (page.kind === "sources") {
     title = "控制来源";
-    content = <ControlList key={page.key} data={snapshot.sources} itemKey={(source) => source.sourceId} empty="尚无可管理来源" header={<ControlNote>选择一个来源，单独配置它允许访问的应用、文件和其他能力。</ControlNote>}
+    content = <ControlList key={page.key} data={snapshot.sources} itemKey={(source) => source.sourceId} empty="尚无可管理来源"
       renderItem={(source) => <ControlRow title={source.displayName} subtitle={source.kind === "local" ? "本机助手" : source.online ? "电脑在线" : "电脑离线，仍可管理授权"} value={source.enabled ? "已启用" : "已停用"} onPress={() => push({ kind: "source", sourceId: source.sourceId })} />} />;
   } else if (page.kind === "source") {
     const source = snapshot.sources.find((row) => row.sourceId === page.sourceId); title = source?.displayName ?? "来源已失效";
@@ -184,7 +184,7 @@ export function DeviceControlScreen() {
       <ControlSection><ControlToggle label="允许此来源访问" detail="仍需逐项授予资源权限" value={source.enabled} disabled={busy("source:" + source.sourceId)} onChange={(enabled) => void run("source:" + source.sourceId, () => api.setSourceEnabled(source.sourceId, enabled))} /></ControlSection>
       <ControlSection title="资源权限">{(Object.keys(CATEGORY_LABELS) as ResourceCategory[]).map((category) => <ControlRow key={category} title={CATEGORY_LABELS[category]} value={categoryAuthorizationCount(snapshot, source.sourceId, category) + " 项长期授权"} onPress={() => push({ kind: "resources", sourceId: source.sourceId, category, query: "", offset: 0 })} />)}</ControlSection>
       <ControlSection title="数据去向"><ControlNote>{source.dataDestination}</ControlNote></ControlSection>
-      <ControlBody muted>其他来源不会继承这里的授权。来源离线不代表授权已撤销。</ControlBody>
+      <ControlBody muted>授权仅限此来源；离线仍保留。</ControlBody>
     </PageScroll> : <ControlNote>此来源已移除，请返回选择其他来源。</ControlNote>;
   } else if (page.kind === "resources" || page.kind === "requestApps") {
     const source = snapshot.sources.find((row) => row.sourceId === page.sourceId);
@@ -195,13 +195,13 @@ export function DeviceControlScreen() {
     const loading = category === "apps" && busy("apps:load");
     content = !source ? <ControlNote>来源已移除，请返回。</ControlNote> : page.kind === "requestApps" && (!request || request.sourceId !== page.sourceId || request.taskId !== page.taskId) ? <ControlNote>请求已结束或到期，不能再选择资源。</ControlNote> : <ControlList key={page.key} data={resources} itemKey={(resource) => resource.resourceId} resetKey={page.query} offset={page.offset} onScroll={(offset) => updatePage(page.key, (current) => current.kind === "resources" || current.kind === "requestApps" ? { ...current, offset } : current)}
       header={<>
-        <ControlNote>{source.displayName}{page.kind === "requestApps" ? " · 选择后还需核对并批准当前任务" : " · 点入具体资源配置权限"}</ControlNote>
+        <ControlNote>{source.displayName}{page.kind === "requestApps" ? " · 仅当前任务" : ""}</ControlNote>
         <ControlSearch query={page.query} label={category === "apps" ? "搜索应用名称或包名" : "搜索资源名称"} onChange={(query) => updatePage(page.key, (current) => current.kind === "resources" || current.kind === "requestApps" ? { ...current, query, offset: 0 } : current)} />
         {category === "apps" ? <View style={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}>{appsError ? <ControlBody muted>{appsError}</ControlBody> : null}<ActionButton label={loading ? "正在读取应用…" : "刷新应用列表"} disabled={loading} onPress={() => void loadApps()} /></View> : null}
         {category === "files" && page.kind === "resources" ? <View style={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}>
           <ActionButton label={busy("picker") ? "正在选择资源…" : "选择目录"} disabled={!source.enabled || busy("picker")} onPress={() => void pickFile("directory", page)} />
           <ActionButton label="选择单个文件" disabled={!source.enabled || busy("picker")} onPress={() => void pickFile("file", page)} />
-          <ControlBody muted>选择只登记资源；进入详情核对并保存后才授予访问权限。</ControlBody>
+          <ControlBody muted>选择后仍需保存授权。</ControlBody>
         </View> : null}
       </>}
       empty={loading ? "正在读取应用列表…" : page.query ? "没有匹配的资源" : "没有可配置的资源"}
@@ -229,7 +229,7 @@ export function DeviceControlScreen() {
       {!source.enabled ? <ControlBody muted>此来源已停用。返回来源页面启用后才能保存新授权。</ControlBody> : null}
       {permissionSection(CATEGORY_CAPABILITIES[category], source.sourceId)}
       <ControlSection title="数据去向"><ControlNote>{source.dataDestination}</ControlNote></ControlSection>
-      <ControlBody muted>{resource.kind === "app" ? "应用界面与文件工具分别授权。允许文件管理器操作界面时，它仍可能修改文件。" : resource.kind === "file" || resource.kind === "directory" ? "这里的权限仅约束文件工具。保存前的选择和开关调整不会自动授予访问。" : "这里只授予上方来源读取此资源的权限，其他来源不会继承。"}</ControlBody>
+      <ControlBody muted>{resource.kind === "app" ? "应用界面与文件工具分别授权。允许文件管理器操作界面时，它仍可能修改文件。" : resource.kind === "file" || resource.kind === "directory" ? "仅限文件工具，保存后生效。" : "仅此来源可读取，其他来源不继承。"}</ControlBody>
     </PageScroll>;
     footer = source ? <Footer>
       <ActionButton label={busy(mutation) ? "正在保存…" : "保存授权"} variant="primary" disabled={!writable || !page.actions.length || page.actions.some((action) => !resource.systemActions.includes(action))} onPress={() => void run(mutation, async () => {
@@ -249,13 +249,13 @@ export function DeviceControlScreen() {
     const category = (Object.keys(CATEGORY_CAPABILITIES) as ResourceCategory[]).find((key) => CATEGORY_CAPABILITIES[key] === page.capabilityId);
     content = <PageScroll>{permissionSection(page.capabilityId, page.sourceId)}
       <ControlSection title="来源授权">
-        <ControlNote>系统权限只决定手机能否提供此能力。需要在具体来源下另行配置允许的资源。</ControlNote>
+
         {snapshot.sources.map((source) => <ControlRow key={source.sourceId} title={source.displayName} value={categoryAuthorizationCount(snapshot, source.sourceId, category ?? "files") + " 项长期授权"} onPress={() => category ? push({ kind: "resources", sourceId: source.sourceId, category, query: "", offset: 0 }) : push({ kind: "source", sourceId: source.sourceId })} />)}
       </ControlSection>
     </PageScroll>;
   } else if (page.kind === "requests") {
     title = "待授权请求";
-    content = <ControlList key={page.key} data={pending} itemKey={(request) => request.requestId} empty="没有待处理请求" header={<ControlNote>批准只对原任务生效。请选择请求，核对来源、实际资源和数据去向。</ControlNote>}
+    content = <ControlList key={page.key} data={pending} itemKey={(request) => request.requestId} empty="没有待处理请求" header={<ControlNote>批准仅对当前任务有效。</ControlNote>}
       renderItem={(request) => <ControlRow title={request.targetSummary} subtitle={sourceName(request.sourceId) + " · " + request.taskSummary} value={request.selectionChanged ? "需核对差异" : "待授权"} onPress={() => openRequest(request)} />} />;
   } else if (page.kind === "request") {
     const request = snapshot.requests.find((row) => row.requestId === page.requestId && row.sourceId === page.sourceId);
@@ -269,7 +269,7 @@ export function DeviceControlScreen() {
         <ControlNote>申请目标：{request.targetSummary}{"\n"}操作：{actionSummary(request.actions)}{"\n"}到期：{new Date(request.deadlineAt).toLocaleString()}</ControlNote>
       </ControlSection>
       <ControlSection title="实际资源">
-        <ControlNote>{request.resolvedResource ? request.resolvedResource.displayName + (request.resolvedResource.identitySummary ? "\n" + request.resolvedResource.identitySummary : "") : "尚未选择真实资源；名称和位置提示不授予访问权。"}</ControlNote>
+        <ControlNote>{request.resolvedResource ? request.resolvedResource.displayName + (request.resolvedResource.identitySummary ? "\n" + request.resolvedResource.identitySummary : "") : "尚未选择真实资源。"}</ControlNote>
         {request.selectionChanged ? <>
           <ControlNote>选择存在差异：原申请「{request.originalTargetSummary ?? request.targetSummary}」，实际选择「{request.resolvedResource?.displayName}」。请明确核对后再批准。</ControlNote>
           <ControlToggle label="我确认按上述实际资源继续" value={page.confirmedDifference === selectionConfirmationKey(request)} disabled={!active || busy(mutation)} onChange={(value) => updatePage(page.key, (current) => current.kind === "request" ? { ...current, confirmedDifference: value ? selectionConfirmationKey(request) : undefined } : current)} />
@@ -313,7 +313,7 @@ export function DeviceControlScreen() {
     </ControlSection></PageScroll>;
   } else if (page.kind === "audit") {
     title = "数据与访问记录";
-    content = <ControlList key={page.key} data={[...snapshot.audit].reverse()} itemKey={(row) => row.auditId} empty="暂无访问记录" header={<ControlNote>屏幕文字、节点、截图和选定文件内容可能发送到所选模型服务或指定电脑。停止、撤销不能追回已发送内容。记录仅含来源、资源摘要、操作、时间、决定和结果。</ControlNote>}
+    content = <ControlList key={page.key} data={[...snapshot.audit].reverse()} itemKey={(row) => row.auditId} empty="暂无访问记录" header={<ControlNote>屏幕、文件等数据可能发送到来源指定的模型或电脑；停止、撤销无法追回已发送内容。</ControlNote>}
       renderItem={(row) => <ControlRow title={row.resourceSummary} subtitle={sourceName(row.sourceId) + " · " + new Date(row.at).toLocaleString() + "\n" + actionSummary(row.actions) + " · " + row.decision + " · " + row.result} />} />;
   } else {
     title = "旧目录待迁移";
@@ -330,6 +330,31 @@ export function DeviceControlScreen() {
     </View>
     {error && snapshot ? <View style={{ padding: 12 }}><ControlBody muted>{error}。当前状态未知，请刷新后再保存。</ControlBody></View> : null}
     <View key={page.key} style={{ flex: 1 }}>{content}</View>{footer}<ToastHost />
+  </View>;
+}
+function PendingRequestsCard({ requests, sourceName, onOpen, onAll }: {
+  requests: readonly DeviceControlRequest[];
+  sourceName: (id: string) => string;
+  onOpen: (request: DeviceControlRequest) => void;
+  onAll: () => void;
+}) {
+  const colors = useCodexColors();
+  return <View accessibilityLiveRegion="polite" style={{ borderRadius: 16, borderWidth: 1, borderColor: colors.warn, backgroundColor: colors.bgElevated, overflow: "hidden" }}>
+    <Pressable accessibilityRole="button" accessibilityLabel="待授权请求" onPress={onAll}
+      style={({ pressed }) => ({ minHeight: 52, paddingHorizontal: 16, paddingVertical: 12, flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: pressed ? colors.bgRow : undefined })}>
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.warn }} />
+      <Text style={text(metrics.font.body, { color: colors.text, weight: "600", flex: 1 })}>待授权请求</Text>
+      <Text style={text(metrics.font.small, { color: colors.warn, weight: "600" })}>{requests.length} 项</Text>
+      <ChevronRightIcon size={16} color={colors.textTertiary} />
+    </Pressable>
+    {requests.slice(0, 2).map((request) => <Pressable key={request.requestId}
+      accessibilityRole="button" accessibilityLabel={`处理 ${sourceName(request.sourceId)} 的授权请求：${request.targetSummary}`}
+      onPress={() => onOpen(request)}
+      style={({ pressed }) => ({ minHeight: 76, paddingHorizontal: 16, paddingVertical: 12, gap: 4, borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: pressed ? colors.bgRow : undefined })}>
+      <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{sourceName(request.sourceId)}</Text>
+      <Text style={text(metrics.font.body, { color: colors.text, weight: "500", lineHeight: 23 })}>{request.targetSummary}</Text>
+      <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{actionSummary(request.actions)} · 仅此任务</Text>
+    </Pressable>)}
   </View>;
 }
 function PageScroll({ children }: { children: ReactNode }) {

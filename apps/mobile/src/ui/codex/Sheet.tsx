@@ -1,7 +1,8 @@
 /**
  * Minimal Codex mobile sheets and drawer with plain list rows.
  */
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
+import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
 import { Modal, Pressable, ScrollView, Text, View } from "react-native";
 
 import { CloseIcon } from "./icons.tsx";
@@ -16,12 +17,15 @@ export interface SheetProps {
   children: ReactNode;
   bottomInset: number;
   scroll?: boolean;
+  avoidKeyboard?: boolean;
 }
 
-export function CodexSheet({ visible, onClose, title, subtitle, children, bottomInset, scroll = true }: SheetProps) {
+export function CodexSheet({ visible, onClose, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false }: SheetProps) {
   const colors = useCodexColors();
+  const Viewport = avoidKeyboard ? KeyboardViewport : Fragment;
   return (
     <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+      <Viewport>
       <View style={{ flex: 1, justifyContent: "flex-end" }}>
         <Pressable
           accessibilityRole="button"
@@ -85,6 +89,7 @@ export function CodexSheet({ visible, onClose, title, subtitle, children, bottom
           )}
         </View>
       </View>
+      </Viewport>
     </Modal>
   );
 }

@@ -62,6 +62,7 @@ export declare function preExecuteAdapter(handler: (toolName: string, args: Reco
 } | undefined): (exec: unknown, next: () => unknown) => unknown;
 export declare class Bridge {
     private readonly activity;
+    private readonly goals;
     private readonly ctx;
     private readonly config;
     private readonly dataDir;

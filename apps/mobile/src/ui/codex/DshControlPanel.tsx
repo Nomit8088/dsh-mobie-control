@@ -207,7 +207,7 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
   const permissionDisabled = !catalog?.canSelectPermission || blockedSession;
   let options: DshSelectionOption[] = [];
   let title = "";
-  let subtitle = mode === "new" ? "用于接下来新建的会话。" : "修改当前会话；请等待执行中的回合结束。";
+  let subtitle = mode === "new" ? "用于新会话" : blockedSession ? "当前回合结束后可修改" : "用于当前会话";
   if (sheet?.kind === "model") {
     title = "选择模型";
     subtitle += " 点击模型选择思考强度，选定后一起应用。";
@@ -273,9 +273,11 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
     }
   }
   return <>
-    <DshConfigBar items={[
-      { key: "model", label: `模型 · ${modelLabel}${model ? ` · ${effortLabel}` : ""}`, accessibilityLabel: `当前模型：${modelLabel}，思考强度：${model ? effortLabel : "跟随电脑默认"}，选择模型和思考强度`, disabled: !online || busy, onPress: () => open("model") },
-      { key: "permission", label: `权限 · ${permissionLabel}`, accessibilityLabel: `当前权限：${permissionLabel}，选择权限`, disabled: !online || busy, onPress: () => open("permission") },
+    <DshConfigBar compact items={[
+      { key: "model", label: `模型 · ${modelLabel}${model ? ` · ${effortLabel}` : ""}`, compactLabel: modelLabel, accessibilityLabel: `当前模型：${modelLabel}，思考强度：${model ? effortLabel : "跟随电脑默认"}，选择模型和思考强度`, disabled: !online || busy, onPress: () => open("model") },
+      { key: "permission", label: `权限 · ${permissionLabel}`, compactLabel: permissionLabel,
+        icon: permissionPresetIcon(permissionPresetRows(catalog?.permissions).find((row) => row.id === permission)?.glyph, colors.textSecondary) ?? <InfoIcon size={16} color={colors.textSecondary} />,
+        accessibilityLabel: `当前权限：${permissionLabel}，选择权限`, disabled: !online || busy, onPress: () => open("permission") },
     ]} />
     <NativeSelectSheet visible={permissionVisible} title="选择权限" subtitle={permissionSubtitle}
       rows={permissionRows} busy={busy} error={commonError} onClose={() => setSheet(null)} onSelect={(id) => { void select(id); }}

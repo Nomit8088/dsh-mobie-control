@@ -51,7 +51,7 @@ export function createActivityPreview({ escapeHtml, icon, button }) {
     const listedJobs = jobRows(s);
     const running = listedAgents.filter((agent) => agent.activity === "running").length + listedJobs.filter((job) => job.status === "running" || job.status === "stopping").length;
     const summary = online(s) ? `子代理 ${listedAgents.length} · 后台任务 ${listedJobs.length}` : "连接后查看";
-    return `<button type="button" class="activity-strip" data-action="activity" aria-label="模拟会话活动，${escapeHtml(summary)}，点击查看">${mark(running > 0 && online(s))}<span class="activity-strip-title">会话活动</span><span class="activity-strip-summary">${escapeHtml(summary)} · 模拟</span>${running > 0 && online(s) ? `<span class="activity-strip-running">${running} 项运行中</span>` : ""}${icon("chevron", 12)}</button>`;
+    return `<button type="button" class="activity-strip" data-action="activity" aria-label="模拟会话活动，${escapeHtml(summary)}，点击查看">${mark(running > 0 && online(s))}<span class="activity-strip-title">活动 · ${running} 运行中</span><span class="activity-strip-summary">${escapeHtml(summary)} · 模拟</span>${running > 0 && online(s) ? `<span class="activity-strip-running">${running} 项运行中</span>` : ""}${icon("chevron", 12)}</button>`;
   }
   function empty(kind) {
     return `<div class="activity-empty">${mark(false)}<b>${kind === "subagent" ? "还没有子代理" : "还没有后台任务"}</b><p>${kind === "subagent" ? "新会话暂未委派任务；有活动后，子代理进展与对话会显示在这里。" : "新会话暂未启动后台任务；有活动后，可在此查看输出与运行状态。"}</p></div>`;

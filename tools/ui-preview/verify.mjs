@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { verifyCurrentPages } from "./verify-current.mjs";
+import { verifyGoalPages } from "./verify-goal.mjs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -13,7 +14,7 @@ const out = join(dirname(fileURLToPath(import.meta.url)), "out");
 const checks = [];
 function check(name, value) { assert.ok(value, name); checks.push(name); console.log("PASS " + name); }
 const { pages } = JSON.parse(await readFile(join(out, "preview-manifest.json"), "utf8"));
-assert.equal(pages.length, 21, "rendered manifest includes all current previews");
+assert.equal(pages.length, 22, "rendered manifest includes all current previews");
 for (const file of pages) {
   const source = await readFile(join(out, file), "utf8");
   const scripts = [...source.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)];
@@ -79,7 +80,7 @@ async function checkNarrowChat(name) {
     const phone = document.querySelector(${JSON.stringify(root)});
     phone.style.width = '320px'; phone.style.maxWidth = '320px';
     const bounds = phone.getBoundingClientRect();
-    const offenders = [...phone.querySelectorAll('.scroll,.conversation,.message,.chat-compact,.chat-tool-group,.config-row,.composer-wrap,.composer,.task-card,.queue-strip,.queue-card,.queue-actions')]
+    const offenders = [...phone.querySelectorAll('.scroll,.conversation,.message,.chat-compact,.chat-tool-group,.config-row,.composer-wrap,.composer,.task-card,.queue-strip,.queue-card,.queue-actions,.goal-bar,.goal-open,.goal-sheet,.goal-content,.goal-form')]
       .filter((element) => { const rect = element.getBoundingClientRect(); return rect.left < bounds.left - 1 || rect.right > bounds.right + 1 || element.scrollWidth > element.clientWidth + 1; })
       .map((element) => element.className);
     return { width: bounds.width, offenders };
@@ -123,7 +124,7 @@ async function verifyChat() {
   check("model tap opens thinking-strength selection without applying it", (await text('[role="dialog"]')).includes("思考强度") && (await text('[role="dialog"]')).includes("模型默认") && await text('[data-action="models"]') === modelBefore);
   await screenshot("preview-chat-thinking.png");
   await click('[data-action="effort-select:high"]');
-  check("choosing strength commits model and effort together and closes the picker", await evaluate(`${query('[role="dialog"]')} === null`) && (await text('[data-action="models"]')).includes("gpt-5.4") && (await text('[data-action="models"]')).includes("high"));
+  check("choosing strength commits model and effort together and closes the picker", await evaluate(`${query('[role="dialog"]')} === null`) && (await text('[data-action="models"]')).includes("gpt-5.4") && await evaluate(`${query('[data-action="models"]')}.getAttribute('aria-label').includes('high')`));
   await click('[data-action="permissions"]');
   const permissionCopy = await text('[role="dialog"]');
   await screenshot("preview-chat-permissions.png");
@@ -178,6 +179,7 @@ try {
   check("attachment-only send creates message cards and clears drafts", await evaluate(`${query('.message.user')} !== null && document.querySelectorAll(${JSON.stringify(root + ' .message-attachment')}).length === 6 && ${query('.attachment-tile')} === null`));
   await verifyChat();
   await verifyCurrentPages({ check, page, click, text, evaluate, screenshot, query, root, checkNarrowChat });
+  await verifyGoalPages({ check, page, click, text, evaluate, screenshot, query, root, checkNarrowChat, send });
   await click('[data-action="activity"]');
   check("activity list opens inside chat with idle state distinguished", (await text(".activity-content")).includes("当前空闲"));
   await screenshot("preview-activity.png");

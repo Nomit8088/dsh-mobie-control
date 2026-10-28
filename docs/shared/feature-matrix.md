@@ -14,7 +14,8 @@
 | 工作区选择、分页会话列表、归档、置顶、排序 | bridge + App | 已实现；[分页记录](../archive/handoff/2026-10-26-session-list-scaling.md) |
 | 跨工作区运行中 / 待审批提示 | bridge + App | 已实现；[活动记录](../archive/handoff/2026-10-26-workspace-activity.md) |
 | 审批、提问与多端结果对账 | bridge + App | 已实现；回答受理和持久结算分别展示 |
-| 繁忙时排队 / steer、队列查看 / 移除 / 立即发送 | bridge + App | 已实现；[队列记录](../archive/handoff/2026-10-27-send-while-busy-queue.md)；依赖宿主 `session/queue` 能力 |
+| 繁忙时排队 / steer、队列查看 / 编辑 / 移除 / 立即发送 | bridge + App | 已实现；[App 使用](../app/usage.md)；写操作依赖宿主 `session/queue` 能力 |
+| 会话目标状态、暂停/恢复、编辑与清除 | bridge + App | 已实现；[目标协议](protocol.md)与[App 使用](../app/usage.md)；持久投影和运行时 activation 分开，缺能力只读 |
 | 模型、推理强度、权限及 Agent 预设选择 | bridge + App | 已实现；按宿主清单与能力开放 |
 | 子代理历史、后台 job 输出与请求停止 | bridge + App | 已实现；[会话活动记录](../archive/handoff/2026-10-21-session-activity.md) |
 | 图片 / 文件附件上传 | bridge + App | 已实现；[附件记录](../archive/handoff/2026-10-21-attachments.md) |

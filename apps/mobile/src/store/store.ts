@@ -119,6 +119,7 @@ import {
   type UpdateStatus,
 } from "../update/logic.ts";
 import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } from "../contracts/update.ts";
+import { INITIAL_GOAL, createSessionGoalController, type SessionGoalState, type SessionGoalActions } from "./session-goal.ts";
 import { INITIAL_ACTIVITY, createSessionActivityController, type SessionActivityState, type SessionActivityActions } from "./session-activity.ts";
 
 /**
@@ -269,7 +270,7 @@ export interface LastSendAttempt {
   attachments: DraftAttachment[];
 }
 
-export interface AppState extends SessionActivityState {
+export interface AppState extends SessionActivityState, SessionGoalState {
   /** True once initial host data has been loaded (success or failure). */
   ready: boolean;
   bootError?: string;
@@ -418,7 +419,7 @@ export interface AppState extends SessionActivityState {
   /** One in-flight queue mutation, keyed by item id, so a row cannot double-submit. */
   queueBusy: string | null;
   /** Action for the in-flight row, so the UI distinguishes cancellation from steering. */
-  queueAction: "remove" | "steer" | null;
+  queueAction: "edit" | "remove" | "steer" | null;
   queueError?: string;
 
   /** Raw dependency container, exposed for screens that need optional seams (e.g. the preview cache). */
@@ -445,7 +446,7 @@ export interface AppState extends SessionActivityState {
   updateSupported: boolean;
 }
 
-export interface AppActions extends SessionActivityActions {
+export interface AppActions extends SessionActivityActions, SessionGoalActions {
   init(): Promise<void>;
   dispose(): void;
   navigate(route: ScreenRoute): void;
@@ -573,6 +574,7 @@ export interface AppActions extends SessionActivityActions {
    * method the host never advertised. After acceptance the authoritative `inbox`
    * projection is re-read; until then the row remains visible with actions locked.
    */
+  editQueuedMessage(itemId: string, text: string): Promise<boolean>;
   removeQueuedMessage(itemId: string): Promise<boolean>;
   /**
    * Promote one queued message into the running turn (protocol §5.13 "steer").
@@ -615,6 +617,7 @@ export type AppStore = AppState & AppActions;
 export type AppStoreApi = StoreApi<AppStore>;
 
 const INITIAL_STATE: AppState = {
+  ...INITIAL_GOAL,
   ...INITIAL_ACTIVITY,
   ready: false,
   routes: [{ name: "hosts" }],
@@ -806,6 +809,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     const activity = createSessionActivityController(deps, set, get, () => disposed);
+    const goalController = createSessionGoalController(deps, set, get, () => reducer, () => disposed);
     let controlEpoch = 0;
     let subscriptionRequest = 0;
     let sessionsRequest = 0;
@@ -846,6 +850,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       return scope !== null && current !== null && current.hostId === scope.hostId && current.generation === scope.generation && current.epoch === scope.epoch;
     }
     function clearControls(clearChoices = true): void {
+      goalController.reset();
       activity.reset();
       clearPendingQueue();
       if (clearChoices) presetPreferenceRevision += 1;
@@ -934,6 +939,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
      */
     function refreshAttachmentSurface(): void {
       const limits = deps.client.attachmentLimits ?? DEFAULT_ATTACHMENT_LIMITS;
+      goalController.capabilities();
       const caps = deps.client.capabilities;
       const ready = get().phase.kind === "ready";
       const capability = ready && caps !== undefined && caps.includes("attachment");
@@ -1071,7 +1077,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
      */
     async function mutateQueue(
       itemId: string,
-      action: { kind: "remove" } | { kind: "steer" },
+      action: { kind: "edit"; content: { type: "text"; text: string }[] } | { kind: "remove" } | { kind: "steer" },
       successText: string,
     ): Promise<boolean> {
       const sessionId = get().activeSessionId;
@@ -1094,6 +1100,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       if (isPendingRow) {
         get().showToast("这条消息还在等待电脑确认，请稍后再试", "info");
         return false;
+      }
+      if (action.kind === "edit") {
+        const item = get().chat?.queue;
+        if (item?.status !== "ready" || item.items.find((row) => row.id === itemId)?.textOnly !== true) {
+          set({ queueError: "这条消息暂不可编辑，请刷新队列" });
+          return false;
+        }
       }
       const token = {};
       queueFlight = token;
@@ -1304,6 +1317,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // optimistic rows are reconciled here — one place, so the strip can never
         // render a row the projection has already retired.
         reconcileQueue(state.queue);
+        goalController.reconcile(state);
       });
       return created;
     }
@@ -1390,6 +1404,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     async function subscribeSession(sessionId: string, title?: string): Promise<boolean> {
+      goalController.reset();
       activity.reset();
       clearPendingQueue();
       const scope = controlScope();
@@ -1414,6 +1429,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         await resyncActiveSession("replay-gap");
       }
       void get().refreshSessionSettings();
+      goalController.reconcile(created.getState());
+      void get().refreshGoal();
       return true;
     }
 
@@ -1963,6 +1980,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       ...INITIAL_STATE,
       deps,
       ...activity.actions,
+      ...goalController.actions,
 
       async init() {
         wireEvents();
@@ -2697,6 +2715,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async refreshSessionMetrics() {
+        void get().refreshGoal();
         const scope = controlScope();
         const sessionId = get().activeSessionId;
         const target = reducer;
@@ -3078,6 +3097,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async closeSession() {
+        goalController.reset();
         activity.reset();
         clearPendingQueue();
         subscriptionRequest += 1;
@@ -3160,6 +3180,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       clearStopping() {
         if (get().stopping) set({ stopping: false });
+      },
+
+      async editQueuedMessage(itemId, text) {
+        if (text.trim().length === 0 || text.length > 32_000) {
+          set({ queueError: text.trim().length === 0 ? "请输入消息内容" : "消息不能超过 32000 个字符" });
+          return false;
+        }
+        return mutateQueue(itemId, { kind: "edit", content: [{ type: "text", text }] }, "已保存排队消息");
       },
 
       async removeQueuedMessage(itemId) {

@@ -35,9 +35,9 @@ test("a well-formed inbox parses both lists with the target attached", () => {
   assert.equal(view.status, "ready");
   assert.deepEqual(view.items, [
     // next-step runs soonest, so it renders first.
-    { id: "m3", text: "顺便重命名", target: "next-step" },
-    { id: "m1", text: "先跑测试", target: "next-turn" },
-    { id: "m2", text: "再看日志", target: "next-turn" },
+    { id: "m3", text: "顺便重命名", target: "next-step", textOnly: true },
+    { id: "m1", text: "先跑测试", target: "next-turn", textOnly: true },
+    { id: "m2", text: "再看日志", target: "next-turn", textOnly: true },
   ]);
 });
 
@@ -171,7 +171,7 @@ test("session/projections envelopes are unwrapped, migration and null are unknow
   const inbox = { "next-turn": [message("m1", "排队")], "next-step": [] };
   assert.deepEqual(parseSessionQueue({ kind: "sequenced", asOfSeq: 9, values: { inbox } }), {
     status: "ready",
-    items: [{ id: "m1", text: "排队", target: "next-turn" }],
+    items: [{ id: "m1", text: "排队", target: "next-turn", textOnly: true }],
   });
   // A bare values map (older bridge) is accepted the same way.
   assert.equal(parseSessionQueue({ inbox }).status, "ready");
@@ -235,7 +235,7 @@ test("compose keeps durable rows first and pending rows last within their target
   const view = {
     status: "ready",
     items: [
-      { id: "s1", text: "下一步", target: "next-step" },
+      { id: "s1", text: "下一步", target: "next-step", textOnly: true },
       { id: "t1", text: "下一回合", target: "next-turn" },
     ],
   };

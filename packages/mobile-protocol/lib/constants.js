@@ -87,6 +87,8 @@ export const BRIDGE_CAPABILITIES = [
     "session/job/output",
     "session/job/kill",
     "session/projections",
+    "session/goal/get",
+    "session/goal/update",
     "session/assistantStream",
     "attachment",
     "pending/list",
@@ -98,6 +100,8 @@ export const BRIDGE_CAPABILITIES = [
     "device",
 ];
 /** Capability bit gating the attachment upload + prompt content surface. */
+export const CAP_SESSION_GOAL_GET = "session/goal/get";
+export const CAP_SESSION_GOAL_UPDATE = "session/goal/update";
 export const CAP_ATTACHMENT = "attachment";
 /** Capability bit gating the deliverable file read surface (protocol §5.11). */
 export const CAP_FILE = "file";

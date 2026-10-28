@@ -230,6 +230,16 @@ export function ArrowUpIcon({ size = 18, color, style }: IconProps) {
   );
 }
 
+/** Three slider tracks: quick controls and send options. */
+export function SlidersIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  return <View style={[{ width: size, height: size, justifyContent: "space-around" }, style]}>
+    {[0.28, 0.7, 0.4].map((position, index) => <View key={index} style={{ height: 2, backgroundColor: ink, borderRadius: 1 }}>
+      <View style={{ position: "absolute", left: size * position, top: -2, width: 4, height: 6, borderRadius: 2, backgroundColor: ink }} />
+    </View>)}
+  </View>;
+}
+
 /** Microphone: capsule + stand. */
 export function MicIcon({ size = 18, color, style }: IconProps) {
   const ink = useIconColor(color, "text");

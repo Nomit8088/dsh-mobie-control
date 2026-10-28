@@ -203,6 +203,8 @@ export interface AppClient {
   executeCommand?(args: MethodArgsMap["command/execute"]): Promise<CommandExecuteValue>;
   sessionSettings?(sessionId: string): Promise<SessionControlSettings | null>;
   updateSessionSettings?(patch: SessionSettingsPatch): Promise<SessionControlSettings>;
+  sessionGoal?(sessionId: string): Promise<MethodValueMap["session/goal/get"]>;
+  updateSessionGoal?(args: MethodArgsMap["session/goal/update"]): Promise<MethodValueMap["session/goal/update"]>;
   sessionProjections?(sessionId: string): Promise<ProjectionValue>;
   /**
    * Pending-inbox mutation (protocol §5.13). Requires the host's `session/queue`

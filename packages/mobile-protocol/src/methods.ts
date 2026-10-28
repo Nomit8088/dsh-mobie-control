@@ -1,6 +1,7 @@
 /** mobile/v1 method args and values (docs/shared/protocol.md §5, §7). */
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
+import type { SessionGoalUpdateArgs, SessionGoalValue } from "./goals.ts";
 import type { HostInfo } from "./frames.ts";
 import type { Limits } from "./constants.ts";
 import type { ControlCatalog, SessionControlSettings, SessionSettingsPatch } from "./controls.ts";
@@ -343,6 +344,8 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap {
   "session/subscribe": { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: number };
   "session/unsubscribe": { subId: string };
   "session/projections": { sessionId: string };
+  "session/goal/get": { sessionId: string };
+  "session/goal/update": SessionGoalUpdateArgs;
   /**
    * Attachment upload (protocol §5.10). `uploadId` is client-minted and stable
    * across retries; `begin` is idempotent so a dropped connection resumes from
@@ -446,6 +449,8 @@ export type MethodValueMap = DeviceControlMethodValueMap & {
   "session/subscribe": { subId: string; snapshot: SessionSnapshot };
   "session/unsubscribe": Record<string, never>;
   "session/projections": ProjectionValue;
+  "session/goal/get": SessionGoalValue;
+  "session/goal/update": SessionGoalValue;
   "attachment/begin": {
     uploadId: string;
     /** Bytes already staged for this uploadId (0 for a fresh upload). */

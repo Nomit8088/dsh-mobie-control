@@ -395,7 +395,7 @@ test("the wrapper still reports its laid-out height to the screens", () => {
 
 test("the fixed 44dp height is replaced by a measured, clamped height", () => {
   // Locate the JSX element (the imports also contain `TextInput...` names).
-  const start = composerSource.search(/<TextInput\r?\n/);
+  const start = composerSource.search(/<TextInput\s/);
   assert.ok(start > 0, "the TextInput JSX is present");
   const inputBlock = composerSource.slice(start, composerSource.indexOf("/>", start));
   assert.match(inputBlock, /height: inputHeight/, "the box follows the measured height");

@@ -58,6 +58,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 - `index.ts` 使用命名导出暴露 `Config` 和 `apply`，并返回异步 disposer。改变导出形状或遗漏释放会影响配置页和插件重载。
 - 会话发送适配 `sessionController.prompt`，bridge 按请求身份合并在途发送；审批采用 owner 事件流和 durable 结算。详见[共享协议](../shared/protocol.md)。
+- 会话目标经可选本地 `ctx.get("goals")` 服务适配；`session/goal/get` 与 `session/goal/update` 分别按实际方法公布能力。通过 `resolveAgent` 查找时可能 attach 已有持久化会话（与官方 Remote 相同），不创建新会话、不自动启用目标。写入使用精确目标 ID/revision，冲突不自动重试，清除不调用取消回合。入口见 [Goal 适配](../../packages/dsh-mobile-bridge/src/goals.ts)。
 - 配对页缺失：先查插件加载、engines、构建产物及宿主 Web 服务；本机 admin 端口占用不应让同源 GUI 入口一起消失。
 - 手机连接失败：核对二维码地址、LAN 可达性、端口和 SPKI pin；公网中继另查 Gateway 主机在线状态及授权同步。
 - 页面有入口但调用不可用：核对实际 capability、宿主可选服务和双方版本；队列、工作区及设备控制均有条件启用。

@@ -30,6 +30,8 @@ export interface QueueRowView {
   pending: boolean;
   /** Remove is offered only for a durable row on a host that can mutate queues. */
   canRemove: boolean;
+  /** Editing replaces all content, so only confirmed text-only items qualify. */
+  canEdit: boolean;
   /**
    * Steer needs the queue capability AND a live turn AND a `next-turn` item: the
    * host refuses `next-step` and idle sessions with `session/steer-unavailable`.
@@ -70,6 +72,7 @@ export function queueRows(
     targetLabel: queueTargetLabel(item.target),
     pending: false,
     canRemove: options.canMutate && options.busyItemId === null,
+    canEdit: options.canMutate && item.textOnly === true && options.busyItemId === null,
     canSteer: options.canMutate && options.busy && item.target === "next-turn" && options.busyItemId === null,
   }));
   for (const row of pending) {
@@ -82,6 +85,7 @@ export function queueRows(
       targetLabel: queueTargetLabel(row.target),
       pending: true,
       canRemove: false,
+      canEdit: false,
       canSteer: false,
     });
   }
