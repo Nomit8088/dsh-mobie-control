@@ -1,7 +1,8 @@
 /** Real-browser smoke checks for generated standalone previews. Run render.mjs first. */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { verifyCurrentPages } from "./verify-current.mjs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -11,7 +12,9 @@ import { setTimeout as delay } from "node:timers/promises";
 const out = join(dirname(fileURLToPath(import.meta.url)), "out");
 const checks = [];
 function check(name, value) { assert.ok(value, name); checks.push(name); console.log("PASS " + name); }
-for (const file of (await readdir(out)).filter((name) => name.endsWith(".html"))) {
+const { pages } = JSON.parse(await readFile(join(out, "preview-manifest.json"), "utf8"));
+assert.equal(pages.length, 21, "rendered manifest includes all current previews");
+for (const file of pages) {
   const source = await readFile(join(out, file), "utf8");
   const scripts = [...source.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)];
   assert.ok(scripts.length > 0, file + " has inline runtime");
@@ -48,9 +51,10 @@ async function page(file) {
   // The generated pages are plain files, so a reload inside one browser session
   // can otherwise be served from the HTTP/file cache and verified stale.
   await send("Network.setCacheDisabled", { cacheDisabled: true });
-  await send("Page.navigate", { url: pathToFileURL(join(out, file)).href + "?cb=" + String(Date.now()) });
+  const url = pathToFileURL(join(out, file)).href + "?cb=" + String(Date.now());
+  await send("Page.navigate", { url });
   for (let attempt = 0; attempt < 100; attempt++) {
-    if (await evaluate('document.readyState === "complete" && document.querySelector("[data-phone] .composer") !== null')) return;
+    if (await evaluate(`location.href === ${JSON.stringify(url)} && document.readyState === "complete" && document.querySelector("[data-phone] .composer") !== null`)) return;
     await delay(100);
   }
   throw new Error("page did not render " + file);
@@ -62,6 +66,7 @@ async function text(selector) { return evaluate(`${query(selector)}?.textContent
 /** `text`/`click` above scope their selector to the dark phone; this one does not. */
 const pageQuery = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
 async function screenshot(name) {
+  await evaluate("window.scrollTo(0, 0)");
   const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   await writeFile(join(out, name), Buffer.from(shot.data, "base64"));
 }
@@ -74,7 +79,7 @@ async function checkNarrowChat(name) {
     const phone = document.querySelector(${JSON.stringify(root)});
     phone.style.width = '320px'; phone.style.maxWidth = '320px';
     const bounds = phone.getBoundingClientRect();
-    const offenders = [...phone.querySelectorAll('.scroll,.conversation,.message,.chat-compact,.chat-tool-group,.config-row,.composer-wrap,.composer')]
+    const offenders = [...phone.querySelectorAll('.scroll,.conversation,.message,.chat-compact,.chat-tool-group,.config-row,.composer-wrap,.composer,.task-card,.queue-strip,.queue-card,.queue-actions')]
       .filter((element) => { const rect = element.getBoundingClientRect(); return rect.left < bounds.left - 1 || rect.right > bounds.right + 1 || element.scrollWidth > element.clientWidth + 1; })
       .map((element) => element.className);
     return { width: bounds.width, offenders };
@@ -172,6 +177,7 @@ try {
   await click('[data-send]');
   check("attachment-only send creates message cards and clears drafts", await evaluate(`${query('.message.user')} !== null && document.querySelectorAll(${JSON.stringify(root + ' .message-attachment')}).length === 6 && ${query('.attachment-tile')} === null`));
   await verifyChat();
+  await verifyCurrentPages({ check, page, click, text, evaluate, screenshot, query, root, checkNarrowChat });
   await click('[data-action="activity"]');
   check("activity list opens inside chat with idle state distinguished", (await text(".activity-content")).includes("当前空闲"));
   await screenshot("preview-activity.png");

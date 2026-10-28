@@ -184,9 +184,7 @@
     node tools/ui-preview/render.mjs empty dark       # 未配对空态
     node tools/ui-preview/render.mjs offline light    # 浅色
 
-输出 tools/ui-preview/out/control-*.html（已加入 .gitignore）。生成器直接
-import palette.ts，因此预览与 App 的颜色/间距不会漂移。窗口按 1200x2670
-设计稿尺寸渲染，便于与截图逐项对照。
+输出 `tools/ui-preview/out/` 下的控制页及会话、任务、队列、手机授权、设置等交互场景（已加入 .gitignore）。生成器直接复用 `palette.ts`；手机视口为 390×844，默认深浅色对照，浏览器验证使用 1200×1150 画布，并单独检查 320px 窄屏。入口及产物详见[预览工具](../../tools/ui-preview/README.md)。
 
 首页布局另有真实浏览器验收：
 

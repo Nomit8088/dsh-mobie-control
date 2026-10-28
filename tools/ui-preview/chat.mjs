@@ -13,8 +13,8 @@ export function buildChatFixtures() {
     { id: "read", toolName: "read", status: "done", argsText: '{"file_path":"src/screens/ChatScreen.tsx"}', resultText: "已读取会话页面与消息列表组件。" },
     { id: "grep", toolName: "grep", status: "done", argsText: '{"pattern":"compact|Markdown","path":"apps/mobile/src"}', resultText: "找到 compact 标记与 Markdown 渲染入口。" },
     { id: "edit", toolName: "edit", status: "done", argsText: '{"file_path":"src/ui/codex/ChatMessageViews.tsx"}', resultText: "已更新消息组件。" },
-    { id: "typecheck", toolName: "pwsh", status: "done", argsText: '{"command":"pnpm typecheck:mobile"}', resultText: "TypeScript 类型检查通过。" },
-    { id: "test", toolName: "pwsh", status: "done", argsText: '{"command":"node --test apps/mobile/test/*.test.mjs"}', resultText: "593 tests passed · 0 failed（模拟输出）" },
+    { id: "typecheck", toolName: "pwsh", status: "done", argsText: '{"command":"pnpm typecheck:app"}', resultText: "TypeScript 类型检查通过。" },
+    { id: "test", toolName: "pwsh", status: "done", argsText: '{"command":"node --test apps/mobile/test/*.test.mjs"}', resultText: "模拟 App 回归完成 · 0 项失败（演示输出，不代表实际验证结果）" },
     { id: "verify", toolName: "pwsh", status: "running", argsText: '{"command":"git diff --check"}', resultText: "等待模拟执行结果…" },
   ].map((tool, index) => ({ ...tool, kind: "tool", callId: tool.id, seq: index + 1, argsSummary: summarizeToolArgs(tool.argsText) }));
   const compactText = "## 历史摘要\n\n用户希望优化手机端的会话阅读体验。\n\n- **回答**：正常显示标题、列表、表格与代码。\n- **compact**：默认只展示一行摘要，可展开查看详情。\n- **连续工具调用**：合并为工具组，保留每条调用的参数与结果。\n\n> 保持当前 App 的中性配色、圆角卡片和底部输入区。\n\n" + Array.from({ length: 8 }, (_, index) => `${index + 1}. 已完成的历史阶段：核对消息数据与页面布局。`).join("\n");
