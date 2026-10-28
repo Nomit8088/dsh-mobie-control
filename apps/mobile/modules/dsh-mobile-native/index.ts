@@ -139,6 +139,13 @@ export interface NativeControlDocument {
   userId: string; selection: "existing" | "create"; systemActions: string[];
 }
 
+export interface NativeDeviceSystemPermission {
+  id: "media" | "calendar";
+  status: "granted" | "partial" | "denied" | "unknown";
+  /** True only when at least one missing runtime permission may be requested. */
+  canAskAgain: boolean;
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
   deviceControlInstallContext(context: NativeControlInstallContext): Promise<void>;
@@ -217,7 +224,11 @@ export interface DshMobileNativeApi {
   // ---- device tool kernel (protocol §5.12, src/device/executor.ts) --------------------
   /** Per-tool platform states (fs roots, media/calendar permission). */
   devicePermissionStates(): Promise<Array<{ id: string; v: number; state: string; granted?: string[] }>>;
-  /** Fires the system dialog for one android permission; JS re-reads states on resume. */
+  /** Expo getPermissions metadata; does not request or grant any source access. */
+  deviceSystemPermissionStates(): Promise<NativeDeviceSystemPermission[]>;
+  /** Best-effort permission page with this App's details page as fallback. */
+  deviceControlOpenPermissionSettings(capabilityId: "media" | "calendar"): Promise<void>;
+  /** Requests missing runtime permission when re-askable; JS re-reads states on resume. */
   ensureDevicePermission(permission: string): Promise<boolean>;
   /** Entries include a canonical logical path, reusable by deviceFsRead/deviceFsWrite. */
   deviceFsList(root: string, max: number): Promise<Array<{ name: string; path?: string; kind: string; bytes?: number }>>;

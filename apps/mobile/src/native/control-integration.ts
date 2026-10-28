@@ -1,7 +1,7 @@
 /** Phone UI/transport integration. Only bootstrap receives this administrative surface. */
 import { sha256 } from "@noble/hashes/sha2.js";
 import { type DeviceControlMethod, type DeviceControlEventFrame } from "@dsh-mobile/protocol";
-import type { DshMobileNativeApi, NativeControlDocument } from "../../modules/dsh-mobile-native/index.ts";
+import type { DshMobileNativeApi, NativeControlDocument, NativeDeviceSystemPermission } from "../../modules/dsh-mobile-native/index.ts";
 import type { DeviceControlApi, DeviceControlResource, DeviceControlRequest, DeviceControlSnapshot } from "../contracts/device-control.ts";
 import type { DeviceControlRuntime } from "../contracts/control-runtime.ts";
 import type { HostStore, HostBinding } from "../contracts/host.ts";
@@ -51,21 +51,42 @@ export async function createControlAdministration(options: {
       selectionKind: request.target.kind === "intent" ? request.target.intent.kind : resolved?.kind === "app" ? "app" : resolved?.kind === "directory" ? "directory" : "file",
       selectionChanged: request.selectionChanged, ...(request.reason?.startsWith("selection_accepted:") ? { replacesRequestId: request.reason.slice("selection_accepted:".length) } : {}), dataDestination: destination(request.sourceId) };
   };
+  const systemPermissions = async (tools: Array<{ id: string; state: string }>): Promise<NativeDeviceSystemPermission[]> => {
+    if (typeof native.deviceSystemPermissionStates === "function") return native.deviceSystemPermissionStates();
+    // Older installed native modules cannot report Expo's blocked state. Never invent re-askability.
+    return (["media", "calendar"] as const).map((id) => {
+      const state = tools.find((row) => row.id === (id === "media" ? "media.search" : "calendar.read"))?.state;
+      return { id, status: state === "granted" || state === "partial" || state === "denied" ? state : "unknown" as const, canAskAgain: false };
+    });
+  };
+  const permissionFor = (rows: NativeDeviceSystemPermission[], id: string) => {
+    const { status, canAskAgain } = rows.find((row) => row.id === id) ?? { status: "unknown" as const, canAskAgain: false };
+    return { status, canAskAgain };
+  };
+  const requestSystemPermission = async (id: "media" | "calendar") => {
+    const current = permissionFor(await systemPermissions(await options.platform.toolStates()), id);
+    if (current.status === "granted") return true;
+    if (!current.canAskAgain || current.status === "unknown") return current.status === "partial";
+    return native.ensureDevicePermission(id === "calendar" ? "android.permission.READ_CALENDAR" : "android.permission.READ_MEDIA_IMAGES");
+  };
   const api: DeviceControlApi = {
     async snapshot() {
       await registerSources();
       const [s, caps, tools, hosts, migrationPending] = await Promise.all([service.snapshot(), native.deviceControlCapabilities(), options.platform.toolStates(), options.hostStore.list(), options.migrationPending()]);
       const localPolicy = s.sources.find((r) => r.sourceId === "local:assistant");
       const anyGrant = (kind: string) => s.grants.some((g) => s.resources.find((r) => r.resourceId === g.resourceId)?.kind === kind);
-      const systemState = (toolId: string) => tools.find((r) => r.id === toolId)?.state;
+      const permissions = await systemPermissions(tools);
+      const mediaPermission = permissionFor(permissions, "media");
+      const calendarPermission = permissionFor(permissions, "calendar");
+      const screenUnsupported = [caps.apiLevel < 30 ? "完整屏幕查看需要 Android 11（API 30）及以上；当前系统版本不支持截图。" : undefined, !caps.profileSupported ? "当前 Android 用户资料无法安全验证（可能存在多用户或工作资料）；暂不支持此设备的界面控制。" : undefined].filter(Boolean).join(" ");
       const available = (kind: string, actual: boolean, supported = true) => !supported ? "unsupported" as const : !actual ? "system_permission_required" as const : !anyGrant(kind) ? "unconfigured" as const : s.settings.paused ? "temporarily_unavailable" as const : "available" as const;
       const value: DeviceControlSnapshot = {
         revision: s.revision, settings: s.settings,
         capabilities: [
-          { id: "screen", label: "屏幕查看与界面操作", status: available("app", caps.accessibilityEnabled, caps.apiLevel >= 30 && caps.profileSupported), canRequestSystemPermission: true, detail: caps.accessibilityEnabled ? "无障碍已开启；仍按来源与应用范围检查窗口、锁屏和遮挡。" : "请手动开启无障碍服务；屏幕与节点内容将发送到任务来源的模型服务。" },
-          { id: "files", label: "文件目录", status: available("directory", true), detail: "使用用户选定的目录与独立工作目录；文件工具删除权限默认关闭。" },
-          { id: "media", label: "相册", status: systemState("media.search") === "partial" ? "partial" : available("media", systemState("media.search") === "granted"), canRequestSystemPermission: true },
-          { id: "calendar", label: "日历", status: available("calendar", systemState("calendar.read") === "granted"), canRequestSystemPermission: true },
+          { id: "screen", label: "屏幕查看与界面操作", status: available("app", caps.accessibilityEnabled, caps.apiLevel >= 30 && caps.profileSupported), systemPermission: { status: caps.accessibilityEnabled ? "granted" : "denied", canAskAgain: false }, canRequestSystemPermission: true, detail: screenUnsupported || (caps.accessibilityEnabled ? "无障碍已开启；仍按来源与应用范围检查窗口、锁屏和遮挡。" : "请手动开启无障碍服务；屏幕与节点内容将发送到任务来源的模型服务。") },
+          { id: "files", label: "文件目录", status: available("directory", true), systemPermission: { status: "not_required", canAskAgain: false }, detail: "使用用户选定的目录与独立工作目录；文件工具删除权限默认关闭。" },
+          { id: "media", label: "相册", status: mediaPermission.status === "unknown" ? "unknown" : mediaPermission.status === "partial" ? "partial" : available("media", mediaPermission.status === "granted"), systemPermission: mediaPermission, canRequestSystemPermission: true },
+          { id: "calendar", label: "日历", status: calendarPermission.status === "unknown" ? "unknown" : available("calendar", calendarPermission.status === "granted"), systemPermission: calendarPermission, canRequestSystemPermission: true },
         ],
         sources: s.sources.map((source) => { const host = hosts.find((h) => hostControlSourceId(h) === source.sourceId); return { sourceId: source.sourceId, kind: source.kind, displayName: source.displayName ?? host?.hostName ?? (source.kind === "local" ? "本机助手" : "已配对电脑"), enabled: source.enabled,
           online: source.kind === "local" ? Boolean(localPolicy) : client.phase.kind === "ready" && client.currentHost !== null && hostControlSourceId(client.currentHost) === source.sourceId, dataDestination: destination(source.sourceId) }; }),
@@ -82,10 +103,16 @@ export async function createControlAdministration(options: {
     async stopTask(taskId) { await service.stopTask(taskId); emit(); },
     async setSourceEnabled(sourceId, enabled) { await service.setSourceEnabled(sourceId, enabled); emit(); },
     async ensureSystemPermission(id) {
-      if (id === "screen") { await native.deviceControlOpenAccessibilitySettings(); return (await native.deviceControlCapabilities()).accessibilityEnabled; }
-      if (id === "media") return native.ensureDevicePermission("android.permission.READ_MEDIA_IMAGES");
-      if (id === "calendar") return native.ensureDevicePermission("android.permission.READ_CALENDAR");
+      // Accessibility is enabled by a user in Settings; this request method never navigates implicitly.
+      if (id === "screen") return (await native.deviceControlCapabilities()).accessibilityEnabled;
+      if (id === "media" || id === "calendar") return requestSystemPermission(id);
       return false;
+    },
+    async openSystemPermissionSettings(id) {
+      if (id === "screen") { await native.deviceControlOpenAccessibilitySettings(); return; }
+      if (id !== "media" && id !== "calendar") throw new ControlError("protocol/args-invalid", "此能力没有单独的系统权限设置");
+      if (typeof native.deviceControlOpenPermissionSettings !== "function") throw new ControlError("device/version-unsupported", "当前安装版本不支持直接打开权限设置，请在系统设置中打开此 App 的权限页");
+      await native.deviceControlOpenPermissionSettings(id);
     },
     async listApps() {
       const rows: DeviceControlResource[] = [];

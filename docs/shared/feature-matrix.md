@@ -21,6 +21,7 @@
 | 主机 present 交付物读取、缓存与预览 | bridge + App | 已实现；[App 使用](../app/usage.md)；消息内附件字节预览仍可后续扩展 |
 | 本地助手、模型适配与账户授权流程 | App | 已实现；[本地助手与控制](../app/device-control.md)；真人账号推理与设备生命周期另验 |
 | 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；系统/ROM 实机矩阵待验 |
+| 手机授权分层列表、资源详情与系统权限管理 | App | 已实现；[手机控制说明](../app/device-control.md)；真实 ROM 权限弹窗及设置返回需设备验收 |
 | APK 离线签名、校验、分发、下载及安装入口 | App + Gateway | 已实现；[App 开发](../app/development.md)、[网关运维](../gateway/operations.md) |
 | 开屏、深浅色、字号和减少动态效果 | App | 已实现；[视觉规范](../app/ui-style.md)；目标设备冷启动仍需回归 |
 

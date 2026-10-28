@@ -1,271 +1,341 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AppState, Pressable, ScrollView, StatusBar, Text, View } from "react-native";
+import { AppState, BackHandler, Pressable, ScrollView, StatusBar, Text, View } from "react-native";
 import type { DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceGrantAction } from "../contracts/device-control.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { describeError } from "../store/logic.ts";
 import { ChevronLeftIcon } from "../ui/codex/icons.tsx";
-import { ActionButton, Badge, Card, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
-import { NeuSwitch } from "../ui/neu/controls.tsx";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
-import { ACTION_LABELS, CAPABILITY_LABELS, actionSummary, approveRequest, requestApprovalProblem, selectGrantResource, defaultGrantActions, selectionConfirmationKey, pendingRequests, taskStateLabel } from "./device-control-model.ts";
+import { ControlBody, ControlList, ControlNote, ControlRow, ControlSearch, ControlSection, ControlToggle } from "./device-control-components.tsx";
+import { ACTION_LABELS, CAPABILITY_LABELS, CATEGORY_CAPABILITIES, CATEGORY_LABELS, actionSummary, activeRequest, approveRequest, categoryAuthorizationCount, categoryResources, changeGrantAction, grantDraft, pendingRequests, requestApprovalProblem, resourceAuthorization, selectionConfirmationKey, systemPermissionView, taskStateLabel, type ResourceCategory } from "./device-control-model.ts";
 
 const REQUEST_STATES = { pending: "待授权", approved: "已批准", denied: "已拒绝", cancelled: "已取消", expired: "已到期", superseded: "已被新选择替代" };
 const TOP_INSET = StatusBar.currentHeight ?? 24;
+type PageData =
+  | { kind: "overview" | "sources" | "requests" | "policy" | "audit" | "migration" | "tasks" }
+  | { kind: "source"; sourceId: string }
+  | { kind: "capability"; capabilityId: string; sourceId?: string }
+  | { kind: "resources"; sourceId: string; category: ResourceCategory; query: string; offset: number }
+  | { kind: "resource"; sourceId: string; resource: DeviceControlResource; actions: DeviceGrantAction[] }
+  | { kind: "request"; requestId: string; sourceId: string; confirmedDifference?: string }
+  | { kind: "requestApps"; requestId: string; sourceId: string; taskId: string; query: string; offset: number };
+type Page = PageData & { key: string };
 
 export function DeviceControlScreen() {
   const colors = useCodexColors();
   const api = useAppStore((state) => state.deps.deviceControl);
-  const back = useAppStore((state) => state.back);
+  const storeBack = useAppStore((state) => state.back);
   const showToast = useAppStore((state) => state.showToast);
   const [snapshot, setSnapshot] = useState<DeviceControlSnapshot>();
+  const snapshotRef = useRef<DeviceControlSnapshot | undefined>(undefined);
   const [error, setError] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  const busyLock = useRef(false);
-  const [sourceId, setSourceId] = useState<string>();
-  const [draft, setDraft] = useState<{ resource: DeviceControlResource; actions: DeviceGrantAction[] }>();
-  const [selection, setSelection] = useState<DeviceControlRequest>();
-  const [confirmedDifference, setConfirmedDifference] = useState<string>();
-  const [appChoices, setAppChoices] = useState<DeviceControlResource[]>();
-  const [appRequestId, setAppRequestId] = useState<string>();
+  const [operations, setOperations] = useState<ReadonlySet<string>>(new Set());
+  const locks = useRef(new Set<string>());
+  const [pages, setPages] = useState<Page[]>([{ kind: "overview", key: "overview" }]);
+  const pagesRef = useRef(pages);
+  const nextPage = useRef(0);
+  const [apps, setApps] = useState<DeviceControlResource[]>();
+  const [appsError, setAppsError] = useState<string>();
+  const [now, setNow] = useState(Date.now);
   const readVersion = useRef(0);
   const mounted = useRef(true);
-
-  const reload = useCallback(async () => {
-    if (!api) return;
+  const page = pages[pages.length - 1]!;
+  const isCurrentPage = (key: string) => mounted.current && pagesRef.current.at(-1)?.key === key;
+  function changePages(change: (current: Page[]) => Page[]) {
+    const next = change(pagesRef.current); pagesRef.current = next; setPages(next);
+  }
+  function push(data: PageData) { changePages((current) => [...current, { ...data, key: "control-page:" + ++nextPage.current }]); }
+  function updatePage(key: string, change: (current: Page) => Page) { changePages((current) => current.map((row) => row.key === key ? change(row) : row)); }
+  const back = useCallback(() => {
+    if (pagesRef.current.length <= 1) { storeBack(); return; }
+    const next = pagesRef.current.slice(0, -1); pagesRef.current = next; setPages(next);
+  }, [storeBack]);
+  const reload = useCallback(async (): Promise<DeviceControlSnapshot | undefined> => {
+    if (!api) return undefined;
     const version = ++readVersion.current;
     try {
       const next = await api.snapshot();
-      if (!mounted.current || version !== readVersion.current) return;
-      setSnapshot(next);
-      setError(undefined);
-      setSourceId((current) => next.sources.some((row) => row.sourceId === current) ? current : next.sources[0]?.sourceId);
-      setSelection((current) => {
-        if (!current) return undefined;
-        const actual = next.requests.find((row) => row.requestId === current.requestId);
-        if (!actual || (actual.state !== "pending" && actual.state !== "superseded") || !next.tasks.some((task) => task.taskId === actual.taskId) || next.requests.some((row) => row.replacesRequestId === current.requestId)) return undefined;
-        return actual;
-      });
+      if (!mounted.current || version !== readVersion.current) return undefined;
+      snapshotRef.current = next; setSnapshot(next); setNow(Date.now()); setError(undefined); return next;
     } catch (cause) {
       if (mounted.current && version === readVersion.current) setError("状态读取失败：" + describeError(cause));
+      return undefined;
     }
   }, [api]);
   useEffect(() => {
-    mounted.current = true;
-    void reload();
+    mounted.current = true; void reload();
     const unsubscribe = api?.subscribe(() => { void reload(); });
-    const listener = AppState.addEventListener("change", (state) => { if (state === "active") void reload(); });
-    return () => { mounted.current = false; readVersion.current += 1; unsubscribe?.(); listener.remove(); };
-  }, [api, reload]);
-
-  async function act(run: () => Promise<void>, success?: string) {
-    if (busyLock.current) return;
-    busyLock.current = true;
-    setBusy(true);
-    try {
-      await run();
-      if (success && mounted.current) showToast(success, "success");
-    } catch (cause) { if (mounted.current) showToast(describeError(cause), "error"); }
-    finally { await reload(); busyLock.current = false; if (mounted.current) setBusy(false); }
+    const state = AppState.addEventListener("change", (value) => { if (value === "active") void reload(); });
+    const hardwareBack = BackHandler.addEventListener("hardwareBackPress", () => { back(); return true; });
+    return () => { mounted.current = false; readVersion.current += 1; unsubscribe?.(); state.remove(); hardwareBack.remove(); };
+  }, [api, reload, back]);
+  useEffect(() => {
+    const deadlines = snapshot?.requests.map((request) => Date.parse(request.deadlineAt)).filter((deadline) => deadline > Date.now()) ?? [];
+    if (!deadlines.length) return;
+    const timer = setTimeout(() => { setNow(Date.now()); void reload(); }, Math.min(2_147_483_647, Math.max(1, Math.min(...deadlines) - Date.now() + 5)));
+    return () => clearTimeout(timer);
+  }, [snapshot, reload]);
+  async function run(key: string, action: () => Promise<void>) {
+    if (locks.current.has(key)) return;
+    locks.current.add(key); setOperations(new Set(locks.current));
+    try { await action(); }
+    catch (cause) { if (mounted.current) showToast(describeError(cause), "error"); }
+    finally { await reload(); locks.current.delete(key); if (mounted.current) setOperations(new Set(locks.current)); }
   }
-  const sourceName = (id: string) => snapshot?.sources.find((row) => row.sourceId === id)?.displayName ?? "未知来源";
-  const source = snapshot?.sources.find((row) => row.sourceId === sourceId);
-  const controlTask = snapshot?.tasks.find((row) => row.controlsUi);
-  const shownRequests = pendingRequests(snapshot?.requests ?? [], new Set(snapshot?.tasks.map((task) => task.taskId) ?? []));
+  const busy = (key: string) => operations.has(key);
+  const pending = snapshot ? pendingRequests(snapshot.requests, new Set(snapshot.tasks.map((task) => task.taskId))).filter((request) => Date.parse(request.deadlineAt) > now) : [];
+  const sourceName = (id: string) => snapshot?.sources.find((row) => row.sourceId === id)?.displayName ?? "已失效来源";
+  const loadApps = async () => {
+    if (!api) return;
+    await run("apps:load", async () => {
+      setAppsError(undefined);
+      try { const result = await api.listApps(); if (mounted.current) setApps(result); }
+      catch (cause) { if (mounted.current) setAppsError("应用列表读取失败：" + describeError(cause)); }
+    });
+  };
+  useEffect(() => {
+    if ((page.kind === "requestApps" || page.kind === "resources" && page.category === "apps") && apps === undefined && !appsError) void loadApps();
+  }, [page.key, apps, appsError]);
 
-  async function pick(kind: "app" | "directory" | "file", writable: boolean) {
-    if (!api || !source) return;
-    await act(async () => {
-      if (kind === "app") {
-        setAppRequestId(undefined);
-        setAppChoices(await api.listApps());
-        return;
-      }
-      const picked = await selectGrantResource(api, source.sourceId, kind, writable);
+  function openResource(resource: DeviceControlResource, sourceId: string) {
+    const current = snapshotRef.current;
+    if (!current?.sources.some((source) => source.sourceId === sourceId)) return;
+    push({ kind: "resource", sourceId, resource, actions: grantDraft(current, sourceId, resource) });
+  }
+  function openRequest(request: DeviceControlRequest) { push({ kind: "request", requestId: request.requestId, sourceId: request.sourceId }); }
+  async function pickFile(kind: "file" | "directory", origin: Page & { sourceId: string }) {
+    if (!api) return;
+    const sourceId = origin.sourceId;
+    await run("picker", async () => {
+      const picked = await api.pickResource({ kind, sourceId, writable: true });
+      if (!isCurrentPage(origin.key)) return;
       if (!picked) { showToast("已取消选择，未新增授权", "info"); return; }
-      setDraft(picked);
+      const fresh = await reload();
+      if (!isCurrentPage(origin.key) || !fresh?.sources.some((source) => source.sourceId === sourceId && source.enabled)) return;
+      openResource(picked, sourceId);
     });
   }
+  async function selectRequest(request: DeviceControlRequest, origin: Page, selectedApp?: DeviceControlResource) {
+    if (!api || !snapshotRef.current || !activeRequest(snapshotRef.current, request.requestId)) return;
+    await run("request:" + request.requestId, async () => {
+      const chosen = await api.selectRequestResource(request.requestId, selectedApp?.resourceId);
+      if (!isCurrentPage(origin.key)) return;
+      if (!chosen) { showToast("已取消选择，未批准请求", "info"); return; }
+      const fresh = await reload();
+      if (!isCurrentPage(origin.key) || !fresh || chosen.sourceId !== request.sourceId || chosen.taskId !== request.taskId || !activeRequest(fresh, chosen.requestId)) return;
+      if (origin.kind === "requestApps") {
+        changePages((current) => current.slice(0, -1).map((row, index, previous) => index === previous.length - 1 && row.kind === "request" && row.sourceId === request.sourceId ? { ...row, requestId: chosen.requestId, confirmedDifference: undefined } : row));
+      } else updatePage(origin.key, (current) => current.kind === "request" ? { ...current, requestId: chosen.requestId, confirmedDifference: undefined } : current);
+    });
+  }
+  async function permissionAction(capabilityId: string) {
+    if (!api) return;
+    const cap = snapshotRef.current?.capabilities.find((row) => row.id === capabilityId); if (!cap) return;
+    const view = systemPermissionView(cap, !!api.openSystemPermissionSettings);
+    await run("permission:" + capabilityId, async () => {
+      if (view.action === "settings") await api.openSystemPermissionSettings?.(capabilityId);
+      else if (view.action === "request") {
+        await api.ensureSystemPermission(capabilityId);
+        const fresh = await reload();
+        if (fresh && mounted.current) showToast("已核对系统权限，请查看当前状态", "info");
+      }
+    });
+  }
+  function permissionSection(capabilityId: string, sourceId?: string): ReactNode {
+    const cap = snapshot?.capabilities.find((row) => row.id === capabilityId); if (!cap || !api) return null;
+    const view = systemPermissionView(cap, !!api.openSystemPermissionSettings);
+    return <ControlSection title="系统权限">
+      <ControlRow title={cap.label} value={view.label} />
+      {cap.detail ? <ControlNote>{cap.detail}</ControlNote> : null}
+      {view.action !== "none" ? <View style={{ padding: 16, paddingTop: 0 }}><ActionButton label={busy("permission:" + capabilityId) ? "正在处理系统权限…" : view.actionLabel} disabled={busy("permission:" + capabilityId)} onPress={() => void permissionAction(capabilityId)} /></View> : null}
+      <ControlNote>{sourceId ? "系统权限与此来源授权分别生效。开启系统权限不会自动允许来源访问。" : "系统权限与来源授权分别生效。请为具体来源另行授予资源范围。"}</ControlNote>
+    </ControlSection>;
+  }
 
-  return (
-    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
-      <View style={{ flexDirection: "row", alignItems: "center", padding: metrics.space.lg, borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: metrics.space.md }}>
-        <Pressable accessibilityRole="button" accessibilityLabel="返回设置" onPress={back} hitSlop={10} style={{ padding: metrics.space.xs }}><ChevronLeftIcon size={18} color={colors.text} /></Pressable>
-        <Text style={text(metrics.font.header, { color: colors.text, weight: "600", flex: 1 })}>手机能力与授权</Text>
-        <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => void reload()} />
-      </View>
-      <ScrollView contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 48 }} keyboardShouldPersistTaps="handled">
-        {!api ? <Card><Body>此版本尚未接入手机权限内核，无法管理新的授权。</Body></Card> : null}
-        {error ? <Card><Body>{error}。当前状态未知，请刷新后再操作。</Body></Card> : null}
-        {api && !snapshot && !error ? <Body>正在读取手机能力与系统权限…</Body> : null}
-        {api && snapshot ? <>
-          <Section title="能力总览">
-            <Body>{snapshot.settings.paused ? "全部模型访问已暂停，已保存的授权仍保留。" : "按来源与资源范围执行。配对本身不授予手机能力。"}</Body>
-            <Toggle label="暂停全部模型访问" value={snapshot.settings.paused} disabled={busy} onChange={(paused) => void act(() => api.updateSettings({ paused }), paused ? "已暂停全部模型访问" : "已恢复模型访问")} />
-            <Body>{controlTask ? `当前控制：${sourceName(controlTask.sourceId)} · ${controlTask.summary}` : "当前没有任务控制手机界面"}</Body>
-            {snapshot.tasks.map((task) => <View key={task.taskId} style={{ gap: 6 }}>
-              <Body>{sourceName(task.sourceId)} · {task.summary} · {taskStateLabel(task.state)}</Body>
-              <ActionButton label={task.controlsUi ? "停止当前任务" : "停止此任务"} variant="danger" disabled={busy} onPress={() => void act(() => api.stopTask(task.taskId), "已停止任务；已发生的操作无法回滚")} />
-            </View>)}
-            {snapshot.capabilities.map((row) => <View key={row.id} style={{ gap: 6, paddingTop: 8 }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}><Body>{row.label}</Body><Badge label={CAPABILITY_LABELS[row.status] ?? "状态未知"} tone={row.status === "available" ? "success" : "idle"} /></View>
-              {row.detail ? <Small>{row.detail}</Small> : null}
-              {row.canRequestSystemPermission ? <ActionButton label={`设置${row.label}系统权限`} disabled={busy} onPress={() => void act(async () => {
-                const granted = await api.ensureSystemPermission(row.id);
-                showToast(granted ? "已返回系统授权流程，正在核对实际状态" : "系统权限尚未授予或已取消，请以刷新后的状态为准", granted ? "info" : "warn");
-              })} /> : null}
-            </View>)}
-            <Small>离线、锁屏、其他任务占用是可用条件变化；不代表授权被撤销。系统设置返回后会重新读取实际状态。</Small>
-          </Section>
-
-          <Section title="执行策略">
-            <Toggle label="最终提交前确认" value={snapshot.settings.confirmFinalSubmission} disabled={busy} onChange={(confirmFinalSubmission) => void act(() => api.updateSettings({ confirmFinalSubmission }), "执行策略已更新")} />
-            <Body>默认关闭：范围内全自动执行，包括应用内最终提交。开启后，本机助手和电脑任务均受约束。</Body>
-            <Small>{snapshot.submissionAdapters.length ? `已验证流程：${snapshot.submissionAdapters.join("、")}。其他无法验证的相关步骤交由用户接管。` : "当前没有已验证的提交适配器；开启后，无法验证的相关步骤需要人工接管，不能保证通用识别所有应用的提交行为。"}</Small>
-          </Section>
-
-          <Section title="控制来源与资源范围">
-            {snapshot.sources.length === 0 ? <Body>尚无可管理来源</Body> : null}
-            <View style={{ gap: 8 }}>
-              {snapshot.sources.map((row) => <ActionButton key={row.sourceId} label={`${row.sourceId === sourceId ? "✓ " : ""}${row.displayName} · ${row.kind === "local" ? "本机助手" : row.online ? "电脑在线" : "电脑离线"}`} variant={row.sourceId === sourceId ? "primary" : "secondary"} disabled={busy} onPress={() => { setSourceId(row.sourceId); setDraft(undefined); setAppChoices(undefined); }} />)}
-            </View>
-            {source ? <>
-              <Toggle label={`允许 ${source.displayName} 访问`} value={source.enabled} disabled={busy} onChange={(enabled) => void act(() => api.setSourceEnabled(source.sourceId, enabled), enabled ? "来源已启用，仍需资源授权" : "已禁用来源；离线电脑同样立即生效")} />
-              <Small>来源标识：{source.sourceId}。同名电脑与重新配对的电脑不会继承授权。</Small>
-              <Body>数据去向：{source.dataDestination}</Body>
-              {snapshot.grants.filter((grant) => grant.sourceId === source.sourceId).map((grant) => {
-                const resource = snapshot.resources.find((row) => row.resourceId === grant.resourceId);
-                return <Card key={grant.grantId}>
-                  <Body>{resource?.displayName ?? "已失效资源"} · {grant.lifetime === "persistent" ? "长期" : "仅当前任务"}</Body>
-                  <Small>{resource?.identitySummary}{resource?.userId ? ` · 用户资料 ${resource.userId}` : ""}</Small>
-                  <Body>{actionSummary(grant.actions)}{resource?.kind === "directory" && !grant.actions.includes("delete") ? " · 永久删除关闭" : ""}</Body>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                    {resource && grant.lifetime === "persistent" ? <ActionButton label="修改范围" size="sm" disabled={busy} onPress={() => setDraft({ resource, actions: [...grant.actions] })} /> : null}
-                    <ActionButton label="撤销" variant="danger" size="sm" disabled={busy} onPress={() => void act(() => api.revokeGrant(grant.grantId), "已撤销资源授权")} />
-                  </View>
-                </Card>;
-              })}
-              <Small>选择真实应用或文件资源后，核对操作范围并保存。界面授权与文件工具授权分别生效；允许的文件管理器仍可能从界面修改文件。</Small>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                <ActionButton label="选择允许应用" disabled={busy || !source.enabled} onPress={() => void pick("app", false)} />
-                <ActionButton label="添加只读目录" disabled={busy || !source.enabled} onPress={() => void pick("directory", false)} />
-                <ActionButton label="添加可修改目录" disabled={busy || !source.enabled} onPress={() => void pick("directory", true)} />
-                <ActionButton label="选择单文件" disabled={busy || !source.enabled} onPress={() => void pick("file", false)} />
-              </View>
-              {snapshot.resources.map((resource) => <ActionButton key={resource.resourceId} label={`配置已登记资源：${resource.displayName}`} disabled={busy || !source.enabled} onPress={() => setDraft({ resource, actions: defaultGrantActions(resource, false) })} />)}
-              {draft ? <Card accent>
-                <Body>核对资源：{draft.resource.displayName}</Body>
-                <Small>{draft.resource.identitySummary}{draft.resource.userId ? ` · 用户资料 ${draft.resource.userId}` : ""}</Small>
-                <Small>操作范围仅适用于 {source.displayName}。永久删除需单独开启，系统未授予的操作不可选。</Small>
-                {draft.resource.systemActions.map((action) => <Toggle key={action} label={ACTION_LABELS[action]} value={draft.actions.includes(action)} disabled={busy} onChange={(checked) => setDraft((current) => {
-                  if (!current) return current;
-                  let actions = checked ? [...new Set([...current.actions, action])] : current.actions.filter((item) => item !== action);
-                  if (action === "act" && checked) actions = [...new Set([...actions, "observe" as const])];
-                  if (action === "observe" && !checked) actions = actions.filter((item) => item !== "act");
-                  return { ...current, actions };
-                })} />)}
-                <ActionButton label="保存此来源的长期授权" variant="primary" disabled={busy || draft.actions.length === 0 || !source.enabled || !!error} onPress={() => void act(async () => { await api.saveGrant({ sourceId: source.sourceId, resourceId: draft.resource.resourceId, actions: draft.actions }); setDraft(undefined); }, "已保存此来源的资源授权")} />
-                <ActionButton label="取消" disabled={busy} onPress={() => setDraft(undefined)} />
-              </Card> : null}
-            </> : null}
-          </Section>
-
-          {appChoices ? <Section title="选择允许应用">
-            <Small>以下来自系统可启动应用列表。包名与用户资料共同标识资源，选择后仍需核对范围。</Small>
-            {appChoices.length === 0 ? <Body>没有可选择的应用；请检查当前用户资料与系统支持状态。</Body> : appChoices.map((resource) => <View key={resource.resourceId} style={{ gap: 4 }}>
-              <ActionButton label={resource.displayName} disabled={busy} onPress={() => void act(async () => {
-                if (appRequestId) {
-                  const chosen = await api.selectRequestResource(appRequestId, resource.resourceId);
-                  setConfirmedDifference(undefined);
-                  if (!chosen) { showToast("已取消选择，未批准请求", "info"); return; }
-                  setSelection(chosen);
-                } else setDraft({ resource, actions: defaultGrantActions(resource, false) });
-                setAppChoices(undefined);
-              })} />
-              <Small>{resource.identitySummary} · 用户资料 {resource.userId ?? "未知"}</Small>
-            </View>)}
-            <ActionButton label="取消选择应用" disabled={busy} onPress={() => { setAppChoices(undefined); setAppRequestId(undefined); }} />
-          </Section> : null}
-
-          <Section title={`手机待授权 · ${shownRequests.length}`}>
-            <Small>这些请求由手机决定，不是电脑端审批。后台请求保留在此列表，不会强行打开系统弹窗。</Small>
-            {shownRequests.length === 0 ? <Body>没有待处理请求</Body> : null}
-            {shownRequests.map((requestRow) => {
-              const request = selection?.requestId === requestRow.requestId ? selection : requestRow;
-              const problem = requestApprovalProblem(request);
-              return <Card key={request.requestId} accent>
-                <Body>{sourceName(request.sourceId)} · {request.taskSummary}</Body>
-                <Small>任务：{request.taskId} · 到期：{new Date(request.deadlineAt).toLocaleString()}</Small>
-                <Body>申请目标：{request.targetSummary}</Body>
-                <Body>操作：{actionSummary(request.actions)} · 仅此任务有效</Body>
-                <Body>数据去向：{request.dataDestination}</Body>
-                {request.resolvedResource ? <Body>实际资源：{request.resolvedResource.displayName} · {request.resolvedResource.identitySummary ?? request.resolvedResource.resourceId}</Body> : <Small>尚未选择真实资源；名称与位置提示不授予访问权。</Small>}
-                {request.selectionChanged ? <>
-                  <Body>选择存在差异：原申请「{request.originalTargetSummary ?? request.targetSummary}」，实际选择「{request.resolvedResource?.displayName}」。原申请已被替代，不会执行原目标。</Body>
-                  <Toggle label="我确认按上述实际资源继续" value={selection?.requestId === request.requestId && confirmedDifference === selectionConfirmationKey(request)} disabled={busy} onChange={(value) => { setSelection(request); setConfirmedDifference(value ? selectionConfirmationKey(request) : undefined); }} />
-                </> : null}
-                {problem ? <Small>{problem}</Small> : null}
-                <View style={{ gap: 8 }}>
-                  <ActionButton label={request.resolvedResource ? "重新选择真实资源" : "选择真实资源"} disabled={busy || !!error || request.state === "superseded"} onPress={() => void act(async () => {
-                    if (request.selectionKind === "app" || request.resolvedResource?.kind === "app") {
-                      setAppRequestId(request.requestId);
-                      setAppChoices(await api.listApps());
-                      return;
-                    }
-                    const chosen = await api.selectRequestResource(request.requestId);
-                    setConfirmedDifference(undefined);
-                    if (!chosen) { showToast("已取消选择，未批准请求", "info"); return; }
-                    setSelection(chosen);
-                  })} />
-                  <ActionButton label={request.selectionChanged ? "批准实际资源，仅此任务" : "批准，仅此任务"} variant="primary" disabled={busy || !!error || !!problem || snapshot.settings.paused || (request.selectionChanged === true && !(selection?.requestId === request.requestId && confirmedDifference === selectionConfirmationKey(request)))} onPress={() => void act(async () => { await approveRequest(api, request, confirmedDifference === selectionConfirmationKey(request)); setSelection(undefined); setConfirmedDifference(undefined); }, "已批准当前任务；将重新核验资源后继续")} />
-                  <ActionButton label="拒绝" variant="danger" disabled={busy} onPress={() => void act(async () => {
-                    const result = await api.decideRequest({ requestId: request.requestId, selectionRevision: request.selectionRevision, decision: "denied", acceptSelectionChange: false });
-                    if (result.state !== "denied") throw new Error("请求未被拒绝，请查看实际状态");
-                    setSelection(undefined);
-                  }, "已拒绝；同任务重试不会重复弹出")} />
-                </View>
-              </Card>;
-            })}
-            {snapshot.requests.filter((row) => row.state !== "pending").slice(-8).reverse().map((row) => <Small key={row.requestId}>{sourceName(row.sourceId)} · {row.targetSummary} · {REQUEST_STATES[row.state]}</Small>)}
-          </Section>
-
-          <Section title="数据与访问记录">
-            <Body>屏幕文字、节点、截图和选定文件内容可能发送到本机所选模型服务，或指定电脑及其模型服务。只在授权范围内采集。</Body>
-            <Small>任务结束清理手机可控的临时授权和缓存。已回传的电脑附件、模型服务和历史数据遵循各自的保留规则，停止或撤销不能追回已发送内容。</Small>
-            <Small>访问记录仅含来源、资源摘要、操作、时间、决定和结果；不记录原图、文件全文、输入全文或密钥。</Small>
-            {snapshot.audit.length === 0 ? <Body>暂无访问记录</Body> : snapshot.audit.slice(-30).reverse().map((row) => <View key={row.auditId} style={{ borderTopWidth: 1, borderTopColor: colors.hairline, paddingTop: 8 }}>
-              <Small>{new Date(row.at).toLocaleString()} · {sourceName(row.sourceId)}</Small>
-              <Body>{row.resourceSummary} · {actionSummary(row.actions)}</Body>
-              <Small>{row.decision} · {row.result}</Small>
-            </View>)}
-          </Section>
-          {snapshot.migrationPending || (snapshot.migrationDirectories?.length ?? 0) > 0 ? <Section title="旧授权待迁移">
-            <Body>旧目录的系统访问权可以保留，但旧全局授权不会自动授予任何电脑。请在上方选择具体来源，重新选择资源并核对范围。旧写票据不会转换为新授权。</Body>
-            {snapshot.migrationDirectories?.map((directory, index) => <View key={`${index}:${directory.displayName}`} style={{ gap: 4, borderTopWidth: 1, borderTopColor: colors.hairline, paddingTop: 8 }}>
-              <Body>{directory.displayName}</Body>
-              <Small>原范围：{directory.mode === "rw" ? "读写" : "只读"} · {directory.available ? "系统访问可用" : "系统访问不可用"}</Small>
-              <Small>仅展示旧目录。请为选定来源重新选择此目录并核对授权，永久删除默认关闭。</Small>
-            </View>)}
-          </Section> : null}
+  let title = "手机能力与授权";
+  let content: ReactNode;
+  let footer: ReactNode;
+  if (!api) content = <ControlNote>此版本尚未接入手机权限管理。</ControlNote>;
+  else if (!snapshot) content = <ControlNote>{error ?? "正在读取手机能力与系统权限…"}</ControlNote>;
+  else if (page.kind === "overview") {
+    content = <PageScroll>
+      <ControlSection title="能力总览">{snapshot.capabilities.map((cap) => <ControlRow key={cap.id} title={cap.label} value={CAPABILITY_LABELS[cap.status]} onPress={() => push({ kind: "capability", capabilityId: cap.id })} />)}</ControlSection>
+      <ControlSection title="访问管理">
+        <ControlRow title="控制来源" subtitle="按本机助手或配对电脑分别授权" value={snapshot.sources.length + " 个"} onPress={() => push({ kind: "sources" })} />
+        <ControlRow title="待授权请求" subtitle="核对实际资源，仅对当前任务有效" value={pending.length + " 项"} onPress={() => push({ kind: "requests" })} />
+        <ControlRow title="当前任务" subtitle={snapshot.tasks.find((task) => task.controlsUi)?.summary ?? "当前没有任务控制手机界面"} value={snapshot.tasks.length + " 项"} onPress={() => push({ kind: "tasks" })} />
+        <ControlToggle label="暂停全部模型访问" detail="保留已保存的授权，暂停后续访问" value={snapshot.settings.paused} disabled={busy("settings:paused")} onChange={(paused) => void run("settings:paused", () => api.updateSettings({ paused }))} />
+      </ControlSection>
+      <ControlSection>
+        <ControlRow title="执行策略" value={snapshot.settings.confirmFinalSubmission ? "提交前确认" : "授权范围内自动执行"} onPress={() => push({ kind: "policy" })} />
+        <ControlRow title="数据与访问记录" value={snapshot.audit.length + " 条"} onPress={() => push({ kind: "audit" })} />
+        {snapshot.migrationPending || snapshot.migrationDirectories?.length ? <ControlRow title="旧目录待迁移" value={(snapshot.migrationDirectories?.length ?? 0) + " 项"} onPress={() => push({ kind: "migration" })} /> : null}
+      </ControlSection>
+      <ControlBody muted>配对本身不授予手机能力。系统权限、来源授权与当前可用条件分别检查。</ControlBody>
+    </PageScroll>;
+  } else if (page.kind === "sources") {
+    title = "控制来源";
+    content = <ControlList key={page.key} data={snapshot.sources} itemKey={(source) => source.sourceId} empty="尚无可管理来源" header={<ControlNote>选择一个来源，单独配置它允许访问的应用、文件和其他能力。</ControlNote>}
+      renderItem={(source) => <ControlRow title={source.displayName} subtitle={source.kind === "local" ? "本机助手" : source.online ? "电脑在线" : "电脑离线，仍可管理授权"} value={source.enabled ? "已启用" : "已停用"} onPress={() => push({ kind: "source", sourceId: source.sourceId })} />} />;
+  } else if (page.kind === "source") {
+    const source = snapshot.sources.find((row) => row.sourceId === page.sourceId); title = source?.displayName ?? "来源已失效";
+    content = source ? <PageScroll>
+      <ControlSection><ControlToggle label="允许此来源访问" detail="仍需逐项授予资源权限" value={source.enabled} disabled={busy("source:" + source.sourceId)} onChange={(enabled) => void run("source:" + source.sourceId, () => api.setSourceEnabled(source.sourceId, enabled))} /></ControlSection>
+      <ControlSection title="资源权限">{(Object.keys(CATEGORY_LABELS) as ResourceCategory[]).map((category) => <ControlRow key={category} title={CATEGORY_LABELS[category]} value={categoryAuthorizationCount(snapshot, source.sourceId, category) + " 项长期授权"} onPress={() => push({ kind: "resources", sourceId: source.sourceId, category, query: "", offset: 0 })} />)}</ControlSection>
+      <ControlSection title="数据去向"><ControlNote>{source.dataDestination}</ControlNote></ControlSection>
+      <ControlBody muted>其他来源不会继承这里的授权。来源离线不代表授权已撤销。</ControlBody>
+    </PageScroll> : <ControlNote>此来源已移除，请返回选择其他来源。</ControlNote>;
+  } else if (page.kind === "resources" || page.kind === "requestApps") {
+    const source = snapshot.sources.find((row) => row.sourceId === page.sourceId);
+    const category = page.kind === "requestApps" ? "apps" : page.category;
+    title = page.kind === "requestApps" ? "为请求选择应用" : CATEGORY_LABELS[category];
+    const resources = categoryResources(snapshot, category, apps, page.query);
+    const request = page.kind === "requestApps" ? activeRequest(snapshot, page.requestId, now) : undefined;
+    const loading = category === "apps" && busy("apps:load");
+    content = !source ? <ControlNote>来源已移除，请返回。</ControlNote> : page.kind === "requestApps" && (!request || request.sourceId !== page.sourceId || request.taskId !== page.taskId) ? <ControlNote>请求已结束或到期，不能再选择资源。</ControlNote> : <ControlList key={page.key} data={resources} itemKey={(resource) => resource.resourceId} resetKey={page.query} offset={page.offset} onScroll={(offset) => updatePage(page.key, (current) => current.kind === "resources" || current.kind === "requestApps" ? { ...current, offset } : current)}
+      header={<>
+        <ControlNote>{source.displayName}{page.kind === "requestApps" ? " · 选择后还需核对并批准当前任务" : " · 点入具体资源配置权限"}</ControlNote>
+        <ControlSearch query={page.query} label={category === "apps" ? "搜索应用名称或包名" : "搜索资源名称"} onChange={(query) => updatePage(page.key, (current) => current.kind === "resources" || current.kind === "requestApps" ? { ...current, query, offset: 0 } : current)} />
+        {category === "apps" ? <View style={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}>{appsError ? <ControlBody muted>{appsError}</ControlBody> : null}<ActionButton label={loading ? "正在读取应用…" : "刷新应用列表"} disabled={loading} onPress={() => void loadApps()} /></View> : null}
+        {category === "files" && page.kind === "resources" ? <View style={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}>
+          <ActionButton label={busy("picker") ? "正在选择资源…" : "选择目录"} disabled={!source.enabled || busy("picker")} onPress={() => void pickFile("directory", page)} />
+          <ActionButton label="选择单个文件" disabled={!source.enabled || busy("picker")} onPress={() => void pickFile("file", page)} />
+          <ControlBody muted>选择只登记资源；进入详情核对并保存后才授予访问权限。</ControlBody>
+        </View> : null}
+      </>}
+      empty={loading ? "正在读取应用列表…" : page.query ? "没有匹配的资源" : "没有可配置的资源"}
+      renderItem={(resource) => <ControlRow title={resource.displayName} subtitle={resourceAuthorization(snapshot, source.sourceId, resource)} value={resource.kind === "directory" ? "目录" : undefined}
+        disabled={page.kind === "requestApps" && busy("request:" + page.requestId)} onPress={() => {
+          if (page.kind === "requestApps" && request) void selectRequest(request, page, resource);
+          else openResource(resource, source.sourceId);
+        }} />} />;
+  } else if (page.kind === "resource") {
+    const source = snapshot.sources.find((row) => row.sourceId === page.sourceId);
+    const resource = snapshot.resources.find((row) => row.resourceId === page.resource.resourceId) ?? page.resource;
+    const mutation = "grant:" + page.sourceId + ":" + resource.resourceId;
+    const persistent = snapshot.grants.filter((grant) => grant.sourceId === page.sourceId && grant.resourceId === resource.resourceId && grant.lifetime === "persistent");
+    const category = resource.kind === "app" ? "apps" : resource.kind === "directory" || resource.kind === "file" ? "files" : resource.kind;
+    title = resource.displayName;
+    const writable = !!source?.enabled && !busy(mutation) && !error;
+    content = !source ? <ControlNote>此来源已移除，当前编辑已失效。</ControlNote> : <PageScroll>
+      <ControlSection title="授权对象"><ControlRow title={source.displayName} subtitle={source.kind === "local" ? "本机助手" : "配对电脑"} value={source.enabled ? "已启用" : "已停用"} />
+        <ControlNote>{resource.displayName}{resource.identitySummary ? "\n" + resource.identitySummary : ""}{resource.userId ? "\n用户资料 " + resource.userId : ""}</ControlNote>
+      </ControlSection>
+      <ControlSection title="此来源的长期权限">
+        {resource.systemActions.map((action) => <ControlToggle key={action} label={ACTION_LABELS[action]} value={page.actions.includes(action)} disabled={!writable} detail={action === "delete" ? "独立授权，默认关闭" : action === "act" ? "操作界面同时需要查看权限" : undefined} onChange={(checked) => updatePage(page.key, (current) => current.kind === "resource" ? { ...current, actions: changeGrantAction(current.actions, action, checked) } : current)} />)}
+        {!resource.systemActions.length ? <ControlNote>当前系统未提供可授予的操作权限。</ControlNote> : null}
+      </ControlSection>
+      {!source.enabled ? <ControlBody muted>此来源已停用。返回来源页面启用后才能保存新授权。</ControlBody> : null}
+      {permissionSection(CATEGORY_CAPABILITIES[category], source.sourceId)}
+      <ControlSection title="数据去向"><ControlNote>{source.dataDestination}</ControlNote></ControlSection>
+      <ControlBody muted>{resource.kind === "app" ? "应用界面与文件工具分别授权。允许文件管理器操作界面时，它仍可能修改文件。" : resource.kind === "file" || resource.kind === "directory" ? "这里的权限仅约束文件工具。保存前的选择和开关调整不会自动授予访问。" : "这里只授予上方来源读取此资源的权限，其他来源不会继承。"}</ControlBody>
+    </PageScroll>;
+    footer = source ? <Footer>
+      <ActionButton label={busy(mutation) ? "正在保存…" : "保存授权"} variant="primary" disabled={!writable || !page.actions.length || page.actions.some((action) => !resource.systemActions.includes(action))} onPress={() => void run(mutation, async () => {
+        if (!snapshotRef.current?.sources.some((row) => row.sourceId === page.sourceId && row.enabled)) throw new Error("此来源已停用或移除");
+        await api.saveGrant({ sourceId: page.sourceId, resourceId: resource.resourceId, actions: [...page.actions] });
+        if (mounted.current) showToast("已保存 " + source.displayName + " 的资源授权", "success");
+        if (isCurrentPage(page.key)) back();
+      })} />
+      {persistent.length ? <ActionButton label="撤销授权" variant="danger" disabled={busy(mutation)} onPress={() => void run(mutation, async () => {
+        for (const grant of persistent) await api.revokeGrant(grant.grantId);
+        if (mounted.current) showToast("已撤销 " + source.displayName + " 的资源授权", "success");
+        if (isCurrentPage(page.key)) back();
+      })} /> : null}
+    </Footer> : null;
+  } else if (page.kind === "capability") {
+    const capability = snapshot.capabilities.find((row) => row.id === page.capabilityId); title = capability?.label ?? "手机能力";
+    const category = (Object.keys(CATEGORY_CAPABILITIES) as ResourceCategory[]).find((key) => CATEGORY_CAPABILITIES[key] === page.capabilityId);
+    content = <PageScroll>{permissionSection(page.capabilityId, page.sourceId)}
+      <ControlSection title="来源授权">
+        <ControlNote>系统权限只决定手机能否提供此能力。需要在具体来源下另行配置允许的资源。</ControlNote>
+        {snapshot.sources.map((source) => <ControlRow key={source.sourceId} title={source.displayName} value={categoryAuthorizationCount(snapshot, source.sourceId, category ?? "files") + " 项长期授权"} onPress={() => category ? push({ kind: "resources", sourceId: source.sourceId, category, query: "", offset: 0 }) : push({ kind: "source", sourceId: source.sourceId })} />)}
+      </ControlSection>
+    </PageScroll>;
+  } else if (page.kind === "requests") {
+    title = "待授权请求";
+    content = <ControlList key={page.key} data={pending} itemKey={(request) => request.requestId} empty="没有待处理请求" header={<ControlNote>批准只对原任务生效。请选择请求，核对来源、实际资源和数据去向。</ControlNote>}
+      renderItem={(request) => <ControlRow title={request.targetSummary} subtitle={sourceName(request.sourceId) + " · " + request.taskSummary} value={request.selectionChanged ? "需核对差异" : "待授权"} onPress={() => openRequest(request)} />} />;
+  } else if (page.kind === "request") {
+    const request = snapshot.requests.find((row) => row.requestId === page.requestId && row.sourceId === page.sourceId);
+    const active = activeRequest(snapshot, page.requestId, now);
+    const problem = request ? !active ? "请求已结束或到期，不能继续授权" : requestApprovalProblem(request, now) : "请求已不存在";
+    title = "核对任务授权";
+    const mutation = "request:" + page.requestId;
+    const source = snapshot.sources.find((row) => row.sourceId === page.sourceId);
+    content = request ? <PageScroll>
+      <ControlSection title="来源与目标"><ControlRow title={sourceName(request.sourceId)} subtitle={request.taskSummary} value={REQUEST_STATES[request.state]} />
+        <ControlNote>申请目标：{request.targetSummary}{"\n"}操作：{actionSummary(request.actions)}{"\n"}到期：{new Date(request.deadlineAt).toLocaleString()}</ControlNote>
+      </ControlSection>
+      <ControlSection title="实际资源">
+        <ControlNote>{request.resolvedResource ? request.resolvedResource.displayName + (request.resolvedResource.identitySummary ? "\n" + request.resolvedResource.identitySummary : "") : "尚未选择真实资源；名称和位置提示不授予访问权。"}</ControlNote>
+        {request.selectionChanged ? <>
+          <ControlNote>选择存在差异：原申请「{request.originalTargetSummary ?? request.targetSummary}」，实际选择「{request.resolvedResource?.displayName}」。请明确核对后再批准。</ControlNote>
+          <ControlToggle label="我确认按上述实际资源继续" value={page.confirmedDifference === selectionConfirmationKey(request)} disabled={!active || busy(mutation)} onChange={(value) => updatePage(page.key, (current) => current.kind === "request" ? { ...current, confirmedDifference: value ? selectionConfirmationKey(request) : undefined } : current)} />
         </> : null}
-      </ScrollView>
-      <ToastHost />
+        {problem ? <ControlNote>{problem}</ControlNote> : null}
+        <View style={{ padding: 16, paddingTop: 0 }}><ActionButton label={request.resolvedResource ? "重新选择真实资源" : "选择真实资源"} disabled={!active || request.state === "superseded" || busy(mutation) || !!error} onPress={() => {
+          if (request.selectionKind === "app" || request.resolvedResource?.kind === "app") push({ kind: "requestApps", requestId: request.requestId, sourceId: request.sourceId, taskId: request.taskId, query: "", offset: 0 });
+          else void selectRequest(request, page);
+        }} /></View>
+      </ControlSection>
+      <ControlSection title="数据去向"><ControlNote>{request.dataDestination}</ControlNote></ControlSection>
+      <ControlBody muted>仅当前任务有效。批准后由原任务重新核验资源再继续；任务结束即清理临时授权。</ControlBody>
+    </PageScroll> : <ControlNote>请求已不存在，请返回待授权列表。</ControlNote>;
+    footer = request ? <Footer>
+      <ActionButton label={busy(mutation) ? "正在处理请求…" : request.selectionChanged ? "批准实际资源，仅此任务" : "批准，仅此任务"} variant="primary" disabled={busy(mutation) || !!error || !!problem || !source?.enabled || snapshot.settings.paused || request.selectionChanged === true && page.confirmedDifference !== selectionConfirmationKey(request)} onPress={() => void run(mutation, async () => {
+        const current = snapshotRef.current && activeRequest(snapshotRef.current, request.requestId); if (!current) throw new Error("请求已结束或到期");
+        if (current.selectionRevision !== request.selectionRevision || selectionConfirmationKey(current) !== selectionConfirmationKey(request)) throw new Error("实际资源已变化，请重新核对");
+        await approveRequest(api, current, page.confirmedDifference === selectionConfirmationKey(current));
+        if (mounted.current) showToast("已批准当前任务，将重新核验资源后继续", "success");
+        if (isCurrentPage(page.key)) back();
+      })} />
+      <ActionButton label="拒绝" variant="danger" disabled={!active || busy(mutation)} onPress={() => void run(mutation, async () => {
+        const current = snapshotRef.current && activeRequest(snapshotRef.current, request.requestId); if (!current) throw new Error("请求已结束或到期");
+        const result = await api.decideRequest({ requestId: current.requestId, selectionRevision: current.selectionRevision, decision: "denied", acceptSelectionChange: false });
+        if (result.state !== "denied") throw new Error("请求未被拒绝，请查看实际状态");
+        if (mounted.current) showToast("已拒绝当前请求", "info");
+        if (isCurrentPage(page.key)) back();
+      })} />
+    </Footer> : null;
+  } else if (page.kind === "tasks") {
+    title = "当前任务";
+    content = <PageScroll><ControlSection>{snapshot.tasks.length ? snapshot.tasks.map((task) => <View key={task.taskId}>
+      <ControlRow title={sourceName(task.sourceId)} subtitle={task.summary} value={taskStateLabel(task.state)} />
+      <View style={{ padding: 16, paddingTop: 0 }}><ActionButton label={task.controlsUi ? "停止当前控制任务" : "停止此任务"} variant="danger" disabled={busy("task:" + task.taskId)} onPress={() => void run("task:" + task.taskId, async () => { await api.stopTask(task.taskId); if (mounted.current) showToast("已停止任务；已发生的操作无法回滚", "info"); })} /></View>
+    </View>) : <ControlNote>当前没有活动任务</ControlNote>}</ControlSection></PageScroll>;
+  } else if (page.kind === "policy") {
+    title = "执行策略";
+    content = <PageScroll><ControlSection><ControlToggle label="最终提交前确认" value={snapshot.settings.confirmFinalSubmission} disabled={busy("settings:submission")} onChange={(confirmFinalSubmission) => void run("settings:submission", () => api.updateSettings({ confirmFinalSubmission }))} />
+      <ControlNote>关闭时，在授权范围内自动执行，包括应用内最终提交。开启后，本机助手和电脑任务均受约束。</ControlNote>
+      <ControlNote>{snapshot.submissionAdapters.length ? "已验证流程：" + snapshot.submissionAdapters.join("、") + "。其他无法验证的相关步骤需要人工接管。" : "当前没有已验证的提交适配器；开启后，无法验证的相关步骤需要人工接管。"}</ControlNote>
+    </ControlSection></PageScroll>;
+  } else if (page.kind === "audit") {
+    title = "数据与访问记录";
+    content = <ControlList key={page.key} data={[...snapshot.audit].reverse()} itemKey={(row) => row.auditId} empty="暂无访问记录" header={<ControlNote>屏幕文字、节点、截图和选定文件内容可能发送到所选模型服务或指定电脑。停止、撤销不能追回已发送内容。记录仅含来源、资源摘要、操作、时间、决定和结果。</ControlNote>}
+      renderItem={(row) => <ControlRow title={row.resourceSummary} subtitle={sourceName(row.sourceId) + " · " + new Date(row.at).toLocaleString() + "\n" + actionSummary(row.actions) + " · " + row.decision + " · " + row.result} />} />;
+  } else {
+    title = "旧目录待迁移";
+    content = <PageScroll><ControlNote>原目录只作为迁移提示。请为具体来源重新选择目录并核对权限；旧全局授权不会自动继承，永久删除默认关闭。</ControlNote>
+      <ControlSection>{snapshot.migrationDirectories?.map((directory, index) => <ControlRow key={index} title={directory.displayName} subtitle={directory.mode === "rw" ? "原范围：读写" : "原范围：只读"} value={directory.available ? "系统访问可用" : "系统访问不可用"} />)}</ControlSection>
+      <ActionButton label="选择控制来源" onPress={() => push({ kind: "sources" })} />
+    </PageScroll>;
+  }
+  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
+    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: 8 }}>
+      <Pressable accessibilityRole="button" accessibilityLabel={pages.length > 1 ? "返回上一级" : "返回设置"} onPress={back} style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}><ChevronLeftIcon size={20} color={colors.text} /></Pressable>
+      <Text accessibilityRole="header" numberOfLines={2} style={text(metrics.font.header, { color: colors.text, weight: "600", flex: 1, lineHeight: 25 })}>{title}</Text>
+      <ActionButton label={busy("refresh") ? "刷新中" : "刷新"} disabled={busy("refresh")} onPress={() => void run("refresh", async () => { await reload(); })} />
     </View>
-  );
+    {error && snapshot ? <View style={{ padding: 12 }}><ControlBody muted>{error}。当前状态未知，请刷新后再保存。</ControlBody></View> : null}
+    <View key={page.key} style={{ flex: 1 }}>{content}</View>{footer}<ToastHost />
+  </View>;
 }
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function PageScroll({ children }: { children: ReactNode }) {
+  return <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 20, paddingBottom: 32 }}>{children}</ScrollView>;
+}
+function Footer({ children }: { children: ReactNode }) {
   const colors = useCodexColors();
-  return <View style={{ gap: metrics.space.sm }}><Text accessibilityRole="header" style={text(metrics.font.small, { color: colors.textTertiary, weight: "600" })}>{title}</Text><Card style={{ gap: metrics.space.md }}>{children}</Card></View>;
-}
-function Body({ children }: { children: ReactNode }) {
-  const colors = useCodexColors();
-  return <Text style={text(metrics.font.small, { color: colors.text, lineHeight: 21 })}>{children}</Text>;
-}
-function Small({ children }: { children: ReactNode }) {
-  const colors = useCodexColors();
-  return <Text style={text(metrics.font.tiny, { color: colors.textTertiary, lineHeight: 19 })}>{children}</Text>;
-}
-function Toggle({ label, value, disabled, onChange }: { label: string; value: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
-  return <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}><View style={{ flex: 1 }}><Body>{label}</Body></View><NeuSwitch value={value} disabled={disabled} onValueChange={onChange} accessibilityLabel={label} /></View>;
+  return <View style={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: 24, gap: 8, borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: colors.bg }}>{children}</View>;
 }

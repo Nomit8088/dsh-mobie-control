@@ -34,6 +34,8 @@ export interface DeviceControlCapability {
   status: DeviceCapabilityStatus;
   detail?: string;
   canRequestSystemPermission?: boolean;
+  /** Actual OS access, independent of grants to any assistant or paired computer. */
+  systemPermission?: { status: "granted" | "partial" | "denied" | "unknown" | "not_required"; canAskAgain: boolean };
 }
 export interface DeviceControlRequest {
   requestId: string;
@@ -95,7 +97,10 @@ export interface DeviceControlApi {
   updateSettings(patch: { paused?: boolean; confirmFinalSubmission?: boolean }): Promise<void>;
   stopTask(taskId: string): Promise<void>;
   setSourceEnabled(sourceId: string, enabled: boolean): Promise<void>;
+  /** Request only; refresh snapshot() for actual OS state. Never grants a source access. */
   ensureSystemPermission(capabilityId: string): Promise<boolean>;
+  /** Explicit user navigation: accessibility settings, or this App's permission settings. */
+  openSystemPermissionSettings?(capabilityId: string): Promise<void>;
   /** Verified launchable apps from native PackageManager, scoped by Android user. */
   listApps(): Promise<DeviceControlResource[]>;
   /** Native file chooser; app selections use listApps() in the phone UI. */

@@ -61,11 +61,30 @@ class DshMobileNativeModule : Module() {
    * because the writer runs on the module queue and the reader on the main thread.
    */
   private var pendingTreePick: CompletableFuture<Pair<Int, Intent?>>? = null
-  private fun deviceMediaPermissions(): Array<String> {
-    if (android.os.Build.VERSION.SDK_INT < 33) return arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-    val permissions = mutableListOf(android.Manifest.permission.READ_MEDIA_IMAGES, android.Manifest.permission.READ_MEDIA_VIDEO)
-    if (android.os.Build.VERSION.SDK_INT >= 34) permissions.add(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-    return permissions.toTypedArray()
+  private fun deviceMediaPermissions(): Array<String> = DevicePermissionPolicy.mediaPermissions(android.os.Build.VERSION.SDK_INT)
+
+  private fun runtimePermissions(permission: String): Array<String> = when (permission) {
+    android.Manifest.permission.READ_MEDIA_IMAGES,
+    android.Manifest.permission.READ_MEDIA_VIDEO,
+    android.Manifest.permission.READ_EXTERNAL_STORAGE -> deviceMediaPermissions()
+    android.Manifest.permission.READ_CALENDAR -> arrayOf(permission)
+    else -> throw IllegalArgumentException("unsupported device permission")
+  }
+
+  private fun devicePermissionStatus(permission: String): String =
+    if (permission == android.Manifest.permission.READ_CALENDAR) {
+      if (hasPermission(permission)) "granted" else "denied"
+    } else deviceMediaState()
+
+  private fun readDeviceSystemPermission(permission: String, complete: (DeviceSystemPermission) -> Unit) {
+    val permissions = runtimePermissions(permission)
+    val manager = appContext.permissions ?: throw IllegalStateException("permissions manager unavailable")
+    // Expo 58 getPermissions returns PermissionsResponse.canAskAgain, including persisted blocked tracking.
+    manager.getPermissions({ responses ->
+      complete(DevicePermissionPolicy.summarize(devicePermissionStatus(permission), permissions.map { name ->
+        DevicePermissionFact(hasPermission(name), responses[name]?.canAskAgain == true)
+      }))
+    }, *permissions)
   }
 
   private fun deviceMediaState(): String {
@@ -204,6 +223,26 @@ class DshMobileNativeModule : Module() {
         activity.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
         promise.resolve(null)
       } catch(e: Throwable) { promise.rejectNative(e) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("deviceControlOpenPermissionSettings") { capabilityId: String, promise: Promise ->
+      try {
+        val activity = appContext.currentActivity ?: controlFail("device/foreground-required", "return to the app first")
+        var opened = false
+        var lastError: Exception? = null
+        for (target in DevicePermissionPolicy.settingsTargets(capabilityId, activity.packageName)) {
+          val intent = Intent(target.action)
+          target.packageExtra?.let { intent.putExtra(Intent.EXTRA_PACKAGE_NAME, it) }
+          target.uri?.let { intent.data = android.net.Uri.parse(it) }
+          try {
+            activity.startActivity(intent)
+            opened = true
+            break
+          } catch (error: android.content.ActivityNotFoundException) { lastError = error }
+            catch (error: SecurityException) { lastError = error }
+        }
+        if (!opened) throw lastError ?: IllegalStateException("app permission settings unavailable")
+        promise.resolve(null)
+      } catch (error: Throwable) { promise.rejectNative(error) }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("deviceControlPickDocument") { context: Map<String, Any?>, options: Map<String, Any?>, promise: Promise ->
       try { documentPicker.launch(appContext.currentActivity ?: controlFail("device/foreground-required", "return to the app first"), context, options, promise) }
@@ -463,29 +502,30 @@ class DshMobileNativeModule : Module() {
       }
     }
 
-    /** Await Expo's permission callback; callers may refresh immediately afterward. */
+    /** Actual OS state plus Expo's persisted canAskAgain; never requests permissions. */
+    AsyncFunction("deviceSystemPermissionStates") { promise: Promise ->
+      try {
+        readDeviceSystemPermission(android.Manifest.permission.READ_MEDIA_IMAGES) { media ->
+          readDeviceSystemPermission(android.Manifest.permission.READ_CALENDAR) { calendar ->
+            promise.resolve(listOf(media.value("media"), calendar.value("calendar")))
+          }
+        }
+      } catch (error: Throwable) { promise.rejectNative(error) }
+    }.runOnQueue(Queues.MAIN)
+
+    /** Await Expo's callback, but only request missing, re-askable runtime access. */
     AsyncFunction("ensureDevicePermission") { permission: String, promise: Promise ->
       try {
-        val permissions = when (permission) {
-          android.Manifest.permission.READ_MEDIA_IMAGES,
-          android.Manifest.permission.READ_MEDIA_VIDEO,
-          android.Manifest.permission.READ_EXTERNAL_STORAGE -> deviceMediaPermissions()
-          android.Manifest.permission.READ_CALENDAR -> arrayOf(permission)
-          else -> throw IllegalArgumentException("unsupported device permission")
+        val permissions = runtimePermissions(permission)
+        val manager = appContext.permissions ?: throw IllegalStateException("permissions manager unavailable")
+        readDeviceSystemPermission(permission) { state ->
+          DevicePermissionPolicy.ensure(state,
+            request = { done -> manager.askForPermissions({ _ -> done() }, *permissions) },
+            actualStatus = { devicePermissionStatus(permission) },
+            complete = { granted -> promise.resolve(granted) },
+          )
         }
-        val manager = appContext.permissions
-          ?: throw IllegalStateException("permissions manager unavailable")
-        manager.askForPermissions({ _ ->
-          val granted = if (permission == android.Manifest.permission.READ_CALENDAR) {
-            hasPermission(permission)
-          } else {
-            deviceMediaState() != "denied"
-          }
-          promise.resolve(granted)
-        }, *permissions)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      } catch (error: Throwable) { promise.rejectNative(error) }
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("deviceFsList") { root: String, max: Double, promise: Promise ->

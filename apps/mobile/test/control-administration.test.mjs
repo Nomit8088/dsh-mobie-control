@@ -8,10 +8,15 @@ const owner = { ownerId:'owner:1',originInputId:'input:1',ownerEpoch:1,sessionId
 const document = { uri:'content://docs/document/one',flags:3,provider:'docs',documentId:'one',displayName:'账单.csv',userId:'serial:0',selection:'existing',mimeType:'text/csv',systemActions:['read','modify','rename','move','delete'] };
 async function harness() {
  const memory=new Map(), contexts=new Map(), calls=[];let serial=0,chosen=document, finishPick;
+ const permissions = [{id:'media',status:'partial',canAskAgain:true},{id:'calendar',status:'denied',canAskAgain:true}];
+ const capabilities = {apiLevel:34,accessibilityEnabled:true,screenshotSupported:true,windowScreenshotSupported:true,profileSupported:true,userId:'serial:0',workspacePath:'/private/device-workspace',submissionAdapters:[],mediaProjectionRequired:false};
  const native={
-  deviceControlCapabilities:async()=>({apiLevel:34,accessibilityEnabled:true,screenshotSupported:true,windowScreenshotSupported:true,profileSupported:true,userId:'serial:0',workspacePath:'/private/device-workspace',submissionAdapters:[],mediaProjectionRequired:false}),
+  deviceControlCapabilities:async()=>({...capabilities}),
+  deviceSystemPermissionStates:async()=>permissions.map(row=>({...row})),
   deviceControlListApps:async()=>[{packageName:'example.maps',userId:'serial:0',displayName:'地图'}],
-  deviceControlOpenAccessibilitySettings:async()=>{},ensureDevicePermission:async()=>false,
+  deviceControlOpenAccessibilitySettings:async()=>{calls.push(['accessibility-settings'])},
+  deviceControlOpenPermissionSettings:async id=>{calls.push(['app-permission-settings',id])},
+  ensureDevicePermission:async permission=>{calls.push(['request-permission',permission]);return false},
   safPickTree:async()=>({uri:'content://docs/tree/root',flags:1}),safPersistTree:async(...args)=>{calls.push(['persist-tree',...args])},
   safPersistDocument:async(...args)=>{calls.push(['persist-doc',...args])},
   deviceControlSelectDocument:async()=>chosen,
@@ -20,8 +25,59 @@ async function harness() {
  const service=await createControlService({storage:{get:async k=>memory.get(k)??null,set:async(k,v)=>{memory.set(k,v)},delete:async k=>{memory.delete(k)},keys:async()=>[...memory.keys()]},id:()=>String(++serial),native:{installContext:async c=>{contexts.set(c.taskId,c)},invalidateTask:async t=>{contexts.delete(t)},revokeTask:async t=>{contexts.delete(t)},checkContext:async()=>{},execute:async()=>({effect:'executed',result:{}})}});
  const options={service,native,hostStore:{list:async()=>[host]},client:{phase:{kind:'offline'},currentHost:null},platform:{toolStates:async()=>[{id:'media.search',state:'partial'},{id:'calendar.read',state:'denied'}]},migrationPending:async()=>true};
  const control=await createControlAdministration(options);
- return {...control,service,native,calls,setChosen:v=>{chosen=v},beginPick:()=>{finishPick={};return finishPick},connect:()=>control.runtime.connect({sourceId:hostControlSourceId(host),hostId:host.hostId,bindingId:host.bindingId,hostBootId:'boot:1',connectionId:'conn:1',generation:1,deviceId:'phone',authLeaseExpiresAt:Date.now()+100000})};
+ return {...control,service,native,calls,permissions,capabilities,setChosen:v=>{chosen=v},beginPick:()=>{finishPick={};return finishPick},connect:()=>control.runtime.connect({sourceId:hostControlSourceId(host),hostId:host.hostId,bindingId:host.bindingId,hostBootId:'boot:1',connectionId:'conn:1',generation:1,deviceId:'phone',authLeaseExpiresAt:Date.now()+100000})};
 }
+
+test('system grants and source authorization remain independent, and refresh uses real OS metadata',async()=>{
+ const h=await harness();try {
+ h.permissions.forEach(row=>{row.status='granted';row.canAskAgain=false});
+ const s=await h.api.snapshot();
+ for(const id of ['media','calendar']) { const capability=s.capabilities.find(row=>row.id===id);assert.equal(capability.status,'unconfigured');assert.deepEqual(capability.systemPermission,{status:'granted',canAskAgain:false});assert.equal(await h.api.ensureSystemPermission(id),true); }
+ assert.equal(h.calls.length,0);assert.equal(s.grants.length,0);
+ h.permissions[0]={id:'media',status:'partial',canAskAgain:true};
+ h.permissions[1]={id:'calendar',status:'denied',canAskAgain:false};
+ const changed=await h.api.snapshot();assert.deepEqual(changed.capabilities.find(row=>row.id==='media').systemPermission,{status:'partial',canAskAgain:true});assert.deepEqual(changed.capabilities.find(row=>row.id==='calendar').systemPermission,{status:'denied',canAskAgain:false});
+ assert.equal(changed.grants.length,0);
+ }finally{await h.service.dispose()}
+});
+test('permission request is gated by actual canAskAgain and never navigates or grants a source',async()=>{
+ const h=await harness();try {
+ h.permissions[1].canAskAgain=false;
+ assert.equal(await h.api.ensureSystemPermission('calendar'),false);assert.equal(h.calls.length,0);
+ h.permissions[1].canAskAgain=true;
+ await h.api.ensureSystemPermission('calendar');assert.deepEqual(h.calls,[['request-permission','android.permission.READ_CALENDAR']]);
+ h.calls.length=0;await h.api.ensureSystemPermission('media');assert.deepEqual(h.calls,[['request-permission','android.permission.READ_MEDIA_IMAGES']]);
+ h.calls.length=0;h.capabilities.accessibilityEnabled=false;
+ assert.equal(await h.api.ensureSystemPermission('screen'),false);assert.equal(h.calls.length,0);
+ assert.equal((await h.api.snapshot()).grants.length,0);
+ }finally{await h.service.dispose()}
+});
+test('explicit system settings route independently of permission requests and reject unrelated capabilities',async()=>{
+ const h=await harness();try {
+ await h.api.openSystemPermissionSettings('screen');await h.api.openSystemPermissionSettings('media');await h.api.openSystemPermissionSettings('calendar');
+ assert.deepEqual(h.calls,[['accessibility-settings'],['app-permission-settings','media'],['app-permission-settings','calendar']]);
+ await assert.rejects(h.api.openSystemPermissionSettings('files'),{code:'protocol/args-invalid'});
+ assert.equal((await h.api.snapshot()).grants.length,0);
+ }finally{await h.service.dispose()}
+});
+test('screen unsupported reasons distinguish OS version from unsafe Android profile identity',async()=>{
+ const h=await harness();try {
+ h.capabilities.profileSupported=false;
+ let screen=(await h.api.snapshot()).capabilities.find(row=>row.id==='screen');
+ assert.equal(screen.status,'unsupported');assert.match(screen.detail,/用户资料/);assert.doesNotMatch(screen.detail,/系统版本不支持/);
+ h.capabilities.profileSupported=true;h.capabilities.apiLevel=29;
+ screen=(await h.api.snapshot()).capabilities.find(row=>row.id==='screen');assert.match(screen.detail,/Android 11/);assert.doesNotMatch(screen.detail,/用户资料无法安全验证/);
+ }finally{await h.service.dispose()}
+});
+test('missing native permission metadata fails safely without guessing re-askability',async()=>{
+ const h=await harness();try {
+ delete h.native.deviceSystemPermissionStates;
+ const calendar=(await h.api.snapshot()).capabilities.find(row=>row.id==='calendar');assert.deepEqual(calendar.systemPermission,{status:'denied',canAskAgain:false});
+ assert.equal(await h.api.ensureSystemPermission('calendar'),false);assert.equal(h.calls.length,0);
+ delete h.native.deviceControlOpenPermissionSettings;
+ await assert.rejects(h.api.openSystemPermissionSettings('calendar'),{code:'device/version-unsupported'});
+ }finally{await h.service.dispose()}
+});
 
 test('administration discovers real resources and paired offline sources without granting capabilities',async()=>{
  const h=await harness();try {

@@ -4,7 +4,7 @@
 
 - [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新。
 - [开发与构建](../../docs/app/development.md)：Expo、Android、测试及 APK 发布。
-- [手机控制与本地助手](../../docs/app/device-control.md)：来源、资源和任务权限。
+- [手机控制与本地助手](../../docs/app/device-control.md)：按来源进入可搜索的资源列表，在详情配置权限；系统权限与来源授权分开展示。
 - [CHANGELOG](CHANGELOG.md)：App 独立维护的变更记录。
 - [视觉规范](../../docs/app/ui-style.md)及[文档入口](../../docs/app/README.md)。
 
