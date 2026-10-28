@@ -2,7 +2,7 @@
 
 状态：当前维护。源码包 `@dsh-mobile/mobile`，当前产品版本 0.5.2，Android versionCode 7。模块独立 tag 使用 `app/vX.Y.Z`；版本号不代表已发布记录。
 
-- [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供取消排队与立即发送。
+- [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供取消排队与立即发送，任务卡展示带状态圆点的可折叠清单。
 - [开发与构建](../../docs/app/development.md)：Expo、Android、测试及 APK 发布。
 - [手机控制与本地助手](../../docs/app/device-control.md)：按来源进入可搜索的资源列表，在详情配置权限；系统权限与来源授权分开展示。
 - [CHANGELOG](CHANGELOG.md)：App 独立维护的变更记录。

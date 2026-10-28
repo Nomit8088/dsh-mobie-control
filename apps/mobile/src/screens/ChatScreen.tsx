@@ -11,7 +11,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
-import type { ChatDeliverableView, ChatItem, ChatToolItem, GoalProgressView, TodoItemView } from "../contracts/chat.ts";
+import type { ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, skillInvocationDraft, type PendingCard } from "../store/logic.ts";
@@ -30,6 +30,7 @@ import {
 } from "../ui/codex/ChatMessageViews.tsx";
 import { DshSessionConfig } from "../ui/codex/DshControlPanel.tsx";
 import { SessionActivityPanel } from "../ui/codex/SessionActivityPanel.tsx";
+import { SessionProgressCard } from "../ui/codex/SessionProgressCard.tsx";
 import { SessionQueuePanel } from "../ui/codex/SessionQueuePanel.tsx";
 import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
 import { CommandPicker } from "../ui/codex/CommandPicker.tsx";
@@ -40,7 +41,7 @@ import { ActionButton, Badge, text } from "../ui/codex/Primitives.tsx";
 import { SessionContextChip, SessionInfoSheet } from "../ui/codex/SessionInfo.tsx";
 import { buildSessionInfoRows } from "../ui/codex/session-info.ts";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
-import { COMPOSER_CLEARANCE, metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, useCodexColors } from "../ui/codex/tokens.ts";
+import { COMPOSER_CLEARANCE, metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { avatarStateFor, type AvatarState } from "../ui/brand/avatar-state.ts";
 import { ReplySignature, WhaleAvatar } from "../ui/brand/WhaleAvatar.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
@@ -49,67 +50,6 @@ import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 const BOTTOM_INSET = 12;
-
-/**
- * S11: standing todo/goal progress. Long agent turns otherwise look stuck on a
- * phone; the `todos` projection already carries the checklist, so this is a
- * pure render of host state — it never infers progress from chat events.
- *
- * Rendered as an inset card on the section rail (docs/app/ui-style.md
- * §2.1): the chat page stacks title bar / session cards / conversation canvas,
- * and the cards must not dissolve into the message list.
- */
-function ProgressStrip({ todos, goal }: { todos: TodoItemView[] | null; goal: GoalProgressView | null }) {
-  const colors = useCodexColors();
-  const [expanded, setExpanded] = useState(false);
-  if (todos === null && goal === null) return null;
-  if (todos !== null && todos.length === 0 && goal === null) return null;
-
-  const done = todos?.filter((item) => item.status === "completed").length ?? 0;
-  const total = todos?.length ?? 0;
-  const active = todos?.find((item) => item.status === "in_progress");
-  const headline = goal?.objective ?? active?.content ?? (total > 0 ? `${String(done)}/${String(total)} 已完成` : "目标进行中");
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`任务进度：${headline}，点击${expanded ? "收起" : "展开"}`}
-      onPress={() => setExpanded((value) => !value)}
-      style={({ pressed }) => ({
-        marginHorizontal: SECTION_CARD_INSET,
-        marginTop: SECTION_CARD_GAP,
-        paddingHorizontal: metrics.space.md,
-        paddingVertical: metrics.space.sm,
-        borderRadius: metrics.radius.card - 4,
-        borderWidth: 1,
-        borderColor: pressed ? colors.borderStrong : colors.border,
-        backgroundColor: pressed ? colors.bgRow : colors.bgSection,
-        gap: 2,
-      })}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>
-          {total > 0 ? `任务 ${String(done)}/${String(total)}` : "任务"}
-        </Text>
-        <Text style={text(metrics.font.micro, { color: colors.textSecondary, flex: 1 })} numberOfLines={1}>
-          {headline}
-        </Text>
-      </View>
-      {expanded && todos !== null
-        ? todos.map((item, index) => (
-            <Text
-              key={String(index) + item.content}
-              style={text(metrics.font.micro, {
-                color: item.status === "completed" ? colors.textTertiary : colors.textSecondary,
-              })}
-            >
-              {item.status === "completed" ? "✓" : item.status === "in_progress" ? "▶" : "○"} {item.content}
-            </Text>
-          ))
-        : null}
-    </Pressable>
-  );
-}
 
 export function ChatScreen() {
   const colors = useCodexColors();
@@ -379,7 +319,7 @@ export function ChatScreen() {
         and their own inset, so they read as cards instead of dissolving into
         the chat canvas.
       */}
-      <ProgressStrip todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
+      <SessionProgressCard key={`progress:${currentHostId}:${activeSessionId}`} todos={chat?.todos ?? null} goal={chat?.goal ?? null} />
       <SessionActivityPanel key={`activity:${currentHostId}:${activeSessionId}`} />
       {/*
         Pending inbox queue (protocol §5.13): shows what is queued while a turn is
