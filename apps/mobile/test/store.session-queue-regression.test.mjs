@@ -225,7 +225,9 @@ test("an old accepted send does not create a pending queue row in the next sessi
     await state().openSession("other");
     deps.client.emitEvent("other", toolCall(3, Date.now(), { callId: "tool-other" }));
     send.resolve({ accepted: true });
-    assert.equal(await oldSend, true);
+    // The old computer may have accepted it, but the current composer must not
+    // treat an obsolete session's result as its own successful send.
+    assert.equal(await oldSend, false);
     assert.deepEqual(state().pendingQueue, []);
   } finally { send.resolve({ accepted: true }); state().dispose(); }
 });

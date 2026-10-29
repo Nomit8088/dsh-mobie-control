@@ -9,12 +9,13 @@
  * 5. ChatGPT / Codex visual style: Neutral monochrome, flat, hairline accents.
  */
 import { useEffect, useMemo, useState } from "react";
-import { AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
+import { Alert, AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
-import type { ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
+import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
+import { MessageImageReader } from "../attachments/message-images.ts";
 import { chatTurnActive } from "../chat/index.ts";
 import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
-import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, skillInvocationDraft, type PendingCard } from "../store/logic.ts";
 import {
   AssistantBubble,
@@ -55,9 +56,16 @@ const BOTTOM_INSET = 12;
 
 export function ChatScreen() {
   const colors = useCodexColors();
+  const store = useAppStoreApi();
 
   const phase = useAppStore((state) => state.phase);
   const activeSessionId = useAppStore((state) => state.activeSessionId);
+  const localDraft = useAppStore((state) => state.localDraft);
+  const route = useAppStore((state) => state.routes.at(-1));
+  const isLocalDraft = route?.name === "draft" && route.draftId === localDraft?.id;
+  const composerDraft = localDraft !== null && (isLocalDraft || localDraft.sessionId === activeSessionId) ? localDraft : null;
+  const sendError = useAppStore((state) => state.sendError);
+  const creatingSession = useAppStore((state) => state.creatingSession);
   const title = useAppStore((state) => state.activeSessionTitle);
   const chat = useAppStore((state) => state.chat);
   const pending = useAppStore((state) => state.pending);
@@ -87,7 +95,7 @@ export function ChatScreen() {
     onError: (message) => showToast(message, "warn"),
   });
 
-  const [command, setCommand] = useState("");
+  const [command, setCommand] = useState(composerDraft?.text ?? "");
   const [commandSheetOpen, setCommandSheetOpen] = useState(false);
   const loadSessionPalette = useAppStore((state) => state.loadSessionPalette);
   const executeSessionCommand = useAppStore((state) => state.executeSessionCommand);
@@ -95,9 +103,26 @@ export function ChatScreen() {
   const refreshSessionMetrics = useAppStore((state) => state.refreshSessionMetrics);
   const refreshSessionSettings = useAppStore((state) => state.refreshSessionSettings);
   const currentHostId = useAppStore((state) => state.currentHostId);
+  const bindingId = useAppStore((state) => state.hosts.find((host) => host.binding.hostId === state.currentHostId)?.binding.bindingId);
+  const client = useAppStore((state) => state.deps.client);
+  const attachmentScope = JSON.stringify([currentHostId, bindingId, activeSessionId, phase.kind, phase.kind === "ready" ? phase.generation : null, phase.kind === "ready" ? phase.hostBootId : null]);
+  const imageReader = useMemo(() => {
+    if (phase.kind !== "ready" || activeSessionId === null || !client.sessionAttachment || !client.capabilities?.includes("session/attachment")) return null;
+    const originPhase = client.phase;
+    const isCurrent = () => {
+      const state = store.getState();
+      return state.currentHostId === currentHostId && state.activeSessionId === activeSessionId &&
+        state.hosts.some((host) => host.binding.hostId === currentHostId && host.binding.bindingId === bindingId) &&
+        client.currentHost?.hostId === currentHostId && client.currentHost?.bindingId === bindingId && client.phase === originPhase && client.phase.kind === "ready";
+    };
+    return new MessageImageReader({ sessionId: activeSessionId, isCurrent, read: (args) => client.sessionAttachment!(args) });
+  }, [client, store, attachmentScope]);
+  useEffect(() => () => imageReader?.clear(), [imageReader]);
+  const loadMessageImage = useMemo(() => imageReader === null ? undefined : (attachment: ChatAttachmentView, signal?: AbortSignal) => imageReader.load(attachment.attachmentId ?? "", signal), [imageReader]);
   const workspaces = useAppStore((state) => state.workspaces);
   const sessionWorkspaceId = useAppStore((state) => state.sessions.find((item) => item.sessionId === state.activeSessionId)?.workspaceId);
-  const rawWorkspaceLabel = workspaces?.items.find((item) => item.workspaceId === sessionWorkspaceId)?.title;
+  const workspaceId = composerDraft?.workspaceId ?? sessionWorkspaceId;
+  const rawWorkspaceLabel = workspaces?.items.find((item) => item.workspaceId === workspaceId)?.title;
   const workspaceLabel = typeof rawWorkspaceLabel === "string" && rawWorkspaceLabel.length > 0 ? rawWorkspaceLabel : "未分组";
   const sessionSettings = useAppStore((state) => state.sessionSettings);
   const catalog = useAppStore((state) => state.controlCatalog);
@@ -117,11 +142,9 @@ export function ChatScreen() {
   const rawPresetLabel = preset?.label ?? presetId;
   const presetLabel = typeof rawPresetLabel === "string" && rawPresetLabel.length > 0 ? rawPresetLabel : "未提供";
 
-  // A chat screen is only reachable through a live subscription. `chat` is
-  // briefly null while a resync/reconnect rebuilds the window, so the guard is
-  // deliberately keyed on the *session* being released (which only
-  // closeSession/host switch do), never on transient empty data.
-  const sessionReleased = activeSessionId === null;
+  // A local draft is a valid chat surface before any host subscription exists.
+  // Only leave when neither a draft nor an active Session owns the screen.
+  const sessionReleased = activeSessionId === null && !isLocalDraft;
   useEffect(() => {
     if (sessionReleased) leaveChat();
   }, [sessionReleased, leaveChat]);
@@ -138,12 +161,17 @@ export function ChatScreen() {
     const subscription = AppState.addEventListener("change", (next) => { if (next === "active") refresh(); });
     return () => { active = false; clearInterval(timer); subscription.remove(); };
   }, [phase.kind, activeSessionId, currentHostId, refreshSessionMetrics, refreshSessionSettings]);
-  // Staged attachment ids are host-scoped (protocol §5.10): switching computers
-  // must never carry a draft (and its uploadId) to the new host.
+  // Keep the composer through first-send materialization, and restore text and
+  // attachments passed from the home composer. A different host/draft/session
+  // gets its own contents, including when an old native picker resolves late.
+  const composerScope = `${currentHostId ?? ""}:${bindingId ?? ""}:${composerDraft?.id ?? activeSessionId ?? ""}`;
+  const seedText = composerDraft?.text;
+  const seedAttachments = composerDraft?.attachments;
   useEffect(() => {
-    draft.clear();
+    setCommand(seedText ?? "");
+    draft.restore(seedAttachments ?? []);
     draft.close();
-  }, [currentHostId]);
+  }, [composerScope, seedText, seedAttachments]);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [infoOpen, setInfoOpen] = useState(false);
@@ -232,7 +260,19 @@ export function ChatScreen() {
       return;
     }
 
+    const submittedDraftId = composerDraft?.id;
+    const submittedBindingId = store.getState().hosts.find((host) => host.binding.hostId === currentHostId)?.binding.bindingId;
     const ok = await sendChatMessage(trimmed, mode, attachments);
+    const current = store.getState();
+    const currentRoute = current.routes.at(-1);
+    // A late completion cannot clear the input of a different draft/Session.
+    // First-send success clears localDraft in the store; the seed effect above
+    // clears that completed composer's contents when it becomes a real chat.
+    if (current.currentHostId !== currentHostId ||
+        current.hosts.find((host) => host.binding.hostId === current.currentHostId)?.binding.bindingId !== submittedBindingId ||
+        (currentRoute?.name !== "chat" && currentRoute?.name !== "draft") ||
+        (submittedDraftId !== undefined ? current.localDraft?.id !== submittedDraftId :
+          current.activeSessionId !== activeSessionId || current.localDraft !== null)) return;
     if (ok) {
       setCommand("");
       draft.clear();
@@ -241,7 +281,7 @@ export function ChatScreen() {
       showToast(mode === "steer" ? "已提交立即发送" : turnActive ? "已加入待发送队列" : "消息已发送", "success");
     } else {
       // Keep text + drafts: the store already reports why, and the user may retry.
-      showToast("发送失败，请重试", "error");
+      showToast("消息尚未发送，请查看提示", "error");
     }
   }
 
@@ -290,13 +330,13 @@ export function ChatScreen() {
 
         <View style={{ flex: 1, gap: 1 }}>
           <Text style={text(metrics.font.header, { weight: "600", color: colors.text })} numberOfLines={1}>
-            {title ?? "会话"}
+            {isLocalDraft ? "新会话" : title ?? "会话"}
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             {/* The avatar doubles as the live agent indicator for this session. */}
             <WhaleAvatar state={avatarState} size={18} variant="disc" />
             <Text style={text(metrics.font.micro, { color: colors.textTertiary })} numberOfLines={1}>
-              {avatarState.label} · {phaseLabel(phase)}
+              {isLocalDraft ? workspaceLabel : avatarState.label} · {phaseLabel(phase)}
             </Text>
             {isGenerating ? <Badge label="生成中…" tone="running" /> : null}
           </View>
@@ -308,13 +348,13 @@ export function ChatScreen() {
           renaming is in the sheet). This states steps / speed / context and
           opens the detail sheet.
         */}
-        <SessionContextChip
+        {activeSessionId !== null ? <SessionContextChip
           info={sessionInfo}
           onPress={() => {
             Keyboard.dismiss();
             setInfoOpen(true);
           }}
-        />
+        /> : null}
       </View>
 
       {/*
@@ -322,6 +362,19 @@ export function ChatScreen() {
         and their own inset, so they read as cards instead of dissolving into
         the chat canvas.
       */}
+      {sendError ? <View style={{ marginHorizontal: SECTION_CARD_INSET, marginVertical: metrics.space.sm, gap: metrics.space.sm }}>
+        <Text accessibilityRole="alert" style={text(metrics.font.small, { color: colors.danger })}>{sendError}</Text>
+        {isLocalDraft && localDraft?.status === "uncertain" ? <ActionButton label="另开新会话" variant="secondary" onPress={() => {
+          const draftId = localDraft.id;
+          Alert.alert("另开新会话", "上次创建结果未知，电脑端可能已有一个空白会话。继续将保留它，并另开一个新会话。", [
+            { text: "取消", style: "cancel" },
+            { text: "继续新建", onPress: () => {
+              if (store.getState().localDraft?.id === draftId) void store.getState().abandonUncertainDraft();
+            } },
+          ]);
+        }} /> : null}
+      </View> : null}
+      {activeSessionId !== null ? <>
       <SessionGoalPanel key={`goal:${currentHostId}:${activeSessionId}`} />
       <SessionProgressCard key={`progress:${currentHostId}:${activeSessionId}`} todos={chat?.todos ?? null} />
       <View style={{ flexDirection: "row", marginHorizontal: SECTION_CARD_INSET, marginTop: SECTION_CARD_GAP,
@@ -331,6 +384,7 @@ export function ChatScreen() {
         <View style={{ width: 1, backgroundColor: colors.border, marginVertical: 10 }} />
         <SessionQueuePanel compact key={`queue:${currentHostId}:${activeSessionId}`} />
       </View>
+      </> : null}
 
       <KeyboardViewport>
         <FlatList<ChatRowModel<PendingCard>>
@@ -360,7 +414,7 @@ export function ChatScreen() {
               </Text>
             </View>
           }
-          ListFooterComponent={
+          ListFooterComponent={isLocalDraft ? undefined :
             <View style={{ paddingVertical: metrics.space.md, alignItems: "center" }}>
               {loadingHistory ? (
                 <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
@@ -422,6 +476,8 @@ export function ChatScreen() {
                   navigate({ name: "file_preview", sessionId: activeSessionId, seq: file.seq, index: file.index, title: file.name });
                 }}
                 avatarState={avatarState}
+                loadImage={loadMessageImage}
+                attachmentScope={attachmentScope}
               />
             );
           }}
@@ -448,15 +504,15 @@ export function ChatScreen() {
             else { Keyboard.dismiss(); setCommandSheetOpen(true); }
           }}
           actionKind={turnActive ? "stop" : "commands"}
-          actionLabel={stopping ? "正在停止" : turnActive ? "停止当前回合" : "打开会话命令"}
-          actionDisabled={phase.kind !== "ready" || stopping}
+          actionLabel={stopping ? "正在停止" : turnActive ? "停止当前回合" : isLocalDraft ? "发送首条消息后可使用会话命令" : "打开会话命令"}
+          actionDisabled={phase.kind !== "ready" || stopping || isLocalDraft}
           actionBusy={stopping}
           showSendOptions={turnActive}
           sendLabel={turnActive ? "排队发送" : "发送消息"}
           onSendLongPress={() => { Keyboard.dismiss(); setSteerSheetOpen(true); }}
           placeholder={turnActive ? "追加指令（排队执行）…" : "发送消息…"}
-          sending={sending}
-          disabled={phase.kind !== "ready"}
+          sending={sending || creatingSession}
+          disabled={phase.kind !== "ready" || sending || creatingSession}
           plusExpanded={draft.open}
           attachmentPanel={
             <AttachmentDock
@@ -465,6 +521,10 @@ export function ChatScreen() {
               onCommand={() => {
                 if (phase.kind !== "ready") {
                   showToast("电脑未连接，无法使用命令", "warn");
+                  return;
+                }
+                if (isLocalDraft) {
+                  showToast("发送首条消息后可使用会话命令", "info");
                   return;
                 }
                 Keyboard.dismiss();
@@ -481,9 +541,9 @@ export function ChatScreen() {
             />
           }
           hasAttachments={draft.attachments.length > 0}
-          canSend={command.trim().length > 0 || draft.attachments.length > 0}
+          canSend={composerDraft?.status !== "uncertain" && (command.trim().length > 0 || draft.attachments.length > 0)}
           attachmentsBusy={draft.busy}
-          accessory={draft.open ? undefined : <DshSessionConfig mode="session" />}
+          accessory={draft.open ? undefined : <DshSessionConfig mode={isLocalDraft ? "new" : "session"} showPreset={isLocalDraft} />}
           onHeightChange={setComposerHeight}
           bottomInset={BOTTOM_INSET}
         />
@@ -624,6 +684,8 @@ function ChatItemView({
   onOpenDeliverable,
   deliverableEnabled,
   avatarState,
+  loadImage,
+  attachmentScope,
 }: {
   item: ChatItem;
   onOpenTool: (tool: ChatToolItem) => void;
@@ -632,11 +694,13 @@ function ChatItemView({
   deliverableEnabled: boolean;
   /** Live agent state, shown as the reply's signature. */
   avatarState: AvatarState;
+  loadImage?: (attachment: ChatAttachmentView, signal?: AbortSignal) => Promise<string>;
+  attachmentScope: string;
 }) {
   const colors = useCodexColors();
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} time={item.time} truncated={item.truncated} attachments={item.attachments} />;
+      return <UserBubble text={item.text} time={item.time} truncated={item.truncated} attachments={item.attachments} loadImage={loadImage} attachmentScope={attachmentScope} />;
     case "assistant":
       return (
         <AssistantBubble

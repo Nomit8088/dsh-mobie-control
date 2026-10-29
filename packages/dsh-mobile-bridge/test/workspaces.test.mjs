@@ -187,14 +187,17 @@ test("archived sessions are hidden from list and search alike", async () => {
   assert.deepEqual((await service.search({ query: "x" })).items, []);
 });
 
-test("blank sessions stay visible: only archived and subagent rows are filtered", async () => {
-  const ctrl = {
-    async list() {
-      return { items: [{ sessionId: "s1", cwd: "D:/a", blank: true }] };
-    },
-  };
-  const service = new SessionService(ctrl, { archivedSessionIds: () => [] });
-  assert.equal((await service.list()).items.length, 1, "a fresh blank session must not vanish");
+test("blank true is hidden while false and missing remain visible without titles", async () => {
+  const rows = [
+    { sessionId: "blank", cwd: "D:/a", blank: true },
+    { sessionId: "nonblank", cwd: "D:/a", blank: false },
+    { sessionId: "unknown", cwd: "D:/a" },
+  ];
+  const service = new SessionService({ list: async () => ({ items: rows }) }, { archivedSessionIds: () => [] });
+  const value = await service.list();
+  assert.deepEqual(value.items.map((item) => item.sessionId), ["nonblank", "unknown"]);
+  assert.equal(value.items[0].blank, false);
+  assert.equal(Object.hasOwn(value.items[1], "blank"), false, "unknown must not become false");
 });
 
 test("create rejects workspaceId together with cwd before calling upstream", async () => {

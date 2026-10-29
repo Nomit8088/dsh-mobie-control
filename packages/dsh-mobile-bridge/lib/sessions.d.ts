@@ -1,3 +1,10 @@
+/**
+ * DSH session adapter: maps mobile/v1 session methods onto
+ * ctx.sessionController, owns per-connection follow subscriptions and forwards
+ * raw durable events + assistant frames without changing seq/type
+ * (docs/shared/protocol.md §5–§6).
+ */
+import type { SessionAttachmentControllerLike } from "./session-attachment.ts";
 import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type ImageMediaType, type QueueItemAction } from "@dsh-mobile/protocol";
 export interface MobileSink {
     readonly id: string;
@@ -21,7 +28,7 @@ export type DsPromptContentPart = {
     type: "file";
     receiptId: string;
 };
-export interface SessionControllerLike {
+export interface SessionControllerLike extends SessionAttachmentControllerLike {
     list(request: unknown, signal: AbortSignal): Promise<{
         items: readonly Record<string, unknown>[];
     }>;
@@ -380,10 +387,11 @@ export declare class SessionService {
     /** Saved manual order for every container present in `items`, when any exists. */
     private savedOrdersFor;
     /**
-     * Project one upstream row for the phone (protocol §5.8.2). `origin:
-     * "subagent"` rows are never returned; archived rows follow `mode`; a returned
-     * row is marked `archived` and/or `pinned` so the phone never has to re-derive
-     * a set the host owns.
+     * Project one upstream row for the phone (protocol §5.8.2). Subagent and
+     * confirmed blank rows are hidden under every archive mode. Missing blank
+     * metadata is unknown and stays visible, just like an explicit false; neither
+     * an absent title nor page-only cold-title recovery decides visibility.
+     * A known session id remains directly subscribable, including after create.
      */
     private mapVisible;
     /**

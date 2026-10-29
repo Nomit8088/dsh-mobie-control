@@ -51,18 +51,16 @@ export function buildDeviceChips(
   hosts: ReadonlyArray<HostChipSource>,
   options: { currentHostId: string | null; phase: ConnectionPhase },
 ): DeviceChipModel[] {
-  return hosts
-    .filter((host) => !host.revoked)
-    .map((host) => ({
+  return hosts.map((host) => ({
       id: host.hostId,
       label: host.hostName.toUpperCase(),
       scope: "host" as const,
       selected: options.currentHostId === host.hostId,
-      state: host.hostId !== options.currentHostId && host.online === true
+      state: host.revoked ? "revoked" as const : host.hostId !== options.currentHostId && host.online === true
         ? "online" as const
         : chipStateFor(options.phase, {
             isCurrentHost: host.hostId === options.currentHostId,
-            revoked: false,
+            revoked: host.revoked,
           }),
     }));
 }

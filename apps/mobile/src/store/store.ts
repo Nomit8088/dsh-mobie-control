@@ -70,7 +70,7 @@ import {
 } from "../chat/queue.ts";
 import type { HostNotificationPreferences, NotificationDestination, NotificationRuntimeSnapshot } from "../contracts/notifications.ts";
 import type { ClientEvents } from "../contracts/client.ts";
-import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
+import { hostHasGateway, type ConnectionPhase, type HostBinding, type HostBindingPatch } from "../contracts/host.ts";
 import type { AppDependencies, RunSelfTestRow, SelfTestOptions, SelfTestStep } from "./deps.ts";
 import {
   activePendingCount,
@@ -186,6 +186,7 @@ export type ScreenRoute =
   | { name: "hosts" }
   | { name: "sessions" }
   | { name: "chat"; sessionId: string; title?: string }
+  | { name: "draft"; draftId: string }
   | { name: "pending" }
   | { name: "settings" }
   | { name: "device_control" }
@@ -268,6 +269,23 @@ export interface LastSendAttempt {
    * Drafts of the attempt with any already-committed `attachmentId` filled in.
    * A retry only uploads the drafts that never reached commit.
    */
+  attachments: DraftAttachment[];
+}
+
+export interface LocalSessionDraft {
+  id: string;
+  hostId: string;
+  bindingId: string;
+  workspaceId?: string;
+  /** Workspace selector generation captured when this draft was opened. */
+  selectionWorkspaceId?: string;
+  allowUngrouped: boolean;
+  status: "editing" | "creating" | "created" | "uncertain";
+  /** Retained before settings, opening, or sending can fail. */
+  sessionId?: string;
+  createdPreset?: string;
+  selection?: { model?: ModelSelection; preset?: string; permission?: string };
+  text: string;
   attachments: DraftAttachment[];
 }
 
@@ -363,6 +381,7 @@ export interface AppState extends SessionActivityState, SessionGoalState {
   createPermission?: string;
   presetPreferenceLoading: boolean;
 
+  localDraft: LocalSessionDraft | null;
   activeSessionId: string | null;
   activeSessionTitle?: string;
   chat: ChatViewState | null;
@@ -478,6 +497,8 @@ export interface AppActions extends SessionActivityActions, SessionGoalActions {
   connectCurrentHost(): Promise<void>;
   forgetHost(hostId: string): Promise<void>;
   renameHost(hostId: string, newName: string): Promise<boolean>;
+  /** Home-list preference only; never changes selection, pairing or notifications. */
+  setHostVisibility(hostId: string, visible: boolean): Promise<boolean>;
   /**
    * Move one computer in the paired-computer order (需求 1).
    *
@@ -570,6 +591,9 @@ export interface AppActions extends SessionActivityActions, SessionGoalActions {
    * ids. Attachments-only sends (empty text) are allowed; text-only sends keep
    * the offline outbox behavior.
    */
+  setLocalDraftContent(text: string, attachments?: readonly DraftAttachment[]): void;
+  /** Call only after the user explicitly confirms abandoning an unknown create. */
+  abandonUncertainDraft(): Promise<boolean>;
   sendChatMessage(text: string, mode: "queue" | "steer", attachments?: readonly DraftAttachment[]): Promise<boolean>;
   retryLastSend(): Promise<boolean>;
   stopCurrentSession(): Promise<void>;
@@ -657,6 +681,7 @@ const INITIAL_STATE: AppState = {
   controlsSaving: false,
   sessionSettings: null,
   presetPreferenceLoading: false,
+  localDraft: null,
   activeSessionId: null,
   chat: null,
   chatSubId: null,
@@ -952,6 +977,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     const activity = createSessionActivityController(deps, set, get, () => disposed);
     const goalController = createSessionGoalController(deps, set, get, () => reducer, () => disposed);
     let controlEpoch = 0;
+    let workspaceEpoch = 0;
     let subscriptionRequest = 0;
     let sessionsRequest = 0;
     /**
@@ -980,6 +1006,57 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     let presetHydration: { token: object; scope: ControlScope; promise: Promise<void> } | null = null;
     let presetPreferenceError: string | undefined;
     const presetWrites = new Map<string, Promise<void>>();
+    let draftSendFlight: object | null = null;
+    let sendFlight: object | null = null;
+    // A list diff cannot identify a lost create response when another client
+    // creates concurrently. Retain uncertainty across leaving/reopening drafts.
+    const uncertainDraftCreates = new Map<string, object>();
+    const uncertainCreateText = "会话创建结果尚未确认，已阻止重复创建。请在电脑端核对记录，或确认后另开新会话。";
+    function draftKey(draft: Pick<LocalSessionDraft, "hostId" | "bindingId" | "workspaceId" | "allowUngrouped">): string {
+      return JSON.stringify([draft.hostId, draft.bindingId, draft.workspaceId ?? null, draft.allowUngrouped]);
+    }
+    const hostPreferenceWrites = new Map<string, Promise<unknown>>();
+    let hostOrderWrites: Promise<unknown> = Promise.resolve();
+    let hostRowsRevision = 0;
+    function sameHostBinding(binding: Pick<HostBinding, "hostId" | "bindingId">): boolean {
+      return !disposed && get().hosts.some((row) => row.binding.hostId === binding.hostId && row.binding.bindingId === binding.bindingId);
+    }
+    function patchHostBinding(binding: HostBinding, patch: HostBindingPatch): Promise<boolean> {
+      const previous = hostPreferenceWrites.get(binding.hostId) ?? Promise.resolve();
+      const pending = previous.then(async () => {
+        if (!sameHostBinding(binding)) return false;
+        const updated = await deps.hostStore.update(binding.hostId, binding.bindingId, patch);
+        if (updated === null || !sameHostBinding(binding)) return false;
+        hostRowsRevision += 1;
+        // Merge just this patch onto current rows, never the old whole binding.
+        set({ hosts: get().hosts.map((row) => row.binding.hostId === binding.hostId && row.binding.bindingId === binding.bindingId
+          ? { ...row, binding: { ...row.binding, ...patch } } : row) });
+        return true;
+      });
+      const settled = pending.catch(() => undefined);
+      hostPreferenceWrites.set(binding.hostId, settled);
+      void settled.then(() => { if (hostPreferenceWrites.get(binding.hostId) === settled) hostPreferenceWrites.delete(binding.hostId); });
+      return pending;
+    }
+    function applyHostOrder(ids: readonly string[]): void {
+      const rows = get().hosts;
+      const byId = new Map(rows.map((row) => [row.binding.hostId, row]));
+      const known = new Set(ids);
+      hostRowsRevision += 1;
+      set({ hosts: [...ids.flatMap((id) => { const row = byId.get(id); return row === undefined ? [] : [row]; }),
+        ...rows.filter((row) => !known.has(row.binding.hostId))] });
+    }
+    function currentBindingId(): string | undefined {
+      const state = get();
+      return state.hosts.find((row) => row.binding.hostId === state.currentHostId)?.binding.bindingId;
+    }
+    function sameDraft(draft: LocalSessionDraft): boolean {
+      return !disposed && get().localDraft?.id === draft.id && get().currentHostId === draft.hostId && currentBindingId() === draft.bindingId;
+    }
+    function draftVisible(draft: LocalSessionDraft): boolean {
+      const route = get().routes.at(-1);
+      return sameDraft(draft) && route?.name === "draft" && route.draftId === draft.id;
+    }
 
     function controlScope(): ControlScope | null {
       const state = get();
@@ -995,6 +1072,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       activity.reset();
       clearPendingQueue();
       if (clearChoices) presetPreferenceRevision += 1;
+      const draft = get().localDraft;
+      if (draft?.status === "creating" && draft.sessionId === undefined) {
+        uncertainDraftCreates.set(draftKey(draft), draftSendFlight ?? {});
+        set({ localDraft: { ...draft, status: "uncertain" }, sendError: uncertainCreateText });
+      }
       controlEpoch += 1;
       subscriptionRequest += 1;
       catalogFlight = settingsFlight = metricsFlight = saveFlight = null;
@@ -1310,15 +1392,115 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       return false;
     }
 
-    /**
-     * Shared send path for the composer and `retryLastSend`.
-     *
-     * Attachments: every draft without an `attachmentId` is uploaded first
-     * (progress recorded per `localId`), so a retry after a partial failure
-     * reuses committed ids instead of re-sending bytes. The final
-     * `session/send` always uses the caller-supplied requestId, preserving the
-     * §4.4 idempotency contract for retries.
-     */
+    /** Create at most once for this draft; retain its identity across setup failures. */
+    async function sendLocalDraft(draft: LocalSessionDraft, text: string, mode: "queue" | "steer", attachments: readonly DraftAttachment[]): Promise<boolean> {
+      const scope = controlScope();
+      if (scope === null || !draftVisible(draft) || draftSendFlight !== null || get().sending) return false;
+      if (draft.selectionWorkspaceId !== get().createWorkspaceId) return attachmentFailure("草稿的工作区已切换，请重新新建会话后发送");
+      get().setLocalDraftContent(text, attachments);
+      attachments = get().localDraft!.attachments;
+      if (attachments.length > 0) {
+        if (!get().attachmentCapability || deps.readAttachmentBytes === undefined) return attachmentFailure(ATTACHMENT_UNAVAILABLE_TEXT);
+        const countError = attachmentCountError(attachments.length, get().attachmentLimits.maxCount);
+        if (countError !== undefined) return attachmentFailure(countError);
+        for (const attachment of attachments) {
+          const sizeError = attachmentSizeError(attachment.byteLength, get().attachmentLimits.maxBytes, attachment.kind);
+          if (sizeError !== undefined) return attachmentFailure(sizeError);
+        }
+      }
+      if (draft.status === "uncertain" || uncertainDraftCreates.has(draftKey(draft))) {
+        set({ sendError: uncertainCreateText, controlsError: uncertainCreateText });
+        return false;
+      }
+      const token = {};
+      draftSendFlight = token;
+      const workspaceBefore = get().createWorkspaceId;
+      const draftWorkspaceEpoch = workspaceEpoch;
+      const valid = (): boolean => draftSendFlight === token && currentScope(scope) && sameDraft(draft) &&
+        workspaceEpoch === draftWorkspaceEpoch && get().createWorkspaceId === workspaceBefore && draftVisible(draft);
+      set({ sending: true, sendError: undefined, sendHint: undefined, controlsError: undefined });
+      let creating = false;
+      try {
+        const selection = draft.selection ?? { model: get().createModel, preset: get().createPreset, permission: get().createPermission };
+        validateSelection(selection);
+        const needsUpdate = selection.model !== undefined || selection.permission !== undefined;
+        if (needsUpdate && (deps.client.updateSessionSettings === undefined ||
+            (deps.client.capabilities !== undefined && !deps.client.capabilities.includes("session/settings/update")))) {
+          throw new Error("这台电脑不能应用所选模型或权限，未发送指令");
+        }
+        let sessionId = get().localDraft!.sessionId;
+        if (sessionId === undefined) {
+          creating = true;
+          uncertainDraftCreates.set(draftKey(draft), token);
+          set({ localDraft: { ...get().localDraft!, status: "creating", selection: {
+            ...selection, ...(selection.model === undefined ? {} : { model: { ...selection.model } }) } }, creatingSession: true });
+          const created = await deps.client.createSession({
+            ...(draft.workspaceId === undefined ? {} : { workspaceId: draft.workspaceId }),
+            ...(draft.allowUngrouped ? { allowUngrouped: true } : {}),
+            ...(selection.preset === undefined ? {} : { agentPreset: selection.preset }),
+          });
+          creating = false;
+          if (uncertainDraftCreates.get(draftKey(draft)) === token) uncertainDraftCreates.delete(draftKey(draft));
+          // Remember a known identity even if a reconnect invalidated this turn;
+          // never attach or send from the stale generation.
+          if (sameDraft(draft)) set({ localDraft: { ...get().localDraft!, sessionId: created.sessionId,
+            status: "created", ...(created.agentPreset === undefined ? {} : { createdPreset: created.agentPreset }) } });
+          if (!valid()) return false;
+          sessionId = created.sessionId;
+        }
+        if (selection.preset !== undefined) {
+          const echo = get().localDraft!.createdPreset;
+          if (echo !== undefined && echo !== selection.preset) throw new Error("新会话未应用所选预设，指令未发送");
+          if (echo === undefined) {
+            const confirmed = await deps.client.sessionSettings?.(sessionId);
+            if (!valid()) return false;
+            if (confirmed?.preset !== selection.preset) throw new Error("无法确认新会话已应用所选预设，指令未发送");
+          }
+        }
+        if (needsUpdate) {
+          set({ controlsSaving: true });
+          const patch: SessionSettingsPatch = { sessionId,
+            ...(selection.model === undefined ? {} : { model: selection.model }),
+            ...(selection.permission === undefined ? {} : { permission: selection.permission }) };
+          const value = await deps.client.updateSessionSettings!(patch);
+          if (!valid()) return false;
+          validateApplied(value, patch);
+        }
+        if (!valid()) return false;
+        if (!await subscribeSession(sessionId) || !valid() || get().activeSessionId !== sessionId) return false;
+        get().replaceTop({ name: "chat", sessionId });
+        const sent = await performSend(sessionId, text, mode, attachments, makeRequestId());
+        if (sameDraft(draft) && !sent && get().lastSendAttempt?.sessionId === sessionId) {
+          set({ localDraft: { ...get().localDraft!, attachments: get().lastSendAttempt!.attachments } });
+        }
+        return sent;
+      } catch (error) {
+        if (creating) {
+          const code = errorCodeOf(error);
+          const details = typeof error === "object" && error !== null && "details" in error ? error.details : undefined;
+          const createdId = code === "workspace/attach-failed" && typeof details === "object" && details !== null &&
+            "sessionId" in details && typeof details.sessionId === "string" && details.sessionId.length > 0 ? details.sessionId : undefined;
+          const knownFailure = ["workspace/not-found", "workspace/default-unavailable", "workspace/unavailable", "protocol/args-invalid", "agent-preset/not-found", "agent-preset/invalid"].includes(code ?? "");
+          if ((knownFailure || createdId !== undefined) && uncertainDraftCreates.get(draftKey(draft)) === token) uncertainDraftCreates.delete(draftKey(draft));
+          if (sameDraft(draft)) set({ localDraft: { ...get().localDraft!,
+            status: createdId !== undefined ? "created" : knownFailure ? "editing" : "uncertain",
+            ...(createdId === undefined ? {} : { sessionId: createdId }),
+            ...(knownFailure ? { selection: undefined } : {}) } });
+        }
+        if (valid()) {
+          const message = uncertainDraftCreates.has(draftKey(draft)) ? `${createSessionErrorText(error)}。${uncertainCreateText}` : creating ? createSessionErrorText(error) : describeError(error);
+          set({ sendError: message, controlsError: message });
+        }
+        return false;
+      } finally {
+        if (draftSendFlight === token) {
+          draftSendFlight = null;
+          if (!disposed) set({ sending: false, creatingSession: false, controlsSaving: false });
+        }
+      }
+    }
+
+    /** Upload missing attachments and preserve the same requestId for retries. */
     async function performSend(
       sessionId: string,
       text: string,
@@ -1328,6 +1510,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     ): Promise<boolean> {
       const queueScope = controlScope();
       const queueRequest = subscriptionRequest;
+      const sendToken = {};
+      const sendHost = get().currentHostId;
+      const sendBinding = currentBindingId();
+      const sendEpoch = controlEpoch;
+      const currentSend = (): boolean => !disposed && sendFlight === sendToken && get().currentHostId === sendHost && currentBindingId() === sendBinding &&
+        controlEpoch === sendEpoch && subscriptionRequest === queueRequest && get().activeSessionId === sessionId;
       const drafts = attachments.map((attachment) => ({ ...attachment }));
       if (drafts.length > 0) {
         // Attachments need a live upload path: never queue them behind an
@@ -1346,6 +1534,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
       }
       const uploadStates = new Map<string, AttachmentUploadState>();
+      sendFlight = sendToken;
       set({ sending: true, sendError: undefined, sendHint: undefined });
       try {
         const committed: DraftAttachment[] = [];
@@ -1355,6 +1544,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             continue;
           }
           const bytes = await deps.readAttachmentBytes!(draft);
+          if (!currentSend()) return false;
           const uploading: AttachmentUploadState = { localId: draft.localId, status: "uploading", progress: 0 };
           uploadStates.set(draft.localId, uploading);
           setAttachmentUpload(uploading);
@@ -1369,12 +1559,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
               bytes,
             },
             (received, total) => {
+              if (!currentSend()) return;
               const progress = total > 0 ? Math.max(0, Math.min(1, received / total)) : 0;
               const state: AttachmentUploadState = { localId: draft.localId, status: "uploading", progress };
               uploadStates.set(draft.localId, state);
               setAttachmentUpload(state);
             },
           );
+          if (!currentSend()) return false;
           draft.attachmentId = uploaded.attachmentId;
           if (Number.isSafeInteger(uploaded.byteLength) && uploaded.byteLength > 0) draft.byteLength = uploaded.byteLength;
           const done: AttachmentUploadState = {
@@ -1393,12 +1585,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         // Text-only sends keep sendMessage() so existing queue/outbox behavior
         // (and its audit trail) is unchanged; attachment sends use sendContent.
+        if (!currentSend()) return false;
         const busy = chatTurnActive(get().chat);
         if (committed.length > 0) {
           await deps.client.sendContent(sessionId, requestId, content, mode);
         } else {
           await deps.client.sendMessage(sessionId, text, mode, requestId);
         }
+        if (!currentSend()) return false;
         // Clear every draft's progress entry, including attachments re-used
         // from an earlier failed prompt (those never entered `uploadStates`).
         clearAttachmentUploads(drafts.map((draft) => draft.localId));
@@ -1414,8 +1608,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           lastSendAttempt: undefined,
           sendHint: mode === "steer" ? "已请求打断并引导" : "已加入队列",
         });
+        if (get().localDraft?.sessionId === sessionId) {
+          set({ localDraft: null });
+          void get().refreshWorkspaces().then(() => get().refreshSessions());
+        }
         return true;
       } catch (error) {
+        if (!currentSend()) return false;
         const code = errorCodeOf(error);
         const failedDraft = drafts.find((draft) => draft.attachmentId === undefined);
         if (failedDraft !== undefined) {
@@ -1444,7 +1643,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         });
         return false;
       } finally {
-        set({ sending: false });
+        if (sendFlight === sendToken) {
+          sendFlight = null;
+          if (!disposed) set({ sending: false });
+        }
       }
     }
 
@@ -1475,10 +1677,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     function clearTransientForHostSwitch(): void {
       clearControls();
+      draftSendFlight = null;
       detachReducer();
       // The pending revision watermark belongs to the previous host/boot.
       pendingScopeBootId = null;
       set({
+        localDraft: null,
         activeSessionId: null,
         activeSessionTitle: undefined,
         chat: null,
@@ -1602,26 +1806,27 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       if (revokeHandled) return;
       revokeHandled = true;
       const current = get().currentHostId ?? deps.client.currentHost?.hostId ?? null;
-      const rows = get().hosts.map((row) =>
-        row.binding.hostId === current ? { ...row, revoked: true, online: false, revokedReason: reason } : row,
-      );
+      const binding = get().hosts.find((row) => row.binding.hostId === current)?.binding;
       detachReducer();
       clearTransientForHostSwitch();
       // Stop the reconnect loop first: its own phase events must not overwrite
       // the terminal "revoked" phase below.
       await deps.client.disconnect({ reason: "binding-revoked", stopReconnect: true }).catch(() => undefined);
+      if (binding === undefined || !sameHostBinding(binding) || get().currentHostId !== current) return;
       if (current !== null) {
         // A12-3: revocation already cleared the credentials on the host side; a
         // local delete failure must be reported, not silently swallowed.
         try {
-          await deps.hostStore.remove(current);
+          await deps.hostStore.remove(current, binding.bindingId);
         } catch (error) {
           set({ bootError: `吊销后清除本机凭据失败：${redactSensitive(describeError(error))}` });
         }
-        await deps.hostStore.setCurrentHostId(null).catch(() => undefined);
       }
+      if (!sameHostBinding(binding) || get().currentHostId !== current) return;
+      hostRowsRevision += 1;
       set({
-        hosts: rows.map((row) => ({ ...row, online: false })),
+        hosts: get().hosts.map((row) => row.binding.hostId === current && row.binding.bindingId === binding.bindingId
+          ? { ...row, revoked: true, online: false, revokedReason: reason } : row),
         currentHostId: null,
         phase: { kind: "revoked", reason },
         phaseReceivedAt: now(),
@@ -1672,12 +1877,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           set({ pendingRevision: 0 });
         }
         const host = deps.client.currentHost;
-        if (host !== null) {
-          const binding: HostBinding = { ...host, lastSeenAt: now(), lastUsedAt: now() };
-          void deps.hostStore.upsert(binding).catch(() => undefined);
+        if (host !== null && sameHostBinding(host)) {
+          const times = { lastSeenAt: now(), lastUsedAt: now() };
+          void patchHostBinding(host, times).catch(() => undefined);
           set({
             hosts: get().hosts.map((row) =>
-              row.binding.hostId === binding.hostId ? { ...row, binding, online: true, lastActiveAt: now() } : row,
+              row.binding.hostId === host.hostId && row.binding.bindingId === host.bindingId
+                ? { ...row, binding: { ...row.binding, ...times }, online: true, lastActiveAt: now() } : row,
             ),
           });
         }
@@ -1831,10 +2037,12 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         return false;
       }
       notificationNavigationReady = true;
+      if (!sameHostBinding(binding) || get().currentHostId !== binding.hostId) return false;
       revokeHandled = false;
       set({ lastConnectError: undefined });
       try {
         await deps.client.connectHost(binding);
+        if (!sameHostBinding(binding) || get().currentHostId !== binding.hostId) return false;
         await deps.hostStore.setCurrentHostId(binding.hostId).catch(() => undefined);
         return true;
       } catch (error) {
@@ -1897,7 +2105,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     function selectWorkspace(workspaceId?: string): void {
       const selected = resolveCurrentWorkspace(workspaceId, get().workspaces);
+      if (selected !== get().createWorkspaceId) workspaceEpoch += 1;
       set({ createWorkspaceId: selected, workspaceFilter: selected === undefined ? [] : [selected] });
+      const draft = get().localDraft;
+      if (draft !== null && draftVisible(draft) && draft.status === "editing" && !get().sending) {
+        set({ localDraft: { ...draft, workspaceId: selected === UNGROUPED_KEY ? undefined : selected,
+          allowUngrouped: selected === UNGROUPED_KEY, selectionWorkspaceId: selected } });
+      }
     }
 
     /**
@@ -2108,15 +2322,18 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       unsupportedText: string,
       failurePrefix: string,
       mutate: () => Promise<T>,
+      isCurrent: () => boolean = () => true,
     ): Promise<{ ok: true; value: T } | { ok: false }> {
       if (!capability) {
         get().showToast(unsupportedText, "warn");
         return { ok: false };
       }
+      if (!isCurrent()) return { ok: false };
       try {
-        return { ok: true, value: await mutate() };
+        const value = await mutate();
+        return isCurrent() ? { ok: true, value } : { ok: false };
       } catch (error) {
-        get().showToast(organizationErrorText(failurePrefix, error), "error");
+        if (isCurrent()) get().showToast(organizationErrorText(failurePrefix, error), "error");
         return { ok: false };
       }
     }
@@ -2212,7 +2429,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         const top = routes[routes.length - 1];
         // Chat is a detail page: never stack two chat screens on top of each
         // other, otherwise Back only swaps conversations instead of leaving.
-        if (route.name === "chat" && top?.name === "chat") {
+        if ((route.name === "chat" || route.name === "draft") && (top?.name === "chat" || top?.name === "draft")) {
           set({ routes: [...routes.slice(0, -1), route] });
           return;
         }
@@ -2224,7 +2441,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           // Root of the stack: nothing to pop. A lone `chat` entry must never
           // survive (see openSession); if one does, recover to the control
           // surface instead of leaving the user on an empty chat page.
-          if (routes[0]?.name === "chat") {
+          if (routes[0]?.name === "chat" || routes[0]?.name === "draft") {
             set({ routes: [{ name: "sessions" }] });
             void get().closeSession();
           }
@@ -2234,7 +2451,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         set({ routes: routes.slice(0, -1) });
         // Leaving the chat screen releases its subscription; otherwise the
         // client keeps pushing frames into a reducer nobody renders.
-        if (top?.name === "chat") void get().closeSession();
+        if (top?.name === "chat" || top?.name === "draft") void get().closeSession();
       },
       leaveChat() {
         const routes = get().routes;
@@ -2248,7 +2465,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // press always lands on the surface the chat was opened from.
         let chatIndex = -1;
         for (let index = routes.length - 1; index >= 0; index -= 1) {
-          if (routes[index]?.name === "chat") {
+          if (routes[index]?.name === "chat" || routes[index]?.name === "draft") {
             chatIndex = index;
             break;
           }
@@ -2328,13 +2545,16 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async refreshHosts() {
+        const revision = hostRowsRevision;
         try {
           const bindings = await deps.hostStore.list();
           const currentHostId = await deps.hostStore.getCurrentHostId();
+          if (disposed || revision !== hostRowsRevision) return;
           const existingRows = new Map(get().hosts.map((row) => [row.binding.hostId, row]));
           set({
             hosts: bindings.map((binding) => {
-              const existing = existingRows.get(binding.hostId);
+              const savedRow = existingRows.get(binding.hostId);
+              const existing = savedRow?.binding.bindingId === binding.bindingId ? savedRow : undefined;
               return {
                 binding,
                 online: existing?.online ?? false,
@@ -2428,18 +2648,23 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           detachReducer();
           clearTransientForHostSwitch();
           await deps.client.disconnect({ reason: "forget-host", stopReconnect: true }).catch(() => undefined);
-          await deps.hostStore.setCurrentHostId(null).catch(() => undefined);
-          set({ currentHostId: null, phase: { kind: "offline" }, phaseReceivedAt: now(), reconnecting: false });
+          if (!sameHostBinding(row.binding)) return;
         }
         // A12-3: never claim success for a removal that failed. The secure store
         // now surfaces delete failures (secure-store.ts), so a swallowed error
         // would leave the binding physically on disk while the UI said "已忘记".
         try {
-          await deps.hostStore.remove(hostId);
+          await deps.hostStore.remove(hostId, row.binding.bindingId);
         } catch (error) {
-          get().showToast(`忘记「${row.binding.hostName}」失败：${redactSensitive(describeError(error))}`, "error");
+          if (sameHostBinding(row.binding)) get().showToast(`忘记「${row.binding.hostName}」失败：${redactSensitive(describeError(error))}`, "error");
           return;
         }
+        if (!sameHostBinding(row.binding)) return;
+        if (get().currentHostId === hostId) {
+          set({ currentHostId: null, phase: { kind: "offline" }, phaseReceivedAt: now(), reconnecting: false });
+        }
+        hostRowsRevision += 1;
+        set({ hosts: get().hosts.filter((candidate) => candidate.binding.hostId !== hostId || candidate.binding.bindingId !== row.binding.bindingId) });
         // Deliverable bytes are cached per host and would otherwise outlive the
         // binding they came from: after a forget those files are unreachable but
         // still hold up to the whole cache budget. Clearing is best-effort — a
@@ -2447,7 +2672,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // clearAll() empties its index first either way, so no stale hit can
         // survive the failure.
         await deps.deliverablePreview?.cache.clearAll().catch(() => undefined);
-        set({ hosts: get().hosts.filter((candidate) => candidate.binding.hostId !== hostId) });
+        if (get().hosts.some((candidate) => candidate.binding.hostId === hostId)) return;
         if (notificationTarget?.hostId === hostId) notificationTarget = null;
         suspendedHosts.delete(hostId);
         await refreshNotificationHosts();
@@ -2469,56 +2694,61 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast("未找到要修改的电脑", "error");
           return false;
         }
-        const nextBinding: HostBinding = { ...row.binding, hostName: trimmed };
         try {
-          await deps.hostStore.upsert(nextBinding);
+          if (!await patchHostBinding(row.binding, { hostName: trimmed })) return false;
         } catch (error) {
-          get().showToast(`修改电脑名称失败：${redactSensitive(describeError(error))}`, "error");
+          if (sameHostBinding(row.binding)) get().showToast(`修改电脑名称失败：${redactSensitive(describeError(error))}`, "error");
           return false;
         }
-        set({
-          hosts: get().hosts.map((candidate) =>
-            candidate.binding.hostId === hostId ? { ...candidate, binding: nextBinding } : candidate,
-          ),
-        });
         await refreshNotificationHosts();
+        if (!sameHostBinding(row.binding)) return false;
         get().showToast(`电脑名称已修改为「${trimmed}」`, "success");
         return true;
       },
 
-      async reorderHost(hostId, beforeHostId) {
-        const previous = get().hosts;
-        const ordered = previous.map((row) => row.binding.hostId);
-        // Same rule the bridge applies to session containers, so 「顺序」 means one
-        // thing on both ends: an omitted anchor appends, and a self-anchor is a
-        // no-op rather than an accidental move to the end.
-        const next = reorderHostIds(ordered, hostId, ...(beforeHostId === undefined ? [] : [beforeHostId]));
-        // No change means no write and no toast.
-        if (isSameHostOrder(ordered, next)) return false;
-
-        const byId = new Map(previous.map((row) => [row.binding.hostId, row]));
-        // A row with no matching computer cannot appear in `next`; the length guard
-        // keeps a partial projection from silently dropping a computer.
-        const reordered = next
-          .map((id) => byId.get(id))
-          .filter((row): row is HostRow => row !== undefined);
-        if (reordered.length !== previous.length) return false;
-
-        // Optimistic: the home chip rail and the drawer both derive from
-        // `state.hosts`, so the new order shows up the moment the store changes.
-        set({ hosts: reordered });
+      async setHostVisibility(hostId, visible) {
+        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
+        if (row === undefined || typeof visible !== "boolean") return false;
         try {
-          await deps.hostStore.reorder(next);
+          return await patchHostBinding(row.binding, { hidden: !visible });
         } catch (error) {
-          // Never leave the UI claiming an order the secure store refused.
-          set({ hosts: previous });
-          get().showToast(`保存电脑顺序失败：${redactSensitive(describeError(error))}`, "error");
+          if (sameHostBinding(row.binding)) get().showToast(`保存电脑显示设置失败：${redactSensitive(describeError(error))}`, "error");
           return false;
         }
-        return true;
+      },
+
+      async reorderHost(hostId, beforeHostId) {
+        const binding = get().hosts.find((row) => row.binding.hostId === hostId)?.binding;
+        if (binding === undefined) return false;
+        const pending = hostOrderWrites.then(async () => {
+          if (!sameHostBinding(binding)) return false;
+          const bindings = get().hosts.map((row) => row.binding);
+          const ordered = bindings.map((host) => host.hostId);
+          const next = reorderHostIds(ordered, hostId, ...(beforeHostId === undefined ? [] : [beforeHostId]));
+          if (isSameHostOrder(ordered, next)) return false;
+          applyHostOrder(next);
+          try {
+            await deps.hostStore.reorder(next);
+          } catch (error) {
+            const live = get().hosts;
+            const sameBindings = live.length === bindings.length && bindings.every((host) => live.some((row) =>
+              row.binding.hostId === host.hostId && row.binding.bindingId === host.bindingId));
+            // Pure preference edits keep their live row objects on rollback.
+            // Replacement/deletion/addition changes the saved set: reconcile
+            // storage instead of imposing an old operation's order on new rows.
+            if (sameBindings) applyHostOrder(ordered);
+            else await get().refreshHosts();
+            if (sameHostBinding(binding)) get().showToast(`保存电脑顺序失败：${redactSensitive(describeError(error))}`, "error");
+            return false;
+          }
+          return sameHostBinding(binding);
+        });
+        hostOrderWrites = pending.catch(() => undefined);
+        return pending;
       },
 
       async setPreferredTransport(hostId, transport) {
+        const selectedHostId = get().currentHostId;
         const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
         if (row === undefined) {
           get().showToast("未找到要修改的电脑", "error");
@@ -2528,27 +2758,23 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast("请先配置网关端点再选择中继", "warn");
           return false;
         }
-        const nextBinding: HostBinding = { ...row.binding, preferredTransport: transport };
         try {
-          await deps.hostStore.upsert(nextBinding);
+          if (!await patchHostBinding(row.binding, { preferredTransport: transport })) return false;
         } catch (error) {
-          get().showToast(`保存连接方式失败：${redactSensitive(describeError(error))}`, "error");
+          if (sameHostBinding(row.binding)) get().showToast(`保存连接方式失败：${redactSensitive(describeError(error))}`, "error");
           return false;
         }
-        set({
-          hosts: get().hosts.map((candidate) =>
-            candidate.binding.hostId === hostId ? { ...candidate, binding: nextBinding } : candidate,
-          ),
-        });
         if (get().currentHostId === hostId) {
           try {
             await deps.client.disconnect({ reason: "preferred-transport", stopReconnect: true });
           } catch {
             // Best-effort: connectCurrentHost uses the persisted binding.
           }
+          if (!sameHostBinding(row.binding) || get().currentHostId !== hostId) return false;
           void get().connectCurrentHost();
         }
         await refreshNotificationHosts();
+        if (!sameHostBinding(row.binding) || get().currentHostId !== selectedHostId) return false;
         get().showToast(transport === "relay" ? "已改为优先走网关中继" : "已改为优先走局域网", "success");
         return true;
       },
@@ -2585,20 +2811,15 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast("未找到要修改的电脑", "error");
           return false;
         }
-        const nextBinding: HostBinding = { ...row.binding, gatewayUrl, gatewayPin: pin };
         try {
-          await deps.hostStore.upsert(nextBinding);
+          if (!await patchHostBinding(row.binding, { gatewayUrl, gatewayPin: pin })) return false;
         } catch (error) {
-          get().showToast(`保存网关配置失败：${redactSensitive(describeError(error))}`, "error");
+          if (sameHostBinding(row.binding)) get().showToast(`保存网关配置失败：${redactSensitive(describeError(error))}`, "error");
           return false;
         }
-        set({
-          hosts: get().hosts.map((candidate) =>
-            candidate.binding.hostId === hostId ? { ...candidate, binding: nextBinding } : candidate,
-          ),
-        });
         void get().refreshGatewayPresence();
         await refreshNotificationHosts();
+        if (!sameHostBinding(row.binding)) return false;
         get().showToast("已保存网关端点", "success");
         return true;
       },
@@ -2791,8 +3012,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           // The injected PairingApi is already bound by bootstrap to the pinned
           // native transport + device crypto (contracts/client.ts PairingApi).
           const outcome = await deps.pairing.claim({ uri: draft.targetUri });
-          await deps.hostStore.upsert(outcome.host);
-          await deps.hostStore.setCurrentHostId(outcome.host.hostId);
+          await hostPreferenceWrites.get(outcome.host.hostId);
+          await deps.hostStore.upsert({ ...outcome.host, hidden: false }, true);
+          const paired = await deps.hostStore.get(outcome.host.hostId);
+          if (paired === null || paired.bindingId !== outcome.host.bindingId) throw new Error("电脑配对已变更，请重新选择电脑");
+          await deps.hostStore.setCurrentHostId(paired.hostId);
           // A2: pairing a NEW host is a host switch like selectHost(): clear
           // the previous host's chat / pending / pendingRevision / session list
           // before the new connection can be reconciled. Otherwise the old
@@ -2800,26 +3024,33 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           // pendingRevision would also gate the new host's pending/list.
           clearTransientForHostSwitch();
           resyncAttempts = 0;
+          hostRowsRevision += 1;
+          const pairedRow: HostRow = { binding: paired, online: false, revoked: false };
           set({
             pairing: { phase: "idle" },
-            currentHostId: outcome.host.hostId,
-            hosts: [
-              ...get().hosts.filter((row) => row.binding.hostId !== outcome.host.hostId),
-              { binding: outcome.host, online: false, revoked: false },
-            ],
+            currentHostId: paired.hostId,
+            hosts: get().hosts.some((row) => row.binding.hostId === paired.hostId)
+              ? get().hosts.map((row) => row.binding.hostId === paired.hostId ? pairedRow : row)
+              : [...get().hosts, pairedRow],
             phase: { kind: "connecting", attempt: 1 },
             phaseReceivedAt: now(),
           });
+          const isCurrentPairing = (): boolean => sameHostBinding(paired) && get().currentHostId === paired.hostId;
           await refreshNotificationHosts();
-          get().showToast(`已配对「${outcome.host.hostName}」`, "success");
+          if (!isCurrentPairing()) return;
+          get().showToast(`已配对「${paired.hostName}」`, "success");
           try {
-            await deps.client.connectHost(outcome.host);
+            await deps.client.connectHost(paired);
           } catch (error) {
+            if (!isCurrentPairing()) return;
             set({ lastConnectError: describeError(error) });
             get().showToast(`已保存配对，但连接失败：${describeError(error)}`, "warn");
           }
+          if (!isCurrentPairing()) return;
           await get().refreshSessions();
+          if (!isCurrentPairing()) return;
           await get().refreshWorkspaces();
+          if (!isCurrentPairing()) return;
           get().resetTo({ name: "sessions" });
         } catch (error) {
           set({ pairing: { phase: "error", draft, error: describePairingError(error) } });
@@ -2830,9 +3061,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         set({ pairing: { phase: "idle" } });
       },
 
-      setCreateModel(value) { set({ createModel: value, controlsError: undefined }); },
-      setCreatePreset(value) { setPresetPreference(value); },
-      setCreatePermission(value) { set({ createPermission: value, controlsError: undefined }); },
+      setCreateModel(value) { if (get().localDraft?.selection !== undefined) return; set({ createModel: value, controlsError: undefined }); },
+      setCreatePreset(value) { if (get().localDraft?.selection !== undefined) return; setPresetPreference(value); },
+      setCreatePermission(value) { if (get().localDraft?.selection !== undefined) return; set({ createPermission: value, controlsError: undefined }); },
       selectWorkspace,
 
       refreshControlCatalog() {
@@ -3151,6 +3382,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       },
 
       async reorderSession(sessionId, beforeSessionId) {
+        const scope = controlScope();
+        const bindingId = currentBindingId();
+        const workspaceId = currentSessionScopeWorkspace();
+        const archived = get().archivedFilter;
+        const query = get().sessionsQuery.trim();
+        const loadedCount = get().sessions.length;
+        const isCurrent = (): boolean => currentScope(scope) && currentBindingId() === bindingId &&
+          currentSessionScopeWorkspace() === workspaceId && get().archivedFilter === archived && get().sessionsQuery.trim() === query;
         // Ownership (which container a session belongs to) still comes from the
         // bridge's Workspace registry, but its `sessionIds` is membership only —
         // never a display order (handoff §2.2). So there is deliberately no local
@@ -3166,8 +3405,15 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
               sessionId,
               ...(beforeSessionId === undefined ? [] : [beforeSessionId]),
             ),
+          isCurrent,
         );
         if (!result.ok) return false;
+        // Every read started before saving carries the previous order, including
+        // AppClient's shared in-flight promise and cached pages in other scopes.
+        sessionsMutation += 1;
+        deps.client.invalidateSessionLists?.();
+        invalidateScopeCache();
+        set({ sessionsLoadingMore: false, sessionsHasMore: false, sessionsNextCursor: undefined, sessionsFromCache: false });
         // `sessionIds` is the container's new manual order, which the BRIDGE
         // keeps for itself in `manualOrders` (handoff §2.2 as revised on
         // 2026-10-21). The list baseline is NOT the registry's array order: DSH
@@ -3176,10 +3422,20 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // first". The bridge therefore re-derives the order as pinned-first +
         // upstream order, overriding a container's members with its saved manual
         // order once the user has dragged — which is exactly what a re-read
-        // returns. Re-reading is what actually moves the row; the phone never
-        // reorders locally.
+        // authoritative re-read returns. The screen may preview the pending drop,
+        // but only this fresh list confirms the persisted order.
         await get().refreshSessions();
-        return true;
+        // Rebuilding the snapshot must not collapse a list already paged by the
+        // user. Stop on errors, a scope change or a non-advancing cursor rather
+        // than looping forever when the host cannot return the next page.
+        while (isCurrent() && get().sessionsError === undefined && get().sessions.length < loadedCount && get().sessionsHasMore) {
+          const cursor = get().sessionsNextCursor;
+          if (cursor === undefined || get().sessionsLoadingMore) break;
+          const count = get().sessions.length;
+          await get().loadMoreSessions();
+          if (get().sessionsNextCursor === cursor || get().sessions.length <= count) break;
+        }
+        return isCurrent();
       },
 
       async forkSession(sessionId) {
@@ -3230,67 +3486,43 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       async createSession(options = {}) {
         const scope = controlScope();
-        if (scope === null || get().creatingSession || get().controlsSaving) return false;
+        if (scope === null || get().creatingSession || get().sending || get().controlsSaving) return false;
+        const workspaceBefore = get().createWorkspaceId;
+        const openingWorkspaceEpoch = workspaceEpoch;
         set({ creatingSession: true, sessionsError: undefined, controlsError: undefined });
         try {
           await hydratePresetPreference(scope);
           if (!currentScope(scope)) return false;
           if (presetPreferenceError !== undefined) throw new Error(presetPreferenceError);
           await Promise.all([get().refreshWorkspaces(), pendingCatalog ?? Promise.resolve()]);
-          if (!currentScope(scope)) return false;
+          if (!currentScope(scope) || workspaceEpoch !== openingWorkspaceEpoch || (workspaceBefore !== undefined && workspaceBefore !== get().createWorkspaceId)) return false;
           if (get().workspacesError !== undefined) throw new Error("当前工作区尚未确认，请刷新后重试");
-          const selection = { model: get().createModel, preset: get().createPreset, permission: get().createPermission };
+          validateSelection({ model: get().createModel, preset: get().createPreset, permission: get().createPermission });
           const rawWorkspaceId = options.workspaceId ?? get().createWorkspaceId;
           const allowUngrouped = options.allowUngrouped === true || rawWorkspaceId === UNGROUPED_KEY;
-          const workspaceId = allowUngrouped ? undefined : rawWorkspaceId;
-          validateSelection(selection);
-          const needsUpdate = selection.model !== undefined || selection.permission !== undefined;
-          if (needsUpdate && (deps.client.updateSessionSettings === undefined ||
-              (deps.client.capabilities !== undefined && !deps.client.capabilities.includes("session/settings/update")))) {
-            throw new Error("这台电脑不能应用所选模型或权限，未创建会话");
-          }
-          const created = await deps.client.createSession({
-            ...(workspaceId === undefined ? {} : { workspaceId }),
-            ...(allowUngrouped ? { allowUngrouped: true } : {}),
-            ...(selection.preset === undefined ? {} : { agentPreset: selection.preset }),
-          });
+          const bindingId = currentBindingId();
+          if (bindingId === undefined) return false;
+          const draft: LocalSessionDraft = {
+            id: makeRequestId(), hostId: scope.hostId, bindingId,
+            ...(allowUngrouped || rawWorkspaceId === undefined ? {} : { workspaceId: rawWorkspaceId }),
+            allowUngrouped, selectionWorkspaceId: get().createWorkspaceId, status: "editing", text: "", attachments: [],
+          };
+          if (uncertainDraftCreates.has(draftKey(draft))) draft.status = "uncertain";
+          // Release the previous subscription without yielding a rendered frame
+          // between clearing its state and publishing the local draft route.
+          void get().closeSession();
           if (!currentScope(scope)) return false;
-          if (selection.preset !== undefined && created.agentPreset !== undefined && created.agentPreset !== selection.preset) throw new Error("新会话未应用所选预设，指令未发送");
-          await get().refreshSessions();
-          if (!currentScope(scope)) return false;
-          await get().openSession(created.sessionId);
-          if (!currentScope(scope) || get().activeSessionId !== created.sessionId) throw new Error("新会话未能打开，指令未发送");
-          const openedRequest = subscriptionRequest;
-          if (selection.preset !== undefined && created.agentPreset === undefined) {
-            const confirmed = await deps.client.sessionSettings?.(created.sessionId);
-            if (!currentScope(scope) || get().activeSessionId !== created.sessionId || subscriptionRequest !== openedRequest) return false;
-            if (confirmed?.preset !== selection.preset) throw new Error("无法确认新会话已应用所选预设，指令未发送");
-            set({ sessionSettings: confirmed });
-          }
-          if (needsUpdate) {
-            settingsFlight = null;
-            set({ controlsSaving: true, controlsLoading: catalogFlight !== null });
-            const patch: SessionSettingsPatch = {
-              sessionId: created.sessionId,
-              ...(selection.model === undefined ? {} : { model: selection.model }),
-              ...(selection.permission === undefined ? {} : { permission: selection.permission }),
-            };
-            const value = await deps.client.updateSessionSettings!(patch);
-            if (!currentScope(scope) || get().activeSessionId !== created.sessionId || subscriptionRequest !== openedRequest) return false;
-            validateApplied(value, patch);
-            set({ sessionSettings: value });
-          }
-          return currentScope(scope);
+          const routes = get().routes;
+          const top = routes.at(-1);
+          const route: ScreenRoute = { name: "draft", draftId: draft.id };
+          set({ localDraft: draft, sendError: draft.status === "uncertain" ? uncertainCreateText : undefined,
+            routes: top?.name === "chat" || top?.name === "draft" ? [...routes.slice(0, -1), route] : [...routes, route] });
+          return true;
         } catch (error) {
-          // The home banner renders `sessionsError` and reloads the list. That is
-          // the right recovery for a create failure too: `session/create` is
-          // non-idempotent (protocol §4.4), so a lost response must be reconciled
-          // by listing — never by retrying the create — and a reload answers
-          // "did it actually get created?" in one step.
           if (currentScope(scope)) set({ sessionsError: createSessionErrorText(error), controlsError: describeError(error) });
           return false;
         } finally {
-          if (currentScope(scope)) set({ creatingSession: false, controlsSaving: false });
+          if (currentScope(scope)) set({ creatingSession: false });
         }
       },
 
@@ -3300,6 +3532,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           return;
         }
         try {
+          draftSendFlight = null;
+          set({ sending: false, creatingSession: false, lastSendAttempt: undefined, attachmentUploads: {}, sendError: undefined });
           resyncAttempts = 0;
           if (!await subscribeSession(sessionId, title)) return;
           const openRoute = { name: "chat" as const, sessionId, ...(title === undefined ? {} : { title }) };
@@ -3310,11 +3544,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           // chat as the only entry, so Back had nothing to pop and the empty
           // chat page could never be escaped.
           const topRoute = get().routes[get().routes.length - 1];
-          if (topRoute?.name === "chat") {
-            get().replaceTop(openRoute);
-          } else {
-            get().navigate(openRoute);
-          }
+          // Publish the real route and discard its predecessor draft atomically:
+          // a mounted screen must never see draft route + missing localDraft.
+          const routes = get().routes;
+          set({ localDraft: null, routes: topRoute?.name === "chat" || topRoute?.name === "draft"
+            ? [...routes.slice(0, -1), openRoute] : [...routes, openRoute] });
         } catch (error) {
           get().showToast(`打开会话失败：${describeError(error)}`, "error");
         }
@@ -3327,6 +3561,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         subscriptionRequest += 1;
         settingsFlight = metricsFlight = saveFlight = null;
         set({ sessionSettings: null, controlsSaving: false, controlsLoading: catalogFlight !== null });
+        draftSendFlight = null;
+        set({ localDraft: null, creatingSession: false });
         const sessionId = get().activeSessionId;
         detachReducer();
         set({
@@ -3367,16 +3603,44 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
       },
 
+      async abandonUncertainDraft() {
+        const draft = get().localDraft;
+        if (draft === null || !draftVisible(draft) || draft.status !== "uncertain" || get().sending ||
+            draft.selectionWorkspaceId !== get().createWorkspaceId) return false;
+        uncertainDraftCreates.delete(draftKey(draft));
+        return get().createSession({ ...(draft.workspaceId === undefined ? {} : { workspaceId: draft.workspaceId }), allowUngrouped: draft.allowUngrouped });
+      },
+
+      setLocalDraftContent(text, attachments) {
+        const draft = get().localDraft;
+        if (draft === null || !sameDraft(draft)) return;
+        set({ localDraft: { ...draft, text, attachments: attachments === undefined ? draft.attachments : attachments.map((item) => {
+          const copy = { ...item };
+          if (draft.sessionId === undefined) delete copy.attachmentId;
+          return copy;
+        }) } });
+      },
+
       async sendChatMessage(text, mode, attachments) {
-        const sessionId = get().activeSessionId;
-        if (sessionId === null) return false;
+        if (get().sending || draftSendFlight !== null) return false;
         const trimmed = text.trim();
         const drafts = attachments === undefined ? [] : [...attachments];
         if (trimmed.length === 0 && drafts.length === 0) return false;
+        const draft = get().localDraft;
+        if (draft !== null && draftVisible(draft)) return sendLocalDraft(draft, trimmed, mode, drafts);
+        const sessionId = get().activeSessionId;
+        if (sessionId === null) return false;
+        const attempt = get().lastSendAttempt;
+        if (draft !== null && sameDraft(draft) && draft.sessionId === sessionId && attempt?.sessionId === sessionId &&
+            attempt.text === trimmed && attempt.mode === mode && drafts.length === attempt.attachments.length &&
+            drafts.every((item, index) => item.localId === attempt.attachments[index]?.localId && item.uri === attempt.attachments[index]?.uri)) {
+          return performSend(sessionId, attempt.text, attempt.mode, attempt.attachments, attempt.requestId);
+        }
         return performSend(sessionId, trimmed, mode, drafts, makeRequestId());
       },
 
       async retryLastSend() {
+        if (get().sending || draftSendFlight !== null) return false;
         const attempt = get().lastSendAttempt;
         if (attempt === undefined) return false;
         if (attempt.sessionId !== get().activeSessionId) {

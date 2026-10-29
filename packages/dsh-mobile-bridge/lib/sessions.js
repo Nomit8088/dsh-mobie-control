@@ -1,9 +1,3 @@
-/**
- * DSH session adapter: maps mobile/v1 session methods onto
- * ctx.sessionController, owns per-connection follow subscriptions and forwards
- * raw durable events + assistant frames without changing seq/type
- * (docs/shared/protocol.md §5–§6).
- */
 import { randomBytes } from "node:crypto";
 import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
 function requestSignal(ms) {
@@ -612,14 +606,15 @@ export class SessionService {
         return any ? savedOrders : undefined;
     }
     /**
-     * Project one upstream row for the phone (protocol §5.8.2). `origin:
-     * "subagent"` rows are never returned; archived rows follow `mode`; a returned
-     * row is marked `archived` and/or `pinned` so the phone never has to re-derive
-     * a set the host owns.
+     * Project one upstream row for the phone (protocol §5.8.2). Subagent and
+     * confirmed blank rows are hidden under every archive mode. Missing blank
+     * metadata is unknown and stays visible, just like an explicit false; neither
+     * an absent title nor page-only cold-title recovery decides visibility.
+     * A known session id remains directly subscribable, including after create.
      */
     mapVisible(row, mode, archivedSet, pinnedSet, ownership) {
         const summary = mapSessionSummary(row, ownership?.get(String(row.sessionId)));
-        if (summary.origin === "subagent")
+        if (summary.origin === "subagent" || summary.blank === true)
             return undefined;
         const archived = archivedSet.has(summary.sessionId);
         if (archived && mode === "hide")
@@ -743,7 +738,9 @@ export class SessionService {
             titlesPending = enriched.pending;
             const byId = new Map(enriched.items.map((item) => [item.sessionId, item]));
             // Enrichment may fill a title, but can never replace upstream titles or the
-            // authoritative archive, ownership, origin and pin projection for this page.
+            // authoritative blank, archive, ownership, origin and pin projection. Its
+            // page-only log observations must not change membership or totals that
+            // legacy lists, search and workspace counts derive without cold-log scans.
             items = items.map((item) => {
                 const title = item.title?.trim() ? item.title : byId.get(item.sessionId)?.title;
                 return title === undefined ? item : { ...item, title };
@@ -1077,6 +1074,11 @@ export class SessionService {
                         }
                         subscription.lastSeq = event.seq;
                     }
+                    // Prompt admission can finish before the host starts its first turn.
+                    // A refresh in between may cache blank:true, so the live transition
+                    // must retire that scan as well; it never triggers a cold-log read.
+                    if (event.type === "turn/start")
+                        this.invalidateList(subscription.sessionId);
                     this.options.onSessionEvent?.(subscription.sessionId, event);
                     const eventFrame = this.fitEventFrame(subscription, event);
                     if (!subscription.conn.send(eventFrame)) {

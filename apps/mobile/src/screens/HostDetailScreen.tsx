@@ -5,11 +5,11 @@
  * diagnostics, and connection controls for a specific paired computer,
  * keeping the main settings surface clean and multi-device friendly.
  */
-import { useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, StatusBar, Switch, Text, TextInput, View } from "react-native";
 
 import { hostHasGateway } from "../contracts/host.ts";
-import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import {
   closeCodeMeaning,
   displayUrl,
@@ -25,6 +25,7 @@ import { ActionButton, Badge, Card, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { ConfirmSheet } from "../ui/components/ConfirmSheet.tsx";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { useNow } from "../ui/hooks/useNow.ts";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
@@ -32,6 +33,16 @@ const TOP_INSET = StatusBar.currentHeight ?? 24;
 export function HostDetailScreen({ hostId }: { hostId: string }) {
   const colors = useCodexColors();
   const now = useNow(15_000);
+  const store = useAppStoreApi();
+  const mounted = useRef(false);
+  const viewing = useRef(hostId);
+  viewing.current = hostId;
+  const forgetFlight = useRef<object | null>(null);
+  const renameBinding = useRef<string | null>(null);
+  const forgetBinding = useRef<string | null>(null);
+  const disconnectBinding = useRef<string | null>(null);
+  const [forgetting, setForgetting] = useState(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; forgetFlight.current = null; }; }, []);
 
   const back = useAppStore((state) => state.back);
   const hosts = useAppStore((state) => state.hosts);
@@ -45,6 +56,7 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
   const retryNow = useAppStore((state) => state.retryNow);
   const disconnect = useAppStore((state) => state.disconnect);
   const forgetHost = useAppStore((state) => state.forgetHost);
+  const showToast = useAppStore((state) => state.showToast);
   const renameHost = useAppStore((state) => state.renameHost);
   const setPreferredTransport = useAppStore((state) => state.setPreferredTransport);
   const setHostGateway = useAppStore((state) => state.setHostGateway);
@@ -66,7 +78,17 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
 
   const hostRow = hosts.find((row) => row.binding.hostId === hostId);
   const isCurrent = hostId === currentHostId;
-  const isOnline = isCurrent ? phase.kind === "ready" : hostRow?.online === true;
+  const isOnline = !hostRow?.revoked && (isCurrent ? phase.kind === "ready" : hostRow?.online === true);
+  useEffect(() => {
+    setConfirmForget(false); setConfirmDisconnect(false); setRenameOpen(false);
+    renameBinding.current = null; forgetBinding.current = null; disconnectBinding.current = null;
+  }, [hostId, hostRow?.binding.bindingId]);
+  useEffect(() => {
+    if (currentHostId !== hostId) {
+      disconnectBinding.current = null;
+      setConfirmDisconnect(false);
+    }
+  }, [currentHostId, hostId]);
 
   if (hostRow === undefined) {
     return (
@@ -120,7 +142,7 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
           gap: metrics.space.md,
         }}
       >
-        <Pressable accessibilityRole="button" accessibilityLabel="返回电脑列表" onPress={back} hitSlop={10} style={{ padding: metrics.space.xs }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="返回电脑管理" onPress={back} hitSlop={10} style={{ padding: metrics.space.xs }}>
           <ChevronLeftIcon size={18} color={colors.text} />
         </Pressable>
         <View style={{ flex: 1, gap: 1 }}>
@@ -208,9 +230,16 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
                 variant="secondary"
                 onPress={() => {
                   setNewName(binding.hostName);
+                  renameBinding.current = binding.bindingId;
                   setRenameOpen(true);
                 }}
               />
+            </View>
+
+            <Text style={text(metrics.font.small, { color: colors.textSecondary })}>备注名称只保存在本手机，不会修改电脑上的主机名称。</Text>
+            <View style={{ gap: 2 }}>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>最近成功连接</Text>
+              <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{binding.lastSeenAt === undefined ? "尚无成功连接记录" : formatRelativeTime(now, binding.lastSeenAt)}</Text>
             </View>
 
             <View style={{ gap: 2 }}>
@@ -389,7 +418,7 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
               <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
                 <ActionButton label="立即重试" size="sm" variant="primary" onPress={retryNow} />
                 {isOnline ? (
-                  <ActionButton label="断开连接" size="sm" variant="secondary" onPress={() => setConfirmDisconnect(true)} />
+                  <ActionButton label="断开连接" size="sm" variant="secondary" onPress={() => { disconnectBinding.current = binding.bindingId; setConfirmDisconnect(true); }} />
                 ) : null}
               </View>
 
@@ -434,9 +463,10 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
               onPress={() => startPairingFlow("scan")}
             />
             <ActionButton
-              label="解除配对（忘记此电脑）"
+              label="忘记此电脑（仅本手机）"
               variant="danger"
-              onPress={() => setConfirmForget(true)}
+              disabled={forgetting}
+              onPress={() => { forgetBinding.current = binding.bindingId; setConfirmForget(true); }}
             />
           </Card>
         </View>
@@ -445,7 +475,7 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
       {/* Rename Sheet */}
       <CodexSheet
         visible={renameOpen}
-        onClose={() => setRenameOpen(false)}
+        onClose={() => { renameBinding.current = null; setRenameOpen(false); }}
         title="修改电脑名称"
         subtitle="设置此电脑在本手机上的备注名称"
         bottomInset={20}
@@ -481,14 +511,16 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
               variant="primary"
               disabled={newName.trim().length === 0}
               onPress={async () => {
+                const expected = renameBinding.current;
+                if (expected === null || store.getState().hosts.find(row => row.binding.hostId === hostId)?.binding.bindingId !== expected) return;
                 const ok = await renameHost(hostId, newName);
-                if (ok) setRenameOpen(false);
+                if (ok && mounted.current && viewing.current === hostId && renameBinding.current === expected) setRenameOpen(false);
               }}
             />
             <ActionButton
               label="取消"
               variant="secondary"
-              onPress={() => setRenameOpen(false)}
+              onPress={() => { renameBinding.current = null; setRenameOpen(false); }}
             />
           </View>
         </View>
@@ -497,16 +529,33 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
       {/* Confirmation Sheets */}
       <ConfirmSheet
         visible={confirmForget}
-        title={`解除与「${binding.hostName}」的配对？`}
-        message="将删除保存在本手机中的绑定证书与通信凭据。之后若需控制该电脑，需重新扫码。"
-        confirmLabel="解除配对"
+        title={`在本手机忘记「${binding.hostName}」？`}
+        message={`${isCurrent ? "当前电脑将断开连接。" : ""}将删除本手机保存的配对凭据，之后需重新扫码才能控制。此操作不会吊销电脑端已有授权；如需吊销，请在电脑端设备管理中处理。`}
+        confirmLabel={forgetting ? "正在忘记…" : "忘记此电脑"}
         danger
-        onConfirm={() => {
-          setConfirmForget(false);
-          void forgetHost(hostId);
-          back();
+        onConfirm={async () => {
+          const expected = forgetBinding.current;
+          if (forgetFlight.current !== null || expected === null || store.getState().hosts.find(row => row.binding.hostId === hostId)?.binding.bindingId !== expected) return;
+          const token = {};
+          forgetFlight.current = token;
+          setForgetting(true); setConfirmForget(false);
+          try {
+            await forgetHost(hostId);
+            const state = store.getState();
+            const route = state.routes.at(-1);
+            if (mounted.current && forgetFlight.current === token && viewing.current === hostId &&
+                !state.hosts.some(row => row.binding.hostId === hostId) && route?.name === "host_detail" && route.hostId === hostId) back();
+          } catch {
+            if (mounted.current && forgetFlight.current === token && viewing.current === hostId &&
+                store.getState().hosts.find(row => row.binding.hostId === hostId)?.binding.bindingId === expected) showToast("忘记此电脑失败，本机配对信息尚未确认删除，请重试", "error");
+          } finally {
+            if (forgetFlight.current === token) {
+              forgetFlight.current = null;
+              if (mounted.current) setForgetting(false);
+            }
+          }
         }}
-        onClose={() => setConfirmForget(false)}
+        onClose={() => { forgetBinding.current = null; setConfirmForget(false); }}
       />
 
       <ConfirmSheet
@@ -515,11 +564,17 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
         message="将暂时断开网络连接，停止后台自动重连。"
         confirmLabel="断开"
         onConfirm={() => {
+          const expected = disconnectBinding.current;
+          const state = store.getState();
+          if (expected === null || state.currentHostId !== hostId ||
+              state.hosts.find(row => row.binding.hostId === hostId)?.binding.bindingId !== expected) return;
+          disconnectBinding.current = null;
           setConfirmDisconnect(false);
           void disconnect();
         }}
-        onClose={() => setConfirmDisconnect(false)}
+        onClose={() => { disconnectBinding.current = null; setConfirmDisconnect(false); }}
       />
+      <ToastHost />
     </View>
   );
 }

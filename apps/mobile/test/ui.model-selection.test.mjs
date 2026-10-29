@@ -118,6 +118,23 @@ test('catalog refresh must still permit the same model identity and chosen effor
   }
 });
 
+test('draft configuration callbacks cannot apply to a new draft, binding, or frozen selection', async () => {
+  const draftScope = { ...scope, mode: 'new', sessionId: null, draftId: 'draft-1', bindingId: 'binding-1' };
+  for (const change of [
+    { localDraft: { id: 'draft-2' } },
+    { localDraft: null },
+    { localDraft: { id: 'draft-1', selection: {} } },
+    { hosts: [{ binding: { hostId: scope.hostId, bindingId: 'binding-2' } }] },
+  ]) {
+    const f = fixture('new', { activeSessionId: null, localDraft: { id: 'draft-1' }, hosts: [{ binding: { hostId: scope.hostId, bindingId: 'binding-1' } }] });
+    assert.equal(canApplyConfig(f.actions.getState(), draftScope), true);
+    f.update(change);
+    assert.equal(await commitModelSelection(f.actions, draftScope, reasoning, 'high'), false);
+    assert.equal(await commitModelSelection(f.actions, draftScope, undefined), false);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
 test('failed session updates remain failed without a second write or fallback', async () => {
   const f = fixture();
   f.actions.updateSessionSettings = async (patch) => { f.writes.push(patch); return false; };

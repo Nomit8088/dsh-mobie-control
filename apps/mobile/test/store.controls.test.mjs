@@ -16,19 +16,21 @@ async function fixture(options = {}, settingsStore) {
   return { deps, store, state: () => store.getState() };
 }
 
-test('ready loads control catalog; selected settings are applied to a new blank session before returning true', async () => {
+test('ready loads controls; selected settings apply on first send rather than draft creation', async () => {
   const { deps, state, store } = await fixture();
   try {
     assert.equal(state().controlCatalog.canSelectModel, true);
     state().setCreateModel(model); state().setCreatePreset('default'); state().setCreatePermission('ask');
     assert.equal(await state().createSession(), true);
+    assert.equal(deps.client.calls.some((call) => call.method === 'createSession'), false);
+    assert.equal(await state().sendChatMessage('first message', 'queue'), true);
     const created = deps.client.calls.find((call) => call.method === 'createSession');
     assert.equal(created.args.agentPreset, 'default');
     assert.equal(state().sessionSettings.sessionId, state().activeSessionId);
     assert.deepEqual(state().sessionSettings.model, model);
     assert.equal(state().sessionSettings.permission, 'ask');
     assert.equal(state().sessionSettings.preset, 'default');
-    assert.equal(deps.client.calls.some((call) => call.method === 'sendMessage'), false);
+    assert.equal(deps.client.calls.some((call) => call.method === 'sendMessage'), true);
   } finally { store.getState().dispose(); }
 });
 
@@ -46,13 +48,14 @@ test('unsupported choices block creation instead of silently choosing defaults',
   }
 });
 
-test('failed or unapplied settings leave creation false and never send a first prompt', async () => {
+test('failed or unapplied settings retain the draft and never send a first prompt', async () => {
   for (const mismatch of [false, true]) {
     const { deps, state } = await fixture({ failSettingsUpdate: new Error('settings rejected') });
     try {
       if (mismatch) deps.client.updateSessionSettings = async (patch) => ({ sessionId: patch.sessionId, blank: true, running: false });
       state().setCreateModel(model);
-      assert.equal(await state().createSession(), false);
+      assert.equal(await state().createSession(), true);
+      assert.equal(await state().sendChatMessage('first message', 'queue'), false);
       assert.match(state().controlsError, mismatch ? /未应用/ : /rejected/);
       assert.equal(state().creatingSession, false);
       assert.equal(state().controlsSaving, false);
@@ -68,6 +71,7 @@ test('remembered and explicit ungrouped sentinels never leak as workspaceId', as
     try {
       if (!explicit) state().setCreateWorkspace('__ungrouped__');
       assert.equal(await state().createSession(explicit ? { workspaceId: '__ungrouped__' } : {}), true);
+      assert.equal(await state().sendChatMessage('first message', 'queue'), true);
       const args = deps.client.calls.find((call) => call.method === 'createSession').args;
       assert.equal(args.allowUngrouped, true);
       assert.equal('workspaceId' in args, false);
@@ -147,10 +151,11 @@ test('missing optional create preset echo requires authoritative settings confir
       };
       if (!confirmed) deps.client.sessionSettings = async (sessionId) => ({ sessionId, preset: 'other', blank: true, running: false });
       state().setCreatePreset('default');
-      assert.equal(await state().createSession(), confirmed);
+      assert.equal(await state().createSession(), true);
+      assert.equal(await state().sendChatMessage('first message', 'queue'), confirmed);
       if (confirmed) assert.equal(state().sessionSettings.preset, 'default');
       else assert.match(state().controlsError, /无法确认/);
-      assert.equal(deps.client.calls.some((call) => call.method === 'sendMessage'), false);
+      assert.equal(deps.client.calls.some((call) => call.method === 'sendMessage'), confirmed);
     } finally { state().dispose(); }
   }
 });
@@ -208,6 +213,7 @@ test('home creation waits for preference hydration before selecting a preset', a
     assert.equal(deps.client.calls.some((call) => call.method === 'createSession'), false);
     wait.resolve('default');
     assert.equal(await create, true);
+    assert.equal(await state().sendChatMessage('first message', 'queue'), true);
     assert.equal(deps.client.calls.find((call) => call.method === 'createSession').args.agentPreset, 'default');
   } finally { state().dispose(); }
 });

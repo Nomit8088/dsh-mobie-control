@@ -100,6 +100,7 @@ export const BRIDGE_CAPABILITIES = [
   "session/unpin",
   "session/reorder",
   "session/history",
+  "session/attachment",
   "session/send",
   /** Pending-inbox mutation (protocol §5.13). Conditional: see CAP_SESSION_QUEUE. */
   "session/queue",

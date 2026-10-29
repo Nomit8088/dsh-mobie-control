@@ -57,6 +57,12 @@ HTML 资源发现阶段仅解析 DOM，带随机 nonce 返回受限资源清单�
 
 `react-native-webview` 是新增原生依赖，需要 prebuild 和新 APK；JS 导出不能证明旧安装包具有 WebView。目标 Android System WebView 的兼容、内存、触摸缩放、PDF 文字选择、表格保真度及实际 Office 宿主服务均需真机/宿主验收。表格为只读数据预览，不提供 Excel 的绘图、图片、条件格式和完整样式保真，也不重新计算公式。
 
+## 会话消息附件
+
+[消息附件组件](../../apps/mobile/src/ui/codex/MessageAttachments.tsx)在正文上方显示缩略图和类型卡片；[投影解析](../../apps/mobile/src/chat/parse.ts)仅保留合法持久摘要 ID，不采纳事件中的 URL、路径或内联数据。图片经可选 `session/attachment` 从当前配对的会话读取，协议限额和响应校验统一引用共享包；旧 bridge、缺失引用及非图片文件继续显示元数据。
+
+[图片读取器](../../apps/mobile/src/attachments/message-images.ts)复核每个窗口的身份、偏移、长度、元数据和 EOF，整图 SHA-256 验证通过后生成白名单栅格图片 data URI。读取最多两个并发，缓存按编码后 JS 字符串预算限制为 16 MiB 的内存 LRU，不落盘；虚拟列表行卸载时释放图片消费者，无人使用的排队读取立即取消，在途读取在当前窗口返回后停止后续窗口，仍有其他消费者的同图读取继续共享。页面切换、绑定/连接代次变化清理缓存并阻止旧请求发布。已挂载图片的原生解码内存不属于该字符串缓存预算，实际长列表内存、图片加载和大图返回需新 APK/实际宿主验收。
+
 ## 首期通知与后台运行
 
 [通知契约](../../apps/mobile/src/contracts/notifications.ts)隔离界面、运行时策略与 Android 展示；[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)在 bootstrap 接线，复用当前主连接并为其他已启用的电脑管理独立客户端，避免同一配对的主连接与通知连接相互顶替。设置按 `hostId + bindingId` 保存，默认不启用；通知与后台运行开关独立。
@@ -97,6 +103,18 @@ node tools/release/upload.mjs --help
 ```
 
 APK 签名与更新清单签名是两层不同身份。更换安装签名需要专门迁移，不能仅更换清单公钥解决 Android 覆盖安装要求。
+
+## 本机电脑管理
+
+[电脑存储](../../apps/mobile/src/store/host-store.ts) 的 `index` 数组决定全部配对电脑的顺序；管理页保留完整集合，首页与侧边栏只过滤 `binding.hidden === true`，缺失字段视为显示。顺序、显示偏好和备注名保存在手机安全存储，不新增 bridge/Gateway 协议，也不据显示偏好修改当前电脑、通知连接或资源权限。
+
+[管理页](../../apps/mobile/src/screens/HostSettingsScreen.tsx) 用有序 `hostId + bindingId` 固定手势范围，按实测行高与滚动偏移计算落点，松手预览并等待持久化；换配对、列表变化和卸载取消旧手势。局部偏好写入使用 `HostStore.update` 校验精确绑定，写入队列保护索引；连接成功的时间更新不能带回旧名称/显示字段。解除本机配对同样校验绑定，存储失败时保留页面及错误反馈。相同主机身份重新配对保留本机备注和显示偏好，身份公钥变更不沿用旧偏好。
+
+## 本地会话草稿
+
+[store](../../apps/mobile/src/store/store.ts) 的 `createSession` 只创建 `localDraft` 和 `draft` 路由；首次 `sendChatMessage` 才调用客户端创建接口。草稿按 `hostId + bindingId + workspaceId` 隔离，使用独立本地 ID，不伪造后端 sessionId；配置在首次创建前冻结，成功得到真实 ID 后保留到首次发送完成。`draft` 与 `chat` 渲染同一聊天组件，使物化过程保留输入和附件。
+
+创建调用在派发前登记作用域与操作 token；在途离开、重连或响应未知时禁止普通重建，迟到结果不能清除后续操作的状态。用户显式确认另开只放弃原创建意图，不删除潜在宿主会话。设置/订阅失败复用已知 ID，发送失败沿用现有 requestId 与已提交附件进行重试；草稿和未知状态仅在当前 store 内存保存。不要用标题、会话列表差集或最近连接推测创建结果。
 
 ## 验证层级
 

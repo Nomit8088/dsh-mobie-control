@@ -5,6 +5,8 @@ export interface ModelSelectionScope {
   generation: number;
   sessionId: string | null;
   mode: "new" | "session";
+  draftId?: string;
+  bindingId?: string;
 }
 
 interface ConfigState {
@@ -16,6 +18,8 @@ interface ConfigState {
   creatingSession: boolean;
   sending: boolean;
   sessionSettings: SessionControlSettings | null;
+  localDraft?: { id: string; selection?: unknown } | null;
+  hosts?: readonly { binding: { hostId: string; bindingId: string } }[];
 }
 
 /** Check live state at the final tap, including deferred permission confirmations. */
@@ -23,6 +27,9 @@ export function canApplyConfig(state: ConfigState, scope: ModelSelectionScope): 
   return state.phase.kind === "ready" && state.phase.generation === scope.generation &&
     state.currentHostId === scope.hostId && state.activeSessionId === scope.sessionId &&
     !state.controlsLoading && !state.controlsSaving && !state.creatingSession && !state.sending &&
+    (scope.draftId === undefined || state.localDraft?.id === scope.draftId) &&
+    (scope.bindingId === undefined || state.hosts?.find((row) => row.binding.hostId === scope.hostId)?.binding.bindingId === scope.bindingId) &&
+    (scope.mode !== "new" || state.localDraft?.selection === undefined) &&
     (scope.mode === "new" || (scope.sessionId !== null && state.sessionSettings?.sessionId === scope.sessionId && !state.sessionSettings.running));
 }
 

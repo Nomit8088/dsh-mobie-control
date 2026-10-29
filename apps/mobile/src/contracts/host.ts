@@ -12,6 +12,8 @@ import type { SignedBindingCertificate } from "@dsh-mobile/protocol";
 export interface HostBinding {
   hostId: string;
   hostName: string;
+  /** Phone-local home-list preference; omitted and false both mean visible. */
+  hidden?: boolean;
   platform: string;
   dshVersion?: string;
   bridgeVersion?: string;
@@ -69,11 +71,19 @@ export interface HostRuntimeState {
   hostBootId?: string;
 }
 
+export type HostBindingPatch = Partial<Pick<HostBinding,
+  "hostName" | "hidden" | "preferredTransport" | "gatewayUrl" | "gatewayPin" | "lastSeenAt" | "lastUsedAt"
+>>;
+
 export interface HostStore {
   list(): Promise<HostBinding[]>;
   get(hostId: string): Promise<HostBinding | null>;
-  upsert(host: HostBinding): Promise<void>;
-  remove(hostId: string): Promise<void>;
+  /** Re-pairing may retain local preferences only for the same host public key. */
+  upsert(host: HostBinding, preservePreferences?: boolean): Promise<void>;
+  /** Patch an existing exact binding; never recreate a missing or replaced one. */
+  update(hostId: string, bindingId: string, patch: HostBindingPatch): Promise<HostBinding | null>;
+  /** A supplied binding id refuses a late deletion of a replacement pairing. */
+  remove(hostId: string, bindingId?: string): Promise<void>;
   /**
    * Rewrite the saved computer order. `hostIds` is the **complete** new order —
    * every paired host id, exactly once, in the sequence `list()` must return from

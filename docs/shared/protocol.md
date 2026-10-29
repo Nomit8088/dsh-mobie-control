@@ -671,6 +671,10 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/not-found` | 会话不存在 | 否 | |
 | `session/agent-busy` | Agent 忙态拒收 | 否（由用户决定） | `implementation-facts.md` §A4（官方映射） |
 | `session/request-id-conflict` | 同 `requestId` 的在途请求内容不一致 | 否 | bridge 在途幂等表（§4.4） |
+| `session/attachment-unavailable` | 宿主无历史图片方法或连接资源已释放 | 否 | §5.10.5，保留占位 |
+| `session/attachment-too-large` | 持久图片超过字节、尺寸或像素限制 | 否 | §5.10.5 |
+| `session/attachment-busy` | 历史图片读取已达并发上限 | 是 | 稍后读取同一窗口 |
+| `session/attachment-read-failed` | 宿主读取失败 | 是 | 不泄露路径或内部诊断 |
 | `session/attachment-invalid` | 附件被 DSH 拒绝（模型不支持图片、图片解码/尺寸非法等） | 否 | §A4、§5.10 |
 | `attachment/not-found` | 上传标识不存在、不属于本设备/会话，或已被清理 | 否 | 重新选择并上传 |
 | `attachment/expired` | 上传/提交的附件超过 TTL | 否 | 重新选择并上传 |
@@ -755,7 +759,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `attachment/commit` | ✅ 自动 | `uploadId` | 重复 commit 返回同一 `attachmentId`；TTL 内有效 |
 | `attachment/abort` | ✅ 自动 | `uploadId` | 幂等；未知 id 返回成功（无副作用） |
 | `session/list`、`session/search`、`session/history`、`session/projections`、`pending/list`、`host/info`、`workspace/list` | ✅ 自动 | 无 | 只读，安全（`workspace/list` 每次现读内存投影，§L6） |
-| `session/create` | ❌ 不自动 | 无（v1） | 非幂等；超时后先 `session/list` 对账再决定（官方 create 可能复用空白会话，§A2）；带 `workspaceId` 时同样不自动重试（§5.9） |
+| `session/create` | ❌ 不自动 | 无（v1） | 非幂等；超时先核实结果，不能用列表差集认领（空白行可能隐藏）；当前 mobile/v1 不传复用 ID，每次调用会新建；带 `workspaceId` 时同样不自动重试（§5.9、§11d） |
 | `session/fork` | ❌ 不自动 | 无（v1） | 同上；超时后对账 |
 | `session/rename` | ❌ 不自动 | 无（v1） | 超时后 `session/list` 对账 |
 | `session/stop` | ❌ 不自动 | 无 | 重复 cancel 可能误伤随后新开的回合；由用户手动重试 |
@@ -803,7 +807,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/list/page` | `{archived?,workspaceId?,query?,cursor?,limit?}` | `{items,hasMore,total,nextCursor?,titlesPending?}` | 条件能力位同名；按工作区过滤、稳定快照分页，默认 50 条，上限 100 条（§5.8.5） |
 | `session/list` | `{archived?}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`（§A3）；bridge 附派生的 `workspaceId`、按 §5.8.2 过滤、按 §5.8.4 投影顺序 |
 | `session/search` | `{query, archived?}` | `{items, hasMore}` | `sessionController.search({query})`（§A3，响应形状已确认）；**非 P1 必需能力**，cap 位按后续阶段开放；保持上游相关度顺序，不投影顺序 |
-| `session/create` | `{workspaceId?, cwd?, agentPreset?}` | `{sessionId, agentPreset?, workspaceId?}` | `sessionController.create`；可能复用空白会话（§A2/§A3）；`workspaceId` 与 `cwd` **互斥**（§L3、§5.9） |
+| `session/create` | `{workspaceId?, cwd?, agentPreset?, allowUngrouped?}` | `{sessionId, agentPreset?, workspaceId?}` | `sessionController.create`；当前桥接不传 `sessionId`，不启用宿主的显式空白复用；`workspaceId` 与 `cwd` **互斥**（§L3、§5.9） |
 | `session/rename` | `{sessionId, title}` | `{title, seq}` | `sessionController.rename`（§A3） |
 | `session/fork` | `{sessionId, atSeq?, allowMigration?}` | `{sessionId}` | `sessionController.fork`（§A3） |
 | `session/archive`【条件】 | `{sessionId, stopActivity?}` | `{archivedSessionIds}` | `workspaceController.archiveSession`（§5.8.2）；`stopActivity` 只有 `=== true` 有效 |
@@ -812,6 +816,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `session/unpin`【条件】 | `{sessionId}` | `{pinnedSessionIds}` | `workspaceController.unpinSession`（§5.8.4）；上游幂等 |
 | `session/reorder`【条件】 | `{sessionId, beforeSessionId?, workspaceId?}` | `{workspaceId, sessionIds}` | bridge 自持手动顺序（§5.8.4）；accounted 会话额外 best-effort 同步 `insertSessionBefore` |
 | `session/history` | `{sessionId, throughSeq, beforeSeq?, maxMessages?, turnWindow?}` | `{records, hasMore}` ✅ | `sessionController.page`（§A5；官方 `SessionPage` = `{records, hasMore}`，`records` 与订阅快照同构） |
+| `session/attachment` | `{sessionId, attachmentId, offset?, length?}` | `{attachmentId, mediaType, bytes, width, height, offset, length, data, eof}` | 可选持久图片读取，宿主先证明会话引用；§5.10.5 |
 | `session/send` | `{sessionId, requestId, mode, content, clientTimeZone?}` | `{accepted:true, duplicate?}` | `sessionController.prompt`（§A4） |
 | `session/stop` | `{sessionId}` | `{accepted:true}` | `sessionController.cancel`（§A5） |
 | `session/subscribe` | `{sessionId, assistantStream?, maxMessages?, turnWindow?}` | `{subId, snapshot}` | `sessionController.follow`（§A5） |
@@ -1019,7 +1024,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 - `path` 是 canonical 绝对路径（已 `fs.realpath`）。手机**只用于副标题展示**（可 `shortDir`），
   不得用它反推或拼接文件路径。
 - `sessionCount` 是**过滤后**的计数，口径 = `session/list` 的**默认模式**（`archived` 缺省 `hide`，§5.8.2）：
-  已排除归档行与 subagent。本方法**不带 `archived` 参数**，所以筛选模式为 `show`/`only` 时，
+  已排除归档行、subagent 与明确 `blank === true` 的条目。本方法**不带 `archived` 参数**，所以筛选模式为 `show`/`only` 时，
   手机看到的行数会多于 `sessionCount`；**分组标题的计数必须由手机按当前筛选结果自行统计**，
   不要拿 `sessionCount` 去对齐 `show`/`only` 的行数。未分组的数量**不在本响应内**
   （同样由手机统计 `workspaceId === undefined`）。
@@ -1055,13 +1060,13 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   **不得静默当成缺省**——那会把「显式要求看归档」变成「看不到」。
 - `SessionSummary.archived` 只出现在允许返回归档行的模式下（`hide` 模式不返回归档行，也就不带该标记）；
   `SessionSummary.pinned` 由置顶集合计算，与筛选模式无关（§5.8.4）。
-- `blank === true` 且非当前会话：✅ **照常下发**（与桌面不同：手机会话打开后才能看到刚建的空会话，
-  隐藏会造成「刚建就消失」）。
+- `blank === true` 的条目不进入列表、搜索或分页结果；`false` 或缺失状态仍保留，不能按“没有标题”判为空白。该过滤先于分页快照、游标及 `total` 计算，工作区计数使用同一口径。
+- 创建结果返回的 `sessionId` 仍可直接订阅，不依赖先在列表中找到；首个 `turn/start` 到达后会话恢复可见并失效列表缓存。App 的新建入口先打开本地草稿，首次发送才创建宿主会话，因此草稿不依赖列表保留空白行。
 - 过滤发生在 bridge，**不改 DSH 返回的 `seq`/事件结构**；`SessionSummary` 只是少一行，字段不裁剪。
 - 若某 workspace 过滤后 `sessionCount === 0`，`workspace/list` 仍返回该 workspace（与桌面一致：
   空工作区仍显示为分组），由手机决定是否折叠。
 - 宿主没有 registry（无 `workspace/list`）时 bridge 读不到归档集合，**不把任何会话当作归档行**：
-  `session/list` 按老行为返回全部非 subagent 行（§2.5 兼容）；此时手机也看不到归档筛选入口。
+  `session/list` 返回全部非 subagent、且不为明确空白的行；此时手机也看不到归档筛选入口。
 - **手机侧必须把筛选模式放进每一次 `session/list` 请求**，且**不得因为「已有刷新在途」而丢弃一次带新模式
   的刷新**：否则列表会继续描述上一个模式（`archived` 是请求参数，不是本地开关）。这是 2026-10-22 修复的
   真实缺陷，回归用例见 `apps/mobile/test/store.organization.test.mjs`。
@@ -1221,7 +1226,7 @@ effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序�
   手机用它来立刻把新会话放进正确分组，不必等下一次 `session/list`。
 - 不传任何归属参数 ⇒ 沿用现状（DSH `defaultCwd` = 进程 cwd，§L4），会话落「未分组」。
   **这是显式降级路径，不是默认路径**（默认路径见 §5.9.2）。
-- 与既有约束一致：`session/create` **无幂等键，不自动重试**（§4.4）。
+- 与既有约束一致：`session/create` **无幂等键，不自动重试**（§4.4）。宿主可通过显式 `sessionId` 复用指定空白会话，但 mobile/v1 当前不开放该参数；不传 ID 时宿主生成新会话。App 的延迟创建及失败恢复约定见 §11d。
 
 #### 5.9.2 默认工作区的解析顺序（bridge 责任）
 
@@ -1329,6 +1334,17 @@ commit(uploadId) → UploadedAttachment { attachmentId, kind, name, mediaType?, 
 - 附件用尽或 abort 后从暂存删除；bridge 重启会丢失暂存 ⇒ 手机必须重新上传（`attachment/not-found`）。
 - 安全：不得把附件写入可被其它设备读取的共享目录；日志只记录 `uploadId/attachmentId` 与字节数，
   不打印 base64、文件名以外的路径或内容。
+
+#### 5.10.5 历史消息图片读取（可选 `session/attachment`）
+
+该方法与上传 `attachment` 能力独立；只有宿主实际提供 `ctx.sessionController.attachment` 时 bridge 才公布 `session/attachment`，客户端也须协商该位。缺能力时保留消息图片占位与文字内容，不调用上传接口或推测磁盘路径。
+
+- 请求：`session/attachment {sessionId, attachmentId, offset?, length?}`。`attachmentId` 必须为历史消息中的 `sha256:<64位小写hex>` 持久图片引用；拒绝上传 `att_` 句柄、路径及额外字段。`offset` 默认 0，`length` 默认且上限 48 KiB。
+- 响应：`{attachmentId, mediaType, bytes, width, height, offset, length, data, eof}`。`data` 为当前窗口的标准带 padding base64，`length` 为解码字节数，`bytes` 为整图字节数。响应可因出站 `maxFrameBytes` 缩短窗口；客户端按 `offset + length` 前进，严格校验边界与 `eof === (offset + length === bytes)`，拒绝无进展和元数据变化。
+- 原图上限 8 MiB，像素上限 `16 * 1024 * 1024`，单边不超过 16384；只接受 PNG/JPEG/WebP/GIF。共享常量与校验集中在 [session-attachment](../../packages/mobile-protocol/src/session-attachment.ts)。图片超限明确失败，不截断整图或伪装完成。
+- DSH 的实际 `attachment({sessionId,attachmentId})` 返回完整 `{attachment:ImageAttachmentRef,data}`，先核对该会话日志引用，再读取持久对象。当前 `dsh-attachment-local` 的 ID 是规范化存储图像字节的 SHA-256，bridge 核对字节数、canonical base64、尺寸和摘要后释放窗口；客户端完成重组后同样可核对摘要。接口不触发 prompt、Agent 恢复或任意路径读取。
+- 宿主目前返回完整 base64，窗口化降低的是手机 wire 帧，不是宿主接口内部的单次读取内存。bridge 全局同时最多 2 个在途操作；短时缓存按连接、设备、绑定、连接代次、会话和图片 ID 隔离，最多 4 条/16 MiB/60 秒。缓存入口由宿主证明会话引用；窗口命中不重复读取整份日志，但仍逐次复核绑定、operator、证书、epoch、租约、连接状态与 generation。断连、停止清缓存，迟到宿主结果不得发布或重新缓存；不把连接内缓存当作跨会话授权。
+- 错误：`session/attachment-invalid`（会话未引用、格式/完整性不符），`session/not-found`，`session/attachment-unavailable`（无宿主方法/已释放），`session/attachment-too-large`（大小/像素超限），`session/attachment-busy`（并发限额），`session/attachment-read-failed`（宿主读取失败）。只读窗口可显式重试，未确认结果不能显示为图片加载完成。
 
 ---
 
@@ -2391,10 +2407,8 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 11c. **默认工作区由 bridge 配置决定，不复用 `initializeDefault`**：DSH 的默认工作区是「首次使用 + 空库」
     语义且删过一次就永久禁用（§L5），且其 id 无公开读接口（§L8）。手机的运行期默认只能来自配置
     （§5.9.2）。配置错误时**显式失败**（`workspace/default-unavailable`），不静默降级到未分组。
-11d. **可见性口径有意不隐藏 blank**：桌面 `sessionVisible()` 还隐藏非当前 `blank` 会话（§L7），
-    但手机隐藏刚建的空会话会造成「刚建就消失」，故 v1 明确**不隐藏 blank**（§5.8.2）。
-    归档行则由请求的 `archived` 三态筛选决定（缺省隐藏，2026-10-21 起真归档/取消归档动作见 §5.8.2）。
-    差异是有意为之，不是对齐遗漏。
+11d. **空白会话与本地草稿（2026-10-29 修订）**：bridge 统一隐藏明确 `blank === true` 的条目；未知状态和无标题的非空会话保守保留。旧版手机仍可使用创建返回的 ID 直接打开空会话，新版手机先打开本地草稿、首次发送才创建。此修订替代原“不隐藏 blank”的展示约定，不删除或归档宿主数据。分页标题恢复只补标题，不改变本页/总数的空白判定，也不为过滤扫描全量冷日志。
+    创建接口仍为非幂等：成功取得 ID 后，设置、订阅或发送失败均继续使用该 ID。创建响应丢失时不得根据标题或列表差集猜测会话身份，也不得普通重试创建；本地标记结果未知，并仅在用户明确确认另开新会话后解除阻止。
 12. **错误码分层 + `retryable`**：客户端重试策略不靠字符串猜测；`internal/upstream-*` 与 HTTP 5xx 式错误
     必须带 `retryable` 并与幂等身份配合（§4.4）。
 13. **推送不进 WS 帧**：P3 的推送注册/发送走 Gateway HTTP/服务端，协议只约定「通知 deep link 目标是

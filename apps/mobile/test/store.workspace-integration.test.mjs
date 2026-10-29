@@ -67,6 +67,7 @@ test("a host without the capability leaves workspaces null instead of erroring",
 test("create uses the same resolved current workspace as the visible session list", async () => {
   const { deps, store } = await connectedStore();
   await store.getState().createSession();
+  await store.getState().sendChatMessage("first message", "queue");
   const call = lastCall(deps, "createSession");
   assert.deepEqual(call.args, { workspaceId: "w1" });
   assert.deepEqual(store.getState().workspaceFilter, ["w1"]);
@@ -76,6 +77,7 @@ test("create uses the same resolved current workspace as the visible session lis
 test("an explicit workspaceId wins over the host default", async () => {
   const { deps, store } = await connectedStore();
   await store.getState().createSession({ workspaceId: "w2" });
+  await store.getState().sendChatMessage("first message", "queue");
   assert.deepEqual(lastCall(deps, "createSession").args, { workspaceId: "w2" });
 });
 
@@ -83,12 +85,14 @@ test("a remembered choice applies to later creates", async () => {
   const { deps, store } = await connectedStore();
   store.getState().setCreateWorkspace("w2");
   await store.getState().createSession();
+  await store.getState().sendChatMessage("first message", "queue");
   assert.deepEqual(lastCall(deps, "createSession").args, { workspaceId: "w2" });
 });
 
 test("allowUngrouped opts out of the default for one call", async () => {
   const { deps, store } = await connectedStore();
   await store.getState().createSession({ allowUngrouped: true });
+  await store.getState().sendChatMessage("first message", "queue");
   assert.deepEqual(lastCall(deps, "createSession").args, { allowUngrouped: true });
 });
 
@@ -105,9 +109,10 @@ test("a workspace/not-found failure produces actionable copy and no retry", asyn
   await store.getState().connectCurrentHost();
   await flush();
   const before = deps.client.calls.filter((call) => call.method === "createSession").length;
-  const ok = await store.getState().createSession();
+  await store.getState().createSession();
+  const ok = await store.getState().sendChatMessage("first message", "queue");
   assert.equal(ok, false);
-  assert.match(store.getState().sessionsError ?? "", /目标工作区已不存在/);
+  assert.match(store.getState().sendError ?? "", /目标工作区已不存在/);
   assert.equal(
     deps.client.calls.filter((call) => call.method === "createSession").length,
     before + 1,
@@ -124,7 +129,8 @@ test("an attach failure tells the user the session exists but is ungrouped", asy
   await store.getState().connectCurrentHost();
   await flush();
   await store.getState().createSession();
-  assert.match(store.getState().sessionsError ?? "", /未能归入工作区/);
+  await store.getState().sendChatMessage("first message", "queue");
+  assert.match(store.getState().sendError ?? "", /未能归入工作区/);
 });
 
 test("a missing configured default is reported, never silently ignored", async () => {
@@ -136,7 +142,8 @@ test("a missing configured default is reported, never silently ignored", async (
   await store.getState().connectCurrentHost();
   await flush();
   await store.getState().createSession();
-  assert.match(store.getState().sessionsError ?? "", /默认工作区不可用/);
+  await store.getState().sendChatMessage("first message", "queue");
+  assert.match(store.getState().sendError ?? "", /默认工作区不可用/);
 });
 
 test("selectWorkspace switches both the filter and the new-session target", async () => {
@@ -178,6 +185,7 @@ test("first creation waits for workspace list reconciliation and uses the first 
     assert.equal(deps.client.calls.some((call) => call.method === "createSession"), false);
     resolve({ items: [workspaceRow("w2", "beta"), workspaceRow("w3", "gamma")], defaultWorkspaceId: "removed", archivedSessionIds: [] });
     assert.equal(await created, true);
+    assert.equal(await store.getState().sendChatMessage("first message", "queue"), true);
     assert.equal(store.getState().createWorkspaceId, "w2");
     assert.deepEqual(store.getState().workspaceFilter, ["w2"]);
     assert.deepEqual(lastCall(deps, "createSession").args, { workspaceId: "w2" });
@@ -191,6 +199,7 @@ test("explicit ungrouped selection filters unowned sessions and opts out on crea
     assert.equal(store.getState().createWorkspaceId, UNGROUPED_KEY);
     assert.deepEqual(store.getState().workspaceFilter, [UNGROUPED_KEY]);
     assert.equal(await store.getState().createSession(), true);
+    assert.equal(await store.getState().sendChatMessage("first message", "queue"), true);
     assert.deepEqual(lastCall(deps, "createSession").args, { allowUngrouped: true });
   } finally { store.getState().dispose(); }
 });

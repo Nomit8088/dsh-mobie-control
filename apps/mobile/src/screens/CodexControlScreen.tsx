@@ -87,7 +87,7 @@ import {
   canPinSession,
   canReorderGroup,
   dropBeforeSessionId,
-  dropTargetIndex,
+  sessionDropTarget,
   showArchivedFilterButton,
 } from "../ui/codex/session-organization.ts";
 import { COMPOSER_CLEARANCE, metrics, useCodexColors } from "../ui/codex/tokens.ts";
@@ -118,6 +118,17 @@ const BOTTOM_INSET = 12;
 
 /** Rough row pitch for the drag preview; the real value comes from `onLayout`. */
 const ROW_STEP_FALLBACK = 76;
+
+interface ActiveListDrag extends SessionDragSession {
+  scopeKey: string;
+  groupKey: string;
+  orderedIds: string[];
+  heights: number[];
+  startOffset: number;
+  pointerDelta: number;
+  pageY?: number;
+}
+interface PendingSessionOrder { scopeKey: string; groupKey: string; orderedIds: string[] }
 
 export function CodexControlScreen() {
   const now = useNow(15_000);
@@ -202,6 +213,22 @@ export function CodexControlScreen() {
   const dragY = useRef(new Animated.Value(0)).current;
   const scrollOffset = useRef(0);
   const scrollView = useRef<ScrollViewInstance | null>(null);
+  const activeDrag = useRef<ActiveListDrag | null>(null);
+  const rowHeights = useRef(new Map<string, number>());
+  const autoScroll = useRef<ReturnType<typeof setInterval> | null>(null);
+  const viewport = useRef({ top: 0, height: 0, contentHeight: 0 });
+  const pendingSave = useRef<object | null>(null);
+  const [pendingOrder, setPendingOrder] = useState<PendingSessionOrder | null>(null);
+  const bindingId = hosts.find((row) => row.binding.hostId === currentHostId)?.binding.bindingId;
+  function currentListScope(): string {
+    const state = store.getState();
+    return JSON.stringify([state.currentHostId, state.hosts.find((row) => row.binding.hostId === state.currentHostId)?.binding.bindingId,
+      state.phase.kind, state.phase.kind === "ready" ? state.phase.generation : null,
+      state.createWorkspaceId, state.workspaceFilter, state.archivedFilter, state.workspaces?.pinnedSessionIds, query]);
+  }
+  const listScope = currentListScope();
+  const liveScope = useRef(listScope);
+  liveScope.current = listScope;
 
   const attachmentCapability = useAppStore((state) => state.attachmentCapability);
   const attachmentLimits = useAppStore((state) => state.attachmentLimits);
@@ -233,6 +260,7 @@ export function CodexControlScreen() {
   }, [currentHostId]);
 
   const activeHost = hosts.find((row) => row.binding.hostId === currentHostId);
+  const visibleHosts = useMemo(() => hosts.filter((row) => row.binding.hidden !== true), [hosts]);
   const online = activeHost !== undefined && !activeHost.revoked && phase.kind === "ready";
   const connectionCard = activeHost === undefined ? null : hostConnectionCard(phase, {
     hostName: activeHost.binding.hostName,
@@ -243,7 +271,7 @@ export function CodexControlScreen() {
   const chips: DeviceChip[] = useMemo(
     () =>
       buildDeviceChips(
-        hosts.map((row) => ({
+        visibleHosts.map((row) => ({
           hostId: row.binding.hostId,
           hostName: row.binding.hostName,
           revoked: row.revoked,
@@ -251,7 +279,7 @@ export function CodexControlScreen() {
         })),
         { currentHostId, phase },
       ),
-    [hosts, currentHostId, phase],
+    [visibleHosts, currentHostId, phase],
   );
 
   const cards = useMemo(() => sortPendingCards(Object.values(pending)), [pending]);
@@ -291,11 +319,29 @@ export function CodexControlScreen() {
     () => filterSessionsByWorkspace(archivedSessions, workspaceFilter, workspaces),
     [archivedSessions, workspaceFilter, workspaces],
   );
-  const groups = useMemo(() => groupSessionsByWorkspace(visibleSessions, workspaces), [visibleSessions, workspaces]);
+  const displayedSessions = useMemo(() => {
+    if (pendingOrder === null || pendingOrder.scopeKey !== listScope) return visibleSessions;
+    const rank = new Map(pendingOrder.orderedIds.map((id, index) => [id, index]));
+    const group = visibleSessions.filter((item) => rank.has(item.sessionId)).sort((a, b) => rank.get(a.sessionId)! - rank.get(b.sessionId)!);
+    let index = 0;
+    return visibleSessions.map((item) => rank.has(item.sessionId) ? group[index++]! : item);
+  }, [visibleSessions, pendingOrder, listScope]);
+  const groups = useMemo(() => groupSessionsByWorkspace(displayedSessions, workspaces), [displayedSessions, workspaces]);
   const grouped = workspaces !== null && workspaces.items.length > 0;
   const searching = query.trim().length > 0;
   const currentWorkspaceKey = resolveCurrentWorkspace(createWorkspaceId, workspaces);
-  const reorderable = canReorderGroup({ reorderCapability, searching });
+  const reorderable = online && !sessionsLoading && !sessionsLoadingMore && pendingOrder === null && canReorderGroup({ reorderCapability, searching });
+  useEffect(() => {
+    stopDrag();
+    pendingSave.current = null;
+    setPendingOrder(null);
+  }, [listScope, bindingId]);
+  useEffect(() => () => {
+    if (autoScroll.current !== null) clearInterval(autoScroll.current);
+    autoScroll.current = null;
+    activeDrag.current = null;
+    pendingSave.current = null;
+  }, []);
 
   const menuSession = useMemo(
     () => sessions.find((session) => session.sessionId === menuSessionId) ?? null,
@@ -349,18 +395,12 @@ export function CodexControlScreen() {
     await Promise.all([refreshHosts(), refreshSessions(), refreshPending()]);
   }
 
-  /**
-   * Device-chip behaviour (§4.1).
-   *
-   * Tapping the already-selected *online* chip opens its connection settings
-   * (the home screen no longer has a "… · 已连接 ›" row); tapping it while
-   * offline still reconnects. Switching to a different computer is unchanged.
-   */
+  /** Home and drawer chips only select or reconnect; details live in computer management. */
   async function pickScope(next: DeviceChip): Promise<void> {
-    setCommand("");
-    if (next.id !== currentHostId) await selectHost(next.id);
-    else if (online) navigate({ name: "host_settings" });
-    else if (phase.kind !== "connecting" && phase.kind !== "handshaking") await connectCurrentHost();
+    if (next.id !== currentHostId) {
+      setCommand("");
+      await selectHost(next.id);
+    } else if (!online && phase.kind !== "connecting" && phase.kind !== "handshaking") await connectCurrentHost();
   }
 
   function switchWorkspace(key: string | undefined): void {
@@ -375,40 +415,106 @@ export function CodexControlScreen() {
     if (key === UNGROUPED_KEY) showToast("已切换到「未分组」会话", "info");
   }
 
-  // ── Drag to reorder (§4.4) ────────────────────────────────────────────────
-  function handleDragStart(sessionId: string, anchorIndex: number, rowStep: number): void {
-    dragY.setValue(0);
-    setDragSession({ sessionId, anchorIndex, targetIndex: anchorIndex, rowStep, deltaY: 0 });
-  }
-
-  function handleDragMove(deltaY: number, targetIndex: number): void {
-    dragY.setValue(deltaY);
-    setDragSession((previous) =>
-      previous === null ? previous : { ...previous, deltaY, targetIndex },
-    );
-    // Near either edge of the viewport, pull the list along so a row can be
-    // dropped outside the currently visible window.
-    const step = Math.max(1, dragSession?.rowStep ?? ROW_STEP_FALLBACK);
-    if (deltaY < -step * 2) scrollView.current?.scrollTo({ y: Math.max(0, scrollOffset.current - step / 2), animated: false });
-    else if (deltaY > step * 2) scrollView.current?.scrollTo({ y: scrollOffset.current + step / 2, animated: false });
-  }
-
-  function handleDragEnd(targetIndex: number, anchorIndex: number): void {
-    const dragged = dragSession;
+  // ── Drag to reorder: freeze the source list, never drag across pins/groups. ──
+  function stopDrag(): void {
+    if (autoScroll.current !== null) clearInterval(autoScroll.current);
+    autoScroll.current = null;
+    activeDrag.current = null;
     setDragSession(null);
     dragY.setValue(0);
-    if (dragged === null || targetIndex === anchorIndex) return;
-    const group = groups.find((candidate) =>
-      candidate.sessions.some((session) => session.sessionId === dragged.sessionId),
-    );
-    if (group === undefined) return;
-    const ordered = group.sessions.map((session) => session.sessionId);
-    // Drag stays inside one group, so this can never move a row across containers.
-    void reorderSession(dragged.sessionId, dropBeforeSessionId(ordered, dragged.sessionId, targetIndex));
   }
-
+  function dragTarget(deltaY: number): number {
+    const held = activeDrag.current;
+    return held === null ? 0 : sessionDropTarget(held.heights, held.anchorIndex, deltaY + scrollOffset.current - held.startOffset);
+  }
+  function paintDrag(held: ActiveListDrag): void {
+    held.deltaY = held.pointerDelta + scrollOffset.current - held.startOffset;
+    held.targetIndex = sessionDropTarget(held.heights, held.anchorIndex, held.deltaY);
+    dragY.setValue(held.deltaY);
+    setDragSession({ ...held });
+  }
+  function handleDragStart(sessionId: string, anchorIndex: number, rowStep: number, pageY?: number): void {
+    if (!reorderable || pendingSave.current !== null || currentListScope() !== listScope) return;
+    const group = groups.find((item) => item.sessions.some((row) => row.sessionId === sessionId));
+    const members = group?.sessions.filter((item) => !isPinned(item)) ?? [];
+    if (group === undefined || members[anchorIndex]?.sessionId !== sessionId || members.length < 2) return;
+    const heights = members.map((item) => rowHeights.current.get(item.sessionId) ?? ROW_STEP_FALLBACK);
+    const held: ActiveListDrag = { sessionId, anchorIndex, targetIndex: anchorIndex,
+      rowStep: heights[anchorIndex] ?? rowStep, deltaY: 0, pointerDelta: 0, pageY,
+      groupKey: group.key, scopeKey: listScope, orderedIds: members.map((item) => item.sessionId), heights, startOffset: scrollOffset.current };
+    activeDrag.current = held;
+    paintDrag(held);
+    scrollView.current?.measureInWindow((_x, y, _width, height) => {
+      if (activeDrag.current === held) viewport.current = { ...viewport.current, top: y, height };
+    });
+    autoScroll.current = setInterval(() => {
+      if (activeDrag.current !== held || currentListScope() !== held.scopeKey) { stopDrag(); return; }
+      if (held.pageY === undefined || viewport.current.height <= 0) return;
+      const { top, height, contentHeight } = viewport.current;
+      const bottom = top + height - composerHeight;
+      const distance = held.pageY < top + 56 ? held.pageY - top - 56 : held.pageY > bottom - 56 ? held.pageY - bottom + 56 : 0;
+      if (distance === 0) return;
+      const step = Math.sign(distance) * Math.min(18, Math.max(4, Math.abs(distance) / 4));
+      const next = Math.max(0, Math.min(Math.max(0, contentHeight - height), scrollOffset.current + step));
+      if (next === scrollOffset.current) return;
+      scrollOffset.current = next;
+      scrollView.current?.scrollTo({ y: next, animated: false });
+      paintDrag(held);
+    }, 32);
+  }
+  function handleDragMove(deltaY: number, _targetIndex: number, pageY?: number): void {
+    const held = activeDrag.current;
+    if (held === null) return;
+    if (currentListScope() !== held.scopeKey) { stopDrag(); return; }
+    held.pointerDelta = deltaY;
+    held.pageY = pageY;
+    paintDrag(held);
+  }
+  async function saveDrop(held: ActiveListDrag, targetIndex: number): Promise<void> {
+    const token = {};
+    pendingSave.current = token;
+    const current = (): boolean => pendingSave.current === token && liveScope.current === held.scopeKey && currentListScope() === held.scopeKey;
+    const ordered = [...held.orderedIds];
+    ordered.splice(held.anchorIndex, 1);
+    ordered.splice(targetIndex, 0, held.sessionId);
+    setPendingOrder({ scopeKey: held.scopeKey, groupKey: held.groupKey, orderedIds: ordered });
+    try {
+      let beforeId = dropBeforeSessionId(held.orderedIds, held.sessionId, targetIndex);
+      // A loaded page's tail is not the whole workspace's tail. Read the next
+      // same-group row as an insertion anchor instead of sending undefined.
+      while (beforeId === undefined && store.getState().sessionsHasMore) {
+        const previous = store.getState().sessions.length;
+        await loadMoreSessions();
+        if (!current()) return;
+        const state = store.getState();
+        const group = groupSessionsByWorkspace(state.sessions, state.workspaces).find((item) => item.key === held.groupKey);
+        beforeId = group?.sessions.find((item) => !isPinned(item) && !held.orderedIds.includes(item.sessionId))?.sessionId;
+        if (beforeId === undefined && state.sessions.length <= previous) throw new Error("未能加载后续会话，顺序未保存，请重试");
+      }
+      if (!current()) return;
+      const state = store.getState();
+      const source = groupSessionsByWorkspace(state.sessions, state.workspaces).find((item) => item.key === held.groupKey);
+      const stillOrdered = source?.sessions.filter((item) => held.orderedIds.includes(item.sessionId)).map((item) => item.sessionId) ?? [];
+      if (JSON.stringify(stillOrdered) !== JSON.stringify(held.orderedIds)) throw new Error("会话列表已变化，请重新拖动排序");
+      await reorderSession(held.sessionId, beforeId);
+    } catch (error) {
+      if (current()) showToast(error instanceof Error ? error.message : "排序保存失败，请重试", "error");
+    } finally {
+      if (pendingSave.current === token) { pendingSave.current = null; setPendingOrder(null); }
+    }
+  }
+  function handleDragEnd(targetIndex: number, anchorIndex: number): void {
+    const held = activeDrag.current;
+    stopDrag();
+    if (held === null || targetIndex === anchorIndex || currentListScope() !== held.scopeKey) return;
+    void saveDrop(held, targetIndex);
+  }
   function onScroll(event: NativeSyntheticEvent<NativeScrollEvent>): void {
     scrollOffset.current = event.nativeEvent.contentOffset.y;
+    viewport.current.contentHeight = event.nativeEvent.contentSize.height;
+    viewport.current.height = event.nativeEvent.layoutMeasurement.height;
+    const held = activeDrag.current;
+    if (held !== null) paintDrag(held);
   }
 
   async function runCommand(): Promise<void> {
@@ -494,7 +600,11 @@ export function CodexControlScreen() {
     });
   }, [actionable, phase.kind, sessions]);
 
-  function renderSessionRow(session: SessionSummary, index: number, rowCount: number) {
+  function renderSessionRow(session: SessionSummary, members: readonly SessionSummary[]) {
+    const orderedIds = members.filter((item) => !isPinned(item)).map((item) => item.sessionId);
+    const index = orderedIds.indexOf(session.sessionId);
+    const rowCount = orderedIds.length;
+    const groupDrag = dragSession !== null && orderedIds.includes(dragSession.sessionId) ? dragSession : null;
     return (
       <SessionRow
         key={session.sessionId}
@@ -503,8 +613,12 @@ export function CodexControlScreen() {
         active={session.sessionId === activeSessionId}
         onPress={() => void openSession(session.sessionId, sessionTitle(session))}
         onMenu={() => setMenuSessionId(session.sessionId)}
-        draggable={reorderable}
-        drag={dragSession}
+        draggable={reorderable && index >= 0 && rowCount > 1}
+        scopeKey={`${listScope}:${orderedIds.join(",")}`}
+        dragHint={isPinned(session) ? "点击打开菜单；取消置顶后可长按拖动排序" : undefined}
+        resolveTarget={dragTarget}
+        onRowFrame={(id, frame) => { if (frame.height > 0) rowHeights.current.set(id, frame.height); }}
+        drag={groupDrag}
         dragY={dragY}
         index={index}
         rowCount={rowCount}
@@ -535,6 +649,17 @@ export function CodexControlScreen() {
         />
       ) : null}
       <CodexChipRail chips={chips} onSelect={(chip) => void pickScope(chip)} onAdd={() => startPairingFlow()} />
+      {hosts.length > 0 && (visibleHosts.length === 0 || activeHost?.binding.hidden === true) ? (
+        <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, gap: metrics.space.xs }}>
+          {visibleHosts.length === 0 ? <Text style={text(metrics.font.small, { color: colors.textSecondary })}>尚未选择显示的电脑</Text> : null}
+          {activeHost?.binding.hidden === true ? (
+            <Text style={text(metrics.font.small, { color: colors.textSecondary })}>
+              当前电脑：{activeHost.binding.hostName} · {phaseLabel(phase)}（已从快捷列表隐藏）
+            </Text>
+          ) : null}
+          <ActionButton label="管理电脑" size="sm" variant="secondary" onPress={() => navigate({ name: "host_settings" })} />
+        </View>
+      ) : null}
       {hosts.length > 0 && online ? (
         <WorkspaceStrip
           options={railOptions}
@@ -559,10 +684,11 @@ export function CodexControlScreen() {
         // A reorder owns the gesture: the list must not scroll under the finger.
         scrollEnabled={dragSession === null}
         onScroll={onScroll}
+        onContentSizeChange={(_width, height) => { viewport.current.contentHeight = height; }}
         scrollEventThrottle={16}
         contentContainerStyle={{ paddingBottom: composerHeight, paddingTop: metrics.space.md }}
         refreshControl={
-          <RefreshControl refreshing={sessionsLoading || pendingLoading} onRefresh={() => void refreshAll()} tintColor={colors.text} colors={[colors.text]} progressBackgroundColor={colors.bgElevated} />
+          <RefreshControl enabled={dragSession === null && pendingOrder === null} refreshing={sessionsLoading || pendingLoading} onRefresh={() => void refreshAll()} tintColor={colors.text} colors={[colors.text]} progressBackgroundColor={colors.bgElevated} />
         }
       >
         {/* No paired computer at all */}
@@ -642,6 +768,9 @@ export function CodexControlScreen() {
               </View>
             )}
 
+            <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.sm }}>
+              <Hint>{pendingOrder !== null ? "正在保存顺序…" : searching ? "搜索结果不能排序，清空搜索后长按左侧小点拖动" : !reorderCapability ? "电脑端暂不支持拖拽排序，请更新 bridge 后重连" : "按住左侧小点后上下拖动，松手保存顺序；置顶会话固定在前"}</Hint>
+            </View>
             <SectionHeader
               title={sessionCountLabel(visibleSessions.length, sessionsTotal)}
               trailing={
@@ -714,12 +843,12 @@ export function CodexControlScreen() {
                     />
                     {isGroupCollapsed(group.key, group.sessions.length)
                       ? null
-                      : group.sessions.map((session, index) => renderSessionRow(session, index, group.sessions.length))}
+                      : group.sessions.map((session) => renderSessionRow(session, group.sessions))}
                   </View>
                 ),
               )
             ) : (
-              visibleSessions.map((session, index) => renderSessionRow(session, index, visibleSessions.length))
+              displayedSessions.map((session) => renderSessionRow(session, displayedSessions))
             )}
 
             {sessionsHasMore ? (
@@ -768,7 +897,7 @@ export function CodexControlScreen() {
             ) : (
               <Card style={{ gap: metrics.space.sm }}>
                 <Text style={text(metrics.font.header, { weight: "500", color: colors.text })}>选择一台电脑</Text>
-                <Hint>点击上方电脑名称，连接后查看该电脑的会话。</Hint>
+                <Hint>{visibleHosts.length === 0 ? "在电脑管理中选择要显示的电脑，或从管理页连接。" : "点击上方电脑名称，连接后查看该电脑的会话。"}</Hint>
               </Card>
             )}
             <Hint>请确认电脑上的 DSH 与桥接插件已启动，且局域网或公网远程连接可用。</Hint>
@@ -922,14 +1051,14 @@ export function CodexControlScreen() {
         footer={<Text style={text(metrics.font.micro, { color: colors.textFaint, textAlign: "center" })}>Cetus · v{appVersion ?? APP_VERSION_FALLBACK}</Text>}
       >
         <DrawerSectionLabel>已配对电脑</DrawerSectionLabel>
-        {hosts.map((row) => {
+        {visibleHosts.map((row) => {
           const isCurrent = row.binding.hostId === currentHostId;
           return (
             <SheetRow
               key={row.binding.hostId}
               icon={<LaptopIcon size={17} color={colors.textSecondary} />}
               title={row.binding.hostName}
-              note={isCurrent && online ? "已连接" : row.revoked ? "授权已吊销" : row.online ? "在线（网关）" : "无法连接"}
+              note={row.revoked ? "授权已吊销" : isCurrent ? phaseLabel(phase) : row.online ? "在线（网关）" : "未连接"}
               selected={isCurrent}
               onPress={() => {
                 setDrawerOpen(false);
@@ -938,6 +1067,8 @@ export function CodexControlScreen() {
             />
           );
         })}
+        {visibleHosts.length === 0 && hosts.length > 0 ? <Text style={text(metrics.font.small, { color: colors.textTertiary, paddingHorizontal: metrics.space.lg })}>尚未选择显示的电脑</Text> : null}
+        <SheetRow icon={<LaptopIcon size={17} color={colors.textSecondary} />} title="电脑管理" note="排序、显示与电脑详情" onPress={() => { setDrawerOpen(false); navigate({ name: "host_settings" }); }} />
         <SheetRow icon={<PlusIcon size={16} color={colors.textSecondary} />} title="扫码配对新电脑" onPress={() => { setDrawerOpen(false); startPairingFlow("scan"); }} />
 
         <DrawerSectionLabel>控制</DrawerSectionLabel>

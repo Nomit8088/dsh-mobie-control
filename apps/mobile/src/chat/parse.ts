@@ -270,9 +270,8 @@ export function extractUserText(data: unknown): string {
  * Attachment metadata of a durable `user/message` (protocol §5.10).
  *
  * DSH stores admitted image/file parts as `{type:'image'|'file', attachment}`
- * references. The phone cannot render the bytes from the event alone, but an
- * attachments-only prompt must still produce a visible chat row, so the reducer
- * carries the reference metadata on the item.
+ * references. The phone retains the opaque durable identity for optional image
+ * reads; event-supplied URLs, paths and inline bytes never become image sources.
  */
 export function extractUserAttachments(data: unknown): ChatAttachmentView[] {
   const message = messageLikeData(data);
@@ -287,6 +286,8 @@ export function extractUserAttachments(data: unknown): ChatAttachmentView[] {
     const attachment = asRecord(record.attachment);
     if (attachment === undefined) continue;
     const name = asString(attachment.name) ?? (kind === "image" ? "图片" : "文件");
+    const durableId = asString(attachment.attachmentId);
+    const attachmentId = durableId !== undefined && /^sha256:[a-f0-9]{64}$/.test(durableId) ? durableId : undefined;
     const mediaType = asString(attachment.mediaType);
     const bytes = asNonNegativeInt(attachment.bytes);
     const width = asNonNegativeInt(attachment.width);
@@ -294,6 +295,7 @@ export function extractUserAttachments(data: unknown): ChatAttachmentView[] {
     attachments.push({
       kind,
       name,
+      ...(attachmentId === undefined ? {} : { attachmentId }),
       ...(mediaType === undefined ? {} : { mediaType }),
       ...(bytes === undefined ? {} : { bytes }),
       ...(width === undefined ? {} : { width }),

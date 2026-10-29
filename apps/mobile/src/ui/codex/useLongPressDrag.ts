@@ -1,63 +1,26 @@
 /**
- * Shared long-press-to-drag gesture for the App's reorderable lists.
+ * Shared long-press reorder responder. Spread gripProps onto a plain View:
+ * Pressable overwrites the responder handlers needed to arm the hold.
  *
- * Both the home session list (`SessionRow`) and the paired-computer list
- * (`HostSettingsScreen`) drag with the same contract, so the mechanism lives
- * here once: React Native core `PanResponder` + an `Animated.Value` the owning
- * screen shares between rows. The project deliberately ships no gesture-handler /
- * reanimated dependency, so nothing beyond RN core is used.
- *
- * ⚠ The grip must be a plain `View`, **never** a `Pressable`.
- *
- * `Pressable` renders `<View {...restPropsWithDefaults} {...eventHandlers} />`,
- * and `eventHandlers` comes from `Pressability.getEventHandlers()`, which
- * *unconditionally* spreads `onStartShouldSetResponder`, `onResponderGrant`,
- * `onResponderMove`, `onResponderRelease` and `onResponderTerminate`. Those are
- * exactly the keys `PanResponder.panHandlers` uses, so `{...panHandlers}` on a
- * `Pressable` is discarded key by key by the later spread: the hold timer is
- * never armed and the row simply opens. Spreading into a `View` passes the same
- * handlers through untouched. {@link PRESSABLE_RESERVED_KEYS} records the
- * collision so a test can keep it from coming back.
- *
- * Gesture contract:
- * - claim the responder at touch-down, so a hold can win before the ScrollView does;
- * - a ≈250 ms hold starts the drag;
- * - real movement before the hold fires cancels it — the user is scrolling;
- * - while a drag is in flight the gesture refuses to be taken away, so the
- *   ScrollView cannot steal it mid-drag;
- * - release reports the slot derived from the **last** displacement;
- * - a terminated gesture (the system took it away) lands the row where it started;
- * - a press that never became a drag opens the row's own action, so the grip
- *   still taps exactly like the `Pressable` it replaced.
+ * Touch-down owns a snapshot of the row and list scope. Small finger movement
+ * tolerates a hold; a scroll, extra finger, scope change, or unmount cancels it
+ * without opening the row or committing a reorder. A quick stationary tap and
+ * TalkBack activate still open the row when dragging is unavailable.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   PanResponder,
   type AccessibilityActionEvent,
   type GestureResponderHandlers,
+  type GestureResponderEvent,
+  type PanResponderGestureState,
 } from "react-native";
 
-/** Long-press delay that starts a reorder, per the UI contract. */
 export const DRAG_HOLD_MS = 250;
+/** Logical RN pixels: tolerate fingertip jitter while distinguishing a scroll. */
+export const DRAG_MOVE_THRESHOLD = 12;
 
-/** Movement (px) before an un-held grip counts as a scroll rather than a tap. */
-export const DRAG_MOVE_THRESHOLD = 4;
-
-/**
- * The responder props a `Pressable` re-implements internally, overwriting
- * whatever the caller spread into the same slot.
- *
- * This is the intersection of the two RN sources, and it is asserted against
- * them by `test/ui.grip-gesture.test.mjs` rather than trusted:
- * - `PanResponder.panHandlers` (Libraries/Interaction/PanResponder.js) supplies
- *   12 responder props;
- * - `Pressability._createEventHandlers()` (Libraries/Pressability/Pressability.js)
- *   unconditionally spreads its own `responderEventHandlers`;
- * - `Pressable` renders `<View {...restPropsWithDefaults} {...eventHandlers} />`,
- *   so the later spread wins and those 6 keys never reach the drag.
- *
- * A drag surface must therefore be a plain `View`.
- */
+/** RN Pressability replaces these keys; a drag grip must be a plain View. */
 export const PRESSABLE_RESERVED_KEYS = [
   "onStartShouldSetResponder",
   "onResponderGrant",
@@ -68,146 +31,172 @@ export const PRESSABLE_RESERVED_KEYS = [
 ] as const;
 
 export interface LongPressDragOptions {
-  /** Whether this row may start a drag at all. False disables dragging only. */
+  /** False disables reorder only; a stationary tap remains available. */
   draggable: boolean;
-  /** Identity of the row the gesture belongs to; handed back to `onDragStart`. */
   rowId: string;
-  /** Position of this row in the list; the drop maths needs it. */
   index: number;
-  /** Current row pitch in pixels, read at gesture time (state is a render too late). */
+  /** Computer/binding/workspace/list generation; changes cancel a held row. */
+  scopeKey?: string;
   getRowStep: () => number;
-  /** Drop slot for a pixel displacement, clamped to this list. */
   targetSlotFor: (deltaY: number) => number;
-  /**
-   * A press that never became a drag. This is the grip's tap: it opens the row's
-   * own action (the session menu, the computer detail page) and fires even when
-   * `draggable` is false, so a disabled drag never costs the tap.
-   */
   onTap: () => void;
-  onDragStart?: (rowId: string, anchorIndex: number, rowStep: number) => void;
-  onDragMove?: (deltaY: number, targetIndex: number) => void;
-  /** `(targetIndex, anchorIndex)`; an equal pair means "snap back, send nothing". */
+  onDragStart?: (rowId: string, anchorIndex: number, rowStep: number, pageY?: number) => void;
+  onDragMove?: (deltaY: number, targetIndex: number, pageY?: number) => void;
+  /** Equal indices mean cancellation/snap-back, never a reorder. */
   onDragEnd?: (targetIndex: number, anchorIndex: number) => void;
 }
 
 export interface LongPressDrag {
-  /**
-   * Spread onto the grip `View`. Besides the responder bag this carries the
-   * accessibility activation, because a bare `View` gets no "activate" action
-   * without it — that is what keeps the grip a real button for TalkBack.
-   */
   gripProps: GestureResponderHandlers & {
     accessibilityRole?: "button";
     accessibilityActions?: ReadonlyArray<{ name: "activate" }>;
     onAccessibilityAction?: (event: AccessibilityActionEvent) => void;
   };
-  /** True while a touch is down on this grip, for the pressed visual. */
   pressed: boolean;
 }
 
+interface Touch {
+  options: LongPressDragOptions;
+  rowStep: number;
+  startY?: number;
+  lastPageY?: number;
+  deltaY: number;
+  dragging: boolean;
+}
+
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+function pageY(event: GestureResponderEvent): number | undefined {
+  const value = event.nativeEvent.pageY;
+  return finite(value) ? value : undefined;
+}
+function multipleTouches(event: GestureResponderEvent, gesture?: PanResponderGestureState): boolean {
+  return (event.nativeEvent.touches?.length ?? 0) > 1 || (gesture?.numberActiveTouches ?? 0) > 1;
+}
+
 export function useLongPressDrag(options: LongPressDragOptions): LongPressDrag {
-  const { draggable } = options;
-  // Latest props for the responder, which is created once: PanResponder cannot be
-  // re-read, so a ref keeps it from calling into a stale render.
   const latest = useRef(options);
   latest.current = options;
-
+  const mounted = useRef(false);
+  const touch = useRef<Touch | null>(null);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draggingRef = useRef(false);
-  const startY = useRef(0);
-  const lastDeltaY = useRef(0);
   const [pressed, setPressed] = useState(false);
 
-  useEffect(
-    () => () => {
-      if (holdTimer.current !== null) clearTimeout(holdTimer.current);
-    },
-    [],
-  );
-
   function clearHold(): void {
-    if (holdTimer.current !== null) {
-      clearTimeout(holdTimer.current);
-      holdTimer.current = null;
-    }
+    if (holdTimer.current !== null) clearTimeout(holdTimer.current);
+    holdTimer.current = null;
+  }
+  function current(held: Touch): boolean {
+    const value = latest.current;
+    return mounted.current && touch.current === held && value.rowId === held.options.rowId &&
+      value.index === held.options.index && value.scopeKey === held.options.scopeKey &&
+      (!held.options.draggable || value.draggable);
+  }
+  function cancel(): void {
+    clearHold();
+    const held = touch.current;
+    // Clear ownership before callbacks, which may re-render or unmount the row.
+    touch.current = null;
+    if (mounted.current) setPressed(false);
+    if (held?.dragging) held.options.onDragEnd?.(held.options.index, held.options.index);
+  }
+  function updatePosition(held: Touch, event: GestureResponderEvent, gesture?: PanResponderGestureState): void {
+    const position = pageY(event);
+    if (position !== undefined) {
+      held.lastPageY = position;
+      if (held.startY !== undefined) held.deltaY = position - held.startY;
+      else if (finite(gesture?.dy)) held.deltaY = gesture.dy;
+    } else if (finite(gesture?.dy)) held.deltaY = gesture.dy;
+  }
+  function movedBeforeHold(held: Touch, gesture?: PanResponderGestureState): boolean {
+    return Math.abs(held.deltaY) > DRAG_MOVE_THRESHOLD ||
+      (finite(gesture?.dy) && Math.abs(gesture.dy) > DRAG_MOVE_THRESHOLD) ||
+      (finite(gesture?.dx) && Math.abs(gesture.dx) > DRAG_MOVE_THRESHOLD);
   }
 
-  const responder = useMemo(
-    () =>
-      PanResponder.create({
-        // Claim at touch-down so a 250 ms hold can start a reorder before the
-        // ScrollView takes over.
-        onStartShouldSetPanResponder: () => true,
-        onStartShouldSetPanResponderCapture: () => false,
-        onMoveShouldSetPanResponder: () => false,
-        onPanResponderGrant: (event) => {
-          draggingRef.current = false;
-          lastDeltaY.current = 0;
-          startY.current = event.nativeEvent.pageY;
-          setPressed(true);
-          clearHold();
-          if (!draggable) return;
-          holdTimer.current = setTimeout(() => {
-            holdTimer.current = null;
-            draggingRef.current = true;
-            const current = latest.current;
-            current.onDragStart?.(current.rowId, current.index, current.getRowStep());
-          }, DRAG_HOLD_MS);
-        },
-        onPanResponderMove: (event, gesture) => {
-          if (!draggingRef.current) {
-            // Real movement before the hold fires means the user is scrolling.
-            if (Math.abs(gesture.dy) > DRAG_MOVE_THRESHOLD || Math.abs(gesture.dx) > DRAG_MOVE_THRESHOLD) {
-              clearHold();
-            }
-            return;
-          }
-          lastDeltaY.current = event.nativeEvent.pageY - startY.current;
-          const current = latest.current;
-          current.onDragMove?.(lastDeltaY.current, current.targetSlotFor(lastDeltaY.current));
-        },
-        // Mid-drag the gesture is ours: yielding here would let the ScrollView
-        // steal it and leave the floating row stranded. Idle, we still hand it
-        // over so a drag starting on the grip can scroll the list.
-        onPanResponderTerminationRequest: () => !draggingRef.current,
-        onPanResponderRelease: () => {
-          clearHold();
-          setPressed(false);
-          const current = latest.current;
-          if (!draggingRef.current) {
-            current.onTap();
-            return;
-          }
-          draggingRef.current = false;
-          current.onDragEnd?.(current.targetSlotFor(lastDeltaY.current), current.index);
-        },
-        onPanResponderTerminate: () => {
-          clearHold();
-          setPressed(false);
-          const current = latest.current;
-          if (!draggingRef.current) {
-            // The list took an idle press away to scroll: never a tap.
-            return;
-          }
-          draggingRef.current = false;
-          // The gesture was taken away: land the row where it started.
-          current.onDragEnd?.(current.index, current.index);
-        },
-      }),
-    [draggable],
-  );
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      cancel();
+    };
+  }, []);
+  useEffect(() => {
+    const held = touch.current;
+    if (held !== null && !current(held)) cancel();
+  }, [options.rowId, options.index, options.scopeKey, options.draggable]);
 
-  const gripProps = useMemo(
-    () => ({
-      ...responder.panHandlers,
-      accessibilityRole: "button" as const,
-      accessibilityActions: [{ name: "activate" } as const],
-      onAccessibilityAction: (event: AccessibilityActionEvent) => {
-        if (event.nativeEvent.actionName === "activate") latest.current.onTap();
-      },
-    }),
-    [responder],
-  );
+  // Keep the native responder for the entire mounted grip. New touches read
+  // latest props; an existing touch always uses its own frozen callbacks/math.
+  const responder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onStartShouldSetPanResponderCapture: () => false,
+    onMoveShouldSetPanResponder: () => false,
+    onPanResponderGrant: (event, gesture) => {
+      cancel();
+      if (!mounted.current || multipleTouches(event, gesture)) return;
+      const snapshot = { ...latest.current };
+      const position = pageY(event) ?? (finite(gesture?.y0) ? gesture.y0 : finite(gesture?.moveY) ? gesture.moveY : undefined);
+      const measured = snapshot.getRowStep();
+      const held: Touch = { options: snapshot, rowStep: finite(measured) && measured > 0 ? measured : 1,
+        startY: position, lastPageY: position, deltaY: 0, dragging: false };
+      touch.current = held;
+      setPressed(true);
+      if (!snapshot.draggable) return;
+      holdTimer.current = setTimeout(() => {
+        holdTimer.current = null;
+        if (!current(held)) { cancel(); return; }
+        held.dragging = true;
+        snapshot.onDragStart?.(snapshot.rowId, snapshot.index, held.rowStep, held.lastPageY);
+      }, DRAG_HOLD_MS);
+    },
+    // RN emits start when another finger joins an already-owned responder.
+    onPanResponderStart: (event, gesture) => {
+      if (multipleTouches(event, gesture)) cancel();
+    },
+    onPanResponderMove: (event, gesture) => {
+      const held = touch.current;
+      if (held === null) return;
+      if (!current(held) || multipleTouches(event, gesture)) { cancel(); return; }
+      updatePosition(held, event, gesture);
+      if (!held.dragging) {
+        if (movedBeforeHold(held, gesture)) cancel();
+        return;
+      }
+      held.options.onDragMove?.(held.deltaY, held.options.targetSlotFor(held.deltaY), held.lastPageY);
+    },
+    onPanResponderTerminationRequest: () => {
+      const held = touch.current;
+      if (held !== null && !current(held)) cancel();
+      return touch.current?.dragging !== true;
+    },
+    onPanResponderRelease: (event, gesture) => {
+      const held = touch.current;
+      if (held === null) return;
+      if (!current(held) || multipleTouches(event, gesture)) { cancel(); return; }
+      updatePosition(held, event, gesture);
+      clearHold();
+      touch.current = null;
+      setPressed(false);
+      if (!held.dragging) {
+        if (!movedBeforeHold(held, gesture)) held.options.onTap();
+        return;
+      }
+      // Release can be newer than the last move event (coalesced native moves).
+      // Publish it for edge-scroll accounting before resolving the final slot.
+      held.options.onDragMove?.(held.deltaY, held.options.targetSlotFor(held.deltaY), held.lastPageY);
+      held.options.onDragEnd?.(held.options.targetSlotFor(held.deltaY), held.options.index);
+    },
+    onPanResponderTerminate: cancel,
+  }), []);
+
+  const gripProps = useMemo(() => ({
+    ...responder.panHandlers,
+    accessibilityRole: "button" as const,
+    accessibilityActions: [{ name: "activate" } as const],
+    onAccessibilityAction: (event: AccessibilityActionEvent) => {
+      if (mounted.current && event.nativeEvent.actionName === "activate") latest.current.onTap();
+    },
+  }), [responder]);
 
   return { gripProps, pressed };
 }

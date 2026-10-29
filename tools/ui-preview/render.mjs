@@ -146,6 +146,7 @@ ${GOAL_CSS}
 ${DEVICE_CONTROL_CSS}
 .settings-options{margin:0 20px;padding:16px;border:1px solid var(--border);border-radius:16px;background:var(--bgRow)}.settings-options p{font-size:13px;margin:0 0 8px}.settings-options p:not(:first-child){margin-top:16px}.settings-segments{display:flex;gap:4px;padding:3px;background:var(--bgPill);border-radius:12px}.settings-segments button{min-height:40px;flex:1;min-width:0;border:0;border-radius:9px;background:transparent;font-size:12px;padding:6px}.settings-segments button[aria-pressed=true]{background:var(--bgSheet);font-weight:600}.settings-switch{border:0;background:transparent;display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;width:100%;min-height:60px;padding:12px 0 0;font-size:13px}.settings-switch small{display:block;color:var(--textTertiary);margin-top:4px;font-size:11px}.sheet.app-screen{height:calc(100% - 32px);max-height:calc(100% - 32px);border-radius:0;border:0;padding-bottom:24px}.app-screen>.grabber{display:none}.app-screen>.sheet-head{position:sticky;top:0;background:var(--bgSheet);z-index:1;padding-top:16px}.assistant-body{padding:16px;overflow:auto;flex:1;min-height:0}.assistant-card{padding:16px;border:1px solid var(--border);border-radius:16px;margin-bottom:12px;background:var(--bgRow);display:flex;flex-direction:column;gap:8px}.assistant-card p{margin:0;color:var(--textTertiary);font-size:12px;line-height:20px}.assistant-card .form-field{margin:0;width:100%}.app-screen[aria-label="本机助手"]{display:flex;flex-direction:column;overflow:hidden}.assistant-compose{display:flex;gap:8px;padding:16px}.assistant-compose input{min-width:0;flex:1;border:1px solid var(--border);background:var(--bgRow);color:var(--text);border-radius:12px;padding:10px}.phone.reduced-rendering .whale img{animation:none}.phone[data-font-scale=large] .row-title,.phone[data-font-scale=large] .task-item,.phone[data-font-scale=large] .task-title{font-size:16px;line-height:24px}.phone[data-font-scale=small] .row-title,.phone[data-font-scale=small] .task-item{font-size:12px}
 
+.palette-tabs{display:flex;gap:4px;padding:4px;margin:0 20px 12px;border-radius:16px;background:var(--bgRow)}.palette-tabs button{flex:1;min-width:0;min-height:44px;border:0;border-radius:12px;background:transparent;color:var(--textSecondary);display:flex;align-items:center;justify-content:center;gap:8px;font-size:13px}.palette-tabs button[aria-selected=true]{background:var(--bgSheet);color:var(--text);font-weight:600}.palette-count{font-size:11px;color:var(--textTertiary)}.palette-description{margin:0 20px 12px;color:var(--textSecondary);font-size:11px;line-height:20px}.palette-list{max-height:300px;overflow:auto;overscroll-behavior:contain}.palette-list .sheet-row{min-height:60px}.palette-list .row-title,.palette-list .row-sub{white-space:normal;overflow-wrap:anywhere}.palette-empty{padding:16px 20px;color:var(--textTertiary);font-size:13px;line-height:21px}.palette-empty[role=alert]{color:var(--danger)}.palette-loading{display:flex;align-items:center;gap:8px;padding:16px 20px;color:var(--textSecondary);font-size:13px}
 .home-indicator{position:absolute;bottom:0;left:0;right:0;width:100%;height:16px;transform:none;border-radius:0;margin:0;background:var(--bg);z-index:12;display:grid;place-items:center}.home-indicator::after{content:"";display:block;width:132px;height:3px;background:var(--textTertiary);border-radius:2px}
 .chat-title{min-width:0;display:flex;flex-direction:column;gap:2px;overflow:hidden}.chat-title .title-avatar{display:block;min-height:0;font-size:18px;line-height:24px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.chat-title-state{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--textTertiary);min-width:0;height:22px;white-space:nowrap}.chat-title-state>span:last-child{overflow:hidden;text-overflow:ellipsis}.appbar.is-chat{min-height:70px;grid-template-columns:24px minmax(0,1fr) auto;padding:8px 12px;gap:8px}.appbar.is-chat>.icon-btn{width:24px;min-height:44px}.appbar.is-chat>.context-chip{max-width:148px}.context-headline{font-size:11px}.config-row{display:flex;align-items:center;gap:2px;padding:0}.config-row button{width:auto;min-height:44px;font-size:12px;border:0;border-radius:0;background:transparent;display:flex;align-items:center;gap:5px;padding:4px 6px;min-width:0;max-width:none}.config-row .config-model{flex:1}.config-row .config-model span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.config-row .config-permission{flex:none;max-width:45%}.config-row .config-permission span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.permission-row{min-height:60px;align-items:flex-start;gap:12px}.permission-row .row-main{padding:2px 0}.permission-row .row-sub{white-space:normal;line-height:20px}.permission-glyph{display:grid;place-items:center;width:38px;height:38px;flex-shrink:0;border-radius:19px;border:1px solid var(--border);background:var(--bgRow)}.permission-row .row-title{font-size:16px}.permission-row .badge{margin-left:6px;font-size:10px}.sheet:has(.permission-row) .sheet-head h2{font-size:24px}.scroll{min-width:0;min-height:0}.conversation{min-width:0}
 `;
@@ -247,6 +248,7 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
   let currentTheme = data.theme;
   function fresh(mode) {
     return { mode, state: currentState, currentHost: "NOMIT", scope: "NOMIT", search: false, query: "", route: currentState === "connected" ? data.route ?? null : null, overlay: data.overlay ?? null, pending: true, draft: "", messages: [], toast: "", toastTimer: null,
+      palettePreview: { category: "commands", query: "", case: "ready", pending: null, args: "" },
       sessions: samples.map((item) => ({ ...item })),
       workspaces: [
         { id: "ws-app", host: "NOMIT", title: "DSH Mobile", path: "D:\\dev\\agent_dev\\dsh-mobie-control" },
@@ -261,6 +263,36 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
   }
   function sheetRow(title, note, action, selected = false, iconName = "", disabled = false) {
     return `<button type="button" class="sheet-row ${selected ? "selected" : ""}" data-action="${action}"${disabled ? ' disabled aria-disabled="true"' : ""}${selected ? ' aria-current="true"' : ""}>${iconName ? icon(iconName, 18) : ""}<span class="row-main"><span class="row-title">${escapeHtml(title)}</span>${note ? `<span class="row-sub">${escapeHtml(note)}</span>` : ""}</span>${selected ? icon("check", 16) : ""}</button>`;
+  }
+  const paletteCommands = [
+    { name: "compact", description: "压缩会话上下文" },
+    { name: "plan", description: "切换计划模式" },
+    { name: "rename", description: "重命名当前会话", hint: "输入新的会话标题" },
+    { name: "status", description: "查看当前会话状态" },
+    { name: "model", description: "切换当前模型", hint: "模型名称" },
+    { name: "help", description: "查看命令帮助" },
+    { name: "review", description: "评审当前改动" },
+    { name: "attach", description: "发送附件命令", attachments: true },
+  ];
+  const paletteSkills = [
+    { name: "design", description: "编写功能设计方案" },
+    { name: "review-code", description: "检查代码质量与回归风险" },
+    { name: "debug", description: "定位错误与分析日志" },
+    { name: "docs", description: "整理项目文档", modelInvocable: false },
+    { name: "compact", description: "压缩资料摘要", commandConflict: true },
+    ...Array.from({ length: 7 }, (_, index) => ({ name: `workflow-${index + 1}`, description: `开发协作技能示例 ${index + 1}` })),
+  ];
+  function paletteContent(s) {
+    const p = s.palettePreview;
+    if (p.pending) return `<p class="palette-description">${escapeHtml(p.pending.hint)}</p><input class="selection-search" aria-label="命令 /${escapeHtml(p.pending.name)} 的参数" placeholder="${escapeHtml(p.pending.hint)}" value="${escapeHtml(p.args)}" data-palette-args><div class="form-actions">${button("执行", "palette-run", "primary")}${button("返回", "palette-back")}</div>`;
+    const loading = p.case === "loading";
+    const itemsFor = category => p.case === `${category}-empty` || p.case === `${category}-error` || p.case === `${category}-unavailable` ? [] : category === "commands" ? paletteCommands : paletteSkills;
+    const labels = { commands: "命令", skills: "技能" };
+    const items = itemsFor(p.category);
+    const filtered = items.filter(item => `${item.name} ${item.description}`.toLowerCase().includes(p.query.trim().toLowerCase()));
+    const label = labels[p.category];
+    const error = p.case === `${p.category}-error` ? `${label}加载失败：模拟连接超时` : p.case === `${p.category}-unavailable` ? `这台电脑不支持${label}` : null;
+    return `<div class="palette-tabs" role="tablist" aria-label="命令与技能分类">${Object.entries(labels).map(([category, title]) => `<button type="button" role="tab" aria-label="${title}" aria-selected="${p.category === category}" data-action="palette-tab:${category}"><span>${title}</span>${loading ? "" : `<span class="palette-count">${itemsFor(category).length}</span>`}</button>`).join("")}</div><input type="search" class="selection-search" aria-label="筛选${label}" placeholder="筛选${label}" value="${escapeHtml(p.query)}" data-palette-search><p class="palette-description">${p.category === "commands" ? "直接执行当前会话操作" : "插入输入框，发送后调用"}</p><div class="palette-list" role="tabpanel" aria-label="${label}">${loading ? `<div class="palette-loading" role="status"><span class="spinner" aria-hidden="true"></span>正在加载${label}…</div>` : error ? `<div class="palette-empty" role="alert">${error}</div>` : filtered.length === 0 ? `<div class="palette-empty">没有匹配的${label}</div>` : filtered.map(item => sheetRow(`/${item.name}`, [item.description, item.attachments ? "暂不支持带附件" : item.commandConflict ? "与同名命令冲突" : item.modelInvocable === false ? "仅手动调用" : item.hint].filter(Boolean).join(" · "), `palette-select:${item.name}`, false, "", item.attachments === true || item.commandConflict === true)).join("")}</div>`;
   }
   const modelOptions = [
     { id: "codex", label: "openai / gpt-5.3-codex", description: "模拟模型 · 代码与工具任务", efforts: ["low", "medium", "high", "xhigh"] },
@@ -435,8 +467,8 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
         body = `<p class="sheet-copy">在下一个执行边界优先处理这条消息。</p><div class="form-actions">${button("排队发送", "send-queue", "primary")}${button("立即发送", "send-steer")}</div>`;
         break;
       case "command-picker":
-        title = "命令";
-        body = sheetRow("压缩会话", "", "preview-command:compact") + sheetRow("计划", "", "preview-command:plan");
+        title = s.palettePreview.pending ? `/${s.palettePreview.pending.name}` : "命令与技能";
+        body = paletteContent(s);
         break;
       case "commands":
         title = "快捷控制";
@@ -859,8 +891,26 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
       case "send-mode": if (attachments.canSend(s) && session.stateFor(s).busy) s.overlay = "send-mode"; break;
       case "send-queue": submitMessage(root, "queue"); return;
       case "send-steer": submitMessage(root, "steer"); return;
-      case "preview-command": s.overlay = null; notify(root, `已执行 /${value}（模拟）`); return;
-      case "command-picker": s.overlay = "command-picker"; break;
+      case "palette-tab": if (["commands", "skills"].includes(value)) s.palettePreview.category = value; break;
+      case "palette-select": {
+        const p = s.palettePreview;
+        const item = (p.category === "commands" ? paletteCommands : paletteSkills).find(item => item.name === value);
+        if (!item || item.attachments || item.commandConflict) return;
+        if (p.category === "skills") {
+          const gesture = new RegExp(`(^|\\s)/${item.name}(?=\\s|$)`);
+          if (!gesture.test(s.draft)) s.draft = s.draft.trim() ? `/${item.name} ${s.draft.trim()}` : `/${item.name} `;
+          s.overlay = null; render(root, true); root.querySelector("[data-draft]")?.focus(); return;
+        }
+        if (item.hint !== undefined) { p.pending = item; p.args = ""; break; }
+        s.overlay = null; notify(root, `已执行 /${item.name}（模拟）`); return;
+      }
+      case "palette-run": {
+        const p = s.palettePreview;
+        if (!p.pending) return;
+        s.overlay = null; notify(root, `已执行 /${p.pending.name}${p.args.trim() ? ` ${p.args.trim()}` : ""}（模拟）`); return;
+      }
+      case "palette-back": s.palettePreview.pending = null; s.palettePreview.args = ""; break;
+      case "command-picker": s.palettePreview = { ...s.palettePreview, category: "commands", query: "", pending: null, args: "" }; s.overlay = "command-picker"; break;
       case "menu": case "quick": case "commands": case "pair": case "settings": case "pending": s.overlay = kind; break;
       case "close": if (s.overlay === "session-queue") session.clearDraft(s); if (s.overlay === "goal") goals.clearDraft(s); s.overlay = null; s.metricsExpanded = false; s.pendingModelId = null; break;
       case "scope":
@@ -951,6 +1001,11 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
           root.querySelector("[data-phone-search]")?.focus();
           return;
         }
+        if (event.target.matches("[data-palette-search]")) {
+          s.palettePreview.query = event.target.value;
+          render(root, true); root.querySelector("[data-palette-search]")?.focus(); return;
+        }
+        if (event.target.matches("[data-palette-args]")) { s.palettePreview.args = event.target.value; return; }
         if (event.target.matches("[data-selection-search]")) {
           s.selectionQuery = event.target.value;
           render(root, true);
@@ -1002,14 +1057,19 @@ function previewRuntime(data, createActivityPreview, createAttachmentPreview, cr
     for (const [root, s] of phones) { s.goalPreview = goals.fresh({ goalCase: button.dataset.goalCase }); if (s.overlay === "goal") s.overlay = "goal"; render(root, true); }
     document.querySelectorAll("[data-goal-case]").forEach(choice => choice.setAttribute("aria-pressed", String(choice === button)));
   }));
+  document.querySelectorAll("[data-palette-case]").forEach(button => button.addEventListener("click", () => {
+    for (const [root, s] of phones) { s.palettePreview.case = button.dataset.paletteCase; s.palettePreview.pending = null; render(root, true); }
+    document.querySelectorAll("[data-palette-case]").forEach(choice => choice.setAttribute("aria-pressed", String(choice === button)));
+  }));
   mount();
 }
 
 function documentHtml(state, theme, single = false, route = null, overlay = null, scenario = {}) {
   const controls = `<div class="toolbar"><nav class="control-group" aria-label="切换模拟连接状态"><button data-state="connected">已连接</button><button data-state="handshaking">认证中（动效）</button><button data-state="offline">未连接</button><button data-state="empty">首次配对</button></nav><nav class="control-group" aria-label="切换预览主题"><button data-theme="both">深浅对照</button><button data-theme="dark">深色</button><button data-theme="light">浅色</button></nav></div>`;
   const sessionControls = route ? `<nav class="session-cases" aria-label="模拟队列场景"><span class="session-case-label">队列状态：</span>${[["running", "运行中"], ["idle", "空闲"], ["pending", "待确认"], ["mixed", "含附件"], ["read-only", "仅可查看"], ["unknown", "状态未知"], ["unsupported", "不支持"], ["failure", "请求失败"], ["empty", "空队列"], ["offline", "断线"]].map(([id, label]) => `<button type="button" data-session-case="${id}" aria-pressed="${id === (scenario.sessionCase ?? "running")}">${label}</button>`).join("")}<span class="session-case-label">任务：</span><button type="button" data-task-state="active">进行中</button><button type="button" data-task-state="complete">全部完成</button></nav>` : "";
+  const paletteControls = route ? `<nav class="session-cases" aria-label="模拟命令与技能目录"><span class="session-case-label">命令与技能：</span>${[["ready", "完整目录"], ["loading", "加载中"], ["commands-empty", "命令为空"], ["skills-empty", "技能为空"], ["commands-error", "命令失败"], ["skills-error", "技能失败"], ["commands-unavailable", "不支持命令"], ["skills-unavailable", "不支持技能"]].map(([id, label]) => `<button type="button" data-palette-case="${id}" aria-pressed="${id === "ready"}">${label}</button>`).join("")}</nav>` : "";
   const goalControls = scenario.goalCase ? `<nav class="session-cases" aria-label="模拟目标场景"><span class="session-case-label">目标状态：</span>${[["armed", "自动继续"], ["disarmed", "待恢复"], ["paused", "已暂停"], ["blocked", "受阻"], ["limit", "轮数耗尽"], ["complete", "已完成"], ["unknown", "执行状态未知"], ["legacy", "旧投影"], ["readonly", "仅可查看"], ["offline", "断线"], ["conflict", "版本冲突"], ["failure", "写入失败"], ["read-failure", "读取失败"], ["none", "无目标"]].map(([id,label]) => `<button type="button" data-goal-case="${id}" aria-pressed="${id === scenario.goalCase}">${label}</button>`).join("")}</nav>` : "";
-  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>当前页面逻辑重绘：任务清单、待发送队列、按来源管理手机授权、电脑与会话操作。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话与任务</a><a href="preview-queue.html">待发送队列</a><a href="preview-tasks.html">任务清单</a><a href="preview-goal.html">目标管理</a><a href="preview-device-control.html">手机能力与授权</a><a href="preview-local-assistant.html">本机助手</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}${sessionControls}${goalControls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
+  const body = single ? '<div class="single" data-phones></div>' : `<div class="page"><div class="page-head"><div><h1>DSH · 移动远程控制</h1><p>当前页面逻辑重绘：任务清单、待发送队列、按来源管理手机授权、电脑与会话操作。</p></div><span class="tag">模拟数据 · HTML 预览</span></div><nav class="preview-links" aria-label="预览场景"><a href="preview.html">控制页</a><a href="preview-chat.html">会话与任务</a><a href="preview-queue.html">待发送队列</a><a href="preview-tasks.html">任务清单</a><a href="preview-goal.html">目标管理</a><a href="preview-device-control.html">手机能力与授权</a><a href="preview-local-assistant.html">本机助手</a><a href="preview-attachments.html">附件选择</a><a href="preview-activity.html">会话活动</a><a href="preview-settings.html">设置</a></nav>${controls}${sessionControls}${paletteControls}${goalControls}<div class="previews" data-phones></div><p class="footnote">按 App 共用配色与同一份品牌资源重画的交互示意，非 Android 原生截图。<br>设备、工作区、模型、预设、权限、指标与消息均为模拟，不会连接电脑、修改权限或访问文件。</p></div>`;
   const data = JSON.stringify({ appVersion: APP_VERSION_FALLBACK, palettes: CODEX_COLORS, state, theme, route, overlay, scenario, brand: BRAND_DATA, avatars: AVATAR_STATES, avatarRules: AVATAR_RULES, assets: ASSET_URLS, chatFixtures: buildChatFixtures(), permissionRows: permissionPresetRows(["read-only", "workspace-write", "danger-full-access", "auto"].map((id) => ({ id }))), permissionConfirmations: Object.fromEntries(["read-only", "workspace-write", "danger-full-access", "auto"].map((id) => [id, permissionPresetConfirmation(id)])) });
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH · 移动远程控制预览</title><style>${css}</style></head><body>${body}<script>(${previewRuntime.toString()})(${data},${createActivityPreview.toString()},${createAttachmentPreview.toString()},${createChatPreview.toString()},${createSessionPreview.toString()},${createDeviceControlPreview.toString()},${createGoalPreview.toString()});</script></body></html>`;
 }

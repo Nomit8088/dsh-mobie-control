@@ -10,7 +10,9 @@
 | --- | --- | --- |
 | LAN TLS、扫码/手填配对、绑定及吊销 | bridge + App | 已实现；[插件指南](../bridge/development.md) |
 | 公网中继、主机在线状态、设备 session 与授权同步 | Gateway + bridge + App | 已实现；[网关指南](../gateway/operations.md)；真机网络恢复需目标环境验收 |
+| 电脑管理、拖拽排序与快捷列表显示偏好 | App | 已实现；[电脑管理](../app/usage.md#电脑管理)；偏好仅在本机保存，隐藏不影响配对/连接/通知；实际拖拽与重启恢复待新 APK 验收 |
 | 会话创建、流式、历史分页、发送/停止 | bridge + App | 已实现；[App 使用](../app/usage.md) |
+| 本地新会话草稿、首次发送创建与历史空白过滤 | App + bridge | 已实现；[草稿生命周期](../app/development.md)、[列表口径](protocol.md)；两端需更新，真机/实际宿主验收另做 |
 | 工作区选择、分页会话列表、归档、置顶、排序 | bridge + App | 已实现；[分页记录](../archive/handoff/2026-10-26-session-list-scaling.md) |
 | 跨工作区运行中 / 待审批提示 | bridge + App | 已实现；[活动记录](../archive/handoff/2026-10-26-workspace-activity.md) |
 | 审批、提问与多端结果对账 | bridge + App | 已实现；回答受理和持久结算分别展示 |
@@ -22,6 +24,7 @@
 | 模型、推理强度、权限及 Agent 预设选择 | bridge + App | 已实现；按宿主清单与能力开放 |
 | 子代理历史、后台 job 输出与请求停止 | bridge + App | 已实现；[会话活动记录](../archive/handoff/2026-10-21-session-activity.md) |
 | 图片 / 文件附件上传 | bridge + App | 已实现；[附件记录](../archive/handoff/2026-10-21-attachments.md) |
+| 已发送图片缩略图/大图和文件类型卡片 | App + bridge | 已实现；[使用说明](../app/usage.md#附件与交付物)；图片经可选 `session/attachment` 有界读取及摘要校验，需新版 bridge 和新 App，实际宿主/Android 待验收 |
 | 主机 present 交付物读取、缓存与预览 | bridge + App | 已实现；[App 使用](../app/usage.md)；HTML/Markdown/代码/图片/PDF/表格离线渲染，Office 经可选主机转换；Android WebView 与真实宿主转换待验收 |
 | 本地助手、模型适配与账户授权流程 | App | 已实现；[本地助手与控制](../app/device-control.md)；真人账号推理与设备生命周期另验 |
 | 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；系统/ROM 实机矩阵待验 |
@@ -38,7 +41,10 @@
 | 首期通知与后台连接的小米 15 验收 | App / bridge | 真实 APK 验证通知/渠道权限、冷启动点击、跨电脑与延迟连接导航、快捷处理与多端竞争、长期锁屏/Doze/切网、手动暂停持久化、控制提示及本地停止；不把 JS 导出或单元测试当作已安装/实达证据 |
 | Gateway 网络恢复及发布管理 | Gateway / App | 目标部署验证 uplink 恢复、吊销传播、隧道上传/激活与手机更新整链路 |
 | 文件预览 Android/宿主链路 | App / bridge | 新 APK 验证 WebView 静态/交互隔离、离线 PDF Worker/字体/文字层、图片缩放、表格内存、关联资源失败、跨电脑/重连/取消；实际 DSH Office 服务转换及缺字体提示；浏览器回归不能代替设备结果 |
+| 会话图片与文件卡片 | App / bridge | 新 APK 与新版 bridge 验证新发送/重进会话/历史分页缩略图、断网失败重试、全屏返回、深浅主题/窄屏、跨电脑/重连隔离及长列表内存；旧 bridge 降级为元数据 |
 | 最新会话队列与导航 | App / bridge | 真实宿主忙态队列、返回导航及窄屏交互验收 |
+| 电脑管理拖拽与显示 | App | 新 APK 验证手柄长按、变行高/长列表边缘滚动、隐藏当前/全部电脑、重启恢复顺序与开关、首页及侧边栏只切换/重连且管理页可进详情 |
+| 本地草稿与首次发送 | App / bridge | 新 APK 与新版 bridge 验证连续新建返回不增加会话、首次发送及配置/订阅失败重试、在途返回/切电脑/断网和历史空白计数；仅单元与 JS 导出不代表手机已更新 |
 
 历史报告中的 PASS、失败与 skip 仅保留为原基线证据，发布时重跑本模块检查并记录本次结果。
 

@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { createAppStore } from "../src/store/store.ts";
 import { createFakeDeps, makeFakeHost, makeFakeSession } from "../src/store/fake-client.ts";
 
+const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 function workspace(workspaceId, title) {
@@ -268,6 +269,149 @@ test("an absent pin set stays absent: the phone must not fabricate an empty one"
 // ---------------------------------------------------------------------------
 // Reorder (诉求 4, 长按拖拽)
 // ---------------------------------------------------------------------------
+
+test("reorder retires a shared old page read before fetching the saved order", async () => {
+  const { deps, state } = await fixture({ sessions: ["a", "b", "c"].map((sessionId) => makeFakeSession({ sessionId, workspaceId: "w1" })) });
+  const gate = deferred();
+  const read = deps.client.refreshSessionPage.bind(deps.client);
+  const invalidate = deps.client.invalidateSessionLists.bind(deps.client);
+  const reads = new Map();
+  let epoch = 0;
+  let rawReads = 0;
+  deps.client.invalidateSessionLists = () => { epoch++; reads.clear(); invalidate(); };
+  deps.client.refreshSessionPage = (options) => {
+    const key = JSON.stringify([epoch, options]);
+    if (reads.has(key)) return reads.get(key);
+    const result = read(options);
+    const pending = (++rawReads === 1 ? result.then(async (value) => { await gate.promise; return value; }) : result)
+      .finally(() => { if (reads.get(key) === pending) reads.delete(key); });
+    reads.set(key, pending);
+    return pending;
+  };
+  try {
+    const old = state().refreshSessions();
+    await tick();
+    const reordered = state().reorderSession("c", "a");
+    await tick();
+    gate.resolve();
+    assert.equal(await reordered, true);
+    await old;
+    assert.equal(rawReads, 2, "post-save refresh must not reuse AppClient's old in-flight promise");
+    assert.deepEqual(sessionIds(state()), ["c", "a", "b"]);
+    assert.equal(deps.client.calls.filter((call) => call.method === "invalidateSessionLists").length, 1);
+    const freshGate = deferred();
+    deps.client.refreshSessionPage = async (options) => { await freshGate.promise; return read(options); };
+    const cached = state().refreshSessions();
+    assert.deepEqual(sessionIds(state()), ["c", "a", "b"], "cache must retain the saved order");
+    freshGate.resolve();
+    await cached;
+  } finally { gate.resolve(); state().dispose(); }
+});
+
+test("reorder rebuilds the previously loaded 100 of 113 rows and retires a held old continuation", async () => {
+  const { deps, state } = await fixture({ sessions: Array.from({ length: 113 }, (_, index) => makeFakeSession({ sessionId: `s${index}`, workspaceId: "w1" })) });
+  const gate = deferred();
+  const read = deps.client.refreshSessionPage.bind(deps.client);
+  let hold = true;
+  try {
+    assert.equal(state().sessions.length, 50);
+    await state().loadMoreSessions();
+    assert.equal(state().sessions.length, 100);
+    deps.client.refreshSessionPage = async (options) => {
+      const result = await read(options);
+      if (hold && options.cursor === "100") { hold = false; await gate.promise; }
+      return result;
+    };
+    const oldContinuation = state().loadMoreSessions();
+    await tick();
+    assert.equal(state().sessionsLoadingMore, true);
+    assert.equal(await state().reorderSession("s80", "s0"), true);
+    assert.equal(state().sessions.length, 100, "save must not collapse the loaded list to the first 50");
+    assert.equal(state().sessionsTotal, 113);
+    assert.equal(state().sessions[0].sessionId, "s80");
+    assert.equal(state().sessionsHasMore, true);
+    assert.equal(state().sessionsNextCursor, "100");
+    assert.equal(state().sessionsLoadingMore, false);
+    const saved = sessionIds(state());
+    gate.resolve();
+    await oldContinuation;
+    assert.deepEqual(sessionIds(state()), saved, "late old continuation cannot append to the rebuilt snapshot");
+  } finally { gate.resolve(); state().dispose(); }
+});
+
+test("reorder stops restoring loaded pages when a continuation fails or adds no rows", async () => {
+  for (const failure of [false, true]) {
+    const { deps, state } = await fixture({ sessions: Array.from({ length: 113 }, (_, index) => makeFakeSession({ sessionId: `s${index}`, workspaceId: "w1" })) });
+    const read = deps.client.refreshSessionPage.bind(deps.client);
+    let continuations = 0;
+    try {
+      await state().loadMoreSessions();
+      deps.client.refreshSessionPage = async (options) => {
+        if (options.cursor === undefined) return read(options);
+        continuations++;
+        if (failure || continuations > 1) throw new Error("continuation unavailable");
+        return { items: [], total: 113, hasMore: true, nextCursor: "different-cursor" };
+      };
+      assert.equal(await state().reorderSession("s80", "s0"), true, "the reorder was saved even if reloading more rows fails");
+      assert.equal(continuations, 1, "no-progress continuation must not cause repeated reads");
+      assert.equal(state().sessions.length, 50);
+      assert.equal(state().sessionsLoadingMore, false);
+      if (failure) assert.match(state().sessionsError, /continuation unavailable/);
+    } finally { state().dispose(); }
+  }
+});
+
+test("late reorder completions never invalidate or refresh a different host, binding, generation or list scope", async () => {
+  for (const change of ["host", "binding", "generation", "workspace", "archive", "query"]) {
+    for (const fail of [false, true]) {
+      const { deps, store, state } = await fixture({ hosts: [makeFakeHost(), makeFakeHost({ hostId: "host-b", bindingId: "binding-b" })] });
+      const gate = deferred();
+      deps.client.reorderSession = () => gate.promise;
+      try {
+        const waiting = state().reorderSession("s_plain");
+        if (change === "host") await state().selectHost("host-b");
+        else if (change === "binding") store.setState({ hosts: state().hosts.map((row) => ({ ...row, binding: { ...row.binding, bindingId: "new-binding" } })) });
+        else if (change === "generation") deps.client.emitPhase({ ...state().phase, generation: state().phase.generation + 1 });
+        else if (change === "workspace") { state().selectWorkspace("w2"); await state().refreshSessions(); }
+        else if (change === "archive") await state().setArchivedFilter("only");
+        else await state().searchSessions("other");
+        await tick();
+        const snapshot = { rows: sessionIds(state()), total: state().sessionsTotal, toast: state().toast };
+        const before = deps.client.calls.length;
+        if (fail) gate.reject(new Error("old host failed"));
+        else gate.resolve({ workspaceId: "w1", sessionIds: ["s_plain"] });
+        assert.equal(await waiting, false, `${change}, failure=${fail}`);
+        assert.deepEqual(sessionIds(state()), snapshot.rows, change);
+        assert.equal(state().sessionsTotal, snapshot.total, change);
+        assert.deepEqual(state().toast, snapshot.toast, "a late old-scope failure cannot toast on the new scope");
+        assert.equal(deps.client.calls.length, before, "old-scope completion cannot invalidate or refresh the current client");
+      } finally { gate.resolve(); state().dispose(); }
+    }
+  }
+});
+
+test("reorder sends no continuation after the user switches workspaces during the rebuilt first page", async () => {
+  const { deps, state } = await fixture({ sessions: Array.from({ length: 113 }, (_, index) => makeFakeSession({ sessionId: `s${index}`, workspaceId: "w1" })).concat(makeFakeSession({ sessionId: "other", workspaceId: "w2" })) });
+  const gate = deferred();
+  const read = deps.client.refreshSessionPage.bind(deps.client);
+  try {
+    await state().loadMoreSessions();
+    deps.client.refreshSessionPage = async (options) => {
+      const result = await read(options);
+      if (options.workspaceId === "w1" && options.cursor === undefined) await gate.promise;
+      return result;
+    };
+    const waiting = state().reorderSession("s80", "s0");
+    await tick();
+    state().selectWorkspace("w2");
+    await state().refreshSessions();
+    const before = deps.client.calls.length;
+    gate.resolve();
+    assert.equal(await waiting, false);
+    assert.deepEqual(sessionIds(state()), ["other"]);
+    assert.equal(deps.client.calls.length, before, "the old loaded count cannot page the newly selected workspace");
+  } finally { gate.resolve(); state().dispose(); }
+});
 
 test("reorderSession sends beforeSessionId and re-reads the authoritative order", async () => {
   const { deps, state } = await fixture();

@@ -13,3 +13,4 @@ export * from "./methods.ts";
 export * from "./activity.ts";
 export * from "./device-control.ts";
 export * from "./notifications.ts";
+export * from "./session-attachment.ts";

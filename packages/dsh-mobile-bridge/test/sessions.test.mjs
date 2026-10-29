@@ -74,6 +74,51 @@ function serviceWithFrames(frames) {
   return new SessionService(controller, {});
 }
 
+test("a newly created hidden blank session can be subscribed and becomes visible after its first prompt", async (t) => {
+  const rows = [];
+  const follows = [];
+  let startTurn;
+  const turn = new Promise((resolve) => { startTurn = resolve; });
+  const service = new SessionService({
+    create: async () => {
+      rows.push({ sessionId: "created", blank: true });
+      return { sessionId: "created" };
+    },
+    list: async () => ({ items: rows }),
+    follow(request) {
+      follows.push(request.address.sessionId);
+      return (async function* () {
+        yield { type: "snapshot", cursor: 0, records: [], hasMore: false, projections: {} };
+        await turn;
+        yield { type: "event", event: { type: "turn/start", seq: 1, time: 1, data: {} } };
+        await new Promise(() => undefined);
+      })();
+    },
+    prompt: async (request) => {
+      assert.equal(request.sessionId, "created");
+      return { accepted: true };
+    },
+  }, {});
+  t.after(() => service.dispose());
+  const created = await service.create({});
+  assert.equal(created.sessionId, "created");
+  assert.deepEqual((await service.list()).items, []);
+  assert.equal((await service.listPage()).total, 0);
+  const target = sink();
+  const opened = await service.subscribe(target, { sessionId: created.sessionId });
+  assert.ok(opened.subId);
+  assert.deepEqual(opened.snapshot.records, []);
+  assert.deepEqual(follows, [created.sessionId], "subscribe does not require list membership");
+  await service.prompt({ sessionId: created.sessionId, requestId: "first", mode: "queue", content: [{ type: "text", text: "hello" }] });
+  assert.deepEqual((await service.list()).items, [], "an accepted prompt may not have started its first turn yet");
+  rows[0] = { ...rows[0], blank: false };
+  startTurn();
+  await new Promise(setImmediate);
+  assert.equal(target.frames.some((frame) => frame.t === "event" && frame.event.type === "turn/start"), true);
+  assert.deepEqual((await service.list()).items.map((item) => item.sessionId), [created.sessionId]);
+  assert.equal((await service.listPage()).total, 1);
+});
+
 test("upstream seq gap ends the subscription with sub_end resync-required", async () => {
   const target = sink();
   const service = serviceWithFrames([

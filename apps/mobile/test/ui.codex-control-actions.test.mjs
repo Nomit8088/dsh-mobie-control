@@ -67,6 +67,38 @@ test('creation failure never sends a prompt', async () => {
   assert.deepEqual(calls, []);
 });
 
+test('home input opens a local draft and defers host creation to first send', async () => {
+  const { actions, calls } = fixture({}, {
+    activeSessionId: null, routeName: 'draft', localDraft: { id: 'draft-new', hostId: 'host-1' },
+  });
+  assert.equal(await sendNewThreadCommand('  new task  ', actions), 'sent');
+  assert.deepEqual(calls, [['create'], ['send', null, 'new task', 'queue']]);
+});
+
+test('a stale draft, another host draft, or a new connection never receives the home prompt', async () => {
+  for (const after of [
+    { activeSessionId: null, routeName: 'draft', localDraft: { id: 'draft-old', hostId: 'host-1' } },
+    { activeSessionId: null, routeName: 'draft', localDraft: { id: 'draft-new', hostId: 'host-2' } },
+    { activeSessionId: null, routeName: 'draft', localDraft: null },
+    { phase: { kind: 'ready', generation: 2, hostBootId: 'b', since: 0 } },
+  ]) {
+    const { actions, calls } = fixture({ localDraft: { id: 'draft-old', hostId: 'host-1' } }, after);
+    assert.equal(await sendNewThreadCommand('task', actions), 'open_failed');
+    assert.deepEqual(calls, [['create']]);
+  }
+});
+
+test('attachments-only home prompts reach the local draft unchanged', async () => {
+  const { actions } = fixture({}, {
+    activeSessionId: null, routeName: 'draft', localDraft: { id: 'draft-new', hostId: 'host-1' },
+  });
+  const attachments = [{ localId: 'a1', kind: 'file', name: 'notes.txt', byteLength: 4, uri: 'file:///notes.txt' }];
+  const sent = [];
+  actions.sendChatMessage = async (...args) => { sent.push(args); return true; };
+  assert.equal(await sendNewThreadCommand('', actions, attachments), 'sent');
+  assert.deepEqual(sent, [['', 'queue', attachments]]);
+});
+
 test('send failure is reported without automatically creating or retrying again', async () => {
   const { actions, calls } = fixture();
   actions.sendChatMessage = async () => { calls.push(['failed-send']); return false; };

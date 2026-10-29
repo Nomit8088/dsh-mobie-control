@@ -139,11 +139,11 @@ export function DshWorkspaceBar() {
 }
 
 type ConfigSheet = { scope: ModelSelectionScope } & (
-  { kind: "model" | "permission" } | { kind: "reasoning"; model: ControlModelOption }
+  { kind: "model" | "permission" | "preset" } | { kind: "reasoning"; model: ControlModelOption }
 );
 
 /** Model and thinking effort are chosen together for current and new sessions. */
-export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
+export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "session"; showPreset?: boolean }) {
   const colors = useCodexColors();
   const store = useAppStoreApi();
   const state = useAppStore((value) => value);
@@ -152,8 +152,13 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
   const generation = state.phase.kind === "ready" ? state.phase.generation : null;
   const catalog = state.controlCatalog;
   const settings = mode === "session" ? state.sessionSettings : null;
-  const model = mode === "new" ? state.createModel : settings?.model;
-  const permission = mode === "new" ? state.createPermission : settings?.permission;
+  const draftSelection = mode === "new" && state.routes.at(-1)?.name === "draft" ? state.localDraft?.selection : undefined;
+  const draftLocked = draftSelection !== undefined;
+  const presetId = draftLocked ? draftSelection.preset : state.createPreset;
+  const presetLabel = catalog?.presets.find((item) => item.id === presetId)?.label ?? presetId ?? "电脑默认";
+  const presetLocked = mode !== "new" || draftLocked;
+  const model = mode === "new" ? draftLocked ? draftSelection.model : state.createModel : settings?.model;
+  const permission = mode === "new" ? draftLocked ? draftSelection.permission : state.createPermission : settings?.permission;
   const modelOption = catalog?.models.find((item) => sameModel(item, model));
   const modelLabel = modelOption?.label ?? model?.model ?? (mode === "new" ? "电脑默认" : "未提供");
   const effortLabel = modelEffortLabel(model);
@@ -163,22 +168,26 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
   const permissionLabel = permission === undefined
     ? (mode === "new" ? "电脑默认" : "未提供")
     : permissionPresetLabel(permission, permissionHost?.label);
-  const busy = state.controlsLoading || state.controlsSaving || state.creatingSession || state.sending;
+  const busy = state.controlsLoading || state.controlsSaving || state.creatingSession || state.sending || draftLocked;
   const blockedSession = mode === "session" && (settings === null || settings.sessionId !== state.activeSessionId || settings.running);
   // Scope is captured when opening, rather than taken from a later render's store.
   const scopeMatches = sheet !== null && sheet.scope.hostId === state.currentHostId &&
-    sheet.scope.generation === generation && sheet.scope.sessionId === state.activeSessionId && sheet.scope.mode === mode;
+    sheet.scope.generation === generation && sheet.scope.sessionId === state.activeSessionId && sheet.scope.mode === mode &&
+    (sheet.scope.draftId === undefined || state.localDraft?.id === sheet.scope.draftId) &&
+    (sheet.scope.bindingId === undefined || state.hosts.find((row) => row.binding.hostId === state.currentHostId)?.binding.bindingId === sheet.scope.bindingId);
   useEffect(() => {
     if (!online) return;
     void state.refreshControlCatalog();
     if (mode === "session") void state.refreshSessionSettings();
   }, [online, generation, state.currentHostId, state.activeSessionId, mode]);
-  useEffect(() => setSheet(null), [state.currentHostId, generation, state.activeSessionId, mode]);
+  useEffect(() => setSheet(null), [state.currentHostId, generation, state.activeSessionId, mode, draftLocked]);
 
-  function open(kind: "model" | "permission"): void {
+  function open(kind: "model" | "permission" | "preset"): void {
     const current = store.getState();
-    if (current.phase.kind !== "ready") return;
-    setSheet({ kind, scope: { hostId: current.currentHostId, generation: current.phase.generation, sessionId: current.activeSessionId, mode } });
+    if (current.phase.kind !== "ready" || draftLocked) return;
+    setSheet({ kind, scope: { hostId: current.currentHostId, generation: current.phase.generation, sessionId: current.activeSessionId, mode,
+      ...(current.localDraft === null ? {} : { draftId: current.localDraft.id }),
+      bindingId: current.hosts.find((row) => row.binding.hostId === current.currentHostId)?.binding.bindingId } });
   }
   function close(completed: ConfigSheet): void {
     setSheet((current) => current === completed ? null : current);
@@ -223,6 +232,11 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
     const disabled = !pendingModel || !catalog?.canSelectModel || blockedSession;
     options = [{ id: "default", label: "模型默认", description: "使用电脑端为该模型配置的默认强度", selected: selectedEffort === undefined, disabled },
       ...[...new Set(pendingModel?.reasoningEfforts ?? [])].map((effort) => ({ id: `effort:${effort}`, label: effort, selected: effort === selectedEffort, disabled }))];
+  } else if (sheet?.kind === "preset") {
+    title = "选择 Agent 预设";
+    options = [{ id: "default", label: "跟随电脑默认", selected: state.createPreset === undefined, disabled: presetLocked },
+      ...(catalog?.presets ?? []).map((item) => ({ id: `preset:${item.id}`, label: item.label || item.id,
+        description: item.description, selected: state.createPreset === item.id, disabled: presetLocked || !catalog?.canSelectPreset }))];
   }
   // Permission copy always comes from the localized preset table (the Host name
   // wins only when it is genuinely customised); the sheet is the DSH-style picker
@@ -240,6 +254,7 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
   const permissionSubtitle = `${subtitle} 每一档决定电脑上的文件访问范围与需要你确认的方式。`;
   async function selectPermission(id: string, opened: ConfigSheet): Promise<void> {
     if (id === "default" && mode === "new") {
+      if (!canApplyConfig(store.getState(), opened.scope)) return;
       store.getState().setCreatePermission(undefined); close(opened); return;
     }
     const hostOption = store.getState().controlCatalog?.permissions.find((item) => item.id === id);
@@ -260,7 +275,17 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
   async function select(id: string): Promise<void> {
     const opened = sheet;
     if (!opened || !canApplyConfig(store.getState(), opened.scope)) return;
-    if (opened.kind === "model") {
+    if (opened.kind === "preset") {
+      const current = store.getState();
+      if (mode !== "new" || current.localDraft?.sessionId !== undefined) return;
+      if (id === "default") current.setCreatePreset(undefined);
+      else {
+        const presetId = id.startsWith("preset:") ? id.slice("preset:".length) : undefined;
+        if (!current.controlCatalog?.canSelectPreset || !current.controlCatalog.presets.some((item) => item.id === presetId)) return;
+        current.setCreatePreset(presetId);
+      }
+      close(opened);
+    } else if (opened.kind === "model") {
       if (id === "default") { await commitModel(opened, undefined); return; }
       const current = store.getState();
       const item = current.controlCatalog?.models.find((option) => `model:${option.id}` === id);
@@ -273,11 +298,15 @@ export function DshSessionConfig({ mode }: { mode: "new" | "session" }) {
     }
   }
   return <>
-    <DshConfigBar compact items={[
+    {draftLocked ? <Text style={text(metrics.font.micro, { color: colors.textTertiary, paddingHorizontal: metrics.space.lg })}>本次发送的配置已确定，进入会话后可调整。</Text> : null}
+    <DshConfigBar compact={!showPreset} items={[
       { key: "model", label: `模型 · ${modelLabel}${model ? ` · ${effortLabel}` : ""}`, compactLabel: modelLabel, accessibilityLabel: `当前模型：${modelLabel}，思考强度：${model ? effortLabel : "跟随电脑默认"}，选择模型和思考强度`, disabled: !online || busy, onPress: () => open("model") },
       { key: "permission", label: `权限 · ${permissionLabel}`, compactLabel: permissionLabel,
         icon: permissionPresetIcon(permissionPresetRows(catalog?.permissions).find((row) => row.id === permission)?.glyph, colors.textSecondary) ?? <InfoIcon size={16} color={colors.textSecondary} />,
         accessibilityLabel: `当前权限：${permissionLabel}，选择权限`, disabled: !online || busy, onPress: () => open("permission") },
+      ...(showPreset && mode === "new" ? [{ key: "preset", label: `预设 · ${presetLabel}`, compactLabel: presetLabel,
+        accessibilityLabel: `新会话 Agent 预设：${presetLabel}，选择预设`, disabled: !online || busy || presetLocked,
+        onPress: () => open("preset") }] : []),
     ]} />
     <NativeSelectSheet visible={permissionVisible} title="选择权限" subtitle={permissionSubtitle}
       rows={permissionRows} busy={busy} error={commonError} onClose={() => setSheet(null)} onSelect={(id) => { void select(id); }}

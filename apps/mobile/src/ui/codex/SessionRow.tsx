@@ -11,7 +11,7 @@
  * The card meta line is relative time only — the working directory was removed
  * (诉求 5) but stays searchable through `filterSessions`.
  */
-import { useRef, useState } from "react";
+import { useRef } from "react";
 import { Animated, Text, View, type StyleProp, type ViewStyle } from "react-native";
 
 import type { SessionSummary } from "@dsh-mobile/protocol";
@@ -63,6 +63,9 @@ export function SessionRow({
   rowCount = 1,
   isPinned = false,
   dragY,
+  scopeKey,
+  resolveTarget,
+  dragHint,
   style,
 }: {
   session: SessionSummary;
@@ -81,8 +84,8 @@ export function SessionRow({
   draggable?: boolean;
   /** The active drag, whichever row owns it. */
   drag?: SessionDragSession | null;
-  onDragStart?: (sessionId: string, anchorIndex: number, rowStep: number) => void;
-  onDragMove?: (deltaY: number, targetIndex: number) => void;
+  onDragStart?: (sessionId: string, anchorIndex: number, rowStep: number, pageY?: number) => void;
+  onDragMove?: (deltaY: number, targetIndex: number, pageY?: number) => void;
   onDragEnd?: (targetIndex: number, anchorIndex: number) => void;
   /** Reports the row's rendered pitch so the screen can turn pixels into slots. */
   onRowFrame?: (sessionId: string, frame: { height: number }) => void;
@@ -93,6 +96,9 @@ export function SessionRow({
   isPinned?: boolean;
   /** Shared animated value that follows the finger during a drag. */
   dragY?: Animated.Value;
+  scopeKey?: string;
+  resolveTarget?: (deltaY: number) => number;
+  dragHint?: string;
   style?: StyleProp<ViewStyle>;
 }) {
   const colors = useCodexColors();
@@ -100,7 +106,6 @@ export function SessionRow({
   // Read from the row itself, never from the active filter mode: a stale row left
   // behind by a failed filter switch must still show as archived (T5-F2).
   const archived = isArchivedSession(session);
-  const [height, setHeight] = useState(DEFAULT_SESSION_ROW_STEP);
   /** Latest measured pitch, read by the responder (state is a render too late). */
   const stepRef = useRef(DEFAULT_SESSION_ROW_STEP);
 
@@ -109,21 +114,22 @@ export function SessionRow({
   const shift = (() => {
     if (drag === null || dragging) return 0;
     if (drag.targetIndex > drag.anchorIndex) {
-      return index > drag.anchorIndex && index <= drag.targetIndex ? -height : 0;
+      return index > drag.anchorIndex && index <= drag.targetIndex ? -drag.rowStep : 0;
     }
     if (drag.targetIndex < drag.anchorIndex) {
-      return index >= drag.targetIndex && index < drag.anchorIndex ? height : 0;
+      return index >= drag.targetIndex && index < drag.anchorIndex ? drag.rowStep : 0;
     }
     return 0;
   })();
 
   /** Drop slot for a pixel displacement, clamped to this group (handoff §4.4). */
   function targetSlotFor(deltaY: number): number {
-    return dropTargetIndex(index, Math.round(deltaY / Math.max(1, stepRef.current)), rowCount);
+    return resolveTarget?.(deltaY) ?? dropTargetIndex(index, Math.round(deltaY / Math.max(1, stepRef.current)), rowCount);
   }
 
   const { gripProps, pressed: gripPressed } = useLongPressDrag({
     draggable,
+    scopeKey,
     rowId: session.sessionId,
     index,
     getRowStep: () => stepRef.current,
@@ -147,7 +153,7 @@ export function SessionRow({
     <View
       {...gripProps}
       accessibilityLabel={`会话操作：${sessionTitle(session)}`}
-      accessibilityHint={draggable ? "点击打开会话菜单，长按并拖动可调整顺序" : "点击打开会话菜单；搜索或宿主不支持时不能拖动排序"}
+      accessibilityHint={dragHint ?? (draggable ? "点击打开会话菜单，长按并拖动可调整顺序" : "点击打开会话菜单；搜索或宿主不支持时不能拖动排序")}
       style={{
         width: 44,
         minHeight: 44,
@@ -166,7 +172,6 @@ export function SessionRow({
       onLayout={(event) => {
         const next = event.nativeEvent.layout;
         stepRef.current = next.height;
-        setHeight(next.height);
         onRowFrame?.(session.sessionId, { height: next.height });
       }}
       style={[

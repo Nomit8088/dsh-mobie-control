@@ -337,3 +337,40 @@ test("sendContent: sends the exact content array with a stable requestId", async
   assert.deepEqual(harness.bridge.reqsFor("session/send")[1].args.content, [{ type: "text", text: "纯文本" }]);
   await harness.client.disconnect();
 });
+
+const durableImageId = "sha256:" + "a".repeat(64);
+const imageWindow = { attachmentId: durableImageId, mediaType: "image/png", width: 1, height: 1, bytes: 1, offset: 0, length: 1, data: "AQ==", eof: true };
+
+test("sessionAttachment gates old hosts without dispatching an unsupported RPC", async () => {
+  const harness = await makeApp({ caps: BRIDGE_CAPABILITIES.filter(cap => cap !== "session/attachment") });
+  try {
+    await assert.rejects(harness.client.sessionAttachment({ sessionId: "s_1", attachmentId: durableImageId }));
+    assert.equal(harness.bridge.reqsFor("session/attachment").length, 0);
+  } finally { await harness.client.disconnect(); }
+});
+
+test("sessionAttachment uses the authenticated session ref and validates args/response", async () => {
+  const harness = await makeApp();
+  try {
+    harness.bridge.on("session/attachment", () => imageWindow);
+    const args = { sessionId: "s_1", attachmentId: durableImageId, offset: 0, length: 1 };
+    assert.deepEqual(await harness.client.sessionAttachment(args), imageWindow);
+    assert.deepEqual(harness.bridge.reqsFor("session/attachment")[0].args, args);
+    await assert.rejects(harness.client.sessionAttachment({ ...args, attachmentId: "file:///secret" }));
+    assert.equal(harness.bridge.reqsFor("session/attachment").length, 1);
+    harness.bridge.on("session/attachment", () => ({ ...imageWindow, mediaType: "image/svg+xml" }));
+    await assert.rejects(harness.client.sessionAttachment(args));
+  } finally { await harness.client.disconnect(); }
+});
+
+test("sessionAttachment discards a reply when the connection is replaced", async () => {
+  const harness = await makeApp();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  harness.bridge.on("session/attachment", async () => { await held; return imageWindow; });
+  const result = harness.client.sessionAttachment({ sessionId: "s_1", attachmentId: durableImageId });
+  const rejected = assert.rejects(result);
+  await waitUntil(() => harness.bridge.reqsFor("session/attachment").length === 1);
+  await harness.client.disconnect(); release();
+  await rejected;
+});

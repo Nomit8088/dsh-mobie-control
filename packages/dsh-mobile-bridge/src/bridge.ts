@@ -14,6 +14,8 @@ import { encodePairingUri } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
 import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDATE } from "@dsh-mobile/protocol";
+import { CAP_SESSION_ATTACHMENT, parseSessionAttachmentArgs } from "@dsh-mobile/protocol";
+import { SessionAttachmentService } from "./session-attachment.ts";
 import { NotificationService } from "./notifications.ts";
 import { CAP_NOTIFICATION_SUBSCRIBE, parseNotificationSubscribeArgs } from "@dsh-mobile/protocol";
 import { GoalService } from "./goals.ts";
@@ -380,6 +382,7 @@ export function preExecuteAdapter(
 }
 
 export class Bridge {
+  private readonly sessionAttachments: SessionAttachmentService;
   private readonly activity: ActivityService;
   private readonly goals: GoalService;
   private readonly ctx: BridgeContext;
@@ -426,6 +429,7 @@ export class Bridge {
     // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
     // every read below is a plain value. See plainBridgeConfig().
     this.config = plainBridgeConfig(config);
+    this.sessionAttachments = new SessionAttachmentService(ctx.sessionController, this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes);
     this.activity = new ActivityService(ctx.sessionController, {
       getService: (name) => this.optionalService(name),
       ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
@@ -784,6 +788,7 @@ export class Bridge {
           sessions.closeConnection(connection.id);
           this.files?.releaseConnection(connection.id);
           this.filePreviews?.releaseConnection(connection.id);
+          this.sessionAttachments.releaseConnection(connection.id);
           this.deviceTools?.clearConnection(connection.id);
           this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
         },
@@ -1182,6 +1187,18 @@ export class Bridge {
             )),
           );
         }
+        case "session/attachment": {
+          if (!this.sessionAttachments.available) throw new BridgeError("session/attachment-unavailable");
+          const generation = connection.generation;
+          const context = this.previewContext(connection, CAP_SESSION_ATTACHMENT);
+          const authorize = () => {
+            context.authorize();
+            if (connection.generation !== generation || connection.deviceId !== context.scope.deviceId || connection.bindingId !== context.scope.bindingId) {
+              throw new BridgeError("protocol/not-authenticated");
+            }
+          };
+          return makeResOk(id, await this.sessionAttachments.read({ ...context, generation, requestId: id, authorize }, parseSessionAttachmentArgs(args)));
+        }
         case "session/history": {
           const throughSeq = optionalNumber(args, "throughSeq");
           if (throughSeq === undefined) throw new BridgeError("protocol/args-invalid", "throughSeq is required");
@@ -1405,6 +1422,7 @@ export class Bridge {
       if ((cap === "command/list" || cap === "command/execute") && this.commandCatalog?.commandsAvailable !== true) continue;
       if (cap === "skill/list" && this.commandCatalog?.skillsAvailable !== true) continue;
       if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true) continue;
+      if (cap === CAP_SESSION_ATTACHMENT && !this.sessionAttachments.available) continue;
       if (cap === "attachment" && this.attachments?.available !== true) continue;
       if (cap === CAP_FILE && this.files?.available !== true) continue;
       if (cap === CAP_FILE_RESOURCE && !this.filePreviews) continue;
@@ -1839,6 +1857,7 @@ export class Bridge {
       }
     }
     this.filePreviews?.dispose();
+    this.sessionAttachments.dispose();
     this.notifications?.dispose();
     this.deviceControl?.dispose();
     this.pending?.dispose();

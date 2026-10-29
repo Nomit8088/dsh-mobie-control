@@ -220,6 +220,8 @@ export interface AppClient {
    * already left the queue (reconcile, do not resend).
    */
   updateSessionQueue?(args: MethodArgsMap["session/queue/update"]): Promise<MethodValueMap["session/queue/update"]>;
+  /** Optional, bounded reads of durable images referenced by this session. */
+  sessionAttachment?(args: MethodArgsMap["session/attachment"]): Promise<MethodValueMap["session/attachment"]>;
   /** Session activity reads preserve the main subscription and consuming job cursor. */
   sessionActivity?(sessionId: string): Promise<MethodValueMap["session/activity"]>;
   subagentHistory?(args: MethodArgsMap["session/activity/history"]): Promise<MethodValueMap["session/activity/history"]>;

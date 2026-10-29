@@ -68,7 +68,7 @@ export function SettingsScreen() {
           </Text>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="进入电脑设置与管理"
+            accessibilityLabel="进入电脑管理"
             onPress={() => navigate({ name: "host_settings" })}
             style={({ pressed }) => [
               {
@@ -100,7 +100,7 @@ export function SettingsScreen() {
             <View style={{ flex: 1, gap: 2 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>
-                  电脑设置与管理
+                  电脑管理
                 </Text>
                 {hosts.length > 0 ? (
                   <Badge label={`${String(hosts.length)} 台电脑`} tone={isOnline ? "running" : "idle"} />
@@ -112,6 +112,7 @@ export function SettingsScreen() {
                   {currentHost ? `当前：${currentHost.binding.hostName} · ${phaseLabel(phase)}` : "尚未配对电脑"}
                 </Text>
               </View>
+              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>调整顺序、首页显示与本机备注，查看电脑详情和连接诊断</Text>
             </View>
 
             <ChevronRightIcon size={14} color={colors.textTertiary} />

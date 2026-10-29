@@ -19,6 +19,8 @@ import {
   type NotificationCursor,
   type NotificationSubscribeValue,
   CAP_ATTACHMENT,
+  parseSessionAttachmentArgs,
+  parseSessionAttachmentValue,
   CAP_DEVICE,
   CAP_DEVICE_CONTROL_V2,
   CAP_SESSION_QUEUE,
@@ -1423,6 +1425,13 @@ export class AppClientImpl implements AppClient {
   async killJob(args: MethodArgsMap["session/job/kill"]): Promise<MethodValueMap["session/job/kill"]> {
     // Cancellation is admitted once; never auto-retry an ambiguous response.
     return this.activityConnection("session/job/kill").rpc("session/job/kill", args);
+  }
+
+  async sessionAttachment(args: MethodArgsMap["session/attachment"]): Promise<MethodValueMap["session/attachment"]> {
+    const connection = this.activityConnection("session/attachment");
+    const value = await connection.rpc("session/attachment", parseSessionAttachmentArgs(args), 30_000);
+    if (this.isStale(connection) || !connection.isReady) throw new ClientProtocolError("session/attachment-unavailable", "图片所属连接已变化", { retryable: false });
+    return parseSessionAttachmentValue(value);
   }
 
   async fileStat(args: MethodArgsMap["file/stat"]): Promise<MethodValueMap["file/stat"]> {

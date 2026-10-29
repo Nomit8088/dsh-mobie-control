@@ -1,6 +1,7 @@
 /** Browser checks for the current task, queue and phone-authorization flows. */
 export async function verifyCurrentPages({ check, page, click, text, evaluate, screenshot, query, root, checkNarrowChat }) {
   const q = query;
+  await verifyCommandPalette({ check, page, click, text, evaluate, screenshot, query, root });
   const scenario = async name => evaluate(`document.querySelector('[data-session-case="' + ${JSON.stringify(name)} + '"]').click()`);
   const settled = () => evaluate(`new Promise(resolve => setTimeout(resolve, 550))`);
   await page("preview-tasks.html");
@@ -148,4 +149,75 @@ export async function verifyCurrentPages({ check, page, click, text, evaluate, s
   await click('[data-action="session-queue"]');
   check("immediate composer send is confirmed in next-step", (await text('.queue-sheet')).includes('优先检查这个问题') && (await text('.queue-sheet')).includes('已提交插话'));
   await page("preview-chat.html");
+}
+
+async function verifyCommandPalette({ check, page, click, text, evaluate, screenshot, query: q, root }) {
+  await page("preview-chat.html");
+  // Keep the full 844px phones visible while retaining the interactive scenario controls.
+  await evaluate(`document.querySelector('.page-head').hidden=true; document.querySelector('.preview-links').hidden=true`);
+  const setCase = name => evaluate(`document.querySelector('[data-palette-case="' + ${JSON.stringify(name)} + '"]').click()`);
+  const search = value => evaluate(`(() => { const input=${q('[data-palette-search]')}; input.value=${JSON.stringify(value)}; input.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await evaluate(`document.querySelector('[data-session-case="idle"]').click(); document.querySelectorAll('[data-action="command-picker"]').forEach(button => button.click())`);
+  check("palette defaults to commands with unfiltered totals in both themes", await evaluate(`document.querySelectorAll('[role="dialog"][aria-label="命令与技能"]').length === 2 && [...document.querySelectorAll('.palette-tabs [aria-selected="true"]')].every(tab => tab.getAttribute('aria-label') === '命令') && ${q('.palette-count')}.textContent === '8' && ${q('[data-action="palette-tab:skills"] .palette-count')}.textContent === '12' && ${q('.palette-description')}.textContent === '直接执行当前会话操作' && ${q('[data-palette-search]')}.placeholder === '筛选命令'`));
+  check("command lists exclude skills, scroll, and block attachment commands", await evaluate(`${q('[data-action="palette-select:design"]')} === null && ${q('.palette-list')}.scrollHeight > ${q('.palette-list')}.clientHeight && ${q('[data-action="palette-select:attach"]')}.disabled`));
+  await screenshot("preview-palette-commands.png");
+  await click('[data-action="palette-tab:skills"]');
+  check("category switch changes the active list and leaves the other theme alone", await evaluate(`${q('[data-action="palette-select:design"]')} !== null && ${q('[data-action="palette-select:plan"]')} === null && ${q('[data-palette-search]')}.placeholder === '筛选技能' && ${q('.palette-description')}.textContent === '插入输入框，发送后调用' && document.querySelector('[data-phone="light"] [data-action="palette-tab:commands"]').getAttribute('aria-selected') === 'true'`));
+  await screenshot("preview-palette-switch.png");
+  await evaluate(`document.querySelector('[data-phone="light"] [data-action="palette-tab:skills"]').click()`);
+  check("conflicting skills stay disabled and manual-only skills remain selectable", await evaluate(`${q('[data-action="palette-select:compact"]')}.disabled && !${q('[data-action="palette-select:docs"]')}.disabled && ${q('[data-action="palette-select:docs"]')}.textContent.includes('仅手动调用')`));
+  await screenshot("preview-palette-skills.png");
+  await search("  REVIEW  ");
+  check("skill search trims and ignores case while retaining catalog totals", await evaluate(`${q('.palette-list')}.querySelectorAll('.sheet-row').length === 1 && ${q('[data-action="palette-select:review-code"]')} !== null && ${q('[data-action="palette-tab:skills"] .palette-count')}.textContent === '12'`));
+  await click('[data-action="palette-tab:commands"]');
+  check("switching tabs retains the query and searches only the selected category", await evaluate(`${q('[data-palette-search]')}.value === '  REVIEW  ' && ${q('[data-action="palette-select:review"]')} !== null && ${q('[data-action="palette-select:review-code"]')} === null && ${q('[data-action="palette-tab:commands"] .palette-count')}.textContent === '8'`));
+  await screenshot("preview-palette-search.png");
+  await search("不存在的条目");
+  check("command search has a current-category no-match state", (await text('.palette-empty')) === "没有匹配的命令");
+  await click('[data-action="palette-tab:skills"]');
+  check("skill search has a current-category no-match state", (await text('.palette-empty')) === "没有匹配的技能");
+  await screenshot("preview-palette-empty.png");
+  await search("方案");
+  check("search matches skill descriptions", await evaluate(`${q('[data-action="palette-select:design"]')} !== null && ${q('.palette-list')}.querySelectorAll('.sheet-row').length === 1`));
+  await search(""); await setCase("loading");
+  check("loading hides both counts and avoids false empty states", await evaluate(`document.querySelectorAll('.palette-count').length === 0 && document.querySelectorAll('.palette-empty').length === 0 && document.querySelectorAll('.palette-loading').length === 2`));
+  await screenshot("preview-palette-loading.png");
+  for (const [category, label, other] of [["commands", "命令", "skills"], ["skills", "技能", "commands"]]) {
+    await click(`[data-action="palette-tab:${category}"]`); await setCase(`${category}-empty`);
+    check(`${category} empty directory is category-specific`, (await text('.palette-empty')) === `没有匹配的${label}`);
+    await click(`[data-action="palette-tab:${other}"]`);
+    check(`${category} empty directory leaves the other category usable`, await evaluate(`${q('.palette-empty')} === null && ${q('.palette-list')}.querySelectorAll('.sheet-row').length > 0`));
+    await click(`[data-action="palette-tab:${category}"]`); await setCase(`${category}-error`);
+    check(`${category} error appears inside its own category`, (await text('.palette-empty')) === `${label}加载失败：模拟连接超时`);
+    await screenshot(`preview-palette-${category}-error.png`);
+    await click(`[data-action="palette-tab:${other}"]`);
+    check(`${category} error leaves the other category usable`, await evaluate(`${q('.palette-empty')} === null && ${q('.palette-list')}.querySelectorAll('.sheet-row').length > 0`));
+    await click(`[data-action="palette-tab:${category}"]`); await setCase(`${category}-unavailable`);
+    check(`${category} unsupported state is explicit`, (await text('.palette-empty')) === `这台电脑不支持${label}`);
+  }
+  await setCase("ready"); await click('[data-action="palette-tab:commands"]');
+  const narrow = await evaluate(`(() => { const phone=document.querySelector(${JSON.stringify(root)}); phone.style.width='320px'; phone.style.maxWidth='320px'; const bounds=phone.getBoundingClientRect(); return { width:bounds.width, fits:[...phone.querySelectorAll('.sheet,.palette-tabs,.palette-tabs button,.selection-search,.palette-description,.palette-list,.palette-list .sheet-row')].every(element => { const rect=element.getBoundingClientRect(); return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 && element.scrollWidth <= element.clientWidth + 1; }), targets:[...phone.querySelectorAll('.palette-tabs button')].every(button => button.getBoundingClientRect().height >= 44) }; })()`);
+  check("palette fits 320 pixels and tabs retain 44-pixel targets", narrow.width === 320 && narrow.fits && narrow.targets);
+  await screenshot("preview-palette-320.png");
+  await click('[data-action="palette-select:rename"]');
+  check("parameter command waits for explicit execution", await evaluate(`${q('[role="dialog"]')}.getAttribute('aria-label') === '/rename' && ${q('[data-palette-args]')} !== null && ${q('[data-action="palette-run"]')} !== null`));
+  await evaluate(`(() => { const input=${q('[data-palette-args]')}; input.value='  新的标题  '; input.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await screenshot("preview-palette-args.png");
+  await click('[data-action="palette-back"]');
+  check("parameter back restores the list and query", await evaluate(`${q('.palette-tabs')} !== null && ${q('[data-palette-search]')}.value === ''`));
+  await click('[data-action="palette-select:rename"]');
+  await evaluate(`(() => { const input=${q('[data-palette-args]')}; input.value='  新的标题  '; input.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await click('[data-action="palette-run"]');
+  check("parameter execution trims args without inserting into composer", (await text('[role="status"]')).includes("已执行 /rename 新的标题（模拟）") && await evaluate(`${q('[role="dialog"]')} === null && ${q('[data-draft]')}.value === ''`));
+  await click('[data-action="command-picker"]'); await click('[data-action="palette-select:compact"]');
+  check("no-argument command executes directly", (await text('[role="status"]')).includes("已执行 /compact（模拟）") && await evaluate(`${q('[role="dialog"]')} === null`));
+  await click('[data-action="command-picker"]'); await click('[data-action="palette-tab:skills"]');
+  const messagesBefore = await evaluate(`${q('.conversation')}.textContent`);
+  await click('[data-action="palette-select:design"]');
+  check("skill inserts its gesture and closes without sending", await evaluate(`${q('[data-draft]')}.value === '/design ' && ${q('[role="dialog"]')} === null && !${q('[data-send]')}.disabled && ${q('.conversation')}.textContent === ${JSON.stringify(messagesBefore)}`));
+  await screenshot("preview-palette-inserted.png");
+  await click('[data-send]');
+  check("skill invocation sends only after pressing send", (await text('.conversation')).includes('/design') && await evaluate(`${q('[data-draft]')}.value === ''`));
+  await click('[data-action="command-picker"]');
+  check("reopening resets to commands with an empty query", await evaluate(`${q('[data-action="palette-tab:commands"]')}.getAttribute('aria-selected') === 'true' && ${q('[data-palette-search]')}.value === ''`));
 }

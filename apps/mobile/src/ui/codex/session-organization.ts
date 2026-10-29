@@ -75,6 +75,21 @@ export function dropTargetIndex(sourceIndex: number, dRow: number, count: number
   return Math.min(count - 1, Math.max(0, raw));
 }
 
+/** Cross the midpoints between measured row centres; titles may wrap. */
+export function sessionDropTarget(heights: readonly number[], sourceIndex: number, deltaY: number): number {
+  if (heights.length === 0) return 0;
+  const safe = heights.map((height) => Number.isFinite(height) && height > 0 ? height : 76);
+  const centers: number[] = [];
+  let top = 0;
+  for (const height of safe) { centers.push(top + height / 2); top += height; }
+  const source = Math.max(0, Math.min(sourceIndex, safe.length - 1));
+  const center = centers[source]! + deltaY;
+  let target = source;
+  while (target < safe.length - 1 && center >= (centers[target]! + centers[target + 1]!) / 2) target += 1;
+  while (target > 0 && center < (centers[target - 1]! + centers[target]!) / 2) target -= 1;
+  return target;
+}
+
 /**
  * The `beforeSessionId` a drop means, or `undefined` when the drop changes nothing.
  *

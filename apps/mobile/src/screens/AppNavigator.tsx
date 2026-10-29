@@ -35,7 +35,7 @@ export function AppNavigator() {
       const state = store.getState();
       const before = state.routes;
       const top = before[before.length - 1];
-      if (top?.name === "chat") {
+      if (top?.name === "chat" || top?.name === "draft") {
         // Chat is a detail page: the hardware back button must always take the
         // user back to the list it was opened from, even if a stale stack left
         // chat as the root route (previously this was a dead end).
@@ -83,6 +83,7 @@ export function AppNavigator() {
     case "hosts":
     case "sessions":
       return <CodexControlScreen />;
+    case "draft":
     case "chat":
       return <ChatScreen />;
     case "pending":

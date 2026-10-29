@@ -12,7 +12,7 @@ const stubUrl = "chat-collapse-test:components";
 globalThis.__chatCollapseColors = codexColors("dark");
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL === componentUrl && ["react", "react-native", "../brand/WhaleAvatar.tsx", "./Sheet.tsx", "./icons.tsx", "./Primitives.tsx", "./tokens.ts", "./MarkdownContent.tsx"].includes(specifier)) {
+    if (context.parentURL === componentUrl && ["react", "react-native", "../brand/WhaleAvatar.tsx", "./Sheet.tsx", "./icons.tsx", "./Primitives.tsx", "./tokens.ts", "./MarkdownContent.tsx", "./MessageAttachments.tsx"].includes(specifier)) {
       return { url: stubUrl, shortCircuit: true };
     }
     return next(specifier, context);
@@ -24,7 +24,7 @@ const hooks = registerHooks({
       export const useEffect = () => {}, useRef = value => ({ current: value });
       export const ReplySignature = "ReplySignature", CodexSheet = "CodexSheet";
       export const ChevronRightIcon = "ChevronRightIcon", FileIcon = "FileIcon", GalleryIcon = "GalleryIcon", GearIcon = "GearIcon", StopIcon = "StopIcon";
-      export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", MarkdownContent = "MarkdownContent";
+      export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", MarkdownContent = "MarkdownContent", MessageAttachments = "MessageAttachments";
       export const text = (size, {weight, mono, ...rest}) => ({fontSize: size, fontWeight: weight, fontFamily: mono ? "monospace" : undefined, ...rest});
       export const useCodexColors = () => globalThis.__chatCollapseColors;
       export const useState = () => { throw new Error("Controlled folds must not hold hidden local state"); };

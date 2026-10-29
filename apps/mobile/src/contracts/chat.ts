@@ -42,14 +42,15 @@ export interface ChatDeliverableView {
 }
 
 /**
- * One attachment displayed on a durable user message (protocol §5.10).
- * The phone intentionally carries metadata only: image bytes are fetched from
- * the host on demand (`session/attachment` is a later S16 feature), so the
- * bubble renders a labelled tile instead of a blank message.
+ * Metadata and opaque durable identity for one user-message attachment.
+ * Image bytes are read separately through the optional session/attachment
+ * capability; no host path or event-provided URI is used as an image source.
  */
 export interface ChatAttachmentView {
   kind: "image" | "file";
   name: string;
+  /** Durable host identity (distinct from the temporary upload att_* token). */
+  attachmentId?: string;
   mediaType?: string;
   bytes?: number;
   width?: number;

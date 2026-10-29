@@ -6,6 +6,7 @@ export interface HomeCommandState {
   phase: ConnectionPhase;
   currentHostId: string | null;
   activeSessionId: string | null;
+  localDraft?: { id: string; hostId: string } | null;
   creatingSession: boolean;
   sending: boolean;
   routeName: string;
@@ -34,10 +35,15 @@ export async function sendNewThreadCommand(
 
   const created = await actions.createSession();
   const opened = actions.getState();
-  // Creation and subscription are separate operations. A failed subscription
-  // must not send the prompt to a previously open thread or a switched host.
+  // A new local draft has no host Session yet. Validate its identity before
+  // handing the prompt to the store, which creates the Session on first send.
+  // Keep the live-session path for clients that still open a Session eagerly.
+  const newDraft = opened.routeName === "draft" && opened.localDraft != null &&
+    opened.localDraft.hostId === before.currentHostId && opened.localDraft.id !== before.localDraft?.id;
+  const newSession = opened.routeName === "chat" && opened.activeSessionId !== null &&
+    opened.activeSessionId !== before.activeSessionId;
   if (!created || opened.phase.kind !== "ready" || opened.currentHostId !== before.currentHostId ||
-      opened.activeSessionId === null || opened.activeSessionId === before.activeSessionId || opened.routeName !== "chat") {
+      opened.phase.generation !== before.phase.generation || (!newDraft && !newSession)) {
     return "open_failed";
   }
   return await actions.sendChatMessage(trimmed, "queue", attachments) ? "sent" : "send_failed";

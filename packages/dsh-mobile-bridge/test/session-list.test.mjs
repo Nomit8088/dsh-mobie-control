@@ -37,6 +37,88 @@ function fixture(options = {}, input = Array.from({ length: 123 }, (_, i) => row
   return { service, controller, organization, get scans() { return scans; }, setRows: (value) => { rows = value; }, advance: (ms) => { now += ms; } };
 }
 
+test("confirmed blank visibility agrees across archive modes, pages, search and workspace counts", async () => {
+  const rows = [
+    { ...row("blank-untitled", null), blank: true, running: true },
+    { ...row("blank-titled", "manually named draft"), blank: true },
+    { ...row("nonblank-untitled", null), blank: false, running: true },
+    row("unknown-untitled", null),
+    { ...row("archived-blank", "archived draft"), blank: true },
+    { ...row("archived-nonblank", null), blank: false },
+    row("archived-unknown", null),
+    { ...row("child", null), origin: "subagent", blank: false },
+    { ...row("other-workspace", null), blank: false },
+  ];
+  const f = fixture({}, rows);
+  f.organization.archived = ["archived-blank", "archived-nonblank", "archived-unknown"];
+  f.organization.pinned = ["blank-titled"];
+  f.organization.ownership = new Map(rows.map((item) => [item.sessionId, item.sessionId === "other-workspace" ? "w2" : "w1"]));
+  f.controller.search = async () => ({ items: rows.toReversed().map((item) => ({ sessionId: item.sessionId, snippet: "hit" })), hasMore: true });
+  const expectedByMode = {
+    hide: ["nonblank-untitled", "unknown-untitled", "other-workspace"],
+    show: ["nonblank-untitled", "unknown-untitled", "archived-nonblank", "archived-unknown", "other-workspace"],
+    only: ["archived-nonblank", "archived-unknown"],
+  };
+  for (const [archived, expected] of Object.entries(expectedByMode)) {
+    assert.deepEqual(ids(await f.service.list({ archived })), expected, archived);
+    const seen = [];
+    let cursor;
+    do {
+      const page = await f.service.listPage({ archived, limit: 1, ...(cursor === undefined ? {} : { cursor }) });
+      assert.equal(page.total, expected.length, "hidden blanks cannot inflate the snapshot total");
+      assert.equal(page.items.length, 1, "hidden blanks must not leave holes in a page");
+      seen.push(...ids(page));
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+    assert.deepEqual(seen, expected);
+    const search = await f.service.search({ query: "hit", archived });
+    assert.deepEqual(ids(search), expected.toReversed(), "filtering must preserve upstream relevance");
+    assert.equal(search.hasMore, true, "upstream search continuation is preserved");
+  }
+  const visible = await f.service.listVisible();
+  assert.deepEqual(ids({ items: visible }), expectedByMode.hide);
+  assert.equal(visible[0].blank, false);
+  assert.equal(Object.hasOwn(visible[1], "blank"), false, "missing metadata remains unknown");
+  const workspaces = new WorkspaceService({
+    list: () => ["w1", "w2"].map((id) => ({ id, title: id, path: `D:/${id}`, createdAt: 1, updatedAt: 2 })),
+    archivedSessionIds: f.organization.archived,
+  }, undefined);
+  assert.deepEqual(workspaces.list(visible).items.map((item) => [item.workspaceId, item.sessionCount, item.runningCount]), [["w1", 2, 1], ["w2", 1, 0]]);
+  const scoped = await f.service.listPage({ workspaceId: "w1" });
+  assert.deepEqual(ids(scoped), ["nonblank-untitled", "unknown-untitled"]);
+  assert.equal(scoped.total, 2);
+  assert.equal(f.scans, 1, "every surface reuses the same upstream scan");
+});
+
+test("page-only recovery cannot reclassify false or unknown blank metadata or expand cold scanning", async () => {
+  const batches = [];
+  const rows = [
+    { ...row("hidden", null), blank: true },
+    { ...row("false", null), blank: false },
+    row("unknown", null),
+    ...Array.from({ length: 100 }, (_, i) => row(`cold-${i}`, null)),
+  ];
+  const f = fixture({ summaryEnricher: { enrich: async (items) => {
+    batches.push(ids({ items }));
+    return { items: items.map((item) => ({ ...item, title: "recovered", blank: true })), pending: false };
+  } } }, rows);
+  f.controller.search = async () => ({ items: rows.map((item) => ({ sessionId: item.sessionId })), hasMore: false });
+  assert.equal((await f.service.list()).items.length, 102);
+  assert.equal((await f.service.listVisible()).length, 102);
+  assert.equal((await f.service.search({ query: "hit" })).items.length, 102);
+  assert.deepEqual(batches, [], "counts, legacy lists and search do not scan cold logs");
+  const page = await f.service.listPage({ limit: 2 });
+  assert.deepEqual(batches, [["false", "unknown"]], "only the requested visible page can recover titles");
+  assert.deepEqual(ids(page), ["false", "unknown"]);
+  assert.deepEqual(page.items.map((item) => item.title), ["recovered", "recovered"]);
+  assert.equal(page.items[0].blank, false);
+  assert.equal(Object.hasOwn(page.items[1], "blank"), false);
+  assert.equal(page.total, 102);
+  assert.equal(page.hasMore, true);
+  assert.equal((await f.service.listVisible()).length, page.total, "recovery cannot change workspace counts");
+  assert.equal(rows[1].projections.values.title, null, "recovery cannot mutate cached upstream rows");
+});
+
 test("workspace counts, legacy list and first page share a concurrent scan and short TTL", async () => {
   let enrichCalls = 0;
   const f = fixture({ summaryEnricher: { enrich: async (items) => { enrichCalls += 1; return { items: [...items], pending: false }; } } });

@@ -22,6 +22,7 @@ import { normalizeSessionMetrics, sessionProjectionAsOfSeq, unwrapSessionProject
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 // Runtime value (not a type): the fake's declared limits reuse the host defaults.
 import { DEFAULT_LIMITS } from "@dsh-mobile/protocol";
+import { preserveHostPreferences } from "./host-store.ts";
 import type { ConnectionPhase, HostBinding, HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { AppDependencies } from "./deps.ts";
@@ -174,6 +175,7 @@ export interface FakeClient extends AppClient {
   ): void;
   setPending(items: PendingItem[], revision?: number): void;
   /** Flip send failure for retry-semantics tests. */
+  setFailCreate(error: Error | undefined): void;
   setFailSend(error: Error | undefined): void;
   /** Flip attachment upload failure for retry-semantics tests. */
   setFailUpload(error: Error | undefined): void;
@@ -261,6 +263,7 @@ export function makeFakeHost(overrides: Partial<HostBinding> = {}): HostBinding 
     lastUsedAt: overrides.lastUsedAt,
     ...(overrides.gatewayUrl === undefined ? {} : { gatewayUrl: overrides.gatewayUrl }),
     ...(overrides.gatewayPin === undefined ? {} : { gatewayPin: overrides.gatewayPin }),
+    ...(overrides.hidden === undefined ? {} : { hidden: overrides.hidden }),
     ...(overrides.preferredTransport === undefined ? {} : { preferredTransport: overrides.preferredTransport }),
   };
 }
@@ -324,7 +327,7 @@ export class FakeClientImpl implements FakeClient {
   private readonly autoSettle: boolean;
   private readonly failConnect: Error | undefined;
   private failSend: Error | undefined;
-  private readonly failCreate: Error | undefined;
+  private failCreate: Error | undefined;
   private readonly failWorkspaces: Error | undefined;
   private readonly attachmentCapability: boolean;
   private readonly attachmentLimitsValue: AttachmentLimits;
@@ -406,6 +409,10 @@ export class FakeClientImpl implements FakeClient {
   setPending(items: PendingItem[], revision?: number): void {
     this.pendingItems = items;
     this.pendingRevision = revision ?? this.pendingRevision + 1;
+  }
+
+  setFailCreate(error: Error | undefined): void {
+    this.failCreate = error;
   }
 
   setFailSend(error: Error | undefined): void {
@@ -1250,10 +1257,21 @@ export function createFakeDeps(options: FakeDepsOptions = {}): FakeDeps {
       async get(hostId) {
         return hostMap.get(hostId) ?? null;
       },
-      async upsert(host) {
-        hostMap.set(host.hostId, host);
+      async upsert(host, preservePreferences = false) {
+        hostMap.set(host.hostId, preservePreferences ? preserveHostPreferences(host, hostMap.get(host.hostId) ?? null) : host);
       },
-      async remove(hostId) {
+      async update(hostId, bindingId, patch) {
+        const previous = hostMap.get(hostId);
+        if (previous === undefined || previous.bindingId !== bindingId) return null;
+        const next = { ...previous, ...patch };
+        hostMap.set(hostId, next);
+        return next;
+      },
+      async remove(hostId, bindingId) {
+        const previous = hostMap.get(hostId);
+        if (bindingId !== undefined && previous !== undefined && previous.bindingId !== bindingId) {
+          throw Object.assign(new Error("电脑配对已更新，未删除新的凭据"), { code: "host/binding-changed" });
+        }
         hostMap.delete(hostId);
         if (currentHostId === hostId) currentHostId = null;
       },

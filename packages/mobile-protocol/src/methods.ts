@@ -1,4 +1,5 @@
 /** mobile/v1 method args and values (docs/shared/protocol.md §5, §7). */
+import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
 import type { SessionGoalUpdateArgs, SessionGoalValue } from "./goals.ts";
@@ -285,6 +286,7 @@ export interface CommandExecuteValue {
 }
 
 export interface MethodArgsMap extends DeviceControlMethodArgsMap {
+  "session/attachment": SessionAttachmentArgs;
   "session/activity": { sessionId: string };
   "session/activity/history": { sessionId: string; childSessionId: string; throughSeq?: number; beforeSeq?: number; maxMessages?: number };
   "session/job/output": { sessionId: string; jobId: string; from?: number; maxBytes?: number };
@@ -417,6 +419,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap {
 }
 
 export type MethodValueMap = DeviceControlMethodValueMap & {
+  "session/attachment": SessionAttachmentValue;
   "notification/subscribe": NotificationSubscribeValue;
   "notification/unsubscribe": Record<string, never>;
   "session/activity": SessionActivityValue;

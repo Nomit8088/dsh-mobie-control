@@ -53,6 +53,8 @@ export interface AttachmentDraftController {
   pick(source: AttachmentSource): Promise<void>;
   remove(localId: string): void;
   clear(): void;
+  /** Restore a first-send draft when the home composer opens the chat screen. */
+  restore(attachments: readonly DraftAttachment[]): void;
 }
 
 export function useAttachmentDraft({
@@ -68,6 +70,7 @@ export function useAttachmentDraft({
   // Guards against a double tap opening two native pickers in the same tick
   // (state updates are async, so `busy` cannot be the re-entrancy guard alone).
   const pickingRef = useRef(false);
+  const revisionRef = useRef(0);
 
   const effectiveAttachments = useMemo(
     () =>
@@ -93,8 +96,15 @@ export function useAttachmentDraft({
     setOpen(false);
   }
 
+  function restore(next: readonly DraftAttachment[]): void {
+    revisionRef.current += 1;
+    pickingRef.current = false;
+    setBusy(false);
+    setAttachments([...next]);
+  }
+
   function clear(): void {
-    setAttachments([]);
+    restore([]);
   }
 
   function remove(localId: string): void {
@@ -115,10 +125,12 @@ export function useAttachmentDraft({
       return;
     }
     pickingRef.current = true;
+    const revision = revisionRef.current;
     setBusy(true);
     try {
       const picker = source === "camera" ? pickFromCamera : source === "library" ? pickFromLibrary : pickFromFiles;
       const result = await picker({ limits, maxCount: remaining });
+      if (revisionRef.current !== revision) return;
       if (result.error !== undefined && result.error.length > 0) onError?.(result.error);
       const picked = result.attachments;
       if (picked.length === 0) return;
@@ -133,10 +145,12 @@ export function useAttachmentDraft({
     } catch {
       // The picker contract says it never throws; this is the last-resort net
       // so a native module surprise surfaces as a toast instead of a dead tap.
-      onError?.("无法打开选择器，请重试");
+      if (revisionRef.current === revision) onError?.("无法打开选择器，请重试");
     } finally {
-      pickingRef.current = false;
-      setBusy(false);
+      if (revisionRef.current === revision) {
+        pickingRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -151,5 +165,6 @@ export function useAttachmentDraft({
     pick,
     remove,
     clear,
+    restore,
   };
 }

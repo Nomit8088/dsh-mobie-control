@@ -244,9 +244,14 @@ test("send queue vs steer and retry reuses the same requestId", async () => {
 
 let stateAfterFail;
 
-test("createSession uses the contract method and opens the new session", async () => {
+test("createSession opens a local draft; first send creates and opens the host session", async () => {
   const { store, deps } = await bootstrapped({ hosts: [makeFakeHost()], sessions: [] });
   assert.equal(await store.getState().createSession(), true);
+  assert.equal(deps.client.calls.some((call) => call.method === "createSession"), false);
+  assert.equal(store.getState().activeSessionId, null);
+  assert.equal(store.getState().routes.at(-1).name, "draft");
+  assert.equal(await store.getState().sendChatMessage("first message", "queue"), true);
+  await flush();
   assert.ok(deps.client.calls.some((call) => call.method === "createSession"));
   const state = store.getState();
   assert.equal(state.sessions.length, 1);

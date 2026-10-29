@@ -40,15 +40,16 @@ test("chip state maps the connection phase for the current host", () => {
   assert.equal(chipStateFor({ kind: "ready", generation: 1, hostBootId: "b", since: 0 }, { isCurrentHost: false, revoked: false }), "offline");
 });
 
-test("device rail contains only non-revoked computers and selects the current host", () => {
+test("device rail retains the saved computer order including revoked pairings and selects the current host", () => {
   const chips = buildDeviceChips(hosts, {
     currentHostId: "h_1",
     phase: { kind: "ready", generation: 1, hostBootId: "b", since: 0 },
   });
-  assert.deepEqual(chips.map((chip) => chip.label), ["NOMIT", "DAISY"]);
+  assert.deepEqual(chips.map((chip) => chip.label), ["NOMIT", "DAISY", "RETIRED"]);
   assert.equal(chips[0].selected, true);
   assert.equal(chips[0].state, "online");
   assert.equal(chips[1].state, "offline");
+  assert.equal(chips[2].state, "revoked");
 });
 
 test("selection follows host changes and remains empty when no host is selected", () => {
@@ -70,7 +71,7 @@ test("device rail preserves gateway presence without masking current reconnect s
     phase: { kind: "reconnecting", attempt: 1, nextRetryInMs: 1000 },
   });
   assert.deepEqual(chips.map(({ id, state }) => [id, state]), [
-    ["h_1", "reconnecting"], ["h_2", "online"], ["h_3", "offline"],
+    ["h_1", "reconnecting"], ["h_2", "online"], ["h_3", "offline"], ["h_4", "revoked"],
   ]);
   assert.deepEqual(chips.filter((chip) => chip.selected).map((chip) => chip.id), ["h_1"]);
 });

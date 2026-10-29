@@ -45,6 +45,7 @@ export function CommandPicker({
 }) {
   const colors = useCodexColors();
   const [query, setQuery] = useState("");
+  const [category, setCategory] = useState<"commands" | "skills">("commands");
   const [palette, setPalette] = useState<SessionPalette | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | undefined>();
@@ -55,6 +56,7 @@ export function CommandPicker({
   useEffect(() => {
     if (!visible) {
       setQuery("");
+      setCategory("commands");
       setPending(null);
       setArgs("");
       setBusy(false);
@@ -107,25 +109,34 @@ export function CommandPicker({
     <CodexSheet
       visible={visible}
       onClose={onClose}
-      title={pending === null ? "命令" : `/${pending.name}`}
-      subtitle={pending === null ? "选择当前会话的命令或技能，可筛选" : pending.hint ?? "输入参数"}
+      title={pending === null ? "命令与技能" : `/${pending.name}`}
+      subtitle={pending === null ? "选择分类，按名称或说明筛选" : pending.hint ?? "输入参数"}
       bottomInset={bottomInset}
       scroll={false}
     >
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md, maxHeight: 460 }}>
         {pending === null ? (
-          <View style={{ borderRadius: 10, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.borderStrong, paddingHorizontal: metrics.space.md, height: 44, justifyContent: "center" }}>
-            <TextInput
-              accessibilityLabel="筛选命令和技能"
-              value={query}
-              onChangeText={setQuery}
-              placeholder="筛选名称或说明"
-              placeholderTextColor={colors.textTertiary}
-              autoCorrect={false}
-              autoCapitalize="none"
-              style={{ color: colors.text, fontSize: metrics.font.body }}
-            />
-          </View>
+          <>
+            <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: metrics.space.xs, padding: 4, borderRadius: metrics.radius.card, backgroundColor: colors.bgRow }}>
+              <PaletteTab label="命令" count={palette?.commands.length} selected={category === "commands"} onPress={() => setCategory("commands")} />
+              <PaletteTab label="技能" count={palette?.skills.length} selected={category === "skills"} onPress={() => setCategory("skills")} />
+            </View>
+            <View style={{ borderRadius: 10, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.borderStrong, paddingHorizontal: metrics.space.md, height: 44, justifyContent: "center" }}>
+              <TextInput
+                accessibilityLabel={category === "commands" ? "筛选命令" : "筛选技能"}
+                value={query}
+                onChangeText={setQuery}
+                placeholder={category === "commands" ? "筛选命令" : "筛选技能"}
+                placeholderTextColor={colors.textTertiary}
+                autoCorrect={false}
+                autoCapitalize="none"
+                style={{ color: colors.text, fontSize: metrics.font.body }}
+              />
+            </View>
+            <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>
+              {category === "commands" ? "直接执行当前会话操作" : "插入输入框，发送后调用"}
+            </Text>
+          </>
         ) : (
           <View style={{ borderRadius: 10, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.borderStrong, paddingHorizontal: metrics.space.md, height: 44, justifyContent: "center" }}>
             <TextInput
@@ -146,58 +157,83 @@ export function CommandPicker({
         {palette?.truncated === true ? (
           <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>目录过长，只显示前面一部分</Text>
         ) : null}
-        <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 360 }} contentContainerStyle={{ gap: metrics.space.lg, paddingBottom: metrics.space.sm }}>
+        <ScrollView key={category} keyboardShouldPersistTaps="handled" style={{ maxHeight: 360, flexShrink: 1 }} contentContainerStyle={{ gap: metrics.space.lg, paddingBottom: metrics.space.sm }}>
           {pending !== null ? (
             <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
               <PickerButton label={busy ? "正在执行" : "执行"} disabled={busy} onPress={() => void run(pending, args.trim())} />
               <PickerButton label="返回" disabled={busy} secondary onPress={() => { setPending(null); setArgs(""); }} />
             </View>
-          ) : (
-            <>
-              <PaletteSection
-                title="命令"
-                empty={palette?.commandsUnavailable === true ? "这台电脑不支持命令" : palette?.commandsError ?? (commands.length === 0 && palette !== null ? "没有匹配的命令" : undefined)}
-                error={palette?.commandsError !== undefined || palette?.commandsUnavailable === true}
-              >
-                {commands.map((command) => {
-                  const blocked = command.attachments === true;
-                  const note = blocked ? "暂不支持带附件" : command.hint;
-                  return (
-                    <PaletteRow
-                      key={`command:${command.name}`}
-                      title={`/${command.name}`}
-                      note={command.description}
-                      extra={note}
-                      disabled={busy || blocked}
-                      onPress={() => {
-                        if (command.hint === undefined) void run(command);
-                        else { setPending(command); setArgs(""); }
-                      }}
-                    />
-                  );
-                })}
-              </PaletteSection>
-              <PaletteSection
-                title="技能"
-                empty={palette?.skillsUnavailable === true ? "这台电脑不支持技能" : palette?.skillsError ?? (skills.length === 0 && palette !== null ? "没有匹配的技能" : undefined)}
-                error={palette?.skillsError !== undefined || palette?.skillsUnavailable === true}
-              >
-                {skills.map((skill) => (
+          ) : category === "commands" ? (
+            <PaletteSection
+              title="命令"
+              empty={palette?.commandsUnavailable === true ? "这台电脑不支持命令" : palette?.commandsError ?? (commands.length === 0 && palette !== null ? "没有匹配的命令" : undefined)}
+              error={palette?.commandsError !== undefined || palette?.commandsUnavailable === true}
+            >
+              {commands.map((command) => {
+                const blocked = command.attachments === true;
+                const note = blocked ? "暂不支持带附件" : command.hint;
+                return (
                   <PaletteRow
-                    key={`skill:${skill.name}`}
-                    title={`/${skill.name}`}
-                    note={skill.description}
-                    extra={skill.commandConflict === true ? "与同名命令冲突" : skill.modelInvocable ? undefined : "仅手动调用"}
-                    disabled={busy || skill.commandConflict === true}
-                    onPress={() => onInsertSkill(skill.name)}
+                    key={`command:${command.name}`}
+                    title={`/${command.name}`}
+                    note={command.description}
+                    extra={note}
+                    disabled={busy || blocked}
+                    onPress={() => {
+                      if (command.hint === undefined) void run(command);
+                      else { setPending(command); setArgs(""); }
+                    }}
                   />
-                ))}
-              </PaletteSection>
-            </>
+                );
+              })}
+            </PaletteSection>
+          ) : (
+            <PaletteSection
+              title="技能"
+              empty={palette?.skillsUnavailable === true ? "这台电脑不支持技能" : palette?.skillsError ?? (skills.length === 0 && palette !== null ? "没有匹配的技能" : undefined)}
+              error={palette?.skillsError !== undefined || palette?.skillsUnavailable === true}
+            >
+              {skills.map((skill) => (
+                <PaletteRow
+                  key={`skill:${skill.name}`}
+                  title={`/${skill.name}`}
+                  note={skill.description}
+                  extra={skill.commandConflict === true ? "与同名命令冲突" : skill.modelInvocable ? undefined : "仅手动调用"}
+                  disabled={busy || skill.commandConflict === true}
+                  onPress={() => onInsertSkill(skill.name)}
+                />
+              ))}
+            </PaletteSection>
           )}
         </ScrollView>
       </View>
     </CodexSheet>
+  );
+}
+
+function PaletteTab({ label, count, selected, onPress }: { label: string; count?: number; selected: boolean; onPress: () => void }) {
+  const colors = useCodexColors();
+  return (
+    <Pressable
+      accessibilityRole="tab"
+      accessibilityLabel={label}
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flex: 1,
+        minHeight: 44,
+        borderRadius: metrics.radius.card - 4,
+        backgroundColor: selected ? colors.bgSheet : "transparent",
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: metrics.space.sm,
+        opacity: pressed ? 0.65 : 1,
+      })}
+    >
+      <Text style={text(metrics.font.small, { color: selected ? colors.text : colors.textSecondary, weight: selected ? "600" : "500" })}>{label}</Text>
+      {count === undefined ? null : <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>{count}</Text>}
+    </Pressable>
   );
 }
 
