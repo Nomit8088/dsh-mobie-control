@@ -1337,7 +1337,7 @@ commit(uploadId) → UploadedAttachment { attachmentId, kind, name, mediaType?, 
 DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presented` 持久事件声明给会话
 （payload `{turn, callId, files:[{path, description?}]}`，无 size/mediaType；`path` 为主机解析后的
 绝对路径）。本节定义手机按需取这些文件字节的通道。事件经既有订阅原样转发（§6.2），手机把它渲染为
-交付物卡片；取字节时**只发坐标**。
+交付物卡片；原文件通过声明坐标读取。可选派生 PDF 与关联资源扩展见 §5.11.6，资源只允许根文件目录内的受限相对路径。
 
 #### 5.11.1 能力与限额
 
@@ -1403,11 +1403,34 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 `file/conflict`（retryable）、`file/unavailable`。均不加入 `FATAL_CODES`：
 文件读失败是方法级错误，不关闭连接。
 
-本通道**只有坐标寻址**（没有任何方法接受路径入参），故不存在"路径在声明之外"这一失败形态；
+上述旧 `file` 四方法**只有坐标寻址**，故这些方法不存在"路径在声明之外"这一失败形态；
 在途读的吊销反馈也未实现（§5.11.4 末），因此协议里既没有 `file/outside-workspace`，也没有
 `file/revoked`——写进契约却没有发射点的码会让客户端为不可能发生的情况写分支。
 
 ---
+
+#### 5.11.6 可选富预览扩展
+
+原 `file` 四方法和 `kind` 语义保持兼容；查看器按扩展名选择，不把二进制下载标记当成无法渲染。新增能力分别协商，未协商的新方法以 `protocol/unsupported-capability` 拒绝；不会向旧客户端推送新帧。
+
+| 能力 | 方法与参数 | 返回 |
+| --- | --- | --- |
+| `file/preview` | `file/preview/stat {sessionId,target,format:"pdf",expectedSourceVersion?,expectedVersion?}` | `{name,bytes,version,sourceVersion,missingFonts:string[]}` |
+| `file/preview` | `file/preview/read` 同上并加 `offset?,length?` | `{data(base64),length,offset,bytes,eof,version,sourceVersion}` |
+| `file/preview` | `file/preview/abort {sessionId,target,format:"pdf"}` | `{}` |
+| `file/resource` | `file/resource/stat {sessionId,target,relativePath,expectedSourceVersion?,expectedVersion?}` | `{name,bytes,version,sourceVersion}` |
+| `file/resource` | `file/resource/read` 同上并加 `offset?,length?` | 与 `file/preview/read` 相同 |
+| `file/resource` | `file/resource/abort {sessionId,target}` | `{}` |
+
+`target` 始终为 `{seq,index}`。扩展要求源文件和资源具有稳定版本及大小；旧宿主无法提供时返回 `file/unavailable`，原 `file` 下载仍可用。App 首先完成原文件工作区确认，`stat/read` 传原文件 `expectedSourceVersion`，并把扩展 `stat` 返回的 `version` 固定到后续每个窗口；分片偏移从 0 开始，最大 256 KiB。短读、源变化或版本不符不展示部分结果。
+
+`file/resource` 仅接受 HTML/HTM/MD/Markdown 根文件。`relativePath` 逐段 URL 编码一次，不含查询参数或片段；解码后必须为同目录及子目录相对路径，拒绝 `..`、绝对路径、协议、反斜线、NUL/控制字符、冒号、残留百分号、问号和井号，并通过宿主 `resolve` 后的 `contains` 检查符号链接。根 HTML 可读 `.js`/`.css` 和支持图片；Markdown 仅图片（PNG/JPEG/GIF/WebP/BMP/ICO/SVG）。资源每个最多 4 MiB，App 清单最多 64 个、源文件和依赖合计最多 32 MiB。HTML 只收集直接引用的经典脚本和样式，不递归解析模块导入、CSS URL/import 或动态请求；脚本无运行时主机文件读取接口。
+
+`file/preview` 仅在可选宿主 `officeToPdf.convert` 和转换 generation 可用时公布，当前格式为 PDF，输入支持 DOC/DOCX/PPT/PPTX（宿主也支持 XLS/XLSX；App 表格不走转换）。源文件先做真实读授权，转换前后核对源路径/版本/大小及引擎代次。PDF 结果最多 64 MiB；bridge 连接/绑定/设备/坐标隔离的缓存全局最多 64 MiB、8 项、TTL 5 分钟，最多 2 个转换，32 个在途扩展操作。App PDF 渲染上限为 32 MiB。`version` 为派生 PDF 身份，`sourceVersion` 为原文件身份，二者不可混用；断连、取消、过期后旧 PDF token 不重建，需重调 `stat`。
+
+两组方法在源文件读准入、各窗口及派生内容发布前复查 operator、绑定、设备、证书、epoch、租约和源版本；连接关闭/服务释放取消任务和清缓存。取消后即使宿主转换忽略信号也不回填。`file/resource/abort` 取消同连接同根的所有资源请求，`file/preview/abort` 取消转换并清该根 PDF 缓存。
+
+新增方法级错误：`file/resource-forbidden`（路径/类型/包含关系拒绝）、`file/preview-failed`（转换失败）、`file/preview-busy`（预算占用）、`file/cancelled`（已取消）；超限和冲突复用 `file/too-large` / `file/conflict`。不加入连接致命错误。App 所有查看器离线运行，HTML 交互框架隔离且渲染阶段不暴露原生消息桥；用户行为和设备验收边界见[App 使用](../app/usage.md#附件与交付物)。
 
 ### 5.12 设备工具通道（D1 历史接口与当前 v2）
 

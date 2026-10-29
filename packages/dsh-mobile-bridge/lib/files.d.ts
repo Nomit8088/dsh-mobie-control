@@ -107,6 +107,16 @@ export declare class FileService {
         sessionId: string;
         target: DeliverableTarget;
     }): Record<string, never>;
+    /** Resolve only a persisted declaration; preview extensions reuse the same authority. */
+    locate(scope: FileScope, args: {
+        sessionId: string;
+        target: DeliverableTarget;
+    }, signal?: AbortSignal): Promise<{
+        target: FsTargetLike;
+        path: string;
+        version: string;
+        bytes: number;
+    }>;
     /** Drop per-connection resource state when a socket goes away. */
     releaseConnection(connectionKey: string): void;
     private declarationAt;

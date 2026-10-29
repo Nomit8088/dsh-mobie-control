@@ -73,6 +73,7 @@ export declare class Bridge {
     private titleSummaries;
     private attachments;
     private files;
+    private filePreviews;
     private deviceTools;
     private deviceControl;
     private notifications;
@@ -144,6 +145,8 @@ export declare class Bridge {
      */
     private resolveSendContent;
     private requireAttachments;
+    private previewContext;
+    private requireFilePreviews;
     private requireFiles;
     private requireDeviceTools;
     private requireCommandCatalog;

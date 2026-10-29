@@ -1,275 +1,224 @@
-/**
- * FilePreviewScreen (protocol §5.11, S16): one agent-declared deliverable,
- * addressed ONLY by `{sessionId, seq, index}` coordinates. The host resolves
- * the path; this screen never builds one.
- *
- * Flow: `file/stat` → out-of-workspace confirmation (threat-model gate, plan
- * §4) → windowed `file/read` into the LRU cache → render by content kind
- * (text via the fence-splitting markdown degradation; binary download-only
- * with an optional system `ACTION_VIEW` handoff). Cancellation is cooperative:
- * local AbortSignal plus `file/read/abort` for windows still in flight.
- */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+/** Session-declared documents: version-pinned bytes, native controls, isolated offline renderers. */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, ScrollView, Text, View } from "react-native";
-import { DEFAULT_LIMITS } from "@dsh-mobile/protocol";
+import { WebView } from "react-native-webview";
+import { randomUUID } from "expo-crypto";
 import { Directory, File, Paths } from "expo-file-system";
-import type { FileStatValue } from "@dsh-mobile/protocol";
+import { DEFAULT_LIMITS, type FileStatValue } from "@dsh-mobile/protocol";
 
+import { useTheme } from "../theme/ThemeProvider.tsx";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { clampText, describeError, errorCodeOf } from "../store/logic.ts";
-import { cacheFileName, cacheKeyMaterial } from "../preview/cache.ts";
-import {
-  needsWorkspaceConfirmation,
-  workspaceConfirmationHint,
-  workspaceConfirmationTitle,
-  workspaceRiskOf,
-  type WorkspaceRisk,
-} from "../preview/gate.ts";
-import { purposeForKind, type DeliverableFileApi } from "../preview/reader.ts";
-import { parseMarkdownBlocks } from "../ui/codex/markdown.ts";
+import { clampText, describeError } from "../store/logic.ts";
+import { cacheFileName, cacheKeyMaterial, type DeliverableCacheEntry } from "../preview/cache.ts";
+import { needsWorkspaceConfirmation, workspaceConfirmationTitle, workspaceRiskOf } from "../preview/gate.ts";
+import { readPreviewBytes } from "../preview/derived-reader.ts";
+import { canShowSource, encodeBase64, previewMode, renderByteLimit, resourceMime, shouldStartPreviewNavigation, type PreviewMode } from "../preview/model.ts";
+import { buildViewerDocument, parseViewerResourceMessage, viewerNeedsResourceDiscovery, type ViewerInput } from "../preview/viewer/document.ts";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 
-/** Single-<Text> character ceiling; a multi-megabyte string would OOM Hermes. */
-const MAX_RENDER_CHARS = 40_000;
-
-type ScreenPhase =
-  | { kind: "loading" }
-  | { kind: "confirm-outside"; meta: FileStatValue; risk: WorkspaceRisk }
-  | { kind: "downloading"; meta: FileStatValue; received: number }
-  | { kind: "text"; meta: FileStatValue; content: string; cached: boolean }
-  | { kind: "binary"; meta: FileStatValue; cached: boolean }
-  | { kind: "error"; message: string; retryable: boolean };
-
-function statErrorText(error: unknown): { message: string; retryable: boolean } {
-  switch (errorCodeOf(error)) {
-    case "file/not-found":
-      return { message: "找不到该交付物：声明可能已被归档压缩，或文件已被移动/删除", retryable: false };
-    case "file/too-large":
-      return { message: "文件超过可下载上限（64 MiB），无法预览或下载", retryable: false };
-    case "file/unavailable":
-      return { message: "这台电脑的 bridge 未启用文件读取能力", retryable: false };
-    case "auth/binding-revoked":
-      return { message: "授权已吊销，无法读取该文件", retryable: false };
-    case "transport/error":
-      return { message: "连接中断：" + describeError(error), retryable: true };
-    default:
-      return { message: describeError(error), retryable: true };
-  }
-}
+const MAX_SOURCE_CHARS = 40_000;
+type Resources = NonNullable<ViewerInput["resources"]>;
+type LoadedDocument = { meta: FileStatValue; entry: DeliverableCacheEntry; key: string; mode: PreviewMode; content?: string; base64?: string; notice?: string };
+type Phase = { kind: "loading"; message: string } | { kind: "error"; message: string } | { kind: "ready"; document: LoadedDocument };
 
 export function FilePreviewScreen({ sessionId, seq, index, title }: { sessionId: string; seq: number; index: number; title?: string }) {
   const colors = useCodexColors();
-  const deps = useAppStore((state) => state.deps);
-  const currentHostId = useAppStore((state) => state.currentHostId);
-  const back = useAppStore((state) => state.back);
-  const [phase, setPhase] = useState<ScreenPhase>({ kind: "loading" });
-  const abortRef = useRef<AbortController | null>(null);
-
+  const { tokens } = useTheme();
+  const deps = useAppStore((s) => s.deps);
+  const hostId = useAppStore((s) => s.currentHostId);
+  const connection = useAppStore((s) => s.phase);
+  const back = useAppStore((s) => s.back);
   const client = deps.client;
   const preview = deps.deliverablePreview;
-  const fileName = phase.kind === "loading" ? title : phase.kind === "error" ? title : phase.meta.name;
-  const canFetch = client.fileStat !== undefined && client.fileRead !== undefined && preview !== undefined;
+  const ownerRef = useRef({ hostId: client.currentHost?.hostId ?? hostId, bindingId: client.currentHost?.bindingId });
+  const [phase, setPhase] = useState<Phase>({ kind: "loading", message: "正在读取文件信息…" });
+  const [source, setSource] = useState(false);
+  const [interactive, setInteractive] = useState(false);
+  const [resources, setResources] = useState<Resources | undefined>();
+  const [resourceError, setResourceError] = useState<string>();
+  const [nonce, setNonce] = useState(randomUUID);
+  const [viewerRevision, setViewerRevision] = useState(0);
+  const controllerRef = useRef<AbortController | null>(null);
+  const scopeRef = useRef<(() => boolean) | null>(null);
+  const requestedRef = useRef(false);
+  const resourceEpoch = useRef(0);
+  const resourceController = useRef<AbortController | null>(null);
+  const identity = connection.kind === "ready" ? `${hostId}:${connection.hostBootId}:${connection.generation}` : `${hostId}:offline`;
+  const target = useMemo(() => ({ sessionId, target: { seq, index } }), [sessionId, seq, index]);
 
-  /** stat → (out-of-workspace gate) → download → render. */
-  const load = useCallback(
-    async (options?: { skipCache?: boolean }) => {
-      const cacheStore = preview?.cache;
-      const cacheKey = preview?.cacheKey;
-      if (client.fileStat === undefined || client.fileRead === undefined || cacheStore === undefined || cacheKey === undefined) {
-        setPhase({ kind: "error", message: "此构建缺少预览支持（缓存或主机 API 不可用）", retryable: false });
-        return;
+  const abortHostReads = useCallback(() => {
+    if (!scopeRef.current?.()) return;
+    void client.fileReadAbort?.(target).catch(() => undefined);
+    if (client.capabilities?.includes("file/resource")) void client.fileResourceAbort?.(target).catch(() => undefined);
+    if (client.capabilities?.includes("file/preview")) void client.filePreviewAbort?.({ ...target, format: "pdf" }).catch(() => undefined);
+  }, [client, target]);
+
+  const load = useCallback(async (skipCache = false) => {
+    abortHostReads();
+    controllerRef.current?.abort();
+    resourceController.current?.abort(); resourceEpoch.current += 1;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const originHost = client.currentHost;
+    const originPhase = client.phase;
+    const current = () => !controller.signal.aborted && client.currentHost?.hostId === originHost?.hostId && client.currentHost?.bindingId === originHost?.bindingId && client.phase === originPhase;
+    scopeRef.current = current;
+    setSource(false); setInteractive(false); setResources(undefined); setResourceError(undefined); setNonce(randomUUID()); requestedRef.current = false;
+    setPhase({ kind: "loading", message: "正在读取文件信息…" });
+    const check = () => { if (!current()) throw new Error("连接已变化，请重新打开文件"); };
+    try {
+      if (!preview || !client.fileStat || !client.fileRead || !client.capabilities?.includes("file") || client.phase.kind !== "ready") throw new Error("电脑尚未连接或未提供文件读取能力");
+      if (originHost?.hostId !== ownerRef.current.hostId || originHost?.bindingId !== ownerRef.current.bindingId) throw new Error("此文件属于另一台电脑或配对，请返回原会话重新打开");
+      const meta = await client.fileStat(target); check();
+      if ((meta.bytes ?? 0) > DEFAULT_LIMITS.fileMaxBytes) throw new Error("文件超过 64 MiB，无法下载");
+      if (needsWorkspaceConfirmation(meta)) {
+        const confirmed = await new Promise<boolean>((resolve) => Alert.alert(workspaceConfirmationTitle(workspaceRiskOf(meta)), meta.path, [
+          { text: "取消", style: "cancel", onPress: () => resolve(false) },
+          { text: "继续预览", onPress: () => resolve(true) },
+        ], { cancelable: true, onDismiss: () => resolve(false) }));
+        check(); if (!confirmed) { back(); return; }
       }
-      const api: DeliverableFileApi = {
-        stat: (args) => client.fileStat!(args),
-        read: (args) => client.fileRead!(args),
-      };
-      const cache = cacheStore;
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      setPhase({ kind: "loading" });
-      try {
-        const meta = await api.stat({ sessionId, target: { seq, index } });
-        const proceed = async (): Promise<void> => {
-          const key = await cacheKey(cacheKeyMaterial(currentHostId ?? "host", sessionId, seq, index, meta.version));
-          const cached = options?.skipCache === true ? null : await cache.lookup(key);
-          if (cached !== null) {
-            if (meta.kind === "text") {
-              const content = await cache.readText(key, cached.ext);
-              setPhase({ kind: "text", meta, content, cached: true });
-            } else {
-              setPhase({ kind: "binary", meta, cached: true });
-            }
-            return;
+      const bindingScope = `${originHost?.hostId ?? hostId}:${originHost?.bindingId ?? "binding"}`;
+      const key = await preview.cacheKey(cacheKeyMaterial(bindingScope, sessionId, seq, index, meta.version)); check();
+      setPhase({ kind: "loading", message: "正在下载文件…" });
+      const entry = await preview.cache.fetch(key, { sessionId, seq, index }, meta, {
+        stat: async (args) => { check(); return client.fileStat!(args); },
+        read: async (args) => { check(); const value = await client.fileRead!(args); check(); return value; },
+      }, { chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal: controller.signal, skipCache,
+        onProgress: (received) => { if (current()) setPhase({ kind: "loading", message: `正在下载 ${received} / ${meta.bytes ?? "?"} 字节` }); },
+      }); check();
+      if (!entry.verified) throw new Error("文件未下载完整，请重新载入");
+      let mode = previewMode(meta.name, meta.kind);
+      let content: string | undefined;
+      let base64: string | undefined;
+      let notice: string | undefined;
+      if (mode === "office") {
+        if (!client.capabilities?.includes("file/preview") || !client.filePreviewStat || !client.filePreviewRead) {
+          mode = "download"; notice = "此电脑未提供 Office 转换，可用系统应用打开。";
+        } else {
+          try {
+            setPhase({ kind: "loading", message: "正在转换 Office 文档…" });
+            const args = { ...target, format: "pdf" as const, expectedSourceVersion: meta.version };
+            const rendered = await client.filePreviewStat(args); check();
+            const bytes = await readPreviewBytes(async (offset, length) => {
+              check(); return client.filePreviewRead!({ ...args, expectedVersion: rendered.version, offset, length });
+            }, { ...rendered, maxBytes: 32 * 1024 * 1024, chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal: controller.signal }); check();
+            base64 = encodeBase64(bytes); mode = "pdf";
+            if (rendered.missingFonts.length) notice = `缺少字体，排版可能不同：${rendered.missingFonts.join("、")}`;
+          } catch (error) {
+            check(); mode = "download"; notice = `Office 预览失败：${describeError(error)}。可用系统应用打开原文件。`;
           }
-          setPhase({ kind: "downloading", meta, received: 0 });
-          const entry = await cache.fetch(key, { sessionId, seq, index }, meta, api, {
-            chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes,
-            ...(controller.signal === undefined ? {} : { signal: controller.signal }),
-            onProgress: (received) => {
-              setPhase((current) => (current.kind === "downloading" ? { ...current, received } : current));
-            },
-          });
-          if (controller.signal.aborted) return;
-          if (meta.kind === "text") {
-            const content = await cache.readText(key, entry.ext);
-            setPhase({ kind: "text", meta, content, cached: false });
-          } else {
-            setPhase({ kind: "binary", meta, cached: false });
-          }
-        };
-        // Threat-model gate (plan §4): a declaration outside the session
-        // workspace — or one whose location the host could NOT vouch for — may
-        // be sensitive; show the FULL host path before any byte leaves the
-        // machine, not just the basename the card displayed. Fail-closed:
-        // `inWorkspace` is optional, so only an explicit `true` skips this.
-        if (needsWorkspaceConfirmation(meta)) {
-          const risk = workspaceRiskOf(meta);
-          setPhase({ kind: "confirm-outside", meta, risk });
-          Alert.alert(workspaceConfirmationTitle(risk), meta.path, [
-            { text: "取消", style: "cancel", onPress: () => back() },
-            { text: "仍然下载", style: "destructive", onPress: () => void proceed() },
-          ]);
-          return;
         }
-        await proceed();
-      } catch (error) {
-        const code = errorCodeOf(error);
-        if (code === "transport/error") {
-          setPhase({ kind: "error", message: "连接中断，请重试", retryable: true });
-          return;
+      } else if (mode !== "download" && entry.bytes > renderByteLimit(mode)) {
+        mode = "download"; notice = "文件超过此查看器的渲染上限，可用系统应用打开。";
+      } else if (mode !== "download") {
+        if (["text", "code", "markdown", "html"].includes(mode)) content = await preview.cache.readText(key, entry.ext);
+        else {
+          base64 = encodeBase64(await preview.cache.readBytes(key, entry.ext));
+          if (["svg", "csv", "tsv"].includes(entry.ext) && meta.kind === "text") content = await preview.cache.readText(key, entry.ext);
         }
-        const info = statErrorText(error);
-        setPhase({ kind: "error", message: info.message, retryable: info.retryable });
+        check();
       }
-    },
-    [canFetch, client, preview, sessionId, seq, index, currentHostId, back],
-  );
+      setPhase({ kind: "ready", document: { meta, entry, key, mode, content, base64, notice } });
+    } catch (error) { if (current()) setPhase({ kind: "error", message: describeError(error) }); }
+  }, [client, preview, hostId, target, sessionId, seq, index, back, abortHostReads]);
 
   useEffect(() => {
     void load();
-    return () => {
-      abortRef.current?.abort();
-      void client.fileReadAbort?.({ sessionId, target: { seq, index } }).catch(() => undefined);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, seq, index]);
+    return () => { abortHostReads(); controllerRef.current?.abort(); resourceController.current?.abort(); resourceEpoch.current += 1; };
+  }, [load, identity, abortHostReads]);
 
-  const cancelDownload = (): void => {
-    abortRef.current?.abort();
-    void client.fileReadAbort?.({ sessionId, target: { seq, index } }).catch(() => undefined);
-    back();
-  };
+  const doc = phase.kind === "ready" ? phase.document : undefined;
+  const viewerInput = useMemo<ViewerInput | undefined>(() => {
+    if (!doc || source || doc.mode === "text" || doc.mode === "download" || doc.mode === "office") return undefined;
+    return { mode: doc.mode, name: doc.meta.name, content: doc.base64 === undefined ? doc.content : undefined, base64: doc.base64, interactive, resources, nonce, dark: tokens.scheme === "dark" };
+  }, [doc, source, interactive, resources, nonce, tokens.scheme]);
+  const discovery = viewerInput !== undefined && viewerNeedsResourceDiscovery(viewerInput);
+  const viewer = useMemo(() => {
+    try { return { html: viewerInput ? buildViewerDocument(viewerInput) : undefined, error: undefined }; }
+    catch (error) { return { html: undefined, error: describeError(error) }; }
+  }, [viewerInput]);
+  const html = viewer.html;
 
-  const openWithSystem = async (): Promise<void> => {
-    if (preview === undefined || phase.kind !== "binary") return;
+  const collectResources = useCallback(async (raw: string) => {
+    if (!discovery || requestedRef.current || !doc || !scopeRef.current?.()) return;
+    const message = parseViewerResourceMessage(raw, nonce);
+    if (message === null) return;
+    if (message.type === "error") { setResourceError(message.message); return; }
+    const paths = message.paths;
+    requestedRef.current = true;
+    const activeScope = scopeRef.current;
+    const epoch = resourceEpoch.current;
+    const current = () => activeScope() && epoch === resourceEpoch.current;
+    const controller = new AbortController();
+    resourceController.current?.abort(); resourceController.current = controller;
     try {
-      const key = await preview.cacheKey(cacheKeyMaterial(currentHostId ?? "host", sessionId, seq, index, phase.meta.version));
-      const dir = new Directory(Paths.cache, "deliverables");
-      const file = new File(dir, cacheFileName(key, extOf(phase.meta.name)));
-      if (!file.exists) throw new Error("缓存文件不存在");
-      const can = await File.canPreview(file);
-      if (!can) {
-        Alert.alert("无法预览", "本机没有能打开该类型文件的应用；文件已保存在应用缓存中。");
-        return;
+      if (paths.length && (!client.capabilities?.includes("file/resource") || !client.fileResourceStat || !client.fileResourceRead)) throw new Error("此电脑不支持关联资源读取。可查看源码或使用静态预览。");
+      const result: Resources = Object.create(null);
+      let total = doc.entry.bytes;
+      for (const relativePath of paths) {
+        if (!current()) return;
+        const args = { ...target, relativePath: relativePath.split("/").map(encodeURIComponent).join("/"), expectedSourceVersion: doc.meta.version };
+        const meta = await client.fileResourceStat!(args);
+        if (!current()) return;
+        total += meta.bytes;
+        if (total > 32 * 1024 * 1024) throw new Error("页面及关联资源超过 32 MiB");
+        const bytes = await readPreviewBytes(async (offset, length) => {
+          if (!current()) throw new Error("文件预览已结束");
+          return client.fileResourceRead!({ ...args, expectedVersion: meta.version, offset, length });
+        }, { ...meta, maxBytes: 4 * 1024 * 1024, chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal: controller.signal });
+        if (!current()) return;
+        result[relativePath] = { base64: encodeBase64(bytes), mime: resourceMime(relativePath) };
       }
-      await File.preview(file, { title: phase.meta.name });
-    } catch (error) {
-      Alert.alert("打开失败", describeError(error));
-    }
+      if (current()) { setResources(result); setViewerRevision((v) => v + 1); }
+    } catch (error) { if (current()) setResourceError(describeError(error)); }
+  }, [discovery, doc, client, nonce, target]);
+
+  const openWithSystem = async () => {
+    if (!doc || !scopeRef.current?.()) return;
+    try {
+      const file = new File(new Directory(Paths.cache, "deliverables"), cacheFileName(doc.key, doc.entry.ext));
+      if (!file.exists) throw new Error("缓存已被清理，请重新载入");
+      if (!await File.canPreview(file)) throw new Error("手机没有能打开此类型文件的应用");
+      if (scopeRef.current?.()) await File.preview(file, { title: doc.meta.name });
+    } catch (error) { Alert.alert("打开失败", describeError(error)); }
+  };
+  const changeView = (kind: "source" | "interactive") => {
+    resourceController.current?.abort(); resourceEpoch.current += 1;
+    if (scopeRef.current?.() && client.capabilities?.includes("file/resource")) void client.fileResourceAbort?.(target).catch(() => undefined);
+    if (kind === "source") setSource((v) => !v);
+    else setInteractive((v) => !v);
+    setResources(undefined); setResourceError(undefined); setNonce(randomUUID()); requestedRef.current = false; setViewerRevision((v) => v + 1);
   };
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: 56, paddingHorizontal: metrics.space.lg, gap: metrics.space.md }}>
-      <Text numberOfLines={1} style={text(metrics.font.header, { weight: "600", color: colors.text })}>
-        {fileName ?? "交付物"}
-      </Text>
-      {phase.kind === "loading" ? <Text style={text(metrics.font.small, { color: colors.textTertiary })}>正在读取文件信息…</Text> : null}
-      {phase.kind === "confirm-outside" ? (
-        <View style={{ gap: metrics.space.xs }}>
-          <Text style={text(metrics.font.small, { color: colors.warn })}>{workspaceConfirmationHint(phase.risk)}</Text>
-          <Text selectable style={text(metrics.font.micro, { color: colors.textTertiary, mono: true })}>
-            {phase.meta.path}
-          </Text>
-        </View>
-      ) : null}
-      {phase.kind === "downloading" ? (
-        <View style={{ gap: metrics.space.sm }}>
-          <Text accessibilityRole="progressbar" style={text(metrics.font.small, { color: colors.textSecondary })}>
-            正在下载 {String(phase.received)} / {phase.meta.bytes === undefined ? "?" : String(phase.meta.bytes)} 字节
-          </Text>
-          <ActionButton label="取消" variant="secondary" onPress={cancelDownload} />
-        </View>
-      ) : null}
-      {phase.kind === "text" ? (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: metrics.space.sm, paddingBottom: metrics.space.xl }}>
-          {renderTextBlocks(phase.content, colors)}
-          {phase.cached ? (
-            <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>已缓存 · 离线可看</Text>
-          ) : null}
-        </ScrollView>
-      ) : null}
-      {phase.kind === "binary" ? (
-        <View style={{ gap: metrics.space.md }}>
-          <Text style={text(metrics.font.small, { color: colors.textSecondary })}>
-            {phase.meta.kind === "binary" ? "二进制文件，已下载到本机缓存。" : "文件已下载到本机缓存。"}
-          </Text>
-          <ActionButton label="用系统应用打开" variant="primary" onPress={() => void openWithSystem()} />
-        </View>
-      ) : null}
-      {phase.kind === "error" ? (
-        <View style={{ gap: metrics.space.md }}>
-          <Text style={text(metrics.font.small, { color: colors.warn })}>{phase.message}</Text>
-          {phase.retryable ? <ActionButton label="重试" variant="primary" onPress={() => void load({ skipCache: true })} /> : null}
+    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: 52, gap: metrics.space.sm }}>
+      <View style={{ paddingHorizontal: metrics.space.lg, gap: metrics.space.sm }}>
+        <Text numberOfLines={1} style={text(metrics.font.header, { weight: "600", color: colors.text })}>{doc?.meta.name ?? title ?? "交付物"}</Text>
+        <ScrollView horizontal contentContainerStyle={{ gap: metrics.space.sm }}>
           <ActionButton label="返回" variant="secondary" onPress={back} />
-        </View>
-      ) : null}
+          {doc ? <ActionButton label="重新载入" variant="secondary" onPress={() => void load(true)} /> : null}
+          {doc && canShowSource(doc.meta.name, doc.meta.kind) && doc.mode !== "download" ? <ActionButton label={source ? "预览" : "源码"} variant="secondary" onPress={() => changeView("source")} /> : null}
+          {doc?.mode === "html" && !source ? <ActionButton label={interactive ? "静态预览" : "交互预览"} variant="secondary" onPress={() => changeView("interactive")} /> : null}
+          {doc ? <ActionButton label="系统应用打开" variant="secondary" onPress={() => void openWithSystem()} /> : null}
+        </ScrollView>
+        {doc?.notice ? <Text style={text(metrics.font.small, { color: colors.warn })}>{doc.notice}</Text> : null}
+      </View>
+      {phase.kind === "loading" ? <Text style={text(metrics.font.small, { color: colors.textSecondary, marginHorizontal: metrics.space.lg })}>{phase.message}</Text> : null}
+      {phase.kind === "error" ? <View style={{ padding: metrics.space.lg, gap: metrics.space.md }}><Text style={text(metrics.font.small, { color: colors.warn })}>{phase.message}</Text><ActionButton label="重试" onPress={() => void load(true)} /></View> : null}
+      {resourceError || viewer.error ? <View style={{ padding: metrics.space.lg }}><Text style={text(metrics.font.small, { color: colors.warn })}>{resourceError ?? viewer.error}</Text></View> : html ? (
+        <WebView key={`${nonce}:${viewerRevision}:${discovery ? "discover" : "render"}`}
+          source={{ html, baseUrl: "https://preview.invalid/" }} style={{ flex: 1, backgroundColor: colors.bg }}
+          originWhitelist={["*"]}
+          javaScriptEnabled domStorageEnabled={false} allowFileAccess={false} allowFileAccessFromFileURLs={false} allowUniversalAccessFromFileURLs={false}
+          sharedCookiesEnabled={false} thirdPartyCookiesEnabled={false} mixedContentMode="never" setSupportMultipleWindows={false}
+          {...(discovery ? { onMessage: (event: { nativeEvent: { data: string } }): void => { void collectResources(event.nativeEvent.data); } } : {})}
+          onShouldStartLoadWithRequest={shouldStartPreviewNavigation}
+        />
+      ) : doc && (source || doc.mode === "text") ? (
+        <ScrollView contentContainerStyle={{ padding: metrics.space.lg }}><Text selectable style={text(metrics.font.small, { color: colors.text, mono: true, lineHeight: 21 })}>{clampText(doc.content ?? "", MAX_SOURCE_CHARS)}</Text>{(doc.content?.length ?? 0) > MAX_SOURCE_CHARS ? <Text style={text(metrics.font.small, { color: colors.warn })}>仅显示前 40,000 字符；完整内容可用系统应用打开。</Text> : null}</ScrollView>
+      ) : doc?.mode === "download" ? <Text style={text(metrics.font.small, { color: colors.textSecondary, margin: metrics.space.lg })}>{doc.notice ?? "此类型暂不支持内嵌预览，文件已下载。"}</Text> : null}
     </View>
   );
-}
-
-function extOf(name: string): string {
-  const dot = name.lastIndexOf(".");
-  return dot <= 0 ? "" : name.slice(dot + 1).toLowerCase();
-}
-/**
- * Markdown degradation (first slice): fence-split into text/code blocks; the
- * prose is rendered flat — headings/bold/lists render literally until a real
- * renderer lands (docs/archive/research/file-preview-phone.md §4.1).
- */
-function renderTextBlocks(content: string, colors: ReturnType<typeof useCodexColors>): ReactNode[] {
-  const blocks = parseMarkdownBlocks(clampText(content, MAX_RENDER_CHARS));
-  return blocks.map((block, position) => {
-    if (block.type === "code") {
-      return (
-        <View
-          key={`code:${String(position)}`}
-          style={{
-            borderRadius: 8,
-            backgroundColor: colors.bgRow,
-            borderWidth: 1,
-            borderColor: colors.border,
-            padding: metrics.space.md,
-          }}
-        >
-          {block.language === undefined ? null : (
-            <Text style={text(metrics.font.micro, { color: colors.textTertiary, marginBottom: 4 })}>{block.language}</Text>
-          )}
-          <Text selectable style={text(metrics.font.small, { color: colors.text, mono: true })}>
-            {block.content}
-          </Text>
-        </View>
-      );
-    }
-    return (
-      <Text
-        key={`text:${String(position)}`}
-        selectable
-        style={text(metrics.font.body, { color: colors.text, lineHeight: Math.round(metrics.font.body * 1.5) })}
-      >
-        {block.content}
-      </Text>
-    );
-  });
 }

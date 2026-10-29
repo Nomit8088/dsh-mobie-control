@@ -140,8 +140,8 @@ test("purposeForKind: only text previews", () => {
 
 test("downloadDeliverable streams ordered windows until eof", async () => {
   const chunks = [
-    { data: Buffer.from("abc").toString("base64"), eof: false, version: "v1", bytes: 5 },
-    { data: Buffer.from("de").toString("base64"), eof: true, version: "v1", bytes: 5 },
+    { offset: 0, length: 3, data: Buffer.from("abc").toString("base64"), eof: false, version: "v1", bytes: 5 },
+    { offset: 3, length: 2, data: Buffer.from("de").toString("base64"), eof: true, version: "v1", bytes: 5 },
   ];
   let call = 0;
   const seen = [];
@@ -205,6 +205,30 @@ test("cacheKeyMaterial joins with NUL so path parts cannot forge boundaries", ()
 // ---------------------------------------------------------------------------
 // cache release path ("forget this computer")
 // ---------------------------------------------------------------------------
+
+test("raw windows reject changed identities, reordered bytes and false EOF", async () => {
+  for (const patch of [{ version: "changed" }, { offset: 2 }, { length: 1 }, { bytes: 5, eof: true }]) {
+    const api = { read: async () => ({ offset: 0, length: 3, data: Buffer.from("abc").toString("base64"), bytes: 3, eof: true, version: "v1", ...patch }) };
+    await assert.rejects(downloadDeliverable(api, { sessionId: "s", seq: 1, index: 0 }, { chunkBytes: 3, purpose: "download", expectedVersion: "v1" }, async () => {}));
+  }
+});
+
+test("explicit reload bypasses cache and a size mismatch never promotes a partial", async () => {
+  const ops = memoryOps();
+  await ops.writeIndex([{ key: "k", name: "a.md", ext: "md", bytes: 3, lastAccessMs: 1, verified: true, version: "v1" }]);
+  const cache = new DeliverableCache(ops);
+  let calls = 0;
+  const api = { read: async () => { calls += 1; return { offset: 0, length: 3, data: Buffer.from("abc").toString("base64"), bytes: 3, eof: true, version: "v1" }; } };
+  const ref = { sessionId: "s", seq: 1, index: 0 };
+  const meta = { name: "a.md", kind: "text", bytes: 3, version: "v1" };
+  await cache.fetch("k", ref, meta, api, { chunkBytes: 3 });
+  assert.equal(calls, 0);
+  await cache.fetch("k", ref, meta, api, { chunkBytes: 3, skipCache: true });
+  assert.equal(calls, 1);
+  await assert.rejects(cache.fetch("bad", ref, { ...meta, bytes: 4 }, api, { chunkBytes: 3 }));
+  assert.equal(ops.files.has("bad.md"), false);
+  assert.equal(ops.files.has("bad.part"), false);
+});
 
 function memoryOps() {
   const files = new Map();

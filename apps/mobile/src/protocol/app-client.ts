@@ -1440,6 +1440,30 @@ export class AppClientImpl implements AppClient {
     return this.requireConnection().rpc("file/read/abort", args);
   }
 
+  async filePreviewStat(args: MethodArgsMap["file/preview/stat"]): Promise<MethodValueMap["file/preview/stat"]> {
+    return this.activityConnection("file/preview").rpc("file/preview/stat", args, 120_000);
+  }
+
+  async filePreviewRead(args: MethodArgsMap["file/preview/read"]): Promise<MethodValueMap["file/preview/read"]> {
+    return this.activityConnection("file/preview").rpc("file/preview/read", args, 30_000);
+  }
+
+  async filePreviewAbort(args: MethodArgsMap["file/preview/abort"]): Promise<MethodValueMap["file/preview/abort"]> {
+    return this.activityConnection("file/preview").rpc("file/preview/abort", args);
+  }
+
+  async fileResourceStat(args: MethodArgsMap["file/resource/stat"]): Promise<MethodValueMap["file/resource/stat"]> {
+    return this.activityConnection("file/resource").rpc("file/resource/stat", args, 30_000);
+  }
+
+  async fileResourceRead(args: MethodArgsMap["file/resource/read"]): Promise<MethodValueMap["file/resource/read"]> {
+    return this.activityConnection("file/resource").rpc("file/resource/read", args, 30_000);
+  }
+
+  async fileResourceAbort(args: MethodArgsMap["file/resource/abort"]): Promise<MethodValueMap["file/resource/abort"]> {
+    return this.activityConnection("file/resource").rpc("file/resource/abort", args);
+  }
+
   /**
    * Device tool execution seam (§5.12): bound by bootstrap to the
    * DeviceExecutor over the native kernel. Absent ⇒ dispatched device calls

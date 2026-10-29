@@ -107,7 +107,7 @@ test('every file/* and device/* code is wire-defined and never fatal', () => {
   const deviceCodes = Object.keys(ERROR_DEFINITIONS).filter((code) => code.startsWith('device/'));
   // Exact counts on purpose: adding or removing a code is a wire-contract change
   // and must be a deliberate edit to this test.
-  assert.equal(fileCodes.length, 6, fileCodes.join(', '));
+  assert.equal(fileCodes.length, 10, fileCodes.join(', '));
   // Legacy device tools (14) plus the 15 task/permission/observation errors
   // introduced by device-control/v2; their behavior is covered in device-control.test.mjs.
   assert.equal(deviceCodes.length, 29, deviceCodes.join(', '));

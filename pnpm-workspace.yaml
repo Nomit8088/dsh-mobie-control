@@ -8,4 +8,5 @@ allowBuilds:
   # scripts" guard without approving a native postinstall nobody vetted here.
   # Flip to true deliberately if that tooling actually needs the native build.
   cpu-features: false
+  esbuild: true
   ssh2: false

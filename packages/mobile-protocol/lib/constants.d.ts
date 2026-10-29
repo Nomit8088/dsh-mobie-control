@@ -61,13 +61,24 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "device"];
+export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_SESSION_GOAL_GET: "session/goal/get";
 export declare const CAP_SESSION_GOAL_UPDATE: "session/goal/update";
 export declare const CAP_ATTACHMENT: "attachment";
 /** Capability bit gating the deliverable file read surface (protocol §5.11). */
 export declare const CAP_FILE: "file";
+/** Optional bounded Office PDF and declared-document resource extensions. */
+export declare const CAP_FILE_PREVIEW: "file/preview";
+export declare const CAP_FILE_RESOURCE: "file/resource";
+export declare const FILE_PREVIEW_LIMITS: {
+    readonly resourceMaxBytes: number;
+    readonly maxBytes: number;
+    readonly cacheMaxBytes: number;
+    readonly cacheMaxEntries: 8;
+    readonly cacheTtlMs: number;
+    readonly maxPending: 2;
+};
 /** Capability bit gating the device tool channel (protocol §5.12). */
 export declare const CAP_DEVICE: "device";
 /** Optional extension: advertise only after the trusted controller is installed. */

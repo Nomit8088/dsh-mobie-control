@@ -40,6 +40,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 - 审批及提问转发、结果仲裁与恢复；子代理历史和后台任务活动。
 - 可选 `notification/subscribe` 主会话回合结束事件：不依赖手机打开会话，排除子代理与历史恢复；显式订阅后按启动代次/游标恢复，补偿事件只静默对账。本轮结束不等于自动继续目标完成，类型与兼容语义见[协议 §5.15](../../docs/shared/protocol.md)。
 - 分片附件上传、会话 `present` 已声明的宿主交付物列表和读取、会话配置及命令/技能目录。
+- 可选交付物 `file/resource` 受限关联资源读取与 `file/preview` Office 转 PDF 分片；仍从声明坐标授权，资源不得越出源文件目录，转换按连接和源版本隔离，旧客户端不受影响。范围和限额见[文件协议](../../docs/shared/protocol.md#511-交付物文件读取s16主机手机字节通道)。
 - Gateway 主动 uplink、绑定同步、授权复查及中继断线恢复。
 - 手机设备工具及 `device-control/v2`：任务来源绑定、等待授权与续接、图片分片和操作结果接线。
 

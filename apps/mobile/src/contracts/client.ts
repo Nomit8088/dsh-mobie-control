@@ -233,6 +233,12 @@ export interface AppClient {
   fileStat?(args: MethodArgsMap["file/stat"]): Promise<MethodValueMap["file/stat"]>;
   fileRead?(args: MethodArgsMap["file/read"]): Promise<MethodValueMap["file/read"]>;
   fileReadAbort?(args: MethodArgsMap["file/read/abort"]): Promise<MethodValueMap["file/read/abort"]>;
+  filePreviewStat?(args: MethodArgsMap["file/preview/stat"]): Promise<MethodValueMap["file/preview/stat"]>;
+  filePreviewRead?(args: MethodArgsMap["file/preview/read"]): Promise<MethodValueMap["file/preview/read"]>;
+  filePreviewAbort?(args: MethodArgsMap["file/preview/abort"]): Promise<MethodValueMap["file/preview/abort"]>;
+  fileResourceStat?(args: MethodArgsMap["file/resource/stat"]): Promise<MethodValueMap["file/resource/stat"]>;
+  fileResourceRead?(args: MethodArgsMap["file/resource/read"]): Promise<MethodValueMap["file/resource/read"]>;
+  fileResourceAbort?(args: MethodArgsMap["file/resource/abort"]): Promise<MethodValueMap["file/resource/abort"]>;
   /**
    * Device tool channel (protocol §5.12). Requires the `device` capability.
    * The executor binding is bootstrap-owned; the report rides every connect.

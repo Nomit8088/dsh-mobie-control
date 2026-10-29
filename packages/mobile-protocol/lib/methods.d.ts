@@ -486,6 +486,21 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap {
         sessionId: string;
         target: DeliverableTarget;
     };
+    /** Optional PDF conversion; still addressed by an authorized presented file. */
+    "file/preview/stat": FilePreviewArgs;
+    "file/preview/read": FilePreviewArgs & FileWindowArgs;
+    "file/preview/abort": {
+        sessionId: string;
+        target: DeliverableTarget;
+        format: "pdf";
+    };
+    /** Optional resources relative to an HTML/Markdown declaration, confined to its directory. */
+    "file/resource/stat": FileResourceArgs;
+    "file/resource/read": FileResourceArgs & FileWindowArgs;
+    "file/resource/abort": {
+        sessionId: string;
+        target: DeliverableTarget;
+    };
     /**
      * Device tool channel (protocol §5.12). `device/capabilities` MUST be sent
      * after `hello` and before any tool call can be dispatched to this phone;
@@ -636,6 +651,12 @@ export type MethodValueMap = DeviceControlMethodValueMap & {
     "file/stat": FileStatValue;
     "file/read": FileReadValue;
     "file/read/abort": Record<string, never>;
+    "file/preview/stat": FilePreviewStatValue;
+    "file/preview/read": FilePreviewReadValue;
+    "file/preview/abort": Record<string, never>;
+    "file/resource/stat": FileResourceStatValue;
+    "file/resource/read": FilePreviewReadValue;
+    "file/resource/abort": Record<string, never>;
     "device/capabilities": {
         accepted: true;
         effectiveTools: DeviceEffectiveTool[];
@@ -715,6 +736,44 @@ export interface FileReadValue {
     bytes?: number;
     eof: boolean;
     kind: DeliverableKind;
+}
+export interface FileWindowArgs {
+    offset?: number;
+    length?: number;
+}
+export interface FilePreviewArgs {
+    sessionId: string;
+    target: DeliverableTarget;
+    format: "pdf";
+    expectedSourceVersion?: string;
+    /** PDF identity from file/preview/stat. */
+    expectedVersion?: string;
+}
+export interface FileResourceArgs {
+    sessionId: string;
+    target: DeliverableTarget;
+    /** URL-encoded relative path, decoded once on the host; no query or fragment. */
+    relativePath: string;
+    expectedSourceVersion?: string;
+    expectedVersion?: string;
+}
+export interface FileResourceStatValue {
+    name: string;
+    bytes: number;
+    version: string;
+    sourceVersion: string;
+}
+export interface FilePreviewStatValue extends FileResourceStatValue {
+    missingFonts: string[];
+}
+export interface FilePreviewReadValue {
+    data: string;
+    length: number;
+    offset: number;
+    bytes: number;
+    eof: boolean;
+    version: string;
+    sourceVersion: string;
 }
 /** One tool's runtime state as the phone reports it (self-report, advisory). */
 export interface DeviceCapabilityReport {

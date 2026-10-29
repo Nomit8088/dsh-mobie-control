@@ -119,6 +119,8 @@ export const BRIDGE_CAPABILITIES = [
   "question",
   /** Deliverable file preview/download surface (protocol §5.11). */
   "file",
+  "file/preview",
+  "file/resource",
   /** Device tool channel (protocol §5.12): DSH tools executing on the phone. */
   "device",
 ] as const;
@@ -131,6 +133,17 @@ export const CAP_ATTACHMENT = "attachment" as const;
 
 /** Capability bit gating the deliverable file read surface (protocol §5.11). */
 export const CAP_FILE = "file" as const;
+/** Optional bounded Office PDF and declared-document resource extensions. */
+export const CAP_FILE_PREVIEW = "file/preview" as const;
+export const CAP_FILE_RESOURCE = "file/resource" as const;
+export const FILE_PREVIEW_LIMITS = {
+  resourceMaxBytes: 4 * 1024 * 1024,
+  maxBytes: 64 * 1024 * 1024,
+  cacheMaxBytes: 64 * 1024 * 1024,
+  cacheMaxEntries: 8,
+  cacheTtlMs: 5 * 60_000,
+  maxPending: 2,
+} as const;
 
 /** Capability bit gating the device tool channel (protocol §5.12). */
 export const CAP_DEVICE = "device" as const;

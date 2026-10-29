@@ -253,6 +253,22 @@ export class FileService {
         this.activeReads.delete(abortKey);
         return {};
     }
+    /** Resolve only a persisted declaration; preview extensions reuse the same authority. */
+    async locate(scope, args, signal) {
+        assertFileScope(scope);
+        signal?.throwIfAborted();
+        const declaration = await this.declarationAt(args.sessionId, args.target);
+        const resolved = await this.resolveDeclared(args.sessionId, declaration.path);
+        const info = await this.fs.stat(resolved.target, signal);
+        if (!info)
+            throw new BridgeError("file/not-found");
+        if (info.type !== "file")
+            throw new BridgeError("file/not-regular-file");
+        const version = versionString(info.version);
+        if (!version || !Number.isSafeInteger(info.size) || (info.size ?? -1) < 0)
+            throw new BridgeError("file/unavailable", "preview requires a version and known file size");
+        return { target: resolved.target, path: resolved.displayPath, version, bytes: info.size };
+    }
     /** Drop per-connection resource state when a socket goes away. */
     releaseConnection(connectionKey) {
         this.windows.forget(connectionKey);

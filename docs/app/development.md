@@ -39,6 +39,24 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 常规输出在 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建后核对实际 APK 的 versionName/versionCode 和签名，再决定发布。
 
+## 离线交付物查看器
+
+[预览页](../../apps/mobile/src/screens/FilePreviewScreen.tsx)按文件扩展名选择渲染器，复用有界下载与缓存。浏览器代码在 [viewer](../../apps/mobile/src/preview/viewer) 中，通过 [构建脚本](../../apps/mobile/tools/build-preview.mjs)把 DOMPurify、Markdown、Prism、表格 Worker、PDF.js Worker 与字体/CMap/解码数据编入离线资源；修改查看器源码或依赖后，从仓库根运行：
+
+```powershell
+pnpm --filter @dsh-mobile/mobile build:preview
+pnpm --filter @dsh-mobile/mobile test:preview:browser
+pnpm typecheck:app
+pnpm test:app
+pnpm --filter @dsh-mobile/mobile export:android
+```
+
+浏览器回归需要本机 Chrome，可用 `CHROME_PATH` 指定可执行文件；脚本使用独立临时 profile 和本地测试服务，结束时释放。它验证浏览器渲染和沙箱，不等于 Android WebView 真机验证。`build` 与 `export:android` 会先重建离线资源；直接用 Android 构建脚本或 Metro 开发前需手动运行 `build:preview`。生成的 [viewer.generated.ts](../../apps/mobile/src/preview/viewer/viewer.generated.ts)随源码交付，不手改。
+
+HTML 资源发现阶段仅解析 DOM，带随机 nonce 返回受限资源清单；App 完成读取后重新挂载 WebView，渲染阶段不设置 `onMessage`，因此不向子框架暴露原生消息桥。交互 HTML 使用不含 `allow-same-origin` 的沙箱，脚本/CSS 的 Blob 在该框架内创建；所有查看器禁止外网请求与外部导航。文件读取权威仍在 bridge，HTML 脚本没有运行时文件读取回调。
+
+`react-native-webview` 是新增原生依赖，需要 prebuild 和新 APK；JS 导出不能证明旧安装包具有 WebView。目标 Android System WebView 的兼容、内存、触摸缩放、PDF 文字选择、表格保真度及实际 Office 宿主服务均需真机/宿主验收。表格为只读数据预览，不提供 Excel 的绘图、图片、条件格式和完整样式保真，也不重新计算公式。
+
 ## 首期通知与后台运行
 
 [通知契约](../../apps/mobile/src/contracts/notifications.ts)隔离界面、运行时策略与 Android 展示；[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)在 bootstrap 接线，复用当前主连接并为其他已启用的电脑管理独立客户端，避免同一配对的主连接与通知连接相互顶替。设置按 `hostId + bindingId` 保存，默认不启用；通知与后台运行开关独立。

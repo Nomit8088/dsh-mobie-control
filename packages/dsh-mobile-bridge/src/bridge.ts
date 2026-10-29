@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION, type FilePreviewArgs, type FileResourceArgs } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobile/protocol";
 import { encodePairingUri } from "@dsh-mobile/protocol";
@@ -26,6 +26,7 @@ import { DeviceControlChannel } from "./device-control.ts";
 import { CAP_DEVICE_CONTROL_V2 } from "@dsh-mobile/protocol";
 import type { DeviceCapabilityReport } from "@dsh-mobile/protocol";
 import { FileService, type FileSystemLike } from "./files.ts";
+import { FilePreviewService, type OfficeConverterLike } from "./file-preview.ts";
 import { checkConnectionAuthorization } from "./auth.ts";
 import { PairingManager, type PairingClaimInput } from "./pairing.ts";
 import { PendingManager } from "./pending.ts";
@@ -264,6 +265,17 @@ function parseDeliverableTarget(args: Record<string, unknown>): { seq: number; i
   return { seq, index };
 }
 
+function previewVersions(args: Record<string, unknown>): { expectedVersion?: string; expectedSourceVersion?: string } {
+  const expectedVersion = optionalString(args, "expectedVersion");
+  const expectedSourceVersion = optionalString(args, "expectedSourceVersion");
+  return { ...(expectedVersion === undefined ? {} : { expectedVersion }), ...(expectedSourceVersion === undefined ? {} : { expectedSourceVersion }) };
+}
+function previewWindow(args: Record<string, unknown>): { offset?: number; length?: number } {
+  const offset = optionalNumber(args, "offset");
+  const length = optionalNumber(args, "length");
+  return { ...(offset === undefined ? {} : { offset }), ...(length === undefined ? {} : { length }) };
+}
+
 function parseFilePurpose(value: unknown): "preview" | "download" {
   if (value !== "preview" && value !== "download") {
     throw new BridgeError("protocol/args-invalid", "purpose must be preview or download");
@@ -380,6 +392,7 @@ export class Bridge {
   private titleSummaries: TitleSummaryService | undefined;
   private attachments: AttachmentService | undefined;
   private files: FileService | undefined;
+  private filePreviews: FilePreviewService | undefined;
   private deviceTools: DeviceToolChannel | undefined;
   private deviceControl: DeviceControlChannel | undefined;
   private notifications: NotificationService | undefined;
@@ -626,6 +639,10 @@ export class Bridge {
             log: (level, message) => this.log(level, message),
           });
 
+    const officeCandidate = this.optionalService<OfficeConverterLike>("officeToPdf");
+    const office = officeCandidate && typeof officeCandidate.convert === "function" && typeof officeCandidate.generation === "string" ? officeCandidate : undefined;
+    this.filePreviews = fs && this.files ? new FilePreviewService(this.files, fs, office) : undefined;
+
     // Device tool channel (protocol §5.12): optional `tools` runtime by the
     // same lazy-lookup rule — a profile without it loads fine and the `device`
     // capability is simply withheld.
@@ -766,6 +783,7 @@ export class Bridge {
           this.notifications?.unsubscribe(connection.id);
           sessions.closeConnection(connection.id);
           this.files?.releaseConnection(connection.id);
+          this.filePreviews?.releaseConnection(connection.id);
           this.deviceTools?.clearConnection(connection.id);
           this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
         },
@@ -1264,6 +1282,28 @@ export class Bridge {
             sessionId: requireString(args, "sessionId"),
             target: parseDeliverableTarget(args),
           }));
+        case "file/preview/stat":
+        case "file/preview/read": {
+          const ctx = this.previewContext(connection, CAP_FILE_PREVIEW);
+          if (args.format !== "pdf") throw new BridgeError("protocol/args-invalid");
+          const parsed: FilePreviewArgs = { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args), format: "pdf", ...previewVersions(args) };
+          const service = this.requireFilePreviews();
+          return makeResOk(id, frame.method === "file/preview/stat" ? await service.previewStat(ctx, parsed) : await service.previewRead(ctx, { ...parsed, ...previewWindow(args) }));
+        }
+        case "file/preview/abort": {
+          const ctx = this.previewContext(connection, CAP_FILE_PREVIEW);
+          if (args.format !== "pdf") throw new BridgeError("protocol/args-invalid");
+          return makeResOk(id, this.requireFilePreviews().abort(ctx, { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args) }, "pdf"));
+        }
+        case "file/resource/stat":
+        case "file/resource/read": {
+          const ctx = this.previewContext(connection, CAP_FILE_RESOURCE);
+          const parsed: FileResourceArgs = { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args), relativePath: requireString(args, "relativePath"), ...previewVersions(args) };
+          const service = this.requireFilePreviews();
+          return makeResOk(id, frame.method === "file/resource/stat" ? await service.resourceStat(ctx, parsed) : await service.resourceRead(ctx, { ...parsed, ...previewWindow(args) }));
+        }
+        case "file/resource/abort":
+          return makeResOk(id, this.requireFilePreviews().abort(this.previewContext(connection, CAP_FILE_RESOURCE), { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args) }, "resource"));
         case "device/capabilities": {
           if (!Array.isArray(args.tools)) throw new BridgeError("protocol/args-invalid", "tools must be an array");
           const reports = (args.tools as unknown[]).map((entry): DeviceCapabilityReport => {
@@ -1367,6 +1407,8 @@ export class Bridge {
       if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true) continue;
       if (cap === "attachment" && this.attachments?.available !== true) continue;
       if (cap === CAP_FILE && this.files?.available !== true) continue;
+      if (cap === CAP_FILE_RESOURCE && !this.filePreviews) continue;
+      if (cap === CAP_FILE_PREVIEW && !this.filePreviews?.pdfAvailable) continue;
       if (cap === CAP_DEVICE && this.deviceTools === undefined) continue;
       // Pending-inbox mutation (protocol §5.13) is gated on the Host actually
       // exposing the verb. Checked against the live controller every time rather
@@ -1414,6 +1456,25 @@ export class Bridge {
   private requireAttachments(): AttachmentService {
     if (this.attachments === undefined) throw new BridgeError("attachment/unavailable");
     return this.attachments;
+  }
+
+  private previewContext(connection: MobileConnection, capability: string) {
+    const scope = this.connectionScope(connection);
+    const authorize = () => {
+      if (connection.state !== "ready" || !connection.negotiatedCapabilities.includes(capability)) throw new BridgeError("protocol/unsupported-capability");
+      const result = this.store && checkConnectionAuthorization(this.store.current, connection.bindingId, connection.authEpoch, { now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt });
+      if (!result || !result.ok) throw new BridgeError(result && !result.ok ? result.code : "protocol/not-authenticated");
+      if (result.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
+      if (result.binding.deviceId !== scope.deviceId || result.binding.bindingId !== scope.bindingId) throw new BridgeError("auth/unknown-binding");
+      if (result.binding.certificateExpiresAt <= Date.now()) throw new BridgeError("auth/certificate-expired");
+    };
+    authorize();
+    return { connectionId: connection.id, scope, authorize };
+  }
+
+  private requireFilePreviews(): FilePreviewService {
+    if (!this.filePreviews) throw new BridgeError("file/unavailable");
+    return this.filePreviews;
   }
 
   private requireFiles(): FileService {
@@ -1777,6 +1838,7 @@ export class Bridge {
         // A disposer that fails must not block shutdown of the rest.
       }
     }
+    this.filePreviews?.dispose();
     this.notifications?.dispose();
     this.deviceControl?.dispose();
     this.pending?.dispose();

@@ -139,8 +139,12 @@ export async function downloadDeliverable(
       purpose: options.purpose,
       ...(version === undefined ? {} : { expectedVersion: version }),
     });
+    if (options.signal?.aborted) throw abortError();
+    if (version !== undefined && value.version !== version) throw new Error("deliverable version changed during download");
     if (value.version !== undefined) version = value.version;
     const chunk = decodeBase64(value.data);
+    if (value.offset !== offset || value.length !== chunk.length || chunk.length > options.chunkBytes || received + chunk.length > 64 * 1024 * 1024) throw new Error("invalid deliverable byte window");
+    if (value.bytes !== undefined && (offset + chunk.length > value.bytes || value.eof && offset + chunk.length !== value.bytes)) throw new Error("incomplete deliverable byte window");
     if (chunk.length > 0) {
       await sink(chunk, offset);
       received += chunk.length;
