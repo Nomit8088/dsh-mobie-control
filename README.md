@@ -9,10 +9,10 @@
 | 模块 | 源码与开发入口 | 当前源码版本 | Tag 规则 | 当前文档 |
 | --- | --- | --- | --- | --- |
 | DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.1.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
-| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.5.3 / Android versionCode 8 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
+| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.5.4 / Android versionCode 9 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
-表中是仓库版本基线，发布记录以对应模块 tag 和变更记录为准。新增功能不要求三个版本同步递增。App 0.5.3 / versionCode 8 已完成签名构建、网关上传激活及公网完整下载校验；bridge 和 Gateway 版本保持不变，不创建 tag 或推送 Git，进度见[App 变更记录](apps/mobile/CHANGELOG.md)。
+表中是仓库版本基线，发布记录以对应模块 tag 和变更记录为准。新增功能不要求三个版本同步递增。App 0.5.4 / versionCode 9 已完成签名构建、网关上传激活及公网完整下载校验；bridge 和 Gateway 版本保持不变，不创建 tag，进度见[App 变更记录](apps/mobile/CHANGELOG.md)。
 
 ## 架构
 

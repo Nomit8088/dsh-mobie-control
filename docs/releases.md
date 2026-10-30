@@ -7,10 +7,16 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.1.0 | `bridge/v0.1.0` |
-| Android App | `@dsh-mobile/mobile` | 0.5.3 / versionCode 8 | `app/v0.5.3` |
+| Android App | `@dsh-mobile/mobile` | 0.5.4 / versionCode 9 | `app/v0.5.4` |
 | Gateway | `@dsh-mobile/gateway` | 0.0.0 | `gateway/v0.0.0` |
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
+
+### 2026-10-30 App 0.5.4 / versionCode 9 发布状态
+
+本轮仅发布 App，bridge 仍为 0.1.0，Gateway 仍为 0.0.0。用户授权构建 0.5.4 APK 并上传网关；不创建 tag。签名 Release 构建、版本与签名核对、离线清单自验及网关 stage/activate 已完成，网关由 0.5.3 / vc8 激活至 0.5.4 / vc9，旧 APK 保留。公网清单逐字节一致、TLS SPKI、签名、完整 APK 字节数及摘要、Range 下载均已验证通过，网关健康检查正常且未重启；产物与测试证据集中记录在[App 变更记录](../apps/mobile/CHANGELOG.md)。[下载 0.5.4 / vc9 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-9.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。验证基线为 `9a340b4` 加本次版本元数据与记录。
+
+本版包含 vc8 之后的本地诊断包、ROM 后台向导、屏幕出站脱敏，以及动作核验、流式合并、RPC 预算、附件卡片、电脑管理和本地草稿等已合入未发布能力。旧电脑端仍可聊天；屏幕脱敏与诊断导出需要新 APK。真机安装与小米 15 验收另做。
 
 ### 2026-10-28 App 0.5.3 / versionCode 8 发布状态
 
