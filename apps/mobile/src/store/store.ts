@@ -122,6 +122,7 @@ import {
 import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } from "../contracts/update.ts";
 import { INITIAL_GOAL, createSessionGoalController, type SessionGoalState, type SessionGoalActions } from "./session-goal.ts";
 import { INITIAL_ACTIVITY, createSessionActivityController, type SessionActivityState, type SessionActivityActions } from "./session-activity.ts";
+import { createStreamPublisher, isCoalescibleChatChunk, type StreamPublisher } from "./stream-publisher.ts";
 
 /**
  * New-session failures need actionable copy: the three workspace codes each
@@ -787,6 +788,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     // -- internal helpers -------------------------------------------------
 
     type ControlScope = { hostId: string; generation: number; epoch: number };
+    type ChatPublication = { state: ChatViewState; request: number };
+    let chatPublisher: StreamPublisher<ChatPublication> | null = null;
+    let chunkReducer: ChatReducer | null = null;
     let disposed = false;
     let appForeground = true;
     let notificationsStarted = false;
@@ -1151,6 +1155,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function setChatState(state: ChatViewState | null): void {
+      chatPublisher?.clear();
       set({ chat: state });
     }
 
@@ -1654,8 +1659,22 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       detachReducer();
       const created = deps.createChatReducer(sessionId);
       reducer = created;
+      let previous = created.getState();
+      const originScope = controlScope();
+      const originBindingId = currentBindingId();
+      const publisher = createStreamPublisher<ChatPublication>((publication) => {
+        if (disposed || reducer !== created || !currentScope(originScope)
+            || currentBindingId() !== originBindingId || subscriptionRequest !== publication.request
+            || get().activeSessionId !== sessionId) return;
+        setChatState(publication.state);
+      });
+      chatPublisher = publisher;
       reducerUnsubscribe = created.subscribe((state) => {
-        setChatState(state);
+        // Only UI publication waits: every chunk has already passed the reducer's
+        // revision/index checks, and business projections still reconcile below.
+        const deferred = chunkReducer === created && currentScope(originScope) && !get().stopping && isCoalescibleChatChunk(previous, state);
+        previous = state;
+        publisher.push({ state, request: subscriptionRequest }, deferred);
         // Every reducer emission may carry a new `inbox` derivation, so the
         // optimistic rows are reconciled here — one place, so the strip can never
         // render a row the projection has already retired.
@@ -1666,6 +1685,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function detachReducer(): void {
+      chatPublisher?.dispose();
+      chatPublisher = null;
       if (reducerUnsubscribe !== null) {
         reducerUnsubscribe();
         reducerUnsubscribe = null;
@@ -1749,6 +1770,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     async function subscribeSession(sessionId: string, title?: string): Promise<boolean> {
+      chatPublisher?.clear();
       goalController.reset();
       activity.reset();
       clearPendingQueue();
@@ -1780,6 +1802,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     async function resyncActiveSession(reason: string): Promise<void> {
+      chatPublisher?.clear();
       const sessionId = get().activeSessionId;
       if (sessionId === null || resyncInFlight) return;
       if (resyncAttempts >= 5) {
@@ -1853,7 +1876,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     function applyPhase(phase: ConnectionPhase): void {
       if (disposed) return;
       const previous = get().phase;
-      if (phase.kind !== "ready" || previous.kind !== "ready" || phase.generation !== previous.generation || phase.hostBootId !== previous.hostBootId) clearControls(false);
+      if (phase.kind !== "ready" || previous.kind !== "ready" || phase.generation !== previous.generation || phase.hostBootId !== previous.hostBootId) {
+        chatPublisher?.clear();
+        clearControls(false);
+      }
       const hostId = get().currentHostId;
       set({
         phase,
@@ -1942,7 +1968,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     function onAssistant(frame: AssistantFrame): void {
       if (!isActiveSession(frame.sessionId)) return;
-      reducer?.applyAssistant(frame.frame);
+      const previous = chunkReducer;
+      chunkReducer = frame.frame?.type === "chunk" ? reducer : null;
+      try {
+        reducer?.applyAssistant(frame.frame);
+      } finally {
+        chunkReducer = previous;
+      }
     }
 
     function onSubEnd(frame: SubEndFrame): void {
@@ -1952,6 +1984,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function onApproval(frame: ApprovalRequestFrame): void {
+      chatPublisher?.flush();
       const existing = get().pending[frame.pendingId];
       const title = knownSession(frame.sessionId)?.title;
       const card = pendingCardFromApproval(frame);
@@ -1969,6 +2002,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function onQuestion(frame: QuestionRequestFrame): void {
+      chatPublisher?.flush();
       const existing = get().pending[frame.pendingId];
       const title = knownSession(frame.sessionId)?.title;
       const card = pendingCardFromQuestion(frame);
@@ -2478,6 +2512,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         void get().closeSession();
       },
       resetTo(route) {
+        chatPublisher?.clear();
         set({ routes: [route] });
       },
       replaceTop(route) {
@@ -3655,6 +3690,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       async stopCurrentSession() {
         const sessionId = get().activeSessionId;
         if (sessionId === null || get().stopping) return;
+        chatPublisher?.flush();
         // Never optimistically delete the streaming row / pending cards here:
         // wait for interaction/closed or the stream end (protocol §5.4).
         set({ stopping: true, sendError: undefined });

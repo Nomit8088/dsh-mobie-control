@@ -11,7 +11,8 @@
 | LAN TLS、扫码/手填配对、绑定及吊销 | bridge + App | 已实现；[插件指南](../bridge/development.md) |
 | 公网中继、主机在线状态、设备 session 与授权同步 | Gateway + bridge + App | 已实现；[网关指南](../gateway/operations.md)；真机网络恢复需目标环境验收 |
 | 电脑管理、拖拽排序与快捷列表显示偏好 | App | 已实现；[电脑管理](../app/usage.md#电脑管理)；偏好仅在本机保存，隐藏不影响配对/连接/通知；实际拖拽与重启恢复待新 APK 验收 |
-| 会话创建、流式、历史分页、发送/停止 | bridge + App | 已实现；[App 使用](../app/usage.md) |
+| 会话创建、流式、历史分页、发送/停止 | bridge + App | 已实现；[App 使用](../app/usage.md)；正常 chunk 约 32 ms 合并展示发布，协议仍逐帧校验，切换/重同步清理旧调度；性能收益待真机测量 |
+| 客户端 RPC 排队预算、总时限及本地取消 | App | 已实现；[开发约定](../app/development.md#聊天流式发布与-rpc-预算)，有界等待队列与派发阶段错误元数据，不改变线协议、不撤销远端副作用 |
 | 本地新会话草稿、首次发送创建与历史空白过滤 | App + bridge | 已实现；[草稿生命周期](../app/development.md)、[列表口径](protocol.md)；两端需更新，真机/实际宿主验收另做 |
 | 工作区选择、分页会话列表、归档、置顶、排序 | bridge + App | 已实现；[分页记录](../archive/handoff/2026-10-26-session-list-scaling.md) |
 | 跨工作区运行中 / 待审批提示 | bridge + App | 已实现；[活动记录](../archive/handoff/2026-10-26-workspace-activity.md) |
@@ -27,7 +28,7 @@
 | 已发送图片缩略图/大图和文件类型卡片 | App + bridge | 已实现；[使用说明](../app/usage.md#附件与交付物)；图片经可选 `session/attachment` 有界读取及摘要校验，需新版 bridge 和新 App，实际宿主/Android 待验收 |
 | 主机 present 交付物读取、缓存与预览 | bridge + App | 已实现；[App 使用](../app/usage.md)；HTML/Markdown/代码/图片/PDF/表格离线渲染，Office 经可选主机转换；Android WebView 与真实宿主转换待验收 |
 | 本地助手、模型适配与账户授权流程 | App | 已实现；[本地助手与控制](../app/device-control.md)；真人账号推理与设备生命周期另验 |
-| 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；系统/ROM 实机矩阵待验 |
+| 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；UI 动作新增有界核验和授权内新无图观察，详见[手机控制](../app/device-control.md)，系统/ROM 实机矩阵待验 |
 | 手机授权分层列表、资源详情与系统权限管理 | App | 已实现；[手机控制说明](../app/device-control.md)；真实 ROM 权限弹窗及设置返回需设备验收 |
 | APK 离线签名、校验、分发、下载及安装入口 | App + Gateway | 已实现；[App 开发](../app/development.md)、[网关运维](../gateway/operations.md) |
 | 开屏、深浅色、字号和减少动态效果 | App | 已实现；[视觉规范](../app/ui-style.md)；目标设备冷启动仍需回归 |
@@ -36,7 +37,7 @@
 
 | 验收项 | 归属 | 关闭条件 |
 | --- | --- | --- |
-| 手机控制 v2 真机调用链 | App / bridge | 实际设备验证观察/动作、ResourceIntent等待续接、撤销竞争、断线查账；覆盖目标 Android 版本和 ROM |
+| 手机控制 v2 真机调用链 | App / bridge | 实际设备验证观察/动作、输入回读与目标应用核验、动画/输入法/滚动静稳及超时、新无图观察续用、ResourceIntent等待续接、撤销竞争、断线查账；覆盖目标 Android 版本和 ROM |
 | Android 生命周期与权限 | App | Wi-Fi/蜂窝、后台/Doze、锁屏/分屏、输入法、SAF 提供者及卸载后的身份重建 |
 | 首期通知与后台连接的小米 15 验收 | App / bridge | 真实 APK 验证通知/渠道权限、冷启动点击、跨电脑与延迟连接导航、快捷处理与多端竞争、长期锁屏/Doze/切网、手动暂停持久化、控制提示及本地停止；不把 JS 导出或单元测试当作已安装/实达证据 |
 | Gateway 网络恢复及发布管理 | Gateway / App | 目标部署验证 uplink 恢复、吊销传播、隧道上传/激活与手机更新整链路 |

@@ -1,5 +1,5 @@
 /** Phone authority for both local and remote control. No transport/model identity is trusted. */
-import { validateDeviceControlArgs, validateDeviceControlValue, validateDeviceControlOperation, isDeviceControlMethod } from "@dsh-mobile/protocol";
+import { assertDeviceControlFrameBudget, DEVICE_CONTROL_LIMITS, validateDeviceControlArgs, validateDeviceControlValue, validateDeviceControlOperation, isDeviceControlMethod } from "@dsh-mobile/protocol";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type {
   ControlAction, ControlAuditEntry, ControlContinuation, ControlEvent, ControlGrant, ControlOperationInput,
@@ -215,6 +215,8 @@ export class ControlService {
         op = { operationId: input.operationId, taskId: task.taskId, requestHash, operation: input.operation, generation: task.generation, phase: "accepted", effect: "not_started", verification: "not_checked", createdAt: this.now(), resourceIds: [] };
         s.operations.push(op);
       }
+      // A task owns one live UI step through post-action verification. File work is independent.
+      if (input.operation.startsWith("ui.") && s.operations.some((row) => row.taskId === task.taskId && row.operationId !== input.operationId && row.operation.startsWith("ui.") && (row.phase === "ready" || row.phase === "dispatched"))) return fail("device/control-busy", "当前界面操作仍在核验，请等待结果后继续");
       const requirements = this.requirements(s, input.operation, operationInput, task); op.resourceIds = requirements.map((r) => r.resource.resourceId);
       const missing = requirements.filter((r) => !this.permits(s, task, r));
       if (missing.length) {
@@ -379,6 +381,9 @@ export class ControlService {
     });
     const { task } = this.lookup(caller, this.state, input.taskId); const artifact = this.artifact(task, input.artifactId);
     await this.guardReturnedContent(caller, input.taskId, artifact.native === true);
+    // A same-generation UI action can retire its screenshot while the release gate awaits native.
+    const latest = this.lookup(caller, this.state, input.taskId).task;
+    if (this.artifact(latest, input.artifactId) !== artifact) return fail("device/stale-observation", "artifact was replaced before content release");
     return value;
   }
   async artifactBegin(caller: TrustedControlCaller, input: { taskId: string; taskGeneration?: number; mediaType: string; totalBytes: number; sha256: string }): Promise<{ uploadId: string }> {
@@ -603,6 +608,8 @@ export class ControlService {
         await this.options.native.installContext(context);
         if (input.operation === "file.create") { const selected = this.resource(s, input.input.resourceId); if (selected.kind === "file") { selected.selection = "existing"; selected.systemActions = selected.systemActions.filter((action) => action !== "create"); } }
         op.phase = "dispatched"; op.effect = "unknown";
+        // The copied native input retains its observation; callers cannot reuse it while effects settle.
+        if (input.operation.startsWith("ui.") && input.operation !== "ui.observe") this.retireObservations(taskId);
       });
       if (!context || !nativeInput) return;
       // Ledger is durable before entering native; aborting JS never claims rollback.
@@ -628,19 +635,20 @@ export class ControlService {
   }
   private bindNativeResult(s: ControlSnapshot, task: ControlTask, op: ControlOperationRecord, raw: unknown): unknown {
     const result = clone(record(raw));
-    if (op.operation === "ui.observe") {
-      const observationId = id(result.observationId, "observationId");
-      for (const [key, value] of this.observations) if (value.taskId === task.taskId) this.observations.delete(key);
-      const image = result.image === undefined ? undefined : record(result.image);
-      let imageTransform: { artifactId: string; width: number; height: number; imageToScreen: { scaleX: number; scaleY: number; offsetX: number; offsetY: number } } | undefined;
-      if (image) {
-        const transform = record(image.imageToScreen);
-        if (["scaleX", "scaleY", "offsetX", "offsetY"].some((k) => typeof transform[k] !== "number" || !Number.isFinite(transform[k])) || Number(transform.scaleX) <= 0 || Number(transform.scaleY) <= 0) return fail("device/capture-unavailable", "native image transform invalid");
-        const width = integer(image.width, 0, 4096), height = integer(image.height, 0, 4096);
-        if (!width || !height || width * height > 3_000_000) return fail("device/too-large", "native image dimensions exceed budget");
-        imageTransform = { artifactId: id(image.artifactId), width, height, imageToScreen: transform as { scaleX: number; scaleY: number; offsetX: number; offsetY: number } };
-      }
-      this.observations.set(observationId, { taskId: task.taskId, sourceId: task.sourceId, generation: task.generation, resourceId: op.resourceIds[0]!, expiresAt: Math.min(task.deadlineAt, this.now() + this.artifactTtl), ...(imageTransform ? { image: imageTransform } : {}) });
+    if (op.operation.startsWith("ui.") && op.operation !== "ui.observe") assertDeviceControlFrameBudget(result, DEVICE_CONTROL_LIMITS.maxOperationBytes);
+    if (op.operation === "ui.observe") this.bindObservation(task, op.resourceIds[0]!, result);
+    else if (op.operation.startsWith("ui.") && result.observation !== undefined) {
+      const observation = record(result.observation), resource = this.resource(s, op.resourceIds[0]);
+      // Post-action observations may only continue the same authorized app and Android user.
+      if (observation.packageName !== resource.packageName || observation.userId !== resource.userId || observation.image !== undefined) return fail("device/capture-unavailable", "post-action observation identity changed");
+      if (!Array.isArray(observation.nodes) || observation.nodes.length > 200 || observation.nodes.some((node) => {
+        const value = record(node);
+        id(value.nodeId, "nodeId");
+        return ["text", "description", "role"].some((key) => value[key] !== undefined && value[key] !== null && (typeof value[key] !== "string" || (value[key] as string).length > 1024));
+      })) return fail("device/capture-unavailable", "post-action nodes exceed budget");
+      if (integer(observation.windowId, -1) < 0 || integer(observation.rotation, -1, 3) < 0 || !Number.isFinite(Date.parse(String(observation.capturedAt))) || !Number.isFinite(Date.parse(String(observation.expiresAt))) || Date.parse(String(observation.expiresAt)) <= Math.max(this.now(), Date.parse(String(observation.capturedAt)))) return fail("device/stale-observation", "post-action observation expired");
+      this.bindObservation(task, resource.resourceId, observation);
+      result.observeRequired = false;
     }
     if ((op.operation === "file.list" || op.operation === "file.search") && Array.isArray(result.entries)) {
       const parent = this.resource(s, op.resourceIds[0]);
@@ -654,6 +662,26 @@ export class ControlService {
       if (op.operation !== "file.create") { const inherited = [...ACTIONS].filter((a) => this.permits(s, task, { resource: previous, actions: [a] })); if (inherited.length) s.grants.push({ grantId: this.makeId("grant"), sourceId: task.sourceId, resourceId: resource.resourceId, taskId: task.taskId, lifetime: "task", actions: inherited, createdAt: this.now(), expiresAt: task.deadlineAt }); }
     }
     return result;
+  }
+  private retireObservations(taskId: string): void {
+    for (const [key, value] of this.observations) if (value.taskId === taskId) this.observations.delete(key);
+    for (const [key, value] of this.artifacts) if (value.taskId === taskId && value.native) this.artifacts.delete(key);
+  }
+  private bindObservation(task: ControlTask, resourceId: string, result: Record<string, unknown>): void {
+    const observationId = id(result.observationId, "observationId");
+    const image = result.image === undefined ? undefined : record(result.image);
+    let imageTransform: { artifactId: string; width: number; height: number; imageToScreen: { scaleX: number; scaleY: number; offsetX: number; offsetY: number } } | undefined;
+    if (image) {
+      const transform = record(image.imageToScreen);
+      if (["scaleX", "scaleY", "offsetX", "offsetY"].some((key) => typeof transform[key] !== "number" || !Number.isFinite(transform[key])) || Number(transform.scaleX) <= 0 || Number(transform.scaleY) <= 0) return fail("device/capture-unavailable", "native image transform invalid");
+      const width = integer(image.width, 0, 4096), height = integer(image.height, 0, 4096);
+      if (!width || !height || width * height > 3_000_000) return fail("device/too-large", "native image dimensions exceed budget");
+      imageTransform = { artifactId: id(image.artifactId), width, height, imageToScreen: transform as { scaleX: number; scaleY: number; offsetX: number; offsetY: number } };
+    }
+    const nativeExpiry = result.expiresAt === undefined ? Infinity : Date.parse(String(result.expiresAt));
+    if (Number.isNaN(nativeExpiry) || nativeExpiry <= this.now()) return fail("device/stale-observation", "native observation expired");
+    this.retireObservations(task.taskId);
+    this.observations.set(observationId, { taskId: task.taskId, sourceId: task.sourceId, generation: task.generation, resourceId, expiresAt: Math.min(task.deadlineAt, this.now() + this.artifactTtl, nativeExpiry), ...(imageTransform ? { image: imageTransform } : {}) });
   }
   private registerNativeArtifacts(task: ControlTask, result: unknown): void {
     const image = result !== null && typeof result === "object" ? (result as Record<string, unknown>).image : undefined;

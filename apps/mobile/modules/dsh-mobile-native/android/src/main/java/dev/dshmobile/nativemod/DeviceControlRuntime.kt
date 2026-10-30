@@ -13,6 +13,7 @@ import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentHashMap
 
 /** Shared by Expo, accessibility and native socket callbacks; no task state survives process restart. */
@@ -119,15 +120,19 @@ internal class DeviceControlRuntime private constructor(private val context: Con
     val existing = journal.accept(source, task, operationId, controlHash(mapOf("operation" to operation, "input" to input)))
     val key = "$task\n$operationId"
     if (existing != null) { guard.check(supplied); complete(results[key] ?: existing.minus("requestHash")); return }
-    var dispatched = false
-    val beforeDispatch = { guard.dispatch(supplied) { journal.dispatched(source, task, operationId); dispatched = true } }
-    val finish: (Map<String, Any?>?, Throwable?) -> Unit = { result, error ->
+    val dispatched = AtomicBoolean(false)
+    val finished = AtomicBoolean(false)
+    val beforeDispatch = { guard.dispatch(supplied) { journal.dispatched(source, task, operationId); dispatched.set(true) } }
+    val finish: (Map<String, Any?>?, Throwable?) -> Unit = finish@ { result, error ->
+      // Gesture callbacks, stop races and a later failure must not settle an operation twice.
+      if (!finished.compareAndSet(false, true)) return@finish
       var failure = error
       try { guard.check(supplied, operation.startsWith("ui.")) } catch(e: Throwable) { failure = e }
-      val effect = if (failure == null) "executed" else if (dispatched) "unknown" else "not_started"
+      val effect = if (failure == null) "executed" else if (dispatched.get()) "unknown" else "not_started"
       val code = (failure as? DeviceControlException)?.code ?: if (failure != null) "device/native-failed" else null
-      journal.settle(source, task, operationId, effect, code)
-      val response = mutableMapOf<String, Any?>("phase" to "settled", "effect" to effect, "verification" to "not_checked")
+      val verification = DeviceActionVerification.verification(result, failure != null)
+      journal.settle(source, task, operationId, effect, code, verification)
+      val response = mutableMapOf<String, Any?>("phase" to "settled", "effect" to effect, "verification" to verification)
       if (failure == null) response["result"] = result
       else response["error"] = mapOf("code" to code, "message" to if(failure is DeviceControlException) failure.message else "Android operation failed", "retryable" to false)
       if (failure == null) results[key] = response

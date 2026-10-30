@@ -242,6 +242,7 @@ P3（手机 → Gateway → bridge）：先走 Gateway 的 relay 预置握手（
 
 - 心跳是**应用层 JSON ping**，不依赖 WS ping/pong（RN 的 WebSocket 对底层 ping 控制有限）。
 - 手机在后台被系统冻结后，重连时不得假设服务端仍保留旧状态：按新一代连接处理。
+- 当前 App 在服务端 `maxInFlight` 之外设本地 `maxQueuedRequests`（默认 64，可设 0）；等待队列超限立即本地拒绝，不新增协商字段。RPC 总时限从调用入口计起，覆盖排队、请求 ID 准备、派发及响应；超时或取消后的等待请求不得迟到派发。详见 §4.2。
 
 ### 2.6 多连接与 supersede
 
@@ -622,6 +623,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   `retryable`（必填 bool）、`details`（可选对象，结构化上下文）、`traceId`（可选，bridge 日志关联）。
 - 方法级超时由 `hello_ok.limits.reqTimeoutMs` 决定；`session/send`、`session/subscribe`、`session/create`
   允许 bridge 使用更长超时（建议 ≤ 60s），但必须在 `caps`/`limits` 之外通过文档约定，客户端按 60s 兜底。
+- 当前 App 的 `ProtocolConnection.rpc(method, args, timeoutMs?, { signal? })` 支持本地取消；既有三参数调用保持兼容。取消不向电脑发送撤销帧，不回滚已经派发的副作用。`transport/queue-full` 与 `transport/aborted` 是客户端本地失败，不触发连接重连；超时继续使用 `transport/timeout`。
+- 本地 RPC 错误的 `details.dispatchState` 为 `not_started`（尚未调用 socket.send）或 `unknown`（已进入派发，效果仍需对账），`details.stage` 标明 admission / queued / preparing / dispatching / awaiting-response。请求派发前先作保守标记，send 抛错也不声称远端必然未执行。排队满、取消、超时、连接关闭均清理本地槽位与监听；派发后的超时/取消不得当作安全重放证明，仍按 §4.4 的方法幂等规则处理。
 
 ### 4.3 错误码表
 
@@ -1451,6 +1454,8 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 ### 5.12 设备工具通道（D1 历史接口与当前 v2）
 
 > §5.12.1–§5.12.6 保留早期 D1/D2 通道的字段与来源，不能从旧 `device` 能力位推定 v2 支持。当前手机控制使用双方显式协商的 `device-control/v2`、来源策略与手机侧资源/任务授权；类型和校验见 [device-control.ts](../../packages/mobile-protocol/src/device-control.ts)，使用及迁移边界见[手机控制](../app/device-control.md)。
+
+当前 v2 的 UI 动作继续复用既有 `effect` 与 `verification: passed|failed|not_checked`，不新增方法或能力位。动作结果可在受限 `result` 内附 `verificationDetails`（`kind`、固定 `reason`、`waitedMs`、`stable`、可选 `changed`）及无图 `observation`。完整 `result` 仍受共享 `maxOperationBytes` 限制，动作后原生观察另设累计 UTF-8 预算。新观察必须由手机权威登记到同一来源/任务/代次/应用，成功登记才返回 `observeRequired:false`；没有新观察或旧 APK 不支持时继续显式观察。静稳/画面变化不等于业务成功，未核验的已派发操作不自动重放。核验策略与设备验收集中在[手机控制指南](../app/device-control.md)。
 
 方向与 §5.11 相反：DSH 侧经 bridge 注册 `device_*` 工具，执行体在手机上。
 **首个 bridge→手机的 `req` 方向**（协议此前所有 req 都是手机→bridge）。

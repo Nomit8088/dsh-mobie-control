@@ -10,7 +10,7 @@ import java.security.MessageDigest
 internal class DeviceOperationJournal(context: Context) : SQLiteOpenHelper(context, "device-control-operations-v2.db", null, 1) {
   init {
     setWriteAheadLoggingEnabled(true)
-    writableDatabase.execSQL("UPDATE operations SET phase='settled', effect=CASE WHEN phase='dispatched' THEN 'unknown' ELSE 'not_started' END WHERE phase!='settled'")
+    writableDatabase.execSQL("UPDATE operations SET phase='settled', effect=CASE WHEN phase='dispatched' THEN 'unknown' ELSE 'not_started' END, verification='not_checked' WHERE phase!='settled'")
   }
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL("CREATE TABLE operations(source TEXT NOT NULL,task TEXT NOT NULL,operation TEXT NOT NULL,hash TEXT NOT NULL,phase TEXT NOT NULL,effect TEXT NOT NULL,verification TEXT NOT NULL,reason TEXT,created INTEGER NOT NULL,PRIMARY KEY(source,task,operation))")
@@ -36,9 +36,10 @@ internal class DeviceOperationJournal(context: Context) : SQLiteOpenHelper(conte
     } finally { db.endTransaction() }
   }
   @Synchronized fun dispatched(source: String, task: String, operation: String) = update(source, task, operation, "dispatched", "unknown", null)
-  @Synchronized fun settle(source: String, task: String, operation: String, effect: String, reason: String?) = update(source, task, operation, "settled", effect, reason)
-  private fun update(source: String, task: String, operation: String, phase: String, effect: String, reason: String?) {
-    writableDatabase.update("operations", ContentValues().apply { put("phase", phase); put("effect", effect); put("reason", reason) },
+  @Synchronized fun settle(source: String, task: String, operation: String, effect: String, reason: String?, verification: String = "not_checked") =
+    update(source, task, operation, "settled", effect, reason, DeviceActionVerification.verification(mapOf("verification" to verification), effect != "executed"))
+  private fun update(source: String, task: String, operation: String, phase: String, effect: String, reason: String?, verification: String = "not_checked") {
+    writableDatabase.update("operations", ContentValues().apply { put("phase", phase); put("effect", effect); put("reason", reason); put("verification", verification) },
       "source=? AND task=? AND operation=?", arrayOf(source, task, operation))
   }
   @Synchronized fun get(source: String, task: String, operation: String): Map<String, Any?>? = readableDatabase.query(

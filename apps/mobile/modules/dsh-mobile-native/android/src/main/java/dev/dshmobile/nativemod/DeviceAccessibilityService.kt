@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.os.UserManager
 import android.view.Display
 import android.view.Gravity
@@ -34,6 +35,7 @@ import java.util.UUID
 class DeviceAccessibilityService : AccessibilityService() {
   private val main = Handler(Looper.getMainLooper())
   private var windowEpoch = 0L
+  private var lastWindowEventAt = 0L
   private var controlBanner: LinearLayout? = null
   private var controlBannerLabel: TextView? = null
   private var controlBannerCaller: Map<String, Any?>? = null
@@ -135,6 +137,7 @@ class DeviceAccessibilityService : AccessibilityService() {
   private val observations = mutableMapOf<String, Observation>()
   private data class Observation(val task: String, val generation: Long, val policy: Long, val epoch: Long,
     val window: Int, val rotation: Int, val resource: String, val expires: Long, val nodes: Map<String, AccessibilityNodeInfo>,
+    val fingerprint: String,
     var transformId: String? = null, var imageWidth: Int = 0, var imageHeight: Int = 0,
     var scaleX: Double = 1.0, var scaleY: Double = 1.0, var offsetX: Int = 0, var offsetY: Int = 0)
 
@@ -144,7 +147,7 @@ class DeviceAccessibilityService : AccessibilityService() {
       val ownWindow = controlBanner?.createAccessibilityNodeInfo()
       val own = ownWindow != null && ownWindow.windowId == event.windowId
       ownWindow?.recycle()
-      if (!own) invalidate()
+      if (!own) { lastWindowEventAt = SystemClock.uptimeMillis(); invalidate() }
     }
   }
   override fun onInterrupt() { invalidate(); DeviceControlRuntime.existing()?.stopAll() }
@@ -162,7 +165,10 @@ class DeviceAccessibilityService : AccessibilityService() {
   private fun rotation(): Int = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)?.rotation
     ?: controlFail("device/capture-unavailable", "display unavailable")
 
-  private fun checkedWindow(runtime: DeviceControlRuntime, supplied: Map<String, Any?>, resourceId: String, action: String): AccessibilityWindowInfo {
+  private class TargetWindowPending : Exception()
+
+  private fun checkedWindow(runtime: DeviceControlRuntime, supplied: Map<String, Any?>, resourceId: String, action: String,
+    waitingForTarget: Boolean = false): AccessibilityWindowInfo {
     val actual = runtime.guard.check(supplied, true)
     if ((getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
       controlFail("device/locked", "unlock on the phone before using screen control")
@@ -175,10 +181,13 @@ class DeviceAccessibilityService : AccessibilityService() {
     if (android.os.UserHandle.getUserHandleForUid(app.uid) != Process.myUserHandle()) controlFail("device/profile-unsupported", "application user mismatch")
     val all = windows
     val target = all.singleOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-      ?: controlFail("device/capture-unavailable", "active application window cannot be determined")
-    val root = target.root ?: controlFail("device/capture-unavailable", "active window is protected or unavailable")
+      ?: if (waitingForTarget) throw TargetWindowPending() else controlFail("device/capture-unavailable", "active application window cannot be determined")
+    val root = target.root ?: if (waitingForTarget) throw TargetWindowPending() else controlFail("device/capture-unavailable", "active window is protected or unavailable")
     try {
-      if (root.packageName?.toString() != packageName) controlFail("device/permission-revoked", "active application outside grant")
+      // Package identity alone may be checked while waiting, never the other application's text/tree.
+      val activePackage = root.packageName?.toString()
+      if (activePackage != packageName && (activePackage in blockedPackages || activePackage?.contains("permissioncontroller") == true))
+        controlFail("device/permission-revoked", "protected application requires user handoff")
       if (Build.VERSION.SDK_INT >= 30 && target.displayId != Display.DEFAULT_DISPLAY) controlFail("device/capture-unavailable", "secondary display unsupported")
       val bounds = Rect(); target.getBoundsInScreen(bounds)
       // No verified auxiliary-window adapters yet: keyboards, dialogs and overlays require handoff.
@@ -187,6 +196,10 @@ class DeviceAccessibilityService : AccessibilityService() {
           Rect.intersects(bounds, other) && (w.layer >= target.layer || w.type == AccessibilityWindowInfo.TYPE_APPLICATION) }
       }) controlFail("device/capture-unavailable", "overlapping or auxiliary window requires user handoff")
       if (target.isInPictureInPictureMode) controlFail("device/capture-unavailable", "picture in picture unsupported")
+      if (activePackage != packageName) {
+        if (waitingForTarget) throw TargetWindowPending()
+        controlFail("device/permission-revoked", "active application outside grant")
+      }
       return target
     } finally { root.recycle() }
   }
@@ -240,30 +253,46 @@ class DeviceAccessibilityService : AccessibilityService() {
     val nodes = mutableMapOf<String, AccessibilityNodeInfo>(); val rows = mutableListOf<Map<String, Any?>>()
     val max = ((input["maxNodes"] as? Number)?.toInt() ?: 200).coerceIn(0, 500)
     val expectedPackage = runtime.resource(runtime.guard.check(supplied), resourceId, "observe")["packageName"] as String
+    val expires = System.currentTimeMillis() + 30_000
+    val result = mutableMapOf<String, Any?>("observationId" to id, "packageName" to expectedPackage, "userId" to userId(), "windowId" to window.id,
+      "rotation" to screenRotation, "capturedAt" to java.time.Instant.now().toString(), "expiresAt" to java.time.Instant.ofEpochMilli(expires).toString(), "nodes" to rows)
+    // Only trusted post-action callers supply this internal budget. Account the real header and JSON rows.
+    val budget = (input["maxOutputBytes"] as? Number)?.toInt()?.coerceIn(4096, 48 * 1024)?.let {
+      DeviceObservationBudget(it, org.json.JSONObject(result).toString().toByteArray(Charsets.UTF_8).size + 64)
+    }
+    var visited = 0
     fun collect(node: AccessibilityNodeInfo, depth: Int) {
-      if (rows.size >= max || depth > 40) return
+      if (rows.size >= max || depth > 40 || budget?.exhausted == true || budget != null && ++visited > 1000) return
       if (node.packageName?.toString() != expectedPackage) controlFail("device/capture-unavailable", "mixed package node tree")
       if (node.isVisibleToUser) {
         val nodeId = "node:${rows.size}"; val bounds = Rect(); node.getBoundsInScreen(bounds)
-        nodes[nodeId] = AccessibilityNodeInfo.obtain(node)
-        rows.add(mapOf("nodeId" to nodeId, "role" to node.className?.toString(), "text" to if (node.isPassword) null else node.text?.take(1024)?.toString(),
+        val row = mapOf("nodeId" to nodeId, "role" to node.className?.toString(), "text" to if (node.isPassword) null else node.text?.take(1024)?.toString(),
           "description" to if (node.isPassword) null else node.contentDescription?.take(1024)?.toString(), "editable" to node.isEditable,
-          "clickable" to node.isClickable, "scrollable" to node.isScrollable, "bounds" to listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
+          "clickable" to node.isClickable, "scrollable" to node.isScrollable, "bounds" to listOf(bounds.left, bounds.top, bounds.right, bounds.bottom))
+        if (budget != null && !budget.accept(org.json.JSONObject(row).toString())) return
+        // The row and its native handle are admitted together, so omitted rows have no usable node ID.
+        nodes[nodeId] = AccessibilityNodeInfo.obtain(node)
+        rows.add(row)
       }
-      for (i in 0 until node.childCount) { val child = node.getChild(i) ?: continue; try { collect(child, depth + 1) } finally { child.recycle() } }
+      for (i in 0 until node.childCount) {
+        if (budget?.exhausted == true || budget != null && visited >= 1000) break
+        val child = node.getChild(i) ?: continue; try { collect(child, depth + 1) } finally { child.recycle() }
+      }
     }
     val root = window.root ?: controlFail("device/capture-unavailable", "window root unavailable")
-    val packageName = root.packageName?.toString()
     try { collect(root, 0) } catch (e: Throwable) { nodes.values.forEach { it.recycle() }; throw e } finally { root.recycle() }
     val observation = Observation(supplied.controlString("taskId"), supplied.controlLong("generation"), supplied.controlLong("policyEpoch"), epoch,
-      window.id, screenRotation, resourceId, System.currentTimeMillis() + 30_000, nodes)
-    val result = mutableMapOf<String, Any?>("observationId" to id, "packageName" to packageName, "userId" to userId(), "windowId" to window.id,
-      "rotation" to screenRotation, "capturedAt" to java.time.Instant.now().toString(), "expiresAt" to java.time.Instant.ofEpochMilli(observation.expires).toString(), "nodes" to rows)
+      window.id, screenRotation, resourceId, expires, nodes, fingerprint(window.id, screenRotation, rows))
     fun release(image: Map<String, Any?>?) {
       try {
         checkedWindow(runtime, supplied, resourceId, "observe")
         if (epoch != windowEpoch || screenRotation != rotation()) controlFail("device/stale-observation", "window changed while observing")
-        runtime.guard.dispatch(supplied, true) { observations[id] = observation; if (image != null) result["image"] = image; complete(result, null) }
+        runtime.guard.dispatch(supplied, true) {
+          // There is one current observation per task, including repeated read-only verification samples.
+          val retired = observations.filterValues { it.task == observation.task }.keys.toList()
+          retired.forEach { old -> observations.remove(old)?.nodes?.values?.forEach { it.recycle() } }
+          observations[id] = observation; if (image != null) result["image"] = image; complete(result, null)
+        }
       } catch (e: Throwable) { nodes.values.forEach { it.recycle() }; complete(null, e) }
     }
     if (input["includeImage"] != true) { release(null); return }
@@ -309,6 +338,48 @@ class DeviceAccessibilityService : AccessibilityService() {
     }
   }
 
+  private fun fingerprint(windowId: Int, screenRotation: Int, rows: Any?): String {
+    val bytes = org.json.JSONObject(mapOf("windowId" to windowId, "rotation" to screenRotation, "nodes" to rows)).toString().toByteArray(Charsets.UTF_8)
+    return java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+  }
+
+  /** Only runs after dispatch. Polling is posted to the main looper, never a blocking wait. */
+  private fun verifyAction(runtime: DeviceControlRuntime, supplied: Map<String, Any?>, resourceId: String,
+    operation: String, beforeObservation: Observation?, expectedText: String?, targetNode: AccessibilityNodeInfo?,
+    targetWindow: Int?, complete: (Map<String, Any?>?, Throwable?) -> Unit, dispatchedAt: Long = SystemClock.uptimeMillis()) {
+    val kind = when (operation) { "ui.setText" -> "text_readback"; "ui.openApp" -> "target_foreground"; else -> "ui_settled" }
+    DeviceActionVerification(kind, SystemClock::uptimeMillis, { lastWindowEventAt }, {
+      val actual = runtime.guard.check(supplied, true)
+      runtime.resource(actual, resourceId, "act"); runtime.resource(actual, resourceId, "observe")
+      if (instance !== this) controlFail("device/capture-unavailable", "accessibility service was replaced")
+      if ((getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
+        controlFail("device/locked", "unlock on the phone before verifying screen control")
+    }, { delay, tick -> main.postDelayed({ tick() }, delay); Unit }, sample@ {
+      // A launch may still be transitioning; only package identity is inspected until the target is ready.
+      val window = try { checkedWindow(runtime, supplied, resourceId, "observe", operation == "ui.openApp") }
+        catch (_: TargetWindowPending) { return@sample DeviceActionVerification.Sample(ready = false) }
+      val expectedPackage = runtime.resource(runtime.guard.check(supplied, true), resourceId, "observe")["packageName"]
+      val matches = when (operation) {
+        "ui.openApp" -> true // checkedWindow established the authorized target as the active application.
+        "ui.setText" -> if (targetNode != null && window.id == targetWindow && targetNode.refresh() &&
+          targetNode.windowId == window.id && targetNode.packageName?.toString() == expectedPackage &&
+          !targetNode.isPassword && targetNode.isVisibleToUser && targetNode.isEditable)
+          DeviceActionVerification.textMatches(targetNode.text?.toString(), expectedText!!) else null
+        else -> null
+      }
+      var observation: Map<String, Any?>? = null
+      var failure: Throwable? = null
+      // The no-image path is synchronous; all existing bounds, grants, TTL and release checks apply.
+      observe(runtime, supplied, resourceId, mapOf("includeImage" to false, "maxNodes" to 200, "maxOutputBytes" to 48 * 1024)) { value, error -> observation = value; failure = error }
+      failure?.let { throw it }
+      val value = observation ?: controlFail("device/capture-unavailable", "verification observation unavailable")
+      val afterFingerprint = fingerprint(value["windowId"] as Int, value["rotation"] as Int, value["nodes"])
+      // A different budget may sample fewer nodes. Do not mistake omitted rows for a UI change.
+      val comparable = beforeObservation?.takeIf { it.nodes.size == (value["nodes"] as List<*>).size }
+      DeviceActionVerification.Sample(value, matches, comparable?.let { it.fingerprint != afterFingerprint })
+    }, { targetNode?.recycle() }, complete, dispatchedAt).start()
+  }
+
   private fun act(runtime: DeviceControlRuntime, supplied: Map<String, Any?>, resourceId: String, operation: String, input: Map<String, Any?>,
     beforeDispatch: () -> Unit, complete: (Map<String, Any?>?, Throwable?) -> Unit) {
     val context = runtime.guard.check(supplied, true)
@@ -323,7 +394,7 @@ class DeviceAccessibilityService : AccessibilityService() {
       if (android.os.UserHandle.getUserHandleForUid(info.uid) != Process.myUserHandle()) controlFail("device/profile-unsupported", "application profile mismatch")
       val intent = packageManager.getLaunchIntentForPackage(pkg) ?: controlFail("device/capture-unavailable", "application has no launcher")
       runtime.guard.dispatch(supplied, true) { beforeDispatch(); startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)); invalidate() }
-      complete(mapOf("dispatched" to true, "verification" to "not_checked", "observeRequired" to true), null)
+      verifyAction(runtime, supplied, resourceId, operation, null, null, null, null, complete)
       return
     }
     val window = checkedWindow(runtime, supplied, resourceId, "act")
@@ -350,11 +421,31 @@ class DeviceAccessibilityService : AccessibilityService() {
         if (!bounds.contains(x.toInt(), y.toInt())) controlFail("protocol/args-invalid", "point outside current window")
         if (bannerBounds()?.contains(x.toInt(), y.toInt()) == true) controlFail("device/permission-revoked", "Control indicator is protected")
         val path = Path().apply { moveTo(x, y) }; beforeDispatch()
+        val dispatchedAt = SystemClock.uptimeMillis()
+        var gestureFinished = false
+        val callbackTimeout = Runnable {
+          if (!gestureFinished) {
+            gestureFinished = true
+            // Even a missing gesture callback has a bounded settlement, without redispatch.
+            complete(null, DeviceControlException("device/result-unknown", "gesture completion was not confirmed"))
+          }
+        }
         val accepted = dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, if(operation == "ui.longPress") 600 else 80)).build(), object : GestureResultCallback() {
-          override fun onCompleted(gestureDescription: GestureDescription?) { complete(mapOf("dispatched" to true, "verification" to "not_checked"), null) }
-          override fun onCancelled(gestureDescription: GestureDescription?) { complete(null, DeviceControlException("device/result-unknown", "gesture cancelled after dispatch")) }
+          override fun onCompleted(gestureDescription: GestureDescription?) {
+            if (gestureFinished) return
+            gestureFinished = true; main.removeCallbacks(callbackTimeout)
+            verifyAction(runtime, supplied, resourceId, operation, observation, null, null, null, complete, dispatchedAt)
+          }
+          override fun onCancelled(gestureDescription: GestureDescription?) {
+            if (gestureFinished) return
+            gestureFinished = true; main.removeCallbacks(callbackTimeout)
+            complete(null, DeviceControlException("device/result-unknown", "gesture cancelled after dispatch"))
+          }
         }, main)
-        if (!accepted) complete(null, DeviceControlException("device/result-unknown", "gesture dispatch not confirmed"))
+        if (!accepted) {
+          gestureFinished = true
+          complete(null, DeviceControlException("device/result-unknown", "gesture dispatch not confirmed"))
+        } else main.postDelayed(callbackTimeout, DeviceActionVerification.MAX_WAIT_MS)
         invalidate(); return@dispatch
       }
       val code = when(operation) { "ui.tap" -> AccessibilityNodeInfo.ACTION_CLICK; "ui.longPress" -> AccessibilityNodeInfo.ACTION_LONG_CLICK
@@ -373,10 +464,18 @@ class DeviceAccessibilityService : AccessibilityService() {
       if (operation == "ui.setText") { val text = input["text"] as? String ?: controlFail("protocol/args-invalid", "text required")
         if (text.length > 16_384) controlFail("device/too-large", "text exceeds limit")
         arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
-      beforeDispatch()
-      val accepted = if (operation == "ui.back") performGlobalAction(GLOBAL_ACTION_BACK) else node!!.performAction(code, arguments)
-      invalidate()
-      complete(mapOf("dispatched" to accepted, "verification" to "not_checked"), if (accepted) null else DeviceControlException("device/result-unknown", "Android did not confirm action"))
+      // Keep an independent node handle: invalidation recycles every handle from the old observation.
+      val readbackNode = if (operation == "ui.setText") AccessibilityNodeInfo.obtain(node!!) else null
+      try {
+        beforeDispatch()
+        val accepted = if (operation == "ui.back") performGlobalAction(GLOBAL_ACTION_BACK) else node!!.performAction(code, arguments)
+        invalidate()
+        if (!accepted) {
+          readbackNode?.recycle()
+          complete(null, DeviceControlException("device/result-unknown", "Android did not confirm action"))
+        } else verifyAction(runtime, supplied, resourceId, operation, observation,
+          if (operation == "ui.setText") input["text"] as String else null, readbackNode, window.id, complete)
+      } catch (error: Throwable) { readbackNode?.recycle(); throw error }
     }
   }
 

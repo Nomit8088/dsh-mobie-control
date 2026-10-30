@@ -85,7 +85,7 @@ import type { HostBinding } from "../contracts/host.ts";
 import type { PinnedSocket, PinnedTransport } from "../contracts/transport.ts";
 import { isSupportedImageMediaType } from "../attachments/limits.ts";
 import { verifyBindingCertificate, type CertificateFailure } from "./certificate.ts";
-import { ClientProtocolError, isRetryableCloseCode, type CloseInfo } from "./errors.ts";
+import { ClientProtocolError, isRetryableCloseCode, type ClientProtocolErrorOptions, type CloseInfo } from "./errors.ts";
 
 /** Caps the App requires from the bridge; sent in hello (§3.3.2 / §3.5). */
 export const DEFAULT_CLIENT_CAPS: readonly string[] = [
@@ -116,6 +116,9 @@ const METHOD_TIMEOUT_OVERRIDES: Readonly<Record<string, number>> = {
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const CLOSE_FALLBACK_MS = 1_500;
 const MAX_TRACKED_ATTEMPTS = 64;
+/** Client-local waiting budget; independent of the host's maxInFlight limit. */
+export const DEFAULT_MAX_QUEUED_REQUESTS = 64;
+const MAX_TIMER_MS = 2_147_483_647;
 
 type TimerHandle = ReturnType<typeof setTimeout>;
 
@@ -186,6 +189,33 @@ export interface ConnectionCallbacks {
   onDeviceCancel?: (callId: string, reason?: string) => void;
 }
 
+export type RpcStage = "admission" | "queued" | "preparing" | "dispatching" | "awaiting-response";
+
+/** These are local facts: cancellation after send does not undo remote effects. */
+export interface RpcFailureDetails {
+  dispatchState: "not_started" | "unknown";
+  stage: RpcStage;
+}
+
+export class RpcLocalError extends ClientProtocolError {
+  readonly details: Readonly<RpcFailureDetails>;
+
+  constructor(code: string, message: string, details: RpcFailureDetails, options: ClientProtocolErrorOptions = {}) {
+    super(code, message, options);
+    this.details = Object.freeze({ ...details });
+  }
+
+  override toWire(): WireError {
+    const error = super.toWire();
+    return { ...error, details: { ...error.details, ...this.details } };
+  }
+}
+
+export interface RpcOptions {
+  /** Stops local waiting only; no remote cancellation or automatic replay. */
+  signal?: AbortSignal;
+}
+
 export interface ConnectionOptions {
   transport: PinnedTransport;
   crypto: DeviceCrypto;
@@ -203,6 +233,8 @@ export interface ConnectionOptions {
   /** ±20% ping jitter source, injectable for determinism (§2.5). */
   random?: () => number;
   handshakeTimeoutMs?: number;
+  /** Nonnegative client-local waiting capacity; 0 rejects when all slots are occupied. */
+  maxQueuedRequests?: number;
   /** P3: transport kind (defaults to "lan") */
   transportKind?: "lan" | "relay";
   /** P3: relay parameters when transportKind is "relay" */
@@ -236,14 +268,20 @@ export type ServerFrame =
 
 interface PendingRpc {
   method: string;
-  timer: TimerHandle;
+  args: Record<string, unknown>;
+  socket: PinnedSocket;
+  generation: number | undefined;
+  deadline: number;
+  timeoutMs: number;
+  stage: RpcStage;
+  dispatched: boolean;
+  settled: boolean;
+  hasSlot: boolean;
+  id: string | undefined;
+  timer: TimerHandle | undefined;
+  signal: AbortSignal | undefined;
+  onAbort: (() => void) | undefined;
   resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  release: () => void;
-}
-
-interface SlotWaiter {
-  resolve: () => void;
   reject: (error: Error) => void;
 }
 
@@ -335,6 +373,7 @@ export class ProtocolConnection {
   private readonly requestedCaps: readonly string[];
   private offeredCaps: readonly string[] = [];
   private readonly handshakeTimeoutMs: number;
+  private readonly maxQueuedRequests: number;
 
   private identity: DeviceIdentity | undefined;
   private socket: PinnedSocket | undefined;
@@ -346,9 +385,11 @@ export class ProtocolConnection {
   private handshakeTimer: TimerHandle | undefined;
   private challengeReceived = false;
   private readonly pending = new Map<string, PendingRpc>();
+  /** Includes queued requests and requests still waiting on async request IDs. */
+  private readonly activeRpcs = new Set<PendingRpc>();
   private rpcCounter = 0;
   private inFlight = 0;
-  private slotWaiters: SlotWaiter[] = [];
+  private slotWaiters: PendingRpc[] = [];
   private static readonly MAX_PENDING_SUB_EVENTS = 50;
   private static readonly PENDING_SUB_EVENT_TTL_MS = 2_000;
   private readonly subs = new Map<string, SubscriptionState>();
@@ -376,6 +417,11 @@ export class ProtocolConnection {
     this.random = options.random ?? Math.random;
     this.requestedCaps = options.caps ?? DEFAULT_CLIENT_CAPS;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+    const maxQueuedRequests = options.maxQueuedRequests === undefined ? DEFAULT_MAX_QUEUED_REQUESTS : options.maxQueuedRequests;
+    if (!Number.isSafeInteger(maxQueuedRequests) || maxQueuedRequests < 0) {
+      throw new RangeError("maxQueuedRequests must be a nonnegative safe integer");
+    }
+    this.maxQueuedRequests = maxQueuedRequests;
   }
 
   // ---- public read-only surface (contracts/client.ts MobileConnection) ----
@@ -1008,6 +1054,10 @@ export class ProtocolConnection {
     this.clientClose = { code, reason };
     this.state = "closing";
     this.clearTimers();
+    this.rejectAllRpcs(new ClientProtocolError(this.lastWireError?.code ?? "transport/closed", reason, {
+      retryable: isRetryableCloseCode(code), wire: this.lastWireError,
+      close: { code, reason, source, ...(this.lastWireError === undefined ? {} : { wireError: this.lastWireError }) },
+    }));
     try {
       this.socket?.close(code, reason);
     } catch (error) {
@@ -1058,8 +1108,7 @@ export class ProtocolConnection {
       },
     );
     this.rejectHandshake(error);
-    this.rejectAllPending(error);
-    this.rejectSlotWaiters(error);
+    this.rejectAllRpcs(error);
     if (info.code === 4001 || info.wireError?.code === "auth/binding-revoked") this.dispatchRevoked();
     this.callbacks.onClose?.(info);
   }
@@ -1197,122 +1246,171 @@ export class ProtocolConnection {
   }
 
   private async nextRequestId(): Promise<string> {
-    this.rpcCounter += 1;
+    const counter = ++this.rpcCounter;
     const random = await this.crypto.randomBytes(6);
-    return "c_" + this.rpcCounter.toString(36) + "_" + b64urlEncode(random);
+    return "c_" + counter.toString(36) + "_" + b64urlEncode(random);
   }
 
-  private async acquireSlot(): Promise<() => void> {
-    const max = this.limitsValue?.maxInFlight ?? DEFAULT_LIMITS.maxInFlight;
-    if (this.state !== "ready") {
-      throw new ClientProtocolError("protocol/not-ready", "connection is not ready", { retryable: true });
+  private rpcError(entry: PendingRpc, error: unknown): RpcLocalError {
+    const normalized = error instanceof ClientProtocolError
+      ? error
+      : new ClientProtocolError("transport/error", errorText(error), { retryable: true });
+    return new RpcLocalError(normalized.code, normalized.message, {
+      dispatchState: entry.dispatched ? "unknown" : "not_started",
+      stage: entry.stage,
+    }, { retryable: normalized.retryable, wire: normalized.wire, close: normalized.close });
+  }
+
+  private failRpc(entry: PendingRpc, error: unknown): void {
+    if (!entry.settled) this.settleRpc(entry, { ok: false, error: this.rpcError(entry, error) });
+  }
+
+  private rpcTimeout(entry: PendingRpc): void {
+    this.failRpc(entry, new ClientProtocolError("transport/timeout",
+      entry.method + " timed out after " + String(entry.timeoutMs) + "ms (including queueing)", { retryable: true }));
+  }
+
+  /** Rechecked after every async boundary and serialization, before any write. */
+  private rpcIsCurrent(entry: PendingRpc): boolean {
+    if (entry.settled) return false;
+    if (entry.signal?.aborted) {
+      this.failRpc(entry, new ClientProtocolError("transport/aborted", entry.method + " was cancelled locally", { retryable: false }));
+      return false;
     }
-    if (this.inFlight < max && this.slotWaiters.length === 0) {
-      this.inFlight += 1;
-    } else {
-      await new Promise<void>((resolve, reject) => {
-        this.slotWaiters.push({ resolve, reject });
+    if (this.state !== "ready" || this.socket !== entry.socket || this.generation !== entry.generation) {
+      this.failRpc(entry, new ClientProtocolError("transport/closed", "connection changed before " + entry.method + " completed", { retryable: true }));
+      return false;
+    }
+    if (this.now() >= entry.deadline) {
+      this.rpcTimeout(entry);
+      return false;
+    }
+    return true;
+  }
+
+  private settleRpc(entry: PendingRpc, outcome: { ok: true; value: unknown } | { ok: false; error: Error }): void {
+    if (entry.settled) return;
+    entry.settled = true;
+    this.activeRpcs.delete(entry);
+    if (entry.id !== undefined && this.pending.get(entry.id) === entry) this.pending.delete(entry.id);
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    if (entry.onAbort !== undefined) entry.signal?.removeEventListener("abort", entry.onAbort);
+    entry.timer = undefined;
+    entry.onAbort = undefined;
+    const queuedIndex = this.slotWaiters.indexOf(entry);
+    if (queuedIndex !== -1) this.slotWaiters.splice(queuedIndex, 1);
+    const heldSlot = entry.hasSlot;
+    entry.hasSlot = false;
+    if (heldSlot) this.inFlight -= 1;
+    if (outcome.ok) entry.resolve(outcome.value);
+    else entry.reject(outcome.error);
+    if (heldSlot) this.drainRpcQueue();
+  }
+
+  private drainRpcQueue(): void {
+    const max = this.limitsValue?.maxInFlight ?? DEFAULT_LIMITS.maxInFlight;
+    while (this.state === "ready" && this.inFlight < max && this.slotWaiters.length > 0) {
+      const entry = this.slotWaiters.shift()!;
+      if (this.rpcIsCurrent(entry)) this.startRpc(entry);
+    }
+  }
+
+  private startRpc(entry: PendingRpc): void {
+    entry.hasSlot = true;
+    entry.stage = "preparing";
+    this.inFlight += 1;
+    // The returned RPC promise already exists. Observe preparation failures here
+    // even if its crypto promise settles after timeout/abort/close.
+    void this.prepareRpc(entry).catch((error: unknown) => this.failRpc(entry, error));
+  }
+
+  private async prepareRpc(entry: PendingRpc): Promise<void> {
+    if (!this.rpcIsCurrent(entry)) return;
+    const id = await this.nextRequestId();
+    if (!this.rpcIsCurrent(entry)) return;
+    const frame: ReqFrame = { t: "req", id, method: entry.method, args: entry.args };
+    const text = JSON.stringify(frame);
+    const bytes = frameByteLength(text);
+    if (bytes > MAX_INBOUND_FRAME_BYTES) {
+      throw new ClientProtocolError("transport/frame-too-large", "request frame is " + String(bytes) + " bytes (max 256 KiB)", {
+        retryable: false,
       });
     }
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.releaseSlot();
-    };
-  }
-
-  private releaseSlot(): void {
-    const waiter = this.slotWaiters.shift();
-    if (waiter !== undefined) {
-      // Transfer the slot to the queued request.
-      waiter.resolve();
-      return;
+    // JSON serialization can invoke user-provided toJSON/getters. Recheck even
+    // without an await: those can abort/close or consume the remaining budget.
+    if (!this.rpcIsCurrent(entry)) return;
+    entry.id = id;
+    this.pending.set(id, entry);
+    entry.stage = "dispatching";
+    entry.dispatched = true; // A send which throws may already have written bytes.
+    try {
+      entry.socket.send(text);
+    } catch (error) {
+      throw new ClientProtocolError("transport/closed", "failed to send " + entry.method + ": " + errorText(error), {
+        retryable: true,
+      });
     }
-    this.inFlight = Math.max(0, this.inFlight - 1);
-  }
-
-  private rejectSlotWaiters(error: Error): void {
-    const waiters = this.slotWaiters;
-    this.slotWaiters = [];
-    this.inFlight = 0;
-    for (const waiter of waiters) waiter.reject(error);
-  }
-
-  private rejectAllPending(error: Error): void {
-    const pending = [...this.pending.values()];
-    this.pending.clear();
-    for (const entry of pending) {
-      clearTimeout(entry.timer);
-      entry.release();
-      entry.reject(error);
+    if (!entry.settled) {
+      entry.stage = "awaiting-response";
+      this.rpcIsCurrent(entry);
     }
   }
 
-  async rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(
+  private rejectAllRpcs(error: Error): void {
+    // Includes requests without IDs, not just the on-wire pending table.
+    // Closing state prevents settlement from transferring slots to queued work.
+    for (const entry of [...this.activeRpcs]) this.failRpc(entry, error);
+  }
+
+  /** timeoutMs is a total local budget from entry, including queue and crypto. */
+  rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(
     method: K,
     args: MethodArgsMap[K],
     timeoutMs?: number,
+    options: RpcOptions = {},
   ): Promise<MethodValueMap[K]> {
-    const release = await this.acquireSlot();
-    try {
-      if (this.state !== "ready") {
-        throw new ClientProtocolError("transport/closed", "connection closed while queueing " + String(method), { retryable: true });
+    const startedAt = this.now();
+    const timeout = timeoutMs ?? this.timeoutForMethod(String(method));
+    return new Promise<MethodValueMap[K]>((resolve, reject) => {
+      const refuse = (code: string, message: string, retryable = false) => reject(new RpcLocalError(code, message,
+        { dispatchState: "not_started", stage: "admission" }, { retryable }));
+      if (!Number.isFinite(timeout) || timeout < 0 || timeout > MAX_TIMER_MS) {
+        refuse("protocol/args-invalid", "RPC timeout must be finite, nonnegative and within the timer range");
+        return;
       }
-      const id = await this.nextRequestId();
-      const timeout = timeoutMs ?? this.timeoutForMethod(String(method));
-      const frame: ReqFrame = { t: "req", id, method: String(method), args: args as Record<string, unknown> };
-      const text = JSON.stringify(frame);
-      const bytes = frameByteLength(text);
-      if (bytes > MAX_INBOUND_FRAME_BYTES) {
-        throw new ClientProtocolError("transport/frame-too-large", "request frame is " + String(bytes) + " bytes (max 256 KiB)", {
-          retryable: false,
-        });
+      if (options.signal?.aborted) {
+        refuse("transport/aborted", String(method) + " was cancelled locally");
+        return;
       }
-      const result = new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const entry = this.pending.get(id);
-          if (entry === undefined) return;
-          this.pending.delete(id);
-          entry.release();
-          reject(
-            new ClientProtocolError("transport/timeout", String(method) + " timed out after " + String(timeout) + "ms", {
-              retryable: true,
-            }),
-          );
-        }, timeout);
-        unrefTimer(timer);
-        this.pending.set(id, { method: String(method), timer, resolve, reject, release });
-      });
       const socket = this.socket;
-      if (socket === undefined) {
-        const entry = this.pending.get(id);
-        if (entry !== undefined) {
-          this.pending.delete(id);
-          clearTimeout(entry.timer);
-          entry.release();
-        }
-        throw new ClientProtocolError("transport/closed", "connection lost before " + String(method) + " was sent", { retryable: true });
+      if (this.state !== "ready" || socket === undefined) {
+        refuse("protocol/not-ready", "connection is not ready", true);
+        return;
       }
-      try {
-        socket.send(text);
-      } catch (error) {
-        const entry = this.pending.get(id);
-        if (entry !== undefined) {
-          this.pending.delete(id);
-          clearTimeout(entry.timer);
-          entry.release();
-        }
-        throw new ClientProtocolError("transport/closed", "failed to send " + String(method) + ": " + errorText(error), {
-          retryable: true,
-        });
+      const max = this.limitsValue?.maxInFlight ?? DEFAULT_LIMITS.maxInFlight;
+      const queued = this.inFlight >= max || this.slotWaiters.length > 0;
+      if (queued && this.slotWaiters.length >= this.maxQueuedRequests) {
+        refuse("transport/queue-full", "client RPC waiting queue is full");
+        return;
       }
-      return (await result) as MethodValueMap[K];
-    } catch (error) {
-      release();
-      if (error instanceof ClientProtocolError) throw error;
-      throw new ClientProtocolError("transport/error", errorText(error), { retryable: true });
-    }
+      const entry: PendingRpc = {
+        method: String(method), args: args as Record<string, unknown>, socket, generation: this.generation,
+        deadline: startedAt + timeout, timeoutMs: timeout, stage: queued ? "queued" : "preparing",
+        dispatched: false, settled: false, hasSlot: false, id: undefined, timer: undefined,
+        signal: options.signal, onAbort: undefined, resolve: (value) => resolve(value as MethodValueMap[K]), reject,
+      };
+      this.activeRpcs.add(entry);
+      entry.timer = setTimeout(() => this.rpcTimeout(entry), Math.max(0, entry.deadline - this.now()));
+      unrefTimer(entry.timer);
+      if (entry.signal !== undefined) {
+        entry.onAbort = () => this.failRpc(entry, new ClientProtocolError("transport/aborted",
+          entry.method + " was cancelled locally", { retryable: false }));
+        entry.signal.addEventListener("abort", entry.onAbort, { once: true });
+      }
+      if (!this.rpcIsCurrent(entry)) return;
+      if (queued) this.slotWaiters.push(entry);
+      else this.startRpc(entry);
+    });
   }
 
   private handleRes(frame: ResFrame): void {
@@ -1322,14 +1420,12 @@ export class ProtocolConnection {
       this.log("ignoring res for unknown/finished rpc id " + frame.id);
       return;
     }
-    this.pending.delete(frame.id);
-    clearTimeout(entry.timer);
-    entry.release();
-    if (frame.ok) {
-      entry.resolve(frame.value);
-    } else {
-      entry.reject(ClientProtocolError.fromWire(frame.error));
-    }
+    // A response delivered before the timer callback still cannot overrun the
+    // absolute deadline or revive a cancelled/replaced operation.
+    if (!this.rpcIsCurrent(entry)) return;
+    this.settleRpc(entry, frame.ok
+      ? { ok: true, value: frame.value }
+      : { ok: false, error: ClientProtocolError.fromWire(frame.error) });
   }
 
   private handleErrorFrame(frame: ErrorFrame): void {

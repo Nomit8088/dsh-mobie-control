@@ -11,7 +11,10 @@ export interface LocalControlContext {
 const field = (type: SkillFieldSpec["type"], required = false): SkillFieldSpec => ({ type, required });
 const resource = { resourceId: field("string", true) };
 function operation(id: string, title: string, name: ControlOperationName, fields: Record<string, SkillFieldSpec>, risk: DeviceSkill["risk"] = "read"): DeviceSkill {
-  return { id, title, description: title + "；仅使用已登记资源引用，权限由手机统一服务校验，等待结果不表示操作完成。", risk, policyManaged: true,
+  const verificationHint = name.startsWith("ui.") && name !== "ui.observe"
+    ? " 动作后旧观察失效；若结果含observation且observeRequired=false，可用该新观察继续，否则先重新观察。verification只表示回读或目标界面核验，静稳不表示业务完成；已派发或结果未知的操作不得自动重复。"
+    : "";
+  return { id, title, description: title + "；仅使用已登记资源引用，权限由手机统一服务校验，等待结果不表示操作完成。" + verificationHint, risk, policyManaged: true,
     fields, summarize: (args) => title + (typeof args.resourceId === "string" ? " · " + args.resourceId : ""),
     execute: async (args, context, signal) => {
       if (!context.control) throw new Error("device/identity-invalid");

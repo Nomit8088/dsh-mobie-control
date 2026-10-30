@@ -12,7 +12,8 @@
 - [消息附件](../../docs/app/usage.md#附件与交付物)：已发送图片显示缩略图并可点击放大、失败重试；文件按类型显示专属图标、名称和大小。历史图片需要新版 bridge 的可选 `session/attachment` 能力，旧端保留附件信息。
 - [交付物预览](../../docs/app/usage.md)：HTML 静态/隔离交互、Markdown、代码、图片/SVG、PDF 与只读表格；Word/PPT 通过电脑可选转换服务显示为 PDF。查看器离线打包，资源与转换按能力协商，需新 APK，真实 WebView/Office 链路待验收。
 - [开发与构建](../../docs/app/development.md)：Expo、Android、测试及 APK 发布。
-- [手机控制与本地助手](../../docs/app/device-control.md)：按来源进入可搜索的资源列表，在详情配置权限；系统权限与来源授权分开展示。
+- [手机控制与本地助手](../../docs/app/device-control.md)：按来源进入可搜索的资源列表，在详情配置权限；系统权限与来源授权分开展示。UI 动作后有界核验输入/目标应用与界面静稳，可返回授权内的新无图观察；核验与业务完成分别表达，需新 APK 和真机验收。
+- [客户端资源预算](../../docs/app/development.md#聊天流式发布与-rpc-预算)：远端聊天逐帧校验、约 32 ms 合并界面发布；RPC 限制本地等待队列，总时限覆盖排队到响应，支持本地取消并保留派发未知语义。
 - [CHANGELOG](CHANGELOG.md)：App 独立维护的变更记录。
 - [视觉规范](../../docs/app/ui-style.md)及[文档入口](../../docs/app/README.md)。
 
