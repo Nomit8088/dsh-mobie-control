@@ -47,6 +47,7 @@ class DshMobileNativeModule : Module() {
   }
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
+  private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
   private val moduleControlRuntime by lazy { DeviceControlRuntime.get(appContext.applicationContext) }
   private fun controlRuntime() = moduleControlRuntime
   private fun notifications() = CetusNotifications.get(appContext.applicationContext)
@@ -208,6 +209,13 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("openNotificationSettings") { notifications().openSettings() }.runOnQueue(Queues.MAIN)
     AsyncFunction("openBackgroundSettings") { notifications().openBackgroundSettings() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("getBackgroundGuide") { VendorBackgroundSettings(appContext.applicationContext).getGuide() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("openBackgroundGuideStep") { step: String -> VendorBackgroundSettings(appContext.applicationContext).openStep(step) }.runOnQueue(Queues.MAIN)
+    AsyncFunction("diagnosticsPrepare") { diagnosticExporter.prepare() }
+    AsyncFunction("diagnosticsGetSystemFacts") { diagnosticExporter.getSystemFacts() }
+    AsyncFunction("diagnosticsExport") { json: String, promise: Promise ->
+      diagnosticExporter.export(appContext.currentActivity, json, promise)
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("showNotification") { value: Map<String, Any?>, promise: Promise ->
       try { notifications().show(value); promise.resolve(null) }
       catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_SHOW", error.message, error) }
@@ -244,6 +252,7 @@ class DshMobileNativeModule : Module() {
       CetusBackgroundService.onStopped = null
       controlRuntime().stopAll()
       documentPicker.cancel()
+      diagnosticExporter.destroy()
       cancelPendingAccountLogin()
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
@@ -257,6 +266,7 @@ class DshMobileNativeModule : Module() {
      */
     OnActivityResult { _, payload ->
       documentPicker.result(payload.requestCode, payload.resultCode, payload.data)
+      diagnosticExporter.onActivityResult(payload.requestCode, payload.resultCode, payload.data)
       if (payload.requestCode == SAF_TREE_REQUEST_CODE) {
         val future = synchronized(treePickLock) {
           val current = pendingTreePick

@@ -31,7 +31,11 @@ $notificationTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\n
 $verification = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\DeviceActionVerification.kt'
 $verificationTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\DeviceActionVerificationTest.kt'
 $classes = Join-Path $output 'classes'
-& (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClasspath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $classpath -d $classes $guard $connections $paging $test $permissionPolicy $permissionTest $notificationPolicy $notificationTest $verification $verificationTest
+$privacy = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\ScreenPrivacy.kt'
+$privacyTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\ScreenPrivacyTest.kt'
+$diagnostics = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\DiagnosticExportPolicy.kt'
+$diagnosticsTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\DiagnosticExportPolicyTest.kt'
+& (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClasspath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $classpath -d $classes $guard $connections $paging $test $permissionPolicy $permissionTest $notificationPolicy $notificationTest $verification $verificationTest $privacy $privacyTest $diagnostics $diagnosticsTest
 if ($LASTEXITCODE -ne 0) { throw "Native control test compilation failed ($LASTEXITCODE)" }
 & (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.DeviceControlGuardTest
 if ($LASTEXITCODE -ne 0) { throw "Native control fence tests failed ($LASTEXITCODE)" }
@@ -41,3 +45,7 @@ if ($LASTEXITCODE -ne 0) { throw "Native permission tests failed ($LASTEXITCODE)
 if ($LASTEXITCODE -ne 0) { throw "Native notification policy tests failed ($LASTEXITCODE)" }
 & (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.DeviceActionVerificationTest
 if ($LASTEXITCODE -ne 0) { throw "Native action verification tests failed ($LASTEXITCODE)" }
+& (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.ScreenPrivacyTest
+if ($LASTEXITCODE -ne 0) { throw "Native screen privacy tests failed ($LASTEXITCODE)" }
+& (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.DiagnosticExportPolicyTest
+if ($LASTEXITCODE -ne 0) { throw "Native diagnostic policy tests failed ($LASTEXITCODE)" }

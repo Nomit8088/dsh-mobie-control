@@ -86,7 +86,20 @@ export interface PairingApi {
 // Connection-level events consumed by the store (N3/G4 surfaces)
 // ---------------------------------------------------------------------------
 
+export interface RpcDiagnostic {
+  outcome: "success" | "failure";
+  stage: "admission" | "queued" | "preparing" | "dispatching" | "awaiting-response";
+  dispatchState: "not_started" | "unknown";
+  elapsedMs: number;
+  queued: number;
+  inFlight: number;
+  /** Fixed local classification; never a remote message or arbitrary error code. */
+  code: "ok" | "timeout" | "cancelled" | "queue_full" | "not_ready" | "closed" | "invalid" | "remote_error";
+}
+
 export interface ClientEvents {
+  /** Local metadata only. Observation must never alter RPC settlement. */
+  onRpcDiagnostic?(value: RpcDiagnostic): void;
   onPhase(phase: ConnectionPhase): void;
   onNotification?(frame: NotificationEventFrame): void;
   /** Durable session events for a subscribed session. */

@@ -13,6 +13,9 @@
   <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
   <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
   <queries>
+    <!-- Fixed OEM settings packages only; no broad package visibility permission. -->
+    <package android:name="com.miui.securitycenter" />
+    <package android:name="com.miui.powerkeeper" />
     <intent>
       <action android:name="android.intent.action.MAIN" />
       <category android:name="android.intent.category.LAUNCHER" />

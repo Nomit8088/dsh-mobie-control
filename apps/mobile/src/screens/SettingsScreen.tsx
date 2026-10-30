@@ -20,6 +20,7 @@ import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_VERSION_FALLBACK } from "../version.ts";
+import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 
@@ -34,6 +35,7 @@ export function SettingsScreen() {
   const phase = useAppStore((state) => state.phase);
   const appVersion = useAppStore((state) => state.appVersion);
   const updateSupported = useAppStore((state) => state.updateSupported);
+  const diagnostics = useAppStore((state) => state.deps.diagnostics);
 
   const currentHost = hosts.find((row) => row.binding.hostId === currentHostId);
   const isOnline = phase.kind === "ready";
@@ -205,6 +207,7 @@ export function SettingsScreen() {
             looks like a dead button.
           */}
           {updateSupported ? <AppUpdateCard /> : null}
+          <DiagnosticsCard runtime={diagnostics} />
         </View>
       </ScrollView>
 

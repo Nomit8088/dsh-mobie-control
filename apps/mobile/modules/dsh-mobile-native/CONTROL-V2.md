@@ -12,6 +12,12 @@ Visual observation/actions display a service-owned accessibility banner before d
 
 `deviceControlSelectDocument` is phone UI only, without a task, for long-term resource setup. `deviceControlPickDocument` checks a live installed task before opening and again before releasing a system result. Both use ACTION_OPEN_DOCUMENT / ACTION_CREATE_DOCUMENT, return actual provider/document/MIME/grant bits and do not create a policy grant. Cancel returns null. `safPersistDocument` persists only supplied system READ/WRITE bits. Native picker APIs must never be registered as model tools.
 
+## Outbound privacy and diagnostics
+
+Every `ui.observe` result, including the no-image observation returned from `ui.setText`/`ui.openApp` verification, passes through the synchronous `ScreenPrivacy` scan before text is serialized or a screenshot is stored. Password/OTP controls and checksum-valid identity/card numbers are redacted; sensitive screen regions are painted before JPEG encoding. The scan is bounded by node count, depth, characters and elapsed time independent of the caller's node/output budget. An incomplete scan or unmappable region suppresses the image and conservatively redacts collected text; it never blocks node-only observation. Internal readback and change fingerprints use raw rows, never the redacted output. This is a synchronous node/label heuristic: no OCR, and WebView/canvas content may not be covered.
+
+`DiagnosticExporter` accepts only a bounded, schema-validated bundle and writes it after the user chooses a destination in `ACTION_CREATE_DOCUMENT`. It creates no cache file, keeps no URI grant, returns no path and performs no network request. The JS side builds the bundle from fixed metadata projections only.
+
 ## Supported operations
 
 - `ui.observe`: inspect the current single application window; optionally collect bounded nodes and JPEG image. API 30+ screenshots; API 34+ target-window screenshot. API 30–33 display capture is locally cropped after checking windows and rejecting overlapping or unknown windows.
@@ -31,6 +37,13 @@ Visual observation/actions display a service-owned accessibility banner before d
 - Native stop tombstones are concurrent and can be set without waiting for a previously dispatched file effect. Already dispatched effects can still finish; no rollback is claimed. Result classification is conservative unknown when cancellation prevents verification/release.
 - SAF pre-write hash checking is not an atomic compare-and-swap. Provider behavior may yield partial effects; dispatched failures are unknown. There is no claim of cross-provider atomic movement or generic restoration.
 - Background model/network lifetime and OEM accessibility/screenshot behavior need device testing. User-enabled background connections use an independent specialUse foreground service, bounded-renewal partial wake lock and an explicitly registered Headless JS task to keep RN timers active. The APK updater service remains separate. Process reclamation recovery, boot restart and vendor push are outside this phase.
+
+## Validation on 2026-10-30 (second stage)
+
+- Baseline: `bc3ba93` plus the uncommitted second-stage App changes in this workspace; Windows, JDK 17, existing generated Android project. No product version or Android versionCode changed.
+- `scripts/test-control.ps1` passed 101 native JVM checks: 24 control-fence, 9 permission, 10 notification-policy, 23 action-verification, 27 screen-privacy and 8 diagnostic-export-policy cases. Tests are pure JVM and do not read live screen data or emulate Android UI/binder behavior.
+- `pnpm typecheck:app` passed; `pnpm test:app` passed 1565 tests; `pnpm --filter @dsh-mobile/mobile export:android` bundled 852 modules; `pnpm docs:check` and `git diff --check` passed.
+- From `apps/mobile/android` with JDK/SDK environment: `gradlew.bat :dsh-mobile-native:compileDebugKotlin :dsh-mobile-native:processDebugManifest --offline --console=plain` passed (BUILD SUCCESSFUL, 46 tasks). No APK build, installation or device/ROM acceptance was performed.
 
 ## Validation on 2026-10-30
 

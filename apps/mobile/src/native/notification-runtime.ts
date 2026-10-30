@@ -5,7 +5,7 @@ import type { AppClient, ClientEvents } from "../contracts/client.ts";
 import type { HostBinding, HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { DeviceControlApi, DeviceControlRequest } from "../contracts/device-control.ts";
-import type { NotificationRuntime, NotificationDestination, NotificationRuntimeSnapshot, HostNotificationPreferences } from "../contracts/notifications.ts";
+import type { NotificationRuntime, NotificationDestination, NotificationRuntimeSnapshot, HostNotificationPreferences, BackgroundGuideDevice, BackgroundGuideSnapshot, BackgroundGuideStep, BackgroundGuideTarget } from "../contracts/notifications.ts";
 
 export interface PhoneNotification {
   id: string; title: string; body: string; hostId: string; bindingId: string; revision?: string;
@@ -27,6 +27,8 @@ export interface NotificationPresenter {
   requestNotificationPermission(): Promise<NotificationPermission>;
   openNotificationSettings(): Promise<void>;
   openBackgroundSettings?(): Promise<void>;
+  getBackgroundGuide?(): Promise<BackgroundGuideDevice>;
+  openBackgroundGuideStep?(step: BackgroundGuideTarget): Promise<void>;
   showNotification(value: PhoneNotification): Promise<void>;
   cancelNotification(id: string): Promise<void>;
   drainNotificationActions(): Promise<PhoneNotificationAction[]>;
@@ -60,6 +62,35 @@ export function questionActions(frame: QuestionRequestFrame): Array<{ id: string
   return q.options.map((o, i) => ({ id: "choice:" + i, label: o.label }));
 }
 
+/** Display policy only: vendor settings have no public read API and never become grants. */
+export function buildBackgroundGuide(permission?: NotificationPermission, device?: BackgroundGuideDevice): BackgroundGuideSnapshot {
+  const names = [device?.manufacturer, device?.brand].filter(Boolean).join(" ").toLowerCase();
+  const family: BackgroundGuideSnapshot["family"] = /xiaomi|redmi|poco/.test(names) ? "xiaomi"
+    : /huawei|honor/.test(names) ? "huawei" : /oppo|oneplus|realme/.test(names) ? "oppo"
+    : /vivo|iqoo/.test(names) ? "vivo" : /samsung/.test(names) ? "samsung" : "generic";
+  const status = (value: boolean | undefined): BackgroundGuideStep["status"] => typeof value !== "boolean" ? "unknown" : value ? "enabled" : "restricted";
+  const channelsClosed = Object.values(permission?.channels ?? {}).some((enabled) => enabled === false);
+  const system: BackgroundGuideStep[] = [
+    { id: "notifications", title: "系统通知", status: status(permission ? permission.granted && !channelsClosed : undefined), detail: channelsClosed ? "存在已关闭的通知类别，请到系统通知设置核对。" : "以 Android 当前通知许可和通知类别读数为准。" },
+    { id: "background", title: "系统后台运行", status: status(typeof permission?.backgroundRestricted === "boolean" ? !permission.backgroundRestricted : undefined), detail: "仅表示 Android 后台限制读数，不代表厂商自启动已允许。", target: "app_details" },
+    { id: "battery", title: "系统电池优化", status: status(permission?.batteryOptimizationIgnored), detail: "不受优化限制仍可能被厂商省电策略或系统回收影响。", target: "battery" },
+  ];
+  const paths = {
+    xiaomi: { title: "小米 / Redmi / POCO · HyperOS / MIUI", auto: "设置 → 应用设置 → 应用管理 → Cetus → 自启动；部分 HyperOS 在“权限 → 后台自启动”，或在手机管家中搜索“自启动”，允许 Cetus。", battery: "设置 → 应用设置 → 应用管理 → Cetus → 省电策略 → 无限制；HyperOS 版本可能显示为“应用电量管理”，可在设置中搜索 Cetus。", recents: "最近任务中长按 Cetus 卡片，选择锁定（部分版本需下拉卡片）。HyperOS/MIUI 路径随版本变化，请以手机显示为准。" },
+    huawei: { title: "华为 / 荣耀后台设置", auto: "设置 → 应用和服务（或应用）→ 应用启动管理 → Cetus；关闭自动管理，并按需允许自启动、关联启动和后台活动。", battery: "设置 → 电池 → 应用耗电管理，或 Cetus 应用信息中的电池选项，允许后台活动；不同 HarmonyOS / MagicOS 版本路径可能不同。", recents: "最近任务中下拉 Cetus 卡片锁定；若无此选项，请参考该系统版本的后台管理说明。" },
+    oppo: { title: "OPPO / OnePlus / realme 后台设置", auto: "设置 → 应用 → 自启动（或应用管理 → Cetus → 自启动），按需允许 Cetus。", battery: "设置 → 电池 → 应用耗电管理 → Cetus，允许后台活动；ColorOS / OxygenOS / realme UI 名称可能不同。", recents: "最近任务中打开 Cetus 卡片菜单，选择锁定；选项随系统版本变化。" },
+    vivo: { title: "vivo / iQOO 后台设置", auto: "设置 → 应用与权限 → 权限管理 → 自启动，或 i管家 → 应用管理，允许 Cetus 自启动。", battery: "设置 → 电池 → 后台耗电管理 → Cetus，选择允许后台高耗电；OriginOS 版本可能使用不同名称。", recents: "最近任务中打开 Cetus 卡片菜单并锁定；若没有锁定选项，请按系统说明操作。" },
+    samsung: { title: "三星后台设置", auto: "设置 → 应用程序 → Cetus → 电池，核对是否允许后台活动；部分 One UI 没有独立自启动开关。", battery: "设置 → 电池和设备维护 → 电池 → 后台使用限制，将 Cetus 从休眠/深度休眠移除，按需加入从不休眠应用；应用电池页可选择不受限制。", recents: "最近任务中点击 Cetus 图标，若提供“保持打开”可按需启用；此选项不保证进程永远存活。" },
+    generic: { title: "通用 Android 后台设置", auto: "无法识别厂商或当前安装版本未提供机型信息。请在系统设置搜索“自启动”或“后台活动”，查找 Cetus；部分系统没有独立开关。", battery: "长按 Cetus 图标 → 应用信息 → 电池，按需允许后台运行或选择不受限制；也可在系统电池优化列表中查找 Cetus。", recents: "若系统最近任务提供锁定或保持打开选项，可按需启用；具体路径请参考手机厂商说明。" },
+  }[family];
+  const manual = family === "generic" ? "unknown" : "manual";
+  return { family, title: paths.title, system, vendor: [
+    { id: "autostart", title: "厂商自启动 / 后台活动", status: manual, detail: paths.auto, target: "autostart" },
+    { id: "vendor_battery", title: "厂商省电策略", status: manual, detail: paths.battery, target: "battery" },
+    { id: "recents", title: "最近任务保留", status: manual, detail: paths.recents },
+  ] };
+}
+
 export function createNotificationRuntime(options: {
   primary: AppClient; subscribePrimary(listener: Partial<ClientEvents>): () => void;
   createClient(events: ClientEvents): AppClient; hostStore: HostStore; storage: KeyValueStore;
@@ -70,7 +101,15 @@ export function createNotificationRuntime(options: {
   let foreground = true, started = false, disposed = false, backgroundRunning = false, permissionGranted = false;
   let error: string | undefined;
   let permission: NotificationPermission = { granted: false, canAskAgain: false };
-  const applyPermission = (value: NotificationPermission) => { permission = value; permissionGranted = value.granted; };
+  let permissionKnown = false;
+  let guideDevice: BackgroundGuideDevice | undefined;
+  const applyPermission = (value: NotificationPermission) => { permission = value; permissionGranted = value.granted; permissionKnown = true; };
+  const refreshPermission = async () => {
+    try { applyPermission(await presenter.notificationPermission()); }
+    catch (cause) { permissionKnown = false; permission = { granted: false, canAskAgain: false }; permissionGranted = false; emit(); throw cause; }
+    // An optional guide lookup failure cannot invalidate the separately read system status.
+    try { guideDevice = await presenter.getBackgroundGuide?.(); } catch { guideDevice = undefined; }
+  };
   let hosts: HostBinding[] = [];
   let selectedHostId: string | null = null;
   let saved: Record<string, SavedHost> = {};
@@ -342,7 +381,7 @@ export function createNotificationRuntime(options: {
     }).catch((e: unknown) => { error = message(e); emit(); });
   }
   const runtime: NotificationRuntime = {
-    snapshot(): NotificationRuntimeSnapshot { return { supported: true, permissionGranted, backgroundRunning, channels: permission.channels, backgroundRestricted: permission.backgroundRestricted, batteryOptimizationIgnored: permission.batteryOptimizationIgnored, hosts: hosts.map((h) => ({ ...preference(h), hostId: h.hostId, bindingId: h.bindingId, hostName: h.hostName, connected: entries.get(keyOf(h))?.client.phase.kind === "ready", completionSupported: entries.get(keyOf(h))?.client.capabilities?.includes(CAP_NOTIFICATION_SUBSCRIBE) ?? false })), ...(error ? { error } : {}) }; },
+    snapshot(): NotificationRuntimeSnapshot { return { supported: true, permissionGranted, backgroundRunning, channels: permission.channels, backgroundRestricted: permission.backgroundRestricted, batteryOptimizationIgnored: permission.batteryOptimizationIgnored, backgroundGuide: buildBackgroundGuide(permissionKnown ? permission : undefined, guideDevice), hosts: hosts.map((h) => ({ ...preference(h), hostId: h.hostId, bindingId: h.bindingId, hostName: h.hostName, connected: entries.get(keyOf(h))?.client.phase.kind === "ready", completionSupported: entries.get(keyOf(h))?.client.capabilities?.includes(CAP_NOTIFICATION_SUBSCRIBE) ?? false })), ...(error ? { error } : {}) }; },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async start() {
       if (started || disposed) return;
@@ -359,7 +398,7 @@ export function createNotificationRuntime(options: {
           saved = parsed;
         } catch { error = "无法读取通知与连接偏好，已停止自动连接"; emit(); throw new Error(error); }
       }
-      applyPermission(await presenter.notificationPermission());
+      await refreshPermission();
       hosts = await options.hostStore.list(); selectedHostId = await options.hostStore.getCurrentHostId?.() ?? null; started = true;
       const primaryEvents = eventsFor(() => { const host = primary.currentHost; return host ? entries.get(keyOf(host)) : undefined; });
       cleanup.push(options.subscribePrimary(primaryEvents), presenter.subscribeActions(drain));
@@ -368,7 +407,7 @@ export function createNotificationRuntime(options: {
     },
     async refreshHosts() {
       if (!started) return;
-      hosts = await options.hostStore.list(); selectedHostId = await options.hostStore.getCurrentHostId?.() ?? null; applyPermission(await presenter.notificationPermission());
+      hosts = await options.hostStore.list(); selectedHostId = await options.hostStore.getCurrentHostId?.() ?? null; await refreshPermission();
       const valid = new Set(hosts.map(keyOf)); for (const key of Object.keys(saved)) if (!valid.has(key)) delete saved[key];
       await persist(); await enqueue(reconcile); scheduleControl(); drain();
     },
@@ -383,9 +422,16 @@ export function createNotificationRuntime(options: {
     async requestPermission() { applyPermission(await presenter.requestNotificationPermission()); await enqueue(reconcile); scheduleControl(); emit(); return permissionGranted; },
     openSettings: () => presenter.openNotificationSettings(),
     openBackgroundSettings: () => presenter.openBackgroundSettings?.() ?? Promise.reject(new Error("当前安装版本不支持打开省电设置")),
+    async openBackgroundGuideStep(step) {
+      if (!["autostart", "battery", "app_details"].includes(step)) throw new Error("未知后台设置入口");
+      if (presenter.openBackgroundGuideStep) await presenter.openBackgroundGuideStep(step);
+      else if (step === "battery" && presenter.openBackgroundSettings) await presenter.openBackgroundSettings();
+      else await presenter.openNotificationSettings();
+      // Launching a page is not proof of any permission or vendor toggle change.
+    },
     setForeground(value) {
       foreground = value; primary.setForeground(value);
-      void enqueue(async () => { applyPermission(await presenter.notificationPermission()); await reconcile(); }).catch(() => undefined);
+      void enqueue(async () => { await refreshPermission(); await reconcile(); }).catch(() => undefined);
       scheduleControl(); drain();
     },
     setVisibleSession(hostId, sessionId) { visible = { hostId, sessionId }; void enqueue(async () => { for (const e of entries.values()) for (const p of e.pending.values()) await displayPending(e, p); }).catch(() => undefined); scheduleControl(); },

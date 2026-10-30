@@ -2448,6 +2448,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         notificationStoreUnsubscribe?.();
         notificationUnsubscribe = notificationNavigationUnsubscribe = notificationStoreUnsubscribe = null;
         deps.notifications?.dispose();
+        deps.diagnostics?.dispose();
         updateUnsubscribe?.();
         updateUnsubscribe = null;
         clearControls();
@@ -4012,6 +4013,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         appForeground = foreground;
         deps.client.setForeground(foreground);
         deps.notifications?.setForeground(foreground);
+        deps.diagnostics?.record({ category: "lifecycle", code: foreground ? "start" : "stop", stage: foreground ? "foreground" : "background" });
         if (foreground) {
           void restoreUpdateDownload();
           void get().refreshGatewayPresence();

@@ -711,6 +711,7 @@ export class AppClientImpl implements AppClient {
       transportKind,
       ...(relayParams === undefined ? {} : { relayParams }),
       callbacks: {
+        onRpcDiagnostic: (value) => this.forward(connection, () => this.events.onRpcDiagnostic?.(value)),
         onNotification: (frame) => this.forward(connection, () => this.events.onNotification?.(frame)),
         onEvent: (frame) => this.handleEvent(connection, frame),
         onAssistant: (frame) => this.handleAssistant(connection, frame),

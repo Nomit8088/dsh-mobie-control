@@ -16,6 +16,8 @@
 import type { AppClient, ClientEvents } from "./contracts/client.ts";
 import { Alert, Linking, Platform } from "react-native";
 import { createNotificationRuntime } from "./native/notification-runtime.ts";
+import { createAppDiagnostics, observeDiagnosticClient } from "./native/diagnostics-integration.ts";
+import type { DiagnosticsRuntime } from "./contracts/diagnostics.ts";
 import * as ExpoCrypto from "expo-crypto";
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge } from "./contracts/update.ts";
@@ -76,6 +78,7 @@ function createEventHub(): { events: ClientEvents; subscribe(handlers: EventList
     }
   };
   const events: ClientEvents = {
+    onRpcDiagnostic: (value) => dispatch((h) => h.onRpcDiagnostic?.(value)),
     onNotification: (frame) => dispatch((h) => h.onNotification?.(frame)),
     onPendingReconciled: (list) => dispatch((h) => h.onPendingReconciled?.(list)),
     onSessionsReconciled: (items) => dispatch((h) => h.onSessionsReconciled?.(items)),
@@ -290,11 +293,12 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     };
   })();
 
+  let diagnostics: DiagnosticsRuntime | undefined;
   const notifications = typeof nativeModule.syncBackgroundState === "function" && typeof nativeModule.showNotification === "function"
     ? createNotificationRuntime({
       primary: client, subscribePrimary: hub.subscribe, hostStore, storage: settingsStore, control: control.api,
       createClient(events) {
-        const observer = createAppClient({ transport, crypto, store: settingsStore, events, appVersion, platform: APP_PLATFORM, logger });
+        const observer = createAppClient({ transport, crypto, store: settingsStore, events: diagnostics ? observeDiagnosticClient(events, diagnostics) : events, appVersion, platform: APP_PLATFORM, logger });
         (observer as AppClient & { deviceControlRuntime: DeviceControlRuntime }).deviceControlRuntime = control.runtime;
         return observer;
       },
@@ -304,6 +308,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         requestNotificationPermission: () => nativeModule.requestNotificationPermission(),
         openNotificationSettings: () => nativeModule.openNotificationSettings(),
         openBackgroundSettings: () => nativeModule.openBackgroundSettings(),
+        ...(typeof nativeModule.getBackgroundGuide === "function" ? { getBackgroundGuide: () => nativeModule.getBackgroundGuide!() } : {}),
+        ...(typeof nativeModule.openBackgroundGuideStep === "function" ? { openBackgroundGuideStep: (step: "autostart" | "battery" | "app_details") => nativeModule.openBackgroundGuideStep!(step) } : {}),
         showNotification: (value) => nativeModule.showNotification(value),
         cancelNotification: (id) => nativeModule.cancelNotification(id),
         drainNotificationActions: () => nativeModule.drainNotificationActions(),
@@ -312,6 +318,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       },
     }) : undefined;
 
+  diagnostics = createAppDiagnostics({ client, hostStore, appVersion, control: controlService,
+    native: nativeModule, notifications, subscribePrimary: hub.subscribe });
   let dependencies: AppDependencies;
   const runSelfTest = (options?: AcceptanceOptions): Promise<RunSelfTestRow[]> =>
     runAcceptance(dependencies, options ?? {});
@@ -334,6 +342,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     deviceTools,
     deviceControl: control.api,
     ...(notifications ? { notifications } : {}),
+    diagnostics,
     // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
       const skillContext = createNativeSkillContext(nativeModule, deviceKernel, deviceExecutor);

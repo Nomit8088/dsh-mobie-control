@@ -124,6 +124,14 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 本地失败通过 `RpcLocalError` 保留 `ClientProtocolError` 兼容，并在 `details` 标明 `dispatchState`（`not_started` / `unknown`）和 `stage`；派发前失败与派发后结果未知分别处理。具体错误码及重试边界见[协议 §4.2](../shared/protocol.md#42-rpc-帧)，不因队列满或本地取消重连，也不把超时当作副作用未发生。
 
+## 本地诊断与 ROM 向导
+
+[诊断契约](../../apps/mobile/src/contracts/diagnostics.ts)与[纯运行时](../../apps/mobile/src/diagnostics/runtime.ts)使用固定枚举和标量白名单，事件环最多 200 条、JSON 最多 128 KiB。各来源独立超时、失败降级，对挂起来源保持单个在途读取；[接线适配器](../../apps/mobile/src/native/diagnostics-integration.ts)只投影连接/通知/任务计数，不传入原始帧、控制结果、输入或历史。RPC 增加仅限 App 本地的诊断回调，不改变线协议；回调异常不能影响结算。销毁 store 会清理订阅和诊断事件。
+
+[原生导出](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DiagnosticExporter.kt)再次校验固定 schema，重新编码后才通过 `ACTION_CREATE_DOCUMENT` 写到用户选择的单个 document URI；不创建内部缓存、不保存 URI 授权、不返回路径、不上传。旧 APK 缺少可选原生方法时可查看诊断摘要，但不能假定导出可用。
+
+后台向导复用[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)，系统读数和厂商手动核对项分开；厂商元数据不可读不影响系统状态刷新。小米私有设置入口只尝试固定组件，先检查可解析、导出、启用及访问权限，失败回退。manifest 仅增加两个明确的小米设置包查询，不申请广泛应用可见性。向导与系统保存选择器均需新 APK，目标 HyperOS/其他 ROM 的跳转、返回和取消必须设备验收。
+
 ## 验证层级
 
 - App Node 测试覆盖 store、协议、聊天投影、UI 模型、授权和更新逻辑。

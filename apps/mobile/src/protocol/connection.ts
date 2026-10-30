@@ -160,6 +160,8 @@ function errorText(error: unknown): string {
 // ---------------------------------------------------------------------------
 
 export interface ConnectionCallbacks {
+  /** Local metadata only: no method names, IDs, arguments or response contents. */
+  onRpcDiagnostic?: (value: import("../contracts/client.ts").RpcDiagnostic) => void;
   onEvent?: (frame: EventFrame) => void;
   onAssistant?: (frame: AssistantFrame) => void;
   onSubEnd?: (frame: SubEndFrame) => void;
@@ -272,6 +274,7 @@ interface PendingRpc {
   socket: PinnedSocket;
   generation: number | undefined;
   deadline: number;
+  startedAt: number;
   timeoutMs: number;
   stage: RpcStage;
   dispatched: boolean;
@@ -1305,6 +1308,21 @@ export class ProtocolConnection {
     if (outcome.ok) entry.resolve(outcome.value);
     else entry.reject(outcome.error);
     if (heldSlot) this.drainRpcQueue();
+    this.reportRpcDiagnostic(entry.stage, entry.dispatched, entry.startedAt, outcome.ok ? undefined : outcome.error);
+  }
+
+  private reportRpcDiagnostic(stage: RpcStage, dispatched: boolean, startedAt: number, error?: unknown): void {
+    const code = error instanceof ClientProtocolError ? error.code : error === undefined ? "ok" : "unknown";
+    const classifications: Record<string, import("../contracts/client.ts").RpcDiagnostic["code"]> = {
+      ok: "ok", "transport/timeout": "timeout", "transport/aborted": "cancelled",
+      "transport/queue-full": "queue_full", "protocol/not-ready": "not_ready",
+      "transport/closed": "closed", "protocol/args-invalid": "invalid", "transport/frame-too-large": "invalid",
+    };
+    try {
+      this.callbacks.onRpcDiagnostic?.({ outcome: error === undefined ? "success" : "failure", stage,
+        dispatchState: dispatched ? "unknown" : "not_started", elapsedMs: Math.max(0, this.now() - startedAt),
+        queued: this.slotWaiters.length, inFlight: this.inFlight, code: classifications[code] ?? "remote_error" });
+    } catch { /* Diagnostics never owns RPC settlement or connection recovery. */ }
   }
 
   private drainRpcQueue(): void {
@@ -1372,8 +1390,11 @@ export class ProtocolConnection {
     const startedAt = this.now();
     const timeout = timeoutMs ?? this.timeoutForMethod(String(method));
     return new Promise<MethodValueMap[K]>((resolve, reject) => {
-      const refuse = (code: string, message: string, retryable = false) => reject(new RpcLocalError(code, message,
-        { dispatchState: "not_started", stage: "admission" }, { retryable }));
+      const refuse = (code: string, message: string, retryable = false) => {
+        const error = new RpcLocalError(code, message, { dispatchState: "not_started", stage: "admission" }, { retryable });
+        reject(error);
+        this.reportRpcDiagnostic("admission", false, startedAt, error);
+      };
       if (!Number.isFinite(timeout) || timeout < 0 || timeout > MAX_TIMER_MS) {
         refuse("protocol/args-invalid", "RPC timeout must be finite, nonnegative and within the timer range");
         return;
@@ -1395,7 +1416,7 @@ export class ProtocolConnection {
       }
       const entry: PendingRpc = {
         method: String(method), args: args as Record<string, unknown>, socket, generation: this.generation,
-        deadline: startedAt + timeout, timeoutMs: timeout, stage: queued ? "queued" : "preparing",
+        deadline: startedAt + timeout, startedAt, timeoutMs: timeout, stage: queued ? "queued" : "preparing",
         dispatched: false, settled: false, hasSlot: false, id: undefined, timer: undefined,
         signal: options.signal, onAbort: undefined, resolve: (value) => resolve(value as MethodValueMap[K]), reject,
       };

@@ -12,6 +12,7 @@ import type { AppClient, ClientEvents, PairingApi } from "../contracts/client.ts
 import type { ChatReducer } from "../contracts/chat.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { HostStore } from "../contracts/host.ts";
+import type { DiagnosticsRuntime } from "../contracts/diagnostics.ts";
 import type { NotificationRuntime } from "../contracts/notifications.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
@@ -126,6 +127,8 @@ export interface AppDependencies {
   deviceControl?: DeviceControlApi;
   /** Optional phone notification and background-connection supervisor. */
   notifications?: NotificationRuntime;
+  /** Phone-local metadata preview/export; never a model or host tool. */
+  diagnostics?: DiagnosticsRuntime;
   /**
    * On-device assistant (需求③, D3): T0 offline skills + T2 cloud loop over
    * the same skill table. Absent in unit tests.

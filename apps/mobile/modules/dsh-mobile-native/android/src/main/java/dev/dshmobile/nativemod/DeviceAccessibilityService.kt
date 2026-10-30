@@ -5,6 +5,8 @@ import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
@@ -260,29 +262,57 @@ class DeviceAccessibilityService : AccessibilityService() {
     val budget = (input["maxOutputBytes"] as? Number)?.toInt()?.coerceIn(4096, 48 * 1024)?.let {
       DeviceObservationBudget(it, org.json.JSONObject(result).toString().toByteArray(Charsets.UTF_8).size + 64)
     }
-    var visited = 0
-    fun collect(node: AccessibilityNodeInfo, depth: Int) {
-      if (rows.size >= max || depth > 40 || budget?.exhausted == true || budget != null && ++visited > 1000) return
+    val privacy = ScreenPrivacy.Scan(SystemClock::uptimeMillis)
+    data class Candidate(val index: Int, val handle: AccessibilityNodeInfo, val raw: Map<String, Any?>)
+    val candidates = mutableListOf<Candidate>()
+    val rawRows = mutableListOf<Map<String, Any?>>()
+    fun collect(node: AccessibilityNodeInfo, depth: Int, inheritedProtection: Boolean = false) {
+      if (!privacy.enter(depth)) return
       if (node.packageName?.toString() != expectedPackage) controlFail("device/capture-unavailable", "mixed package node tree")
-      if (node.isVisibleToUser) {
-        val nodeId = "node:${rows.size}"; val bounds = Rect(); node.getBoundsInScreen(bounds)
-        val row = mapOf("nodeId" to nodeId, "role" to node.className?.toString(), "text" to if (node.isPassword) null else node.text?.take(1024)?.toString(),
-          "description" to if (node.isPassword) null else node.contentDescription?.take(1024)?.toString(), "editable" to node.isEditable,
-          "clickable" to node.isClickable, "scrollable" to node.isScrollable, "bounds" to listOf(bounds.left, bounds.top, bounds.right, bounds.bottom))
-        if (budget != null && !budget.accept(org.json.JSONObject(row).toString())) return
-        // The row and its native handle are admitted together, so omitted rows have no usable node ID.
-        nodes[nodeId] = AccessibilityNodeInfo.obtain(node)
-        rows.add(row)
+      val bounds = Rect(); node.getBoundsInScreen(bounds)
+      val inputType = node.inputType
+      val password = node.isPassword || (inputType and 0xfff) in setOf(0x81, 0x91, 0xe1, 0x12)
+      fun limited(value: CharSequence?): String? = value?.take(ScreenPrivacy.MAX_FIELD_CHARS + 1)?.toString()
+      val descriptor = ScreenPrivacy.Node(text = limited(node.text), description = limited(node.contentDescription),
+        role = limited(node.className), hint = limited(node.hintText), viewId = limited(node.viewIdResourceName),
+        password = inheritedProtection || password, editable = node.isEditable, visible = node.isVisibleToUser,
+        bounds = ScreenPrivacy.Bounds(bounds.left, bounds.top, bounds.right, bounds.bottom))
+      val index = privacy.add(descriptor)
+      if (node.isVisibleToUser && candidates.size < max) {
+        // Keep real native handles and raw fingerprint input private; only the final outbound row is masked.
+        val raw = mapOf("nodeId" to "node:${candidates.size}", "role" to descriptor.role?.take(1024),
+          "text" to descriptor.text?.take(1024), "description" to descriptor.description?.take(1024),
+          "editable" to node.isEditable, "clickable" to node.isClickable, "scrollable" to node.isScrollable,
+          "bounds" to listOf(bounds.left, bounds.top, bounds.right, bounds.bottom))
+        candidates.add(Candidate(index, AccessibilityNodeInfo.obtain(node), raw))
       }
+      val protectChildren = descriptor.password || ScreenPrivacy.otp(descriptor)
       for (i in 0 until node.childCount) {
-        if (budget?.exhausted == true || budget != null && visited >= 1000) break
-        val child = node.getChild(i) ?: continue; try { collect(child, depth + 1) } finally { child.recycle() }
+        if (!privacy.canReadChild()) break
+        val child = node.getChild(i)
+        if (child == null) { privacy.incomplete(); continue }
+        try { collect(child, depth + 1, protectChildren) } finally { child.recycle() }
       }
     }
     val root = window.root ?: controlFail("device/capture-unavailable", "window root unavailable")
-    try { collect(root, 0) } catch (e: Throwable) { nodes.values.forEach { it.recycle() }; throw e } finally { root.recycle() }
+    val privacyPlan: ScreenPrivacy.Plan
+    try {
+      collect(root, 0)
+      privacyPlan = privacy.finish()
+      for (candidate in candidates) {
+        val safe = privacyPlan.rows[candidate.index]
+        val row = candidate.raw + mapOf("text" to safe.text?.take(1024), "description" to safe.description?.take(1024), "role" to safe.role?.take(1024))
+        // Serialized output accounting happens after masking, including replacement expansion.
+        if (budget != null && !budget.accept(org.json.JSONObject(row).toString())) break
+        val nodeId = row["nodeId"] as String
+        nodes[nodeId] = candidate.handle
+        rows.add(row); rawRows.add(candidate.raw)
+      }
+    } catch (e: Throwable) { candidates.forEach { it.handle.recycle() }; throw e }
+    finally { root.recycle() }
+    candidates.drop(nodes.size).forEach { it.handle.recycle() }
     val observation = Observation(supplied.controlString("taskId"), supplied.controlLong("generation"), supplied.controlLong("policyEpoch"), epoch,
-      window.id, screenRotation, resourceId, expires, nodes, fingerprint(window.id, screenRotation, rows))
+      window.id, screenRotation, resourceId, expires, nodes, fingerprint(window.id, screenRotation, rawRows))
     fun release(image: Map<String, Any?>?) {
       try {
         checkedWindow(runtime, supplied, resourceId, "observe")
@@ -295,13 +325,13 @@ class DeviceAccessibilityService : AccessibilityService() {
         }
       } catch (e: Throwable) { nodes.values.forEach { it.recycle() }; complete(null, e) }
     }
-    if (input["includeImage"] != true) { release(null); return }
+    if (input["includeImage"] != true || !privacyPlan.complete) { release(null); return }
     if (Build.VERSION.SDK_INT < 30) { nodes.values.forEach { it.recycle() }; controlFail("device/capture-unavailable", "screenshots require Android 11 or newer") }
     val callback = object : TakeScreenshotCallback {
       override fun onSuccess(screenshot: ScreenshotResult) {
         try {
           val hardware = screenshot.hardwareBuffer
-          val bitmap = try { Bitmap.wrapHardwareBuffer(hardware, screenshot.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false) }
+          val bitmap = try { Bitmap.wrapHardwareBuffer(hardware, screenshot.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true) }
             finally { hardware.close() }
             ?: controlFail("device/capture-unavailable", "screenshot buffer unavailable")
           try {
@@ -309,9 +339,16 @@ class DeviceAccessibilityService : AccessibilityService() {
             val cropped = if (Build.VERSION.SDK_INT < 34) {
               if (bounds.left < 0 || bounds.top < 0 || bounds.right > bitmap.width || bounds.bottom > bitmap.height || bounds.isEmpty)
                 controlFail("device/capture-unavailable", "invalid screenshot crop")
-              Bitmap.createBitmap(bitmap, bounds.left, bounds.top, bounds.width(), bounds.height())
+              Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888).also { crop ->
+                Canvas(crop).drawBitmap(bitmap, bounds, Rect(0, 0, bounds.width(), bounds.height()), null)
+              }
             } else bitmap
             try {
+              val regions = privacyPlan.cropRegions(ScreenPrivacy.Bounds(bounds.left, bounds.top, bounds.right, bounds.bottom), cropped.width, cropped.height)
+              if (regions == null) { release(null); return }
+              val canvas = Canvas(cropped)
+              val paint = Paint().apply { color = Color.BLACK; style = Paint.Style.FILL; isAntiAlias = false }
+              regions.forEach { region -> canvas.drawRect(region.left.toFloat(), region.top.toFloat(), region.right.toFloat(), region.bottom.toFloat(), paint) }
               val scale = minOf(1.0, 1600.0 / maxOf(cropped.width, cropped.height))
               val scaled = if (scale < 1) Bitmap.createScaledBitmap(cropped, (cropped.width * scale).toInt(), (cropped.height * scale).toInt(), true) else cropped
               try {
@@ -373,10 +410,10 @@ class DeviceAccessibilityService : AccessibilityService() {
       observe(runtime, supplied, resourceId, mapOf("includeImage" to false, "maxNodes" to 200, "maxOutputBytes" to 48 * 1024)) { value, error -> observation = value; failure = error }
       failure?.let { throw it }
       val value = observation ?: controlFail("device/capture-unavailable", "verification observation unavailable")
-      val afterFingerprint = fingerprint(value["windowId"] as Int, value["rotation"] as Int, value["nodes"])
-      // A different budget may sample fewer nodes. Do not mistake omitted rows for a UI change.
-      val comparable = beforeObservation?.takeIf { it.nodes.size == (value["nodes"] as List<*>).size }
-      DeviceActionVerification.Sample(value, matches, comparable?.let { it.fingerprint != afterFingerprint })
+      val after = observations[value["observationId"] as? String]
+      // A different budget may sample fewer nodes. Compare private raw rows, never masked output.
+      val comparable = beforeObservation?.takeIf { after != null && it.nodes.size == after.nodes.size }
+      DeviceActionVerification.Sample(value, matches, comparable?.let { it.fingerprint != after!!.fingerprint })
     }, { targetNode?.recycle() }, complete, dispatchedAt).start()
   }
 

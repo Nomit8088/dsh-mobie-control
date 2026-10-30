@@ -67,4 +67,4 @@ Android 新增无障碍服务，提供真实窗口/节点查询、截图、节�
 
 安装新 APK 后，在“设置 → 手机能力与授权”为本机助手或指定电脑明确授予应用/文件资源；系统无障碍需手机用户手动开启。旧目录只作为迁移提示，不自动给新来源授权。远端需加载本次构建的 bridge 并重新连接，确认双方协商 `device-control/v2`。
 
-交付安装包位于 [app-release.apk](../../../apps/mobile/android/app/build/outputs/apk/release/app-release.apk)，大小 **94,389,967 字节（约 90.0 MiB）**，SHA-256 为 `B2968CB29A69AEAAF685CFC83CB27BA6C39DB43FBCB5D29AB957987EDDF8ADB8`。已核对最终合并清单包含带 `BIND_ACCESSIBILITY_SERVICE` 系统绑定权限及配置资源的无障碍服务。本次没有发布更新渠道、替换正在运行的 bridge 或安装到手机。接入真实设备后，应先验收一项有授权的观察/动作、一次 ResourceIntent 等待续接、一次撤销竞争和一次断线查账，再扩到两个系统版本的完整矩阵。
+交付安装包为历史本地证据 `apps/mobile/android/app/build/outputs/apk/release/app-release.apk`（未随仓库保存，生成目录重建后可能不存在），大小 **94,389,967 字节（约 90.0 MiB）**，SHA-256 为 `B2968CB29A69AEAAF685CFC83CB27BA6C39DB43FBCB5D29AB957987EDDF8ADB8`。已核对最终合并清单包含带 `BIND_ACCESSIBILITY_SERVICE` 系统绑定权限及配置资源的无障碍服务。本次没有发布更新渠道、替换正在运行的 bridge 或安装到手机。接入真实设备后，应先验收一项有授权的观察/动作、一次 ResourceIntent 等待续接、一次撤销竞争和一次断线查账，再扩到两个系统版本的完整矩阵。

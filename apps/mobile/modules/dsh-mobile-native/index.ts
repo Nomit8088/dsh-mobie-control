@@ -171,6 +171,13 @@ export interface DshMobileNativeApi {
   requestNotificationPermission(): Promise<NativeNotificationPermission>;
   openNotificationSettings(): Promise<void>;
   openBackgroundSettings(): Promise<void>;
+  /** Optional in older installed APKs; metadata never asserts vendor switches are enabled. */
+  getBackgroundGuide?(): Promise<{ manufacturer: string; brand: string }>;
+  openBackgroundGuideStep?(step: "autostart" | "battery" | "app_details"): Promise<void>;
+  /** Phone UI only: bounded local diagnostics, never exposed as model tools. */
+  diagnosticsPrepare?(): Promise<unknown>;
+  diagnosticsGetSystemFacts?(): Promise<unknown>;
+  diagnosticsExport?(json: string): Promise<unknown>;
   showNotification(notification: NativeNotification): Promise<void>;
   cancelNotification(id: string): Promise<void>;
   /** Returns unacknowledged actions without deleting them; event delivery is a wakeup hint. */

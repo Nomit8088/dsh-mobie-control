@@ -41,7 +41,7 @@ registerHooks({
       export const Pressable="Pressable",ScrollView="ScrollView",Switch="Switch",Text="Text",TextInput="TextInput",View="View",StatusBar={currentHeight:24};
       export const ChevronLeftIcon="ChevronLeftIcon",ChevronRightIcon="ChevronRightIcon",DotIcon="DotIcon",GripIcon="GripIcon",LaptopIcon="LaptopIcon",PlusIcon="PlusIcon";
       export const ActionButton="ActionButton",Badge="Badge",Card="Card",CodexSheet="CodexSheet",ConfirmSheet="ConfirmSheet",ToastHost="ToastHost",
-        NeuSegmented="NeuSegmented",NeuSwitch="NeuSwitch",AgentPresetSettings="AgentPresetSettings",DeviceToolsCard="DeviceToolsCard",AppUpdateCard="AppUpdateCard";
+        NeuSegmented="NeuSegmented",NeuSwitch="NeuSwitch",AgentPresetSettings="AgentPresetSettings",DeviceToolsCard="DeviceToolsCard",AppUpdateCard="AppUpdateCard",DiagnosticsCard="DiagnosticsCard",BackgroundGuideCard="BackgroundGuideCard";
       export const text=(fontSize,options={})=>({fontSize,...options});
       export {metrics} from ${JSON.stringify(new URL("ui/codex/palette.ts", root).href)};
     ` };
@@ -78,7 +78,7 @@ function fixture(t, { page = "management", hostId = "a", patch = {} } = {}) {
   const noop = async () => true;
   const r = {
     colors: codexColors("dark"), responders: 0, rows: new Map(), tree: null,
-    state: { hosts: [host("a"), host("b", { hidden: true }), host("c")], currentHostId: "a", phase: { kind: "ready", generation: 1, hostBootId: "boot" },
+    state: { deps: {}, hosts: [host("a"), host("b", { hidden: true }), host("c")], currentHostId: "a", phase: { kind: "ready", generation: 1, hostBootId: "boot" },
       routes: [{ name: page === "detail" ? "host_detail" : "host_settings", hostId }], reconnecting: false,
       selfCheck: { running: false, results: [] }, notifications: { supported: false, hosts: [], permissionGranted: false }, notificationSettingsBusy: [],
       navigate: route => calls.navigate.push(route), back: () => calls.back++, startPairingFlow: (...args) => calls.pairing.push(args), showToast: (...args) => calls.toasts.push(args),

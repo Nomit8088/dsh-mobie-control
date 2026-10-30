@@ -20,6 +20,7 @@ import {
   selfTestStatusLabel,
   selfTestTone,
 } from "../store/logic.ts";
+import * as BackgroundGuideUi from "../ui/codex/BackgroundGuideCard.tsx";
 import { ChevronLeftIcon, DotIcon, LaptopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
@@ -204,6 +205,11 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
             {notificationHost?.messages && notificationHost.connected && !notificationHost.completionSupported ? (
               <Text style={text(metrics.font.small, { color: colors.textSecondary })}>这台电脑暂不支持会话完成提醒，请更新电脑端组件。审批与提问提醒仍按实际能力提供。</Text>
             ) : null}
+            {notifications.backgroundGuide ? <BackgroundGuideUi.BackgroundGuideCard key={`${hostId}:${binding.bindingId}`} guide={notifications.backgroundGuide} onOpen={async (step) => {
+              const runtime = store.getState().deps?.notifications;
+              if (runtime?.openBackgroundGuideStep) await runtime.openBackgroundGuideStep(step);
+              else await openBackgroundSettings();
+            }} /> : null}
             {notifications.error ? <Text style={text(metrics.font.small, { color: colors.danger })}>{notifications.error}</Text> : null}
             <Text style={text(metrics.font.small, { color: colors.textTertiary })}>
               未开启后台连接时，需要保持 App 在前台并连接这台电脑才能接收提醒。后台运行会增加耗电；系统省电限制可能中断连接，App 被系统结束后不保证继续收取。连接本身不会授予查看或操作手机的权限。
