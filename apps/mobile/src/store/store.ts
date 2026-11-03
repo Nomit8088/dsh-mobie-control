@@ -123,6 +123,8 @@ import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } 
 import { INITIAL_GOAL, createSessionGoalController, type SessionGoalState, type SessionGoalActions } from "./session-goal.ts";
 import { INITIAL_ACTIVITY, createSessionActivityController, type SessionActivityState, type SessionActivityActions } from "./session-activity.ts";
 import { createStreamPublisher, isCoalescibleChatChunk, type StreamPublisher } from "./stream-publisher.ts";
+import type { ChatDraftScope } from "./chat-drafts.ts";
+import { getChatReadingRepository } from "../chat/reading-position.ts";
 
 /**
  * New-session failures need actionable copy: the three workspace codes each
@@ -1054,6 +1056,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       const state = get();
       return state.hosts.find((row) => row.binding.hostId === state.currentHostId)?.binding.bindingId;
     }
+    function newDraftScope(draft: LocalSessionDraft): ChatDraftScope {
+      return { hostId: draft.hostId, bindingId: draft.bindingId, kind: "new",
+        workspaceId: draft.workspaceId, allowUngrouped: draft.allowUngrouped };
+    }
     function sameDraft(draft: LocalSessionDraft): boolean {
       return !disposed && get().localDraft?.id === draft.id && get().currentHostId === draft.hostId && currentBindingId() === draft.bindingId;
     }
@@ -1425,6 +1431,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         workspaceEpoch === draftWorkspaceEpoch && get().createWorkspaceId === workspaceBefore && draftVisible(draft);
       set({ sending: true, sendError: undefined, sendHint: undefined, controlsError: undefined });
       let creating = false;
+      let creationDispatched = false;
       try {
         const selection = draft.selection ?? { model: get().createModel, preset: get().createPreset, permission: get().createPermission };
         validateSelection(selection);
@@ -1439,6 +1446,24 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           uncertainDraftCreates.set(draftKey(draft), token);
           set({ localDraft: { ...get().localDraft!, status: "creating", selection: {
             ...selection, ...(selection.model === undefined ? {} : { model: { ...selection.model } }) } }, creatingSession: true });
+          if (deps.chatDrafts) {
+            // Commit the guard before a side effect can reach the host. A crash
+            // anywhere after this point requires explicit abandonment on restart.
+            await deps.chatDrafts.saveContent(newDraftScope(draft), text, attachments.length > 0);
+            await deps.chatDrafts.setCreateBlocked(newDraftScope(draft), true);
+            if (!valid()) {
+              if (uncertainDraftCreates.get(draftKey(draft)) === token) {
+                // Queue the clear while we still own this operation. A newer
+                // create must enqueue its guard after this clear, never before.
+                const clearing = deps.chatDrafts.setCreateBlocked(newDraftScope(draft), false);
+                uncertainDraftCreates.delete(draftKey(draft));
+                await clearing.catch(() => undefined);
+              }
+              if (sameDraft(draft)) set({ localDraft: { ...get().localDraft!, status: "editing", selection: undefined } });
+              return false;
+            }
+          }
+          creationDispatched = true;
           const created = await deps.client.createSession({
             ...(draft.workspaceId === undefined ? {} : { workspaceId: draft.workspaceId }),
             ...(draft.allowUngrouped ? { allowUngrouped: true } : {}),
@@ -1485,8 +1510,16 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           const details = typeof error === "object" && error !== null && "details" in error ? error.details : undefined;
           const createdId = code === "workspace/attach-failed" && typeof details === "object" && details !== null &&
             "sessionId" in details && typeof details.sessionId === "string" && details.sessionId.length > 0 ? details.sessionId : undefined;
-          const knownFailure = ["workspace/not-found", "workspace/default-unavailable", "workspace/unavailable", "protocol/args-invalid", "agent-preset/not-found", "agent-preset/invalid"].includes(code ?? "");
-          if ((knownFailure || createdId !== undefined) && uncertainDraftCreates.get(draftKey(draft)) === token) uncertainDraftCreates.delete(draftKey(draft));
+          const knownFailure = !creationDispatched || ["workspace/not-found", "workspace/default-unavailable", "workspace/unavailable", "protocol/args-invalid", "agent-preset/not-found", "agent-preset/invalid"].includes(code ?? "");
+          if ((knownFailure || createdId !== undefined) && uncertainDraftCreates.get(draftKey(draft)) === token) {
+            // Schedule persistence before releasing ownership; a stale result
+            // must never clear a newer operation's durable creation guard.
+            const clearing = knownFailure ? deps.chatDrafts?.setCreateBlocked(newDraftScope(draft), false) : undefined;
+            uncertainDraftCreates.delete(draftKey(draft));
+            await clearing?.catch(() => {
+              if (sameDraft(draft)) get().showToast("本机创建保护状态更新失败，重启后可能需要确认另开会话", "warn");
+            });
+          }
           if (sameDraft(draft)) set({ localDraft: { ...get().localDraft!,
             status: createdId !== undefined ? "created" : knownFailure ? "editing" : "uncertain",
             ...(createdId === undefined ? {} : { sessionId: createdId }),
@@ -1613,7 +1646,17 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           lastSendAttempt: undefined,
           sendHint: mode === "steer" ? "已请求打断并引导" : "已加入队列",
         });
-        if (get().localDraft?.sessionId === sessionId) {
+        const completedDraft = get().localDraft;
+        if (deps.chatDrafts && sendHost && sendBinding) {
+          const savedScope: ChatDraftScope = completedDraft?.sessionId === sessionId ? newDraftScope(completedDraft) : {
+            hostId: sendHost, bindingId: sendBinding, kind: "session", sessionId,
+            workspaceId: get().sessions.find((item) => item.sessionId === sessionId)?.workspaceId,
+          };
+          void deps.chatDrafts.clear(savedScope, text).catch(() => {
+            if (currentSend()) get().showToast("消息已发送，但本机草稿清理失败；请勿重复发送", "warn");
+          });
+        }
+        if (completedDraft?.sessionId === sessionId) {
           set({ localDraft: null });
           void get().refreshWorkspaces().then(() => get().refreshSessions());
         }
@@ -2696,6 +2739,14 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           return;
         }
         if (!sameHostBinding(row.binding)) return;
+        const cleanups = await Promise.allSettled([
+          deps.chatDrafts?.removeBinding(hostId, row.binding.bindingId),
+          deps.chatReadingStore ? getChatReadingRepository(deps.chatReadingStore).removeBinding(hostId, row.binding.bindingId) : undefined,
+        ]);
+        if (cleanups.some((result) => result.status === "rejected")) {
+          get().showToast("配对已移除，但本机草稿或阅读记录清理失败", "warn");
+        }
+        if (!sameHostBinding(row.binding)) return;
         if (get().currentHostId === hostId) {
           set({ currentHostId: null, phase: { kind: "offline" }, phaseReceivedAt: now(), reconnecting: false });
         }
@@ -3543,6 +3594,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             ...(allowUngrouped || rawWorkspaceId === undefined ? {} : { workspaceId: rawWorkspaceId }),
             allowUngrouped, selectionWorkspaceId: get().createWorkspaceId, status: "editing", text: "", attachments: [],
           };
+          if (deps.chatDrafts) {
+            const saved = await deps.chatDrafts.load(newDraftScope(draft));
+            if (!currentScope(scope) || workspaceEpoch !== openingWorkspaceEpoch) return false;
+            draft.text = saved.text;
+            if (saved.createBlocked) uncertainDraftCreates.set(draftKey(draft), {});
+            if (saved.hasAttachments) get().showToast("已恢复文字草稿，附件需要重新选择", "info");
+          }
           if (uncertainDraftCreates.has(draftKey(draft))) draft.status = "uncertain";
           // Release the previous subscription without yielding a rendered frame
           // between clearing its state and publishing the local draft route.
@@ -3643,6 +3701,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         const draft = get().localDraft;
         if (draft === null || !draftVisible(draft) || draft.status !== "uncertain" || get().sending ||
             draft.selectionWorkspaceId !== get().createWorkspaceId) return false;
+        if (deps.chatDrafts) {
+          try { await deps.chatDrafts.setCreateBlocked(newDraftScope(draft), false); }
+          catch { get().showToast("无法更新本机草稿，请稍后重试", "warn"); return false; }
+          if (!draftVisible(draft)) return false;
+        }
         uncertainDraftCreates.delete(draftKey(draft));
         return get().createSession({ ...(draft.workspaceId === undefined ? {} : { workspaceId: draft.workspaceId }), allowUngrouped: draft.allowUngrouped });
       },

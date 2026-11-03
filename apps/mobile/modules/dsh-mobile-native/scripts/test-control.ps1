@@ -35,7 +35,9 @@ $privacy = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\
 $privacyTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\ScreenPrivacyTest.kt'
 $diagnostics = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\DiagnosticExportPolicy.kt'
 $diagnosticsTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\DiagnosticExportPolicyTest.kt'
-& (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClasspath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $classpath -d $classes $guard $connections $paging $test $permissionPolicy $permissionTest $notificationPolicy $notificationTest $verification $verificationTest $privacy $privacyTest $diagnostics $diagnosticsTest
+$conversation = Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\ConversationExportPolicy.kt'
+$conversationTest = Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\ConversationExportPolicyTest.kt'
+& (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClasspath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $classpath -d $classes $guard $connections $paging $test $permissionPolicy $permissionTest $notificationPolicy $notificationTest $verification $verificationTest $privacy $privacyTest $diagnostics $diagnosticsTest $conversation $conversationTest
 if ($LASTEXITCODE -ne 0) { throw "Native control test compilation failed ($LASTEXITCODE)" }
 & (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.DeviceControlGuardTest
 if ($LASTEXITCODE -ne 0) { throw "Native control fence tests failed ($LASTEXITCODE)" }
@@ -49,3 +51,5 @@ if ($LASTEXITCODE -ne 0) { throw "Native action verification tests failed ($LAST
 if ($LASTEXITCODE -ne 0) { throw "Native screen privacy tests failed ($LASTEXITCODE)" }
 & (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.DiagnosticExportPolicyTest
 if ($LASTEXITCODE -ne 0) { throw "Native diagnostic policy tests failed ($LASTEXITCODE)" }
+& (Join-Path $JdkRoot 'bin\java.exe') -cp "$classes;$stdlib" dev.dshmobile.nativemod.ConversationExportPolicyTest
+if ($LASTEXITCODE -ne 0) { throw "Native conversation export policy tests failed ($LASTEXITCODE)" }

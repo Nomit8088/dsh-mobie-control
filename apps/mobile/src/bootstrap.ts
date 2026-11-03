@@ -45,6 +45,8 @@ import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
 import { createHostStore } from "./store/host-store.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
+import { createChatDraftStore } from "./store/chat-drafts.ts";
+import { createAppConversationExport } from "./native/conversation-export.ts";
 import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
@@ -330,6 +332,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     crypto,
     createChatReducer,
     settingsStore,
+    chatDrafts: createChatDraftStore(createSecureStore("dsh-mobile/chat-drafts/v1/")),
+    chatReadingStore: createSecureStore("dsh-mobile/chat-reading/v1/"),
+    conversationExport: createAppConversationExport(nativeModule),
     subscribeClientEvents: hub.subscribe,
     runSelfTest,
     // Only platform seam for attachments: the store stays React/Expo-free.

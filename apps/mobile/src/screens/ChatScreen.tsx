@@ -8,7 +8,7 @@
  * 4. FlatList inverted pagination: Smooth pull-older-history on scroll to top.
  * 5. ChatGPT / Codex visual style: Neutral monochrome, flat, hairline accents.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
 import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
@@ -50,6 +50,10 @@ import { ReplySignature, WhaleAvatar } from "../ui/brand/WhaleAvatar.tsx";
 import { PendingCardView } from "../ui/components/PendingCardView.tsx";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { useChatReadingPosition } from "../ui/hooks/useChatReadingPosition.ts";
+import { useComposerPersistence } from "../ui/hooks/useComposerPersistence.ts";
+import { appendMessageQuote } from "../chat/message-quote.ts";
+import { ConversationExportSheet } from "../ui/codex/ConversationExportSheet.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 const BOTTOM_INSET = 12;
@@ -172,24 +176,48 @@ export function ChatScreen() {
     draft.restore(seedAttachments ?? []);
     draft.close();
   }, [composerScope, seedText, seedAttachments]);
+  const chatDrafts = useAppStore((state) => state.deps.chatDrafts);
+  const conversationExport = useAppStore((state) => state.deps.conversationExport);
+  const composerPersistence = useComposerPersistence({
+    store: chatDrafts,
+    scope: currentHostId && bindingId ? composerDraft ? {
+      hostId: currentHostId, bindingId, kind: "new", workspaceId: composerDraft.workspaceId,
+      allowUngrouped: composerDraft.allowUngrouped,
+    } : activeSessionId ? { hostId: currentHostId, bindingId, kind: "session", sessionId: activeSessionId, workspaceId: sessionWorkspaceId } : null : null,
+    ...(composerDraft ? { seed: { text: composerDraft.text, hasAttachments: composerDraft.attachments.length > 0, createBlocked: composerDraft.status === "uncertain" } } : {}),
+    restore: setCommand,
+    error: () => showToast("本机文字草稿未能保存或恢复，请保留当前输入后重试", "warn"),
+  });
+  const composerNow = useRef({ scope: composerScope, command });
+  composerNow.current = { scope: composerScope, command };
+  const sendFlight = useRef<{ scope: string; token: object } | null>(null);
+  const [preparingScope, setPreparingScope] = useState<string | null>(null);
+  const preparingSend = preparingScope === composerScope;
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const composerLocked = () => sendFlight.current?.scope === composerScope;
+  function changeCommand(next: string): void {
+    if (composerLocked()) return;
+    composerNow.current.command = next;
+    setCommand(next);
+    composerPersistence.update(next, draft.attachments.length > 0);
+  }
+  const attachmentCount = useRef({ scope: composerScope, count: draft.attachments.length });
+  useEffect(() => {
+    const previous = attachmentCount.current;
+    attachmentCount.current = { scope: composerScope, count: draft.attachments.length };
+    if (previous.scope === composerScope && previous.count !== draft.attachments.length) {
+      composerPersistence.update(composerNow.current.command, draft.attachments.length > 0);
+    }
+  }, [composerScope, draft.attachments.length]);
+  const [exportOpen, setExportOpen] = useState(false);
+  useEffect(() => { setExportOpen(false); }, [composerScope]);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [infoOpen, setInfoOpen] = useState(false);
   const [selectedTool, setSelectedTool] = useState<ChatToolItem | null>(null);
   const [selectedReasoning, setSelectedReasoning] = useState<string | null>(null);
   const [steerSheetOpen, setSteerSheetOpen] = useState(false);
-  // Keep expansion outside virtualized rows and scope it to the host/session.
-  const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
-  const expansionScope = `${currentHostId ?? ""}:${activeSessionId ?? ""}:`;
-  function toggleRow(key: string): void {
-    const scopedKey = expansionScope + key;
-    setExpandedRows((previous) => {
-      const next = new Set(previous);
-      if (next.has(scopedKey)) next.delete(scopedKey);
-      else next.add(scopedKey);
-      return next;
-    });
-  }
 
   // Filter pending approvals or questions relevant to this active session
   const activePending = useMemo(
@@ -204,6 +232,21 @@ export function ChatScreen() {
 
   // Build inverted chat rows (streaming -> pending -> items in reverse)
   const rows = useMemo(() => buildChatRows(chat, activePending), [chat, activePending]);
+  const chatReadingStore = useAppStore((state) => state.deps.chatReadingStore);
+  const reading = useChatReadingPosition({
+    scope: currentHostId && bindingId && activeSessionId ? { hostId: currentHostId, bindingId, sessionId: activeSessionId } : null,
+    storage: chatReadingStore,
+    rows,
+    latestSeq: chat?.items.at(-1)?.seq ?? null,
+    streamToken: JSON.stringify([chat?.streaming?.attemptId, chat?.streaming?.nextIndex,
+      chat?.items.slice(-1).filter((item) => item.kind === "tool").map((item) => [item.id, item.status, item.resultText?.length]),
+      activePending.map((card) => [card.pendingId, card.status])]),
+    historyReady: chat !== null && chat.lastSeq !== null,
+    hasMore: chat?.hasMore ?? false,
+    loadingHistory,
+    loadOlderHistory,
+    online: phase.kind === "ready",
+  });
 
   const isGenerating = chat?.streaming !== undefined;
   const turnActive = chatTurnActive(chat);
@@ -260,28 +303,48 @@ export function ChatScreen() {
       return;
     }
 
+    if (!composerPersistence.ready || composerLocked() || draft.busy || sending || creatingSession) return;
+    const token = {};
+    sendFlight.current = { scope: composerScope, token };
+    setPreparingScope(composerScope);
     const submittedDraftId = composerDraft?.id;
     const submittedBindingId = store.getState().hosts.find((host) => host.binding.hostId === currentHostId)?.binding.bindingId;
-    const ok = await sendChatMessage(trimmed, mode, attachments);
-    const current = store.getState();
-    const currentRoute = current.routes.at(-1);
-    // A late completion cannot clear the input of a different draft/Session.
-    // First-send success clears localDraft in the store; the seed effect above
-    // clears that completed composer's contents when it becomes a real chat.
-    if (current.currentHostId !== currentHostId ||
-        current.hosts.find((host) => host.binding.hostId === current.currentHostId)?.binding.bindingId !== submittedBindingId ||
-        (currentRoute?.name !== "chat" && currentRoute?.name !== "draft") ||
-        (submittedDraftId !== undefined ? current.localDraft?.id !== submittedDraftId :
-          current.activeSessionId !== activeSessionId || current.localDraft !== null)) return;
-    if (ok) {
-      setCommand("");
-      draft.clear();
-      draft.close();
-      setSteerSheetOpen(false);
-      showToast(mode === "steer" ? "已提交立即发送" : turnActive ? "已加入待发送队列" : "消息已发送", "success");
-    } else {
-      // Keep text + drafts: the store already reports why, and the user may retry.
-      showToast("消息尚未发送，请查看提示", "error");
+    const persistence = composerPersistence.capture();
+    try {
+      try { await composerPersistence.beforeSend(); }
+      catch { showToast("草稿尚未保存，请稍后重试发送", "warn"); return; }
+      const beforeDispatch = store.getState();
+      if (!mounted.current || composerNow.current.scope !== composerScope || beforeDispatch.currentHostId !== currentHostId ||
+          beforeDispatch.hosts.find((host) => host.binding.hostId === currentHostId)?.binding.bindingId !== submittedBindingId ||
+          (submittedDraftId !== undefined ? beforeDispatch.localDraft?.id !== submittedDraftId : beforeDispatch.activeSessionId !== activeSessionId)) return;
+      const ok = await sendChatMessage(trimmed, mode, attachments);
+      if (ok) await persistence?.sent(trimmed);
+      const current = store.getState();
+      const currentRoute = current.routes.at(-1);
+      // A late completion cannot clear the input of a different draft/Session.
+      // First-send success clears localDraft in the store; the seed effect above
+      // clears that completed composer's contents when it becomes a real chat.
+      if (!mounted.current || current.currentHostId !== currentHostId ||
+          current.hosts.find((host) => host.binding.hostId === current.currentHostId)?.binding.bindingId !== submittedBindingId ||
+          (currentRoute?.name !== "chat" && currentRoute?.name !== "draft") ||
+          (submittedDraftId !== undefined ? current.localDraft?.id !== submittedDraftId :
+            current.activeSessionId !== activeSessionId || current.localDraft !== null)) return;
+      if (ok) {
+        if (composerNow.current.command !== command) return;
+        setCommand("");
+        draft.clear();
+        draft.close();
+        setSteerSheetOpen(false);
+        showToast(mode === "steer" ? "已提交立即发送" : turnActive ? "已加入待发送队列" : "消息已发送", "success");
+      } else {
+        // Keep text + drafts: the store already reports why, and the user may retry.
+        showToast("消息尚未发送，请查看提示", "error");
+      }
+    } finally {
+      if (sendFlight.current?.token === token) {
+        sendFlight.current = null;
+        if (mounted.current && composerNow.current.scope === composerScope) setPreparingScope(null);
+      }
     }
   }
 
@@ -348,6 +411,11 @@ export function ChatScreen() {
           renaming is in the sheet). This states steps / speed / context and
           opens the detail sheet.
         */}
+        {activeSessionId !== null ? <Pressable accessibilityRole="button" accessibilityLabel="预览并导出对话 Markdown"
+          onPress={() => { Keyboard.dismiss(); setExportOpen(true); }}
+          style={{ minHeight: 44, paddingHorizontal: metrics.space.sm, justifyContent: "center" }}>
+          <Text style={text(metrics.font.small, { color: colors.textSecondary })}>导出</Text>
+        </Pressable> : null}
         {activeSessionId !== null ? <SessionContextChip
           info={sessionInfo}
           onPress={() => {
@@ -388,8 +456,19 @@ export function ChatScreen() {
 
       <KeyboardViewport>
         <FlatList<ChatRowModel<PendingCard>>
+          key={reading.listKey}
+          ref={reading.listRef}
           inverted
           data={rows}
+          extraData={reading.expandedRows}
+          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+          onScroll={reading.onScroll}
+          onScrollBeginDrag={reading.onScrollBeginDrag}
+          scrollEventThrottle={80}
+          viewabilityConfig={reading.viewabilityConfig}
+          onViewableItemsChanged={reading.onViewableItemsChanged}
+          onScrollToIndexFailed={reading.onScrollToIndexFailed}
+          onContentSizeChange={reading.onContentSizeChange}
           keyExtractor={(row) => row.key}
           style={{ flex: 1 }}
           /*
@@ -405,7 +484,7 @@ export function ChatScreen() {
           }}
           onEndReachedThreshold={0.25}
           onEndReached={() => {
-            if (hasMore && !loadingHistory) void loadOlderHistory();
+            if (reading.status === "ready" && hasMore && !loadingHistory) void loadOlderHistory();
           }}
           ListEmptyComponent={
             <View style={{ paddingVertical: metrics.space.xxl, alignItems: "center" }}>
@@ -460,15 +539,19 @@ export function ChatScreen() {
             }
 
             if (row.kind === "tool-group") {
-              return <ToolCallGroup items={row.items} expanded={expandedRows.has(expansionScope + row.key)} onToggle={() => toggleRow(row.key)} onOpenTool={setSelectedTool} />;
+              return <ToolCallGroup items={row.items} expanded={reading.expandedRows.has(row.key)} onToggle={() => reading.toggleRow(row.key)} onOpenTool={setSelectedTool} />;
             }
             if (row.item.kind === "notice" && row.item.compaction !== undefined) {
-              return <CompactionNotice content={row.item.text} stats={row.item.compaction} truncated={row.item.truncated} expanded={expandedRows.has(expansionScope + row.key)} onToggle={() => toggleRow(row.key)} />;
+              return <CompactionNotice content={row.item.text} stats={row.item.compaction} truncated={row.item.truncated} expanded={reading.expandedRows.has(row.key)} onToggle={() => reading.toggleRow(row.key)} />;
             }
 
             return (
               <ChatItemView
                 item={row.item}
+                onQuote={!sending && composerPersistence.ready ? (message) => {
+                  const quoted = appendMessageQuote(composerNow.current.command, message);
+                  if (quoted !== null) changeCommand(quoted);
+                } : undefined}
                 onOpenTool={setSelectedTool}
                 deliverableEnabled={fileCapability}
                 onOpenDeliverable={(file) => {
@@ -483,12 +566,36 @@ export function ChatScreen() {
           }}
         />
 
+        {activeSessionId !== null && (reading.status !== "ready" || !reading.following) ? (
+          <View pointerEvents="box-none" style={{ position: "absolute", bottom: composerHeight + 8, left: metrics.space.lg, right: metrics.space.lg, alignItems: "center" }}>
+            <View style={{ maxWidth: "100%", backgroundColor: colors.bgSection, borderColor: colors.border, borderWidth: 1,
+              borderRadius: metrics.radius.card, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs, alignItems: "center" }}>
+              {reading.status !== "ready" ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.tiny, { color: colors.textSecondary, textAlign: "center" })}>
+                {reading.status === "unavailable" ? "上次阅读的消息已不在当前历史中" :
+                  reading.status === "paused" ? "尚未找到上次阅读位置" :
+                  reading.status === "retry" ? "阅读位置恢复尚未完成" : "正在恢复阅读位置…"}
+              </Text> : null}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: metrics.space.sm }}>
+                {reading.status === "paused" || reading.status === "retry" ? <Pressable accessibilityRole="button" accessibilityLabel="继续恢复上次阅读位置"
+                  onPress={reading.retryRestore} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
+                  <Text style={text(metrics.font.small, { color: colors.text })}>继续恢复</Text>
+                </Pressable> : null}
+                <Pressable accessibilityRole="button" accessibilityLabel={reading.unread ? "有新内容，回到底部" : "回到底部"}
+                  onPress={reading.goToBottom} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
+                  <Text style={text(metrics.font.small, { color: colors.text })}>{reading.unread ? "有新内容 · 回到底部 ↓" : "回到底部 ↓"}</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        ) : null}
+
         {/* Floating Composer */}
         <CodexComposer
           value={command}
-          onChange={setCommand}
+          onChange={changeCommand}
           onSend={() => void handleSend("queue")}
           onPlus={() => {
+            if (composerLocked()) return;
             // Offline and "host lacks attachment support" are different answers.
             if (phase.kind !== "ready") {
               showToast("电脑未连接，无法添加附件", "warn");
@@ -511,13 +618,13 @@ export function ChatScreen() {
           sendLabel={turnActive ? "排队发送" : "发送消息"}
           onSendLongPress={() => { Keyboard.dismiss(); setSteerSheetOpen(true); }}
           placeholder={turnActive ? "追加指令（排队执行）…" : "发送消息…"}
-          sending={sending || creatingSession}
-          disabled={phase.kind !== "ready" || sending || creatingSession}
+          sending={sending || creatingSession || preparingSend}
+          disabled={phase.kind !== "ready" || sending || creatingSession || preparingSend}
           plusExpanded={draft.open}
           attachmentPanel={
             <AttachmentDock
-              busy={draft.busy}
-              onPick={(source) => void draft.pick(source)}
+              busy={draft.busy || preparingSend}
+              onPick={(source) => { if (!composerLocked()) void draft.pick(source); }}
               onCommand={() => {
                 if (phase.kind !== "ready") {
                   showToast("电脑未连接，无法使用命令", "warn");
@@ -537,17 +644,25 @@ export function ChatScreen() {
               attachments={draft.attachments}
               uploads={attachmentUploads}
               maxCount={attachmentLimits.maxCount}
-              onRemove={draft.remove}
+              onRemove={(id) => { if (!composerLocked()) draft.remove(id); }}
             />
           }
           hasAttachments={draft.attachments.length > 0}
-          canSend={composerDraft?.status !== "uncertain" && (command.trim().length > 0 || draft.attachments.length > 0)}
+          canSend={composerPersistence.ready && composerDraft?.status !== "uncertain" && (command.trim().length > 0 || draft.attachments.length > 0)}
           attachmentsBusy={draft.busy}
-          accessory={draft.open ? undefined : <DshSessionConfig mode={isLocalDraft ? "new" : "session"} showPreset={isLocalDraft} />}
+          accessory={<View>
+            {composerPersistence.attachmentWarning && draft.attachments.length === 0 ? <Text accessibilityLiveRegion="polite"
+              style={text(metrics.font.tiny, { color: colors.textSecondary })}>上次草稿含附件，请重新选择附件后发送。</Text> : null}
+            {!composerPersistence.ready ? <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>正在恢复本机文字草稿…</Text> : null}
+            {draft.open ? null : <DshSessionConfig mode={isLocalDraft ? "new" : "session"} showPreset={isLocalDraft} />}
+          </View>}
           onHeightChange={setComposerHeight}
           bottomInset={BOTTOM_INSET}
         />
       </KeyboardViewport>
+
+      {exportOpen && chat !== null ? <ConversationExportSheet key={composerScope} input={chat}
+        runtime={conversationExport} onClose={() => setExportOpen(false)} bottomInset={BOTTOM_INSET} /> : null}
 
       {/* Tool Call Inspection Sheet */}
       <ToolDetailSheet
@@ -586,7 +701,7 @@ export function ChatScreen() {
         load={loadSessionPalette}
         execute={executeSessionCommand}
         onInsertSkill={(name) => {
-          setCommand((current) => skillInvocationDraft(current, name));
+          changeCommand(skillInvocationDraft(composerNow.current.command, name));
           setCommandSheetOpen(false);
           draft.close();
         }}
@@ -680,6 +795,7 @@ export function ChatScreen() {
 
 function ChatItemView({
   item,
+  onQuote,
   onOpenTool,
   onOpenDeliverable,
   deliverableEnabled,
@@ -688,6 +804,7 @@ function ChatItemView({
   attachmentScope,
 }: {
   item: ChatItem;
+  onQuote?: (item: ChatItem) => void;
   onOpenTool: (tool: ChatToolItem) => void;
   /** Opens the deliverable preview route; absent capability greys the cards out. */
   onOpenDeliverable: (file: ChatDeliverableView) => void;
@@ -700,16 +817,16 @@ function ChatItemView({
   const colors = useCodexColors();
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} time={item.time} truncated={item.truncated} attachments={item.attachments} loadImage={loadImage} attachmentScope={attachmentScope} />;
     case "assistant":
-      return (
-        <AssistantBubble
-          text={item.text}
-          time={item.time}
-          truncated={item.truncated}
-          signature={avatarState}
-        />
-      );
+      return <View>
+        {item.kind === "user" ? <UserBubble text={item.text} time={item.time} truncated={item.truncated} attachments={item.attachments} loadImage={loadImage} attachmentScope={attachmentScope} /> :
+          <AssistantBubble text={item.text} time={item.time} truncated={item.truncated} signature={avatarState} />}
+        {item.text.trim() && onQuote ? <Pressable accessibilityRole="button" accessibilityLabel="引用这条消息正文到输入框"
+          onPress={() => onQuote(item)} style={{ alignSelf: item.kind === "user" ? "flex-end" : "flex-start", minHeight: 44,
+            justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
+          <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>引用</Text>
+        </Pressable> : null}
+      </View>;
     case "tool":
       return <ToolCallPill item={item as ChatToolItem} onPress={onOpenTool} />;
     case "notice":

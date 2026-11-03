@@ -23,6 +23,8 @@ import type { FileGrant } from "../device/file-policy.ts";
 import type { ModelConfig, ModelSettings } from "../agent/models.ts";
 import type { AgentEvent, AgentResult, ModelTurnRequest } from "../agent/loop.ts";
 import type { AssistantConversation } from "../agent/conversation.ts";
+import type { ChatDraftStore } from "./chat-drafts.ts";
+import type { ConversationExportRuntime } from "../contracts/conversation-export.ts";
 
 /** Independent phone grant plus platform and current-host authorization. */
 export interface DeviceAuthorizationState extends DeviceToolState {
@@ -94,6 +96,11 @@ export interface AppDependencies {
   crypto: DeviceCrypto;
   createChatReducer: ChatReducerFactory;
   settingsStore: KeyValueStore;
+  /** Encrypted local text only; never replayed as operations after restart. */
+  chatDrafts?: ChatDraftStore;
+  /** Bounded metadata-only reading positions, isolated from composer contents. */
+  chatReadingStore?: KeyValueStore;
+  conversationExport?: ConversationExportRuntime;
   /**
    * Fan-out registration for ClientEvents (bootstrap provides it so the UI
    * store, the self-test harness and diagnostics can all observe frames).

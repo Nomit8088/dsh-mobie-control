@@ -178,6 +178,9 @@ export interface DshMobileNativeApi {
   diagnosticsPrepare?(): Promise<unknown>;
   diagnosticsGetSystemFacts?(): Promise<unknown>;
   diagnosticsExport?(json: string): Promise<unknown>;
+  /** Optional in old APKs. Phone UI only; one user-selected Markdown document, no URI returned. */
+  conversationExportPrepare?(): Promise<unknown>;
+  conversationExport?(markdown: string): Promise<unknown>;
   showNotification(notification: NativeNotification): Promise<void>;
   cancelNotification(id: string): Promise<void>;
   /** Returns unacknowledged actions without deleting them; event delivery is a wakeup hint. */

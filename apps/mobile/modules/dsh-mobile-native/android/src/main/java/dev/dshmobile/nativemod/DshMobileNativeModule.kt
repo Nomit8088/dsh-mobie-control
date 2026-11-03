@@ -48,6 +48,7 @@ class DshMobileNativeModule : Module() {
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
   private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
+  private val conversationExporter by lazy { ConversationExporter(appContext.applicationContext) }
   private val moduleControlRuntime by lazy { DeviceControlRuntime.get(appContext.applicationContext) }
   private fun controlRuntime() = moduleControlRuntime
   private fun notifications() = CetusNotifications.get(appContext.applicationContext)
@@ -211,6 +212,10 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("openBackgroundSettings") { notifications().openBackgroundSettings() }.runOnQueue(Queues.MAIN)
     AsyncFunction("getBackgroundGuide") { VendorBackgroundSettings(appContext.applicationContext).getGuide() }.runOnQueue(Queues.MAIN)
     AsyncFunction("openBackgroundGuideStep") { step: String -> VendorBackgroundSettings(appContext.applicationContext).openStep(step) }.runOnQueue(Queues.MAIN)
+    AsyncFunction("conversationExportPrepare") { conversationExporter.prepare() }
+    AsyncFunction("conversationExport") { markdown: String, promise: Promise ->
+      conversationExporter.export(appContext.currentActivity, markdown, promise)
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("diagnosticsPrepare") { diagnosticExporter.prepare() }
     AsyncFunction("diagnosticsGetSystemFacts") { diagnosticExporter.getSystemFacts() }
     AsyncFunction("diagnosticsExport") { json: String, promise: Promise ->
@@ -253,6 +258,7 @@ class DshMobileNativeModule : Module() {
       controlRuntime().stopAll()
       documentPicker.cancel()
       diagnosticExporter.destroy()
+      conversationExporter.destroy()
       cancelPendingAccountLogin()
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
@@ -267,6 +273,7 @@ class DshMobileNativeModule : Module() {
     OnActivityResult { _, payload ->
       documentPicker.result(payload.requestCode, payload.resultCode, payload.data)
       diagnosticExporter.onActivityResult(payload.requestCode, payload.resultCode, payload.data)
+      conversationExporter.onActivityResult(payload.requestCode, payload.resultCode, payload.data)
       if (payload.requestCode == SAF_TREE_REQUEST_CODE) {
         val future = synchronized(treePickLock) {
           val current = pendingTreePick

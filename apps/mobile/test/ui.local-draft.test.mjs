@@ -6,18 +6,21 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import ts from "typescript";
 import { codexColors } from "../src/ui/codex/palette.ts";
+import { createChatDraftStore } from "../src/store/chat-drafts.ts";
 
 const sourceRoot = new URL("../src/", import.meta.url);
 const screenUrl = new URL("screens/ChatScreen.tsx", sourceRoot).href;
 const attachmentUrl = new URL("ui/codex/useAttachmentDraft.ts", sourceRoot).href;
+const composerUrl = new URL("ui/hooks/useComposerPersistence.ts", sourceRoot).href;
 const stubUrl = "local-draft-ui-test:native";
 const runtimeKey = "__localDraftUiTest";
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL === screenUrl && specifier !== "../ui/codex/useAttachmentDraft.ts" && specifier !== "../attachments/message-images.ts" && specifier !== "react/jsx-runtime") {
+    if (context.parentURL === screenUrl && specifier !== "../ui/codex/useAttachmentDraft.ts" && specifier !== "../attachments/message-images.ts" && specifier !== "../ui/hooks/useComposerPersistence.ts" && specifier !== "../chat/message-quote.ts" && specifier !== "react/jsx-runtime") {
       return { url: stubUrl, shortCircuit: true };
     }
-    if (context.parentURL === attachmentUrl && ["react", "../../attachments/picker.ts"].includes(specifier)) {
+    if ((context.parentURL === attachmentUrl && ["react", "../../attachments/picker.ts"].includes(specifier)) ||
+        (context.parentURL === composerUrl && ["react", "react-native"].includes(specifier))) {
       return { url: stubUrl, shortCircuit: true };
     }
     return next(specifier, context);
@@ -48,11 +51,13 @@ const hooks = registerHooks({
         CommandPicker="CommandPicker",CodexComposer="CodexComposer",ChevronLeftIcon="ChevronLeftIcon",ActionButton="ActionButton",
         Badge="Badge",SessionContextChip="SessionContextChip",SessionInfoSheet="SessionInfoSheet",CodexSheet="CodexSheet",
         ReplySignature="ReplySignature",WhaleAvatar="WhaleAvatar",PendingCardView="PendingCardView",ToastHost="ToastHost",
-        KeyboardViewport="KeyboardViewport";
+        KeyboardViewport="KeyboardViewport",ConversationExportSheet="ConversationExportSheet";
       export const text=(fontSize,options={})=>({fontSize,...options});
       export {metrics,COMPOSER_CLEARANCE,SECTION_CARD_GAP,SECTION_CARD_INSET} from ${JSON.stringify(new URL("ui/codex/palette.ts", sourceRoot).href)};
       export const chatTurnActive=chat=>chat?.turnActive===true;
       export const buildChatRows=()=>[];
+      export const useChatReadingPosition=()=>({listKey:"test",listRef:{current:null},expandedRows:new Set(),
+        following:true,unread:false,status:"ready",toggleRow:()=>{},goToBottom:()=>{},retryRestore:()=>{},flush:()=>{}});
       export const buildSessionInfoRows=()=>({});
       export const avatarStateFor=()=>({label:"空闲"});
       export const phaseLabel=phase=>phase.kind;
@@ -70,9 +75,11 @@ const hooks = registerHooks({
 });
 let ChatScreen;
 let useAttachmentDraft;
+let useComposerPersistence;
 try {
   ({ ChatScreen } = await import(screenUrl));
   ({ useAttachmentDraft } = await import(attachmentUrl));
+  ({ useComposerPersistence } = await import(composerUrl));
 } finally {
   hooks.deregister();
 }
@@ -126,7 +133,7 @@ function hookRuntime() {
   };
   let result;
   let renderComponent;
-  function render(component = renderComponent) {
+  function render(component = renderComponent, commitEffects = true) {
     assert.equal(runtime.mounted, true);
     renderComponent = component;
     let passes = 0;
@@ -137,6 +144,7 @@ function hookRuntime() {
       runtime.effects = [];
       globalThis[runtimeKey] = runtime;
       result = component();
+      if (!commitEffects) return result;
       for (const commit of runtime.effects) commit();
     } while (runtime.dirty);
     return result;
@@ -152,7 +160,9 @@ function hookRuntime() {
     assert.equal(runtime.listeners.size, 0, "session AppState listener must be cleaned up on unmount");
     if (globalThis[runtimeKey] === runtime) delete globalThis[runtimeKey];
   }
-  return { runtime, render, flush, dispose, get result() { return result; } };
+  return { runtime, render, renderDeferred: component => render(component, false),
+    commitDeferred: () => { for (const commit of runtime.effects) commit(); },
+    flush, dispose, get result() { return result; } };
 }
 
 const image = (localId = "image-a") => ({ localId, kind: "image", name: `${localId}.jpg`, mediaType: "image/jpeg", uri: `file:///${localId}.jpg`, byteLength: 4 });
@@ -402,9 +412,113 @@ test("actual screen scope restore rejects a late picker from the preceding draft
   assert.equal(f.composer.attachmentsBusy, false);
 });
 
+test("composer ignores old-scope hydration after a new render before passive cleanup", async t => {
+  const h = hookRuntime(); t.after(h.dispose);
+  const old = deferred(), fresh = deferred(), restored = [];
+  const store = { load: scope => scope.sessionId === 'old' ? old.promise : fresh.promise };
+  let sessionId = 'old';
+  const component = () => useComposerPersistence({ store, scope: { hostId: 'h', bindingId: 'b', kind: 'session', sessionId },
+    restore: value => restored.push({ sessionId, value }), error() {} });
+  h.render(component);
+  sessionId = 'new'; h.renderDeferred(component);
+  old.resolve({ text: 'private old scope', hasAttachments: true, createBlocked: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(restored, []);
+  h.commitDeferred();
+  fresh.resolve({ text: 'new scope', hasAttachments: false, createBlocked: false });
+  await h.flush(); assert.deepEqual(restored, [{ sessionId: 'new', value: 'new scope' }]);
+});
+
+test("real session composer restores text and persists edits without attachment URIs across remount", async t => {
+  const values = new Map(); const kv = { get: async k => values.get(k) ?? null, set: async (k,v) => { values.set(k,v); }, remove: async k => values.delete(k) };
+  const chatDrafts = createChatDraftStore(kv);
+  const scope = { hostId: 'host-a', bindingId: 'binding-a', kind: 'session', sessionId: 'session-a' };
+  await chatDrafts.saveContent(scope, 'restored text', true);
+  const patch = { deps: { client: { capabilities: [] }, chatDrafts }, localDraft: null, activeSessionId: 'session-a', routes: [{ name: 'chat', sessionId: 'session-a' }] };
+  const f = fixture(patch); f.render(); await f.flush();
+  assert.equal(f.composer.value, 'restored text');
+  assert.deepEqual(f.attachments, []);
+  f.composer.onChange('edited offline text'); f.render(); f.dispose();
+  await new Promise(resolve => setImmediate(resolve));
+  const next = fixture(patch); t.after(next.dispose); next.render(); await next.flush();
+  assert.equal(next.composer.value, 'edited offline text');
+  assert.equal((await chatDrafts.load(scope)).hasAttachments, true, 'typing retains the reselect reminder');
+  assert.doesNotMatch(values.get('drafts'), /file:|uri|attachmentId/);
+});
+
+test("skill insertion and quote follow composer persistence and successful send consumes the complete text", async t => {
+  const values = new Map();
+  const kv = { get: async k => values.get(k) ?? null, set: async (k,v) => { values.set(k,v); }, remove: async k => values.delete(k) };
+  const chatDrafts = createChatDraftStore(kv);
+  const scope = { hostId: 'host-a', bindingId: 'binding-a', kind: 'session', sessionId: 'session-a' };
+  await chatDrafts.saveContent(scope, 'starting draft', false);
+  const f = fixture({ deps: { client: { capabilities: [] }, chatDrafts }, localDraft: null, activeSessionId: 'session-a', routes: [{ name: 'chat', sessionId: 'session-a' }],
+    chat: { items: [], hasMore: false } }); t.after(f.dispose);
+  f.render(); await f.flush();
+  node(f.tree, 'CommandPicker').props.onInsertSkill('test-skill'); f.render();
+  assert.equal(f.composer.value, 'starting draft /test-skill');
+  for (const listener of f.runtime.listeners) listener('background');
+  await f.flush(); assert.equal((await chatDrafts.load(scope)).text, 'starting draft /test-skill');
+  const source = { kind: 'assistant', id: 'quote-source', seq: 5, time: 1, text: 'quoted body\nsecond paragraph' };
+  const row = node(f.tree, 'FlatList').props.renderItem({ item: { kind: 'item', item: source } });
+  row.props.onQuote(source); f.render();
+  assert.match(f.composer.value, /starting draft \/test-skill/);
+  assert.match(f.composer.value, /> quoted body\n> second paragraph/);
+  assert.equal(f.calls.sends.length, 0);
+  const exportButton = nodes(f.tree).find(n => n.props?.accessibilityLabel === '预览并导出对话 Markdown');
+  exportButton.props.onPress(); f.render();
+  assert.equal(node(f.tree, 'ConversationExportSheet').props.input, f.state.chat);
+  f.setSend(async () => true); f.composer.onSend(); await f.flush();
+  assert.equal(f.calls.sends.length, 1);
+  assert.match(f.calls.sends[0][0], /> quoted body/);
+  assert.equal((await chatDrafts.load(scope)).text, '');
+  assert.equal(f.composer.value, '');
+});
+
+test("send preparation locks edits and attachment actions before rendering and rejects duplicate taps", async t => {
+  const gate = deferred();
+  const chatDrafts = { load: async () => ({ text: '', hasAttachments: false, createBlocked: false }), saveContent: () => gate.promise, clear: async () => {} };
+  const f = fixture({ deps: { client: { capabilities: [] }, chatDrafts }, localDraft: null, activeSessionId: 'session-a', routes: [{ name: 'chat', sessionId: 'session-a' }] }); t.after(f.dispose);
+  f.render(); await f.flush(); f.composer.onChange('captured text'); f.setPicker(async () => ({ attachments: [image('captured')] }));
+  f.pick('files'); await f.flush();
+  const before = f.composer;
+  f.setSend(async () => true); before.onSend(); before.onSend();
+  before.onChange('late edit'); before.attachmentTray.props.onRemove('captured');
+  before.attachmentPanel.props.onPick('library');
+  await f.flush();
+  expectContents(f, 'captured text', [image('captured')]);
+  assert.equal(f.composer.disabled, true); assert.equal(f.composer.sending, true);
+  assert.equal(f.calls.picks.length, 1); assert.equal(f.calls.sends.length, 0);
+  gate.resolve(); await f.flush();
+  assert.equal(f.calls.sends.length, 1);
+  assert.equal(f.calls.sends[0][0], 'captured text'); assert.deepEqual(f.calls.sends[0][2], [image('captured')]);
+  expectContents(f, '', []); assert.equal(f.composer.disabled, false);
+});
+
+test("failed draft save releases send preparation and retains the current input for retry", async t => {
+  const gate = deferred();
+  const chatDrafts = { load: async () => ({ text: '', hasAttachments: false, createBlocked: false }), saveContent: () => gate.promise };
+  const f = fixture({ deps: { client: { capabilities: [] }, chatDrafts }, localDraft: null, activeSessionId: 'session-a', routes: [{ name: 'chat', sessionId: 'session-a' }] }); t.after(f.dispose);
+  f.render(); await f.flush(); f.composer.onChange('retry me'); f.render();
+  f.composer.onSend(); await f.flush(); assert.equal(f.composer.disabled, true);
+  gate.reject(new Error('storage unavailable')); await f.flush();
+  assert.equal(f.calls.sends.length, 0); assert.equal(f.composer.disabled, false); assert.equal(f.composer.value, 'retry me');
+  f.composer.onChange('editable again'); f.render(); assert.equal(f.composer.value, 'editable again');
+});
+
+test("real ChatScreen waits for durable composer save and does not dispatch after switching scope", async t => {
+  const gate = deferred(); const chatDrafts = { load: async () => ({ text: '', hasAttachments: false, createBlocked: false }), saveContent: () => gate.promise };
+  const f = fixture({ deps: { client: { capabilities: [] }, chatDrafts }, localDraft: null, activeSessionId: 'session-a', routes: [{ name: 'chat', sessionId: 'session-a' }] }); t.after(f.dispose);
+  f.render(); await f.flush(); f.composer.onChange('do not send to another session'); f.render();
+  f.composer.onSend(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.sends.length, 0);
+  f.render({ activeSessionId: 'session-b', routes: [{ name: 'chat', sessionId: 'session-b' }] });
+  gate.resolve(); await f.flush(); assert.equal(f.calls.sends.length, 0);
+});
+
 function sentImageProps(f) {
   const row = node(f.tree, "FlatList").props.renderItem({ item: { kind: "item", item: { kind: "user", id: "message", seq: 1, time: 1, text: "photo", attachments: [] } } });
-  return row.type(row.props).props;
+  return node(row.type(row.props), "UserBubble").props;
 }
 function imageClient() {
   const attachmentId = "sha256:" + createHash("sha256").update(Uint8Array.of(1)).digest("hex");
