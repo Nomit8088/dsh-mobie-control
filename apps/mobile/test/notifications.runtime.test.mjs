@@ -77,6 +77,19 @@ async function fixture({ preferences = {}, permission = true, serviceRunning = t
 }
 function cleanup(t, f) { t.after(() => f.runtime.dispose()); }
 
+test("hidden preview replaces content and removes approval actions", async t => {
+  const f = await fixture(); cleanup(t, f);
+  await f.runtime.setHostPreferences("a", { messages: true, hidePreview: true });
+  const p = approval(); f.primary.pending = [asPending(p)]; f.emit("onApproval", p); await f.flush();
+  const rendered = f.shown.at(-1);
+  assert.equal(rendered.title, "Cetus");
+  assert.equal(rendered.body, "有一条新通知，打开应用查看");
+  assert.equal(rendered.conceal, true);
+  assert.equal(rendered.actions, undefined);
+  assert.equal(JSON.stringify(rendered).includes("pnpm test"), false);
+  assert.equal(f.runtime.snapshot().hosts.find(h => h.hostId === "a").hidePreview, true);
+});
+
 test("preferences default off, bind to exact pairing and avoid a duplicate primary socket", async t => {
   const f = await fixture(); cleanup(t, f);
   assert.equal(f.created.length, 0);

@@ -188,6 +188,14 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
               <Switch accessibilityLabel="保持这台电脑的后台连接" value={notificationHost?.background ?? false} disabled={!notificationsAvailable || notificationBusy}
                 onValueChange={(background) => void setHostNotificationPreferences(hostId, { background })} />
             </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+              <View style={{ flex: 1, gap: 3 }}>
+                <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>隐藏通知内容</Text>
+                <Text style={text(metrics.font.small, { color: colors.textSecondary })}>通知栏只显示通用文案，不再提供快捷审批。锁屏始终不显示具体内容。</Text>
+              </View>
+              <Switch accessibilityLabel="隐藏这台电脑的通知内容" value={notificationHost?.hidePreview === true} disabled={!notificationsAvailable || notificationBusy}
+                onValueChange={(hidePreview) => void setHostNotificationPreferences(hostId, { hidePreview })} />
+            </View>
             <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{backgroundStatus}</Text>
             <Text style={text(metrics.font.small, { color: notifications.permissionGranted && closedChannels.length === 0 ? colors.textSecondary : colors.danger })}>
               {notificationStatus}

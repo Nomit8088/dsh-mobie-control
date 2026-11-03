@@ -63,7 +63,8 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 - 交付物扩展的 [FilePreviewService](../../packages/dsh-mobile-bridge/src/file-preview.ts)分别公布 `file/resource` 与 `file/preview`。资源始终由 present 根坐标解析相对路径并检查同目录/子目录包含关系；Office 转换仅在可选 `officeToPdf.convert` 与 generation 可用时启用，不给手机透传任意路径 API。字节走窗口，取消/断连清理转换缓存和在途任务；详见[协议 §5.11](../shared/protocol.md#511-交付物文件读取s16主机手机字节通道)。宿主受控转换测试不代替实际 profile 服务验收。
 - 历史图片经 [SessionAttachmentService](../../packages/dsh-mobile-bridge/src/session-attachment.ts) 适配实际 `sessionController.attachment`，只接收持久图片引用，不给手机新增磁盘路径 API。宿主一次返回整图，bridge 校验完整性后做受限窗口和连接/会话隔离的短时缓存；字段、限额与内存边界见[协议 §5.10.5](../shared/protocol.md#5105-历史消息图片读取可选-sessionattachment)。定向测试为 `node --test packages/mobile-protocol/test/session-attachment.test.mjs packages/dsh-mobile-bridge/test/session-attachment.test.mjs`；普通测试不重启已安装 DSH，也不能代替真实图片与断线场景验收。
 - 配对页缺失：先查插件加载、engines、构建产物及宿主 Web 服务；本机 admin 端口占用不应让同源 GUI 入口一起消失。
-- 手机连接失败：核对二维码地址、LAN 可达性、端口和 SPKI pin；公网中继另查 Gateway 主机在线状态及授权同步。
+- 可选 `e2ee/v1` 由 [transport](../../packages/dsh-mobile-bridge/src/transport.ts) 在双方 hello 都声明后强制握手；缺任一方保持明文，失败不降级。Gateway 仍能看到外层路由、长度和身份。
+- 手机连接失败：核对二维码地址、LAN 可达性、端口和 SPKI pin；公网中继另查 Gateway 主机在线状态及授权同步。加密握手失败会关闭连接，不会退回明文。
 - 页面有入口但调用不可用：核对实际 capability、宿主可选服务和双方版本；队列、工作区及设备控制均有条件启用。
 - 修改源码未生效：检查加载的插件路径及 `lib` 是否已重建，并重启对应 profile。
 

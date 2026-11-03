@@ -38,6 +38,17 @@ import {
   type DeviceToolResultFrame,
   type DeviceControlEventFrame,
   CAP_DEVICE_CONTROL_V2,
+  CAP_E2EE_V1,
+  E2eeSession,
+  b64urlDecode,
+  createE2eeEphemeral,
+  e2eeAcceptTranscript,
+  e2eeHelloTranscript,
+  readE2eeHello,
+  signText,
+  verifyText,
+  type E2eeContext,
+  type E2eeHello,
   type HelloFrame,
   type InboundFrame,
   type OutboundFrame,
@@ -162,6 +173,12 @@ export class MobileConnection {
   authLeaseExpiresAt: number | undefined;
   private challenge: ChallengeState | undefined;
   private challengeTimer: NodeJS.Timeout | undefined;
+  private e2ee: E2eeSession | undefined;
+  private e2eeRequired = false;
+  private e2eeTimer: NodeJS.Timeout | undefined;
+  private e2eeAuth: AuthenticatedDevice | undefined;
+  private e2eeContext: E2eeContext | undefined;
+  private e2eeDevicePublicKey = "";
   private idleTimer: NodeJS.Timeout | undefined;
   private closedNotified = false;
   private pendingFrames = 0;
@@ -205,7 +222,7 @@ export class MobileConnection {
       expiresAt: challenge.state.expiresAt,
       transport: { kind: this.transportKind },
       hostProof: challenge.hostProof,
-      ...(this.transport.deps.caps.includes(CAP_DEVICE_CONTROL_V2) ? { caps: [...this.transport.deps.caps] } : {}),
+      ...(this.transport.deps.caps.some((cap) => cap === CAP_DEVICE_CONTROL_V2 || cap === CAP_E2EE_V1) ? { caps: [...this.transport.deps.caps] } : {}),
     });
     this.send(frame);
   }
@@ -217,9 +234,35 @@ export class MobileConnection {
       return;
     }
     const text = data.toString();
+    let payload = text;
+    if (this.e2ee !== undefined) {
+      try {
+        payload = this.e2ee.open(JSON.parse(text) as unknown);
+      } catch {
+        this.closeWithError(new BridgeError("protocol/bad-frame", "e2ee open failed"));
+        return;
+      }
+    } else if (this.e2eeRequired) {
+      let hello: E2eeHello | undefined;
+      try {
+        hello = readE2eeHello(JSON.parse(text) as unknown);
+      } catch {
+        hello = undefined;
+      }
+      if (hello === undefined) {
+        this.closeWithError(new BridgeError("protocol/bad-frame", "e2ee handshake required"));
+        return;
+      }
+      try {
+        await this.acceptE2ee(hello);
+      } catch (error) {
+        this.closeWithError(error instanceof BridgeError ? error : new BridgeError("internal/bridge-error", error instanceof Error ? error.message : String(error)));
+      }
+      return;
+    }
     let frame: InboundFrame;
     try {
-      frame = parseInboundFrame(text, this.negotiatedCapabilities);
+      frame = parseInboundFrame(payload, this.negotiatedCapabilities);
     } catch (error) {
       this.closeWithError(error instanceof BridgeError ? error : new BridgeError("protocol/bad-frame"));
       return;
@@ -264,7 +307,8 @@ export class MobileConnection {
       now: this.now(),
     });
     this.state = "ready";
-    this.negotiatedCapabilities = this.transport.deps.caps.filter((cap) => cap !== CAP_DEVICE_CONTROL_V2 || frame.caps?.includes(cap) === true);
+    this.negotiatedCapabilities = this.transport.deps.caps.filter((cap) => cap !== CAP_DEVICE_CONTROL_V2 && cap !== CAP_E2EE_V1 || frame.caps?.includes(cap) === true);
+    this.e2eeRequired = this.negotiatedCapabilities.includes(CAP_E2EE_V1);
     this.bindingId = auth.binding.bindingId;
     this.deviceId = auth.device.deviceId;
     this.authEpoch = auth.binding.authEpoch;
@@ -295,7 +339,46 @@ export class MobileConnection {
         limits: { ...DEFAULT_LIMITS, maxFrameBytes: this.transport.maxFrameBytes },
         time: this.now(),
       }),
+      true,
     );
+    if (!this.e2eeRequired) {
+      this.transport.callbacks.onReady(this, auth);
+      return;
+    }
+    this.e2eeDevicePublicKey = auth.device.publicKey;
+    this.e2eeContext = {
+      hostId: this.transport.hostId,
+      deviceId: auth.device.deviceId,
+      bindingId: auth.binding.bindingId,
+      authEpoch: auth.binding.authEpoch,
+      generation: this.generation,
+      hostBootId: this.transport.hostBootId,
+    };
+    this.e2eeAuth = auth;
+    this.e2eeTimer = setTimeout(() => {
+      if (this.e2ee === undefined && this.state !== "closed") this.closeWithError(new BridgeError("auth/timeout", "e2ee handshake timed out"));
+    }, CHALLENGE_TIMEOUT_MS);
+  }
+
+  private async acceptE2ee(hello: E2eeHello): Promise<void> {
+    const context = this.e2eeContext;
+    const auth = this.e2eeAuth;
+    if (context === undefined || auth === undefined || this.e2ee !== undefined) {
+      throw new BridgeError("protocol/bad-frame", "e2ee is not pending");
+    }
+    const proof = e2eeHelloTranscript(context, hello.ek);
+    const ok = await verifyText(b64urlDecode(this.e2eeDevicePublicKey), proof, hello.sig);
+    if (!ok) throw new BridgeError("auth/bad-proof", "e2ee hello proof failed");
+    const ephemeral = createE2eeEphemeral();
+    const acceptTranscript = e2eeAcceptTranscript(context, hello.ek, ephemeral.publicKey);
+    const sig = await signText(this.transport.deps.hostIdentity.privateKey, acceptTranscript);
+    const session = E2eeSession.open({ role: "host", secretKey: ephemeral.secretKey, remotePublicKey: hello.ek, acceptTranscript });
+    const sent = this.sendText(JSON.stringify({ t: "e2ee/accept", v: 1, ek: ephemeral.publicKey, sig }), true);
+    if (!sent) return;
+    this.e2ee = session;
+    if (this.e2eeTimer !== undefined) clearTimeout(this.e2eeTimer);
+    this.e2eeTimer = undefined;
+    this.e2eeAuth = undefined;
     this.transport.callbacks.onReady(this, auth);
   }
 
@@ -325,9 +408,21 @@ export class MobileConnection {
     }, DEFAULT_LIMITS.idleTimeoutMs);
   }
 
-  send(frame: OutboundFrame): boolean {
+  send(frame: OutboundFrame, allowPlain = false): boolean {
+    return this.sendText(encodeFrame(frame), allowPlain);
+  }
+
+  private sendText(text: string, allowPlain: boolean): boolean {
+    if (this.e2eeRequired && this.e2ee === undefined && !allowPlain) return false;
+    if (this.e2ee !== undefined) {
+      try {
+        text = this.e2ee.seal(text);
+      } catch {
+        this.closeWithError(new BridgeError("protocol/bad-frame", "e2ee seal failed"));
+        return false;
+      }
+    }
     if (this.socket.readyState !== RealWebSocket.OPEN) return false;
-    const text = encodeFrame(frame);
     if (frameByteLength(text) > this.transport.maxFrameBytes) {
       // A frame that is simply too big is a deterministic failure: reconnecting
       // and re-subscribing would rebuild the very same payload, so this must NOT
@@ -385,8 +480,10 @@ export class MobileConnection {
 
   private cleanupTimers(): void {
     if (this.challengeTimer !== undefined) clearTimeout(this.challengeTimer);
+    if (this.e2eeTimer !== undefined) clearTimeout(this.e2eeTimer);
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.challengeTimer = undefined;
+    this.e2eeTimer = undefined;
     this.idleTimer = undefined;
   }
 

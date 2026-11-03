@@ -32,6 +32,7 @@
  */
 import type { RawSessionEvent } from "@dsh-mobile/protocol";
 import type { ChatAttachmentView, ChatDeliverableView } from "../contracts/chat.ts";
+import { parsePluginView } from "./plugin-view.ts";
 
 /**
  * Suffix the P1 bridge appends to capped string leaves
@@ -373,6 +374,7 @@ export interface ToolResultInfo {
   callId: string;
   resultText: string;
   isError: boolean;
+  view?: import("./plugin-view.ts").PluginView;
 }
 
 /** Parse a `tool/result` data payload and pair it with its callId. */
@@ -394,7 +396,8 @@ export function extractToolResult(data: unknown): ToolResultInfo {
     const name = error === undefined ? undefined : asString(error.name);
     resultText = reason ?? code ?? name ?? "";
   }
-  return { callId, resultText, isError };
+  const view = parsePluginView(data);
+  return { callId, resultText, isError, ...(view === undefined ? {} : { view }) };
 }
 
 /** Safe JSON.stringify that never throws (cycles / BigInt). */

@@ -61,7 +61,7 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device"];
+export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device", "e2ee/v1"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_SESSION_GOAL_GET: "session/goal/get";
 export declare const CAP_SESSION_GOAL_UPDATE: "session/goal/update";
@@ -83,6 +83,8 @@ export declare const FILE_PREVIEW_LIMITS: {
 export declare const CAP_DEVICE: "device";
 /** Optional extension: advertise only after the trusted controller is installed. */
 export declare const CAP_DEVICE_CONTROL_V2: "device-control/v2";
+/** Optional frame seal negotiated only when both peers advertise it. */
+export declare const CAP_E2EE_V1: "e2ee/v1";
 /** Conservative wire ceilings, not claims about measured device/ROM support. */
 export declare const DEVICE_CONTROL_LIMITS: {
     readonly artifactChunkBytes: number;

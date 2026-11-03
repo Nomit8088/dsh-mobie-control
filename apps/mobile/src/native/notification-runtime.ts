@@ -11,6 +11,8 @@ export interface PhoneNotification {
   id: string; title: string; body: string; hostId: string; bindingId: string; revision?: string;
   kind: string; sessionId?: string; pendingId?: string; expiresAt?: number;
   actions?: Array<{ id: string; label: string }>;
+  /** Asks the current APK to hide shade content. Older APKs ignore it. */
+  conceal?: boolean;
 }
 export interface PhoneNotificationAction {
   eventId: string; id: string; hostId: string; bindingId: string; kind: string; revision?: string;
@@ -35,7 +37,7 @@ export interface NotificationPresenter {
   ackNotificationActions(ids: string[]): Promise<void>;
   subscribeActions(listener: () => void): () => void;
 }
-interface SavedHost { messages: boolean; background: boolean; suspended: boolean; cursor?: NotificationCursor; }
+interface SavedHost { messages: boolean; background: boolean; suspended: boolean; hidePreview?: boolean; cursor?: NotificationCursor; }
 interface Entry {
   host: HostBinding; client: AppClient; primary: boolean; generation?: string;
   pending: Map<string, ApprovalRequestFrame | QuestionRequestFrame>; connectedOnce: boolean;
@@ -148,7 +150,13 @@ export function createNotificationRuntime(options: {
     for (const listener of navigation) listener(target);
   };
   async function remove(id: string) { records.delete(id); await presenter.cancelNotification(id); }
+  function conceal(value: PhoneNotification): PhoneNotification {
+    const host = hosts.find((item) => item.hostId === value.hostId && item.bindingId === value.bindingId);
+    if (host === undefined || preference(host).hidePreview !== true) return value;
+    return { ...value, title: "Cetus", body: "有一条新通知，打开应用查看", actions: undefined, conceal: true };
+  }
   async function show(value: PhoneNotification, silent = false, request?: DeviceControlRequest, pending?: ApprovalRequestFrame | QuestionRequestFrame) {
+    value = conceal(value);
     const fingerprint = JSON.stringify(value);
     if (records.size >= 200 && !records.has(value.id)) await remove(records.keys().next().value!);
     if (records.get(value.id)?.fingerprint === fingerprint) return;
@@ -392,8 +400,8 @@ export function createNotificationRuntime(options: {
           if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid preferences");
           const parsed: Record<string, SavedHost> = {};
           for (const [key, row] of Object.entries(value)) {
-            if (!row || typeof row !== "object" || typeof row.messages !== "boolean" || typeof row.background !== "boolean" || (row.suspended !== undefined && typeof row.suspended !== "boolean")) throw new Error("invalid host preferences");
-            parsed[key] = { messages: row.messages, background: row.background, suspended: row.suspended === true, ...(row.cursor && typeof row.cursor.hostBootId === "string" && Number.isSafeInteger(row.cursor.seq) && row.cursor.seq >= 0 ? { cursor: row.cursor } : {}) };
+            if (!row || typeof row !== "object" || typeof row.messages !== "boolean" || typeof row.background !== "boolean" || (row.suspended !== undefined && typeof row.suspended !== "boolean") || (row.hidePreview !== undefined && typeof row.hidePreview !== "boolean")) throw new Error("invalid host preferences");
+            parsed[key] = { messages: row.messages, background: row.background, suspended: row.suspended === true, hidePreview: row.hidePreview === true, ...(row.cursor && typeof row.cursor.hostBootId === "string" && Number.isSafeInteger(row.cursor.seq) && row.cursor.seq >= 0 ? { cursor: row.cursor } : {}) };
           }
           saved = parsed;
         } catch { error = "无法读取通知与连接偏好，已停止自动连接"; emit(); throw new Error(error); }

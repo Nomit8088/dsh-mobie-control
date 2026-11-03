@@ -28,7 +28,7 @@
 | 【协议定义】 | 本文规定的 `mobile/v1` 规则，不依赖任何未核实的 DSH 事实；实现必须遵守 | mobile/v1 |
 | 【P2】/【P3】 | 原设计引入该接口的阶段标签，当前状态见现状表 | 历史来源 |
 
-**实现状态声明**：bridge、Android App、Gateway 中继、附件/交付物、会话组织/队列和手机控制 v2 均有当前实现；测试/构建证据与设备/生产验收分别记录。小米推送和 E2EE 尚待开发，详见[现状表](feature-matrix.md)。原 P1/P2 报告仅作为历史验收证据。
+**实现状态声明**：bridge、Android App、Gateway 中继、附件/交付物、会话组织/队列和手机控制 v2 均有当前实现；测试/构建证据与设备/生产验收分别记录。小米推送尚待开发。可选 `e2ee/v1` 已实现，未协商时 Gateway 仍可读明文，详见[现状表](feature-matrix.md)。原 P1/P2 报告仅作为历史验收证据。
 
 ### 0.2 最初 P1 的范围（历史背景）
 
@@ -36,7 +36,7 @@
 - 方法：会话列表/历史/发送/停止/订阅（含 assistant 流）、pending 交互、设备信息；
   可选（按 caps 开放）：搜索、新建、重命名、fork。
 - 安全：设备 Ed25519 身份 + 主机签名的绑定证书 + QR 指纹固定 + 挑战-响应 + authEpoch。
-- 不做：终端、设置、插件管理、任意文件浏览、账号体系、E2EE（Gateway 在 v1 是可信中继，可读内容）。
+- 不做：终端、设置、插件管理、任意文件浏览、账号体系。帧级 E2EE 是可选能力；未协商时 Gateway 仍是可读内容的中继。
 
 > **P3 追加（2026-10-19）**：`workspace/list` 与 `session/create.workspaceId`（工作区分类与选择，§5.8/§5.9）。
 > 只读分类 + 创建时指定归属，不含工作区增删改与归档动作。
@@ -61,7 +61,7 @@
   理由见 §12「协议取舍」。
 - 不承诺「按 `lastSeq` 增量恢复」：DSH 官方 `session/follow` **没有 `lastSeq`**（`implementation-facts.md`
   §A5、§C3），bridge 首版也不提供事件 journal。
-- 不承诺 v1 端到端加密（见 `security.md`）。
+- 未协商 `e2ee/v1` 时不承诺端到端加密（见 `security.md`）。
 
 ### 0.4 方法命名约定（与主设计文档对照）
 
@@ -279,7 +279,7 @@ Gateway↔bridge 内部帧（内部协议，不是 mobile/v1 的一部分）：
 | `link/open` / `link/close` / `link/frame {linkId, frame}` | 双向 | 逻辑通道与帧转发 |
 | `link/revalidate req/res` | GW→bridge 周期 | P3 存量连接的周期性再授权（§8.5） |
 
-> Gateway 在 v1 是**可信中继、可读内容**，不解析会话语义、不做 E2EE（见 `security.md` §9）。
+> Gateway 在 v1 仍是**可信中继**。未协商 `e2ee/v1` 时它可读内容；协商后只见外层路由与长度，不解析会话语义（见 `security.md`）。
 > 它增加的是「准入 + 路由 + 吊销传播」，不是业务逻辑。
 
 ### 2.8 关闭码（bye.code，复用 WS close code）

@@ -57,6 +57,7 @@ async function makeConnection(options = {}) {
     platform: "test",
     appVersion: "0.0.1",
     handshakeTimeoutMs: options.handshakeTimeoutMs ?? 2_000,
+    ...(options.optionalCaps === undefined ? {} : { optionalCaps: options.optionalCaps }),
     ...(options.limits === undefined ? {} : {}),
     callbacks: {
       onEvent: (frame) => events.events.push(frame),
@@ -438,4 +439,29 @@ test("connection: history/send/create surface passes the frozen argument shapes"
   assert.equal(created.sessionId, "s_created");
   assert.equal(harness.bridge.reqsFor("session/create")[0].args.agentPreset, "default");
   harness.connection.close();
+});
+
+test("connection: advertised e2ee seals later frames and a missing advertisement stays plaintext", async () => {
+  const sealed = await makeConnection({
+    optionalCaps: ["e2ee/v1"],
+    bridgeOptions: { challengeMutator: (frame) => ({ ...frame, caps: ["e2ee/v1"] }) },
+  });
+  await sealed.connection.connect();
+  assert.equal(sealed.connection.caps.includes("e2ee/v1"), true);
+  const pending = sealed.connection.history({ sessionId: "s_1" });
+  const request = await sealed.bridge.waitForReq("session/history");
+  assert.equal(request.method, "session/history");
+  assert.equal(JSON.parse(sealed.transport.rawOutbound.at(-1)).t, "seal");
+  assert.equal(sealed.transport.rawOutbound.some((text) => JSON.parse(text).t === "hello"), true);
+  await pending;
+  sealed.connection.close();
+
+  const plain = await makeConnection({ optionalCaps: ["e2ee/v1"] });
+  await plain.connection.connect();
+  assert.equal(plain.connection.caps.includes("e2ee/v1"), false);
+  const plainHistory = plain.connection.history({ sessionId: "s_1" });
+  await plain.bridge.waitForReq("session/history");
+  assert.equal(JSON.parse(plain.transport.rawOutbound.at(-1)).t, "req");
+  await plainHistory;
+  plain.connection.close();
 });

@@ -124,6 +124,11 @@ export const BRIDGE_CAPABILITIES = [
   "file/resource",
   /** Device tool channel (protocol §5.12): DSH tools executing on the phone. */
   "device",
+  /**
+   * Optional frame seal. Absent on either side means the connection stays
+   * plaintext; if both sides advertise it, the handshake is mandatory.
+   */
+  "e2ee/v1",
 ] as const;
 
 /** Capability bit gating the attachment upload + prompt content surface. */
@@ -151,6 +156,9 @@ export const CAP_DEVICE = "device" as const;
 
 /** Optional extension: advertise only after the trusted controller is installed. */
 export const CAP_DEVICE_CONTROL_V2 = "device-control/v2" as const;
+
+/** Optional frame seal negotiated only when both peers advertise it. */
+export const CAP_E2EE_V1 = "e2ee/v1" as const;
 
 /** Conservative wire ceilings, not claims about measured device/ROM support. */
 export const DEVICE_CONTROL_LIMITS = {

@@ -67,6 +67,8 @@ export interface ChatToolItem {
   argsText?: string;
   resultText?: string;
   truncated?: boolean;
+  /** Read-only presentation. Absent means the result text is the whole display. */
+  view?: import("../chat/plugin-view.ts").PluginView;
 }
 
 export type ChatItem =

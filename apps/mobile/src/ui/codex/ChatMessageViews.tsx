@@ -162,6 +162,9 @@ export function ToolCallPill({
         <View style={{ flex: 1 }} />
       )}
 
+      {item.view !== undefined ? (
+        <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>卡片</Text>
+      ) : null}
       {item.truncated === true ? (
         <Text style={text(metrics.font.micro, { color: colors.warn })}>截断</Text>
       ) : null}
@@ -209,6 +212,39 @@ export function ToolCallGroup({ items, expanded, onToggle, onOpenTool }: {
           {items.map((item) => <ToolCallPill key={item.id} item={item} onPress={onOpenTool} />)}
         </View>
       ) : null}
+    </View>
+  );
+}
+
+function PluginViewCard({ view }: { view: NonNullable<ChatToolItem["view"]> }) {
+  const colors = useCodexColors();
+  const toneColor = (tone: string) => tone === "error" ? colors.danger : tone === "warn" ? colors.warn : colors.text;
+  return (
+    <View style={{ gap: metrics.space.sm, padding: metrics.space.md, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bgRow }}>
+      <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{view.attribution}</Text>
+      {view.blocks.map((block, index) => {
+        if (block.type === "kv") {
+          return (
+            <View key={index} style={{ gap: 4 }}>
+              {block.items.map((row) => (
+                <Text key={row.label} selectable style={text(metrics.font.small, { color: colors.text })}>{row.label}：{row.value}</Text>
+              ))}
+            </View>
+          );
+        }
+        if (block.type === "list") {
+          return (
+            <View key={index} style={{ gap: 4 }}>
+              {block.items.map((row) => <Text key={row} selectable style={text(metrics.font.small, { color: colors.text })}>{"• " + row}</Text>)}
+            </View>
+          );
+        }
+        return (
+          <Text key={index} selectable style={text(metrics.font.small, { color: block.type === "status" ? toneColor(block.tone) : colors.text })}>
+            {block.text}
+          </Text>
+        );
+      })}
     </View>
   );
 }
@@ -271,6 +307,8 @@ export function ToolDetailSheet({
             </Text>
           </View>
         </View>
+
+        {item.view !== undefined ? <PluginViewCard view={item.view} /> : null}
 
         {/* Output result section */}
         <View style={{ gap: metrics.space.xs }}>

@@ -92,14 +92,19 @@ internal class CetusNotifications private constructor(private val context: Conte
     val expiresAt = ((raw["expiresAt"] as? Number)?.toLong() ?: (System.currentTimeMillis() + 86_400_000L)).coerceAtMost(System.currentTimeMillis() + 86_400_000L)
     require(expiresAt > System.currentTimeMillis()) { "Notification is already expired" }
     invalidateRecords(id)
+    val conceal = raw["conceal"] == true
+    val title = if (conceal) "Cetus" else text(raw, "title", 512)
+    val body = if (conceal) "有一条新通知，打开应用查看" else text(raw, "body", 2048, true)
     val builder = NotificationCompat.Builder(context, channel)
       .setSmallIcon(android.R.drawable.ic_dialog_info)
-      .setContentTitle(text(raw, "title", 512)).setContentText(text(raw, "body", 2048, true))
-      .setStyle(NotificationCompat.BigTextStyle().bigText(raw["body"] as String))
-      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setAutoCancel(true).setOnlyAlertOnce(true)
+      .setContentTitle(title).setContentText(body)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(NotificationCompat.Builder(context, channel).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Cetus").setContentText("有一条新通知").build())
+      .setAutoCancel(true).setOnlyAlertOnce(true)
       .setContentIntent(pending(payload, "open", expiresAt, activity = true))
     if (Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(expiresAt - System.currentTimeMillis())
-    val actions = raw["actions"] as? List<*> ?: emptyList<Any>()
+    val actions = if (conceal) emptyList() else raw["actions"] as? List<*> ?: emptyList<Any>()
     require(actions.size <= 3) { "At most three notification actions are supported" }
     val seen = mutableSetOf<String>()
     actions.forEach { value ->

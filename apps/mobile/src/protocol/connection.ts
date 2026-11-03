@@ -26,6 +26,13 @@ import {
   type NotificationEventFrame,
   DEFAULT_LIMITS,
   CAP_DEVICE_CONTROL_V2,
+  CAP_E2EE_V1,
+  E2eeSession,
+  createE2eeEphemeral,
+  e2eeAcceptTranscript,
+  e2eeHelloTranscript,
+  readE2eeAccept,
+  type E2eeEphemeral,
   parseDeviceControlRequest,
   type DeviceControlEventFrame,
   type DeviceControlMethod,
@@ -386,6 +393,9 @@ export class ProtocolConnection {
   private negotiatedCaps: string[] = [];
   private handshake: { resolve: (value: HelloOkFrame) => void; reject: (error: ClientProtocolError) => void } | undefined;
   private handshakeTimer: TimerHandle | undefined;
+  private e2ee: E2eeSession | undefined;
+  private e2eePending = false;
+  private e2eeClientKey: E2eeEphemeral | undefined;
   private challengeReceived = false;
   private readonly pending = new Map<string, PendingRpc>();
   /** Includes queued requests and requests still waiting on async request IDs. */
@@ -560,6 +570,23 @@ export class ProtocolConnection {
       decoded = JSON.parse(text);
     } catch {
       this.failProtocol("protocol/bad-frame", "server frame is not JSON");
+      return;
+    }
+    if (this.e2ee !== undefined) {
+      try {
+        decoded = JSON.parse(this.e2ee.open(decoded));
+      } catch {
+        this.failProtocol("protocol/bad-frame", "e2ee open failed");
+        return;
+      }
+    } else if (this.e2eePending) {
+      void this.handleE2eeAccept(decoded).catch((error: unknown) => {
+        this.e2eeClientKey?.secretKey.fill(0);
+        this.e2eeClientKey = undefined;
+        this.e2eePending = false;
+        if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
+        else this.failHandshake(new ClientProtocolError("protocol/bad-frame", errorText(error), { retryable: false }), 4003);
+      });
       return;
     }
     if (!isRecord(decoded) || !isNonEmptyString(decoded.t)) {
@@ -799,6 +826,64 @@ export class ProtocolConnection {
     this.limitsValue = normalizeLimits(frame.limits);
     const serverCaps = new Set(frame.caps);
     this.negotiatedCaps = this.offeredCaps.filter((cap) => serverCaps.has(cap));
+    if (this.negotiatedCaps.includes(CAP_E2EE_V1)) {
+      void this.beginE2ee(frame).catch((error: unknown) => {
+        this.e2eeClientKey?.secretKey.fill(0);
+        this.e2eeClientKey = undefined;
+        this.e2eePending = false;
+        if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
+        else this.failHandshake(new ClientProtocolError("protocol/bad-frame", errorText(error), { retryable: false }), 4003);
+      });
+      return;
+    }
+    this.finishReady(frame);
+  }
+
+  private e2eeContext(frame: HelloOkFrame) {
+    const identity = this.identity;
+    if (identity === undefined) {
+      throw new ClientProtocolError("protocol/bad-frame", "e2ee identity is missing", { retryable: false });
+    }
+    return {
+      hostId: this.binding.hostId,
+      deviceId: identity.deviceId,
+      bindingId: this.binding.bindingId,
+      authEpoch: this.binding.authEpoch,
+      generation: frame.generation,
+      hostBootId: frame.hostBootId,
+    };
+  }
+
+  private async beginE2ee(frame: HelloOkFrame): Promise<void> {
+    if (this.state !== "handshaking") return;
+    const ephemeral = createE2eeEphemeral();
+    this.e2eeClientKey = ephemeral;
+    this.e2eePending = true;
+    const transcript = e2eeHelloTranscript(this.e2eeContext(frame), ephemeral.publicKey);
+    const sig = await this.crypto.signText(transcript);
+    if (this.state !== "handshaking" || !this.e2eePending) return;
+    this.sendFrame({ t: "e2ee/hello", v: 1, ek: ephemeral.publicKey, sig });
+  }
+
+  private async handleE2eeAccept(value: unknown): Promise<void> {
+    const frame = this.helloOk;
+    const ephemeral = this.e2eeClientKey;
+    if (!this.e2eePending || frame === undefined || ephemeral === undefined) {
+      throw new ClientProtocolError("protocol/bad-frame", "unexpected e2ee accept", { retryable: false });
+    }
+    const accept = readE2eeAccept(value);
+    if (accept === undefined) throw new ClientProtocolError("protocol/bad-frame", "e2ee accept is invalid", { retryable: false });
+    const transcript = e2eeAcceptTranscript(this.e2eeContext(frame), ephemeral.publicKey, accept.ek);
+    const ok = await this.crypto.verifyText(this.binding.hostPubKey, transcript, accept.sig);
+    if (!ok) throw new ClientProtocolError("auth/bad-proof", "e2ee accept proof failed", { retryable: false });
+    if (this.state !== "handshaking") return;
+    this.e2ee = E2eeSession.open({ role: "client", secretKey: ephemeral.secretKey, remotePublicKey: accept.ek, acceptTranscript: transcript });
+    this.e2eeClientKey = undefined;
+    this.e2eePending = false;
+    this.finishReady(frame);
+  }
+
+  private finishReady(frame: HelloOkFrame): void {
     this.state = "ready";
     this.clearHandshakeTimer();
     const handshake = this.handshake;
@@ -912,12 +997,20 @@ export class ProtocolConnection {
   // Socket lifecycle
   // -------------------------------------------------------------------------
 
-  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | ResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame | { t: "ping"; at: number }): void {
+  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | ResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame | { t: "ping"; at: number } | { t: "e2ee/hello"; v: 1; ek: string; sig: string }): void {
     const socket = this.socket;
     if (socket === undefined || this.state === "closed") {
       throw new ClientProtocolError("transport/closed", "connection is not open", { retryable: true });
     }
-    const text = JSON.stringify(frame);
+    let text = JSON.stringify(frame);
+    if (this.e2ee !== undefined) {
+      try {
+        text = this.e2ee.seal(text);
+      } catch {
+        this.failProtocol("protocol/bad-frame", "e2ee seal failed");
+        throw new ClientProtocolError("protocol/bad-frame", "e2ee seal failed", { retryable: false });
+      }
+    }
     const bytes = frameByteLength(text);
     if (bytes > MAX_INBOUND_FRAME_BYTES) {
       throw new ClientProtocolError("transport/frame-too-large", "outbound frame is " + String(bytes) + " bytes (max 256 KiB)", {
@@ -1347,7 +1440,13 @@ export class ProtocolConnection {
     const id = await this.nextRequestId();
     if (!this.rpcIsCurrent(entry)) return;
     const frame: ReqFrame = { t: "req", id, method: entry.method, args: entry.args };
-    const text = JSON.stringify(frame);
+    let text = JSON.stringify(frame);
+    if (this.negotiatedCaps.includes(CAP_E2EE_V1)) {
+      if (this.e2ee === undefined) {
+        throw new ClientProtocolError("protocol/not-ready", "e2ee session is not ready", { retryable: false });
+      }
+      text = this.e2ee.seal(text);
+    }
     const bytes = frameByteLength(text);
     if (bytes > MAX_INBOUND_FRAME_BYTES) {
       throw new ClientProtocolError("transport/frame-too-large", "request frame is " + String(bytes) + " bytes (max 256 KiB)", {

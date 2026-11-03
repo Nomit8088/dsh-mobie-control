@@ -996,6 +996,7 @@ class ChatReducerImpl implements ChatReducer {
         toolName: "",
         status: info.isError ? "error" : "done",
         ...(info.resultText === "" ? {} : { resultText: info.resultText }),
+        ...(info.view === undefined ? {} : { view: info.view }),
       });
       return;
     }
@@ -1009,6 +1010,7 @@ class ChatReducerImpl implements ChatReducer {
         status: info.isError ? "error" : "done",
         ...(info.resultText === "" ? {} : { resultText: info.resultText }),
         ...(truncated || previous.truncated === true ? { truncated: true } : {}),
+        ...(info.view === undefined ? {} : { view: info.view }),
       };
       this.state = { ...this.state, items };
       return;
@@ -1024,6 +1026,7 @@ class ChatReducerImpl implements ChatReducer {
       status: info.isError ? "error" : "done",
       ...(info.resultText === "" ? {} : { resultText: info.resultText }),
       ...(truncated ? { truncated: true } : {}),
+      ...(info.view === undefined ? {} : { view: info.view }),
     });
   }
 

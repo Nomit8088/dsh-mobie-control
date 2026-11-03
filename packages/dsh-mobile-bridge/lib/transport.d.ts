@@ -62,6 +62,12 @@ export declare class MobileConnection {
     authLeaseExpiresAt: number | undefined;
     private challenge;
     private challengeTimer;
+    private e2ee;
+    private e2eeRequired;
+    private e2eeTimer;
+    private e2eeAuth;
+    private e2eeContext;
+    private e2eeDevicePublicKey;
     private idleTimer;
     private closedNotified;
     private pendingFrames;
@@ -72,10 +78,12 @@ export declare class MobileConnection {
     private beginChallenge;
     private handleMessage;
     private handleHello;
+    private acceptE2ee;
     private handleRequest;
     extendAuthLease(ttlMs?: number): void;
     touchIdle(): void;
-    send(frame: OutboundFrame): boolean;
+    send(frame: OutboundFrame, allowPlain?: boolean): boolean;
+    private sendText;
     closeWithError(error: BridgeError): void;
     close(code: number, reason: string, notify?: boolean): void;
     private handleSocketClose;

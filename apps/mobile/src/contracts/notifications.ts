@@ -1,5 +1,5 @@
 /** Phase-one Android notifications. Business policy is independent of the native presenter. */
-export interface HostNotificationPreferences { messages: boolean; background: boolean; }
+export interface HostNotificationPreferences { messages: boolean; background: boolean; hidePreview?: boolean; }
 export interface NotificationHostState extends HostNotificationPreferences {
   hostId: string; bindingId: string; hostName: string; connected: boolean;
   completionSupported: boolean; suspended: boolean;

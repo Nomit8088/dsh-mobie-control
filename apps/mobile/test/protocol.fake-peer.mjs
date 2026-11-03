@@ -23,6 +23,10 @@ import {
   signBytes,
   signText,
   verifyText,
+  E2eeSession,
+  createE2eeEphemeral,
+  e2eeAcceptTranscript,
+  e2eeHelloTranscript,
 } from "@dsh-mobile/protocol";
 import { TlsPinMismatchError, TransportError } from "../src/contracts/transport.ts";
 
@@ -86,6 +90,8 @@ export class FakeTransport {
     this.httpHandler = null;
     this.onFrame = null;
     this.onOpenHook = null;
+    this.sealer = null;
+    this.rawOutbound = [];
     this.openError = null;
   }
 
@@ -108,7 +114,12 @@ export class FakeTransport {
     return {
       send: (text) => {
         if (record.closed) throw new Error("fake socket is closed");
-        const frame = JSON.parse(text);
+        this.rawOutbound.push(text);
+        let frame = JSON.parse(text);
+        if (frame !== null && typeof frame === "object" && frame.t === "seal") {
+          if (this.sealer === null) throw new Error("unexpected seal");
+          frame = JSON.parse(this.sealer.open(frame));
+        }
         this.onFrame?.(frame, record);
       },
       close: (code, reason) => {
@@ -124,9 +135,10 @@ export class FakeTransport {
   emit(frame) {
     const record = this.active;
     if (record === null || record.closed) return false;
+    const text = this.sealer === null ? JSON.stringify(frame) : this.sealer.seal(JSON.stringify(frame));
     queueMicrotask(() => {
       if (record.closed) return;
-      record.handlers.onText(JSON.stringify(frame));
+      record.handlers.onText(text);
     });
     return true;
   }
@@ -310,6 +322,7 @@ export async function createFakeBridge(transport, options = {}) {
     },
 
     sendChallenge: async () => {
+      transport.sealer = null;
       const nonce = b64urlRandom(32);
       let frame = {
         t: "challenge",
@@ -480,6 +493,10 @@ export async function createFakeBridge(transport, options = {}) {
         await bridge.handleHello(frame);
         return;
       }
+      if (frame.t === "e2ee/hello") {
+        await bridge.acceptE2ee(frame);
+        return;
+      }
       if (frame.t === "ping") {
         bridge.pings.push(frame);
         if (bridge.respondToPing) bridge.sendPong(frame.at);
@@ -528,6 +545,34 @@ export async function createFakeBridge(transport, options = {}) {
         return;
       }
       bridge.sendHelloOk();
+    },
+
+    acceptE2ee: async (frame) => {
+      const hello = bridge.hellos.at(-1);
+      const expected = options.expectedDevice;
+      if (hello === undefined || expected === undefined) {
+        bridge.sendBye(4003, "e2ee-unavailable");
+        return;
+      }
+      const context = {
+        hostId,
+        deviceId: hello.deviceId,
+        bindingId: hello.bindingId,
+        authEpoch: hello.authEpoch,
+        generation: bridge.generation,
+        hostBootId: bridge.hostBootId,
+      };
+      const transcript = e2eeHelloTranscript(context, frame.ek);
+      const ok = await verifyText(b64urlDecode(expected.publicKeyB64url), transcript, frame.sig);
+      if (!ok) {
+        bridge.sendBye(4003, "e2ee-bad-proof");
+        return;
+      }
+      const ephemeral = createE2eeEphemeral();
+      const acceptTranscript = e2eeAcceptTranscript(context, frame.ek, ephemeral.publicKey);
+      const sig = await signText(hostIdentity.privateKey, acceptTranscript);
+      transport.emit({ t: "e2ee/accept", v: 1, ek: ephemeral.publicKey, sig });
+      transport.sealer = E2eeSession.open({ role: "host", secretKey: ephemeral.secretKey, remotePublicKey: frame.ek, acceptTranscript });
     },
 
     async handleReq(frame) {

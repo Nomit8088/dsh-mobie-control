@@ -14,3 +14,4 @@ export * from "./activity.ts";
 export * from "./device-control.ts";
 export * from "./notifications.ts";
 export * from "./session-attachment.ts";
+export * from "./e2ee.ts";

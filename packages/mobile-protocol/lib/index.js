@@ -14,3 +14,4 @@ export * from "./activity.js";
 export * from "./device-control.js";
 export * from "./notifications.js";
 export * from "./session-attachment.js";
+export * from "./e2ee.js";

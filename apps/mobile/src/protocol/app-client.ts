@@ -15,6 +15,7 @@
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
+  CAP_E2EE_V1,
   CAP_NOTIFICATION_SUBSCRIBE,
   type NotificationCursor,
   type NotificationSubscribeValue,
@@ -705,7 +706,7 @@ export class AppClientImpl implements AppClient {
       binding: host,
       platform: this.options.platform,
       appVersion: this.options.appVersion,
-      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
+      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, CAP_E2EE_V1, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
       ...(this.options.logger === undefined ? {} : { logger: this.options.logger }),
       now: this.now,
       transportKind,
