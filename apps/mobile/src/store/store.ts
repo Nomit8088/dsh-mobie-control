@@ -2708,7 +2708,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       async connectCurrentHost() {
         const hostId = get().currentHostId;
         const row = hostId === null ? undefined : get().hosts.find((candidate) => candidate.binding.hostId === hostId);
-        if (row === undefined) {
+        if (row === undefined || hostId === null) {
           set({ phase: { kind: "offline" }, phaseReceivedAt: now() });
           return;
         }

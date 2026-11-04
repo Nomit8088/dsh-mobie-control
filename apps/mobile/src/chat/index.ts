@@ -4,12 +4,14 @@
  * The UI/store is injected with `createChatReducer(sessionId)` (Lead
  * integration convention); it may also use the exported selectors below to
  * decide whether the transient assistant bubble should render, plus
- * `buildChatRows(state, pendingCards)` to project the state into rendered rows
- * and `chatTurnActive(state)` to tell whether a round is still live.
+ * `buildChatRows(state, pendingCards)` for a fresh projection, or a scoped
+ * `ChatRowsCache` to retain history rows through streaming updates, and
+ * `chatTurnActive(state)` to tell whether a round is still live.
  * This module is the single public exit for chat consumers: screens must not
  * reach into `./reducer.ts`. All durable folding details live in
  * `./reducer.ts`; defensive payload parsing lives in `./parse.ts`.
  */
+export { ChatRowsCache } from "./rows-cache.ts";
 export {
   CHAT_RESYNC_REASONS,
   buildChatRows,

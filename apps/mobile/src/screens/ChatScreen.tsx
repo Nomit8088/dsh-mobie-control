@@ -13,8 +13,7 @@ import { Alert, AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextIn
 
 import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import { MessageImageReader } from "../attachments/message-images.ts";
-import { chatTurnActive } from "../chat/index.ts";
-import { buildChatRows, type ChatRowModel } from "../chat/reducer.ts";
+import { ChatRowsCache, chatTurnActive, type ChatRowModel } from "../chat/index.ts";
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, skillInvocationDraft, type PendingCard } from "../store/logic.ts";
 import {
@@ -230,8 +229,10 @@ export function ChatScreen() {
     [pending, activeSessionId],
   );
 
-  // Build inverted chat rows (streaming -> pending -> items in reverse)
-  const rows = useMemo(() => buildChatRows(chat, activePending), [chat, activePending]);
+  // Keep historical rows/groups through streaming updates; reset across owners
+  // and connection generations, even when the host reuses session/item ids.
+  const rowsCache = useMemo(() => new ChatRowsCache<PendingCard>(), [store, client]);
+  const rows = useMemo(() => rowsCache.getRows(chat, activePending, attachmentScope), [rowsCache, chat, activePending, attachmentScope]);
   const chatReadingStore = useAppStore((state) => state.deps.chatReadingStore);
   const reading = useChatReadingPosition({
     scope: currentHostId && bindingId && activeSessionId ? { hostId: currentHostId, bindingId, sessionId: activeSessionId } : null,

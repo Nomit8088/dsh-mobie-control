@@ -5,7 +5,7 @@ internal object DiagnosticExportPolicyTest {
     var passed = 0
     fun test(name: String, body: () -> Unit) { body(); passed++; println("PASS $name") }
     fun bundle(event: Map<String, Any?>? = null): Map<String, Any?> = mapOf(
-      "schemaVersion" to 1, "elapsedMs" to 123L, "droppedEvents" to 0,
+      "schemaVersion" to 2, "elapsedMs" to 123L, "droppedEvents" to 0,
       "sources" to mapOf("runtime" to "available", "system" to "available", "notifications" to "timeout", "control" to "unavailable"),
       "facts" to mapOf("app" to mapOf("version" to "0.5.3", "platform" to "android"), "connection" to mapOf("phase" to "ready", "generation" to 3),
         "system" to mapOf("apiLevel" to 35, "manufacturer" to "xiaomi", "deviceLocked" to false), "notifications" to emptyMap<String, Any?>(), "control" to emptyMap<String, Any?>()),
@@ -15,7 +15,7 @@ internal object DiagnosticExportPolicyTest {
     test("bounded scalar-only diagnostic bundle is accepted") { check(DiagnosticExportPolicy.validate(bundle(event))) }
     test("JSONObject Int Long and integral Double numeric representations agree") {
       val base = bundle(event)
-      check(DiagnosticExportPolicy.validate(base + ("schemaVersion" to 1L)))
+      check(DiagnosticExportPolicy.validate(base + ("schemaVersion" to 2L)))
       check(DiagnosticExportPolicy.validate(base + ("elapsedMs" to 123.0)))
       check(DiagnosticExportPolicy.validate(bundle(event + ("generation" to 9007199254740991L))))
       check(DiagnosticExportPolicy.validate(bundle(event + ("generation" to 9007199254740991.0))))
@@ -57,9 +57,57 @@ internal object DiagnosticExportPolicyTest {
     test("missing required sections and excessive event counts fail closed") {
       check(!DiagnosticExportPolicy.validate(bundle() - "facts"))
       check(!DiagnosticExportPolicy.validate(bundle() + ("sources" to mapOf("runtime" to "available"))))
-      check(!DiagnosticExportPolicy.validate(bundle() + ("schemaVersion" to 2)))
+      for (schema in listOf(1, 3, "2", true)) check(!DiagnosticExportPolicy.validate(bundle() + ("schemaVersion" to schema)))
       check(DiagnosticExportPolicy.validate(bundle() + ("events" to List(200) { event })))
       check(!DiagnosticExportPolicy.validate(bundle() + ("events" to List(201) { event })))
+    }
+    @Suppress("UNCHECKED_CAST")
+    fun withFact(section: String, fields: Map<String, Any?>): Map<String, Any?> {
+      val base = bundle()
+      val facts = base["facts"] as Map<String, Any?>
+      return base + ("facts" to (facts + (section to fields)))
+    }
+    test("schema 2 connection and event transport facts accept only fixed enums") {
+      check(DiagnosticExportPolicy.SCHEMA_VERSION == 2)
+      for (transport in listOf("lan", "relay")) {
+        for (reason in listOf("lan_timeout", "lan_failed", "relay_timeout", "relay_failed")) {
+          val fields = mapOf("transport" to transport, "fallbackReason" to reason)
+          check(DiagnosticExportPolicy.validate(withFact("connection", fields)))
+          check(DiagnosticExportPolicy.validate(bundle(event + fields + ("code" to "network"))))
+        }
+      }
+      for (key in listOf("transport", "fallbackReason")) {
+        for (invalid in listOf("PRIVATE-url-token", "", false, 0, null)) {
+          check(!DiagnosticExportPolicy.validate(withFact("connection", mapOf(key to invalid))))
+          check(!DiagnosticExportPolicy.validate(bundle(event + (key to invalid))))
+        }
+      }
+    }
+    test("schema 2 connection and event timing facts enforce the same one day bound") {
+      for (key in listOf("connectDurationMs", "roundTripMs")) {
+        for (valid in listOf(0, 86_400_000, 86_400_000L, 86_400_000.0)) {
+          check(DiagnosticExportPolicy.validate(withFact("connection", mapOf(key to valid))))
+          check(DiagnosticExportPolicy.validate(bundle(event + (key to valid))))
+        }
+        for (invalid in listOf(-1, 86_400_001, 0.5, Double.NaN, Double.POSITIVE_INFINITY, "12", true, null)) {
+          check(!DiagnosticExportPolicy.validate(withFact("connection", mapOf(key to invalid))))
+          check(!DiagnosticExportPolicy.validate(bundle(event + (key to invalid))))
+        }
+      }
+    }
+    test("system network facts are optional booleans and cannot expose network metadata") {
+      for (available in listOf(true, false)) for (blocked in listOf(true, false)) {
+        check(DiagnosticExportPolicy.validate(withFact("system", mapOf("networkAvailable" to available, "networkBlocked" to blocked))))
+      }
+      for (key in listOf("networkAvailable", "networkBlocked")) {
+        for (invalid in listOf("true", 1, null, mapOf("ssid" to "PRIVATE"))) {
+          check(!DiagnosticExportPolicy.validate(withFact("system", mapOf(key to invalid))))
+        }
+        check(!DiagnosticExportPolicy.validate(bundle(event + (key to true))))
+      }
+      for (section in listOf("connection", "system")) for (key in listOf("network", "ssid", "ip", "url", "hostname", "error")) {
+        check(!DiagnosticExportPolicy.validate(withFact(section, mapOf(key to "PRIVATE"))))
+      }
     }
     test("destination permits only a clean content authority from the system picker") {
       check(DiagnosticExportPolicy.safeDestination("content", "com.android.externalstorage.documents", null, null))

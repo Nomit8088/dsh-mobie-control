@@ -208,6 +208,14 @@ export function buildChatRows<Card extends ChatRowPendingCard>(
   state: ChatViewState | null | undefined,
   pendingCards: readonly Card[],
 ): ChatRowModel<Card>[] {
+  return buildChatTransientRows(state, pendingCards).concat(buildChatHistoryRows<Card>(state?.items ?? []));
+}
+
+/** Transient prefix, separate so streaming updates need not visit history. */
+export function buildChatTransientRows<Card extends ChatRowPendingCard>(
+  state: ChatViewState | null | undefined,
+  pendingCards: readonly Card[],
+): ChatRowModel<Card>[] {
   const rows: ChatRowModel<Card>[] = [];
   if (state !== null && state !== undefined && isStreamingVisible(state)) {
     const text = streamingDisplayText(state) ?? "";
@@ -220,7 +228,12 @@ export function buildChatRows<Card extends ChatRowPendingCard>(
     });
   }
   for (const card of pendingCards) rows.push({ key: "pending:" + card.pendingId, kind: "pending", card });
-  const items = state === null || state === undefined ? [] : state.items;
+  return rows;
+}
+
+/** Durable projection, invalidated by the reducer's immutable items array. */
+export function buildChatHistoryRows<Card extends ChatRowPendingCard>(items: readonly ChatItem[]): ChatRowModel<Card>[] {
+  const rows: ChatRowModel<Card>[] = [];
   const foldedCommandSeqs = new Set<number>();
   for (const item of items) {
     const sourceSeq = item.kind === "notice" ? item.compaction?.sourceSeq : undefined;

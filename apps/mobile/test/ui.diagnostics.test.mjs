@@ -31,7 +31,7 @@ const hooks = registerHooks({
 let DiagnosticsCard;
 try { ({ DiagnosticsCard } = await import(cardUrl)); } finally { hooks.deregister(); }
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
-const preview = { json: '{"schemaVersion":1}', summary: { bytes: 2048, eventCount: 7, droppedEvents: 2, availableSources: 3, totalSources: 4, degradedSources: 1 } };
+const preview = { json: '{"schemaVersion":2}', summary: { bytes: 2048, eventCount: 7, droppedEvents: 2, availableSources: 3, totalSources: 4, degradedSources: 1 } };
 function nodes(tree, result = []) {
   if (Array.isArray(tree)) { tree.forEach(child => nodes(child, result)); return result; }
   if (tree && typeof tree === "object") { result.push(tree); nodes(tree.props?.children, result); }
@@ -94,6 +94,29 @@ test("preview shows the bounded summary and saving requires a separate explicit 
   assert.equal(r.button("选择位置并保存 JSON").props.disabled, true);
   saved.resolve({ status: "saved" }); await r.settle();
   assert.match(r.text(), /已保存到你选择的位置/);
+});
+
+test("connection preview labels measured path, timings and system network as a collection snapshot", async t => {
+  const measured = { ...preview, summary: { ...preview.summary,
+    connection: { transport: "relay", connectDurationMs: 0, roundTripMs: 35, fallbackReason: "lan_timeout" },
+    network: { networkAvailable: true, networkBlocked: false } } };
+  const r = fixture(t, fake({ async collect() { return measured; } })); await r.settle();
+  r.button("生成诊断预览").props.onPress(); await r.settle();
+  assert.match(r.text(), /采集时连接路径：网关中继/);
+  assert.match(r.text(), /连接耗时：0 ms/);
+  assert.match(r.text(), /心跳往返：35 ms/);
+  assert.match(r.text(), /回退原因：局域网连接超时/);
+  assert.match(r.text(), /系统网络可用：是/);
+  assert.match(r.text(), /系统阻断本应用网络：否/);
+  assert.match(r.text(), /生成预览时的快照/);
+});
+
+test("missing native network facts remain unknown instead of claiming no blocking", async t => {
+  const r = fixture(t, fake()); await r.settle();
+  r.button("生成诊断预览").props.onPress(); await r.settle();
+  assert.match(r.text(), /采集时连接路径：未知/);
+  assert.match(r.text(), /心跳往返：尚无测量/);
+  assert.match(r.text(), /系统阻断本应用网络：未知/);
 });
 
 test("cancelling save is visible and never becomes a success message", async t => {

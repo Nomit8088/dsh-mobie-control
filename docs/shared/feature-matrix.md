@@ -11,7 +11,7 @@
 | LAN TLS、扫码/手填配对、绑定及吊销 | bridge + App | 已实现；[插件指南](../bridge/development.md) |
 | 公网中继、主机在线状态、设备 session 与授权同步 | Gateway + bridge + App | 已实现；[网关指南](../gateway/operations.md)；真机网络恢复需目标环境验收 |
 | 电脑管理、拖拽排序与快捷列表显示偏好 | App | 已实现；[电脑管理](../app/usage.md#电脑管理)；偏好仅在本机保存，隐藏不影响配对/连接/通知；实际拖拽与重启恢复待新 APK 验收 |
-| 会话创建、流式、历史分页、发送/停止 | bridge + App | 已实现；[App 使用](../app/usage.md)；正常 chunk 约 32 ms 合并展示发布，协议仍逐帧校验，切换/重同步清理旧调度；性能收益待真机测量 |
+| 会话创建、流式、历史分页、发送/停止 | bridge + App | 已实现；[App 使用](../app/usage.md)；正常 chunk 约 32 ms 合并展示发布，协议仍逐帧校验，切换/重同步清理旧调度；历史行及工具组按范围缓存，正常 chunk 跳过历史投影；性能收益待真机测量 |
 | 客户端 RPC 排队预算、总时限及本地取消 | App | 已实现；[开发约定](../app/development.md#聊天流式发布与-rpc-预算)，有界等待队列与派发阶段错误元数据，不改变线协议、不撤销远端副作用 |
 | 本地新会话草稿、首次发送创建与历史空白过滤 | App + bridge | 已实现；[草稿生命周期](../app/development.md)、[列表口径](protocol.md)；两端需更新，真机/实际宿主验收另做 |
 | 文字草稿跨返回/重启恢复与创建保护 | App | 已实现；[草稿生命周期](../app/development.md#本地会话草稿)；文字加密隔离保存，附件重选，不自动发送；进程突然结束可能丢失尚未写入的编辑，真机重启待验收 |
@@ -25,7 +25,7 @@
 | 多电脑后台连接、断线宽限/重连、主会话本轮结束事件与去重 | App + bridge | 已实现；[架构](architecture.md)；主回合结束不等于目标完成，子代理不提醒，进程回收后无送达保证 |
 | 手机观察/操作持续提示及本地停止、待授权通知 | App | 已实现；[手机控制](../app/device-control.md)；系统权限及跨 App/锁屏行为另验 |
 | 屏幕出站文字与截图脱敏 | App | 已实现；[手机控制](../app/device-control.md)、[安全模型](security.md)；密码/验证码控件及校验有效的身份证、银行卡遮罩，覆盖动作后新观察；无 OCR/完整 DLP 保证，需新 APK 真机验收 |
-| 本地白名单诊断包与系统另存导出 | App | 已实现；[App 开发](../app/development.md)、[使用说明](../app/usage.md)；不含标识/内容/日志，不上传；保存/取消流程待真机验收 |
+| 本地白名单诊断包与系统另存导出 | App | 已实现；[App 开发](../app/development.md)、[使用说明](../app/usage.md)；schema 2 含受限连接路径/耗时/回退原因和原生网络可用/阻断读数，缺失未知；不含标识/内容/日志，不上传；新增原生读数及保存/取消流程待新 APK 真机验收 |
 | 后台设置向导与系统状态刷新 | App | 已实现；[使用说明](../app/usage.md)；小米优先、其他品牌文字路径，厂商开关保持手动核对；返回刷新与 HyperOS 跳转待真机验收 |
 | 繁忙时排队 / steer、队列查看 / 编辑 / 移除 / 立即发送 | bridge + App | 已实现；[App 使用](../app/usage.md)；写操作依赖宿主 `session/queue` 能力 |
 | 会话目标状态、暂停/恢复、编辑与清除 | bridge + App | 已实现；[目标协议](protocol.md)与[App 使用](../app/usage.md)；持久投影和运行时 activation 分开，缺能力只读 |
@@ -35,7 +35,7 @@
 | 已发送图片缩略图/大图和文件类型卡片 | App + bridge | 已实现；[使用说明](../app/usage.md#附件与交付物)；图片经可选 `session/attachment` 有界读取及摘要校验，需新版 bridge 和新 App，实际宿主/Android 待验收 |
 | 主机 present 交付物读取、缓存与预览 | bridge + App | 已实现；[App 使用](../app/usage.md)；HTML/Markdown/代码/图片/PDF/表格离线渲染，Office 经可选主机转换；Android WebView 与真实宿主转换待验收 |
 | 本地助手、模型适配与账户授权流程 | App | 已实现；[本地助手与控制](../app/device-control.md)；真人账号推理与设备生命周期另验 |
-| 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；UI 动作新增有界核验和授权内新无图观察，详见[手机控制](../app/device-control.md)，系统/ROM 实机矩阵待验 |
+| 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；UI 动作有界核验和授权内新无图观察，点击/长按新增派发前最多四层合格祖先选择且不在派发后重试，详见[手机控制](../app/device-control.md)，系统/ROM 实机矩阵待验 |
 | 手机授权分层列表、资源详情与系统权限管理 | App | 已实现；[手机控制说明](../app/device-control.md)；真实 ROM 权限弹窗及设置返回需设备验收 |
 | APK 离线签名、校验、分发、下载及安装入口 | App + Gateway | 已实现；[App 开发](../app/development.md)、[网关运维](../gateway/operations.md) |
 | 开屏、深浅色、字号和减少动态效果 | App | 已实现；[视觉规范](../app/ui-style.md)；目标设备冷启动仍需回归 |

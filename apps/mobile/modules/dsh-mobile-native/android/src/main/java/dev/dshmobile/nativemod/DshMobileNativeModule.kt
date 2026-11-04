@@ -48,6 +48,7 @@ class DshMobileNativeModule : Module() {
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
   private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
+  private val networkStatus by lazy { CetusNetworkStatus(appContext.applicationContext) }
   private val conversationExporter by lazy { ConversationExporter(appContext.applicationContext) }
   private val moduleControlRuntime by lazy { DeviceControlRuntime.get(appContext.applicationContext) }
   private fun controlRuntime() = moduleControlRuntime
@@ -217,7 +218,7 @@ class DshMobileNativeModule : Module() {
       conversationExporter.export(appContext.currentActivity, markdown, promise)
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("diagnosticsPrepare") { diagnosticExporter.prepare() }
-    AsyncFunction("diagnosticsGetSystemFacts") { diagnosticExporter.getSystemFacts() }
+    AsyncFunction("diagnosticsGetSystemFacts") { diagnosticExporter.getSystemFacts() + networkStatus.facts() }
     AsyncFunction("diagnosticsExport") { json: String, promise: Promise ->
       diagnosticExporter.export(appContext.currentActivity, json, promise)
     }.runOnQueue(Queues.MAIN)
@@ -244,6 +245,7 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     OnCreate {
+      networkStatus.start()
       notifications().addListener(notificationListener)
       updater.addListener(updateListenerOwner) { snapshot ->
         sendEvent("onUpdateDownloadEvent", snapshot)
@@ -251,6 +253,7 @@ class DshMobileNativeModule : Module() {
     }
 
     OnDestroy {
+      networkStatus.stop()
       notifications().removeListener(notificationListener)
       CetusBackgroundService.stop(appContext.applicationContext)
       stopBackgroundTimers()

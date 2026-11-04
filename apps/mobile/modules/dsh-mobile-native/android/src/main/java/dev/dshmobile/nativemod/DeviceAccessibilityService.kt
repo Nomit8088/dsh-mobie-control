@@ -417,6 +417,24 @@ class DeviceAccessibilityService : AccessibilityService() {
     }, { targetNode?.recycle() }, complete, dispatchedAt).start()
   }
 
+  private fun selectionBounds(bounds: Rect) = DeviceNodeSelection.Bounds(bounds.left, bounds.top, bounds.right, bounds.bottom)
+
+  private fun selectClickNode(node: AccessibilityNodeInfo, operation: String, window: AccessibilityWindowInfo,
+    expectedPackage: String): DeviceNodeSelection.Selection<AccessibilityNodeInfo> {
+    val windowBounds = Rect(); window.getBoundsInScreen(windowBounds)
+    return DeviceNodeSelection.select(node,
+      if (operation == "ui.longPress") DeviceNodeSelection.Action.LONG_CLICK else DeviceNodeSelection.Action.CLICK,
+      window.id, expectedPackage, selectionBounds(windowBounds), bannerBounds()?.let(::selectionBounds), { candidate ->
+        if (!candidate.refresh()) null else {
+          val bounds = Rect(); candidate.getBoundsInScreen(bounds)
+          val password = candidate.isPassword || (candidate.inputType and 0xfff) in setOf(0x81, 0x91, 0xe1, 0x12)
+          DeviceNodeSelection.Node(candidate.windowId, candidate.packageName?.toString(), selectionBounds(bounds),
+            candidate.isVisibleToUser, candidate.isEnabled, password, candidate.isEditable, candidate.isClickable, candidate.isLongClickable)
+        }
+      }, { it.parent }, { it.recycle() })
+      ?: controlFail("device/stale-observation", "no safe node supports this action; observe again or hand off to user")
+  }
+
   private fun act(runtime: DeviceControlRuntime, supplied: Map<String, Any?>, resourceId: String, operation: String, input: Map<String, Any?>,
     beforeDispatch: () -> Unit, complete: (Map<String, Any?>?, Throwable?) -> Unit) {
     val context = runtime.guard.check(supplied, true)
@@ -501,11 +519,17 @@ class DeviceAccessibilityService : AccessibilityService() {
       if (operation == "ui.setText") { val text = input["text"] as? String ?: controlFail("protocol/args-invalid", "text required")
         if (text.length > 16_384) controlFail("device/too-large", "text exceeds limit")
         arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+      // Select once before the journal marks dispatch. Never try another node after performAction.
+      val selection = if (operation in listOf("ui.tap", "ui.longPress")) selectClickNode(node!!, operation, window,
+        runtime.resource(runtime.guard.check(supplied, true), resourceId, "act")["packageName"] as String) else null
       // Keep an independent node handle: invalidation recycles every handle from the old observation.
       val readbackNode = if (operation == "ui.setText") AccessibilityNodeInfo.obtain(node!!) else null
       try {
+        val currentWindow = checkedWindow(runtime, supplied, resourceId, "act")
+        if (observation.epoch != windowEpoch || currentWindow.id != observation.window || observation.rotation != rotation() || observation.expires <= System.currentTimeMillis())
+          controlFail("device/stale-observation", "window changed before action dispatch")
         beforeDispatch()
-        val accepted = if (operation == "ui.back") performGlobalAction(GLOBAL_ACTION_BACK) else node!!.performAction(code, arguments)
+        val accepted = if (operation == "ui.back") performGlobalAction(GLOBAL_ACTION_BACK) else (selection?.node ?: node!!).performAction(code, arguments)
         invalidate()
         if (!accepted) {
           readbackNode?.recycle()
@@ -513,6 +537,7 @@ class DeviceAccessibilityService : AccessibilityService() {
         } else verifyAction(runtime, supplied, resourceId, operation, observation,
           if (operation == "ui.setText") input["text"] as String else null, readbackNode, window.id, complete)
       } catch (error: Throwable) { readbackNode?.recycle(); throw error }
+      finally { if (selection != null && selection.ancestorDepth > 0) selection.node.recycle() }
     }
   }
 

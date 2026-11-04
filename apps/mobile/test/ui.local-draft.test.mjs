@@ -16,7 +16,7 @@ const stubUrl = "local-draft-ui-test:native";
 const runtimeKey = "__localDraftUiTest";
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL === screenUrl && specifier !== "../ui/codex/useAttachmentDraft.ts" && specifier !== "../attachments/message-images.ts" && specifier !== "../ui/hooks/useComposerPersistence.ts" && specifier !== "../chat/message-quote.ts" && specifier !== "react/jsx-runtime") {
+    if (context.parentURL === screenUrl && specifier !== "../ui/codex/useAttachmentDraft.ts" && specifier !== "../attachments/message-images.ts" && specifier !== "../ui/hooks/useComposerPersistence.ts" && specifier !== "../chat/message-quote.ts" && specifier !== "../chat/index.ts" && specifier !== "react/jsx-runtime") {
       return { url: stubUrl, shortCircuit: true };
     }
     if ((context.parentURL === attachmentUrl && ["react", "../../attachments/picker.ts"].includes(specifier)) ||

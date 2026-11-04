@@ -1,5 +1,6 @@
 import {
   DIAGNOSTIC_CATEGORIES, DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, DIAGNOSTIC_RESULT_CODES, DIAGNOSTIC_STAGES,
+  DIAGNOSTIC_TRANSPORTS, DIAGNOSTIC_FALLBACK_REASONS,
   type DiagnosticAppFacts, type DiagnosticConnectionFacts, type DiagnosticControlFacts, type DiagnosticEvent,
   type DiagnosticNotificationFacts, type DiagnosticSystemFacts,
 } from "../contracts/diagnostics.ts";
@@ -33,14 +34,21 @@ export function sanitizeApp(value: unknown): DiagnosticAppFacts {
     buildVersionCode: v => integer(v, 2_100_000_000), platform: v => member(v, ["android"]),
   });
 }
+const networkRules = {
+  transport: (v: unknown) => member(v, DIAGNOSTIC_TRANSPORTS),
+  fallbackReason: (v: unknown) => member(v, DIAGNOSTIC_FALLBACK_REASONS),
+  connectDurationMs: (v: unknown) => integer(v, 86_400_000),
+  roundTripMs: (v: unknown) => integer(v, 86_400_000),
+};
 export function sanitizeConnection(value: unknown): DiagnosticConnectionFacts {
-  return project(value, { phase, generation: v => integer(v, Number.MAX_SAFE_INTEGER), pairedCount: count, readyCount: count, pendingCount: count });
+  return project(value, { ...networkRules, phase, generation: v => integer(v, Number.MAX_SAFE_INTEGER), pairedCount: count, readyCount: count, pendingCount: count });
 }
 export function sanitizeSystem(value: unknown): DiagnosticSystemFacts {
   return project(value, {
     apiLevel: v => integer(v, 1000), buildVersionCode: v => integer(v, 2_100_000_000),
     manufacturer: v => member(v, ["xiaomi", "samsung", "google", "oppo", "vivo", "huawei", "honor", "oneplus", "motorola", "sony", "other"]),
     lowRamDevice: bool, powerSaveMode: bool, deviceLocked: bool, backgroundRestricted: bool, batteryOptimizationIgnored: bool,
+    networkAvailable: bool, networkBlocked: bool,
   });
 }
 export function sanitizeNotifications(value: unknown): DiagnosticNotificationFacts {
@@ -62,6 +70,7 @@ export function sanitizeEvent(value: unknown, sequence: number, elapsedMs: numbe
   return {
     sequence, elapsedMs, category, code,
     ...project(value, {
+      ...networkRules,
       scope: v => member(v, ["primary", "background", "local", "remote"]),
       stage: v => member(v, DIAGNOSTIC_STAGES), phase,
       resultCode: v => member(v, DIAGNOSTIC_RESULT_CODES),

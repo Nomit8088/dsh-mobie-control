@@ -278,6 +278,12 @@ test("a remembered relay that fails RETRYABLY still falls back to LAN", async ()
   assert.equal(harness.client.phase.kind, "ready", "LAN fallback must still connect");
   assert.equal(harness.transport.sockets[0].url, GW_URL + "/v1/connect", "relay tried first, per the memory");
   assert.equal(harness.transport.sockets[1].url, harness.binding.wsUrl, "then fell back to LAN");
+  assert.equal(harness.client.connectionDiagnostics.transport, "lan");
+  assert.equal(harness.client.connectionDiagnostics.fallbackReason, "relay_failed");
+  assert.ok(harness.client.connectionDiagnostics.connectDurationMs >= 0);
+  assert.equal(JSON.stringify(harness.client.connectionDiagnostics).includes("unreachable"), false);
+  await harness.client.disconnect();
+  assert.deepEqual(harness.client.connectionDiagnostics, {});
 });
 
 test("an EXPLICIT preferred=relay does not fall back to LAN", async () => {

@@ -80,6 +80,7 @@ function createEventHub(): { events: ClientEvents; subscribe(handlers: EventList
     }
   };
   const events: ClientEvents = {
+    onConnectionDiagnostic: (value) => dispatch((h) => h.onConnectionDiagnostic?.(value)),
     onRpcDiagnostic: (value) => dispatch((h) => h.onRpcDiagnostic?.(value)),
     onNotification: (frame) => dispatch((h) => h.onNotification?.(frame)),
     onPendingReconciled: (list) => dispatch((h) => h.onPendingReconciled?.(list)),

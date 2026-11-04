@@ -167,6 +167,8 @@ function errorText(error: unknown): string {
 // ---------------------------------------------------------------------------
 
 export interface ConnectionCallbacks {
+  /** A matching application pong measured using the local clock. */
+  onRoundTrip?: (elapsedMs: number) => void;
   /** Local metadata only: no method names, IDs, arguments or response contents. */
   onRpcDiagnostic?: (value: import("../contracts/client.ts").RpcDiagnostic) => void;
   onEvent?: (frame: EventFrame) => void;
@@ -627,7 +629,7 @@ export class ProtocolConnection {
         this.handleHelloOk(frame);
         return;
       case "pong":
-        this.handlePong();
+        this.handlePong(frame);
         return;
       case "res":
         this.handleRes(frame);
@@ -1330,9 +1332,16 @@ export class ProtocolConnection {
     unrefTimer(this.pongTimer);
   }
 
-  private handlePong(): void {
+  private handlePong(frame: PongFrame): void {
     if (this.state !== "ready") return;
     if (this.pongTimer !== undefined) {
+      // A stale or unsolicited pong is not a latency sample. Keep the existing
+      // liveness semantics, but never infer timing from the peer's clock.
+      const elapsed = this.now() - this.lastPingAt;
+      if (frame.at === this.lastPingAt && Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 86_400_000) {
+        try { this.callbacks.onRoundTrip?.(Math.floor(elapsed)); }
+        catch { /* Observers cannot change heartbeat liveness. */ }
+      }
       clearTimeout(this.pongTimer);
       this.pongTimer = undefined;
     }

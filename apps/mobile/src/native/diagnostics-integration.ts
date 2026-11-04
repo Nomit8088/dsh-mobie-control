@@ -18,6 +18,9 @@ export function diagnosticPhase(phase: ConnectionPhase): string {
 
 export function diagnosticClientEvents(runtime: DiagnosticsRuntime, scope: "primary" | "background"): Partial<ClientEvents> {
   return {
+    onConnectionDiagnostic(value) { runtime.record({ category: "connection", code: "network", scope,
+      transport: value.transport, connectDurationMs: value.connectDurationMs,
+      roundTripMs: value.roundTripMs, fallbackReason: value.fallbackReason }); },
     onPhase(phase) { runtime.record({ category: "connection", code: "phase", scope, phase: diagnosticPhase(phase),
       ...(phase.kind === "ready" ? { generation: phase.generation } : {}) }); },
     onBye() { runtime.record({ category: "connection", code: "closed", scope }); },
@@ -33,6 +36,7 @@ export function diagnosticClientEvents(runtime: DiagnosticsRuntime, scope: "prim
 export function observeDiagnosticClient(events: ClientEvents, runtime: DiagnosticsRuntime): ClientEvents {
   const tap = diagnosticClientEvents(runtime, "background");
   return { ...events,
+    onConnectionDiagnostic(value) { tap.onConnectionDiagnostic?.(value); events.onConnectionDiagnostic?.(value); },
     onPhase(value) { tap.onPhase?.(value); events.onPhase(value); },
     onBye(value) { tap.onBye?.(value); events.onBye?.(value); },
     onResyncRequired(session, reason) { tap.onResyncRequired?.(session, reason); events.onResyncRequired(session, reason); },
@@ -53,7 +57,9 @@ export function createAppDiagnostics(options: {
       const hosts = await options.hostStore.list();
       const phase = client.phase;
       return { app: { version: options.appVersion, platform: "android" },
-        connection: { phase: diagnosticPhase(phase), ...(phase.kind === "ready" ? { generation: phase.generation } : {}),
+        connection: { phase: diagnosticPhase(phase), ...(phase.kind === "ready" ? { generation: phase.generation,
+            transport: client.connectionDiagnostics?.transport, connectDurationMs: client.connectionDiagnostics?.connectDurationMs,
+            roundTripMs: client.connectionDiagnostics?.roundTripMs, fallbackReason: client.connectionDiagnostics?.fallbackReason } : {}),
           pairedCount: hosts.length, readyCount: notifications ? notifications.snapshot().hosts.filter(host => host.connected).length : Number(phase.kind === "ready") } };
     },
     readSources: {

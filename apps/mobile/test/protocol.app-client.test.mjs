@@ -41,6 +41,7 @@ class MemoryStore {
 function makeEvents() {
   const events = {
     phases: [],
+    network: [],
     events: [],
     assistant: [],
     subEnds: [],
@@ -53,6 +54,7 @@ function makeEvents() {
     byes: [],
   };
   events.callbacks = {
+    onConnectionDiagnostic: (value) => events.network.push(value),
     onPhase: (phase) => events.phases.push(phase),
     onEvent: (frame) => events.events.push(frame),
     onAssistant: (frame) => events.assistant.push(frame),
@@ -108,6 +110,11 @@ test("app-client: connectHost reaches ready, refreshSessions works and disconnec
   assert.equal(harness.client.phase.kind, "ready");
   assert.equal(harness.client.currentHost.hostId, harness.bridge.hostId);
   assert.equal(harness.client.reconnecting, false);
+  assert.equal(harness.client.connectionDiagnostics.transport, "lan");
+  assert.ok(harness.client.connectionDiagnostics.connectDurationMs >= 0);
+  assert.equal(harness.client.connectionDiagnostics.roundTripMs, undefined, "no fabricated RTT before heartbeat");
+  assert.ok(Object.isFrozen(harness.client.connectionDiagnostics));
+  assert.equal(harness.events.network.at(-1), harness.client.connectionDiagnostics);
 
   const sessions = await harness.client.refreshSessions();
   assert.equal(sessions.length, 1);
@@ -116,9 +123,29 @@ test("app-client: connectHost reaches ready, refreshSessions works and disconnec
 
   await harness.client.disconnect();
   assert.equal(harness.client.phase.kind, "offline");
+  assert.deepEqual(harness.client.connectionDiagnostics, {});
+  assert.equal(harness.events.network.at(-1), harness.client.connectionDiagnostics);
   assert.equal(harness.transport.sockets.length, 1);
   await sleep(60);
   assert.equal(harness.transport.sockets.length, 1, "explicit disconnect must stop the reconnect loop");
+});
+
+test("app-client: heartbeat diagnostics clear on disconnect and stale socket cannot republish", async t => {
+  const h = await makeApp({ bridgeOptions: { limits: { pingIntervalMs: 10, pongTimeoutMs: 500 } } });
+  t.after(() => h.client.disconnect());
+  await h.client.connectHost(h.binding);
+  await waitUntil(() => h.client.connectionDiagnostics.roundTripMs !== undefined, 2000, "RTT measurement");
+  assert.equal(h.client.connectionDiagnostics.transport, "lan");
+  assert.ok(Number.isInteger(h.client.connectionDiagnostics.roundTripMs));
+  const oldSocket = h.transport.sockets[0], ping = h.bridge.pings[0];
+  const snapshot = h.client.connectionDiagnostics;
+  await h.client.disconnect();
+  const eventCount = h.events.network.length;
+  oldSocket.handlers.onText(JSON.stringify({ t: "pong", at: ping.at, serverTime: Date.now() }));
+  await sleep(5);
+  assert.deepEqual(h.client.connectionDiagnostics, {});
+  assert.equal(h.events.network.length, eventCount);
+  assert.ok(snapshot.roundTripMs >= 0, "previous snapshot is immutable");
 });
 
 test("app-client: five connect failures stop even when background reconnect is enabled", async () => {

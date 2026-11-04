@@ -3,7 +3,7 @@ package dev.dshmobile.nativemod
 /** Pure policy shared with JVM tests. Unknown fields and free text fail closed at the native boundary. */
 internal object DiagnosticExportPolicy {
   const val MAX_BYTES = 128 * 1024
-  const val SCHEMA_VERSION = 1
+  const val SCHEMA_VERSION = 2
   const val MAX_EVENTS = 200
   private const val MAX_SAFE = 9007199254740991L
   private const val MAX_ELAPSED = 365L * 24 * 60 * 60 * 1000
@@ -36,11 +36,16 @@ internal object DiagnosticExportPolicy {
       "version" to { version -> version is String && Regex("[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}").matches(version) },
       "buildVersionCode" to { version -> number(version, 2_100_000_000) }, "platform" to enum("android"),
     )) },
-    "connection" to { fields(it, mapOf("phase" to { phase -> phase in phases }, "generation" to { generation -> number(generation) }, "pairedCount" to counts, "readyCount" to counts, "pendingCount" to counts)) },
+    "connection" to { fields(it, mapOf(
+      "phase" to { phase -> phase in phases }, "generation" to { generation -> number(generation) }, "pairedCount" to counts, "readyCount" to counts, "pendingCount" to counts,
+      "transport" to enum("lan", "relay"), "fallbackReason" to enum("lan_timeout", "lan_failed", "relay_timeout", "relay_failed"),
+      "connectDurationMs" to { number(it, 86_400_000) }, "roundTripMs" to { number(it, 86_400_000) },
+    )) },
     "system" to { fields(it, mapOf(
       "apiLevel" to { api -> number(api, 1000) }, "buildVersionCode" to { version -> number(version, 2_100_000_000) },
       "manufacturer" to enum("xiaomi", "samsung", "google", "oppo", "vivo", "huawei", "honor", "oneplus", "motorola", "sony", "other"),
       "lowRamDevice" to boolean, "powerSaveMode" to boolean, "deviceLocked" to boolean, "backgroundRestricted" to boolean, "batteryOptimizationIgnored" to boolean,
+      "networkAvailable" to boolean, "networkBlocked" to boolean,
     )) },
     "notifications" to { fields(it, mapOf(
       "supported" to boolean, "permissionGranted" to boolean, "backgroundRunning" to boolean, "backgroundRestricted" to boolean, "batteryOptimizationIgnored" to boolean,
@@ -54,7 +59,7 @@ internal object DiagnosticExportPolicy {
   private fun event(value: Any?): Boolean = fields(value, mapOf(
     "sequence" to { number(it) }, "elapsedMs" to { number(it, MAX_ELAPSED) },
     "category" to enum("connection", "rpc", "control", "notification", "lifecycle", "diagnostics"),
-    "code" to enum("phase", "closed", "resync", "settled", "operation", "permission", "background", "start", "stop", "collect", "export"),
+    "code" to enum("phase", "closed", "resync", "settled", "operation", "permission", "background", "start", "stop", "collect", "export", "network"),
     "scope" to enum("primary", "background", "local", "remote"),
     "stage" to enum("admission", "queued", "preparing", "dispatching", "awaiting-response", "verification", "complete", "foreground", "background"),
     "phase" to { it in phases },
@@ -62,6 +67,8 @@ internal object DiagnosticExportPolicy {
     "dispatchState" to enum("not_started", "unknown"), "effect" to enum("executed", "not_started", "unknown"),
     "verification" to enum("passed", "failed", "not_checked"), "outcome" to enum("success", "failure"),
     "durationMs" to { number(it, 86_400_000) }, "queueCount" to counts, "inFlight" to counts, "count" to counts, "generation" to { number(it) },
+    "transport" to enum("lan", "relay"), "fallbackReason" to enum("lan_timeout", "lan_failed", "relay_timeout", "relay_failed"),
+    "connectDurationMs" to { number(it, 86_400_000) }, "roundTripMs" to { number(it, 86_400_000) },
   ), setOf("sequence", "elapsedMs", "category", "code"))
   /** Only the result of our own system picker is accepted by the caller of this policy. */
   fun safeDestination(scheme: String?, authority: String?, query: String?, fragment: String?): Boolean =

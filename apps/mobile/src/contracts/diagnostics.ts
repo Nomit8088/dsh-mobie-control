@@ -1,13 +1,16 @@
 /** Local diagnostic data. No store/native result is ever serialized wholesale. */
-export const DIAGNOSTIC_SCHEMA_VERSION = 1 as const;
+import type { ConnectionDiagnostics } from "./host.ts";
+export const DIAGNOSTIC_SCHEMA_VERSION = 2 as const;
+export const DIAGNOSTIC_TRANSPORTS = ["lan", "relay"] as const;
+export const DIAGNOSTIC_FALLBACK_REASONS = ["lan_timeout", "lan_failed", "relay_timeout", "relay_failed"] as const;
 export const DIAGNOSTIC_MAX_BYTES = 128 * 1024;
 export const DIAGNOSTIC_EVENT_LIMIT = 200;
 export const DIAGNOSTIC_CATEGORIES = ["connection", "rpc", "control", "notification", "lifecycle", "diagnostics"] as const;
-export const DIAGNOSTIC_CODES = ["phase", "closed", "resync", "settled", "operation", "permission", "background", "start", "stop", "collect", "export"] as const;
+export const DIAGNOSTIC_CODES = ["phase", "closed", "resync", "settled", "operation", "permission", "background", "start", "stop", "collect", "export", "network"] as const;
 export const DIAGNOSTIC_STAGES = ["admission", "queued", "preparing", "dispatching", "awaiting-response", "verification", "complete", "foreground", "background"] as const;
 export const DIAGNOSTIC_PHASES = ["offline", "connecting", "authenticating", "recovering", "ready", "suspended", "revoked", "failed", "created", "waiting_permission", "authorized", "dispatched", "completed", "cancelled", "unknown", "running", "stopped", "waiting_authorization", "waiting_system_permission", "waiting_unlock", "waiting_confirmation", "waiting_continuation", "paused_user", "succeeded", "expired", "accepted", "waiting", "settled"] as const;
 export const DIAGNOSTIC_RESULT_CODES = ["ok", "timeout", "cancelled", "queue_full", "not_ready", "closed", "invalid", "remote_error", "unavailable", "failed"] as const;
-export interface DiagnosticEvent {
+export interface DiagnosticEvent extends ConnectionDiagnostics {
   sequence: number;
   elapsedMs: number;
   category: typeof DIAGNOSTIC_CATEGORIES[number];
@@ -27,7 +30,7 @@ export interface DiagnosticEvent {
   generation?: number;
 }
 export interface DiagnosticAppFacts { version?: string; buildVersionCode?: number; platform?: "android"; }
-export interface DiagnosticConnectionFacts {
+export interface DiagnosticConnectionFacts extends ConnectionDiagnostics {
   phase?: typeof DIAGNOSTIC_PHASES[number]; generation?: number;
   pairedCount?: number; readyCount?: number; pendingCount?: number;
 }
@@ -36,6 +39,8 @@ export interface DiagnosticSystemFacts {
   manufacturer?: "xiaomi" | "samsung" | "google" | "oppo" | "vivo" | "huawei" | "honor" | "oneplus" | "motorola" | "sony" | "other";
   lowRamDevice?: boolean; powerSaveMode?: boolean; deviceLocked?: boolean;
   backgroundRestricted?: boolean; batteryOptimizationIgnored?: boolean;
+  /** Missing callback/API/permission is unknown, never inferred as false. */
+  networkAvailable?: boolean; networkBlocked?: boolean;
 }
 export interface DiagnosticNotificationFacts {
   supported?: boolean; permissionGranted?: boolean; backgroundRunning?: boolean;
@@ -62,6 +67,9 @@ export interface DiagnosticBundle {
 export interface DiagnosticsSummary {
   bytes: number; eventCount: number; droppedEvents: number;
   availableSources: number; totalSources: number; degradedSources: number;
+  /** Sanitized collection-time snapshot for the preview, never a live connection promise. */
+  connection?: Readonly<DiagnosticConnectionFacts>;
+  network?: Readonly<Pick<DiagnosticSystemFacts, "networkAvailable" | "networkBlocked">>;
 }
 export interface DiagnosticsPreview { readonly json: string; readonly summary: Readonly<DiagnosticsSummary>; }
 export interface DiagnosticsAvailability { supported: boolean; reason: "ready" | "unavailable" | "timeout" | "error"; }

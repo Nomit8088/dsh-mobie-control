@@ -81,7 +81,7 @@ import type {
   ListSessionsOptions,
   UploadAttachmentInput,
 } from "../contracts/client.ts";
-import { hostHasGateway, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
+import { hostHasGateway, type ConnectionDiagnostics, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
 import { createConnection, ProtocolConnection } from "./connection.ts";
 import {
   ClientProtocolError,
@@ -213,6 +213,7 @@ export class AppClientImpl implements AppClient {
 
   private currentHostValue: HostBinding | null = null;
   private phaseValue: ConnectionPhase = { kind: "offline" };
+  private connectionDiagnosticsValue: Readonly<ConnectionDiagnostics> = Object.freeze({});
   private connection: ProtocolConnection | null = null;
   private connectionToken = 0;
   /** Bootstrap owns the adapter; model arguments never supply the caller identity. */
@@ -287,6 +288,15 @@ export class AppClientImpl implements AppClient {
 
   get phase(): ConnectionPhase {
     return this.phaseValue;
+  }
+
+  get connectionDiagnostics(): Readonly<ConnectionDiagnostics> {
+    return this.connectionDiagnosticsValue;
+  }
+
+  private setConnectionDiagnostics(value: ConnectionDiagnostics): void {
+    this.connectionDiagnosticsValue = Object.freeze({ ...value });
+    this.emit(() => this.events.onConnectionDiagnostic?.(this.connectionDiagnosticsValue));
   }
 
   get reconnecting(): boolean {
@@ -447,6 +457,7 @@ export class AppClientImpl implements AppClient {
     this.deviceExecutor?.cancelAll?.();
     this.connection = null;
     this.connectionToken += 1;
+    this.setConnectionDiagnostics({});
     this.clearReconnectTimer();
     this.clearOutboxRetryTimer();
     this.recoverySnapshots.clear();
@@ -655,10 +666,11 @@ export class AppClientImpl implements AppClient {
     // One awaited read per host per process (then cached); it is what saves ~10s.
     await this.loadTransportMemory(host.hostId);
     const primary = this.chooseTransport(host);
+    const startedAt = this.now();
     const canRelay = hostHasGateway(host);
     try {
       try {
-        return await this.dial(token, mode, host, primary);
+        return await this.dial(token, mode, host, primary, startedAt);
       } catch (error) {
         const normalized = this.normalizeError(error, this.connection?.closeInfo);
         if (token !== this.connectionToken) throw normalized;
@@ -681,7 +693,10 @@ export class AppClientImpl implements AppClient {
         if (fallback !== undefined && this.isRetryableNetworkError(normalized)) {
           this.log(primary + " connect failed, trying " + fallback);
           try {
-            return await this.dial(token, mode, host, fallback);
+            return await this.dial(token, mode, host, fallback, startedAt,
+              primary === "lan"
+                ? normalized.code.includes("timeout") ? "lan_timeout" : "lan_failed"
+                : normalized.code.includes("timeout") ? "relay_timeout" : "relay_failed");
           } catch (relayError) {
             const relayNorm = this.normalizeError(relayError, this.connection?.closeInfo);
             if (token !== this.connectionToken) throw relayNorm;
@@ -704,6 +719,8 @@ export class AppClientImpl implements AppClient {
     mode: "initial" | "reconnect",
     host: HostBinding,
     transportKind: "lan" | "relay",
+    startedAt: number,
+    fallbackReason?: ConnectionDiagnostics["fallbackReason"],
   ): Promise<HelloOkFrame> {
     let relayParams: { gatewayUrl: string; gatewayPin: string; sessionToken: string } | undefined;
     if (transportKind === "relay") {
@@ -726,6 +743,9 @@ export class AppClientImpl implements AppClient {
       transportKind,
       ...(relayParams === undefined ? {} : { relayParams }),
       callbacks: {
+        onRoundTrip: (roundTripMs) => this.forward(connection, () => {
+          this.setConnectionDiagnostics({ ...this.connectionDiagnosticsValue, roundTripMs });
+        }),
         onRpcDiagnostic: (value) => this.forward(connection, () => this.events.onRpcDiagnostic?.(value)),
         onNotification: (frame) => this.forward(connection, () => this.events.onNotification?.(frame)),
         onEvent: (frame) => this.handleEvent(connection, frame),
@@ -764,6 +784,10 @@ export class AppClientImpl implements AppClient {
         connection.close();
         throw new ClientProtocolError("protocol/superseded", "连接尝试已被新的连接取代", { retryable: false });
       }
+      const elapsed = this.now() - startedAt;
+      this.setConnectionDiagnostics({ transport: transportKind,
+        ...(Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 86_400_000 ? { connectDurationMs: Math.floor(elapsed) } : {}),
+        ...(fallbackReason ? { fallbackReason } : {}) });
       this.reconnectAttempt = 0;
       this.reconnectingValue = false;
       this.lastTransportByHost.set(host.hostId, transportKind);
@@ -855,6 +879,7 @@ export class AppClientImpl implements AppClient {
     this.endControlConnection(connection);
     this.deviceExecutor?.cancelAll?.();
     this.connection = null;
+    this.setConnectionDiagnostics({});
     this.attemptInFlight = false;
     this.log("connection closed: code=" + String(info.code) + " reason=" + info.reason);
     // `onBindingRevoked` already moved the client into a terminal phase; the

@@ -134,15 +134,19 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 远端 DSH 聊天仍逐帧交给 reducer 校验 revision、index 和持久事件；仅正常 assistant chunk 的界面状态采用约 32 ms 固定窗口合并，窗口内发布最新完整文本。开始、结束、持久事件、错误及重同步立即发布并清除旧的待发布状态。切换电脑、绑定、会话、连接代次或销毁 store 后，旧定时器不能回写新界面。调度器见 [stream-publisher](../../apps/mobile/src/store/stream-publisher.ts)，接线位于 [store](../../apps/mobile/src/store/store.ts)。此策略减少展示发布次数，不宣称真机帧率或耗电已测量改善。
 
+[历史行缓存](../../apps/mobile/src/chat/rows-cache.ts)按当前电脑、绑定、会话、连接 generation 和 hostBootId 保留一个投影窗口；immutable `items` 引用未变时只投影临时前缀，不读取历史。结构更新后完整投影并按所有展示输入的引用复用原行和工具组，翻页、压缩替换和重同步依现有 reducer 更新使缓存失效。临时前缀变化仍复制最终 FlatList 数组，不能宣称整次更新 O(1)；真机帧率/内存另验。
+
 [ProtocolConnection](../../apps/mobile/src/protocol/connection.ts) 继续遵守服务端 `maxInFlight`，另设客户端本地 `maxQueuedRequests`，默认 64、可设为 0 禁止等待排队；该值不是新增的线协议字段。`rpc(method, args, timeoutMs?, { signal? })` 的总时限从调用入口计算，包含等待槽位、请求 ID 准备、派发和等待响应。排队满、取消、超时及连接关闭均清理等待者、计时器和槽位；迟到的异步准备不能再派发。取消只结束本地等待，不撤销已经发往电脑的操作。
 
 本地失败通过 `RpcLocalError` 保留 `ClientProtocolError` 兼容，并在 `details` 标明 `dispatchState`（`not_started` / `unknown`）和 `stage`；派发前失败与派发后结果未知分别处理。具体错误码及重试边界见[协议 §4.2](../shared/protocol.md#42-rpc-帧)，不因队列满或本地取消重连，也不把超时当作副作用未发生。
 
 ## 本地诊断与 ROM 向导
 
-[诊断契约](../../apps/mobile/src/contracts/diagnostics.ts)与[纯运行时](../../apps/mobile/src/diagnostics/runtime.ts)使用固定枚举和标量白名单，事件环最多 200 条、JSON 最多 128 KiB。各来源独立超时、失败降级，对挂起来源保持单个在途读取；[接线适配器](../../apps/mobile/src/native/diagnostics-integration.ts)只投影连接/通知/任务计数，不传入原始帧、控制结果、输入或历史。RPC 增加仅限 App 本地的诊断回调，不改变线协议；回调异常不能影响结算。销毁 store 会清理订阅和诊断事件。
+[诊断契约](../../apps/mobile/src/contracts/diagnostics.ts)与[纯运行时](../../apps/mobile/src/diagnostics/runtime.ts)使用固定枚举和标量白名单，事件环最多 200 条、JSON 最多 128 KiB。各来源独立超时、失败降级，对挂起来源保持单个在途读取；[接线适配器](../../apps/mobile/src/native/diagnostics-integration.ts)只投影连接/通知/任务计数及受限网络元数据，不传入原始帧、控制结果、输入或历史。RPC 增加仅限 App 本地的诊断回调，不改变线协议；回调异常不能影响结算。销毁 store 会清理订阅和诊断事件。
 
-[原生导出](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DiagnosticExporter.kt)再次校验固定 schema，重新编码后才通过 `ACTION_CREATE_DOCUMENT` 写到用户选择的单个 document URI；不创建内部缓存、不保存 URI 授权、不返回路径、不上传。旧 APK 缺少可选原生方法时可查看诊断摘要，但不能假定导出可用。
+连接快照仅在有效认证连接上发布路径和耗时，断线/切换清空，过期连接回调不能更新新连接。连接耗时覆盖首选拨号至回退后的认证握手，排除会话恢复；应用往返仅采集已有心跳的匹配 pong，不发送额外探测。原生[网络读数](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusNetworkStatus.kt)按模块生命周期注册/注销默认网络回调，API 29+ 的本应用阻断读数由实际回调提供；只输出布尔值，未知省略，不推断 ROM 开关原因、不改变重连策略。预览是采集时快照，心跳往返包含电脑处理时间。
+
+[原生导出](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DiagnosticExporter.kt)再次校验固定 schema 2，重新编码后才通过 `ACTION_CREATE_DOCUMENT` 写到用户选择的单个 document URI；不创建内部缓存、不保存 URI 授权、不返回路径、不上传。旧 APK 缺少可选原生方法时可查看诊断摘要，但不能假定导出可用。
 
 后台向导复用[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)，系统读数和厂商手动核对项分开；厂商元数据不可读不影响系统状态刷新。小米私有设置入口只尝试固定组件，先检查可解析、导出、启用及访问权限，失败回退。manifest 仅增加两个明确的小米设置包查询，不申请广泛应用可见性。向导与系统保存选择器均需新 APK，目标 HyperOS/其他 ROM 的跳转、返回和取消必须设备验收。
 

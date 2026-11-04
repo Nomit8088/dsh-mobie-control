@@ -46,7 +46,7 @@ import type {
 } from "@dsh-mobile/protocol";
 import type { AttachmentLimits } from "../attachments/types.ts";
 import type { DeviceCrypto } from "./crypto.ts";
-import type { ConnectionPhase, HostBinding } from "./host.ts";
+import type { ConnectionDiagnostics, ConnectionPhase, HostBinding } from "./host.ts";
 import type { KeyValueStore } from "./storage.ts";
 import type { PinnedHttpResponse, PinnedRequestOptions, PinnedTransport, TlsInfo } from "./transport.ts";
 
@@ -98,6 +98,7 @@ export interface RpcDiagnostic {
 }
 
 export interface ClientEvents {
+  onConnectionDiagnostic?(value: Readonly<ConnectionDiagnostics>): void;
   /** Local metadata only. Observation must never alter RPC settlement. */
   onRpcDiagnostic?(value: RpcDiagnostic): void;
   onPhase(phase: ConnectionPhase): void;
@@ -205,6 +206,7 @@ export interface AppClient {
   /** Current host binding, or null when nothing is selected. */
   readonly currentHost: HostBinding | null;
   readonly phase: ConnectionPhase;
+  readonly connectionDiagnostics?: Readonly<ConnectionDiagnostics>;
   readonly capabilities?: string[];
   /**
    * Attachment limits from `hello_ok.limits` (protocol §5.10.1); local

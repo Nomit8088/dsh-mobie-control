@@ -107,6 +107,11 @@ export function createDiagnosticsRuntime(options: DiagnosticsRuntimeOptions = {}
         const preview: DiagnosticsPreview = Object.freeze({ json, summary: Object.freeze({
           bytes: utf8Bytes(json), eventCount: bundle.events.length, droppedEvents: bundle.droppedEvents,
           availableSources, totalSources: SOURCES.length, degradedSources: SOURCES.length - availableSources,
+          connection: Object.freeze({ ...bundle.facts.connection }),
+          network: Object.freeze({
+            ...(bundle.facts.system.networkAvailable === undefined ? {} : { networkAvailable: bundle.facts.system.networkAvailable }),
+            ...(bundle.facts.system.networkBlocked === undefined ? {} : { networkBlocked: bundle.facts.system.networkBlocked }),
+          }),
         }) });
         if (!disposed) approved.set(preview, json);
         return preview;

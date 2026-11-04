@@ -48,6 +48,16 @@ export function hostHasGateway(host: Pick<HostBinding, "gatewayUrl" | "gatewayPi
   );
 }
 
+/** Observed facts for the current connection only; absent measurements remain unknown. */
+export interface ConnectionDiagnostics {
+  transport?: "lan" | "relay";
+  /** Local dial start through authenticated hello, including a failed first route. */
+  connectDurationMs?: number;
+  /** Application heartbeat round trip; includes peer scheduling, not a network-only ping. */
+  roundTripMs?: number;
+  fallbackReason?: "lan_timeout" | "lan_failed" | "relay_timeout" | "relay_failed";
+}
+
 /** Connection lifecycle as surfaced to the UI. */
 export type ConnectionPhase =
   | { kind: "offline" }
