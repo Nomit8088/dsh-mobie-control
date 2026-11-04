@@ -856,7 +856,15 @@ export class ProtocolConnection {
 
   private async beginE2ee(frame: HelloOkFrame): Promise<void> {
     if (this.state !== "handshaking") return;
-    const ephemeral = createE2eeEphemeral();
+    const { e2eeEphemeralSeed } = await import("./e2ee-random.ts");
+    const seed = await e2eeEphemeralSeed();
+    let ephemeral;
+    try {
+      if (this.state !== "handshaking") return;
+      ephemeral = createE2eeEphemeral(seed);
+    } finally {
+      seed?.fill(0);
+    }
     this.e2eeClientKey = ephemeral;
     this.e2eePending = true;
     const transcript = e2eeHelloTranscript(this.e2eeContext(frame), ephemeral.publicKey);

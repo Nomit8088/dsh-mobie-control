@@ -330,10 +330,9 @@ export declare function fitSnapshotToBudget(subId: string, snapshot: SessionSnap
 /**
  * Fit a `session/history` page under the frame budget.
  *
- * Paging walks backwards from `beforeSeq`, so the records the caller cares about
- * are the OLDEST in the page — the opposite of a snapshot, whose tail is
- * authoritative. When the page is too big, drop from the NEW end and report
- * `hasMore` so the phone keeps moving backwards instead of stalling.
+ * Paging walks backwards from `beforeSeq`. Keep the newest contiguous suffix
+ * adjacent to that boundary: the phone uses the minimum returned seq as its next
+ * `beforeSeq`, so dropping the newer end would permanently skip those records.
  */
 export declare function fitPageToBudget(records: SessionRecord[], budget: number): SessionRecord[];
 export declare class SessionService {
@@ -356,8 +355,8 @@ export declare class SessionService {
     /**
      * Byte budget for any bridge→phone payload that must stay inside one frame.
      *
-     * A little under `maxFrameBytes` so the envelope/id overhead can never push a
-     * fitted payload back over the transport's own limit.
+     * Reserve the seal envelope, AEAD tag and base64 expansion even for peers
+     * without E2EE, then leave room for response/id overhead.
      */
     private get frameBudgetBytes();
     /**

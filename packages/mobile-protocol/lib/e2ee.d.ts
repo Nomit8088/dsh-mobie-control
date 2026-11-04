@@ -1,6 +1,10 @@
 export declare const E2EE_COUNTER_MAX = 4294967295;
 /** Raw device payload that still seals under the 256 KiB phone-to-bridge limit. */
 export declare const E2EE_DEVICE_TOOL_RESULT_MAX_BYTES: number;
+/** Wire bytes including the AEAD tag, unpadded base64url and seal envelope. */
+export declare function e2eeSealedFrameBytes(plaintextBytes: number, counter?: number): number;
+/** Plaintext ceiling that remains sendable even at the largest valid counter. */
+export declare function e2eePlaintextBudget(maxFrameBytes: number): number;
 export interface E2eeContext {
     hostId: string;
     deviceId: string;
@@ -27,7 +31,7 @@ export interface E2eeAccept {
 }
 export declare function e2eeHelloTranscript(ctx: E2eeContext, clientEk: string): string;
 export declare function e2eeAcceptTranscript(ctx: E2eeContext, clientEk: string, serverEk: string): string;
-export declare function createE2eeEphemeral(): E2eeEphemeral;
+export declare function createE2eeEphemeral(seed?: Uint8Array): E2eeEphemeral;
 export declare function readE2eeHello(value: unknown): E2eeHello | undefined;
 export declare function readE2eeAccept(value: unknown): E2eeAccept | undefined;
 export declare class E2eeSession {

@@ -179,6 +179,21 @@ export class DeliverableCache {
   }
 }
 
+/**
+ * Rename the finished part only after the move settles. Reading `size` first
+ * observes the previous file or zero and rejects a complete download.
+ */
+export async function promoteCachedPart(
+  part: { exists: boolean; move(target: unknown, options: { overwrite: boolean }): Promise<void> | void },
+  target: { size: number | null | undefined },
+): Promise<number> {
+  if (!part.exists) throw new Error("deliverable part vanished before promote");
+  await part.move(target, { overwrite: true });
+  const bytes = target.size ?? 0;
+  if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error("cached deliverable size is invalid");
+  return bytes;
+}
+
 export function extensionOf(name: string): string {
   const dot = name.lastIndexOf(".");
   return dot <= 0 ? "" : name.slice(dot + 1).toLowerCase();

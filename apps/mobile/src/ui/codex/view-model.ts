@@ -101,7 +101,12 @@ export function hostConnectionCard(
         actionLabel: "立即重连",
       };
     case "fatal":
-      return { title: `连接失败 · ${name}`, description: "请检查电脑上的 DSH、桥接插件和网络连接后重试。", busy: false, actionLabel: "重试连接" };
+      return {
+        title: `连接失败 · ${name}`,
+        description: phase.message.length > 0 ? phase.message : "请检查电脑上的 DSH、桥接插件和网络连接后重试。",
+        busy: false,
+        actionLabel: "重试连接",
+      };
     case "offline":
       return { title: `未连接 · ${name}`, description: "连接这台电脑后，即可查看它的会话。", busy: false, actionLabel: "连接电脑" };
   }
@@ -116,6 +121,14 @@ export function hostConnectionCard(
  * by title only. Matching the session id keeps an untitled but existing session
  * findable by its id.
  */
+/** Button under the connection card. Revoked hosts keep the pairing action instead. */
+export function connectionHoldAction(phase: ConnectionPhase, revoked = false): "stop" | "reconnect" | null {
+  if (revoked || phase.kind === "revoked" || phase.kind === "ready") return null;
+  if (phase.kind === "connecting" || phase.kind === "handshaking" || phase.kind === "reconnecting") return "stop";
+  if (phase.kind === "offline" || phase.kind === "fatal") return "reconnect";
+  return null;
+}
+
 export function filterSessions(sessions: ReadonlyArray<SessionSummary>, query: string): SessionSummary[] {
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return [...sessions];

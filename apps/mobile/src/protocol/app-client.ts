@@ -109,6 +109,8 @@ const PENDING_SEND_TIMEOUT_MS = 120_000;
 const MAX_RECOVERY_BUFFERED_EVENTS = 500;
 const OUTBOX_RETRY_BASE_MS = 3000;
 const MAX_OUTBOX_RETRIES = 5;
+/** Consecutive failed dials before automatic reconnect stops. A later success starts the count again. */
+const MAX_CONNECT_FAILURES = 5;
 
 function unrefTimer(handle: TimerHandle): void {
   const candidate = handle as unknown as { unref?: () => void };
@@ -489,8 +491,20 @@ export class AppClientImpl implements AppClient {
       this.setPhase({ kind: "offline" });
       return;
     }
-    this.reconnectingValue = true;
     this.reconnectAttempt += 1;
+    if (this.reconnectAttempt >= MAX_CONNECT_FAILURES) {
+      this.stopped = true;
+      this.reconnectingValue = false;
+      this.clearReconnectTimer();
+      this.setPhase({
+        kind: "fatal",
+        code: "auth/attempt-limit",
+        message: "认证已连续失败 5 次，已停止自动重试。",
+      });
+      this.log("reconnect stopped after " + String(this.reconnectAttempt) + " failures");
+      return;
+    }
+    this.reconnectingValue = true;
     const delay = computeBackoffDelay(this.reconnectAttempt, this.backoffMinMs, this.backoffMaxMs);
     this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(() => {

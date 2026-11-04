@@ -162,9 +162,9 @@ test("a history page inside the budget is returned unchanged", () => {
   );
 });
 
-test("an oversized history page keeps the OLDEST records, unlike a snapshot", () => {
-  // Paging walks backwards from beforeSeq, so the leading (oldest) end is the
-  // part the caller asked for. Dropping it would stall the back-scroll.
+test("an oversized history page keeps the newest records adjacent to beforeSeq", () => {
+  // The next page starts before the minimum returned seq. Keeping the oldest
+  // prefix here would skip the discarded newer records permanently.
   const records = [];
   for (let seq = 100; seq < 400; seq += 1) records.push(record(seq, "assistant/message", { text: "h".repeat(9_000) }));
   const before = pageBytes(records);
@@ -174,11 +174,11 @@ test("an oversized history page keeps the OLDEST records, unlike a snapshot", ()
   const fitted = fitPageToBudget(records, budget);
 
   assert.ok(pageBytes(fitted) <= budget, `history page must fit the budget: ${pageBytes(fitted)} > ${budget}`);
-  assert.equal(fitted[0].event.seq, 100, "the oldest record must be kept so the back-scroll continues");
+  assert.equal(fitted.at(-1).event.seq, 399, "the newest record must remain adjacent to the current reading window");
   for (let i = 1; i < fitted.length; i += 1) {
     assert.equal(fitted[i].event.seq, fitted[i - 1].event.seq + 1, "kept page must stay contiguous");
   }
-  assert.ok(fitted.length < records.length, "the newer tail is what gets dropped");
+  assert.ok(fitted.length < records.length, "the older prefix is available on the next page");
 });
 
 test("an oversized history page reports hasMore through SessionService.page", async () => {
@@ -204,6 +204,26 @@ test("an oversized history page reports hasMore through SessionService.page", as
   assert.ok(pageBytes(page.records) <= MIB, "the bridge must not emit an unsendable history page");
   assert.ok(page.records.length < big.length, "some records were trimmed");
   assert.equal(page.hasMore, true, "trimming a page must advertise that more exists, or back-scroll stalls");
+});
+
+test("repeated budgeted history pages recover every record without gaps", async (t) => {
+  const { SessionService } = await import("../src/sessions.ts");
+  const records = Array.from({ length: 100 }, (_, index) => record(index + 1, "assistant/message", { text: "x".repeat(9000) }));
+  const service = new SessionService({
+    page: async ({ beforeSeq }) => ({ records: records.filter((row) => row.event.seq < beforeSeq), hasMore: false }),
+  }, { maxFrameBytes: 64 * 1024 });
+  t.after(() => service.dispose());
+  const recovered = [];
+  let beforeSeq = 101;
+  for (let attempts = 0; attempts < records.length; attempts += 1) {
+    const page = await service.page({ sessionId: "s1", throughSeq: 100, beforeSeq });
+    assert.ok(page.records.length > 0);
+    assert.equal(page.records.at(-1).event.seq, beforeSeq - 1);
+    recovered.unshift(...page.records.map((row) => row.event.seq));
+    beforeSeq = page.records[0].event.seq;
+    if (!page.hasMore) break;
+  }
+  assert.deepEqual(recovered, records.map((row) => row.event.seq));
 });
 
 // ---------------------------------------------------------------------------

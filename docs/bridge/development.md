@@ -44,7 +44,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 | `dataDir` | `$DSH_HOME/mobile-bridge`；未设置 DSH_HOME 时按用户 DSH 目录派生 |
 | `pairTtlMs` | 默认 60 秒，一次性配对码有效期 |
 | `maxMessages` | 默认 50，订阅/历史消息窗口 |
-| `outboundMaxBytes` | 默认 1 MiB，单帧预算 |
+| `outboundMaxBytes` | 默认 1 MiB，最终出站帧上限；启用 E2EE 时包含加密封装 |
 | `snapshotMaxBytes` | 默认 192 KiB，打开会话的首屏预算，旧历史可分页读取 |
 | `defaultWorkspacePath` / `ensureDefaultWorkspace` | 新会话默认目录；默认不自动创建缺失目录 |
 | `gatewayEnabled` | 默认 `false`；启用电脑主动出站 uplink |
@@ -64,6 +64,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 - 历史图片经 [SessionAttachmentService](../../packages/dsh-mobile-bridge/src/session-attachment.ts) 适配实际 `sessionController.attachment`，只接收持久图片引用，不给手机新增磁盘路径 API。宿主一次返回整图，bridge 校验完整性后做受限窗口和连接/会话隔离的短时缓存；字段、限额与内存边界见[协议 §5.10.5](../shared/protocol.md#5105-历史消息图片读取可选-sessionattachment)。定向测试为 `node --test packages/mobile-protocol/test/session-attachment.test.mjs packages/dsh-mobile-bridge/test/session-attachment.test.mjs`；普通测试不重启已安装 DSH，也不能代替真实图片与断线场景验收。
 - 配对页缺失：先查插件加载、engines、构建产物及宿主 Web 服务；本机 admin 端口占用不应让同源 GUI 入口一起消失。
 - 可选 `e2ee/v1` 由 [transport](../../packages/dsh-mobile-bridge/src/transport.ts) 在双方 hello 都声明后强制握手；缺任一方保持明文，失败不降级。Gateway 仍能看到外层路由、长度和身份。
+- 打开会话正常、加载更早历史却断连并报 `protocol/bad-frame / e2ee open failed`：旧版历史预算只计算明文，可能在加密膨胀后超限；若先加密再拒发，还会令随后错误帧的计数器跳号。当前 [SessionService](../../packages/dsh-mobile-bridge/src/sessions.ts) 预留加密开销，[transport](../../packages/dsh-mobile-bridge/src/transport.ts) 在加密前检查限额；历史裁剪保留紧邻 `beforeSeq` 的最新连续后缀，确保继续翻页不漏记录。预算与错误语义见[协议 §5.7.1](../shared/protocol.md#571-快照与分页的字节预算协议定义)。定向回归为 `node --test packages/mobile-protocol/test/e2ee.test.mjs packages/dsh-mobile-bridge/test/e2ee-history.test.mjs packages/dsh-mobile-bridge/test/snapshot-budget.test.mjs`，使用真实鉴权和加密、受控 socket，不代替已安装宿主及手机验收。
 - 手机连接失败：核对二维码地址、LAN 可达性、端口和 SPKI pin；公网中继另查 Gateway 主机在线状态及授权同步。加密握手失败会关闭连接，不会退回明文。
 - 页面有入口但调用不可用：核对实际 capability、宿主可选服务和双方版本；队列、工作区及设备控制均有条件启用。
 - 修改源码未生效：检查加载的插件路径及 `lib` 是否已重建，并重启对应 profile。

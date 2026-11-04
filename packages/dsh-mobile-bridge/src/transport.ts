@@ -40,6 +40,7 @@ import {
   CAP_DEVICE_CONTROL_V2,
   CAP_E2EE_V1,
   E2eeSession,
+  e2eeSealedFrameBytes,
   b64urlDecode,
   createE2eeEphemeral,
   e2eeAcceptTranscript,
@@ -414,6 +415,23 @@ export class MobileConnection {
 
   private sendText(text: string, allowPlain: boolean): boolean {
     if (this.e2eeRequired && this.e2ee === undefined && !allowPlain) return false;
+    if (this.socket.readyState !== RealWebSocket.OPEN) return false;
+    const plaintextBytes = frameByteLength(text);
+    const wireBytes = this.e2ee === undefined ? plaintextBytes : e2eeSealedFrameBytes(plaintextBytes);
+    // Reject before sealing: a seal consumes a counter, and an unsent seal would
+    // make the following error frame undecryptable at the peer.
+    if (wireBytes > this.transport.maxFrameBytes) {
+      // A frame that is simply too big is a deterministic failure: reconnecting
+      // and re-subscribing would rebuild the very same payload, so this must NOT
+      // masquerade as retryable backpressure (4006) or the phone loops forever.
+      this.transport.log("warn", "outbound frame exceeds maxFrameBytes; closing connection for resync");
+      this.closeWithError(new BridgeError("transport/frame-too-large", "outbound frame exceeds maxFrameBytes"));
+      return false;
+    }
+    if (this.pendingFrames >= OUTBOUND_BUFFER_MAX_FRAMES || (this.socket.bufferedAmount ?? 0) > OUTBOUND_BUFFER_MAX_BYTES) {
+      this.closeWithError(new BridgeError("transport/backpressure"));
+      return false;
+    }
     if (this.e2ee !== undefined) {
       try {
         text = this.e2ee.seal(text);
@@ -422,21 +440,7 @@ export class MobileConnection {
         return false;
       }
     }
-    if (this.socket.readyState !== RealWebSocket.OPEN) return false;
-    if (frameByteLength(text) > this.transport.maxFrameBytes) {
-      // A frame that is simply too big is a deterministic failure: reconnecting
-      // and re-subscribing would rebuild the very same payload, so this must NOT
-      // masquerade as retryable backpressure (4006) or the phone loops forever.
-      this.transport.log("warn", "outbound frame exceeds maxFrameBytes; closing connection for resync");
-      this.closeWithError(new BridgeError("transport/frame-too-large", "outbound frame exceeds maxFrameBytes"));
-      return false;
-    }
     this.pendingFrames += 1;
-    if (this.pendingFrames > OUTBOUND_BUFFER_MAX_FRAMES || (this.socket.bufferedAmount ?? 0) > OUTBOUND_BUFFER_MAX_BYTES) {
-      this.pendingFrames -= 1;
-      this.closeWithError(new BridgeError("transport/backpressure"));
-      return false;
-    }
     this.socket.send(text, () => {
       this.pendingFrames = Math.max(0, this.pendingFrames - 1);
     });

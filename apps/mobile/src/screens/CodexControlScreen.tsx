@@ -97,6 +97,7 @@ import {
   emptySessionCopy,
   sessionCountLabel,
   filterSessions,
+  connectionHoldAction,
   hostConnectionCard,
   runningSummary,
   shortDir,
@@ -267,6 +268,7 @@ export function CodexControlScreen() {
     revoked: activeHost.revoked,
     revokedReason: activeHost.revokedReason,
   });
+  const connectionHold = activeHost === undefined ? null : connectionHoldAction(phase, activeHost.revoked);
 
   const chips: DeviceChip[] = useMemo(
     () =>
@@ -887,7 +889,7 @@ export function CodexControlScreen() {
                     </Text>
                   </View>
                 </View>
-                {connectionCard.actionLabel === undefined ? null : (
+                {connectionCard.actionLabel === undefined || (connectionHold !== null && phase.kind !== "reconnecting") ? null : (
                   <ActionButton
                     label={connectionCard.actionLabel}
                     onPress={() => activeHost.revoked || phase.kind === "revoked" ? startPairingFlow() : void connectCurrentHost()}
@@ -899,6 +901,13 @@ export function CodexControlScreen() {
                 <Text style={text(metrics.font.header, { weight: "500", color: colors.text })}>选择一台电脑</Text>
                 <Hint>{visibleHosts.length === 0 ? "在电脑管理中选择要显示的电脑，或从管理页连接。" : "点击上方电脑名称，连接后查看该电脑的会话。"}</Hint>
               </Card>
+            )}
+            {connectionHold === null ? null : (
+              <ActionButton
+                label={connectionHold === "stop" ? "终止连接" : "重新连接"}
+                variant={connectionHold === "stop" ? "secondary" : "primary"}
+                onPress={() => void (connectionHold === "stop" ? disconnect() : connectCurrentHost())}
+              />
             )}
             <Hint>请确认电脑上的 DSH 与桥接插件已启动，且局域网或公网远程连接可用。</Hint>
           </View>

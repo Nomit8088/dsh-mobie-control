@@ -12,6 +12,20 @@ export const E2EE_COUNTER_MAX = 0xffff_ffff;
 /** Raw device payload that still seals under the 256 KiB phone-to-bridge limit. */
 export const E2EE_DEVICE_TOOL_RESULT_MAX_BYTES = 128 * 1024;
 
+function sealEnvelopeBytes(counter: number): number {
+  return JSON.stringify({ t: "seal", n: counter, d: "s2c", c: "" }).length;
+}
+
+/** Wire bytes including the AEAD tag, unpadded base64url and seal envelope. */
+export function e2eeSealedFrameBytes(plaintextBytes: number, counter = E2EE_COUNTER_MAX): number {
+  return sealEnvelopeBytes(counter) + Math.ceil((plaintextBytes + 16) * 4 / 3);
+}
+
+/** Plaintext ceiling that remains sendable even at the largest valid counter. */
+export function e2eePlaintextBudget(maxFrameBytes: number): number {
+  return Math.max(0, Math.floor((maxFrameBytes - sealEnvelopeBytes(E2EE_COUNTER_MAX)) * 3 / 4) - 16);
+}
+
 export interface E2eeContext {
   hostId: string;
   deviceId: string;
@@ -59,8 +73,12 @@ export function e2eeAcceptTranscript(ctx: E2eeContext, clientEk: string, serverE
   return "DSHMOBILE-E2EE-ACCEPT-V1\n" + contextFields(ctx) + field("clientEk", clientEk) + field("serverEk", serverEk);
 }
 
-export function createE2eeEphemeral(): E2eeEphemeral {
-  const secretKey = x25519.utils.randomSecretKey();
+export function createE2eeEphemeral(seed?: Uint8Array): E2eeEphemeral {
+  // A caller-supplied seed skips noble's crypto.getRandomValues. Hermes does not
+  // provide that WebCrypto entry, and the phone supplies expo-crypto bytes instead.
+  // Clamping happens inside getPublicKey, same as randomSecretKey(seed).
+  const secretKey = seed === undefined ? x25519.utils.randomSecretKey() : seed.slice();
+  if (secretKey.length !== 32) throw new Error("e2ee seed must be 32 bytes");
   return { secretKey, publicKey: b64urlEncode(x25519.getPublicKey(secretKey)) };
 }
 

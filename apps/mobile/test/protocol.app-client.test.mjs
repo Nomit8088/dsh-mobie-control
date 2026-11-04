@@ -121,6 +121,22 @@ test("app-client: connectHost reaches ready, refreshSessions works and disconnec
   assert.equal(harness.transport.sockets.length, 1, "explicit disconnect must stop the reconnect loop");
 });
 
+test("app-client: five connect failures stop even when background reconnect is enabled", async () => {
+  const harness = await makeApp({ backoff: { minMs: 5, maxMs: 5 } });
+  harness.transport.openError = new Error("offline");
+  harness.client.setBackgroundEnabled(true);
+  await assert.rejects(() => harness.client.connectHost(harness.binding));
+  await waitUntil(() => harness.client.phase.kind === "fatal", 2_000, "attempt limit");
+  assert.equal(harness.client.phase.code, "auth/attempt-limit");
+  await sleep(40);
+  assert.equal(harness.client.phase.kind, "fatal");
+  assert.equal(harness.transport.sockets.length, 0);
+  harness.client.setForeground(false);
+  harness.client.setForeground(true);
+  await sleep(40);
+  assert.equal(harness.client.phase.kind, "fatal", "background or foreground resume must not bypass the stop");
+});
+
 test("app-client: reconnect runs the §6.6 recovery order and buffers the new snapshot", async () => {
   const harness = await makeApp();
   await harness.client.connectHost(harness.binding);

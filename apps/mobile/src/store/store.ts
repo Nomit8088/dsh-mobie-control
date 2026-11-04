@@ -1934,6 +1934,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           lastActiveAt: row.binding.hostId === hostId && phase.kind === "ready" ? now() : row.lastActiveAt,
         })),
       });
+      if (phase.kind === "fatal" && phase.code === "auth/attempt-limit" && hostId !== null) {
+        suspendedHosts.add(hostId);
+        void deps.notifications?.suspendHost(hostId).catch((error: unknown) => notificationFailure(error));
+        updateNotificationSnapshot();
+      }
       if (phase.kind === "ready") {
         revokeHandled = false;
         set({ lastClose: undefined, lastConnectError: undefined });
@@ -2711,7 +2716,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast("这台电脑的授权已被吊销，请重新配对", "warn");
           return;
         }
+        suspendedHosts.delete(hostId);
         const connected = await connectHostInternal(row.binding);
+        try { await deps.notifications?.resumeHost(hostId); }
+        catch (error) { notificationFailure(error); }
         if (connected) {
           await get().refreshSessions();
           await get().refreshWorkspaces();

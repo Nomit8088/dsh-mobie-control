@@ -1,6 +1,6 @@
 # Android App / Cetus
 
-状态：当前维护。源码包 `@dsh-mobile/mobile`，当前产品版本 0.5.4，Android versionCode 9。模块独立 tag 使用 `app/vX.Y.Z`；版本号不代表已发布记录。本轮签名构建、网关上传激活及公网完整下载校验已完成；不创建 tag，结果见[CHANGELOG](CHANGELOG.md)。[下载 0.5.4 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-9.apk)，[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。
+状态：当前维护。源码包 `@dsh-mobile/mobile`，当前产品版本 0.5.7，Android versionCode 12。模块独立 tag 使用 `app/vX.Y.Z`；本轮已签名构建并激活到网关，不创建 tag，结果见[CHANGELOG](CHANGELOG.md)。[下载 0.5.7 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-12.apk)，[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。
 
 - [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供编辑、取消排队与立即发送；任务卡保留状态清单，全部完成后默认收起，活动与队列共用紧凑入口；输入区最右侧常驻发送箭头，无内容时置灰，空输入时停止/命令保持独立。
 - [电脑管理](../../docs/app/usage.md#电脑管理)：长按手柄排序、控制快捷列表显示、点击行查看详情；首页与侧边栏同步顺序，隐藏保留配对和当前连接，偏好仅保存在本机。

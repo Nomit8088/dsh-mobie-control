@@ -981,11 +981,17 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 3. 若最新一条记录单独仍超限，才对其叶子做硬裁剪。
 4. 若连一条都放不下，返回空 `records` + `hasMore:true`，而不是一份会把连接打死的大帧。
 
-`session/history` 同样受限，但方向相反：翻页从 `beforeSeq` 往前，**保最旧、丢新端**，
-并置 `hasMore:true` 让回滚继续。否则「快照裁剪 + 翻页超限」会让恢复路径本身再次断开。
+`session/history` 同样受限：翻页从 `beforeSeq` 往前，保留**紧邻该边界的最新连续后缀**，
+裁掉更旧的记录并置 `hasMore:true`。手机以下一页的 `beforeSeq = 本页最小 seq` 继续向前补齐；
+若保留最旧前缀而丢掉新端，丢掉的记录会落在下一页边界之后，造成永久缺口。
 
-预算值取 `outboundMaxBytes`（默认 1 MiB），与传输层实际执行的上限同源，并在
-`hello_ok.limits.maxFrameBytes` 中如实下发。
+传输上限取 `outboundMaxBytes`（默认 1 MiB），并在 `hello_ok.limits.maxFrameBytes` 中下发；
+协商 `e2ee/v1` 时，上限作用于最终 `seal` 帧，包含 16 字节认证标签、无填充 base64url 和
+JSON 外壳。bridge 使用共享协议的反预算函数预留最大计数器外壳，再留出 5% 的业务响应封装余量；
+1 MiB 对应 786383 字节的加密前上限，快照与历史的帧预算再乘 0.95，首屏另受 `snapshotMaxBytes` 约束。
+同一 SessionService 对未启用 E2EE 的连接也使用该保守预算，可能返回较小窗口，翻页契约保持一致。
+传输层在加密前检查大小、连接状态和背压，避免对未发送的载荷消耗加密计数器；超限时仍可正确解密
+`transport/frame-too-large` 错误，而不是因计数器跳号误报 `protocol/bad-frame`。
 
 ### 5.8 工作区分类与筛选（P3）
 

@@ -7,10 +7,22 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.1.0 | `bridge/v0.1.0` |
-| Android App | `@dsh-mobile/mobile` | 0.5.4 / versionCode 9 | `app/v0.5.4` |
+| Android App | `@dsh-mobile/mobile` | 0.5.7 / versionCode 12 | `app/v0.5.7` |
 | Gateway | `@dsh-mobile/gateway` | 0.0.0 | `gateway/v0.0.0` |
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
+
+### 2026-11-03 App 0.5.7 / versionCode 12 发布状态
+
+本轮仅发布 App，bridge 仍为 0.1.0，Gateway 仍为 0.0.0。手机在 0.5.6 上打开交付物失败后重新构建 APK 并上传网关；不创建 tag、不推送 Git。签名 Release 构建、aapt2 版本核对、release 证书核对、离线清单自验及网关 stage/activate 已完成，网关由 0.5.6 / vc11 激活至 0.5.7 / vc12，旧 APK 保留，网关未重启。公网清单、完整 APK 下载摘要与字节数均与本地一致。产物记录在[App 变更记录](../apps/mobile/CHANGELOG.md)。[下载 0.5.7 / vc12 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-12.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。0.5.6 在缓存改名完成前读取了文件大小，因此提示 `cached deliverable byte count does not match download`。本轮只跑了交付物回归，没有安装到真机。
+
+### 2026-11-03 App 0.5.6 / versionCode 11 发布状态
+
+本轮仅发布 App，bridge 仍为 0.1.0，Gateway 仍为 0.0.0。用户授权修复加密握手后重新构建 APK 并上传网关；不创建 tag、不推送 Git。签名 Release 构建、aapt2 版本核对、release 证书核对、离线清单自验及网关 stage/activate 已完成，网关由 0.5.5 / vc10 激活至 0.5.6 / vc11，旧 APK 保留，网关未重启。公网清单、完整 APK 下载摘要与字节数均与本地一致。产物记录在[App 变更记录](../apps/mobile/CHANGELOG.md)。[下载 0.5.6 / vc11 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-11.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。0.5.5 在 Hermes 上生成加密临时密钥时缺少 `crypto.getRandomValues`，只会影响已声明 `e2ee/v1` 的电脑端；本版改为使用 `expo-crypto`。真机安装另做。
+
+### 2026-11-03 App 0.5.5 / versionCode 10 发布状态
+
+本轮仅发布 App，bridge 仍为 0.1.0，Gateway 仍为 0.0.0。用户授权构建 APK 并上传网关；不创建 tag、不推送 Git。签名 Release 构建、aapt2 版本核对、release 证书核对、离线清单自验及网关 stage/activate 已完成，网关由 0.5.4 / vc9 激活至 0.5.5 / vc10，旧 APK 保留，网关未重启。公网清单、完整 APK 下载摘要与字节数均与本地一致。产物记录在[App 变更记录](../apps/mobile/CHANGELOG.md)。[下载 0.5.5 / vc10 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-10.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。本版包含 vc9 之后尚未发布的草稿/阅读恢复/引用导出，以及只读工具卡片、通知预览隐藏和可选帧加密。旧 APK 不声明 `e2ee/v1`，已重启电脑端对旧客户端保持明文；卡片、预览隐藏和加密需要安装本 APK。真机安装与小米 15 验收另做。
 
 ### 2026-10-30 App 0.5.4 / versionCode 9 发布状态
 

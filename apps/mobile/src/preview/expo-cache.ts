@@ -11,7 +11,8 @@
 import { digestStringAsync, CryptoDigestAlgorithm, CryptoEncoding } from "expo-crypto";
 import { Directory, File, Paths } from "expo-file-system";
 import type { DeliverableCacheEntry, DeliverableCacheOps } from "./cache.ts";
-import { cacheFileName } from "./cache.ts";
+import { cacheFileName, promoteCachedPart } from "./cache.ts";
+import { encodeBase64 } from "./model.ts";
 
 const DIGEST_OPTIONS = { encoding: CryptoEncoding.HEX } as const;
 
@@ -30,8 +31,9 @@ export function createExpoCacheOps(): DeliverableCacheOps {
 
   return {
     async appendPart(key, chunk) {
-      // Chunks arrive in order, so append-mode writes never need a seek handle.
-      await partFile(key).write(chunk, { append: true });
+      // Android's typed-array write can return before every byte reaches disk.
+      // Base64 uses the byte-array writer, which writes the whole chunk.
+      await partFile(key).write(encodeBase64(chunk), { append: true, encoding: "base64" });
     },
     async discardPart(key) {
       const file = partFile(key);
@@ -40,9 +42,7 @@ export function createExpoCacheOps(): DeliverableCacheOps {
     async promote(key, ext) {
       const target = entryFile(key, ext);
       const part = partFile(key);
-      if (!part.exists) throw new Error("deliverable part vanished before promote");
-      part.move(target, { overwrite: true });
-      return target.size;
+      return await promoteCachedPart(part, target);
     },
     async readText(key, ext) {
       return await entryFile(key, ext).text();

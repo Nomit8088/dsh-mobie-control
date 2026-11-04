@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
+import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, e2eePlaintextBudget, } from "@dsh-mobile/protocol";
 function requestSignal(ms) {
     return AbortSignal.timeout(ms);
 }
@@ -452,10 +452,9 @@ export function fitSnapshotToBudget(subId, snapshot, budget, log) {
 /**
  * Fit a `session/history` page under the frame budget.
  *
- * Paging walks backwards from `beforeSeq`, so the records the caller cares about
- * are the OLDEST in the page — the opposite of a snapshot, whose tail is
- * authoritative. When the page is too big, drop from the NEW end and report
- * `hasMore` so the phone keeps moving backwards instead of stalling.
+ * Paging walks backwards from `beforeSeq`. Keep the newest contiguous suffix
+ * adjacent to that boundary: the phone uses the minimum returned seq as its next
+ * `beforeSeq`, so dropping the newer end would permanently skip those records.
  */
 export function fitPageToBudget(records, budget) {
     const sizeOf = (candidate) => byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value: { records: candidate, hasMore: true } });
@@ -469,14 +468,14 @@ export function fitPageToBudget(records, budget) {
     });
     if (sizeOf(clipped) <= budget)
         return clipped;
-    // Keep the leading (oldest) run that fits.
-    let end = 1;
-    while (end < clipped.length && sizeOf(clipped.slice(0, end + 1)) <= budget)
-        end += 1;
-    const kept = clipped.slice(0, end);
+    // Keep the trailing (newest) run that fits, in ascending sequence order.
+    let start = clipped.length - 1;
+    while (start > 0 && sizeOf(clipped.slice(start - 1)) <= budget)
+        start -= 1;
+    const kept = clipped.slice(start);
     if (sizeOf(kept) <= budget)
         return kept;
-    // Even the oldest record alone is too large: clip it hard.
+    // Even the newest record alone is too large: clip it hard.
     const room = Math.max(1, budget - sizeOf([]));
     return [clipRecordTo(kept[0], room, byteLength(kept[0]))];
 }
@@ -513,12 +512,12 @@ export class SessionService {
     /**
      * Byte budget for any bridge→phone payload that must stay inside one frame.
      *
-     * A little under `maxFrameBytes` so the envelope/id overhead can never push a
-     * fitted payload back over the transport's own limit.
+     * Reserve the seal envelope, AEAD tag and base64 expansion even for peers
+     * without E2EE, then leave room for response/id overhead.
      */
     get frameBudgetBytes() {
         const limit = this.options.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;
-        return Math.max(16 * 1024, Math.floor(limit * 0.95));
+        return Math.floor(e2eePlaintextBudget(limit) * 0.95);
     }
     /**
      * Byte budget for the OPENING `session/subscribe` snapshot.

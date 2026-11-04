@@ -15,6 +15,7 @@ import {
   composerPlaceholder,
   emptySessionCopy,
   filterSessions,
+  connectionHoldAction,
   hostConnectionCard,
   runningSummary,
   shortDir,
@@ -93,6 +94,12 @@ test("one connection card separates active progress from retry actions", () => {
     assert.ok(card.actionLabel);
   }
   assert.equal(hostConnectionCard({ kind: "handshaking" }, host).title, "正在认证 · DAISY");
+  assert.equal(hostConnectionCard({ kind: "fatal", code: "auth/attempt-limit", message: "认证已连续失败 5 次，已停止自动重试。" }, host).description, "认证已连续失败 5 次，已停止自动重试。");
+  assert.equal(connectionHoldAction({ kind: "handshaking" }), "stop");
+  assert.equal(connectionHoldAction({ kind: "reconnecting", attempt: 2, nextRetryInMs: 1000 }), "stop");
+  assert.equal(connectionHoldAction({ kind: "fatal", message: "stopped" }), "reconnect");
+  assert.equal(connectionHoldAction({ kind: "offline" }), "reconnect");
+  assert.equal(connectionHoldAction({ kind: "handshaking" }, true), null);
 });
 
 test("revocation overrides progress and offers pairing instead of reconnect", () => {

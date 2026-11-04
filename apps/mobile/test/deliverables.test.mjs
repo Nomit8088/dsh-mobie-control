@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { extractPresentedFiles, presentedBasename, presentedExt, isSilentEventType } from "../src/chat/parse.ts";
 import { createChatReducer } from "../src/chat/reducer.ts";
 import { decodeBase64, downloadDeliverable, purposeForKind } from "../src/preview/reader.ts";
-import { cacheKeyMaterial, evictionPlan, DeliverableCache } from "../src/preview/cache.ts";
+import { cacheKeyMaterial, evictionPlan, DeliverableCache, promoteCachedPart } from "../src/preview/cache.ts";
 
 function presentedData(files, turn = 3) {
   return { turn, callId: "call_1", files };
@@ -200,6 +200,23 @@ test("cacheKeyMaterial joins with NUL so path parts cannot forge boundaries", ()
   const b = cacheKeyMaterial("h1", "s", 2, 0, "v1");
   assert.equal(a.includes("s/1"), true);
   assert.notEqual(a, b);
+});
+
+test("promote waits until the moved file reports its size", async () => {
+  const target = { size: 0 };
+  const part = {
+    exists: true,
+    move() {
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          target.size = 18;
+          resolve();
+        }, 0);
+      });
+    },
+  };
+  assert.equal(await promoteCachedPart(part, target), 18);
+  await assert.rejects(() => promoteCachedPart({ exists: false, move() {} }, target), /vanished before promote/);
 });
 
 // ---------------------------------------------------------------------------
