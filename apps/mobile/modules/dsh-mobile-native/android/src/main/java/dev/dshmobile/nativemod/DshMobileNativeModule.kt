@@ -50,6 +50,7 @@ class DshMobileNativeModule : Module() {
   private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
   private val networkStatus by lazy { CetusNetworkStatus(appContext.applicationContext) }
   private val conversationExporter by lazy { ConversationExporter(appContext.applicationContext) }
+  private val speechRecognizer by lazy { CetusSpeechRecognizer(appContext.applicationContext) { sendEvent("onSpeechEvent", it) } }
   private val moduleControlRuntime by lazy { DeviceControlRuntime.get(appContext.applicationContext) }
   private fun controlRuntime() = moduleControlRuntime
   private fun notifications() = CetusNotifications.get(appContext.applicationContext)
@@ -173,7 +174,29 @@ class DshMobileNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent", "onUpdateDownloadEvent", "onNotificationAction")
+    Events("onSocketEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent")
+
+    AsyncFunction("speechCapabilities") { speechRecognizer.capabilities() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("speechRequestPermission") { promise: Promise ->
+      try {
+        val permission = android.Manifest.permission.RECORD_AUDIO
+        val manager = appContext.permissions ?: throw IllegalStateException("Permissions manager unavailable")
+        manager.getPermissions({ responses ->
+          when {
+            hasPermission(permission) -> promise.resolve("granted")
+            responses[permission]?.canAskAgain != true -> promise.resolve("blocked")
+            else -> manager.askForPermissions({ updated ->
+              promise.resolve(if (hasPermission(permission)) "granted" else if (updated[permission]?.canAskAgain == true) "denied" else "blocked")
+            }, permission)
+          }
+        }, permission)
+      } catch (_: Exception) { promise.resolve("denied") }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("speechStart") { requestId: String -> speechRecognizer.start(requestId, appContext.currentActivity) }.runOnQueue(Queues.MAIN)
+    AsyncFunction("speechStop") { requestId: String -> speechRecognizer.stop(requestId) }.runOnQueue(Queues.MAIN)
+    AsyncFunction("speechCancel") { requestId: String -> speechRecognizer.cancel(requestId) }.runOnQueue(Queues.MAIN)
+    OnActivityEntersBackground { speechRecognizer.setForeground(false) }
+
 
     AsyncFunction("syncBackgroundState") { state: Map<String, Any?>, promise: Promise ->
       try {
@@ -233,7 +256,10 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("ackNotificationActions") { ids: List<String> -> notifications().ack(ids) }
     OnNewIntent { intent -> notifications().captureActivityIntent(intent) }
-    OnActivityEntersForeground { notifications().captureActivityIntent(appContext.currentActivity?.intent) }
+    OnActivityEntersForeground {
+      speechRecognizer.setForeground(true)
+      notifications().captureActivityIntent(appContext.currentActivity?.intent)
+    }
 
     AsyncFunction("syncSplashTheme") { mode: String, promise: Promise ->
       try {
@@ -253,6 +279,7 @@ class DshMobileNativeModule : Module() {
     }
 
     OnDestroy {
+      speechRecognizer.destroy()
       networkStatus.stop()
       notifications().removeListener(notificationListener)
       CetusBackgroundService.stop(appContext.applicationContext)

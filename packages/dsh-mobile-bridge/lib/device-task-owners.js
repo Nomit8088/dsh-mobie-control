@@ -91,6 +91,11 @@ export class DeviceTaskOwners {
     isCurrent(state) {
         return state.valid && this.owners.get(state.agent) === state && (state.task === undefined || state.task.deadlineAt > this.now());
     }
+    clearDeliveries(state) {
+        for (const [id, owner] of this.deliveries)
+            if (owner === state)
+                this.deliveries.delete(id);
+    }
     wake(state, summary) {
         if (!this.isCurrent(state))
             return false;

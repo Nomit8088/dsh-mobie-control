@@ -47,6 +47,7 @@ import { createHostStore } from "./store/host-store.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
 import { createChatDraftStore } from "./store/chat-drafts.ts";
 import { createAppConversationExport } from "./native/conversation-export.ts";
+import { createNativeSpeechInput } from "./speech/native.ts";
 import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
@@ -336,6 +337,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     chatDrafts: createChatDraftStore(createSecureStore("dsh-mobile/chat-drafts/v1/")),
     chatReadingStore: createSecureStore("dsh-mobile/chat-reading/v1/"),
     conversationExport: createAppConversationExport(nativeModule),
+    speech: createNativeSpeechInput(nativeModule),
     subscribeClientEvents: hub.subscribe,
     runSelfTest,
     // Only platform seam for attachments: the store stays React/Expo-free.
@@ -393,7 +395,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         onResume: async (context) => {
           const resumeEpoch = ownerEpoch;
           if (!controller.isCurrent(context.taskId)) return;
-          if (lastOffline) {
+          if (lastOffline && context.reason === "user_resume") {
+            // A resumed task must not replay an old offline action automatically.
+            await persist((value) => ownerEpoch !== resumeEpoch ? value : ({ ...value, entries: [...value.entries, { id: ExpoCrypto.randomUUID(), role: "assistant", text: "任务已恢复。暂停前的操作未重放，请核对当前状态后明确发起下一步。" }] }));
+          } else if (lastOffline) {
             const skill = skillsById.get(lastOffline.skillId);
             if (skill) {
               const result = await controller.executeSkill(skill, lastOffline.args, skillContext);

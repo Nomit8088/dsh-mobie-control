@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
 import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
+import type { SpeechDraftTarget, SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
 import { MessageImageReader } from "../attachments/message-images.ts";
 import { ChatRowsCache, chatTurnActive, type ChatRowModel } from "../chat/index.ts";
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
@@ -170,8 +171,10 @@ export function ChatScreen() {
   const composerScope = `${currentHostId ?? ""}:${bindingId ?? ""}:${composerDraft?.id ?? activeSessionId ?? ""}`;
   const seedText = composerDraft?.text;
   const seedAttachments = composerDraft?.attachments;
+  const speechSession = useRef<SpeechSession | null>(null);
+  const inputRevision = useRef(0);
   useEffect(() => {
-    setCommand(seedText ?? "");
+    restoreCommand(seedText ?? "");
     draft.restore(seedAttachments ?? []);
     draft.close();
   }, [composerScope, seedText, seedAttachments]);
@@ -184,7 +187,7 @@ export function ChatScreen() {
       allowUngrouped: composerDraft.allowUngrouped,
     } : activeSessionId ? { hostId: currentHostId, bindingId, kind: "session", sessionId: activeSessionId, workspaceId: sessionWorkspaceId } : null : null,
     ...(composerDraft ? { seed: { text: composerDraft.text, hasAttachments: composerDraft.attachments.length > 0, createBlocked: composerDraft.status === "uncertain" } } : {}),
-    restore: setCommand,
+    restore: restoreCommand,
     error: () => showToast("本机文字草稿未能保存或恢复，请保留当前输入后重试", "warn"),
   });
   const composerNow = useRef({ scope: composerScope, command });
@@ -195,12 +198,58 @@ export function ChatScreen() {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const composerLocked = () => sendFlight.current?.scope === composerScope;
+  function restoreCommand(next: string): void {
+    speechSession.current?.cancel();
+    inputRevision.current++;
+    composerNow.current.command = next;
+    setCommand(next);
+  }
   function changeCommand(next: string): void {
     if (composerLocked()) return;
+    speechSession.current?.cancel();
+    inputRevision.current++;
     composerNow.current.command = next;
     setCommand(next);
     composerPersistence.update(next, draft.attachments.length > 0);
   }
+  const speech = useAppStore((state) => state.deps.speech);
+  const [speechState, setSpeechState] = useState<SpeechSnapshot>({ phase: "idle", availability: "unknown" });
+  const readSpeechDraft = (): SpeechDraftTarget | null => {
+    const state = store.getState();
+    const top = state.routes.at(-1);
+    const binding = state.hosts.find(host => host.binding.hostId === state.currentHostId)?.binding.bindingId;
+    if (!mounted.current || !composerPersistence.ready || composerLocked() || state.sending || state.creatingSession || draft.busy ||
+      state.currentHostId !== currentHostId || binding !== bindingId ||
+      (top?.name !== "chat" && top?.name !== "draft") ||
+      (composerDraft ? state.localDraft?.id !== composerDraft.id : state.activeSessionId !== activeSessionId || state.localDraft !== null)) return null;
+    return { scope: JSON.stringify([state.currentHostId, binding, state.activeSessionId, state.localDraft?.id, top,
+      state.phase.kind, state.phase.kind === "ready" ? state.phase.generation : null,
+      state.phase.kind === "ready" ? state.phase.hostBootId : null]), revision: inputRevision.current, text: composerNow.current.command };
+  };
+  const speechCallbacks = useRef({ readDraft: readSpeechDraft, applyDraft: changeCommand });
+  speechCallbacks.current = { readDraft: readSpeechDraft, applyDraft: changeCommand };
+  useEffect(() => {
+    if (!speech) { setSpeechState({ phase: "idle", availability: "unavailable" }); return; }
+    const session = speech.createSession({ readDraft: () => speechCallbacks.current.readDraft(),
+      applyDraft: value => speechCallbacks.current.applyDraft(value), foreground: AppState.currentState === "active" });
+    speechSession.current = session;
+    const update = () => setSpeechState(session.getSnapshot());
+    const unsubscribe = session.subscribe(update);
+    const unsubscribeStore = store.subscribe(() => session.sync());
+    const appListener = AppState.addEventListener("change", value => session.setForeground(value === "active"));
+    update(); void session.refresh();
+    return () => { session.dispose(); unsubscribe(); unsubscribeStore(); appListener.remove(); if (speechSession.current === session) speechSession.current = null; };
+  }, [store, speech, composerScope]);
+  useEffect(() => { speechSession.current?.sync(); }, [attachmentScope, command, composerPersistence.ready, sending, creatingSession, draft.busy, route]);
+  const speechBusy = speechState.phase !== "idle";
+  const speechErrors: Record<string, string> = {
+    unavailable: "系统语音识别不可用，请确认已安装识别服务并使用支持语音的新版 APK。",
+    permission_denied: "未获得录音权限，可再次点击语音重试。", permission_blocked: "录音权限已被禁用，请在系统设置中允许麦克风后重试。",
+    network: "语音服务网络异常，请稍后重试。", audio: "麦克风不可用，请检查是否被其他应用占用。",
+    no_match: "没有识别到文字，请重试。", busy: "系统语音服务繁忙，请稍后重试。",
+    language_unavailable: "系统语音服务暂不支持当前语言。", timeout: "语音识别超时，请重试。",
+    too_long: "识别后文字超出草稿长度限制，原草稿已保留。", failed: "语音识别失败，请重试。",
+  };
   const attachmentCount = useRef({ scope: composerScope, count: draft.attachments.length });
   useEffect(() => {
     const previous = attachmentCount.current;
@@ -291,10 +340,12 @@ export function ChatScreen() {
   }, [activePending, phase.kind, chat]);
 
   function handleBack(): void {
+    speechSession.current?.cancel();
     leaveChat();
   }
 
   async function handleSend(mode: "queue" | "steer" = "queue"): Promise<void> {
+    speechSession.current?.cancel();
     const trimmed = command.trim();
     const attachments = draft.effectiveAttachments;
     // Attachments-only is a valid prompt; duplicate-ignore only a fully empty send.
@@ -652,6 +703,25 @@ export function ChatScreen() {
           canSend={composerPersistence.ready && composerDraft?.status !== "uncertain" && (command.trim().length > 0 || draft.attachments.length > 0)}
           attachmentsBusy={draft.busy}
           accessory={<View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+              <Pressable accessibilityRole="button" accessibilityLabel={speechBusy ? "语音识别中" : "语音输入"}
+                disabled={speechBusy || !composerPersistence.ready || sending || creatingSession || preparingSend || draft.busy}
+                onPress={() => { void speechSession.current?.start(); }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
+                <Text style={text(metrics.font.small, { color: colors.text })}>{speechState.phase === "starting" ? "正在启动语音…" :
+                  speechState.phase === "listening" ? "正在聆听…" : speechState.phase === "transcribing" ? "正在识别…" : "语音输入"}</Text>
+              </Pressable>
+              {speechState.phase === "listening" ? <Pressable accessibilityRole="button" accessibilityLabel="结束录音并识别"
+                onPress={() => { void speechSession.current?.stop(); }} style={{ minHeight: 44, justifyContent: "center" }}>
+                <Text style={text(metrics.font.small, { color: colors.text })}>完成</Text>
+              </Pressable> : null}
+              {speechBusy ? <Pressable accessibilityRole="button" accessibilityLabel="取消语音输入" onPress={() => speechSession.current?.cancel()}
+                style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
+                <Text style={text(metrics.font.small, { color: colors.textSecondary })}>取消</Text>
+              </Pressable> : null}
+            </View>
+            <Text accessibilityLiveRegion="polite" style={text(metrics.font.tiny, { color: colors.textSecondary })}>
+              {speechState.error ? speechErrors[speechState.error] : speechState.availability === "unavailable" ? speechErrors.unavailable : "使用系统语音识别，可能联网处理音频；结果仅填入草稿，请检查后发送。授权返回后若未启动，请再次点击语音输入。"}
+            </Text>
             {composerPersistence.attachmentWarning && draft.attachments.length === 0 ? <Text accessibilityLiveRegion="polite"
               style={text(metrics.font.tiny, { color: colors.textSecondary })}>上次草稿含附件，请重新选择附件后发送。</Text> : null}
             {!composerPersistence.ready ? <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>正在恢复本机文字草稿…</Text> : null}

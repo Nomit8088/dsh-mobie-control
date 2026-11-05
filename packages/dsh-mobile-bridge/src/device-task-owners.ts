@@ -131,6 +131,10 @@ export class DeviceTaskOwners {
     return state.valid && this.owners.get(state.agent) === state && (state.task === undefined || state.task.deadlineAt > this.now());
   }
 
+  clearDeliveries(state: OwnerState): void {
+    for (const [id, owner] of this.deliveries) if (owner === state) this.deliveries.delete(id);
+  }
+
   wake(state: OwnerState, summary: string): boolean {
     if (!this.isCurrent(state)) return false;
     const message: HostMessage = { id: "mobile-context:" + randomUUID(), role: "user", source: { kind: SOURCE, form: "notice", summary: "手机任务授权或操作状态已更新" }, content: [{ type: "text", text: summary }] };

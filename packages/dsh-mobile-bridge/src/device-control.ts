@@ -65,7 +65,8 @@ export class DeviceControlChannel {
   private readonly sequences = new Map<string, number>();
   private readonly decisions = new Set<string>();
   private readonly continuations = new Map<string, Promise<void>>();
-  private readonly operationIds = new Map<string, string>();
+  private readonly operationIds = new Map<string, { operationId: string; generation: number }>();
+  private readonly suspended = new WeakSet<OwnerState>();
   private readonly operations = new Map<OwnerState, Set<string>>();
   private readonly requests = new Map<OwnerState, Set<string>>();
   private readonly notices = new Set<OwnerState>();
@@ -180,6 +181,24 @@ export class DeviceControlChannel {
     return connection;
   }
 
+  private taskGuard(state: OwnerState, active = false): () => void {
+    this.assertOwner(state);
+    const task = state.task!, generation = task.generation;
+    const current = (): void => {
+      this.assertOwner(state);
+      if (state.task !== task || task.generation !== generation || (active && this.suspended.has(state))) {
+        throw new BridgeError("device/permission-revoked", "The phone task was paused or its generation changed; query status and use a fresh observation");
+      }
+    };
+    current();
+    return current;
+  }
+
+  private invalidateTaskContent(state: OwnerState): void {
+    this.operations.delete(state); this.requests.delete(state); this.imageTransforms.delete(state); this.notices.delete(state);
+    this.owners.clearDeliveries(state);
+  }
+
   private async discover(args: Record<string, unknown>, exec: ToolRunContextLike): Promise<unknown> {
     if (args.deviceId === undefined) return { available: this.available, devices: [...this.connections.values()].map((connection) => ({ deviceId: connection.deviceId })), trustedOwner: !!(exec.agent && this.owners.current(exec.agent)?.valid), requirement: "Choose an explicit deviceId; an admitted user goal and the real DSH agent scope are required" };
     if (!this.available) throw new BridgeError("device/owner-unavailable", "The Host SDK lacks trusted lifecycle hooks; device control is gated off");
@@ -204,6 +223,7 @@ export class DeviceControlChannel {
     const value = taskValue(await this.rpc(connection, "device/control/open", { deviceId, owner: state.owner, ...(typeof args.description === "string" ? { description: args.description } : {}) }, exec.signal));
     if (!this.owners.isCurrent(state)) { void this.rpc(connection, "device/control/close", { taskId: value.taskId, reason: "owner_superseded" }).catch(() => {}); throw new BridgeError("device/cancelled"); }
     state.task = { taskId: value.taskId, generation: value.generation, state: value.state, deviceId, connectionId: connection.id, deadlineAt: Date.parse(value.deadlineAt), pending: WAITING.has(value.state) };
+    if (value.state === "paused_user") this.suspended.add(state);
     this.registerScoped(state, candidate);
     return { ...summary(value), deviceId };
   }
@@ -222,9 +242,9 @@ export class DeviceControlChannel {
       requestKey: { schema: { type: "string" }, required: true }, target: { schema: {}, required: true },
       actions: { schema: { type: "array", items: { type: "string" } }, required: true }, purpose: { schema: { type: "string" } },
     }), guarded(async (args, exec) => {
-      const task = state.task!;
+      const current = this.taskGuard(state, true), task = state.task!;
       const value = await this.rpc(this.assertOwner(state), "device/control/permission/request", { taskId: task.taskId, taskGeneration: task.generation, requestKey: string(args.requestKey, "requestKey"), target: args.target as DeviceControlMethodArgsMap["device/control/permission/request"]["target"], actions: args.actions as DeviceControlMethodArgsMap["device/control/permission/request"]["actions"], ...(typeof args.purpose === "string" ? { purpose: args.purpose } : {}) }, exec.signal);
-      this.assertOwner(state);
+      current();
       const requests = this.requests.get(state) ?? new Set<string>();
       this.requests.set(state, requests);
       if (value.state === "pending") requests.add(value.requestId); else requests.delete(value.requestId);
@@ -236,10 +256,16 @@ export class DeviceControlChannel {
       input: { schema: {}, required: true },
     }), guarded(async (args, exec) => this.execute(state, args, exec)), disposers);
     this.register(tools, "device_control_status", "Get the current phone task or one operation; no continuation credentials are exposed.", rawParams({ operationId: { schema: { type: "string" } } }), guarded(async (args, exec) => {
-      const connection = this.assertOwner(state), task = state.task!;
-      if (args.operationId !== undefined) return this.releaseOperation(state, await this.rpc(connection, "device/control/operation/get", { taskId: task.taskId, operationId: string(args.operationId, "operationId") }, exec.signal), exec);
+      const current = this.taskGuard(state), connection = this.assertOwner(state), task = state.task!;
+      if (args.operationId !== undefined) {
+        const value = await this.rpc(connection, "device/control/operation/get", { taskId: task.taskId, operationId: string(args.operationId, "operationId") }, exec.signal);
+        current();
+        return this.releaseOperation(state, value, exec);
+      }
+      const seq = this.sequences.get(task.taskId);
       const value = await this.rpc(connection, "device/control/status", { taskId: task.taskId, owner: state.owner }, exec.signal);
-      this.assertOwner(state);
+      current();
+      if (this.sequences.get(task.taskId) !== seq) throw new BridgeError("device/continuation-invalid", "Task status changed while the request was in flight");
       if ("contentAvailable" in value) return validateDeviceControlLedger(value);
       this.updateTask(state, taskValue(value));
       return summary(value);
@@ -250,25 +276,30 @@ export class DeviceControlChannel {
       return { taskId, closed: true };
     }), disposers);
     this.register(tools, "device_control_upload", "Buffer bounded file content for this phone task. This uploads no target file and grants no write access; use the returned artifactId in a separately authorized file operation.", rawParams({ data: { schema: { type: "string", description: "Canonical standard base64, bounded by negotiated artifact budget" }, required: true }, mediaType: { schema: { type: "string" }, required: true } }), guarded(async (args, exec) => {
+      const current = this.taskGuard(state, true);
       const data = typeof args.data === "string" ? args.data : "";
       if (!data.length || data.length > 4 * Math.ceil(DEVICE_CONTROL_LIMITS.artifactMaxBytes / 3)) throw new BridgeError("device/too-large");
       const bytes = Buffer.from(data, "base64");
       if (bytes.toString("base64") !== data) throw new BridgeError("protocol/args-invalid", "Expected canonical base64");
-      const { createHash } = await import("node:crypto");
-      const context = { taskId: state.task!.taskId, taskGeneration: state.task!.generation };
       try {
+        const { createHash } = await import("node:crypto");
+        current();
+        const context = { taskId: state.task!.taskId, taskGeneration: state.task!.generation };
         const begin = await this.rpc(this.assertOwner(state), "device/control/artifact/begin", { ...context, mediaType: string(args.mediaType, "mediaType"), bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }, exec.signal);
         if (!Number.isSafeInteger(begin.chunkBytes) || begin.chunkBytes <= 0 || begin.chunkBytes > DEVICE_CONTROL_LIMITS.artifactChunkBytes) throw new BridgeError("protocol/args-invalid", "Invalid chunk budget");
         for (let offset = 0; offset < bytes.length; offset += begin.chunkBytes) {
+          current();
           await this.rpc(this.assertOwner(state), "device/control/artifact/chunk", { ...context, uploadId: begin.uploadId, offset, data: bytes.subarray(offset, offset + begin.chunkBytes).toString("base64") }, exec.signal);
         }
+        current();
         const value = await this.rpc(this.assertOwner(state), "device/control/artifact/seal", { ...context, uploadId: begin.uploadId }, exec.signal);
-        this.assertOwner(state); return value;
+        current(); return value;
       } finally { bytes.fill(0); }
     }), disposers);
   }
 
   private async execute(state: OwnerState, args: Record<string, unknown>, exec: ToolRunContextLike): Promise<unknown> {
+    const current = this.taskGuard(state, true);
     const operation = args.operation as DeviceControlMethodArgsMap["device/control/execute"]["operation"];
     const input = { ...validateDeviceControlOperation(operation, args.input) };
     if (input.point !== undefined) {
@@ -283,14 +314,18 @@ export class DeviceControlChannel {
       if (!store?.saveImage || !store.imageLimits) throw new BridgeError("device/model-unsupported", "The Host image attachment service is unavailable");
       await assertDeviceImageRoute(state.agent, this.options.getService("llm") as ModelInfoResolver | undefined, exec.signal);
     }
-    const task = state.task!;
+    current();
+    const task = state.task!, generation = task.generation;
     const key = state.owner.ownerId + ":" + (exec.callId ?? randomUUID());
-    const operationId = this.operationIds.get(key) ?? "operation:" + randomUUID();
-    this.operationIds.set(key, operationId);
+    const previous = this.operationIds.get(key);
+    if (previous && previous.generation !== generation) throw new BridgeError("device/permission-revoked", "An old tool call cannot be replayed in a new task generation");
+    const operationId = previous?.operationId ?? "operation:" + randomUUID();
+    this.operationIds.set(key, { operationId, generation });
     const operations = this.operations.get(state) ?? new Set<string>();
     this.operations.set(state, operations); operations.add(operationId); this.updatePending(state);
     try {
       const value = await this.rpc(this.assertOwner(state), "device/control/execute", { taskId: task.taskId, taskGeneration: task.generation, operationId, operation, input }, exec.signal);
+      current();
       return this.releaseOperation(state, value, exec);
     } catch (error) {
       if (error instanceof BridgeError && ["device/timeout", "device/cancelled", "device/offline"].includes(error.code)) {
@@ -314,11 +349,12 @@ export class DeviceControlChannel {
     this.updatePending(state);
     const result = value.result;
     if (!result?.image) return value;
+    const valid = this.taskGuard(state, true), generation = state.task!.generation;
+    const current = (): void => { valid(); if (exec.signal.aborted) throw new BridgeError("device/permission-revoked"); };
     const store = this.options.getService("attachments") as DeviceImageStore | undefined;
     if (!store) throw new BridgeError("device/model-unsupported");
     await assertDeviceImageRoute(state.agent, this.options.getService("llm") as ModelInfoResolver | undefined, exec.signal);
-    const generation = state.task!.generation;
-    const current = (): void => { this.assertOwner(state); if (state.task!.generation !== generation || exec.signal.aborted) throw new BridgeError("device/permission-revoked"); };
+    current();
     const image = await receiveDeviceImage(result.image as Parameters<typeof receiveDeviceImage>[0], store, (offset, maxBytes) => this.rpc(this.assertOwner(state), "device/control/artifact/read", { taskId: state.task!.taskId, taskGeneration: generation, artifactId: object(result.image).artifactId as string, offset, maxBytes }, exec.signal), current);
     current();
     const originalImage = object(result.image);
@@ -331,7 +367,12 @@ export class DeviceControlChannel {
   }
   private updateTask(state: OwnerState, value: DeviceControlTaskValue): void {
     if (value.taskId !== state.task?.taskId || value.generation < state.task.generation) throw new BridgeError("device/continuation-invalid");
-    if (value.generation !== state.task.generation) this.imageTransforms.delete(state);
+    if (value.generation !== state.task.generation) this.invalidateTaskContent(state);
+    if (value.state === "paused_user" || (value.state === "waiting_continuation" && value.reason === "user_resume")) {
+      this.suspended.add(state); this.invalidateTaskContent(state);
+    }
+    // Status can reconcile metadata, but only a consumed trusted receipt releases a phone pause.
+    if (this.suspended.has(state) && !["paused_user", "waiting_continuation", ...TERMINAL].includes(value.state)) throw new BridgeError("device/continuation-invalid");
     state.task.generation = value.generation; state.task.state = value.state; state.task.deadlineAt = Date.parse(value.deadlineAt);
     if (value.requests) {
       this.requests.set(state, new Set(value.requests.filter((request) => request.state === "pending").map((request) => request.requestId)));
@@ -344,6 +385,7 @@ export class DeviceControlChannel {
       (this.operations.get(state)?.size ?? 0) > 0 || (this.requests.get(state)?.size ?? 0) > 0 || this.notices.has(state);
   }
   private wake(state: OwnerState, text: string): void {
+    if (this.suspended.has(state)) return;
     this.notices.add(state); this.updatePending(state);
     if (!this.owners.wake(state, text)) { this.notices.delete(state); this.updatePending(state); }
   }
@@ -361,15 +403,30 @@ export class DeviceControlChannel {
     this.assertConnection(connection);
     const frame = parseDeviceControlEvent(input, connection.capabilities ?? []);
     const state = this.owners.all().find((state) => state.task?.taskId === frame.taskId && state.task.connectionId === connectionId);
-    if (!state || !this.owners.isCurrent(state) || state.task!.generation !== frame.generation) return;
-    if (frame.event.type === "policy") { this.owners.end(state.agent, "policy_changed"); return; }
+    if (!state || !this.owners.isCurrent(state) || frame.generation < state.task!.generation) return;
     const seq = this.sequences.get(frame.taskId) ?? -1;
     if (frame.seq <= seq) return;
+    const pause = frame.event.type === "task" && frame.event.state === "paused_user";
+    if (frame.generation !== state.task!.generation && !pause) {
+      // Unsolicited generation changes cannot release a pause or authorize actions.
+      await this.reconcile(state); return;
+    }
     this.sequences.set(frame.taskId, frame.seq);
+    if (pause) {
+      this.invalidateTaskContent(state); this.suspended.add(state);
+      state.task!.generation = frame.generation; state.task!.state = "paused_user";
+      this.updatePending(state);
+      await this.reconcile(state); return;
+    }
+    if (frame.event.type === "policy") { this.owners.end(state.agent, "policy_changed"); return; }
     if (seq >= 0 && frame.seq !== seq + 1) { await this.reconcile(state); return; }
     if (frame.event.type === "permission" && frame.event.requestId) this.requests.get(state)?.delete(frame.event.requestId);
-    if (frame.event.continuation) { await this.continue(state, frame.event.continuation); return; }
+    if (frame.event.continuation) {
+      if (!this.suspended.has(state) || frame.event.reason === "user_resume") await this.continue(state, frame.event.continuation);
+      return;
+    }
     if (frame.event.state) {
+      if (this.suspended.has(state) && !["paused_user", "waiting_continuation", ...TERMINAL].includes(frame.event.state)) return;
       state.task!.state = frame.event.state;
       this.updatePending(state);
       if (TERMINAL.has(frame.event.state)) { this.owners.end(state.agent, frame.event.reason ?? frame.event.state); return; }
@@ -383,9 +440,10 @@ export class DeviceControlChannel {
   private async reconcile(state: OwnerState): Promise<void> {
     if (this.polling.has(state) || !this.owners.isCurrent(state) || !state.task) return;
     this.polling.add(state);
+    const taskId = state.task.taskId, generation = state.task.generation, seq = this.sequences.get(taskId);
     try {
-      const value = await this.rpc(this.assertOwner(state), "device/control/status", { taskId: state.task.taskId, owner: state.owner });
-      if (!this.owners.isCurrent(state)) return;
+      const value = await this.rpc(this.assertOwner(state), "device/control/status", { taskId, owner: state.owner });
+      if (!this.owners.isCurrent(state) || state.task?.taskId !== taskId || state.task.generation !== generation || this.sequences.get(taskId) !== seq) return;
       if ("contentAvailable" in value) { validateDeviceControlLedger(value); this.owners.end(state.agent, value.taskState); return; }
       const task = taskValue(value);
       this.updateTask(state, task);
@@ -404,11 +462,12 @@ export class DeviceControlChannel {
     const work = (async () => {
       const connection = this.assertOwner(state);
       const value = taskValue(await this.rpc(connection, "device/control/continue", { taskId: task.taskId, owner: state.owner, expectedGeneration: receipt.expectedGeneration, continuationId: receipt.continuationId, decisionId: receipt.decisionId }));
-      if (!this.owners.isCurrent(state) || state.task !== task || this.connections.get(connection.id) !== connection) return;
-      if (value.taskId !== task.taskId || value.generation !== receipt.expectedGeneration + 1) throw new BridgeError("device/continuation-invalid");
+      if (!this.owners.isCurrent(state) || state.task !== task || task.generation !== receipt.expectedGeneration || this.connections.get(connection.id) !== connection) return;
+      if (value.taskId !== task.taskId || value.generation !== receipt.expectedGeneration + 1 || value.state !== "ready") throw new BridgeError("device/continuation-invalid");
+      const resumed = this.suspended.delete(state);
       this.updateTask(state, value); this.decisions.add(key);
       // No old operation is replayed. The model must re-observe and create new actions.
-      this.wake(state, "手机已完成当前任务的权限决定。任务 generation=" + value.generation + "。这不是新的用户授权；重新核验实际资源并重新观察界面，禁止重放旧观察动作。请通过 device_control_status 查询实际决定与资源。");
+      this.wake(state, (resumed ? "手机用户已恢复当前任务。" : "手机已完成当前任务的权限决定。") + "任务 generation=" + value.generation + "。这不是新的用户授权；重新核验实际资源并重新观察界面，禁止重放旧观察动作。请通过 device_control_status 查询实际决定与资源。");
     })();
     this.continuations.set(key, work);
     try { await work; } finally { this.continuations.delete(key); }

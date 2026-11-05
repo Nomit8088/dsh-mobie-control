@@ -63,6 +63,8 @@ export interface DeviceControlTask {
   summary: string;
   state: string;
   controlsUi: boolean;
+  /** Exact task generation for phone-owned pause/resume compare-and-set. */
+  generation?: number;
 }
 /** Deliberately no arbitrary payload field: no captured or entered content. */
 export interface DeviceControlAudit {
@@ -96,6 +98,10 @@ export interface DeviceControlApi {
   subscribe(listener: () => void): () => void;
   updateSettings(patch: { paused?: boolean; confirmFinalSubmission?: boolean }): Promise<void>;
   stopTask(taskId: string): Promise<void>;
+  /** Phone UI only. Pause preserves the goal, not its old observations or actions. */
+  pauseTask?(taskId: string, expectedGeneration: number): Promise<void>;
+  /** Sends a trusted continuation to the original owner; never executes old work. */
+  resumeTask?(taskId: string, expectedGeneration: number): Promise<void>;
   setSourceEnabled(sourceId: string, enabled: boolean): Promise<void>;
   /** Request only; refresh snapshot() for actual OS state. Never grants a source access. */
   ensureSystemPermission(capabilityId: string): Promise<boolean>;

@@ -126,6 +126,91 @@ test("real phone service and local controller continue one owner after a permiss
     assert.equal(result.pending, false); assert.equal(nativeExecutions, 1); const ended = await service.snapshot(); assert.equal(ended.tasks[0].state, "succeeded"); assert.equal(ended.grants.length, 0);
   } finally { await controller.dispose(); await service.dispose(); }
 });
+test("pause interrupts a local model turn without ending its goal and trusted resume advances generation once", async () => {
+  const f = fixture(); await f.controller.startGoal({ input: "operate phone", originInputId: "user:pause" });
+  const published = []; let finishModel;
+  const running = f.controller.run({ context, skills: [], onEvent: (event) => published.push(event), callModel: (request) => {
+    return new Promise((resolve) => { finishModel = resolve; });
+  } });
+  const interrupted = assert.rejects(running, { name: "AbortError" });
+  await flush();
+  f.task.generation = 2; f.task.state = "paused_user";
+  f.emit({ taskId: f.task.taskId, sourceId: f.task.sourceId, connectionId: f.task.connectionId, generation: 2, kind: "task", state: "paused_user" });
+  await interrupted;
+  assert.equal(f.controller.taskId, f.task.taskId); assert.equal(f.controller.hasPending, true); assert.deepEqual(f.closed, []);
+  const event = f.decide({ reason: "user_resume" }); await flush();
+  assert.equal(f.resumes.length, 1); assert.equal(f.resumes[0].reason, "user_resume"); assert.equal(f.resumes[0].generation, 3);
+  f.emit(event); await flush(); assert.equal(f.continuationCalls, 1);
+  const count = published.length; finishModel({ text: "late old model" }); await flush(); assert.equal(published.length, count);
+  let request;
+  await f.controller.run({ context, skills: [], callModel: async (value) => { request = value; return { text: "fresh result" }; } });
+  assert.match(JSON.stringify(request.messages), /重新观察界面/); assert.equal(JSON.stringify(request.messages).includes("late old model"), false);
+  await f.controller.dispose();
+});
+test("real service pause and resume interrupts the same local goal without replaying its in-flight model", async () => {
+  let id = 0; const values = new Map(); const resumes = []; const errors = []; let finishModel;
+  const service = await new ControlService({ id: () => "pause:" + ++id, storage: { get: async (key) => values.get(key) ?? null, set: async (key, value) => { values.set(key, value); }, delete: async (key) => values.delete(key) },
+    native: { installContext: async () => {}, revokeTask: async () => {}, invalidateTask: async () => {}, execute: async () => assert.fail("pause/resume must not execute") } }).initialize();
+  const controller = new LocalTaskOwnerController({ service, deviceId: "phone", createId: () => "owner:" + ++id, onResume: (event) => resumes.push(event), onError: (error) => errors.push(error) });
+  try {
+    const opened = await controller.startGoal({ input: "check screen", originInputId: "user:pause-real" });
+    const running = controller.run({ context, skills: [], callModel: () => new Promise((resolve) => { finishModel = resolve; }) });
+    const rejected = assert.rejects(running, { name: "AbortError" }); await flush();
+    const deadline = (await service.snapshot()).tasks[0].deadlineAt;
+    await service.pauseTask(opened.taskId, opened.generation); await rejected;
+    assert.equal(controller.hasPending, true); assert.equal(controller.taskId, opened.taskId);
+    await service.resumeTask(opened.taskId, 2);
+    for (let index = 0; index < 12 && !resumes.length; index++) { await flush(); await service.snapshot(); }
+    assert.equal(resumes.length, 1, errors.map((error) => error.stack).join("\n")); assert.equal(resumes[0].generation, 3); assert.equal(resumes[0].reason, "user_resume");
+    const snapshot = await service.snapshot(); assert.equal(snapshot.tasks[0].deadlineAt, deadline); assert.equal(snapshot.tasks[0].state, "ready");
+    finishModel({ text: "old result" }); await flush();
+    const result = await controller.run({ context, skills: [], callModel: async (request) => { assert.equal(JSON.stringify(request.messages).includes("old result"), false); return { text: "new observation needed" }; } });
+    assert.equal(result.pending, false);
+  } finally { await controller.dispose(); await service.dispose(); }
+});
+test("pause settlement and stale permission receipt never wake a local goal", async () => {
+  const f = fixture(); await waitGoal(f);
+  f.task.generation = 2; f.task.state = "paused_user";
+  f.emit({ taskId: f.task.taskId, sourceId: f.task.sourceId, connectionId: f.task.connectionId, generation: 2, kind: "task", state: "paused_user" });
+  f.emit({ taskId: f.task.taskId, sourceId: f.task.sourceId, connectionId: f.task.connectionId, generation: 2, kind: "operation", state: "settled", operationId: "old-op" });
+  f.decide({ expectedGeneration: 1 }); await flush();
+  assert.equal(f.resumes.length, 0); assert.equal(f.continuationCalls, 0); assert.equal(f.controller.hasPending, true);
+  await f.controller.dispose();
+});
+test("model-error cleanup ignores a ready status captured before a pause event", async () => {
+  let enterStatus; let finishStatus; let statusCalls = 0;
+  const entered = new Promise((resolve) => { enterStatus = resolve; });
+  const f = fixture({ status: async () => {
+    const snapshot = { ...f.task };
+    if (++statusCalls === 1) return snapshot;
+    enterStatus(); return new Promise((resolve) => { finishStatus = () => resolve(snapshot); });
+  } });
+  await f.controller.startGoal({ input: "keep paused goal", originInputId: "user:error-pause" });
+  const modelError = new Error("model failed before pause");
+  const running = f.controller.run({ context, skills: [], callModel: async () => { throw modelError; } });
+  const rejected = assert.rejects(running, (error) => error === modelError);
+  await entered;
+  f.task.generation = 2; f.task.state = "paused_user";
+  f.emit({ taskId: f.task.taskId, sourceId: f.task.sourceId, connectionId: f.task.connectionId, generation: 2, kind: "task", state: "paused_user" });
+  finishStatus(); await rejected;
+  assert.equal(f.controller.taskId, f.task.taskId); assert.equal(f.controller.hasPending, true); assert.deepEqual(f.closed, []);
+  await f.controller.dispose();
+});
+test("offline idle cleanup ignores a ready status captured before a pause event", async () => {
+  let enterStatus; let finishStatus;
+  const entered = new Promise((resolve) => { enterStatus = resolve; });
+  const f = fixture({ status: async () => {
+    const snapshot = { ...f.task }; enterStatus();
+    return new Promise((resolve) => { finishStatus = () => resolve(snapshot); });
+  } });
+  await f.controller.startGoal({ input: "keep offline goal", originInputId: "user:idle-pause" });
+  const finishing = f.controller.finishIfIdle(); await entered;
+  f.task.generation = 2; f.task.state = "paused_user";
+  f.emit({ taskId: f.task.taskId, sourceId: f.task.sourceId, connectionId: f.task.connectionId, generation: 2, kind: "task", state: "paused_user" });
+  finishStatus(); await finishing;
+  assert.equal(f.controller.taskId, f.task.taskId); assert.equal(f.controller.hasPending, true); assert.deepEqual(f.closed, []);
+  await f.controller.dispose();
+});
 test("artifact resolver verifies chunks/hash and refuses a revoked or superseded task", async () => {
   const data = Buffer.alloc(70_000, 7); const checksum = createHash("sha256").update(data).digest("hex"); let read = 0; let corrupt = false;
   const f = fixture({ readArtifact: async (_caller, input) => { read++; const chunk = data.subarray(input.offset, input.offset + input.maxBytes); return { artifactId: "image", mediaType: "image/jpeg", totalBytes: data.length, bytes: data.length, length: chunk.length, data: chunk.toString("base64"), sha256: corrupt ? "0".repeat(64) : checksum, offset: input.offset, eof: input.offset + chunk.length === data.length }; } });

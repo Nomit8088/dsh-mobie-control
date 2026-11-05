@@ -25,6 +25,7 @@ import type { AgentEvent, AgentResult, ModelTurnRequest } from "../agent/loop.ts
 import type { AssistantConversation } from "../agent/conversation.ts";
 import type { ChatDraftStore } from "./chat-drafts.ts";
 import type { ConversationExportRuntime } from "../contracts/conversation-export.ts";
+import type { SpeechInput } from "../contracts/speech.ts";
 
 /** Independent phone grant plus platform and current-host authorization. */
 export interface DeviceAuthorizationState extends DeviceToolState {
@@ -101,6 +102,8 @@ export interface AppDependencies {
   /** Bounded metadata-only reading positions, isolated from composer contents. */
   chatReadingStore?: KeyValueStore;
   conversationExport?: ConversationExportRuntime;
+  /** User-initiated phone system recognition; final text only populates the current draft. */
+  speech?: SpeechInput;
   /**
    * Fan-out registration for ClientEvents (bootstrap provides it so the UI
    * store, the self-test harness and diagnostics can all observe frames).

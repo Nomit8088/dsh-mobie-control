@@ -5,7 +5,7 @@ import type { ControlContinuation, ControlEvent, ControlOperationName, ControlOw
 import { runAgentTurn, withAbortSignal, type AgentMessage, type AgentOptions, type AgentResult } from "./loop.ts";
 import { validateSkillArgs, type DeviceSkill, type SkillContext } from "./skills.ts";
 import { ImageContentError, type ArtifactResolver } from "./content.ts";
-export interface LocalResumeContext { taskId: string; generation: number; originInputId: string; reason: "permission_decision" | "operation_settled" }
+export interface LocalResumeContext { taskId: string; generation: number; originInputId: string; reason: "permission_decision" | "operation_settled" | "user_resume" }
 export interface LocalTaskOwnerOptions {
   service: Pick<ControlService, "connectSource" | "open" | "execute" | "requestAccess" | "status" | "operationGet" | "continueTask" | "close" | "readArtifact" | "artifactBegin" | "artifactChunk" | "artifactSeal" | "subscribe">;
   deviceId: string;
@@ -17,7 +17,7 @@ export interface LocalTaskOwnerOptions {
 }
 interface Goal {
   input: string; owner: ControlOwnerInput; task: ControlTask; abort: AbortController;
-  history: AgentMessage[]; resumed: boolean; resumeReason?: string; waiting: boolean;
+  history: AgentMessage[]; resumed: boolean; resumeReason?: string; waiting: boolean; paused?: boolean; turnAbort?: AbortController; turnSeed?: AgentMessage[];
   pendingOperations: Set<string>; receipts: Set<string>; lastSeq: number;
 }
 const terminal = (state: unknown) => ["succeeded", "failed", "cancelled", "expired"].includes(String(state));
@@ -46,8 +46,19 @@ export class LocalTaskOwnerController {
     this.unsubscribe = options.service.subscribe((event) => {
       const goal = this.goal;
       if (!goal || event.taskId !== goal.task.taskId || event.sourceId !== goal.task.sourceId || event.connectionId !== goal.task.connectionId || event.seq <= goal.lastSeq) return;
+      if (event.generation < goal.task.generation) return;
       goal.lastSeq = event.seq;
       if (terminal(event.state)) { goal.abort.abort(new Error("device/cancelled")); return; }
+      if (event.kind === "task" && event.state === "paused_user") {
+        goal.task.generation = event.generation; goal.task.state = "paused_user";
+        goal.paused = true; goal.waiting = true; goal.resumed = false;
+        goal.pendingOperations.clear(); this.queuedEvents.length = 0;
+        goal.history = expireHistoryImages(goal.history.length ? goal.history : goal.turnSeed ?? [{ role: "user", content: goal.input }]);
+        goal.turnAbort?.abort(new Error("device/paused"));
+        return;
+      }
+      // Settlements caused by the pause barrier must never wake the model.
+      if (goal.paused && !event.continuation) return;
       if (event.continuation || event.kind === "operation" && event.state === "settled" && goal.pendingOperations.has(event.operationId ?? "")) {
         this.queuedEvents.push(event); this.drainEvents();
       }
@@ -78,9 +89,13 @@ export class LocalTaskOwnerController {
     return { ...base, control: {
       execute: (operation, input, signal) => this.execute(operation, input, signal),
       requestAccess: async (input, signal) => {
-        signal?.throwIfAborted(); const goal = this.current(); const caller = await this.getCaller(); this.assertCurrent(goal);
+        signal?.throwIfAborted(); const goal = this.current(); const generation = goal.task.generation;
+        const caller = await this.getCaller(); signal?.throwIfAborted(); this.assertCurrent(goal);
+        if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
         const response = await this.options.service.requestAccess(caller, { ...input, taskId: goal.task.taskId, taskGeneration: goal.task.generation });
-        this.assertCurrent(goal); goal.waiting = response.state === "pending";
+        signal?.throwIfAborted(); this.assertCurrent(goal);
+        if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
+        goal.waiting = response.state === "pending";
         return safeProjection(response);
       },
       operationGet: async (operationId) => {
@@ -117,10 +132,11 @@ export class LocalTaskOwnerController {
     const status = await this.options.service.status(caller, goal.task.taskId, goal.owner); this.assertCurrent(goal);
     if (terminal(status.state)) throw new Error("device/cancelled");
     const wasResumed = goal.resumed;
-    if (String(status.state).startsWith("waiting_") || status.state === "paused_user") throw new Error("device/waiting-authorization");
+    if (goal.paused || String(status.state).startsWith("waiting_") || status.state === "paused_user") throw new Error("device/waiting-authorization");
     if (this.inTurn) throw new Error("device/control-busy");
     this.inTurn = true;
-    const turnAbort = new AbortController();
+    const turnAbort = new AbortController(); goal.turnAbort = turnAbort;
+    goal.turnSeed = [...expireHistoryImages(options.history ?? []), { role: "user", content: goal.input }];
     const abortGoal = () => turnAbort.abort(goal.abort.signal.reason);
     const abortUser = () => { turnAbort.abort(options.signal?.reason); void this.cancel("user_cancelled").catch((error) => this.options.onError?.(error)); };
     goal.abort.signal.addEventListener("abort", abortGoal, { once: true });
@@ -131,11 +147,11 @@ export class LocalTaskOwnerController {
         history: goal.history.length ? goal.history : options.history === undefined ? undefined : expireHistoryImages(options.history),
         ...(wasResumed ? { resumeContext: goal.resumeReason ?? "手机任务状态已更新" } : {}),
         executeSkill: (skill, args, signal) => this.executeSkill(skill, args, options.context, signal),
-        onEvent: (event) => { if (this.goal === goal && !goal.abort.signal.aborted) options.onEvent?.(event); },
-        onHistory: (history) => { if (this.goal === goal && !goal.abort.signal.aborted) { goal.history = history; options.onHistory?.(history); } },
+        onEvent: (event) => { if (this.goal === goal && !goal.abort.signal.aborted && !goal.paused && !turnAbort.signal.aborted) options.onEvent?.(event); },
+        onHistory: (history) => { if (this.goal === goal && !goal.abort.signal.aborted && !goal.paused && !turnAbort.signal.aborted) { goal.history = history; options.onHistory?.(history); } },
       });
-      this.assertCurrent(goal); goal.history = result.history; goal.resumed = false;
-      const after = await this.options.service.status(caller, goal.task.taskId, goal.owner); this.assertCurrent(goal);
+      turnAbort.signal.throwIfAborted(); this.assertCurrent(goal); goal.history = result.history; goal.resumed = false;
+      const after = await this.options.service.status(caller, goal.task.taskId, goal.owner); turnAbort.signal.throwIfAborted(); this.assertCurrent(goal);
       // A normal model finale is not the end of a still-valid human/operation wait.
       if (!String(after.state).startsWith("waiting_") && after.state !== "paused_user" && !goal.pendingOperations.size && !this.queuedEvents.some((event) => event.taskId === goal.task.taskId)) {
         await this.options.service.close(caller, goal.task.taskId); if (this.goal === goal) this.goal = undefined;
@@ -144,23 +160,28 @@ export class LocalTaskOwnerController {
       return { ...result, pending: this.hasPending };
     } catch (error) {
       // Model request timeout is deliberately separate from logical task expiry.
-      if (this.goal === goal && !goal.abort.signal.aborted) {
+      if (this.goal === goal && !goal.abort.signal.aborted && !goal.paused) {
+        const generation = goal.task.generation;
         const after = await this.options.service.status(caller, goal.task.taskId, goal.owner);
-        if (!String(after.state).startsWith("waiting_") && after.state !== "paused_user" && !goal.pendingOperations.size && !this.queuedEvents.length) await this.cancel("model_failed");
+        if (this.goal === goal && !goal.abort.signal.aborted && !goal.paused && goal.task.generation === generation && !String(after.state).startsWith("waiting_") && after.state !== "paused_user" && !goal.pendingOperations.size && !this.queuedEvents.length) await this.cancel("model_failed");
       }
       throw error;
     } finally {
       goal.abort.signal.removeEventListener("abort", abortGoal); options.signal?.removeEventListener("abort", abortUser);
+      if (goal.turnAbort === turnAbort) { delete goal.turnAbort; delete goal.turnSeed; }
       this.inTurn = false; this.drainEvents();
     }
   }
   /** Close an offline skill's logical goal only after all service waits settled. */
   async finishIfIdle(): Promise<void> {
-    const goal = this.goal; if (!goal || goal.abort.signal.aborted) return;
-    const status = await this.options.service.status(await this.getCaller(), goal.task.taskId, goal.owner); this.assertCurrent(goal);
+    const goal = this.goal; if (!goal || goal.abort.signal.aborted || goal.paused) return;
+    const generation = goal.task.generation; const caller = await this.getCaller();
+    if (this.goal !== goal || goal.abort.signal.aborted || goal.paused || goal.task.generation !== generation) return;
+    const status = await this.options.service.status(caller, goal.task.taskId, goal.owner);
+    if (this.goal !== goal || goal.abort.signal.aborted || goal.paused || goal.task.generation !== generation) return;
     goal.waiting = String(status.state).startsWith("waiting_") || status.state === "paused_user";
     if (this.hasPending || this.inTurn) return;
-    await this.options.service.close(await this.getCaller(), goal.task.taskId); if (this.goal === goal) this.goal = undefined;
+    await this.options.service.close(caller, goal.task.taskId); if (this.goal === goal) this.goal = undefined;
   }
   async cancel(reason = "user_cancelled"): Promise<void> {
     ++this.epoch; const goal = this.goal; this.goal = undefined; this.queuedEvents.length = 0;
@@ -200,10 +221,13 @@ export class LocalTaskOwnerController {
   private async execute(operation: ControlOperationName, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     signal?.throwIfAborted();
     if (operation === "ui.observe" && input.image !== false && !this.imageSupported) throw new ImageContentError("device/model-unsupported", "当前模型路由不支持图片，请使用 image:false 的节点观察");
-    const goal = this.current(); const caller = await this.getCaller(); this.assertCurrent(goal);
+    const goal = this.current(); const generation = goal.task.generation;
+    const caller = await this.getCaller(); signal?.throwIfAborted(); this.assertCurrent(goal);
+    if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
     const operationId = "local-op:" + this.options.createId();
     let result = await this.options.service.execute(caller, { taskId: goal.task.taskId, taskGeneration: goal.task.generation, operationId, operation, input });
-    this.assertCurrent(goal);
+    signal?.throwIfAborted(); this.assertCurrent(goal);
+    if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
     if (["accepted", "ready", "dispatched"].includes(String(result.phase))) {
       goal.pendingOperations.add(operationId);
       const waitSignal = signal ?? goal.abort.signal;
@@ -213,7 +237,11 @@ export class LocalTaskOwnerController {
         const off = this.options.service.subscribe((event) => { if (event.taskId === goal.task.taskId && event.operationId === operationId && event.state === "settled") done(); });
         waitSignal.addEventListener("abort", done, { once: true }); timer = setTimeout(done, this.options.operationWaitMs ?? 1500);
       }), waitSignal);
-      this.assertCurrent(goal); result = await this.options.service.operationGet(caller, goal.task.taskId, operationId);
+      signal?.throwIfAborted(); this.assertCurrent(goal);
+      if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
+      result = await this.options.service.operationGet(caller, goal.task.taskId, operationId);
+      signal?.throwIfAborted(); this.assertCurrent(goal);
+      if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
       if (result.phase === "settled") { goal.pendingOperations.delete(operationId); this.removeOperationEvent(operationId); }
     }
     goal.waiting = result.phase === "waiting";
@@ -239,13 +267,17 @@ export class LocalTaskOwnerController {
         this.assertCurrent(goal); goal.receipts.add(receipt.continuationId);
         if (result.alreadyConsumed === true) return;
         if (!Number.isSafeInteger(result.generation) || Number(result.generation) !== goal.task.generation + 1) throw new Error("device/continuation-invalid");
-        goal.task.generation = Number(result.generation); reason = "permission_decision";
+        goal.task.generation = Number(result.generation); goal.task.state = "ready";
+        reason = receipt.reason === "user_resume" ? "user_resume" : "permission_decision";
+        goal.paused = false;
         // Old observations and artifacts cannot enter the resumed request.
         goal.history = expireHistoryImages(goal.history);
       } else if (event.operationId) {
         if (!goal.pendingOperations.delete(event.operationId)) return;
       } else return;
-      this.assertCurrent(goal); goal.waiting = false; goal.resumed = true; goal.resumeReason = reason;
+      this.assertCurrent(goal); goal.waiting = false; goal.resumed = true; goal.resumeReason = reason === "user_resume"
+        ? "用户恢复了同一手机任务。暂停前的观察、图片和未完成动作均已失效；先检查当前资源并重新观察界面，不得重放旧操作。"
+        : reason;
       await this.options.onResume?.({ taskId: goal.task.taskId, generation: goal.task.generation, originInputId: goal.owner.originInputId, reason });
     }).catch((error) => this.options.onError?.(error)).finally(() => { if (this.queuedEvents.length && !this.inTurn) this.drainEvents(); });
   }

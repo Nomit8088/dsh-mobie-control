@@ -67,6 +67,8 @@ export class ControlService {
   private readonly callers = new WeakMap<TrustedControlCaller, CallerState>();
   private readonly connections = new Map<string, { handle: TrustedControlCaller; state: CallerState }>();
   private readonly blockedTasks = new Set<string>();
+  /** Immediate pause barrier, including while a durable transaction is awaiting native/storage. */
+  private readonly pausingTasks = new Map<string, symbol>();
   private readonly blockedSources = new Set<string>();
   private settingsChanging = false;
   private readonly listeners = new Set<(event: ControlEvent) => void>();
@@ -176,6 +178,7 @@ export class ControlService {
   async requestAccess(caller: TrustedControlCaller, input: AccessRequestInput): Promise<ControlPermissionRequest> {
     return this.change(async (s) => {
       const { task } = this.lookup(caller, s, input.taskId); this.generation(task, input.taskGeneration);
+      if (task.state === "waiting_continuation" && task.reason === "user_resume") return fail("device/continuation-invalid", "等待原任务可信续接");
       const request = this.request(s, task, input.requestKey, input.target, actions(input.actions));
       await this.releaseLease(s, task); return clone(request);
     });
@@ -188,7 +191,8 @@ export class ControlService {
       if (!receipt || !this.sameOwner(task, o) || receipt.ownerEpoch !== o.ownerEpoch || receipt.ownerId !== o.ownerId || receipt.connectionId !== task.connectionId || receipt.expiresAt <= this.now() || receipt.expectedGeneration !== input.expectedGeneration) return fail("device/continuation-invalid", "续接凭据或所有者无效");
       if (receipt.consumedGeneration !== undefined) return { ...this.taskSummary(task), generation: receipt.consumedGeneration, alreadyConsumed: true };
       if (task.state !== "waiting_continuation" || task.generation !== receipt.expectedGeneration) return fail("device/continuation-invalid", "task not waiting");
-      await this.invalidate(task.taskId); task.generation++; task.state = "ready"; receipt.consumedGeneration = task.generation;
+      await this.invalidate(task.taskId); this.activeTask(s, task.taskId); this.sourceEnabled(s, task.sourceId); this.assertLiveConnection(task);
+      task.generation++; task.state = "ready"; delete task.reason; receipt.consumedGeneration = task.generation;
       this.clearTaskContent(task.taskId); if (s.lease?.taskId === task.taskId) { delete s.lease; s.fence++; }
       for (const op of s.operations) if (op.taskId === task.taskId && op.phase === "waiting" && op.operation.startsWith("ui.")) { this.settleNotStarted(op, "device/stale-observation", "observation_superseded"); this.pending.delete(this.opKey(op)); }
       // No execution here: the original trusted agent must re-observe/revalidate.
@@ -206,6 +210,8 @@ export class ControlService {
     let schedule = false;
     const response = await this.change(async (s) => {
       const { task } = this.lookup(caller, s, input.taskId); this.generation(task, input.taskGeneration);
+      if (task.state === "waiting_continuation" && task.reason === "user_resume") return fail("device/continuation-invalid", "等待原任务可信续接");
+      if (task.observeRequired && input.operation.startsWith("ui.") && input.operation !== "ui.observe") return fail("device/stale-observation", "恢复后必须重新观察界面");
       let op = s.operations.find((v) => v.taskId === task.taskId && v.operationId === input.operationId);
       if (op) {
         if (op.requestHash !== requestHash) return fail("device/conflict", "operationId parameters changed");
@@ -247,7 +253,7 @@ export class ControlService {
       if (!TERMINAL.has(task.state) && this.results.has(this.opKey(op))) await this.checkRelease(s, task, op);
       return this.operationView(s, task, op);
     });
-    if (value.result !== undefined) await this.guardReturnedContent(caller, taskId);
+    if (value.result !== undefined) await this.guardReturnedContent(caller, taskId, true, Number(value.generation));
     return value;
   }
   async close(caller: TrustedControlCaller, taskId: string, reason = "completed"): Promise<Record<string, unknown>> {
@@ -264,6 +270,56 @@ export class ControlService {
       await this.invalidate(taskId); task.generation++; await this.releaseLease(s, task); this.clearTaskContent(taskId);
       for (const row of s.operations) if (row.taskId === taskId && row.phase !== "settled") { if (row.phase === "dispatched") { row.phase = "settled"; row.effect = "unknown"; row.error = { code: "device/result-unknown", retryable: false }; } else this.settleNotStarted(row, "device/cancelled"); }
       task.state = "ready"; return this.operationView(s, task, op);
+    });
+  }
+  /** Phone UI only: synchronously fence old work, then durably pause this exact generation. */
+  async pauseTask(taskId: string, expectedGeneration: number): Promise<Record<string, unknown>> {
+    id(taskId, "taskId"); integer(expectedGeneration, -1);
+    const current = this.state.tasks.find((t) => t.taskId === taskId);
+    const token = Symbol(taskId);
+    const interrupted = new Map(this.state.operations.filter((op) => op.taskId === taskId && op.phase !== "settled").map((op) => [op.operationId, op.phase]));
+    // A stale UI click must never invalidate a newer task generation.
+    const mayPause = current && current.generation === expectedGeneration && !TERMINAL.has(current.state) && current.state !== "paused_user";
+    if (mayPause) this.pausingTasks.set(taskId, token);
+    const barrier = mayPause ? this.invalidate(taskId) : Promise.resolve();
+    barrier.catch(() => undefined);
+    try {
+      return await this.change(async (s) => {
+        const task = s.tasks.find((t) => t.taskId === taskId);
+        if (!task || TERMINAL.has(task.state) || this.blockedTasks.has(taskId) || task.generation !== expectedGeneration) return fail("device/continuation-invalid", "暂停目标或代次已失效");
+        if (task.state === "paused_user") return this.taskSummary(task);
+        // A task first committed while this call was queued still needs its native barrier.
+        if (mayPause) await barrier; else await this.invalidate(taskId);
+        task.generation++; task.state = "paused_user"; task.reason = "user_paused";
+        task.pausedGeneration = task.generation; task.observeRequired = true;
+        s.continuations = s.continuations.filter((r) => r.taskId !== taskId);
+        for (const request of s.requests) if (request.taskId === taskId && (request.state === "pending" || request.state === "superseded")) { request.state = "cancelled"; request.reason = "user_paused"; }
+        for (const op of s.operations) if (op.taskId === taskId && (op.phase !== "settled" || interrupted.has(op.operationId))) {
+          if (op.phase === "dispatched" || interrupted.get(op.operationId) === "dispatched") { op.phase = "settled"; op.effect = "unknown"; op.verification = "not_checked"; delete op.waiting; op.error = { code: "device/result-unknown", retryable: false }; }
+          else this.settleNotStarted(op, "device/cancelled", "user_paused");
+          this.pending.delete(this.opKey(op));
+        }
+        if (s.lease?.taskId === taskId) { delete s.lease; s.fence++; }
+        this.clearTaskContent(taskId);
+        this.audit(s, { sourceId: task.sourceId, taskId, action: "task", decision: "user_paused" });
+        return this.taskSummary(task);
+      });
+    } finally { if (this.pausingTasks.get(taskId) === token) this.pausingTasks.delete(taskId); }
+  }
+  /** Phone UI only: issue a one-shot receipt to the original owner; never dispatch or extend TTL. */
+  async resumeTask(taskId: string, expectedGeneration: number): Promise<Record<string, unknown>> {
+    id(taskId, "taskId"); integer(expectedGeneration, -1);
+    return this.change((s) => {
+      const task = s.tasks.find((t) => t.taskId === taskId);
+      if (!task || task.state !== "paused_user" || task.generation !== expectedGeneration || this.blockedTasks.has(taskId) || this.pausingTasks.has(taskId)) return fail("device/continuation-invalid", "恢复目标或代次已失效");
+      this.sourceEnabled(s, task.sourceId); this.assertLiveConnection(task);
+      if (task.policyEpoch !== this.source(s, task.sourceId).policyEpoch) return fail("device/permission-revoked", "任务授权策略已变化");
+      // Effective resources are computed from the unchanged, still-live grants and OS capabilities.
+      this.context(s, task);
+      const receipt: ControlContinuation = { continuationId: this.makeId("continuation"), decisionId: this.makeId("resume-decision"), taskId, sourceId: task.sourceId, ownerId: task.ownerId, ownerEpoch: task.ownerEpoch, connectionId: task.connectionId, expectedGeneration: task.generation, expiresAt: Math.min(task.deadlineAt, this.now() + this.requestTtl), reason: "user_resume" };
+      s.continuations.push(receipt); task.state = "waiting_continuation"; task.reason = "user_resume";
+      this.audit(s, { sourceId: task.sourceId, taskId, action: "task", decision: "user_resume" });
+      return this.taskSummary(task);
     });
   }
   async stopTask(taskId: string): Promise<void> {
@@ -311,7 +367,7 @@ export class ControlService {
   /** Only the phone UI may obtain this picker context; it grants no new resource access. */
   prepareSelectionContext(requestId: string): Promise<NativeControlContext> { return this.prepareSelection(requestId); }
   async prepareSelection(requestId: string): Promise<NativeControlContext> {
-    return this.change(async (s) => { const request = this.liveRequest(s, requestId); const task = this.activeTask(s, request.taskId); const context = this.context(s, task); await this.options.native.installContext(context); return clone(context); });
+    return this.change(async (s) => { const request = this.liveRequest(s, requestId); const task = this.activeTask(s, request.taskId); const context = this.context(s, task); await this.options.native.installContext(context); this.activeTask(s, task.taskId); this.sourceEnabled(s, task.sourceId); this.assertLiveConnection(task); return clone(context); });
   }
   async selectRequest(requestId: string, selection: ControlResource): Promise<ControlPermissionRequest> {
     return this.change((s) => {
@@ -325,7 +381,7 @@ export class ControlService {
       }
       if (!request.selectionChanged) {
         const resolvedKey = hash({ taskId: task.taskId, sourceId: task.sourceId, target: { resourceId: resource.resourceId }, actions: request.actions });
-        const existing = s.requests.find((r) => r.requestId !== request.requestId && r.taskId === task.taskId && r.sourceId === task.sourceId && (r.dedupeKey === resolvedKey || r.resolvedDedupeKey === resolvedKey));
+        const existing = s.requests.find((r) => r.requestId !== request.requestId && r.taskId === task.taskId && r.sourceId === task.sourceId && !(r.state === "cancelled" && r.reason === "user_paused") && (r.dedupeKey === resolvedKey || r.resolvedDedupeKey === resolvedKey));
         if (existing) { request.state = "superseded"; request.reason = "merged:" + existing.requestId; request.resolvedResourceId = resource.resourceId; request.selectionRevision++; return clone(existing); }
         request.resolvedDedupeKey = resolvedKey;
       }
@@ -467,14 +523,14 @@ export class ControlService {
     if (!task || task.sourceId !== c.sourceId) return fail("device/identity-invalid", "task source mismatch");
     // Reconnected sources may only query old terminal summaries.
     if (!TERMINAL.has(task.state) && task.connectionId !== c.connectionId) return fail("device/identity-invalid", "task connection mismatch");
-    if (active && (TERMINAL.has(task.state) || this.blockedTasks.has(taskId))) return fail("device/continuation-invalid", "task terminated");
+    if (active && (TERMINAL.has(task.state) || task.state === "paused_user" || this.pausingTasks.has(taskId) || this.blockedTasks.has(taskId))) return fail("device/continuation-invalid", "task terminated or paused");
     return { task, caller: c };
   }
   private assertLiveConnection(task: ControlTask): void {
     const c = this.connections.get(task.connectionId)?.state;
     if (!c || !c.valid || c.sourceId !== task.sourceId || c.authLeaseExpiresAt !== undefined && c.authLeaseExpiresAt <= this.now()) return fail("device/offline", "connection expired");
   }
-  private activeTask(s: ControlSnapshot, taskId: string): ControlTask { const task = s.tasks.find((t) => t.taskId === taskId); if (!task || this.blockedTasks.has(taskId) || TERMINAL.has(task.state) || task.deadlineAt <= this.now()) return fail("device/permission-expired", "task ended"); return task; }
+  private activeTask(s: ControlSnapshot, taskId: string): ControlTask { const task = s.tasks.find((t) => t.taskId === taskId); if (!task || this.blockedTasks.has(taskId) || this.pausingTasks.has(taskId) || task.state === "paused_user" || TERMINAL.has(task.state) || task.deadlineAt <= this.now()) return fail("device/permission-expired", "task ended"); return task; }
   private generation(task: ControlTask, generation?: number): void { if (generation !== undefined && generation !== task.generation) return fail("device/stale-observation", "task generation changed"); }
   private sameOwner(task: ControlTask, value: ControlOwnerInput): boolean { return task.ownerId === value.ownerId && task.ownerEpoch === value.ownerEpoch && task.originInputId === value.originInputId && task.sessionId === value.sessionId && task.agentId === value.agentId && task.hostBootId === value.hostBootId; }
   private resource(s: ControlSnapshot, resourceId: unknown): ControlResource { return s.resources.find((r) => r.resourceId === resourceId) ?? fail(typeof resourceId === "string" && resourceId.startsWith("intent:") ? "device/intent-not-resolved" : "device/not-found", "resource must be registered by trusted selector"); }
@@ -545,8 +601,9 @@ export class ControlService {
     const dedupeKey = hash({ taskId: task.taskId, sourceId: task.sourceId, target: targetKey, actions: requested });
     const keyed = s.requests.find((r) => r.taskId === task.taskId && r.requestKeys.includes(requestKey));
     if (keyed && (keyed.requestKeyHashes?.[requestKey] ?? keyed.dedupeKey) !== dedupeKey) return fail("device/conflict", "requestKey parameters changed");
-    const canonicalExisting = keyed?.reason?.startsWith("merged:") ? s.requests.find((r) => r.requestId === keyed.reason!.slice(7)) : undefined;
-    const existing = canonicalExisting ?? keyed ?? s.requests.find((r) => r.dedupeKey === dedupeKey || r.resolvedDedupeKey === dedupeKey);
+    const reusable = (r: ControlPermissionRequest | undefined) => r?.state === "cancelled" && r.reason === "user_paused" ? undefined : r;
+    const canonicalExisting = keyed?.reason?.startsWith("merged:") ? reusable(s.requests.find((r) => r.requestId === keyed.reason!.slice(7))) : undefined;
+    const existing = canonicalExisting ?? reusable(keyed) ?? s.requests.find((r) => reusable(r) && (r.dedupeKey === dedupeKey || r.resolvedDedupeKey === dedupeKey));
     if (existing) { if (!canonicalExisting && !existing.requestKeys.includes(requestKey)) { existing.requestKeys.push(requestKey); existing.requestKeyHashes = { ...existing.requestKeyHashes, [requestKey]: dedupeKey }; } return existing; }
     if (s.requests.filter((r) => r.taskId === task.taskId).length >= 200) return fail("device/too-large", "task request budget exceeded");
     const request: ControlPermissionRequest = { requestId: this.makeId("permission"), taskId: task.taskId, sourceId: task.sourceId, requestKeys: [requestKey], requestKeyHashes: { [requestKey]: dedupeKey }, target: normalized, actions: requested, state: "pending", dedupeKey, taskGeneration: task.generation, policyEpoch: task.policyEpoch, selectionRevision: 0, ...(resolvedResourceId ? { resolvedResourceId } : {}), createdAt: this.now(), deadlineAt: Math.min(task.deadlineAt, this.now() + this.requestTtl) };
@@ -606,12 +663,17 @@ export class ControlService {
         }
         if (typeof input.input.artifactId === "string") { const artifact = this.artifact(task, input.input.artifactId); if (!artifact.sealed || !artifact.data) return fail("device/conflict", "write artifact must be sealed"); nativeInput.input.dataBase64 = encodeBase64(artifact.data); }
         await this.options.native.installContext(context);
+        // Pause/stop/revoke can begin synchronously while installation awaits native.
+        this.lookup(caller, s, taskId); this.activeTask(s, taskId); this.sourceEnabled(s, task.sourceId); this.assertLiveConnection(task);
         if (input.operation === "file.create") { const selected = this.resource(s, input.input.resourceId); if (selected.kind === "file") { selected.selection = "existing"; selected.systemActions = selected.systemActions.filter((action) => action !== "create"); } }
         op.phase = "dispatched"; op.effect = "unknown";
         // The copied native input retains its observation; callers cannot reuse it while effects settle.
         if (input.operation.startsWith("ui.") && input.operation !== "ui.observe") this.retireObservations(taskId);
       });
       if (!context || !nativeInput) return;
+      // Storage may have yielded after journaling. Never enter native after a synchronous barrier.
+      const live = this.lookup(caller, this.state, taskId).task; this.activeTask(this.state, taskId);
+      if (live.generation !== context.generation || live.policyEpoch !== context.policyEpoch || this.state.settings.revision !== context.settingsRevision) return fail("device/permission-revoked", "dispatch context changed");
       // Ledger is durable before entering native; aborting JS never claims rollback.
       const outcome = await this.options.native.execute({ context, operationId, operation: nativeInput.operation, input: nativeInput.input });
       await this.settle(taskId, operationId, context, outcome);
@@ -622,6 +684,8 @@ export class ControlService {
   private async settle(taskId: string, operationId: string, context: NativeControlContext, outcome: NativeControlOutcome): Promise<void> {
     await this.change(async (s) => {
       const task = s.tasks.find((t) => t.taskId === taskId); const op = s.operations.find((v) => v.taskId === taskId && v.operationId === operationId); if (!task || !op) return;
+      // A paused generation is permanently retired, even if the task resumed or later terminated.
+      if (task.pausedGeneration !== undefined && context.generation < task.pausedGeneration) { this.pending.delete(this.opKey(op)); return; }
       op.phase = "settled"; op.effect = ["not_started", "executed", "unknown"].includes(outcome.effect) ? outcome.effect : "unknown"; op.verification = outcome.verification ?? "not_checked";
       if (outcome.error) op.error = { code: outcome.error.code, retryable: false }; else delete op.error;
       if (!TERMINAL.has(task.state) && task.generation === context.generation && task.policyEpoch === context.policyEpoch && s.settings.revision === context.settingsRevision) {
@@ -636,7 +700,7 @@ export class ControlService {
   private bindNativeResult(s: ControlSnapshot, task: ControlTask, op: ControlOperationRecord, raw: unknown): unknown {
     const result = clone(record(raw));
     if (op.operation.startsWith("ui.") && op.operation !== "ui.observe") assertDeviceControlFrameBudget(result, DEVICE_CONTROL_LIMITS.maxOperationBytes);
-    if (op.operation === "ui.observe") this.bindObservation(task, op.resourceIds[0]!, result);
+    if (op.operation === "ui.observe") { this.bindObservation(task, op.resourceIds[0]!, result); delete task.observeRequired; }
     else if (op.operation.startsWith("ui.") && result.observation !== undefined) {
       const observation = record(result.observation), resource = this.resource(s, op.resourceIds[0]);
       // Post-action observations may only continue the same authorized app and Android user.
@@ -702,8 +766,9 @@ export class ControlService {
     if (task.policyEpoch !== this.source(s, task.sourceId).policyEpoch) return fail("device/permission-revoked", "policy changed during native release check");
   }
   /** Recheck after durable commit: revoke/stop may race storage or the asynchronous native gate. */
-  private async guardReturnedContent(caller: TrustedControlCaller, taskId: string, native = true): Promise<void> {
+  private async guardReturnedContent(caller: TrustedControlCaller, taskId: string, native = true, expectedGeneration?: number): Promise<void> {
     const before = this.state; const { task } = this.lookup(caller, before, taskId);
+    if (expectedGeneration !== undefined && task.generation !== expectedGeneration) return fail("device/permission-revoked", "content generation retired before return");
     const generation = task.generation, policyEpoch = task.policyEpoch, revision = before.settings.revision;
     await this.checkRelease(before, task, undefined, native);
     const current = this.state; const latest = this.lookup(caller, current, taskId).task;
@@ -713,7 +778,7 @@ export class ControlService {
   private opKey(op: Pick<ControlOperationRecord, "taskId" | "operationId">): string { return op.taskId + "\0" + op.operationId; }
   private operationView(s: ControlSnapshot, task: ControlTask, op: ControlOperationRecord): Record<string, unknown> {
     const summary = { accepted: true, ...clone(op), ...this.taskSummary(task), contentAvailable: false }; delete (summary as Partial<ControlOperationRecord>).requestHash;
-    if (!TERMINAL.has(task.state) && task.generation === op.generation && !s.settings.paused && this.source(s, task.sourceId).enabled) {
+    if (!TERMINAL.has(task.state) && task.state !== "paused_user" && !this.pausingTasks.has(task.taskId) && task.generation === op.generation && !s.settings.paused && this.source(s, task.sourceId).enabled) {
       const result = this.results.get(this.opKey(op)); if (result !== undefined) return { ...summary, contentAvailable: true, result: clone(result) };
     }
     return summary;
@@ -777,6 +842,11 @@ export class ControlService {
         const receipt = next.continuations.find((r) => r.taskId === task.taskId && r.consumedGeneration === undefined);
         emit(task, { kind: "permission", state: request.state, requestId: request.requestId, ...(request.decisionId ? { decisionId: request.decisionId } : {}), ...(receipt && !TERMINAL.has(task.state) ? { continuation: clone(receipt) } : {}) });
       }
+    }
+    for (const receipt of next.continuations) if (receipt.reason === "user_resume" && receipt.consumedGeneration === undefined && !previous.continuations.some((r) => r.continuationId === receipt.continuationId)) {
+      const task = next.tasks.find((t) => t.taskId === receipt.taskId)!;
+      // Reuse the existing permission continuation envelope without creating an authorization card.
+      emit(task, { kind: "permission", state: "waiting_continuation", requestId: receipt.decisionId, decisionId: receipt.decisionId, reason: "user_resume", continuation: clone(receipt) });
     }
     for (const op of next.operations) {
       const before = previous.operations.find((v) => v.taskId === op.taskId && v.operationId === op.operationId); const task = next.tasks.find((v) => v.taskId === op.taskId)!;

@@ -91,7 +91,7 @@ export async function createControlAdministration(options: {
         sources: s.sources.map((source) => { const host = hosts.find((h) => hostControlSourceId(h) === source.sourceId); return { sourceId: source.sourceId, kind: source.kind, displayName: source.displayName ?? host?.hostName ?? (source.kind === "local" ? "本机助手" : "已配对电脑"), enabled: source.enabled,
           online: source.kind === "local" ? Boolean(localPolicy) : client.phase.kind === "ready" && client.currentHost !== null && hostControlSourceId(client.currentHost) === source.sourceId, dataDestination: destination(source.sourceId) }; }),
         resources: s.resources.map(viewResource), grants: s.grants.map((g) => ({ ...g })),
-        tasks: s.tasks.filter((t) => !TERMINAL.has(t.state)).map((t) => ({ taskId: t.taskId, sourceId: t.sourceId, summary: "手机任务 " + t.taskId, state: t.state, controlsUi: s.lease?.taskId === t.taskId })),
+        tasks: s.tasks.filter((t) => !TERMINAL.has(t.state)).map((t) => ({ taskId: t.taskId, sourceId: t.sourceId, summary: "手机任务 " + t.taskId, state: t.state, generation: t.generation, controlsUi: s.lease?.taskId === t.taskId })),
         requests: s.requests.map((r) => requestView(r, s)),
         audit: s.audit.map((a, i) => ({ auditId: "audit:" + i + ":" + a.at, at: iso(a.at), sourceId: a.sourceId, resourceSummary: s.resources.find((r) => r.resourceId === a.resourceId)?.displayName ?? "任务与策略", actions: a.action.split(",").filter((v): v is ControlAction => ["read", "create", "modify", "rename", "move", "delete", "observe", "act"].includes(v)), decision: a.decision, result: a.decision })),
         migrationPending, migrationDirectories: await options.migrationDirectories?.() ?? [], submissionAdapters: caps.submissionAdapters,
@@ -101,6 +101,8 @@ export async function createControlAdministration(options: {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async updateSettings(patch) { await service.updateSettings(patch); emit(); },
     async stopTask(taskId) { await service.stopTask(taskId); emit(); },
+    async pauseTask(taskId, expectedGeneration) { await service.pauseTask(taskId, expectedGeneration); emit(); },
+    async resumeTask(taskId, expectedGeneration) { await service.resumeTask(taskId, expectedGeneration); emit(); },
     async setSourceEnabled(sourceId, enabled) { await service.setSourceEnabled(sourceId, enabled); emit(); },
     async ensureSystemPermission(id) {
       // Accessibility is enabled by a user in Settings; this request method never navigates implicitly.

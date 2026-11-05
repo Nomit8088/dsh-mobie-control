@@ -89,6 +89,7 @@ export declare class DeviceTaskOwners {
     turnStopping(agent: HostAgent): void;
     /** Check state after every await, including the continuation RPC, before waking. */
     isCurrent(state: OwnerState): boolean;
+    clearDeliveries(state: OwnerState): void;
     wake(state: OwnerState, summary: string): boolean;
     end(agent: HostAgent, reason: string): void;
     disconnect(connectionId: string): void;

@@ -32,6 +32,7 @@ export declare class DeviceControlChannel {
     private readonly decisions;
     private readonly continuations;
     private readonly operationIds;
+    private readonly suspended;
     private readonly operations;
     private readonly requests;
     private readonly notices;
@@ -50,6 +51,8 @@ export declare class DeviceControlChannel {
     private connection;
     private assertConnection;
     private assertOwner;
+    private taskGuard;
+    private invalidateTaskContent;
     private discover;
     private registerScoped;
     private execute;

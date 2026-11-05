@@ -21,7 +21,10 @@ export interface TrustedControlCaller { readonly token: string }
 export interface TrustedSourceInput { sourceId: string; kind: "local" | "host"; connectionId?: string; authLeaseExpiresAt?: number }
 export interface ControlOwnerInput { ownerId: string; ownerEpoch: number; originInputId: string; sessionId?: string; agentId?: string; hostBootId?: string }
 export type ControlTaskState = "created" | "ready" | "running" | "waiting_authorization" | "waiting_system_permission" | "waiting_unlock" | "waiting_confirmation" | "waiting_continuation" | "paused_user" | "succeeded" | "failed" | "cancelled" | "expired";
-export interface ControlTask extends ControlOwnerInput { taskId: string; sourceId: string; deviceId: string; connectionId: string; generation: number; policyEpoch: number; state: ControlTaskState; createdAt: number; deadlineAt: number; reason?: string }
+export interface ControlTask extends ControlOwnerInput { taskId: string; sourceId: string; deviceId: string; connectionId: string; generation: number; policyEpoch: number; state: ControlTaskState; createdAt: number; deadlineAt: number; reason?: string;
+  /** Pause retires every earlier worker and requires a newly authorized UI observation. */
+  pausedGeneration?: number; observeRequired?: boolean;
+}
 export interface ControlPermissionRequest {
   requestId: string; taskId: string; sourceId: string; requestKeys: string[]; requestKeyHashes?: Record<string, string>;
   target: { kind: "resource"; resourceId: string } | { kind: "intent"; intentId: string; intent: ResourceIntentInput };
@@ -29,7 +32,7 @@ export interface ControlPermissionRequest {
   dedupeKey: string; resolvedDedupeKey?: string; taskGeneration: number; policyEpoch: number; selectionRevision: number;
   resolvedResourceId?: string; selectionChanged?: boolean; reason?: string; decisionId?: string; createdAt: number; deadlineAt: number;
 }
-export interface ControlContinuation { continuationId: string; taskId: string; sourceId: string; connectionId: string; ownerId: string; ownerEpoch: number; decisionId: string; expectedGeneration: number; expiresAt: number; consumedGeneration?: number }
+export interface ControlContinuation { continuationId: string; taskId: string; sourceId: string; connectionId: string; ownerId: string; ownerEpoch: number; decisionId: string; expectedGeneration: number; expiresAt: number; consumedGeneration?: number; /** Trusted internal cause; omitted from wire receipt. */ reason?: "user_resume" }
 export type ControlOperationName = "ui.observe" | "ui.tap" | "ui.longPress" | "ui.scroll" | "ui.setText" | "ui.openApp" | "ui.back" | "file.list" | "file.search" | "file.read" | "file.create" | "file.modify" | "file.rename" | "file.move" | "file.delete" | "media.recent" | "calendar.upcoming";
 export interface ControlOperationInput { taskId: string; taskGeneration?: number; operationId: string; operation: ControlOperationName; input: Record<string, unknown> }
 export interface ControlOperationRecord {
@@ -61,6 +64,7 @@ export interface ControlEvent {
   kind: "task" | "permission" | "operation"; state: string; requestId?: string; operationId?: string;
   /** Trusted adapter event only; strip before exposing to the model. */
   decisionId?: string;
+  reason?: "user_resume";
   operation?: Pick<ControlOperationRecord, "operationId" | "phase" | "effect" | "verification" | "error">;
   continuation?: ControlContinuation;
 }

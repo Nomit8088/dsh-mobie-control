@@ -303,6 +303,15 @@ export function DeviceControlScreen() {
     title = "当前任务";
     content = <PageScroll><ControlSection>{snapshot.tasks.length ? snapshot.tasks.map((task) => <View key={task.taskId}>
       <ControlRow title={sourceName(task.sourceId)} subtitle={task.summary} value={taskStateLabel(task.state)} />
+      {task.generation !== undefined && (task.state === "paused_user" ? api.resumeTask : api.pauseTask) ? <View style={{ padding: 16, paddingTop: 0 }}>
+        <ActionButton label={task.state === "paused_user" ? "继续此任务" : "暂停此任务"} disabled={busy("task:" + task.taskId) || task.state === "paused_user" && (snapshot.settings.paused || !snapshot.sources.find((source) => source.sourceId === task.sourceId)?.enabled)} onPress={() => void run("task:" + task.taskId, async () => {
+          const current = snapshotRef.current?.tasks.find((row) => row.taskId === task.taskId);
+          if (!current || current.generation !== task.generation || current.state !== task.state) throw new Error("任务状态已变化，请刷新后重试");
+          if (task.state === "paused_user") { await api.resumeTask!(task.taskId, task.generation!); if (mounted.current) showToast("已通知原任务重新核验并继续；不会重放旧操作", "info"); }
+          else { await api.pauseTask!(task.taskId, task.generation!); if (mounted.current) showToast("任务已暂停；已发生的操作无法回滚", "info"); }
+        })} />
+        {task.state === "paused_user" ? <ControlNote>保留原任务与到期时间。继续后将重新核验授权和当前界面，暂停前的操作不会自动重放。</ControlNote> : null}
+      </View> : null}
       <View style={{ padding: 16, paddingTop: 0 }}><ActionButton label={task.controlsUi ? "停止当前控制任务" : "停止此任务"} variant="danger" disabled={busy("task:" + task.taskId)} onPress={() => void run("task:" + task.taskId, async () => { await api.stopTask(task.taskId); if (mounted.current) showToast("已停止任务；已发生的操作无法回滚", "info"); })} /></View>
     </View>) : <ControlNote>当前没有活动任务</ControlNote>}</ControlSection></PageScroll>;
   } else if (page.kind === "policy") {

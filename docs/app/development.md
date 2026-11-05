@@ -118,6 +118,18 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 [输入持久化控制器](../../apps/mobile/src/store/composer-persistence.ts)约 500 ms 合并写入，后台/卸载尝试 flush，发送前等待保存；准备阶段立即锁定输入、附件增删及重复发送，保存失败释放锁并保留输入。异步恢复不能覆盖新输入，发送完成按正文条件清理，旧清理不能复活已发送草稿或删除新编辑。最多 30 份、单份 32768 UTF-16 字符、JSON 总量 256 KiB；优先回收旧普通草稿，创建保护记录不淘汰。损坏或未知格式保留原数据并报错，解除绑定按精确 host/binding 清理并拒绝晚到写入。UI 恢复附件时只提醒重选，不保存 URI、附件字节、上传 ID 或权限。系统突然结束进程时，尚未到达写入窗口的编辑可能丢失。
 
+## 系统语音草稿
+
+[语音契约](../../apps/mobile/src/contracts/speech.ts)通过可选 deps 在 bootstrap 接线；[运行时](../../apps/mobile/src/speech/runtime.ts)由每个聊天输入页持有，区分 idle/starting/listening/transcribing。requestId、电脑/绑定/路由/连接代次/会话范围和每次输入修订共同限制结果；编辑后再改回相同文字也会作废旧识别。仅终态文字在原草稿未改变时追加，经既有持久化保存，始终由用户发送。权限请求只由点击触发；后台、切换、发送、取消、卸载和超时退役请求，旧回调不能回写。
+
+[原生系统识别](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusSpeechRecognizer.kt)使用 Android SpeechRecognizer，不增加识别依赖、音频文件或后台录音服务。监听与收尾分别有 60 秒/15 秒上限，服务可自行联网；页面提前披露。旧 APK 缺方法或系统无服务时明确降级，需新 APK 验证首次授权、拒绝后设置恢复、厂商回调、切后台与语种支持。入口目前仅在 ChatScreen，不宣称本地助手已有语音输入。
+
+## 手机任务暂停与原 owner 续接
+
+[统一服务](../../apps/mobile/src/device/control-service.ts)只向手机管理界面开放带 expectedGeneration 的 pauseTask/resumeTask。暂停同步围栏旧工作，使用非终态原生 invalidateTask，推进 generation 并清理内容/请求/旧凭据、释放租约；副作用不明按 unknown 结算。恢复复核原来源、连接租约、策略、任务期限及有效资源，进入 waiting_continuation，复用既有一次性凭据供原 owner 消费，不引入远端暂停/恢复 RPC。
+
+[本地 owner](../../apps/mobile/src/agent/task-owner.ts)保留逻辑目标并中断当前模型 turn，抑制旧结果/历史回调；续接后新模型上下文要求观察，离线技能不自动重放。bridge 同样隔离暂停代次的旧响应、调用 ID、图片变换和待投递通知，成功消费原 owner 凭据后才恢复通知。任务页按钮与服务均校验代次；全局暂停仍终止任务。该链路不保证进程死亡后的恢复，真实模型、权限和设备竞争另验。
+
 ## 阅读位置与内容复用
 
 [阅读仓库](../../apps/mobile/src/chat/reading-position.ts)只保存电脑/绑定/会话范围、消息锚点、是否跟随最新及展开行 ID，最多 64 个会话、128 KiB 和每会话 64 个展开项。hook 在退出/后台 flush，恢复最多自动取三页，再提供继续入口；标识与序号都需核对，压缩/替换后不凭邻近序号猜锚点。[聊天页](../../apps/mobile/src/screens/ChatScreen.tsx)保留 inverted FlatList，恢复到消息行，不宣称像素级稳定或真机滚动已验收。

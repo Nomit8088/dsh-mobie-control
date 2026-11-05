@@ -16,6 +16,7 @@
 | 本地新会话草稿、首次发送创建与历史空白过滤 | App + bridge | 已实现；[草稿生命周期](../app/development.md)、[列表口径](protocol.md)；两端需更新，真机/实际宿主验收另做 |
 | 文字草稿跨返回/重启恢复与创建保护 | App | 已实现；[草稿生命周期](../app/development.md#本地会话草稿)；文字加密隔离保存，附件重选，不自动发送；进程突然结束可能丢失尚未写入的编辑，真机重启待验收 |
 | 聊天阅读锚点、工具组展开恢复与新消息入口 | App | 已实现；[阅读与内容复用](../app/development.md#阅读位置与内容复用)；自动恢复最多三页、失效位置提示，恢复到行而非像素；Android 长列表待验收 |
+| 系统语音填入聊天草稿 | App | 已实现；[语音使用](../app/usage.md#系统语音输入)；主动申请录音权限，系统服务可能联网，结果不自动发送，取消/切换/编辑隔离；需新 APK，服务与 ROM 待验收 |
 | 只读工具展示卡片 | App | 已实现；只解析有界文本、状态、键值和列表，非法结构回退原文，不执行插件代码 |
 | 正文引用及本地 Markdown 预览/系统保存 | App | 已实现；[使用说明](../app/usage.md#工作区与会话)；仅已加载用户/助手正文，1000 条/512 KiB，系统保存需新 APK，旧 APK 可预览；真机选择器待验收 |
 | 工作区选择、分页会话列表、归档、置顶、排序 | bridge + App | 已实现；[分页记录](../archive/handoff/2026-10-26-session-list-scaling.md) |
@@ -36,6 +37,7 @@
 | 主机 present 交付物读取、缓存与预览 | bridge + App | 已实现；[App 使用](../app/usage.md)；HTML/Markdown/代码/图片/PDF/表格离线渲染，Office 经可选主机转换；Android WebView 与真实宿主转换待验收 |
 | 本地助手、模型适配与账户授权流程 | App | 已实现；[本地助手与控制](../app/device-control.md)；真人账号推理与设备生命周期另验 |
 | 来源隔离、ResourceIntent、手机文件和视觉控制 v2 | App + bridge；Gateway 透明转发 | 已实现；[v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)；UI 动作有界核验和授权内新无图观察，点击/长按新增派发前最多四层合格祖先选择且不在派发后重试，详见[手机控制](../app/device-control.md)，系统/ROM 实机矩阵待验 |
+| 单个手机任务暂停与原 owner 续接 | App + bridge | 已实现；[手机控制](../app/device-control.md#暂停和恢复单个任务)；手机任务页主动操作，清旧内容/请求并释放租约，续接须新观察，不延长 TTL/重放技能；远端需新版 bridge，真实模型/设备待验收 |
 | 手机授权分层列表、资源详情与系统权限管理 | App | 已实现；[手机控制说明](../app/device-control.md)；真实 ROM 权限弹窗及设置返回需设备验收 |
 | APK 离线签名、校验、分发、下载及安装入口 | App + Gateway | 已实现；[App 开发](../app/development.md)、[网关运维](../gateway/operations.md) |
 | 开屏、深浅色、字号和减少动态效果 | App | 已实现；[视觉规范](../app/ui-style.md)；目标设备冷启动仍需回归 |

@@ -153,6 +153,22 @@ test('media request only locks its own action; back, pause and stop remain usabl
  }finally{wait.resolve(false);await f.flush();f.dispose()}
 });
 
+test('phone task pause/resume passes exact generation and retains a separate permanent stop',async()=>{
+ const f=fixture({tasks:[{taskId:'task:one',sourceId:'local',summary:'浏览地图',state:'running',generation:7,controlsUi:true}]});
+ f.api.pauseTask=async(id,generation)=>{f.calls.push(['pauseTask',id,generation]);Object.assign(f.snapshot.tasks[0],{state:'paused_user',generation:8,controlsUi:false})};
+ f.api.resumeTask=async(id,generation)=>{f.calls.push(['resumeTask',id,generation]);Object.assign(f.snapshot.tasks[0],{state:'waiting_continuation'})};
+ try{await f.flush();await f.press('当前任务');await f.press('暂停此任务');assert.deepEqual(f.calls.find(row=>row[0]==='pauseTask'),['pauseTask','task:one',7]);
+ await f.emit();assert.match(f.visible(),/保留原任务与到期时间/);await f.press('继续此任务');assert.deepEqual(f.calls.find(row=>row[0]==='resumeTask'),['resumeTask','task:one',8]);
+ assert.equal(f.calls.some(row=>row[0]==='stop'),false);await f.press('停止此任务');assert.ok(f.calls.some(row=>row[0]==='stop'));
+ }finally{f.dispose()}
+});
+test('resume is disabled while all model access is paused or the source is disabled',async()=>{
+ for(const disabled of ['settings','source']){
+  const f=fixture({tasks:[{taskId:'task:one',sourceId:'local',summary:'浏览地图',state:'paused_user',generation:2,controlsUi:false}]});
+  f.api.resumeTask=async()=>assert.fail('disabled resume executed');if(disabled==='settings')f.snapshot.settings.paused=true;else f.snapshot.sources[0].enabled=false;
+  try{await f.flush();await f.press('当前任务');assert.equal(f.find('继续此任务','Pressable').props.disabled,true);assert.notEqual(f.find('停止此任务','Pressable').props.disabled,true)}finally{f.dispose()}
+ }
+});
 test('granted/partial or permanently denied permission opens settings; AppState refresh determines displayed state',async()=>{
  const f=fixture();try{await f.flush();await f.press('日历');assert.match(f.visible(),/已允许/);assert.match(f.visible(),/来源授权/);await f.press('前往系统权限设置');assert.deepEqual(f.calls.filter(row=>row[0]==='openSettings'),[['openSettings','calendar']]);assert.equal(f.calls.filter(row=>row[0]==='permission').length,0);
  f.snapshot.capabilities.find(row=>row.id==='calendar').systemPermission={status:'partial',canAskAgain:false};for(const fn of f.events.app)fn('active');await f.flush();assert.match(f.visible(),/已允许部分访问/);await f.back();

@@ -16,7 +16,7 @@ export function projectControlEvent(value: ControlEvent): DeviceControlEventFram
   if (value.kind === "task") event = { type: "task", state: value.state };
   else if (value.kind === "operation") { if (!value.operation) return null; event = { type: "operation", operation: operationSummary(value.operation) }; }
   else {
-    event = { type: "permission", requestId: value.requestId, ...(value.continuation?.decisionId ?? value.decisionId ? { decisionId: value.continuation?.decisionId ?? value.decisionId } : {}), ...(value.continuation ? { continuation: continuationValue(value.continuation as unknown as Record<string, unknown>) } : {}) };
+    event = { type: "permission", requestId: value.requestId, ...(value.reason ? { reason: value.reason } : {}), ...(value.continuation?.decisionId ?? value.decisionId ? { decisionId: value.continuation?.decisionId ?? value.decisionId } : {}), ...(value.continuation ? { continuation: continuationValue(value.continuation as unknown as Record<string, unknown>) } : {}) };
   }
   return makeDeviceControlEvent({ taskId: value.taskId, generation: value.generation, seq: value.seq, event: event as DeviceControlEventFrame["event"] }, [CAP_DEVICE_CONTROL_V2]);
 }

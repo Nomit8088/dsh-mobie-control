@@ -11,6 +11,7 @@
  */
 import { requireNativeModule } from "expo";
 import type { EventEmitter } from "expo";
+import type { SpeechNativeEvent } from "../../src/contracts/speech.ts";
 
 /** TLS handshake facts of the pinned request (docs/shared/protocol.md §2.1/§3.3.1). */
 export interface NativeTlsInfo {
@@ -174,6 +175,12 @@ export interface DshMobileNativeApi {
   /** Optional in older installed APKs; metadata never asserts vendor switches are enabled. */
   getBackgroundGuide?(): Promise<{ manufacturer: string; brand: string }>;
   openBackgroundGuideStep?(step: "autostart" | "battery" | "app_details"): Promise<void>;
+  /** Optional on older APKs. User-initiated system dictation; no tool or host access. */
+  speechCapabilities?(): Promise<{ available: boolean }>;
+  speechRequestPermission?(): Promise<"granted" | "denied" | "blocked">;
+  speechStart?(requestId: string): Promise<void>;
+  speechStop?(requestId: string): Promise<void>;
+  speechCancel?(requestId: string): Promise<void>;
   /** Phone UI only: bounded local diagnostics, never exposed as model tools. */
   diagnosticsPrepare?(): Promise<unknown>;
   diagnosticsGetSystemFacts?(): Promise<unknown>;
@@ -294,6 +301,7 @@ export interface DshMobileNativeApi {
 }
 
 export type DshMobileNativeEvents = {
+  onSpeechEvent: (event: SpeechNativeEvent) => void;
   onNotificationAction: (action: NativeNotificationAction) => void;
   onSocketEvent: (event: NativeSocketEvent) => void;
   onUpdateDownloadEvent: (snapshot: NativeUpdateDownloadState) => void;
