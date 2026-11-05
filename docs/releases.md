@@ -65,11 +65,11 @@ pnpm release:check app --json
 版本命令默认只预览，显式 `--write` 才修改版本源：
 
 ```powershell
-pnpm release:version bridge 0.2.0
-pnpm release:version bridge 0.2.0 --write
+pnpm release:version bridge 0.2.1
+pnpm release:version bridge 0.2.1 --write
 
-pnpm release:version app 0.6.0 --android-version-code 9
-pnpm release:version app 0.6.0 --android-version-code 9 --write
+pnpm release:version app 0.6.1 --android-version-code 14
+pnpm release:version app 0.6.1 --android-version-code 14 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 
 pnpm release:version gateway 0.1.0

@@ -23,7 +23,8 @@
       "userInterfaceStyle": "automatic",
       "permissions": [
         "android.permission.CAMERA",
-        "android.permission.INTERNET"
+        "android.permission.INTERNET",
+        "android.permission.RECORD_AUDIO"
       ]
     },
     "plugins": [
@@ -39,7 +40,7 @@
         {
           "photosPermission": "读取相册中的照片，作为附件发送到你的电脑",
           "cameraPermission": "拍摄照片，作为附件发送到你的电脑",
-          "microphonePermission": false
+          "microphonePermission": "使用系统语音识别，将你主动录入的语音转成聊天草稿，不会自动发送"
         }
       ],
       [
@@ -60,7 +61,8 @@
           }
         }
       ],
-      "./plugins/withSplashAppearance.js"
+      "./plugins/withSplashAppearance.js",
+      "./plugins/withSpeechPermission.js"
     ],
     "web": {
       "favicon": "./assets/favicon.png"

@@ -122,7 +122,7 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 [语音契约](../../apps/mobile/src/contracts/speech.ts)通过可选 deps 在 bootstrap 接线；[运行时](../../apps/mobile/src/speech/runtime.ts)由每个聊天输入页持有，区分 idle/starting/listening/transcribing。requestId、电脑/绑定/路由/连接代次/会话范围和每次输入修订共同限制结果；编辑后再改回相同文字也会作废旧识别。仅终态文字在原草稿未改变时追加，经既有持久化保存，始终由用户发送。权限请求只由点击触发；后台、切换、发送、取消、卸载和超时退役请求，旧回调不能回写。
 
-[原生系统识别](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusSpeechRecognizer.kt)使用 Android SpeechRecognizer，不增加识别依赖、音频文件或后台录音服务。监听与收尾分别有 60 秒/15 秒上限，服务可自行联网；页面提前披露。旧 APK 缺方法或系统无服务时明确降级，需新 APK 验证首次授权、拒绝后设置恢复、厂商回调、切后台与语种支持。入口目前仅在 ChatScreen，不宣称本地助手已有语音输入。
+[原生系统识别](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusSpeechRecognizer.kt)使用 Android SpeechRecognizer，不增加识别依赖、音频文件或后台录音服务。监听与收尾分别有 60 秒/15 秒上限，服务可自行联网；页面提前披露。旧 APK 缺方法或系统无服务时明确降级，需新 APK 验证首次授权、拒绝后设置恢复、厂商回调、切后台与语种支持。入口目前仅在 ChatScreen，不宣称本地助手已有语音输入。[Expo 配置](../../apps/mobile/app.json)明确声明录音权限；最后执行的[语音权限插件](../../apps/mobile/plugins/withSpeechPermission.js)清除旧增量 prebuild 遗留的移除标记。不能将图片选择器的 `microphonePermission` 设为 `false`，否则它会强制移除原生模块的权限声明。发版须从最终 APK 核实 `RECORD_AUDIO`，源码声明或 Kotlin 编译通过不能替代此检查。
 
 ## 手机任务暂停与原 owner 续接
 
