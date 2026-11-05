@@ -8,6 +8,7 @@
  * used by unit tests.
  */
 import type { DeviceControlApi } from "../contracts/device-control.ts";
+import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
 import type { AppClient, ClientEvents, PairingApi } from "../contracts/client.ts";
 import type { ChatReducer } from "../contracts/chat.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
@@ -104,6 +105,7 @@ export interface AppDependencies {
   conversationExport?: ConversationExportRuntime;
   /** User-initiated phone system recognition; final text only populates the current draft. */
   speech?: SpeechInput;
+  pluginClipboard?: PluginClipboard;
   /**
    * Fan-out registration for ClientEvents (bootstrap provides it so the UI
    * store, the self-test harness and diagnostics can all observe frames).

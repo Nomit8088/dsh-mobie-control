@@ -30,6 +30,9 @@
 | 后台设置向导与系统状态刷新 | App | 已实现；[使用说明](../app/usage.md)；小米优先、其他品牌文字路径，厂商开关保持手动核对；返回刷新与 HyperOS 跳转待真机验收 |
 | 繁忙时排队 / steer、队列查看 / 编辑 / 移除 / 立即发送 | bridge + App | 已实现；[App 使用](../app/usage.md)；写操作依赖宿主 `session/queue` 能力 |
 | 会话目标状态、暂停/恢复、编辑与清除 | bridge + App | 已实现；[目标协议](protocol.md)与[App 使用](../app/usage.md)；持久投影和运行时 activation 分开，缺能力只读 |
+| 已有定时计划列表、搜索/状态筛选、详情、投递历史及规则编辑 | bridge + App | 已实现、环境待验收；[使用说明](../app/usage.md#定时计划)、[协议](protocol.md#516-已有定时计划管理)；历史是收件箱投递证据，不代表模型完成；不新建计划 |
+| 定时计划暂停/恢复、立即运行及 CAS 删除 | Host 扩展 + bridge + App | 已实现、环境待验收；[Host 扩展](../../tools/host-extensions/schedule-v1/README.md)仅锁定 DSH 0.2.1-rc.2，当前运行中宿主未安装；原计划/会话执行，完整记录及状态 CAS，unknown 不重投 |
+| 聊天可信插件表单与单次动作 | bridge + App + trusted provider | 已实现、环境待验收；[使用说明](../app/usage.md#聊天插件交互)、[协议](protocol.md#517-可信插件交互)；需主动注册，独立于只读 metadata；文字、单/多选及必填确认，租约/handler/原始点击限制，返回不自动发送；原生复制需新 APK |
 | 模型、推理强度、权限及 Agent 预设选择 | bridge + App | 已实现；按宿主清单与能力开放 |
 | 子代理历史、后台 job 输出与请求停止 | bridge + App | 已实现；[会话活动记录](../archive/handoff/2026-10-21-session-activity.md) |
 | 图片 / 文件附件上传 | bridge + App | 已实现；[附件记录](../archive/handoff/2026-10-21-attachments.md) |

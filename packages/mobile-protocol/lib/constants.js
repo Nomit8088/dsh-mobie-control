@@ -1,4 +1,6 @@
 /** Frozen mobile/v1 constants (see docs/shared/protocol.md §2–§4). */
+import { SCHEDULE_CAPABILITIES } from "./schedules.js";
+import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.js";
 export const PROTOCOL_VERSION = "mobile/v1";
 /** Defaults announced in hello_ok.limits; the server may narrow them. */
 export const DEFAULT_LIMITS = {
@@ -44,6 +46,8 @@ export const DEFAULT_LIMITS = {
  * session list when it is absent; they must not treat that as an error.
  */
 export const BRIDGE_CAPABILITIES = [
+    ...SCHEDULE_CAPABILITIES,
+    CAP_PLUGIN_INTERACTIONS,
     "host/info",
     "notification/subscribe",
     "workspace/list",

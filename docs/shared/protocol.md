@@ -14,6 +14,8 @@
 | 手机控制 v2 | [device-control](../../packages/mobile-protocol/src/device-control.ts) | [手机控制](../app/device-control.md)、[原生支持边界](../../apps/mobile/modules/dsh-mobile-native/CONTROL-V2.md) |
 | Gateway 接入与连接 | [HTTP routes](../../packages/gateway/src/routes.ts)、[connect](../../packages/gateway/src/connect.ts)、[router](../../packages/gateway/src/router.ts) | §2.7、§3.2.4、§8 与[网关指南](../gateway/operations.md) |
 | 主会话完成通知 | [notifications](../../packages/mobile-protocol/src/notifications.ts) | §5.15；可选 notification/subscribe，独立于聊天订阅 |
+| 已有定时计划管理 | [schedules](../../packages/mobile-protocol/src/schedules.ts) | §5.16；记录/状态 CAS 与投递证据，按实际 Host 服务及扩展开放 |
+| 可信插件交互 | [plugin-interactions](../../packages/mobile-protocol/src/plugin-interactions.ts) | §5.17；可信 provider 注册、单次租约及闭合效果，独立于只读工具 metadata |
 | APK 更新 | [update](../../packages/mobile-protocol/src/update.ts) | §15 |
 
 ## 0. 标记与范围
@@ -553,6 +555,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   `session/projections`、`session/assistantStream`、`pending/list`、`approval`、`question`、`host/info`；
   【P3】另有条件位 `workspace/list` 与会话组织五位 `session/archive`、`session/unarchive`、`session/pin`、
   `session/unpin`、`session/reorder`（见下）；预留：`session/subscribeControl`【P2】、`relay`/`push`【P3】。
+- **计划与可信插件交互可选位**：`schedule/read`、`schedule/history`、`schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run`（§5.16），以及 `plugin/interactions/v1`（§5.17）。App 仅接受 challenge 提供、hello 请求、hello_ok 接受的交集；单独出现在 hello_ok 的能力不能升级权限，缺失时本地拒绝方法。
 - **`workspace/list` 是可选能力位**（§5.8）：bridge 只有在该 Host 上确实存在 `workspaceController` 时
   （web profile，§L9）才下发。手机在 caps 缺失时**必须退回平铺列表**，不得报错、不得禁用新建——
   此时 `session/create` 只接受 `cwd`，`workspaceId` 会被 bridge 以 `workspace/unavailable` 拒绝。
@@ -762,6 +765,9 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `attachment/commit` | ✅ 自动 | `uploadId` | 重复 commit 返回同一 `attachmentId`；TTL 内有效 |
 | `attachment/abort` | ✅ 自动 | `uploadId` | 幂等；未知 id 返回成功（无副作用） |
 | `session/list`、`session/search`、`session/history`、`session/projections`、`pending/list`、`host/info`、`workspace/list` | ✅ 自动 | 无 | 只读，安全（`workspace/list` 每次现读内存投影，§L6） |
+| `schedule/catalog`、`schedule/get`、`schedule/history` | 可重新读取 | session/id；历史 before 游标 | 只读、重核连接后解码；不保证跨翻页完整快照（§5.16） |
+| `schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` | ❌ 不自动 | 完整记录/状态 CAS；run 另含 requestId | unknown 先对账，不以新 ID 重投；同 run ID 去重不表示客户端应自动重放（§5.16） |
+| `plugin/interactions/invoke` | ❌ 不自动 | 连接/会话租约 + actionId + requestId + values | 单次消费，unknown 无效果；相同请求复用窗口与取消边界见 §5.17 |
 | `session/create` | ❌ 不自动 | 无（v1） | 非幂等；超时先核实结果，不能用列表差集认领（空白行可能隐藏）；当前 mobile/v1 不传复用 ID，每次调用会新建；带 `workspaceId` 时同样不自动重试（§5.9、§11d） |
 | `session/fork` | ❌ 不自动 | 无（v1） | 同上；超时后对账 |
 | `session/rename` | ❌ 不自动 | 无（v1） | 超时后 `session/list` 对账 |
@@ -834,6 +840,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `approval/respond` | `{pendingId, value}` | `{settled:true, duplicate?, outcome}` | `$events/result`（经 loopback owner 客户端 ⏳ §D3） |
 | `question/respond` | `{pendingId, answers}` | `{settled:true, duplicate?, outcome}` | `open`: waterfall；`continued`: `ctx.userQuestions.answer`（§B5） |
 
+- 可选白名单还包括八个 `schedule/*` 方法（§5.16）及 `plugin/interactions/list`、`invoke`、`cancel`（完整前缀均为 `plugin/interactions/`，§5.17），各自受协商能力门控；不是任意宿主 RPC 转发。
 - 方法名分隔符是 `/`；命名空间只用于分组，bridge 按完整字符串匹配白名单。
 - **v1 不暴露**：terminal、settings、pluginManager、任意文件浏览、模型选择。附件只开放 §5.10 的
   「用户选择的图片/文件上传 + prompt 引用」，**不是**任意路径浏览或读写；不要让协议新增 path 参数。
@@ -1587,6 +1594,54 @@ bridge 只处理宿主实时提交的主会话 `turn/end`，排除子代理、�
 事件环只保留当前 bridge 进程内最近至多 256 项，不是持久通知历史。正常重连返回游标后的 `events` 供静默恢复，不重新弹出历史完成提醒；首次订阅、启动代次变更或游标已超出事件环（含高于当前序号）时返回 `{cursor:当前游标,events:[],reset:true}`。例如传入旧 `hostBootId` 时应更新基线，不能据空 events 宣称离线期间没有任务完成。负数或非法 cursor 返回 `protocol/args-invalid`，非法事件帧返回 `protocol/bad-frame`。
 
 系统通知投递、可见会话抑制、通知按钮及手机待授权使用 App 运行时策略，审批/回答仍调用原有仲裁接口，手机授权仍进入 ControlService。首期只有 App 进程存活期连接，没有超级岛、厂商推送或进程结束后的送达承诺；用户说明见[App 使用](../app/usage.md)。
+
+### 5.16 已有定时计划管理
+
+类型/严格请求解析与白名单响应解码见 [schedules.ts](../../packages/mobile-protocol/src/schedules.ts)，适配见 [ScheduleService](../../packages/dsh-mobile-bridge/src/schedules.ts)。这些是可选 RPC，不新建计划、会话或第二个 scheduler。`schedule/read` 同时门控 catalog/get，其余方法分别使用同名 capability；实际协商缺失时不派发。
+
+| 方法 | args | value |
+| --- | --- | --- |
+| `schedule/catalog` | `{}` | `{schedules: ScheduleCatalogEntry[]}` |
+| `schedule/get` | `{sessionId,id}` | `{schedule: ScheduleCatalogEntry}` |
+| `schedule/history` | `{sessionId,id,limit?,before?}` | `{id,records,earlierRecordsUnavailable,earlierRecordsPruned,retention,nextBefore?}` |
+| `schedule/update` | 完整 CAS + `title?,prompt?,change?`，至少一项 | `{schedule: ScheduleCatalogEntry}` |
+| `schedule/delete` | 完整 CAS | `{id,deleted:true}` |
+| `schedule/pause` / `schedule/resume` | 完整 CAS | `{id,changed,record,status}` |
+| `schedule/run` | 完整 CAS + `requestId` | `{id,requestId,outcome:"accepted",messageId,deliveredAt}` 或 `{id,requestId,outcome:"unknown"}` |
+
+`ScheduleRecord` 为 `{id,title,prompt,scheduledAt,kind,...规则字段}`：kind 为 `after`（afterSeconds）、`at`、`every`（everySeconds）、`daily`（time/timeZone）、`weekly`（另含 weekdays）、`cron`（expression/timeZone）。目录条目在完整记录上增加 sessionId、`status: active | paused | inactive` 及可选 lastDelivery；inactive 是已结束，不等于 paused。paused 的 scheduledAt 是保留目标，不表示正在等待触发。
+
+完整 CAS 为 `{sessionId,id,expected:ScheduleRecord,expectedStatus}`。expected 必须保留整个原规则、标题、提示及 scheduledAt，使用 `scheduleRecordOf` 去除 sessionId/status/lastDelivery；expected.id 必须匹配 id。宿主在同一串行事务中比较记录值与状态，不提供额外单调 revision，ABA 后值相同仍可匹配。冲突刷新权威详情、保留草稿，不自动覆盖或重试。未知请求键拒绝；读取结果只投影已知公开字段，不转发宿主内部元数据。
+
+`change` 只允许以下一种规则：`{kind:"at",at: RFC3339含偏移 | {date,time,time_zone}}`、`{kind:"every",every_seconds}`、`{kind:"daily",daily:{time,time_zone}}`、`{kind:"weekly",weekly:{time,time_zone,weekdays}}`、`{kind:"cron",cron:{expression,time_zone}}`。after 仅为既有记录类型，修改单次时间用 at。间隔至少 60 秒；星期采用 ISO 周一 1 至周日 7；Cron 为五字段 Vixie，日期与星期均受限时取 OR。保存的周期规则使用 UTC/IANA timeZone，不随手机当前时区覆盖；输入使用 time_zone。夏令时由宿主解释：重叠选较早一次，单次不存在时间拒绝、周期不存在时间跳过。只改标题/提示或等价规则不重设目标，变更时间规则可重新锚定。
+
+历史默认一次 20 条、limit 1–100，before/nextBefore 是排他的 messageId 游标。每条记录含 scheduledAt、deliveredAt、messageId 及可选 prompt；retention 为宿主实际天数/条数策略，earlierRecordsUnavailable 与 earlierRecordsPruned 分别表达不可用和被清理。lastDelivery、history 与 run accepted 都只证明 durable inbox 接收，不证明模型开始或业务完成。
+
+暂停保留 id、规则、目标及历史，只排除后续定时扫描，不撤回排队消息。暂停时可编辑，仍保持 paused；恢复未来目标继续等待，过期单次补投一次后结束，周期按上游 latest-only 合并，不逐次补发遗漏。立即运行允许 active/paused，将提示投递到原会话并记录原生 history，不改变计划状态/原目标；手动 history 的 scheduledAt 是本次手动时刻。inactive 不能恢复或运行。删除连同历史与手动去重账本移除，已排队消息保留。
+
+Host 扩展先把 requestId 及完整 expected/status 持久写入原 task 的 runRequests（初始 unknown），然后才尝试 followup/flush；确认持久 inbox 和 history 后返回 accepted。相同 requestId/完整参数返回原结果且不再派发，不同参数返回 `schedule/request-conflict`；每计划至多 1000 条且不淘汰，超限为 `schedule/run-limit-reached`。中断、flush 或最终写入失败保留 unknown，无 messageId/deliveredAt，不保证送达；客户端不得自动改用新 requestId 重投。所有计划写入在超时/断线/unknown 后均先查实际计划、会话和历史，不自动重放。
+
+移动通道预算：title 最多 120 字符、prompt 最多 64 KiB UTF-8、目录最多 1000 项、目录/历史值最多 512 KiB JSON UTF-8，另受实际帧上限约束。超限返回 `schedule/limit-exceeded`，不截断规则或 CAS。错误另有 `schedule/invalid-params`、`unavailable`、`unsupported`、`not-found`、`conflict`、`ended`、`cursor-not-found`、`forbidden`、`operation-failed`、`result-unknown`；拒绝与副作用未知分开，宿主原始异常文本不透传。
+
+原始 DSH `0.2.1-rc.2` 仅按实际方法提供 catalog/history/启用计划编辑，完整记录 CAS 由宿主执行，bridge 不传它不识别的 expectedStatus。pause/resume/run 及带记录和状态 CAS 的 delete 仅在[仓库 Host 扩展 v1](../../tools/host-extensions/schedule-v1/README.md)的 capabilities 与方法均存在时公布；旧 delete 不用于模拟 CAS。扩展仅支持锁定版本/哈希，目前只应用受控副本，运行中宿主未安装，不宣称整个 engines 范围兼容。
+
+### 5.17 可信插件交互
+
+类型与限额见 [plugin-interactions.ts](../../packages/mobile-protocol/src/plugin-interactions.ts)，服务见[注册表](../../packages/dsh-mobile-bridge/src/plugin-interactions.ts)。可选 `plugin/interactions/v1` 只在 bridge 成功提供 `mobileInteractions` 时公布；可信进程内 provider 通过 `register(callerCtx,definition)` 注册原会话卡片及 handler，随其 Cordis 生命周期退役。这是 bridge 新增服务，不是原始 DSH 的通用 native-action 接口；工具结果的 dsh-mobile/view 或 dsh-go/view 仍只读，不能授予动作权。
+
+| 方法 | args | value |
+| --- | --- | --- |
+| `plugin/interactions/list` | `{sessionId}` | `{views:[{viewId,token,expiresAt,pluginId,title,text?,actions}]}` |
+| `plugin/interactions/invoke` | `{sessionId,viewId,token,actionId,requestId,values?}` | `{status:"completed"|"unknown",effects}` |
+| `plugin/interactions/cancel` | `{sessionId,viewId,token}` | `{cancelled:true}` |
+
+actions 含 actionId、label 和可选 fields；fields 是 text、select、multiselect、confirm，支持 required，必填确认须为 true。values 只允许已声明字段与选项，值为 string/string[]/boolean。所有三个接口都要求有效 operator、协商能力及精确会话；bridge 在签发和调用前后复核绑定、证书、authEpoch、连接/授权租约、实际 Agent 和可见非归档会话，不接受工具 metadata 指定的执行路径。
+
+租约绑定设备、实际连接、原会话及 provider；有效 60 秒、单次消费，调用前登记 receipt。相同 requestId 和参数只附着原结果，不同 requestId 返回 consumed、不同参数返回 conflict；进程内 receipt 保留窗口为过期后 120 秒，不承诺重启后幂等。handler 最多等待 3 秒，异常或超时按 unknown 且 effects 必须为空；取消/断连/过期/provider 注销发出 AbortSignal，不能回滚已发生副作用或强制终止任意插件代码，不自动重试。
+
+effects 闭合为 `{type:"insert"|"copy"|"toast",text}` 或 `{type:"refresh"}`，至多 4 个；不接受 URL、命令、JavaScript 或自动发送。App 在原始点击起 3 秒内且仍在同电脑/绑定/连接/聊天与前台才应用效果，刷新/RPC 不续这个期限；insert 还需同 draftRevision。关闭面板尽力取消未用租约，后台/切换退役原作用域，迟到结果丢弃。copy 由新 APK 原生方法复核原期限、前台及 Activity 焦点；旧 APK 缺方法明确不可用。
+
+每次最多 16 张卡、每卡 8 actions、每 action 8 fields、每选择 16 options；单字段文本 1000 字符、values 总量 4096 字节、单卡 16 KiB。返回 insert/copy/toast 分别最多 2000/8000/160 字符；拒绝未知结构。错误使用 `plugin/invalid-params`、`unavailable`、`limit`、`view-expired`、`view-consumed`、`request-conflict`、`handler-failed`。App 界面及原生复制需相应新版本，当前无本阶段截图或设备实测结论。
 
 ## 6. 订阅、持久事件与 assistant 流
 

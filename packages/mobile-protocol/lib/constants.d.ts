@@ -1,4 +1,3 @@
-/** Frozen mobile/v1 constants (see docs/shared/protocol.md §2–§4). */
 export declare const PROTOCOL_VERSION: "mobile/v1";
 /** Defaults announced in hello_ok.limits; the server may narrow them. */
 export declare const DEFAULT_LIMITS: {
@@ -61,7 +60,7 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device", "e2ee/v1"];
+export declare const BRIDGE_CAPABILITIES: readonly ["schedule/read", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run", "plugin/interactions/v1", "host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device", "e2ee/v1"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_SESSION_GOAL_GET: "session/goal/get";
 export declare const CAP_SESSION_GOAL_UPDATE: "session/goal/update";

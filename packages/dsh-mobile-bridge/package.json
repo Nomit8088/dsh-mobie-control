@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mobile/bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "DSH Host plugin: mobile/v1 bridge over LAN TLS",
   "main": "./lib/index.js",
@@ -11,6 +11,14 @@
       "default": "./lib/index.js"
     },
     "./client": "./client/index.js",
+    "./plugin-interactions": {
+      "types": "./lib/plugin-interactions.d.ts",
+      "default": "./lib/plugin-interactions.js"
+    },
+    "./plugin-interaction-demo": {
+      "types": "./lib/plugin-interaction-demo.d.ts",
+      "default": "./lib/plugin-interaction-demo.js"
+    },
     "./src/*": "./src/*",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"

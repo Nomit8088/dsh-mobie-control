@@ -1,4 +1,6 @@
 /** Frozen mobile/v1 constants (see docs/shared/protocol.md §2–§4). */
+import { SCHEDULE_CAPABILITIES } from "./schedules.ts";
+import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.ts";
 
 export const PROTOCOL_VERSION = "mobile/v1" as const;
 
@@ -66,6 +68,8 @@ export interface Limits {
  * session list when it is absent; they must not treat that as an error.
  */
 export const BRIDGE_CAPABILITIES = [
+  ...SCHEDULE_CAPABILITIES,
+  CAP_PLUGIN_INTERACTIONS,
   "host/info",
   "notification/subscribe",
   "workspace/list",

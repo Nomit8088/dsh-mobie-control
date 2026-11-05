@@ -176,6 +176,8 @@ export interface DshMobileNativeApi {
   getBackgroundGuide?(): Promise<{ manufacturer: string; brand: string }>;
   openBackgroundGuideStep?(step: "autostart" | "battery" | "app_details"): Promise<void>;
   /** Optional on older APKs. User-initiated system dictation; no tool or host access. */
+  setPluginCopyOwner?(token: string): void;
+  copyPluginText?(text: string, tapExpiresAt: number, ownerToken: string): Promise<void>;
   speechCapabilities?(): Promise<{ available: boolean }>;
   speechRequestPermission?(): Promise<"granted" | "denied" | "blocked">;
   speechStart?(requestId: string): Promise<void>;

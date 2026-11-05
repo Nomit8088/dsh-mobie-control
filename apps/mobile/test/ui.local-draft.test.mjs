@@ -51,7 +51,7 @@ const hooks = registerHooks({
         CommandPicker="CommandPicker",CodexComposer="CodexComposer",ChevronLeftIcon="ChevronLeftIcon",ActionButton="ActionButton",
         Badge="Badge",SessionContextChip="SessionContextChip",SessionInfoSheet="SessionInfoSheet",CodexSheet="CodexSheet",
         ReplySignature="ReplySignature",WhaleAvatar="WhaleAvatar",PendingCardView="PendingCardView",ToastHost="ToastHost",
-        KeyboardViewport="KeyboardViewport",ConversationExportSheet="ConversationExportSheet";
+        KeyboardViewport="KeyboardViewport",ConversationExportSheet="ConversationExportSheet",PluginInteractionsSheet="PluginInteractionsSheet";
       export const text=(fontSize,options={})=>({fontSize,...options});
       export {metrics,COMPOSER_CLEARANCE,SECTION_CARD_GAP,SECTION_CARD_INSET} from ${JSON.stringify(new URL("ui/codex/palette.ts", sourceRoot).href)};
       export const chatTurnActive=chat=>chat?.turnActive===true;

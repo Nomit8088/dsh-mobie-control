@@ -25,6 +25,12 @@ import {
   CAP_DEVICE,
   CAP_DEVICE_CONTROL_V2,
   CAP_SESSION_QUEUE,
+  CAP_PLUGIN_INTERACTIONS,
+  SCHEDULE_CAPABILITIES,
+  parseScheduleGetArgs, parseScheduleHistoryArgs, parseScheduleUpdateArgs, parseScheduleTransitionArgs, parseScheduleRunArgs,
+  decodeScheduleCatalogValue, decodeScheduleValue, decodeScheduleHistoryValue, decodeScheduleDeleteValue, decodeScheduleTransitionValue, decodeScheduleRunValue,
+  parsePluginInteractionsListArgs, parsePluginInteractionsInvokeArgs, parsePluginInteractionsCancelArgs,
+  parsePluginInteractionListValue, parsePluginInteractionInvokeValue,
   type DeviceControlMethod,
   b64urlEncode,
   base64Encode,
@@ -737,7 +743,7 @@ export class AppClientImpl implements AppClient {
       binding: host,
       platform: this.options.platform,
       appVersion: this.options.appVersion,
-      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, CAP_E2EE_V1, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
+      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, CAP_E2EE_V1, CAP_PLUGIN_INTERACTIONS, ...SCHEDULE_CAPABILITIES, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
       ...(this.options.logger === undefined ? {} : { logger: this.options.logger }),
       now: this.now,
       transportKind,
@@ -1360,7 +1366,9 @@ export class AppClientImpl implements AppClient {
   }
 
   get capabilities(): string[] {
-    return [...(this.connection?.hello?.caps ?? [])];
+    const connection = this.connection;
+    const strict = new Set<string>([CAP_PLUGIN_INTERACTIONS, ...SCHEDULE_CAPABILITIES]);
+    return (connection?.hello?.caps ?? []).filter(cap => !strict.has(cap) || connection?.caps.includes(cap));
   }
 
   /**
@@ -1417,6 +1425,52 @@ export class AppClientImpl implements AppClient {
 
   async updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionControlSettings> {
     return this.requireCapability("session/settings/update").rpc("session/settings/update", patch);
+  }
+
+  private async currentRpc<K extends keyof MethodArgsMap>(capability: string, method: K, args: MethodArgsMap[K], decode: (value: unknown) => MethodValueMap[K]): Promise<MethodValueMap[K]> {
+    const connection = this.requireCapability(capability);
+    if (!connection.caps.includes(capability)) throw new ClientProtocolError("control/unsupported", `这台电脑未协商 ${capability}`, { retryable: false });
+    const value = await connection.rpc(method, args);
+    if (this.isStale(connection) || !connection.isReady) {
+      throw new ClientProtocolError("protocol/not-authenticated", "操作所属连接已经变化，请核对实际状态；不会自动重试", { retryable: false });
+    }
+    return decode(value);
+  }
+  async scheduleCatalog(): Promise<MethodValueMap["schedule/catalog"]> {
+    return this.currentRpc("schedule/read", "schedule/catalog", {}, decodeScheduleCatalogValue);
+  }
+  async scheduleGet(args: MethodArgsMap["schedule/get"]): Promise<MethodValueMap["schedule/get"]> {
+    return this.currentRpc("schedule/read", "schedule/get", parseScheduleGetArgs(args), decodeScheduleValue);
+  }
+  async scheduleHistory(args: MethodArgsMap["schedule/history"]): Promise<MethodValueMap["schedule/history"]> {
+    return this.currentRpc("schedule/history", "schedule/history", parseScheduleHistoryArgs(args), decodeScheduleHistoryValue);
+  }
+  async scheduleUpdate(args: MethodArgsMap["schedule/update"]): Promise<MethodValueMap["schedule/update"]> {
+    return this.currentRpc("schedule/update", "schedule/update", parseScheduleUpdateArgs(args), decodeScheduleValue);
+  }
+  async scheduleDelete(args: MethodArgsMap["schedule/delete"]): Promise<MethodValueMap["schedule/delete"]> {
+    return this.currentRpc("schedule/delete", "schedule/delete", parseScheduleTransitionArgs(args), decodeScheduleDeleteValue);
+  }
+  async schedulePause(args: MethodArgsMap["schedule/pause"]): Promise<MethodValueMap["schedule/pause"]> {
+    return this.currentRpc("schedule/pause", "schedule/pause", parseScheduleTransitionArgs(args), decodeScheduleTransitionValue);
+  }
+  async scheduleResume(args: MethodArgsMap["schedule/resume"]): Promise<MethodValueMap["schedule/resume"]> {
+    return this.currentRpc("schedule/resume", "schedule/resume", parseScheduleTransitionArgs(args), decodeScheduleTransitionValue);
+  }
+  async scheduleRun(args: MethodArgsMap["schedule/run"]): Promise<MethodValueMap["schedule/run"]> {
+    return this.currentRpc("schedule/run", "schedule/run", parseScheduleRunArgs(args), decodeScheduleRunValue);
+  }
+  async pluginInteractions(sessionId: string): Promise<MethodValueMap["plugin/interactions/list"]> {
+    return this.currentRpc(CAP_PLUGIN_INTERACTIONS, "plugin/interactions/list", parsePluginInteractionsListArgs({ sessionId }), parsePluginInteractionListValue);
+  }
+  async invokePluginInteraction(args: MethodArgsMap["plugin/interactions/invoke"]): Promise<MethodValueMap["plugin/interactions/invoke"]> {
+    return this.currentRpc(CAP_PLUGIN_INTERACTIONS, "plugin/interactions/invoke", parsePluginInteractionsInvokeArgs(args), parsePluginInteractionInvokeValue);
+  }
+  async cancelPluginInteraction(args: MethodArgsMap["plugin/interactions/cancel"]): Promise<MethodValueMap["plugin/interactions/cancel"]> {
+    return this.currentRpc(CAP_PLUGIN_INTERACTIONS, "plugin/interactions/cancel", parsePluginInteractionsCancelArgs(args), (value) => {
+      if (!value || typeof value !== "object" || (value as { cancelled?: unknown }).cancelled !== true) throw new ClientProtocolError("protocol/bad-frame", "插件取消响应无效", { retryable: false });
+      return { cancelled: true };
+    });
   }
 
   async sessionGoal(sessionId: string): Promise<MethodValueMap["session/goal/get"]> {

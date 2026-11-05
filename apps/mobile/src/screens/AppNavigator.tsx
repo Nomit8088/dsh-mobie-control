@@ -21,6 +21,7 @@ import { PairScreen } from "./PairScreen.tsx";
 import { PendingCenterScreen } from "./PendingCenterScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsScreen } from "./SettingsScreen.tsx";
+import { SchedulesScreen } from "./SchedulesScreen.tsx";
 
 export function AppNavigator() {
   const { tokens } = useTheme();
@@ -88,6 +89,8 @@ export function AppNavigator() {
       return <ChatScreen />;
     case "pending":
       return <PendingCenterScreen />;
+    case "schedules":
+      return <SchedulesScreen />;
     case "settings":
       return <SettingsScreen />;
     case "device_control":

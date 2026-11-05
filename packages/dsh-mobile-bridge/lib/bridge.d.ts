@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
 export interface BridgeContext {
@@ -42,6 +43,8 @@ export interface BridgeContext {
      * them would stop the plugin from loading on profiles without them.
      */
     get(name: string): unknown;
+    /** Cordis owns this service until its disposer or the bridge fiber unloads. */
+    provide?(name: "mobileInteractions", value: MobileInteractionsService): () => void;
 }
 /**
  * Adapter between the cordis `tools/pre-execute` waterfall and the device
@@ -64,6 +67,10 @@ export declare class Bridge {
     private readonly sessionAttachments;
     private readonly activity;
     private readonly goals;
+    private readonly schedules;
+    private readonly pluginInteractions;
+    private pluginInteractionsProvided;
+    private readonly pluginSessionAgents;
     private readonly ctx;
     private readonly config;
     private readonly dataDir;
@@ -146,6 +153,11 @@ export declare class Bridge {
      */
     private resolveSendContent;
     private requireAttachments;
+    private onConnectionClosed;
+    private initializePluginInteractions;
+    private scheduleCapabilityAvailable;
+    private interactionGuard;
+    private pluginSessionGuard;
     private previewContext;
     private requireFilePreviews;
     private requireFiles;

@@ -1,8 +1,16 @@
 # Bridge 变更记录
 
-本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **0.1.0**；下列内容归入未发布变更，不追认历史发布或 tag。
+本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **0.2.0**；版本归档不表示已创建 tag、安装或发布，不追认历史发布。
 
 ## Unreleased
+
+## 0.2.0 · 2026-11-05
+
+本节归档此前累计源码变更及第三阶段功能；宿主实际加载、Host 扩展安装与设备链路验收分别核对。
+
+- 新增八个可选 `schedule/*` RPC，适配原宿主 schedule 服务的目录/详情、投递历史、完整规则编辑、暂停/恢复、立即运行及删除；写操作要求 operator 和完整记录/状态 CAS，历史及 accepted 仅证明 durable inbox 接收。运行复用原计划与会话，unknown 不重投，不用新 Session 或第二个 scheduler 模拟。
+- 真正暂停/恢复、立即运行及 CAS 删除要求[仓库 Host 扩展 v1](../../tools/host-extensions/schedule-v1/README.md)，仅锁定 DSH `0.2.1-rc.2` 版本/源哈希，目前只应用受控副本、运行中宿主未安装。旧宿主按实际方法保留读/历史/active 计划的完整记录 CAS 编辑，不广告无原子 CAS 的旧删除；缺能力不影响旧聊天。
+- 新增可选 `plugin/interactions/v1` 与 `ctx.provide("mobileInteractions", service)`，供可信 provider 随自身 Cordis 生命周期注册会话卡片和 handler；与只读工具 metadata 分离，闭合表单及效果，不执行 URL、命令或下发 JavaScript。租约按连接/设备/会话绑定，有效 60 秒且单次消费，handler 最多等待 3 秒；取消、断连或卸载退役结果，unknown 无效果且不自动重试，无法回滚 provider 已产生的副作用。
 
 - 支持新版 App 发起的单任务暂停代次，以原 owner/连接、递增事件序号及 status 对账收敛；暂停期间清除旧内容、图片变换和未投递通知，阻止旧响应/旧 callId/异步图片读取跨代释放，不因结算唤醒模型。仅消费可信一次性续接凭据后恢复通知并要求新观察，无新增模型暂停/恢复工具；真实宿主与设备链路待验收。
 

@@ -8,11 +8,11 @@
 
 | 模块 | 源码与开发入口 | 当前源码版本 | Tag 规则 | 当前文档 |
 | --- | --- | --- | --- | --- |
-| DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.1.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
-| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.5.7 / Android versionCode 12 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
+| DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.2.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
+| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.6.0 / Android versionCode 13 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
-表中是仓库版本基线，发布记录以对应模块 tag 和变更记录为准。新增功能不要求三个版本同步递增。App 0.5.7 / versionCode 12 已完成签名构建、网关上传激活及公网清单核对；bridge 和 Gateway 版本保持不变，不创建 tag，进度见[App 变更记录](apps/mobile/CHANGELOG.md)。
+表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 1.0.0。App 0.5.7 / versionCode 12 的签名构建和网关分发保留为历史基线，当前 App 0.6.0 / versionCode 13 与 bridge 0.2.0 的内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
 
 ## 架构
 
@@ -22,7 +22,7 @@ LAN：     App ── pinned HTTPS/WSS ── bridge ── DSH sessionControlle
 手机能力：本地助手 / 远端 DSH ── 手机统一权限服务 ── Android 原生模块
 ```
 
-Gateway 使用 Node.js + SQLite。当前中继可读取业务帧；App 已有按电脑开启的首期系统通知与进程存活期后台连接，目标 ROM 待设备验收，E2EE、厂商独立推送和超级岛仍列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
+Gateway 使用 Node.js + SQLite。已实现可选 `e2ee/v1` 协商：双方支持时，hello 后业务帧端到端加密，Gateway 仍可见外层路由、长度和身份；任一方缺失则保持明文，协商失败关闭连接、不降级，边界见[安全模型](docs/shared/security.md#gateway-准入与吊销)，真实设备链路待验收。App 已有按电脑开启的首期系统通知与进程存活期后台连接；目标 ROM 待设备验收，厂商独立推送和超级岛仍列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
 
 ## 开发与验证
 
@@ -53,7 +53,7 @@ App 的 APK 构建见[开发指南](docs/app/development.md)。根 `pnpm typeche
 pnpm release:version bridge 0.2.0
 
 # App 同时指定递增的 Android 构建号
-pnpm release:version app 0.6.0 --android-version-code 9
+pnpm release:version app 0.6.0 --android-version-code 13
 
 # 在版本变更完成、验证并提交后的干净工作区检查发布目标
 pnpm release:prepare bridge

@@ -78,9 +78,9 @@ HTML 资源发现阶段仅解析 DOM，带随机 nonce 返回受限资源清单�
 App 的 package.json、app.json `expo.version` 与 `APP_VERSION_FALLBACK` 同步；Android 安装版本最终由 APK 决定。versionCode 每次发布新 APK 递增。用版本工具预览/更新，避免手改遗漏：
 
 ```powershell
-pnpm release:version app 0.6.0 --android-version-code 8
+pnpm release:version app 0.6.0 --android-version-code 13
 # 确认预览后才写入版本元数据
-pnpm release:version app 0.6.0 --android-version-code 8 --write
+pnpm release:version app 0.6.0 --android-version-code 13 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 pnpm release:check app
 ```
@@ -161,6 +161,20 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 [原生导出](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DiagnosticExporter.kt)再次校验固定 schema 2，重新编码后才通过 `ACTION_CREATE_DOCUMENT` 写到用户选择的单个 document URI；不创建内部缓存、不保存 URI 授权、不返回路径、不上传。旧 APK 缺少可选原生方法时可查看诊断摘要，但不能假定导出可用。
 
 后台向导复用[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)，系统读数和厂商手动核对项分开；厂商元数据不可读不影响系统状态刷新。小米私有设置入口只尝试固定组件，先检查可解析、导出、启用及访问权限，失败回退。manifest 仅增加两个明确的小米设置包查询，不申请广泛应用可见性。向导与系统保存选择器均需新 APK，目标 HyperOS/其他 ROM 的跳转、返回和取消必须设备验收。
+
+## 定时计划与可信插件交互
+
+[计划页](../../apps/mobile/src/screens/SchedulesScreen.tsx)通过[独立控制器](../../apps/mobile/src/schedules/controller.ts)管理既有计划，支持搜索/状态筛选、详情、分页投递记录和完整规则编辑，不提供创建接口。控制器把确认快照、编辑草稿和异步请求绑定电脑/配对/连接作用域；冲突刷新详情但保留草稿，不自动重放写操作。[AppClient](../../apps/mobile/src/protocol/app-client.ts)只按实际协商 caps 开放方法，返回后再次核对原连接，再解码白名单字段。CAS、时区、unknown 和 Host 依赖统一见[协议 §5.16](../shared/protocol.md#516-已有定时计划管理)。
+
+[插件面板](../../apps/mobile/src/ui/codex/PluginInteractionsSheet.tsx)与[交互运行时](../../apps/mobile/src/plugins/interactions.ts)只接受可信 provider 的闭合字段模型；原工具卡片解析仍只读。面板绑定实际聊天会话、连接和前台状态，填入效果额外绑定 draftRevision；请求受理不延长原始点击的 3 秒效果期限。关闭时尽力取消未消费租约，取消/后台/切换后不发布迟到效果；这不能回滚 provider 已产生的副作用。处理时限和租约定义集中在[协议 §5.17](../shared/protocol.md#517-可信插件交互)。
+
+原生 `copyPluginText` 在主线程复核原始 tapExpiresAt、App 前台及 Activity 焦点，只复制有界文字；需 prebuild 后构建新 APK，旧 APK 缺方法时明确提示不可用。当前 App 源码为 `0.6.0` / versionCode `13`，配套 bridge `0.2.0`；这些是源码版本，不表示已经构建、上传或安装。Host 扩展目前只应用受控副本，运行中宿主未安装；没有本阶段截图或设备实测，不把 Node/Host 副本测试写成 Android 验收。
+
+定向回归可从仓库根执行：
+
+```powershell
+node --test apps/mobile/test/schedules.controller.test.mjs apps/mobile/test/ui.schedules.test.mjs apps/mobile/test/plugin-interactions.runtime.test.mjs apps/mobile/test/protocol.stage3.test.mjs
+```
 
 ## 验证层级
 

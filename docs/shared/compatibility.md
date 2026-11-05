@@ -29,6 +29,14 @@ bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。已记录的事实基线为 `0.2.1-rc.
 
 历史消息图片读取新增独立可选 `session/attachment`；仅在实际宿主具备 `sessionController.attachment` 时公布，并要求客户端协商。与附件上传能力、交付物 `file` 能力独立；新版 App 连接旧 bridge 或缺方法宿主时保留图片占位和文字，不调用上传接口、不猜测路径。旧 App 不调用新方法，不受影响。当前核对了本机 DSH 的实际类型与实现，未宣称整个 engines 范围实测；DTO、摘要、窗口及资源预算统一见[协议 §5.10.5](protocol.md#5105-历史消息图片读取可选-sessionattachment)。已构建源码和测试不等于安装宿主或真机链路已验收。
 
+## 第三阶段计划管理与插件交互
+
+当前配套源码为 App `0.6.0` / Android versionCode `13`、bridge `0.2.0`，不据此声明发布、上传或安装。新增接口均为[可选能力](protocol.md#516-已有定时计划管理)：`schedule/read`、`schedule/history`、`schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` 与 `plugin/interactions/v1`。客户端只使用 challenge 提供、hello 请求且 hello_ok 接受的交集；缺能力时本地拒绝相应方法，不影响旧聊天，也不向旧 App 推送新帧。
+
+未扩展的 DSH `0.2.1-rc.2` 可按实际方法提供计划列表/详情、投递历史及启用计划的完整记录 CAS 编辑；paused 状态、真正暂停/恢复、立即运行和带记录/状态 CAS 的删除需要[仓库 Host 扩展](../../tools/host-extensions/schedule-v1/README.md)。它锁定该实际版本及源哈希，不能推广为整个 engines 范围；目前只应用受控副本，运行中宿主未安装。bridge 不用旧删除接口或新建会话模拟缺失能力。扩展新增原 domain 持久字段，回滚需按工具说明成套恢复代码与数据，不能仅恢复旧代码或丢弃 unknown 去重账本。
+
+插件交互依赖 bridge 提供 `mobileInteractions` 及可信 provider 主动注册，和既有只读工具 metadata 独立；旧 bridge 不显示可调用交互，旧 App 继续只读展示。App 表单/生命周期隔离需新 App，原生剪贴板接线需新 APK；Host 副本及协议测试不等于当前宿主已重载或 Android 设备已验收，本阶段没有截图或设备实测结论。
+
 ## 变更与升级范围
 
 2026-11-04 的语音草稿输入需要包含 SpeechRecognizer 接线、录音权限及服务查询的新 APK；旧 APK 上可选原生方法缺失时明确不可用，已有文字输入保持可用。系统识别服务可联网，不承诺离线识别或全部 ROM/语种支持。

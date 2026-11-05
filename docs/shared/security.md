@@ -64,6 +64,16 @@ App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清�
 
 持久 phase 和进程内 activation 分开读取，断线或读取失败不假定目标已暂停或消失。旧宿主仅显示只读投影，不以“停止当前回合”代替暂停目标。契约见[协议 §5.14](protocol.md)。
 
+## 定时计划与可信插件交互
+
+计划读写沿用当前绑定、证书、authEpoch、授权租约及实际连接校验，写入额外要求 operator；异步完成后再次校验，旧连接结果不进入新电脑范围。手机只管理已有计划，所有变更带原 session/id、完整规则记录和状态做 CAS，冲突不覆盖。立即运行在原会话投递，可能启动模型及工具；accepted 和 history 仅证明 durable inbox 接收。Host 扩展先持久预留 requestId 才尝试投递，unknown 保留去重且不自动另起 ID，不以“结果未知”当作未发生；删除计划不撤回已排队消息。安装和数据迁移边界见[兼容说明](compatibility.md#第三阶段计划管理与插件交互)。
+
+`mobileInteractions` 只供可信宿主插件注册 handler，bridge 为已注册卡片签发 viewId/token 租约并绑定设备、实际 transport、会话及注册生命周期，actionId 必须属于该注册定义；工具结果 metadata、模型文字或自报 pluginId 不授予执行权。bridge 在读/调用前后核对 operator、会话可见性与原 Agent 身份；不把隐藏、空白、子代理或归档会话当成可操作对象。字段使用文本、单/多选和确认的闭合 schema，required confirm 必须为 true；不执行 URL、命令或下发的 JavaScript。
+
+租约 60 秒且单次消费，handler 最多等待 3 秒；相同 requestId/参数可复用原进程内结果，不承诺崩溃后 exactly-once。取消、断连、过期或插件卸载退役租约并发出 AbortSignal，但无法回滚可信插件已执行的副作用，provider 仍须落实自身授权与幂等。unknown 无效果且不自动重投。App 效果只在原始点击 3 秒内、同电脑/配对/连接/聊天路由且前台时应用；填入还需原 draftRevision，用户编辑后不回填，不自动发送。原生复制再次核对原期限、前台和 Activity 焦点，旧 APK 缺接线时拒绝，过期结果不能通过续租或刷新延长原点击。
+
+协议与预算集中在[计划管理](protocol.md#516-已有定时计划管理)和[插件交互](protocol.md#517-可信插件交互)。这些边界有源码和自动化入口，当前运行中 Host 扩展未安装；没有本阶段截图或真实设备安全验收结论。
+
 ## 通知与后台操作边界
 
 消息提醒和后台连接的设置按 `hostId + bindingId` 隔离、默认关闭；启用通信不授予手机资源权限。忘记电脑、配对替换及吊销后，旧来源的通知、快捷操作及连接必须收敛。通知点击只表达导航意图，store 在切换前后核对有效配对，不能让旧通知命中新绑定。

@@ -54,6 +54,9 @@ import { useChatReadingPosition } from "../ui/hooks/useChatReadingPosition.ts";
 import { useComposerPersistence } from "../ui/hooks/useComposerPersistence.ts";
 import { appendMessageQuote } from "../chat/message-quote.ts";
 import { ConversationExportSheet } from "../ui/codex/ConversationExportSheet.tsx";
+import { PluginInteractionsSheet } from "../ui/codex/PluginInteractionsSheet.tsx";
+import type { InteractionOwner } from "../plugins/interactions.ts";
+import type { PluginInteractionEffect } from "@dsh-mobile/protocol";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 const BOTTOM_INSET = 12;
@@ -258,6 +261,44 @@ export function ChatScreen() {
       composerPersistence.update(composerNow.current.command, draft.attachments.length > 0);
     }
   }, [composerScope, draft.attachments.length]);
+  const [pluginOpen, setPluginOpen] = useState(false);
+  const interactionRoute = useRef<{ value: object | undefined; epoch: number }>({ value: undefined, epoch: 0 });
+  useEffect(() => { setPluginOpen(false); }, [attachmentScope]);
+  const readInteractionOwner = (): InteractionOwner | null => {
+    const state = store.getState();
+    if (!mounted.current || AppState.currentState !== "active" || state.phase.kind !== "ready" || client.phase.kind !== "ready" ||
+      state.activeSessionId !== activeSessionId || !activeSessionId || state.currentHostId !== currentHostId ||
+      state.routes.at(-1)?.name !== "chat" || !composerPersistence.ready || composerLocked() || state.sending || state.creatingSession ||
+      client.currentHost?.hostId !== currentHostId || client.currentHost.bindingId !== bindingId || state.deps.client !== client) return null;
+    const route = state.routes.at(-1);
+    if (interactionRoute.current.value !== route) interactionRoute.current = { value: route, epoch: interactionRoute.current.epoch + 1 };
+    return { scope: JSON.stringify([attachmentScope, state.phase.generation, state.phase.hostBootId, client.phase.generation, state.chatSubId, interactionRoute.current.epoch]),
+      sessionId: activeSessionId, client, draftRevision: inputRevision.current,
+      isConnectionCurrent: (() => {
+        const generation = client.phase.generation;
+        return () => client.phase.kind === "ready" && client.phase.generation === generation &&
+          client.currentHost?.hostId === currentHostId && client.currentHost.bindingId === bindingId;
+      })() };
+  };
+  const applyInteractionEffect = (effect: PluginInteractionEffect, owner: InteractionOwner): void => {
+    const current = readInteractionOwner();
+    if (!current || current.scope !== owner.scope || current.client !== owner.client) return;
+    if (effect.type === "insert") {
+      if (current.draftRevision !== owner.draftRevision) return;
+      const value = composerNow.current.command + effect.text;
+      if (value.length > 32768) { showToast("返回文字超过草稿长度限制，未填入", "warn"); return; }
+      changeCommand(value);
+    } else if (effect.type === "toast") showToast(effect.text, "info");
+    else if (effect.type === "copy") {
+      const copier = store.getState().deps.pluginClipboard;
+      if (!copier || owner.tapExpiresAt === undefined) { showToast("当前安装包不支持复制插件文字，请更新 APK", "warn"); return; }
+      void copier.copy(effect.text, owner.tapExpiresAt).then(() => {
+        if (readInteractionOwner()?.scope === owner.scope) showToast("已复制插件文字", "info");
+      }).catch(() => { if (readInteractionOwner()?.scope === owner.scope) showToast("复制未完成，操作可能已结束或卡片已过期", "warn"); });
+    }
+  };
+  const interactionCallbacks = useRef({ readOwner: readInteractionOwner, applyEffect: applyInteractionEffect });
+  interactionCallbacks.current = { readOwner: readInteractionOwner, applyEffect: applyInteractionEffect };
   const [exportOpen, setExportOpen] = useState(false);
   useEffect(() => { setExportOpen(false); }, [composerScope]);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -468,6 +509,11 @@ export function ChatScreen() {
           style={{ minHeight: 44, paddingHorizontal: metrics.space.sm, justifyContent: "center" }}>
           <Text style={text(metrics.font.small, { color: colors.textSecondary })}>导出</Text>
         </Pressable> : null}
+        {activeSessionId !== null && phase.kind === "ready" && client.capabilities?.includes("plugin/interactions/v1") ?
+          <Pressable accessibilityRole="button" accessibilityLabel="打开插件交互" onPress={() => { Keyboard.dismiss(); setPluginOpen(true); }}
+            style={{ minHeight: 44, paddingHorizontal: metrics.space.sm, justifyContent: "center" }}>
+            <Text style={text(metrics.font.small, { color: colors.textSecondary })}>插件</Text>
+          </Pressable> : null}
         {activeSessionId !== null ? <SessionContextChip
           info={sessionInfo}
           onPress={() => {
@@ -732,6 +778,10 @@ export function ChatScreen() {
         />
       </KeyboardViewport>
 
+      {pluginOpen && activeSessionId ? <PluginInteractionsSheet key={attachmentScope}
+        readOwner={() => interactionCallbacks.current.readOwner()} applyEffect={(effect, owner) => interactionCallbacks.current.applyEffect(effect, owner)}
+        retireEffects={() => store.getState().deps.pluginClipboard?.retire()}
+        subscribeOwner={listener => store.subscribe(listener)} onClose={() => { store.getState().deps.pluginClipboard?.retire(); setPluginOpen(false); }} bottomInset={BOTTOM_INSET} /> : null}
       {exportOpen && chat !== null ? <ConversationExportSheet key={composerScope} input={chat}
         runtime={conversationExport} onClose={() => setExportOpen(false)} bottomInset={BOTTOM_INSET} /> : null}
 

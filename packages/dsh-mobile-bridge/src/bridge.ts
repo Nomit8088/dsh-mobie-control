@@ -19,6 +19,9 @@ import { SessionAttachmentService } from "./session-attachment.ts";
 import { NotificationService } from "./notifications.ts";
 import { CAP_NOTIFICATION_SUBSCRIBE, parseNotificationSubscribeArgs } from "@dsh-mobile/protocol";
 import { GoalService } from "./goals.ts";
+import { ScheduleService } from "./schedules.ts";
+import { PluginActionRegistry, type MobileInteractionsService } from "./plugin-interactions.ts";
+import { CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES, parsePluginInteractionsListArgs, parsePluginInteractionsInvokeArgs, parsePluginInteractionsCancelArgs } from "@dsh-mobile/protocol";
 import { ActivityService } from "./activity.ts";
 import { AdminServer } from "./admin.ts";
 import { loadOrCreateAdminToken } from "./admin-token.ts";
@@ -82,6 +85,8 @@ export interface BridgeContext {
    * them would stop the plugin from loading on profiles without them.
    */
   get(name: string): unknown;
+  /** Cordis owns this service until its disposer or the bridge fiber unloads. */
+  provide?(name: "mobileInteractions", value: MobileInteractionsService): () => void;
 }
 
 interface ValidatedSend {
@@ -385,6 +390,10 @@ export class Bridge {
   private readonly sessionAttachments: SessionAttachmentService;
   private readonly activity: ActivityService;
   private readonly goals: GoalService;
+  private readonly schedules: ScheduleService;
+  private readonly pluginInteractions = new PluginActionRegistry();
+  private pluginInteractionsProvided = false;
+  private readonly pluginSessionAgents = new WeakMap<MobileConnection, Map<string, unknown>>();
   private readonly ctx: BridgeContext;
   private readonly config: BridgeConfig;
   private readonly dataDir: string;
@@ -426,6 +435,7 @@ export class Bridge {
   constructor(ctx: BridgeContext, config: BridgeConfig) {
     this.ctx = ctx;
     this.goals = new GoalService(ctx, ctx.sessionController);
+    this.schedules = new ScheduleService(ctx);
     // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
     // every read below is a plain value. See plainBridgeConfig().
     this.config = plainBridgeConfig(config);
@@ -525,6 +535,7 @@ export class Bridge {
       // history/follow scan and no dependency on the phone's selected session.
       this.ctx.on("session/event", ((session: unknown, event: unknown) => notifications.onSessionEvent(session, event)) as (...args: never[]) => unknown);
     }
+    this.initializePluginInteractions();
     this.controls = new ControlSettingsService(this.ctx, this.ctx.sessionController);
     this.commandCatalog = new CommandCatalogService(this.ctx, this.ctx.sessionController);
     if (workspaces.available) {
@@ -782,16 +793,7 @@ export class Bridge {
           this.deviceControl?.connect(this.deviceConnection(connection));
         },
         onRequest: (connection, frame) => this.handleRequest(connection, frame),
-        onClose: (connection, code, reason) => {
-          this.deviceControl?.disconnect(connection.id);
-          this.notifications?.unsubscribe(connection.id);
-          sessions.closeConnection(connection.id);
-          this.files?.releaseConnection(connection.id);
-          this.filePreviews?.releaseConnection(connection.id);
-          this.sessionAttachments.releaseConnection(connection.id);
-          this.deviceTools?.clearConnection(connection.id);
-          this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
-        },
+        onClose: (connection, code, reason) => this.onConnectionClosed(connection, code, reason),
         onDeviceRes: (connection, frame) => { this.deviceTools?.onClientRes(frame, connection.id); this.deviceControl?.onClientRes(frame, connection.id); },
         onDeviceControlEvent: (connection, frame) => { void this.deviceControl?.onEvent(frame, connection.id).catch((error: unknown) => this.log("warn", "device control event rejected: " + (error instanceof Error ? error.message : String(error)))); },
         onDeviceResult: (connection, frame) => this.deviceTools?.onResult(frame, connection.id),
@@ -1068,6 +1070,48 @@ export class Bridge {
               ? { gateway: { url: this.config.gatewayUrl, pin: this.config.gatewayPin } }
               : {}),
           });
+        case "schedule/catalog":
+        case "schedule/get":
+        case "schedule/history":
+        case "schedule/update":
+        case "schedule/delete":
+        case "schedule/pause":
+        case "schedule/resume":
+        case "schedule/run": {
+          const method = frame.method;
+          const read = method === "schedule/catalog" || method === "schedule/get" || method === "schedule/history";
+          const cap = method === "schedule/catalog" || method === "schedule/get" ? "schedule/read" : method;
+          const guard = this.interactionGuard(connection, cap, !read);
+          const operations = {
+            "schedule/catalog": () => this.schedules.catalog(args), "schedule/get": () => this.schedules.get(args),
+            "schedule/history": () => this.schedules.history(args), "schedule/update": () => this.schedules.update(args),
+            "schedule/delete": () => this.schedules.delete(args), "schedule/pause": () => this.schedules.pause(args),
+            "schedule/resume": () => this.schedules.resume(args), "schedule/run": () => this.schedules.run(args),
+          };
+          const value = await operations[method]();
+          // A durable Host mutation may have committed. Do not replay it or
+          // deliver its result after the initiating connection loses authority.
+          guard();
+          return makeResOk(id, value);
+        }
+        case "plugin/interactions/list":
+        case "plugin/interactions/invoke":
+        case "plugin/interactions/cancel": {
+          const parsed = frame.method === "plugin/interactions/list" ? parsePluginInteractionsListArgs(args)
+            : frame.method === "plugin/interactions/invoke" ? parsePluginInteractionsInvokeArgs(args) : parsePluginInteractionsCancelArgs(args);
+          const guard = this.interactionGuard(connection, CAP_PLUGIN_INTERACTIONS, true);
+          const session = this.pluginSessionGuard(connection, parsed.sessionId, guard, frame.method === "plugin/interactions/list");
+          await session();
+          guard();
+          const owner = { deviceId: connection.deviceId!, connection, assertCurrent: guard };
+          const value = frame.method === "plugin/interactions/list" ? this.pluginInteractions.list(owner, args)
+            : frame.method === "plugin/interactions/cancel" ? this.pluginInteractions.cancel(owner, args)
+              : await this.pluginInteractions.invoke(owner, args);
+          guard();
+          await session();
+          guard();
+          return makeResOk(id, value);
+        }
         case "notification/subscribe": {
           if (authorization.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
           if (authorization.binding.deviceId !== connection.deviceId) throw new BridgeError("auth/unknown-binding");
@@ -1149,6 +1193,7 @@ export class Bridge {
           return makeResOk(id, await this.requireSessions().fork({ sessionId: requireString(args, "sessionId"), ...(atSeq === undefined ? {} : { atSeq }), ...(allowMigration === undefined ? {} : { allowMigration }) }));
         }
         case "session/archive": {
+          this.pluginInteractions.revokeSession(requireString(args, "sessionId"));
           const stopActivity = optionalBoolean(args, "stopActivity");
           return makeResOk(
             id,
@@ -1411,6 +1456,8 @@ export class Bridge {
     const caps: string[] = [];
     const activity = this.activity.support;
     for (const cap of BRIDGE_CAPABILITIES) {
+      if (cap === CAP_PLUGIN_INTERACTIONS && !this.pluginInteractionsProvided) continue;
+      if (SCHEDULE_CAPABILITIES.includes(cap as typeof SCHEDULE_CAPABILITIES[number]) && !this.scheduleCapabilityAvailable(cap)) continue;
       if (cap === CAP_NOTIFICATION_SUBSCRIBE && !this.notifications) continue;
       if (cap === "session/activity/history" && !activity.subagents) continue;
       if (cap === "session/job/output" && !activity.jobOutput) continue;
@@ -1474,6 +1521,86 @@ export class Bridge {
   private requireAttachments(): AttachmentService {
     if (this.attachments === undefined) throw new BridgeError("attachment/unavailable");
     return this.attachments;
+  }
+
+  private onConnectionClosed(connection: MobileConnection, code: number, reason: string): void {
+    this.pluginInteractions.revokeConnection(connection);
+    this.pluginSessionAgents.delete(connection);
+    this.deviceControl?.disconnect(connection.id);
+    this.notifications?.unsubscribe(connection.id);
+    this.sessions?.closeConnection(connection.id);
+    this.files?.releaseConnection(connection.id);
+    this.filePreviews?.releaseConnection(connection.id);
+    this.sessionAttachments.releaseConnection(connection.id);
+    this.deviceTools?.clearConnection(connection.id);
+    this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
+  }
+
+  private initializePluginInteractions(): void {
+    if (this.pluginInteractionsProvided || typeof this.ctx.provide !== "function") return;
+    const dispose = this.ctx.provide("mobileInteractions", this.pluginInteractions.service);
+    this.pluginInteractionsProvided = true;
+    this.shutdownDisposers.push(() => { this.pluginInteractionsProvided = false; dispose(); });
+  }
+
+  private scheduleCapabilityAvailable(capability: string): boolean {
+    switch (capability) {
+      case "schedule/read": return this.schedules.readAvailable;
+      case "schedule/history": return this.schedules.historyAvailable;
+      case "schedule/update": return this.schedules.updateAvailable;
+      case "schedule/delete": return this.schedules.deleteAvailable;
+      case "schedule/pause": return this.schedules.pauseAvailable;
+      case "schedule/resume": return this.schedules.resumeAvailable;
+      case "schedule/run": return this.schedules.runAvailable;
+      default: return false;
+    }
+  }
+
+  private interactionGuard(connection: MobileConnection, capability: string, operator: boolean): () => void {
+    const scope = this.connectionScope(connection);
+    const { id, generation, authEpoch } = connection;
+    const guard = () => {
+      if (this.stopped || connection.id !== id || connection.generation !== generation || connection.authEpoch !== authEpoch ||
+          connection.deviceId !== scope.deviceId || connection.bindingId !== scope.bindingId || connection.state !== "ready" ||
+          !this.transport?.readyConnections().includes(connection)) throw new BridgeError("protocol/not-authenticated");
+      if (!connection.negotiatedCapabilities.includes(capability) || !this.capabilities().includes(capability)) throw new BridgeError("protocol/unsupported-capability");
+      const result = this.store && checkConnectionAuthorization(this.store.current, scope.bindingId, authEpoch, { now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt });
+      if (!result || !result.ok) throw new BridgeError(result && !result.ok ? result.code : "protocol/not-authenticated");
+      if (result.binding.deviceId !== scope.deviceId || result.binding.bindingId !== scope.bindingId) throw new BridgeError("auth/unknown-binding");
+      if (operator && result.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
+      if (result.binding.certificateExpiresAt <= Date.now()) throw new BridgeError("auth/certificate-expired");
+    };
+    guard();
+    return guard;
+  }
+
+  private pluginSessionGuard(connection: MobileConnection, sessionId: string, guard: () => void, issuing: boolean): () => Promise<void> {
+    let agents = this.pluginSessionAgents.get(connection);
+    if (!agents) { agents = new Map(); this.pluginSessionAgents.set(connection, agents); }
+    if (!issuing && !agents.has(sessionId)) throw new BridgeError("plugin/view-expired");
+    let expectedAgent = issuing ? undefined : agents.get(sessionId);
+    let resolved = !issuing;
+    return async () => {
+      guard();
+      try {
+        // Use Host resolution and the same authoritative visible-session
+        // projection as the phone. Neither tool metadata nor a plugin-provided
+        // session id grants authority to a hidden/deleted/archived session.
+        const result = await this.ctx.sessionController.resolveAgent(sessionId);
+        guard();
+        if (!("agent" in result) || result.agent === undefined || (resolved && result.agent !== expectedAgent)) throw new BridgeError("session/not-found");
+        if (!resolved && agents.has(sessionId) && agents.get(sessionId) !== result.agent) this.pluginInteractions.revokeSession(sessionId);
+        expectedAgent = result.agent; resolved = true;
+        // Authorization must not use the UI list's short-lived cache.
+        const visible = await this.ctx.sessionController.list({}, AbortSignal.timeout(5_000));
+        guard();
+        if (this.workspaces?.archivedSessionIds().includes(sessionId) || !visible.items.some(item => item.sessionId === sessionId && item.origin !== "subagent" && item.blank !== true)) throw new BridgeError("session/not-found");
+        agents.set(sessionId, expectedAgent);
+      } catch (error) {
+        if (!(error instanceof BridgeError) || (!error.code.startsWith("auth/") && !error.code.startsWith("protocol/"))) this.pluginInteractions.revokeSession(sessionId);
+        throw error;
+      }
+    };
   }
 
   private previewContext(connection: MobileConnection, capability: string) {
@@ -1719,6 +1846,7 @@ export class Bridge {
     const revokeConnections = (bindingIdForFrame: string, connections: MobileConnection[], reason: "device-revoked" | "binding-revoked"): void => {
       const epoch = revokedEpochs.get(bindingIdForFrame) ?? store.current.bindings[bindingIdForFrame]?.authEpoch ?? 0;
       for (const connection of connections) {
+        this.pluginInteractions.revokeConnection(connection);
         connection.send({
           t: "binding/revoked",
           bindingId: connection.bindingId ?? bindingIdForFrame,
@@ -1845,6 +1973,7 @@ export class Bridge {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.pluginInteractions.dispose();
     if (this.ownerRetryTimer !== undefined) clearTimeout(this.ownerRetryTimer);
     if (this.maintenanceTimer !== undefined) clearInterval(this.maintenanceTimer);
     // Release the Web routes before the listeners die, otherwise a restart would

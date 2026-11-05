@@ -70,4 +70,18 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 - 页面有入口但调用不可用：核对实际 capability、宿主可选服务和双方版本；队列、工作区及设备控制均有条件启用。
 - 修改源码未生效：检查加载的插件路径及 `lib` 是否已重建，并重启对应 profile。
 
+## 定时计划与 Host 扩展
+
+[ScheduleService](../../packages/dsh-mobile-bridge/src/schedules.ts)适配可选 `ctx.get("schedule")`，按实际方法分别公布读、历史和编辑能力；暂停、恢复、立即运行及完整 CAS 删除还要求版本化 `capabilities().version === 1` 与对应方法。旧宿主的编辑仅用于 active，省略它尚不识别的 expectedStatus，仍由宿主比较完整记录；不以先读后删替代原子 CAS。请求、时区和错误定义集中在[协议 §5.16](../shared/protocol.md#516-已有定时计划管理)。
+
+真正的调度管理依赖[本仓库 schedule-v1 扩展](../../tools/host-extensions/schedule-v1/README.md)，只支持锁定版本与源哈希的 DSH `0.2.1-rc.2`。扩展修改原服务、存储和定时器，不另建 scheduler、不用新 Session 模拟手动运行；目前仅应用受控副本，运行中宿主未安装。更新 bridge 或重建 lib 不能替代安装扩展；安装、数据备份、回滚限制及宿主重启按工具说明独立协调，不宣称整个 engines 范围均兼容。
+
+## 可信插件交互 provider
+
+bridge `0.2.0` 在支持 `ctx.provide` 的宿主上提供 `ctx.provide("mobileInteractions", service)`，可用后才公布 `plugin/interactions/v1`。可信进程内插件通过 `ctx.get("mobileInteractions")` 取得 version 1 服务，调用 `register(callerCtx, definition)`；传插件自己的 Cordis context，使卸载/注销能退役其卡片和工作。定义包含真实 sessionId、pluginId、标题、actions 及 invoke handler；字段/效果闭合类型与限额见[协议 §5.17](../shared/protocol.md#517-可信插件交互)，代码入口为[注册表](../../packages/dsh-mobile-bridge/src/plugin-interactions.ts)。
+
+handler 接收原 actionId、校验后的 values 和 `{sessionId, deviceId, signal}`，应响应取消信号，自行落实业务授权与幂等；超时/取消仅退役结果，不能强制停止任意插件代码或回滚已发生的操作。此服务不隔离恶意宿主插件，不执行原始工具 metadata、URL、命令或手机下发的 JavaScript。可选[演示 provider](../../packages/dsh-mobile-bridge/src/plugin-interaction-demo.ts)供显式加载，不会自动给所有会话注册卡片或发送模型消息。
+
+bridge 在签发租约及调用前后核对绑定、operator、连接代次、证书/授权租约、实际 Agent 和当前可见非归档会话；断连、provider 卸载及过期退役租约。单次租约 60 秒，handler 时限 3 秒，unknown 不自动调用第二次。App 另有原始点击 3 秒的效果限制与草稿修订校验；复制需新 APK，真实宿主加载及 Android 设备交互仍待验收。
+
 源码存在与自动化通过不能替代真机权限、ROM、后台恢复或完整模型链路验收。参考[控制 v2 验证范围](../archive/handoff/2026-10-27-phone-control-v2.md)逐项记录实际设备结果。

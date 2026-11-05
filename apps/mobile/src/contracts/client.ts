@@ -242,6 +242,18 @@ export interface AppClient {
   subagentHistory?(args: MethodArgsMap["session/activity/history"]): Promise<MethodValueMap["session/activity/history"]>;
   jobOutput?(args: MethodArgsMap["session/job/output"]): Promise<MethodValueMap["session/job/output"]>;
   killJob?(args: MethodArgsMap["session/job/kill"]): Promise<MethodValueMap["session/job/kill"]>;
+  /** Optional host schedule service; each mutation is admitted once and never replayed. */
+  scheduleCatalog?(): Promise<MethodValueMap["schedule/catalog"]>;
+  scheduleGet?(args: MethodArgsMap["schedule/get"]): Promise<MethodValueMap["schedule/get"]>;
+  scheduleHistory?(args: MethodArgsMap["schedule/history"]): Promise<MethodValueMap["schedule/history"]>;
+  scheduleUpdate?(args: MethodArgsMap["schedule/update"]): Promise<MethodValueMap["schedule/update"]>;
+  scheduleDelete?(args: MethodArgsMap["schedule/delete"]): Promise<MethodValueMap["schedule/delete"]>;
+  schedulePause?(args: MethodArgsMap["schedule/pause"]): Promise<MethodValueMap["schedule/pause"]>;
+  scheduleResume?(args: MethodArgsMap["schedule/resume"]): Promise<MethodValueMap["schedule/resume"]>;
+  scheduleRun?(args: MethodArgsMap["schedule/run"]): Promise<MethodValueMap["schedule/run"]>;
+  pluginInteractions?(sessionId: string): Promise<MethodValueMap["plugin/interactions/list"]>;
+  invokePluginInteraction?(args: MethodArgsMap["plugin/interactions/invoke"]): Promise<MethodValueMap["plugin/interactions/invoke"]>;
+  cancelPluginInteraction?(args: MethodArgsMap["plugin/interactions/cancel"]): Promise<MethodValueMap["plugin/interactions/cancel"]>;
   /**
    * Deliverable file reads (protocol §5.11). All three require the host's
    * `file` capability; callers must check `capabilities.includes("file")`

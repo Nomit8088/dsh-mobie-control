@@ -48,6 +48,7 @@ import { createSecureStore } from "./storage/secure-store.ts";
 import { createChatDraftStore } from "./store/chat-drafts.ts";
 import { createAppConversationExport } from "./native/conversation-export.ts";
 import { createNativeSpeechInput } from "./speech/native.ts";
+import { createPluginClipboard } from "./plugins/clipboard.ts";
 import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
@@ -338,6 +339,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     chatReadingStore: createSecureStore("dsh-mobile/chat-reading/v1/"),
     conversationExport: createAppConversationExport(nativeModule),
     speech: createNativeSpeechInput(nativeModule),
+    pluginClipboard: createPluginClipboard(nativeModule),
     subscribeClientEvents: hub.subscribe,
     runSelfTest,
     // Only platform seam for attachments: the store stays React/Expo-free.

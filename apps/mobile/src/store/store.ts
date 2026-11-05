@@ -191,6 +191,7 @@ export type ScreenRoute =
   | { name: "chat"; sessionId: string; title?: string }
   | { name: "draft"; draftId: string }
   | { name: "pending" }
+  | { name: "schedules" }
   | { name: "settings" }
   | { name: "device_control" }
   | { name: "host_settings" }

@@ -2,7 +2,7 @@
 
 安装在电脑 DSH 中的 Cordis 插件，将 Android App 的 `mobile/v1` 请求适配到宿主会话、工作区、审批和工具服务。支持局域网直连及通过自托管 Gateway 中继。
 
-当前源码版本为 **0.1.0**，对应模块 tag 命名 `bridge/v0.1.0`。这是源码版本与 tag 命名约定，不表示该 tag 已创建或该版本已发布。
+当前源码版本为 **0.2.0**，对应模块 tag 命名 `bridge/v0.2.0`。这是源码版本与 tag 命名约定，不表示该 tag 已创建或该版本已发布。
 
 ## 环境与兼容性
 
@@ -37,6 +37,8 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 - 会话列表与工作区分页、搜索、新建、重命名、分叉、归档、置顶、排序；历史、持久事件和 assistant 流转发。历史预算预留 E2EE 封装开销，超限裁剪保留紧邻翻页边界的最新连续记录，支持继续向前补齐。列表与工作区计数统一隐藏明确的空白会话，保留未知状态及无标题的非空会话；创建后按返回 ID 仍可直接打开。
 - `queue` / `steer` 发送、发送请求幂等、停止与待发送队列更新。
 - 会话目标读取、暂停/恢复、内容及轮数上限编辑和清除；按宿主 `goals` 服务协商读写能力，写入使用目标 ID/revision 防止多端覆盖。
+- 可选已有计划读取、历史、完整规则 CAS 编辑及暂停/恢复/运行/删除；历史与 accepted 表示投递而非模型完成，unknown 不重投。真正暂停/恢复、立即运行及 CAS 删除依赖[仅适用 DSH 0.2.1-rc.2 的 Host 扩展](../../tools/host-extensions/schedule-v1/README.md)，当前只应用受控副本、运行中宿主未安装；旧宿主保留实际可用读/历史/active 编辑，缺能力明确降级。
+- 可选 `plugin/interactions/v1`：提供 `mobileInteractions` 供可信 provider 注册原会话卡片与 handler，支持闭合表单、60 秒单次租约和 3 秒 handler 时限；与只读工具 metadata 分开，不执行下发 URL/命令/JavaScript，不自动发送模型消息。接线与边界见[开发指南](../../docs/bridge/development.md#可信插件交互-provider)。
 - 审批及提问转发、结果仲裁与恢复；子代理历史和后台任务活动。
 - 可选 `notification/subscribe` 主会话回合结束事件：不依赖手机打开会话，排除子代理与历史恢复；显式订阅后按启动代次/游标恢复，补偿事件只静默对账。本轮结束不等于自动继续目标完成，类型与兼容语义见[协议 §5.15](../../docs/shared/protocol.md)。
 - 分片附件上传、会话 `present` 已声明的宿主交付物列表和读取、会话配置及命令/技能目录。

@@ -28,6 +28,8 @@ import com.facebook.react.jstasks.HeadlessJsTaskContext
 class DshMobileNativeModule : Module() {
   private val accountLoginLock = Any()
   private var accountLogin: DeepSeekLoginCallback? = null
+  @Volatile private var pluginEffectsForeground = true
+  @Volatile private var pluginCopyOwner = ""
 
   private fun cancelPendingAccountLogin() {
     val previous = synchronized(accountLoginLock) {
@@ -176,6 +178,21 @@ class DshMobileNativeModule : Module() {
 
     Events("onSocketEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent")
 
+    // Synchronous JSI setter retires a queued MAIN effect before it touches the clipboard.
+    Function("setPluginCopyOwner") { token: String ->
+      require(token.length <= 128) { "invalid plugin owner" }
+      pluginCopyOwner = token
+    }
+    AsyncFunction("copyPluginText") { value: String, tapExpiresAt: Double, ownerToken: String ->
+      val now = System.currentTimeMillis().toDouble()
+      val activity = appContext.currentActivity
+      val keyguard = activity?.getSystemService(android.content.Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+      require(value.isNotEmpty() && value.length <= 8000 && !value.contains('\u0000') &&
+        tapExpiresAt.isFinite() && tapExpiresAt >= now && tapExpiresAt <= now + 3000 &&
+        ownerToken.isNotEmpty() && ownerToken == pluginCopyOwner && pluginEffectsForeground && activity != null && !activity.isFinishing && !activity.isDestroyed && keyguard?.isDeviceLocked == false && activity.window.decorView.isShown) { "plugin copy unavailable or expired" }
+      val manager = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+      manager.setPrimaryClip(android.content.ClipData.newPlainText("插件文字", value))
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechCapabilities") { speechRecognizer.capabilities() }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechRequestPermission") { promise: Promise ->
       try {
@@ -195,7 +212,7 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("speechStart") { requestId: String -> speechRecognizer.start(requestId, appContext.currentActivity) }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechStop") { requestId: String -> speechRecognizer.stop(requestId) }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechCancel") { requestId: String -> speechRecognizer.cancel(requestId) }.runOnQueue(Queues.MAIN)
-    OnActivityEntersBackground { speechRecognizer.setForeground(false) }
+    OnActivityEntersBackground { pluginEffectsForeground = false; pluginCopyOwner = ""; speechRecognizer.setForeground(false) }
 
 
     AsyncFunction("syncBackgroundState") { state: Map<String, Any?>, promise: Promise ->
@@ -257,6 +274,7 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("ackNotificationActions") { ids: List<String> -> notifications().ack(ids) }
     OnNewIntent { intent -> notifications().captureActivityIntent(intent) }
     OnActivityEntersForeground {
+      pluginEffectsForeground = true
       speechRecognizer.setForeground(true)
       notifications().captureActivityIntent(appContext.currentActivity?.intent)
     }
@@ -279,6 +297,7 @@ class DshMobileNativeModule : Module() {
     }
 
     OnDestroy {
+      pluginEffectsForeground = false
       speechRecognizer.destroy()
       networkStatus.stop()
       notifications().removeListener(notificationListener)

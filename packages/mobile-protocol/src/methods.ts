@@ -1,5 +1,7 @@
 /** mobile/v1 method args and values (docs/shared/protocol.md §5, §7). */
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
+import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
+import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
 import type { SessionGoalUpdateArgs, SessionGoalValue } from "./goals.ts";
@@ -285,7 +287,7 @@ export interface CommandExecuteValue {
   duplicate?: boolean;
 }
 
-export interface MethodArgsMap extends DeviceControlMethodArgsMap {
+export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap {
   "session/attachment": SessionAttachmentArgs;
   "session/activity": { sessionId: string };
   "session/activity/history": { sessionId: string; childSessionId: string; throughSeq?: number; beforeSeq?: number; maxMessages?: number };
@@ -418,7 +420,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap {
   "question/respond": { pendingId: string; answers: QuestionAnswerItem[] };
 }
 
-export type MethodValueMap = DeviceControlMethodValueMap & {
+export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & {
   "session/attachment": SessionAttachmentValue;
   "notification/subscribe": NotificationSubscribeValue;
   "notification/unsubscribe": Record<string, never>;
