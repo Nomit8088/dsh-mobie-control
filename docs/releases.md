@@ -12,6 +12,16 @@
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
 
+### 2026-11-05 App 0.6.0 / versionCode 13 发布状态
+
+用户授权完成定时任务查看/管理及可信插件交互、提交并将新 APK 推送网关。功能提交 `c08ca2b`，最终 APK 源码基线 `b2d9df7`（补齐 Expo 合并后的语音录音权限）。App `0.6.0` / vc13 已通过签名 Release 构建并在网关从 vc12 激活至 vc13；bridge `0.2.0` 源码及 `lib` 已提交，Gateway 沿用 `0.0.0` 且未重启。不创建 tag、不推送 Git。手机尚未安装，42 项[真机验收清单](app/acceptance-0.6.0.md)均待用户执行。
+
+- [下载 0.6.0 / vc13 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-13.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。APK 103089004 字节，SHA-256 `7f719ebce0f3cfc926ee3459417c6adb6459ceb8f6fc9aab603bbeec01aff4b9`。aapt2 核对包名 `dev.dshmobile.app`、versionName `0.6.0` / versionCode `13`，最终 APK 包含 `RECORD_AUDIO` 与语音识别服务查询。apksigner 验签通过，唯一签名证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与旧版一致。
+- 更新清单离线签名自验、网关 stage/activate 及公网回读通过。公网清单与本地逐字节一致：613 字节，SHA-256 `36c66d78987a22b962c1794baf4dea4338d6e5eb719026607bf332e6645235d9`。使用既有固定 TLS SPKI 校验，完整下载 APK 的摘要及字节数一致；Range 0–1023 返回 206 并匹配本地，旧 vc12 APK 仍为 200 / 102953840 字节，健康检查 200。清单在当前 vc12 验签可更新，当前 vc13 返回 `not-newer`。有效期至 2027-02-03 03:26:23.476 UTC。
+- 自动化结果：App 1801 项、protocol 80 项、bridge 458 项、Gateway 85 项、发布工具 58 项通过；App / bridge / Gateway 类型检查、版本预检及文档链接检查通过。宿主扩展在真实模块副本的 10 项测试及 bridge 集成验证通过；既有原生逻辑 JVM 回归基线 156 项通过，最终原生实现另经 Release 编译验证。首次成品检查发现录音权限缺失，该成品未上传；修复后真实 Expo 插件链的 3 项权限配置回归纳入最终 App 全量测试，并重新构建及检查上述最终 APK。
+
+完整计划启停、立即运行及 CAS 删除仍需在电脑端实际加载新版 bridge，并按[调度扩展指南](../tools/host-extensions/schedule-v1/README.md)停止宿主、备份代码与数据、安装对应 `0.2.1-rc.2` 扩展后重启；本轮没有更改运行中的宿主或自动重启它。交互卡片需要会话有可信 provider 注册，可按[bridge 开发指南](bridge/development.md)加载测试演示。APK 更新不代替电脑端安装，也不表示 ROM、语音提供商、复制、无障碍或后台真机验收通过。
+
 ### 2026-11-03 App 0.5.7 / versionCode 12 发布状态
 
 本轮仅发布 App，bridge 仍为 0.1.0，Gateway 仍为 0.0.0。手机在 0.5.6 上打开交付物失败后重新构建 APK 并上传网关；不创建 tag、不推送 Git。签名 Release 构建、aapt2 版本核对、release 证书核对、离线清单自验及网关 stage/activate 已完成，网关由 0.5.6 / vc11 激活至 0.5.7 / vc12，旧 APK 保留，网关未重启。公网清单、完整 APK 下载摘要与字节数均与本地一致。产物记录在[App 变更记录](../apps/mobile/CHANGELOG.md)。[下载 0.5.7 / vc12 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-12.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。0.5.6 在缓存改名完成前读取了文件大小，因此提示 `cached deliverable byte count does not match download`。本轮只跑了交付物回归，没有安装到真机。
