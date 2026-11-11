@@ -174,7 +174,10 @@ export class ControlSettingsService {
         const before = await this.read(sessionId, agent);
         if (patch.model === undefined && patch.preset === undefined && patch.permission === undefined)
             throw new BridgeError("control/invalid-params", "no setting supplied");
-        if (before.running)
+        // DSH's /permission command changes the live sandbox/approval policy. Model
+        // and preset changes still require idle, including a patch mixing them with permissions.
+        const needsIdle = patch.model !== undefined || patch.preset !== undefined;
+        if (needsIdle && before.running)
             throw new BridgeError("session/agent-busy", "wait until the session is idle before changing settings");
         const catalog = await this.catalog();
         const { presets, commands } = this.services();
@@ -208,7 +211,7 @@ export class ControlSettingsService {
                 throw new BridgeError("control/invalid-permission");
         }
         const requireIdle = () => {
-            if (agent.status !== "idle")
+            if (needsIdle && agent.status !== "idle")
                 throw new BridgeError("session/agent-busy", "session became busy while loading settings");
         };
         requireIdle();

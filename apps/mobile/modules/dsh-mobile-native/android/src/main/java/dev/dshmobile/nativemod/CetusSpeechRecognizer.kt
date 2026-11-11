@@ -2,41 +2,125 @@ package dev.dshmobile.nativemod
 
 import android.Manifest
 import android.app.Activity
+import android.app.Application
+import android.app.KeyguardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 
 /** User-initiated system dictation only. No audio file, background service or remote tool API. */
 class CetusSpeechRecognizer(context: Context, private val emit: (Map<String, Any?>) -> Unit) {
   private val context = context.applicationContext
+  private val application = this.context as Application
   private val handler = Handler(Looper.getMainLooper())
+  private val permissionGate = SpeechPermissionGate { id ->
+    permissionActivity = null
+    emit(mapOf("requestId" to id, "kind" to "cancelled"))
+  }
+  private var permissionActivity: Activity? = null
   private var current: Run? = null
-  @Volatile private var foreground = true
+  @Volatile private var foreground = false
   @Volatile private var destroyed = false
 
-  private class Run(val id: String, val recognizer: SpeechRecognizer) {
+  private class Run(val id: String, val recognizer: SpeechRecognizer, val activity: Activity) {
     var transcribing = false
     var timeout: Runnable? = null
   }
+  // Null component means Android's explicitly supported on-device recognizer.
+  private class Provider(val component: ComponentName?)
+  private val activityCallbacks = object : Application.ActivityLifecycleCallbacks {
+    override fun onActivityStopped(activity: Activity) { retireActivity(activity) }
+    override fun onActivityDestroyed(activity: Activity) { retireActivity(activity) }
+    override fun onActivityCreated(activity: Activity, state: Bundle?) {}
+    override fun onActivityStarted(activity: Activity) {}
+    override fun onActivityResumed(activity: Activity) {}
+    override fun onActivityPaused(activity: Activity) {}
+    override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
+  }
 
-  fun capabilities(): Map<String, Any?> = mapOf("available" to
-    (!destroyed && runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)))
+  init { application.registerActivityLifecycleCallbacks(activityCallbacks) }
+
+  private fun retireActivity(activity: Activity) {
+    // Unlike Expo's background event (onPause), onStop proves this is no longer just
+    // the microphone dialog. A later permission response must not restart recording.
+    if (permissionActivity !== activity && current?.activity !== activity) return
+    foreground = false
+    permissionGate.stopped()
+    current?.takeIf { it.activity === activity }?.let { finish(it, "cancelled") }
+  }
+
+  private fun declaresAudioPermission(): Boolean = runCatching {
+    context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+      .requestedPermissions?.contains(Manifest.permission.RECORD_AUDIO) == true
+  }.getOrDefault(false)
+
+  private fun provider(): Provider? {
+    if (destroyed || !declaresAudioPermission()) return null
+    // isRecognitionAvailable only proves that *some* service is installed. Android's
+    // default may be missing/disabled, in which case createSpeechRecognizer fails later.
+    val selected = runCatching {
+      Settings.Secure.getString(context.contentResolver, "voice_recognition_service")
+        ?.let(ComponentName::unflattenFromString)
+    }.getOrNull()
+    if (selected != null) {
+      val service = runCatching {
+        context.packageManager.resolveService(Intent(RecognitionService.SERVICE_INTERFACE).setComponent(selected), 0)?.serviceInfo
+      }.getOrNull()
+      if (service != null && service.exported && service.enabled && service.applicationInfo.enabled &&
+        service.permission == "android.permission.BIND_SPEECH_RECOGNITION_SERVICE") return Provider(selected)
+    }
+    if (Build.VERSION.SDK_INT >= 31 && runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)) return Provider(null)
+    return null
+  }
+
+  fun capabilities(): Map<String, Any?> = mapOf("available" to (provider() != null))
 
   fun setForeground(value: Boolean) {
     foreground = value
-    if (!value) onMain { current?.let { finish(it, "cancelled") } }
+    onMain {
+      permissionGate.setForeground(value && !destroyed)
+      if (!value) current?.let { finish(it, "cancelled") }
+    }
   }
+
+  fun preparePermission(id: String, activity: Activity?, request: ((String) -> Unit) -> Unit, complete: (String) -> Unit) {
+    if (id.isBlank() || id.length > 128 || destroyed || !foreground || activity == null || activity.isFinishing || activity.isDestroyed || locked()) {
+      complete("cancelled"); return
+    }
+    val timeout = Runnable { permissionGate.cancel(id) }
+    var ownsRequest = false
+    ownsRequest = permissionGate.begin(id) { result ->
+      handler.removeCallbacks(timeout)
+      if (ownsRequest && result != "granted") permissionActivity = null
+      complete(result)
+    }
+    if (!ownsRequest) return
+    permissionActivity = activity
+    handler.postDelayed(timeout, 120_000)
+    try { request { result -> onMain { permissionGate.settle(id, result) } } }
+    catch (_: Exception) { permissionGate.settle(id, "denied") }
+  }
+
+  private fun locked(): Boolean = (context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isDeviceLocked == true
 
   fun start(id: String, activity: Activity?) {
     if (id.isBlank() || id.length > 128) return
-    if (destroyed || !foreground || activity == null || activity.isFinishing || activity.isDestroyed) {
-      emit(mapOf("requestId" to id, "kind" to "error", "code" to "unavailable")); return
+    if (!permissionGate.consume(id)) {
+      emit(mapOf("requestId" to id, "kind" to "cancelled")); return
+    }
+    permissionActivity = null
+    if (destroyed || !foreground || activity == null || activity.isFinishing || activity.isDestroyed || locked()) {
+      emit(mapOf("requestId" to id, "kind" to "cancelled")); return
     }
     if (current != null) {
       emit(mapOf("requestId" to id, "kind" to "error", "code" to "busy")); return
@@ -44,18 +128,21 @@ class CetusSpeechRecognizer(context: Context, private val emit: (Map<String, Any
     if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
       emit(mapOf("requestId" to id, "kind" to "error", "code" to "permission_denied")); return
     }
-    if (capabilities()["available"] != true) {
+    val provider = provider()
+    if (provider == null) {
       emit(mapOf("requestId" to id, "kind" to "error", "code" to "unavailable")); return
     }
     var run: Run? = null
     try {
-      val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
-      val active = Run(id, recognizer)
+      val recognizer = if (provider.component != null) SpeechRecognizer.createSpeechRecognizer(context, provider.component)
+        else if (Build.VERSION.SDK_INT >= 31) SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        else throw IllegalStateException("On-device recognition unavailable")
+      val active = Run(id, recognizer, activity)
       run = active
       current = active
       recognizer.setRecognitionListener(object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) { event(active, "listening") }
-        override fun onBeginningOfSpeech() { event(active, "listening") }
+        override fun onReadyForSpeech(params: Bundle?) { if (!active.transcribing) event(active, "listening") }
+        override fun onBeginningOfSpeech() { if (!active.transcribing) event(active, "listening") }
         override fun onEndOfSpeech() { transcribe(active) }
         override fun onResults(results: Bundle?) {
           val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
@@ -80,7 +167,7 @@ class CetusSpeechRecognizer(context: Context, private val emit: (Map<String, Any
       else emit(mapOf("requestId" to id, "kind" to "error", "code" to "permission_denied"))
     } catch (_: Exception) {
       if (run != null) finish(run, "error", code = "failed")
-      else emit(mapOf("requestId" to id, "kind" to "error", "code" to "failed"))
+      else emit(mapOf("requestId" to id, "kind" to "error", "code" to "unavailable"))
     }
   }
 
@@ -91,11 +178,19 @@ class CetusSpeechRecognizer(context: Context, private val emit: (Map<String, Any
     try { run.recognizer.stopListening() } catch (_: Exception) { finish(run, "error", code = "failed") }
   }
 
-  fun cancel(id: String) { current?.takeIf { it.id == id }?.let { finish(it, "cancelled") } }
+  fun cancel(id: String) {
+    permissionGate.cancel(id)
+    current?.takeIf { it.id == id }?.let { finish(it, "cancelled") }
+  }
   fun destroy() {
     // Expo module destruction can run off main. Retire logically before scheduling OS cleanup.
     destroyed = true
-    onMain { current?.let { finish(it, "cancelled") } }
+    foreground = false
+    onMain {
+      permissionGate.destroy()
+      current?.let { finish(it, "cancelled") }
+      application.unregisterActivityLifecycleCallbacks(activityCallbacks)
+    }
   }
   private fun onMain(action: () -> Unit) {
     if (Looper.myLooper() == Looper.getMainLooper()) action() else handler.post { action() }
@@ -137,6 +232,7 @@ class CetusSpeechRecognizer(context: Context, private val emit: (Map<String, Any
     6, 7 -> "no_match"
     8 -> "busy"
     9 -> "permission_denied"
+    10, 14, 15 -> "unavailable"
     12, 13 -> "language_unavailable"
     else -> "failed"
   }

@@ -58,6 +58,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 - `index.ts` 使用命名导出暴露 `Config` 和 `apply`，并返回异步 disposer。改变导出形状或遗漏释放会影响配置页和插件重载。
 - 会话发送适配 `sessionController.prompt`，bridge 按请求身份合并在途发送；审批采用 owner 事件流和 durable 结算。详见[共享协议](../shared/protocol.md)。
+- [会话配置](../../packages/dsh-mobile-bridge/src/control-settings.ts)仅更新 permission 时允许运行中执行，经宿主官方 `commands.execute` 的 `/permission` 命令修改实时沙箱与审批策略，并读回结果；模型、Agent 预设及含它们的混合补丁仍要求空闲。operator、会话归属、能力与选项校验保持有效。当前源码核对 DSH 0.2.2-rc.1 的官方权限 UI/命令链路；受控回归不等于实际运行 profile 已更新或手机联调通过。
 - 会话列表、分页、搜索与工作区计数共用可见性入口：隐藏明确 `blank: true`，保留 `false` 和未知状态，不按标题判断。标题恢复只扫描请求页，不因补标题重分类行或改分页总数。新建后可按返回 ID 直接订阅；已订阅 `turn/start` 使列表缓存失效。历史空白不会自动删除或归档。
 - 会话目标经可选本地 `ctx.get("goals")` 服务适配；`session/goal/get` 与 `session/goal/update` 分别按实际方法公布能力。通过 `resolveAgent` 查找时可能 attach 已有持久化会话（与官方 Remote 相同），不创建新会话、不自动启用目标。写入使用精确目标 ID/revision，冲突不自动重试，清除不调用取消回合。入口见 [Goal 适配](../../packages/dsh-mobile-bridge/src/goals.ts)。
 - 交付物扩展的 [FilePreviewService](../../packages/dsh-mobile-bridge/src/file-preview.ts)分别公布 `file/resource` 与 `file/preview`。资源始终由 present 根坐标解析相对路径并检查同目录/子目录包含关系；Office 转换仅在可选 `officeToPdf.convert` 与 generation 可用时启用，不给手机透传任意路径 API。字节走窗口，取消/断连清理转换缓存和在途任务；详见[协议 §5.11](../shared/protocol.md#511-交付物文件读取s16主机手机字节通道)。宿主受控转换测试不代替实际 profile 服务验收。

@@ -247,7 +247,11 @@ test('opening an existing session from draft never exposes a released draft rout
     });
     deps.client.openSession = async (...args) => { await gate.promise; return open(...args); };
     const pending = state().openSession('existing');
-    assert.notEqual(state().localDraft, null);
+    // Navigation now paints the chat/cache immediately, before subscribe resolves.
+    assert.equal(state().routes.at(-1).name, 'chat');
+    assert.equal(state().activeSessionId, 'existing');
+    assert.equal(state().localDraft, null);
+    assert.equal(released, 0);
     gate.resolve(); await pending;
     assert.equal(released, 0);
     assert.equal(state().activeSessionId, 'existing');

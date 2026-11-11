@@ -1,24 +1,8 @@
-/**
- * Session context surface: the compact chip in the chat title bar and the
- * detail sheet it opens.
- *
- * Why this exists (docs/app/ui-style.md §2.1):
- * - The chat header used to carry two icon buttons whose purpose was unclear
- *   (a refresh that duplicated the list footer, and a "⋯" that only renamed).
- *   They are replaced by one readable control that states the things a phone
- *   user actually asks mid-turn: how far the agent got, how fast it generates,
- *   and how full the context is.
- * - Everything else lives in the sheet, mirroring DSH's own composer meter
- *   (ring + percent, click-open panel with the heuristic system/tools/messages
- *   composition). Renaming moved into this sheet so no capability was lost.
- *
- * Colours come from the palette only; the composition bar is a grayscale ramp
- * because the control surface has no accent fills.
- */
+/** Compact chat menu with context occupancy; full metrics and actions live in its sheet. */
 import { Pressable, Text, View } from "react-native";
 
-import { ActionButton, text } from "./Primitives.tsx";
-import { CodexSheet } from "./Sheet.tsx";
+import { text } from "./Primitives.tsx";
+import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import {
   CONTEXT_BREAKDOWN_ROWS,
   formatCompactTokens,
@@ -68,19 +52,7 @@ function ContextBar({
   );
 }
 
-/**
- * Title-bar control: a small gauge ring (context occupancy) beside a two-line
- * reading — `2 轮 130 步 · 226 tok/s` over `21%`.
- *
- * Layout follows the reference screenshot the user supplied: an icon-sized ring
- * on the left, statistics stacked on the right, all in the same recessive grey as
- * the rest of the title bar. It stays a single 44dp-tall tap target that opens
- * {@link SessionInfoSheet}, so no capability is lost by dropping the old
- * two-row-with-track chip.
- *
- * It never fabricates a number: without both the numerator and the capacity the
- * ring is an empty track and the percentage reads `—`.
- */
+/** One bounded menu target leaves room for the title. Unknown occupancy stays `—`. */
 export function SessionContextChip({
   info,
   onPress,
@@ -94,7 +66,7 @@ export function SessionContextChip({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`会话信息，${info.headline}，${contextSummary}，点击查看详情`}
+      accessibilityLabel={`会话菜单，${contextSummary}，查看指标、导出和更多操作`}
       onPress={onPress}
       hitSlop={6}
       style={({ pressed }) => ({
@@ -103,7 +75,8 @@ export function SessionContextChip({
         justifyContent: "flex-end",
         gap: 7,
         minHeight: 44,
-        maxWidth: 176,
+        flexShrink: 0,
+        maxWidth: 112,
         paddingHorizontal: metrics.space.sm,
         paddingVertical: metrics.space.xs,
         borderRadius: 12,
@@ -111,17 +84,10 @@ export function SessionContextChip({
       })}
     >
       <ContextRing percent={occupancy?.percent ?? null} size={18} />
-      <View style={{ gap: 2, flexShrink: 1 }}>
-        <Text numberOfLines={1} style={text(metrics.font.micro, { color: colors.textTertiary })}>
-          {info.headline}
-        </Text>
-        <Text
-          numberOfLines={1}
-          style={text(metrics.font.micro, { color: occupancy === null ? colors.textFaint : colors.textSecondary, weight: "600" })}
-        >
-          {occupancy === null ? "—" : `${String(occupancy.percent)}%`}
-        </Text>
-      </View>
+      <Text numberOfLines={1} style={text(metrics.font.micro, { color: occupancy === null ? colors.textFaint : colors.textSecondary, weight: "600", flexShrink: 1 })}>
+        {occupancy === null ? "—" : `${String(occupancy.percent)}%`}
+      </Text>
+      <Text accessibilityElementsHidden importantForAccessibility="no" style={text(22, { color: colors.textSecondary })}>⋯</Text>
     </Pressable>
   );
 }
@@ -242,25 +208,34 @@ export function SessionInfoSheet({
   presetDescription,
   bottomInset,
   onRename,
+  onExport,
+  onPlugins,
 }: {
   visible: boolean;
   onClose: () => void;
   info: SessionInfoRows;
   presetDescription?: string | undefined;
   bottomInset: number;
-  /** Rename entry relocated here: the title bar no longer has a "⋯" menu. */
   onRename: () => void;
+  onExport?: (() => void) | undefined;
+  onPlugins?: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
   return (
     <CodexSheet
       visible={visible}
       onClose={onClose}
-      title="会话信息"
-      subtitle="上下文占用与会话指标；数值来自电脑上报的投影，未知项显示 —"
+      title="会话菜单"
       bottomInset={bottomInset}
     >
+      <View style={{ marginBottom: metrics.space.lg }}>
+        {onExport ? <SheetRow title="导出对话" note="预览并保存 Markdown" accessibilityLabel="预览并导出对话 Markdown" onPress={onExport} /> : null}
+        {onPlugins ? <SheetRow title="插件交互" accessibilityLabel="打开插件交互" onPress={onPlugins} /> : null}
+        <SheetRow title="重命名会话" onPress={onRename} />
+      </View>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.lg }}>
+        <Text accessibilityRole="header" style={text(metrics.font.body, { weight: "600", color: colors.text })}>会话指标</Text>
+        <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{info.headline}</Text>
         <OccupancyHeader info={info} />
 
         <View style={{ height: 1, backgroundColor: colors.hairline }} />
@@ -284,7 +259,6 @@ export function SessionInfoSheet({
           速率为生成 Token ÷ 解码时间（不含首 Token 等待与工具时间）；缓存命中只统计输入侧；上下文是下一次请求的估计占用。组成估算为启发式，与前一行占用总数不相等属正常。
         </Text>
 
-        <ActionButton label="重命名会话" variant="secondary" onPress={onRename} />
       </View>
     </CodexSheet>
   );

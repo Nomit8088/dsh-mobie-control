@@ -151,11 +151,48 @@ test('all patch fields validate before any mutation and no arbitrary command can
 test('running and nonblank sessions expose state but reject disallowed mutations', async () => {
   const busy = fixture({ running: true });
   assert.equal((await busy.service.get({ sessionId: 's1' })).running, true);
-  await assert.rejects(() => busy.service.update({ sessionId: 's1', permission: 'workspace-write' }), { code: 'session/agent-busy' });
+  for (const patch of [
+    { model: { provider: 'p', model: 'm' } }, { preset: 'coder' },
+    { model: { provider: 'p', model: 'm' }, permission: 'danger-full-access' },
+    { preset: 'coder', permission: 'danger-full-access' },
+  ]) await assert.rejects(() => busy.service.update({ sessionId: 's1', ...patch }), { code: 'session/agent-busy' });
   assert.deepEqual(busy.calls, []);
   const started = fixture({ blank: false });
   await assert.rejects(() => started.service.update({ sessionId: 's1', preset: 'coder' }), { code: 'agent-preset/locked' });
   assert.deepEqual(started.calls, []);
+});
+
+test('permission-only changes use the live canonical command without stopping a running session', async () => {
+  const { service, calls, agent } = fixture({ running: true, blank: false });
+  const result = await service.update({ sessionId: 's1', permission: 'danger-full-access' });
+  assert.deepEqual(calls, [['permission', agent, '/permission danger-full-access', []]]);
+  assert.equal(result.permission, 'danger-full-access');
+  assert.equal(result.running, true);
+  assert.equal(result.blank, false);
+  assert.deepEqual(result.model, { provider: 'p', model: 'm', reasoningEffort: 'low' });
+  assert.equal(agent.status, 'running');
+});
+
+test('permission-only changes remain valid if generation begins during catalog loading', async () => {
+  const { service, agent, controller, calls } = fixture();
+  const original = controller.modelCatalog;
+  controller.modelCatalog = async () => { const catalog = await original(); agent.status = 'running'; return catalog; };
+  const result = await service.update({ sessionId: 's1', permission: 'danger-full-access' });
+  assert.equal(result.running, true);
+  assert.deepEqual(calls, [['permission', agent, '/permission danger-full-access', []]]);
+});
+
+test('running permission changes still validate capability, option and session identity', async () => {
+  for (const [patch, missing, code] of [
+    [{ sessionId: 's1', permission: 'custom' }, [], 'control/invalid-permission'],
+    [{ sessionId: 's1', permission: 'danger-full-access\n/model x' }, [], 'control/invalid-params'],
+    [{ sessionId: 's1', permission: 'danger-full-access' }, ['commands'], 'control/permission-unavailable'],
+    [{ sessionId: 'foreign', permission: 'danger-full-access' }, [], 'session/not-found'],
+  ]) {
+    const { service, calls } = fixture({ running: true, missing });
+    await assert.rejects(() => service.update(patch), { code });
+    assert.deepEqual(calls, []);
+  }
 });
 
 test('capabilities degrade independently and missing mutations fail honestly', async () => {

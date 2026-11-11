@@ -53,6 +53,21 @@ class DshMobileNativeModule : Module() {
   private val networkStatus by lazy { CetusNetworkStatus(appContext.applicationContext) }
   private val conversationExporter by lazy { ConversationExporter(appContext.applicationContext) }
   private val speechRecognizer by lazy { CetusSpeechRecognizer(appContext.applicationContext) { sendEvent("onSpeechEvent", it) } }
+  private fun requestSpeechPermission(complete: (String) -> Unit) {
+    try {
+      val permission = android.Manifest.permission.RECORD_AUDIO
+      val manager = appContext.permissions ?: throw IllegalStateException("Permissions manager unavailable")
+      manager.getPermissions({ responses ->
+        when {
+          hasPermission(permission) -> complete("granted")
+          responses[permission]?.canAskAgain != true -> complete("blocked")
+          else -> manager.askForPermissions({ updated ->
+            complete(if (hasPermission(permission)) "granted" else if (updated[permission]?.canAskAgain == true) "denied" else "blocked")
+          }, permission)
+        }
+      }, permission)
+    } catch (_: Exception) { complete("denied") }
+  }
   private val moduleControlRuntime by lazy { DeviceControlRuntime.get(appContext.applicationContext) }
   private fun controlRuntime() = moduleControlRuntime
   private fun notifications() = CetusNotifications.get(appContext.applicationContext)
@@ -194,20 +209,10 @@ class DshMobileNativeModule : Module() {
       manager.setPrimaryClip(android.content.ClipData.newPlainText("插件文字", value))
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechCapabilities") { speechRecognizer.capabilities() }.runOnQueue(Queues.MAIN)
-    AsyncFunction("speechRequestPermission") { promise: Promise ->
-      try {
-        val permission = android.Manifest.permission.RECORD_AUDIO
-        val manager = appContext.permissions ?: throw IllegalStateException("Permissions manager unavailable")
-        manager.getPermissions({ responses ->
-          when {
-            hasPermission(permission) -> promise.resolve("granted")
-            responses[permission]?.canAskAgain != true -> promise.resolve("blocked")
-            else -> manager.askForPermissions({ updated ->
-              promise.resolve(if (hasPermission(permission)) "granted" else if (updated[permission]?.canAskAgain == true) "denied" else "blocked")
-            }, permission)
-          }
-        }, permission)
-      } catch (_: Exception) { promise.resolve("denied") }
+    // Retained for older JS bundles; current JS uses the request-owned lifecycle gate.
+    AsyncFunction("speechRequestPermission") { promise: Promise -> requestSpeechPermission { promise.resolve(it) } }.runOnQueue(Queues.MAIN)
+    AsyncFunction("speechPrepare") { requestId: String, promise: Promise ->
+      speechRecognizer.preparePermission(requestId, appContext.currentActivity, ::requestSpeechPermission) { promise.resolve(it) }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechStart") { requestId: String -> speechRecognizer.start(requestId, appContext.currentActivity) }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechStop") { requestId: String -> speechRecognizer.stop(requestId) }.runOnQueue(Queues.MAIN)
@@ -289,6 +294,8 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     OnCreate {
+      // A lazily created module may miss the Activity's earlier resume event.
+      speechRecognizer.setForeground((appContext.reactContext as? com.facebook.react.bridge.ReactContext)?.lifecycleState == com.facebook.react.common.LifecycleState.RESUMED)
       networkStatus.start()
       notifications().addListener(notificationListener)
       updater.addListener(updateListenerOwner) { snapshot ->

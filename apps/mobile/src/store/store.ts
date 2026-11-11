@@ -62,6 +62,7 @@ import {
 } from "../attachments/limits.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import { chatTurnActive } from "../chat/index.ts";
+import { ChatHistoryCache } from "./chat-history-cache.ts";
 import {
   composeQueueRows,
   reconcilePendingQueue,
@@ -776,6 +777,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
   let reducer: ChatReducer | null = null;
   let reducerUnsubscribe: (() => void) | null = null;
   let currentSubId: string | null = null;
+  // Raw pagination floor belongs to the reducer, independent of visible rows and cache eviction.
+  let historyBeforeSeq: number | null = null;
   let resyncInFlight = false;
   let resyncAttempts = 0;
   let unsubscribeClientEvents: (() => void) | null = null;
@@ -1001,6 +1004,13 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
      * the coldest one to evict.
      */
     const sessionScopeCache = new Map<string, SessionScopeCacheEntry>();
+    const chatHistoryCache = new ChatHistoryCache();
+    function chatCacheKey(sessionId: string): string | null {
+      const state = get();
+      const bindingId = currentBindingId();
+      return state.currentHostId !== null && bindingId !== undefined && state.phase.kind === "ready"
+        ? JSON.stringify([state.currentHostId, bindingId, state.phase.hostBootId, sessionId]) : null;
+    }
     let workspacesRequest = 0;
     let catalogFlight: object | null = null;
     let settingsFlight: object | null = null;
@@ -1737,6 +1747,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       }
       reducer = null;
       currentSubId = null;
+      historyBeforeSeq = null;
       set({ chatSubId: null });
     }
 
@@ -1820,14 +1831,20 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       clearPendingQueue();
       const scope = controlScope();
       const request = ++subscriptionRequest;
+      const cacheKey = chatCacheKey(sessionId);
       settingsFlight = metricsFlight = saveFlight = null;
       set({ sessionSettings: null, controlsSaving: false, controlsLoading: catalogFlight !== null });
       const opened = await deps.client.openSession(sessionId);
-      if (!currentScope(scope) || request !== subscriptionRequest) return false;
+      if (!currentScope(scope) || request !== subscriptionRequest || cacheKey !== chatCacheKey(sessionId)) return false;
       const created = attachReducer(sessionId);
       currentSubId = opened.subId;
-      created.applySnapshot(opened.snapshot, sessionId);
+      const snapshot = cacheKey === null ? opened.snapshot : chatHistoryCache.acceptSnapshot(cacheKey, opened.snapshot);
+      historyBeforeSeq = snapshot.records.reduce((floor, record) => Math.min(floor, record.event.seq), snapshot.cursor + 1);
+      created.applySnapshot(snapshot, sessionId);
       const replayGap = replayBufferedEvents(created, opened.bufferedEvents, opened.snapshot.cursor);
+      if (cacheKey !== null && !replayGap) {
+        for (const frame of [...(opened.bufferedEvents ?? [])].sort((left, right) => left.seq - right.seq)) chatHistoryCache.append(cacheKey, frame);
+      }
       set({
         activeSessionId: sessionId,
         activeSessionTitle: title ?? knownSession(sessionId)?.title,
@@ -1872,6 +1889,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     async function markHostRevoked(reason: string): Promise<void> {
       if (revokeHandled) return;
       revokeHandled = true;
+      chatHistoryCache.clear();
       const current = get().currentHostId ?? deps.client.currentHost?.hostId ?? null;
       const binding = get().hosts.find((row) => row.binding.hostId === current)?.binding;
       detachReducer();
@@ -2000,7 +2018,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function onEvent(frame: EventFrame): void {
-      if (!isActiveSession(frame.sessionId)) return;
+      if (!isActiveSession(frame.sessionId) || frame.subId !== currentSubId) return;
+      const cacheKey = chatCacheKey(frame.sessionId);
+      if (cacheKey !== null) chatHistoryCache.append(cacheKey, frame);
       // Truncation metadata from the bridge frame is forwarded to the reducer
       // (contracts/chat.ts applyEvent meta). The intersection cast keeps the
       // store compatible until the contract file exposes the optional param.
@@ -2016,7 +2036,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     }
 
     function onAssistant(frame: AssistantFrame): void {
-      if (!isActiveSession(frame.sessionId)) return;
+      if (!isActiveSession(frame.sessionId) || frame.subId !== currentSubId) return;
       const previous = chunkReducer;
       chunkReducer = frame.frame?.type === "chunk" ? reducer : null;
       try {
@@ -2491,6 +2511,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       dispose() {
         disposed = true;
+        chatHistoryCache.clear();
         notificationTarget = null;
         notificationUnsubscribe?.();
         notificationNavigationUnsubscribe?.();
@@ -2738,6 +2759,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           await deps.client.disconnect({ reason: "forget-host", stopReconnect: true }).catch(() => undefined);
           if (!sameHostBinding(row.binding)) return;
         }
+        chatHistoryCache.clear();
         // A12-3: never claim success for a removal that failed. The secure store
         // now surfaces delete failures (secure-store.ts), so a swallowed error
         // would leave the binding physically on disk while the UI said "已忘记".
@@ -3634,11 +3656,18 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           get().showToast("尚未连接电脑，无法打开会话", "warn");
           return;
         }
+        const scope = controlScope();
         try {
           draftSendFlight = null;
-          set({ sending: false, creatingSession: false, lastSendAttempt: undefined, attachmentUploads: {}, sendError: undefined });
+          detachReducer();
+          const cacheKey = chatCacheKey(sessionId);
+          const cached = cacheKey === null ? undefined : chatHistoryCache.read(cacheKey);
+          const preview = cached === undefined ? null : deps.createChatReducer(sessionId);
+          if (cached !== undefined) preview?.applySnapshot(cached, sessionId);
+          set({ activeSessionId: sessionId, activeSessionTitle: title ?? knownSession(sessionId)?.title,
+            chat: preview?.getState() ?? null, loadingHistory: false,
+            sending: false, creatingSession: false, lastSendAttempt: undefined, attachmentUploads: {}, sendError: undefined });
           resyncAttempts = 0;
-          if (!await subscribeSession(sessionId, title)) return;
           const openRoute = { name: "chat" as const, sessionId, ...(title === undefined ? {} : { title }) };
           // The control surface is a single screen: switching from one chat to
           // another must not grow the navigation stack (otherwise Back looks
@@ -3652,8 +3681,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           const routes = get().routes;
           set({ localDraft: null, routes: topRoute?.name === "chat" || topRoute?.name === "draft"
             ? [...routes.slice(0, -1), openRoute] : [...routes, openRoute] });
+          await subscribeSession(sessionId, title);
         } catch (error) {
-          get().showToast(`打开会话失败：${describeError(error)}`, "error");
+          if (currentScope(scope) && get().activeSessionId === sessionId) get().showToast(`打开会话失败：${describeError(error)}`, "error");
         }
       },
 
@@ -3686,23 +3716,30 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       async loadOlderHistory() {
         const chat = get().chat;
         const sessionId = get().activeSessionId;
-        if (chat === null || sessionId === null || get().loadingHistory) return;
+        const target = reducer;
+        const scope = controlScope();
+        const request = subscriptionRequest;
+        if (chat === null || sessionId === null || target === null || currentSubId === null || get().loadingHistory) return;
+        const cacheKey = chatCacheKey(sessionId);
+        const current = () => currentScope(scope) && cacheKey === chatCacheKey(sessionId) && request === subscriptionRequest && reducer === target && get().activeSessionId === sessionId;
         if (!chat.hasMore) {
           get().showToast("没有更早的历史消息了", "info");
           return;
         }
         const earliest = chat.items.length > 0 ? chat.items[0]?.seq : undefined;
-        const beforeSeq = earliest ?? chat.cursor;
+        const beforeSeq = historyBeforeSeq ?? earliest ?? chat.cursor;
         set({ loadingHistory: true });
         try {
           const page = await deps.client.loadHistory(sessionId, beforeSeq);
-          reducer?.prependHistory(page);
-          const latest = reducer?.getState();
-          if (latest !== undefined) setChatState(latest);
+          if (!current()) return;
+          if (cacheKey !== null) chatHistoryCache.prepend(cacheKey, page, beforeSeq);
+          historyBeforeSeq = page.records.reduce((floor, record) => Math.min(floor, record.event.seq), beforeSeq);
+          target.prependHistory(page);
+          setChatState(target.getState());
         } catch (error) {
-          get().showToast(`加载更早历史失败：${describeError(error)}`, "error");
+          if (current()) get().showToast(`加载更早历史失败：${describeError(error)}`, "error");
         } finally {
-          set({ loadingHistory: false });
+          if (current()) set({ loadingHistory: false });
         }
       },
 

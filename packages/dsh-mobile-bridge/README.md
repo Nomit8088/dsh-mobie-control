@@ -41,7 +41,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 - 可选 `plugin/interactions/v1`：提供 `mobileInteractions` 供可信 provider 注册原会话卡片与 handler，支持闭合表单、60 秒单次租约和 3 秒 handler 时限；与只读工具 metadata 分开，不执行下发 URL/命令/JavaScript，不自动发送模型消息。接线与边界见[开发指南](../../docs/bridge/development.md#可信插件交互-provider)。
 - 审批及提问转发、结果仲裁与恢复；子代理历史和后台任务活动。
 - 可选 `notification/subscribe` 主会话回合结束事件：不依赖手机打开会话，排除子代理与历史恢复；显式订阅后按启动代次/游标恢复，补偿事件只静默对账。本轮结束不等于自动继续目标完成，类型与兼容语义见[协议 §5.15](../../docs/shared/protocol.md)。
-- 分片附件上传、会话 `present` 已声明的宿主交付物列表和读取、会话配置及命令/技能目录。
+- 分片附件上传、会话 `present` 已声明的宿主交付物列表和读取、会话配置及命令/技能目录。已有会话可通过 DSH 官方 `/permission` 命令在运行中切换权限；模型、预设与混合配置更新仍要求空闲，需新版 App 配合。
 - 可选交付物 `file/resource` 受限关联资源读取与 `file/preview` Office 转 PDF 分片；仍从声明坐标授权，资源不得越出源文件目录，转换按连接和源版本隔离，旧客户端不受影响。范围和限额见[文件协议](../../docs/shared/protocol.md#511-交付物文件读取s16主机手机字节通道)。
 - 可选 `session/attachment` 历史图片窗口读取：由宿主证明会话引用，限制大小、像素及出站帧；仅在实际方法可用时声明。与上传及交付物能力独立，契约和降级见[协议 §5.10.5](../../docs/shared/protocol.md#5105-历史消息图片读取可选-sessionattachment)。
 - Gateway 主动 uplink、绑定同步、授权复查及中继断线恢复。

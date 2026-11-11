@@ -7,10 +7,19 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.2.0 | `bridge/v0.2.0` |
-| Android App | `@dsh-mobile/mobile` | 0.6.0 / versionCode 13 | `app/v0.6.0` |
+| Android App | `@dsh-mobile/mobile` | 0.6.1 / versionCode 14 | `app/v0.6.1` |
 | Gateway | `@dsh-mobile/gateway` | 0.0.0 | `gateway/v0.0.0` |
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
+
+### 2026-11-11 App 0.6.1 / versionCode 14 发布状态
+
+用户授权提交当前改动，并把 App `0.6.1` / vc14 的签名 APK 推送生产网关。网关从 vc13 激活至 vc14；bridge 源码仍为 `0.2.0`，其中运行中切换权限的改动随本次提交，但运行中的电脑插件未替换或重启。Gateway 仍为 `0.0.0` 且未重启。不创建 tag、不推送 Git，手机尚未安装。
+
+- [下载 0.6.1 / vc14 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-14.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。APK 103096592 字节，SHA-256 `d91be70fb7c23d6ad1ee7825ccb8c0d269ccae00c9a5630256a5dcec704b89cc`。aapt2 核对包名 `dev.dshmobile.app`、versionName `0.6.1` / versionCode `14`，最终 APK 包含 `RECORD_AUDIO` 与语音识别服务查询。apksigner 验签通过，v2 签名、唯一签名者，证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与旧版一致。
+- 更新清单离线签名自验、网关 stage/activate 及公网回读通过。公网清单与本地逐字节一致：576 字节，SHA-256 `5a77f2b39fb636d32810f6e9b60e1caa20413cd8ec51fc7d420b62212b3251cf`。固定 TLS SPKI `0EdLNe1wtrfaUVFmXm0fo_4A-E0vDHNVTeuIZhsda4o` 下完整下载 APK 的摘要及字节数一致；Range 0–1023 返回 206 并匹配本地，旧 vc13 APK 仍为 200 / 103089004 字节，健康检查 200。清单对 vc13 验签可更新，对 vc14 返回 `not-newer`。有效期至 2027-02-09 02:42:10.121 UTC。
+
+聊天历史缓存只存在 App 进程内存；运行中权限切换要等电脑端实际加载本次 bridge 改动后才生效。语音服务、ROM 和真机安装另行验收。
 
 ### 2026-11-05 App 0.6.0 / versionCode 13 发布状态
 
@@ -78,8 +87,8 @@ pnpm release:check app --json
 pnpm release:version bridge 0.2.1
 pnpm release:version bridge 0.2.1 --write
 
-pnpm release:version app 0.6.1 --android-version-code 14
-pnpm release:version app 0.6.1 --android-version-code 14 --write
+pnpm release:version app 0.6.2 --android-version-code 15
+pnpm release:version app 0.6.2 --android-version-code 15 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 
 pnpm release:version gateway 0.1.0

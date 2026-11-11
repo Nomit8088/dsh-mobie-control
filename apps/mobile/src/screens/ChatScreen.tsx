@@ -9,7 +9,7 @@
  * 5. ChatGPT / Codex visual style: Neutral monochrome, flat, hairline accents.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, AppState, FlatList, Keyboard, Pressable, StatusBar, Text, TextInput, View } from "react-native";
+import { Alert, AppState, FlatList, Keyboard, Linking, Pressable, StatusBar, Text, TextInput, View } from "react-native";
 
 import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import type { SpeechDraftTarget, SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
@@ -39,8 +39,8 @@ import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
 import { CommandPicker } from "../ui/codex/CommandPicker.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { useAttachmentDraft } from "../ui/codex/useAttachmentDraft.ts";
-import { ChevronLeftIcon } from "../ui/codex/icons.tsx";
-import { ActionButton, Badge, text } from "../ui/codex/Primitives.tsx";
+import { ChevronLeftIcon, CloseIcon, MicIcon } from "../ui/codex/icons.tsx";
+import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { SessionContextChip, SessionInfoSheet } from "../ui/codex/SessionInfo.tsx";
 import { buildSessionInfoRows } from "../ui/codex/session-info.ts";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
@@ -75,6 +75,7 @@ export function ChatScreen() {
   const creatingSession = useAppStore((state) => state.creatingSession);
   const title = useAppStore((state) => state.activeSessionTitle);
   const chat = useAppStore((state) => state.chat);
+  const chatSubId = useAppStore((state) => state.chatSubId);
   const pending = useAppStore((state) => state.pending);
   const sending = useAppStore((state) => state.sending);
   const stopping = useAppStore((state) => state.stopping);
@@ -217,6 +218,8 @@ export function ChatScreen() {
   }
   const speech = useAppStore((state) => state.deps.speech);
   const [speechState, setSpeechState] = useState<SpeechSnapshot>({ phase: "idle", availability: "unknown" });
+  const [speechPanelOpen, setSpeechPanelOpen] = useState(false);
+  useEffect(() => { setSpeechPanelOpen(false); }, [composerScope]);
   const readSpeechDraft = (): SpeechDraftTarget | null => {
     const state = store.getState();
     const top = state.routes.at(-1);
@@ -332,7 +335,7 @@ export function ChatScreen() {
     streamToken: JSON.stringify([chat?.streaming?.attemptId, chat?.streaming?.nextIndex,
       chat?.items.slice(-1).filter((item) => item.kind === "tool").map((item) => [item.id, item.status, item.resultText?.length]),
       activePending.map((card) => [card.pendingId, card.status])]),
-    historyReady: chat !== null && chat.lastSeq !== null,
+    historyReady: chat !== null && chat.lastSeq !== null && chatSubId !== null,
     hasMore: chat?.hasMore ?? false,
     loadingHistory,
     loadOlderHistory,
@@ -484,36 +487,19 @@ export function ChatScreen() {
           <ChevronLeftIcon size={18} color={colors.text} />
         </Pressable>
 
-        <View style={{ flex: 1, gap: 1 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text style={text(metrics.font.header, { weight: "600", color: colors.text })} numberOfLines={1}>
             {isLocalDraft ? "新会话" : title ?? "会话"}
           </Text>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {/* The avatar doubles as the live agent indicator for this session. */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
             <WhaleAvatar state={avatarState} size={18} variant="disc" />
-            <Text style={text(metrics.font.micro, { color: colors.textTertiary })} numberOfLines={1}>
-              {isLocalDraft ? workspaceLabel : avatarState.label} · {phaseLabel(phase)}
+            <Text style={text(metrics.font.micro, { color: colors.textTertiary, flexShrink: 1 })} numberOfLines={1}>
+              {isLocalDraft ? workspaceLabel : isGenerating ? "生成中…" : avatarState.label} · {phaseLabel(phase)}
             </Text>
-            {isGenerating ? <Badge label="生成中…" tone="running" /> : null}
           </View>
         </View>
 
-        {/*
-          Replaces the old refresh ring and "⋯": both were unclear on a phone and
-          their targets live elsewhere (history paging is in the list footer,
-          renaming is in the sheet). This states steps / speed / context and
-          opens the detail sheet.
-        */}
-        {activeSessionId !== null ? <Pressable accessibilityRole="button" accessibilityLabel="预览并导出对话 Markdown"
-          onPress={() => { Keyboard.dismiss(); setExportOpen(true); }}
-          style={{ minHeight: 44, paddingHorizontal: metrics.space.sm, justifyContent: "center" }}>
-          <Text style={text(metrics.font.small, { color: colors.textSecondary })}>导出</Text>
-        </Pressable> : null}
-        {activeSessionId !== null && phase.kind === "ready" && client.capabilities?.includes("plugin/interactions/v1") ?
-          <Pressable accessibilityRole="button" accessibilityLabel="打开插件交互" onPress={() => { Keyboard.dismiss(); setPluginOpen(true); }}
-            style={{ minHeight: 44, paddingHorizontal: metrics.space.sm, justifyContent: "center" }}>
-            <Text style={text(metrics.font.small, { color: colors.textSecondary })}>插件</Text>
-          </Pressable> : null}
+        {/* Keep one bounded menu target; detailed metrics and secondary actions live in its sheet. */}
         {activeSessionId !== null ? <SessionContextChip
           info={sessionInfo}
           onPress={() => {
@@ -699,6 +685,7 @@ export function ChatScreen() {
               showToast("电脑未连接，无法添加附件", "warn");
               return;
             }
+            if (!draft.open) { speechSession.current?.cancel(); setSpeechPanelOpen(false); }
             draft.toggle();
             // DeepSeek keeps the input above the sheet; dismissing the keyboard
             // leaves room for the cards instead of hiding them behind it.
@@ -749,29 +736,57 @@ export function ChatScreen() {
           canSend={composerPersistence.ready && composerDraft?.status !== "uncertain" && (command.trim().length > 0 || draft.attachments.length > 0)}
           attachmentsBusy={draft.busy}
           accessory={<View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-              <Pressable accessibilityRole="button" accessibilityLabel={speechBusy ? "语音识别中" : "语音输入"}
-                disabled={speechBusy || !composerPersistence.ready || sending || creatingSession || preparingSend || draft.busy}
-                onPress={() => { void speechSession.current?.start(); }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
-                <Text style={text(metrics.font.small, { color: colors.text })}>{speechState.phase === "starting" ? "正在启动语音…" :
-                  speechState.phase === "listening" ? "正在聆听…" : speechState.phase === "transcribing" ? "正在识别…" : "语音输入"}</Text>
-              </Pressable>
-              {speechState.phase === "listening" ? <Pressable accessibilityRole="button" accessibilityLabel="结束录音并识别"
-                onPress={() => { void speechSession.current?.stop(); }} style={{ minHeight: 44, justifyContent: "center" }}>
-                <Text style={text(metrics.font.small, { color: colors.text })}>完成</Text>
-              </Pressable> : null}
-              {speechBusy ? <Pressable accessibilityRole="button" accessibilityLabel="取消语音输入" onPress={() => speechSession.current?.cancel()}
-                style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
-                <Text style={text(metrics.font.small, { color: colors.textSecondary })}>取消</Text>
-              </Pressable> : null}
-            </View>
-            <Text accessibilityLiveRegion="polite" style={text(metrics.font.tiny, { color: colors.textSecondary })}>
-              {speechState.error ? speechErrors[speechState.error] : speechState.availability === "unavailable" ? speechErrors.unavailable : "使用系统语音识别，可能联网处理音频；结果仅填入草稿，请检查后发送。授权返回后若未启动，请再次点击语音输入。"}
-            </Text>
+            {speechPanelOpen ? <View style={{ marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm,
+              paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs, borderRadius: metrics.radius.card,
+              backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border, gap: 2 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+                <MicIcon size={16} color={colors.textSecondary} />
+                <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.text, flex: 1 })}>
+                  {speechState.phase === "starting" ? "正在启动语音…" : speechState.phase === "listening" ? "正在聆听…" :
+                    speechState.phase === "transcribing" ? "正在识别…" : "语音输入"}
+                </Text>
+                <Pressable accessibilityRole="button" accessibilityLabel={speechBusy ? "取消语音输入" : "收起语音输入"}
+                  onPress={() => { speechSession.current?.cancel(); setSpeechPanelOpen(false); }}
+                  style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
+                  <CloseIcon size={14} color={colors.textSecondary} />
+                </Pressable>
+              </View>
+              <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>系统识别可能联网处理音频 · 仅填入草稿</Text>
+              {speechState.error || speechState.availability === "unavailable" ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite"
+                style={text(metrics.font.tiny, { color: colors.danger, lineHeight: 19 })}>
+                {speechErrors[speechState.error ?? "unavailable"]}
+              </Text> : null}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.md }}>
+                {!speechBusy ? <Pressable accessibilityRole="button" accessibilityLabel="开始语音输入"
+                  disabled={!composerPersistence.ready || sending || creatingSession || preparingSend || draft.busy}
+                  onPress={() => { void speechSession.current?.start(); }}
+                  style={{ minHeight: 44, justifyContent: "center" }}>
+                  <Text style={text(metrics.font.small, { color: colors.text, weight: "600" })}>{speechState.error ? "重试" : "开始说话"}</Text>
+                </Pressable> : null}
+                {speechState.phase === "listening" ? <Pressable accessibilityRole="button" accessibilityLabel="结束录音并识别"
+                  onPress={() => { void speechSession.current?.stop(); }} style={{ minHeight: 44, justifyContent: "center" }}>
+                  <Text style={text(metrics.font.small, { color: colors.text, weight: "600" })}>完成</Text>
+                </Pressable> : null}
+                {speechState.error === "permission_blocked" ? <Pressable accessibilityRole="button" accessibilityLabel="打开麦克风权限设置"
+                  onPress={() => { void Linking.openSettings().catch(() => showToast("无法打开系统设置，请手动允许麦克风权限", "warn")); }}
+                  style={{ minHeight: 44, justifyContent: "center" }}>
+                  <Text style={text(metrics.font.small, { color: colors.textSecondary })}>去设置</Text>
+                </Pressable> : null}
+              </View>
+            </View> : null}
             {composerPersistence.attachmentWarning && draft.attachments.length === 0 ? <Text accessibilityLiveRegion="polite"
-              style={text(metrics.font.tiny, { color: colors.textSecondary })}>上次草稿含附件，请重新选择附件后发送。</Text> : null}
-            {!composerPersistence.ready ? <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>正在恢复本机文字草稿…</Text> : null}
-            {draft.open ? null : <DshSessionConfig mode={isLocalDraft ? "new" : "session"} showPreset={isLocalDraft} />}
+              style={text(metrics.font.tiny, { color: colors.textSecondary, paddingHorizontal: metrics.space.lg })}>上次草稿含附件，请重新选择附件后发送。</Text> : null}
+            {!composerPersistence.ready ? <Text style={text(metrics.font.tiny, { color: colors.textSecondary, paddingHorizontal: metrics.space.lg })}>正在恢复本机文字草稿…</Text> : null}
+            <View style={{ flexDirection: "row", alignItems: "center", paddingRight: metrics.space.lg }}>
+              <View style={{ flex: 1, minWidth: 0 }}><DshSessionConfig mode={isLocalDraft ? "new" : "session"} showPreset={isLocalDraft} /></View>
+              <Pressable accessibilityRole="button" accessibilityLabel="语音输入" accessibilityState={{ expanded: speechPanelOpen }}
+                accessibilityHint="展开系统语音输入面板，识别结果只填入草稿"
+                onPress={() => { Keyboard.dismiss(); setSpeechPanelOpen(true); void speechSession.current?.refresh(); }}
+                style={({ pressed }) => ({ minWidth: 44, minHeight: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
+                  backgroundColor: speechPanelOpen || pressed ? colors.bgPill : "transparent" })}>
+                <MicIcon size={18} color={colors.textSecondary} />
+              </Pressable>
+            </View>
           </View>}
           onHeightChange={setComposerHeight}
           bottomInset={BOTTOM_INSET}
@@ -808,6 +823,9 @@ export function ChatScreen() {
         info={sessionInfo}
         presetDescription={preset?.description}
         bottomInset={BOTTOM_INSET}
+        onExport={activeSessionId === null ? undefined : () => { setInfoOpen(false); setExportOpen(true); }}
+        onPlugins={activeSessionId !== null && phase.kind === "ready" && client.capabilities?.includes("plugin/interactions/v1")
+          ? () => { setInfoOpen(false); setPluginOpen(true); } : undefined}
         onRename={() => {
           setInfoOpen(false);
           setRenameDraft(title ?? "");

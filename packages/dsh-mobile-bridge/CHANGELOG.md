@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `session/settings/update` 的 permission-only 补丁允许运行中执行，沿用 DSH 官方 `/permission` 命令修改实时沙箱/审批策略并读回。模型、Agent 预设及混合补丁仍要求空闲；operator、会话归属、能力、选项校验保持有效，需新版 App 开放入口。
+
 ## 0.2.0 · 2026-11-05
 
 本节归档此前累计源码变更及第三阶段功能；宿主实际加载、Host 扩展安装与设备链路验收分别核对。

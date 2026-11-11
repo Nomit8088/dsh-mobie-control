@@ -1,7 +1,7 @@
 /** Store-connected DSH controls using the current GPT grayscale interaction style. */
 import { useEffect, useState } from "react";
 import { Alert, Text, View } from "react-native";
-import type { ControlModelOption, SessionSettingsPatch } from "@dsh-mobile/protocol";
+import type { ControlModelOption } from "@dsh-mobile/protocol";
 import { useAppStore, useAppStoreApi } from "../../store/AppStoreProvider.tsx";
 import { isPendingRespondable } from "../../store/logic.ts";
 import { pendingCreateWorkspace, UNGROUPED_KEY, workspaceActivity } from "../../store/workspaces.ts";
@@ -142,6 +142,14 @@ type ConfigSheet = { scope: ModelSelectionScope } & (
   { kind: "model" | "permission" | "preset" } | { kind: "reasoning"; model: ControlModelOption }
 );
 
+/** Permissions alone may change during a live turn; retain every identity/loading guard. */
+function canApplyPermission(state: Parameters<typeof canApplyConfig>[0], scope: ModelSelectionScope): boolean {
+  if (scope.mode === "new") return canApplyConfig(state, scope);
+  return canApplyConfig({ ...state, sending: false,
+    sessionSettings: state.sessionSettings === null ? null : { ...state.sessionSettings, running: false },
+  }, scope);
+}
+
 /** Model and thinking effort are chosen together for current and new sessions. */
 export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "session"; showPreset?: boolean }) {
   const colors = useCodexColors();
@@ -168,8 +176,10 @@ export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "
   const permissionLabel = permission === undefined
     ? (mode === "new" ? "电脑默认" : "未提供")
     : permissionPresetLabel(permission, permissionHost?.label);
-  const busy = state.controlsLoading || state.controlsSaving || state.creatingSession || state.sending || draftLocked;
-  const blockedSession = mode === "session" && (settings === null || settings.sessionId !== state.activeSessionId || settings.running);
+  const permissionBusy = state.controlsLoading || state.controlsSaving || state.creatingSession || draftLocked || (mode === "new" && state.sending);
+  const busy = permissionBusy || state.sending;
+  const unavailableSession = mode === "session" && (settings === null || settings.sessionId !== state.activeSessionId);
+  const blockedSession = unavailableSession || (mode === "session" && settings?.running === true);
   // Scope is captured when opening, rather than taken from a later render's store.
   const scopeMatches = sheet !== null && sheet.scope.hostId === state.currentHostId &&
     sheet.scope.generation === generation && sheet.scope.sessionId === state.activeSessionId && sheet.scope.mode === mode &&
@@ -192,9 +202,9 @@ export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "
   function close(completed: ConfigSheet): void {
     setSheet((current) => current === completed ? null : current);
   }
-  async function apply(patch: Omit<SessionSettingsPatch, "sessionId">, scope: ModelSelectionScope): Promise<boolean> {
+  async function apply(patch: { permission: string }, scope: ModelSelectionScope): Promise<boolean> {
     const current = store.getState();
-    if (!canApplyConfig(current, scope)) return false;
+    if (!canApplyPermission(current, scope)) return false;
     if (patch.permission !== undefined && (!current.controlCatalog?.canSelectPermission || !current.controlCatalog.permissions.some((item) => item.id === patch.permission))) return false;
     if (mode === "new") {
       if (patch.permission !== undefined) current.setCreatePermission(patch.permission);
@@ -213,7 +223,7 @@ export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "
   const commonError = state.controlsError ?? (!catalog ? "电脑未提供配置清单。可刷新重试，或更新电脑上的桥接插件。" : undefined);
   const defaultOption = mode === "new" ? [{ id: "default", label: "跟随电脑默认", description: "不覆盖电脑端配置", disabled: blockedSession }] : [];
   const pendingModel = sheet?.kind === "reasoning" ? catalog?.models.find((item) => item.id === sheet.model.id && sameModel(item, sheet.model)) : undefined;
-  const permissionDisabled = !catalog?.canSelectPermission || blockedSession;
+  const permissionDisabled = !catalog?.canSelectPermission || unavailableSession;
   let options: DshSelectionOption[] = [];
   let title = "";
   let subtitle = mode === "new" ? "用于新会话" : blockedSession ? "当前回合结束后可修改" : "用于当前会话";
@@ -251,7 +261,7 @@ export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "
       defaultRowDisabled: blockedSession,
     })
     : [];
-  const permissionSubtitle = `${subtitle} 每一档决定电脑上的文件访问范围与需要你确认的方式。`;
+  const permissionSubtitle = `${mode === "new" ? "用于新会话。" : "用于当前会话，运行中也可切换。"} 每一档决定电脑上的文件访问范围与需要你确认的方式。`;
   async function selectPermission(id: string, opened: ConfigSheet): Promise<void> {
     if (id === "default" && mode === "new") {
       if (!canApplyConfig(store.getState(), opened.scope)) return;
@@ -274,7 +284,7 @@ export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "
   }
   async function select(id: string): Promise<void> {
     const opened = sheet;
-    if (!opened || !canApplyConfig(store.getState(), opened.scope)) return;
+    if (!opened || !(opened.kind === "permission" ? canApplyPermission(store.getState(), opened.scope) : canApplyConfig(store.getState(), opened.scope))) return;
     if (opened.kind === "preset") {
       const current = store.getState();
       if (mode !== "new" || current.localDraft?.sessionId !== undefined) return;
@@ -303,16 +313,16 @@ export function DshSessionConfig({ mode, showPreset = false }: { mode: "new" | "
       { key: "model", label: `模型 · ${modelLabel}${model ? ` · ${effortLabel}` : ""}`, compactLabel: modelLabel, accessibilityLabel: `当前模型：${modelLabel}，思考强度：${model ? effortLabel : "跟随电脑默认"}，选择模型和思考强度`, disabled: !online || busy, onPress: () => open("model") },
       { key: "permission", label: `权限 · ${permissionLabel}`, compactLabel: permissionLabel,
         icon: permissionPresetIcon(permissionPresetRows(catalog?.permissions).find((row) => row.id === permission)?.glyph, colors.textSecondary) ?? <InfoIcon size={16} color={colors.textSecondary} />,
-        accessibilityLabel: `当前权限：${permissionLabel}，选择权限`, disabled: !online || busy, onPress: () => open("permission") },
+        accessibilityLabel: `当前权限：${permissionLabel}，选择权限`, disabled: !online || permissionBusy, onPress: () => open("permission") },
       ...(showPreset && mode === "new" ? [{ key: "preset", label: `预设 · ${presetLabel}`, compactLabel: presetLabel,
         accessibilityLabel: `新会话 Agent 预设：${presetLabel}，选择预设`, disabled: !online || busy || presetLocked,
         onPress: () => open("preset") }] : []),
     ]} />
     <NativeSelectSheet visible={permissionVisible} title="选择权限" subtitle={permissionSubtitle}
-      rows={permissionRows} busy={busy} error={commonError} onClose={() => setSheet(null)} onSelect={(id) => { void select(id); }}
+      rows={permissionRows} busy={permissionBusy} error={commonError} onClose={() => setSheet(null)} onSelect={(id) => { void select(id); }}
       footer={<View style={{ gap: metrics.space.sm }}>
-        {blockedSession ? <Text style={text(13, { color: colors.textSecondary })}>会话忙碌或配置读取中；请等待本回合结束后刷新。</Text> : null}
-        <ActionButton label="刷新电脑配置" disabled={!online || busy} onPress={() => {
+        {unavailableSession ? <Text style={text(13, { color: colors.textSecondary })}>会话配置尚未读取，请刷新电脑配置后重试。</Text> : null}
+        <ActionButton label="刷新电脑配置" disabled={!online || permissionBusy} onPress={() => {
           if (!sheet || !permissionVisible) return;
           void store.getState().refreshControlCatalog(); if (mode === "session") void store.getState().refreshSessionSettings();
         }} />

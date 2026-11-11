@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const appRoot = fileURLToPath(new URL("../", import.meta.url));
 const require = createRequire(new URL("../package.json", import.meta.url));
-const { withPlugins } = require("expo/config-plugins");
+const { AndroidConfig, withPlugins } = require("expo/config-plugins");
 const { expo } = JSON.parse(readFileSync(new URL("../app.json", import.meta.url), "utf8"));
 const audio = "android.permission.RECORD_AUDIO";
 const permission = (name, extra = {}) => ({ $: { "android:name": name, ...extra } });
@@ -45,6 +45,15 @@ test("incremental Expo mods replace stale remove directives, deduplicate audio a
   // Earlier Expo mods can append their own permissions on the first pass; XML permission order has no meaning.
   const canonical = value => { const copy = structuredClone(value); copy.manifest["uses-permission"].sort((a, b) => a.$["android:name"].localeCompare(b.$["android:name"])); return copy; };
   assert.deepEqual(canonical(repeated), canonical(output));
+});
+
+test("native library exposes recognition-service queries for Android package visibility without background microphone capture", async () => {
+  const manifest = await AndroidConfig.Manifest.readAndroidManifestAsync(fileURLToPath(new URL("../modules/dsh-mobile-native/android/src/main/AndroidManifest.xml", import.meta.url)));
+  assertAudio(manifest);
+  const queries = manifest.manifest.queries ?? [];
+  assert.ok(queries.flatMap(query => query.intent ?? []).some(intent => (intent.action ?? []).some(action => action.$["android:name"] === "android.speech.RecognitionService")));
+  assert.equal(manifest.manifest["uses-permission"].some(entry => ["android.permission.QUERY_ALL_PACKAGES", "android.permission.FOREGROUND_SERVICE_MICROPHONE"].includes(entry.$["android:name"])), false);
+  assert.equal((manifest.manifest.application ?? []).flatMap(app => app.service ?? []).some(service => service.$["android:foregroundServiceType"]?.split("|").includes("microphone")), false);
 });
 
 test("speech config only changes declarations and installs no automatic runtime authorization or startup action", async () => {

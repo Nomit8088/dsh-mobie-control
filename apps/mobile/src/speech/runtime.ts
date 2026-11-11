@@ -3,7 +3,13 @@ import type { SpeechBridge, SpeechDraftTarget, SpeechError, SpeechInput, SpeechN
 const MAX_TEXT = 32768;
 let nextRequest = 0;
 const errors: readonly SpeechError[] = ["unavailable", "permission_denied", "permission_blocked", "network", "audio", "no_match", "busy", "language_unavailable", "timeout", "failed", "too_long"];
-interface Run { id: string; target: SpeechDraftTarget; cancelTimer?: () => void; }
+interface Run {
+  id: string;
+  target: SpeechDraftTarget;
+  stage: "capability" | "permission" | "native";
+  cancelTimer?: () => void;
+  resume?: () => void;
+}
 export interface SpeechRuntimeOptions {
   schedule?: (callback: () => void, milliseconds: number) => () => void;
 }
@@ -28,12 +34,15 @@ export function createSpeechInput(bridge?: SpeechBridge, runtimeOptions: SpeechR
       if (run !== active) return;
       run = null;
       active.cancelTimer?.();
+      active.resume?.(); active.resume = undefined;
       cancelNative(active.id);
-      publish({ phase: "idle", error });
+      publish({ phase: "idle", error, ...(error === "unavailable" ? { availability: "unavailable" } : {}) });
     };
     const current = (active: Run): boolean => {
       if (disposed || run !== active) return false;
-      const target = foreground ? options.readDraft() : null;
+      // During our own permission request a paused Activity is expected. Native onStop
+      // cancels real backgrounding; draft identity still fences edits and navigation here.
+      const target = foreground || active.stage === "permission" ? options.readDraft() : null;
       if (target === null || target.scope !== active.target.scope || target.revision !== active.target.revision || target.text !== active.target.text) {
         finish(active); return false;
       }
@@ -46,13 +55,16 @@ export function createSpeechInput(bridge?: SpeechBridge, runtimeOptions: SpeechR
     const onEvent = (event: SpeechNativeEvent) => {
       const active = run;
       if (!active || event.requestId !== active.id || !current(active)) return;
+      // Native onStop also retires a granted permission waiting for JS AppState.
+      if (event.kind === "cancelled") { finish(active); return; }
+      if (active.stage !== "native") return;
       switch (event.kind) {
         case "listening":
           if (snapshot.phase !== "starting") return;
           arm(active, 60_000); publish({ phase: "listening" }); return;
         case "transcribing":
+          if (snapshot.phase === "transcribing") return;
           arm(active, 15_000); publish({ phase: "transcribing" }); return;
-        case "cancelled": finish(active); return;
         case "error": finish(active, errors.includes(event.code as SpeechError) ? event.code : "failed"); return;
         case "result": {
           const recognized = typeof event.text === "string" ? event.text.trim() : "";
@@ -87,7 +99,9 @@ export function createSpeechInput(bridge?: SpeechBridge, runtimeOptions: SpeechR
         const target = options.readDraft();
         if (target === null) return;
         if (!availableBridge) { publish({ availability: "unavailable", error: "unavailable" }); return; }
-        const active: Run = { id: `speech-${Date.now()}-${++nextRequest}`, target: { ...target } };
+        const active: Run = { id: `speech-${Date.now()}-${++nextRequest}`, target: { ...target }, stage: "capability" };
+        // A refresh started before this gesture must not overwrite its capability result.
+        probe++;
         run = active;
         publish({ phase: "starting", error: undefined });
         arm(active, 120_000);
@@ -96,9 +110,17 @@ export function createSpeechInput(bridge?: SpeechBridge, runtimeOptions: SpeechR
           if (!current(active)) return;
           publish({ availability: capability.available === true ? "available" : "unavailable" });
           if (capability.available !== true) { finish(active, "unavailable"); return; }
-          const permission = await bridge!.requestPermission();
+          active.stage = "permission";
+          const permission = await bridge!.requestPermission(active.id);
           if (!current(active)) return;
-          if (permission !== "granted") { finish(active, permission === "blocked" ? "permission_blocked" : "permission_denied"); return; }
+          if (permission !== "granted") {
+            finish(active, permission === "cancelled" ? undefined : permission === "blocked" ? "permission_blocked" : "permission_denied"); return;
+          }
+          // Even native onResume can precede the JS AppState notification. Keep the
+          // original gesture pending, without starting a microphone while JS is paused.
+          if (!foreground) await new Promise<void>(resolve => { active.resume = resolve; });
+          if (!current(active) || !foreground) return;
+          active.stage = "native";
           arm(active, 15_000);
           await bridge!.start(active.id);
           // Native events can complete or cancel a run before this promise settles.
@@ -113,7 +135,11 @@ export function createSpeechInput(bridge?: SpeechBridge, runtimeOptions: SpeechR
       },
       cancel() { if (run) finish(run); },
       sync() { if (run) current(run); },
-      setForeground(value) { foreground = value; if (!value && run) finish(run); },
+      setForeground(value) {
+        foreground = value;
+        if (!value && run && run.stage !== "permission") finish(run);
+        if (value && run?.resume) { const resume = run.resume; run.resume = undefined; resume(); }
+      },
       dispose() {
         if (disposed) return;
         if (run) finish(run);

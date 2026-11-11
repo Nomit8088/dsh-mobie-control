@@ -4,12 +4,12 @@ import { createSpeechInput } from "./runtime.ts";
 
 /** Optional native methods let JS updates on older APKs show an explicit unavailable state. */
 export function createNativeSpeechInput(native: Partial<DshMobileNativeModule>): SpeechInput {
-  if (typeof native.speechCapabilities !== "function" || typeof native.speechRequestPermission !== "function" ||
+  if (typeof native.speechCapabilities !== "function" || typeof native.speechPrepare !== "function" ||
     typeof native.speechStart !== "function" || typeof native.speechStop !== "function" ||
     typeof native.speechCancel !== "function" || typeof native.addListener !== "function") return createSpeechInput();
   return createSpeechInput({
     capabilities: () => native.speechCapabilities!(),
-    requestPermission: () => native.speechRequestPermission!(),
+    requestPermission: id => native.speechPrepare!(id),
     start: id => native.speechStart!(id),
     stop: id => native.speechStop!(id),
     cancel: id => native.speechCancel!(id),

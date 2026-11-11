@@ -179,7 +179,10 @@ export interface DshMobileNativeApi {
   setPluginCopyOwner?(token: string): void;
   copyPluginText?(text: string, tapExpiresAt: number, ownerToken: string): Promise<void>;
   speechCapabilities?(): Promise<{ available: boolean }>;
+  /** Legacy entry retained for older JS bundles. */
   speechRequestPermission?(): Promise<"granted" | "denied" | "blocked">;
+  /** Request-owned permission wait, cancelled by an actual Activity stop or speechCancel. */
+  speechPrepare?(requestId: string): Promise<"granted" | "denied" | "blocked" | "cancelled">;
   speechStart?(requestId: string): Promise<void>;
   speechStop?(requestId: string): Promise<void>;
   speechCancel?(requestId: string): Promise<void>;

@@ -45,7 +45,8 @@ export interface SpeechNativeEvent {
 }
 export interface SpeechBridge {
   capabilities(): Promise<{ available: boolean }>;
-  requestPermission(): Promise<"granted" | "denied" | "blocked">;
+  /** The native owner cancels this exact gesture on Activity stop; pause alone can be a permission dialog. */
+  requestPermission(requestId: string): Promise<"granted" | "denied" | "blocked" | "cancelled">;
   start(requestId: string): Promise<void>;
   stop(requestId: string): Promise<void>;
   cancel(requestId: string): Promise<void>;

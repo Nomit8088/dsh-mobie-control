@@ -78,9 +78,9 @@ HTML 资源发现阶段仅解析 DOM，带随机 nonce 返回受限资源清单�
 App 的 package.json、app.json `expo.version` 与 `APP_VERSION_FALLBACK` 同步；Android 安装版本最终由 APK 决定。versionCode 每次发布新 APK 递增。用版本工具预览/更新，避免手改遗漏：
 
 ```powershell
-pnpm release:version app 0.6.0 --android-version-code 13
+pnpm release:version app 0.6.1 --android-version-code 14
 # 确认预览后才写入版本元数据
-pnpm release:version app 0.6.0 --android-version-code 13 --write
+pnpm release:version app 0.6.1 --android-version-code 14 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 pnpm release:check app
 ```
@@ -120,9 +120,9 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 ## 系统语音草稿
 
-[语音契约](../../apps/mobile/src/contracts/speech.ts)通过可选 deps 在 bootstrap 接线；[运行时](../../apps/mobile/src/speech/runtime.ts)由每个聊天输入页持有，区分 idle/starting/listening/transcribing。requestId、电脑/绑定/路由/连接代次/会话范围和每次输入修订共同限制结果；编辑后再改回相同文字也会作废旧识别。仅终态文字在原草稿未改变时追加，经既有持久化保存，始终由用户发送。权限请求只由点击触发；后台、切换、发送、取消、卸载和超时退役请求，旧回调不能回写。
+[语音契约](../../apps/mobile/src/contracts/speech.ts)通过可选 deps 在 bootstrap 接线；[运行时](../../apps/mobile/src/speech/runtime.ts)由每个聊天输入页持有，区分 idle/starting/listening/transcribing。requestId、电脑/绑定/路由/连接代次/会话范围和每次输入修订共同限制结果；编辑后再改回相同文字也会作废旧识别。仅终态文字在原草稿未改变时追加，经既有持久化保存，始终由用户发送。麦克风按钮先展开说明，开始按钮才请求权限。运行时区分能力探测、权限等待和原生识别：仅同一次权限等待可跨系统弹窗造成的暂时 pause，授权后还必须等待前台恢复；真正切后台、切换、发送、取消、卸载和超时退役请求，旧回调不能回写。
 
-[原生系统识别](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusSpeechRecognizer.kt)使用 Android SpeechRecognizer，不增加识别依赖、音频文件或后台录音服务。监听与收尾分别有 60 秒/15 秒上限，服务可自行联网；页面提前披露。旧 APK 缺方法或系统无服务时明确降级，需新 APK 验证首次授权、拒绝后设置恢复、厂商回调、切后台与语种支持。入口目前仅在 ChatScreen，不宣称本地助手已有语音输入。[Expo 配置](../../apps/mobile/app.json)明确声明录音权限；最后执行的[语音权限插件](../../apps/mobile/plugins/withSpeechPermission.js)清除旧增量 prebuild 遗留的移除标记。不能将图片选择器的 `microphonePermission` 设为 `false`，否则它会强制移除原生模块的权限声明。发版须从最终 APK 核实 `RECORD_AUDIO`，源码声明或 Kotlin 编译通过不能替代此检查。
+[原生系统识别](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusSpeechRecognizer.kt)使用 Android SpeechRecognizer，不增加识别依赖、音频文件或后台录音服务。[权限门控](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/SpeechPermissionGate.kt)在主线程以 requestId 绑定权限请求，`speechPrepare` 等待 Activity 恢复后才返回 granted；Activity stop/destroy、显式取消和超时淘汰等待。识别开始还复核前台、锁屏和实际录音权限。能力探测同时检查成品权限声明和可用的系统默认服务，Android 12 起也支持系统提供的设备端识别器。监听与收尾分别有 60 秒/15 秒上限，服务可自行联网；页面提前披露。旧 APK 缺 `speechPrepare` 或系统无服务时明确降级，需新 APK 验证首次授权、拒绝后设置恢复、厂商回调、切后台与语种支持。入口目前仅在 ChatScreen，不宣称本地助手已有语音输入。[Expo 配置](../../apps/mobile/app.json)明确声明录音权限；最后执行的[语音权限插件](../../apps/mobile/plugins/withSpeechPermission.js)清除旧增量 prebuild 遗留的移除标记。不能将图片选择器的 `microphonePermission` 设为 `false`，否则它会强制移除原生模块的权限声明。发版须从最终 APK 核实 `RECORD_AUDIO`，源码声明或 Kotlin 编译通过不能替代此检查。
 
 ## 手机任务暂停与原 owner 续接
 
@@ -146,6 +146,8 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 远端 DSH 聊天仍逐帧交给 reducer 校验 revision、index 和持久事件；仅正常 assistant chunk 的界面状态采用约 32 ms 固定窗口合并，窗口内发布最新完整文本。开始、结束、持久事件、错误及重同步立即发布并清除旧的待发布状态。切换电脑、绑定、会话、连接代次或销毁 store 后，旧定时器不能回写新界面。调度器见 [stream-publisher](../../apps/mobile/src/store/stream-publisher.ts)，接线位于 [store](../../apps/mobile/src/store/store.ts)。此策略减少展示发布次数，不宣称真机帧率或耗电已测量改善。
 
+[聊天历史缓存](../../apps/mobile/src/store/chat-history-cache.ts)保存原始持久事件，按电脑/绑定/hostBootId/会话隔离，不写磁盘、不保存 assistant stream 或订阅 ID。进入会话先用缓存构造预览，再重新订阅；新快照的近期记录、投影和流式基线始终权威，只合并与其连续的旧前缀，完整替换、游标回退或缺口丢弃旧前缀。LRU 最多 8 个会话、每会话 1024 条事件；序列化 UTF-16 大小估算每会话 2 MiB、总计 8 MiB，不等同于真实堆内存上限。撤销、忘记电脑和销毁 store 清理缓存。分页原始游标独立于可见消息和有界缓存推进，只有系统事件的页面及缓存淘汰不会令翻页停滞。历史分页、持久帧和 assistant 帧均校验当前订阅所有权；阅读位置恢复等待新订阅就绪，旧分页不能填入新会话或清除其加载状态。回归见 [store.chat-history-cache.test.mjs](../../apps/mobile/test/store.chat-history-cache.test.mjs)。
+
 [历史行缓存](../../apps/mobile/src/chat/rows-cache.ts)按当前电脑、绑定、会话、连接 generation 和 hostBootId 保留一个投影窗口；immutable `items` 引用未变时只投影临时前缀，不读取历史。结构更新后完整投影并按所有展示输入的引用复用原行和工具组，翻页、压缩替换和重同步依现有 reducer 更新使缓存失效。临时前缀变化仍复制最终 FlatList 数组，不能宣称整次更新 O(1)；真机帧率/内存另验。
 
 [ProtocolConnection](../../apps/mobile/src/protocol/connection.ts) 继续遵守服务端 `maxInFlight`，另设客户端本地 `maxQueuedRequests`，默认 64、可设为 0 禁止等待排队；该值不是新增的线协议字段。`rpc(method, args, timeoutMs?, { signal? })` 的总时限从调用入口计算，包含等待槽位、请求 ID 准备、派发和等待响应。排队满、取消、超时及连接关闭均清理等待者、计时器和槽位；迟到的异步准备不能再派发。取消只结束本地等待，不撤销已经发往电脑的操作。
@@ -168,7 +170,7 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 [插件面板](../../apps/mobile/src/ui/codex/PluginInteractionsSheet.tsx)与[交互运行时](../../apps/mobile/src/plugins/interactions.ts)只接受可信 provider 的闭合字段模型；原工具卡片解析仍只读。面板绑定实际聊天会话、连接和前台状态，填入效果额外绑定 draftRevision；请求受理不延长原始点击的 3 秒效果期限。关闭时尽力取消未消费租约，取消/后台/切换后不发布迟到效果；这不能回滚 provider 已产生的副作用。处理时限和租约定义集中在[协议 §5.17](../shared/protocol.md#517-可信插件交互)。
 
-原生 `copyPluginText` 在主线程复核原始 tapExpiresAt、App 前台及 Activity 焦点，只复制有界文字；需 prebuild 后构建新 APK，旧 APK 缺方法时明确提示不可用。当前 App 源码为 `0.6.0` / versionCode `13`，配套 bridge `0.2.0`；这些是源码版本，不表示已经构建、上传或安装。Host 扩展目前只应用受控副本，运行中宿主未安装；没有本阶段截图或设备实测，不把 Node/Host 副本测试写成 Android 验收。
+原生 `copyPluginText` 在主线程复核原始 tapExpiresAt、App 前台及 Activity 焦点，只复制有界文字；需 prebuild 后构建新 APK，旧 APK 缺方法时明确提示不可用。当前 App 源码为 `0.6.1` / versionCode `14`，配套 bridge `0.2.0`；这些是源码版本，不表示已经构建、上传或安装。Host 扩展目前只应用受控副本，运行中宿主未安装；没有本阶段截图或设备实测，不把 Node/Host 副本测试写成 Android 验收。
 
 定向回归可从仓库根执行：
 
@@ -181,6 +183,6 @@ node --test apps/mobile/test/schedules.controller.test.mjs apps/mobile/test/ui.s
 - App Node 测试覆盖 store、协议、聊天投影、UI 模型、授权和更新逻辑。
 - [mobile-e2e](../../tools/mobile-e2e/README.md)启动独立真实 DSH/bridge，以 Node 传输跑 AppClient 联调；这不等于 Android UI 验收。
 - [离线 UI 预览](../../tools/ui-preview/README.md)使用模拟 HTML，适合交互与排版复核。
-- Kotlin / Gradle 编译与[原生 JVM 测试](../../apps/mobile/modules/dsh-mobile-native/scripts/test-control.ps1)覆盖原生构建和纯逻辑；实际 ROM、系统选择器、无障碍、Doze/网络恢复仍需设备实测。
+- Kotlin / Gradle 编译与[原生 JVM 测试](../../apps/mobile/modules/dsh-mobile-native/scripts/test-control.ps1)覆盖原生构建和纯逻辑；语音授权生命周期使用 `pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-speech.ps1`（[脚本](../../apps/mobile/modules/dsh-mobile-native/scripts/test-speech.ps1)）验证授权与恢复前台的两种顺序、后台取消及迟到响应。JVM 脚本依赖本机 JDK 与 Gradle 已缓存的 Kotlin 编译器；实际 ROM、系统选择器、无障碍、Doze/网络恢复仍需设备实测。
 
 历史证据见[手机控制 v2](../archive/handoff/2026-10-27-phone-control-v2.md)与[开屏记录](../archive/handoff/2026-10-27-splash-appearance.md)。发布时记录本次命令、基线、结果及未覆盖环境。

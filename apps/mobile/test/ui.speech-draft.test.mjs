@@ -19,10 +19,10 @@ const hooks = registerHooks({
       const runtime=()=>globalThis.${key};
       export const useState=value=>runtime().useState(value),useRef=value=>runtime().useRef(value),useMemo=(fn,deps)=>runtime().useMemo(fn,deps),useEffect=(fn,deps)=>runtime().useEffect(fn,deps);
       export const useAppStore=select=>select(runtime().state),useAppStoreApi=()=>runtime().store,useCodexColors=()=>runtime().colors;
-      export const Alert={alert(){}},Keyboard={dismiss(){}},StatusBar={currentHeight:24};
+      export const Alert={alert(){}},Keyboard={dismiss(){}},Linking={async openSettings(){runtime().settingsOpened++}},StatusBar={currentHeight:24};
       export const AppState={currentState:"active",addEventListener:(_,fn)=>{const r=runtime();r.appListeners.add(fn);return {remove:()=>r.appListeners.delete(fn)}}};
       export const FlatList="FlatList",Pressable="Pressable",Text="Text",TextInput="TextInput",View="View";
-      export const AssistantBubble="AssistantBubble",CommandStatusRow="CommandStatusRow",CompactionNotice="CompactionNotice",DeliverableCard="DeliverableCard",NoticeBubble="NoticeBubble",StreamingBubble="StreamingBubble",ThinkingDetailSheet="ThinkingDetailSheet",ToolCallGroup="ToolCallGroup",ToolCallPill="ToolCallPill",ToolDetailSheet="ToolDetailSheet",UserBubble="UserBubble",DshSessionConfig="DshSessionConfig",SessionActivityPanel="SessionActivityPanel",SessionGoalPanel="SessionGoalPanel",SessionProgressCard="SessionProgressCard",SessionQueuePanel="SessionQueuePanel",AttachmentDock="AttachmentDock",AttachmentTray="AttachmentTray",CommandPicker="CommandPicker",CodexComposer="CodexComposer",ChevronLeftIcon="ChevronLeftIcon",ActionButton="ActionButton",Badge="Badge",SessionContextChip="SessionContextChip",SessionInfoSheet="SessionInfoSheet",CodexSheet="CodexSheet",ReplySignature="ReplySignature",WhaleAvatar="WhaleAvatar",PendingCardView="PendingCardView",ToastHost="ToastHost",KeyboardViewport="KeyboardViewport",ConversationExportSheet="ConversationExportSheet",PluginInteractionsSheet="PluginInteractionsSheet";
+      export const AssistantBubble="AssistantBubble",CommandStatusRow="CommandStatusRow",CompactionNotice="CompactionNotice",DeliverableCard="DeliverableCard",NoticeBubble="NoticeBubble",StreamingBubble="StreamingBubble",ThinkingDetailSheet="ThinkingDetailSheet",ToolCallGroup="ToolCallGroup",ToolCallPill="ToolCallPill",ToolDetailSheet="ToolDetailSheet",UserBubble="UserBubble",DshSessionConfig="DshSessionConfig",SessionActivityPanel="SessionActivityPanel",SessionGoalPanel="SessionGoalPanel",SessionProgressCard="SessionProgressCard",SessionQueuePanel="SessionQueuePanel",AttachmentDock="AttachmentDock",AttachmentTray="AttachmentTray",CommandPicker="CommandPicker",CodexComposer="CodexComposer",ChevronLeftIcon="ChevronLeftIcon",MicIcon="MicIcon",CloseIcon="CloseIcon",ActionButton="ActionButton",Badge="Badge",SessionContextChip="SessionContextChip",SessionInfoSheet="SessionInfoSheet",CodexSheet="CodexSheet",ReplySignature="ReplySignature",WhaleAvatar="WhaleAvatar",PendingCardView="PendingCardView",ToastHost="ToastHost",KeyboardViewport="KeyboardViewport",ConversationExportSheet="ConversationExportSheet",PluginInteractionsSheet="PluginInteractionsSheet";
       export const text=(fontSize,options={})=>({fontSize,...options});
       export {metrics,COMPOSER_CLEARANCE,SECTION_CARD_GAP,SECTION_CARD_INSET} from ${JSON.stringify(new URL("../src/ui/codex/palette.ts", import.meta.url).href)};
       export const useAttachmentDraft=()=>runtime().draft;
@@ -44,7 +44,7 @@ function nodes(tree) { return Array.isArray(tree) ? tree.flatMap(nodes) : tree &
 function deferred() { let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve }; }
 function fixture(bridgePatch = {}) {
   const r = { slots: [], cursor: 0, dirty: false, effects: [], mounted: true, colors: codexColors("dark"),
-    appListeners: new Set(), storeListeners: new Set(), nativeListeners: new Set(), saved: [], sends: [], cancels: [], starts: [], stops: [], permissions: 0,
+    appListeners: new Set(), storeListeners: new Set(), nativeListeners: new Set(), saved: [], sends: [], cancels: [], starts: [], stops: [], permissions: 0, settingsOpened: 0,
     useState(value) { const index = this.cursor++; this.slots[index] ??= { value: typeof value === "function" ? value() : value }; const slot = this.slots[index]; return [slot.value, next => {
       if (!this.mounted) return; const value = typeof next === "function" ? next(slot.value) : next; if (!Object.is(slot.value, value)) { slot.value = value; this.dirty = true; }
     }]; },
@@ -77,7 +77,7 @@ function fixture(bridgePatch = {}) {
       do { assert.ok(passes++ < 25, "effects must settle"); r.dirty = false; r.cursor = 0; r.effects = []; globalThis[key] = r; tree = ChatScreen(); for (const effect of r.effects) effect(); } while (r.dirty); return tree; },
     get composer() { return nodes(tree).find(node => node.type === "CodexComposer").props; },
     button(label) { const button = nodes(tree).find(node => node.props?.accessibilityLabel === label); assert.ok(button, `missing button ${label}`); return button.props; },
-    async start() { this.button("语音输入").onPress(); await new Promise(resolve => setImmediate(resolve)); this.render(); },
+    async start() { this.button("语音输入").onPress(); this.render(); this.button("开始语音输入").onPress(); await this.flush(); },
     event(kind, extra = {}, requestId = r.starts.at(-1)) { for (const listener of [...r.nativeListeners]) listener({ kind, requestId, ...extra }); },
     async flush() { await new Promise(resolve => setImmediate(resolve)); this.render(); },
     app(value) { for (const listener of [...r.appListeners]) listener(value); },
@@ -89,8 +89,10 @@ function fixture(bridgePatch = {}) {
 
 test("real ChatScreen discloses system network use and final result persists only a draft until explicit send", async t => {
   const f = fixture(); t.after(() => f.dispose());
+  assert.equal(nodes(f.tree).some(node => typeof node.props?.children === "string" && node.props.children.includes("可能联网处理音频")), false, "idle composer stays compact");
+  f.button("语音输入").onPress(); f.render();
   assert.ok(nodes(f.tree).some(node => typeof node.props?.children === "string" && node.props.children.includes("可能联网处理音频")));
-  assert.equal(f.r.permissions, 0, "mount probes must not request microphone permission");
+  assert.equal(f.r.permissions, 0, "opening the panel discloses network use before requesting permission");
   f.composer.onChange("原草稿"); f.render(); await f.start(); const id = f.r.starts[0];
   f.event("listening"); f.render(); f.button("结束录音并识别").onPress(); await f.flush(); assert.deepEqual(f.r.stops, [id]);
   f.event("result", { text: "  识别文字  " }); f.render();
@@ -122,10 +124,11 @@ for (const [name, mutation] of Object.entries(mutations)) test(`live ${name} swi
   assert.ok(f.r.cancels.includes(id)); assert.equal(f.r.saved.some(entry => entry.text.includes("不能写入")), false); assert.deepEqual(f.r.sends, []);
 });
 
-for (const action of ["cancel", "background", "send", "back", "unmount"]) test(`${action} retires recognition and rejects queued native results`, async t => {
+for (const action of ["cancel", "attachments", "background", "send", "back", "unmount"]) test(`${action} retires recognition and rejects queued native results`, async t => {
   const f = fixture(); let disposed = false; t.after(() => { if (!disposed) f.dispose(); });
   f.composer.onChange("保留输入"); f.render(); await f.start(); const id = f.r.starts[0];
   if (action === "cancel") f.button("取消语音输入").onPress();
+  if (action === "attachments") f.composer.onPlus();
   if (action === "background") f.app("background");
   if (action === "send") await f.composer.onSend();
   if (action === "back") f.button("返回会话列表").onPress();
@@ -141,6 +144,32 @@ test("local first-message draft accepts dictation without creating or sending a 
   await f.start(); assert.equal(f.r.starts.length, 1); f.event("result", { text: "语音补充" }); f.render();
   assert.equal(f.composer.value, "首条草稿 语音补充"); assert.deepEqual(f.r.saved.at(-1), { text: "首条草稿 语音补充", attachments: false });
   assert.equal(f.r.state.activeSessionId, null); assert.deepEqual(f.r.sends, []);
+});
+
+test("closing the voice panel cancels pending permission and never starts from a late grant", async t => {
+  const permission = deferred(), f = fixture({ requestPermission: () => permission.promise }); t.after(() => f.dispose());
+  await f.start(); f.button("取消语音输入").onPress(); f.render(); permission.resolve("granted"); await f.flush();
+  assert.deepEqual(f.r.starts, []);
+  assert.equal(f.button("语音输入").accessibilityState.expanded, false);
+});
+
+test("blocked microphone permission offers settings without starting or sending", async t => {
+  const f = fixture({ async requestPermission() { return "blocked"; } }); t.after(() => f.dispose());
+  await f.start(); f.button("打开麦克风权限设置").onPress(); await f.flush();
+  assert.equal(f.r.settingsOpened, 1); assert.deepEqual(f.r.starts, []); assert.deepEqual(f.r.sends, []);
+});
+
+test("session menu keeps export and plugin actions reachable and closes before opening their sheets", async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  const props = type => nodes(f.tree).find(node => node.type === type).props;
+  f.render({ chat: { items: [], hasMore: false } });
+  props("SessionContextChip").onPress(); f.render(); assert.equal(props("SessionInfoSheet").visible, true);
+  assert.equal(props("SessionInfoSheet").onPlugins, undefined);
+  props("SessionInfoSheet").onExport(); f.render();
+  assert.equal(props("SessionInfoSheet").visible, false); assert.equal(props("ConversationExportSheet").input, f.r.state.chat);
+  f.r.state.deps.client.capabilities = ["plugin/interactions/v1"]; f.render();
+  props("SessionContextChip").onPress(); f.render(); props("SessionInfoSheet").onPlugins(); f.render();
+  assert.equal(props("SessionInfoSheet").visible, false); assert.equal(typeof props("PluginInteractionsSheet").readOwner, "function");
 });
 
 test("unavailable service leaves local draft manual editing usable", async t => {

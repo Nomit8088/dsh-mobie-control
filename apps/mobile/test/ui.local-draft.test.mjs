@@ -39,7 +39,7 @@ const hooks = registerHooks({
       export const AppState={currentState:"active",addEventListener:(event,listener)=>{
         const state=runtime(); state.listeners.add(listener); return {remove:()=>state.listeners.delete(listener)};
       }};
-      export const Keyboard={dismiss:()=>{}};
+      export const Keyboard={dismiss:()=>{}},Linking={openSettings:async()=>{}};
       export const StatusBar={currentHeight:24};
       export const FlatList="FlatList",Pressable="Pressable",Text="Text",TextInput="TextInput",View="View";
       export const AssistantBubble="AssistantBubble",CommandStatusRow="CommandStatusRow",CompactionNotice="CompactionNotice",
@@ -48,7 +48,7 @@ const hooks = registerHooks({
         ToolDetailSheet="ToolDetailSheet",UserBubble="UserBubble",DshSessionConfig="DshSessionConfig",
         SessionActivityPanel="SessionActivityPanel",SessionGoalPanel="SessionGoalPanel",SessionProgressCard="SessionProgressCard",
         SessionQueuePanel="SessionQueuePanel",AttachmentDock="AttachmentDock",AttachmentTray="AttachmentTray",
-        CommandPicker="CommandPicker",CodexComposer="CodexComposer",ChevronLeftIcon="ChevronLeftIcon",ActionButton="ActionButton",
+        CommandPicker="CommandPicker",CodexComposer="CodexComposer",ChevronLeftIcon="ChevronLeftIcon",MicIcon="MicIcon",CloseIcon="CloseIcon",ActionButton="ActionButton",
         Badge="Badge",SessionContextChip="SessionContextChip",SessionInfoSheet="SessionInfoSheet",CodexSheet="CodexSheet",
         ReplySignature="ReplySignature",WhaleAvatar="WhaleAvatar",PendingCardView="PendingCardView",ToastHost="ToastHost",
         KeyboardViewport="KeyboardViewport",ConversationExportSheet="ConversationExportSheet",PluginInteractionsSheet="PluginInteractionsSheet";
@@ -465,8 +465,8 @@ test("skill insertion and quote follow composer persistence and successful send 
   assert.match(f.composer.value, /starting draft \/test-skill/);
   assert.match(f.composer.value, /> quoted body\n> second paragraph/);
   assert.equal(f.calls.sends.length, 0);
-  const exportButton = nodes(f.tree).find(n => n.props?.accessibilityLabel === '预览并导出对话 Markdown');
-  exportButton.props.onPress(); f.render();
+  node(f.tree, 'SessionContextChip').props.onPress(); f.render();
+  node(f.tree, 'SessionInfoSheet').props.onExport(); f.render();
   assert.equal(node(f.tree, 'ConversationExportSheet').props.input, f.state.chat);
   f.setSend(async () => true); f.composer.onSend(); await f.flush();
   assert.equal(f.calls.sends.length, 1);
