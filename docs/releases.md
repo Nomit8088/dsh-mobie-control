@@ -12,6 +12,15 @@
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
 
+### 2026-11-15 App 0.6.2 / versionCode 15 发布状态
+
+用户授权提交并推送当前改动，再把 App `0.6.2` / vc15 的签名 APK 推送生产网关。源码提交 `7b2f08f` 已推送到 `origin/master`。网关从 vc14 激活至 vc15；bridge 源码仍为 `0.2.0`，其中第一条消息前的技能列表改动随源码提交，但运行中的电脑插件未替换或重启。Gateway 仍为 `0.0.0` 且未重启。不创建 tag。手机尚未安装。
+
+- [下载 0.6.2 / vc15 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-15.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。APK 103101040 字节，SHA-256 `e8e946e60a52b99b4775b0e1595e39a034d55df8def82f81b59c88ec7f0e3bb8`。aapt 核对包名 `dev.dshmobile.app`、versionName `0.6.2` / versionCode `15`，最终 APK 包含 `RECORD_AUDIO` 与 `android.speech.RecognitionService` 查询。apksigner 验签通过，v2 签名、唯一签名者，证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与旧版一致。
+- 更新清单离线签名自验、网关 stage/activate 及公网回读通过。公网清单与本地逐字节一致：654 字节，SHA-256 `5d13ca2b44398603c85d1cd4e53f8976ee42061cc6be4826613e82b32ee05d48`。固定 TLS SPKI `0EdLNe1wtrfaUVFmXm0fo_4A-E0vDHNVTeuIZhsda4o` 下完整下载 APK 的摘要及字节数一致；Range 0–1023 返回 206 并匹配本地，旧 vc14 APK 仍为 200 / 103096592 字节，健康检查 200。有效期至 2027-02-13 10:33:59.894 UTC。
+
+第一条消息前的技能列表要等电脑端实际加载本次 bridge 改动后才生效。语音服务、ROM 和真机安装另行验收。本轮 Release 构建在工作区 Gradle 缓存和临时目录中完成，因为当前 Java 进程不能写用户目录下的 Gradle 家目录和系统临时目录。
+
 ### 2026-11-11 App 0.6.1 / versionCode 14 发布状态
 
 用户授权提交当前改动，并把 App `0.6.1` / vc14 的签名 APK 推送生产网关。网关从 vc13 激活至 vc14；bridge 源码仍为 `0.2.0`，其中运行中切换权限的改动随本次提交，但运行中的电脑插件未替换或重启。Gateway 仍为 `0.0.0` 且未重启。不创建 tag、不推送 Git，手机尚未安装。

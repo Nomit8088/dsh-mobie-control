@@ -10,6 +10,8 @@
 - 系统语音不可用时提供“打开语音输入设置”，没有该页面则打开应用商店搜索“语音识别”。原生识别改为枚举已安装的识别服务，不再只相信可能为空的系统默认项。
 - 聊天离开底部时，用右侧轮次条按用户消息跳转，去掉遮挡正文的“回到底部”浮层；阅读位置恢复提示留在左上。
 - 文件预览顶栏改为单行返回、标题和紧凑操作，不再使用一排大按钮。
+- 构建：签名 Release 构建通过（18 分 47 秒，单 worker）。aapt 核对 `dev.dshmobile.app`、versionName `0.6.2` / versionCode `15`，成品包含 `RECORD_AUDIO` 与系统语音识别服务查询。APK `dsh-mobile-15.apk`，103101040 字节，SHA-256 `e8e946e60a52b99b4775b0e1595e39a034d55df8def82f81b59c88ec7f0e3bb8`。apksigner 验签通过，v2 签名、唯一签名者，证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与原 Release 证书一致。
+- 分发：离线更新清单自验及网关 stage/activate 通过，激活从 vc14 升至 vc15；公网清单与本地逐字节一致（654 字节，SHA-256 `5d13ca2b44398603c85d1cd4e53f8976ee42061cc6be4826613e82b32ee05d48`）。固定 TLS SPKI `0EdLNe1wtrfaUVFmXm0fo_4A-E0vDHNVTeuIZhsda4o` 下完整下载 APK 的摘要与字节数一致；Range 0–1023 返回 206 且内容一致，旧 vc14 APK 返回 200（103096592 字节），健康检查 200。有效期至 2027-02-13 10:33:59.894 UTC。网关未重启，不创建 tag，未在手机安装或验收。源码提交 `7b2f08f` 已推送。
 
 ## 0.6.1 · 2026-11-11 · versionCode 14
 

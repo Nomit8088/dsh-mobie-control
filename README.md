@@ -12,7 +12,7 @@
 | Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.6.2 / Android versionCode 15 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
-表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 0.0.0。App 源码为 0.6.2 / versionCode 15；已分发的上一版是 0.6.1 / versionCode 14，0.6.0 / versionCode 13 保留为更早基线。bridge 源码仍为 0.2.0。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
+表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 0.0.0。App 源码与当前分发均为 0.6.2 / versionCode 15：[下载 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-15.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版 0.6.1 / versionCode 14 仍可下载，0.6.0 / versionCode 13 保留为更早基线。bridge 源码仍为 0.2.0。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
 
 ## 架构
 
