@@ -19,6 +19,10 @@
 - [安全与权限](shared/security.md)：当前身份、传输、手机授权和更新信任边界。
 - [宿主实现事实](shared/implementation-facts.md)：DSH 0.2.1-rc.2 的带版本证据；升级后复核。
 
+## 已确认需求的技术方案
+
+- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](bridge/plans/tailscale-multi-device-isolation.md)：规划；独立节点接入、多手机、实例与工作区授权、远程 NAS，以及按实例启用的资料库扩展预留。由 bridge 主责、App / protocol 协作，尚未实施。
+
 ## 仓库治理
 
 - [项目 Agent 工作约定](../AGENTS.md)：模块边界、实现、验证和独立发布纪律。

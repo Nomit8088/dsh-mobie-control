@@ -25,12 +25,16 @@ Gateway 是可独立部署的 Node.js + SQLite 服务。电脑 bridge 主动建�
 
 默认公开端口 **8443**；管理接口默认只监听 **127.0.0.1:8444**。公开更新路径可匿名读取，其他业务按各路由认证；管理写入需要 Bearer token。
 
+## 相关规划
+
+- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](../bridge/plans/tailscale-multi-device-isolation.md)：规划；Tailscale 直接 bridge 路径不依赖 Gateway，保留既有中继与更新分发的可选角色，处理手机旧 relay 偏好及更新源迁移。
+
 ## 模块边界与验收
 
 - Gateway 保存连接与授权状态，业务会话及手机操作由 bridge/DSH 与 App 执行。
 - SQLite 的 `bindings` 保存授权版本，`device_sessions` 保存 token 哈希；内存 router 保存当前在线连接。管理 HTTP 吊销会同时落库并关闭匹配连接。
 - 更新真实性由离线发布密钥及 App 内置公钥确定，Gateway 做分发和发布前校验。
 - 当前源版本 **0.0.0**，对应 `gateway/v0.0.0` 命名约定；不声明已发布。
-- 中继、APK 更新和手机控制 v2 透传已有实现。Mi Push 与 E2EE 仍未实现；特定生产部署与真机网络结果应单独验收。
+- 中继、APK 更新和手机控制 v2 透传已有实现。可选 `e2ee/v1` 已实现，只有双方协商后才封装业务帧；未协商时 Gateway 仍可读内层明文，边界见[安全模型](../shared/security.md)。Mi Push 尚待开发，特定生产部署与真机网络结果应单独验收。
 
 历史设计保存在[归档设计](../archive/design/p3-selfhost-gateway.md)，实现与验证入口见[模块变更记录](../../packages/gateway/CHANGELOG.md)。历史文档中的 IP、部署路径、测试数字和未完成清单不作为当前所有环境的默认值。

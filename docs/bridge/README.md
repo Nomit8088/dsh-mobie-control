@@ -26,8 +26,12 @@ Bridge 是加载到电脑 DSH 进程中的插件。App 通过 LAN 或 Gateway �
 
 会话业务入口是 `ctx.sessionController`。`ctx.sessions` 为 live SessionStore，两者的职责和覆盖范围见[实现事实](../shared/implementation-facts.md)。工作区、工具等服务按实际可用性启用；缺少能力时不应在 App 展示可执行入口。
 
+## 实施规划
+
+- [Tailscale 多设备接入、账号隔离与 OpenFilm 扩展](plans/tailscale-multi-device-isolation.md)：规划；本模块主责的跨模块方案，区分已有多设备绑定与待实现的账号授权、端点维护及可选资料库能力。
+
 ## 状态与历史
 
-当前源码版本 **0.1.0**；tag 采用 `bridge/v0.1.0` 的模块前缀约定，未据此声明已经发布。代码包含 LAN、公网 uplink、附件、文件预览和手机控制 v2。
+当前源码版本 **0.2.0**；tag 采用 `bridge/v0.2.0` 的模块前缀约定，未据此声明已经发布。代码包含 LAN、公网 uplink、附件、文件预览和手机控制 v2。
 
 历史测试与运行证据保存在[归档交接索引](../archive/handoff/README.md)。其中[手机控制 v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)明确区分了自动化、构建、SDK 原型与尚待真实设备完成的验收；部署及真机状态应以实际对应产物的记录为准。

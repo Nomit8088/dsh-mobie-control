@@ -12,7 +12,7 @@
 | Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.6.2 / Android versionCode 15 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
-表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 1.0.0。App 源码为 0.6.2 / versionCode 15；已分发的上一版是 0.6.1 / versionCode 14，0.6.0 / versionCode 13 保留为更早基线。bridge 源码仍为 0.2.0。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
+表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 0.0.0。App 源码为 0.6.2 / versionCode 15；已分发的上一版是 0.6.1 / versionCode 14，0.6.0 / versionCode 13 保留为更早基线。bridge 源码仍为 0.2.0。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
 
 ## 架构
 
@@ -65,6 +65,7 @@ pnpm release:prepare bridge
 
 - [文档中心](docs/README.md)：按 bridge / App / Gateway 分模块阅读。
 - [协议](docs/shared/protocol.md)、[安全与权限](docs/shared/security.md)、[DSH 实现事实](docs/shared/implementation-facts.md)：共享技术资料。
+- [Tailscale 多设备与隔离技术方案](docs/bridge/plans/tailscale-multi-device-isolation.md)：规划；账号/工作区隔离、远程 NAS 与 OpenFilm 可选扩展预留，尚未实施。
 - [文档维护约定](docs/documentation.md)：有效文档、规划与归档的生命周期。
 - [历史资料](docs/archive/README.md)：旧设计、调研、阶段报告与交接记录；[迁移清单](docs/archive/catalog.json) 保留原路径。
 

@@ -67,6 +67,9 @@
 
 | 项目 | 主责 | 前置与验收要求 |
 | --- | --- | --- |
+| Tailscale 接入与多手机部署 | bridge + App | 规划；复用已有 WSS 与独立绑定，新增端点维护、准确路径显示与缓存隔离修补；目标 Mac/Android、多手机并发与故障隔离待实测，见[技术方案](../bridge/plans/tailscale-multi-device-isolation.md) |
+| Cetus 账号归属与执行/工作区隔离 | bridge + App + protocol | 规划；一使用者一独立 OS 用户/DSH 实例，新增本地账号授权、全业务访问守卫与存储迁移；现有工作区分组及 operator 不等于多账号隔离，见[技术方案](../bridge/plans/tailscale-multi-device-isolation.md) |
+| 远程 NAS 与 OpenFilm 可选资料库扩展 | bridge + App + protocol | 规划；先核实 NAS 接入条件，预留实例级开关、环境检测、独立路由与目录/工程/会话关联；详细剪辑 UI 和媒体/渲染后续专项，见[技术方案](../bridge/plans/tailscale-multi-device-isolation.md) |
 | MiPush / 其他厂商独立推送、小米超级岛 | App + 服务端投递适配 | 接入真实 provider、注册标识生命周期和平台服务/场景审核；首期系统通知不包含 App 进程死亡后的独立投递，通知去重和按电脑设置已实现 |
 | 可选帧级端到端加密 `e2ee/v1` | App + bridge；Gateway 只转发外层 | 已实现；双方声明后才封装 hello 之后的业务帧，失败不降级，旧端保持明文；Gateway 仍可见路由、长度和身份，无会话中重协商；真机与混合版本待验收 |
 | 通用最终提交适配器 | App | 经过验证的特定应用检查点，先形成独立适配与设备矩阵 |
