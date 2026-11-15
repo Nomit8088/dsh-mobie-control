@@ -1139,7 +1139,7 @@ export class Bridge {
         case "command/list":
           return makeResOk(id, await this.requireCommandCatalog().listCommands({ sessionId: requireString(args, "sessionId") }));
         case "skill/list":
-          return makeResOk(id, await this.requireCommandCatalog().listSkills({ sessionId: requireString(args, "sessionId") }));
+          return makeResOk(id, await this.requireCommandCatalog().listSkills(await this.skillListRequest(args)));
         case "command/execute":
           return makeResOk(id, await this.requireCommandCatalog().execute(args));
         case "session/settings/get":
@@ -1635,6 +1635,23 @@ export class Bridge {
   private requireCommandCatalog(): CommandCatalogService {
     if (this.commandCatalog === undefined) throw new BridgeError("command/unavailable");
     return this.commandCatalog;
+  }
+
+  /** A live session and a not-yet-created draft are different skill scopes. */
+  private async skillListRequest(args: Record<string, unknown>): Promise<{ sessionId?: string; cwd?: string }> {
+    const sessionId = optionalString(args, "sessionId");
+    const workspaceId = optionalString(args, "workspaceId");
+    const draft = args.draft === true;
+    if ((sessionId !== undefined && (draft || workspaceId !== undefined)) || (workspaceId !== undefined && !draft) || args.draft !== undefined && args.draft !== true) {
+      throw new BridgeError("protocol/args-invalid", "skill/list accepts either sessionId or a draft");
+    }
+    if (sessionId !== undefined) return { sessionId };
+    if (!draft) throw new BridgeError("protocol/args-invalid", "sessionId is required");
+    if (workspaceId === undefined) return {};
+    if (this.workspaces?.available !== true) throw new BridgeError("workspace/unavailable");
+    const cwd = this.workspaces.pathFor(workspaceId);
+    if (cwd === undefined) throw new BridgeError("workspace/not-found");
+    return { cwd };
   }
 
   private requireControls(): ControlSettingsService {

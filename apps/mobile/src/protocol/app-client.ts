@@ -1407,10 +1407,14 @@ export class AppClientImpl implements AppClient {
     return this.requireCapability("command/list").rpc("command/list", { sessionId });
   }
 
-  async skillList(sessionId: string): Promise<MethodValueMap["skill/list"] | null> {
+  async skillList(target: string | { draft: true; workspaceId?: string }): Promise<MethodValueMap["skill/list"] | null> {
     this.requireConnection();
     if (!this.capabilities.includes("skill/list")) return null;
-    return this.requireCapability("skill/list").rpc("skill/list", { sessionId });
+    const args = typeof target === "string" ? { sessionId: target } : {
+      draft: true as const,
+      ...(target.workspaceId === undefined ? {} : { workspaceId: target.workspaceId }),
+    };
+    return this.requireCapability("skill/list").rpc("skill/list", args);
   }
 
   async executeCommand(args: MethodArgsMap["command/execute"]): Promise<MethodValueMap["command/execute"]> {

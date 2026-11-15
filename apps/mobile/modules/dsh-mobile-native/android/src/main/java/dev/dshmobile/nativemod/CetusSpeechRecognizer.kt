@@ -66,19 +66,21 @@ class CetusSpeechRecognizer(context: Context, private val emit: (Map<String, Any
 
   private fun provider(): Provider? {
     if (destroyed || !declaresAudioPermission()) return null
-    // isRecognitionAvailable only proves that *some* service is installed. Android's
-    // default may be missing/disabled, in which case createSpeechRecognizer fails later.
+    // The secure setting can be empty or point at a disabled component while another
+    // exported recognition service is still installed. Prefer the chosen one, else any.
+    val services = runCatching {
+      context.packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+    }.getOrDefault(emptyList()).mapNotNull { it.serviceInfo }.filter { service ->
+      service.exported && service.enabled && service.applicationInfo.enabled &&
+        service.permission == "android.permission.BIND_SPEECH_RECOGNITION_SERVICE"
+    }
     val selected = runCatching {
       Settings.Secure.getString(context.contentResolver, "voice_recognition_service")
         ?.let(ComponentName::unflattenFromString)
     }.getOrNull()
-    if (selected != null) {
-      val service = runCatching {
-        context.packageManager.resolveService(Intent(RecognitionService.SERVICE_INTERFACE).setComponent(selected), 0)?.serviceInfo
-      }.getOrNull()
-      if (service != null && service.exported && service.enabled && service.applicationInfo.enabled &&
-        service.permission == "android.permission.BIND_SPEECH_RECOGNITION_SERVICE") return Provider(selected)
-    }
+    val service = selected?.let { name -> services.firstOrNull { it.packageName == name.packageName && it.name == name.className } }
+      ?: services.firstOrNull()
+    if (service != null) return Provider(ComponentName(service.packageName, service.name))
     if (Build.VERSION.SDK_INT >= 31 && runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)) return Provider(null)
     return null
   }

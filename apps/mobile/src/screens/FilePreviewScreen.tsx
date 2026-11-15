@@ -1,6 +1,6 @@
 /** Session-declared documents: version-pinned bytes, native controls, isolated offline renderers. */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, ScrollView, Text, View } from "react-native";
+import { Alert, Pressable, ScrollView, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import { randomUUID } from "expo-crypto";
 import { Directory, File, Paths } from "expo-file-system";
@@ -15,6 +15,7 @@ import { readPreviewBytes } from "../preview/derived-reader.ts";
 import { canShowSource, encodeBase64, previewMode, renderByteLimit, resourceMime, shouldStartPreviewNavigation, type PreviewMode } from "../preview/model.ts";
 import { buildViewerDocument, parseViewerResourceMessage, viewerNeedsResourceDiscovery, type ViewerInput } from "../preview/viewer/document.ts";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
+import { ChevronLeftIcon, FileIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 
 const MAX_SOURCE_CHARS = 40_000;
@@ -194,15 +195,30 @@ export function FilePreviewScreen({ sessionId, seq, index, title }: { sessionId:
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: 52, gap: metrics.space.sm }}>
-      <View style={{ paddingHorizontal: metrics.space.lg, gap: metrics.space.sm }}>
-        <Text numberOfLines={1} style={text(metrics.font.header, { weight: "600", color: colors.text })}>{doc?.meta.name ?? title ?? "交付物"}</Text>
-        <ScrollView horizontal contentContainerStyle={{ gap: metrics.space.sm }}>
-          <ActionButton label="返回" variant="secondary" onPress={back} />
-          {doc ? <ActionButton label="重新载入" variant="secondary" onPress={() => void load(true)} /> : null}
-          {doc && canShowSource(doc.meta.name, doc.meta.kind) && doc.mode !== "download" ? <ActionButton label={source ? "预览" : "源码"} variant="secondary" onPress={() => changeView("source")} /> : null}
-          {doc?.mode === "html" && !source ? <ActionButton label={interactive ? "静态预览" : "交互预览"} variant="secondary" onPress={() => changeView("interactive")} /> : null}
-          {doc ? <ActionButton label="系统应用打开" variant="secondary" onPress={() => void openWithSystem()} /> : null}
-        </ScrollView>
+      <View style={{ paddingLeft: metrics.space.xs, paddingRight: metrics.space.sm, gap: metrics.space.xs }}>
+        <View style={{ flexDirection: "row", alignItems: "center", minHeight: 44 }}>
+          <Pressable accessibilityRole="button" accessibilityLabel="返回" onPress={back}
+            style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+            <ChevronLeftIcon size={18} color={colors.text} />
+          </Pressable>
+          <Text numberOfLines={1} style={text(metrics.font.body, { weight: "600", color: colors.text, flex: 1 })}>{doc?.meta.name ?? title ?? "交付物"}</Text>
+          {doc ? <Pressable accessibilityRole="button" accessibilityLabel="重新载入" onPress={() => void load(true)}
+            style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+            <RefreshIcon size={16} color={colors.textSecondary} />
+          </Pressable> : null}
+          {doc && canShowSource(doc.meta.name, doc.meta.kind) && doc.mode !== "download" ? <Pressable accessibilityRole="button" accessibilityLabel={source ? "预览" : "源码"} onPress={() => changeView("source")}
+            style={{ minWidth: 44, height: 44, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" }}>
+            <Text style={text(metrics.font.small, { color: source ? colors.text : colors.textSecondary, weight: "600" })}>{source ? "预览" : "源码"}</Text>
+          </Pressable> : null}
+          {doc?.mode === "html" && !source ? <Pressable accessibilityRole="button" accessibilityLabel={interactive ? "静态预览" : "交互预览"} onPress={() => changeView("interactive")}
+            style={{ minWidth: 44, height: 44, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" }}>
+            <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "600" })}>{interactive ? "静态" : "交互"}</Text>
+          </Pressable> : null}
+          {doc ? <Pressable accessibilityRole="button" accessibilityLabel="系统应用打开" onPress={() => void openWithSystem()}
+            style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+            <FileIcon size={16} color={colors.textSecondary} />
+          </Pressable> : null}
+        </View>
         {doc?.notice ? <Text style={text(metrics.font.small, { color: colors.warn })}>{doc.notice}</Text> : null}
       </View>
       {phase.kind === "loading" ? <Text style={text(metrics.font.small, { color: colors.textSecondary, marginHorizontal: metrics.space.lg })}>{phase.message}</Text> : null}

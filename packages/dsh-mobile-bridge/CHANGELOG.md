@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `skill/list` 在新建草稿时可以不带 `sessionId`，改为 `draft: true` 和可选 `workspaceId`。只按工作区目录列出可手动调用的技能，此时还没有会话，不判断同名命令冲突。已有会话的调用方式不变。
+
 - `session/settings/update` 的 permission-only 补丁允许运行中执行，沿用 DSH 官方 `/permission` 命令修改实时沙箱/审批策略并读回。模型、Agent 预设及混合补丁仍要求空闲；operator、会话归属、能力、选项校验保持有效，需新版 App 开放入口。
 
 ## 0.2.0 · 2026-11-05

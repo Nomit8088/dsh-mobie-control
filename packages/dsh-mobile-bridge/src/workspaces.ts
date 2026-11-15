@@ -362,6 +362,13 @@ export class WorkspaceService {
     return this.registry?.pinnedSessionIds;
   }
 
+  /** Canonical directory for one workspace. Undefined when that id is not registered. */
+  pathFor(workspaceId: string): string | undefined {
+    if (this.registry === undefined) throw new BridgeError("workspace/unavailable");
+    const found = this.registry.list().find((workspace) => String(workspace.id) === workspaceId);
+    return found === undefined || found.path.length === 0 ? undefined : found.path;
+  }
+
   /**
    * Project every Workspace plus the archived set and the configured default.
    *

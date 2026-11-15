@@ -57,7 +57,8 @@ const hooks = registerHooks({
       export const chatTurnActive=chat=>chat?.turnActive===true;
       export const buildChatRows=()=>[];
       export const useChatReadingPosition=()=>({listKey:"test",listRef:{current:null},expandedRows:new Set(),
-        following:true,unread:false,status:"ready",toggleRow:()=>{},goToBottom:()=>{},retryRestore:()=>{},flush:()=>{}});
+        following:true,unread:false,visibleIndex:null,status:"ready",toggleRow:()=>{},goToBottom:()=>{},jumpToRow:()=>{},retryRestore:()=>{},flush:()=>{}});
+      export const chatTurnMarks=()=>[],activeChatTurn=()=>null,TurnRail="TurnRail";
       export const buildSessionInfoRows=()=>({});
       export const avatarStateFor=()=>({label:"空闲"});
       export const phaseLabel=phase=>phase.kind;

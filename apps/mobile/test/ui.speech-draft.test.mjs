@@ -27,7 +27,8 @@ const hooks = registerHooks({
       export {metrics,COMPOSER_CLEARANCE,SECTION_CARD_GAP,SECTION_CARD_INSET} from ${JSON.stringify(new URL("../src/ui/codex/palette.ts", import.meta.url).href)};
       export const useAttachmentDraft=()=>runtime().draft;
       export const useComposerPersistence=()=>({ready:true,attachmentWarning:false,update:(text,attachments)=>runtime().saved.push({text,attachments}),beforeSend:async()=>{},capture:()=>undefined});
-      export const useChatReadingPosition=()=>({listKey:"test",listRef:{current:null},expandedRows:new Set(),following:true,unread:false,status:"ready",toggleRow(){},goToBottom(){},retryRestore(){},flush(){}});
+      export const useChatReadingPosition=()=>({listKey:"test",listRef:{current:null},expandedRows:new Set(),following:true,unread:false,visibleIndex:null,status:"ready",toggleRow(){},goToBottom(){},jumpToRow(){},retryRestore(){},flush(){}});
+      export const chatTurnMarks=()=>[],activeChatTurn=()=>null,TurnRail="TurnRail";
       export const buildSessionInfoRows=()=>({}),avatarStateFor=()=>({label:"空闲"}),isPendingRespondable=()=>false,phaseLabel=phase=>phase.kind;
       export const MessageImageReader=class {},skillInvocationDraft=(value,name)=>value+" /"+name,appendMessageQuote=(value)=>value;
     ` };

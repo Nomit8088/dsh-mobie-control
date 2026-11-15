@@ -15,6 +15,7 @@ import type { ChatAttachmentView, ChatDeliverableView, ChatItem, ChatToolItem } 
 import type { SpeechDraftTarget, SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
 import { MessageImageReader } from "../attachments/message-images.ts";
 import { ChatRowsCache, chatTurnActive, type ChatRowModel } from "../chat/index.ts";
+import { activeChatTurn, chatTurnMarks } from "../chat/turn-rail.ts";
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { isPendingRespondable, phaseLabel, skillInvocationDraft, type PendingCard } from "../store/logic.ts";
 import {
@@ -38,6 +39,7 @@ import { SessionQueuePanel } from "../ui/codex/SessionQueuePanel.tsx";
 import { AttachmentDock, AttachmentTray } from "../ui/codex/AttachmentDock.tsx";
 import { CommandPicker } from "../ui/codex/CommandPicker.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
+import { TurnRail } from "../ui/codex/TurnRail.tsx";
 import { useAttachmentDraft } from "../ui/codex/useAttachmentDraft.ts";
 import { ChevronLeftIcon, CloseIcon, MicIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
@@ -249,7 +251,7 @@ export function ChatScreen() {
   useEffect(() => { speechSession.current?.sync(); }, [attachmentScope, command, composerPersistence.ready, sending, creatingSession, draft.busy, route]);
   const speechBusy = speechState.phase !== "idle";
   const speechErrors: Record<string, string> = {
-    unavailable: "系统语音识别不可用，请确认已安装识别服务并使用支持语音的新版 APK。",
+    unavailable: "系统语音识别不可用。请在系统的“语音输入”设置中安装或启用识别服务；没有该页面时可在应用商店搜索“语音识别”。",
     permission_denied: "未获得录音权限，可再次点击语音重试。", permission_blocked: "录音权限已被禁用，请在系统设置中允许麦克风后重试。",
     network: "语音服务网络异常，请稍后重试。", audio: "麦克风不可用，请检查是否被其他应用占用。",
     no_match: "没有识别到文字，请重试。", busy: "系统语音服务繁忙，请稍后重试。",
@@ -326,6 +328,10 @@ export function ChatScreen() {
   // and connection generations, even when the host reuses session/item ids.
   const rowsCache = useMemo(() => new ChatRowsCache<PendingCard>(), [store, client]);
   const rows = useMemo(() => rowsCache.getRows(chat, activePending, attachmentScope), [rowsCache, chat, activePending, attachmentScope]);
+  const openVoiceInputSettings = () => {
+    void Linking.sendIntent("android.settings.VOICE_INPUT_SETTINGS").catch(() =>
+      Linking.openURL("market://search?q=语音识别").catch(() => showToast("无法打开语音设置，请在系统设置中搜索“语音输入”", "warn")));
+  };
   const chatReadingStore = useAppStore((state) => state.deps.chatReadingStore);
   const reading = useChatReadingPosition({
     scope: currentHostId && bindingId && activeSessionId ? { hostId: currentHostId, bindingId, sessionId: activeSessionId } : null,
@@ -341,6 +347,8 @@ export function ChatScreen() {
     loadOlderHistory,
     online: phase.kind === "ready",
   });
+  const turnMarks = useMemo(() => chatTurnMarks(rows), [rows]);
+  const activeTurn = activeChatTurn(turnMarks, reading.visibleIndex, reading.following);
 
   const isGenerating = chat?.streaming !== undefined;
   const turnActive = chatTurnActive(chat);
@@ -650,26 +658,23 @@ export function ChatScreen() {
           }}
         />
 
-        {activeSessionId !== null && (reading.status !== "ready" || !reading.following) ? (
-          <View pointerEvents="box-none" style={{ position: "absolute", bottom: composerHeight + 8, left: metrics.space.lg, right: metrics.space.lg, alignItems: "center" }}>
-            <View style={{ maxWidth: "100%", backgroundColor: colors.bgSection, borderColor: colors.border, borderWidth: 1,
-              borderRadius: metrics.radius.card, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs, alignItems: "center" }}>
-              {reading.status !== "ready" ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.tiny, { color: colors.textSecondary, textAlign: "center" })}>
-                {reading.status === "unavailable" ? "上次阅读的消息已不在当前历史中" :
-                  reading.status === "paused" ? "尚未找到上次阅读位置" :
-                  reading.status === "retry" ? "阅读位置恢复尚未完成" : "正在恢复阅读位置…"}
-              </Text> : null}
-              <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: metrics.space.sm }}>
-                {reading.status === "paused" || reading.status === "retry" ? <Pressable accessibilityRole="button" accessibilityLabel="继续恢复上次阅读位置"
-                  onPress={reading.retryRestore} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
-                  <Text style={text(metrics.font.small, { color: colors.text })}>继续恢复</Text>
-                </Pressable> : null}
-                <Pressable accessibilityRole="button" accessibilityLabel={reading.unread ? "有新内容，回到底部" : "回到底部"}
-                  onPress={reading.goToBottom} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: metrics.space.sm }}>
-                  <Text style={text(metrics.font.small, { color: colors.text })}>{reading.unread ? "有新内容 · 回到底部 ↓" : "回到底部 ↓"}</Text>
-                </Pressable>
-              </View>
-            </View>
+        {reading.status !== "ready" ? (
+          <View pointerEvents="box-none" style={{ position: "absolute", top: 8, left: metrics.space.lg, right: 36 }}>
+            <Text accessibilityLiveRegion="polite" style={text(metrics.font.tiny, { color: colors.textSecondary })}>
+              {reading.status === "unavailable" ? "上次阅读的消息已不在当前历史中" :
+                reading.status === "paused" ? "尚未找到上次阅读位置" :
+                reading.status === "retry" ? "阅读位置恢复尚未完成" : "正在恢复阅读位置…"}
+            </Text>
+            {reading.status === "paused" || reading.status === "retry" ? <Pressable accessibilityRole="button" accessibilityLabel="继续恢复上次阅读位置"
+              onPress={reading.retryRestore} style={{ minHeight: 44, justifyContent: "center", alignSelf: "flex-start" }}>
+              <Text style={text(metrics.font.small, { color: colors.text })}>继续恢复</Text>
+            </Pressable> : null}
+          </View>
+        ) : null}
+        {activeSessionId !== null && turnMarks.length > 0 && (turnMarks.length > 1 || !reading.following) ? (
+          <View pointerEvents="box-none" style={{ position: "absolute", top: 8, right: 0, bottom: composerHeight + 8, justifyContent: "center" }}>
+            <TurnRail marks={turnMarks} activeKey={activeTurn?.key ?? null} unread={reading.unread}
+              onJump={(mark) => reading.jumpToRow(mark.index)} />
           </View>
         ) : null}
 
@@ -696,8 +701,8 @@ export function ChatScreen() {
             else { Keyboard.dismiss(); setCommandSheetOpen(true); }
           }}
           actionKind={turnActive ? "stop" : "commands"}
-          actionLabel={stopping ? "正在停止" : turnActive ? "停止当前回合" : isLocalDraft ? "发送首条消息后可使用会话命令" : "打开会话命令"}
-          actionDisabled={phase.kind !== "ready" || stopping || isLocalDraft}
+          actionLabel={stopping ? "正在停止" : turnActive ? "停止当前回合" : "打开命令和技能"}
+          actionDisabled={phase.kind !== "ready" || stopping}
           actionBusy={stopping}
           showSendOptions={turnActive}
           sendLabel={turnActive ? "排队发送" : "发送消息"}
@@ -713,10 +718,6 @@ export function ChatScreen() {
               onCommand={() => {
                 if (phase.kind !== "ready") {
                   showToast("电脑未连接，无法使用命令", "warn");
-                  return;
-                }
-                if (isLocalDraft) {
-                  showToast("发送首条消息后可使用会话命令", "info");
                   return;
                 }
                 Keyboard.dismiss();
@@ -766,6 +767,10 @@ export function ChatScreen() {
                 {speechState.phase === "listening" ? <Pressable accessibilityRole="button" accessibilityLabel="结束录音并识别"
                   onPress={() => { void speechSession.current?.stop(); }} style={{ minHeight: 44, justifyContent: "center" }}>
                   <Text style={text(metrics.font.small, { color: colors.text, weight: "600" })}>完成</Text>
+                </Pressable> : null}
+                {speechState.availability === "unavailable" || speechState.error === "unavailable" ? <Pressable accessibilityRole="button" accessibilityLabel="打开语音输入设置"
+                  onPress={openVoiceInputSettings} style={{ minHeight: 44, justifyContent: "center" }}>
+                  <Text style={text(metrics.font.small, { color: colors.textSecondary })}>打开语音输入设置</Text>
                 </Pressable> : null}
                 {speechState.error === "permission_blocked" ? <Pressable accessibilityRole="button" accessibilityLabel="打开麦克风权限设置"
                   onPress={() => { void Linking.openSettings().catch(() => showToast("无法打开系统设置，请手动允许麦克风权限", "warn")); }}

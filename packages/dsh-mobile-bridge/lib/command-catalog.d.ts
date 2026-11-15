@@ -20,7 +20,8 @@ export declare class CommandCatalogService {
         truncated?: boolean;
     }>;
     listSkills(request: {
-        sessionId: string;
+        sessionId?: string;
+        cwd?: string;
     }): Promise<{
         skills: HostSkillSummary[];
         truncated?: boolean;

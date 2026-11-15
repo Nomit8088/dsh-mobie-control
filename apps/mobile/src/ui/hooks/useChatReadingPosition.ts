@@ -22,6 +22,7 @@ interface ReadingController {
   streamToken: string;
   pageBefore: string | null;
   visibleAnchor: ChatReadingState["anchor"];
+  visibleIndex: number | null;
   timer?: ReturnType<typeof setTimeout>;
   retryTimer?: ReturnType<typeof setTimeout>;
 }
@@ -45,7 +46,7 @@ export function useChatReadingPosition<Card extends ChatRowPendingCard>(options:
   const controller = useMemo<ReadingController>(() => ({
     state: emptyChatReadingState(), status: "loading", live: true, hydrated: false,
     dirty: false, pages: 0, inFlight: false, failures: 0, unread: false, streamToken: options.streamToken,
-    pageBefore: null, visibleAnchor: null,
+    pageBefore: null, visibleAnchor: null, visibleIndex: null,
   }), [scopeKey, repository]);
   const current = useRef(options);
   current.current = options;
@@ -181,6 +182,8 @@ export function useChatReadingPosition<Card extends ChatRowPendingCard>(options:
         .sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity));
       const anchor = visible[0] ? chatRowAnchor(visible[0].item) : null;
       controller.visibleAnchor = anchor;
+      const visibleIndex = visible[0]?.index ?? null;
+      if (visibleIndex !== controller.visibleIndex) { controller.visibleIndex = visibleIndex; publish(); }
       if (controller.status !== "ready" || controller.state.following) return;
       if (!anchor || (anchor.rowKey === controller.state.anchor?.rowKey && anchor.itemId === controller.state.anchor.itemId)) return;
       controller.state.anchor = anchor;
@@ -215,6 +218,16 @@ export function useChatReadingPosition<Card extends ChatRowPendingCard>(options:
     },
   }), [controller]);
 
+  function jumpToRow(index: number): void {
+    if (index <= 0) { goToBottom(); return; }
+    clearTimeout(controller.retryTimer);
+    controller.hydrated = true;
+    controller.status = "ready";
+    controller.state.following = false;
+    listRef.current?.scrollToIndex({ index, animated: false, viewPosition: 1 });
+    changed();
+    publish();
+  }
   function goToBottom(): void {
     clearTimeout(controller.retryTimer);
     controller.hydrated = true;
@@ -260,6 +273,6 @@ export function useChatReadingPosition<Card extends ChatRowPendingCard>(options:
     viewabilityConfig: useMemo(() => ({ itemVisiblePercentThreshold: 10, minimumViewTime: 100 }), []),
     expandedRows: new Set(options.rows.filter((row) => isChatReadingRowExpanded(row, savedExpanded)).map((row) => row.key)), toggleRow,
     following: controller.state.following, unread: controller.unread, status: controller.status,
-    goToBottom, retryRestore, flush,
+    visibleIndex: controller.visibleIndex, goToBottom, jumpToRow, retryRestore, flush,
   };
 }

@@ -163,6 +163,8 @@ export declare class Bridge {
     private requireFiles;
     private requireDeviceTools;
     private requireCommandCatalog;
+    /** A live session and a not-yet-created draft are different skill scopes. */
+    private skillListRequest;
     private requireControls;
     private withListInvalidation;
     private requireSessions;

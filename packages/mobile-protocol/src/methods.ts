@@ -303,7 +303,12 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
   "control/catalog": Record<string, never>;
   "command/list": { sessionId: string };
   "command/execute": { sessionId: string; requestId: string; name: string; args?: string };
-  "skill/list": { sessionId: string };
+  /**
+   * Existing sessions pass `sessionId`. A new draft passes `draft: true` and,
+   * when a workspace is selected, its `workspaceId`. The two forms are mutually
+   * exclusive; a draft has no agent, so command-name conflicts are not known yet.
+   */
+  "skill/list": { sessionId: string } | { draft: true; workspaceId?: string };
   "session/settings/get": { sessionId: string };
   "session/settings/update": SessionSettingsPatch;
   "session/list": { archived?: ArchivedFilter };

@@ -255,6 +255,24 @@ test('a late old-host preset read cannot overwrite the new host preference', asy
   } finally { state().dispose(); }
 });
 
+test('a new draft lists workspace skills and does not execute commands before a session exists', async () => {
+  const { deps, state } = await fixture();
+  try {
+    deps.client.skillList = async (target) => {
+      deps.client.calls.push({ method: 'skillList', args: target });
+      return { skills: [{ name: 'obsidian-sync', description: 'notes', modelInvocable: true }] };
+    };
+    assert.equal(await state().createSession({ workspaceId: 'ws-1' }), true);
+    const palette = await state().loadSessionPalette();
+    assert.equal(palette.commands.length, 0);
+    assert.match(palette.commandsError, /会话创建后/);
+    assert.equal(palette.skills[0].name, 'obsidian-sync');
+    assert.deepEqual(deps.client.calls.find((call) => call.method === 'skillList').args, { draft: true, workspaceId: 'ws-1' });
+    assert.equal(deps.client.calls.some((call) => call.method === 'commandList'), false);
+    await assert.rejects(state().executeSessionCommand({ requestId: 'r_01234567', name: 'compact' }), /电脑未连接/);
+  } finally { state().dispose(); }
+});
+
 test('real client control methods are capability gated and use the normalized RPC arguments', async () => {
   const client = new AppClientImpl({ events: {} });
   const calls = [];

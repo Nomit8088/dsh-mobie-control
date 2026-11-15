@@ -3207,18 +3207,28 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
       async loadSessionPalette() {
         const sessionId = get().activeSessionId;
-        if (get().phase.kind !== "ready" || sessionId === null) return null;
+        const draft = get().localDraft;
+        const draftPalette = sessionId === null && draft !== null;
+        if (get().phase.kind !== "ready" || (sessionId === null && !draftPalette)) return null;
         const caps = deps.client.capabilities ?? [];
         const commandsUnavailable = !caps.includes("command/list") || deps.client.commandList === undefined;
         const skillsUnavailable = !caps.includes("skill/list") || deps.client.skillList === undefined;
+        const draftId = draft?.id;
         const [commandsResult, skillsResult] = await Promise.allSettled([
-          commandsUnavailable ? Promise.resolve(null) : deps.client.commandList!(sessionId),
-          skillsUnavailable ? Promise.resolve(null) : deps.client.skillList!(sessionId),
+          draftPalette || commandsUnavailable ? Promise.resolve(null) : deps.client.commandList!(sessionId!),
+          skillsUnavailable ? Promise.resolve(null) : deps.client.skillList!(draftPalette
+            ? { draft: true, ...(draft?.workspaceId === undefined ? {} : { workspaceId: draft.workspaceId }) }
+            : sessionId!),
         ]);
-        if (get().activeSessionId !== sessionId || get().phase.kind !== "ready") return null;
+        if (get().phase.kind !== "ready") return null;
+        if (draftPalette) {
+          if (get().activeSessionId !== null || get().localDraft?.id !== draftId) return null;
+        } else if (get().activeSessionId !== sessionId) return null;
         const commands = commandsResult.status === "fulfilled" ? commandsResult.value?.commands ?? [] : [];
         const skills = skillsResult.status === "fulfilled" ? skillsResult.value?.skills ?? [] : [];
-        const commandsError = !commandsUnavailable && commandsResult.status === "rejected" ? describeError(commandsResult.reason) : undefined;
+        const commandsError = draftPalette
+          ? "命令要在会话创建后执行。技能可以先插入第一条消息，发送时调用。"
+          : !commandsUnavailable && commandsResult.status === "rejected" ? describeError(commandsResult.reason) : undefined;
         const skillsError = !skillsUnavailable && skillsResult.status === "rejected" ? describeError(skillsResult.reason) : undefined;
         const truncated = (commandsResult.status === "fulfilled" && commandsResult.value?.truncated === true)
           || (skillsResult.status === "fulfilled" && skillsResult.value?.truncated === true);

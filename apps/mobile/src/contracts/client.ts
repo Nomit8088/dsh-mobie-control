@@ -217,7 +217,7 @@ export interface AppClient {
   /** Null when the host did not advertise `command/list`. */
   commandList?(sessionId: string): Promise<{ commands: HostCommandSummary[]; truncated?: boolean } | null>;
   /** Null when the host did not advertise `skill/list`. */
-  skillList?(sessionId: string): Promise<{ skills: HostSkillSummary[]; truncated?: boolean } | null>;
+  skillList?(target: string | { draft: true; workspaceId?: string }): Promise<{ skills: HostSkillSummary[]; truncated?: boolean } | null>;
   /** Non-idempotent. Callers must not retry an ambiguous failure with a new requestId. */
   executeCommand?(args: MethodArgsMap["command/execute"]): Promise<CommandExecuteValue>;
   sessionSettings?(sessionId: string): Promise<SessionControlSettings | null>;

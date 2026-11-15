@@ -78,12 +78,17 @@ export class CommandCatalogService {
     async listSkills(request) {
         if (!this.skillsAvailable)
             throw new BridgeError("skill/unavailable");
-        const agent = await this.resolve(bounded(request.sessionId, "sessionId"));
+        const sessionId = request.sessionId;
+        const agent = sessionId === undefined ? undefined : await this.resolve(bounded(sessionId, "sessionId"));
         const signal = AbortSignal.timeout(15_000);
-        const cwd = await this.cwd(agent, signal);
+        const cwd = agent === undefined ? request.cwd : await this.cwd(agent, signal);
         let listed;
         try {
-            listed = await this.skills().list({ ...(cwd === undefined ? {} : { cwd }), scope: agent, signal });
+            listed = await this.skills().list({
+                ...(cwd === undefined || cwd.length === 0 ? {} : { cwd }),
+                ...(agent === undefined ? {} : { scope: agent }),
+                signal,
+            });
         }
         catch (error) {
             if (error instanceof BridgeError)
@@ -201,7 +206,7 @@ export class CommandCatalogService {
             return undefined;
         const description = display(item.description, 240);
         let commandConflict = false;
-        if (typeof commands?.find === "function") {
+        if (agent !== undefined && typeof commands?.find === "function") {
             try {
                 commandConflict = commands.find(agent, name) !== undefined;
             }

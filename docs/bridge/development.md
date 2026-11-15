@@ -85,4 +85,6 @@ handler 接收原 actionId、校验后的 values 和 `{sessionId, deviceId, sign
 
 bridge 在签发租约及调用前后核对绑定、operator、连接代次、证书/授权租约、实际 Agent 和当前可见非归档会话；断连、provider 卸载及过期退役租约。单次租约 60 秒，handler 时限 3 秒，unknown 不自动调用第二次。App 另有原始点击 3 秒的效果限制与草稿修订校验；复制需新 APK，真实宿主加载及 Android 设备交互仍待验收。
 
+`skill/list` 仍可用 `sessionId` 列出当前会话的可手动调用技能。新建草稿还没有 Agent 时改为 `{draft:true, workspaceId?}`：有工作区就用它的目录，未分组则不传目录。这种列表不检查同名命令冲突，也不提供 `command/list` 或 `command/execute`。旧 bridge 仍要求 `sessionId`，会拒绝草稿请求。
+
 源码存在与自动化通过不能替代真机权限、ROM、后台恢复或完整模型链路验收。参考[控制 v2 验证范围](../archive/handoff/2026-10-27-phone-control-v2.md)逐项记录实际设备结果。

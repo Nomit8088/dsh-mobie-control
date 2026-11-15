@@ -92,6 +92,26 @@ test("execute reconstructs a catalog line and refuses raw or hidden commands", a
   assert.equal(calls.filter((call) => call[0] === "execute").length, 2);
 });
 
+test("a draft lists skills from a workspace directory and does not invent command conflicts", async () => {
+  const calls = [];
+  const service = new CommandCatalogService({
+    get: (name) => name === "skills" ? {
+      list: async (options) => {
+        calls.push(options);
+        return [
+          { name: "obsidian-sync", description: "Write notes", invocation: { userInvocable: true, modelInvocable: true } },
+          { name: "goal", description: "Collides", invocation: { userInvocable: true, modelInvocable: false } },
+        ];
+      },
+    } : undefined,
+  }, {});
+  const skills = await service.listSkills({ cwd: "D:/work" });
+  assert.equal(calls[0].cwd, "D:/work");
+  assert.equal(calls[0].scope, undefined);
+  assert.deepEqual(skills.skills.map((item) => item.name), ["obsidian-sync", "goal"]);
+  assert.equal(skills.skills[1].commandConflict, undefined);
+});
+
 test("missing services and unknown sessions fail closed", async () => {
   const bare = new CommandCatalogService({ get() { throw new Error("missing"); } }, { resolveAgent: async () => ({ agent: agent() }) });
   assert.equal(bare.commandsAvailable, false);

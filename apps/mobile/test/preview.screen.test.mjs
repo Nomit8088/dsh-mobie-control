@@ -12,12 +12,13 @@ const stubUrl = "preview-screen:test";
 globalThis.__previewNonce = 0;
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL === screenUrl && ["react", "react-native", "react-native-webview", "expo-crypto", "expo-file-system", "../theme/ThemeProvider.tsx", "../store/AppStoreProvider.tsx", "../ui/codex/Primitives.tsx", "../ui/codex/tokens.ts", "../preview/viewer/document.ts"].includes(specifier)) return { url: stubUrl, shortCircuit: true };
+    if (context.parentURL === screenUrl && ["react", "react-native", "react-native-webview", "expo-crypto", "expo-file-system", "../theme/ThemeProvider.tsx", "../store/AppStoreProvider.tsx", "../ui/codex/Primitives.tsx", "../ui/codex/icons.tsx", "../ui/codex/tokens.ts", "../preview/viewer/document.ts"].includes(specifier)) return { url: stubUrl, shortCircuit: true };
     return next(specifier, context);
   },
   load(url, context, next) {
     if (url === stubUrl) return { format: "module", shortCircuit: true, source: `
-      export const View="View",Text="Text",ScrollView="ScrollView",WebView="WebView",ActionButton="ActionButton";
+      export const View="View",Text="Text",ScrollView="ScrollView",Pressable="Pressable",WebView="WebView",ActionButton="ActionButton";
+      export const ChevronLeftIcon=()=>null, RefreshIcon=()=>null, FileIcon=()=>null;
       export const useState=value=>globalThis.__previewHooks.state(value);
       export const useRef=value=>globalThis.__previewHooks.ref(value);
       export const useMemo=(fn,deps)=>globalThis.__previewHooks.memo(fn,deps);
@@ -45,7 +46,7 @@ globalThis.__previewColors = codexColors("dark");
 globalThis.__previewDiscovery = viewerNeedsResourceDiscovery;
 globalThis.__previewParse = parseViewerMessage;
 function nodes(tree) { if (!tree || typeof tree !== "object") return []; if (Array.isArray(tree)) return tree.flatMap(nodes); return [tree, ...nodes(tree.props?.children)]; }
-const button = (tree, name) => nodes(tree).find(n => n.type === "ActionButton" && n.props.label === name);
+const button = (tree, name) => nodes(tree).find(n => (n.type === "ActionButton" && n.props.label === name) || (n.type === "Pressable" && n.props.accessibilityLabel === name));
 const web = tree => nodes(tree).find(n => n.type === "WebView");
 const deferred = () => { let resolve; const promise = new Promise(r => resolve = r); return { promise, resolve }; };
 

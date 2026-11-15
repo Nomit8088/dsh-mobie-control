@@ -7,7 +7,7 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.2.0 | `bridge/v0.2.0` |
-| Android App | `@dsh-mobile/mobile` | 0.6.1 / versionCode 14 | `app/v0.6.1` |
+| Android App | `@dsh-mobile/mobile` | 0.6.2 / versionCode 15 | `app/v0.6.2` |
 | Gateway | `@dsh-mobile/gateway` | 0.0.0 | `gateway/v0.0.0` |
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
@@ -87,8 +87,8 @@ pnpm release:check app --json
 pnpm release:version bridge 0.2.1
 pnpm release:version bridge 0.2.1 --write
 
-pnpm release:version app 0.6.2 --android-version-code 15
-pnpm release:version app 0.6.2 --android-version-code 15 --write
+pnpm release:version app 0.6.3 --android-version-code 16
+pnpm release:version app 0.6.3 --android-version-code 16 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 
 pnpm release:version gateway 0.1.0

@@ -220,6 +220,8 @@ export declare class WorkspaceService {
      * hide every pin affordance rather than render an empty one.
      */
     pinnedSessionIds(): readonly string[] | undefined;
+    /** Canonical directory for one workspace. Undefined when that id is not registered. */
+    pathFor(workspaceId: string): string | undefined;
     /**
      * Project every Workspace plus the archived set and the configured default.
      *

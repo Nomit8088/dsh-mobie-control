@@ -9,10 +9,10 @@
 | 模块 | 源码与开发入口 | 当前源码版本 | Tag 规则 | 当前文档 |
 | --- | --- | --- | --- | --- |
 | DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.2.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
-| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.6.1 / Android versionCode 14 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
+| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.6.2 / Android versionCode 15 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
-表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 1.0.0。App 0.6.1 / versionCode 14 已完成本轮签名构建并上传网关，尚未安装，也未创建 tag；0.6.0 / versionCode 13 保留为上一分发基线。bridge 源码仍为 0.2.0。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
+表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 1.0.0。App 源码为 0.6.2 / versionCode 15；已分发的上一版是 0.6.1 / versionCode 14，0.6.0 / versionCode 13 保留为更早基线。bridge 源码仍为 0.2.0。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
 
 ## 架构
 
@@ -53,7 +53,7 @@ App 的 APK 构建见[开发指南](docs/app/development.md)。根 `pnpm typeche
 pnpm release:version bridge 0.2.0
 
 # App 同时指定递增的 Android 构建号
-pnpm release:version app 0.6.2 --android-version-code 15
+pnpm release:version app 0.6.3 --android-version-code 16
 
 # 在版本变更完成、验证并提交后的干净工作区检查发布目标
 pnpm release:prepare bridge

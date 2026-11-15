@@ -603,7 +603,7 @@ export class FakeClientImpl implements FakeClient {
       "session/list", "session/list/page", "session/create", "session/subscribe", "session/send", "session/stop", "session/history", "pending/list",
       "session/activity", "session/activity/history", "session/job/output", "session/job/kill",
       ...(this.attachmentCapability ? ["attachment"] : []),
-      ...(this.fakeCatalog === null ? [] : ["control/catalog", "session/settings/get", "session/settings/update", "session/projections"]),
+      ...(this.fakeCatalog === null ? [] : ["control/catalog", "session/settings/get", "session/settings/update", "session/projections", "command/list", "command/execute", "skill/list"]),
       // Pending-inbox mutation (protocol §5.13) is a separate conditional bit: a
       // host can project the queue without being able to mutate it, so tests that
       // want the read-only case pass an explicit `capabilities` array instead.
@@ -633,8 +633,8 @@ export class FakeClientImpl implements FakeClient {
     if (!this.capabilities.includes("command/list")) return null;
     return { commands: [] };
   }
-  async skillList(sessionId: string): Promise<MethodValueMap["skill/list"] | null> {
-    this.calls.push({ method: "skillList", args: { sessionId } });
+  async skillList(target: string | { draft: true; workspaceId?: string }): Promise<MethodValueMap["skill/list"] | null> {
+    this.calls.push({ method: "skillList", args: typeof target === "string" ? { sessionId: target } : target });
     if (!this.capabilities.includes("skill/list")) return null;
     return { skills: [] };
   }
