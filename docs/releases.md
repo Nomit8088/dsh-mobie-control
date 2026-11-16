@@ -14,7 +14,7 @@
 
 ### 2026-11-16 App 0.6.3 / versionCode 16 发布状态
 
-用户要求把本次单 APK 内嵌 Tailscale 网络原型的 App 推到网关供手机更新。App 版本从 `0.6.2` / vc15 升到 `0.6.3` / vc16 并上传生产网关，网关从 vc15 激活至 vc16。**本轮未提交 Git、未推送、未创建 tag**，改动仍在工作区；bridge 源码仍为 `0.2.0`，运行中的电脑插件未替换或重启；Gateway 仍为 `0.0.0`，仅使用更新通道 stage/activate，未重启服务。手机尚未安装。
+用户要求把本次单 APK 内嵌 Tailscale 网络原型的 App 推到网关供手机更新。App 版本从 `0.6.2` / vc15 升到 `0.6.3` / vc16 并上传生产网关，网关从 vc15 激活至 vc16；随后用户授权提交并推送，源码提交 `71002c1` 已推送到 `origin/master`。未创建 tag；bridge 源码仍为 `0.2.0`，运行中的电脑插件未替换或重启；Gateway 仍为 `0.0.0`，仅使用更新通道 stage/activate，未重启服务。手机尚未安装。
 
 - [下载 0.6.3 / vc16 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-16.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。APK 109519119 字节，SHA-256 `b06ff0cbd259cf9a5c00afe379d3a1453be4c575e6834c33619c32f7f504857d`。aapt2 核对包名 `dev.dshmobile.app`、versionName `0.6.3` / versionCode `16`、minSdk 24、targetSdk 36。apksigner 验签通过，v2 签名、唯一签名者，证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与旧版一致。
 - 本版新增内嵌 Tailscale 用户态网络：APK 只带 `arm64-v8a` 与 `x86_64`，两者 `libgojni.so` 的 ELF `LOAD` 段 `p_align` 均为 16384，`zipalign -c -P 16 4` 通过，可适配 16 KiB 页设备。
