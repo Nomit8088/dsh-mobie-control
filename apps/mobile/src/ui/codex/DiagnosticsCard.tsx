@@ -54,10 +54,9 @@ export function DiagnosticsCard({ runtime }: { runtime?: DiagnosticsRuntime }) {
           JSON 约 {Math.ceil(preview.summary.bytes / 1024)} KB · {preview.summary.eventCount} 条事件 · {preview.summary.availableSources}/{preview.summary.totalSources} 个来源可用
         </Text>
         <Text style={text(metrics.font.tiny, { color: colors.text })}>
-          采集时连接路径：{preview.summary.connection?.transport === "lan" ? "主机连接" : preview.summary.connection?.transport === "relay" ? "网关中继" : "未知"}
+          采集时连接路径：{preview.summary.connection?.transport === "tailnet" ? "Tailscale" : "未知"}
           {"\n"}连接耗时：{preview.summary.connection?.connectDurationMs === undefined ? "未知" : `${preview.summary.connection.connectDurationMs} ms`}
           {"\n"}心跳往返：{preview.summary.connection?.roundTripMs === undefined ? "尚无测量" : `${preview.summary.connection.roundTripMs} ms`}
-          {"\n"}回退原因：{preview.summary.connection?.fallbackReason === "lan_timeout" ? "主机连接超时" : preview.summary.connection?.fallbackReason === "lan_failed" ? "主机连接失败" : preview.summary.connection?.fallbackReason === "relay_timeout" ? "网关连接超时" : preview.summary.connection?.fallbackReason === "relay_failed" ? "网关连接失败" : "未记录回退"}
           {"\n"}系统网络可用：{preview.summary.network?.networkAvailable === undefined ? "未知" : preview.summary.network.networkAvailable ? "是" : "否"}
           {"\n"}系统阻断本应用网络：{preview.summary.network?.networkBlocked === undefined ? "未知" : preview.summary.network.networkBlocked ? "是" : "否"}
         </Text>

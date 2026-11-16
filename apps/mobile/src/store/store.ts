@@ -1,3 +1,4 @@
+import { normalizeUpdateSource, readUpdateSource, UPDATE_SOURCE_KEY, type UpdateSource } from "../update/source.ts";
 /**
  * App-wide zustand store (vanilla store + React hook in AppStoreProvider).
  *
@@ -71,7 +72,7 @@ import {
 } from "../chat/queue.ts";
 import type { HostNotificationPreferences, NotificationDestination, NotificationRuntimeSnapshot } from "../contracts/notifications.ts";
 import type { ClientEvents } from "../contracts/client.ts";
-import { hostHasGateway, type ConnectionPhase, type HostBinding, type HostBindingPatch } from "../contracts/host.ts";
+import { type ConnectionPhase, type HostBinding, type HostBindingPatch } from "../contracts/host.ts";
 import type { AppDependencies, RunSelfTestRow, SelfTestOptions, SelfTestStep } from "./deps.ts";
 import {
   activePendingCount,
@@ -210,8 +211,7 @@ export type ScreenRoute =
 export interface HostRow {
   binding: HostBinding;
   /**
-   * Reachable via the current LAN/relay connection, or via Gateway presence
-   * for other enrolled hosts. Presence does not imply an active mobile/v1 socket.
+   * Reachable through an authenticated embedded tailnet connection.
    */
   online: boolean;
   revoked: boolean;
@@ -467,6 +467,7 @@ export interface AppState extends SessionActivityState, SessionGoalState {
   platform?: string;
   /** APK update surface (docs/shared/protocol.md §15); null when the build cannot self-update. */
   updateStatus: UpdateStatus;
+  updateSource: UpdateSource | null;
   /** Installed build identity, read once at boot. */
   appBuild?: AppBuildInfo;
   /** True when the update bridge is present and this build can install updates. */
@@ -475,6 +476,7 @@ export interface AppState extends SessionActivityState, SessionGoalState {
 
 export interface AppActions extends SessionActivityActions, SessionGoalActions {
   init(): Promise<void>;
+  setUpdateSource(input: UpdateSource): Promise<boolean>;
   dispose(): void;
   navigate(route: ScreenRoute): void;
   back(): void;
@@ -515,9 +517,6 @@ export interface AppActions extends SessionActivityActions, SessionGoalActions {
    * nothing or the host id is unknown; a failed write rolls the order back.
    */
   reorderHost(hostId: string, beforeHostId?: string): Promise<boolean>;
-  setPreferredTransport(hostId: string, transport: "lan" | "relay"): Promise<boolean>;
-  setHostGateway(hostId: string, input: { url: string; pin: string }): Promise<boolean>;
-  refreshGatewayPresence(): Promise<void>;
   renameSession(sessionId: string, title: string): Promise<boolean>;
 
   startPairingFlow(mode?: "scan" | "manual"): void;
@@ -622,7 +621,7 @@ export interface AppActions extends SessionActivityActions, SessionGoalActions {
   steerQueuedMessage(itemId: string): Promise<boolean>;
 
   /**
-   * Check the gateway for a newer APK (docs/shared/protocol.md §15).
+   * Check the independent update source for a newer APK (docs/shared/protocol.md §15).
    *
    * The manifest is verified against the release key COMPILED INTO THE APP before
    * anything else happens; an unsigned/tampered/expired/stale feed only ever
@@ -711,6 +710,7 @@ const INITIAL_STATE: AppState = {
   pairing: { phase: "idle" },
   selfCheck: { running: false, results: [] },
   updateStatus: { kind: "idle" },
+  updateSource: null,
   appBuild: undefined,
   updateSupported: false,
 };
@@ -1999,7 +1999,6 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         if (preferenceScope !== null) void hydratePresetPreference(preferenceScope);
         void get().refreshWorkspaces().then(() => get().refreshSessions());
         void get().refreshControlCatalog();
-        void get().refreshGatewayPresence();
         resyncAttempts = 0;
       } else if (phase.kind === "revoked") {
         void markHostRevoked(phase.reason);
@@ -2476,6 +2475,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             console.log("[update] could not read build info: " + describeError(error));
           }
         }
+        set({ updateSource: await readUpdateSource(deps.settingsStore) });
         await restoreUpdateDownload();
         try {
           const bindings = await deps.hostStore.list();
@@ -2503,7 +2503,6 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           await refreshNotificationHosts();
           notificationNavigationReady = notificationReady;
           void drainNotificationNavigation();
-          void get().refreshGatewayPresence();
         } catch (error) {
           set({ ready: true, bootError: describeError(error), phase: { kind: "offline" }, phaseReceivedAt: now() });
         }
@@ -2708,7 +2707,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           currentHostId: hostId,
           hosts: get().hosts.map((item) => {
             if (item.binding.hostId === previous && previous !== hostId) {
-              return { ...item, online: hostHasGateway(item.binding) ? item.online : false };
+              return { ...item, online: false };
             }
             return item;
           }),
@@ -2863,109 +2862,6 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         });
         hostOrderWrites = pending.catch(() => undefined);
         return pending;
-      },
-
-      async setPreferredTransport(hostId, transport) {
-        const selectedHostId = get().currentHostId;
-        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
-        if (row === undefined) {
-          get().showToast("未找到要修改的电脑", "error");
-          return false;
-        }
-        if (transport === "relay" && !hostHasGateway(row.binding)) {
-          get().showToast("请先配置网关端点再选择中继", "warn");
-          return false;
-        }
-        try {
-          if (!await patchHostBinding(row.binding, { preferredTransport: transport })) return false;
-        } catch (error) {
-          if (sameHostBinding(row.binding)) get().showToast(`保存连接方式失败：${redactSensitive(describeError(error))}`, "error");
-          return false;
-        }
-        if (get().currentHostId === hostId) {
-          try {
-            await deps.client.disconnect({ reason: "preferred-transport", stopReconnect: true });
-          } catch {
-            // Best-effort: connectCurrentHost uses the persisted binding.
-          }
-          if (!sameHostBinding(row.binding) || get().currentHostId !== hostId) return false;
-          void get().connectCurrentHost();
-        }
-        await refreshNotificationHosts();
-        if (!sameHostBinding(row.binding) || get().currentHostId !== selectedHostId) return false;
-        get().showToast(transport === "relay" ? "已改为优先走网关中继" : "已改为优先使用主机连接", "success");
-        return true;
-      },
-
-      async setHostGateway(hostId, input) {
-        const url = input.url.trim();
-        const pin = input.pin.trim();
-        if (url.length === 0 || pin.length === 0) {
-          get().showToast("请填写网关地址和证书指纹", "warn");
-          return false;
-        }
-        let gatewayUrl: string;
-        try {
-          const parsed = new URL(url);
-          if (parsed.protocol !== "wss:") {
-            get().showToast("网关地址必须是 wss://", "warn");
-            return false;
-          }
-          if (parsed.username !== "" || parsed.password !== "") {
-            get().showToast("网关地址不能包含用户名或密码", "warn");
-            return false;
-          }
-          gatewayUrl = parsed.protocol + "//" + parsed.host;
-        } catch {
-          get().showToast("网关地址不是合法 URL", "warn");
-          return false;
-        }
-        if (!/^[A-Za-z0-9_-]{43}$/.test(pin)) {
-          get().showToast("网关证书指纹应是 43 位 base64url", "warn");
-          return false;
-        }
-        const row = get().hosts.find((candidate) => candidate.binding.hostId === hostId);
-        if (row === undefined) {
-          get().showToast("未找到要修改的电脑", "error");
-          return false;
-        }
-        try {
-          if (!await patchHostBinding(row.binding, { gatewayUrl, gatewayPin: pin })) return false;
-        } catch (error) {
-          if (sameHostBinding(row.binding)) get().showToast(`保存网关配置失败：${redactSensitive(describeError(error))}`, "error");
-          return false;
-        }
-        void get().refreshGatewayPresence();
-        await refreshNotificationHosts();
-        if (!sameHostBinding(row.binding)) return false;
-        get().showToast("已保存网关端点", "success");
-        return true;
-      },
-
-      async refreshGatewayPresence() {
-        const hosts = get().hosts.map((row) => row.binding);
-        if (!hosts.some((host) => hostHasGateway(host))) return;
-        try {
-          const items = await deps.client.refreshGatewayPresence(hosts);
-          if (items.length === 0) return;
-          const byId = new Map(items.map((item) => [item.hostId, item]));
-          const currentHostId = get().currentHostId;
-          const phase = get().phase;
-          set({
-            hosts: get().hosts.map((row) => {
-              const item = byId.get(row.binding.hostId);
-              if (item === undefined) return row;
-              const connected = row.binding.hostId === currentHostId && phase.kind === "ready";
-              return {
-                ...row,
-                online: connected || item.online,
-                ...(item.lastSeenAt === undefined ? {} : { lastActiveAt: item.lastSeenAt }),
-              };
-            }),
-          });
-        } catch (error) {
-          get().showToast(`刷新网关在线状态失败：${describeError(error)}`, "warn");
-        }
       },
 
       async renameSession(sessionId, title) {
@@ -3928,6 +3824,20 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
       },
 
+      async setUpdateSource(input) {
+        if (updateOperation || ["checking", "downloading", "verifying"].includes(get().updateStatus.kind)) return false;
+        try {
+          const source = normalizeUpdateSource(input);
+          await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify(source));
+          if (!disposed) set({ updateSource: source });
+          get().showToast("已保存应用更新源", "success");
+          return true;
+        } catch (error) {
+          get().showToast(describeError(error), "error");
+          return false;
+        }
+      },
+
       async checkForUpdate() {
         const current = get().updateStatus;
         if (disposed || updateOperation || current.kind === "checking" || current.kind === "downloading"
@@ -3940,11 +3850,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           set({ updateStatus: status });
           return status;
         }
-        const host = get().hosts.find((row) => row.binding.hostId === get().currentHostId)?.binding;
-        if (host === undefined || !hostHasGateway(host) || host.gatewayUrl === undefined || host.gatewayPin === undefined) {
-          // No pinned origin means no trustworthy source for a manifest. Refusing
-          // is the correct behaviour: an update must never come from an unpinned host.
-          const status: UpdateStatus = { kind: "failed", message: "当前电脑未配置网关，无法检查更新" };
+        const source = get().updateSource;
+        if (!source) {
+          const status: UpdateStatus = { kind: "failed", message: "请先配置应用更新源和证书指纹" };
           set({ updateStatus: status });
           return status;
         }
@@ -3952,8 +3860,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         try {
           const build = get().appBuild ?? (await bridge.getBuildInfo());
           if (!disposed) set({ appBuild: build });
-          const url = artifactUrl(host.gatewayUrl, "/v1/updates/apk/manifest");
-          const response = await bridge.requestManifest(url, host.gatewayPin);
+          const url = artifactUrl(source.origin, "/v1/updates/apk/manifest");
+          const response = await bridge.requestManifest(url, source.spki);
           if (response.status === 404) {
             // Nothing published yet is a normal state, not an error.
             const status: UpdateStatus = { kind: "up-to-date", versionName: build.versionName };
@@ -3997,11 +3905,11 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           set({ updateStatus: status });
           return status;
         }
-        const host = get().hosts.find((row) => row.binding.hostId === get().currentHostId)?.binding;
-        if (host === undefined || host.gatewayUrl === undefined || host.gatewayPin === undefined) {
+        const source = get().updateSource;
+        if (!source) {
           const status: UpdateStatus = downloadedUpdate !== null
-            ? { kind: "ready-to-install", versionName: downloadedUpdate.versionName, message: "当前未配置网关，仍可安装已下载版本" }
-            : { kind: "failed", message: "当前电脑未配置网关，无法下载更新", retry: "download" };
+            ? { kind: "ready-to-install", versionName: downloadedUpdate.versionName, message: "未配置应用更新源，仍可安装已下载版本" }
+            : { kind: "failed", message: "请先配置应用更新源和证书指纹", retry: "download" };
           set({ updateStatus: status });
           return status;
         }
@@ -4015,8 +3923,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           // the digest we check the bytes against must come from a manifest that
           // was authenticated now, not from a status object left in state.
           const response = await bridge.requestManifest(
-            artifactUrl(host.gatewayUrl, "/v1/updates/apk/manifest"),
-            host.gatewayPin,
+            artifactUrl(source.origin, "/v1/updates/apk/manifest"),
+            source.spki,
           );
           if (response.status !== 200 || response.json === undefined) {
             throw new Error(`获取更新信息失败（HTTP ${String(response.status)}）`);
@@ -4044,8 +3952,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
             downloadedUpdate = null;
           }
           expectedDownload = {
-            url: artifactUrl(host.gatewayUrl, manifest.fileUrl),
-            expectedSpkiB64: host.gatewayPin,
+            url: artifactUrl(source.origin, manifest.fileUrl),
+            expectedSpkiB64: source.spki,
             expectedSha256: manifest.sha256,
             expectedSizeBytes: manifest.sizeBytes,
             fileName: artifactFileName(manifest.fileUrl),
@@ -4135,7 +4043,6 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         deps.diagnostics?.record({ category: "lifecycle", code: foreground ? "start" : "stop", stage: foreground ? "foreground" : "background" });
         if (foreground) {
           void restoreUpdateDownload();
-          void get().refreshGatewayPresence();
           void refreshNotificationHosts();
           const hostId = get().currentHostId;
           const suspended = hostId !== null && (suspendedHosts.has(hostId) || get().notifications.hosts.some((host) => host.hostId === hostId && host.suspended));

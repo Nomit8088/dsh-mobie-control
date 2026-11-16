@@ -77,7 +77,7 @@ async function connectPinned(host: string, port: number, expectedSpkiB64: string
   const socket = tlsConnect({
     host,
     port,
-    // Identity is pinned by SPKI + host Ed25519 key; LAN IP changes must not
+    // Identity is pinned by SPKI + host Ed25519 key; tailnet address changes must not
     // invalidate the pin, so hostname verification is not used (§2.1).
     rejectUnauthorized: false,
     checkServerIdentity: () => undefined,

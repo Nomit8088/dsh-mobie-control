@@ -1,4 +1,4 @@
-/** mobile/v1 protocol package: the single source of truth for bridge, probe and app. */
+/** mobile/v2 protocol package: the single source of truth for bridge, probe and app. */
 export * from "./constants.js";
 export * from "./errors.js";
 export * from "./util.js";
@@ -14,6 +14,6 @@ export * from "./activity.js";
 export * from "./device-control.js";
 export * from "./notifications.js";
 export * from "./session-attachment.js";
-export * from "./e2ee.js";
+export * from "./tailnet.js";
 export * from "./schedules.js";
 export * from "./plugin-interactions.js";

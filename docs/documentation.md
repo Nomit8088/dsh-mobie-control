@@ -10,7 +10,7 @@ Agent 从[根工作约定](../AGENTS.md)进入；编辑本目录时叠加[文档
 | --- | --- |
 | `docs/bridge/` | 插件安装、配置、宿主适配、调试与开发 |
 | `docs/app/` | App 使用、UI、客户端、原生能力及 Android 构建 |
-| `docs/gateway/` | 网关运行、接入、吊销、升级分发及运维 |
+| `docs/gateway/` | APK 分发服务运行、迁移、发布管理及运维 |
 | `docs/shared/` | 跨模块架构、协议、安全、兼容与现状 |
 | `docs/releases.md` | 三模块共同遵守的版本和发布流程 |
 | 三模块根目录的 README / CHANGELOG | 源码入口、模块命令与本模块变化 |

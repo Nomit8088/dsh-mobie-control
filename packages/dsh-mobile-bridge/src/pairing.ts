@@ -1,5 +1,5 @@
 /**
- * P1 LAN pairing: one-time code state machine (available -> claiming -> claimed)
+ * Tailnet pairing: one-time code state machine (available -> claiming -> claimed)
  * with idempotent retries (docs/shared/protocol.md §3.2.3).
  */
 import {
@@ -76,7 +76,7 @@ export interface PairingManagerOptions {
 }
 
 function hashCode(normalizedCode: string): Promise<string> {
-  return sha256Text("PAIR-CODE-V1:" + normalizedCode).then(toHex);
+  return sha256Text("PAIR-CODE-V2:" + normalizedCode).then(toHex);
 }
 
 /** Canonical display form: XXXX-XXXX. */
@@ -281,7 +281,7 @@ export class PairingManager {
           role: "operator",
           authEpoch: 1,
           certificateExpiresAt: expiresAt,
-          authMode: "lan-local",
+          authMode: "host-local",
           createdAt: this.now(),
         };
         state.bindings[bindingId] = bindingRecord;

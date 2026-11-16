@@ -35,7 +35,7 @@ async function dispatch(deps, request, response, url) {
             return;
         }
         const qr = pairing.qr ?? {};
-        const currentIp = ip || String(qr.u || "").replace(/^wss?:\/\/([^:/]+).*/, "$1");
+        const currentIp = ip || (qr.u ? new URL(String(qr.u)).hostname.replace(/^\[|\]$/g, "") : "");
         replyHtml(response, 200, renderPairingHtml({
             code: String(pairing.code || ""),
             expiresAt: Number(pairing.expiresAt || 0),
@@ -44,7 +44,7 @@ async function dispatch(deps, request, response, url) {
             hostName: String(qr.hn || "我的电脑"),
             hostId: String(qr.h || ""),
             tlsFp: String(qr.fp || ""),
-            lanAddresses: Array.isArray(pairing.lanAddresses) ? pairing.lanAddresses : [],
+            tailnetAddresses: Array.isArray(pairing.tailnetAddresses) ? pairing.tailnetAddresses : [],
             currentIp,
             links: webLinks(),
         }));

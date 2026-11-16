@@ -81,9 +81,9 @@ test("schema2 network facts and events retain only approved enums and bounded me
     getFacts: () => ({ connection }),
     readSources: { system: () => ({ networkAvailable: true, networkBlocked: false, ssid: secret, bssid: secret, ip: secret, hostname: secret }) },
   });
-  for (const transport of ["lan", "relay"]) {
+  for (const transport of ["tailnet"]) {
     for (const fallbackReason of ["lan_timeout", "lan_failed", "relay_timeout", "relay_failed"]) {
-      const network = { transport, fallbackReason, connectDurationMs: 0, roundTripMs: 86_400_000 };
+      const network = { transport, connectDurationMs: 0, roundTripMs: 86_400_000 };
       connection = { ...network, url: secret, hostId: secret, address: secret, closeReason: secret };
       runtime.clearEvents();
       assert.equal(runtime.record({ category: "connection", code: "network", scope: "primary", ...connection }), true);
@@ -104,7 +104,7 @@ test("network enums, measurements and booleans reject invalid values without coe
   let connection, system;
   const runtime = createDiagnosticsRuntime({ getFacts: () => ({ connection }), readSources: { system: () => system } });
   for (const invalid of [-1, 0.5, NaN, Infinity, 86_400_001, Number.MAX_SAFE_INTEGER + 1, "12", null, undefined]) {
-    connection = { transport: secret, fallbackReason: "timeout", connectDurationMs: invalid, roundTripMs: invalid };
+    connection = { transport: secret, connectDurationMs: invalid, roundTripMs: invalid };
     system = { networkAvailable: "true", networkBlocked: 0 };
     runtime.clearEvents();
     assert.equal(runtime.record({ category: "connection", code: "network", ...connection }), true);
@@ -116,7 +116,7 @@ test("network enums, measurements and booleans reject invalid values without coe
     assert.equal(bundle.sources.system, "invalid");
   }
   for (const boundary of [0, 86_400_000]) {
-    connection = { transport: "relay", connectDurationMs: boundary, roundTripMs: boundary };
+    connection = { transport: "tailnet", connectDurationMs: boundary, roundTripMs: boundary };
     system = { networkAvailable: false, networkBlocked: true };
     runtime.clearEvents();
     runtime.record({ category: "connection", code: "network", ...connection });
@@ -130,7 +130,7 @@ test("network enums, measurements and booleans reject invalid values without coe
 
 test("network projection ignores allowed-key getters, inherited values and toJSON", async () => {
   let inspected = 0;
-  const connection = Object.create({ transport: "lan", fallbackReason: "lan_failed", connectDurationMs: 1, roundTripMs: 2 });
+  const connection = Object.create({ transport: "tailnet", connectDurationMs: 1, roundTripMs: 2 });
   const event = { category: "connection", code: "network", toJSON() { throw Error(secret); } };
   const system = Object.create({ networkAvailable: true, networkBlocked: false });
   for (const target of [connection, event]) {
@@ -153,7 +153,7 @@ test("network projection ignores allowed-key getters, inherited values and toJSO
   assert.deepEqual(preview.summary.connection, {});
   assert.deepEqual(preview.summary.network, {});
   const inherited = createDiagnosticsRuntime({
-    getFacts: () => ({ connection: Object.create({ transport: "relay", fallbackReason: "lan_timeout", connectDurationMs: 10, roundTripMs: 20 }) }),
+    getFacts: () => ({ connection: Object.create({ transport: "tailnet", connectDurationMs: 10, roundTripMs: 20 }) }),
     readSources: { system: () => Object.create({ networkAvailable: true, networkBlocked: false }) },
   });
   assert.deepEqual(decode(await inherited.collect()).facts.connection, {});
@@ -161,7 +161,7 @@ test("network projection ignores allowed-key getters, inherited values and toJSO
 });
 
 test("preview summary freezes sanitized collection-time connection and network facts", async () => {
-  const connection = { phase: "ready", transport: "lan", connectDurationMs: 10, roundTripMs: 5, generation: 1, hostId: secret };
+  const connection = { phase: "ready", transport: "tailnet", connectDurationMs: 10, roundTripMs: 5, generation: 1, hostId: secret };
   const system = { networkAvailable: true, networkBlocked: false, ip: secret };
   const writes = [];
   const runtime = createDiagnosticsRuntime({
@@ -169,20 +169,20 @@ test("preview summary freezes sanitized collection-time connection and network f
     native: { prepare, export: async json => { writes.push(json); return { status: "saved" }; } },
   });
   const first = await runtime.collect();
-  const expectedConnection = { phase: "ready", transport: "lan", connectDurationMs: 10, roundTripMs: 5, generation: 1 };
+  const expectedConnection = { phase: "ready", transport: "tailnet", connectDurationMs: 10, roundTripMs: 5, generation: 1 };
   const expectedNetwork = { networkAvailable: true, networkBlocked: false };
   assert.deepEqual(first.summary.connection, expectedConnection);
   assert.deepEqual(first.summary.network, expectedNetwork);
   assert.ok(Object.isFrozen(first) && Object.isFrozen(first.summary));
   assert.ok(Object.isFrozen(first.summary.connection) && Object.isFrozen(first.summary.network));
-  assert.throws(() => { first.summary.connection.transport = "relay"; }, TypeError);
+  assert.throws(() => { first.summary.connection.transport = "tailnet"; }, TypeError);
   assert.throws(() => { first.summary.network.networkBlocked = true; }, TypeError);
-  Object.assign(connection, { transport: "relay", roundTripMs: 99, fallbackReason: "lan_failed", generation: 2 });
+  Object.assign(connection, { transport: "tailnet", roundTripMs: 99, generation: 2 });
   Object.assign(system, { networkAvailable: false, networkBlocked: true });
   const second = await runtime.collect();
-  assert.equal(second.summary.connection.transport, "relay");
+  assert.equal(second.summary.connection.transport, "tailnet");
   assert.equal(second.summary.connection.roundTripMs, 99);
-  assert.equal(second.summary.connection.fallbackReason, "lan_failed");
+  assert.equal(second.summary.connection.fallbackReason, undefined);
   assert.deepEqual(second.summary.network, { networkAvailable: false, networkBlocked: true });
   assert.deepEqual(first.summary.connection, expectedConnection);
   assert.deepEqual(first.summary.network, expectedNetwork);

@@ -20,7 +20,7 @@ export function diagnosticClientEvents(runtime: DiagnosticsRuntime, scope: "prim
   return {
     onConnectionDiagnostic(value) { runtime.record({ category: "connection", code: "network", scope,
       transport: value.transport, connectDurationMs: value.connectDurationMs,
-      roundTripMs: value.roundTripMs, fallbackReason: value.fallbackReason }); },
+      roundTripMs: value.roundTripMs }); },
     onPhase(phase) { runtime.record({ category: "connection", code: "phase", scope, phase: diagnosticPhase(phase),
       ...(phase.kind === "ready" ? { generation: phase.generation } : {}) }); },
     onBye() { runtime.record({ category: "connection", code: "closed", scope }); },
@@ -59,7 +59,7 @@ export function createAppDiagnostics(options: {
       return { app: { version: options.appVersion, platform: "android" },
         connection: { phase: diagnosticPhase(phase), ...(phase.kind === "ready" ? { generation: phase.generation,
             transport: client.connectionDiagnostics?.transport, connectDurationMs: client.connectionDiagnostics?.connectDurationMs,
-            roundTripMs: client.connectionDiagnostics?.roundTripMs, fallbackReason: client.connectionDiagnostics?.fallbackReason } : {}),
+            roundTripMs: client.connectionDiagnostics?.roundTripMs } : {}),
           pairedCount: hosts.length, readyCount: notifications ? notifications.snapshot().hosts.filter(host => host.connected).length : Number(phase.kind === "ready") } };
     },
     readSources: {

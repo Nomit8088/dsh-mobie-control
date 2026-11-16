@@ -1,4 +1,4 @@
-export declare const PROTOCOL_VERSION: "mobile/v1";
+export declare const PROTOCOL_VERSION: "mobile/v2";
 /** Defaults announced in hello_ok.limits; the server may narrow them. */
 export declare const DEFAULT_LIMITS: {
     readonly maxFrameBytes: number;
@@ -22,8 +22,7 @@ export declare const DEFAULT_LIMITS: {
      * Deliverable file reads (protocol §5.11). `fileReadChunkBytes` is the RAW
      * byte count of one `file/read` window; its base64 form (~4/3) plus the JSON
      * envelope must fit the 1 MiB outbound frame ceiling with headroom, so 256 KiB
-     * is the default cap. The relay path adds no tighter bound: the Gateway's WS
-     * payload limit is also 1 MiB (gateway/src/server.ts MAX_WS_PAYLOAD).
+     * is the default cap under the 1 MiB bridge frame limit.
      */
     readonly fileReadChunkBytes: number;
     /** Whole-file cap: a deliverable larger than this is refused, never truncated. */
@@ -60,7 +59,7 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["schedule/read", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run", "plugin/interactions/v1", "host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device", "e2ee/v1"];
+export declare const BRIDGE_CAPABILITIES: readonly ["schedule/read", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run", "plugin/interactions/v1", "host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_SESSION_GOAL_GET: "session/goal/get";
 export declare const CAP_SESSION_GOAL_UPDATE: "session/goal/update";
@@ -82,8 +81,6 @@ export declare const FILE_PREVIEW_LIMITS: {
 export declare const CAP_DEVICE: "device";
 /** Optional extension: advertise only after the trusted controller is installed. */
 export declare const CAP_DEVICE_CONTROL_V2: "device-control/v2";
-/** Optional frame seal negotiated only when both peers advertise it. */
-export declare const CAP_E2EE_V1: "e2ee/v1";
 /** Conservative wire ceilings, not claims about measured device/ROM support. */
 export declare const DEVICE_CONTROL_LIMITS: {
     readonly artifactChunkBytes: number;
@@ -123,9 +120,7 @@ export declare const CLOSE_CODES: {
     readonly frameTooLarge: 4007;
     readonly idleTimeout: 4008;
     readonly hostRestart: 4009;
-    readonly relayAuthSyncRequired: 4010;
     readonly rateLimited: 4011;
-    readonly gatewayLinkRejected: 4012;
     readonly tlsRequired: 4013;
 };
 /** Mobile->bridge frame limit; bridge->mobile limit is maxFrameBytes (1 MiB). */
@@ -154,7 +149,7 @@ export declare const DEVICE_TOOL_RESULT_MAX_BYTES: number;
  * Deliberately far below `maxFrameBytes`: the frame ceiling only says what one
  * frame may weigh, while opening a session is interactive. A 50-message window
  * of real conversation routinely reaches ~1 MiB, and moving that over a
- * cellular/relay path makes the open take seconds — the reported "tapping a
+ * cellular path makes the open take seconds — the reported "tapping a
  * session hangs for a second or two". 192 KiB keeps a healthy recent window
  * (dozens of ordinary messages) while capping the worst case; the trimmed
  * prefix is recoverable through `session/history`, which the phone already pages

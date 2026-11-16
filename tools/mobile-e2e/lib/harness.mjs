@@ -38,6 +38,7 @@ import {
 } from './dsh.mjs';
 import { adminBase, adminGet, adminPost, adminInfo, adminPairNew, adminBindings, adminDebug, waitAdminReady, describePairingIssue, registerAdminToken } from './admin.mjs';
 import { DesktopOwner } from './owner-desktop.mjs';
+import { resolveTailnetHost, tailnetWsUrl } from './tailnet.mjs';
 import { loadAppRuntime, createPhone, pairPhone, openProtocolConnection, createAppClientFor, createAppClientImplFor, closePhone, createMemoryStore } from './app.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -93,10 +94,10 @@ const PARENT_PORT_HINT =
 
 function hostConfig(options, index) {
   if (index === 0) {
-    return { port: options.port, bridgePort: options.bridgePort, adminPort: options.adminPort };
+    return { port: options.port, bridgePort: options.bridgePort, adminPort: options.adminPort, tailnetHost: options.tailnetHost };
   }
   if (index === 1) {
-    return { port: options.port2, bridgePort: options.bridgePort2, adminPort: options.adminPort2 };
+    return { port: options.port2, bridgePort: options.bridgePort2, adminPort: options.adminPort2, tailnetHost: options.tailnetHost };
   }
   throw new Error('only two real DSH hosts are supported (R7)');
 }
@@ -199,6 +200,7 @@ class HostHandle {
       patchPath,
       bridgePort: config.bridgePort,
       adminPort: config.adminPort,
+      tailnetHost: config.tailnetHost,
       dataDir,
       hostName: 'P2 E2E ' + this.label,
       timedAskUser: ctx.options.timedAskUser,
@@ -236,7 +238,7 @@ class HostHandle {
     );
     assertStep(
       'host/' + this.label + '/ws-url',
-      typeof info.wsUrl === 'string' && info.wsUrl.startsWith('wss://') && info.wsUrl.endsWith('/mobile/v1') && info.wsUrl.includes(':' + config.bridgePort),
+      typeof info.wsUrl === 'string' && info.wsUrl.startsWith('wss://') && info.wsUrl === tailnetWsUrl(config.tailnetHost, config.bridgePort),
       this.label + ' wsUrl points at bridge port ' + config.bridgePort + ': ' + info.wsUrl,
     );
     evidence(this.label + ' admin/info', {
@@ -290,7 +292,7 @@ class HostHandle {
     this.killed = true;
     result.portsClosed = {
       dsh: await waitPortClosed(this.config.port, 30000),
-      bridge: await waitPortClosed(this.config.bridgePort, 15000),
+      bridge: await waitPortClosed(this.config.bridgePort, 15000, this.config.tailnetHost),
       admin: await waitPortClosed(this.config.adminPort, 15000),
     };
     result.ok = Object.values(result.portsClosed).every(Boolean) && result.killError === undefined;
@@ -591,7 +593,7 @@ export async function releaseHosts(handles, options, ports = undefined) {
 async function defaultPortProbe(config) {
   return {
     dsh: await waitPortClosed(config.port, 30000),
-    bridge: await waitPortClosed(config.bridgePort, 15000),
+    bridge: await waitPortClosed(config.bridgePort, 15000, config.tailnetHost),
     admin: await waitPortClosed(config.adminPort, 15000),
   };
 }
@@ -600,6 +602,7 @@ async function defaultPortProbe(config) {
 // main runner
 // ---------------------------------------------------------------------------
 export async function runE2E({ options, scenarios, processErrors = [] }) {
+  options = { ...options, tailnetHost: resolveTailnetHost(options.tailnetHost ?? process.env.CETUS_TAILNET_HOST) };
   const runId = options.runId || nowIso().replace(/[:.]/g, '-');
   const runDir = path.join(OUT_DIR, runId);
   mkdirSync(runDir, { recursive: true });
@@ -655,7 +658,7 @@ export async function runE2E({ options, scenarios, processErrors = [] }) {
       const ports = [];
       for (let index = 0; index < neededHosts; index += 1) {
         const config = hostConfig(options, index);
-        ports.push(config.port, config.bridgePort, config.adminPort);
+        ports.push(config.port, { port: config.bridgePort, host: config.tailnetHost }, config.adminPort);
       }
       await ensurePortsFree(ports, 'e2e host ports');
       evidence('ports confirmed free before launch', { ports, hint: PARENT_PORT_HINT });

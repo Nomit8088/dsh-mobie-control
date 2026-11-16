@@ -60,7 +60,7 @@ export function checkPairingRaw(raw: string): PairingRawCheck {
     return { ok: false, title: "二维码内容过长，已拒绝", hint: "DSH Mobile 的配对链接不会这么长，请确认二维码来源。" };
   }
   if (/^https?:\/\//i.test(uri)) {
-    return { ok: false, title: "这是网页链接，不是配对二维码", hint: "配对二维码必须以 dshmobile://pair/v1 开头。" };
+    return { ok: false, title: "这是网页链接，不是配对二维码", hint: "配对二维码必须以 dshmobile://pair/v2 开头。" };
   }
   if (/\s/.test(uri)) {
     return { ok: false, title: "二维码内容包含空白字符", hint: "请重新扫描；手填时不要输入空格。" };
@@ -217,14 +217,14 @@ export function describePairingError(error: unknown): DescribedError {
       return { title: "连接未使用加密 TLS", hint: "配对必须走 wss/https；请检查电脑地址。", code };
     }
     if (code.startsWith("transport/") || code === "internal/upstream-timeout") {
-      return { title: "无法连接电脑", hint: "请确认手机可访问电脑地址（局域网或 Tailscale），且电脑端 bridge 正在运行。", code };
+      return { title: "无法连接电脑", hint: "请确认手机内嵌 Tailscale 已连接到电脑所在网络，且电脑端 bridge 正在运行。", code };
     }
   }
   if (/timeout|timed out|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|network|socket|closed/i.test(message)) {
-    return { title: "无法连接电脑", hint: "请确认手机可访问电脑地址（局域网或 Tailscale），且电脑端 bridge 正在运行。", ...(code ? { code } : {}) };
+    return { title: "无法连接电脑", hint: "请确认手机内嵌 Tailscale 已连接到电脑所在网络，且电脑端 bridge 正在运行。", ...(code ? { code } : {}) };
   }
   if (/pairing URI must use the dshmobile/i.test(message)) {
-    return { title: "不是 DSH Mobile 的配对二维码", hint: "二维码内容必须以 dshmobile://pair/v1 开头。", ...(code ? { code } : {}) };
+    return { title: "不是 DSH Mobile 的配对二维码", hint: "二维码内容必须以 dshmobile://pair/v2 开头。", ...(code ? { code } : {}) };
   }
   if (/pairing URI missing field/i.test(message)) {
     return { title: "二维码缺少必要字段", hint: "二维码可能不完整，请在电脑上重新生成。", ...(code ? { code } : {}) };
@@ -321,7 +321,7 @@ export function hostSummary(host: HostBinding, now: number): string {
   return parts.join(" · ");
 }
 
-/** WSS/relay display: drop credentials if any ever sneak into a URL. */
+/** WSS display: drop credentials if any ever sneak into a URL. */
 export function displayUrl(url: string): string {
   return redactSensitive(url.replace(/^([a-z]+:\/\/)[^@/]+@/i, "$1"));
 }
@@ -429,12 +429,8 @@ export function closeCodeMeaning(code: number | undefined): string {
       return "空闲超时";
     case 4009:
       return "电脑端重启";
-    case 4010:
-      return "等待授权同步";
     case 4011:
       return "被限速";
-    case 4012:
-      return "网关链路被拒绝";
     case 4013:
       return "要求 TLS";
     default:

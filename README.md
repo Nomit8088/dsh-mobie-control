@@ -1,6 +1,6 @@
 # Cetus / DSH Mobile
 
-原生 Android App、DSH 主机插件和自托管 Gateway 组成的远程控制系统。手机可管理电脑上的 DSH 会话、处理审批与提问，也可通过本地助手或配对电脑使用已授予的手机能力。
+原生 Android App 经内嵌 Tailscale 连接 DSH 主机插件的远程控制系统；独立 Gateway 只分发 APK。手机可管理电脑上的 DSH 会话、处理审批与提问，也可通过本地助手或配对电脑使用已授予的手机能力。
 
 本仓库采用 **monorepo、三个产品独立版本与发布**。根包仅管理工作区，共享协议为内部依赖。
 
@@ -9,20 +9,20 @@
 | 模块 | 源码与开发入口 | 当前源码版本 | Tag 规则 | 当前文档 |
 | --- | --- | --- | --- | --- |
 | DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.2.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
-| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.6.3 / Android versionCode 16 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
+| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.6.5 / Android versionCode 18 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
-表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 0.0.0。App 源码与当前分发均为 0.6.2 / versionCode 15：[下载 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-15.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版 0.6.1 / versionCode 14 仍可下载，0.6.0 / versionCode 13 保留为更早基线。bridge 源码仍为 0.2.0。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
+表中是当前源码版本，变更归档不表示 APK 已构建、上传、安装或 tag 已创建；三个产品独立递增，内部 protocol 包仍为 0.0.0。App 源码为 0.6.5 / versionCode 18，配套 bridge 源码 0.2.0（本版本必须同步重建并在电脑安装插件）：[下载 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-18.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版 0.6.4 / versionCode 17 仍可下载，更早 0.6.1 / versionCode 14 与 0.6.0 / versionCode 13 保留为历史基线。0.6.5 起业务仅经 App 内嵌 Tailscale 使用 `mobile/v2`，升级会清空旧电脑绑定与远端手机授权并要求重新配对；旧 APK 与旧 bridge 不再互通。内容见各模块变更记录。已有计划管理及可信插件交互按可选能力开放；真正计划暂停/恢复、立即运行及 CAS 删除还需[锁定 DSH 0.2.1-rc.2 的 Host 扩展](tools/host-extensions/schedule-v1/README.md)，运行中宿主尚未安装，新 APK 与设备链路另行验收。
 
 ## 架构
 
 ```text
-LAN：     App ── pinned HTTPS/WSS ── bridge ── DSH sessionController
-外网：    App ── Gateway ── bridge 的 outbound WSS ── DSH
+业务：    App ── 内嵌 Tailscale ── pinned HTTPS/WSS ── bridge ── DSH sessionController
+更新：    App ── 独立 HTTPS 更新源 ── APK Gateway
 手机能力：本地助手 / 远端 DSH ── 手机统一权限服务 ── Android 原生模块
 ```
 
-Gateway 使用 Node.js + SQLite。已实现可选 `e2ee/v1` 协商：双方支持时，hello 后业务帧端到端加密，Gateway 仍可见外层路由、长度和身份；任一方缺失则保持明文，协商失败关闭连接、不降级，边界见[安全模型](docs/shared/security.md#gateway-准入与吊销)，真实设备链路待验收。App 已有按电脑开启的首期系统通知与进程存活期后台连接；目标 ROM 待设备验收，厂商独立推送和超级岛仍列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
+Gateway 使用 Node.js + SQLite，仅保存分发身份、APK 激活账本与更新审计。业务认证为 bridge 本地 `host-local`；当前仅 `tailnet` 传输，不兼容旧 LAN/Gateway 业务连接。新端清除旧配对/远端来源授权并要求重扫，保留本地助手及 DSH 会话/项目。详见[安全模型](docs/shared/security.md)。App 已有按电脑开启的首期系统通知与进程存活期后台连接；目标 ROM 待设备验收，厂商独立推送和超级岛仍列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
 
 ## 开发与验证
 
@@ -65,7 +65,7 @@ pnpm release:prepare bridge
 
 - [文档中心](docs/README.md)：按 bridge / App / Gateway 分模块阅读。
 - [协议](docs/shared/protocol.md)、[安全与权限](docs/shared/security.md)、[DSH 实现事实](docs/shared/implementation-facts.md)：共享技术资料。
-- [Tailscale 多设备与隔离技术方案](docs/bridge/plans/tailscale-multi-device-isolation.md)：规划；账号/工作区隔离、远程 NAS 与 OpenFilm 可选扩展预留，尚未实施。
+- [Tailscale 多设备与隔离技术方案](docs/bridge/plans/tailscale-multi-device-isolation.md)：S1 开发改造待验收；S2 账号/工作区隔离、远程 NAS 与 OpenFilm 可选扩展预留，尚未实施。
 - [文档维护约定](docs/documentation.md)：有效文档、规划与归档的生命周期。
 - [历史资料](docs/archive/README.md)：旧设计、调研、阶段报告与交接记录；[迁移清单](docs/archive/catalog.json) 保留原路径。
 

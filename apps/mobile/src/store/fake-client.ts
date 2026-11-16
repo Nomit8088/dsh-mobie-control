@@ -1,6 +1,6 @@
 /**
  * Fake AppClient for store/UI unit tests and for local UI work before the real
- * mobile/v1 client is wired. It implements contracts/client.ts only; it never
+ * mobile/v2 client is wired. It implements contracts/client.ts only; it never
  * touches the network. The store treats it exactly like the real facade.
  *
  * Tests drive it through the `emit*` helpers (frames that a real bridge would
@@ -11,7 +11,6 @@ import type {
   ClientEvents,
   CreateSessionOptions,
   CreateSessionResult,
-  GatewayHostPresence,
   PairingApi,
   UploadAttachmentInput,
 } from "../contracts/client.ts";
@@ -79,8 +78,6 @@ export interface FakeClientOptions {
   failCreate?: Error;
   failWorkspaces?: Error;
   snapshots?: Record<string, SessionSnapshot>;
-  /** Stubbed Gateway presence results for C5 tests. */
-  gatewayPresence?: GatewayHostPresence[];
   /** When false the fake behaves like a host without a workspace controller. */
   workspaceCapability?: boolean;
   workspaces?: WorkspaceSummary[];
@@ -183,7 +180,6 @@ export interface FakeClient extends AppClient {
   setFailSendContent(error: Error | undefined): void;
   /** Flip the pending-inbox mutation failure (protocol §5.13 test paths). */
   setFailSessionQueue(error: Error | undefined): void;
-  setGatewayPresence(items: GatewayHostPresence[]): void;
   emitPhase(phase: ConnectionPhase): void;
   emitBye(frame: ByeFrame): void;
   emitEvent(sessionId: string, event: RawSessionEvent): void;
@@ -236,14 +232,14 @@ export function makeFakeHost(overrides: Partial<HostBinding> = {}): HostBinding 
     platform: overrides.platform ?? "windows",
     dshVersion: overrides.dshVersion ?? "0.2.1-rc.2",
     bridgeVersion: overrides.bridgeVersion ?? "0.1.0",
-    wsUrl: overrides.wsUrl ?? "wss://192.168.1.8:3780/mobile/v1",
+    wsUrl: overrides.wsUrl ?? "wss://100.64.0.8:3780/mobile/v2",
     tlsFp,
     hostPubKey,
     bindingId,
     role: "operator",
     authEpoch,
     certificate: {
-      v: "mobile/v1",
+      v: "mobile/v2",
       kind: "binding-certificate",
       hostId,
       hostName,
@@ -261,10 +257,7 @@ export function makeFakeHost(overrides: Partial<HostBinding> = {}): HostBinding 
     addedAt: overrides.addedAt ?? 1_760_000_000_000,
     lastSeenAt: overrides.lastSeenAt,
     lastUsedAt: overrides.lastUsedAt,
-    ...(overrides.gatewayUrl === undefined ? {} : { gatewayUrl: overrides.gatewayUrl }),
-    ...(overrides.gatewayPin === undefined ? {} : { gatewayPin: overrides.gatewayPin }),
     ...(overrides.hidden === undefined ? {} : { hidden: overrides.hidden }),
-    ...(overrides.preferredTransport === undefined ? {} : { preferredTransport: overrides.preferredTransport }),
   };
 }
 
@@ -349,7 +342,6 @@ export class FakeClientImpl implements FakeClient {
   private subCounter = 0;
   private createdCounter = 0;
   private lastSubId: string | null = null;
-  private gatewayPresence: GatewayHostPresence[];
 
   constructor(options: FakeClientOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -380,7 +372,6 @@ export class FakeClientImpl implements FakeClient {
       presets: [{ id: "default", label: "Default" }], permissions: [{ id: "ask", label: "Ask" }, { id: "auto", label: "Auto" }],
       canSelectModel: true, canSelectPreset: true, canSelectPermission: true, canManageWorkspaces: this.workspaceCapability,
     } : options.controlCatalog;
-    this.gatewayPresence = options.gatewayPresence ?? [];
   }
 
   get hosts(): HostBinding[] {
@@ -447,7 +438,7 @@ export class FakeClientImpl implements FakeClient {
     this.generation += 1;
     return {
       t: "hello_ok",
-      v: "mobile/v1",
+      v: "mobile/v2",
       hostBootId: "boot-1",
       generation: this.generation,
       host: {
@@ -462,7 +453,7 @@ export class FakeClientImpl implements FakeClient {
         role: "operator",
         authEpoch: host.authEpoch,
         certificateExpiresAt: host.certificate.expiresAt,
-        authMode: "lan-local",
+        authMode: "host-local",
       },
       caps: this.capabilities,
       limits: { ...FAKE_LIMITS },
@@ -1036,15 +1027,6 @@ export class FakeClientImpl implements FakeClient {
       ...this.sessionList,
     ];
     return { sessionId: newSessionId };
-  }
-
-  async refreshGatewayPresence(hosts: HostBinding[]): Promise<GatewayHostPresence[]> {
-    this.calls.push({ method: "refreshGatewayPresence", args: hosts.map((host) => host.hostId) });
-    return [...this.gatewayPresence];
-  }
-
-  setGatewayPresence(items: GatewayHostPresence[]): void {
-    this.gatewayPresence = items;
   }
 
   // -- test helpers -------------------------------------------------------

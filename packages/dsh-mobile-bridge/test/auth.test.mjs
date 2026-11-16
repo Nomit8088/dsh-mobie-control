@@ -5,7 +5,7 @@ import { checkConnectionAuthorization } from "../src/auth.ts";
 function data(overrides = {}) {
   const now = Date.now();
   return {
-    version: 1,
+    version: 2,
     host: { hostId: "h1", hostName: "t", publicKey: "pk", privateKey: "sk", createdAt: now },
     tls: { certPem: "c", keyPem: "k", spkiFingerprint: "fp", createdAt: now, hostName: "t" },
     devices: {
@@ -14,9 +14,9 @@ function data(overrides = {}) {
       ...(overrides.devices ?? {}),
     },
     bindings: {
-      b1: { bindingId: "b1", deviceId: "d1", hostId: "h1", role: "operator", authEpoch: 3, certificateExpiresAt: now + 100000, authMode: "lan-local", createdAt: now },
-      b2: { bindingId: "b2", deviceId: "d2", hostId: "h1", role: "operator", authEpoch: 1, certificateExpiresAt: now + 100000, authMode: "lan-local", createdAt: now },
-      bRevoked: { bindingId: "bRevoked", deviceId: "d1", hostId: "h1", role: "operator", authEpoch: 5, certificateExpiresAt: now + 100000, authMode: "lan-local", createdAt: now, revokedAt: now },
+      b1: { bindingId: "b1", deviceId: "d1", hostId: "h1", role: "operator", authEpoch: 3, certificateExpiresAt: now + 100000, authMode: "host-local", createdAt: now },
+      b2: { bindingId: "b2", deviceId: "d2", hostId: "h1", role: "operator", authEpoch: 1, certificateExpiresAt: now + 100000, authMode: "host-local", createdAt: now },
+      bRevoked: { bindingId: "bRevoked", deviceId: "d1", hostId: "h1", role: "operator", authEpoch: 5, certificateExpiresAt: now + 100000, authMode: "host-local", createdAt: now, revokedAt: now },
       ...(overrides.bindings ?? {}),
     },
     pairings: {},
@@ -45,6 +45,13 @@ test("epoch change after the connection authenticated is rejected with auth/epoc
   const result = checkConnectionAuthorization(data(), "b1", 2);
   assert.equal(result.ok, false);
   assert.equal(result.code, "auth/epoch-mismatch");
+});
+
+test("certificate expiry ends local authorization without a gateway lease", () => {
+  const state = data();
+  const expiry = state.bindings.b1.certificateExpiresAt;
+  assert.equal(checkConnectionAuthorization(state, "b1", 3, expiry - 1).ok, true);
+  assert.deepEqual(checkConnectionAuthorization(state, "b1", 3, expiry), { ok: false, code: "auth/certificate-expired" });
 });
 
 test("unknown binding and missing epoch are rejected", () => {

@@ -1,6 +1,6 @@
 import { nowMs, type SignedBindingCertificate, type Ed25519Identity } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
-export declare const STORE_VERSION = 1;
+export declare const STORE_VERSION = 2;
 export interface StoredHost {
     hostId: string;
     hostName: string;
@@ -25,7 +25,7 @@ export interface StoredBinding {
     role: "operator";
     authEpoch: number;
     certificateExpiresAt: number;
-    authMode: "lan-local";
+    authMode: "host-local";
     createdAt: number;
     revokedAt?: number;
 }
@@ -58,9 +58,8 @@ export interface StoreData {
      * DSH's own list is ordered by `updatedAt` and `WorkspaceView.sessionIds`
      * supplies membership rather than display order, so the phone's drag order has
      * no host-side home and lives here instead. Absent in stores written before
-     * this feature; readers treat a missing map as "no manual order anywhere" and
-     * `STORE_VERSION` is unchanged on purpose, so an older bridge can still read
-     * the file it never wrote.
+     * this feature; readers treat a missing map as "no manual order anywhere".
+     * Authorization generation resets preserve this user-owned data.
      */
     manualOrders?: Record<string, string[]>;
     /**
@@ -103,6 +102,7 @@ export declare class BridgeStore {
     /** Serialize one read-modify-write mutation and flush atomically. */
     mutate<T>(mutator: (data: StoreData) => T): Promise<T>;
     flush(): Promise<void>;
+    private writeData;
 }
 export declare function identityFromStored(host: StoredHost): Ed25519Identity;
 export declare function storedIdentity(publicKey: Uint8Array, privateKey: Uint8Array): {

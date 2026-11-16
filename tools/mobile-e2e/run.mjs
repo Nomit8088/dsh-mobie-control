@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * tools/mobile-e2e/run.mjs — P2 mobile/v1 e2e acceptance runner.
+ * tools/mobile-e2e/run.mjs — P2 mobile/v2 e2e acceptance runner.
  *
  * Runs scripted scenarios against REAL processes:
  *   - real `dsh --profile web` with the dsh-mobile-bridge plugin (own patch;
@@ -8,6 +8,8 @@
  *   - real bridge TLS/WSS + loopback admin API;
  *   - stage 2: the REAL App protocol client from apps/mobile/src/protocol.
  *
+ * Requires --tailnet-host <local Tailscale IP> or CETUS_TAILNET_HOST.
+ * Admin/DSH owner stay loopback; phone/emulator must use system Tailscale.
  * Usage (PowerShell, from the repo root):
  *   node tools/mobile-e2e/run.mjs                       # all available scenarios
  *   node tools/mobile-e2e/run.mjs --only smoke          # stage-1 process smoke
@@ -46,6 +48,7 @@ function numberFlag(name, fallback) {
 }
 
 const OPTIONS = {
+  tailnetHost: flagValue('--tailnet-host', process.env.CETUS_TAILNET_HOST),
   only: flagValue('--only', 'all'),
   stage: flagValue('--stage', 'all'),
   keep: argv.includes('--keep'),

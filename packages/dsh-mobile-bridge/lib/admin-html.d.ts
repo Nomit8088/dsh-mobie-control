@@ -55,7 +55,7 @@ export interface PairingPageData {
     hostName: string;
     hostId: string;
     tlsFp: string;
-    lanAddresses: string[];
+    tailnetAddresses: string[];
     currentIp: string;
     /** Admin bearer token; the page needs it for its own fetches. */
     adminToken?: string;

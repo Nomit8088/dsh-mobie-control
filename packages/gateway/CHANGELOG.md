@@ -4,20 +4,27 @@
 
 ## Unreleased
 
+### Gateway 缩减为 APK 分发服务
+
+- 公开服务仅保留 `/health`、签名 APK 清单和 GET/HEAD/单段 Range 下载；移除手机认证、主机登记、绑定/吊销、uplink/connect 中继及所有 WebSocket upgrade，旧路径返回 404。
+- 本机管理面保留现有 Bearer、updates 流式上传、签名/哈希校验、激活/停用/删除、发布账本及分发审计；health/status 改为分发状态，不再报告 relay 连接数。
+- CLI 仅保留 `start`、`status`、`audit`；删除旧凭据与登记/吊销命令、relay 配置/类型/导出及 WebSocket 依赖。
+- SQLite 启动迁移在事务内删除旧 hosts/devices/bindings/device_sessions/join_codes 表及身份审计/元数据，保留 Gateway ID、更新审计与 `update_releases` 的清单原始字节；失败回滚且重开幂等。
+- 启动仅清理数据根目录的 `worker.credential` 和同名 `.tmp`，不递归、不跟随符号链接；复用现有 `admin.token`、TLS 证书/私钥和 updates 文件。
+- 保留更新上传/激活/Range/签名回归，新增临时旧库迁移、事务回滚、凭据清理边界、TLS/admin 身份复用及旧 HTTP/WSS/CLI 拒绝测试；未执行生产迁移或部署。
+
 ### 仓库治理
 
-- 建立独立发布/版本检查入口；Gateway 握手统一使用与包版本一致的 `GATEWAY_VERSION`。
+- 建立独立发布/版本检查入口，保留与包版本一致的 `GATEWAY_VERSION`。
 - 按当前源码重建 lib，包含先前未同步的 relay 帧预算和背压产物；没有新增对应业务逻辑。
 - 当前运维说明明确凭据正常重启复用，以及 CLI 落库与管理 HTTP 在线断链的差异。
 
 ### 当前源码能力基线
 
-- 自托管 Node.js + SQLite 网关，公开 HTTPS/WSS 和独立本机管理监听器。
-- 主机登记与 uplink、手机认证与连接、多主机 presence、中继转发、心跳及断线处理。
-- 绑定授权同步、授权版本复查、设备/主机/绑定吊销、接入码核销和审计。
-- admin Bearer 与 worker credential 持久化，认证与公开更新接口限速。
+- 自托管 Node.js + SQLite APK 分发服务，公开 HTTPS 和独立本机管理监听器。
+- admin Bearer 与 TLS 身份持久化，公开更新接口独立限速。
 - 签名 APK 公开只读分发、单段 Range 下载，以及本机管理面的流式上传、哈希/清单检查、原子激活和发布账本。
-- 手机控制 v2 帧透传、大小预算与背压。
+- 分发状态、发布审计及旧中继数据库的事务迁移。
 - 建立模块 README、运维文档和独立变更记录。
 
 ### 历史依据

@@ -546,8 +546,6 @@ export class DeviceToolChannel {
         const authorization = this.authorize(connection);
         if (!authorization.ok)
             throw new BridgeError(authorization.code);
-        if (connection.authLeaseExpiresAt !== undefined && this.now() >= connection.authLeaseExpiresAt)
-            throw new BridgeError("auth/lease-expired");
         const requiredScope = spec.scopeFor(args);
         const grants = this.effectiveGrantsFor(connection);
         const covering = grants.filter((grant) => grant.toolId === spec.toolId && scopeCovers(grant.scope, requiredScope));
@@ -555,7 +553,7 @@ export class DeviceToolChannel {
             throw new BridgeError("device/scope-not-granted", undefined, { tool: spec.toolId, scope: requiredScope });
         }
         const callId = newCallId(this.now());
-        const deadlineMs = Math.min(MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS, connection.authLeaseExpiresAt === undefined ? MAX_DEADLINE_MS : Math.max(0, connection.authLeaseExpiresAt - this.now()));
+        const deadlineMs = Math.min(MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS);
         const requestId = newRequestId();
         const coveringScope = covering[0]?.scope;
         return await new Promise((resolve, reject) => {

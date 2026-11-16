@@ -141,8 +141,8 @@ test("dispatch advertises only actual host support and requires negotiated read 
   assert.equal((await h.rpc()).error.code, "session/attachment-unavailable");
 });
 
-test("dispatch rechecks binding, certificate, epoch, lease and generation before releasing asynchronous data", async () => {
-  for (const change of ["device", "closed", "certificate", "epoch", "revoked", "generation", "binding", "lease"]) {
+test("dispatch rechecks binding, certificate, epoch and generation before releasing asynchronous data", async () => {
+  for (const change of ["device", "closed", "certificate", "epoch", "revoked", "generation", "binding"]) {
     const h = rpcFixture(); const gate = deferred(); h.ctx.sessionController.attachment = () => gate.promise;
     const waiting = h.rpc();
     if (change === "device") h.connection.deviceId = "other";
@@ -152,7 +152,6 @@ test("dispatch rechecks binding, certificate, epoch, lease and generation before
     if (change === "revoked") h.bridge.store.current.bindings.b1.revokedAt = Date.now();
     if (change === "generation") h.connection.generation++;
     if (change === "binding") h.connection.bindingId = "foreign";
-    if (change === "lease") h.connection.authLeaseExpiresAt = Date.now() - 1;
     gate.resolve(image(32));
     const result = await waiting; assert.equal(result.ok, false, change); assert.equal(result.value, undefined);
   }

@@ -1,68 +1,50 @@
 # DSH Mobile Gateway 部署手册
 
-状态：当前部署操作参考，归属 Gateway；模块入口见[网关运维](../docs/gateway/operations.md)。§3.1 是原环境部署记录，其他机器应使用自己的路径与配置。
+状态：当前开发源码的 APK 分发部署参考；本轮未部署、重启或运行生产数据迁移。历史生产路径及中继排查事实见 §3.1 和历史章节，不能作为当前新版已上线的证据。模块接口与迁移定义以[网关运维](../docs/gateway/operations.md)为准。
 
-自托管 **Node.js + SQLite** Gateway：公网只开 **8443/tcp**（WSS/HTTPS）。
-管理面是 **loopback `127.0.0.1:8444` + 强制 Bearer**，fail-closed；公网 `:8443` **不再**提供 `/admin/*`。
+## 1. 网络与运行环境
 
-本轮**未做**：小米推送、真机 4G 验收。通道与安全加固已落地；经验项见 [`docs/archive/design/p3-selfhost-gateway.md`](../docs/archive/design/p3-selfhost-gateway.md) §14（仍全部 ⏳）。
+Gateway 为独立 Node.js + SQLite APK 服务，公开仅 HTTPS 8443 的 GET /health 与 GET/HEAD /v1/updates/apk/*；其他 HTTP 及所有 WS upgrade 返回 404。管理面默认 loopback 127.0.0.1:8444，全部 Bearer；防火墙与安全组只开放需要的 8443，不开放管理端口。业务连接经内嵌 tailnet 直接到 bridge，本服务无 join-code/uplink/connect/session/revoke 职责。
 
-要求：**Node.js ≥ 22.18**（直接跑 `src/cli.ts` 的类型剥离）。参考主机为 Ubuntu 24.04 + Node 22.23.1。
+推荐 Node.js 24，与仓库锁定 pnpm 配套；历史 Ubuntu/Node22 记录不等于新版全部环境验收。优先构建并部署编译产物，核对 protocol 的运行时包解析关系、绝对数据目录与实际启动命令。
 
----
+## 2. 数据保护与迁移
 
-## 1. 防火墙
+数据目录权限 0700，库、私钥和 token 按 0600/等效 ACL。保留 gateway.sqlite 与 WAL 一致备份、gateway.cert/key、admin.token 及 updates。公开 updates 目录仅存 APK/manifest，不存凭据。
 
-```bash
-sudo ufw allow 8443/tcp
-sudo ufw status
+新程序首次打开旧 SQLite 会事务删除 devices/hosts/bindings/device_sessions/join_codes、旧中继审计和额外 meta，保留 gateway_id、精确签名 manifest 的 update_releases 账本及更新审计，写入 distribution_schema=1。固定 worker.credential 与 worker.credential.tmp 普通文件会清理，不递归、不跟随软链；现有 TLS、管理 token 和更新产物不轮换。该不兼容迁移不提供旧业务恢复或授权导入；启动或 CLI 打开旧库前先备份一致数据库和发布文件。
+
+新启动仅在缺失/无效时生成 TLS/admin token，不生成 worker credential。SPKI 与 admin token 仍属敏感运维信息，避免公开日志。SQLite 正在运行时使用可靠在线备份或停服备份，不能只拷主库。
+
+## 3. systemd / Docker
+
+1. 从根目录安装 frozen lockfile、构建 protocol 和 Gateway，准备编译产物、protocol 包和运行依赖。
+2. 核对[systemd 模板](dsh-gateway.service)、[Dockerfile](Dockerfile)及 [Compose](docker-compose.yml)中的实际入口、工作目录、用户、公开 IP、挂载和依赖解析；本任务只改 README，不能据此假设部署资产已重建或新代码已运行。
+3. 迁移前停止旧实例或建立一致备份，再按目标环境的维护流程替换产物和启动；保持原 data-dir、TLS/admin/updates 路径，管理端口不对外映射。
+4. 实际部署后验证 health.service=apk-distribution、公开匿名清单/Range、管理 Bearer、旧 HTTP/全部 WS 为404，以及已有 manifest/APK 字节、SPKI 与管理凭据保持。没有部署时记录未执行。
+
+编译产物本地验证示例：
+
+```powershell
+pnpm build:gateway
+pnpm typecheck:gateway
+pnpm test:gateway
+node packages/gateway/lib/cli.js start --host 127.0.0.1 --port 8443 --data-dir .tmp/gateway-local
+node packages/gateway/lib/cli.js status --data-dir .tmp/gateway-local
+node packages/gateway/lib/cli.js audit --data-dir .tmp/gateway-local --limit 50
 ```
 
-不要放行 8444。云厂商安全组同样只开 8443。
+CLI 仅 start/status/audit/help；旧 join-code/revoke/业务 credential rotation 已删除。旧管理认证路由经过 Bearer 后404。更新公钥配置、APK 签名、上传/激活与 App 验签另验。
+## 4. 更新源、证书与验收
 
----
+更换公开 IP 时修改分发 URL 与实际证书参数，保留现有 TLS 材料即可保留 SPKI；App 独立更新配置须使用新 URL。轮换 TLS 身份时重新核实更新 pin，不通过业务 QR gu/gp 传播。bridge 本地业务配对、吊销与该服务无关。
 
-## 2. 数据目录（0700）
+生产升级分别验数据库迁移、已发布字节/签名/TLS/admin 保留、隧道上传及原子激活、匿名下载/Range、App 验签与系统安装。不要把 health、受控测试或旧中继记录写成真实手机连通。MiPush 等独立推送仍未开发；双手机、Clash、Mac、Wi-Fi/蜂窝和锁屏属于新版 tailnet 业务的独立现场验收。
 
-数据目录里同时有库、证书和密钥文件，必须 **0700**：
+## 历史说明
 
-| 文件 | 作用 | 权限 |
-|---|---|---|
-| `gateway.sqlite`（及 `-wal`/`-shm`） | 绑定 / session / 审计 | 0600 级 |
-| `gateway.cert` / `gateway.key` | 自签 TLS；SPKI pin 由此导出 | 私钥 0600 |
-| `admin.token` | loopback 管理面 Bearer | 0600 |
-| `worker.credential` | 电脑 uplink 共享密钥 | 0600 |
-
-```bash
-sudo install -d -m 0700 /var/lib/dsh-gateway
-# systemd 专用用户时：
-# sudo useradd --system --home-dir /var/lib/dsh-gateway --create-home --shell /usr/sbin/nologin dsh-gateway
-# sudo chown -R dsh-gateway:dsh-gateway /var/lib/dsh-gateway
-```
-
-首次 `start` 会在缺省时生成证书、admin token、worker credential，并在 stdout 打印：
-`gatewayId`、**SPKI pin**、**worker credential**、admin loopback URL、admin token。
-把 pin 与 worker credential 抄到安全位置；**不要**写进世界可读的日志归档。
-
----
-
-## 3. systemd
-
-1. 把仓库放到 `/opt/dsh-mobie-control`（或改 unit 里的路径）。
-2. 在 `packages/gateway` 装好依赖（仓库根目录 `pnpm install`，并 `pnpm --filter @dsh-mobile/protocol build`）。
-3. 编辑 [`dsh-gateway.service`](./dsh-gateway.service)：把 `--public-ip <SETME>` 换成公网 IPv4；需要时取消注释 `User=` / `Group=`。
-4. 安装并启动：
-
-```bash
-sudo cp deploy/dsh-gateway.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now dsh-gateway
-sudo journalctl -u dsh-gateway -e
-```
-
-确认监听 `0.0.0.0:8443`。Admin 只应出现在 `127.0.0.1:8444`。
-
-### 3.1 现有生产机的**实际**形态（与上面不同，以此为准）
+以下 §3.1 及公网中继排查保留原环境事实和当时接口，当前分发版禁止按其中步骤配置业务接入；worker credential、uplink 数量、旧路由与旧诊断均不再是新版接口。原生产服务是否升级必须实查，本轮没有连接或修改该机器。
+### 3.1 历史生产机形态（原中继版本记录）
 
 `114.132.184.78` 上的 `dsh-gateway` 不是按上面「源码目录 + `src/cli.ts`」跑的，而是**编译产物部署**：
 
@@ -80,139 +62,6 @@ sudo journalctl -u dsh-gateway -e
 
 > 正常重启会**复用有效的 `admin.token` 与 `worker.credential`**；缺失或格式无效时才生成。若主动轮换凭据，调用方需重新读取并同步更新配置。
 > 重启会中断现有连接；bridge 随后自动重连并重新同步。2026-10-22 原环境记录中 uplink 恢复为 2，不代表所有部署均能无中断恢复。
-
----
-
-## 4. Docker / Compose
-
-在**仓库根目录**：
-
-```bash
-# 先把 deploy/docker-compose.yml 里的 PUBLIC_IP 换成公网 IP
-docker compose -f deploy/docker-compose.yml up -d --build
-docker compose -f deploy/docker-compose.yml logs -f gateway
-```
-
-只映射 **8443**。容器内 admin 仍是 `127.0.0.1:8444`，不发布。运维走 CLI：
-
-```bash
-docker compose -f deploy/docker-compose.yml exec gateway \
-  node src/cli.ts join-code --purpose host-enroll --data-dir /var/lib/dsh-gateway
-```
-
----
-
-## 5. 生成接入码并把凭据写入 bridge
-
-一次性 host 注册码（默认 10 分钟、原子核销）：
-
-```bash
-# systemd
-cd /opt/dsh-mobie-control/packages/gateway
-node src/cli.ts join-code --purpose host-enroll --data-dir /var/lib/dsh-gateway
-
-# 或 loopback admin（必须带 Bearer；公网 8443 没有这条路径）
-curl -sS -H "Authorization: Bearer $(sudo cat /var/lib/dsh-gateway/admin.token)" \
-  -H "Content-Type: application/json" \
-  -d '{"purpose":"host-enroll"}' \
-  http://127.0.0.1:8444/admin/join-code
-```
-
-电脑上的 `dsh-mobile-bridge` 配置（Plugins / 配置页）：
-
-| 字段 | 值 |
-|---|---|
-| `gatewayEnabled` | `true` |
-| `gatewayUrl` | `wss://<公网IP>:8443` |
-| `gatewayPin` | start 打印的 SPKI pin（base64url） |
-| `gatewayWorkerCredential` | `worker.credential` 全文 |
-| `gatewayEnrollCode` | 上一步的一次性 host-enroll 码（**仅首次注册**） |
-
-规则：
-
-- `/v1/uplink` **必须**带 `workerCredential`。
-- **第一次**登记该 `hostId` 还要 `enrollCode`。
-- **已存在**的 host：公钥不匹配直接拒绝，**没有**轮换通道。要换钥就当新 host 重新 enroll。
-- 配对 QR 可带 `gu` / `gp`（Gateway URL + pin）；`host/info` 可带 `{gateway:{url,pin}}`。
-- ⚠️ **`gatewayWorkerCredential` 漏填不会报"缺配置"**：bridge 会照常启动 uplink，hello 帧带空字符串，
-  Gateway 因**字段存在性检查先于凭证比对**而回 `4003 malformed-hello`，客户端随后无限重连。
-  现在的 bridge 会在启动时直接点名缺失字段并拒绝发起连接；看到这条错误就补配置再重启 DSH。
-- ⚠️ 只填 `gatewayEnabled` 而不填 `gatewayUrl` / `gatewayPin` 时，uplink **不会启动**（同样会输出缺失清单）。
-
----
-
-## 6. 备份（三类分开）
-
-不要把下面三类打进同一个未加密包：
-
-1. **SQLite**：`gateway.sqlite`（备份时若进程在跑，一并拷 `-wal`/`-shm`，或先停服务）。
-2. **证书**：`gateway.cert` + `gateway.key`（单独加密存放）。
-3. **Token 文件**：`admin.token` + `worker.credential`（再单独存放）。
-
-建议：变更后立刻备份 + 每周；至少留 4 份；备份加密。恢复后绑定关系仍在（R9 的一部分），但：
-
-- 只恢复库、不恢复 worker credential → 电脑 uplink 会失败。
-- 只恢复库、不恢复证书 → pin 对不上，手机和电脑都连不上。
-
----
-
-## 7. 更换公网 IP
-
-寻址和身份是分开的：**换 IP 不等于换绑定**，但端点要改。
-
-1. 停 Gateway。
-2. 改 systemd `--public-ip` / Compose `PUBLIC_IP` / bridge 的 `gatewayUrl`。
-3. **不要**为了换 IP 而删证书。沿用现有 `gateway.cert`/`gateway.key` 则 **pin 不变**，手机不必因 pin 重配。
-   （身份靠 pin + `hostPubKey`，不靠主机名校验；新 IP 可以不在旧 SAN 里。）
-4. 启动 Gateway。电脑改 `gatewayUrl` 后会自动重连 uplink。
-5. 手机端更新 Gateway URL（新 QR 的 `gu`，或 `host/info.gateway.url`）。**不必重新扫绑定身份**，除非你同时轮换了证书。
-
-若旧 IP 已写进某处缓存，只改 URL，不要重新 enroll（已登记 host 再交 enroll 码也没用；pubkey 不匹配会被拒）。
-
----
-
-## 8. 证书轮换 = 重新 pin
-
-轮换 Gateway 证书会改变 SPKI，**所有**手机和电脑必须改 `gatewayPin` / QR `gp`。这和「换证要重配对」同类。
-
-默认**不要**自动轮换。若必须轮换：
-
-1. 停服务，移走 `gateway.cert` 与 `gateway.key`（保留备份）。
-2. 用正确的 `--public-ip` 启动，生成新证和新 pin。
-3. 把新 pin 写入每台电脑的 `gatewayPin`。
-4. 每台手机重新固定 pin（新 QR 或手填 `gp`）。旧 pin 会在 TLS 层失败，不会发设备身份帧。
-
----
-
-## 9. 吊销与审计
-
-立即切断存量中继（WS 4001）走**正在运行的进程**的 loopback admin：
-
-```bash
-curl -sS -H "Authorization: Bearer $(sudo cat /var/lib/dsh-gateway/admin.token)" \
-  -H "Content-Type: application/json" \
-  -d '{"bindingId":"<id>"}' \
-  http://127.0.0.1:8444/admin/revoke-binding
-```
-
-CLI `revoke` 只写 SQLite（另开一个 db 句柄），**不会**立刻关掉运行中进程的 socket。存量链路靠 `link/revalidate`（约 60s）或下一次握手失败收敛。要即时断流，用上面的 admin HTTP，或让电脑 `auth/sync` 带上 `revokedBindings`。
-
-```bash
-node src/cli.ts audit --data-dir /var/lib/dsh-gateway --limit 50
-# 或 GET http://127.0.0.1:8444/admin/audit  （同样要 Bearer）
-```
-
-启动时会按 30 天修剪审计。审计不记会话内容、token 明文、设备私钥。
-
-其它防护（已落地，无需另配）：`/v1/join`、`/v1/auth/challenge`、`/v1/auth/session` 每 IP 5 次/分钟；WS `maxPayload` 1 MiB；uplink 45s ping 超时回收；`link/revalidate` 每 60s。
-
----
-
-## 10. 还没做的
-
-- 小米推送（A2 / A8 / N2 / N4）未做。
-- App 经 Gateway 的**真机 4G**未验收；不要把进程级 R8-gw 说成真机外网通过。
-- 公网 RTT/丢包、与其它容器抢带宽等见设计文档 §14，全部 ⏳。
 
 ---
 
@@ -254,7 +103,7 @@ DSH Web 登录后可直接打开 `http://127.0.0.1:<dsh 端口>/mobile-bridge/in
 ```bash
 # systemd 形态（本手册 §3）：与库/证书同数据目录
 sudo install -d -m 0755 /var/lib/dsh-gateway/updates
-# 现网生产机形态（§3.1，编译产物部署）—— 以此为准
+# 原生产环境记录形态（§3.1，编译产物部署）—— 以此为准
 sudo install -d -m 0755 /opt/dsh-gateway/data/updates
 ```
 
@@ -263,7 +112,7 @@ sudo install -d -m 0755 /opt/dsh-gateway/data/updates
 | 部署形态 | 发布目录 |
 |---|---|
 | systemd（§3，`--data-dir /var/lib/dsh-gateway`） | `/var/lib/dsh-gateway/updates` |
-| **现网生产机** `114.132.184.78`（§3.1，`--data-dir /opt/dsh-gateway/data`） | `/opt/dsh-gateway/data/updates`（属主 `ubuntu`，免 sudo 可写） |
+| **原生产环境记录** `114.132.184.78`（§3.1，`--data-dir /opt/dsh-gateway/data`） | `/opt/dsh-gateway/data/updates`（属主 `ubuntu`，免 sudo 可写） |
 
 目录里只有两类文件：
 
@@ -278,14 +127,14 @@ sudo install -d -m 0755 /opt/dsh-gateway/data/updates
 ### 发布（在发布机上）
 
 ```powershell
-node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --version-name 0.2.0 --notes "…"
+node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --version-name <实际版本> --notes "…"
 ```
 
 产物在 `dist/updates/`（或 `--out`）：`dsh-mobile-<N>.apk` + `manifest`。
 
 **推荐路径：走 loopback 管理面（上传 → 校验 → 原子激活）**
 
-管理面只监听**服务器本机**的 `127.0.0.1:8444`（§1 不放行 8444），所以跨机发布要先开人工隧道
+管理面只监听**服务器本机**的 `127.0.0.1:8444`（不放行 8444），所以跨机发布要先开人工隧道
 （**没有**内置隧道，`ssh -L` 就是全部）：
 
 ```bash
@@ -337,7 +186,7 @@ Invoke-RestMethod -Method Post -Headers $h -InFile dist/updates/manifest `
 **应急/手工路径：`scp`（绕过全部校验）**
 
 ```bash
-# 现网生产机路径；systemd 形态换成 /var/lib/dsh-gateway/updates
+# 原生产环境记录路径；systemd 形态换成 /var/lib/dsh-gateway/updates
 scp dsh-mobile-<N>.apk  root@<gw>:/opt/dsh-gateway/data/updates/
 scp manifest            root@<gw>:/opt/dsh-gateway/data/updates/manifest
 ```
@@ -394,7 +243,7 @@ curl -sS -H "Authorization: Bearer $(sudo cat /opt/dsh-gateway/data/admin.token)
 需要当下确认某个产物的字节用 `GET /admin/updates/artifact?name=<name>`。
 
 审计事件：`update-staged` / `update-activated` / `update-deactivated` / `update-removed`；拒绝路径为
-`update-rejected`（`subject` 是上面的错误码）。用 `GET /admin/audit` 或 CLI `audit` 查看（§9）。
+`update-rejected`（`subject` 是上面的错误码）。用 `GET /admin/audit` 或 CLI `audit` 查看（当前 CLI audit）。
 完整端点/错误码语义见 [`docs/shared/protocol.md`](../docs/shared/protocol.md) §15.4。
 
 ### 验证

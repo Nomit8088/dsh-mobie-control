@@ -43,8 +43,8 @@ window.__ModuleLoader__.load({
     var inject = ["slots", "locale", "configForms"];
 
     var zh = {
-      summary: "局域网配对桥：手机 App 连本机 DSH 的端口与默认 Workspace。",
-      title: "DSH Mobile 局域网桥",
+      summary: "Tailscale 虚拟内网配对桥：手机 App 连本机 DSH 的端口与默认 Workspace。",
+      title: "DSH Mobile Tailscale 桥",
       intro: "手机 App 通过这里配置的端口直连本机 DSH。所有改动写入当前 profile，重启 DSH 后生效。",
       loading: "正在读取 Host 配置…",
       unavailable: "当前部署没有向浏览器开放该配置项。",
@@ -83,8 +83,8 @@ window.__ModuleLoader__.load({
     };
 
     var en = {
-      summary: "LAN bridge: the port the phone app uses to reach this DSH, plus its default workspace.",
-      title: "DSH Mobile LAN bridge",
+      summary: "Tailscale bridge: the port the phone app uses to reach this DSH, plus its default workspace.",
+      title: "DSH Mobile Tailscale bridge",
       intro: "The phone app connects directly to this DSH over the port configured here. Changes are written to the active profile and apply after a DSH restart.",
       loading: "Reading the Host configuration…",
       unavailable: "This deployment does not expose that configuration to the browser.",

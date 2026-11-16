@@ -16,6 +16,6 @@
 
 ## 实施规划
 
-- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](../bridge/plans/tailscale-multi-device-isolation.md)：规划；App 参与连接地址维护、账号与缓存分区、可选资料库路由及能力降级，详细 OpenFilm 页面与剪辑流程后续设计。
+- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](../bridge/plans/tailscale-multi-device-isolation.md)：规划；S1 tailnet-only 改造待验收，S2 App 参与账号与缓存分区、可选资料库路由及能力降级，详细 OpenFilm 页面与剪辑流程后续设计。
 
 原文件预览方案、手机能力方案和旧拟态视觉设计已进入[历史设计](../archive/design/README.md)。既往测试与构建数字按日期查[历史交接](../archive/handoff/README.md)，不替代新版本验收。

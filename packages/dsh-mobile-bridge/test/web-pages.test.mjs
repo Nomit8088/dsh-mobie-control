@@ -40,9 +40,9 @@ function fakeDeps(overrides = {}) {
       return {
         code: "482913",
         expiresAt: NOW + 60_000,
-        pairingUri: "dshmobile://pair?v=1&u=wss%3A%2F%2F192.168.1.9%3A3780%2Fmobile%2Fv1&fp=FP",
-        lanAddresses: ["192.168.1.9", "10.0.0.5"],
-        qr: { u: "wss://192.168.1.9:3780/mobile/v1", h: "h_host", hn: "Desk", fp: "FP" },
+        pairingUri: "dshmobile://pair/v2?v=2&u=wss%3A%2F%2F100.101.102.103%3A3780%2Fmobile%2Fv2&fp=FP",
+        tailnetAddresses: ["100.101.102.103", "100.101.102.104"],
+        qr: { u: "wss://100.101.102.103:3780/mobile/v2", h: "h_host", hn: "Desk", fp: "FP" },
       };
     },
     bindings: () => ({ hostId: "h_host", items: state.items }),
@@ -251,7 +251,7 @@ test("the pairing page renders the QR, the code, and the IP picker", async () =>
     assert.match(res.body, /id="qrcode"/);
     assert.match(res.body, /id="code-val">482913</);
     assert.match(res.body, /var QRCode;!function\(\)\{/, "the QR library is inlined, so the page works offline");
-    assert.match(res.body, /"192\.168\.1\.9"/, "the LAN address list reaches the page");
+    assert.match(res.body, /"100\.101\.102\.103"/, "the tailnet address reaches the page");
     assert.deepEqual(calls.pair, [undefined]);
   } finally {
     await app.close();
@@ -262,9 +262,9 @@ test("an ip override reaches the pairing manager", async () => {
   const { deps, calls } = fakeDeps();
   const app = await startPages({ deps });
   try {
-    const res = await get(app.base, WEB_PAGES_PATH + "/pair?ip=10.0.0.5");
+    const res = await get(app.base, WEB_PAGES_PATH + "/pair?ip=100.101.102.104");
     assert.equal(res.status, 200);
-    assert.deepEqual(calls.pair, ["10.0.0.5"]);
+    assert.deepEqual(calls.pair, ["100.101.102.104"]);
   } finally {
     await app.close();
   }
@@ -492,7 +492,7 @@ test("a page with neither links nor a token fails loudly instead of rendering a 
         hostName: "h",
         hostId: "h",
         tlsFp: "fp",
-        lanAddresses: [],
+        tailnetAddresses: [],
         currentIp: "127.0.0.1",
       }),
     /links or an adminToken/,

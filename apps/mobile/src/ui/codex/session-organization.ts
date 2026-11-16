@@ -187,7 +187,7 @@ export function isArchivedSession(session: Pick<SessionSummary, "archived">): bo
  * with the current mode, so a *successful* read never needs this. The reason it
  * exists anyway: a refresh that FAILS keeps the previous rows on screen (the
  * store deliberately does not blank the list on a transient network error), so
- * after switching 全部对话 → 隐藏已归档 on a flaky public relay the old rows —
+ * after switching 全部对话 → 隐藏已归档 on an unstable connection the old rows —
  * archived ones included — stay visible until some later read succeeds. Users
  * read that as "the filter is broken", which is exactly the reported symptom.
  *

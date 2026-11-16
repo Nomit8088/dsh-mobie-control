@@ -9,9 +9,23 @@
 | 产品版本 | 三个产品各自的 package.json；App 同步 app.json 与 fallback | 发布、tag、运行时展示 |
 | Android versionCode | App app.json | 安装升级顺序；每次新的 APK 发布单调递增 |
 | 共享包版本 | [protocol package](../../packages/mobile-protocol/package.json) | 内部 workspace 依赖，目前为 0.0.0，不作为三个产品的统一发布号 |
-| 线协议 / 扩展能力 | [协议常量](../../packages/mobile-protocol/src/constants.ts)及 [device-control 类型](../../packages/mobile-protocol/src/device-control.ts) | 握手协商 `mobile/v1`、可选 caps 与 `device-control/v2` |
+| 线协议 / 扩展能力 | [协议常量](../../packages/mobile-protocol/src/constants.ts)及 [device-control 类型](../../packages/mobile-protocol/src/device-control.ts) | 握手协商 `mobile/v2`、可选 caps 与 `device-control/v2` |
 
 产品 tag 指向整个仓库的精确 commit，因此同时固定该次发布使用的共享协议源码、lockfile 和构建脚本；不要求为内部 protocol 另外创建产品 tag。
+
+## mobile/v2 不兼容升级
+
+当前开发源码统一使用 `mobile/v2`、`tailnet`、`host-local`，只接受 `/mobile/v2` 与 `dshmobile://pair/v2?`，签名统一 `DSHMOBILE-*-V2`。拒绝旧协议、QR、绑定证书、gu/gp、公共/LAN 端点；不提供旧 Gateway 业务兼容、授权导入或回退。手机控制能力仍名为 `device-control/v2`，APK 清单仍为 `dshmobile/update-apk/v1`，两者不代表保留旧业务协议。
+
+bridge-state.json 升为 schema 2，清空旧 devices/bindings/pairings/deviceGrants，保留 host/tls/hostBootCount/manualOrders；成功写盘后再发布有效内存状态。App 在 client、控制服务和通知初始化前清除旧电脑、绑定、传输偏好、旧草稿/阅读位置、交付物缓存及远端来源手机授权，重新扫码建立信任。本地助手及本地来源的任务/资源/设置、模型账户和 DSH 会话/项目保留；新配对不自动重放旧未知操作。Gateway 迁移只保留分发身份/更新账本/更新审计及已有 TLS/admin/updates，删除旧认证表与 worker credential，详见[网关运维](../gateway/operations.md)。本次未操作线上或已安装手机的数据。
+
+App 新电脑、草稿和阅读位置使用 dsh-mobile/tailnet/v2/ 命名空间；control-authority/v2 的 schemaVersion=2 清除 host 来源和其授权/任务/请求/续接/操作/审计/租约，原生撤销远端 task。迁移标记最后提交，任一步失败中止启动并在下次重试，绝不导入未知效果或重放操作。
+
+APK 更新独立保存 HTTPS origin 与 43 位 base64url SPKI；仅从当前旧电脑或唯一合法旧源提取公开 origin/pin（wss 转 https），多源不猜，绝不迁移业务凭据。用户可在更新卡片独立填写，URL 不得有路径、query、fragment 或 userinfo。此例外仅保留分发配置，不恢复旧业务绑定。
+
+产品版本为 App 0.6.5 / vc18、bridge 0.2.0、Gateway/protocol 0.0.0；新 App 与 bridge 必须配套构建、升级并重新配对，历史 APK 与新版 bridge 不互通。0.6.5 已发布到更新通道但未安装，运行中 bridge/Gateway 与生产数据迁移未执行。S2 使用者账号与全业务权限隔离仍是规划。
+
+下文的可选能力缺失/旧新端降级只适用于同一业务 major 内的扩展，或明确日期的历史发布记录；不允许跨 mobile/v1/v2 连接。
 
 ## 宿主兼容
 
@@ -31,7 +45,7 @@ bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。已记录的事实基线为 `0.2.1-rc.
 
 ## 第三阶段计划管理与插件交互
 
-当前配套源码为 App `0.6.3` / Android versionCode `16`、bridge `0.2.0`，不据此声明发布、上传或安装。新增接口均为[可选能力](protocol.md#516-已有定时计划管理)：`schedule/read`、`schedule/history`、`schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` 与 `plugin/interactions/v1`。客户端只使用 challenge 提供、hello 请求且 hello_ok 接受的交集；缺能力时本地拒绝相应方法，不影响旧聊天，也不向旧 App 推送新帧。
+当前配套源码为 App `0.6.5` / Android versionCode `18`、bridge `0.2.0`；App 已构建并发布到更新通道，bridge 未替换运行中插件，手机未安装。新增接口均为[可选能力](protocol.md#516-已有定时计划管理)：`schedule/read`、`schedule/history`、`schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` 与 `plugin/interactions/v1`。客户端只使用 challenge 提供、hello 请求且 hello_ok 接受的交集；缺能力时本地拒绝相应方法，不影响旧聊天，也不向旧 App 推送新帧。
 
 未扩展的 DSH `0.2.1-rc.2` 可按实际方法提供计划列表/详情、投递历史及启用计划的完整记录 CAS 编辑；paused 状态、真正暂停/恢复、立即运行和带记录/状态 CAS 的删除需要[仓库 Host 扩展](../../tools/host-extensions/schedule-v1/README.md)。它锁定该实际版本及源哈希，不能推广为整个 engines 范围；目前只应用受控副本，运行中宿主未安装。bridge 不用旧删除接口或新建会话模拟缺失能力。扩展新增原 domain 持久字段，回滚需按工具说明成套恢复代码与数据，不能仅恢复旧代码或丢弃 unknown 去重账本。
 
@@ -55,12 +69,12 @@ bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。已记录的事实基线为 `0.2.1-rc.
 | --- | --- |
 | 仅 App UI、品牌或原生修复 | App 独立版本；App 类型/测试/JS导出，原生改动重建 APK 并做设备验证 |
 | 仅 DSH 宿主适配或插件配置 | bridge 独立版本；协议与bridge测试、构建、目标 DSH 联调 |
-| 仅网关运维或分发实现 | Gateway 独立版本；网关测试/构建，确认数据库和在线链接升级行为 |
+| 仅网关运维或分发实现 | Gateway 独立版本；网关测试/构建，确认分发数据库迁移与更新激活行为 |
 | 新增可选 RPC / 字段 | 更新共享协议；验证三端；消费者按 caps 开放；只给需要发布的产品升版本 |
 | 修改必需字段、现有语义或签名上下文 | 按破坏性变更处理；设计版本协商/迁移，再决定相关产品升级，不直接覆盖旧语义 |
 | Android 更新公钥 / APK 签名密钥 | 专门迁移计划；验证旧安装包、更新清单和系统覆盖安装兼容性 |
 
-保持 `workspace:*` 并不证明旧安装包兼容。共享协议变更后需同时跑 protocol、bridge、App、Gateway 测试，并以旧版本/新版本组合验证实际握手和降级。
+保持 `workspace:*` 并不证明旧安装包兼容。共享协议变更后需同时跑 protocol、bridge、App、Gateway 测试，并验证旧 major 明确拒绝、同 major 能力组合与可选降级。
 
 ## 构建与发布记录
 

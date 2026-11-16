@@ -262,7 +262,7 @@ export class OwnerEventClient {
     }, delay);
   }
 
-  /** Answer one forwarded event. HTTP ok only means the Gateway received the frame. */
+  /** Answer one forwarded event. HTTP ok only means the Host received the frame. */
   async respond(eventId: string, outcome: RemoteEventOutcome): Promise<{ ok: boolean; error?: unknown }> {
     const clientId = this.clientId;
     const cookie = this.cookie;

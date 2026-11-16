@@ -1,6 +1,6 @@
 # Bridge 文档
 
-Bridge 是加载到电脑 DSH 进程中的插件。App 通过 LAN 或 Gateway 将 `mobile/v1` 请求交给 bridge，由它调用宿主业务服务并返回事件、快照或操作结果。
+Bridge 是加载到电脑 DSH 进程中的插件。App 经内嵌 tailnet 将 `mobile/v2` 请求交给 bridge，由它调用宿主业务服务并返回事件、快照或操作结果。
 
 ## 阅读入口
 
@@ -18,7 +18,7 @@ Bridge 是加载到电脑 DSH 进程中的插件。App 通过 LAN 或 Gateway �
 | [src/bridge.ts](../../packages/dsh-mobile-bridge/src/bridge.ts) | 依赖组装、能力协商、请求白名单分发及生命周期 |
 | [src/sessions.ts](../../packages/dsh-mobile-bridge/src/sessions.ts) / [workspaces.ts](../../packages/dsh-mobile-bridge/src/workspaces.ts) | 宿主会话与工作区适配、订阅和分页 |
 | [src/owner-client.ts](../../packages/dsh-mobile-bridge/src/owner-client.ts) / [pending.ts](../../packages/dsh-mobile-bridge/src/pending.ts) | 内部 owner 事件客户端、审批/提问仲裁及结算 |
-| [src/transport.ts](../../packages/dsh-mobile-bridge/src/transport.ts) / [gateway-uplink.ts](../../packages/dsh-mobile-bridge/src/gateway-uplink.ts) | LAN 连接与 Gateway 虚拟连接，两者进入同一业务适配层 |
+| [src/transport.ts](../../packages/dsh-mobile-bridge/src/transport.ts) | tailnet TLS/WSS、握手准入与连接围栏 |
 | [src/pairing.ts](../../packages/dsh-mobile-bridge/src/pairing.ts) / [auth.ts](../../packages/dsh-mobile-bridge/src/auth.ts) | 配对、设备绑定与逐请求授权 |
 | [src/attachments.ts](../../packages/dsh-mobile-bridge/src/attachments.ts) / [files.ts](../../packages/dsh-mobile-bridge/src/files.ts) | 附件提交及宿主文件读取 |
 | [src/device-control.ts](../../packages/dsh-mobile-bridge/src/device-control.ts) | 手机控制 v2、Agent 来源/任务绑定和续接 |
@@ -32,6 +32,6 @@ Bridge 是加载到电脑 DSH 进程中的插件。App 通过 LAN 或 Gateway �
 
 ## 状态与历史
 
-当前源码版本 **0.2.0**；tag 采用 `bridge/v0.2.0` 的模块前缀约定，未据此声明已经发布。代码包含 LAN、公网 uplink、附件、文件预览和手机控制 v2。
+当前源码版本 **0.2.0**；tag 采用 `bridge/v0.2.0` 的模块前缀约定，未据此声明已经发布。代码包含 tailnet 本地鉴权、附件、文件预览和手机控制 v2；旧 LAN/中继/E2EE 已删除。配套 App 0.6.5 / vc18 已发布到更新通道，但本次 bridge 源码未构建发布，运行中电脑插件未替换或重启。
 
 历史测试与运行证据保存在[归档交接索引](../archive/handoff/README.md)。其中[手机控制 v2 记录](../archive/handoff/2026-10-27-phone-control-v2.md)明确区分了自动化、构建、SDK 原型与尚待真实设备完成的验收；部署及真机状态应以实际对应产物的记录为准。

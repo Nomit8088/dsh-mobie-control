@@ -1,6 +1,6 @@
 /**
- * P1 LAN pairing for the App client: QR/manual target parsing, the pinned HTTPS
- * `POST /mobile/v1/pair/claim` call and binding-certificate verification.
+ * Tailnet pairing for the App client: QR/manual target parsing, the pinned HTTPS
+ * `POST /mobile/v2/pair/claim` call and binding-certificate verification.
  *
  * References: docs/shared/protocol.md §2.1 (pinned TLS only), §3.2.1 (QR payload),
  * §3.2.2 (claim request/response), §3.2.3 (idempotent retries), §3.3.4 (signing
@@ -13,6 +13,7 @@
  */
 import {
   PAIRING_URI_PREFIX,
+  isTailnetHost,
   PROTOCOL_VERSION,
   normalizePairCode,
   pairClaimContext,
@@ -26,7 +27,6 @@ import { TlsPinMismatchError, TransportError, type PinnedTransport, type PinnedH
 import type { PairingApi, PairingOutcome, PairingTarget } from "../contracts/client.ts";
 import { PairingError } from "./errors.ts";
 import { formatHostFingerprint, isPublicKeyB64url, verifyBindingCertificate } from "./certificate.ts";
-import { normalizeGatewayWssUrl } from "./gateway-auth.ts";
 
 /** QR path: everything is present in the QR and validated strictly. */
 export interface PairingQrInput {
@@ -67,7 +67,7 @@ export interface ManualPairingTarget extends PairingTarget {
 /** Parsed+validated claim inputs (QR or manual). */
 export interface ResolvedPairingTarget {
   source: "qr" | "manual";
-  /** wss://<host>:<port>/mobile/v1 (as announced by the bridge). */
+  /** wss://<host>:<port>/mobile/v2 (as announced by the bridge). */
   wsUrl: string;
   /** Display form XXXX-XXXX (signing input per §14.1). */
   code: string;
@@ -76,10 +76,6 @@ export interface ResolvedPairingTarget {
   hostPubKey?: string;
   tlsFp?: string;
   expiresAt?: number;
-  /** Optional P3 Gateway WSS URL from QR `gu` (not the pairing wsUrl). */
-  gatewayUrl?: string;
-  /** Optional P3 Gateway SPKI pin from QR `gp`. */
-  gatewayPin?: string;
 }
 
 interface ClaimHostJson {
@@ -130,8 +126,8 @@ export function validatePairingWsUrl(wsUrl: string): string {
   if (url.protocol !== "wss:") {
     throw new PairingError("pairing/insecure-transport", "配对地址必须是 wss://（禁止明文 ws://）");
   }
-  if (url.pathname !== "/mobile/v1") {
-    throw new PairingError("pairing/ws-url-invalid", "配对地址路径必须是 /mobile/v1");
+  if (url.pathname !== "/mobile/v2") {
+    throw new PairingError("pairing/ws-url-invalid", "配对地址路径必须是 /mobile/v2");
   }
   if (url.username !== "" || url.password !== "") {
     throw new PairingError("pairing/ws-url-invalid", "配对地址不能包含用户名或密码");
@@ -139,15 +135,16 @@ export function validatePairingWsUrl(wsUrl: string): string {
   if (url.search !== "" || url.hash !== "") {
     throw new PairingError("pairing/ws-url-invalid", "配对地址不能包含查询参数或锚点");
   }
+  if (!isTailnetHost(url.hostname)) throw new PairingError("pairing/tailnet-required", "电脑地址必须属于 Tailscale 网络");
   return url.toString();
 }
 
-/** Derive the pinned HTTPS claim URL from the WSS URL (§3.2.2: wss -> https, /mobile/v1 -> /mobile/v1/pair/claim). */
+/** Derive the pinned HTTPS claim URL from the WSS URL (§3.2.2: wss -> https, /mobile/v2 -> /mobile/v2/pair/claim). */
 export function claimUrlFor(wsUrl: string): string {
   validatePairingWsUrl(wsUrl);
   const url = new URL(wsUrl);
   url.protocol = "https:";
-  url.pathname = "/mobile/v1/pair/claim";
+  url.pathname = "/mobile/v2/pair/claim";
   return url.toString();
 }
 
@@ -163,7 +160,7 @@ function validateHostId(hostId: string): string {
 }
 
 /**
- * Parse the strict QR form (`dshmobile://pair/v1?` with all §3.2.1 fields) and
+ * Parse the strict QR form (`dshmobile://pair/v2?` with all §3.2.1 fields) and
  * perform the local, network-free validations.
  */
 export function resolvePairingUri(uri: string): ResolvedPairingTarget {
@@ -173,8 +170,8 @@ export function resolvePairingUri(uri: string): ResolvedPairingTarget {
   } catch {
     throw new PairingError("pairing/uri-invalid", "配对 URI 不是合法 URL");
   }
-  if (url.protocol !== "dshmobile:" || url.host !== "pair" || url.pathname !== "/v1") {
-    throw new PairingError("pairing/uri-invalid", "配对 URI 必须是 dshmobile://pair/v1");
+  if (url.protocol !== "dshmobile:" || url.host !== "pair" || url.pathname !== "/v2" || url.hash !== "" || url.username !== "" || url.password !== "") {
+    throw new PairingError("pairing/uri-invalid", "配对 URI 必须是 dshmobile://pair/v2");
   }
   if (url.searchParams.get("manual") === "1") return resolveManualUri(url);
   let payload: PairingPayload;
@@ -187,7 +184,6 @@ export function resolvePairingUri(uri: string): ResolvedPairingTarget {
   if (payload.exp <= Date.now()) throw new PairingError("pairing/code-expired", "配对码已过期，请在电脑端重新生成");
   if (!isPublicKeyB64url(payload.hk)) throw new PairingError("pairing/host-key-invalid", "主机公钥格式无效");
   if (!isPublicKeyB64url(payload.fp)) throw new PairingError("pairing/tls-fingerprint-invalid", "TLS 指纹格式无效");
-  const gateway = resolveGatewayFields(payload.gu, payload.gp);
   return {
     source: "qr",
     wsUrl,
@@ -197,22 +193,17 @@ export function resolvePairingUri(uri: string): ResolvedPairingTarget {
     hostPubKey: payload.hk,
     tlsFp: payload.fp,
     expiresAt: payload.exp,
-    ...gateway,
   };
-}
-
-function resolveGatewayFields(gu: string | undefined, gp: string | undefined): { gatewayUrl?: string; gatewayPin?: string } {
-  if (!isNonEmptyString(gu) || !isNonEmptyString(gp)) return {};
-  if (!isPublicKeyB64url(gp)) return {};
-  try {
-    return { gatewayUrl: normalizeGatewayWssUrl(gu), gatewayPin: gp };
-  } catch {
-    return {};
-  }
 }
 
 function resolveManualUri(url: URL): ResolvedPairingTarget {
   const params = url.searchParams;
+  const fields = new Set(["v", "manual", "u", "c", "h", "hk", "fp", "hn"]);
+  for (const key of params.keys()) {
+    if (!fields.has(key) || params.getAll(key).length !== 1) {
+      throw new PairingError("pairing/uri-invalid", "手填配对包含不支持或重复的字段");
+    }
+  }
   const version = params.get("v");
   if (version !== PROTOCOL_VERSION) throw new PairingError("pairing/version-unsupported", "配对 URI 协议版本不受支持");
   const wsUrlRaw = params.get("u");
@@ -490,8 +481,6 @@ async function claimResolved(
     addedAt: now,
     lastSeenAt: now,
     lastUsedAt: now,
-    ...(resolved.gatewayUrl === undefined ? {} : { gatewayUrl: resolved.gatewayUrl }),
-    ...(resolved.gatewayPin === undefined ? {} : { gatewayPin: resolved.gatewayPin }),
   };
   return {
     host,

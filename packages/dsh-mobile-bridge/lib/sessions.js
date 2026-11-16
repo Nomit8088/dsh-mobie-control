@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, e2eePlaintextBudget, } from "@dsh-mobile/protocol";
+import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
 function requestSignal(ms) {
     return AbortSignal.timeout(ms);
 }
@@ -147,7 +147,7 @@ function asDetails(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
 }
 /**
- * Map one host SessionSummary row to the mobile/v1 projection. Only the title
+ * Map one host SessionSummary row to the mobile/v2 projection. Only the title
  * is kept from the official projection block: the full projection hints make a
  * 70-session list exceed the 1 MiB bridge->mobile frame budget.
  */
@@ -512,12 +512,11 @@ export class SessionService {
     /**
      * Byte budget for any bridge→phone payload that must stay inside one frame.
      *
-     * Reserve the seal envelope, AEAD tag and base64 expansion even for peers
-     * without E2EE, then leave room for response/id overhead.
+     * Leave room for the response envelope and request id overhead.
      */
     get frameBudgetBytes() {
         const limit = this.options.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;
-        return Math.floor(e2eePlaintextBudget(limit) * 0.95);
+        return Math.floor(limit * 0.95);
     }
     /**
      * Byte budget for the OPENING `session/subscribe` snapshot.
@@ -529,7 +528,7 @@ export class SessionService {
      *    opening a session responsive on a slow link: a 50-message window reaches
      *    ~1 MiB for a real conversation (see the bridge log "trimmed to 247/264
      *    records (994836B)"), and moving/parsing that on every open is felt as
-     *    several seconds of "nothing happened" on cellular or through the relay.
+     *    several seconds of "nothing happened" on cellular.
      *    The erased prefix stays reachable through `session/history`, which the
      *    phone already calls when the user scrolls up.
      */

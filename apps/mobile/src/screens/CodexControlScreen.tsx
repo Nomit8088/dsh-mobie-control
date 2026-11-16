@@ -909,7 +909,7 @@ export function CodexControlScreen() {
                 onPress={() => void (connectionHold === "stop" ? disconnect() : connectCurrentHost())}
               />
             )}
-            <Hint>请确认电脑上的 DSH 与桥接插件已启动，且电脑地址（局域网或 Tailscale）或网关中继可访问。</Hint>
+            <Hint>请确认电脑上的 DSH 与桥接插件已启动，且手机内嵌 Tailscale 已连接到电脑所在网络。</Hint>
           </View>
         ) : null}
       </ScrollView>
@@ -1067,7 +1067,7 @@ export function CodexControlScreen() {
               key={row.binding.hostId}
               icon={<LaptopIcon size={17} color={colors.textSecondary} />}
               title={row.binding.hostName}
-              note={row.revoked ? "授权已吊销" : isCurrent ? phaseLabel(phase) : row.online ? "在线（网关）" : "未连接"}
+              note={row.revoked ? "授权已吊销" : isCurrent ? phaseLabel(phase) : row.online ? "已连接" : "未连接"}
               selected={isCurrent}
               onPress={() => {
                 setDrawerOpen(false);

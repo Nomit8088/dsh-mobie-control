@@ -218,8 +218,8 @@ export function renderPairingHtml(data) {
         <div class="status-text"><span id="timer-text">有效时间剩余: 60秒</span><button class="btn" id="btn-refresh" onclick="refreshPairing()" style="padding: 4px 10px; font-size: 12px;">🔄 刷新配对码</button></div>
         <div class="timer-bar-wrap"><div class="timer-bar" id="timer-bar"></div></div>
       </div>
-      <div class="ip-picker"><label for="ip-select" style="color: var(--text-muted); white-space: nowrap;">电脑局域网 IP:</label><select id="ip-select" onchange="onIpChange(this.value)"></select></div>
-      <div class="steps"><ol><li>手机与电脑连接到<strong>同一 Wi-Fi 或局域网</strong></li><li>打开手机 App，点击主界面的<strong>「扫码配对」</strong></li><li>对准上方二维码扫码，手机会自动完成硬件证书安全绑定</li></ol></div>
+      <div class="ip-picker"><label for="ip-select" style="color: var(--text-muted); white-space: nowrap;">电脑 Tailscale IP:</label><select id="ip-select" onchange="onIpChange(this.value)"></select></div>
+      <div class="steps"><ol><li>手机与电脑连接到<strong>同一 Tailscale 虚拟内网</strong></li><li>打开手机 App，点击主界面的<strong>「扫码配对」</strong></li><li>对准上方二维码扫码，手机会自动完成硬件证书安全绑定</li></ol></div>
       <details><summary>⚙️ 高级连接参数与手动填报信息</summary>
         <div class="raw-info">
           <div><strong>电脑端名称:</strong> ${escapeHtml(data.hostName)} (${escapeHtml(data.hostId.slice(0, 10))}...)</div>
@@ -263,7 +263,7 @@ export function renderPairingHtml(data) {
     }
     function updateIpOptions() {
       const sel = document.getElementById("ip-select"); sel.innerHTML = "";
-      const ips = state.lanAddresses && state.lanAddresses.length ? state.lanAddresses : [state.currentIp];
+      const ips = state.tailnetAddresses && state.tailnetAddresses.length ? state.tailnetAddresses : [state.currentIp];
       ips.forEach(ip => {
         const opt = document.createElement("option"); opt.value = ip; opt.textContent = ip + (ip === state.currentIp ? " (推荐)" : "");
         if (ip === state.currentIp) opt.selected = true; sel.appendChild(opt);

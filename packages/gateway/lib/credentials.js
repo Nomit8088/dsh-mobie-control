@@ -1,13 +1,8 @@
-/**
- * Gateway operator secrets: admin token (loopback management) and worker
- * credential (uplink enroll). Same persistence model as the bridge admin token:
- * 32 random bytes, base64url, 0600 file next to the SQLite database.
- */
+/** Loopback admin token: 32 random bytes, base64url, 0600 next to SQLite. */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 export const ADMIN_TOKEN_FILE = "admin.token";
-export const WORKER_CREDENTIAL_FILE = "worker.credential";
 export function generateSecret() {
     return randomBytes(32).toString("base64url");
 }
@@ -52,6 +47,25 @@ async function loadOrCreateSecret(dataDir, fileName) {
 export function loadOrCreateAdminToken(dataDir) {
     return loadOrCreateSecret(dataDir, ADMIN_TOKEN_FILE);
 }
-export function loadOrCreateWorkerCredential(dataDir) {
-    return loadOrCreateSecret(dataDir, WORKER_CREDENTIAL_FILE);
+/** Remove only retired credential entries directly under the configured data root.
+ * lstat + unlink never follows a symlink or recursively removes a directory.
+ */
+export async function removeLegacyWorkerCredential(dataDir) {
+    if (dataDir === ":memory:")
+        return;
+    const root = resolve(dataDir);
+    for (const name of ["worker.credential", "worker.credential.tmp"]) {
+        const path = join(root, name);
+        try {
+            const info = await lstat(path);
+            if (!info.isFile() && !info.isSymbolicLink()) {
+                throw new Error(`legacy-worker-credential-not-file: ${path}`);
+            }
+            await unlink(path);
+        }
+        catch (error) {
+            if (error.code !== "ENOENT")
+                throw error;
+        }
+    }
 }

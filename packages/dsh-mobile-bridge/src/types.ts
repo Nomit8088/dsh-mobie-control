@@ -3,7 +3,7 @@ export const BRIDGE_VERSION = "0.2.0";
 export const PLUGIN_NAME = "dsh-mobile-bridge";
 
 export interface BridgeConfig {
-  /** Concrete local address to bind; defaults to the first non-internal IPv4. */
+  /** Concrete local address to bind; defaults to a local Tailscale IP. */
   host?: string;
   /** TLS listener port (default 3780). */
   port?: number;
@@ -52,16 +52,6 @@ export interface BridgeConfig {
    * regardless.
    */
   deviceWriteEnabled?: boolean;
-  /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443) */
-  gatewayUrl?: string;
-  /** P3 self-hosted Gateway SPKI pin (base64url) */
-  gatewayPin?: string;
-  /** Gateway worker credential */
-  gatewayWorkerCredential?: string;
-  /** One-time host-enroll join code (consumed on first successful uplink). */
-  gatewayEnrollCode?: string;
-  /** Enable outbound Gateway uplink connection */
-  gatewayEnabled?: boolean;
 }
 
 export interface TlsMaterial {

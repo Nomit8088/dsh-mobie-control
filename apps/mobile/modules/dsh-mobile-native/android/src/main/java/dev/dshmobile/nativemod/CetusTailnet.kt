@@ -21,12 +21,16 @@ internal class CetusTailnet private constructor(context: Context) {
   private val monitor = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "cetus-tailnet-status").apply { isDaemon = true }
   }
-  @Volatile private var enabled = runCatching {
-    preference.openRead().use { JSONObject(it.readBytes().toString(Charsets.UTF_8)).optBoolean("enabled", false) }
-  }.getOrDefault(false)
+  private val recovery = runCatching {
+    preference.openRead().use {
+      val saved = JSONObject(it.readBytes().toString(Charsets.UTF_8))
+      TailnetRecoveryState(saved.optBoolean("enabled", false), saved.optBoolean("active", false), saved.optInt("format") == 2)
+    }
+  }.getOrDefault(TailnetRecoveryState(false, false, true))
+  @Volatile private var enabled = recovery.resume
   private var node: Node? = null
   private var generation = 0L
-  private var state = "stopped"
+  private var state = if (recovery.interrupted) "error" else "stopped"
   private var authUrl: String? = null
 
   init {
@@ -65,10 +69,10 @@ internal class CetusTailnet private constructor(context: Context) {
     }
   }
 
-  private fun persistMode(value: Boolean) {
+  private fun persistMode(value: Boolean, active: Boolean = false) {
     val stream = preference.startWrite()
     try {
-      stream.write(JSONObject().put("enabled", value).toString().toByteArray(Charsets.UTF_8))
+      stream.write(JSONObject().put("format", 2).put("enabled", value).put("active", active).toString().toByteArray(Charsets.UTF_8))
       preference.finishWrite(stream)
     } catch (error: Throwable) {
       preference.failWrite(stream)
@@ -89,15 +93,23 @@ internal class CetusTailnet private constructor(context: Context) {
     authUrl = null
     invalidateLocked()
     try {
+      // A fatal Go/JNI abort cannot be caught by Kotlin. Persist BEFORE touching the SDK;
+      // a subsequent process must stay usable instead of repeating the same native start.
+      synchronized(intents) {
+        if (intents.paused || !enabled) throw IllegalStateException("tailnet_paused")
+        persistMode(true, active = true)
+      }
       // Android >= 30 cannot expose interfaces through Go's net.Interfaces.
       networkFeed.start()
       val created = Tailnet.newNode(root.absolutePath, "cetus-android")
       created.start()
       node = created
     } catch (_: Throwable) {
+      enabled = false
+      synchronized(intents) { intents.issue(true); runCatching { persistMode(false) } }
       networkFeed.close()
       state = "error"
-      throw PinnedTransportException("ERR_TAILNET_START", "内置网络启动失败，请重试")
+      throw PinnedTransportException("ERR_TAILNET_START", "内置网络启动失败，已停止自动重试")
     }
   }
 
@@ -132,7 +144,7 @@ internal class CetusTailnet private constructor(context: Context) {
 
   private fun enableModeLocked(ticket: Long): Boolean = synchronized(intents) {
     if (!intents.latest(ticket)) return@synchronized false
-    persistMode(true)
+    persistMode(true, active = node != null)
     intents.resume(ticket)
   }
 

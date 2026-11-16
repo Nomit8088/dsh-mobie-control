@@ -1,6 +1,8 @@
 # tools/mobile-spikes — P2 技术 spike 证据（Node 侧 + 真实 Hermes）
 
-P2 spike（docs/archive/reports/p2-spikes.md 的证据目录）。**只读证据/实验脚本，不参与 App 构建**，不进 bundle、不新增仓库依赖。
+P2 spike（docs/archive/reports/p2-spikes.md 的证据目录）。**历史证据/独立实验脚本，不参与 App 构建**，不进 bundle、不新增仓库依赖。
+
+当前脚本已迁移到 `mobile/v2` 与 V2 签名上下文。TLS 实验要求系统 Tailscale 已登录，并通过 `--tailnet-host <本机Tailscale IP>` 或 `CETUS_TAILNET_HOST` 指定本机业务监听地址；不会回退 loopback/LAN，证书 SAN 只包含该地址。实验会真实监听/发包，必须在获准的联调环境运行。`out/*.json` 与下方 2026-10 结论保留为原版本历史证据，本轮未重跑，不表示 tailnet/mobile-v2 已验收。
 
 | 路径 | 作用 | 运行命令（仓库根目录） |
 |---|---|---|

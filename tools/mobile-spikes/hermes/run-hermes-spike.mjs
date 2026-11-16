@@ -99,15 +99,15 @@ const nonceB64url = b64url(Buffer.from('00112233445566778899aabbccddeeff00112233
 const pairCode = 'K7Q2-M4XZ';
 const bindingId = 'b_' + '0123456789abcdef0123456789abcdef';
 const authEpoch = 1;
-const transportKind = 'lan';
+const transportKind = 'tailnet';
 const tlsFp = b64url(crypto.createHash('sha256').update('lab-tls-spki').digest());
 
-const pairClaimContext = 'DSHMOBILE-PAIR-CLAIM-V1\n' + pairCode + '\n' + hostId + '\n' + deviceId;
+const pairClaimContext = 'DSHMOBILE-PAIR-CLAIM-V2\n' + pairCode + '\n' + hostId + '\n' + deviceId;
 const authContext =
-  'DSHMOBILE-AUTH-V1\n' + nonceB64url + '\n' + hostId + '\n' + deviceId + '\n' + bindingId + '\n' + String(authEpoch);
-const hostProofContext = 'DSHMOBILE-HOST-PROOF-V1\n' + nonceB64url + '\n' + hostId + '\n' + transportKind;
+  'DSHMOBILE-AUTH-V2\n' + nonceB64url + '\n' + hostId + '\n' + deviceId + '\n' + bindingId + '\n' + String(authEpoch);
+const hostProofContext = 'DSHMOBILE-HOST-PROOF-V2\n' + nonceB64url + '\n' + hostId + '\n' + transportKind;
 const certBody = {
-  v: 'mobile/v1',
+  v: 'mobile/v2',
   kind: 'binding-certificate',
   hostId,
   hostName: '书房 PC',
@@ -122,7 +122,7 @@ const certBody = {
   expiresAt: 1775520000000,
 };
 const certBodyJson = JSON.stringify(certBody); // fixed insertion order, no whitespace (protocol §3.2.2)
-const certContext = 'DSHMOBILE-CERT-V1\n' + certBodyJson;
+const certContext = 'DSHMOBILE-CERT-V2\n' + certBodyJson;
 
 const fixture = {
   seeds,

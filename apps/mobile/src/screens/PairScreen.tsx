@@ -92,7 +92,7 @@ export function PairScreen() {
           <Text style={textStyle(tokens, "sm", { color: tokens.colors.textMuted, textAlign: "center" })}>
             正在通过固定的 TLS 证书连接「{pairing.draft.hostName}」，提交设备公钥并校验主机签名证书。
           </Text>
-          <NeuHintText>配对过程中请确保手机可访问电脑地址（局域网或 Tailscale）。</NeuHintText>
+          <NeuHintText>配对过程中请确保手机内嵌 Tailscale 已连接到电脑所在网络。</NeuHintText>
         </NeuCard>
       ) : pairing.phase === "error" && pairing.error !== undefined ? (
         <NeuCard spec="inset-sm" style={{ gap: tokens.space.x3 }}>
@@ -137,11 +137,11 @@ export function PairScreen() {
                   value={pastedUri}
                   onChangeText={(text) => {
                     setPastedUri(text);
-                    if (text.trim().startsWith("dshmobile://pair/v1")) {
+                    if (text.trim().startsWith("dshmobile://pair/v2")) {
                       void scanPairingPayload(text.trim());
                     }
                   }}
-                  placeholder="在此粘贴 dshmobile://pair/v1?... 链接"
+                  placeholder="在此粘贴 dshmobile://pair/v2?... 链接"
                   autoCapitalize="none"
                   autoCorrect={false}
                   accessibilityLabel="粘贴配对链接"
@@ -203,11 +203,11 @@ export function PairScreen() {
                   value={pastedUri}
                   onChangeText={(text) => {
                     setPastedUri(text);
-                    if (text.trim().startsWith("dshmobile://pair/v1")) {
+                    if (text.trim().startsWith("dshmobile://pair/v2")) {
                       void scanPairingPayload(text.trim());
                     }
                   }}
-                  placeholder="在此粘贴 dshmobile://pair/v1?... 链接"
+                  placeholder="在此粘贴 dshmobile://pair/v2?... 链接"
                   autoCapitalize="none"
                   autoCorrect={false}
                   accessibilityLabel="粘贴配对链接"
@@ -237,13 +237,13 @@ export function PairScreen() {
                 label="电脑地址"
                 value={manual.wsUrl}
                 onChangeText={(text) => {
-                  if (text.trim().startsWith("dshmobile://pair/v1")) {
+                  if (text.trim().startsWith("dshmobile://pair/v2")) {
                     void scanPairingPayload(text.trim());
                     return;
                   }
                   setManual((current) => ({ ...current, wsUrl: text }));
                 }}
-                placeholder="wss://192.168.1.8:3780/mobile/v1"
+                placeholder="wss://100.64.0.8:3780/mobile/v2"
                 autoCapitalize="none"
                 autoCorrect={false}
                 keyboardType="url"

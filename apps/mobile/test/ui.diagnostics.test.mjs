@@ -98,14 +98,14 @@ test("preview shows the bounded summary and saving requires a separate explicit 
 
 test("connection preview labels measured path, timings and system network as a collection snapshot", async t => {
   const measured = { ...preview, summary: { ...preview.summary,
-    connection: { transport: "relay", connectDurationMs: 0, roundTripMs: 35, fallbackReason: "lan_timeout" },
+    connection: { transport: "tailnet", connectDurationMs: 0, roundTripMs: 35 },
     network: { networkAvailable: true, networkBlocked: false } } };
   const r = fixture(t, fake({ async collect() { return measured; } })); await r.settle();
   r.button("生成诊断预览").props.onPress(); await r.settle();
-  assert.match(r.text(), /采集时连接路径：网关中继/);
+  assert.match(r.text(), /采集时连接路径：Tailscale/);
   assert.match(r.text(), /连接耗时：0 ms/);
   assert.match(r.text(), /心跳往返：35 ms/);
-  assert.match(r.text(), /回退原因：主机连接超时/);
+  assert.doesNotMatch(r.text(), /回退原因|网关中继/);
   assert.match(r.text(), /系统网络可用：是/);
   assert.match(r.text(), /系统阻断本应用网络：否/);
   assert.match(r.text(), /生成预览时的快照/);

@@ -15,7 +15,6 @@ import {
   decodeBase64Url,
   describeUpdateRefusal,
   downloadMatchesManifest,
-  gatewayHttpsOrigin,
   describeUpdateStatus,
   updateActionKind,
   updateActionLabel,
@@ -75,14 +74,11 @@ test("artifactFileName takes only the last segment and refuses anything else", (
   }
 });
 
-test("artifactUrl resolves against the pinned gateway origin", () => {
-  assert.equal(
-    artifactUrl("wss://114.132.184.78:8443", "/v1/updates/apk/x.apk"),
-    "https://114.132.184.78:8443/v1/updates/apk/x.apk",
-  );
-  // A trailing path on the gateway URL must not leak into the artifact URL.
-  assert.equal(gatewayHttpsOrigin("wss://gw.example:8443/"), "https://gw.example:8443");
-  assert.throws(() => gatewayHttpsOrigin("https://gw.example"), /无效/);
+test("artifactUrl resolves only against the independent pinned HTTPS origin", () => {
+  assert.equal(artifactUrl("https://updates.example:8443", "/v1/updates/apk/x.apk"), "https://updates.example:8443/v1/updates/apk/x.apk");
+  assert.throws(() => artifactUrl("wss://updates.example", "/v1/updates/apk/x.apk"), /无效/);
+  assert.throws(() => artifactUrl("https://updates.example/path", "/v1/updates/apk/x.apk"), /无效/);
+  assert.throws(() => artifactUrl("https://updates.example", "//evil.example/x.apk"), /无效/);
 });
 
 test("downloadMatchesManifest rejects a swapped or truncated file", () => {

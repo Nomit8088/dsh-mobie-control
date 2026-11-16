@@ -179,10 +179,6 @@ export class DeviceControlChannel {
             this.disconnect(connection.id);
             throw new BridgeError(decision.code);
         }
-        if (connection.authLeaseExpiresAt !== undefined && connection.authLeaseExpiresAt <= this.now()) {
-            this.disconnect(connection.id);
-            throw new BridgeError("auth/lease-expired");
-        }
     }
     assertOwner(state) {
         if (!this.owners.isCurrent(state))
@@ -597,7 +593,7 @@ export class DeviceControlChannel {
             const abort = () => finish(new BridgeError("device/cancelled"));
             const finish = (error) => { const call = this.pending.get(id); if (!call)
                 return; this.pending.delete(id); call.cleanup(); reject(error); };
-            const timer = setTimeout(() => finish(new BridgeError("device/timeout", "Phone RPC timed out; query operation status before retrying an effect")), Math.min(10_000, connection.authLeaseExpiresAt === undefined ? 10_000 : Math.max(1, connection.authLeaseExpiresAt - this.now())));
+            const timer = setTimeout(() => finish(new BridgeError("device/timeout", "Phone RPC timed out; query operation status before retrying an effect")), 10_000);
             const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
             this.pending.set(id, { connectionId: connection.id, resolve: (value) => {
                     try {

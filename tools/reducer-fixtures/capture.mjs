@@ -3,7 +3,7 @@
  * Capture/convert tool for S29 reducer fixtures.
  *
  * Does NOT start or connect to DSH (the Lead runs real sessions / e2e); it only
- * converts already-recorded `mobile/v1` frames into the fixture schema, or
+ * converts already-recorded `mobile/v2` frames into the fixture schema, or
  * validates an existing fixture. Sources:
  * - JSON array of frames, or JSONL where each line is one frame;
  * - frames may be `{t:'chunk'...}` raw or already fixture steps;

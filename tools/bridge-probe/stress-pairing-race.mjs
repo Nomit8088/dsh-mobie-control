@@ -57,7 +57,7 @@ async function claim(manager, issued, device) {
   const display = formatPairCode(issued.normalizedCode);
   const deviceId = await deriveDeviceId(device.publicKey);
   const sig = await signText(device.privateKey, pairClaimContext(display, HOST_ID, deviceId));
-  return manager.claim({ code: display, device: { deviceId, pubKey: b64urlEncode(device.publicKey) }, claimProof: { alg: 'Ed25519', sig } }, '127.0.0.1');
+  return manager.claim({ code: display, device: { deviceId, pubKey: b64urlEncode(device.publicKey) }, claimProof: { alg: 'Ed25519', sig } }, '100.100.100.5');
 }
 
 let failures = 0;

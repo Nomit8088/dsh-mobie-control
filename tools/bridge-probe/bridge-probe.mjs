@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * bridge-probe - P1 acceptance client for the mobile/v1 Host bridge.
+ * bridge-probe - P1 acceptance client for the mobile/v2 Host bridge.
  *
- * The probe is the "fake phone": it pairs over pinned LAN TLS, authenticates the
+ * The probe is the "fake phone": it pairs over pinned system-tailnet TLS, authenticates the
  * bridge with an Ed25519 device key and drives real DSH sessions through the
  * bridge. It spawns its own temporary dsh web instance with the bridge plugin,
  * records evidence, and prints a R1-R6 acceptance matrix.
@@ -24,6 +24,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { extractDshWebUrl } from '../mobile-e2e/lib/dsh.mjs';
+import { resolveTailnetHost, tailnetWsUrl, pairClaimUrl } from '../mobile-e2e/lib/tailnet.mjs';
 import WebSocket from 'ws';
 import {
   PROTOCOL_VERSION,
@@ -74,6 +75,7 @@ const OPT = {
   port: Number(flagValue('--port', '3999')),
   bridgePort: Number(flagValue('--bridge-port', '3780')),
   adminPort: Number(flagValue('--admin-port', '3781')),
+  tailnetHost: resolveTailnetHost(flagValue('--tailnet-host', process.env.CETUS_TAILNET_HOST)),
   only: flagValue('--only', 'all'),
   keep: argv.includes('--keep'),
   timeoutMs: Number(flagValue('--timeout', '180000')),
@@ -133,9 +135,9 @@ function assertStep(id, condition, detail, extra) {
 // ---------------------------------------------------------------------------
 // ports and dsh process
 // ---------------------------------------------------------------------------
-function isPortOpen(port) {
+function isPortOpen(port, host = '127.0.0.1') {
   return new Promise((resolve) => {
-    const socket = netConnect({ port, host: '127.0.0.1' });
+    const socket = netConnect({ port, host });
     let settled = false;
     const done = (open) => {
       if (settled) return;
@@ -149,13 +151,13 @@ function isPortOpen(port) {
     socket.once('error', () => done(false));
   });
 }
-async function waitPortClosed(port, timeoutMs) {
+async function waitPortClosed(port, timeoutMs, host = '127.0.0.1') {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!(await isPortOpen(port))) return true;
+    if (!(await isPortOpen(port, host))) return true;
     await sleep(200);
   }
-  return !(await isPortOpen(port));
+  return !(await isPortOpen(port, host));
 }
 function resolveDshBin() {
   const candidates = [];
@@ -217,7 +219,7 @@ function writePatchFile() {
     '    - id: dsh-mobile-bridge',
     '      name: "' + path.join(ROOT, 'packages', 'dsh-mobile-bridge', 'src', 'index.ts').replace(/\\/g, '/') + '"',
     '      config:',
-    '        host: "127.0.0.1"',
+    '        host: "' + OPT.tailnetHost + '"',
     '        port: ' + OPT.bridgePort,
     '        adminHost: "127.0.0.1"',
     '        adminPort: ' + OPT.adminPort,
@@ -436,7 +438,7 @@ async function pinnedHttpsJson(urlStr, expectedFp, options) {
 
 
 // ---------------------------------------------------------------------------
-// ws pinned connection for the mobile/v1 socket
+// ws pinned connection for the mobile/v2 socket
 // ---------------------------------------------------------------------------
 function pinnedCreateConnection(expectedFp) {
   return function createConnection(options) {
@@ -459,12 +461,12 @@ async function pairDevice(adminInfo) {
   const pairing = parsePairingUri(issued.pairingUri);
   if (pairing.h !== adminInfo.host.hostId) throw new Error('pairing QR hostId does not match admin hostId');
   if (pairing.fp !== adminInfo.tlsFp) throw new Error('pairing QR fp does not match admin tlsFp');
-  if (pairing.u !== adminInfo.wsUrl) throw new Error('pairing QR wsUrl does not match admin wsUrl');
+  if (pairing.u !== adminInfo.wsUrl || pairing.u !== tailnetWsUrl(OPT.tailnetHost, OPT.bridgePort)) throw new Error('pairing QR wsUrl does not match the configured tailnet listener');
   const device = await generateEd25519Identity();
   const devicePubKey = b64urlEncode(device.publicKey);
   const deviceId = await deriveDeviceId(device.publicKey);
   const claimProof = await signText(device.privateKey, pairClaimContext(pairing.c, pairing.h, deviceId));
-  const claimUrl = pairing.u.replace(/^wss:/, 'https:').replace(/\/mobile\/v1$/, '/mobile/v1/pair/claim');
+  const claimUrl = pairClaimUrl(pairing.u);
   const response = await pinnedHttpsJson(claimUrl, pairing.fp, {
     method: 'POST',
     body: {
@@ -505,7 +507,7 @@ async function pairAgain(pairingState) {
   const deviceId = pairingState.deviceId;
   const devicePubKey = pairingState.devicePubKey;
   const claimProof = await signText(device.privateKey, pairClaimContext(pairing.c, pairing.h, deviceId));
-  const claimUrl = pairing.u.replace(/^wss:/, 'https:').replace(/\/mobile\/v1$/, '/mobile/v1/pair/claim');
+  const claimUrl = pairClaimUrl(pairing.u);
   const response = await pinnedHttpsJson(claimUrl, pairing.fp, {
     method: 'POST',
     body: { v: PROTOCOL_VERSION, code: pairing.c, device: { deviceId, pubKey: devicePubKey, platform: 'probe', appVersion: '0.1.0' }, claimProof: { alg: 'Ed25519', sig: claimProof } },
@@ -521,7 +523,7 @@ async function waitAfter(client, mark, predicate, timeoutMs, label) {
 }
 
 // ---------------------------------------------------------------------------
-// mobile/v1 client (fake phone)
+// mobile/v2 client (fake phone)
 // ---------------------------------------------------------------------------
 const REQUIRED_CAPS = [
   'host/info',
@@ -582,7 +584,7 @@ class MobileClient {
     if (!certCheck.ok) throw new Error('binding certificate invalid at connect: ' + certCheck.reason);
     const proofOk = await verifyText(hostPubKeyRaw, hostProofContext(challenge.nonce, challenge.hostId, challenge.transport.kind), challenge.hostProof.sig);
     if (!proofOk) throw new Error('challenge hostProof did not verify against paired hostPubKey');
-    if (challenge.transport.kind !== 'lan') throw new Error('unexpected transport kind ' + challenge.transport.kind);
+    if (challenge.transport.kind !== 'tailnet') throw new Error('unexpected transport kind ' + challenge.transport.kind);
     const authEpoch = this.pairingState.certificate.authEpoch;
     const helloProof = await signText(this.pairingState.device.privateKey, authProofContext(challenge.nonce, this.pairingState.pairing.h, this.pairingState.deviceId, this.pairingState.certificate.bindingId, authEpoch));
     this.send({
@@ -1086,7 +1088,7 @@ async function claimWithDevice(adminInfo, device, issued) {
   const pairing = parsePairingUri(issued.pairingUri);
   const deviceId = await deriveDeviceId(device.publicKey);
   const sig = await signText(device.privateKey, pairClaimContext(pairing.c, pairing.h, deviceId));
-  const claimUrl = pairing.u.replace(/^wss:/, 'https:').replace(/\/mobile\/v1$/, '/mobile/v1/pair/claim');
+  const claimUrl = pairClaimUrl(pairing.u);
   return pinnedHttpsJson(claimUrl, pairing.fp, {
     method: 'POST',
     body: {
@@ -1617,7 +1619,7 @@ scenario('r6', 'R6 LAN revocation: protocol §8.5 P1 conditions 1-5 (+ client be
     condition3_active_ws_closed: closeC,
     condition4_per_request_denied: { answerCode: answerAfterRevoke.code, socketCode: closedByPerRequest && closedByPerRequest.code },
     condition5_pending_revoked: { notice: noticeC && noticeC.reason, answerAfterRevoke: answerAfterRevoke.code },
-    condition6_7_gateway: 'P3 only',
+    tailnetHost: OPT.tailnetHost,
     condition8_client_behavior: 'simulated phone received binding/revoked + 4001 and did not auto-reconnect; App-side credential clearing is P2',
   };
   evidence('r6: protocol §8.5 P1 evidence table', evidenceTable);
@@ -1796,7 +1798,7 @@ async function main() {
         cleanup.dshKilled = killing;
       }
       cleanup.port3999Closed = await waitPortClosed(OPT.port, 30000);
-      cleanup.bridgePortClosed = await waitPortClosed(OPT.bridgePort, 15000);
+      cleanup.bridgePortClosed = await waitPortClosed(OPT.bridgePort, 15000, OPT.tailnetHost);
       cleanup.adminPortClosed = await waitPortClosed(OPT.adminPort, 15000);
     }
     result.cleanup = cleanup;

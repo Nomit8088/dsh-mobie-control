@@ -1,6 +1,6 @@
 # DSH 0.2.1-rc.2 实现事实核实
 
-> 文档状态：带版本的参考证据；引用仅适用于记录中的 DSH 包。保留 A–N 编号便于追溯，原 Cloudflare 调研与阶段计划不是当前部署说明。当前架构见[架构](architecture.md)，当前功能见[现状表](feature-matrix.md)。
+> 文档状态：带版本的参考证据；引用仅适用于记录中的 DSH 包。保留 A–N 编号便于追溯，原 Cloudflare 调研与阶段计划不是当前部署说明。其中 mobile/v1、LAN/Gateway 中继及旧模拟器联网步骤属于历史版本，不是当前 mobile/v2 的部署或兼容指南。当前架构见[架构](architecture.md)，当前功能见[现状表](feature-matrix.md)。
 
 > 目的：把本方案依赖的 DSH 内部事实固定下来，区分「源码确认 / 已运行验证 / 尚待验证」，
 > 作为 `native-mobile-remote-design.md`、`protocol.md`、`feature-matrix.md` 与后续实现的共同依据。

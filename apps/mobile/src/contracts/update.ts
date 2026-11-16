@@ -53,9 +53,7 @@ export interface ApkUpdateBridge {
   /** Read the installed build's identity. */
   getBuildInfo(): Promise<AppBuildInfo>;
   /**
-   * Fetch a small JSON document over the SAME pinned TLS connection the app uses
-   * for the gateway (the manifest is a few hundred bytes, so it can ride the
-   * normal request path rather than the streaming one).
+   * Fetch the manifest through the independent pinned APK delivery channel.
    */
   requestManifest(url: string, expectedSpkiB64: string): Promise<PinnedHttpResponse>;
   /**

@@ -22,7 +22,20 @@ object TailnetSocketFactoryTest {
     stalledProxyHasBoundedWait()
     queuedStartCannotUndoPause()
     resumedNodeCannotReviveOldRoute()
-    println("Native tailnet socket regression: 8 passed")
+    interruptedSessionDoesNotAutoResume()
+    println("Native tailnet socket regression: 9 passed")
+  }
+
+  private fun interruptedSessionDoesNotAutoResume() {
+    // 0.6.3 persisted enabled before entering JNI, without any crash marker.
+    check(!TailnetRecoveryState(true, false, false).resume)
+    check(TailnetRecoveryState(true, false, false).interrupted)
+    // Abrupt process death at any point while the SDK is active must remain recoverable.
+    check(!TailnetRecoveryState(true, true, true).resume)
+    check(TailnetRecoveryState(true, true, true).interrupted)
+    check(!TailnetRecoveryState(false, false, true).resume)
+    check(!TailnetRecoveryState(false, false, true).interrupted)
+    check(TailnetRecoveryState(true, false, true).resume)
   }
 
   private fun testProxy(action: (DataInputStream, java.io.OutputStream) -> Unit, client: (Int) -> Unit) {

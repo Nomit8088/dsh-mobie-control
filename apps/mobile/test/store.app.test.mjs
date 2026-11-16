@@ -62,15 +62,15 @@ function questionFrame(overrides = {}) {
 
 function pairingUri({ hostId = "h_0123456789abcdef0123456789abcdef", exp = Date.now() + 60_000 } = {}) {
   const params = new URLSearchParams();
-  params.set("v", "mobile/v1");
-  params.set("u", "wss://192.168.1.8:3780/mobile/v1");
+  params.set("v", "mobile/v2");
+  params.set("u", "wss://192.168.1.8:3780/mobile/v2");
   params.set("h", hostId);
   params.set("hn", "书房 PC");
   params.set("hk", "B".repeat(43));
   params.set("fp", "A".repeat(43));
   params.set("c", "K7Q2-M4XZ");
   params.set("exp", String(exp));
-  return "dshmobile://pair/v1?" + params.toString();
+  return "dshmobile://pair/v2?" + params.toString();
 }
 
 test("init loads hosts, connects the current host and refreshes sessions", async () => {
@@ -532,23 +532,23 @@ test("pairing: expired code and manual fallback validation", async () => {
   assert.equal(store.getState().pairing.phase, "error");
   assert.match(store.getState().pairing.error.title, /过期/);
 
-  await store.getState().manualPairing({ wsUrl: "http://192.168.1.8:3780/mobile/v1", pairCode: "K7Q2-M4XZ" });
+  await store.getState().manualPairing({ wsUrl: "http://192.168.1.8:3780/mobile/v2", pairCode: "K7Q2-M4XZ" });
   assert.equal(store.getState().pairing.phase, "error");
   assert.match(store.getState().pairing.error.hint, /wss/);
 
   // The real PairingApi.manualTarget requires a TLS pin + hostId.
-  await store.getState().manualPairing({ wsUrl: "wss://192.168.1.8:3780/mobile/v1", pairCode: "k7q2-m4xz" });
+  await store.getState().manualPairing({ wsUrl: "wss://192.168.1.8:3780/mobile/v2", pairCode: "k7q2-m4xz" });
   assert.match(store.getState().pairing.error.title, /证书指纹/);
 
   await store.getState().manualPairing({
-    wsUrl: "wss://192.168.1.8:3780/mobile/v1",
+    wsUrl: "wss://192.168.1.8:3780/mobile/v2",
     pairCode: "k7q2-m4xz",
     tlsFp: "A".repeat(43),
   });
   assert.match(store.getState().pairing.error.title, /主机 ID/);
 
   await store.getState().manualPairing({
-    wsUrl: "wss://192.168.1.8:3780/mobile/v1",
+    wsUrl: "wss://192.168.1.8:3780/mobile/v2",
     pairCode: "k7q2-m4xz",
     hostId: "h_0123456789abcdef0123456789abcdef",
     tlsFp: "A".repeat(43),
@@ -559,7 +559,7 @@ test("pairing: expired code and manual fallback validation", async () => {
   assert.equal(store.getState().pairing.draft.identityPinned, false);
 
   await store.getState().manualPairing({
-    wsUrl: "wss://192.168.1.8:3780/mobile/v1",
+    wsUrl: "wss://192.168.1.8:3780/mobile/v2",
     pairCode: "k7q2-m4xz",
     hostId: "h_0123456789abcdef0123456789abcdef",
     hostPubKey: "B".repeat(43),

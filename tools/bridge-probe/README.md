@@ -1,12 +1,15 @@
 # bridge-probe（P1 假手机验收客户端）
 
 真实进程验收：启动临时 `dsh --profile web`（带 `dsh-mobile-bridge` 插件 patch），用 Ed25519 设备密钥配对，
-在固定 SPKI 的 WSS 上跑 mobile/v1 全链路，并输出 R1–R6（LAN 部分）验收矩阵。
+在固定 SPKI 的 WSS 上跑 mobile/v2 全链路，并输出 R1–R6 的 tailnet 验收矩阵。
+
+运行前宿主必须已登录系统 Tailscale，显式传入本机已分配的 tailnetIP：`--tailnet-host <IP>` 或 `CETUS_TAILNET_HOST`。工具离线检查本机网卡，不解析 DNS；未配置或地址非本机 tailnetIP 时直接失败。业务 listener 只绑定该 IP，QR 为严格 `dshmobile://pair/v2`；admin 和官方 DSH owner 仍为 loopback。Node 探针使用宿主系统 tailnet，不代表 Android/模拟器已验证。
 
 ## 用法
 
 ```powershell
-pnpm install
+pnpm install --frozen-lockfile
+$env:CETUS_TAILNET_HOST = '<本机Tailscale IP>'
 node tools/bridge-probe/bridge-probe.mjs            # 全部场景
 node tools/bridge-probe/bridge-probe.mjs --only r1,r4 # 只跑指定场景
 node tools/bridge-probe/bridge-probe.mjs --keep       # 保留临时 dsh 实例（调试）
@@ -31,7 +34,7 @@ node tools/bridge-probe/bridge-probe.mjs --keep       # 保留临时 dsh 实例�
 | q1-nosub | 无会话订阅时，bridge 用 userQuestions 投影轮询完成 open→continued 迁移与 durable settled |
 | device-revoke | device 级吊销：绑定记录 revoked+epoch、binding/revoked(device-revoked)、4001、重连拒绝、其他设备不受影响 |
 | r5 | DSH 重启：TLS/设备身份持久、hostBootId 换代、旧 pendingId 失效 |
-| r6 | LAN 吊销（protocol §8.5 P1）：binding/revoked 带 authEpoch、逐请求拒绝、pending 撤销/interaction/revoked、active WS 4001、重连被拒、其他设备不受影响 |
+| r6 | tailnet 吊销：binding/revoked 带 authEpoch、逐请求拒绝、pending 撤销/interaction/revoked、active WS 4001、重连被拒、其他设备不受影响 |
 
 ## 单元测试（无需启动 DSH）
 

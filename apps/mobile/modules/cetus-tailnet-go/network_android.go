@@ -14,6 +14,8 @@ func init() {
 	netmon.RegisterInterfaceGetter(androidInterfaces)
 }
 
+func preparePlatformRuntime(stateDir string) error { return preparePrivateRuntime(stateDir) }
+
 func updateAndroidDefaultRoute(name, gateway string) {
 	netmon.UpdateLastKnownDefaultRouteInterface(name)
 	netmon.UpdateLastKnownDefaultGateway(gateway)

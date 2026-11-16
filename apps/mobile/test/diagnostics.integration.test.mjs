@@ -29,7 +29,7 @@ async function harness() {
 test('primary and background connection diagnostic taps preserve callbacks and record sanitized snapshots', async () => {
   const h = await harness();
   try {
-    const primaryNetwork = { transport: 'relay', connectDurationMs: 300, roundTripMs: 25, fallbackReason: 'lan_timeout' };
+    const primaryNetwork = { transport: 'tailnet', connectDurationMs: 300, roundTripMs: 25 };
     h.client.connectionDiagnostics = { ...primaryNetwork, hostId: h.secret, url: h.secret };
     Object.assign(h.system, { networkAvailable: true, networkBlocked: false, ssid: h.secret, ip: h.secret });
     const primaryPayload = { ...primaryNetwork, hostId: h.secret, url: h.secret, closeReason: h.secret };
@@ -38,13 +38,13 @@ test('primary and background connection diagnostic taps preserve callbacks and r
     const background = observeDiagnosticClient({
       onPhase() {}, onConnectionDiagnostic(value) { forwarded.push(value); },
     }, h.runtime);
-    const backgroundNetwork = { transport: 'lan', connectDurationMs: 0, roundTripMs: 10, fallbackReason: 'relay_failed' };
+    const backgroundNetwork = { transport: 'tailnet', connectDurationMs: 0, roundTripMs: 10 };
     const backgroundPayload = { ...backgroundNetwork, bindingId: h.secret, address: h.secret };
     background.onConnectionDiagnostic(backgroundPayload);
     assert.deepEqual(forwarded, [backgroundPayload]);
     assert.equal(forwarded[0], backgroundPayload, 'notification callback must receive the original event exactly once');
     primaryPayload.roundTripMs = 999;
-    backgroundPayload.transport = 'relay';
+    backgroundPayload.transport = 'tailnet';
     const preview = await h.runtime.collect();
     const bundle = JSON.parse(preview.json);
     const networkEvents = bundle.events.filter(event => event.category === 'connection' && event.code === 'network');
@@ -62,7 +62,7 @@ test('primary and background connection diagnostic taps preserve callbacks and r
     const recovering = await h.runtime.collect();
     assert.deepEqual(recovering.summary.connection, { phase: 'recovering', pairedCount: 1, readyCount: 1 });
     assert.deepEqual(recovering.summary.network, { networkAvailable: false, networkBlocked: true });
-    assert.equal(preview.summary.connection.transport, 'relay', 'reviewed ready snapshot must not become live connection state');
+    assert.equal(preview.summary.connection.transport, 'tailnet', 'reviewed ready snapshot must not become live connection state');
     assert.deepEqual(preview.summary.network, { networkAvailable: true, networkBlocked: false });
   } finally { h.runtime.dispose(); }
   assert.equal(h.cleanupCount(), 3);

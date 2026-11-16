@@ -59,12 +59,12 @@ test("pairing: QR claim succeeds over pinned HTTPS and returns a verified HostBi
   assert.match(outcome.hostFingerprint, /^[A-Z0-9_-]{4}(-[A-Z0-9_-]{4}){3}$/);
   assert.equal(outcome.duplicate, undefined);
 
-  // Claim URL derivation: wss -> https, /mobile/v1 -> /mobile/v1/pair/claim.
+  // Claim URL derivation: wss -> https, /mobile/v2 -> /mobile/v2/pair/claim.
   assert.equal(transport.httpRequests.length, 1);
-  assert.equal(transport.httpRequests[0].url, "https://192.168.1.8:3780/mobile/v1/pair/claim");
+  assert.equal(transport.httpRequests[0].url, "https://100.64.0.8:3780/mobile/v2/pair/claim");
   assert.equal(transport.httpRequests[0].expectedSpkiB64, qr.tlsFp);
   const body = responder.calls[0].body;
-  assert.equal(body.v, "mobile/v1");
+  assert.equal(body.v, "mobile/v2");
   assert.equal(body.code, qr.code);
   assert.equal(body.device.platform, "test");
   assert.equal(body.device.appVersion, "0.0.1");
@@ -73,33 +73,6 @@ test("pairing: QR claim succeeds over pinned HTTPS and returns a verified HostBi
   // The claim proof must verify against the frozen §3.3.4 context (the fake
   // responder validated it; this is a second, explicit assertion).
   assert.equal(responder.calls.length, 1);
-});
-
-test("pairing: QR gu/gp are stored on HostBinding and do not replace LAN wsUrl", async () => {
-  const gp = "B".repeat(43);
-  const { qr, responder } = await makePairingState({
-    gu: "wss://10.0.0.2:8443",
-    gp,
-  });
-  const transport = new FakeTransport();
-  attachClaimResponder(transport, responder);
-  const crypto = createNodeCrypto();
-  const outcome = await pairWithQr({
-    uri: qr.uri,
-    transport,
-    crypto,
-    platform: "test",
-    appVersion: "0.0.1",
-  });
-  assert.equal(outcome.host.wsUrl, qr.wsUrl);
-  assert.equal(outcome.host.wsUrl.endsWith("/mobile/v1"), true);
-  assert.equal(outcome.host.gatewayUrl, "wss://10.0.0.2:8443");
-  assert.equal(outcome.host.gatewayPin, gp);
-  assert.equal(validatePairingWsUrl(outcome.host.wsUrl), outcome.host.wsUrl);
-  assert.throws(() => validatePairingWsUrl("wss://10.0.0.2:8443"), (error) => {
-    assert.equal(error.code, "pairing/ws-url-invalid");
-    return true;
-  });
 });
 
 test("pairing: duplicate claim retry propagates duplicate=true", async () => {
@@ -127,13 +100,23 @@ test("pairing: manual target (full info) is equivalent to scanning the QR", asyn
     hostPubKey: qr.hostPubKey,
     tlsFp: qr.tlsFp,
   });
-  assert.ok(target.uri.startsWith("dshmobile://pair/v1?"));
+  assert.ok(target.uri.startsWith("dshmobile://pair/v2?"));
   const transport = new FakeTransport();
   attachClaimResponder(transport, responder);
   const crypto = createNodeCrypto();
   const outcome = await pairWithQr({ uri: target.uri, transport, crypto, platform: "test", appVersion: "0.0.1" });
   assert.equal(outcome.host.hostId, qr.hostId);
   assert.equal(outcome.host.tlsFp, qr.tlsFp);
+});
+
+test("pairing: manual URI rejects obsolete, duplicate and fragment fields before network", async () => {
+  const { qr } = await makePairingState({});
+  const target = manualPairingTarget({ wsUrl: qr.wsUrl, pairCode: qr.code, hostId: qr.hostId, tlsFp: qr.tlsFp });
+  for (const suffix of ["&gu=wss%3A%2F%2Fpublic.example", "&u=wss%3A%2F%2F100.64.0.9%2Fmobile%2Fv2", "#unexpected"]) {
+    const transport = new FakeTransport();
+    await assert.rejects(pairWithQr({ uri: target.uri + suffix, transport, crypto: createNodeCrypto(), platform: "test", appVersion: "0.0.1" }), isPairingError("pairing/uri-invalid"));
+    assert.equal(transport.httpRequests.length, 0);
+  }
 });
 
 test("pairing: manual target without hostPubKey trusts the pinned TLS certificate (TOFU)", async () => {
@@ -251,11 +234,11 @@ test("pairing: expired QR is rejected locally before any network I/O", async () 
 
 test("pairing: manual target rejects missing TLS fingerprint / unsupported transports", () => {
   assert.throws(
-    () => manualPairingTarget({ wsUrl: "wss://192.168.1.8:3780/mobile/v1", pairCode: "K7Q2-M4XZ" }),
+    () => manualPairingTarget({ wsUrl: "wss://100.64.0.8:3780/mobile/v2", pairCode: "K7Q2-M4XZ" }),
     isPairingError("pairing/tls-fingerprint-required"),
   );
-  assert.throws(() => validatePairingWsUrl("ws://127.0.0.1:3780/mobile/v1"), isPairingError("pairing/insecure-transport"));
-  assert.throws(() => validatePairingWsUrl("wss://192.168.1.8:3780/other"), isPairingError("pairing/ws-url-invalid"));
+  assert.throws(() => validatePairingWsUrl("ws://127.0.0.1:3780/mobile/v2"), isPairingError("pairing/insecure-transport"));
+  assert.throws(() => validatePairingWsUrl("wss://100.64.0.8:3780/other"), isPairingError("pairing/ws-url-invalid"));
 });
 
 test("pairing: manual target without hostId cannot claim (claim context needs hostId)", async () => {
@@ -287,12 +270,20 @@ test("pairing: PairingApi binds transport/crypto once; unbound claim rejects cle
   const payload = api.parse(qr.uri);
   assert.equal(payload.h, qr.hostId);
   const target = api.manualTarget({ wsUrl: qr.wsUrl, pairCode: qr.code, hostId: qr.hostId, hostPubKey: qr.hostPubKey, tlsFp: qr.tlsFp });
-  assert.ok(target.uri.startsWith("dshmobile://pair/v1?"));
+  assert.ok(target.uri.startsWith("dshmobile://pair/v2?"));
   const outcome = await api.claim({ uri: qr.uri });
   assert.equal(outcome.host.hostId, qr.hostId);
 });
 
+test("pairing: legacy QR and non-tailnet endpoints fail before network access", async () => {
+  const { qr } = await makePairingState({});
+  const transport = new FakeTransport(); const crypto = createNodeCrypto();
+  await assert.rejects(pairWithQr({ uri: qr.uri.replace("pair/v2?", "pair/v1?"), transport, crypto, platform: "test", appVersion: "0.0.1" }), isPairingError("pairing/uri-invalid"));
+  for (const url of ["wss://host.example/mobile/v2", "wss://192.168.1.8/mobile/v2", "wss://127.0.0.1/mobile/v2", "wss://100.64.0.8/mobile/v1"]) assert.throws(() => validatePairingWsUrl(url));
+  assert.equal(transport.httpRequests.length, 0);
+});
+
 test("pairing: claimUrlFor derives https claim endpoint from wss URL", () => {
-  assert.equal(claimUrlFor("wss://192.168.1.8:3780/mobile/v1"), "https://192.168.1.8:3780/mobile/v1/pair/claim");
-  assert.equal(claimUrlFor("wss://host.example/mobile/v1"), "https://host.example/mobile/v1/pair/claim");
+  assert.equal(claimUrlFor("wss://100.64.0.8:3780/mobile/v2"), "https://100.64.0.8:3780/mobile/v2/pair/claim");
+  assert.equal(claimUrlFor("wss://host.tail.ts.net/mobile/v2"), "https://host.tail.ts.net/mobile/v2/pair/claim");
 });

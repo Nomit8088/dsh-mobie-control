@@ -23,7 +23,7 @@ async function makeTlsServer() {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ ok: true, path: request.url }));
   });
-  const wss = new WebSocketServer({ server, path: "/mobile/v1" });
+  const wss = new WebSocketServer({ server, path: "/mobile/v2" });
   wss.on("connection", (socket) => {
     socket.on("message", (data) => {
       // Echo one JSON frame; mirrors the bridge's text-frame behavior.
@@ -40,7 +40,7 @@ async function makeTlsServer() {
     port,
     pin,
     baseUrl: "https://127.0.0.1:" + String(port),
-    wsUrl: "wss://127.0.0.1:" + String(port) + "/mobile/v1",
+    wsUrl: "wss://127.0.0.1:" + String(port) + "/mobile/v2",
     close: async () => {
       for (const client of wss.clients) client.terminate();
       await new Promise((resolve) => wss.close(() => resolve()));
@@ -62,13 +62,13 @@ test("node transport: pinned HTTPS request returns the pinned TLS metadata", asy
   const tls = await makeTlsServer();
   t.after(() => tls.close());
   const transport = createNodeTransport();
-  const response = await transport.request(tls.baseUrl + "/mobile/v1/pair/claim", tls.pin, {
+  const response = await transport.request(tls.baseUrl + "/mobile/v2/pair/claim", tls.pin, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ hello: "world" }),
   });
   assert.equal(response.status, 200);
-  assert.deepEqual(response.json, { ok: true, path: "/mobile/v1/pair/claim" });
+  assert.deepEqual(response.json, { ok: true, path: "/mobile/v2/pair/claim" });
   assert.equal(response.tls.peerSpkiB64, tls.pin);
   assert.match(response.tls.protocol, /TLS/);
 });

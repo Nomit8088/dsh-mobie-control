@@ -5,9 +5,9 @@
 ## 身份与连接
 
 - 手机生成 Ed25519 设备身份；主机签发绑定证书。二维码携带主机公钥、TLS SPKI 指纹与一次性配对信息。
-- LAN 固定主机 SPKI；relay 固定 Gateway SPKI。relay 内部仍执行 bridge challenge/hello 和绑定校验。
-- bridge 握手检查设备、绑定、签名和证书期限；签名与 E2EE 异步验证结束后再次检查连接状态和当前授权，防止断线或吊销后的迟到 ready。逐请求复核设备、绑定的吊销状态、`authEpoch` 及适用的连接授权租约。
-- 主机连接可由局域网或 Tailscale 承载，两者使用相同 SPKI pin 和设备证明；网络可达性不建立账号权限。直连与中继共用有界握手/已认证预算，只有证明持有同绑定的重连才能替换旧连接，容量语义见[协议 §2.6](protocol.md#26-多连接与-supersede)。
+- 业务只允许经内嵌 tailnet 连接 bridge，固定该主机 SPKI，并使用 mobile/v2 主机/设备 V2 签名；唯一 transport 为 `tailnet`，authMode 为 `host-local`。
+- bridge 握手与逐请求检查设备、绑定、签名、证书期限、吊销和严格相等的 authEpoch；异步完成后再次核对原连接与授权，防止迟到 ready/结果。
+- 本地授权与网络 ACL 分别执行；不同手机使用独立 binding，只有证明同 binding 的重连才能替换旧连接。新端清除旧业务绑定及远端控制来源权限，旧二维码、证书、LAN/relay 路径不导入，保留本地助手与 DSH 内容。见[兼容规则](compatibility.md)。
 - 设备长期配对不依赖 DSH 浏览器 owner cookie；内部 owner 客户端只用于 bridge 对接宿主事件。
 
 源码：[bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)、[配对](../../packages/dsh-mobile-bridge/src/pairing.ts)、[App 证书校验](../../apps/mobile/src/protocol/certificate.ts)。
@@ -20,17 +20,11 @@
 
 原生收到请求时捕获操作修订，并在排队后、路由解析后与结果发布前复核；暂停、退出、重新登录或节点退役会取消旧 HTTP/WSS 和连接池，旧工作不能借新节点派发。已发送但结果未知的业务不自动重放。该边界经离线真实 TLS/WSS 回归，网页授权、Android 生命周期及 Clash 组合仍需设备验收。构建、范围和源码入口见 [App 开发](../app/development.md#应用内-tailscale-网络原型)。
 
-## Gateway 准入与吊销
+## APK 分发服务
 
-Gateway 使用设备签名挑战取得 session token，服务端保存 token 哈希；当前 token 是服务端有状态 session，不能套用旧方案的 JWT/refresh 结论。设备、绑定、授权版本和吊销状态存入单个 SQLite 数据库。
+Gateway 公开 HTTPS 默认 8443，只允许 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`；所有 WS upgrade 与旧业务 HTTP 路由返回 404。管理 HTTP 默认 `127.0.0.1:8444`、全部 Bearer，仅保留状态、审计与更新管理。业务设备准入、吊销和远端业务凭据均不由 Gateway 管理。
 
-主机 uplink 使用 worker credential 等接入信息；同步完成前不作为可连接的在线主机。替换 uplink、超时或授权复查失败会影响对应中继链路。管理 HTTP 吊销路径联动当前在线路由；CLI 的直接数据库操作与在线断链有区别，见[运维指南](../gateway/operations.md)。
-
-公开 HTTPS/WSS 默认 8443；管理 HTTP 默认只监听 `127.0.0.1:8444`，要求 Bearer。有效 admin token 和 worker credential 正常重启复用；更换凭据需同步更新调用方。
-
-**中继信任边界**：Gateway 继续转发外层帧，并能看到路由、长度和连接身份。双方都声明 `e2ee/v1` 时，hello 之后的业务帧使用临时 X25519 与 ChaCha20-Poly1305 封装，Gateway 不能读取这些内层明文；任一方未声明则保持明文，握手失败不降级。TLS 仍保护每一段连接。默认会话转发不写成会话历史；数据库保存身份、绑定、session、审计与更新发布元数据。
-
-源码：[session 路由](../../packages/gateway/src/routes.ts)、[数据表](../../packages/gateway/src/db.ts)、[链路管理](../../packages/gateway/src/router.ts)、[凭据](../../packages/gateway/src/credentials.ts)。
+首次加载旧 SQLite 时，新代码事务删除 hosts/devices/bindings/device_sessions/join_codes 和旧中继审计，保留 gateway_id、APK 发布清单原文/账本和更新审计，标记 distribution_schema=1。仅清理 dataDir 下 worker.credential 及其 .tmp 普通文件，不递归或跟随软链；保留 admin.token、gateway.cert/key 和 updates。升级前备份一致数据库与发布目录；该开发迁移不表示线上已执行。源码：[Server](../../packages/gateway/src/server.ts)、[数据库](../../packages/gateway/src/db.ts)、[更新管理](../../packages/gateway/src/update-admin.ts)。
 
 ## 手机控制 v2
 
@@ -63,11 +57,11 @@ bridge 的持久 JSON 包含主机私钥、TLS 材料及绑定信息；POSIX 权
 
 主机交付物通过 `sessionId + seq + index` 寻址，App 对工作区外或未知位置先确认；它与模型访问手机文件的授权是两个方向的流程。日志不应写入私钥、令牌、配对码或会话正文；历史 `.tmp` 文件可能包含实测数据，不进入发布包。
 
-交付物扩展的 `file/resource` 只接受声明坐标和受限相对路径：HTML/Markdown 根文件目录及子目录中的指定类型可读，拒绝上级目录、绝对路径、协议、特殊编码和符号链接越界。`file/preview` 在原文件读授权后调用宿主 Office 转换；缓存按连接/绑定/源版本/转换 generation 隔离，逐窗口和转换发布前复核授权、证书、epoch、租约与源版本，取消/断连释放。原文件工作区外确认同样先于任何资源或转换读取。接口和限额集中在[文件协议](protocol.md#511-交付物文件读取s16主机手机字节通道)。
+交付物扩展的 `file/resource` 只接受声明坐标和受限相对路径：HTML/Markdown 根文件目录及子目录中的指定类型可读，拒绝上级目录、绝对路径、协议、特殊编码和符号链接越界。`file/preview` 在原文件读授权后调用宿主 Office 转换；缓存按连接/绑定/源版本/转换 generation 隔离，逐窗口和转换发布前复核授权、证书、epoch、操作生命周期与源版本，取消/断连释放。原文件工作区外确认同样先于任何资源或转换读取。接口和限额集中在[文件协议](protocol.md#511-交付物文件读取s16主机手机字节通道)。
 
 App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清单；完成后用新的实例渲染，不挂原生消息处理器。交互 HTML 只授予脚本沙箱权限，不授予同源或手机能力；SVG 只进入图片上下文。所有查看器禁外网、外部导航和任意本地文件访问，正文不进入凭据/手机工具桥。查看器的 DOM/Worker 内存预算不等于进程硬隔离配额，真实 Android 内存和生命周期需设备验收。
 
-历史消息图片采用独立可选 `session/attachment`，以会话持久 SHA-256 图片引用寻址；宿主先证明该会话引用图片，bridge 再校验媒体类型、大小、像素、canonical base64 与摘要。拒绝上传句柄和任意路径，不将内容转入 prompt。缓存按连接、设备、绑定、代次、会话及图片 ID 隔离，短时缓存入口承接宿主的引用证明；每个窗口在派发及异步完成后复核绑定、operator、证书、epoch、租约和连接身份，断连或停止清理缓存并拒绝迟到结果。宿主当前一次返回完整图像，bridge 的分片只约束出站帧；全局并发与缓存预算见[协议 §5.10.5](protocol.md#5105-历史消息图片读取可选-sessionattachment)。
+历史消息图片采用独立可选 `session/attachment`，以会话持久 SHA-256 图片引用寻址；宿主先证明该会话引用图片，bridge 再校验媒体类型、大小、像素、canonical base64 与摘要。拒绝上传句柄和任意路径，不将内容转入 prompt。缓存按连接、设备、绑定、代次、会话及图片 ID 隔离，短时缓存入口承接宿主的引用证明；每个窗口在派发及异步完成后复核绑定、operator、证书、epoch和连接身份，断连或停止清理缓存并拒绝迟到结果。宿主当前一次返回完整图像，bridge 的分片只约束出站帧；全局并发与缓存预算见[协议 §5.10.5](protocol.md#5105-历史消息图片读取可选-sessionattachment)。
 
 ## 会话目标管理
 
@@ -77,7 +71,7 @@ App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清�
 
 ## 定时计划与可信插件交互
 
-计划读写沿用当前绑定、证书、authEpoch、授权租约及实际连接校验，写入额外要求 operator；异步完成后再次校验，旧连接结果不进入新电脑范围。手机只管理已有计划，所有变更带原 session/id、完整规则记录和状态做 CAS，冲突不覆盖。立即运行在原会话投递，可能启动模型及工具；accepted 和 history 仅证明 durable inbox 接收。Host 扩展先持久预留 requestId 才尝试投递，unknown 保留去重且不自动另起 ID，不以“结果未知”当作未发生；删除计划不撤回已排队消息。安装和数据迁移边界见[兼容说明](compatibility.md#第三阶段计划管理与插件交互)。
+计划读写沿用当前绑定、证书、authEpoch及实际连接校验，写入额外要求 operator；异步完成后再次校验，旧连接结果不进入新电脑范围。手机只管理已有计划，所有变更带原 session/id、完整规则记录和状态做 CAS，冲突不覆盖。立即运行在原会话投递，可能启动模型及工具；accepted 和 history 仅证明 durable inbox 接收。Host 扩展先持久预留 requestId 才尝试投递，unknown 保留去重且不自动另起 ID，不以“结果未知”当作未发生；删除计划不撤回已排队消息。安装和数据迁移边界见[兼容说明](compatibility.md#第三阶段计划管理与插件交互)。
 
 `mobileInteractions` 只供可信宿主插件注册 handler，bridge 为已注册卡片签发 viewId/token 租约并绑定设备、实际 transport、会话及注册生命周期，actionId 必须属于该注册定义；工具结果 metadata、模型文字或自报 pluginId 不授予执行权。bridge 在读/调用前后核对 operator、会话可见性与原 Agent 身份；不把隐藏、空白、子代理或归档会话当成可操作对象。字段使用文本、单/多选和确认的闭合 schema，required confirm 必须为 true；不执行 URL、命令或下发的 JavaScript。
 
@@ -99,7 +93,7 @@ App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清�
 
 诊断使用结构化固定枚举与数字/布尔白名单，最多 200 条进程内事件及 128 KiB JSON。连接、RPC、本地/远端控制、通知和生命周期仅提供阶段、计数和核验元数据；不导出任意日志、错误正文、电脑名称、身份/会话/任务标识、地址、凭据、输入、观察节点、截图或模型历史。各来源超时或不可用分别表达，不以空结果冒充成功。
 
-schema 2 增加固定 `lan/relay` 路径、四种回退原因以及 0–86400000 ms 的整数耗时。连接耗时和匹配 pong 的往返均由本地时钟计算，异常间隔不发布；不使用远端错误正文或远端时间差。原生网络来源只提供可用/本应用被阻断布尔值，不读取地址、SSID 或运营商；网络身份仅在原生内部用于淘汰旧回调。未观察到/API 不支持时省略，不冒充未阻断。原生导出独立支持 schema 2，旧 schema 1 导出器明确不可用；不增加模型工具或网络探测，不根据该读数重放或恢复操作。
+当前诊断只记录 `tailnet` 业务路径，不保留旧 LAN/relay 回退分支；schema 2 保留 0–86400000 ms 的整数耗时。连接耗时和匹配 pong 的往返均由本地时钟计算，异常间隔不发布；不使用远端错误正文或远端时间差。原生网络来源只提供可用/本应用被阻断布尔值，不读取地址、SSID 或运营商；网络身份仅在原生内部用于淘汰旧回调。未观察到/API 不支持时省略，不冒充未阻断。原生导出独立支持 schema 2，旧 schema 1 导出器明确不可用；不增加模型工具或网络探测，不根据该读数重放或恢复操作。
 
 用户先生成摘要，再主动打开 Android `ACTION_CREATE_DOCUMENT` 选择保存位置；原生独立校验 schema 和字节预算后重新编码，只写系统返回的单个 document URI，不保存持久 URI 授权或内部临时文件，不返回路径，不自动上传。用户选择的 DocumentsUI 提供者可能自行同步文件，保存位置由用户选择。导出、取消、失败和不可用分别表达。诊断入口属于手机用户界面，未注册为模型工具或远端控制方法。
 
@@ -117,8 +111,10 @@ ROM 向导只提供导航和实际系统读数，不推断无法查询的厂商�
 
 ## APK 更新
 
+更新源独立保存 HTTPS origin 与 SPKI，可从唯一可确认的旧源仅提取公开 URL/pin，不迁移业务凭据；详见[迁移规则](compatibility.md#mobilev2-不兼容升级)。
+
 更新清单由发布者的离线 Ed25519 私钥签名，公钥编译进 App。Gateway 只持有校验公钥，执行 stage/activate 一致性检查后分发清单及 APK；App 再校验签名、版本、有效期、摘要及下载字节。Android 覆盖安装还受 APK 签名一致性和递增 versionCode 约束。
 
 源码：[更新协议](../../packages/mobile-protocol/src/update.ts)、[离线发布工具](../../tools/release/publish.mjs)、[网关管理](../../packages/gateway/src/update-admin.ts)、[App 更新逻辑](../../apps/mobile/src/update/logic.ts)。
 
-当前设备/ROM 验收、推送和 E2EE 状态统一见[现状与待办](feature-matrix.md)。
+当前设备/ROM 验收、推送和网络迁移状态统一见[现状与待办](feature-matrix.md)。

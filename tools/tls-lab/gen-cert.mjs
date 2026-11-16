@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * DSH mobile — P1 LAN TLS lab: certificate generation / inspection.
+ * DSH mobile — mobile/v2 tailnet TLS lab: certificate generation / inspection.
  *
  * Generates the bridge listener certificate with selfsigned@5.5.0
- * (CN=DSH Mobile Bridge, SAN = localhost + 127.0.0.1 + ::1 + every LAN IPv4)
+ * (CN=DSH Mobile Bridge, SAN = the explicit local tailnet IP)
  * and persists it as PEM under .tmp/tls-lab/ (git-ignored, lab only).
  *
  * Usage:
@@ -22,8 +22,8 @@ import {
   certFacts,
   decodePin,
   ensureCertificate,
-  lanIPv4Addresses,
 } from './lib.mjs';
+import { resolveTailnetHost } from '../mobile-e2e/lib/tailnet.mjs';
 
 function parseArgs(argv) {
   const args = { force: false, days: CERT_DAYS, outDir: CERT_DIR, json: false };
@@ -33,6 +33,7 @@ function parseArgs(argv) {
     else if (token === '--json') args.json = true;
     else if (token === '--days') args.days = Number(argv[++i]);
     else if (token === '--out') args.outDir = path.resolve(argv[++i]);
+    else if (token === '--tailnet-host') args.tailnetHost = argv[++i];
     else throw new Error('unknown argument: ' + token);
   }
   if (!Number.isFinite(args.days) || args.days <= 0) throw new Error('--days must be a positive number');
@@ -41,19 +42,15 @@ function parseArgs(argv) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const lan = lanIPv4Addresses();
-  if (lan.length === 0) {
-    console.warn('[gen-cert] WARNING: no non-internal LAN IPv4 found; SAN will only carry loopback/localhost');
-  }
-
-  const cert = await ensureCertificate({ outDir: args.outDir, force: args.force, days: args.days });
+  const tailnetHost = resolveTailnetHost(args.tailnetHost ?? process.env.CETUS_TAILNET_HOST);
+  const cert = await ensureCertificate({ outDir: args.outDir, force: args.force, days: args.days, tailnetHost });
   const facts = certFacts(cert.certPem);
   const pin = decodePin(facts.spkiSha256Base64url);
   const report = {
     repoRoot: REPO_ROOT,
     files: { crt: cert.crtPath, key: cert.keyPath, meta: cert.metaPath },
     reused: cert.reused,
-    lanAddresses: lan,
+    tailnetHost,
     selfsignedOptions: cert.plan ?? cert.meta?.plan ?? null,
     certificate: {
       subject: facts.subject,
@@ -85,7 +82,7 @@ async function main() {
   console.log('[gen-cert] crt     : ' + report.files.crt);
   console.log('[gen-cert] key     : ' + report.files.key + '  (lab-only; never ship/commit)');
   console.log('[gen-cert] meta    : ' + report.files.meta);
-  console.log('[gen-cert] LAN IPv4: ' + (lan.map((entry) => entry.iface + '=' + entry.address).join(', ') || '(none)'));
+  console.log('[gen-cert] tailnet : ' + tailnetHost);
   console.log('[gen-cert] subject : ' + facts.subject.replace(/\n/g, ', '));
   console.log('[gen-cert] issuer  : ' + facts.issuer.replace(/\n/g, ', '));
   console.log('[gen-cert] serial  : ' + facts.serialNumber);

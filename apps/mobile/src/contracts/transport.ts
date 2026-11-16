@@ -1,5 +1,5 @@
 /**
- * Transport contracts: every mobile/v1 byte on Android must travel through a
+ * Transport contracts: every mobile/v2 byte on Android must travel through a
  * pinned-TLS transport. The Node implementation (tests/e2e) and the Android
  * native module implement the same interface, so the protocol client never
  * depends on a platform API directly.

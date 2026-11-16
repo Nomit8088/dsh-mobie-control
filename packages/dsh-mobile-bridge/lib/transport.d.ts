@@ -25,7 +25,7 @@ export interface TransportDeps {
      * their assumption still aborts the connection here.
      */
     maxFrameBytes?: number;
-    pairingHandler: (body: unknown, remoteIp: string, reqHost?: string) => Promise<unknown>;
+    pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
 }
 export interface TransportCallbacks {
     onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
@@ -52,39 +52,29 @@ export declare class MobileConnection {
     readonly id: string;
     readonly remoteIp: string;
     readonly openedAt: number;
-    readonly transportKind: "lan" | "relay";
+    readonly transportKind: "tailnet";
     generation: number;
     negotiatedCapabilities: readonly string[];
     state: "awaiting-hello" | "ready" | "closing" | "closed";
     bindingId: string | undefined;
     deviceId: string | undefined;
     authEpoch: number | undefined;
-    authLeaseExpiresAt: number | undefined;
     private challenge;
     private helloInProgress;
     private challengeTimer;
-    private e2ee;
-    private e2eeRequired;
-    private e2eeInProgress;
-    private e2eeTimer;
-    private e2eeAuth;
-    private e2eeContext;
-    private e2eeDevicePublicKey;
     private idleTimer;
     private closedNotified;
     private pendingFrames;
     readonly transport: MobileTransport;
     private readonly socket;
     private readonly now;
-    constructor(transport: MobileTransport, socket: TransportSocketLike, remoteIp: string, now: () => number, transportKind?: "lan" | "relay");
+    constructor(transport: MobileTransport, socket: TransportSocketLike, remoteIp: string, now: () => number, transportKind?: "tailnet");
     private beginChallenge;
     private handleMessage;
     private handleHello;
-    private acceptE2ee;
     private handleRequest;
-    extendAuthLease(ttlMs?: number): void;
     touchIdle(): void;
-    send(frame: OutboundFrame, allowPlain?: boolean): boolean;
+    send(frame: OutboundFrame): boolean;
     private sendText;
     closeWithError(error: BridgeError): void;
     close(code: number, reason: string, notify?: boolean): void;
@@ -125,8 +115,7 @@ export declare class MobileTransport {
     retireConnection(connection: MobileConnection): void;
     /** Reserve authenticated capacity only after proving which binding is reconnecting. */
     checkReadyCapacity(bindingId: string): void;
-    registerVirtualConnection(socket: TransportSocketLike, remoteIp?: string, transportKind?: "lan" | "relay"): MobileConnection | undefined;
-    private registerConnection;
+    registerConnection(socket: TransportSocketLike, remoteIp: string): MobileConnection | undefined;
     start(): Promise<{
         wsUrl: string;
         httpUrl: string;

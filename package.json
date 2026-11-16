@@ -2,7 +2,7 @@
   "name": "dsh-mobile",
   "private": true,
   "version": "0.0.0",
-  "description": "Native Android remote control for DSH: App + Host bridge plugin + self-hosted Node.js/SQLite Gateway",
+  "description": "Embedded-tailnet Android client for DSH with a host-local bridge and signed APK update service",
   "type": "module",
   "packageManager": "pnpm@11.7.0",
   "engines": {

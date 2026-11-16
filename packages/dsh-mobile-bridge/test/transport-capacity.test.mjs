@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { MobileTransport } from "../src/transport.ts";
 import {
-  CAP_E2EE_V1, CLOSE_CODES, MAX_CONNECTIONS_PER_HOST, authProofContext,
-  b64urlEncode, createE2eeEphemeral, deriveDeviceId, e2eeHelloTranscript,
+  CLOSE_CODES, MAX_CONNECTIONS_PER_HOST, authProofContext,
+  b64urlEncode, deriveDeviceId,
   generateEd25519Identity, signText,
 } from "@dsh-mobile/protocol";
 
@@ -44,7 +44,7 @@ async function fixture(t, caps = []) {
     bindings: Object.fromEntries(Array.from({ length: MAX_CONNECTIONS_PER_HOST + 1 }, (_, index) => {
       const bindingId = `b${index}`;
       return [bindingId, { bindingId, deviceId, hostId: "host", role: "operator", authEpoch: 1,
-        certificateExpiresAt: now + 60000, authMode: "lan-local", createdAt: now }];
+        certificateExpiresAt: now + 60000, authMode: "host-local", createdAt: now }];
     })),
   };
   const ready = [];
@@ -55,13 +55,13 @@ async function fixture(t, caps = []) {
     pairingHandler: async () => {},
   }, { onReady(connection) { ready.push(connection); }, onRequest() {}, onClose() {} }, () => {});
   t.after(() => transport.stop());
-  const open = (kind = "lan") => {
+  const open = () => {
     const socket = new Socket();
-    return { socket, connection: transport.registerVirtualConnection(socket, "test", kind) };
+    return { socket, connection: transport.registerConnection(socket, "test") };
   };
   const helloFor = async ({ socket }, bindingId) => {
     const challenge = await socket.next("challenge");
-    return { t: "hello", v: "mobile/v1", nonce: challenge.nonce, hostId: "host", deviceId,
+    return { t: "hello", v: "mobile/v2", nonce: challenge.nonce, hostId: "host", deviceId,
       bindingId, authEpoch: 1, caps, proof: { alg: "Ed25519", sig: await signText(phone.privateKey,
         authProofContext(challenge.nonce, "host", deviceId, bindingId, 1)) } };
   };
@@ -70,7 +70,7 @@ async function fixture(t, caps = []) {
   const fill = async () => {
     const peers = [];
     for (let index = 0; index < MAX_CONNECTIONS_PER_HOST; index++) {
-      const peer = open(index % 2 ? "relay" : "lan");
+      const peer = open();
       await authenticate(peer, `b${index}`);
       peers.push(peer);
     }
@@ -79,17 +79,17 @@ async function fixture(t, caps = []) {
   return { transport, data, phone, ready, open, helloFor, receive, authenticate, fill };
 }
 
-test("direct and relay handshakes share a bounded pool and release before socket close", { timeout: 5000 }, async (t) => {
+test("tailnet handshakes use a bounded pool and release before socket close", { timeout: 5000 }, async (t) => {
   const h = await fixture(t);
-  const pending = Array.from({ length: MAX_CONNECTIONS_PER_HOST }, (_, index) => h.open(index % 2 ? "relay" : "lan"));
-  for (const kind of ["lan", "relay"]) {
-    const rejected = h.open(kind);
+  const pending = Array.from({ length: MAX_CONNECTIONS_PER_HOST }, (_, index) => h.open());
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const rejected = h.open();
     assert.equal(rejected.connection, undefined);
     assert.equal(rejected.socket.closes[0].code, CLOSE_CODES.rateLimited);
     assert.deepEqual(rejected.socket.frames, []);
   }
   pending[0].connection.close(1000, "cancelled");
-  const replacement = h.open("relay");
+  const replacement = h.open();
   assert.ok(replacement.connection);
   await replacement.socket.next("challenge");
   pending[0].socket.emit("close", 1000, "late close");
@@ -99,7 +99,7 @@ test("direct and relay handshakes share a bounded pool and release before socket
 test("a full host accepts a proven replacement and preserves every other binding", { timeout: 5000 }, async (t) => {
   const h = await fixture(t);
   const old = await h.fill();
-  const replacement = h.open("relay");
+  const replacement = h.open();
   assert.ok(replacement.connection);
   await h.authenticate(replacement, "b0");
   assert.equal(old[0].connection.state, "closed");
@@ -163,27 +163,4 @@ test("stop during challenge signing leaves no late challenge or timer", { timeou
   assert.equal(peer.connection.state, "closed");
   assert.deepEqual(peer.socket.frames.filter((frame) => frame.t === "challenge"), []);
   assert.equal(peer.connection.challengeTimer, undefined);
-});
-
-test("closed, revoked or duplicate E2EE handshakes cannot publish late ready", { timeout: 5000 }, async (t) => {
-  for (const terminal of ["close", "revoke", "duplicate"]) {
-    const h = await fixture(t, [CAP_E2EE_V1]);
-    const peer = h.open("relay");
-    await h.authenticate(peer, "b0");
-    assert.equal(h.ready.length, 0);
-    const hello = await peer.socket.next("hello_ok");
-    const context = { hostId: "host", deviceId: h.data.bindings.b0.deviceId, bindingId: "b0", authEpoch: 1,
-      generation: hello.generation, hostBootId: "boot" };
-    const ephemeral = createE2eeEphemeral();
-    const frame = { t: "e2ee/hello", v: 1, ek: ephemeral.publicKey,
-      sig: await signText(h.phone.privateKey, e2eeHelloTranscript(context, ephemeral.publicKey)) };
-    const accepting = h.receive(peer, frame);
-    if (terminal === "close") peer.connection.close(1000, "network lost");
-    else if (terminal === "revoke") h.data.bindings.b0.revokedAt = Date.now();
-    else await h.receive(peer, frame);
-    await accepting;
-    assert.equal(peer.connection.state, "closed", terminal);
-    assert.equal(peer.socket.frames.some((item) => item.t === "e2ee/accept"), false, terminal);
-    assert.equal(h.ready.length, 0, terminal);
-  }
 });

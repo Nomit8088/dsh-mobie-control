@@ -274,12 +274,11 @@ test("persisted suspension prevents any initial connection and explicit selectio
   assert.equal(store.getState().notifications.hosts[0].suspended, false);
 });
 
-test("rename, gateway updates and forget reconcile notification host metadata", async (t) => {
+test("rename and forget reconcile notification host metadata", async (t) => {
   const { store } = await boot();
   t.after(() => store.getState().dispose());
   assert.equal(await store.getState().renameHost(second.hostId, "工作电脑"), true);
   assert.equal(store.getState().notifications.hosts[1].hostName, "工作电脑");
-  assert.equal(await store.getState().setHostGateway(second.hostId, { url: "wss://gateway.example:8443", pin: "A".repeat(43) }), true);
   await store.getState().forgetHost(second.hostId);
   assert.equal(store.getState().notifications.hosts.some((host) => host.hostId === second.hostId), false);
 });

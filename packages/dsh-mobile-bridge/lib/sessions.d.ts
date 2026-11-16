@@ -1,5 +1,5 @@
 /**
- * DSH session adapter: maps mobile/v1 session methods onto
+ * DSH session adapter: maps mobile/v2 session methods onto
  * ctx.sessionController, owns per-connection follow subscriptions and forwards
  * raw durable events + assistant frames without changing seq/type
  * (docs/shared/protocol.md §5–§6).
@@ -151,7 +151,7 @@ export interface SessionServiceOptions {
      * carry, not what a user should wait for. Opening a session is an interactive
      * action, and a ~1 MiB window (the shape `maxMessages: 50` produces for a real
      * conversation — see the bridge log "trimmed to 247/264 records (994836B)")
-     * costs a full second or more on a cellular/relay path, which reads as "the
+     * costs a full second or more on a cellular path, which reads as "the
      * app is stuck". The snapshot is already pageable via `session/history`, so a
      * smaller opening window trades depth for a responsive open and the phone
      * fills in the rest as the user scrolls up.
@@ -234,7 +234,7 @@ export declare function mapUpstreamError(error: unknown): BridgeError;
  */
 export declare function mapCreateError(error: unknown): BridgeError;
 /**
- * Map one host SessionSummary row to the mobile/v1 projection. Only the title
+ * Map one host SessionSummary row to the mobile/v2 projection. Only the title
  * is kept from the official projection block: the full projection hints make a
  * 70-session list exceed the 1 MiB bridge->mobile frame budget.
  */
@@ -355,8 +355,7 @@ export declare class SessionService {
     /**
      * Byte budget for any bridge→phone payload that must stay inside one frame.
      *
-     * Reserve the seal envelope, AEAD tag and base64 expansion even for peers
-     * without E2EE, then leave room for response/id overhead.
+     * Leave room for the response envelope and request id overhead.
      */
     private get frameBudgetBytes();
     /**
@@ -369,7 +368,7 @@ export declare class SessionService {
      *    opening a session responsive on a slow link: a 50-message window reaches
      *    ~1 MiB for a real conversation (see the bridge log "trimmed to 247/264
      *    records (994836B)"), and moving/parsing that on every open is felt as
-     *    several seconds of "nothing happened" on cellular or through the relay.
+     *    several seconds of "nothing happened" on cellular.
      *    The erased prefix stays reachable through `session/history`, which the
      *    phone already calls when the user scrolls up.
      */

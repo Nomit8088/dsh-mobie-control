@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pairingFixture } from './pairing-fixture.mjs';
 /**
  * Real-admin-API acceptance check for task-1 (no DSH process needed).
  *
@@ -74,13 +75,7 @@ const TOKEN = tokenInfo.token;
 
 const server = new AdminServer({
   info: async () => ({ host: { hostId: state.hostId, name: 'check-host' }, adminUrl: server.url }),
-  newPairing: async () => ({
-    code: '482913',
-    expiresAt: Date.now() + 60_000,
-    pairingUri: 'dshmobile://pair?v=1&u=wss%3A%2F%2F127.0.0.1%3A3780%2Fmobile%2Fv1',
-    lanAddresses: ['127.0.0.1'],
-    qr: { u: 'wss://127.0.0.1:3780/mobile/v1', hn: 'check-host', h: state.hostId, fp: 'AA:BB:CC', c: '482913', exp: Date.now() + 60_000 },
-  }),
+  newPairing: async () => pairingFixture({ hostId: state.hostId, hostName: 'check-host' }),
   bindings: () => ({ hostId: state.hostId, items: state.bindings.map((item) => ({ ...item })) }),
   revoke: async (input) => {
     const body = typeof input === 'object' && input !== null ? input : {};

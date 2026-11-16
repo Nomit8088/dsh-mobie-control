@@ -219,53 +219,15 @@ test("a late forget checks binding identity atomically and cannot delete or dese
 test("re-pairing the same identity preserves note, visibility and position but uses new QR endpoints", async (t) => {
   const { deps, store, state } = await fixture(t);
   await state().renameHost("b", "local note"); await state().setHostVisibility("b", false);
-  await state().setHostGateway("b", { url: "wss://old-gateway.example", pin: "A".repeat(43) });
-  await pair(state, store, deps, makeFakeHost({ hostId: "b", bindingId: "new-b", hostName: "QR name", wsUrl: "wss://new-lan.example/mobile/v1", gatewayUrl: "wss://new-gateway.example", gatewayPin: "B".repeat(43) }));
+  await pair(state, store, deps, makeFakeHost({ hostId: "b", bindingId: "new-b", hostName: "QR name", wsUrl: "wss://new.example.ts.net/mobile/v2" }));
   const saved = await deps.hostStore.get("b");
   assert.equal(saved.bindingId, "new-b"); assert.equal(saved.hidden, true); assert.equal(saved.hostName, "local note");
-  assert.equal(saved.wsUrl, "wss://new-lan.example/mobile/v1"); assert.equal(saved.gatewayUrl, "wss://new-gateway.example");
-  assert.equal(saved.gatewayPin, "B".repeat(43));
+  assert.equal(saved.wsUrl, "wss://new.example.ts.net/mobile/v2");
   assert.deepEqual(ids(state()), ["a", "b", "c"]);
   assert.equal(binding(state(), "b").hidden, true);
   await pair(state, store, deps, makeFakeHost({ hostId: "b", bindingId: "changed-identity", hostPubKey: "Z".repeat(43), hostName: "different identity" }));
   assert.equal(binding(state(), "b").hostName, "different identity");
   assert.equal(binding(state(), "b").hidden, false);
-});
-
-test("a transport change completing after a host switch or re-pair cannot reconnect the replacement", async (t) => {
-  for (const repairing of [false, true]) {
-    const input = hosts(); input[0] = { ...input[0], gatewayUrl: "wss://gateway.example", gatewayPin: "A".repeat(43) };
-    const { deps, store, state } = await fixture(t, input);
-    const gate = deferred(); const started = deferred();
-    const disconnect = deps.client.disconnect.bind(deps.client);
-    deps.client.disconnect = async (options) => {
-      await disconnect(options);
-      if (options?.reason === "preferred-transport") { started.resolve(); await gate.promise; }
-    };
-    const changing = state().setPreferredTransport("a", "relay"); await started.promise;
-    if (repairing) await pair(state, store, deps, makeFakeHost({ hostId: "a", bindingId: "new-a" }));
-    else await state().selectHost("b");
-    const before = deps.client.calls.length; const toast = state().toast;
-    gate.resolve();
-    assert.equal(await changing, false);
-    await tick();
-    assert.equal(deps.client.calls.length, before, "old disconnect completion cannot reconnect the newly selected binding");
-    assert.deepEqual(state().toast, toast);
-    assert.equal(state().currentHostId, repairing ? "a" : "b");
-    if (repairing) assert.equal(binding(state()).bindingId, "new-a");
-  }
-});
-
-test("a transport metadata refresh cannot toast success after its binding was replaced", async (t) => {
-  const runtime = notificationRuntime();
-  const { deps, store, state } = await fixture(t, hosts(), runtime);
-  const gate = deferred(); const started = deferred(); let hold = true;
-  runtime.refreshHosts = async () => { if (hold) { hold = false; started.resolve(); await gate.promise; } };
-  const changing = state().setPreferredTransport("b", "lan"); await started.promise;
-  await pair(state, store, deps, makeFakeHost({ hostId: "b", bindingId: "new-b" }));
-  const toast = state().toast;
-  gate.resolve(); assert.equal(await changing, false);
-  assert.deepEqual(state().toast, toast);
 });
 
 test("a pairing paused at notification refresh cannot connect a forgotten or deselected binding", async (t) => {

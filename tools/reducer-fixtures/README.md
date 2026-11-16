@@ -1,7 +1,7 @@
 # Chat reducer fixtures (S29)
 
 Replay fixtures for `apps/mobile/src/chat` (feature S29, docs/shared/protocol.md
-§6.2/§6.2.1/§6.4). A fixture is a recorded, ordered list of `mobile/v1` values:
+§6.2/§6.2.1/§6.4). The fixture schema records business values without a transport handshake; existing real captures came from historical `mobile/v1`. A fixture is an ordered list of:
 session snapshots, durable `event` frames, assistant `frame`s and history pages.
 The same file format is used by:
 
@@ -136,10 +136,10 @@ Known real-capture boundaries (as established with e2e):
   `dsh-tool-terminal` (minimal preset, Windows PTY) can exceed it; producing
   such a capture would require an e2e-only patch. The reducer's tool-result
   truncation path is covered by synthetic `samples/tools-unknown-truncated.json`.
-- **Compaction cannot be triggered through the mobile/v1 whitelist** (no
+- **Historical captures did not trigger compaction through the then-current mobile/v1 whitelist** (no
   `compact` method); a real compaction capture must come from a desktop/DSH
   native session. Synthetic `samples/compaction-replace.json` covers the reducer
-  path and is currently the accepted evidence.
+  path and is the recorded evidence for these captures. Current clients may expose host commands through optional `command/execute`; that does not turn the existing recordings into new mobile/v2 or device acceptance.
 - hash convention: bytes/SHA-256 of the complete JSON file including the
   trailing newline (`Get-FileHash`-compatible). Existing capture files are not
   rewritten; new scenarios use new file names.

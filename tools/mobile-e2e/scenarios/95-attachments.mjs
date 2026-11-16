@@ -2,7 +2,7 @@
 /**
  * attachments (S14/S15): REAL App ProtocolConnection + REAL bridge/dsh.
  *
- * Covers the mobile/v1 attachment wire path end to end:
+ * Covers the mobile/v2 attachment wire path end to end:
  *   hello_ok caps/limits -> attachment/begin (idempotent resume) ->
  *   attachment/chunk (ordered, duplicate-tolerant) -> attachment/commit ->
  *   session/send with text+file content -> durable user/message carries the

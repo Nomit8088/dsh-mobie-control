@@ -37,14 +37,14 @@ function native(patch = {}) {
 
 test("abort before dispatch does not call native request or cancellation", async () => {
   const fake = native(), controller = new AbortController(); controller.abort();
-  await assert.rejects(createNativeTransport().request("https://fake", "pin", { signal: controller.signal }), { name: "AbortError" });
+  await assert.rejects(createNativeTransport().request("https://100.64.0.8/mobile/v2/pair/claim", "pin", { signal: controller.signal }), { name: "AbortError" });
   assert.deepEqual(fake.calls, []); assert.deepEqual(fake.cancels, []);
 });
 
 test("in-flight cancellation rejects promptly and ignores late native success", async () => {
   const gate = deferred(), fake = native({ request: (...args) => { fake.calls.push(args); return gate.promise; } });
   const controller = new AbortController();
-  const promise = createNativeTransport().request("https://fake", "pin", { signal: controller.signal });
+  const promise = createNativeTransport().request("https://100.64.0.8/mobile/v2/pair/claim", "pin", { signal: controller.signal });
   const requestId = fake.calls[0][5]; assert.equal(typeof requestId, "number");
   controller.abort();
   await assert.rejects(promise, { name: "AbortError" });
@@ -55,7 +55,7 @@ test("in-flight cancellation rejects promptly and ignores late native success", 
 test("abort between native resolution and JS continuation still rejects", async () => {
   const gate = deferred(), fake = native({ request: (...args) => { fake.calls.push(args); return gate.promise; } });
   const controller = new AbortController();
-  const pending = createNativeTransport().request("https://fake", "pin", { signal: controller.signal });
+  const pending = createNativeTransport().request("https://100.64.0.8/mobile/v2/pair/claim", "pin", { signal: controller.signal });
   gate.resolve(response);
   await Promise.resolve();
   controller.abort();
@@ -65,7 +65,7 @@ test("abort between native resolution and JS continuation still rejects", async 
 test("settled request removes abort listener and manifest has a unique request id", async () => {
   const fake = native(), controller = new AbortController();
   const transport = createNativeTransport();
-  assert.deepEqual((await transport.request("https://fake", "pin", { signal: controller.signal })).json, { ok: true });
+  assert.deepEqual((await transport.request("https://100.64.0.8/mobile/v2/pair/claim", "pin", { signal: controller.signal })).json, { ok: true });
   controller.abort(); assert.deepEqual(fake.cancels, []);
   await createNativeUpdateBridge().requestManifest("https://fake/manifest", "pin");
   assert.notEqual(fake.calls[0][5], fake.calls[1][5]);
@@ -75,7 +75,7 @@ test("settled request removes abort listener and manifest has a unique request i
 test("socket closed during startup suppresses late open and text but reports one close", async () => {
   const gate = deferred(); let listener;
   native({ addListener: (_name, fn) => { listener = fn; return { remove() {} }; }, openSocket: () => gate.promise, closeSocket: async () => null });
-  const seen = [], socket = createNativeTransport().openSocket("wss://fake", "pin", {
+  const seen = [], socket = createNativeTransport().openSocket("wss://100.64.0.8/mobile/v2", "pin", {
     onOpen: () => seen.push("open"), onText: () => seen.push("text"), onError: () => seen.push("error"), onClose: () => seen.push("close"),
   });
   socket.close();

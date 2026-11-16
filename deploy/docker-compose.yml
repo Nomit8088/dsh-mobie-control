@@ -19,7 +19,7 @@ services:
     volumes:
       - gateway-data:/var/lib/dsh-gateway
     # data dir secrets: gateway.sqlite, gateway.cert, gateway.key,
-    # admin.token, worker.credential. Keep the volume private.
+    # admin.token, update artifacts. Keep the volume private.
 
 volumes:
   gateway-data:

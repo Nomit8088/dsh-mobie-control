@@ -22,10 +22,10 @@ import z from "@deepseek-ai/schemastery";
 export const Config = z.object({
   /**
    * Concrete local address to bind. Left unset the bridge picks the first
-   * non-internal IPv4. Not volatile: a wrong value takes the host off the LAN.
+   * local Tailscale IP. Other network addresses are rejected.
    */
   host: z.string(),
-  /** TLS listener port for the phone-facing `mobile/v1` WebSocket. */
+  /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
   port: z
     .number()
     .step(1)
@@ -112,16 +112,6 @@ export const Config = z.object({
     .default(false)
     .description("上面的目录不存在时自动创建；关闭时报错而不是静默降级。")
     .volatile(),
-  /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443). */
-  gatewayUrl: z.string(),
-  /** P3 self-hosted Gateway SPKI pin (base64url). */
-  gatewayPin: z.string(),
-  /** Gateway worker credential. */
-  gatewayWorkerCredential: z.string(),
-  /** One-time host-enroll join code for first Gateway registration. */
-  gatewayEnrollCode: z.string(),
-  /** Enable outbound Gateway uplink connection. */
-  gatewayEnabled: z.boolean().default(false),
   /**
    * Register the write-capable device tools (`device_fs_write`). Default false:
    * fail-closed, the read-only tool set is the shipped posture.

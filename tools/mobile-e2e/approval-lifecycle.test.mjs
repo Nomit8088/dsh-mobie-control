@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { Bridge } from "../../packages/dsh-mobile-bridge/src/bridge.ts";
 import { apply, inject } from "../../packages/dsh-mobile-bridge/src/index.ts";
+import { resolveTailnetHost } from "./lib/tailnet.mjs";
 
 // Uses the exact Cordis shipped with the installed DSH. No DSH GUI is started,
 // no model is called, and no existing 3080 process or user profile is modified.
@@ -25,7 +26,8 @@ async function waitFor(predicate, label) {
   }
 }
 
-test("installed DSH Cordis reload awaits bridge teardown; first answer after reload reaches owner", async (t) => {
+test("installed DSH Cordis reload awaits bridge teardown; first answer after reload reaches owner", { skip: !process.env.CETUS_TAILNET_HOST && 'requires explicit CETUS_TAILNET_HOST and network integration permission' }, async (t) => {
+  const tailnetHost = resolveTailnetHost(process.env.CETUS_TAILNET_HOST);
   const received = [];
   const sockets = [];
   const server = createServer(async (req, res) => {
@@ -71,7 +73,7 @@ test("installed DSH Cordis reload awaits bridge teardown; first answer after rel
   });
   await mkdir(".tmp", { recursive: true });
   const dataDir = await mkdtemp(path.resolve(".tmp/approval-lifecycle-"));
-  const fiber = root.plugin({ name: "mobile-approval-lifecycle", inject, apply }, { host: "127.0.0.1", port: 0, adminPort: 0, dataDir });
+  const fiber = root.plugin({ name: "mobile-approval-lifecycle", inject, apply }, { host: tailnetHost, port: 0, adminHost: "127.0.0.1", adminPort: 0, dataDir });
   t.after(async () => {
     await fiber.dispose();
   });

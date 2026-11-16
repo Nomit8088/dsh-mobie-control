@@ -1,593 +1,179 @@
-# mobile/v1 协议参考
+# mobile/v2 协议参考
 
-> 状态：当前维护的协议参考。运行时类型、校验与签名上下文集中在[共享协议源码](../../packages/mobile-protocol/src/index.ts)，跨端新增接口同时更新本文及消费者测试。
-> 本文保留原 P0–P3 编号供源码注释追溯；阶段、原型验证和取舍节只说明历史来源，当前功能/待验收范围见[现状表](feature-matrix.md)。
-> 当前部署为 Node.js + SQLite Gateway，设备鉴权使用有状态 session token；旧 JWT / Cloudflare DO 方案见[历史安全草案](../archive/design/security-v1-draft.md)，不作为现实现的端点或时效保证。
-> 当前信任边界见[安全与权限](security.md)，DSH 0.2.1-rc.2 带版本依据见[实现事实](implementation-facts.md)。
+状态：当前开发源码规范。`mobile/v2` 是不兼容旧业务连接的版本；当前版本号未递增，不表示新 APK、bridge 或分发服务已发布、安装或真实连通。历史 `mobile/v1` 发布与验收事实见[发布记录](../releases.md)及[归档](../archive/README.md)。
 
-## 当前接口入口
+## 1. 范围与责任
 
-| 接口族 | 权威类型 / 校验 | 实现和阅读入口 |
-| --- | --- | --- |
-| 帧、认证与 caps | [frames](../../packages/mobile-protocol/src/frames.ts)、[constants](../../packages/mobile-protocol/src/constants.ts)、[sign](../../packages/mobile-protocol/src/sign.ts) | 本文 §2–§4 |
-| 会话、队列、配置、活动与目标 | [methods](../../packages/mobile-protocol/src/methods.ts)、[controls](../../packages/mobile-protocol/src/controls.ts)、[activity](../../packages/mobile-protocol/src/activity.ts)、[goals](../../packages/mobile-protocol/src/goals.ts) | §5–§7；queue/update 使用能力位 session/queue；Goal 读写能力独立 |
-| 手机控制 v2 | [device-control](../../packages/mobile-protocol/src/device-control.ts) | [手机控制](../app/device-control.md)、[原生支持边界](../../apps/mobile/modules/dsh-mobile-native/CONTROL-V2.md) |
-| Gateway 接入与连接 | [HTTP routes](../../packages/gateway/src/routes.ts)、[connect](../../packages/gateway/src/connect.ts)、[router](../../packages/gateway/src/router.ts) | §2.7、§3.2.4、§8 与[网关指南](../gateway/operations.md) |
-| 主会话完成通知 | [notifications](../../packages/mobile-protocol/src/notifications.ts) | §5.15；可选 notification/subscribe，独立于聊天订阅 |
-| 已有定时计划管理 | [schedules](../../packages/mobile-protocol/src/schedules.ts) | §5.16；记录/状态 CAS 与投递证据，按实际 Host 服务及扩展开放 |
-| 可信插件交互 | [plugin-interactions](../../packages/mobile-protocol/src/plugin-interactions.ts) | §5.17；可信 provider 注册、单次租约及闭合效果，独立于只读工具 metadata |
-| APK 更新 | [update](../../packages/mobile-protocol/src/update.ts) | §15 |
+手机业务只经 App 内嵌 Tailscale 用户态网络连接目标 bridge。bridge 是配对、设备绑定与业务授权的本地权威；网络登录不授予业务权限。Gateway 只提供独立 APK 分发与管理，不能代理业务或签发业务凭据。旧 LAN、Gateway relay/uplink/session/auth-sync 与可选帧加密协议均已移除。
 
-## 0. 标记与范围
+会话业务仍适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。[宿主事实](implementation-facts.md)只对记录的 DSH 版本有效，旧网络研究不覆盖本版。
 
-### 0.1 状态标记（全文统一）
+源码依据：[常量](../../packages/mobile-protocol/src/constants.ts)、[帧](../../packages/mobile-protocol/src/frames.ts)、[签名](../../packages/mobile-protocol/src/sign.ts)、[证书](../../packages/mobile-protocol/src/cert.ts)、[QR](../../packages/mobile-protocol/src/qr.ts)、[端点校验](../../packages/mobile-protocol/src/tailnet.ts)。
 
-| 标记 | 含义 | 适用范围 |
-|---|---|---|
-| ✅源码确认 | 在 DSH 0.2.1-rc.2 安装包类型/实现中直接读到（引用 `implementation-facts.md` 节号） | DSH 行为 |
-| ✅已运行验证 | 真实 DSH 进程上的探针/桥接实测：`tools/protocol-probe`（P0 范围，§F、`p0-probe-report.md`）与 `tools/bridge-probe`（P1：协议/bridge 行为，`p1-bridge-report.md`） | DSH 行为 + P1 实现 |
-| ⏳待验证 | 只有设计推断，必须由 P1 原型或后续探针证明；**不得当成已实现保证** | 手机/ bridge /Gateway 机制 |
-| 【协议定义】 | 本文规定的 `mobile/v1` 规则，不依赖任何未核实的 DSH 事实；实现必须遵守 | mobile/v1 |
-| 【P2】/【P3】 | 原设计引入该接口的阶段标签，当前状态见现状表 | 历史来源 |
+## 2. 传输与生命周期
 
-**实现状态声明**：bridge、Android App、Gateway 中继、附件/交付物、会话组织/队列和手机控制 v2 均有当前实现；测试/构建证据与设备/生产验收分别记录。小米推送尚待开发。可选 `e2ee/v1` 已实现，未协商时 Gateway 仍可读明文，详见[现状表](feature-matrix.md)。原 P1/P2 报告仅作为历史验收证据。
-
-### 0.2 最初 P1 的范围（历史背景）
-
-- 传输：局域网直连 WSS（bridge 自有监听器；官方 Web API 不暴露给手机）。
-- 方法：会话列表/历史/发送/停止/订阅（含 assistant 流）、pending 交互、设备信息；
-  可选（按 caps 开放）：搜索、新建、重命名、fork。
-- 安全：设备 Ed25519 身份 + 主机签名的绑定证书 + QR 指纹固定 + 挑战-响应 + authEpoch。
-- 不做：终端、设置、插件管理、任意文件浏览、账号体系。帧级 E2EE 是可选能力；未协商时 Gateway 仍是可读内容的中继。
-
-> **P3 追加（2026-10-19）**：`workspace/list` 与 `session/create.workspaceId`（工作区分类与选择，§5.8/§5.9）。
-> 只读分类 + 创建时指定归属，不含工作区增删改与归档动作。
-
-### 2026-10-21 协议扩展：会话活动（S19/S20）
-
-只在 App 会话页使用。完整 request/value 类型见 `packages/mobile-protocol/src/activity.ts` 与 `methods.ts`；桥接实现见 `packages/dsh-mobile-bridge/src/activity.ts`。以下均为【协议定义】，接口匹配已安装 DSH 的 `subagents.listDescendants`、`sessionController.follow/page` 和 `jobs.list/get/readAt/kill` 源码与声明。
-
-| 方法 / 同名 capability | 参数 | 语义 |
-|---|---|---|
-| `session/activity` | `sessionId` | 返回子代理后代目录、精确归属当前会话的 jobs、各能力 support 与 truncated 标记；不含 unowned jobs |
-| `session/activity/history` | `sessionId, childSessionId, throughSeq?, beforeSeq?, maxMessages?` | 每次校验子代理后代归属；首读仅取临时 follow opening snapshot 后释放；后续固定 throughSeq 分页；不替换主订阅、不恢复子代理执行 |
-| `session/job/output` | `sessionId, jobId, from?, maxBytes?` | `readAt` 非消费读取；from/next 为绝对 UTF-8 字节偏移；lossy 表示保留窗口缺口，truncated 表示仍有下一段；响应按真实序列化字节限幅 |
-| `session/job/kill` | `sessionId, jobId, reason?` | 再校验绑定和精确 owner 后请求停止；requested 仅代表请求受理，实际终态需后续列表/输出确认 |
-
-`session/activity` 可在底层服务缺失时返回各 support=false；其余 capability 依服务实际能力公布。无能力的旧 bridge 不影响聊天。子代理 `inactive` 仅表示当前空闲，不代表成功；external/诊断条目无可读本地历史。job 输出不调用消费式 `jobs.read`，不取走模型的一次性结果。所有新方法均遵循既有绑定吊销检查与帧上限。历史 maxMessages 默认 30、上限 100，单次输出原始文本上限 64 KiB（还受帧预算与 chunk 数限制）。
-
-### 0.3 非目标
-
-- 不透传 DSH 官方 Web 信封（`{type:'client-request', rpcId, method, payload}`、`/api/remote.mux` 的
-  `open/item/end` 流信封、`$events` 帧）给手机。手机看到的永远是本文定义的 `{t:...}` 帧。
-  理由见 §12「协议取舍」。
-- 不承诺「按 `lastSeq` 增量恢复」：DSH 官方 `session/follow` **没有 `lastSeq`**（`implementation-facts.md`
-  §A5、§C3），bridge 首版也不提供事件 journal。
-- 未协商 `e2ee/v1` 时不承诺端到端加密（见 `security.md`）。
-
-### 0.4 方法命名约定（与主设计文档对照）
-
-- 本文与主设计文档 §4.2 的架构级表格**统一使用斜杠形式**；下表保留早期点号速览的历史对照，
-  实现与协议包**只使用本文的斜杠形式**：
-
-| 主设计文档速览写法 | 本文规范名 |
-|---|---|
-| `sessions.list` / `sessions.search` / `sessions.create` / `sessions.rename` / `sessions.fork` | `session/list` / `session/search` / `session/create` / `session/rename` / `session/fork` |
-| `session.history` / `session.send` / `session.stop` | `session/history` / `session/send` / `session/stop` |
-| `session.follow` | `session/subscribe`（语义 = follow；见 §5.7） |
-| `session.projections` / `session.queueUpdate`（旧速览名） | `session/projections`；当前队列写方法为 `session/queue/update`，能力位 `session/queue` |
-| `approval.respond` / `question.respond` | `approval/respond` / `question/respond` |
-| `pair.claim` / `devices.*` / `push.register`（P3） | HTTP `POST /mobile/v1/pair/claim`（§3.2.2）；`devices.*` 不在 v1 白名单；`push/register` 走 P3 Gateway HTTP |
-| （设计文档未列） | `host/info`、`pending/list`、`session/unsubscribe`、`session/subscribeControl`（P2）、`workspace/list`（P3）是本文新增的最小方法 |
-
-
----
-
-## 1. DSH 事实约束 → 协议后果
-
-本章把 `implementation-facts.md` 的关键结论翻译成协议规则。实现时如果对某条帧语义有疑问，先回本表。
-
-### 1.1 关键事实速查表
-
-| # | DSH 事实（引用） | 对 mobile/v1 的后果 |
-|---|---|---|
-| 1 | 业务入口是 `ctx.sessionController`，不是 `ctx.sessions`；后者只是 live SessionStore（§A1、§A2） | 所有会话方法都必须映射到 `sessionController` 的公开方法（表见 §5.1）；不得绕到 `ctx.sessions` 实现业务 |
-| 2 | `session/list` 的 wire 参数只有一个保留字段 `_request`；`session/follow` 是 `request`（§A3、§A5） | 手机协议**隐藏**官方 arg 名；bridge 负责「手机 args → 官方 wire args」映射，手机永远传 `{}` / 业务字段 |
-| 3 | `prompt` 的 `requestId` 由客户端生成并持久化到 user message；同 `requestId` 重试不产生重复消息（§A4） | `session/send` 必须带客户端 `requestId`；重试规则见 §4.4 |
-| 4 | `prompt.mode` 为 `'queue'` 或 `'steer'`：`steer` → `agent.steer`，否则 `agent.followup`（§A4） | 协议保留 `mode` 字段，语义由 DSH 决定；`steer` 不等于取消（取消是 `session/stop`） |
-| 5 | `session/follow` 没有 `lastSeq`；返回首帧 `snapshot {header, cursor, records, hasMore, projections, assistantStream?}`，之后 `event`/`assistant-stream`（§A5） | 订阅模型 = snapshot-first；**恢复 = 重连 + 重新 subscribe 拿新 snapshot**（§6.6） |
-| 6 | 持久事件 `seq` 严格连续；跳号时官方 follow 直接失败（`lib/index.js:1611–1613`，§A5） | bridge/客户端都不得吞 seq；任何缺口 = 必须重同步（§6.5） |
-| 7 | assistant 流是进程内临时状态：`attemptId/revision/index`；baseline 含 `revision/activeAttempt`；`index` dense 0-based；`end.outcome` 为 `committed` / `abandoned`（§C2） | 独立帧类型 `assistant`，与持久 `event` 帧分开；客户端必须实现 rebaseline 状态机（§6.3–§6.5） |
-| 8 | 审批/提问有两层：Cordis waterfall 串行 vs Gateway `$events` 广播抢答；只有 owner principal 能答（§B1、§B3） | bridge 不作为「第二个 answerer」，而是作为「一个 owner 事件客户端」参与同一广播（§7、§11 ⏳） |
-| 9 | `$events/result` 的 outcome `kind:'rejected'` 表示 **listener 异常**，不是用户拒批；用户拒批是 `{kind:'result', value:'rejected'}`（§B3） | 协议层必须把两者分开（§7.7）；bridge 不得把 `kind:'rejected'` 渲染成「用户拒绝」 |
-| 10 | 审批结果词表：`allowed-once`、`rejected`、`cancelled`、`unavailable`；其中 `allowed-once` 是唯一授权（§B2） | 手机可上报的值只有 `allowed-once` / `rejected`；`cancelled`/`unavailable` 只能由 DSH/bridge 产生（§7.3、§7.7） |
-| 11 | 新 owner `$events` 连接会收到仍未结算的 live pending 瀑布帧重投；只重投 waterfall，不重放普通 emit（§B4） | pending 必须能在重连后恢复；`pending/list` + 重投帧是恢复通道（§7.6） |
-| 12 | 审批审计 ID（`ApprovalRequestId`）与 Gateway `eventId` 是两套身份、无映射；clientId 也会变（§B4） | `pendingId` 必须由 bridge 自己按**持久身份**派生；答复句柄要按重投重新绑定（§7.1） |
-| 13 | 提问有 `open`（只能走当前 waterfall）与 `continued`（只能走 `userQuestions.answer`，会 steer 一条用户消息）两条回答路径；重复回答抛 `REPLY_QUEUED`（§B5） | 手机只调一个 `question/respond`；bridge 内部路由；协议暴露 `phase/answerPath` 供 UI 展示（§7.4） |
-| 14 | 官方 Web 认证只有 cookie，没有 Authorization/API key/设备证书；官方无 logout/吊销（§D1、§G） | 设备身份与吊销必须自建；手机不复用官方 owner cookie（§3、§8） |
-| 15 | `dsh-host-webserver` 允许绑定**具体 LAN IP**，但「把官方 Web API 直接绑 LAN」不是产品方案（§D2、§G6） | P1 用 bridge 自有 TLS 监听器；官方接口只在进程内 loopback 给 bridge 自己用（⏳ §11） |
-| 16 | 一次性核销与吊销需要原子持久状态 | 当前 Gateway 用 SQLite 事务保存接入码、绑定、session 与吊销；socket 路由和挑战暂存在内存。原 Cloudflare 比较仅为 §E 历史调研 |
-
-### 1.2 设计原则
-
-1. **语义对齐官方，形状自研**：方法名与字段语义尽量贴官方（`session/list`、`requestId`、`seq`、
-   `attemptId/revision/index`），但信封与流多路复用完全自研 `{t:...}`，不追求与官方 wire 互通。
-2. **可靠性优先于省流量**：持久事件**不丢 `seq`、不合并、不重排**；单帧过大时只允许「截断内容 + 标记」，
-   不允许「忽略某个 seq」。
-3. **幂等身份显式化**：发送用客户端 `requestId`；交互操作用 `pendingId`；订阅用 `subId`。
-   任何「重试」都必须命中同一身份。
-4. **快照优先、增量不做承诺**：首版恢复靠 snapshot + history page + assistant baseline；
-   事件真出现缺口时只承诺「消息级重载」，不承诺恢复缺口内的非消息事件（§6.5，透明写清）。
-5. **同一帧、两种传输**：LAN 直连与 P3 Gateway 中继上跑的是**同一套 mobile/v1 帧**；
-   Gateway 只加路由/鉴权上下文（§2.7），不改业务帧。
-6. **安全与功能分离**：协议只定义「能做什么/怎么做」，信任边界与吊销闭环在 `security.md`；
-   协议里的 `authEpoch`、`binding/revoked` 是两本文档的接口点。
-
-### 1.3 阶段边界（P1 / P3，先定清楚）
-
-| 能力 | P1（LAN 直连） | P3（Gateway 中继） |
-|---|---|---|
-| 传输 | bridge 自监听 TLS（自签 + QR 指纹固定）✅ | 手机 → Gateway（**自签 + pin**）；Gateway ↔ bridge 出站 WSS（**自签 + pin + workerCredential**）。**P3a 已落地**（源码 / 进程测试）；真机 4G ⏳ 见 [p3-selfhost-gateway.md](../archive/design/p3-selfhost-gateway.md) |
-| 设备身份 | Ed25519 密钥对 + 主机签名绑定证书 | 同一密钥/证书；另由 Gateway 用同一 device 公钥/绑定记录签发 **session token（设备签名续期）** ✅源码确认 |
-| 连接鉴权 | 主机直接验设备挑战签名 + 校验 `authEpoch` | Gateway 验 session token + 设备签名后准入；**bridge 仍独立验设备签名 + `authEpoch`**（双端）；gateway-managed 租约 10 min ✅源码确认 |
-| 授权权威 | bridge 本地 binding 记录 | bridge 仍是**操作授权权威**；Gateway 镜像 `authEpoch`/吊销用于准入与路由 |
-| 一次性码核销 | bridge 进程内串行化 + store 事务内复核（✅ P1 已验证并发 8 路） | Gateway **SQLite 单库事务**原子核销 ✅源码确认（进程测试）；公网爆破面 ⏳ |
-| 吊销 | 本地版本 + 立即关 WS | 再加 Gateway 关存量 WS + 拒发 token + bridge 先同步。**操作入口是 loopback admin / CLI**，公网 8443 不提供 `/admin/*` |
-| 状态 | ✅ P1 LAN 已运行验证（bridge-probe R1–R6；含并发配对/逐请求吊销） | **P3a 通道已实现**（session / uplink / relay / SQLite）；**推送未做**；**App relay 真机 4G 未验收** ⏳ |
-
-**P1/P3 边界一句话**：P1 的 LAN 路径不依赖 Gateway；P3 只是把同一 mobile/v1 帧搬到一个可信中继上，
-并给中继增加「准入（session token）+ 吊销传播」职责，**不把本地授权搬走**。
-
-> P3 的部署形态已改为**自托管 Node.js + SQLite（纯公网 IP，自签 + pin）**，Cloudflare 降为备选；
-> 帧与握手语义不受影响。见 [p3-selfhost-gateway.md](../archive/design/p3-selfhost-gateway.md)。
-
----
-
-## 2. 传输与连接
-
-### 2.1 传输方式
-
-| 场景 | 传输 | TLS | 证书 | 状态 |
-|---|---|---|---|---|
-| P1 产品路径（LAN） | WSS，bridge 自有监听器 | TLS 1.2+ | 自签证书，手机按 QR 里的 SPKI 指纹固定 | ✅已运行验证（tls-lab pin 正/误 + bridge-probe pinned WSS R1–R6） |
-| P3 产品路径（外网） | WSS → Gateway；bridge 出站 WSS → Gateway | TLS 1.2+ | **两端均为自签证书 + SPKI pin**；Gateway↔bridge 另用 worker 凭据 | **P3a 已落地**（进程级）；真机 4G / 推送 ⏳（见 [p3-selfhost-gateway.md](../archive/design/p3-selfhost-gateway.md)） |
-| 开发/测试 | `ws://127.0.0.1:<port>` 仅限本机测试客户端 | 无 | 无 | 允许；**不得**用于真机产品 |
-
-规则【协议定义】：
-
-- 产品路径**禁止明文 `ws://`**；手机端不得提供「忽略证书/降级到明文」开关。
-- P1 的 TLS 固定目标是证书的 **SPKI SHA-256**（`fp`，QR 提供），不是 CA 链；固定失败即中止连接并且不发送任何设备身份帧。
-- P1 bridge 证书建议长有效期（如 10 年）并在证书 SAN 中带上当前 LAN IP；**不依赖**手机做主机名校验，
-  因为 LAN IP 会变，身份由「TLS pin + 主机 Ed25519 公钥」双重固定（§3.2）。
-- **P2 Android 实现（✅已运行验证，模拟器）**：RN 内置 `fetch`/`WebSocket` 无法为单连接设置自定义 trust store
-  （RN 0.88 源码确认；依据见 `docs/archive/reports/p2-spikes.md` §1），因此 App 用自研 Kotlin Expo Module（独立 OkHttp client +
-  自定义 `X509TrustManager`）校验证书 leaf 的 SPKI SHA-256；`hostnameVerifier=true` 仅因身份由
-  pin + `hostPubKey` 固定（本条明确不依赖主机名校验）。pin 不匹配在 TLS 层中止，**不发送任何设备身份帧**；
-  不提供「忽略证书/明文降级」开关。
-- 证书轮换 = 重新配对（v1 明确不做平滑轮换；P2 再议）⏳。
-
-### 2.2 端点与监听
-
-- bridge 在**具体 LAN IP** 上监听（例如 `192.168.1.8:3780`），只开放：
-  - `wss://<ip>:<port>/mobile/v1`：mobile/v1 主连接；
-  - `https://<ip>:<port>/mobile/v1/pair/claim`：P1 配对（§3.2）。
-- 依据：官方 `dsh-host-webserver` 拒绝通配地址、允许具体 LAN IP（`implementation-facts.md` §D2），
-  但**手机流量不走官方 Web API**：官方接口只在 bridge 进程内以 loopback 使用（§11 ⏳）。
-- bridge 必须打印/展示当前监听地址 + 证书指纹，供桌面端生成 QR；**不得**把配对码/设备凭据放进 URL query
-  （`implementation-facts.md` §G/§H4：设备 token 不进 URL）。
-
-### 2.3 连接建立顺序与 connection generation
-
-P1（LAN，手机 → bridge）：
+### 2.1 唯一业务路径
 
 ```text
-手机                                            bridge
- │ ── TLS 握手（校验 QR 固定指纹 fp）──────────────> │
- │ <──────────────── challenge {nonce, hostProof} ─ │
- │ ── hello {deviceId, bindingId, authEpoch, proof} > │
- │ <───────────────────────────── hello_ok {generation} │
- │ ── 之后：req/res、event、assistant、pending 帧 ───> │
+App → 内嵌 Tailscale → pinned HTTPS/WSS → bridge → DSH
+App → 独立更新源 HTTPS → APK 分发服务
 ```
 
-P3（手机 → Gateway → bridge）：先走 Gateway 的 relay 预置握手（§2.7），成功后仍是同一串
-`challenge → hello → hello_ok`，只是方向经过 Gateway 转发。
+`TransportKind = "tailnet"`；仅接受 `wss://<tailnet-host>:<port>/mobile/v2`。合法 host 是规范的 `100.64.0.0/10` IPv4、`fd7a:115c:a1e0:` Tailscale IPv6 或有效 `.ts.net` 名称；拒绝公共/LAN/loopback 地址、userinfo、query、fragment 及错误路径。`.ts.net` 实际拨号还必须能从当前节点网络图解析。节点暂停、退出或未就绪时停止业务拨号，不退回系统 socket、旧地址或公网中继。Tailscale 的 UDP/DERP 路径不由 `tailnet` 字段证明，缺测量显示未知。
 
-**connection generation**【协议定义】：
+### 2.2 端点
 
-- `challenge` 携带 `hostBootId`（bridge 每次进程启动随机生成）；`hello_ok` 携带 `generation`
-  （同一 `hostBootId` 下从 1 单调递增）。
-- 手机把 `(hostId, hostBootId, generation)` 只作为诊断/缓存标记；**每次新建 WS 都视为新一代连接**：
-  - 丢弃所有 assistant 临时行（§6.3）；
-  - 所有旧 `subId` 失效；
-  - pending 的**投递句柄**失效，但 `pendingId` 保持（§7.1）；
-  - 已持久化的消息缓存（按 `hostId+sessionId+seq`）可保留。
-- `hostBootId` 变化（bridge/DSH 重启）⇒ 临时流与 `pendingId` 的派生上下文可能变化：客户端必须以下一次
-  `pending/list` 的结果为准，丢弃列表里不再出现的旧 `pendingId`。
+- `wss://<tailnet-host>:3780/mobile/v2`：唯一业务 WebSocket。
+- `https://<tailnet-host>:3780/mobile/v2/pair/claim`：固定相同 SPKI 的配对 HTTP。
+- DSH Web 同源 `/mobile-bridge/pair`、`/mobile-bridge/bindings`：桌面管理；使用 DSH 浏览器认证。
+- bridge 默认 loopback `127.0.0.1:3781`：`/admin/*` 需本地 admin token，不暴露给手机。
 
-### 2.4 帧格式、上限与编码
+### 2.3 帧编码
 
-- 只使用 WebSocket **文本帧**；每帧一个 JSON 对象（UTF-8）。二进制帧不接受。附件以 JSON + 标准 base64
-  分片传输（§5.10），不另开 HTTP 路由。
-- 顶层必须有字符串字段 `t`（帧类型）。未知 `t` ⇒ `error {code:"protocol/bad-frame"}` 并关闭连接（4xxx）。
-- 帧大小上限（`hello_ok.limits.maxFrameBytes` 下发，默认值）：
+每条 WebSocket 消息为一个 UTF-8 JSON 对象，以 `t` 判别；业务开始顺序为 `challenge → hello → hello_ok → ready`。ready 前不允许业务 RPC。连接不再执行 relay 预置或 E2EE 后握手；TLS pin 与主机/设备签名仍全部必需。
 
-| 方向 | 上限 | 说明 |
-|---|---|---|
-| 手机 → bridge | 256 KiB | RPC args、答复足够；超限关闭 `4007` |
-| 手机 → bridge（`attachment/chunk`） | 96 KiB 原始字节/片（base64 后约 128 KiB） | 见 §5.10；`hello_ok.limits.attachmentChunkBytes` 以服务端下发为准 |
-| bridge → 手机 | 1 MiB | 单条超长工具输出等，按 §6.2 截断并标记 |
+### 2.4 预算
 
-- **首屏快照另有独立的交互预算（不占用 `limits`，bridge 侧配置 `snapshotMaxBytes`，默认 192 KiB）**：
-  `session/subscribe` 的 `res` 帧按此预算裁剪（§5.8.2）。`maxFrameBytes` 只说明「一帧能多重」，
-  而打开会话是交互动作——实测 50 条消息窗口可达 ≈1 MiB（`994836B/264 条`），在公网/中继上会让点开会话
-  卡顿数秒。被裁掉的旧记录仍由 `session/history` 取回，且 `session/history` **继续使用帧上限预算**，
-  不跟着缩小（翻页是用户显式「加载更多」）。
-- 客户端**必须把同一会话的并发 `openSession` 合并成一次 `session/subscribe`**：首屏快照是协议里最贵的
-  单帧，重复订阅会把一次打开变成 2–3 次全量传输。
+| 预算 | 默认值 |
+| --- | --- |
+| bridge → App 单帧 | 1 MiB，由 `hello_ok.limits.maxFrameBytes` 公布 |
+| App → bridge 单帧 | 256 KiB |
+| 在途 RPC | 16 |
+| 打开会话快照 | 192 KiB，旧历史按页读取 |
+| 附件 | 单件 20 MiB、原始分片 96 KiB、最多 6 件、TTL 30 分钟 |
 
-- JSON 约束：对象嵌套深度 ≤ 64；不接受 `NaN/Infinity`；数字只用 IEEE-754 安全整数（时间戳毫秒）。
-- 忽略策略：帧内**未知可选字段必须忽略**（为兼容小版本演进）；未知帧类型/未知 RPC 方法不忽略（报错）。
+### 2.5 心跳与恢复
 
-### 2.5 心跳、超时、背压与并发
-
-【协议定义】默认值由 `hello_ok.limits` 下发，客户端必须按服务端值执行：
-
-| 项 | 默认 | 行为 |
-|---|---|---|
-| `pingIntervalMs` | 25000 | 手机每 25s（±20% 抖动）发 `{"t":"ping","at":<本地ms>}`；收到 `pong` 才算链路健康 |
-| `pongTimeoutMs` | 10000 | 超时未见 pong ⇒ 手机主动关闭并重连 |
-| `idleTimeoutMs` | 75000 | bridge 超过该时长未收到任何手机帧 ⇒ `bye{4008}` 并关闭 |
-| `reqTimeoutMs` | 15000 | 普通 RPC 超时；具体方法覆盖见 §5 |
-| 并发 in-flight | 16 | 手机每连接最多 16 个未完成 `req`；超出由手机侧排队（bridge 亦可用 `transport/rate-limited` 拒绝） |
-| 出站缓冲上限 | 2 MiB 或 2000 帧（先到者） | bridge 超限 ⇒ `bye{4006}` 并关闭；**不得静默丢帧**；手机重连后按 §6.6 重同步 |
-| 连接数 | 每 host ≤ 8 条已认证连接；每 binding 1 条活跃连接 | 未完成 hello 的握手另限 8 条，直连与 relay 共用；见 §2.6 |
-
-- 心跳是**应用层 JSON ping**，不依赖 WS ping/pong（RN 的 WebSocket 对底层 ping 控制有限）。
-- 手机在后台被系统冻结后，重连时不得假设服务端仍保留旧状态：按新一代连接处理。
-- 当前 App 在服务端 `maxInFlight` 之外设本地 `maxQueuedRequests`（默认 64，可设 0）；等待队列超限立即本地拒绝，不新增协商字段。RPC 总时限从调用入口计起，覆盖排队、请求 ID 准备、派发及响应；超时或取消后的等待请求不得迟到派发。详见 §4.2。
+默认 ping 间隔 25 秒、pong 等待 10 秒、idle 75 秒、RPC 15 秒。断线后重新认证，然后 `pending/list`、当前会话新订阅和列表恢复；不复用旧订阅身份。超时、取消或断线不证明已派发业务未执行，unknown 不自动重放。
 
 ### 2.6 多连接与 supersede
 
-- 同一 `bindingId` 允许同时只有 1 条活跃 mobile/v1 连接。新连接通过签名及当前绑定校验并获准进入已认证状态后，bridge 对旧连接发 `bye{4005,"superseded"}` 并关闭，再向新连接发送 `hello_ok`；旧连接上的订阅随之结束。
-- 直连 socket 与 Gateway 虚拟连接共用准入预算：最多 8 条已认证连接，另有最多 8 条未完成 hello 的握手。已经通过 hello、等待 E2EE 完成的连接占已认证预算。未认证请求不能凭自报 binding 或 linkId 踢掉旧连接；已认证容量满时仍允许有界握手，成功证明同绑定的重连可替换它，其他新绑定以 `transport/rate-limited` / `4011` 拒绝。关闭立即释放本地预算，迟到 close 事件不重复释放。
-- hello 与 E2EE 认证在异步验证完成后复核连接状态和当前绑定授权。重复握手、期间关闭/吊销不能发布迟到 ready 或业务快照；E2EE 失败保持关闭，不降级。
-- 不同手机（不同 `deviceId`/`bindingId`）可同时连接同一 host；pending 交互按「广播给所有在线
-  `operator` 设备、第一个答复者结算」处理（§7.5）。
-- 多电脑（多 host）由 App 侧编排：界面仍有一个当前电脑，通知监督器可为其他启用提醒或后台连接的电脑建立独立连接；协议不承载跨 host 路由。当前电脑复用其主业务连接，同一 host/binding 不能因通知另建竞争连接。
+每 host 最多 8 条已认证连接，另有最多 8 条待认证握手；每 binding 同时只有一条活跃连接。只有通过签名及当前绑定校验的同 binding 重连才能以 `4005 superseded` 替换旧连接；不同手机独立 binding 并发。满额时其他新 binding 返回 `transport/rate-limited` / `4011`，关闭立即释放预算。异步验签或请求完成后必须复核原连接、代次及授权，迟到结果不能进入新连接。
 
-### 2.7 P3：Gateway 中继预置握手（同一 mobile/v1 帧，Gateway 只加路由/鉴权上下文）
+### 2.7 分发服务边界
 
-P3 的连接分两段，**手机 ↔ bridge 的业务帧与 P1 完全相同**：
+Gateway 的公开服务只保留 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`；所有 WebSocket upgrade 返回 404，旧认证/主机/relay/uplink 路由不再存在。APK 更新格式维持 §15，业务协议 major 升级不改变其签名上下文。
 
-1. 手机连 `wss://<gateway>/v1/connect`。
-2. Gateway 发 `relay/challenge {nonce, gatewayId, expiresAt}`。
-3. 手机发 `relay/hello {sessionToken, hostId, deviceId, bindingId, proof}`；Gateway：
-   - 验 session token（哈希比对/过期/`deviceId` 归属）；
-   - 用 Gateway 库里的 binding 记录验设备签名（证明持有设备私钥，防 token 被窃后单纯重放）；
-   - 查 host 在线（presence）与 binding 未吊销。
-4. Gateway → `relay/hello_ok {route:{hostId, linkId}, gateway:{id, version}}`，并向目标 host 的 uplink
-   发 `link/open {linkId, bindingId, deviceId, authEpoch, deviceAuthEpoch, role}`。
-5. bridge 收到 link 后，**对手机发 `challenge`**（自己的 nonce）→ 手机 `hello`（设备签名）→ `hello_ok`。
-   也就是说：**bridge 的本地鉴权不因经过 Gateway 而省略**。
-6. 之后双向帧由 Gateway 原样转发（`link/frame` 包壳只承载路由上下文）；bridge 的内部 uplink 控制面
-   （`uplink/hello`、`auth/sync`、`link/open|close|revalidate`、`uplink/frame`）手机不可见。
+### 2.8 关闭码
 
-Gateway↔bridge 内部帧（内部协议，不是 mobile/v1 的一部分）：
+| code | 原因 |
+| --- | --- |
+| 1000 | 正常结束 |
+| 4001 | revoked |
+| 4002 | version/capability unsupported |
+| 4003 | auth failed |
+| 4004 | protocol error |
+| 4005 | superseded |
+| 4006 | backpressure / resync required |
+| 4007 | frame too large |
+| 4008 | idle timeout |
+| 4009 | host shutdown |
+| 4011 | rate limited |
+| 4013 | TLS required（pin 失败通常在客户端 TLS 层，尚无 WS） |
 
-| 帧 | 方向 | 用途 |
-|---|---|---|
-| `uplink/hello {}`（worker 凭据在握手头/凭据中） | bridge→GW | 注册 worker 身份、dsh/bridge 版本、caps |
-| `uplink/hello_ok {workerId, gateway}` | GW→bridge | uplink 就绪 |
-| `auth/sync req/res` | bridge→GW | 重连后**先同步授权快照**（binding 列表、`authEpoch`、`deviceAuthEpoch`、吊销）再接受 relayed 操作 |
-| `link/open` / `link/close` / `link/frame {linkId, frame}` | 双向 | 逻辑通道与帧转发 |
-| `link/revalidate req/res` | GW→bridge 周期 | P3 存量连接的周期性再授权（§8.5） |
+旧 4010/4012 及其 relay 租约语义已删除。
 
-> Gateway 在 v1 仍是**可信中继**。未协商 `e2ee/v1` 时它可读内容；协商后只见外层路由与长度，不解析会话语义（见 `security.md`）。
-> 它增加的是「准入 + 路由 + 吊销传播」，不是业务逻辑。
+## 3. 配对与认证
 
-### 2.8 关闭码（bye.code，复用 WS close code）
+### 3.1 身份
 
-| code | 含义 | 客户端处理 |
-|---|---|---|
-| 1000 | 正常关闭（客户端发起 `bye`） | 不重连 |
-| 4001 | `revoked`：binding 已吊销 | 进入「需重新配对」，清凭据 |
-| 4002 | `version-unsupported` | 提示升级 App/插件，不无限重试 |
-| 4003 | `auth-failed`（挑战/签名/证书/epoch 失败） | 见 §3.6；epoch 不匹配则提示重新配对 |
-| 4004 | `auth-timeout`（challenge 后未按时 hello） | 重连 |
-| 4005 | `superseded`（同 binding 新连接） | 不重连（另一条连接在跑） |
-| 4006 | `backpressure` | 重连 + 按 §6.6 重同步（**出站缓冲溢出**：瞬时拥塞，重连有意义） |
-| 4007 | `frame-too-large` | 说明客户端 bug；修复前不重试同一帧 |
-| 4008 | `idle-timeout` | 前台恢复时重连 |
-| 4009 | `host-restart`（bridge/DSH 重启） | 自动重连 + 重同步 |
-| 4010 | `relay-auth-sync-required`（P3，bridge 未完成授权同步） | 等待/退避重连 |
-| 4011 | `rate-limited` | 指数退避 |
-| 4012 | `gateway-link-rejected`（P3，Gateway/bridge 拒绝 link） | 看 `details.reason`：吊销→重新配对；离线→等 host |
-| 4013 | `tls-required`（客户端尝试明文/证书 pin 失败后的服务端提示） | 视为配置错误 |
+设备和主机均使用 Ed25519。`deviceId = "d_" + lowercaseHex(sha256(devicePubKey))[0:32]`，`hostId` 同理使用 `h_`。`bindingId` 由主机随机生成；这些 ID 不是秘密。设备身份、网络节点身份和模型服务账户彼此独立。
 
----
-
-## 3. 握手与设备认证
-
-### 3.1 设备与主机身份（Ed25519）
-
-【协议定义】
-
-| 身份 | 生成方 | 存储方 | 派生/格式 |
-|---|---|---|---|
-| 设备密钥对 `deviceKey` | 手机首次启动生成 | **P2 实现**：原生 Expo Module `DshMobileNative`（Ed25519 软件 seed + Android Keystore AES-256-GCM 包装；私钥不出原生安全存储；Keystore 本身不支持 Ed25519，见 `security.md` §5.1 / `docs/archive/reports/p2-spikes.md` §2.4） | 私钥不出安全存储；公钥 `devicePubKey` = 32B Ed25519 |
-| `deviceId` | 手机 | 手机 | `"d_" + lowercaseHex(sha256(devicePubKey))[0:32]` |
-| 主机身份密钥 `hostKey` | bridge 首次运行生成 | bridge 安全位置（P1 原型待定 ⏳：优先 DSH credentials provider，其次受保护文件；**永不打印/不入库**） | 主机 Ed25519 私钥；公钥随 QR 给手机 |
-| `hostId` | bridge | bridge（持久） | `"h_" + lowercaseHex(sha256(hostPubKey))[0:32]` |
-| `bindingId` | bridge 配对时生成 | 双方 | `"b_" + lowercaseHex(random16B)` |
-
-- 手机与 bridge 都**不得**用 `deviceId/hostId` 当秘密：它们是公开标识符。
-- `deviceId` 由公钥派生 ⇒ 同一设备密钥换绑定/换电脑时 `deviceId` 不变；换机/重装 Keystore 失效 ⇒ 新 `deviceId`，
-  必须重新配对（`security.md` §5.4）。
-
-### 3.2 配对（P1：LAN 扫码，一次性码）
+### 3.2 扫码配对
 
 #### 3.2.1 QR 载荷
 
+唯一前缀 `dshmobile://pair/v2?`，参数依次为 `v,u,h,hn,hk,fp,c,exp`，使用 URLSearchParams 编码：
+
 ```jsonc
-// dshmobile://pair/v1?...（URL 编码前的字段语义）
 {
-  "v": "mobile/v1",
-  "u": "wss://192.168.1.8:3780/mobile/v1", // bridge 监听地址
-  "h": "h_2f...",                          // hostId
-  "hn": "书房 PC",                          // 展示名
-  "hk": "<base64url hostPubKey 32B>",      // 主机身份公钥（证书信任根）
-  "fp": "<base64url sha256(TLS SPKI)>",    // TLS 固定指纹
-  "c": "K7Q2-M4XZ",                        // 一次性配对码
-  "exp": 1760000060000                      // 过期时间（毫秒）
+  "v":"mobile/v2", "u":"wss://100.100.10.20:3780/mobile/v2",
+  "h":"h_...", "hn":"书房 PC", "hk":"<base64url raw 32B host public key>",
+  "fp":"<base64url SHA-256 TLS SPKI 32B>", "c":"XXXX-XXXX", "exp":1760000060000
 }
 ```
 
-- 配对码：Crockford Base32，8 字符（40 bit 熵），**一次性、60 秒有效、限速、原子核销**。
-- 二维码只在桌面端本机展示（bridge 插件 UI/终端），不写日志；手填兜底 = 用户输入 `u` + `c`。
+拒绝旧 v1 前缀/证书、未知或重复参数及旧 `gu/gp`。二维码地址必须通过 §2.1 校验；不能靠手填短码省略公钥与 pin。配对码 8 字符 Crockford Base32，展示为 `XXXX-XXXX`，一次性、默认 60 秒。
 
 #### 3.2.2 配对端点
 
-`POST https://<host>/mobile/v1/pair/claim`（必须走已固定的 TLS 连接）
-
-请求：
+`POST https://<tailnet-host>:3780/mobile/v2/pair/claim`，通过 QR 的 pin 固定 TLS：
 
 ```jsonc
-{
-  "v": "mobile/v1",
-  "code": "K7Q2-M4XZ",
-  "device": {
-    "deviceId": "d_9a...",
-    "pubKey": "<base64url 32B>",
-    "platform": "android",
-    "appVersion": "0.1.0"
-  },
-  "claimProof": { "alg": "Ed25519", "sig": "<base64url>" },
-  "push": { "provider": "xiaomi", "regId": "<P3 才有，P1 省略>" }
-}
+{"v":"mobile/v2","code":"XXXX-XXXX",
+ "device":{"deviceId":"d_...","pubKey":"<base64url 32B>","platform":"android","appVersion":"0.6.5"},
+ "claimProof":{"alg":"Ed25519","sig":"<base64url 64B>"}}
 ```
 
-- `claimProof` 的签名内容见 §3.3.4（设备证明自己持有私钥，避免别人拿泄露的码绑定任意公钥）。
-- bridge 必须校验 `device.deviceId` 确实由 `device.pubKey` 派生（§3.1），不一致 ⇒ `auth/pairing-code-invalid`。
+响应包含 `host`、`binding:{bindingId,role:"operator",authEpoch}`、主机签名 `certificate` 和 `endpoints.wss`。证书体字段固定顺序为 `v,kind,hostId,hostName,hostPubKey,deviceId,devicePubKey,bindingId,role,authEpoch,tlsFp,issuedAt,expiresAt`，`kind:"binding-certificate"`、`v:"mobile/v2"`，签名置于 `sig:{alg:"Ed25519",sig}`。主机公钥从 QR 建立信任，TLS pin 为同一 bridge 的 `tlsFp`；证书默认 180 天，到期重新配对。
 
-响应：
+#### 3.2.3 原子核销与幂等
 
-```jsonc
-{
-  "host": { "hostId": "h_...", "name": "书房 PC", "platform": "windows", "dshVersion": "0.2.1-rc.2",
-            "bridgeVersion": "0.1.0" },
-  "binding": { "bindingId": "b_...", "role": "operator", "authEpoch": 1 },
-  "certificate": { "v": "mobile/v1", "kind": "binding-certificate", "hostId": "h_...",
-                   "hostName": "书房 PC", "hostPubKey": "<base64url>", "deviceId": "d_...",
-                   "devicePubKey": "<base64url>", "bindingId": "b_...", "role": "operator",
-                   "authEpoch": 1, "tlsFp": "<base64url sha256(SPKI)>",
-                   "issuedAt": 1760000000000, "expiresAt": 1775520000000,
-                   "sig": { "alg": "Ed25519", "sig": "<base64url>" } },
-  "endpoints": { "wss": "wss://192.168.1.8:3780/mobile/v1" }
-}
-```
+`available → claiming(claimId,devicePubKey,bindingId) → claimed(certificate)` 在 bridge 本地持久状态中推进；签名前预留 binding，签名后事务内复核，避免先用码再丢证书。同码同设备在 120 秒 claimed 窗口内返回同证书，不同公钥不能接管；按来源 IP 限制失败尝试。签名输入使用展示形式的码（含连字符），存储比较规范化。失败、过期和使用情况不作为枚举信息泄露；重启或响应丢失不能伪造成功。
 
-绑定证书规则：
+#### 3.2.4 不兼容迁移
 
-- **由主机身份密钥签名**（`hostKey`），手机用 QR 里的 `hk` 验签；这是「这台电脑 = 这把主机钥匙」的 TOFU 信任锚。
-- 字段序列化顺序**固定为**：`v,kind,hostId,hostName,hostPubKey,deviceId,devicePubKey,bindingId,role,authEpoch,tlsFp,issuedAt,expiresAt`
-  （无空白 JSON，字符串/整数/布尔），签名内容 = `"DSHMOBILE-CERT-V1\n" + 该 JSON 文本`。
-- `role` v1 只有 `"operator"`；`authEpoch` 初始为 1，每次重新配对/权限变更/吊销递增（§8）。
-- `tlsFp` 是**LAN 直连**时固定主机监听器证书的 SPKI 指纹；relay 路径下手机 TLS 对端是 Gateway，
-  不使用 `tlsFp` 校验 Gateway（见 §3.3.1），主机身份由 `hostPubKey` + `hostProof` 保证。
-- `expiresAt` 默认 180 天，可配置；v1 到期 = 重新配对（自动续期 P2+ ⏳）。
-
-#### 3.2.3 配对状态机、原子核销、限速与幂等重试
-
-【协议定义】配对码不是「一次性布尔值」，而是有中间状态的认领记录：
-
-```text
-available ──claim(code, devicePubKey)──> claiming(claimId, devicePubKey, t)
-claiming  ──签发并持久化证书成功──> claimed(certificate, claimedAt)
-claiming  ──同 devicePubKey 重试──> 继续原 claim（同 claimId，幂等；不重复消费）
-claiming  ──不同 devicePubKey / 超时──> invalid/expired
-claimed   ──同 code+devicePubKey 重试（窗口内）──> 返回同一证书（duplicate:true）
-claimed   ──不同 devicePubKey──> auth/pairing-code-used
-```
-
-- 状态转换必须在 bridge 的同一存储事务/单线程临界区内完成：`available → claiming` 时**同时**记录
-  `claimId`、`devicePubKey`、`codeHash`、开始时间；`claiming → claimed` 时**同时**持久化证书与结果。
-  不允许「先消费码，再异步发证书」而没有 claiming 记录——否则发证失败/响应丢失后无法重试。
-- ✅ P1 实现（bridge-probe/unit 已验证）：claim 按 manager 串行化；`available→claiming` 在 store 事务内**同时预留
-  `bindingId`**；签名在事务外；`claiming→claimed` 事务内复核 `state/devicePubKey/bindingId` 后才创建 binding。
-  并发同设备返回同一 bindingId/证书；并发不同设备只允许一个赢家。
-- 校验配对码时哈希比较使用常量时间；码在 bridge 内存中单线程处理（P1 无 Gateway）。
-- 限速：每来源 IP 每分钟 ≤ 5 次失败尝试，超过则 `auth/pairing-rate-limited`；每码只允许绑定一次
-  `devicePubKey`（同码同设备重试不算第二次）。
-- **响应丢失的幂等窗口**：`claimed` 记录保留 120 秒；同一 `code + devicePubKey` 在窗口内重试返回
-  **同一证书**（`duplicate:true`），不同公钥 ⇒ `auth/pairing-code-used`。
-- 码错误/过期/已用统一返回 `auth/pairing-code-invalid`（不区分，防枚举）；`claiming` 超时（例如 30s）
-  允许回到 `expired`，不得被其它设备接管。
-- bridge 重启后 `claiming/claimed` 记录若未持久化则不可恢复；此时同码重试失败，手机必须重新扫码——
-  这是明确的失败语义，不能报成功。
-
-#### 3.2.4 Gateway 配对与 session token
-
-当前 HTTP 路由由 [routes.ts](../../packages/gateway/src/routes.ts) 定义：设备通过一次性接入信息登记后，发起设备签名挑战并取得 session token。实际请求字段、有效期与校验以 routes 和 [App Gateway 客户端](../../apps/mobile/src/protocol/gateway-auth.ts) 为准。session token 在 SQLite 中以哈希保存；当前没有旧草案的 accessJwt / refresh API。
-
-通过 Gateway 连接还需 relay/challenge 与 relay/hello 的设备签名、有效 binding 和在线已同步 uplink。之后仍独立完成 bridge 的 challenge/hello。绑定证书由主机签发，Gateway 不替代主机身份根。
+新端拒绝旧二维码、证书及握手，不导入旧 LAN/Gateway 授权。bridge 首次读旧状态时清除旧设备/绑定/配对记录并写入新 schema；App 清除旧电脑/绑定、路径偏好及远端来源权限后重新扫码。清除旧聊天草稿、阅读位置与交付物缓存，保留本地助手、模型账户、本地来源资源和 DSH 会话/项目，不把重配对变成清空用户内容。迁移只在新程序加载其本地数据时发生，本次开发不代表线上或手机已清理。具体持久字段见[兼容规则](compatibility.md)。
 
 ### 3.3 连接挑战-响应
 
-#### 3.3.1 `challenge`（bridge → 手机，连接后的第一帧）
+#### 3.3.1 challenge
 
 ```jsonc
-{
-  "t": "challenge",
-  "v": "mobile/v1",
-  "hostId": "h_...",
-  "hostName": "书房 PC",
-  "hostBootId": "hb_7c1e...",
-  "nonce": "<base64url 32B 随机>",
-  "issuedAt": 1760000000000,
-  "expiresAt": 1760000030000,        // nonce 有效期 30s
-  "transport": { "kind": "lan" },    // P3 时 kind:"relay", relay:{gatewayId,linkId}
-  "hostProof": { "alg": "Ed25519", "sig": "<base64url>" }
-}
+{"t":"challenge","v":"mobile/v2","hostId":"h_...","hostName":"书房 PC",
+ "hostBootId":"hb_...","nonce":"<base64url 32B>","issuedAt":1760000000000,"expiresAt":1760000030000,
+ "transport":{"kind":"tailnet"},"hostProof":{"alg":"Ed25519","sig":"..."},"caps":["session/list"]}
 ```
 
-- `hostProof` 让手机在发送自己身份前确认「TLS 后面的主机钥匙确实是绑定时那把」：
-  签名内容 = `"DSHMOBILE-HOST-PROOF-V1\n" + nonce + "\n" + hostId + "\n" + transportKind`。
-- 手机收到 `challenge` 后必须先本地校验（不满足则**不发 hello**，直接关闭并提示重新配对）：
-  `v` 支持；`hostId` 与绑定记录一致；`hostProof` 用绑定里的 `hostPubKey` 验签通过；
-  绑定证书未过期；`transport` 与当前路由一致（LAN/relay）。
-  **TLS 校验必须按 transport 分支，不能无条件拿主机 LAN 证书指纹去比**：
-  - `transport.kind === "lan"`：手机 TLS 对端是主机自己的监听器，要求证书 **SPKI 指纹 == 绑定 `tlsFp`**；
-  - `transport.kind === "relay"`：手机 TLS 对端是 **Gateway**（**自签证书 + gateway pin**，见 `security.md` §4.2 与
-    [p3-selfhost-gateway.md](../archive/design/p3-selfhost-gateway.md) §4.1），
-    校验 Gateway 证书链/主机名（可选额外固定 Gateway 公钥）；**不得**要求 Gateway 证书的 SPKI 等于
-    主机 LAN 证书的 `tlsFp`。主机身份仍由第二层 `hostPubKey` + `hostProof` + 绑定证书保证。
-  - `transport.kind` 与当前连接路径不一致、或 relay 下把 `tlsFp` 当 Gateway 指纹使用 → 直接失败。
+App 先验证版本、原绑定 hostId、证书期限、主机 proof 与 `tailnet`，TLS SPKI 必须等于绑定 `tlsFp`。任一失败停止并提示重新配对，不发 hello、不降级。
 
-#### 3.3.2 `hello`（手机 → bridge）
+#### 3.3.2 hello
 
 ```jsonc
-{
-  "t": "hello",
-  "v": "mobile/v1",
-  "nonce": "<echo challenge.nonce>",
-  "hostId": "h_...",
-  "deviceId": "d_...",
-  "bindingId": "b_...",
-  "authEpoch": 3,
-  "proof": { "alg": "Ed25519", "sig": "<base64url>" },
-  "app": { "name": "dsh-mobile", "version": "0.1.0", "platform": "android" },
-  "caps": ["session/list", "session/send", "session/subscribe", "approval", "question"]
-}
+{"t":"hello","v":"mobile/v2","nonce":"<echo nonce>","hostId":"h_...","deviceId":"d_...",
+ "bindingId":"b_...","authEpoch":1,"proof":{"alg":"Ed25519","sig":"..."},
+ "app":{"name":"cetus","version":"0.6.5","platform":"android"},"caps":["session/list"]}
 ```
 
-- `caps` = 客户端**要求**的能力；bridge 缺任一项 ⇒ `error{protocol/unsupported-capability}` + `4002`。
-- `authEpoch` 必须等于 bridge 当前 binding 的 `authEpoch`（严格相等，不是「大于」；见 §8）。
-- 设备签名内容 = `"DSHMOBILE-AUTH-V1\n" + nonce + "\n" + hostId + "\n" + deviceId + "\n" + bindingId + "\n" + authEpoch`
-  （十进制字符串；`\n` 为换行字节）。签名绑定 nonce ⇒ 防重放；绑定身份字段 ⇒ 防跨 host/binding 重放。
+bridge 校验版本、nonce/期限、host、设备/绑定存在、未吊销、证书期限、严格相等的 authEpoch、caps 和设备签名。nonce 默认 30 秒；签名绑定 host/device/binding/epoch，防跨连接及跨主机重放。
 
-#### 3.3.3 `hello_ok`（bridge → 手机）
+#### 3.3.3 hello_ok
 
 ```jsonc
-{
-  "t": "hello_ok",
-  "v": "mobile/v1",
-  "hostBootId": "hb_7c1e...",
-  "generation": 7,
-  "host": { "hostId": "h_...", "name": "书房 PC", "platform": "windows",
-            "dshVersion": "0.2.1-rc.2", "bridgeVersion": "0.1.0" },
-  "binding": { "bindingId": "b_...", "role": "operator", "authEpoch": 3,
-               "certificateExpiresAt": 1775520000000,
-               "authMode": "lan-local",            // "lan-local"(P1) | "gateway-managed"(P3)
-               "authLeaseExpiresAt": 1760000600000 }, // 仅 gateway-managed；到期必须重新 auth/sync
-  "caps": ["session/list", "session/search", "session/create", "session/rename", "session/fork",
-           "session/history", "session/send", "session/stop", "session/subscribe",
-           "session/projections", "session/assistantStream", "pending/list", "approval", "question",
-           "host/info"],
-  "limits": { "maxFrameBytes": 1048576, "pingIntervalMs": 25000, "pongTimeoutMs": 10000,
-              "idleTimeoutMs": 75000, "reqTimeoutMs": 15000, "maxInFlight": 16,
-              "pendingRetentionMs": 3600000 },
-  "time": 1760000000123
-}
+{"t":"hello_ok","v":"mobile/v2","hostBootId":"hb_...","generation":7,
+ "host":{"hostId":"h_...","name":"书房 PC","platform":"windows","dshVersion":"0.2.1-rc.2","bridgeVersion":"0.2.0"},
+ "binding":{"bindingId":"b_...","role":"operator","authEpoch":1,"certificateExpiresAt":1775520000000,"authMode":"host-local"},
+ "caps":["session/list"],
+ "limits":{"maxFrameBytes":1048576,"pingIntervalMs":25000,"pongTimeoutMs":10000,"idleTimeoutMs":75000,"reqTimeoutMs":15000,"maxInFlight":16,"pendingRetentionMs":3600000},
+ "time":1760000000123}
 ```
 
-- `binding.authMode`：
-  - `lan-local`（P1 单机）：本地授权为准，无租约；
-  - `gateway-managed`（P3）：必须同时检查 `authLeaseExpiresAt`；到期未续租 ⇒ `bye{4010}`，拒绝新 `req`。
-- `caps` 是 bridge 实际启用的能力（手机只能使用交集）；`limits` 是服务端限制（客户端不得超限）。
+唯一 `authMode:"host-local"`；无 Gateway 授权租约、续 token 或 auth/sync。hostBootId 每次 bridge 启动重建，generation 在当前进程每个新认证连接递增。
 
 #### 3.3.4 签名上下文总表
 
-| 场景 | 签名者 | 签名内容（UTF-8，`\n` 分隔） |
-|---|---|---|
-| 配对 claim | 设备 | `DSHMOBILE-PAIR-CLAIM-V1\n{code}\n{hostId}\n{deviceId}` |
-| 绑定证书 | 主机 | `DSHMOBILE-CERT-V1\n{证书体固定序 JSON}` |
-| challenge 主机证明 | 主机 | `DSHMOBILE-HOST-PROOF-V1\n{nonce}\n{hostId}\n{transportKind}` |
-| hello 设备证明 | 设备 | `DSHMOBILE-AUTH-V1\n{nonce}\n{hostId}\n{deviceId}\n{bindingId}\n{authEpoch}` |
-| P3 relay 准入 | 设备 | `DSHMOBILE-RELAY-AUTH-V1\n{nonce}\n{gatewayId}\n{hostId}\n{deviceId}\n{bindingId}` |
+| 场景 | 签名者 | UTF-8 内容（LF 分隔） |
+| --- | --- | --- |
+| 配对 claim | 设备 | `DSHMOBILE-PAIR-CLAIM-V2\n{code}\n{hostId}\n{deviceId}` |
+| 主机 proof | 主机 | `DSHMOBILE-HOST-PROOF-V2\n{nonce}\n{hostId}\n{transportKind}`，kind 必为 tailnet |
+| 设备 hello | 设备 | `DSHMOBILE-AUTH-V2\n{nonce}\n{hostId}\n{deviceId}\n{bindingId}\n{authEpoch}` |
+| 证书 | 主机 | `DSHMOBILE-CERT-V2\n{固定序无空白证书体JSON}` |
 
-签名值统一为 Ed25519 raw 64B 的 base64url（无 padding）；公钥为 raw 32B base64url。
+公钥 raw 32B、签名 raw 64B，均为无 padding base64url 文本；epoch 为十进制文本。拒绝 V1 签名上下文。
 
-### 3.4 authEpoch 与授权版本
+### 3.4 authEpoch
 
-【协议定义】两层版本（P3 完整，P1 只用第一层）：
-
-| 版本 | 作用域 | 语义 |
-|---|---|---|
-| `bindingAuthEpoch` | 一个 `bindingId` | 该设备在本 host 的授权版本；重新配对、角色变更、单 binding 吊销时 +1 |
-| `deviceAuthEpoch` | 一个 `deviceId`（P3，Gateway 权威） | 整机吊销/恢复时 +1；bridge 通过 `auth/sync` 镜像 |
-
-规则：
-
-1. 手机 `hello.authEpoch` **必须等于** bridge 当前 binding 的 `bindingAuthEpoch`，否则返回
-   `auth/epoch-mismatch`（连接级错误，伴随 `bye{4003}`；见 §3.6）；
-   不得用「大于即通过」或客户端自行取大。
-2. relay 时 Gateway 校验 session token、device、binding 及吊销状态，并由数据库提供该 binding 的 `authEpoch` 给 link；具体实现见 connect.ts / router.ts。`deviceAuthEpoch` 为原设计概念，当前设备表没有独立该字段。
-3. 任何版本不匹配 ⇒ 手机进入「需重新同步授权」状态：先尝试 `pending/list`（LAN 直接连接时）或重新取得
-   session token（relay）；仍失败 ⇒ 提示重新配对，**不得**用旧证书/失效 token 反复重连。
-4. **当前授权租约**：relay 虚拟连接带 `authLeaseExpiresAt`，定期再授权并逐请求复查；当前 LAN 本地配对连接没有 Gateway 租约。原 gateway-managed LAN/offline-lan 方案不作为已实现保证（§8）。
+bridge 本地 binding 的 authEpoch 是唯一业务授权版本；hello 必须严格相等。重新授权/吊销推进本地版本，逐请求复核；不匹配停止恢复并重新配对。Tailscale ACL 和登录解决网络可达性，不能代替此校验。
 
 ### 3.5 版本与能力协商
 
-- 协议版本字段 `v = "mobile/v1"`；major 不同 ⇒ `hello_ok` 之前的 `error{protocol/version-unsupported}` + `bye{4002}`。
-  没有 minor 协商：小版本演进只通过**新增可选字段**与 `caps` 表达。
-- `caps` 是字符串数组（能力位），服务端在 `hello_ok.caps` 给出启用集合；手机只使用双方都有的能力。
-  v1 能力位命名与方法名一致（斜杠），功能位用短名：`session/list`、`session/search`、`session/create`、
-  `session/rename`、`session/fork`、`session/history`、`session/send`、`session/stop`、`session/subscribe`、
-  `session/projections`、`session/assistantStream`、`pending/list`、`approval`、`question`、`host/info`；
-  【P3】另有条件位 `workspace/list` 与会话组织五位 `session/archive`、`session/unarchive`、`session/pin`、
-  `session/unpin`、`session/reorder`（见下）；预留：`session/subscribeControl`【P2】、`relay`/`push`【P3】。
-- **计划与可信插件交互可选位**：`schedule/read`、`schedule/history`、`schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run`（§5.16），以及 `plugin/interactions/v1`（§5.17）。App 仅接受 challenge 提供、hello 请求、hello_ok 接受的交集；单独出现在 hello_ok 的能力不能升级权限，缺失时本地拒绝方法。
-- **`workspace/list` 是可选能力位**（§5.8）：bridge 只有在该 Host 上确实存在 `workspaceController` 时
-  （web profile，§L9）才下发。手机在 caps 缺失时**必须退回平铺列表**，不得报错、不得禁用新建——
-  此时 `session/create` 只接受 `cwd`，`workspaceId` 会被 bridge 以 `workspace/unavailable` 拒绝。
-- **会话组织能力位（补，2026-10-21）**：`session/archive`、`session/unarchive`、`session/pin`、
-  `session/unpin`、`session/reorder` 五个位**同进同出**。bridge 只在「存在 workspace registry」
-  且「controller 同时具备 `archiveSession`、`unarchiveSession`、`pinSession`、`unpinSession`、
-  `insertSessionBefore` 五个方法」时下发；缺任意一个 ⇒ 五位全部不下发（对照 §5.8.4）。
-  手机必须按位隐藏归档/置顶/拖拽入口，**不得**调用未广告的方法。
-  该门控只影响写动作：只要 registry 存在，`workspace/list` 与 `session/create.workspaceId` 照常可用。
-- `session/create` 带 `workspaceId` 的可用性**不单独设位**：由 `workspace/list` 位隐含
-  （能列就能建；二者共用同一个 `workspaceController`）。新增 `workspace/default-unavailable` /
-  `workspace/attach-failed` 等错误码对旧手机是可忽略的新 code（走 `internal/` 兜底展示）。
-- bridge 必须做 DSH 版本探测（`implementation-facts.md` §H8/§G）：不支持的 core 版本返回
-  `internal/unsupported-dsh-version`，而不是让方法神秘失败。
+major 不等于 `mobile/v2` 时返回 `protocol/version-unsupported` / 4002。能力继续按实际宿主方法开放；可选能力缺失时只读、降级或明确不可用，不能绕过 major 不兼容。手机仅使用 challenge 提供、hello 请求及 hello_ok 接受的交集。计划、文件扩展、目标、通知和 `device-control/v2` 等名称保留，后者是独立能力版本，不是旧 mobile/v1 兼容入口。`e2ee/v1`、relay、uplink 不再是能力。
 
-### 3.6 鉴权失败处理
+### 3.6 鉴权失败
 
-| 错误码 | 触发 | 手机行为 |
-|---|---|---|
-| `auth/challenge-expired` | 超过 30s 才 hello | 断开重连（新 challenge） |
-| `auth/bad-proof` | 签名/字段验证失败 | 不重试（可能是密钥损坏）；提示重新配对 |
-| `auth/unknown-binding` | bridge 无该 binding | 清除本地绑定，提示重新配对 |
-| `auth/binding-revoked` | binding 已吊销 | 清除凭据 |
-| `auth/epoch-mismatch` | `authEpoch` 不等 | 尝试一次授权同步（P3）/提示重新配对（P1） |
-| `auth/certificate-expired` | 绑定证书过期 | 提示重新配对 |
-| `auth/role-forbidden` | 方法超出 role | 不重试，隐藏入口 |
-| `auth/tls-pin-mismatch` | 手机侧校验失败（客户端不连） | 绝不降级；提示网络被劫持或主机重装 |
-| `auth/pairing-*` | 配对阶段 | 见 §3.2.3 |
+`auth/challenge-expired` 可重连取新 nonce；`auth/bad-proof`、`auth/unknown-binding`、`auth/binding-revoked`、`auth/epoch-mismatch`、`auth/certificate-expired` 停止该绑定恢复并提示重新配对。pin 失败在客户端 TLS 层终止；`auth/role-forbidden` 不重试。未授权来源不能通过重连、更新查询或网络重新登录取得权限。
 
 ---
-
 ## 4. 帧、错误与幂等
 
 ### 4.1 帧总表
@@ -608,9 +194,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `approval/request` | S→C | ready | 待审批（§7.2） |
 | `question/request` | S→C | ready | 待回答（§7.2） |
 | `interaction/closed` | S→C | ready | pending 结算/撤销（§7.5） |
-| `binding/revoked` | S→C | ready | 吊销通知（§8.6） |
+| `binding/revoked` | S→C | ready | 吊销通知（§8.1） |
 | `projection` | S→C | 订阅 | 仅 `session/subscribeControl`【P2】 |
-| `relay/challenge` / `relay/hello` / `relay/hello_ok` | 双向 | P3 预置 | §2.7 |
 
 ### 4.2 RPC 帧
 
@@ -646,9 +231,6 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `auth/pairing-code-invalid` | 码错误/过期/已用 | 否（可用新码重试） |
 | `auth/pairing-code-used` | 码已被其他公钥使用 | 否 |
 | `auth/pairing-rate-limited` | 配对限速 | 是（退避） |
-| `gateway/session-invalid` / `gateway/session-expired` | 当前有状态 session 无效 / 到期 | 否；重新执行设备挑战认证 |
-| `auth/refresh-invalid`【P3】 | refresh 无效 | 否（重新配对/登录） |
-| `auth/device-revoked`【P3】 | 整机吊销 | 否 |
 
 **protocol/**
 
@@ -732,17 +314,9 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `interaction/revoked` | 所属授权已吊销 | 否 | |
 | `interaction/answer-path-mismatch` | 用错回答路径 | 否 | 仅内部映射，客户端不应看到（§7.4） |
 
-**gateway/【P3】**
+**gateway/（已删除）**
 
-| code | 含义 | retryable |
-|---|---|---|
-| `gateway/host-offline` | 目标电脑不在线 | 是（稍后） |
-| `gateway/route-failed` | 路由失败 | 是 |
-| `gateway/worker-unauthorized` | worker 凭据无效 | 否 |
-| `gateway/link-rejected` | bridge/Gateway 拒绝 link（吊销/不同步） | 否（看 details） |
-| `gateway/auth-sync-required` | bridge 未完成授权同步 | 是（退避） |
-| `gateway/rate-limited` | 网关限速 | 是 |
-| `gateway/upstream-unavailable` | 中继链路不可用 | 是 |
+当前协议的 `ERROR_CODES` 不再包含 `gateway/*`：业务不经过 Gateway，也不存在中继、worker 凭据或授权同步。历史版本曾返回 `gateway/host-offline`、`gateway/route-failed`、`gateway/worker-unauthorized`、`gateway/link-rejected`、`gateway/auth-sync-required`、`gateway/rate-limited`、`gateway/upstream-unavailable`；这些只作为历史记录保留，客户端不得依赖，bridge 也不会返回。`gateway/bad-request` 仍然是上游 DSH 自身的错误码字符串，映射到 `session/*-failed` 等本地错误，与本表中已删除的中继错误无关。
 
 **internal/**
 
@@ -769,16 +343,16 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 | `schedule/catalog`、`schedule/get`、`schedule/history` | 可重新读取 | session/id；历史 before 游标 | 只读、重核连接后解码；不保证跨翻页完整快照（§5.16） |
 | `schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` | ❌ 不自动 | 完整记录/状态 CAS；run 另含 requestId | unknown 先对账，不以新 ID 重投；同 run ID 去重不表示客户端应自动重放（§5.16） |
 | `plugin/interactions/invoke` | ❌ 不自动 | 连接/会话租约 + actionId + requestId + values | 单次消费，unknown 无效果；相同请求复用窗口与取消边界见 §5.17 |
-| `session/create` | ❌ 不自动 | 无（v1） | 非幂等；超时先核实结果，不能用列表差集认领（空白行可能隐藏）；当前 mobile/v1 不传复用 ID，每次调用会新建；带 `workspaceId` 时同样不自动重试（§5.9、§11d） |
-| `session/fork` | ❌ 不自动 | 无（v1） | 同上；超时后对账 |
-| `session/rename` | ❌ 不自动 | 无（v1） | 超时后 `session/list` 对账 |
+| `session/create` | ❌ 不自动 | 无 | 非幂等；超时先核实结果，不能用列表差集认领（空白行可能隐藏）；当前 mobile/v2 不传复用 ID，每次调用会新建；带 `workspaceId` 时同样不自动重试（§5.9、§11d） |
+| `session/fork` | ❌ 不自动 | 无 | 同上；超时后对账 |
+| `session/rename` | ❌ 不自动 | 无 | 超时后 `session/list` 对账 |
 | `session/stop` | ❌ 不自动 | 无 | 重复 cancel 可能误伤随后新开的回合；由用户手动重试 |
 | `session/archive`、`session/unarchive`、`session/pin`、`session/unpin`、`session/reorder` | ❌ 不自动 | 无 | 会话组织写动作（§5.8.2/§5.8.4）；超时后先 `session/list`（+`workspace/list`）对账再决定。`unarchive`/`unpin` 在上游虽幂等，客户端仍**不得自动重放**（用户可能已改变意图） |
 | `session/subscribe` | ✅ 自动（重连后） | `sessionId` | 每次订阅都是新快照；旧 `subId` 失效 |
 | `session/unsubscribe` | ✅ 自动 | `subId` | 幂等 |
 | `approval/respond` | ✅ 条件重试 | `pendingId` + `value` | 同值重复 ⇒ `ok:true, value:{submitted:true, settleState, duplicate:true, outcome?}`；不同值 ⇒ `interaction/conflict`（见 §7.3/§7.5 的结算确认规则） |
 | `question/respond` | ✅ 条件重试 | `pendingId` + `answers` | 同上；`continued` 的 `answer()` 成功只表示**已入队**，见 §7.4 |
-| `pair/claim` | ✅ 条件重试 | `code` + `devicePubKey` | 状态机 `available→claiming→claimed`；同设备重试接续原 claim（§3.2.3） |
+| `pair/claim` | ✅ 条件重试 | `code` + `devicePubKey` | 状态机 `available→claiming→claimed`；同设备重试接续原 claim（§3.2） |
 
 **`session/send` 的在途幂等（bridge 责任）**【协议定义】：
 
@@ -790,9 +364,9 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
   3. DSH 返回后按结果清除 in-flight 记录；若 DSH 返回 `accepted:true`，后续重试走官方查重路径；
   4. bridge 重启会丢失 in-flight 表：若首个请求尚在 DSH 的异步准入中，重启后重试可能产生重复消息。
      客户端在 bridge 重启后应先 `session/list` / `session/subscribe` 对账 `rpcId`，再决定是否重发；
-     **v1 不承诺跨 bridge 崩溃的严格 exactly-once**，只承诺「正常重试不重复 + 已持久化消息可查重」。
+     **当前协议不承诺跨 bridge 崩溃的严格 exactly-once**，只承诺「正常重试不重复 + 已持久化消息可查重」。
 
-> 说明：`session/create/fork/rename` 的「不自动重试」是 v1 的**安全默认**。后续可在 bridge 侧为它们加
+> 说明：`session/create/fork/rename` 的「不自动重试」是当前协议的**安全默认**。后续可在 bridge 侧为它们加
 > 客户端 token 去重（bridge 自建能力，非 DSH 官方语义）【P2】⏳；届时必须同时更新本节。
 
 ### 4.5 顺序保证
@@ -806,13 +380,13 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 
 ## 5. 会话方法（映射到 `ctx.sessionController`）
 
-### 5.1 方法总表（v1 白名单 = 手机可用的全部 DSH 能力）
+### 5.1 方法总表（按实际能力协商的业务白名单）
 
-| mobile/v1 方法 | args | value | 官方映射（`implementation-facts.md`） |
+| mobile/v2 方法 | args | value | 官方映射（`implementation-facts.md`） |
 |---|---|---|---|
 | `notification/subscribe` | `{cursor?:{hostBootId,seq}}` | `{cursor,events,reset}` | 可选同名能力；订阅主会话实时回合终态，恢复事件仅静默对账（§5.15） |
 | `notification/unsubscribe` | `{}` | `{}` | 取消当前连接的通知订阅，不影响聊天订阅 |
-| `host/info` | `{}` | `{host, caps, limits, authEpoch}` | bridge 本地元信息（不涉及 `modelCatalog`；v1 不做模型选择） |
+| `host/info` | `{}` | `{host, caps, limits, authEpoch}` | bridge 本地元信息；模型目录由可选 `control/catalog` 提供 |
 | `workspace/list`【P3】 | `{}` | `{items:[WorkspaceView], archivedSessionIds, pinnedSessionIds?, defaultWorkspaceId?}` | `ctx.workspaceRegistry.list()` 同步投影（§L6）；**非流式**，每次现读 |
 | `session/list/page` | `{archived?,workspaceId?,query?,cursor?,limit?}` | `{items,hasMore,total,nextCursor?,titlesPending?}` | 条件能力位同名；按工作区过滤、稳定快照分页，默认 50 条，上限 100 条（§5.8.5） |
 | `session/list` | `{archived?}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`（§A3）；bridge 附派生的 `workspaceId`、按 §5.8.2 过滤、按 §5.8.4 投影顺序 |
@@ -843,12 +417,22 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 
 - 可选白名单还包括八个 `schedule/*` 方法（§5.16）及 `plugin/interactions/list`、`invoke`、`cancel`（完整前缀均为 `plugin/interactions/`，§5.17），各自受协商能力门控；不是任意宿主 RPC 转发。
 - 方法名分隔符是 `/`；命名空间只用于分组，bridge 按完整字符串匹配白名单。
-- **v1 不暴露**：terminal、settings、pluginManager、任意文件浏览、模型选择。附件只开放 §5.10 的
-  「用户选择的图片/文件上传 + prompt 引用」，**不是**任意路径浏览或读写；不要让协议新增 path 参数。
-- **v1 暴露 WorkSpace（P3）**：`workspace/list`、`session/create.workspaceId`，以及 §5.8.4 的五个组织方法
-  （归档/取消归档/置顶/取消置顶/组内排序，条件能力位，见 §3.5）。v1 仍**不暴露**工作区
-  create/rename/delete、`workspace/follow`（registry 是同步投影，见 §L6）与 `directoryPicker/*`
-  （目录选择属桌面能力）。
+- 工作区创建、重命名及移除、模型/预设/权限设置、命令与技能目录均通过下表的受限接口按实际 capability 开放。只返回必要目录和选择值，不返回 provider 凭据或完整预设内容。
+- 不提供任意 terminal、全局 settings/pluginManager、目录选择器或任意磁盘路径浏览。附件上传、声明交付物读取及受限手机文件权限各有独立授权边界，不能借工作区 path 参数获得通用文件读写权。
+
+| 可选方法 | args | value / 行为 |
+| --- | --- | --- |
+| `workspace/create` | `{path}` | `{workspaceId}`；创建/登记宿主工作区，按宿主管理能力开放 |
+| `workspace/rename` | `{workspaceId,title}` | `{workspaceId}` |
+| `workspace/remove` | `{workspaceId}` | `{workspaceId}`；工作区管理，不授予任意目录删除 |
+| `control/catalog` | `{}` | `ControlCatalog`：无凭据模型/预设/权限选项及 canSelect/canManage 标志 |
+| `session/settings/get` | `{sessionId}` | `SessionControlSettings`：会话 ID、可选 model/preset/permission、blank/running |
+| `session/settings/update` | `{sessionId,model?,preset?,permission?}` | 更新后的 `SessionControlSettings` |
+| `command/list` | `{sessionId}` | `{commands,truncated?}`；当前 Agent 可执行命令目录 |
+| `command/execute` | `{sessionId,requestId,name,args?}` | `CommandExecuteValue`；按原会话执行，unknown 不自动重放 |
+| `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
+
+`ModelSelection = {provider,model,reasoningEffort?}`。仅 permission 的更新可在生成/工具运行中经宿主官方 `/permission` 修改并读回；模型、预设或含它们的混合补丁要求空闲。写入均继续检查 operator、会话归属与选项有效性。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
 - `SessionSummary` 只下发手机需要的字段（bridge 裁剪）：`sessionId`、`title`、`running`、`blank`、
   `updatedAt`、`parentSessionId`、`origin`、`cwd`（可脱敏为 basename）、`agentAvailable`、`projections`（裁剪后）、
   `workspaceId`（**bridge 派生**，见 §5.8）、`archived`（归档行，仅在筛选模式允许返回归档行时出现）、
@@ -923,7 +507,7 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 ### 5.6 `session/projections`
 
 - 返回官方三种形态之一（§A5）：`{kind:'sequenced', asOfSeq, values}`、`{kind:'migration-required', values}`、`null`。
-- `values` 对手机是**不透明对象**；v1 手机不依赖投影内部结构（pending 走 `pending/list`，见 §7.6）。
+- `values` 对手机是**不透明对象**；手机不依赖投影内部结构（pending 走 `pending/list`，见 §7.6）。
   bridge 可以裁剪掉体积大的无关投影，但必须保持 `kind/asOfSeq` 语义。
 
 ### 5.7 会话订阅（= DSH `follow`）
@@ -994,13 +578,8 @@ claimed   ──不同 devicePubKey──> auth/pairing-code-used
 若保留最旧前缀而丢掉新端，丢掉的记录会落在下一页边界之后，造成永久缺口。
 
 传输上限取 `outboundMaxBytes`（默认 1 MiB），并在 `hello_ok.limits.maxFrameBytes` 中下发；
-协商 `e2ee/v1` 时，上限作用于最终 `seal` 帧，包含 16 字节认证标签、无填充 base64url 和
-JSON 外壳。bridge 使用共享协议的反预算函数预留最大计数器外壳，再留出 5% 的业务响应封装余量；
-1 MiB 对应 786383 字节的加密前上限，快照与历史的帧预算再乘 0.95，首屏另受 `snapshotMaxBytes` 约束。
-同一 SessionService 对未启用 E2EE 的连接也使用该保守预算，可能返回较小窗口，翻页契约保持一致。
-传输层在加密前检查大小、连接状态和背压，避免对未发送的载荷消耗加密计数器；超限时仍可正确解密
-`transport/frame-too-large` 错误，而不是因计数器跳号误报 `protocol/bad-frame`。
-
+上限作用于最终 JSON 帧。SessionService 的业务响应预算预留 5% 外壳余量，快照另受 snapshotMaxBytes 约束。
+当前不含 seal/base64/AEAD 反预算；旧 E2EE 数值只属于历史实现。传输发送前检查最终字节、连接状态和背压，超限按 transport/frame-too-large 处理。
 ### 5.8 工作区分类与筛选（P3）
 
 > **实现状态（2026-10-20）**：✅ 已实现并于真实 DSH 验证（`tools/bridge-probe` 场景 `r9`，10/10 断言通过）。
@@ -1065,7 +644,7 @@ JSON 外壳。bridge 使用共享协议的反预算函数预留最大计数器�
 #### 5.8.2 可见性口径与归档写动作（`session/list` / `session/search` / `session/archive`）
 
 可见性对齐桌面 `sessionVisible()`：`origin === 'subagent'` **永不下发**；归档行由请求里的 `archived`
-参数决定（**缺省 `hide`**，与 v1 行为一致）：
+参数决定（**缺省 `hide`**，与既有行为一致）：
 
 | `archived` | 语义（UI 文案） | 归档行 | 非归档行 |
 |---|---|---|---|
@@ -1243,7 +822,7 @@ effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序�
   手机用它来立刻把新会话放进正确分组，不必等下一次 `session/list`。
 - 不传任何归属参数 ⇒ 沿用现状（DSH `defaultCwd` = 进程 cwd，§L4），会话落「未分组」。
   **这是显式降级路径，不是默认路径**（默认路径见 §5.9.2）。
-- 与既有约束一致：`session/create` **无幂等键，不自动重试**（§4.4）。宿主可通过显式 `sessionId` 复用指定空白会话，但 mobile/v1 当前不开放该参数；不传 ID 时宿主生成新会话。App 的延迟创建及失败恢复约定见 §11d。
+- 与既有约束一致：`session/create` **无幂等键，不自动重试**（§4.4）。宿主可通过显式 `sessionId` 复用指定空白会话，但 mobile/v2 当前不开放该参数；不传 ID 时宿主生成新会话。App 的延迟创建及失败恢复约定见 §11d。
 
 #### 5.9.2 默认工作区的解析顺序（bridge 责任）
 
@@ -1379,7 +958,7 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 
 | limit | 默认 | 说明 |
 |---|---|---|
-| `fileReadChunkBytes` | 256 KiB（原始字节） | 单个 `file/read` 窗口上限；base64 后 ≈341 KiB，落在 1 MiB 出站帧上限内。中继路径无更小上限（Gateway WS payload 亦为 1 MiB） |
+| `fileReadChunkBytes` | 256 KiB（原始字节） | 单个 `file/read` 窗口上限；base64 后 ≈341 KiB，落在 1 MiB 出站帧上限内 |
 | `fileMaxBytes` | 64 MiB | 单文件总大小上限，**超限拒绝而非截断** |
 | `filePreviewMaxBytes` | 8 MiB | 「可预览」判定阈值；超过仅下载 |
 | `fileReadMaxInFlight` | 4 | 每连接并发窗口数（`maxInFlight` 无传输层强制点，此处自管） |
@@ -1680,7 +1259,7 @@ client                    bridge                         DSH Host
 规则：
 
 - `event.seq` 从 `snapshot.cursor+1` 起**严格连续、不丢、不合并、不重排**。
-- **v1 传原始 durable 事件，不传已经渲染好的聊天 DTO**。bridge 不得因为「UI 无关」而过滤某个 seq；
+- **当前协议传原始 durable 事件，不传已经渲染好的聊天 DTO**。bridge 不得因为「UI 无关」而过滤某个 seq；
   对不认识的类型也照常下发（保留 `type/seq/time/data`，可截断长叶子，见下），由手机 reducer 决定忽略。
 - **不得裁剪结构性字段**：`event.type`、`seq`、`time`、`surfaceOp`、`sourceEventSeqs`、`data` 中驱动
   消息归属/替换/工具配对的字段必须原样保留。仅允许对**叶子字符串/大数组**做截断，并在 `event` **帧上**
@@ -1733,7 +1312,7 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
    - `abandoned`：失败/中断/无持久结算；**立即丢弃该临时行**，不要等待持久事件。
 5. 成功（committed 且非 interrupted）的临时行保留到该 Step 的 `step/end` 事件；interrupted/failed/
    `assistant/attempt` 结算/abandoned 立即退休（§C2）。
-6. `chunk` 的内部结构属于 DSH 内容格式，**v1 原样转发**；其 delta 渲染(文本/推理/工具调用)的精确字段
+6. `chunk` 的内部结构属于 DSH 内容格式，**当前协议原样转发**；其 delta 渲染(文本/推理/工具调用)的精确字段
    需要 P1 原型对照 ⏳（`implementation-facts.md` §F：运行中回合的 assistant 增量尚未运行验证）。
 
 ### 6.4 回合结束：committed 替换 / abandoned 丢弃
@@ -1779,7 +1358,7 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
                         → 缺口内的“非消息事件”（如临时进度/工具增量）不承诺恢复（见下）
 ```
 
-**透明限制**：官方没有「按 seq 补事件缺口」的 API（§A5/§C3）。因此 v1 的缺口恢复是
+**透明限制**：官方没有「按 seq 补事件缺口」的 API（§A5/§C3）。因此当前协议的缺口恢复是
 **会话消息级**的：重新 subscribe 拿 snapshot（message-aligned 一页）+ history 向前补齐。
 缺口期间的非消息事件（例如已在 UI 上出现过的临时工具进度）不会被重放；客户端应把它们标记为
 「已失效/不可恢复」而不是伪造。若未来需要真正的 lastSeq 增量，必须由 bridge 自建 journal（P2+ ⏳），
@@ -1847,7 +1426,7 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
 - 字段直接对应 DSH `approval/request` 请求字段（§B2：`agent/toolName/callId?/reason?/displayReason?/signal?`）；
   `signal` 不转发（传输层概念）。`pendingId/createdAt/expiresAt/answerable` 是 bridge 补充字段；
   官方不提供时限信息时 `expiresAt` 省略，客户端不得自行推断截止时间。
-- 风险/命令全文等富上下文不在官方帧里：v1 只能展示 `toolName/reason/displayReason`；
+- 风险/命令全文等富上下文不在官方帧里：bridge 只能展示 `toolName/reason/displayReason`；
   P2 可由 bridge 从会话事件补齐（§S8）⏳。
 
 `question/request`：
@@ -1877,7 +1456,7 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
 }
 ```
 
-- `questions` 形状由 mobile/v1 定义；选项字段与 DSH `AskUserQuestionOption` 对齐为 `{label, description?}`，
+- `questions` 形状由 mobile/v2 定义；选项字段与 DSH `AskUserQuestionOption` 对齐为 `{label, description?}`，
   **没有选项 id**；`answers[].selected` 使用选项 **label**（与官方 `AskUserQuestionAnswerItem.selected` 的
   「selected option labels」语义一致）。问题级字段（`id/question/detail/header/options/multiSelect/intent`）
   的完整映射仍需 P1 原型逐字段核对 ⏳（`implementation-facts.md` §B5 只确认了答案值形状与 open/continued 状态机）。
@@ -1885,7 +1464,7 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
 - `phase:"open"` 时 `answerPath:"waterfall"`：只能通过当前 live waterfall 回答；
   `phase:"continued"` 时 `answerPath:"answer"`：bridge 走 `ctx.userQuestions.answer(agent, callId, answer)`（§B5）。
 - `answerable:false` 时必须带 `unavailableReason`（`unavailable` / `expired` / `turn-ended` / `revoked`）。
-- `allowCustom` 是 bridge 补充字段（DSH 的 `AskUserQuestionItem` 没有该字段）；v1 是否允许自由文本由 App 决定，
+- `allowCustom` 是 bridge 补充字段（DSH 的 `AskUserQuestionItem` 没有该字段）；App 是否允许自由文本由 App 决定，
   bridge 不做额外语义。
 
 `interaction/closed`（broadcast）：
@@ -2077,7 +1656,7 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
 
 ### 7.7 `kind:'rejected'` 与业务拒批的区别（实现红线）
 
-| 场景 | DSH 层事实（§B） | mobile/v1 必须的表现 |
+| 场景 | DSH 层事实（§B） | mobile/v2 必须的表现 |
 |---|---|---|
 | 用户在手机上点「拒绝」 | bridge 上行 `{kind:'result', value:'rejected'}`（§B3） | `approval/respond {value:"rejected"}` 先回 `settleState:"submitted"`；有 durable `approval/decided` 证据后才 `settled + outcome.value:"rejected"`，否则 `closed-unconfirmed` |
 | 用户点「允许一次」 | `{kind:'result', value:'allowed-once'}`（§B2/§B3） | 同上；`allowed-once`（唯一授权值） |
@@ -2103,41 +1682,23 @@ P1 bridge 只做「原始事件转发 + 长叶子截断」，**不做聊天消�
 
 ## 8. 吊销与失效
 
-本节说明当前实现。旧 JWT、deviceAuthEpoch、gateway-managed LAN 租约及 offline-lan 方案仅保留于[历史草案](../archive/design/security-v1-draft.md)。
+### 8.1 本地权威
 
-### 8.1 记录与授权版本
+设备、绑定、配对码和 authEpoch 由 bridge 本地状态管理。吊销先持久化 revokedAt / authEpoch，再向目标连接发送 `binding/revoked`、`bye 4001` 并关闭；其他独立 binding 不受影响。每次 req 及异步结果发布前继续复核有效授权与原连接。
 
-bridge 本地 JSON 保存 host/device/binding/配对状态，binding 使用 authEpoch；Gateway SQLite 保存 host/device/binding/session/接入码/审计。整机吊销标记 device 并使关联绑定和 session 失效，实际原子更新见 [GatewayDb](../../packages/gateway/src/db.ts)。socket 路由在内存，HTTP 认证 nonce 有独立有效期。
+### 8.2 恢复边界
 
-### 8.2 吊销操作
+主机身份重建、旧 schema 升级或 binding 失效要求重新配对；App 清除对应旧远端来源权限与恢复状态。网络离线保留仍有效的 v2 绑定，节点就绪后按用户连接策略重新认证；节点退出和重新登录不重放 unknown。Gateway 不参与业务吊销，分发服务器离线不影响已安装 App 到在线 bridge 的连接。
 
-- bridge 本地吊销：更新设备/绑定持久记录，关闭对应连接，取消或收口该设备 pending 句柄。
-- Gateway 管理 HTTP 吊销：先落库，再经 router 关闭目标设备/绑定的在线 link 和手机 socket，并同步相关 host。
-- Gateway CLI revoke：直接更新数据库。运行中的路由没有同进程回调；在线立即断链用管理 HTTP 接口，参见[运维](../gateway/operations.md)。
-- 主机身份丢失/重建：旧证书对应的信任关系不再成立，重新配对。
+### 8.3 逐请求与异步授权闸门
 
-### 8.3 生效路径与逐请求检查
+已认证连接在每次方法分发前重新核对本地设备、binding、authEpoch、证书期限及原连接状态；异步返回、内容发布和手机控制派发前再次核对。已派发的外部副作用不能由吊销回滚，结果未知不自动重放。
 
-LAN hello 校验设备、绑定、签名、authEpoch 和证书期限；relay 先由 Gateway 校验 session token、设备签名、绑定/吊销状态及已同步 uplink，再由 bridge 独立鉴权。
+### 8.4 验收
 
-bridge 每个 req 前复核绑定/设备存在、未吊销及 authEpoch；relay 连接另外检查授权租约。Gateway 重新校验在线 link，bridge 处理 link/revalidate 和授权同步；不匹配或超时收口该链路。短 token 有效期不替代存量链路吊销。
-
-当前 LAN 本地绑定没有 Gateway 租约。不能把原设计的“电脑断公网后所有 LAN 操作最多继续十分钟”写成现实现的全局吊销承诺。
-
-### 8.4 断连与同步失败
-
-uplink 断开后 relay 不可用；重连需重新完成 auth/sync 才作为在线主机。正常 Gateway 重启复用有效身份和凭据；连接仍会断开并恢复。手机遇到 host-offline 保留绑定并按策略重试，明确吊销则停止该绑定自动重连。
-
-### 8.5 验收条件
-
-分别验证持久吊销记录、旧身份重新准入、存量连接关闭、逐请求阻断、pending 收口、设备 session 失效、主机同步与重连。LAN、relay、CLI 落库和管理 HTTP 的覆盖范围分别记录；测试配置中的租约/复查间隔不能直接当作任意部署的时效上限。
-
-### 8.6 手机侧行为
-
-明确 binding-revoked/4001：禁用该绑定并提示重新配对；epoch mismatch：执行适用的同步/重新配对路径；版本不支持：提示升级；网络/host-offline：保留有效凭据并重连恢复。缓存只作展示，不参与授权判断。
+分别验证旧数据清理、旧证书拒绝、持久吊销、存量 WS 关闭、逐请求阻断、异步迟到围栏、pending 收口和另一手机独立运行。代码回归不等于真实设备或线上数据已迁移。
 
 ---
-
 ## 9. 状态机总览（文字/ASCII）
 
 ### 9.1 连接
@@ -2215,26 +1776,26 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 ## 10. 帧示例（JSONC）
 
-### 10.1 P1 一次完整连接（LAN）
+### 10.1 一次完整连接（tailnet）
 
 ```jsonc
 // bridge → 手机
-{"t":"challenge","v":"mobile/v1","hostId":"h_3f9a...","hostName":"书房 PC","hostBootId":"hb_71c0...",
+{"t":"challenge","v":"mobile/v2","hostId":"h_3f9a...","hostName":"书房 PC","hostBootId":"hb_71c0...",
  "nonce":"Yk9...","issuedAt":1760000000000,"expiresAt":1760000030000,
- "transport":{"kind":"lan"},
+ "transport":{"kind":"tailnet"},
  "hostProof":{"alg":"Ed25519","sig":"MEUCIQ..."}}
 
 // 手机 → bridge
-{"t":"hello","v":"mobile/v1","nonce":"Yk9...","hostId":"h_3f9a...","deviceId":"d_8a1b...",
+{"t":"hello","v":"mobile/v2","nonce":"Yk9...","hostId":"h_3f9a...","deviceId":"d_8a1b...",
  "bindingId":"b_5d2c...","authEpoch":3,
  "proof":{"alg":"Ed25519","sig":"MEQCIF..."},
  "app":{"name":"dsh-mobile","version":"0.1.0","platform":"android"},
  "caps":["session/list","session/send","session/subscribe","attachment","approval","question","pending/list"]}
 
 // bridge → 手机
-{"t":"hello_ok","v":"mobile/v1","hostBootId":"hb_71c0...","generation":7,
+{"t":"hello_ok","v":"mobile/v2","hostBootId":"hb_71c0...","generation":7,
  "host":{"hostId":"h_3f9a...","name":"书房 PC","platform":"windows","dshVersion":"0.2.1-rc.2","bridgeVersion":"0.1.0"},
- "binding":{"bindingId":"b_5d2c...","role":"operator","authEpoch":3,"certificateExpiresAt":1775520000000},
+ "binding":{"bindingId":"b_5d2c...","role":"operator","authEpoch":3,"certificateExpiresAt":1775520000000,"authMode":"host-local"},
  "caps":["session/list","session/send","session/subscribe","session/assistantStream",
          "attachment","approval","question","pending/list","host/info"],
  "limits":{"maxFrameBytes":1048576,"pingIntervalMs":25000,"pongTimeoutMs":10000,
@@ -2299,7 +1860,7 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 {"t":"interaction/closed","pendingId":"p_7f3a...","kind":"approval","reason":"settled",
  "outcome":{"value":"allowed-once"},"outcomeSource":"durable","byDeviceId":"d_8a1b...","at":1760000003000}
 
-// 重试同一答复（网络抖动后手机自动重发）
+// 用户明确重试同一答复（先对账，不自动重放未知提交）
 {"t":"req","id":"c_11","method":"approval/respond",
  "args":{"pendingId":"p_7f3a...","value":"allowed-once"}}
 {"t":"res","id":"c_11","ok":true,
@@ -2349,18 +1910,6 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 {"t":"res","id":"c_30","ok":true,
  "value":{"subId":"s1_cd","snapshot":{"cursor":2091,"records":[],"hasMore":true,"projections":{},
    "assistantStream":{"revision":1}}}}
-```
-
-### 10.6 P3 relay 预置（摘要）
-
-```jsonc
-// Gateway → 手机
-{"t":"relay/challenge","v":"mobile/v1","gatewayId":"gw_01","nonce":"...","expiresAt":1760000030000}
-// 手机 → Gateway
-{"t":"relay/hello","v":"mobile/v1","sessionToken":"<token>","hostId":"h_3f9a...","deviceId":"d_8a1b...",
- "bindingId":"b_5d2c...","proof":{"alg":"Ed25519","sig":"..."}}
-// Gateway → 手机（随后转发 bridge 的 challenge）
-{"t":"relay/hello_ok","route":{"hostId":"h_3f9a...","linkId":"lk_01"},"gateway":{"id":"gw_01","version":"0.1.0"}}
 ```
 
 ### 10.7 吊销
@@ -2426,7 +1975,9 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 | 17 | ⏳未验证 | P2 reducer 展示契约 |
 | 18 | ✅源码确认（relay TLS / gateway pin / 单库事务）；⏳真机分区 | P3a 安全边界已按设计落地；真机 4G 与故障注入未做 |
 
-## 12. 协议取舍记录（含 P1/P3 边界）
+## 12. 历史协议取舍记录（mobile/v1）
+
+> 以下为旧版取舍，不是当前开发指南。v2 彻底取消旧网络/认证分支；可选业务扩展以 §5 当前说明为准。
 
 1. **自研 `{t:...}` 帧，不透传官方信封**：官方 Web 信封（`{type:'client-request', rpcId, method, payload}`、
    mux `open/item/end`、`$events` 的 `waterfall/cancel`）面向浏览器 UI，且 `$events` 的 `clientId` 随
@@ -2508,11 +2059,11 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 ---
 
-## 14. P1 原型实现裁决与补充（2026-10-18）
+## 14. 历史 P1 原型实现裁决与补充（mobile/v1，2026-10-18）
 
 > 本节记录 P1 原型（`packages/mobile-protocol` + `packages/dsh-mobile-bridge` + `tools/bridge-probe`）
-> 在真实 DSH `0.2.1-rc.2` 上落地时，对前文未定/歧义处的**实现裁决**。凡与前面条款冲突，以本节为准；
-> 后续 App/Gateway 实现必须按本节生成/校验，不要各自发明。证据见 [p1-bridge-report.md](../archive/reports/p1-bridge-report.md)。
+> 在真实 DSH `0.2.1-rc.2` 上落地时，对当时未定/歧义处的**实现裁决**。当前实现以 §1–§10 为准；
+> 本节只保留 mobile/v1 历史事实，不覆盖当前 v2 的端点、签名、迁移或授权；证据见 [p1-bridge-report.md](../archive/reports/p1-bridge-report.md)。
 
 ### 14.1 配对载荷与签名规范化（补 §3.2.1/§3.3.4）
 

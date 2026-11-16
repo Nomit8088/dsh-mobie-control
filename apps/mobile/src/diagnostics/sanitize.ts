@@ -1,6 +1,6 @@
 import {
   DIAGNOSTIC_CATEGORIES, DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, DIAGNOSTIC_RESULT_CODES, DIAGNOSTIC_STAGES,
-  DIAGNOSTIC_TRANSPORTS, DIAGNOSTIC_FALLBACK_REASONS,
+  DIAGNOSTIC_TRANSPORTS,
   type DiagnosticAppFacts, type DiagnosticConnectionFacts, type DiagnosticControlFacts, type DiagnosticEvent,
   type DiagnosticNotificationFacts, type DiagnosticSystemFacts,
 } from "../contracts/diagnostics.ts";
@@ -36,7 +36,6 @@ export function sanitizeApp(value: unknown): DiagnosticAppFacts {
 }
 const networkRules = {
   transport: (v: unknown) => member(v, DIAGNOSTIC_TRANSPORTS),
-  fallbackReason: (v: unknown) => member(v, DIAGNOSTIC_FALLBACK_REASONS),
   connectDurationMs: (v: unknown) => integer(v, 86_400_000),
   roundTripMs: (v: unknown) => integer(v, 86_400_000),
 };

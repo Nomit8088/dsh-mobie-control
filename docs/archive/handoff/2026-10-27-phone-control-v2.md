@@ -33,7 +33,7 @@ Android 新增无障碍服务，提供真实窗口/节点查询、截图、节�
 | 远端 owner、工具、附件 | [device-task-owners.ts](../../../packages/dsh-mobile-bridge/src/device-task-owners.ts)、[device-control.ts](../../../packages/dsh-mobile-bridge/src/device-control.ts)、[device-images.ts](../../../packages/dsh-mobile-bridge/src/device-images.ts)、[实际 SDK 原型证据](../../../packages/dsh-mobile-bridge/SDK-PROTOTYPE.md) |
 | 本机多模态、连续观察及等待续接 | [task-owner.ts](../../../apps/mobile/src/agent/task-owner.ts)、[models.ts](../../../apps/mobile/src/agent/models.ts)、[loop.ts](../../../apps/mobile/src/agent/loop.ts)、[多模态行为测试](../../../apps/mobile/test/agent-multimodal.test.mjs) |
 | 权限中心 | [DeviceControlScreen.tsx](../../../apps/mobile/src/screens/DeviceControlScreen.tsx)、[管理接口集成测试](../../../apps/mobile/test/control-administration.test.mjs) |
-| 网关透明转发、大小预算及背压 | [router.ts](../../../packages/gateway/src/router.ts)、[转发行为测试](../../../packages/gateway/test/device-control-relay.test.mjs) |
+| 网关透明转发、大小预算及背压 | 历史路径 `packages/gateway/src/router.ts`、`packages/gateway/test/device-control-relay.test.mjs`（mobile/v2 改造后删除；保留本次旧版本验收事实） |
 
 ## 验证结果
 

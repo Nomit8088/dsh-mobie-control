@@ -1,8 +1,7 @@
 /** Local diagnostic data. No store/native result is ever serialized wholesale. */
 import type { ConnectionDiagnostics } from "./host.ts";
 export const DIAGNOSTIC_SCHEMA_VERSION = 2 as const;
-export const DIAGNOSTIC_TRANSPORTS = ["lan", "relay"] as const;
-export const DIAGNOSTIC_FALLBACK_REASONS = ["lan_timeout", "lan_failed", "relay_timeout", "relay_failed"] as const;
+export const DIAGNOSTIC_TRANSPORTS = ["tailnet"] as const;
 export const DIAGNOSTIC_MAX_BYTES = 128 * 1024;
 export const DIAGNOSTIC_EVENT_LIMIT = 200;
 export const DIAGNOSTIC_CATEGORIES = ["connection", "rpc", "control", "notification", "lifecycle", "diagnostics"] as const;

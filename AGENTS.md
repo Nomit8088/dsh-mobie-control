@@ -15,9 +15,9 @@
 
 | 位置 | 责任与约束 | 先读 |
 | --- | --- | --- |
-| `packages/dsh-mobile-bridge/` | DSH 插件：配对、身份、业务适配、审批/提问、宿主交付物、手机工具接线、Gateway uplink | [插件开发](docs/bridge/development.md) |
+| `packages/dsh-mobile-bridge/` | DSH 插件：配对、身份、业务适配、审批/提问、宿主交付物、手机工具接线与 tailnet 监听 | [插件开发](docs/bridge/development.md) |
 | `apps/mobile/` | Android App：界面、状态、传输、聊天投影、本地助手、手机权限和原生执行 | [App 开发](docs/app/development.md) |
-| `packages/gateway/` | Node.js + SQLite 网关：公网准入、中继路由、授权同步、吊销、APK 分发与管理 | [网关运维](docs/gateway/operations.md) |
+| `packages/gateway/` | Node.js + SQLite 网关：APK 分发、更新校验、激活账本与管理 | [网关运维](docs/gateway/operations.md) |
 | `packages/mobile-protocol/` | 内部共享协议：帧、类型、错误码、签名上下文、caps 和更新清单 | [共享协议](docs/shared/protocol.md) |
 | `deploy/` | Gateway 的容器、服务和部署资产 | [部署手册](deploy/README.md) |
 | `tools/` | 构建、探针、联调、发布和文档检查；具体归属按架构文档 | [工具归属](docs/shared/architecture.md) |
@@ -29,7 +29,7 @@
 
 - **bridge**：DSH 会话业务经 `ctx.sessionController` 适配；宿主可选能力按实际服务协商。核对当前 DSH 的类型与行为，兼容范围不等于每个版本已实测。宿主文件接口沿用会话 `present` 交付物坐标，保持读取边界。
 - **App**：界面、store、业务契约、传输及原生实现按现有分层修改；依赖在 bootstrap 接线。跨电脑、绑定、连接及任务 generation 的状态保持隔离。手机权限由统一 ControlService 和原生执行层落实，配对身份不等于资源授权。
-- **Gateway**：维持准入/路由/分发职责，会话语义仍由 bridge/DSH 处理。当前实现为自托管 Node.js + SQLite；认证、凭据、数据库和在线断链行为以当前源码与运维指南为准。
+- **Gateway**：只维护 APK 分发与管理，公开无业务认证或 WS upgrade；业务认证由 bridge 本地负责。当前为 Node.js + SQLite，旧认证数据迁移与分发凭据/数据库以源码及运维指南为准。
 - **共享接口**：先在 protocol 统一类型、校验、能力位与签名上下文，再修改消费者。新增可选能力保留缺失时的降级；必需字段或旧语义变化按兼容性变更处理。未知、未完成、取消、失败和成功分别表达。
 - 使用周边文件已有的 TypeScript ESM、命名和格式约定，复用现有契约/错误类型。避免把业务逻辑直接塞入 UI，或在多端复制协议常量；不为局部修复引入无关重构与依赖升级。
 

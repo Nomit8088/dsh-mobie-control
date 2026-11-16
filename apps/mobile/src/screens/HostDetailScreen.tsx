@@ -8,7 +8,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, StatusBar, Switch, Text, TextInput, View } from "react-native";
 
-import { hostHasGateway } from "../contracts/host.ts";
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import {
   closeCodeMeaning,
@@ -59,8 +58,6 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
   const forgetHost = useAppStore((state) => state.forgetHost);
   const showToast = useAppStore((state) => state.showToast);
   const renameHost = useAppStore((state) => state.renameHost);
-  const setPreferredTransport = useAppStore((state) => state.setPreferredTransport);
-  const setHostGateway = useAppStore((state) => state.setHostGateway);
   const startPairingFlow = useAppStore((state) => state.startPairingFlow);
   const runSelfCheck = useAppStore((state) => state.runSelfCheck);
   const notifications = useAppStore((state) => state.notifications);
@@ -74,8 +71,6 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [newName, setNewName] = useState("");
-  const [gatewayUrlDraft, setGatewayUrlDraft] = useState("");
-  const [gatewayPinDraft, setGatewayPinDraft] = useState("");
 
   const hostRow = hosts.find((row) => row.binding.hostId === hostId);
   const isCurrent = hostId === currentHostId;
@@ -153,7 +148,7 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <DotIcon size={6} color={revoked ? colors.danger : isOnline ? colors.online : colors.textTertiary} />
             <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-              {revoked ? "已吊销" : isCurrent ? phaseLabel(phase) : hostRow.online ? "在线（网关）" : "未连接（其他电脑）"}
+              {revoked ? "已吊销" : isCurrent ? phaseLabel(phase) : hostRow.online ? "已连接" : "未连接（其他电脑）"}
             </Text>
           </View>
         </View>
@@ -291,102 +286,6 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
               <Text style={text(metrics.font.small, { color: colors.textSecondary })}>
                 {formatRelativeTime(now, binding.addedAt)}
               </Text>
-            </View>
-          </Card>
-        </View>
-
-        <View style={{ gap: metrics.space.sm }}>
-          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
-            网关中继
-          </Text>
-          <Card style={{ gap: metrics.space.md }}>
-            {hostHasGateway(binding) ? (
-              <>
-                <View style={{ gap: 2 }}>
-                  <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>网关地址</Text>
-                  <Text selectable style={text(metrics.font.small, { color: colors.text, mono: true })}>
-                    {displayUrl(binding.gatewayUrl ?? "")}
-                  </Text>
-                </View>
-                <View style={{ gap: 2 }}>
-                  <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>网关证书指纹</Text>
-                  <Text selectable style={text(metrics.font.tiny, { color: colors.textSecondary, mono: true })}>
-                    {formatFingerprint(binding.gatewayPin ?? "")}
-                  </Text>
-                </View>
-                <View style={{ gap: metrics.space.xs }}>
-                  <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>优先连接方式</Text>
-                  <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
-                    <ActionButton
-                      label="主机连接"
-                      size="sm"
-                      variant={(binding.preferredTransport ?? "lan") === "lan" ? "primary" : "secondary"}
-                      onPress={() => void setPreferredTransport(hostId, "lan")}
-                    />
-                    <ActionButton
-                      label="网关中继"
-                      size="sm"
-                      variant={binding.preferredTransport === "relay" ? "primary" : "secondary"}
-                      onPress={() => void setPreferredTransport(hostId, "relay")}
-                    />
-                  </View>
-                </View>
-              </>
-            ) : (
-              <Text style={text(metrics.font.small, { color: colors.textTertiary })}>
-                未配置网关。配对二维码带有网关信息时会自动写入；也可在下方手动填写。
-              </Text>
-            )}
-            <View style={{ gap: metrics.space.sm, borderTopWidth: 1, borderTopColor: colors.hairline, paddingTop: metrics.space.sm }}>
-              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>手动填写网关端点</Text>
-              <View
-                style={{
-                  borderRadius: 10,
-                  backgroundColor: colors.bgRow,
-                  borderWidth: 1,
-                  borderColor: colors.borderStrong,
-                  paddingHorizontal: metrics.space.md,
-                  height: 44,
-                  justifyContent: "center",
-                }}
-              >
-                <TextInput
-                  value={gatewayUrlDraft}
-                  onChangeText={setGatewayUrlDraft}
-                  placeholder={binding.gatewayUrl ?? "wss://gateway.example:8443"}
-                  placeholderTextColor={colors.textTertiary}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  style={{ color: colors.text, fontSize: metrics.font.small, fontFamily: "monospace" }}
-                />
-              </View>
-              <View
-                style={{
-                  borderRadius: 10,
-                  backgroundColor: colors.bgRow,
-                  borderWidth: 1,
-                  borderColor: colors.borderStrong,
-                  paddingHorizontal: metrics.space.md,
-                  height: 44,
-                  justifyContent: "center",
-                }}
-              >
-                <TextInput
-                  value={gatewayPinDraft}
-                  onChangeText={setGatewayPinDraft}
-                  placeholder={binding.gatewayPin ?? "网关 SPKI 指纹"}
-                  placeholderTextColor={colors.textTertiary}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  style={{ color: colors.text, fontSize: metrics.font.small, fontFamily: "monospace" }}
-                />
-              </View>
-              <ActionButton
-                label="保存网关端点"
-                size="sm"
-                variant="secondary"
-                onPress={() => void setHostGateway(hostId, { url: gatewayUrlDraft, pin: gatewayPinDraft })}
-              />
             </View>
           </Card>
         </View>

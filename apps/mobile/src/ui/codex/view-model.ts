@@ -25,7 +25,7 @@ export interface HostChipSource {
   hostId: string;
   hostName: string;
   revoked: boolean;
-  /** Gateway presence for a host that is not the active connection. */
+  /** Whether this host has a ready authenticated connection. */
   online?: boolean;
   revokedReason?: string;
 }

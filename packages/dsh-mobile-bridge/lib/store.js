@@ -9,7 +9,7 @@
 import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { b64urlDecode, b64urlEncode, nowMs, } from "@dsh-mobile/protocol";
-export const STORE_VERSION = 1;
+export const STORE_VERSION = 2;
 export class BridgeStore {
     dataDir;
     filePath;
@@ -22,26 +22,39 @@ export class BridgeStore {
     async load() {
         if (this.data !== undefined)
             return this.data;
+        let raw;
         try {
-            const raw = await readFile(this.filePath, "utf8");
-            const parsed = JSON.parse(raw);
-            if (parsed.version !== STORE_VERSION)
-                throw new Error("unsupported bridge store version " + String(parsed.version));
-            this.data = parsed;
-            return parsed;
+            raw = await readFile(this.filePath, "utf8");
         }
         catch (error) {
-            const code = error.code;
-            if (code !== "ENOENT")
+            if (error.code !== "ENOENT")
                 throw error;
             throw new Error("bridge store does not exist; initialize it first");
         }
+        const parsed = JSON.parse(raw);
+        const version = parsed.version;
+        if (version !== 1 && version !== STORE_VERSION)
+            throw new Error("unsupported bridge store version " + String(version));
+        if (version === 1) {
+            // The v1 signatures and authorization records are intentionally invalid
+            // in v2. Preserve host/TLS identity and user-owned ordering only.
+            const reset = {
+                version: STORE_VERSION, host: parsed.host, tls: parsed.tls,
+                hostBootCount: parsed.hostBootCount, manualOrders: parsed.manualOrders,
+                devices: {}, bindings: {}, pairings: {}, deviceGrants: {},
+            };
+            await this.writeData(reset);
+            this.data = reset;
+            return reset;
+        }
+        this.data = parsed;
+        return parsed;
     }
     /** Create a fresh store file when absent. */
     async initialize(data) {
         await mkdir(this.dataDir, { recursive: true });
+        await this.writeData(data);
         this.data = data;
-        await this.flush();
     }
     get current() {
         if (this.data === undefined)
@@ -51,16 +64,19 @@ export class BridgeStore {
     /** Serialize one read-modify-write mutation and flush atomically. */
     async mutate(mutator) {
         const run = this.chain.then(async () => {
-            const data = this.current;
+            const data = structuredClone(this.current);
             const result = mutator(data);
-            await this.flush();
+            await this.writeData(data);
+            this.data = data;
             return result;
         });
         this.chain = run.then(() => undefined, () => undefined);
         return run;
     }
     async flush() {
-        const data = this.current;
+        await this.writeData(this.current);
+    }
+    async writeData(data) {
         const text = JSON.stringify(data, null, 2) + "\n";
         const tempPath = this.filePath + ".tmp";
         await mkdir(dirname(this.filePath), { recursive: true });

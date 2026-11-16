@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * DSH mobile — P1 LAN TLS + SPKI pinning verification lab (real run, no mocks).
+ * DSH mobile — mobile/v2 tailnet TLS + SPKI pinning verification lab (real run, no mocks).
  *
  * Verifies, against real Node 24 TLS sockets and a real ws WebSocketServer:
- *   1. selfsigned@5.5.0 certificate: CN=DSH Mobile Bridge, SAN = 127.0.0.1 + LAN
- *      IPv4 + localhost + ::1, 365 days, persisted as PEM in .tmp/tls-lab/
+ *   1. selfsigned@5.5.0 certificate: CN=DSH Mobile Bridge, SAN = the selected
+ *      local tailnet IP, 365 days, persisted as PEM in .tmp/tls-lab/
  *   2. canonical pin = base64url(sha256(SPKI DER)): host side (PEM) and client
  *      side (peer certificate from the live handshake) derive the same value
- *   3. HTTPS server + WebSocketServer on /api/mobile; ws client with
+ *   3. HTTPS server + WebSocketServer on /mobile/v2; ws client with
  *      (a) manual SPKI pin -> success + app ping/pong + protocol ping/pong
  *      (b) wrong pin     -> failure, exact Node/ws error shape recorded
  *      (c) ca = pinned cert + rejectUnauthorized:true comparison
@@ -36,10 +36,11 @@ import {
   ensureCertificate,
   errorShape,
   fingerprintFromPeerCertRaw,
-  lanIPv4Addresses,
   once,
   pinsEqual,
 } from './lib.mjs';
+import { resolveTailnetHost, tailnetWsUrl } from '../mobile-e2e/lib/tailnet.mjs';
+import { encodePairingUri, parsePairingUri, PROTOCOL_VERSION } from '../../packages/mobile-protocol/src/index.ts';
 
 const args = process.argv.slice(2);
 const PORT = (() => {
@@ -47,7 +48,8 @@ const PORT = (() => {
   return at >= 0 ? Number(args[at + 1]) : LAB_PORT;
 })();
 const JSON_ONLY = args.includes('--json');
-const HOST = '0.0.0.0';
+const hostFlag = args.indexOf('--tailnet-host');
+const HOST = resolveTailnetHost(hostFlag < 0 ? process.env.CETUS_TAILNET_HOST : args[hostFlag + 1]);
 
 const checks = [];
 const startedAt = new Date().toISOString();
@@ -120,7 +122,7 @@ async function closeWs(ws) {
   } catch { /* ignore */ }
 }
 
-/** Application-level ping/pong frame (mobile/v1 §2.5 style). */
+/** Application-level ping/pong frame (mobile/v2 §2.5 style). */
 async function appPing(ws, id = 'c_1') {
   const t0 = Date.now();
   ws.send(JSON.stringify({ t: 'ping', id, ts: Date.now() }));
@@ -210,7 +212,7 @@ async function startBridgeServer({ port, certPem, keyPem, label }) {
     stats.tlsClientErrors.push({ code: err.code ?? null, message: err.message });
   });
 
-  const wss = new WebSocketServer({ server: httpsServer, path: '/api/mobile' });
+  const wss = new WebSocketServer({ server: httpsServer, path: '/mobile/v2' });
   wss.on('connection', (ws, req) => {
     stats.wsConnections += 1;
     ws.on('error', () => { /* client resets are expected in negative tests */ });
@@ -263,9 +265,9 @@ async function main() {
     repoRoot: REPO_ROOT,
     certDir: path.relative(REPO_ROOT, CERT_DIR),
     port: PORT,
-    lanIPv4: lanIPv4Addresses(),
+    tailnetHost: HOST,
   };
-  log('=== DSH mobile P1 LAN TLS lab ===');
+  log('=== DSH mobile mobile/v2 tailnet TLS lab ===');
   log(JSON.stringify(env));
   log('');
 
@@ -274,7 +276,7 @@ async function main() {
 
   try {
     // ── 1. certificate generation / persistence ────────────────────────────
-    const cert1 = await ensureCertificate();
+    const cert1 = await ensureCertificate({ tailnetHost: HOST });
     const facts1 = certFacts(cert1.certPem);
     const hostPin1 = facts1.spkiSha256Base64url;
     const decoded1 = decodePin(hostPin1);
@@ -292,16 +294,15 @@ async function main() {
     };
     report.artifacts = { crt: cert1.crtPath, key: cert1.keyPath, meta: cert1.metaPath };
 
-    const lanAddresses = env.lanIPv4;
     const sanText = facts1.subjectAltName ?? '';
-    const sanHasLoopback = sanText.includes('IP Address:127.0.0.1');
-    const sanHasLan = lanAddresses.length > 0 && lanAddresses.every((entry) => sanText.includes('IP Address:' + entry.address));
+    const sanHasLoopback = sanText.includes('IP Address:127.0.0.1') || sanText.includes('DNS:localhost');
+    const sanHasTailnet = Boolean(new crypto.X509Certificate(cert1.certPem).checkIP(HOST));
     const cnMatch = /CN=DSH Mobile Bridge/.test(facts1.subject);
     const validityOk = facts1.validityDays === 365;
     recordCheck({
       id: 'cert.generate',
       title: 'selfsigned@5.5.0 证书：CN/SAN/365 天，PEM 持久化',
-      pass: cnMatch && sanHasLoopback && sanHasLan && validityOk && fs.existsSync(cert1.crtPath) && fs.existsSync(cert1.keyPath),
+      pass: cnMatch && !sanHasLoopback && sanHasTailnet && validityOk && fs.existsSync(cert1.crtPath) && fs.existsSync(cert1.keyPath),
       evidence: {
         generated: !cert1.reused,
         subject: facts1.subject,
@@ -312,7 +313,7 @@ async function main() {
         validityDays: facts1.validityDays,
         subjectAltName: facts1.subjectAltName,
         sanHasLoopback,
-        sanHasLan,
+        sanHasTailnet,
         files: report.artifacts,
         selfsignedOptions: report.steps['1.certificate'].selfsignedOptions,
       },
@@ -340,13 +341,13 @@ async function main() {
     activeServer = await startBridgeServer({ port: PORT, certPem: cert1.certPem, keyPem: cert1.keyPem, label: 'primary' });
     report.steps['3.server'] = {
       listening: activeServer.address,
-      wssPath: '/api/mobile',
+      wssPath: '/mobile/v2',
       minVersion: 'TLSv1.2',
       httpsRoutes: ['/health'],
     };
     recordCheck({
       id: 'server.start',
-      title: 'https.createServer + WebSocketServer(/api/mobile) 监听 ' + HOST + ':' + PORT,
+      title: 'https.createServer + WebSocketServer(/mobile/v2) 监听 ' + HOST + ':' + PORT,
       pass: Boolean(activeServer.address) && activeServer.address.port === PORT,
       evidence: activeServer.address,
     });
@@ -356,7 +357,7 @@ async function main() {
       const t0 = Date.now();
       const health = await new Promise((resolve, reject) => {
         const req = https.request(
-          { host: '127.0.0.1', port: PORT, path: '/health', method: 'GET', ca: cert1.certPem, timeout: 5000 },
+          { host: HOST, port: PORT, path: '/health', method: 'GET', ca: cert1.certPem, timeout: 5000 },
           (res) => {
             const socket = res.socket; // detaches after 'end' — capture while the response is live
             const chunks = [];
@@ -384,9 +385,7 @@ async function main() {
       });
     }
 
-    const urlLoopback = 'wss://127.0.0.1:' + PORT + '/api/mobile';
-    const lanIp = lanAddresses.length > 0 ? lanAddresses[0].address : null;
-    const urlLan = lanIp ? 'wss://' + lanIp + ':' + PORT + '/api/mobile' : null;
+    const urlTailnet = tailnetWsUrl(HOST, PORT);
 
     // ── 4a. correct pin: wrong-pin counterfactual + success ────────────────
     let pinSuccess = null;
@@ -394,7 +393,7 @@ async function main() {
       const onSecure = [];
       const t0 = Date.now();
       const before = { ...activeServer.stats, tlsClientErrors: activeServer.stats.tlsClientErrors.length };
-      const result = await connectWs(urlLoopback, {
+      const result = await connectWs(urlTailnet, {
         createConnection: createPinnedConnection({ expectedFp: hostPin1, onSecure: (info) => onSecure.push(info) }),
       });
       let pong = null;
@@ -450,7 +449,7 @@ async function main() {
         ws: activeServer.stats.wsConnections,
         tlsClientErrors: activeServer.stats.tlsClientErrors.length,
       };
-      const result = await connectWs(urlLoopback, {
+      const result = await connectWs(urlTailnet, {
         createConnection: createPinnedConnection({ expectedFp: wrongPin }),
       });
       const delta = {
@@ -476,7 +475,7 @@ async function main() {
 
     // ── 4b2. no ca, default verification (self-signed) ─────────────────────
     {
-      const result = await connectWs(urlLoopback, {});
+      const result = await connectWs(urlTailnet, {});
       recordCheck({
         id: 'tls.defaultVerify',
         title: '不提供 ca 且不 pin（默认 rejectUnauthorized）→ 自签证书被拒绝',
@@ -488,7 +487,7 @@ async function main() {
 
     // ── 4c. ca = pinned cert + rejectUnauthorized comparison ───────────────
     {
-      const result = await connectWs(urlLoopback, { ca: cert1.certPem, rejectUnauthorized: true });
+      const result = await connectWs(urlTailnet, { ca: cert1.certPem, rejectUnauthorized: true });
       let tls = null;
       let pong = null;
       if (result.ok) {
@@ -505,9 +504,9 @@ async function main() {
       });
     }
     {
-      const wrongResult = await connectWs(urlLoopback, { ca: cert1.certPem, servername: 'wrong.invalid' });
+      const wrongResult = await connectWs(urlTailnet, { ca: cert1.certPem, servername: 'wrong.invalid' });
       const wrongError = errorShape(wrongResult.error);
-      const overrideResult = await connectWs(urlLoopback, { ca: cert1.certPem, servername: 'wrong.invalid', checkServerIdentity: () => undefined });
+      const overrideResult = await connectWs(urlTailnet, { ca: cert1.certPem, servername: 'wrong.invalid', checkServerIdentity: () => undefined });
       if (overrideResult.ok) await closeWs(overrideResult.ws);
       recordCheck({
         id: 'ca.hostname',
@@ -518,15 +517,15 @@ async function main() {
           hostnameMismatchError: wrongError,
           hostnameMismatchEvents: wrongResult.events,
           overrideConnected: overrideResult.ok,
-          note: 'ca 模式仅在 cert SAN 覆盖所连 IP/主机名时可用；LAN IP 变化时需 checkServerIdentity 覆盖',
+          note: 'ca 模式仅在 cert SAN 覆盖所连 IP/主机名时可用；tailnet IP 变化时需重新生成证书',
         },
       });
     }
     {
-      const other = await ensureCertificate({ baseName: 'server-rotated', force: true });
+      const other = await ensureCertificate({ baseName: 'server-rotated', force: true, tailnetHost: HOST });
       const otherFacts = certFacts(other.certPem);
       const otherPin = otherFacts.spkiSha256Base64url;
-      const result = await connectWs(urlLoopback, { ca: other.certPem, rejectUnauthorized: true });
+      const result = await connectWs(urlTailnet, { ca: other.certPem, rejectUnauthorized: true });
       recordCheck({
         id: 'ca.wrongCert',
         title: 'ca=另一张自签证书 + rejectUnauthorized=true → 失败（错误形态记录）',
@@ -542,41 +541,9 @@ async function main() {
       });
     }
 
-    // ── 4d. LAN IP: pin mode + ca mode ─────────────────────────────────────
-    if (!urlLan) {
-      recordCheck({ id: 'lan.connect', title: 'LAN IPv4 连接', pass: true, skipped: true, evidence: { reason: 'no non-internal LAN IPv4 on this host' } });
-    } else {
-      const pinResult = await connectWs(urlLan, { createConnection: createPinnedConnection({ expectedFp: hostPin1 }) });
-      let pinTls = null;
-      let pinPong = null;
-      if (pinResult.ok) {
-        pinTls = clientTlsFacts(pinResult.ws);
-        pinPong = await appPing(pinResult.ws, 'c_lan_pin');
-        await closeWs(pinResult.ws);
-      }
-      const caResult = await connectWs(urlLan, { ca: cert1.certPem, rejectUnauthorized: true });
-      let caTls = null;
-      if (caResult.ok) {
-        caTls = clientTlsFacts(caResult.ws);
-        await closeWs(caResult.ws);
-      }
-      recordCheck({
-        id: 'lan.connect',
-        title: 'LAN IPv4 (' + lanIp + ') 连接：pin 模式与 ca 模式都成功（SAN 覆盖 LAN IP）',
-        pass: pinResult.ok === true && pinPong?.frame?.t === 'pong' && pinTls?.peerPin === hostPin1 && caResult.ok === true,
-        ms: pinResult.ms,
-        evidence: {
-          url: urlLan,
-          pinMode: { opened: pinResult.ok, error: errorShape(pinResult.error), clientTls: pinTls, appPing: pinPong },
-          caMode: { opened: caResult.ok, error: errorShape(caResult.error), clientTls: caTls },
-          note: 'INADDR_ANY listener accepts the LAN interface address; firewall state is host-dependent (localhost self-connect tested here)',
-        },
-      });
-    }
-
     // ── 4e. TLS 1.2+ evidence ──────────────────────────────────────────────
     {
-      const result = await connectWs(urlLoopback, { createConnection: createPinnedConnection({ expectedFp: hostPin1 }) });
+      const result = await connectWs(urlTailnet, { createConnection: createPinnedConnection({ expectedFp: hostPin1 }) });
       let tls = null;
       if (result.ok) { tls = clientTlsFacts(result.ws); await closeWs(result.ws); }
       recordCheck({
@@ -588,7 +555,7 @@ async function main() {
       });
     }
     {
-      const result = await connectWs(urlLoopback, { ca: cert1.certPem, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' });
+      const result = await connectWs(urlTailnet, { ca: cert1.certPem, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' });
       let tls = null;
       if (result.ok) { tls = clientTlsFacts(result.ws); await closeWs(result.ws); }
       recordCheck({
@@ -601,7 +568,7 @@ async function main() {
     }
     {
       const beforeErrors = activeServer.stats.tlsClientErrors.length;
-      const result = await connectWs(urlLoopback, { ca: cert1.certPem, maxVersion: 'TLSv1.1' });
+      const result = await connectWs(urlTailnet, { ca: cert1.certPem, maxVersion: 'TLSv1.1' });
       recordCheck({
         id: 'tls.version.legacy',
         title: 'TLS 1.1 及以下被拒绝（Node 24/OpenSSL 3 默认下限 TLS 1.2 + 服务端 minVersion）',
@@ -619,7 +586,7 @@ async function main() {
     // ── 4f. checkServerIdentity is NOT called when chain validation fails ──
     {
       let called = 0;
-      const result = await connectWs(urlLoopback, {
+      const result = await connectWs(urlTailnet, {
         rejectUnauthorized: false,
         checkServerIdentity: () => { called += 1; return undefined; },
       });
@@ -644,7 +611,7 @@ async function main() {
 
     // ── 4g. plain ws:// against the TLS port ───────────────────────────────
     {
-      const result = await connectWs('ws://127.0.0.1:' + PORT + '/api/mobile', {}, { timeoutMs: 4000 });
+      const result = await connectWs(urlTailnet.replace(/^wss:/, 'ws:'), {}, { timeoutMs: 4000 });
       recordCheck({
         id: 'transport.plaintext',
         title: '明文 ws:// 连 TLS 端口 → 失败（客户端 ECONNRESET；服务端 ERR_SSL_HTTP_REQUEST）',
@@ -655,7 +622,7 @@ async function main() {
     }
 
     // ── 5. certificate rotation ────────────────────────────────────────────
-    const rotated = await ensureCertificate({ baseName: 'server-rotated', force: true });
+    const rotated = await ensureCertificate({ baseName: 'server-rotated', force: true, tailnetHost: HOST });
     const rotatedFacts = certFacts(rotated.certPem);
     const rotatedPin = rotatedFacts.spkiSha256Base64url;
     report.artifacts.rotatedCrt = rotated.crtPath;
@@ -683,7 +650,7 @@ async function main() {
     report.steps['5.rotationServer'] = { listening: activeServer.address, portReused: portFreeAfterPrimary, minVersion: 'TLSv1.2' };
 
     {
-      const result = await connectWs(urlLoopback, { createConnection: createPinnedConnection({ expectedFp: hostPin1 }) });
+      const result = await connectWs(urlTailnet, { createConnection: createPinnedConnection({ expectedFp: hostPin1 }) });
       const error = errorShape(result.error);
       recordCheck({
         id: 'rotation.oldPin',
@@ -694,7 +661,7 @@ async function main() {
       });
     }
     {
-      const result = await connectWs(urlLoopback, { ca: cert1.certPem });
+      const result = await connectWs(urlTailnet, { ca: cert1.certPem });
       recordCheck({
         id: 'rotation.oldCa',
         title: '轮换后旧 ca（旧证书）必须被拒绝（DEPTH_ZERO_SELF_SIGNED_CERT）',
@@ -704,7 +671,7 @@ async function main() {
       });
     }
     {
-      const result = await connectWs(urlLoopback, { createConnection: createPinnedConnection({ expectedFp: rotatedPin }) });
+      const result = await connectWs(urlTailnet, { createConnection: createPinnedConnection({ expectedFp: rotatedPin }) });
       let tls = null;
       let pong = null;
       if (result.ok) {
@@ -722,7 +689,7 @@ async function main() {
     }
     {
       // client-side cross-check after rotation: peer cert => new pin == host PEM => new pin
-      const result = await connectWs(urlLoopback, { createConnection: createPinnedConnection({ expectedFp: rotatedPin }) });
+      const result = await connectWs(urlTailnet, { createConnection: createPinnedConnection({ expectedFp: rotatedPin }) });
       let equal = false;
       let peerPin = null;
       if (result.ok) {
@@ -743,20 +710,21 @@ async function main() {
     // ── 6. QR payload shape (protocol.md §3.2.1) ───────────────────────────
     {
       const qrPayload = {
-        v: 'mobile/v1',
-        u: 'wss://' + (lanIp ?? '127.0.0.1') + ':' + PORT + '/mobile/v1',
+        v: PROTOCOL_VERSION,
+        u: tailnetWsUrl(HOST, PORT),
         h: 'h_example',
         hn: 'lab host',
-        hk: '<base64url hostPubKey>',
+        hk: Buffer.alloc(32, 1).toString('base64url'),
         fp: hostPin1,
         c: 'K7Q2-M4XZ',
         exp: Date.now() + 60000,
       };
-      const encoded = new URLSearchParams(Object.entries(qrPayload).map(([key, value]) => [key, String(value)])).toString();
+      const encoded = encodePairingUri(qrPayload);
+      const decodedQr = parsePairingUri(encoded);
       recordCheck({
         id: 'qr.fpFormat',
         title: '二维码 fp 字段：base64url(sha256(SPKI DER))，43 字符、无 padding、URL 安全',
-        pass: fpRegex.test(hostPin1) && !encoded.includes('%3D') && encoded.includes('fp=' + hostPin1),
+        pass: decodedQr.u === urlTailnet && fpRegex.test(hostPin1) && !encoded.includes('%3D') && encoded.includes('fp=' + hostPin1),
         evidence: {
           fp: hostPin1,
           fpFieldInQrPayload: qrPayload.fp,

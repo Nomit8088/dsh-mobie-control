@@ -1,6 +1,6 @@
 # DSH Mobile Gateway
 
-自托管的 Node.js + SQLite 服务，为 Android App 与电脑 bridge 建立公网中继，保存设备/主机绑定与授权状态，并分发签名 APK 更新。会话业务由电脑 DSH 与 bridge 处理。
+独立 Node.js + SQLite APK 分发服务，保留签名清单校验、下载、流式上传和原子激活。业务网络与认证完全由 App 内嵌 tailnet 和 bridge 本地负责；当前改造尚未部署。
 
 当前 [package.json](package.json) 源码版本为 **0.0.0**，模块 tag 命名为 `gateway/v0.0.0`；这是源码版本与命名约定，不表示该 tag 已存在或已有正式发布。
 
@@ -27,15 +27,13 @@ node packages/gateway/lib/cli.js start --host 127.0.0.1 --port 8443 --data-dir .
 
 ## 当前能力
 
-- 主机 uplink 登记、在线状态和多主机中继；手机 `/v1/connect` 与电脑 `/v1/uplink` 连接。
-- 设备 Ed25519 挑战认证、短期 session、绑定与授权版本同步、吊销及连接复查。
-- SQLite 保存主机、设备、绑定、session token 哈希、一次性接入码、审计和 APK 激活账本。
-- Bearer 鉴权的本机管理接口：状态、审计、接入码、绑定/设备/主机吊销。
-- 公开只读 APK 清单与文件下载；管理端流式上传、哈希校验、清单验签、递增版本检查、原子激活、停用与删除。
-- `mobile/v1` 与手机控制 v2 帧透明转发、帧预算与背压。
+- 公开仅 GET /health 与 GET/HEAD /v1/updates/apk/*；其他 HTTP 和全部 WS upgrade 返回 404。
+- loopback 管理面全部 Bearer，仅保留 status/audit/updates；CLI 仅 start/status/audit/help。
+- 旧库事务删除 hosts/devices/bindings/device_sessions/join_codes 与旧中继审计，保留分发身份、精确更新清单、账本与更新审计。
+- 启动只清理固定 worker credential 普通文件，保留 TLS/admin token/updates；不导入旧业务授权。
+- APK 管理的流式上传、摘要、验签、递增版本、原子激活、撤回和删除保持；服务不持有发布私钥，App 独立验签。
 
-Gateway 不持有 APK 发布私钥；App 仍用内置公钥独立验证更新。小米推送尚未集成，E2EE 尚未实现，不能将公网 TLS 中继视为端到端加密。
-
+迁移前备份一致 SQLite 与发布目录。详细接口和保留项见[运维指南](../../docs/gateway/operations.md)，本任务未执行线上迁移或重启。
 ## 文档与验收
 
 - [模块文档与源码地图](../../docs/gateway/README.md)

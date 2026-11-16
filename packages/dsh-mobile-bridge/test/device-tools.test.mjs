@@ -110,7 +110,7 @@ function makeStore(grants = []) {
         role: "operator",
         authEpoch: AUTH_EPOCH,
         certificateExpiresAt: 0,
-        authMode: "lan-local",
+        authMode: "host-local",
         createdAt: 1,
       },
     },

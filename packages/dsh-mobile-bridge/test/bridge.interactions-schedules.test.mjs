@@ -127,7 +127,6 @@ for (const [label, invalidate, code] of [
   ['binding revoked', h => { h.binding.revokedAt = Date.now(); }, 'auth/binding-revoked'],
   ['role removed', h => { h.binding.role = 'viewer'; }, 'auth/role-forbidden'],
   ['certificate expired', h => { h.binding.certificateExpiresAt = 0; }, 'auth/certificate-expired'],
-  ['auth lease expired', h => { h.connection.authLeaseExpiresAt = 0; }, 'auth/lease-expired'],
 ]) test(`schedule mutation cannot deliver success after ${label} during Host await`, async t => {
   const h = harness(t), d = deferred(); let calls = 0;
   h.host.run = () => { calls++; return d.promise; };
@@ -188,7 +187,6 @@ for (const [label, invalidate, code] of [
   ['epoch', h => h.binding.authEpoch++, 'auth/epoch-mismatch'],
   ['role', h => { h.binding.role = 'viewer'; }, 'auth/role-forbidden'],
   ['certificate', h => { h.binding.certificateExpiresAt = 0; }, 'auth/certificate-expired'],
-  ['lease', h => { h.connection.authLeaseExpiresAt = 0; }, 'auth/lease-expired'],
 ]) test(`plugin result rechecks ${label} after the provider await`, async t => {
   const h = harness(t), d = deferred(), entered = deferred();
   h.register(() => { entered.resolve(); return d.promise; });

@@ -1,12 +1,12 @@
 # Tailscale 多设备接入、账号隔离与 OpenFilm 扩展技术方案
 
-状态：S1a 单 APK 用户态网络开发原型已实现，完成离线 Go/JVM 回归、双 ABI AAR、Android 原生编译与签名 Release APK 构建；APK 的签名、双 ABI 与 16 KiB 打包对齐检查通过，真实设备结果仍待记录。全量同步升级、首期权限边界及“手机用户只安装一个 Cetus APK”已确认。账号/权限模块后置，代码与构建验证不等于真实授权、两手机、Clash 或 Mac/Android 现场验收完成。
+状态：S1a 单 APK 用户态网络开发原型已有历史构建证据；mobile/v2 tailnet-only 破坏性改造已完成源码级实现，App 0.6.5 / vc18 已发布到更新通道，但尚未安装、未替换运行中 bridge、未完成现场验收。原型，完成离线 Go/JVM 回归、双 ABI AAR、Android 原生编译与签名 Release APK 构建；APK 的签名、双 ABI 与 16 KiB 打包对齐检查通过，真实设备结果仍待记录。全量同步升级、首期权限边界及“手机用户只安装一个 Cetus APK”已确认。账号/权限模块后置，代码与构建验证不等于真实授权、两手机、Clash 或 Mac/Android 现场验收完成。
 
 日期：2026-11-15；2026-11-16 按确认调整为全量同步升级、网络优先、权限后置，并将手机接入路线改为单 APK 内嵌用户态节点。
 
-已确认升级边界：电脑插件与手机 App 配套升级，允许重新初始化 bridge 配置与 App 配对数据。不要求旧客户端接入新版、旧绑定继续使用或自动迁移旧连接配置；新版内部正常重连、同绑定前后台交接和多手机并发仍是必需行为。同账号手机按完整业务 operator 设计，账号归属、配对策略和 provider 安装/开关由本机 owner 管理。S1 沿用现有绑定鉴权，允许个人网络版本独立切换；S2 账号引导与动作契约在该阶段开发前冻结，不以网络地址推导身份。
+已确认升级边界：电脑插件与手机 App 配套升级，允许重新初始化 bridge 配置与 App 配对数据。不要求旧客户端接入新版、旧绑定继续使用或自动迁移旧连接配置；新版内部正常重连、同绑定前后台交接和多手机并发仍是必需行为。同账号手机按完整业务 operator 设计，账号归属、配对策略和 provider 安装/开关由本机 owner 管理。S1 升级为 mobile/v2 与本地 host-local 鉴权，清除旧设备/绑定后重配对，允许个人网络版本独立切换；S2 账号引导与动作契约在该阶段开发前冻结，不以网络地址推导身份。
 
-主责：bridge 与 App；S1a 由 App 原生网络与构建模块负责，bridge 提供现有配对/业务验证端。共享 protocol 协作；Gateway 仅在继续使用中继或更新分发时参与。
+主责：bridge 与 App；S1a 由 App 原生网络与构建模块负责，bridge 提供现有配对/业务验证端。共享 protocol 协作；Gateway 仅保留独立 APK 更新分发，旧业务中继彻底删除。
 
 源码核对基线：`7b2f08f7ee5c8b3f32037f28b2931de99aacebdc`，编写时已有未跟踪验证目录，本方案不使用或修改其中内容。
 
@@ -20,7 +20,7 @@
 | --- | --- |
 | 多台电脑、多部个人 Android 手机；Mac mini M4 / 24 GB / 1 TB 常驻 | 每台电脑独立安装 Tailscale；每个 DSH 实例保留独立 bridge 身份；同一使用者的多手机分别配对 |
 | 手机用户只安装一个 Cetus APK | App 内嵌用户态 Tailscale 节点，通过原生网络适配连接电脑；不依赖独立 Tailscale App，不注册系统 VPN；首次网络授权与业务配对由 App 引导 |
-| Mac 网络没有公网 IPv4；公网服务器带宽小 | Tailscale 作为首选接入网络；复用既有 pinned HTTPS/WSS；日常访问不依赖自建 Gateway 转发 |
+| Mac 网络没有公网 IPv4；公网服务器带宽小 | Tailscale 作为唯一业务接入网络；复用既有 pinned HTTPS/WSS；日常访问不依赖自建 Gateway 转发 |
 | Mac 离线不影响其他服务 | 不将 Mac 设为其他节点的唯一出口、子网路由器、DNS 或统一业务入口；其他节点独立提供服务 |
 | 电脑仍需 Clash 访问模型 | Tailscale 承担设备通信；执行电脑自己的模型客户端使用 Clash；分别验证路由、DNS 与代理生效 |
 | NAS 经海康互联远程访问，型号和系统未知 | NAS 自身接入或由 NAS 所在网络的独立设备接入；先核实能力，不假设与 Mac 同网或支持容器 |
@@ -37,19 +37,19 @@
 
 | 领域 | 源码现状 | 本方案改造 |
 | --- | --- | --- |
-| 多手机连接 | 初稿基线的 [transport](../../../packages/dsh-mobile-bridge/src/transport.ts) 仅替换同 binding；不同手机可并发，但入站按总集合限流，虚拟连接未统一准入 | 当前工作区已统一直连/relay，最多 [8 条已认证连接](../../../packages/mobile-protocol/src/constants.ts) 加 8 条待认证握手，满额可验证同绑定替换并对异步认证围栏；代码回归已执行，真实主/后台与多手机验收仍待完成 |
-| 监听与配对 | [bridge](../../../packages/dsh-mobile-bridge/src/bridge.ts) 默认 `pickLanAddress()`；配对支持地址覆盖，claim 会返回端点 | 新版显式绑定 Tailscale 地址后重新配对；首期不建设已有绑定的在线地址编辑和迁移 |
+| 多手机连接 | 初稿基线的 [transport](../../../packages/dsh-mobile-bridge/src/transport.ts) 仅替换同 binding；不同手机可并发，但入站按总集合限流，虚拟连接未统一准入 | 当前工作区只保留 tailnet，最多 [8 条已认证连接](../../../packages/mobile-protocol/src/constants.ts) 加 8 条待认证握手，满额可验证同绑定替换并对异步认证围栏；代码回归已执行，真实主/后台与多手机验收仍待完成 |
+| 监听与配对 | [bridge](../../../packages/dsh-mobile-bridge/src/bridge.ts) 自动选择实际本机 tailnet 地址；非本机/非tailnet拒绝，配对无地址覆盖，claim 返回监听端点 | 新版显式绑定 Tailscale 地址后重新配对；首期不建设已有绑定的在线地址编辑和迁移 |
 | TLS 身份 | [TLS](../../../packages/dsh-mobile-bridge/src/tls.ts) 持久保存证书/私钥；[Android pin 校验](../../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PinnedTls.kt) 校验 SPKI | 改地址不应自动轮换身份或密钥；普通浏览器另需符合其证书和主机名规则 |
 | 设备授权 | [store](../../../packages/dsh-mobile-bridge/src/store.ts) 的绑定只有 `operator`，没有账号归属；[auth](../../../packages/dsh-mobile-bridge/src/auth.ts) 检查绑定、吊销和 epoch | 增加实例 owner、绑定账号归属及统一资源授权上下文 |
 | 工作区 | [workspaces](../../../packages/dsh-mobile-bridge/src/workspaces.ts) 已有列表、创建、重命名、移除；会话按工作区组织 | 复用已有业务，增加归属/授权；不重复实现注册表 |
 | 会话等业务 | [分发器](../../../packages/dsh-mobile-bridge/src/bridge.ts) 对实例共享控制器调用；当前配对手机按同实例操作员使用 | 先隔离实例，再覆盖会话、pending、通知、文件等全部访问面 |
 | App 作用域 | [聊天正文缓存](../../../apps/mobile/src/store/chat-history-cache.ts) 已有 host/binding/boot 分区；[store](../../../apps/mobile/src/store/store.ts) 的会话列表缓存 key 只含 archived/workspace/query | 列表与 sessionIndex 纳入完整实例作用域；该跨电脑路径有静态证据，需定向复现与回归，本文不宣称已修复 |
 | 手机内嵌网络 | 当前开发原型经 [Go 模块](../../../apps/mobile/modules/cetus-tailnet-go/README.md) 与受认证 loopback SOCKS 接入；[原生客户端](../../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PinnedTls.kt) 继续 OkHttp pin 校验并按 pin/网络代次缓存，[传输契约](../../../apps/mobile/src/contracts/transport.ts) 补请求取消 | 已完成构建与离线 TLS/WSS 纵向回归；仍须第 3.5 节真实授权、两手机及成本门槛 |
-| 网络诊断 | [诊断契约](../../../apps/mobile/src/contracts/diagnostics.ts) 只有 `lan/relay`；该字段表示应用路径 | 复用应用路径定义，显示“主机连接 / Gateway 中继”；Tailscale P2P 类型作为独立、可未知的测量，不为旧客户端保留专门兼容路径 |
+| 网络诊断 | [诊断契约](../../../apps/mobile/src/contracts/diagnostics.ts) 仅 `tailnet`；该字段表示应用路径 | 复用应用路径定义，显示 tailnet 主机连接；Tailscale P2P 类型作为独立、可未知的测量，不为旧客户端保留专门兼容路径 |
 | 插件交互 | [mobileInteractions](../../../packages/dsh-mobile-bridge/src/plugin-interactions.ts) 是已有会话内的受限表单/动作，handler 有短时限 | 顶级资料库采用独立可选契约；不把长任务塞入插件卡片 handler |
-| 账号 | 手机已有本地模型服务账户流程，Gateway 有设备 session | 两者都不等同于本文的 Cetus 使用者账号；显式建立归属关系 |
+| 账号 | 手机已有本地模型服务账户流程，Gateway 仅 APK 分发 | 两者都不等同于本文的 Cetus 使用者账号；显式建立归属关系 |
 
-历史指南中的早期非目标或旧版本表不用于推断当前源码缺少工作区写操作或 E2EE。源码存在、自动化通过和真实设备/部署验收分别记录。
+历史指南中的早期非目标或旧版本表不用于推断当前源码缺少工作区写操作，旧 E2EE 已移除。源码存在、自动化通过和真实设备/部署验收分别记录。
 
 ## 3. 网络拓扑与连接路径
 
@@ -63,7 +63,7 @@ flowchart TB
     OwnerB[使用者 B：OS 用户 + DSH 实例 B]
     NasAccess[NAS 自身 Tailscale / NAS 现场子网路由器]
     Nas[远程 NAS：项目素材目录]
-    Gateway[可选公网 Gateway：既有中继 / APK 分发]
+    Gateway[独立公网 Gateway：仅 APK 分发]
     Phones -->|pinned WSS，经 Tailscale| Mac
     Phones -->|独立连接| Win
     Phones -->|独立连接| Other
@@ -72,7 +72,7 @@ flowchart TB
     Phones -->|独立访问| NasAccess
     Mac -->|素材访问| NasAccess
     NasAccess --> Nas
-    Phones -. 按需显式选择 .-> Gateway
+    Phones -. 独立更新源 .-> Gateway
 ```
 
 图中边表示可达关系，不表示每条链路都已 P2P。Tailscale 可经直接 UDP、DERP 或 Peer Relay 传输；自建小带宽 Gateway 与 Tailscale 中继是两种不同服务。
@@ -85,7 +85,7 @@ flowchart TB
 4. bridge 显式监听当前电脑的 Tailscale 地址；本机管理接口保持 loopback。网络访问规则只放行需要的身份、目标和业务端口。
 5. 一次性配对仍通过现有主机页面签发；每部手机单独签发并核销。手机保存 bridge 公钥、SPKI 与自己的绑定；网络授权不直接授予业务权限。
 6. 普通聊天、审批和文件小数据复用现有 HTTPS/WSS，通过第 3.5 节统一原生适配进入用户态网络；普通系统请求不会因库已打包而自动走该网络。
-7. 默认保持 Gateway uplink 关闭；APK 更新等已配置的 Gateway 用途可以保留。更新服务器离线不影响已安装 App 对在线主机的业务访问。
+7. Gateway uplink 与所有业务路由删除，仅独立 APK 更新分发保留。更新服务器离线不影响已安装 App 对在线主机的业务访问。
 
 Tailscale 地址随节点身份保留，重新安装、删除重加或网络配置调整后仍需核对。bridge `hostId` 是实例身份，不从 Tailscale IP、机器名或物理网卡推导。
 
@@ -98,7 +98,6 @@ host: 100.101.102.103
 port: 3780
 adminHost: 127.0.0.1
 adminPort: 3781
-gatewayEnabled: false
 ```
 
 [配置 schema](../../../packages/dsh-mobile-bridge/src/config.ts) 中 `host`、`dataDir` 属于配置文件字段；配置在启动时读取。首期实施不依赖“自动选中 Tailscale 网卡”，也不通过关闭 TLS 验证解决连通问题。
@@ -108,8 +107,8 @@ gatewayEnabled: false
 - 升级时按第 11 节停用旧实例、隔离旧 bridge 身份与手机配对数据；新版读取明确配置的 Tailscale 监听地址后，再签发新的配对码。只更改二维码地址但监听不可达仍视为配置失败。
 - 新配对只接受有效 `wss` 主机、端口和产品路径，重新保存经配对验证的 SPKI、主机公钥与新 binding；不从旧配对记录复制信任或账号归属。
 - 新版后续若需要改变地址，首期要求断开并忘记该绑定、在本机管理端撤销对应绑定后重新配对；不提供保留原 binding 的在线编辑承诺。旧订阅、通知客户端及原生动作必须随精确解绑退役，迟到回调不能恢复已忘记的绑定。
-- [App 传输选择](../../../apps/mobile/src/protocol/app-client.ts)当前保存 relay 偏好与最近成功路径。重新初始化后显式选择直接 bridge 路径，不恢复旧中继偏好、地址或路径记忆；未来显式配置的 Gateway 仍是可选接入方式。
-- 更新源与业务中继分开处理。首轮升级使用另行交付的签名 APK，不依赖旧绑定的 Gateway URL/pin。后续如保留 Gateway 更新，重新显式配置；增加独立更新源时另定义固定公钥/pin，不为更新强制业务经 Gateway。
+- [App 连接](../../../apps/mobile/src/protocol/app-client.ts)只保留 tailnet；清除旧 relay 偏好、绑定及远端授权，不导入旧路径或凭据。
+- 更新源与业务中继分开处理。首轮升级使用另行交付的签名 APK；独立更新源仅从当前旧电脑或唯一合法旧源提取公开 HTTPS origin/pin，多源不猜，不迁移凭据，用户可单独配置；APK 固定验签公钥保持，不为更新强制业务经 Gateway。
 - 当前 Android 是 SPKI 固定路径，证书缺新地址 SAN 不应直接推导为必须轮换密钥。全量初始化产生新身份时按新配对建立信任；浏览器打开 OpenFilm 的 HTTPS、Cookie 与主机名验证另行设计。
 
 ### 3.3 启动、网络状态与 Clash
@@ -130,7 +129,7 @@ tailscale ping <peer-name-or-tailscale-ip>
 tailscale netcheck
 ```
 
-App 的 `lan` 仍表示直接连接 bridge，可能底层经 DERP；`relay` 表示经过本项目 Gateway。两者都不用于推断 Tailscale 的 P2P。初期人工记录官方 CLI 结果；可选自动诊断将 connectionType、观察端、目标、采样时间和有效期分开保存，缺观测显示 unknown。Mac 观测到的 Mac→NAS 路径不代表手机→NAS 路径。
+App 仅 `tailnet`，不用于推断底层 P2P/DERP；本项目 APK Gateway 不承载业务。初期人工记录官方 CLI 结果；可选自动诊断将 connectionType、观察端、目标、采样时间和有效期分开保存，缺观测显示 unknown。Mac 观测到的 Mac→NAS 路径不代表手机→NAS 路径。
 
 分别测试手机→Mac、手机→其他电脑、Mac→NAS 和手机→NAS。建议验收基线为两部真实手机同时在线 30 分钟，Wi-Fi/蜂窝切换各至少三次；结果记录延迟、断连恢复、实际吞吐及中继类型。该基线是待执行测试，不是已通过结果。
 
@@ -152,7 +151,7 @@ App 的 `lan` 仍表示直接连接 bridge，可能底层经 DERP；`relay` 表�
 
 网络身份状态与 Cetus 设备私钥、主机绑定分库存放，使用 App 私有受保护存储并核对系统备份边界；节点密钥、auth key、完整登录 URL/token 不进入二维码、业务 payload、通用日志或诊断导出。登录 URL 通过经过校验的官方授权入口交给系统浏览器；返回 App 后以节点实际状态确认成功，不能只根据页面回跳判定。首次仍需网络账户及 tailnet 策略允许；单 APK 不等于取消外部网络授权。
 
-退出网络登录时停止该节点的全部连接并清理本地网络凭据，保存业务绑定仅供重新认证使用；它不等同于在电脑上撤销 binding，也不能宣称已删除控制面的节点记录。节点被远端撤销或需要重新授权时停止业务恢复并明确提示。业务请求已派发而结果未知时继续保留对账保护，不通过重登自动重放。pin/主机身份失败不触发信任降级或静默切换 Gateway；Gateway 仍按已显式配置的独立路径处理。
+退出网络登录时停止该节点的全部连接并清理本地网络凭据，保存业务绑定仅供重新认证使用；它不等同于在电脑上撤销 binding，也不能宣称已删除控制面的节点记录。节点被远端撤销或需要重新授权时停止业务恢复并明确提示。业务请求已派发而结果未知时继续保留对账保护，不通过重登自动重放。pin/主机身份失败不触发信任降级或静默切换 Gateway；业务无 Gateway 回退，独立 APK 更新不受此路径影响。
 
 当前文件读取复用已认证业务通道；后续新增 HTTP 媒体、Range、WebView 和 NAS 连接时必须明确其适配入口。普通 `fetch`、WebView 或第三方文件客户端不会自动取得内嵌网络能力；图中的手机→NAS 是后续可达目标，不属于首轮原型已经支持的协议。
 
@@ -196,7 +195,7 @@ App 把两个实例作为两个可配对目标显示，可附相同电脑的展�
 | Mac 断电、睡眠或网络离线 | Mac 上所有实例；其他独立节点仍按各自网络和授权状态访问 |
 | Mac 上某个 DSH 进程或 bridge 崩溃 | 对应实例；同机其他实例需各自监督和资源预算 |
 | NAS 或 NAS 现场唯一子网路由器离线 | NAS 访问及依赖 NAS 的任务；已缓存素材可继续的范围由后续业务确定 |
-| 公网 Gateway 离线 | 使用该 Gateway 的中继/更新；Tailscale 到 bridge 的既有独立路径不依赖它 |
+| 公网 Gateway 离线 | 仅该服务的更新；tailnet 到 bridge 的业务不依赖它 |
 | Tailscale 协调服务暂时不可用 | 已有连接、新设备接入和重建连接的表现依客户端状态与服务条件而定；不承诺控制面完全离线时无限可用 |
 | 某手机被系统结束或移除网络权限 | 对应手机连接与通知；主机任务不因此自动取消 |
 
@@ -204,7 +203,7 @@ App 把两个实例作为两个可配对目标显示，可附相同电脑的展�
 
 ### 5.1 账号含义与首期边界
 
-本文账号是 Cetus 使用者身份，与 Tailscale 登录身份、模型服务账户及 Gateway 的 device session 分开。首期提供独立使用者档案、设备归属与本地绑定授权，不建设密码注册、跨设备云同步或 OAuth 登录服务；这些可后续接入统一身份提供者。
+本文账号是 Cetus 使用者身份，与 Tailscale 登录身份、模型服务账户分开；Gateway 不再有 device session。首期提供独立使用者档案、设备归属与本地绑定授权，不建设密码注册、跨设备云同步或 OAuth 登录服务；这些可后续接入统一身份提供者。
 
 首期实例采用 `exclusive-owner`：一个实例只有一个 ownerAccountId；允许该使用者的多手机和明确委托设备接入。其他使用者有自己的实例。共享实例中的任意代码执行会触及整个实例的 OS 权限，因此首期不在同一 DSH 进程内宣称互不信任的多租户执行隔离。
 
@@ -251,11 +250,11 @@ App 把两个实例作为两个可配对目标显示，可附相同电脑的展�
 
 ### 5.5 网络阶段的权限适配架构
 
-S1 继续使用现有设备身份、binding、签名、吊销、epoch、证书和租约校验；不生成临时 accountId，不把 Tailscale 登录者映射为 owner。S2 以后加入账号权限时沿用以下接线，避免每种网络和业务各写一套授权：
+S1 使用 mobile/v2 设备身份、binding、V2 签名、吊销、epoch 和证书校验；不生成临时 accountId，不把 Tailscale 登录者映射为 owner。S2 以后加入账号权限时沿用以下接线，避免每种网络和业务各写一套授权：
 
 | 层次 | 输入与职责 | 后续接入位置 |
 | --- | --- | --- |
-| 传输层 | pinned HTTPS/WSS、直连/relay、连接生命周期与容量；输出已验证设备/绑定和连接代次 | 两条路径共用 [transport](../../../packages/dsh-mobile-bridge/src/transport.ts)，不携带从 IP 推导的权限 |
+| 传输层 | pinned HTTPS/WSS、唯一 tailnet、连接生命周期与容量；输出已验证设备/绑定和连接代次 | 业务使用 [transport](../../../packages/dsh-mobile-bridge/src/transport.ts)，不携带从 IP 推导的权限 |
 | 身份解析 | 从本地权威存储解析 binding → principal；S1 只使用现有绑定信息，S2 强制补齐 account/owner/policyRevision | 以 [auth](../../../packages/dsh-mobile-bridge/src/auth.ts) 为边界，账号能力检查置于 ready、supersede 和业务快照之前 |
 | 资源授权 | 统一接收 principal、明确 action 与资源引用；从真实对象解析归属，不接受客户端声明代替授权 | 在 [bridge 分发](../../../packages/dsh-mobile-bridge/src/bridge.ts) 前统一守卫，并向 session/workspace/pending/file/provider 适配器传验证后的上下文 |
 | 异步发布 | 请求开始与发布前都检查绑定/策略 revision、连接 generation 和资源归属；撤销、切换或 provider 退役使在途结果失效 | 订阅、通知、文件窗口和长任务共用上下文及取消信号；派发后的未知副作用保留账本，不自动重放 |
@@ -399,7 +398,7 @@ DSH、文件系统和 bridge 数据库之间没有分布式事务。实施时为
 
 ## 9. 协议演进与模块改造清单
 
-以下命名是设计草案，未出现在当前能力清单中；实施时先在共享 protocol 定义 DTO、校验与错误，再同步当前协议正文及消费者。电脑插件和 App 配套升级，不要求新版接入旧端或运行旧授权模式。现有 `mobile/v1` 的签名结构可复用，账号权威放在服务端 binding 授权中，不向 v1 证书直接追加签名字段；若实施中确需改变签名输入，必须显式使用新版本上下文并同步升级相关消费者，不保留旧验证分支。
+以下命名是设计草案，未出现在当前能力清单中；实施时先在共享 protocol 定义 DTO、校验与错误，再同步当前协议正文及消费者。电脑插件和 App 配套升级，不要求新版接入旧端或运行旧授权模式。当前已升级 `mobile/v2` 和 V2 签名；未来账号权威放在服务端 binding 授权中，不向现行证书直接追加未版本化签名字段；若实施中确需改变签名输入，必须显式使用新版本上下文并同步升级相关消费者，不保留旧验证分支。
 
 | 候选能力 / 接口族 | 用途 | 准入与可选性 |
 | --- | --- | --- |
@@ -417,7 +416,7 @@ DSH、文件系统和 bridge 数据库之间没有分布式事务。实施时为
 | bridge | config、store、auth、bridge 分发、各业务 service | owner 与授权上下文、端点配置、结果发布守卫；扩展注册、探测与本地关联账本 |
 | App | contracts、bootstrap、host-store、store、notification-runtime | 新账号分区、重新初始化与精确解绑、统一 Scope；编译期页面注册与独立扩展状态；不建设旧绑定迁移与在线地址编辑 |
 | App 原生 | 独立用户态网络模块、现有 pinned TLS、通知与构建接线 | 单 APK 节点登录/存储/生命周期与 HTTPS/WSS 适配；连接池按网络路径和节点代次隔离；保留 pin 和权限边界，原型通过后冻结接口并真实 Android 回归 |
-| Gateway | 既有准入与透明转发 | 不作为直连账号权威；确认新字段透传/帧预算与吊销，保持按需使用 |
+| Gateway | 独立 APK 分发 | 无业务准入、透传或账号权威；保留签名清单与产物 |
 | 部署/工具 | 后续新增各模块脚本和运维指南 | Mac/Windows 实例清单、启动监督、备份恢复、诊断；不把账号清单写成秘密分发包 |
 
 新增源码文件名仅表示预期职责，当前不生成空实现。实施阶段不将全部业务继续堆进单个 bridge 分发函数或 App store；以小型 service 和显式依赖在现有 bootstrap / Cordis 生命周期接线。
@@ -441,18 +440,20 @@ Mac 24 GB 先以一个重型渲染任务并发作为测量起点，远端模型�
 
 ## 11. 全量升级、重新配置与恢复
 
-本轮采用配套升级与清洁初始化，不提供旧客户端接入、旧 binding 导入或旧地址在线迁移。此决定取消兼容开发要求，实际重置按明确列出的数据范围执行。
+本方案的实例切换采用配套升级与清洁初始化，不提供旧客户端接入、旧 binding 导入或旧地址在线迁移。此决定取消兼容开发要求，实际重置按明确列出的数据范围执行。
+
+执行状态：当前 mobile/v2 新程序本地迁移已经实现，App 0.6.5 / vc18 已上传并激活到更新通道，但未安装到手机、未部署新 bridge/Gateway，以下生产清洁切换未执行。历史 0.6.3 的网络原型分发只覆盖安装 App，没有停止或重建旧 bridge，也没有清空手机原配对档案。以下清洁切换尚未执行，因此旧机器仍能通过原通道连接；这不证明内嵌网络已连通。0.6.4 的崩溃恢复同样保留这些数据，不将故障修复当作自动撤销授权或删除用户数据的操作。
 
 1. 升级前备份 DSH 数据、bridge 身份/配置、NAS 配置，并记录恢复所需版本与文件权限。待发送草稿可人工留存文字；对已派发而结果未知的会话创建或任务，先保留请求、已知 sessionId 和人工对账记录。未完成对账时保留阻断记录，重置后不得自动恢复发送、创建或执行。
 2. 停止目标旧 bridge/DSH 服务并停用其自动重启配置，断开 App 主连接、后台通知和原生动作，取消订阅并围栏迟到回调。旧身份存储隔离为备份，不继续接受新配对；不把仍在线的旧服务当作新版的自动回退。
-3. 重新配置 bridge 的独立 `dataDir`、Tailscale 监听地址、端口与管理入口。S1 使用现行 schema 初始化独立身份和新绑定，不等待账号模块；S2 切换新账号 schema 时才强制 owner 初始化，先通过第 14 节门槛。S2 遇旧 schema、旧 binding 或 owner 缺失时明确报错并停止业务准入，不自动导入、降级或覆盖旧状态。
+3. 重新配置 bridge 的独立 `dataDir`、Tailscale 监听地址、端口与管理入口。S1 schema 2 保留 host/tls/hostBootCount/manualOrders，清除旧绑定和远端权限后重新配对，不等待账号模块；S2 切换新账号 schema 时才强制 owner 初始化，先通过第 14 节门槛。S2 遇旧 schema、旧 binding 或 owner 缺失时明确报错并停止业务准入，不自动导入、降级或覆盖旧状态。
 4. 手机只安装配套签名 Cetus APK，在 App 内完成内嵌节点的网络登录授权，再重新初始化远端账号档案、配对凭据、路径偏好、派生缓存、订阅与通知状态；独立官方 App 的节点状态不复制到 Cetus。旧草稿和创建保护只作为前述对账证据，不自动 rekey 到新账号。手机本地模型凭据和资源权限保持各自独立边界，不能因重置远端绑定而隐式分享给新实例。
-5. S1 各手机按现行设备签名流程重新建立信任和 binding。S2 账号版本仅在本机 owner 初始化和授权提交成功后签发配对码；该版本在业务前拒绝缺少必需账号能力的 App，App 缺少权威账号上下文时停止恢复。Gateway 业务与更新用途分别重新配置，默认仍使用直接 bridge 路径。
+5. S1 各手机按现行设备签名流程重新建立信任和 binding。S2 账号版本仅在本机 owner 初始化和授权提交成功后签发配对码；该版本在业务前拒绝缺少必需账号能力的 App，App 缺少权威账号上下文时停止恢复。业务只用 tailnet 到 bridge，APK 更新源单独配置。
 6. DSH 历史会话、工作区、工程、原片和 NAS 文件不属于 bridge/App 连接重置的删除范围。需要保留的私有数据由本机 owner 确认归属后装入对应独立实例；不自动归入手机当前档案，也不复制同一个 bridge-state 给两个实例。多使用者必须先建立独立 OS 环境。
 7. OpenFilm 默认关闭；启用仅在选定实例，未配置 NAS 时仍可正常聊天。关闭扩展保留关联数据；新版本内部重新配对、崩溃或 provider 卸载也不得清除已派发操作的 unknown/已知结果保护。
 8. 故障恢复优先修复新版配置，回到旧版需要停机并核对完整备份、身份与绑定撤销状态、任务账本和数据格式；不支持旧代码直接打开新授权 schema。不得通过丢弃新授权或 unknown 账本实现回退，回退 provider 不删除工程。
 
-三个产品仍独立管理版本和发布，App 与 bridge 的配套安装包及必要的 Gateway 版本必须列入升级清单；不要求给无改动产品同步升版本。实现变化同步对应产品 CHANGELOG 与受影响的当前指南。本轮更新网络容量/认证、App 文案及单 APK 内嵌开发原型，保持版本不变，不重启或清理运行环境；账号 schema 与对外接口在 S2 落地时再同步其现状。
+三个产品仍独立管理版本和发布，App 与 bridge 的配套安装包及必要的 Gateway 版本必须列入升级清单；不要求给无改动产品同步升版本。实现变化同步对应产品 CHANGELOG 与受影响的当前指南。本轮将业务破坏性升级为 mobile/v2/tailnet/host-local，删除旧中继与帧级 E2EE，清理旧绑定并保留独立更新，保持版本不变，不重启或清理运行环境；账号 schema 与对外接口在 S2 落地时再同步其现状。
 
 ## 12. 实施阶段与完成条件
 
@@ -462,14 +463,14 @@ Mac 24 GB 先以一个重型渲染任务并发作为测量起点，远端模型�
 | --- | --- | --- |
 | S0：环境调查与基线 | 核实 Mac/Android/Clash/DSH、NAS 型号和现场接入，建立实例与端口清单 | 记录每条路径、协议、未知项和实际版本；没有 NAS 条件不阻塞手机→电脑试点 |
 | S1a：单 APK Android 原型 | 独立用户态节点、网络登录与受保护存储、统一 HTTPS/WSS 原生适配、可重复构建；依赖 S0 的目标 Android 条件 | 仅安装 Cetus 即可完成第 3.5 节全部原型门槛；无独立 Tailscale App、无系统 VPN 服务；接口与成本预算评审后才进入完整接入 |
-| S1b：个人 Tailscale 与多手机 | 依赖 S1a；将内嵌网络接入完整配对/通知/文件路径，配置电脑节点、bridge 监听；修复列表/sessionIndex 作用域；保持 Gateway 可选，不实现旧地址迁移 | 两手机只安装 Cetus，重新配对并同时访问 Mac、独立撤销、切网/后台恢复；Mac 关机后其他电脑可访问，结果有设备记录 |
+| S1b：个人 Tailscale 与多手机 | 依赖 S1a；将内嵌网络接入完整配对/通知/文件路径，配置电脑节点、bridge 监听；修复列表/sessionIndex 作用域；仅保留独立 APK 分发，不实现旧业务地址迁移 | 两手机只安装 Cetus，重新配对并同时访问 Mac、独立撤销、切网/后台恢复；Mac 关机后其他电脑可访问，结果有设备记录 |
 | S2：账号与执行隔离 | 冻结账号引导和首期权限后实现新账号作用域、新授权 schema、实例 owner 与全业务授权；至少两独立 OS 用户/实例；依赖 S1 | 清洁初始化后 A/B 历史、pending、通知、文件、凭据和 NAS 权限互相隔离；旧端在业务准入前拒绝，初始化或持久化失败不开通新授权 |
 | S3：NAS 与扩展骨架 | 经核实的一种 NAS 接入；可信扩展注册、开关、环境状态、App 路由与资料库关联契约；依赖 S2 | 未安装 OpenFilm 或 NAS 断线不影响聊天；切实例不串状态；受控 provider 完成目录选择与幂等/unknown 用例 |
 | S4：OpenFilm 专项设计与实现 | 详细资料库页面、正式目录→工程→会话流程、服务认证、媒体和编辑/渲染方案；依赖 S3 | 另有设计与代表性真实工程验收；不能仅凭扩展骨架通过宣布剪辑集成完成 |
 
 已确认先闭合网络：S1 可独立交付个人多设备网络版本，按第 11 节重新配置并完成真实设备验收，不依赖 S2 账号模块，也不增加 legacy 兼容层。S2 再开放不同使用者，在开发前冻结账号引导、精确动作及适配契约，发布时启用必需账号能力和新 schema。S3 的类型可在 S2 协议评审时预留，剪辑引擎由 S4 专项实施。
 
-此前已实现直连/relay 共用有界容量、满额同绑定重连、认证异步退役保护及 App 网络文案；对应代码回归单独记录。单 APK 目标确认后已实现内嵌原生网络与 S1a 开发原型，并完成构建及离线 HTTPS/WSS 验证；发布的旧 APK 不包含该能力，真实授权和设备门槛仍未通过。列表/sessionIndex 作用域修复仍待实施，S1b 的两手机、切网/后台、Clash、Mac 离线及重启恢复也仍待现场验收，不能仅凭此前网络补丁或独立手机客户端验证将整个 S1 标为完成。
+此前在旧版本实现直连/relay 共用有界容量；当前只保留 tailnet，继续使用有界容量、满额同绑定重连、认证异步退役保护及 App 网络文案；对应代码回归单独记录。单 APK 目标确认后已实现内嵌原生网络与 S1a 开发原型，并完成构建及离线 HTTPS/WSS 验证；此前 0.6.3/0.6.4 APK 包含内嵌网络原型及其修复，但不包含本轮 mobile/v2 改造，真实授权和设备门槛仍未通过。列表/sessionIndex 作用域修复仍待实施，S1b 的两手机、切网/后台、Clash、Mac 离线及重启恢复也仍待现场验收，不能仅凭此前网络补丁或独立手机客户端验证将整个 S1 标为完成。
 
 ## 13. 验收矩阵
 
@@ -484,7 +485,7 @@ Mac 24 GB 先以一个重型渲染任务并发作为测量起点，远端模型�
 | N3 | Mac 关闭、Gateway 关闭分别测试 | 其他独立电脑仍可访问；已独立接入 NAS 按自身条件可访问；不误报 Mac 任务继续执行 |
 | N4 | Wi-Fi/蜂窝切换、Clash 系统代理与 TUN | WSS pin/身份正常；模型请求可用；区分直接 bridge 与 Tailscale 底层路径 |
 | N5 | Tailscale 启动迟于 DSH、注销/睡眠/重启 | 受管理服务可恢复；错误可见；不重复注册或产生新 hostId |
-| N6 | 握手未完成、同绑定重连、relay 虚拟连接共同占用预算 | 上限含义与实际准入一致，连接关闭释放预算；容量耗尽不造成已有手机反复互顶 |
+| N6 | 待认证握手、同绑定重连和不同绑定业务连接容量 | 上限含义与实际准入一致，连接关闭释放预算；容量耗尽不造成已有手机反复互顶 |
 | A1 | 伪造 accountId、另一个实例的 sessionId/workspaceId | 由真实 binding 与对象归属判定，拒绝跨账号读取/操作 |
 | A2 | A/B 账号切换，故意延迟旧列表/图片/通知/插件结果 | 首帧、缓存、sessionIndex、后台动作都不进入新账号范围 |
 | A3 | 单绑定/整账号撤销与在途流/媒体窗口竞争 | 旧连接和租约失效；结果发布前复核；离线主机的未确认撤销单独显示 |

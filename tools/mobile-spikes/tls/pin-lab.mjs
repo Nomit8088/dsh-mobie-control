@@ -29,15 +29,18 @@ import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { generate } from 'selfsigned';
 import { WebSocket, WebSocketServer } from 'ws';
+import { resolveTailnetHost, tailnetWsUrl } from '../../mobile-e2e/lib/tailnet.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..', '..');
 const OUT_DIR = path.join(REPO_ROOT, 'tools', 'mobile-spikes', 'out');
 const OUT_FILE = path.join(OUT_DIR, 'pin-lab-report.json');
 
-const HOST = '127.0.0.1';
+const args = process.argv.slice(2);
+const hostFlag = args.indexOf('--tailnet-host');
+const HOST = resolveTailnetHost(hostFlag < 0 ? process.env.CETUS_TAILNET_HOST : args[hostFlag + 1]);
 const DEVICE_IDENTITY_FRAME =
-  '{"t":"hello","v":"mobile/v1","nonce":"lab-nonce","hostId":"h_lab","deviceId":"d_lab","bindingId":"b_lab","authEpoch":1,"proof":{"alg":"Ed25519","sig":"lab"}}';
+  '{"t":"hello","v":"mobile/v2","nonce":"lab-nonce","hostId":"h_lab","deviceId":"d_lab","bindingId":"b_lab","authEpoch":1,"proof":{"alg":"Ed25519","sig":"lab"}}';
 
 /** base64url(sha256(SPKI DER)) — the canonical value in QR `fp` (protocol §3.2.1). */
 function spkiPinFromCertDer(rawDer) {
@@ -66,10 +69,7 @@ async function buildCertificate() {
         { name: 'extKeyUsage', serverAuth: true },
         {
           name: 'subjectAltName',
-          altNames: [
-            { type: 2, value: 'localhost' },
-            { type: 7, ip: '127.0.0.1' },
-          ],
+          altNames: [{ type: 7, ip: HOST }],
         },
       ],
     },
@@ -83,7 +83,7 @@ async function buildCertificate() {
  * Manual TLS handshake with a post-handshake SPKI check. Nothing is written by
  * this function; the caller only gets a socket after the pin passed.
  */
-function pinnedTlsSocket({ port, expectedPin, servername = 'localhost' }) {
+function pinnedTlsSocket({ port, expectedPin, servername = undefined }) {
   return new Promise((resolve, reject) => {
     const socket = tls.connect({
       host: HOST,
@@ -153,7 +153,7 @@ function openPinnedSocket(url, expectedPin, handlers = {}) {
       const socket = tls.connect({
         ...options,
         host: HOST,
-        servername: 'localhost',
+        servername: undefined,
         rejectUnauthorized: false,
         minVersion: 'TLSv1.2',
       });
@@ -229,7 +229,7 @@ async function main() {
   const counters = { httpRequests: 0, wsUpgrades: 0, wsFrames: 0 };
   const server = https.createServer({ cert: pems.cert, key: pems.private, minVersion: 'TLSv1.2' }, (req, res) => {
     counters.httpRequests += 1;
-    if (req.method === 'POST' && req.url === '/mobile/v1/pair/claim') {
+    if (req.method === 'POST' && req.url === '/mobile/v2/pair/claim') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end('{"ok":true,"lab":"pair-claim"}');
       return;
@@ -250,7 +250,7 @@ async function main() {
   });
   await new Promise((resolve) => server.listen(0, HOST, resolve));
   const port = server.address().port;
-  const url = 'wss://' + HOST + ':' + port + '/mobile/v1';
+  const url = tailnetWsUrl(HOST, port);
 
   const checks = [];
   const record = (id, passed, detail) => {
@@ -266,7 +266,7 @@ async function main() {
       httpsInfo = pinned.info;
       const response = await rawHttpsRequest(pinned.socket, {
         method: 'POST',
-        pathName: '/mobile/v1/pair/claim',
+        pathName: '/mobile/v2/pair/claim',
         body: DEVICE_IDENTITY_FRAME,
       });
       record('https.correctPin', response.status === 200, { status: response.status, tls: pinned.info });
@@ -378,7 +378,7 @@ async function main() {
     let defaultVerifyError = null;
     try {
       await new Promise((resolve, reject) => {
-        const socket = tls.connect({ host: HOST, port, servername: 'localhost', rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+        const socket = tls.connect({ host: HOST, port, servername: undefined, rejectUnauthorized: true, minVersion: 'TLSv1.2' });
         socket.once('secureConnect', () => {
           socket.destroy();
           resolve();
@@ -393,7 +393,7 @@ async function main() {
 
     // 6) anti-pattern: rejectUnauthorized:false alone accepts ANY cert.
     try {
-      const socket = tls.connect({ host: HOST, port, servername: 'localhost', rejectUnauthorized: false, minVersion: 'TLSv1.2' });
+      const socket = tls.connect({ host: HOST, port, servername: undefined, rejectUnauthorized: false, minVersion: 'TLSv1.2' });
       await new Promise((resolve, reject) => {
         socket.once('secureConnect', resolve);
         socket.once('error', reject);

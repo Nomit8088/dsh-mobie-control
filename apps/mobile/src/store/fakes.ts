@@ -19,7 +19,7 @@ function buildUri(payload: PairingPayload): string {
   params.set("fp", payload.fp);
   params.set("c", payload.c);
   params.set("exp", String(payload.exp));
-  return "dshmobile://pair/v1?" + params.toString();
+  return "dshmobile://pair/v2?" + params.toString();
 }
 
 function parseUri(uri: string): PairingPayload {
@@ -30,15 +30,15 @@ function parseUri(uri: string): PairingPayload {
     throw new TypeError("pairing URI is not a valid URL");
   }
   if (url.protocol !== "dshmobile:") throw new TypeError("pairing URI must use the dshmobile:// scheme");
-  if (url.host !== "pair" || url.pathname !== "/v1") throw new TypeError("pairing URI must be dshmobile://pair/v1");
+  if (url.host !== "pair" || url.pathname !== "/v2") throw new TypeError("pairing URI must be dshmobile://pair/v2");
   const get = (key: string): string => {
     const value = url.searchParams.get(key);
     if (value === null || value.length === 0) throw new TypeError("pairing URI missing field " + key);
     return value;
   };
-  if (get("v") !== "mobile/v1") throw new TypeError("pairing URI protocol version unsupported");
+  if (get("v") !== "mobile/v2") throw new TypeError("pairing URI protocol version unsupported");
   return {
-    v: "mobile/v1",
+    v: "mobile/v2",
     u: get("u"),
     h: get("h"),
     hn: get("hn"),
@@ -69,7 +69,7 @@ export function pairingApiStub(options: PairingApiStubOptions = {}): PairingApiS
     manualTarget(input: { wsUrl: string; pairCode: string; hostId?: string; hostPubKey?: string; tlsFp?: string }) {
       calls.push({ method: "manualTarget", args: input });
       const payload: PairingPayload = {
-        v: "mobile/v1",
+        v: "mobile/v2",
         u: input.wsUrl,
         h: input.hostId ?? "h_00000000000000000000000000000000",
         hn: "手填电脑",
@@ -104,7 +104,7 @@ export function pairingApiStub(options: PairingApiStubOptions = {}): PairingApiS
           role: "operator",
           authEpoch: 1,
           certificate: {
-            v: "mobile/v1",
+            v: "mobile/v2",
             kind: "binding-certificate",
             hostId,
             hostName,

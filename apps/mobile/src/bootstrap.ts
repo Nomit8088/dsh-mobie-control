@@ -44,6 +44,7 @@ import { createCompatibleModel, createModelSettings, modelCapabilities, supports
 import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
 import { createHostStore } from "./store/host-store.ts";
+import { migrateToTailnet } from "./storage/tailnet-migration.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
 import { createChatDraftStore } from "./store/chat-drafts.ts";
 import { createAppConversationExport } from "./native/conversation-export.ts";
@@ -144,7 +145,18 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   const appVersion = await readInstalledAppVersion(update);
 
   const settingsStore: KeyValueStore = createSecureStore("dsh-mobile/settings/v1/");
-  const hostStore = createHostStore(createSecureStore("dsh-mobile/hosts/v1/"));
+  const nativeModule = getNativeModule();
+  const controlStorage = createSecureStore("dsh-mobile/control-authority/v2/");
+  const cacheOps = createExpoCacheOps();
+  await migrateToTailnet({
+    settings: createSecureStore("dsh-mobile/settings/v1/", { strict: true }),
+    legacyHosts: createSecureStore("dsh-mobile/hosts/v1/", { strict: true }),
+    legacyPartitions: [createSecureStore("dsh-mobile/chat-drafts/v1/", { strict: true }), createSecureStore("dsh-mobile/chat-reading/v1/", { strict: true })],
+    control: createSecureStore("dsh-mobile/control-authority/v2/", { strict: true }),
+    revokeTask: (taskId) => nativeModule.deviceControlRevokeTask(taskId),
+    clearCache: () => { if (!cacheOps.clearAll) throw new Error("缓存清理不可用"); return cacheOps.clearAll(); },
+  });
+  const hostStore = createHostStore(createSecureStore("dsh-mobile/tailnet/v2/hosts/"));
   const hub = createEventHub();
 
   let client: AppClient | null = null;
@@ -164,7 +176,6 @@ export async function createAppDependencies(): Promise<AppDependencies> {
 
   // Device tool channel (protocol §5.12): the executor runs bridge-dispatched
   // calls against the native kernel and reports outcomes over the same socket.
-  const nativeModule = getNativeModule();
   // L2 file policy (需求① 读写分离): SAF/appdir grants + write tickets.
   const legacyFileStore = createFilePolicyStore(settingsStore);
   const filePolicy = new FilePolicyEngine(legacyFileStore);
@@ -195,7 +206,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   await invalidateLegacyControlAuthority(deviceAuthorization, legacyFileStore);
   const platformKernel = createNativeDeviceKernel(nativeModule);
   const controlService = await createControlService({
-    storage: createSecureStore("dsh-mobile/control-authority/v2/"),
+    storage: controlStorage,
     native: createNativeControlAdapter(nativeModule, { platformKernel }),
     id: () => ExpoCrypto.randomUUID(),
   });
@@ -335,8 +346,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     crypto,
     createChatReducer,
     settingsStore,
-    chatDrafts: createChatDraftStore(createSecureStore("dsh-mobile/chat-drafts/v1/")),
-    chatReadingStore: createSecureStore("dsh-mobile/chat-reading/v1/"),
+    chatDrafts: createChatDraftStore(createSecureStore("dsh-mobile/tailnet/v2/chat-drafts/")),
+    chatReadingStore: createSecureStore("dsh-mobile/tailnet/v2/chat-reading/"),
     conversationExport: createAppConversationExport(nativeModule),
     speech: createNativeSpeechInput(nativeModule),
     pluginClipboard: createPluginClipboard(nativeModule),
@@ -346,7 +357,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     readAttachmentBytes,
     // Deliverable preview (protocol §5.11): platform seam for the byte cache.
     deliverablePreview: {
-      cache: new DeliverableCache(createExpoCacheOps()),
+      cache: new DeliverableCache(cacheOps),
       cacheKey: deliverableCacheKey,
     },
     deviceTools,

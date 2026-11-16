@@ -4,8 +4,10 @@
 
 ## Unreleased
 
-- 直连与 Gateway 虚拟连接共用容量准入：最多 8 条已认证连接，另有 8 条未完成 hello 的握手。满额时允许有界认证，只有成功证明同绑定的重连能替换旧连接；第九个不同绑定拒绝，关闭立即释放本地预算。修复 relay 绕过上限及重复 link/open 遗留连接的问题。
-- hello/E2EE 异步验证复核连接和当前授权，拒绝重复握手，防止关闭或吊销后迟到 ready；关闭期间的 challenge 签名也不再发布新帧或建立定时器。补充容量、替换及握手竞态回归。Tailscale 沿用现有 pinned HTTPS/WSS，配置/现场验收见[开发说明](../../docs/bridge/development.md#tailscale-接入与现场验收)；未完成 Mac/Android 实测。
+- Bridge 切换到纯 Tailscale 虚拟内网：仅监听具体的本机 Tailscale IP，未找到地址或配置为 LAN/公网/通配地址时启动失败，不回退其他网络。二维码与配对响应只发布实际监听的 `wss://…/mobile/v2`，签名与二维码采用 v2 契约。
+- 删除 Gateway uplink、绑定授权同步、relay 虚拟连接、业务诊断与配置，以及自定义 E2EE 和 Gateway 租约分支；保留 pinned TLS、Ed25519 证明、本地绑定 epoch/吊销与设备权限控制。
+- Bridge store 升至 v2：首次读取 v1 时原位清空设备、绑定、配对码和手机资源授权，保留宿主/TLS 身份、启动次数与手动会话排序；仅在原子写入成功后启用新状态，不触碰 DSH 会话和 Workspace。
+- Tailnet 连接仍限制为最多 8 条已认证连接及 8 条待认证握手；满额仅允许有界验证后的同绑定重连替换，保留异步验签/断连/吊销竞态与帧预算回归。未执行真实 Mac/Android/Tailscale 网络验收。
 
 - `skill/list` 在新建草稿时可以不带 `sessionId`，改为 `draft: true` 和可选 `workspaceId`。只按工作区目录列出可手动调用的技能，此时还没有会话，不判断同名命令冲突。已有会话的调用方式不变。
 

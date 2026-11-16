@@ -17,7 +17,7 @@ async function portsClosed(host) {
   const { isPortOpen } = await import('../lib/dsh.mjs');
   const ports = host.ports;
   const open = {};
-  for (const [name, port] of Object.entries(ports)) open[name] = await isPortOpen(port);
+  for (const [name, port] of Object.entries(ports)) open[name] = await isPortOpen(port, name === 'bridge' ? host.config.tailnetHost : '127.0.0.1');
   return open;
 }
 

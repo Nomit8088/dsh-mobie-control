@@ -121,7 +121,7 @@ export function artifactFileName(fileUrl: string): string {
   const prefix = "/v1/updates/apk/";
   // Refuse an unexpected shape outright instead of taking "the last segment":
   // silently reinterpreting `/a/b.apk` as `b.apk` would mean the app and the
-  // gateway disagree about which file was named.
+  // update server disagree about which file was named.
   if (!fileUrl.startsWith(prefix)) throw new Error("更新包路径无效");
   const segment = fileUrl.slice(prefix.length);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(segment)) {
@@ -130,19 +130,12 @@ export function artifactFileName(fileUrl: string): string {
   return segment;
 }
 
-/** Absolute URL for the artifact, resolved against the pinned gateway origin. */
-export function artifactUrl(gatewayWssUrl: string, fileUrl: string): string {
-  // Reuse the gateway's own host/pin: the app has no other pinned origin, so the
-  // APK must come from the same place the manifest did.
-  const origin = gatewayHttpsOrigin(gatewayWssUrl);
-  return origin + fileUrl;
-}
-
-/** wss://host:port → https://host:port (mirrors the protocol package helper). */
-export function gatewayHttpsOrigin(gatewayWssUrl: string): string {
-  const match = /^wss:\/\/([^/?#]+)/i.exec(gatewayWssUrl.trim());
-  if (!match) throw new Error("网关地址无效");
-  return "https://" + match[1];
+/** Resolve only APK endpoints against the separately pinned HTTPS update origin. */
+export function artifactUrl(updateOrigin: string, fileUrl: string): string {
+  const url = new URL(updateOrigin);
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new Error("应用更新源地址无效");
+  if (fileUrl !== "/v1/updates/apk/manifest") artifactFileName(fileUrl);
+  return url.origin + fileUrl;
 }
 
 /** One-line status copy for the settings row. */

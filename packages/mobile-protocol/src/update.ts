@@ -34,7 +34,7 @@ import { b64urlDecode, b64urlEncode, concatBytes, utf8 } from "./util.ts";
  */
 export type VerifyBytesFn = (publicKeyRaw: Uint8Array, message: Uint8Array, signature: Uint8Array) => Promise<boolean>;
 
-/** Frozen manifest format tag (distinct from `mobile/v1`, which it rides alongside). */
+/** Frozen manifest format tag (distinct from `mobile/v2`, which it rides alongside). */
 export const UPDATE_MANIFEST_VERSION = "dshmobile/update-apk/v1" as const;
 
 export interface ApkUpdateManifestBody {

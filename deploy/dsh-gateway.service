@@ -15,7 +15,7 @@ RestartSec=3
 # Group=dsh-gateway
 
 # Data directory MUST be mode 0700. It holds secrets:
-#   gateway.sqlite, gateway.cert, gateway.key, admin.token, worker.credential
+#   gateway.sqlite, gateway.cert, gateway.key, admin.token and update artifacts
 # Token/key files are 0600. Do not make this directory world-readable.
 # WorkingDirectory is the gateway package so Node can resolve ./src/*.ts imports.
 WorkingDirectory=/opt/dsh-mobie-control/packages/gateway

@@ -2,7 +2,18 @@
 
 本文件仅记录 Android App / Cetus。Tag 使用 `app/vX.Y.Z`，流程见[独立发布规范](../../docs/releases.md)。历史跨模块流水见[归档变更记录](../../docs/archive/changelog.md)。
 
-## Unreleased
+## 0.6.5 · 2026-11-16 · versionCode 18
+
+- 电脑配对与业务改为仅通过 App 内嵌 Tailscale 使用 mobile/v2；拒绝旧二维码、局域网和公网业务端点，移除 Gateway 连接、认证、在线查询、传输偏好、回退和额外 E2EE 握手。
+- 首次升级清除旧电脑绑定、凭据、聊天草稿/阅读位置、会话缓存及远端手机控制授权，必须重新配对；本地助手、模型设置与项目目录元数据保留。迁移失败阻止业务启动，未完成副作用不向新绑定重放。
+- APK 更新使用独立的 HTTPS 应用更新源和 SPKI 指纹，可在设置页编辑。升级只从当前或唯一旧更新来源保留公开 origin/指纹；不导入认证或配对身份。
+- 构建：App/protocol/bridge 类型检查通过；App 全量 1853 项、protocol 82 项、Gateway 72 项、发布工具 58 项通过；bridge 全量 449 项中 448 项通过，唯一失败为既有 `device-sdk-prototype` 本机 DSH 未注册 executor（`TOOL_EXECUTOR_UNAVAILABLE`），与本轮无关。Android `:dsh-mobile-native:compileReleaseKotlin` 通过，Metro Android 打包 881 模块通过。
+
+## 0.6.4 · 2026-11-16 · versionCode 17
+
+- 修复点击“连接网络”触发 Go `panic: no safe place found to store log state` 的原生进程崩溃：SDK 启动前验证私有日志状态与临时目录，继续关闭日志上传；目录不可写时返回启动错误。
+- 记录原生网络会话未正常结束的状态，下一次启动停用自动恢复，避免保存的启用标记引发重复闪退；0.6.3 的旧启用标记同样需要手动恢复。网络进程被系统终止后也需再次点连接，电脑配对和网络登录凭据保留。普通启动错误停止自动重试。
+- Android 36 x86_64 模拟器保留 0.6.3 崩溃数据覆盖升级，真实界面点击连接后进入 SDK“等待网络登录”；强制结束再启动不自动恢复，手动连接恢复到等待登录，2 项设备界面回归通过。Go 私有目录与 SDK 实际选址回归、9 项 JVM 回归、双 ABI AAR/16 KiB 检查及签名 Release APK 构建通过；未替代用户手机与真实网络授权验收。
 
 ## 0.6.3 · 2026-11-16 · versionCode 16
 

@@ -1,5 +1,5 @@
 /**
- * P1 LAN TLS material: a persistent self-signed certificate whose SPKI
+ * Tailnet TLS material: a persistent self-signed certificate whose SPKI
  * SHA-256 fingerprint is the pairing trust anchor (docs/archive/design/security-v1-draft.md §4.1,
  * docs/shared/protocol.md §2.1).
  */
@@ -9,28 +9,33 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const selfsignedModule = require("selfsigned");
 const generate = selfsignedModule.generate ?? selfsignedModule.default?.generate ?? selfsignedModule;
-import { b64urlEncode, sha256 } from "@dsh-mobile/protocol";
+import { b64urlEncode, sha256, isTailnetHost } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
 
-/** All non-internal IPv4 addresses of this host, stable order. */
-export function localLanAddresses(): string[] {
+/** All concrete Tailscale IP addresses on this host, stable order. */
+export function localTailnetAddresses(): string[] {
   const out: string[] = [];
   const interfaces = networkInterfaces();
   for (const name of Object.keys(interfaces)) {
     for (const entry of interfaces[name] ?? []) {
-      if (entry.family !== "IPv4" || entry.internal) continue;
+      if (entry.internal || !isTailnetHost(entry.address)) continue;
       out.push(entry.address);
     }
   }
   return out;
 }
 
-/** Choose the LAN address to advertise; explicit config wins, ignored addresses fall back to loopback. */
-export function pickLanAddress(configured?: string): string {
-  if (configured !== undefined && configured.length > 0 && configured !== "0.0.0.0" && configured !== "::") {
+/** Bind only a local Tailscale IP; an offline tailnet never falls back to LAN. */
+export function pickTailnetAddress(configured?: string, addresses = localTailnetAddresses()): string {
+  if (configured !== undefined && configured.length > 0) {
+    if (!isTailnetHost(configured) || !addresses.includes(configured)) {
+      throw new Error("bridge host must be a local Tailscale IP address");
+    }
     return configured;
   }
-  return localLanAddresses()[0] ?? "127.0.0.1";
+  const address = addresses.find((value) => isTailnetHost(value));
+  if (!address) throw new Error("no local Tailscale IP address; connect Tailscale before starting the bridge");
+  return address;
 }
 
 /** base64url(SHA-256(SubjectPublicKeyInfo DER)) of a PEM certificate. */
@@ -46,13 +51,13 @@ export interface GeneratedTls {
   certificate: X509Certificate;
 }
 
-/** Generate a fresh 10-year self-signed certificate with SANs for loopback and LAN addresses. */
-export async function generateTlsMaterial(hostName: string, lanAddresses: string[]): Promise<GeneratedTls> {
+/** Generate a fresh 10-year self-signed certificate with SANs for the host’s Tailscale addresses. */
+export async function generateTlsMaterial(hostName: string, tailnetAddresses: string[]): Promise<GeneratedTls> {
   const altNames: Array<{ type: 2; value: string } | { type: 7; ip: string }> = [
     { type: 2, value: "localhost" },
     { type: 7, ip: "127.0.0.1" },
   ];
-  for (const address of lanAddresses) {
+  for (const address of tailnetAddresses) {
     if (address === "127.0.0.1") continue;
     if (!altNames.some((entry) => "ip" in entry && entry.ip === address)) altNames.push({ type: 7, ip: address });
   }

@@ -1,4 +1,4 @@
-/** mobile/v1 method args and values (docs/shared/protocol.md §5, §7). */
+/** mobile/v2 method args and values (docs/shared/protocol.md §5, §7). */
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
 import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
 import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
@@ -560,11 +560,6 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
         caps: string[];
         limits: Limits;
         authEpoch: number;
-        /** Present when this host is enrolled on a self-hosted Gateway. */
-        gateway?: {
-            url: string;
-            pin: string;
-        };
     };
     "workspace/list": WorkspaceListValue;
     "workspace/create": {

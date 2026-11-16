@@ -121,8 +121,8 @@ export class AdminServer {
                         hostName: String(qr.hn || "我的电脑"),
                         hostId: String(qr.h || ""),
                         tlsFp: String(qr.fp || ""),
-                        lanAddresses: Array.isArray(pairing.lanAddresses) ? pairing.lanAddresses : [],
-                        currentIp: ip || String(qr.u || "").replace(/^wss?:\/\/([^:/]+).*/, "$1"),
+                        tailnetAddresses: Array.isArray(pairing.tailnetAddresses) ? pairing.tailnetAddresses : [],
+                        currentIp: ip || (qr.u ? new URL(String(qr.u)).hostname.replace(/^\[|\]$/g, "") : ""),
                         adminToken: token,
                         links: loopbackLinks(token),
                     };

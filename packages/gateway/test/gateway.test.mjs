@@ -1,690 +1,276 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebSocket } from "ws";
-import {
-  b64urlDecode,
-  b64urlEncode,
-  deriveDeviceId,
-  generateEd25519Identity,
-  gatewayAuthContext,
-  relayProofContext,
-  signText,
-  pairClaimContext,
-  authProofContext,
-  makeRelayChallenge,
-} from "@dsh-mobile/protocol";
-import { GatewayServer, GatewayDb, GatewayRouter, getOrCreateGatewayTls } from "../src/index.ts";
-import { GatewayUplinkClient } from "../../dsh-mobile-bridge/src/gateway-uplink.ts";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import https from "node:https";
 import http from "node:http";
+import {
+  GatewayServer, GatewayDb, getOrCreateGatewayTls, loadOrCreateAdminToken,
+  removeLegacyWorkerCredential,
+} from "../src/index.ts";
 
-function createTempDir() {
-  return mkdtempSync(join(tmpdir(), "gateway-test-"));
+const legacyTables = ["hosts", "devices", "bindings", "device_sessions", "join_codes"];
+const manifest = '{ "versionCode": 42, "signature": "exact bytes retained" }\n';
+
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), "gateway-distribution-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
 }
 
-function requestHttps(url, options = {}) {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
-    const req = https.request({
-      protocol: parsed.protocol,
-      hostname: parsed.hostname,
-      port: parsed.port,
-      path: parsed.pathname + parsed.search,
-      method: options.method ?? "GET",
-      headers: options.headers ?? {},
-      rejectUnauthorized: false,
-    }, (res) => {
-      const chunks = [];
-      res.on("data", (c) => chunks.push(c));
-      res.on("end", () => {
-        const bodyText = Buffer.concat(chunks).toString("utf8");
-        resolve({
-          status: res.statusCode,
-          json: () => (bodyText ? JSON.parse(bodyText) : {}),
-          text: () => bodyText,
-        });
-      });
-    });
-    req.on("error", reject);
-    if (options.body) {
-      req.write(typeof options.body === "string" ? options.body : JSON.stringify(options.body));
-    }
-    req.end();
-  });
+function tables(db) {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .all().map((row) => row.name);
 }
 
-function requestHttp(url, options = {}) {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
-    const req = http.request({
-      protocol: parsed.protocol,
-      hostname: parsed.hostname,
-      port: parsed.port,
-      path: parsed.pathname + parsed.search,
-      method: options.method ?? "GET",
-      headers: options.headers ?? {},
-    }, (res) => {
-      const chunks = [];
-      res.on("data", (c) => chunks.push(c));
-      res.on("end", () => {
-        const bodyText = Buffer.concat(chunks).toString("utf8");
-        resolve({
-          status: res.statusCode,
-          json: () => (bodyText ? JSON.parse(bodyText) : {}),
-          text: () => bodyText,
-        });
-      });
-    });
-    req.on("error", reject);
-    if (options.body) {
-      req.write(typeof options.body === "string" ? options.body : JSON.stringify(options.body));
-    }
-    req.end();
-  });
-}
-
-function enrollHello(server, extra) {
-  const code = server.db.createJoinCode("host-enroll");
-  return {
-    t: "uplink/hello",
-    workerCredential: server.workerCredential,
-    enrollCode: extra.hostId && extra.existing ? undefined : code,
-    ...extra,
-  };
-}
-
-test("db: initializes tables and manages records", () => {
-  const db = new GatewayDb(":memory:");
-  const gwId = db.getGatewayId();
-  assert.ok(gwId.startsWith("gw_"));
-  assert.equal(db.getGatewayId(), gwId);
-
-  // Register device
-  const device = db.registerDevice({
-    deviceId: "d_0123456789abcdef",
-    name: "Pixel 7",
-    devicePubKey: "pubkey-1",
-  });
-  assert.equal(device.device_id, "d_0123456789abcdef");
-
-  // Register host
-  const host = db.registerHost({
-    hostId: "h_0123456789abcdef",
-    name: "My PC",
-    platform: "win32",
-    hostPubKey: "hostkey-1",
-  });
-  assert.equal(host.host_id, "h_0123456789abcdef");
-  assert.throws(() => db.registerHost({
-    hostId: host.host_id,
-    name: "My PC",
-    platform: "win32",
-    hostPubKey: "hostkey-2",
-  }), /host-key-mismatch/);
-
-  // Create binding
-  const binding = db.upsertBinding({
-    bindingId: "b_01",
-    hostId: host.host_id,
-    deviceId: device.device_id,
-  });
-  assert.equal(binding.binding_id, "b_01");
-
-  // List hosts for device
-  const hosts = db.listHostsForDevice(device.device_id);
-  assert.equal(hosts.length, 1);
-  assert.equal(hosts[0].hostId, host.host_id);
-
-  // Session
-  const session = db.createDeviceSession(device.device_id, 3600_000);
-  assert.ok(session.token);
-  const verify = db.verifyDeviceSession(session.token);
-  assert.equal(verify.valid, true);
-  assert.equal(verify.deviceId, device.device_id);
-
-  // Revoke binding
-  assert.equal(db.revokeBinding("b_01"), true);
-  assert.equal(db.listHostsForDevice(device.device_id).length, 0);
-
-  // Revoke device
-  assert.equal(db.revokeDevice(device.device_id), true);
-  const verifyAfter = db.verifyDeviceSession(session.token);
-  assert.equal(verifyAfter.valid, false);
-
-  // Join codes
-  const code = db.createJoinCode("host-enroll", 60_000);
-  const claim1 = db.claimJoinCode(code, "h_test");
-  assert.equal(claim1.ok, true);
-  assert.equal(claim1.purpose, "host-enroll");
-
-  // Second claim should fail
-  const claim2 = db.claimJoinCode(code, "h_test2");
-  assert.equal(claim2.ok, false);
-
-  db.close();
-});
-
-test("gateway server: full flow (HTTP challenge/session/hosts + uplink + connect + relay)", async () => {
-  const dir = createTempDir();
-  const server = new GatewayServer({
-    port: 0, // ephemeral port
-    dataDir: dir,
-  });
-
-  const { port, spkiFingerprint, adminPort, adminToken } = await server.start();
-  assert.ok(port > 0);
-  assert.ok(spkiFingerprint);
-
-  const baseUrl = `https://127.0.0.1:${port}`;
-  const wsBaseUrl = `wss://127.0.0.1:${port}`;
-
-  try {
-    // 1. Health check
-    const healthRes = await requestHttps(`${baseUrl}/health`);
-    assert.equal(healthRes.status, 200);
-    const healthData = await healthRes.json();
-    assert.equal(healthData.status, "ok");
-
-    // 2. Setup Device Key & Identity
-    const deviceKey = await generateEd25519Identity();
-    const devicePubKeyB64 = b64urlEncode(deviceKey.publicKey);
-    const deviceId = await deriveDeviceId(deviceKey.publicKey);
-
-    // 3. Challenge
-    const challengeRes = await requestHttps(`${baseUrl}/v1/auth/challenge?deviceId=${deviceId}`);
-    assert.equal(challengeRes.status, 200);
-    const challengeData = await challengeRes.json();
-    assert.ok(challengeData.nonce);
-    assert.equal(challengeData.gatewayId, server.gatewayId);
-
-    // 4. Session exchange with signature
-    const authContext = gatewayAuthContext(challengeData.nonce, deviceId, server.gatewayId);
-    const sig = await signText(deviceKey.privateKey, authContext);
-
-    const sessionRes = await requestHttps(`${baseUrl}/v1/auth/session`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        deviceId,
-        nonce: challengeData.nonce,
-        sig,
-        devicePubKey: devicePubKeyB64,
-        name: "Test Mobile",
-        platform: "android",
-      }),
-    });
-    assert.equal(sessionRes.status, 200);
-    const sessionData = await sessionRes.json();
-    assert.ok(sessionData.sessionToken);
-
-    // 5. Connect Uplink from a computer
-    const hostKey = await generateEd25519Identity();
-    const hostPubKeyB64 = b64urlEncode(hostKey.publicKey);
-    const hostId = "h_test_pc";
-
-    const uplinkWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, {
-      rejectUnauthorized: false,
-    });
-
-    await new Promise((resolve, reject) => {
-      uplinkWs.on("open", resolve);
-      uplinkWs.on("error", reject);
-    });
-
-    uplinkWs.send(JSON.stringify(enrollHello(server, {
-      hostId,
-      hostName: "Office PC",
-      platform: "linux",
-      hostPubKey: hostPubKeyB64,
-      dshVersion: "0.2.1",
-      bridgeVersion: "0.1.0",
-      caps: ["session/list", "session/send"],
-    })));
-
-    // Expect uplink/hello_ok and auth/sync
-    const uplinkHelloOk = await new Promise((resolve) => {
-      uplinkWs.on("message", (raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.t === "uplink/hello_ok") resolve(frame);
-      });
-    });
-    assert.equal(uplinkHelloOk.t, "uplink/hello_ok");
-
-    // Reply auth/sync with the device binding
-    uplinkWs.send(JSON.stringify({
-      t: "auth/sync",
-      op: "res",
-      hostId,
-      authEpoch: 1,
-      bindings: [
-        {
-          bindingId: "b_test_link",
-          deviceId,
-          devicePubKey: devicePubKeyB64,
-          deviceName: "Test Mobile",
-          role: "operator",
-          authEpoch: 1,
-        },
-      ],
-    }));
-
-    // Give gateway a tick to update DB
-    await new Promise((r) => setTimeout(r, 50));
-
-    // 6. GET /v1/hosts
-    const hostsRes = await requestHttps(`${baseUrl}/v1/hosts`, {
-      headers: { Authorization: `Bearer ${sessionData.sessionToken}` },
-    });
-    assert.equal(hostsRes.status, 200);
-    const hostsData = await hostsRes.json();
-    assert.equal(hostsData.items.length, 1);
-    assert.equal(hostsData.items[0].hostId, hostId);
-    assert.equal(hostsData.items[0].online, true);
-    assert.equal(hostsData.items[0].bindingId, "b_test_link");
-
-    // 7. Mobile connects to /v1/connect
-    const phoneWs = new WebSocket(`${wsBaseUrl}/v1/connect`, {
-      rejectUnauthorized: false,
-    });
-
-    const relayChallenge = await new Promise((resolve) => {
-      phoneWs.on("message", (raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.t === "relay/challenge") resolve(frame);
-      });
-    });
-    assert.equal(relayChallenge.t, "relay/challenge");
-    assert.equal(relayChallenge.gatewayId, server.gatewayId);
-
-    // Sign relay proof
-    const relayContext = relayProofContext(
-      relayChallenge.nonce,
-      server.gatewayId,
-      hostId,
-      deviceId,
-      "b_test_link"
+/** A disposable previous-release schema, including populated foreign keys. */
+function legacyFixture(path) {
+  const db = new DatabaseSync(path);
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE gateway_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO gateway_meta VALUES ('gateway_id', 'gw_existing'), ('retired_key', 'retired-secret');
+    CREATE TABLE hosts (host_id TEXT PRIMARY KEY, public_key TEXT, worker_credential TEXT);
+    CREATE TABLE devices (device_id TEXT PRIMARY KEY, public_key TEXT);
+    CREATE TABLE bindings (host_id TEXT REFERENCES hosts(host_id), device_id TEXT REFERENCES devices(device_id), secret TEXT);
+    CREATE TABLE device_sessions (session_id TEXT PRIMARY KEY, device_id TEXT REFERENCES devices(device_id), token TEXT);
+    CREATE TABLE join_codes (code TEXT PRIMARY KEY, secret TEXT);
+    INSERT INTO hosts VALUES ('host_old', 'host-public-key', 'retired-worker-secret');
+    INSERT INTO devices VALUES ('device_old', 'device-public-key');
+    INSERT INTO bindings VALUES ('host_old', 'device_old', 'retired-binding-secret');
+    INSERT INTO device_sessions VALUES ('session_old', 'device_old', 'retired-bearer-secret');
+    INSERT INTO join_codes VALUES ('join_old', 'retired-join-secret');
+    CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT, subject TEXT, detail TEXT);
+    CREATE TABLE update_releases (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      version_code INTEGER NOT NULL, version_name TEXT NOT NULL, artifact TEXT NOT NULL,
+      sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL, manifest_sha256 TEXT NOT NULL,
+      manifest_text TEXT NOT NULL, file_url TEXT NOT NULL, expires_at INTEGER NOT NULL,
+      activated_at INTEGER NOT NULL, deactivated_at INTEGER, actor TEXT
     );
-    const relaySig = await signText(deviceKey.privateKey, relayContext);
+  `);
+  db.prepare("INSERT INTO audit (at, kind, actor, subject, detail) VALUES (?, ?, ?, ?, ?)").run(Date.now(), "device-auth", "device_old", "host_old", "retired-bearer-secret");
+  db.prepare("INSERT INTO audit (at, kind, actor, subject, detail) VALUES (?, ?, ?, ?, ?)").run(Date.now(), "update-activated", "admin", "release.apk", "release-audit-kept");
+  db.prepare(`INSERT INTO update_releases (
+    version_code,version_name,artifact,sha256,size_bytes,manifest_sha256,manifest_text,file_url,expires_at,activated_at,deactivated_at,actor
+  ) VALUES (42,'0.4.2','release.apk','abc123',7,'manifest-hash',?,'https://updates.example/v1/updates/apk/release.apk',9999999999999,123456789,NULL,'admin')`).run(manifest);
+  const ledger = db.prepare("SELECT * FROM update_releases").all();
+  db.close();
+  return ledger;
+}
 
-    // Send relay/hello
-    phoneWs.send(JSON.stringify({
-      t: "relay/hello",
-      v: "mobile/v1",
-      sessionToken: sessionData.sessionToken,
-      hostId,
-      deviceId,
-      bindingId: "b_test_link",
-      proof: { alg: "Ed25519", sig: relaySig },
-    }));
-
-    // Expect:
-    // a) phone receives relay/hello_ok
-    // b) uplink receives link/open
-    const [relayHelloOk, linkOpen] = await Promise.all([
-      new Promise((resolve) => {
-        phoneWs.on("message", (raw) => {
-          const frame = JSON.parse(raw.toString());
-          if (frame.t === "relay/hello_ok") resolve(frame);
-        });
-      }),
-      new Promise((resolve) => {
-        uplinkWs.on("message", (raw) => {
-          const frame = JSON.parse(raw.toString());
-          if (frame.t === "link/open") resolve(frame);
-        });
-      }),
-    ]);
-
-    assert.equal(relayHelloOk.t, "relay/hello_ok");
-    assert.equal(relayHelloOk.route.hostId, hostId);
-    assert.ok(relayHelloOk.route.linkId);
-
-    assert.equal(linkOpen.t, "link/open");
-    assert.equal(linkOpen.linkId, relayHelloOk.route.linkId);
-    assert.equal(linkOpen.bindingId, "b_test_link");
-
-    // 8. Bi-directional relay frames
-    // Uplink sends challenge for linkId -> phone receives it
-    uplinkWs.send(JSON.stringify({
-      t: "link/frame",
-      linkId: linkOpen.linkId,
-      frame: { t: "challenge", nonce: "test-nonce", hostId },
-    }));
-
-    const phoneReceivedChallenge = await new Promise((resolve) => {
-      phoneWs.on("message", (raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.t === "challenge") resolve(frame);
+function request(url, { method = "GET", headers = {}, body } = {}) {
+  const transport = url.startsWith("https:") ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = transport.request(url, { method, headers, rejectUnauthorized: false, agent: false }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve({ status: res.statusCode, json: () => text ? JSON.parse(text) : {}, text });
       });
+      res.on("error", reject);
     });
-    assert.equal(phoneReceivedChallenge.t, "challenge");
-    assert.equal(phoneReceivedChallenge.nonce, "test-nonce");
-
-    // Phone sends req -> uplink receives link/frame
-    phoneWs.send(JSON.stringify({
-      t: "req",
-      id: "req_1",
-      method: "session/list",
-      args: {},
-    }));
-
-    const uplinkReceivedReq = await new Promise((resolve) => {
-      uplinkWs.on("message", (raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.t === "link/frame" && frame.frame?.t === "req") resolve(frame);
-      });
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      reject(new Error("retired WebSocket unexpectedly accepted"));
     });
-    assert.equal(uplinkReceivedReq.linkId, linkOpen.linkId);
-    assert.equal(uplinkReceivedReq.frame.method, "session/list");
-
-    // 9. Revocation via admin HTTP (R6-gw) — must close live link AND refuse reconnect
-    const revokeRes = await requestHttp(`http://127.0.0.1:${adminPort}/admin/revoke-binding`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify({ bindingId: "b_test_link" }),
-    });
-    assert.equal(revokeRes.status, 200);
-    assert.equal((await revokeRes.json()).ok, true);
-
-    const phoneClosedCode = await new Promise((resolve) => {
-      phoneWs.on("close", (code) => resolve(code));
-    });
-    assert.equal(phoneClosedCode, 4001);
-
-    const phoneWs2 = new WebSocket(`${wsBaseUrl}/v1/connect`, { rejectUnauthorized: false });
-    const relayChallenge2 = await new Promise((resolve) => {
-      phoneWs2.on("message", (raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.t === "relay/challenge") resolve(frame);
-      });
-    });
-    const relayContext2 = relayProofContext(relayChallenge2.nonce, server.gatewayId, hostId, deviceId, "b_test_link");
-    const relaySig2 = await signText(deviceKey.privateKey, relayContext2);
-    phoneWs2.send(JSON.stringify({
-      t: "relay/hello",
-      v: "mobile/v1",
-      sessionToken: sessionData.sessionToken,
-      hostId,
-      deviceId,
-      bindingId: "b_test_link",
-      proof: { alg: "Ed25519", sig: relaySig2 },
-    }));
-    const reconnectCode = await new Promise((resolve) => {
-      phoneWs2.on("close", (code) => resolve(code));
-    });
-    assert.equal(reconnectCode, 4001);
-
-    // Cleanup
-    phoneWs.close();
-    uplinkWs.close();
-  } finally {
-    await server.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("gateway server: R8-gw (gateway restart recovery) & R9 (host reconnect without re-pairing)", async () => {
-  const dir = createTempDir();
-  let server = new GatewayServer({
-    port: 0,
-    dataDir: dir,
+    req.on("error", reject);
+    req.setTimeout(5000, () => req.destroy(new Error("request timed out")));
+    req.end(body);
   });
+}
 
-  let started = await server.start();
-  let port = started.port;
-  let spkiFingerprint = started.spkiFingerprint;
-  let baseUrl = `https://127.0.0.1:${port}`;
-  let wsBaseUrl = `wss://127.0.0.1:${port}`;
+async function startServer(t, config) {
+  const server = new GatewayServer({ port: 0, adminPort: 0, host: "127.0.0.1", ...config });
+  t.after(() => server.close());
+  const info = await server.start();
+  return { server, info, base: `https://127.0.0.1:${info.port}`, admin: `http://127.0.0.1:${info.adminPort}` };
+}
 
+test("distribution-only database has no identity, enrollment or session tables", () => {
+  const db = new GatewayDb(":memory:");
   try {
-    const deviceKey = await generateEd25519Identity();
-    const devicePubKeyB64 = b64urlEncode(deviceKey.publicKey);
-    const deviceId = await deriveDeviceId(deviceKey.publicKey);
-
-    // Initial auth
-    const c1 = await (await requestHttps(`${baseUrl}/v1/auth/challenge?deviceId=${deviceId}`)).json();
-    const sig1 = await signText(deviceKey.privateKey, gatewayAuthContext(c1.nonce, deviceId, server.gatewayId));
-    const s1 = await (await requestHttps(`${baseUrl}/v1/auth/session`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        deviceId,
-        nonce: c1.nonce,
-        sig: sig1,
-        devicePubKey: devicePubKeyB64,
-      }),
-    })).json();
-
-    const hostId = "h_host_1";
-    let uplinkWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
-    await new Promise((res) => uplinkWs.on("open", res));
-
-    uplinkWs.send(JSON.stringify(enrollHello(server, {
-      hostId,
-      hostName: "Desktop 1",
-      platform: "win32",
-      hostPubKey: "hostpub-1",
-    })));
-
-    uplinkWs.on("message", (raw) => {
-      const f = JSON.parse(raw.toString());
-      if (f.t === "auth/sync" && f.op === "req") {
-        uplinkWs.send(JSON.stringify({
-          t: "auth/sync",
-          op: "res",
-          hostId,
-          authEpoch: 1,
-          bindings: [{
-            bindingId: "b_bound_1",
-            deviceId,
-            devicePubKey: devicePubKeyB64,
-            role: "operator",
-            authEpoch: 1,
-          }],
-        }));
-      }
-    });
-
-    await new Promise((r) => setTimeout(r, 60));
-
-    // Confirm host is online
-    let list1 = await (await requestHttps(`${baseUrl}/v1/hosts`, {
-      headers: { Authorization: `Bearer ${s1.sessionToken}` },
-    })).json();
-    assert.equal(list1.items.length, 1);
-    assert.equal(list1.items[0].online, true);
-
-    // --- Test Host Reconnect (R9:免重扫) ---
-    // Host restarts and reconnects
-    uplinkWs.close();
-    await new Promise((r) => setTimeout(r, 60));
-
-    // While disconnected, host is reported offline
-    let listOffline = await (await requestHttps(`${baseUrl}/v1/hosts`, {
-      headers: { Authorization: `Bearer ${s1.sessionToken}` },
-    })).json();
-    assert.equal(listOffline.items[0].online, false);
-
-    // Host comes back online (new socket)
-    uplinkWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
-    await new Promise((res) => uplinkWs.on("open", res));
-    uplinkWs.send(JSON.stringify({
-      t: "uplink/hello",
-      workerCredential: server.workerCredential,
-      hostId,
-      hostName: "Desktop 1",
-      platform: "win32",
-      hostPubKey: "hostpub-1",
-    }));
-    uplinkWs.on("message", (raw) => {
-      const f = JSON.parse(raw.toString());
-      if (f.t === "auth/sync" && f.op === "req") {
-        uplinkWs.send(JSON.stringify({
-          t: "auth/sync",
-          op: "res",
-          hostId,
-          authEpoch: 1,
-          bindings: [{
-            bindingId: "b_bound_1",
-            deviceId,
-            devicePubKey: devicePubKeyB64,
-            role: "operator",
-            authEpoch: 1,
-          }],
-        }));
-      }
-    });
-    await new Promise((r) => setTimeout(r, 60));
-
-    // Verify host is online again without phone re-scanning
-    let listOnlineAgain = await (await requestHttps(`${baseUrl}/v1/hosts`, {
-      headers: { Authorization: `Bearer ${s1.sessionToken}` },
-    })).json();
-    assert.equal(listOnlineAgain.items[0].online, true);
-    assert.equal(listOnlineAgain.items[0].bindingId, "b_bound_1");
-
-    // --- Test Gateway Process Restart (R8-gw) ---
-    // Shut down gateway
-    uplinkWs.close();
-    await server.close();
-
-    // Reopen Gateway with same dataDir (SQLite persists bindings & cert)
-    server = new GatewayServer({
-      port: 0,
-      dataDir: dir,
-    });
-    started = await server.start();
-    port = started.port;
-    assert.equal(started.spkiFingerprint, spkiFingerprint); // Same SPKI pin preserved
-    baseUrl = `https://127.0.0.1:${port}`;
-    wsBaseUrl = `wss://127.0.0.1:${port}`;
-
-    // Phone token is still valid across gateway restart
-    const listAfterGwRestart = await (await requestHttps(`${baseUrl}/v1/hosts`, {
-      headers: { Authorization: `Bearer ${s1.sessionToken}` },
-    })).json();
-    assert.equal(listAfterGwRestart.items.length, 1);
-    assert.equal(listAfterGwRestart.items[0].online, false); // Host hasn't reconnected yet
-
-    // Host reconnects to newly started gateway
-    uplinkWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
-    await new Promise((res) => uplinkWs.on("open", res));
-    uplinkWs.send(JSON.stringify({
-      t: "uplink/hello",
-      workerCredential: server.workerCredential,
-      hostId,
-      hostName: "Desktop 1",
-      platform: "win32",
-      hostPubKey: "hostpub-1",
-    }));
-    uplinkWs.on("message", (raw) => {
-      const f = JSON.parse(raw.toString());
-      if (f.t === "auth/sync" && f.op === "req") {
-        uplinkWs.send(JSON.stringify({
-          t: "auth/sync",
-          op: "res",
-          hostId,
-          authEpoch: 1,
-          bindings: [{
-            bindingId: "b_bound_1",
-            deviceId,
-            devicePubKey: devicePubKeyB64,
-            role: "operator",
-            authEpoch: 1,
-          }],
-        }));
-      }
-    });
-    await new Promise((r) => setTimeout(r, 60));
-
-    // Check host is online again
-    const listFinal = await (await requestHttps(`${baseUrl}/v1/hosts`, {
-      headers: { Authorization: `Bearer ${s1.sessionToken}` },
-    })).json();
-    assert.equal(listFinal.items[0].online, true);
-    assert.equal(server.db.listHostsForDevice(deviceId).length, 1);
-
-    uplinkWs.close();
-  } finally {
-    await server.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+    assert.deepEqual(tables(db.db), ["audit", "gateway_meta", "update_releases"]);
+    const id = db.getGatewayId();
+    assert.match(id, /^gw_[a-f0-9]{16}$/);
+    assert.equal(db.getGatewayId(), id);
+    assert.equal(db.db.prepare("SELECT value FROM gateway_meta WHERE key='distribution_schema'").get().value, "1");
+  } finally { db.close(); }
 });
 
-test("gateway security: admin is loopback+token, uplink needs worker credential, pubkey cannot rotate", async () => {
-  const dir = createTempDir();
-  const server = new GatewayServer({
-    port: 0,
-    dataDir: dir,
+test("legacy migration drops secrets transactionally and preserves releases, artifacts and operator identity across reopen", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gateway-distribution-"));
+  const dbPath = join(dir, "gateway.sqlite");
+  const ledger = legacyFixture(dbPath);
+  const updatesDir = join(dir, "updates");
+  mkdirSync(updatesDir);
+  writeFileSync(join(updatesDir, "release.apk"), "apkdata");
+  writeFileSync(join(updatesDir, "manifest.json"), manifest);
+  const token = await loadOrCreateAdminToken(dir);
+  const tls = await getOrCreateGatewayTls(dir);
+  writeFileSync(join(dir, "worker.credential"), "retired-worker-secret");
+  writeFileSync(join(dir, "worker.credential.tmp"), "retired-worker-temp-secret");
+  const cert = readFileSync(join(dir, "gateway.cert"));
+  const key = readFileSync(join(dir, "gateway.key"));
+  const server = new GatewayServer({ port: 0, adminPort: 0, host: "127.0.0.1", dataDir: dir });
+  t.after(async () => {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
   });
-  const started = await server.start();
-  const baseUrl = `https://127.0.0.1:${started.port}`;
-  const wsBaseUrl = `wss://127.0.0.1:${started.port}`;
+  const info = await server.start();
+  const base = `https://127.0.0.1:${info.port}`;
+  const admin = `http://127.0.0.1:${info.adminPort}`;
+  assert.equal(info.gatewayId, "gw_existing");
+  assert.equal(info.adminToken, token.value);
+  assert.equal(info.spkiFingerprint, tls.spkiFingerprint);
+  assert.equal("workerCredential" in info, false);
+  assert.deepEqual(tables(server.db.db), ["audit", "gateway_meta", "update_releases"]);
+  assert.deepEqual(server.db.db.prepare("SELECT * FROM update_releases").all(), ledger);
+  assert.deepEqual(server.db.listAudit().map((a) => a.kind), ["update-activated"]);
+  assert.deepEqual(server.db.db.prepare("SELECT key FROM gateway_meta ORDER BY key").all().map((r) => r.key), ["distribution_schema", "gateway_id"]);
+  for (const name of ["worker.credential", "worker.credential.tmp"]) assert.equal(existsSync(join(dir, name)), false);
+  assert.deepEqual(readFileSync(join(dir, "gateway.cert")), cert);
+  assert.deepEqual(readFileSync(join(dir, "gateway.key")), key);
+  assert.equal(readFileSync(join(dir, "admin.token"), "utf8").trim(), token.value);
+  assert.equal(readFileSync(join(updatesDir, "manifest.json"), "utf8"), manifest);
+  assert.equal(readFileSync(join(updatesDir, "release.apk"), "utf8"), "apkdata");
+  assert.deepEqual((await request(base + "/health")).json(), { status: "ok", gatewayId: "gw_existing", service: "apk-distribution", updatesEnabled: true });
+  const status = await request(admin + "/admin/status", { headers: { Authorization: `Bearer ${token.value}` } });
+  assert.equal(status.status, 200);
+  assert.equal(status.json().latestRelease.manifestText, manifest);
+  for (const field of ["uplinks", "links", "hosts", "devices", "workerCredential"]) assert.equal(field in status.json(), false);
+  const reopened = new GatewayDb(dbPath);
   try {
-    const publicAdmin = await requestHttps(`${baseUrl}/admin/join-code`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    assert.equal(publicAdmin.status, 404);
-
-    const noToken = await requestHttp(`http://127.0.0.1:${started.adminPort}/admin/status`);
-    assert.equal(noToken.status, 401);
-
-    const withToken = await requestHttp(`http://127.0.0.1:${started.adminPort}/admin/status`, {
-      headers: { Authorization: `Bearer ${started.adminToken}` },
-    });
-    assert.equal(withToken.status, 200);
-    assert.equal((await withToken.json()).gatewayId, server.gatewayId);
-
-    const audit = await requestHttp(`http://127.0.0.1:${started.adminPort}/admin/audit`, {
-      headers: { Authorization: `Bearer ${started.adminToken}` },
-    });
-    assert.equal(audit.status, 200);
-
-    const badUplink = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
-    await new Promise((res) => badUplink.on("open", res));
-    badUplink.send(JSON.stringify({
-      t: "uplink/hello",
-      workerCredential: "wrong",
-      hostId: "h_evil",
-      hostName: "evil",
-      platform: "linux",
-      hostPubKey: "pk",
-    }));
-    const badCode = await new Promise((resolve) => badUplink.on("close", (code) => resolve(code)));
-    assert.equal(badCode, 4003);
-
-    const hostWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
-    await new Promise((res) => hostWs.on("open", res));
-    hostWs.send(JSON.stringify(enrollHello(server, {
-      hostId: "h_real",
-      hostName: "real",
-      platform: "linux",
-      hostPubKey: "pk-real",
-    })));
-    await new Promise((resolve) => {
-      hostWs.on("message", (raw) => {
-        if (JSON.parse(raw.toString()).t === "uplink/hello_ok") resolve(undefined);
-      });
-    });
-    hostWs.close();
-    await new Promise((r) => setTimeout(r, 40));
-
-    const rotateWs = new WebSocket(`${wsBaseUrl}/v1/uplink`, { rejectUnauthorized: false });
-    await new Promise((res) => rotateWs.on("open", res));
-    rotateWs.send(JSON.stringify({
-      t: "uplink/hello",
-      workerCredential: server.workerCredential,
-      hostId: "h_real",
-      hostName: "real",
-      platform: "linux",
-      hostPubKey: "pk-other",
-    }));
-    const rotateCode = await new Promise((resolve) => rotateWs.on("close", (code) => resolve(code)));
-    assert.equal(rotateCode, 4003);
-  } finally {
-    await server.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+    assert.equal(reopened.getGatewayId(), "gw_existing");
+    assert.deepEqual(reopened.db.prepare("SELECT * FROM update_releases").all(), ledger);
+    assert.equal(reopened.listAudit().length, 1);
+    assert.deepEqual(tables(reopened.db), ["audit", "gateway_meta", "update_releases"]);
+  } finally { reopened.close(); }
+  assert.equal((await getOrCreateGatewayTls(dir)).spkiFingerprint, tls.spkiFingerprint);
+  assert.equal((await loadOrCreateAdminToken(dir)).value, token.value);
 });
 
+test("a failing migration rolls back dropped tables, release data and schema marker", (t) => {
+  const path = join(temp(t), "gateway.sqlite");
+  const ledger = legacyFixture(path);
+  const before = new DatabaseSync(path);
+  before.exec("CREATE TRIGGER migration_failure BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'fixture-migration-abort'); END;");
+  before.close();
+  assert.throws(() => new GatewayDb(path), /fixture-migration-abort/);
+  const after = new DatabaseSync(path);
+  try {
+    for (const name of legacyTables) {
+      assert.ok(tables(after).includes(name));
+      assert.equal(after.prepare(`SELECT count(*) AS n FROM ${name}`).get().n, 1);
+    }
+    assert.deepEqual(after.prepare("SELECT * FROM update_releases").all(), ledger);
+    assert.equal(after.prepare("SELECT count(*) AS n FROM audit").get().n, 2);
+    assert.equal(after.prepare("SELECT value FROM gateway_meta WHERE key='distribution_schema'").get(), undefined);
+    assert.equal(after.prepare("SELECT value FROM gateway_meta WHERE key='retired_key'").get().value, "retired-secret");
+    after.exec("DROP TRIGGER migration_failure");
+  } finally { after.close(); }
+  const retried = new GatewayDb(path);
+  try { assert.deepEqual(tables(retried.db), ["audit", "gateway_meta", "update_releases"]); }
+  finally { retried.close(); }
+});
+
+test("legacy worker cleanup is idempotent and limited to fixed root entries", async (t) => {
+  const dir = temp(t);
+  mkdirSync(join(dir, "updates"));
+  writeFileSync(join(dir, "updates", "worker.credential"), "artifact-kept");
+  writeFileSync(join(dir, "worker.credential.backup"), "unrelated-kept");
+  writeFileSync(join(dir, "worker.credential"), "retired");
+  writeFileSync(join(dir, "worker.credential.tmp"), "retired-tmp");
+  await removeLegacyWorkerCredential(dir);
+  await removeLegacyWorkerCredential(dir);
+  assert.equal(readFileSync(join(dir, "updates", "worker.credential"), "utf8"), "artifact-kept");
+  assert.equal(readFileSync(join(dir, "worker.credential.backup"), "utf8"), "unrelated-kept");
+  mkdirSync(join(dir, "worker.credential"));
+  writeFileSync(join(dir, "worker.credential", "keep"), "directory-kept");
+  await assert.rejects(removeLegacyWorkerCredential(dir), /legacy-worker-credential-not-file/);
+  assert.equal(readFileSync(join(dir, "worker.credential", "keep"), "utf8"), "directory-kept");
+});
+
+test("legacy worker cleanup unlinks symlinks without touching their target", async (t) => {
+  const dir = temp(t);
+  const external = join(temp(t), "keep-secret");
+  writeFileSync(external, "target-kept");
+  try { symlinkSync(external, join(dir, "worker.credential"), "file"); }
+  catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") return t.skip("file symlink privilege unavailable");
+    throw error;
+  }
+  assert.equal(lstatSync(join(dir, "worker.credential")).isSymbolicLink(), true);
+  await removeLegacyWorkerCredential(dir);
+  assert.equal(existsSync(join(dir, "worker.credential")), false);
+  assert.equal(readFileSync(external, "utf8"), "target-kept");
+});
+
+test("retired HTTP and WebSocket routes fail closed and cannot create auth state", async (t) => {
+  const { server, base, admin, info } = await startServer(t, { dataDir: ":memory:", adminToken: "test-admin-token", tls: await getOrCreateGatewayTls(temp(t)) });
+  for (const [path, method] of [
+    ["/v1/auth/challenge", "GET"], ["/v1/auth/session", "POST"],
+    ["/v1/hosts", "GET"], ["/v1/join", "POST"],
+    ["/v1/uplink", "GET"], ["/v1/connect", "GET"],
+  ]) {
+    for (const headers of [{}, { Authorization: "Bearer retired-device-token", "X-Worker-Credential": "retired-worker" }]) {
+      const res = await request(base + path, { method, headers, body: method === "POST" ? "{}" : undefined });
+      assert.equal(res.status, 404, path);
+      assert.equal(res.json().error, "not-found");
+    }
+  }
+  for (const path of ["/v1/uplink", "/v1/connect", "/health", "/v1/updates/apk/manifest"]) {
+    const res = await request(base + path, { headers: {
+      Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+    } });
+    assert.equal(res.status, 404, `upgrade ${path}`);
+  }
+  const auth = { Authorization: `Bearer ${info.adminToken}` };
+  for (const path of ["/admin/join-code", "/admin/revoke-binding", "/admin/revoke-device", "/admin/revoke-host"]) {
+    assert.equal((await request(admin + path, { method: "POST", headers: auth, body: "{}" })).status, 404, path);
+    assert.equal((await request(base + path, { method: "POST", headers: auth, body: "{}" })).status, 404, `public ${path}`);
+  }
+  for (const headers of [{}, { Authorization: "Bearer wrong-token" }]) {
+    assert.equal((await request(admin + "/admin/status", { headers })).status, 401);
+    assert.equal((await request(admin + "/admin/audit", { headers })).status, 401);
+  }
+  assert.deepEqual((await request(base + "/health")).json(), { status: "ok", gatewayId: info.gatewayId, service: "apk-distribution", updatesEnabled: false });
+  assert.deepEqual(tables(server.db.db), ["audit", "gateway_meta", "update_releases"]);
+  assert.equal(server.db.listAudit().length, 0);
+  assert.equal((await request(admin + "/admin/audit", { headers: auth })).status, 200);
+});
+
+test("CLI status/help expose distribution only and retired commands never open a DB", (t) => {
+  const dir = temp(t);
+  const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+  const invoke = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", timeout: 15000 });
+  const help = invoke("--help");
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /APK distribution/);
+  assert.doesNotMatch(help.stdout, /join-code|revoke|worker|relay|uplink/);
+  for (const args of [["join-code"], ["revoke"], ["revoke-device", "device_old"], ["revoke-host", "host_old"], ["rotate-worker-credential"], ["start", "--worker-credential", "old-secret"]]) {
+    const dataDir = join(dir, "must-not-open");
+    const result = invoke(...args, "--data-dir", dataDir);
+    assert.notEqual(result.status, 0, args.join(" "));
+    assert.equal(existsSync(dataDir), false, args.join(" "));
+  }
+  const dbPath = join(dir, "gateway.sqlite");
+  legacyFixture(dbPath);
+  const status = invoke("status", "--data-dir", dir);
+  assert.equal(status.status, 0, status.stderr);
+  const body = JSON.parse(status.stdout);
+  assert.equal(body.gatewayId, "gw_existing");
+  assert.equal(body.service, "apk-distribution");
+  assert.equal(body.latestRelease.manifestText, manifest);
+  assert.doesNotMatch(status.stdout, /uplinks|links|host_old|device_old|retired-/);
+  const audit = invoke("audit", "--data-dir", dir, "--kind", "update-activated");
+  assert.equal(audit.status, 0, audit.stderr);
+  assert.match(audit.stdout, /release-audit-kept/);
+  assert.doesNotMatch(audit.stdout, /retired-/);
+});

@@ -73,7 +73,7 @@ export declare class OwnerEventClient {
     private handleMessage;
     private handleClose;
     private scheduleReconnect;
-    /** Answer one forwarded event. HTTP ok only means the Gateway received the frame. */
+    /** Answer one forwarded event. HTTP ok only means the Host received the frame. */
     respond(eventId: string, outcome: RemoteEventOutcome): Promise<{
         ok: boolean;
         error?: unknown;

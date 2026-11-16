@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { AccessibilityInfo, ActivityIndicator, Animated, AppState, Easing, Pressable, Text, View } from "react-native";
+import { AccessibilityInfo, ActivityIndicator, Animated, AppState, Easing, Pressable, Text, TextInput, View } from "react-native";
 
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { useTheme } from "../theme/ThemeProvider.tsx";
-import { Card, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, Card, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { describeUpdateStatus, formatUpdateBytes, updateActionKind, updateActionLabel, updateBusy, updateProgress } from "./logic.ts";
 
@@ -11,6 +11,11 @@ import { describeUpdateStatus, formatUpdateBytes, updateActionKind, updateAction
 export function AppUpdateCard() {
   const colors = useCodexColors();
   const { settings } = useTheme();
+  const source = useAppStore((state) => state.updateSource);
+  const saveSource = useAppStore((state) => state.setUpdateSource);
+  const [editingSource, setEditingSource] = useState(false);
+  const [origin, setOrigin] = useState("");
+  const [spki, setSpki] = useState("");
   const status = useAppStore((state) => state.updateStatus);
   const check = useAppStore((state) => state.checkForUpdate);
   const download = useAppStore((state) => state.downloadAndInstallUpdate);
@@ -71,6 +76,16 @@ export function AppUpdateCard() {
       <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: status.kind === "failed" ? colors.danger : colors.textSecondary })}>
         {describeUpdateStatus(status)}
       </Text>
+      <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>应用更新源独立于电脑配对。安装包会校验证书指纹、发布签名和文件完整性。</Text>
+      <ActionButton label={editingSource ? "取消编辑" : "配置应用更新源"} disabled={busy} onPress={() => {
+        if (!editingSource) { setOrigin(source?.origin ?? ""); setSpki(source?.spki ?? ""); }
+        setEditingSource(!editingSource);
+      }} />
+      {editingSource ? <View style={{ gap: metrics.space.sm }}>
+        <TextInput accessibilityLabel="应用更新源 HTTPS 地址" placeholder="https://updates.example.com" value={origin} onChangeText={setOrigin} autoCapitalize="none" autoCorrect={false} style={{ color: colors.text, borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: metrics.space.md }} />
+        <TextInput accessibilityLabel="更新源证书指纹" placeholder="43 位 SPKI base64url 指纹" value={spki} onChangeText={setSpki} autoCapitalize="none" autoCorrect={false} style={{ color: colors.text, borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: metrics.space.md }} />
+        <ActionButton label="保存应用更新源" disabled={busy} onPress={() => { void saveSource({ origin, spki }).then((saved) => { if (saved) setEditingSource(false); }); }} />
+      </View> : null}
       {moving ? (
         <View style={{ gap: metrics.space.sm }}>
           <View

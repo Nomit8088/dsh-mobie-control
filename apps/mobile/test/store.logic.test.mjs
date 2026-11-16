@@ -78,17 +78,17 @@ function questionFrame(overrides = {}) {
 test("checkPairingRaw rejects http/https and foreign schemes", () => {
   assert.equal(checkPairingRaw("https://evil.example/pair").ok, false);
   assert.equal(checkPairingRaw("http://192.168.1.8:3780/").ok, false);
-  assert.equal(checkPairingRaw("dshmobilex://pair/v1?v=mobile%2Fv1").ok, false);
+  assert.equal(checkPairingRaw("dshmobilex://pair/v2?v=mobile%2Fv1").ok, false);
   assert.equal(checkPairingRaw("   ").ok, false);
-  const long = "dshmobile://pair/v1?" + "a".repeat(3000);
+  const long = "dshmobile://pair/v2?" + "a".repeat(3000);
   const longResult = checkPairingRaw(long);
   assert.equal(longResult.ok, false);
   assert.match(longResult.title, /过长/);
-  assert.equal(checkPairingRaw("dshmobile://pair/v1?v=mobile%2Fv1").ok, true);
+  assert.equal(checkPairingRaw("dshmobile://pair/v2?v=mobile%2Fv1").ok, true);
 });
 
 test("checkPairingRaw rejects embedded whitespace", () => {
-  const result = checkPairingRaw("dshmobile://pair/v1?u=wss://a b");
+  const result = checkPairingRaw("dshmobile://pair/v2?u=wss://a b");
   assert.equal(result.ok, false);
   assert.match(result.title, /空白/);
 });
@@ -102,12 +102,12 @@ test("normalizePairCode accepts Crockford with separators", () => {
 });
 
 test("validateManualPairing enforces wss and field formats", () => {
-  const bad = validateManualPairing({ wsUrl: "http://192.168.1.8:3780/mobile/v1", pairCode: "K7Q2-M4XZ" });
+  const bad = validateManualPairing({ wsUrl: "http://192.168.1.8:3780/mobile/v2", pairCode: "K7Q2-M4XZ" });
   assert.match(bad.wsUrl, /wss/);
-  const bad2 = validateManualPairing({ wsUrl: "ws://192.168.1.8:3780/mobile/v1", pairCode: "K7Q2-M4XZ" });
+  const bad2 = validateManualPairing({ wsUrl: "ws://192.168.1.8:3780/mobile/v2", pairCode: "K7Q2-M4XZ" });
   assert.match(bad2.wsUrl, /加密|wss/);
   const bad3 = validateManualPairing({
-    wsUrl: "wss://192.168.1.8:3780/mobile/v1",
+    wsUrl: "wss://192.168.1.8:3780/mobile/v2",
     pairCode: "k7q2-m4xz",
     hostId: "not-a-host",
     hostPubKey: "short",
@@ -117,7 +117,7 @@ test("validateManualPairing enforces wss and field formats", () => {
   assert.ok(bad3.hostPubKey);
   assert.ok(bad3.tlsFp);
   const good = validateManualPairing({
-    wsUrl: "wss://192.168.1.8:3780/mobile/v1",
+    wsUrl: "wss://192.168.1.8:3780/mobile/v2",
     pairCode: "K7Q2-M4XZ",
     hostId: HOST_ID,
     hostPubKey: FP,
@@ -132,7 +132,7 @@ test("isPairingPayloadExpired compares against clock", () => {
 });
 
 test("redactSensitive hides pairing URIs and codes", () => {
-  const text = redactSensitive("failed for dshmobile://pair/v1?c=K7Q2-M4XZ and code K7Q2-M4XZ");
+  const text = redactSensitive("failed for dshmobile://pair/v2?c=K7Q2-M4XZ and code K7Q2-M4XZ");
   assert.ok(!text.includes("dshmobile://"));
   assert.ok(!text.includes("K7Q2-M4XZ"));
 });
@@ -157,7 +157,7 @@ test("describePairingError maps pin mismatch, code, rate limit and network error
   const parseFail = describePairingError(new TypeError("pairing URI missing field hk"));
   assert.match(parseFail.title, /缺少必要字段/);
 
-  const leaky = describePairingError(new TypeError("pairing URI must use the dshmobile:// scheme for dshmobile://pair/v1?c=ABCD-EFGH"));
+  const leaky = describePairingError(new TypeError("pairing URI must use the dshmobile:// scheme for dshmobile://pair/v2?c=ABCD-EFGH"));
   assert.ok(!leaky.hint.includes("ABCD-EFGH"));
 });
 

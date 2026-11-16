@@ -30,7 +30,7 @@ test("fresh Expo manifest declares system speech audio permission without an ima
   assert.ok(expo.android.permissions.includes(audio));
   const picker = expo.plugins.find(plugin => Array.isArray(plugin) && plugin[0] === "expo-image-picker");
   assert.match(picker[1].microphonePermission, /语音.*草稿/);
-  assert.equal(expo.plugins.at(-1), "./plugins/withSpeechPermission.js");
+  assert.ok(expo.plugins.indexOf("./plugins/withSpeechPermission.js") > expo.plugins.indexOf(picker));
   const output = await runManifestMods(base()); assertAudio(output);
 });
 

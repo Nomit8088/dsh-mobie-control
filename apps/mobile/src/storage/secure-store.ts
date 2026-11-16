@@ -152,32 +152,41 @@ async function deleteChunkLayout(physical: string, manifest: ChunkManifest): Pro
 }
 
 /** Read the manifest of the currently committed chunked layout, if any. */
-async function readCommittedManifest(physical: string): Promise<ChunkManifest | null> {
+async function readCommittedManifest(physical: string, strict = false): Promise<ChunkManifest | null> {
   const raw = await SecureStore.getItemAsync(physical);
   if (raw === null || !raw.startsWith("{") || !raw.includes("__dsh_chunks")) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    return isChunkManifest(parsed) ? parsed : null;
-  } catch {
-    return null;
+    if (isChunkManifest(parsed)) return parsed;
+  } catch (error) {
+    if (strict) throw error;
   }
+  if (strict) throw new Error("SecureStore chunk manifest is corrupt");
+  return null;
 }
 
-async function readValue(physical: string): Promise<string | null> {
+async function readValue(physical: string, strict = false): Promise<string | null> {
   const raw = await SecureStore.getItemAsync(physical);
   if (raw === null) return null;
   if (raw.startsWith("{") && raw.includes("__dsh_chunks")) {
     let manifest: unknown;
     try {
       manifest = JSON.parse(raw);
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return raw;
     }
-    if (!isChunkManifest(manifest)) return raw;
+    if (!isChunkManifest(manifest)) {
+      if (strict) throw new Error("SecureStore chunk manifest is corrupt");
+      return raw;
+    }
     let assembled = "";
     for (let index = 0; index < manifest.__dsh_chunks; index += 1) {
       const chunk = await SecureStore.getItemAsync(chunkKeyFor(physical, manifest, index));
-      if (chunk === null) return null;
+      if (chunk === null) {
+        if (strict) throw new Error("SecureStore committed chunk is missing");
+        return null;
+      }
       assembled += chunk;
     }
     return assembled;
@@ -201,8 +210,8 @@ async function dropSupersededChunks(physical: string, manifest: ChunkManifest): 
  * partially written generation back and re-throws, so the caller sees the error
  * while the old binding stays readable (A11).
  */
-async function writeValue(physical: string, value: string): Promise<void> {
-  const previous = await readCommittedManifest(physical).catch(() => null);
+async function writeValue(physical: string, value: string, strict = false): Promise<void> {
+  const previous = await readCommittedManifest(physical, strict).catch((error: unknown) => { if (strict) throw error; return null; });
   if (utf8ByteLength(value) <= SINGLE_VALUE_MAX_BYTES) {
     // Single-key path unchanged: the base key is the whole value and its write is
     // the commit point.
@@ -230,10 +239,12 @@ async function writeValue(physical: string, value: string): Promise<void> {
 
 /**
  * Creates an Android KeyValueStore namespaced under `prefix`.
- * Every operation is async and failures are surfaced (the bootstrap turns them
- * into an app boot error) instead of being silently swallowed.
+ * UI callers retain tolerant index reads. `strict` is reserved for migrations:
+ * index I/O/corruption and incomplete committed chunks abort startup instead of
+ * allowing a purge to report success while old authority remains on disk.
  */
-export function createSecureStore(prefix = ""): KeyValueStore {
+export function createSecureStore(prefix = "", options: { strict?: boolean } = {}): KeyValueStore {
+  const strict = options.strict === true;
   const indexPhysical = physicalKey(prefix + INDEX_LOGICAL_SUFFIX);
   const physicalFor = (key: string): string => physicalKey(prefix + key);
 
@@ -242,9 +253,13 @@ export function createSecureStore(prefix = ""): KeyValueStore {
       const raw = await SecureStore.getItemAsync(indexPhysical);
       if (raw === null) return [];
       const parsed: unknown = JSON.parse(raw);
+      if (strict && (!Array.isArray(parsed) || parsed.some((item: unknown) => typeof item !== "string"))) {
+        throw new Error("SecureStore key index is corrupt");
+      }
       if (!Array.isArray(parsed)) return [];
       return parsed.filter((item): item is string => typeof item === "string");
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return [];
     }
   }
@@ -255,25 +270,28 @@ export function createSecureStore(prefix = ""): KeyValueStore {
 
   return {
     async get(key) {
-      return readValue(physicalFor(key));
+      return readValue(physicalFor(key), strict);
     },
     async set(key, value) {
-      await writeValue(physicalFor(key), value);
-      const index = await readIndex();
+      // Migrations must prove the index readable before mutating a value.
+      const before = strict ? await readIndex() : undefined;
+      await writeValue(physicalFor(key), value, strict);
+      const index = before ?? await readIndex();
       if (!index.includes(key)) await writeIndex([...index, key]);
     },
     async delete(key) {
       // Delete the value first: chunk records, then the manifest. A real storage
       // failure is propagated (and the index keeps the key) instead of reporting
       // a success the user could rely on when the secret is still there (A12).
+      const before = strict ? await readIndex() : undefined;
       const physical = physicalFor(key);
-      const committed = await readCommittedManifest(physical);
+      const committed = await readCommittedManifest(physical, strict);
       if (committed !== null) {
         await deleteChunkLayout(physical, committed);
       } else {
         await deletePhysical(physical);
       }
-      const index = await readIndex();
+      const index = before ?? await readIndex();
       await writeIndex(index.filter((item) => item !== key));
     },
     async keys(filterPrefix) {

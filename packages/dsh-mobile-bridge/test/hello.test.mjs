@@ -15,20 +15,20 @@ async function fixture() {
   const deviceId = await deriveDeviceId(device.publicKey);
   const now = Date.now();
   const data = {
-    version: 1,
+    version: 2,
     host: { hostId: "h_test", hostName: "t", publicKey: b64urlEncode(hostIdentity.publicKey), privateKey: b64urlEncode(hostIdentity.privateKey), createdAt: now },
     tls: { certPem: "c", keyPem: "k", spkiFingerprint: "fp", createdAt: now, hostName: "t" },
     devices: { [deviceId]: { deviceId, publicKey: b64urlEncode(device.publicKey), createdAt: now } },
     bindings: {
-      b1: { bindingId: "b1", deviceId, hostId: "h_test", role: "operator", authEpoch: 2, certificateExpiresAt: now + 100000, authMode: "lan-local", createdAt: now },
+      b1: { bindingId: "b1", deviceId, hostId: "h_test", role: "operator", authEpoch: 2, certificateExpiresAt: now + 100000, authMode: "host-local", createdAt: now },
     },
     pairings: {},
     hostBootCount: 0,
   };
-  const challenge = await createChallenge(hostIdentity, "h_test", "lan", now);
+  const challenge = await createChallenge(hostIdentity, "h_test", "tailnet", now);
   const hello = {
     t: "hello",
-    v: "mobile/v1",
+    v: "mobile/v2",
     nonce: challenge.state.nonce,
     hostId: "h_test",
     deviceId,

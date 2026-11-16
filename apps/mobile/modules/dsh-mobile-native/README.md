@@ -1,10 +1,10 @@
 # dsh-mobile-native（Android 本地 Expo Module）
 
-P2 原生模块：为 DSH Mobile 提供 **pinned TLS/WSS 传输** 与 **私钥不出安全存储的 Ed25519 设备身份**。
+当前原生模块（起源于 P2）：为 DSH Mobile 提供 **pinned TLS/WSS 传输** 与 **私钥不出安全存储的 Ed25519 设备身份**。
 
 依据文档：
 
-- `docs/shared/protocol.md` §2.1（WSS + SPKI 固定，禁止明文降级）、§2.4（只收文本帧）、§2.5（心跳/超时上限由协议层执行）、§3.1（Ed25519 身份与 `deviceId` 派生）、§3.3.4（签名上下文）、§14.1/§14.3（base64url 规范、帧上限）
+- `docs/shared/protocol.md` §2.1（WSS + SPKI 固定，禁止明文降级）、§2.4（只收文本帧）、§2.5（心跳/超时上限由协议层执行）、§3.1（Ed25519 身份与 `deviceId` 派生）、§3.3（V2 签名上下文与握手）、§2（帧预算）；§14 仅为旧版本记录
 - `docs/archive/design/security-v1-draft.md` §5.1（设备密钥存安全存储）、§11（签名在原生、禁 trust-all、pin 失败不降级）、§17（P1 安全状态与残余风险）
 - `docs/archive/reports/p2-spikes.md` §2.4/§2.5（Android Keystore 不支持 Ed25519 的 AOSP 源码结论；软件 Ed25519 + Keystore AES-GCM 包装方案）
 
@@ -139,12 +139,12 @@ RFC 8032 向量验证），若后续需要减包可在 P3 替换并重新跑同�
   `TlsPinMismatchException`（`SSLPeerUnverifiedException` 子类），TLS 握手即中止 —— HTTP 不会发出请求体，
   WSS 不会完成 upgrade，因此不会发送任何设备身份帧。
 - **没有全局 trust-all**：信任库随 pin 而变，所以不存在"全局允许所有证书"的 OkHttpClient；`hostnameVerifier`
-  返回 true 是 protocol §2.1 的明确要求（LAN IP 会变，主机身份由 TLS pin + 主机 Ed25519 `hostPubKey`/`hostProof`
+  返回 true 使用固定公钥身份模型（当前业务端点仍须通过 tailnet 地址校验，主机身份由 TLS pin + 主机 Ed25519 `hostPubKey`/`hostProof`
   双重固定，证书 SAN 不可信），注释中已写明，且证书公钥仍必须等于 pin。
 - 只接受 `https://` / `wss://`；`http://`/`ws://` 直接 `ERR_URL_NOT_SECURE`（产品路径禁止明文）。
 - 响应里回传实际观测到的 `tls.{protocol, cipher, peerSpkiB64}`，配对流程可据此核对 `tlsFp` 并持久化。
 - TLS 版本下限由 OkHttp `MODERN_TLS`（TLS 1.2/1.3）保证。不校验证书有效期/主机名/SAN，也不做 AIA/OCSP：
-  P1 的自签证书只作为 SPKI 承载体。
+  自签证书作为 SPKI 承载体；更新下载使用独立 HTTPS 更新源及 pin。
 
 ## 5. 设备身份设计（protocol §3.1/§3.3.4，security §5.1/§11）
 

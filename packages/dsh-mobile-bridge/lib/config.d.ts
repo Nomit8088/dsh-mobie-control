@@ -21,10 +21,10 @@ import z from "@deepseek-ai/schemastery";
 export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
-     * non-internal IPv4. Not volatile: a wrong value takes the host off the LAN.
+     * local Tailscale IP. Other network addresses are rejected.
      */
     host: z<string, string, "plain">;
-    /** TLS listener port for the phone-facing `mobile/v1` WebSocket. */
+    /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
     port: z<number, number, "volatile-defined">;
     /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
     hostName: z<string, string, "volatile">;
@@ -64,16 +64,6 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     defaultWorkspacePath: z<string, string, "volatile">;
     /** Create `defaultWorkspacePath` when it does not exist. */
     ensureDefaultWorkspace: z<boolean, boolean, "volatile-defined">;
-    /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443). */
-    gatewayUrl: z<string, string, "plain">;
-    /** P3 self-hosted Gateway SPKI pin (base64url). */
-    gatewayPin: z<string, string, "plain">;
-    /** Gateway worker credential. */
-    gatewayWorkerCredential: z<string, string, "plain">;
-    /** One-time host-enroll join code for first Gateway registration. */
-    gatewayEnrollCode: z<string, string, "plain">;
-    /** Enable outbound Gateway uplink connection. */
-    gatewayEnabled: z<boolean, boolean, "defined">;
     /**
      * Register the write-capable device tools (`device_fs_write`). Default false:
      * fail-closed, the read-only tool set is the shipped posture.
@@ -82,10 +72,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
 }>>, Schemastery.ObjectT<NoInfer<{
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
-     * non-internal IPv4. Not volatile: a wrong value takes the host off the LAN.
+     * local Tailscale IP. Other network addresses are rejected.
      */
     host: z<string, string, "plain">;
-    /** TLS listener port for the phone-facing `mobile/v1` WebSocket. */
+    /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
     port: z<number, number, "volatile-defined">;
     /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
     hostName: z<string, string, "volatile">;
@@ -125,16 +115,6 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     defaultWorkspacePath: z<string, string, "volatile">;
     /** Create `defaultWorkspacePath` when it does not exist. */
     ensureDefaultWorkspace: z<boolean, boolean, "volatile-defined">;
-    /** P3 self-hosted Gateway URL (e.g. wss://114.132.184.78:8443). */
-    gatewayUrl: z<string, string, "plain">;
-    /** P3 self-hosted Gateway SPKI pin (base64url). */
-    gatewayPin: z<string, string, "plain">;
-    /** Gateway worker credential. */
-    gatewayWorkerCredential: z<string, string, "plain">;
-    /** One-time host-enroll join code for first Gateway registration. */
-    gatewayEnrollCode: z<string, string, "plain">;
-    /** Enable outbound Gateway uplink connection. */
-    gatewayEnabled: z<boolean, boolean, "defined">;
     /**
      * Register the write-capable device tools (`device_fs_write`). Default false:
      * fail-closed, the read-only tool set is the shipped posture.

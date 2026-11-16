@@ -1,7 +1,7 @@
 /**
- * Pinned HTTPS + WebSocket transport for mobile/v1.
+ * Pinned HTTPS + WebSocket transport for mobile/v2.
  *
- * Protocol basis: docs/protocol.md §2.1 (pinned TLS, no plaintext fallback), §2.4 (text
+ * Protocol basis: docs/shared/protocol.md §2.1 (pinned TLS, no plaintext fallback), §2.4 (text
  * frames only), §2.5 (application-level ping/pong; WS liveness is handled by the protocol
  * client) and §14.3 (frame limits are enforced by the protocol client, not here).
  *
@@ -83,7 +83,7 @@ internal class PinnedTransport(
     val httpUrl = url.trim().toHttpUrlOrNull()
       ?: throw PinnedTransportException("ERR_INVALID_ARGUMENT", "invalid URL")
     if (!httpUrl.isHttps) {
-      // docs/protocol.md §2.1: the product path must never fall back to plaintext.
+      // docs/shared/protocol.md §2.1: the product path must never fall back to plaintext.
       throw PinnedTransportException(
         "ERR_URL_NOT_SECURE",
         "pinned transport requires an https:// URL, got scheme '${httpUrl.scheme}'"
@@ -166,7 +166,7 @@ internal class PinnedTransport(
     validatePin(expectedSpkiB64)
     val trimmed = url.trim()
     if (!trimmed.startsWith("wss://", ignoreCase = true)) {
-      // docs/protocol.md §2.1: ws:// is for local test tooling only, never for the app.
+      // docs/shared/protocol.md §2.1: ws:// is for local test tooling only, never for the app.
       throw PinnedTransportException(
         "ERR_URL_NOT_SECURE",
         "pinned transport requires a wss:// URL"
@@ -203,7 +203,7 @@ internal class PinnedTransport(
     }
     if (!accepted) {
       // OkHttp returns false when the socket is closed/closing or its queue is full. The
-      // protocol client must resync after reconnect (docs/protocol.md §6.6), never drop silently.
+      // protocol client must resync after reconnect (docs/shared/protocol.md §6.6), never drop silently.
       throw PinnedTransportException(
         "ERR_SOCKET_SEND_FAILED",
         "websocket send queue is full or the socket is closed"
@@ -284,12 +284,12 @@ internal class PinnedTransport(
 
     override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
       if (!canPublish(webSocket)) return
-      // docs/protocol.md §2.4: binary frames are not part of mobile/v1.
+      // docs/shared/protocol.md §2.4: binary frames are not part of mobile/v2.
       emitSocketEvent(
         socketId,
         "error",
         "errorCode" to "ERR_UNEXPECTED_BINARY_FRAME",
-        "message" to "mobile/v1 does not accept binary frames"
+        "message" to "mobile/v2 does not accept binary frames"
       )
       webSocket.close(WS_CLOSE_UNSUPPORTED_DATA, "binary frames unsupported")
     }

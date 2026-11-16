@@ -16,15 +16,16 @@ import path from 'node:path';
 import { connect as netConnect } from 'node:net';
 import { promisify } from 'node:util';
 import { evidence, progress, redactText, sleep } from './evidence.mjs';
+import { resolveTailnetHost } from './tailnet.mjs';
 
 const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
 // ports
 // ---------------------------------------------------------------------------
-export function isPortOpen(port) {
+export function isPortOpen(port, host = '127.0.0.1') {
   return new Promise((resolve) => {
-    const socket = netConnect({ port, host: '127.0.0.1' });
+    const socket = netConnect({ port, host });
     let settled = false;
     const done = (open) => {
       if (settled) return;
@@ -39,22 +40,22 @@ export function isPortOpen(port) {
   });
 }
 
-export async function waitPortClosed(port, timeoutMs) {
+export async function waitPortClosed(port, timeoutMs, host = '127.0.0.1') {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!(await isPortOpen(port))) return true;
+    if (!(await isPortOpen(port, host))) return true;
     await sleep(200);
   }
-  return !(await isPortOpen(port));
+  return !(await isPortOpen(port, host));
 }
 
-export async function waitPortOpen(port, timeoutMs) {
+export async function waitPortOpen(port, timeoutMs, host = '127.0.0.1') {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await isPortOpen(port)) return true;
+    if (await isPortOpen(port, host)) return true;
     await sleep(200);
   }
-  return isPortOpen(port);
+  return isPortOpen(port, host);
 }
 
 /**
@@ -64,7 +65,8 @@ export async function waitPortOpen(port, timeoutMs) {
  */
 export async function ensurePortsFree(ports, label) {
   const busy = [];
-  for (const port of ports) if (await isPortOpen(port)) busy.push(port);
+  const endpoints = ports.map((value) => typeof value === 'number' ? { port: value, host: '127.0.0.1' } : value);
+  for (const { port, host } of endpoints) if (await isPortOpen(port, host)) busy.push(host + ':' + port);
   if (busy.length > 0) {
     const message =
       label +
@@ -74,7 +76,7 @@ export async function ensurePortsFree(ports, label) {
     evidence('port preflight failed', { label, busy, all: ports });
     throw new Error(message);
   }
-  progress('port preflight OK (' + label + '): ' + ports.join(', ') + ' free');
+  progress('port preflight OK (' + label + '): ' + endpoints.map(({ host, port }) => host + ':' + port).join(', ') + ' free');
   return true;
 }
 
@@ -154,13 +156,14 @@ export function buildStandardPresetOverride() {
  * Entry path is absolute (`packages/dsh-mobile-bridge/src/index.ts`), loaded by
  * Node 24 type stripping — the P1-verified mechanism (implementation-facts J1).
  */
-export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir, hostName, timedAskUser = false }) {
+export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir, hostName, tailnetHost, timedAskUser = false }) {
+  const bindHost = resolveTailnetHost(tailnetHost);
   const configLines = [
     '- insert:',
     '    - id: dsh-mobile-bridge',
     '      name: "' + path.join(root, 'packages', 'dsh-mobile-bridge', 'src', 'index.ts').replace(/\\/g, '/') + '"',
     '      config:',
-    '        host: "127.0.0.1"',
+    '        host: "' + bindHost + '"',
     '        port: ' + bridgePort,
     '        adminHost: "127.0.0.1"',
     '        adminPort: ' + adminPort,

@@ -1,4 +1,4 @@
-/** mobile/v1 protocol package: the single source of truth for bridge, probe and app. */
+/** mobile/v2 protocol package: the single source of truth for bridge, probe and app. */
 export * from "./constants.ts";
 export * from "./errors.ts";
 export * from "./util.ts";
@@ -14,6 +14,6 @@ export * from "./activity.ts";
 export * from "./device-control.ts";
 export * from "./notifications.ts";
 export * from "./session-attachment.ts";
-export * from "./e2ee.ts";
+export * from "./tailnet.ts";
 export * from "./schedules.ts";
 export * from "./plugin-interactions.ts";

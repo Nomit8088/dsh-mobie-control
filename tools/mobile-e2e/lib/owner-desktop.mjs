@@ -6,7 +6,7 @@
  * answers waterfall interactions through POST /api/$events/result.
  *
  * Needed by R4 (approval arbitration: desktop-first / mobile-first + cancel).
- * No device identity, no mobile/v1: it talks the official DSH owner API only.
+ * No device identity, no mobile/v2: it talks the official DSH owner API only.
  */
 import WebSocket from 'ws';
 import { progress } from './evidence.mjs';

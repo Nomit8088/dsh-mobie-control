@@ -5,7 +5,7 @@
 ## 一个执行端，两个来源
 
 - **本地助手**：App 内的模型适配、对话与工具循环，按本地任务 owner 管理授权等待和续接。
-- **配对电脑**：DSH 工具通过 bridge 和既有 LAN/relay 连接调用手机能力，来源由有效 `hostId + bindingId` 确定。
+- **配对电脑**：DSH 工具通过 bridge 和mobile/v2 tailnet 连接调用手机能力，来源由有效 `hostId + bindingId` 确定。
 
 两条路径最终进入手机统一权限服务及 Android 原生执行端。模型参数不能自行决定来源和权限；配对成功不等于手机资源授权成功。
 

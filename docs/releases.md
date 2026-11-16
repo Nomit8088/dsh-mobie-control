@@ -7,10 +7,23 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.2.0 | `bridge/v0.2.0` |
-| Android App | `@dsh-mobile/mobile` | 0.6.3 / versionCode 16 | `app/v0.6.3` |
+| Android App | `@dsh-mobile/mobile` | 0.6.5 / versionCode 18 | `app/v0.6.5` |
 | Gateway | `@dsh-mobile/gateway` | 0.0.0 | `gateway/v0.0.0` |
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
+
+当前工作区已完成 mobile/v2 / tailnet / host-local 的破坏性改造，App 源码随本次发布升到 0.6.5 / versionCode 18；bridge 与 Gateway 源码版本不变（0.2.0 / 0.0.0），bridge 需用本次源码重建并在电脑安装。以下 0.6.3/0.6.4 及其他版本记录保留当时发布事实，历史分发 APK 不包含本轮改造且与新版 bridge 不互通。
+
+### 2026-11-16 App 0.6.4 / versionCode 17 恢复发布
+
+用户安装 0.6.3 后报告点击“连接网络”闪退并持续复现。Android 36 x86_64 模拟器在同一按钮路径复现 `panic: no safe place found to store log state` / SIGABRT：SDK 即使关闭日志上传也要求可写的日志状态目录。0.6.4 在 SDK 启动前建立和验证应用私有目录，并把未正常结束的网络会话标记为需要手动恢复，阻止保存的启用状态重复触发原生崩溃。
+
+- [下载 0.6.4 / vc17 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-17.apk)。109519119 字节，SHA-256 `4d5968b7d83abe0c2b9122e829b5aaed5b84039838bd3ab676bf4e3b9b3715ef`。aapt2 核对 `dev.dshmobile.app` / 0.6.4 / vc17，minSdk 24、targetSdk 36；apksigner v2 及 `zipalign -c -P 16 4` 通过，签名证书与原版本相同。最终 APK 两种 ABI 均包含私有目录修复，Go AAR 双 ABI 16 KiB ELF 检查通过。
+- 保留 0.6.3 崩溃数据覆盖安装：升级后未再循环退出；真实界面点击连接进入 SDK“等待网络登录”；强制结束再启动停留在可操作的失败状态，手动连接后再次进入等待登录。2 项 Android 界面回归、9 项 JVM 回归及 Go 离线/SDK 实际目录选择测试通过。真实手机、网页授权与跨网连接仍待用户复测；本轮没有登录账号或批准节点。
+- 沿用已授权的网关手机更新通道，从 vc16 stage/activate 至 vc17。固定 TLS SPKI 下公网清单与本地 521 字节逐字节一致，清单 SHA-256 `91f8b819a27a0632c5f1bc8456983f5edb33aa2c20e8581351c29b9728d89160`；完整 APK 下载摘要与字节数一致，Range 0–1023 返回 206 并匹配本地，旧 vc16 下载及健康检查均为 200。清单对 vc16 可更新，对 vc17 返回 `not-newer`，有效期至 2027-02-14T09:03:57.774Z。
+- 如果旧 App 已无法打开，直接覆盖安装恢复 APK，保留应用数据。设置中先点“连接网络”，再点“登录网络”；浏览器返回不代表已联网。异常进程退出后需要手动再次连接。覆盖更新保留原机器绑定，电脑插件未重置，原局域网/Gateway 连接继续有效，不表示已通过 Tailscale。
+
+本次未重启 bridge/Gateway，未创建 Git commit/tag 或推送。本机构建首轮因内存耗尽失败，停止模拟器并改成单 worker 后 Release 构建成功；测试时另行启动隔离的模拟器数据镜像，没有清除原 AVD 或手机数据。
 
 ### 2026-11-16 App 0.6.3 / versionCode 16 发布状态
 

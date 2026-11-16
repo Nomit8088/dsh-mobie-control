@@ -15,7 +15,6 @@
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
-  CAP_E2EE_V1,
   CAP_NOTIFICATION_SUBSCRIBE,
   type NotificationCursor,
   type NotificationSubscribeValue,
@@ -83,11 +82,10 @@ import type {
   CreateAppClientOptions,
   CreateSessionOptions,
   CreateSessionResult,
-  GatewayHostPresence,
   ListSessionsOptions,
   UploadAttachmentInput,
 } from "../contracts/client.ts";
-import { hostHasGateway, type ConnectionDiagnostics, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
+import { type ConnectionDiagnostics, type ConnectionPhase, type HostBinding } from "../contracts/host.ts";
 import { createConnection, ProtocolConnection } from "./connection.ts";
 import {
   ClientProtocolError,
@@ -97,7 +95,6 @@ import {
   isRevokedClose,
   type CloseInfo,
 } from "./errors.ts";
-import { issueGatewaySession, listGatewayHosts, type GatewaySession } from "./gateway-auth.ts";
 
 interface ControlConnectionEntry {
   closed: boolean;
@@ -260,24 +257,6 @@ export class AppClientImpl implements AppClient {
   private lastHostBootId: string | undefined;
   private outboxRetryTimer: TimerHandle | undefined;
   private outboxRetryAttempts = 0;
-  /** In-memory Gateway sessions only; never persisted. Key is gatewayUrl + "\0" + pin. */
-  private readonly gatewaySessions = new Map<string, GatewaySession>();
-  private readonly lastTransportByHost = new Map<string, "lan" | "relay">();
-  /**
-   * Hosts whose last successful transport has been loaded from durable storage.
-   *
-   * `lastTransportByHost` alone is not enough: it is an in-memory Map, so it is
-   * empty on every cold start. `chooseTransport()` then falls back to `"lan"` for
-   * `mode === "initial"` — which, on cellular, means dialing a private LAN
-   * address (e.g. `wss://10.10.41.210:3780`) that is unroutable from the public
-   * internet. The SYN goes nowhere and the phone sits there until the transport's
-   * 10s connect timeout before it even tries the relay that would have answered in
-   * ~80ms. That wait is what users experience as "it authenticates every time I
-   * open the app" — the UI even labels it 「正在进行设备认证…」 because the phase is
-   * set before dialing.
-   */
-  private readonly transportMemoryLoaded = new Set<string>();
-
   constructor(options: CreateAppClientOptions) {
     this.options = options;
     this.events = options.events;
@@ -544,120 +523,6 @@ export class AppClientImpl implements AppClient {
     );
   }
 
-  private gatewaySessionKey(url: string, pin: string): string {
-    return url + "\0" + pin;
-  }
-
-  private gatewayAuthDeps() {
-    return {
-      transport: this.options.transport,
-      crypto: this.options.crypto,
-      platform: this.options.platform,
-      appName: "dsh-mobile",
-      ...(this.options.gatewayHttp === undefined ? {} : { request: this.options.gatewayHttp }),
-    };
-  }
-
-  private async ensureGatewaySession(host: HostBinding): Promise<string> {
-    if (!hostHasGateway(host) || host.gatewayUrl === undefined || host.gatewayPin === undefined) {
-      throw new ClientProtocolError("gateway/not-configured", "当前电脑未配置网关", { retryable: false });
-    }
-    const key = this.gatewaySessionKey(host.gatewayUrl, host.gatewayPin);
-    const cached = this.gatewaySessions.get(key);
-    if (cached !== undefined && cached.expiresAt > this.now() + 30_000) {
-      return cached.sessionToken;
-    }
-    this.gatewaySessions.delete(key);
-    const session = await issueGatewaySession(this.gatewayAuthDeps(), host.gatewayUrl, host.gatewayPin);
-    this.gatewaySessions.set(key, session);
-    this.log("issued gateway session for " + host.hostId);
-    return session.sessionToken;
-  }
-
-  private transportMemoryKey(hostId: string): string {
-    return "client/" + hostId + "/lastTransport";
-  }
-
-  /**
-   * Read the durable last-successful-transport for a host, at most once per host
-   * per process. Best effort: a read failure leaves the in-memory map untouched,
-   * which just means the next dial uses the pre-existing (LAN-first) behaviour.
-   *
-   * This is a **performance hint, never a security decision**: it may be stale
-   * (the user walked home and LAN works again — the LAN attempt then simply
-   * succeeds and overwrites it), and it can never grant access. docs/archive/design/security-v1-draft.md
-   * keeps durable KV out of every authorization path for exactly this reason.
-   */
-  private async loadTransportMemory(hostId: string): Promise<void> {
-    if (this.transportMemoryLoaded.has(hostId)) return;
-    this.transportMemoryLoaded.add(hostId);
-    try {
-      const stored = await this.options.store.get(this.transportMemoryKey(hostId));
-      if (stored === "lan" || stored === "relay") this.lastTransportByHost.set(hostId, stored);
-    } catch (error) {
-      this.log("load transport memory failed: " + errorText(error));
-    }
-  }
-
-  private async persistTransportMemory(hostId: string, kind: "lan" | "relay"): Promise<void> {
-    try {
-      await this.options.store.set(this.transportMemoryKey(hostId), kind);
-    } catch (error) {
-      this.log("persist transport memory failed: " + errorText(error));
-    }
-  }
-
-  /**
-   * Which endpoint to dial first.
-   *
-   * The explicit per-host preference wins outright; otherwise the remembered
-   * last-successful transport decides, and `"lan"` is the fallback for a host
-   * this app has never reached. `mode` deliberately no longer changes the answer:
-   * reading the memory only in `reconnect` is what made every cold start pay the
-   * unroutable-LAN timeout.
-   */
-  private chooseTransport(host: HostBinding): "lan" | "relay" {
-    if (host.preferredTransport === "relay" && hostHasGateway(host)) return "relay";
-    if (host.preferredTransport === "lan") return "lan";
-    if (this.lastTransportByHost.get(host.hostId) === "relay" && hostHasGateway(host)) {
-      return "relay";
-    }
-    return "lan";
-  }
-
-  private isRetryableNetworkError(error: ClientProtocolError): boolean {
-    if (error.code === "auth/tls-pin-mismatch") return false;
-    if (error.code.startsWith("auth/")) return false;
-    if (
-      error.code === "protocol/version-unsupported" ||
-      error.code === "protocol/unsupported-capability" ||
-      error.code === "protocol/transport-mismatch"
-    ) {
-      return false;
-    }
-    return (
-      error.retryable ||
-      error.code === "transport/error" ||
-      error.code === "transport/open-failed" ||
-      error.code === "transport/closed" ||
-      error.code === "protocol/handshake-timeout"
-    );
-  }
-
-  private async applyHostInfo(connection: ProtocolConnection): Promise<void> {
-    const host = this.currentHostValue;
-    if (host === null) return;
-    try {
-      const info = await connection.rpc("host/info", {}, 15_000);
-      const gateway = info.gateway;
-      if (gateway !== undefined && typeof gateway.url === "string" && typeof gateway.pin === "string") {
-        this.currentHostValue = { ...host, gatewayUrl: gateway.url, gatewayPin: gateway.pin };
-      }
-    } catch (error) {
-      this.log("host/info failed: " + errorText(error));
-    }
-  }
-
   private async beginConnect(token: number, mode: "initial" | "reconnect"): Promise<HelloOkFrame> {
     const host = this.currentHostValue;
     if (host === null) throw new ClientProtocolError("protocol/no-host", "尚未选择电脑", { retryable: false });
@@ -667,52 +532,13 @@ export class AppClientImpl implements AppClient {
     this.attemptInFlight = true;
     this.reconnectingValue = mode === "reconnect";
     this.setPhase({ kind: "connecting", attempt: mode === "reconnect" ? Math.max(1, this.reconnectAttempt) : 1 });
-    // Read the durable transport hint before choosing, so a cold start outside the
-    // LAN dials the relay straight away instead of timing out on a private IP.
-    // One awaited read per host per process (then cached); it is what saves ~10s.
-    await this.loadTransportMemory(host.hostId);
-    const primary = this.chooseTransport(host);
     const startedAt = this.now();
-    const canRelay = hostHasGateway(host);
     try {
-      try {
-        return await this.dial(token, mode, host, primary, startedAt);
-      } catch (error) {
-        const normalized = this.normalizeError(error, this.connection?.closeInfo);
-        if (token !== this.connectionToken) throw normalized;
-        // Which endpoint to fall back to.
-        //
-        //  - LAN failed → try the relay (unchanged from before this feature).
-        //  - RELAY failed → try LAN, but only when the relay was chosen from the
-        //    remembered transport, not from an explicit user preference. The
-        //    memory is a heuristic and must be allowed to degrade, otherwise a
-        //    gateway restart would pin the phone to a path that just failed. An
-        //    explicit 「优先网关中继」 is a decision the user made: honouring it and
-        //    reporting the failure fast is better than silently spending another
-        //    connect timeout on a LAN address they deliberately declined.
-        const explicitRelay = host.preferredTransport === "relay";
-        const fallback = primary === "lan" && canRelay
-          ? "relay"
-          : primary === "relay" && !explicitRelay
-            ? "lan"
-            : undefined;
-        if (fallback !== undefined && this.isRetryableNetworkError(normalized)) {
-          this.log(primary + " connect failed, trying " + fallback);
-          try {
-            return await this.dial(token, mode, host, fallback, startedAt,
-              primary === "lan"
-                ? normalized.code.includes("timeout") ? "lan_timeout" : "lan_failed"
-                : normalized.code.includes("timeout") ? "relay_timeout" : "relay_failed");
-          } catch (relayError) {
-            const relayNorm = this.normalizeError(relayError, this.connection?.closeInfo);
-            if (token !== this.connectionToken) throw relayNorm;
-            this.handleConnectFailure(relayNorm);
-            throw relayNorm;
-          }
-        }
-        this.handleConnectFailure(normalized);
-        throw normalized;
-      }
+      return await this.dial(token, mode, host, startedAt);
+    } catch (error) {
+      const normalized = this.normalizeError(error, this.connection?.closeInfo);
+      if (token === this.connectionToken) this.handleConnectFailure(normalized);
+      throw normalized;
     } finally {
       if (token === this.connectionToken) {
         this.attemptInFlight = false;
@@ -724,30 +550,17 @@ export class AppClientImpl implements AppClient {
     token: number,
     mode: "initial" | "reconnect",
     host: HostBinding,
-    transportKind: "lan" | "relay",
     startedAt: number,
-    fallbackReason?: ConnectionDiagnostics["fallbackReason"],
   ): Promise<HelloOkFrame> {
-    let relayParams: { gatewayUrl: string; gatewayPin: string; sessionToken: string } | undefined;
-    if (transportKind === "relay") {
-      const sessionToken = await this.ensureGatewaySession(host);
-      relayParams = {
-        gatewayUrl: host.gatewayUrl as string,
-        gatewayPin: host.gatewayPin as string,
-        sessionToken,
-      };
-    }
     const connection = createConnection({
       transport: this.options.transport,
       crypto: this.options.crypto,
       binding: host,
       platform: this.options.platform,
       appVersion: this.options.appVersion,
-      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, CAP_E2EE_V1, CAP_PLUGIN_INTERACTIONS, ...SCHEDULE_CAPABILITIES, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
+      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, ...SCHEDULE_CAPABILITIES, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
       ...(this.options.logger === undefined ? {} : { logger: this.options.logger }),
       now: this.now,
-      transportKind,
-      ...(relayParams === undefined ? {} : { relayParams }),
       callbacks: {
         onRoundTrip: (roundTripMs) => this.forward(connection, () => {
           this.setConnectionDiagnostics({ ...this.connectionDiagnosticsValue, roundTripMs });
@@ -791,16 +604,10 @@ export class AppClientImpl implements AppClient {
         throw new ClientProtocolError("protocol/superseded", "连接尝试已被新的连接取代", { retryable: false });
       }
       const elapsed = this.now() - startedAt;
-      this.setConnectionDiagnostics({ transport: transportKind,
-        ...(Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 86_400_000 ? { connectDurationMs: Math.floor(elapsed) } : {}),
-        ...(fallbackReason ? { fallbackReason } : {}) });
+      this.setConnectionDiagnostics({ transport: "tailnet",
+        ...(Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 86_400_000 ? { connectDurationMs: Math.floor(elapsed) } : {}) });
       this.reconnectAttempt = 0;
       this.reconnectingValue = false;
-      this.lastTransportByHost.set(host.hostId, transportKind);
-      void this.persistTransportMemory(host.hostId, transportKind);
-      // Probe gateway discovery only on a fresh connect: a reconnect must keep
-      // the §6.6 recovery order (pending/list first), so no extra RPC precedes it.
-      if (mode === "initial") await this.applyHostInfo(connection);
       if (mode === "reconnect") {
         await this.runRecovery(connection);
       } else {
@@ -812,7 +619,7 @@ export class AppClientImpl implements AppClient {
       void this.reportDeviceCapabilities(connection);
       void this.persistLastSeen(host.hostId);
       this.log(
-        "connected to " + host.hostId + " generation=" + String(hello.generation) + " transport=" + transportKind,
+        "connected to " + host.hostId + " generation=" + String(hello.generation) + " transport=" + "tailnet",
       );
       return hello;
     } catch (error) {
@@ -1539,7 +1346,7 @@ export class AppClientImpl implements AppClient {
 
   async fileRead(args: MethodArgsMap["file/read"]): Promise<MethodValueMap["file/read"]> {
     // A window is bounded disk I/O over a pinned socket; 30s leaves room for
-    // relay latency without inviting an hour-long hang.
+    // tailnet latency without inviting an hour-long hang.
     return this.requireConnection().rpc("file/read", args, 30_000);
   }
 
@@ -2077,54 +1884,6 @@ export class AppClientImpl implements AppClient {
     return this.requireConnection().forkSession(sessionId);
   }
 
-  async refreshGatewayPresence(hosts: HostBinding[]): Promise<GatewayHostPresence[]> {
-    const groups = new Map<string, { url: string; pin: string }>();
-    for (const host of hosts) {
-      if (!hostHasGateway(host) || host.gatewayUrl === undefined || host.gatewayPin === undefined) continue;
-      groups.set(this.gatewaySessionKey(host.gatewayUrl, host.gatewayPin), { url: host.gatewayUrl, pin: host.gatewayPin });
-    }
-    if (groups.size === 0) return [];
-    const seen = new Map<string, GatewayHostPresence>();
-    for (const group of groups.values()) {
-      try {
-        let token: string;
-        const key = this.gatewaySessionKey(group.url, group.pin);
-        const cached = this.gatewaySessions.get(key);
-        if (cached !== undefined && cached.expiresAt > this.now() + 30_000) {
-          token = cached.sessionToken;
-        } else {
-          const session = await issueGatewaySession(this.gatewayAuthDeps(), group.url, group.pin);
-          this.gatewaySessions.set(key, session);
-          token = session.sessionToken;
-        }
-        let items;
-        try {
-          items = await listGatewayHosts(this.gatewayAuthDeps(), group.url, group.pin, token);
-        } catch (error) {
-          const normalized = this.normalizeError(error, undefined);
-          if (normalized.code === "gateway/unauthorized") {
-            this.gatewaySessions.delete(key);
-            const session = await issueGatewaySession(this.gatewayAuthDeps(), group.url, group.pin);
-            this.gatewaySessions.set(key, session);
-            items = await listGatewayHosts(this.gatewayAuthDeps(), group.url, group.pin, session.sessionToken);
-          } else {
-            throw normalized;
-          }
-        }
-        for (const item of items) {
-          seen.set(item.hostId, {
-            hostId: item.hostId,
-            online: item.online,
-            ...(item.lastSeenAt === undefined ? {} : { lastSeenAt: item.lastSeenAt }),
-          });
-        }
-      } catch (error) {
-        this.log("gateway presence failed: " + errorText(error));
-      }
-    }
-    return [...seen.values()];
-  }
-
   async searchSessions(query: string): Promise<MethodValueMap["session/search"]> {
     return this.requireConnection().rpc("session/search", { query }, 30_000);
   }
@@ -2133,7 +1892,7 @@ export class AppClientImpl implements AppClient {
     return this.requireConnection().rpc("host/info", {}, 15_000);
   }
 
-  /** Raw RPC escape hatch (mobile/v1 whitelist still applies on the bridge). */
+  /** Raw RPC escape hatch (mobile/v2 whitelist still applies on the bridge). */
   async rpc<K extends keyof MethodValueMap & keyof MethodArgsMap>(
     method: K,
     args: MethodArgsMap[K],
@@ -2143,7 +1902,7 @@ export class AppClientImpl implements AppClient {
   }
 }
 
-/** Create the App's mobile/v1 client facade (contracts/client.ts). */
+/** Create the App's mobile/v2 client facade (contracts/client.ts). */
 export function createAppClient(options: CreateAppClientOptions): AppClient {
   return new AppClientImpl(options);
 }

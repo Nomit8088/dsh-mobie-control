@@ -1,12 +1,12 @@
 /**
- * mobile/v1 wire frames: server-side constructors, client-side parsers and the
+ * mobile/v2 wire frames: server-side constructors, client-side parsers and the
  * exact frame shapes frozen by docs/shared/protocol.md §2–§7.
  */
 import { PROTOCOL_VERSION, type Limits } from "./constants.ts";
 import { type WireError } from "./errors.ts";
 import { type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
 import type { NotificationEventFrame } from "./notifications.ts";
-export type TransportKind = "lan" | "relay";
+export type TransportKind = "tailnet";
 export interface HostInfo {
     hostId: string;
     name: string;
@@ -19,7 +19,7 @@ export interface BindingInfo {
     role: "operator";
     authEpoch: number;
     certificateExpiresAt: number;
-    authMode: "lan-local" | "gateway-managed";
+    authMode: "host-local";
     authLeaseExpiresAt?: number;
 }
 export interface ChallengeFrame {
@@ -309,116 +309,3 @@ export declare function makeInteractionClosed(input: Omit<InteractionClosedFrame
 export declare function makeBindingRevoked(input: Omit<BindingRevokedFrame, "t">): BindingRevokedFrame;
 export declare function makeDeviceToolCall(input: Omit<DeviceToolCallFrame, "t" | "method">): DeviceToolCallFrame;
 export declare function makeDeviceToolCancel(input: Omit<DeviceToolCancelFrame, "t" | "method">): DeviceToolCancelFrame;
-export interface RelayChallengeFrame {
-    t: "relay/challenge";
-    v: typeof PROTOCOL_VERSION;
-    gatewayId: string;
-    nonce: string;
-    expiresAt: number;
-}
-export interface RelayHelloFrame {
-    t: "relay/hello";
-    v: typeof PROTOCOL_VERSION;
-    sessionToken: string;
-    hostId: string;
-    deviceId: string;
-    bindingId: string;
-    proof: {
-        alg: "Ed25519";
-        sig: string;
-    };
-}
-export interface RelayHelloOkFrame {
-    t: "relay/hello_ok";
-    route: {
-        hostId: string;
-        linkId: string;
-    };
-    gateway: {
-        id: string;
-        version: string;
-    };
-}
-export interface UplinkHelloFrame {
-    t: "uplink/hello";
-    workerCredential: string;
-    /** One-time host-enroll join code; required the first time this hostId registers. */
-    enrollCode?: string;
-    hostId: string;
-    hostName: string;
-    platform: string;
-    hostPubKey: string;
-    dshVersion?: string;
-    bridgeVersion?: string;
-    caps?: string[];
-}
-export interface UplinkHelloOkFrame {
-    t: "uplink/hello_ok";
-    gateway: {
-        id: string;
-        version: string;
-    };
-}
-export interface AuthSyncReqFrame {
-    t: "auth/sync";
-    op: "req";
-}
-export interface AuthSyncBindingItem {
-    bindingId: string;
-    deviceId: string;
-    devicePubKey: string;
-    deviceName?: string;
-    role: "operator";
-    authEpoch: number;
-    revokedAt?: number | null;
-}
-export interface AuthSyncResFrame {
-    t: "auth/sync";
-    op: "res";
-    hostId: string;
-    authEpoch: number;
-    bindings: AuthSyncBindingItem[];
-    revokedBindings?: string[];
-}
-export interface LinkOpenFrame {
-    t: "link/open";
-    linkId: string;
-    bindingId: string;
-    deviceId: string;
-    authEpoch: number;
-    deviceAuthEpoch?: number;
-    role: string;
-}
-export interface LinkCloseFrame {
-    t: "link/close";
-    linkId: string;
-    code?: number;
-    reason?: string;
-}
-export interface LinkFrameFrame {
-    t: "link/frame";
-    linkId: string;
-    frame: unknown;
-}
-export interface LinkRevalidateReqFrame {
-    t: "link/revalidate";
-    op: "req";
-    linkId: string;
-    bindingId: string;
-    authEpoch: number;
-}
-export interface LinkRevalidateResFrame {
-    t: "link/revalidate";
-    op: "res";
-    linkId: string;
-    valid: boolean;
-    reason?: string;
-}
-export declare function makeRelayChallenge(input: Omit<RelayChallengeFrame, "t" | "v">): RelayChallengeFrame;
-export declare function makeRelayHelloOk(input: Omit<RelayHelloOkFrame, "t">): RelayHelloOkFrame;
-export declare function makeUplinkHelloOk(input: Omit<UplinkHelloOkFrame, "t">): UplinkHelloOkFrame;
-export declare function makeLinkOpen(input: Omit<LinkOpenFrame, "t">): LinkOpenFrame;
-export declare function makeLinkClose(input: Omit<LinkCloseFrame, "t">): LinkCloseFrame;
-export declare function makeLinkFrame(linkId: string, frame: unknown): LinkFrameFrame;
-export declare function makeLinkRevalidateReq(input: Omit<LinkRevalidateReqFrame, "t" | "op">): LinkRevalidateReqFrame;
-export declare function makeLinkRevalidateRes(input: Omit<LinkRevalidateResFrame, "t" | "op">): LinkRevalidateResFrame;

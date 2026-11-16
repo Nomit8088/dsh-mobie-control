@@ -1,6 +1,6 @@
 /**
  * Public App client contract: the single facade the UI (screens + store) talks
- * to. Implementations: the real mobile/v1 client (apps/mobile/src/protocol) and
+ * to. Implementations: the real mobile/v2 client (apps/mobile/src/protocol) and
  * the fake client used by UI tests. Anyone implementing this interface must
  * follow docs/shared/protocol.md §2.3, §6, §7 and docs/archive/design/native-mobile-remote-design.md §4.9.
  */
@@ -48,7 +48,7 @@ import type { AttachmentLimits } from "../attachments/types.ts";
 import type { DeviceCrypto } from "./crypto.ts";
 import type { ConnectionDiagnostics, ConnectionPhase, HostBinding } from "./host.ts";
 import type { KeyValueStore } from "./storage.ts";
-import type { PinnedHttpResponse, PinnedRequestOptions, PinnedTransport, TlsInfo } from "./transport.ts";
+import type { PinnedTransport, TlsInfo } from "./transport.ts";
 
 // ---------------------------------------------------------------------------
 // Pairing (C3)
@@ -56,7 +56,7 @@ import type { PinnedHttpResponse, PinnedRequestOptions, PinnedTransport, TlsInfo
 
 /** Fields the QR / manual fallback provides before a device is bound. */
 export interface PairingTarget {
-  /** dshmobile://pair/v1?... (QR scan or manual paste). */
+  /** dshmobile://pair/v2?... (QR scan or manual paste). */
   uri: string;
 }
 
@@ -372,17 +372,7 @@ export interface AppClient {
   reorderSession(sessionId: string, beforeSessionId?: string): Promise<{ workspaceId: string; sessionIds: string[] }>;
   /** Fork a session; the returned id is the new session (protocol `session/fork`). */
   forkSession(sessionId: string): Promise<{ sessionId: string }>;
-  /**
-   * C5: query Gateway presence for hosts that have `gatewayUrl`+`gatewayPin`.
-   * Hosts the gateway does not list are omitted so callers keep last-known.
-   */
-  refreshGatewayPresence(hosts: HostBinding[]): Promise<GatewayHostPresence[]>;
-}
 
-export interface GatewayHostPresence {
-  hostId: string;
-  online: boolean;
-  lastSeenAt?: number;
 }
 
 /**
@@ -416,11 +406,6 @@ export interface CreateAppClientOptions {
   now?: () => number;
   /** Reconnect backoff bounds, defaults 500ms..10s (design §5.3). */
   backoff?: { minMs?: number; maxMs?: number };
-  /**
-   * Optional Gateway HTTPS helper. Defaults to `transport.request` (pinned).
-   * Tests may inject a stub; production always pins with `gatewayPin`.
-   */
-  gatewayHttp?: (url: string, expectedSpkiB64: string, options?: PinnedRequestOptions) => Promise<PinnedHttpResponse>;
 }
 
 export type { WireError };

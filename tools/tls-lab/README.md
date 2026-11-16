@@ -1,37 +1,20 @@
-# tools/tls-lab — P1 LAN TLS + SPKI pinning lab
+# tools/tls-lab — mobile/v2 tailnet TLS + SPKI pinning lab
 
-真实运行验证 P1 bridge 的 LAN TLS 前置条件：selfsigned 证书生成、SPKI SHA-256
-base64url 指纹、HTTPS + WSS 服务器、ws 客户端 SPKI pin（正确/错误）、TLS 1.2+
-以及证书轮换。结论与可复用代码见 `.tmp/research/tls.md`。
-
-## 文件
+独立 TLS 实验脚本，验证证书生成、SPKI SHA-256 base64url 指纹、HTTPS/WSS、正确/错误 pin、TLS 1.2+ 与证书轮换。此目录源自 P1 LAN 实验，当前脚本已切换为显式本机 tailnetIP 和 `/mobile/v2`；旧报告只代表其记录的历史版本，不能作为当前 tailnet 验收结果。
 
 | 文件 | 作用 |
 |---|---|
-| `lib.mjs` | 证书计划/生成/持久化、SPKI 指纹、pin 客户端工厂、错误序列化 |
+| `lib.mjs` | 证书生成与持久化、SPKI 指纹、pin 客户端工厂、错误序列化 |
 | `gen-cert.mjs` | 只生成/检查证书，写 `.tmp/tls-lab/server.{crt,key,meta.json}` |
-| `lab.mjs` | 端到端验证（23 项检查），写 `.tmp/tls-lab/lab-report.json` |
+| `lab.mjs` | 真实 TLS/WS 实验，写 `.tmp/tls-lab/lab-report.json` |
 
-## 运行（仓库根目录，不要 pnpm install）
+宿主必须已登录系统 Tailscale；`--tailnet-host` 或 `CETUS_TAILNET_HOST` 必须指定本机已分配的 tailnetIP。证书 SAN 和 listener 仅使用此 IP，没有 loopback/LAN 回退。旧证书元数据不匹配时会重新生成。
 
-~~~powershell
-node tools/tls-lab/gen-cert.mjs --force     # 生成/轮换证书
-node tools/tls-lab/lab.mjs                  # 23/23 检查，退出码 0 = PASS
-~~~
+```powershell
+$env:CETUS_TAILNET_HOST = '<本机Tailscale IP>'
+node tools/tls-lab/gen-cert.mjs --force
+node tools/tls-lab/lab.mjs --port 3996
+# 两者也可传 --tailnet-host <IP>
+```
 
-- 端口：`3996`（lab 固定，便于人工验收；运行结束脚本自动关闭并复核端口释放）。
-- 证书/私钥仅用于 lab，写在 `.tmp/tls-lab/`（git-ignored），**不要提交、不要用于生产**。
-- 依赖：仅仓库根已安装的 `selfsigned@5.5.0` 与 `ws@8.22.0`；不安装任何新依赖。
-
-## 预期输出（摘要）
-
-~~~text
-[PASS] cert.generate / fp.hostSide / server.start / https.health
-[PASS] pin.correct / pin.crosscheck / pin.wrong / tls.defaultVerify
-[PASS] ca.correct / ca.hostname / ca.wrongCert / lan.connect
-[PASS] tls.version.default / tls.version.forced12 / tls.version.legacy
-[PASS] tls.checkServerIdentity / transport.plaintext
-[PASS] rotation.regenerate / rotation.oldPin / rotation.oldCa
-[PASS] rotation.newPin / rotation.crosscheck / qr.fpFormat / cleanup.portFree
-=== SUMMARY === "verdict": "PASS", "pass": 23, "fail": 0
-~~~
+`lab.mjs` 会创建真实 HTTPS/WSS listener 并发包，不属于无网络单元测试；只有获得真实联调授权后运行。端口默认 `3996`，结束时关闭并复核释放。证书/私钥仅用于 lab，写入 gitignored 临时目录，不用于生产。依赖使用仓库现有 `selfsigned` 和 `ws`，无需新增依赖。

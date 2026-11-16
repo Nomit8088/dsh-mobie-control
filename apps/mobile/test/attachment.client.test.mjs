@@ -1,5 +1,5 @@
 /**
- * Real AppClient attachment upload tests against the fake mobile/v1 bridge:
+ * Real AppClient attachment upload tests against the fake mobile/v2 bridge:
  * begin/chunk/commit wiring, chunk size + base64 payloads, resume from a
  * partially staged upload, capability gating, non-retryable abort and
  * `sendContent`.

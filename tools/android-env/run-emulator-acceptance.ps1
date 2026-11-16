@@ -28,6 +28,7 @@ param(
   [string]$SdkRoot = 'D:\dev\android-sdk',
   [string]$JdkRoot = 'D:\dev\jdk-17',
   [int]$DshPort = 3999,
+  [string]$TailnetHost = $env:CETUS_TAILNET_HOST,
   [int]$BridgePort = 3780,
   [int]$AdminPort = 3781,
   [int]$DshPort2 = 3998,
@@ -47,6 +48,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# Share the strict, offline local-tailnet-IP validation with the Node runners.
+if (-not $TailnetHost) { throw 'Set -TailnetHost or CETUS_TAILNET_HOST to the host Tailscale IP before acceptance.' }
+$TailnetHost = & node --input-type=module --eval 'import { pathToFileURL } from "node:url"; const { resolveTailnetHost } = await import(pathToFileURL(process.argv[1])); console.log(resolveTailnetHost(process.argv[2]));' -- (Join-Path $repoRoot 'tools/mobile-e2e/lib/tailnet.mjs') $TailnetHost
+if ($LASTEXITCODE -ne 0) { throw 'Tailnet host validation failed; system Tailscale must be authenticated and the selected IP assigned locally.' }
 $workDir = Join-Path $repoRoot ('.tmp/android-env/acceptance-' + $Mode)
 New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 $logPath = Join-Path $workDir 'acceptance.log'
@@ -113,7 +118,7 @@ function Write-BridgePatch([string]$path, [int]$port, [int]$adminPort, [string]$
     '    - id: dsh-mobile-bridge',
     ('      name: "' + $entry + '"'),
     '      config:',
-    '        host: "127.0.0.1"',
+    ('        host: "' + $TailnetHost + '"'),
     ('        port: ' + $port),
     '        adminHost: "127.0.0.1"',
     ('        adminPort: ' + $adminPort),
@@ -144,12 +149,19 @@ function Start-Host([string]$label, [int]$dshPort, [int]$bridgePort, [int]$admin
   $admin = "http://127.0.0.1:$adminPort/admin"
   $deadline = (Get-Date).AddSeconds(150)
   $info = $null
+  $adminHeaders = $null
   while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
-    try { $info = Invoke-RestMethod -Uri "$admin/info" -TimeoutSec 5; break } catch { }
+    try {
+      $adminToken = (Get-Content -LiteralPath (Join-Path $dataDir 'admin.token') -Raw -ErrorAction Stop).Trim()
+      if ($adminToken -notmatch '^[A-Za-z0-9_-]{16,256}$') { continue }
+      $adminHeaders = @{ Authorization = 'Bearer ' + $adminToken }
+      $info = Invoke-RestMethod -Uri "$admin/info" -Headers $adminHeaders -TimeoutSec 5
+      break
+    } catch { }
   }
-  if ($null -eq $info) { throw "dsh[$label] admin API did not become ready" }
-  $pair = Invoke-RestMethod -Uri "$admin/pair/new" -TimeoutSec 5
+  if ($null -eq $info) { throw "dsh[$label] authenticated loopback admin API did not become ready" }
+  $pair = Invoke-RestMethod -Uri "$admin/pair/new" -Headers $adminHeaders -TimeoutSec 5
   # Never log the pairing code itself (one-time secret): length + masked prefix only.
   Log "host[$label] ready hostId=$($info.host.hostId) pairCodeIssued=true pairCodeLength=$($pair.code.Length) pairCodeMasked=$(Mask-PairCode $pair.code)"
   return [pscustomobject]@{ label = $label; admin = $admin; info = $info; pair = $pair; pid = $child.Id }
@@ -255,17 +267,10 @@ try {
     $hostB = Start-Host -label 'b' -dshPort $DshPort2 -bridgePort $BridgePort2 -adminPort $AdminPort2
   }
 
-  # The bridge binds loopback (protocol.md §2.2 allows a concrete LAN IP; for an
-  # emulator we keep loopback and forward it into the guest with `adb reverse`).
-  # The QR payload therefore carries wss://127.0.0.1:<bridgePort>/mobile/v1,
-  # which resolves inside the emulator exactly like it would on a real phone
-  # talking to the LAN IP. Real Wi-Fi/AP isolation stays a ⏳ device item.
-  & $adb -s emulator-5554 reverse "tcp:$BridgePort" "tcp:$BridgePort" 2>&1 | Out-Null
-  Log "adb reverse tcp:$BridgePort -> host bridge"
-  if ($null -ne $hostB) {
-    & $adb -s emulator-5554 reverse "tcp:$BridgePort2" "tcp:$BridgePort2" 2>&1 | Out-Null
-    Log "adb reverse tcp:$BridgePort2 -> host bridge B"
-  }
+  # Business traffic must traverse the guest's system Tailscale VPN to the host
+  # tailnet IP. No adb reverse/loopback substitution is permitted for bridge.
+  # Metro reverse below only carries the debug JS bundle.
+  Log "bridge business address is tailnet-only ($TailnetHost); emulator must already be logged into the same tailnet with ACL access"
 
   # -------------------------------------------------------------------------
   # metro (debug build loads the JS bundle from Metro via `adb reverse`)

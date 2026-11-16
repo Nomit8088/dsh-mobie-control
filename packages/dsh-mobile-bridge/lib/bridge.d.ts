@@ -91,7 +91,6 @@ export declare class Bridge {
     private controls;
     private commandCatalog;
     private transport;
-    private gatewayUplink;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
     private adminToken;
@@ -111,16 +110,6 @@ export declare class Bridge {
     constructor(ctx: BridgeContext, config: BridgeConfig);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
-    /**
-     * Build the gateway uplink for the current config, or `undefined` when the
-     * uplink is disabled or incompletely configured.
-     *
-     * Split out of `start()` so the wiring is reachable from tests without opening
-     * a socket: constructing the client has no side effects, and a test can assert
-     * that `getSyncBindings` really reaches `gatewaySyncBindings()` (and therefore
-     * the "never silent" warning) instead of merely that the seam method works.
-     */
-    private createGatewayUplink;
     private initializeStore;
     private startOwnerWithRetry;
     private issuePairing;
@@ -142,7 +131,7 @@ export declare class Bridge {
     /**
      * Identity every attachment operation is scoped to (protocol §5.10.2). The
      * transport only calls request handlers on authenticated connections, but the
-     * guard keeps a future relay/unauthenticated path from reaching the staging
+     * guard keeps an unauthenticated path from reaching the staging
      * area with an empty scope.
      */
     private connectionScope;
@@ -184,22 +173,9 @@ export declare class Bridge {
     private resolveCreateWorkspace;
     private requirePending;
     adminDebug(): Record<string, unknown>;
-    /**
-     * Gateway uplink state for diagnostics. `configured:false` names the missing
-     * fields instead of silently omitting the uplink (the P3 deploy trap: an
-     * empty worker credential used to surface only as 4003 malformed-hello).
-     */
-    private gatewayUplinkStatus;
     private adminInfo;
     private adminNewPairing;
     private adminBindings;
-    /**
-     * The gateway's view of the local bindings. A binding whose device record is
-     * missing (or corrupted) can never authenticate, so it is left out of the
-     * snapshot — but never silently, or the phone only reports `unknown-binding`
-     * while the host log says nothing at all.
-     */
-    private gatewaySyncBindings;
     private adminRevoke;
     private log;
     /**

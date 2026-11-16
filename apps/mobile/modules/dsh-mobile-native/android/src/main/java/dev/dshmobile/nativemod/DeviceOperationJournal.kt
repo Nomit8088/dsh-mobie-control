@@ -7,7 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import java.security.MessageDigest
 
 /** Only effect metadata and hashes persist. Never stores text, file bytes, screenshots or secrets. */
-internal class DeviceOperationJournal(context: Context) : SQLiteOpenHelper(context, "device-control-operations-v2.db", null, 1) {
+internal class DeviceOperationJournal(context: Context) : SQLiteOpenHelper(context, "device-control-operations-v2.db", null, 2) {
   init {
     setWriteAheadLoggingEnabled(true)
     writableDatabase.execSQL("UPDATE operations SET phase='settled', effect=CASE WHEN phase='dispatched' THEN 'unknown' ELSE 'not_started' END, verification='not_checked' WHERE phase!='settled'")
@@ -15,7 +15,10 @@ internal class DeviceOperationJournal(context: Context) : SQLiteOpenHelper(conte
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL("CREATE TABLE operations(source TEXT NOT NULL,task TEXT NOT NULL,operation TEXT NOT NULL,hash TEXT NOT NULL,phase TEXT NOT NULL,effect TEXT NOT NULL,verification TEXT NOT NULL,reason TEXT,created INTEGER NOT NULL,PRIMARY KEY(source,task,operation))")
   }
-  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) { error("unsupported journal upgrade") }
+  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+    // mobile/v2 deliberately retires all old remote bindings. Local assistant effect fences remain.
+    if (oldVersion < 2) db.execSQL("DELETE FROM operations WHERE source LIKE 'host:%'")
+  }
 
   @Synchronized fun accept(source: String, task: String, operation: String, hash: String): Map<String, Any?>? {
     val db = writableDatabase

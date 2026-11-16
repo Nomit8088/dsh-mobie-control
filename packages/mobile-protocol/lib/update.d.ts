@@ -31,7 +31,7 @@ import { type Ed25519Identity } from "./sign.ts";
  * React Native (the native Ed25519 module — Hermes has no crypto.subtle).
  */
 export type VerifyBytesFn = (publicKeyRaw: Uint8Array, message: Uint8Array, signature: Uint8Array) => Promise<boolean>;
-/** Frozen manifest format tag (distinct from `mobile/v1`, which it rides alongside). */
+/** Frozen manifest format tag (distinct from `mobile/v2`, which it rides alongside). */
 export declare const UPDATE_MANIFEST_VERSION: "dshmobile/update-apk/v1";
 export interface ApkUpdateManifestBody {
     v: typeof UPDATE_MANIFEST_VERSION;

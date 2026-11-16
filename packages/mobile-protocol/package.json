@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "mobile/v1 protocol types, codecs and state machines",
+  "description": "mobile/v2 protocol types, codecs and state machines",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
   "exports": {
@@ -21,9 +21,5 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json"
   },
-  "dependencies": {
-    "@noble/ciphers": "^2.4.0",
-    "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.4.0"
-  }
+  "dependencies": {}
 }

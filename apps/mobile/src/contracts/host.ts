@@ -2,7 +2,7 @@
  * Host binding + per-host partition contracts (docs/archive/design/native-mobile-remote-design.md
  * §4.5, §5.2; docs/shared/protocol.md §2.3, §6.6).
  *
- * The App may be paired with several computers, but only one mobile/v1
+ * The App may be paired with several computers, but only one mobile/v2
  * connection is active at a time (protocol §2.6). All per-host state — credentials,
  * cached sessions, chat windows, pending cards, assistant stream — is partitioned
  * by `hostId`; switching hosts disconnects the old binding first.
@@ -17,7 +17,7 @@ export interface HostBinding {
   platform: string;
   dshVersion?: string;
   bridgeVersion?: string;
-  /** wss://<lan-ip>:<port>/mobile/v1 as announced by the pairing QR. */
+  /** wss://<tailnet-host>:<port>/mobile/v2 as announced by the pairing QR. */
   wsUrl: string;
   /** base64url(sha256(SPKI DER)) of the bridge TLS certificate. */
   tlsFp: string;
@@ -31,31 +31,15 @@ export interface HostBinding {
   addedAt: number;
   lastSeenAt?: number;
   lastUsedAt?: number;
-  /** Optional P3 Gateway WSS URL (`wss://host:port`), never used as pairing `wsUrl`. */
-  gatewayUrl?: string;
-  /** Optional P3 Gateway SPKI pin (base64url SHA-256). */
-  gatewayPin?: string;
-  /** Preferred dial: LAN first unless explicitly `"relay"`. */
-  preferredTransport?: "lan" | "relay";
-}
-
-export function hostHasGateway(host: Pick<HostBinding, "gatewayUrl" | "gatewayPin">): boolean {
-  return (
-    typeof host.gatewayUrl === "string" &&
-    host.gatewayUrl.length > 0 &&
-    typeof host.gatewayPin === "string" &&
-    host.gatewayPin.length > 0
-  );
 }
 
 /** Observed facts for the current connection only; absent measurements remain unknown. */
 export interface ConnectionDiagnostics {
-  transport?: "lan" | "relay";
-  /** Local dial start through authenticated hello, including a failed first route. */
+  transport?: "tailnet";
+  /** Local dial start through authenticated hello. */
   connectDurationMs?: number;
   /** Application heartbeat round trip; includes peer scheduling, not a network-only ping. */
   roundTripMs?: number;
-  fallbackReason?: "lan_timeout" | "lan_failed" | "relay_timeout" | "relay_failed";
 }
 
 /** Connection lifecycle as surfaced to the UI. */
@@ -82,7 +66,7 @@ export interface HostRuntimeState {
 }
 
 export type HostBindingPatch = Partial<Pick<HostBinding,
-  "hostName" | "hidden" | "preferredTransport" | "gatewayUrl" | "gatewayPin" | "lastSeenAt" | "lastUsedAt"
+  "hostName" | "hidden" | "lastSeenAt" | "lastUsedAt"
 >>;
 
 export interface HostStore {

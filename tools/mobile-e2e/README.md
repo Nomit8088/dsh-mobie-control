@@ -22,7 +22,10 @@
 
 ## 用法
 
+协议为 `mobile/v2`，配对 QR 为严格 `dshmobile://pair/v2`。宿主必须已登录系统 Tailscale；使用 `--tailnet-host <本机Tailscale IP>` 或 `CETUS_TAILNET_HOST` 显式选择业务监听地址。工具只通过本机网卡离线校验该 IP，不允许 loopback/LAN/公网回退。两个临时宿主使用相同 tailnetIP、不同端口；admin 与官方 owner 保持 loopback。没有 tailnet 时本轮真实验收不可运行。
+
 ```powershell
+$env:CETUS_TAILNET_HOST = '<本机Tailscale IP>'
 # 全部可用场景（protocol client 缺失时 app 场景 SKIP，不会假 PASS）
 node tools/mobile-e2e/run.mjs
 
@@ -62,7 +65,9 @@ node --test --test-isolation=none tools/mobile-e2e/approval-lifecycle.test.mjs
 
 该用例加载本机已安装 DSH 自带的 `@deepseek-ai/cordis`，实际启动 bridge TLS/admin/owner socket，调用 `Fiber.restart()` 后确认旧 bridge 已停止、旧 owner socket 与 admin 端口释放，再验证新实例第一次提问回答确实发到上游并由持久事件结算。它使用随机端口和独立 `.tmp/approval-lifecycle-*` 数据目录，不启动 GUI 或调用模型。owner HTTP/WS 上游及持久事件由夹具提供，因此它证明真实 Cordis 生命周期与生产 bridge 转发，完整 DSH Gateway/LLM 链路仍由 r3/r4 验证。`DSH_BIN` 可指定安装位置。
 
-## 当前验收结果（最近一次完整矩阵，2026-10-18）
+## 历史验收结果（mobile/v1，2026-10-18）
+
+以下表格和调用方式是旧版本的历史记录；当前 tailnet/mobile-v2 迁移仅执行离线单元测试和语法检查，尚未运行真实 DSH、TLS/WS 或 Android 联调。后续重跑必须使用上面的显式 tailnet 环境。
 
 运行：`node tools/mobile-e2e/run.mjs --port 3998 --bridge-port 3788 --admin-port 3789 --port2 3997 --bridge-port2 3787 --admin-port2 3786 --llm-timeout 420000`
 （runId `2026-10-18T15-51-52-753Z`；**10/10 PASS，退出码 0**；host-a+host-b 三端口均释放；
@@ -104,7 +109,7 @@ node --test --test-isolation=none tools/mobile-e2e/approval-lifecycle.test.mjs
 | `r3` | 2 | App client, LLM | R3 断线 pending：重连 pending/list 仍列出、重投帧、答复后 durable settled（不只 submitted） |
 | `r4` | 2 | App client, DesktopOwner, LLM | R4 审批竞争：桌面先答→手机 durable settled（admin/debug eventId 映射）；手机先答→桌面收 cancel+手机 settled；重复幂等、异值 conflict、durable audit 对 |
 | `r5` | 2 | App client, LLM | R5 DSH 重启：TLS/设备身份持久、hostBootId 换代、旧 pendingId 失效（unknown-pending）、session/list 可用 |
-| `r6` | 2 | App client, LLM | R6-LAN 吊销：`binding/revoked{authEpoch}`→逐请求 `interaction/revoked`→4001 服务端关闭→重连 `auth/binding-revoked`→store 记录 revoked+epoch；另一设备 pending 不受影响并可结算 |
+| `r6` | 2 | App client, LLM | R6-tailnet 吊销：`binding/revoked{authEpoch}`→逐请求 `interaction/revoked`→4001 服务端关闭→重连 `auth/binding-revoked`→store 记录 revoked+epoch；另一设备 pending 不受影响并可结算 |
 | `r7` | 2 | App client, 2×host, LLM | R7 双真实 bridge：凭据/binding store 隔离、switchHost A→B→A、pending 与 assistant/event 不跨 host 泄漏、切回后 pending 可答并 settled |
 | `s29` | 2 | App client, LLM | S29 真实夹具：含 shell 工具调用 + 长文本的真实回合，抓 snapshot.records + 全部 event/assistant 帧 + 最终 durable snapshot |
 | `r1-mid` | 3（opt-in） | App client, LLM | 捕获 mid-attempt 重连夹具：收首 chunk 后立即断开并**立即**重连，要求第二 snapshot 的 `assistantStream.activeAttempt.nextIndex>0`，验证 reducer baseline 重建 |
@@ -156,9 +161,7 @@ node --test apps/mobile/test/chat.fixtures.test.mjs
   PTY 后端；如需「tool result 截断」真实夹具，需要给临时实例额外启用 terminal 工具链（本轮未做，避免改动非标准 profile）。
 - 因此截断夹具用 **可见 user/message**（`session/send` 携带 135 KiB 文本）确定性地触发同一 bridge 截断路径，
   验证 `truncated:true` + `…[truncated]` + 结构保留；reducer 对 visible item 的 `item.truncated` 展示同样适用。
-- **compaction 未覆盖**：mobile/v1 白名单没有 compact/命令方法（`documented in protocol §5.1`），本 harness 无法
-  主动 `/compact`；compact 事件由 reducer 的 synthetic fixtures 覆盖。若要真实压缩 capture，需桌面端/DSH 原生方式
-  制造压缩会话后再抓帧（由 Lead 决定是否值得做）。
+- **compaction 未覆盖**：上述历史矩阵没有主动压缩场景，compact 事件由 reducer 的 synthetic fixtures 覆盖。当前可用方法以 mobile/v2 协议与 bridge 源码为准；若需真实压缩 capture，应另行增加场景并记录实际执行结果。
 
 ## 实现要点（真实联调踩过的坑，断言含义）
 
@@ -193,4 +196,4 @@ node --test apps/mobile/test/chat.fixtures.test.mjs
 - **DSH_HOME 共享**：两个临时 dsh 实例共享本机 `DSH_HOME`（复用凭据/模型配置，同 P1 probe），因此 R7 **不**断言
   session/list 互相隔离；断言的是设备凭据、binding store、pending、assistant/event 路由的隔离。
 - **会话列表污染**：同 P1 probe，会在本机用户会话列表创建测试会话（未做独立 DSH_HOME 隔离）。
-- 管理 API 仍为 loopback 无鉴权（单用户桌面假设，P1 结论不变）。
+- 当前管理 API 要求 loopback peer 加 admin token；JSON 请求使用 Bearer，页面使用带 token 的管理 URL。

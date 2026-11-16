@@ -17,7 +17,7 @@ import {
 } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
 
-export const STORE_VERSION = 1;
+export const STORE_VERSION = 2;
 
 export interface StoredHost {
   hostId: string;
@@ -46,7 +46,7 @@ export interface StoredBinding {
   role: "operator";
   authEpoch: number;
   certificateExpiresAt: number;
-  authMode: "lan-local";
+  authMode: "host-local";
   createdAt: number;
   revokedAt?: number;
 }
@@ -82,9 +82,8 @@ export interface StoreData {
    * DSH's own list is ordered by `updatedAt` and `WorkspaceView.sessionIds`
    * supplies membership rather than display order, so the phone's drag order has
    * no host-side home and lives here instead. Absent in stores written before
-   * this feature; readers treat a missing map as "no manual order anywhere" and
-   * `STORE_VERSION` is unchanged on purpose, so an older bridge can still read
-   * the file it never wrote.
+   * this feature; readers treat a missing map as "no manual order anywhere".
+   * Authorization generation resets preserve this user-owned data.
    */
   manualOrders?: Record<string, string[]>;
   /**
@@ -130,24 +129,37 @@ export class BridgeStore {
 
   async load(): Promise<StoreData> {
     if (this.data !== undefined) return this.data;
+    let raw: string;
     try {
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as StoreData;
-      if (parsed.version !== STORE_VERSION) throw new Error("unsupported bridge store version " + String(parsed.version));
-      this.data = parsed;
-      return parsed;
+      raw = await readFile(this.filePath, "utf8");
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT") throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       throw new Error("bridge store does not exist; initialize it first");
     }
+    const parsed = JSON.parse(raw) as StoreData;
+    const version: number = parsed.version;
+    if (version !== 1 && version !== STORE_VERSION) throw new Error("unsupported bridge store version " + String(version));
+    if (version === 1) {
+      // The v1 signatures and authorization records are intentionally invalid
+      // in v2. Preserve host/TLS identity and user-owned ordering only.
+      const reset: StoreData = {
+        version: STORE_VERSION, host: parsed.host, tls: parsed.tls,
+        hostBootCount: parsed.hostBootCount, manualOrders: parsed.manualOrders,
+        devices: {}, bindings: {}, pairings: {}, deviceGrants: {},
+      };
+      await this.writeData(reset);
+      this.data = reset;
+      return reset;
+    }
+    this.data = parsed;
+    return parsed;
   }
 
   /** Create a fresh store file when absent. */
   async initialize(data: StoreData): Promise<void> {
     await mkdir(this.dataDir, { recursive: true });
+    await this.writeData(data);
     this.data = data;
-    await this.flush();
   }
 
   get current(): StoreData {
@@ -158,9 +170,10 @@ export class BridgeStore {
   /** Serialize one read-modify-write mutation and flush atomically. */
   async mutate<T>(mutator: (data: StoreData) => T): Promise<T> {
     const run = this.chain.then(async () => {
-      const data = this.current;
+      const data = structuredClone(this.current);
       const result = mutator(data);
-      await this.flush();
+      await this.writeData(data);
+      this.data = data;
       return result;
     });
     this.chain = run.then(
@@ -171,7 +184,10 @@ export class BridgeStore {
   }
 
   async flush(): Promise<void> {
-    const data = this.current;
+    await this.writeData(this.current);
+  }
+
+  private async writeData(data: StoreData): Promise<void> {
     const text = JSON.stringify(data, null, 2) + "\n";
     const tempPath = this.filePath + ".tmp";
     await mkdir(dirname(this.filePath), { recursive: true });

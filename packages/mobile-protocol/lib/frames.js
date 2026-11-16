@@ -1,5 +1,5 @@
 /**
- * mobile/v1 wire frames: server-side constructors, client-side parsers and the
+ * mobile/v2 wire frames: server-side constructors, client-side parsers and the
  * exact frame shapes frozen by docs/shared/protocol.md §2–§7.
  */
 import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "./constants.js";
@@ -177,28 +177,4 @@ export function makeDeviceToolCall(input) {
 }
 export function makeDeviceToolCancel(input) {
     return { t: "req", method: "device/tool/cancel", ...input };
-}
-export function makeRelayChallenge(input) {
-    return { t: "relay/challenge", v: PROTOCOL_VERSION, ...input };
-}
-export function makeRelayHelloOk(input) {
-    return { t: "relay/hello_ok", ...input };
-}
-export function makeUplinkHelloOk(input) {
-    return { t: "uplink/hello_ok", ...input };
-}
-export function makeLinkOpen(input) {
-    return { t: "link/open", ...input };
-}
-export function makeLinkClose(input) {
-    return { t: "link/close", ...input };
-}
-export function makeLinkFrame(linkId, frame) {
-    return { t: "link/frame", linkId, frame };
-}
-export function makeLinkRevalidateReq(input) {
-    return { t: "link/revalidate", op: "req", ...input };
-}
-export function makeLinkRevalidateRes(input) {
-    return { t: "link/revalidate", op: "res", ...input };
 }

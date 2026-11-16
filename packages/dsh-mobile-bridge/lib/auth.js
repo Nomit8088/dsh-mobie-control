@@ -4,7 +4,7 @@
  * store is the source of truth for epoch and revocation.
  */
 import { CHALLENGE_TTL_MS, PROTOCOL_VERSION, BridgeError, authProofContext, hostProofContext, signText, verifyText, b64urlDecode, b64urlEncode, randomBytes, } from "@dsh-mobile/protocol";
-export async function createChallenge(hostIdentity, hostId, transportKind = "lan", now = Date.now()) {
+export async function createChallenge(hostIdentity, hostId, transportKind = "tailnet", now = Date.now()) {
     const nonce = b64urlEncode(randomBytes(32));
     const issuedAt = now;
     const expiresAt = now + CHALLENGE_TTL_MS;
@@ -63,7 +63,7 @@ export async function verifyHello(input) {
         fail("auth/bad-proof");
     return { device, binding, certificateExpiresAt: binding.certificateExpiresAt };
 }
-export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch, options) {
+export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch, now = Date.now()) {
     if (bindingId === undefined)
         return { ok: false, code: "auth/unknown-binding" };
     const binding = data.bindings[bindingId];
@@ -78,9 +78,8 @@ export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch, 
         return { ok: false, code: "auth/binding-revoked" };
     if (currentAuthEpoch === undefined || binding.authEpoch !== currentAuthEpoch)
         return { ok: false, code: "auth/epoch-mismatch" };
-    if (options?.authLeaseExpiresAt !== undefined && (options.now ?? Date.now()) >= options.authLeaseExpiresAt) {
-        return { ok: false, code: "auth/lease-expired" };
-    }
+    if (now >= binding.certificateExpiresAt)
+        return { ok: false, code: "auth/certificate-expired" };
     return { ok: true, binding, device };
 }
 export function hostPublicKeyB64(hostIdentity) {

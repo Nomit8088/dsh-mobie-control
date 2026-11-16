@@ -127,11 +127,10 @@ test("RPC gates capability and binding authorization before replay, with unsubsc
   assert.equal(denied.error.code, "auth/binding-revoked");
 });
 
-test("RPC rejects viewer roles, expired relay leases and cross-binding credentials", async () => {
-  for (const mode of ["viewer", "lease", "epoch"]) {
+test("RPC rejects viewer roles and cross-binding credentials", async () => {
+  for (const mode of ["viewer", "epoch"]) {
     const { bridge, connection, rpc } = rpcFixture();
     if (mode === "viewer") bridge.store.current.bindings.b1.role = "viewer";
-    if (mode === "lease") { bridge.store.current.bindings.b1.authMode = "gateway-managed"; connection.authLeaseExpiresAt = Date.now() - 1; }
     if (mode === "epoch") connection.authEpoch = 2;
     assert.equal((await rpc({})).ok, false, mode);
   }

@@ -110,7 +110,7 @@ test("app-client: connectHost reaches ready, refreshSessions works and disconnec
   assert.equal(harness.client.phase.kind, "ready");
   assert.equal(harness.client.currentHost.hostId, harness.bridge.hostId);
   assert.equal(harness.client.reconnecting, false);
-  assert.equal(harness.client.connectionDiagnostics.transport, "lan");
+  assert.equal(harness.client.connectionDiagnostics.transport, "tailnet");
   assert.ok(harness.client.connectionDiagnostics.connectDurationMs >= 0);
   assert.equal(harness.client.connectionDiagnostics.roundTripMs, undefined, "no fabricated RTT before heartbeat");
   assert.ok(Object.isFrozen(harness.client.connectionDiagnostics));
@@ -135,7 +135,7 @@ test("app-client: heartbeat diagnostics clear on disconnect and stale socket can
   t.after(() => h.client.disconnect());
   await h.client.connectHost(h.binding);
   await waitUntil(() => h.client.connectionDiagnostics.roundTripMs !== undefined, 2000, "RTT measurement");
-  assert.equal(h.client.connectionDiagnostics.transport, "lan");
+  assert.equal(h.client.connectionDiagnostics.transport, "tailnet");
   assert.ok(Number.isInteger(h.client.connectionDiagnostics.roundTripMs));
   const oldSocket = h.transport.sockets[0], ping = h.bridge.pings[0];
   const snapshot = h.client.connectionDiagnostics;
@@ -420,7 +420,7 @@ test("app-client: sendMessage while offline is queued and flushed with a stable 
 // ---------------------------------------------------------------------------
 
 test("app-client: concurrent openSession calls share ONE session/subscribe", async () => {
-  // The opening snapshot is the most expensive single frame in mobile/v1, and two
+  // The opening snapshot is the most expensive single frame in mobile/v2, and two
   // code paths (the store's subscribe and the reconnect/resync path) can ask for
   // the same session in the same tick. Each duplicate used to re-transfer the
   // whole window, which is exactly the "opening a session hangs" symptom.

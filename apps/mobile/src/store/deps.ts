@@ -4,7 +4,7 @@
  *
  * The UI never constructs transports, crypto or protocol clients itself: it
  * only talks to the contracts in `src/contracts/**` through this container, so
- * the same store can run against the real mobile/v1 client or the fake client
+ * the same store can run against the real mobile/v2 client or the fake client
  * used by unit tests.
  */
 import type { DeviceControlApi } from "../contracts/device-control.ts";

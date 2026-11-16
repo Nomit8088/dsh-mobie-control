@@ -1,5 +1,5 @@
 /**
- * mobile/v1 App protocol client (P2).
+ * mobile/v2 App protocol client (P2).
  *
  * Pure TypeScript (no React Native / Expo imports) so the same modules run in
  * the Android App, in Node unit tests and in the Node e2e harness:
@@ -34,15 +34,6 @@ export {
   type PairingQrInput,
   type ResolvedPairingTarget,
 } from "./pairing.ts";
-export {
-  gatewayHttpsOrigin,
-  issueGatewaySession,
-  listGatewayHosts,
-  normalizeGatewayWssUrl,
-  type GatewayAuthDeps,
-  type GatewayHostItem,
-  type GatewaySession,
-} from "./gateway-auth.ts";
 export {
   ClientProtocolError,
   PairingError,

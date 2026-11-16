@@ -1,6 +1,6 @@
 /**
  * In-memory per-key token bucket used for Gateway public endpoints.
- * Default: 5 hits / 60s (docs/archive/design/security-v1-draft.md T3 / E7).
+ * The caller supplies the request budget and sliding time window.
  */
 export class RateLimiter {
     hits = new Map();

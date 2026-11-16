@@ -1,5 +1,5 @@
 /**
- * mobile/v1 protocol connection for the App client: challenge/hello handshake,
+ * mobile/v2 protocol connection for the App client: challenge/hello handshake,
  * RPC multiplexing, heartbeat, subscriptions, assistant-stream validation and
  * pending-interaction fan-out.
  *
@@ -26,13 +26,6 @@ import {
   type NotificationEventFrame,
   DEFAULT_LIMITS,
   CAP_DEVICE_CONTROL_V2,
-  CAP_E2EE_V1,
-  E2eeSession,
-  createE2eeEphemeral,
-  e2eeAcceptTranscript,
-  e2eeHelloTranscript,
-  readE2eeAccept,
-  type E2eeEphemeral,
   parseDeviceControlRequest,
   type DeviceControlEventFrame,
   type DeviceControlMethod,
@@ -42,7 +35,6 @@ import {
   b64urlEncode,
   frameByteLength,
   hostProofContext,
-  relayProofContext,
   type AnswerValue,
   type ApprovalRequestFrame,
   type ArchivedFilter,
@@ -51,9 +43,6 @@ import {
   type BindingRevokedFrame,
   type ByeFrame,
   type ChallengeFrame,
-  type RelayChallengeFrame,
-  type RelayHelloFrame,
-  type RelayHelloOkFrame,
   type DeviceToolCallArgs,
   type DeviceToolCallFrame,
   type DeviceToolCancelFrame,
@@ -246,22 +235,12 @@ export interface ConnectionOptions {
   handshakeTimeoutMs?: number;
   /** Nonnegative client-local waiting capacity; 0 rejects when all slots are occupied. */
   maxQueuedRequests?: number;
-  /** P3: transport kind (defaults to "lan") */
-  transportKind?: "lan" | "relay";
-  /** P3: relay parameters when transportKind is "relay" */
-  relayParams?: {
-    gatewayUrl: string;
-    gatewayPin: string;
-    sessionToken: string;
-  };
 }
 
 /** Server→client frames; kept in one union for the onFrame tap. */
 export type ServerFrame =
   | NotificationEventFrame
   | ChallengeFrame
-  | RelayChallengeFrame
-  | RelayHelloOkFrame
   | HelloOkFrame
   | PongFrame
   | ResFrame
@@ -369,13 +348,13 @@ function certificateFailureCode(reason: CertificateFailure | undefined): string 
 // ---------------------------------------------------------------------------
 
 /**
- * One authenticated mobile/v1 connection. A new WebSocket is always a new
+ * One authenticated mobile/v2 connection. A new WebSocket is always a new
  * connection generation (§2.3); the App client creates a fresh instance per
  * dial. Implements contracts/client.ts `MobileConnection`.
  */
 export class ProtocolConnection {
   readonly binding: HostBinding;
-  readonly transportKind: "lan" | "relay";
+  readonly transportKind = "tailnet" as const;
   private readonly options: ConnectionOptions;
   private readonly transport: PinnedTransport;
   private readonly crypto: DeviceCrypto;
@@ -395,10 +374,8 @@ export class ProtocolConnection {
   private negotiatedCaps: string[] = [];
   private handshake: { resolve: (value: HelloOkFrame) => void; reject: (error: ClientProtocolError) => void } | undefined;
   private handshakeTimer: TimerHandle | undefined;
-  private e2ee: E2eeSession | undefined;
-  private e2eePending = false;
-  private e2eeClientKey: E2eeEphemeral | undefined;
   private challengeReceived = false;
+  private helloSent = false;
   private readonly pending = new Map<string, PendingRpc>();
   /** Includes queued requests and requests still waiting on async request IDs. */
   private readonly activeRpcs = new Set<PendingRpc>();
@@ -424,7 +401,6 @@ export class ProtocolConnection {
   constructor(options: ConnectionOptions) {
     this.options = options;
     this.binding = options.binding;
-    this.transportKind = options.transportKind ?? "lan";
     this.transport = options.transport;
     this.crypto = options.crypto;
     this.callbacks = options.callbacks ?? {};
@@ -480,7 +456,7 @@ export class ProtocolConnection {
     const logger = this.options.logger;
     if (logger === undefined) return;
     try {
-      logger("[mobile/v1] " + line);
+      logger("[mobile/v2] " + line);
     } catch {
       // Logging must never break the protocol loop.
     }
@@ -503,6 +479,7 @@ export class ProtocolConnection {
       this.state = "closed";
       throw new ClientProtocolError("auth/device-key-unavailable", "无法读取设备密钥：" + errorText(error), { retryable: false });
     }
+    if (this.state !== "connecting") throw new ClientProtocolError("transport/closed", "连接已取消", { retryable: false });
     const device = this.identity;
     if (!isNonEmptyString(device.deviceId) || !isNonEmptyString(device.publicKeyB64url)) {
       this.state = "closed";
@@ -524,14 +501,7 @@ export class ProtocolConnection {
     }, this.handshakeTimeoutMs);
     unrefTimer(this.handshakeTimer);
     try {
-      const targetUrl = this.transportKind === "relay"
-        ? `${this.options.relayParams!.gatewayUrl.replace(/\/+$/, "")}/v1/connect`
-        : this.binding.wsUrl;
-      const targetPin = this.transportKind === "relay"
-        ? this.options.relayParams!.gatewayPin
-        : this.binding.tlsFp;
-
-      this.socket = this.transport.openSocket(targetUrl, targetPin, {
+      this.socket = this.transport.openSocket(this.binding.wsUrl, this.binding.tlsFp, {
         onOpen: () => this.handleSocketOpen(),
         onText: (text) => this.handleSocketText(text),
         onClose: (code, reason) => this.handleSocketClose(code, reason),
@@ -574,23 +544,6 @@ export class ProtocolConnection {
       this.failProtocol("protocol/bad-frame", "server frame is not JSON");
       return;
     }
-    if (this.e2ee !== undefined) {
-      try {
-        decoded = JSON.parse(this.e2ee.open(decoded));
-      } catch {
-        this.failProtocol("protocol/bad-frame", "e2ee open failed");
-        return;
-      }
-    } else if (this.e2eePending) {
-      void this.handleE2eeAccept(decoded).catch((error: unknown) => {
-        this.e2eeClientKey?.secretKey.fill(0);
-        this.e2eeClientKey = undefined;
-        this.e2eePending = false;
-        if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
-        else this.failHandshake(new ClientProtocolError("protocol/bad-frame", errorText(error), { retryable: false }), 4003);
-      });
-      return;
-    }
     if (!isRecord(decoded) || !isNonEmptyString(decoded.t)) {
       this.failProtocol("protocol/bad-frame", "server frame has no type");
       return;
@@ -610,15 +563,6 @@ export class ProtocolConnection {
 
   private dispatchFrame(frame: ServerFrame): void {
     switch (frame.t) {
-      case "relay/challenge":
-        void this.handleRelayChallenge(frame as RelayChallengeFrame).catch((error: unknown) => {
-          if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
-          else this.failHandshake(new ClientProtocolError("protocol/bad-frame", errorText(error), { retryable: false }), 4003);
-        });
-        return;
-      case "relay/hello_ok":
-        this.handleRelayHelloOk(frame as RelayHelloOkFrame);
-        return;
       case "challenge":
         void this.handleChallenge(frame).catch((error: unknown) => {
           if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
@@ -684,44 +628,6 @@ export class ProtocolConnection {
     }
   }
 
-  private async handleRelayChallenge(challenge: RelayChallengeFrame): Promise<void> {
-    if (this.state !== "handshaking") {
-      throw new ClientProtocolError("protocol/bad-frame", "relay/challenge received outside the handshake", { retryable: false });
-    }
-    const relayParams = this.options.relayParams;
-    if (!relayParams) {
-      throw new ClientProtocolError("protocol/transport-mismatch", "missing relayParams for relay connection", { retryable: false });
-    }
-    const identity = this.identity;
-    if (!identity) {
-      throw new ClientProtocolError("auth/device-key-unavailable", "设备身份尚未加载", { retryable: false });
-    }
-
-    const context = relayProofContext(
-      challenge.nonce,
-      challenge.gatewayId,
-      this.binding.hostId,
-      identity.deviceId,
-      this.binding.bindingId
-    );
-    const sig = await this.crypto.signText(context);
-
-    this.sendFrame({
-      t: "relay/hello",
-      v: PROTOCOL_VERSION,
-      sessionToken: relayParams.sessionToken,
-      hostId: this.binding.hostId,
-      deviceId: identity.deviceId,
-      bindingId: this.binding.bindingId,
-      proof: { alg: "Ed25519", sig },
-    });
-  }
-
-  private handleRelayHelloOk(helloOk: RelayHelloOkFrame): void {
-    if (this.state !== "handshaking") return;
-    this.log("relay/hello_ok: route=" + helloOk.route.hostId + " linkId=" + helloOk.route.linkId);
-  }
-
   private async handleChallenge(challenge: ChallengeFrame): Promise<void> {
     if (this.state !== "handshaking") {
       throw new ClientProtocolError("protocol/bad-frame", "challenge received outside the handshake", { retryable: false });
@@ -749,6 +655,7 @@ export class ProtocolConnection {
     if (!isRecord(challenge.hostProof) || challenge.hostProof.alg !== "Ed25519" || !isNonEmptyString(challenge.hostProof.sig)) {
       throw new ClientProtocolError("protocol/bad-frame", "challenge hostProof 字段无效", { retryable: false });
     }
+    this.challengeReceived = true;
     const identity = this.identity;
     if (identity === undefined) throw new ClientProtocolError("auth/device-key-unavailable", "设备身份尚未加载", { retryable: false });
     if (this.binding.authEpoch !== this.binding.certificate.authEpoch) {
@@ -760,9 +667,10 @@ export class ProtocolConnection {
       hostId: this.binding.hostId,
       deviceId: identity.deviceId,
       devicePubKey: identity.publicKeyB64url,
-      tlsFp: this.transportKind === "relay" ? undefined : this.binding.tlsFp,
+      tlsFp: this.binding.tlsFp,
       now: this.now(),
     });
+    if (this.state !== "handshaking") return;
     if (!verification.ok) {
       throw new ClientProtocolError(certificateFailureCode(verification.reason), "绑定证书校验失败：" + String(verification.reason), {
         retryable: false,
@@ -770,6 +678,7 @@ export class ProtocolConnection {
     }
     const hostProofContextText = hostProofContext(challenge.nonce, challenge.hostId, this.transportKind);
     const hostProofOk = await this.crypto.verifyText(this.binding.hostPubKey, hostProofContextText, challenge.hostProof.sig);
+    if (this.state !== "handshaking") return;
     if (!hostProofOk) {
       throw new ClientProtocolError(
         "auth/bad-proof",
@@ -782,6 +691,7 @@ export class ProtocolConnection {
     const helloProof = await this.crypto.signText(
       authProofContext(challenge.nonce, this.binding.hostId, identity.deviceId, this.binding.bindingId, authEpoch),
     );
+    if (this.state !== "handshaking") return;
     this.offeredCaps = [...new Set([
       ...this.requestedCaps,
       ...(this.options.optionalCaps ?? []).filter((cap) => challenge.caps?.includes(cap)),
@@ -802,8 +712,8 @@ export class ProtocolConnection {
       },
       caps: [...this.offeredCaps],
     };
-    this.challengeReceived = true;
     try {
+      this.helloSent = true;
       this.sendFrame(hello);
     } catch (error) {
       throw error instanceof ClientProtocolError
@@ -813,7 +723,7 @@ export class ProtocolConnection {
   }
 
   private handleHelloOk(frame: HelloOkFrame): void {
-    if (this.state !== "handshaking" || !this.challengeReceived) {
+    if (this.state !== "handshaking" || !this.helloSent) {
       this.failProtocol("protocol/bad-frame", "unexpected hello_ok");
       return;
     }
@@ -828,68 +738,6 @@ export class ProtocolConnection {
     this.limitsValue = normalizeLimits(frame.limits);
     const serverCaps = new Set(frame.caps);
     this.negotiatedCaps = this.offeredCaps.filter((cap) => serverCaps.has(cap));
-    if (this.negotiatedCaps.includes(CAP_E2EE_V1)) {
-      void this.beginE2ee(frame).catch((error: unknown) => {
-        this.e2eeClientKey?.secretKey.fill(0);
-        this.e2eeClientKey = undefined;
-        this.e2eePending = false;
-        if (error instanceof ClientProtocolError) this.failHandshake(error, this.closeCodeForWire(error.code));
-        else this.failHandshake(new ClientProtocolError("protocol/bad-frame", errorText(error), { retryable: false }), 4003);
-      });
-      return;
-    }
-    this.finishReady(frame);
-  }
-
-  private e2eeContext(frame: HelloOkFrame) {
-    const identity = this.identity;
-    if (identity === undefined) {
-      throw new ClientProtocolError("protocol/bad-frame", "e2ee identity is missing", { retryable: false });
-    }
-    return {
-      hostId: this.binding.hostId,
-      deviceId: identity.deviceId,
-      bindingId: this.binding.bindingId,
-      authEpoch: this.binding.authEpoch,
-      generation: frame.generation,
-      hostBootId: frame.hostBootId,
-    };
-  }
-
-  private async beginE2ee(frame: HelloOkFrame): Promise<void> {
-    if (this.state !== "handshaking") return;
-    const { e2eeEphemeralSeed } = await import("./e2ee-random.ts");
-    const seed = await e2eeEphemeralSeed();
-    let ephemeral;
-    try {
-      if (this.state !== "handshaking") return;
-      ephemeral = createE2eeEphemeral(seed);
-    } finally {
-      seed?.fill(0);
-    }
-    this.e2eeClientKey = ephemeral;
-    this.e2eePending = true;
-    const transcript = e2eeHelloTranscript(this.e2eeContext(frame), ephemeral.publicKey);
-    const sig = await this.crypto.signText(transcript);
-    if (this.state !== "handshaking" || !this.e2eePending) return;
-    this.sendFrame({ t: "e2ee/hello", v: 1, ek: ephemeral.publicKey, sig });
-  }
-
-  private async handleE2eeAccept(value: unknown): Promise<void> {
-    const frame = this.helloOk;
-    const ephemeral = this.e2eeClientKey;
-    if (!this.e2eePending || frame === undefined || ephemeral === undefined) {
-      throw new ClientProtocolError("protocol/bad-frame", "unexpected e2ee accept", { retryable: false });
-    }
-    const accept = readE2eeAccept(value);
-    if (accept === undefined) throw new ClientProtocolError("protocol/bad-frame", "e2ee accept is invalid", { retryable: false });
-    const transcript = e2eeAcceptTranscript(this.e2eeContext(frame), ephemeral.publicKey, accept.ek);
-    const ok = await this.crypto.verifyText(this.binding.hostPubKey, transcript, accept.sig);
-    if (!ok) throw new ClientProtocolError("auth/bad-proof", "e2ee accept proof failed", { retryable: false });
-    if (this.state !== "handshaking") return;
-    this.e2ee = E2eeSession.open({ role: "client", secretKey: ephemeral.secretKey, remotePublicKey: accept.ek, acceptTranscript: transcript });
-    this.e2eeClientKey = undefined;
-    this.e2eePending = false;
     this.finishReady(frame);
   }
 
@@ -953,8 +801,7 @@ export class ProtocolConnection {
         throw new ClientProtocolError("protocol/unsupported-capability", "bridge 未启用必需能力 " + required, { retryable: false });
       }
     }
-    if (this.transportKind === "lan" && frame.binding.authMode !== "lan-local") {
-      // P1 LAN bindings are lan-local; gateway-managed leases are P3 (§3.3.3).
+    if (frame.binding.authMode !== "host-local") {
       throw new ClientProtocolError("protocol/unsupported-capability", "当前版本不支持 authMode=" + String(frame.binding.authMode), {
         retryable: false,
       });
@@ -1007,20 +854,12 @@ export class ProtocolConnection {
   // Socket lifecycle
   // -------------------------------------------------------------------------
 
-  private sendFrame(frame: HelloFrame | RelayHelloFrame | ReqFrame | ByeFrame | ResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame | { t: "ping"; at: number } | { t: "e2ee/hello"; v: 1; ek: string; sig: string }): void {
+  private sendFrame(frame: HelloFrame | ReqFrame | ByeFrame | ResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame | { t: "ping"; at: number }): void {
     const socket = this.socket;
     if (socket === undefined || this.state === "closed") {
       throw new ClientProtocolError("transport/closed", "connection is not open", { retryable: true });
     }
     let text = JSON.stringify(frame);
-    if (this.e2ee !== undefined) {
-      try {
-        text = this.e2ee.seal(text);
-      } catch {
-        this.failProtocol("protocol/bad-frame", "e2ee seal failed");
-        throw new ClientProtocolError("protocol/bad-frame", "e2ee seal failed", { retryable: false });
-      }
-    }
     const bytes = frameByteLength(text);
     if (bytes > MAX_INBOUND_FRAME_BYTES) {
       throw new ClientProtocolError("transport/frame-too-large", "outbound frame is " + String(bytes) + " bytes (max 256 KiB)", {
@@ -1458,12 +1297,6 @@ export class ProtocolConnection {
     if (!this.rpcIsCurrent(entry)) return;
     const frame: ReqFrame = { t: "req", id, method: entry.method, args: entry.args };
     let text = JSON.stringify(frame);
-    if (this.negotiatedCaps.includes(CAP_E2EE_V1)) {
-      if (this.e2ee === undefined) {
-        throw new ClientProtocolError("protocol/not-ready", "e2ee session is not ready", { retryable: false });
-      }
-      text = this.e2ee.seal(text);
-    }
     const bytes = frameByteLength(text);
     if (bytes > MAX_INBOUND_FRAME_BYTES) {
       throw new ClientProtocolError("transport/frame-too-large", "request frame is " + String(bytes) + " bytes (max 256 KiB)", {

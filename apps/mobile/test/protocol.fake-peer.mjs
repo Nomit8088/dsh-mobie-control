@@ -1,5 +1,5 @@
 /**
- * Shared fake bridge/transport for the mobile/v1 protocol client tests.
+ * Shared fake bridge/transport for the mobile/v2 protocol client tests.
  *
  * Emulates the P1 bridge at wire level using *real* Ed25519 host/device keys and
  * the frozen signing contexts from @dsh-mobile/protocol, so the client is
@@ -23,10 +23,6 @@ import {
   signBytes,
   signText,
   verifyText,
-  E2eeSession,
-  createE2eeEphemeral,
-  e2eeAcceptTranscript,
-  e2eeHelloTranscript,
 } from "@dsh-mobile/protocol";
 import { TlsPinMismatchError, TransportError } from "../src/contracts/transport.ts";
 
@@ -90,7 +86,6 @@ export class FakeTransport {
     this.httpHandler = null;
     this.onFrame = null;
     this.onOpenHook = null;
-    this.sealer = null;
     this.rawOutbound = [];
     this.openError = null;
   }
@@ -116,10 +111,6 @@ export class FakeTransport {
         if (record.closed) throw new Error("fake socket is closed");
         this.rawOutbound.push(text);
         let frame = JSON.parse(text);
-        if (frame !== null && typeof frame === "object" && frame.t === "seal") {
-          if (this.sealer === null) throw new Error("unexpected seal");
-          frame = JSON.parse(this.sealer.open(frame));
-        }
         this.onFrame?.(frame, record);
       },
       close: (code, reason) => {
@@ -135,7 +126,7 @@ export class FakeTransport {
   emit(frame) {
     const record = this.active;
     if (record === null || record.closed) return false;
-    const text = this.sealer === null ? JSON.stringify(frame) : this.sealer.seal(JSON.stringify(frame));
+    const text = JSON.stringify(frame);
     queueMicrotask(() => {
       if (record.closed) return;
       record.handlers.onText(text);
@@ -158,7 +149,7 @@ export class FakeTransport {
 }
 
 // ---------------------------------------------------------------------------
-// FakeBridge (mobile/v1 server emulation)
+// FakeBridge (mobile/v2 server emulation)
 // ---------------------------------------------------------------------------
 
 export async function createFakeBridge(transport, options = {}) {
@@ -228,7 +219,7 @@ export async function createFakeBridge(transport, options = {}) {
     requestHook: options.requestHook ?? null,
     handlers: new Map(),
     snapshotFactory: options.snapshotFactory ?? null,
-    wsUrl: options.wsUrl ?? "wss://127.0.0.1:3780/mobile/v1",
+    wsUrl: options.wsUrl ?? "wss://100.64.0.8:3780/mobile/v2",
     challengeCount: 0,
     close: null,
 
@@ -322,7 +313,6 @@ export async function createFakeBridge(transport, options = {}) {
     },
 
     sendChallenge: async () => {
-      transport.sealer = null;
       const nonce = b64urlRandom(32);
       let frame = {
         t: "challenge",
@@ -333,8 +323,8 @@ export async function createFakeBridge(transport, options = {}) {
         nonce,
         issuedAt: nowMs(),
         expiresAt: nowMs() + 30_000,
-        transport: { kind: "lan" },
-        hostProof: { alg: "Ed25519", sig: await signText(hostIdentity.privateKey, hostProofContext(nonce, hostId, "lan")) },
+        transport: { kind: "tailnet" },
+        hostProof: { alg: "Ed25519", sig: await signText(hostIdentity.privateKey, hostProofContext(nonce, hostId, "tailnet")) },
       };
       if (bridge.challengeMutator !== null) frame = await bridge.challengeMutator(frame, { hostIdentity, transport });
       bridge.challengeCount += 1;
@@ -360,7 +350,7 @@ export async function createFakeBridge(transport, options = {}) {
           role: "operator",
           authEpoch,
           certificateExpiresAt,
-          authMode: "lan-local",
+          authMode: "host-local",
         },
         caps,
         limits,
@@ -493,10 +483,6 @@ export async function createFakeBridge(transport, options = {}) {
         await bridge.handleHello(frame);
         return;
       }
-      if (frame.t === "e2ee/hello") {
-        await bridge.acceptE2ee(frame);
-        return;
-      }
       if (frame.t === "ping") {
         bridge.pings.push(frame);
         if (bridge.respondToPing) bridge.sendPong(frame.at);
@@ -545,34 +531,6 @@ export async function createFakeBridge(transport, options = {}) {
         return;
       }
       bridge.sendHelloOk();
-    },
-
-    acceptE2ee: async (frame) => {
-      const hello = bridge.hellos.at(-1);
-      const expected = options.expectedDevice;
-      if (hello === undefined || expected === undefined) {
-        bridge.sendBye(4003, "e2ee-unavailable");
-        return;
-      }
-      const context = {
-        hostId,
-        deviceId: hello.deviceId,
-        bindingId: hello.bindingId,
-        authEpoch: hello.authEpoch,
-        generation: bridge.generation,
-        hostBootId: bridge.hostBootId,
-      };
-      const transcript = e2eeHelloTranscript(context, frame.ek);
-      const ok = await verifyText(b64urlDecode(expected.publicKeyB64url), transcript, frame.sig);
-      if (!ok) {
-        bridge.sendBye(4003, "e2ee-bad-proof");
-        return;
-      }
-      const ephemeral = createE2eeEphemeral();
-      const acceptTranscript = e2eeAcceptTranscript(context, frame.ek, ephemeral.publicKey);
-      const sig = await signText(hostIdentity.privateKey, acceptTranscript);
-      transport.emit({ t: "e2ee/accept", v: 1, ek: ephemeral.publicKey, sig });
-      transport.sealer = E2eeSession.open({ role: "host", secretKey: ephemeral.secretKey, remotePublicKey: frame.ek, acceptTranscript });
     },
 
     async handleReq(frame) {
@@ -679,7 +637,7 @@ export async function makePairingQr(options) {
   const hostId = options.hostId ?? (await deriveHostId(hostIdentity.publicKey));
   const tlsFp = options.tlsFp ?? b64urlEncode(new Uint8Array(32).fill(9));
   const code = options.code ?? "K7Q2-M4XZ";
-  const wsUrl = options.wsUrl ?? "wss://192.168.1.8:3780/mobile/v1";
+  const wsUrl = options.wsUrl ?? "wss://100.64.0.8:3780/mobile/v2";
   const expiresAt = options.expiresAt ?? nowMs() + 60_000;
   const uri = encodePairingUri({
     v: PROTOCOL_VERSION,
@@ -690,8 +648,6 @@ export async function makePairingQr(options) {
     fp: tlsFp,
     c: code,
     exp: expiresAt,
-    ...(options.gu === undefined ? {} : { gu: options.gu }),
-    ...(options.gp === undefined ? {} : { gp: options.gp }),
   });
   return { uri, hostIdentity, hostId, tlsFp, code, wsUrl, expiresAt, hostPubKey: b64urlEncode(hostIdentity.publicKey) };
 }
@@ -754,7 +710,7 @@ export function makeClaimResponder(options) {
         },
         binding: { bindingId, role: "operator", authEpoch },
         certificate,
-        endpoints: { wss: options.wsUrl ?? "wss://192.168.1.8:3780/mobile/v1" },
+        endpoints: { wss: options.wsUrl ?? "wss://100.64.0.8:3780/mobile/v2" },
         ...(options.duplicate === true ? { duplicate: true } : {}),
       });
     },

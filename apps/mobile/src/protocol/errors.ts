@@ -1,5 +1,5 @@
 /**
- * Client-side error model and close-code classification for the mobile/v1 App
+ * Client-side error model and close-code classification for the mobile/v2 App
  * client.
  *
  * Wire errors keep the frozen envelope of docs/shared/protocol.md §4.3; the codes in
@@ -21,7 +21,7 @@ import type { WireError } from "@dsh-mobile/protocol";
 
 export type CloseSource = "server" | "client" | "transport";
 
-/** Final, one-time description of how a mobile/v1 connection ended. */
+/** Final, one-time description of how a mobile/v2 connection ended. */
 export interface CloseInfo {
   /** WebSocket/bye close code (§2.8). 4000+ are app codes. */
   code: number;

@@ -23,11 +23,11 @@ RUN printf 'packages:\n  - "packages/*"\n' > pnpm-workspace.yaml \
 USER dshgw
 WORKDIR /opt/dsh/packages/gateway
 
-# Persist sqlite, TLS material, admin.token, worker.credential.
+# Persist the update ledger/artifacts, TLS material and admin.token.
 # Directory should be 0700 on the host bind-mount as well.
 VOLUME ["/var/lib/dsh-gateway"]
 
-# Public WSS / HTTPS only. Admin HTTP is 127.0.0.1:8444 inside the
+# Public APK HTTPS only. Admin HTTP is 127.0.0.1:8444 inside the
 # container and is intentionally not EXPOSEd.
 EXPOSE 8443
 

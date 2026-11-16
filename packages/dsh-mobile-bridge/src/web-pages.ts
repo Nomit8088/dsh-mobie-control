@@ -102,7 +102,7 @@ async function dispatch(deps: WebPagesDeps, request: IncomingMessage, response: 
       return;
     }
     const qr = (pairing.qr as Record<string, unknown> | undefined) ?? {};
-    const currentIp = ip || String(qr.u || "").replace(/^wss?:\/\/([^:/]+).*/, "$1");
+    const currentIp = ip || (qr.u ? new URL(String(qr.u)).hostname.replace(/^\[|\]$/g, "") : "");
     replyHtml(
       response,
       200,
@@ -114,7 +114,7 @@ async function dispatch(deps: WebPagesDeps, request: IncomingMessage, response: 
         hostName: String(qr.hn || "我的电脑"),
         hostId: String(qr.h || ""),
         tlsFp: String(qr.fp || ""),
-        lanAddresses: Array.isArray(pairing.lanAddresses) ? (pairing.lanAddresses as string[]) : [],
+        tailnetAddresses: Array.isArray(pairing.tailnetAddresses) ? (pairing.tailnetAddresses as string[]) : [],
         currentIp,
         links: webLinks(),
       }),

@@ -1,5 +1,5 @@
 /**
- * DSH mobile — P1 LAN TLS lab shared helpers.
+ * DSH mobile — mobile/v2 tailnet TLS lab shared helpers.
  *
  * Purpose: verify self-signed certificate generation (selfsigned 5.5.0), SPKI
  * SHA-256 pinning (base64url), and the exact Node/ws client behavior for a
@@ -10,7 +10,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import os from 'node:os';
+import { resolveTailnetHost } from '../mobile-e2e/lib/tailnet.mjs';
 import path from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
@@ -25,34 +25,10 @@ export const CERT_DAYS = 365;
 /** TLS lab ports (non-conflicting with DSH web 3080 and other lab tasks). */
 export const LAB_PORT = 3996;
 
-/**
- * Every non-internal IPv4 address of this host (link-local 169.254/16 skipped).
- * @returns {{ iface: string, address: string }[]}
- */
-export function lanIPv4Addresses() {
-  const out = [];
-  for (const [iface, addrs] of Object.entries(os.networkInterfaces())) {
-    for (const addr of addrs ?? []) {
-      const family = typeof addr.family === 'string' ? addr.family : String(addr.family);
-      if (family !== 'IPv4' && family !== '4') continue;
-      if (addr.internal) continue;
-      if (addr.address.startsWith('169.254.')) continue;
-      out.push({ iface, address: addr.address });
-    }
-  }
-  return out;
-}
-
-/**
- * The exact selfsigned 5.5.0 inputs used for the bridge listener certificate.
- */
-export function buildCertPlan({ days = CERT_DAYS, lanIPs = lanIPv4Addresses() } = {}) {
-  const altNames = [
-    { type: 2, value: 'localhost' }, // DNS:localhost
-    { type: 7, ip: '127.0.0.1' }, // IPv4 loopback
-    { type: 7, ip: '::1' }, // IPv6 loopback
-    ...lanIPs.map((entry) => ({ type: 7, ip: entry.address })),
-  ];
+/** The certificate covers only the selected local system-tailnet IP. */
+export function buildCertPlan({ days = CERT_DAYS, tailnetHost = process.env.CETUS_TAILNET_HOST } = {}) {
+  tailnetHost = resolveTailnetHost(tailnetHost);
+  const altNames = [{ type: 7, ip: tailnetHost }];
   // 5 min backdate absorbs small host/phone clock skew; total validity = 365 days.
   const notBeforeDate = new Date(Date.now() - 5 * 60 * 1000);
   const notAfterDate = new Date(notBeforeDate.getTime() + days * 24 * 3600 * 1000);
@@ -70,7 +46,7 @@ export function buildCertPlan({ days = CERT_DAYS, lanIPs = lanIPv4Addresses() } 
       { name: 'subjectAltName', altNames },
     ],
   };
-  return { attrs, options, altNames, notBeforeDate, notAfterDate, days, lanIPs };
+  return { attrs, options, altNames, notBeforeDate, notAfterDate, days, tailnetHost };
 }
 
 /** Human/JSON summary of a cert plan (Dates to ISO strings, no live objects). */
@@ -87,7 +63,7 @@ export function summarizeCertPlan(plan) {
     },
     validityDays: plan.days,
     san: plan.altNames,
-    lan: plan.lanIPs,
+    tailnetHost: plan.tailnetHost,
   };
 }
 
@@ -100,7 +76,9 @@ export async function ensureCertificate({
   baseName = 'server',
   force = false,
   days = CERT_DAYS,
+  tailnetHost = process.env.CETUS_TAILNET_HOST,
 } = {}) {
+  tailnetHost = resolveTailnetHost(tailnetHost);
   await fsp.mkdir(outDir, { recursive: true });
   const crtPath = path.join(outDir, baseName + '.crt');
   const keyPath = path.join(outDir, baseName + '.key');
@@ -117,10 +95,12 @@ export async function ensureCertificate({
     } catch {
       meta = null;
     }
-    return { certPem, keyPem, crtPath, keyPath, metaPath, reused: true, plan: meta?.plan ?? null, meta };
+    if (meta?.plan?.tailnetHost === tailnetHost && meta.plan.validityDays === days) {
+      return { certPem, keyPem, crtPath, keyPath, metaPath, reused: true, plan: meta.plan, meta };
+    }
   }
 
-  const plan = buildCertPlan({ days });
+  const plan = buildCertPlan({ days, tailnetHost });
   const pems = await generate(plan.attrs, plan.options);
   if (!pems || !pems.cert || !pems.private) throw new Error('selfsigned.generate returned no cert/private key');
 

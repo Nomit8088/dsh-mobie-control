@@ -40,11 +40,9 @@ import { CommandCatalogService } from "./command-catalog.js";
 import { ControlSettingsService } from "./control-settings.js";
 import { WorkspaceService } from "./workspaces.js";
 import { BridgeStore, identityFromStored, newStoreData } from "./store.js";
-import { buildSyncBindings } from "./sync-bindings.js";
-import { generateTlsMaterial, localLanAddresses, pickLanAddress, validateTlsMaterial } from "./tls.js";
+import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.js";
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
-import { GatewayUplinkClient } from "./gateway-uplink.js";
 import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.js";
 /** Client-minted upload ids are URL-safe and stable across reconnects. */
 const UPLOAD_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
@@ -354,7 +352,6 @@ export class Bridge {
     controls;
     commandCatalog;
     transport;
-    gatewayUplink;
     admin;
     /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
     adminToken = "";
@@ -411,7 +408,7 @@ export class Bridge {
         this.adminTokenPath = adminToken.path;
         this.adminTokenCreated = adminToken.created;
         const tls = data.tls;
-        const bindHost = this.config.host ?? pickLanAddress();
+        const bindHost = pickTailnetAddress(this.config.host);
         const port = this.config.port ?? 3780;
         const adminHost = this.config.adminHost ?? "127.0.0.1";
         const adminPort = this.config.adminPort ?? 3781;
@@ -455,9 +452,7 @@ export class Bridge {
                 hostBootId: this.hostBootId,
                 authorize: (sink) => {
                     const connection = sink;
-                    const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
-                        now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt,
-                    });
+                    const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
                     return authorization.ok && authorization.binding.role === "operator" && authorization.binding.deviceId === connection.deviceId && authorization.binding.certificateExpiresAt > Date.now();
                 },
                 ...(workspaces.available ? { workspaceIdForSession: (id) => workspaces.workspaceIdFor(id) } : {}),
@@ -606,9 +601,7 @@ export class Bridge {
                     // operator explicitly enables the mutating surface.
                     writeEnabled: this.config.deviceWriteEnabled === true,
                     authorize: (connection) => {
-                        const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
-                            now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt,
-                        });
+                        const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
                         return result.ok ? { ok: true } : { ok: false, code: result.code };
                     },
                     // DSH approval hook for write tools: `{kind:'ask'}` per call (the
@@ -624,7 +617,7 @@ export class Bridge {
                     tools: toolsRuntime,
                     hostBootId: this.hostBootId,
                     authorize: (connection) => {
-                        const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, { now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt });
+                        const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
                         return result.ok ? { ok: true } : { ok: false, code: result.code };
                     },
                     getService: (name) => this.optionalService(name),
@@ -694,7 +687,7 @@ export class Bridge {
             adminHost,
             adminPort,
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
-            pairingHandler: (body, remoteIp, reqHost) => this.handlePairClaim(body, remoteIp, reqHost),
+            pairingHandler: (body, remoteIp) => this.handlePairClaim(body, remoteIp),
         }, {
             onReady: (connection) => {
                 this.log("info", "phone authenticated: device=" +
@@ -765,61 +758,8 @@ export class Bridge {
         this.maintenanceTimer.unref?.();
         this.startOwnerWithRetry();
         const pairingInfo = await this.issuePairing();
-        this.log("info", "P1 bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
+        this.log("info", "tailnet bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
         this.log("info", "pairing code issued (not logged; open " + WEB_PAGES_PATH + "/pair in the DSH Web UI or GET /admin/pair/new on the admin port), expires " + new Date(pairingInfo.expiresAt).toISOString());
-        // `gatewayEnabled` alone is not enough to open the uplink: the endpoint, the
-        // pin and the worker credential are all required. Report exactly which one
-        // is missing — a silently idle uplink looks identical to a healthy one
-        // until someone notices relay is down.
-        if (this.config.gatewayEnabled && this.transport) {
-            const missing = [
-                this.config.gatewayUrl ? undefined : "gatewayUrl",
-                this.config.gatewayPin ? undefined : "gatewayPin",
-                this.config.gatewayWorkerCredential ? undefined : "gatewayWorkerCredential",
-            ].filter((field) => field !== undefined);
-            if (missing.length > 0) {
-                this.log("error", "gatewayEnabled is true but " +
-                    missing.join(", ") +
-                    " is empty; the uplink will not start (copy the gateway's worker.credential and pin into the bridge config).");
-            }
-        }
-        this.gatewayUplink = this.createGatewayUplink();
-        this.gatewayUplink?.start();
-    }
-    /**
-     * Build the gateway uplink for the current config, or `undefined` when the
-     * uplink is disabled or incompletely configured.
-     *
-     * Split out of `start()` so the wiring is reachable from tests without opening
-     * a socket: constructing the client has no side effects, and a test can assert
-     * that `getSyncBindings` really reaches `gatewaySyncBindings()` (and therefore
-     * the "never silent" warning) instead of merely that the seam method works.
-     */
-    createGatewayUplink() {
-        if (!(this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin && this.transport)) {
-            return undefined;
-        }
-        return new GatewayUplinkClient({
-            gatewayUrl: this.config.gatewayUrl,
-            gatewayPin: this.config.gatewayPin,
-            workerCredential: this.config.gatewayWorkerCredential,
-            enrollCode: this.config.gatewayEnrollCode,
-            transport: this.transport,
-            getSyncBindings: () => this.gatewaySyncBindings(),
-            getRevokedBindingIds: () => {
-                const data = this.store?.current;
-                if (!data)
-                    return [];
-                return Object.values(data.bindings).filter((b) => b.revokedAt !== undefined).map((b) => b.bindingId);
-            },
-            hostAuthEpoch: () => {
-                const data = this.store?.current;
-                if (!data)
-                    return 1;
-                return Object.values(data.bindings).reduce((max, b) => Math.max(max, b.authEpoch), 1);
-            },
-            log: (level, msg) => this.log(level, msg),
-        });
     }
     async initializeStore() {
         await mkdir(this.dataDir, { recursive: true });
@@ -830,7 +770,7 @@ export class Bridge {
             if (!validateTlsMaterial(data.tls).ok) {
                 this.log("warn", "stored TLS material is invalid or expired; regenerating (existing phone pins become stale)");
                 const hostName = data.host.hostName;
-                const generated = await generateTlsMaterial(hostName, localLanAddresses());
+                const generated = await generateTlsMaterial(hostName, localTailnetAddresses());
                 await store.mutate((state) => {
                     state.tls = { ...generated.material, createdAt: generated.material.createdAt };
                 });
@@ -844,7 +784,7 @@ export class Bridge {
             const hostPubKey = b64urlEncode(identity.publicKey);
             const hostId = await deriveHostId(identity.publicKey);
             const hostName = this.config.hostName ?? "DSH Host";
-            const generated = await generateTlsMaterial(hostName, localLanAddresses());
+            const generated = await generateTlsMaterial(hostName, localTailnetAddresses());
             const dataInit = newStoreData({
                 host: {
                     hostId,
@@ -876,18 +816,11 @@ export class Bridge {
     async issuePairing(ipOverride) {
         if (this.pairing === undefined)
             throw new BridgeError("internal/bridge-error", "pairing manager not ready");
-        const issued = await this.pairing.issue();
-        let wsUrl = this.wsUrl;
-        if (ipOverride) {
-            try {
-                const parsed = new URL(this.wsUrl);
-                parsed.hostname = ipOverride;
-                wsUrl = parsed.toString();
-            }
-            catch {
-                // keep default
-            }
+        const wsUrl = this.wsUrl;
+        if (ipOverride && ipOverride !== new URL(wsUrl).hostname.replace(/^\[|\]$/g, "")) {
+            throw new BridgeError("protocol/args-invalid", "pairing address must match the active tailnet listener");
         }
+        const issued = await this.pairing.issue();
         const uri = encodePairingUri({
             v: PROTOCOL_VERSION,
             u: wsUrl,
@@ -897,13 +830,10 @@ export class Bridge {
             fp: this.store?.current.tls.spkiFingerprint ?? "",
             c: issued.code,
             exp: issued.expiresAt,
-            ...(this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin
-                ? { gu: this.config.gatewayUrl, gp: this.config.gatewayPin }
-                : {}),
         });
         return { code: issued.code, expiresAt: issued.expiresAt, pairingUri: uri, wsUrl };
     }
-    async handlePairClaim(body, remoteIp, reqHost) {
+    async handlePairClaim(body, remoteIp) {
         const input = asObject(body);
         if (input.v !== PROTOCOL_VERSION)
             throw new BridgeError("protocol/version-unsupported");
@@ -922,17 +852,11 @@ export class Bridge {
         if (this.pairing === undefined)
             throw new BridgeError("internal/bridge-error", "pairing manager not ready");
         const result = await this.pairing.claim(claim, remoteIp);
-        // A new binding has to reach the gateway right away: `auth/sync` is otherwise
-        // only answered during the uplink handshake, and a relay dial for a binding
-        // the gateway has never seen is rejected with `unknown-binding`.
-        if (!result.duplicate)
-            this.gatewayUplink?.notifyBindingsChanged();
-        const announcedWss = reqHost ? `wss://${reqHost}/mobile/v1` : this.wsUrl;
         return {
             host: result.host,
             binding: result.binding,
             certificate: result.certificate,
-            endpoints: { wss: announcedWss },
+            endpoints: { wss: this.wsUrl },
             ...(result.duplicate ? { duplicate: true } : {}),
         };
     }
@@ -941,10 +865,7 @@ export class Bridge {
         const store = this.store;
         if (store === undefined)
             return makeResError(id, new BridgeError("internal/bridge-error", "store not ready").toWire());
-        const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch, {
-            now: Date.now(),
-            authLeaseExpiresAt: connection.authLeaseExpiresAt,
-        });
+        const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
         if (!authorization.ok) {
             // docs/shared/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
             // Pending answers get the specific interaction/revoked code (§8.5 #5);
@@ -956,9 +877,7 @@ export class Bridge {
             setImmediate(() => {
                 const closeCode = authorization.code === "auth/binding-revoked"
                     ? 4001
-                    : authorization.code === "auth/lease-expired"
-                        ? 4010
-                        : 4003;
+                    : 4003;
                 connection.close(closeCode, authorization.code, true);
             });
             return makeResError(id, failure.toWire());
@@ -972,9 +891,6 @@ export class Bridge {
                         caps: this.capabilities(),
                         limits: { ...DEFAULT_LIMITS },
                         authEpoch: connection.authEpoch ?? 0,
-                        ...(this.config.gatewayEnabled && this.config.gatewayUrl && this.config.gatewayPin
-                            ? { gateway: { url: this.config.gatewayUrl, pin: this.config.gatewayPin } }
-                            : {}),
                     });
                 case "schedule/catalog":
                 case "schedule/get":
@@ -1336,7 +1252,6 @@ export class Bridge {
         return { id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch,
             get generation() { return connection.generation; },
             get capabilities() { return connection.negotiatedCapabilities; },
-            get authLeaseExpiresAt() { return connection.authLeaseExpiresAt; },
             send: (frame) => connection.send(frame),
         };
     }
@@ -1400,7 +1315,7 @@ export class Bridge {
     /**
      * Identity every attachment operation is scoped to (protocol §5.10.2). The
      * transport only calls request handlers on authenticated connections, but the
-     * guard keeps a future relay/unauthenticated path from reaching the staging
+     * guard keeps an unauthenticated path from reaching the staging
      * area with an empty scope.
      */
     connectionScope(connection) {
@@ -1473,7 +1388,7 @@ export class Bridge {
                 throw new BridgeError("protocol/not-authenticated");
             if (!connection.negotiatedCapabilities.includes(capability) || !this.capabilities().includes(capability))
                 throw new BridgeError("protocol/unsupported-capability");
-            const result = this.store && checkConnectionAuthorization(this.store.current, scope.bindingId, authEpoch, { now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt });
+            const result = this.store && checkConnectionAuthorization(this.store.current, scope.bindingId, authEpoch);
             if (!result || !result.ok)
                 throw new BridgeError(result && !result.ok ? result.code : "protocol/not-authenticated");
             if (result.binding.deviceId !== scope.deviceId || result.binding.bindingId !== scope.bindingId)
@@ -1529,7 +1444,7 @@ export class Bridge {
         const authorize = () => {
             if (connection.state !== "ready" || !connection.negotiatedCapabilities.includes(capability))
                 throw new BridgeError("protocol/unsupported-capability");
-            const result = this.store && checkConnectionAuthorization(this.store.current, connection.bindingId, connection.authEpoch, { now: Date.now(), authLeaseExpiresAt: connection.authLeaseExpiresAt });
+            const result = this.store && checkConnectionAuthorization(this.store.current, connection.bindingId, connection.authEpoch);
             if (!result || !result.ok)
                 throw new BridgeError(result && !result.ok ? result.code : "protocol/not-authenticated");
             if (result.binding.role !== "operator")
@@ -1637,37 +1552,10 @@ export class Bridge {
     adminDebug() {
         return {
             logs: [...this.recentLogs],
-            gateway: this.gatewayUplinkStatus(),
             owner: this.owner?.diagnostics() ?? null,
             pending: this.pending?.debugState() ?? null,
             subscriptions: this.sessions?.activeSubscriptionIds() ?? [],
         };
-    }
-    /**
-     * Gateway uplink state for diagnostics. `configured:false` names the missing
-     * fields instead of silently omitting the uplink (the P3 deploy trap: an
-     * empty worker credential used to surface only as 4003 malformed-hello).
-     */
-    gatewayUplinkStatus() {
-        if (this.config.gatewayEnabled !== true)
-            return { enabled: false };
-        const missing = [];
-        if (!this.config.gatewayUrl)
-            missing.push("gatewayUrl");
-        if (!this.config.gatewayPin)
-            missing.push("gatewayPin");
-        if (!this.config.gatewayWorkerCredential)
-            missing.push("gatewayWorkerCredential");
-        const base = {
-            enabled: true,
-            configured: missing.length === 0,
-            ...(missing.length === 0 ? {} : { missing }),
-            ...(this.config.gatewayUrl ? { url: this.config.gatewayUrl } : {}),
-        };
-        if (this.gatewayUplink === undefined) {
-            return { ...base, connected: false, authSynced: false };
-        }
-        return { ...base, ...this.gatewayUplink.status() };
     }
     adminInfo() {
         return {
@@ -1677,7 +1565,6 @@ export class Bridge {
             wsUrl: this.wsUrl,
             adminUrl: this.admin?.url ?? "",
             caps: this.capabilities(),
-            gateway: this.gatewayUplinkStatus(),
             pending: this.pending?.debugState() ?? null,
             startedAt: this.store?.current.hostBootCount ?? 0,
         };
@@ -1688,7 +1575,7 @@ export class Bridge {
             code: issued.code,
             expiresAt: issued.expiresAt,
             pairingUri: issued.pairingUri,
-            lanAddresses: localLanAddresses(),
+            tailnetAddresses: [new URL(this.wsUrl).hostname.replace(/^\[|\]$/g, "")],
             qr: {
                 v: PROTOCOL_VERSION,
                 u: issued.wsUrl,
@@ -1723,17 +1610,6 @@ export class Bridge {
             }),
         };
     }
-    /**
-     * The gateway's view of the local bindings. A binding whose device record is
-     * missing (or corrupted) can never authenticate, so it is left out of the
-     * snapshot — but never silently, or the phone only reports `unknown-binding`
-     * while the host log says nothing at all.
-     */
-    gatewaySyncBindings() {
-        return buildSyncBindings(this.store?.current, (bindingId, deviceId) => {
-            this.log("warn", "binding " + bindingId + " has no device record for " + deviceId + "; excluded from the gateway sync");
-        });
-    }
     async adminRevoke(input) {
         const body = asObject(input);
         const bindingId = optionalString(body, "bindingId");
@@ -1750,21 +1626,16 @@ export class Bridge {
         const revokedBindings = [];
         const revokedDevices = [];
         const revokedEpochs = new Map();
-        let bindingsChanged = false;
         await store.mutate((state) => {
             if (bindingId !== undefined) {
                 const binding = state.bindings[bindingId];
                 if (binding === undefined)
                     throw new BridgeError("auth/unknown-binding");
-                // An already-revoked binding is re-reported so a gateway that missed the
-                // earlier revoke still converges (its revoke is idempotent), but it is
-                // not a change: bumping the epoch again would invalidate live leases for
-                // nothing and push an identical snapshot.
+                // Repeating a revoke must not increment the epoch again.
                 if (binding.revokedAt === undefined) {
                     binding.revokedAt = nowMs();
                     binding.authEpoch += 1;
                     revokedEpochs.set(bindingId, binding.authEpoch);
-                    bindingsChanged = true;
                 }
                 revokedBindings.push(bindingId);
             }
@@ -1781,17 +1652,9 @@ export class Bridge {
                     binding.authEpoch += 1;
                     revokedBindings.push(binding.bindingId);
                     revokedEpochs.set(binding.bindingId, binding.authEpoch);
-                    bindingsChanged = true;
                 }
             }
         });
-        // Propagate the revocation to the gateway now instead of waiting for the next
-        // uplink handshake, so a revoked binding cannot keep dialing the relay.
-        // `auth/sync` carries the binding set only: a device row revoked with no
-        // binding of its own has nothing to propagate, and the next handshake still
-        // sends a full snapshot.
-        if (bindingsChanged)
-            this.gatewayUplink?.notifyBindingsChanged();
         let closedConnections = 0;
         const revokeConnections = (bindingIdForFrame, connections, reason) => {
             const epoch = revokedEpochs.get(bindingIdForFrame) ?? store.current.bindings[bindingIdForFrame]?.authEpoch ?? 0;
@@ -1941,7 +1804,6 @@ export class Bridge {
         this.deviceControl?.dispose();
         this.pending?.dispose();
         this.sessions?.dispose();
-        this.gatewayUplink?.close();
         await this.owner?.stop().catch(() => undefined);
         await this.transport?.stop().catch(() => undefined);
         await this.admin?.stop().catch(() => undefined);

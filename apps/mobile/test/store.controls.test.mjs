@@ -193,7 +193,7 @@ test('preset preference persists per host and explicit default removes the saved
 
 test('late preference hydration never overwrites a newer user selection', async () => {
   const wait = deferred(); const storage = preferenceStore();
-  storage.get = () => wait.promise;
+  storage.get = key => key.startsWith('dsh-mobile.create-preset.') ? wait.promise : Promise.resolve(null);
   const { state } = await fixture({}, storage);
   try {
     assert.equal(state().presetPreferenceLoading, true);
@@ -206,7 +206,7 @@ test('late preference hydration never overwrites a newer user selection', async 
 });
 
 test('home creation waits for preference hydration before selecting a preset', async () => {
-  const wait = deferred(); const storage = preferenceStore(); storage.get = () => wait.promise;
+  const wait = deferred(); const storage = preferenceStore(); storage.get = key => key.startsWith('dsh-mobile.create-preset.') ? wait.promise : Promise.resolve(null);
   const { deps, state } = await fixture({}, storage);
   try {
     const create = state().createSession(); await tick();
@@ -219,7 +219,7 @@ test('home creation waits for preference hydration before selecting a preset', a
 });
 
 test('failed preference hydration blocks creation until the user explicitly chooses a default', async () => {
-  const storage = preferenceStore(); storage.get = async () => { throw new Error('preference read failed'); };
+  const storage = preferenceStore(); storage.get = async key => { if (key.startsWith('dsh-mobile.create-preset.')) throw new Error('preference read failed'); return null; };
   const { deps, state } = await fixture({}, storage);
   try {
     assert.equal(await state().createSession(), false);

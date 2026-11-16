@@ -2,7 +2,7 @@
  * Phone-local host bindings over the already-namespaced secure KeyValueStore.
  * Writes are serialized so index edits and exact-binding patches cannot race.
  */
-import { hostHasGateway, type HostBinding, type HostStore } from "../contracts/host.ts";
+import { type HostBinding, type HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 
 const INDEX_KEY = "index";
@@ -29,8 +29,6 @@ export function preserveHostPreferences(host: HostBinding, previous: HostBinding
     ...host,
     hostName: previous.hostName,
     ...(previous.hidden === undefined ? {} : { hidden: previous.hidden }),
-    ...(previous.preferredTransport === "lan" || (previous.preferredTransport === "relay" && hostHasGateway(host))
-      ? { preferredTransport: previous.preferredTransport } : {}),
   };
 }
 

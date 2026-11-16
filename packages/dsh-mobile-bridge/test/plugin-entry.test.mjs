@@ -59,10 +59,6 @@ const NOT_EDITABLE = [
   "dataDir",
   "dshVersion",
   "pairTtlMs",
-  "gatewayUrl",
-  "gatewayPin",
-  "gatewayWorkerCredential",
-  "gatewayEnabled",
 ];
 
 test("entry module exports no default, so Config is not shadowed", async () => {
@@ -131,73 +127,4 @@ test("volatile config accessors are unwrapped before the bridge reads them", asy
   const plain = plainBridgeConfig(resolved);
   assert.deepEqual(plain, { port: 3799, adminPort: 3781, hostName: "desk" });
   assert.equal(typeof plain.port, "number");
-});
-
-// ---------------------------------------------------------------------------
-// Gateway uplink: a missing worker credential must fail loudly
-//
-// Regression: a bridge config carrying gatewayEnabled+gatewayUrl+gatewayPin but
-// forgetting gatewayWorkerCredential used to start the uplink anyway. The hello
-// shipped `workerCredential: ""`, the gateway answered `4003 malformed-hello`
-// (its field-presence check runs BEFORE the credential comparison), and the
-// client reconnected forever — the log looked like a protocol bug instead of a
-// one-line config omission.
-// ---------------------------------------------------------------------------
-
-test("uplink refuses to start without a worker credential and says why", async () => {
-  const { GatewayUplinkClient } = await import(new URL("../src/gateway-uplink.ts", import.meta.url).href);
-  const logs = [];
-  const client = new GatewayUplinkClient({
-    gatewayUrl: "wss://127.0.0.1:1",
-    gatewayPin: "pin",
-    workerCredential: undefined,
-    transport: {
-      hostId: "h_test",
-      hostName: "pc",
-      hostDescriptor: { platform: "win32", dshVersion: "x", bridgeVersion: "0.1.0" },
-      hostIdentity: { publicKey: new Uint8Array(32) },
-      caps: [],
-    },
-    getSyncBindings: () => [],
-    log: (level, message) => logs.push(level + ": " + message),
-  });
-  try {
-    client.start();
-    const errors = logs.filter((line) => line.startsWith("error:"));
-    assert.equal(errors.length, 1, "exactly one actionable error must be logged");
-    assert.match(errors[0], /gatewayWorkerCredential/);
-    assert.match(errors[0], /malformed-hello/, "the message must name the symptom being prevented");
-    // No connection attempt: retrying cannot invent a credential.
-    assert.equal(client.isUplinkConnected(), false);
-    assert.equal(logs.filter((line) => line.includes("connected to gateway")).length, 0);
-  } finally {
-    client.close();
-  }
-});
-
-test("uplink still starts when a credential is present", async () => {
-  const { GatewayUplinkClient } = await import(new URL("../src/gateway-uplink.ts", import.meta.url).href);
-  const logs = [];
-  const client = new GatewayUplinkClient({
-    gatewayUrl: "wss://127.0.0.1:1",
-    gatewayPin: "pin",
-    workerCredential: "a-real-credential",
-    transport: {
-      hostId: "h_test",
-      hostName: "pc",
-      hostDescriptor: { platform: "win32", dshVersion: "x", bridgeVersion: "0.1.0" },
-      hostIdentity: { publicKey: new Uint8Array(32) },
-      caps: [],
-    },
-    getSyncBindings: () => [],
-    log: (level, message) => logs.push(level + ": " + message),
-  });
-  try {
-    client.start();
-    // The guard must not fire when a credential exists. `close()` disposes the
-    // reconnector before it can schedule another attempt, so nothing leaks.
-    assert.equal(logs.filter((line) => /gatewayWorkerCredential is not configured/.test(line)).length, 0);
-  } finally {
-    client.close();
-  }
 });

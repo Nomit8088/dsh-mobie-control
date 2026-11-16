@@ -102,6 +102,9 @@ func (n *Node) Start() error {
 			return errors.New("ambient_enrollment_configuration_forbidden")
 		}
 	}
+	if err := preparePlatformRuntime(n.stateDir); err != nil {
+		return err
+	}
 	// tsnet creates a logtail logger even with discard callbacks. Disable it before
 	// the first server starts, including buffering/uploading sensitive SDK logs.
 	logtail.Disable()

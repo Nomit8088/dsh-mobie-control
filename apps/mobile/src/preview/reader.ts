@@ -1,6 +1,6 @@
 /**
  * Deliverable byte reader (protocol §5.11): chunked window reads over the
- * pinned mobile/v1 socket, with version-conflict handling and cooperative
+ * pinned mobile/v2 socket, with version-conflict handling and cooperative
  * abort. RN-free on purpose so the window loop, conflict rules and base64
  * decode stay unit-testable under `node --test`.
  *

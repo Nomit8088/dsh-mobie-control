@@ -1,6 +1,6 @@
 # Android App / Cetus
 
-状态：当前维护。源码包 `@dsh-mobile/mobile`，当前源码版本 0.6.3，Android versionCode 16。模块独立 tag 使用 `app/vX.Y.Z`；构建与分发结果见[CHANGELOG](CHANGELOG.md)。当前分发：[0.6.2 / versionCode 15 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-15.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版：[0.6.1 / versionCode 14 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-14.apk)。
+状态：当前维护。源码包 `@dsh-mobile/mobile`，当前源码版本 0.6.5，Android versionCode 18。模块独立 tag 使用 `app/vX.Y.Z`；构建与分发结果见[CHANGELOG](CHANGELOG.md)。当前版本起业务仅经内嵌 Tailscale 使用 `mobile/v2`，升级清除旧绑定并要求重新配对：[0.6.5 / versionCode 18 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-18.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版：[0.6.4 / versionCode 17 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-17.apk)；旧 APK 与新版 bridge 不互通。
 
 - [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供编辑、取消排队与立即发送；任务卡保留状态清单，全部完成后默认收起，活动与队列共用紧凑入口；输入区最右侧常驻发送箭头，无内容时置灰，空输入时停止/命令保持独立。
 - [电脑管理](../../docs/app/usage.md#电脑管理)：长按手柄排序、控制快捷列表显示、点击行查看详情；首页与侧边栏同步顺序，隐藏保留配对和当前连接，偏好仅保存在本机。
@@ -23,6 +23,8 @@
 - [客户端资源预算](../../docs/app/development.md#聊天流式发布与-rpc-预算)：远端聊天逐帧校验、约 32 ms 合并界面发布；RPC 限制本地等待队列，总时限覆盖排队到响应，支持本地取消并保留派发未知语义。
 - [CHANGELOG](CHANGELOG.md)：App 独立维护的变更记录。
 - [视觉规范](../../docs/app/ui-style.md)及[文档入口](../../docs/app/README.md)。
+
+当前开发业务链路仅为内嵌 Tailscale → pinned bridge `/mobile/v2`；旧 LAN/relay、Gateway 准入与帧加密代码已移除。旧电脑/绑定/路径偏好和远端来源权限首次升级清理后需重扫，旧草稿/阅读位置/交付物缓存清理，本地助手及本地来源任务、资源、模型账户保留。APK 更新独立于业务连接；0.6.5 / vc18 已上传并激活到更新通道，但未安装到手机、未替换运行中 bridge，也未完成真实设备连通验收。
 
 ## 代码结构
 

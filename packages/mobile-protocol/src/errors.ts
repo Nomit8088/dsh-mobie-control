@@ -1,4 +1,4 @@
-/** mobile/v1 error codes and wire error envelopes (docs/shared/protocol.md §4.3). */
+/** mobile/v2 error codes and wire error envelopes (docs/shared/protocol.md §4.3). */
 
 export interface WireError {
   code: string;
@@ -187,15 +187,6 @@ export const ERROR_DEFINITIONS: Record<string, ErrorDefinition> = {
   "device/task-ended": { retryable: false, message: "task has ended; execution cannot be resumed" },
   "device/artifact-unavailable": { retryable: false, message: "artifact is expired, incomplete or unavailable to this task" },
   "device/unavailable": { retryable: false, message: "device tool channel unavailable" },
-  "gateway/host-offline": { retryable: true, message: "target host is offline" },
-  "gateway/route-failed": { retryable: true, message: "failed to route to host" },
-  "gateway/worker-unauthorized": { retryable: false, message: "worker credential invalid" },
-  "gateway/link-rejected": { retryable: false, message: "gateway or bridge rejected link" },
-  "gateway/auth-sync-required": { retryable: true, message: "bridge has not completed authorization sync" },
-  "gateway/rate-limited": { retryable: true, message: "gateway rate limited" },
-  "gateway/upstream-unavailable": { retryable: true, message: "gateway relay link unavailable" },
-  "gateway/session-expired": { retryable: false, message: "gateway session token expired" },
-  "gateway/session-invalid": { retryable: false, message: "gateway session token invalid" },
   "internal/bridge-error": { retryable: false, message: "bridge internal error" },
   "internal/upstream-error": { retryable: true, message: "upstream DSH call failed" },
   "internal/upstream-timeout": { retryable: true, message: "upstream DSH call timed out" },

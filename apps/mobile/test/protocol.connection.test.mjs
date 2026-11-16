@@ -79,10 +79,49 @@ async function makeConnection(options = {}) {
 
 // FakeTransport is imported above; tests access transport.sockets directly.
 
+test("connection: cancelled identity load cannot open a stale socket", async () => {
+  const h = await makeConnection();
+  let release; const ready = new Promise(resolve => { release = resolve; });
+  h.crypto.ensureIdentity = async () => { await ready; return h.device; };
+  const connecting = h.connection.connect();
+  h.connection.close(); release();
+  await assert.rejects(connecting, error => error.code === "transport/closed");
+  assert.equal(h.transport.sockets.length, 0);
+});
+
+test("connection: cancelled proof verification cannot send a late hello", async () => {
+  const h = await makeConnection();
+  let release; let entered = false;
+  const ready = new Promise(resolve => { release = resolve; });
+  const verify = h.crypto.verifyText.bind(h.crypto);
+  h.crypto.verifyText = async (...args) => { entered = true; await ready; return verify(...args); };
+  const connecting = h.connection.connect();
+  const rejected = assert.rejects(connecting);
+  await waitUntil(() => entered); h.connection.close(); release();
+  await rejected; await sleep(15);
+  assert.equal(h.bridge.hellos.length, 0);
+  assert.equal(h.connection.isReady, false);
+});
+
+test("connection: hello_ok before verified hello cannot mark the link ready", async () => {
+  const h = await makeConnection();
+  let release; let entered = false;
+  const ready = new Promise(resolve => { release = resolve; });
+  const verify = h.crypto.verifyText.bind(h.crypto);
+  h.crypto.verifyText = async (...args) => { entered = true; await ready; return verify(...args); };
+  const connecting = h.connection.connect();
+  const rejected = assert.rejects(connecting, error => error.code === "protocol/bad-frame");
+  await waitUntil(() => entered);
+  h.transport.emit({ t: "hello_ok" });
+  release(); await rejected; await sleep(15);
+  assert.equal(h.bridge.hellos.length, 0);
+  assert.equal(h.connection.isReady, false);
+});
+
 test("connection: handshake validates challenge, hello proof and hello_ok caps/limits", async () => {
   const harness = await makeConnection();
   const hello = await harness.connection.connect();
-  assert.equal(hello.v, "mobile/v1");
+  assert.equal(hello.v, "mobile/v2");
   assert.equal(hello.generation, 1);
   assert.equal(hello.host.hostId, harness.bridge.hostId);
   assert.equal(harness.connection.isReady, true);
@@ -132,7 +171,7 @@ test("connection: challenge with a foreign hostProof is rejected before hello is
         ...frame,
         hostProof: {
           alg: "Ed25519",
-          sig: await signText(attacker.privateKey, hostProofContext(frame.nonce, frame.hostId, "lan")),
+          sig: await signText(attacker.privateKey, hostProofContext(frame.nonce, frame.hostId, "tailnet")),
         },
       }),
     },
@@ -439,29 +478,4 @@ test("connection: history/send/create surface passes the frozen argument shapes"
   assert.equal(created.sessionId, "s_created");
   assert.equal(harness.bridge.reqsFor("session/create")[0].args.agentPreset, "default");
   harness.connection.close();
-});
-
-test("connection: advertised e2ee seals later frames and a missing advertisement stays plaintext", async () => {
-  const sealed = await makeConnection({
-    optionalCaps: ["e2ee/v1"],
-    bridgeOptions: { challengeMutator: (frame) => ({ ...frame, caps: ["e2ee/v1"] }) },
-  });
-  await sealed.connection.connect();
-  assert.equal(sealed.connection.caps.includes("e2ee/v1"), true);
-  const pending = sealed.connection.history({ sessionId: "s_1" });
-  const request = await sealed.bridge.waitForReq("session/history");
-  assert.equal(request.method, "session/history");
-  assert.equal(JSON.parse(sealed.transport.rawOutbound.at(-1)).t, "seal");
-  assert.equal(sealed.transport.rawOutbound.some((text) => JSON.parse(text).t === "hello"), true);
-  await pending;
-  sealed.connection.close();
-
-  const plain = await makeConnection({ optionalCaps: ["e2ee/v1"] });
-  await plain.connection.connect();
-  assert.equal(plain.connection.caps.includes("e2ee/v1"), false);
-  const plainHistory = plain.connection.history({ sessionId: "s_1" });
-  await plain.bridge.waitForReq("session/history");
-  assert.equal(JSON.parse(plain.transport.rawOutbound.at(-1)).t, "req");
-  await plainHistory;
-  plain.connection.close();
 });

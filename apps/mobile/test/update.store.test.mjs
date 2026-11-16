@@ -8,6 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { UPDATE_SOURCE_KEY } from "../src/update/source.ts";
 import { createAppStore } from "../src/store/store.ts";
 import { createFakeDeps, makeFakeHost, makeFakeSession } from "../src/store/fake-client.ts";
 import {
@@ -84,8 +85,8 @@ async function fixture({ manifest, update, verifyIdentity, hostOverrides } = {})
     workspaces: [{ workspaceId: "w1", title: "alpha", path: "D:/projects/alpha", sessionCount: 1, createdAt: "x", updatedAt: "y" }],
     ...(hostOverrides ?? {}),
   });
-  // Give the fake host a gateway so the update path has a pinned origin.
-  const host = makeFakeHost({ gatewayUrl: "wss://114.132.184.78:8443", gatewayPin: "H".repeat(43) });
+  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://114.132.184.78:8443", spki: "H".repeat(43) }));
+  const host = makeFakeHost();
   deps.hostStore.list = async () => [host];
   deps.hostStore.getCurrentHostId = async () => host.hostId;
   const identity = verifyIdentity ?? (await generateEd25519Identity());
@@ -127,7 +128,7 @@ test("a tampered manifest is refused and never downloaded", async () => {
   assert.equal(updateBridge.calls.install.length, 0);
 });
 
-test("no gateway configured means no update check at all", async () => {
+test("no update source configured means no update check at all", async () => {
   const identity = await generateEd25519Identity();
   const manifest = await manifestFor(identity);
   const deps = createFakeDeps({ sessions: [], workspaces: null });
@@ -140,11 +141,11 @@ test("no gateway configured means no update check at all", async () => {
   await tick();
   const status = await store.getState().checkForUpdate();
   assert.equal(status.kind, "failed");
-  assert.match(status.message, /未配置网关/);
+  assert.match(status.message, /配置应用更新源/);
   assert.equal(updateBridge.calls.manifest.length, 0, "never even ask an unpinned origin");
 });
 
-test("404 from the gateway is 'up to date', not an error", async () => {
+test("404 from the update source is 'up to date', not an error", async () => {
   const identity = await generateEd25519Identity();
   const { state } = await fixture({ manifest: null, update: { status: 404 } });
   const status = await state().checkForUpdate();
@@ -169,7 +170,8 @@ test("install is only reached after a verified download whose digest matches", a
   const identity = await generateEd25519Identity();
   const manifest = await manifestFor(identity);
   const deps = createFakeDeps({ sessions: [], workspaces: null });
-  const host = makeFakeHost({ gatewayUrl: "wss://114.132.184.78:8443", gatewayPin: "H".repeat(43) });
+  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://114.132.184.78:8443", spki: "H".repeat(43) }));
+  const host = makeFakeHost();
   deps.hostStore.list = async () => [host];
   deps.hostStore.getCurrentHostId = async () => host.hostId;
   const updateBridge = makeUpdateBridge({
@@ -198,7 +200,8 @@ test("a native download whose digest disagrees is never installed", async () => 
   const identity = await generateEd25519Identity();
   const manifest = await manifestFor(identity);
   const deps = createFakeDeps({ sessions: [], workspaces: null });
-  const host = makeFakeHost({ gatewayUrl: "wss://114.132.184.78:8443", gatewayPin: "H".repeat(43) });
+  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://114.132.184.78:8443", spki: "H".repeat(43) }));
+  const host = makeFakeHost();
   deps.hostStore.list = async () => [host];
   deps.hostStore.getCurrentHostId = async () => host.hostId;
   const updateBridge = makeUpdateBridge({
@@ -218,7 +221,8 @@ async function updateFlow(overrides = {}, verifyUpdateSignature = async () => tr
   const manifest = await manifestFor(await generateEd25519Identity());
   const bridge = Object.assign(makeUpdateBridge({ manifest }), overrides);
   const deps = createFakeDeps({ sessions: [], workspaces: null });
-  const host = makeFakeHost({ gatewayUrl: "wss://updates.example:8443", gatewayPin: "H".repeat(43) });
+  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://updates.example:8443", spki: "H".repeat(43) }));
+  const host = makeFakeHost();
   deps.hostStore.list = async () => [host];
   deps.hostStore.getCurrentHostId = async () => host.hostId;
   const makeStore = () => createAppStore({ ...deps, update: bridge, verifyUpdateSignature });

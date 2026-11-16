@@ -191,7 +191,7 @@ test("stat marks modified and previewable=false beyond the preview budget", asyn
   assert.equal(value.modified, true);
 });
 
-test("empty scope is refused (defense in depth for future relay paths)", async () => {
+test("empty connection scope is refused", async () => {
   const service = makeService(new Map([["D:\\ws\\a.md", { version: "v1", bytes: TEXT_BYTES }]]), [presentedEvent(5, [{ path: "a.md" }])]);
   await assert.rejects(
     () => service.stat({ deviceId: "", bindingId: "" }, { sessionId: "s_1", target: { seq: 5, index: 0 } }),

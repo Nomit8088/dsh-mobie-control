@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pairingFixture } from './pairing-fixture.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
@@ -49,15 +50,7 @@ const AFTER_PATH = path.join(OUT_DIR, 'pairing-after.html');
 writeFileSync(
   AFTER_PATH,
   renderPairingHtml({
-    code: '482913',
-    expiresAt: Date.now() + 60_000,
-    pairingUri: 'dshmobile://pair?v=1&u=wss%3A%2F%2F192.168.1.5%3A3780%2Fmobile%2Fv1&h=h_render_0123456789',
-    wsUrl: 'wss://192.168.1.5:3780/mobile/v1',
-    hostName: 'RENDER-HOST',
-    hostId: 'h_render_0123456789',
-    tlsFp: 'AA:BB:CC:DD:EE:FF',
-    lanAddresses: ['192.168.1.5'],
-    currentIp: '192.168.1.5',
+    ...pairingFixture(),
     adminToken: 'T'.repeat(43),
   }),
   'utf8',

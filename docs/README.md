@@ -15,13 +15,13 @@
 - [系统架构](shared/architecture.md)：模块职责、数据流和工具归属。
 - [功能现状与待办](shared/feature-matrix.md)：代码已实现、环境待验收和待开发分别记录。
 - [兼容与依赖](shared/compatibility.md)：共享协议、宿主版本和三模块升级范围。
-- [协议规范](shared/protocol.md)：`mobile/v1` 与扩展的字段、恢复、交互语义。
+- [协议规范](shared/protocol.md)：`mobile/v2` tailnet 业务与独立 APK 更新扩展的字段、恢复、交互语义。
 - [安全与权限](shared/security.md)：当前身份、传输、手机授权和更新信任边界。
 - [宿主实现事实](shared/implementation-facts.md)：DSH 0.2.1-rc.2 的带版本证据；升级后复核。
 
 ## 已确认需求的技术方案
 
-- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](bridge/plans/tailscale-multi-device-isolation.md)：规划；独立节点接入、多手机、实例与工作区授权、远程 NAS，以及按实例启用的资料库扩展预留。由 bridge 主责、App / protocol 协作，尚未实施。
+- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](bridge/plans/tailscale-multi-device-isolation.md)：规划；独立节点接入、多手机、实例与工作区授权、远程 NAS，以及按实例启用的资料库扩展预留。由 bridge 主责、App / protocol 协作；S1 tailnet-only 改造已有开发源码、待真实设备验收，S2 账号隔离及后续扩展尚未实施。
 
 ## 仓库治理
 

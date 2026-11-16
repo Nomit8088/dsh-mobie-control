@@ -1,7 +1,7 @@
-/** Frozen mobile/v1 constants (see docs/shared/protocol.md §2–§4). */
+/** Frozen mobile/v2 constants (see docs/shared/protocol.md §2–§4). */
 import { SCHEDULE_CAPABILITIES } from "./schedules.js";
 import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.js";
-export const PROTOCOL_VERSION = "mobile/v1";
+export const PROTOCOL_VERSION = "mobile/v2";
 /** Defaults announced in hello_ok.limits; the server may narrow them. */
 export const DEFAULT_LIMITS = {
     maxFrameBytes: 1024 * 1024,
@@ -25,8 +25,7 @@ export const DEFAULT_LIMITS = {
      * Deliverable file reads (protocol §5.11). `fileReadChunkBytes` is the RAW
      * byte count of one `file/read` window; its base64 form (~4/3) plus the JSON
      * envelope must fit the 1 MiB outbound frame ceiling with headroom, so 256 KiB
-     * is the default cap. The relay path adds no tighter bound: the Gateway's WS
-     * payload limit is also 1 MiB (gateway/src/server.ts MAX_WS_PAYLOAD).
+     * is the default cap under the 1 MiB bridge frame limit.
      */
     fileReadChunkBytes: 256 * 1024,
     /** Whole-file cap: a deliverable larger than this is refused, never truncated. */
@@ -106,11 +105,6 @@ export const BRIDGE_CAPABILITIES = [
     "file/resource",
     /** Device tool channel (protocol §5.12): DSH tools executing on the phone. */
     "device",
-    /**
-     * Optional frame seal. Absent on either side means the connection stays
-     * plaintext; if both sides advertise it, the handshake is mandatory.
-     */
-    "e2ee/v1",
 ];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export const CAP_SESSION_GOAL_GET = "session/goal/get";
@@ -133,8 +127,6 @@ export const FILE_PREVIEW_LIMITS = {
 export const CAP_DEVICE = "device";
 /** Optional extension: advertise only after the trusted controller is installed. */
 export const CAP_DEVICE_CONTROL_V2 = "device-control/v2";
-/** Optional frame seal negotiated only when both peers advertise it. */
-export const CAP_E2EE_V1 = "e2ee/v1";
 /** Conservative wire ceilings, not claims about measured device/ROM support. */
 export const DEVICE_CONTROL_LIMITS = {
     artifactChunkBytes: 64 * 1024,
@@ -174,9 +166,7 @@ export const CLOSE_CODES = {
     frameTooLarge: 4007,
     idleTimeout: 4008,
     hostRestart: 4009,
-    relayAuthSyncRequired: 4010,
     rateLimited: 4011,
-    gatewayLinkRejected: 4012,
     tlsRequired: 4013,
 };
 /** Mobile->bridge frame limit; bridge->mobile limit is maxFrameBytes (1 MiB). */
@@ -205,7 +195,7 @@ export const DEVICE_TOOL_RESULT_MAX_BYTES = 180 * 1024;
  * Deliberately far below `maxFrameBytes`: the frame ceiling only says what one
  * frame may weigh, while opening a session is interactive. A 50-message window
  * of real conversation routinely reaches ~1 MiB, and moving that over a
- * cellular/relay path makes the open take seconds — the reported "tapping a
+ * cellular path makes the open take seconds — the reported "tapping a
  * session hangs for a second or two". 192 KiB keeps a healthy recent window
  * (dozens of ordinary messages) while capping the worst case; the trimmed
  * prefix is recoverable through `session/history`, which the phone already pages

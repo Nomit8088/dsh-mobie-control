@@ -536,9 +536,9 @@ test("manualOrders survive a reload and a pre-feature store reads as no order", 
       }),
     );
     // A store written before this feature has no `manualOrders` key at all, and
-    // STORE_VERSION must not move for an optional field.
+    // Ordering is optional within the current authorization generation.
     assert.equal(store.current.manualOrders, undefined);
-    assert.equal(store.current.version, 1);
+    assert.equal(store.current.version, 2);
 
     await store.mutate((state) => {
       const orders = state.manualOrders ?? {};
@@ -550,7 +550,7 @@ test("manualOrders survive a reload and a pre-feature store reads as no order", 
     const reloaded = new BridgeStore({ dataDir: root });
     const data = await reloaded.load();
     assert.deepEqual(data.manualOrders, { w1: ["s2", "s1"], [UNGROUPED_CONTAINER_KEY]: ["u2", "u1"] });
-    assert.equal(data.version, 1);
+    assert.equal(data.version, 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

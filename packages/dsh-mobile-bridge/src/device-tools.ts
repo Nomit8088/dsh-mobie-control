@@ -92,7 +92,6 @@ export interface DeviceConnectionInfo {
   deviceId?: string;
   bindingId?: string;
   authEpoch?: number;
-  authLeaseExpiresAt?: number;
   send(frame: Parameters<MobileSink["send"]>[0]): boolean;
 }
 
@@ -654,7 +653,6 @@ export class DeviceToolChannel {
     }
     const authorization = this.authorize(connection);
     if (!authorization.ok) throw new BridgeError(authorization.code);
-    if (connection.authLeaseExpiresAt !== undefined && this.now() >= connection.authLeaseExpiresAt) throw new BridgeError("auth/lease-expired");
 
     const requiredScope = spec.scopeFor(args);
     const grants = this.effectiveGrantsFor(connection);
@@ -664,7 +662,7 @@ export class DeviceToolChannel {
     }
 
     const callId = newCallId(this.now());
-    const deadlineMs = Math.min(MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS, connection.authLeaseExpiresAt === undefined ? MAX_DEADLINE_MS : Math.max(0, connection.authLeaseExpiresAt - this.now()));
+    const deadlineMs = Math.min(MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS);
     const requestId = newRequestId();
     const coveringScope = covering[0]?.scope;
     return await new Promise<unknown>((resolve, reject) => {

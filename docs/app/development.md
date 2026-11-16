@@ -56,9 +56,9 @@ pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet.ps1
 pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet-tls.ps1
 ```
 
-网络状态保存在 `noBackupFilesDir` 的专用目录，与设备私钥和电脑绑定分离；用户暂停先持久化并退役在途连接，退出还停止状态写入并清理本地网络凭据。启动/登录只有当前原生操作代次可生效。SDK 的日志与 logtail 上传关闭，登录 URL 只短暂交给经校验的系统浏览器入口，不进入业务日志、二维码或诊断。
+网络状态保存在 `noBackupFilesDir` 的专用目录，与设备私钥和电脑绑定分离；用户暂停先持久化并退役在途连接，退出还停止状态写入并清理本地网络凭据。启动/登录只有当前原生操作代次可生效。SDK 的日志与 logtail 上传关闭，登录 URL 只短暂交给经校验的系统浏览器入口，不进入业务日志、二维码或诊断。Android 启动前仍须创建可写的私有 `TS_LOGS_DIR` / `TMPDIR`：锁定 SDK 的 `NewLocalBackend` 即便关闭上传，也会调用 `logpolicy.LogsDir`；0.6.3 缺少该环境曾在模拟器复现 `panic: no safe place found to store log state` / SIGABRT。0.6.4 在进入 JNI 前保存活动会话标记，异常退出或进程终止后的下一次启动停用自动恢复，需手动点“连接网络”；旧版启用标记同样不自动恢复，配对与节点登录状态不清空。
 
-受认证的 loopback SOCKS 仅承载 tailnet TCP；不暴露 LocalAPI，不提供公网、LAN、出口节点或通用代理服务。`100.64.0.0/10`、Tailscale IPv6 及当前网络图中的精确 `.ts.net` 名称进入用户态拨号，其余现有地址保持系统网络。DNS 在内嵌网络解析，OkHttp 仍校验真实 bridge 的 SPKI；连接池按 pin 和节点代次分开，暂停、退出与旧代次取消 HTTP/WSS，不重放未知业务。`PinnedRequestOptions.signal` 同时贯穿 Node 与 Android 原生取消。
+受认证的 loopback SOCKS 仅承载 tailnet TCP；不暴露 LocalAPI，不提供公网、LAN、出口节点或通用代理服务。`100.64.0.0/10`、Tailscale IPv6 及当前网络图中的精确 `.ts.net` 名称进入用户态拨号，其他业务端点直接拒绝，不回退系统网络；独立 APK 更新下载仍走自己的更新传输。DNS 在内嵌网络解析，OkHttp 仍校验真实 bridge 的 SPKI；连接池按 pin 和节点代次分开，暂停、退出与旧代次取消 HTTP/WSS，不重放未知业务。`PinnedRequestOptions.signal` 同时贯穿 Node 与 Android 原生取消。
 
 Android 网络观察通过公开的 `ConnectivityManager` / `LinkProperties` 同步初始默认接口并通知 SDK 切网；不读取隐藏 API，不绕过其他 VPN。离线 Go/JVM 与 Kotlin 编译不证明真实网页授权、撤销、Clash、切网、锁屏和进程恢复；按[方案原型门槛](../bridge/plans/tailscale-multi-device-isolation.md#35-单-apk-内嵌网络架构与原型门槛)完成目标设备验收，并记录 APK、内存和电量成本。普通 `fetch`、WebView、NAS 与独立 APK 更新下载器尚未自动接入此网络。
 
@@ -101,9 +101,9 @@ HTML 资源发现阶段仅解析 DOM，带随机 nonce 返回受限资源清单�
 App 的 package.json、app.json `expo.version` 与 `APP_VERSION_FALLBACK` 同步；Android 安装版本最终由 APK 决定。versionCode 每次发布新 APK 递增。用版本工具预览/更新，避免手改遗漏：
 
 ```powershell
-pnpm release:version app 0.6.3 --android-version-code 16
+pnpm release:version app 0.6.5 --android-version-code 18
 # 确认预览后才写入版本元数据
-pnpm release:version app 0.6.3 --android-version-code 16 --write
+pnpm release:version app 0.6.5 --android-version-code 18 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 pnpm release:check app
 ```
@@ -126,6 +126,10 @@ node tools/release/upload.mjs --help
 ```
 
 APK 签名与更新清单签名是两层不同身份。更换安装签名需要专门迁移，不能仅更换清单公钥解决 Android 覆盖安装要求。
+
+App 0.6.5 / vc18 已构建并激活到网关更新通道，但 bridge 与 Gateway 服务未替换、手机未安装；旧电脑/绑定/路径偏好及远端来源授权首次升级清理，要求重扫。旧草稿、阅读位置及交付物缓存清理；本地助手、模型账户、本地来源资源与任务保留，不重放未知操作。更新源与业务配对独立。
+
+迁移在 client/control/通知初始化前执行，完成后才写标记，失败中止启动后重试；新电脑/草稿/阅读位置隔离在 tailnet/v2 命名空间。独立[更新源](../../apps/mobile/src/update/source.ts)只保存 HTTPS origin 与 SPKI，有限提取唯一可确认的旧公开源，无业务凭据。
 
 ## 本机电脑管理
 
@@ -159,11 +163,11 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 [引用模型](../../apps/mobile/src/chat/message-quote.ts)仅接受持久用户/助手正文，插入输入框后仍由用户发送。[导出运行时](../../apps/mobile/src/chat/conversation-export.ts)只接收 `items/hasMore`，最多 1000 条、512 KiB，拒绝超限部分导出；完整预览冻结在[导出面板](../../apps/mobile/src/ui/codex/ConversationExportSheet.tsx)。不传入会话标题/身份、工具/思考/附件或流式临时内容，仍提醒正文可能包含隐私或凭据。原生通过系统 `ACTION_CREATE_DOCUMENT` 写单个 URI，不创建内部缓存、不保存授权、不返回路径；旧 APK 缺可选方法时可预览并提示更新。系统选择器的保存、取消及 ROM 生命周期需设备验收。
 
-## 只读工具卡片与可选帧加密
+## 只读工具卡片
 
 [插件卡片解析](../../apps/mobile/src/chat/plugin-view.ts)只读取工具结果 `meta` 中的 `dsh-mobile/view` 或 `dsh-go/view`。预算为 8192 字节、40 个节点、深度 6。可显示文本、状态、键值和列表；按钮、确认、图片、链接及未知结构整张回退为原结果，不执行插件代码，也不把卡片当成操作已成功。
 
-双方 hello 都包含可选 `e2ee/v1` 时，[ProtocolConnection](../../apps/mobile/src/protocol/connection.ts)在 `hello_ok` 后完成一次临时 X25519 握手，之后的业务帧使用 ChaCha20-Poly1305 封装。手机没有 `crypto.getRandomValues` 时，临时私钥种子由 `expo-crypto` 提供，避免 noble 在 Hermes 上抛错。任一方没有该能力则继续明文；握手失败直接关闭，不静默降级。Gateway 仍转发外层帧，可以看到路由、长度和身份。协商加密后，设备工具结果明文上限降为 128 KiB，避免封装后超过 256 KiB 入站上限。当前没有会话中重协商，重连会重新握手。
+业务连接仅 mobile/v2 / tailnet / host-local。旧帧加密握手及封装已移除，固定 SPKI 的 TLS 与 bridge 本地签名/证书校验继续执行；不提供旧端兼容。
 
 ## 聊天流式发布与 RPC 预算
 
@@ -181,7 +185,7 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 [诊断契约](../../apps/mobile/src/contracts/diagnostics.ts)与[纯运行时](../../apps/mobile/src/diagnostics/runtime.ts)使用固定枚举和标量白名单，事件环最多 200 条、JSON 最多 128 KiB。各来源独立超时、失败降级，对挂起来源保持单个在途读取；[接线适配器](../../apps/mobile/src/native/diagnostics-integration.ts)只投影连接/通知/任务计数及受限网络元数据，不传入原始帧、控制结果、输入或历史。RPC 增加仅限 App 本地的诊断回调，不改变线协议；回调异常不能影响结算。销毁 store 会清理订阅和诊断事件。
 
-连接快照仅在有效认证连接上发布路径和耗时，断线/切换清空，过期连接回调不能更新新连接。连接耗时覆盖首选拨号至回退后的认证握手，排除会话恢复；应用往返仅采集已有心跳的匹配 pong，不发送额外探测。原生[网络读数](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusNetworkStatus.kt)按模块生命周期注册/注销默认网络回调，API 29+ 的本应用阻断读数由实际回调提供；只输出布尔值，未知省略，不推断 ROM 开关原因、不改变重连策略。预览是采集时快照，心跳往返包含电脑处理时间。
+连接快照仅在有效认证连接上发布路径和耗时，断线/切换清空，过期连接回调不能更新新连接。连接耗时覆盖 tailnet 拨号至认证握手，排除会话恢复；应用往返仅采集已有心跳的匹配 pong，不发送额外探测。原生[网络读数](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusNetworkStatus.kt)按模块生命周期注册/注销默认网络回调，API 29+ 的本应用阻断读数由实际回调提供；只输出布尔值，未知省略，不推断 ROM 开关原因、不改变重连策略。预览是采集时快照，心跳往返包含电脑处理时间。
 
 [原生导出](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DiagnosticExporter.kt)再次校验固定 schema 2，重新编码后才通过 `ACTION_CREATE_DOCUMENT` 写到用户选择的单个 document URI；不创建内部缓存、不保存 URI 授权、不返回路径、不上传。旧 APK 缺少可选原生方法时可查看诊断摘要，但不能假定导出可用。
 
@@ -193,7 +197,7 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 [插件面板](../../apps/mobile/src/ui/codex/PluginInteractionsSheet.tsx)与[交互运行时](../../apps/mobile/src/plugins/interactions.ts)只接受可信 provider 的闭合字段模型；原工具卡片解析仍只读。面板绑定实际聊天会话、连接和前台状态，填入效果额外绑定 draftRevision；请求受理不延长原始点击的 3 秒效果期限。关闭时尽力取消未消费租约，取消/后台/切换后不发布迟到效果；这不能回滚 provider 已产生的副作用。处理时限和租约定义集中在[协议 §5.17](../shared/protocol.md#517-可信插件交互)。
 
-原生 `copyPluginText` 在主线程复核原始 tapExpiresAt、App 前台及 Activity 焦点，只复制有界文字；需 prebuild 后构建新 APK，旧 APK 缺方法时明确提示不可用。当前 App 源码为 `0.6.3` / versionCode `16`，配套 bridge `0.2.0`；这些是源码版本，不表示已经构建、上传或安装。Host 扩展目前只应用受控副本，运行中宿主未安装；没有本阶段截图或设备实测，不把 Node/Host 副本测试写成 Android 验收。
+原生 `copyPluginText` 在主线程复核原始 tapExpiresAt、App 前台及 Activity 焦点，只复制有界文字；需 prebuild 后构建新 APK，旧 APK 缺方法时明确提示不可用。当前 App 源码为 `0.6.5` / versionCode `18`，配套 bridge `0.2.0`；本版已构建、上传并激活到网关更新通道，但未安装到手机，bridge 也未替换运行中插件。Host 扩展目前只应用受控副本，运行中宿主未安装；没有本阶段截图或设备实测，不把 Node/Host 副本测试写成 Android 验收。
 
 定向回归可从仓库根执行：
 
