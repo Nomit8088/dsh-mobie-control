@@ -14,6 +14,14 @@
 
 当前工作区已完成 mobile/v2 / tailnet / host-local 的破坏性改造，App 源码随本次发布升到 0.6.5 / versionCode 18；bridge 与 Gateway 源码版本不变（0.2.0 / 0.0.0），bridge 需用本次源码重建并在电脑安装。以下 0.6.3/0.6.4 及其他版本记录保留当时发布事实，历史分发 APK 不包含本轮改造且与新版 bridge 不互通。
 
+### 2026-11-16 App 0.6.5 / versionCode 18 内嵌 Tailscale 破坏性发布
+
+用户授权把 mobile/v2 / tailnet-only 改造打成 0.6.5 / versionCode 18 发到网关更新通道并提交推送。App 从 0.6.4 / vc17 升到 0.6.5 / vc18（执行 `tools/release/module-release.mjs version app 0.6.5 --android-version-code 18 --write`，同步 package.json、app.json 与 `APP_VERSION_FALLBACK`），Expo prebuild 重新生成 Android 工程后构建签名 Release APK。bridge 源码仍为 0.2.0（本次改造随提交进入源码，但未构建发布、未替换运行中插件），Gateway 源码仍为 0.0.0（更新分发与旧认证表清理随提交进入源码，服务未重启、未部署）。源码提交 `f4671be` 已推送到 `origin/master`。
+
+- [下载 0.6.5 / vc18 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-18.apk)。109346819 字节，SHA-256 `80c66fe4fd61a734cae31cc7f7aab0f98df24f11403a91c57c151d6a5d8eedc0`。JDK 17 + Android SDK 37 的 `:app:assembleRelease -x lint` 通过（10 分 54 秒）；aapt2 核对 `dev.dshmobile.app` / 0.6.5 / vc18、minSdk 24、targetSdk 36；apksigner 验签通过，v2 签名、唯一签名者，证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与原 Release 证书一致；`zipalign -c -P 16 4` 通过。
+- 分发：离线更新清单 598 字节、SHA-256 `dad369c68d2e8c07eb32649ad3bca8b6b197ac2c00eff404f6d5eea2352f1e0e`，自验通过后在网关从 vc17 stage/activate 到 vc18，未重启服务。固定 TLS SPKI `0EdLNe1wtrfaUVFmXm0fo_4A-E0vDHNVTeuIZhsda4o` 下公网清单与本地逐字节一致，并通过 `verifyApkUpdate`：vc17 可更新、vc18 返回 `not-newer`；完整下载 APK 摘要与字节数一致；Range 0–1023 返回 206 且内容匹配；旧 vc17 APK HEAD 返回 200（109519119 字节）；`/health` 200。清单有效期至 2027-02-14T11:40:02.276Z。
+- 交付边界：本版升级会清理旧电脑绑定、旧凭据、远端手机授权及部分本地会话缓存，并要求重新扫码配对；本地助手、模型设置、DSH 会话/项目与交付物目录保留，未知副作用不重放。手机尚未安装，运行中 bridge/Gateway 未替换，生产数据迁移与真实节点、双手机、Clash 验收未执行。未创建 tag。自动化结果见[App 变更记录](../apps/mobile/CHANGELOG.md)。
+
 ### 2026-11-16 App 0.6.4 / versionCode 17 恢复发布
 
 用户安装 0.6.3 后报告点击“连接网络”闪退并持续复现。Android 36 x86_64 模拟器在同一按钮路径复现 `panic: no safe place found to store log state` / SIGABRT：SDK 即使关闭日志上传也要求可写的日志状态目录。0.6.4 在 SDK 启动前建立和验证应用私有目录，并把未正常结束的网络会话标记为需要手动恢复，阻止保存的启用状态重复触发原生崩溃。

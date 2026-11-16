@@ -8,6 +8,8 @@
 - 首次升级清除旧电脑绑定、凭据、聊天草稿/阅读位置、会话缓存及远端手机控制授权，必须重新配对；本地助手、模型设置与项目目录元数据保留。迁移失败阻止业务启动，未完成副作用不向新绑定重放。
 - APK 更新使用独立的 HTTPS 应用更新源和 SPKI 指纹，可在设置页编辑。升级只从当前或唯一旧更新来源保留公开 origin/指纹；不导入认证或配对身份。
 - 构建：App/protocol/bridge 类型检查通过；App 全量 1853 项、protocol 82 项、Gateway 72 项、发布工具 58 项通过；bridge 全量 449 项中 448 项通过，唯一失败为既有 `device-sdk-prototype` 本机 DSH 未注册 executor（`TOOL_EXECUTOR_UNAVAILABLE`），与本轮无关。Android `:dsh-mobile-native:compileReleaseKotlin` 通过，Metro Android 打包 881 模块通过。
+- 构建：`tools/release/module-release.mjs version app 0.6.5 --android-version-code 18 --write` 同步 package.json、app.json 与 `APP_VERSION_FALLBACK`；Expo prebuild 重新生成 Android 工程后，JDK 17 + Android SDK 37 的签名 Release 构建通过（10 分 54 秒）。aapt2 核对 `dev.dshmobile.app`、versionName `0.6.5` / versionCode `18`、minSdk 24、targetSdk 36；apksigner 验签通过，v2 签名、唯一签名者，证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与原 Release 证书一致；`zipalign -c -P 16 4` 通过。APK `dsh-mobile-18.apk`，109346819 字节，SHA-256 `80c66fe4fd61a734cae31cc7f7aab0f98df24f11403a91c57c151d6a5d8eedc0`。
+- 分发：离线更新清单 598 字节、SHA-256 `dad369c68d2e8c07eb32649ad3bca8b6b197ac2c00eff404f6d5eea2352f1e0e` 自验通过，网关从 vc17 激活到 vc18，未重启服务。固定 TLS SPKI `0EdLNe1wtrfaUVFmXm0fo_4A-E0vDHNVTeuIZhsda4o` 下公网清单逐字节一致，且 `verifyApkUpdate` 判定 vc17 可更新、vc18 `not-newer`；完整下载摘要/字节数一致，Range 0–1023 返回 206，旧 vc17 APK 返回 200，`/health` 200。有效期至 2027-02-14T11:40:02.276Z。手机尚未安装；源码提交 `f4671be` 已推送，不创建 tag。
 
 ## 0.6.4 · 2026-11-16 · versionCode 17
 
