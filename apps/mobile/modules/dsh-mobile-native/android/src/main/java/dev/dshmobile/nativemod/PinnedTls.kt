@@ -36,6 +36,12 @@ internal class TlsPinMismatchException(
 internal class PinnedTrustManager(expectedSpkiB64: String) : X509TrustManager {
   private val expectedPinBytes = expectedSpkiB64.toByteArray(Charsets.US_ASCII)
 
+  // Some OkHttp platform chain cleaners omit a pinned self-signed leaf from Handshake.
+  // Retain only a peer value that actually passed checkServerTrusted, never an assumed pin.
+  @Volatile
+  var verifiedPeerSpkiB64: String? = null
+    private set
+
   /**
    * Last mismatch observed by this client, used to turn OkHttp's wrapped SSL errors back into
    * `ERR_TLS_PIN_MISMATCH` with the observed SPKI (the protocol client must never downgrade).
@@ -59,6 +65,7 @@ internal class PinnedTrustManager(expectedSpkiB64: String) : X509TrustManager {
       lastMismatch = mismatch
       throw mismatch
     }
+    verifiedPeerSpkiB64 = actualSpkiB64
     // No PKI chain validation on purpose: the certificate is self-signed and only the SPKI pin
     // anchors TLS trust (protocol §2.1). Host identity is established separately by the binding
     // certificate (`hostPubKey`) and the signed `hostProof` in the challenge.
@@ -80,7 +87,9 @@ internal class PinnedTrustManager(expectedSpkiB64: String) : X509TrustManager {
  * reused across hosts; [PinnedClientCache] keeps one client per pin instead (P1: one host at a
  * time, so normally exactly one entry).
  */
-internal class PinnedClient(expectedSpkiB64: String) {
+internal class PinnedClient(expectedSpkiB64: String, private val route: TailnetRoute? = null) {
+  val usesTailnet: Boolean get() = route != null
+  fun isCurrent(): Boolean = route?.isCurrent?.invoke() ?: true
   private val trustManager = PinnedTrustManager(expectedSpkiB64)
   private val sslSocketFactory: SSLSocketFactory = SSLContext.getInstance("TLS").apply {
     init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
@@ -100,6 +109,18 @@ internal class PinnedClient(expectedSpkiB64: String) {
     .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     .readTimeout(HTTP_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     .writeTimeout(HTTP_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    .apply {
+      if (route != null) {
+        socketFactory(TailnetSocketFactory(route))
+        proxy(java.net.Proxy.NO_PROXY)
+        // A synthetic address carries the original hostname to our socket factory.
+        // Resolution happens inside tsnet, never through the Android system resolver.
+        dns(object : okhttp3.Dns {
+          override fun lookup(hostname: String): List<java.net.InetAddress> =
+            listOf(java.net.InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1)))
+        })
+      }
+    }
     .build()
 
   /** WebSockets have no read timeout: liveness is the application-level JSON ping (§2.5). */
@@ -107,9 +128,13 @@ internal class PinnedClient(expectedSpkiB64: String) {
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .build()
 
+  fun verifiedPeerSpkiB64(): String? = trustManager.verifiedPeerSpkiB64
+
   fun consumePinMismatch(): TlsPinMismatchException? = trustManager.consumeMismatch()
 
   fun dispose() {
+    httpClient.dispatcher.cancelAll()
+    webSocketClient.dispatcher.cancelAll()
     httpClient.connectionPool.evictAll()
     httpClient.dispatcher.executorService.shutdown()
   }
@@ -121,13 +146,26 @@ internal class PinnedClient(expectedSpkiB64: String) {
   }
 }
 
-/** Bounded, pin-keyed client cache (see [PinnedClient] for why it is not a singleton). */
-internal class PinnedClientCache {
-  private val clients = HashMap<String, PinnedClient>()
+/** Pools never cross a system/tailnet route or a native node generation. */
+internal class PinnedClientCache(private val resolveRoute: (String) -> TailnetRoute? = { null }) {
+  private data class Key(val pin: String, val generation: Long?)
+  private val clients = HashMap<Key, PinnedClient>()
   private val lock = Any()
 
-  fun get(expectedSpkiB64: String): PinnedClient = synchronized(lock) {
-    clients.getOrPut(expectedSpkiB64) { PinnedClient(expectedSpkiB64) }
+  fun get(expectedSpkiB64: String, hostname: String = ""): PinnedClient {
+    // Resolve before taking the cache lock: node retirement takes the locks in the other order.
+    val route = resolveRoute(hostname)
+    return synchronized(lock) {
+      val key = Key(expectedSpkiB64, route?.generation)
+      clients.getOrPut(key) { PinnedClient(expectedSpkiB64, route) }
+    }
+  }
+
+  fun retireTailnet() {
+    synchronized(lock) {
+      val stale = clients.filterKeys { it.generation != null }
+      stale.forEach { (key, client) -> clients.remove(key); client.dispose() }
+    }
   }
 
   fun dispose() {

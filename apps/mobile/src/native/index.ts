@@ -12,6 +12,7 @@
 import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
+import type { TailnetRuntime } from "../contracts/tailnet.ts";
 import {
   TlsPinMismatchError,
   TransportError,
@@ -130,6 +131,13 @@ interface SocketState {
   closeRequested: boolean;
 }
 
+let nextRequestId = 1;
+function requestAborted(): Error {
+  const error = new Error("请求已取消");
+  error.name = "AbortError";
+  return error;
+}
+
 let nextSocketId = 1;
 const socketStates = new Map<number, SocketState>();
 let socketEventSubscription: { remove(): void } | null = null;
@@ -148,6 +156,7 @@ function ensureSocketEventSubscription(nativeModule: DshMobileNativeModule): voi
   socketEventSubscription = nativeModule.addListener("onSocketEvent", (event: NativeSocketEvent) => {
     const state = socketStates.get(event.socketId);
     if (state === undefined) return;
+    if (state.closeRequested && event.event !== "close") return;
     switch (event.event) {
       case "open":
         state.handlers.onOpen?.();
@@ -186,15 +195,26 @@ export function createNativeTransport(): PinnedTransport {
       expectedSpkiB64: string,
       options?: PinnedRequestOptions
     ): Promise<PinnedHttpResponse> {
-      const method = options?.method ?? "GET";
+      const signal = options?.signal;
+      if (signal?.aborted) throw requestAborted();
+      const requestId = nextRequestId++;
+      let finished = false;
+      let onAbort: (() => void) | undefined;
       try {
-        const response = await nativeModule.request(
-          url,
-          expectedSpkiB64,
-          method,
-          options?.headers ?? {},
-          options?.body ?? null
-        );
+        const response = await new Promise<Awaited<ReturnType<DshMobileNativeModule["request"]>>>((resolve, reject) => {
+          onAbort = () => {
+            if (finished) return;
+            finished = true;
+            // Native keeps a bounded tombstone if cancellation beats request startup.
+            void nativeModule.cancelRequest(requestId).catch(() => undefined);
+            reject(requestAborted());
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          if (signal?.aborted) { onAbort(); return; }
+          nativeModule.request(url, expectedSpkiB64, options?.method ?? "GET", options?.headers ?? {}, options?.body ?? null, requestId)
+            .then((value) => { if (!finished) { finished = true; resolve(value); } }, (error: unknown) => { if (!finished) { finished = true; reject(error); } });
+        });
+        if (signal?.aborted) throw requestAborted();
         const tls: TlsInfo = {
           protocol: response.tls.protocol,
           cipher: response.tls.cipher,
@@ -211,7 +231,11 @@ export function createNativeTransport(): PinnedTransport {
         }
         return result;
       } catch (error) {
+        if (signal?.aborted) throw requestAborted();
         throw toTransportError(error, expectedSpkiB64);
+      } finally {
+        finished = true;
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
       }
     },
 
@@ -232,8 +256,8 @@ export function createNativeTransport(): PinnedTransport {
         if (current === undefined || current.closed) return;
         current.closed = true;
         socketStates.delete(socketId);
-        current.handlers.onError(toTransportError(error, expectedSpkiB64).message);
-        current.handlers.onClose(1006, "open-failed");
+        if (!current.closeRequested) current.handlers.onError(toTransportError(error, expectedSpkiB64).message);
+        current.handlers.onClose(current.closeRequested ? 1000 : 1006, current.closeRequested ? "closed" : "open-failed");
       });
 
       return {
@@ -269,6 +293,18 @@ export function createNativeTransport(): PinnedTransport {
   };
 }
 
+/** One adapter for the process-wide native node; constructing it never starts or logs in. */
+export function createNativeTailnet(): TailnetRuntime {
+  const nativeModule = getNativeModule();
+  return {
+    status: () => nativeModule.tailnetStatus(),
+    start: () => nativeModule.tailnetStart(),
+    login: () => nativeModule.tailnetLogin(),
+    stop: () => nativeModule.tailnetStop(),
+    logout: () => nativeModule.tailnetLogout(),
+  };
+}
+
 // ---------------------------------------------------------------------------------------
 // APK update bridge (contracts/update.ts, docs/shared/protocol.md §15)
 // ---------------------------------------------------------------------------------------
@@ -297,7 +333,7 @@ export function createNativeUpdateBridge(): ApkUpdateBridge {
 
     async requestManifest(url: string, expectedSpkiB64: string) {
       try {
-        const response = await nativeModule.request(url, expectedSpkiB64, "GET", { accept: "application/json" }, null);
+        const response = await nativeModule.request(url, expectedSpkiB64, "GET", { accept: "application/json" }, null, nextRequestId++);
         const result: PinnedHttpResponse = {
           status: response.status,
           text: response.text,

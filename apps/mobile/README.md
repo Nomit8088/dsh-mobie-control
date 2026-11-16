@@ -1,6 +1,6 @@
 # Android App / Cetus
 
-状态：当前维护。源码包 `@dsh-mobile/mobile`，当前源码版本 0.6.2，Android versionCode 15。模块独立 tag 使用 `app/vX.Y.Z`；本轮已构建并上传，未创建 tag，结果见[CHANGELOG](CHANGELOG.md)。当前分发：[0.6.2 / versionCode 15 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-15.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版：[0.6.1 / versionCode 14 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-14.apk)。
+状态：当前维护。源码包 `@dsh-mobile/mobile`，当前源码版本 0.6.3，Android versionCode 16。模块独立 tag 使用 `app/vX.Y.Z`；构建与分发结果见[CHANGELOG](CHANGELOG.md)。当前分发：[0.6.2 / versionCode 15 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-15.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版：[0.6.1 / versionCode 14 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-14.apk)。
 
 - [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供编辑、取消排队与立即发送；任务卡保留状态清单，全部完成后默认收起，活动与队列共用紧凑入口；输入区最右侧常驻发送箭头，无内容时置灰，空输入时停止/命令保持独立。
 - [电脑管理](../../docs/app/usage.md#电脑管理)：长按手柄排序、控制快捷列表显示、点击行查看详情；首页与侧边栏同步顺序，隐藏保留配对和当前连接，偏好仅保存在本机。

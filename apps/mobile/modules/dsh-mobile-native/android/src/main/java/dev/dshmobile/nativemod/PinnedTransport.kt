@@ -40,7 +40,30 @@ internal class PinnedTransport(
   private val emitEvent: (Map<String, Any?>) -> Unit
 ) {
   private val sockets = ConcurrentHashMap<Int, WebSocket>()
+  private val socketClients = ConcurrentHashMap<Int, PinnedClient>()
   private val terminatedSocketIds = ConcurrentHashMap.newKeySet<Int>()
+  private val calls = ConcurrentHashMap<Int, okhttp3.Call>()
+  private val cancelledRequests = java.util.TreeSet<Int>()
+  private val operationLock = Any()
+  private var retiredRequestsThrough = 0
+  @Volatile private var disposed = false
+
+  fun cancelRequest(requestId: Int) {
+    synchronized(operationLock) {
+      cancelledRequests.add(requestId)
+      // Keep early-cancel tombstones bounded, failing closed for older delayed requests.
+      while (cancelledRequests.size > 512) retiredRequestsThrough = maxOf(retiredRequestsThrough, cancelledRequests.pollFirst()!!)
+      calls[requestId]?.cancel()
+    }
+  }
+
+  private fun checkRequest(requestId: Int, client: PinnedClient, operationIsCurrent: () -> Boolean) {
+    val current = operationIsCurrent() && client.isCurrent()
+    synchronized(operationLock) {
+      if (disposed || requestId <= retiredRequestsThrough || cancelledRequests.contains(requestId) || !current)
+        throw PinnedTransportException("ERR_REQUEST_CANCELLED", "请求已取消或网络连接已更新")
+    }
+  }
 
   /**
    * Pinned HTTPS request. Returns `{status, text, tls:{protocol, cipher, peerSpkiB64}}`;
@@ -51,8 +74,11 @@ internal class PinnedTransport(
     expectedSpkiB64: String,
     method: String,
     headers: Map<String, String>,
-    body: String?
+    body: String?,
+    requestId: Int,
+    operationIsCurrent: () -> Boolean = { true }
   ): Map<String, Any?> {
+    if (requestId <= 0) throw PinnedTransportException("ERR_INVALID_ARGUMENT", "requestId must be positive")
     validatePin(expectedSpkiB64)
     val httpUrl = url.trim().toHttpUrlOrNull()
       ?: throw PinnedTransportException("ERR_INVALID_ARGUMENT", "invalid URL")
@@ -69,7 +95,9 @@ internal class PinnedTransport(
       throw PinnedTransportException("ERR_INVALID_ARGUMENT", "unsupported HTTP method '$method'")
     }
 
-    val pinnedClient = clients.get(expectedSpkiB64)
+    if (!operationIsCurrent()) throw PinnedTransportException("ERR_REQUEST_CANCELLED", "排队请求的网络操作已失效")
+    val pinnedClient = clients.get(expectedSpkiB64, httpUrl.host)
+    checkRequest(requestId, pinnedClient, operationIsCurrent)
     val requestBuilder = Request.Builder().url(httpUrl)
     if (normalizedMethod == "GET") {
       requestBuilder.get()
@@ -88,8 +116,14 @@ internal class PinnedTransport(
     }
     val request = requestBuilder.build()
 
+    val call = pinnedClient.httpClient.newCall(request)
+    synchronized(operationLock) {
+      if (disposed || requestId <= retiredRequestsThrough || cancelledRequests.contains(requestId)) call.cancel()
+      calls[requestId] = call
+    }
     try {
-      pinnedClient.httpClient.newCall(request).execute().use { response ->
+      checkRequest(requestId, pinnedClient, operationIsCurrent)
+      call.execute().use { response ->
         // Redirects are disabled on the client (see PinnedTls): a 3xx therefore means
         // the peer asked us to go somewhere the pin does not cover, or to replay this
         // request as a GET (claim bodies would be lost). Fail instead of following.
@@ -100,13 +134,21 @@ internal class PinnedTransport(
             "pinned HTTPS request was answered with HTTP " + response.code + "; redirects are never followed"
           )
         }
-        return responseToMap(response)
+        val result = responseToMap(response, pinnedClient)
+        checkRequest(requestId, pinnedClient, operationIsCurrent)
+        return result
       }
     } catch (error: IOException) {
+      checkRequest(requestId, pinnedClient, operationIsCurrent)
       throw toTransportException(error, pinnedClient)
     } catch (error: IllegalArgumentException) {
       // OkHttp validates URL/header values and throws IllegalArgumentException.
       throw PinnedTransportException("ERR_INVALID_ARGUMENT", error.message ?: "invalid request", null, error)
+    } finally {
+      synchronized(operationLock) {
+        calls.remove(requestId, call)
+        cancelledRequests.remove(requestId)
+      }
     }
   }
 
@@ -117,7 +159,7 @@ internal class PinnedTransport(
    * a not-yet-returned promise. Lifecycle events are emitted as
    * `{socketId, event: "open"|"text"|"close"|"error", ...}`.
    */
-  fun openSocket(url: String, expectedSpkiB64: String, socketId: Int) {
+  fun openSocket(url: String, expectedSpkiB64: String, socketId: Int, operationIsCurrent: () -> Boolean = { true }) {
     if (socketId <= 0) {
       throw PinnedTransportException("ERR_INVALID_ARGUMENT", "socketId must be positive")
     }
@@ -134,15 +176,20 @@ internal class PinnedTransport(
       throw PinnedTransportException("ERR_INVALID_ARGUMENT", "socketId $socketId is already in use")
     }
 
-    val pinnedClient = clients.get(expectedSpkiB64)
+    if (disposed || !operationIsCurrent()) throw PinnedTransportException("ERR_SOCKET_CLOSED", "传输或排队的网络操作已结束")
     val request = Request.Builder().url(trimmed).build()
-    val listener = PinnedWebSocketListener(socketId, pinnedClient)
+    val pinnedClient = clients.get(expectedSpkiB64, request.url.host)
+    if (!operationIsCurrent() || !pinnedClient.isCurrent()) throw PinnedTransportException("ERR_SOCKET_CLOSED", "网络连接已更新")
+    socketClients[socketId] = pinnedClient
+    val listener = PinnedWebSocketListener(socketId, pinnedClient, operationIsCurrent)
     // Store the handle before the asynchronous handshake so close()/send() can address it.
     val webSocket = pinnedClient.webSocketClient.newWebSocket(request, listener)
     sockets[socketId] = webSocket
     // The handshake can fail before newWebSocket() returns; do not keep a dead handle in that case.
-    if (terminatedSocketIds.contains(socketId)) {
+    if (terminatedSocketIds.contains(socketId) || disposed || !operationIsCurrent() || !pinnedClient.isCurrent()) {
       sockets.remove(socketId)
+      socketClients.remove(socketId)
+      webSocket.cancel()
     }
   }
 
@@ -166,7 +213,11 @@ internal class PinnedTransport(
 
   fun closeSocket(socketId: Int, code: Int, reason: String) {
     stopControlSocket(socketId)
-    val webSocket = sockets[socketId] ?: return // idempotent: already closed or never opened
+    val webSocket = sockets.remove(socketId)
+    socketClients.remove(socketId)
+    val firstClose = terminatedSocketIds.add(socketId)
+    if (firstClose) emitSocketEvent(socketId, "close", "code" to code, "reason" to safeCloseReason(reason))
+    if (webSocket == null) return // A tombstone also fences close-before-open.
     if (code == 1005 || code == 1006 || code == 1015 || code !in 1000..4999) {
       // Reserved/unsendable close codes or invalid values: abort the connection instead.
       webSocket.cancel()
@@ -188,8 +239,16 @@ internal class PinnedTransport(
    */
   internal fun httpClientFor(expectedSpkiB64: String): okhttp3.OkHttpClient = clients.get(expectedSpkiB64).httpClient
 
-  /** Cancels every live socket and releases the pin-keyed OkHttp clients (module teardown). */
+  /** Node changes retire its pools and control sockets without touching system/Gateway routes. */
+  fun retireTailnet() {
+    socketClients.entries.filter { it.value.usesTailnet }.forEach { closeSocket(it.key, 1006, "network-retired") }
+    clients.retireTailnet()
+  }
+
+  /** Cancels every live socket and request owned by this Expo module. */
   fun dispose() {
+    disposed = true
+    calls.values.forEach { it.cancel() }
     sockets.values.forEach { webSocket ->
       try {
         webSocket.cancel()
@@ -198,23 +257,33 @@ internal class PinnedTransport(
       }
     }
     sockets.clear()
-    terminatedSocketIds.clear()
+    socketClients.clear()
+    // Keep termination fences until this transport is collected; queued starts must not revive.
     clients.dispose()
   }
 
   private inner class PinnedWebSocketListener(
     private val socketId: Int,
-    private val pinnedClient: PinnedClient
+    private val pinnedClient: PinnedClient,
+    private val operationIsCurrent: () -> Boolean
   ) : WebSocketListener() {
+    private fun canPublish(webSocket: WebSocket): Boolean {
+      if (!disposed && !terminatedSocketIds.contains(socketId) && operationIsCurrent() && pinnedClient.isCurrent()) return true
+      webSocket.cancel()
+      closeSocket(socketId, 1006, "network-retired")
+      return false
+    }
+
     override fun onOpen(webSocket: WebSocket, response: Response) {
-      emitSocketEvent(socketId, "open")
+      if (canPublish(webSocket)) emitSocketEvent(socketId, "open")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
-      emitSocketEvent(socketId, "text", "text" to text)
+      if (canPublish(webSocket)) emitSocketEvent(socketId, "text", "text" to text)
     }
 
     override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+      if (!canPublish(webSocket)) return
       // docs/protocol.md §2.4: binary frames are not part of mobile/v1.
       emitSocketEvent(
         socketId,
@@ -267,6 +336,7 @@ internal class PinnedTransport(
 
     private fun markTerminated(): Boolean {
       sockets.remove(socketId)
+      socketClients.remove(socketId)
       return terminatedSocketIds.add(socketId)
     }
   }
@@ -279,11 +349,12 @@ internal class PinnedTransport(
     emitEvent(body)
   }
 
-  private fun responseToMap(response: Response): Map<String, Any?> {
+  private fun responseToMap(response: Response, client: PinnedClient): Map<String, Any?> {
     val handshake = response.handshake
     val peerCertificate = handshake?.peerCertificates?.firstOrNull()
     val peerSpkiB64 = try {
-      peerCertificate?.publicKey?.encoded?.let { Base64Url.sha256Base64Url(it) } ?: ""
+      peerCertificate?.publicKey?.encoded?.let { Base64Url.sha256Base64Url(it) }
+        ?: client.verifiedPeerSpkiB64().orEmpty()
     } catch (error: Throwable) {
       ""
     }

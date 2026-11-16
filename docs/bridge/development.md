@@ -54,6 +54,25 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 数据目录含设备绑定和主机身份/TLS 材料，应随主机身份一并保护及备份；独立测试使用独立 `DSH_HOME`。更换身份或证书可能需要手机重新配对或更新 pin。
 
+## Tailscale 接入与现场验收
+
+Tailscale 位于现有 pinned HTTPS/WSS 下面，不需要新增业务传输协议。App 的“主机连接”包括局域网地址与 Tailscale 地址，内部仍记为 `lan`；`relay` 专指自建 Gateway。Tailscale 自身的 UDP 直连、DERP 或 Peer Relay 都可能承载 `lan` 路径，App 当前不探测这些底层连接类型。
+
+已发布的 0.6.2 APK 尚未内嵌 Tailscale；当前开发源码已接入单 APK 用户态原型，构建与登录见[App 开发](../app/development.md#应用内-tailscale-网络原型)。下列电脑监听、策略、配对和双手机验收步骤通用；手机原型从 Cetus 的“设置 → 远程网络”授权，旧 APK 才需要独立客户端。原型的真机门槛见[实施方案](plans/tailscale-multi-device-isolation.md#35-单-apk-内嵌网络架构与原型门槛)，独立客户端或本机 TCP 自测不能代替单 APK 验收。
+
+首次接入按以下顺序执行：
+
+1. 目标电脑安装并登录 Tailscale；两部手机在原型 Cetus 的“远程网络”中分别授权节点，旧 APK 对照测试则安装独立客户端。用目标电脑的 `tailscale ip -4` 核实地址；按 tailnet 访问策略和主机防火墙允许目标 bridge 端口。不要把 loopback 管理端口或 DSH owner Web 暴露给手机。
+2. 在实际运行的 DSH profile 中显式设置 bridge 的 `host` 为上述 Tailscale IPv4，核对 `port`、独立 `dataDir` 和 loopback `adminHost`。自动选址不保证选中 Tailscale；只改配对页的地址选项也不会修改监听。仅使用主机连接时保持 `gatewayEnabled: false`，避免业务验证混入中继回退；APK 分发另行安排。
+3. 在约定的维护窗口加载已构建插件并重启该 profile。配置在启动时取快照，Tailscale 地址尚未出现时不能认为 bridge 已成功监听；先恢复 Tailscale，再重启并检查监听。首次安装和实际宿主版本按上文约束核实。
+4. 在电脑同源配对页为每部手机分别生成配对码，确认二维码中的地址是该 Tailscale 地址，再扫码并核对身份。手机详情选择“主机连接”。更换地址按本机吊销旧绑定、手机忘记电脑、重新配对处理；本轮不提供旧地址在线迁移。保留未知派发的对账证据，重新配对不自动重发。
+5. 两手机同时打开会话，验证不同 binding 不互踢、同手机前后台正常交接；再分别验证 Wi-Fi/蜂窝切换、锁屏恢复和单手机吊销。关闭 Gateway 后重测 Tailscale 路径；关闭一台电脑后用手机访问另一台独立电脑。执行写入或审批用明确选定的测试会话。
+6. 另验 Clash 系统代理/TUN 和 Android VPN 组合。必要时在另一台有 CLI 的 tailnet 节点使用 `tailscale ping <目标电脑地址>` 判断底层路径；该读数不能替代手机的 TLS pin、设备认证或实际会话验收。Android 的 VPN 占用与 ROM 后台行为以目标设备记录为准。
+
+连接失败时，先确认 Tailscale 节点在线、访问策略、监听 IP/端口和防火墙，再检查配对地址、SPKI pin 及绑定状态。App 显示“主机连接”只表示到 bridge 的业务路径，不能据此宣布 Tailscale 已建立 P2P。记录实际插件路径/构建、宿主版本、手机 APK/ROM、网络组合和每项结果；没有真机结果时只记代码验证完成。
+
+连接容量由直连和 Gateway 虚拟连接共同管理：最多 8 条已认证连接，另有最多 8 条未完成 hello 的握手；等待 E2EE 完成的连接占已认证预算。满额时可先进行有界握手，只有通过签名和当前绑定校验的同绑定重连才能替换旧连接；第九个不同绑定以 `transport/rate-limited` / `4011` 拒绝。关闭立即释放本地预算，不等待底层 close 事件。
+
 ## 开发约束与排障
 
 - `index.ts` 使用命名导出暴露 `Config` 和 `apply`，并返回异步 disposer。改变导出形状或遗漏释放会影响配置页和插件重载。
@@ -67,7 +86,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 - 配对页缺失：先查插件加载、engines、构建产物及宿主 Web 服务；本机 admin 端口占用不应让同源 GUI 入口一起消失。
 - 可选 `e2ee/v1` 由 [transport](../../packages/dsh-mobile-bridge/src/transport.ts) 在双方 hello 都声明后强制握手；缺任一方保持明文，失败不降级。Gateway 仍能看到外层路由、长度和身份。
 - 打开会话正常、加载更早历史却断连并报 `protocol/bad-frame / e2ee open failed`：旧版历史预算只计算明文，可能在加密膨胀后超限；若先加密再拒发，还会令随后错误帧的计数器跳号。当前 [SessionService](../../packages/dsh-mobile-bridge/src/sessions.ts) 预留加密开销，[transport](../../packages/dsh-mobile-bridge/src/transport.ts) 在加密前检查限额；历史裁剪保留紧邻 `beforeSeq` 的最新连续后缀，确保继续翻页不漏记录。预算与错误语义见[协议 §5.7.1](../shared/protocol.md#571-快照与分页的字节预算协议定义)。定向回归为 `node --test packages/mobile-protocol/test/e2ee.test.mjs packages/dsh-mobile-bridge/test/e2ee-history.test.mjs packages/dsh-mobile-bridge/test/snapshot-budget.test.mjs`，使用真实鉴权和加密、受控 socket，不代替已安装宿主及手机验收。
-- 手机连接失败：核对二维码地址、LAN 可达性、端口和 SPKI pin；公网中继另查 Gateway 主机在线状态及授权同步。加密握手失败会关闭连接，不会退回明文。
+- 手机连接失败：核对二维码地址、主机网络可达性（局域网或 Tailscale）、端口和 SPKI pin；公网中继另查 Gateway 主机在线状态及授权同步。加密握手失败会关闭连接，不会退回明文。
 - 页面有入口但调用不可用：核对实际 capability、宿主可选服务和双方版本；队列、工作区及设备控制均有条件启用。
 - 修改源码未生效：检查加载的插件路径及 `lib` 是否已重建，并重启对应 profile。
 

@@ -25,10 +25,25 @@ android {
   defaultConfig {
     versionCode 1
     versionName "0.1.0"
+    consumerProguardFiles 'tailnet-consumer-rules.pro'
   }
+  sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('tailnet-sdk/jni').get().asFile)
 }
 
+// Keep the SDK reproducible from Go sources rather than committing a binary AAR.
+// Extracting classes/jni avoids unsupported local-AAR dependencies in an Android library.
+def tailnetAar = new File(projectDir, '../../cetus-tailnet-go/android/build/outputs/cetus-tailnet.aar')
+def extractTailnet = tasks.register('extractCetusTailnet', Sync) {
+  from {
+    if (!tailnetAar.isFile()) throw new GradleException('Missing Cetus tailnet AAR; run tools/android-env/build-tailnet.ps1 first.')
+    zipTree(tailnetAar)
+  }
+  into layout.buildDirectory.dir('tailnet-sdk')
+}
+tasks.named('preBuild').configure { dependsOn extractTailnet }
+
 dependencies {
+  implementation files(layout.buildDirectory.file('tailnet-sdk/classes.jar')).builtBy(extractTailnet)
   // Direct API use of HeadlessJsTaskContext keeps RN timers active while our FGS is enabled.
   // Version is supplied by the existing React Native Gradle plugin, not a second runtime.
   implementation 'com.facebook.react:react-android'

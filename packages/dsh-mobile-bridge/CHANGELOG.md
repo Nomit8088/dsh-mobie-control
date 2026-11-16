@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 直连与 Gateway 虚拟连接共用容量准入：最多 8 条已认证连接，另有 8 条未完成 hello 的握手。满额时允许有界认证，只有成功证明同绑定的重连能替换旧连接；第九个不同绑定拒绝，关闭立即释放本地预算。修复 relay 绕过上限及重复 link/open 遗留连接的问题。
+- hello/E2EE 异步验证复核连接和当前授权，拒绝重复握手，防止关闭或吊销后迟到 ready；关闭期间的 challenge 签名也不再发布新帧或建立定时器。补充容量、替换及握手竞态回归。Tailscale 沿用现有 pinned HTTPS/WSS，配置/现场验收见[开发说明](../../docs/bridge/development.md#tailscale-接入与现场验收)；未完成 Mac/Android 实测。
+
 - `skill/list` 在新建草稿时可以不带 `sessionId`，改为 `draft: true` 和可选 `workspaceId`。只按工作区目录列出可手动调用的技能，此时还没有会话，不判断同名命令冲突。已有会话的调用方式不变。
 
 - `session/settings/update` 的 permission-only 补丁允许运行中执行，沿用 DSH 官方 `/permission` 命令修改实时沙箱/审批策略并读回。模型、Agent 预设及混合补丁仍要求空闲；operator、会话归属、能力、选项校验保持有效，需新版 App 开放入口。

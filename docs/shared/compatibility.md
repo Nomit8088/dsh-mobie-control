@@ -31,7 +31,7 @@ bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。已记录的事实基线为 `0.2.1-rc.
 
 ## 第三阶段计划管理与插件交互
 
-当前配套源码为 App `0.6.2` / Android versionCode `15`、bridge `0.2.0`，不据此声明发布、上传或安装。新增接口均为[可选能力](protocol.md#516-已有定时计划管理)：`schedule/read`、`schedule/history`、`schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` 与 `plugin/interactions/v1`。客户端只使用 challenge 提供、hello 请求且 hello_ok 接受的交集；缺能力时本地拒绝相应方法，不影响旧聊天，也不向旧 App 推送新帧。
+当前配套源码为 App `0.6.3` / Android versionCode `16`、bridge `0.2.0`，不据此声明发布、上传或安装。新增接口均为[可选能力](protocol.md#516-已有定时计划管理)：`schedule/read`、`schedule/history`、`schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` 与 `plugin/interactions/v1`。客户端只使用 challenge 提供、hello 请求且 hello_ok 接受的交集；缺能力时本地拒绝相应方法，不影响旧聊天，也不向旧 App 推送新帧。
 
 未扩展的 DSH `0.2.1-rc.2` 可按实际方法提供计划列表/详情、投递历史及启用计划的完整记录 CAS 编辑；paused 状态、真正暂停/恢复、立即运行和带记录/状态 CAS 的删除需要[仓库 Host 扩展](../../tools/host-extensions/schedule-v1/README.md)。它锁定该实际版本及源哈希，不能推广为整个 engines 范围；目前只应用受控副本，运行中宿主未安装。bridge 不用旧删除接口或新建会话模拟缺失能力。扩展新增原 domain 持久字段，回滚需按工具说明成套恢复代码与数据，不能仅恢复旧代码或丢弃 unknown 去重账本。
 

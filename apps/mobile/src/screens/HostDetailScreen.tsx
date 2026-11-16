@@ -318,7 +318,7 @@ export function HostDetailScreen({ hostId }: { hostId: string }) {
                   <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>优先连接方式</Text>
                   <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
                     <ActionButton
-                      label="局域网"
+                      label="主机连接"
                       size="sm"
                       variant={(binding.preferredTransport ?? "lan") === "lan" ? "primary" : "secondary"}
                       onPress={() => void setPreferredTransport(hostId, "lan")}

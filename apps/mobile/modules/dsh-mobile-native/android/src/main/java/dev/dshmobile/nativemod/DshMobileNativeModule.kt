@@ -39,9 +39,14 @@ class DshMobileNativeModule : Module() {
     }
     previous?.cancel()
   }
+  private val networkWorkers = java.util.concurrent.Executors.newFixedThreadPool(4) { task ->
+    Thread(task, "cetus-native-network").apply { isDaemon = true }
+  }
+  private val tailnet by lazy { CetusTailnet.get(appContext.applicationContext) }
+  private val tailnetRetirement: () -> Unit = { transport.retireTailnet() }
   private val transport: PinnedTransport by lazy {
     val runtime = controlRuntime()
-    PinnedTransport(PinnedClientCache(), runtime::stopRemote) { event ->
+    PinnedTransport(PinnedClientCache(tailnet::route), runtime::stopRemote) { event ->
       if (event["event"] == "close" || event["event"] == "error")
         (event["socketId"] as? Number)?.toInt()?.let(runtime::stopRemote)
       sendEvent("onSocketEvent", event)
@@ -297,6 +302,7 @@ class DshMobileNativeModule : Module() {
       // A lazily created module may miss the Activity's earlier resume event.
       speechRecognizer.setForeground((appContext.reactContext as? com.facebook.react.bridge.ReactContext)?.lifecycleState == com.facebook.react.common.LifecycleState.RESUMED)
       networkStatus.start()
+      tailnet.addRetirementListener(tailnetRetirement)
       notifications().addListener(notificationListener)
       updater.addListener(updateListenerOwner) { snapshot ->
         sendEvent("onUpdateDownloadEvent", snapshot)
@@ -318,7 +324,9 @@ class DshMobileNativeModule : Module() {
       cancelPendingAccountLogin()
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
+      tailnet.removeRetirementListener(tailnetRetirement)
       transport.dispose()
+      networkWorkers.shutdownNow()
       DeviceControlRuntime.release(controlRuntime())
     }
 
@@ -426,21 +434,48 @@ class DshMobileNativeModule : Module() {
       } catch(e: Throwable) { promise.rejectNative(e) }
     }
 
-    AsyncFunction("request") { url: String, expectedSpkiB64: String, method: String, headers: Map<String, String>, body: String?, promise: Promise ->
-      try {
-        promise.resolve(transport.request(url, expectedSpkiB64, method, headers, body))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
+    // Blocking HTTP/node work never occupies Expo's queue: close/cancel must stay runnable.
+    AsyncFunction("request") { url: String, expectedSpkiB64: String, method: String, headers: Map<String, String>, body: String?, requestId: Int, promise: Promise ->
+      val operationIsCurrent = tailnet.operationFence(url)
+      networkWorkers.execute {
+        try { promise.resolve(transport.request(url, expectedSpkiB64, method, headers, body, requestId, operationIsCurrent)) }
+        catch (error: Throwable) { promise.rejectNative(error) }
       }
     }
 
+    AsyncFunction("cancelRequest") { requestId: Int -> transport.cancelRequest(requestId) }
+
+    AsyncFunction("tailnetStatus") { promise: Promise ->
+      networkWorkers.execute { try { promise.resolve(tailnet.status()) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
+    AsyncFunction("tailnetStart") { promise: Promise ->
+      val ticket = tailnet.reserveIntent(false)
+      networkWorkers.execute { try { promise.resolve(tailnet.start(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
+    AsyncFunction("tailnetLogin") { promise: Promise ->
+      val ticket = tailnet.reserveIntent(false)
+      networkWorkers.execute { try { promise.resolve(tailnet.login(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
+    AsyncFunction("tailnetStop") { promise: Promise ->
+      val ticket = tailnet.reserveIntent(true)
+      networkWorkers.execute { try { promise.resolve(tailnet.stop(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
+    AsyncFunction("tailnetLogout") { promise: Promise ->
+      val ticket = tailnet.reserveIntent(true)
+      networkWorkers.execute { try { promise.resolve(tailnet.logout(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
+
     AsyncFunction("openSocket") { url: String, expectedSpkiB64: String, socketId: Int, promise: Promise ->
-      try {
-        controlRuntime().setRemoteSocket(socketId)
-        transport.openSocket(url, expectedSpkiB64, socketId)
-        promise.resolve(null)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
+      val operationIsCurrent = tailnet.operationFence(url)
+      networkWorkers.execute {
+        try {
+          controlRuntime().setRemoteSocket(socketId)
+          transport.openSocket(url, expectedSpkiB64, socketId, operationIsCurrent)
+          promise.resolve(null)
+        } catch (error: Throwable) {
+          controlRuntime().stopRemote(socketId)
+          promise.rejectNative(error)
+        }
       }
     }
 

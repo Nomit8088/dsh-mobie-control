@@ -41,7 +41,7 @@ registerHooks({
       export const Pressable="Pressable",ScrollView="ScrollView",Switch="Switch",Text="Text",TextInput="TextInput",View="View",StatusBar={currentHeight:24};
       export const ChevronLeftIcon="ChevronLeftIcon",ChevronRightIcon="ChevronRightIcon",DotIcon="DotIcon",GripIcon="GripIcon",LaptopIcon="LaptopIcon",PlusIcon="PlusIcon";
       export const ActionButton="ActionButton",Badge="Badge",Card="Card",CodexSheet="CodexSheet",ConfirmSheet="ConfirmSheet",ToastHost="ToastHost",
-        NeuSegmented="NeuSegmented",NeuSwitch="NeuSwitch",AgentPresetSettings="AgentPresetSettings",DeviceToolsCard="DeviceToolsCard",AppUpdateCard="AppUpdateCard",DiagnosticsCard="DiagnosticsCard",BackgroundGuideCard="BackgroundGuideCard";
+        NeuSegmented="NeuSegmented",NeuSwitch="NeuSwitch",AgentPresetSettings="AgentPresetSettings",DeviceToolsCard="DeviceToolsCard",AppUpdateCard="AppUpdateCard",DiagnosticsCard="DiagnosticsCard",TailnetCard="TailnetCard",BackgroundGuideCard="BackgroundGuideCard";
       export const text=(fontSize,options={})=>({fontSize,...options});
       export {metrics} from ${JSON.stringify(new URL("ui/codex/palette.ts", root).href)};
     ` };

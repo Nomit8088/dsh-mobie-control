@@ -240,7 +240,7 @@ P3（手机 → Gateway → bridge）：先走 Gateway 的 relay 预置握手（
 | `reqTimeoutMs` | 15000 | 普通 RPC 超时；具体方法覆盖见 §5 |
 | 并发 in-flight | 16 | 手机每连接最多 16 个未完成 `req`；超出由手机侧排队（bridge 亦可用 `transport/rate-limited` 拒绝） |
 | 出站缓冲上限 | 2 MiB 或 2000 帧（先到者） | bridge 超限 ⇒ `bye{4006}` 并关闭；**不得静默丢帧**；手机重连后按 §6.6 重同步 |
-| 连接数 | 每 host ≤ 8；每 binding 1 条活跃连接 | 见 §2.6 |
+| 连接数 | 每 host ≤ 8 条已认证连接；每 binding 1 条活跃连接 | 未完成 hello 的握手另限 8 条，直连与 relay 共用；见 §2.6 |
 
 - 心跳是**应用层 JSON ping**，不依赖 WS ping/pong（RN 的 WebSocket 对底层 ping 控制有限）。
 - 手机在后台被系统冻结后，重连时不得假设服务端仍保留旧状态：按新一代连接处理。
@@ -248,8 +248,9 @@ P3（手机 → Gateway → bridge）：先走 Gateway 的 relay 预置握手（
 
 ### 2.6 多连接与 supersede
 
-- 同一 `bindingId` 允许同时只有 1 条活跃 mobile/v1 连接。新连接 `hello_ok` 后，bridge 对旧连接发
-  `bye{4005,"superseded"}` 并关闭；旧连接上的订阅随之结束。
+- 同一 `bindingId` 允许同时只有 1 条活跃 mobile/v1 连接。新连接通过签名及当前绑定校验并获准进入已认证状态后，bridge 对旧连接发 `bye{4005,"superseded"}` 并关闭，再向新连接发送 `hello_ok`；旧连接上的订阅随之结束。
+- 直连 socket 与 Gateway 虚拟连接共用准入预算：最多 8 条已认证连接，另有最多 8 条未完成 hello 的握手。已经通过 hello、等待 E2EE 完成的连接占已认证预算。未认证请求不能凭自报 binding 或 linkId 踢掉旧连接；已认证容量满时仍允许有界握手，成功证明同绑定的重连可替换它，其他新绑定以 `transport/rate-limited` / `4011` 拒绝。关闭立即释放本地预算，迟到 close 事件不重复释放。
+- hello 与 E2EE 认证在异步验证完成后复核连接状态和当前绑定授权。重复握手、期间关闭/吊销不能发布迟到 ready 或业务快照；E2EE 失败保持关闭，不降级。
 - 不同手机（不同 `deviceId`/`bindingId`）可同时连接同一 host；pending 交互按「广播给所有在线
   `operator` 设备、第一个答复者结算」处理（§7.5）。
 - 多电脑（多 host）由 App 侧编排：界面仍有一个当前电脑，通知监督器可为其他启用提醒或后台连接的电脑建立独立连接；协议不承载跨 host 路由。当前电脑复用其主业务连接，同一 host/binding 不能因通知另建竞争连接。

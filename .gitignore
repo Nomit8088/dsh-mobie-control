@@ -40,6 +40,8 @@ tools/brand-assets/out/
 .dev.vars
 .wrangler/
 .tmp/
+# Agent/design runtime state (cw-design progress files); never project source.
+.agents/
 *.log
 
 # release signing material — never commit. The keystore itself lives outside the

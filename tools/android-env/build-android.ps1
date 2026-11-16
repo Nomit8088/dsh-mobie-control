@@ -13,7 +13,8 @@ param(
   [switch]$Clean,
   [string]$Task,
   [string]$SdkRoot = 'D:\dev\android-sdk',
-  [string]$JdkRoot = 'D:\dev\jdk-17'
+  [string]$JdkRoot = 'D:\dev\jdk-17',
+  [string]$GoExe = 'D:\dev\GoPath\1.26.5\bin\go.exe'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -54,6 +55,10 @@ if ($Clean) {
   $androidDir = Join-Path $appRoot 'android'
   if (Test-Path $androidDir) { Remove-Item $androidDir -Recurse -Force }
 }
+
+# The native module consumes generated classes/JNI from this pinned source build.
+& (Join-Path $PSScriptRoot 'build-tailnet.ps1') -GoExe $GoExe -SdkRoot $SdkRoot -JdkRoot $JdkRoot
+if ($LASTEXITCODE -ne 0) { throw "tailnet SDK build failed ($LASTEXITCODE)" }
 
 Push-Location $appRoot
 try {

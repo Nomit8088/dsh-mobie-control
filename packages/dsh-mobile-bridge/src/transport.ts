@@ -57,7 +57,7 @@ import {
   type ResFrame,
   type Ed25519Identity,
 } from "@dsh-mobile/protocol";
-import { createChallenge, verifyHello, type AuthenticatedDevice, type ChallengeState } from "./auth.ts";
+import { checkConnectionAuthorization, createChallenge, verifyHello, type AuthenticatedDevice, type ChallengeState } from "./auth.ts";
 import type { BridgeStore } from "./store.ts";
 import { pickLanAddress } from "./tls.ts";
 import type { TlsMaterial } from "./types.ts";
@@ -173,9 +173,11 @@ export class MobileConnection {
   authEpoch: number | undefined;
   authLeaseExpiresAt: number | undefined;
   private challenge: ChallengeState | undefined;
+  private helloInProgress = false;
   private challengeTimer: NodeJS.Timeout | undefined;
   private e2ee: E2eeSession | undefined;
   private e2eeRequired = false;
+  private e2eeInProgress = false;
   private e2eeTimer: NodeJS.Timeout | undefined;
   private e2eeAuth: AuthenticatedDevice | undefined;
   private e2eeContext: E2eeContext | undefined;
@@ -210,6 +212,7 @@ export class MobileConnection {
 
   private async beginChallenge(): Promise<void> {
     const challenge = await createChallenge(this.transport.hostIdentity, this.transport.hostId, this.transportKind, this.now());
+    if (this.state !== "awaiting-hello") return;
     this.challenge = challenge.state;
     this.challengeTimer = setTimeout(() => {
       if (this.state === "awaiting-hello") this.closeWithError(new BridgeError("auth/challenge-expired"));
@@ -296,9 +299,10 @@ export class MobileConnection {
   }
 
   private async handleHello(frame: HelloFrame): Promise<void> {
-    if (this.state !== "awaiting-hello" || this.challenge === undefined) {
+    if (this.state !== "awaiting-hello" || this.challenge === undefined || this.helloInProgress) {
       throw new BridgeError("protocol/bad-frame", "hello already handled");
     }
+    this.helloInProgress = true;
     const auth = await verifyHello({
       data: this.transport.storeData,
       hello: frame,
@@ -307,6 +311,12 @@ export class MobileConnection {
       caps: this.transport.deps.caps,
       now: this.now(),
     });
+    // Signature verification yields: disconnect/revocation can win meanwhile.
+    if (this.state !== "awaiting-hello") return;
+    const currentAuth = checkConnectionAuthorization(this.transport.storeData, auth.binding.bindingId, frame.authEpoch);
+    if (!currentAuth.ok) throw new BridgeError(currentAuth.code);
+    if (this.now() >= currentAuth.binding.certificateExpiresAt) throw new BridgeError("auth/certificate-expired");
+    this.transport.checkReadyCapacity(auth.binding.bindingId);
     this.state = "ready";
     this.negotiatedCapabilities = this.transport.deps.caps.filter((cap) => cap !== CAP_DEVICE_CONTROL_V2 && cap !== CAP_E2EE_V1 || frame.caps?.includes(cap) === true);
     this.e2eeRequired = this.negotiatedCapabilities.includes(CAP_E2EE_V1);
@@ -328,7 +338,7 @@ export class MobileConnection {
       authMode: this.transportKind === "relay" ? "gateway-managed" : "lan-local",
       ...(this.authLeaseExpiresAt === undefined ? {} : { authLeaseExpiresAt: this.authLeaseExpiresAt }),
     };
-    this.send(
+    const helloSent = this.send(
       makeHelloOk({
         hostBootId: this.transport.hostBootId,
         generation: this.generation,
@@ -342,6 +352,7 @@ export class MobileConnection {
       }),
       true,
     );
+    if (!helloSent || this.state !== "ready") return;
     if (!this.e2eeRequired) {
       this.transport.callbacks.onReady(this, auth);
       return;
@@ -364,18 +375,25 @@ export class MobileConnection {
   private async acceptE2ee(hello: E2eeHello): Promise<void> {
     const context = this.e2eeContext;
     const auth = this.e2eeAuth;
-    if (context === undefined || auth === undefined || this.e2ee !== undefined) {
+    if (this.state !== "ready" || context === undefined || auth === undefined || this.e2ee !== undefined || this.e2eeInProgress) {
       throw new BridgeError("protocol/bad-frame", "e2ee is not pending");
     }
+    this.e2eeInProgress = true;
     const proof = e2eeHelloTranscript(context, hello.ek);
     const ok = await verifyText(b64urlDecode(this.e2eeDevicePublicKey), proof, hello.sig);
+    if (this.state !== "ready") return;
     if (!ok) throw new BridgeError("auth/bad-proof", "e2ee hello proof failed");
     const ephemeral = createE2eeEphemeral();
     const acceptTranscript = e2eeAcceptTranscript(context, hello.ek, ephemeral.publicKey);
     const sig = await signText(this.transport.deps.hostIdentity.privateKey, acceptTranscript);
+    if (this.state !== "ready") return;
+    const currentAuth = checkConnectionAuthorization(this.transport.storeData, this.bindingId, this.authEpoch,
+      { now: this.now(), authLeaseExpiresAt: this.authLeaseExpiresAt });
+    if (!currentAuth.ok) throw new BridgeError(currentAuth.code);
+    if (this.now() >= currentAuth.binding.certificateExpiresAt) throw new BridgeError("auth/certificate-expired");
     const session = E2eeSession.open({ role: "host", secretKey: ephemeral.secretKey, remotePublicKey: hello.ek, acceptTranscript });
     const sent = this.sendText(JSON.stringify({ t: "e2ee/accept", v: 1, ek: ephemeral.publicKey, sig }), true);
-    if (!sent) return;
+    if (!sent || this.state !== "ready") return;
     this.e2ee = session;
     if (this.e2eeTimer !== undefined) clearTimeout(this.e2eeTimer);
     this.e2eeTimer = undefined;
@@ -465,6 +483,7 @@ export class MobileConnection {
       // Socket already gone.
     }
     this.state = "closed";
+    this.transport.retireConnection(this);
     if (!this.closedNotified) {
       this.closedNotified = true;
       this.transport.callbacks.onClose(this, code, reason);
@@ -475,6 +494,7 @@ export class MobileConnection {
     const wasReady = this.state === "ready";
     this.state = "closed";
     this.cleanupTimers();
+    this.transport.retireConnection(this);
     if (!this.closedNotified) {
       this.closedNotified = true;
       this.transport.callbacks.onClose(this, code, reason);
@@ -560,7 +580,30 @@ export class MobileTransport {
     return [...this.connections].filter((connection) => connection.state === "ready" && connection.bindingId === bindingId);
   }
 
-  registerVirtualConnection(socket: TransportSocketLike, remoteIp = "gateway-relay", transportKind: "lan" | "relay" = "relay"): MobileConnection {
+  retireConnection(connection: MobileConnection): void {
+    this.connections.delete(connection);
+  }
+
+  /** Reserve authenticated capacity only after proving which binding is reconnecting. */
+  checkReadyCapacity(bindingId: string): void {
+    const others = this.readyConnections().filter((connection) => connection.bindingId !== bindingId);
+    if (others.length >= MAX_CONNECTIONS_PER_HOST) {
+      throw new BridgeError("transport/rate-limited", "too many authenticated connections");
+    }
+  }
+
+  registerVirtualConnection(socket: TransportSocketLike, remoteIp = "gateway-relay", transportKind: "lan" | "relay" = "relay"): MobileConnection | undefined {
+    return this.registerConnection(socket, remoteIp, transportKind);
+  }
+
+  private registerConnection(socket: TransportSocketLike, remoteIp: string, transportKind: "lan" | "relay"): MobileConnection | undefined {
+    // A separate bounded handshake pool lets a full host authenticate a
+    // replacement without trusting a claimed binding or evicting another phone.
+    const pending = [...this.connections].filter((connection) => connection.state === "awaiting-hello").length;
+    if (pending >= MAX_CONNECTIONS_PER_HOST) {
+      socket.close(CLOSE_CODES.rateLimited, "too many pending connections");
+      return undefined;
+    }
     const connection = new MobileConnection(this, socket, remoteIp, this.now, transportKind);
     this.connections.add(connection);
     socket.on("close", () => this.connections.delete(connection));
@@ -589,18 +632,8 @@ export class MobileTransport {
         const raw = request.socket;
         raw.setNoDelay(true);
         raw.setKeepAlive(true, 30_000);
-        if (this.connections.size >= MAX_CONNECTIONS_PER_HOST) {
-          try {
-            ws.close(CLOSE_CODES.rateLimited, "too many connections");
-          } catch {
-            // ignore
-          }
-          return;
-        }
         const remoteIp = request.socket.remoteAddress ?? "unknown";
-        const connection = new MobileConnection(this, ws, remoteIp, this.now);
-        this.connections.add(connection);
-        ws.on("close", () => this.connections.delete(connection));
+        this.registerConnection(ws, remoteIp, "lan");
       });
     });
     await new Promise<void>((resolve, reject) => {

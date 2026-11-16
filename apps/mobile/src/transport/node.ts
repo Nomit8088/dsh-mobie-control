@@ -65,7 +65,14 @@ interface PinnedTlsConnection {
   tls: TlsInfo;
 }
 
-async function connectPinned(host: string, port: number, expectedSpkiB64: string): Promise<PinnedTlsConnection> {
+function requestAborted(): Error {
+  const error = new Error("request aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+async function connectPinned(host: string, port: number, expectedSpkiB64: string, signal?: AbortSignal): Promise<PinnedTlsConnection> {
+  if (signal?.aborted) throw requestAborted();
   if (expectedSpkiB64.length === 0) throw new TransportError("missing TLS SPKI pin", false);
   const socket = tlsConnect({
     host,
@@ -77,16 +84,21 @@ async function connectPinned(host: string, port: number, expectedSpkiB64: string
     minVersion: "TLSv1.2",
   });
   await new Promise<void>((resolve, reject) => {
+    const cleanup = () => { signal?.removeEventListener("abort", onAbort); };
+    const onAbort = () => { cleanup(); socket.destroy(); reject(requestAborted()); };
     const onError = (error: Error): void => {
-      socket.destroy();
-      reject(new TransportError("TLS connect failed: " + error.message, true));
+      cleanup(); socket.destroy();
+      reject(signal?.aborted ? requestAborted() : new TransportError("TLS connect failed: " + error.message, true));
     };
     socket.once("secureConnect", () => {
-      socket.removeListener("error", onError);
+      cleanup(); socket.removeListener("error", onError);
       resolve();
     });
     socket.once("error", onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
+  if (signal?.aborted) { socket.destroy(); throw requestAborted(); }
   const peerSpkiB64 = peerSpkiFingerprint(socket);
   if (peerSpkiB64 !== expectedSpkiB64) {
     socket.destroy();
@@ -112,12 +124,14 @@ export class NodePinnedTransport implements PinnedTransport {
   readonly kind = "node" as const;
 
   async request(url: string, expectedSpkiB64: string, options: PinnedRequestOptions = {}): Promise<PinnedHttpResponse> {
+    if (options.signal?.aborted) throw requestAborted();
     const parsed = new URL(url);
     if (parsed.protocol !== "https:") {
       throw new TransportError("pinned Node transport only supports https:// (got " + parsed.protocol + ")", false);
     }
     const port = parsed.port === "" ? 443 : Number(parsed.port);
-    const pinned = await connectPinned(parsed.hostname, port, expectedSpkiB64);
+    const pinned = await connectPinned(parsed.hostname, port, expectedSpkiB64, options.signal);
+    if (options.signal?.aborted) { pinned.socket.destroy(); throw requestAborted(); }
     const body = options.body;
     const headers: Record<string, string> = { accept: "application/json", connection: "close", ...(options.headers ?? {}) };
     if (body !== undefined) {
@@ -126,7 +140,9 @@ export class NodePinnedTransport implements PinnedTransport {
     }
     return new Promise<PinnedHttpResponse>((resolve, reject) => {
       let settled = false;
+      const onAbort = (): void => { fail(requestAborted()); };
       const cleanup = (): void => {
+        options.signal?.removeEventListener("abort", onAbort);
         pinned.socket.removeListener("error", onSocketError);
         if (!pinned.socket.destroyed) pinned.socket.destroy();
       };
@@ -138,6 +154,7 @@ export class NodePinnedTransport implements PinnedTransport {
         settled = true;
         if (closeSocket) cleanup();
         else {
+          options.signal?.removeEventListener("abort", onAbort);
           pinned.socket.removeListener("error", onSocketError);
         }
         reject(error);
@@ -184,6 +201,8 @@ export class NodePinnedTransport implements PinnedTransport {
         request.destroy(new TransportError("pinned HTTPS request timed out", true));
       });
       request.on("error", (error: Error) => fail(new TransportError("pinned HTTPS request failed: " + error.message, true)));
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      if (options.signal?.aborted) { onAbort(); return; }
       if (body !== undefined) request.write(body);
       request.end();
     });
@@ -195,6 +214,7 @@ export class NodePinnedTransport implements PinnedTransport {
       throw new TransportError("pinned Node transport only supports wss:// (got " + parsed.protocol + ")", false);
     }
     let closed = false;
+    let closeRequested = false;
     const finishClose = (code: number, reason: string): void => {
       if (closed) return;
       closed = true;
@@ -254,10 +274,10 @@ export class NodePinnedTransport implements PinnedTransport {
     unref(openTimer);
     ws.on("open", () => {
       clearTimeout(openTimer);
-      handlers.onOpen?.();
+      if (!closed && !closeRequested) handlers.onOpen?.();
     });
     ws.on("message", (data) => {
-      handlers.onText(typeof data === "string" ? data : data.toString());
+      if (!closed && !closeRequested) handlers.onText(typeof data === "string" ? data : data.toString());
     });
     ws.on("close", (code, reason) => {
       clearTimeout(openTimer);
@@ -284,7 +304,8 @@ export class NodePinnedTransport implements PinnedTransport {
         ws.send(text);
       },
       close(code?: number, reason?: string): void {
-        if (closed) return;
+        if (closed || closeRequested) return;
+        closeRequested = true;
         const closeCode = code ?? 1000;
         try {
           ws.close(closeCode, reason);

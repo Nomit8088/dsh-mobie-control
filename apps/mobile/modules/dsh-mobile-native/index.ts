@@ -12,6 +12,7 @@
 import { requireNativeModule } from "expo";
 import type { EventEmitter } from "expo";
 import type { SpeechNativeEvent } from "../../src/contracts/speech.ts";
+import type { TailnetSnapshot } from "../../src/contracts/tailnet.ts";
 
 /** TLS handshake facts of the pinned request (docs/shared/protocol.md §2.1/§3.3.1). */
 export interface NativeTlsInfo {
@@ -232,12 +233,21 @@ export interface DshMobileNativeApi {
     expectedSpkiB64: string,
     method: string,
     headers: Record<string, string>,
-    body: string | null
+    body: string | null,
+    requestId: number
   ): Promise<NativeHttpResponse>;
+  cancelRequest(requestId: number): Promise<void>;
   /** Starts a pinned WSS connection; lifecycle arrives via `onSocketEvent` using `socketId`. */
   openSocket(url: string, expectedSpkiB64: string, socketId: number): Promise<null>;
   sendSocket(socketId: number, text: string): Promise<null>;
   closeSocket(socketId: number, code: number, reason: string): Promise<null>;
+
+  // ---- app-local userspace network node (independent of bridge bindings) ------------
+  tailnetStatus(): Promise<TailnetSnapshot>;
+  tailnetStart(): Promise<TailnetSnapshot>;
+  tailnetLogin(): Promise<TailnetSnapshot>;
+  tailnetStop(): Promise<TailnetSnapshot>;
+  tailnetLogout(): Promise<TailnetSnapshot>;
 
   // ---- browser account authorization (loopback callback, no token in native events) ---
   startAccountLogin(state: string): Promise<{ redirectUri: string }>;

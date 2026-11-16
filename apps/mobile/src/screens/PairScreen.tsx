@@ -92,7 +92,7 @@ export function PairScreen() {
           <Text style={textStyle(tokens, "sm", { color: tokens.colors.textMuted, textAlign: "center" })}>
             正在通过固定的 TLS 证书连接「{pairing.draft.hostName}」，提交设备公钥并校验主机签名证书。
           </Text>
-          <NeuHintText>配对过程中请保持手机与电脑在同一局域网。</NeuHintText>
+          <NeuHintText>配对过程中请确保手机可访问电脑地址（局域网或 Tailscale）。</NeuHintText>
         </NeuCard>
       ) : pairing.phase === "error" && pairing.error !== undefined ? (
         <NeuCard spec="inset-sm" style={{ gap: tokens.space.x3 }}>

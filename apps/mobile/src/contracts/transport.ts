@@ -45,6 +45,8 @@ export interface PinnedHttpResponse {
 }
 
 export interface PinnedRequestOptions {
+  /** Cancel connection startup or an in-flight request; cancellation never returns success. */
+  signal?: AbortSignal;
   method?: "GET" | "POST";
   headers?: Record<string, string>;
   body?: string;

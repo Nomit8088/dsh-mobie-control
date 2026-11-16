@@ -7,10 +7,21 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.2.0 | `bridge/v0.2.0` |
-| Android App | `@dsh-mobile/mobile` | 0.6.2 / versionCode 15 | `app/v0.6.2` |
+| Android App | `@dsh-mobile/mobile` | 0.6.3 / versionCode 16 | `app/v0.6.3` |
 | Gateway | `@dsh-mobile/gateway` | 0.0.0 | `gateway/v0.0.0` |
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。
+
+### 2026-11-16 App 0.6.3 / versionCode 16 发布状态
+
+用户要求把本次单 APK 内嵌 Tailscale 网络原型的 App 推到网关供手机更新。App 版本从 `0.6.2` / vc15 升到 `0.6.3` / vc16 并上传生产网关，网关从 vc15 激活至 vc16。**本轮未提交 Git、未推送、未创建 tag**，改动仍在工作区；bridge 源码仍为 `0.2.0`，运行中的电脑插件未替换或重启；Gateway 仍为 `0.0.0`，仅使用更新通道 stage/activate，未重启服务。手机尚未安装。
+
+- [下载 0.6.3 / vc16 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-16.apk)，[签名更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。APK 109519119 字节，SHA-256 `b06ff0cbd259cf9a5c00afe379d3a1453be4c575e6834c33619c32f7f504857d`。aapt2 核对包名 `dev.dshmobile.app`、versionName `0.6.3` / versionCode `16`、minSdk 24、targetSdk 36。apksigner 验签通过，v2 签名、唯一签名者，证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，与旧版一致。
+- 本版新增内嵌 Tailscale 用户态网络：APK 只带 `arm64-v8a` 与 `x86_64`，两者 `libgojni.so` 的 ELF `LOAD` 段 `p_align` 均为 16384，`zipalign -c -P 16 4` 通过，可适配 16 KiB 页设备。
+- 更新清单离线签名自验、网关 stage/activate 及公网回读通过。公网清单与本地逐字节一致：555 字节，SHA-256 `99e7812e62199af7f17753e7ff0f6da4484691ed7ad04e82e67fa9ca84f2ed62`。固定 TLS SPKI `0EdLNe1wtrfaUVFmXm0fo_4A-E0vDHNVTeuIZhsda4o` 下完整下载 APK 的摘要及字节数一致；Range 0–1023 返回 206 并匹配本地，旧 vc15 APK 仍为 200 / 103101040 字节，健康检查 200。清单对 vc15 验签可更新，对 vc16 返回 `not-newer`。有效期至 2027-02-14T06:55:37.333Z。
+- 发布时默认签名私钥目录在本机不存在，按工具提示用 `--secrets` 显式指定现有目录；签名公钥与 App 内置的 `UPDATE_SIGNING_PUBLIC_KEY` 一致，未发生密钥轮换。
+
+本轮 APK 是 S1a 原型：真机授权登录、单 APK 访问电脑、Clash 与 Android 后台策略等现场验收仍未完成，完整 S1 的缓存与多手机范围也未收口。
 
 ### 2026-11-15 App 0.6.2 / versionCode 15 发布状态
 

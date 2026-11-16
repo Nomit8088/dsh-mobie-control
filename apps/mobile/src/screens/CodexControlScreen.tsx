@@ -909,7 +909,7 @@ export function CodexControlScreen() {
                 onPress={() => void (connectionHold === "stop" ? disconnect() : connectCurrentHost())}
               />
             )}
-            <Hint>请确认电脑上的 DSH 与桥接插件已启动，且局域网或公网远程连接可用。</Hint>
+            <Hint>请确认电脑上的 DSH 与桥接插件已启动，且电脑地址（局域网或 Tailscale）或网关中继可访问。</Hint>
           </View>
         ) : null}
       </ScrollView>

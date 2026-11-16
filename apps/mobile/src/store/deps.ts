@@ -27,6 +27,7 @@ import type { AssistantConversation } from "../agent/conversation.ts";
 import type { ChatDraftStore } from "./chat-drafts.ts";
 import type { ConversationExportRuntime } from "../contracts/conversation-export.ts";
 import type { SpeechInput } from "../contracts/speech.ts";
+import type { TailnetRuntime } from "../contracts/tailnet.ts";
 
 /** Independent phone grant plus platform and current-host authorization. */
 export interface DeviceAuthorizationState extends DeviceToolState {
@@ -106,6 +107,8 @@ export interface AppDependencies {
   /** User-initiated phone system recognition; final text only populates the current draft. */
   speech?: SpeechInput;
   pluginClipboard?: PluginClipboard;
+  /** App-local network node; network login never establishes bridge authority. */
+  tailnet?: TailnetRuntime;
   /**
    * Fan-out registration for ClientEvents (bootstrap provides it so the UI
    * store, the self-test harness and diagnostics can all observe frames).

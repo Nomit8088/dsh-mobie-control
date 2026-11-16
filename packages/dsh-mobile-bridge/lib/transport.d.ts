@@ -61,9 +61,11 @@ export declare class MobileConnection {
     authEpoch: number | undefined;
     authLeaseExpiresAt: number | undefined;
     private challenge;
+    private helloInProgress;
     private challengeTimer;
     private e2ee;
     private e2eeRequired;
+    private e2eeInProgress;
     private e2eeTimer;
     private e2eeAuth;
     private e2eeContext;
@@ -120,7 +122,11 @@ export declare class MobileTransport {
     readyConnections(): MobileConnection[];
     activeConnectionsForDevice(deviceId: string): MobileConnection[];
     activeConnectionsForBinding(bindingId: string): MobileConnection[];
-    registerVirtualConnection(socket: TransportSocketLike, remoteIp?: string, transportKind?: "lan" | "relay"): MobileConnection;
+    retireConnection(connection: MobileConnection): void;
+    /** Reserve authenticated capacity only after proving which binding is reconnecting. */
+    checkReadyCapacity(bindingId: string): void;
+    registerVirtualConnection(socket: TransportSocketLike, remoteIp?: string, transportKind?: "lan" | "relay"): MobileConnection | undefined;
+    private registerConnection;
     start(): Promise<{
         wsUrl: string;
         httpUrl: string;

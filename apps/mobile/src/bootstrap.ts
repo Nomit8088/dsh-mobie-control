@@ -49,7 +49,7 @@ import { createChatDraftStore } from "./store/chat-drafts.ts";
 import { createAppConversationExport } from "./native/conversation-export.ts";
 import { createNativeSpeechInput } from "./speech/native.ts";
 import { createPluginClipboard } from "./plugins/clipboard.ts";
-import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier } from "./native/index.ts";
+import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier, createNativeTailnet } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
 import { resolveAppVersion } from "./version.ts";
@@ -496,6 +496,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     // offering a dead button.
     update,
     verifyUpdateSignature: createNativeUpdateVerifier(),
+    tailnet: createNativeTailnet(),
     appVersion,
     platform: APP_PLATFORM,
   };

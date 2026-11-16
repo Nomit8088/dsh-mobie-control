@@ -105,7 +105,7 @@ test("connection preview labels measured path, timings and system network as a c
   assert.match(r.text(), /采集时连接路径：网关中继/);
   assert.match(r.text(), /连接耗时：0 ms/);
   assert.match(r.text(), /心跳往返：35 ms/);
-  assert.match(r.text(), /回退原因：局域网连接超时/);
+  assert.match(r.text(), /回退原因：主机连接超时/);
   assert.match(r.text(), /系统网络可用：是/);
   assert.match(r.text(), /系统阻断本应用网络：否/);
   assert.match(r.text(), /生成预览时的快照/);

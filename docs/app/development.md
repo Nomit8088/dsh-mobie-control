@@ -39,6 +39,29 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 常规输出在 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建后核对实际 APK 的 versionName/versionCode 和签名，再决定发布。
 
+## 应用内 Tailscale 网络原型
+
+当前开发源码在设置页提供“远程网络”的登录、连接、暂停和退出入口。每次安装共用一个进程级用户态节点，前台与 Headless 使用同一所有者；不注册 `VpnService`。网络登录与电脑配对独立，节点运行不会赋予业务权限。已发布的 0.6.2 APK 不包含该模块，需要重新构建配套 APK。
+
+[Go 模块](../../apps/mobile/modules/cetus-tailnet-go/README.md)记录锁定的 Tailscale/Go/gomobile、NDK、ABI、原生接口和升级约束。[网络构建脚本](../../tools/android-env/build-tailnet.ps1)使用仓库内独立缓存，校验依赖、执行离线 Go 回归，再生成双 ABI AAR 并验证 ELF LOAD 段的 16 KiB 页兼容；Android 构建入口会先执行这一步。初次构建需要下载锁定工具链与模块，默认 Go 下载镜像可由脚本参数调整；不会启动或注册真实节点。发布前还需随产品交付上游依赖的许可和 notices。
+
+```powershell
+# 只构建原生网络库，不启动节点
+pwsh -File tools/android-env/build-tailnet.ps1
+
+# 独立 JVM 回归：代理认证、主机名、暂停代次
+pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet.ps1
+
+# 实际 OkHttp HTTPS/WSS：正确/错误 pin、取消、退出与迟到结果
+pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet-tls.ps1
+```
+
+网络状态保存在 `noBackupFilesDir` 的专用目录，与设备私钥和电脑绑定分离；用户暂停先持久化并退役在途连接，退出还停止状态写入并清理本地网络凭据。启动/登录只有当前原生操作代次可生效。SDK 的日志与 logtail 上传关闭，登录 URL 只短暂交给经校验的系统浏览器入口，不进入业务日志、二维码或诊断。
+
+受认证的 loopback SOCKS 仅承载 tailnet TCP；不暴露 LocalAPI，不提供公网、LAN、出口节点或通用代理服务。`100.64.0.0/10`、Tailscale IPv6 及当前网络图中的精确 `.ts.net` 名称进入用户态拨号，其余现有地址保持系统网络。DNS 在内嵌网络解析，OkHttp 仍校验真实 bridge 的 SPKI；连接池按 pin 和节点代次分开，暂停、退出与旧代次取消 HTTP/WSS，不重放未知业务。`PinnedRequestOptions.signal` 同时贯穿 Node 与 Android 原生取消。
+
+Android 网络观察通过公开的 `ConnectivityManager` / `LinkProperties` 同步初始默认接口并通知 SDK 切网；不读取隐藏 API，不绕过其他 VPN。离线 Go/JVM 与 Kotlin 编译不证明真实网页授权、撤销、Clash、切网、锁屏和进程恢复；按[方案原型门槛](../bridge/plans/tailscale-multi-device-isolation.md#35-单-apk-内嵌网络架构与原型门槛)完成目标设备验收，并记录 APK、内存和电量成本。普通 `fetch`、WebView、NAS 与独立 APK 更新下载器尚未自动接入此网络。
+
 ## 离线交付物查看器
 
 [预览页](../../apps/mobile/src/screens/FilePreviewScreen.tsx)按文件扩展名选择渲染器，复用有界下载与缓存。浏览器代码在 [viewer](../../apps/mobile/src/preview/viewer) 中，通过 [构建脚本](../../apps/mobile/tools/build-preview.mjs)把 DOMPurify、Markdown、Prism、表格 Worker、PDF.js Worker 与字体/CMap/解码数据编入离线资源；修改查看器源码或依赖后，从仓库根运行：
@@ -78,9 +101,9 @@ HTML 资源发现阶段仅解析 DOM，带随机 nonce 返回受限资源清单�
 App 的 package.json、app.json `expo.version` 与 `APP_VERSION_FALLBACK` 同步；Android 安装版本最终由 APK 决定。versionCode 每次发布新 APK 递增。用版本工具预览/更新，避免手改遗漏：
 
 ```powershell
-pnpm release:version app 0.6.2 --android-version-code 15
+pnpm release:version app 0.6.3 --android-version-code 16
 # 确认预览后才写入版本元数据
-pnpm release:version app 0.6.2 --android-version-code 15 --write
+pnpm release:version app 0.6.3 --android-version-code 16 --write
 pnpm --filter @dsh-mobile/mobile prebuild
 pnpm release:check app
 ```
@@ -170,7 +193,7 @@ APK 签名与更新清单签名是两层不同身份。更换安装签名需要�
 
 [插件面板](../../apps/mobile/src/ui/codex/PluginInteractionsSheet.tsx)与[交互运行时](../../apps/mobile/src/plugins/interactions.ts)只接受可信 provider 的闭合字段模型；原工具卡片解析仍只读。面板绑定实际聊天会话、连接和前台状态，填入效果额外绑定 draftRevision；请求受理不延长原始点击的 3 秒效果期限。关闭时尽力取消未消费租约，取消/后台/切换后不发布迟到效果；这不能回滚 provider 已产生的副作用。处理时限和租约定义集中在[协议 §5.17](../shared/protocol.md#517-可信插件交互)。
 
-原生 `copyPluginText` 在主线程复核原始 tapExpiresAt、App 前台及 Activity 焦点，只复制有界文字；需 prebuild 后构建新 APK，旧 APK 缺方法时明确提示不可用。当前 App 源码为 `0.6.2` / versionCode `15`，配套 bridge `0.2.0`；这些是源码版本，不表示已经构建、上传或安装。Host 扩展目前只应用受控副本，运行中宿主未安装；没有本阶段截图或设备实测，不把 Node/Host 副本测试写成 Android 验收。
+原生 `copyPluginText` 在主线程复核原始 tapExpiresAt、App 前台及 Activity 焦点，只复制有界文字；需 prebuild 后构建新 APK，旧 APK 缺方法时明确提示不可用。当前 App 源码为 `0.6.3` / versionCode `16`，配套 bridge `0.2.0`；这些是源码版本，不表示已经构建、上传或安装。Host 扩展目前只应用受控副本，运行中宿主未安装；没有本阶段截图或设备实测，不把 Node/Host 副本测试写成 Android 验收。
 
 定向回归可从仓库根执行：
 

@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## 0.6.3 · 2026-11-16 · versionCode 16
+
+- 新增单 APK 用户态 Tailscale 开发原型：设置页提供网络登录、连接、暂停和退出，前台/Headless 共用进程级节点；私有 noBackup 状态与电脑绑定分离，不申请系统 VPN。通过受认证的本地 SOCKS 和现有 OkHttp 进入 tailnet，保留 bridge TLS pin/业务鉴权，不暴露 LocalAPI 或通用代理。
+- 原生 HTTPS/WSS 按网络代次隔离连接池，暂停/退出取消在途与排队操作；补齐 Android/Node 请求 AbortSignal、关闭早于拨号及迟到结果围栏。Android 公开默认网络信息以租约/修订送入 SDK，原始接口信息、登录 URL、密钥与 SDK 日志不进入诊断。
+- 构建新增锁定的 Go/Tailscale/gomobile、NDK 双 ABI AAR 流程及 16 KiB ELF 检查，接入现有 Android 构建入口；离线 Go、实际 OkHttp TLS/WSS 与 UI/传输回归分开验证。原型需新 APK，真实网页授权、两手机、Wi-Fi/蜂窝、Clash、锁屏与资源成本仍待设备验收；账号/权限实现继续后置。
+
+- 配对与连接错误提示明确可使用局域网或 Tailscale 地址；详情偏好及诊断将 `lan` 显示为“主机连接”，避免误认为必须在同一局域网。内部传输值、诊断 schema 与 Gateway 路径保持原协议；该文案不判断 Tailscale 的 P2P/DERP 状态。真实手机网络、Clash/VPN 组合与后台恢复待配套 APK 验收。
+
 ## 0.6.2 · 2026-11-15 · versionCode 15
 
 - 新建会话的第一条消息可以打开命令和技能列表。技能按所选工作区插入草稿，发送时调用；命令仍要等会话创建后才能执行。旧 bridge 仍要求 `skill/list` 带会话，需加载本次 bridge 源码后第一条消息前的技能列表才可用。

@@ -234,6 +234,8 @@ export class GatewayUplinkClient {
             }
             const openFrame = frame as LinkOpenFrame;
             const { linkId } = openFrame;
+            // Replayed opens must not orphan an already tracked socket.
+            if (this.virtualSockets.has(linkId)) return;
             // P3 relay diagnostics: without this line a relayed phone and a
             // LAN phone look identical in the bridge log ("phone authenticated").
             this.log(
@@ -259,7 +261,9 @@ export class GatewayUplinkClient {
 
             this.virtualSockets.set(linkId, vSocket);
             const conn = this.options.transport.registerVirtualConnection(vSocket, "gateway-relay", "relay");
-            this.virtualConnections.set(linkId, conn);
+            // Admission may close the virtual socket synchronously; its close
+            // callback already removed the link from virtualSockets.
+            if (conn !== undefined) this.virtualConnections.set(linkId, conn);
             return;
           }
 

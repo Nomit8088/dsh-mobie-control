@@ -2893,7 +2893,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         }
         await refreshNotificationHosts();
         if (!sameHostBinding(row.binding) || get().currentHostId !== selectedHostId) return false;
-        get().showToast(transport === "relay" ? "已改为优先走网关中继" : "已改为优先走局域网", "success");
+        get().showToast(transport === "relay" ? "已改为优先走网关中继" : "已改为优先使用主机连接", "success");
         return true;
       },
 

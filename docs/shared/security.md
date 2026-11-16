@@ -6,10 +6,19 @@
 
 - 手机生成 Ed25519 设备身份；主机签发绑定证书。二维码携带主机公钥、TLS SPKI 指纹与一次性配对信息。
 - LAN 固定主机 SPKI；relay 固定 Gateway SPKI。relay 内部仍执行 bridge challenge/hello 和绑定校验。
-- bridge 握手检查设备、绑定、签名和证书期限；逐请求复核设备、绑定的吊销状态、`authEpoch` 及适用的连接授权租约。
+- bridge 握手检查设备、绑定、签名和证书期限；签名与 E2EE 异步验证结束后再次检查连接状态和当前授权，防止断线或吊销后的迟到 ready。逐请求复核设备、绑定的吊销状态、`authEpoch` 及适用的连接授权租约。
+- 主机连接可由局域网或 Tailscale 承载，两者使用相同 SPKI pin 和设备证明；网络可达性不建立账号权限。直连与中继共用有界握手/已认证预算，只有证明持有同绑定的重连才能替换旧连接，容量语义见[协议 §2.6](protocol.md#26-多连接与-supersede)。
 - 设备长期配对不依赖 DSH 浏览器 owner cookie；内部 owner 客户端只用于 bridge 对接宿主事件。
 
 源码：[bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)、[配对](../../packages/dsh-mobile-bridge/src/pairing.ts)、[App 证书校验](../../apps/mobile/src/protocol/certificate.ts)。
+
+## App 内嵌网络原型
+
+当前开发原型将用户态 Tailscale 放在现有 pinned HTTPS/WSS 下方，不注册系统 VPN。网络授权与 bridge 业务绑定分别校验；节点就绪不等于获得会话、文件或手机操作权限。网络身份仅存 App 私有 `noBackupFilesDir`，与设备私钥和配对记录分开；暂停持久化，退出停止写入后清理本机网络状态，保留业务绑定，不声称控制面节点已被删除。
+
+原生独立 SOCKS 监听 loopback，采用每次运行随机认证，仅允许 tailnet TCP，禁止 LocalAPI、公共/LAN 目标、UDP 与出口节点。MagicDNS 只从 SDK 当前网络图解析，用户态 TCP 不回退系统拨号；OkHttp 继续校验真实主机 SPKI。代理凭据及 Android 接口事实不进入 JS，SDK 原始日志、标准路由日志和 logtail 上传关闭；登录 URL 只经校验后短暂交给系统浏览器，不写诊断或通用日志。
+
+原生收到请求时捕获操作修订，并在排队后、路由解析后与结果发布前复核；暂停、退出、重新登录或节点退役会取消旧 HTTP/WSS 和连接池，旧工作不能借新节点派发。已发送但结果未知的业务不自动重放。该边界经离线真实 TLS/WSS 回归，网页授权、Android 生命周期及 Clash 组合仍需设备验收。构建、范围和源码入口见 [App 开发](../app/development.md#应用内-tailscale-网络原型)。
 
 ## Gateway 准入与吊销
 

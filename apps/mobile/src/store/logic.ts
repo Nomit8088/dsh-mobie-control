@@ -217,11 +217,11 @@ export function describePairingError(error: unknown): DescribedError {
       return { title: "连接未使用加密 TLS", hint: "配对必须走 wss/https；请检查电脑地址。", code };
     }
     if (code.startsWith("transport/") || code === "internal/upstream-timeout") {
-      return { title: "无法连接电脑", hint: "请确认手机与电脑在同一局域网，且电脑端 bridge 正在运行。", code };
+      return { title: "无法连接电脑", hint: "请确认手机可访问电脑地址（局域网或 Tailscale），且电脑端 bridge 正在运行。", code };
     }
   }
   if (/timeout|timed out|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|network|socket|closed/i.test(message)) {
-    return { title: "无法连接电脑", hint: "请确认手机与电脑在同一局域网，且电脑端 bridge 正在运行。", ...(code ? { code } : {}) };
+    return { title: "无法连接电脑", hint: "请确认手机可访问电脑地址（局域网或 Tailscale），且电脑端 bridge 正在运行。", ...(code ? { code } : {}) };
   }
   if (/pairing URI must use the dshmobile/i.test(message)) {
     return { title: "不是 DSH Mobile 的配对二维码", hint: "二维码内容必须以 dshmobile://pair/v1 开头。", ...(code ? { code } : {}) };

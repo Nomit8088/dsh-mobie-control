@@ -1,0 +1,215 @@
+package dev.dshmobile.nativemod
+
+import android.content.Context
+import android.util.AtomicFile
+import dev.cetus.tailnet.tailnet.Node
+import dev.cetus.tailnet.tailnet.Tailnet
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** One native node per Android process, shared by foreground and Headless JS runtimes. */
+internal class CetusTailnet private constructor(context: Context) {
+  private val lock = Any()
+  private val intents = TailnetIntentGate()
+  private val root = File(context.noBackupFilesDir, "cetus-tailnet")
+  private val preference = AtomicFile(File(context.noBackupFilesDir, "cetus-tailnet-mode.json"))
+  private val networkFeed = TailnetNetworkFeed(context.applicationContext)
+  private val listeners = CopyOnWriteArraySet<() -> Unit>()
+  private val monitor = Executors.newSingleThreadScheduledExecutor { runnable ->
+    Thread(runnable, "cetus-tailnet-status").apply { isDaemon = true }
+  }
+  @Volatile private var enabled = runCatching {
+    preference.openRead().use { JSONObject(it.readBytes().toString(Charsets.UTF_8)).optBoolean("enabled", false) }
+  }.getOrDefault(false)
+  private var node: Node? = null
+  private var generation = 0L
+  private var state = "stopped"
+  private var authUrl: String? = null
+
+  init {
+    monitor.scheduleWithFixedDelay({ runCatching { status() } }, 2, 2, TimeUnit.SECONDS)
+  }
+
+  companion object {
+    @Volatile private var instance: CetusTailnet? = null
+    fun get(context: Context): CetusTailnet = instance ?: synchronized(this) {
+      instance ?: CetusTailnet(context.applicationContext).also { instance = it }
+    }
+  }
+
+  fun addRetirementListener(listener: () -> Unit) { listeners.add(listener) }
+  fun removeRetirementListener(listener: () -> Unit) { listeners.remove(listener) }
+
+  /** Queue admission must not borrow a later node after pause/logout/login. */
+  fun operationFence(url: String): () -> Boolean {
+    val host = runCatching { java.net.URI(url.trim()).host.orEmpty() }.getOrDefault("")
+    if (!isTailnetHost(host)) return { true }
+    val accepted = enabled
+    val check = intents.captureOperation()
+    return { accepted && check() }
+  }
+
+  fun reserveIntent(pause: Boolean): Long {
+    try {
+      return synchronized(intents) {
+        val ticket = intents.issue(pause)
+        if (pause) persistMode(false)
+        ticket
+      }
+    } finally {
+      // Runs at bridge receipt without waiting for an SDK operation, even on storage failure.
+      if (pause) listeners.forEach { runCatching { it() } }
+    }
+  }
+
+  private fun persistMode(value: Boolean) {
+    val stream = preference.startWrite()
+    try {
+      stream.write(JSONObject().put("enabled", value).toString().toByteArray(Charsets.UTF_8))
+      preference.finishWrite(stream)
+    } catch (error: Throwable) {
+      preference.failWrite(stream)
+      throw error
+    }
+  }
+
+  private fun invalidateLocked() {
+    generation += 1
+    // Listeners only cancel their own operations; they must not re-enter node operations.
+    listeners.forEach { runCatching { it() } }
+  }
+
+  private fun startLocked() {
+    if (node != null) return
+    root.mkdirs()
+    state = "starting"
+    authUrl = null
+    invalidateLocked()
+    try {
+      // Android >= 30 cannot expose interfaces through Go's net.Interfaces.
+      networkFeed.start()
+      val created = Tailnet.newNode(root.absolutePath, "cetus-android")
+      created.start()
+      node = created
+    } catch (_: Throwable) {
+      networkFeed.close()
+      state = "error"
+      throw PinnedTransportException("ERR_TAILNET_START", "内置网络启动失败，请重试")
+    }
+  }
+
+  private fun refreshLocked() {
+    val current = node ?: return
+    try {
+      val snapshot = JSONObject(current.snapshotJSON())
+      val raw = snapshot.optString("state", "error")
+      val reported = if (raw == "needs_machine_auth") "needs_approval" else raw
+      val next = if (reported in setOf("stopped", "starting", "needs_login", "needs_approval", "running", "error")) reported else "error"
+      if (state == "running" && next != "running") invalidateLocked()
+      state = next
+      authUrl = snapshot.optString("authUrl").takeIf { it.isNotEmpty() && state == "needs_login" }
+    } catch (_: Throwable) {
+      if (state == "running") invalidateLocked()
+      state = "error"
+      authUrl = null
+    }
+  }
+
+  private fun snapshotLocked(): Map<String, Any?> = linkedMapOf<String, Any?>(
+    "state" to if (intents.paused) "stopped" else state, "generation" to generation,
+  ).also { if (authUrl != null && !intents.paused) it["authUrl"] = authUrl }
+
+  fun status(): Map<String, Any?> = synchronized(lock) {
+    if (!intents.paused) {
+      if (enabled && node == null) runCatching { startLocked() }
+      refreshLocked()
+    }
+    snapshotLocked()
+  }
+
+  private fun enableModeLocked(ticket: Long): Boolean = synchronized(intents) {
+    if (!intents.latest(ticket)) return@synchronized false
+    persistMode(true)
+    intents.resume(ticket)
+  }
+
+  fun start(ticket: Long): Map<String, Any?> = synchronized(lock) {
+    if (!enableModeLocked(ticket)) return@synchronized snapshotLocked()
+    invalidateLocked()
+    enabled = true
+    startLocked()
+    refreshLocked()
+    snapshotLocked()
+  }
+
+  fun login(ticket: Long): Map<String, Any?> = synchronized(lock) {
+    if (!enableModeLocked(ticket)) return@synchronized snapshotLocked()
+    invalidateLocked()
+    enabled = true
+    startLocked()
+    try { node!!.login() } catch (_: Throwable) {
+      throw PinnedTransportException("ERR_TAILNET_LOGIN", "无法发起网络登录，请重试")
+    }
+    refreshLocked()
+    snapshotLocked()
+  }
+
+  fun stop(ticket: Long): Map<String, Any?> = synchronized(lock) {
+    if (!intents.latest(ticket)) return@synchronized snapshotLocked()
+    enabled = false
+    invalidateLocked()
+    val previous = node
+    node = null
+    state = "stopped"
+    authUrl = null
+    runCatching { previous?.stop() }
+    networkFeed.close()
+    snapshotLocked()
+  }
+
+  fun logout(ticket: Long): Map<String, Any?> = synchronized(lock) {
+    if (!intents.latest(ticket)) return@synchronized snapshotLocked()
+    enabled = false
+    invalidateLocked()
+    val previous = node
+    node = null
+    state = "stopped"
+    authUrl = null
+    try {
+      if (previous != null) previous.logout()
+      previous?.stop()
+      // Stop writers before removal. This directory contains only this app's network node, never bridge pairing or projects.
+      if (root.exists() && !root.deleteRecursively()) throw IllegalStateException("state removal failed")
+    } catch (_: Throwable) {
+      state = "error"
+      throw PinnedTransportException("ERR_TAILNET_LOGOUT", "网络凭据清理失败，请重试")
+    } finally {
+      runCatching { previous?.stop() }
+      networkFeed.close()
+    }
+    snapshotLocked()
+  }
+
+  /** Tailnet destinations fail closed while paused or unauthenticated; there is no system fallback. */
+  fun route(host: String): TailnetRoute? {
+    if (!isTailnetHost(host)) return null
+    if (intents.paused) throw PinnedTransportException("ERR_TAILNET_PAUSED", "请先在设置中启用内置网络")
+    return synchronized(lock) {
+      if (!enabled || intents.paused) throw PinnedTransportException("ERR_TAILNET_PAUSED", "请先在设置中启用内置网络")
+      startLocked()
+      refreshLocked()
+      if (state != "running") throw PinnedTransportException("ERR_TAILNET_NOT_READY", "内置网络尚未就绪，请检查登录或设备审批")
+      val current = node!!
+      val captured = generation
+      val retirement = intents.retirement
+      TailnetRoute(captured, current.port().toInt(), current.username(), current.password()) {
+        !intents.paused && intents.retirement == retirement && synchronized(lock) {
+          enabled && node === current && generation == captured && state == "running"
+        }
+      }
+    }
+  }
+}
