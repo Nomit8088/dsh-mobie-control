@@ -8,8 +8,8 @@
  */
 import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { b64urlDecode, b64urlEncode, nowMs, } from "@dsh-mobile/protocol";
-export const STORE_VERSION = 2;
+import { b64urlDecode, b64urlEncode, nowMs, parseAccountOwner, BridgeError, } from "@dsh-mobile/protocol";
+export const STORE_VERSION = 3;
 export class BridgeStore {
     dataDir;
     filePath;
@@ -33,19 +33,16 @@ export class BridgeStore {
         }
         const parsed = JSON.parse(raw);
         const version = parsed.version;
-        if (version !== 1 && version !== STORE_VERSION)
+        if (version === 1 || version === 2) {
+            throw new BridgeError("account/schema-upgrade-required", "back up the old instance and explicitly initialize a new account data directory; existing authorization is not imported");
+        }
+        if (version !== STORE_VERSION)
             throw new Error("unsupported bridge store version " + String(version));
-        if (version === 1) {
-            // The v1 signatures and authorization records are intentionally invalid
-            // in v2. Preserve host/TLS identity and user-owned ordering only.
-            const reset = {
-                version: STORE_VERSION, host: parsed.host, tls: parsed.tls,
-                hostBootCount: parsed.hostBootCount, manualOrders: parsed.manualOrders,
-                devices: {}, bindings: {}, pairings: {}, deviceGrants: {},
-            };
-            await this.writeData(reset);
-            this.data = reset;
-            return reset;
+        if (parsed.owner !== undefined)
+            parsed.owner = parseAccountOwner(parsed.owner);
+        // An uninitialized store may expose local setup only, never existing records.
+        if (parsed.owner === undefined && (Object.keys(parsed.devices).length > 0 || Object.keys(parsed.bindings).length > 0 || Object.keys(parsed.pairings).length > 0 || Object.keys(parsed.deviceGrants ?? {}).length > 0)) {
+            throw new BridgeError("account/not-initialized", "account ownership is missing from a nonempty authorization store");
         }
         this.data = parsed;
         return parsed;

@@ -27,23 +27,16 @@ function legacyData(data) {
   };
 }
 
-test("v1 authorization is erased durably while host identity, TLS and manual ordering survive", async (t) => {
+test("v1 and v2 authorization stores require an explicit account directory instead of importing old grants", async (t) => {
   const { store, data } = await fixture(t);
   const legacy = legacyData(data);
-  await writeFile(store.filePath, JSON.stringify(legacy));
-  const current = await store.load();
-  assert.equal(current.version, STORE_VERSION);
-  assert.equal(current.version, 2);
-  for (const key of ["devices", "bindings", "pairings", "deviceGrants"]) assert.deepEqual(current[key], {}, key);
-  assert.deepEqual(current.host, legacy.host);
-  assert.deepEqual(current.tls, legacy.tls);
-  assert.deepEqual(current.manualOrders, legacy.manualOrders);
-  assert.equal(current.hostBootCount, 12);
-  assert.equal("gateway" in current, false);
-  assert.deepEqual(JSON.parse(await readFile(store.filePath, "utf8")), current);
-  await store.mutate((state) => { state.devices.newDevice = { deviceId: "newDevice", publicKey: "new-key", createdAt: 2 }; });
-  const reloaded = new BridgeStore({ dataDir: store.dataDir });
-  assert.deepEqual((await reloaded.load()).devices, store.current.devices, "current v2 data is not reset again");
+  const text = JSON.stringify(legacy);
+  await writeFile(store.filePath, text);
+  await assert.rejects(store.load(), (error) => error.code === "account/schema-upgrade-required");
+  assert.equal(await readFile(store.filePath, "utf8"), text);
+  await writeFile(store.filePath, JSON.stringify({ ...data, version: 2, devices: { old: { deviceId: "old" } } }));
+  await assert.rejects(store.load(), (error) => error.code === "account/schema-upgrade-required");
+  assert.equal(STORE_VERSION, 3);
 });
 
 test("a failed generation reset never publishes state and retry retains the original host", async (t) => {
@@ -53,11 +46,12 @@ test("a failed generation reset never publishes state and retry retains the orig
   await writeFile(store.filePath, text);
   const failure = Object.assign(new Error("fixture write unavailable"), { code: "ENOENT" });
   const write = t.mock.method(store, "writeData", async () => { throw failure; });
-  await assert.rejects(store.load(), (error) => error === failure);
+  await assert.rejects(store.load(), (error) => error.code === "account/schema-upgrade-required" && write.mock.calls.length === 0);
   assert.throws(() => store.current, /not loaded/);
   assert.equal(await readFile(store.filePath, "utf8"), text);
   write.mock.restore();
-  assert.deepEqual((await store.load()).host, legacy.host);
+  await assert.rejects(store.load(), (error) => error.code === "account/schema-upgrade-required");
+  assert.equal(await readFile(store.filePath, "utf8"), text);
 });
 
 test("unsupported generations fail without changing or publishing the store", async (t) => {

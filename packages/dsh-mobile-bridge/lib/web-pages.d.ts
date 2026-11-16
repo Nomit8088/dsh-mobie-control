@@ -57,6 +57,8 @@ export interface WebPagesDeps {
     bindings(): Record<string, unknown>;
     revoke(input: unknown): Promise<Record<string, unknown>>;
     hostInfo(): Record<string, unknown>;
+    accountStatus?(): Record<string, unknown>;
+    initializeAccount?(input: unknown): Promise<Record<string, unknown>>;
     log(level: "info" | "warn" | "error", message: string): void;
 }
 /** Link table for the pages when they are served from the Web server. */

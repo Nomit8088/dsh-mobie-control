@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { BridgeStore, newStoreData } from "../src/store.ts";
+import { AccountAuthority } from "../src/account-authority.ts";
 import { PairingManager, formatPairCode } from "../src/pairing.ts";
 import {
   b64urlEncode,
@@ -33,6 +34,9 @@ function freshManager(options = {}) {
         tls: { certPem: "unused", keyPem: "unused", spkiFingerprint: "fp-test", createdAt: Date.now(), hostName: "pairing-test" },
       }),
     );
+    await new AccountAuthority(store, () => 1_700_000_000_000).initialize({
+      hostId: HOST_ID, displayName: "配对测试", confirm: true,
+    });
     const manager = new PairingManager(store, {
       hostId: HOST_ID,
       hostName: "pairing-test",

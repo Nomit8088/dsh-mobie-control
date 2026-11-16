@@ -70,6 +70,8 @@ export interface HelloOkFrame {
     caps: string[];
     limits: Limits;
     time: number;
+    /** Present once the instance owner authorized this exact binding. */
+    accountContext?: import("./account.ts").AccountContext;
 }
 export interface PingFrame {
     t: "ping";

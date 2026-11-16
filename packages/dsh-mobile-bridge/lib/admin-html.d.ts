@@ -81,6 +81,12 @@ export interface BindingsPageData {
     /** Defaults to {@link loopbackLinks}(adminToken) when omitted. */
     links?: AdminPageLinks;
 }
+/** Local confirmation page. Pairing stays closed until this form succeeds. */
+export declare function renderAccountSetupHtml(data: {
+    hostId: string;
+    action: string;
+    message: string;
+}): string;
 /** Minimal 401 page: no data, no token echo, same visual language. */
 export declare function renderUnauthorizedHtml(): string;
 export declare function renderPairingHtml(data: PairingPageData): string;

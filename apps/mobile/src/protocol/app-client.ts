@@ -15,6 +15,7 @@
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
+  CAP_ACCOUNT_CONTEXT,
   CAP_NOTIFICATION_SUBSCRIBE,
   type NotificationCursor,
   type NotificationSubscribeValue,
@@ -558,7 +559,7 @@ export class AppClientImpl implements AppClient {
       binding: host,
       platform: this.options.platform,
       appVersion: this.options.appVersion,
-      optionalCaps: [CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, ...SCHEDULE_CAPABILITIES, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
+      optionalCaps: [CAP_ACCOUNT_CONTEXT, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, ...SCHEDULE_CAPABILITIES, ...(this.deviceControlRuntime ? [CAP_DEVICE_CONTROL_V2] : [])],
       ...(this.options.logger === undefined ? {} : { logger: this.options.logger }),
       now: this.now,
       callbacks: {
@@ -1170,6 +1171,10 @@ export class AppClientImpl implements AppClient {
     if (caps === undefined || !caps.includes("workspace/list")) return null;
     this.workspacesValue = await connection.listWorkspaces();
     return this.workspacesValue;
+  }
+
+  get accountContext(): import("@dsh-mobile/protocol").AccountContext | null {
+    return this.connection?.accountContext ?? null;
   }
 
   get capabilities(): string[] {

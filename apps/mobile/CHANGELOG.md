@@ -2,6 +2,11 @@
 
 本文件仅记录 Android App / Cetus。Tag 使用 `app/vX.Y.Z`，流程见[独立发布规范](../../docs/releases.md)。历史跨模块流水见[归档变更记录](../../docs/archive/changelog.md)。
 
+## Unreleased
+
+- 会话列表缓存、分页和新建会话预设按电脑、绑定与宿主启动实例隔离。忘记绑定会删掉该绑定的预设键，迟到写入不能把已忘记的键写回去。
+- 握手在 bridge 广告 `account/context/v1` 时要求 `hello_ok.accountContext` 与本机 host、binding、device 和 authEpoch 一致。旧配对记录没有账号时保持可见，但下次连接必须重新配对后才能采用新账号。
+
 ## 0.6.5 · 2026-11-16 · versionCode 18
 
 - 电脑配对与业务改为仅通过 App 内嵌 Tailscale 使用 mobile/v2；拒绝旧二维码、局域网和公网业务端点，移除 Gateway 连接、认证、在线查询、传输偏好、回退和额外 E2EE 握手。

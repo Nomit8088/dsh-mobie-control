@@ -31,6 +31,8 @@ export interface TransportCallbacks {
     onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
     onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
     onClose(connection: MobileConnection, code: number, reason: string): void;
+    /** Optional synchronous principal/policy fence, after the local binding check. */
+    authorizePublication?(connection: MobileConnection): void;
     /** Phone reply to a bridge→phone device req (§5.12); unused ids are ignored. */
     onDeviceRes?(connection: MobileConnection, frame: ClientResFrame): void;
     /** Final outcome of one dispatched device call (§5.12). */
@@ -65,6 +67,10 @@ export declare class MobileConnection {
     private idleTimer;
     private closedNotified;
     private pendingFrames;
+    private publicationScope;
+    private readonly lifetime;
+    /** Aborted when this socket leaves the authenticated generation. */
+    get signal(): AbortSignal;
     readonly transport: MobileTransport;
     private readonly socket;
     private readonly now;
@@ -73,8 +79,11 @@ export declare class MobileConnection {
     private handleMessage;
     private handleHello;
     private handleRequest;
+    /** Capture the initiating identity for asynchronous work and publication. */
+    capturePublicationGuard(): () => void;
     touchIdle(): void;
     send(frame: OutboundFrame): boolean;
+    private sendControl;
     private sendText;
     closeWithError(error: BridgeError): void;
     close(code: number, reason: string, notify?: boolean): void;

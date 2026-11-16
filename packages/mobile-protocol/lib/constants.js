@@ -1,4 +1,5 @@
 /** Frozen mobile/v2 constants (see docs/shared/protocol.md §2–§4). */
+import { CAP_ACCOUNT_CONTEXT } from "./account.js";
 import { SCHEDULE_CAPABILITIES } from "./schedules.js";
 import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.js";
 export const PROTOCOL_VERSION = "mobile/v2";
@@ -45,6 +46,7 @@ export const DEFAULT_LIMITS = {
  * session list when it is absent; they must not treat that as an error.
  */
 export const BRIDGE_CAPABILITIES = [
+    CAP_ACCOUNT_CONTEXT,
     ...SCHEDULE_CAPABILITIES,
     CAP_PLUGIN_INTERACTIONS,
     "host/info",

@@ -1,4 +1,5 @@
 /** mobile/v2 method args and values (docs/shared/protocol.md §5, §7). */
+import type { AccountContext } from "./account.ts";
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
 import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
 import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
@@ -275,6 +276,7 @@ export interface CommandExecuteValue {
     duplicate?: boolean;
 }
 export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap {
+    "account/context": Record<string, never>;
     "session/attachment": SessionAttachmentArgs;
     "session/activity": {
         sessionId: string;
@@ -548,6 +550,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
     };
 }
 export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & {
+    "account/context": AccountContext;
     "session/attachment": SessionAttachmentValue;
     "notification/subscribe": NotificationSubscribeValue;
     "notification/unsubscribe": Record<string, never>;

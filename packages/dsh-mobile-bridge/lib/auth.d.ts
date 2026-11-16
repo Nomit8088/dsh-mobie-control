@@ -3,7 +3,7 @@
  * The bridge is the local authorization authority; the binding record in the
  * store is the source of truth for epoch and revocation.
  */
-import { type Ed25519Identity, type HelloFrame } from "@dsh-mobile/protocol";
+import { type Ed25519Identity, type HelloFrame, type AccountContext } from "@dsh-mobile/protocol";
 import type { StoreData, StoredBinding, StoredDevice } from "./store.ts";
 export interface ChallengeState {
     nonce: string;
@@ -22,6 +22,7 @@ export interface AuthenticatedDevice {
     device: StoredDevice;
     binding: StoredBinding;
     certificateExpiresAt: number;
+    accountContext?: AccountContext;
 }
 export interface HelloVerificationInput {
     data: StoreData;
@@ -38,7 +39,7 @@ export declare function verifyHello(input: HelloVerificationInput): Promise<Auth
  * request must still see a live, non-revoked binding at the exact authEpoch the
  * connection authenticated with. Runs before any method dispatch.
  */
-export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch" | "auth/certificate-expired";
+export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch" | "auth/certificate-expired" | "account/not-initialized" | "account/mismatch" | "account/policy-changed";
 export type AuthorizationResult = {
     ok: true;
     binding: StoredBinding;

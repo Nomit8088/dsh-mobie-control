@@ -3,7 +3,9 @@
  * The bridge is the local authorization authority; the binding record in the
  * store is the source of truth for epoch and revocation.
  */
-import { CHALLENGE_TTL_MS, PROTOCOL_VERSION, BridgeError, authProofContext, hostProofContext, signText, verifyText, b64urlDecode, b64urlEncode, randomBytes, } from "@dsh-mobile/protocol";
+import { CHALLENGE_TTL_MS, PROTOCOL_VERSION, BridgeError, authProofContext, hostProofContext, signText, verifyText, b64urlDecode, b64urlEncode, randomBytes, CAP_ACCOUNT_CONTEXT, } from "@dsh-mobile/protocol";
+import { STORE_VERSION } from "./store.js";
+import { accountContextFor } from "./account-authority.js";
 export async function createChallenge(hostIdentity, hostId, transportKind = "tailnet", now = Date.now()) {
     const nonce = b64urlEncode(randomBytes(32));
     const issuedAt = now;
@@ -50,6 +52,10 @@ export async function verifyHello(input) {
                 fail("protocol/unsupported-capability", "unsupported capability " + cap);
         }
     }
+    if (data.version === STORE_VERSION) {
+        if (hello.caps?.includes(CAP_ACCOUNT_CONTEXT) !== true)
+            fail("account/capability-required", "hello must accept account/context/v1");
+    }
     let devicePublicKey;
     try {
         devicePublicKey = b64urlDecode(device.publicKey);
@@ -61,7 +67,8 @@ export async function verifyHello(input) {
     const ok = await verifyText(devicePublicKey, context, hello.proof.sig);
     if (!ok)
         fail("auth/bad-proof");
-    return { device, binding, certificateExpiresAt: binding.certificateExpiresAt };
+    const accountContext = data.version === STORE_VERSION ? accountContextFor(data, binding, device) : undefined;
+    return { device, binding, certificateExpiresAt: binding.certificateExpiresAt, ...(accountContext === undefined ? {} : { accountContext }) };
 }
 export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch, now = Date.now()) {
     if (bindingId === undefined)
@@ -80,6 +87,14 @@ export function checkConnectionAuthorization(data, bindingId, currentAuthEpoch, 
         return { ok: false, code: "auth/epoch-mismatch" };
     if (now >= binding.certificateExpiresAt)
         return { ok: false, code: "auth/certificate-expired" };
+    if (data.version === STORE_VERSION) {
+        if (data.owner === undefined)
+            return { ok: false, code: "account/not-initialized" };
+        if (binding.accountId !== data.owner.accountId)
+            return { ok: false, code: "account/mismatch" };
+        if (binding.policyRevision !== data.owner.policyRevision)
+            return { ok: false, code: "account/policy-changed" };
+    }
     return { ok: true, binding, device };
 }
 export function hostPublicKeyB64(hostIdentity) {

@@ -77,6 +77,8 @@ export interface TransportCallbacks {
   onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
   onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
   onClose(connection: MobileConnection, code: number, reason: string): void;
+  /** Optional synchronous principal/policy fence, after the local binding check. */
+  authorizePublication?(connection: MobileConnection): void;
   /** Phone reply to a bridge→phone device req (§5.12); unused ids are ignored. */
   onDeviceRes?(connection: MobileConnection, frame: ClientResFrame): void;
   /** Final outcome of one dispatched device call (§5.12). */
@@ -146,6 +148,13 @@ export interface TransportSocketLike {
   readonly bufferedAmount?: number;
 }
 
+interface PublicationScope {
+  generation: number;
+  bindingId: string;
+  deviceId: string;
+  authEpoch: number;
+}
+
 export class MobileConnection {
   readonly id: string;
   readonly remoteIp: string;
@@ -163,6 +172,10 @@ export class MobileConnection {
   private idleTimer: NodeJS.Timeout | undefined;
   private closedNotified = false;
   private pendingFrames = 0;
+  private publicationScope: PublicationScope | undefined;
+  private readonly lifetime = new AbortController();
+  /** Aborted when this socket leaves the authenticated generation. */
+  get signal(): AbortSignal { return this.lifetime.signal; }
 
   readonly transport: MobileTransport;
   private readonly socket: TransportSocketLike;
@@ -277,6 +290,12 @@ export class MobileConnection {
     if (this.challengeTimer !== undefined) clearTimeout(this.challengeTimer);
     this.challengeTimer = undefined;
     this.generation = this.transport.nextGeneration();
+    this.publicationScope = {
+      generation: this.generation,
+      bindingId: this.bindingId,
+      deviceId: this.deviceId,
+      authEpoch: this.authEpoch,
+    };
     // Supersede any older live connection for the same binding.
     this.transport.supersede(auth.binding.bindingId, this);
     const binding: BindingInfo = {
@@ -297,6 +316,7 @@ export class MobileConnection {
         // budget its own payloads against the same number.
         limits: { ...DEFAULT_LIMITS, maxFrameBytes: this.transport.maxFrameBytes },
         time: this.now(),
+        ...(auth.accountContext === undefined ? {} : { accountContext: auth.accountContext }),
       }),
     );
     if (!helloSent || this.state !== "ready") return;
@@ -305,16 +325,52 @@ export class MobileConnection {
 
   private async handleRequest(frame: ReqFrame): Promise<void> {
     if (this.state !== "ready") {
-      this.send(makeResError(frame.id, new BridgeError("protocol/not-authenticated").toWire()));
+      if (this.state === "awaiting-hello") this.sendControl(makeResError(frame.id, new BridgeError("protocol/not-authenticated").toWire()));
       return;
     }
+    const generation = this.generation;
+    const guard = this.capturePublicationGuard();
     let response: ResFrame;
     try {
+      guard();
       response = await this.transport.callbacks.onRequest(this, frame);
     } catch (error) {
       response = makeResError(frame.id, toWireError(error));
     }
+    // A dispatched mutation may already have committed. Retire its result; never
+    // invoke the callback again or hand it to a replacement connection.
+    if (this.state !== "ready" || this.generation !== generation) return;
+    try {
+      guard();
+    } catch (error) {
+      const failure = error instanceof BridgeError ? error : new BridgeError("auth/unknown-binding");
+      const answer = frame.method === "approval/respond" || frame.method === "question/respond";
+      const responseError = answer && failure.code === "auth/binding-revoked" ? new BridgeError("interaction/revoked") : failure;
+      // Only the freshly constructed failure is allowed past a lost binding.
+      this.sendControl(makeResError(frame.id, responseError.toWire()));
+      this.closeWithError(failure);
+      return;
+    }
     this.send(response);
+  }
+
+  /** Capture the initiating identity for asynchronous work and publication. */
+  capturePublicationGuard(): () => void {
+    const scope = this.publicationScope;
+    return () => {
+      if (scope === undefined || this.state !== "ready" || this.publicationScope !== scope
+        || this.generation !== scope.generation || this.bindingId !== scope.bindingId
+        || this.deviceId !== scope.deviceId || this.authEpoch !== scope.authEpoch) {
+        throw new BridgeError("protocol/not-authenticated", "connection is no longer current");
+      }
+      const authorization = checkConnectionAuthorization(this.transport.storeData, scope.bindingId, scope.authEpoch, this.now());
+      if (!authorization.ok) throw new BridgeError(authorization.code);
+      if (authorization.binding.deviceId !== scope.deviceId || authorization.device.deviceId !== scope.deviceId
+        || authorization.binding.hostId !== this.transport.hostId) {
+        throw new BridgeError("auth/unknown-binding");
+      }
+      this.transport.callbacks.authorizePublication?.(this);
+    };
   }
 
   touchIdle(): void {
@@ -325,11 +381,33 @@ export class MobileConnection {
   }
 
   send(frame: OutboundFrame): boolean {
+    switch (frame.t) {
+      // Handshake, heartbeat and teardown must work before ready or after local
+      // revocation. All content-bearing responses and streams use the guard.
+      case "challenge":
+      case "hello_ok":
+      case "pong":
+      case "error":
+      case "bye":
+      case "binding/revoked":
+        return this.sendControl(frame);
+      default:
+        return this.sendText(encodeFrame(frame), this.capturePublicationGuard());
+    }
+  }
+
+  private sendControl(frame: OutboundFrame): boolean {
     return this.sendText(encodeFrame(frame));
   }
 
-  private sendText(text: string): boolean {
-    if (this.socket.readyState !== RealWebSocket.OPEN) return false;
+  private sendText(text: string, guard?: () => void): boolean {
+    if (this.state === "closed" || this.socket.readyState !== RealWebSocket.OPEN) return false;
+    try {
+      guard?.();
+    } catch (error) {
+      this.closeWithError(error instanceof BridgeError ? error : new BridgeError("auth/unknown-binding"));
+      return false;
+    }
     const wireBytes = frameByteLength(text);
     if (wireBytes > this.transport.maxFrameBytes) {
       // A frame that is simply too big is a deterministic failure: reconnecting
@@ -386,6 +464,7 @@ export class MobileConnection {
   }
 
   private cleanupTimers(): void {
+    if (!this.lifetime.signal.aborted) this.lifetime.abort();
     if (this.challengeTimer !== undefined) clearTimeout(this.challengeTimer);
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.challengeTimer = undefined;

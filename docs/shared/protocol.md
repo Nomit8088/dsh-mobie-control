@@ -135,7 +135,7 @@ App 先验证版本、原绑定 hostId、证书期限、主机 proof 与 `tailne
  "app":{"name":"cetus","version":"0.6.5","platform":"android"},"caps":["session/list"]}
 ```
 
-bridge 校验版本、nonce/期限、host、设备/绑定存在、未吊销、证书期限、严格相等的 authEpoch、caps 和设备签名。nonce 默认 30 秒；签名绑定 host/device/binding/epoch，防跨连接及跨主机重放。
+bridge 校验版本、nonce/期限、host、设备/绑定存在、未吊销、证书期限、严格相等的 authEpoch、caps 和设备签名。schema 3 实例还要求 hello 接受 `account/context/v1`，并且绑定上的账号与本机实例 owner、策略版本一致。nonce 默认 30 秒；签名绑定 host/device/binding/epoch，防跨连接及跨主机重放。
 
 #### 3.3.3 hello_ok
 
@@ -148,7 +148,7 @@ bridge 校验版本、nonce/期限、host、设备/绑定存在、未吊销、�
  "time":1760000000123}
 ```
 
-唯一 `authMode:"host-local"`；无 Gateway 授权租约、续 token 或 auth/sync。hostBootId 每次 bridge 启动重建，generation 在当前进程每个新认证连接递增。
+唯一 `authMode:"host-local"`；无 Gateway 授权租约、续 token 或 auth/sync。hostBootId 每次 bridge 启动重建，generation 在当前进程每个新认证连接递增。协商了 `account/context/v1` 时，`hello_ok` 另带只读 `accountContext`：账号、显示名、owner、host、binding、device、策略版本、authEpoch 和固定动作白名单。手机必须按本机身份复核；网络或客户端自称的账号不授予权限。旧绑定没有账号字段时必须重新配对，不自动导入。
 
 #### 3.3.4 签名上下文总表
 

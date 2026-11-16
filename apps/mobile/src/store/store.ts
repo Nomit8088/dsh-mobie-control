@@ -64,6 +64,7 @@ import {
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import { chatTurnActive } from "../chat/index.ts";
 import { ChatHistoryCache } from "./chat-history-cache.ts";
+import { hostRuntimeScopeKey, presetPreferenceKey, type HostRuntimeScope } from "./scope.ts";
 import {
   composeQueueRows,
   reconcilePendingQueue,
@@ -742,6 +743,7 @@ const MAX_SESSION_SCOPE_CACHE = 24;
 
 /** One cached page set, plus the mutation counter it was read under. */
 interface SessionScopeCacheEntry {
+  scope: HostRuntimeScope;
   items: SessionSummary[];
   total: number;
   hasMore: boolean;
@@ -751,13 +753,9 @@ interface SessionScopeCacheEntry {
   mutation: number;
 }
 
-/**
- * Identity of one session-list scope. Mirrors the bridge's own snapshot key
- * (`[archived, workspaceId, query]`) so a local cache hit corresponds to exactly
- * one host-side scope and never mixes rows from another workspace or filter.
- */
-function sessionScopeKey(mode: ArchivedFilter, workspaceId: string | undefined, query: string): string {
-  return JSON.stringify([mode, workspaceId ?? null, query]);
+/** Runtime identity partitions the bridge's workspace/filter snapshot key. */
+function sessionScopeKey(scope: HostRuntimeScope, mode: ArchivedFilter, workspaceId: string | undefined, query: string): string {
+  return JSON.stringify([hostRuntimeScopeKey(scope), mode, workspaceId ?? null, query]);
 }
 
 const SETTLE_TO_VALID = new Set<string>([
@@ -793,7 +791,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
   const store = createStore<AppStore>((set, get, api) => {
     // -- internal helpers -------------------------------------------------
 
-    type ControlScope = { hostId: string; generation: number; epoch: number };
+    type ControlScope = HostRuntimeScope & { generation: number; epoch: number };
     type ChatPublication = { state: ChatViewState; request: number };
     let chatPublisher: StreamPublisher<ChatPublication> | null = null;
     let chunkReducer: ChatReducer | null = null;
@@ -1004,6 +1002,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
      * the coldest one to evict.
      */
     const sessionScopeCache = new Map<string, SessionScopeCacheEntry>();
+    let sessionRuntimeKey: string | null = null;
+    let displayedSessionScopeKey: string | undefined;
     const chatHistoryCache = new ChatHistoryCache();
     function chatCacheKey(sessionId: string): string | null {
       const state = get();
@@ -1023,6 +1023,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
     let presetHydration: { token: object; scope: ControlScope; promise: Promise<void> } | null = null;
     let presetPreferenceError: string | undefined;
     const presetWrites = new Map<string, Promise<void>>();
+    const retiredPresetBindings = new Set<string>();
     let draftSendFlight: object | null = null;
     let sendFlight: object | null = null;
     // A list diff cannot identify a lost create response when another client
@@ -1079,14 +1080,39 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       return sameDraft(draft) && route?.name === "draft" && route.draftId === draft.id;
     }
 
-    function controlScope(): ControlScope | null {
+    function runtimeScope(phase = get().phase): HostRuntimeScope | null {
       const state = get();
-      return !disposed && state.currentHostId !== null && state.phase.kind === "ready"
-        ? { hostId: state.currentHostId, generation: state.phase.generation, epoch: controlEpoch } : null;
+      const binding = state.hosts.find((row) => row.binding.hostId === state.currentHostId)?.binding;
+      const connected = deps.client.currentHost;
+      if (disposed || binding === undefined || phase.kind !== "ready" || connected?.hostId !== binding.hostId || connected.bindingId !== binding.bindingId) return null;
+      const accountId = deps.client.accountContext?.accountId ?? binding.accountId;
+      return { hostId: binding.hostId, bindingId: binding.bindingId, hostBootId: phase.hostBootId,
+        ...(accountId === undefined ? {} : { accountId }) };
+    }
+    function controlScope(): ControlScope | null {
+      const scope = runtimeScope();
+      const phase = get().phase;
+      return scope !== null && phase.kind === "ready" ? { ...scope, generation: phase.generation, epoch: controlEpoch } : null;
     }
     function currentScope(scope: ControlScope | null): boolean {
       const current = controlScope();
-      return scope !== null && current !== null && current.hostId === scope.hostId && current.generation === scope.generation && current.epoch === scope.epoch;
+      return scope !== null && current !== null && hostRuntimeScopeKey(current) === hostRuntimeScopeKey(scope)
+        && current.generation === scope.generation && current.epoch === scope.epoch;
+    }
+    function resetSessionView(clearIndex = false): void {
+      sessionsRequest += 1;
+      displayedSessionScopeKey = undefined;
+      set({ sessions: [], sessionsTotal: 0, sessionsHasMore: false, sessionsNextCursor: undefined,
+        sessionsTitlesPending: false, sessionsLoading: false, sessionsLoadingMore: false,
+        sessionsFromCache: false, sessionsLoadedAt: undefined, sessionsError: undefined,
+        ...(clearIndex ? { sessionIndex: {} } : {}) });
+    }
+    function syncSessionRuntime(phase = get().phase): void {
+      const scope = runtimeScope(phase);
+      const key = scope === null ? null : hostRuntimeScopeKey(scope);
+      if (key === sessionRuntimeKey) return;
+      sessionRuntimeKey = key;
+      resetSessionView(true);
     }
     function clearControls(clearChoices = true): void {
       goalController.reset();
@@ -1755,6 +1781,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       clearControls();
       draftSendFlight = null;
       detachReducer();
+      sessionRuntimeKey = null;
+      sessionScopeCache.clear();
+      resetSessionView(true);
       // The pending revision watermark belongs to the previous host/boot.
       pendingScopeBootId = null;
       set({
@@ -1953,6 +1982,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           lastActiveAt: row.binding.hostId === hostId && phase.kind === "ready" ? now() : row.lastActiveAt,
         })),
       });
+      syncSessionRuntime(phase);
       if (phase.kind === "fatal" && phase.code === "auth/attempt-limit" && hostId !== null) {
         suspendedHosts.add(hostId);
         void deps.notifications?.suspendHost(hostId).catch((error: unknown) => notificationFailure(error));
@@ -2153,15 +2183,15 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       }
     }
 
-    function presetPreferenceKey(hostId: string): string {
-      return `dsh-mobile.create-preset.${hostId}`;
-    }
-
     function hydratePresetPreference(scope: ControlScope): Promise<void> {
+      if (retiredPresetBindings.has(scope.bindingId)) {
+        set({ presetPreferenceLoading: false, createPreset: undefined });
+        return Promise.resolve();
+      }
       if (presetHydration !== null && currentScope(presetHydration.scope)) return presetHydration.promise;
       const token = {};
       const revision = presetPreferenceRevision;
-      const key = presetPreferenceKey(scope.hostId);
+      const key = presetPreferenceKey(scope);
       presetPreferenceError = undefined;
       set({ presetPreferenceLoading: true });
       const promise = (async () => {
@@ -2188,18 +2218,20 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       presetPreferenceRevision += 1;
       presetPreferenceError = undefined;
       set({ createPreset: value, controlsError: undefined });
-      const hostId = get().currentHostId;
-      if (hostId === null || disposed) return;
-      const key = presetPreferenceKey(hostId);
+      const scope = controlScope();
+      if (scope === null || disposed || retiredPresetBindings.has(scope.bindingId)) return;
+      const key = presetPreferenceKey(scope);
+      const bindingId = scope.bindingId;
       const revision = presetPreferenceRevision;
       const previous = presetWrites.get(key) ?? Promise.resolve();
       const write = previous.catch(() => undefined).then(async () => {
+        if (retiredPresetBindings.has(bindingId)) return;
         if (value === undefined) await deps.settingsStore.delete(key);
         else await deps.settingsStore.set(key, value);
       });
       presetWrites.set(key, write);
       void write.catch((error: unknown) => {
-        if (!disposed && get().currentHostId === hostId && revision === presetPreferenceRevision) {
+        if (!disposed && controlScope()?.bindingId === bindingId && revision === presetPreferenceRevision) {
           set({ controlsError: `保存新会话预设偏好失败：${describeError(error)}` });
         }
       });
@@ -2260,7 +2292,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         ...(cursor === undefined ? {} : { cursor }),
         limit: SESSION_PAGE_LIMIT,
       });
-      void scope;
+      if (!currentScope(scope)) throw new Error("会话列表作用域已变化");
       return page;
     }
 
@@ -2338,8 +2370,9 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
 
     /** The cache key for the CURRENT scope, or undefined when not connected. */
     function currentScopeCacheKey(mode: ArchivedFilter, query: string): string | undefined {
-      if (controlScope() === null) return undefined;
-      return sessionScopeKey(mode, currentSessionScopeWorkspace(), query);
+      const scope = controlScope();
+      if (scope === null) return undefined;
+      return sessionScopeKey(scope, mode, currentSessionScopeWorkspace(), query);
     }
 
     /**
@@ -2789,6 +2822,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // clearAll() empties its index first either way, so no stale hit can
         // survive the failure.
         await deps.deliverablePreview?.cache.clearAll().catch(() => undefined);
+        retiredPresetBindings.add(row.binding.bindingId);
+        void deps.settingsStore.delete(presetPreferenceKey({ hostId, bindingId: row.binding.bindingId })).catch(() => undefined);
         if (get().hosts.some((candidate) => candidate.binding.hostId === hostId)) return;
         if (notificationTarget?.hostId === hostId) notificationTarget = null;
         suspendedHosts.delete(hostId);
@@ -3230,7 +3265,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         // looks exactly like v1 on the wire.
         const mode = get().archivedFilter;
         const query = get().sessionsQuery.trim();
-        const cacheKey = sessionScopeKey(mode, currentSessionScopeWorkspace(), query);
+        const cacheKey = sessionScopeKey(scope, mode, currentSessionScopeWorkspace(), query);
+        displayedSessionScopeKey = cacheKey;
         // Paint the last known page for this scope BEFORE awaiting the host.
         // This is the whole point of the cache: a workspace switch must show its
         // rows immediately instead of an empty list and a spinner. `sessionsLoading`
@@ -3271,12 +3307,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           });
           rememberSessions(page.items);
           writeScopeCache(cacheKey, {
-            items: page.items,
-            total: page.total,
-            hasMore: page.hasMore,
-            nextCursor: page.nextCursor,
-            titlesPending: page.titlesPending === true,
-            mutation,
+            scope, items: page.items, total: page.total, hasMore: page.hasMore,
+            nextCursor: page.nextCursor, titlesPending: page.titlesPending === true, mutation,
           });
         } catch (error) {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载会话列表失败：${describeError(error)}` });
@@ -3299,7 +3331,7 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         try {
           const mode = get().archivedFilter;
           const query = get().sessionsQuery.trim();
-          const cacheKey = sessionScopeKey(mode, currentSessionScopeWorkspace(), query);
+          const cacheKey = sessionScopeKey(scope, mode, currentSessionScopeWorkspace(), query);
           const page = await loadSessionScope(scope, mode, query, cursor);
           if (!currentScope(scope) || request !== sessionsRequest) return;
           // Append and de-duplicate: a session can move between pages when the
@@ -3321,12 +3353,8 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
           // Switching away and back then keeps everything already scrolled, not
           // just the first page.
           writeScopeCache(cacheKey, {
-            items,
-            total: page.total,
-            hasMore: page.hasMore,
-            nextCursor: page.nextCursor,
-            titlesPending,
-            mutation,
+            scope, items, total: page.total, hasMore: page.hasMore,
+            nextCursor: page.nextCursor, titlesPending, mutation,
           });
         } catch (error) {
           if (currentScope(scope) && request === sessionsRequest) set({ sessionsError: `加载更多会话失败：${describeError(error)}` });

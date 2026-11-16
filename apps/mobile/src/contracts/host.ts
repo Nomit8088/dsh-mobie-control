@@ -26,6 +26,8 @@ export interface HostBinding {
   bindingId: string;
   role: "operator";
   authEpoch: number;
+  /** Instance owner frozen at pairing. Old records omit it and must be paired again. */
+  accountId?: string;
   /** Host-signed binding certificate (public data; still stored encrypted). */
   certificate: SignedBindingCertificate;
   addedAt: number;

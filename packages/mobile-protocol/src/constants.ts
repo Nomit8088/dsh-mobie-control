@@ -1,4 +1,5 @@
 /** Frozen mobile/v2 constants (see docs/shared/protocol.md §2–§4). */
+import { CAP_ACCOUNT_CONTEXT } from "./account.ts";
 import { SCHEDULE_CAPABILITIES } from "./schedules.ts";
 import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.ts";
 
@@ -67,6 +68,7 @@ export interface Limits {
  * session list when it is absent; they must not treat that as an error.
  */
 export const BRIDGE_CAPABILITIES = [
+  CAP_ACCOUNT_CONTEXT,
   ...SCHEDULE_CAPABILITIES,
   CAP_PLUGIN_INTERACTIONS,
   "host/info",

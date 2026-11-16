@@ -21,7 +21,10 @@
  *   - logs never contain tokens, pair codes, signatures or private keys.
  */
 import {
+  CAP_ACCOUNT_CONTEXT,
   CAP_NOTIFICATION_SUBSCRIBE,
+  parseAccountContext,
+  type AccountContext,
   parseNotificationEventFrame,
   type NotificationEventFrame,
   DEFAULT_LIMITS,
@@ -370,6 +373,7 @@ export class ProtocolConnection {
   private socket: PinnedSocket | undefined;
   private state: "idle" | "connecting" | "handshaking" | "ready" | "closing" | "closed" = "idle";
   private helloOk: HelloOkFrame | undefined;
+  private accountContextValue: AccountContext | undefined;
   private limitsValue: Limits | undefined;
   private negotiatedCaps: string[] = [];
   private handshake: { resolve: (value: HelloOkFrame) => void; reject: (error: ClientProtocolError) => void } | undefined;
@@ -425,6 +429,11 @@ export class ProtocolConnection {
 
   get hello(): HelloOkFrame | undefined {
     return this.helloOk;
+  }
+
+  /** Account scope from the current hello_ok. Absent until this generation is ready. */
+  get accountContext(): AccountContext | undefined {
+    return this.accountContextValue;
   }
 
   get limits(): Limits | undefined {
@@ -794,6 +803,28 @@ export class ProtocolConnection {
     }
     if (!Array.isArray(frame.caps) || !frame.caps.every((cap) => typeof cap === "string")) {
       throw new ClientProtocolError("protocol/bad-frame", "hello_ok caps 无效", { retryable: false });
+    }
+    if (frame.caps.includes(CAP_ACCOUNT_CONTEXT)) {
+      if (this.identity === undefined) {
+        throw new ClientProtocolError("account/context-invalid", "hello_ok 账号上下文缺少本机设备身份", { retryable: false });
+      }
+      try {
+        const context = parseAccountContext(frame.accountContext, {
+          hostId: this.binding.hostId,
+          bindingId: this.binding.bindingId,
+          deviceId: this.identity.deviceId,
+          authEpoch: this.binding.authEpoch,
+        });
+        if (this.binding.accountId !== undefined && context.accountId !== this.binding.accountId) {
+          throw new ClientProtocolError("account/mismatch", "hello_ok 账号与本机配对记录不一致，请重新配对", { retryable: false });
+        }
+        this.accountContextValue = context;
+      } catch (error) {
+        if (error instanceof ClientProtocolError) throw error;
+        throw new ClientProtocolError("account/context-invalid", "hello_ok 账号上下文无效", { retryable: false });
+      }
+    } else {
+      this.accountContextValue = undefined;
     }
     const serverCaps = new Set<string>(frame.caps);
     for (const required of this.requestedCaps) {

@@ -3,6 +3,7 @@
  * with idempotent retries (docs/shared/protocol.md §3.2.3).
  */
 import { BINDING_CERT_TTL_MS, PAIR_CLAIMED_RETENTION_MS, PAIR_CLAIMING_TIMEOUT_MS, PAIR_CODE_TTL_MS, PAIR_MAX_FAILURES_PER_MINUTE, PROTOCOL_VERSION, serializeCertificateBody, signBindingCertificate, BridgeError, pairClaimContext, verifyText, b64urlDecode, b64urlEncode, deriveDeviceId, generatePairCode, newBindingId, normalizePairCode, nowMs, sha256Text, toHex, } from "@dsh-mobile/protocol";
+import { requireInstanceOwner } from "./account-authority.js";
 function hashCode(normalizedCode) {
     return sha256Text("PAIR-CODE-V2:" + normalizedCode).then(toHex);
 }
@@ -37,7 +38,11 @@ export class PairingManager {
                 if (record.state === "claimed" && record.claimedAt !== undefined && createdAt - record.claimedAt > PAIR_CLAIMED_RETENTION_MS)
                     delete data.pairings[hash];
             }
-            data.pairings[codeHash] = { codeHash, state: "available", createdAt, expiresAt };
+            const owner = requireInstanceOwner(data);
+            data.pairings[codeHash] = {
+                codeHash, state: "available", createdAt, expiresAt,
+                accountId: owner.accountId, policyRevision: owner.policyRevision,
+            };
         });
         return { code: formatPairCode(normalizedCode), normalizedCode, codeHash, expiresAt };
     }
@@ -189,6 +194,11 @@ export class PairingManager {
                 appVersion: input.device.appVersion,
                 createdAt: existingDevice?.createdAt ?? this.now(),
             };
+            const owner = requireInstanceOwner(state);
+            if (record.accountId !== owner.accountId)
+                throw new BridgeError("account/mismatch", "pairing code does not belong to this instance owner");
+            if (record.policyRevision !== owner.policyRevision)
+                throw new BridgeError("account/policy-changed", "pairing code was issued under a replaced authorization policy");
             if (state.bindings[bindingId] === undefined) {
                 const bindingRecord = {
                     bindingId,
@@ -198,6 +208,8 @@ export class PairingManager {
                     authEpoch: 1,
                     certificateExpiresAt: expiresAt,
                     authMode: "host-local",
+                    accountId: owner.accountId,
+                    policyRevision: owner.policyRevision,
                     createdAt: this.now(),
                 };
                 state.bindings[bindingId] = bindingRecord;

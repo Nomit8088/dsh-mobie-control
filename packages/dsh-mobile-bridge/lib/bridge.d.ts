@@ -174,6 +174,9 @@ export declare class Bridge {
     private requirePending;
     adminDebug(): Record<string, unknown>;
     private adminInfo;
+    private accountAuthority;
+    private adminAccountStatus;
+    private adminInitializeAccount;
     private adminNewPairing;
     private adminBindings;
     private adminRevoke;

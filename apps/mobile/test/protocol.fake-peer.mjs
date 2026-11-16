@@ -8,7 +8,9 @@
  * This is a test helper, not a test file (no `.test.` in the name).
  */
 import {
+  ACCOUNT_ACTIONS,
   BRIDGE_CAPABILITIES,
+  CAP_ACCOUNT_CONTEXT,
   DEFAULT_LIMITS,
   PROTOCOL_VERSION,
   authProofContext,
@@ -27,6 +29,25 @@ import {
 import { TlsPinMismatchError, TransportError } from "../src/contracts/transport.ts";
 
 const encoder = new TextEncoder();
+const FAKE_ACCOUNT_ID = "acc_" + "a".repeat(22);
+
+function fakeAccountContext(bridge) {
+  const hello = bridge.hellos.at(-1);
+  return {
+    version: 1,
+    accountId: FAKE_ACCOUNT_ID,
+    displayName: "测试账号",
+    ownerAccountId: FAKE_ACCOUNT_ID,
+    hostId: bridge.hostId,
+    bindingId: bridge.bindingId,
+    deviceId: hello?.deviceId ?? "d_client",
+    role: "operator",
+    scope: "instance",
+    policyRevision: 1,
+    authEpoch: bridge.authEpoch,
+    actions: [...ACCOUNT_ACTIONS],
+  };
+}
 
 export function nowMs() {
   return Date.now();
@@ -355,6 +376,7 @@ export async function createFakeBridge(transport, options = {}) {
         caps,
         limits,
         time: nowMs(),
+        ...(caps.includes(CAP_ACCOUNT_CONTEXT) ? { accountContext: fakeAccountContext(bridge) } : {}),
       };
       if (bridge.helloOkMutator !== null) frame = bridge.helloOkMutator(frame, { bridge });
       transport.emit(frame);

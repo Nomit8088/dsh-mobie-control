@@ -8,6 +8,7 @@
 - 业务只允许经内嵌 tailnet 连接 bridge，固定该主机 SPKI，并使用 mobile/v2 主机/设备 V2 签名；唯一 transport 为 `tailnet`，authMode 为 `host-local`。
 - bridge 握手与逐请求检查设备、绑定、签名、证书期限、吊销和严格相等的 authEpoch；异步完成后再次核对原连接与授权，防止迟到 ready/结果。
 - 本地授权与网络 ACL 分别执行；不同手机使用独立 binding，只有证明同 binding 的重连才能替换旧连接。新端清除旧业务绑定及远端控制来源权限，旧二维码、证书、LAN/relay 路径不导入，保留本地助手与 DSH 内容。见[兼容规则](compatibility.md)。
+- 每台电脑的 bridge 数据目录有一个本地确认的实例 owner。配对码在签发时冻结 `accountId` 与 `policyRevision`；hello 和之后的发布都再核对绑定、设备、epoch、证书和这个账号。客户端或网络传来的账号声明没有授权效力。v1/v2 授权库不原位升级，必须备份后换新目录并重新配对。源码：[账号权威](../../packages/dsh-mobile-bridge/src/account-authority.ts)。
 - 设备长期配对不依赖 DSH 浏览器 owner cookie；内部 owner 客户端只用于 bridge 对接宿主事件。
 
 源码：[bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)、[配对](../../packages/dsh-mobile-bridge/src/pairing.ts)、[App 证书校验](../../apps/mobile/src/protocol/certificate.ts)。

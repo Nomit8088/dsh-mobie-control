@@ -4,6 +4,8 @@ export interface AdminDeps {
     bindings(): Record<string, unknown>;
     revoke(input: unknown): Promise<Record<string, unknown>>;
     debug(): Record<string, unknown>;
+    accountStatus?(): Record<string, unknown>;
+    initializeAccount?(input: unknown): Promise<Record<string, unknown>>;
     /** Bearer token required on every /admin/* route. */
     token(): string;
     log(level: "info" | "warn" | "error", message: string): void;

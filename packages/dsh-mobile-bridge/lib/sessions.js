@@ -493,6 +493,7 @@ export class SessionService {
     rawFlight;
     listSnapshots = new Map();
     subscriptions = new Map();
+    openingFollows = new Map();
     lifetime = new AbortController();
     subscriptionCounter = 0;
     inFlightPrompts = new Map();
@@ -1003,7 +1004,10 @@ export class SessionService {
         if (this.lifetime.signal.aborted)
             throw new BridgeError("interaction/unavailable", "bridge is stopping");
         const abort = new AbortController();
-        const signal = AbortSignal.any([abort.signal, this.lifetime.signal]);
+        const signal = AbortSignal.any([abort.signal, this.lifetime.signal, ...(conn.signal ? [conn.signal] : [])]);
+        // Connection cleanup must see follows that are still awaiting their opening
+        // snapshot, before a public subscription id exists.
+        this.openingFollows.set(abort, conn.id);
         const request = {
             address: { kind: "session", sessionId: args.sessionId },
             assistantStream: args.assistantStream !== false,
@@ -1014,43 +1018,62 @@ export class SessionService {
         if (args.turnWindow !== undefined)
             request.turnWindow = args.turnWindow;
         let iterator;
-        let first;
+        let registered = false;
+        const closeIterator = () => {
+            try {
+                void Promise.resolve(iterator?.return?.()).catch(() => undefined);
+            }
+            catch { /* Best-effort upstream cleanup. */ }
+        };
+        signal.addEventListener("abort", closeIterator, { once: true });
         try {
             iterator = this.controller.follow(request, signal)[Symbol.asyncIterator]();
-            first = await withTimeout(iterator.next(), this.timeoutMs, "session/subscribe snapshot");
             if (signal.aborted)
+                throw new BridgeError("interaction/unavailable", "follow is no longer active");
+            const first = await withTimeout(iterator.next(), this.timeoutMs, "session/subscribe snapshot");
+            if (this.lifetime.signal.aborted)
                 throw new BridgeError("interaction/unavailable", "bridge is stopping");
+            if (signal.aborted)
+                throw new BridgeError("interaction/unavailable", "follow is no longer active");
+            if (first.done === true || typeof first.value !== "object" || first.value === null) {
+                throw new BridgeError("session/history-unavailable", "follow stream ended before its snapshot");
+            }
+            const frame = first.value;
+            if (frame.type !== "snapshot")
+                throw new BridgeError("internal/upstream-error", "follow stream did not open with a snapshot");
+            this.subscriptionCounter += 1;
+            const subId = "s" + this.subscriptionCounter + "_" + Math.random().toString(36).slice(2, 8);
+            const rawSnapshot = {
+                header: frame.header,
+                cursor: Number(frame.cursor ?? 0),
+                records: (frame.records ?? []),
+                hasMore: Boolean(frame.hasMore),
+                projections: (frame.projections ?? {}),
+                ...(frame.assistantStream === undefined ? {} : { assistantStream: frame.assistantStream }),
+            };
+            // A window DSH sizes in *messages* can carry megabytes of durable events;
+            // an unfittable `res` frame would abort the connection (4006) instead of
+            // failing one call, so degrade the window here (see fitSnapshotToBudget).
+            const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
+            const subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator };
+            this.subscriptions.set(subId, subscription);
+            registered = true;
+            // The opening res frame must reach the phone before any event/assistant frame.
+            setImmediate(() => {
+                void this.pump(subscription);
+            });
+            return { subId, snapshot };
         }
         catch (error) {
             throw mapUpstreamError(error);
         }
-        if (first.done === true || typeof first.value !== "object" || first.value === null) {
-            throw new BridgeError("session/history-unavailable", "follow stream ended before its snapshot");
+        finally {
+            this.openingFollows.delete(abort);
+            if (!registered) {
+                abort.abort();
+                signal.removeEventListener("abort", closeIterator);
+            }
         }
-        const frame = first.value;
-        if (frame.type !== "snapshot")
-            throw new BridgeError("internal/upstream-error", "follow stream did not open with a snapshot");
-        this.subscriptionCounter += 1;
-        const subId = "s" + this.subscriptionCounter + "_" + Math.random().toString(36).slice(2, 8);
-        const rawSnapshot = {
-            header: frame.header,
-            cursor: Number(frame.cursor ?? 0),
-            records: (frame.records ?? []),
-            hasMore: Boolean(frame.hasMore),
-            projections: (frame.projections ?? {}),
-            ...(frame.assistantStream === undefined ? {} : { assistantStream: frame.assistantStream }),
-        };
-        // A window DSH sizes in *messages* can carry megabytes of durable events;
-        // an unfittable `res` frame would abort the connection (4006) instead of
-        // failing one call, so degrade the window here (see fitSnapshotToBudget).
-        const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
-        const subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator };
-        this.subscriptions.set(subId, subscription);
-        // The opening res frame must reach the phone before any event/assistant frame.
-        setImmediate(() => {
-            void this.pump(subscription);
-        });
-        return { subId, snapshot };
     }
     async pump(subscription) {
         try {
@@ -1225,6 +1248,12 @@ export class SessionService {
         }
     }
     closeConnection(connId) {
+        for (const [abort, id] of [...this.openingFollows]) {
+            if (id !== connId)
+                continue;
+            abort.abort();
+            this.openingFollows.delete(abort);
+        }
         for (const subscription of [...this.subscriptions.values()]) {
             if (subscription.conn.id !== connId)
                 continue;
@@ -1235,6 +1264,9 @@ export class SessionService {
     /** Abort both phone subscriptions and internal settlement watches on unload. */
     dispose() {
         this.lifetime.abort();
+        for (const abort of this.openingFollows.keys())
+            abort.abort();
+        this.openingFollows.clear();
         for (const subscription of this.subscriptions.values())
             subscription.abort.abort();
         this.subscriptions.clear();

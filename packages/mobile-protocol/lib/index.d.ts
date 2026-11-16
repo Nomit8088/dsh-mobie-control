@@ -1,6 +1,7 @@
 /** mobile/v2 protocol package: the single source of truth for bridge, probe and app. */
 export * from "./constants.ts";
 export * from "./errors.ts";
+export * from "./account.ts";
 export * from "./util.ts";
 export * from "./sign.ts";
 export * from "./cert.ts";

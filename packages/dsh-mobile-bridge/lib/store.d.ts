@@ -1,6 +1,6 @@
-import { nowMs, type SignedBindingCertificate, type Ed25519Identity } from "@dsh-mobile/protocol";
+import { nowMs, type SignedBindingCertificate, type Ed25519Identity, type AccountOwner } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
-export declare const STORE_VERSION = 2;
+export declare const STORE_VERSION = 3;
 export interface StoredHost {
     hostId: string;
     hostName: string;
@@ -26,6 +26,9 @@ export interface StoredBinding {
     authEpoch: number;
     certificateExpiresAt: number;
     authMode: "host-local";
+    /** Assigned by the local instance owner, never by a phone or network identity. */
+    accountId: string;
+    policyRevision: number;
     createdAt: number;
     revokedAt?: number;
 }
@@ -41,11 +44,16 @@ export interface StoredPairing {
     bindingId?: string;
     claimedAt?: number;
     certificate?: SignedBindingCertificate;
+    /** Owner and policy frozen when this one-time code was issued. */
+    accountId: string;
+    policyRevision: number;
 }
 export interface StoreData {
     version: typeof STORE_VERSION;
     host: StoredHost;
     tls: StoredTls;
+    /** Absent only in a fresh, closed-to-business instance awaiting local setup. */
+    owner?: AccountOwner;
     devices: Record<string, StoredDevice>;
     bindings: Record<string, StoredBinding>;
     pairings: Record<string, StoredPairing>;

@@ -241,6 +241,53 @@ const PAIRING_CSS = `
     .raw-info { margin-top: 8px; background: #ffffff; padding: 12px; border-radius: 10px; font-family: monospace; font-size: 11px; word-break: break-all; line-height: 1.5; color: #4a5568; }
 `;
 
+/** Local confirmation page. Pairing stays closed until this form succeeds. */
+export function renderAccountSetupHtml(data: { hostId: string; action: string; message: string }): string {
+  const hostId = escapeHtml(data.hostId);
+  const action = escapeHtml(data.action);
+  const message = escapeHtml(data.message);
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DSH Mobile · 确认本机账号</title>
+  <style>${ADMIN_CSS}</style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>确认本机账号</h1>
+      <p class="subtitle">${message}</p>
+      <p class="mono">hostId ${hostId}</p>
+      <form id="setup">
+        <label>显示名<br><input name="displayName" required maxlength="80" autocomplete="off"></label>
+        <p><button type="submit">确认并创建</button></p>
+        <p id="msg" class="subtitle"></p>
+      </form>
+    </div>
+  </div>
+  <script>
+    document.getElementById("setup").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const response = await fetch(${safeJson(data.action)}, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          displayName: new FormData(form).get("displayName"),
+          hostId: ${safeJson(data.hostId)},
+          confirm: true,
+        }),
+      });
+      if (response.ok) location.reload();
+      else document.getElementById("msg").textContent = await response.text();
+    });
+  </script>
+</body>
+</html>`;
+}
+
 /** Minimal 401 page: no data, no token echo, same visual language. */
 export function renderUnauthorizedHtml(): string {
   return `<!DOCTYPE html>

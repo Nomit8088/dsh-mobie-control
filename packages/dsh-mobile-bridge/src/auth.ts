@@ -16,8 +16,12 @@ import {
   randomBytes,
   type Ed25519Identity,
   type HelloFrame,
+  CAP_ACCOUNT_CONTEXT,
+  type AccountContext,
 } from "@dsh-mobile/protocol";
 import type { StoreData, StoredBinding, StoredDevice } from "./store.ts";
+import { STORE_VERSION } from "./store.ts";
+import { accountContextFor } from "./account-authority.ts";
 
 export interface ChallengeState {
   nonce: string;
@@ -47,6 +51,7 @@ export interface AuthenticatedDevice {
   device: StoredDevice;
   binding: StoredBinding;
   certificateExpiresAt: number;
+  accountContext?: AccountContext;
 }
 
 export interface HelloVerificationInput {
@@ -85,6 +90,9 @@ export async function verifyHello(input: HelloVerificationInput): Promise<Authen
       if (!input.caps.includes(cap)) fail("protocol/unsupported-capability", "unsupported capability " + cap);
     }
   }
+  if (data.version === STORE_VERSION) {
+    if (hello.caps?.includes(CAP_ACCOUNT_CONTEXT) !== true) fail("account/capability-required", "hello must accept account/context/v1");
+  }
   let devicePublicKey: Uint8Array;
   try {
     devicePublicKey = b64urlDecode(device.publicKey);
@@ -94,7 +102,8 @@ export async function verifyHello(input: HelloVerificationInput): Promise<Authen
   const context = authProofContext(hello.nonce, input.hostId, hello.deviceId, hello.bindingId, hello.authEpoch);
   const ok = await verifyText(devicePublicKey, context, hello.proof.sig);
   if (!ok) fail("auth/bad-proof");
-  return { device, binding, certificateExpiresAt: binding.certificateExpiresAt };
+  const accountContext = data.version === STORE_VERSION ? accountContextFor(data, binding, device) : undefined;
+  return { device, binding, certificateExpiresAt: binding.certificateExpiresAt, ...(accountContext === undefined ? {} : { accountContext }) };
 }
 
 /**
@@ -102,7 +111,7 @@ export async function verifyHello(input: HelloVerificationInput): Promise<Authen
  * request must still see a live, non-revoked binding at the exact authEpoch the
  * connection authenticated with. Runs before any method dispatch.
  */
-export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch" | "auth/certificate-expired";
+export type AuthorizationFailureCode = "auth/unknown-binding" | "auth/binding-revoked" | "auth/epoch-mismatch" | "auth/certificate-expired" | "account/not-initialized" | "account/mismatch" | "account/policy-changed";
 export type AuthorizationResult =
   | { ok: true; binding: StoredBinding; device: StoredDevice }
   | { ok: false; code: AuthorizationFailureCode };
@@ -122,6 +131,11 @@ export function checkConnectionAuthorization(
   if (device.revokedAt !== undefined) return { ok: false, code: "auth/binding-revoked" };
   if (currentAuthEpoch === undefined || binding.authEpoch !== currentAuthEpoch) return { ok: false, code: "auth/epoch-mismatch" };
   if (now >= binding.certificateExpiresAt) return { ok: false, code: "auth/certificate-expired" };
+  if (data.version === STORE_VERSION) {
+    if (data.owner === undefined) return { ok: false, code: "account/not-initialized" };
+    if (binding.accountId !== data.owner.accountId) return { ok: false, code: "account/mismatch" };
+    if (binding.policyRevision !== data.owner.policyRevision) return { ok: false, code: "account/policy-changed" };
+  }
   return { ok: true, binding, device };
 }
 

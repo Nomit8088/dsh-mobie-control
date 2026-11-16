@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAppStore } from '../src/store/store.ts';
+import { presetPreferenceKey } from '../src/store/scope.ts';
 import { createFakeDeps, makeFakeHost, makeFakeSession, createTestChatReducer } from '../src/store/fake-client.ts';
 import { AppClientImpl } from '../src/protocol/app-client.ts';
 
@@ -173,8 +174,8 @@ function preferenceStore(initial = {}) {
 
 test('preset preference persists per host and explicit default removes the saved preference', async () => {
   const hostA = makeFakeHost(); const hostB = makeFakeHost({ hostId: 'host-b', hostName: 'B' });
-  const keyA = `dsh-mobile.create-preset.${hostA.hostId}`;
-  const keyB = `dsh-mobile.create-preset.${hostB.hostId}`;
+  const keyA = presetPreferenceKey(hostA);
+  const keyB = presetPreferenceKey(hostB);
   const storage = preferenceStore({ [keyA]: 'default' });
   const { state } = await fixture({ hosts: [hostA, hostB] }, storage);
   try {
@@ -231,7 +232,7 @@ test('failed preference hydration blocks creation until the user explicitly choo
 });
 
 test('a stale saved preset cannot silently fall back to a host default', async () => {
-  const host = makeFakeHost(); const storage = preferenceStore({ [`dsh-mobile.create-preset.${host.hostId}`]: 'removed-preset' });
+  const host = makeFakeHost(); const storage = preferenceStore({ [presetPreferenceKey(host)]: 'removed-preset' });
   const { deps, state } = await fixture({}, storage);
   try {
     assert.equal(state().createPreset, 'removed-preset');
@@ -243,9 +244,10 @@ test('a stale saved preset cannot silently fall back to a host default', async (
 
 test('a late old-host preset read cannot overwrite the new host preference', async () => {
   const hostA = makeFakeHost(); const hostB = makeFakeHost({ hostId: 'host-b', hostName: 'B' });
-  const wait = deferred(); const storage = preferenceStore({ [`dsh-mobile.create-preset.${hostB.hostId}`]: 'default' });
+  const keyA = presetPreferenceKey(hostA);
+  const wait = deferred(); const storage = preferenceStore({ [presetPreferenceKey(hostB)]: 'default' });
   const get = storage.get.bind(storage);
-  storage.get = (key) => key.endsWith(hostA.hostId) ? wait.promise : get(key);
+  storage.get = (key) => key === keyA ? wait.promise : get(key);
   const { state } = await fixture({ hosts: [hostA, hostB] }, storage);
   try {
     await state().selectHost(hostB.hostId); await tick();

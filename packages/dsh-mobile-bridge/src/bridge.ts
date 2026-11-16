@@ -41,6 +41,7 @@ import { TitleSummaryService, type SessionSummaryPersistenceLike } from "./title
 import { CommandCatalogService } from "./command-catalog.ts";
 import { ControlSettingsService } from "./control-settings.ts";
 import { WorkspaceService, type WorkspaceControllerLike, type WorkspaceRegistryLike } from "./workspaces.ts";
+import { AccountAuthority } from "./account-authority.ts";
 import { BridgeStore, identityFromStored, newStoreData, type StoreData } from "./store.ts";
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
@@ -803,6 +804,8 @@ export class Bridge {
     const admin = new AdminServer({
       info: async () => this.adminInfo(),
       newPairing: async (ipOverride?: string) => this.adminNewPairing(ipOverride),
+      accountStatus: () => this.adminAccountStatus(),
+      initializeAccount: (input) => this.adminInitializeAccount(input),
       bindings: () => this.adminBindings(),
       revoke: (input) => this.adminRevoke(input),
       debug: () => this.adminDebug(),
@@ -851,9 +854,17 @@ export class Bridge {
 
     this.startOwnerWithRetry();
 
-    const pairingInfo = await this.issuePairing();
     this.log("info", "tailnet bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
-    this.log("info", "pairing code issued (not logged; open " + WEB_PAGES_PATH + "/pair in the DSH Web UI or GET /admin/pair/new on the admin port), expires " + new Date(pairingInfo.expiresAt).toISOString());
+    try {
+      const pairingInfo = await this.issuePairing();
+      this.log("info", "pairing code issued (not logged; open " + WEB_PAGES_PATH + "/pair in the DSH Web UI or GET /admin/pair/new on the admin port), expires " + new Date(pairingInfo.expiresAt).toISOString());
+    } catch (error) {
+      if (error instanceof BridgeError && error.code === "account/not-initialized") {
+        this.log("info", "pairing stays closed until this instance owner is initialized from the local management page");
+      } else {
+        throw error;
+      }
+    }
 
   }
 
@@ -1642,6 +1653,20 @@ export class Bridge {
     };
   }
 
+  private accountAuthority(): AccountAuthority {
+    if (this.store === undefined) throw new BridgeError("internal/bridge-error", "bridge store not loaded");
+    return new AccountAuthority(this.store, nowMs);
+  }
+
+  private adminAccountStatus(): Record<string, unknown> {
+    return this.accountAuthority().status();
+  }
+
+  private async adminInitializeAccount(input: unknown): Promise<Record<string, unknown>> {
+    const owner = await this.accountAuthority().initialize(input);
+    return { initialized: true, owner };
+  }
+
   private async adminNewPairing(ipOverride?: string): Promise<Record<string, unknown>> {
     const issued = await this.issuePairing(ipOverride);
     return {
@@ -1836,6 +1861,8 @@ export class Bridge {
         secure: base.startsWith("https:"),
         deps: {
           newPairing: (ipOverride?: string) => this.adminNewPairing(ipOverride),
+          accountStatus: () => this.adminAccountStatus(),
+          initializeAccount: (input) => this.adminInitializeAccount(input),
           bindings: () => this.adminBindings(),
           revoke: (input) => this.adminRevoke(input),
           hostInfo: () => this.adminInfo(),

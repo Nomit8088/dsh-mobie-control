@@ -32,6 +32,7 @@ import {
 
 export interface MobileSink {
   readonly id: string;
+  readonly signal?: AbortSignal;
   send(frame: OutboundFrame): boolean;
 }
 
@@ -669,6 +670,7 @@ export class SessionService {
   private rawFlight: { epoch: number; promise: Promise<readonly Record<string, unknown>[]> } | undefined;
   private readonly listSnapshots = new Map<string, ListSnapshot>();
   private readonly subscriptions = new Map<string, Subscription>();
+  private readonly openingFollows = new Map<AbortController, string>();
   private readonly lifetime = new AbortController();
   private subscriptionCounter = 0;
   private readonly inFlightPrompts = new Map<string, { contentHash: string; promise: Promise<{ accepted: true }> }>();
@@ -1163,7 +1165,10 @@ export class SessionService {
   async subscribe(conn: MobileSink, args: { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: unknown }): Promise<{ subId: string; snapshot: SessionSnapshot }> {
     if (this.lifetime.signal.aborted) throw new BridgeError("interaction/unavailable", "bridge is stopping");
     const abort = new AbortController();
-    const signal = AbortSignal.any([abort.signal, this.lifetime.signal]);
+    const signal = AbortSignal.any([abort.signal, this.lifetime.signal, ...(conn.signal ? [conn.signal] : [])]);
+    // Connection cleanup must see follows that are still awaiting their opening
+    // snapshot, before a public subscription id exists.
+    this.openingFollows.set(abort, conn.id);
     const request: Record<string, unknown> = {
       address: { kind: "session", sessionId: args.sessionId },
       assistantStream: args.assistantStream !== false,
@@ -1171,20 +1176,23 @@ export class SessionService {
     const maxMessages = args.maxMessages ?? this.maxMessages;
     if (maxMessages !== undefined) request.maxMessages = maxMessages;
     if (args.turnWindow !== undefined) request.turnWindow = args.turnWindow;
-    let iterator: AsyncIterator<Record<string, unknown>>;
-    let first: IteratorResult<Record<string, unknown>>;
+    let iterator: AsyncIterator<Record<string, unknown>> | undefined;
+    let registered = false;
+    const closeIterator = () => {
+      try { void Promise.resolve(iterator?.return?.()).catch(() => undefined); } catch { /* Best-effort upstream cleanup. */ }
+    };
+    signal.addEventListener("abort", closeIterator, { once: true });
     try {
       iterator = this.controller.follow(request, signal)[Symbol.asyncIterator]();
-      first = await withTimeout(iterator.next(), this.timeoutMs, "session/subscribe snapshot");
-      if (signal.aborted) throw new BridgeError("interaction/unavailable", "bridge is stopping");
-    } catch (error) {
-      throw mapUpstreamError(error);
-    }
-    if (first.done === true || typeof first.value !== "object" || first.value === null) {
-      throw new BridgeError("session/history-unavailable", "follow stream ended before its snapshot");
-    }
-    const frame = first.value as Record<string, unknown>;
-    if (frame.type !== "snapshot") throw new BridgeError("internal/upstream-error", "follow stream did not open with a snapshot");
+      if (signal.aborted) throw new BridgeError("interaction/unavailable", "follow is no longer active");
+      const first = await withTimeout(iterator.next(), this.timeoutMs, "session/subscribe snapshot");
+      if (this.lifetime.signal.aborted) throw new BridgeError("interaction/unavailable", "bridge is stopping");
+      if (signal.aborted) throw new BridgeError("interaction/unavailable", "follow is no longer active");
+      if (first.done === true || typeof first.value !== "object" || first.value === null) {
+        throw new BridgeError("session/history-unavailable", "follow stream ended before its snapshot");
+      }
+      const frame = first.value as Record<string, unknown>;
+      if (frame.type !== "snapshot") throw new BridgeError("internal/upstream-error", "follow stream did not open with a snapshot");
     this.subscriptionCounter += 1;
     const subId = "s" + this.subscriptionCounter + "_" + Math.random().toString(36).slice(2, 8);
     const rawSnapshot: SessionSnapshot = {
@@ -1201,11 +1209,21 @@ export class SessionService {
     const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
     const subscription: Subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator };
     this.subscriptions.set(subId, subscription);
+    registered = true;
     // The opening res frame must reach the phone before any event/assistant frame.
     setImmediate(() => {
       void this.pump(subscription);
     });
     return { subId, snapshot };
+    } catch (error) {
+      throw mapUpstreamError(error);
+    } finally {
+      this.openingFollows.delete(abort);
+      if (!registered) {
+        abort.abort();
+        signal.removeEventListener("abort", closeIterator);
+      }
+    }
   }
 
   private async pump(subscription: Subscription): Promise<void> {
@@ -1382,6 +1400,11 @@ export class SessionService {
   }
 
   closeConnection(connId: string): void {
+    for (const [abort, id] of [...this.openingFollows]) {
+      if (id !== connId) continue;
+      abort.abort();
+      this.openingFollows.delete(abort);
+    }
     for (const subscription of [...this.subscriptions.values()]) {
       if (subscription.conn.id !== connId) continue;
       subscription.abort.abort();
@@ -1392,6 +1415,8 @@ export class SessionService {
   /** Abort both phone subscriptions and internal settlement watches on unload. */
   dispose(): void {
     this.lifetime.abort();
+    for (const abort of this.openingFollows.keys()) abort.abort();
+    this.openingFollows.clear();
     for (const subscription of this.subscriptions.values()) subscription.abort.abort();
     this.subscriptions.clear();
     for (const watch of this.internalWatches.values()) watch.abort.abort();

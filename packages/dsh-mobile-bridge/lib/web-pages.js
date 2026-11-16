@@ -1,4 +1,5 @@
-import { renderBindingsHtml, renderPairingHtml } from "./admin-html.js";
+import { BridgeError } from "@dsh-mobile/protocol";
+import { renderAccountSetupHtml, renderBindingsHtml, renderPairingHtml } from "./admin-html.js";
 import { assertRevokeConfirmation, projectBindings, readBody, reply, replyHtml, wantsHtml } from "./admin-shared.js";
 /** Path prefix claimed on the Host's Web server. */
 export const WEB_PAGES_PATH = "/mobile-bridge";
@@ -29,7 +30,27 @@ async function dispatch(deps, request, response, url) {
     const isPairNew = pathname === WEB_PAGES_PATH + "/pair" || pathname === WEB_PAGES_PATH + "/pair/new";
     if ((request.method === "GET" || request.method === "POST") && isPairNew) {
         const ip = url.searchParams.get("ip") || undefined;
-        const pairing = await deps.newPairing(ip);
+        let pairing;
+        try {
+            pairing = await deps.newPairing(ip);
+        }
+        catch (error) {
+            if (error instanceof BridgeError && error.code === "account/not-initialized" && deps.accountStatus !== undefined) {
+                const status = deps.accountStatus();
+                const hostId = String(status.hostId ?? "");
+                if (!html) {
+                    reply(response, 409, { error: error.message, code: error.code, hostId });
+                    return;
+                }
+                replyHtml(response, 409, renderAccountSetupHtml({
+                    hostId,
+                    action: WEB_PAGES_PATH + "/account/initialize",
+                    message: "这台电脑还没有本机账号。确认后才会签发配对码；旧授权不会被导入。",
+                }));
+                return;
+            }
+            throw error;
+        }
         if (!html) {
             reply(response, 200, pairing);
             return;
@@ -66,6 +87,14 @@ async function dispatch(deps, request, response, url) {
         const body = await readBody(request);
         assertRevokeConfirmation(deps.bindings(), body);
         reply(response, 200, await deps.revoke(body));
+        return;
+    }
+    if ((request.method === "GET" || request.method === "HEAD") && pathname === WEB_PAGES_PATH + "/account" && deps.accountStatus !== undefined) {
+        reply(response, 200, deps.accountStatus());
+        return;
+    }
+    if (request.method === "POST" && pathname === WEB_PAGES_PATH + "/account/initialize" && deps.initializeAccount !== undefined) {
+        reply(response, 200, await deps.initializeAccount(await readBody(request)));
         return;
     }
     if ((request.method === "GET" || request.method === "HEAD") && pathname === WEB_PAGES_PATH + "/info") {

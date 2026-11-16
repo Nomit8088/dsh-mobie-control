@@ -305,6 +305,7 @@ function emptyEvents(): ClientEvents {
 export class FakeClientImpl implements FakeClient {
   events: ClientEvents = emptyEvents();
   currentHost: HostBinding | null = null;
+  accountContext: import("@dsh-mobile/protocol").AccountContext | null = null;
   phase: ConnectionPhase = { kind: "offline" };
   reconnecting = false;
   activeSessionId: string | null = null;

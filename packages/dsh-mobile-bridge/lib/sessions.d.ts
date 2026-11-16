@@ -8,6 +8,7 @@ import type { SessionAttachmentControllerLike } from "./session-attachment.ts";
 import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type ImageMediaType, type QueueItemAction } from "@dsh-mobile/protocol";
 export interface MobileSink {
     readonly id: string;
+    readonly signal?: AbortSignal;
     send(frame: OutboundFrame): boolean;
 }
 /**
@@ -343,6 +344,7 @@ export declare class SessionService {
     private rawFlight;
     private readonly listSnapshots;
     private readonly subscriptions;
+    private readonly openingFollows;
     private readonly lifetime;
     private subscriptionCounter;
     private readonly inFlightPrompts;

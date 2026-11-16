@@ -4,9 +4,11 @@
 
 ## Unreleased
 
+- 本机管理页 `POST /admin/account/initialize` 与 `/mobile-bridge/account/initialize` 在确认 hostId 后创建实例 owner。未初始化时配对页返回 409 并展示确认表单，不签发配对码。
+- 实例 owner 改为本地管理页确认后才签发配对码。store schema 3 把账号和策略版本冻结在配对码与绑定上；v1/v2 不再原位清空后继续使用，读取时返回 `account/schema-upgrade-required`，需要新的数据目录和重新配对。hello 必须接受 `account/context/v1`，`hello_ok` 下发只读账号上下文。断连会中止该连接上尚未登记完成的会话跟随。
 - Bridge 切换到纯 Tailscale 虚拟内网：仅监听具体的本机 Tailscale IP，未找到地址或配置为 LAN/公网/通配地址时启动失败，不回退其他网络。二维码与配对响应只发布实际监听的 `wss://…/mobile/v2`，签名与二维码采用 v2 契约。
 - 删除 Gateway uplink、绑定授权同步、relay 虚拟连接、业务诊断与配置，以及自定义 E2EE 和 Gateway 租约分支；保留 pinned TLS、Ed25519 证明、本地绑定 epoch/吊销与设备权限控制。
-- Bridge store 升至 v2：首次读取 v1 时原位清空设备、绑定、配对码和手机资源授权，保留宿主/TLS 身份、启动次数与手动会话排序；仅在原子写入成功后启用新状态，不触碰 DSH 会话和 Workspace。
+- 早期 v1 原位清空授权的行为已停止。当前 schema 3 拒绝 v1/v2，不改写旧文件，也不把旧设备、绑定或配对导入新账号。
 - Tailnet 连接仍限制为最多 8 条已认证连接及 8 条待认证握手；满额仅允许有界验证后的同绑定重连替换，保留异步验签/断连/吊销竞态与帧预算回归。未执行真实 Mac/Android/Tailscale 网络验收。
 
 - `skill/list` 在新建草稿时可以不带 `sessionId`，改为 `draft: true` 和可选 `workspaceId`。只按工作区目录列出可手动调用的技能，此时还没有会话，不判断同名命令冲突。已有会话的调用方式不变。

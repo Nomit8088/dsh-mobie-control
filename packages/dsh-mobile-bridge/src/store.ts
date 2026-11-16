@@ -14,10 +14,13 @@ import {
   nowMs,
   type SignedBindingCertificate,
   type Ed25519Identity,
+  parseAccountOwner,
+  type AccountOwner,
+  BridgeError,
 } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
 
-export const STORE_VERSION = 2;
+export const STORE_VERSION = 3;
 
 export interface StoredHost {
   hostId: string;
@@ -47,6 +50,9 @@ export interface StoredBinding {
   authEpoch: number;
   certificateExpiresAt: number;
   authMode: "host-local";
+  /** Assigned by the local instance owner, never by a phone or network identity. */
+  accountId: string;
+  policyRevision: number;
   createdAt: number;
   revokedAt?: number;
 }
@@ -64,12 +70,17 @@ export interface StoredPairing {
   bindingId?: string;
   claimedAt?: number;
   certificate?: SignedBindingCertificate;
+  /** Owner and policy frozen when this one-time code was issued. */
+  accountId: string;
+  policyRevision: number;
 }
 
 export interface StoreData {
   version: typeof STORE_VERSION;
   host: StoredHost;
   tls: StoredTls;
+  /** Absent only in a fresh, closed-to-business instance awaiting local setup. */
+  owner?: AccountOwner;
   devices: Record<string, StoredDevice>;
   bindings: Record<string, StoredBinding>;
   pairings: Record<string, StoredPairing>;
@@ -138,18 +149,14 @@ export class BridgeStore {
     }
     const parsed = JSON.parse(raw) as StoreData;
     const version: number = parsed.version;
-    if (version !== 1 && version !== STORE_VERSION) throw new Error("unsupported bridge store version " + String(version));
-    if (version === 1) {
-      // The v1 signatures and authorization records are intentionally invalid
-      // in v2. Preserve host/TLS identity and user-owned ordering only.
-      const reset: StoreData = {
-        version: STORE_VERSION, host: parsed.host, tls: parsed.tls,
-        hostBootCount: parsed.hostBootCount, manualOrders: parsed.manualOrders,
-        devices: {}, bindings: {}, pairings: {}, deviceGrants: {},
-      };
-      await this.writeData(reset);
-      this.data = reset;
-      return reset;
+    if (version === 1 || version === 2) {
+      throw new BridgeError("account/schema-upgrade-required", "back up the old instance and explicitly initialize a new account data directory; existing authorization is not imported");
+    }
+    if (version !== STORE_VERSION) throw new Error("unsupported bridge store version " + String(version));
+    if (parsed.owner !== undefined) parsed.owner = parseAccountOwner(parsed.owner);
+    // An uninitialized store may expose local setup only, never existing records.
+    if (parsed.owner === undefined && (Object.keys(parsed.devices).length > 0 || Object.keys(parsed.bindings).length > 0 || Object.keys(parsed.pairings).length > 0 || Object.keys(parsed.deviceGrants ?? {}).length > 0)) {
+      throw new BridgeError("account/not-initialized", "account ownership is missing from a nonempty authorization store");
     }
     this.data = parsed;
     return parsed;

@@ -9,6 +9,7 @@ import type {
   NotificationEventFrame,
   NotificationSubscribeValue,
   ApprovalRequestFrame,
+  AccountContext,
   AnswerValue,
   ArchivedFilter,
   AssistantFrame,
@@ -205,6 +206,8 @@ export interface AppClient {
   readonly events: ClientEvents;
   /** Current host binding, or null when nothing is selected. */
   readonly currentHost: HostBinding | null;
+  /** Authenticated instance account from hello_ok, or null before that handshake. */
+  readonly accountContext?: AccountContext | null;
   readonly phase: ConnectionPhase;
   readonly connectionDiagnostics?: Readonly<ConnectionDiagnostics>;
   readonly capabilities?: string[];
