@@ -19,6 +19,16 @@ export class PlatformHttpError extends Error {
   }
 }
 
+export type LeasePermissionReason = 'missing-member' | 'missing-phone-grant';
+
+export class LeasePermissionError extends PlatformHttpError {
+  readonly reason: LeasePermissionReason;
+  constructor(reason: LeasePermissionReason) {
+    super('permission/denied');
+    this.reason = reason;
+  }
+}
+
 export function platformId(prefix: string): string {
   return prefix + randomBytes(16).toString('base64url');
 }

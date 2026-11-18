@@ -24,6 +24,7 @@ import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactContext
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
 import com.facebook.react.jstasks.HeadlessJsTaskContext
+import org.json.JSONObject
 
 class DshMobileNativeModule : Module() {
   private val accountLoginLock = Any()
@@ -52,6 +53,11 @@ class DshMobileNativeModule : Module() {
       sendEvent("onSocketEvent", event)
     }
   }
+
+  // Platform (phase C, items 16-18): an independent, system-CA HTTPS client over the embedded
+  // Tailnet plus the encrypted platform credential store. Configured once at bootstrap from JS.
+  @Volatile private var platformTransport: PlatformApiTransport? = null
+  private val platformSecureStore by lazy { PlatformSecureStore(appContext.applicationContext) }
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
   private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
@@ -492,6 +498,302 @@ class DshMobileNativeModule : Module() {
       try {
         transport.closeSocket(socketId, code, reason)
         promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Platform transport + secure store (phase C, items 16-18; contracts/platform-transport.ts)
+    // Independent system-CA HTTPS client over the embedded Tailnet; never the bridge pin.
+    // ------------------------------------------------------------------------------------
+
+    AsyncFunction("platformTransportConfigure") { origin: String, bootId: String, promise: Promise ->
+      try {
+        // Durably mark this install as platform-configured BEFORE any platform state is usable, so a
+        // later untagged headless entrypoint (e.g. cold-start service start) is classified
+        // configured-and-fenced, never legacy. If the marker cannot be persisted we fail closed and
+        // refuse to hand out a transport.
+        if (!notifications().markPlatformConfigured()) {
+          throw IllegalStateException("platform configured marker could not be persisted")
+        }
+        platformTransport?.dispose()
+        val created = PlatformApiTransport(appContext.applicationContext, origin, bootId)
+        platformTransport = created
+        promise.resolve(created.currentGeneration().toNativeMap())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportGeneration") { promise: Promise ->
+      try {
+        promise.resolve(requirePlatformTransport().currentGeneration().toNativeMap())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportBumpConnection") { promise: Promise ->
+      try {
+        val current = requirePlatformTransport()
+        current.bumpConnection()
+        promise.resolve(current.currentGeneration().toNativeMap())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportBumpTask") { promise: Promise ->
+      try {
+        val current = requirePlatformTransport()
+        current.bumpTask()
+        promise.resolve(current.currentGeneration().toNativeMap())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportBumpAll") { promise: Promise ->
+      try {
+        val current = requirePlatformTransport()
+        current.bumpAll()
+        promise.resolve(current.currentGeneration().toNativeMap())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportSetGeneration") { generation: Map<String, Any?>, promise: Promise ->
+      try {
+        val current = requirePlatformTransport()
+        val bootId = generation["bootId"] as? String
+          ?: throw IllegalArgumentException("bootId required")
+        require(bootId == current.currentGeneration().bootId) { "platform generation bootId mismatch" }
+        val connectionGeneration = (generation["connectionGeneration"] as? Number)?.toLong()
+          ?: throw IllegalArgumentException("connectionGeneration required")
+        val taskGeneration = (generation["taskGeneration"] as? Number)?.toLong()
+          ?: throw IllegalArgumentException("taskGeneration required")
+        current.adoptGeneration(connectionGeneration, taskGeneration)
+        promise.resolve(current.currentGeneration().toNativeMap())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportCancelAll") { promise: Promise ->
+      try {
+        platformTransport?.cancelAll()
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportCancel") { requestId: Int, promise: Promise ->
+      try {
+        platformTransport?.cancel(requestId)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformTransportDispose") { promise: Promise ->
+      try {
+        platformTransport?.dispose()
+        platformTransport = null
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformRequest") { path: String, method: String, body: String?, credentialToken: String?, headers: Map<String, String>?, options: Map<String, Any?>, promise: Promise ->
+      try {
+        val current = requirePlatformTransport()
+        val fence = requireFence(options)
+        val generation = PlatformGeneration(fence.bootId, fence.connectionGeneration, fence.taskGeneration)
+        val requestId = (options["requestId"] as? Number)?.toInt()?.takeIf { it > 0 }
+          ?: throw IllegalArgumentException("invalid platform requestId")
+        val timeoutMs = (options["timeoutMs"] as? Number)?.toLong()?.takeIf { it > 0 }
+          ?: throw IllegalArgumentException("invalid platform timeoutMs")
+        networkWorkers.execute {
+          try {
+            val response = current.request(
+              path = path,
+              method = method,
+              body = body,
+              credentialToken = credentialToken,
+              extraHeaders = headers ?: emptyMap(),
+              generation = generation,
+              timeoutMs = timeoutMs,
+              requestId = requestId,
+            )
+            promise.resolve(
+              mapOf(
+                "origin" to response.origin,
+                "status" to response.status,
+                "body" to response.body,
+                "connectionGeneration" to response.connectionGeneration,
+              ),
+            )
+          } catch (error: Throwable) {
+            promise.rejectNative(error)
+          }
+        }
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformSecureGet") { key: String, promise: Promise ->
+      try {
+        promise.resolve(platformSecureStore.get(key))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformSecureSet") { key: String, value: String, promise: Promise ->
+      try {
+        platformSecureStore.set(key, value)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformSecureDelete") { key: String, promise: Promise ->
+      try {
+        platformSecureStore.delete(key)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformSecureKeys") { prefix: String, promise: Promise ->
+      try {
+        promise.resolve(platformSecureStore.keys(prefix))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Platform notification scope lifecycle + inbox (phase C, item 19). Thin bindings over
+    // app-notify's already-working CetusNotifications / PlatformNotificationInbox internals.
+    // ------------------------------------------------------------------------------------
+
+    AsyncFunction("platformNotificationsBindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
+      try {
+        val scope = requireScope(scopeJson)
+        val fence = requireFence(fenceJson)
+        promise.resolve(notifications().bindPlatformScope(scope, fence))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsClearScope") { promise: Promise ->
+      try {
+        promise.resolve(notifications().clearPlatformScope())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsActiveScope") { promise: Promise ->
+      try {
+        promise.resolve(notifications().activePlatformScope()?.toNativeMap())
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsRetireScope") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
+      try {
+        val scope = requireScope(scopeJson)
+        val outcome = notifications().retirePlatformScope(scope, categories)
+        promise.resolve(
+          mapOf(
+            "scopeKey" to outcome.scopeKey,
+            "completed" to outcome.completed,
+            "failedStep" to outcome.failedStep,
+            "retired" to outcome.retired,
+          ),
+        )
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsHeadlessDecision") { origin: String, scopeJson: Map<String, Any?>?, fenceJson: Map<String, Any?>?, bootId: String, credentialsAvailable: Boolean, deviceLocked: Boolean, actionRequiresUserPresence: Boolean, promise: Promise ->
+      try {
+        val originEnum = runCatching { PlatformHeadlessFence.Origin.valueOf(origin) }
+          .getOrElse { throw IllegalArgumentException("invalid headless origin") }
+        val decision = notifications().headlessDecision(
+          origin = originEnum,
+          incomingScope = scopeFromJsonMap(scopeJson),
+          incomingFence = fenceFromJsonMap(fenceJson),
+          bootId = bootId,
+          credentialsAvailable = credentialsAvailable,
+          deviceLocked = deviceLocked,
+          actionRequiresUserPresence = actionRequiresUserPresence,
+        )
+        promise.resolve(
+          mapOf(
+            "outcome" to decision.outcome.name,
+            "reason" to decision.reason,
+            "fenced" to decision.fenced,
+          ),
+        )
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsInbox") { scopeJson: Map<String, Any?>, promise: Promise ->
+      try {
+        promise.resolve(PlatformNotificationInbox.get(appContext.applicationContext).inbox(requireScope(scopeJson)))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsRecord") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, recordJson: Map<String, Any?>, promise: Promise ->
+      try {
+        val scope = requireScope(scopeJson)
+        val fence = requireFence(fenceJson)
+        val recordId = recordJson["recordId"] as? String ?: throw IllegalArgumentException("recordId required")
+        val kind = recordJson["kind"] as? String ?: throw IllegalArgumentException("kind required")
+        val actionIds = (recordJson["actionIds"] as? List<*>)?.map { it?.toString() ?: "" } ?: emptyList()
+        val createdAt = (recordJson["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
+        val expiresAt = (recordJson["expiresAt"] as? Number)?.toLong()
+        val ok = PlatformNotificationInbox.get(appContext.applicationContext)
+          .record(scope, fence, recordId, kind, actionIds, createdAt, expiresAt)
+        promise.resolve(ok)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsMarkRetired") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
+      try {
+        promise.resolve(
+          PlatformNotificationInbox.get(appContext.applicationContext).markRetired(requireScope(scopeJson), categories),
+        )
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsClearRecords") { scopeJson: Map<String, Any?>, promise: Promise ->
+      try {
+        promise.resolve(
+          PlatformNotificationInbox.get(appContext.applicationContext).clearRecords(requireScope(scopeJson)),
+        )
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }
@@ -1152,6 +1454,21 @@ class DshMobileNativeModule : Module() {
     return dir.absolutePath
   }
 
+  private fun requirePlatformTransport(): PlatformApiTransport =
+    platformTransport ?: throw PlatformApiException(PlatformApiException.INVALID_REQUEST, "platform transport not configured")
+
+  private fun scopeFromJsonMap(map: Map<String, Any?>?): PlatformNotificationActionPolicy.Scope? =
+    if (map == null) null else PlatformNotificationInbox.scopeFromJson(JSONObject(map))
+
+  private fun fenceFromJsonMap(map: Map<String, Any?>?): PlatformNotificationActionPolicy.Fence? =
+    if (map == null) null else PlatformNotificationInbox.fenceFromJson(JSONObject(map))
+
+  private fun requireScope(map: Map<String, Any?>): PlatformNotificationActionPolicy.Scope =
+    scopeFromJsonMap(map) ?: throw IllegalArgumentException("invalid platform scope")
+
+  private fun requireFence(map: Map<String, Any?>): PlatformNotificationActionPolicy.Fence =
+    fenceFromJsonMap(map) ?: throw IllegalArgumentException("invalid platform fence")
+
   /** True when one Android runtime permission is currently granted to this app. */
   private fun hasPermission(name: String): Boolean {
     val context = appContext.reactContext ?: appContext.applicationContext
@@ -1163,6 +1480,19 @@ private fun DeviceIdentity.toNativeMap(): Map<String, Any?> = mapOf(
   "deviceId" to deviceId,
   "publicKeyB64url" to publicKeyB64url,
   "storageMode" to storageMode
+)
+
+private fun PlatformGeneration.toNativeMap(): Map<String, Any?> = mapOf(
+  "bootId" to bootId,
+  "connectionGeneration" to connectionGeneration,
+  "taskGeneration" to taskGeneration
+)
+
+private fun PlatformNotificationActionPolicy.Scope.toNativeMap(): Map<String, Any?> = mapOf(
+  "accountId" to accountId,
+  "hostId" to hostId,
+  "registrationId" to registrationId,
+  "bindingId" to bindingId
 )
 
 /**
@@ -1186,6 +1516,16 @@ private fun Promise.rejectNative(error: Throwable) {
     )
     is IdentityStorageException -> reject(
       "ERR_IDENTITY_STORAGE",
+      error.message,
+      error.cause
+    )
+    is PlatformApiException -> reject(
+      error.code,
+      error.message,
+      error.cause
+    )
+    is PlatformSecureStoreException -> reject(
+      error.code,
       error.message,
       error.cause
     )

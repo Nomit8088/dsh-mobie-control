@@ -2,9 +2,9 @@
 
 状态：当前维护；依据当前源码。线协议字段见[协议](protocol.md)，宿主带版本事实见[实现事实](implementation-facts.md)。早期 JWT / Cloudflare / 推送设想保留在[历史草案](../archive/design/security-v1-draft.md)。
 
-## 阶段 B 平台控制面（隔离验证）
+## 平台控制面和消费者（隔离验证）
 
-[统一平台契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)新增独立共享基础，尚未把中心账号/租约接入当前业务。平台经 Mac mini Tailnet Serve HTTPS，须使用独立系统 CA/hostname client；当前 bridge 的 SPKI pin client 不作为平台信任链。工程契约约束逐登录撤销、绝对到期零延长、用途/受众防混用、未知结果不重放和持久提交后 ACK；Gateway 已接线挑战持久消费、中心事务、签发高水位及可靠控制投递。真实 bridge 端的耐久提交与实际模式启用仍受 A-04/A-05 门槛约束。见[阶段 B 安全边界和接口](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。真实原生网络、存储事务及全局宿主围栏的缺口见[阶段 A 证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)。下文仍描述当前已启用安全模型。
+平台 API 使用 Mac mini Tailnet Serve HTTPS，并以系统 CA 和主机名校验建立信任。独享业务直连使用独立的 bridge SPKI pin 和宿主实例证明。平台控制面约束逐登录撤销、绝对到期、用途与受众、原操作对账和提交后 ACK。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略），模式 `applied` 只有在本机 authority 一次 fsync 提交持久化中心签名提案后才 ACK；`/business-leases` 的结构化 `reason` 不区分未知宿主与缺成员。阶段 C 实现了消费端和本机围栏，生产模式、绑定及业务准入继续受 A-04/A-05 门控。下文的 host-local 安全模型适用于未配置平台的实例。见[阶段 B 安全边界](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 
 ## 身份与连接
 

@@ -22,6 +22,7 @@ import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_VERSION_FALLBACK } from "../version.ts";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
 import { TailnetCard } from "../ui/codex/TailnetCard.tsx";
+import { PlatformAccountCard } from "../ui/codex/PlatformAccountCard.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 
@@ -38,6 +39,8 @@ export function SettingsScreen() {
   const updateSupported = useAppStore((state) => state.updateSupported);
   const diagnostics = useAppStore((state) => state.deps.diagnostics);
   const tailnet = useAppStore((state) => state.deps.tailnet);
+  const platformAccount = useAppStore((state) => state.deps.platformAccount);
+  const platformBusiness = useAppStore((state) => state.deps.platformBusiness);
 
   const currentHost = hosts.find((row) => row.binding.hostId === currentHostId);
   const isOnline = phase.kind === "ready";
@@ -66,6 +69,7 @@ export function SettingsScreen() {
 
       <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 40 }}>
         <TailnetCard runtime={tailnet} />
+        {platformAccount && <PlatformAccountCard client={platformAccount} business={platformBusiness} />}
         {/* Computer Management Section */}
         <View style={{ gap: metrics.space.sm }}>
           <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>

@@ -12,8 +12,24 @@
 import { assertBusinessRoute } from "./business-route.ts";
 import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
+import type { KeyValueStore } from "../contracts/storage.ts";
 import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
 import type { TailnetRuntime } from "../contracts/tailnet.ts";
+import {
+  PLATFORM_DEFAULT_TIMEOUT_MS,
+  PlatformTransportError,
+  assertPlatformApiRequest,
+  createPlatformGeneration,
+  platformGenerationMatches,
+  resolvePlatformOrigin,
+} from "../contracts/platform-transport.ts";
+import type {
+  PlatformApiRequest,
+  PlatformApiResponse,
+  PlatformApiTransport,
+  PlatformTransportErrorCode,
+  PlatformTransportGeneration,
+} from "../contracts/platform-transport.ts";
 import {
   TlsPinMismatchError,
   TransportError,
@@ -31,8 +47,15 @@ import {
   isNativeModuleLinked,
   type DshMobileNativeModule,
   type NativeDeviceIdentity,
+  type NativePlatformFenceRecord,
+  type NativePlatformScopeRecord,
   type NativeSocketEvent,
 } from "../../modules/dsh-mobile-native/index.ts";
+import type {
+  PlatformInboxRecord,
+  PlatformNotificationNativeBridge,
+} from "./platform-notification-runtime.ts";
+import type { PlatformRuntimeFence, PlatformScope } from "../store/platform-scope.ts";
 
 // ---------------------------------------------------------------------------------------
 // Helpers
@@ -442,10 +465,245 @@ export function createNativeCrypto(): DeviceCrypto {
 }
 
 // ---------------------------------------------------------------------------------------
-// Diagnostics (not part of the contracts; used by bootstrap/dev screens)
+// Platform API transport + secure store (contracts/platform-transport.ts, phase C items 16-18)
 // ---------------------------------------------------------------------------------------
 
-export { isNativeModuleLinked };
+let nextPlatformRequestId = 1;
+
+const PLATFORM_TRANSPORT_ERROR_CODES: ReadonlySet<string> = new Set<PlatformTransportErrorCode>([
+  "origin-mismatch",
+  "insecure-transport",
+  "redirect",
+  "credential-leak",
+  "invalid-request",
+  "timeout",
+  "cancelled",
+  "network",
+  "response-too-large",
+  "generation-stale",
+]);
+
+function platformAborted(): PlatformTransportError {
+  return new PlatformTransportError("cancelled", "请求已取消");
+}
+
+/** Map a native rejection to the platform-transport contract error (stable codes, no key material). */
+function platformNativeError(error: unknown): Error {
+  if (error instanceof PlatformTransportError) return error;
+  const { code, message } = readNativeError(error);
+  const mapped: PlatformTransportErrorCode = PLATFORM_TRANSPORT_ERROR_CODES.has(code)
+    ? (code as PlatformTransportErrorCode)
+    : code === "ERR_INVALID_ARGUMENT"
+      ? "invalid-request"
+      : "network";
+  return new PlatformTransportError(mapped, message);
+}
+
+export interface NativePlatformTransportOptions {
+  /** Single configured Serve origin (`*.ts.net` FQDN), e.g. `https://gateway.tailnet.ts.net`. */
+  origin: string;
+  /** Stable per-boot identifier; also the generation boot id. */
+  bootId: string;
+}
+
+/**
+ * Android `PlatformApiTransport`: the App's independent system-CA HTTPS client over the embedded
+ * Tailnet (never the bridge SPKI pin, contract §8). The Kotlin layer enforces the single configured
+ * origin, "no redirects", header isolation and the boot/connection/task generation fence; this
+ * adapter mirrors the JS-owned generation triple into the native gate and maps native rejection
+ * codes to the contract error type. Pure policy is proven on a JVM; real Android CA/SNI/DNS is the
+ * A-04/device-pending boundary.
+ */
+export async function createNativePlatformTransport(options: NativePlatformTransportOptions): Promise<PlatformApiTransport> {
+  const nativeModule = getNativeModule();
+  const origin = resolvePlatformOrigin(options.origin, false).origin;
+  let generation: PlatformTransportGeneration = createPlatformGeneration(options.bootId, 0, 0);
+  // This also persists the native configured marker. Finish it before hydrating App credentials.
+  await nativeModule.platformTransportConfigure(origin, options.bootId);
+
+  return {
+    kind: "android",
+    origin,
+    authenticatedHttps: true,
+
+    setGeneration(next: PlatformTransportGeneration): void {
+      generation = next;
+      void nativeModule.platformTransportSetGeneration(next).catch(() => undefined);
+    },
+
+    currentGeneration(): PlatformTransportGeneration {
+      return generation;
+    },
+
+    async request(request: PlatformApiRequest): Promise<PlatformApiResponse> {
+      // Contract-level validation (single origin, no credential on trust paths, safe headers, body
+      // size) runs in JS too so both backends reject the same bad input before a byte is sent.
+      assertPlatformApiRequest(request, origin);
+      const signal = request.signal;
+      if (signal?.aborted) throw platformAborted();
+      if (!platformGenerationMatches(request.generation, generation)) {
+        throw new PlatformTransportError("generation-stale", "stale platform generation before send");
+      }
+      const adopted = await nativeModule.platformTransportSetGeneration(request.generation);
+      if (!platformGenerationMatches(request.generation, adopted)
+        || !platformGenerationMatches(request.generation, generation)) {
+        throw new PlatformTransportError("generation-stale", "stale platform generation before native send");
+      }
+      if (signal?.aborted) throw platformAborted();
+      const requestId = nextPlatformRequestId++;
+
+      let onAbort: (() => void) | undefined;
+      const aborted = new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+          // Bounded native tombstone: cancellation may beat request startup.
+          void nativeModule.platformTransportCancel(requestId).catch(() => undefined);
+          reject(platformAborted());
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+
+      try {
+        if (signal?.aborted) onAbort?.();
+        const responsePromise = nativeModule.platformRequest(
+          request.path,
+          request.method,
+          request.body ?? null,
+          request.credential === undefined ? null : request.credential.token,
+          request.headers ?? null,
+          { ...request.generation, requestId, timeoutMs: request.timeoutMs ?? PLATFORM_DEFAULT_TIMEOUT_MS }
+        );
+        const native = await Promise.race([responsePromise, aborted]);
+        if (signal?.aborted) throw platformAborted();
+        const generationAtSend = request.generation;
+        // A generation bump during the round trip means this response must not be committed.
+        if (!platformGenerationMatches(generationAtSend, generation)) {
+          throw new PlatformTransportError("generation-stale", "stale platform generation after send");
+        }
+        return {
+          origin: native.origin,
+          status: native.status,
+          body: native.body,
+          generation: {
+            bootId: generationAtSend.bootId,
+            connectionGeneration: native.connectionGeneration,
+            taskGeneration: generationAtSend.taskGeneration,
+          },
+        };
+      } catch (error) {
+        if (signal?.aborted) throw platformAborted();
+        throw platformNativeError(error);
+      } finally {
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}
+
+/**
+ * Android `PlatformSecureStore` as a `KeyValueStore`: Android Keystore AES-GCM + AtomicFile with a
+ * durable commit. A rejected write/delete surfaces as an error (never silently "succeeds"), which
+ * is what lets the account client keep a recoverable state instead of claiming a safe logout.
+ */
+export function createNativePlatformStore(): KeyValueStore {
+  const nativeModule = getNativeModule();
+  return {
+    get: (key: string): Promise<string | null> => nativeModule.platformSecureGet(key),
+    set: async (key: string, value: string): Promise<void> => {
+      await nativeModule.platformSecureSet(key, value);
+    },
+    delete: async (key: string): Promise<void> => {
+      await nativeModule.platformSecureDelete(key);
+    },
+    keys: (prefix?: string): Promise<string[]> => nativeModule.platformSecureKeys(prefix ?? ""),
+  };
+}
+
+/**
+ * Scope-record adapter used by the native notification bridge. `platformScopeKey` is canonical JSON
+ * of the scope, so the scopeKey-based runtime bridge round-trips back to the full scope record.
+ */
+function toNativePlatformScope(scope: PlatformScope): NativePlatformScopeRecord {
+  return {
+    accountId: scope.accountId,
+    hostId: scope.hostId,
+    registrationId: scope.registrationId,
+    bindingId: scope.bindingId,
+  };
+}
+
+function scopeFromScopeKey(scopeKey: string): PlatformScope {
+  let value: unknown;
+  try {
+    value = JSON.parse(scopeKey);
+  } catch {
+    throw new Error("invalid platform scope key");
+  }
+  if (typeof value !== "object" || value === null) throw new Error("invalid platform scope key");
+  const record = value as Record<string, unknown>;
+  const { accountId, hostId, registrationId, bindingId } = record;
+  if (
+    typeof accountId !== "string" ||
+    typeof hostId !== "string" ||
+    typeof registrationId !== "string" ||
+    typeof bindingId !== "string"
+  ) {
+    throw new Error("invalid platform scope key");
+  }
+  return { accountId, hostId, registrationId, bindingId } as PlatformScope;
+}
+
+function toNativePlatformFence(fence: PlatformRuntimeFence): NativePlatformFenceRecord {
+  return {
+    bootId: fence.bootId,
+    connectionGeneration: fence.connectionGeneration,
+    taskGeneration: fence.taskGeneration,
+  };
+}
+
+/**
+ * Adapts the native `DshMobileNative` platform-notification entrypoints to the scopeKey-based bridge
+ * that `createPlatformNotificationRuntime` expects. Android performs the ordered retirement in one
+ * call while holding the notification service lock. The following runtime steps are already complete
+ * once Android reports success.
+ */
+export function createNativePlatformNotificationBridge(): PlatformNotificationNativeBridge {
+  const nativeModule = getNativeModule();
+  return {
+    async listInbox(scopeKey: string): Promise<readonly PlatformInboxRecord[]> {
+      const records = await nativeModule.platformNotificationsInbox(toNativePlatformScope(scopeFromScopeKey(scopeKey)));
+      return records.map((record) => ({
+        recordId: record.recordId,
+        scopeKey: record.scopeKey,
+        kind: record.kind,
+        actionIds: record.actionIds,
+        createdAt: record.createdAt,
+        ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
+      }));
+    },
+    async record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void> {
+      await nativeModule.platformNotificationsRecord(toNativePlatformScope(scope), toNativePlatformFence(fence), {
+        recordId: record.recordId,
+        kind: record.kind,
+        actionIds: [...record.actionIds],
+        createdAt: record.createdAt,
+        ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
+      });
+    },
+    async markRetired(scopeKey: string, categories: readonly string[]): Promise<void> {
+      const result = await nativeModule.platformNotificationsRetireScope(
+        toNativePlatformScope(scopeFromScopeKey(scopeKey)),
+        [...categories],
+      );
+      if (!result.completed || !result.retired) throw new Error("Native platform notification retirement failed");
+    },
+    async cancelVisible(): Promise<void> {},
+    async clearRecords(): Promise<void> {},
+  };
+}
+
+// ---------------------------------------------------------------------------------------
+// Diagnostics (not part of the contracts; used by bootstrap/dev screens)
+// ---------------------------------------------------------------------------------------export { isNativeModuleLinked };
 
 /** Native identity storage mode when an identity exists, e.g. for a dev/status screen. */
 export async function getNativeIdentityStorageMode(): Promise<string | null> {

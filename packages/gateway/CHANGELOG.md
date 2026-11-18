@@ -4,7 +4,12 @@
 
 ## Unreleased
 
-### 阶段 B Gateway 平台控制面（整改待独立复核）
+### 阶段 C 独立复核整改（C-02/C-10）
+
+- 模式投递携带中心已签名的完整 `host-policy` 提案快照；宿主 ACK 确认的就是该冻结提案，中心持久化后才以确认结果应答。由于同一 `${hostId}:${policyRevision}` 不能以不同字节重签，取消了原 B-01 在 ACK 时重建合并快照的做法：与在途模式操作交叉的限制性控制改以各自更高的 `policyRevision` 投递，残留窗口内中心继续按实时登录撤销/成员/手机授权表拒绝新租约。逐项证据见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md#独立复核整改c-01c-10)。
+- `POST /api/v1/business-leases` 的成员与手机授权拒绝附带结构化 `reason`（`missing-member` / `missing-phone-grant`），未知宿主与缺成员返回相同原因以防枚举，其他路径与错误响应不扩张字段。
+
+### 阶段 B Gateway 平台控制面（已通过 2026-11-18 整改复核，保留首次不通过历史）
 
 - 修复在途模式 ACK 因后续注销或停用推进期望修订而阻塞逐主机 outbox 的问题。已确认策略仍受当前停用与撤销约束。管理控制 API 统一拒绝多余和只读的顶层字段。
 

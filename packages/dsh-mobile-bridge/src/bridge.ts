@@ -46,6 +46,7 @@ import { BridgeStore, identityFromStored, newStoreData, type StoreData } from ".
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { MobileTransport, type MobileConnection } from "./transport.ts";
+import { PlatformPlane } from "./platform-plane.ts";
 import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.ts";
 import type { ArchivedFilter, AttachmentKind, ImageMediaType, QueueItemAction, SendContentPart, SessionSettingsPatch } from "@dsh-mobile/protocol";
 
@@ -413,6 +414,7 @@ export class Bridge {
   private controls: ControlSettingsService | undefined;
   private commandCatalog: CommandCatalogService | undefined;
   private transport: MobileTransport | undefined;
+  private platformPlane: PlatformPlane | undefined;
   private admin: AdminServer | undefined;
   /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
   private adminToken = "";
@@ -753,6 +755,9 @@ export class Bridge {
     });
     this.pending = pending;
 
+    const platformPlane = await this.startPlatformPlane();
+    this.platformPlane = platformPlane;
+
     const transport = new MobileTransport(
       {
         store,
@@ -771,6 +776,21 @@ export class Bridge {
         adminPort,
         ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
         pairingHandler: (body, remoteIp) => this.handlePairClaim(body, remoteIp),
+        ...(platformPlane === undefined
+          ? {}
+          : {
+              platformTransport: {
+                origin: platformPlane.origin,
+                createSession: () => platformPlane.createHandshakeSession(),
+                admission: platformPlane.admission,
+              },
+            }),
+        platformRequired: this.config.platformOrigin !== undefined && this.config.platformId !== undefined,
+        // Business (mobile/v3) WS admission is gated on the *verified-provider*
+        // availability, not merely a running control loop: in production there is
+        // no verified provider, so `businessAvailable` is false and /mobile/v3 is
+        // refused at the upgrade. Legacy /mobile/v2 is unaffected when unconfigured.
+        isPlatformAvailable: () => platformPlane !== undefined && platformPlane.businessAvailable,
       },
       {
         onReady: (connection) => {
@@ -782,6 +802,14 @@ export class Bridge {
               (connection.bindingId ?? "?") +
               " transport=" +
               connection.transportKind,
+          );
+          pending?.sendSnapshotTo(connection);
+          this.deviceControl?.connect(this.deviceConnection(connection));
+        },
+        onPlatformReady: (connection, principal, context) => {
+          this.log(
+            "info",
+            "platform business authenticated: account=" + principal.accountId + " device=" + principal.deviceId + " mode=" + context.mode,
           );
           pending?.sendSnapshotTo(connection);
           this.deviceControl?.connect(this.deviceConnection(connection));
@@ -854,13 +882,15 @@ export class Bridge {
 
     this.startOwnerWithRetry();
 
-    this.log("info", "tailnet bridge ready: " + this.wsUrl + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
+    this.log("info", "tailnet bridge ready: " + (this.wsUrl || "(no business endpoint)") + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
     try {
       const pairingInfo = await this.issuePairing();
       this.log("info", "pairing code issued (not logged; open " + WEB_PAGES_PATH + "/pair in the DSH Web UI or GET /admin/pair/new on the admin port), expires " + new Date(pairingInfo.expiresAt).toISOString());
     } catch (error) {
       if (error instanceof BridgeError && error.code === "account/not-initialized") {
         this.log("info", "pairing stays closed until this instance owner is initialized from the local management page");
+      } else if (error instanceof BridgeError && error.code === "authority/unavailable") {
+        this.log("warn", "pairing disabled: " + error.message);
       } else {
         throw error;
       }
@@ -922,6 +952,12 @@ export class Bridge {
   private async issuePairing(ipOverride?: string): Promise<{ code: string; expiresAt: number; pairingUri: string; wsUrl: string }> {
     if (this.pairing === undefined) throw new BridgeError("internal/bridge-error", "pairing manager not ready");
     const wsUrl = this.wsUrl;
+    // In platform mode with no verified provider there is no acceptable business
+    // endpoint (transport advertises an empty wsUrl). Refuse to mint a pairing
+    // code/QR pointing at nothing rather than publish a dead legacy URL.
+    if (wsUrl === "") {
+      throw new BridgeError("authority/unavailable", "platform business endpoint unavailable: no verified provider");
+    }
     if (ipOverride && ipOverride !== new URL(wsUrl).hostname.replace(/^\[|\]$/g, "")) {
       throw new BridgeError("protocol/args-invalid", "pairing address must match the active tailnet listener");
     }
@@ -965,26 +1001,113 @@ export class Bridge {
     };
   }
 
+  /**
+   * Build and start the platform plane when a trusted Serve origin is
+   * configured. Trust bootstrap is best-effort: a network failure halts new
+   * platform authorization (the handshake then rejects with
+   * `authority/unavailable`) but never prevents the legacy mobile/v2 bridge
+   * from starting.
+   */
+  private async startPlatformPlane(): Promise<PlatformPlane | undefined> {
+    const origin = this.config.platformOrigin;
+    const platformId = this.config.platformId;
+    if (!origin || !platformId || !this.hostIdentity) return undefined;
+    const plane = new PlatformPlane({
+      hostId: this.hostId,
+      hostName: this.hostName,
+      hostIdentity: this.hostIdentity,
+      origin,
+      platformId,
+      dataDir: this.dataDir,
+      dshVersion: this.hostDescriptor.dshVersion,
+      bridgeVersion: BRIDGE_VERSION,
+      // NOTE: no `verifiedProvider` is wired here on purpose. There is no
+      // production source of verified grant-proof / host-metadata bindings, and
+      // the legacy pairing store (`store.current.devices`/`bindings`) is NOT
+      // acceptable platform trust. Absent a verified provider the plane resolves
+      // no binding and the mobile/v3 business path stays disabled (fail-closed),
+      // so `plane.businessAvailable` is false and mode changes are blocked.
+    });
+    try {
+      await plane.start();
+    } catch (error) {
+      this.log("warn", "platform plane start failed: " + (error instanceof Error ? error.message : String(error)));
+    }
+    if (this.config.platformControlEnabled !== false) {
+      plane.startControlLoop();
+      // Bounded keyset + trusted-time refresh so long-running planes do not rely on
+      // a single boot-time bootstrap. Each refresh is independently fail-closed
+      // (updateKeyset halts trust on a bad rotation; time falls back to untrusted).
+      plane.startRefreshLoop();
+    }
+    return plane;
+  }
+
   private async handleRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> {
     const id = frame.id;
     const store = this.store;
     if (store === undefined) return makeResError(id, new BridgeError("internal/bridge-error", "store not ready").toWire());
-    const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
-    if (!authorization.ok) {
-      // docs/shared/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
-      // Pending answers get the specific interaction/revoked code (§8.5 #5);
-      // every method then closes the still-open socket.
-      const isInteractionAnswer = frame.method === "approval/respond" || frame.method === "question/respond";
-      const failure = isInteractionAnswer && authorization.code === "auth/binding-revoked"
-        ? new BridgeError("interaction/revoked")
-        : new BridgeError(authorization.code);
-      setImmediate(() => {
-        const closeCode = authorization.code === "auth/binding-revoked"
-          ? 4001
-          : 4003;
-        connection.close(closeCode, authorization.code, true);
-      });
-      return makeResError(id, failure.toWire());
+    // Legacy pairing-store authorization applies ONLY to mobile/v2 connections.
+    // A mobile/v3 platform connection is authorized by its durable platform
+    // principal + admission gate below — never by the legacy devices/bindings.
+    let legacyAuthorization: { role: string; deviceId: string; certificateExpiresAt: number } | undefined;
+    if (!connection.platformMode) {
+      const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
+      if (!authorization.ok) {
+        // docs/shared/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
+        // Pending answers get the specific interaction/revoked code (§8.5 #5);
+        // every method then closes the still-open socket.
+        const isInteractionAnswer = frame.method === "approval/respond" || frame.method === "question/respond";
+        const failure = isInteractionAnswer && authorization.code === "auth/binding-revoked"
+          ? new BridgeError("interaction/revoked")
+          : new BridgeError(authorization.code);
+        setImmediate(() => {
+          const closeCode = authorization.code === "auth/binding-revoked"
+            ? 4001
+            : 4003;
+          connection.close(closeCode, authorization.code, true);
+        });
+        return makeResError(id, failure.toWire());
+      }
+      legacyAuthorization = {
+        role: authorization.binding.role,
+        deviceId: authorization.binding.deviceId,
+        certificateExpiresAt: authorization.binding.certificateExpiresAt,
+      };
+    }
+    // Branch-level role/device/certificate checks below work for both transports:
+    // a v3 platform connection is an exclusive owner (operator-equivalent) whose
+    // device identity is already the verified principal, and whose binding is
+    // authorized by the admission gate rather than a legacy certificate.
+    const effectiveRole = connection.platformMode ? "operator" : legacyAuthorization!.role;
+    const effectiveDeviceId = connection.platformMode ? connection.deviceId : legacyAuthorization!.deviceId;
+    const effectiveCertExpiry = connection.platformMode ? Number.POSITIVE_INFINITY : legacyAuthorization!.certificateExpiresAt;
+    // Platform business connections run every request through the durable
+    // admission gate: a principal that is not the current confirmed exclusive
+    // owner (or whose policy/lease/login is no longer valid) is refused before
+    // any business branch runs. Admin never gets an implicit business pass.
+    // Fail-closed: a platform/v3 connection with no verified principal, or a
+    // plane that is not healthy/trusted, is denied rather than skipped.
+    if (connection.platformMode) {
+      if (connection.platformPrincipal === undefined) {
+        return makeResError(id, new BridgeError("protocol/not-authenticated", "platform principal required").toWire());
+      }
+      if (this.platformPlane === undefined) {
+        return makeResError(id, new BridgeError("auth/role-forbidden", "platform admission denied: authority/unavailable").toWire());
+      }
+      // C-01: every request re-runs the FULL connection authorization — current
+      // platform binding, binding certificate, lease and login-absolute deadlines
+      // against trusted time, then the durable principal/policy/revocation
+      // recheck. A merely-"accepted" connection therefore cannot keep acting on
+      // stale authority after a supersede/revoke/re-bind/expiry.
+      const authorization = connection.platformAuthorization;
+      if (authorization === undefined) {
+        return makeResError(id, new BridgeError("protocol/not-authenticated", "platform authorization required").toWire());
+      }
+      const decision = this.platformPlane.admission.recheckConnection(authorization);
+      if (!decision.admit) {
+        return makeResError(id, new BridgeError("auth/role-forbidden", "platform admission denied: " + decision.code).toWire());
+      }
     }
     try {
       const args = frame.args;
@@ -1039,9 +1162,9 @@ export class Bridge {
           return makeResOk(id, value);
         }
         case "notification/subscribe": {
-          if (authorization.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
-          if (authorization.binding.deviceId !== connection.deviceId) throw new BridgeError("auth/unknown-binding");
-          if (authorization.binding.certificateExpiresAt <= Date.now()) throw new BridgeError("auth/certificate-expired");
+          if (effectiveRole !== "operator") throw new BridgeError("auth/role-forbidden");
+          if (effectiveDeviceId !== connection.deviceId) throw new BridgeError("auth/unknown-binding");
+          if (effectiveCertExpiry <= Date.now()) throw new BridgeError("auth/certificate-expired");
           if (!this.notifications || !connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_SUBSCRIBE)) throw new BridgeError("protocol/unknown-method");
           return makeResOk(id, this.notifications.subscribe(connection, parseNotificationSubscribeArgs(args)));
         }
@@ -1200,7 +1323,7 @@ export class Bridge {
         case "session/goal/get":
           return makeResOk(id, await this.goals.get({ sessionId: requireString(args, "sessionId") }));
         case "session/goal/update":
-          if (authorization.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
+          if (effectiveRole !== "operator") throw new BridgeError("auth/role-forbidden");
           return makeResOk(id, await this.goals.update(parseSessionGoalUpdateArgs(args)));
         case "session/queue/update": {
           const action = parseQueueAction(args);
@@ -1882,6 +2005,17 @@ export class Bridge {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    // C-03 lifecycle: (1) stop admission FIRST — from this instant no new
+    // platform business may start and every publication fence denies, so a
+    // deferred callback/stream cannot publish after the host starts closing.
+    try {
+      this.platformPlane?.admission.stopAdmission();
+    } catch {
+      // A failed gate stop must not block the rest of shutdown; the gate is
+      // fail-closed anyway once `stopped` is set on the connection.
+    }
+    // (2) drain: dispose every producer/queue before the durable authority is
+    // drained, so no in-flight producer can enqueue new work.
     this.pluginInteractions.dispose();
     if (this.ownerRetryTimer !== undefined) clearTimeout(this.ownerRetryTimer);
     if (this.maintenanceTimer !== undefined) clearInterval(this.maintenanceTimer);
@@ -1901,6 +2035,11 @@ export class Bridge {
     this.pending?.dispose();
     this.sessions?.dispose();
     await this.owner?.stop().catch(() => undefined);
+    // (3) flush/drain the platform plane: an in-flight durable commit/ACK round
+    // finishes and the authority file is fsynced per commit (nothing buffered),
+    // then (4) the listeners/transport are closed last.
+    await this.platformPlane?.stop().catch(() => undefined);
+    this.platformPlane = undefined;
     await this.transport?.stop().catch(() => undefined);
     await this.admin?.stop().catch(() => undefined);
     this.attachments?.dispose();

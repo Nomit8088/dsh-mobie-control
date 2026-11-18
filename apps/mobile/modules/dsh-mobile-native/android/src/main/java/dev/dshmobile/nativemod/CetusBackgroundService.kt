@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -43,6 +44,12 @@ class CetusBackgroundService : Service() {
     val requestId = intent?.getStringExtra("requestId")
     val names = intent?.getStringArrayListExtra("hostNames") ?: arrayListOf()
     generation = intent?.getLongExtra("generation", -1L) ?: -1L
+    if (!passesPlatformFence(intent)) {
+      // Stale / retired / other-account headless start must not bring up business,
+      // read current credentials, or run the old action. Fail closed.
+      requestId?.let { requests.remove(it)?.invoke(Result.success(mapOf("enabled" to false, "running" to false))) }
+      return START_NOT_STICKY
+    }
     if (!desiredEnabled || generation != desiredGeneration.get()) {
       requestId?.let { requests.remove(it)?.invoke(Result.success(mapOf("enabled" to false, "running" to false))) }
       if (!desiredEnabled) stopSelfResult(startId)
@@ -75,6 +82,48 @@ class CetusBackgroundService : Service() {
       stopSelfResult(startId)
     }
     return START_NOT_STICKY
+  }
+
+  /**
+   * Cold-start / headless fence. Fails closed for a configured install and preserves
+   * exact legacy behaviour only for a genuinely unconfigured one:
+   *
+   *  - UNCONFIGURED (never had a platform scope): proceed, as before.
+   *  - CONFIGURED but the intent carries NO platform scope/fence extra: this is a stale
+   *    / untagged task, so FENCE — do not launch, do not read current credentials.
+   *  - CONFIGURED + extras: compare against the DURABLE active binding and require that
+   *    binding to have been written on the CURRENT device boot (device-derived boot
+   *    signature), so the "current boot" is never taken from the intent itself.
+   *  - UNREADABLE / FUTURE durable state: FENCE (never fall back to legacy).
+   */
+  private fun passesPlatformFence(intent: Intent?): Boolean {
+    val inbox = PlatformNotificationInbox.get(this)
+    val marker = when (inbox.profileMarker()) {
+      PlatformNotificationInbox.ProfileMarker.UNCONFIGURED -> PlatformHeadlessFence.ConfigMarker.UNCONFIGURED
+      PlatformNotificationInbox.ProfileMarker.UNREADABLE -> PlatformHeadlessFence.ConfigMarker.UNREADABLE
+      PlatformNotificationInbox.ProfileMarker.FUTURE -> PlatformHeadlessFence.ConfigMarker.FUTURE
+      PlatformNotificationInbox.ProfileMarker.CONFIGURED -> PlatformHeadlessFence.ConfigMarker.CONFIGURED
+    }
+    val scopeJson = intent?.getStringExtra("platformScopeJson")
+    val fenceJson = intent?.getStringExtra("platformFenceJson")
+    val scope = scopeJson?.let { runCatching { PlatformNotificationInbox.scopeFromJson(JSONObject(it)) }.getOrNull() }
+    val fence = fenceJson?.let { runCatching { PlatformNotificationInbox.fenceFromJson(JSONObject(it)) }.getOrNull() }
+    val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+    val decision = PlatformHeadlessFence.decideServiceStart(
+      PlatformHeadlessFence.ServiceStart(
+        marker = marker,
+        bindingFreshThisBoot = inbox.isActiveBindingFresh(),
+        incomingScope = scope,
+        incomingFence = fence,
+        activeScope = inbox.activeScope(),
+        activeFence = inbox.activeFence(),
+        retiredScopeKeys = inbox.retiredScopeKeys(),
+        credentialsAvailable = true,
+        deviceLocked = keyguard?.isKeyguardLocked == true,
+        actionRequiresUserPresence = false,
+      ),
+    )
+    return !decision.fenced
   }
 
   override fun onDestroy() {
@@ -114,6 +163,22 @@ class CetusBackgroundService : Service() {
       try {
         val intent = Intent(context, CetusBackgroundService::class.java)
           .putExtra("requestId", id).putExtra("generation", requestGeneration).putStringArrayListExtra("hostNames", ArrayList(names.take(32).map { it.take(128) }))
+        // Auto-attach the CURRENT durable binding so a user-initiated start on a
+        // configured install is not mistaken for a stale untagged task. Unconfigured
+        // installs have no active scope, so they keep the legacy no-extra path.
+        val inbox = PlatformNotificationInbox.get(context)
+        val activeScope = inbox.activeScope()
+        val activeFence = inbox.activeFence()
+        if (activeScope != null && activeFence != null) {
+          intent.putExtra("platformScopeJson", PlatformNotificationInbox.scopeToJson(activeScope).toString())
+          intent.putExtra("platformFenceJson", PlatformNotificationInbox.fenceToJson(activeFence).toString())
+        }
+        // Durable marker + freshness so the JS headless task can run the SAME fail-closed
+        // decision (decideHeadlessStartFromTaskData) even though it cannot read the inbox.
+        val marker = inbox.profileMarker()
+        intent.putExtra("platformMarker", marker.name)
+        intent.putExtra("platformConfigured", if (marker == PlatformNotificationInbox.ProfileMarker.UNCONFIGURED) "0" else "1")
+        intent.putExtra("platformBindingFresh", if (inbox.isActiveBindingFresh()) "1" else "0")
         if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
         Handler(Looper.getMainLooper()).postDelayed({
           requests.remove(id)?.invoke(Result.failure(IllegalStateException("Background service start timed out")))

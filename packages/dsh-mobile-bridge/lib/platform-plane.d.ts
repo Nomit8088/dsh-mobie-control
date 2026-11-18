@@ -1,0 +1,187 @@
+/**
+ * Bridge platform plane: wires the five consumer modules (trust, authority,
+ * control, handshake, admission) into a single object the Bridge starts when a
+ * trusted platform origin is configured.
+ *
+ * Responsibilities kept here (and nowhere else):
+ *   - Bootstrap trust from the *configured HTTPS origin only* (never a lease
+ *     kid or arbitrary URL), then load the durable authority file.
+ *   - Provide a trusted-time provider derived from a persisted anchor; refresh
+ *     it online via `POST /api/v1/trust/time`.
+ *   - Own the poll → durable-commit → ACK control loop.
+ *   - Hand the transport a handshake-session factory and an admission gate.
+ *
+ * This object is deliberately side-effect light so it can be exercised in
+ * isolation against a real in-process gateway control plane.
+ */
+import { type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import { AuthorityStore } from "./platform-authority.ts";
+import { PlatformTrustStore } from "./platform-trust.ts";
+import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
+import { PlatformAdmissionGate } from "./platform-admission.ts";
+import { PlatformHandshakeSession, type LocalBinding } from "./platform-handshake.ts";
+import { type PlatformHttpTransport } from "./platform-http.ts";
+export interface PlatformClockSample {
+    bootId: string;
+    monotonicMs: number;
+    wallClockMs: number;
+}
+export interface PlatformPlaneOptions {
+    hostId: string;
+    hostName: string;
+    hostIdentity: {
+        publicKey: Uint8Array;
+        privateKey: Uint8Array;
+    };
+    origin: string;
+    platformId: string;
+    dataDir: string;
+    /**
+     * OPTIONAL, and only ever supplied by an out-of-band, test-only fixture.
+     * Production MUST NOT set this: there is no CLI/config path to it, and the
+     * legacy pairing store (`store.current.devices`/`bindings`) is NOT an
+     * acceptable source. When absent, no platform-scoped binding can be resolved,
+     * so `createHandshakeSession()` disallows every mobile/v3 offer — the fail-
+     * closed default for an unproven (A-05) provider.
+     */
+    verifiedProvider?: PlatformVerifiedProvider;
+    dshVersion: string;
+    bridgeVersion: string;
+    /** Injected for tests; defaults to a real node HTTPS transport to `origin`. */
+    transport?: PlatformHttpTransport;
+    /** Injected for tests; defaults to a wall+monotonic sample with a stable boot id. */
+    clock?: () => PlatformClockSample;
+    verify?: PlatformVerify;
+    now?: () => number;
+}
+/**
+ * Explicit, test-only evidence that a *verified* durable provider (A-05) exists
+ * AND a platform-scoped binding can be resolved from grant proof / host
+ * metadata — never from the legacy pairing store. Only an isolated test may
+ * construct this; there is no production wiring for it.
+ */
+export interface PlatformVerifiedProvider {
+    readonly kind: "test-only-verified-provider";
+    /** Platform-scoped binding from verified platform evidence (NOT legacy store). */
+    resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
+}
+export interface PlatformPlaneDurabilityReport {
+    authority: AuthorityStore["durability"];
+    trust: AuthorityStore["durability"];
+}
+/**
+ * The Bridge-facing platform runtime. Construct, then `start()`.
+ */
+export declare class PlatformPlane {
+    readonly trust: PlatformTrustStore;
+    readonly authority: AuthorityStore;
+    readonly control: PlatformControlClient;
+    readonly admission: PlatformAdmissionGate;
+    readonly origin: string;
+    readonly platformId: string;
+    private readonly hostId;
+    private readonly hostName;
+    private readonly dshVersion;
+    private readonly bridgeVersion;
+    private readonly origin_;
+    private readonly transport;
+    private readonly hostSigner;
+    private readonly verifiedProvider;
+    private readonly verify;
+    private readonly clock;
+    private readonly now;
+    private bootSample;
+    private controlTimer;
+    private refreshTimer;
+    private polling;
+    private refreshing;
+    private stopped;
+    /** In-flight platform work (poll round / refresh round) tracked for the stop drain. */
+    private busy;
+    private idleWaiters;
+    /** True only after `start()` fully succeeded; fail-closed until then. */
+    private healthy;
+    constructor(options: PlatformPlaneOptions);
+    /** Load durable state and, on first boot, bootstrap trust from the origin. */
+    start(options?: {
+        registerHost?: boolean;
+    }): Promise<void>;
+    /**
+     * Whether the *control loop machinery* is usable: trust chain loaded/healthy
+     * and durable authority loaded. This does NOT mean A-05 is satisfied — it only
+     * means the poll loop can run. Never treat it as authorization.
+     */
+    get available(): boolean;
+    /**
+     * Whether business admission may be granted. Requires BOTH the control
+     * machinery to be healthy AND an explicit test-only verified durable provider.
+     * In production there is no such provider, so this is always `false` — the
+     * mobile/v3 business path stays disabled until A-05 is genuinely verified.
+     */
+    get businessAvailable(): boolean;
+    private bootstrapKeyset;
+    /** Perform an online signed-time exchange and persist the resulting anchor. */
+    refreshTime(): Promise<PlatformTime>;
+    registerHost(): Promise<{
+        approval: string;
+        hostId: string;
+    }>;
+    /** The trusted-time value used by every decision at call time. */
+    time(): PlatformTime;
+    /**
+     * Platform-scoped binding resolution — the ONLY binding source for mobile/v3
+     * (handshake AND live re-authorization). Absent an explicit verified provider
+     * this resolves nothing, so a legacy `store.devices`/`bindings` entry can never
+     * become platform trust.
+     */
+    private resolvePlatformBinding;
+    /** A fresh handshake session for one mobile/v3 connection. */
+    createHandshakeSession(): PlatformHandshakeSession;
+    /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */
+    pollOnce(waitMs?: number): Promise<WireControlPoll>;
+    /** Track an in-flight platform round so `stop()` can drain it. */
+    private track;
+    /** Bounded wait until every tracked platform round finished. */
+    drain(): Promise<void>;
+    /**
+     * Runtime control loop: a bounded long-poll against the real B route
+     * (`GET /api/v1/bridge/control` with `waitMs <= 25_000`) instead of a tight
+     * interval that re-polls with `waitMs: 0`. Each iteration long-polls for a
+     * delivery (or the wait ceiling), applies/ACKs it, then immediately re-polls;
+     * the loop is single-flight and stops on `stop()`.
+     */
+    startControlLoop(options?: {
+        waitMs?: number;
+    }): void;
+    /**
+     * Bounded periodic refresh of the signing keyset and the trusted-time anchor.
+     *
+     * Both are time-limited: the trusted time anchor goes stale within the
+     * protocol round-trip bound, and the keyset is rotated on a schedule with a
+     * pre-publish window. Without a refresh loop the bridge can only authorize
+     * offline for as long as the last anchor stays inside its window. This loop is
+     * deliberately bounded (fixed base interval + bounded jitter, unref'd timer,
+     * cleared on stop) and never throws out of the timer — a failed round simply
+     * leaves `time()` untrusted / trust halted so admission fails closed.
+     */
+    startRefreshLoop(options?: {
+        intervalMs?: number;
+        jitterMs?: number;
+    }): void;
+    private refreshOnce;
+    /**
+     * Fetch the latest keyset and, when it advanced, apply it through
+     * `updateKeyset` (old key signs the new set, monotonic version). A same-or-older
+     * version is a no-op — never a downgrade. A rotation conflict halts trust
+     * inside the trust store (fail closed) rather than silently accepting.
+     */
+    refreshKeyset(): Promise<void>;
+    /**
+     * Host-wide stop with the C-03 ordering: stop admission → stop scheduling new
+     * rounds → drain the in-flight round (one durable commit/ACK finishes; the
+     * authority file is fsynced per commit, so nothing needs a separate flush) →
+     * return so the caller can close the listeners/transport last.
+     */
+    stop(): Promise<void>;
+    durabilityReport(): PlatformPlaneDurabilityReport;
+}

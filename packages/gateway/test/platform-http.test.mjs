@@ -322,6 +322,44 @@ test('App refresh rotates once for concurrent retries and recovers a committed r
   assert.equal(next.principal.absoluteExpiresAt, login.principal.absoluteExpiresAt);
 });
 
+test('without a verified host capability, Gateway records initial exclusive as blocked and never delivers it', async t => {
+  const env = await setup(t);
+  const { call } = env;
+  await activate(call, env.bootstrap().token);
+  const web = await webLogin(call);
+  const { accountId } = web.principal.account;
+  const bridge = identityKey();
+  const registration = await prepareProof(call, { path: '/api/v1/bridge/registrations', key: bridge,
+    identity: { hostId, publicKey: bridge.raw },
+    body: { hostId, publicKey: bridge.raw, displayName: 'Approved host', description: 'Isolated HTTP test',
+      osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' } });
+  assert.equal(expectJson(await registration.send(), 202).approval, 'pending');
+
+  const submit = (input) => post(call, '/api/v1/admin/control-operations', input, web.headers);
+  const approval = await submit({ operationId: operationId(), type: 'instance.approval.set', expectedRevision: 0,
+    payload: { hostId, approved: true } });
+  assert.equal(expectJson(approval, 200).status, 'applied');
+  const intent = { operationId: operationId(), type: 'instance.mode.set', expectedRevision: 1,
+    payload: { hostId, mode: 'exclusive', exclusiveOwnerAccountId: accountId } };
+  const blocked = expectJson(await submit(intent), 200);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.error, 'instance/mode-blocked');
+  assert.equal(blocked.resultRevision, null);
+
+  await env.restart();
+  assert.deepEqual(expectJson(await submit(intent), 200), blocked);
+  const [instance] = expectJson(await call('/api/v1/admin/instances', { headers: web.headers }), 200);
+  assert.equal(instance.approval, 'approved');
+  assert.equal(instance.mode, null);
+  assert.equal(instance.exclusiveOwnerAccountId, null);
+  assert.equal(instance.appliedRevision, 0);
+  const poll = await prepareProof(call, { method: 'GET', path: '/api/v1/bridge/control', key: bridge,
+    identity: { hostId }, body: { afterCursor: 0, reconcileOperationIds: [intent.operationId], waitMs: 0 } });
+  const result = expectJson(await poll.send(), 200);
+  assert.equal(result.controlCursor, 0);
+  assert.deepEqual(result.deliveries, []);
+});
+
 test('approved fixture host applies signed control and a phone lease and receives a signed login revocation', async t => {
   const bridge = identityKey();
   const pin = { hostId, publicKey: bridge.raw };
@@ -389,8 +427,8 @@ test('approved fixture host applies signed control and a phone lease and receive
     assert.equal(result.operation.resultRevision, delivery.desiredRevision);
     return result.delivery.snapshot;
   };
-  const leaseProof = token => prepareProof(call, { path: '/api/v1/business-leases', key: phone, token,
-    identity: { deviceId, hostId, registrationId }, body: { hostId, registrationId } });
+  const leaseProof = (token, targetHost = hostId) => prepareProof(call, { path: '/api/v1/business-leases', key: phone, token,
+    identity: { deviceId, hostId: targetHost, registrationId }, body: { hostId: targetHost, registrationId } });
 
   const mode = await submit('instance.mode.set', { hostId, mode: 'exclusive', exclusiveOwnerAccountId: accountId }, 1);
   assert.equal(mode.status, 'pending_sync');
@@ -399,7 +437,13 @@ test('approved fixture host applies signed control and a phone lease and receive
   expectError(await bridgeProof.send({ payload: { afterCursor: 0, reconcileOperationIds: [], waitMs: 1 } }), 401, 'auth/invalid');
   const [modeDelivery] = expectJson(await bridgeProof.send(), 200).deliveries;
   expectError(await bridgeProof.send(), 401, 'auth/replay');
-  assert.equal(modeDelivery.snapshot, null);
+  // The delivery carries the exact signed proposal the host must durably commit before it
+  // ACKs, so the ACK can never confirm bytes the host does not already hold.
+  const proposed = verifyEnvelope(modeDelivery.snapshot, 'host-policy');
+  assert.equal(proposed.policyRevision, modeDelivery.desiredRevision);
+  assert.equal(proposed.mode, 'exclusive');
+  assert.equal(proposed.exclusiveOwnerAccountId, accountId);
+  assert.deepEqual(proposed.members, []);
   const modeEnvelope = await acknowledge(modeDelivery, mode);
   await env.restart();
   const reconciled = expectJson(await (await poll(modeDelivery.cursor, [mode.operationId])).send(), 200).reconciliation;
@@ -416,12 +460,17 @@ test('approved fixture host applies signed control and a phone lease and receive
   assert.equal(appliedHost.appliedRevision, modeDelivery.desiredRevision);
   expectError(await (await leaseProof(login.accessToken)).send(), 403, 'device/not-approved');
 
+  await submit('registration.approval.set', { registrationId, approved: true }, 0, 200);
+  const missingMember = { error: 'permission/denied', reason: 'missing-member' };
+  assert.deepEqual(expectJson(await (await leaseProof(login.accessToken)).send(), 403), missingMember);
+  assert.deepEqual(expectJson(await (await leaseProof(login.accessToken, `h_${'f'.repeat(32)}`)).send(), 403), missingMember);
   const member = await submit('instance.member.set', { hostId, accountId, status: 'enabled' }, 2);
   const [memberDelivery] = expectJson(await (await poll(modeDelivery.cursor)).send(), 200).deliveries;
   const memberSnapshot = verifyEnvelope(await acknowledge(memberDelivery, member), 'host-policy');
   assert.equal(memberSnapshot.mode, 'exclusive');
   assert.equal(memberSnapshot.exclusiveOwnerAccountId, accountId);
-  await submit('registration.approval.set', { registrationId, approved: true }, 0, 200);
+  assert.deepEqual(expectJson(await (await leaseProof(login.accessToken)).send(), 403),
+    { error: 'permission/denied', reason: 'missing-phone-grant' });
   const grant = await submit('instance.phone-grant.set', { hostId, accountId, registrationId, deviceId, status: 'enabled' }, 3);
   const [grantDelivery] = expectJson(await (await poll(memberDelivery.cursor)).send(), 200).deliveries;
   expectError(await (await leaseProof(login.accessToken)).send(), 403, 'permission/denied');
@@ -481,7 +530,10 @@ test('approved fixture host applies signed control and a phone lease and receive
   const switched = verifyEnvelope(await acknowledge(switchDelivery, switching), 'host-policy');
   assert.equal(switched.mode, 'shared');
   assert.equal(switched.exclusiveOwnerAccountId, null);
-  assert.ok(switched.revokedLoginSessions.some(r => r.loginSessionId === modeRaceLease.loginSessionId));
+  assert.ok(switched.revokedLoginSessions.some(r => r.loginSessionId === login.principal.loginSessionId));
+  // The confirmed bytes are exactly the signed switch proposal; the logout that raced the
+  // ACK keeps its own standalone revocation delivery at the next cursor.
+  assert.ok(!switched.revokedLoginSessions.some(r => r.loginSessionId === modeRaceLease.loginSessionId));
   const [nextRevocation] = expectJson(await (await poll(switchDelivery.cursor)).send(), 200).deliveries;
   assert.equal(nextRevocation.cursor, switchDelivery.cursor + 1);
   assert.equal(verifyEnvelope(nextRevocation.revocation, 'login-revocation').loginSessionId, modeRaceLease.loginSessionId);

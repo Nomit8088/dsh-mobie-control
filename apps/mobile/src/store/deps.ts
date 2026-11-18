@@ -25,6 +25,9 @@ import type { ModelConfig, ModelSettings } from "../agent/models.ts";
 import type { AgentEvent, AgentResult, ModelTurnRequest } from "../agent/loop.ts";
 import type { AssistantConversation } from "../agent/conversation.ts";
 import type { ChatDraftStore } from "./chat-drafts.ts";
+import type { PlatformAccountClient } from "../agent/platform-account.ts";
+import type { PlatformBusinessStore } from "./platform-business.ts";
+import type { PlatformNotificationRuntime } from "../native/platform-notification-runtime.ts";
 import type { ConversationExportRuntime } from "../contracts/conversation-export.ts";
 import type { SpeechInput } from "../contracts/speech.ts";
 import type { TailnetRuntime } from "../contracts/tailnet.ts";
@@ -109,6 +112,21 @@ export interface AppDependencies {
   pluginClipboard?: PluginClipboard;
   /** App-local network node; network login never establishes bridge authority. */
   tailnet?: TailnetRuntime;
+  /**
+   * App-owned platform account (phase C items 16-18): independent platform network/account
+   * login, phone registration, instance authorization and business-lease direct-connect
+   * bootstrap over a single configured Serve origin. Absent when no platform origin is
+   * configured (or in unit tests that do not exercise it). This is a SEPARATE account from the
+   * DeepSeek assistant OAuth exposed via `localAssistant` — never conflate the two.
+   */
+  platformAccount?: PlatformAccountClient;
+  /** Settings-launched business state backed exclusively by a fresh accepted platform connection. */
+  platformBusiness?: PlatformBusinessStore;
+  /**
+   * Platform-scoped notification runtime (item 19). Present only when the platform account is wired;
+   * its durable retirement is driven by the account client's `onScopeRetired` hook on logout/switch.
+   */
+  platformNotifications?: PlatformNotificationRuntime;
   /**
    * Fan-out registration for ClientEvents (bootstrap provides it so the UI
    * store, the self-test harness and diagnostics can all observe frames).

@@ -51,6 +51,10 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 数据目录含设备绑定和主机身份/TLS 材料，应随主机身份一并保护及备份；独立测试使用独立 `DSH_HOME`。更换身份或证书可能需要手机重新配对或更新 pin。
 
+## 平台控制消费端（待启用）
+
+`platformOrigin` 和 `platformId` 配置指向同一个受信 Serve 平台。`platformControlEnabled` 控制是否运行平台控制轮询。配置本身不授予权限。平台业务使用独立授权数据和精确的 `/mobile/v3` 入口，现有本地绑定不参与平台授权。生产初始独享和业务准入须取得同一历史持久域的完整库存、全写者协调和耐久提交证据。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略）；模式 `applied` 只有在本机 authority 已 fsync 持久化中心签名的完整提案后才 ACK，与在途模式交叉的限制性控制以下一个更高修订收敛。参见[阶段 C 交接](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)和[实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
 ## Tailscale 接入与现场验收
 
 当前业务仅 `mobile/v2` / `tailnet` / `host-local`，不保留 LAN、公网 Gateway 中继或 E2EE。电脑使用官方 Tailscale，手机使用 Cetus 内嵌用户态节点；网络登录不代替 bridge 本地配对。地址与签名规则见[协议](../shared/protocol.md)。配套 App 0.6.5 / vc18 已发布到更新通道；本轮未重载真实宿主、未替换运行中 bridge，也未进行真实节点/双手机验收。

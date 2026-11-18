@@ -27,7 +27,7 @@
 
 ## 相关规划
 
-- 统一管理平台按契约与宿主验证、控制面、独享、共享、管理与版本五阶段推进。阶段 B 工作项 7–13 涵盖中心账号、登记审核、授权、租约与逐登录撤销、控制账本和 ACK。[首次独立验收](plans/unified-platform-user-permissions/phase-b-review.md)因 B-01、B-02 判定不通过，实施整改后待独立复核。真实 Android/Serve 与完整宿主能力继续受 A-04/A-05 约束，阶段 C–E 尚未实施。详见[平台设计](plans/unified-platform-user-permissions.md)和[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)。
+- 统一管理平台按契约与宿主验证、控制面、独享、共享、管理与版本五阶段推进。阶段 B 中心控制面已通过独立整改复核。阶段 C 消费端已有隔离实现，首次独立验收不通过。生产启用依赖工程整改、真实 Android/Serve 和完整宿主能力（A-04/A-05）。参见[平台设计](plans/unified-platform-user-permissions.md)、[阶段 B 复核](plans/unified-platform-user-permissions/phase-b-review.md)、[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)、[阶段 C 实施证据](plans/unified-platform-user-permissions/phase-c-evidence.md)及[阶段 C 独立验收](plans/unified-platform-user-permissions/phase-c-review.md)。
 - [Tailscale 多设备、账号隔离与 OpenFilm 扩展](../bridge/plans/tailscale-multi-device-isolation.md)：保留单 APK、Tailnet 直连及后续 NAS/OpenFilm 规划；其中旧单 owner、独立 OS 实例和 Gateway 永久仅分发等未来边界由统一管理平台设计替代。
 
 ## 模块边界与验收

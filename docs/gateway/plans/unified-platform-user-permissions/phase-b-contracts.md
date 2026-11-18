@@ -1,6 +1,6 @@
 # 阶段 B Gateway HTTP 与存储交接
 
-状态：待独立验收。本文补充 Gateway 的 HTTP 载体、存储与启动边界。共享实体、签名对象及校验继续以[阶段 A 工程契约](phase-a-contracts.md)和[协议源码](../../../../packages/mobile-protocol/src/platform.ts)为准。启动命令见[网关运维](../../operations.md)。
+状态：阶段 B 控制面经 2026-11-18 整改复核通过，见[复核第 8 节](phase-b-review.md#8-整改独立复核2026-11-18)。本文补充 Gateway 的 HTTP 载体、存储与启动边界。共享实体、签名对象及校验继续以[阶段 A 工程契约](phase-a-contracts.md)和[协议源码](../../../../packages/mobile-protocol/src/platform.ts)为准。启动命令见[网关运维](../../operations.md)。
 
 ## 连接与编码
 

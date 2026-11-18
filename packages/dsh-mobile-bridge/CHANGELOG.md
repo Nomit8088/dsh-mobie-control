@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 按阶段 C 独立复核完成 bridge 侧 C-01/C-02/C-03/C-04/C-05 整改：v3 已接受连接改为逐请求重验完整授权（binding/吊销、证书截止、租约与登录绝对期限、当前策略），握手线协议双向严格 canonical 并在 hello 时重新解析当前 binding；`applied` ACK 前先以一次本机 authority 提交（fsync）持久化完整 mode/owner/策略，ACK 丢失按原 `operationId` 对账；关停顺序统一为 stop admission → drain → flush/close；验签成功后先持久化每钥签名寿命高水位，keyset 轮换只接受连续版本；无已验证宿主 provider 时生产模式提交与 v3 业务保持关闭。见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
+- 增加平台信任、本机控制状态、按原操作查询和 `mobile/v3` 独享准入的隔离实现。生产初始模式提交和业务准入等待实际宿主持久能力。见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
 - 本机管理页 `POST /admin/account/initialize` 与 `/mobile-bridge/account/initialize` 在确认 hostId 后创建实例 owner。未初始化时配对页返回 409 并展示确认表单，不签发配对码。
 - 实例 owner 改为本地管理页确认后才签发配对码。store schema 3 把账号和策略版本冻结在配对码与绑定上；v1/v2 不再原位清空后继续使用，读取时返回 `account/schema-upgrade-required`，需要新的数据目录和重新配对。hello 必须接受 `account/context/v1`，`hello_ok` 下发只读账号上下文。断连会中止该连接上尚未登记完成的会话跟随。
 - Bridge 切换到纯 Tailscale 虚拟内网：仅监听具体的本机 Tailscale IP，未找到地址或配置为 LAN/公网/通配地址时启动失败，不回退其他网络。二维码与配对响应只发布实际监听的 `wss://…/mobile/v2`，签名与二维码采用 v2 契约。

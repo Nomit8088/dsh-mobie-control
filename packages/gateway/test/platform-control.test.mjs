@@ -68,7 +68,11 @@ function setup(t, withFixture = true) {
     const mode = submit('instance.mode.set', { hostId, mode: 'exclusive', exclusiveOwnerAccountId: accountId }, 1);
     assert.equal(mode.status, 'pending_sync');
     assert.equal(control.snapshot(hostId), null);
-    assert.equal(applyNext().snapshot, null);
+    const proposal = applyNext().snapshot;
+    // The delivery itself carries the signed proposal the host commits before it ACKs.
+    assert.equal(proposal.mode, 'exclusive');
+    assert.equal(proposal.exclusiveOwnerAccountId, accountId);
+    assert.equal(proposal.policyRevision, 2);
     submit('instance.member.set', { hostId, accountId, status: 'enabled' }, 2);
     applyNext();
     submit('registration.approval.set', { registrationId: registration.registrationId, approved: true }, 0);
@@ -214,10 +218,13 @@ for (const restriction of ['logout', 'phone-grant', 'host-disabled', 'owner-disa
     assert.equal(confirmed.policyRevision, 5);
     assert.equal(confirmed.mode, mode.payload.mode);
     assert.equal(confirmed.exclusiveOwnerAccountId, mode.payload.exclusiveOwnerAccountId);
-    if (restriction === 'logout') assert.equal(confirmed.revokedLoginSessions[0].loginSessionId, loginSessionId);
-    if (restriction === 'phone-grant') assert.equal(confirmed.phoneGrants[0].status, 'revoked');
-    if (restriction === 'host-disabled') assert.equal(confirmed.hostStatus, 'disabled');
-    if (restriction === 'owner-disabled') assert.equal(confirmed.subjectEpochs[0].accountStatus, 'disabled');
+    // The confirmed bytes are exactly the signed proposal carried by the delivery: the host
+    // could only ACK after durably committing them, so the center must not rebuild them.
+    // The concurrent restriction keeps its own higher revision and converges right after.
+    if (restriction === 'logout') assert.deepEqual(confirmed.revokedLoginSessions, []);
+    if (restriction === 'phone-grant') assert.equal(confirmed.phoneGrants[0].status, 'enabled');
+    if (restriction === 'host-disabled') assert.equal(confirmed.hostStatus, 'enabled');
+    if (restriction === 'owner-disabled') assert.equal(confirmed.subjectEpochs[0].accountStatus, 'active');
 
     const [next] = control.poll(hostId, delivery.cursor).deliveries;
     assert.equal(next.cursor, delivery.cursor + 1);
@@ -264,7 +271,9 @@ test('an unknown r8 mode reconciles by ID after a standalone r9 revocation ACK',
   assert.equal(result.desiredRevision, 9);
   assert.equal(result.reconciliation[0].operation.status, 'applied');
   assert.equal(control.snapshot(hostId).mode, 'shared');
-  assert.equal(control.snapshot(hostId).revokedLoginSessions[0].loginSessionId, loginSessionId);
+  // Confirmed bytes are the signed proposal; the login revocation keeps its standalone
+  // overlay and is carried by the next policy revision.
+  assert.deepEqual(control.snapshot(hostId).revokedLoginSessions, []);
 });
 
 test('a later restriction preserves a grant acknowledged immediately before delivery', t => {

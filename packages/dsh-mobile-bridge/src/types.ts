@@ -52,6 +52,16 @@ export interface BridgeConfig {
    * regardless.
    */
   deviceWriteEnabled?: boolean;
+  /**
+   * Trusted platform Serve origin (`https://<label>.<label>.ts.net`). The only
+   * source the platform signing keyset is bootstrapped from. The platform
+   * business plane is enabled only when both this and `platformId` are set.
+   */
+  platformOrigin?: string;
+  /** Platform id the trusted keyset is bound to (audience/issuer check). */
+  platformId?: string;
+  /** Run the platform control poll loop even before a mobile/v3 connection. */
+  platformControlEnabled?: boolean;
 }
 
 export interface TlsMaterial {

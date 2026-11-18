@@ -91,6 +91,7 @@ export declare class Bridge {
     private controls;
     private commandCatalog;
     private transport;
+    private platformPlane;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
     private adminToken;
@@ -114,6 +115,14 @@ export declare class Bridge {
     private startOwnerWithRetry;
     private issuePairing;
     private handlePairClaim;
+    /**
+     * Build and start the platform plane when a trusted Serve origin is
+     * configured. Trust bootstrap is best-effort: a network failure halts new
+     * platform authorization (the handshake then rejects with
+     * `authority/unavailable`) but never prevents the legacy mobile/v2 bridge
+     * from starting.
+     */
+    private startPlatformPlane;
     private handleRequest;
     /**
      * Look up an optional Host service by name. Returns undefined when the profile

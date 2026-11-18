@@ -3,6 +3,18 @@ import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type De
 import { type AuthenticatedDevice } from "./auth.ts";
 import type { BridgeStore } from "./store.ts";
 import type { TlsMaterial } from "./types.ts";
+import type { PlatformHandshakeSession } from "./platform-handshake.ts";
+import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./platform-admission.ts";
+import type { AccountContextV2, Principal } from "@dsh-mobile/protocol";
+/** Optional platform (mobile/v3) business-transport wiring. Absent ⇒ /mobile/v3 404s. */
+export interface PlatformTransportOptions {
+    /** Platform Serve origin the handshake challenges are bound to. */
+    origin: string;
+    /** Fresh per-connection handshake session factory. */
+    createSession: () => PlatformHandshakeSession;
+    /** Exclusive-admission gate shared with the request dispatcher. */
+    admission: PlatformAdmissionGate;
+}
 export interface TransportDeps {
     store: BridgeStore;
     hostIdentity: Ed25519Identity;
@@ -26,11 +38,54 @@ export interface TransportDeps {
      */
     maxFrameBytes?: number;
     pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
+    /** Present only when the platform business plane is configured. */
+    platformTransport?: PlatformTransportOptions;
+    /**
+     * True when a platform origin/platform id is explicitly configured. In that
+     * mode the legacy mobile/v2 handshake (no platform principal) is refused so it
+     * cannot become a business-access bypass; only mobile/v3 is accepted.
+     */
+    platformRequired?: boolean;
+    /**
+     * Live availability probe for the platform business plane. When it returns
+     * false, `/mobile/v3` upgrades are refused (fail closed). Defaults to
+     * "platformTransport is wired" when omitted.
+     */
+    isPlatformAvailable?: () => boolean;
 }
+/** Result of deciding how to route an inbound WebSocket upgrade path. */
+export type TransportUpgrade = {
+    action: "v2";
+} | {
+    action: "v3";
+} | {
+    action: "reject";
+    reason: string;
+};
+/**
+ * Pure, side-effect-free upgrade routing. Kept separate from the listener so the
+ * fail-closed rules are unit-testable:
+ *   - `/mobile/v3` is served only when the platform transport is wired; otherwise
+ *     rejected (business plane not configured/failed).
+ *   - `/mobile/v2` is rejected whenever the platform plane is explicitly
+ *     configured, because that legacy handshake carries no platform principal and
+ *     must never grant business access in platform mode.
+ *   - every other path is rejected.
+ *
+ * `rawTarget` is the RAW HTTP request target (`request.url`), matched EXACTLY.
+ * We deliberately do NOT run it through `new URL(..., base).pathname`: that
+ * normalizes `/mobile/v3?x=1`, `/mobile/v3/`, `/%2e/mobile/v3` or
+ * `/foo/../mobile/v3` down to `/mobile/v3` and would smuggle an upgrade past the
+ * exact-route decision. Only a byte-exact `/mobile/v3` (or `/mobile/v2`) is a
+ * candidate; any query/fragment/normalized variant is rejected.
+ */
+export declare function decideTransportUpgrade(rawTarget: string, platformRequired: boolean, platformAvailable: boolean): TransportUpgrade;
 export interface TransportCallbacks {
     onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
     onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
     onClose(connection: MobileConnection, code: number, reason: string): void;
+    /** Fired after a mobile/v3 platform handshake fully verifies and admits the principal. */
+    onPlatformReady?(connection: MobileConnection, principal: Principal, context: AccountContextV2): void;
     /** Optional synchronous principal/policy fence, after the local binding check. */
     authorizePublication?(connection: MobileConnection): void;
     /** Phone reply to a bridge→phone device req (§5.12); unused ids are ignored. */
@@ -61,6 +116,14 @@ export declare class MobileConnection {
     bindingId: string | undefined;
     deviceId: string | undefined;
     authEpoch: number | undefined;
+    /** True when this connection is a mobile/v3 platform business connection. */
+    readonly platformMode: boolean;
+    /** The verified platform principal once the business handshake is accepted. */
+    platformPrincipal: Principal | undefined;
+    platformContext: AccountContextV2 | undefined;
+    /** The full admission authorization (principal + binding + deadlines) captured at accept. */
+    platformAuthorization: PlatformConnectionAuthorization | undefined;
+    private platformSession;
     private challenge;
     private helloInProgress;
     private challengeTimer;
@@ -74,10 +137,19 @@ export declare class MobileConnection {
     readonly transport: MobileTransport;
     private readonly socket;
     private readonly now;
-    constructor(transport: MobileTransport, socket: TransportSocketLike, remoteIp: string, now: () => number, transportKind?: "tailnet");
+    constructor(transport: MobileTransport, socket: TransportSocketLike, remoteIp: string, now: () => number, transportKind?: "tailnet", platform?: boolean);
     private beginChallenge;
     private handleMessage;
     private handleHello;
+    private sendPlatformFrame;
+    private handlePlatformMessage;
+    /**
+     * Promote a verified platform handshake to a ready business connection.
+     * Returns false (and leaves the connection un-ready) when the local durable
+     * binding is missing, revoked, or does not belong to the same device — the
+     * caller must then reject, never accept.
+     */
+    private acceptPlatform;
     private handleRequest;
     /** Capture the initiating identity for asynchronous work and publication. */
     capturePublicationGuard(): () => void;
@@ -124,7 +196,7 @@ export declare class MobileTransport {
     retireConnection(connection: MobileConnection): void;
     /** Reserve authenticated capacity only after proving which binding is reconnecting. */
     checkReadyCapacity(bindingId: string): void;
-    registerConnection(socket: TransportSocketLike, remoteIp: string): MobileConnection | undefined;
+    registerConnection(socket: TransportSocketLike, remoteIp: string, platform?: boolean): MobileConnection | undefined;
     start(): Promise<{
         wsUrl: string;
         httpUrl: string;

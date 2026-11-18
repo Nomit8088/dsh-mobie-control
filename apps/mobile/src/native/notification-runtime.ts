@@ -6,6 +6,8 @@ import type { HostBinding, HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { DeviceControlApi, DeviceControlRequest } from "../contracts/device-control.ts";
 import type { NotificationRuntime, NotificationDestination, NotificationRuntimeSnapshot, HostNotificationPreferences, BackgroundGuideDevice, BackgroundGuideSnapshot, BackgroundGuideStep, BackgroundGuideTarget } from "../contracts/notifications.ts";
+import type { PlatformScope, PlatformRuntimeFence } from "../store/platform-scope.ts";
+import { mayExecuteAction } from "./platform-notification-runtime.ts";
 
 export interface PhoneNotification {
   id: string; title: string; body: string; hostId: string; bindingId: string; revision?: string;
@@ -13,11 +15,31 @@ export interface PhoneNotification {
   actions?: Array<{ id: string; label: string }>;
   /** Asks the current APK to hide shade content. Older APKs ignore it. */
   conceal?: boolean;
+  /** Accepted platform scope + runtime generation this notification belongs to (C-09 provenance). */
+  scope?: PlatformScope;
+  fence?: PlatformRuntimeFence;
 }
 export interface PhoneNotificationAction {
   eventId: string; id: string; hostId: string; bindingId: string; kind: string; revision?: string;
   sessionId?: string; pendingId?: string; actionId: string; createdAt: number;
   taskId?: string; sourceId?: string;
+  /** Scope + generation carried with the action; absent on a legacy/untrusted token (dropped). */
+  scope?: PlatformScope;
+  fence?: PlatformRuntimeFence;
+  bootSignature?: string;
+}
+
+/**
+ * The accepted platform binding the notification runtime must gate actions against. Owned by the
+ * platform business layer (app-business); injected via createNotificationRuntime options. When
+ * `configured()` is false the install is legacy/unconfigured and keeps the old behaviour. When it
+ * is true, an action that cannot be bound to the current accepted scope+fence is DROPPED — the JS
+ * final check is not allowed to fall back to the legacy route (C-09).
+ */
+export interface PlatformActionGuard {
+  configured(): boolean;
+  activeBinding(): { scope: PlatformScope; fence: PlatformRuntimeFence } | null;
+  retiredScopeKeys(): ReadonlySet<string>;
 }
 export interface NotificationPermission {
   granted: boolean; canAskAgain: boolean; channels?: Record<string, boolean>;
@@ -97,8 +119,23 @@ export function createNotificationRuntime(options: {
   primary: AppClient; subscribePrimary(listener: Partial<ClientEvents>): () => void;
   createClient(events: ClientEvents): AppClient; hostStore: HostStore; storage: KeyValueStore;
   presenter: NotificationPresenter; control?: DeviceControlApi; now?: () => number; offlineDelayMs?: number;
+  /**
+   * Item 19 hook: durably retire the platform notification scope for a revoked
+   * host BEFORE this runtime cancels its visible notifications. Cancelling the
+   * visible notifications alone is not proof of revocation, so this runs first
+   * inside the same serialized queue (see onBindingRevoked). Optional so existing
+   * callers keep working; the platform runtime supplies it.
+   */
+  retirePlatformNotifications?: (host: HostBinding) => Promise<void>;
+  /**
+   * Accepted platform binding + retirement source for the JS-side LAST check before an action
+   * executes (C-09). Optional: absent => legacy/unconfigured install, old behaviour unchanged.
+   */
+  platform?: PlatformActionGuard;
 }): NotificationRuntime {
   const { primary, presenter } = options;
+  const retirePlatform = options.retirePlatformNotifications;
+  const platform = options.platform;
   const now = options.now ?? Date.now;
   let foreground = true, started = false, disposed = false, backgroundRunning = false, permissionGranted = false;
   let error: string | undefined;
@@ -161,7 +198,15 @@ export function createNotificationRuntime(options: {
     if (records.size >= 200 && !records.has(value.id)) await remove(records.keys().next().value!);
     if (records.get(value.id)?.fingerprint === fingerprint) return;
     if (disposed) return;
-    const presented = { ...value, revision: notificationId("version", fingerprint) };
+    // Attach the accepted active binding as provenance for a freshly-generated notification on a
+    // configured install (callers may also supply it explicitly). Never guess from environment.
+    const binding = platform?.configured() ? platform.activeBinding() : null;
+    const presented = {
+      ...value,
+      ...(value.scope === undefined && binding ? { scope: binding.scope } : {}),
+      ...(value.fence === undefined && binding ? { fence: binding.fence } : {}),
+      revision: notificationId("version", fingerprint),
+    };
     await presenter.showNotification(presented);
     records.set(value.id, { notification: presented, fingerprint, ...(request ? { request } : {}), ...(pending ? { pending } : {}) });
   }
@@ -176,7 +221,7 @@ export function createNotificationRuntime(options: {
       onQuestion: (p) => { const e = resolve(); if (e && current(e)) { e.pending.set(p.pendingId, p); void enqueue(() => displayPending(e, p)).catch(() => undefined); } },
       onInteractionClosed: (p) => { const e = resolve(); if (e && current(e)) { e.pending.delete(p.pendingId); void enqueue(() => remove(pendingId(e.host, p.pendingId))).catch(() => undefined); } },
       onPendingReconciled: (list) => { const e = resolve(); if (e && current(e)) void enqueue(() => mergePending(e, list.items)).catch(() => undefined); },
-      onBindingRevoked: () => { const e = resolve(); if (e) { saved[keyOf(e.host)] = { ...preference(e.host), suspended: true }; void enqueue(async () => { await persist(); await clearHost(e.host); await reconcile(); }).catch(() => undefined); } },
+      onBindingRevoked: () => { const e = resolve(); if (e) { saved[keyOf(e.host)] = { ...preference(e.host), suspended: true }; void enqueue(async () => { if (retirePlatform) await retirePlatform(e.host); await persist(); await clearHost(e.host); await reconcile(); }).catch(() => undefined); } },
       onNotification: (frame) => { const e = resolve(); if (e && current(e)) void enqueue(() => completion(e, frame.event, false)).catch(() => undefined); },
     };
   }
@@ -330,6 +375,15 @@ export function createNotificationRuntime(options: {
     if (action.actionId === "open") {
       navigate({ ...(h ? { hostId: h.hostId, bindingId: h.bindingId } : {}), ...(action.sessionId ? { sessionId: action.sessionId } : {}), screen: action.kind === "control" ? "device_control" : action.kind === "offline" ? "host_detail" : action.sessionId ? "session" : "pending", ...(action.pendingId ? { requestId: action.pendingId } : {}) });
       await presenter.ackNotificationActions([action.eventId]); return;
+    }
+    // LAST check before business executes (C-09): on a configured install the action must bind to
+    // the CURRENT accepted scope + fence and be un-retired, else DROP it — no current-account
+    // business, no credential read, no stale action. A legacy (unconfigured/untagged) token that
+    // reaches here is dropped too, never run against whatever account is active now.
+    if (platform?.configured()) {
+      const binding = platform.activeBinding();
+      const decision = mayExecuteAction(binding?.scope, binding?.fence, action, { retiredScopeKeys: platform.retiredScopeKeys(), now: now() });
+      if (decision.decision === "drop") { await presenter.cancelNotification(action.id); await presenter.ackNotificationActions([action.eventId]); return; }
     }
     const record = records.get(action.id);
     if (record && action.revision !== record.notification.revision) { await presenter.ackNotificationActions([action.eventId]); return; }

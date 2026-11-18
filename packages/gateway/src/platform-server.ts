@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import { PlatformApi } from './platform-api.ts';
 import { PlatformAuth } from './platform-auth.ts';
-import { PlatformHttpError } from './platform-common.ts';
+import { LeasePermissionError, PlatformHttpError } from './platform-common.ts';
 import { PlatformControl } from './platform-control.ts';
 import type { PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import { header, htmlResponse, jsonResponse, originCheck, safeHeaders } from './platform-http-wire.ts';
@@ -52,7 +52,11 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
         const failure = error instanceof PlatformHttpError ? error : new PlatformHttpError('authority/unavailable');
         if (!req.complete) res.setHeader('Connection', 'close');
         if (failure.status === 429) res.setHeader('Retry-After', '60');
-        if (path.startsWith('/api/') || !/^\/[A-Za-z0-9_/-]*$/.test(path)) jsonResponse(res, failure.status, { error: failure.code });
+        if (path.startsWith('/api/') || !/^\/[A-Za-z0-9_/-]*$/.test(path)) {
+          const detail = path === '/api/v1/business-leases' && failure instanceof LeasePermissionError
+            ? { reason: failure.reason } : {};
+          jsonResponse(res, failure.status, { error: failure.code, ...detail });
+        }
         else htmlResponse(res, failure.status, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Request failed</title><main><h1>Request failed</h1><p>${failure.code}</p><p><a href="/">Back to console</a></p></main></html>`);
       });
     });

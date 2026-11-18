@@ -118,4 +118,19 @@ export const Config = z.object({
         .default(false)
         .description("允许向手机写入文件（device_fs_write）注册到 DSH 工具运行时；关闭时只有只读工具可用。")
         .volatile(),
+    /**
+     * Trusted platform Serve origin (`https://<label>.<label>.ts.net`). This is
+     * the *only* source the bridge will bootstrap the platform signing keyset
+     * from; the platform business plane (`mobile/v3`) is enabled only when both
+     * this and {@link platformId} are set. Not volatile: it binds a trust anchor
+     * at start.
+     */
+    platformOrigin: z.string(),
+    /** Platform id the trusted keyset is bound to (audience/issuer check). */
+    platformId: z.string(),
+    /**
+     * Enable the platform control loop (poll → durable commit → ACK) even before
+     * the first mobile/v3 connection. Defaults on when an origin is configured.
+     */
+    platformControlEnabled: z.boolean().default(true),
 });

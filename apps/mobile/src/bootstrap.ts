@@ -50,12 +50,35 @@ import { createChatDraftStore } from "./store/chat-drafts.ts";
 import { createAppConversationExport } from "./native/conversation-export.ts";
 import { createNativeSpeechInput } from "./speech/native.ts";
 import { createPluginClipboard } from "./plugins/clipboard.ts";
-import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier, createNativeTailnet } from "./native/index.ts";
+import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier, createNativeTailnet, createNativePlatformTransport, createNativePlatformStore, createNativePlatformNotificationBridge } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
+import { createPlatformAccountClient, type PlatformAccountClient } from "./agent/platform-account.ts";
+import { platformSha256 } from "./agent/platform-verify.ts";
+import { createPlatformNotificationRuntime, type PlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
+import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
+import { PlatformBusinessStore, type VerifiedPlatformBindingSource } from "./store/platform-business.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
 import { resolveAppVersion } from "./version.ts";
 
 export const APP_PLATFORM = "android";
+
+// Expo/Metro inlines EXPO_PUBLIC_* ONLY on direct dotted member references (`process.env.NAME`);
+// a dynamic `globalThis.process.env[name]` lookup is left untouched and would leave configured
+// builds unwired. Declare the minimal `process` shape the bundler-provided shim exposes.
+declare const process: { env: Record<string, string | undefined> };
+
+/**
+ * Single configured platform Serve origin (`*.ts.net` FQDN, e.g.
+ * `https://gateway.tailnet.ts.net`) — the normal build/ops configuration entry for the App-owned
+ * platform account (phase C items 16-18). It is intentionally empty by default: with no configured
+ * origin the platform account is left unwired and never falls back to an IP, a proxy, or the
+ * bridge's pinned business route (contract §8 forbids public/IP/second-origin fallback).
+ * Operators set both `EXPO_PUBLIC_PLATFORM_ORIGIN` (single `*.ts.net` Serve FQDN) and
+ * `EXPO_PUBLIC_PLATFORM_ID` (platform authority id pinned against the keyset issuer) at build
+ * configuration time; there is no runtime override.
+ */
+const PLATFORM_SERVE_ORIGIN = (process.env.EXPO_PUBLIC_PLATFORM_ORIGIN ?? "").trim();
+const PLATFORM_AUTHORITY_ID = (process.env.EXPO_PUBLIC_PLATFORM_ID ?? "").trim();
 
 /**
  * Android `Intent` grant flags, mirrored here because the flag mask travels across the
@@ -132,7 +155,9 @@ async function readInstalledAppVersion(update: ApkUpdateBridge): Promise<string>
  * Build the runtime dependency container. Async because the device identity is
  * created/loaded from Android secure storage on first launch.
  */
-export async function createAppDependencies(): Promise<AppDependencies> {
+export async function createAppDependencies(options: {
+  verifiedPlatformBindingSource?: VerifiedPlatformBindingSource;
+} = {}): Promise<AppDependencies> {
   const transport = createNativeTransport();
   const crypto = createNativeCrypto();
   // Ensure the device identity exists before the first pairing flow so the UI
@@ -173,6 +198,61 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     platform: APP_PLATFORM,
     logger,
   });
+
+  // App-owned platform account (phase C items 16-18): a SEPARATE account from the DeepSeek
+  // assistant OAuth below. Wired only when a single Serve origin is configured; it gets its own
+  // independent system-CA transport (never the bridge pin) and Keystore-backed store, and a fresh
+  // per-launch boot fence so a response from a previous boot can never commit to this session.
+  let platformAccount: PlatformAccountClient | undefined;
+  let platformNotifications: PlatformNotificationRuntime | undefined;
+  let platformBusiness: PlatformBusinessStore | undefined;
+  if (PLATFORM_SERVE_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
+    try {
+      const platformOrigin = resolvePlatformOrigin(PLATFORM_SERVE_ORIGIN, false).origin;
+      const platformBootId = ExpoCrypto.randomUUID();
+      // Platform-scoped native notifications (item 19). The durable retirement hook runs on
+      // logout/switch BEFORE the account client deletes local scope state (fail closed).
+      const notifications = createPlatformNotificationRuntime({ bridge: createNativePlatformNotificationBridge() });
+      await notifications.init();
+      const platformClient = createPlatformAccountClient({
+        transport: await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId }),
+        crypto,
+        store: createNativePlatformStore(),
+        origin: platformOrigin,
+        platformId: PLATFORM_AUTHORITY_ID,
+        bootId: platformBootId,
+        // Hermes has no `crypto.subtle` (device-verified on app-release.apk): the protocol default
+        // would throw while computing the device-key fingerprint, silently unwiring platform.
+        sha256: platformSha256,
+        onInvalidated: () => platformBusiness?.disconnect(),
+        onScopeRetired: async (scope) => {
+          const retired = await notifications.retire(scope);
+          if (!retired.completed) throw new Error("Platform notification retirement did not complete");
+        },
+      });
+      // Local-only hydration of the persisted session/scope/trust/time; never a network call.
+      const initialized = await platformClient.init();
+      if (!initialized.ok) {
+        // Report the failing phase instead of a generic message so device logs are actionable.
+        throw new Error("Platform account state could not be recovered: " + initialized.error);
+      }
+      platformBusiness = new PlatformBusinessStore({
+        account: platformClient,
+        platformId: PLATFORM_AUTHORITY_ID,
+        platformOrigin,
+        crypto,
+        transport,
+        ...(options.verifiedPlatformBindingSource ? { resolveBinding: options.verifiedPlatformBindingSource } : {}),
+      });
+      platformAccount = platformClient;
+      platformNotifications = notifications;
+    } catch {
+      // Invalid origin config: leave the platform account unwired rather than silently falling
+      // back. The UI reports it as unavailable; no ad-hoc proxy or public origin is introduced.
+      platformAccount = undefined;
+      platformNotifications = undefined;
+    }
+  }
 
   // Device tool channel (protocol §5.12): the executor runs bridge-dispatched
   // calls against the native kernel and reports outcomes over the same socket.
@@ -363,6 +443,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     deviceTools,
     deviceControl: control.api,
     ...(notifications ? { notifications } : {}),
+    ...(platformAccount ? { platformAccount } : {}),
+    ...(platformNotifications ? { platformNotifications } : {}),
+    ...(platformBusiness ? { platformBusiness } : {}),
     diagnostics,
     // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {

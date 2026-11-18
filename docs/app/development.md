@@ -62,6 +62,12 @@ pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet-tls.ps1
 
 Android 网络观察通过公开的 `ConnectivityManager` / `LinkProperties` 同步初始默认接口并通知 SDK 切网；不读取隐藏 API，不绕过其他 VPN。离线 Go/JVM 与 Kotlin 编译不证明真实网页授权、撤销、Clash、切网、锁屏和进程恢复；按[方案原型门槛](../bridge/plans/tailscale-multi-device-isolation.md#35-单-apk-内嵌网络架构与原型门槛)完成目标设备验收，并记录 APK、内存和电量成本。普通 `fetch`、WebView、NAS 与独立 APK 更新下载器尚未自动接入此网络。
 
+## 平台账号与独享连接（待启用）
+
+构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID` 可配置设置页的平台账号入口。这两个值是公开构建配置，分别对应唯一的 `https://<host>.<tailnet>.ts.net` Serve origin 和 Gateway 的平台标识。平台 HTTPS 使用 Android 内嵌 Tailnet、系统 CA 和主机名校验，拒绝 3xx。电脑直连使用专用 SPKI pin 和精确 `/mobile/v3` 路径。
+
+设置页支持登录、手机登记、实例查询、租约申请及本地退出，并展示主业务直连状态。平台业务只有经独立 binding 校验、真实 `/mobile/v3` 握手与持久 scope 后才发布；可信时间与信任锚先持久化成功才生效，登出/切换先持久退役意图并立即围栏内存凭据。原生通知与 Headless 以生产者 scope/代次判定，旧 intent 只打开外壳；缺实例成员与缺手机授权按中心结构化 `reason` 区分显示。设备和宿主启用条件见[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
 ## 离线交付物查看器
 
 [预览页](../../apps/mobile/src/screens/FilePreviewScreen.tsx)按文件扩展名选择渲染器，复用有界下载与缓存。浏览器代码在 [viewer](../../apps/mobile/src/preview/viewer) 中，通过 [构建脚本](../../apps/mobile/tools/build-preview.mjs)把 DOMPurify、Markdown、Prism、表格 Worker、PDF.js Worker 与字体/CMap/解码数据编入离线资源；修改查看器源码或依赖后，从仓库根运行：

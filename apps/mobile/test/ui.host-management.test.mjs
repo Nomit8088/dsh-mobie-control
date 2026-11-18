@@ -41,7 +41,7 @@ registerHooks({
       export const Pressable="Pressable",ScrollView="ScrollView",Switch="Switch",Text="Text",TextInput="TextInput",View="View",StatusBar={currentHeight:24};
       export const ChevronLeftIcon="ChevronLeftIcon",ChevronRightIcon="ChevronRightIcon",DotIcon="DotIcon",GripIcon="GripIcon",LaptopIcon="LaptopIcon",PlusIcon="PlusIcon";
       export const ActionButton="ActionButton",Badge="Badge",Card="Card",CodexSheet="CodexSheet",ConfirmSheet="ConfirmSheet",ToastHost="ToastHost",
-        NeuSegmented="NeuSegmented",NeuSwitch="NeuSwitch",AgentPresetSettings="AgentPresetSettings",DeviceToolsCard="DeviceToolsCard",AppUpdateCard="AppUpdateCard",DiagnosticsCard="DiagnosticsCard",TailnetCard="TailnetCard",BackgroundGuideCard="BackgroundGuideCard";
+        NeuSegmented="NeuSegmented",NeuSwitch="NeuSwitch",AgentPresetSettings="AgentPresetSettings",DeviceToolsCard="DeviceToolsCard",AppUpdateCard="AppUpdateCard",DiagnosticsCard="DiagnosticsCard",TailnetCard="TailnetCard",BackgroundGuideCard="BackgroundGuideCard",PlatformAccountCard="PlatformAccountCard";
       export const text=(fontSize,options={})=>({fontSize,...options});
       export {metrics} from ${JSON.stringify(new URL("ui/codex/palette.ts", root).href)};
     ` };
@@ -268,6 +268,15 @@ test("settings leads to computer management and describes ordering and visibilit
   assert.match(textContent(r.tree), /电脑管理/); assert.match(textContent(r.tree), /调整顺序、首页显示/);
   r.find("Pressable", props => props.accessibilityLabel === "进入电脑管理").props.onPress();
   assert.deepEqual(calls.navigate, [{ name: "host_settings" }]);
+});
+
+test("settings renders the platform account entry only when configured", t => {
+  const { r } = fixture(t, { page: "settings" });
+  assert.equal(r.find("PlatformAccountCard"), undefined);
+  const platformAccount = {};
+  r.update({ deps: { platformAccount } });
+  r.flush();
+  assert.equal(r.find("PlatformAccountCard").props.client, platformAccount);
 });
 
 test("detail uses successful lastSeenAt and keeps current-host error history out of another computer's view", t => {

@@ -69,6 +69,21 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * fail-closed, the read-only tool set is the shipped posture.
      */
     deviceWriteEnabled: z<boolean, boolean, "volatile-defined">;
+    /**
+     * Trusted platform Serve origin (`https://<label>.<label>.ts.net`). This is
+     * the *only* source the bridge will bootstrap the platform signing keyset
+     * from; the platform business plane (`mobile/v3`) is enabled only when both
+     * this and {@link platformId} are set. Not volatile: it binds a trust anchor
+     * at start.
+     */
+    platformOrigin: z<string, string, "plain">;
+    /** Platform id the trusted keyset is bound to (audience/issuer check). */
+    platformId: z<string, string, "plain">;
+    /**
+     * Enable the platform control loop (poll → durable commit → ACK) even before
+     * the first mobile/v3 connection. Defaults on when an origin is configured.
+     */
+    platformControlEnabled: z<boolean, boolean, "defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
@@ -120,5 +135,20 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * fail-closed, the read-only tool set is the shipped posture.
      */
     deviceWriteEnabled: z<boolean, boolean, "volatile-defined">;
+    /**
+     * Trusted platform Serve origin (`https://<label>.<label>.ts.net`). This is
+     * the *only* source the bridge will bootstrap the platform signing keyset
+     * from; the platform business plane (`mobile/v3`) is enabled only when both
+     * this and {@link platformId} are set. Not volatile: it binds a trust anchor
+     * at start.
+     */
+    platformOrigin: z<string, string, "plain">;
+    /** Platform id the trusted keyset is bound to (audience/issuer check). */
+    platformId: z<string, string, "plain">;
+    /**
+     * Enable the platform control loop (poll → durable commit → ACK) even before
+     * the first mobile/v3 connection. Defaults on when an origin is configured.
+     */
+    platformControlEnabled: z<boolean, boolean, "defined">;
 }>>, "plain">;
 export type BridgeConfigSchema = ReturnType<typeof Config>;

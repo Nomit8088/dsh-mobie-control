@@ -31,11 +31,25 @@ internal class CetusNotifications private constructor(private val context: Conte
   private val listeners = CopyOnWriteArrayList<(Map<String, Any?>) -> Unit>()
   private val manager get() = context.getSystemService(NotificationManager::class.java)
   private val identity by lazy { DeviceIdentityStore(context) }
+  private val platformInbox by lazy { PlatformNotificationInbox.get(context) }
 
   fun addListener(listener: (Map<String, Any?>) -> Unit) { listeners.add(listener) }
   fun removeListener(listener: (Map<String, Any?>) -> Unit) { listeners.remove(listener) }
 
   fun createChannels() {
+    // Finish any retirement a crash left half-done BEFORE anything can show a notification or
+    // start business. Recovery only drops still-visible notifications already retired in the
+    // durable inbox and clears their records; the durable retired marker itself was written by
+    // markRetired(), so this is never the step that revokes a scope.
+    runCatching {
+      platformInbox.recoverPendingRetirements { ids ->
+        ids.forEach { id ->
+          manager.cancel("cetus:$id", 1)
+          invalidateRecords(id)
+        }
+        persist()
+      }
+    }
     if (Build.VERSION.SDK_INT < 26) return
     listOf(
       Triple(CHANNEL_TASKS, "会话结果", NotificationManager.IMPORTANCE_DEFAULT),
@@ -78,10 +92,39 @@ internal class CetusNotifications private constructor(private val context: Conte
     val channel = if (kind in setOf("approval", "question", "authorization", "device-authorization", "control-authorization", "control")) CHANNEL_INTERACTIONS
       else if (kind in setOf("connection", "offline")) CHANNEL_CONNECTION else CHANNEL_TASKS
     if (!channelEnabled(channel)) throw IllegalStateException("Notifications or this notification channel are disabled")
+    // Fail closed on untrusted durable platform state, and never mint a capability on a
+    // configured install that has no bound scope or a binding from a previous boot.
+    //
+    // C-09: the scope + fence MUST come from the accepted producer, carried on the payload
+    // (`scope`/`fence`). The native layer NEVER fills them in from its own current environment,
+    // so a stale/old task cannot be re-attributed to whatever account is active right now.
+    val inputScope = PlatformNotificationInbox.scopeFromJson(mapToJson(raw["scope"]))
+    val inputFence = PlatformNotificationInbox.fenceFromJson(mapToJson(raw["fence"]))
+    val activeBound = platformInbox.activeScope()
+    val activeBoundFence = if (activeBound != null) platformInbox.activeFence() else null
+    val inputMatchesActive = inputScope != null && activeBound != null &&
+      PlatformNotificationActionPolicy.scopeMatches(activeBound, inputScope)
+    val showGate = PlatformHeadlessFence.decideShow(
+      marker = gateMarker(platformInbox.profileMarker()),
+      hasActiveScope = activeBound != null,
+      hasActiveFence = activeBoundFence != null,
+      bindingFresh = activeBound != null && platformInbox.isActiveBindingFresh(),
+      inputHasScope = inputScope != null && inputFence != null,
+      inputMatchesActive = inputMatchesActive,
+    )
+    if (showGate.fenced) throw IllegalStateException("Notification refused: ${showGate.reason}")
     val payload = JSONObject()
     for (key in listOf("id", "hostId", "bindingId", "kind")) payload.put(key, text(raw, key, if (key == "id") 256 else 128, blank = kind == "control" && key in setOf("hostId", "bindingId")))
     val hostId = payload.getString("hostId"); val bindingId = payload.getString("bindingId")
     require((hostId.isEmpty() && bindingId.isEmpty() && kind == "control") || (hostId.isNotBlank() && bindingId.isNotBlank())) { "Host and binding identity must both be present or both absent for local control" }
+    if (inputScope != null && inputFence != null) {
+      // Carry the producer-supplied scope + transient generation inside every token record so
+      // action invocation can re-verify them against the still-current active scope. Record the
+      // REAL device boot so a token minted before a reboot is dropped even if JS never started.
+      payload.put("scope", PlatformNotificationInbox.scopeToJson(inputScope))
+      payload.put("fence", PlatformNotificationInbox.fenceToJson(inputFence))
+      payload.put("bootSignature", platformInbox.currentBootSignature())
+    }
     for (key in listOf("sessionId", "pendingId")) (raw[key] as? String)?.let { require(it.length in 1..256); payload.put(key, it) }
     val revision = raw["revision"] as? String
     if (revision != null) {
@@ -106,14 +149,24 @@ internal class CetusNotifications private constructor(private val context: Conte
     if (Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(expiresAt - System.currentTimeMillis())
     val actions = if (conceal) emptyList() else raw["actions"] as? List<*> ?: emptyList<Any>()
     require(actions.size <= 3) { "At most three notification actions are supported" }
+    val actionIds = mutableListOf("open")
     val seen = mutableSetOf<String>()
     actions.forEach { value ->
       val action = value as? Map<*, *> ?: throw IllegalArgumentException("Invalid notification action")
       val actionId = action["id"] as? String ?: throw IllegalArgumentException("Action id is required")
       require(actionId.length in 1..128 && actionId != "open" && seen.add(actionId)) { "Duplicate or invalid action" }
       val label = (action["label"] as? String)?.takeIf { it.isNotBlank() && it.length <= 64 } ?: throw IllegalArgumentException("Action label is required")
+      actionIds.add(actionId)
       builder.addAction(NotificationCompat.Action.Builder(0, label, pending(payload, actionId, expiresAt, activity = false))
         .setAuthenticationRequired(true).build())
+    }
+    if (inputScope != null && inputFence != null) {
+      val recorded = platformInbox.record(inputScope, inputFence, id, kind, actionIds, System.currentTimeMillis(), expiresAt)
+      if (!recorded) {
+        invalidateRecords(id)
+        persist()
+        throw IllegalStateException("Platform scope is retired; notification dropped")
+      }
     }
     persist()
     manager.notify("cetus:$id", 1, builder.build())
@@ -168,6 +221,29 @@ internal class CetusNotifications private constructor(private val context: Conte
     if (record.optString("deviceId") != (identity.getIdentity()?.deviceId ?: "")) return
     val actionId = record.optString("actionId")
     if (content != (actionId == "open")) return
+    // When a platform scope is bound, a stale / mismatched action must be dropped
+    // before anything runs: no wake of current-account business, no credentials, no
+    // stale action. Even with NO active scope, a configured install must fail closed
+    // and a token from a previous boot must be dropped. Only legacy (never-configured)
+    // installs keep their token-only behaviour.
+    val activeScope = platformInbox.activeScope()
+    val activeFence = if (activeScope != null) platformInbox.activeFence() else null
+    val recordScope = PlatformNotificationInbox.scopeFromJson(record.optJSONObject("scope"))
+    val recordFence = PlatformNotificationInbox.fenceFromJson(record.optJSONObject("fence"))
+    val policyAllows = if (activeScope != null && activeFence != null && recordScope != null && recordFence != null) {
+      platformInbox.mayExecute(activeScope, activeFence, recordScope, recordFence, record.optLong("expiresAt"), System.currentTimeMillis()) is PlatformNotificationActionPolicy.Decision.Allow
+    } else false
+    val recordBoot = record.optString("bootSignature", "")
+    val receiveGate = PlatformHeadlessFence.decideReceive(
+      marker = gateMarker(platformInbox.profileMarker()),
+      hasActiveScope = activeScope != null,
+      hasActiveFence = activeFence != null,
+      bindingFresh = activeScope != null && platformInbox.isActiveBindingFresh(),
+      recordHasScope = recordScope != null && recordFence != null,
+      recordBootMatchesCurrent = recordBoot.isEmpty() || recordBoot == platformInbox.currentBootSignature(),
+      policyAllows = policyAllows,
+    )
+    if (receiveGate.fenced) return
     val locked = (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
     if (!NotificationActionPolicy.isQuickActionAllowed(actionId, locked)) {
       Toast.makeText(context, "请解锁手机后再处理授权或提问", Toast.LENGTH_SHORT).show()
@@ -183,7 +259,69 @@ internal class CetusNotifications private constructor(private val context: Conte
     emit(action.toMap())
   }
 
-  @Synchronized fun drain(): List<Map<String, Any?>> = (0 until inbox().length()).mapNotNull { inbox().optJSONObject(it)?.toMap() }
+  @Synchronized fun drain(): List<Map<String, Any?>> {
+    val marker = gateMarker(platformInbox.profileMarker())
+    val activeScope = platformInbox.activeScope()
+    val activeFence = platformInbox.activeFence()
+    val fresh = platformInbox.isActiveBindingFresh()
+    val currentBoot = platformInbox.currentBootSignature()
+    val survivors = JSONArray()
+    var dropped = false
+    for (i in 0 until inbox().length()) {
+      val action = inbox().optJSONObject(i) ?: continue
+      if (shouldFeedDrained(action, marker, activeScope, activeFence, fresh, currentBoot)) survivors.put(action) else dropped = true
+    }
+    // Do not keep feeding dropped actions forever: if the scope changed (logout/switch)
+    // or a reboot invalidated the token, purge them so a later drain cannot replay them.
+    if (dropped) { state.put("inbox", survivors); persist() }
+    return (0 until survivors.length()).mapNotNull { survivors.optJSONObject(it)?.toMap() }
+  }
+
+  /**
+   * Whether a queued action may still be handed to the JS runtime after the durable
+   * scope may have changed. Delegates the security decision to the pure
+   * [PlatformHeadlessFence.decideFeedDrained] so it is unit-tested without Android.
+   */
+  private fun shouldFeedDrained(
+    action: JSONObject,
+    marker: PlatformHeadlessFence.NotificationGateMarker,
+    activeScope: PlatformNotificationActionPolicy.Scope?,
+    activeFence: PlatformNotificationActionPolicy.Fence?,
+    fresh: Boolean,
+    currentBoot: String,
+  ): Boolean {
+    val kind = action.optString("kind")
+    // Global lifecycle events (stop background / stop phone control) carry no account
+    // scope and are always safe to deliver.
+    val lifecycle = kind == "background-stopped" || kind == "control-stopped"
+    val actionScope = PlatformNotificationInbox.scopeFromJson(action.optJSONObject("scope"))
+    val actionFence = PlatformNotificationInbox.fenceFromJson(action.optJSONObject("fence"))
+    val actionBoot = action.optString("bootSignature", "")
+    val actionBootMatches = actionBoot.isEmpty() || actionBoot == currentBoot
+    val policyAllows = if (activeScope != null && activeFence != null && actionScope != null && actionFence != null) {
+      val expiresAt = if (action.has("expiresAt")) action.optLong("expiresAt") else null
+      platformInbox.mayExecute(activeScope, activeFence, actionScope, actionFence, expiresAt, System.currentTimeMillis()) is PlatformNotificationActionPolicy.Decision.Allow
+    } else false
+    val gate = PlatformHeadlessFence.decideFeedDrained(
+      marker = marker,
+      lifecycle = lifecycle,
+      hasActiveScope = activeScope != null,
+      hasActiveFence = activeFence != null,
+      bindingFresh = fresh,
+      actionHasScope = actionScope != null && actionFence != null,
+      actionBootMatchesCurrent = actionBootMatches,
+      policyAllows = policyAllows,
+    )
+    return !gate.fenced
+  }
+
+  private fun gateMarker(marker: PlatformNotificationInbox.ProfileMarker): PlatformHeadlessFence.NotificationGateMarker = when (marker) {
+    PlatformNotificationInbox.ProfileMarker.UNCONFIGURED -> PlatformHeadlessFence.NotificationGateMarker.UNCONFIGURED
+    PlatformNotificationInbox.ProfileMarker.CONFIGURED -> PlatformHeadlessFence.NotificationGateMarker.CONFIGURED
+    PlatformNotificationInbox.ProfileMarker.UNREADABLE -> PlatformHeadlessFence.NotificationGateMarker.UNREADABLE
+    PlatformNotificationInbox.ProfileMarker.FUTURE -> PlatformHeadlessFence.NotificationGateMarker.FUTURE
+  }
+
   @Synchronized fun ack(ids: List<String>) {
     val accepted = ids.toSet()
     val next = JSONArray()
@@ -245,8 +383,82 @@ internal class CetusNotifications private constructor(private val context: Conte
   private fun text(raw: Map<String, Any?>, key: String, max: Int, blank: Boolean = false): String =
     (raw[key] as? String)?.takeIf { it.length <= max && (blank || it.isNotBlank()) }
       ?: throw IllegalArgumentException("Invalid notification $key")
+  /** Coerce a JS bridge value (JSONObject/Map/String) into a JSONObject for scope/fence parsing. */
+  private fun mapToJson(value: Any?): JSONObject? = when (value) {
+    null -> null
+    is JSONObject -> value
+    is Map<*, *> -> JSONObject().also { out -> value.forEach { (k, v) -> if (k is String) out.put(k, v) } }
+    is String -> runCatching { JSONObject(value) }.getOrNull()
+    else -> null
+  }
+  // Strip only the secret capability material. Scope/fence/bootSignature are NOT
+  // secrets and MUST be retained on the queued action so that drain() can re-verify it
+  // against the current scope after a late delivery (logout/switch/reboot) and refuse
+  // to feed a stale action to the JS runtime.
   private fun JSONObject.removeSecrets(): JSONObject { remove("token"); remove("deviceId"); remove("expiresAt"); return this }
-  private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { key -> opt(key).takeIf { it != JSONObject.NULL } }
+  private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { key -> serializable(opt(key)) }
+  private fun serializable(value: Any?): Any? = when (value) {
+    null, JSONObject.NULL -> null
+    is JSONObject -> value.keys().asSequence().associateWith { serializable(value.opt(it)) }
+    is JSONArray -> (0 until value.length()).map { serializable(value.opt(it)) }
+    else -> value
+  }
+
+  // ---- platform scope lifecycle (native entrypoints for the Expo module / headless) ----
+
+  /** Bind the durable active platform scope + runtime fence (called on login/lease publish). */
+  fun bindPlatformScope(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean =
+    platformInbox.setActiveScope(scope, fence)
+
+  /** Clear the active platform scope binding without retiring it. */
+  fun clearPlatformScope(): Boolean = platformInbox.clearActiveScope()
+
+  /**
+   * Durably record that this install is configured for the platform, without publishing an active
+   * binding. Called at configured startup so untagged headless entrypoints after a cold start are
+   * treated as configured (fence), never as legacy.
+   */
+  fun markPlatformConfigured(): Boolean = platformInbox.markConfigured()
+
+  fun activePlatformScope(): PlatformNotificationActionPolicy.Scope? = platformInbox.activeScope()
+
+  /**
+   * Durably retire a scope FIRST, then cancel its visible notifications and clear
+   * its records. Safe to call repeatedly and after a crash (idempotent marker).
+   */
+  @Synchronized fun retirePlatformScope(scope: PlatformNotificationActionPolicy.Scope, categories: List<String>): PlatformNotificationInbox.RetirementOutcome =
+    platformInbox.retire(scope, categories) { ids ->
+      ids.forEach { recordId ->
+        runCatching { manager.cancel("cetus:$recordId", 1) }
+        invalidateRecords(recordId)
+      }
+      runCatching { persist() }
+    }
+
+  /** Headless / cold-start fence decision using the durable binding and retired markers. */
+  fun headlessDecision(
+    origin: PlatformHeadlessFence.Origin,
+    incomingScope: PlatformNotificationActionPolicy.Scope?,
+    incomingFence: PlatformNotificationActionPolicy.Fence?,
+    bootId: String,
+    credentialsAvailable: Boolean = true,
+    deviceLocked: Boolean = false,
+    actionRequiresUserPresence: Boolean = false,
+  ): PlatformHeadlessFence.Decision = PlatformHeadlessFence.decideWithInbox(
+    platformInbox,
+    PlatformHeadlessFence.Input(
+      origin = origin,
+      incomingScope = incomingScope,
+      incomingFence = incomingFence,
+      activeScope = platformInbox.activeScope(),
+      activeFence = platformInbox.activeFence(),
+      retiredScopeKeys = platformInbox.retiredScopeKeys(),
+      bootId = bootId,
+      credentialsAvailable = credentialsAvailable,
+      deviceLocked = deviceLocked,
+      actionRequiresUserPresence = actionRequiresUserPresence,
+    ),
+  )
 
   companion object {
     const val CHANNEL_TASKS = "cetus-session-results"

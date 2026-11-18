@@ -2,9 +2,9 @@
 
 状态：当前开发源码规范。`mobile/v2` 是不兼容旧业务连接的版本；当前版本号未递增，不表示新 APK、bridge 或分发服务已发布、安装或真实连通。历史 `mobile/v1` 发布与验收事实见[发布记录](../releases.md)及[归档](../archive/README.md)。
 
-## 阶段 A 独立平台契约（未接线）
+## 平台契约与 `mobile/v3`（隔离实施）
 
-统一平台的[阶段 A 工程契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)以共享包独立导出新版实体、规范编码/签名、keyset、控制/撤销与未知恢复。整改补齐显式模式 owner、签名时间载体、完整密钥寿命、descriptor snapshot、proof 容差及共享短回执，原缺陷已由[独立验收第 9 节](../gateway/plans/unified-platform-user-permissions/phase-a-review.md#9-整改独立复核2026-11-18)关闭。A-11 时间安全算术和 A-13 复跑见[最新证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#17-阶段-b-研发准入整改与复跑2026-11-18)。用户已授权[阶段 B 隔离实施准入](../gateway/plans/unified-platform-user-permissions/phase-b-entry.md)，真实设备/宿主能力仍阻断，不能宣称完整阶段 A 通过。它不改变下文当前 `mobile/v2`、`account/context/v1`、host-local 业务。后续消费者必须在 ready、同 binding 替换和内容发布之前完成新版能力与授权检查；本次尚未启用这些生产接线。
+统一平台的[阶段 A 工程契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)以共享包独立导出新版实体、规范编码/签名、keyset、控制/撤销与未知恢复。整改补齐显式模式 owner、签名时间载体、完整密钥寿命、descriptor snapshot、proof 容差及共享短回执，原缺陷已由[独立验收第 9 节](../gateway/plans/unified-platform-user-permissions/phase-a-review.md#9-整改独立复核2026-11-18)关闭。A-11 时间安全算术和 A-13 复跑见[最新证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#17-阶段-b-研发准入整改与复跑2026-11-18)。阶段 C 隔离实现使用精确 `/mobile/v3`、`account/context/v2`、`platform/lease/v1` 和 `session/access/v1`。offer、宿主 challenge proof 和 App hello proof 全部验证后才允许 ready、同 binding 替换和业务发布；握手线协议双向 canonical JSON。模式 `applied` ACK 确认中心投递中已签名的完整 `host-policy` 提案，宿主在本机 authority 一次提交持久化后才应答；与在途模式交叉的限制性控制以各自更高 `policyRevision` 收敛（同一 `hostId:policyRevision` 不可重签不同字节）。生产平台业务启用依赖 A-04/A-05；未配置平台的 host-local 业务仍使用下文的 `mobile/v2` 与 `account/context/v1`。见[阶段 C 消费端契约](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)。
 
 ## 1. 范围与责任
 

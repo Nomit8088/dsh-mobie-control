@@ -165,6 +165,72 @@ export interface NativeNotificationAction {
   taskId?: string; sourceId?: string;
 }
 
+// ---- platform transport / secure store / notification scope (phase C, items 16-19) --------
+
+/**
+ * Boot/connection/task fencing triple mirrored from `contracts/platform-transport.ts`.
+ * The native transport rejects a request whose generation no longer matches the live gate, so a
+ * late response after a tailnet restart / network switch / account switch can never commit.
+ */
+export interface NativePlatformGeneration {
+  bootId: string;
+  connectionGeneration: number;
+  taskGeneration: number;
+}
+
+/** Reply shape of a platform API request handled outside the bridge-pinned business transport. */
+export interface NativePlatformResponse {
+  /** Normalised single configured origin the request was sent to. */
+  origin: string;
+  status: number;
+  body: string;
+  connectionGeneration: number;
+}
+
+/** Persistent single-account scope identity (mirrors `store/platform-scope.ts`). */
+export interface NativePlatformScopeRecord {
+  accountId: string;
+  hostId: string;
+  registrationId: string;
+  bindingId: string;
+}
+
+/** Runtime fence for a scope-bound notification/action (mirrors `PlatformRuntimeFence`). */
+export interface NativePlatformFenceRecord {
+  bootId: string;
+  connectionGeneration: number;
+  taskGeneration: number;
+}
+
+/** Result of retiring one platform scope's durable notification/action state. */
+export interface NativePlatformRetirementOutcome {
+  scopeKey: string;
+  completed: boolean;
+  failedStep: string | null;
+  /** Categories that were durably retired before the operation returned. */
+  retired: string[];
+}
+
+/** Headless fence decision for a background/cold-start delivery attempt. */
+export interface NativePlatformHeadlessDecision {
+  outcome: "PROCEED" | "FENCE";
+  reason: string | null;
+  fenced: boolean;
+}
+
+/** One durable notification-inbox record bound to a platform scope. */
+export interface NativePlatformInboxRecord {
+  recordId: string;
+  scopeKey: string;
+  kind: string;
+  notificationId?: string;
+  createdAt: number;
+  actionIds: string[];
+  scope: NativePlatformScopeRecord;
+  fence: NativePlatformFenceRecord;
+  expiresAt?: number;
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
   /** Only the current, explicitly enabled runtime; does not restart after process reclamation. */
@@ -313,6 +379,66 @@ export interface DshMobileNativeApi {
   openCalendarDraft(title: string, beginMs?: number, endMs?: number, note?: string): Promise<boolean>;
   openSmsDraft(phoneNumber: string, body: string): Promise<boolean>;
   openDeepLink(url: string): Promise<boolean>;
+
+  // ---- platform API transport (contracts/platform-transport.ts, phase C item 16) ------
+  /**
+   * Build/replace the ONE independent system-CA HTTPS client over the embedded Tailnet for
+   * `origin` (a single `*.ts.net` FQDN). Business bridge pinning is never reused. Resolves the
+   * initial zeroed generation; call again only to reconfigure the origin/boot.
+   */
+  platformTransportConfigure(origin: string, bootId: string): Promise<NativePlatformGeneration>;
+  platformTransportGeneration(): Promise<NativePlatformGeneration>;
+  platformTransportBumpConnection(): Promise<NativePlatformGeneration>;
+  platformTransportBumpTask(): Promise<NativePlatformGeneration>;
+  platformTransportBumpAll(): Promise<NativePlatformGeneration>;
+  /** Adopt a JS-owned generation into the native fence (monotonic; never lowers). */
+  platformTransportSetGeneration(generation: NativePlatformGeneration): Promise<NativePlatformGeneration>;
+  platformTransportCancelAll(): Promise<void>;
+  platformTransportCancel(requestId: number): Promise<void>;
+  platformTransportDispose(): Promise<void>;
+  /**
+   * Send one platform-API request. `credentialToken` is the bearer for `/api/v1/auth/*`; the two
+   * trust paths must pass null. Proof/keyset headers ride in `headers`. Any 3xx is an error, never
+   * followed; a stale generation aborts before the body is read.
+   */
+  platformRequest(
+    path: string,
+    method: string,
+    body: string | null,
+    credentialToken: string | null,
+    headers: Record<string, string> | null,
+    options: NativePlatformFenceRecord & { requestId: number; timeoutMs: number }
+  ): Promise<NativePlatformResponse>;
+
+  // ---- platform secure store (contracts/storage.ts KeyValueStore, phase C item 16) -----
+  /** Android Keystore AES-GCM + AtomicFile store; durable on resolve, failures always reject. */
+  platformSecureGet(key: string): Promise<string | null>;
+  platformSecureSet(key: string, value: string): Promise<void>;
+  platformSecureDelete(key: string): Promise<void>;
+  platformSecureKeys(prefix: string): Promise<string[]>;
+
+  // ---- platform notification scope lifecycle + inbox (phase C item 19) -----------------
+  platformNotificationsBindScope(scope: NativePlatformScopeRecord, fence: NativePlatformFenceRecord): Promise<boolean>;
+  platformNotificationsClearScope(): Promise<boolean>;
+  platformNotificationsActiveScope(): Promise<NativePlatformScopeRecord | null>;
+  platformNotificationsRetireScope(scope: NativePlatformScopeRecord, categories: string[]): Promise<NativePlatformRetirementOutcome>;
+  platformNotificationsHeadlessDecision(
+    origin: "FRESH_START" | "COLD_START" | "HEADLESS_TASK" | "NOTIFICATION_ACTION" | "BOOT_RECOVERY",
+    scope: NativePlatformScopeRecord | null,
+    fence: NativePlatformFenceRecord | null,
+    bootId: string,
+    credentialsAvailable: boolean,
+    deviceLocked: boolean,
+    actionRequiresUserPresence: boolean
+  ): Promise<NativePlatformHeadlessDecision>;
+  platformNotificationsInbox(scope: NativePlatformScopeRecord): Promise<NativePlatformInboxRecord[]>;
+  platformNotificationsRecord(
+    scope: NativePlatformScopeRecord,
+    fence: NativePlatformFenceRecord,
+    record: { recordId: string; kind: string; actionIds?: string[]; createdAt?: number; expiresAt?: number }
+  ): Promise<boolean>;
+  platformNotificationsMarkRetired(scope: NativePlatformScopeRecord, categories: string[]): Promise<boolean>;
+  platformNotificationsClearRecords(scope: NativePlatformScopeRecord): Promise<boolean>;
 }
 
 export type DshMobileNativeEvents = {
