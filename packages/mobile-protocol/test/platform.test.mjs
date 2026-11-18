@@ -248,6 +248,20 @@ if (process.argv.includes('--vectors')) {
     assert.equal(p.decidePlatformPolicyInstall(policy, { ...policy, hostStatus: 'disabled' }, time).error, 'revision/conflict');
     assert.equal(p.decidePlatformPolicyInstall({ ...policy, revokedLoginSessions: [revocation] }, { ...policy, policyRevision: 9 }, time).error, 'revision/conflict');
   });
+  test('fixed-owner policies pin the original domain and account for all subsequent revisions', () => {
+    const fixed = { ...policy, mode: 'exclusive', exclusiveOwnerAccountId: subject.accountId, fixedOwnerDomainId: 'a'.repeat(64) };
+    const next = { ...fixed, policyRevision: fixed.policyRevision + 1 };
+    const { fixedOwnerDomainId, ...legacy } = next;
+    assert.ok(p.parseHostPolicySnapshot(fixed));
+    assert.deepEqual(p.decidePlatformPolicyInstall(fixed, next, time), { ok: true, value: 'install' });
+    for (const changed of [legacy, { ...next, fixedOwnerDomainId: 'b'.repeat(64) },
+      { ...next, exclusiveOwnerAccountId: id('acc_', 3), members: [], subjectEpochs: [], phoneGrants: [] }]) {
+      assert.equal(p.decidePlatformPolicyInstall(fixed, changed, time).ok, false);
+    }
+    assert.equal(p.decidePlatformPolicyInstall(policy, next, time).ok, false);
+    for (const invalid of [{ ...fixed, fixedOwnerDomainId: 'bad' }, { ...fixed, exclusiveOwnerAccountId: id('acc_', 3) },
+      { ...fixed, mode: 'shared', exclusiveOwnerAccountId: null }]) assert.equal(p.parseHostPolicySnapshot(invalid), null);
+  });
   test('unknown create/fork never replays; trusted host record cannot overwrite existing or empty ACL', () => {
     const record = { kind: 'host-record', operationId: business.operationId, hostId: subject.hostId, sessionId: acl.sessionId, creatorAccountId: subject.accountId };
     for (const status of ['intent', 'host_dispatched', 'unknown', 'host_recorded']) assert.equal(p.decideBusinessRecovery({ ...business, status }, { kind: 'none' }, null), 'reconcile-original');

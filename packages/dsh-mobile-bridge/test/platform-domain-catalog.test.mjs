@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtemp, mkdir, writeFile, rm, realpath, readdir } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { observeDomainCatalog, scanDomainCatalog } from "../src/platform-domain-catalog.ts";
+
+async function fixture(t) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "bridge-domain-catalog-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, "history"), dataDir = join(dir, "bridge");
+  await Promise.all([mkdir(root), mkdir(dataDir)]);
+  const listed = new Map();
+  const list = async () => [...listed.values()];
+  async function add(id, name) {
+    const folder = join(root, "project", id);
+    await mkdir(folder, { recursive: true });
+    const path = join(folder, name);
+    // Deliberately not valid zstd. Membership must not be reported as content validation.
+    await writeFile(path, "fixture");
+    listed.set(id, { header: { id }, location: { path } });
+  }
+  return { root, dataDir, list, add, listed, hostId: "isolated-host" };
+}
+
+test("compares every id and covers all physical generations, including coexisting copies", async t => {
+  const f = await fixture(t);
+  await f.add("opaque-a", "session.jsonl.zstd");
+  await f.add("opaque-a", "session.v4.jsonl.zstd");
+  await f.add("opaque-b", "session.v3.jsonl.zstd");
+  const observation = await scanDomainCatalog(f.root, f.list);
+  assert.deepEqual(observation.counts, { legacy: 1, v3: 1, v4: 1 });
+  assert.deepEqual([observation.providerCount, observation.onDiskCount, observation.missing, observation.extra], [2, 2, 0, 0]);
+  assert.deepEqual(observation.issues, []);
+  assert.equal(observation.contentStatus, "unverified");
+  assert.equal(observation.modeEligible, false);
+  assert.ok(!JSON.stringify(observation).includes("opaque-a"));
+  assert.deepEqual(await readdir(f.dataDir), []);
+  f.listed.delete("opaque-a");
+  f.listed.set("extra", { header: { id: "extra" } });
+  const mismatch = await scanDomainCatalog(f.root, f.list);
+  assert.deepEqual([mismatch.missing, mismatch.extra], [1, 1]);
+  await assert.rejects(observeDomainCatalog(f), /inventory-mismatch/);
+});
+
+test("external addition and deletion each advance the durable observation, including return to old bytes", async t => {
+  const f = await fixture(t);
+  await f.add("a", "session.jsonl.zstd");
+  const first = await observeDomainCatalog(f);
+  assert.equal(first.revision, 1);
+  assert.equal((await observeDomainCatalog(f)).revision, 1);
+  await f.add("b", "session.v3.jsonl.zstd");
+  assert.equal((await observeDomainCatalog(f)).revision, 2);
+  await rm(join(f.root, "project", "b"), { recursive: true });
+  f.listed.delete("b");
+  const third = await observeDomainCatalog(f);
+  assert.equal(third.revision, 3);
+  assert.equal(third.observation.fingerprint, first.observation.fingerprint);
+  await assert.rejects(observeDomainCatalog({ ...f, minimumRevision: 4 }), /revision-rollback/);
+  await assert.rejects(observeDomainCatalog({ ...f, hostId: "different" }), /binding-changed/);
+  await assert.rejects(observeDomainCatalog({ ...f, dataDir: join(f.root, "project") }), /sidecar-in-history/);
+  await rm(join(f.dataDir, "platform-domain-catalog.sqlite"));
+  await assert.rejects(observeDomainCatalog({ ...f, minimumRevision: 3 }), /revision-rollback/);
+});
+
+test("fixed owner marker contributes to the fingerprint without becoming a session", async t => {
+  const f = await fixture(t);
+  const first = await observeDomainCatalog(f);
+  await writeFile(join(f.root, ".cetus-fixed-owner.v1"), "fixture");
+  const marked = await observeDomainCatalog(f);
+  assert.equal(marked.revision, first.revision + 1);
+  assert.equal(marked.observation.onDiskCount, 0);
+  await mkdir(join(f.root, ".cetus-fixed-owner.v2"));
+  await writeFile(join(f.root, ".cetus-fixed-owner.v2", "unexpected"), "fixture");
+  await assert.rejects(observeDomainCatalog(f), /unknown-session-entry/);
+});
+
+test("future sidecar schema fails closed with its contents intact", async t => {
+  const f = await fixture(t);
+  const file = join(f.dataDir, "platform-domain-catalog.sqlite");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA user_version=2; CREATE TABLE future(id INTEGER)");
+    await assert.rejects(observeDomainCatalog(f), /unsupported-sidecar-schema/);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
+    assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema").all().map(r => r.name), ["future"]);
+  } finally { db.close(); }
+});
+
+// Explicit, read-only installed-host probe. Select this single test with --test-name-pattern.
+// Metadata may drift while the real host is active; report it independently of ID coverage.
+test("installed read-only physical catalog", { skip: !process.env.DSH_CATALOG_RUNTIME }, async () => {
+  assert.ok(process.permission && process.execArgv.includes("--permission"));
+  assert.ok(!process.permission.has("fs.write"));
+  assert.ok(![...process.execArgv, process.env.NODE_OPTIONS ?? ""].some(x => x.includes("--allow-fs-write")));
+  const load = pkg => import(pathToFileURL(join(process.env.DSH_CATALOG_RUNTIME, "node_modules", "@deepseek-ai", pkg, "lib", "index.js")).href);
+  const { Context } = await load("cordis");
+  const jsonl = await load("dsh-session-persistence-jsonl");
+  const ctx = new Context();
+  try {
+    const root = join(homedir(), ".dsh", "sessions");
+    const plugin = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root });
+    await plugin.await();
+    const { providerCount, onDiskCount, missing, extra, counts, issues } = await scanDomainCatalog(root, () => ctx.get("sessionPersistence").list());
+    console.log(JSON.stringify({ providerCount, onDiskCount, missing, extra, counts, issues }));
+    assert.deepEqual([missing, extra], [0, 0]);
+    assert.deepEqual(issues.filter(issue => issue !== "disk-changed"), []);
+  } finally { await ctx.fiber.dispose(); }
+});
+
+test("concurrent observer cannot commit an obsolete revision", async t => {
+  const f = await fixture(t);
+  await f.add("a", "session.v4.jsonl");
+  await observeDomainCatalog(f);
+  await f.add("b", "session.v3.jsonl");
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const stale = observeDomainCatalog({ ...f, list: async () => { entered.resolve(); await release.promise; return f.list(); } });
+  await entered.promise;
+  try { assert.equal((await observeDomainCatalog(f)).revision, 2); }
+  finally { release.resolve(); }
+  await assert.rejects(stale, /stale-observation/);
+  assert.equal((await observeDomainCatalog(f)).revision, 2);
+});
+
+test("in-flight change, future generations, missing provider path and errors block without leaking contents", async t => {
+  const f = await fixture(t);
+  await f.add("a", "session.v3.jsonl.zstd");
+  await assert.rejects(observeDomainCatalog({ ...f, list: async () => {
+    await f.add("b", "session.v4.jsonl.zstd"); return f.list();
+  } }), /disk-changed/);
+  await assert.rejects(observeDomainCatalog({ ...f, list: async () => [{ header: { id: "a" } }] }), /unmatched-location/);
+  await assert.rejects(scanDomainCatalog(f.root, async () => { throw Error("PRIVATE_CONTENT"); }), { message: "domain-catalog/source-unavailable" });
+  await f.add("c", "session.v99.jsonl.zstd");
+  await assert.rejects(observeDomainCatalog(f), /unsupported-artifact/);
+});

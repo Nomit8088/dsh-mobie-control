@@ -11,6 +11,10 @@
       "default": "./lib/index.js"
     },
     "./client": "./client/index.js",
+    "./platform-provider": {
+      "types": "./lib/platform-provider.d.ts",
+      "default": "./lib/platform-provider.js"
+    },
     "./plugin-interactions": {
       "types": "./lib/plugin-interactions.d.ts",
       "default": "./lib/plugin-interactions.js"

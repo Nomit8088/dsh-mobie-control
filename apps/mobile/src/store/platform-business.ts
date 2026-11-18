@@ -7,8 +7,12 @@ import {
   checkPlatformTime,
   fromUtf8,
   PLATFORM_BUSINESS_PATH,
+  platformBindingIdFromDigest,
+  platformBindingIdInput,
   toHex,
+  utf8,
   type AccountContextV2,
+  type PlatformBusinessBinding,
   type SessionPage,
 } from "@dsh-mobile/protocol";
 import type { PlatformAccountClient, PlatformAccountFailure } from "../agent/platform-account.ts";
@@ -32,19 +36,7 @@ export interface PlatformBindingSubject {
 }
 
 /** Only an independently authenticated provider may construct this descriptor. */
-export interface VerifiedPlatformBinding extends PlatformBindingSubject {
-  readonly bindingId: string;
-  readonly socketUrl: string;
-  readonly tlsSpkiSha256B64: string;
-  readonly hostPublicKey: string;
-  readonly hostKeyFingerprint: string;
-  readonly expiresAt: number;
-}
-
-export type VerifiedPlatformBindingSource = (
-  subject: PlatformBindingSubject,
-  signal: AbortSignal,
-) => Promise<VerifiedPlatformBinding | null>;
+export type VerifiedPlatformBinding = Readonly<PlatformBusinessBinding>;
 
 export interface PlatformBusinessSession {
   readonly sessionId: string;
@@ -65,12 +57,11 @@ export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailur
 
 interface Options {
   account: Pick<PlatformAccountClient, "getSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
-    "bumpConnection" | "getTrust" | "sampleTrustedTime" | "syncTime" | "activate" | "acceptScope">;
+    "bumpConnection" | "getTrust" | "sampleTrustedTime" | "syncTime" | "activate" | "acceptScope" | "getBusinessBinding">;
   platformId: string;
   platformOrigin: string;
   crypto: DeviceCrypto;
   transport: PinnedTransport;
-  resolveBinding?: VerifiedPlatformBindingSource;
 }
 
 interface Active {
@@ -98,6 +89,11 @@ function validateBinding(value: VerifiedPlatformBinding, subject: PlatformBindin
   if (pin.length !== 32 || base64Encode(pin) !== value.tlsSpkiSha256B64
     || key.length !== 32 || b64urlEncode(key) !== value.hostPublicKey
     || toHex(sha256(key)) !== value.hostKeyFingerprint) throw unavailable();
+  // The id is derived from the subject tuple, not chosen by the producer: a binding re-issued for
+  // another host/account/device cannot keep a previously trusted id.
+  if (value.bindingId !== platformBindingIdFromDigest(toHex(sha256(utf8(platformBindingIdInput(subject)))))) {
+    throw unavailable();
+  }
   return { ...subject, bindingId: value.bindingId, socketUrl: url.href, tlsSpkiSha256B64: value.tlsSpkiSha256B64,
     hostPublicKey: value.hostPublicKey, hostKeyFingerprint: value.hostKeyFingerprint, expiresAt: value.expiresAt };
 }
@@ -145,8 +141,7 @@ export class PlatformBusinessStore {
 
   async connect(input: { hostId: string; registrationId: string; signal?: AbortSignal }): Promise<PlatformBusinessConnectResult> {
     this.disconnect();
-    const { account, resolveBinding } = this.options;
-    if (!resolveBinding) return { ok: false, error: "binding-unavailable" };
+    const { account } = this.options;
     const session = account.getSession();
     if (session === null) return { ok: false, error: "not-logged-in", recoverable: true };
     const controller = new AbortController();
@@ -176,13 +171,17 @@ export class PlatformBusinessStore {
       if (!isCurrent()) return failed;
       const time = account.sampleTrustedTime();
       if (!checkPlatformTime(time).ok) return failed;
-      const incoming = await resolveBinding(subject, controller.signal);
+      // The device proves its own logged-in account to the center and receives the host enrollment;
+      // this is the only producer of a binding the store can trust.
+      const incoming = await account.getBusinessBinding({
+        hostId: input.hostId, registrationId: input.registrationId, signal: controller.signal,
+      });
       if (!isCurrent()) return failed;
-      if (incoming === null) return { ok: false, error: "binding-unavailable" };
+      if (!incoming.ok) return incoming;
       const bindingTime = account.sampleTrustedTime();
       if (!checkPlatformTime(bindingTime).ok) return failed;
       let binding: VerifiedPlatformBinding;
-      try { binding = validateBinding(incoming, subject, bindingTime.now); } catch {
+      try { binding = validateBinding(incoming.value, subject, bindingTime.now); } catch {
         return { ok: false, error: "binding-invalid" };
       }
       const activation = await account.activate({ hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal });

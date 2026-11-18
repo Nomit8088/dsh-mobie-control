@@ -16,15 +16,19 @@
  */
 import {
   advancePlatformTime,
+  isPlatformBase64url,
   platformCanonicalJson,
   verifyPlatformTimeResponse,
   PLATFORM_TIME_PATH,
+  type HostPolicySnapshot,
   type PlatformAudience,
   type PlatformTime,
   type PlatformTimeRequest,
   type PlatformVerify,
 } from "@dsh-mobile/protocol";
-import { randomBytes } from "node:crypto";
+import { resolve } from "node:path";
+import { FixedOwnerDomain, type FixedOwnerClaim } from "./platform-fixed-owner.ts";
+import { createHash, randomBytes } from "node:crypto";
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
@@ -49,6 +53,96 @@ function b64(bytes: number): string {
   return randomBytes(bytes).toString("base64url");
 }
 
+/** A protocol account id: `acc_` + exactly 16 bytes base64url (canonical low bits). */
+function isAccountId(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("acc_") && isPlatformBase64url(value.slice(4), 16);
+}
+/** A protocol registration id: `reg_` + exactly 16 bytes base64url. */
+function isRegistrationId(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("reg_") && isPlatformBase64url(value.slice(4), 16);
+}
+/** A protocol device id: `d_` + 32 lowercase hex characters. */
+function isDeviceId(value: unknown): value is string {
+  return typeof value === "string" && /^d_[0-9a-f]{32}$/.test(value);
+}
+/** A protocol binding id: `b_` + 32 lowercase hex characters. */
+function isBindingId(value: unknown): value is string {
+  return typeof value === "string" && /^b_[0-9a-f]{32}$/.test(value);
+}
+function nonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * The advertised business endpoint exactly as the gateway stores it: a Tailnet
+ * `wss://<host>:<port>/mobile/v3` URL and a standard-base64 SHA-256 SPKI pin.
+ * Rejects credentials, query, fragment, non-canonical base64 and wrong lengths,
+ * mirroring the gateway's `validEndpoint` check.
+ */
+function parseBusinessEndpoint(input: unknown): { socketUrl: string; tlsSpkiSha256B64: string } | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const keys = Object.keys(input);
+  if (keys.length !== 2 || !Object.hasOwn(input, "socketUrl") || !Object.hasOwn(input, "tlsSpkiSha256B64")) return null;
+  const { socketUrl, tlsSpkiSha256B64 } = input as { socketUrl: unknown; tlsSpkiSha256B64: unknown };
+  if (typeof socketUrl !== "string" || typeof tlsSpkiSha256B64 !== "string") return null;
+  const pin = Buffer.from(tlsSpkiSha256B64, "base64");
+  if (pin.length !== 32 || pin.toString("base64") !== tlsSpkiSha256B64) return null;
+  try {
+    const url = new URL(socketUrl);
+    if (url.protocol !== "wss:" || url.pathname !== "/mobile/v3") return null;
+    if (url.username || url.password || url.hash || url.search) return null;
+  } catch {
+    return null;
+  }
+  return { socketUrl, tlsSpkiSha256B64 };
+}
+
+type WireFixedOwnerCheckpoint = NonNullable<WireControlPoll["fixedOwnerCheckpoint"]>;
+type WirePhoneBinding = NonNullable<WireControlPoll["phoneBindings"]>[number];
+
+/**
+ * Validate the center's fixed-owner checkpoint. An absent checkpoint (undefined
+ * or null) is valid — the host simply has no claim yet. A present but malformed
+ * checkpoint is `false`: the round must fail rather than trust a half-parsed
+ * authority watermark (fail-closed, no silent acceptance).
+ */
+function parseFixedOwnerCheckpoint(raw: unknown): WireFixedOwnerCheckpoint | undefined | false {
+  if (raw === undefined || raw === null) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const checkpoint = raw as Record<string, unknown>;
+  if (typeof checkpoint.domainId !== "string" || !/^[0-9a-f]{64}$/.test(checkpoint.domainId)) return false;
+  if (!isAccountId(checkpoint.ownerId)) return false;
+  if (!nonNegativeInteger(checkpoint.policyRevision) || !nonNegativeInteger(checkpoint.controlCursor)) return false;
+  return {
+    domainId: checkpoint.domainId,
+    ownerId: checkpoint.ownerId,
+    policyRevision: checkpoint.policyRevision,
+    controlCursor: checkpoint.controlCursor,
+  };
+}
+
+/**
+ * Validate one polled phone binding. Invalid entries are skipped (never mapped
+ * into admission), matching the phone-ownership grant rules: a binding only
+ * resolves when its ids and public key are canonical protocol values.
+ */
+function parsePhoneBinding(raw: unknown): WirePhoneBinding | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const phone = raw as Record<string, unknown>;
+  if (!isBindingId(phone.bindingId) || !isAccountId(phone.accountId)) return null;
+  if (!isRegistrationId(phone.registrationId) || !isDeviceId(phone.deviceId)) return null;
+  if (typeof phone.publicKey !== "string") return null;
+  const key = Buffer.from(phone.publicKey, "base64url");
+  if (key.length !== 32 || key.toString("base64url") !== phone.publicKey) return null;
+  return {
+    bindingId: phone.bindingId,
+    accountId: phone.accountId,
+    registrationId: phone.registrationId,
+    deviceId: phone.deviceId,
+    publicKey: phone.publicKey,
+  };
+}
+
 export interface PlatformClockSample {
   bootId: string;
   monotonicMs: number;
@@ -62,15 +156,9 @@ export interface PlatformPlaneOptions {
   origin: string;
   platformId: string;
   dataDir: string;
-  /**
-   * OPTIONAL, and only ever supplied by an out-of-band, test-only fixture.
-   * Production MUST NOT set this: there is no CLI/config path to it, and the
-   * legacy pairing store (`store.current.devices`/`bindings`) is NOT an
-   * acceptable source. When absent, no platform-scoped binding can be resolved,
-   * so `createHandshakeSession()` disallows every mobile/v3 offer — the fail-
-   * closed default for an unproven (A-05) provider.
-   */
-  verifiedProvider?: PlatformVerifiedProvider;
+  /** Local, revocable evidence of backend identity only. */
+  provider?: PlatformVerifiedProvider;
+  endpoint?: { socketUrl: string; tlsSpkiSha256B64: string };
   dshVersion: string;
   bridgeVersion: string;
   /** Injected for tests; defaults to a real node HTTPS transport to `origin`. */
@@ -81,17 +169,7 @@ export interface PlatformPlaneOptions {
   now?: () => number;
 }
 
-/**
- * Explicit, test-only evidence that a *verified* durable provider (A-05) exists
- * AND a platform-scoped binding can be resolved from grant proof / host
- * metadata — never from the legacy pairing store. Only an isolated test may
- * construct this; there is no production wiring for it.
- */
-export interface PlatformVerifiedProvider {
-  readonly kind: "test-only-verified-provider";
-  /** Platform-scoped binding from verified platform evidence (NOT legacy store). */
-  resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
-}
+import type { PlatformVerifiedProvider } from "./platform-provider.ts";
 
 export interface PlatformPlaneDurabilityReport {
   authority: AuthorityStore["durability"];
@@ -116,6 +194,64 @@ export class PlatformPlane {
   private readonly transport: PlatformHttpTransport;
   private readonly hostSigner: Ed25519Signer;
   private readonly verifiedProvider: PlatformVerifiedProvider | undefined;
+  private readonly dataDir: string;
+  private endpoint: PlatformPlaneOptions['endpoint'];
+  /** True after a host registration was accepted; late endpoints then re-register. */
+  private registered = false;
+  private domain?: FixedOwnerDomain;
+  private claim?: FixedOwnerClaim;
+  private bindings = new Map<string, LocalBinding>();
+  private checkpoint?: WireControlPoll['fixedOwnerCheckpoint'];
+  private checkpointTime = 0;
+  private catalogRevision: number | undefined;
+  get providerIdentity() { return this.verifiedProvider?.identity(); }
+  get observedCatalogRevision() { return this.providerIdentity ? this.catalogRevision : undefined; }
+
+  async observeCatalog(): Promise<void> {
+    const provider = this.verifiedProvider;
+    const identity = provider?.identity();
+    if (!provider || !identity || identity.hostId !== this.hostId) return;
+    const { observeDomainCatalog } = await import("./platform-domain-catalog.ts");
+    try {
+      const { revision } = await observeDomainCatalog({ root: identity.canonicalRoot, hostId: this.hostId,
+        dataDir: this.dataDir, list: () => provider.list(), minimumRevision: this.catalogRevision });
+      if (provider.identity() !== identity) throw new Error("provider: stale catalog observation");
+      // A fixed owner includes new desktop sessions in the same physical root.
+      this.catalogRevision = revision;
+    } catch (error) {
+      provider.close();
+      throw error;
+    }
+  }
+
+  /** Requires independently implemented domain-wide writer and binding authority. */
+  protected hasDomainAuthority(): boolean {
+    try {
+      const policy = this.authority.current.policy, checkpoint = this.checkpoint, claim = this.claim;
+      return !!(this.providerIdentity && policy && claim && checkpoint && this.domain && !this.stopped &&
+        this.clock().monotonicMs - this.checkpointTime < 60_000 &&
+        policy.fixedOwnerDomainId === this.domain.domainId && policy.mode === 'exclusive' &&
+        policy.exclusiveOwnerAccountId === claim.ownerId && checkpoint.domainId === this.domain.domainId &&
+        checkpoint.ownerId === claim.ownerId && checkpoint.controlCursor === this.authority.current.controlCursor &&
+        checkpoint.policyRevision === policy.policyRevision && this.domain.floor(claim) === this.authority.commitGeneration);
+    } catch { return false; }
+  }
+
+  protected claimProposal(proposal: HostPolicySnapshot | undefined, operationId: string): boolean {
+    try {
+      // No verifiable signed target snapshot means there is nothing to claim; the
+      // control client classifies that delivery as revision/conflict, never applied.
+      if (!proposal) return false;
+      if (!this.healthy || this.stopped || !this.providerIdentity || !this.domain || this.catalogRevision === undefined ||
+        proposal.fixedOwnerDomainId !== this.domain.domainId || proposal.mode !== 'exclusive' || !proposal.exclusiveOwnerAccountId) return false;
+      if (!this.claim && this.authority.current.policy !== null) return false;
+      const expected = { hostId: this.hostId, platformId: this.platformId, ownerId: proposal.exclusiveOwnerAccountId,
+        operationId, authorityPath: resolve(this.authority.filePath) };
+      this.domain.claim(expected);
+      this.claim = expected;
+      return true;
+    } catch { return false; }
+  }
   private readonly verify: PlatformVerify;
   private readonly clock: () => PlatformClockSample;
   private readonly now: () => number;
@@ -143,7 +279,11 @@ export class PlatformPlane {
     this.clock = options.clock ?? (() => ({ bootId: `boot-${process.pid}`, monotonicMs: Math.round(performance.now()), wallClockMs: this.now() }));
     this.bootSample = this.clock();
     this.verify = options.verify ?? verifyEd25519;
-    this.verifiedProvider = options.verifiedProvider;
+    this.verifiedProvider = options.provider;
+    this.dataDir = options.dataDir;
+    this.endpoint = options.endpoint;
+    const identity = this.providerIdentity;
+    if (identity && identity.hostId === this.hostId) this.domain = new FixedOwnerDomain(identity.canonicalRoot);
     this.transport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin });
 
     this.trust = new PlatformTrustStore({
@@ -154,6 +294,13 @@ export class PlatformPlane {
     });
     this.authority = new AuthorityStore({
       filePath: `${options.dataDir}/platform-authority.json`,
+      reserveGeneration: (previous, next) => {
+        if (this.claim && this.domain) {
+          const floor = this.domain.floor(this.claim);
+          if (floor !== previous && floor !== 0) throw new Error('fixed-owner: authority generation mismatch');
+          this.domain.advance(this.claim, floor, next);
+        }
+      },
       hostId: options.hostId,
       now: this.now,
     });
@@ -162,9 +309,9 @@ export class PlatformPlane {
       hostId: options.hostId,
       time: () => this.time(),
       halted: () => this.trust.isHalted(),
-      // Fail-closed: only an explicit test-only verified provider authorizes
+      // Identity and catalog observations alone cannot authorize
       // business admission. A running control loop is NOT evidence of A-05.
-      verified: () => this.verifiedProvider !== undefined,
+      verified: () => this.hasDomainAuthority(),
       // C-01: an accepted connection is re-authorized against the CURRENT
       // platform binding on every request/publication, so a revoked, re-bound or
       // superseded binding stops acting immediately. Same provider as the
@@ -183,15 +330,20 @@ export class PlatformPlane {
       verify: this.verify,
       // Fail-closed: without a verified durable provider a mode change is
       // blocked, not applied.
-      canApplyMode: () => this.verifiedProvider !== undefined,
+      canApplyMode: (proposal, id) => this.claimProposal(proposal, id),
     });
   }
 
   /** Load durable state and, on first boot, bootstrap trust from the origin. */
   async start(options: { registerHost?: boolean } = {}): Promise<void> {
     this.healthy = false;
+    await this.observeCatalog().catch(() => undefined);
     this.trust.load();
-    this.authority.load({ freshOk: true });
+    this.claim = this.domain?.read();
+    if (this.claim && (this.claim.hostId !== this.hostId || this.claim.platformId !== this.platformId ||
+      this.claim.authorityPath !== resolve(this.authority.filePath))) throw new Error('fixed-owner: authority location mismatch');
+    this.authority.load({ freshOk: !this.claim });
+    if (this.claim && this.domain?.floor(this.claim) !== this.authority.commitGeneration) throw new Error('fixed-owner: authority generation mismatch');
     if (this.trust.keyset === null) {
       await this.bootstrapKeyset();
     }
@@ -218,7 +370,7 @@ export class PlatformPlane {
    * mobile/v3 business path stays disabled until A-05 is genuinely verified.
    */
   get businessAvailable(): boolean {
-    return this.available && this.verifiedProvider !== undefined;
+    return this.available && this.hasDomainAuthority();
   }
 
   private async bootstrapKeyset(): Promise<void> {
@@ -272,13 +424,37 @@ export class PlatformPlane {
   }
 
   async registerHost(): Promise<{ approval: string; hostId: string }> {
-    return this.control.registerHost({
+    const result = await this.control.registerHost({
       displayName: this.hostName,
       description: "DSH Mobile bridge",
+      // The gateway rejects a fixed-owner domain without the business endpoint it
+      // fences, so both are sent together and only once the endpoint is known
+      // (it is advertised by the transport after this plane is constructed).
+      ...(this.domain && this.providerIdentity && this.catalogRevision !== undefined && this.endpoint
+        ? { fixedOwnerDomainId: this.domain.domainId, endpoint: this.endpoint }
+        : {}),
       osVersion: process.platform,
       dshVersion: this.dshVersion,
       bridgeVersion: this.bridgeVersion,
     });
+    this.registered = true;
+    return result;
+  }
+
+  /**
+   * Report the business endpoint once `transport.start()` has bound a listener
+   * (the WS URL only exists after the plane is constructed). The endpoint is
+   * held for the next registration; when a fixed-owner host is already
+   * registered, its registration is replayed with `fixedOwnerDomainId` +
+   * `endpoint` so the gateway can report the fixed domain.
+   */
+  async reportBusinessEndpoint(endpoint: { socketUrl: string; tlsSpkiSha256B64: string }): Promise<void> {
+    const valid = parseBusinessEndpoint(endpoint);
+    if (!valid) throw new Error("platform: invalid business endpoint");
+    this.endpoint = valid;
+    if (this.registered && this.domain && this.providerIdentity && this.catalogRevision !== undefined) {
+      await this.registerHost();
+    }
   }
 
   /** The trusted-time value used by every decision at call time. */
@@ -302,8 +478,8 @@ export class PlatformPlane {
    * this resolves nothing, so a legacy `store.devices`/`bindings` entry can never
    * become platform trust.
    */
-  private resolvePlatformBinding(bindingId: string): LocalBinding | undefined {
-    return this.verifiedProvider ? this.verifiedProvider.resolvePlatformBinding(bindingId) : undefined;
+  protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined {
+    return this.hasDomainAuthority() ? this.bindings.get(bindingId) : undefined;
   }
 
   /** A fresh handshake session for one mobile/v3 connection. */
@@ -336,6 +512,16 @@ export class PlatformPlane {
     // already inside one commit/ACK completes (authority is fsynced per commit,
     // so it is never lost), but nothing new begins after stopAdmission().
     if (this.stopped) return poll;
+    this.checkpoint = undefined;
+    this.bindings.clear();
+    // The checkpoint is the per-poll authority watermark used by admission. A
+    // malformed value fails the whole round (control-loop backoff) and marks the
+    // plane unhealthy instead of being stored half-parsed.
+    const checkpoint = parseFixedOwnerCheckpoint(poll.fixedOwnerCheckpoint);
+    if (checkpoint === false) {
+      this.healthy = false;
+      throw new Error("platform: invalid fixed-owner checkpoint");
+    }
     // Finalize any lost-ACK results the center now holds (by ORIGINAL id).
     for (const entry of poll.reconciliation ?? []) {
       if (this.stopped) return poll;
@@ -344,6 +530,21 @@ export class PlatformPlane {
     for (const delivery of poll.deliveries) {
       if (this.stopped) return poll;
       await this.control.applyAndAck(delivery);
+    }
+    this.checkpoint = checkpoint;
+    this.checkpointTime = this.clock().monotonicMs;
+    const policy = this.authority.current.policy;
+    if (policy && this.hasDomainAuthority() && Array.isArray(poll.phoneBindings)) {
+      for (const raw of poll.phoneBindings) {
+        const phone = parsePhoneBinding(raw);
+        if (!phone || phone.accountId !== this.claim?.ownerId) continue;
+        const grant = policy.phoneGrants.find(g => g.registrationId === phone.registrationId && g.accountId === phone.accountId &&
+          g.deviceId === phone.deviceId && g.status === 'enabled');
+        if (!grant) continue;
+        const key = Buffer.from(phone.publicKey, 'base64url');
+        this.bindings.set(phone.bindingId, {bindingId:phone.bindingId, deviceId:phone.deviceId, devicePublicKey:phone.publicKey,
+          deviceKeyFingerprint:createHash('sha256').update(key).digest('hex'), certificateExpiresAt:policy.expiresAt});
+      }
     }
     return poll;
   }
@@ -436,6 +637,7 @@ export class PlatformPlane {
     if (this.refreshing || this.stopped) return;
     this.refreshing = true;
     try {
+      await this.track(() => this.observeCatalog().catch(() => undefined));
       await this.track(() => this.refreshKeyset().catch(() => undefined));
       await this.track(() => this.refreshTime().catch(() => undefined));
     } finally {
@@ -475,6 +677,8 @@ export class PlatformPlane {
     //    pending publication fence now denies.
     this.admission.stopAdmission();
     this.stopped = true;
+    this.healthy = false;
+    this.verifiedProvider?.close();
     if (this.controlTimer !== undefined) {
       clearTimeout(this.controlTimer);
       this.controlTimer = undefined;

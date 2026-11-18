@@ -21,7 +21,7 @@
  *     is treated as `unknown` and never applied); `blocked`/`failed` are stored
  *     as terminal and never auto-retried or turned into a success.
  */
-import { type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
 import type { PlatformTrustStore } from "./platform-trust.ts";
 import type { PlatformHttpTransport, PlatformProofKey } from "./platform-http.ts";
@@ -40,6 +40,19 @@ export interface WireControlPoll {
     desiredRevision: number;
     appliedRevision: number;
     controlCursor: number;
+    fixedOwnerCheckpoint?: {
+        domainId: string;
+        ownerId: string;
+        policyRevision: number;
+        controlCursor: number;
+    };
+    phoneBindings?: {
+        bindingId: string;
+        accountId: string;
+        registrationId: string;
+        deviceId: string;
+        publicKey: string;
+    }[];
     deliveries: WireControlDelivery[];
     reconciliation: Array<{
         delivery: WireControlDelivery;
@@ -78,8 +91,13 @@ export interface ControlClientOptions {
      * explicit, test-only verified durable provider (A-05), a mode change is
      * ACKed as `blocked` and never silently applied. This is the fail-closed
      * default — a running poll loop is NOT evidence of A-05.
+     *
+     * `proposal` is `undefined` when the delivery carries no verifiable signed
+     * target snapshot. The host-availability decision is still made first: a bare
+     * revision bump must be classified as `authority/unavailable` (cannot apply a
+     * mode change at all) before it is classified as `revision/conflict`.
      */
-    canApplyMode?: () => boolean;
+    canApplyMode?: (proposal: HostPolicySnapshot | undefined, operationId: string) => boolean;
 }
 /**
  * `resultDigest = SHA-256(canonical({hostId, desiredRevision, operationId,
@@ -113,6 +131,11 @@ export declare class PlatformControlClient {
         osVersion: string;
         dshVersion: string;
         bridgeVersion: string;
+        fixedOwnerDomainId?: string;
+        endpoint?: {
+            socketUrl: string;
+            tlsSpkiSha256B64: string;
+        };
     }): Promise<{
         approval: string;
         hostId: string;

@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { PlatformApi } from "./platform-api.js";
 import { PlatformAuth } from "./platform-auth.js";
-import { PlatformHttpError } from "./platform-common.js";
+import { LeasePermissionError, PlatformHttpError } from "./platform-common.js";
 import { PlatformControl } from "./platform-control.js";
 import { header, htmlResponse, jsonResponse, originCheck, safeHeaders } from "./platform-http-wire.js";
 import { PlatformSigning } from "./platform-signing.js";
@@ -59,8 +59,11 @@ export async function startPlatform(options) {
                     res.setHeader('Connection', 'close');
                 if (failure.status === 429)
                     res.setHeader('Retry-After', '60');
-                if (path.startsWith('/api/') || !/^\/[A-Za-z0-9_/-]*$/.test(path))
-                    jsonResponse(res, failure.status, { error: failure.code });
+                if (path.startsWith('/api/') || !/^\/[A-Za-z0-9_/-]*$/.test(path)) {
+                    const detail = path === '/api/v1/business-leases' && failure instanceof LeasePermissionError
+                        ? { reason: failure.reason } : {};
+                    jsonResponse(res, failure.status, { error: failure.code, ...detail });
+                }
                 else
                     htmlResponse(res, failure.status, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Request failed</title><main><h1>Request failed</h1><p>${failure.code}</p><p><a href="/">Back to console</a></p></main></html>`);
             });

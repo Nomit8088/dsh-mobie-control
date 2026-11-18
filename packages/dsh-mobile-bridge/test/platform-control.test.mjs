@@ -26,6 +26,14 @@ import { createPlatformBusinessHandshakeClient } from '../../../apps/mobile/src/
 // loopback guard re-checks the Host header).
 // ---------------------------------------------------------------------------
 
+// Positive control only: production Plane has no authority injection option.
+class FixturePlane extends PlatformPlane {
+  constructor(options, resolve = () => undefined) { super(options); this.resolve = resolve; }
+  hasDomainAuthority() { return true; }
+  claimProposal() { return true; }
+  resolvePlatformBinding(id) { return this.resolve(id); }
+}
+
 const origin = 'https://gateway.fixture.ts.net';
 const host = new URL(origin).host;
 const username = 'fixture.admin';
@@ -205,17 +213,10 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
     publicKey: new Uint8Array(bridge.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)),
     privateKey: new Uint8Array(bridge.privateKey.export({ format: 'der', type: 'pkcs8' })),
   };
-  const plane = new PlatformPlane({
+  const plane = new FixturePlane({
     hostId, hostName: 'Fixture Host', hostIdentity, origin, platformId: env.issuer, dataDir: planeDir,
-    // Test-only verified provider: this fixture asserts the device key it created,
-    // standing in for real grant-proof/host-metadata binding evidence. Production
-    // has no such provider, so it resolves nothing and disables mobile/v3.
-    verifiedProvider: {
-      kind: 'test-only-verified-provider',
-      resolvePlatformBinding: id => (binding && id === binding.bindingId ? binding : undefined),
-    },
     dshVersion: 'fixture', bridgeVersion: 'fixture', transport,
-  });
+  }, id => binding?.bindingId === id ? binding : undefined);
   await plane.start({ registerHost: false });
   const registration = await plane.registerHost();
   assert.equal(registration.approval, 'pending');
@@ -425,9 +426,8 @@ test('bridge recovers a mode snapshot from durable state after the center accept
     publicKey: new Uint8Array(bridge.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)),
     privateKey: new Uint8Array(bridge.privateKey.export({ format: 'der', type: 'pkcs8' })),
   };
-  const makePlane = transport => new PlatformPlane({
+  const makePlane = transport => new FixturePlane({
     hostId, hostName: 'Fixture Host', hostIdentity, origin, platformId: env.issuer, dataDir: planeDir,
-    verifiedProvider: { kind: 'test-only-verified-provider', resolvePlatformBinding: () => undefined },
     dshVersion: 'fixture', bridgeVersion: 'fixture', transport,
   });
 

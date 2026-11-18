@@ -21,6 +21,32 @@ export function exact(value, checks) {
     requirePlatform(platformExact(value, checks));
     return value;
 }
+/**
+ * Exact validation for payloads whose shape grew optional trailing fields while the legacy
+ * shape must keep working: every required key must be present, optional keys may be absent,
+ * and any key outside the two tables is rejected. Validation errors stay `request/invalid`.
+ */
+export function exactWithOptional(value, required, optional) {
+    requirePlatform(value !== null && typeof value === 'object' && !Array.isArray(value));
+    const source = value;
+    const requiredChecks = required;
+    const optionalChecks = optional;
+    const requiredKeys = Object.keys(requiredChecks);
+    const optionalKeys = Object.keys(optionalChecks);
+    requirePlatform(requiredKeys.every(key => Object.hasOwn(source, key))
+        && Object.keys(source).every(key => requiredKeys.includes(key) || optionalKeys.includes(key)));
+    for (const key of requiredKeys) {
+        const check = requiredChecks[key];
+        requirePlatform(check !== undefined && check(source[key]));
+    }
+    for (const key of optionalKeys) {
+        if (!Object.hasOwn(source, key))
+            continue;
+        const check = optionalChecks[key];
+        requirePlatform(check !== undefined && check(source[key]));
+    }
+    return value;
+}
 export function header(req, name) {
     const values = req.headersDistinct[name];
     requirePlatform(values === undefined || values.length === 1);

@@ -133,4 +133,6 @@ export const Config = z.object({
      * the first mobile/v3 connection. Defaults on when an origin is configured.
      */
     platformControlEnabled: z.boolean().default(true),
+    platformProviderEnabled: z.boolean().default(false),
+    platformHistoryRoot: z.string(),
 });

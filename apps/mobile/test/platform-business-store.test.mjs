@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
+import { platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
 import { PlatformBusinessStore } from "../src/store/platform-business.ts";
 import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform-authority.ts";
 import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
@@ -31,7 +31,6 @@ const ORIGIN = "https://gateway.fixture.ts.net";
 const SOCKET_URL = "wss://gateway.fixture.ts.net/mobile/v3";
 const PLATFORM = "plat_fixture";
 const HOST_ID = `h_${"1".repeat(32)}`;
-const BINDING_ID = `b_${"3".repeat(32)}`;
 const DAY = 24 * 3600 * 1000;
 const id = (prefix) => `${prefix}${randomBytes(16).toString("base64url")}`;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
@@ -61,7 +60,7 @@ function trustStore(dir, platform) {
 }
 
 /** Real bridge-side handshake session + a producer-shaped device binding. */
-function fixture() {
+function fixture(options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "app-business-"));
   const platform = keypair();
   const host = keypair();
@@ -72,6 +71,10 @@ function fixture() {
   const deviceId = `d_${"2".repeat(32)}`;
   const leaseId = id("lease_");
   const loginSessionId = id("ls_");
+  // Production gateways and the App both derive the id from this exact subject tuple.
+  const bindingId = platformBindingIdFromDigest(sha256(platformBindingIdInput({ platformId: PLATFORM,
+    platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId, deviceId,
+    deviceKeyFingerprint: device.fingerprint })).toString("hex"));
   const authEpoch = { account: 1, host: 1, registration: 1, membership: 1, grant: 1 };
   const policy = {
     schemaVersion: 1, hostId: HOST_ID, policyRevision: 5, mode: "exclusive", hostEpoch: 1,
@@ -93,13 +96,14 @@ function fixture() {
   const authority = new AuthorityStore({ filePath: join(dir, "authority.json"), hostId: HOST_ID });
   authority.load({ freshOk: true });
   authority.mutate((draft) => { draft.policy = policy; draft.policyRevision = policy.policyRevision; });
-  const binding = { bindingId: BINDING_ID, deviceId, devicePublicKey: device.b64,
+  const binding = { bindingId, deviceId, devicePublicKey: device.b64,
     deviceKeyFingerprint: device.fingerprint, certificateExpiresAt: now + 2 * DAY };
 
   const session = new PlatformHandshakeSession({
     hostId: HOST_ID, hostSigner: { fingerprint: host.fingerprint, publicKey: host.b64,
       sign: (m) => new Uint8Array(sign(null, m, host.pair.privateKey)) },
-    trust, authority, resolveBinding: (a) => (a === BINDING_ID ? binding : undefined),
+    trust, authority,
+    resolveBinding: (a) => (options.bindingResolvable === false ? undefined : (a === bindingId ? binding : undefined)),
     time: () => ({ now, lastTrustedNow: now - 1000, trusted: true }),
     verify: verifyEd25519, origin: ORIGIN, now: () => now,
   });
@@ -107,11 +111,11 @@ function fixture() {
   const pinBytes = randomBytes(32);
   const verifiedBinding = {
     platformId: PLATFORM, platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId,
-    deviceId, deviceKeyFingerprint: device.fingerprint, bindingId: BINDING_ID, socketUrl: SOCKET_URL,
+    deviceId, deviceKeyFingerprint: device.fingerprint, bindingId, socketUrl: SOCKET_URL,
     tlsSpkiSha256B64: pinBytes.toString("base64"),
     hostPublicKey: host.b64, hostKeyFingerprint: host.fingerprint, expiresAt: now + 2 * DAY,
   };
-  return { session, trust, leaseEnvelope, leasePayload, verifiedBinding, accountId, registrationId,
+  return { session, trust, leaseEnvelope, leasePayload, verifiedBinding, bindingId, accountId, registrationId,
     deviceId, deviceFingerprint: device.fingerprint, devicePublicKey: device.b64,
     loginSessionId, devicePair: device.pair, now };
 }
@@ -136,6 +140,11 @@ function fakeAccount(f, options = {}) {
     getTrust: () => ({ keyset: f.trust.keyset }),
     sampleTrustedTime: () => ({ now: f.now, lastTrustedNow: f.now - 1000, trusted }),
     syncTime: async () => { calls.push("syncTime"); return { ok: true, value: {} }; },
+    getBusinessBinding: async (input) => {
+      calls.push("getBusinessBinding");
+      if (options.binding) return options.binding(input);
+      return { ok: true, value: f.verifiedBinding };
+    },
     activate: async () => {
       calls.push("activate");
       return { ok: true, value: { signedLease: f.leaseEnvelope, lease: f.leasePayload } };
@@ -199,7 +208,6 @@ function fakeTransport(f) {
 function makeStore(f, overrides = {}) {
   const account = overrides.account ?? fakeAccount(f, overrides.accountOptions);
   const transport = overrides.transport ?? fakeTransport(f);
-  const resolveBinding = overrides.resolveBinding ?? (async () => f.verifiedBinding);
   const store = new PlatformBusinessStore({
     account, platformId: PLATFORM, platformOrigin: ORIGIN, transport,
     crypto: {
@@ -211,9 +219,8 @@ function makeStore(f, overrides = {}) {
       verifyText: async () => false,
       randomBytes: async (length) => new Uint8Array(randomBytes(length)),
     },
-    resolveBinding,
   });
-  return { store, account, transport, resolveBinding };
+  return { store, account, transport };
 }
 
 test("business store accepts only after the real mobile/v3 handshake + durable scope, then publishes active", async () => {
@@ -223,7 +230,7 @@ test("business store accepts only after the real mobile/v3 handshake + durable s
 
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.deepEqual(account.calls, ["syncTime", "activate", "acceptScope"]);
+  assert.deepEqual(account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
   assert.equal(transport.opened.length, 1);
   assert.equal(transport.opened[0].url, SOCKET_URL);
   assert.equal(transport.opened[0].spki, f.verifiedBinding.tlsSpkiSha256B64);
@@ -236,7 +243,7 @@ test("business store accepts only after the real mobile/v3 handshake + durable s
   assert.equal(active.accountId, f.accountId);
   assert.equal(active.hostId, HOST_ID);
   assert.equal(active.registrationId, f.registrationId);
-  assert.equal(active.bindingId, BINDING_ID);
+  assert.equal(active.bindingId, f.bindingId);
   assert.equal(active.bootId, "boot-1");
 
   store.disconnect();
@@ -254,33 +261,42 @@ test("business store refuses an untrusted clock before it activates or opens a s
   assert.equal(store.getSnapshot().active, null);
 });
 
-test("business store refuses a missing or mismatched producer binding", async () => {
+test("business store refuses a missing, mismatched, or tampered producer binding", async () => {
   const f = fixture();
-  const missing = makeStore(f, { resolveBinding: async () => null });
+  const missing = makeStore(f, {
+    accountOptions: { binding: async () => ({ ok: false, error: "resource/not-found", recoverable: true }) },
+  });
   assert.deepEqual(await missing.store.connect({ hostId: HOST_ID, registrationId: f.registrationId }),
-    { ok: false, error: "binding-unavailable" });
-  assert.deepEqual(missing.account.calls, ["syncTime"]);
+    { ok: false, error: "resource/not-found", recoverable: true });
+  assert.deepEqual(missing.account.calls, ["syncTime", "getBusinessBinding"]);
   assert.equal(missing.transport.opened.length, 0);
 
   // A descriptor for a different host cannot be bound to this subject: refused before activation.
   const f2 = fixture();
   const mismatched = makeStore(f2, {
-    resolveBinding: async () => ({ ...f2.verifiedBinding, hostId: `h_${"9".repeat(32)}` }),
+    accountOptions: { binding: async () => ({ ok: true, value: { ...f2.verifiedBinding, hostId: `h_${"9".repeat(32)}` } }) },
   });
   assert.deepEqual(await mismatched.store.connect({ hostId: HOST_ID, registrationId: f2.registrationId }),
     { ok: false, error: "binding-invalid" });
-  assert.deepEqual(mismatched.account.calls, ["syncTime"]);
+  assert.deepEqual(mismatched.account.calls, ["syncTime", "getBusinessBinding"]);
   assert.equal(mismatched.transport.opened.length, 0);
 
-  // An already-revoked/unknown bindingId is refused by the bridge handshake itself, so nothing is
-  // accepted locally either (the store never persists a scope for a rejected connection).
+  // The id is derived from the subject tuple, so a producer cannot re-label the enrollment.
   const f3 = fixture();
-  const revoked = makeStore(f3, {
-    resolveBinding: async () => ({ ...f3.verifiedBinding, bindingId: `b_${"9".repeat(32)}` }),
+  const tampered = makeStore(f3, {
+    accountOptions: { binding: async () => ({ ok: true, value: { ...f3.verifiedBinding, bindingId: `b_${"9".repeat(32)}` } }) },
   });
-  assert.deepEqual(await revoked.store.connect({ hostId: HOST_ID, registrationId: f3.registrationId }),
+  assert.deepEqual(await tampered.store.connect({ hostId: HOST_ID, registrationId: f3.registrationId }),
+    { ok: false, error: "binding-invalid" });
+  assert.equal(tampered.transport.opened.length, 0);
+
+  // An already-revoked/unknown enrollment is refused by the bridge handshake itself, so nothing is
+  // accepted locally either (the store never persists a scope for a rejected connection).
+  const f4 = fixture({ bindingResolvable: false });
+  const revoked = makeStore(f4);
+  assert.deepEqual(await revoked.store.connect({ hostId: HOST_ID, registrationId: f4.registrationId }),
     { ok: false, error: "connection-unavailable" });
-  assert.equal(revoked.account.calls.includes("acceptScope"), false);
+  assert.deepEqual(revoked.account.calls, ["syncTime", "getBusinessBinding", "activate"]);
   assert.equal(revoked.store.getSnapshot().active, null);
 });
 
@@ -292,6 +308,6 @@ test("business store never publishes active when a logout races the scope accept
   });
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.deepEqual(result, { ok: false, error: "connection-unavailable" });
-  assert.deepEqual(account.calls, ["syncTime", "activate", "acceptScope"]);
+  assert.deepEqual(account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
   assert.equal(store.getSnapshot().active, null);
 });

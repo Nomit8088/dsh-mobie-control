@@ -33,6 +33,8 @@ import {
   parsePlatformChallenge,
   parsePlatformKeyset,
   parsePlatformSigned,
+  platformBindingIdFromDigest,
+  platformBindingIdInput,
   platformCanonicalJson,
   platformSigningBytes,
   randomBytes,
@@ -83,6 +85,13 @@ const issuerKid = fingerprintOfRaw(issuerRaw);
 // the honest issuer kid, so a structurally-correct-but-forged envelope must fail verification).
 const forgedPair = generateKeyPairSync("ed25519");
 
+// The enrolled host's transport identity (the business endpoint pin + host public key).
+const hostPair = generateKeyPairSync("ed25519");
+const hostRaw = rawOf(hostPair.publicKey);
+const hostPublicKeyB64 = b64urlEncode(hostRaw);
+const hostKeyFingerprint = fingerprintOfRaw(hostRaw);
+const hostPinB64 = Buffer.from(randomBytes(32)).toString("base64");
+
 function signEnvelopeWith(unsigned, privateKey) {
   const signature = nodeSign(null, Buffer.from(platformSigningBytes(unsigned)), privateKey).toString("base64url");
   return { ...unsigned, signature };
@@ -111,6 +120,7 @@ const ROUTES = new Map([
   ["/api/v1/app/instances", ["app-register", "GET"]],
   ["/api/v1/app/registrations", ["app-register", "GET"]],
   ["/api/v1/business-leases", ["lease-request", "POST"]],
+  ["/api/v1/business-bindings", ["lease-request", "POST"]],
 ]);
 
 class FakeGateway {
@@ -133,6 +143,8 @@ class FakeGateway {
     // C-10: a structured denial detail for POST /business-leases only (mirrors the production
     // gateway, which attaches `reason` exclusively to that endpoint's authenticated 403).
     this.leaseDenial = options.leaseDenial ?? null;
+    // "id": the center re-labels the enrollment instead of deriving the id from the subject.
+    this.bindingTamper = null;
     this.keysetVersion = options.keysetVersion ?? 1;
     this.forgeKeyset = false;
     this.forgeLease = false;
@@ -461,6 +473,41 @@ class FakeGateway {
     return signEnvelopeWith(unsigned, this.forgeLease ? forgedPair.privateKey : issuerPair.privateKey);
   }
 
+  /** The center-derived business enrollment: the id is a hash of the exact subject tuple. */
+  handleBinding(session, body) {
+    if (typeof body.hostId !== "string" || typeof body.registrationId !== "string") throw new HttpError(400, "request/invalid");
+    const reg = this.registrations.get(body.registrationId);
+    if (reg === undefined || reg.accountId !== session.accountId || reg.deviceId !== session.deviceId) {
+      throw new HttpError(403, "permission/denied");
+    }
+    const subject = {
+      platformId: this.issuer,
+      platformOrigin: this.origin,
+      accountId: session.accountId,
+      hostId: body.hostId,
+      registrationId: body.registrationId,
+      deviceId: session.deviceId,
+      deviceKeyFingerprint: session.fingerprint,
+    };
+    const bindingId = this.bindingTamper === "id"
+      ? "b_" + "9".repeat(32)
+      : platformBindingIdFromDigest(createHash("sha256").update(platformBindingIdInput(subject), "utf8").digest("hex"));
+    return {
+      status: 200,
+      body: {
+        binding: {
+          ...subject,
+          bindingId,
+          socketUrl: "wss://" + new URL(this.origin).hostname + "/mobile/v3",
+          tlsSpkiSha256B64: hostPinB64,
+          hostPublicKey: hostPublicKeyB64,
+          hostKeyFingerprint,
+          expiresAt: this.now() + 86_400_000,
+        },
+      },
+    };
+  }
+
   keysetEnvelope(version = this.keysetVersion) {
     const now = this.now();
     const unsigned = {
@@ -527,6 +574,8 @@ class FakeGateway {
       case "/api/v1/business-leases":
         if (this.leaseDenial !== null) throw new HttpError(403, "permission/denied", this.leaseDenial);
         return { status: 200, body: this.handleLease(session, body ?? {}) };
+      case "/api/v1/business-bindings":
+        return this.handleBinding(session, body ?? {});
       default:
         throw new HttpError(404, "resource/not-found");
     }
@@ -1493,6 +1542,47 @@ test("logout: an interrupted retirement never re-hydrates live credentials on th
     assert.equal((await restored.init()).ok, true);
     assert.equal(restored.getSession(), null, "interrupted logout must not hydrate live credentials");
     assert.equal(restored.getScope(), null, "no active business scope without a live session");
+  });
+});
+
+test("binding: the center-derived enrollment is accepted only when its id and host key match the subject", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async (gateway) => {
+    const accountId = gateway.addAccount("alice", "pw");
+    const store = makeStore();
+    const seed = await makeSeedIdentity();
+    const { client } = await makeClient({ gateway, clock, store, seed });
+    await client.init();
+    await primeTime(client);
+    assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
+    const reg = await client.registerPhone();
+    assert.equal(reg.ok, true);
+    const registrationId = reg.value.registrationId;
+
+    const binding = await client.getBusinessBinding({ hostId: gateway.hostId, registrationId });
+    assert.equal(binding.ok, true, JSON.stringify(binding));
+    assert.equal(binding.value.platformId, gateway.issuer);
+    assert.equal(binding.value.platformOrigin, gateway.origin);
+    assert.equal(binding.value.accountId, accountId);
+    assert.equal(binding.value.hostId, gateway.hostId);
+    assert.equal(binding.value.registrationId, registrationId);
+    assert.equal(binding.value.deviceId, client.getDeviceId());
+    assert.equal(binding.value.deviceKeyFingerprint, client.getSession().deviceKeyFingerprint);
+    assert.equal(binding.value.socketUrl, "wss://gw.tailnet.ts.net/mobile/v3");
+    assert.equal(binding.value.hostPublicKey, hostPublicKeyB64);
+    assert.equal(binding.value.hostKeyFingerprint, hostKeyFingerprint);
+    assert.equal(binding.value.tlsSpkiSha256B64, hostPinB64);
+    assert.equal(binding.value.bindingId, platformBindingIdFromDigest(createHash("sha256").update(platformBindingIdInput({
+      platformId: gateway.issuer, platformOrigin: gateway.origin, accountId, hostId: gateway.hostId,
+      registrationId, deviceId: client.getDeviceId(), deviceKeyFingerprint: client.getSession().deviceKeyFingerprint,
+    }), "utf8").digest("hex")));
+
+    // The client derives the id itself: a re-labelled enrollment is refused even though it is
+    // structurally valid and delivered over the gateway's authenticated response.
+    gateway.bindingTamper = "id";
+    const relabelled = await client.getBusinessBinding({ hostId: gateway.hostId, registrationId });
+    assert.deepEqual(relabelled, { ok: false, error: "invalid-response", recoverable: false });
+    gateway.bindingTamper = null;
   });
 });
 

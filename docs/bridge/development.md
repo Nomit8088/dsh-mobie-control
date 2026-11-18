@@ -53,7 +53,13 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 ## 平台控制消费端（待启用）
 
-`platformOrigin` 和 `platformId` 配置指向同一个受信 Serve 平台。`platformControlEnabled` 控制是否运行平台控制轮询。配置本身不授予权限。平台业务使用独立授权数据和精确的 `/mobile/v3` 入口，现有本地绑定不参与平台授权。生产初始独享和业务准入须取得同一历史持久域的完整库存、全写者协调和耐久提交证据。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略）；模式 `applied` 只有在本机 authority 已 fsync 持久化中心签名的完整提案后才 ACK，与在途模式交叉的限制性控制以下一个更高修订收敛。参见[阶段 C 交接](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)和[实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+`platformOrigin` 和 `platformId` 配置指向同一个受信 Serve 平台。`platformControlEnabled` 控制是否运行平台控制轮询。配置本身不授予权限。平台业务使用独立授权数据和精确的 `/mobile/v3` 入口，现有本地绑定不参与平台授权。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略）；模式 `applied` 只有在本机 authority 已 fsync 持久化中心签名的完整提案后才 ACK，与在途模式交叉的限制性控制以下一个更高修订收敛。首次固定 owner 实例级独享另需中心整域认领；全写者协调与独立恢复域高水位仍是共享、换主和迁移的前提。参见[阶段 C 交接](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)和[实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
+### 原历史域 provider
+
+`platformProviderEnabled` 默认关闭。显式开启时，bridge 以 `platformHistoryRoot` 指定原历史根，消费同包 provider 行登记的服务。该行接收 `runtimeRoot`（宿主安装目录）与 `root`（原历史目录），通过受支持的 profile 补丁替换库存 JSONL 行。当前适配限定 DSH `0.2.2-rc.1` 与 Cordis `4.1.0` 的已核对产物。目录物理身份、服务所属 fiber 或启动代次变化时须重新取得身份。原配置只读取证见[组合记录](../../tools/bridge-probe/phase-c-original-composition-evidence.md)。
+
+生产身份只供只读核验。磁盘清单在扫描间变化时拒绝推进水位。整域认领落盘后，bridge 只在 provider 身份、认领记录、新鲜 checkpoint、当前策略与 authority 代次同时一致时提交模式、解析业务绑定或允许准入；`transport` 启动后再以标准 base64 pin 补报 `/mobile/v3` endpoint 并重新登记。全写者围栏与独立恢复域水位仍是共享、换主与迁移的前提。
 
 ## Tailscale 接入与现场验收
 

@@ -16,6 +16,13 @@ export class PlatformHttpError extends Error {
         this.status = status;
     }
 }
+export class LeasePermissionError extends PlatformHttpError {
+    reason;
+    constructor(reason) {
+        super('permission/denied');
+        this.reason = reason;
+    }
+}
 export function platformId(prefix) {
     return prefix + randomBytes(16).toString('base64url');
 }

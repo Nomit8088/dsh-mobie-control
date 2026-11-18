@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
@@ -36,15 +36,12 @@ export interface PlatformPlaneOptions {
     origin: string;
     platformId: string;
     dataDir: string;
-    /**
-     * OPTIONAL, and only ever supplied by an out-of-band, test-only fixture.
-     * Production MUST NOT set this: there is no CLI/config path to it, and the
-     * legacy pairing store (`store.current.devices`/`bindings`) is NOT an
-     * acceptable source. When absent, no platform-scoped binding can be resolved,
-     * so `createHandshakeSession()` disallows every mobile/v3 offer — the fail-
-     * closed default for an unproven (A-05) provider.
-     */
-    verifiedProvider?: PlatformVerifiedProvider;
+    /** Local, revocable evidence of backend identity only. */
+    provider?: PlatformVerifiedProvider;
+    endpoint?: {
+        socketUrl: string;
+        tlsSpkiSha256B64: string;
+    };
     dshVersion: string;
     bridgeVersion: string;
     /** Injected for tests; defaults to a real node HTTPS transport to `origin`. */
@@ -54,17 +51,7 @@ export interface PlatformPlaneOptions {
     verify?: PlatformVerify;
     now?: () => number;
 }
-/**
- * Explicit, test-only evidence that a *verified* durable provider (A-05) exists
- * AND a platform-scoped binding can be resolved from grant proof / host
- * metadata — never from the legacy pairing store. Only an isolated test may
- * construct this; there is no production wiring for it.
- */
-export interface PlatformVerifiedProvider {
-    readonly kind: "test-only-verified-provider";
-    /** Platform-scoped binding from verified platform evidence (NOT legacy store). */
-    resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
-}
+import type { PlatformVerifiedProvider } from "./platform-provider.ts";
 export interface PlatformPlaneDurabilityReport {
     authority: AuthorityStore["durability"];
     trust: AuthorityStore["durability"];
@@ -87,6 +74,22 @@ export declare class PlatformPlane {
     private readonly transport;
     private readonly hostSigner;
     private readonly verifiedProvider;
+    private readonly dataDir;
+    private endpoint;
+    /** True after a host registration was accepted; late endpoints then re-register. */
+    private registered;
+    private domain?;
+    private claim?;
+    private bindings;
+    private checkpoint?;
+    private checkpointTime;
+    private catalogRevision;
+    get providerIdentity(): Readonly<import("./platform-provider.ts").ProviderIdentity> | undefined;
+    get observedCatalogRevision(): number | undefined;
+    observeCatalog(): Promise<void>;
+    /** Requires independently implemented domain-wide writer and binding authority. */
+    protected hasDomainAuthority(): boolean;
+    protected claimProposal(proposal: HostPolicySnapshot | undefined, operationId: string): boolean;
     private readonly verify;
     private readonly clock;
     private readonly now;
@@ -126,6 +129,17 @@ export declare class PlatformPlane {
         approval: string;
         hostId: string;
     }>;
+    /**
+     * Report the business endpoint once `transport.start()` has bound a listener
+     * (the WS URL only exists after the plane is constructed). The endpoint is
+     * held for the next registration; when a fixed-owner host is already
+     * registered, its registration is replayed with `fixedOwnerDomainId` +
+     * `endpoint` so the gateway can report the fixed domain.
+     */
+    reportBusinessEndpoint(endpoint: {
+        socketUrl: string;
+        tlsSpkiSha256B64: string;
+    }): Promise<void>;
     /** The trusted-time value used by every decision at call time. */
     time(): PlatformTime;
     /**
@@ -134,7 +148,7 @@ export declare class PlatformPlane {
      * this resolves nothing, so a legacy `store.devices`/`bindings` entry can never
      * become platform trust.
      */
-    private resolvePlatformBinding;
+    protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession(): PlatformHandshakeSession;
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

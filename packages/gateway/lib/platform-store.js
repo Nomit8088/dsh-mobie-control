@@ -2,11 +2,12 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PLATFORM_CLOCK_TOLERANCE_MS, platformInteger } from '@dsh-mobile/protocol';
+import { FIXED_DOMAIN_SCHEMA } from "./platform-control-schema.js";
 import { AUTH_SCHEMA } from "./platform-auth.js";
 import { CONTROL_SCHEMA } from "./platform-control.js";
 import { PlatformHttpError, platformId, requirePlatform } from "./platform-common.js";
 import { inspectSqlite } from "./sqlite-inspect.js";
-const VERSION = 1;
+const VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
 const CORE_SCHEMA = `
@@ -48,10 +49,16 @@ const WITNESS_SCHEMA = `
     generation INTEGER NOT NULL CHECK (generation >= 0)
   ) STRICT;
 `;
+function fixedTables(db) {
+    return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='platform_fixed_hosts'").get()
+        && !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='platform_fixed_claims'").get();
+}
 function checkSchema(db, id) {
     const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
     const app = Number(db.prepare('PRAGMA application_id').get()?.application_id);
-    if (version === VERSION && app === id)
+    // Version 1 authorities predate the fixed-domain reservation and migrate when opened.
+    // Version 2 authorities must already carry both fixed-domain tables; anything newer is foreign.
+    if (app === id && (version === 1 || (version === VERSION && (id !== APPLICATION_ID || fixedTables(db)))))
         return 'ready';
     if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
         return 'empty';
@@ -155,12 +162,15 @@ export class PlatformStore {
             if (checkSchema(db, APPLICATION_ID) === 'empty') {
                 const now = Math.trunc(this.clock.wall());
                 requirePlatform(platformInteger(now), 'auth/time-untrusted');
-                db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA);
+                db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA);
                 db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
                 db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
             }
             const meta = readMeta(db);
             this.checkWitness(meta, witness);
+            if (Number(db.prepare('PRAGMA user_version').get()?.user_version) === 1) {
+                db.exec(FIXED_DOMAIN_SCHEMA + 'PRAGMA user_version=2');
+            }
             this.issuer = meta.issuer;
             this.sample(meta.trusted_now);
             db.exec('COMMIT');

@@ -2,6 +2,23 @@
 import { platformParseData } from './platform-data.ts';
 export const CAP_ACCOUNT_CONTEXT_V2 = 'account/context/v2' as const;
 export const PLATFORM_SCHEMA_VERSION = 1 as const;
+export const PLATFORM_BUSINESS_BINDINGS_PATH = '/api/v1/business-bindings' as const;
+export interface PlatformBindingSubject extends PlatformSubject {
+  platformId: string; platformOrigin: string; deviceKeyFingerprint: string;
+}
+export interface PlatformBusinessBinding extends PlatformBindingSubject {
+  bindingId: string; socketUrl: string; tlsSpkiSha256B64: string;
+  hostPublicKey: string; hostKeyFingerprint: string; expiresAt: number;
+}
+/** Domain-separated tuple. Consumers hash its UTF-8 bytes with SHA-256. */
+export function platformBindingIdInput(s: PlatformBindingSubject): string {
+  return JSON.stringify(['dsh-mobile/platform-binding/v1', s.platformId, s.platformOrigin, s.hostId,
+    s.accountId, s.registrationId, s.deviceId, s.deviceKeyFingerprint]);
+}
+export function platformBindingIdFromDigest(hex: string): string {
+  if (!/^[0-9a-f]{64}$/.test(hex)) throw new Error('invalid binding digest');
+  return `b_${hex.slice(0, 32)}`;
+}
 export const PLATFORM_MAX_LIFETIME_MS = 86_400_000;
 export const PLATFORM_CLOCK_TOLERANCE_MS = 5_000;
 export const PLATFORM_REPLAY_RETENTION_MS = 300_000;
@@ -55,6 +72,8 @@ export interface HostPolicySnapshot {
   hostEpoch: number; hostStatus: PlatformStatus; hostApproval: PlatformApproval; exclusiveOwnerAccountId: string | null;
   issuedAt: number; expiresAt: number; members: PlatformMember[]; phoneGrants: PlatformPhoneGrant[];
   subjectEpochs: PlatformSubjectEpoch[]; revokedLoginSessions: LoginRevocation[];
+  /** Present only for a signed policy granting the complete fixed-owner history domain. */
+  fixedOwnerDomainId?: string;
 }
 export const CONTROL_OPERATION_TYPES = [
   'user.profile.set', 'user.status.set', 'user.role.set', 'registration.approval.set',
@@ -210,11 +229,16 @@ const member: Check = v => platformExact(v, { accountId: account, status, member
 const phoneGrant: Check = v => platformExact(v, { ...subject, status, grantEpoch: positive });
 const subjectEpoch: Check = v => platformExact(v, { ...subject, authEpoch: epoch, accountStatus: userStatus, registrationStatus: status, registrationApproval: approval });
 const policy: Check = v => platformExact(v, { schemaVersion: literal(1), hostId: host, policyRevision: positive, mode,
+  ...(record(v) && Object.hasOwn(v, 'fixedOwnerDomainId') ? { fixedOwnerDomainId: fingerprint } : {}),
   hostEpoch: positive, hostStatus: status, hostApproval: approval, exclusiveOwnerAccountId: nullable(account),
   issuedAt: platformInteger, expiresAt: platformInteger, members: array<PlatformMember>(member, v => v.accountId, PLATFORM_MAX_MEMBERS),
   phoneGrants: array(phoneGrant, subjectKey, PLATFORM_MAX_GRANTS), subjectEpochs: array(subjectEpoch, subjectKey, PLATFORM_MAX_GRANTS),
   revokedLoginSessions: array<LoginRevocation>(revocation, v => v.loginSessionId, PLATFORM_MAX_REVOCATIONS) }) && lifetime(v)
   && ((v as HostPolicySnapshot).mode === 'exclusive' ? (v as HostPolicySnapshot).exclusiveOwnerAccountId !== null : (v as HostPolicySnapshot).exclusiveOwnerAccountId === null)
+  && (!(v as HostPolicySnapshot).fixedOwnerDomainId || ((v as HostPolicySnapshot).mode === 'exclusive'
+    && (v as HostPolicySnapshot).members.every(m => m.accountId === (v as HostPolicySnapshot).exclusiveOwnerAccountId)
+    && (v as HostPolicySnapshot).phoneGrants.every(g => g.accountId === (v as HostPolicySnapshot).exclusiveOwnerAccountId)
+    && (v as HostPolicySnapshot).subjectEpochs.every(s => s.accountId === (v as HostPolicySnapshot).exclusiveOwnerAccountId)))
   && (v as HostPolicySnapshot).phoneGrants.every(g => g.hostId === (v as HostPolicySnapshot).hostId)
   && (v as HostPolicySnapshot).subjectEpochs.every(e => e.hostId === (v as HostPolicySnapshot).hostId && e.authEpoch.host === (v as HostPolicySnapshot).hostEpoch)
   && (v as HostPolicySnapshot).revokedLoginSessions.every(r => r.hostId === (v as HostPolicySnapshot).hostId);
@@ -310,6 +334,16 @@ export const parsePrincipal = (v: unknown) => parse<Principal>(principal, v);
 export const parseBusinessLease = (v: unknown) => parse<BusinessLease>(businessLease, v);
 export const parseLoginRevocation = (v: unknown) => parse<LoginRevocation>(revocation, v);
 export const parseHostPolicySnapshot = (v: unknown) => parse<HostPolicySnapshot>(policy, v);
+export const parsePlatformBusinessBinding = (v: unknown) => parse<PlatformBusinessBinding>(x => platformExact(x, {
+  ...subject, platformId: text, platformOrigin: origin, deviceKeyFingerprint: fingerprint, bindingId: binding,
+  hostPublicKey: k => isPlatformBase64url(k, 32), hostKeyFingerprint: fingerprint, expiresAt: positive,
+  tlsSpkiSha256B64: k => typeof k === 'string' && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(k),
+  socketUrl: u => {
+    if (typeof u !== 'string' || u.length > 512) return false;
+    try { const url = new URL(u); return url.protocol === 'wss:' && !url.username && !url.password
+      && `${url.origin}/mobile/v3` === u; } catch { return false; }
+  },
+}), v);
 export const parseControlOperation = (v: unknown) => parse<ControlOperation>(control, v);
 export const parseBusinessOperation = (v: unknown) => parse<BusinessOperation>(business, v);
 export const parseSessionAccess = (v: unknown) => parse<SessionAccess>(sessionAccess, v);

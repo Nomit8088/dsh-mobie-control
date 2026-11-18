@@ -1,11 +1,15 @@
-import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformErrorCode, type PlatformInstance } from '@dsh-mobile/protocol';
+import { type BusinessEndpoint } from './platform-fixed-domain.ts';
+import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode, type PlatformInstance } from '@dsh-mobile/protocol';
 import { type PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import type { PlatformStore } from './platform-store.ts';
 export { CONTROL_SCHEMA } from './platform-control-schema.ts';
-type ControlStore = Pick<PlatformStore, 'db' | 'transaction' | 'audit'>;
+type ControlStore = Pick<PlatformStore, 'db' | 'transaction' | 'audit' | 'origin' | 'issuer'>;
 type Intent<T> = T extends ControlOperation ? Pick<T, 'operationId' | 'type' | 'expectedRevision' | 'payload'> : never;
 export type ControlIntent = Intent<ControlOperation>;
-export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey' | 'displayName' | 'description' | 'osVersion' | 'dshVersion' | 'bridgeVersion'>;
+export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey' | 'displayName' | 'description' | 'osVersion' | 'dshVersion' | 'bridgeVersion'> & {
+    fixedOwnerDomainId?: string;
+    endpoint?: BusinessEndpoint;
+};
 export type PhoneRegistrationInput = Pick<PhoneRegistration, 'deviceId' | 'publicKey'>;
 export type LeaseEligibilityInput = Pick<BusinessLease, 'hostId' | 'registrationId' | 'accountId' | 'loginSessionId'>;
 export interface ControlAck {
@@ -45,12 +49,28 @@ export interface ControlPoll {
     deliveries: ControlDelivery[];
     /** At most one explicitly requested result, in original cursor order. */
     reconciliation: ControlDeliveryResult[];
+    /** Present only while the host is bound to a whole-domain fixed owner. */
+    fixedOwnerCheckpoint?: {
+        domainId: string;
+        ownerId: string;
+        policyRevision: number;
+        controlCursor: number;
+    };
+    /** Enabled phone grants of the fixed owner in the applied policy, ordered by registration ID. */
+    phoneBindings?: {
+        bindingId: string;
+        accountId: string;
+        registrationId: string;
+        deviceId: string;
+        publicKey: string;
+    }[];
 }
 /** Digest the result fields against the original host delivery, before authenticating the ACK body. */
 export declare function controlAckResultDigest(hostId: string, delivery: Pick<ControlDelivery, 'operationId' | 'cursor' | 'desiredRevision'>, result: Omit<ControlAck, 'resultDigest'>): string;
 /** Phase B control authority. Route handlers must verify current login and PoP within the outer transaction. */
 export declare class PlatformControl {
     private readonly store;
+    private readonly domains;
     private readonly fixture;
     constructor(store: ControlStore, fixture?: PlatformControlTestCapability);
     private get;
@@ -85,6 +105,27 @@ export declare class PlatformControl {
     private newOperation;
     /** Submit host or registration changes. Account mutations are handled by PlatformAuth. */
     submit(actorAccountId: string, input: ControlIntent): ControlOperation;
+    claimFixedOwner(actor: string, input: {
+        hostId: string;
+        domainId: string;
+        ownerAccountId: string;
+        operationId: string;
+        expectedRevision: number;
+        consent: string;
+    }): ControlOperation;
+    private fixedConfirmed;
+    private readEndpoint;
+    /**
+     * Compose the center-authorized binding for one of the fixed owner's phones. The caller must
+     * hold the login transaction; this re-reads the applied policy and every stored grant fact.
+     */
+    businessBinding(input: {
+        accountId: string;
+        hostId: string;
+        registrationId: string;
+        deviceId: string;
+        now: number;
+    }): PlatformBusinessBinding;
     private insertOperation;
     private localResult;
     private submitPhone;
@@ -92,6 +133,8 @@ export declare class PlatformControl {
     private requireSettled;
     private validateMode;
     private validateModeMembership;
+    /** Self-consistency of the exact signed proposal an ACK confirms. */
+    private validateProposalMembership;
     private members;
     private member;
     private setMember;

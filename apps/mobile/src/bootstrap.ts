@@ -56,7 +56,7 @@ import { createPlatformAccountClient, type PlatformAccountClient } from "./agent
 import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime, type PlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
-import { PlatformBusinessStore, type VerifiedPlatformBindingSource } from "./store/platform-business.ts";
+import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
 import { resolveAppVersion } from "./version.ts";
 
@@ -155,9 +155,7 @@ async function readInstalledAppVersion(update: ApkUpdateBridge): Promise<string>
  * Build the runtime dependency container. Async because the device identity is
  * created/loaded from Android secure storage on first launch.
  */
-export async function createAppDependencies(options: {
-  verifiedPlatformBindingSource?: VerifiedPlatformBindingSource;
-} = {}): Promise<AppDependencies> {
+export async function createAppDependencies(): Promise<AppDependencies> {
   const transport = createNativeTransport();
   const crypto = createNativeCrypto();
   // Ensure the device identity exists before the first pairing flow so the UI
@@ -242,7 +240,6 @@ export async function createAppDependencies(options: {
         platformOrigin,
         crypto,
         transport,
-        ...(options.verifiedPlatformBindingSource ? { resolveBinding: options.verifiedPlatformBindingSource } : {}),
       });
       platformAccount = platformClient;
       platformNotifications = notifications;

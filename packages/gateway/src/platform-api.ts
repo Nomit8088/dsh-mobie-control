@@ -1,12 +1,14 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isPlatformBase64url, parsePlatformSigned, parsePlatformTimeRequest, platformCanonicalJson, type BusinessLease, type HostPolicySnapshot } from '@dsh-mobile/protocol';
+import { isPlatformBase64url, parsePlatformSigned, parsePlatformTimeRequest, platformCanonicalJson,
+  PLATFORM_BUSINESS_BINDINGS_PATH, type BusinessLease, type HostPolicySnapshot } from '@dsh-mobile/protocol';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformControl, type ControlAck, type ControlDelivery, type ControlIntent } from './platform-control.ts';
+import { validEndpoint, type BusinessEndpoint } from './platform-fixed-domain.ts';
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from './platform-common.ts';
 import { ed25519Fingerprint, PlatformSigning } from './platform-signing.ts';
 import { PlatformProofs, type ProofIdentity } from './platform-proof.ts';
-import { accountCheck, deviceIdCheck, emptyBody, encodedHeader, exact, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from './platform-http-wire.ts';
+import { accountCheck, deviceIdCheck, emptyBody, encodedHeader, exact, exactWithOptional, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from './platform-http-wire.ts';
 import { PlatformWeb } from './platform-web.ts';
 import type { PlatformStore } from './platform-store.ts';
 
@@ -18,6 +20,7 @@ const proofRoutes = {
   '/api/v1/app/instances': ['app-register', 'GET', false],
   '/api/v1/app/registrations': ['app-register', 'GET', false],
   '/api/v1/business-leases': ['lease-request', 'POST', false],
+  [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
   '/api/v1/bridge/registrations': ['host-register', 'POST', true],
   '/api/v1/bridge/control': ['host-control', 'GET', true],
   '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
@@ -247,9 +250,26 @@ export class PlatformApi {
           return signed;
         })); return;
       }
+      case PLATFORM_BUSINESS_BINDINGS_PATH: {
+        const input = exact(body, { hostId: hostIdCheck, registrationId: registrationCheck });
+        jsonResponse(res, 200, consume(now => {
+          const current = identity();
+          const subject = current.subject;
+          requirePlatform(subject && input.hostId === subject.hostId && input.registrationId === subject.registrationId
+            && subject.deviceId === current.issuer, 'auth/invalid');
+          return { binding: this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
+            registrationId: input.registrationId, deviceId: subject.deviceId, now }) };
+        })); return;
+      }
       case '/api/v1/bridge/registrations': {
-        const input = exact(body, { hostId: hostIdCheck, publicKey: publicKeyCheck, displayName: textCheck, description: textCheck,
-          osVersion: textCheck, dshVersion: textCheck, bridgeVersion: textCheck });
+        const input = exactWithOptional(body, { hostId: hostIdCheck, publicKey: publicKeyCheck, displayName: textCheck, description: textCheck,
+          osVersion: textCheck, dshVersion: textCheck, bridgeVersion: textCheck }, {
+          fixedOwnerDomainId: fingerprintCheck,
+          endpoint: (v): v is BusinessEndpoint => validEndpoint(v),
+        });
+        // An endpoint only has meaning for the domain the host declares; a lonely endpoint is a
+        // malformed registration rather than a report that silently drops the domain.
+        requirePlatform(input.endpoint === undefined || input.fixedOwnerDomainId !== undefined);
         jsonResponse(res, 202, consume(() => {
           const host = identity();
           requirePlatform(host.issuer === input.hostId && host.publicKey === input.publicKey, 'auth/invalid');

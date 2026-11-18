@@ -18,6 +18,16 @@ export declare const originCheck: (v: string) => boolean;
 export declare function exact<T>(value: unknown, checks: {
     [K in keyof T]: (v: unknown) => v is T[K];
 }): T;
+/**
+ * Exact validation for payloads whose shape grew optional trailing fields while the legacy
+ * shape must keep working: every required key must be present, optional keys may be absent,
+ * and any key outside the two tables is rejected. Validation errors stay `request/invalid`.
+ */
+export declare function exactWithOptional<R extends object, O extends object>(value: unknown, required: {
+    [K in keyof R]: (v: unknown) => v is R[K];
+}, optional: {
+    [K in keyof O]: (v: unknown) => v is O[K];
+}): R & Partial<O>;
 export declare function header(req: IncomingMessage, name: string): string | undefined;
 export declare function readBytes(req: IncomingMessage, contentType: RegExp): Promise<Buffer>;
 export declare function emptyBody(req: IncomingMessage): void;

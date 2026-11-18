@@ -63,6 +63,26 @@ export declare function preExecuteAdapter(handler: (toolName: string, args: Reco
     reason: string;
     displayReason?: string;
 } | undefined): (exec: unknown, next: () => unknown) => unknown;
+/**
+ * Build the late business-endpoint report once `transport.start()` knows the
+ * advertised WS URL (`wsUrl`). Returns null when there is nothing to report: no
+ * trusted platform plane / verified provider identity, or no advertised business
+ * endpoint (the transport advertises `/mobile/v3` only while the platform is
+ * business-available, otherwise it returns an empty `wsUrl`). The TLS material
+ * keeps the SPKI fingerprint base64url; the gateway stores a standard-base64
+ * SHA-256 pin, so it is re-encoded here.
+ *
+ * Exported so the "skip when there is nothing to report" contract is testable
+ * without booting a bridge.
+ */
+export declare function platformBusinessEndpointReport(input: {
+    available: boolean;
+    wsUrl: string;
+    spkiFingerprint: string;
+}): {
+    socketUrl: string;
+    tlsSpkiSha256B64: string;
+} | null;
 export declare class Bridge {
     private readonly sessionAttachments;
     private readonly activity;

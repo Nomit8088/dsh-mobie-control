@@ -64,6 +64,20 @@ bridge authority 在一次快照写入中保存策略、撤销、原结果、游
 
 在获准的隔离 Mac Serve 和 Android 安装环境，用同一账户链记录 DNS、SNI、有效系统 CA 和 hostname。分别注入错误 CA/hostname、跨 origin 302、切网及 Tailnet 停启，检查失败路径无凭据和迟到状态。再执行锁屏、解锁、杀进程、冷启动和重启，检查旧 PendingIntent 与 Headless 不读取当前帐号。记录 origin、App 构建版本和设备来源，敏感材料脱敏。Node loopback 的 HTTP hop 仅用于复现 B 真实 API，A-04 尚未实际运行。
 
+### A-04 获准设备的取证步骤（待执行）
+
+准备已获准的 Mac Serve、同一测试 Tailnet 内预置的实体 Android、待测 APK、具备系统信任证书的单一平台 origin、可观察请求数的第二测试 origin，以及有独立可信实例钥和 SPKI 的测试 Bridge。由环境所有者提供错误证书/域名和延迟响应的测试端点。记录 macOS、Serve、Android API、APK 摘要、运行代次及两端时钟。使用一次性关联编号串起设备和服务端观察，只保留错误类别、计数与摘要，凭据、私钥、会话内容不入报告。
+
+| 顺序 | 已批准环境内的操作 | 必须观察的结果 |
+| --- | --- | --- |
+| 1 | 从正常 App UI 经内嵌 Tailnet 读取平台首钥、签名时间。分别在正确和错误 SNI、hostname 不符及系统 CA 不信任的端点发起请求。 | 原 My Tailnet DNS 名在内嵌节点解析，正确名出现在 TLS SNI，首钥请求无账号凭据。负例在发出业务 HTTP 前失败。记录 TLS 观察与应用结果。 |
+| 2 | 让测试端点分别返回同源和跨源 3xx，记录第一跳状态及目标端点请求计数。 | App 拒绝重定向，第二跳请求和凭据均为零。HTTPS 平台连接不复用 Bridge 的 pin 策略。 |
+| 3 | 在慢响应的响应头前和读取 body 期间分别切换网络、退役 Tailnet 连接、取消请求及触发超时，再恢复连接。 | 分别记录 boot/connection/task generation、错误类别和持久状态。迟到数据不更新时间、账号或业务 scope；新一代的正常请求仍成功。 |
+| 4 | 用已批准登记在正确 pin 与精确 `/mobile/v3` 上握手，然后分别更换 pin、使用旧路径、追加路径后缀或查询串。 | 正控为同 scope 的 accepted，负例均无 ready、业务帧或副作用。保留端点计数和握手结果。 |
+| 5 | 建立合法 scope 后锁屏、退役账号、触发旧通知、杀进程并冷启动，观察 Headless 与 PendingIntent。 | 旧动作无法读取当前 scope 或写业务。持久退役先于清理，冷启动不复活旧授权。 |
+
+步骤 4 的正控与步骤 5 的合法 scope 还依赖正式 provider 与 binding。若仅具备网络测试环境，先记录步骤 1–3 和独立可观察的拒绝项，其余标为未覆盖。C20 的同环境顺序见下文。
+
 ## A-05 宿主反例与剩余接口
 
 在 DSH `0.2.2-rc.1` 的实际安装模块复跑共享根与库存探针。`dsh-api-session-controller/lib/index.js` SHA-256 为 `4cf6c66e65cce865d270fa89405b96d048ffa62e493e4ffbd1a826be2207a4cd`。同一个 canonical JSONL 根持有实验协调门时，合作写者 busy，普通独立 Context 的 controller create/fork 仍可写入和 flush，operation journal 没有对应 binding。同轮库存并集只能报告 `complete:false, atomic:false, modeEligible:false`。首轮 17 项通过，另 1 项的独立进程分支因当轮 DSH 沙箱 `spawn EPERM` 未完成。
@@ -98,9 +112,58 @@ Gateway 生产能力门保持关闭。[无能力的 HTTP 回归](../../../../pac
 
 A-04 与 A-05 所依赖的能力满足后，在同一个获准的环境中，以原宿主历史和已批准的新手机登记完成首次独享提交、原 ID ACK 对账和 App 直连。确认真实业务读写与持久 flush 后，依次记录 access 到期、断网至租约或策略截止、恢复联网续期、单登录撤销且另一登录继续工作、离线退出与换号、旧通知及 Headless 晚到、新版本启用。记录实际版本、宿主持久域与启动代次、策略修订和操作 ID，并核对每次权限变化在 App、bridge 和中心的观察结果。详细设备和宿主前提见上两节。
 
+## 宿主生产支撑复验
+
+2026-11-18，工作区基于 `2044667`，Windows NTFS，Node `v24.14.1`、pnpm `11.7.0`、已安装 DSH `0.2.2-rc.1`。以下按[A-05 的原关闭清单](phase-a-route-review.md#5-a-05-逐项关闭清单)记录新增观察。历史隔离结果保留原环境和日期。
+
+| 项 | 本轮状态 | 已取得的证据和仍需满足的条件 |
+| --- | --- | --- |
+| A05-01 域与参与者 | 已实现身份核验，完整域能力阻断 | [生产 provider](../../../../packages/dsh-mobile-bridge/src/platform-provider.ts)核对实际 JSONL 产物、加载关系、物理目录、宿主公钥和启动代次。[装配](../../../../packages/dsh-mobile-bridge/src/bridge.ts)默认关闭，仅在 `platformProviderEnabled=true` 时绑定 `hostId`、canonical 根和启动代次，替换测试注入路径。同一原根的所有 home、embed 和进程仍待强制登记。 |
+| A05-02 权威 catalog | 物理清单真实验证，权威水位能力阻断 | [只读 catalog](../../../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)逐 ID 和文件位置核对，原根一次观测 1439/1439，missing 0、extra 0。实际找到 legacy 283、v3 363、v4 841 份文件，同一会话可有多份。该次两次扫描间有变化，拒绝提交水位。内容状态 `unverified`，归档语义、workspace/ACL、全历史 operation 和完整插件集解码待验。 |
+| A05-03 有效组合 | 原配置真实验证，运行态未覆盖 | 只读解析 launcher overlay 之前的原 web/headless 组合，均包含 base 与一个启用的 stock 行。后置 overlay、启动恢复前的 ready、CLI/后台运行代次待验。[配置、命令和产物哈希](../../../../tools/bridge-probe/phase-c-original-composition-evidence.md) |
+| A05-04 全部会话入口 | 隔离验证，生产全入口未覆盖 | 沿用阶段 A 的 controller/create/fork 与恢复夹具。Store、原生入口及旧 prepared 的全域持久准入待证。 |
+| A05-05 全部写者 | 协作准入隔离验证，全域能力阻断 | [写者登记](../../../../packages/dsh-mobile-bridge/src/platform-writer-registry.ts)可拒绝迟到调用、等候已准入 promise 完成，未归属变化使当前代降级。原宿主 `flush()` 只覆盖本实例，独立后端可写同根的既有最小反例见上文。仍需共享物理根所有写 open/handle 的强制登记、持久代次撤销和覆盖盘点到提交的冻结接口，或部署侧证明全部正常写者均参加同一受控域。首次固定 owner 独享按实例级授权验收（见上节），不把该条件作为首次独享前提；共享、换主与旧安装迁移仍要求它。 |
+| A05-06 原操作 | 隔离验证 | 原 ID 对账与未知不重放有阶段 A 证据。真实 create/fork 的 actor、intent、最终 ID 和 ACL 单链未覆盖。 |
+| A05-07 权威提交与 ACK | 隔离验证 | 本机保存原操作结果，提交后进程退出可重开查询。全域 ACL、模式提交和正式中心 ACK 尚缺 writer fence 和目标介质耐久证据。 |
+| A05-08 并发撤销 | 隔离验证 | 保留 B/C 的阻断模式和继续处理撤销语义。真实冻结中授权变更与提交前重查未覆盖。 |
+| A05-09 依赖失效 | 隔离验证 | 身份租期失效、进程内拒绝新工作和排空均有局部证据。全部原服务的 durable block、stop→drain→flush→close 时序未覆盖。 |
+| A05-10 恢复解封 | 能力阻断 | 重启需重新绑定。全域事件/账本/ACL 对账、独立高水位及当前授权 CAS 均为显式恢复的前提。 |
+| A05-11 耐久矩阵 | 异常退出隔离验证，断电未覆盖 | [恢复矩阵](../../../../packages/dsh-mobile-bridge/test/platform-durability.test.mjs)在 snapshot/witness 的 file fsync、rename 及 ACK 前共五处实际退出，每处重开两遍。前态保留、两文件不匹配拒绝、原结果可查询。C: 与 D: 实测 NTFS，Windows 目录 `fsync` 返回 `EPERM` 时报告 `dirFsync:false`，目标介质物理掉电、真实磁盘满和完整 Host 写入窗口仍待验。 |
+| A05-12 实际组合 | 原配置真实验证，运行闭环未覆盖 | web 14 bundles/222 行/2 告警，headless 3/101/4。原启动器会写回 profile，本轮只读解析。真实桌面/CLI/后台、WorkspaceRegistry/projection 实例、配置恢复、安装升级、已加载 GUI 内存产物仍待获准环境。 |
+
+### 固定 owner 首次独享路径（2026-11-18，工作区交付）
+
+A-05 因 A05-05 全写者长期无法关闭。经用户确认，阶段 C 采用“首次固定 owner 实例级独享”的验收拆分：首次独享不以“冻结原历史根全部写者”为前提，改以同域唯一平台授权主体、已加载 provider 身份、冷启恢复新鲜度和远程入口围栏作为成功条件；共享、换主与旧安装迁移仍要求完整枚举与全写者协调。该拆分改变验收顺序而不改变数据语义：管理员显式把同一物理域的全部历史与未来桌面会话授予一个账号，合法桌面写入可以继续。
+
+实现范围（均为**隔离实现**；生产启用默认关闭，真实设备、原组合与 A-04/C20 未覆盖）：
+
+- 协议：`HostPolicySnapshot` 增可选 `fixedOwnerDomainId`（64 位十六进制），固定策略要求 `mode=exclusive` 且 members/phoneGrants/subjectEpochs 全属 `exclusiveOwnerAccountId`；旧新固定域不同或固定域换主在 `decidePlatformPolicyInstall` 判 `revision/conflict`（不可追加、移除或换域）。新增 [`PlatformBusinessBinding` 与 bindingId 派生](../../../../packages/mobile-protocol/src/platform.ts)（7 元组 domain-separated，取 SHA-256 前 32 位十六进制），业务绑定路径 `/api/v1/business-bindings`。
+- Bridge：[生产 provider](../../../../packages/dsh-mobile-bridge/src/platform-provider.ts)绑定 `hostId`、canonical 根、物理域、已加载产物与启动代次，[装配](../../../../packages/dsh-mobile-bridge/src/bridge.ts)仅在 `platformProviderEnabled=true` 时使用；[固定域认领](../../../../packages/dsh-mobile-bridge/src/platform-fixed-owner.ts)以原根 marker 与相邻 anchor 双证据、`O_EXCL` 认领和单调 floor/advance 记录唯一 owner；[平台平面](../../../../packages/dsh-mobile-bridge/src/platform-plane.ts)要求 provider 身份、认领、fresh checkpoint 与 authority 代次同时成立才提交模式、解析业务绑定或允许准入，业务 endpoint 在 transport 启动后以标准 base64 pin 补报，poll checkpoint 严格校验；[只读 catalog](../../../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)与[写者登记](../../../../packages/dsh-mobile-bridge/src/platform-writer-registry.ts)保持只读清单与协作准入定位。
+- Gateway：整域认领（管理员 JSON `fixed-owner.claim` 加精确整域 consent）、不可换主与重复域拒绝、固定域 endpoint 可选字段（其余键仍精确）、poll 输出 `fixedOwnerCheckpoint` 与 `phoneBindings`、`POST /api/v1/business-bindings` 由中心派生 binding、平台 schema 升 v2（v1 迁移、v2 缺表与未来版本拒绝）。
+- App：[主业务 store](../../../../apps/mobile/src/store/platform-business.ts)改为经账号消费者取得中心派生 binding，校验 subject、有效期、精确路由、SPKI pin、宿主钥并重算 `bindingId`；[账号消费者](../../../../apps/mobile/src/agent/platform-account.ts)同时核验中心返回与本地派生一致；删除装配层的测试注入 `resolveBinding`。
+
+证据：新增[跨产品集成探针](../../../../tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs)。同一进程内启动真实 Gateway HTTP（`startPlatform`，loopback + Host 校验）、真实 Bridge `PlatformPlane`、真实 App 握手客户端与测试内 provider 夹具（临时空历史根），覆盖：未认领 host 无 checkpoint/绑定；错误 consent 拒绝；审批后整域认领；`mode.set` 投递携带中心签名的目标策略（`fixedOwnerDomainId`/`mode`/owner/`policyRevision`）；认领落盘 marker 与 anchor；重复认领拒绝；成员、手机注册/审批/grant 后 checkpoint 与 `phoneBindings` 一致；业务绑定与中心派生 `bindingId` 一致；business-lease 与当前 `policyRevision` 一致；真实 App 握手 `accepted` 且 principal/actions/admission 一致；同历史与数据目录重启后恢复并再次接受；provider 失效后 `businessAvailable=false`、握手 rejected、admission false。结果见[复跑记录](#复跑记录)。
+
+边界：该探针使用测试内 provider 夹具与临时历史根，属**隔离验证**，不是原组合、原安装或真实设备验收；不覆盖 A05-05 全写者、A05-10 独立高水位成对回退、A-04 实机网络和 C20 闭环。原根独立写者仍存在，生产独享入口继续 fail-closed。
+
+### 接续工作区的验证记录
+
+从仓库根执行，基线 `2044667`。`pnpm build:bridge` 与 `pnpm typecheck:bridge` 通过。`pnpm test:bridge` 的默认子进程 runner 遇 `spawn EPERM`，改用以下同进程 runner，525 项中 524 通过、0 失败、1 项真实根只读测试按设计跳过。真实根测试在单独的禁写进程执行通过。
+
+```powershell
+$env:DSH_PHASE_A_RUNTIME_ROOT="$env:APPDATA\npm\node_modules\@deepseek-ai\dsh"
+node --test --test-isolation=none packages/dsh-mobile-bridge/test/*.test.mjs
+$env:DSH_CATALOG_RUNTIME=$env:DSH_PHASE_A_RUNTIME_ROOT
+node --permission '--allow-fs-read=*' --test --test-isolation=none --test-name-pattern='installed read-only physical catalog' packages/dsh-mobile-bridge/test/platform-domain-catalog.test.mjs
+```
+
+其中 provider 2 项覆盖自报能力拒绝和安装产物在临时域的挂载、失效、替换与代次。catalog 隔离 5 项、写者登记 3 项、耐久矩阵 13 项。冷启 `minimumGeneration` 和 catalog `minimumRevision` 需要独立保存的高水位，生产独立恢复域接线待验。App 平台定向 6 个文件各自启动 Node，90 项通过。原生传输 JVM 12 项、通知 JVM 51 项通过。原配置探针及其命令见上表 A05-03。`pnpm docs:check` 在 Git 子进程遇 `spawnSync git EPERM`；将相同 Git 清单写至文件描述符后调用同一 `checkDocuments` 并核对迁移目标，119 份 Markdown、1644 个本地链接，0 错误。`git diff --check` 通过。
+
 ## D 接口交接
 
 `Principal` 由完整握手决策产生。后续宿主接管消费其账号、实例、登记、设备钥、binding、登录、租约、epoch 与 policyRevision。`AuthorityStore` 提供同快照提交、`operationResult(operationId)`、`loginRevoked()` 等接口。接入长期 intent 与真实宿主结果证据后，D21 可据此连接 create/fork 的可信归属和未知恢复。权威 catalog、全写者持久围栏、ACL 归属发布、模式转换由后续工作包落实。见[消费端契约](phase-c-contracts.md)。
+
+首次固定 owner 独享另增 D26 起的输入：`HostPolicySnapshot.fixedOwnerDomainId`、整域认领（管理员 JSON `fixed-owner.claim`）、固定域注册可选 endpoint、`ControlPoll.fixedOwnerCheckpoint` 与 `phoneBindings`、`POST /api/v1/business-bindings` 与 `PlatformBusinessBinding`/bindingId 派生、`PlatformVerifiedProvider` 身份字段、平台 schema v2。形状、校验与偏离（binding 证明暂用 `lease-request` purpose）见[消费端契约的固定 owner 接口表](phase-c-contracts.md#首次固定-owner-独享接口d26-起消费)。冷启独立高水位与全写者围栏仍未供给。
 
 ## 复跑记录
 
@@ -115,5 +178,7 @@ A-04 与 A-05 所依赖的能力满足后，在同一个获准的环境中，以
 - 常规 Android 导出分别在预览 esbuild、Hermes 子进程处遇 `spawn EPERM`。Expo 单 worker、`--no-bytecode` 模式写出约 9.4 MB JS、资源与元数据，但进程未自行退出，已终止和清理；记录的是 JS 产物写出，完整导出未成功退出。
 - 文档检查：`pnpm docs:check` 的 Git 子进程遇 `spawnSync git EPERM`；改用文件描述符重定向单独采集 tracked 与 untracked Markdown 列表后，同一检查器与迁移目标检查覆盖 **118 份 Markdown、1629 个本地链接，0 个错误**（检查器不校验外网与标题锚点）。`git diff --check` 通过。
 - 宿主 provider overlay 实验：`node --test tools/bridge-probe/phase-a-provider-overlay.test.mjs` **3 项通过**（catalog 命名世代、补丁替换库存持久行、facade 准入可观察而独立写者不可见），真实历史根只读枚举 1435/1435；详见 [A-05 宿主反例与剩余接口](#a-05-宿主反例与剩余接口)的 overlay 小节。
+- 固定 owner 首次独享（本轮工作区交付，见上节）：protocol 133 项通过；bridge 全量 541 项中 539 通过、2 项真实宿主/真实根只读测试按设计跳过（`DSH_PHASE_A_RUNTIME_ROOT` 未设置）、0 失败；gateway 全量 132 项中 130 通过、2 项因环境无 symlink 权限跳过、0 失败；App 逐文件 138 个文件 0 失败；`pnpm typecheck:bridge`、`pnpm typecheck:gateway`、`pnpm typecheck:app` 通过；重建 protocol/bridge/gateway 跟踪 lib 后上述构建与检查再次通过。跨产品集成探针 1 项通过、exit 0。`pnpm docs:check` 的 Git 子进程仍遇 `spawnSync git EPERM`；以文件重定向取 `git ls-files` 清单后调用同一 `checkDocuments` 并核对迁移目标：119 份 Markdown、1657 个本地链接、0 错误（外网与标题锚点不检查）。`git diff --check` 通过。
+- 探针命令（仓库根）：`node --test --test-isolation=none --test-reporter=dot --test-reporter-destination=.tmp/integration-clean.out tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs` → exit 0。真实根 catalog 与真实宿主持久行测试需显式设置 `DSH_CATALOG_RUNTIME` / `DSH_PHASE_A_RUNTIME_ROOT` 后才运行，本轮未重跑。
 - 本次保持工作区交付，版本、发布和部署状态未变。已有历史探针文件保留。C20、真实独享闭环及独立验收仍开放。
 

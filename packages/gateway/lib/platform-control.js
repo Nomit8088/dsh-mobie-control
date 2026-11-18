@@ -1,6 +1,7 @@
+import { FixedDomains, wholeDomainConsent, businessBindingId, validEndpoint } from "./platform-fixed-domain.js";
 import {} from 'node:sqlite';
-import { PLATFORM_ERROR_CODES, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, decideControlAdmission, decidePlatformPolicyInstall, isPlatformBase64url, isRestrictiveControl, parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership, parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformInstance, platformCanonicalJson, platformEpochsEqual, platformExact, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, } from '@dsh-mobile/protocol';
-import { platformId, requirePlatform, sha256 } from "./platform-common.js";
+import { PLATFORM_ERROR_CODES, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, decideControlAdmission, decidePlatformPolicyInstall, isPlatformBase64url, isRestrictiveControl, parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership, parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformBusinessBinding, parsePlatformInstance, platformCanonicalJson, platformEpochsEqual, platformExact, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, } from '@dsh-mobile/protocol';
+import { LeasePermissionError, platformId, requirePlatform, sha256 } from "./platform-common.js";
 import { isVerifiedControlFixture } from "./platform-control-test-capability.js";
 export { CONTROL_SCHEMA } from "./platform-control-schema.js";
 const hostIdCheck = (value) => typeof value === 'string' && /^h_[0-9a-f]{32}$/.test(value);
@@ -19,9 +20,11 @@ export function controlAckResultDigest(hostId, delivery, result) {
 /** Phase B control authority. Route handlers must verify current login and PoP within the outer transaction. */
 export class PlatformControl {
     store;
+    domains;
     fixture;
     constructor(store, fixture) {
         this.store = store;
+        this.domains = new FixedDomains(store.db);
         this.fixture = fixture;
     }
     get(sql, ...parameters) {
@@ -81,6 +84,7 @@ export class PlatformControl {
                 const updated = parsePlatformInstance({ ...host, displayName: input.displayName, description: input.description,
                     osVersion: input.osVersion, dshVersion: input.dshVersion, bridgeVersion: input.bridgeVersion, updatedAt: now });
                 requirePlatform(updated);
+                this.domains.report(host.hostId, input.fixedOwnerDomainId, input.endpoint);
                 this.writeHost(updated);
                 return updated;
             }
@@ -91,6 +95,7 @@ export class PlatformControl {
                 policyExpiresAt: null, pendingModeOperationId: null, createdAt: now, updatedAt: now });
             requirePlatform(host);
             this.run('INSERT INTO platform_control_hosts(host_id,entity) VALUES(?,?)', host.hostId, platformCanonicalJson(host));
+            this.domains.report(host.hostId, input.fixedOwnerDomainId, input.endpoint);
             this.store.audit(now, 'instance.register', host.hostId, host.hostId);
             return host;
         });
@@ -200,6 +205,81 @@ export class PlatformControl {
             requirePlatform(false, 'request/invalid');
         });
     }
+    claimFixedOwner(actor, input) {
+        return this.store.transaction(now => {
+            this.admin(actor);
+            requirePlatform(input.consent === wholeDomainConsent && digestCheck(input.domainId));
+            const host = this.host(input.hostId);
+            const request = this.newOperation(actor, { operationId: input.operationId, expectedRevision: input.expectedRevision,
+                type: 'instance.mode.set', payload: { hostId: host.hostId, mode: 'exclusive', exclusiveOwnerAccountId: input.ownerAccountId } }, now);
+            const existing = this.storedOperation(request.operationId);
+            if (existing) {
+                const claim = this.domains.claim(host.hostId);
+                requirePlatform(claim?.operation_id === request.operationId && claim.domain_id === input.domainId
+                    && claim.administrator === actor && existing.payloadHash === request.payloadHash, 'operation/conflict');
+                return existing;
+            }
+            requirePlatform(host.mode === null && host.appliedRevision === 0 && !host.pendingModeOperationId
+                && !this.get('SELECT 1 FROM platform_control_policies WHERE host_id=? LIMIT 1', host.hostId)
+                && !this.members(host.hostId).length, 'instance/mode-blocked');
+            this.domains.reserve(host.hostId, input.domainId, input.ownerAccountId, input.operationId, actor, now);
+            this.store.audit(now, 'fixed-owner.whole-domain-consent', actor, host.hostId, platformCanonicalJson({ domainId: input.domainId, ownerAccountId: input.ownerAccountId, operationId: input.operationId, scope: input.consent }));
+            return this.submitHost(request, now);
+        });
+    }
+    fixedConfirmed(host) {
+        const claim = this.domains.claim(host.hostId);
+        return !!claim && host.mode === 'exclusive' && host.exclusiveOwnerAccountId === claim.owner_id
+            && this.snapshot(host.hostId)?.fixedOwnerDomainId === claim.domain_id;
+    }
+    readEndpoint(hostId, domainId) {
+        const reported = this.domains.reported(hostId);
+        if (!reported || reported.domain_id !== domainId || !reported.endpoint)
+            return null;
+        try {
+            const endpoint = JSON.parse(reported.endpoint);
+            return validEndpoint(endpoint) ? endpoint : null;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
+     * Compose the center-authorized binding for one of the fixed owner's phones. The caller must
+     * hold the login transaction; this re-reads the applied policy and every stored grant fact.
+     */
+    businessBinding(input) {
+        return this.store.transaction(now => {
+            requirePlatform(now === input.now, 'authority/unavailable');
+            const claim = this.domains.claim(input.hostId);
+            requirePlatform(claim, 'instance/mode-blocked');
+            requirePlatform(claim.owner_id === input.accountId, 'permission/denied');
+            const host = this.host(input.hostId);
+            requirePlatform(host.mode === 'exclusive' && host.exclusiveOwnerAccountId === input.accountId, 'instance/mode-blocked');
+            const snapshot = this.snapshot(input.hostId);
+            requirePlatform(snapshot && snapshot.policyRevision === host.appliedRevision
+                && snapshot.fixedOwnerDomainId === claim.domain_id, 'instance/mode-blocked');
+            requirePlatform(snapshot.expiresAt > input.now, 'auth/expired');
+            const endpoint = this.readEndpoint(input.hostId, claim.domain_id);
+            requirePlatform(endpoint, 'instance/mode-blocked');
+            const grantRow = this.get('SELECT entity,device_id FROM platform_control_grants WHERE host_id=? AND registration_id=?', input.hostId, input.registrationId);
+            const grant = grantRow ? parsePhoneInstanceGrant(JSON.parse(grantRow.entity)) : null;
+            requirePlatform(grant && grant.accountId === input.accountId && grantRow?.device_id === input.deviceId, 'permission/denied');
+            const phoneRow = this.phoneRow(input.registrationId);
+            const phone = phoneRow ? this.readPhone(phoneRow) : null;
+            requirePlatform(phone && phone.accountId === input.accountId && phone.deviceId === input.deviceId, 'permission/denied');
+            requirePlatform(snapshot.phoneGrants.some(item => item.accountId === input.accountId
+                && item.registrationId === input.registrationId && item.deviceId === input.deviceId && item.status === 'enabled'), 'device/not-approved');
+            const subject = { accountId: input.accountId, hostId: input.hostId, registrationId: input.registrationId,
+                deviceId: input.deviceId, platformId: this.store.issuer, platformOrigin: this.store.origin,
+                deviceKeyFingerprint: phone.deviceKeyFingerprint };
+            const binding = parsePlatformBusinessBinding({ ...subject, bindingId: businessBindingId(subject),
+                socketUrl: endpoint.socketUrl, tlsSpkiSha256B64: endpoint.tlsSpkiSha256B64,
+                hostPublicKey: host.publicKey, hostKeyFingerprint: host.hostKeyFingerprint, expiresAt: snapshot.expiresAt });
+            requirePlatform(binding, 'authority/unavailable');
+            return binding;
+        });
+    }
     insertOperation(operation, hostId) {
         requirePlatform(parseControlOperation(operation), 'authority/unavailable');
         this.run('INSERT INTO platform_control_operations(operation_id,host_id,body) VALUES(?,?,?)', operation.operationId, hostId, platformCanonicalJson(operation));
@@ -248,11 +328,15 @@ export class PlatformControl {
             this.requireSettled(host);
         const supportedFixture = isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey);
         let status = 'pending_sync';
-        let snapshotNeeded = host.mode !== null;
+        let snapshotNeeded = host.mode !== null || (restrictive && host.pendingModeOperationId !== null);
         switch (operation.type) {
             case 'instance.mode.set':
                 this.validateMode(host, operation);
-                if (supportedFixture)
+                const claim = this.domains.claim(host.hostId);
+                if (claim)
+                    requirePlatform(claim.operation_id === operation.operationId && operation.payload.mode === 'exclusive'
+                        && claim.owner_id === operation.payload.exclusiveOwnerAccountId && host.mode === null, 'instance/mode-blocked');
+                if (claim || supportedFixture)
                     host.pendingModeOperationId = operation.operationId;
                 else
                     status = 'blocked';
@@ -296,7 +380,7 @@ export class PlatformControl {
         const hostOnly = operation.type === 'instance.mode.set' || operation.type === 'session.owner.assign';
         if (status === 'blocked')
             return this.insertOperation({ ...operation, status, error: 'instance/mode-blocked' }, host.hostId);
-        if (!hostOnly && host.mode === null)
+        if (!hostOnly && host.mode === null && !snapshotNeeded)
             return this.insertOperation(this.localResult(operation), host.hostId);
         const snapshot = snapshotNeeded && !restrictive ? this.buildSnapshot(host, operation.desiredRevision, now, allowance) : null;
         if (snapshotNeeded && !restrictive)
@@ -324,6 +408,18 @@ export class PlatformControl {
             requirePlatform(this.members(host.hostId).every(member => member.status !== 'enabled' || member.accountId === owner), 'instance/mode-blocked');
         }
     }
+    /** Self-consistency of the exact signed proposal an ACK confirms. */
+    validateProposalMembership(snapshot, operation) {
+        requirePlatform(snapshot.mode === operation.payload.mode
+            && snapshot.exclusiveOwnerAccountId === operation.payload.exclusiveOwnerAccountId, 'authority/unavailable');
+        if (operation.payload.mode === 'exclusive') {
+            const owner = operation.payload.exclusiveOwnerAccountId;
+            // The first confirmed policy is committed before any membership exists, so the owner
+            // row is only required once one is present; no other enabled member may be present.
+            requirePlatform(owner !== null
+                && snapshot.members.every(member => member.status !== 'enabled' || member.accountId === owner), 'authority/unavailable');
+        }
+    }
     members(hostId) {
         return this.all('SELECT entity FROM platform_control_members WHERE host_id=? ORDER BY account_id', hostId)
             .map(row => {
@@ -341,6 +437,8 @@ export class PlatformControl {
         return member;
     }
     setMember(now, host, payload) {
+        const claim = this.domains.claim(host.hostId);
+        requirePlatform(!claim || claim.owner_id === payload.accountId, 'permission/denied');
         const member = this.member(host.hostId, payload.accountId);
         requirePlatform(this.account(payload.accountId), 'resource/not-found');
         if (payload.status === 'enabled') {
@@ -360,6 +458,8 @@ export class PlatformControl {
         const row = this.phoneRow(payload.registrationId);
         requirePlatform(row, 'resource/not-found');
         const phone = this.readPhone(row);
+        const claim = this.domains.claim(host.hostId);
+        requirePlatform(!claim || claim.owner_id === payload.accountId, 'permission/denied');
         const member = this.member(host.hostId, payload.accountId);
         requirePlatform(member && phone.accountId === payload.accountId && phone.deviceId === payload.deviceId, 'permission/denied');
         if (payload.status === 'enabled') {
@@ -442,7 +542,9 @@ export class PlatformControl {
             requirePlatform(revocation, 'authority/unavailable');
             return revocation;
         });
+        const claim = this.domains.claim(host.hostId);
         const policy = parseHostPolicySnapshot({ schemaVersion: 1, hostId: host.hostId, policyRevision: revision,
+            ...(claim ? { fixedOwnerDomainId: claim.domain_id } : {}),
             mode: host.mode, exclusiveOwnerAccountId: host.exclusiveOwnerAccountId,
             hostEpoch: host.hostEpoch,
             hostStatus: old && host.status === 'enabled' && !allowance.hostStatus ? old.hostStatus : host.status,
@@ -488,7 +590,7 @@ export class PlatformControl {
         host.desiredRevision = increment(host.desiredRevision);
         host.updatedAt = now;
         this.writeHost(host);
-        if (host.mode === null)
+        if (host.mode === null && !(restrictive && host.pendingModeOperationId !== null))
             return;
         const policy = restrictive ? null : this.buildSnapshot(host, host.desiredRevision, now, allowance);
         if (!restrictive)
@@ -555,6 +657,21 @@ export class PlatformControl {
     }
     materializeDelivery(host, row, now) {
         const delivery = this.delivery(row);
+        if (delivery.kind === 'operation' && delivery.operation.type === 'instance.mode.set'
+            && delivery.snapshot === null && delivery.baseAppliedRevision === host.appliedRevision) {
+            // A mode result is only accepted by the host after it durably holds the exact target
+            // policy. Freeze the center-signed proposal in the original outbox row so the ACK can
+            // only confirm bytes the host already committed. Immutable until the ACK is consumed.
+            const target = { ...host, mode: delivery.operation.payload.mode,
+                exclusiveOwnerAccountId: delivery.operation.payload.exclusiveOwnerAccountId,
+                hostEpoch: increment(host.hostEpoch) };
+            const snapshot = this.buildSnapshot(target, delivery.desiredRevision, now);
+            if (!snapshot)
+                return delivery;
+            const prepared = { ...delivery, snapshot };
+            this.run('UPDATE platform_control_outbox SET body=? WHERE host_id=? AND cursor=?', platformCanonicalJson(prepared), host.hostId, row.cursor);
+            return prepared;
+        }
         if (row.projection === null)
             return delivery;
         const allowance = JSON.parse(row.projection);
@@ -591,7 +708,7 @@ export class PlatformControl {
             this.cleanupRevocations(hostId, now);
             const current = this.snapshot(hostId);
             if (current && current.expiresAt <= now && row.next_cursor === row.consumed_cursor
-                && host.pendingModeOperationId === null && isVerifiedControlFixture(this.fixture, hostId, host.publicKey)) {
+                && host.pendingModeOperationId === null && (this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, hostId, host.publicKey))) {
                 this.queuePolicy(now, host, true);
             }
             const next = this.get(`SELECT cursor,body,ack,restrictive,projection FROM platform_control_outbox
@@ -617,7 +734,29 @@ export class PlatformControl {
                         this.writeOperation({ ...operation, status: 'applying', updatedAt: now });
                 }
             }
-            return { desiredRevision: host.desiredRevision, appliedRevision: host.appliedRevision, controlCursor: row.consumed_cursor, deliveries, reconciliation };
+            const result = { desiredRevision: host.desiredRevision, appliedRevision: host.appliedRevision,
+                controlCursor: row.consumed_cursor, deliveries, reconciliation };
+            const claim = this.domains.claim(hostId);
+            if (claim) {
+                // Only grants the owner actually holds in the applied policy are offered back to the host.
+                const applied = new Set((current?.phoneGrants ?? []).filter(grant => grant.status === 'enabled'
+                    && grant.accountId === claim.owner_id).map(grant => grant.registrationId));
+                const phones = this.all(`
+          SELECT g.registration_id,g.account_id,g.device_id,p.entity,p.revision FROM platform_control_grants g
+          JOIN platform_control_phones p ON p.registration_id=g.registration_id
+          WHERE g.host_id=? AND g.account_id=? ORDER BY g.registration_id`, hostId, claim.owner_id);
+                result.fixedOwnerCheckpoint = { domainId: claim.domain_id, ownerId: claim.owner_id,
+                    policyRevision: host.appliedRevision, controlCursor: row.consumed_cursor };
+                result.phoneBindings = phones.filter(phone => applied.has(phone.registration_id)).map(phone => {
+                    const registration = this.readPhone({ entity: phone.entity, revision: phone.revision });
+                    const subject = { accountId: registration.accountId, hostId, registrationId: registration.registrationId,
+                        deviceId: registration.deviceId, platformId: this.store.issuer, platformOrigin: this.store.origin,
+                        deviceKeyFingerprint: registration.deviceKeyFingerprint };
+                    return { bindingId: businessBindingId(subject), accountId: registration.accountId,
+                        registrationId: registration.registrationId, deviceId: registration.deviceId, publicKey: registration.publicKey };
+                });
+            }
+            return result;
         });
     }
     writeOperation(operation) {
@@ -653,7 +792,11 @@ export class PlatformControl {
                 requirePlatform(previous.status === 'unknown' && ack.status !== 'unknown', 'operation/conflict');
             }
             if (ack.status === 'applied') {
-                requirePlatform(isVerifiedControlFixture(this.fixture, hostId, host.publicKey), 'instance/mode-blocked');
+                const claim = this.domains.claim(hostId);
+                const initial = claim && operation?.operationId === claim.operation_id && operation.type === 'instance.mode.set'
+                    && operation.payload.mode === 'exclusive' && operation.payload.exclusiveOwnerAccountId === claim.owner_id
+                    && delivery.snapshot?.fixedOwnerDomainId === claim.domain_id && host.mode === null;
+                requirePlatform(initial || this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, hostId, host.publicKey), 'instance/mode-blocked');
                 requirePlatform(ack.resultRevision === delivery.desiredRevision, 'revision/conflict');
                 // A standalone revocation records its own result even if a later policy was applied.
                 if (delivery.kind !== 'login-revocation' || delivery.snapshot) {
@@ -665,23 +808,27 @@ export class PlatformControl {
                         && host.appliedRevision === delivery.baseAppliedRevision
                         && delivery.desiredRevision === operation.desiredRevision
                         && operation.expectedRevision + 1 === delivery.desiredRevision, 'revision/conflict');
-                    // A newer restriction may already have a signed full snapshot in flight after an
-                    // unknown ACK. Preserve those immutable bytes until the host resolves that snapshot.
+                    // The applied mode is exactly the center-signed proposal carried by the delivery.
+                    // The host could only ACK after durably committing those bytes, so rebuilds are
+                    // prohibited here; later restrictions travel as their own higher revisions.
+                    const proposal = delivery.snapshot;
+                    requirePlatform(proposal !== null && proposal.hostId === host.hostId
+                        && proposal.policyRevision === delivery.desiredRevision
+                        && proposal.mode === operation.payload.mode
+                        && proposal.exclusiveOwnerAccountId === operation.payload.exclusiveOwnerAccountId, 'revision/conflict');
                     if (row.ack !== null) {
+                        // A later delivered-but-unresolved full snapshot already supersedes this result.
                         const unresolvedPolicy = this.get(`SELECT 1 FROM platform_control_outbox
               WHERE host_id=? AND cursor>? AND json_type(body,'$.snapshot')='object'
-              AND (ack IS NULL OR json_extract(ack,'$.status')='unknown') LIMIT 1`, hostId, row.cursor);
+                AND (ack IS NULL OR json_extract(ack,'$.status')='unknown') LIMIT 1`, hostId, row.cursor);
                         requirePlatform(!unresolvedPolicy, 'revision/conflict');
                     }
-                    // This ACK records an earlier host commit. Current restrictions still enter its
-                    // snapshot, even when the host or exclusive owner has since been disabled.
-                    this.validateModeMembership(host, operation);
-                    host.mode = operation.payload.mode;
-                    host.exclusiveOwnerAccountId = operation.payload.exclusiveOwnerAccountId;
-                    host.hostEpoch = increment(host.hostEpoch);
-                    snapshot = this.buildSnapshot(host, delivery.desiredRevision, now);
-                    requirePlatform(snapshot, 'authority/unavailable');
-                    this.persistSnapshot(snapshot);
+                    this.validateProposalMembership(proposal, operation);
+                    host.mode = proposal.mode;
+                    host.exclusiveOwnerAccountId = proposal.exclusiveOwnerAccountId;
+                    host.hostEpoch = Math.max(host.hostEpoch, proposal.hostEpoch);
+                    snapshot = proposal;
+                    this.persistSnapshot(proposal);
                 }
                 else if (!row.restrictive) {
                     requirePlatform(host.appliedRevision === delivery.baseAppliedRevision, 'revision/conflict');
@@ -720,8 +867,17 @@ export class PlatformControl {
     }
     leaseEligibility(input) {
         return this.store.transaction(now => {
+            const account = this.activeAccount(input.accountId);
+            const login = this.login(input.loginSessionId);
+            requirePlatform(login?.account_id === input.accountId && login.client_type === 'app'
+                && login.revoked_at === null, 'auth/invalid');
+            requirePlatform(login.absolute_expires_at > now && login.access_expires_at > now, 'auth/expired');
+            // Callers must not learn whether another account's host exists: an unknown host is
+            // reported exactly like a missing membership.
+            if (!this.hostRow(input.hostId))
+                throw new LeasePermissionError('missing-member');
             const host = this.host(input.hostId);
-            requirePlatform(isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey), 'instance/mode-blocked');
+            requirePlatform(this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey), 'instance/mode-blocked');
             requirePlatform(host.mode !== null && host.pendingModeOperationId === null, 'instance/mode-blocked');
             const unrepresentable = this.get(`SELECT 1 FROM platform_control_outbox WHERE host_id=? AND revision>?
         AND restrictive=1 AND projection IS NULL AND json_type(body,'$.snapshot')='null'
@@ -729,20 +885,20 @@ export class PlatformControl {
             requirePlatform(!unrepresentable, 'authority/unavailable');
             requirePlatform(host.status === 'enabled' && host.approval === 'approved'
                 && (host.mode !== 'exclusive' || host.exclusiveOwnerAccountId === input.accountId), 'permission/denied');
-            const account = this.activeAccount(input.accountId);
-            const login = this.login(input.loginSessionId);
-            requirePlatform(login?.account_id === input.accountId && login.client_type === 'app'
-                && login.revoked_at === null, 'auth/invalid');
-            requirePlatform(login.absolute_expires_at > now && login.access_expires_at > now, 'auth/expired');
             const phoneRow = this.phoneRow(input.registrationId);
             requirePlatform(phoneRow, 'resource/not-found');
             const phone = this.readPhone(phoneRow);
             requirePlatform(phone.accountId === input.accountId && phone.deviceKeyFingerprint === login.device_key_fingerprint, 'permission/denied');
             requirePlatform(phone.approval === 'approved' && phone.status === 'enabled', 'device/not-approved');
             const member = this.member(input.hostId, input.accountId);
+            // A missing or disabled membership is reported exactly like an unknown host (see above).
+            if (member?.status !== 'enabled')
+                throw new LeasePermissionError('missing-member');
             const grantRow = this.get('SELECT entity,device_id FROM platform_control_grants WHERE host_id=? AND registration_id=?', input.hostId, input.registrationId);
             const grant = grantRow ? parsePhoneInstanceGrant(JSON.parse(grantRow.entity)) : null;
-            requirePlatform(member?.status === 'enabled' && grant?.status === 'enabled' && grantRow?.device_id === phone.deviceId, 'permission/denied');
+            if (grant?.status !== 'enabled' || grantRow?.device_id !== phone.deviceId) {
+                throw new LeasePermissionError('missing-phone-grant');
+            }
             const snapshot = this.snapshot(host.hostId);
             requirePlatform(snapshot && snapshot.expiresAt > now, 'auth/expired');
             const authEpoch = { account: account.account_epoch, host: host.hostEpoch, registration: phone.registrationEpoch,

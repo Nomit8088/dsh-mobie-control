@@ -112,7 +112,7 @@ function failure(result, error) {
   assert.equal(result.stdout, '');
 }
 
-const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=2;';
+const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=3;';
 const distributionFuture = `CREATE TABLE gateway_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   INSERT INTO gateway_meta VALUES ('distribution_schema', '2');`;
 
@@ -149,6 +149,39 @@ for (const journal of ['rollback journal', 'live WAL', 'closed WAL']) {
     }
   });
 }
+
+test('version 1 authority stores migrate the fixed-domain schema on open', async t => {
+  const f = fixture(t);
+  const store = new PlatformStore({ ...f.options, initialize: true });
+  const issuer = store.issuer;
+  store.close();
+  // Reconstruct a version 1 authority: the pre-fixed-domain schema plus its user_version marker.
+  withSqlite(f.options.dbPath, db => {
+    db.exec('DROP TABLE platform_fixed_claims; DROP TABLE platform_fixed_hosts; PRAGMA user_version=1;');
+  });
+  const reopened = new PlatformStore(f.options);
+  try {
+    assert.equal(reopened.issuer, issuer);
+    assert.deepEqual(withSqlite(f.options.dbPath, db => ({
+      version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
+      tables: db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'platform_fixed_%' ORDER BY name").all()
+        .map(row => row.name),
+    })), { version: 2, tables: ['platform_fixed_claims', 'platform_fixed_hosts'] });
+  } finally { reopened.close(); }
+});
+
+test('version 2 authority stores without fixed-domain tables are rejected', async t => {
+  const f = fixture(t);
+  new PlatformStore({ ...f.options, initialize: true }).close();
+  // Keep the version 2 marker but remove the tables that marker now promises.
+  withSqlite(f.options.dbPath, db => {
+    db.exec('DROP TABLE platform_fixed_claims; DROP TABLE platform_fixed_hosts;');
+  });
+  const error = /unsupported or foreign platform SQLite schema/;
+  assert.throws(() => new PlatformStore(f.options), error);
+  assert.throws(() => new PlatformStore({ ...f.options, initialize: true }), error);
+  assert.throws(() => PlatformStore.inspect(f.options.dbPath), error);
+});
 
 const gateLoader = 'data:text/javascript,' + encodeURIComponent(`
   import { existsSync, writeFileSync } from 'node:fs';

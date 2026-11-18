@@ -61,6 +61,9 @@ export interface BridgeConfig {
     platformId?: string;
     /** Run the platform control poll loop even before a mobile/v3 connection. */
     platformControlEnabled?: boolean;
+    /** Opt in to observing the mounted same-package provider for this existing history root. */
+    platformProviderEnabled?: boolean;
+    platformHistoryRoot?: string;
 }
 export interface TlsMaterial {
     certPem: string;

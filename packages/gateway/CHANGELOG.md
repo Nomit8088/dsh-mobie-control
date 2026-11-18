@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+### 阶段 C 固定 owner 首次独享（工作区交付，隔离实现）
+
+- 新增整域认领：管理员通过 `POST /api/v1/admin/control-operations` 的顶层 JSON `fixed-owner.claim` 显式确认 `all-existing-history-and-future-desktop-business`；认领绑定 hostId、domainId、owner 与 operationId，已有 applied 模式、重复认领、第二域或换主均拒绝。固定域快照携带 `fixedOwnerDomainId`，Bridge 只在该值与本机认领一致时提交模式。
+- 固定域注册支持可选 `fixedOwnerDomainId` 与 `endpoint`（wss、Tailnet、精确 `/mobile/v3`、标准 base64 32 字节 pin），其余注册键仍精确；仅 endpoint 无 domain 拒绝。
+- 有整域认领的 host 在 `GET /api/v1/bridge/control` 额外得到 `fixedOwnerCheckpoint`（domainId/ownerId/policyRevision/controlCursor）与 `phoneBindings`（当前已应用策略中 owner 的 enabled 手机授权，按 registrationId 排序）。
+- 新增 `POST /api/v1/business-bindings`：在管理员整域认领、host 处于 exclusive、已应用策略匹配且尚在有效期内时，由中心派生 `PlatformBusinessBinding`（`bindingId` 用共享协议 7 元组 SHA-256 前 32 位）。证明 purpose 暂复用 `lease-request`，待 protocol 增加独立 purpose 后切换。
+- 平台 SQLite schema 升 `user_version=2`，新增 `platform_fixed_hosts` 与 `platform_fixed_claims`；v1 打开即事务迁移，v2 缺表、application_id 不符与未来版本拒绝。未做跨进程迁移竞态测试。
+- 新增平台固定域测试 6 项与 HTTP 认领正反例；gateway 全量回归覆盖既有分发、控制、存储与更新路径。真实 bridge/设备端到端与生产部署未执行，C20 仍待验。
+
 ### 阶段 C 独立复核整改（C-02/C-10）
 
 - 模式投递携带中心已签名的完整 `host-policy` 提案快照；宿主 ACK 确认的就是该冻结提案，中心持久化后才以确认结果应答。由于同一 `${hostId}:${policyRevision}` 不能以不同字节重签，取消了原 B-01 在 ACK 时重建合并快照的做法：与在途模式操作交叉的限制性控制改以各自更高的 `policyRevision` 投递，残留窗口内中心继续按实时登录撤销/成员/手机授权表拒绝新租约。逐项证据见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md#独立复核整改c-01c-10)。

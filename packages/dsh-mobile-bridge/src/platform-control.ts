@@ -57,6 +57,8 @@ export interface WireControlPoll {
   desiredRevision: number;
   appliedRevision: number;
   controlCursor: number;
+  fixedOwnerCheckpoint?: {domainId:string; ownerId:string; policyRevision:number; controlCursor:number};
+  phoneBindings?: {bindingId:string; accountId:string; registrationId:string; deviceId:string; publicKey:string}[];
   deliveries: WireControlDelivery[];
   reconciliation: Array<{ delivery: WireControlDelivery; ack: unknown; operation: unknown }>;
 }
@@ -91,8 +93,13 @@ export interface ControlClientOptions {
    * explicit, test-only verified durable provider (A-05), a mode change is
    * ACKed as `blocked` and never silently applied. This is the fail-closed
    * default — a running poll loop is NOT evidence of A-05.
+   *
+   * `proposal` is `undefined` when the delivery carries no verifiable signed
+   * target snapshot. The host-availability decision is still made first: a bare
+   * revision bump must be classified as `authority/unavailable` (cannot apply a
+   * mode change at all) before it is classified as `revision/conflict`.
    */
-  canApplyMode?: () => boolean;
+  canApplyMode?: (proposal: HostPolicySnapshot | undefined, operationId: string) => boolean;
 }
 
 /**
@@ -126,7 +133,7 @@ export class PlatformControlClient {
   private readonly trust: PlatformTrustStore;
   private readonly time: () => PlatformTime;
   private readonly verify: PlatformVerify;
-  private readonly canApplyMode: () => boolean;
+  private readonly canApplyMode: NonNullable<ControlClientOptions["canApplyMode"]>;
   /**
    * operationIds that have been durably committed locally but whose ACK the
    * center has not yet confirmed. Passed to the next poll as
@@ -160,6 +167,7 @@ export class PlatformControlClient {
     osVersion: string;
     dshVersion: string;
     bridgeVersion: string;
+    fixedOwnerDomainId?: string; endpoint?: { socketUrl: string; tlsSpkiSha256B64: string };
   }): Promise<{ approval: string; hostId: string }> {
     const payload = {
       hostId: this.hostId,
@@ -169,6 +177,7 @@ export class PlatformControlClient {
       osVersion: input.osVersion,
       dshVersion: input.dshVersion,
       bridgeVersion: input.bridgeVersion,
+      ...(input.fixedOwnerDomainId ? { fixedOwnerDomainId: input.fixedOwnerDomainId, ...(input.endpoint ? { endpoint: input.endpoint } : {}) } : {}),
     };
     const { headers, body } = await signPlatformRequest(this.transport, this.signer, {
       method: "POST",
@@ -428,9 +437,15 @@ export class PlatformControlClient {
       if (delivery.baseAppliedRevision < currentRevision) {
         return { status: "blocked", resultRevision: null, error: "revision/conflict" };
       }
-      // Fail-closed: a mode change requires a verified durable provider (A-05).
-      // A merely-running control loop is not enough — block instead of applying.
-      if (!this.canApplyMode()) {
+      // Fail-closed availability gate comes FIRST: when the host cannot durably
+      // apply a mode change at all (no verified provider / no fixed-owner
+      // authority), the delivery is `authority/unavailable` regardless of
+      // whether the center froze a target snapshot into it. Only a host that
+      // *could* apply the mode change treats a missing/invalid snapshot as a
+      // revision conflict (C-02). The callback receives `undefined` here so it
+      // never side-effects a claim for a proposal that failed verification.
+      const proposal = this.verifyPolicy(delivery.snapshot);
+      if (proposal === null && !this.canApplyMode(undefined, delivery.operationId)) {
         return { status: "blocked", resultRevision: null, error: "authority/unavailable" };
       }
       // C-02: `applied` may only be ACKed after the FULL target host authority
@@ -438,7 +453,6 @@ export class PlatformControlClient {
       // center delivers that target as a signed proposal snapshot; without it
       // there is nothing durable to commit, so a bare revision bump must not be
       // reported as applied.
-      const proposal = this.verifyPolicy(delivery.snapshot);
       if (proposal === null) {
         return { status: "blocked", resultRevision: null, error: "revision/conflict" };
       }
@@ -457,9 +471,11 @@ export class PlatformControlClient {
         const install = decidePlatformPolicyInstall(prior, proposal, this.time());
         if (!install.ok) return { status: "blocked", resultRevision: null, error: "revision/conflict" };
         if (install.value === "reuse") {
+          if (!this.canApplyMode(proposal, delivery.operationId)) return { status: "blocked", resultRevision: null, error: "authority/unavailable" };
           return { status: "applied", resultRevision: delivery.desiredRevision, error: null, policyRevision: proposal.policyRevision };
         }
       }
+      if (!this.canApplyMode(proposal, delivery.operationId)) return { status: "blocked", resultRevision: null, error: "authority/unavailable" };
       return {
         status: "applied",
         resultRevision: delivery.desiredRevision,

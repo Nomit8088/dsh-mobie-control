@@ -1,3 +1,15 @@
+// Version 2 adds the immutable first-use reservation and host proof metadata.
+export const FIXED_DOMAIN_SCHEMA = `
+CREATE TABLE platform_fixed_hosts (
+  host_id TEXT PRIMARY KEY REFERENCES platform_control_hosts(host_id),
+  domain_id TEXT NOT NULL, endpoint TEXT
+) STRICT;
+CREATE TABLE platform_fixed_claims (
+  domain_id TEXT PRIMARY KEY, host_id TEXT NOT NULL UNIQUE REFERENCES platform_control_hosts(host_id),
+  owner_id TEXT NOT NULL REFERENCES platform_users(account_id), operation_id TEXT NOT NULL UNIQUE,
+  administrator TEXT NOT NULL REFERENCES platform_users(account_id), authorized_at INTEGER NOT NULL
+) STRICT;
+`;
 export const CONTROL_SCHEMA = `
 CREATE TABLE platform_control_hosts (
   host_id TEXT PRIMARY KEY,

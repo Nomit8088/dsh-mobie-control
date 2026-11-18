@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { CONSOLE_ROUTES, consoleCredential, consoleHome, consoleLogin } from "./platform-console.js";
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
-import { accountCheck, checkCsrf, cookie, emptyBody, exact, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, registrationCheck, roleCheck, textCheck } from "./platform-http-wire.js";
+import { wholeDomainConsent } from "./platform-fixed-domain.js";
+import { accountCheck, checkCsrf, cookie, emptyBody, exact, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, registrationCheck, roleCheck, textCheck } from "./platform-http-wire.js";
 const sessionCookie = '__Host-cetus-platform';
 const preauthCookie = '__Host-cetus-csrf';
 const flags = 'Path=/; Secure; HttpOnly; SameSite=Strict';
@@ -265,6 +266,17 @@ export class PlatformWeb {
             const operation = this.store.transaction(() => {
                 const current = this.auth.webPrincipal(session, false);
                 requirePlatform(current?.account.role === 'admin', 'permission/denied');
+                // The whole-domain consent claim needs its own copy of the consent literal; only the JSON
+                // surface accepts it, the HTML form keeps its generic operation intents.
+                if (!form && input.type === 'fixed-owner.claim') {
+                    const claim = exact(input, { type: literal('fixed-owner.claim'), operationId: operationIdCheck,
+                        expectedRevision: positiveCheck, hostId: hostIdCheck, domainId: fingerprintCheck,
+                        ownerAccountId: accountCheck, consent: textCheck });
+                    requirePlatform(claim.consent === wholeDomainConsent, 'request/invalid');
+                    return this.control.claimFixedOwner(current.account.accountId, { hostId: claim.hostId,
+                        domainId: claim.domainId, ownerAccountId: claim.ownerAccountId, operationId: claim.operationId,
+                        expectedRevision: claim.expectedRevision, consent: claim.consent });
+                }
                 const intent = form ? this.controlIntent(form, accountId) : input;
                 requirePlatform(intent && typeof intent === 'object');
                 return typeof intent.type === 'string' && intent.type.startsWith('user.')

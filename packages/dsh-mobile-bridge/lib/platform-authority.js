@@ -23,7 +23,7 @@
  * `store.ts:BridgeStore.writeData` does) do **not** make the write durable:
  * without the file fsync the bytes can still sit in the page cache, and without
  * the directory fsync the rename can still be lost. Step 3 is best-effort only:
- * on Windows Node cannot open a directory for `fsync` (`EISDIR`/`EPERM`), so
+ * Windows Node can reject directory open or sync (`EISDIR`/`EPERM`), so
  * `durability.dirFsync` is `false` there and the honest boundary is
  * "file fsynced + atomic replace, directory-entry durability delegated to the
  * OS/volume". This module reports exactly which of the three it achieved via
@@ -49,7 +49,9 @@
  * Scope limit: if *both* the snapshot and the witness are rolled back together to
  * a consistent older pair, that is not detectable from local state alone — the
  * same A-05 boundary as the gateway's two-DB witness. Detecting that needs an
- * external monotonic anchor, which is out of scope here.
+ * external monotonic anchor. A caller with independent, authenticated evidence
+ * can supply its host-scoped minimumGeneration for startup validation. Production
+ * recovery authorization requires that evidence and the other admission gates.
  *
  * ## What "a failed commit leaves things unchanged" actually means
  *
@@ -66,9 +68,8 @@
  * power-loss of the physical medium) is explicitly out of scope and untested
  * — Phase-B review A-05.
  */
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
-import { mkdirSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { parseHostPolicySnapshot, parseLoginRevocation, parsePlatformSigned, } from "@dsh-mobile/protocol";
 export const AUTHORITY_SCHEMA_VERSION = 1;
@@ -100,11 +101,11 @@ export class AuthorityCommitError extends Error {
 export function durableWriteFile(filePath, serialized, fault = {}) {
     const dir = dirname(filePath);
     mkdirSync(dir, { recursive: true });
-    const tmp = `${filePath}.tmp`;
-    let fd;
+    const tmp = `${filePath}.${randomUUID()}.tmp`;
+    const handle = openSync(tmp, "wx", 0o600);
+    let fd = handle;
     try {
-        fd = openSync(tmp, "w");
-        writeSync(fd, serialized, undefined, "utf8");
+        writeFileSync(fd, serialized, "utf8");
         fsyncSync(fd);
         fault.afterFileFsync?.();
         closeSync(fd);
@@ -112,6 +113,9 @@ export function durableWriteFile(filePath, serialized, fault = {}) {
         fault.beforeRename?.();
         renameSync(tmp, filePath);
         fault.afterRename?.();
+        fault.beforeDirFsync?.();
+        const dirFsync = fsyncDir(dir);
+        return { fileFsync: true, atomicRename: true, dirFsync };
     }
     catch (error) {
         if (fd !== undefined) {
@@ -130,30 +134,30 @@ export function durableWriteFile(filePath, serialized, fault = {}) {
         }
         throw new AuthorityCommitError("authority: durable commit failed", { cause: error });
     }
-    const dirFsync = fsyncDir(dir);
-    return { fileFsync: true, atomicRename: true, dirFsync };
 }
 function fsyncDir(dir) {
     let fd;
     try {
         fd = openSync(dir, "r");
+    }
+    catch (error) {
+        // Node on Windows cannot open a directory as a regular fsync handle.
+        const code = error.code;
+        if (process.platform === "win32" && (code === "EPERM" || code === "EISDIR"))
+            return false;
+        throw error;
+    }
+    try {
         fsyncSync(fd);
         return true;
     }
-    catch {
-        // Windows cannot fsync a directory handle; the honest boundary is
-        // "file fsynced + atomic replace", directory durability delegated to OS.
-        return false;
+    catch (error) {
+        if (process.platform === "win32" && error.code === "EPERM")
+            return false;
+        throw error;
     }
     finally {
-        if (fd !== undefined) {
-            try {
-                closeSync(fd);
-            }
-            catch {
-                /* ignore */
-            }
-        }
+        closeSync(fd);
     }
 }
 function emptySnapshot(hostId) {
@@ -193,6 +197,8 @@ export class AuthorityStore {
     loaded = false;
     /** Monotonic commit generation mirrored in the rollback witness. */
     generation = 0;
+    get commitGeneration() { return this.generation; }
+    reserveGeneration;
     /** Set by `load()` when the snapshot + witness were both absent (first boot). */
     freshBoot = false;
     /**
@@ -205,14 +211,22 @@ export class AuthorityStore {
      */
     unavailableReason;
     constructor(options) {
+        this.reserveGeneration = options.reserveGeneration;
         this.filePath = options.filePath;
         this.witnessPath = options.witnessPath ?? `${options.filePath}.witness`;
         this.hostId = options.hostId;
+        const floor = options.minimumGeneration;
+        if (floor !== undefined) {
+            if (!floor || floor.hostId !== this.hostId || !isNonNegInt(floor.generation)) {
+                throw new AuthorityCommitError("authority: invalid host-scoped minimum generation");
+            }
+            this.generation = floor.generation;
+        }
         this.maxAudit = options.maxAudit ?? 2000;
         this.fault = options.fault ?? {};
         this.now = options.now ?? Date.now;
         this.data = emptySnapshot(options.hostId);
-        this.durability = { fileFsync: true, atomicRename: true, dirFsync: false };
+        this.durability = { fileFsync: false, atomicRename: false, dirFsync: false };
     }
     get current() {
         if (!this.loaded)
@@ -239,6 +253,10 @@ export class AuthorityStore {
      * immediately so a later absence is detectable.
      */
     load(options = {}) {
+        // Invalidate the previous view before doing I/O, including on explicit reload.
+        this.loaded = false;
+        this.freshBoot = false;
+        this.unavailableReason = "authority: persisted state not verified";
         let text;
         try {
             text = readFileSync(this.filePath, "utf8");
@@ -249,14 +267,14 @@ export class AuthorityStore {
                 if (witness !== undefined) {
                     throw new AuthorityCommitError("authority: snapshot missing but rollback witness present (possible loss/rollback)");
                 }
-                if (options.freshOk === false)
+                if (options.freshOk === false || this.generation > 0)
                     throw new AuthorityCommitError("authority: missing on an initialized host");
-                this.data = emptySnapshot(this.hostId);
+                const initial = emptySnapshot(this.hostId);
+                this.writeSnapshot(initial);
+                this.data = initial;
                 this.loaded = true;
                 this.freshBoot = true;
                 this.unavailableReason = undefined;
-                // Establish durable evidence so a later absence/rollback is detectable.
-                this.writeSnapshot(this.data);
                 return;
             }
             throw error;
@@ -278,6 +296,9 @@ export class AuthorityStore {
         }
         if (witness.digest !== sha256HexText(text)) {
             throw new AuthorityCommitError("authority: rollback witness digest mismatch (tampered or partial rollback)");
+        }
+        if (witness.generation < this.generation) {
+            throw new AuthorityCommitError("authority: rollback below observed generation");
         }
         this.generation = witness.generation;
         this.data = snapshot;
@@ -425,9 +446,8 @@ export class AuthorityStore {
     }
     /** Ensure a fresh, empty authority file exists (first boot). */
     initializeFresh() {
-        this.data = emptySnapshot(this.hostId);
-        this.loaded = true;
-        this.writeSnapshot(this.data);
+        // Validate existing media on repeated initialization instead of resetting its high-water.
+        this.load();
     }
     /**
      * All-or-nothing commit. `mutator` receives a *draft* clone; whatever it
@@ -438,6 +458,8 @@ export class AuthorityStore {
     mutate(mutator) {
         if (!this.loaded)
             throw new Error("authority: store not loaded");
+        if (this.unavailableReason)
+            throw new AuthorityCommitError("authority: reload required after failed commit");
         const draft = clone(this.data);
         const replaced = mutator(draft);
         const next = replaced ?? draft;
@@ -459,18 +481,20 @@ export class AuthorityStore {
         return next;
     }
     writeSnapshot(snapshot) {
+        const nextGeneration = this.generation + 1;
+        if (!isNonNegInt(nextGeneration))
+            throw new AuthorityCommitError("authority: commit generation exhausted");
+        this.reserveGeneration?.(this.generation, nextGeneration);
         const serialized = JSON.stringify(snapshot);
         // 1. durable snapshot (temp → fsync file → atomic rename → fsync dir).
-        this.durability = durableWriteFile(this.filePath, serialized, this.fault);
+        const snapshotWrite = durableWriteFile(this.filePath, serialized, this.fault);
         // 2. advance the rollback witness. A throw here (or a crash between the two
         //    writes) leaves the on-disk snapshot ahead of the witness; the next load
         //    then fails closed on the digest mismatch rather than publishing it.
-        const nextGeneration = this.generation + 1;
-        this.writeWitness({ schemaVersion: 1, hostId: this.hostId, generation: nextGeneration, digest: sha256HexText(serialized) });
+        const witness = { schemaVersion: 1, hostId: this.hostId, generation: nextGeneration, digest: sha256HexText(serialized) };
+        const witnessWrite = durableWriteFile(this.witnessPath, JSON.stringify(witness), this.fault);
+        this.durability = { ...snapshotWrite, dirFsync: snapshotWrite.dirFsync && witnessWrite.dirFsync };
         this.generation = nextGeneration;
-    }
-    writeWitness(witness) {
-        durableWriteFile(this.witnessPath, JSON.stringify(witness), this.fault);
     }
     // ---- convenience readers --------------------------------------------------
     operationResult(operationId) {

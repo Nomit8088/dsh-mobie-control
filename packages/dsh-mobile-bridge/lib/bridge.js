@@ -45,6 +45,7 @@ import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validat
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
 import { PlatformPlane } from "./platform-plane.js";
+import { bindPlatformProvider } from "./platform-provider.js";
 import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.js";
 /** Client-minted upload ids are URL-safe and stable across reconnects. */
 const UPLOAD_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
@@ -325,6 +326,23 @@ export function preExecuteAdapter(handler) {
         const result = handler(String(record.name ?? ""), (typeof record.arguments === "object" && record.arguments !== null ? record.arguments : {}));
         return result === undefined ? next() : result;
     };
+}
+/**
+ * Build the late business-endpoint report once `transport.start()` knows the
+ * advertised WS URL (`wsUrl`). Returns null when there is nothing to report: no
+ * trusted platform plane / verified provider identity, or no advertised business
+ * endpoint (the transport advertises `/mobile/v3` only while the platform is
+ * business-available, otherwise it returns an empty `wsUrl`). The TLS material
+ * keeps the SPKI fingerprint base64url; the gateway stores a standard-base64
+ * SHA-256 pin, so it is re-encoded here.
+ *
+ * Exported so the "skip when there is nothing to report" contract is testable
+ * without booting a bridge.
+ */
+export function platformBusinessEndpointReport(input) {
+    if (!input.available || input.wsUrl === "" || input.spkiFingerprint === "")
+        return null;
+    return { socketUrl: input.wsUrl, tlsSpkiSha256B64: Buffer.from(input.spkiFingerprint, "base64url").toString("base64") };
 }
 export class Bridge {
     sessionAttachments;
@@ -736,6 +754,25 @@ export class Bridge {
         this.transport = transport;
         const started = await transport.start();
         this.wsUrl = started.wsUrl;
+        // The business WS URL only exists after the listener binds, so report the
+        // endpoint now: the platform plane needs it to register a fixed-owner host
+        // (the gateway rejects a domain without the endpoint it fences). Skip when
+        // there is no verified provider identity or no business endpoint was
+        // advertised; a reporting failure is warn-only and must never block the
+        // rest of start().
+        const endpointReport = platformBusinessEndpointReport({
+            available: platformPlane !== undefined && platformPlane.providerIdentity !== undefined,
+            wsUrl: this.wsUrl,
+            spkiFingerprint: tls.spkiFingerprint,
+        });
+        if (platformPlane !== undefined && endpointReport !== null) {
+            try {
+                await platformPlane.reportBusinessEndpoint(endpointReport);
+            }
+            catch (error) {
+                this.log("warn", "platform business endpoint report failed: " + (error instanceof Error ? error.message : String(error)));
+            }
+        }
         const admin = new AdminServer({
             info: async () => this.adminInfo(),
             newPairing: async (ipOverride) => this.adminNewPairing(ipOverride),
@@ -918,6 +955,19 @@ export class Bridge {
         const platformId = this.config.platformId;
         if (!origin || !platformId || !this.hostIdentity)
             return undefined;
+        let provider;
+        if (this.config.platformProviderEnabled === true) {
+            try {
+                if (!this.config.platformHistoryRoot)
+                    throw new Error("provider: expected history root required");
+                provider = await bindPlatformProvider({ root: this.config.platformHistoryRoot,
+                    reader: this.ctx, publicKey: this.hostIdentity.publicKey,
+                    hostId: this.hostId, bootId: this.hostBootId });
+            }
+            catch {
+                this.log("warn", "platform provider identity unavailable");
+            }
+        }
         const plane = new PlatformPlane({
             hostId: this.hostId,
             hostName: this.hostName,
@@ -927,12 +977,7 @@ export class Bridge {
             dataDir: this.dataDir,
             dshVersion: this.hostDescriptor.dshVersion,
             bridgeVersion: BRIDGE_VERSION,
-            // NOTE: no `verifiedProvider` is wired here on purpose. There is no
-            // production source of verified grant-proof / host-metadata bindings, and
-            // the legacy pairing store (`store.current.devices`/`bindings`) is NOT
-            // acceptable platform trust. Absent a verified provider the plane resolves
-            // no binding and the mobile/v3 business path stays disabled (fail-closed),
-            // so `plane.businessAvailable` is false and mode changes are blocked.
+            ...(provider ? { provider } : {}),
         });
         try {
             await plane.start();

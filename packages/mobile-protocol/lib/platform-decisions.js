@@ -190,6 +190,9 @@ export function decidePlatformPolicyInstall(current, next, time) {
     const window = checkPlatformWindow(fresh.issuedAt, fresh.expiresAt, time);
     if (!window.ok)
         return window;
+    if (old.fixedOwnerDomainId !== fresh.fixedOwnerDomainId || (old.fixedOwnerDomainId && old.exclusiveOwnerAccountId !== fresh.exclusiveOwnerAccountId)) {
+        return { ok: false, error: 'revision/conflict' };
+    }
     if (fresh.policyRevision < old.policyRevision || fresh.hostEpoch < old.hostEpoch)
         return { ok: false, error: 'revision/conflict' };
     if (fresh.policyRevision === old.policyRevision)

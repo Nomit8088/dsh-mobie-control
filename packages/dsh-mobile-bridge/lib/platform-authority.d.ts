@@ -86,12 +86,20 @@ export interface AuthorityFaultPoints {
     afterFileFsync?: () => void;
     beforeRename?: () => void;
     afterRename?: () => void;
+    beforeDirFsync?: () => void;
 }
 export interface AuthorityStoreOptions {
     filePath: string;
     /** Rollback-witness path; defaults to `<filePath>.witness`. */
     witnessPath?: string;
     hostId: string;
+    /** Latest authenticated floor from an independent, rollback-resistant source for this host.
+     * The caller owns freshness and provenance. This store only consumes the value. */
+    reserveGeneration?: (previous: number, next: number) => void;
+    minimumGeneration?: Readonly<{
+        hostId: string;
+        generation: number;
+    }>;
     /** Audit trail ring size. */
     maxAudit?: number;
     fault?: AuthorityFaultPoints;
@@ -119,6 +127,8 @@ export declare class AuthorityStore {
     private loaded;
     /** Monotonic commit generation mirrored in the rollback witness. */
     private generation;
+    get commitGeneration(): number;
+    private readonly reserveGeneration;
     /** Set by `load()` when the snapshot + witness were both absent (first boot). */
     freshBoot: boolean;
     /**
@@ -173,7 +183,6 @@ export declare class AuthorityStore {
      */
     mutate(mutator: (draft: AuthoritySnapshot) => AuthoritySnapshot | void): AuthoritySnapshot;
     private writeSnapshot;
-    private writeWitness;
     operationResult(operationId: string): AuthorityOperationResult | undefined;
     /** True when a still-possibly-valid revocation matches this login session. */
     loginRevoked(loginSessionId: string): boolean;

@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 平台主业务连接改为由账号消费者从中心 `POST /api/v1/business-bindings` 取得正式绑定：本地校验 subject、有效期、精确 `/mobile/v3` 路由、SPKI pin 与宿主钥指纹，并重算中心派生的 `bindingId` 后才建立 pinned 握手；删除装配层测试用的 `resolveBinding` 注入。生产启用仍要求中心整域认领与获准设备环境（A-04/C20 待验），失败时保持 `binding-unavailable`/无业务状态。
 - 按阶段 C 独立复核完成 App 侧 C-06/C-07/C-08/C-09/C-10 整改：可信时间与信任锚先持久化成功才发布，原生平台请求绑定显式 boot/连接/任务代次并在响应采用前后复核；设置页主业务接入真实平台消费者（登记、登录、租约、独立 binding 校验、pinned `/mobile/v3` 握手、持久 scope 后才发布业务连接，登出/切换即断开）；单账号登出/切换先持久退役意图并立即围栏内存凭据，删除失败为可恢复错误且不复活旧会话；原生通知 scope 严格取自生产者载荷，先持久退役再取消展示与清记录，旧 PendingIntent 只打开外壳、Headless 旧任务不 proceed；缺实例成员与缺手机授权按中心结构化 `reason` 区分显示。见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 - 增加平台账号、独立 Tailnet HTTPS 传输、`mobile/v3` 握手和基于平台 scope 的通知退役。生产启用条件和设备验证状态见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 - 修复平台账号在真机/模拟器上完全不接线的问题：Hermes 没有 `crypto.subtle`，共享协议的默认 SHA-256 在计算设备钥指纹时抛错，被当作存储错误后静默停用平台账号（设置页无平台卡片）。改为可注入摘要，Android 接线层使用 `@noble/hashes` 的纯 JS SHA-256，与既有 Ed25519 验证路径一致；本机 Android 16 模拟器上 `init()` 与平台卡片恢复，失败登录不落任何凭据。

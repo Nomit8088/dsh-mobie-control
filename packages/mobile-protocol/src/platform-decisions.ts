@@ -158,6 +158,9 @@ export function decidePlatformPolicyInstall(current: HostPolicySnapshot, next: H
   const old = parseHostPolicySnapshot(current), fresh = parseHostPolicySnapshot(next);
   if (!old || !fresh || old.hostId !== fresh.hostId) return { ok: false, error: 'request/invalid' };
   const window = checkPlatformWindow(fresh.issuedAt, fresh.expiresAt, time); if (!window.ok) return window;
+  if (old.fixedOwnerDomainId !== fresh.fixedOwnerDomainId || (old.fixedOwnerDomainId && old.exclusiveOwnerAccountId !== fresh.exclusiveOwnerAccountId)) {
+    return { ok: false, error: 'revision/conflict' };
+  }
   if (fresh.policyRevision < old.policyRevision || fresh.hostEpoch < old.hostEpoch) return { ok: false, error: 'revision/conflict' };
   if (fresh.policyRevision === old.policyRevision) return platformCanonicalJson(old) === platformCanonicalJson(fresh)
     ? { ok: true, value: 'reuse' } : { ok: false, error: 'revision/conflict' };

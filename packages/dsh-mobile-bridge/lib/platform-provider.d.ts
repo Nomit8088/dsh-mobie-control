@@ -1,0 +1,74 @@
+import z from "@deepseek-ai/schemastery";
+export declare const name = "mobile-platform-provider";
+export declare const Config: z<Schemastery.ObjectS<NoInfer<{
+    runtimeRoot: z<string, string, "defined">;
+    root: z<string, string, "defined">;
+}>>, Schemastery.ObjectT<NoInfer<{
+    runtimeRoot: z<string, string, "defined">;
+    root: z<string, string, "defined">;
+}>>, "plain">;
+type Lookup = (name: string) => unknown;
+interface Backend {
+    identity: symbol;
+    list(): Promise<readonly {
+        header: {
+            id: string;
+        };
+    }[]>;
+}
+interface Fiber {
+    uid: number | null;
+    await(): Promise<void>;
+    parent: {
+        fiber: Fiber;
+    };
+    dispose(): Promise<void>;
+}
+interface PluginContext {
+    get: Lookup;
+    provide(name: string, value: object): unknown;
+    plugin(plugin: object, config: object): Fiber;
+    reflect: {
+        _getImpl(name: string, strict: boolean): {
+            value: Backend;
+            ctx: {
+                fiber: Fiber;
+            };
+        } | undefined;
+    };
+}
+export type ProviderReader = {
+    get: Lookup;
+    reflect?: PluginContext["reflect"];
+};
+export declare function apply(ctx: PluginContext, config: {
+    runtimeRoot: string;
+    root: string;
+}): Promise<() => void>;
+export interface ProviderIdentity {
+    readonly hostId: string;
+    readonly bootId: string;
+    readonly canonicalRoot: string;
+    readonly physicalDomain: string;
+    readonly providerGeneration: string;
+    readonly bridgeVersion: string;
+    readonly providerSha256: string;
+    readonly backendVersion: string;
+    readonly backendSha256: string;
+}
+export interface PlatformVerifiedProvider {
+    /** A fresh identity observation; undefined permanently after loss. */
+    identity(): Readonly<ProviderIdentity> | undefined;
+    list(): ReturnType<Backend["list"]>;
+    unattributedChange(): void;
+    close(): void;
+}
+/** Bind only the in-process registration minted by our mounted, pinned plugin. */
+export declare function bindPlatformProvider(options: {
+    reader: ProviderReader;
+    root: string;
+    hostId: string;
+    publicKey: Uint8Array;
+    bootId: string;
+}): Promise<PlatformVerifiedProvider>;
+export {};

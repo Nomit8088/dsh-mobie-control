@@ -1,5 +1,22 @@
 export declare const CAP_ACCOUNT_CONTEXT_V2: "account/context/v2";
 export declare const PLATFORM_SCHEMA_VERSION: 1;
+export declare const PLATFORM_BUSINESS_BINDINGS_PATH: "/api/v1/business-bindings";
+export interface PlatformBindingSubject extends PlatformSubject {
+    platformId: string;
+    platformOrigin: string;
+    deviceKeyFingerprint: string;
+}
+export interface PlatformBusinessBinding extends PlatformBindingSubject {
+    bindingId: string;
+    socketUrl: string;
+    tlsSpkiSha256B64: string;
+    hostPublicKey: string;
+    hostKeyFingerprint: string;
+    expiresAt: number;
+}
+/** Domain-separated tuple. Consumers hash its UTF-8 bytes with SHA-256. */
+export declare function platformBindingIdInput(s: PlatformBindingSubject): string;
+export declare function platformBindingIdFromDigest(hex: string): string;
 export declare const PLATFORM_MAX_LIFETIME_MS = 86400000;
 export declare const PLATFORM_CLOCK_TOLERANCE_MS = 5000;
 export declare const PLATFORM_REPLAY_RETENTION_MS = 300000;
@@ -100,6 +117,8 @@ export interface HostPolicySnapshot {
     phoneGrants: PlatformPhoneGrant[];
     subjectEpochs: PlatformSubjectEpoch[];
     revokedLoginSessions: LoginRevocation[];
+    /** Present only for a signed policy granting the complete fixed-owner history domain. */
+    fixedOwnerDomainId?: string;
 }
 export declare const CONTROL_OPERATION_TYPES: readonly ["user.profile.set", "user.status.set", "user.role.set", "registration.approval.set", "registration.status.set", "instance.approval.set", "instance.status.set", "instance.member.set", "instance.phone-grant.set", "instance.mode.set", "session.owner.assign"];
 export type ControlOperationType = typeof CONTROL_OPERATION_TYPES[number];
@@ -333,6 +352,7 @@ export declare const parsePrincipal: (v: unknown) => Principal | null;
 export declare const parseBusinessLease: (v: unknown) => BusinessLease | null;
 export declare const parseLoginRevocation: (v: unknown) => LoginRevocation | null;
 export declare const parseHostPolicySnapshot: (v: unknown) => HostPolicySnapshot | null;
+export declare const parsePlatformBusinessBinding: (v: unknown) => PlatformBusinessBinding | null;
 export declare const parseControlOperation: (v: unknown) => ControlOperation | null;
 export declare const parseBusinessOperation: (v: unknown) => BusinessOperation | null;
 export declare const parseSessionAccess: (v: unknown) => SessionAccess | null;

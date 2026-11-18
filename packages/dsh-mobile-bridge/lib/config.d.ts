@@ -84,6 +84,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * the first mobile/v3 connection. Defaults on when an origin is configured.
      */
     platformControlEnabled: z<boolean, boolean, "defined">;
+    platformProviderEnabled: z<boolean, boolean, "defined">;
+    platformHistoryRoot: z<string, string, "plain">;
 }>>, Schemastery.ObjectT<NoInfer<{
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
@@ -150,5 +152,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * the first mobile/v3 connection. Defaults on when an origin is configured.
      */
     platformControlEnabled: z<boolean, boolean, "defined">;
+    platformProviderEnabled: z<boolean, boolean, "defined">;
+    platformHistoryRoot: z<string, string, "plain">;
 }>>, "plain">;
 export type BridgeConfigSchema = ReturnType<typeof Config>;

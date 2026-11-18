@@ -41,6 +41,11 @@ import {
   platformLeaseExpiresAt,
   platformSigningBytes,
   parseBusinessLease,
+  PLATFORM_BUSINESS_BINDINGS_PATH,
+  parsePlatformBusinessBinding,
+  platformBindingIdFromDigest,
+  platformBindingIdInput,
+  type PlatformBusinessBinding,
   parsePhoneRegistration,
   parsePlatformChallenge,
   parsePlatformInstance,
@@ -1160,6 +1165,37 @@ export class PlatformAccountClient {
     const list = this.parseRegistrationList(res.value.body);
     if (list === null) return fail("invalid-response", false);
     return ok(list);
+  }
+
+  /** Read the host's authenticated enrollment through the same proof-gated Serve transport as the lease. */
+  async getBusinessBinding(input: { hostId: string; registrationId: string; signal?: AbortSignal }): Promise<PlatformAccountResult<PlatformBusinessBinding>> {
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    const res = await this.proven({
+      path: PLATFORM_BUSINESS_BINDINGS_PATH,
+      method: "POST",
+      body: { hostId: input.hostId, registrationId: input.registrationId },
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: input.hostId, registrationId: input.registrationId },
+      credential: { scheme: "bearer", token: session.accessToken },
+      signal: input.signal,
+    });
+    if (!res.ok) return res;
+    if (res.value.status !== 200 || res.value.origin !== this.origin) return fail("invalid-response", false);
+    const envelope = safeJson(res.value.body);
+    const binding = parsePlatformBusinessBinding(envelope && typeof envelope === "object" && "binding" in envelope ? envelope.binding : null);
+    const trust = this.trust;
+    if (!binding || trust === null || binding.platformId !== trust.keyset.issuer || binding.platformOrigin !== this.origin
+      || binding.accountId !== session.accountId || binding.hostId !== input.hostId || binding.registrationId !== input.registrationId
+      || binding.deviceId !== session.deviceId || binding.deviceKeyFingerprint !== session.deviceKeyFingerprint) return fail("invalid-response", false);
+    // The id must be derived from this exact subject tuple; the center cannot re-label an enrollment.
+    const expectedBindingId = platformBindingIdFromDigest(toHex(await sha256(utf8(platformBindingIdInput({
+      platformId: trust.keyset.issuer, platformOrigin: this.origin, accountId: session.accountId,
+      hostId: input.hostId, registrationId: input.registrationId, deviceId: session.deviceId,
+      deviceKeyFingerprint: session.deviceKeyFingerprint,
+    })))));
+    if (binding.bindingId !== expectedBindingId) return fail("invalid-response", false);
+    return ok(binding);
   }
 
   /**
