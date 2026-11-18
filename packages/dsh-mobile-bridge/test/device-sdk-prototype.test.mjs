@@ -8,16 +8,22 @@ import { CAP_DEVICE_CONTROL_V2 } from '@dsh-mobile/protocol';
 
 const sdkRoot = process.env.DSH_SDK_ROOT ?? 'C:/Users/nomit/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh';
 const available = existsSync(sdkRoot + '/package.json');
-test('installed DSH runtime carries true exec.agent, scopes tools, preserves sourced continuation and enforces Host policy', { skip: !available && 'Set DSH_SDK_ROOT to run against an installed DSH' }, async () => {
+test('installed DSH runtime carries true exec.agent, scopes tools, preserves sourced continuation and enforces Host policy', { skip: !available && 'Set DSH_SDK_ROOT to run against an installed DSH' }, async t => {
  const require = createRequire(pathToFileURL(sdkRoot + '/package.json'));
  const load = async name => import(pathToFileURL(require.resolve(name)).href);
  const { Context } = await load('@deepseek-ai/cordis');
  const { ToolRuntime } = await load('@deepseek-ai/dsh-tools');
+ const { NativeToolExecutor } = await load('@deepseek-ai/dsh-tool-executor-native');
  const { createScope, scopeTarget } = await load('@deepseek-ai/dsh-scope');
  const { createUserMessage } = await load('@deepseek-ai/dsh-llm');
  const ctx = new Context();
  ctx.provide('systemPrompt', { tools:()=>()=>{}, section:()=>()=>{} });
  const runtime = new ToolRuntime(ctx);
+ // The installed SDK dispatches batches through a contributed executor. Keep
+ // its real policy/dispatch pipeline inside this isolated composition.
+ const executor = new NativeToolExecutor(ctx);
+ const disposeExecutor = runtime.setExecutor(executor);
+ t.after(disposeExecutor);
  const messages=[];
  const agent={id:'real-agent',session:{id:'real-agent',requestHeader:()=>({config:{provider:'p',model:'m'}})},steer:message=>{messages.push(JSON.parse(JSON.stringify(message)));},inject:()=>{}};
  const scope=createScope(ctx,agent);agent.ctx=scope.ctx;
@@ -35,15 +41,25 @@ test('installed DSH runtime carries true exec.agent, scopes tools, preserves sou
  channel.connect(connection);
  const message=createUserMessage({id:'original-human',content:[{type:'text',text:'real goal'}],source:{kind:'user'}});
  const carrier=scopeTarget(agent,agent),signal=new AbortController().signal;
+ t.after(async () => { channel.dispose(); await scope.dispose(); });
+ assert.equal(runtime.selectExecutor(agent),executor);
+ const execute = async (name, callId, args) => {
+  const batch = await ctx.get('tools').execute({
+   calls:[{type:'tool-call',id:callId,name,arguments:JSON.stringify(args)}],agent,signal,
+  });
+  assert.equal(batch.results.length,1,'one settled result per model call');
+  assert.equal(batch.results[0].callId,callId);
+  return batch.results[0].result;
+ };
  ctx.emit(carrier,'agent/inbox/inserted',{agent,message});
  await ctx.waterfall(carrier,'agent/pre-step',{agent,messages:[message],turn:1,step:1,signal},()=>Promise.resolve({kind:'enter',messages:[message]}));
  const owner=channel.owners.require(agent);
  assert.equal(owner.owner.originInputId,message.id);
- const opened=await ctx.get('tools').execute({name:'device_control_discover',callId:'real-call-1',arguments:{deviceId:'real-phone'},agent,signal});
+ const opened=await execute('device_control_discover','real-call-1',{deviceId:'real-phone'});
  assert.equal(opened.isError,false,JSON.stringify(opened));assert.equal(frames[0].args.owner.agentId,agent.id);
  assert.ok(ctx.get('tools').get('device_request_access',agent));
  assert.equal(ctx.get('tools').get('device_request_access'),undefined);
- const pending=await ctx.get('tools').execute({name:'device_request_access',callId:'real-call-2',arguments:{requestKey:'key',target:{kind:'resource',resourceId:'file-real'},actions:['read']},agent,signal});
+ const pending=await execute('device_request_access','real-call-2',{requestKey:'key',target:{kind:'resource',resourceId:'file-real'},actions:['read']});
  assert.equal(pending.isError,false,JSON.stringify(pending));
  await ctx.serial(carrier,'agent/turn-stopping',{agent,turn:1,signal});
  assert.equal(channel.owners.require(agent),owner,'normal model turn end retains pending logical task');
@@ -52,11 +68,15 @@ test('installed DSH runtime carries true exec.agent, scopes tools, preserves sou
  assert.equal(messages[0].id.startsWith('mobile-context:'),true);
  const continued=await ctx.waterfall(carrier,'agent/pre-step',{agent,messages:[messages[0]],turn:2,step:1,signal},()=>Promise.resolve({kind:'enter',messages:[messages[0]]}));
  assert.equal(continued.kind,'enter');assert.equal(channel.owners.require(agent),owner);
- const deny=ctx.on('tools/pre-execute',async(exec,next)=>exec.name==='device_request_access'?{kind:'deny',reason:'host stricter policy'}:next());
+ const deny=ctx.on('tools/pre-execute',async(exec,next)=>{
+  assert.equal(exec.agent,agent,'Host policy receives the actual owning Agent');
+  return exec.name==='device_request_access'?{kind:'deny',reason:'host stricter policy'}:next();
+ });
+ t.after(deny);
  const before=frames.length;
- const denied=await ctx.get('tools').execute({name:'device_request_access',callId:'real-call-3',arguments:{requestKey:'key2',target:{kind:'resource',resourceId:'file-real'},actions:['read']},agent,signal});
- assert.equal(denied.isError,true);assert.equal(frames.length,before,'Host denial runs before the v2 body');deny();
+ const denied=await execute('device_request_access','real-call-3',{requestKey:'key2',target:{kind:'resource',resourceId:'file-real'},actions:['read']});
+ assert.equal(denied.isError,true);assert.equal(denied.error.message,'host stricter policy');
+ assert.equal(frames.length,before,'Host denial runs before the v2 body');deny();
  const next=createUserMessage({id:'next-human',content:[{type:'text',text:'different goal'}],source:{kind:'user'}});
  ctx.emit(carrier,'agent/inbox/inserted',{agent,message:next});assert.equal(owner.valid,false);assert.equal(ctx.get('tools').get('device_request_access',agent),undefined);
- channel.dispose();await scope.dispose();
 });

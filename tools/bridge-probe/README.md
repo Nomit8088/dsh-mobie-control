@@ -1,5 +1,19 @@
 # bridge-probe（P1 假手机验收客户端）
 
+阶段 A 的[宿主 controller 隔离证据](phase-a-host-evidence.md)和[bridge provider 组合实验](phase-a-host-coordination-evidence.md)单独记录实际导入、夹具及 blocked 边界；不等于以下真实进程/桌面/Tailnet 验收，也不启用平台模式转换。
+
+另有 [A-05 provider/JSONL/崩溃追加实验](../../docs/gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#9-a-05-真实-provider--jsonl--崩溃窗口追加实验)，包含独立临时数据根、普通 live 事件绕过 facade 的反例及尚未证明的生命周期边界；按该节独立命令执行，不启动下面的真实进程验收。
+
+后续 [A-05 事件域、严格库存与跨进程门实验](../../docs/gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#11-a-05-事件域严格库存与跨进程门追加验证)继续检查 live 路由旁路与枚举边界；仅使用独立临时 root，不启用模式转换。
+
+[A-05 持久同链实验](../../docs/gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#12-a-05-持久接纳原操作与发布边界的同链实验)将原操作/事件账本、真实 provider、跨进程门及发布前 CAS 串联，包含退出窗口和原 ID 对账；仍不提供完整宿主库存或可用的模式转换。
+
+[A-05 真实 controller 与正式 bundle 实验](../../docs/gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#13-a-05-真实-controller-与正式-bundle-加载验证)实际执行 AgentLoop/controller create、fork、空复用、最终结果及九个退出窗口，另用正式 loader 验证 provider patch 和配置入口拒绝。两者尚未组成 fullHost 全入口协调服务；命令只操作独立临时 root，不启动当前宿主或下面的真实进程验收。
+
+[A-05 同载协调、库存并集与真实卸载实验](../../docs/gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#14-a-05-同载协调库存并集与真实卸载验证)在同一个正式加载隔离组合中接入原账本/门、实际 controller/AgentLoop、事件持久化和 union，并直接测试 framework scope.dispose。库存和全入口覆盖标志继续为 false，不提供模式启用许可。
+
+最终 [A-05 插件整体可行性判定](../../docs/gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#15-a-05-插件整体可行性最终判定)采用 bridge 包内协调 provider 和受控 home/持久域：公开 home 层有同 home profile 分发入口，Loader 依赖失效/复挂与持久恢复门已有隔离正控；未经协调的正常共享根 writer 仍有反例。新增共享根/依赖恢复测试连同前节联合 121/121 通过，不等于 fullHost 或模式能力验收，不修改当前服务/profile。当前[路线复核与逐项关闭条件](../../docs/gateway/plans/unified-platform-user-permissions/phase-a-route-review.md)区分宿主接口边界、插件未实现能力和部署前提，并单列返回后 pending→flush、依赖 stop/drain/close 和权威恢复门的验收。
+
 真实进程验收：启动临时 `dsh --profile web`（带 `dsh-mobile-bridge` 插件 patch），用 Ed25519 设备密钥配对，
 在固定 SPKI 的 WSS 上跑 mobile/v2 全链路，并输出 R1–R6 的 tailnet 验收矩阵。
 

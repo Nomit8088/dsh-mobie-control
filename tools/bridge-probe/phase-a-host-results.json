@@ -1,0 +1,384 @@
+{
+  "installedPackages": [
+    {
+      "name": "@deepseek-ai/dsh-api-session-controller",
+      "version": "0.2.2-rc.1",
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-api-session-controller\\package.json",
+      "sha256": "95011244f143184c93bc46088cfd4219d222659525f03d8a4d55bedf383bb98c"
+    },
+    {
+      "name": "@deepseek-ai/dsh-session-query",
+      "version": "0.2.2-rc.1",
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-session-query\\package.json",
+      "sha256": "3b9c02e6d4e14d53d7a1ea743ebf7e5025d41f4d176a39c30fcb6a9f392e23a0"
+    },
+    {
+      "name": "@deepseek-ai/dsh-session",
+      "version": "0.2.2-rc.1",
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-session\\package.json",
+      "sha256": "18ebb957b762d7e2423f6650f629ad7b67daa233384e58d4c1a5576b5d919f52"
+    },
+    {
+      "name": "@deepseek-ai/dsh-workspace",
+      "version": "0.2.2-rc.1",
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-workspace\\package.json",
+      "sha256": "81d546c0d4dfc10ce6f922553cd864e7f3ea6a3dd0bbcc7f077015004a2b7df0"
+    },
+    {
+      "name": "@deepseek-ai/cordis",
+      "version": "4.1.0",
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\cordis\\package.json",
+      "sha256": "70be1056619663339433309474b1e6a2307088097af3cb082afe4b5ca2021b26"
+    }
+  ],
+  "recordedAt": "2026-11-17T08:44:05.385Z",
+  "node": "v24.14.1",
+  "platform": "win32",
+  "runtimeRoot": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh",
+  "installedVersion": "0.2.2-rc.1",
+  "validationLevel": "actual installed controller and query engine; synthetic external services; no live-profile integration",
+  "safety": {
+    "networkUsed": false,
+    "liveSessionsAccessed": false,
+    "modelCalls": 0,
+    "toolCalls": 0,
+    "approvalCalls": 0,
+    "hostRestarted": false,
+    "writesRoot": "D:\\dev\\agent_dev\\dsh-mobie-control\\tools\\bridge-probe\\phase-a-host-runs\\2026-11-17T08-44-03.554Z-397200df"
+  },
+  "loadedRuntime": {
+    "controllerMemoryHashProven": false,
+    "note": "Read-only process command-line evidence is recorded separately; import targets prove this probe only."
+  },
+  "artifacts": [
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\package.json",
+      "sha256": "3e14837ceb3bbc0ba419ed08e9b5ba164338369b1268b93c3c25d89f7b1c9953",
+      "bytes": 8329
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js",
+      "sha256": "b6640801a5a65aae9f53ca21bcce3b2ea28bd9e9554c939c1ff7c4448d91fa18",
+      "bytes": 11772
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-api-session-controller\\lib\\index.js",
+      "sha256": "4cf6c66e65cce865d270fa89405b96d048ffa62e493e4ffbd1a826be2207a4cd",
+      "bytes": 159265
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-api-session-controller\\lib\\types\\types.d.ts",
+      "sha256": "e9f0491ddbaa4e945f987dae2da3ff3bc42d126916fb4df2a965e0f05d678c78",
+      "bytes": 27979
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-api-session-controller\\lib\\client.js",
+      "sha256": "13a1b441f7fe7fa7698a3352b1904e5645fd844e6f63a7c1c5fcef415cfcae4c",
+      "bytes": 168134
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-session-query\\lib\\index.js",
+      "sha256": "76ce2944e561c12f48b5e240d68cafe54ce6d667b1d20722e6939ed834489939",
+      "bytes": 49100
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-workspace\\lib\\index.js",
+      "sha256": "931ca0cb10c5102066c7723690a887f0e6e8e7ab0ffdee1a782686745b0b934f",
+      "bytes": 39257
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-typert-protocol\\lib\\index.js",
+      "sha256": "8d48ddbb4bbc62585ce5a4d3a7f53b39f55581b5320c1cae681766edd15ff8af",
+      "bytes": 19373
+    },
+    {
+      "path": "C:\\Users\\nomit\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\node_modules\\@deepseek-ai\\dsh-session\\lib\\types\\fork.js",
+      "sha256": "72ca7ae2cce506eb607e565f2e6b15fc6e3c2663de8403f79e37fc3a469e34cf",
+      "bytes": 1321
+    },
+    {
+      "path": "D:\\dev\\agent_dev\\dsh-mobie-control\\tools\\bridge-probe\\phase-a-host.mjs",
+      "sha256": "d0107e411436bcf919bb3354258d44cb5121361d62c983757380d314e8927275",
+      "bytes": 19859
+    }
+  ],
+  "cases": [
+    {
+      "name": "create-blank-live-reuse",
+      "status": "passed",
+      "evidence": {
+        "result": {
+          "sessionId": "phase-a-blank"
+        },
+        "agentsCreateCalls": 0
+      }
+    },
+    {
+      "name": "create-blank-cold-reuse",
+      "status": "passed",
+      "evidence": {
+        "result": {
+          "sessionId": "phase-a-cold"
+        },
+        "agentsCreateCalls": 0,
+        "resumedFixture": true
+      }
+    },
+    {
+      "name": "create-started-requested-id-returns-different-id",
+      "status": "passed",
+      "evidence": {
+        "requested": "phase-a-used",
+        "result": {
+          "sessionId": "session-8f5e1697-e3fa-4889-8866-c6838a4e4890"
+        },
+        "agentsCreateCalls": 1
+      }
+    },
+    {
+      "name": "create-archived-blank-not-reused",
+      "status": "passed",
+      "evidence": {
+        "result": {
+          "sessionId": "session-d3114a01-0a53-40ef-9f85-80de4ea5f51e"
+        }
+      }
+    },
+    {
+      "name": "create-replay-without-id-is-not-idempotent",
+      "status": "passed",
+      "evidence": {
+        "first": {
+          "sessionId": "session-99cc254c-4fcf-434e-9fc3-af167193f1c4"
+        },
+        "second": {
+          "sessionId": "session-c9e20c69-e799-49dd-906e-487ea7420178"
+        },
+        "agentsCreateCalls": 2
+      }
+    },
+    {
+      "name": "create-attach-failure-carries-created-id",
+      "status": "passed",
+      "evidence": {
+        "error": {
+          "code": "session/workspace-attach-failed",
+          "message": "session \"session-f1f06c70-ed80-4e00-8363-f06070f24766\" was created but could not attach to workspace \"phase-a-workspace\": Error: PHASE_A_INJECTED_ATTACH_FAILURE",
+          "details": {
+            "sessionId": "session-f1f06c70-ed80-4e00-8363-f06070f24766",
+            "workspaceId": "phase-a-workspace"
+          }
+        },
+        "published": [
+          {
+            "sessionId": "session-f1f06c70-ed80-4e00-8363-f06070f24766",
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "create-post-publication-generic-error-loses-id",
+      "status": "passed",
+      "evidence": {
+        "error": {
+          "code": "gateway/internal",
+          "message": "failed to create session: Error: PHASE_A_INJECTED_POST_PUBLICATION_FAILURE",
+          "details": {}
+        },
+        "fixtureOnlyPublishedId": "session-40257cc9-a997-4423-9af0-675fc98b83b1",
+        "automaticCorrelation": "blocked"
+      }
+    },
+    {
+      "name": "fork-mints-child-and-copies-prefix",
+      "status": "passed",
+      "evidence": {
+        "result": {
+          "sessionId": "session-e28dfe73-47ba-49e4-a61a-899d066469ad"
+        },
+        "published": [
+          {
+            "sessionId": "session-e28dfe73-47ba-49e4-a61a-899d066469ad",
+            "seeded": true,
+            "inheritedEventCount": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "fork-attach-failure-carries-child-id",
+      "status": "passed",
+      "evidence": {
+        "error": {
+          "code": "session/workspace-attach-failed",
+          "message": "session \"session-c5292c17-b7a6-457a-9d24-79fafcb42ee5\" was forked but could not attach to workspace \"phase-a-workspace\": Error: PHASE_A_INJECTED_ATTACH_FAILURE",
+          "details": {
+            "sessionId": "session-c5292c17-b7a6-457a-9d24-79fafcb42ee5",
+            "workspaceId": "phase-a-workspace"
+          }
+        },
+        "published": [
+          {
+            "sessionId": "session-c5292c17-b7a6-457a-9d24-79fafcb42ee5",
+            "seeded": true,
+            "inheritedEventCount": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "fork-post-publication-generic-error-loses-child-id",
+      "status": "passed",
+      "evidence": {
+        "error": {
+          "code": "gateway/internal",
+          "message": "failed to fork session \"phase-a-source\": Error: PHASE_A_INJECTED_POST_PUBLICATION_FAILURE",
+          "details": {}
+        },
+        "fixtureOnlyPublishedId": "session-c97f5500-0330-40f3-a2d1-c8301d5c827a",
+        "automaticCorrelation": "blocked"
+      }
+    },
+    {
+      "name": "create-timeout-does-not-cancel-or-replay",
+      "status": "passed",
+      "evidence": {
+        "observed": "caller-timeout",
+        "lateResult": {
+          "sessionId": "session-345e9b47-30eb-4ce3-a30c-f4d209447758"
+        },
+        "agentsCreateCalls": 1,
+        "retryIssued": false,
+        "responseLostRecovery": "blocked without reliable host correlation"
+      }
+    },
+    {
+      "name": "fork-timeout-does-not-cancel-or-replay",
+      "status": "passed",
+      "evidence": {
+        "observed": "caller-timeout",
+        "lateResult": {
+          "sessionId": "session-d57ae0e4-7e48-4620-8f19-a48aedde85c5"
+        },
+        "agentsCreateCalls": 1,
+        "retryIssued": false,
+        "responseLostRecovery": "blocked without reliable host correlation"
+      }
+    },
+    {
+      "name": "create-cwd-conflict-carries-requested-id",
+      "status": "passed",
+      "evidence": {
+        "error": {
+          "code": "session/conflict",
+          "message": "session \"phase-a-conflict\" belongs to \"D:\\dev\\agent_dev\\dsh-mobie-control\\tools\\bridge-probe\\phase-a-host-runs\\2026-11-17T08-44-03.554Z-397200df\\cwd-conflict\\workspace\\other\", not \"D:\\dev\\agent_dev\\dsh-mobie-control\\tools\\bridge-probe\\phase-a-host-runs\\2026-11-17T08-44-03.554Z-397200df\\cwd-conflict\\workspace\"",
+          "details": {
+            "sessionId": "phase-a-conflict",
+            "requestedCwd": "D:\\dev\\agent_dev\\dsh-mobie-control\\tools\\bridge-probe\\phase-a-host-runs\\2026-11-17T08-44-03.554Z-397200df\\cwd-conflict\\workspace",
+            "existingCwd": "D:\\dev\\agent_dev\\dsh-mobie-control\\tools\\bridge-probe\\phase-a-host-runs\\2026-11-17T08-44-03.554Z-397200df\\cwd-conflict\\workspace\\other"
+          }
+        },
+        "agentsCreateCalls": 0
+      }
+    },
+    {
+      "name": "same-id-concurrent-blank-reuse-is-only-local-serialization",
+      "status": "passed",
+      "evidence": {
+        "results": [
+          {
+            "sessionId": "phase-a-same"
+          },
+          {
+            "sessionId": "phase-a-same"
+          }
+        ],
+        "agentsCreateCalls": 1,
+        "idempotencyGuarantee": false,
+        "note": "same requested ID, same controller, still blank only"
+      }
+    },
+    {
+      "name": "cold-archive-and-hidden-enumeration",
+      "status": "passed",
+      "evidence": {
+        "corpusIds": [
+          "phase-a-archived",
+          "phase-a-hidden-no-cwd",
+          "phase-a-history"
+        ],
+        "publicIds": [
+          "phase-a-archived",
+          "phase-a-history"
+        ],
+        "archivedIds": [
+          "phase-a-archived"
+        ],
+        "responseKeys": [
+          "items"
+        ],
+        "completePublicEnumeration": "blocked"
+      }
+    },
+    {
+      "name": "same-controller-two-concurrent-creates-have-no-global-admission-freeze",
+      "status": "passed",
+      "evidence": {
+        "results": [
+          {
+            "sessionId": "session-e19170c1-d059-4c1b-9e4f-48c0d01d7e5f"
+          },
+          {
+            "sessionId": "session-623391dd-1104-43c5-b087-73f57edcc2af"
+          }
+        ],
+        "agentsCreateCalls": 2,
+        "publicMigrationLock": "blocked",
+        "coverage": "one actual controller instance, two concurrent create calls, fixture Agent service; no second controller or desktop execution"
+      }
+    },
+    {
+      "name": "process-crash-after-create-before-response",
+      "status": "passed",
+      "evidence": {
+        "childExitCode": 86,
+        "intent": {
+          "operation": "create",
+          "requestKey": "fixture-intent-1",
+          "state": "pending"
+        },
+        "fixtureOnlyPublishedId": "session-fb829ed1-ee1d-4f22-8100-7c500f73303d",
+        "controllerResponseRecorded": false,
+        "automaticCorrelation": "blocked",
+        "retryIssued": false,
+        "coverage": "actual imported controller in separate child; fixture Agent persistence and intentional process.exit"
+      }
+    },
+    {
+      "name": "process-crash-after-fork-before-response",
+      "status": "passed",
+      "evidence": {
+        "childExitCode": 86,
+        "intent": {
+          "operation": "fork",
+          "requestKey": "fixture-intent-1",
+          "state": "pending"
+        },
+        "fixtureOnlyPublishedId": "session-08429aca-00e8-4f6c-9670-2d3400428436",
+        "controllerResponseRecorded": false,
+        "automaticCorrelation": "blocked",
+        "retryIssued": false,
+        "coverage": "actual imported controller in separate child; fixture Agent persistence and intentional process.exit"
+      }
+    }
+  ],
+  "summary": {
+    "passed": 18,
+    "failed": 0,
+    "initialPlatformModeEnablement": "blocked",
+    "migrationReadiness": "blocked",
+    "correlationAfterResponseLoss": "blocked",
+    "desktopCreationCoordination": "blocked"
+  }
+}

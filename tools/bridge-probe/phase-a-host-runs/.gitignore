@@ -1,0 +1,3 @@
+# Raw isolated fixtures and failed-development logs are local only.
+*
+!.gitignore
