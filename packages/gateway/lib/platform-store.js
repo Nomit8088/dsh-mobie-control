@@ -1,0 +1,281 @@
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { PLATFORM_CLOCK_TOLERANCE_MS, platformInteger } from '@dsh-mobile/protocol';
+import { AUTH_SCHEMA } from "./platform-auth.js";
+import { CONTROL_SCHEMA } from "./platform-control.js";
+import { PlatformHttpError, platformId, requirePlatform } from "./platform-common.js";
+import { inspectSqlite } from "./sqlite-inspect.js";
+const VERSION = 1;
+const APPLICATION_ID = 0x43455450; // CETP
+const WITNESS_ID = 0x43455457; // CETW
+const CORE_SCHEMA = `
+  CREATE TABLE platform_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    issuer TEXT NOT NULL, generation INTEGER NOT NULL CHECK (generation >= 0),
+    trusted_now INTEGER NOT NULL CHECK (trusted_now >= 0), origin TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE platform_audit (
+    id INTEGER PRIMARY KEY, at INTEGER NOT NULL, event TEXT NOT NULL,
+    actor TEXT NOT NULL, subject TEXT, detail TEXT
+  ) STRICT;
+  CREATE TABLE platform_rate (
+    bucket TEXT PRIMARY KEY, window_at INTEGER NOT NULL, count INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE platform_challenges (
+    id TEXT PRIMARY KEY, payload TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
+    retain_until INTEGER NOT NULL, consumed_at INTEGER
+  ) STRICT;
+  CREATE INDEX platform_challenge_retention ON platform_challenges(retain_until);
+  CREATE TABLE platform_login_devices (
+    login_session_id TEXT PRIMARY KEY REFERENCES platform_login_sessions(login_session_id),
+    device_id TEXT NOT NULL, public_key TEXT NOT NULL, key_fingerprint TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE platform_trust (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), state TEXT NOT NULL, envelope TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE platform_keysets (
+    version INTEGER PRIMARY KEY, envelope TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE platform_signed_delivery (
+    purpose TEXT NOT NULL, object_id TEXT NOT NULL, envelope TEXT NOT NULL,
+    PRIMARY KEY (purpose, object_id)
+  ) STRICT;
+`;
+const WITNESS_SCHEMA = `
+  CREATE TABLE platform_witness (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), issuer TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 0)
+  ) STRICT;
+`;
+function checkSchema(db, id) {
+    const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+    const app = Number(db.prepare('PRAGMA application_id').get()?.application_id);
+    if (version === VERSION && app === id)
+        return 'ready';
+    if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
+        return 'empty';
+    throw new Error('unsupported or foreign platform SQLite schema');
+}
+function preflight(path, id) {
+    if (!existsSync(path))
+        return 'missing';
+    return inspectSqlite(path, 'unsupported or foreign platform SQLite schema', db => checkSchema(db, id));
+}
+export function canonicalPath(path) {
+    const absolute = resolve(path);
+    let result;
+    try {
+        result = realpathSync.native(absolute);
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT')
+            throw error;
+        const parent = dirname(absolute);
+        if (parent === absolute)
+            throw error;
+        result = resolve(canonicalPath(parent), basename(absolute));
+    }
+    return process.platform === 'win32' ? result.toLowerCase() : result;
+}
+export function witnessOutsideDirectory(dataDir, witnessPath) {
+    const path = relative(canonicalPath(dataDir), canonicalPath(witnessPath));
+    return isAbsolute(path) || path === '..' || path.startsWith(`..${sep}`);
+}
+function configure(db) {
+    db.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;');
+}
+function rollback(db) {
+    if (db.isTransaction)
+        db.exec('ROLLBACK');
+}
+function readMeta(db) {
+    const row = db.prepare('SELECT issuer, generation, trusted_now, origin FROM platform_meta WHERE singleton=1').get();
+    requirePlatform(row && platformInteger(row.generation) && platformInteger(row.trusted_now), 'trust/rollback');
+    return row;
+}
+function readWitness(db) {
+    const row = db.prepare('SELECT issuer, generation FROM platform_witness WHERE singleton=1').get();
+    requirePlatform(row && platformInteger(row.generation), 'trust/rollback');
+    return row;
+}
+/** The witness sits outside the authority DB restore domain. The writer lock order is always witness → DB. */
+export class PlatformStore {
+    db;
+    issuer;
+    origin;
+    witness;
+    clock;
+    current = null;
+    anchor = null;
+    options;
+    constructor(options) {
+        this.options = options;
+        const dbPath = resolve(options.dbPath);
+        const witnessPath = resolve(options.witnessPath);
+        if (canonicalPath(dbPath) === canonicalPath(witnessPath) || (basename(dbPath) === 'platform.sqlite' && !witnessOutsideDirectory(dirname(dbPath), witnessPath))) {
+            throw new Error('platform witness must be outside the authority data directory');
+        }
+        const dbState = preflight(dbPath, APPLICATION_ID);
+        const witnessState = preflight(witnessPath, WITNESS_ID);
+        if (!options.initialize && (dbState !== 'ready' || witnessState !== 'ready'))
+            throw new Error('platform SQLite files not initialized');
+        if (dbState === 'ready' && witnessState !== 'ready')
+            throw new Error('platform witness is missing');
+        if (options.initialize) {
+            mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+            mkdirSync(dirname(witnessPath), { recursive: true, mode: 0o700 });
+        }
+        this.clock = options.clock ?? { wall: Date.now, monotonic: () => performance.now() };
+        this.origin = options.origin;
+        this.witness = new DatabaseSync(witnessPath, { timeout: 5000 });
+        let db;
+        try {
+            configure(this.witness);
+            this.witness.exec('BEGIN IMMEDIATE');
+            let witness;
+            if (checkSchema(this.witness, WITNESS_ID) === 'empty') {
+                if (!options.initialize || preflight(dbPath, APPLICATION_ID) === 'ready')
+                    throw new Error('platform witness is missing');
+                witness = { issuer: platformId('platform_'), generation: 0 };
+                this.witness.exec(WITNESS_SCHEMA);
+                this.witness.prepare('INSERT INTO platform_witness VALUES (1, ?, 0)').run(witness.issuer);
+                this.witness.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${WITNESS_ID}; COMMIT; BEGIN IMMEDIATE;`);
+                witness = readWitness(this.witness);
+            }
+            else
+                witness = readWitness(this.witness);
+            // Verify under the witness lock before a writer can open or initialize either database.
+            const state = preflight(dbPath, APPLICATION_ID);
+            if (state !== 'ready' && (!options.initialize || witness.generation !== 0))
+                throw new PlatformHttpError('trust/rollback');
+            db = this.db = new DatabaseSync(dbPath, { timeout: 5000 });
+            configure(db);
+            db.exec('BEGIN IMMEDIATE');
+            if (checkSchema(db, APPLICATION_ID) === 'empty') {
+                const now = Math.trunc(this.clock.wall());
+                requirePlatform(platformInteger(now), 'auth/time-untrusted');
+                db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA);
+                db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
+                db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
+            }
+            const meta = readMeta(db);
+            this.checkWitness(meta, witness);
+            this.issuer = meta.issuer;
+            this.sample(meta.trusted_now);
+            db.exec('COMMIT');
+            this.witness.prepare('UPDATE platform_witness SET generation=? WHERE singleton=1').run(meta.generation);
+            this.witness.exec('COMMIT');
+        }
+        catch (error) {
+            try {
+                db?.close();
+            }
+            finally {
+                this.witness.close();
+            }
+            throw error;
+        }
+    }
+    checkWitness(meta, witness) {
+        requirePlatform(meta.issuer === witness.issuer && meta.origin === this.origin
+            && meta.generation >= witness.generation && meta.generation - witness.generation <= 1, 'trust/rollback');
+    }
+    sample(highWater) {
+        const wall = Math.trunc(this.clock.wall());
+        const mono = Math.trunc(this.clock.monotonic());
+        const elapsed = this.anchor === null ? 0 : mono - this.anchor.mono;
+        const progressed = this.anchor === null ? highWater : this.anchor.applied + elapsed;
+        const floor = Math.max(highWater, progressed);
+        requirePlatform(platformInteger(wall) && platformInteger(mono) && platformInteger(floor) && elapsed >= 0
+            && floor - wall <= PLATFORM_CLOCK_TOLERANCE_MS, 'auth/time-untrusted');
+        const applied = Math.max(floor, wall);
+        this.anchor = { applied, mono };
+        return applied;
+    }
+    transaction(fn) {
+        if (this.current !== null)
+            return fn(this.current);
+        this.witness.exec('BEGIN IMMEDIATE');
+        try {
+            checkSchema(this.witness, WITNESS_ID);
+            const witness = readWitness(this.witness);
+            this.db.exec('BEGIN IMMEDIATE');
+            checkSchema(this.db, APPLICATION_ID);
+            const meta = readMeta(this.db);
+            this.checkWitness(meta, witness);
+            const now = this.sample(meta.trusted_now);
+            this.current = now;
+            const generation = meta.generation + 1;
+            requirePlatform(platformInteger(generation), 'authority/unavailable');
+            // Recover a commit that died before witness publication, retaining the lock order on retry.
+            if (meta.generation !== witness.generation) {
+                this.current = null;
+                this.db.exec('ROLLBACK');
+                this.witness.prepare('UPDATE platform_witness SET generation=? WHERE singleton=1').run(meta.generation);
+                this.witness.exec('COMMIT');
+                return this.transaction(fn);
+            }
+            const result = fn(now);
+            if (result instanceof Promise)
+                throw new Error('platform transaction callback must be synchronous');
+            this.db.prepare('UPDATE platform_meta SET generation=?, trusted_now=? WHERE singleton=1').run(generation, now);
+            this.options.fault?.('before-commit');
+            this.db.exec('COMMIT');
+            this.options.fault?.('after-commit');
+            this.witness.prepare('UPDATE platform_witness SET generation=? WHERE singleton=1').run(generation);
+            this.witness.exec('COMMIT');
+            this.options.fault?.('after-witness');
+            return result;
+        }
+        finally {
+            this.current = null;
+            try {
+                rollback(this.db);
+            }
+            finally {
+                rollback(this.witness);
+            }
+        }
+    }
+    audit(now, event, actor, subject, detail) {
+        this.db.prepare('INSERT INTO platform_audit(at,event,actor,subject,detail) VALUES(?,?,?,?,?)')
+            .run(now, event, actor, subject, detail ?? null);
+    }
+    /** Bucket consumption is separate from rejected HTTP actions so failed attempts count. */
+    rate(bucket, limit, windowMs) {
+        const allowed = this.transaction(now => {
+            this.db.prepare('DELETE FROM platform_rate WHERE window_at<=?').run(now - 300_000);
+            if (!this.db.prepare('SELECT 1 FROM platform_rate WHERE bucket=?').get(bucket)
+                && Number(this.db.prepare('SELECT count(*) AS count FROM platform_rate').get()?.count) >= 4096)
+                return false;
+            const row = this.db.prepare(`INSERT INTO platform_rate VALUES (?, ?, 1)
+        ON CONFLICT(bucket) DO UPDATE SET
+          count=CASE WHEN window_at <= excluded.window_at-? THEN 1 ELSE min(count+1, ?) END,
+          window_at=CASE WHEN window_at <= excluded.window_at-? THEN excluded.window_at ELSE window_at END
+        RETURNING count`).get(bucket, now, windowMs, limit + 1, windowMs);
+            return Number(row?.count) <= limit;
+        });
+        if (!allowed)
+            throw new PlatformHttpError('rate/limited');
+    }
+    close() {
+        try {
+            this.db.close();
+        }
+        finally {
+            this.witness.close();
+        }
+    }
+    static inspect(path, auditLimit = 0) {
+        if (preflight(path, APPLICATION_ID) !== 'ready')
+            return { schema: 0, meta: null, audit: [] };
+        return inspectSqlite(path, 'unsupported or foreign platform SQLite schema', db => {
+            checkSchema(db, APPLICATION_ID);
+            return {
+                schema: VERSION, meta: readMeta(db),
+                audit: auditLimit > 0 ? db.prepare('SELECT id,at,event,actor,subject,detail FROM platform_audit ORDER BY id DESC LIMIT ?').all(auditLimit) : [],
+            };
+        });
+    }
+}

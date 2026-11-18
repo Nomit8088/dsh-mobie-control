@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
+import { existsSync } from 'node:fs';
 import { resolve } from "node:path";
 import { GatewayServer } from "./server.js";
 import { GatewayDb } from "./db.js";
+import { platformCommands, runPlatformCommand } from "./platform-cli.js";
 const options = {
     port: { type: "string", default: "8443" },
     host: { type: "string", default: "0.0.0.0" },
-    "data-dir": { type: "string", default: "./data" },
+    "data-dir": { type: "string" },
+    witness: { type: "string" },
+    origin: { type: "string" },
+    "signing-key-file": { type: "string" },
+    "keyset-file": { type: "string" },
+    username: { type: "string" },
+    "display-name": { type: "string" },
     "public-ip": { type: "string" },
     kind: { type: "string" },
     since: { type: "string" },
@@ -26,23 +34,31 @@ Usage:
                        [--public-ip <ip>] [--update-public-key <base64url>]
   node src/cli.ts status [--data-dir ./data]
   node src/cli.ts audit [--kind <kind>] [--since <epoch-ms>] [--limit 50] [--data-dir ./data]
+  Platform commands: ${platformCommands.join(', ')}
+  Platform commands require an explicit --data-dir. Writes also require --origin and --witness.
+  Signing commands require --signing-key-file. Local account commands require --username.
 `);
         return;
     }
     // Reject retired/unknown commands before opening or migrating any database.
-    if (positionals.length > 1 || !["start", "status", "audit"].includes(cmd)) {
+    if (positionals.length > 1 || !["start", "status", "audit", ...platformCommands].includes(cmd)) {
         throw new Error(`unknown command: ${positionals.join(" ")}`);
     }
-    const dataDir = resolve(process.cwd(), values["data-dir"]);
+    if (cmd.startsWith('platform-')) {
+        await runPlatformCommand(cmd, values);
+        return;
+    }
+    const dataDir = resolve(process.cwd(), values["data-dir"] ?? './data');
     if (cmd === "status" || cmd === "audit") {
-        const db = new GatewayDb(resolve(dataDir, "gateway.sqlite"));
+        const database = resolve(dataDir, 'gateway.sqlite');
+        const db = existsSync(database) ? new GatewayDb(database, true) : null;
         try {
             if (cmd === "status") {
                 console.log(JSON.stringify({
-                    gatewayId: db.getGatewayId(),
+                    gatewayId: db?.findGatewayId() ?? null,
                     service: "apk-distribution",
-                    database: resolve(dataDir, "gateway.sqlite"),
-                    latestRelease: db.listUpdateReleases(1)[0] ?? null,
+                    database,
+                    latestRelease: db?.listUpdateReleases(1)[0] ?? null,
                 }, null, 2));
             }
             else {
@@ -50,13 +66,13 @@ Usage:
                 const limit = Number(values.limit);
                 if (!Number.isFinite(since) || !Number.isFinite(limit))
                     throw new Error("invalid audit range");
-                for (const row of db.listAudit({ kind: values.kind, since, limit })) {
+                for (const row of db?.listAudit({ kind: values.kind, since, limit }) ?? []) {
                     console.log(`${new Date(row.at).toISOString()}  ${row.kind}  actor=${row.actor ?? "-"}  subject=${row.subject ?? "-"}  ${row.detail ?? ""}`);
                 }
             }
         }
         finally {
-            db.close();
+            db?.close();
         }
         return;
     }

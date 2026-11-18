@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSync, lstatSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSync, lstatSync, closeSync, openSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -249,7 +249,17 @@ test("retired HTTP and WebSocket routes fail closed and cannot create auth state
 test("CLI status/help expose distribution only and retired commands never open a DB", (t) => {
   const dir = temp(t);
   const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-  const invoke = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", timeout: 15000 });
+  const invoke = (...args) => {
+    const out = join(dir, 'cli.out');
+    const err = join(dir, 'cli.err');
+    const stdout = openSync(out, 'w');
+    const stderr = openSync(err, 'w');
+    try {
+      const result = spawnSync(process.execPath, [cli, ...args], { stdio: ['ignore', stdout, stderr], timeout: 15000 });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: readFileSync(out, 'utf8'), stderr: readFileSync(err, 'utf8') };
+    } finally { closeSync(stdout); closeSync(stderr); }
+  };
   const help = invoke("--help");
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /APK distribution/);

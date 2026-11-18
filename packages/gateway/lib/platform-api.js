@@ -1,0 +1,289 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { isPlatformBase64url, parsePlatformSigned, parsePlatformTimeRequest, platformCanonicalJson } from '@dsh-mobile/protocol';
+import { PlatformAuth } from "./platform-auth.js";
+import { PlatformControl } from "./platform-control.js";
+import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
+import { ed25519Fingerprint, PlatformSigning } from "./platform-signing.js";
+import { PlatformProofs } from "./platform-proof.js";
+import { accountCheck, deviceIdCheck, emptyBody, encodedHeader, exact, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from "./platform-http-wire.js";
+import { PlatformWeb } from "./platform-web.js";
+const proofRoutes = {
+    '/api/v1/auth/login': ['app-login', 'POST', false],
+    '/api/v1/auth/refresh': ['app-refresh', 'POST', false],
+    '/api/v1/auth/logout': ['app-refresh', 'POST', false],
+    '/api/v1/registrations/phones': ['app-register', 'POST', false],
+    '/api/v1/app/instances': ['app-register', 'GET', false],
+    '/api/v1/app/registrations': ['app-register', 'GET', false],
+    '/api/v1/business-leases': ['lease-request', 'POST', false],
+    '/api/v1/bridge/registrations': ['host-register', 'POST', true],
+    '/api/v1/bridge/control': ['host-control', 'GET', true],
+    '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
+};
+const pathCheck = (p) => typeof p === 'string' && Object.hasOwn(proofRoutes, p);
+const jsonType = /^application\/json(?:;\s*charset=utf-8)?$/i;
+const requestIdCheck = (v) => operationIdCheck(v) || isPlatformBase64url(v, 16);
+const targetFields = { deviceId: nullable(deviceIdCheck), publicKey: nullable(publicKeyCheck), hostId: nullable(hostIdCheck), registrationId: nullable(registrationCheck) };
+function bearer(req) {
+    const value = header(req, 'authorization');
+    const token = value?.startsWith('Bearer ') ? value.slice(7) : undefined;
+    requirePlatform(tokenCheck(token), 'auth/invalid');
+    return token;
+}
+export class PlatformApi {
+    proofs;
+    web;
+    polling = new Set();
+    store;
+    auth;
+    control;
+    signing;
+    constructor(store, auth, control, signing) {
+        this.store = store;
+        this.auth = auth;
+        this.control = control;
+        this.signing = signing;
+        this.proofs = new PlatformProofs(store);
+        this.web = new PlatformWeb(store, auth, control);
+    }
+    identity(target, req) {
+        const { path, deviceId, hostId, registrationId, publicKey } = target;
+        const kind = proofRoutes[path][0];
+        if (kind === 'host-register' || kind === 'host-control' || kind === 'host-control-ack') {
+            requirePlatform(hostId && !deviceId && !registrationId);
+            const pinned = this.control.hostKey(hostId);
+            if (kind === 'host-register') {
+                requirePlatform(publicKey && (!pinned || pinned.publicKey === publicKey), 'auth/invalid');
+                return { issuer: hostId, publicKey, keyFingerprint: ed25519Fingerprint(publicKey), loginSessionId: null, subject: null };
+            }
+            requirePlatform(pinned && publicKey === null, 'auth/invalid');
+            return { issuer: hostId, ...pinned, loginSessionId: null, subject: null };
+        }
+        if (kind === 'app-login') {
+            requirePlatform(deviceId && publicKey && !hostId && !registrationId);
+            return { issuer: deviceId, publicKey, keyFingerprint: ed25519Fingerprint(publicKey), loginSessionId: null, subject: null };
+        }
+        requirePlatform(deviceId && publicKey === null);
+        const principal = path === '/api/v1/auth/refresh' ? this.auth.appRefreshPrincipal(bearer(req))
+            : this.auth.appAccessPrincipal(bearer(req));
+        requirePlatform(principal, 'auth/invalid');
+        const row = this.store.db.prepare('SELECT device_id,public_key,key_fingerprint FROM platform_login_devices WHERE login_session_id=?')
+            .get(principal.loginSessionId);
+        requirePlatform(row?.device_id === deviceId && typeof row.public_key === 'string' && typeof row.key_fingerprint === 'string'
+            && row.key_fingerprint === principal.deviceKeyFingerprint, 'auth/invalid');
+        let subject = null;
+        if (kind === 'lease-request') {
+            requirePlatform(hostId && registrationId);
+            const registration = this.control.phoneKey(principal.account.accountId, registrationId);
+            requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
+            subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
+        }
+        else
+            requirePlatform(hostId === null && registrationId === null);
+        return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject };
+    }
+    signPolicy(snapshot) {
+        return snapshot === null ? null : this.signing.issue({ schemaVersion: 1, purpose: 'host-policy', payload: snapshot }, { kind: 'host', hostId: snapshot.hostId }, `${snapshot.hostId}:${snapshot.policyRevision}`);
+    }
+    controlResult(hostId, result, now) {
+        const delivery = result.ack.status === 'applied' && result.delivery.kind === 'operation'
+            && result.delivery.operation.type === 'instance.mode.set'
+            ? { ...result.delivery, snapshot: this.control.snapshot(hostId, result.delivery.desiredRevision) } : result.delivery;
+        return { ...result, delivery: this.delivery(hostId, delivery, now) };
+    }
+    delivery(hostId, delivery, now) {
+        const policy = delivery.snapshot;
+        const snapshot = policy && policy.expiresAt <= now
+            ? this.signing.cachedDelivery('host-policy', `${hostId}:${policy.policyRevision}`) : this.signPolicy(policy);
+        if (delivery.kind !== 'login-revocation')
+            return { ...delivery, snapshot };
+        const { revocation, ...rest } = delivery;
+        const cached = this.signing.cachedDelivery('login-revocation', revocation.operationId);
+        return { ...rest, snapshot, revocation: cached ?? (revocation.retainUntil <= now ? null : this.signing.issue({
+                schemaVersion: 1, purpose: 'login-revocation', payload: revocation,
+            }, { kind: 'host', hostId }, revocation.operationId)) };
+    }
+    async poll(req, res, hostId, cursor, ids, wait) {
+        requirePlatform(this.polling.size < 128 && !this.polling.has(hostId), 'rate/limited');
+        this.polling.add(hostId);
+        const deadline = performance.now() + wait;
+        try {
+            while (!res.destroyed && !req.socket.destroyed) {
+                const response = this.store.transaction(now => {
+                    requirePlatform(this.control.hostKey(hostId), 'auth/invalid');
+                    const response = this.control.poll(hostId, cursor, 1, ids);
+                    return {
+                        ...response, deliveries: response.deliveries.map(d => this.delivery(hostId, d, now)),
+                        reconciliation: response.reconciliation.map(result => this.controlResult(hostId, result, now)),
+                    };
+                });
+                if (response.deliveries.length || response.reconciliation.length || performance.now() >= deadline)
+                    return response;
+                await delay(Math.min(1_000, Math.max(1, deadline - performance.now())));
+            }
+            return null;
+        }
+        finally {
+            this.polling.delete(hostId);
+        }
+    }
+    async handle(req, res, path) {
+        const method = req.method;
+        if (path.startsWith('/api/v1/trust/'))
+            requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
+        if (method === 'GET' && path === '/api/v1/trust/keys') {
+            emptyBody(req);
+            const value = header(req, 'x-platform-keyset-version');
+            const version = value === undefined ? undefined : Number(value);
+            requirePlatform(version === undefined || (String(version) === value && positiveCheck(version)));
+            this.store.rate('trust:keys', 600, 60_000);
+            jsonResponse(res, 200, this.signing.keyset(version));
+            return;
+        }
+        if (method === 'POST' && path === '/api/v1/trust/time') {
+            this.store.rate('trust:time', 600, 60_000);
+            const body = parsePlatformTimeRequest(await jsonBody(req));
+            requirePlatform(body && body.origin === this.store.origin && (body.audience.kind !== 'platform' || body.audience.platformId === this.store.issuer));
+            jsonResponse(res, 200, this.signing.time(body));
+            return;
+        }
+        if (method === 'POST' && path === '/api/v1/auth/challenges') {
+            this.store.rate('proof:issue', 600, 60_000);
+            const target = exact(await jsonBody(req), { path: pathCheck, bodyDigest: fingerprintCheck, ...targetFields });
+            const [purpose, method, host] = proofRoutes[target.path];
+            const subject = target.deviceId ?? target.hostId;
+            if (subject)
+                this.store.rate(`proof:issue:${subject}`, 120, 60_000);
+            jsonResponse(res, 201, this.proofs.create({ path: target.path, bodyDigest: target.bodyDigest, purpose, method, host }, () => this.identity(target, req)));
+            return;
+        }
+        if (pathCheck(path) && method === proofRoutes[path][1] && header(req, 'x-platform-proof') !== undefined) {
+            await this.proven(req, res, path);
+            return;
+        }
+        if (await this.web.handle(req, res, path))
+            return;
+        if (pathCheck(path) && method === proofRoutes[path][1])
+            throw new PlatformHttpError('auth/invalid');
+        throw new PlatformHttpError('resource/not-found');
+    }
+    async proven(req, res, path) {
+        this.store.rate('proof:use', 600, 60_000);
+        const [purpose, method, host] = proofRoutes[path];
+        const proof = parsePlatformSigned(encodedHeader(req, 'x-platform-proof'));
+        requirePlatform(proof?.purpose === (host ? 'host-proof' : 'app-proof'), 'auth/invalid');
+        const context = exact(encodedHeader(req, 'x-platform-identity'), targetFields);
+        let body;
+        let bodyDigest;
+        if (method === 'GET') {
+            emptyBody(req);
+            body = path === '/api/v1/bridge/control' ? encodedHeader(req, 'x-platform-poll') : null;
+            bodyDigest = sha256(body === null ? '' : platformCanonicalJson(body));
+        }
+        else {
+            const bytes = await readBytes(req, jsonType);
+            body = parseCanonical(bytes);
+            bodyDigest = sha256(bytes);
+        }
+        const request = { path, method, purpose, host, bodyDigest };
+        const identity = () => this.identity({ path, bodyDigest, ...context }, req);
+        const id = proof.payload.challenge.challengeId;
+        const consume = (fn) => this.proofs.consume(id, proof, request, identity, fn);
+        switch (path) {
+            case '/api/v1/auth/login': {
+                const input = exact(body, { clientType: literal('app'), username: textCheck, password: textCheck });
+                this.proofs.check(id, proof, request, identity);
+                let verified;
+                try {
+                    verified = await this.auth.authenticate(input.username, input.password, 'serve:loopback');
+                }
+                catch (error) {
+                    if (error instanceof PlatformHttpError)
+                        consume(() => undefined);
+                    throw error;
+                }
+                jsonResponse(res, 200, consume(() => {
+                    const { issuer, publicKey, keyFingerprint } = identity();
+                    const login = this.auth.openApp(verified, keyFingerprint);
+                    this.store.db.prepare('INSERT INTO platform_login_devices VALUES (?,?,?,?)').run(login.principal.loginSessionId, issuer, publicKey, keyFingerprint);
+                    return login;
+                }));
+                return;
+            }
+            case '/api/v1/auth/refresh': {
+                const { requestId } = exact(body, { requestId: requestIdCheck });
+                jsonResponse(res, 200, consume(() => this.auth.refreshApp(bearer(req), identity().keyFingerprint, requestId, bodyDigest)));
+                return;
+            }
+            case '/api/v1/auth/logout': {
+                exact(body, { clientType: literal('app') });
+                consume(() => { const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint); requirePlatform(current, 'auth/invalid'); this.auth.logout(current); });
+                jsonResponse(res, 200, { revoked: true });
+                return;
+            }
+            case '/api/v1/registrations/phones': {
+                const input = exact(body, { deviceId: deviceIdCheck, publicKey: publicKeyCheck });
+                jsonResponse(res, 202, consume(() => {
+                    const device = identity();
+                    const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
+                    requirePlatform(current && input.deviceId === device.issuer && input.publicKey === device.publicKey, 'auth/invalid');
+                    return this.control.registerPhone(current.account.accountId, input);
+                }));
+                return;
+            }
+            case '/api/v1/app/instances':
+            case '/api/v1/app/registrations': {
+                jsonResponse(res, 200, consume(() => {
+                    const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
+                    requirePlatform(current, 'auth/invalid');
+                    const accountId = current.account.accountId;
+                    return path === '/api/v1/app/instances' ? this.control.instances(accountId) : this.control.registrations(accountId);
+                }));
+                return;
+            }
+            case '/api/v1/business-leases': {
+                const input = exact(body, { hostId: hostIdCheck, registrationId: registrationCheck });
+                jsonResponse(res, 200, consume(() => {
+                    const current = identity();
+                    const subject = current.subject;
+                    requirePlatform(subject && current.loginSessionId && input.hostId === subject.hostId && input.registrationId === subject.registrationId, 'auth/invalid');
+                    const claims = this.control.leaseEligibility({ hostId: input.hostId, registrationId: input.registrationId,
+                        accountId: subject.accountId, loginSessionId: current.loginSessionId });
+                    requirePlatform(claims.deviceKeyFingerprint === current.keyFingerprint, 'auth/invalid');
+                    const lease = { ...claims, leaseId: platformId('lease_') };
+                    const signed = this.signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload: lease }, { kind: 'host', hostId: input.hostId });
+                    this.control.recordLease(lease);
+                    return signed;
+                }));
+                return;
+            }
+            case '/api/v1/bridge/registrations': {
+                const input = exact(body, { hostId: hostIdCheck, publicKey: publicKeyCheck, displayName: textCheck, description: textCheck,
+                    osVersion: textCheck, dshVersion: textCheck, bridgeVersion: textCheck });
+                jsonResponse(res, 202, consume(() => {
+                    const host = identity();
+                    requirePlatform(host.issuer === input.hostId && host.publicKey === input.publicKey, 'auth/invalid');
+                    return this.control.registerHost(input);
+                }));
+                return;
+            }
+            case '/api/v1/bridge/control': {
+                const input = exact(body, { afterCursor: integerCheck, reconcileOperationIds: (v) => Array.isArray(v) && v.length <= 16 && v.every(operationIdCheck) && new Set(v).size === v.length,
+                    waitMs: (v) => integerCheck(v) && v <= 25_000 });
+                const hostId = consume(() => identity().issuer);
+                const result = await this.poll(req, res, hostId, input.afterCursor, input.reconcileOperationIds, input.waitMs);
+                if (!res.destroyed)
+                    jsonResponse(res, 200, result);
+                return;
+            }
+            case '/api/v1/bridge/control-acks': {
+                const result = consume(now => {
+                    const hostId = identity().issuer;
+                    const result = this.control.ack(hostId, body);
+                    return this.controlResult(hostId, result, now);
+                });
+                jsonResponse(res, 200, result);
+                return;
+            }
+        }
+    }
+}

@@ -1,17 +1,39 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { AuditRecord, UpdateReleaseRecord } from "./types.ts";
+import { inspectSqlite, immutableSqlitePath } from './sqlite-inspect.ts';
+
+const distributionAudit = `kind IN ('update-staged','update-activated','update-deactivated','update-removed','update-rejected','updates/rate-limit')`;
+
+function hasTable(db: DatabaseSync, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+}
+
+function checkDistributionSchema(db: DatabaseSync): void {
+  const app = db.prepare('PRAGMA application_id').get()?.application_id;
+  const version = db.prepare('PRAGMA user_version').get()?.user_version;
+  const marker = hasTable(db, 'gateway_meta') ? db.prepare("SELECT value FROM gateway_meta WHERE key='distribution_schema'").get() : undefined;
+  if (app !== 0 || version !== 0 || (marker && marker.value !== '1')) throw new Error('unsupported distribution SQLite schema');
+}
 
 export class GatewayDb {
   readonly db: DatabaseSync;
+  private readonly readOnly: boolean;
 
-  constructor(dbPath: string) {
-    if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
-    this.db = new DatabaseSync(dbPath);
+  constructor(dbPath: string, readOnly = false) {
+    this.readOnly = readOnly;
+    if (!readOnly && dbPath !== ':memory:') {
+      if (existsSync(dbPath)) {
+        inspectSqlite(dbPath, 'unsupported distribution SQLite schema', checkDistributionSchema);
+      } else mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    if (readOnly) inspectSqlite(dbPath, 'unsupported distribution SQLite schema', checkDistributionSchema);
+    this.db = new DatabaseSync(readOnly ? immutableSqlitePath(dbPath) : dbPath, { readOnly, timeout: 5000 });
     try {
-      this.init();
+      checkDistributionSchema(this.db);
+      if (!readOnly) this.init();
     } catch (error) {
       this.db.close();
       throw error;
@@ -19,12 +41,12 @@ export class GatewayDb {
   }
 
   private init(): void {
-    this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA secure_delete = ON;");
     this.db.exec("BEGIN IMMEDIATE;");
     try {
+      checkDistributionSchema(this.db);
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS gateway_meta (
           key TEXT PRIMARY KEY,
@@ -86,6 +108,12 @@ export class GatewayDb {
     }
   }
 
+  findGatewayId(): string | null {
+    if (!hasTable(this.db, 'gateway_meta')) return null;
+    const row = this.db.prepare("SELECT value FROM gateway_meta WHERE key='gateway_id'").get();
+    return typeof row?.value === 'string' ? row.value : null;
+  }
+
   getGatewayId(): string {
     const row = this.db.prepare("SELECT value FROM gateway_meta WHERE key = 'gateway_id'").get() as { value: string } | undefined;
     if (row) return row.value;
@@ -103,14 +131,11 @@ export class GatewayDb {
   listAudit(input: { since?: number; kind?: string; limit?: number } = {}): AuditRecord[] {
     const since = input.since ?? 0;
     const limit = Math.min(Math.max(input.limit ?? 100, 1), 500);
-    if (input.kind) {
-      return this.db.prepare(
-        "SELECT id, at, kind, actor, subject, detail FROM audit WHERE at >= ? AND kind = ? ORDER BY at DESC LIMIT ?"
-      ).all(since, input.kind, limit) as unknown as AuditRecord[];
-    }
-    return this.db.prepare(
-      "SELECT id, at, kind, actor, subject, detail FROM audit WHERE at >= ? ORDER BY at DESC LIMIT ?"
-    ).all(since, limit) as unknown as AuditRecord[];
+    if (!hasTable(this.db, 'audit')) return [];
+    const legacy = this.readOnly && (!hasTable(this.db, 'gateway_meta') || !this.db.prepare("SELECT 1 FROM gateway_meta WHERE key='distribution_schema'").get());
+    const filters = `at >= ?${legacy ? ` AND ${distributionAudit}` : ''}${input.kind ? ' AND kind = ?' : ''}`;
+    return this.db.prepare(`SELECT id, at, kind, actor, subject, detail FROM audit WHERE ${filters} ORDER BY at DESC LIMIT ?`)
+      .all(...(input.kind ? [since, input.kind, limit] : [since, limit])) as unknown as AuditRecord[];
   }
 
   pruneAudit(olderThanMs: number): number {
@@ -148,6 +173,7 @@ export class GatewayDb {
   }
 
   listUpdateReleases(limit = 20): UpdateReleaseRecord[] {
+    if (this.readOnly && !hasTable(this.db, 'update_releases')) return [];
     const capped = Math.min(Math.max(Math.trunc(limit), 1), 200);
     return this.db.prepare(`
       SELECT id, version_code AS versionCode, version_name AS versionName,
