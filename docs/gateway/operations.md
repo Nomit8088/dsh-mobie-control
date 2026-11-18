@@ -1,6 +1,6 @@
 # Gateway 开发与运维
 
-状态：当前开发源码指南。Gateway 现为独立 Node.js + SQLite APK 分发服务；业务认证与吊销由 bridge 本地负责。此改造尚未部署，历史生产记录不证明线上已移除中继。部署资产及原环境路径见[部署手册](../../deploy/README.md)。
+状态：当前开发源码指南。适用于默认 APK 分发服务和阶段 B 的独立 Gateway 平台控制面。现行手机业务认证与吊销由 bridge 本地负责。阶段 B 的平台控制面仅用于隔离研发和中心端测试，生产启用仍受 A-04/A-05 约束。历史生产记录对应各自版本，部署资产及原环境路径见[部署手册](../../deploy/README.md)。
 
 ## 构建与运行
 
@@ -16,7 +16,7 @@ node packages/gateway/lib/cli.js start --host 127.0.0.1 --port 8443 --data-dir .
 
 build 先构建 protocol，输出本模块 lib。部署保留 protocol 包解析关系、编译产物与运行依赖，并明确绝对 data-dir。公网部署按目标配置 `--host` 与 `--public-ip`，核对实际证书 SPKI；示例本身不部署服务。
 
-## 监听与接口
+## 默认 APK 分发模式的监听与接口
 
 | 监听器 | 默认 | 接口 |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ build 先构建 protocol，输出本模块 lib。部署保留 protocol 包解析
 
 公开其他 HTTP 路由及所有 WebSocket upgrade 返回 404；旧 `/v1/join`、设备认证、hosts、uplink/connect、接入码和吊销路由均删除。`GET /health` 返回 `{status:"ok",gatewayId,service:"apk-distribution",updatesEnabled}`，只说明分发进程状态。
 
-CLI 仅保留 `start`、`status`、`audit` 与帮助：
+APK 分发模式使用 `start`、`status` 和 `audit`。以下命令从仓库根执行。
 
 ```powershell
 node packages/gateway/lib/cli.js status --data-dir <DATA_DIR>
@@ -49,7 +49,7 @@ CLI 的 `--port` 只修改公开端口。管理地址/端口由 `GatewayServer` 
 
 启动仅窄范围删除 dataDir 下 `worker.credential` 与 `worker.credential.tmp` 普通文件；不递归、不跟随软链，不删除 admin token、TLS 或更新目录。配置删除 sessionTtlMs/challengeTtlMs/joinCodeTtlMs/workerCredential/rateLimitMax/rateLimitWindowMs/uplinkTimeoutMs/revalidateIntervalMs/revalidateGraceMs，保留 TLS/admin/updatesDir/updatePublicKey。
 
-在部署新程序或使用 CLI 打开旧库前，先备份一致 SQLite、TLS、admin token 和发布目录。SQLite 使用 WAL，停服备份或使用可靠在线备份，不能只复制运行中的主库。Linux 专用账户/dataDir 0700、敏感文件 0600；Windows 落实对应 ACL。更新目录公开，不存凭据。当前任务没有运行线上迁移、重启或删除任何线上记录。
+在部署新程序或使用 CLI 打开旧库前，先备份一致 SQLite、TLS、admin token 和发布目录。使用停服一致备份或 SQLite 在线备份。分发库启动不再强制切换到 WAL。若现有库有非空 WAL，程序停止打开，须由运维保留一致备份并核对后 checkpoint。Linux 专用账户/dataDir 0700、敏感文件 0600；Windows 落实对应 ACL。更新目录公开，不存凭据。当前任务没有运行线上迁移、重启或删除任何线上记录。
 
 ## APK 发布管理
 
@@ -68,6 +68,40 @@ CLI 的 `--port` 只修改公开端口。管理地址/端口由 `GatewayServer` 
 
 工具：[离线签名](../../tools/release/publish.mjs)、[上传管理](../../tools/release/upload.mjs)。完整字段/错误码与重传、撤回、回滚限制见[协议 §15](../shared/protocol.md#15-app-在线更新apk2026-10-22)。App 更新源与业务配对独立；分发服务离线不影响已安装 App 对在线 bridge 的访问。
 
+## 阶段 B 隔离平台控制面
+
+平台使用独立 `platform.sqlite` 和明确指定的稳定 HTTPS origin，进程固定监听 `127.0.0.1` 的 HTTP 上游并校验 `Host` 与配置的 origin 主机名一致。目标 HTTPS 终止点为 Tailnet 内的 Tailscale Serve。转发头不作为来源或身份凭证。隔离研发仅使用专用数据目录、本机端口和测试凭据。平台协议及中心实现范围见[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)。
+
+从仓库根执行，先构建 Gateway。以下示例为新的测试平台初始化数据库与首个管理员。预先准备测试用 Ed25519 私钥 PEM。各写命令使用同一 origin 和同一见证文件。
+
+```powershell
+pnpm build:gateway
+
+$authority = '.tmp/platform-b-authority'
+$witness = '.tmp/platform-b-witness/witness.sqlite'
+$origin = 'https://gateway.example-tailnet.ts.net'
+$key = Join-Path '.tmp/platform-b-keys' 'signer.pem'
+
+node packages/gateway/lib/cli.js platform-init --data-dir $authority --witness $witness --origin $origin --signing-key-file $key
+node packages/gateway/lib/cli.js platform-bootstrap --data-dir $authority --witness $witness --origin $origin --username lab-admin --display-name 'Lab Admin'
+node packages/gateway/lib/cli.js platform-start --data-dir $authority --witness $witness --origin $origin --signing-key-file $key --port 18444
+```
+
+受控本机终端负责接收 `platform-bootstrap` 与 `platform-recover` 输出的一次性凭据。按激活或恢复用途交付，避免写入守护进程日志。以下命令分别为只读检查、现有管理员恢复及 keyset 轮换发布。发布输入为预制的规范 JSON，使用当前可信签名密钥和符合契约的下一版本 keyset。
+
+```powershell
+node packages/gateway/lib/cli.js platform-status --data-dir $authority
+node packages/gateway/lib/cli.js platform-audit --data-dir $authority --limit 50
+node packages/gateway/lib/cli.js platform-recover --data-dir $authority --witness $witness --origin $origin --username lab-admin
+node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority --witness $witness --origin $origin --signing-key-file $key --keyset-file '.tmp/platform-b-keys/next-keyset.json'
+```
+
+`platform-status` 和 `platform-audit` 只读检查主库，拒绝未知 schema 和未 checkpoint 的 WAL，不验证见证。`platform-audit` 的 `--limit` 默认为 50，范围 1–500。平台签名密钥和 APK 离线发布密钥分开保管。
+
+**见证 SQLite 必须置于授权库恢复域之外。** 示例中的同级目录只用于本地隔离实验。实际恢复流程必须从授权库备份与回滚范围排除见证，避免一并恢复旧库和旧见证而丢失独立高水位。高水位、issuer 或 origin 无法核实时停止平台授权写入和签发。恢复信任的前提与故障行为见[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)。
+
 ## 验收
 
-分别记录分发自动化、旧库迁移、TLS/admin/已发布字节保留、匿名下载/Range、认证后旧路由 404、所有 WS 404、隧道上传/激活、手机下载验签与系统安装。历史中继测试只作为[原版本记录](../../packages/gateway/CHANGELOG.md)，不能证明当前代码已部署，也不能把分发 health 当作手机业务认证成功。
+APK 分发模式的验收分别记录分发自动化、旧库迁移、TLS/admin/已发布字节保留、匿名下载/Range、认证后旧路由 404、WS 404、隧道上传/激活、手机下载验签与系统安装。历史中继与分发记录见[模块变更记录](../../packages/gateway/CHANGELOG.md)。
+
+阶段 B 的中心端测试覆盖持久化与回退见证、账号和会话、登记审核、签名与租约、撤销及控制 ACK。正向租约和成功 ACK 使用隔离主机夹具。A-04 仍需验证真实 Android/Serve，A-05 仍需验证完整宿主能力。真实平台接入、初始模式、模式转换及依赖授权仍受阻断。阶段 C–E 尚未实施。测试范围、结果与独立验收重点见[阶段 B 证据](plans/unified-platform-user-permissions/phase-b-evidence.md)。

@@ -2,13 +2,15 @@
 
 状态：当前维护。模块版本与发布归属见[发布规范](../releases.md)。
 
+统一平台阶段 B 已提供独立 Gateway 控制面及隔离中心端验证。App 和 bridge 的平台消费者、真实 Mac Serve/Android 链路与完整宿主协调保留原能力门槛。当前会话业务继续直连 bridge。见[阶段 B 契约](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。
+
 ## 产品边界
 
 | 模块 | 拥有的职责 | 主要入口 |
 | --- | --- | --- |
 | bridge | 配对/主机身份、tailnet 连接与本地授权、DSH 业务适配、审批提问、宿主文件读取、远端手机工具 | [插件入口](../../packages/dsh-mobile-bridge/src/index.ts) · [Bridge 组装](../../packages/dsh-mobile-bridge/src/bridge.ts) |
 | App | UI、连接恢复、多电脑状态隔离、聊天事件投影、附件/交付物、本地助手、手机权限与 Android 执行 | [App](../../apps/mobile/App.tsx) · [依赖组装](../../apps/mobile/src/bootstrap.ts) |
-| Gateway | APK 分发、签名清单校验、激活账本及本机管理 | [Server](../../packages/gateway/src/server.ts) |
+| Gateway | APK 分发、签名清单校验、激活账本及本机管理。阶段 B 另有独立账号、登记、策略签发及控制同步服务 | [分发入口](../../packages/gateway/src/server.ts) · [平台入口](../../packages/gateway/src/platform-server.ts) |
 | 内部共享协议 | 三端 JSON 帧、错误码、参数/返回类型、签名上下文、能力位与更新清单 | [协议包](../../packages/mobile-protocol/src/index.ts) |
 
 代码目录继续使用 `apps/mobile`、`packages/dsh-mobile-bridge`、`packages/gateway`。它们通过 pnpm workspace 复用 protocol，三个产品版本分别变化。共享包的 `0.0.0` 是内部包版本；线协议 `mobile/v2` 与 capability 才用于运行时协商。

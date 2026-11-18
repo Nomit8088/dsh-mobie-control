@@ -1,6 +1,6 @@
 # Cetus / DSH Mobile
 
-原生 Android App 经内嵌 Tailscale 连接 DSH 主机插件的远程控制系统；独立 Gateway 只分发 APK。手机可管理电脑上的 DSH 会话、处理审批与提问，也可通过本地助手或配对电脑使用已授予的手机能力。
+原生 Android App 经内嵌 Tailscale 连接 DSH 主机插件的远程控制系统；Gateway 提供独立 APK 分发，阶段 B 新增隔离账号控制面。手机可管理电脑上的 DSH 会话、处理审批与提问，也可通过本地助手或配对电脑使用已授予的手机能力。
 
 本仓库采用 **monorepo、三个产品独立版本与发布**。根包仅管理工作区，共享协议为内部依赖。
 
@@ -22,7 +22,7 @@
 手机能力：本地助手 / 远端 DSH ── 手机统一权限服务 ── Android 原生模块
 ```
 
-Gateway 使用 Node.js + SQLite，仅保存分发身份、APK 激活账本与更新审计。业务认证为 bridge 本地 `host-local`；当前仅 `tailnet` 传输，不兼容旧 LAN/Gateway 业务连接。新端清除旧配对/远端来源授权并要求重扫，保留本地助手及 DSH 会话/项目。详见[安全模型](docs/shared/security.md)。App 已有按电脑开启的首期系统通知与进程存活期后台连接；目标 ROM 待设备验收，厂商独立推送和超级岛仍列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
+Gateway 使用 Node.js + SQLite，分发和阶段 B 账号控制面使用独立数据库。平台运维与隔离验证范围见[网关运维](docs/gateway/operations.md#阶段-b-隔离平台控制面)。业务认证为 bridge 本地 `host-local`；当前仅 `tailnet` 传输，不兼容旧 LAN/Gateway 业务连接。新端清除旧配对/远端来源授权并要求重扫，保留本地助手及 DSH 会话/项目。详见[安全模型](docs/shared/security.md)。App 已有按电脑开启的首期系统通知与进程存活期后台连接；目标 ROM 待设备验收，厂商独立推送和超级岛仍列入[待办](docs/shared/feature-matrix.md)。详细分工见[架构](docs/shared/architecture.md)。
 
 ## 开发与验证
 
@@ -65,7 +65,8 @@ pnpm release:prepare bridge
 
 - [文档中心](docs/README.md)：按 bridge / App / Gateway 分模块阅读。
 - [协议](docs/shared/protocol.md)、[安全与权限](docs/shared/security.md)、[DSH 实现事实](docs/shared/implementation-facts.md)：共享技术资料。
-- [Tailscale 多设备与隔离技术方案](docs/bridge/plans/tailscale-multi-device-isolation.md)：S1 开发改造待验收；S2 账号/工作区隔离、远程 NAS 与 OpenFilm 可选扩展预留，尚未实施。
+- [统一管理平台设计](docs/gateway/plans/unified-platform-user-permissions.md)：规划；统一账号/审核、独享与共享会话、有限离线及管理 Web，按新版本重新登记；阶段 A 已交付独立协议与隔离探针，见[工程契约](docs/gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)和[实施证据](docs/gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)；平台业务尚未接线，真实 Android/Serve 与宿主协调门槛仍待验证。
+- [Tailscale 多设备与隔离技术方案](docs/bridge/plans/tailscale-multi-device-isolation.md)：S1 开发改造待验收；账号权限边界以统一平台规划为准，远程 NAS 与 OpenFilm 可选扩展仍待实施。
 - [文档维护约定](docs/documentation.md)：有效文档、规划与归档的生命周期。
 - [历史资料](docs/archive/README.md)：旧设计、调研、阶段报告与交接记录；[迁移清单](docs/archive/catalog.json) 保留原路径。
 

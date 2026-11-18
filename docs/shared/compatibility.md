@@ -2,6 +2,10 @@
 
 状态：当前维护。版本命令见[独立发布规范](../releases.md)。
 
+## 阶段 A 平台基础的兼容边界
+
+共享包新增的[平台契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)为独立导出，不加入当前帧判别或 capability 广告，不放宽 v1。后续启用须同时满足 `account/context/v2`、`platform/lease/v1`、`session/access/v1`，在 ready、supersede 与业务快照前拒绝缺失/旧版端；不迁移旧身份/绑定/授权。DSH `0.2.2-rc.1` 的安装 controller/query 及正式 provider/JSONL/idle Agent 隔离探针结果见[证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)。controller/query 的 Agent 为夹具；新增 provider 正向路径为实际 AgentRegistry/Loop/ProjectionRegistry，llm/tools/systemPrompt 为 idle stubs。两种证据不混用，不能扩展成整个兼容范围、当前进程内存产物或模式转换可用证明。
+
 ## 四种版本各自表示什么
 
 | 版本 | 真相来源 | 用途 |

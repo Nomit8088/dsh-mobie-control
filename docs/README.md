@@ -21,7 +21,8 @@
 
 ## 已确认需求的技术方案
 
-- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](bridge/plans/tailscale-multi-device-isolation.md)：规划；独立节点接入、多手机、实例与工作区授权、远程 NAS，以及按实例启用的资料库扩展预留。由 bridge 主责、App / protocol 协作；S1 tailnet-only 改造已有开发源码、待真实设备验收，S2 账号隔离及后续扩展尚未实施。
+- [统一管理平台：用户、设备、实例权限与会话共享](gateway/plans/unified-platform-user-permissions.md)：规划，开发前契约已确认；Mac mini / Tailnet 内平台、统一账号与审核、独享/共享、逐登录撤销和有限离线，App 单账号切换与 Web 发布；按新版本重新登记，不迁移旧身份。阶段 A 已形成[工程契约](gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)及[实施证据](gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)，仅独立共享基础与探针；独立复核为条件通过，用户已授权按[阶段 B 隔离准入](gateway/plans/unified-platform-user-permissions/phase-b-entry.md)开始控制面研发，阶段 B 中心端已实现并有隔离集成证据。设备与全局宿主协调仍是实际能力启用门。见[阶段 B 证据](gateway/plans/unified-platform-user-permissions/phase-b-evidence.md)。
+- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](bridge/plans/tailscale-multi-device-isolation.md)：S1 tailnet-only 改造已有开发源码、待真实设备验收；单 APK、网络和 NAS/OpenFilm 后续规划继续有效。旧账号、工作区授权及一账号一 OS 实例边界以统一平台设计的替代说明为准。
 
 ## 仓库治理
 

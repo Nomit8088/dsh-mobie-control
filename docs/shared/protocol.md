@@ -2,9 +2,13 @@
 
 状态：当前开发源码规范。`mobile/v2` 是不兼容旧业务连接的版本；当前版本号未递增，不表示新 APK、bridge 或分发服务已发布、安装或真实连通。历史 `mobile/v1` 发布与验收事实见[发布记录](../releases.md)及[归档](../archive/README.md)。
 
+## 阶段 A 独立平台契约（未接线）
+
+统一平台的[阶段 A 工程契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)以共享包独立导出新版实体、规范编码/签名、keyset、控制/撤销与未知恢复。整改补齐显式模式 owner、签名时间载体、完整密钥寿命、descriptor snapshot、proof 容差及共享短回执，原缺陷已由[独立验收第 9 节](../gateway/plans/unified-platform-user-permissions/phase-a-review.md#9-整改独立复核2026-11-18)关闭。A-11 时间安全算术和 A-13 复跑见[最新证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#17-阶段-b-研发准入整改与复跑2026-11-18)。用户已授权[阶段 B 隔离实施准入](../gateway/plans/unified-platform-user-permissions/phase-b-entry.md)，真实设备/宿主能力仍阻断，不能宣称完整阶段 A 通过。它不改变下文当前 `mobile/v2`、`account/context/v1`、host-local 业务。后续消费者必须在 ready、同 binding 替换和内容发布之前完成新版能力与授权检查；本次尚未启用这些生产接线。
+
 ## 1. 范围与责任
 
-手机业务只经 App 内嵌 Tailscale 用户态网络连接目标 bridge。bridge 是配对、设备绑定与业务授权的本地权威；网络登录不授予业务权限。Gateway 只提供独立 APK 分发与管理，不能代理业务或签发业务凭据。旧 LAN、Gateway relay/uplink/session/auth-sync 与可选帧加密协议均已移除。
+手机业务只经 App 内嵌 Tailscale 用户态网络连接目标 bridge。bridge 是配对、设备绑定与业务授权的本地权威；网络登录不授予业务权限。Gateway 保留独立 APK 分发与管理。阶段 B 另提供隔离账号控制面及签名 API，生产业务签发仍受能力门槛约束。见[阶段 B HTTP 与存储契约](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。旧 LAN、Gateway relay/uplink/session/auth-sync 与可选帧加密协议均已移除。
 
 会话业务仍适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。[宿主事实](implementation-facts.md)只对记录的 DSH 版本有效，旧网络研究不覆盖本版。
 

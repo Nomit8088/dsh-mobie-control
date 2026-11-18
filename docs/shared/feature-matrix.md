@@ -70,7 +70,7 @@ mobile/v2 改造随 0.6.5 / vc18 发布到更新通道；历史 vc17 APK 不含�
 
 | 项目 | 主责 | 前置与验收要求 |
 | --- | --- | --- |
-| Cetus 账号归属与执行/工作区隔离 | bridge + App + protocol | 规划；一使用者一独立 OS 用户/DSH 实例，新增本地账号授权、全业务访问守卫与存储迁移；现有工作区分组及 operator 不等于多账号隔离，见[技术方案](../bridge/plans/tailscale-multi-device-isolation.md) |
+| 统一账号、设备/实例权限与会话共享 | Gateway + bridge + App + protocol | 规划；2026-11-17 确认统一管理平台、独享/共享实例、owner 指定会话共享、最长 24h 且受登录到期限制的租约与三产品版本管理；补齐 Mac mini / Tailnet HTTPS 信任、逐登录撤销、模式失败不阻塞撤销、App 单账号退役和 Web 发布对账。全新登记不迁移旧身份，契约/隔离准备后按控制面→独享→共享→完整管理分期研发，宿主/Android 真实验证持续作为实际能力启用门；共享工作区/运行环境不承诺执行沙箱，替代原一账号一 OS 实例的未来边界，见[管理平台设计](../gateway/plans/unified-platform-user-permissions.md)。账号基础提交 `3a16f2b` 已核对，并于同日按用户要求快进同步到工作树；阶段 A 另已交付[契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)、共享基础与[隔离探针证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)，未接入平台业务或部署；2026-11-18 用户已授权按[阶段 B 隔离准入](../gateway/plans/unified-platform-user-permissions/phase-b-entry.md)开始控制面研发，阶段 B 中心端源码与隔离集成已完成，真实 Android/Serve、完整宿主协调和 C–E 消费端待实施或验收，见[阶段 B 证据](../gateway/plans/unified-platform-user-permissions/phase-b-evidence.md) |
 | 远程 NAS 与 OpenFilm 可选资料库扩展 | bridge + App + protocol | 规划；先核实 NAS 接入条件，预留实例级开关、环境检测、独立路由与目录/工程/会话关联；详细剪辑 UI 和媒体/渲染后续专项，见[技术方案](../bridge/plans/tailscale-multi-device-isolation.md) |
 | MiPush / 其他厂商独立推送、小米超级岛 | App + 服务端投递适配 | 接入真实 provider、注册标识生命周期和平台服务/场景审核；首期系统通知不包含 App 进程死亡后的独立投递，通知去重和按电脑设置已实现 |
 | 通用最终提交适配器 | App | 经过验证的特定应用检查点，先形成独立适配与设备矩阵 |
