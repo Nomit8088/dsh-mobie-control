@@ -3,6 +3,17 @@ import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey, sign, verify, createHash } from 'node:crypto';
 import * as p from '../src/index.ts';
 
+test('App version reports accept only installed-build values and safe integer build codes', () => {
+  const build = { versionName: '2.1.0-beta.2', versionCode: 123 };
+  assert.deepEqual(p.parsePlatformAppVersionReport(build), build);
+  for (const invalid of [
+    { ...build, accountId: 'acc_other' }, { ...build, hostId: 'h_other' },
+    { ...build, versionName: '' }, { ...build, versionName: ' 2.1.0' }, { ...build, versionName: '2.1\n.0' },
+    { ...build, versionCode: '123' }, { ...build, versionCode: 0 }, { ...build, versionCode: 2.1 },
+    { ...build, versionCode: Number.MAX_SAFE_INTEGER + 1 },
+  ]) assert.equal(p.parsePlatformAppVersionReport(invalid), null);
+});
+
 const id = (prefix, n = 0) => prefix + Buffer.alloc(16, n).toString('base64url');
 const subject = { accountId: id('acc_'), hostId: 'h_' + '0'.repeat(32), registrationId: id('reg_'), deviceId: 'd_' + '1'.repeat(32) };
 const bindingId = 'b_' + '2'.repeat(32), issuedAt = 1_000_000_000;

@@ -128,12 +128,11 @@ pnpm release:check app
 1. 更新 App 版本、versionCode 和[CHANGELOG](../../apps/mobile/CHANGELOG.md)。
 2. 构建 release APK，核对版本与 APK 签名。
 3. 使用[离线发布工具](../../tools/release/publish.mjs)生成签名清单与 APK 发布目录；清单按实际 APK 构建号生成。
-4. 使用[上传工具](../../tools/release/upload.mjs)通过 Gateway loopback 管理接口 stage/activate，见[网关运维](../gateway/operations.md)。
+4. 在 Gateway `/console/releases` 上传原 APK 与签名清单，校验后发布并保存操作 ID。通过实际更新地址核对两个下载的字节，见[网关运维](../gateway/operations.md)。
 5. 真机校验查询更新、下载校验和覆盖安装；保留产物摘要及验证结果。
 
 ```powershell
 node tools/release/publish.mjs --help
-node tools/release/upload.mjs --help
 ```
 
 APK 签名与更新清单签名是两层不同身份。更换安装签名需要专门迁移，不能仅更换清单公钥解决 Android 覆盖安装要求。

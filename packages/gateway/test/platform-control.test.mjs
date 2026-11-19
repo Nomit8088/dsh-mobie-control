@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { PLATFORM_MAX_LIFETIME_MS, PLATFORM_REPLAY_RETENTION_MS } from '@dsh-mobile/protocol';
 import { platformId } from '../src/platform-common.ts';
+import { consoleAudit } from '../src/platform-console-audit.ts';
+import { personalAccess } from '../src/platform-console-control.ts';
 import { controlAckResultDigest, PlatformControl } from '../src/platform-control.ts';
 import { platformControlFixtureBytes, verifyPlatformControlFixtures } from '../src/platform-control-test-capability.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
@@ -22,11 +24,12 @@ function setup(t, withFixture = true) {
   const dir = mkdtempSync(join(tmpdir(), 'gateway-phase-b-control-'));
   let now = NOW;
   let fail;
-  const store = new PlatformStore({
+  const options = {
     dbPath: join(dir, 'authority.sqlite'), witnessPath: join(dir, 'witness.sqlite'),
-    origin: 'https://gateway.fixture.ts.net', initialize: true, clock: { wall: () => now, monotonic: () => now - NOW },
+    origin: 'https://gateway.fixture.ts.net', clock: { wall: () => now, monotonic: () => now - NOW },
     fault(point) { if (point === fail) throw new Error(`injected ${point}`); },
-  });
+  };
+  let store = new PlatformStore({ ...options, initialize: true });
   t.after(() => { store.close(); rmSync(dir, { force: true, recursive: true }); });
   const host = generateKeyPairSync('ed25519');
   const phone = generateKeyPairSync('ed25519');
@@ -80,8 +83,101 @@ function setup(t, withFixture = true) {
     applyNext();
   };
   return { store, control, registration, pin, evidence, submit, ackFor, applyNext, addLogin, init,
-    advance: ms => { now += ms; }, fault: point => { fail = point; } };
+    advance: ms => { now += ms; }, fault: point => { fail = point; }, reopen() {
+      store.close();
+      store = new PlatformStore(options);
+      return { store, control: new PlatformControl(store, capability) };
+    } };
 }
+
+test('phone restrictions track exact deliveries and preserve historical evidence', t => {
+  const { store, control, registration, submit, ackFor, init, advance, reopen } = setup(t);
+  init();
+  const registrationId = registration.registrationId;
+  control.noteHostContact(hostId, NOW);
+  const restriction = submit('registration.status.set', { registrationId, status: 'revoked' }, 1);
+  const [queued] = control.poll(hostId).deliveries;
+  assert.equal(queued.kind, 'policy');
+  assert.notEqual(queued.operationId, restriction.operationId);
+  const result = (operationId = restriction.operationId, now = NOW) => control.consoleOperation(accountId, operationId, now);
+  assert.deepEqual(result().deliveries.map(({ hostId, operationId, state, queuedAt, terminalAckAt }) =>
+    ({ hostId, operationId, state, queuedAt, terminalAckAt })),
+  [{ hostId, operationId: queued.operationId, state: 'pending', queuedAt: NOW, terminalAckAt: null }]);
+  assert.ok(control.consoleOperations(accountId, true).some(operation => operation.operationId === restriction.operationId));
+
+  const provisional = ackFor(queued, 'unknown');
+  control.ack(hostId, provisional);
+  const [unknown] = result().deliveries;
+  assert.equal(unknown.state, 'unknown');
+  assert.equal(unknown.terminalAck, null);
+  assert.equal(unknown.terminalAckAt, null);
+  assert.ok(control.consoleOperations(accountId, true).some(operation => operation.operationId === restriction.operationId));
+
+  advance(10);
+  const ack = ackFor(queued);
+  control.ack(hostId, ack);
+  advance(10);
+  assert.deepEqual(control.ack(hostId, ack).delivery, queued);
+  const [applied] = result(restriction.operationId, NOW + 20).deliveries;
+  assert.deepEqual(applied.terminalAck, ack);
+  assert.equal(applied.terminalAckAt, NOW + 10);
+  assert.equal(applied.hostDesiredRevision, queued.desiredRevision);
+  assert.equal(applied.hostAppliedRevision, ack.resultRevision);
+  assert.ok(!control.consoleOperations(accountId, true).some(operation => operation.operationId === restriction.operationId));
+
+  const context = { principal: { account: { role: 'admin' } }, csrf: 'test' };
+  const shareId = platformId('op_');
+  const standaloneRevocationId = platformId('op_');
+  store.transaction(now => {
+    store.audit(now, 'session-share.issue', accountId, hostId, shareId);
+    store.audit(now, 'revocation.signing-pending', 'local:signer', standaloneRevocationId);
+    store.audit(now, 'control.login-revocation', accountId, hostId, standaloneRevocationId);
+  });
+  const audit = consoleAudit(context, store, hostId);
+  assert.match(audit, new RegExp(`control\\.submit.*href="/console/operations/${restriction.operationId}"`));
+  assert.match(audit, new RegExp(`control\\.ack.*${queued.operationId}.*href="/console/operations/${restriction.operationId}"`));
+  for (const unrelatedId of [shareId, standaloneRevocationId, queued.operationId]) {
+    assert.ok(!audit.includes(`href="/console/operations/${unrelatedId}"`));
+  }
+  assert.ok(consoleAudit(context, store, restriction.operationId).includes(queued.operationId));
+  assert.ok(consoleAudit(context, store, standaloneRevocationId).includes('revocation.signing-pending'));
+
+  const direct = submit('instance.member.set', { hostId, accountId, status: 'disabled' }, queued.desiredRevision);
+  advance(10);
+  const [directDelivery] = control.poll(hostId).deliveries;
+  const directAck = ackFor(directDelivery);
+  assert.equal(directDelivery.operationId, direct.operationId);
+  control.ack(hostId, directAck);
+
+  // Recreate the previous schema with its original operation, delivery, ACK and audit records.
+  store.db.exec(`DROP INDEX platform_control_parent_deliveries;
+    ALTER TABLE platform_control_outbox DROP COLUMN parent_operation_id;
+    ALTER TABLE platform_control_outbox DROP COLUMN queued_at;
+    ALTER TABLE platform_control_outbox DROP COLUMN ack_at;
+    ALTER TABLE platform_control_operations DROP COLUMN delivery_tracking;
+    PRAGMA user_version=3;`);
+  const migrated = reopen();
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 4);
+  const legacyResult = operationId => migrated.control.consoleOperation(accountId, operationId, NOW + 30);
+  assert.deepEqual(legacyResult(restriction.operationId), { operation: restriction, deliveries: [], deliveryTracking: 'historical' });
+  const legacyDirect = legacyResult(direct.operationId);
+  assert.equal(legacyDirect.deliveryTracking, 'recorded');
+  assert.deepEqual(legacyDirect.deliveries[0].terminalAck, directAck);
+  assert.equal(legacyDirect.deliveries[0].queuedAt, NOW + 20);
+  assert.equal(legacyDirect.deliveries[0].terminalAckAt, NOW + 30);
+
+  migrated.store.transaction(() => migrated.store.db.prepare("UPDATE platform_users SET role='user' WHERE account_id=?").run(accountId));
+  assert.deepEqual(legacyResult(direct.operationId), {
+    operation: legacyDirect.operation, deliveries: [], deliveryTracking: 'restricted',
+  });
+  const memberships = migrated.control.consoleHosts(accountId, NOW + 30)
+    .map(view => ({ view, access: migrated.control.consoleHostAccess(accountId, view) }));
+  const personal = personalAccess(accountId, migrated.control.consolePhones(accountId), memberships, new Map());
+  assert.match(personal, /Restricted membership/);
+  assert.ok(personal.includes(registrationId));
+  assert.ok(!personal.includes(hostId));
+  assert.doesNotMatch(personal, /Fixture|Online state|Applied revision|Effective mode/);
+});
 
 test('production leaves mode unapplied and does not accept fixture claims', t => {
   const { control, pin, evidence, submit, registration, addLogin } = setup(t, false);
@@ -168,6 +264,11 @@ test('r8 blocked mode stays blocked after r9 revocation advances beyond r7', t =
   assert.equal(control.operation(accountId, revoke.operationId).status, 'applied');
   assert.equal(control.operation(accountId, mode.operationId).status, 'blocked');
   assert.deepEqual(control.ack(hostId, blocked).ack, blocked);
+  const [view] = control.consoleOperation(accountId, mode.operationId, NOW).deliveries;
+  assert.equal(view.hostAppliedRevision, 9);
+  assert.equal(view.desiredRevision, 8);
+  assert.equal(view.state, 'blocked');
+  assert.deepEqual(view.terminalAck, blocked);
   const effective = control.snapshot(hostId);
   assert.equal(effective.policyRevision, 9);
   assert.equal(effective.mode, r7.mode);
@@ -493,6 +594,11 @@ test('expired revocation cleanup is host-scoped and waits for a durable terminal
   control.poll(otherHostId);
   assert.deepEqual(rows(), []);
   assert.deepEqual(control.ack(otherHostId, otherAck).delivery, other);
+  for (const delivery of [original, other]) {
+    const view = control.consoleOperation(accountId, delivery.operationId, original.revocation.retainUntil);
+    assert.deepEqual(view.revocation, { operationId: delivery.operationId, accountId, revokedAt: NOW });
+    assert.deepEqual(view.deliveries.map(row => row.terminalAck), [terminal, otherAck]);
+  }
   store.transaction(now => control.projectLoginRevocation(now, accountId, loginSessionId, NOW));
   assert.deepEqual(control.poll(hostId).deliveries, []);
   assert.deepEqual(control.poll(otherHostId).deliveries, []);

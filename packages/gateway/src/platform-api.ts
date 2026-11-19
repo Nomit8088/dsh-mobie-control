@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest,
-  parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
+  parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
+  PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
   type BusinessLease, type HostPolicySnapshot } from '@dsh-mobile/protocol';
 import { PlatformAuth } from './platform-auth.ts';
@@ -14,6 +15,9 @@ import { PlatformProofs, type ProofIdentity } from './platform-proof.ts';
 import { accountCheck, deviceIdCheck, emptyBody, encodedHeader, exact, exactWithOptional, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from './platform-http-wire.ts';
 import { PlatformWeb } from './platform-web.ts';
 import type { PlatformStore } from './platform-store.ts';
+import type { PlatformReleaseCatalog } from './platform-release.ts';
+import { PlatformReleaseWeb } from './platform-release-web.ts';
+import { PlatformVersionInventory } from './platform-version.ts';
 
 const proofRoutes = {
   '/api/v1/auth/login': ['app-login', 'POST', false],
@@ -22,6 +26,7 @@ const proofRoutes = {
   '/api/v1/registrations/phones': ['app-register', 'POST', false],
   '/api/v1/app/instances': ['app-register', 'GET', false],
   '/api/v1/app/registrations': ['app-register', 'GET', false],
+  [PLATFORM_APP_VERSION_REPORT_PATH]: ['app-register', 'POST', false],
   '/api/v1/business-leases': ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
   '/api/v1/bridge/registrations': ['host-register', 'POST', true],
@@ -46,6 +51,8 @@ function bearer(req: IncomingMessage): string {
 export class PlatformApi {
   private readonly proofs: PlatformProofs;
   private readonly web: PlatformWeb;
+  private readonly versions: PlatformVersionInventory;
+  private readonly releaseWeb: PlatformReleaseWeb;
   private readonly polling = new Set<string>();
 
   private readonly store: PlatformStore;
@@ -53,13 +60,15 @@ export class PlatformApi {
   private readonly control: PlatformControl;
   private readonly signing: PlatformSigning;
 
-  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning) {
+  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog) {
     this.store = store;
     this.auth = auth;
     this.control = control;
     this.signing = signing;
     this.proofs = new PlatformProofs(store);
-    this.web = new PlatformWeb(store, auth, control);
+    this.versions = new PlatformVersionInventory(store, control);
+    this.web = new PlatformWeb(store, auth, control, this.versions);
+    this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
   }
 
   private identity(target: Target, req: IncomingMessage): ProofIdentity {
@@ -173,7 +182,7 @@ export class PlatformApi {
     if (pathCheck(path) && method === proofRoutes[path][1] && header(req, 'x-platform-proof') !== undefined) {
       await this.proven(req, res, path); return;
     }
-    if (await this.web.handle(req, res, path)) return;
+    if (await this.releaseWeb.handle(req, res, path) || await this.web.handle(req, res, path)) return;
     if (pathCheck(path) && method === proofRoutes[path][1]) throw new PlatformHttpError('auth/invalid');
     throw new PlatformHttpError('resource/not-found');
   }
@@ -230,7 +239,21 @@ export class PlatformApi {
           const device = identity();
           const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
           requirePlatform(current && input.deviceId === device.issuer && input.publicKey === device.publicKey, 'auth/invalid');
-          return this.control.registerPhone(current.account.accountId, input);
+          const registration = this.control.registerPhone(current.account.accountId, input);
+          this.versions.bindPhoneRegistration(registration);
+          return registration;
+        })); return;
+      }
+      case PLATFORM_APP_VERSION_REPORT_PATH: {
+        const report = parsePlatformAppVersionReport(body);
+        requirePlatform(report);
+        jsonResponse(res, 200, consume(now => {
+          const device = identity();
+          const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
+          requirePlatform(current, 'auth/invalid');
+          const lastReportedAt = this.versions.recordApp({ accountId: current.account.accountId,
+            deviceId: device.issuer, keyFingerprint: device.keyFingerprint }, report, now);
+          return { lastReportedAt };
         })); return;
       }
       case '/api/v1/app/instances':
@@ -301,7 +324,12 @@ export class PlatformApi {
       case PLATFORM_BRIDGE_SESSION_REPORTS_PATH: {
         const report = parsePlatformSessionInventoryReport(body);
         requirePlatform(report);
-        const publish = consume(now => this.control.prepareSessionInventory(identity().issuer, report, now));
+        const publish = consume(now => {
+          const hostId = identity().issuer;
+          const accept = this.control.prepareSessionInventory(hostId, report, now);
+          this.versions.recordHostContact(hostId, now);
+          return accept;
+        });
         jsonResponse(res, 200, publish()); return;
       }
       case '/api/v1/bridge/registrations': {
@@ -313,25 +341,36 @@ export class PlatformApi {
         // An endpoint only has meaning for the domain the host declares; a lonely endpoint is a
         // malformed registration rather than a report that silently drops the domain.
         requirePlatform(input.endpoint === undefined || input.fixedOwnerDomainId !== undefined);
-        jsonResponse(res, 202, consume(() => {
+        const { registered, now } = consume(now => {
           const host = identity();
           requirePlatform(host.issuer === input.hostId && host.publicKey === input.publicKey, 'auth/invalid');
-          return this.control.registerHost(input);
-        })); return;
+          const registered = this.control.registerHost(input);
+          this.versions.recordHostRegistration(registered, now);
+          return { registered, now };
+        });
+        this.control.noteHostContact(registered.hostId, now);
+        jsonResponse(res, 202, registered); return;
       }
       case '/api/v1/bridge/control': {
         const input = exact(body, { afterCursor: integerCheck, reconcileOperationIds: (v): v is string[] => Array.isArray(v) && v.length <= 16 && v.every(operationIdCheck) && new Set(v).size === v.length,
           waitMs: (v): v is number => integerCheck(v) && v <= 25_000 });
-        const hostId = consume(() => identity().issuer);
+        const { hostId, now } = consume(now => {
+          const hostId = identity().issuer;
+          this.versions.recordHostContact(hostId, now);
+          return { hostId, now };
+        });
+        this.control.noteHostContact(hostId, now);
         const result = await this.poll(req, res, hostId, input.afterCursor, input.reconcileOperationIds, input.waitMs);
         if (!res.destroyed) jsonResponse(res, 200, result); return;
       }
       case '/api/v1/bridge/control-acks': {
-        const result = consume(now => {
+        const { hostId, now, result } = consume(now => {
           const hostId = identity().issuer;
-          const result = this.control.ack(hostId, body as ControlAck);
-          return this.controlResult(hostId, result, now);
+          const ack = this.control.ack(hostId, body as ControlAck);
+          this.versions.recordHostContact(hostId, now);
+          return { hostId, now, result: this.controlResult(hostId, ack, now) };
         });
+        this.control.noteHostContact(hostId, now);
         jsonResponse(res, 200, result); return;
       }
     }

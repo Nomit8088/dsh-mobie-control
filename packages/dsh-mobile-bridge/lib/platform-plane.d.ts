@@ -86,6 +86,7 @@ export declare class PlatformPlane {
     private endpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     private registered;
+    private refreshRegistration;
     private domain?;
     private claim?;
     private bindings;

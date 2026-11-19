@@ -31,7 +31,7 @@
 
 ## APK 分发服务
 
-Gateway 公开 HTTPS 默认 8443，只允许 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`；所有 WS upgrade 与旧业务 HTTP 路由返回 404。管理 HTTP 默认 `127.0.0.1:8444`、全部 Bearer，仅保留状态、审计与更新管理。业务设备准入、吊销和远端业务凭据均不由 Gateway 管理。
+默认分发进程的 HTTPS 只允许 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`；本机 Bearer 管理仅能读状态、审计与旧分发库存。旧分发写路由返回 410。平台进程经受信 HTTPS origin 提供 Cookie 会话，管理员写操作同时检查当前角色、Origin 和 CSRF。可选独立 HTTPS 分发监听器只公开健康和更新读取。业务入口在 Bridge，它重验当前平台授权和本机策略。
 
 首次加载旧 SQLite 时，新代码事务删除 hosts/devices/bindings/device_sessions/join_codes 和旧中继审计，保留 gateway_id、APK 发布清单原文/账本和更新审计，标记 distribution_schema=1。仅清理 dataDir 下 worker.credential 及其 .tmp 普通文件，不递归或跟随软链；保留 admin.token、gateway.cert/key 和 updates。升级前备份一致数据库与发布目录；该开发迁移不表示线上已执行。源码：[Server](../../packages/gateway/src/server.ts)、[数据库](../../packages/gateway/src/db.ts)、[更新管理](../../packages/gateway/src/update-admin.ts)。
 
@@ -122,8 +122,8 @@ ROM 向导只提供导航和实际系统读数，不推断无法查询的厂商�
 
 更新源独立保存 HTTPS origin 与 SPKI，可从唯一可确认的旧源仅提取公开 URL/pin，不迁移业务凭据；详见[迁移规则](compatibility.md#mobilev2-不兼容升级)。
 
-更新清单由发布者的离线 Ed25519 私钥签名，公钥编译进 App。Gateway 只持有校验公钥，执行 stage/activate 一致性检查后分发清单及 APK；App 再校验签名、版本、有效期、摘要及下载字节。Android 覆盖安装还受 APK 签名一致性和递增 versionCode 约束。
+更新清单由发布者的离线 Ed25519 私钥签名，公钥编译进 App。Gateway 只持有校验公钥，核对签名、有效期、文件名、版本和字节摘要，并检查 APK 的 ZIP 结构及 AndroidManifest.xml 条目。Android 构建工具和系统继续承担 APK 签名、二进制 manifest 及覆盖安装检查。匿名下载只从当前 live 目录描述符选择公开对象，撤回后不接收对应新下载。版本目录进程独占存储根和写入权限，核实异常按原操作 ID 及 live 摘要处理。
 
-源码：[更新协议](../../packages/mobile-protocol/src/update.ts)、[离线发布工具](../../tools/release/publish.mjs)、[网关管理](../../packages/gateway/src/update-admin.ts)、[App 更新逻辑](../../apps/mobile/src/update/logic.ts)。
+源码：[更新协议](../../packages/mobile-protocol/src/update.ts)、[离线发布工具](../../tools/release/publish.mjs)、[版本目录](../../packages/gateway/src/platform-release.ts)、[App 更新逻辑](../../apps/mobile/src/update/logic.ts)。
 
 当前设备/ROM 验收、推送和网络迁移状态统一见[现状与待办](feature-matrix.md)。

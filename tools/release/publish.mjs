@@ -294,7 +294,7 @@ export async function main(argv) {
 
   // Quiet by default when driven as a library (tests); explain when run as a CLI.
   const say = args.quiet ? () => {} : (line) => console.log(line);
-  say("published update manifest");
+  say("prepared offline update manifest");
   say("  manifest     : " + manifestPath);
   say("  artifact     : " + artifactName + (copied ? "  (copied into " + outDir + ")" : "  (not copied, --no-copy)"));
   say("  versionCode  : " + String(versionCode) + (badging ? "  (from aapt2)" : "  (explicit)"));
@@ -304,12 +304,10 @@ export async function main(argv) {
   say("  expires      : " + new Date(body.expiresAt).toISOString());
   say("  self-verify  : OK against the pinned release key");
   say("");
-  say("Next: upload BOTH files to the gateway publish dir, artifact FIRST (a manifest naming a");
-  say("      missing artifact makes every phone 404 on download):");
-  say("  1) " + join(outDir, artifactName));
-  say("  2) " + manifestPath);
-  say("  e.g. scp \"" + join(outDir, artifactName) + "\" \"" + manifestPath + "\" <gw>:/var/lib/dsh-gateway/updates/");
-  say("  (the manifest is read per request; no gateway restart is needed after a swap)");
+  say("Next: sign in to the Gateway Web console and create an App draft at /console/releases.");
+  say("  APK          : " + (copied ? join(outDir, artifactName) : apkPath));
+  say("  manifest     : " + manifestPath);
+  say("Upload both files to the draft, validate, then publish from the console.");
   return 0;
 }
 

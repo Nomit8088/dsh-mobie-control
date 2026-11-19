@@ -335,9 +335,9 @@ export class PlatformAuth {
                     patch = { status: operation.payload.status };
                     break;
             }
-            this.applyAccountPatch(actor, user, patch, now, desiredRevision);
-            this.store.db.prepare('INSERT INTO platform_control_operations (operation_id, host_id, body) VALUES (?, NULL, ?)')
-                .run(operationId, platformCanonicalJson(operation));
+            this.store.db.prepare(`INSERT INTO platform_control_operations (operation_id, host_id, body, delivery_tracking)
+        VALUES (?, NULL, ?, 1)`).run(operationId, platformCanonicalJson(operation));
+            this.applyAccountPatch(actor, user, patch, now, desiredRevision, operationId);
             this.store.audit(now, 'control.submit', operation.requestedBy, user.account_id, operationId);
             return operation;
         });
@@ -350,7 +350,7 @@ export class PlatformAuth {
             return this.applyAccountPatch(actor, user, patch, now);
         });
     }
-    applyAccountPatch(actor, user, patch, now, revision) {
+    applyAccountPatch(actor, user, patch, now, revision, parentOperationId) {
         const accountId = user.account_id;
         const role = patch.role ?? user.role;
         const displayName = patch.displayName ?? user.display_name;
@@ -373,8 +373,8 @@ export class PlatformAuth {
         if (policyChanged) {
             if (status === 'disabled')
                 this.invalidateCredentials(accountId, now);
-            this.revokeAll(accountId, now);
-            this.accountChanged(accountId, now);
+            this.revokeAll(accountId, now, parentOperationId);
+            this.accountChanged(accountId, now, parentOperationId);
         }
         this.store.audit(now, 'account.update', actor.account.accountId, accountId, JSON.stringify({ role, status }));
         return accountView(next);
@@ -537,17 +537,17 @@ export class PlatformAuth {
         const user = this.currentActor(actor, now);
         requirePlatform(user.role === 'admin' && actor.clientType === 'web', 'permission/denied');
     }
-    revokeSession(id, accountId, now) {
+    revokeSession(id, accountId, now, parentOperationId) {
         const result = this.store.db.prepare('UPDATE platform_login_sessions SET revoked_at = ? WHERE login_session_id = ? AND revoked_at IS NULL')
             .run(now, id);
         if (result.changes > 0)
-            this.revoke(id, accountId, now);
+            this.revoke(id, accountId, now, parentOperationId);
     }
-    revokeAll(accountId, now) {
+    revokeAll(accountId, now, parentOperationId) {
         const sessions = this.store.db.prepare(`SELECT login_session_id FROM platform_login_sessions
       WHERE account_id = ? AND revoked_at IS NULL AND absolute_expires_at > ?`).all(accountId, now);
         for (const session of sessions)
-            this.revokeSession(session.login_session_id, accountId, now);
+            this.revokeSession(session.login_session_id, accountId, now, parentOperationId);
     }
     retrySession(digest, now) {
         const retry = this.refreshRetries.get(digest);

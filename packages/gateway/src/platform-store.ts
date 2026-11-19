@@ -2,13 +2,15 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PLATFORM_CLOCK_TOLERANCE_MS, platformInteger } from '@dsh-mobile/protocol';
-import { FIXED_DOMAIN_SCHEMA } from './platform-control-schema.ts';
+import { CONTROL_DELIVERY_SCHEMA, FIXED_DOMAIN_SCHEMA } from './platform-control-schema.ts';
 import { AUTH_SCHEMA } from './platform-auth.ts';
 import { CONTROL_SCHEMA } from './platform-control.ts';
 import { PlatformHttpError, platformId, requirePlatform } from './platform-common.ts';
+import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
 import { inspectSqlite } from './sqlite-inspect.ts';
 
-const VERSION = 2;
+const VERSION = 4;
+const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
 const CORE_SCHEMA = `
@@ -63,17 +65,26 @@ export interface PlatformStoreOptions {
   fault?: (point: 'before-commit' | 'after-commit' | 'after-witness') => void;
 }
 
-function fixedTables(db: DatabaseSync): boolean {
-  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='platform_fixed_hosts'").get()
-    && !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='platform_fixed_claims'").get();
+function hasTables(db: DatabaseSync, names: readonly string[]): boolean {
+  const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+  return names.every(name => table.get(name) !== undefined);
 }
 
 function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
   const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
   const app = Number(db.prepare('PRAGMA application_id').get()?.application_id);
-  // Version 1 authorities predate the fixed-domain reservation and migrate when opened.
-  // Version 2 authorities must already carry both fixed-domain tables; anything newer is foreign.
-  if (app === id && (version === 1 || (version === VERSION && (id !== APPLICATION_ID || fixedTables(db))))) return 'ready';
+  if (app === id) {
+    if (version === 1 || (id === WITNESS_ID && version === WITNESS_VERSION)) return 'ready';
+    if (id === APPLICATION_ID && version >= 2 && version <= VERSION
+      && hasTables(db, ['platform_fixed_hosts', 'platform_fixed_claims'])
+      && (version === 2 || hasTables(db, ['platform_host_versions', 'platform_app_versions']))) {
+      if (version < 4) return 'ready';
+      const outbox = new Set(db.prepare('PRAGMA table_info(platform_control_outbox)').all().map(row => row.name));
+      const operations = db.prepare('PRAGMA table_info(platform_control_operations)').all();
+      if (['parent_operation_id', 'queued_at', 'ack_at'].every(name => outbox.has(name))
+        && operations.some(row => row.name === 'delivery_tracking')) return 'ready';
+    }
+  }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
   throw new Error('unsupported or foreign platform SQLite schema');
 }
@@ -161,7 +172,7 @@ export class PlatformStore {
         witness = { issuer: platformId('platform_'), generation: 0 };
         this.witness.exec(WITNESS_SCHEMA);
         this.witness.prepare('INSERT INTO platform_witness VALUES (1, ?, 0)').run(witness.issuer);
-        this.witness.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${WITNESS_ID}; COMMIT; BEGIN IMMEDIATE;`);
+        this.witness.exec(`PRAGMA user_version=${WITNESS_VERSION}; PRAGMA application_id=${WITNESS_ID}; COMMIT; BEGIN IMMEDIATE;`);
         witness = readWitness(this.witness);
       } else witness = readWitness(this.witness);
       // Verify under the witness lock before a writer can open or initialize either database.
@@ -173,15 +184,16 @@ export class PlatformStore {
       if (checkSchema(db, APPLICATION_ID) === 'empty') {
         const now = Math.trunc(this.clock.wall());
         requirePlatform(platformInteger(now), 'auth/time-untrusted');
-        db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA);
+        db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA + CONTROL_DELIVERY_SCHEMA);
         db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
         db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
       }
       const meta = readMeta(db);
       this.checkWitness(meta, witness);
-      if (Number(db.prepare('PRAGMA user_version').get()?.user_version) === 1) {
-        db.exec(FIXED_DOMAIN_SCHEMA + 'PRAGMA user_version=2');
-      }
+      const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+      if (version === 1) db.exec(FIXED_DOMAIN_SCHEMA);
+      if (version < 3) db.exec(PLATFORM_VERSION_SCHEMA);
+      if (version < 4) db.exec(CONTROL_DELIVERY_SCHEMA + `PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);
       db.exec('COMMIT');
@@ -249,6 +261,10 @@ export class PlatformStore {
     }
   }
 
+  trustedNow(): number {
+    return this.current ?? this.sample(readMeta(this.db).trusted_now);
+  }
+
   audit(now: number, event: string, actor: string, subject: string | null, detail?: string): void {
     this.db.prepare('INSERT INTO platform_audit(at,event,actor,subject,detail) VALUES(?,?,?,?,?)')
       .run(now, event, actor, subject, detail ?? null);
@@ -279,7 +295,7 @@ export class PlatformStore {
     return inspectSqlite(path, 'unsupported or foreign platform SQLite schema', db => {
       checkSchema(db, APPLICATION_ID);
       return {
-        schema: VERSION, meta: readMeta(db),
+        schema: Number(db.prepare('PRAGMA user_version').get()?.user_version), meta: readMeta(db),
         audit: auditLimit > 0 ? db.prepare('SELECT id,at,event,actor,subject,detail FROM platform_audit ORDER BY id DESC LIMIT ?').all(auditLimit) : [],
       };
     });

@@ -1,0 +1,68 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { type PlatformStore } from './platform-store.ts';
+import { type PlatformRelease, type ReleaseAuthorize, type ReleaseFeed, type ReleaseOperation, type ReleaseUploadKind } from './platform-release-contract.ts';
+import { type ApkSignatureConfig, type ApkSignatureVerifier } from './platform-apk-signature.ts';
+export { PlatformReleaseError } from './platform-release-contract.ts';
+export type { PlatformRelease, ReleaseArtifact, ReleaseDraftInput, ReleaseFeed, ReleaseOperation, ReleaseOperationInput, ReleaseProduct } from './platform-release-contract.ts';
+type FaultPoint = 'after-prepared' | 'after-candidate' | 'after-materialized' | 'before-switch' | 'before-replace' | 'after-switch' | 'after-activated' | 'before-reconcile' | 'after-reconciled';
+export type PlatformReleaseOptions = {
+    fault?: (point: FaultPoint, operation: ReleaseOperation) => void;
+    apkSignature?: ApkSignatureConfig;
+    verifyApkSignature?: ApkSignatureVerifier;
+};
+/** One release authority per filesystem root, recovered before the HTTP listener is opened. */
+export declare class PlatformReleaseCatalog {
+    private readonly store;
+    private readonly options;
+    private readonly files;
+    private readonly key;
+    private readonly apkSignature;
+    private readonly downloads;
+    private closed;
+    constructor(store: PlatformStore, root: string, updatePublicKey?: string | null, options?: PlatformReleaseOptions);
+    recover(): void;
+    close(): void;
+    private verifyLegacyUpdateTrust;
+    private verifyLegacyCandidate;
+    private verifyLegacyManifest;
+    list(): {
+        releases: PlatformRelease[];
+        operations: ReleaseOperation[];
+        feeds: ReleaseFeed[];
+    };
+    getRelease(releaseId: string): PlatformRelease;
+    getOperation(operationId: string): ReleaseOperation;
+    createDraft(input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
+    registerArtifact(releaseId: string, input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
+    upload(releaseId: string, kind: ReleaseUploadKind, req: IncomingMessage, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease>;
+    discardStagedUpload(releaseId: string, target: string, expectedRevision: number, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
+    validate(releaseId: string, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease>;
+    private verifyAppManifest;
+    private recordApkAdmission;
+    private apkAdmissionMatches;
+    operate(input: unknown, actor: string, authorize: ReleaseAuthorize): ReleaseOperation;
+    handlePublic(req: IncomingMessage, res: ServerResponse, pathname: string): boolean;
+    private write;
+    private ensureOpen;
+    private release;
+    private draft;
+    private artifacts;
+    private releaseView;
+    private insertArtifact;
+    private addArtifact;
+    private feed;
+    private operation;
+    private pending;
+    private candidate;
+    private prepare;
+    private badObject;
+    private ensureObjects;
+    private advance;
+    private fault;
+    private step;
+    private freeze;
+    private fail;
+    private finish;
+    private finalize;
+    private resolvePublicFile;
+}

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS,
+  PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS,
   PLATFORM_SHARE_AUTHORIZATIONS_PATH, platformCanonicalJson, platformShareTargetBytes, platformSigningBytes,
 } from '@dsh-mobile/protocol';
 import { loadOrCreateAdminToken } from '../src/credentials.ts';
@@ -58,6 +58,26 @@ function request(port, path, { method = 'GET', headers = {}, body } = {}) {
 function post(call, path, payload, headers = {}) {
   return call(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
     body: platformCanonicalJson(payload) });
+}
+
+function postForm(call, path, headers, fields, overrides = {}) {
+  return call(path, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded', ...overrides },
+    body: new URLSearchParams({ csrf: headers['X-CSRF-Token'], ...fields }).toString() });
+}
+
+function expectHtml(response, status = 200) {
+  assert.equal(response.status, status, response.text);
+  assert.match(response.headers['content-type'], /^text\/html\b/);
+  assert.equal(response.headers['cache-control'], 'no-store');
+  return response.text;
+}
+
+function controlForm(html, type) {
+  const variant = [...html.matchAll(/<form method="post" action="\/admin\/control">([\s\S]*?)<\/form>/g)]
+    .find(([, fields]) => fields.includes(`name="type" value="${type}"`));
+  assert.ok(variant, `missing ${type} form`);
+  return Object.fromEntries([...variant[1].matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)]
+    .map(([, key, value]) => [key, value]));
 }
 
 function expectJson(response, status) {
@@ -169,8 +189,8 @@ async function prepareProof(call, { path, body, identity, key, token, method = '
   return { send, challenge };
 }
 
-function prepareAppLogin(call, key) {
-  return prepareProof(call, { path: '/api/v1/auth/login', body: { clientType: 'app', username, password },
+function prepareAppLogin(call, key, loginUsername = username) {
+  return prepareProof(call, { path: '/api/v1/auth/login', body: { clientType: 'app', username: loginUsername, password },
     identity: { deviceId, publicKey: key.raw }, key });
 }
 
@@ -189,7 +209,7 @@ test('Web auth requires an exact Serve Host, Origin and session CSRF and audits 
   await activate(call, admin.token);
   const credentials = { clientType: 'web', username, password };
   expectError(await post(call, '/api/v1/auth/login', credentials, { ...preauth, Host: `${host}:443`, 'X-Forwarded-Host': host }), 403, 'permission/denied');
-  for (const invalidOrigin of [undefined, `http://${host}`, `${origin}/`]) {
+  for (const invalidOrigin of [undefined, 'null', `http://${host}`, `${origin}/`]) {
     const headers = { ...preauth, 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': host };
     if (invalidOrigin === undefined) delete headers.Origin;
     else headers.Origin = invalidOrigin;
@@ -206,6 +226,7 @@ test('Web auth requires an exact Serve Host, Origin and session CSRF and audits 
   const consolePage = await call('/', { headers: { Cookie: web.headers.Cookie } });
   assert.equal(consolePage.status, 200);
   assert.match(consolePage.headers['content-type'], /^text\/html\b/);
+  assert.equal(consolePage.headers['referrer-policy'], 'same-origin');
   assert.match(consolePage.text, /Fixture Admin/);
 
   const path = '/api/v1/admin/users';
@@ -225,6 +246,30 @@ test('Web auth requires an exact Serve Host, Origin and session CSRF and audits 
   const user = await webLogin(call, input.username);
   assert.equal(user.principal.account.accountId, invited.account.accountId);
   expectError(await post(call, path, { ...input, username: 'other.user', operationId: operationId() }, user.headers), 403, 'permission/denied');
+  const overview = expectHtml(await call('/console', { headers: web.headers }));
+  for (const route of ['users', 'devices', 'instances', 'operations', 'audit', 'releases', 'versions']) assert.ok(overview.includes(`href="/console/${route}"`));
+  const personal = expectHtml(await call('/me', { headers: user.headers }));
+  assert.ok(personal.includes(user.principal.loginSessionId));
+  assert.ok(personal.includes('href="/me/versions"'));
+  assert.doesNotMatch(personal, /Fixture Admin|\/admin\/control|href="\/console/);
+  assert.match(expectHtml(await call('/console/users', { headers: user.headers }), 403), /permission\/denied/);
+  assert.match(expectHtml(await call(`/console/audit/${admin.account.accountId}`, { headers: user.headers }), 403), /permission\/denied/);
+
+  const accountDetail = expectHtml(await call(`/console/users/${admin.account.accountId}`, { headers: web.headers }));
+  const demote = { ...controlForm(accountDetail, 'user.role.set'), role: 'user' };
+  assert.match(expectHtml(await postForm(call, '/admin/control', web.headers, demote, { Origin: `${origin}/` }), 403), /permission\/denied/);
+  assert.match(expectHtml(await postForm(call, '/admin/control', web.headers, { ...demote, csrf: preauth['X-CSRF-Token'] }), 403), /permission\/denied/);
+  const spoofed = expectHtml(await postForm(call, '/admin/control', web.headers, { ...demote, actor: invited.account.accountId }), 400);
+  assert.match(spoofed, /request\/invalid/);
+  const protectedAdmin = expectHtml(await postForm(call, '/admin/control', web.headers, demote), 409);
+  assert.match(protectedAdmin, /account\/last-admin/);
+  const search = await postForm(call, '/console/audit', web.headers, { subject: demote.operationId });
+  assert.equal(search.status, 303);
+  assert.equal(search.headers.location, `/console/audit/${demote.operationId}`);
+  const rejectedAudit = expectHtml(await call(search.headers.location, { headers: web.headers }));
+  assert.match(rejectedAudit, /control\.rejected/);
+  assert.ok(rejectedAudit.includes(admin.account.accountId));
+  assert.ok(!rejectedAudit.includes(invited.token));
   const mutations = env.audit().filter(row => row.event === 'account.create');
   assert.deepEqual(mutations.map(({ actor, subject }) => [actor, subject]), [[admin.account.accountId, invited.account.accountId]]);
 
@@ -359,6 +404,61 @@ test('without a verified host capability, Gateway records initial exclusive as b
   const result = expectJson(await poll.send(), 200);
   assert.equal(result.controlCursor, 0);
   assert.deepEqual(result.deliveries, []);
+});
+
+test('trust rebuild rejects prior authority state while preserving local project and session bytes', async t => {
+  const before = await setup(t);
+  const project = join(before.dir, 'host', 'project');
+  const sessions = join(before.dir, 'host', 'sessions');
+  mkdirSync(project, { recursive: true });
+  mkdirSync(sessions, { recursive: true });
+  const localFiles = [[join(project, 'work.txt'), 'local project bytes\r\n'],
+    [join(sessions, 'session.v4.jsonl'), '{"local":"session bytes"}\n']];
+  for (const [file, bytes] of localFiles) writeFileSync(file, bytes);
+
+  const bridge = identityKey();
+  const phone = identityKey();
+  const hostBody = { hostId, publicKey: bridge.raw, displayName: 'Re-registered test host', description: '',
+    osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' };
+  const registerHost = call => prepareProof(call, { path: '/api/v1/bridge/registrations', key: bridge,
+    identity: { hostId, publicKey: bridge.raw }, body: hostBody });
+  const registerPhone = (call, token) => prepareProof(call, { path: '/api/v1/registrations/phones', key: phone,
+    token, identity: { deviceId }, body: { deviceId, publicKey: phone.raw } });
+  const phoneLogin = async call => expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
+  await activate(before.call, before.bootstrap().token);
+  const originalAdmin = await webLogin(before.call);
+  const originalApp = await phoneLogin(before.call);
+  const originalHostRegistration = await registerHost(before.call);
+  assert.equal(expectJson(await originalHostRegistration.send(), 202).approval, 'pending');
+  const approval = { operationId: operationId(), type: 'instance.approval.set', expectedRevision: 0,
+    payload: { hostId, approved: true } };
+  const controlPath = '/api/v1/admin/control-operations';
+  assert.equal(expectJson(await post(before.call, controlPath, approval, originalAdmin.headers), 200).status, 'applied');
+  const originalPhone = expectJson(await (await registerPhone(before.call, originalApp.accessToken)).send(), 202);
+  const originalTrust = expectJson(await before.call('/api/v1/trust/keys'), 200).keyset;
+
+  const rebuilt = await setup(t);
+  const rebuiltTrust = expectJson(await rebuilt.call('/api/v1/trust/keys'), 200).keyset;
+  assert.notEqual(rebuiltTrust.issuer, originalTrust.issuer);
+  assert.notEqual(rebuiltTrust.kid, originalTrust.kid);
+  expectError(await rebuilt.call('/api/v1/me', { headers: originalAdmin.headers }), 401, 'auth/invalid');
+  expectError(await post(rebuilt.call, '/api/v1/auth/challenges', { path: '/api/v1/registrations/phones',
+    bodyDigest: digest(platformCanonicalJson({ deviceId, publicKey: phone.raw })), deviceId, hostId: null,
+    registrationId: null, publicKey: null }, bearer(originalApp.accessToken)), 401, 'auth/invalid');
+  await activate(rebuilt.call, rebuilt.bootstrap().token);
+  const rebuiltAdmin = await webLogin(rebuilt.call);
+  assert.notEqual(rebuiltAdmin.principal.account.accountId, originalAdmin.principal.account.accountId);
+  assert.deepEqual(expectJson(await rebuilt.call('/api/v1/admin/instances', { headers: rebuiltAdmin.headers }), 200), []);
+  assert.deepEqual(rebuilt.readDb('SELECT operation_id FROM platform_control_operations'), []);
+  assert.equal(expectJson(await (await registerHost(rebuilt.call)).send(), 202).approval, 'pending');
+  const rebuiltApp = await phoneLogin(rebuilt.call);
+  const rebuiltPhone = expectJson(await (await registerPhone(rebuilt.call, rebuiltApp.accessToken)).send(), 202);
+  assert.equal(rebuiltPhone.approval, 'pending');
+  assert.notEqual(rebuiltPhone.registrationId, originalPhone.registrationId);
+  const [hostState] = expectJson(await rebuilt.call('/api/v1/admin/instances', { headers: rebuiltAdmin.headers }), 200);
+  assert.equal(hostState.exclusiveOwnerAccountId, null);
+  assert.equal(hostState.appliedRevision, 0);
+  for (const [file, bytes] of localFiles) assert.deepEqual(readFileSync(file), Buffer.from(bytes));
 });
 
 test('approved fixture host applies signed control and a phone lease and receives a signed login revocation', async t => {
@@ -544,13 +644,20 @@ test('approved fixture host applies signed control and a phone lease and receive
   expectError(await (await leaseProof(other.accessToken)).send(), 409, 'instance/mode-blocked');
 });
 
-test('shared fixture signs exact online share metadata and freezes only reported unassigned ACL assignments', async t => {
+test('shared fixtures sign exact online share metadata, freeze ACL assignments and expose partial account restriction', async t => {
   const bridge = identityKey();
+  const secondBridge = identityKey();
+  const secondHostId = `h_${'3'.repeat(32)}`;
   const pin = { hostId, publicKey: bridge.raw };
-  const evidence = { ...pin, signature: sign(null, platformControlFixtureBytes(pin), bridge.privateKey).toString('base64url') };
+  const secondPin = { hostId: secondHostId, publicKey: secondBridge.raw };
+  const pins = [pin, secondPin];
+  const signedFixture = (entry, key) => ({ ...entry,
+    signature: sign(null, platformControlFixtureBytes(entry), key.privateKey).toString('base64url'),
+  });
+  const evidence = [signedFixture(pin, bridge), signedFixture(secondPin, secondBridge)];
   const start = Date.now();
   let elapsed = 0;
-  const env = await setup(t, verifyPlatformControlFixtures([pin], [evidence]), {
+  const env = await setup(t, verifyPlatformControlFixtures(pins, evidence), {
     wall: () => start + elapsed, monotonic: () => elapsed,
   });
   const { call } = env;
@@ -558,7 +665,7 @@ test('shared fixture signs exact online share metadata and freezes only reported
   const web = await webLogin(call);
   const accountId = web.principal.account.accountId;
   const invited = expectJson(await post(call, '/api/v1/admin/users', {
-    username: 'fixture.receiver', displayName: 'Fixture Receiver', role: 'user', operationId: operationId(),
+    username: 'fixture.receiver', displayName: 'Fixture Admin', role: 'user', operationId: operationId(),
   }, web.headers), 201);
   const targetId = invited.account.accountId;
   await activate(call, invited.token);
@@ -570,35 +677,79 @@ test('shared fixture signs exact online share metadata and freezes only reported
   const submit = (type, payload, expectedRevision, id = operationId()) => post(call, '/api/v1/admin/control-operations', {
     type, payload, expectedRevision, operationId: id,
   }, web.headers);
-  let cursor = 0;
-  const controlPoll = async (reconcileOperationIds = []) => expectJson(await (await prepareProof(call, {
-    method: 'GET', path: '/api/v1/bridge/control', key: bridge, identity: { hostId },
-    body: { afterCursor: cursor, waitMs: 0, reconcileOperationIds },
+  const cursors = new Map();
+  const bridgeKeys = new Map([[hostId, bridge], [secondHostId, secondBridge]]);
+  const controlPoll = async (reconcileOperationIds = [], id = hostId) => expectJson(await (await prepareProof(call, {
+    method: 'GET', path: '/api/v1/bridge/control', key: bridgeKeys.get(id), identity: { hostId: id },
+    body: { afterCursor: cursors.get(id) ?? 0, waitMs: 0, reconcileOperationIds },
   })).send(), 200);
-  const ack = async delivery => {
+  const ack = async (delivery, id = hostId) => {
     const result = { operationId: delivery.operationId, controlCursor: delivery.cursor, status: 'applied',
       resultRevision: delivery.desiredRevision, error: null };
-    const response = await (await prepareProof(call, { path: '/api/v1/bridge/control-acks', key: bridge, identity: { hostId },
-      body: { ...result, resultDigest: controlAckResultDigest(hostId, delivery, result) } })).send();
-    cursor = delivery.cursor;
+    const response = await (await prepareProof(call, { path: '/api/v1/bridge/control-acks', key: bridgeKeys.get(id), identity: { hostId: id },
+      body: { ...result, resultDigest: controlAckResultDigest(id, delivery, result) } })).send();
+    cursors.set(id, delivery.cursor);
     return expectJson(response, 200);
   };
   const apply = async (type, payload, expectedRevision) => {
     const operation = expectJson(await submit(type, payload, expectedRevision), 202);
-    const [delivery] = (await controlPoll()).deliveries;
+    const [delivery] = (await controlPoll([], payload.hostId)).deliveries;
     assert.equal(delivery.operationId, operation.operationId);
-    assert.deepEqual((await ack(delivery)).delivery.snapshot, delivery.snapshot);
+    assert.deepEqual((await ack(delivery, payload.hostId)).delivery.snapshot, delivery.snapshot);
     return delivery;
   };
-  expectJson(await submit('instance.approval.set', { hostId, approved: true }, 0), 200);
+  const instancePage = `/console/instances/${hostId}`;
+  const versionsPage = async () => expectHtml(await call('/console/versions', { headers: web.headers }));
+  const initialOverview = expectHtml(await call('/console', { headers: web.headers }));
+  assert.ok(initialOverview.includes(`href="${instancePage}"`));
+  const initialDetail = expectHtml(await call(instancePage, { headers: web.headers }));
+  const approve = controlForm(initialDetail, 'instance.approval.set');
+  const hostReview = await postForm(call, '/admin/control', web.headers, { ...approve, approval: 'yes' });
+  assert.equal(hostReview.status, 303);
+  assert.equal(hostReview.headers.location, `/console/operations/${approve.operationId}`);
+  assert.match(expectHtml(await call(hostReview.headers.location, { headers: web.headers })), /Recorded at Gateway/);
   await apply('instance.mode.set', { hostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
   const phone = identityKey();
   const login = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
   const { registrationId } = expectJson(await (await prepareProof(call, { path: '/api/v1/registrations/phones',
     key: phone, token: login.accessToken, identity: { deviceId }, body: { deviceId, publicKey: phone.raw } })).send(), 202);
-  expectJson(await submit('registration.approval.set', { registrationId, approved: true }, 0), 200);
+  const peerPhone = identityKey();
+  const peerLogin = expectJson(await (await prepareAppLogin(call, peerPhone, 'fixture.receiver')).send(), 200);
+  const { registrationId: peerRegistrationId } = expectJson(await (await prepareProof(call, { path: '/api/v1/registrations/phones',
+    key: peerPhone, token: peerLogin.accessToken, identity: { deviceId }, body: { deviceId, publicKey: peerPhone.raw } })).send(), 202);
+  assert.notEqual(peerRegistrationId, registrationId);
+  const reportAppVersion = (key, token, versionName, versionCode) => prepareProof(call, {
+    path: PLATFORM_APP_VERSION_REPORT_PATH, key, token, identity: { deviceId }, body: { versionName, versionCode },
+  });
+  expectJson(await (await reportAppVersion(phone, login.accessToken, '2.1.0', 210)).send(), 200);
+  expectJson(await (await reportAppVersion(peerPhone, peerLogin.accessToken, '2.2.0', 220)).send(), 200);
+  const reportedOverview = expectHtml(await call('/console', { headers: web.headers }));
+  assert.match(reportedOverview, /App 2\.1\.0 · build 210 · 1/);
+  assert.match(reportedOverview, /App 2\.2\.0 · build 220 · 1/);
+  const devicePage = expectHtml(await call(`/console/devices/${registrationId}`, { headers: web.headers }));
+  assert.match(devicePage, /Reported App version<\/dt><dd>2\.1\.0 · build 210/);
+  assert.doesNotMatch(devicePage, /2\.2\.0 · build 220/);
+  assert.ok(devicePage.includes(phone.fingerprint));
+  assert.ok(devicePage.includes(peerPhone.fingerprint));
+  assert.ok(devicePage.includes(`/console/devices/${peerRegistrationId}`));
+  assert.ok(devicePage.includes(`/console/users/${targetId}`));
+  assert.match(devicePage, /Other registrations for this device ID/);
+  assert.doesNotMatch(devicePage, /Key fingerprint changed for this account/);
+  const phoneReview = await postForm(call, '/admin/control', web.headers, { ...controlForm(devicePage, 'registration.approval.set'), approval: 'yes' });
+  assert.equal(phoneReview.status, 303);
   await apply('instance.member.set', { hostId, accountId, status: 'enabled' }, 2);
   await apply('instance.phone-grant.set', { hostId, accountId, registrationId, deviceId, status: 'enabled' }, 3);
+  const ownPhone = expectHtml(await call('/me', { headers: web.headers }));
+  assert.ok(ownPhone.includes(registrationId));
+  assert.match(ownPhone, /policy authorization current/);
+  const otherAccount = expectHtml(await call('/me', { headers: recipient.headers }));
+  assert.ok(otherAccount.includes(peerRegistrationId));
+  assert.ok(otherAccount.includes(peerPhone.fingerprint));
+  assert.match(otherAccount, /Reported App version<\/dt><dd>2\.2\.0 · build 220/);
+  assert.doesNotMatch(otherAccount, /2\.1\.0 · build 210/);
+  assert.ok(!otherAccount.includes(registrationId));
+  assert.ok(!otherAccount.includes(phone.fingerprint));
+  assert.ok(!otherAccount.includes(hostId));
   const bindingPoll = await controlPoll();
   assert.deepEqual(bindingPoll.phoneBindings.map(({ accountId, registrationId, deviceId, publicKey }) =>
     ({ accountId, registrationId, deviceId, publicKey })), [{ accountId, registrationId, deviceId, publicKey: phone.raw }]);
@@ -655,26 +806,92 @@ test('shared fixture signs exact online share metadata and freezes only reported
   expectError(await assign('session-unknown', 3), 409, 'revision/conflict');
   expectError(await assign('session-unassigned', 4), 409, 'revision/conflict');
   expectError(await assign('session-unassigned', undefined), 400, 'request/invalid');
-  const assignment = expectJson(await assign('session-unassigned', 3), 202);
+  const freshPage = expectHtml(await call(instancePage, { headers: web.headers }));
+  assert.match(freshPage, /Fresh signed inventory/);
+  assert.match(freshPage, /session-unassigned[\s\S]*workspace-opaque[\s\S]*session-unknown/);
+  assert.doesNotMatch(freshPage, /never-upload-content|session-owned-in-bridge/);
+  const assignment = controlForm(freshPage, 'session.owner.assign');
+  assert.equal(assignment.sessionId, 'session-unassigned');
+  assert.equal(assignment.aclRevision, '3');
+  assert.equal(assignment.expectedRevision, '5');
+  assert.equal((freshPage.match(/name="type" value="session.owner.assign"/g) ?? []).length, 1);
+  const conflict = expectHtml(await postForm(call, '/admin/control', web.headers, { ...assignment, accountId: targetId, aclRevision: '4' }), 409);
+  assert.match(conflict, /revision\/conflict/);
+  assert.ok(conflict.includes(`${instancePage}#first-assignment`));
+  const request = await postForm(call, '/admin/control', web.headers, { ...assignment, accountId: targetId });
+  assert.equal(request.status, 303);
+  const resultPath = `/console/operations/${assignment.operationId}`;
+  assert.equal(request.headers.location, resultPath);
+  const awaiting = expectHtml(await call(resultPath, { headers: web.headers }));
+  assert.match(awaiting, /Pending sync/);
+  assert.doesNotMatch(awaiting, /<dt>Result digest<\/dt>/);
+  const accountAudit = expectHtml(await call(`/console/audit/${targetId}`, { headers: web.headers }));
+  assert.ok(accountAudit.includes(resultPath));
   const [firstDelivery] = (await controlPoll()).deliveries;
   assert.equal(firstDelivery.operationId, assignment.operationId);
-  assert.equal(firstDelivery.snapshot.payload.policyRevision, assignment.desiredRevision);
+  assert.equal(firstDelivery.snapshot.payload.policyRevision, Number(assignment.expectedRevision) + 1);
   assert.equal(firstDelivery.snapshot.payload.mode, 'shared');
   assert.equal(firstDelivery.operation.payload.expectedAclRevision, 3);
   assert.equal(expectJson(await call(listing, { headers: web.headers }), 200).fresh, false);
   await env.restart();
+  const unobserved = expectHtml(await call(instancePage, { headers: web.headers }));
+  assert.match(unobserved, /Unobserved since Gateway start/);
+  assert.match(unobserved, /Awaiting a signed inventory report since Gateway start/);
+  const restartedVersions = await versionsPage();
+  assert.match(restartedVersions, /No contact since Gateway start/);
+  assert.doesNotMatch(restartedVersions, /Host online|Host offline/);
+  assert.doesNotMatch(unobserved, /Request first assignment/);
+  assert.match(expectHtml(await call(resultPath, { headers: web.headers })), /Awaiting verification/);
   assert.deepEqual(expectJson(await (await shareProof(share)).send(), 200), { receipt });
   const [retriedDelivery] = (await controlPoll()).deliveries;
   assert.deepEqual(retriedDelivery, firstDelivery);
-  assert.deepEqual((await ack(retriedDelivery)).delivery, firstDelivery);
+  const unknown = { operationId: retriedDelivery.operationId, controlCursor: retriedDelivery.cursor, status: 'unknown',
+    resultRevision: null, error: null };
+  const unknownDigest = controlAckResultDigest(hostId, retriedDelivery, unknown);
+  expectJson(await (await prepareProof(call, { path: '/api/v1/bridge/control-acks', key: bridge, identity: { hostId },
+    body: { ...unknown, resultDigest: unknownDigest } })).send(), 200);
+  cursors.set(hostId, retriedDelivery.cursor);
+  const uncertain = expectHtml(await call(resultPath, { headers: web.headers }));
+  assert.match(uncertain, /Awaiting verification/);
+  assert.match(uncertain, /ACK status<\/dt><dd><code>unknown<\/code>/);
+  assert.ok(uncertain.includes(unknownDigest));
+  const [reconciliation] = (await controlPoll([assignment.operationId])).reconciliation;
+  assert.deepEqual(reconciliation.delivery, retriedDelivery);
+  const confirmed = await ack(reconciliation.delivery);
+  assert.deepEqual(confirmed.delivery, firstDelivery);
+  const resolved = expectHtml(await call(resultPath, { headers: web.headers }));
+  assert.match(resolved, /Exact Bridge ACK/);
+  assert.ok(resolved.includes(confirmed.ack.resultDigest));
+  assert.match(resolved, /Check the original operation ID/);
+  const lookup = await postForm(call, '/console/operations', web.headers, { operationId: assignment.operationId });
+  assert.equal(lookup.status, 303);
+  assert.equal(lookup.headers.location, resultPath);
+  const auditPage = expectHtml(await call(`/console/audit/${assignment.operationId}`, { headers: web.headers }));
+  assert.match(auditPage, /control\.submit/);
+  assert.match(auditPage, /control\.ack/);
+  assert.match(auditPage, /Bridge applied/);
   assert.deepEqual((await controlPoll([assignment.operationId])).reconciliation[0].delivery, firstDelivery);
   assert.deepEqual(expectJson(await call(listing, { headers: web.headers }), 200), { hostId, policyRevision: null,
     observedAt: null, fresh: false, sessions: [] });
   const newInventory = { policyRevision: 6, sessions: [{ ...inventory.sessions[0], sessionId: 'session-still-unassigned' }] };
+  elapsed += 59_000;
   const freshReport = expectJson(await (await report(newInventory)).send(), 200);
-  elapsed += 60_000;
+  elapsed += 59_999;
+  assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /Online · recent signed contact/);
+  const recentlyOnline = await versionsPage();
+  assert.match(recentlyOnline, /Host online/);
+  assert.ok(recentlyOnline.includes(new Date(freshReport.observedAt).toISOString()));
+  elapsed += 1;
   assert.deepEqual(expectJson(await call(listing, { headers: web.headers }), 200), { hostId, policyRevision: 6,
     observedAt: freshReport.observedAt, fresh: false, sessions: [] });
+  const stalePage = expectHtml(await call(instancePage, { headers: web.headers }));
+  assert.match(stalePage, /Offline · no recent signed contact/);
+  assert.match(stalePage, /Inventory is stale/);
+  assert.doesNotMatch(stalePage, /Request first assignment|session-still-unassigned/);
+  assert.match(await versionsPage(), /Host offline/);
+  elapsed += 30_000;
+  assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /Offline · no recent signed contact/);
+  assert.match(await versionsPage(), /Host offline/);
   expectError(await submit('session.owner.assign', { hostId, sessionId: newInventory.sessions[0].sessionId,
     ownerAccountId: targetId, expectedAclRevision: 3 }, 6), 409, 'revision/conflict');
   expectError(await (await shareProof(share)).send(), 401, 'auth/expired');
@@ -685,11 +902,328 @@ test('shared fixture signs exact online share metadata and freezes only reported
   const [restrictionDelivery] = (await controlPoll()).deliveries;
   assert.equal(restrictionDelivery.operationId, grantRestriction.operationId);
   await ack(restrictionDelivery);
+  const historical = expectHtml(await call(resultPath, { headers: web.headers }));
+  assert.match(historical, /Operation result revision<\/dt><dd><code>6<\/code>/);
+  assert.match(historical, /Current instance applied revision<\/dt><dd><code>7<\/code>/);
+  assert.ok(historical.includes(confirmed.ack.resultDigest));
+
+  const conflictInventory = { ...newInventory, policyRevision: 7 };
+  expectJson(await (await report(conflictInventory)).send(), 200);
+  const conflictForm = controlForm(expectHtml(await call(instancePage, { headers: web.headers })), 'session.owner.assign');
+  const secondRequest = await postForm(call, '/admin/control', web.headers, { ...conflictForm, accountId: targetId });
+  assert.equal(secondRequest.status, 303);
+  const [raceDelivery] = (await controlPoll()).deliveries;
+  assert.equal(raceDelivery.operationId, conflictForm.operationId);
+  const blocked = { operationId: raceDelivery.operationId, controlCursor: raceDelivery.cursor, status: 'blocked',
+    resultRevision: null, error: 'revision/conflict' };
+  const blockedDigest = controlAckResultDigest(hostId, raceDelivery, blocked);
+  expectJson(await (await prepareProof(call, { path: '/api/v1/bridge/control-acks', key: bridge, identity: { hostId },
+    body: { ...blocked, resultDigest: blockedDigest } })).send(), 200);
+  const blockedPage = expectHtml(await call(secondRequest.headers.location, { headers: web.headers }));
+  assert.match(blockedPage, /Blocked/);
+  assert.match(blockedPage, /revision\/conflict/);
+  assert.ok(blockedPage.includes(blockedDigest));
+  assert.ok(blockedPage.includes(`${instancePage}#first-assignment`));
   const logout = await prepareProof(call, { path: '/api/v1/auth/logout', key: phone, token: login.accessToken,
     identity: { deviceId }, body: { clientType: 'app' } });
   expectJson(await logout.send(), 200);
   expectError(await (await shareProof(share)).send(), 401, 'auth/invalid');
+
+  const peerPath = `/console/devices/${peerRegistrationId}`;
+  const revokePeer = controlForm(expectHtml(await call(peerPath, { headers: web.headers })), 'registration.status.set');
+  const revokedPeer = await postForm(call, '/admin/control', web.headers, { ...revokePeer, status: 'revoked' });
+  assert.equal(revokedPeer.status, 303);
+  const replacement = identityKey();
+  const replacementLogin = expectJson(await (await prepareAppLogin(call, replacement, 'fixture.receiver')).send(), 200);
+  const { registrationId: replacementId } = expectJson(await (await prepareProof(call, { path: '/api/v1/registrations/phones',
+    key: replacement, token: replacementLogin.accessToken, identity: { deviceId }, body: { deviceId, publicKey: replacement.raw } })).send(), 202);
+  const replacementPage = expectHtml(await call(`/console/devices/${replacementId}`, { headers: web.headers }));
+  assert.match(replacementPage, /Key fingerprint changed for this account/);
+  assert.ok(replacementPage.includes(peerPhone.fingerprint));
+  assert.ok(replacementPage.includes(replacement.fingerprint));
+  assert.ok(replacementPage.includes(peerPath));
+
+  expectJson(await (await prepareProof(call, { path: '/api/v1/bridge/registrations', key: secondBridge, identity: secondPin,
+    body: { ...secondPin, displayName: 'Second shared fixture', description: 'Isolated', osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' } })).send(), 202);
+  expectJson(await submit('instance.approval.set', { hostId: secondHostId, approved: true }, 0), 200);
+  await apply('instance.mode.set', { hostId: secondHostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
+  const secondMembership = await apply('instance.member.set', { hostId: secondHostId, accountId: targetId, status: 'enabled' }, 2);
+  assert.ok(secondMembership.snapshot.payload.members.some(member => member.accountId === targetId && member.status === 'enabled'));
+  const userDetail = expectHtml(await call(`/console/users/${targetId}`, { headers: web.headers }));
+  assert.ok(userDetail.includes(`/console/instances/${hostId}`));
+  assert.ok(userDetail.includes(`/console/instances/${secondHostId}`));
+  const disable = controlForm(userDetail, 'user.status.set');
+  const disableRequest = await postForm(call, '/admin/control', web.headers, { ...disable, status: 'disabled' });
+  const disableResult = `/console/operations/${disable.operationId}`;
+  assert.equal(disableRequest.status, 303);
+  assert.equal(disableRequest.headers.location, disableResult);
+  expectError(await call('/api/v1/me', { headers: recipient.headers }), 401, 'auth/invalid');
+  const disablePending = expectHtml(await call(disableResult, { headers: web.headers }));
+  assert.match(disablePending, /Recorded at Gateway/);
+  assert.match(disablePending, /Gateway lease issuance<\/dt><dd>Stopped for this target at/);
+  assert.match(disablePending, /Policy projection/);
+  assert.match(disablePending, /Pending sync/);
+  assert.doesNotMatch(disablePending, /<dt>Result digest<\/dt>/);
+  const [priorLogoutDelivery] = (await controlPoll()).deliveries;
+  assert.equal(priorLogoutDelivery.kind, 'login-revocation');
+  const priorLogoutResult = await ack(priorLogoutDelivery);
+  const stillPending = expectHtml(await call(disableResult, { headers: web.headers }));
+  assert.match(stillPending, /Pending sync/);
+  assert.ok(!stillPending.includes(priorLogoutResult.ack.resultDigest));
+  const [accountPolicyDelivery] = (await controlPoll()).deliveries;
+  assert.equal(accountPolicyDelivery.kind, 'policy');
+  assert.notEqual(accountPolicyDelivery.operationId, disable.operationId);
+  assert.ok(disablePending.includes(accountPolicyDelivery.operationId));
+  const accountPolicyResult = await ack(accountPolicyDelivery);
+  const [secondPolicy] = (await controlPoll([], secondHostId)).deliveries;
+  assert.equal(secondPolicy.kind, 'policy');
+  assert.notEqual(secondPolicy.operationId, disable.operationId);
+  assert.notEqual(secondPolicy.operationId, accountPolicyDelivery.operationId);
+  assert.ok(disablePending.includes(secondPolicy.operationId));
+  const deliveryCard = (page, id) => {
+    const card = page.match(new RegExp(`<article><h3>Delivery ${id}</h3>[\\s\\S]*?</article>`))?.[0];
+    assert.ok(card, `missing card for ${id}`);
+    return card;
+  };
+  const disableConfirmed = expectHtml(await call(disableResult, { headers: web.headers }));
+  const confirmedCard = deliveryCard(disableConfirmed, accountPolicyDelivery.operationId);
+  assert.match(confirmedCard, new RegExp(hostId));
+  assert.match(confirmedCard, /Effective confirmed at Gateway/);
+  assert.ok(confirmedCard.includes(accountPolicyResult.ack.resultDigest));
+  assert.ok(confirmedCard.includes(`<dt>Result revision</dt><dd><code>${accountPolicyResult.ack.resultRevision}</code>`));
+  const pendingCard = deliveryCard(disableConfirmed, secondPolicy.operationId);
+  assert.match(pendingCard, new RegExp(secondHostId));
+  assert.match(pendingCard, /Pending sync/);
+  assert.ok(pendingCard.includes(`<dt>Current instance desired revision</dt><dd><code>${secondPolicy.desiredRevision}</code>`));
+  assert.ok(pendingCard.includes(`<dt>Current instance applied revision</dt><dd><code>${secondMembership.desiredRevision}</code>`));
+  assert.doesNotMatch(pendingCard, /Exact Bridge ACK|Effective confirmed at Gateway/);
+  assert.match(expectHtml(await call('/console', { headers: web.headers })), new RegExp(disable.operationId));
+  elapsed += 60_000;
+  const offline = deliveryCard(expectHtml(await call(disableResult, { headers: web.headers })), secondPolicy.operationId);
+  assert.match(offline, /Offline · no recent signed contact/);
+  assert.match(offline, /Awaiting verification/);
+  assert.doesNotMatch(offline, /Exact Bridge ACK|Effective confirmed at Gateway/);
+  const disableAudit = expectHtml(await call(`/console/audit/${disable.operationId}`, { headers: web.headers }));
+  assert.ok(disableAudit.includes(accountPolicyDelivery.operationId));
+  assert.match(disableAudit, /control\.ack/);
+  assert.match(disableAudit, /Bridge applied/);
+
   await env.restart(null);
   expectError(await (await shareProof(share)).send(), 409, 'instance/mode-blocked');
   expectError(await (await report({ ...inventory, sessions: [] })).send(), 409, 'instance/mode-blocked');
+});
+
+test('E-01 and E-02: signed dual-host logout evidence and cross-account phone audit survive restart', async t => {
+  const hosts = [hostId, `h_${'3'.repeat(32)}`].map(hostId => {
+    const key = identityKey();
+    const pin = { hostId, publicKey: key.raw };
+    const evidence = { ...pin, signature: sign(null, platformControlFixtureBytes(pin), key.privateKey).toString('base64url') };
+    return { hostId, key, pin, evidence, cursor: 0, revision: 0 };
+  });
+  const start = Date.now();
+  let elapsed = 0;
+  const env = await setup(t, verifyPlatformControlFixtures(hosts.map(host => host.pin), hosts.map(host => host.evidence)), {
+    wall: () => start + elapsed, monotonic: () => elapsed,
+  });
+  const { call } = env;
+  const clockTime = () => new Date(start + elapsed).toISOString();
+  await activate(call, env.bootstrap().token);
+  const admin = await webLogin(call);
+  const adminId = admin.principal.account.accountId;
+  const loginUsername = 'fixture.phone-owner';
+  const invited = expectJson(await post(call, '/api/v1/admin/users', {
+    username: loginUsername, displayName: 'Fixture phone owner', role: 'user', operationId: operationId(),
+  }, admin.headers), 201);
+  await activate(call, invited.token);
+  const owner = await webLogin(call, loginUsername);
+  const accountId = owner.principal.account.accountId;
+  const phone = identityKey();
+  const appLogin = async () => expectJson(await (await prepareAppLogin(call, phone, loginUsername)).send(), 200);
+  const login = await appLogin();
+  const survivor = await appLogin();
+  assert.notEqual(login.principal.loginSessionId, survivor.principal.loginSessionId);
+  const { registrationId } = expectJson(await (await prepareProof(call, { path: '/api/v1/registrations/phones',
+    key: phone, token: login.accessToken, identity: { deviceId }, body: { deviceId, publicKey: phone.raw } })).send(), 202);
+
+  const hostRequest = (host, path, body, method) => prepareProof(call, {
+    path, body, method, key: host.key, identity: { hostId: host.hostId },
+  });
+  const poll = async host => {
+    const response = expectJson(await (await hostRequest(host, '/api/v1/bridge/control', {
+      afterCursor: host.cursor, waitMs: 0, reconcileOperationIds: [],
+    }, 'GET')).send(), 200);
+    assert.equal(response.deliveries.length, 1);
+    return response.deliveries[0];
+  };
+  const ack = async (host, delivery, status = 'applied') => {
+    const result = { operationId: delivery.operationId, controlCursor: delivery.cursor, status,
+      resultRevision: status === 'applied' ? delivery.desiredRevision : null, error: null };
+    const resultDigest = controlAckResultDigest(host.hostId, delivery, result);
+    const { ack: recorded } = expectJson(await (await hostRequest(host, '/api/v1/bridge/control-acks', { ...result, resultDigest })).send(), 200);
+    assert.deepEqual(recorded, { ...result, resultDigest });
+    host.cursor = Math.max(host.cursor, delivery.cursor);
+    host.revision = Math.max(host.revision, delivery.desiredRevision);
+    return { delivery, resultDigest, at: clockTime(), status };
+  };
+  const submit = async (host, type, payload, status = 202) => expectJson(await post(call, '/api/v1/admin/control-operations', {
+    type, payload: { hostId: host.hostId, ...payload }, expectedRevision: host.revision, operationId: operationId(),
+  }, admin.headers), status);
+  const apply = async (host, type, payload) => {
+    const operation = await submit(host, type, payload);
+    const delivery = await poll(host);
+    assert.equal(delivery.operationId, operation.operationId);
+    return ack(host, delivery);
+  };
+  for (const host of hosts) {
+    expectJson(await (await prepareProof(call, { path: '/api/v1/bridge/registrations', key: host.key, identity: host.pin,
+      body: { ...host.pin, displayName: 'Audit fixture host', description: 'Isolated', osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' },
+    })).send(), 202);
+    host.revision = (await submit(host, 'instance.approval.set', { approved: true }, 200)).desiredRevision;
+    await apply(host, 'instance.mode.set', { mode: 'shared', exclusiveOwnerAccountId: null });
+    await apply(host, 'instance.member.set', { accountId, status: 'enabled' });
+    await apply(host, 'instance.phone-grant.set', { accountId, registrationId, deviceId, status: 'disabled' });
+  }
+  const assertSigned = (envelope, purpose) => {
+    assert.equal(envelope.purpose, purpose);
+    assert.ok(verify(null, platformSigningBytes(envelope), env.signing.publicKey, Buffer.from(envelope.signature, 'base64url')));
+    return envelope.payload;
+  };
+  const getPage = async path => expectHtml(await call(path, { headers: admin.headers }));
+  const reviewPhone = async (type, fields) => {
+    const form = controlForm(await getPage(`/console/devices/${registrationId}`), type);
+    const response = await postForm(call, '/admin/control', admin.headers, { ...form, ...fields });
+    assert.equal(response.status, 303, response.text);
+    assert.equal(response.headers.location, `/console/operations/${form.operationId}`);
+    const results = [];
+    for (const host of hosts) {
+      elapsed += 100;
+      const delivery = await poll(host);
+      assert.equal(delivery.kind, 'policy');
+      const snapshot = assertSigned(delivery.snapshot, 'host-policy');
+      assert.equal(snapshot.hostId, host.hostId);
+      assert.equal(snapshot.policyRevision, delivery.desiredRevision);
+      results.push(await ack(host, delivery));
+    }
+    return { operationId: form.operationId, results };
+  };
+  const approved = await reviewPhone('registration.approval.set', { approval: 'yes' });
+  for (const host of hosts) await apply(host, 'instance.phone-grant.set', { accountId, registrationId, deviceId, status: 'enabled' });
+  const leaseProof = (host, app) => prepareProof(call, { path: '/api/v1/business-leases', key: phone, token: app.accessToken,
+    identity: { deviceId, hostId: host.hostId, registrationId }, body: { hostId: host.hostId, registrationId } });
+  const lease = async (host, app) => assertSigned(expectJson(await (await leaseProof(host, app)).send(), 200), 'business-lease');
+  const leases = [];
+  for (const host of hosts) leases.push(await lease(host, login));
+  const survivorLease = await lease(hosts[0], survivor);
+  assert.equal(survivorLease.loginSessionId, survivor.principal.loginSessionId);
+  const preLogoutLeaseProof = await leaseProof(hosts[0], login);
+  elapsed += 100;
+  const logoutAt = clockTime();
+  const logout = await prepareProof(call, { path: '/api/v1/auth/logout', key: phone, token: login.accessToken,
+    identity: { deviceId }, body: { clientType: 'app' } });
+  assert.deepEqual(expectJson(await logout.send(), 200), { revoked: true });
+  expectError(await preLogoutLeaseProof.send(), 401, 'auth/invalid');
+  const logoutAcks = [];
+  for (const [index, host] of hosts.entries()) {
+    elapsed += 100;
+    const delivery = await poll(host);
+    assert.equal(delivery.kind, 'login-revocation');
+    const revoked = assertSigned(delivery.revocation, 'login-revocation');
+    assert.equal(revoked.operationId, delivery.operationId);
+    assert.equal(revoked.loginSessionId, login.principal.loginSessionId);
+    assert.equal(revoked.hostId, host.hostId);
+    assert.equal(revoked.accountId, accountId);
+    assert.equal(revoked.maxIssuedLeaseExpiresAt, leases[index].expiresAt);
+    logoutAcks.push(await ack(host, delivery, index === 0 ? 'applied' : 'unknown'));
+  }
+  assert.notEqual(logoutAcks[0].delivery.operationId, logoutAcks[1].delivery.operationId);
+  t.diagnostic(`App logout deliveries: ${logoutAcks.map(result =>
+    `${result.delivery.operationId} ${result.status} ${result.resultDigest}`).join(', ')}`);
+  elapsed += 100;
+  const unrelated = await apply(hosts[1], 'instance.member.set', { accountId: adminId, status: 'disabled' });
+  assert.ok(unrelated.delivery.desiredRevision > logoutAcks[1].delivery.desiredRevision);
+  const auditEvents = async id => [...(await getPage(`/console/audit/${id}`)).matchAll(/<li>([^\n]*?<code>control\.[^\n]*?)<\/li>/g)]
+    .map(match => match[1]);
+  const field = (label, value) => `<dt>${label}</dt><dd><code>${value}</code>`;
+  const time = value => `<time datetime="${value}">${value}</time>`;
+  const assertLogoutEvidence = async () => {
+    for (const source of logoutAcks) {
+      const id = source.delivery.operationId;
+      const resultPath = `/console/operations/${id}`;
+      const detail = await getPage(resultPath);
+      assert.ok(detail.includes(field('Original delivery ID', id)));
+      assert.ok(detail.includes(time(logoutAt)));
+      assert.ok(!detail.includes(login.principal.loginSessionId));
+      assert.ok(!detail.includes(unrelated.resultDigest));
+      for (const [index, result] of logoutAcks.entries()) {
+        const { delivery, status, resultDigest, at } = result;
+        const card = detail.match(new RegExp(`<article><h3>Delivery ${delivery.operationId}</h3>[\\s\\S]*?</article>`))?.[0];
+        assert.ok(card, `missing delivery ${delivery.operationId} on ${resultPath}`);
+        assert.ok(card.includes(hosts[index].hostId));
+        assert.ok(card.includes(field('Delivery target revision', delivery.desiredRevision)));
+        assert.ok(card.includes(field('Delivery base applied revision', delivery.baseAppliedRevision)));
+        assert.ok(card.includes(field('ACK status', status)));
+        assert.ok(card.includes(field('Result digest', resultDigest)));
+        if (status === 'applied') {
+          assert.ok(card.includes(field('Result revision', delivery.desiredRevision)));
+          assert.ok(card.includes(`<dt>Effective confirmed at Gateway</dt><dd>${time(at)}`));
+        } else {
+          assert.ok(card.includes(`<dt>Provisional ACK recorded at</dt><dd>${time(at)}`));
+          assert.doesNotMatch(card, /Effective confirmed at Gateway/);
+        }
+      }
+      const events = await auditEvents(id);
+      assert.ok(events.some(event => event.includes('control.login-revocation') && event.includes(`href="${resultPath}"`)));
+      const exact = events.find(event => event.includes(`Bridge ${source.status}`));
+      assert.ok(exact.includes(source.resultDigest) && exact.includes(time(source.at)) && exact.includes(`href="${resultPath}"`));
+      assert.ok(!events.some(event => event.includes(unrelated.resultDigest)));
+    }
+  };
+  await assertLogoutEvidence();
+  await env.restart();
+  await assertLogoutEvidence();
+  assert.equal((await call(`/console/operations/${logoutAcks[0].delivery.operationId}`, { headers: owner.headers })).status, 403);
+  assert.equal((await call(`/console/audit/${accountId}`, { headers: owner.headers })).status, 403);
+  assert.equal((await lease(hosts[0], survivor)).loginSessionId, survivor.principal.loginSessionId);
+
+  // A late exact confirmation can replace the provisional result for that same delivery only.
+  elapsed += 100;
+  const late = await ack(hosts[1], logoutAcks[1].delivery);
+  const priorEvents = await auditEvents(late.delivery.operationId);
+  assert.ok(priorEvents.some(event => event.includes('Bridge unknown') && !event.includes(late.resultDigest)));
+  assert.ok(priorEvents.some(event => event.includes('Bridge applied') && event.includes(late.resultDigest) && event.includes(time(late.at))));
+
+  const beforeRevoke = await leaseProof(hosts[0], survivor);
+  const revoked = await reviewPhone('registration.status.set', { status: 'revoked' });
+  expectError(await beforeRevoke.send(), 403, 'device/not-approved');
+  await env.restart();
+  logoutAcks[1] = late;
+  await assertLogoutEvidence();
+  for (const [id, hostIndex] of [[accountId], [adminId], ...hosts.map((host, index) => [host.hostId, index]),
+    [approved.operationId], [revoked.operationId]]) {
+    const events = await auditEvents(id);
+    for (const review of [approved, revoked]) {
+      if ([approved.operationId, revoked.operationId].includes(id) && id !== review.operationId) {
+        assert.ok(!events.some(event => event.includes(review.operationId)));
+        continue;
+      }
+      const linked = events.filter(event => event.includes(`href="/console/operations/${review.operationId}"`));
+      assert.equal(linked.length, hostIndex === undefined ? 3 : 2);
+      const submitEvent = linked.find(event => event.includes('control.submit'));
+      assert.ok(submitEvent.includes(`actor <code>${adminId}</code>`));
+      assert.ok(submitEvent.includes(`affected account <code>${accountId}</code>`));
+      for (const [index, { delivery, resultDigest, at }] of review.results.entries()) {
+        const ackEvent = linked.find(event => event.includes(delivery.operationId));
+        if (hostIndex !== undefined && hostIndex !== index) {
+          assert.equal(ackEvent, undefined);
+          continue;
+        }
+        assert.ok(ackEvent.includes(`actor <code>${hosts[index].hostId}</code>`));
+        assert.ok(ackEvent.includes(`affected account <code>${accountId}</code>`));
+        assert.ok(ackEvent.includes(resultDigest) && ackEvent.includes(time(at)));
+      }
+      for (const value of [phone.raw, phone.fingerprint, registrationId, deviceId, login.accessToken, survivor.refreshToken]) {
+        assert.ok(!linked.some(event => event.includes(value)), 'control audit rows must contain only review metadata');
+      }
+    }
+  }
 });

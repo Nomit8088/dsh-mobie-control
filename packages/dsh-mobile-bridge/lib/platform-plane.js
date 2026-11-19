@@ -151,6 +151,7 @@ export class PlatformPlane {
     endpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     registered = false;
+    refreshRegistration = false;
     domain;
     claim;
     bindings = new Map();
@@ -326,6 +327,7 @@ export class PlatformPlane {
     /** Load durable state and, on first boot, bootstrap trust from the origin. */
     async start(options = {}) {
         this.healthy = false;
+        this.refreshRegistration = options.registerHost !== false;
         await this.observeCatalog().catch(() => undefined);
         this.trust.load();
         this.claim = this.domain?.read();
@@ -339,7 +341,7 @@ export class PlatformPlane {
             await this.bootstrapKeyset();
         }
         await this.refreshTime().catch(() => undefined);
-        if (options.registerHost !== false) {
+        if (this.refreshRegistration) {
             await this.registerHost().catch(() => undefined);
         }
         this.healthy = true;
@@ -648,6 +650,10 @@ export class PlatformPlane {
             await this.track(() => this.observeCatalog().catch(() => undefined));
             await this.track(() => this.refreshKeyset().catch(() => undefined));
             await this.track(() => this.refreshTime().catch(() => undefined));
+            // Repeat the existing signed registration so a running host can repopulate inventory
+            // after a Gateway upgrade or a transient failure during startup.
+            if (!this.stopped && this.refreshRegistration)
+                await this.track(() => this.registerHost().catch(() => undefined));
         }
         finally {
             this.refreshing = false;

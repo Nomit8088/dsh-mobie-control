@@ -1,5 +1,5 @@
 [Unit]
-Description=DSH Mobile self-hosted Gateway (Node.js + SQLite)
+Description=DSH Mobile legacy read-only APK snapshot (Node.js + SQLite)
 Documentation=file:///opt/dsh-mobie-control/deploy/README.md
 After=network-online.target
 Wants=network-online.target
@@ -17,12 +17,11 @@ RestartSec=3
 # Data directory MUST be mode 0700. It holds secrets:
 #   gateway.sqlite, gateway.cert, gateway.key, admin.token and update artifacts
 # Token/key files are 0600. Do not make this directory world-readable.
-# WorkingDirectory is the gateway package so Node can resolve ./src/*.ts imports.
+# Rebuild the Gateway and protocol lib directories before installing this unit.
 WorkingDirectory=/opt/dsh-mobie-control/packages/gateway
 Environment=NODE_ENV=production
-# Node >= 22.18 required (type stripping for .ts). Reference host: Node 22.23.1.
-# Replace <SETME> with the public IPv4 that phones and bridges will pin/SAN.
-ExecStart=/usr/bin/node /opt/dsh-mobie-control/packages/gateway/src/cli.ts start --port 8443 --data-dir /var/lib/dsh-gateway --public-ip <SETME>
+# Replace <SETME> with the public IPv4 for the APK download certificate SAN.
+ExecStart=/usr/bin/node /opt/dsh-mobie-control/packages/gateway/lib/cli.js start --port 8443 --data-dir /var/lib/dsh-gateway --public-ip <SETME>
 
 # Public listener is 8443. Admin HTTP binds 127.0.0.1:8444 inside this process
 # (loopback + mandatory bearer) and must never be published.

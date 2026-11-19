@@ -133,6 +133,11 @@ export function jsonResponse(res, status, body) {
     res.end(wire);
 }
 export function htmlResponse(res, status, body) {
-    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+    // A same-origin form POST needs its real Origin. Chromium can send Origin: null
+    // when the document's referrer policy is no-referrer.
+    res.writeHead(status, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Referrer-Policy': 'same-origin',
+    });
     res.end(body);
 }

@@ -42,26 +42,16 @@ export interface UpdatesAdminOptions {
     db: GatewayDb;
     /**
      * base64url Ed25519 release public key used to verify manifests. `undefined`
-     * (not supplied) uses the key the app pins, so the two cannot drift. `null` or
-     * `""` means "this gateway cannot verify" and fails activation closed — spelled
-     * out because treating an explicit null as "use the default" would silently
-     * enable verification the caller asked to omit.
+     * (not supplied) uses the key the app pins. `null` or `""` reports that
+     * verification is unavailable.
      */
     publicKey?: string | null;
-    /**
-     * Test seam. Production always uses the public route's own limit, so a file the
-     * uploader accepts is a file the downloader is willing to serve.
-     */
-    maxArtifactBytes?: number;
 }
 export declare class UpdatesAdmin {
     private readonly updatesDir;
     private readonly db;
-    private readonly maxArtifactBytes;
     private readonly publicKeyRaw;
     private readonly fingerprint;
-    /** Serializes mutations; see `exclusive()`. */
-    private chain;
     constructor(options: UpdatesAdminOptions);
     /**
      * Returns true when this handler owns the response. Authentication already
@@ -85,38 +75,6 @@ export declare class UpdatesAdmin {
      * common preflight call absurdly expensive.
      */
     private artifactDetail;
-    /**
-     * Upload an APK artifact. The body is the raw APK; it is streamed to a hidden
-     * temp name and only renamed into place once it is complete and hashed.
-     */
-    private stage;
-    /**
-     * Make a manifest live. The body must be the exact bytes the phone will be
-     * served, because activation publishes them verbatim.
-     *
-     * Check order is deliberate: structure (400) -> artifact presence and agreement
-     * with the signed claims (409) -> authenticity/freshness/version (409). The last
-     * step is the phone's own verifier, so the gateway cannot invent a policy the
-     * phone does not share.
-     */
-    private activate;
-    /**
-     * Withdraw the live manifest. This is the only remedy that exists for a bad
-     * build: Android will not install a lower versionCode, and a phone's rule is
-     * strictly-greater, so "rolling back" to an older manifest makes the feed a
-     * no-op for everyone rather than a downgrade. Withdrawing at least stops new
-     * downloads.
-     */
-    private deactivate;
-    /** Delete a published artifact that no live manifest refers to. */
-    private remove;
-    /**
-     * Serialize mutations. The gateway is a single process, so an in-process promise
-     * chain is a complete lock; there is deliberately no cross-process lock because
-     * the only other writer is an operator replacing files out of band, which no lock
-     * could see anyway (documented as a limitation).
-     */
-    private exclusive;
     /** The `manifest` file, read without ever re-serializing it. */
     private readLiveManifest;
     /**
@@ -125,13 +83,8 @@ export declare class UpdatesAdmin {
      * depends on the asking phone), so the base is 0.
      */
     private verifyBody;
-    private liveVersionCode;
     /** `fileUrl` -> flat artifact name, or null when it is not a servable path. */
     private artifactNameOf;
-    private readBody;
-    private readJsonBody;
-    /** Write-then-rename, so readers only ever see a complete file. */
-    private writeAtomic;
     private json;
     private fail;
     /**

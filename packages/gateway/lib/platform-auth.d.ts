@@ -58,7 +58,7 @@ export declare class PlatformAuth {
     private readonly store;
     private readonly revoke;
     private readonly accountChanged;
-    constructor(store: PlatformStore, revoke: (loginSessionId: string, accountId: string, now: number) => void, accountChanged: (accountId: string, now: number) => void);
+    constructor(store: PlatformStore, revoke: (loginSessionId: string, accountId: string, now: number, parentOperationId?: string) => void, accountChanged: (accountId: string, now: number, parentOperationId?: string) => void);
     bootstrap(username: string, displayName?: string): CredentialIssue;
     localRecovery(username: string): CredentialIssue;
     createAccount(actor: PlatformPrincipal, input: AccountCreate): CredentialIssue;

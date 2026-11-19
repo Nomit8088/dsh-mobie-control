@@ -7,7 +7,7 @@ import test from 'node:test';
 import { parseControlOperation, platformCanonicalJson } from '@dsh-mobile/protocol';
 import { PlatformAuth } from '../src/platform-auth.ts';
 import { platformId } from '../src/platform-common.ts';
-import { consoleCredential, consoleHome, consoleLogin } from '../src/platform-console.ts';
+import { consoleCredential, consoleLogin, consoleUsers } from '../src/platform-console.ts';
 import { PlatformStore } from '../src/platform-store.ts';
 
 const minute = 60_000;
@@ -152,7 +152,8 @@ test('user operations share a global ledger, compare account revisions, and chec
   const other = intent('registration.approval.set', { registrationId: platformId('reg_'), approved: true }, 0);
   assert.throws(() => auth.submitUserOperation(admin, other), hasCode('request/invalid'));
   const prior = { ...applied, ...other, desiredRevision: 1, resultRevision: 1 };
-  store.transaction(() => db.prepare('INSERT INTO platform_control_operations VALUES (?, NULL, ?)').run(other.operationId, platformCanonicalJson(prior)));
+  store.transaction(() => db.prepare('INSERT INTO platform_control_operations (operation_id, host_id, body) VALUES (?, NULL, ?)')
+    .run(other.operationId, platformCanonicalJson(prior)));
   assert.throws(() => auth.submitUserOperation(admin, { ...profile, operationId: other.operationId }), hasCode('operation/conflict'));
 
   const member = auth.createAccount(admin, { username: 'member.op', displayName: 'Member', role: 'user', requestId: 'create' });
@@ -296,10 +297,10 @@ test('attempt limits count rejected authentication and HTML escapes user content
   const login = await activeAdmin(auth);
   const displayName = '"><img src=x onerror=alert(1)>';
   const issue = auth.createAccount(login.principal, { username: 'member.one', displayName, role: 'user', requestId: 'create-1' });
-  const html = consoleHome({ principal: login.principal, accounts: [issue.account], issue, csrf: '"<csrf>', message: '<Done>' });
+  const html = consoleUsers({ principal: login.principal, csrf: '"<csrf>' }, [issue.account], issue);
   assert.ok(html.includes('&quot;&gt;&lt;img src=x onerror=alert(1)&gt;'));
   assert.ok(html.includes('&quot;&lt;csrf&gt;'));
-  assert.ok(html.includes('&lt;Done&gt;'));
+  assert.ok(consoleLogin('csrf', '<Done>').includes('&lt;Done&gt;'));
   assert.ok(html.includes(`<code>${issue.token}</code>`));
   assert.equal(html.includes(`href="${issue.token}`), false);
   assert.equal(html.includes('<script'), false);

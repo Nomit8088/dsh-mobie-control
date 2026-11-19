@@ -155,7 +155,7 @@ export function prepareRelease(root, name, { ref = "HEAD" } = {}) {
       "The tag command below is manual; this tool never creates commits/tags, pushes or deploys.",
     ],
     tagCommand: `git tag -a ${state.tag} ${commit} -m "${state.tag}"`,
-    ...(name === "app" ? { apkCheck: "Inspect the rebuilt APK versionName/versionCode with aapt2 before using the existing publish.mjs and upload.mjs tools." } : {}),
+    ...(name === "app" ? { apkCheck: "Inspect the rebuilt APK versionName/versionCode with aapt2 before using the offline publish.mjs signer and the Gateway Web release console." } : {}),
   };
 }
 

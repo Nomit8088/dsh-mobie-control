@@ -15,7 +15,8 @@ import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { generateEd25519Identity } from "@dsh-mobile/protocol";
+import { generateEd25519Identity, platformSigningBytes } from "@dsh-mobile/protocol";
+import { createHash } from "node:crypto";
 import { PlatformPlane } from "../src/platform-plane.ts";
 import { platformBusinessEndpointReport } from "../src/bridge.ts";
 import { verifyEd25519 } from "../src/platform-http.ts";
@@ -133,6 +134,39 @@ test("registration omits the fixed-owner domain fields until the business endpoi
   assert.equal(Object.hasOwn(body, "fixedOwnerDomainId"), false);
   assert.equal(Object.hasOwn(body, "endpoint"), false);
   assert.equal(body.hostId, HOST_ID);
+});
+
+test("refresh retries the existing signed version registration after startup failure", async (t) => {
+  const { plane, transport } = await makePlane({ withProvider: false });
+  t.after(() => plane.stop());
+  plane.bootstrapKeyset = async () => {};
+  plane.refreshKeyset = async () => {};
+  plane.refreshTime = async () => {};
+  const send = transport.send;
+  const registrations = [];
+  transport.send = async (request) => {
+    if (request.path === "/api/v1/auth/challenges") {
+      const { bodyDigest } = JSON.parse(request.body);
+      return { status: 201, headers: {}, text: "", json: () => ({ ...CHALLENGE, bodyDigest }) };
+    }
+    if (request.path === CHALLENGE.path) {
+      registrations.push(request);
+      if (registrations.length === 1) return { status: 503, headers: {}, text: "offline" };
+    }
+    return send(request);
+  };
+  await plane.start();
+  assert.equal(registrations.length, 1);
+  await plane.refreshOnce();
+  assert.equal(registrations.length, 2);
+  const { body, headers } = registrations[1];
+  const { publicKey } = JSON.parse(Buffer.from(headers["X-Platform-Identity"], "base64url"));
+  const { signature, ...unsigned } = JSON.parse(Buffer.from(headers["X-Platform-Proof"], "base64url"));
+  assert.equal(verifyEd25519(Buffer.from(publicKey, "base64url"), platformSigningBytes(unsigned), Buffer.from(signature, "base64url")), true);
+  assert.equal(unsigned.payload.challenge.bodyDigest, createHash("sha256").update(body).digest("hex"));
+  assert.deepEqual(JSON.parse(body), JSON.parse(registrations[0].body));
+  assert.equal(JSON.parse(body).dshVersion, "test");
+  assert.equal(JSON.parse(body).bridgeVersion, "test");
 });
 
 test("a late business endpoint re-registers with the fixed-owner domain and a standard-base64 pin", async () => {

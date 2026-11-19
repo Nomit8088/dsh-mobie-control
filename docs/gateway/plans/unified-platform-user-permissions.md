@@ -48,7 +48,9 @@
 
 #### 关键模块的细节设计(表结构说明/数据字典等)
 
-##### 1. 当前能力与缺口
+##### 1. 设计基线的能力与缺口
+
+下表记录立项和阶段 B 交接时的基线。各阶段的实际交付见[影响范围与进度](#影响范围)。
 
 | 位置 | 已有能力 | 本设计的增量 |
 | --- | --- | --- |
@@ -396,7 +398,7 @@ applyPolicy(command):
 
 所有新帧、类型、错误、签名域和能力位先落在 mobile-protocol，再改 Gateway、bridge 和 App。阶段 A 冻结 `account/context/v2`、`platform/lease/v1`、`session/access/v1` 的必需能力集合及独立平台租约/策略契约，见[工程契约](unified-platform-user-permissions/phase-a-contracts.md)；消费者协商接线仍待 B/C，v1 不放宽解析偷偷兼容共享。`authEpoch` 组合与 v1 数值语义分开版本化。
 
-阶段 B 在独立进程提供中心 API 和最小 Web 管理入口，以上游 loopback HTTP 和显式 Tailnet HTTPS origin 隔离于默认 APK 分发服务。真实 Serve 与 App 平台通道由 A-04 验收。手机业务流量仍经 Tailnet 直连 bridge。旧 token 写管理入口的切换属于阶段 E，平台 Web 写操作按实际账号授权和审计。
+阶段 B 在独立进程提供中心 API 和最小 Web 管理入口，以上游 loopback HTTP 和显式 Tailnet HTTPS origin 隔离于默认 APK 分发服务。真实 Serve 与 App 平台通道由 A-04 验收。手机业务流量仍经 Tailnet 直连 bridge。阶段 E 在当前代码关闭旧 token 的发布写入口。平台 Web 写操作按当前会话授权并记录审计。既有部署按[网关运维](../operations.md)退出旧写者并切换独立分发域。
 
 #### 其他
 
@@ -442,7 +444,7 @@ applyPolicy(command):
 | App | 平台独立客户端与账号设备登记、授权引导、单账号切换及账号数据隔离、共享管理、失权退役、通知/缓存清理、版本提示 | TS/store/transport/native/Headless 分层；安全存储/原生行为需要新 APK 和真机验收 |
 | 运行环境 | HTTPS、持久卷/密钥、备份与时钟、Tailnet 连接、控制面出站可达性 | 不自动重启现有服务；真实部署和升级另行授权执行 |
 
-阶段 A 已交付共享协议、测试和隔离探针。阶段 B 已交付并复核 Gateway 中心控制面。阶段 C 已交付独享消费端的隔离实现。首次固定 owner 实例级独享按用户确认的验收拆分推进：本轮补充生产 provider 装配（默认关闭）、原历史 catalog 核对、协作写者准入、本机提交恢复矩阵，以及整域认领、checkpoint、手机绑定供给、App 中心派生 binding 与跨产品集成探针（隔离验证）。实测原根仍有独立写者、独立恢复域高水位未接生产、真实设备链路未获准，A-04/C20 与工作项 20 仍待验。逐项状态见[阶段 C 实施证据](unified-platform-user-permissions/phase-c-evidence.md)。阶段 D 工作项 21–29 已交付隔离实现。首次独立复核未通过，D-01～D-13 的实施整改待独立复验，原判定及逐项记录见[阶段 D 独立复核](unified-platform-user-permissions/phase-d-review.md)。共享会话和显式双向转换的生产准入保持阻断。复跑、覆盖范围与开放项见[阶段 D 实施证据](unified-platform-user-permissions/phase-d-evidence.md)。阶段 E 待实施。
+阶段 A 已交付共享协议、测试和隔离探针。阶段 B 已交付并复核 Gateway 中心控制面。阶段 C 已交付独享消费端的隔离实现。首次固定 owner 实例级独享按用户确认的验收拆分推进：本轮补充生产 provider 装配（默认关闭）、原历史 catalog 核对、协作写者准入、本机提交恢复矩阵，以及整域认领、checkpoint、手机绑定供给、App 中心派生 binding 与跨产品集成探针（隔离验证）。实测原根仍有独立写者、独立恢复域高水位未接生产、真实设备链路未获准，A-04/C20 与工作项 20 仍待验。逐项状态见[阶段 C 实施证据](unified-platform-user-permissions/phase-c-evidence.md)。阶段 D 工作项 21–29 已交付隔离实现。D-01～D-13 的整改在[阶段 D 第二轮独立复核](unified-platform-user-permissions/phase-d-review.md#10-整改独立复核2026-11-19第二轮)中获得隔离工程条件通过。真实共享会话、显式双向转换及宿主准入仍待验收。阶段 E 管理页面、发布对账、版本库存进入独立验收，证据和 A–E 剩余条件见[阶段 E 交接](unified-platform-user-permissions/phase-e-evidence.md)。
 
 ## 工作项拆分
 

@@ -41,6 +41,8 @@ import {
   platformLeaseExpiresAt,
   platformSigningBytes,
   parseBusinessLease,
+  parsePlatformAppVersionReport,
+  PLATFORM_APP_VERSION_REPORT_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH,
   parsePlatformBusinessBinding,
   platformBindingIdFromDigest,
@@ -62,6 +64,7 @@ import {
   verifyPlatformSigned,
   verifyPlatformTimeResponse,
   type BusinessLease,
+  type PlatformAppVersionReport,
   type PlatformClockSample,
   type PlatformInstance,
   type PlatformKeyset,
@@ -239,6 +242,8 @@ export interface PlatformAccountClientOptions {
    * fingerprint/digest throws on device even though Node-based tests pass.
    */
   readonly sha256?: (bytes: Uint8Array) => Promise<Uint8Array>;
+  /** Installed Android build read by the runtime. Omit when PackageManager build info is unavailable. */
+  readonly installedVersion?: PlatformAppVersionReport;
   /**
    * Durable retirement hook. Invoked with the OLD scope BEFORE any of its local scoped state is
    * deleted on logout, account switch or a commit that replaces a different scope. Wiring layer uses
@@ -415,6 +420,13 @@ export class PlatformAccountClient {
 
   private pendingRefresh: PendingRefresh | null = null;
   private refreshInFlight: Promise<PlatformAccountResult<PlatformSessionRecord>> | null = null;
+  private readonly installedVersion: PlatformAppVersionReport | null;
+  private versionReport: {
+    loginSessionId: string;
+    generation: PlatformTransportGeneration;
+    retryAt: number;
+    inFlight: Promise<void> | null;
+  } | null = null;
   private futureSchemaBlocked = false;
   /**
    * Serializes every account-lifecycle mutation (login / logout / switch / activate / acceptScope) so
@@ -435,6 +447,7 @@ export class PlatformAccountClient {
     this.expectedPlatformId = options.platformId !== undefined && options.platformId.length > 0 ? options.platformId : null;
     this.clock = options.now ?? (() => Date.now());
     this.digest = options.sha256 ?? sha256;
+    this.installedVersion = parsePlatformAppVersionReport(options.installedVersion);
     const perf = (globalThis as { performance?: { now?: () => number } }).performance;
     this.monotonic =
       options.monotonic ??
@@ -606,6 +619,7 @@ export class PlatformAccountClient {
       if (rawTime !== null) this.restoreTimeState(safeJson(rawTime));
 
       this.transport.setGeneration(this.generation);
+      void this.reportInstalledVersion();
       return ok(undefined);
     } catch {
       return fail("storage", true);
@@ -967,6 +981,7 @@ export class PlatformAccountClient {
         return fail("storage", true);
       }
     }
+    void this.reportInstalledVersion();
     return ok(record);
   }
 
@@ -1064,10 +1079,45 @@ export class PlatformAccountClient {
 
   /** Ensures a non-expired access token, refreshing transparently when needed. */
   async ensureAccess(): Promise<PlatformAccountResult<PlatformSessionRecord>> {
+    const access = await this.access();
+    if (access.ok) void this.reportInstalledVersion();
+    return access;
+  }
+
+  private async access(): Promise<PlatformAccountResult<PlatformSessionRecord>> {
     const current = this.session;
     if (current === null) return fail("not-logged-in", false);
     if (this.clock() < current.accessExpiresAt) return ok(current);
     return this.refresh();
+  }
+
+  /** Best effort after restored/login/registered or active use. Only uses an existing access token. */
+  private reportInstalledVersion(): Promise<void> {
+    const current = this.session;
+    const now = this.clock();
+    if (this.futureSchemaBlocked || !this.installedVersion || !current || now >= current.accessExpiresAt || now >= current.absoluteExpiresAt) {
+      return Promise.resolve();
+    }
+    const prior = this.versionReport;
+    if (prior && prior.loginSessionId === current.loginSessionId && platformGenerationMatches(prior.generation, this.generation)) {
+      if (prior.inFlight) return prior.inFlight;
+      if (now < prior.retryAt) return Promise.resolve();
+    }
+    const attempt: NonNullable<PlatformAccountClient["versionReport"]> = {
+      loginSessionId: current.loginSessionId, generation: this.generation, retryAt: now + 60_000, inFlight: null,
+    };
+    this.versionReport = attempt;
+    attempt.inFlight = this.proven({
+      path: PLATFORM_APP_VERSION_REPORT_PATH,
+      method: "POST",
+      body: this.installedVersion,
+      identity: { deviceId: current.deviceId, publicKey: null, hostId: null, registrationId: null },
+      credential: { scheme: "bearer", token: current.accessToken },
+      timeoutMs: 5_000,
+    }).then(result => {
+      if (result.ok && result.value.status === 200) attempt.retryAt = this.clock() + 60 * 60_000;
+    }).catch(() => undefined).finally(() => { attempt.inFlight = null; });
+    return attempt.inFlight;
   }
 
   /**
@@ -1088,7 +1138,7 @@ export class PlatformAccountClient {
 
     let serverRevoked = false;
     if (current !== null && options.offline !== true) {
-      const access = await this.ensureAccess();
+      const access = await this.access();
       if (access.ok) {
         const res = await this.proven({
           path: PLATFORM_LOGOUT_PATH,
@@ -1112,7 +1162,7 @@ export class PlatformAccountClient {
   // ----- registration / discovery / lease --------------------------------
 
   async registerPhone(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<PhoneRegistration>> {
-    const access = await this.ensureAccess();
+    const access = await this.access();
     if (!access.ok) return access;
     const identity = await this.crypto.ensureIdentity();
     const res = await this.proven({
@@ -1128,6 +1178,7 @@ export class PlatformAccountClient {
     if (res.value.status !== 200 && res.value.status !== 202) return statusFailure(res.value.status, res.value.body);
     const registration = parsePhoneRegistration(safeJson(res.value.body));
     if (registration === null) return fail("invalid-response", false);
+    void this.reportInstalledVersion();
     return ok(registration);
   }
 

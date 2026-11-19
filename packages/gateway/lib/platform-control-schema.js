@@ -87,3 +87,12 @@ CREATE TABLE platform_control_revocations (
 ) STRICT;
 CREATE INDEX platform_control_revocation_expiry ON platform_control_revocations(host_id, retain_until);
 `;
+// Version 4 records console attribution and observation times outside signed bodies.
+export const CONTROL_DELIVERY_SCHEMA = `
+ALTER TABLE platform_control_operations ADD COLUMN delivery_tracking INTEGER NOT NULL DEFAULT 0 CHECK (delivery_tracking IN (0, 1));
+ALTER TABLE platform_control_outbox ADD COLUMN parent_operation_id TEXT REFERENCES platform_control_operations(operation_id);
+ALTER TABLE platform_control_outbox ADD COLUMN queued_at INTEGER;
+ALTER TABLE platform_control_outbox ADD COLUMN ack_at INTEGER;
+CREATE INDEX platform_control_parent_deliveries ON platform_control_outbox(parent_operation_id, host_id, cursor)
+  WHERE parent_operation_id IS NOT NULL;
+`;

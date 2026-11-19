@@ -43,6 +43,9 @@
 | 单个手机任务暂停与原 owner 续接 | App + bridge | 已实现；[手机控制](../app/device-control.md#暂停和恢复单个任务)；手机任务页主动操作，清旧内容/请求并释放租约，续接须新观察，不延长 TTL/重放技能；远端需新版 bridge，真实模型/设备待验收 |
 | 手机授权分层列表、资源详情与系统权限管理 | App | 已实现；[手机控制说明](../app/device-control.md)；真实 ROM 权限弹窗及设置返回需设备验收 |
 | APK 离线签名、校验、分发、下载及安装入口 | App + Gateway | 已实现；[App 开发](../app/development.md)、[网关运维](../gateway/operations.md) |
+| 统一账号、实例、手机登记、会话授权与共享 | Gateway + Bridge + App + protocol | B 已独立复核；C/D 消费端有隔离实现，D 整改后隔离工程交付有条件通过。真实 Android、Serve、宿主及双向转换待验收。见[全链验收](../gateway/plans/unified-platform-user-permissions/phase-e-evidence.md) |
+| 管理 Web、原操作核验和版本库存 | Gateway + Bridge + App | 阶段 E 实现待独立验收。版本上报随认证身份，DSH 只盘点。见[网关运维](../gateway/operations.md) |
+| 三产品目录、发布、撤回与崩溃对账 | Gateway | 阶段 E 实现待独立验收。旧 bearer 写接口已关闭，目标部署接管及设备更新仍待验。见[发布规范](../releases.md) |
 | 开屏、深浅色、字号和减少动态效果 | App | 已实现；[视觉规范](../app/ui-style.md)；目标设备冷启动仍需回归 |
 
 ## 已实现但需环境验收
@@ -56,7 +59,7 @@ mobile/v2 改造随 0.6.5 / vc18 发布到更新通道；历史 vc17 APK 不含�
 | 屏幕脱敏与诊断导出 | App | 真实 APK 验证密码/验证码控件、身份证/银行卡文字与截图像素一致，扫描超限/无图降级不阻断节点观察；诊断预览→系统保存→取消/失败分支、旧 APK 不可用提示；不把单元/JVM 测试当作实机结果 |
 | Android 生命周期与权限 | App | Wi-Fi/蜂窝、后台/Doze、锁屏/分屏、输入法、SAF 提供者及卸载后的身份重建 |
 | 首期通知与后台连接的小米 15 验收 | App / bridge | 真实 APK 验证通知/渠道权限、冷启动点击、跨电脑与延迟连接导航、快捷处理与多端竞争、长期锁屏/Doze/切网、手动暂停持久化、控制提示及本地停止；不把 JS 导出或单元测试当作已安装/实达证据 |
-| APK 服务迁移及发布管理 | Gateway / App | 目标部署验证旧认证表删除、TLS/admin/签名清单/APK字节保留、旧HTTP/全部WS404、隧道上传/激活与手机更新整链路 |
+| APK 服务迁移及发布管理 | Gateway / App | 目标部署验证旧实例退出写入、原下载地址及 SPKI、签名清单/APK 字节、旧 token 写拒绝、Web 发布/撤回/恢复与手机更新整链路 |
 | 文件预览 Android/宿主链路 | App / bridge | 新 APK 验证 WebView 静态/交互隔离、离线 PDF Worker/字体/文字层、图片缩放、表格内存、关联资源失败、跨电脑/重连/取消；实际 DSH Office 服务转换及缺字体提示；浏览器回归不能代替设备结果 |
 | 会话图片与文件卡片 | App / bridge | 新 APK 与新版 bridge 验证新发送/重进会话/历史分页缩略图、断网失败重试、全屏返回、深浅主题/窄屏、跨电脑/重连隔离及长列表内存；旧 bridge 降级为元数据 |
 | 最新会话队列与导航 | App / bridge | 真实宿主忙态队列、返回导航及窄屏交互验收 |
@@ -70,7 +73,6 @@ mobile/v2 改造随 0.6.5 / vc18 发布到更新通道；历史 vc17 APK 不含�
 
 | 项目 | 主责 | 前置与验收要求 |
 | --- | --- | --- |
-| 统一账号、设备/实例权限与会话共享 | Gateway + bridge + App + protocol | 规划；2026-11-17 确认统一管理平台、独享/共享实例、owner 指定会话共享、最长 24h 且受登录到期限制的租约与三产品版本管理；补齐 Mac mini / Tailnet HTTPS 信任、逐登录撤销、模式失败不阻塞撤销、App 单账号退役和 Web 发布对账。全新登记不迁移旧身份，契约/隔离准备后按控制面→独享→共享→完整管理分期研发，宿主/Android 真实验证持续作为实际能力启用门；共享工作区/运行环境不承诺执行沙箱，替代原一账号一 OS 实例的未来边界，见[管理平台设计](../gateway/plans/unified-platform-user-permissions.md)。账号基础提交 `3a16f2b` 已核对，并于同日按用户要求快进同步到工作树；阶段 A 另已交付[契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)、共享基础与[隔离探针证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)，未接入平台业务或部署；2026-11-18 用户已授权按[阶段 B 隔离准入](../gateway/plans/unified-platform-user-permissions/phase-b-entry.md)开始控制面研发，阶段 B 中心端源码与隔离集成已完成，真实 Android/Serve、完整宿主协调和 C–E 消费端待实施或验收，见[阶段 B 证据](../gateway/plans/unified-platform-user-permissions/phase-b-evidence.md) |
 | 远程 NAS 与 OpenFilm 可选资料库扩展 | bridge + App + protocol | 规划；先核实 NAS 接入条件，预留实例级开关、环境检测、独立路由与目录/工程/会话关联；详细剪辑 UI 和媒体/渲染后续专项，见[技术方案](../bridge/plans/tailscale-multi-device-isolation.md) |
 | MiPush / 其他厂商独立推送、小米超级岛 | App + 服务端投递适配 | 接入真实 provider、注册标识生命周期和平台服务/场景审核；首期系统通知不包含 App 进程死亡后的独立投递，通知去重和按电脑设置已实现 |
 | 通用最终提交适配器 | App | 经过验证的特定应用检查点，先形成独立适配与设备矩阵 |

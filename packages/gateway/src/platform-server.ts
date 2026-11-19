@@ -1,5 +1,8 @@
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type RequestListener } from 'node:http';
+import { createServer as createHttpsServer, type ServerOptions as HttpsOptions } from 'node:https';
+import { PlatformReleaseCatalog, PlatformReleaseError } from './platform-release.ts';
 import { PlatformApi } from './platform-api.ts';
+import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { LeasePermissionError, PlatformHttpError } from './platform-common.ts';
 import { PlatformControl } from './platform-control.ts';
@@ -10,8 +13,8 @@ import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
 
 export function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning) {
   const control = new PlatformControl(store, fixture);
-  const auth = new PlatformAuth(store, (loginId, accountId, now) => {
-    control.projectLoginRevocation(now, accountId, loginId);
+  const auth = new PlatformAuth(store, (loginId, accountId, now, parentOperationId) => {
+    control.projectLoginRevocation(now, accountId, loginId, now, parentOperationId);
     if (!signing) return;
     for (const revocation of control.loginRevocations(loginId)) {
       try {
@@ -23,33 +26,69 @@ export function platformServices(store: PlatformStore, fixture?: PlatformControl
         store.audit(now, 'revocation.signing-pending', 'local:signer', revocation.operationId);
       }
     }
-  }, (accountId, now) => control.projectAccountPolicy(now, accountId));
+  }, (accountId, now, parentOperationId) => control.projectAccountPolicy(now, accountId, parentOperationId));
   return { control, auth };
 }
 
+export interface PlatformDistributionOptions {
+  root: string;
+  updatePublicKey?: string;
+  apkSignature?: ApkSignatureConfig;
+  https?: { tls: Pick<HttpsOptions, 'cert' | 'key'>; port: number; host: string };
+}
+
+const validDistributionPath = (path: string) => /^\/v1\/updates\/(?:[A-Za-z0-9_-]+\/){0,2}[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(path);
+
+async function listen(server: Server, port: number, host: string): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => { server.off('error', reject); resolve(); });
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('platform listener unavailable');
+  return address.port;
+}
+
+function stop(server: Server): Promise<void> {
+  return new Promise(resolve => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
 export async function startPlatform(options: PlatformStoreOptions & { signingKey: Buffer | string; port: number;
-  fixture?: PlatformControlTestCapability }): Promise<{ port: number; close(): Promise<void> }> {
+  fixture?: PlatformControlTestCapability; distribution?: PlatformDistributionOptions;
+}): Promise<{ port: number; distributionPort?: number; close(): Promise<void> }> {
   if (!originCheck(options.origin)) throw new TypeError('platform origin must be a canonical Serve HTTPS origin');
   const store = new PlatformStore(options);
-  let server: Server | undefined;
+  const listeners: Server[] = [];
+  let releases: PlatformReleaseCatalog | undefined;
   try {
     const signing = new PlatformSigning(store, options.signingKey);
     signing.assertActive();
     const { control, auth } = platformServices(store, options.fixture, signing);
-    const api = new PlatformApi(store, auth, control, signing);
+    if (options.distribution) {
+      releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey,
+        { apkSignature: options.distribution.apkSignature });
+      releases.recover();
+    }
+    const api = new PlatformApi(store, auth, control, signing, releases);
     const expectedHost = new URL(options.origin).host;
-    const listener = server = createServer({ maxHeaderSize: 16 * 1024, headersTimeout: 10_000, requestTimeout: 35_000 }, (req, res) => {
+    const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: 10_000, requestTimeout: 35_000 };
+    const listener = createServer(serverOptions, (req, res) => {
       safeHeaders(res);
       const path = req.url ?? '';
       void (async () => {
         // Serve must preserve the configured Host. Forwarded headers are never authority.
         if (req.socket.remoteAddress !== '127.0.0.1' || header(req, 'host') !== expectedHost) throw new PlatformHttpError('permission/denied');
+        if (releases && validDistributionPath(path) && await releases.handlePublic(req, res, path)) return;
         if (path.includes('//') || !/^\/(?:[A-Za-z0-9_/-]*[A-Za-z0-9_-])?$/.test(path)) throw new PlatformHttpError('request/invalid');
         await api.handle(req, res, path);
       })().catch((error: unknown) => {
         if (res.destroyed) return;
         if (res.headersSent) { res.destroy(); return; }
-        const failure = error instanceof PlatformHttpError ? error : new PlatformHttpError('authority/unavailable');
+        const failure = error instanceof PlatformHttpError || error instanceof PlatformReleaseError
+          ? error : new PlatformHttpError('authority/unavailable');
         if (!req.complete) res.setHeader('Connection', 'close');
         if (failure.status === 429) res.setHeader('Retry-After', '60');
         if (path.startsWith('/api/') || !/^\/[A-Za-z0-9_/-]*$/.test(path)) {
@@ -61,23 +100,40 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
       });
     });
     listener.maxConnections = 256;
-    await new Promise<void>((resolve, reject) => {
-      listener.once('error', reject);
-      listener.listen(options.port, '127.0.0.1', () => { listener.off('error', reject); resolve(); });
-    });
-    const address = listener.address();
-    if (!address || typeof address === 'string') throw new Error('platform loopback listener unavailable');
+    listeners.push(listener);
+    const port = await listen(listener, options.port, '127.0.0.1');
+    let distributionPort: number | undefined;
+    const https = options.distribution?.https;
+    if (https && releases) {
+      const catalog = releases;
+      const distributionHandler: RequestListener = (req, res) => {
+        safeHeaders(res);
+        const path = req.url ?? '';
+        void (async () => {
+          if (validDistributionPath(path) && await catalog.handlePublic(req, res, path)) return;
+          jsonResponse(res, 404, { error: 'not-published' });
+        })().catch(error => {
+          if (res.destroyed) return;
+          if (res.headersSent) { res.destroy(); return; }
+          const failure = error instanceof PlatformReleaseError ? error : new PlatformHttpError('authority/unavailable');
+          jsonResponse(res, failure.status, { error: failure.code });
+        });
+      };
+      const publicServer = createHttpsServer({ ...serverOptions, ...https.tls }, distributionHandler);
+      publicServer.maxConnections = 256;
+      listeners.push(publicServer);
+      distributionPort = await listen(publicServer, https.port, https.host);
+    }
     let closing: Promise<void> | undefined;
-    return { port: address.port, close() {
-      closing ??= new Promise<void>(resolve => {
-        listener.close(() => { try { store.close(); } finally { resolve(); } });
-        listener.closeAllConnections();
+    return { port, distributionPort, close() {
+      closing ??= Promise.all(listeners.map(stop)).then(() => {
+        try { releases?.close(); } finally { store.close(); }
       });
       return closing;
     } };
   } catch (error) {
-    server?.close();
-    store.close();
+    await Promise.all(listeners.map(stop));
+    try { releases?.close(); } finally { store.close(); }
     throw error;
   }
 }

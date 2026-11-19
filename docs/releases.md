@@ -160,7 +160,7 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 ## 产品交付内容
 
 - **bridge**：当前 bundle 元数据、client 和 `lib`；保留 `workspace:*` 依赖构建/打包要求，实际分发前核对依赖与 DSH `engines`。安装与真实宿主验证见[插件指南](bridge/development.md)。
-- **App**：已签名 APK、版本和构建号、摘要、离线签名更新清单。已有 [publish](../tools/release/publish.mjs) / [upload](../tools/release/upload.mjs) 流程继续使用，见[App 构建](app/development.md)。
+- **App**：已签名 APK、版本和构建号、摘要、离线签名更新清单。使用 [publish](../tools/release/publish.mjs) 在本地产生签名清单；具备当前管理员身份后从 `/console/releases` 将 APK 和原始清单上传到同一草稿。Gateway 验证更新清单签名、APK 实际 `android:versionCode`、Android 包签名和预期证书。按[网关运维](gateway/operations.md#发布写者与下载接管)配置 `apksigner` 与公钥信任。校验后记录操作 ID 并提交发布，立即走匿名更新检查和下载，比对签名与实际字节。撤回使用新操作 ID。响应丢失按原 ID 对账。旧 [upload CLI](../tools/release/upload.mjs) 已停用。
 - **Gateway**：当前编译产物与 protocol 依赖、运行配置与部署资产。数据库迁移/备份、在线连接和凭据处理见[网关运维](gateway/operations.md)。
 
 相关文件：[发布工具](../tools/release/module-release.mjs)、[版本检查测试](../tools/release/module-release.test.mjs)、[兼容规则](shared/compatibility.md)。

@@ -1,0 +1,87 @@
+import { code, CONSOLE_ROUTES as routes, escape, form, page, time, type ConsoleContext } from './platform-console.ts';
+import { link, list, operationPath } from './platform-console-control.ts';
+import { accountCheck, hostIdCheck, operationIdCheck } from './platform-http-wire.ts';
+import type { PlatformStore } from './platform-store.ts';
+
+export const auditIdCheck = (value: unknown): value is string => accountCheck(value) || hostIdCheck(value) || operationIdCheck(value);
+
+type AuditRow = {
+  at: number;
+  event: string;
+  actor: string;
+  subject: string | null;
+  detail: string | null;
+  operation_id: string | null;
+  affected_account: string | null;
+  result_digest: string | null;
+};
+
+function summary(row: AuditRow): string {
+  const { detail, operation_id: operationId } = row;
+  const resultLink = operationId ? link(operationPath(operationId), operationId) : '';
+  if (row.event === 'control.ack' && detail && ['applied', 'blocked', 'failed', 'unknown'].includes(detail)) {
+    const digest = row.result_digest && /^[0-9a-f]{64}$/.test(row.result_digest) ? ` · Result digest ${code(row.result_digest)}` : '';
+    return `Bridge ${escape(detail)}${digest}${resultLink ? ` · ${resultLink}` : ''}`;
+  }
+  if (row.event === 'control.submit' && operationIdCheck(detail)) return resultLink || code(detail);
+  if ((row.event === 'control.login-revocation' || row.event === 'session-share.issue') && operationIdCheck(detail)) {
+    return operationId === detail ? resultLink : `${code(detail)}${resultLink ? ` · ${resultLink}` : ''}`;
+  }
+  if (row.event === 'control.rejected' && detail) {
+    try {
+      const { operationId, reason } = JSON.parse(detail) as { operationId?: unknown; reason?: unknown };
+      if (operationIdCheck(operationId) && typeof reason === 'string' && /^[a-z/-]{1,64}$/.test(reason)) return `${code(operationId)} · ${code(reason)}`;
+    } catch { /* A malformed detail is omitted. */ }
+  }
+  if (row.event === 'fixed-owner.whole-domain-consent' && detail) {
+    try {
+      const { operationId, ownerAccountId } = JSON.parse(detail) as { operationId?: unknown; ownerAccountId?: unknown };
+      if (operationIdCheck(operationId) && accountCheck(ownerAccountId)) return `${resultLink || code(operationId)} · owner ${code(ownerAccountId)}`;
+    } catch { /* A malformed detail is omitted. */ }
+  }
+  if (row.event === 'account.update' && detail) {
+    try {
+      const { role, status } = JSON.parse(detail) as { role?: unknown; status?: unknown };
+      if ((role === 'admin' || role === 'user') && (status === 'active' || status === 'disabled' || status === 'invited')) return `${role} · ${status}`;
+    } catch { /* A malformed detail is omitted. */ }
+  }
+  return '';
+}
+
+export function consoleAudit(context: ConsoleContext, store: PlatformStore, id?: string): string {
+  const revocation = `json_extract(d.body,'$.kind')='login-revocation'`;
+  const revocationAccount = `CASE WHEN ${revocation} THEN json_extract(d.body,'$.revocation.accountId') END`;
+  const recent = `SELECT a.at,a.event,a.actor,a.subject,a.detail,
+      coalesce(o.operation_id, CASE WHEN ${revocation} AND d.parent_operation_id IS NULL THEN d.operation_id END) AS operation_id,
+      coalesce(r.account_id, ${revocationAccount}) AS affected_account,
+      CASE WHEN a.event='control.ack' AND a.detail=json_extract(d.ack,'$.status')
+        THEN json_extract(d.ack,'$.resultDigest') END AS result_digest
+    FROM platform_audit a
+    LEFT JOIN platform_control_outbox d ON d.host_id=CASE a.event WHEN 'control.ack' THEN a.actor WHEN 'control.login-revocation' THEN a.subject END
+      AND d.operation_id=CASE a.event WHEN 'control.ack' THEN a.subject WHEN 'control.login-revocation' THEN a.detail END
+    LEFT JOIN platform_control_operations o ON o.operation_id=coalesce(d.parent_operation_id, CASE a.event
+      WHEN 'control.ack' THEN a.subject WHEN 'control.submit' THEN a.detail
+      WHEN 'fixed-owner.whole-domain-consent' THEN json_extract(CASE WHEN json_valid(a.detail) THEN a.detail END,'$.operationId') END)
+    LEFT JOIN platform_control_phones r ON json_extract(o.body,'$.type') IN ('registration.approval.set','registration.status.set')
+      AND r.registration_id=json_extract(o.body,'$.payload.registrationId')`;
+  const order = 'ORDER BY a.id DESC LIMIT 100';
+  const matches = id ? store.db.prepare(`${recent}
+    WHERE a.actor=$id OR a.subject=$id OR a.detail=$id OR o.operation_id=$id
+      OR r.account_id=$id OR ${revocationAccount}=$id
+      OR json_extract(CASE WHEN json_valid(a.detail) THEN a.detail END,'$.operationId')=$id
+      OR json_extract(o.body,'$.requestedBy')=$id OR json_extract(o.body,'$.payload.accountId')=$id
+      OR json_extract(o.body,'$.payload.ownerAccountId')=$id OR o.host_id=$id
+      OR (a.event='control.submit' AND EXISTS (SELECT 1 FROM platform_control_outbox p
+        WHERE p.parent_operation_id=o.operation_id AND p.host_id=$id)) ${order}`)
+    .all({ $id: id }) : store.db.prepare(`${recent} ${order}`).all();
+  const events = (matches as AuditRow[]).map(row => {
+    const extra = summary(row);
+    const subject = row.subject ? ` · subject ${code(row.subject)}` : '';
+    const account = row.affected_account ? ` · affected account ${code(row.affected_account)}` : '';
+    return `${time(row.at)} · ${code(row.event)} · actor ${code(row.actor)}${subject}${account}${extra ? ` · ${extra}` : ''}`;
+  });
+  const filter = form(routes.audit, context.csrf,
+    `<p><label>Account, host or operation ID <input name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></label></p>`, 'Find audit events');
+  return page('Audit', `<search>${filter}</search>`
+    + `<h2>${id ? `Events for ${escape(id)}` : 'Recent events'}</h2>` + list(events, 'No matching audit events.'), context, routes.audit);
+}

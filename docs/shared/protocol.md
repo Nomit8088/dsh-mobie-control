@@ -2307,142 +2307,13 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
   否则返回完整 200；客户端断开后关闭文件流。
 - 独立限速桶（默认 30 次请求/分/IP，不限制传输字节速度），拒绝写入审计。
 - 未配置发布目录时返回 `{"error":"updates-disabled"}`，**不会**回落到进程 CWD。
-- 默认发布目录 `<dataDir>/updates`；可用 `updatesDir` 覆盖（传 `""` 关闭）。
-- 本条路由**只读**。同一目录的写入路径是 loopback 管理面（§15.4），公开面永远不会接受写入。
+- 默认 `start` 保留旧分发目录 `<dataDir>/updates` 的只读服务。`platform-start` 读取独立 `<data-dir>/release-catalog` live 清单；该清单只暴露当前发布关联的 APK 文件名。公共 HTTPS 监听器只服务分发入口。
 
-### 15.4 Gateway 管理面：上传 / 校验 / 激活（loopback admin，2026-10-24）
+### 15.4 平台发布管理
 
-发布曾经等于「在发布机上签名，然后 `scp` 两个文件进发布目录，顺序还不能错」。那条路径上**没有任何一处校验两者是否自洽**，于是每一类错误都是「发布者无感、用户可见」：清单先到（或漏传）⇒ 所有手机 404；清单里的 `sha256`/`sizeBytes` 与实际 APK 不符 ⇒ 用户下完几十 MB 才被丢弃；`versionCode` 没递增 ⇒ 更新对已升级的手机永远不可见；清单过期或签名不对 ⇒ 所有手机拒绝更新。本节把这些检查搬到服务器上，在字节**成为「当前更新」之前**完成，并留下激活记录。
+`platform-start` 的 `/console/releases` 使用管理员 Web 会话、精确 Origin 与 CSRF。App 上传 APK 和离线签名清单原文，服务验证格式、大小、摘要、有效期、签名及递增 `versionCode`。Bridge 和 Gateway 登记受控的版本化制品或镜像 digest；DSH 只做安装版本库存。旧 `/admin/updates` 和单件摘要支持已发布历史库存查询，旧 token 写操作返回 410；旧发布域的变更记录保留为历史证据。
 
-**位置与鉴权**：全部端点只在 **loopback 管理面** `http://127.0.0.1:<adminPort>`（默认 8444）提供，强制 `Authorization: Bearer <adminToken>`（`<dataDir>/admin.token`，与其它 `/admin/*` 同一套）。公网 `:8443` **不提供** `/admin/*`。跨机发布用人工隧道：
-
-```bash
-ssh -L 8444:127.0.0.1:8444 <user>@<gateway> -N
-node tools/release/upload.mjs --admin-url http://127.0.0.1:8444 --apk <release.apk> --manifest dist/updates/manifest
-```
-
-不把写入口放到公网的理由很直接：那会新增一个「任何人都能让你缓冲 90 MB 请求体」的面，而唯一合法的写者本来就是持有 admin token 的操作者。
-
-#### 15.4.1 端点
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/admin/updates` | 库存：当前 live、目录内产物、激活账本 |
-| GET | `/admin/updates/artifact?name=<name>` | 单个产物的 `sizeBytes`/`mtime`/**`sha256`**（按需完整哈希） |
-| POST | `/admin/updates/stage?artifact=<name>[&overwrite=1]` | body = **APK 原始字节**，流式写入后原子落盘 |
-| POST | `/admin/updates/activate[?allowDowngrade=1]` | body = **清单原始字节**，校验通过后原子成为 live |
-| POST | `/admin/updates/deactivate` | 撤回 live 清单（幂等） |
-| POST | `/admin/updates/remove` | JSON `{"artifact":"x.apk"}`，删除**未被 live 引用**的产物 |
-
-`GET /admin/updates` 的响应：
-
-```jsonc
-{
-  "updatesDir": "/opt/dsh-gateway/data/updates",
-  "enabled": true,
-  "policy": { "publicKeyFingerprint": "<sha256 hex>", "verification": "enabled" }, // 或 "unavailable"
-  "live": null, // 或下方对象
-  "artifacts": [
-    { "name": "dsh-mobile-4.apk", "sizeBytes": 93602003, "mtime": 1761, "servable": true, "isLive": true }
-  ],
-  "releases": [
-    { "id": 7, "versionCode": 4, "versionName": "0.4.0", "artifact": "dsh-mobile-4.apk",
-      "sha256": "<64hex>", "sizeBytes": 93602003, "manifestSha256": "<64hex>",
-      "fileUrl": "/v1/updates/apk/dsh-mobile-4.apk", "expiresAt": 1761,
-      "activatedAt": 1761, "deactivatedAt": null, "actor": "admin",
-      "manifest": "<清单原文>" }
-  ]
-}
-```
-
-`live` 非 null 时：
-
-```jsonc
-{
-  "manifestSha256": "<64hex>",      // 清单文件字节的 sha256
-  "manifest": "<清单原文>",          // 逐字节，便于与「我传上去的那份」直接比对
-  "sizeBytes": 547, "mtime": 1761,  // 清单文件的
-  "body": { /* 解析后的清单，含 sig；不是 JSON 对象时为 null */ },
-  "versionCode": 4, "versionName": "0.4.0",  // 解析不出时为 null
-  "verification": { "ok": true },   // 或 {"ok":false,"reason":"malformed|signature|expired|not-yet-valid|not-newer|unavailable"}
-  "artifact": { "name": "dsh-mobile-4.apk", "present": true, "sizeBytes": 93602003, "sizeMatches": true }
-}
-```
-
-- `live.verification` 回答的是「手机能不能接受这份清单」（签名、格式、时间窗），与「比我这台手机新吗」无关，因此它按 `versionCode: 0` 校验。
-- `live.artifact` 只比对**大小**：`present`/`sizeMatches` 是廉价的 `lstat` 结果。内容一致性由 `activate` 在激活时验证过；需要当下确认字节时用 `GET /admin/updates/artifact?name=`。
-- `artifacts[]` **故意不含 `sha256`**：那要求每次读取并哈希所有产物（每个 ~90 MB）。
-- `releases[]` 是**账本**（本 API 做过什么），不是事实来源——live 是什么由磁盘上的 `manifest` 决定。`deactivatedAt` 的语义是「这一行从什么时候起不再 live」，所以**有 live 时恰好一行 `deactivatedAt === null`**（被新版本取代的旧行同样会被关闭）。手工放进目录的清单不会出现在账本里。
-
-#### 15.4.2 `POST /admin/updates/stage`
-
-- `artifact` 必须是**单段**文件名（同 §15.3 的 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，且不得为 `manifest`）；上限 256 MiB（与公开路由一致，避免「上传收下、下载拒发」）。
-- 写入过程：隐藏临时名 `.tmp-<random>` → `fsync` → 原子 `rename`。半成品**永远不会**被公开路由服务到（名字规则不允许前导点，这也正是临时名带点的第二个理由）。
-- 同名同 `sha256` ⇒ `200 {alreadyPresent:true}`：重复执行同一次发布是正常操作，不是冲突。同名不同内容 ⇒ `409 artifact-exists`，除非带 `overwrite=1`。
-- 声明了 `Content-Length` 且与已发布文件大小不符时**先拒绝、不读 body**，避免为一个注定失败的请求白传 90 MB。
-- 被拒绝的请求会把未读的 body 丢弃（drain）：上传方是按背压写的，服务端若「停止读取同时回答」会让客户端卡在一个永不排空的写操作上。
-
-#### 15.4.3 `POST /admin/updates/activate`
-
-校验顺序（决定了你拿到哪个错误码）：
-
-1. **结构** → `400 manifest-invalid`：body ≤ 64 KiB 且是 JSON 对象、无未知字段（多了字段说明这不是本格式描述的文档）、`v`/`kind` 判别符正确、`fileUrl` 形如 `/v1/updates/apk/<单段名>`、`sha256` 为 64 位小写 hex、`sizeBytes` 为正整数、`versionCode` 为非负整数。
-2. **产物一致性** → `409 artifact-missing`（该名字不在发布目录）、`409 artifact-mismatch`（`sizeBytes` 或 `sha256` 与磁盘上的字节不符）。
-3. **真实性与新鲜度** → `409`，用与 App **同一份** `verifyApkUpdate` 与**同一把** pin 公钥校验，失败时**原样透出手机端的理由**：`signature` / `expired` / `not-yet-valid` / `malformed` / `not-newer`；公钥不可用时 `verification-unavailable`（fail-closed）。
-
-通过后：把**收到的原始字节**原子写入 `<updatesDir>/manifest`（绝不重新序列化——签名覆盖精确字节），追加一行账本与审计，返回
-`{ok, versionCode, versionName, previousVersionCode, artifact, sha256, sizeBytes, manifestSha256, fileUrl, expiresAt}`。
-
-**版本策略**：默认要求 `versionCode` **严格大于**当前 live 的 `versionCode`。这正好等价于手机端的判据，因此「网关接受了」就意味着「每台会看到它的手机都会行动」。`allowDowngrade=1` 放开为 `<=`，只有两种正当用途：给落后的手机提供上一个可用版本；或在清单过期后**用同样的 `versionCode` 重新签发更长的窗口**（续期）。
-
-`versionCode` 必须是**非负**整数：结构上接受 `0`，但 `0` 永远无法被激活——没有任何手机比它更旧，校验必然返回 `not-newer`（带 `allowDowngrade=1` 也一样，因为它只把校验基数降为 0，而判据是严格大于）。
-
-**不能靠「发一份更低的清单」回滚**：Android 不允许低 `versionCode` 覆盖安装，App 也判 `not-newer`，所以对已经装上更高版本的手机**没有任何回退手段**；把 live 换成更低的清单只会让它对所有人变成空操作。唯一的补救是 **`deactivate` 撤回**，或发一个 `versionCode` 更高的新构建。
-
-#### 15.4.4 撤回与删除
-
-- `POST /admin/updates/deactivate`：删除 `<updatesDir>/manifest`，公开路由随即 404 `not-published`；幂等（没有 live 时 `removed:false`）。撤回后，任何**有效且未过期**的清单都可以重新激活——包括把账本里保存的原文放回去，这是「发错版本但已经有人下载」之后唯一的补救。
-- `POST /admin/updates/remove`：删除产物；被 live 清单引用的产物拒绝删除（`409 artifact-live`），必须先 `deactivate`（否则等于让所有下载 404）。
-
-#### 15.4.5 错误码
-
-| 码 | HTTP | 出现在 |
-|---|---|---|
-| `updates-disabled` | 409 | 全部（未配置 `updatesDir`） |
-| `invalid-artifact-name` | 400 | stage / artifact / remove |
-| `empty-body` | 400 | stage / activate / remove（零字节 body） |
-| `artifact-too-large` | 413 | stage |
-| `artifact-exists` | 409 | stage |
-| `manifest-too-large` | 400 | activate |
-| `manifest-invalid` | 400 | activate（结构 / 判别符 / 未知字段） |
-| `artifact-missing` | 409 | activate |
-| `artifact-mismatch` | 409 | activate |
-| `signature` `expired` `not-yet-valid` `not-newer` `malformed` | 409 | activate（手机端判据原样透出） |
-| `verification-unavailable` | 409 | activate |
-| `artifact-not-found` | 404 | artifact / remove |
-| `artifact-live` | 409 | remove |
-| `invalid-arguments` `body-too-large` | 400 | remove |
-| `method-not-allowed` | 405 | 方法不匹配 |
-| `not-found` | 404 | `/admin/updates/<未知子路径>` |
-| `internal-error` | 500 | 本地文件系统 / SQLite 故障 |
-
-错误体统一为 `{"error":"<code>","message":"..."}`。
-
-（HTTP **解析层**的畸形请求不在此表：那由 Node 的 HTTP 服务器直接以不带 body 的裸 `400` 应答并断开连接，与本节 API 无关。）
-
-#### 15.4.6 配置与信任边界
-
-- `updatesDir`：默认 `<dataDir>/updates`；传 `""` 同时关闭公开路由与管理面。
-- `updatePublicKey`：默认就是 **App 里 pin 的那把** release 公钥（同一份源码常量），所以网关与手机对真伪的判定不会漂移；只有轮换密钥时才需要覆盖。显式传 `""`（JS 调用方也可以传 `null`）表示「本网关无法校验」⇒ `activate` 一律 `409 verification-unavailable`（**fail-closed**，绝不静默接受未校验的清单；stage 仍可用）。只有**完全不传**该配置才会回落到 pin 公钥——注意这与 `??` 的直觉相反：显式的「没有密钥」**不会**被当成「用默认密钥」。
-- **§15.1 的信任模型没有改变**：网关依然**不是**更新真伪的权威，服务器上**没有任何私钥**。本节的校验是**纵深防御与操作安全**（把发布错误挡在用户前面），不是信任锚：即使网关被完全控制，攻击者也只能「让你收不到更新」或「反复给你同一份已签名更新」，无法伪造。
-- 审计：`update-staged` / `update-activated` / `update-deactivated` / `update-removed`，拒绝路径为 `update-rejected`（`subject` 是错误码）；用 `GET /admin/audit` 或 CLI `audit` 查看。
-
-#### 15.4.7 已知限制（当作事实，不要当成待办）
-
-- **上传不支持断点续传**：中断就重传整个文件（服务端只写隐藏临时文件并在失败时删除；同内容重传幂等，不会破坏已发布产物）。
-- 发布目录**仍然公开可读**（按精确名字）：已 stage 但未 activate 的 APK 也能被猜到名字的人下载——与 `scp` 时代相同；它不会被任何手机安装，因为没有签名清单指向它。
-- 管理面只覆盖「经本 API 的写入」：用 `scp` 或手工替换文件依旧**绕过全部校验**。磁盘始终是事实来源，账本只是记录。
-- `deactivate` 后公开路由是 404（`not-published`），App 侧显示「已是最新」——撤回**不会**通知已经装上坏版本的手机。
+发布或撤回以 release 修订和独立 feed 修订做 CAS，原 ID 绑定操作者和参数。中心先持久化操作意图与制品引用，再同步并原子切换 live，最后结算 SQLite 与审计。启动或按原 ID 重试时核对 live 摘要。目标已对外可见但最终提交异常时保留未知；目标匹配则补结算，原始值匹配且证据齐备则续行，其他值冻结该 feed。操作步骤见[网关运维](../gateway/operations.md#阶段-e-启用与回退)。
 
 ### 15.5 发布流程（`tools/release/publish.mjs`）
 
@@ -2453,10 +2324,7 @@ node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --ve
 - `versionCode` **从 APK 里读**（`aapt2 dump badging`），并拒绝与 `--version-code` 不一致的输入：
   清单与 APK 不一致会让每台手机反复提示更新（清单更高）或永远看不到更新（清单更低）。
 - 写盘后**用公钥自验**才报告成功（"自验通过"≠"手机上一定通过"，但能挡掉绝大多数错误）。
-- 上传顺序：**先 APK，后 manifest**（反向会让所有手机下载 404）。manifest 每次请求现读，无需重启网关。
-- **推荐上传方式**是 §15.4 的管理面（`node tools/release/upload.mjs --apk <apk> --manifest dist/updates/manifest`）：
-  它由服务端替你完成「APK 先落盘、清单后激活」的正确顺序，并在激活前校验签名/时间窗/产物一致性/版本递增。
-  手工 `scp` 仍然可用，但它**绕过全部校验**，因此顺序、`sha256`、`versionCode` 都得自己保证。
+- 在管理员 Web 上传原 APK 与原 `manifest`，等待校验后发布。App 直接从 live 分发入口获取清单。撤回使相应的新 GET 返回 404，已经开始的传输可能完成，已安装版本由 Android 保留。
 
 ### 15.6 App 侧
 

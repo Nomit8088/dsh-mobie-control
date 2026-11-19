@@ -5,19 +5,40 @@ export declare const CONSOLE_ROUTES: {
     readonly activate: "/activate";
     readonly reset: "/reset";
     readonly logout: "/logout";
+    readonly overview: "/console";
+    readonly users: "/console/users";
+    readonly devices: "/console/devices";
+    readonly instances: "/console/instances";
+    readonly operations: "/console/operations";
+    readonly audit: "/console/audit";
+    readonly me: "/me";
+    readonly releases: "/console/releases";
+    readonly versions: "/console/versions";
+    readonly myVersions: "/me/versions";
+    readonly control: "/admin/control";
     readonly changePassword: "/me/password";
     readonly createAccount: "/admin/users/create";
     readonly account: (accountId: string, action: "reinvite" | "reset") => string;
 };
-type ConsoleHomeOptions = {
+export type ConsoleContext = {
     principal: PlatformPrincipal;
     csrf: string;
-    accounts?: readonly PlatformAccount[];
-    issue?: CredentialIssue;
-    message?: string;
 };
 type CredentialPage = 'activate' | 'reset' | 'password-reset' | 'local-recovery';
+export declare function escape(value: string | number): string;
+export declare function page(title: string, content: string, context?: ConsoleContext, current?: string): string;
+export declare function form(action: string, csrf: string, fields: string, submit: string, options?: {
+    idempotent?: boolean;
+}): string;
 export declare function consoleLogin(csrf: string, message?: string): string;
 export declare function consoleCredential(csrf: string, purpose: CredentialPage, message?: string): string;
-export declare function consoleHome({ principal, csrf, accounts, issue, message }: ConsoleHomeOptions): string;
+export declare function hidden(name: string, value: string | number): string;
+export declare function operationForm(csrf: string, type: string, target: string, revision: number, fields: string, submit: string): string;
+export declare function time(value: number | null, missing?: string): string;
+export declare function rows(fields: [string, string][]): string;
+export declare const code: (value: string | number) => string;
+export declare const accountLabel: (account: PlatformAccount) => string;
+export declare function consoleAccount(context: ConsoleContext, account: PlatformAccount, related: string): string;
+export declare function consoleUsers(context: ConsoleContext, accounts: readonly PlatformAccount[], issue?: CredentialIssue): string;
+export declare function consolePersonal(context: ConsoleContext, details: string): string;
 export {};

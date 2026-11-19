@@ -5,6 +5,8 @@ import { LeasePermissionError, platformId, requirePlatform, sha256 } from "./pla
 import { isVerifiedControlFixture } from "./platform-control-test-capability.js";
 export { CONTROL_SCHEMA } from "./platform-control-schema.js";
 const sessionInventoryLifetimeMs = 60_000;
+const hostContactLifetimeMs = 60_000;
+const controlAckWaitMs = 60_000;
 const hostIdCheck = (value) => typeof value === 'string' && /^h_[0-9a-f]{32}$/.test(value);
 const prefixedId = (value, prefix) => typeof value === 'string' && value.startsWith(prefix)
     && isPlatformBase64url(value.slice(prefix.length), 16);
@@ -24,6 +26,11 @@ export class PlatformControl {
     domains;
     fixture;
     sessionInventories = new Map();
+    hostContacts = new Map();
+    /** Record only authenticated Bridge contact, after the proof transaction commits. */
+    noteHostContact(hostId, now) {
+        this.hostContacts.set(hostId, Math.max(now, this.hostContacts.get(hostId) ?? now));
+    }
     constructor(store, fixture) {
         this.store = store;
         this.domains = new FixedDomains(store.db);
@@ -160,13 +167,156 @@ export class PlatformControl {
             : this.all('SELECT entity,revision FROM platform_control_phones WHERE account_id=? ORDER BY registration_id', accountId);
         return rows.map(row => ({ ...this.readPhone(row), revision: row.revision }));
     }
-    storedOperation(operationId) {
-        const row = this.get('SELECT body FROM platform_control_operations WHERE operation_id=?', operationId);
-        if (!row)
-            return null;
-        const operation = parseControlOperation(JSON.parse(row.body));
+    consolePhones(accountId, admin = false) {
+        const phones = this.registrations(accountId, admin);
+        return phones.map(phone => {
+            const activity = this.get(`SELECT max(s.last_active_at) AS last
+        FROM platform_login_sessions s JOIN platform_login_devices d ON d.login_session_id=s.login_session_id
+        WHERE s.account_id=? AND d.device_id=? AND d.key_fingerprint=?`, phone.accountId, phone.deviceId, phone.deviceKeyFingerprint);
+            return { ...phone, lastAppActivityAt: activity?.last ?? null };
+        });
+    }
+    hostContact(hostId, now) {
+        const lastContactAt = this.hostContacts.get(hostId) ?? null;
+        const contact = lastContactAt === null ? 'unobserved' : now - lastContactAt < hostContactLifetimeMs ? 'online' : 'offline';
+        return { contact, lastContactAt };
+    }
+    consoleHosts(accountId, now, admin = false) {
+        return this.instances(accountId, admin).map(host => {
+            const { contact, lastContactAt } = this.hostContact(host.hostId, now);
+            const policy = host.policyExpiresAt === null ? 'unconfirmed' : now < host.policyExpiresAt ? 'current' : 'expired';
+            const outbox = this.get(`SELECT
+        count(*) FILTER (WHERE p.ack IS NULL) AS pending,
+        count(*) FILTER (WHERE json_extract(p.ack,'$.status')='unknown') AS unknown,
+        min(coalesce(p.queued_at,json_extract(o.body,'$.requestedAt'))) FILTER (WHERE p.ack IS NULL) AS oldest
+        FROM platform_control_outbox p LEFT JOIN platform_control_operations o ON o.operation_id=p.operation_id
+        WHERE p.host_id=? AND (p.ack IS NULL OR json_extract(p.ack,'$.status')='unknown')`, host.hostId);
+            const sync = outbox?.unknown || (outbox?.pending && (contact !== 'online'
+                || (outbox.oldest !== null && now - outbox.oldest >= controlAckWaitMs))) ? 'unverified'
+                : outbox?.pending ? 'pending' : host.mode === null ? 'unconfirmed'
+                    : host.desiredRevision === host.appliedRevision ? 'synced' : 'diverged';
+            return { host, contact, lastContactAt, policy, sync };
+        });
+    }
+    consoleHostAccess(accountId, view, admin = false) {
+        this.activeAccount(accountId);
+        if (admin)
+            this.admin(accountId);
+        const host = this.host(view.host.hostId);
+        if (!admin)
+            requirePlatform(this.member(host.hostId, accountId), 'permission/denied');
+        const snapshot = this.snapshot(host.hostId);
+        const memberMap = new Map(snapshot?.members.map(member => [member.accountId, member]));
+        const grantMap = new Map(snapshot?.phoneGrants.map(grant => [grant.registrationId, grant]));
+        const epochMap = new Map(snapshot?.subjectEpochs.map(epoch => [epoch.registrationId, epoch]));
+        const hostCurrent = view.policy === 'current' && host.pendingModeOperationId === null && host.status === 'enabled'
+            && host.approval === 'approved' && snapshot?.hostStatus === 'enabled' && snapshot.hostApproval === 'approved'
+            && snapshot.hostEpoch === host.hostEpoch && snapshot.mode === host.mode
+            && snapshot.exclusiveOwnerAccountId === host.exclusiveOwnerAccountId
+            && (this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey))
+            && !this.hasUnrepresentableRestriction(host);
+        const memberships = admin ? this.members(host.hostId) : [this.member(host.hostId, accountId)];
+        const accounts = new Map(memberships.map(member => [member.accountId, this.account(member.accountId)]));
+        const members = memberships.map(member => {
+            const applied = memberMap.get(member.accountId);
+            const current = hostCurrent && member.status === 'enabled' && applied?.status === 'enabled'
+                && (host.mode !== 'exclusive' || host.exclusiveOwnerAccountId === member.accountId)
+                && member.membershipEpoch === applied.membershipEpoch && accounts.get(member.accountId)?.status === 'active';
+            return { accountId: member.accountId, desired: member.status, applied: applied?.status ?? null, current };
+        });
+        const currentMembers = new Set(members.filter(member => member.current).map(member => member.accountId));
+        const membershipEpochs = new Map(memberships.map(member => [member.accountId, member.membershipEpoch]));
+        const grants = this.all(`SELECT entity,device_id FROM platform_control_grants WHERE host_id=?
+      AND (? IS NULL OR account_id=?) ORDER BY registration_id`, host.hostId, admin ? null : accountId, accountId).map(row => {
+            const grant = parsePhoneInstanceGrant(JSON.parse(row.entity));
+            requirePlatform(grant, 'authority/unavailable');
+            const phoneRow = this.phoneRow(grant.registrationId);
+            const phone = phoneRow && this.readPhone(phoneRow);
+            const applied = grantMap.get(grant.registrationId);
+            const epoch = epochMap.get(grant.registrationId);
+            const current = currentMembers.has(grant.accountId) && grant.status === 'enabled'
+                && phone?.accountId === grant.accountId && phone.deviceId === row.device_id
+                && phone.status === 'enabled' && phone.approval === 'approved'
+                && applied?.status === 'enabled' && applied.accountId === grant.accountId && applied.deviceId === row.device_id
+                && applied.grantEpoch === grant.grantEpoch && epoch?.accountStatus === 'active'
+                && epoch.accountId === grant.accountId && epoch.deviceId === row.device_id
+                && epoch.registrationStatus === 'enabled' && epoch.registrationApproval === 'approved'
+                && epoch.authEpoch.account === accounts.get(grant.accountId)?.account_epoch
+                && epoch.authEpoch.host === host.hostEpoch && epoch.authEpoch.membership === membershipEpochs.get(grant.accountId)
+                && epoch.authEpoch.registration === phone.registrationEpoch && epoch.authEpoch.grant === grant.grantEpoch;
+            return { accountId: grant.accountId, registrationId: grant.registrationId,
+                desired: grant.status, applied: applied?.status ?? null, current };
+        });
+        return { members, grants };
+    }
+    parseStoredOperation(body) {
+        const operation = parseControlOperation(JSON.parse(body));
         requirePlatform(operation, 'authority/unavailable');
         return operation;
+    }
+    storedOperation(operationId) {
+        const row = this.get('SELECT body FROM platform_control_operations WHERE operation_id=?', operationId);
+        return row ? this.parseStoredOperation(row.body) : null;
+    }
+    consoleOperations(accountId, attentionOnly = false) {
+        this.admin(accountId);
+        return this.all(attentionOnly ? `SELECT o.body FROM platform_control_operations o
+      WHERE json_extract(o.body,'$.status') IN ('submitted','pending_sync','applying','unknown') OR EXISTS (
+        SELECT 1 FROM platform_control_outbox p WHERE p.parent_operation_id=o.operation_id
+          AND (p.ack IS NULL OR json_extract(p.ack,'$.status')='unknown')
+      ) ORDER BY o.rowid DESC LIMIT 100`
+            : 'SELECT body FROM platform_control_operations ORDER BY rowid DESC LIMIT 100').map(row => this.parseStoredOperation(row.body));
+    }
+    consoleOperation(accountId, operationId, now) {
+        const operation = this.operation(accountId, operationId);
+        if (!operation) {
+            // The live revocation ledger can expire. The original outbox retains the login and all delivery evidence.
+            const row = this.get(`SELECT json_extract(body,'$.revocation') AS revocation
+        FROM platform_control_outbox WHERE operation_id=? AND parent_operation_id IS NULL
+          AND json_extract(body,'$.kind')='login-revocation'`, operationId);
+            if (!row)
+                return null;
+            const revocation = parseLoginRevocation(JSON.parse(row.revocation));
+            requirePlatform(revocation, 'authority/unavailable');
+            const { accountId, loginSessionId, revokedAt } = revocation;
+            const deliveries = this.consoleDeliveries(now, `p.parent_operation_id IS NULL AND json_extract(p.body,'$.kind')='login-revocation'
+        AND json_extract(p.body,'$.revocation.loginSessionId')=? AND json_extract(p.body,'$.revocation.accountId')=?
+        AND json_extract(p.body,'$.revocation.revokedAt')=?`, loginSessionId, accountId, revokedAt);
+            return { operation: null, revocation: { operationId, accountId, revokedAt }, deliveries, deliveryTracking: 'recorded' };
+        }
+        if (this.account(accountId)?.role !== 'admin') {
+            return { operation, deliveries: [], deliveryTracking: 'restricted' };
+        }
+        const hostId = 'hostId' in operation.payload ? operation.payload.hostId : null;
+        const tracking = this.get(`SELECT delivery_tracking FROM platform_control_operations WHERE operation_id=?`, operationId);
+        const deliveryTracking = hostId === null && !tracking?.delivery_tracking ? 'historical' : 'recorded';
+        const deliveries = this.consoleDeliveries(now, 'p.parent_operation_id=? OR (p.host_id=? AND p.operation_id=?)', operationId, hostId, operationId);
+        return { operation, deliveries, deliveryTracking };
+    }
+    consoleDeliveries(now, condition, ...params) {
+        const rows = this.all(`SELECT p.host_id,p.cursor,p.body,p.ack,p.restrictive,p.projection,p.queued_at,
+        coalesce(p.ack_at, CASE WHEN p.ack IS NOT NULL THEN (
+          SELECT a.at FROM platform_audit a WHERE a.event='control.ack' AND a.actor=p.host_id
+            AND a.subject=p.operation_id AND a.detail=json_extract(p.ack,'$.status') ORDER BY a.id DESC LIMIT 1
+        ) END) AS ack_at
+      FROM platform_control_outbox p WHERE ${condition} ORDER BY p.host_id,p.cursor`, ...params);
+        return rows.map(row => {
+            const host = this.host(row.host_id);
+            const { contact } = this.hostContact(host.hostId, now);
+            const delivery = this.delivery(row);
+            const { kind, operationId, cursor, baseAppliedRevision, desiredRevision } = delivery;
+            const ack = row.ack === null ? null : JSON.parse(row.ack);
+            const provisionalAck = ack?.status === 'unknown' ? ack : null;
+            const terminalAck = provisionalAck ? null : ack;
+            const queuedAt = row.queued_at ?? (delivery.kind === 'operation' ? delivery.operation.requestedAt
+                : delivery.kind === 'login-revocation' ? delivery.revocation.revokedAt : null);
+            const state = ack?.status ?? (contact !== 'online' || (queuedAt !== null && now - queuedAt >= controlAckWaitMs)
+                ? 'unverified' : 'pending');
+            return { kind, hostId: host.hostId, operationId, cursor, baseAppliedRevision, desiredRevision,
+                hostDesiredRevision: host.desiredRevision, hostAppliedRevision: host.appliedRevision, contact, queuedAt,
+                terminalAckAt: terminalAck ? row.ack_at : null, terminalAck,
+                provisionalAckAt: provisionalAck ? row.ack_at : null, provisionalAck, state };
+        });
     }
     operation(actorAccountId, operationId) {
         const actor = this.activeAccount(actorAccountId);
@@ -258,6 +408,7 @@ export class PlatformControl {
         const snapshot = this.snapshot(hostId);
         requirePlatform(snapshot && snapshot.expiresAt > now, 'auth/expired');
         return () => {
+            this.noteHostContact(hostId, now);
             this.sessionInventories.set(hostId, { ...report, observedAt: now, desiredRevision: host.desiredRevision });
             return { observedAt: now };
         };
@@ -277,6 +428,16 @@ export class PlatformControl {
             return { hostId, policyRevision: lastReport?.policyRevision ?? null, observedAt: lastReport?.observedAt ?? null,
                 fresh: report !== null, sessions: report?.sessions ?? [] };
         });
+    }
+    consoleInventory(accountId, hostId) {
+        const report = this.unassignedSessions(accountId, hostId);
+        return { ...report, supported: this.sharedFixture(this.host(hostId)) };
+    }
+    consoleMode(accountId, hostId) {
+        this.admin(accountId);
+        const host = this.host(hostId);
+        return { domainId: this.domains.reported(hostId)?.domain_id ?? null, claimed: !!this.domains.claim(hostId),
+            coordinated: isVerifiedControlFixture(this.fixture, hostId, host.publicKey) };
     }
     readEndpoint(hostId, domainId) {
         const reported = this.domains.reported(hostId);
@@ -350,7 +511,7 @@ export class PlatformControl {
     }
     insertOperation(operation, hostId) {
         requirePlatform(parseControlOperation(operation), 'authority/unavailable');
-        this.run('INSERT INTO platform_control_operations(operation_id,host_id,body) VALUES(?,?,?)', operation.operationId, hostId, platformCanonicalJson(operation));
+        this.run('INSERT INTO platform_control_operations(operation_id,host_id,body,delivery_tracking) VALUES(?,?,?,1)', operation.operationId, hostId, platformCanonicalJson(operation));
         this.store.audit(operation.requestedAt, 'control.submit', operation.requestedBy, hostId, operation.operationId);
         return operation;
     }
@@ -382,9 +543,10 @@ export class PlatformControl {
         phone.updatedAt = now;
         requirePlatform(parsePhoneRegistration(phone), 'authority/unavailable');
         this.run('UPDATE platform_control_phones SET entity=?,status=?,revision=? WHERE registration_id=?', platformCanonicalJson(phone), phone.status, operation.desiredRevision, phone.registrationId);
+        const result = this.insertOperation(this.localResult(operation), null);
         for (const host of hosts)
-            this.queuePolicy(now, host, restrictive, restrictive ? {} : { registration: phone.registrationId });
-        return this.insertOperation(this.localResult(operation), null);
+            this.queuePolicy(now, host, restrictive, restrictive ? {} : { registration: phone.registrationId }, result.operationId);
+        return result;
     }
     submitHost(operation, now) {
         requirePlatform('hostId' in operation.payload);
@@ -463,7 +625,7 @@ export class PlatformControl {
             requirePlatform(snapshot, 'authority/unavailable');
         const hostRow = this.hostRow(host.hostId);
         const deliveryOperation = { ...operation, status, controlCursor: increment(hostRow.next_cursor) };
-        this.enqueue(host, { kind: 'operation', operation: deliveryOperation }, snapshot, restrictive, snapshotNeeded && restrictive ? allowance : null);
+        this.enqueue(now, host, { kind: 'operation', operation: deliveryOperation }, snapshot, restrictive, snapshotNeeded && restrictive ? allowance : null);
         return this.insertOperation(deliveryOperation, host.hostId);
     }
     requireSettled(host) {
@@ -648,7 +810,7 @@ export class PlatformControl {
         else
             this.run('INSERT INTO platform_control_policies(host_id,revision,body) VALUES(?,?,?)', snapshot.hostId, snapshot.policyRevision, body);
     }
-    enqueue(host, intent, snapshot, restrictive, projection = null) {
+    enqueue(now, host, intent, snapshot, restrictive, projection = null, parentOperationId = null) {
         const row = this.hostRow(host.hostId);
         requirePlatform(row, 'authority/unavailable');
         const cursor = increment(row.next_cursor);
@@ -659,10 +821,11 @@ export class PlatformControl {
                 : { ...base, ...intent };
         if (snapshot)
             this.persistSnapshot(snapshot);
-        this.run(`INSERT INTO platform_control_outbox(host_id,cursor,operation_id,revision,restrictive,projection,body) VALUES(?,?,?,?,?,?,?)`, host.hostId, cursor, delivery.operationId, delivery.desiredRevision, Number(restrictive), projection === null ? null : platformCanonicalJson(projection), platformCanonicalJson(delivery));
+        this.run(`INSERT INTO platform_control_outbox(host_id,cursor,operation_id,revision,restrictive,projection,body,parent_operation_id,queued_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`, host.hostId, cursor, delivery.operationId, delivery.desiredRevision, Number(restrictive), projection === null ? null : platformCanonicalJson(projection), platformCanonicalJson(delivery), parentOperationId, now);
         this.run('UPDATE platform_control_hosts SET next_cursor=? WHERE host_id=?', cursor, host.hostId);
     }
-    queuePolicy(now, host, restrictive, allowance = {}) {
+    queuePolicy(now, host, restrictive, allowance = {}, parentOperationId) {
         host.desiredRevision = increment(host.desiredRevision);
         host.updatedAt = now;
         this.writeHost(host);
@@ -671,22 +834,22 @@ export class PlatformControl {
         const policy = restrictive ? null : this.buildSnapshot(host, host.desiredRevision, now, allowance);
         if (!restrictive)
             requirePlatform(policy, 'authority/unavailable');
-        this.enqueue(host, { kind: 'policy', operationId: platformId('op_') }, policy, restrictive, restrictive ? allowance : null);
+        this.enqueue(now, host, { kind: 'policy', operationId: platformId('op_') }, policy, restrictive, restrictive ? allowance : null, parentOperationId);
     }
     /** Invoked after account status/role or password epoch changes, in the account transaction. */
-    projectAccountPolicy(now, accountId) {
+    projectAccountPolicy(now, accountId, parentOperationId) {
         this.store.transaction(transactionNow => {
             requirePlatform(now === transactionNow, 'authority/unavailable');
             const account = this.account(accountId);
             requirePlatform(account, 'authority/unavailable');
             const projection = account.status === 'active' ? { account: accountId } : { deniedAccount: accountId };
             for (const row of this.all(`SELECT host_id FROM platform_control_members WHERE account_id=? ORDER BY host_id`, accountId)) {
-                this.queuePolicy(now, this.host(row.host_id), true, projection);
+                this.queuePolicy(now, this.host(row.host_id), true, projection, parentOperationId);
             }
         });
     }
     /** Project only hosts on which this login actually received a signed lease. */
-    projectLoginRevocation(now, accountId, loginSessionId, revokedAt = now) {
+    projectLoginRevocation(now, accountId, loginSessionId, revokedAt = now, parentOperationId) {
         this.store.transaction(transactionNow => {
             const login = this.login(loginSessionId);
             requirePlatform(now === transactionNow && login?.account_id === accountId && login.revoked_at === revokedAt, 'authority/unavailable');
@@ -711,7 +874,7 @@ export class PlatformControl {
                 host.updatedAt = now;
                 this.writeHost(host);
                 // Revocation signing needs only its own lifetime. Later policy snapshots include live rows.
-                this.enqueue(host, { kind: 'login-revocation', revocation }, null, true);
+                this.enqueue(now, host, { kind: 'login-revocation', revocation }, null, true, null, parentOperationId);
                 this.run(`INSERT INTO platform_control_revocations(host_id,login_session_id,retain_until,body) VALUES(?,?,?,?)`, row.host_id, loginSessionId, retainUntil, platformCanonicalJson(revocation));
                 this.store.audit(now, 'control.login-revocation', accountId, row.host_id, revocation.operationId);
             }
@@ -974,7 +1137,7 @@ export class PlatformControl {
             if (operation)
                 operation = this.writeOperation({ ...operation, status: ack.status, resultRevision: ack.resultRevision,
                     error: ack.error, updatedAt: now, lastReconciledAt: row.ack === null ? operation.lastReconciledAt : now });
-            this.run('UPDATE platform_control_outbox SET ack=? WHERE host_id=? AND cursor=?', body, hostId, row.cursor);
+            this.run('UPDATE platform_control_outbox SET ack=?,ack_at=? WHERE host_id=? AND cursor=?', body, ack.status === 'unknown' ? null : now, hostId, row.cursor);
             if (row.ack === null)
                 this.run('UPDATE platform_control_hosts SET consumed_cursor=? WHERE host_id=?', row.cursor, hostId);
             host.updatedAt = now;
@@ -983,6 +1146,11 @@ export class PlatformControl {
             this.cleanupRevocations(hostId, now);
             return { delivery, ack, operation };
         });
+    }
+    hasUnrepresentableRestriction(host) {
+        return !!this.get(`SELECT 1 FROM platform_control_outbox WHERE host_id=? AND revision>?
+      AND restrictive=1 AND projection IS NULL AND json_type(body,'$.snapshot')='null'
+      AND json_extract(body,'$.kind')<>'login-revocation' LIMIT 1`, host.hostId, host.appliedRevision);
     }
     liveLeaseSubject(input, now, requireAccessToken) {
         const account = this.activeAccount(input.accountId);
@@ -997,10 +1165,7 @@ export class PlatformControl {
         const host = this.host(input.hostId);
         requirePlatform(this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey), 'instance/mode-blocked');
         requirePlatform(host.mode !== null && host.pendingModeOperationId === null, 'instance/mode-blocked');
-        const unrepresentable = this.get(`SELECT 1 FROM platform_control_outbox WHERE host_id=? AND revision>?
-        AND restrictive=1 AND projection IS NULL AND json_type(body,'$.snapshot')='null'
-        AND json_extract(body,'$.kind')<>'login-revocation' LIMIT 1`, host.hostId, host.appliedRevision);
-        requirePlatform(!unrepresentable, 'authority/unavailable');
+        requirePlatform(!this.hasUnrepresentableRestriction(host), 'authority/unavailable');
         requirePlatform(host.status === 'enabled' && host.approval === 'approved'
             && (host.mode !== 'exclusive' || host.exclusiveOwnerAccountId === input.accountId), 'permission/denied');
         const phoneRow = this.phoneRow(input.registrationId);

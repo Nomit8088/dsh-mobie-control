@@ -36,8 +36,26 @@ export async function runPlatformCommand(cmd, values) {
         const port = Number(values.port ?? 8444);
         if (!Number.isInteger(port) || port < 0 || port > 65535)
             throw new Error('invalid port');
-        const live = await startPlatform({ ...options, signingKey: readFileSync(resolve(keyFile)), port });
-        console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin }));
+        const [publicPort, host, cert, key] = [values['distribution-port'], values['distribution-host'],
+            values['distribution-cert-file'], values['distribution-key-file']];
+        const distributionPort = Number(publicPort);
+        const hasTlsOptions = [publicPort, host, cert, key].some(value => value !== undefined);
+        if (hasTlsOptions && (publicPort === undefined || !Number.isInteger(distributionPort)
+            || distributionPort < 0 || distributionPort > 65535 || !cert || !key)) {
+            throw new Error('distribution TLS requires a valid --distribution-port and explicit certificate and key files');
+        }
+        const https = cert && key ? { port: distributionPort, host: host ?? '127.0.0.1',
+            tls: { cert: readFileSync(resolve(cert)), key: readFileSync(resolve(key)) } } : undefined;
+        const [javaPath, apksignerJarPath, certificateSha256] = [values['apk-java-path'],
+            values['apk-apksigner-jar'], values['apk-certificate-sha256']];
+        if ([javaPath, apksignerJarPath, certificateSha256].some(value => value !== undefined)
+            && (!javaPath || !apksignerJarPath || !certificateSha256)) {
+            throw new Error('App APK admission requires --apk-java-path, --apk-apksigner-jar and --apk-certificate-sha256 together');
+        }
+        const apkSignature = javaPath && apksignerJarPath && certificateSha256 ? { javaPath, apksignerJarPath, certificateSha256 } : undefined;
+        const live = await startPlatform({ ...options, signingKey: readFileSync(resolve(keyFile)), port,
+            distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature } });
+        console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort }));
         const shutdown = () => { void live.close(); };
         process.once('SIGINT', shutdown);
         process.once('SIGTERM', shutdown);

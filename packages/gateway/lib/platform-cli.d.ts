@@ -9,5 +9,13 @@ export interface PlatformCliOptions {
     'display-name'?: string;
     port?: string;
     limit?: string;
+    'update-public-key'?: string;
+    'distribution-port'?: string;
+    'distribution-host'?: string;
+    'distribution-cert-file'?: string;
+    'distribution-key-file'?: string;
+    'apk-java-path'?: string;
+    'apk-apksigner-jar'?: string;
+    'apk-certificate-sha256'?: string;
 }
 export declare function runPlatformCommand(cmd: string, values: PlatformCliOptions): Promise<void>;

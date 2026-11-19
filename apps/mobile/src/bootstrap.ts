@@ -20,7 +20,7 @@ import { createAppDiagnostics, observeDiagnosticClient } from "./native/diagnost
 import type { DiagnosticsRuntime } from "./contracts/diagnostics.ts";
 import * as ExpoCrypto from "expo-crypto";
 import type { KeyValueStore } from "./contracts/storage.ts";
-import type { ApkUpdateBridge } from "./contracts/update.ts";
+import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
 import type { AppDependencies, RunSelfTestRow } from "./store/deps.ts";
 import { createChatReducer } from "./chat/index.ts";
 import { createAppClient, pairWithQr, createPairingApi } from "./protocol/index.ts";
@@ -135,19 +135,11 @@ function createEventHub(): { events: ClientEvents; subscribe(handlers: EventList
   };
 }
 
-/**
- * The version this build reports, read from the platform.
- *
- * Deliberately not a literal: 关于, the drawer footer and the handshake must agree
- * with the installed APK, which is what the update check compares (`version.ts`).
- * A build that cannot ask the platform still gets the pinned fallback — this must
- * never be the reason bootstrap fails.
- */
-async function readInstalledAppVersion(update: ApkUpdateBridge): Promise<string> {
+async function readInstalledAppBuild(update: ApkUpdateBridge): Promise<AppBuildInfo | undefined> {
   try {
-    return resolveAppVersion((await update.getBuildInfo()).versionName);
+    return await update.getBuildInfo();
   } catch {
-    return resolveAppVersion(undefined);
+    return undefined;
   }
 }
 
@@ -165,7 +157,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   // Created once: the update bridge is both the version source below and the
   // store's APK self-update seam (docs/shared/protocol.md §15).
   const update = createNativeUpdateBridge();
-  const appVersion = await readInstalledAppVersion(update);
+  const installedBuild = await readInstalledAppBuild(update);
+  const appVersion = resolveAppVersion(installedBuild?.versionName);
 
   const settingsStore: KeyValueStore = createSecureStore("dsh-mobile/settings/v1/");
   const nativeModule = getNativeModule();
@@ -222,13 +215,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         // Hermes has no `crypto.subtle` (device-verified on app-release.apk): the protocol default
         // would throw while computing the device-key fingerprint, silently unwiring platform.
         sha256: platformSha256,
+        installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
         onInvalidated: () => platformBusiness?.disconnect(),
         onScopeRetired: async (scope) => {
           const retired = await notifications.retire(scope);
           if (!retired.completed) throw new Error("Platform notification retirement did not complete");
         },
       });
-      // Local-only hydration of the persisted session/scope/trust/time; never a network call.
       const initialized = await platformClient.init();
       if (!initialized.ok) {
         // Report the failing phase instead of a generic message so device logs are actionable.

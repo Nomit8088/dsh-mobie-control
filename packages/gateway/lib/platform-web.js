@@ -1,8 +1,12 @@
 import { randomBytes } from 'node:crypto';
-import { CONSOLE_ROUTES, consoleCredential, consoleHome, consoleLogin } from "./platform-console.js";
-import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
+import { isPlatformSessionId, platformCanonicalJson } from '@dsh-mobile/protocol';
+import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time } from "./platform-console.js";
+import { auditIdCheck, consoleAudit } from "./platform-console-audit.js";
+import { consoleDevices, consoleInstance, consoleInstances, consoleOperation, consoleOperations, consoleOverview, consolePhone, hostPath, link, list, operationPath as consoleOperationPath, personalAccess, phoneAuthorizations, phonePath, relatedAccountAccess, section, userPath } from "./platform-console-control.js";
+import { PlatformHttpError, requirePlatform, sha256 } from "./platform-common.js";
 import { wholeDomainConsent } from "./platform-fixed-domain.js";
 import { accountCheck, checkCsrf, cookie, emptyBody, exact, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, registrationCheck, roleCheck, textCheck } from "./platform-http-wire.js";
+import { PlatformVersionInventory } from "./platform-version.js";
 const sessionCookie = '__Host-cetus-platform';
 const preauthCookie = '__Host-cetus-csrf';
 const flags = 'Path=/; Secure; HttpOnly; SameSite=Strict';
@@ -10,16 +14,41 @@ const setCookie = (name, value, seconds) => `${name}=${value}; ${flags}; Max-Age
 const webCsrf = (session) => Buffer.from(sha256(`cetus-web-csrf-v1:${session}`), 'hex').toString('base64url');
 const browser = (path) => !path.startsWith('/api/');
 const source = 'serve:loopback';
-const escape = (v) => String(v).replace(/[&<>"']/g, symbol => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[symbol]);
 const state = (v) => v === 'active' || v === 'disabled';
+const access = (v) => v === 'enabled' || v === 'disabled' || v === 'revoked';
+const review = (v) => v === 'yes' || v === 'no';
+const revision = (v) => typeof v === 'string' && Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(v));
+const positiveRevision = (v) => revision(v) && v !== '0';
+const consolePages = new Set([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
+    CONSOLE_ROUTES.instances, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
+const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
+export function platformWebSession(req) {
+    const token = cookie(req, sessionCookie);
+    return token ? { token, csrf: webCsrf(token) } : null;
+}
 export class PlatformWeb {
     store;
     auth;
     control;
-    constructor(store, auth, control) {
+    versions;
+    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control)) {
         this.store = store;
         this.auth = auth;
         this.control = control;
+        this.versions = versions;
+    }
+    versionItems(query = {}) {
+        const items = [];
+        let cursor = null;
+        do {
+            const page = this.versions.list({ ...query, limit: 100, ...(cursor ? { cursor } : {}) });
+            items.push(...page.items);
+            cursor = page.nextCursor;
+        } while (cursor);
+        return items;
+    }
+    appVersions(accountId) {
+        return new Map(this.versionItems({ product: 'app', accountId }).flatMap(item => item.registrationId ? [[item.registrationId, item]] : []));
     }
     origin(req) {
         requirePlatform(header(req, 'origin') === this.store.origin && header(req, 'authorization') === undefined, 'permission/denied');
@@ -33,91 +62,132 @@ export class PlatformWeb {
         return token;
     }
     redirect(res, to) { res.writeHead(303, { Location: to }); res.end(); }
-    home(res, principal, csrf, issue, message) {
-        const admin = principal.account.role === 'admin';
-        const actor = principal.account.accountId;
-        const accounts = admin ? this.auth.listAccounts(principal) : undefined;
-        const panel = admin ? this.panel(actor, csrf) : '';
-        htmlResponse(res, 200, consoleHome({ principal, csrf, accounts, issue, message }).replace('</main>', `${panel}</main>`));
-    }
-    panel(actor, csrf) {
-        const hosts = this.control.instances(actor, true);
-        const phones = this.control.registrations(actor, true);
-        const form = (type, target, revision, fields, label) => `<form method="post" action="/admin/control">
-      <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="operationId" value="${platformId('op_')}">
-      <input type="hidden" name="type" value="${type}"><input type="hidden" name="target" value="${escape(target)}">
-      <input type="hidden" name="expectedRevision" value="${revision}">${fields}<button>${label}</button></form>`;
-        const status = '<label>Access <select name="status"><option>enabled</option><option>disabled</option><option>revoked</option></select></label>';
-        const approve = '<label>Review <select name="approval"><option value="yes">Approve</option><option value="no">Reject</option></select></label>';
-        const account = '<label>Account ID <input name="accountId" required></label>';
-        const hostCards = hosts.map(h => `<li><h3>${escape(h.displayName)}</h3><p><code>${h.hostId}</code> · ${h.approval} · ${h.status} · mode ${h.mode ?? 'unconfirmed'} · desired ${h.desiredRevision} / applied ${h.appliedRevision}</p>
-      <p>Key fingerprint <code>${h.hostKeyFingerprint}</code></p>
-      ${form('instance.approval.set', h.hostId, h.desiredRevision, approve, 'Review instance')}
-      ${form('instance.status.set', h.hostId, h.desiredRevision, status, 'Set instance access')}
-      ${form('instance.mode.set', h.hostId, h.desiredRevision, '<label>Mode <select name="mode"><option>exclusive</option><option>shared</option></select></label><label>Exclusive owner account ID <input name="accountId"></label>', 'Request mode')}
-      ${form('instance.member.set', h.hostId, h.desiredRevision, account + status, 'Set membership')}
-      ${form('instance.phone-grant.set', h.hostId, h.desiredRevision, '<label>Phone registration ID <input name="registrationId" required></label>' + status, 'Set phone grant')}</li>`).join('');
-        const phoneCards = phones.map(p => `<li><p><code>${p.registrationId}</code> · ${p.accountId} · ${p.deviceId} · ${p.approval} · ${p.status}</p>
-      <p>Key fingerprint <code>${p.deviceKeyFingerprint}</code></p>
-      ${form('registration.approval.set', p.registrationId, p.revision, approve, 'Review phone')}
-      ${form('registration.status.set', p.registrationId, p.revision, status, 'Set phone access')}</li>`).join('');
-        const recent = this.store.db.prepare("SELECT json_extract(body,'$.operationId') AS operation_id, json_extract(body,'$.status') AS status FROM platform_control_operations ORDER BY rowid DESC LIMIT 30").all();
-        return `<section><h2>Instances</h2><ul>${hostCards}</ul></section><section><h2>Phone registrations</h2><ul>${phoneCards}</ul></section>
-      <section><h2>Control results</h2><ul>${recent.map(op => `<li><a href="/admin/operations/${escape(op.operation_id)}">${escape(op.operation_id)}</a> · ${escape(op.status)}</li>`).join('')}</ul></section>`;
+    browserPage(context, path) {
+        const { principal } = context;
+        const accountId = principal.account.accountId;
+        return this.store.transaction(now => {
+            if (path === CONSOLE_ROUTES.me || (path === '/' && principal.account.role !== 'admin')) {
+                const sessions = this.store.db.prepare(`SELECT login_session_id,client_type,device_key_fingerprint,created_at,last_active_at,
+          access_expires_at,absolute_expires_at,revoked_at FROM platform_login_sessions WHERE account_id=? ORDER BY created_at DESC LIMIT 100`).all(accountId);
+                const logins = section('My login sessions', list(sessions.map(session => {
+                    const current = session.login_session_id === principal.loginSessionId;
+                    const status = session.revoked_at !== null ? 'Revoked' : now >= session.absolute_expires_at ? 'Expired'
+                        : now >= session.access_expires_at ? 'Access expired' : 'Active';
+                    return rows([['Session ID', code(session.login_session_id)], ['Client', `${session.client_type}${current ? ' · current browser' : ''}`],
+                        ['Status', status], ['Opened', time(session.created_at)], ['Last activity', time(session.last_active_at)], ['Access expires', time(session.access_expires_at)],
+                        ['Absolute expiry', time(session.absolute_expires_at)], ...(session.device_key_fingerprint ? [['Phone fingerprint', code(session.device_key_fingerprint)]] : [])]);
+                }), 'No login sessions.'));
+                const instances = this.control.consoleHosts(accountId, now).map(view => ({ view, access: this.control.consoleHostAccess(accountId, view) }));
+                return consolePersonal(context, logins + personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)));
+            }
+            requirePlatform(principal.account.role === 'admin', 'permission/denied');
+            const [, group, id] = consoleDetail.exec(path) ?? [];
+            const operationViews = (attentionOnly = false) => this.control.consoleOperations(accountId, attentionOnly)
+                .map(operation => this.control.consoleOperation(accountId, operation.operationId, now));
+            if (path === CONSOLE_ROUTES.audit || group === 'audit') {
+                requirePlatform(id === undefined || auditIdCheck(id), 'resource/not-found');
+                return consoleAudit(context, this.store, id);
+            }
+            if (path === CONSOLE_ROUTES.operations)
+                return consoleOperations(context, operationViews());
+            if (group === 'operations') {
+                requirePlatform(operationIdCheck(id), 'resource/not-found');
+                const operation = this.control.consoleOperation(accountId, id, now);
+                requirePlatform(operation, 'resource/not-found');
+                return consoleOperation(context, operation);
+            }
+            const accounts = () => this.auth.listAccounts(principal);
+            if (path === CONSOLE_ROUTES.users)
+                return consoleUsers(context, accounts());
+            const hosts = this.control.consoleHosts(accountId, now, true);
+            if (path === CONSOLE_ROUTES.instances)
+                return consoleInstances(context, hosts);
+            const phones = this.control.consolePhones(accountId, true);
+            if (path === '/' || path === CONSOLE_ROUTES.overview)
+                return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems());
+            if (path === CONSOLE_ROUTES.devices)
+                return consoleDevices(context, accounts(), hosts, phones, this.appVersions());
+            if (group === 'instances') {
+                const view = hosts.find(view => view.host.hostId === id);
+                requirePlatform(view, 'resource/not-found');
+                const report = this.versions.list({ product: 'bridge', hostId: view.host.hostId, limit: 1 }).items[0];
+                return consoleInstance(context, view, hosts, accounts(), phones, this.control.consoleHostAccess(accountId, view, true), this.control.consoleMode(accountId, view.host.hostId), this.control.consoleInventory(accountId, view.host.hostId), report?.lastReportedAt ?? null);
+            }
+            const instanceAccess = () => hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true) }));
+            if (group === 'devices') {
+                const phone = phones.find(phone => phone.registrationId === id);
+                requirePlatform(phone, 'resource/not-found');
+                const report = this.versions.list({ product: 'app', registrationId: phone.registrationId, limit: 1 }).items[0];
+                return consolePhone(context, phone, phones, accounts(), phoneAuthorizations(phone.registrationId, instanceAccess()), report);
+            }
+            const account = accounts().find(account => account.accountId === id);
+            requirePlatform(account, 'resource/not-found');
+            const memberships = instanceAccess().flatMap(({ view, access }) => {
+                const members = access.members.filter(member => member.accountId === account.accountId);
+                return members.length ? [{ view, access: { members, grants: [] } }] : [];
+            });
+            return consoleAccount(context, account, relatedAccountAccess(phones.filter(phone => phone.accountId === account.accountId), memberships));
+        });
     }
     controlIntent(form, actor) {
         const { type, target, operationId } = form;
-        const expectedRevision = Number(form.expectedRevision);
-        requirePlatform(operationIdCheck(operationId) && Number.isSafeInteger(expectedRevision) && expectedRevision >= 0 && form.expectedRevision === String(expectedRevision));
-        const base = { operationId, expectedRevision };
-        const status = form.status;
-        if (type === 'user.profile.set' || type === 'user.role.set' || type === 'user.status.set') {
-            requirePlatform(accountCheck(target));
-            if (type === 'user.profile.set') {
-                requirePlatform(textCheck(form.displayName));
-                return { ...base, type, payload: { accountId: target, displayName: form.displayName } };
-            }
-            if (type === 'user.role.set') {
-                requirePlatform(roleCheck(form.role));
-                return { ...base, type, payload: { accountId: target, role: form.role } };
-            }
-            requirePlatform(state(status));
-            return { ...base, type, payload: { accountId: target, status } };
-        }
-        const access = status === 'enabled' || status === 'disabled' || status === 'revoked' ? status : null;
-        if (type === 'registration.approval.set' || type === 'registration.status.set') {
-            requirePlatform(registrationCheck(target));
-            if (type === 'registration.approval.set') {
-                requirePlatform(form.approval === 'yes' || form.approval === 'no');
-                return { ...base, type, payload: { registrationId: target, approved: form.approval === 'yes' } };
-            }
-            requirePlatform(access);
-            return { ...base, type, payload: { registrationId: target, status: access } };
-        }
-        requirePlatform(hostIdCheck(target));
+        const fields = { csrf: textCheck, type: textCheck, operationId: operationIdCheck, expectedRevision: revision };
+        const baseFields = exact({ csrf: form.csrf, type, operationId, expectedRevision: form.expectedRevision }, fields);
+        const base = { operationId: baseFields.operationId, expectedRevision: Number(baseFields.expectedRevision) };
+        const user = { ...fields, target: accountCheck };
+        const phone = { ...fields, target: registrationCheck };
+        const host = { ...fields, target: hostIdCheck };
         switch (type) {
-            case 'instance.approval.set':
-                requirePlatform(form.approval === 'yes' || form.approval === 'no');
-                return { ...base, type, payload: { hostId: target, approved: form.approval === 'yes' } };
-            case 'instance.status.set':
-                requirePlatform(access);
-                return { ...base, type, payload: { hostId: target, status: access } };
+            case 'user.profile.set': {
+                const { target, displayName } = exact(form, { ...user, displayName: textCheck });
+                return { ...base, type, payload: { accountId: target, displayName } };
+            }
+            case 'user.role.set': {
+                const { target, role } = exact(form, { ...user, role: roleCheck });
+                return { ...base, type, payload: { accountId: target, role } };
+            }
+            case 'user.status.set': {
+                const { target, status } = exact(form, { ...user, status: state });
+                return { ...base, type, payload: { accountId: target, status } };
+            }
+            case 'registration.approval.set': {
+                const { target, approval } = exact(form, { ...phone, approval: review });
+                return { ...base, type, payload: { registrationId: target, approved: approval === 'yes' } };
+            }
+            case 'registration.status.set': {
+                const { target, status } = exact(form, { ...phone, status: access });
+                return { ...base, type, payload: { registrationId: target, status } };
+            }
+            case 'instance.approval.set': {
+                const { target, approval } = exact(form, { ...host, approval: review });
+                return { ...base, type, payload: { hostId: target, approved: approval === 'yes' } };
+            }
+            case 'instance.status.set': {
+                const { target, status } = exact(form, { ...host, status: access });
+                return { ...base, type, payload: { hostId: target, status } };
+            }
             case 'instance.mode.set': {
                 if (form.mode === 'shared') {
-                    requirePlatform(form.accountId === '');
+                    exact(form, { ...host, mode: literal('shared'), accountId: literal('') });
                     return { ...base, type, payload: { hostId: target, mode: 'shared', exclusiveOwnerAccountId: null } };
                 }
-                requirePlatform(form.mode === 'exclusive' && accountCheck(form.accountId));
-                return { ...base, type, payload: { hostId: target, mode: 'exclusive', exclusiveOwnerAccountId: form.accountId } };
+                const { target: hostId, accountId } = exact(form, { ...host, mode: literal('exclusive'), accountId: accountCheck });
+                return { ...base, type, payload: { hostId, mode: 'exclusive', exclusiveOwnerAccountId: accountId } };
             }
-            case 'instance.member.set':
-                requirePlatform(access && accountCheck(form.accountId));
-                return { ...base, type, payload: { hostId: target, status: access, accountId: form.accountId } };
+            case 'instance.member.set': {
+                const { target, accountId, status } = exact(form, { ...host, accountId: accountCheck, status: access });
+                return { ...base, type, payload: { hostId: target, accountId, status } };
+            }
             case 'instance.phone-grant.set': {
-                requirePlatform(access && registrationCheck(form.registrationId));
-                const p = this.control.registrations(actor, true).find(p => p.registrationId === form.registrationId);
+                const { target, registrationId, status } = exact(form, { ...host, registrationId: registrationCheck, status: access });
+                const p = this.control.registrations(actor, true).find(p => p.registrationId === registrationId);
                 requirePlatform(p, 'resource/not-found');
-                return { ...base, type, payload: { hostId: target, status: access, accountId: p.accountId, deviceId: p.deviceId, registrationId: p.registrationId } };
+                return { ...base, type, payload: { hostId: target, status, accountId: p.accountId, deviceId: p.deviceId, registrationId } };
+            }
+            case 'session.owner.assign': {
+                const { target, sessionId, accountId, aclRevision } = exact(form, { ...host, sessionId: isPlatformSessionId,
+                    accountId: accountCheck, aclRevision: positiveRevision });
+                return { ...base, type, payload: { hostId: target, sessionId, ownerAccountId: accountId, expectedAclRevision: Number(aclRevision) } };
             }
             default: throw new PlatformHttpError('request/invalid');
         }
@@ -166,14 +236,16 @@ export class PlatformWeb {
         const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
         const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
         const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
-        const known = path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
+        const adminPage = consolePages.has(path) || consoleDetail.test(path);
+        const known = adminPage || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
             || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || operationPath || sessionInventoryPath
             || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations'].includes(path);
         if (!known)
             return false;
         const session = cookie(req, sessionCookie);
-        if (method === 'GET' && path === '/' && (!session || !this.auth.webPrincipal(session, false))) {
+        if (method === 'GET' && (path === '/' || path === CONSOLE_ROUTES.me || adminPage)
+            && (!session || !this.auth.webPrincipal(session, false))) {
             this.redirect(res, CONSOLE_ROUTES.login);
             return true;
         }
@@ -192,12 +264,13 @@ export class PlatformWeb {
         const actor = this.auth.webPrincipal(session);
         requirePlatform(actor, 'auth/invalid');
         const accountId = actor.account.accountId;
-        const adminPath = /^\/(?:api\/v1\/)?admin\//.test(path);
+        const context = { principal: actor, csrf };
+        const adminPath = adminPage || /^\/(?:api\/v1\/)?admin\//.test(path);
         if (adminPath)
             requirePlatform(actor.account.role === 'admin', 'permission/denied');
         if (method === 'GET') {
-            if (path === '/')
-                this.home(res, actor, csrf);
+            if (path === '/' || path === CONSOLE_ROUTES.me || adminPage)
+                htmlResponse(res, 200, this.browserPage(context, path));
             else if (path === '/api/v1/me')
                 jsonResponse(res, 200, actor);
             else if (path === '/api/v1/admin/users')
@@ -211,18 +284,31 @@ export class PlatformWeb {
             else if (path === '/api/v1/admin/audit')
                 jsonResponse(res, 200, this.store.db.prepare('SELECT id,at,event,actor,subject,detail FROM platform_audit ORDER BY id DESC LIMIT 100').all());
             else if (operationPath) {
-                const operation = this.control.operation(accountId, operationPath[1]);
-                requirePlatform(operation, 'resource/not-found');
-                if (html)
-                    htmlResponse(res, 200, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Control result</title><main><p><a href="/">Console</a></p><h1>Control result</h1><pre>${escape(JSON.stringify(operation, null, 2))}</pre></main></html>`);
-                else
+                const id = operationPath[1];
+                if (html) {
+                    const view = this.store.transaction(now => this.control.consoleOperation(accountId, id, now));
+                    requirePlatform(view, 'resource/not-found');
+                    htmlResponse(res, 200, consoleOperation(context, view));
+                }
+                else {
+                    const operation = this.control.operation(accountId, id);
+                    requirePlatform(operation, 'resource/not-found');
                     jsonResponse(res, 200, operation);
+                }
             }
             else
                 return false;
             return true;
         }
         const input = form ?? await jsonBody(req);
+        if (form && path === CONSOLE_ROUTES.operations) {
+            this.redirect(res, consoleOperationPath(exact(form, { csrf: textCheck, operationId: operationIdCheck }).operationId));
+            return true;
+        }
+        if (form && path === CONSOLE_ROUTES.audit) {
+            this.redirect(res, `${CONSOLE_ROUTES.audit}/${exact(form, { csrf: textCheck, subject: auditIdCheck }).subject}`);
+            return true;
+        }
         if (path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout') {
             if (form)
                 exact(form, { csrf: textCheck });
@@ -265,36 +351,66 @@ export class PlatformWeb {
             const requestId = form ? exact(form, { csrf: textCheck, requestId: operationIdCheck }).requestId : exact(input, { operationId: operationIdCheck }).operationId;
             issue = action === 'reinvite' || action === 'invitations' ? this.auth.reinvite(actor, target, requestId) : this.auth.resetPassword(actor, target, requestId);
         }
-        else if (path === '/admin/control' || path === '/api/v1/admin/control-operations') {
-            const operation = this.store.transaction(() => {
-                const current = this.auth.webPrincipal(session, false);
-                requirePlatform(current?.account.role === 'admin', 'permission/denied');
-                // The whole-domain consent claim needs its own copy of the consent literal; only the JSON
-                // surface accepts it, the HTML form keeps its generic operation intents.
-                if (!form && input.type === 'fixed-owner.claim') {
-                    const claim = exact(input, { type: literal('fixed-owner.claim'), operationId: operationIdCheck,
-                        expectedRevision: positiveCheck, hostId: hostIdCheck, domainId: fingerprintCheck,
-                        ownerAccountId: accountCheck, consent: textCheck });
-                    requirePlatform(claim.consent === wholeDomainConsent, 'request/invalid');
-                    return this.control.claimFixedOwner(current.account.accountId, { hostId: claim.hostId,
-                        domainId: claim.domainId, ownerAccountId: claim.ownerAccountId, operationId: claim.operationId,
-                        expectedRevision: claim.expectedRevision, consent: claim.consent });
-                }
-                const intent = form ? this.controlIntent(form, accountId) : input;
-                requirePlatform(intent && typeof intent === 'object');
-                return typeof intent.type === 'string' && intent.type.startsWith('user.')
-                    ? this.auth.submitUserOperation(current, intent) : this.control.submit(accountId, intent);
-            });
-            if (html)
-                this.redirect(res, `/admin/operations/${operation.operationId}`);
-            else
-                jsonResponse(res, ['pending_sync', 'applying', 'submitted', 'unknown'].includes(operation.status) ? 202 : 200, operation);
+        else if (path === CONSOLE_ROUTES.control || path === '/api/v1/admin/control-operations') {
+            try {
+                const operation = this.store.transaction(() => {
+                    const current = this.auth.webPrincipal(session, false);
+                    requirePlatform(current?.account.role === 'admin', 'permission/denied');
+                    const currentAccountId = current.account.accountId;
+                    if (input?.type === 'fixed-owner.claim') {
+                        const shared = { type: literal('fixed-owner.claim'), operationId: operationIdCheck, domainId: fingerprintCheck,
+                            consent: literal(wholeDomainConsent) };
+                        if (form) {
+                            const { target, accountId, expectedRevision, domainId, operationId, consent } = exact(form, {
+                                ...shared, csrf: textCheck, target: hostIdCheck, accountId: accountCheck, expectedRevision: positiveRevision
+                            });
+                            return this.control.claimFixedOwner(currentAccountId, { hostId: target, ownerAccountId: accountId,
+                                expectedRevision: Number(expectedRevision), domainId, operationId, consent });
+                        }
+                        const claim = exact(input, { ...shared, expectedRevision: positiveCheck, hostId: hostIdCheck, ownerAccountId: accountCheck });
+                        return this.control.claimFixedOwner(currentAccountId, claim);
+                    }
+                    const intent = form ? this.controlIntent(form, currentAccountId) : input;
+                    requirePlatform(intent && typeof intent === 'object');
+                    return typeof intent.type === 'string' && intent.type.startsWith('user.')
+                        ? this.auth.submitUserOperation(current, intent) : this.control.submit(currentAccountId, intent);
+                });
+                if (html)
+                    this.redirect(res, consoleOperationPath(operation.operationId));
+                else
+                    jsonResponse(res, ['pending_sync', 'applying', 'submitted', 'unknown'].includes(operation.status) ? 202 : 200, operation);
+            }
+            catch (error) {
+                if (!form || !(error instanceof PlatformHttpError) || !operationIdCheck(form.operationId) || error.status >= 500)
+                    throw error;
+                const { operationId, target } = form;
+                const host = hostIdCheck(target);
+                const firstAssignment = form.type === 'session.owner.assign';
+                const reload = host ? `${hostPath(target)}${firstAssignment ? '#first-assignment' : ''}`
+                    : registrationCheck(target) ? phonePath(target) : accountCheck(target) ? userPath(target) : CONSOLE_ROUTES.overview;
+                this.store.transaction(now => {
+                    const current = this.auth.webPrincipal(session, false);
+                    requirePlatform(current?.account.role === 'admin', 'permission/denied');
+                    this.store.audit(now, 'control.rejected', current.account.accountId, auditIdCheck(target) || registrationCheck(target) ? target : operationId, platformCanonicalJson({ operationId, reason: error.code }));
+                });
+                const reason = error.code === 'revision/conflict' ? 'The instance, account, registration or inventory revision has changed. Open the current details, review the revisions and submit again.'
+                    : error.code === 'account/last-admin' ? 'The last active administrator must remain active and retain the administrator role.'
+                        : error.code === 'operation/conflict' ? 'This operation ID already identifies a different request. Check the original operation before making another change.'
+                            : error.code === 'instance/mode-blocked' ? 'The current instance mode or its supported capabilities block this action.'
+                                : form.type === 'instance.member.set' && error.code === 'permission/denied'
+                                    ? 'Membership is blocked by the current account or instance state. In exclusive mode, switch to shared mode before enabling a second member, when supported.'
+                                    : 'The request was rejected. Review the current details before submitting another change.';
+                htmlResponse(res, error.status, page('Control request rejected', `<p role="alert">${reason}</p>
+          ${rows([['Original operation ID', code(operationId)], ['Reason', code(error.code)]])}
+          <p>${link(reload, 'Open current details')} · ${link(`${CONSOLE_ROUTES.audit}/${operationId}`, 'Find audit events')}${error.code === 'operation/conflict'
+                    ? ` · ${link(consoleOperationPath(operationId), 'Check the original operation ID')}` : ''}</p>`, context, CONSOLE_ROUTES.operations));
+            }
             return true;
         }
         else
             return false;
         if (html)
-            this.home(res, actor, csrf, issue);
+            htmlResponse(res, 200, consoleUsers(context, this.auth.listAccounts(actor), issue));
         else
             jsonResponse(res, issue?.replayed ? 200 : 201, issue);
         return true;

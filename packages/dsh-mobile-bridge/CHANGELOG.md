@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 平台控制启动在中心不可用后重试经主机钥授权的注册。中心用注册记录 Bridge、DSH 版本及系统信息，用后续认证联系更新主机新鲜度。兼容声明与实际运行组合分别核验。
+
 - 阶段 D 在隔离环境实现共享会话 ACL、私有创建和 fork、在线回执 CAS、首次归属与显式模式转换。按当前账号和会话授权筛选列表、历史、待处理项和文件，并在异步返回与副作用提交前复查。撤销精确到账号与会话。原操作结果缺少可靠宿主证据时保持 unknown。生产共享和双向转换仍依赖 A05 的原根全写者证据。见[阶段 D 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-d-evidence.md)。
 
 - 增加默认关闭的同包 JSONL provider 身份核对、原历史 catalog 与本地观察水位，并在 `platformProviderEnabled=true` 时按 `platformHistoryRoot` 装配生产身份（`hostId`、canonical 根、物理域、已加载产物与启动代次；默认关闭，替换测试注入路径）。新增首次固定 owner 实例级独享：原根 marker 与相邻 anchor 双证据认领、authority 代次 floor、固定域 authority 门（provider 身份、认领、fresh checkpoint、当前策略与游标同时成立才提交模式、解析业务绑定或允许准入）、transport 启动后补报 `/mobile/v3` endpoint、poll checkpoint 与手机绑定严格校验。协作写者可撤销登记并排空，原根的跨进程写者仍阻断生产模式。加固 authority 在异常退出、目录 flush 失败、未来 schema 与备份恢复时的判定。见[宿主和恢复取证](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md#宿主生产支撑复验)。

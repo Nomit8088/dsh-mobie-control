@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 阶段 E 增加 Web 概览、审核与授权详情、逐宿主控制结果、审计和个人中心。逐登录撤销支持原交付 ID、签名 ACK 结果摘要和逐主机历史。手机审批和撤销保持实际 actor 与受影响账号可查。控制和库存共用主机的 60 秒签名联系窗口，安装版本及最后报告时间独立显示。
+- 增加三产品版本目录、App 签名清单与 APK 上传、不可变目标和只读分发。App 校验要求实际二进制 `android:versionCode`、Android SDK 包签名验证与预期证书。发布根绑定更新公钥。发布与撤回使用 feed CAS、SQLite 操作账本及 live 摘要恢复，暂时不可读保留原 ID。停用旧 Bearer 发布写入。账号手机和主机版本库存以签名身份登记，平台数据库升级到 schema 4。验收边界见[阶段 E 证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-e-evidence.md)。
+
 - 阶段 D 增加共享名单在线核验及短期签名回执、限时未归属元数据和管理员首次分配 CAS。Gateway 核对当前实例、账号、登录和手机资格。会话 ACL、历史、正文与文件均由 Bridge 管理。共享和双向转换的生产准入仍受 A05 约束。见[阶段 D 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-d-evidence.md)。
 
 ### 阶段 C 固定 owner 首次独享（工作区交付，隔离实现）

@@ -1,6 +1,6 @@
 # Gateway 开发与运维
 
-状态：当前开发源码指南。适用于默认 APK 分发服务和阶段 B 的独立 Gateway 平台控制面。现行手机业务认证与吊销由 bridge 本地负责。阶段 B 的平台控制面仅用于隔离研发和中心端测试，生产启用仍受 A-04/A-05 约束。历史生产记录对应各自版本，部署资产及原环境路径见[部署手册](../../deploy/README.md)。
+状态为当前开发源码指南，适用于旧 APK 快照只读服务和 `platform-start` 独立平台控制面、管理台与发布目录。隔离验证和现场启用的边界分别见[阶段 E 交接](plans/unified-platform-user-permissions/phase-e-evidence.md)。历史生产记录和部署资产见[部署手册](../../deploy/README.md)。
 
 ## 构建与运行
 
@@ -34,7 +34,7 @@ node packages/gateway/lib/cli.js audit --limit 50 --data-dir <DATA_DIR>
 
 `status` 显示分发服务、数据库与最新发布；无 join-code、revoke 或业务 credential rotate。管理 `GET /admin/status` 为 `{gatewayId,service:"apk-distribution",updatesEnabled,latestRelease}`；`GET /admin/audit` 查询更新审计。旧 `/admin/join-code`、`revoke-*` 经过同一 Bearer 鉴权后返回 404。
 
-CLI 的 `--port` 只修改公开端口。管理地址/端口由 `GatewayServer` 的 `adminHost/adminPort` 配置；管理面保持 loopback，远程发布通过 SSH 转发，不开放 8444。
+旧 CLI 的 `--port` 只修改公开读端口。旧管理地址/端口由 `GatewayServer` 的 `adminHost/adminPort` 配置，保持 loopback。新发布由 `platform-start` 下的 `/console/releases` 完成。
 
 ## 数据与不兼容迁移
 
@@ -51,22 +51,11 @@ CLI 的 `--port` 只修改公开端口。管理地址/端口由 `GatewayServer` 
 
 在部署新程序或使用 CLI 打开旧库前，先备份一致 SQLite、TLS、admin token 和发布目录。使用停服一致备份或 SQLite 在线备份。分发库启动不再强制切换到 WAL。若现有库有非空 WAL，程序停止打开，须由运维保留一致备份并核对后 checkpoint。Linux 专用账户/dataDir 0700、敏感文件 0600；Windows 落实对应 ACL。更新目录公开，不存凭据。当前任务没有运行线上迁移、重启或删除任何线上记录。
 
-## APK 发布管理
+## APK 分发入口
 
-公开 `GET/HEAD /v1/updates/apk/manifest` 和 `/v1/updates/apk/<artifact>`，APK GET 支持单段 Range。管理接口保留：
+旧默认 `start` 模式继续从旧目录读取已发布字节。管理 Bearer 只可查询 `GET /admin/updates`、`GET /admin/updates/artifact?name=<name>`、状态和审计。认证后的 `stage`、`activate`、`deactivate`、`remove` 写请求返回 410。发布脚本的静态 token 写入口已退役。新发布只通过 `platform-start` 的 `/console/releases` 执行，详见下方启用步骤。
 
-| 方法 | 路径 | 用途 |
-| --- | --- | --- |
-| GET | `/admin/updates` | live、库存、激活账本 |
-| GET | `/admin/updates/artifact?name=<name>` | 单件大小、时间及摘要 |
-| POST | `/admin/updates/stage?artifact=<name>[&overwrite=1]` | 流式上传 APK 原始字节 |
-| POST | `/admin/updates/activate[?allowDowngrade=1]` | 校验并原子激活 manifest 原始字节 |
-| POST | `/admin/updates/deactivate` | 幂等撤回 live |
-| POST | `/admin/updates/remove` | 删除非 live 引用的产物 |
-
-上传临时文件、流式摘要、签名/时间窗/递增版本检查、原子激活及审计均保留。APK 上限 256 MiB，清单上限 64 KiB；拒绝软链、非普通文件与目录穿越。发布私钥离线保管，服务只需更新公钥；App 仍独立验签，Android 覆盖安装还需相同 APK 签名和递增 versionCode。清单格式 `dshmobile/update-apk/v1` 不随业务 mobile/v2 改动。
-
-工具：[离线签名](../../tools/release/publish.mjs)、[上传管理](../../tools/release/upload.mjs)。完整字段/错误码与重传、撤回、回滚限制见[协议 §15](../shared/protocol.md#15-app-在线更新apk2026-10-22)。App 更新源与业务配对独立；分发服务离线不影响已安装 App 对在线 bridge 的访问。
+新服务从独立目录提供 `GET/HEAD /v1/updates/apk/manifest` 和 `/v1/updates/apk/<artifact>`，仅返回当前 live 选择的 APK，GET 支持单段 Range。APK 上限 256 MiB，清单上限 64 KiB。Android 包签名在构建端完成，使用[离线签名工具](../../tools/release/publish.mjs)对实际 APK 生成更新清单。Gateway 验证更新签名、摘要和二进制清单中必需的 `android:versionCode`，并调用配置的 Android SDK `apksigner` 验证 APK 包签名与唯一预期证书。服务配置只需公钥和签名证书摘要。App 独立验签，系统仍负责实际安装。分发与业务准入独立。字段见[协议 §15](../shared/protocol.md#15-app-在线更新apk2026-10-22)。
 
 ## 阶段 B 隔离平台控制面
 
@@ -108,8 +97,30 @@ Bridge 在认证控制轮询发现更高的待处理限制修订时，先持久�
 
 D24 的管理员接口仅返回最近一次报告的未分配或未知会话元数据。管理员只能以新鲜 `unassigned` 项的 ACL 修订和中心实例期望修订提交 `session.owner.assign`。报告满 60 秒、实例修订变化、策略过期或进程重启后，应等待 Bridge 重新报告。`unknown` 项须由 Bridge 按原业务操作 ID 核验。首次分配须等 Bridge 完成本机 CAS 并 ACK，再按原控制操作 ID 查询确认。内容访问依旧要求管理员账号具备相应的实例授权与会话 ACL。管理接口见[阶段 D 契约](plans/unified-platform-user-permissions/phase-d-contracts.md)。
 
+## 阶段 E 启用与回退
+
+### 隔离启用与复查
+
+1. 用新数据根、独立见证和测试 Ed25519 信任材料执行上文 `platform-init` 和 `platform-bootstrap`。只在获准的目标 Mac 和 Tailnet origin 配置 Serve 到可用的 loopback 端口。确认可信 Host、HTTPS origin、issuer 与 keyset；确认现有 DSH 工程与会话目录可读且保留一致备份。
+2. `platform-start` 默认创建 `<data-dir>/release-catalog`。以平台管理员登录，重新登记每台实例与每个账号手机，按总设计核对身份和指纹，再颁发授权。保留 DSH 工程和会话内容；先按主机证据核对未归属清单，以当前修订逐项首次分配。旧 owner、绑定、登录与租约不导入。逐机核对精确 ACK，再让测试账号建立业务连接。真实初始模式、转换和共享的开放条件见阶段 E 交接。
+3. 在 `/console` 用待处理列表定位审核、策略、同步和未知操作。用 `/me` 验证普通用户自身范围，用 `/console/versions` 对照发布与上报。主机在线与控制页共用 60 秒签名联系窗口，重启后等待重新联系。库存保留上次联系和版本上报各自的时间。检查错凭据、旧 schema、逐登录撤销、外部共享接收人失权和在途模式期间的限制修订。
+4. 从停止运行的副本备份主库、见证、日志和制品；见证置于独立故障恢复域。启用前先保留一个实际下载检查基准，记录证书 SPKI、清单原文摘要、APK 摘要与 HEAD/Range。工程证据和真实组合见[阶段 E 交接](plans/unified-platform-user-permissions/phase-e-evidence.md)。
+
+### 发布写者与下载接管
+
+1. 停止旧写任务、退役旧 token 入口，核对进程管理器、容器卷、脚本、SSH/scp 账号和旧实例配置。撤销旧服务账号对新发布根的写权限，确保其他实例、直接文件投递和恢复工具无法写入该根。用历史只读服务和新版发布域分别测试，确认旧 token 无法变更 live 或 APK 字节。
+2. 在独立发布根预先上传、校验并发布经批准的签名 APK。若需要延续旧通道，且旧 APK 与原清单可复验并未过期，以旧发布记录核对既有最高 versionCode，再决定保留同一精确制品作为首个 live 或使用递增版本。不要复制旧 live 目录进新发布根，也不要共用数据卷。旧版本历史保留在原库。
+3. `platform-start --distribution-port <PORT> --distribution-host <ADDRESS> --distribution-cert-file <PEM> --distribution-key-file <PEM>` 提供独立只读 HTTPS，默认地址为 `127.0.0.1`。接管既有 App 源时延续原 HTTPS 地址与 SPKI，或事先按 App 信任流程重新配置。Gateway 以现有 App 更新公钥为默认值，隔离验证用 `--update-public-key` 指定测试公钥。发布根持久绑定更新公钥指纹，重启需保持原配置。Android 包签名校验另需 `--apk-java-path <绝对路径>`、`--apk-apksigner-jar <绝对路径>`、`--apk-certificate-sha256 <64 位十六进制摘要>`，三项同时提供。执行文件和 JAR 由运维安装，服务进程只读。使用支持识别 APK Signature Scheme v3.1 的 SDK Build Tools，隔离复跑使用 36.0.0。证书摘要从已批准的同包名安装基线核对。当前门禁仅接受唯一签名者，含证书轮换谱系的 APK 需另行完成信任交接。公开监听只接收分发路径。多设备分发使用保留客户端套接字地址的监听。经 Serve 转发的只读下载共享代理地址的每分钟 30 请求额度。
+4. 停掉旧监听前记录实际 origin 和字节。切换路由或端口后，用既有 App 配置访问目标入口，比对清单及 APK 摘要、签名、Range。新写者全程只有一个。旧监听从实际下载地址摘除后，再确认撤回能让同一地址的新 GET 返回 404。签名、下载或账本核对异常时暂停流量切换，保留两个目录与操作证据。
+5. 预先校验过的草稿需要按当前 APK 证书配置重新校验。若旧 App live 或已切换的在途操作缺包签名准入记录，保持新 App feed 隔离，保留原根和操作现场。验收需要时使用单独的旧只读监听提供经批准的快照，按本节准备新可信发布域。更新签名公钥或 APK 证书变更要先完成显式信任交接，并核对已安装 App 的信任与覆盖安装要求。
+
+### 回退前检查
+
+1. 关闭远端业务准入并隔离 Web 发布写流量；保留本机 DSH 工程、会话文件、平台 SQLite、见证和发布根副本。暂停有故障 feed 的对外流量用监听/路由隔离。保持文件现场可供读盘对账。
+2. 对停机副本只读核对 SQLite `PRAGMA user_version`、各主机已应用修订、控制游标、撤销高水位、独立见证和签名 issuer。本版平台 schema 为 4。启动能向前迁移受支持的 1–3 版，回退程序必须能读当前 schema 并通过见证校验。保留当前库与发布根的备份。校验失败或高水位无法证明时维持远程关闭，再建立新信任、重新登记并重新授权。旧租约及控制状态由旧信任域留档。
+3. 在主机和中心按原操作 ID 查询未知副作用，记录 pending、blocked、failed 与确切 ACK，核对本地围栏、ACL 和会话产物。发布操作按实际 live 摘要与原 ID 对账。live 暂时不可读时下载返回 503，待存储恢复后重查原 ID，保留操作与现场。实际摘要可确定且与 previous、target 均不符时冻结该 feed，等待核实。详见[阶段 E 交接](plans/unified-platform-user-permissions/phase-e-evidence.md)。
+4. 回退旧分发监听只允许提供经批准且实际摘要明确的历史快照。若该版本曾撤回或已超过签名有效期，维持分发暂停或发布更高 versionCode 的修复版本。Android 已安装版本按系统规则保留。恢复前重复只读下载和权限检查。
+
 ## 验收
 
-APK 分发模式的验收分别记录分发自动化、旧库迁移、TLS/admin/已发布字节保留、匿名下载/Range、认证后旧路由 404、WS 404、隧道上传/激活、手机下载验签与系统安装。历史中继与分发记录见[模块变更记录](../../packages/gateway/CHANGELOG.md)。
-
-阶段 B 的中心端测试覆盖持久化与回退见证、账号和会话、登记审核、签名与租约、撤销及控制 ACK。正向租约和成功 ACK 使用隔离主机夹具。阶段 C 消费端和阶段 D 会话共享已有隔离实现。真实平台接入、初始模式、模式转换及依赖授权仍受阻断，A-04 需验证真实 Android/Serve，A-05 需验证完整宿主能力及恢复条件。见[阶段 B 证据](plans/unified-platform-user-permissions/phase-b-evidence.md)、[阶段 C 证据](plans/unified-platform-user-permissions/phase-c-evidence.md)和[阶段 D 契约](plans/unified-platform-user-permissions/phase-d-contracts.md)。
+按[阶段 E 交接](plans/unified-platform-user-permissions/phase-e-evidence.md)的矩阵逐项登记来源和环境。旧分发兼容验证覆盖 SQLite 迁移、TLS/admin、已发布字节和匿名 Range。平台真实接入、初始模式、双向转换和业务授权须在 A-04/A-05、C20、D23–28 的开放条件满足后启用。历史资料见[阶段 B](plans/unified-platform-user-permissions/phase-b-evidence.md)、[阶段 C](plans/unified-platform-user-permissions/phase-c-evidence.md)和[阶段 D](plans/unified-platform-user-permissions/phase-d-review.md)。

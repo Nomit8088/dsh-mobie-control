@@ -3,19 +3,19 @@ import type { CredentialIssue, PlatformAccount, PlatformPrincipal } from './plat
 
 export const CONSOLE_ROUTES = {
   home: '/', login: '/login', activate: '/activate', reset: '/reset', logout: '/logout',
+  overview: '/console', users: '/console/users', devices: '/console/devices', instances: '/console/instances',
+  operations: '/console/operations', audit: '/console/audit', me: '/me', releases: '/console/releases',
+  versions: '/console/versions', myVersions: '/me/versions', control: '/admin/control',
   changePassword: '/me/password', createAccount: '/admin/users/create',
   account: (accountId: string, action: 'reinvite' | 'reset') => `/admin/users/${encodeURIComponent(accountId)}/${action}`,
 } as const;
 
-type ConsoleHomeOptions = {
-  principal: PlatformPrincipal; csrf: string; accounts?: readonly PlatformAccount[];
-  issue?: CredentialIssue; message?: string;
-};
+export type ConsoleContext = { principal: PlatformPrincipal; csrf: string };
 
 type CredentialPage = 'activate' | 'reset' | 'password-reset' | 'local-recovery';
 
-function escape(value: string): string {
-  return value.replace(/[&<>"']/g, character => {
+export function escape(value: string | number): string {
+  return String(value).replace(/[&<>"']/g, character => {
     switch (character) {
       case '&': return '&amp;';
       case '<': return '&lt;';
@@ -26,7 +26,7 @@ function escape(value: string): string {
   });
 }
 
-function page(title: string, content: string): string {
+export function page(title: string, content: string, context?: ConsoleContext, current?: string): string {
   const escapedTitle = escape(title);
   return `<!doctype html>
 <html lang="en">
@@ -36,7 +36,7 @@ function page(title: string, content: string): string {
   <title>${escapedTitle} | Cetus Gateway</title>
 </head>
 <body>
-  <header><a href="${CONSOLE_ROUTES.home}">Cetus Gateway</a></header>
+  <header><a href="${CONSOLE_ROUTES.home}">Cetus Gateway</a>${context ? navigation(context, current) : ''}</header>
   <main>
     <h1>${escapedTitle}</h1>
     ${content}
@@ -45,19 +45,26 @@ function page(title: string, content: string): string {
 </html>`;
 }
 
+function navigation({ principal }: ConsoleContext, current?: string): string {
+  const { overview, users, devices, instances, operations, audit, releases, versions, me, myVersions } = CONSOLE_ROUTES;
+  const groups = principal.account.role === 'admin'
+    ? [[overview, 'Overview'], [users, 'Users'], [devices, 'Devices'], [instances, 'Instances & access'],
+      [operations, 'Operations'], [audit, 'Audit'], [releases, 'Releases'], [versions, 'Versions']]
+    : [];
+  return `<nav aria-label="Gateway"><ul>${[...groups, [me, 'Personal center'], [myVersions, 'My versions']].map(([path, label]) =>
+    `<li><a href="${path}"${path === current ? ' aria-current="page"' : ''}>${escape(label!)}</a></li>`).join('')}</ul></nav>`;
+}
+
 function notice(message?: string): string {
   return message ? `<p role="status">${escape(message)}</p>` : '';
 }
 
-function form(action: string, csrf: string, fields: string, submit: string, options?: {
-  idempotent?: boolean; secondaryButton?: string;
-}): string {
+export function form(action: string, csrf: string, fields: string, submit: string, options?: { idempotent?: boolean }): string {
   return `<form method="post" action="${escape(action)}">
     <input type="hidden" name="csrf" value="${escape(csrf)}">
     ${options?.idempotent ? `<input type="hidden" name="requestId" value="${platformId('op_')}">` : ''}
     ${fields}
     <button type="submit">${escape(submit)}</button>
-    ${options?.secondaryButton ?? ''}
   </form>`;
 }
 
@@ -96,17 +103,37 @@ function statusOption(status: 'active' | 'disabled', selected: PlatformAccount['
   return `<option value="${status}"${status === selected ? ' selected' : ''}>${status === 'active' ? 'Enabled' : 'Disabled'}</option>`;
 }
 
-function consoleAccount(account: PlatformAccount, csrf: string): string {
+export function hidden(name: string, value: string | number): string {
+  return `<input type="hidden" name="${escape(name)}" value="${escape(value)}">`;
+}
+
+export function operationForm(csrf: string, type: string, target: string, revision: number, fields: string, submit: string): string {
+  return form(CONSOLE_ROUTES.control, csrf, hidden('operationId', platformId('op_')) + hidden('type', type)
+    + hidden('target', target) + hidden('expectedRevision', revision) + fields, submit);
+}
+
+export function time(value: number | null, missing = 'Not reported'): string {
+  if (value === null) return escape(missing);
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return code(value);
+  const text = date.toISOString();
+  return `<time datetime="${text}">${text}</time>`;
+}
+
+export function rows(fields: [string, string][]): string {
+  return `<dl>${fields.map(([name, value]) => `<dt>${escape(name)}</dt><dd>${value}</dd>`).join('')}</dl>`;
+}
+
+export const code = (value: string | number) => `<code>${escape(value)}</code>`;
+export const accountLabel = (account: PlatformAccount) => `${account.displayName} (@${account.username}) · ${account.accountId}`;
+
+export function consoleAccount(context: ConsoleContext, account: PlatformAccount, related: string): string {
+  const { csrf } = context;
   const id = escape(account.accountId);
   // Leaving status absent keeps pending accounts invited until the recipient sets a password.
   const status = account.status === 'invited' ? '' : `<p><label for="status-${id}">Account access</label>
     <select id="status-${id}" name="status">${statusOption('active', account.status)}${statusOption('disabled', account.status)}</select></p>`;
-  const update = (type: string, fields: string, label: string) => form('/admin/control', csrf, `
-    <input type="hidden" name="operationId" value="${platformId('op_')}">
-    <input type="hidden" name="type" value="${type}">
-    <input type="hidden" name="target" value="${id}">
-    <input type="hidden" name="expectedRevision" value="${account.accountRevision}">
-    ${fields}`, label);
+  const update = (type: string, fields: string, label: string) => operationForm(csrf, type, account.accountId, account.accountRevision, fields, label);
   const updates = [
     update('user.profile.set', `<p><label for="name-${id}">Display name</label><input id="name-${id}" name="displayName" value="${escape(account.displayName)}" required></p>`, 'Save display name'),
     update('user.role.set', `<p><label for="role-${id}">Role</label><select id="role-${id}" name="role">${roleOption('user', account.role)}${roleOption('admin', account.role)}</select></p>`, 'Save role'),
@@ -114,12 +141,9 @@ function consoleAccount(account: PlatformAccount, csrf: string): string {
   ].join('');
   const issue = account.status === 'invited' ? form(CONSOLE_ROUTES.account(account.accountId, 'reinvite'), csrf, '', 'Issue new activation code', { idempotent: true })
     : account.status === 'active' ? form(CONSOLE_ROUTES.account(account.accountId, 'reset'), csrf, '', 'Issue password reset code', { idempotent: true }) : '';
-  return `<li><section aria-labelledby="account-${id}">
-    <h3 id="account-${id}">${escape(account.username)}</h3>
-    <p>Status: ${account.status}</p>
-    ${updates}
-    ${issue}
-  </section></li>`;
+  return page(account.displayName, `${rows([['Username', escape(account.username)], ['Account ID', code(account.accountId)],
+    ['Role', escape(account.role)], ['Account status', escape(account.status)], ['Revision', code(account.accountRevision)]])}
+    <section><h2>Manage account</h2>${updates}${issue}</section>${related}`, context, CONSOLE_ROUTES.users);
 }
 
 function issuedCredential(issue: CredentialIssue): string {
@@ -134,13 +158,12 @@ function issuedCredential(issue: CredentialIssue): string {
   </section>`;
 }
 
-export function consoleHome({ principal, csrf, accounts = [], issue, message }: ConsoleHomeOptions): string {
-  const account = principal.account;
-  const admin = account.role === 'admin' ? `
+export function consoleUsers(context: ConsoleContext, accounts: readonly PlatformAccount[], issue?: CredentialIssue): string {
+  const { csrf } = context;
+  return page('Users', `
     ${issue ? issuedCredential(issue) : ''}
-    <section aria-labelledby="manage-accounts">
-      <h2 id="manage-accounts">Accounts</h2>
-      <h3>Create an account</h3>
+    <section>
+      <h2>Create an account</h2>
       ${form(CONSOLE_ROUTES.createAccount, csrf, `
         <p><label for="new-account-username">Username</label>
           <input id="new-account-username" name="username" autocomplete="off" autocapitalize="none" spellcheck="false"
@@ -150,19 +173,25 @@ export function consoleHome({ principal, csrf, accounts = [], issue, message }: 
           <input id="new-account-name" name="displayName" required></p>
         <p><label for="new-account-role">Role</label><select id="new-account-role" name="role">
           ${roleOption('user', 'user')}${roleOption('admin', 'user')}</select></p>`, 'Create account and issue code', { idempotent: true })}
-      ${accounts.length ? `<ul>${accounts.map(user => consoleAccount(user, csrf)).join('\n')}</ul>` : ''}
-    </section>` : '';
-  return page('Account console', `${notice(message)}
-    <p>Signed in as <strong>${escape(account.displayName)}</strong> (${escape(account.username)}).</p>
+    </section>
+    <section><h2>Account directory</h2><ul>${accounts.map(account => `<li><a href="${CONSOLE_ROUTES.users}/${account.accountId}">${escape(accountLabel(account))}</a> · ${account.role} · ${account.status}</li>`).join('')}</ul></section>`, context, CONSOLE_ROUTES.users);
+}
+
+export function consolePersonal(context: ConsoleContext, details: string): string {
+  const { csrf, principal } = context;
+  const account = principal.account;
+  return page('Personal center', `${rows([['Display name', escape(account.displayName)], ['Username', escape(account.username)],
+    ['Account ID', code(account.accountId)], ['Role', escape(account.role)], ['Account status', escape(account.status)]])}
+    ${details}
     ${form(CONSOLE_ROUTES.logout, csrf, '', 'Sign out')}
     <section aria-labelledby="change-password">
       <h2 id="change-password">Change your password</h2>
       ${form(CONSOLE_ROUTES.changePassword, csrf, `
-        <input type="hidden" autocomplete="username" value="${escape(account.username)}">
+        <p><label for="change-password-username">Username</label>
+          <input id="change-password-username" autocomplete="username" value="${escape(account.username)}" readonly></p>
         <p><label for="current-password">Current password</label>
           <input id="current-password" name="currentPassword" type="password" autocomplete="current-password" required></p>
         <p><label for="new-password">New password</label>
           <input id="new-password" name="newPassword" type="password" autocomplete="new-password" required></p>`, 'Change password')}
-    </section>
-    ${admin}`);
+    </section>`, context, CONSOLE_ROUTES.me);
 }

@@ -156,13 +156,13 @@ export class PlatformAuth {
   private refreshExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   private hashesInFlight = 0;
   private readonly store: PlatformStore;
-  private readonly revoke: (loginSessionId: string, accountId: string, now: number) => void;
-  private readonly accountChanged: (accountId: string, now: number) => void;
+  private readonly revoke: (loginSessionId: string, accountId: string, now: number, parentOperationId?: string) => void;
+  private readonly accountChanged: (accountId: string, now: number, parentOperationId?: string) => void;
 
   constructor(
     store: PlatformStore,
-    revoke: (loginSessionId: string, accountId: string, now: number) => void,
-    accountChanged: (accountId: string, now: number) => void,
+    revoke: (loginSessionId: string, accountId: string, now: number, parentOperationId?: string) => void,
+    accountChanged: (accountId: string, now: number, parentOperationId?: string) => void,
   ) {
     this.store = store;
     this.revoke = revoke;
@@ -395,9 +395,9 @@ export class PlatformAuth {
           patch = { status: operation.payload.status };
           break;
       }
-      this.applyAccountPatch(actor, user, patch, now, desiredRevision);
-      this.store.db.prepare('INSERT INTO platform_control_operations (operation_id, host_id, body) VALUES (?, NULL, ?)')
-        .run(operationId, platformCanonicalJson(operation));
+      this.store.db.prepare(`INSERT INTO platform_control_operations (operation_id, host_id, body, delivery_tracking)
+        VALUES (?, NULL, ?, 1)`).run(operationId, platformCanonicalJson(operation));
+      this.applyAccountPatch(actor, user, patch, now, desiredRevision, operationId);
       this.store.audit(now, 'control.submit', operation.requestedBy, user.account_id, operationId);
       return operation;
     });
@@ -412,7 +412,8 @@ export class PlatformAuth {
     });
   }
 
-  private applyAccountPatch(actor: PlatformPrincipal, user: UserRow, patch: AccountPatch, now: number, revision?: number): PlatformAccount {
+  private applyAccountPatch(actor: PlatformPrincipal, user: UserRow, patch: AccountPatch, now: number,
+    revision?: number, parentOperationId?: string): PlatformAccount {
     const accountId = user.account_id;
     const role = patch.role ?? user.role;
     const displayName = patch.displayName ?? user.display_name;
@@ -433,8 +434,8 @@ export class PlatformAuth {
       .run(displayName, role, status, next.account_epoch, next.account_revision, now, accountId);
     if (policyChanged) {
       if (status === 'disabled') this.invalidateCredentials(accountId, now);
-      this.revokeAll(accountId, now);
-      this.accountChanged(accountId, now);
+      this.revokeAll(accountId, now, parentOperationId);
+      this.accountChanged(accountId, now, parentOperationId);
     }
     this.store.audit(now, 'account.update', actor.account.accountId, accountId, JSON.stringify({ role, status }));
     return accountView(next);
@@ -617,16 +618,16 @@ export class PlatformAuth {
     requirePlatform(user.role === 'admin' && actor.clientType === 'web', 'permission/denied');
   }
 
-  private revokeSession(id: string, accountId: string, now: number): void {
+  private revokeSession(id: string, accountId: string, now: number, parentOperationId?: string): void {
     const result = this.store.db.prepare('UPDATE platform_login_sessions SET revoked_at = ? WHERE login_session_id = ? AND revoked_at IS NULL')
       .run(now, id);
-    if (result.changes > 0) this.revoke(id, accountId, now);
+    if (result.changes > 0) this.revoke(id, accountId, now, parentOperationId);
   }
 
-  private revokeAll(accountId: string, now: number): void {
+  private revokeAll(accountId: string, now: number, parentOperationId?: string): void {
     const sessions = this.store.db.prepare(`SELECT login_session_id FROM platform_login_sessions
       WHERE account_id = ? AND revoked_at IS NULL AND absolute_expires_at > ?`).all(accountId, now) as { login_session_id: string }[];
-    for (const session of sessions) this.revokeSession(session.login_session_id, accountId, now);
+    for (const session of sessions) this.revokeSession(session.login_session_id, accountId, now, parentOperationId);
   }
 
   private retrySession(digest: string, now: number): { retry: RefreshRetry; session: SessionRow } | undefined {

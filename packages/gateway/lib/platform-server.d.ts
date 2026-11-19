@@ -1,3 +1,5 @@
+import { type ServerOptions as HttpsOptions } from 'node:https';
+import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformControl } from './platform-control.ts';
 import type { PlatformControlTestCapability } from './platform-control-test-capability.ts';
@@ -7,11 +9,23 @@ export declare function platformServices(store: PlatformStore, fixture?: Platfor
     control: PlatformControl;
     auth: PlatformAuth;
 };
+export interface PlatformDistributionOptions {
+    root: string;
+    updatePublicKey?: string;
+    apkSignature?: ApkSignatureConfig;
+    https?: {
+        tls: Pick<HttpsOptions, 'cert' | 'key'>;
+        port: number;
+        host: string;
+    };
+}
 export declare function startPlatform(options: PlatformStoreOptions & {
     signingKey: Buffer | string;
     port: number;
     fixture?: PlatformControlTestCapability;
+    distribution?: PlatformDistributionOptions;
 }): Promise<{
     port: number;
+    distributionPort?: number;
     close(): Promise<void>;
 }>;

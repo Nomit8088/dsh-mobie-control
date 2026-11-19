@@ -42,7 +42,7 @@ export class AdminHandler {
       return;
     }
 
-    // Retain the streaming upload and signed-manifest activation contract.
+    // The old Bearer surface is limited to distribution diagnostics.
     if (pathname === "/admin/updates" || pathname.startsWith("/admin/updates/")) {
       if (!this.updates) {
         this.sendError(res, 409, "updates-disabled", "no update publish directory is configured on this gateway");

@@ -1,6 +1,6 @@
 # Gateway 文档
 
-状态：当前维护。Gateway 是可独立部署的 Node.js + SQLite 服务。默认运行模式提供 APK 分发与本机管理。阶段 B 已实现独立的 Gateway 平台控制面，首次独立验收提出的 B-01、B-02 已实施整改，待独立复核。手机业务仍经 Tailnet 直连 bridge，并由 bridge 本地认证。
+状态：当前维护。Gateway 是可独立部署的 Node.js + SQLite 服务。默认运行模式提供旧 APK 的只读分发和本机检查。独立平台进程承载账号、控制、版本库存和发布目录。手机业务经 Tailnet 直连 Bridge，由 Bridge 按当前平台授权和本机策略验证。
 
 ## 阅读入口
 
@@ -21,13 +21,14 @@
 | [src/server.ts](../../packages/gateway/src/server.ts) | TLS、公网与管理监听器，拒绝全部 WS upgrade |
 | [src/db.ts](../../packages/gateway/src/db.ts) | SQLite 分发迁移、更新审计及发布账本 |
 | [src/admin.ts](../../packages/gateway/src/admin.ts) / [credentials.ts](../../packages/gateway/src/credentials.ts) | Bearer 管理接口、持久化 admin 凭据 |
-| [src/updates.ts](../../packages/gateway/src/updates.ts) / [update-admin.ts](../../packages/gateway/src/update-admin.ts) | APK 只读分发、Range 下载和管理端上传激活 |
+| [src/updates.ts](../../packages/gateway/src/updates.ts) / [update-admin.ts](../../packages/gateway/src/update-admin.ts) | 旧 APK 只读分发、Range 下载与本机库存检查 |
+| [platform-release.ts](../../packages/gateway/src/platform-release.ts) / [platform-release-web.ts](../../packages/gateway/src/platform-release-web.ts) | 三产品发布目录、发布恢复、版本库存 Web |
 
 默认 APK 分发模式的公开端口为 **8443**，管理接口默认监听 **127.0.0.1:8444**。公开仅提供 health 与匿名更新下载，其他 HTTP 及所有 WS 返回 404。分发管理面需要 Bearer token。
 
 ## 相关规划
 
-- 统一管理平台按契约与宿主验证、控制面、独享、共享、管理与版本五阶段推进。阶段 B 中心控制面已通过独立整改复核。阶段 C 消费端已有隔离实现，首次独立验收不通过。生产启用依赖工程整改、真实 Android/Serve 和完整宿主能力（A-04/A-05）。参见[平台设计](plans/unified-platform-user-permissions.md)、[阶段 B 复核](plans/unified-platform-user-permissions/phase-b-review.md)、[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)、[阶段 C 实施证据](plans/unified-platform-user-permissions/phase-c-evidence.md)及[阶段 C 独立验收](plans/unified-platform-user-permissions/phase-c-review.md)。
+- 统一管理平台按契约与宿主验证、控制面、独享、共享、管理与版本五阶段推进。见[主设计](plans/unified-platform-user-permissions.md)、[阶段 B 整改复核](plans/unified-platform-user-permissions/phase-b-review.md)、[阶段 D 第二轮复核](plans/unified-platform-user-permissions/phase-d-review.md)、[阶段 E 证据和最终交接](plans/unified-platform-user-permissions/phase-e-evidence.md)与[阶段 E 独立验收及 A–E 总验收](plans/unified-platform-user-permissions/phase-e-review.md)。生产启用继续受 Android、Serve 与宿主开放条件约束。
 - [Tailscale 多设备、账号隔离与 OpenFilm 扩展](../bridge/plans/tailscale-multi-device-isolation.md)：保留单 APK、Tailnet 直连及后续 NAS/OpenFilm 规划；其中旧单 owner、独立 OS 实例和 Gateway 永久仅分发等未来边界由统一管理平台设计替代。
 
 ## 模块边界与验收

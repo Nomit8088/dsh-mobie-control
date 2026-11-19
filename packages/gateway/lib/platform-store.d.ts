@@ -33,6 +33,7 @@ export declare class PlatformStore {
     private checkWitness;
     private sample;
     transaction<T>(fn: (now: number) => T): T;
+    trustedNow(): number;
     audit(now: number, event: string, actor: string, subject: string | null, detail?: string): void;
     /** Bucket consumption is separate from rejected HTTP actions so failed attempts count. */
     rate(bucket: string, limit: number, windowMs: number): void;

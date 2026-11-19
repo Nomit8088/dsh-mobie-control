@@ -1,9 +1,9 @@
-# DSH Mobile Gateway. Run from the repository root:
+# Legacy read-only APK snapshot. Run from the repository root:
 #   docker compose -f deploy/docker-compose.yml up -d --build
 #
-# Replace PUBLIC_IP before first start (cert SAN). Do not publish 8444:
-# admin HTTP is loopback-only inside the container (127.0.0.1:8444 + bearer).
-# Operator actions: docker compose exec gateway node src/cli.ts …
+# Replace PUBLIC_IP before first start (cert SAN). Port 8444 stays inside the container.
+# Read-only status: docker compose -f deploy/docker-compose.yml exec gateway node lib/cli.js status --data-dir /var/lib/dsh-gateway
+# For platform-start and independent release-root cutover, see deploy/README.md.
 
 services:
   gateway:

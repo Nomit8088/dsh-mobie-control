@@ -6,7 +6,7 @@ import { GatewayServer } from "./server.js";
 import { GatewayDb } from "./db.js";
 import { platformCommands, runPlatformCommand } from "./platform-cli.js";
 const options = {
-    port: { type: "string", default: "8443" },
+    port: { type: "string" },
     host: { type: "string", default: "0.0.0.0" },
     "data-dir": { type: "string" },
     witness: { type: "string" },
@@ -20,6 +20,13 @@ const options = {
     since: { type: "string" },
     limit: { type: "string", default: "50" },
     "update-public-key": { type: "string" },
+    "apk-java-path": { type: "string" },
+    "apk-apksigner-jar": { type: "string" },
+    "apk-certificate-sha256": { type: "string" },
+    "distribution-port": { type: "string" },
+    "distribution-host": { type: "string" },
+    "distribution-cert-file": { type: "string" },
+    "distribution-key-file": { type: "string" },
     help: { type: "boolean", short: "h" },
 };
 async function main() {
@@ -37,6 +44,12 @@ Usage:
   Platform commands: ${platformCommands.join(', ')}
   Platform commands require an explicit --data-dir. Writes also require --origin and --witness.
   Signing commands require --signing-key-file. Local account commands require --username.
+  platform-start accepts --update-public-key and optional read-only HTTPS distribution:
+    --distribution-port <port> [--distribution-host 127.0.0.1]
+    --distribution-cert-file <PEM> --distribution-key-file <PEM>
+  App APK admission requires all three platform-start options:
+    --apk-java-path <absolute executable> --apk-apksigner-jar <absolute JAR>
+    --apk-certificate-sha256 <expected Android signing certificate SHA-256>
 `);
         return;
     }
@@ -76,7 +89,7 @@ Usage:
         }
         return;
     }
-    const port = Number(values.port);
+    const port = Number(values.port ?? 8443);
     if (!Number.isInteger(port) || port < 0 || port > 65535)
         throw new Error("invalid port");
     const server = new GatewayServer({
