@@ -63,6 +63,8 @@ export interface LocalBinding {
   /** lowercase hex SHA-256 of the raw device public key. */
   deviceKeyFingerprint: string;
   certificateExpiresAt: number;
+  accountId?: string;
+  registrationId?: string;
   revoked?: boolean;
 }
 
@@ -79,6 +81,7 @@ export interface PlatformHandshakeDeps {
   /** Platform Serve origin the offer is bound to (must equal the challenge origin). */
   origin: string;
   now?: () => number;
+  sharedVerified?: () => boolean;
 }
 
 export type HandshakeStep =
@@ -123,6 +126,7 @@ export class PlatformHandshakeSession {
   private stage: "offer" | "hello" | "done" | "failed" = "offer";
   private expectedChallenge: PlatformChallenge | undefined;
   private lease: BusinessLease | undefined;
+  private signedLease: PlatformSigned<"business-lease"> | undefined;
   private binding: LocalBinding | undefined;
   private readonly origin: string;
 
@@ -198,10 +202,7 @@ export class PlatformHandshakeSession {
       this.stage = "failed";
       return reject("authority/unavailable");
     }
-    // Phase C accepts EXCLUSIVE mode only. A shared-mode policy is rejected
-    // outright (no read-only accept): shared-mode business admission is not
-    // implemented, so accepting the handshake would over-promise access.
-    if (policy.mode !== "exclusive") {
+    if (policy.mode === "shared" && this.deps.sharedVerified?.() !== true) {
       this.stage = "failed";
       return reject("permission/denied");
     }
@@ -209,7 +210,9 @@ export class PlatformHandshakeSession {
     const binding = this.deps.resolveBinding(offer.bindingId);
     if (!binding || binding.revoked === true || binding.bindingId !== offer.bindingId
       || binding.deviceId !== lease.deviceId
-      || binding.deviceKeyFingerprint !== lease.deviceKeyFingerprint) {
+      || binding.deviceKeyFingerprint !== lease.deviceKeyFingerprint
+      || ((policy.mode === "shared" || binding.accountId !== undefined || binding.registrationId !== undefined)
+        && (binding.accountId !== lease.accountId || binding.registrationId !== lease.registrationId))) {
       this.stage = "failed";
       return reject("auth/invalid");
     }
@@ -243,7 +246,9 @@ export class PlatformHandshakeSession {
     const hostProof = this.signHostProof(hostChallenge);
     this.expectedChallenge = appChallenge;
     this.lease = lease;
-    this.binding = binding;
+    if (leaseCheck.value.purpose !== "business-lease") return reject("auth/invalid");
+    this.signedLease = leaseCheck.value;
+    this.binding = { ...binding };
     this.stage = "hello";
     const frame: PlatformBusinessHandshake = { t: "platform/challenge", proof: hostProof };
     return { ok: true, frame, state: "awaiting-hello" };
@@ -251,7 +256,7 @@ export class PlatformHandshakeSession {
 
   /** Step 5–6: consume a `platform/hello`, return `platform/accepted` + Principal. */
   hello(rawHello: unknown): HandshakeStep {
-    if (this.stage !== "hello" || !this.expectedChallenge || !this.lease || !this.binding) {
+    if (this.stage !== "hello" || !this.expectedChallenge || !this.lease || !this.signedLease || !this.binding) {
       this.stage = "failed";
       return reject("auth/invalid");
     }
@@ -297,11 +302,16 @@ export class PlatformHandshakeSession {
     // Re-resolve the CURRENT binding at hello time. The binding matched at offer
     // may have been revoked/rebound/re-keyed between offer and hello; the accept
     // must be based on the binding as it is now, not a cached offer-time copy.
+    if (policy.mode === "shared" && this.deps.sharedVerified?.() !== true) {
+      this.stage = "failed";
+      return reject("permission/denied");
+    }
     const bindingNow = this.deps.resolveBinding(this.binding.bindingId);
     if (!bindingNow || bindingNow.revoked === true || bindingNow.bindingId !== this.binding.bindingId
       || bindingNow.deviceId !== this.binding.deviceId
       || bindingNow.deviceKeyFingerprint !== this.binding.deviceKeyFingerprint
-      || bindingNow.devicePublicKey !== this.binding.devicePublicKey) {
+      || bindingNow.devicePublicKey !== this.binding.devicePublicKey
+      || bindingNow.accountId !== this.binding.accountId || bindingNow.registrationId !== this.binding.registrationId) {
       this.stage = "failed";
       return reject("auth/invalid");
     }
@@ -340,6 +350,8 @@ export class PlatformHandshakeSession {
       leaseExpiresAt: this.lease.expiresAt,
       loginAbsoluteExpiresAt: this.lease.loginAbsoluteExpiresAt,
       certificateExpiresAt: bindingNow.certificateExpiresAt,
+      mode: policy.mode,
+      signedLease: this.signedLease,
     };
     const frame: PlatformBusinessHandshake = { t: "platform/accepted", context };
     return { ok: true, frame, state: "accepted", principal, context, authorization };
@@ -362,11 +374,11 @@ export class PlatformHandshakeSession {
 }
 
 export function buildAccountContextV2(principal: Principal, policy: HostPolicySnapshot, leaseExpiresAt: number): AccountContextV2 {
-  const actions: AccountContextV2["actions"] = policy.mode === "exclusive"
-    ? (principal.accountId === policy.exclusiveOwnerAccountId
+  const actions: AccountContextV2["actions"] = policy.mode === "shared"
+    ? ["session.read", "session.create", "session.fork", "session.share"]
+    : principal.accountId === policy.exclusiveOwnerAccountId
       ? ["session.read", "session.create", "session.fork"]
-      : ["session.read"])
-    : ["session.read"];
+      : ["session.read"];
   return {
     schemaVersion: 1,
     version: 2,

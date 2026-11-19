@@ -93,7 +93,7 @@ export interface ControlPayloads {
   'instance.member.set': { hostId: string; accountId: string; status: PlatformStatus };
   'instance.phone-grant.set': PlatformSubject & { status: PlatformStatus };
   'instance.mode.set': { hostId: string } & ({ mode: 'exclusive'; exclusiveOwnerAccountId: string } | { mode: 'shared'; exclusiveOwnerAccountId: null });
-  'session.owner.assign': { hostId: string; sessionId: string; ownerAccountId: string };
+  'session.owner.assign': { hostId: string; sessionId: string; ownerAccountId: string; expectedAclRevision?: number };
 }
 export type ControlOperation = { [K in ControlOperationType]: {
   schemaVersion: 1; operationId: string; type: K; payload: ControlPayloads[K];
@@ -255,7 +255,8 @@ const payloadChecks: { [K in ControlOperationType]: Check } = {
   'instance.mode.set': v => platformExact(v, { hostId: host, mode, exclusiveOwnerAccountId: nullable(account) })
     && ((v as ControlPayloads['instance.mode.set']).mode === 'exclusive'
       ? (v as ControlPayloads['instance.mode.set']).exclusiveOwnerAccountId !== null : (v as ControlPayloads['instance.mode.set']).exclusiveOwnerAccountId === null),
-  'session.owner.assign': v => platformExact(v, { hostId: host, sessionId: text, ownerAccountId: account }),
+  'session.owner.assign': v => platformExact(v, { hostId: host, sessionId: text, ownerAccountId: account,
+    ...(record(v) && Object.hasOwn(v, 'expectedAclRevision') ? { expectedAclRevision: positive } : {}) }),
 };
 function oneOfBoolean(v: unknown): boolean { return typeof v === 'boolean'; }
 const control: Check = v => platformExact(v, { schemaVersion: literal(1), operationId: id('op_'), type: oneOf(CONTROL_OPERATION_TYPES),
@@ -272,7 +273,11 @@ const sessionAccess: Check = v => platformExact(v, { schemaVersion: literal(1), 
   ownerAccountId: nullable(account), visibility: oneOf(['private', 'shared']), sharedWithAccountIds: array(account, v => v), aclRevision: positive })
   && ((v as SessionAccess).visibility !== 'private' || (v as SessionAccess).sharedWithAccountIds.length === 0)
   && (!(v as SessionAccess).ownerAccountId ? (v as SessionAccess).visibility === 'private' : !(v as SessionAccess).sharedWithAccountIds.includes((v as SessionAccess).ownerAccountId!));
-const business: Check = v => platformExact(v, { schemaVersion: literal(1), operationId: id('bop_'), hostId: host, accountId: account,
+export const isPlatformAccountId = (value: unknown): value is string => account(value);
+export const isPlatformSessionId = (value: unknown): value is string => text(value);
+export const isPlatformBusinessOperationId = (value: unknown): value is string => id('bop_')(value);
+export const isPlatformShareTargetList = (value: unknown): value is string[] => array(account, v => v, PLATFORM_MAX_MEMBERS)(value);
+const business: Check = v => platformExact(v, { schemaVersion: literal(1), operationId: isPlatformBusinessOperationId, hostId: host, accountId: account,
   type: oneOf(['session.create', 'session.fork']), sourceSessionId: nullable(text), requestDigest: fingerprint, principal,
   admittedPolicyRevision: positive, sourceAclRevision: nullable(positive),
   evidence: e => platformExact(e, { requestId: nullable(text), messageId: nullable(text), sequence: nullable(platformInteger) }),

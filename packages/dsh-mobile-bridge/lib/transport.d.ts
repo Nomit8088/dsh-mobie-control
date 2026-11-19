@@ -12,8 +12,10 @@ export interface PlatformTransportOptions {
     origin: string;
     /** Fresh per-connection handshake session factory. */
     createSession: () => PlatformHandshakeSession;
-    /** Exclusive-admission gate shared with the request dispatcher. */
+    /** Instance admission gate shared with the request dispatcher. */
     admission: PlatformAdmissionGate;
+    /** Object-fenced optional capabilities, selected from the active host composition. */
+    capabilities?: (context: AccountContextV2) => readonly string[];
 }
 export interface TransportDeps {
     store: BridgeStore;
@@ -88,6 +90,8 @@ export interface TransportCallbacks {
     onPlatformReady?(connection: MobileConnection, principal: Principal, context: AccountContextV2): void;
     /** Optional synchronous principal/policy fence, after the local binding check. */
     authorizePublication?(connection: MobileConnection): void;
+    /** Last object check in the same turn that writes an RPC response. */
+    authorizeResponse?(connection: MobileConnection, request: ReqFrame): void;
     /** Phone reply to a bridge→phone device req (§5.12); unused ids are ignored. */
     onDeviceRes?(connection: MobileConnection, frame: ClientResFrame): void;
     /** Final outcome of one dispatched device call (§5.12). */

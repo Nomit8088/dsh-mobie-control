@@ -289,7 +289,7 @@ export interface DeviceToolProgressFrame {
     total?: number;
 }
 export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
-export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | NotificationEventFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
+export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | NotificationEventFrame | import("./platform-session-access.ts").SessionAccessRevokedFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
 export declare function encodeFrame(frame: OutboundFrame | InboundFrame): string;
 export declare function frameByteLength(text: string): number;
 /** Parse and validate one inbound client frame. */

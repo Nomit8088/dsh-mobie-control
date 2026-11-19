@@ -63,6 +63,7 @@ export declare class FilePreviewService {
         };
     }, type: Pending["type"]): Record<string, never>;
     releaseConnection(connectionId: string): void;
+    retireSession(connectionId: string, sessionId: string): void;
     dispose(): void;
 }
 export {};

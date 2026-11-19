@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS, platformCanonicalJson, platformSigningBytes,
+  PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS,
+  PLATFORM_SHARE_AUTHORIZATIONS_PATH, platformCanonicalJson, platformShareTargetBytes, platformSigningBytes,
 } from '@dsh-mobile/protocol';
 import { loadOrCreateAdminToken } from '../src/credentials.ts';
 import { controlAckResultDigest } from '../src/platform-control.ts';
@@ -77,13 +78,13 @@ function readCookie(response, name, maxAge) {
   return cookie;
 }
 
-async function setup(t, fixture) {
+async function setup(t, fixture, clock) {
   const dir = mkdtempSync(join(tmpdir(), 'gateway-platform-http-'));
   const dbPath = join(dir, 'authority', 'platform.sqlite');
   const witnessPath = join(dir, 'witness', 'platform.sqlite');
   const signing = identityKey();
   const signingKey = signing.privateKey.export({ format: 'pem', type: 'pkcs8' });
-  const options = { dbPath, witnessPath, origin };
+  const options = { dbPath, witnessPath, origin, clock };
   let live;
   let failAfterWitness;
   t.after(async () => {
@@ -541,4 +542,154 @@ test('approved fixture host applies signed control and a phone lease and receive
 
   await env.restart(null);
   expectError(await (await leaseProof(other.accessToken)).send(), 409, 'instance/mode-blocked');
+});
+
+test('shared fixture signs exact online share metadata and freezes only reported unassigned ACL assignments', async t => {
+  const bridge = identityKey();
+  const pin = { hostId, publicKey: bridge.raw };
+  const evidence = { ...pin, signature: sign(null, platformControlFixtureBytes(pin), bridge.privateKey).toString('base64url') };
+  const start = Date.now();
+  let elapsed = 0;
+  const env = await setup(t, verifyPlatformControlFixtures([pin], [evidence]), {
+    wall: () => start + elapsed, monotonic: () => elapsed,
+  });
+  const { call } = env;
+  await activate(call, env.bootstrap().token);
+  const web = await webLogin(call);
+  const accountId = web.principal.account.accountId;
+  const invited = expectJson(await post(call, '/api/v1/admin/users', {
+    username: 'fixture.receiver', displayName: 'Fixture Receiver', role: 'user', operationId: operationId(),
+  }, web.headers), 201);
+  const targetId = invited.account.accountId;
+  await activate(call, invited.token);
+  const recipient = await webLogin(call, 'fixture.receiver');
+  const registerHost = await prepareProof(call, { path: '/api/v1/bridge/registrations', key: bridge, identity: pin,
+    body: { ...pin, displayName: 'Shared Fixture', description: 'Isolated', osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' } });
+  expectJson(await registerHost.send(), 202);
+
+  const submit = (type, payload, expectedRevision, id = operationId()) => post(call, '/api/v1/admin/control-operations', {
+    type, payload, expectedRevision, operationId: id,
+  }, web.headers);
+  let cursor = 0;
+  const controlPoll = async (reconcileOperationIds = []) => expectJson(await (await prepareProof(call, {
+    method: 'GET', path: '/api/v1/bridge/control', key: bridge, identity: { hostId },
+    body: { afterCursor: cursor, waitMs: 0, reconcileOperationIds },
+  })).send(), 200);
+  const ack = async delivery => {
+    const result = { operationId: delivery.operationId, controlCursor: delivery.cursor, status: 'applied',
+      resultRevision: delivery.desiredRevision, error: null };
+    const response = await (await prepareProof(call, { path: '/api/v1/bridge/control-acks', key: bridge, identity: { hostId },
+      body: { ...result, resultDigest: controlAckResultDigest(hostId, delivery, result) } })).send();
+    cursor = delivery.cursor;
+    return expectJson(response, 200);
+  };
+  const apply = async (type, payload, expectedRevision) => {
+    const operation = expectJson(await submit(type, payload, expectedRevision), 202);
+    const [delivery] = (await controlPoll()).deliveries;
+    assert.equal(delivery.operationId, operation.operationId);
+    assert.deepEqual((await ack(delivery)).delivery.snapshot, delivery.snapshot);
+    return delivery;
+  };
+  expectJson(await submit('instance.approval.set', { hostId, approved: true }, 0), 200);
+  await apply('instance.mode.set', { hostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
+  const phone = identityKey();
+  const login = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
+  const { registrationId } = expectJson(await (await prepareProof(call, { path: '/api/v1/registrations/phones',
+    key: phone, token: login.accessToken, identity: { deviceId }, body: { deviceId, publicKey: phone.raw } })).send(), 202);
+  expectJson(await submit('registration.approval.set', { registrationId, approved: true }, 0), 200);
+  await apply('instance.member.set', { hostId, accountId, status: 'enabled' }, 2);
+  await apply('instance.phone-grant.set', { hostId, accountId, registrationId, deviceId, status: 'enabled' }, 3);
+  const bindingPoll = await controlPoll();
+  assert.deepEqual(bindingPoll.phoneBindings.map(({ accountId, registrationId, deviceId, publicKey }) =>
+    ({ accountId, registrationId, deviceId, publicKey })), [{ accountId, registrationId, deviceId, publicKey: phone.raw }]);
+  const ownerLease = expectJson(await (await prepareProof(call, { path: '/api/v1/business-leases',
+    key: phone, token: login.accessToken, identity: { deviceId, hostId, registrationId }, body: { hostId, registrationId } })).send(), 200);
+  const share = { ownerLease, sessionId: 'session-owned-in-bridge', operationId: `b${operationId()}`,
+    expectedAclRevision: 6, sharedWithAccountIds: [targetId] };
+  const shareProof = body => prepareProof(call, { path: PLATFORM_SHARE_AUTHORIZATIONS_PATH, key: bridge, identity: { hostId }, body });
+  expectError(await post(call, PLATFORM_SHARE_AUTHORIZATIONS_PATH, share), 401, 'auth/invalid');
+  expectError(await (await shareProof(share)).send(), 403, 'permission/denied');
+  await apply('instance.member.set', { hostId, accountId: targetId, status: 'enabled' }, 4);
+  expectError(await (await shareProof({ ...share, transcript: 'never-upload-content' })).send(), 400, 'request/invalid');
+  expectError(await (await shareProof({ ...share, sharedWithAccountIds: [targetId, targetId] })).send(), 400, 'request/invalid');
+  expectError(await (await shareProof({ ...share, ownerLease: { ...ownerLease,
+    signature: randomBytes(64).toString('base64url') } })).send(), 401, 'auth/invalid');
+  const proof = await shareProof(share);
+  assert.equal(proof.challenge.purpose, 'session-share');
+  expectError(await proof.send({ signer: identityKey() }), 401, 'auth/invalid');
+  expectError(await proof.send({ payload: { ...share, sharedWithAccountIds: [] } }), 401, 'auth/invalid');
+  const { receipt } = expectJson(await proof.send(), 200);
+  assert.equal(receipt.purpose, 'session-share-receipt');
+  assert.equal(receipt.issuer, ownerLease.issuer);
+  assert.deepEqual(receipt.audience, { kind: 'host', hostId });
+  assert.ok(verify(null, platformSigningBytes(receipt), env.signing.publicKey, Buffer.from(receipt.signature, 'base64url')));
+  const { nonce, issuedAt, expiresAt } = receipt.payload;
+  assert.equal(Buffer.from(nonce, 'base64url').length, 32);
+  assert.ok(issuedAt < expiresAt && expiresAt - issuedAt <= 60_000 && expiresAt <= ownerLease.payload.expiresAt);
+  assert.deepEqual(receipt.payload, { schemaVersion: 1, hostId, ownerAccountId: accountId, sessionId: share.sessionId,
+    operationId: share.operationId, expectedAclRevision: 6, sharedWithDigest: digest(platformShareTargetBytes([targetId])),
+    nonce, issuedAt, expiresAt });
+  expectError(await proof.send(), 401, 'auth/replay');
+  assert.deepEqual(expectJson(await (await shareProof(share)).send(), 200), { receipt });
+  expectError(await (await shareProof({ ...share, sharedWithAccountIds: [] })).send(), 409, 'operation/conflict');
+  assert.equal(env.audit().filter(row => row.event === 'session-share.issue').length, 1);
+
+  const listing = `/api/v1/admin/instances/${hostId}/unassigned-sessions`;
+  const inventory = { policyRevision: 5, sessions: [
+    { sessionId: 'session-unassigned', workspaceId: 'workspace-opaque', createdAt: 17, status: 'unassigned', aclRevision: 3 },
+    { sessionId: 'session-unknown', workspaceId: null, createdAt: null, status: 'unknown', aclRevision: null },
+  ] };
+  const report = body => prepareProof(call, { path: PLATFORM_BRIDGE_SESSION_REPORTS_PATH, key: bridge, identity: { hostId }, body });
+  const assign = (sessionId, expectedAclRevision) => submit('session.owner.assign', { hostId, sessionId,
+    ownerAccountId: targetId, ...(expectedAclRevision === undefined ? {} : { expectedAclRevision }) }, 5);
+  expectError(await call(listing), 401, 'auth/invalid');
+  expectError(await call(listing, { headers: recipient.headers }), 403, 'permission/denied');
+  expectError(await assign('session-unassigned', 3), 409, 'revision/conflict');
+  expectError(await (await report({ ...inventory, policyRevision: 4 })).send(), 409, 'revision/conflict');
+  expectError(await (await report({ ...inventory, sessions: [{ ...inventory.sessions[0], title: 'never-upload-content' }] })).send(), 400, 'request/invalid');
+  const reportProof = await report(inventory);
+  const { observedAt } = expectJson(await reportProof.send(), 200);
+  expectError(await reportProof.send(), 401, 'auth/replay');
+  assert.deepEqual(expectJson(await call(listing, { headers: web.headers }), 200), { hostId, policyRevision: 5,
+    observedAt, fresh: true, sessions: inventory.sessions });
+  expectError(await assign('session-unknown', 3), 409, 'revision/conflict');
+  expectError(await assign('session-unassigned', 4), 409, 'revision/conflict');
+  expectError(await assign('session-unassigned', undefined), 400, 'request/invalid');
+  const assignment = expectJson(await assign('session-unassigned', 3), 202);
+  const [firstDelivery] = (await controlPoll()).deliveries;
+  assert.equal(firstDelivery.operationId, assignment.operationId);
+  assert.equal(firstDelivery.snapshot.payload.policyRevision, assignment.desiredRevision);
+  assert.equal(firstDelivery.snapshot.payload.mode, 'shared');
+  assert.equal(firstDelivery.operation.payload.expectedAclRevision, 3);
+  assert.equal(expectJson(await call(listing, { headers: web.headers }), 200).fresh, false);
+  await env.restart();
+  assert.deepEqual(expectJson(await (await shareProof(share)).send(), 200), { receipt });
+  const [retriedDelivery] = (await controlPoll()).deliveries;
+  assert.deepEqual(retriedDelivery, firstDelivery);
+  assert.deepEqual((await ack(retriedDelivery)).delivery, firstDelivery);
+  assert.deepEqual((await controlPoll([assignment.operationId])).reconciliation[0].delivery, firstDelivery);
+  assert.deepEqual(expectJson(await call(listing, { headers: web.headers }), 200), { hostId, policyRevision: null,
+    observedAt: null, fresh: false, sessions: [] });
+  const newInventory = { policyRevision: 6, sessions: [{ ...inventory.sessions[0], sessionId: 'session-still-unassigned' }] };
+  const freshReport = expectJson(await (await report(newInventory)).send(), 200);
+  elapsed += 60_000;
+  assert.deepEqual(expectJson(await call(listing, { headers: web.headers }), 200), { hostId, policyRevision: 6,
+    observedAt: freshReport.observedAt, fresh: false, sessions: [] });
+  expectError(await submit('session.owner.assign', { hostId, sessionId: newInventory.sessions[0].sessionId,
+    ownerAccountId: targetId, expectedAclRevision: 3 }, 6), 409, 'revision/conflict');
+  expectError(await (await shareProof(share)).send(), 401, 'auth/expired');
+
+  const grantRestriction = expectJson(await submit('instance.phone-grant.set', { hostId, accountId, registrationId, deviceId, status: 'revoked' }, 6), 202);
+  const denied = expectJson(await (await shareProof(share)).send(), 403);
+  assert.deepEqual(denied, { error: 'permission/denied' });
+  const [restrictionDelivery] = (await controlPoll()).deliveries;
+  assert.equal(restrictionDelivery.operationId, grantRestriction.operationId);
+  await ack(restrictionDelivery);
+  const logout = await prepareProof(call, { path: '/api/v1/auth/logout', key: phone, token: login.accessToken,
+    identity: { deviceId }, body: { clientType: 'app' } });
+  expectJson(await logout.send(), 200);
+  expectError(await (await shareProof(share)).send(), 401, 'auth/invalid');
+  await env.restart(null);
+  expectError(await (await shareProof(share)).send(), 409, 'instance/mode-blocked');
+  expectError(await (await report({ ...inventory, sessions: [] })).send(), 409, 'instance/mode-blocked');
 });

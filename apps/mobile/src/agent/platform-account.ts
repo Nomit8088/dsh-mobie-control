@@ -1189,7 +1189,7 @@ export class PlatformAccountClient {
       || binding.accountId !== session.accountId || binding.hostId !== input.hostId || binding.registrationId !== input.registrationId
       || binding.deviceId !== session.deviceId || binding.deviceKeyFingerprint !== session.deviceKeyFingerprint) return fail("invalid-response", false);
     // The id must be derived from this exact subject tuple; the center cannot re-label an enrollment.
-    const expectedBindingId = platformBindingIdFromDigest(toHex(await sha256(utf8(platformBindingIdInput({
+    const expectedBindingId = platformBindingIdFromDigest(toHex(await this.digest(utf8(platformBindingIdInput({
       platformId: trust.keyset.issuer, platformOrigin: this.origin, accountId: session.accountId,
       hostId: input.hostId, registrationId: input.registrationId, deviceId: session.deviceId,
       deviceKeyFingerprint: session.deviceKeyFingerprint,

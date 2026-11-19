@@ -14,6 +14,7 @@ export interface ImageReadContext {
 }
 interface ImageEntry {
   connectionId: string;
+  sessionId: string;
   data: Buffer;
   attachmentId: string;
   mediaType: ImageMediaType;
@@ -21,7 +22,7 @@ interface ImageEntry {
   height: number;
   expiresAt: number;
 }
-interface Pending { connectionId: string; cancelled: boolean }
+interface Pending { connectionId: string; sessionId: string; cancelled: boolean }
 const codeOf = (error: unknown) => typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
 
 /** A short, bounded immutable cache avoids re-reading a full host log for every
@@ -61,7 +62,7 @@ export class SessionAttachmentService {
     ctx.authorize();
     if (!this.available) throw new BridgeError("session/attachment-unavailable");
     if (this.pending.size >= LIMITS.maxInFlight) throw new BridgeError("session/attachment-busy");
-    const operation: Pending = { connectionId: ctx.connectionId, cancelled: false };
+    const operation: Pending = { connectionId: ctx.connectionId, sessionId: args.sessionId, cancelled: false };
     this.pending.add(operation);
     const current = () => {
       ctx.authorize();
@@ -92,7 +93,7 @@ export class SessionAttachmentService {
         const data = Buffer.from(loaded.data, "base64");
         if (data.length !== ref.bytes || data.toString("base64") !== loaded.data ||
             createHash("sha256").update(data).digest("hex") !== args.attachmentId.slice(7)) throw new BridgeError("session/attachment-invalid");
-        image = { connectionId: ctx.connectionId, data, attachmentId: args.attachmentId, mediaType: ref.mediaType as ImageMediaType,
+        image = { connectionId: ctx.connectionId, sessionId: args.sessionId, data, attachmentId: args.attachmentId, mediaType: ref.mediaType as ImageMediaType,
           width: ref.width as number, height: ref.height as number, expiresAt: this.now() + LIMITS.cacheTtlMs };
         current();
         this.publish(key, image);
@@ -119,6 +120,10 @@ export class SessionAttachmentService {
   releaseConnection(connectionId: string): void {
     for (const [key, value] of this.cache) if (value.connectionId === connectionId) this.cache.delete(key);
     for (const item of this.pending) if (item.connectionId === connectionId) item.cancelled = true;
+  }
+  retireSession(connectionId: string, sessionId: string): void {
+    for (const [key, value] of this.cache) if (value.connectionId === connectionId && value.sessionId === sessionId) this.cache.delete(key);
+    for (const item of this.pending) if (item.connectionId === connectionId && item.sessionId === sessionId) item.cancelled = true;
   }
   dispose(): void {
     this.disposed = true;

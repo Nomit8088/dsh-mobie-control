@@ -38,6 +38,7 @@ import { PlatformStore } from '../../packages/gateway/src/platform-store.ts';
 import { createNodePlatformTransport, sha256Hex, verifyEd25519 } from '../../packages/dsh-mobile-bridge/src/platform-http.ts';
 import { PlatformPlane } from '../../packages/dsh-mobile-bridge/src/platform-plane.ts';
 import { createPlatformBusinessHandshakeClient } from '../../apps/mobile/src/contracts/platform-handshake.ts';
+import { attachPlatformApp } from './platform-app-rpc-fixture.mjs';
 
 const origin = 'https://gateway.fixture.ts.net';
 const host = new URL(origin).host;
@@ -407,6 +408,19 @@ test('fixed owner: whole-domain consent claim, checkpoint, phone binding, busine
   assert.equal(accepted.context.principal.bindingId, expectedBindingId);
   assert.deepEqual([...accepted.context.actions].sort(), ['session.create', 'session.fork', 'session.read']);
   assert.equal(plane.admission.admit(accepted.context.principal).admit, true);
+
+  const app = attachPlatformApp(t, { plane, dataDir: planeDir, binding, lease: leaseEnvelope, sessionId: 'fixed-owner-fixture-session',
+    signText: async text => sign(null, Buffer.from(text), phone.privateKey).toString('base64url') });
+  assert.deepEqual(await app.store.connect({ hostId, registrationId }), { ok: true });
+  assert.equal(app.store.getSnapshot().mode, 'exclusive');
+  await app.store.loadCapabilities();
+  await app.store.listSessions();
+  const [row] = app.store.getSnapshot().sessions;
+  assert.equal(row.sessionId, 'fixed-owner-fixture-session');
+  await app.store.openHistory(row.sessionId);
+  await app.store.sendMessage('exclusive fixture message');
+  assert.equal(app.prompts.length, 1);
+  await app.rejectNoncanonicalRequest();
 
   // --- restart: a new plane over the SAME history + data dirs recovers ------
   const provider2 = providerFixture(historyRoot, 'boot-2', hostId);

@@ -164,18 +164,20 @@ export class ControlSettingsService {
     try { return await this.read(id, await this.resolve(id)); } catch (error) { throw domainError(error); }
   }
 
-  async update(request: SessionSettingsPatch): Promise<SessionControlSettings> {
+  async update(request: SessionSettingsPatch, authorize?: () => void): Promise<SessionControlSettings> {
     const id = bounded(request.sessionId, "sessionId");
     const previous = this.pending.get(id) ?? Promise.resolve();
-    const operation = previous.catch(() => undefined).then(() => this.apply(id, request));
+    const operation = previous.catch(() => undefined).then(() => this.apply(id, request, authorize));
     this.pending.set(id, operation);
     try { return await operation; }
     catch (error) { throw domainError(error); }
     finally { if (this.pending.get(id) === operation) this.pending.delete(id); }
   }
 
-  private async apply(sessionId: string, patch: SessionSettingsPatch): Promise<SessionControlSettings> {
+  private async apply(sessionId: string, patch: SessionSettingsPatch, authorize?: () => void): Promise<SessionControlSettings> {
+    authorize?.();
     const agent = await this.resolve(sessionId);
+    authorize?.();
     const before = await this.read(sessionId, agent);
     if (patch.model === undefined && patch.preset === undefined && patch.permission === undefined) throw new BridgeError("control/invalid-params", "no setting supplied");
     // DSH's /permission command changes the live sandbox/approval policy. Model
@@ -204,18 +206,19 @@ export class ControlSettingsService {
       if (!catalog.canSelectPermission) throw new BridgeError("control/permission-unavailable");
       if (!catalog.permissions.some((option) => option.id === patch.permission)) throw new BridgeError("control/invalid-permission");
     }
-    const requireIdle = (): void => {
+    const requireWritable = (): void => {
+      authorize?.();
       if (needsIdle && agent.status !== "idle") throw new BridgeError("session/agent-busy", "session became busy while loading settings");
     };
-    requireIdle();
+    requireWritable();
     if (patch.preset !== undefined) await presets!.select!(agent, patch.preset);
-    requireIdle();
+    requireWritable();
     if (patch.model !== undefined) await this.controller.selectModel!({
       sessionId, provider: patch.model.provider, model: patch.model.model,
       ...(patch.model.reasoningEffort === undefined ? {} : { reasoningEffort: patch.model.reasoningEffort }),
     });
     if (patch.permission !== undefined) {
-      requireIdle();
+      requireWritable();
       const execution = row(await commands!.execute!(agent, `/permission ${patch.permission}`, [], AbortSignal.timeout(15_000)));
       if (row(execution.result).kind !== "success") throw new BridgeError("control/permission-unavailable", "permission command was unavailable or rejected");
     }

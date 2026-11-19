@@ -11,6 +11,7 @@ import {
 } from '@dsh-mobile/protocol';
 import { platformId } from '../src/platform-common.ts';
 import { controlAckResultDigest, PlatformControl } from '../src/platform-control.ts';
+import { platformControlFixtureBytes, verifyPlatformControlFixtures } from '../src/platform-control-test-capability.ts';
 import { businessBindingId, wholeDomainConsent } from '../src/platform-fixed-domain.ts';
 import { platformServices, startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
@@ -54,9 +55,13 @@ function setup(t, options = {}) {
     insert.run(admin, 'fixed.admin', 'Fixed Admin', 'admin', 'active', 1, 'fixture-hash', at, at);
     insert.run(person, 'fixed.person', 'Fixed Person', 'user', 'active', 1, 'fixture-hash', at, at);
   });
-  const control = new PlatformControl(store);
   const hostKey = generateKeyPairSync('ed25519');
   const hostPublicKey = rawKey(hostKey);
+  const pin = { hostId, publicKey: hostPublicKey };
+  const fixture = options.verifiedFixture ? verifyPlatformControlFixtures([pin], [{ ...pin,
+    signature: sign(null, platformControlFixtureBytes(pin), hostKey.privateKey).toString('base64url'),
+  }]) : undefined;
+  const control = new PlatformControl(store, fixture);
   control.registerHost({ hostId, publicKey: hostPublicKey, displayName: 'Fixed host', description: 'Fixed domain fixture',
     osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture',
     fixedOwnerDomainId: options.domainId ?? domainId, endpoint: options.endpoint === null ? undefined : (options.endpoint ?? endpoint) });
@@ -278,6 +283,37 @@ test('business binding requires the applied fixed owner state and the snapshot a
   assert.throws(() => noEndpoint.control.businessBinding({ accountId: noEndpoint.admin, hostId: noEndpoint.hostId,
     registrationId: noEndpoint.registration.registrationId, deviceId, now: noEndpoint.now() }),
   { code: 'instance/mode-blocked' });
+});
+
+test('verified shared fixture binds a live phone subject to the reported host endpoint and control roster', t => {
+  const env = setup(t, { verifiedFixture: true });
+  const { admin, control, registration, store, submit, applyNext } = env;
+  submit('instance.approval.set', { hostId, approved: true }, 0);
+  submit('instance.mode.set', { hostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
+  applyNext();
+  submit('instance.member.set', { hostId, accountId: admin, status: 'enabled' }, 2);
+  applyNext();
+  approvePhone(env, registration);
+  const registrationId = registration.registrationId;
+  const grant = { hostId, accountId: admin, registrationId, deviceId, status: 'enabled' };
+  submit('instance.phone-grant.set', grant, 3);
+  applyNext();
+  const loginSessionId = platformId('ls_');
+  store.transaction(now => {
+    store.db.prepare(`INSERT INTO platform_login_sessions VALUES(?,?,'app',?,?,?,1,?,?,?,?,NULL)`)
+      .run(loginSessionId, admin, registration.deviceKeyFingerprint, loginSessionId + 'a', loginSessionId + 'r',
+        now, now, now + 60_000, now + 3_600_000);
+  });
+  const input = { accountId: admin, hostId, registrationId, deviceId, loginSessionId, now: env.now() };
+  const binding = control.businessBinding(input);
+  assert.deepEqual(parsePlatformBusinessBinding(binding), binding);
+  assert.equal(binding.socketUrl, endpoint.socketUrl);
+  assert.equal(binding.hostPublicKey, env.hostPublicKey);
+  assert.deepEqual(control.poll(hostId).phoneBindings, [{ bindingId: binding.bindingId,
+    accountId: admin, registrationId, deviceId, publicKey: env.phonePublicKey }]);
+  assert.throws(() => new PlatformControl(store).businessBinding(input), { code: 'instance/mode-blocked' });
+  submit('instance.phone-grant.set', { ...grant, status: 'revoked' }, 4);
+  assert.throws(() => control.businessBinding(input), { code: 'permission/denied' });
 });
 
 // ---------------------------------------------------------------------------------------------

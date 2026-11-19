@@ -120,12 +120,13 @@ export function PlatformAccountCard({ client, business }: {
         {instances?.length === 0 && <Text style={mutedText}>尚无实例成员资格</Text>}
         {instances?.map((instance) => {
           const pendingPolicy = instance.pendingModeOperationId !== null || instance.desiredRevision > instance.appliedRevision;
-          const unavailable = instance.mode !== "exclusive" || instance.exclusiveOwnerAccountId !== session.accountId
+          const unavailable = (instance.mode === "exclusive" && instance.exclusiveOwnerAccountId !== session.accountId)
             || instance.approval !== "approved" || instance.status !== "enabled";
-          const status = instance.approval === "pending" ? "实例待审批" : pendingPolicy ? "策略待同步" : unavailable ? "独享模式阻断" : null;
+          const modeLabel = instance.mode === "exclusive" ? "独享" : "共享";
+          const status = instance.approval === "pending" ? "实例待审批" : pendingPolicy ? "策略待同步" : unavailable ? "实例不可用" : null;
           return <View key={instance.hostId}>
             <Text style={mutedText}>{instance.displayName}{status === null ? "" : ` · ${status}`}</Text>
-            {approved && status === null && button("连接独享实例", () => run(async (signal) => {
+            {approved && status === null && button(`连接${modeLabel}实例`, () => run(async (signal) => {
               if (!business) return setNotice("此版本缺少可信实例绑定来源");
               const result = await business.connect({ hostId: instance.hostId, registrationId: deviceRegistration.registrationId, signal });
               if (signal.aborted) return;
@@ -133,7 +134,7 @@ export function PlatformAccountCard({ client, business }: {
               if ("recoverable" in result) return setNotice(failureLabel(result));
               if (result.error === "binding-unavailable") return setNotice("尚无可信实例绑定，无法连接");
               if (result.error === "binding-invalid") return setNotice("可信实例绑定无效或已过期");
-              setNotice("无法建立独享实例连接，请重试");
+              setNotice(`无法建立${modeLabel}实例连接，请重试`);
             }))}
           </View>;
         })}

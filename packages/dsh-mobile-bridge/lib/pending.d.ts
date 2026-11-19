@@ -18,6 +18,10 @@ import type { MobileSink } from "./sessions.ts";
 import { SessionService } from "./sessions.ts";
 import type { OwnerEventClient, WaterfallFrame } from "./owner-client.ts";
 export type PendingSettleState = "pending" | "submitted" | "queued" | "settled" | "closed-unconfirmed" | "failed";
+type AnswerPayload = {
+    value?: AnswerValue;
+    answers?: QuestionAnswerItem[];
+};
 export interface PendingRecord {
     pendingId: string;
     kind: "approval" | "question";
@@ -39,12 +43,22 @@ export interface PendingRecord {
     expiresAt?: number;
     answerable: boolean;
     settleState: PendingSettleState;
+    /** A guarded host call may have executed without returning an acknowledgement. */
+    answerUnknown?: boolean;
+    guardedAnswer?: boolean;
+    callIdVerified?: boolean;
     answer?: {
         value: unknown;
         deviceId: string;
         bindingId?: string;
         at: number;
     };
+    attempt?: {
+        operationId: string;
+        payload: AnswerPayload;
+        acknowledged: boolean;
+    };
+    outcomeExact?: boolean;
     outcome?: unknown;
     outcomeSource?: "durable" | "bridge";
     closedReason?: InteractionClosedFrame["reason"];
@@ -61,7 +75,9 @@ export interface PendingManagerDeps {
         answer(agent: unknown, callId: string, answer: unknown): boolean;
     };
     sessions: SessionService;
-    broadcast(frame: OutboundFrame): void;
+    broadcast(frame: OutboundFrame, sessionId: string): void;
+    /** Enable strict correlation when approval cards are exposed through platform authorization. */
+    strictApprovalEvidence?: boolean;
     sendTo(connection: MobileSink, frame: OutboundFrame): void;
     log(level: "info" | "warn" | "error", message: string): void;
     /**
@@ -89,6 +105,7 @@ export declare class PendingManager {
     private readonly byEventId;
     private readonly retained;
     private revision;
+    private readonly scopedRevisions;
     private counter;
     private ownerGeneration;
     private readonly asked;
@@ -121,11 +138,9 @@ export declare class PendingManager {
      * session through `session/history` is cold-safe and does not activate an Agent
      * (implementation-facts.md §A5), so this is safe to do on the close path.
      */
+    private matchesApproval;
     private settleApprovalFromSessionEvents;
-    respond(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", payload: {
-        value?: AnswerValue;
-        answers?: QuestionAnswerItem[];
-    }): Promise<RespondValue>;
+    respond(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", payload: AnswerPayload, authorize?: (sessionId: string) => void, operationId?: string): Promise<RespondValue>;
     private respondOnce;
     private scheduleSettleGrace;
     /** Migrate an open timed question to the continued answer path (same pendingId). */
@@ -140,11 +155,22 @@ export declare class PendingManager {
     listItem(record: PendingRecord): PendingItem;
     /** Owning Workspace for a pending's session; undefined = Ungrouped / no workspace support. */
     private workspaceIdOf;
-    list(): {
+    sessionIdFor(pendingId: string): string | undefined;
+    /** Inspect the originating attempt without retrying any host call. */
+    settledAnswerEvidence(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", operationId: string, matchesPayload: (payload: AnswerPayload) => boolean): {
+        submitted: true;
+        settleState: "settled";
+    } | undefined;
+    private readonly audiences;
+    private rememberCard;
+    list(connection?: MobileSink, canRead?: (sessionId: string) => boolean): {
         revision: number;
         items: PendingItem[];
     };
-    sendSnapshotTo(connection: MobileSink): void;
+    sendScoped(connection: MobileSink, frame: OutboundFrame, sessionId: string, canRead: (sessionId: string) => boolean): void;
+    sendSnapshotTo(connection: MobileSink, canRead?: (sessionId: string) => boolean): void;
+    retireSession(connectionId: string, sessionId: string): void;
+    closeConnection(connectionId: string): void;
     /** Durable session-event evidence for approvals and questions. */
     onSessionEvent(sessionId: string, event: RawSessionEvent): void;
     private frameFor;
@@ -162,3 +188,4 @@ export declare class PendingManager {
     /** Diagnostics for the admin endpoint (includes eventId to prove arbitration mapping in tests). */
     debugState(): Record<string, unknown>;
 }
+export {};

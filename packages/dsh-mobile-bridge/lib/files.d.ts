@@ -57,6 +57,7 @@ export interface FileSystemLike {
 export interface FileScope {
     deviceId: string;
     bindingId: string;
+    authorize?: (sessionId: string) => void;
 }
 export interface FileLimits {
     chunkBytes: number;
@@ -81,7 +82,7 @@ export declare class FileService {
     private readonly limits;
     private readonly log;
     private readonly windows;
-    /** Cooperative abort handles for reads still in flight, keyed by connection + coordinates. */
+    /** Each queued or running read owns a distinct abort handle, even for the same coordinates. */
     private readonly activeReads;
     constructor(options: FileServiceOptions);
     list(scope: FileScope, args: {
@@ -103,7 +104,7 @@ export declare class FileService {
         expectedVersion?: string;
     }): Promise<FileReadValue>;
     /** Cooperative, idempotent no-op: aborts only reads still in flight for these coordinates. */
-    abort(_scope: FileScope, connectionKey: string, args: {
+    abort(scope: FileScope, connectionKey: string, args: {
         sessionId: string;
         target: DeliverableTarget;
     }): Record<string, never>;
@@ -119,6 +120,7 @@ export declare class FileService {
     }>;
     /** Drop per-connection resource state when a socket goes away. */
     releaseConnection(connectionKey: string): void;
+    retireSession(connectionKey: string, sessionId: string): void;
     private declarationAt;
     private resolveDeclared;
     private workspaceRootOf;

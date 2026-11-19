@@ -4,7 +4,11 @@
 
 ## 平台控制面和消费者（隔离验证）
 
-平台 API 使用 Mac mini Tailnet Serve HTTPS，并以系统 CA 和主机名校验建立信任。独享业务直连使用独立的 bridge SPKI pin 和宿主实例证明。平台控制面约束逐登录撤销、绝对到期、用途与受众、原操作对账和提交后 ACK。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略），模式 `applied` 只有在本机 authority 一次 fsync 提交持久化中心签名提案后才 ACK；`/business-leases` 的结构化 `reason` 不区分未知宿主与缺成员。阶段 C 实现了消费端和本机围栏，生产模式、绑定及业务准入继续受 A-04/A-05 门控。下文的 host-local 安全模型适用于未配置平台的实例。见[阶段 B 安全边界](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+平台 API 使用 Mac mini Tailnet Serve HTTPS，并以系统 CA 和主机名校验建立信任。独享业务直连使用独立的 bridge SPKI pin 和宿主实例证明。平台控制面约束逐登录撤销、绝对到期、用途与受众、原操作对账和提交后 ACK。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略），模式 `applied` 只有在本机 authority 一次 fsync 提交持久化中心签名提案后才 ACK；`/business-leases` 的结构化 `reason` 不区分未知宿主与缺成员。阶段 C 实现了消费端和本机围栏，生产模式、绑定及业务准入继续受 A-04/A-05 门控。阶段 B 和 C 的边界及证据见[阶段 B 安全边界](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
+阶段 D 的隔离共享要求当前实例授权和会话 ACL 同时有效。只有 owner 能修改共享。管理员可查看有限的未分配元数据并提交首次分配，访问内容仍须具备自己的业务授权。短回执绑定原操作、会话、owner、目标集合和预期修订，Bridge 原子提交 ACL、一次性 nonce、结果和审计。移除收件人后，Bridge 和 App 按会话退役该收件人的在途结果、订阅、通知和相关读取状态。已派发而结果未知的操作只以原 `operationId` 查证。生产共享与模式转换仍受 A-05 门控。见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
+
+下文的 host-local 安全模型适用于未配置平台的实例。
 
 ## 身份与连接
 

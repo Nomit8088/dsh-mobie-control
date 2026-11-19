@@ -345,6 +345,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
     "session/search": {
         query: string;
         archived?: ArchivedFilter;
+        cursor?: string;
     };
     /**
      * `workspaceId` and `cwd` are mutually exclusive (protocol §5.9.1); the
@@ -593,6 +594,7 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
     "session/search": {
         items: SessionSummary[];
         hasMore: boolean;
+        nextCursor?: string;
     };
     "session/create": {
         sessionId: string;

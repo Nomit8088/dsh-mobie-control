@@ -35,6 +35,9 @@ export declare class ActivityService {
     private ownedJob;
     list(args: {
         sessionId: string;
+    }, scope?: {
+        authorize(): void;
+        canRead(sessionId: string): boolean;
     }): Promise<SessionActivityValue>;
     history(args: {
         sessionId: string;
@@ -42,16 +45,16 @@ export declare class ActivityService {
         throughSeq?: number;
         beforeSeq?: number;
         maxMessages?: number;
-    }): Promise<SessionActivityHistoryValue>;
+    }, authorize?: () => void, canRead?: (sessionId: string) => boolean): Promise<SessionActivityHistoryValue>;
     output(args: {
         sessionId: string;
         jobId: string;
         from?: number;
         maxBytes?: number;
-    }): Promise<SessionJobOutputValue>;
+    }, authorize?: () => void): Promise<SessionJobOutputValue>;
     kill(args: {
         sessionId: string;
         jobId: string;
         reason?: string;
-    }): Promise<SessionJobKillValue>;
+    }, authorize?: () => void): Promise<SessionJobKillValue>;
 }

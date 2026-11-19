@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  PLATFORM_REQUIRED_CAPABILITIES, PLATFORM_REPLAY_RETENTION_MS, platformCanonicalJson, platformSigningBytes,
+  PLATFORM_REQUIRED_CAPABILITIES, PLATFORM_REPLAY_RETENTION_MS, parseControlOperation, platformCanonicalJson, platformSigningBytes,
 } from '@dsh-mobile/protocol';
 import { platformControlFixtureBytes, verifyPlatformControlFixtures } from '../../gateway/src/platform-control-test-capability.ts';
 import { platformServices, startPlatform } from '../../gateway/src/platform-server.ts';
@@ -32,6 +32,19 @@ class FixturePlane extends PlatformPlane {
   hasDomainAuthority() { return true; }
   claimProposal() { return true; }
   resolvePlatformBinding(id) { return this.resolve(id); }
+}
+
+function emptyCoordinatedInventory(dataDir, inventoryAvailable = () => true) {
+  const sessionRoot = join(dataDir, 'sessions');
+  mkdirSync(sessionRoot);
+  return { sessionRoot, adapter: {
+    kind: 'coordinated-test', root: sessionRoot,
+    acquireCreationFence() {
+      const complete = inventoryAvailable();
+      return { scope: { root: sessionRoot, watermark: 'fixture-empty', allWritersFenced: complete,
+        completeInventory: complete, sessions: [], creationEvidence: () => null }, release() {} };
+    },
+  } };
 }
 
 const origin = 'https://gateway.fixture.ts.net';
@@ -198,14 +211,24 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   const planeDir = mkdtempSync(join(tmpdir(), 'bridge-plane-'));
   t.after(() => rmSync(planeDir, { recursive: true, force: true }));
   const baseTransport = createNodePlatformTransport({ baseUrl: `http://127.0.0.1:${env.port}`, origin });
-  let failAck = false;
+  let ackFault;
   const transport = {
     origin,
-    send(req) {
-      if (failAck && req.path === '/api/v1/bridge/control-acks') {
-        return Promise.reject(new Error('simulated ACK response loss'));
+    async send(req) {
+      const fault = req.path === '/api/v1/bridge/control-acks' ? ackFault : undefined;
+      if (fault === 'unsent') throw new Error('simulated ACK send failure');
+      const response = await baseTransport.send(req);
+      if (fault === 'lost') {
+        assert.equal(response.status, 200);
+        throw new Error('simulated ACK response loss');
       }
-      return baseTransport.send(req);
+      if (fault === 'missing-delivery') {
+        assert.equal(response.status, 200);
+        const body = response.json();
+        delete body.delivery;
+        return { ...response, json: () => body };
+      }
+      return response;
     },
   };
   let binding; // resolved once the phone is registered
@@ -213,10 +236,13 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
     publicKey: new Uint8Array(bridge.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)),
     privateKey: new Uint8Array(bridge.privateKey.export({ format: 'der', type: 'pkcs8' })),
   };
-  const plane = new FixturePlane({
+  const coordinatedTest = emptyCoordinatedInventory(planeDir);
+  const makePlane = () => new FixturePlane({
     hostId, hostName: 'Fixture Host', hostIdentity, origin, platformId: env.issuer, dataDir: planeDir,
-    dshVersion: 'fixture', bridgeVersion: 'fixture', transport,
+    dshVersion: 'fixture', bridgeVersion: 'fixture', transport, coordinatedTest,
   }, id => binding?.bindingId === id ? binding : undefined);
+  let plane = makePlane();
+  t.after(() => plane.stop());
   await plane.start({ registerHost: false });
   const registration = await plane.registerHost();
   assert.equal(registration.approval, 'pending');
@@ -227,12 +253,21 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   const approval = expectJson(await post(env.call, '/api/v1/admin/control-operations',
     { type: 'instance.approval.set', payload: { hostId, approved: true }, expectedRevision: 0, operationId: operationId() }, web.headers), 200);
   assert.equal(approval.status, 'applied');
-  const mode = await submit('instance.mode.set', { hostId, mode: 'exclusive', exclusiveOwnerAccountId: accountId }, 1);
+  const mode = await submit('instance.mode.set', { hostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
   assert.equal(mode.status, 'pending_sync');
 
-  // Real bridge poll → durable commit → ACK, all against the live gateway.
-  const modePoll = await plane.pollOnce(0);
-  const modeDelivery = modePoll.deliveries[0];
+  const [modeDelivery] = (await plane.control.poll(0, [])).deliveries;
+  // The real Gateway commits the ACK; dropping its frozen delivery cannot advance the host cursor.
+  ackFault = 'missing-delivery';
+  await assert.rejects(() => plane.control.applyAndAck(modeDelivery), /ACK frozen proposal mismatch/);
+  assert.equal(plane.authority.current.controlCursor, 0);
+  const [reconciliation] = (await plane.control.poll(0, [mode.operationId])).reconciliation;
+  await assert.rejects(() => plane.control.acceptReconciled({ ...reconciliation, delivery: {
+    ...reconciliation.delivery, snapshot: { ...modeDelivery.snapshot, signature: 'wrong' },
+  } }), /original delivery mismatch/);
+  assert.equal(plane.authority.current.controlCursor, 0);
+  ackFault = undefined;
+  await plane.pollOnce(0);
   assert.equal(modeDelivery.operationId, mode.operationId);
   assert.equal(modeDelivery.kind, 'operation');
   const modeStored = plane.authority.operationResult(mode.operationId);
@@ -243,8 +278,9 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
     controlCursor: modeDelivery.cursor, error: null,
   }));
   assert.equal(plane.authority.current.policyRevision, modeDelivery.desiredRevision);
-  assert.equal(plane.authority.current.policy.mode, 'exclusive');
-  assert.equal(plane.authority.current.policy.exclusiveOwnerAccountId, accountId);
+  assert.equal(plane.authority.current.policy.mode, 'shared');
+  assert.equal(plane.authority.current.policy.exclusiveOwnerAccountId, null);
+  assert.equal(modeStored.frozenPolicyDigest, digest(platformCanonicalJson(modeDelivery.snapshot)));
   // It really hit the durable file, not just memory.
   const disk1 = JSON.parse(readFileSync(join(planeDir, 'platform-authority.json'), 'utf8'));
   assert.equal(disk1.operationResults[mode.operationId].status, 'applied');
@@ -259,8 +295,8 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   // local durable cursor once the ACK is lost), so reconciliation must start
   // from a cursor the center has consumed.
   const cursorBeforeMember = plane.authority.current.controlCursor;
-  failAck = true;
-  await assert.rejects(() => plane.control.applyAndAck(memberDelivery), /simulated ACK response loss/);
+  ackFault = 'unsent';
+  await assert.rejects(() => plane.control.applyAndAck(memberDelivery), /simulated ACK send failure/);
   // The durable commit happened BEFORE the ACK: on-disk result exists while the
   // gateway never received the ACK (so it must not be treated as success yet).
   const memberStored = plane.authority.operationResult(member.operationId);
@@ -280,7 +316,7 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
 
   // Redelivery of the SAME delivery reuses the stored terminal result verbatim
   // (identical digest) and posts the ACK — no second conversion/operation.
-  failAck = false;
+  ackFault = undefined;
   const replay = await plane.control.applyAndAck(memberDelivery);
   assert.equal(replay.ack.operationId, member.operationId);
   assert.equal(replay.ack.status, 'applied');
@@ -329,12 +365,13 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   const platformKeyset = platformKeysetEnvelope.payload;
   assert.equal(platformKeyset.issuer, env.issuer);
 
-  binding = { bindingId, deviceId, devicePublicKey: phone.raw, deviceKeyFingerprint: phone.fingerprint,
+  binding = { bindingId, accountId, registrationId, deviceId, devicePublicKey: phone.raw, deviceKeyFingerprint: phone.fingerprint,
     certificateExpiresAt: Date.now() + 3_600_000, revoked: false };
 
   // Drive the REAL bridge handshake session with the REAL App consumer
   // (createPlatformBusinessHandshakeClient) — no hand-rolled appHello. Returns
   // the consumer's final outcome: {kind:'accepted',context,lease} | {kind:'rejected',code}.
+  let established;
   async function runAppHandshake() {
     const client = createPlatformBusinessHandshakeClient({
       lease: leaseEnvelope, bindingId, connectionNonce: randomBytes(32).toString('base64url'),
@@ -354,27 +391,75 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
     if (challengeOutcome.kind === 'rejected') return challengeOutcome;
     const helloStep = session.hello(challengeOutcome.frame);
     if (!helloStep.ok) return client.handleResponse({ t: 'platform/rejected', code: helloStep.code });
+    established = helloStep.authorization;
     return client.handleResponse(helloStep.frame);
   }
 
   // Initial: the REAL App consumer completes offer → challenge → hello → accepted.
   const accepted = await runAppHandshake();
   assert.equal(accepted.kind, 'accepted', JSON.stringify(accepted));
-  assert.equal(accepted.context.mode, 'exclusive');
+  assert.equal(accepted.context.mode, 'shared');
   assert.equal(accepted.context.principal.accountId, accountId);
   assert.equal(accepted.context.principal.deviceId, deviceId);
   assert.equal(accepted.context.principal.bindingId, bindingId);
-  assert.deepEqual([...accepted.context.actions].sort(), ['session.create', 'session.fork', 'session.read']);
-  // The admission gate admits the freshly-verified exclusive owner.
+  assert.deepEqual([...accepted.context.actions].sort(), ['session.create', 'session.fork', 'session.read', 'session.share']);
+  // The admission gate admits the live member before any restrictive change.
   assert.equal(plane.admission.admit(accepted.context.principal).admit, true);
 
-  // --- revocation scenario: logout → independent login-revocation delivery --
+  assert.equal(plane.admission.recheckConnection(established).admit, true);
+
+  // Use a distinct account so this gain cannot change the current phone's membership epoch.
+  const invited = expectJson(await post(env.call, '/api/v1/admin/users', {
+    username: 'fixture.other', displayName: 'Fixture Other', role: 'user', operationId: operationId(),
+  }, web.headers), 201);
+  await activate(env.call, invited.token);
+  // Logout arrives while a prior gain is committed locally but its ACK is unsent.
+  const prior = await submit('instance.member.set', { hostId, accountId: invited.account.accountId, status: 'enabled' }, 4);
+  const cursorBeforePrior = plane.authority.current.controlCursor;
+  ackFault = 'unsent';
+  await assert.rejects(() => plane.pollOnce(0), /simulated ACK send failure/);
+  assert.equal(plane.authority.operationResult(prior.operationId).status, 'applied');
+  assert.equal(plane.authority.current.controlCursor, cursorBeforePrior);
+  assert.equal(plane.admission.recheckConnection(established).admit, true);
+
   const logout = await prepareProof(env.call, { path: '/api/v1/auth/logout', key: phone, token: login.accessToken,
     identity: { deviceId }, body: { clientType: 'app' } });
   assert.deepEqual(expectJson(await logout.send(), 200), { revoked: true });
+  await assert.rejects(() => plane.pollOnce(0), /simulated ACK send failure/);
+  const fencedDisk = JSON.parse(readFileSync(join(planeDir, 'platform-authority.json'), 'utf8'));
+  assert.equal(fencedDisk.pendingRestrictionRevision, prior.desiredRevision + 1);
+  assert.equal(fencedDisk.controlCursor, cursorBeforePrior);
+  assert.equal(plane.admission.recheckConnection(established).admit, false);
+  const fencedHandshake = await runAppHandshake();
+  assert.equal(fencedHandshake.kind, 'rejected');
+
+  // The original ACK arrives late, commits at the center, and its response is lost.
+  ackFault = 'lost';
+  await assert.rejects(() => plane.pollOnce(0), /simulated ACK response loss/);
+  assert.equal(plane.authority.current.controlCursor, cursorBeforePrior);
+  assert.equal(plane.admission.recheckConnection(established).admit, false);
+  await plane.stop();
+  plane = makePlane();
+  await plane.start({ registerHost: false });
+  assert.equal(plane.authority.current.pendingRestrictionRevision, prior.desiredRevision + 1);
+  assert.equal(plane.admission.recheckConnection(established).admit, false);
+  assert.equal((await runAppHandshake()).kind, 'rejected');
+
+  // Lose the restrictive ACK response as well. Only its exact reconciliation can clear the fence.
+  ackFault = 'lost';
+  await assert.rejects(() => plane.pollOnce(0), /simulated ACK response loss/);
+  const afterRestriction = JSON.parse(readFileSync(join(planeDir, 'platform-authority.json'), 'utf8'));
+  assert.equal(afterRestriction.controlCursor, fencedDisk.operationResults[prior.operationId].controlCursor);
+  assert.equal(afterRestriction.operationResults[prior.operationId].resultDigest, fencedDisk.operationResults[prior.operationId].resultDigest);
+  assert.equal(afterRestriction.pendingRestrictionRevision, prior.desiredRevision + 1);
+  assert.equal(plane.admission.recheckConnection(established).admit, false);
+
+  ackFault = undefined;
   const revPoll = await plane.pollOnce(0);
-  const revDelivery = revPoll.deliveries.find(d => d.kind === 'login-revocation');
-  assert.ok(revDelivery, 'expected a login-revocation delivery');
+  assert.equal(revPoll.reconciliation[0].ack.status, 'applied');
+  assert.equal(revPoll.reconciliation[0].delivery.kind, 'login-revocation');
+  assert.equal(plane.authority.current.pendingRestrictionRevision, undefined);
+  assert.equal(plane.admission.recheckConnection(established).admit, false);
   assert.equal(plane.authority.loginRevoked(login.principal.loginSessionId), true);
   // The signed policy payload stays pristine; the revocation lives in the separate
   // overlay and is folded in only for authorization decisions.
@@ -498,4 +583,102 @@ test('bridge recovers a mode snapshot from durable state after the center accept
   const settled = await plane2.pollOnce(0);
   assert.deepEqual(settled.reconciliation, []);
   assert.deepEqual(settled.deliveries, []);
+});
+
+test('normal polling settles an exact consumed unknown only with current durable evidence', async t => {
+  const bridge = identityKey();
+  const pin = { hostId, publicKey: bridge.raw };
+  const proof = sign(null, platformControlFixtureBytes(pin), bridge.privateKey).toString('base64url');
+  const env = await setup(t, verifyPlatformControlFixtures([pin], [{ ...pin, signature: proof }]));
+  await activate(env.call, env.bootstrap().token);
+  const web = await webLogin(env.call);
+  const { accountId } = web.principal.account;
+  const submit = async (type, fields, expectedRevision, status = 202) => expectJson(await post(env.call,
+    '/api/v1/admin/control-operations', { type, payload: { hostId, ...fields }, expectedRevision, operationId: operationId() }, web.headers), status);
+
+  const dataDir = join(env.dir, 'bridge');
+  mkdirSync(dataDir);
+  const statePath = join(dataDir, 'platform-authority.json');
+  const readDisk = () => JSON.parse(readFileSync(statePath, 'utf8'));
+  let inventoryAvailable = false;
+  const coordinatedTest = emptyCoordinatedInventory(dataDir, () => inventoryAvailable);
+  const hostIdentity = {
+    publicKey: new Uint8Array(bridge.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)),
+    privateKey: new Uint8Array(bridge.privateKey.export({ format: 'der', type: 'pkcs8' })),
+  };
+  const baseTransport = createNodePlatformTransport({ baseUrl: `http://127.0.0.1:${env.port}`, origin });
+  let dropResponse = false;
+  const transport = { origin, async send(req) {
+    const response = await baseTransport.send(req);
+    if (dropResponse && req.path === '/api/v1/bridge/control-acks') {
+      assert.equal(response.status, 200, response.text);
+      throw new Error('replacement ACK response lost');
+    }
+    return response;
+  } };
+  const makePlane = () => new PlatformPlane({ hostId, hostName: 'Fixture Host', hostIdentity, origin,
+    platformId: env.issuer, dataDir, dshVersion: 'fixture', bridgeVersion: 'fixture', transport, coordinatedTest });
+  let plane = makePlane();
+  t.after(() => plane.stop());
+  await plane.start({ registerHost: false });
+  await plane.registerHost();
+  await submit('instance.approval.set', { approved: true }, 0, 200);
+
+  async function consumeUnknown(operation) {
+    const [delivery] = (await plane.control.poll(plane.authority.current.controlCursor, [])).deliveries;
+    assert.equal(delivery.operationId, operation.operationId);
+    const { cursor, operationId, desiredRevision, baseAppliedRevision, kind, snapshot } = delivery;
+    const { type, payload, expectedRevision, payloadHash, requestedBy } = parseControlOperation(delivery.operation);
+    const deliveryDigest = digest(platformCanonicalJson({ cursor, operationId, desiredRevision, baseAppliedRevision, kind,
+      operation: { operationId, type, payload, expectedRevision, desiredRevision, payloadHash, requestedBy }, revocation: null, snapshot }));
+    const result = { operationId, status: 'unknown', resultRevision: null, controlCursor: cursor, error: null };
+    const ack = { ...result, resultDigest: controlAckResultDigest(hostId, delivery, result) };
+    // Seed the historical unknown outcome at both durable endpoints, with the exact signed delivery digest.
+    plane.authority.mutate(draft => { draft.operationResults[operationId] = { ...ack,
+      type: kind, desiredRevision, at: plane.time().now, deliveryDigest }; });
+    const response = await prepareProof(env.call, { key: bridge, path: '/api/v1/bridge/control-acks', identity: { hostId }, body: ack });
+    assert.deepEqual(expectJson(await response.send(), 200).ack, ack);
+    return delivery;
+  }
+
+  const initial = await submit('instance.mode.set', { mode: 'shared', exclusiveOwnerAccountId: null }, 1);
+  const original = await consumeUnknown(initial);
+  const unresolved = await plane.pollOnce(0);
+  assert.equal(unresolved.reconciliation[0].ack.status, 'unknown');
+  assert.equal(readDisk().controlCursor, original.cursor);
+  assert.equal(readDisk().operationResults[initial.operationId].status, 'unknown');
+  assert.equal(readDisk().policy, null);
+
+  inventoryAvailable = true;
+  dropResponse = true;
+  await assert.rejects(() => plane.pollOnce(0), /replacement ACK response lost/);
+  assert.equal(readDisk().operationResults[initial.operationId].reconcilesUnknown, true);
+  assert.equal(readDisk().operationResults[initial.operationId].frozenPolicyDigest, digest(platformCanonicalJson(original.snapshot)));
+  assert.equal(readDisk().policy.mode, 'shared');
+  assert.equal(readDisk().signedPolicy.signature, original.snapshot.signature);
+
+  await plane.stop();
+  plane = makePlane();
+  await plane.start({ registerHost: false });
+  dropResponse = false;
+  const recovered = await plane.pollOnce(0);
+  assert.equal(recovered.reconciliation[0].ack.operationId, initial.operationId);
+  assert.equal(recovered.reconciliation[0].ack.status, 'applied');
+  assert.equal(readDisk().operationResults[initial.operationId].reconcilesUnknown, undefined);
+  assert.deepEqual(plane.control.pendingReconciliations(), []);
+
+  const member = await submit('instance.member.set', { accountId, status: 'enabled' }, initial.desiredRevision);
+  await plane.pollOnce(0);
+  const older = await submit('instance.mode.set', { mode: 'exclusive', exclusiveOwnerAccountId: accountId }, member.desiredRevision);
+  await consumeUnknown(older);
+  const disabled = await submit('instance.status.set', { status: 'disabled' }, older.desiredRevision);
+  await plane.pollOnce(0);
+  assert.equal(readDisk().policy.hostStatus, 'disabled');
+  assert.equal(readDisk().policyRevision, disabled.desiredRevision);
+  const superseded = await plane.pollOnce(0);
+  assert.equal(superseded.reconciliation[0].ack.operationId, older.operationId);
+  assert.equal(superseded.reconciliation[0].ack.status, 'unknown');
+  assert.equal(readDisk().operationResults[older.operationId].status, 'unknown');
+  assert.equal(readDisk().policyRevision, disabled.desiredRevision);
+  assert.equal(readDisk().policy.mode, 'shared');
 });

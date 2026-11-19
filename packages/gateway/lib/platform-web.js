@@ -165,9 +165,10 @@ export class PlatformWeb {
         }
         const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
         const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
+        const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
         const known = path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
-            || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || operationPath
+            || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || operationPath || sessionInventoryPath
             || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations'].includes(path);
         if (!known)
             return false;
@@ -201,6 +202,8 @@ export class PlatformWeb {
                 jsonResponse(res, 200, actor);
             else if (path === '/api/v1/admin/users')
                 jsonResponse(res, 200, this.auth.listAccounts(actor));
+            else if (sessionInventoryPath)
+                jsonResponse(res, 200, this.control.unassignedSessions(accountId, sessionInventoryPath[1]));
             else if (path.endsWith('/instances'))
                 jsonResponse(res, 200, this.control.instances(accountId, adminPath));
             else if (path.endsWith('/registrations'))

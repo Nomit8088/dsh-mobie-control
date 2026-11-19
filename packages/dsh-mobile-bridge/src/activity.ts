@@ -105,14 +105,17 @@ export class ActivityService {
     try { return this.jobView(jobs.get(jobId, sessionId), sessionId); }
     catch (error) { if (error instanceof BridgeError) throw error; throw new BridgeError("activity/not-owned"); }
   }
-  async list(args: { sessionId: string }): Promise<SessionActivityValue> {
+  async list(args: { sessionId: string }, scope?: { authorize(): void; canRead(sessionId: string): boolean }): Promise<SessionActivityValue> {
     await this.assertSession(args.sessionId);
+    scope?.authorize();
     const support = this.support;
     let subagents: SessionSubagent[] = [];
     if (support.subagents) {
       try { subagents = await this.descendants(args.sessionId); }
       catch (error) { if (unavailable(error)) support.subagents = false; else throw mapUpstreamError(error); }
     }
+    scope?.authorize();
+    if (scope) subagents = subagents.filter((row) => scope.canRead(row.id) && scope.canRead(row.parentSessionId));
     const jobsService = this.jobs();
     let jobs: SessionJob[] = [];
     if (jobsService !== undefined) {
@@ -126,7 +129,8 @@ export class ActivityService {
     }
     return value;
   }
-  async history(args: { sessionId: string; childSessionId: string; throughSeq?: number; beforeSeq?: number; maxMessages?: number }): Promise<SessionActivityHistoryValue> {
+  async history(args: { sessionId: string; childSessionId: string; throughSeq?: number; beforeSeq?: number; maxMessages?: number }, authorize?: () => void, canRead?: (sessionId: string) => boolean): Promise<SessionActivityHistoryValue> {
+    authorize?.();
     const maxMessages = boundedInt(args.maxMessages, 30, 100);
     if (args.throughSeq !== undefined) boundedInt(args.throughSeq, 0, Number.MAX_SAFE_INTEGER, true);
     if (args.beforeSeq !== undefined) {
@@ -135,6 +139,8 @@ export class ActivityService {
     }
     // Re-read the authoritative catalog on every request, including pagination.
     const row = (await this.descendants(args.sessionId)).find((entry) => entry.id === args.childSessionId);
+    authorize?.();
+    if (canRead && (row === undefined || !canRead(row.id) || !canRead(row.parentSessionId))) throw new BridgeError("session/not-found");
     if (row === undefined) throw new BridgeError("activity/not-owned");
     if (!row.historyAvailable) throw new BridgeError("activity/history-unavailable");
     const address = { kind: "subagent", parentSessionId: row.parentSessionId, childSessionId: row.id, mode: row.mode };
@@ -167,13 +173,14 @@ export class ActivityService {
     const fitted = fitSnapshotToBudget("activity", { cursor, records: [...records], hasMore, projections: {} }, this.budget);
     return { sessionId: args.sessionId, childSessionId: args.childSessionId, cursor, records: fitted.records, hasMore: fitted.hasMore, truncated: fitted.records.length < records.length || fitted.records.some((record) => record.truncated === true) };
   }
-  async output(args: { sessionId: string; jobId: string; from?: number; maxBytes?: number }): Promise<SessionJobOutputValue> {
+  async output(args: { sessionId: string; jobId: string; from?: number; maxBytes?: number }, authorize?: () => void): Promise<SessionJobOutputValue> {
     const from = boundedInt(args.from, 0, Number.MAX_SAFE_INTEGER, true);
     const maxBytes = Math.min(boundedInt(args.maxBytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES), Math.max(256, Math.floor(this.budget / 8)));
     if (maxBytes < 4) throw new BridgeError("protocol/args-invalid", "maxBytes must be at least 4");
     const jobs = this.jobs();
     if (typeof jobs?.readAt !== "function") throw new BridgeError("activity/unavailable");
     await this.assertSession(args.sessionId);
+    authorize?.();
     const job = this.ownedJob(jobs, args.sessionId, args.jobId);
     let read: ReturnType<NonNullable<JobsLike["readAt"]>>;
     try { read = jobs.readAt(args.jobId, from, args.sessionId); } catch (error) { throw mapUpstreamError(error); }
@@ -210,11 +217,12 @@ export class ActivityService {
     if (!truncated) next = read.next;
     return { sessionId: args.sessionId, job, chunks, next, lossy: read.lossy || from < job.output.earliest, truncated };
   }
-  async kill(args: { sessionId: string; jobId: string; reason?: string }): Promise<SessionJobKillValue> {
+  async kill(args: { sessionId: string; jobId: string; reason?: string }, authorize?: () => void): Promise<SessionJobKillValue> {
     if (args.reason !== undefined && args.reason.length > 512) throw new BridgeError("protocol/args-invalid");
     const jobs = this.jobs();
     if (typeof jobs?.kill !== "function") throw new BridgeError("activity/unavailable");
     await this.assertSession(args.sessionId);
+    authorize?.();
     this.ownedJob(jobs, args.sessionId, args.jobId);
     try { return { sessionId: args.sessionId, jobId: args.jobId, status: jobs.kill(args.jobId, args.sessionId, args.reason) }; }
     catch (error) { throw new BridgeError("activity/operation-failed", error instanceof Error ? error.message : String(error)); }

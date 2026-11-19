@@ -35,5 +35,6 @@ export declare class SessionAttachmentService {
     private publish;
     read(ctx: ImageReadContext, input: SessionAttachmentArgs): Promise<SessionAttachmentValue>;
     releaseConnection(connectionId: string): void;
+    retireSession(connectionId: string, sessionId: string): void;
     dispose(): void;
 }

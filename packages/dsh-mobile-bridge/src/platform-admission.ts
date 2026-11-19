@@ -26,7 +26,7 @@
  * "admit".
  */
 import { platformEpochsEqual } from "@dsh-mobile/protocol";
-import type { HostPolicySnapshot, PlatformAuthEpoch, PlatformTime, Principal } from "@dsh-mobile/protocol";
+import type { HostPolicySnapshot, PlatformAuthEpoch, PlatformMode, PlatformSigned, PlatformTime, Principal } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
 import type { BindingResolver, LocalBinding } from "./platform-handshake.ts";
 
@@ -70,6 +70,8 @@ export interface PlatformConnectionAuthorization {
   leaseExpiresAt: number;
   loginAbsoluteExpiresAt: number;
   certificateExpiresAt: number;
+  mode?: PlatformMode;
+  signedLease?: PlatformSigned<"business-lease">;
 }
 
 export interface AdmissionInput {
@@ -91,6 +93,8 @@ export interface AdmissionInput {
    * sufficient. Defaults to fail-closed when omitted.
    */
   providerVerified?: boolean;
+  /** Supplied only by the shared-capable object authority, never configuration. */
+  sharedVerified?: boolean;
 }
 
 export type AdmissionDecision = { admit: true } | { admit: false; code: AdmissionFailureCode };
@@ -117,12 +121,12 @@ export function decideAdmission(input: AdmissionInput): AdmissionDecision {
   if (!(time.now >= policy.issuedAt && time.now < policy.expiresAt)) {
     return { admit: false, code: "instance/mode-blocked" };
   }
-  if (policy.mode !== "exclusive") return { admit: false, code: "instance/mode-blocked" };
+  if (policy.mode === "shared" && input.sharedVerified !== true) return { admit: false, code: "instance/mode-blocked" };
   const principal = input.principal;
   if (!principal) return { admit: false, code: "permission/denied" };
   if (principal.hostId !== policy.hostId) return { admit: false, code: "permission/denied" };
   // Only the current exclusive owner is admitted; admin/other members are denied.
-  if (!policy.exclusiveOwnerAccountId || principal.accountId !== policy.exclusiveOwnerAccountId) {
+  if (policy.mode === "exclusive" && principal.accountId !== policy.exclusiveOwnerAccountId) {
     return { admit: false, code: "permission/denied" };
   }
   // Host must still be enabled/approved and the host epoch unchanged.
@@ -172,6 +176,8 @@ export class PlatformAdmissionGate {
   private readonly halted: (() => boolean) | undefined;
   private readonly verified: (() => boolean) | undefined;
   private readonly resolveBinding: BindingResolver | undefined;
+  private readonly sharedVerified: (() => boolean) | undefined;
+  private readonly leaseCurrent: ((lease: PlatformSigned<"business-lease">) => boolean) | undefined;
   /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
   private stopped = false;
 
@@ -184,6 +190,8 @@ export class PlatformAdmissionGate {
     verified?: () => boolean;
     /** Re-resolves the *current* platform binding for live v3 re-authorization. */
     resolveBinding?: BindingResolver;
+    sharedVerified?: () => boolean;
+    leaseCurrent?: (lease: PlatformSigned<"business-lease">) => boolean;
   }) {
     this.authority = deps.authority;
     this.hostId = deps.hostId;
@@ -191,6 +199,8 @@ export class PlatformAdmissionGate {
     this.halted = deps.halted;
     this.verified = deps.verified;
     this.resolveBinding = deps.resolveBinding;
+    this.sharedVerified = deps.sharedVerified;
+    this.leaseCurrent = deps.leaseCurrent;
   }
 
   /**
@@ -244,8 +254,11 @@ export class PlatformAdmissionGate {
     } catch {
       providerVerified = false;
     }
+    let sharedVerified = false;
+    try { sharedVerified = this.sharedVerified?.() === true; } catch { /* unavailable */ }
     return decideAdmission({
       policy,
+      sharedVerified,
       principal: input.principal,
       time,
       trustHalted,
@@ -312,6 +325,20 @@ export class PlatformAdmissionGate {
     if (!(now < authz.loginAbsoluteExpiresAt)) return { admit: false, code: "auth/expired" };
     const certDeadline = Math.min(authz.certificateExpiresAt, binding.certificateExpiresAt);
     if (!(now < certDeadline)) return { admit: false, code: "auth/expired" };
+    try {
+      const principal = authz.principal;
+      const policy = this.authority.effectivePolicy();
+      if (!policy || (authz.mode !== undefined && policy.mode !== authz.mode)) return { admit: false, code: "instance/mode-blocked" };
+      if ((policy.mode === "shared" || binding.accountId !== undefined || binding.registrationId !== undefined)
+        && (binding.accountId !== principal.accountId || binding.registrationId !== principal.registrationId)) {
+        return { admit: false, code: "permission/denied" };
+      }
+      if (this.leaseCurrent && (!authz.signedLease || !this.leaseCurrent(authz.signedLease))) {
+        return { admit: false, code: "auth/expired" };
+      }
+    } catch {
+      return { admit: false, code: "authority/unavailable" };
+    }
     return this.recheck(authz.principal);
   }
 

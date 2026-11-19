@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { GoalService } from "../src/goals.ts";
 import { Bridge } from "../src/bridge.ts";
+import { BridgeError } from "@dsh-mobile/protocol";
 
 const ref = { id: "g1", revision: 2 };
 const initial = { ...ref, objective: "完成任务", phase: "active", maxGoalRounds: 8, roundsStarted: 3, createdAt: 100, updatedAt: 200, activation: "disarmed" };
@@ -45,6 +46,21 @@ test("edit passes exact expected ref and permits a cap below already admitted ro
   assert.equal(value.goal.activation, "disarmed");
   assert.deepEqual(calls[0], { kind: "edit", ref, patch: { objective: "更新目标", maxGoalRounds: 1 } });
   await assert.rejects(service.update({ sessionId: "s1", ref, action: { kind: "pause" } }), error => error.code === "goal/stale-revision" && error.retryable === false);
+});
+
+test("goal update rechecks shared authorization after agent resolution", async () => {
+  const { service, ctx, calls } = fixture();
+  const resolve = ctx.sessionController.resolveAgent;
+  let current = true;
+  ctx.sessionController.resolveAgent = async (id) => {
+    const value = await resolve(id);
+    current = false;
+    return value;
+  };
+  await assert.rejects(service.update({ sessionId: "s1", ref, action: { kind: "pause" } }, () => {
+    if (!current) throw new BridgeError("session/not-found");
+  }), { code: "session/not-found" });
+  assert.deepEqual(calls, []);
 });
 
 test("resume rearms without prompting or stopping and clear returns a tombstone", async () => {

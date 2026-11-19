@@ -173,6 +173,7 @@ export interface ControlPayloads {
         hostId: string;
         sessionId: string;
         ownerAccountId: string;
+        expectedAclRevision?: number;
     };
 }
 export type ControlOperation = {
@@ -348,6 +349,10 @@ type Check = (value: unknown) => boolean;
 export declare function platformExact(value: unknown, fields: Record<string, Check>): boolean;
 export declare const platformInteger: Check;
 export declare function isPlatformBase64url(value: unknown, bytes: number): value is string;
+export declare const isPlatformAccountId: (value: unknown) => value is string;
+export declare const isPlatformSessionId: (value: unknown) => value is string;
+export declare const isPlatformBusinessOperationId: (value: unknown) => value is string;
+export declare const isPlatformShareTargetList: (value: unknown) => value is string[];
 export declare const parsePrincipal: (v: unknown) => Principal | null;
 export declare const parseBusinessLease: (v: unknown) => BusinessLease | null;
 export declare const parseLoginRevocation: (v: unknown) => LoginRevocation | null;

@@ -87,6 +87,16 @@ internal object PlatformNotificationActionPolicy {
             a.registrationId == b.registrationId &&
             a.bindingId == b.bindingId
 
+    /** Match only the session capability minted under this exact scope and fence. */
+    fun matchesSession(
+        scope: Scope,
+        fence: Fence,
+        sessionId: String,
+        candidateScope: Scope?,
+        candidateFence: Fence?,
+        candidateSessionId: String?,
+    ): Boolean = scope == candidateScope && fence == candidateFence && sessionId == candidateSessionId
+
     /**
      * The single security decision for a click / reply / approve action. Mirrors
      * the JS `mayExecute` order: no-active-scope → invalid → retired → scope-mismatch

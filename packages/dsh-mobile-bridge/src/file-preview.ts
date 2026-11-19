@@ -71,11 +71,13 @@ export class FilePreviewService {
   }
   private async source(ctx: PreviewContext, args: FileResourceArgs | FilePreviewArgs, signal: AbortSignal) {
     cancelled(signal); ctx.authorize();
-    const source = await this.files.locate(ctx.scope, args, signal);
-    // Metadata access alone is not authority to release previously derived content.
+    const scope = { ...ctx.scope, authorize: () => ctx.authorize() };
+    const source = await this.files.locate(scope, args, signal);
+    cancelled(signal); ctx.authorize();
     // Match the Host Office renderer's one-byte read admission before cache reuse.
     await this.fs.readByteRange(source.target, { offset: 0, length: 1 }, signal);
-    const current = await this.files.locate(ctx.scope, args, signal);
+    cancelled(signal); ctx.authorize();
+    const current = await this.files.locate(scope, args, signal);
     if (current.path !== source.path || current.version !== source.version || current.bytes !== source.bytes) throw new BridgeError("file/conflict");
     cancelled(signal); ctx.authorize(); sameVersion(args.expectedSourceVersion, source.version);
     return source;
@@ -151,7 +153,11 @@ export class FilePreviewService {
       throw new BridgeError("file/preview-failed");
     } finally { this.pending.delete(operation); }
   }
-  async previewStat(ctx: PreviewContext, args: FilePreviewArgs): Promise<FilePreviewStatValue> { return (await this.pdf(ctx, args)).meta; }
+  async previewStat(ctx: PreviewContext, args: FilePreviewArgs): Promise<FilePreviewStatValue> {
+    const entry = await this.pdf(ctx, args);
+    ctx.authorize();
+    return entry.meta;
+  }
   async previewRead(ctx: PreviewContext, args: FilePreviewArgs & FileWindowArgs): Promise<FilePreviewReadValue> {
     const window = windowOf(args);
     const entry = await this.pdf(ctx, args);
@@ -215,6 +221,15 @@ export class FilePreviewService {
   releaseConnection(connectionId: string): void {
     for (const pending of this.pending) if (pending.connectionId === connectionId) pending.controller.abort();
     for (const key of this.cache.keys()) if ((JSON.parse(key) as string[])[0] === connectionId) this.cache.delete(key);
+  }
+  retireSession(connectionId: string, sessionId: string): void {
+    for (const pending of this.pending) {
+      if (pending.connectionId === connectionId && (JSON.parse(pending.root) as unknown[])[0] === sessionId) pending.controller.abort();
+    }
+    for (const key of this.cache.keys()) {
+      const [owner, , , root] = JSON.parse(key) as string[];
+      if (owner === connectionId && (JSON.parse(root) as unknown[])[0] === sessionId) this.cache.delete(key);
+    }
   }
   dispose(): void { this.disposed = true; for (const pending of this.pending) pending.controller.abort(); this.cache.clear(); }
 }

@@ -696,6 +696,22 @@ class DshMobileNativeModule : Module() {
       }
     }
 
+    AsyncFunction("platformNotificationsUnbindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
+      try {
+        promise.resolve(notifications().unbindPlatformScope(requireScope(scopeJson), requireFence(fenceJson)))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsRetireSession") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, sessionId: String, promise: Promise ->
+      try {
+        promise.resolve(notifications().retirePlatformSession(requireScope(scopeJson), requireFence(fenceJson), sessionId))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
     AsyncFunction("platformNotificationsClearScope") { promise: Promise ->
       try {
         promise.resolve(notifications().clearPlatformScope())
@@ -771,8 +787,9 @@ class DshMobileNativeModule : Module() {
         val actionIds = (recordJson["actionIds"] as? List<*>)?.map { it?.toString() ?: "" } ?: emptyList()
         val createdAt = (recordJson["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
         val expiresAt = (recordJson["expiresAt"] as? Number)?.toLong()
+        val sessionId = (recordJson["sessionId"] as? String)?.also { require(it.length in 1..256) { "Invalid sessionId" } }
         val ok = PlatformNotificationInbox.get(appContext.applicationContext)
-          .record(scope, fence, recordId, kind, actionIds, createdAt, expiresAt)
+          .record(scope, fence, recordId, kind, actionIds, createdAt, expiresAt, sessionId)
         promise.resolve(ok)
       } catch (error: Throwable) {
         promise.rejectNative(error)

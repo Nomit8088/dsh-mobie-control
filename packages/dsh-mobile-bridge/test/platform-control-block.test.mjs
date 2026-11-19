@@ -34,7 +34,7 @@ function modeDelivery() {
       expectedRevision: 1,
       desiredRevision: 2,
       resultRevision: null,
-      controlCursor: 0,
+      controlCursor: 1,
       payloadHash: "a".repeat(64),
       lastReconciledAt: null,
       error: null,
@@ -74,7 +74,7 @@ function fakeTransport() {
         // The control client fetches a fully-shaped challenge before signing.
         return { status: 201, headers: {}, text: "", json: () => challenge };
       }
-      return { status: 200, headers: {}, text: "", json: () => ({ delivery: null, ack: {}, operation: null }) };
+      return { status: 200, headers: {}, text: "", json: () => ({ delivery: null, ack: JSON.parse(request.body), operation: null }) };
     },
   };
 }

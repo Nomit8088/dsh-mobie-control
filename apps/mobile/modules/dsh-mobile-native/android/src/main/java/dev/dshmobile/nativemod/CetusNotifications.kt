@@ -36,12 +36,13 @@ internal class CetusNotifications private constructor(private val context: Conte
   fun addListener(listener: (Map<String, Any?>) -> Unit) { listeners.add(listener) }
   fun removeListener(listener: (Map<String, Any?>) -> Unit) { listeners.remove(listener) }
 
-  fun createChannels() {
+  @Synchronized fun createChannels() {
     // Finish any retirement a crash left half-done BEFORE anything can show a notification or
     // start business. Recovery only drops still-visible notifications already retired in the
     // durable inbox and clears their records; the durable retired marker itself was written by
     // markRetired(), so this is never the step that revokes a scope.
     runCatching {
+      recoverSessionCleanup()
       platformInbox.recoverPendingRetirements { ids ->
         ids.forEach { id ->
           manager.cancel("cetus:$id", 1)
@@ -124,8 +125,14 @@ internal class CetusNotifications private constructor(private val context: Conte
       payload.put("scope", PlatformNotificationInbox.scopeToJson(inputScope))
       payload.put("fence", PlatformNotificationInbox.fenceToJson(inputFence))
       payload.put("bootSignature", platformInbox.currentBootSignature())
+      (raw["accessRevision"] as? Number)?.let {
+        val accessRevision = it.toLong()
+        require(accessRevision in 0..9_007_199_254_740_991L && it.toDouble() == accessRevision.toDouble()) { "Invalid access revision" }
+        payload.put("accessRevision", accessRevision)
+      }
     }
     for (key in listOf("sessionId", "pendingId")) (raw[key] as? String)?.let { require(it.length in 1..256); payload.put(key, it) }
+    val sessionId = payload.optString("sessionId").takeIf { it.isNotEmpty() }
     val revision = raw["revision"] as? String
     if (revision != null) {
       require(NotificationActionPolicy.validRevision(revision)) { "Invalid notification revision" }
@@ -161,7 +168,7 @@ internal class CetusNotifications private constructor(private val context: Conte
         .setAuthenticationRequired(true).build())
     }
     if (inputScope != null && inputFence != null) {
-      val recorded = platformInbox.record(inputScope, inputFence, id, kind, actionIds, System.currentTimeMillis(), expiresAt)
+      val recorded = platformInbox.record(inputScope, inputFence, id, kind, actionIds, System.currentTimeMillis(), expiresAt, sessionId)
       if (!recorded) {
         invalidateRecords(id)
         persist()
@@ -230,9 +237,10 @@ internal class CetusNotifications private constructor(private val context: Conte
     val activeFence = if (activeScope != null) platformInbox.activeFence() else null
     val recordScope = PlatformNotificationInbox.scopeFromJson(record.optJSONObject("scope"))
     val recordFence = PlatformNotificationInbox.fenceFromJson(record.optJSONObject("fence"))
-    val policyAllows = if (activeScope != null && activeFence != null && recordScope != null && recordFence != null) {
+    val sessionRetired = recordScope != null && recordFence != null &&
+      platformInbox.isSessionRetired(recordScope, recordFence, record.optString("sessionId").takeIf { it.isNotEmpty() })
+    val policyAllows = !sessionRetired && activeScope != null && activeFence != null && recordScope != null && recordFence != null &&
       platformInbox.mayExecute(activeScope, activeFence, recordScope, recordFence, record.optLong("expiresAt"), System.currentTimeMillis()) is PlatformNotificationActionPolicy.Decision.Allow
-    } else false
     val recordBoot = record.optString("bootSignature", "")
     val receiveGate = PlatformHeadlessFence.decideReceive(
       marker = gateMarker(platformInbox.profileMarker()),
@@ -242,6 +250,7 @@ internal class CetusNotifications private constructor(private val context: Conte
       recordHasScope = recordScope != null && recordFence != null,
       recordBootMatchesCurrent = recordBoot.isEmpty() || recordBoot == platformInbox.currentBootSignature(),
       policyAllows = policyAllows,
+      sessionRetired = sessionRetired,
     )
     if (receiveGate.fenced) return
     val locked = (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
@@ -298,10 +307,11 @@ internal class CetusNotifications private constructor(private val context: Conte
     val actionFence = PlatformNotificationInbox.fenceFromJson(action.optJSONObject("fence"))
     val actionBoot = action.optString("bootSignature", "")
     val actionBootMatches = actionBoot.isEmpty() || actionBoot == currentBoot
-    val policyAllows = if (activeScope != null && activeFence != null && actionScope != null && actionFence != null) {
-      val expiresAt = if (action.has("expiresAt")) action.optLong("expiresAt") else null
+    val sessionRetired = actionScope != null && actionFence != null &&
+      platformInbox.isSessionRetired(actionScope, actionFence, action.optString("sessionId").takeIf { it.isNotEmpty() })
+    val expiresAt = if (action.has("expiresAt")) action.optLong("expiresAt") else null
+    val policyAllows = !sessionRetired && activeScope != null && activeFence != null && actionScope != null && actionFence != null &&
       platformInbox.mayExecute(activeScope, activeFence, actionScope, actionFence, expiresAt, System.currentTimeMillis()) is PlatformNotificationActionPolicy.Decision.Allow
-    } else false
     val gate = PlatformHeadlessFence.decideFeedDrained(
       marker = marker,
       lifecycle = lifecycle,
@@ -311,6 +321,7 @@ internal class CetusNotifications private constructor(private val context: Conte
       actionHasScope = actionScope != null && actionFence != null,
       actionBootMatchesCurrent = actionBootMatches,
       policyAllows = policyAllows,
+      sessionRetired = sessionRetired,
     )
     return !gate.fenced
   }
@@ -395,7 +406,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   // secrets and MUST be retained on the queued action so that drain() can re-verify it
   // against the current scope after a late delivery (logout/switch/reboot) and refuse
   // to feed a stale action to the JS runtime.
-  private fun JSONObject.removeSecrets(): JSONObject { remove("token"); remove("deviceId"); remove("expiresAt"); return this }
+  private fun JSONObject.removeSecrets(): JSONObject { remove("token"); remove("deviceId"); return this }
   private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { key -> serializable(opt(key)) }
   private fun serializable(value: Any?): Any? = when (value) {
     null, JSONObject.NULL -> null
@@ -407,11 +418,65 @@ internal class CetusNotifications private constructor(private val context: Conte
   // ---- platform scope lifecycle (native entrypoints for the Expo module / headless) ----
 
   /** Bind the durable active platform scope + runtime fence (called on login/lease publish). */
-  fun bindPlatformScope(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean =
+  @Synchronized fun bindPlatformScope(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean =
     platformInbox.setActiveScope(scope, fence)
 
   /** Clear the active platform scope binding without retiring it. */
-  fun clearPlatformScope(): Boolean = platformInbox.clearActiveScope()
+  @Synchronized fun clearPlatformScope(): Boolean = platformInbox.clearActiveScope()
+
+  @Synchronized fun unbindPlatformScope(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean {
+    if (!platformInbox.clearBinding(scope, fence)) return false
+    val visibleIds = mutableSetOf<String>()
+    for (token in records().keys().asSequence().toList()) {
+      val record = records().optJSONObject(token) ?: continue
+      if (matchesBinding(record, scope, fence)) visibleIds.add(record.getString("id"))
+    }
+    visibleIds.forEach { id ->
+      manager.cancel("cetus:$id", 1)
+      invalidateRecords(id)
+    }
+    purgeQueued { matchesBinding(it, scope, fence) }
+    persist()
+    return true
+  }
+
+  @Synchronized fun retirePlatformSession(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence, sessionId: String): Boolean {
+    require(sessionId.length in 1..256) { "Invalid sessionId" }
+    fun matches(entry: JSONObject): Boolean = PlatformNotificationActionPolicy.matchesSession(
+      scope, fence, sessionId,
+      PlatformNotificationInbox.scopeFromJson(entry.optJSONObject("scope")),
+      PlatformNotificationInbox.fenceFromJson(entry.optJSONObject("fence")),
+      entry.optString("sessionId").takeIf { it.isNotEmpty() },
+    )
+    val visibleIds = records().keys().asSequence().mapNotNull { token ->
+      records().optJSONObject(token)?.takeIf(::matches)?.optString("id")
+    }.toSet()
+    if (!platformInbox.markSessionRetired(scope, fence, sessionId, visibleIds)) return false
+    purgeQueued(::matches)
+    recoverSessionCleanup()
+    persist()
+    return true
+  }
+
+  private fun recoverSessionCleanup() = platformInbox.recoverSessionCleanup { id ->
+    manager.cancel("cetus:$id", 1)
+    invalidateRecords(id)
+    persist()
+  }
+
+  private fun matchesBinding(entry: JSONObject, scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean =
+    PlatformNotificationInbox.scopeFromJson(entry.optJSONObject("scope")) == scope &&
+      PlatformNotificationInbox.fenceFromJson(entry.optJSONObject("fence")) == fence
+
+  private fun purgeQueued(matches: (JSONObject) -> Boolean) {
+    val survivors = JSONArray()
+    val queued = inbox()
+    for (i in 0 until queued.length()) {
+      val entry = queued.optJSONObject(i) ?: continue
+      if (!matches(entry)) survivors.put(entry)
+    }
+    state.put("inbox", survivors)
+  }
 
   /**
    * Durably record that this install is configured for the platform, without publishing an active

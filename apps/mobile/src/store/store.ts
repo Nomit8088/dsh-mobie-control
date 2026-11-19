@@ -833,6 +833,18 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
       notificationNavigating = true;
       const target = notificationTarget;
       try {
+        if (target.platform !== undefined) {
+          const isCurrent = () => !disposed && notificationTarget === target && appForeground;
+          const identity = await deps.platformBusiness?.openFromNotification(target.platform, isCurrent);
+          if (isCurrent()) {
+            notificationTarget = null;
+            const state = deps.platformBusiness?.getSnapshot();
+            if (identity !== undefined && state?.active === identity && state.sessionId === target.platform.sessionId) {
+              get().navigate({ name: "settings" });
+            }
+          }
+          return;
+        }
         if (target.screen === "device_control" && target.hostId === undefined && target.bindingId === undefined) {
           notificationTarget = null;
           get().navigate({ name: "device_control" });

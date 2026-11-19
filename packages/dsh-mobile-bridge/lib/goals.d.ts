@@ -18,6 +18,6 @@ export declare class GoalService {
     get(request: {
         sessionId: string;
     }): Promise<SessionGoalValue>;
-    update(input: SessionGoalUpdateArgs): Promise<SessionGoalValue>;
+    update(input: SessionGoalUpdateArgs, authorize?: () => void): Promise<SessionGoalValue>;
 }
 export {};

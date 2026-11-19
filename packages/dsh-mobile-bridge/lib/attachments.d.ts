@@ -27,6 +27,8 @@ export interface AttachmentScope {
     deviceId: string;
     /** Binding id from the verified `hello` frame. */
     bindingId: string;
+    accountId?: string;
+    authorize?: (sessionId: string) => void;
 }
 /**
  * Structural view of the DSH Host `fileUploads` service. We intentionally do not
@@ -169,6 +171,7 @@ export declare class AttachmentService {
     maintain(): void;
     /** Release all staged/committed bytes. Idempotent. */
     dispose(): void;
+    retireSession(accountId: string, sessionId: string): void;
     private finalize;
     private requireRecord;
     private requireUploadId;

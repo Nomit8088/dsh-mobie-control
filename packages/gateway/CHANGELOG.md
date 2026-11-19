@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 阶段 D 增加共享名单在线核验及短期签名回执、限时未归属元数据和管理员首次分配 CAS。Gateway 核对当前实例、账号、登录和手机资格。会话 ACL、历史、正文与文件均由 Bridge 管理。共享和双向转换的生产准入仍受 A05 约束。见[阶段 D 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-d-evidence.md)。
+
 ### 阶段 C 固定 owner 首次独享（工作区交付，隔离实现）
 
 - 新增整域认领：管理员通过 `POST /api/v1/admin/control-operations` 的顶层 JSON `fixed-owner.claim` 显式确认 `all-existing-history-and-future-desktop-business`；认领绑定 hostId、domainId、owner 与 operationId，已有 applied 模式、重复认领、第二域或换主均拒绝。固定域快照携带 `fixedOwnerDomainId`，Bridge 只在该值与本机认领一致时提交模式。

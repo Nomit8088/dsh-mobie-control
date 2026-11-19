@@ -61,6 +61,12 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 生产身份只供只读核验。磁盘清单在扫描间变化时拒绝推进水位。整域认领落盘后，bridge 只在 provider 身份、认领记录、新鲜 checkpoint、当前策略与 authority 代次同时一致时提交模式、解析业务绑定或允许准入；`transport` 启动后再以标准 base64 pin 补报 `/mobile/v3` endpoint 并重新登记。全写者围栏与独立恢复域水位仍是共享、换主与迁移的前提。
 
+### 阶段 D 共享会话隔离（待验收）
+
+阶段 D 在同一 authority 中保存 ACL、业务意图、原操作结果、消费过的回执 nonce 和审计。共享模式按 `Principal` 与当前 ACL 投影会话。创建和 fork 只在同根宿主证据确认后发布新 ID，fork 初始仅调用者可见。受影响的收件人失权后，发布、重放、pending、通知、文件和附件沿原会话授权代次退役。故障排查使用客户端原 `operationId` 查询，不能用再次创建、fork 或答复替代原操作对账。首次 owner 分配要求新鲜 `unassigned` 报告、当前共享策略和 ACL 修订 CAS。线协议和状态见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
+
+Bridge 的 `coordinatedTest` 注入点只供测试。夹具使用隔离会话根并证明同根完整清单、同步全写者围栏和水位。普通插件配置无法提供该能力。生产共享、转换和依赖授权继续受 A-05 门控。验证须区分隔离回归、真实宿主证据与 A-04 Android/Serve 验收。
+
 ## Tailscale 接入与现场验收
 
 当前业务仅 `mobile/v2` / `tailnet` / `host-local`，不保留 LAN、公网 Gateway 中继或 E2EE。电脑使用官方 Tailscale，手机使用 Cetus 内嵌用户态节点；网络登录不代替 bridge 本地配对。地址与签名规则见[协议](../shared/protocol.md)。配套 App 0.6.5 / vc18 已发布到更新通道；本轮未重载真实宿主、未替换运行中 bridge，也未进行真实节点/双手机验收。

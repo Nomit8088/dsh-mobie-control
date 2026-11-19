@@ -179,7 +179,7 @@ export class PlatformBusinessHandshakeClient {
     const lease = this.verifyLease(this.offerFrame, time);
     const { context } = parsed;
     const p = context.principal;
-    if (context.mode !== "exclusive" || context.actions.includes("session.share")) this.fail("permission/denied");
+    if (context.mode === "exclusive" && context.actions.includes("session.share")) this.fail("permission/denied");
     if (p.accountId !== lease.accountId || p.hostId !== lease.hostId || p.registrationId !== lease.registrationId
       || p.deviceId !== lease.deviceId || p.deviceKeyFingerprint !== lease.deviceKeyFingerprint
       || p.loginSessionId !== lease.loginSessionId || p.leaseId !== lease.leaseId || p.bindingId !== this.offerFrame.bindingId

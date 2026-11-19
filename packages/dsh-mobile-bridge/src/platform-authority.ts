@@ -79,6 +79,7 @@ import {
   type LoginRevocation,
   type PlatformSigned,
 } from "@dsh-mobile/protocol";
+import { samePlatformValue, validPlatformSessionState, type PlatformSessionState } from "./platform-session-state.ts";
 
 export const AUTHORITY_SCHEMA_VERSION = 1;
 
@@ -105,6 +106,10 @@ export interface AuthorityOperationResult {
    * snapshot. Absent on results written before this field existed (migration-safe).
    */
   deliveryDigest?: string;
+  /** Digest of the exact signed proposal committed for a mode or owner assignment. */
+  frozenPolicyDigest?: string;
+  /** A terminal replacement for a consumed unknown ACK is awaiting confirmation. */
+  reconcilesUnknown?: true;
 }
 
 export interface AuthorityAuditEntry {
@@ -124,6 +129,8 @@ export interface AuthoritySnapshot {
   revokedLoginSessions: LoginRevocation[];
   /** Highest control cursor durably consumed. */
   controlCursor: number;
+  /** Centre-confirmed restriction that still fences business admission. */
+  pendingRestrictionRevision?: number;
   operationResults: Record<string, AuthorityOperationResult>;
   audit: AuthorityAuditEntry[];
   /**
@@ -135,6 +142,8 @@ export interface AuthoritySnapshot {
    * (migration-safe: old files load unchanged).
    */
   signedPolicy?: PlatformSigned<"host-policy">;
+  /** Optional until the session catalog is first written by a coordinated runtime. */
+  sessions?: PlatformSessionState;
 }
 
 export interface AuthorityDurability {
@@ -426,11 +435,8 @@ export class AuthorityStore {
     }
     const obj = value as Record<string, unknown>;
     const expected = ["audit", "controlCursor", "hostId", "operationResults", "policy", "policyRevision", "revokedLoginSessions", "schemaVersion"];
-    const allowed = [...expected, "signedPolicy"].sort();
+    const allowed = [...expected, "pendingRestrictionRevision", "sessions", "signedPolicy"].sort();
     const keys = Object.keys(obj).sort();
-    // All required fields must be present, no unknown fields allowed, plus the
-    // optional `signedPolicy` (migration-friendly: stores written before it
-    // existed have exactly the required keys and still load unchanged).
     if (keys.length < expected.length || keys.some((key) => !allowed.includes(key))) {
       throw new AuthoritySchemaError("authority: snapshot has unexpected or missing fields");
     }
@@ -445,6 +451,9 @@ export class AuthorityStore {
     }
     if (!isNonNegInt(obj.policyRevision)) throw new AuthoritySchemaError("authority: policyRevision invalid");
     if (!isNonNegInt(obj.controlCursor)) throw new AuthoritySchemaError("authority: controlCursor invalid");
+    if (Object.hasOwn(obj, "pendingRestrictionRevision") && (!isNonNegInt(obj.pendingRestrictionRevision) || obj.pendingRestrictionRevision === 0)) {
+      throw new AuthoritySchemaError("authority: pending restriction revision invalid");
+    }
     if (obj.policy !== null && parseHostPolicySnapshot(obj.policy) === null) {
       throw new AuthoritySchemaError("authority: policy shape invalid");
     }
@@ -453,9 +462,12 @@ export class AuthorityStore {
       if (signed === null || signed.purpose !== "host-policy") {
         throw new AuthoritySchemaError("authority: signedPolicy shape invalid");
       }
-      if (obj.policy === null) {
-        throw new AuthoritySchemaError("authority: signedPolicy present without a parsed policy");
+      if (signed.payload.hostId !== this.hostId || !samePlatformValue(signed.payload, obj.policy)) {
+        throw new AuthoritySchemaError("authority: signedPolicy mismatches parsed policy");
       }
+    }
+    if (Object.hasOwn(obj, "sessions") && !validPlatformSessionState(obj.sessions, this.hostId)) {
+      throw new AuthoritySchemaError("authority: session catalog or operation ledger invalid");
     }
     if (!Array.isArray(obj.revokedLoginSessions)) {
       throw new AuthoritySchemaError("authority: revokedLoginSessions is not an array");
@@ -497,8 +509,14 @@ export class AuthorityStore {
     }
     if (!isNonNegInt(result.desiredRevision)) throw new AuthoritySchemaError("authority: operation result desiredRevision invalid");
     if (!isNonNegInt(result.at)) throw new AuthoritySchemaError("authority: operation result at invalid");
-    if (result.deliveryDigest !== undefined && (typeof result.deliveryDigest !== "string" || !/^[0-9a-f]{64}$/.test(result.deliveryDigest))) {
-      throw new AuthoritySchemaError("authority: operation result deliveryDigest invalid");
+    if (Object.hasOwn(result, "reconcilesUnknown") && (result.reconcilesUnknown !== true || result.status === "unknown")) {
+      throw new AuthoritySchemaError("authority: reconciliation marker invalid");
+    }
+    for (const key of ["deliveryDigest", "frozenPolicyDigest"]) {
+      const digest = result[key];
+      if (digest !== undefined && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) {
+        throw new AuthoritySchemaError(`authority: operation result ${key} invalid`);
+      }
     }
   }
 
@@ -616,7 +634,7 @@ export class AuthorityStore {
    */
   effectivePolicy(): HostPolicySnapshot | null {
     const policy = this.current.policy;
-    if (policy === null) return null;
+    if (policy === null || this.current.pendingRestrictionRevision !== undefined) return null;
     const overlay = this.current.revokedLoginSessions;
     if (overlay.length === 0) return policy;
     // Deep-copy the signed revocation entries so folding the overlay never

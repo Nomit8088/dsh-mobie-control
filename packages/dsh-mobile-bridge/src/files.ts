@@ -66,6 +66,7 @@ export interface FileSystemLike {
 export interface FileScope {
   deviceId: string;
   bindingId: string;
+  authorize?: (sessionId: string) => void;
 }
 
 export interface FileLimits {
@@ -166,8 +167,8 @@ export class FileService {
   private readonly limits: FileLimits;
   private readonly log: FileServiceOptions["log"];
   private readonly windows: WindowSemaphore;
-  /** Cooperative abort handles for reads still in flight, keyed by connection + coordinates. */
-  private readonly activeReads = new Map<string, AbortController>();
+  /** Each queued or running read owns a distinct abort handle, even for the same coordinates. */
+  private readonly activeReads = new Set<{ connectionKey: string; sessionId: string; target: DeliverableTarget; controller: AbortController; guarded: boolean }>();
 
   constructor(options: FileServiceOptions) {
     this.fs = options.fs;
@@ -187,8 +188,11 @@ export class FileService {
   async list(scope: FileScope, args: { sessionId: string; turnWindow?: number; maxItems?: number }): Promise<FileListValue> {
     assertFileScope(scope);
     const sessionId = args.sessionId;
+    const check = () => scope.authorize?.(sessionId);
+    check();
     const maxItems = clampInt(args.maxItems ?? this.limits.listMaxItems, 1, this.limits.listMaxItems, "maxItems");
     const workspaceRoot = await this.workspaceRootOf(sessionId);
+    check();
     const declarations: Array<ResolvedDeclaration & { description?: string }> = [];
     let truncated = false;
     let beforeSeq: number | undefined;
@@ -197,6 +201,7 @@ export class FileService {
     let lastHasMore = false;
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
       const value = await this.sessions.page({ sessionId, throughSeq: 0, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+      check();
       lastHasMore = value.hasMore === true;
       const presented = value.records.filter((record) => record.event.type === "deliverables/presented");
       for (const record of presented) {
@@ -227,7 +232,8 @@ export class FileService {
     }
     const items: FileListItem[] = [];
     for (const declaration of byPath.values()) {
-      const item = await this.itemFor(sessionId, workspaceRoot, declaration);
+      const item = await this.itemFor(scope, sessionId, declaration);
+      check();
       items.push(item);
       if (items.length >= maxItems) break;
     }
@@ -236,12 +242,18 @@ export class FileService {
 
   async stat(scope: FileScope, args: { sessionId: string; target: DeliverableTarget; expectedVersion?: string }): Promise<FileStatValue> {
     assertFileScope(scope);
+    const check = () => scope.authorize?.(args.sessionId);
+    check();
     const declaration = await this.declarationAt(args.sessionId, args.target);
-    const resolved = await this.resolveDeclared(args.sessionId, declaration.path);
+    check();
+    const resolved = await this.resolveDeclared(args.sessionId, declaration.path, check);
+    check();
     const info = await this.fs.stat(resolved.target, undefined);
+    check();
     if (info === undefined) throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
     if (info.type !== "file") throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
     const kind = await this.detectKind(resolved.target, info);
+    check();
     const version = versionString(info.version);
     const bytes = info.size;
     return {
@@ -270,6 +282,7 @@ export class FileService {
     },
   ): Promise<FileReadValue> {
     assertFileScope(scope);
+    scope.authorize?.(args.sessionId);
     const offset = args.offset ?? 0;
     if (!Number.isSafeInteger(offset) || offset < 0) throw new BridgeError("protocol/args-invalid", "offset must be a non-negative integer");
     const length = args.length ?? this.limits.chunkBytes;
@@ -280,17 +293,25 @@ export class FileService {
     }
     if (!Number.isSafeInteger(offset + length)) throw new BridgeError("protocol/args-invalid", "offset + length must be a safe integer");
     const purpose = args.purpose ?? "download";
-    const abortKey = connectionKey + ":" + args.sessionId + ":" + args.target.seq + ":" + args.target.index;
     const controller = new AbortController();
-    this.activeReads.set(abortKey, controller);
+    const operation = { connectionKey, sessionId: args.sessionId, target: args.target, controller, guarded: scope.authorize !== undefined };
+    const check = () => {
+      if (controller.signal.aborted) throw new BridgeError("file/cancelled");
+      scope.authorize?.(args.sessionId);
+    };
+    this.activeReads.add(operation);
     try {
       // The whole read — resolve, stat, kind sampling and the window — runs
       // under the per-connection cap: sampling is disk I/O just like the
       // window, and an unguarded detectKind would bypass the budget.
-      return await this.windows.run(connectionKey, async (): Promise<FileReadValue> => {
+      const value = await this.windows.run(connectionKey, async (): Promise<FileReadValue> => {
+        check();
         const declaration = await this.declarationAt(args.sessionId, args.target);
-        const resolved = await this.resolveDeclared(args.sessionId, declaration.path);
+        check();
+        const resolved = await this.resolveDeclared(args.sessionId, declaration.path, check, controller.signal);
+        check();
         const info = await this.fs.stat(resolved.target, controller.signal);
+        check();
         if (info === undefined) throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
         if (info.type !== "file") throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
         if (info.size !== undefined && info.size > this.limits.maxBytes) {
@@ -301,10 +322,12 @@ export class FileService {
           throw new BridgeError("file/conflict", undefined, version === undefined ? {} : { version });
         }
         const kind = await this.detectKind(resolved.target, info, controller.signal);
+        check();
         if (purpose === "preview" && kind === "binary") {
           throw new BridgeError("file/binary-unsupported", undefined, {});
         }
         const window = await this.fs.readByteRange(resolved.target, { offset, length }, controller.signal);
+        check();
         const data = Buffer.from(window.buffer, window.byteOffset, window.byteLength).toString("base64");
         this.log?.(
           "info",
@@ -321,26 +344,39 @@ export class FileService {
           kind,
         };
       });
+      check();
+      return value;
+    } catch (error) {
+      check();
+      throw error;
     } finally {
-      this.activeReads.delete(abortKey);
+      this.activeReads.delete(operation);
     }
   }
 
   /** Cooperative, idempotent no-op: aborts only reads still in flight for these coordinates. */
-  abort(_scope: FileScope, connectionKey: string, args: { sessionId: string; target: DeliverableTarget }): Record<string, never> {
-    const abortKey = connectionKey + ":" + args.sessionId + ":" + args.target.seq + ":" + args.target.index;
-    this.activeReads.get(abortKey)?.abort();
-    this.activeReads.delete(abortKey);
+  abort(scope: FileScope, connectionKey: string, args: { sessionId: string; target: DeliverableTarget }): Record<string, never> {
+    scope.authorize?.(args.sessionId);
+    for (const read of this.activeReads) {
+      if (read.connectionKey === connectionKey && read.sessionId === args.sessionId && read.target.seq === args.target.seq && read.target.index === args.target.index) read.controller.abort();
+    }
     return {};
   }
 
   /** Resolve only a persisted declaration; preview extensions reuse the same authority. */
   async locate(scope: FileScope, args: { sessionId: string; target: DeliverableTarget }, signal?: AbortSignal): Promise<{ target: FsTargetLike; path: string; version: string; bytes: number }> {
     assertFileScope(scope);
-    signal?.throwIfAborted();
+    const check = () => {
+      signal?.throwIfAborted();
+      scope.authorize?.(args.sessionId);
+    };
+    check();
     const declaration = await this.declarationAt(args.sessionId, args.target);
-    const resolved = await this.resolveDeclared(args.sessionId, declaration.path);
+    check();
+    const resolved = await this.resolveDeclared(args.sessionId, declaration.path, check, signal);
+    check();
     const info = await this.fs.stat(resolved.target, signal);
+    check();
     if (!info) throw new BridgeError("file/not-found");
     if (info.type !== "file") throw new BridgeError("file/not-regular-file");
     const version = versionString(info.version);
@@ -351,6 +387,11 @@ export class FileService {
   /** Drop per-connection resource state when a socket goes away. */
   releaseConnection(connectionKey: string): void {
     this.windows.forget(connectionKey);
+    for (const read of this.activeReads) if (read.connectionKey === connectionKey && read.guarded) read.controller.abort();
+  }
+
+  retireSession(connectionKey: string, sessionId: string): void {
+    for (const read of this.activeReads) if (read.connectionKey === connectionKey && read.sessionId === sessionId) read.controller.abort();
   }
 
   private async declarationAt(sessionId: string, target: DeliverableTarget): Promise<ResolvedDeclaration & { description?: string }> {
@@ -373,21 +414,24 @@ export class FileService {
     };
   }
 
-  private async resolveDeclared(sessionId: string, declaredPath: string): Promise<{ target: FsTargetLike; displayPath: string; inWorkspace?: boolean }> {
+  private async resolveDeclared(sessionId: string, declaredPath: string, check: () => void, signal?: AbortSignal): Promise<{ target: FsTargetLike; displayPath: string; inWorkspace?: boolean }> {
     const workspaceRoot = await this.workspaceRootOf(sessionId);
+    check();
     // Legacy declarations may be relative; their base is the OWNING session's
     // workspace (dsh-tool-present README), never this process's cwd.
-    const target = await this.fs.resolve(declaredPath, workspaceRoot === undefined ? {} : { cwd: workspaceRoot });
+    const target = await this.fs.resolve(declaredPath, { cwd: workspaceRoot, signal });
+    check();
     const displayPath = this.fs.processPath(target);
     let inWorkspace: boolean | undefined;
     if (workspaceRoot !== undefined) {
       try {
-        const rootTarget = await this.fs.resolve(workspaceRoot);
+        const rootTarget = await this.fs.resolve(workspaceRoot, { signal });
         inWorkspace = this.fs.contains(rootTarget, target);
       } catch {
         inWorkspace = undefined;
       }
     }
+    check();
     return { target, displayPath, inWorkspace };
   }
 
@@ -407,7 +451,7 @@ export class FileService {
     return sample.includes(0) ? "binary" : "text";
   }
 
-  private async itemFor(sessionId: string, workspaceRoot: string | undefined, declaration: ResolvedDeclaration & { description?: string }): Promise<FileListItem> {
+  private async itemFor(scope: FileScope, sessionId: string, declaration: ResolvedDeclaration & { description?: string }): Promise<FileListItem> {
     const base: FileListItem = {
       seq: declaration.seq,
       turn: declaration.turn,
@@ -421,7 +465,7 @@ export class FileService {
       inWorkspace: false,
     };
     try {
-      const stat = await this.stat({ deviceId: "list", bindingId: "list" }, { sessionId, target: { seq: declaration.seq, index: declaration.index } });
+      const stat = await this.stat(scope, { sessionId, target: { seq: declaration.seq, index: declaration.index } });
       return {
         ...base,
         path: stat.path,
@@ -432,6 +476,7 @@ export class FileService {
         ...(stat.inWorkspace === undefined ? {} : { inWorkspace: stat.inWorkspace }),
       };
     } catch {
+      scope.authorize?.(sessionId);
       // Keep the row (the phone may already render its card) but mark it absent.
       return { ...base, absent: true };
     }

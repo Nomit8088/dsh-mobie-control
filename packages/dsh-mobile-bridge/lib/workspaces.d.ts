@@ -145,7 +145,7 @@ export declare class WorkspaceService {
     archiveSession(request: {
         sessionId: string;
         stopActivity?: boolean;
-    }): Promise<{
+    }, scope?: OrganizationScope): Promise<{
         archivedSessionIds: string[];
     }>;
     /**
@@ -155,7 +155,7 @@ export declare class WorkspaceService {
      */
     unarchiveSession(request: {
         sessionId: string;
-    }): Promise<{
+    }, scope?: OrganizationScope): Promise<{
         archivedSessionIds: string[];
     }>;
     /**
@@ -165,12 +165,12 @@ export declare class WorkspaceService {
      */
     pinSession(request: {
         sessionId: string;
-    }): Promise<{
+    }, scope?: OrganizationScope): Promise<{
         pinnedSessionIds: string[];
     }>;
     unpinSession(request: {
         sessionId: string;
-    }): Promise<{
+    }, scope?: OrganizationScope): Promise<{
         pinnedSessionIds: string[];
     }>;
     /**
@@ -198,10 +198,11 @@ export declare class WorkspaceService {
         sessionId: string;
         beforeSessionId?: string;
         workspaceId?: string;
-    }, containerSessions: readonly SessionSummary[]): Promise<{
+    }, containerSessions: readonly SessionSummary[], scope?: OrganizationScope): Promise<{
         workspaceId: string;
         sessionIds: string[];
     }>;
+    private scopedIdList;
     private requireOrganization;
     private requireManualOrder;
     private validateSessionId;
@@ -236,7 +237,7 @@ export declare class WorkspaceService {
      * an agent is working in it. Counting here costs one extra pass over rows the
      * caller already materialized, so no second upstream read is introduced.
      */
-    list(visibleSessions: readonly SessionSummary[]): WorkspaceListValue;
+    list(visibleSessions: readonly SessionSummary[], canRead?: (sessionId: string) => boolean): WorkspaceListValue;
     /**
      * Session id → owning Workspace id. Built from the registry's per-Workspace
      * `sessionIds`; unknown sessions (unaccounted) produce no entry, which the
@@ -272,6 +273,10 @@ export declare class WorkspaceService {
  * reports as a generic `gateway/bad-request` — lands on the verb's own
  * `session/*-failed` code.
  */
+interface OrganizationScope {
+    authorize(): void;
+    canRead(sessionId: string): boolean;
+}
 export declare function mapOrganizationError(error: unknown, fallback: string): BridgeError;
 /** Validate the workspace knobs of a bridge config. */
 export declare function normalizeWorkspaceOptions(options: WorkspaceServiceOptions): WorkspaceServiceOptions;

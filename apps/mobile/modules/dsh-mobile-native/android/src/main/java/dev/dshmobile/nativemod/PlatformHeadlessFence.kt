@@ -202,9 +202,11 @@ internal object PlatformHeadlessFence {
         recordHasScope: Boolean,
         recordBootMatchesCurrent: Boolean,
         policyAllows: Boolean,
+        sessionRetired: Boolean = false,
     ): Decision = when {
         marker == NotificationGateMarker.UNREADABLE -> fence("marker-unreadable")
         marker == NotificationGateMarker.FUTURE -> fence("future-schema")
+        sessionRetired -> fence("session-retired")
         hasActiveScope -> when {
             !hasActiveFence -> fence("missing-fence")
             !bindingFresh -> fence("stale-boot")
@@ -231,7 +233,9 @@ internal object PlatformHeadlessFence {
         actionHasScope: Boolean,
         actionBootMatchesCurrent: Boolean,
         policyAllows: Boolean,
+        sessionRetired: Boolean = false,
     ): Decision {
+        if (sessionRetired) return fence("session-retired")
         if (lifecycle) return proceed("lifecycle")
         if (marker == NotificationGateMarker.UNREADABLE) return fence("marker-unreadable")
         if (marker == NotificationGateMarker.FUTURE) return fence("future-schema")

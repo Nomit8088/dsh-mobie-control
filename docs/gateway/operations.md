@@ -100,8 +100,16 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 
 **见证 SQLite 必须置于授权库恢复域之外。** 示例中的同级目录只用于本地隔离实验。实际恢复流程必须从授权库备份与回滚范围排除见证，避免一并恢复旧库和旧见证而丢失独立高水位。高水位、issuer 或 origin 无法核实时停止平台授权写入和签发。恢复信任的前提与故障行为见[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)。
 
+## 阶段 D 隔离共享控制
+
+共享实例注册、租约、短回执和首次分配的正向验证使用隔离夹具。Gateway 的夹具证明绑定实例 ID 和宿主公钥，普通 `platform-start` 没有启用共享夹具的开关。共享短回执由已授权 Bridge 在线申请，由 Bridge 在本机完成 ACL 提交。接口、签名用途和重试约束见[阶段 D 契约](plans/unified-platform-user-permissions/phase-d-contracts.md)。
+
+Bridge 在认证控制轮询发现更高的待处理限制修订时，先持久化准入围栏，再重试早先的 ACK。围栏可跨重启保持，直至相应限制落盘。调查停用或注销时同时核对本机限制修订与 Gateway 原操作状态，尤其是旧 ACK 仍未确认时。
+
+D24 的管理员接口仅返回最近一次报告的未分配或未知会话元数据。管理员只能以新鲜 `unassigned` 项的 ACL 修订和中心实例期望修订提交 `session.owner.assign`。报告满 60 秒、实例修订变化、策略过期或进程重启后，应等待 Bridge 重新报告。`unknown` 项须由 Bridge 按原业务操作 ID 核验。首次分配须等 Bridge 完成本机 CAS 并 ACK，再按原控制操作 ID 查询确认。内容访问依旧要求管理员账号具备相应的实例授权与会话 ACL。管理接口见[阶段 D 契约](plans/unified-platform-user-permissions/phase-d-contracts.md)。
+
 ## 验收
 
 APK 分发模式的验收分别记录分发自动化、旧库迁移、TLS/admin/已发布字节保留、匿名下载/Range、认证后旧路由 404、WS 404、隧道上传/激活、手机下载验签与系统安装。历史中继与分发记录见[模块变更记录](../../packages/gateway/CHANGELOG.md)。
 
-阶段 B 的中心端测试覆盖持久化与回退见证、账号和会话、登记审核、签名与租约、撤销及控制 ACK。正向租约和成功 ACK 使用隔离主机夹具。A-04 仍需验证真实 Android/Serve，A-05 仍需验证完整宿主能力。真实平台接入、初始模式、模式转换及依赖授权仍受阻断。阶段 C–E 尚未实施。测试范围、结果与独立验收重点见[阶段 B 证据](plans/unified-platform-user-permissions/phase-b-evidence.md)。
+阶段 B 的中心端测试覆盖持久化与回退见证、账号和会话、登记审核、签名与租约、撤销及控制 ACK。正向租约和成功 ACK 使用隔离主机夹具。阶段 C 消费端和阶段 D 会话共享已有隔离实现。真实平台接入、初始模式、模式转换及依赖授权仍受阻断，A-04 需验证真实 Android/Serve，A-05 需验证完整宿主能力及恢复条件。见[阶段 B 证据](plans/unified-platform-user-permissions/phase-b-evidence.md)、[阶段 C 证据](plans/unified-platform-user-permissions/phase-c-evidence.md)和[阶段 D 契约](plans/unified-platform-user-permissions/phase-d-contracts.md)。

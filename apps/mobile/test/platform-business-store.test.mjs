@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
+import { parsePlatformCanonicalWire, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
 import { PlatformBusinessStore } from "../src/store/platform-business.ts";
 import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform-authority.ts";
 import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
@@ -77,8 +77,8 @@ function fixture(options = {}) {
     deviceKeyFingerprint: device.fingerprint })).toString("hex"));
   const authEpoch = { account: 1, host: 1, registration: 1, membership: 1, grant: 1 };
   const policy = {
-    schemaVersion: 1, hostId: HOST_ID, policyRevision: 5, mode: "exclusive", hostEpoch: 1,
-    hostStatus: "enabled", hostApproval: "approved", exclusiveOwnerAccountId: accountId,
+    schemaVersion: 1, hostId: HOST_ID, policyRevision: 5, mode: options.shared ? "shared" : "exclusive", hostEpoch: 1,
+    hostStatus: "enabled", hostApproval: "approved", exclusiveOwnerAccountId: options.shared ? null : accountId,
     issuedAt: now - 1000, expiresAt: now + 12 * 3600 * 1000,
     members: [{ accountId, status: "enabled", membershipEpoch: 1 }],
     phoneGrants: [{ accountId, hostId: HOST_ID, registrationId, deviceId, status: "enabled", grantEpoch: 1 }],
@@ -97,12 +97,14 @@ function fixture(options = {}) {
   authority.load({ freshOk: true });
   authority.mutate((draft) => { draft.policy = policy; draft.policyRevision = policy.policyRevision; });
   const binding = { bindingId, deviceId, devicePublicKey: device.b64,
-    deviceKeyFingerprint: device.fingerprint, certificateExpiresAt: now + 2 * DAY };
+    deviceKeyFingerprint: device.fingerprint, certificateExpiresAt: now + 2 * DAY,
+    ...(options.shared ? { accountId, registrationId } : {}) };
 
-  const session = new PlatformHandshakeSession({
+  const newHandshake = () => new PlatformHandshakeSession({
     hostId: HOST_ID, hostSigner: { fingerprint: host.fingerprint, publicKey: host.b64,
       sign: (m) => new Uint8Array(sign(null, m, host.pair.privateKey)) },
     trust, authority,
+    sharedVerified: () => options.shared === true,
     resolveBinding: (a) => (options.bindingResolvable === false ? undefined : (a === bindingId ? binding : undefined)),
     time: () => ({ now, lastTrustedNow: now - 1000, trusted: true }),
     verify: verifyEd25519, origin: ORIGIN, now: () => now,
@@ -115,14 +117,14 @@ function fixture(options = {}) {
     tlsSpkiSha256B64: pinBytes.toString("base64"),
     hostPublicKey: host.b64, hostKeyFingerprint: host.fingerprint, expiresAt: now + 2 * DAY,
   };
-  return { session, trust, leaseEnvelope, leasePayload, verifiedBinding, bindingId, accountId, registrationId,
+  return { newHandshake, trust, leaseEnvelope, leasePayload, verifiedBinding, bindingId, accountId, registrationId,
     deviceId, deviceFingerprint: device.fingerprint, devicePublicKey: device.b64,
     loginSessionId, devicePair: device.pair, now };
 }
 
 function fakeAccount(f, options = {}) {
   const calls = [];
-  let generation = { bootId: "boot-1", connectionGeneration: 0, taskGeneration: 0 };
+  let generation = { bootId: options.bootId ?? "boot-1", connectionGeneration: 0, taskGeneration: 0 };
   let scope = options.initialScope ?? null;
   let trusted = options.trusted !== false;
   const account = {
@@ -161,7 +163,7 @@ function fakeAccount(f, options = {}) {
 }
 
 /** A PinnedTransport whose sockets are wired to the REAL bridge handshake session. */
-function fakeTransport(f) {
+function fakeTransport(f, rpcHandler = async () => { throw new Error("unexpected RPC"); }) {
   const opened = [];
   const sockets = [];
   return {
@@ -171,29 +173,37 @@ function fakeTransport(f) {
     async request() { throw new Error("the business store must not use HTTPS requests"); },
     openSocket(url, spki, handlers) {
       opened.push({ url, spki });
-      const state = { closed: false, sent: [] };
+      const handshake = f.newHandshake();
+      const state = { closed: false, sent: [], push: (frame) => handlers.onText(JSON.stringify(frame)) };
       sockets.push(state);
       const socket = {
         send(text) {
           state.sent.push(text);
-          const frame = JSON.parse(text);
+          const decoded = parsePlatformCanonicalWire(Buffer.from(text, "utf8"));
+          assert.equal(decoded.ok, true, `noncanonical wire frame on the actual App sender: ${text}`);
+          const frame = decoded.value;
           queueMicrotask(async () => {
             if (state.closed) return;
             try {
               if (frame.t === "platform/offer") {
-                const step = await f.session.offer(frame, { origin: ORIGIN, method: "POST", path: "/mobile/v3" });
+                const step = await handshake.offer(frame, { origin: ORIGIN, method: "POST", path: "/mobile/v3" });
                 assert.equal(step.ok, true, JSON.stringify(step));
                 if (!state.closed) handlers.onText(platformCanonicalJson(step.frame));
                 return;
               }
               if (frame.t === "platform/hello") {
-                const step = f.session.hello(frame);
+                const step = handshake.hello(frame);
                 assert.equal(step.ok, true, JSON.stringify(step));
                 if (!state.closed) handlers.onText(platformCanonicalJson(step.frame));
                 return;
               }
+              if (frame.t === "req") {
+                const result = await rpcHandler(frame);
+                if (!state.closed) state.push({ t: "res", id: frame.id, ...result });
+              }
             } catch (error) {
-              handlers.onError(String(error));
+              state.error = String(error);
+              handlers.onError(state.error);
             }
           });
         },
@@ -207,9 +217,9 @@ function fakeTransport(f) {
 
 function makeStore(f, overrides = {}) {
   const account = overrides.account ?? fakeAccount(f, overrides.accountOptions);
-  const transport = overrides.transport ?? fakeTransport(f);
+  const transport = overrides.transport ?? fakeTransport(f, overrides.rpc);
   const store = new PlatformBusinessStore({
-    account, platformId: PLATFORM, platformOrigin: ORIGIN, transport,
+    account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications,
     crypto: {
       ensureIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
       getIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
@@ -310,4 +320,328 @@ test("business store never publishes active when a logout races the scope accept
   assert.deepEqual(result, { ok: false, error: "connection-unavailable" });
   assert.deepEqual(account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
   assert.equal(store.getSnapshot().active, null);
+});
+
+const ok = (value) => ({ ok: true, value });
+const error = (code) => ({ ok: false, error: { code } });
+const HISTORY = { records: [], hasMore: false };
+const operationId = /^bop_[A-Za-z0-9_-]{21}[AQgw]$/;
+
+async function connectShared(t, f, options) {
+  const result = makeStore(f, options);
+  t.after(() => result.store.disconnect());
+  const connected = await result.store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
+  assert.deepEqual(connected, { ok: true }, result.transport.sockets[0]?.error);
+  assert.equal(result.store.getSnapshot().mode, "shared");
+  await result.store.listSessions();
+  await result.store.loadCapabilities();
+  return result;
+}
+
+test("shared owner uses revision and a canonical original operation ID for sharing, create and fork", async (t) => {
+  const f = fixture({ shared: true });
+  const recipient = id("acc_");
+  const requests = [];
+  const view = { sessionId: "S", ownerAccountId: f.accountId, sharedWith: [], accessRevision: 2, canManageSharing: true };
+  let saveError;
+  const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
+    requests.push({ method, args });
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/access/v1"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/history": return ok(HISTORY);
+      case "session/access/get": return ok(view);
+      case "session/access/set": return saveError ? error(saveError) : ok({ ...view, sharedWith: [recipient], accessRevision: 3 });
+      case "session/create": return ok({ sessionId: "N" });
+      case "session/fork": return ok({ sessionId: "F" });
+    }
+  } });
+  await store.openHistory("S");
+  assert.deepEqual(await store.getSessionAccess(), view);
+  await assert.rejects(store.setSessionAccess([recipient], 1), { code: "revision/conflict" });
+  assert.equal(requests.filter(({ method }) => method === "session/access/set").length, 0);
+  assert.equal((await store.setSessionAccess([recipient], 2)).accessRevision, 3);
+  assert.deepEqual(store.getSnapshot().access.sharedWith, [recipient]);
+  saveError = "authority/unavailable";
+  await assert.rejects(store.setSessionAccess([], 3), { code: "authority/unavailable" });
+  assert.equal(store.getSnapshot().access.accessRevision, 3);
+  assert.equal(await store.createSession(), "N");
+  assert.equal(await store.forkSession("S"), "F");
+  const writes = requests.filter(({ args }) => args.operationId);
+  assert.equal(writes.length, 4);
+  for (const { args } of writes) assert.match(args.operationId, operationId);
+  assert.equal(new Set(writes.map(({ args }) => args.operationId)).size, writes.length);
+  assert.deepEqual(writes[0].args, { sessionId: "S", sharedWith: [recipient], expectedRevision: 2, operationId: writes[0].args.operationId });
+  assert.equal(writes[3].args.sessionId, "S");
+});
+
+test("recipient revoke gates live and replay notifications, pending, and late file results, while other sessions stay active", async (t) => {
+  const f = fixture({ shared: true });
+  const owner = id("acc_");
+  const pending = (sessionId) => ({ sessionId, pendingId: `pending-${sessionId}`, kind: "approval", answerable: true,
+    toolName: "fixture", agentId: "agent", createdAt: f.now });
+  const file = { name: "preview.txt", kind: "text", previewable: true, inWorkspace: true, seq: 1, index: 0 };
+  let releaseRead, startRead, releasePending, holdPending = false;
+  const reading = new Promise((resolve) => { startRead = resolve; });
+  const recorded = [];
+  const retired = [];
+  const event = (sessionId, seq) => ({ sessionId, id: `event-${seq}`, cursor: { hostBootId: "fixture-boot", seq }, kind: "session/turn-ended", seq, turn: 0, at: f.now, outcome: "succeeded", reason: "done" });
+  const notifications = {
+    bindScope: async () => true,
+    unbindScope: async () => {},
+    retireSession: async (scope, fence, sessionId) => { retired.push([scope.accountId, fence.connectionGeneration, sessionId]); },
+    record: async (record, scope, fence, alert) => { recorded.push([scope.accountId, fence.connectionGeneration, record.sessionId, alert]); },
+  };
+  const both = [{ sessionId: "S" }, { sessionId: "T" }];
+  const { store, transport } = await connectShared(t, f, { notifications, rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/access/v1", "file", "pending/list", "notification/subscribe"] });
+      case "session/list": return ok({ items: both });
+      case "session/history": return ok(HISTORY);
+      case "session/access/get": return ok({ sessionId: args.sessionId, ownerAccountId: owner, sharedWith: [f.accountId], accessRevision: 3, canManageSharing: false });
+      case "pending/list": return holdPending ? new Promise((resolve) => { releasePending = resolve; }) : ok({ items: [pending("S"), pending("T")] });
+      case "notification/subscribe": return ok({ events: [event("S", 1), event("T", 2)] });
+      case "file/list": return ok({ sessionId: args.sessionId, items: [file] });
+      case "file/stat": return ok({ ...file, version: "v1" });
+      case "file/read": return new Promise((resolve) => { releaseRead = resolve; startRead(); });
+    }
+  } });
+  await store.openHistory("S");
+  await store.refreshPending();
+  await store.subscribeNotifications();
+  const active = store.getSnapshot().active;
+  assert.equal((await store.getSessionAccess()).canManageSharing, false);
+  await assert.rejects(store.setSessionAccess([], 3), { code: "permission/denied" });
+  await store.loadFiles();
+  const read = assert.rejects(store.previewText(file), { code: "resource/not-found" });
+  await reading;
+  holdPending = true;
+  const latePending = store.refreshPending();
+  const push = transport.sockets[0].push;
+  push({ t: "notification/event", event: event("S", 3) });
+  push({ t: "session/access/revoked", sessionId: "S" });
+  push({ t: "notification/event", event: event("S", 4) });
+  push({ t: "notification/event", event: event("T", 5) });
+  releaseRead(ok({ kind: "text", offset: 0, version: "v1", eof: true, length: 6, data: "c2VjcmV0" }));
+  await read;
+  releasePending(ok({ items: [pending("S"), pending("T")] }));
+  await latePending;
+  await store.listSessions();
+  assert.equal(store.getSnapshot().active, active);
+  assert.equal(store.getSnapshot().accessLost, true);
+  for (const key of ["sessionId", "access", "history", "files", "preview"]) assert.equal(store.getSnapshot()[key], null);
+  assert.deepEqual(store.getSnapshot().sessions.map(({ sessionId }) => sessionId), ["T"]);
+  assert.deepEqual(store.getSnapshot().pending.map(({ sessionId }) => sessionId), ["T"]);
+  assert.deepEqual(retired, [[f.accountId, active.connectionGeneration, "S"]]);
+  assert.deepEqual(recorded.map(([, , sessionId, alert]) => [sessionId, alert]), [["S", false], ["T", false], ["T", true]]);
+  await store.openHistory("T");
+  assert.deepEqual(store.getSnapshot().history, HISTORY);
+  assert.equal(store.getSnapshot().accessLost, false);
+});
+
+test("regrant on the same store cannot publish a history response from the retired connection", async (t) => {
+  const f = fixture({ shared: true });
+  let oldRequest;
+  let awaitHistory;
+  const historyRequested = new Promise((resolve) => { awaitHistory = resolve; });
+  const oldHistory = { records: [], hasMore: true };
+  const { store, transport } = await connectShared(t, f, { rpc: (frame) => {
+    switch (frame.method) {
+      case "host/info": return ok({ caps: ["session/access/v1"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
+      case "session/history":
+        if (frame.args.sessionId !== "S" || transport.sockets.length > 1) return ok(HISTORY);
+        oldRequest = frame.id;
+        awaitHistory();
+        // The test delivers the reply independently of this transport handler.
+        return new Promise(() => {});
+    }
+  } });
+  const oldActive = store.getSnapshot().active;
+  const late = assert.rejects(store.openHistory("S"), { code: "resource/not-found" });
+  await historyRequested;
+  const oldSocket = transport.sockets[0];
+  oldSocket.push({ t: "res", id: oldRequest, ...ok(oldHistory) });
+  oldSocket.push({ t: "session/access/revoked", sessionId: "S" });
+  await late;
+  assert.equal(store.getSnapshot().history, null);
+  await assert.rejects(store.openHistory("S"), { code: "resource/not-found" });
+  await store.openHistory("T");
+  assert.deepEqual(store.getSnapshot().history, HISTORY);
+
+  store.disconnect();
+  assert.deepEqual(await store.connect({ hostId: HOST_ID, registrationId: f.registrationId }), { ok: true });
+  assert.notEqual(store.getSnapshot().active.connectionGeneration, oldActive.connectionGeneration);
+  await store.listSessions();
+  await store.openHistory("S");
+  oldSocket.push({ t: "res", id: oldRequest, ...ok(oldHistory) });
+  oldSocket.push({ t: "session/access/revoked", sessionId: "S" });
+  assert.equal(store.getSnapshot().sessionId, "S");
+  assert.deepEqual(store.getSnapshot().history, HISTORY);
+});
+
+test("live questions and closure take precedence over pending reconciliation and revocation fences old cards", async (t) => {
+  const f = fixture({ shared: true });
+  const answers = [{ id: "choice", selected: ["Yes"] }];
+  const question = (sessionId, pendingId) => ({ t: "question/request", sessionId, pendingId, agentId: "agent", callId: "call",
+    phase: "open", answerPath: "answer", questions: [{ id: "choice", question: "Proceed?", options: [{ label: "Yes" }] }],
+    createdAt: f.now, answerable: true });
+  const requests = [];
+  let finishList;
+  const { store, transport } = await connectShared(t, f, { rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["pending/list", "question"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
+      case "session/history": return ok(HISTORY);
+      case "pending/list": return new Promise((resolve) => { finishList = resolve; });
+      case "question/respond": requests.push(args); return ok({ submitted: true, settleState: "settled" });
+    }
+  } });
+  await store.openHistory("S");
+  const loading = store.refreshPending();
+  await Promise.resolve();
+  const push = transport.sockets[0].push;
+  push(question("S", "current"));
+  push({ t: "interaction/closed", kind: "question", pendingId: "closed" });
+  finishList(ok({ items: [{ ...question("S", "closed"), kind: "question" }] }));
+  await loading;
+  assert.deepEqual(store.getSnapshot().pending.map((row) => row.pendingId), ["current"]);
+  await store.respondPending("S", "current", { kind: "question", answers });
+  assert.deepEqual(requests, [{ sessionId: "S", pendingId: "current", answers, operationId: requests[0].operationId }]);
+  assert.match(requests[0].operationId, /^bop_[A-Za-z0-9_-]{22}$/);
+  push(question("S", "stale"));
+  push(question("T", "other"));
+  push({ t: "session/access/revoked", sessionId: "S" });
+  await assert.rejects(store.respondPending("S", "stale", { kind: "question", answers }), { code: "resource/not-found" });
+  assert.deepEqual(store.getSnapshot().pending.map((row) => row.pendingId), ["other"]);
+  assert.equal(requests.length, 1);
+});
+
+test("same account reconnect carries a notification checkpoint and silently recovers eligible events", async (t) => {
+  const f = fixture({ shared: true });
+  const event = (sessionId, seq) => ({ id: `event-${seq}`, sessionId, cursor: { hostBootId: "boot", seq }, kind: "session/turn-ended",
+    turn: 1, seq, outcome: "succeeded", at: f.now, reason: "completed" });
+  const calls = [], records = [];
+  let disconnected = false;
+  const notifications = {
+    bindScope: async () => true, unbindScope: async () => {}, retireSession: async () => {},
+    record: async (row, scope, fence, alert) => records.push([row.sessionId, alert, fence.connectionGeneration]),
+  };
+  const { store } = await connectShared(t, f, { notifications, rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["notification/subscribe"] });
+      case "session/list": return ok({ items: disconnected ? [{ sessionId: "T" }] : [{ sessionId: "S" }, { sessionId: "T" }] });
+      case "notification/subscribe":
+        calls.push(args);
+        return disconnected ? ok({ cursor: { hostBootId: "boot", seq: 12 }, events: [event("S", 11), event("T", 12)], reset: false })
+          : ok({ cursor: { hostBootId: "boot", seq: 10 }, events: [], reset: true });
+    }
+  } });
+  await store.subscribeNotifications();
+  store.disconnect();
+  disconnected = true;
+  assert.deepEqual(await store.connect({ hostId: HOST_ID, registrationId: f.registrationId }), { ok: true });
+  await store.loadCapabilities();
+  await store.listSessions();
+  await store.subscribeNotifications();
+  assert.deepEqual(calls, [{}, { cursor: { hostBootId: "boot", seq: 10 } }]);
+  assert.deepEqual(records, [["T", false, 2]]);
+});
+
+test("cold notification opens only after the real handshake and matching shared access revision", async (t) => {
+  const f = fixture({ shared: true });
+  const scope = { schemaVersion: 1, accountId: f.accountId, hostId: HOST_ID, registrationId: f.registrationId, bindingId: f.bindingId };
+  const target = { scope, fence: { bootId: "prior-process", connectionGeneration: 1, taskGeneration: 0 },
+    sessionId: "S", accessRevision: 2, expiresAt: Date.now() + 60_000 };
+  let allowed = true;
+  let revision = 2;
+  let reads = 0;
+  const clients = [];
+  const create = () => {
+    const instance = makeStore(f, { accountOptions: { initialScope: scope }, rpc: ({ method, args }) => {
+      switch (method) {
+        case "host/info": return ok({ caps: ["session/access/v1"] });
+        case "session/list": return ok({ items: allowed ? [{ sessionId: "S" }] : [] });
+        case "session/access/get": return ok({ sessionId: args.sessionId, ownerAccountId: alternateOwner, sharedWith: [f.accountId], accessRevision: revision, canManageSharing: false });
+        case "session/history": reads++; return ok(HISTORY);
+      }
+    } });
+    clients.push(instance);
+    return instance;
+  };
+  const alternateOwner = id("acc_");
+  t.after(() => clients.forEach(({ store }) => store.disconnect()));
+  const matching = create();
+  assert.equal(await matching.store.openFromNotification(target, () => true), matching.store.getSnapshot().active);
+  assert.equal(matching.store.getSnapshot().sessionId, "S");
+  assert.deepEqual(matching.account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
+  const warm = matching.store.getSnapshot().active;
+  assert.equal(await matching.store.openFromNotification({ ...target, fence: warm }, () => true), warm);
+  assert.equal(await matching.store.openFromNotification(target, () => true), undefined);
+  assert.equal(matching.transport.sockets.length, 1);
+  revision = 3;
+  assert.equal(await create().store.openFromNotification(target, () => true), undefined, "old token after regrant");
+  allowed = false;
+  assert.equal(await create().store.openFromNotification(target, () => true), undefined, "session no longer listed");
+  const stale = create();
+  assert.equal(await stale.store.openFromNotification({ ...target, scope: { ...scope, accountId: alternateOwner } }, () => true), undefined);
+  assert.equal(await stale.store.openFromNotification({ ...target, fence: { ...target.fence, bootId: "boot-1" } }, () => true), undefined);
+  assert.equal(await stale.store.openFromNotification({ ...target, expiresAt: Date.now() - 1 }, () => true), undefined);
+  assert.equal(stale.transport.sockets.length, 0);
+  assert.equal(reads, 2);
+});
+
+test("ordinary session follow and full file/PDF reads keep exact session and version boundaries", async (t) => {
+  const f = fixture({ shared: true });
+  const pdf = { name: "report.pdf", kind: "binary", inWorkspace: true, seq: 1, index: 0 };
+  const office = { ...pdf, name: "memo.docx", index: 1 };
+  const files = [pdf, office];
+  const requests = [];
+  let afterWindow;
+  const { store, transport } = await connectShared(t, f, { rpc: ({ method, args }) => {
+    requests.push({ method, args });
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/subscribe", "file", "file/preview"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
+      case "session/subscribe": return ok({ subId: `sub-${args.sessionId}`, snapshot: { ...HISTORY, cursor: 1, projections: {} } });
+      case "session/unsubscribe": return ok({});
+      case "file/list": return ok({ sessionId: args.sessionId, items: files });
+      case "file/stat": return ok({ ...files[args.target.index], version: "source-v1", bytes: 6 });
+      case "file/read": return ok({ kind: "binary", offset: args.offset, length: 3, bytes: 6,
+        data: args.offset === 0 ? "YWJj" : "ZGVm", version: "source-v1", eof: args.offset === 3 });
+      case "file/preview/stat": return ok({ name: "memo.pdf", bytes: 3, version: "pdf-v1", sourceVersion: "source-v1", missingFonts: [] });
+      case "file/preview/read": return afterWindow ? afterWindow() : ok({ offset: 0, length: 3, bytes: 3, data: "cGRm", version: "pdf-v1", sourceVersion: "source-v1", eof: true });
+    }
+  } });
+  const push = transport.sockets[0].push;
+  const live = (sessionId, subId, seq) => push({ t: "event", seq, sessionId, subId, event: { type: "assistant message", seq, time: f.now, data: {} } });
+  await store.openHistory("S");
+  assert.equal(store.getSnapshot().following, true);
+  live("S", "sub-S", 2);
+  live("S", "sub-S", 2);
+  live("T", "sub-S", 3);
+  assert.deepEqual(store.getSnapshot().history.records.map((row) => row.event.seq), [2]);
+  await store.loadFiles();
+  await store.readFile(pdf, "download");
+  assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "abcdef");
+  assert.deepEqual(requests.filter(({ method }) => method === "file/read").map(({ args }) => [args.target.seq, args.offset, args.purpose, args.expectedVersion]),
+    [[1, 0, "download", "source-v1"], [1, 3, "download", "source-v1"]]);
+  await store.readFile(pdf, "pdf");
+  assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "abcdef");
+  await store.readFile(office, "pdf");
+  assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "pdf");
+  assert.deepEqual(requests.find(({ method }) => method === "file/preview/read").args, {
+    sessionId: "S", target: { seq: 1, index: 1 }, format: "pdf", expectedVersion: "pdf-v1", expectedSourceVersion: "source-v1", offset: 0, length: 3,
+  });
+  afterWindow = () => {
+    push({ t: "session/access/revoked", sessionId: "S" });
+    return ok({ offset: 0, length: 3, bytes: 3, data: "cGRm", version: "pdf-v1", sourceVersion: "source-v1", eof: true });
+  };
+  await assert.rejects(store.readFile(office, "pdf"), { code: "resource/not-found" });
+  assert.equal(store.getSnapshot().fileBytes, null);
+  assert.equal(store.getSnapshot().following, false);
+  await store.openHistory("T");
+  live("S", "sub-S", 4);
+  live("T", "sub-T", 2);
+  assert.deepEqual(store.getSnapshot().history.records.map((row) => row.event.seq), [2]);
 });

@@ -58,8 +58,10 @@ export interface PlatformTransportOptions {
   origin: string;
   /** Fresh per-connection handshake session factory. */
   createSession: () => PlatformHandshakeSession;
-  /** Exclusive-admission gate shared with the request dispatcher. */
+  /** Instance admission gate shared with the request dispatcher. */
   admission: PlatformAdmissionGate;
+  /** Object-fenced optional capabilities, selected from the active host composition. */
+  capabilities?: (context: AccountContextV2) => readonly string[];
 }
 
 
@@ -150,6 +152,8 @@ export interface TransportCallbacks {
   onPlatformReady?(connection: MobileConnection, principal: Principal, context: AccountContextV2): void;
   /** Optional synchronous principal/policy fence, after the local binding check. */
   authorizePublication?(connection: MobileConnection): void;
+  /** Last object check in the same turn that writes an RPC response. */
+  authorizeResponse?(connection: MobileConnection, request: ReqFrame): void;
   /** Phone reply to a bridge→phone device req (§5.12); unused ids are ignored. */
   onDeviceRes?(connection: MobileConnection, frame: ClientResFrame): void;
   /** Final outcome of one dispatched device call (§5.12). */
@@ -467,7 +471,7 @@ export class MobileConnection {
             this.closeWithError(new BridgeError("protocol/bad-frame", "platform handshake did not accept"));
             return;
           }
-          const accepted = await this.acceptPlatform(step.principal, step.context, step.authorization);
+          const accepted = this.acceptPlatform(step.principal, step.context, step.authorization);
           if (!accepted) {
             this.sendPlatformFrame({ t: "platform/rejected", code: "auth/invalid" });
             this.close(CLOSE_CODES.authFailed, "platform binding unavailable", false);
@@ -510,7 +514,7 @@ export class MobileConnection {
    * binding is missing, revoked, or does not belong to the same device — the
    * caller must then reject, never accept.
    */
-  private async acceptPlatform(principal: Principal, context: AccountContextV2, authorization: PlatformConnectionAuthorization): Promise<boolean> {
+  private acceptPlatform(principal: Principal, context: AccountContextV2, authorization: PlatformConnectionAuthorization): boolean {
     if (this.state !== "awaiting-hello") return false;
     // v3 never consults the legacy pairing store (`storeData.devices`/`bindings`):
     // the principal was already derived from the verified platform binding
@@ -528,7 +532,10 @@ export class MobileConnection {
     this.authEpoch = principal.authEpoch.account;
     // v3 advertises the platform capability set, never the host's full business
     // capability set (C-05) — reverse/device-control caps stay v2-only.
-    this.negotiatedCapabilities = [...PLATFORM_REQUIRED_CAPABILITIES];
+    this.negotiatedCapabilities = [...new Set([
+      ...PLATFORM_REQUIRED_CAPABILITIES,
+      ...(this.transport.deps.platformTransport?.capabilities?.(context) ?? []),
+    ])];
     this.platformPrincipal = principal;
     this.platformContext = context;
     this.platformAuthorization = authorization;
@@ -572,6 +579,12 @@ export class MobileConnection {
       this.sendControl(makeResError(frame.id, responseError.toWire()));
       this.closeWithError(failure);
       return;
+    }
+    try {
+      this.transport.callbacks.authorizeResponse?.(this, frame);
+    } catch (error) {
+      const code = error instanceof BridgeError && error.code === "revision/conflict" ? error.code : "session/not-found";
+      response = makeResError(frame.id, new BridgeError(code).toWire());
     }
     this.send(response);
   }

@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
+import { createHash, randomBytes } from "node:crypto";
+import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, isPlatformSessionId, } from "@dsh-mobile/protocol";
 function requestSignal(ms) {
     return AbortSignal.timeout(ms);
 }
@@ -145,6 +145,30 @@ export function mapCreateError(error) {
 }
 function asDetails(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
+}
+const hostCreationCandidates = new WeakMap();
+/** Internal candidate for reconciliation. A Host failure is never completion evidence. */
+export function hostCreationErrorSessionId(error) {
+    return error && typeof error === "object" ? hostCreationCandidates.get(error) ?? null : null;
+}
+function scopedCreationError(error, mapped) {
+    const failure = asDetails(error);
+    if (failure?.code !== "session/workspace-attach-failed")
+        return mapped;
+    const sessionId = asDetails(failure.details)?.sessionId;
+    const sanitized = new BridgeError("workspace/attach-failed");
+    if (isPlatformSessionId(sessionId))
+        hostCreationCandidates.set(sanitized, sessionId);
+    return sanitized;
+}
+/** Bound exceptionally long summaries before measuring a page envelope. */
+function boundSummary(item) {
+    return {
+        ...item,
+        ...(item.title === undefined ? {} : { title: item.title.slice(0, 2048) }),
+        ...(item.cwd === undefined ? {} : { cwd: item.cwd.slice(0, 4096) }),
+        ...(item.projections === undefined ? {} : { projections: { ...item.projections, values: { title: item.title?.slice(0, 2048) } } }),
+    };
 }
 /**
  * Map one host SessionSummary row to the mobile/v2 projection. Only the title
@@ -479,6 +503,18 @@ export function fitPageToBudget(records, budget) {
     const room = Math.max(1, budget - sizeOf([]));
     return [clipRecordTo(kept[0], room, byteLength(kept[0]))];
 }
+function advanceSearchPosition(position, ids, cursor) {
+    return {
+        cursor, count: position.count + ids.length,
+        digest: createHash("sha256").update(JSON.stringify([position.digest, ids])).digest("base64url"),
+    };
+}
+class SessionSearchCursorError extends BridgeError {
+    retryable = true;
+    constructor() {
+        super("protocol/args-invalid", "会话搜索已变化或分页已过期，请从首页重新搜索", { restart: true });
+    }
+}
 class SessionListCursorError extends BridgeError {
     retryable = true;
     constructor() {
@@ -492,6 +528,7 @@ export class SessionService {
     rawCache;
     rawFlight;
     listSnapshots = new Map();
+    searchContinuations = new Map();
     subscriptions = new Map();
     openingFollows = new Map();
     lifetime = new AbortController();
@@ -503,6 +540,9 @@ export class SessionService {
     constructor(controller, options = {}) {
         this.controller = controller;
         this.options = options;
+    }
+    get scopedSearchAvailable() {
+        return typeof this.options.scopedSearch?.searchSessions === "function";
     }
     get maxMessages() {
         return this.options.maxMessages;
@@ -544,7 +584,10 @@ export class SessionService {
         this.listEpoch += 1;
         this.rawCache = undefined;
         this.rawFlight = undefined;
-        this.listSnapshots.clear();
+        for (const [key, snapshot] of this.listSnapshots) {
+            if (snapshot.scopeKey === undefined || snapshot.items.some((item) => item.sessionId === sessionId))
+                this.listSnapshots.delete(key);
+        }
         if (sessionId !== undefined)
             this.options.summaryEnricher?.invalidate?.(sessionId);
     }
@@ -611,10 +654,12 @@ export class SessionService {
      * an absent title nor page-only cold-title recovery decides visibility.
      * A known session id remains directly subscribable, including after create.
      */
-    mapVisible(row, mode, archivedSet, pinnedSet, ownership) {
+    mapVisible(row, mode, archivedSet, pinnedSet, ownership, scope) {
         const summary = mapSessionSummary(row, ownership?.get(String(row.sessionId)));
         if (summary.origin === "subagent" || summary.blank === true)
             return undefined;
+        if (scope && summary.parentSessionId !== undefined && !scope.canRead(summary.parentSessionId))
+            delete summary.parentSessionId;
         const archived = archivedSet.has(summary.sessionId);
         if (archived && mode === "hide")
             return undefined;
@@ -631,25 +676,52 @@ export class SessionService {
      * §5.8.2): the pinned block first, then upstream order with each container's
      * saved manual order applied in place.
      */
-    async list(args = {}) {
-        const mode = args.archived ?? "hide";
+    async list(args = {}, scope) {
         try {
-            const rows = await this.rawList();
-            const state = this.organization();
-            const items = [];
-            for (const row of rows) {
-                const mapped = this.mapVisible(row, mode, state.archived, state.pinned, state.ownership);
-                if (mapped !== undefined)
-                    items.push(mapped);
-            }
-            return { items: projectSessionOrder(items, state.pinnedIds, this.savedOrdersFor(items)) };
+            const items = await this.scopedRows({ archived: args.archived ?? "hide" }, scope);
+            scope?.authorize();
+            return { items };
         }
         catch (error) {
             throw mapUpstreamError(error);
         }
     }
-    organizationSignature(items) {
+    async scopedRows(request, scope) {
+        scope?.authorize();
+        const rows = await this.rawList();
+        scope?.authorize();
         const state = this.organization();
+        const visible = [];
+        for (const row of rows) {
+            if (scope && (typeof row.sessionId !== "string" || !scope.canRead(row.sessionId)))
+                continue;
+            const mapped = this.mapVisible(row, request.archived, state.archived, state.pinned, state.ownership, scope);
+            if (mapped === undefined)
+                continue;
+            if (request.workspaceId !== undefined && containerKeyFor(mapped.workspaceId) !== request.workspaceId)
+                continue;
+            if (request.query && ![mapped.title, mapped.sessionId, mapped.cwd].some((value) => value?.toLocaleLowerCase().includes(request.query)))
+                continue;
+            visible.push(mapped);
+        }
+        scope?.authorize();
+        return projectSessionOrder(visible, state.pinnedIds, this.savedOrdersFor(visible));
+    }
+    organizationSignature(items, scoped = false) {
+        const state = this.organization();
+        if (scoped) {
+            const updated = items.map((item) => {
+                const { pinned: _pinned, archived: _archived, workspaceId: _workspace, ...rest } = item;
+                const workspaceId = state.ownership?.get(item.sessionId) ?? item.workspaceId;
+                return {
+                    ...rest,
+                    ...(workspaceId === undefined ? {} : { workspaceId }),
+                    ...(state.archived.has(item.sessionId) ? { archived: true } : {}),
+                    ...(state.pinned?.has(item.sessionId) ? { pinned: true } : {}),
+                };
+            });
+            return JSON.stringify(projectSessionOrder(updated, state.pinnedIds, this.savedOrdersFor(updated)));
+        }
         return JSON.stringify({
             archived: [...state.archived].sort(),
             pinned: state.pinnedIds,
@@ -682,8 +754,10 @@ export class SessionService {
         return { archived, workspaceId, query, cursor, limit: Math.min(args.limit ?? 50, 100), key: JSON.stringify([archived, workspaceId ?? null, query]) };
     }
     /** Stable, bounded snapshots; only this page can trigger cold-title recovery. */
-    async listPage(args = {}) {
+    async listPage(args = {}, scope) {
+        scope?.authorize();
         const request = this.validateListPage(args);
+        const key = JSON.stringify([request.key, scope?.key, scope?.authorizationRevision]);
         for (const [id, snapshot] of this.listSnapshots)
             if (snapshot.expiresAt <= this.now())
                 this.listSnapshots.delete(id);
@@ -696,40 +770,44 @@ export class SessionService {
                 throw new SessionListCursorError();
             [snapshotId, snapshot] = found;
             offset = snapshot.cursors.get(request.cursor);
-            if (snapshot.key !== request.key)
+            if (snapshot.key !== key)
                 throw new SessionListCursorError();
         }
         else {
-            const rows = await this.rawList();
-            const state = this.organization();
-            const visible = [];
-            for (const row of rows) {
-                const mapped = this.mapVisible(row, request.archived, state.archived, state.pinned, state.ownership);
-                if (mapped === undefined)
-                    continue;
-                if (request.workspaceId !== undefined && containerKeyFor(mapped.workspaceId) !== request.workspaceId)
-                    continue;
-                if (request.query !== "" && ![mapped.title, mapped.sessionId, mapped.cwd].some((value) => value?.toLocaleLowerCase().includes(request.query)))
-                    continue;
-                visible.push(mapped);
-            }
-            const items = projectSessionOrder(visible, state.pinnedIds, this.savedOrdersFor(visible));
+            const items = await this.scopedRows(request, scope);
+            scope?.authorize();
             snapshotId = randomBytes(18).toString("base64url");
-            snapshot = { key: request.key, signature: this.organizationSignature(items), epoch: this.listEpoch, expiresAt: this.now() + LIST_SNAPSHOT_TTL_MS, items, cursors: new Map() };
-            // FIFO eviction, but only past MAX_LIST_SNAPSHOTS: each workspace the user
-            // pages holds its own snapshot, and evicting a live one turns an ordinary
-            // workspace switch into a forced restart for the other workspace.
-            while (this.listSnapshots.size >= MAX_LIST_SNAPSHOTS)
-                this.listSnapshots.delete(this.listSnapshots.keys().next().value);
+            snapshot = { key, scopeKey: scope?.key, connectionId: scope?.connectionId, signature: this.organizationSignature(items, scope !== undefined), epoch: this.listEpoch, expiresAt: this.now() + LIST_SNAPSHOT_TTL_MS, items, cursors: new Map() };
+            // Other recipients' paging must not evict this recipient's cursors.
+            const recipientSnapshots = [...this.listSnapshots].filter(([, candidate]) => candidate.scopeKey === scope?.key);
+            if (recipientSnapshots.length >= MAX_LIST_SNAPSHOTS)
+                this.listSnapshots.delete(recipientSnapshots[0][0]);
             this.listSnapshots.set(snapshotId, snapshot);
         }
-        const checkSnapshot = () => {
-            if (this.listSnapshots.get(snapshotId) !== snapshot || snapshot.expiresAt <= this.now() || snapshot.epoch !== this.listEpoch || snapshot.signature !== this.organizationSignature(snapshot.items)) {
+        const checkSnapshot = async () => {
+            scope?.authorize();
+            const restart = () => {
                 this.listSnapshots.delete(snapshotId);
                 throw new SessionListCursorError();
+            };
+            if (scope && snapshot.items.some((item) => !scope.canRead(item.sessionId)))
+                restart();
+            if (snapshot.epoch !== this.listEpoch) {
+                if (!scope)
+                    restart();
+                // A host-global mutation may concern an inaccessible session. Recheck
+                // the scoped projection without revealing the global invalidation.
+                const current = await this.scopedRows(request, scope);
+                if (JSON.stringify(current) !== JSON.stringify(snapshot.items))
+                    restart();
+                snapshot.epoch = this.listEpoch;
             }
+            scope?.authorize();
+            if (this.listSnapshots.get(snapshotId) !== snapshot || snapshot.expiresAt <= this.now() || snapshot.signature !== this.organizationSignature(snapshot.items, scope !== undefined))
+                restart();
         };
-        checkSnapshot();
+        await checkSnapshot();
+        scope?.authorize();
         let items = snapshot.items.slice(offset, offset + request.limit);
         let titlesPending = false;
         if (items.length > 0 && this.options.summaryEnricher !== undefined) {
@@ -745,14 +823,9 @@ export class SessionService {
                 return title === undefined ? item : { ...item, title };
             });
         }
-        checkSnapshot();
-        // Bound exceptionally long summaries before measuring the page envelope.
-        items = items.map((item) => ({
-            ...item,
-            ...(item.title === undefined ? {} : { title: item.title.slice(0, 2048) }),
-            ...(item.cwd === undefined ? {} : { cwd: item.cwd.slice(0, 4096) }),
-            ...(item.projections === undefined ? {} : { projections: { ...item.projections, values: { title: item.title?.slice(0, 2048) } } }),
-        }));
+        await checkSnapshot();
+        scope?.authorize();
+        items = items.map(boundSummary);
         let nextCursor = randomBytes(24).toString("base64url");
         const response = () => ({
             items,
@@ -777,22 +850,26 @@ export class SessionService {
      * counts describe what a client that never sends the field sees; that keeps
      * them consistent with the list every v1 client gets.
      */
-    async listVisible() {
-        return (await this.list()).items;
+    async listVisible(scope) {
+        const { items } = await this.list({}, scope);
+        scope?.authorize();
+        return items;
     }
     /**
      * Search keeps the upstream relevance order (protocol §5.8.2): visibility and
      * the `archived`/`pinned` flags apply, but neither the pinned block nor a
      * saved manual order is projected onto a relevance ranking.
      */
-    async search(args) {
+    async search(args, scope) {
         const mode = args.archived ?? "hide";
         try {
+            if (scope)
+                return await this.searchScoped(args.query, mode, args.cursor, scope);
             const [value, rows] = await Promise.all([
                 this.controller.search({ query: args.query }, requestSignal(this.timeoutMs)),
                 this.rawList(),
             ]);
-            // Upstream search returns {sessionId, snippet}, not full summary rows.
+            // The legacy search returns {sessionId, snippet}, not full summary rows.
             const summaries = new Map(rows.map((row) => [String(row.sessionId), row]));
             const state = this.organization();
             const items = [];
@@ -810,7 +887,128 @@ export class SessionService {
             throw mapUpstreamError(error);
         }
     }
-    async create(args) {
+    async searchVisible(mode, scope) {
+        const rows = await this.rawList();
+        scope.authorize();
+        const state = this.organization();
+        const visible = new Map();
+        for (const row of rows) {
+            if (typeof row.sessionId !== "string" || !scope.canRead(row.sessionId))
+                continue;
+            const item = this.mapVisible(row, mode, state.archived, state.pinned, state.ownership, scope);
+            if (item !== undefined)
+                visible.set(item.sessionId, item);
+        }
+        return visible;
+    }
+    async searchProviderPage(search, query, ids, scope, position) {
+        const allowed = new Set(ids);
+        const signal = requestSignal(this.timeoutMs);
+        const getPage = async (cursor) => {
+            scope.authorize();
+            const page = await search.searchSessions({ query, sessionFilters: [{ kind: "id", values: ids }], ...(cursor === undefined ? {} : { cursor }) }, { signal });
+            scope.authorize();
+            const matches = page.items.map(({ header }) => header.id);
+            if (matches.some((id) => !allowed.has(id) || !scope.canRead(id)) || (page.nextCursor !== undefined && (matches.length === 0 || page.nextCursor === cursor))) {
+                throw new BridgeError("internal/upstream-error", "invalid scoped session search result");
+            }
+            return { matches, cursor: page.nextCursor };
+        };
+        try {
+            let page;
+            try {
+                page = await getPage(position.cursor);
+            }
+            catch (error) {
+                if (position.cursor === undefined || asDetails(error)?.code !== "SESSION_QUERY_STALE_CURSOR")
+                    throw error;
+                // The host SQLite provider uses a host-wide corpus revision. Recover
+                // against the authorized prefix so unrelated writes cannot reset paging.
+                let rebuilt = { cursor: undefined, count: 0, digest: "" };
+                do {
+                    const prefix = await getPage(rebuilt.cursor);
+                    rebuilt = advanceSearchPosition(rebuilt, prefix.matches, prefix.cursor);
+                } while (rebuilt.count < position.count && rebuilt.cursor !== undefined);
+                if (rebuilt.count !== position.count || rebuilt.digest !== position.digest)
+                    throw new SessionSearchCursorError();
+                if (rebuilt.cursor === undefined)
+                    return { ids: [], position: rebuilt };
+                page = await getPage(rebuilt.cursor);
+            }
+            return { ids: page.matches, position: advanceSearchPosition(position, page.matches, page.cursor) };
+        }
+        catch (error) {
+            scope.authorize();
+            if (error instanceof BridgeError)
+                throw error;
+            const code = asDetails(error)?.code;
+            if (code === "SESSION_QUERY_INVALID_QUERY")
+                throw new BridgeError("protocol/args-invalid", "invalid session search query");
+            if (code === "SESSION_QUERY_INVALID_CURSOR" || code === "SESSION_QUERY_STALE_CURSOR")
+                throw new SessionSearchCursorError();
+            throw new BridgeError("internal/upstream-error", "scoped session search failed");
+        }
+    }
+    async searchScoped(query, mode, cursor, scope) {
+        scope.authorize();
+        if (!query.trim() || query.includes("\0"))
+            throw new BridgeError("protocol/args-invalid", "invalid session search query");
+        const search = this.options.scopedSearch;
+        if (typeof search?.searchSessions !== "function")
+            throw new BridgeError("protocol/unknown-method");
+        const visible = await this.searchVisible(mode, scope);
+        const ids = [...visible.keys()].sort();
+        const scopeKey = createHash("sha256").update(JSON.stringify([scope.key, scope.authorizationRevision, query, mode, ids])).digest("base64url");
+        for (const [token, prior] of this.searchContinuations)
+            if (prior.expiresAt <= this.now())
+                this.searchContinuations.delete(token);
+        const prior = cursor === undefined ? undefined : this.searchContinuations.get(cursor);
+        if (cursor !== undefined && prior?.key !== scopeKey)
+            throw new SessionSearchCursorError();
+        if (ids.length === 0)
+            return { items: [], hasMore: false };
+        let current = visible;
+        let resultIds = prior?.remainingIds ?? [];
+        let position = prior?.position ?? { cursor: undefined, count: 0, digest: "" };
+        if (resultIds.length === 0) {
+            const page = await this.searchProviderPage(search, query, ids, scope, position);
+            current = await this.searchVisible(mode, scope);
+            if (current.size !== visible.size || ids.some((id) => !current.has(id)))
+                throw new SessionSearchCursorError();
+            resultIds = page.ids;
+            position = page.position;
+        }
+        scope.authorize();
+        const items = resultIds.map((id) => {
+            const item = current.get(id);
+            if (!item || !scope.canRead(id))
+                throw new BridgeError("internal/upstream-error", "invalid scoped session search result");
+            return boundSummary(item);
+        });
+        const nextCursor = randomBytes(24).toString("base64url");
+        const result = (size) => {
+            const hasMore = size < items.length || position.cursor !== undefined;
+            return { items: items.slice(0, size), hasMore, ...(hasMore ? { nextCursor } : {}) };
+        };
+        let size = items.length;
+        let page = result(size);
+        while (byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value: page }) > this.frameBudgetBytes) {
+            if (size <= 1)
+                throw new BridgeError("transport/frame-too-large", "session summary cannot fit the search page budget");
+            page = result(--size);
+        }
+        if (page.nextCursor) {
+            const existing = [...this.searchContinuations].filter(([, continuation]) => continuation.scopeKey === scope.key);
+            if (existing.length >= MAX_LIST_SNAPSHOTS)
+                this.searchContinuations.delete(existing[0][0]);
+            this.searchContinuations.set(nextCursor, {
+                key: scopeKey, scopeKey: scope.key, connectionId: scope.connectionId, expiresAt: this.now() + LIST_SNAPSHOT_TTL_MS,
+                position, remainingIds: resultIds.slice(size),
+            });
+        }
+        return page;
+    }
+    async create(args, preserveCandidate = false) {
         if (args.workspaceId !== undefined && args.cwd !== undefined) {
             // Official create rejects both (implementation-facts.md §L3); fail locally
             // so the phone gets protocol/args-invalid instead of a gateway/bad-request.
@@ -833,7 +1031,8 @@ export class SessionService {
             };
         }
         catch (error) {
-            throw mapCreateError(error);
+            const mapped = mapCreateError(error);
+            throw preserveCandidate ? scopedCreationError(error, mapped) : mapped;
         }
     }
     async rename(args) {
@@ -846,7 +1045,7 @@ export class SessionService {
             throw mapUpstreamError(error);
         }
     }
-    async fork(args) {
+    async fork(args, preserveCandidate = false) {
         try {
             const request = { sessionId: args.sessionId };
             if (args.atSeq !== undefined)
@@ -858,7 +1057,8 @@ export class SessionService {
             return value;
         }
         catch (error) {
-            throw mapUpstreamError(error);
+            const mapped = mapUpstreamError(error);
+            throw preserveCandidate ? scopedCreationError(error, mapped) : mapped;
         }
     }
     async page(args) {
@@ -910,25 +1110,30 @@ export class SessionService {
      * upstream call takes no AbortSignal, so this cannot be cut short; that is the
      * same shape as `cancel`.
      */
-    async updateQueue(args) {
+    async updateQueue(args, authorize) {
         const controller = this.controller;
         if (typeof controller.updateQueue !== "function")
             throw new BridgeError("protocol/unknown-method", "this host does not support queue updates");
         try {
+            authorize?.();
             const value = await controller.updateQueue({ sessionId: args.sessionId, itemId: args.itemId, action: args.action });
             // A queue mutation changes what the session list should show (a queued
             // turn may have been cancelled), but it does not change chat history, so
             // only the list cache is retired.
             this.invalidateList(args.sessionId);
-            return value.accepted === true ? { accepted: true } : { accepted: true };
+            authorize?.();
+            if (authorize && value?.accepted !== true)
+                throw new BridgeError("operation/unknown");
+            return { accepted: true };
         }
         catch (error) {
             throw mapUpstreamError(error);
         }
     }
     /** Prompt with bridge-side in-flight coalescing keyed by (sessionId, requestId). */
-    async prompt(args) {
-        const key = args.sessionId + "\u0000" + args.requestId;
+    async prompt(args, authorize) {
+        authorize?.();
+        const key = (authorize ? "guarded\u0000" : "") + args.sessionId + "\u0000" + args.requestId;
         const hashMaterial = args.contentHashMaterial === undefined ? promptHashMaterial(args.content) : args.contentHashMaterial;
         const contentHash = JSON.stringify({ mode: args.mode, content: hashMaterial, clientTimeZone: args.clientTimeZone ?? null });
         const recent = this.recentPrompts.get(key);
@@ -946,9 +1151,13 @@ export class SessionService {
         if (existing !== undefined) {
             if (existing.contentHash !== contentHash)
                 throw new BridgeError("session/request-id-conflict");
-            await existing.promise;
+            const value = await existing.promise;
+            authorize?.();
+            if (authorize && value?.accepted !== true)
+                throw new BridgeError("operation/unknown");
             return { accepted: true, duplicate: true };
         }
+        authorize?.();
         const promise = this.controller.prompt({
             requestId: args.requestId,
             sessionId: args.sessionId,
@@ -960,7 +1169,9 @@ export class SessionService {
         try {
             const value = await promise;
             this.invalidateList(args.sessionId);
-            void value;
+            authorize?.();
+            if (authorize && value?.accepted !== true)
+                throw new BridgeError("operation/unknown");
             // Keep a short accepted-idempotency window so a retry with different
             // content cannot slip past DSH's accepted-message dedupe by requestId.
             this.recentPrompts.set(key, { contentHash, expiresAt: Date.now() + 60_000 });
@@ -979,10 +1190,13 @@ export class SessionService {
                 this.inFlightPrompts.delete(key);
         }
     }
-    async cancel(args) {
+    async cancel(args, authorize) {
         try {
+            authorize?.();
             const value = this.controller.cancel({ sessionId: args.sessionId });
-            return value.accepted === true ? { accepted: true } : { accepted: true };
+            if (authorize && value?.accepted !== true)
+                throw new BridgeError("operation/unknown");
+            return { accepted: true };
         }
         catch (error) {
             throw mapUpstreamError(error);
@@ -1000,14 +1214,15 @@ export class SessionService {
         }
     }
     /** Open a follow stream; resolves with the opening snapshot and then pumps frames. */
-    async subscribe(conn, args) {
+    async subscribe(conn, args, authorize) {
+        authorize?.();
         if (this.lifetime.signal.aborted)
             throw new BridgeError("interaction/unavailable", "bridge is stopping");
         const abort = new AbortController();
         const signal = AbortSignal.any([abort.signal, this.lifetime.signal, ...(conn.signal ? [conn.signal] : [])]);
         // Connection cleanup must see follows that are still awaiting their opening
         // snapshot, before a public subscription id exists.
-        this.openingFollows.set(abort, conn.id);
+        this.openingFollows.set(abort, { connectionId: conn.id, sessionId: args.sessionId });
         const request = {
             address: { kind: "session", sessionId: args.sessionId },
             assistantStream: args.assistantStream !== false,
@@ -1031,6 +1246,7 @@ export class SessionService {
             if (signal.aborted)
                 throw new BridgeError("interaction/unavailable", "follow is no longer active");
             const first = await withTimeout(iterator.next(), this.timeoutMs, "session/subscribe snapshot");
+            authorize?.();
             if (this.lifetime.signal.aborted)
                 throw new BridgeError("interaction/unavailable", "bridge is stopping");
             if (signal.aborted)
@@ -1055,7 +1271,10 @@ export class SessionService {
             // an unfittable `res` frame would abort the connection (4006) instead of
             // failing one call, so degrade the window here (see fitSnapshotToBudget).
             const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
-            const subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator };
+            authorize?.();
+            if (signal.aborted)
+                throw new BridgeError("interaction/unavailable", "follow is no longer active");
+            const subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator, authorize };
             this.subscriptions.set(subId, subscription);
             registered = true;
             // The opening res frame must reach the phone before any event/assistant frame.
@@ -1075,11 +1294,23 @@ export class SessionService {
             }
         }
     }
+    canPublish(subscription) {
+        if (subscription.abort.signal.aborted || subscription.conn.signal?.aborted || this.lifetime.signal.aborted)
+            return false;
+        try {
+            subscription.authorize?.();
+            return true;
+        }
+        catch {
+            subscription.abort.abort();
+            return false;
+        }
+    }
     async pump(subscription) {
         try {
-            while (!subscription.abort.signal.aborted) {
+            while (this.canPublish(subscription)) {
                 const next = await subscription.iterator.next();
-                if (subscription.abort.signal.aborted || this.lifetime.signal.aborted)
+                if (!this.canPublish(subscription))
                     break;
                 if (next.done === true) {
                     this.sendSubEnd(subscription, "unsubscribed");
@@ -1102,6 +1333,8 @@ export class SessionService {
                         this.invalidateList(subscription.sessionId);
                     this.options.onSessionEvent?.(subscription.sessionId, event);
                     const eventFrame = this.fitEventFrame(subscription, event);
+                    if (!this.canPublish(subscription))
+                        break;
                     if (!subscription.conn.send(eventFrame)) {
                         subscription.abort.abort();
                         break;
@@ -1113,6 +1346,8 @@ export class SessionService {
                         sessionId: subscription.sessionId,
                         frame: frame.frame,
                     });
+                    if (!this.canPublish(subscription))
+                        break;
                     if (!subscription.conn.send(assistantFrame)) {
                         subscription.abort.abort();
                         break;
@@ -1121,7 +1356,7 @@ export class SessionService {
             }
         }
         catch (error) {
-            if (!subscription.abort.signal.aborted) {
+            if (this.canPublish(subscription)) {
                 const wire = toWireError(mapUpstreamError(error));
                 subscription.conn.send(makeSubEnd({ subId: subscription.subId, reason: "error", message: wire.message }));
             }
@@ -1175,7 +1410,7 @@ export class SessionService {
     }
     unsubscribe(connId, subId) {
         const subscription = this.subscriptions.get(subId);
-        if (subscription === undefined || subscription.conn.id !== connId)
+        if (subscription === undefined || subscription.conn.id !== connId || !this.canPublish(subscription))
             throw new BridgeError("stream/unknown-subscription");
         subscription.abort.abort();
         this.subscriptions.delete(subId);
@@ -1248,17 +1483,33 @@ export class SessionService {
         }
     }
     closeConnection(connId) {
-        for (const [abort, id] of [...this.openingFollows]) {
-            if (id !== connId)
+        this.retireConnectionSessions(connId);
+    }
+    retireSession(connId, sessionId) {
+        this.retireConnectionSessions(connId, sessionId);
+    }
+    retireConnectionSessions(connId, sessionId) {
+        for (const [abort, opening] of this.openingFollows) {
+            if (opening.connectionId !== connId || (sessionId !== undefined && opening.sessionId !== sessionId))
                 continue;
             abort.abort();
             this.openingFollows.delete(abort);
         }
-        for (const subscription of [...this.subscriptions.values()]) {
-            if (subscription.conn.id !== connId)
+        for (const subscription of this.subscriptions.values()) {
+            if (subscription.conn.id !== connId || (sessionId !== undefined && subscription.sessionId !== sessionId))
                 continue;
             subscription.abort.abort();
             this.subscriptions.delete(subscription.subId);
+        }
+        for (const [key, snapshot] of this.listSnapshots) {
+            if ((snapshot.connectionId ?? snapshot.scopeKey) !== connId)
+                continue;
+            if (sessionId === undefined || snapshot.items.some((item) => item.sessionId === sessionId))
+                this.listSnapshots.delete(key);
+        }
+        for (const [cursor, continuation] of this.searchContinuations) {
+            if ((continuation.connectionId ?? continuation.scopeKey) === connId)
+                this.searchContinuations.delete(cursor);
         }
     }
     /** Abort both phone subscriptions and internal settlement watches on unload. */
@@ -1267,6 +1518,7 @@ export class SessionService {
         for (const abort of this.openingFollows.keys())
             abort.abort();
         this.openingFollows.clear();
+        this.searchContinuations.clear();
         for (const subscription of this.subscriptions.values())
             subscription.abort.abort();
         this.subscriptions.clear();

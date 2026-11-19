@@ -4,13 +4,31 @@
  * TurnEndReasonMap): restored seeds do not publish; only committed live appends
  * enter here. No session scan/follow or Agent activation is needed.
  */
-import { CAP_NOTIFICATION_SUBSCRIBE, type HostNotificationEvent, type NotificationCursor, type NotificationOutcome, type NotificationSubscribeArgs, type NotificationSubscribeValue } from "@dsh-mobile/protocol";
+import { randomBytes } from "node:crypto";
+import { BridgeError, CAP_NOTIFICATION_SUBSCRIBE, type HostNotificationEvent, type NotificationCursor, type NotificationOutcome, type NotificationSubscribeArgs, type NotificationSubscribeValue } from "@dsh-mobile/protocol";
 import type { MobileSink } from "./sessions.ts";
 
 interface NotificationSink extends MobileSink { readonly negotiatedCapabilities?: readonly string[] }
+export interface ScopedNotificationRecipient {
+  key: string;
+  accountId: string;
+  /** Current recipient grant generation, valid even between socket connections. */
+  sessionVersion(sessionId: string): string | null;
+}
+interface ScopedReplay {
+  boot: string;
+  sequence: number;
+  floor: number;
+  ring: { event: HostNotificationEvent; sessionVersion: string }[];
+  recipient?: ScopedNotificationRecipient;
+  connections: Map<string, NotificationSink>;
+}
 interface Options {
   hostBootId: string;
   authorize(connection: NotificationSink): boolean;
+  isScoped?(connection: NotificationSink): boolean;
+  authorizeSession?(connection: NotificationSink, sessionId: string): boolean;
+  scopedRecipient?(connection: NotificationSink): ScopedNotificationRecipient | undefined;
   workspaceIdForSession?(id: string): string | undefined;
   capacity?: number;
 }
@@ -29,6 +47,8 @@ export class NotificationService {
   private sequence = 0;
   private readonly ring: HostNotificationEvent[] = [];
   private readonly subscribers = new Map<string, NotificationSink>();
+  private readonly scopedConnections = new Map<string, ScopedReplay>();
+  private readonly scopedRecipients = new Map<string, ScopedReplay>();
   private readonly seen = new WeakMap<object, number>();
   private stopped = false;
   private readonly capacity: number;
@@ -38,7 +58,41 @@ export class NotificationService {
     this.capacity = Math.max(1, Math.min(256, options.capacity ?? 256));
   }
   private cursor(): NotificationCursor { return { hostBootId: this.options.hostBootId, seq: this.sequence }; }
+  private usesScopedNotifications(connection: NotificationSink): boolean {
+    return this.options.isScoped?.(connection) ?? this.options.authorizeSession !== undefined;
+  }
+  private mayRead(connection: NotificationSink, sessionId: string): boolean {
+    try { return this.options.authorizeSession?.(connection, sessionId) === true; }
+    catch { return false; }
+  }
+  private sessionVersion(state: ScopedReplay, sessionId: string): string | null {
+    try {
+      if (state.recipient) return state.recipient.sessionVersion(sessionId);
+      const connection = state.connections.values().next().value;
+      return connection && this.mayRead(connection, sessionId) ? "connection" : null;
+    } catch { return null; }
+  }
+  private subscribeScoped(connection: NotificationSink, args: NotificationSubscribeArgs): NotificationSubscribeValue {
+    if (this.stopped || !this.options.authorize(connection)) throw new BridgeError("protocol/not-authenticated");
+    const recipient = this.options.scopedRecipient?.(connection);
+    if (this.options.scopedRecipient && !recipient) throw new BridgeError("protocol/not-authenticated");
+    let state = recipient ? this.scopedRecipients.get(recipient.key) : this.scopedConnections.get(connection.id);
+    if (this.scopedConnections.get(connection.id) !== state) this.unsubscribe(connection.id);
+    if (!state) {
+      state = { boot: randomBytes(24).toString("base64url"), sequence: 0, floor: 0, ring: [], connections: new Map() };
+      if (recipient) this.scopedRecipients.set(recipient.key, state);
+    }
+    if (recipient) state.recipient = recipient;
+    state.connections.set(connection.id, connection);
+    this.scopedConnections.set(connection.id, state);
+    state.ring = state.ring.filter(({ event, sessionVersion }) => this.sessionVersion(state, event.sessionId) === sessionVersion);
+    const cursor = { hostBootId: state.boot, seq: state.sequence }, prior = args.cursor;
+    const reset = prior === undefined || prior.hostBootId !== state.boot || prior.seq > state.sequence || prior.seq < state.floor;
+    const events = reset ? [] : state.ring.flatMap(({ event }) => event.cursor.seq > prior!.seq && this.mayRead(connection, event.sessionId) ? [event] : []);
+    return { cursor, events, reset };
+  }
   subscribe(connection: NotificationSink, args: NotificationSubscribeArgs): NotificationSubscribeValue {
+    if (this.usesScopedNotifications(connection)) return this.subscribeScoped(connection, args);
     const current = this.cursor(), prior = args.cursor;
     const earliest = this.ring[0]?.cursor.seq ?? current.seq + 1;
     const reset = prior === undefined || prior.hostBootId !== current.hostBootId || prior.seq > current.seq || prior.seq < earliest - 1;
@@ -46,8 +100,48 @@ export class NotificationService {
     this.subscribers.set(connection.id, connection);
     return { cursor: current, events, reset };
   }
-  unsubscribe(id: string): void { this.subscribers.delete(id); }
-  dispose(): void { this.stopped = true; this.subscribers.clear(); this.ring.length = 0; }
+  unsubscribe(id: string, forgetReplay = false): void {
+    this.subscribers.delete(id);
+    const state = this.scopedConnections.get(id);
+    this.scopedConnections.delete(id);
+    if (!state) return;
+    state.connections.delete(id);
+    if (forgetReplay && state.recipient && state.connections.size === 0) this.scopedRecipients.delete(state.recipient.key);
+  }
+  private removeFromReplay(state: ScopedReplay, sessionId: string): void {
+    state.ring = state.ring.filter(({ event }) => event.sessionId !== sessionId);
+  }
+  retireSession(connectionId: string, sessionId: string): void {
+    const state = this.scopedConnections.get(connectionId);
+    if (state) this.removeFromReplay(state, sessionId);
+  }
+  retireRecipientSession(accountId: string, sessionId: string): void {
+    for (const state of this.scopedRecipients.values()) {
+      if (state.recipient?.accountId === accountId) this.removeFromReplay(state, sessionId);
+    }
+  }
+  dispose(): void {
+    this.stopped = true;
+    this.subscribers.clear();
+    this.scopedConnections.clear();
+    this.scopedRecipients.clear();
+    this.ring.length = 0;
+  }
+  private publishScoped(state: ScopedReplay, notification: HostNotificationEvent): void {
+    const version = this.sessionVersion(state, notification.sessionId);
+    if (version === null) return;
+    const cursor = { hostBootId: state.boot, seq: ++state.sequence };
+    const event = { ...notification, id: state.boot + ":" + cursor.seq, cursor };
+    state.ring.push({ event, sessionVersion: version });
+    if (state.ring.length > this.capacity) state.floor = state.ring.shift()!.event.cursor.seq;
+    for (const connection of state.connections.values()) {
+      if (!connection.negotiatedCapabilities?.includes(CAP_NOTIFICATION_SUBSCRIBE) || !this.options.authorize(connection)) {
+        this.unsubscribe(connection.id);
+        continue;
+      }
+      if (this.mayRead(connection, notification.sessionId) && !connection.send({ t: "notification/event", event })) this.unsubscribe(connection.id);
+    }
+  }
   onSessionEvent(input: unknown, raw: unknown): void {
     if (this.stopped) return;
     const session = row(input), event = row(raw), header = row(session?.header);
@@ -72,10 +166,14 @@ export class NotificationService {
     if (this.ring.length > this.capacity) this.ring.shift();
     for (const connection of this.subscribers.values()) {
       if (!connection.negotiatedCapabilities?.includes(CAP_NOTIFICATION_SUBSCRIBE) || !this.options.authorize(connection)) {
-        this.subscribers.delete(connection.id);
+        this.unsubscribe(connection.id);
         continue;
       }
-      if (!connection.send({ t: "notification/event", event: notification })) this.subscribers.delete(connection.id);
+      if (!connection.send({ t: "notification/event", event: notification })) this.unsubscribe(connection.id);
     }
+    for (const state of new Set(this.scopedConnections.values())) {
+      if (!state.recipient) this.publishScoped(state, notification);
+    }
+    for (const state of this.scopedRecipients.values()) this.publishScoped(state, notification);
   }
 }

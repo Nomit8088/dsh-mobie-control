@@ -223,7 +223,7 @@ export function verifyPlatformProof(value: unknown, context: PlatformProofVerify
     if (!context.verify(b64urlDecode(context.publicKey), platformSigningBytes(signed), b64urlDecode(signed.signature))) return { ok: false, error: 'auth/invalid' };
   } catch { return { ok: false, error: 'auth/invalid' }; }
   if (signed.purpose !== 'app-proof' && signed.purpose !== 'host-proof') return { ok: false, error: 'auth/purpose' };
-  const hostPurpose = ['host-register', 'host-control', 'host-control-ack'].includes(signed.payload.challenge.purpose);
+  const hostPurpose = ['host-register', 'host-control', 'host-control-ack', 'session-share'].includes(signed.payload.challenge.purpose);
   if ((signed.purpose === 'app-proof' && hostPurpose) || (signed.purpose === 'host-proof' && !hostPurpose && signed.payload.challenge.purpose !== 'business-handshake')) return { ok: false, error: 'auth/purpose' };
   if (signed.payload.keyFingerprint !== context.keyFingerprint || platformCanonicalJson(signed.payload.challenge) !== platformCanonicalJson(challenge)) return { ok: false, error: 'auth/invalid' };
   if (context.consumedChallengeIds.includes(challenge.challengeId)) return { ok: false, error: 'auth/replay' };

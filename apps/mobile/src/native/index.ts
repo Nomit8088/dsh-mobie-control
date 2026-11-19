@@ -675,19 +675,43 @@ export function createNativePlatformNotificationBridge(): PlatformNotificationNa
         recordId: record.recordId,
         scopeKey: record.scopeKey,
         kind: record.kind,
+        ...(record.sessionId === undefined ? {} : { sessionId: record.sessionId }),
         actionIds: record.actionIds,
         createdAt: record.createdAt,
         ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
       }));
     },
-    async record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void> {
-      await nativeModule.platformNotificationsRecord(toNativePlatformScope(scope), toNativePlatformFence(fence), {
+    bindScope(scope, fence) {
+      return nativeModule.platformNotificationsBindScope(toNativePlatformScope(scope), toNativePlatformFence(fence));
+    },
+    async unbindScope(scope, fence) {
+      await nativeModule.platformNotificationsUnbindScope(toNativePlatformScope(scope), toNativePlatformFence(fence));
+    },
+    async retireSession(scope, fence, sessionId) {
+      const retired = await nativeModule.platformNotificationsRetireSession(toNativePlatformScope(scope), toNativePlatformFence(fence), sessionId);
+      if (!retired) throw new Error("Native session notification retirement failed");
+    },
+    async record(record, scope, fence, alert) {
+      const nativeScope = toNativePlatformScope(scope);
+      const nativeFence = toNativePlatformFence(fence);
+      if (alert && record.sessionId !== undefined) {
+        const shown = await nativeModule.showNotification({
+          id: record.recordId, title: "Cetus", body: "会话运行有更新，打开应用查看", conceal: true,
+          kind: record.kind, hostId: scope.hostId, bindingId: scope.bindingId, sessionId: record.sessionId,
+          scope: nativeScope, fence: nativeFence, ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
+          ...(record.accessRevision === undefined ? {} : { accessRevision: record.accessRevision }),
+        }).then(() => true, () => false);
+        if (shown) return; // Native show already recorded the shell-only action.
+      }
+      const recorded = await nativeModule.platformNotificationsRecord(nativeScope, nativeFence, {
         recordId: record.recordId,
         kind: record.kind,
+        ...(record.sessionId === undefined ? {} : { sessionId: record.sessionId }),
         actionIds: [...record.actionIds],
         createdAt: record.createdAt,
         ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
       });
+      if (!recorded) throw new Error("Native notification record refused");
     },
     async markRetired(scopeKey: string, categories: readonly string[]): Promise<void> {
       const result = await nativeModule.platformNotificationsRetireScope(

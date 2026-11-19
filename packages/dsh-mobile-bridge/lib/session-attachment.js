@@ -45,7 +45,7 @@ export class SessionAttachmentService {
             throw new BridgeError("session/attachment-unavailable");
         if (this.pending.size >= LIMITS.maxInFlight)
             throw new BridgeError("session/attachment-busy");
-        const operation = { connectionId: ctx.connectionId, cancelled: false };
+        const operation = { connectionId: ctx.connectionId, sessionId: args.sessionId, cancelled: false };
         this.pending.add(operation);
         const current = () => {
             ctx.authorize();
@@ -84,7 +84,7 @@ export class SessionAttachmentService {
                 if (data.length !== ref.bytes || data.toString("base64") !== loaded.data ||
                     createHash("sha256").update(data).digest("hex") !== args.attachmentId.slice(7))
                     throw new BridgeError("session/attachment-invalid");
-                image = { connectionId: ctx.connectionId, data, attachmentId: args.attachmentId, mediaType: ref.mediaType,
+                image = { connectionId: ctx.connectionId, sessionId: args.sessionId, data, attachmentId: args.attachmentId, mediaType: ref.mediaType,
                     width: ref.width, height: ref.height, expiresAt: this.now() + LIMITS.cacheTtlMs };
                 current();
                 this.publish(key, image);
@@ -124,6 +124,14 @@ export class SessionAttachmentService {
                 this.cache.delete(key);
         for (const item of this.pending)
             if (item.connectionId === connectionId)
+                item.cancelled = true;
+    }
+    retireSession(connectionId, sessionId) {
+        for (const [key, value] of this.cache)
+            if (value.connectionId === connectionId && value.sessionId === sessionId)
+                this.cache.delete(key);
+        for (const item of this.pending)
+            if (item.connectionId === connectionId && item.sessionId === sessionId)
                 item.cancelled = true;
     }
     dispose() {

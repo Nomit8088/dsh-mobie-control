@@ -4,26 +4,46 @@ import {
   b64urlEncode,
   base64Decode,
   base64Encode,
+  CAP_PLATFORM_SESSION_ACCESS,
+  DEFAULT_LIMITS,
   checkPlatformTime,
+  isPlatformShareTargetList,
   fromUtf8,
+  parseNotificationEventFrame,
+  parseNotificationSubscribeArgs,
+  parseSessionAccessRevokedFrame,
+  parseSessionAccessView,
   PLATFORM_BUSINESS_PATH,
   platformBindingIdFromDigest,
   platformBindingIdInput,
   toHex,
   utf8,
   type AccountContextV2,
+  type DeliverableTarget,
+  type FileListItem,
+  type MethodArgsMap,
+  type NotificationCursor,
+  type PendingItem,
   type PlatformBusinessBinding,
+  type QuestionItem,
+  type SessionAccessView,
   type SessionPage,
+  type SessionRecord,
 } from "@dsh-mobile/protocol";
 import type { PlatformAccountClient, PlatformAccountFailure } from "../agent/platform-account.ts";
 import { platformEd25519Verify } from "../agent/platform-verify.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
+import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import type { PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
+import type { PlatformNotificationRuntime } from "../native/platform-notification-runtime.ts";
+import { readPreviewBytes } from "../preview/derived-reader.ts";
+import { previewMode, renderByteLimit } from "../preview/model.ts";
+import { downloadDeliverable } from "../preview/reader.ts";
 import { businessRecord, PlatformBusinessRpc, PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { connectPlatformBusiness } from "../transport/platform-business.ts";
-import { createPlatformScope, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
+import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
 
 export interface PlatformBindingSubject {
   readonly platformId: string;
@@ -48,6 +68,17 @@ export interface PlatformBusinessState {
   readonly sessions: readonly PlatformBusinessSession[] | null;
   readonly sessionId: string | null;
   readonly history: SessionPage | null;
+  readonly following: boolean;
+  readonly mode: AccountContextV2["mode"] | null;
+  readonly canCreate: boolean;
+  readonly canFork: boolean;
+  readonly caps: readonly string[];
+  readonly access: SessionAccessView | null;
+  readonly pending: readonly PendingItem[];
+  readonly files: readonly FileListItem[] | null;
+  readonly preview: { name: string; text: string } | null;
+  readonly fileBytes: { name: string; bytes: Uint8Array; mode: "download" | "pdf"; missingFonts?: readonly string[] } | null;
+  readonly accessLost: boolean;
 }
 
 export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailure | {
@@ -62,6 +93,7 @@ interface Options {
   platformOrigin: string;
   crypto: DeviceCrypto;
   transport: PinnedTransport;
+  notifications?: PlatformNotificationRuntime;
 }
 
 interface Active {
@@ -71,10 +103,59 @@ interface Active {
   readonly rpc: PlatformBusinessRpc;
   readonly isCurrent: () => boolean;
   readonly timer: ReturnType<typeof setTimeout>;
+  readonly retiredSessions: Set<string>;
+  nativeNotificationsReady: boolean;
+  pendingSync?: Promise<void>;
+  pendingChanges?: Map<string, PendingItem | null>;
+  readonly notificationScopeKey: string;
+  notificationSync?: Promise<void>;
+  notificationCursor?: NotificationCursor;
+  follow?: { subId: string; sessionId: string; cursor: number };
+  followAttempt?: Promise<void>;
+  followOpening?: { sessionId: string; events: Record<string, unknown>[] };
 }
 
-const emptyState: PlatformBusinessState = { active: null, sessions: null, sessionId: null, history: null };
+const emptySelection = { sessionId: null, history: null, following: false, access: null, files: null, preview: null, fileBytes: null, accessLost: false };
+
+function isSessionRecord(value: unknown): value is SessionRecord {
+  const record = businessRecord(value);
+  const event = businessRecord(record?.event);
+  return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq) && Number.isSafeInteger(event.time);
+}
+const emptyState: PlatformBusinessState = {
+  ...emptySelection, active: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [],
+};
 const unavailable = () => new PlatformBusinessRpcError("authority/unavailable");
+const lostSession = () => new PlatformBusinessRpcError("resource/not-found");
+const denied = () => new PlatformBusinessRpcError("permission/denied");
+const badFrame = () => new PlatformBusinessRpcError("protocol/bad-frame");
+
+const pendingKey = (item: Pick<PendingItem, "kind" | "pendingId">) => `${item.kind}:${item.pendingId}`;
+
+function isQuestion(value: unknown): value is QuestionItem {
+  const row = businessRecord(value);
+  return !!row && typeof row.id === "string" && row.id.length > 0 && typeof row.question === "string"
+    && [row.detail, row.header].every((text) => text === undefined || typeof text === "string")
+    && [row.multiSelect, row.allowCustom].every((flag) => flag === undefined || typeof flag === "boolean")
+    && (row.options === undefined || (Array.isArray(row.options) && row.options.every((value) => {
+      const option = businessRecord(value);
+      return !!option && typeof option.label === "string" && (option.description === undefined || typeof option.description === "string");
+    })));
+}
+
+function parsePending(value: unknown): PendingItem | null {
+  const row = businessRecord(value);
+  if (!row || typeof row.sessionId !== "string" || !row.sessionId || typeof row.pendingId !== "string" || !row.pendingId
+    || typeof row.agentId !== "string" || typeof row.answerable !== "boolean" || !Number.isSafeInteger(row.createdAt)
+    || (row.expiresAt !== undefined && !Number.isSafeInteger(row.expiresAt))) return null;
+  if (row.kind === "approval" && typeof row.toolName === "string" && [row.callId, row.commandText, row.diffText, row.reason, row.displayReason].every((text) => text === undefined || typeof text === "string")) {
+    return row as unknown as PendingItem;
+  }
+  if (row.kind === "question" && typeof row.callId === "string" && (row.phase === "open" || row.phase === "continued")
+    && (row.answerPath === "waterfall" || row.answerPath === "answer") && Array.isArray(row.questions) && row.questions.length > 0
+    && row.questions.every(isQuestion)) return row as unknown as PendingItem;
+  return null;
+}
 
 function validateBinding(value: VerifiedPlatformBinding, subject: PlatformBindingSubject, now: number): VerifiedPlatformBinding {
   const keys = Object.keys(subject) as (keyof PlatformBindingSubject)[];
@@ -106,6 +187,8 @@ export class PlatformBusinessStore {
   private listeners = new Set<() => void>();
   private listGeneration = 0;
   private historyGeneration = 0;
+  private currentFile: AbortController | null = null;
+  private notificationCheckpoint: { key: string; cursor: NotificationCursor } | null = null;
 
   private readonly options: Options;
 
@@ -126,6 +209,7 @@ export class PlatformBusinessStore {
   }
 
   disconnect(): void {
+    this.resetFile();
     const attempt = this.attempt;
     const active = this.active;
     this.attempt = null;
@@ -133,13 +217,15 @@ export class PlatformBusinessStore {
     if (active !== null) {
       clearTimeout(active.timer);
       active.rpc.close();
+      void this.options.notifications?.unbindScope(active.identity, active.identity).catch(() => {});
     }
     attempt?.abort();
     if (active?.controller !== attempt) active?.controller.abort();
     if (this.state !== emptyState) this.publish(emptyState);
   }
 
-  async connect(input: { hostId: string; registrationId: string; signal?: AbortSignal }): Promise<PlatformBusinessConnectResult> {
+  async connect(input: { hostId: string; registrationId: string; signal?: AbortSignal },
+    expected?: { scope: PlatformScope; isCurrent: () => boolean }): Promise<PlatformBusinessConnectResult> {
     this.disconnect();
     const { account } = this.options;
     const session = account.getSession();
@@ -156,6 +242,7 @@ export class PlatformBusinessStore {
       deviceId: session.deviceId, deviceKeyFingerprint: session.deviceKeyFingerprint });
     const isCurrent = () => !controller.signal.aborted
       && (this.attempt === controller || this.active?.controller === controller)
+      && (this.active?.controller === controller || (expected?.isCurrent() ?? true))
       && platformGenerationMatches(generation, account.currentGeneration())
       && account.getSession()?.loginSessionId === session.loginSessionId
       && account.getSession()?.accountId === subject.accountId
@@ -214,6 +301,7 @@ export class PlatformBusinessStore {
       const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
       if (!authorized()) return failed;
       const scope = createPlatformScope(accepted.context.scope);
+      if (expected && !platformScopeMatches(scope, expected.scope)) return failed;
       const committed = await account.acceptScope(scope, { generation, lease: accepted.lease, signal: controller.signal });
       if (!committed.ok) return committed;
       if (!authorized()) return failed;
@@ -224,9 +312,18 @@ export class PlatformBusinessStore {
       };
       if (!currentScope()) return failed;
       const timer = setTimeout(closed, Math.max(0, expiresAt - account.sampleTrustedTime().now));
+      const notificationScopeKey = JSON.stringify([platformScopeKey(scope), session.loginSessionId, subject.deviceKeyFingerprint]);
+      const checkpoint = this.notificationCheckpoint;
+      const notificationCursor = checkpoint?.key === notificationScopeKey ? checkpoint.cursor : undefined;
+      if (notificationCursor === undefined) this.notificationCheckpoint = null;
       this.active = { controller, identity, context: accepted.context, isCurrent: currentScope, timer,
-        rpc: new PlatformBusinessRpc(accepted.socket, currentScope) };
-      this.publish({ ...emptyState, active: identity });
+        retiredSessions: new Set(), nativeNotificationsReady: false, notificationScopeKey, notificationCursor,
+        rpc: new PlatformBusinessRpc(accepted.socket, currentScope, (frame) => {
+          const active = this.active;
+          if (active?.controller === controller) this.receivePush(active, frame);
+        }) };
+      this.publish({ ...emptyState, active: identity, mode: accepted.context.mode,
+        canCreate: accepted.context.actions.includes("session.create"), canFork: accepted.context.actions.includes("session.fork") });
       return { ok: true };
     } catch {
       return failed;
@@ -253,36 +350,382 @@ export class PlatformBusinessStore {
     return active;
   }
 
+  private hasSession(active: Active, sessionId: string): boolean {
+    return this.active === active && active.isCurrent() && !active.retiredSessions.has(sessionId)
+      && this.state.sessions?.some((session) => session.sessionId === sessionId) === true;
+  }
+
+  private selection(active: Active, sessionId: string, select = true) {
+    const generation = this.historyGeneration;
+    const isCurrent = () => this.hasSession(active, sessionId)
+      && (!select || (this.state.sessionId === sessionId && this.historyGeneration === generation));
+    const check = () => {
+      this.requireActive(active);
+      if (!isCurrent()) throw lostSession();
+    };
+    check();
+    return {
+      check,
+      request: { sessionId, isCurrent },
+      settle: async <T>(result: Promise<T>, sessionScopedNotFound = false) => {
+        try {
+          return await result;
+        } catch (error) {
+          if (sessionScopedNotFound && error instanceof PlatformBusinessRpcError && error.code === "resource/not-found"
+            && isCurrent()) this.retireSession(active, sessionId);
+          throw error;
+        }
+      },
+    };
+  }
+
+  private retireSession(active: Active, sessionId: string): void {
+    if (this.active !== active || active.retiredSessions.has(sessionId)) return;
+    active.retiredSessions.add(sessionId);
+    active.rpc.retireSession(sessionId);
+    const selected = this.state.sessionId === sessionId;
+    if (selected) {
+      ++this.historyGeneration;
+      this.resetFile();
+      this.dropFollow(active);
+    }
+    this.publish({ ...this.state, ...(selected ? { ...emptySelection, accessLost: true } : {}),
+      sessions: this.state.sessions?.filter((session) => session.sessionId !== sessionId) ?? null,
+      pending: this.state.pending.filter((item) => item.sessionId !== sessionId) });
+    if (this.options.notifications) {
+      void this.options.notifications.retireSession(active.identity, active.identity, sessionId).catch(() => {
+        // The in-memory scope is already fenced. Stop producing native actions if persistence failed.
+        active.nativeNotificationsReady = false;
+      });
+    }
+  }
+
+  private receivePush(active: Active, frame: Record<string, unknown>): void {
+    if (!active.isCurrent()) return;
+    const revoke = parseSessionAccessRevokedFrame(frame);
+    if (revoke !== null) {
+      this.retireSession(active, revoke.sessionId);
+      return;
+    }
+    if (frame.t === "event" || frame.t === "sub_end") {
+      const follow = active.follow;
+      if (follow === undefined) {
+        const opening = active.followOpening;
+        if (opening && this.state.sessionId === opening.sessionId && this.hasSession(active, opening.sessionId)
+          && (frame.t === "sub_end" || frame.sessionId === opening.sessionId) && opening.events.length < 64) opening.events.push(frame);
+        return;
+      }
+      if (frame.subId !== follow.subId || this.state.sessionId !== follow.sessionId || !this.hasSession(active, follow.sessionId)) return;
+      if (frame.t === "sub_end") {
+        active.follow = undefined;
+        this.publish({ ...this.state, following: false });
+      } else {
+        const record = { type: "event", event: frame.event, ...(frame.truncated === true ? { truncated: true } : {}) };
+        if (frame.sessionId !== follow.sessionId || !isSessionRecord(record) || frame.seq !== record.event.seq || record.event.seq <= follow.cursor) return;
+        const records = [...(this.state.history?.records ?? []), record];
+        follow.cursor = record.event.seq;
+        this.publish({ ...this.state, history: { records: records.slice(-500), hasMore: records.length > 500 || this.state.history?.hasMore === true } });
+      }
+      return;
+    }
+    if (frame.t === "approval/request" || frame.t === "question/request") {
+      const pending = parsePending({ ...frame, kind: frame.t === "approval/request" ? "approval" : "question" });
+      if (pending !== null && this.hasSession(active, pending.sessionId)) this.updatePending(active, pendingKey(pending), pending);
+      return;
+    }
+    if (frame.t === "interaction/closed" && (frame.kind === "approval" || frame.kind === "question") && typeof frame.pendingId === "string") {
+      this.updatePending(active, pendingKey({ kind: frame.kind, pendingId: frame.pendingId }), null);
+      return;
+    }
+    if (frame.t === "notification/event" && this.state.caps.includes("notification/subscribe")) this.recordNotification(active, frame);
+  }
+
+  private updatePending(active: Active, key: string, item: PendingItem | null): void {
+    active.pendingChanges?.set(key, item);
+    const pending = this.state.pending.filter((row) => pendingKey(row) !== key);
+    if (item !== null) pending.push(item);
+    if (item !== null || pending.length !== this.state.pending.length) this.publish({ ...this.state, pending });
+  }
+
+  private advanceNotificationCursor(active: Active, cursor: NotificationCursor): boolean {
+    const old = active.notificationCursor;
+    if (old?.hostBootId === cursor.hostBootId && old.seq >= cursor.seq) return false;
+    active.notificationCursor = cursor;
+    this.notificationCheckpoint = { key: active.notificationScopeKey, cursor };
+    return true;
+  }
+
+  private recordNotification(active: Active, value: unknown, alert = true): void {
+    try {
+      const { event } = parseNotificationEventFrame(value);
+      if (!this.hasSession(active, event.sessionId) || !this.advanceNotificationCursor(active, event.cursor)) return;
+      if (active.nativeNotificationsReady && this.options.notifications) {
+        void this.saveNotification(active, event, alert).catch(() => {});
+      }
+    } catch { /* Ignore malformed notification events. */ }
+  }
+
+  private async saveNotification(active: Active, event: ReturnType<typeof parseNotificationEventFrame>["event"], alert: boolean): Promise<void> {
+    const guard = this.selection(active, event.sessionId, false);
+    let accessRevision: number | undefined;
+    if (alert && active.context.mode === "shared") {
+      if (!this.state.caps.includes(CAP_PLATFORM_SESSION_ACCESS)) alert = false;
+      else {
+        const result = await guard.settle(active.rpc.request("session/access/get", { sessionId: event.sessionId }, guard.request), true);
+        guard.check();
+        accessRevision = this.accessView(active, event.sessionId, result).accessRevision;
+      }
+    }
+    guard.check();
+    await this.options.notifications?.record({ recordId: event.id, kind: event.kind, sessionId: event.sessionId, accessRevision,
+      scopeKey: platformScopeKey(active.identity), actionIds: [], createdAt: Date.now(), expiresAt: Date.now() + 15 * 60_000,
+    }, active.identity, active.identity, alert);
+  }
+
+  async loadCapabilities(): Promise<void> {
+    const active = this.requireActive();
+    const info = businessRecord(await active.rpc.request("host/info", {}));
+    this.requireActive(active);
+    if (!Array.isArray(info?.caps) || !info.caps.every((cap) => typeof cap === "string")) throw badFrame();
+    this.publish({ ...this.state, caps: Array.from(new Set<string>(info.caps)) });
+  }
+
+  async subscribeNotifications(): Promise<void> {
+    const active = this.requireSessionRead();
+    const notifications = this.options.notifications;
+    if (!this.state.caps.includes("notification/subscribe") || !notifications) return;
+    if (active.notificationSync) return active.notificationSync;
+    active.notificationSync = (async () => {
+      active.nativeNotificationsReady = await notifications.bindScope(active.identity, active.identity);
+      this.requireActive(active);
+      if (!active.nativeNotificationsReady) return;
+      const cursor = active.notificationCursor;
+      const response = await active.rpc.request("notification/subscribe", cursor ? { cursor } : {});
+      this.requireActive(active);
+      if (!Array.isArray(response?.events)) throw badFrame();
+      const checkpoint = parseNotificationSubscribeArgs({ cursor: response.cursor }).cursor;
+      for (const event of response.events) {
+        if (checkpoint && (event?.cursor?.hostBootId !== checkpoint.hostBootId || event.cursor.seq > checkpoint.seq)) continue;
+        if (active.notificationCursor !== cursor && checkpoint && active.notificationCursor?.hostBootId !== checkpoint.hostBootId) continue;
+        this.recordNotification(active, { t: "notification/event", event }, false);
+      }
+      if (checkpoint && (!active.notificationCursor || active.notificationCursor.hostBootId === checkpoint.hostBootId
+        || active.notificationCursor === cursor)) this.advanceNotificationCursor(active, checkpoint);
+    })().finally(() => { active.notificationSync = undefined; });
+    return active.notificationSync;
+  }
+
   async listSessions(): Promise<void> {
     const active = this.requireSessionRead();
     const sequence = ++this.listGeneration;
     const response = businessRecord(await active.rpc.request("session/list", {}));
     this.requireActive(active);
-    if (!Array.isArray(response?.items)) throw new PlatformBusinessRpcError("protocol/bad-frame");
+    if (!Array.isArray(response?.items)) throw badFrame();
+    if (sequence !== this.listGeneration) return;
     const sessions = response.items.map((row: unknown): PlatformBusinessSession => {
       const item = businessRecord(row);
-      if (typeof item?.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) {
-        throw new PlatformBusinessRpcError("protocol/bad-frame");
-      }
+      if (typeof item?.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
       return { sessionId: item.sessionId, ...(typeof item.title === "string" ? { title: item.title } : {}) };
-    });
-    if (sequence !== this.listGeneration) return;
-    const keepSelection = this.state.sessionId !== null && sessions.some(({ sessionId }) => sessionId === this.state.sessionId);
-    this.publish({ ...this.state, sessions, ...(keepSelection ? {} : { sessionId: null, history: null }) });
+    }).filter(({ sessionId }) => !active.retiredSessions.has(sessionId));
+    const currentIds = new Set(sessions.map(({ sessionId }) => sessionId));
+    const selected = this.state.sessionId;
+    if (selected !== null && !currentIds.has(selected)) this.closeSelection();
+    this.publish({ ...this.state, sessions, pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)) });
   }
 
-  async openHistory(sessionId: string): Promise<void> {
-    const active = this.requireSessionRead();
-    if (!this.state.sessions?.some((session) => session.sessionId === sessionId)) throw unavailable();
-    const sequence = ++this.historyGeneration;
-    this.publish({ ...this.state, sessionId, history: null });
-    const result = await active.rpc.request("session/history", { sessionId, throughSeq: Number.MAX_SAFE_INTEGER, maxMessages: 40 });
-    this.requireActive(active);
-    if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every((record) =>
-      record?.type === "event" && typeof record.event?.type === "string" && Number.isSafeInteger(record.event.seq))) {
-      throw new PlatformBusinessRpcError("protocol/bad-frame");
+  private dropFollow(active: Active, subId = active.follow?.subId): void {
+    if (subId === active.follow?.subId) active.follow = undefined;
+    if (subId && this.active === active && active.isCurrent()) {
+      void active.rpc.request("session/unsubscribe", { subId }).catch(() => {});
     }
-    if (sequence === this.historyGeneration && this.state.sessionId === sessionId) this.publish({ ...this.state, history: result });
+  }
+
+  closeSelection(): void {
+    ++this.historyGeneration;
+    this.resetFile();
+    if (this.active) this.dropFollow(this.active);
+    this.publish({ ...this.state, ...emptySelection });
+  }
+
+  async openHistory(sessionId: string, isCurrent: () => boolean = () => true): Promise<void> {
+    const active = this.requireSessionRead();
+    if (!this.hasSession(active, sessionId)) throw lostSession();
+    ++this.historyGeneration;
+    this.resetFile();
+    this.dropFollow(active);
+    this.publish({ ...this.state, ...emptySelection, sessionId });
+    if (this.state.caps.includes("session/subscribe")) await this.followSession(isCurrent);
+    else await this.refreshHistory(isCurrent);
+  }
+
+  async followSession(isCurrent: () => boolean = () => true): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null) throw lostSession();
+    const guard = this.selection(active, sessionId);
+    const currentAttempt = active.followAttempt;
+    if (currentAttempt) {
+      try { await currentAttempt; } catch { /* The prior session may have closed. */ }
+      guard.check();
+      if (!isCurrent()) throw lostSession();
+      if (active.follow?.sessionId === sessionId) return;
+      return this.followSession(isCurrent);
+    }
+    this.dropFollow(active);
+    if (this.state.following) this.publish({ ...this.state, following: false });
+    const opening = { sessionId, events: [] as Record<string, unknown>[] };
+    active.followOpening = opening;
+    active.followAttempt = (async () => {
+      // An obsolete successful subscribe still needs to release its host subscription.
+      const response = await guard.settle(active.rpc.request("session/subscribe", { sessionId, assistantStream: false, maxMessages: 40 }), true);
+      const subId = typeof response?.subId === "string" && response.subId.length > 0 ? response.subId : undefined;
+      try {
+        guard.check();
+        if (!isCurrent()) throw lostSession();
+        const { snapshot } = response;
+        if (!subId || !snapshot || !Number.isSafeInteger(snapshot.cursor) || snapshot.cursor < 0
+          || typeof snapshot.hasMore !== "boolean" || !Array.isArray(snapshot.records)
+          || !snapshot.records.every((record) => isSessionRecord(record) && record.event.seq <= snapshot.cursor)) throw badFrame();
+        active.follow = { subId, sessionId, cursor: snapshot.cursor };
+        active.followOpening = undefined;
+        this.publish({ ...this.state, following: true, history: { records: snapshot.records, hasMore: snapshot.hasMore } });
+        for (const frame of opening.events) this.receivePush(active, frame);
+      } catch (error) {
+        if (subId) this.dropFollow(active, subId);
+        throw error;
+      }
+    })().finally(() => { active.followOpening = undefined; active.followAttempt = undefined; });
+    return active.followAttempt;
+  }
+
+  async refreshHistory(isCurrent: () => boolean = () => true): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null) throw lostSession();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("session/history", { sessionId, throughSeq: Number.MAX_SAFE_INTEGER, maxMessages: 40 }, guard.request), true);
+    guard.check();
+    if (!isCurrent()) throw lostSession();
+    if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
+    this.publish({ ...this.state, history: result });
+  }
+
+  private async operationId(): Promise<string> {
+    const bytes = await this.options.crypto.randomBytes(16);
+    if (bytes.length !== 16) throw new PlatformBusinessRpcError("operation/unknown");
+    return "bop_" + b64urlEncode(bytes);
+  }
+
+  private accessView(active: Active, sessionId: string, value: unknown): SessionAccessView {
+    const access = parseSessionAccessView(value);
+    const accountId = active.identity.accountId;
+    if (access === null || access.sessionId !== sessionId || (access.canManageSharing &&
+      (active.context.mode !== "shared" || access.ownerAccountId !== accountId || !active.context.actions.includes("session.share")))) throw badFrame();
+    return access;
+  }
+
+  async openFromNotification(target: PlatformNotificationDestination, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
+    const { account } = this.options;
+    const stillCurrent = () => {
+      const scope = account.getScope();
+      return isCurrent() && Date.now() < target.expiresAt && scope !== null && platformScopeMatches(scope, target.scope);
+    };
+    let attempt: { active: Active; selection: number } | undefined;
+    try {
+      if (!stillCurrent() || this.attempt !== null) return;
+      const startingSelection = this.historyGeneration;
+      if (this.active === null) {
+        // Never let an old action from this running process bind to a newer connection.
+        if (target.fence.bootId === account.currentGeneration().bootId) return;
+        const connection = await this.connect({ hostId: target.scope.hostId, registrationId: target.scope.registrationId },
+          { scope: target.scope, isCurrent: stillCurrent });
+        if (!connection.ok || !stillCurrent()) return;
+      } else if (!platformFenceMatches(this.active.identity, { ...target.scope, ...target.fence })) return;
+      const active = this.requireSessionRead();
+      if (!platformScopeMatches(active.identity, target.scope) || active.retiredSessions.has(target.sessionId)) return;
+      if (this.state.caps.length === 0) await this.loadCapabilities();
+      if (!stillCurrent() || this.historyGeneration !== startingSelection) return;
+      if (this.state.sessions === null) await this.listSessions();
+      if (!stillCurrent() || this.historyGeneration !== startingSelection || !this.hasSession(active, target.sessionId)) return;
+      if (active.context.mode === "shared") {
+        if (target.accessRevision === undefined) return;
+        const guard = this.selection(active, target.sessionId, false);
+        const response = await guard.settle(active.rpc.request("session/access/get", { sessionId: target.sessionId }, guard.request), true);
+        guard.check();
+        if (!stillCurrent() || this.historyGeneration !== startingSelection || this.accessView(active, target.sessionId, response).accessRevision !== target.accessRevision) return;
+      }
+      attempt = { active, selection: this.historyGeneration + 1 };
+      await this.openHistory(target.sessionId, stillCurrent);
+      if (stillCurrent() && this.hasSession(active, target.sessionId) && this.historyGeneration === attempt.selection
+        && this.state.sessionId === target.sessionId) {
+        attempt = undefined;
+        return active.identity;
+      }
+    } catch {
+      // Denied, stale and unreachable targets cannot open a session.
+    } finally {
+      if (attempt && this.active === attempt.active && this.historyGeneration === attempt.selection) this.closeSelection();
+    }
+  }
+
+  async getSessionAccess(): Promise<SessionAccessView> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes(CAP_PLATFORM_SESSION_ACCESS)) throw denied();
+    const guard = this.selection(active, sessionId);
+    const response = await guard.settle(active.rpc.request("session/access/get", { sessionId }, guard.request), true);
+    guard.check();
+    const access = this.accessView(active, sessionId, response);
+    if (this.state.access === null || this.state.access.accessRevision <= access.accessRevision) {
+      this.publish({ ...this.state, access });
+    }
+    return access;
+  }
+
+  async setSessionAccess(sharedWith: string[], expectedRevision: number): Promise<SessionAccessView> {
+    const active = this.requireSessionRead();
+    const { access, sessionId } = this.state;
+    if (sessionId === null || access?.canManageSharing !== true || !this.state.caps.includes(CAP_PLATFORM_SESSION_ACCESS)) throw denied();
+    if (access.accessRevision !== expectedRevision) throw new PlatformBusinessRpcError("revision/conflict");
+    if (!isPlatformShareTargetList(sharedWith) || sharedWith.includes(access.ownerAccountId)) throw new PlatformBusinessRpcError("request/invalid");
+    const guard = this.selection(active, sessionId);
+    const desired = [...sharedWith];
+    const operationId = await this.operationId();
+    guard.check();
+    if (this.state.access?.accessRevision !== expectedRevision) throw new PlatformBusinessRpcError("revision/conflict");
+    const response = await guard.settle(active.rpc.request("session/access/set", {
+      sessionId, sharedWith: desired, expectedRevision, operationId,
+    }, guard.request), true);
+    guard.check();
+    const result = this.accessView(active, sessionId, response);
+    if (result.accessRevision < expectedRevision || [...result.sharedWith].sort().join("\n") !== desired.sort().join("\n")) throw badFrame();
+    if (this.state.access === null || this.state.access.accessRevision <= result.accessRevision) {
+      this.publish({ ...this.state, access: result });
+    }
+    return result;
+  }
+
+  async createSession(): Promise<string> {
+    const active = this.requireActive();
+    if (!this.state.canCreate) throw denied();
+    const operationId = await this.operationId();
+    this.requireActive(active);
+    const result = await active.rpc.request("session/create", { allowUngrouped: true, operationId });
+    this.requireActive(active);
+    if (typeof result?.sessionId !== "string" || result.sessionId === "") throw badFrame();
+    return result.sessionId;
+  }
+
+  async forkSession(sessionId: string): Promise<string> {
+    const active = this.requireSessionRead();
+    if (!this.state.canFork) throw denied();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/fork", { sessionId, operationId }, guard.request), true);
+    guard.check();
+    if (typeof result?.sessionId !== "string" || result.sessionId === "" || result.sessionId === sessionId) throw badFrame();
+    return result.sessionId;
   }
 
   async sendMessage(message: string): Promise<void> {
@@ -290,11 +733,183 @@ export class PlatformBusinessStore {
     const { sessionId, history } = this.state;
     const text = message.trim();
     if (sessionId === null || history === null || text.length === 0 || text.length > 4000) throw unavailable();
-    const requestId = b64urlEncode(await this.options.crypto.randomBytes(16));
-    this.requireActive(active);
-    if (this.state.sessionId !== sessionId) throw unavailable();
-    const result = await active.rpc.request("session/send", { sessionId, requestId, mode: "queue", content: [{ type: "text", text }] });
-    this.requireActive(active);
-    if (result?.accepted !== true) throw new PlatformBusinessRpcError("protocol/bad-frame");
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/send", {
+      sessionId, operationId, requestId: operationId.slice(4), mode: "queue", content: [{ type: "text", text }],
+    }, guard.request), true);
+    guard.check();
+    if (result?.accepted !== true) throw badFrame();
+  }
+
+  async stopSession(): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("session/stop")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/stop", { sessionId, operationId }, guard.request), true);
+    guard.check();
+    if (result?.accepted !== true) throw badFrame();
+  }
+
+  async refreshPending(): Promise<void> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("pending/list")) return;
+    if (active.pendingSync) return active.pendingSync;
+    const changes = new Map<string, PendingItem | null>();
+    active.pendingChanges = changes;
+    active.pendingSync = active.rpc.request("pending/list", {}).then((result) => {
+      this.requireActive(active);
+      if (!Array.isArray(result?.items)) throw badFrame();
+      const pending = new Map<string, PendingItem>();
+      for (const value of result.items) {
+        const item = parsePending(value);
+        if (item !== null) pending.set(pendingKey(item), item);
+      }
+      // Frames observed during the round trip take precedence over the older snapshot.
+      for (const [key, item] of changes) {
+        if (item === null) pending.delete(key);
+        else pending.set(key, item);
+      }
+      this.publish({ ...this.state, pending: [...pending.values()].filter((item) => this.hasSession(active, item.sessionId)) });
+    }).finally(() => {
+      active.pendingChanges = undefined;
+      active.pendingSync = undefined;
+    });
+    return active.pendingSync;
+  }
+
+  async respondPending(sessionId: string, pendingId: string, answer:
+    | { kind: "approval"; value: MethodArgsMap["approval/respond"]["value"] }
+    | { kind: "question"; answers: MethodArgsMap["question/respond"]["answers"] }): Promise<void> {
+    const active = this.requireSessionRead();
+    const guard = this.selection(active, sessionId);
+    const pending = this.state.pending.find((item) => item.sessionId === sessionId && item.pendingId === pendingId && item.kind === answer.kind);
+    const canRespond = () => pending?.answerable === true && this.state.pending.includes(pending)
+      && (pending.expiresAt === undefined || pending.expiresAt > this.options.account.sampleTrustedTime().now);
+    if (!canRespond()) throw denied();
+    const operationId = await this.operationId();
+    guard.check();
+    if (!canRespond()) throw denied();
+    const response = await guard.settle(answer.kind === "approval"
+      ? active.rpc.request("approval/respond", { sessionId, pendingId, value: answer.value, operationId }, guard.request)
+      : active.rpc.request("question/respond", { sessionId, pendingId, answers: answer.answers, operationId }, guard.request));
+    guard.check();
+    if (response?.submitted !== true) throw badFrame();
+    if (pending !== undefined && this.state.pending.includes(pending)) this.updatePending(active, pendingKey(pending), null);
+  }
+
+  private resetFile(): void {
+    this.currentFile?.abort();
+    this.currentFile = null;
+  }
+
+  closeFile(): void {
+    this.resetFile();
+    if (this.state.preview || this.state.fileBytes) this.publish({ ...this.state, preview: null, fileBytes: null });
+  }
+
+  private fileRequest(target: DeliverableTarget) {
+    const active = this.requireSessionRead();
+    const { sessionId, files } = this.state;
+    const item = files?.find(({ seq, index }) => target.seq === seq && target.index === index);
+    if (sessionId === null || !this.state.caps.includes("file") || !item || item.absent || !item.inWorkspace) throw denied();
+    const guard = this.selection(active, sessionId);
+    this.closeFile();
+    const controller = new AbortController();
+    this.currentFile = controller;
+    const isCurrent = () => !controller.signal.aborted && this.currentFile === controller && guard.request.isCurrent();
+    const check = () => { guard.check(); if (!isCurrent()) throw lostSession(); };
+    return { active, item, args: { sessionId, target: { seq: item.seq, index: item.index } }, check,
+      request: { sessionId, isCurrent }, signal: controller.signal };
+  }
+
+  async loadFiles(): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("file")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("file/list", { sessionId, maxItems: 30 }, guard.request), true);
+    guard.check();
+    if (result?.sessionId !== sessionId || !Array.isArray(result.items) || !result.items.every((item) => item && typeof item.name === "string"
+      && Number.isSafeInteger(item.seq) && item.seq >= 0 && Number.isSafeInteger(item.index) && item.index >= 0)) throw badFrame();
+    this.publish({ ...this.state, files: result.items });
+  }
+
+  async previewText(target: DeliverableTarget): Promise<void> {
+    const { active, args, item, check, request } = this.fileRequest(target);
+    if (item.kind !== "text" || !item.previewable) throw denied();
+    const stat = await active.rpc.request("file/stat", args, request);
+    check();
+    if (stat?.kind !== "text" || !stat.previewable || stat.inWorkspace !== true || !stat.version) throw denied();
+    // A bounded, in-memory preview. Never persist host bytes or expose resource URLs to this panel.
+    const length = 8192;
+    const read = await active.rpc.request("file/read", {
+      ...args, offset: 0, length, purpose: "preview", expectedVersion: stat.version,
+    }, request);
+    check();
+    if (read?.kind !== "text" || read.offset !== 0 || read.version !== stat.version
+      || !Number.isSafeInteger(read.length) || read.length < 0 || read.length > length
+      || typeof read.data !== "string" || read.data.length > Math.ceil(length / 3) * 4) throw badFrame();
+    const bytes = base64Decode(read.data);
+    if (bytes.length !== read.length || base64Encode(bytes) !== read.data) throw badFrame();
+    this.publish({ ...this.state, preview: { name: item.name, text: fromUtf8(bytes) + (read.eof ? "" : "\n…") } });
+  }
+
+  async readFile(target: DeliverableTarget, mode: "download" | "pdf"): Promise<void> {
+    const { active, args, check, request, signal } = this.fileRequest(target);
+    const stat = await active.rpc.request("file/stat", args, request);
+    check();
+    if (!stat || stat.inWorkspace !== true || typeof stat.name !== "string" || !stat.name || !stat.version
+      || stat.bytes === undefined || !Number.isSafeInteger(stat.bytes) || stat.bytes < 0 || stat.bytes > DEFAULT_LIMITS.fileMaxBytes) throw denied();
+    const kind = previewMode(stat.name, stat.kind);
+    const derived = mode === "pdf" && kind === "office";
+    const pdfArgs = { ...args, format: "pdf" as const, expectedSourceVersion: stat.version };
+    if (mode === "pdf" && kind !== "pdf" && (!derived || !this.state.caps.includes("file/preview"))) throw denied();
+    const abort = () => {
+      if (this.active !== active || !active.isCurrent() || active.retiredSessions.has(args.sessionId)) return;
+      const operation = derived ? active.rpc.request("file/preview/abort", { ...args, format: "pdf" })
+        : active.rpc.request("file/read/abort", args);
+      void operation.catch(() => {});
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      let bytes: Uint8Array;
+      let missingFonts: string[] | undefined;
+      if (derived) {
+        const rendered = await active.rpc.request("file/preview/stat", pdfArgs, request);
+        check();
+        if (rendered?.sourceVersion !== stat.version || !rendered.version || !Array.isArray(rendered.missingFonts)
+          || !rendered.missingFonts.every((font) => typeof font === "string")) throw badFrame();
+        bytes = await readPreviewBytes(async (offset, length) => {
+          check();
+          const value = await active.rpc.request("file/preview/read", { ...pdfArgs, expectedVersion: rendered.version, offset, length }, request);
+          check();
+          return value;
+        }, { ...rendered, maxBytes: renderByteLimit("pdf"), chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal });
+        missingFonts = rendered.missingFonts;
+      } else {
+        if (mode === "pdf" && stat.bytes > renderByteLimit("pdf")) throw denied();
+        bytes = new Uint8Array(stat.bytes);
+        const result = await downloadDeliverable({ stat: async () => stat, read: async (window) => {
+          check();
+          const value = await active.rpc.request("file/read", window, request);
+          check();
+          if (value?.bytes !== stat.bytes || value.kind !== stat.kind || (value.offset + value.length === stat.bytes && !value.eof)) throw badFrame();
+          return value;
+        } }, { sessionId: args.sessionId, ...args.target }, {
+          purpose: "download", expectedVersion: stat.version, chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal,
+        }, async (chunk, offset) => { check(); bytes.set(chunk, offset); });
+        check();
+        if (result.received !== stat.bytes) throw badFrame();
+      }
+      check();
+      this.publish({ ...this.state, fileBytes: { name: stat.name, mode, bytes, missingFonts } });
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
   }
 }

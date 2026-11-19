@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isPlatformBase64url, parsePlatformSigned, parsePlatformTimeRequest, platformCanonicalJson, PLATFORM_BUSINESS_BINDINGS_PATH } from '@dsh-mobile/protocol';
+import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS } from '@dsh-mobile/protocol';
 import { PlatformAuth } from "./platform-auth.js";
 import { PlatformControl } from "./platform-control.js";
 import { validEndpoint } from "./platform-fixed-domain.js";
@@ -20,6 +21,8 @@ const proofRoutes = {
     '/api/v1/bridge/registrations': ['host-register', 'POST', true],
     '/api/v1/bridge/control': ['host-control', 'GET', true],
     '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
+    [PLATFORM_SHARE_AUTHORIZATIONS_PATH]: ['session-share', 'POST', true],
+    [PLATFORM_BRIDGE_SESSION_REPORTS_PATH]: ['host-control', 'POST', true],
 };
 const pathCheck = (p) => typeof p === 'string' && Object.hasOwn(proofRoutes, p);
 const jsonType = /^application\/json(?:;\s*charset=utf-8)?$/i;
@@ -50,9 +53,12 @@ export class PlatformApi {
     identity(target, req) {
         const { path, deviceId, hostId, registrationId, publicKey } = target;
         const kind = proofRoutes[path][0];
-        if (kind === 'host-register' || kind === 'host-control' || kind === 'host-control-ack') {
+        if (proofRoutes[path][2]) {
             requirePlatform(hostId && !deviceId && !registrationId);
-            const pinned = this.control.hostKey(hostId);
+            const metadataRoute = path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH;
+            if (metadataRoute)
+                requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
+            const pinned = metadataRoute ? this.control.hostShareKey(hostId) : this.control.hostKey(hostId);
             if (kind === 'host-register') {
                 requirePlatform(publicKey && (!pinned || pinned.publicKey === publicKey), 'auth/invalid');
                 return { issuer: hostId, publicKey, keyFingerprint: ed25519Fingerprint(publicKey), loginSessionId: null, subject: null };
@@ -118,7 +124,8 @@ export class PlatformApi {
                         reconciliation: response.reconciliation.map(result => this.controlResult(hostId, result, now)),
                     };
                 });
-                if (response.deliveries.length || response.reconciliation.length || performance.now() >= deadline)
+                if (response.deliveries.length || response.reconciliation.length || response.restrictionPendingRevision !== null
+                    || performance.now() >= deadline)
                     return response;
                 await delay(Math.min(1_000, Math.max(1, deadline - performance.now())));
             }
@@ -266,8 +273,45 @@ export class PlatformApi {
                     requirePlatform(subject && input.hostId === subject.hostId && input.registrationId === subject.registrationId
                         && subject.deviceId === current.issuer, 'auth/invalid');
                     return { binding: this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
-                            registrationId: input.registrationId, deviceId: subject.deviceId, now }) };
+                            registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId ?? undefined }) };
                 }));
+                return;
+            }
+            case PLATFORM_SHARE_AUTHORIZATIONS_PATH: {
+                const input = parseSessionShareAuthorizationRequest(body);
+                requirePlatform(input);
+                jsonResponse(res, 200, consume(now => {
+                    const hostId = identity().issuer;
+                    const lease = this.signing.verifyBusinessLease(input.ownerLease, hostId).payload;
+                    const eligibilityEndsAt = this.control.shareAuthorization(hostId, lease, input.sharedWithAccountIds, now);
+                    const sharedWithDigest = sha256(platformShareTargetBytes(input.sharedWithAccountIds));
+                    const intent = { operationId: input.operationId, hostId, ownerAccountId: lease.accountId,
+                        sessionId: input.sessionId, sharedWithDigest, expectedAclRevision: input.expectedAclRevision };
+                    // Scope and reserve the business operation across fresh proofs and process restarts.
+                    const stableId = `${hostId}:${lease.accountId}:${input.operationId}`;
+                    const cached = this.signing.cachedDelivery('session-share-receipt', stableId);
+                    if (cached) {
+                        requirePlatform(cached.purpose === 'session-share-receipt', 'authority/unavailable');
+                        const { nonce: _nonce, issuedAt: _issuedAt, expiresAt, schemaVersion: _schemaVersion, ...priorIntent } = cached.payload;
+                        requirePlatform(platformCanonicalJson(priorIntent) === platformCanonicalJson(intent), 'operation/conflict');
+                        requirePlatform(now < expiresAt && expiresAt <= eligibilityEndsAt, 'auth/expired');
+                        return { receipt: cached };
+                    }
+                    const expiresAt = Math.min(now + PLATFORM_SHARE_RECEIPT_LIFETIME_MS, eligibilityEndsAt);
+                    requirePlatform(Number.isSafeInteger(expiresAt) && now < expiresAt, 'auth/expired');
+                    const receipt = this.signing.issue({ schemaVersion: 1, purpose: 'session-share-receipt', payload: {
+                            schemaVersion: 1, ...intent, nonce: randomBytes(32).toString('base64url'), issuedAt: now, expiresAt,
+                        } }, { kind: 'host', hostId }, stableId);
+                    this.store.audit(now, 'session-share.issue', lease.accountId, hostId, input.operationId);
+                    return { receipt };
+                }));
+                return;
+            }
+            case PLATFORM_BRIDGE_SESSION_REPORTS_PATH: {
+                const report = parsePlatformSessionInventoryReport(body);
+                requirePlatform(report);
+                const publish = consume(now => this.control.prepareSessionInventory(identity().issuer, report, now));
+                jsonResponse(res, 200, publish());
                 return;
             }
             case '/api/v1/bridge/registrations': {

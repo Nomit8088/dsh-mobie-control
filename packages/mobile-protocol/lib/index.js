@@ -26,3 +26,4 @@ export * from "./platform-wire.js";
 export * from "./platform-handshake.js";
 export * from "./platform-time.js";
 export * from "./platform-share.js";
+export * from "./platform-session-access.js";

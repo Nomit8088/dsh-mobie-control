@@ -6,7 +6,7 @@ import type { HostBinding, HostStore } from "../contracts/host.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { DeviceControlApi, DeviceControlRequest } from "../contracts/device-control.ts";
 import type { NotificationRuntime, NotificationDestination, NotificationRuntimeSnapshot, HostNotificationPreferences, BackgroundGuideDevice, BackgroundGuideSnapshot, BackgroundGuideStep, BackgroundGuideTarget } from "../contracts/notifications.ts";
-import type { PlatformScope, PlatformRuntimeFence } from "../store/platform-scope.ts";
+import { parsePlatformScope, type PlatformScope, type PlatformRuntimeFence } from "../store/platform-scope.ts";
 import { mayExecuteAction } from "./platform-notification-runtime.ts";
 
 export interface PhoneNotification {
@@ -27,6 +27,8 @@ export interface PhoneNotificationAction {
   scope?: PlatformScope;
   fence?: PlatformRuntimeFence;
   bootSignature?: string;
+  expiresAt?: number;
+  accessRevision?: number;
 }
 
 /**
@@ -369,6 +371,23 @@ export function createNotificationRuntime(options: {
       await persist(); await enqueue(reconcile); await presenter.ackNotificationActions([action.eventId]); return;
     }
     if (action.kind === "control-stopped" && action.taskId) { await options.control?.stopTask(action.taskId); await presenter.ackNotificationActions([action.eventId]); return; }
+    if (action.scope !== undefined || action.fence !== undefined) {
+      // A native-validated action is single-use. Only an open can reach the platform navigator.
+      await presenter.ackNotificationActions([action.eventId]);
+      const scope = parsePlatformScope(action.scope);
+      const fence = action.fence;
+      if (!disposed && action.actionId === "open" && scope.ok && fence && action.bootSignature
+        && typeof fence.bootId === "string" && fence.bootId.length > 0
+        && Number.isSafeInteger(fence.connectionGeneration) && fence.connectionGeneration >= 0
+        && Number.isSafeInteger(fence.taskGeneration) && fence.taskGeneration >= 0
+        && action.hostId === scope.scope.hostId && action.bindingId === scope.scope.bindingId
+        && action.sessionId && action.expiresAt !== undefined && Number.isSafeInteger(action.expiresAt) && action.expiresAt > now()
+        && (action.accessRevision === undefined || (Number.isSafeInteger(action.accessRevision) && action.accessRevision >= 0))) {
+        navigate({ platform: { scope: scope.scope, fence, sessionId: action.sessionId,
+          accessRevision: action.accessRevision, expiresAt: action.expiresAt } });
+      }
+      return;
+    }
     const h = hosts.find((h) => h.hostId === action.hostId && h.bindingId === action.bindingId);
     const local = action.kind === "control" && !action.hostId && !action.bindingId;
     if ((!h && !local) || action.createdAt > now() + 60_000 || action.createdAt < now() - 24 * 60 * 60_000) { await presenter.cancelNotification(action.id); await presenter.ackNotificationActions([action.eventId]); return; }

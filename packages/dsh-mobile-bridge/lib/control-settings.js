@@ -153,10 +153,10 @@ export class ControlSettingsService {
             throw domainError(error);
         }
     }
-    async update(request) {
+    async update(request, authorize) {
         const id = bounded(request.sessionId, "sessionId");
         const previous = this.pending.get(id) ?? Promise.resolve();
-        const operation = previous.catch(() => undefined).then(() => this.apply(id, request));
+        const operation = previous.catch(() => undefined).then(() => this.apply(id, request, authorize));
         this.pending.set(id, operation);
         try {
             return await operation;
@@ -169,8 +169,10 @@ export class ControlSettingsService {
                 this.pending.delete(id);
         }
     }
-    async apply(sessionId, patch) {
+    async apply(sessionId, patch, authorize) {
+        authorize?.();
         const agent = await this.resolve(sessionId);
+        authorize?.();
         const before = await this.read(sessionId, agent);
         if (patch.model === undefined && patch.preset === undefined && patch.permission === undefined)
             throw new BridgeError("control/invalid-params", "no setting supplied");
@@ -210,21 +212,22 @@ export class ControlSettingsService {
             if (!catalog.permissions.some((option) => option.id === patch.permission))
                 throw new BridgeError("control/invalid-permission");
         }
-        const requireIdle = () => {
+        const requireWritable = () => {
+            authorize?.();
             if (needsIdle && agent.status !== "idle")
                 throw new BridgeError("session/agent-busy", "session became busy while loading settings");
         };
-        requireIdle();
+        requireWritable();
         if (patch.preset !== undefined)
             await presets.select(agent, patch.preset);
-        requireIdle();
+        requireWritable();
         if (patch.model !== undefined)
             await this.controller.selectModel({
                 sessionId, provider: patch.model.provider, model: patch.model.model,
                 ...(patch.model.reasoningEffort === undefined ? {} : { reasoningEffort: patch.model.reasoningEffort }),
             });
         if (patch.permission !== undefined) {
-            requireIdle();
+            requireWritable();
             const execution = row(await commands.execute(agent, `/permission ${patch.permission}`, [], AbortSignal.timeout(15_000)));
             if (row(execution.result).kind !== "success")
                 throw new BridgeError("control/permission-unavailable", "permission command was unavailable or rejected");

@@ -52,7 +52,7 @@ function defaultName(kind, mediaType) {
     return "attachment";
 }
 function keyFor(scope, uploadId) {
-    return scope.deviceId + "\u0000" + scope.bindingId + "\u0000" + uploadId;
+    return JSON.stringify([scope.accountId ?? null, scope.deviceId, scope.bindingId, uploadId]);
 }
 function concatChunks(chunks, byteLength) {
     const out = new Uint8Array(byteLength);
@@ -63,9 +63,12 @@ function concatChunks(chunks, byteLength) {
     }
     return out;
 }
-async function* chunksAsIterable(chunks) {
-    for (const chunk of chunks)
+async function* chunksAsIterable(chunks, authorize) {
+    for (const chunk of chunks) {
+        authorize();
         yield chunk;
+    }
+    authorize();
 }
 export class AttachmentService {
     fileUploads;
@@ -133,6 +136,7 @@ export class AttachmentService {
         this.sweep();
         const uploadId = this.requireUploadId(args.uploadId);
         const sessionId = requireNonEmptyString(args.sessionId, "sessionId");
+        scope.authorize?.(sessionId);
         if (args.kind !== "image" && args.kind !== "file")
             throw invalidArgs("kind must be image or file");
         const byteLength = requireByteLength(args.byteLength);
@@ -147,6 +151,7 @@ export class AttachmentService {
         const key = keyFor(scope, uploadId);
         const existing = this.uploads.get(key);
         if (existing !== undefined) {
+            scope.authorize?.(existing.sessionId);
             if (existing.state === "expired")
                 throw new BridgeError("attachment/expired");
             if (existing.state === "committed")
@@ -177,6 +182,7 @@ export class AttachmentService {
             uploadId,
             deviceId: scope.deviceId,
             bindingId: scope.bindingId,
+            ...(scope.accountId === undefined ? {} : { accountId: scope.accountId }),
             sessionId,
             kind: args.kind,
             name,
@@ -266,15 +272,25 @@ export class AttachmentService {
             throw new BridgeError("attachment/expired");
         if (record.committed !== undefined)
             return record.committed;
-        if (record.commitInFlight !== undefined)
-            return record.commitInFlight;
+        if (record.commitInFlight !== undefined) {
+            const result = await record.commitInFlight;
+            scope.authorize?.(record.sessionId);
+            return result;
+        }
         if (record.received !== record.byteLength) {
             throw new BridgeError("attachment/invalid-chunk", "upload is incomplete: received " + record.received + "/" + record.byteLength);
         }
-        const promise = this.finalize(record);
+        const authorize = () => {
+            scope.authorize?.(record.sessionId);
+            if (record.aborted || this.disposed)
+                throw new BridgeError("attachment/not-found");
+        };
+        const promise = this.finalize(record, authorize);
         record.commitInFlight = promise;
         try {
-            return await promise;
+            const result = await promise;
+            authorize();
+            return result;
         }
         finally {
             if (record.commitInFlight === promise)
@@ -293,7 +309,10 @@ export class AttachmentService {
         if (!URL_SAFE_ID.test(uploadId))
             return {};
         const record = this.uploads.get(keyFor(scope, uploadId));
-        if (record === undefined || record.state !== "staged")
+        if (record === undefined)
+            return {};
+        scope.authorize?.(record.sessionId);
+        if (record.state !== "staged")
             return {};
         // If a commit is already uploading, let it finish but discard the result:
         // the phone asked for the upload to disappear, and the receipt is unusable
@@ -312,6 +331,7 @@ export class AttachmentService {
         this.assertScope(scope);
         this.sweep();
         const sessionId = requireNonEmptyString(args.sessionId, "sessionId");
+        scope.authorize?.(sessionId);
         if (!Array.isArray(args.content) || args.content.length === 0)
             throw invalidArgs("content must be a non-empty array");
         let attachmentCount = 0;
@@ -342,6 +362,7 @@ export class AttachmentService {
                 if (record === undefined ||
                     record.deviceId !== scope.deviceId ||
                     record.bindingId !== scope.bindingId ||
+                    record.accountId !== scope.accountId ||
                     record.sessionId !== sessionId) {
                     // Foreign and unknown ids are indistinguishable on purpose.
                     throw new BridgeError("attachment/not-found");
@@ -394,7 +415,16 @@ export class AttachmentService {
         this.attachmentIds.clear();
         this.reservedBytes = 0;
     }
-    async finalize(record) {
+    retireSession(accountId, sessionId) {
+        for (const record of this.uploads.values()) {
+            if (record.accountId !== accountId || record.sessionId !== sessionId)
+                continue;
+            record.aborted = true;
+            this.remove(record);
+        }
+    }
+    async finalize(record, authorize) {
+        authorize();
         const expiresAt = this.now() + this.limits.ttlMs;
         let receiptId;
         let imageBase64;
@@ -412,14 +442,16 @@ export class AttachmentService {
             try {
                 result = await uploads.uploadStream({
                     sessionId: record.sessionId,
-                    data: chunksAsIterable(record.chunks),
+                    data: chunksAsIterable(record.chunks, authorize),
                     name: record.name,
                 });
             }
             catch (error) {
                 // session/attachment-invalid and session/not-found keep their wire code.
+                authorize();
                 throw mapUpstreamError(error);
             }
+            authorize();
             if (typeof result?.receiptId !== "string" || result.receiptId.length === 0) {
                 throw new BridgeError("internal/upstream-error", "fileUploads.uploadStream returned no receiptId");
             }
@@ -461,6 +493,7 @@ export class AttachmentService {
         const record = this.uploads.get(keyFor(scope, uploadId));
         if (record === undefined)
             throw new BridgeError("attachment/not-found");
+        scope.authorize?.(record.sessionId);
         return record;
     }
     requireUploadId(value) {

@@ -21,8 +21,22 @@
  *     is treated as `unknown` and never applied); `blocked`/`failed` are stored
  *     as terminal and never auto-retried or turned into a success.
  */
-import { decidePlatformPolicyInstall, isRestrictiveControl, parseControlOperation, parseHostPolicySnapshot, platformCanonicalJson, verifyPlatformSigned, } from "@dsh-mobile/protocol";
+import { decidePlatformPolicyInstall, isRestrictiveControl, parseControlOperation, parsePlatformSessionInventoryReport, parsePlatformSigned, parseSessionShareAuthorizationRequest, parseSessionShareAuthorizationResponse, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_ERROR_CODES, PLATFORM_SHARE_AUTHORIZATIONS_PATH, platformCanonicalJson, verifyPlatformSigned, } from "@dsh-mobile/protocol";
+import { PlatformSessionError } from "./platform-session-service.js";
 import { sha256Hex, signPlatformRequest } from "./platform-http.js";
+function deliveryDigest(delivery) {
+    const parsed = delivery.kind === "operation" ? parseControlOperation(delivery.operation) : null;
+    const operation = parsed && {
+        operationId: parsed.operationId, type: parsed.type, payload: parsed.payload,
+        expectedRevision: parsed.expectedRevision, desiredRevision: parsed.desiredRevision,
+        payloadHash: parsed.payloadHash, requestedBy: parsed.requestedBy,
+    };
+    return sha256Hex(platformCanonicalJson({
+        cursor: delivery.cursor, operationId: delivery.operationId, desiredRevision: delivery.desiredRevision,
+        baseAppliedRevision: delivery.baseAppliedRevision, kind: delivery.kind, operation,
+        revocation: delivery.revocation ?? null, snapshot: delivery.snapshot ?? null,
+    }));
+}
 /**
  * `resultDigest = SHA-256(canonical({hostId, desiredRevision, operationId,
  * status, resultRevision, controlCursor, error}))` — identical to the gateway's
@@ -48,6 +62,7 @@ export class PlatformControlClient {
     time;
     verify;
     canApplyMode;
+    sessions;
     /**
      * operationIds that have been durably committed locally but whose ACK the
      * center has not yet confirmed. Passed to the next poll as
@@ -56,6 +71,7 @@ export class PlatformControlClient {
      * local high-water guess.
      */
     pendingAcks = new Set();
+    lastUnknownCursor = 0;
     constructor(options) {
         this.hostId = options.hostId;
         this.transport = options.transport;
@@ -65,6 +81,7 @@ export class PlatformControlClient {
         this.time = options.time;
         this.verify = options.verify ?? (() => false);
         this.canApplyMode = options.canApplyMode ?? (() => false);
+        this.sessions = options.sessions;
     }
     get identity() {
         return { deviceId: null, publicKey: null, hostId: this.hostId, registrationId: null };
@@ -80,7 +97,8 @@ export class PlatformControlClient {
             osVersion: input.osVersion,
             dshVersion: input.dshVersion,
             bridgeVersion: input.bridgeVersion,
-            ...(input.fixedOwnerDomainId ? { fixedOwnerDomainId: input.fixedOwnerDomainId, ...(input.endpoint ? { endpoint: input.endpoint } : {}) } : {}),
+            ...(input.fixedOwnerDomainId ? { fixedOwnerDomainId: input.fixedOwnerDomainId } : {}),
+            ...(input.endpoint ? { endpoint: input.endpoint } : {}),
         };
         const { headers, body } = await signPlatformRequest(this.transport, this.signer, {
             method: "POST",
@@ -93,6 +111,52 @@ export class PlatformControlClient {
             throw new Error(`control: host registration failed (${response.status}) ${response.text}`);
         }
         return response.json();
+    }
+    shareReceiptVerification() {
+        const keyset = this.trust.keyset;
+        if (!keyset || this.trust.isHalted())
+            return null;
+        return { keyset, issuer: keyset.issuer, time: this.time(), verify: this.verify };
+    }
+    async requestShareReceipt(input) {
+        const payload = parseSessionShareAuthorizationRequest(input);
+        if (!payload || payload.ownerLease.payload.hostId !== this.hostId)
+            throw new PlatformSessionError("request/invalid");
+        const value = await this.postSessionControl(PLATFORM_SHARE_AUTHORIZATIONS_PATH, payload);
+        const receipt = parseSessionShareAuthorizationResponse(value)?.receipt ?? parsePlatformSigned(value);
+        const verification = this.shareReceiptVerification();
+        if (!verification)
+            throw new PlatformSessionError("authority/unavailable");
+        const checked = verifyPlatformSigned(receipt, { ...verification, purpose: "session-share-receipt", audience: { kind: "host", hostId: this.hostId } });
+        if (!checked.ok)
+            throw new PlatformSessionError(checked.error);
+        if (checked.value.purpose !== "session-share-receipt")
+            throw new PlatformSessionError("auth/purpose");
+        this.recordVerifiedLifetime(checked.value);
+        return checked.value;
+    }
+    async reportUnassigned() {
+        const payload = parsePlatformSessionInventoryReport(this.sessions?.reportUnassigned());
+        if (!payload)
+            throw new PlatformSessionError("authority/unavailable");
+        await this.postSessionControl(PLATFORM_BRIDGE_SESSION_REPORTS_PATH, payload);
+    }
+    async postSessionControl(path, payload) {
+        try {
+            const { headers, body } = await signPlatformRequest(this.transport, this.signer, { method: "POST", path, payload, identity: this.identity });
+            const response = await this.transport.send({ method: "POST", path, headers, body });
+            if (response.status === 204)
+                return undefined;
+            const value = response.json();
+            if (response.status === 200 || response.status === 201)
+                return value;
+            throw new PlatformSessionError(value?.error && PLATFORM_ERROR_CODES.includes(value.error) ? value.error : "authority/unavailable");
+        }
+        catch (error) {
+            if (error instanceof PlatformSessionError)
+                throw error;
+            throw new PlatformSessionError("authority/unavailable");
+        }
     }
     // ---- poll / ack -----------------------------------------------------------
     /** One poll. `waitMs` is bounded by the caller to the gateway's 25_000 ceiling. */
@@ -124,40 +188,85 @@ export class PlatformControlClient {
                 return poll;
         }
     }
+    /** Fence live admission before processing any delivery or waiting for its ACK. */
+    observeRestriction(poll) {
+        const revision = poll.restrictionPendingRevision;
+        if (revision === undefined)
+            return;
+        const current = this.authority.current;
+        const fenced = current.pendingRestrictionRevision;
+        if (revision !== null) {
+            if (!Number.isSafeInteger(revision) || revision <= 0 || revision > poll.desiredRevision) {
+                throw new Error("control: invalid restriction revision");
+            }
+            if (revision > (fenced ?? 0))
+                this.authority.mutate((draft) => { draft.pendingRestrictionRevision = revision; });
+            return;
+        }
+        // Both sides must have durably settled the restriction. A missing ACK
+        // response leaves the local cursor behind until exact reconciliation.
+        if (fenced !== undefined && Number.isSafeInteger(poll.controlCursor) && poll.controlCursor >= current.controlCursor
+            && Object.values(current.operationResults).some(result => result.status === "applied" && !result.reconcilesUnknown
+                && result.controlCursor <= current.controlCursor && (result.desiredRevision === fenced
+                || (result.desiredRevision > fenced && result.desiredRevision === current.policyRevision && current.signedPolicy)))) {
+            this.authority.mutate((draft) => { delete draft.pendingRestrictionRevision; });
+        }
+    }
     /**
      * Durably apply one delivery, then ACK it. Returns the ACK body that was
      * posted (or would be re-posted). Throws without ACKing if the durable commit
      * fails — that is the "persist, then ACK" contract.
      */
     async applyAndAck(delivery) {
+        if (this.authority.unavailable !== undefined)
+            throw new Error("control: authority unavailable");
         const stored = this.authority.operationResult(delivery.operationId);
-        // Reuse a terminal result verbatim (lost-ACK / redelivery reconciliation).
-        if (stored && (stored.status === "applied" || stored.status === "blocked" || stored.status === "failed")) {
-            const ack = {
-                operationId: stored.operationId,
-                status: stored.status,
-                resultRevision: stored.resultRevision,
-                controlCursor: stored.controlCursor,
-                error: stored.error,
-                resultDigest: stored.resultDigest,
-            };
-            // Re-attempting the ACK: also remind the reconciler this op is outstanding.
-            this.pendingAcks.add(delivery.operationId);
-            const response = await this.postAck(ack);
-            // The terminal branch previously forgot to install the signed snapshot the
-            // ACK carries (e.g. a recovered mode change) — it must, exactly like the
-            // first-apply path, otherwise a lost-ACK recovery would never apply the
-            // confirmed mode snapshot.
-            this.finalizeAfterAck(delivery, response);
-            return { ack, response };
+        this.checkDelivery(delivery, stored);
+        if (!stored)
+            this.commitDecision(delivery, this.decide(delivery));
+        return this.acknowledge(delivery);
+    }
+    commitDecision(delivery, initial, reconcilesUnknown = false) {
+        let decided = initial;
+        const commit = (update) => this.commitDurable(delivery, decided, update, reconcilesUnknown);
+        // The host fence remains held through the same commit as the signed policy.
+        // Failing the prerequisite writes only the terminal blocked result.
+        try {
+            const operation = decided.coordinated;
+            if (decided.initialShared && decided.snapshot && this.sessions) {
+                this.sessions.withInitialShared(decided.snapshot.payload, delivery.operationId, commit);
+            }
+            else if (operation?.type === "instance.mode.set" && decided.snapshot && this.sessions) {
+                this.sessions.withConversion(decided.snapshot.payload, delivery.operationId, commit);
+            }
+            else if (operation?.type === "session.owner.assign" && operation.payload.expectedAclRevision && this.sessions) {
+                this.sessions.withOwnerAssignment({ operationId: delivery.operationId, sessionId: operation.payload.sessionId,
+                    ownerAccountId: operation.payload.ownerAccountId, expectedAclRevision: operation.payload.expectedAclRevision,
+                    baseAppliedRevision: delivery.baseAppliedRevision, requestedBy: operation.requestedBy }, commit);
+            }
+            else {
+                commit();
+            }
         }
-        const decided = this.decide(delivery, stored);
-        // Durable commit FIRST. If this throws we never reach postAck.
-        this.commitDurable(delivery, decided);
-        const ack = this.buildAck(delivery, decided);
+        catch (error) {
+            const stored = this.authority.operationResult(delivery.operationId);
+            if (!(error instanceof PlatformSessionError) || (stored && stored.status !== "unknown"))
+                throw error;
+            if (reconcilesUnknown && stored)
+                return false;
+            decided = { status: "blocked", resultRevision: null, error: error.code };
+            commit();
+        }
+        return true;
+    }
+    async acknowledge(delivery) {
+        const stored = this.authority.operationResult(delivery.operationId);
+        if (!stored)
+            throw new Error(`control: missing durable result for ${delivery.operationId}`);
+        const ack = { operationId: stored.operationId, status: stored.status, resultRevision: stored.resultRevision,
+            controlCursor: stored.controlCursor, error: stored.error, resultDigest: stored.resultDigest };
+        this.pendingAcks.add(delivery.operationId);
         const response = await this.postAck(ack);
-        // Advance the durable cursor + install the authoritative signed snapshot only
-        // after the ACK is accepted.
         this.finalizeAfterAck(delivery, response);
         return { ack, response };
     }
@@ -177,13 +286,17 @@ export class PlatformControlClient {
      */
     pendingReconciliations() {
         const cursor = this.authority.current.controlCursor;
-        const derived = Object.values(this.authority.current.operationResults)
-            .filter((result) => result.controlCursor > cursor)
-            .sort((a, b) => a.controlCursor - b.controlCursor)
-            .map((result) => result.operationId);
+        const results = Object.values(this.authority.current.operationResults).sort((a, b) => a.controlCursor - b.controlCursor);
+        const derived = results.filter(result => result.controlCursor > cursor || result.reconcilesUnknown)
+            .map(result => result.operationId);
+        const unknowns = results.filter(result => result.status === "unknown" && result.deliveryDigest && result.controlCursor <= cursor);
+        const nextUnknown = unknowns.find(result => result.controlCursor > this.lastUnknownCursor) ?? unknowns[0];
         const ids = [];
         const seen = new Set();
-        for (const id of [...derived, ...this.pendingAcks]) {
+        const pending = [...derived, ...this.pendingAcks];
+        if (pending.length === 0 && nextUnknown)
+            pending.push(nextUnknown.operationId);
+        for (const id of pending) {
             if (!seen.has(id)) {
                 seen.add(id);
                 ids.push(id);
@@ -199,15 +312,34 @@ export class PlatformControlClient {
      * ORIGINAL delivery id. A mismatch is refused — we never advance the cursor or
      * install a snapshot that does not match what we durably committed.
      */
-    async acceptReconciled(entry) {
+    async acceptReconciled(entry, retryUnknown = true) {
         const delivery = entry.delivery;
         if (!delivery)
-            return;
+            throw new Error("control: reconciliation missing original delivery");
         const stored = this.authority.operationResult(delivery.operationId);
         if (!stored) {
             throw new Error(`control: reconciled ACK for unknown operation ${delivery.operationId}`);
         }
+        this.checkDelivery(delivery, stored);
         const ack = entry.ack;
+        if (stored.reconcilesUnknown && ack && this.matchesOriginalUnknown(delivery, ack)) {
+            const current = this.authority.current;
+            if (current.policyRevision > delivery.desiredRevision) {
+                // The replacement ACK never took effect and a newer complete policy won.
+                // Preserve the exact center result without modifying that policy.
+                this.authority.mutate(draft => {
+                    const result = draft.operationResults[delivery.operationId];
+                    Object.assign(result, ack);
+                    delete result.frozenPolicyDigest;
+                    delete result.reconcilesUnknown;
+                });
+                this.pendingAcks.delete(delivery.operationId);
+            }
+            else if (retryUnknown && current.pendingRestrictionRevision === undefined) {
+                return (await this.acknowledge(delivery)).response;
+            }
+            return { delivery, ack, operation: entry.operation };
+        }
         if (!ack || !this.ackMatchesStored(ack, stored)) {
             // The center's durable ACK does not match our durable result. Never take the
             // snapshot or advance the cursor on a mismatch — surface it and retry.
@@ -221,6 +353,24 @@ export class PlatformControlClient {
         // The snapshot MUST come from the real B reconciliation delivery, never a
         // locally synthesized one.
         this.finalizeAfterAck(delivery, response);
+        if (stored.status !== "unknown")
+            return response;
+        this.lastUnknownCursor = delivery.cursor;
+        if (!retryUnknown || !stored.deliveryDigest || this.authority.current.pendingRestrictionRevision !== undefined)
+            return response;
+        // Reuse the original signed input and re-establish current durable evidence.
+        // A missing prerequisite or any higher policy keeps the original unknown.
+        const decision = this.decide(delivery);
+        if (decision.status === "applied" && this.commitDecision(delivery, decision, true)) {
+            return (await this.acknowledge(delivery)).response;
+        }
+        return response;
+    }
+    matchesOriginalUnknown(delivery, ack) {
+        return ack.operationId === delivery.operationId && ack.status === "unknown" && ack.resultRevision === null
+            && ack.controlCursor === delivery.cursor && ack.error === null
+            && ack.resultDigest === controlAckResultDigest(this.hostId, delivery, { operationId: ack.operationId,
+                status: ack.status, resultRevision: null, controlCursor: ack.controlCursor, error: null });
     }
     /** Exact match between a center-stored ACK and our durable operation result. */
     ackMatchesStored(ack, stored) {
@@ -237,43 +387,37 @@ export class PlatformControlClient {
      * atomic replace) so the cursor and the applied policy never diverge.
      */
     finalizeAfterAck(delivery, response) {
-        const install = this.planSnapshotInstall(response?.delivery?.snapshot);
-        const now = Date.now();
-        this.authority.mutate((draft) => {
-            draft.controlCursor = Math.max(draft.controlCursor, delivery.cursor);
-            if (install) {
-                draft.policy = install;
-                draft.policyRevision = Math.max(draft.policyRevision, install.policyRevision);
-                for (const revocation of install.revokedLoginSessions) {
-                    if (!draft.revokedLoginSessions.some((r) => r.loginSessionId === revocation.loginSessionId)) {
-                        draft.revokedLoginSessions.push(revocation);
-                    }
-                }
-                draft.audit.push({ at: now, event: "policy.install", detail: { policyRevision: install.policyRevision } });
-            }
-        });
+        const stored = this.authority.operationResult(delivery.operationId);
+        if (!stored || !response?.ack || !this.ackMatchesStored(response.ack, stored)) {
+            throw new Error(`control: ACK mismatch for ${delivery.operationId}`);
+        }
+        this.checkDelivery(delivery, stored);
+        const returned = response.delivery;
+        if (stored.frozenPolicyDigest && (!returned || deliveryDigest(returned) !== stored.deliveryDigest
+            || returned.snapshot == null || sha256Hex(platformCanonicalJson(returned.snapshot)) !== stored.frozenPolicyDigest)) {
+            throw new Error(`control: ACK frozen proposal mismatch for ${delivery.operationId}`);
+        }
+        const clearsRestriction = stored.status === "applied" && stored.desiredRevision === this.authority.current.pendingRestrictionRevision;
+        if ((stored.reconcilesUnknown || clearsRestriction) && (!returned || deliveryDigest(returned) !== stored.deliveryDigest)) {
+            throw new Error(`control: ACK original delivery mismatch for ${delivery.operationId}`);
+        }
+        // All effects, including the frozen policy, were committed before POST.
+        if (delivery.cursor > this.authority.current.controlCursor || stored.reconcilesUnknown) {
+            this.authority.mutate((draft) => {
+                draft.controlCursor = Math.max(draft.controlCursor, delivery.cursor);
+                delete draft.operationResults[delivery.operationId].reconcilesUnknown;
+                if (stored.status === "applied" && stored.desiredRevision === draft.pendingRestrictionRevision)
+                    delete draft.pendingRestrictionRevision;
+            });
+        }
         this.pendingAcks.delete(delivery.operationId);
     }
-    /** Verify an ACK-carried snapshot and decide whether it strictly advances. */
-    planSnapshotInstall(raw) {
-        if (raw == null)
-            return undefined;
-        const snapshot = this.verifyPolicy(raw);
-        if (!snapshot) {
-            this.trust.halt("policy-install:signature-invalid");
-            return undefined;
+    checkDelivery(delivery, stored) {
+        if (stored?.deliveryDigest && deliveryDigest(delivery) !== stored.deliveryDigest) {
+            throw new Error(`control: original delivery mismatch for ${delivery.operationId}`);
         }
-        const current = this.authority.current.policy;
-        if (!current)
-            return snapshot;
-        const decision = decidePlatformPolicyInstall(current, snapshot, this.time());
-        if (!decision.ok)
-            return undefined; // verified but stale/conflicting: keep higher local snapshot
-        if (decision.value === "reuse")
-            return undefined;
-        return snapshot;
     }
-    decide(delivery, stored) {
+    decide(delivery) {
         const currentRevision = this.authority.current.policyRevision;
         if (delivery.kind === "login-revocation") {
             const revocation = this.verifyRevocation(delivery.revocation);
@@ -284,19 +428,28 @@ export class PlatformControlClient {
             return { status: "applied", resultRevision: delivery.desiredRevision, error: null, revocation };
         }
         if (delivery.kind === "policy") {
-            const snapshot = this.verifyPolicy(delivery.snapshot);
-            if (!snapshot)
+            const signed = this.verifyPolicy(delivery.snapshot);
+            if (!signed)
                 return { status: "failed", resultRevision: null, error: "auth/invalid" };
+            const snapshot = signed.payload;
+            const prior = this.authority.current.policy;
+            const initialShared = !prior && snapshot.mode === "shared";
+            if (initialShared && !this.sessions?.coordinated)
+                return { status: "blocked", resultRevision: null, error: "authority/unavailable" };
+            if (prior && (prior.mode !== snapshot.mode || prior.exclusiveOwnerAccountId !== snapshot.exclusiveOwnerAccountId)) {
+                return { status: "blocked", resultRevision: null, error: "revision/conflict" };
+            }
             // Never replace a newer local signed snapshot with an older/regressing one.
             // Compare signed-to-signed through the protocol decision against the
             // *pristine* current signed payload (the revocation overlay lives elsewhere
             // and must not corrupt this comparison).
             const current = this.authority.current.policy;
             if (!current) {
-                if (snapshot.policyRevision !== delivery.desiredRevision) {
+                if (snapshot.policyRevision !== delivery.desiredRevision || (initialShared && delivery.baseAppliedRevision !== currentRevision)) {
                     return { status: "blocked", resultRevision: null, error: "revision/conflict" };
                 }
-                return { status: "applied", resultRevision: delivery.desiredRevision, error: null, snapshot, policyRevision: snapshot.policyRevision };
+                return { status: "applied", resultRevision: delivery.desiredRevision, error: null, snapshot: signed,
+                    policyRevision: snapshot.policyRevision, ...(initialShared ? { initialShared: true } : {}) };
             }
             const policyDecision = decidePlatformPolicyInstall(current, snapshot, this.time());
             if (!policyDecision.ok) {
@@ -311,93 +464,73 @@ export class PlatformControlClient {
             if (snapshot.policyRevision !== delivery.desiredRevision) {
                 return { status: "blocked", resultRevision: null, error: "revision/conflict" };
             }
-            return { status: "applied", resultRevision: delivery.desiredRevision, error: null, snapshot, policyRevision: snapshot.policyRevision };
+            return { status: "applied", resultRevision: delivery.desiredRevision, error: null, snapshot: signed, policyRevision: snapshot.policyRevision };
         }
         // kind === 'operation'
         const operation = parseControlOperation(delivery.operation);
         if (!operation)
             return { status: "failed", resultRevision: null, error: "request/invalid" };
-        if (delivery.desiredRevision !== operation.desiredRevision || operation.expectedRevision + 1 !== delivery.desiredRevision) {
+        if (delivery.operationId !== operation.operationId || delivery.cursor !== operation.controlCursor
+            || delivery.desiredRevision !== operation.desiredRevision || operation.expectedRevision + 1 !== delivery.desiredRevision) {
             return { status: "blocked", resultRevision: null, error: "revision/conflict" };
         }
-        // B-01: a late mode result never overrides a higher complete snapshot.
+        // An uncommitted older gain cannot start once a later restriction is known.
+        if (delivery.desiredRevision < (this.authority.current.pendingRestrictionRevision ?? 0) && !isRestrictiveControl(operation)) {
+            return { status: "blocked", resultRevision: null, error: "revision/conflict" };
+        }
+        // A late mode result never overrides a higher complete snapshot.
         if (delivery.desiredRevision < currentRevision) {
             return { status: "unknown", resultRevision: null, error: null };
         }
-        // Mode ops are only valid against the exact expected revision, but the
-        // bridge may have missed intermediate center-only revisions (e.g. an
-        // approved registration) so gate on the delivery's base applied revision.
-        if (operation.type === "instance.mode.set") {
-            if (delivery.baseAppliedRevision < currentRevision) {
-                return { status: "blocked", resultRevision: null, error: "revision/conflict" };
-            }
-            // Fail-closed availability gate comes FIRST: when the host cannot durably
-            // apply a mode change at all (no verified provider / no fixed-owner
-            // authority), the delivery is `authority/unavailable` regardless of
-            // whether the center froze a target snapshot into it. Only a host that
-            // *could* apply the mode change treats a missing/invalid snapshot as a
-            // revision conflict (C-02). The callback receives `undefined` here so it
-            // never side-effects a claim for a proposal that failed verification.
-            const proposal = this.verifyPolicy(delivery.snapshot);
-            if (proposal === null && !this.canApplyMode(undefined, delivery.operationId)) {
-                return { status: "blocked", resultRevision: null, error: "authority/unavailable" };
-            }
-            // C-02: `applied` may only be ACKed after the FULL target host authority
-            // (mode + owner + policy at `desiredRevision`) is durably committed. The
-            // center delivers that target as a signed proposal snapshot; without it
-            // there is nothing durable to commit, so a bare revision bump must not be
-            // reported as applied.
-            if (proposal === null) {
-                return { status: "blocked", resultRevision: null, error: "revision/conflict" };
-            }
-            const payload = operation.payload;
-            if (proposal.policyRevision !== delivery.desiredRevision || proposal.hostId !== this.hostId
-                || proposal.mode !== payload.mode
-                || (payload.mode === "exclusive"
-                    ? proposal.exclusiveOwnerAccountId !== payload.exclusiveOwnerAccountId
-                    : proposal.exclusiveOwnerAccountId !== null)) {
-                return { status: "blocked", resultRevision: null, error: "revision/conflict" };
-            }
-            // Never regress/conflict with what is already durable locally; an exact
-            // reuse still ACKs applied (idempotent re-delivery after a lost ACK).
-            const prior = this.authority.current.policy;
-            if (prior !== null) {
-                const install = decidePlatformPolicyInstall(prior, proposal, this.time());
-                if (!install.ok)
-                    return { status: "blocked", resultRevision: null, error: "revision/conflict" };
-                if (install.value === "reuse") {
-                    if (!this.canApplyMode(proposal, delivery.operationId))
-                        return { status: "blocked", resultRevision: null, error: "authority/unavailable" };
-                    return { status: "applied", resultRevision: delivery.desiredRevision, error: null, policyRevision: proposal.policyRevision };
+        const prior = this.authority.current.policy;
+        const snapshot = this.verifyPolicy(delivery.snapshot);
+        const proposal = snapshot?.payload;
+        const blocked = (error) => ({ status: "blocked", resultRevision: null, error });
+        const applied = () => ({ status: "applied", resultRevision: delivery.desiredRevision, error: null,
+            snapshot: snapshot ?? undefined, policyRevision: delivery.desiredRevision });
+        if (operation.type === "instance.mode.set" || operation.type === "session.owner.assign") {
+            // C's exclusive first claim remains independent of D's conversion path.
+            const initialExclusiveClaim = operation.type === "instance.mode.set" && operation.payload.mode === "exclusive"
+                && (!prior || !!proposal?.fixedOwnerDomainId) && !this.sessions?.coordinated;
+            if (!initialExclusiveClaim && !this.sessions?.coordinated)
+                return blocked("authority/unavailable");
+            if (!proposal && initialExclusiveClaim && !this.canApplyMode(undefined, delivery.operationId))
+                return blocked("authority/unavailable");
+            if (!proposal || operation.payload.hostId !== this.hostId || proposal.policyRevision !== delivery.desiredRevision
+                || (initialExclusiveClaim ? delivery.baseAppliedRevision < currentRevision : delivery.baseAppliedRevision !== currentRevision)
+                || delivery.desiredRevision <= currentRevision
+                || (prior && !decidePlatformPolicyInstall(prior, proposal, this.time()).ok))
+                return blocked("revision/conflict");
+            if (operation.type === "instance.mode.set") {
+                if (proposal.mode !== operation.payload.mode || proposal.exclusiveOwnerAccountId !== operation.payload.exclusiveOwnerAccountId) {
+                    return blocked("revision/conflict");
                 }
+                if (initialExclusiveClaim)
+                    return this.canApplyMode(proposal, delivery.operationId) ? applied() : blocked("authority/unavailable");
+                if (!prior && proposal.mode === "shared")
+                    return { ...applied(), initialShared: true };
             }
-            if (!this.canApplyMode(proposal, delivery.operationId))
-                return { status: "blocked", resultRevision: null, error: "authority/unavailable" };
-            return {
-                status: "applied",
-                resultRevision: delivery.desiredRevision,
-                error: null,
-                snapshot: proposal,
-                policyRevision: proposal.policyRevision,
-            };
+            else if (!operation.payload.expectedAclRevision || !prior || prior.mode !== "shared" || proposal.mode !== "shared"
+                || proposal.exclusiveOwnerAccountId !== null || proposal.fixedOwnerDomainId !== undefined) {
+                return blocked("revision/conflict");
+            }
+            return { ...applied(), coordinated: operation };
         }
-        // Non-mode host-synced control: applies at its target revision. Restrictive
-        // controls make independent progress even while a mode op is still pending.
-        if (delivery.desiredRevision <= currentRevision) {
+        // Restrictive controls can make independent progress while a mode operation
+        // is pending. A signed projection may update permissions at this revision.
+        if (delivery.desiredRevision <= currentRevision)
             return { status: "unknown", resultRevision: null, error: null };
-        }
-        return {
-            status: "applied",
-            resultRevision: delivery.desiredRevision,
-            error: null,
-            policyRevision: isRestrictiveControl(operation) || operation.type !== undefined ? delivery.desiredRevision : undefined,
-        };
+        if (delivery.snapshot != null && (!proposal || proposal.policyRevision !== delivery.desiredRevision
+            || (!prior && proposal.mode === "shared")
+            || (prior && (proposal.mode !== prior.mode || proposal.exclusiveOwnerAccountId !== prior.exclusiveOwnerAccountId
+                || !decidePlatformPolicyInstall(prior, proposal, this.time()).ok))))
+            return blocked("revision/conflict");
+        return applied();
     }
-    commitDurable(delivery, decided) {
-        const now = Date.now();
-        // Track that this op is durably committed but not yet ACK-confirmed.
-        this.pendingAcks.add(delivery.operationId);
+    commitDurable(delivery, decided, update, reconcilesUnknown = false) {
+        const now = this.time().now;
         this.authority.mutate((draft) => {
+            update?.(draft);
             // NOTE: the durable control cursor is deliberately NOT advanced here. It is
             // advanced only after the ACK is accepted (see `finalizeAfterAck`), so a
             // lost ACK cannot leave our `afterCursor` ahead of the center's
@@ -417,11 +550,12 @@ export class PlatformControlClient {
                 // payload stays pristine; the overlay is the separate authoritative set.
             }
             if (decided.snapshot) {
-                draft.policy = decided.snapshot;
-                draft.policyRevision = Math.max(draft.policyRevision, decided.snapshot.policyRevision);
+                draft.signedPolicy = decided.snapshot;
+                draft.policy = decided.snapshot.payload;
+                draft.policyRevision = Math.max(draft.policyRevision, draft.policy.policyRevision);
                 // Fold the snapshot's revocations into the separate overlay (not into the
                 // signed payload object).
-                for (const revocation of decided.snapshot.revokedLoginSessions) {
+                for (const revocation of decided.snapshot.payload.revokedLoginSessions) {
                     if (!draft.revokedLoginSessions.some((r) => r.loginSessionId === revocation.loginSessionId)) {
                         draft.revokedLoginSessions.push(revocation);
                     }
@@ -447,20 +581,16 @@ export class PlatformControlClient {
                 resultDigest,
                 desiredRevision: delivery.desiredRevision,
                 at: now,
+                deliveryDigest: deliveryDigest(delivery),
+                ...((decided.initialShared || decided.coordinated || decided.snapshot?.payload.fixedOwnerDomainId && delivery.kind === "operation"
+                    && parseControlOperation(delivery.operation)?.type === "instance.mode.set") && decided.snapshot
+                    ? { frozenPolicyDigest: sha256Hex(platformCanonicalJson(decided.snapshot)) } : {}),
+                ...(reconcilesUnknown ? { reconcilesUnknown: true } : {}),
             };
             draft.operationResults[delivery.operationId] = record;
             draft.audit.push({ at: now, event: `control.${delivery.kind}.${decided.status}`, operationId: delivery.operationId, detail: { cursor: delivery.cursor, desiredRevision: delivery.desiredRevision } });
         });
-    }
-    buildAck(delivery, decided) {
-        const result = {
-            operationId: delivery.operationId,
-            status: decided.status,
-            resultRevision: decided.resultRevision,
-            controlCursor: delivery.cursor,
-            error: decided.error,
-        };
-        return { ...result, resultDigest: controlAckResultDigest(this.hostId, delivery, result) };
+        this.pendingAcks.add(delivery.operationId);
     }
     async postAck(ack) {
         const { headers, body } = await signPlatformRequest(this.transport, this.signer, {
@@ -475,19 +605,14 @@ export class PlatformControlClient {
         }
         return response.json();
     }
-    /**
-     * Install the signed policy snapshot returned by an ACK/reconciliation — done
-     * inside `finalizeAfterAck` together with the cursor advance (single commit
-     * unit). See `planSnapshotInstall`.
-     */
-    /** Reconcile a lost ACK by the ORIGINAL operationId (never a fresh id). */
+    /** Reconcile a lost ACK by the original operation ID. */
     async reconcile(operationId, afterCursor) {
         const poll = await this.poll(afterCursor, [operationId], 0);
+        this.observeRestriction(poll);
         const entry = poll.reconciliation[0];
         if (!entry)
             return null;
-        await this.acceptReconciled(entry);
-        return { delivery: entry.delivery, ack: entry.ack, operation: entry.operation };
+        return this.acceptReconciled(entry, poll.deliveries.length === 0);
     }
     verifyRevocation(raw) {
         const keyset = this.trust.keyset;
@@ -521,13 +646,11 @@ export class PlatformControlClient {
             time: this.time(),
             verify: this.verify,
         });
-        if (!verified.ok)
+        if (!verified.ok || verified.value.purpose !== "host-policy" || verified.value.payload.hostId !== this.hostId)
             return null;
-        // C-04: persist the signed lifetime high-water before installing/using the
-        // snapshot. A failed write halts the trust chain (fail closed) — it never
-        // lets the object be used without the durable watermark.
+        // Persist the signed lifetime before a verified proposal may be used.
         this.recordVerifiedLifetime(verified.value);
-        return parseHostPolicySnapshot(verified.value.payload);
+        return verified.value;
     }
     /** Durable per-key signed-lifetime high-water; a failed write halts trust. */
     recordVerifiedLifetime(signed) {
@@ -540,9 +663,9 @@ export class PlatformControlClient {
                 this.trust.halt(`lifetime:${reason}`);
             }
             catch {
-                // A halt that cannot be persisted still leaves authorization fail-closed
-                // for this process; the next boot re-reads the durable trust file.
+                // An unsuccessful halt also aborts this operation before ACK.
             }
+            throw new PlatformSessionError("authority/unavailable");
         }
     }
 }

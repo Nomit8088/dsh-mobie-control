@@ -168,7 +168,7 @@ export class WorkspaceService {
    * refusing", so `false` and omission already mean the same thing there and the
    * bridge must not invent a third state.
    */
-  async archiveSession(request: { sessionId: string; stopActivity?: boolean }): Promise<{ archivedSessionIds: string[] }> {
+  async archiveSession(request: { sessionId: string; stopActivity?: boolean }, scope?: OrganizationScope): Promise<{ archivedSessionIds: string[] }> {
     this.requireOrganization();
     const sessionId = this.validateSessionId(request.sessionId);
     const stopActivity = request.stopActivity;
@@ -176,11 +176,12 @@ export class WorkspaceService {
       throw new BridgeError("protocol/args-invalid", "stopActivity must be a boolean");
     }
     try {
+      scope?.authorize();
       const value = await this.controller!.archiveSession!({
         sessionId,
         ...(stopActivity === undefined ? {} : { stopActivity }),
       });
-      return { archivedSessionIds: this.requireIdList(value.archivedSessionIds, "archivedSessionIds") };
+      return { archivedSessionIds: this.scopedIdList(value.archivedSessionIds, "archivedSessionIds", scope) };
     } catch (error) {
       throw mapOrganizationError(error, "session/archive-failed");
     }
@@ -191,12 +192,13 @@ export class WorkspaceService {
    * treats this as idempotent and skips its existence check, so an already
    * unarchived — or already deleted — id resolves instead of failing.
    */
-  async unarchiveSession(request: { sessionId: string }): Promise<{ archivedSessionIds: string[] }> {
+  async unarchiveSession(request: { sessionId: string }, scope?: OrganizationScope): Promise<{ archivedSessionIds: string[] }> {
     this.requireOrganization();
     const sessionId = this.validateSessionId(request.sessionId);
     try {
+      scope?.authorize();
       const value = await this.controller!.unarchiveSession!({ sessionId });
-      return { archivedSessionIds: this.requireIdList(value.archivedSessionIds, "archivedSessionIds") };
+      return { archivedSessionIds: this.scopedIdList(value.archivedSessionIds, "archivedSessionIds", scope) };
     } catch (error) {
       throw mapOrganizationError(error, "session/unarchive-failed");
     }
@@ -207,23 +209,25 @@ export class WorkspaceService {
    * order is "most recently pinned first" and IS the display order of the pinned
    * block — unlike the archive set, whose order carries no meaning.
    */
-  async pinSession(request: { sessionId: string }): Promise<{ pinnedSessionIds: string[] }> {
+  async pinSession(request: { sessionId: string }, scope?: OrganizationScope): Promise<{ pinnedSessionIds: string[] }> {
     this.requireOrganization();
     const sessionId = this.validateSessionId(request.sessionId);
     try {
+      scope?.authorize();
       const value = await this.controller!.pinSession!({ sessionId });
-      return { pinnedSessionIds: this.requireIdList(value.pinnedSessionIds, "pinnedSessionIds") };
+      return { pinnedSessionIds: this.scopedIdList(value.pinnedSessionIds, "pinnedSessionIds", scope) };
     } catch (error) {
       throw mapOrganizationError(error, "session/pin-failed");
     }
   }
 
-  async unpinSession(request: { sessionId: string }): Promise<{ pinnedSessionIds: string[] }> {
+  async unpinSession(request: { sessionId: string }, scope?: OrganizationScope): Promise<{ pinnedSessionIds: string[] }> {
     this.requireOrganization();
     const sessionId = this.validateSessionId(request.sessionId);
     try {
+      scope?.authorize();
       const value = await this.controller!.unpinSession!({ sessionId });
-      return { pinnedSessionIds: this.requireIdList(value.pinnedSessionIds, "pinnedSessionIds") };
+      return { pinnedSessionIds: this.scopedIdList(value.pinnedSessionIds, "pinnedSessionIds", scope) };
     } catch (error) {
       throw mapOrganizationError(error, "session/unpin-failed");
     }
@@ -253,6 +257,7 @@ export class WorkspaceService {
   async reorderSession(
     request: { sessionId: string; beforeSessionId?: string; workspaceId?: string },
     containerSessions: readonly SessionSummary[],
+    scope?: OrganizationScope,
   ): Promise<{ workspaceId: string; sessionIds: string[] }> {
     this.requireOrganization();
     const store = this.requireManualOrder();
@@ -280,7 +285,9 @@ export class WorkspaceService {
       members.push(beforeSessionId);
     }
     const next = reorderContainer(effectiveContainerOrder(members, store.get(key)), sessionId, beforeSessionId);
-    await store.set(key, next);
+    scope?.authorize();
+    await store.set(key, next, scope && (() => scope.authorize()));
+    scope?.authorize();
     if (key !== UNGROUPED_CONTAINER_KEY && beforeSessionId !== sessionId) {
       try {
         await this.controller!.insertSessionBefore!({
@@ -298,7 +305,13 @@ export class WorkspaceService {
         );
       }
     }
-    return { workspaceId: key, sessionIds: next };
+    return { workspaceId: key, sessionIds: this.scopedIdList(next, "sessionIds", scope) };
+  }
+
+  private scopedIdList(value: unknown, field: string, scope?: OrganizationScope): string[] {
+    scope?.authorize();
+    const ids = this.requireIdList(value, field);
+    return scope ? ids.filter((id) => scope.canRead(id)) : ids;
   }
 
   private requireOrganization(): void {
@@ -383,20 +396,20 @@ export class WorkspaceService {
    * an agent is working in it. Counting here costs one extra pass over rows the
    * caller already materialized, so no second upstream read is introduced.
    */
-  list(visibleSessions: readonly SessionSummary[]): WorkspaceListValue {
+  list(visibleSessions: readonly SessionSummary[], canRead?: (sessionId: string) => boolean): WorkspaceListValue {
     if (this.registry === undefined) throw new BridgeError("workspace/unavailable");
     const counts = new Map<string, number>();
     const running = new Map<string, number>();
     for (const session of visibleSessions) {
       const workspaceId = session.workspaceId;
-      if (workspaceId === undefined) continue;
+      if (workspaceId === undefined || (canRead && !canRead(session.sessionId))) continue;
       counts.set(workspaceId, (counts.get(workspaceId) ?? 0) + 1);
       if (session.running === true) running.set(workspaceId, (running.get(workspaceId) ?? 0) + 1);
     }
     const items: WorkspaceSummary[] = this.registry.list().map((workspace) => ({
       workspaceId: String(workspace.id),
       title: workspace.title,
-      path: workspace.path,
+      path: canRead && !counts.has(String(workspace.id)) ? "" : workspace.path,
       sessionCount: counts.get(String(workspace.id)) ?? 0,
       // Always emitted, zero included: the host CAN see every workspace, so a
       // zero is a fact here, unlike the absent-field case on an older bridge.
@@ -410,10 +423,10 @@ export class WorkspaceService {
     const pinned = this.pinnedSessionIds();
     return {
       items,
-      archivedSessionIds: [...this.registry.archivedSessionIds],
+      archivedSessionIds: [...this.registry.archivedSessionIds].filter((id) => canRead?.(id) ?? true),
       // Only when the registry really exposes a pin set; a host without one must
       // not look like a host with an empty one (§5.8.4).
-      ...(pinned === undefined ? {} : { pinnedSessionIds: [...pinned] }),
+      ...(pinned === undefined ? {} : { pinnedSessionIds: [...pinned].filter((id) => canRead?.(id) ?? true) }),
       ...(resolved === undefined ? {} : { defaultWorkspaceId: resolved }),
     };
   }
@@ -527,6 +540,11 @@ export class WorkspaceService {
  * reports as a generic `gateway/bad-request` — lands on the verb's own
  * `session/*-failed` code.
  */
+interface OrganizationScope {
+  authorize(): void;
+  canRead(sessionId: string): boolean;
+}
+
 export function mapOrganizationError(error: unknown, fallback: string): BridgeError {
   if (error instanceof BridgeError) return error;
   const candidate = error as { code?: unknown; message?: unknown; details?: unknown };

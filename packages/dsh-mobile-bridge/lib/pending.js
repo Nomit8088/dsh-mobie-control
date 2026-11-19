@@ -113,6 +113,7 @@ export class PendingManager {
     byEventId = new Map();
     retained = new Map();
     revision = 0;
+    scopedRevisions = new Map();
     counter = 0;
     ownerGeneration = 0;
     asked = new Map();
@@ -247,6 +248,7 @@ export class PendingManager {
             sessionId,
             agentId: frame.agentId,
             callId,
+            callIdVerified: waitCallId !== undefined,
             phase: "open",
             answerPath: "waterfall",
             questions,
@@ -304,13 +306,24 @@ export class PendingManager {
      * session through `session/history` is cold-safe and does not activate an Agent
      * (implementation-facts.md §A5), so this is safe to do on the close path.
      */
+    matchesApproval(record, evidence) {
+        if (record.kind !== "approval" || record.sessionId !== evidence.sessionId)
+            return false;
+        if (this.deps.strictApprovalEvidence || record.guardedAnswer)
+            return evidence.callId !== undefined && record.callId === evidence.callId;
+        return (evidence.callId === undefined || record.callId === evidence.callId) &&
+            (evidence.toolName === undefined || record.toolName === evidence.toolName);
+    }
     async settleApprovalFromSessionEvents(record) {
         if (record.kind !== "approval")
             return false;
-        const tracked = [...this.asked.values()].find((entry) => entry.sessionId === record.sessionId &&
+        const matches = [...this.asked.values()].filter((entry) => entry.sessionId === record.sessionId &&
             (record.callId === undefined || entry.callId === record.callId) &&
             (record.toolName === undefined || entry.toolName === record.toolName));
-        if (tracked === undefined)
+        const [tracked] = matches;
+        if (!tracked || matches.length !== 1 || !this.matchesApproval(record, tracked))
+            return false;
+        if ([...this.live.values()].filter((candidate) => this.matchesApproval(candidate, tracked)).length !== 1)
             return false;
         try {
             const page = await this.deps.sessions.page({
@@ -324,65 +337,107 @@ export class PendingManager {
             this.asked.delete(tracked.id);
             // The phone did not answer this one: mark it external so the UI can say
             // "handled on another client" alongside the recovered outcome.
-            this.settle(record, decided, "durable", { external: true });
+            this.settle(record, decided, "durable", { external: true, exact: tracked.callId !== undefined && tracked.callId === record.callId });
             return true;
         }
         catch {
             return false;
         }
     }
-    async respond(deviceId, bindingId, pendingId, kind, payload) {
+    async respond(deviceId, bindingId, pendingId, kind, payload, authorize, operationId) {
         if (this.disposed)
             throw new BridgeError("interaction/unavailable", "bridge is stopping");
         const record = this.live.get(pendingId) ?? this.retained.get(pendingId);
         if (record === undefined)
-            throw new BridgeError("interaction/unknown-pending");
-        if (record.kind !== kind)
-            throw new BridgeError("protocol/args-invalid", "pending kind mismatch");
-        if (record.closedReason === "revoked")
-            throw new BridgeError("interaction/revoked");
-        if (record.settleState === "failed")
-            throw new BridgeError("interaction/unavailable", "the host rejected this answer");
+            throw new BridgeError(authorize ? "resource/not-found" : "interaction/unknown-pending");
         const checkStillAvailable = () => {
+            authorize?.(record.sessionId);
             if (this.disposed)
                 throw new BridgeError("interaction/unavailable", "bridge is stopping");
             if (record.closedReason === "revoked")
                 throw new BridgeError("interaction/revoked");
         };
+        checkStillAvailable();
+        if (record.kind !== kind)
+            throw new BridgeError("protocol/args-invalid", "pending kind mismatch");
+        if (record.settleState === "failed")
+            throw new BridgeError("interaction/unavailable", "the host rejected this answer");
+        if (record.answerUnknown && record.settleState !== "settled")
+            throw new BridgeError("operation/unknown");
         const value = JSON.stringify({ kind, value: kind === "approval" ? payload.value : payload.answers });
+        const checkResult = (result) => {
+            if (!authorize || !operationId)
+                return result;
+            const evidence = this.settledAnswerEvidence(deviceId, bindingId, pendingId, kind, operationId, (submitted) => JSON.stringify(submitted) === JSON.stringify(payload));
+            if (evidence)
+                return { ...result, ...evidence };
+            if (result.settleState === "settled")
+                throw new BridgeError("operation/unknown");
+            return result;
+        };
         const inFlight = this.submitting.get(pendingId);
         if (inFlight !== undefined) {
             if (inFlight.value !== value)
                 throw new BridgeError("interaction/conflict", "a different answer is being submitted");
-            const result = await inFlight.promise;
-            checkStillAvailable();
-            return { ...result, duplicate: true };
+            try {
+                const result = await inFlight.promise;
+                checkStillAvailable();
+                return checkResult({ ...result, duplicate: true });
+            }
+            catch (error) {
+                checkStillAvailable();
+                throw error;
+            }
         }
         const previousAnswer = record.answer;
-        const promise = this.respondOnce(deviceId, bindingId, pendingId, kind, payload);
-        this.submitting.set(pendingId, { value, promise });
-        try {
-            const result = await promise;
+        let invoked = false;
+        const admit = () => {
             checkStillAvailable();
-            return result;
-        }
-        catch (error) {
-            // A synchronous dependency failure or transport exception did not produce
-            // an upstream acknowledgement. Leave the live card retryable. Previously
-            // its answer survived the exception and retry returned duplicate success
-            // without ever contacting DSH. Durable settlement/revocation wins races.
-            if (record !== undefined && this.live.get(pendingId) === record && record.settleState === "submitted") {
+            if (this.live.get(pendingId) !== record || !record.answerable)
+                throw new BridgeError("interaction/unavailable");
+            if (authorize)
+                record.guardedAnswer = true;
+        };
+        const markInvoked = (value = true) => {
+            invoked = value;
+            if (authorize && operationId) {
+                record.attempt = value ? { operationId, payload: structuredClone(payload), acknowledged: false } : undefined;
+            }
+        };
+        const acknowledge = () => {
+            if (record.attempt?.operationId === operationId && record.attempt)
+                record.attempt.acknowledged = true;
+        };
+        const promise = this.respondOnce(deviceId, bindingId, pendingId, kind, payload, admit, markInvoked, acknowledge, authorize !== undefined).catch((error) => {
+            if (authorize && invoked && record.closedReason !== "failed" && record.settleState !== "settled") {
+                record.answerUnknown = true;
+                this.scheduleSettleGrace(record, OPEN_QUESTION_SETTLE_GRACE_MS);
+                throw new BridgeError("operation/unknown");
+            }
+            // Legacy owner transport failures permit a retry. A guard failure
+            // before host admission leaves the card available to other recipients.
+            if (!authorize && this.live.get(pendingId) === record && record.settleState === "submitted") {
                 record.answer = previousAnswer;
                 record.settleState = "pending";
                 this.bumpRevision();
             }
+            throw error;
+        });
+        this.submitting.set(pendingId, { value, promise });
+        try {
+            const result = await promise;
+            checkStillAvailable();
+            return checkResult(result);
+        }
+        catch (error) {
+            checkStillAvailable();
             throw error;
         }
         finally {
             this.submitting.delete(pendingId);
         }
     }
-    async respondOnce(deviceId, bindingId, pendingId, kind, payload) {
+    async respondOnce(deviceId, bindingId, pendingId, kind, payload, admit, markInvoked, acknowledge, guarded) {
         const live = this.live.get(pendingId);
         const retained = this.retained.get(pendingId);
         if (live === undefined && retained === undefined)
@@ -409,17 +464,20 @@ export class PendingManager {
             const value = payload.value;
             if (value !== "allowed-once" && value !== "rejected")
                 throw new BridgeError("protocol/args-invalid", "approval value must be allowed-once or rejected");
+            if (record.eventId === undefined)
+                throw new BridgeError("interaction/unavailable", "pending has no live event handle");
+            admit();
             record.answer = { value, deviceId, ...(bindingId === undefined ? {} : { bindingId }), at: this.now() };
             record.settleState = "submitted";
             this.bumpRevision();
-            if (record.eventId === undefined)
-                throw new BridgeError("interaction/unavailable", "pending has no live event handle");
+            markInvoked();
             const result = await this.deps.owner.respond(record.eventId, { kind: "result", value });
             if (!result.ok) {
                 record.settleState = "failed";
                 this.close(record, "failed", { external: false });
                 throw new BridgeError("internal/upstream-error", "approval answer was not accepted by the host");
             }
+            acknowledge();
             this.scheduleSettleGrace(record, OPEN_QUESTION_SETTLE_GRACE_MS);
             return { submitted: true, settleState: "submitted", duplicate: false };
         }
@@ -435,38 +493,49 @@ export class PendingManager {
             throw new BridgeError("interaction/unavailable", "question is no longer answerable");
         }
         if (record.phase === "continued" || record.answerPath === "answer") {
-            if (record.callId === undefined)
-                throw new BridgeError("interaction/answer-path-mismatch", "continued question has no callId");
+            if (record.callId === undefined || (guarded && !record.callIdVerified)) {
+                throw new BridgeError("interaction/answer-path-mismatch", "continued question has no verified callId");
+            }
             const agent = await this.deps.sessions.resolveAgent(record.sessionId);
+            admit();
             let accepted = false;
             try {
+                markInvoked();
                 accepted = this.deps.userQuestions.answer(agent, record.callId, { answers });
             }
             catch (error) {
                 const code = error?.code;
-                if (code === "REPLY_QUEUED")
+                if (code === "REPLY_QUEUED") {
+                    markInvoked(false);
                     throw new BridgeError("interaction/conflict", "answer already queued");
+                }
                 throw new BridgeError("interaction/unavailable", error instanceof Error ? error.message : String(error));
             }
-            if (!accepted)
+            if (!accepted) {
+                markInvoked(false);
                 throw new BridgeError("interaction/unavailable", "question is no longer continued");
+            }
             record.answer = { value: answers, deviceId, ...(bindingId === undefined ? {} : { bindingId }), at: this.now() };
             record.settleState = "queued";
+            acknowledge();
             this.bumpRevision();
             this.scheduleSettleGrace(record, CONTINUED_QUESTION_SETTLE_GRACE_MS);
             return { submitted: true, settleState: "queued", duplicate: false };
         }
         if (record.eventId === undefined)
             throw new BridgeError("interaction/unavailable");
+        admit();
         record.answer = { value: answers, deviceId, ...(bindingId === undefined ? {} : { bindingId }), at: this.now() };
         record.settleState = "submitted";
         this.bumpRevision();
+        markInvoked();
         const result = await this.deps.owner.respond(record.eventId, { kind: "result", value: { answers } });
         if (!result.ok) {
             record.settleState = "failed";
             this.close(record, "failed", { external: false });
             throw new BridgeError("internal/upstream-error", "question answer was not accepted by the host");
         }
+        acknowledge();
         this.scheduleSettleGrace(record, OPEN_QUESTION_SETTLE_GRACE_MS);
         return { submitted: true, settleState: "submitted", duplicate: false };
     }
@@ -487,15 +556,18 @@ export class PendingManager {
             return;
         record.phase = "continued";
         record.answerPath = "answer";
-        if (callId !== undefined)
+        if (callId !== undefined && !record.callIdVerified)
             record.callId = callId;
         this.bumpRevision();
         this.broadcastRecord(record);
         this.deps.log("info", "question " + record.pendingId + " migrated open -> continued (callId " + (record.callId ?? "?") + ")");
     }
-    settleQuestion(record, answers, source) {
+    settleQuestion(record, answers, source, exact = false) {
+        if (record.guardedAnswer && !exact)
+            return;
         record.answerable = false;
         record.settleState = "settled";
+        record.outcomeExact = exact;
         record.outcome = { answers };
         record.outcomeSource = source;
         record.settledAt = this.now();
@@ -566,7 +638,7 @@ export class PendingManager {
                 continue;
             const settledAnswers = settledById.get(record.callId);
             if (settledAnswers !== undefined) {
-                this.settleQuestion(record, settledAnswers, "durable");
+                this.settleQuestion(record, settledAnswers, "durable", record.callIdVerified === true);
                 continue;
             }
             const active = activeById.get(record.callId);
@@ -640,15 +712,92 @@ export class PendingManager {
     workspaceIdOf(record) {
         return this.deps.workspaceIdForSession?.(record.sessionId);
     }
-    list() {
-        return { revision: this.revision, items: [...this.live.values()].map((record) => this.listItem(record)) };
+    sessionIdFor(pendingId) {
+        return (this.live.get(pendingId) ?? this.retained.get(pendingId))?.sessionId;
     }
-    sendSnapshotTo(connection) {
+    /** Inspect the originating attempt without retrying any host call. */
+    settledAnswerEvidence(deviceId, bindingId, pendingId, kind, operationId, matchesPayload) {
+        const record = this.retained.get(pendingId);
+        const attempt = record?.attempt;
+        if (record?.kind !== kind || record.settleState !== "settled" || record.outcomeSource !== "durable" || !record.outcomeExact ||
+            record.answer?.deviceId !== deviceId || record.answer.bindingId !== bindingId ||
+            attempt?.operationId !== operationId || !attempt.acknowledged)
+            return undefined;
+        if (kind === "approval") {
+            if (attempt.payload.value === undefined || record.outcome !== attempt.payload.value)
+                return undefined;
+        }
+        else {
+            const wanted = parseAnswers(attempt.payload);
+            const recorded = parseAnswers(record.outcome);
+            if (wanted === undefined || recorded === undefined || JSON.stringify(wanted) !== JSON.stringify(recorded))
+                return undefined;
+        }
+        if (!matchesPayload(structuredClone(attempt.payload)))
+            return undefined;
+        return { submitted: true, settleState: "settled" };
+    }
+    audiences = new Map();
+    rememberCard(connection, pendingId, sessionId, kind) {
+        let audience = this.audiences.get(connection.id);
+        if (!audience) {
+            audience = { connection, cards: new Map() };
+            this.audiences.set(connection.id, audience);
+        }
+        audience.cards.set(pendingId, { sessionId, kind });
+    }
+    list(connection, canRead) {
+        const records = [...this.live.values()].filter((record) => canRead?.(record.sessionId) ?? true);
+        const items = records.map((record) => this.listItem(record));
+        if (!canRead)
+            return { revision: this.revision, items };
+        if (!connection)
+            return { revision: 0, items };
+        for (const record of records)
+            this.rememberCard(connection, record.pendingId, record.sessionId, record.kind);
+        const signature = JSON.stringify(items);
+        const last = this.scopedRevisions.get(connection.id);
+        const revision = last?.signature === signature ? last.revision : (last?.revision ?? 0) + 1;
+        this.scopedRevisions.set(connection.id, { signature, revision });
+        return { revision, items };
+    }
+    sendScoped(connection, frame, sessionId, canRead) {
+        if (!canRead(sessionId))
+            return;
+        if (frame.t === "approval/request" || frame.t === "question/request") {
+            this.rememberCard(connection, frame.pendingId, sessionId, frame.t === "approval/request" ? "approval" : "question");
+        }
+        if (frame.t === "interaction/closed")
+            this.audiences.get(connection.id)?.cards.delete(frame.pendingId);
+        this.deps.sendTo(connection, frame);
+    }
+    sendSnapshotTo(connection, canRead) {
         for (const record of this.live.values()) {
+            if (canRead && !canRead(record.sessionId))
+                continue;
             const frame = this.frameFor(record);
-            if (frame !== undefined)
+            if (!frame)
+                continue;
+            if (canRead)
+                this.sendScoped(connection, frame, record.sessionId, canRead);
+            else
                 this.deps.sendTo(connection, frame);
         }
+    }
+    retireSession(connectionId, sessionId) {
+        const audience = this.audiences.get(connectionId);
+        if (!audience)
+            return;
+        for (const [pendingId, card] of audience.cards) {
+            if (card.sessionId !== sessionId)
+                continue;
+            audience.cards.delete(pendingId);
+            this.deps.sendTo(audience.connection, makeInteractionClosed({ pendingId, kind: card.kind, reason: "revoked", at: this.now() }));
+        }
+    }
+    closeConnection(connectionId) {
+        this.audiences.delete(connectionId);
+        this.scopedRevisions.delete(connectionId);
     }
     /** Durable session-event evidence for approvals and questions. */
     onSessionEvent(sessionId, event) {
@@ -677,14 +826,15 @@ export class PendingManager {
             const asked = this.asked.get(data.id);
             if (asked === undefined)
                 return;
-            const record = [...this.live.values()].find((candidate) => candidate.kind === "approval" &&
-                candidate.sessionId === sessionId &&
-                (asked.callId === undefined || candidate.callId === asked.callId) &&
-                (asked.toolName === undefined || candidate.toolName === asked.toolName));
-            if (record === undefined)
+            if (asked.sessionId !== sessionId)
                 return;
+            const matches = [...this.live.values()].filter((candidate) => this.matchesApproval(candidate, asked));
+            if (matches.length !== 1)
+                return;
+            const [record] = matches;
             this.asked.delete(data.id);
-            this.settle(record, data.outcome, "durable");
+            if (data.outcome !== undefined)
+                this.settle(record, data.outcome, "durable", { exact: asked.callId !== undefined && asked.callId === record.callId });
             return;
         }
         if (event.type === "tool/call") {
@@ -723,9 +873,16 @@ export class PendingManager {
             }
             const answers = parsed !== undefined ? parseAnswers(parsed) : undefined;
             if (answers !== undefined) {
-                const target = candidates.find((candidate) => candidate.callId === toolCallId) ?? candidates.find((candidate) => candidate.answer !== undefined || candidate.cancelSeen === true) ?? candidates[0];
-                if (target !== undefined)
-                    this.settleQuestion(target, answers, "durable");
+                const exact = candidates.filter((candidate) => candidate.callIdVerified && candidate.callId === toolCallId);
+                if (exact.length === 1) {
+                    this.settleQuestion(exact[0], answers, "durable", true);
+                }
+                else if (exact.length === 0) {
+                    const legacy = candidates.filter((candidate) => !candidate.guardedAnswer);
+                    const target = legacy.find((candidate) => candidate.callId === toolCallId) ?? legacy.find((candidate) => candidate.answer !== undefined || candidate.cancelSeen === true) ?? legacy[0];
+                    if (target !== undefined)
+                        this.settleQuestion(target, answers, "durable");
+                }
                 return;
             }
             if (data.error !== undefined || data.message.isError === true) {
@@ -745,7 +902,9 @@ export class PendingManager {
                 return;
             const parsed = parseToolResultJson(data.content);
             const answers = parsed !== undefined ? parseAnswers(parsed) : undefined;
-            this.settleQuestion(record, answers ?? [], "durable");
+            if (answers !== undefined || !record.guardedAnswer) {
+                this.settleQuestion(record, answers ?? [], "durable", answers !== undefined && record.callIdVerified === true);
+            }
         }
     }
     frameFor(record) {
@@ -785,7 +944,7 @@ export class PendingManager {
     broadcastRecord(record) {
         const frame = this.frameFor(record);
         if (frame !== undefined)
-            this.deps.broadcast(frame);
+            this.deps.broadcast(frame, record.sessionId);
     }
     settle(record, value, source, options = {}) {
         if (record.settleTimer !== undefined) {
@@ -797,6 +956,7 @@ export class PendingManager {
             record.cancelTimer = undefined;
         }
         record.settleState = "settled";
+        record.outcomeExact = options.exact === true;
         record.outcome = value;
         record.outcomeSource = source;
         record.settledAt = this.now();
@@ -857,7 +1017,7 @@ export class PendingManager {
             ...(options.external === true ? { external: true } : {}),
             at: this.now(),
         });
-        this.deps.broadcast(frame);
+        this.deps.broadcast(frame, record.sessionId);
         this.scheduleRetentionCleanup();
     }
     scheduleRetentionCleanup() {

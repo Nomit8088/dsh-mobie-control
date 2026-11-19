@@ -151,7 +151,8 @@ const payloadChecks = {
     'instance.mode.set': v => platformExact(v, { hostId: host, mode, exclusiveOwnerAccountId: nullable(account) })
         && (v.mode === 'exclusive'
             ? v.exclusiveOwnerAccountId !== null : v.exclusiveOwnerAccountId === null),
-    'session.owner.assign': v => platformExact(v, { hostId: host, sessionId: text, ownerAccountId: account }),
+    'session.owner.assign': v => platformExact(v, { hostId: host, sessionId: text, ownerAccountId: account,
+        ...(record(v) && Object.hasOwn(v, 'expectedAclRevision') ? { expectedAclRevision: positive } : {}) }),
 };
 function oneOfBoolean(v) { return typeof v === 'boolean'; }
 const control = v => platformExact(v, { schemaVersion: literal(1), operationId: id('op_'), type: oneOf(CONTROL_OPERATION_TYPES),
@@ -168,7 +169,11 @@ const sessionAccess = v => platformExact(v, { schemaVersion: literal(1), hostId:
     ownerAccountId: nullable(account), visibility: oneOf(['private', 'shared']), sharedWithAccountIds: array(account, v => v), aclRevision: positive })
     && (v.visibility !== 'private' || v.sharedWithAccountIds.length === 0)
     && (!v.ownerAccountId ? v.visibility === 'private' : !v.sharedWithAccountIds.includes(v.ownerAccountId));
-const business = v => platformExact(v, { schemaVersion: literal(1), operationId: id('bop_'), hostId: host, accountId: account,
+export const isPlatformAccountId = (value) => account(value);
+export const isPlatformSessionId = (value) => text(value);
+export const isPlatformBusinessOperationId = (value) => id('bop_')(value);
+export const isPlatformShareTargetList = (value) => array(account, v => v, PLATFORM_MAX_MEMBERS)(value);
+const business = v => platformExact(v, { schemaVersion: literal(1), operationId: isPlatformBusinessOperationId, hostId: host, accountId: account,
     type: oneOf(['session.create', 'session.fork']), sourceSessionId: nullable(text), requestDigest: fingerprint, principal,
     admittedPolicyRevision: positive, sourceAclRevision: nullable(positive),
     evidence: e => platformExact(e, { requestId: nullable(text), messageId: nullable(text), sequence: nullable(platformInteger) }),

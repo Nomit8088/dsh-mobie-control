@@ -6,6 +6,8 @@
 
 统一平台的[阶段 A 工程契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)以共享包独立导出新版实体、规范编码/签名、keyset、控制/撤销与未知恢复。整改补齐显式模式 owner、签名时间载体、完整密钥寿命、descriptor snapshot、proof 容差及共享短回执，原缺陷已由[独立验收第 9 节](../gateway/plans/unified-platform-user-permissions/phase-a-review.md#9-整改独立复核2026-11-18)关闭。A-11 时间安全算术和 A-13 复跑见[最新证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md#17-阶段-b-研发准入整改与复跑2026-11-18)。阶段 C 隔离实现使用精确 `/mobile/v3`、`account/context/v2`、`platform/lease/v1` 和 `session/access/v1`。offer、宿主 challenge proof 和 App hello proof 全部验证后才允许 ready、同 binding 替换和业务发布；握手线协议双向 canonical JSON。模式 `applied` ACK 确认中心投递中已签名的完整 `host-policy` 提案，宿主在本机 authority 一次提交持久化后才应答；与在途模式交叉的限制性控制以各自更高 `policyRevision` 收敛（同一 `hostId:policyRevision` 不可重签不同字节）。生产平台业务启用依赖 A-04/A-05；未配置平台的 host-local 业务仍使用下文的 `mobile/v2` 与 `account/context/v1`。见[阶段 C 消费端契约](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)。
 
+阶段 D 的共享线协议沿用上述 v3 握手及能力位。隔离业务新增 `session/access/get`、`session/access/set`、`session/access/revoked` 和 `session/operation/get`，共享写入使用原业务 `operationId` 查询确认或未知状态。ACL 短回执、Bridge 未分配报告和管理员首次分配通过平台 HTTPS 控制路径交换。字段、作用域、修订和重试规则见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
+
 ## 1. 范围与责任
 
 手机业务只经 App 内嵌 Tailscale 用户态网络连接目标 bridge。bridge 是配对、设备绑定与业务授权的本地权威；网络登录不授予业务权限。Gateway 保留独立 APK 分发与管理。阶段 B 另提供隔离账号控制面及签名 API，生产业务签发仍受能力门槛约束。见[阶段 B HTTP 与存储契约](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。旧 LAN、Gateway relay/uplink/session/auth-sync 与可选帧加密协议均已移除。

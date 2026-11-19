@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import {
   createPlatformNotificationRuntime,
   decideHeadlessStartFromTaskData,
+  envelopeFromAction,
   executeNotificationRetirement,
   mayExecute,
   parseNotificationEnvelope,
@@ -213,6 +214,43 @@ test("runtime.runAction gates a business execution behind the policy", async () 
   });
   assert.deepEqual(stale, { executed: false, reason: "scope-mismatch" });
   assert.equal(ran, 1);
+});
+
+test("native notification runtime fences a retired session but allows other sessions and a fresh generation", async () => {
+  const transitions = [];
+  const runtime = createPlatformNotificationRuntime({ now: () => NOW, bridge: {
+    bindScope: async (_, current) => { transitions.push(["bind", current.connectionGeneration]); return true; },
+    unbindScope: async (_, current) => { transitions.push(["unbind", current.connectionGeneration]); },
+    retireSession: async (_, current, sessionId) => { transitions.push(["retire", current.connectionGeneration, sessionId]); },
+    record: async (record) => { transitions.push(["record", record.sessionId]); },
+  } });
+  const current = fence();
+  const next = fence("boot-1", 2, 2);
+  assert.equal(await runtime.bindScope(scopeA, current), true);
+  const fromQueue = envelopeFromAction(envelope({ sessionId: "S" }));
+  assert.equal(fromQueue.ok, true);
+  assert.equal(fromQueue.envelope.sessionId, "S");
+  let finish;
+  const late = runtime.runAction(scopeA, current, fromQueue.envelope, () => new Promise((resolve) => { finish = resolve; }));
+  const retirement = runtime.retireSession(scopeA, current, "S");
+  assert.deepEqual(await runtime.runAction(scopeA, current, fromQueue.envelope, () => assert.fail("retired action executed")),
+    { executed: false, reason: "retired" });
+  finish("retired result");
+  assert.deepEqual(await late, { executed: false, reason: "retired" });
+
+  function record(sessionId) {
+    return { recordId: `record-${sessionId}`, scopeKey: platformScopeKey(scopeA), sessionId,
+      kind: "turn", actionIds: [], createdAt: NOW };
+  }
+  await assert.rejects(runtime.record(record("S"), scopeA, current), /retired/);
+  await runtime.record(record("T"), scopeA, current);
+  await retirement;
+  await runtime.unbindScope(scopeA, current);
+  assert.equal(await runtime.bindScope(scopeA, next), true);
+  await runtime.record(record("S"), scopeA, next);
+  assert.deepEqual(await runtime.runAction(scopeA, next, fromQueue.envelope, () => assert.fail("old action executed")),
+    { executed: false, reason: "generation-mismatch" });
+  assert.deepEqual(transitions, [["bind", 1], ["retire", 1, "S"], ["record", "T"], ["unbind", 1], ["bind", 2], ["record", "S"]]);
 });
 
 test("runtime.retire marks retired then refuses further records for the scope", async () => {

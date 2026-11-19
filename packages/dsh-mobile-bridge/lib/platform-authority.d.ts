@@ -1,4 +1,5 @@
 import { type HostPolicySnapshot, type LoginRevocation, type PlatformSigned } from "@dsh-mobile/protocol";
+import { type PlatformSessionState } from "./platform-session-state.ts";
 export declare const AUTHORITY_SCHEMA_VERSION = 1;
 export type AuthorityOperationStatus = "applied" | "blocked" | "failed" | "unknown";
 /** A durable record of a control operation's original result (never re-derived). */
@@ -22,6 +23,10 @@ export interface AuthorityOperationResult {
      * snapshot. Absent on results written before this field existed (migration-safe).
      */
     deliveryDigest?: string;
+    /** Digest of the exact signed proposal committed for a mode or owner assignment. */
+    frozenPolicyDigest?: string;
+    /** A terminal replacement for a consumed unknown ACK is awaiting confirmation. */
+    reconcilesUnknown?: true;
 }
 export interface AuthorityAuditEntry {
     at: number;
@@ -39,6 +44,8 @@ export interface AuthoritySnapshot {
     revokedLoginSessions: LoginRevocation[];
     /** Highest control cursor durably consumed. */
     controlCursor: number;
+    /** Centre-confirmed restriction that still fences business admission. */
+    pendingRestrictionRevision?: number;
     operationResults: Record<string, AuthorityOperationResult>;
     audit: AuthorityAuditEntry[];
     /**
@@ -50,6 +57,8 @@ export interface AuthoritySnapshot {
      * (migration-safe: old files load unchanged).
      */
     signedPolicy?: PlatformSigned<"host-policy">;
+    /** Optional until the session catalog is first written by a coordinated runtime. */
+    sessions?: PlatformSessionState;
 }
 export interface AuthorityDurability {
     fileFsync: boolean;

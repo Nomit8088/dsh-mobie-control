@@ -73,12 +73,13 @@ export class GoalService {
             throw mapGoalError(error);
         }
     }
-    async update(input) {
+    async update(input, authorize) {
         const { sessionId, ref, action } = parseSessionGoalUpdateArgs(input);
         if (!this.updateAvailable)
             throw new BridgeError("goal/unavailable");
         try {
             const agent = await this.agent(sessionId), service = this.host();
+            authorize?.();
             if (action.kind === "clear")
                 return { goal: null, cleared: refOf(await service.clear(agent, ref)) };
             if (action.kind === "edit") {

@@ -18,6 +18,7 @@ import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from 
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
+import { PlatformSessionService, type PlatformSessionTestAdapter } from "./platform-session-service.ts";
 import { PlatformAdmissionGate } from "./platform-admission.ts";
 import { PlatformHandshakeSession, type LocalBinding } from "./platform-handshake.ts";
 import { type PlatformHttpTransport } from "./platform-http.ts";
@@ -38,6 +39,12 @@ export interface PlatformPlaneOptions {
     dataDir: string;
     /** Local, revocable evidence of backend identity only. */
     provider?: PlatformVerifiedProvider;
+    /** Direct test composition only. The plugin never resolves these from host configuration. */
+    coordinatedTest?: {
+        adapter: PlatformSessionTestAdapter;
+        sessionRoot: string;
+    };
+    onRecipientRetired?: (sessionId: string, accountId: string) => void;
     endpoint?: {
         socketUrl: string;
         tlsSpkiSha256B64: string;
@@ -63,6 +70,7 @@ export declare class PlatformPlane {
     readonly trust: PlatformTrustStore;
     readonly authority: AuthorityStore;
     readonly control: PlatformControlClient;
+    readonly sessions: PlatformSessionService;
     readonly admission: PlatformAdmissionGate;
     readonly origin: string;
     readonly platformId: string;
@@ -87,6 +95,7 @@ export declare class PlatformPlane {
     get providerIdentity(): Readonly<import("./platform-provider.ts").ProviderIdentity> | undefined;
     get observedCatalogRevision(): number | undefined;
     observeCatalog(): Promise<void>;
+    private hasCoordinatedTestAuthority;
     /** Requires independently implemented domain-wide writer and binding authority. */
     protected hasDomainAuthority(): boolean;
     protected claimProposal(proposal: HostPolicySnapshot | undefined, operationId: string): boolean;

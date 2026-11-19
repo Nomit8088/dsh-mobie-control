@@ -1,3 +1,5 @@
+import type { PlatformRuntimeFence, PlatformScope } from "../store/platform-scope.ts";
+
 /** Phase-one Android notifications. Business policy is independent of the native presenter. */
 export interface HostNotificationPreferences { messages: boolean; background: boolean; hidePreview?: boolean; }
 export interface NotificationHostState extends HostNotificationPreferences {
@@ -24,7 +26,16 @@ export interface NotificationRuntimeSnapshot {
   batteryOptimizationIgnored?: boolean;
   backgroundGuide?: BackgroundGuideSnapshot;
 }
+export interface PlatformNotificationDestination {
+  scope: PlatformScope;
+  fence: PlatformRuntimeFence;
+  sessionId: string;
+  accessRevision?: number;
+  expiresAt: number;
+}
+
 export interface NotificationDestination {
+  platform?: PlatformNotificationDestination;
   hostId?: string; bindingId?: string; sessionId?: string;
   screen?: "session" | "pending" | "device_control" | "host_detail";
   requestId?: string;

@@ -1,5 +1,5 @@
 import { type BusinessEndpoint } from './platform-fixed-domain.ts';
-import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode, type PlatformInstance } from '@dsh-mobile/protocol';
+import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode, type PlatformInstance, type PlatformSessionInventoryReport } from '@dsh-mobile/protocol';
 import { type PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import type { PlatformStore } from './platform-store.ts';
 export { CONTROL_SCHEMA } from './platform-control-schema.ts';
@@ -46,8 +46,10 @@ export interface ControlPoll {
     desiredRevision: number;
     appliedRevision: number;
     controlCursor: number;
+    /** Highest pending restriction, including those still behind the cursor's next delivery. */
+    restrictionPendingRevision: number | null;
     deliveries: ControlDelivery[];
-    /** At most one explicitly requested result, in original cursor order. */
+    /** At most one explicitly requested result, in the caller's priority order. */
     reconciliation: ControlDeliveryResult[];
     /** Present only while the host is bound to a whole-domain fixed owner. */
     fixedOwnerCheckpoint?: {
@@ -56,7 +58,7 @@ export interface ControlPoll {
         policyRevision: number;
         controlCursor: number;
     };
-    /** Enabled phone grants of the fixed owner in the applied policy, ordered by registration ID. */
+    /** Current phone bindings for a fixed owner or an isolated shared host, ordered by registration ID. */
     phoneBindings?: {
         bindingId: string;
         accountId: string;
@@ -72,6 +74,7 @@ export declare class PlatformControl {
     private readonly store;
     private readonly domains;
     private readonly fixture;
+    private readonly sessionInventories;
     constructor(store: ControlStore, fixture?: PlatformControlTestCapability);
     private get;
     private all;
@@ -114,6 +117,24 @@ export declare class PlatformControl {
         consent: string;
     }): ControlOperation;
     private fixedConfirmed;
+    /** Shared capability exists only for a verified, approved and currently shared test host. */
+    private sharedFixture;
+    hostShareKey(hostId: string): {
+        publicKey: string;
+        keyFingerprint: string;
+    } | null;
+    /** Called inside authenticated proof consumption. Publish only after this outer transaction commits. */
+    prepareSessionInventory(hostId: string, value: PlatformSessionInventoryReport, now: number): () => {
+        observedAt: number;
+    };
+    private freshSessionInventory;
+    unassignedSessions(accountId: string, hostId: string): {
+        hostId: string;
+        policyRevision: number | null;
+        observedAt: number | null;
+        fresh: boolean;
+        sessions: import("@dsh-mobile/protocol").PlatformUnassignedSession[];
+    };
     private readEndpoint;
     /**
      * Compose the center-authorized binding for one of the fixed owner's phones. The caller must
@@ -125,7 +146,9 @@ export declare class PlatformControl {
         registrationId: string;
         deviceId: string;
         now: number;
+        loginSessionId?: string;
     }): PlatformBusinessBinding;
+    private makeBinding;
     private insertOperation;
     private localResult;
     private submitPhone;
@@ -157,9 +180,13 @@ export declare class PlatformControl {
     private cleanupRevocations;
     /** One unconsumed head and one durable result for the supplied IDs, regardless of the requested limit. */
     poll(hostId: string, afterCursor?: number, limit?: number, reconcileOperationIds?: readonly string[]): ControlPoll;
+    private sharedPhoneBindings;
     private writeOperation;
     ack(hostId: string, ack: ControlAck): ControlDeliveryResult;
+    private liveLeaseSubject;
     leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'>;
+    /** Recheck a verified owner lease against live authority in the receipt signing transaction. */
+    shareAuthorization(hostId: string, lease: BusinessLease, targets: readonly string[], now: number): number;
     /** Called inside the signing transaction. Never publish a lease until the transaction commits. */
     recordLease(lease: BusinessLease): void;
 }

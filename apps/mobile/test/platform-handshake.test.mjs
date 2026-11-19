@@ -142,14 +142,14 @@ test("app client drives offer → challenge → hello → accepted against the r
   assert.equal(client.settled, true);
 });
 
-test("client refuses a shared-mode acceptance", async () => {
+test("client refuses session sharing in an exclusive acceptance", async () => {
   const f = fixture();
   const client = f.mkClient();
   const challenge = await f.session.offer(client.offer(), { origin: ORIGIN, method: "POST", path: "/mobile/v3" });
   const hello = await client.handleChallenge(challenge.frame);
   const accepted = f.session.hello(hello.frame);
   assert.equal(accepted.ok, true);
-  const frame = { ...accepted.frame, context: { ...accepted.frame.context, mode: "shared", actions: ["session.read"] } };
+  const frame = { ...accepted.frame, context: { ...accepted.frame.context, mode: "exclusive", actions: ["session.read", "session.share"] } };
   assert.throws(() => client.handleResponse(frame), { code: "permission/denied" });
 });
 

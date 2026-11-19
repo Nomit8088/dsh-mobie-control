@@ -18,6 +18,7 @@ import test from "node:test";
 import { createServer } from "node:http";
 import {
   createHash,
+  createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
   sign as nodeSign,
@@ -686,8 +687,12 @@ async function makeSeedIdentity() {
   return { publicKey: generated.publicKey, privateKeyPkcs8: generated.privateKey };
 }
 
-async function makeClient({ gateway, clock, store, seed, bootId = "boot-1", loopbackOrigin = false, sha256 }) {
+async function makeClient({ gateway, clock, store, seed, bootId = "boot-1", loopbackOrigin = false, sha256, nativeSign = false }) {
   const crypto = createNodeDeviceCrypto({ identity: seed });
+  if (nativeSign) {
+    const key = createPrivateKey({ key: Buffer.from(seed.privateKeyPkcs8), format: "der", type: "pkcs8" });
+    crypto.signText = async (context) => nodeSign(null, Buffer.from(context, "utf8"), key).toString("base64url");
+  }
   // Production-shaped transport: the logical Serve origin is the `*.ts.net` FQDN (so the wire-time
   // contract is satisfied), while the isolated test dials the loopback gateway. `loopbackOrigin`
   // keeps the older loopback-origin transport for the "syncTime fails closed" negative test.
@@ -1545,13 +1550,13 @@ test("logout: an interrupted retirement never re-hydrates live credentials on th
   });
 });
 
-test("binding: the center-derived enrollment is accepted only when its id and host key match the subject", async () => {
+test("binding: the center-derived enrollment uses the injected digest without crypto.subtle", async () => {
   const clock = { value: 1_700_000_000_000 };
   await withGateway({ clock }, async (gateway) => {
     const accountId = gateway.addAccount("alice", "pw");
     const store = makeStore();
     const seed = await makeSeedIdentity();
-    const { client } = await makeClient({ gateway, clock, store, seed });
+    const { client } = await makeClient({ gateway, clock, store, seed, sha256: platformSha256, nativeSign: true });
     await client.init();
     await primeTime(client);
     assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
@@ -1559,7 +1564,16 @@ test("binding: the center-derived enrollment is accepted only when its id and ho
     assert.equal(reg.ok, true);
     const registrationId = reg.value.registrationId;
 
-    const binding = await client.getBusinessBinding({ hostId: gateway.hostId, registrationId });
+    const cryptoProperty = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    const getRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: { getRandomValues } });
+    let binding;
+    try {
+      binding = await client.getBusinessBinding({ hostId: gateway.hostId, registrationId });
+    } finally {
+      if (cryptoProperty) Object.defineProperty(globalThis, "crypto", cryptoProperty);
+      else delete globalThis.crypto;
+    }
     assert.equal(binding.ok, true, JSON.stringify(binding));
     assert.equal(binding.value.platformId, gateway.issuer);
     assert.equal(binding.value.platformOrigin, gateway.origin);

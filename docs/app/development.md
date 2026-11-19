@@ -62,11 +62,16 @@ pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet-tls.ps1
 
 Android 网络观察通过公开的 `ConnectivityManager` / `LinkProperties` 同步初始默认接口并通知 SDK 切网；不读取隐藏 API，不绕过其他 VPN。离线 Go/JVM 与 Kotlin 编译不证明真实网页授权、撤销、Clash、切网、锁屏和进程恢复；按[方案原型门槛](../bridge/plans/tailscale-multi-device-isolation.md#35-单-apk-内嵌网络架构与原型门槛)完成目标设备验收，并记录 APK、内存和电量成本。普通 `fetch`、WebView、NAS 与独立 APK 更新下载器尚未自动接入此网络。
 
-## 平台账号与独享连接（待启用）
+## 平台账号与独享或共享连接（待启用）
 
 构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID` 可配置设置页的平台账号入口。这两个值是公开构建配置，分别对应唯一的 `https://<host>.<tailnet>.ts.net` Serve origin 和 Gateway 的平台标识。平台 HTTPS 使用 Android 内嵌 Tailnet、系统 CA 和主机名校验，拒绝 3xx。电脑直连使用专用 SPKI pin 和精确 `/mobile/v3` 路径。
 
-设置页支持登录、手机登记、实例查询、租约申请及本地退出，并展示主业务直连状态。平台业务只有经独立 binding 校验、真实 `/mobile/v3` 握手与持久 scope 后才发布；可信时间与信任锚先持久化成功才生效，登出/切换先持久退役意图并立即围栏内存凭据。原生通知与 Headless 以生产者 scope/代次判定，旧 intent 只打开外壳；缺实例成员与缺手机授权按中心结构化 `reason` 区分显示。设备和宿主启用条件见[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+设置页支持登录、手机登记、实例查询、租约申请及本地退出，并展示主业务直连状态。平台业务只有经独立 binding 校验、真实 `/mobile/v3` 握手与持久 scope 后才发布。可信时间与信任锚先持久化成功才生效，登出或切换先持久退役意图并立即围栏内存凭据。缺实例成员与缺手机授权按中心结构化 `reason` 区分显示。设备和宿主启用条件见[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
+- 独享仍拒绝携带共享操作权限的握手响应。共享实例验证成功且宿主公布 `session/access/v1` 时，所有者可以按账号 ID 编辑接收者，以读取时的修订提交。接收者只读。界面分别提示生效、修订冲突、权限丢失、中心不可用和结果未确认。新建、分叉和共享写入随请求发送原始操作 ID。结果不明时先刷新核对，客户端不自动重发。共享分叉的确认文案说明创建者拥有默认私有副本，撤销源访问后已复制历史仍然保留。[业务 store](../../apps/mobile/src/store/platform-business.ts) · [共享界面](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)
+- 单会话撤销只淘汰当前认证连接中受影响的会话，清除其历史、待处理项、通知和原生操作，关闭当前会话详情、订阅及内存预览，并拒绝迟到或重放的数据。其他会话继续使用当前连接。重新授权后通过新的认证连接重新读取。同一运行进程中的相同登录及 scope 重连时带上通知游标，合格补收静默入库。原生先核验通知来源 scope、代次、系统启动标记和过期时间，再由前台接收一次性打开动作。冷启动走正常中心授权、绑定和直连握手，在共享模式重新核验通知所带的会话访问修订，通过才定位到设置页的平台会话。系统通知只提供打开操作。审批和问题在 App 内接收实时新增与关闭，可回答当前仍授权的待处理项。[业务 store 回归](../../apps/mobile/test/platform-business-store.test.mjs) · [原生通知](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusNotifications.kt)
+- 设置页在宿主公布跟进能力时自动订阅当前会话，并渲染快照及后续事件。宿主没有跟进能力时可手动刷新历史。工作区交付物支持文本预览、完整文件下载和 PDF 查看。宿主提供 Office 转换时可查看转换后的 PDF。所有窗口在当前会话授权下按发布坐标读取并校验版本。下载先保存在内存，经用户选择 Android 目录后才写出副本。切换会话或账号、断开连接和撤销权限会清理 App 中的预览和待保存数据。用户明确保存到目录的副本由该目录管理。[平台会话界面](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)
+- 阶段 D 的共享接入和撤销证据来自隔离夹具。App 回归使用实际握手实现验证状态与围栏，业务响应和传输使用测试夹具。Bridge 的共享准入依赖受协调的测试权威。生产共享与双向转换仍受 A-04/A-05、C20 及宿主阶段 D 条件约束。Android 系统通知、锁屏、进程终止和 Headless 启动仍待真机验收。[App 回归](../../apps/mobile/test/platform-business-store.test.mjs) · [Bridge 隔离准入](../../packages/dsh-mobile-bridge/src/platform-plane.ts) · [启用门槛](../gateway/plans/unified-platform-user-permissions.md)
 
 ## 离线交付物查看器
 

@@ -442,7 +442,7 @@ applyPolicy(command):
 | App | 平台独立客户端与账号设备登记、授权引导、单账号切换及账号数据隔离、共享管理、失权退役、通知/缓存清理、版本提示 | TS/store/transport/native/Headless 分层；安全存储/原生行为需要新 APK 和真机验收 |
 | 运行环境 | HTTPS、持久卷/密钥、备份与时钟、Tailnet 连接、控制面出站可达性 | 不自动重启现有服务；真实部署和升级另行授权执行 |
 
-阶段 A 已交付共享协议、测试和隔离探针。阶段 B 已交付并复核 Gateway 中心控制面。阶段 C 已交付独享消费端的隔离实现。首次固定 owner 实例级独享按用户确认的验收拆分推进：本轮补充生产 provider 装配（默认关闭）、原历史 catalog 核对、协作写者准入、本机提交恢复矩阵，以及整域认领、checkpoint、手机绑定供给、App 中心派生 binding 与跨产品集成探针（隔离验证）。实测原根仍有独立写者、独立恢复域高水位未接生产、真实设备链路未获准，A-04/C20 与工作项 20 仍待验。逐项状态见[阶段 C 实施证据](unified-platform-user-permissions/phase-c-evidence.md)。D/E 仍待实施。
+阶段 A 已交付共享协议、测试和隔离探针。阶段 B 已交付并复核 Gateway 中心控制面。阶段 C 已交付独享消费端的隔离实现。首次固定 owner 实例级独享按用户确认的验收拆分推进：本轮补充生产 provider 装配（默认关闭）、原历史 catalog 核对、协作写者准入、本机提交恢复矩阵，以及整域认领、checkpoint、手机绑定供给、App 中心派生 binding 与跨产品集成探针（隔离验证）。实测原根仍有独立写者、独立恢复域高水位未接生产、真实设备链路未获准，A-04/C20 与工作项 20 仍待验。逐项状态见[阶段 C 实施证据](unified-platform-user-permissions/phase-c-evidence.md)。阶段 D 工作项 21–29 已交付隔离实现。首次独立复核未通过，D-01～D-13 的实施整改待独立复验，原判定及逐项记录见[阶段 D 独立复核](unified-platform-user-permissions/phase-d-review.md)。共享会话和显式双向转换的生产准入保持阻断。复跑、覆盖范围与开放项见[阶段 D 实施证据](unified-platform-user-permissions/phase-d-evidence.md)。阶段 E 待实施。
 
 ## 工作项拆分
 

@@ -3,7 +3,7 @@ package dev.dshmobile.nativemod
 private typealias G = PlatformHeadlessFence.NotificationGateMarker
 
 /**
- * Plain-JVM regression for the Phase C item 19 pure notification policies.
+ * Plain-JVM regression for account-scope notification fencing and session revocation.
  *
  * No device and no Gradle instrumentation: it exercises the allow/drop decision of
  * [PlatformNotificationActionPolicy.mayExecute] and the startup fence of
@@ -117,6 +117,35 @@ object PlatformNotificationPolicyTest {
         ok("drain cross-boot token dropped", PlatformHeadlessFence.decideFeedDrained(G.CONFIGURED, false, true, true, true, true, false, true).reason == "stale-boot"); n++
         ok("drain lifecycle event always allowed", PlatformHeadlessFence.decideFeedDrained(G.CONFIGURED, true, false, false, false, false, false, false).reason == "lifecycle"); n++
         ok("drain future marker drops", PlatformHeadlessFence.decideFeedDrained(G.FUTURE, false, true, true, true, true, true, true).reason == "future-schema"); n++
+
+        // A revocation on the current connection targets B/S, not B/T or any older/newer producer.
+        fun revoked(scope: PlatformNotificationActionPolicy.Scope?, fence: PlatformNotificationActionPolicy.Fence?, sessionId: String?) =
+            PlatformNotificationActionPolicy.matchesSession(s, f, "S", scope, fence, sessionId)
+        ok("D revocation matches B/S in its producer generation", revoked(s, f, "S")); n++
+        ok("D revocation preserves B/T", !revoked(s, f, "T")); n++
+        ok("D revocation preserves another binding and account", !revoked(sOther, f, "S") &&
+            !revoked(s.copy(accountId = "acc_fedcba9876543210"), f, "S")); n++
+        ok("D revocation does not target scope-less or session-less events", !revoked(null, null, "S") && !revoked(s, f, null)); n++
+        ok("D revocation cannot target an S notification after regrant", !revoked(s, fGen, "S")); n++
+        ok("D revocation also matches boot and task generations", !revoked(s, f.copy(bootId = "boot-2"), "S") &&
+            !revoked(s, f.copy(taskGeneration = 2L), "S")); n++
+
+        fun receive(sessionId: String) = PlatformHeadlessFence.decideReceive(
+            G.CONFIGURED, true, true, true, true, true, policyAllows = true, sessionRetired = revoked(s, f, sessionId),
+        )
+        fun drain(active: PlatformNotificationActionPolicy.Fence, incoming: PlatformNotificationActionPolicy.Fence, sessionId: String) =
+            PlatformHeadlessFence.decideFeedDrained(
+                G.CONFIGURED, false, true, true, true, true, true,
+                policyAllows = PlatformNotificationActionPolicy.mayExecute(s, active, s, incoming, emptySet(), 1000L, 0L) is
+                    PlatformNotificationActionPolicy.Decision.Allow,
+                sessionRetired = active == f && revoked(s, incoming, sessionId),
+            )
+        ok("D receiver drops before emitting a revoked session action despite a valid scope", receive("S").reason == "session-retired"); n++
+        ok("D receiver preserves an unrelated current session", receive("T").reason == "current"); n++
+        ok("D drain dismisses the revoked session before delivery to JS", drain(f, f, "S").reason == "session-retired"); n++
+        ok("D drain preserves an unrelated current session", drain(f, f, "T").reason == "current"); n++
+        ok("D drain cannot send an old S action to a fresh S generation", drain(fGen, f, "S").fenced); n++
+        ok("D drain allows an S action minted on the fresh S generation", drain(fGen, fGen, "S").reason == "current"); n++
 
         println("ALL PASS ($n checks)")
     }

@@ -170,6 +170,46 @@ internal class PlatformNotificationInbox private constructor(private val context
     private fun retiredObject(): JSONObject = state.optJSONObject("retired") ?: JSONObject().also { state.put("retired", it) }
     private fun recordsObject(): JSONObject = state.optJSONObject("records") ?: JSONObject().also { state.put("records", it) }
     private fun retirePendingObject(): JSONObject = state.optJSONObject("retirePending") ?: JSONObject().also { state.put("retirePending", it) }
+    private fun retiredSessions(): JSONObject = state.optJSONObject("retiredSessions") ?: JSONObject().also { state.put("retiredSessions", it) }
+    private fun sessionCleanup(): JSONObject = state.optJSONObject("sessionCleanup") ?: JSONObject().also { state.put("sessionCleanup", it) }
+
+    private fun bindingMatches(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean =
+        scopeFromJson(state.optJSONObject("activeScope")) == scope && fenceFromJson(state.optJSONObject("activeFence")) == fence
+
+    fun isSessionRetired(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence, sessionId: String?): Boolean =
+        synchronized(lock) { sessionId != null && bindingMatches(scope, fence) && retiredSessions().has(sessionId) }
+
+    /** Secure retirement first. Keep visible ids for crash recovery until native cancellation completes. */
+    fun markSessionRetired(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence, sessionId: String, visibleIds: Set<String>): Boolean = synchronized(lock) {
+        if (!bindingMatches(scope, fence)) return true  // Superseded generations are already fenced.
+        retiredSessions().put(sessionId, true)
+        for (id in visibleIds) sessionCleanup().put(id, true)
+        val key = PlatformNotificationActionPolicy.scopeKey(scope)
+        val records = recordsObject().optJSONArray(key) ?: JSONArray()
+        val kept = JSONArray()
+        for (i in 0 until records.length()) {
+            val entry = records.optJSONObject(i) ?: continue
+            if (entry.optString("sessionId") == sessionId) {
+                sessionCleanup().put(entry.getString("recordId"), true)
+            } else kept.put(entry)
+        }
+        recordsObject().put(key, kept)
+        persistOrHalt()
+    }
+
+    fun recoverSessionCleanup(cancel: (String) -> Unit) = synchronized(lock) {
+        val cleanup = sessionCleanup()
+        val ids = cleanup.keys().asSequence().toList()
+        for (id in ids) {
+            if (runCatching { cancel(id) }.isSuccess) cleanup.remove(id)
+        }
+        if (ids.isNotEmpty()) persist()
+    }
+
+    fun clearBinding(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean = synchronized(lock) {
+        if (!bindingMatches(scope, fence)) return true
+        clearActiveScope()
+    }
 
     // ---- durable active scope binding (survives process death for headless). ----
 
@@ -179,6 +219,8 @@ internal class PlatformNotificationInbox private constructor(private val context
      */
     fun setActiveScope(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean =
         synchronized(lock) {
+            if (halted || retiredObject().has(PlatformNotificationActionPolicy.scopeKey(scope))) return false
+            if (!bindingMatches(scope, fence)) state.remove("retiredSessions")
             state.put("activeScope", scopeToJson(scope))
             state.put("activeFence", fenceToJson(fence))
             state.put("platformConfigured", true)
@@ -345,10 +387,18 @@ internal class PlatformNotificationInbox private constructor(private val context
         actionIds: List<String>,
         createdAt: Long,
         expiresAt: Long?,
+        sessionId: String? = null,
     ): Boolean = synchronized(lock) {
         val key = PlatformNotificationActionPolicy.scopeKey(scope)
-        if (retiredObject().has(key)) return false
-        val records = recordsObject().optJSONArray(key) ?: JSONArray().also { recordsObject().put(key, it) }
+        if (halted || !bindingMatches(scope, fence) || retiredObject().has(key) || isSessionRetired(scope, fence, sessionId)) return false
+        val previous = recordsObject().optJSONArray(key) ?: JSONArray()
+        val records = JSONArray()
+        for (i in maxOf(0, previous.length() - 499) until previous.length()) {
+            val old = previous.optJSONObject(i) ?: continue
+            if (old.optString("recordId") == recordId || old.optLong("expiresAt", Long.MAX_VALUE) <= createdAt) continue
+            records.put(old)
+        }
+        recordsObject().put(key, records)
         val entry = JSONObject()
             .put("recordId", recordId)
             .put("scopeKey", key)
@@ -358,6 +408,7 @@ internal class PlatformNotificationInbox private constructor(private val context
             .put("scope", scopeToJson(scope))
             .put("fence", fenceToJson(fence))
         if (expiresAt != null) entry.put("expiresAt", expiresAt)
+        if (sessionId != null) entry.put("sessionId", sessionId)
         records.put(entry)
         persist()
     }
@@ -365,11 +416,15 @@ internal class PlatformNotificationInbox private constructor(private val context
     /** Records currently in the durable inbox for a scope (empty when retired). */
     fun inbox(scope: PlatformNotificationActionPolicy.Scope): List<Map<String, Any?>> = synchronized(lock) {
         val key = PlatformNotificationActionPolicy.scopeKey(scope)
-        if (retiredObject().has(key)) return emptyList()
+        val fence = activeFence() ?: return emptyList()
+        if (!isActiveBindingFresh() || !bindingMatches(scope, fence) || retiredObject().has(key)) return emptyList()
         val records = recordsObject().optJSONArray(key) ?: return emptyList()
         val out = ArrayList<Map<String, Any?>>(records.length())
+        val now = System.currentTimeMillis()
         for (i in 0 until records.length()) {
             val entry = records.optJSONObject(i) ?: continue
+            if (fenceFromJson(entry.optJSONObject("fence")) != fence || entry.optLong("expiresAt", Long.MAX_VALUE) <= now) continue
+            if (retiredSessions().has(entry.optString("sessionId"))) continue
             out.add(recordToMap(entry))
         }
         out
@@ -456,6 +511,7 @@ internal class PlatformNotificationInbox private constructor(private val context
             fenceMap["taskGeneration"] = fenceObj.optLong("taskGeneration")
             map["fence"] = fenceMap
         }
+        if (entry.has("sessionId")) map["sessionId"] = entry.optString("sessionId")
         if (entry.has("expiresAt")) map["expiresAt"] = entry.optLong("expiresAt")
         return map
     }

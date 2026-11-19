@@ -3,12 +3,12 @@ import { type SQLInputValue } from 'node:sqlite';
 import {
   PLATFORM_ERROR_CODES, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, decideControlAdmission, decidePlatformPolicyInstall,
   isPlatformBase64url, isRestrictiveControl,
-  parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership,
+  parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership, parsePlatformSessionInventoryReport,
   parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformBusinessBinding, parsePlatformInstance,
   platformCanonicalJson, platformEpochsEqual, platformExact, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil,
   type BusinessLease, type ControlOperation, type HostPolicySnapshot, type InstanceMembership,
   type LoginRevocation, type PhoneInstanceGrant, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode,
-  type PlatformInstance, type PlatformRole, type PlatformStatus, type PlatformSubject,
+  type PlatformInstance, type PlatformRole, type PlatformSessionInventoryReport, type PlatformStatus, type PlatformSubject,
 } from '@dsh-mobile/protocol';
 import { LeasePermissionError, platformId, requirePlatform, sha256 } from './platform-common.ts';
 import { isVerifiedControlFixture, type PlatformControlTestCapability } from './platform-control-test-capability.ts';
@@ -45,12 +45,14 @@ export interface ControlPoll {
   desiredRevision: number;
   appliedRevision: number;
   controlCursor: number;
+  /** Highest pending restriction, including those still behind the cursor's next delivery. */
+  restrictionPendingRevision: number | null;
   deliveries: ControlDelivery[];
-  /** At most one explicitly requested result, in original cursor order. */
+  /** At most one explicitly requested result, in the caller's priority order. */
   reconciliation: ControlDeliveryResult[];
   /** Present only while the host is bound to a whole-domain fixed owner. */
   fixedOwnerCheckpoint?: { domainId: string; ownerId: string; policyRevision: number; controlCursor: number };
-  /** Enabled phone grants of the fixed owner in the applied policy, ordered by registration ID. */
+  /** Current phone bindings for a fixed owner or an isolated shared host, ordered by registration ID. */
   phoneBindings?: { bindingId: string; accountId: string; registrationId: string; deviceId: string; publicKey: string }[];
 }
 
@@ -60,6 +62,8 @@ type AccountRow = { account_id: string; status: 'active' | 'disabled' | 'invited
 type LoginRow = { account_id: string; client_type: 'web' | 'app'; device_key_fingerprint: string | null;
   absolute_expires_at: number; access_expires_at: number; revoked_at: number | null };
 type GrantRow = { entity: string; device_id: string };
+type SessionInventory = PlatformSessionInventoryReport & { observedAt: number; desiredRevision: number };
+const sessionInventoryLifetimeMs = 60_000;
 type DeliveryRow = { cursor: number; body: string; ack: string | null; restrictive: number; projection: string | null };
 type ProjectionAllowance = {
   hostApproval?: boolean;
@@ -95,6 +99,7 @@ export class PlatformControl {
   private readonly store: ControlStore;
   private readonly domains: FixedDomains;
   private readonly fixture: PlatformControlTestCapability | undefined;
+  private readonly sessionInventories = new Map<string, SessionInventory>();
 
   constructor(store: ControlStore, fixture?: PlatformControlTestCapability) {
     this.store = store;
@@ -327,6 +332,54 @@ export class PlatformControl {
       && this.snapshot(host.hostId)?.fixedOwnerDomainId === claim.domain_id;
   }
 
+  /** Shared capability exists only for a verified, approved and currently shared test host. */
+  private sharedFixture(host: PlatformInstance): boolean {
+    return isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey)
+      && host.mode === 'shared' && host.exclusiveOwnerAccountId === null && host.pendingModeOperationId === null
+      && host.approval === 'approved' && host.status === 'enabled' && !this.domains.claim(host.hostId);
+  }
+
+  hostShareKey(hostId: string): { publicKey: string; keyFingerprint: string } | null {
+    if (!this.hostRow(hostId)) return null;
+    const host = this.host(hostId);
+    return host.approval === 'approved' && host.status === 'enabled'
+      ? { publicKey: host.publicKey, keyFingerprint: host.hostKeyFingerprint } : null;
+  }
+
+  /** Called inside authenticated proof consumption. Publish only after this outer transaction commits. */
+  prepareSessionInventory(hostId: string, value: PlatformSessionInventoryReport, now: number): () => { observedAt: number } {
+    const report = parsePlatformSessionInventoryReport(value);
+    requirePlatform(report);
+    const host = this.host(hostId);
+    requirePlatform(this.sharedFixture(host), 'instance/mode-blocked');
+    this.requireSettled(host);
+    requirePlatform(report.policyRevision === host.appliedRevision, 'revision/conflict');
+    const snapshot = this.snapshot(hostId);
+    requirePlatform(snapshot && snapshot.expiresAt > now, 'auth/expired');
+    return () => {
+      this.sessionInventories.set(hostId, { ...report, observedAt: now, desiredRevision: host.desiredRevision });
+      return { observedAt: now };
+    };
+  }
+
+  private freshSessionInventory(host: PlatformInstance, now: number): SessionInventory | null {
+    const report = this.sessionInventories.get(host.hostId);
+    return report && this.sharedFixture(host) && report.policyRevision === host.appliedRevision
+      && report.desiredRevision === host.desiredRevision && now - report.observedAt < sessionInventoryLifetimeMs
+      && host.policyExpiresAt !== null && host.policyExpiresAt > now ? report : null;
+  }
+
+  unassignedSessions(accountId: string, hostId: string) {
+    return this.store.transaction(now => {
+      this.admin(accountId);
+      const host = this.host(hostId);
+      const lastReport = this.sessionInventories.get(hostId);
+      const report = this.freshSessionInventory(host, now);
+      return { hostId, policyRevision: lastReport?.policyRevision ?? null, observedAt: lastReport?.observedAt ?? null,
+        fresh: report !== null, sessions: report?.sessions ?? [] };
+    });
+  }
+
   private readEndpoint(hostId: string, domainId: string): BusinessEndpoint | null {
     const reported = this.domains.reported(hostId);
     if (!reported || reported.domain_id !== domainId || !reported.endpoint) return null;
@@ -340,10 +393,24 @@ export class PlatformControl {
    * Compose the center-authorized binding for one of the fixed owner's phones. The caller must
    * hold the login transaction; this re-reads the applied policy and every stored grant fact.
    */
-  businessBinding(input: {accountId: string; hostId: string; registrationId: string; deviceId: string; now: number}): PlatformBusinessBinding {
+  businessBinding(input: {accountId: string; hostId: string; registrationId: string; deviceId: string; now: number;
+    loginSessionId?: string}): PlatformBusinessBinding {
     return this.store.transaction(now => {
       requirePlatform(now === input.now, 'authority/unavailable');
       const claim = this.domains.claim(input.hostId);
+      const registered = this.hostRow(input.hostId);
+      if (!claim && registered) {
+        const host = this.host(input.hostId);
+        if (this.sharedFixture(host)) {
+          requirePlatform(input.loginSessionId, 'auth/invalid');
+          const subject = this.liveLeaseSubject({ ...input, loginSessionId: input.loginSessionId }, now, true);
+          requirePlatform(subject.claims.deviceId === input.deviceId, 'auth/invalid');
+          const domain = this.domains.reported(input.hostId);
+          const endpoint = domain ? this.readEndpoint(input.hostId, domain.domain_id) : null;
+          requirePlatform(endpoint, 'instance/mode-blocked');
+          return this.makeBinding(host, subject.claims, endpoint, subject.snapshot.expiresAt);
+        }
+      }
       requirePlatform(claim, 'instance/mode-blocked');
       requirePlatform(claim.owner_id === input.accountId, 'permission/denied');
       const host = this.host(input.hostId);
@@ -373,6 +440,16 @@ export class PlatformControl {
       requirePlatform(binding, 'authority/unavailable');
       return binding;
     });
+  }
+
+  private makeBinding(host: PlatformInstance, claims: Omit<BusinessLease, 'leaseId'>, endpoint: BusinessEndpoint, expiresAt: number): PlatformBusinessBinding {
+    const subject = { accountId: claims.accountId, hostId: claims.hostId, registrationId: claims.registrationId,
+      deviceId: claims.deviceId, platformId: this.store.issuer, platformOrigin: this.store.origin,
+      deviceKeyFingerprint: claims.deviceKeyFingerprint };
+    const binding = parsePlatformBusinessBinding({ ...subject, ...endpoint, bindingId: businessBindingId(subject),
+      hostPublicKey: host.publicKey, hostKeyFingerprint: host.hostKeyFingerprint, expiresAt });
+    requirePlatform(binding, 'authority/unavailable');
+    return binding;
   }
 
   private insertOperation(operation: ControlOperation, hostId: string | null): ControlOperation {
@@ -439,6 +516,15 @@ export class PlatformControl {
         requirePlatform(this.member(host.hostId, operation.payload.ownerAccountId)?.status === 'enabled', 'permission/denied');
         this.activeAccount(operation.payload.ownerAccountId);
         if (!supportedFixture) status = 'blocked';
+        else {
+          requirePlatform(operation.payload.expectedAclRevision !== undefined);
+          const report = this.freshSessionInventory(host, now);
+          requirePlatform(report, 'revision/conflict');
+          const candidate = report.sessions.find(session => session.sessionId === operation.payload.sessionId);
+          requirePlatform(candidate, 'resource/not-found');
+          requirePlatform(candidate.status === 'unassigned' && candidate.aclRevision === operation.payload.expectedAclRevision,
+            'revision/conflict');
+        }
         break;
       case 'instance.approval.set':
         requirePlatform(host.status !== 'revoked' || !operation.payload.approved, 'permission/denied');
@@ -813,9 +899,13 @@ export class PlatformControl {
       const next = this.get<DeliveryRow>(`SELECT cursor,body,ack,restrictive,projection FROM platform_control_outbox
         WHERE host_id=? AND cursor>? ORDER BY cursor LIMIT 1`, hostId, row.consumed_cursor);
       const deliveries = next ? [this.materializeDelivery(host, next, now)] : [];
+      const restriction = this.get<{ revision: number | null }>(`SELECT MAX(revision) AS revision
+        FROM platform_control_outbox WHERE host_id=? AND restrictive=1 AND (ack IS NULL OR
+          (revision>? AND json_extract(ack,'$.status')<>'applied'))`, hostId, host.appliedRevision);
       const requested = reconcileOperationIds.length === 0 ? undefined : this.get<DeliveryRow & { ack: string }>(`
-        SELECT cursor,body,ack,restrictive,projection FROM platform_control_outbox WHERE host_id=? AND ack IS NOT NULL
-        AND operation_id IN (${reconcileOperationIds.map(() => '?').join(',')}) ORDER BY cursor LIMIT 1`, hostId, ...reconcileOperationIds);
+        SELECT cursor,body,ack,restrictive,projection FROM platform_control_outbox
+        WHERE host_id=? AND operation_id IN (SELECT value FROM json_each(?)) AND ack IS NOT NULL
+        ORDER BY cursor LIMIT 1`, hostId, JSON.stringify(reconcileOperationIds));
       const reconciliation: ControlDeliveryResult[] = [];
       if (requested) {
         const delivery = this.delivery(requested);
@@ -832,7 +922,7 @@ export class PlatformControl {
         }
       }
       const result: ControlPoll = { desiredRevision: host.desiredRevision, appliedRevision: host.appliedRevision,
-        controlCursor: row.consumed_cursor, deliveries, reconciliation };
+        controlCursor: row.consumed_cursor, restrictionPendingRevision: restriction?.revision ?? null, deliveries, reconciliation };
       const claim = this.domains.claim(hostId);
       if (claim) {
         // Only grants the owner actually holds in the applied policy are offered back to the host.
@@ -852,8 +942,46 @@ export class PlatformControl {
           return { bindingId: businessBindingId(subject), accountId: registration.accountId,
             registrationId: registration.registrationId, deviceId: registration.deviceId, publicKey: registration.publicKey };
         });
+      } else if (this.sharedFixture(host) && current && current.expiresAt > now) {
+        result.phoneBindings = this.sharedPhoneBindings(host, current);
       }
       return result;
+    });
+  }
+
+  private sharedPhoneBindings(host: PlatformInstance, policy: HostPolicySnapshot): NonNullable<ControlPoll['phoneBindings']> {
+    if (policy.mode !== 'shared' || policy.hostEpoch !== host.hostEpoch) return [];
+    const members = new Map(this.members(host.hostId).map(member => [member.accountId, member]));
+    const policyMembers = new Map(policy.members.map(member => [member.accountId, member]));
+    const policyGrants = new Map(policy.phoneGrants.map(grant => [grant.registrationId, grant]));
+    const policyEpochs = new Map(policy.subjectEpochs.map(epoch => [epoch.registrationId, epoch]));
+    const phones = this.all<GrantRow & { phone_entity: string; revision: number }>(`SELECT g.entity,g.device_id,
+      p.entity AS phone_entity,p.revision FROM platform_control_grants g
+      JOIN platform_control_phones p ON p.registration_id=g.registration_id WHERE g.host_id=? ORDER BY g.registration_id`, host.hostId);
+    return phones.flatMap(row => {
+      const grant = parsePhoneInstanceGrant(JSON.parse(row.entity));
+      requirePlatform(grant, 'authority/unavailable');
+      const phone = this.readPhone({ entity: row.phone_entity, revision: row.revision });
+      const account = this.account(grant.accountId);
+      const member = members.get(grant.accountId);
+      const appliedMember = policyMembers.get(grant.accountId);
+      const appliedGrant = policyGrants.get(grant.registrationId);
+      const epoch = policyEpochs.get(grant.registrationId);
+      if (grant.status !== 'enabled' || grant.hostId !== host.hostId || phone.accountId !== grant.accountId
+        || phone.registrationId !== grant.registrationId || phone.deviceId !== row.device_id || phone.status !== 'enabled'
+        || phone.approval !== 'approved' || account?.status !== 'active' || member?.status !== 'enabled'
+        || appliedMember?.status !== 'enabled' || appliedMember.membershipEpoch !== member.membershipEpoch
+        || appliedGrant?.status !== 'enabled' || appliedGrant.grantEpoch !== grant.grantEpoch
+        || appliedGrant.accountId !== grant.accountId || appliedGrant.deviceId !== phone.deviceId
+        || epoch?.accountStatus !== 'active' || epoch.registrationStatus !== 'enabled'
+        || epoch.registrationApproval !== 'approved' || !platformEpochsEqual(epoch.authEpoch,
+          { account: account.account_epoch, host: host.hostEpoch, registration: phone.registrationEpoch,
+            membership: member.membershipEpoch, grant: grant.grantEpoch })) return [];
+      const subject = { accountId: phone.accountId, hostId: host.hostId, registrationId: phone.registrationId,
+        deviceId: phone.deviceId, platformId: this.store.issuer, platformOrigin: this.store.origin,
+        deviceKeyFingerprint: phone.deviceKeyFingerprint };
+      return [{ bindingId: businessBindingId(subject), accountId: phone.accountId,
+        registrationId: phone.registrationId, deviceId: phone.deviceId, publicKey: phone.publicKey }];
     });
   }
 
@@ -960,13 +1088,14 @@ export class PlatformControl {
     });
   }
 
-  leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'> {
-    return this.store.transaction(now => {
+  private liveLeaseSubject(input: LeaseEligibilityInput, now: number, requireAccessToken: boolean): {
+    claims: Omit<BusinessLease, 'leaseId'>; snapshot: HostPolicySnapshot;
+  } {
       const account = this.activeAccount(input.accountId);
       const login = this.login(input.loginSessionId);
       requirePlatform(login?.account_id === input.accountId && login.client_type === 'app'
         && login.revoked_at === null, 'auth/invalid');
-      requirePlatform(login.absolute_expires_at > now && login.access_expires_at > now, 'auth/expired');
+      requirePlatform(login.absolute_expires_at > now && (!requireAccessToken || login.access_expires_at > now), 'auth/expired');
       // Callers must not learn whether another account's host exists: an unknown host is
       // reported exactly like a missing membership.
       if (!this.hostRow(input.hostId)) throw new LeasePermissionError('missing-member');
@@ -989,7 +1118,8 @@ export class PlatformControl {
       if (member?.status !== 'enabled') throw new LeasePermissionError('missing-member');
       const grantRow = this.get<GrantRow>('SELECT entity,device_id FROM platform_control_grants WHERE host_id=? AND registration_id=?', input.hostId, input.registrationId);
       const grant = grantRow ? parsePhoneInstanceGrant(JSON.parse(grantRow.entity)) : null;
-      if (grant?.status !== 'enabled' || grantRow?.device_id !== phone.deviceId) {
+      if (grant?.status !== 'enabled' || grantRow?.device_id !== phone.deviceId || grant.accountId !== input.accountId
+        || grant.hostId !== input.hostId || grant.registrationId !== input.registrationId) {
         throw new LeasePermissionError('missing-phone-grant');
       }
       const snapshot = this.snapshot(host.hostId);
@@ -1009,10 +1139,35 @@ export class PlatformControl {
         && appliedEpoch.registrationStatus === 'enabled' && appliedEpoch.registrationApproval === 'approved'
         && platformEpochsEqual(appliedEpoch.authEpoch, authEpoch)
         && !snapshot.revokedLoginSessions.some(r => r.loginSessionId === input.loginSessionId), 'permission/denied');
-      return { ...subject, schemaVersion: 1, loginSessionId: input.loginSessionId, deviceKeyFingerprint: phone.deviceKeyFingerprint,
-        authEpoch, policyRevision: snapshot.policyRevision, issuedAt: now,
-        expiresAt: platformLeaseExpiresAt(now, login.absolute_expires_at), loginAbsoluteExpiresAt: login.absolute_expires_at };
-    });
+      return { snapshot, claims: { ...subject, schemaVersion: 1, loginSessionId: input.loginSessionId,
+        deviceKeyFingerprint: phone.deviceKeyFingerprint, authEpoch, policyRevision: snapshot.policyRevision, issuedAt: now,
+        expiresAt: platformLeaseExpiresAt(now, login.absolute_expires_at), loginAbsoluteExpiresAt: login.absolute_expires_at } };
+  }
+
+  leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'> {
+    return this.store.transaction(now => this.liveLeaseSubject(input, now, true).claims);
+  }
+
+  /** Recheck a verified owner lease against live authority in the receipt signing transaction. */
+  shareAuthorization(hostId: string, lease: BusinessLease, targets: readonly string[], now: number): number {
+    requirePlatform(lease.hostId === hostId, 'auth/invalid');
+    const host = this.host(hostId);
+    requirePlatform(this.sharedFixture(host), 'instance/mode-blocked');
+    const { claims, snapshot } = this.liveLeaseSubject(lease, now, false);
+    const device = this.get<{ device_id: string; public_key: string; key_fingerprint: string }>(
+      'SELECT device_id,public_key,key_fingerprint FROM platform_login_devices WHERE login_session_id=?', lease.loginSessionId);
+    requirePlatform(device?.device_id === lease.deviceId && claims.deviceId === lease.deviceId
+      && device.key_fingerprint === lease.deviceKeyFingerprint && claims.deviceKeyFingerprint === lease.deviceKeyFingerprint
+      && isPlatformBase64url(device.public_key, 32) && sha256(Buffer.from(device.public_key, 'base64url')) === lease.deviceKeyFingerprint
+      && claims.loginAbsoluteExpiresAt === lease.loginAbsoluteExpiresAt && platformEpochsEqual(claims.authEpoch, lease.authEpoch)
+      && claims.policyRevision >= lease.policyRevision, 'auth/invalid');
+    for (const accountId of targets) {
+      this.activeAccount(accountId);
+      const member = this.member(hostId, accountId);
+      requirePlatform(member?.status === 'enabled' && snapshot.members.some(item => item.accountId === accountId
+        && item.status === 'enabled' && item.membershipEpoch === member.membershipEpoch), 'permission/denied');
+    }
+    return Math.min(lease.expiresAt, snapshot.expiresAt);
   }
 
   /** Called inside the signing transaction. Never publish a lease until the transaction commits. */

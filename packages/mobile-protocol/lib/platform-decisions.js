@@ -1,5 +1,6 @@
 import { PLATFORM_REPLAY_RETENTION_MS, PLATFORM_MAX_LIFETIME_MS, parseBusinessLease, parseHostPolicySnapshot, parsePlatformChallenge, parsePrincipal, parseSessionAccess } from "./platform.js";
 import { checkPlatformTime, checkPlatformWindow, platformCanonicalJson } from "./platform-sign.js";
+import { CAP_PLATFORM_SESSION_ACCESS } from "./platform-session-access.js";
 export function platformEpochsEqual(a, b) {
     return a.account === b.account && a.host === b.host && a.registration === b.registration
         && a.membership === b.membership && a.grant === b.grant;
@@ -170,7 +171,7 @@ export function decideSessionOwnerAssignment(existing, ownerAccountId, candidate
     return existing.ownerAccountId === null ? candidateState === 'unclaimed' ? 'assign-unowned' : 'conflict'
         : existing.ownerAccountId === ownerAccountId ? 'reuse' : 'conflict';
 }
-export const PLATFORM_REQUIRED_CAPABILITIES = ['account/context/v2', 'platform/lease/v1', 'session/access/v1'];
+export const PLATFORM_REQUIRED_CAPABILITIES = ['account/context/v2', 'platform/lease/v1', CAP_PLATFORM_SESSION_ACCESS];
 /** Invoke before replacing a binding's live connection or publishing any business data. */
 export function decidePlatformNegotiation(capabilities, authorizationSchemaVersion) {
     return authorizationSchemaVersion === 1 && PLATFORM_REQUIRED_CAPABILITIES.every(c => capabilities.includes(c))

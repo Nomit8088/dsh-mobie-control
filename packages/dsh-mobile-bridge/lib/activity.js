@@ -118,8 +118,9 @@ export class ActivityService {
             throw new BridgeError("activity/not-owned");
         }
     }
-    async list(args) {
+    async list(args, scope) {
         await this.assertSession(args.sessionId);
+        scope?.authorize();
         const support = this.support;
         let subagents = [];
         if (support.subagents) {
@@ -133,6 +134,9 @@ export class ActivityService {
                     throw mapUpstreamError(error);
             }
         }
+        scope?.authorize();
+        if (scope)
+            subagents = subagents.filter((row) => scope.canRead(row.id) && scope.canRead(row.parentSessionId));
         const jobsService = this.jobs();
         let jobs = [];
         if (jobsService !== undefined) {
@@ -153,7 +157,8 @@ export class ActivityService {
         }
         return value;
     }
-    async history(args) {
+    async history(args, authorize, canRead) {
+        authorize?.();
         const maxMessages = boundedInt(args.maxMessages, 30, 100);
         if (args.throughSeq !== undefined)
             boundedInt(args.throughSeq, 0, Number.MAX_SAFE_INTEGER, true);
@@ -164,6 +169,9 @@ export class ActivityService {
         }
         // Re-read the authoritative catalog on every request, including pagination.
         const row = (await this.descendants(args.sessionId)).find((entry) => entry.id === args.childSessionId);
+        authorize?.();
+        if (canRead && (row === undefined || !canRead(row.id) || !canRead(row.parentSessionId)))
+            throw new BridgeError("session/not-found");
         if (row === undefined)
             throw new BridgeError("activity/not-owned");
         if (!row.historyAvailable)
@@ -205,7 +213,7 @@ export class ActivityService {
         const fitted = fitSnapshotToBudget("activity", { cursor, records: [...records], hasMore, projections: {} }, this.budget);
         return { sessionId: args.sessionId, childSessionId: args.childSessionId, cursor, records: fitted.records, hasMore: fitted.hasMore, truncated: fitted.records.length < records.length || fitted.records.some((record) => record.truncated === true) };
     }
-    async output(args) {
+    async output(args, authorize) {
         const from = boundedInt(args.from, 0, Number.MAX_SAFE_INTEGER, true);
         const maxBytes = Math.min(boundedInt(args.maxBytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES), Math.max(256, Math.floor(this.budget / 8)));
         if (maxBytes < 4)
@@ -214,6 +222,7 @@ export class ActivityService {
         if (typeof jobs?.readAt !== "function")
             throw new BridgeError("activity/unavailable");
         await this.assertSession(args.sessionId);
+        authorize?.();
         const job = this.ownedJob(jobs, args.sessionId, args.jobId);
         let read;
         try {
@@ -273,13 +282,14 @@ export class ActivityService {
             next = read.next;
         return { sessionId: args.sessionId, job, chunks, next, lossy: read.lossy || from < job.output.earliest, truncated };
     }
-    async kill(args) {
+    async kill(args, authorize) {
         if (args.reason !== undefined && args.reason.length > 512)
             throw new BridgeError("protocol/args-invalid");
         const jobs = this.jobs();
         if (typeof jobs?.kill !== "function")
             throw new BridgeError("activity/unavailable");
         await this.assertSession(args.sessionId);
+        authorize?.();
         this.ownedJob(jobs, args.sessionId, args.jobId);
         try {
             return { sessionId: args.sessionId, jobId: args.jobId, status: jobs.kill(args.jobId, args.sessionId, args.reason) };

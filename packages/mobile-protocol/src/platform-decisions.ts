@@ -2,6 +2,7 @@ import { PLATFORM_REPLAY_RETENTION_MS, PLATFORM_MAX_LIFETIME_MS, parseBusinessLe
   parsePrincipal, parseSessionAccess, type BusinessLease, type BusinessOperation, type ControlOperation, type HostPolicySnapshot,
   type LoginRevocation, type PlatformAuthEpoch, type PlatformChallenge, type PlatformResult, type Principal, type SessionAccess } from './platform.ts';
 import { checkPlatformTime, checkPlatformWindow, platformCanonicalJson, type PlatformTime } from './platform-sign.ts';
+import { CAP_PLATFORM_SESSION_ACCESS } from './platform-session-access.ts';
 
 export function platformEpochsEqual(a: PlatformAuthEpoch, b: PlatformAuthEpoch): boolean {
   return a.account === b.account && a.host === b.host && a.registration === b.registration
@@ -142,7 +143,7 @@ export function decideSessionOwnerAssignment(existing: SessionAccess, ownerAccou
   return existing.ownerAccountId === null ? candidateState === 'unclaimed' ? 'assign-unowned' : 'conflict'
     : existing.ownerAccountId === ownerAccountId ? 'reuse' : 'conflict';
 }
-export const PLATFORM_REQUIRED_CAPABILITIES = ['account/context/v2', 'platform/lease/v1', 'session/access/v1'] as const;
+export const PLATFORM_REQUIRED_CAPABILITIES = ['account/context/v2', 'platform/lease/v1', CAP_PLATFORM_SESSION_ACCESS] as const;
 /** Invoke before replacing a binding's live connection or publishing any business data. */
 export function decidePlatformNegotiation(capabilities: readonly string[], authorizationSchemaVersion: number): PlatformResult<true> {
   return authorizationSchemaVersion === 1 && PLATFORM_REQUIRED_CAPABILITIES.every(c => capabilities.includes(c))

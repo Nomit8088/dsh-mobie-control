@@ -6,6 +6,8 @@
 
 [平台契约](../gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)使用独立的 `mobile/v3` 帧解析与精确路径。启用须同时满足 `account/context/v2`、`platform/lease/v1`、`session/access/v1`，在 ready、supersede 与业务快照前拒绝缺失能力的客户端，且需通过新平台授权建立绑定。控制面 `applied` ACK 确认中心投递的完整签名策略提案（宿主先本机持久提交）；与在途模式交叉的限制性控制以各自更高 `policyRevision` 到达，消费端不得把缺失限制当作已生效而放行，也不得在同修订重签不同提案。`/business-leases` 的 `reason` 为新增可选字段，旧客户端忽略即可。未配置平台的实例继续使用 host-local `mobile/v2`。已配置平台的实例封闭旧业务入口，生产 v3 也须等到 A-04/A-05 关闭。见[阶段 C 消费端契约](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)。DSH `0.2.2-rc.1` 的安装 controller/query 及正式 provider/JSONL/idle Agent 隔离探针结果见[证据](../gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)。controller/query 的 Agent 为夹具；新增 provider 正向路径为实际 AgentRegistry/Loop/ProjectionRegistry，llm/tools/systemPrompt 为 idle stubs。两种证据不混用，不能扩展成整个兼容范围、当前进程内存产物或模式转换可用证明。
 
+阶段 D 共享会话沿用 `mobile/v3` 的既有握手能力位，并受协商方法白名单及当前会话 ACL 限制。共享写入需要 `bop_` 业务 `operationId`，失权会发送 `session/access/revoked` 并退役该会话。v2 方法表不能用于判断共享模式是否支持相同功能。旧 authority 可载入当前读取器，但旧会话在共享模式下需要可信清单及归属记录才能发布，旧目录或现有固定 owner 认领也不会自动取得共享资格。阶段 D 的测试能力仅供隔离验证，生产共享和转换仍等 A-05。见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
+
 ## 四种版本各自表示什么
 
 | 版本 | 真相来源 | 用途 |

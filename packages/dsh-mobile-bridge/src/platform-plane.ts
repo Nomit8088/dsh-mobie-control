@@ -19,6 +19,7 @@ import {
   isPlatformBase64url,
   platformCanonicalJson,
   verifyPlatformTimeResponse,
+  verifyPlatformSigned,
   PLATFORM_TIME_PATH,
   type HostPolicySnapshot,
   type PlatformAudience,
@@ -32,6 +33,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
+import { PlatformSessionService, type PlatformSessionTestAdapter } from "./platform-session-service.ts";
 import {
   PlatformAdmissionGate,
 } from "./platform-admission.ts";
@@ -158,6 +160,9 @@ export interface PlatformPlaneOptions {
   dataDir: string;
   /** Local, revocable evidence of backend identity only. */
   provider?: PlatformVerifiedProvider;
+  /** Direct test composition only. The plugin never resolves these from host configuration. */
+  coordinatedTest?: { adapter: PlatformSessionTestAdapter; sessionRoot: string };
+  onRecipientRetired?: (sessionId: string, accountId: string) => void;
   endpoint?: { socketUrl: string; tlsSpkiSha256B64: string };
   dshVersion: string;
   bridgeVersion: string;
@@ -183,6 +188,7 @@ export class PlatformPlane {
   readonly trust: PlatformTrustStore;
   readonly authority: AuthorityStore;
   readonly control: PlatformControlClient;
+  readonly sessions: PlatformSessionService;
   readonly admission: PlatformAdmissionGate;
   readonly origin: string;
   readonly platformId: string;
@@ -224,9 +230,18 @@ export class PlatformPlane {
     }
   }
 
+  private hasCoordinatedTestAuthority(): boolean {
+    try {
+      if (!this.available || this.stopped || this.claim || this.domain) return false;
+      this.sessions.assertCoordinated(false);
+      return true;
+    } catch { return false; }
+  }
+
   /** Requires independently implemented domain-wide writer and binding authority. */
   protected hasDomainAuthority(): boolean {
     try {
+      if (this.hasCoordinatedTestAuthority()) return true;
       const policy = this.authority.current.policy, checkpoint = this.checkpoint, claim = this.claim;
       return !!(this.providerIdentity && policy && claim && checkpoint && this.domain && !this.stopped &&
         this.clock().monotonicMs - this.checkpointTime < 60_000 &&
@@ -304,6 +319,14 @@ export class PlatformPlane {
       hostId: options.hostId,
       now: this.now,
     });
+    this.sessions = new PlatformSessionService({
+      authority: this.authority,
+      ...(options.coordinatedTest === undefined ? {} : options.coordinatedTest),
+      requestShareReceipt: (input) => this.control.requestShareReceipt(input),
+      receiptVerification: () => this.control.shareReceiptVerification(),
+      ...(options.onRecipientRetired === undefined ? {} : { onRecipientRetired: options.onRecipientRetired }),
+      now: this.now,
+    });
     this.admission = new PlatformAdmissionGate({
       authority: this.authority,
       hostId: options.hostId,
@@ -318,6 +341,12 @@ export class PlatformPlane {
       // handshake; absent one the resolver yields nothing and every recheck
       // fails closed.
       resolveBinding: (bindingId) => this.resolvePlatformBinding(bindingId),
+      sharedVerified: () => this.hasCoordinatedTestAuthority(),
+      leaseCurrent: (lease) => {
+        const keyset = this.trust.keyset;
+        return !!keyset && verifyPlatformSigned(lease, { purpose: 'business-lease', issuer: this.platformId,
+          audience: { kind: 'host', hostId: this.hostId }, keyset, time: this.time(), verify: this.verify }).ok;
+      },
     });
     this.hostSigner = ed25519SignerFromIdentity(options.hostIdentity);
     this.control = new PlatformControlClient({
@@ -325,6 +354,7 @@ export class PlatformPlane {
       transport: this.transport,
       signer: this.hostSigner,
       authority: this.authority,
+      sessions: this.sessions,
       trust: this.trust,
       time: () => this.time(),
       verify: this.verify,
@@ -432,7 +462,9 @@ export class PlatformPlane {
       // (it is advertised by the transport after this plane is constructed).
       ...(this.domain && this.providerIdentity && this.catalogRevision !== undefined && this.endpoint
         ? { fixedOwnerDomainId: this.domain.domainId, endpoint: this.endpoint }
-        : {}),
+        : this.hasCoordinatedTestAuthority() && this.endpoint
+           ? { fixedOwnerDomainId: createHash("sha256").update("phase-d-fixture\0" + this.hostId).digest("hex"), endpoint: this.endpoint }
+           : {}),
       osVersion: process.platform,
       dshVersion: this.dshVersion,
       bridgeVersion: this.bridgeVersion,
@@ -452,7 +484,7 @@ export class PlatformPlane {
     const valid = parseBusinessEndpoint(endpoint);
     if (!valid) throw new Error("platform: invalid business endpoint");
     this.endpoint = valid;
-    if (this.registered && this.domain && this.providerIdentity && this.catalogRevision !== undefined) {
+    if (this.registered && ((this.domain && this.providerIdentity && this.catalogRevision !== undefined) || this.hasCoordinatedTestAuthority())) {
       await this.registerHost();
     }
   }
@@ -479,7 +511,8 @@ export class PlatformPlane {
    * become platform trust.
    */
   protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined {
-    return this.hasDomainAuthority() ? this.bindings.get(bindingId) : undefined;
+    return this.hasDomainAuthority() && this.clock().monotonicMs - this.checkpointTime < 60_000
+      ? this.bindings.get(bindingId) : undefined;
   }
 
   /** A fresh handshake session for one mobile/v3 connection. */
@@ -497,6 +530,7 @@ export class PlatformPlane {
       verify: this.verify,
       origin: this.origin,
       now: this.now,
+      sharedVerified: () => this.hasCoordinatedTestAuthority(),
     };
     return new PlatformHandshakeSession(deps, this.origin);
   }
@@ -512,8 +546,9 @@ export class PlatformPlane {
     // already inside one commit/ACK completes (authority is fsynced per commit,
     // so it is never lost), but nothing new begins after stopAdmission().
     if (this.stopped) return poll;
-    this.checkpoint = undefined;
-    this.bindings.clear();
+    this.control.observeRestriction(poll);
+    // Preserve the preceding roster while applying unrelated restrictions. Live
+    // admission independently checks the committed policy, including every grant.
     // The checkpoint is the per-poll authority watermark used by admission. A
     // malformed value fails the whole round (control-loop backoff) and marks the
     // plane unhealthy instead of being stored half-parsed.
@@ -525,7 +560,7 @@ export class PlatformPlane {
     // Finalize any lost-ACK results the center now holds (by ORIGINAL id).
     for (const entry of poll.reconciliation ?? []) {
       if (this.stopped) return poll;
-      await this.control.acceptReconciled(entry);
+      await this.control.acceptReconciled(entry, poll.deliveries.length === 0);
     }
     for (const delivery of poll.deliveries) {
       if (this.stopped) return poll;
@@ -534,17 +569,25 @@ export class PlatformPlane {
     this.checkpoint = checkpoint;
     this.checkpointTime = this.clock().monotonicMs;
     const policy = this.authority.current.policy;
+    const bindings = new Map<string, LocalBinding>();
     if (policy && this.hasDomainAuthority() && Array.isArray(poll.phoneBindings)) {
       for (const raw of poll.phoneBindings) {
         const phone = parsePhoneBinding(raw);
-        if (!phone || phone.accountId !== this.claim?.ownerId) continue;
+        if (!phone || (this.claim && phone.accountId !== this.claim.ownerId)) continue;
         const grant = policy.phoneGrants.find(g => g.registrationId === phone.registrationId && g.accountId === phone.accountId &&
           g.deviceId === phone.deviceId && g.status === 'enabled');
         if (!grant) continue;
         const key = Buffer.from(phone.publicKey, 'base64url');
-        this.bindings.set(phone.bindingId, {bindingId:phone.bindingId, deviceId:phone.deviceId, devicePublicKey:phone.publicKey,
-          deviceKeyFingerprint:createHash('sha256').update(key).digest('hex'), certificateExpiresAt:policy.expiresAt});
+        bindings.set(phone.bindingId, {bindingId:phone.bindingId, deviceId:phone.deviceId, devicePublicKey:phone.publicKey,
+          deviceKeyFingerprint:createHash('sha256').update(key).digest('hex'), certificateExpiresAt:policy.expiresAt,
+          accountId: phone.accountId, registrationId: phone.registrationId });
       }
+    }
+    this.bindings = bindings;
+    if (!this.stopped && policy?.mode === 'shared' && this.hasCoordinatedTestAuthority()) {
+      // Metadata reports are short-lived at the centre. A failed report must not
+      // undo a committed policy, and the next poll will refresh it.
+      await this.control.reportUnassigned().catch(() => undefined);
     }
     return poll;
   }
@@ -589,8 +632,10 @@ export class PlatformPlane {
             return;
           }
           this.polling = true;
+          let idleDelay = 0;
           try {
-            await this.track(() => this.pollOnce(waitMs));
+            const round = await this.track(() => this.pollOnce(waitMs));
+            if (!round.deliveries.length && (round.reconciliation?.length || round.restrictionPendingRevision != null)) idleDelay = 1_000;
             backoffMs = 0;
           } catch {
             // Transient network/authority/reconciliation-mismatch errors are
@@ -599,7 +644,7 @@ export class PlatformPlane {
           } finally {
             this.polling = false;
           }
-          schedule(backoffMs);
+          schedule(backoffMs || idleDelay);
         })();
       }, delayMs);
       this.controlTimer.unref?.();

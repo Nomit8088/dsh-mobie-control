@@ -211,6 +211,7 @@ for (const restriction of ['logout', 'phone-grant', 'host-disabled', 'owner-disa
     const stalled = control.poll(hostId);
     assert.equal(stalled.desiredRevision, 6);
     assert.equal(stalled.appliedRevision, 4);
+    assert.equal(stalled.restrictionPendingRevision, 6);
     assert.deepEqual(stalled.deliveries, [delivery]);
     const result = control.ack(hostId, ackFor(delivery));
     assert.equal(result.operation.status, 'applied');
@@ -226,7 +227,9 @@ for (const restriction of ['logout', 'phone-grant', 'host-disabled', 'owner-disa
     if (restriction === 'host-disabled') assert.equal(confirmed.hostStatus, 'enabled');
     if (restriction === 'owner-disabled') assert.equal(confirmed.subjectEpochs[0].accountStatus, 'active');
 
-    const [next] = control.poll(hostId, delivery.cursor).deliveries;
+    const afterMode = control.poll(hostId, delivery.cursor);
+    assert.equal(afterMode.restrictionPendingRevision, 6);
+    const [next] = afterMode.deliveries;
     assert.equal(next.cursor, delivery.cursor + 1);
     assert.equal(next.desiredRevision, 6);
     if (restriction === 'logout') assert.equal(next.revocation.loginSessionId, loginSessionId);
@@ -238,8 +241,12 @@ for (const restriction of ['logout', 'phone-grant', 'host-disabled', 'owner-disa
       if (restriction === 'owner-disabled') assert.equal(next.snapshot.subjectEpochs[0].accountStatus, 'disabled');
     }
     control.ack(hostId, ackFor(next));
-    assert.equal(control.poll(hostId, next.cursor).controlCursor, next.cursor);
+    const settled = control.poll(hostId, next.cursor);
+    assert.equal(settled.controlCursor, next.cursor);
+    assert.equal(settled.restrictionPendingRevision, null);
+    const restrictedPolicy = control.snapshot(hostId);
     assert.deepEqual(control.ack(hostId, ackFor(delivery)), result);
+    assert.deepEqual(control.snapshot(hostId), restrictedPolicy);
   });
 }
 

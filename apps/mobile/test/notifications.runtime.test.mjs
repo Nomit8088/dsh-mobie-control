@@ -77,6 +77,28 @@ async function fixture({ preferences = {}, permission = true, serviceRunning = t
 }
 function cleanup(t, f) { t.after(() => f.runtime.dispose()); }
 
+test("platform notification drain acknowledges and dispatches only a valid scoped open", async t => {
+  const f = await fixture(); cleanup(t, f);
+  const scope = { schemaVersion: 1, accountId: "acc_0123456789abcdef", hostId: "h_" + "1".repeat(32),
+    registrationId: "reg_0123456789abcdef", bindingId: "b_" + "2".repeat(32) };
+  const fence = { bootId: "previous-process", connectionGeneration: 3, taskGeneration: 1 };
+  const valid = { kind: "completion", id: "terminal", ...scope, scope, fence, bootSignature: "android-boot",
+    expiresAt: NOW + 1000, accessRevision: 5, actionId: "open", sessionId: "S", createdAt: NOW };
+  const results = [];
+  f.runtime.subscribeNavigation((target) => results.push({ target, acked: [...f.acknowledgements] }));
+  const invalid = [{ expiresAt: NOW }, { sessionId: undefined }, { bootSignature: undefined }, { actionId: "allow" },
+    { fence: { ...fence, connectionGeneration: -1 } }, { hostId: rootA.hostId }];
+  for (const [index, patch] of invalid.entries()) f.dispatch({ ...valid, ...patch, eventId: `invalid-${index}` });
+  f.dispatch({ ...valid, eventId: "valid-platform-open" });
+  await f.flush();
+  assert.equal(results.length, 1);
+  assert.deepEqual(results[0].target, { platform: { scope, fence, sessionId: "S", accessRevision: 5, expiresAt: NOW + 1000 } });
+  assert.ok(results[0].acked.includes("valid-platform-open"));
+  assert.equal(f.queue.length, 0);
+  assert.deepEqual(f.primary.approvalAnswers, []);
+  assert.deepEqual(f.primary.questionAnswers, []);
+});
+
 test("hidden preview replaces content and removes approval actions", async t => {
   const f = await fixture(); cleanup(t, f);
   await f.runtime.setHostPreferences("a", { messages: true, hidePreview: true });

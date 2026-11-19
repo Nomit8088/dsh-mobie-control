@@ -336,7 +336,7 @@ export class MobileConnection {
                         this.closeWithError(new BridgeError("protocol/bad-frame", "platform handshake did not accept"));
                         return;
                     }
-                    const accepted = await this.acceptPlatform(step.principal, step.context, step.authorization);
+                    const accepted = this.acceptPlatform(step.principal, step.context, step.authorization);
                     if (!accepted) {
                         this.sendPlatformFrame({ t: "platform/rejected", code: "auth/invalid" });
                         this.close(CLOSE_CODES.authFailed, "platform binding unavailable", false);
@@ -388,7 +388,7 @@ export class MobileConnection {
      * binding is missing, revoked, or does not belong to the same device — the
      * caller must then reject, never accept.
      */
-    async acceptPlatform(principal, context, authorization) {
+    acceptPlatform(principal, context, authorization) {
         if (this.state !== "awaiting-hello")
             return false;
         // v3 never consults the legacy pairing store (`storeData.devices`/`bindings`):
@@ -409,7 +409,10 @@ export class MobileConnection {
         this.authEpoch = principal.authEpoch.account;
         // v3 advertises the platform capability set, never the host's full business
         // capability set (C-05) — reverse/device-control caps stay v2-only.
-        this.negotiatedCapabilities = [...PLATFORM_REQUIRED_CAPABILITIES];
+        this.negotiatedCapabilities = [...new Set([
+                ...PLATFORM_REQUIRED_CAPABILITIES,
+                ...(this.transport.deps.platformTransport?.capabilities?.(context) ?? []),
+            ])];
         this.platformPrincipal = principal;
         this.platformContext = context;
         this.platformAuthorization = authorization;
@@ -457,6 +460,13 @@ export class MobileConnection {
             this.sendControl(makeResError(frame.id, responseError.toWire()));
             this.closeWithError(failure);
             return;
+        }
+        try {
+            this.transport.callbacks.authorizeResponse?.(this, frame);
+        }
+        catch (error) {
+            const code = error instanceof BridgeError && error.code === "revision/conflict" ? error.code : "session/not-found";
+            response = makeResError(frame.id, new BridgeError(code).toWire());
         }
         this.send(response);
     }

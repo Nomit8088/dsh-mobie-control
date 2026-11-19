@@ -3,14 +3,15 @@ import {
   PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_REPLAY_RETENTION_MS,
   bootstrapPlatformTrust, canIssuePlatformLease, parsePlatformKeyset, parsePlatformSigned,
   parsePlatformTrustState, platformCanonicalJson, platformSignedLifetime, platformSigningBytes,
-  recordPlatformSignedLifetime, rotatePlatformKeyset,
+  recordPlatformSignedLifetime, rotatePlatformKeyset, verifyPlatformSigned,
   type PlatformAudience, type PlatformKeyset, type PlatformPurpose, type PlatformSigned,
   type PlatformTimeRequest, type PlatformTrustState, type PlatformUnsigned, type PlatformVerify,
 } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from './platform-common.ts';
 import type { PlatformStore } from './platform-store.ts';
 
-const signaturePurposes = ['business-lease', 'host-policy', 'login-revocation', 'keyset', 'platform-time'] as const;
+const requiredSignaturePurposes = ['business-lease', 'host-policy', 'login-revocation', 'keyset', 'platform-time'] as const;
+const signaturePurposes = [...requiredSignaturePurposes, 'session-share-receipt'] as const;
 const SPKI_ED25519 = Buffer.from('302a300506032b6570032100', 'hex');
 const timeContext = (now: number) => ({ now, lastTrustedNow: now, trusted: true });
 
@@ -140,7 +141,18 @@ export class PlatformSigning {
       const { state } = this.getTrust();
       const key = state.keyset.keys.find(candidate => candidate.kid === this.kid && candidate.publicKey === this.publicKey);
       requirePlatform(key && key.notBefore <= now && now < key.expiresAt && state.keyset.issuedAt <= now && now < state.keyset.expiresAt
-        && signaturePurposes.every(purpose => key.purposes.includes(purpose)), 'authority/unavailable');
+        && requiredSignaturePurposes.every(purpose => key.purposes.includes(purpose)), 'authority/unavailable');
+    });
+  }
+
+  verifyBusinessLease(value: unknown, hostId: string): PlatformSigned<'business-lease'> {
+    return this.store.transaction(now => {
+      const { state } = this.getTrust();
+      const result = verifyPlatformSigned(value, { purpose: 'business-lease', issuer: this.store.issuer,
+        audience: { kind: 'host', hostId }, keyset: state.keyset, time: timeContext(now), verify: verifyEd25519 });
+      requirePlatform(result.ok && result.value.purpose === 'business-lease',
+        !result.ok && result.error === 'auth/expired' ? 'auth/expired' : 'auth/invalid');
+      return result.value;
     });
   }
 
@@ -163,7 +175,7 @@ export class PlatformSigning {
     } }, request.audience));
   }
 
-  cachedDelivery(purpose: 'host-policy' | 'login-revocation', stableId: string): PlatformSigned | null {
+  cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null {
     const row = this.store.db.prepare('SELECT envelope FROM platform_signed_delivery WHERE purpose=? AND object_id=?').get(purpose, stableId);
     if (!row) return null;
     const parsed = parsePlatformSigned(JSON.parse(String(row.envelope)));

@@ -34,7 +34,7 @@ import { checkConnectionAuthorization } from "./auth.js";
 import { PairingManager } from "./pairing.js";
 import { PendingManager } from "./pending.js";
 import { OwnerEventClient } from "./owner-client.js";
-import { SessionService } from "./sessions.js";
+import { hostCreationErrorSessionId, SessionService } from "./sessions.js";
 import { TitleSummaryService } from "./title-summary.js";
 import { CommandCatalogService } from "./command-catalog.js";
 import { ControlSettingsService } from "./control-settings.js";
@@ -45,6 +45,8 @@ import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validat
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
 import { PlatformPlane } from "./platform-plane.js";
+import { PlatformSessionError, platformSessionHostRequestId } from "./platform-session-service.js";
+import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
 import { bindPlatformProvider } from "./platform-provider.js";
 import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.js";
 /** Client-minted upload ids are URL-safe and stable across reconnects. */
@@ -155,6 +157,11 @@ function parseQueueAction(args) {
         throw new BridgeError("protocol/args-invalid", "action.content must include non-whitespace text");
     }
     return { kind: "edit", content };
+}
+function platformBusinessError(code) {
+    if (code === "resource/not-found")
+        return new BridgeError("session/not-found");
+    return new BridgeError(code);
 }
 function parseSendArgs(args) {
     const sessionId = requireString(args, "sessionId");
@@ -344,6 +351,23 @@ export function platformBusinessEndpointReport(input) {
         return null;
     return { socketUrl: input.wsUrl, tlsSpkiSha256B64: Buffer.from(input.spkiFingerprint, "base64url").toString("base64") };
 }
+const PLATFORM_SESSION_METHODS = new Set([
+    "session/access/get", "session/access/set", "session/history", "session/subscribe", "session/projections",
+    "session/attachment", "session/activity", "session/activity/history", "session/job/output", "session/job/kill",
+    "session/send", "session/stop", "session/queue/update", "session/rename", "session/goal/get", "session/goal/update",
+    "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder",
+    "session/settings/get", "session/settings/update", "command/list", "skill/list",
+    "file/list", "file/stat", "file/read", "file/read/abort", "file/preview/stat", "file/preview/read", "file/preview/abort",
+    "file/resource/stat", "file/resource/read", "file/resource/abort", "attachment/begin",
+]);
+const PLATFORM_COLLECTION_METHODS = new Set([
+    "session/list", "session/list/page", "session/search", "workspace/list", "pending/list", "notification/subscribe",
+]);
+const PLATFORM_SHARED_METHODS = new Set([
+    ...PLATFORM_SESSION_METHODS, ...PLATFORM_COLLECTION_METHODS,
+    "host/info", "control/catalog", "session/create", "session/fork", "session/operation/get", "session/unsubscribe",
+    "notification/unsubscribe", "approval/respond", "question/respond", "attachment/chunk", "attachment/commit", "attachment/abort",
+]);
 export class Bridge {
     sessionAttachments;
     activity;
@@ -389,7 +413,10 @@ export class Bridge {
     stopped = false;
     started = false;
     recentLogs = [];
-    constructor(ctx, config) {
+    responseFences = new WeakMap();
+    platformTest;
+    constructor(ctx, config, platformTest) {
+        this.platformTest = platformTest;
         this.ctx = ctx;
         this.goals = new GoalService(ctx, ctx.sessionController);
         this.schedules = new ScheduleService(ctx);
@@ -453,8 +480,9 @@ export class Bridge {
          */
         const manualOrder = {
             get: (key) => store.current.manualOrders?.[key],
-            set: async (key, sessionIds) => {
+            set: async (key, sessionIds, authorize) => {
                 await store.mutate((state) => {
+                    authorize?.();
                     const orders = state.manualOrders ?? {};
                     orders[key] = [...sessionIds];
                     state.manualOrders = orders;
@@ -473,9 +501,27 @@ export class Bridge {
                 hostBootId: this.hostBootId,
                 authorize: (sink) => {
                     const connection = sink;
+                    if (connection.platformMode)
+                        return this.platformCurrent(connection);
                     const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
                     return authorization.ok && authorization.binding.role === "operator" && authorization.binding.deviceId === connection.deviceId && authorization.binding.certificateExpiresAt > Date.now();
                 },
+                isScoped: (sink) => sink.platformMode && sink.platformAuthorization?.mode === "shared",
+                scopedRecipient: (sink) => {
+                    const connection = sink;
+                    const principal = connection.platformPrincipal;
+                    const plane = this.platformPlane;
+                    if (!principal || !plane || connection.platformAuthorization?.mode !== "shared")
+                        return undefined;
+                    const { accountId, authEpoch } = principal;
+                    const key = JSON.stringify([principal.hostId, accountId, principal.registrationId, principal.deviceId,
+                        principal.bindingId, principal.loginSessionId, authEpoch.account, authEpoch.host, authEpoch.registration,
+                        authEpoch.membership, authEpoch.grant]);
+                    const actor = { principal, validate: () => plane.authority.current.policy?.mode === "shared"
+                            && plane.admission.recheck(principal).admit };
+                    return { key, accountId, sessionVersion: (sessionId) => plane.sessions.versionFor(actor, sessionId) };
+                },
+                authorizeSession: (sink, sessionId) => this.platformCanRead(sink, sessionId),
                 ...(workspaces.available ? { workspaceIdForSession: (id) => workspaces.workspaceIdFor(id) } : {}),
             });
             this.notifications = notifications;
@@ -515,7 +561,9 @@ export class Bridge {
             log: (level, message) => this.log(level, message),
         });
         this.titleSummaries = titleSummaries;
+        const scopedSearch = this.optionalService("sessionQuery");
         const sessions = new SessionService(this.ctx.sessionController, {
+            ...(scopedSearch === undefined ? {} : { scopedSearch }),
             maxMessages: this.config.maxMessages ?? 50,
             // Keep the subscribe snapshot under the same ceiling the transport
             // enforces; without this an oversized session aborts the connection.
@@ -676,10 +724,18 @@ export class Bridge {
             owner,
             userQuestions: this.ctx.userQuestions,
             sessions,
-            broadcast: (frame) => {
-                for (const connection of this.transport?.readyConnections() ?? [])
-                    connection.send(frame);
+            broadcast: (frame, sessionId) => {
+                for (const connection of this.transport?.readyConnections() ?? []) {
+                    if (connection.platformMode && connection.platformAuthorization?.mode === "shared") {
+                        if (sessionId !== undefined)
+                            pending?.sendScoped(connection, frame, sessionId, (id) => this.platformCanRead(connection, id));
+                    }
+                    else {
+                        connection.send(frame);
+                    }
+                }
             },
+            strictApprovalEvidence: this.config.platformOrigin !== undefined && this.config.platformId !== undefined,
             sendTo: (connection, frame) => {
                 connection.send(frame);
             },
@@ -718,6 +774,7 @@ export class Bridge {
                         origin: platformPlane.origin,
                         createSession: () => platformPlane.createHandshakeSession(),
                         admission: platformPlane.admission,
+                        capabilities: (context) => this.platformCapabilities(context.mode === "shared"),
                     },
                 }),
             platformRequired: this.config.platformOrigin !== undefined && this.config.platformId !== undefined,
@@ -739,9 +796,11 @@ export class Bridge {
             },
             onPlatformReady: (connection, principal, context) => {
                 this.log("info", "platform business authenticated: account=" + principal.accountId + " device=" + principal.deviceId + " mode=" + context.mode);
-                pending?.sendSnapshotTo(connection);
-                this.deviceControl?.connect(this.deviceConnection(connection));
+                pending?.sendSnapshotTo(connection, context.mode === "shared" ? (id) => this.platformCanRead(connection, id) : undefined);
+                if (context.mode === "exclusive")
+                    this.deviceControl?.connect(this.deviceConnection(connection));
             },
+            authorizeResponse: (_connection, frame) => this.responseFences.get(frame)?.(),
             onRequest: (connection, frame) => this.handleRequest(connection, frame),
             onClose: (connection, code, reason) => this.onConnectionClosed(connection, code, reason),
             onDeviceRes: (connection, frame) => { this.deviceTools?.onClientRes(frame, connection.id); this.deviceControl?.onClientRes(frame, connection.id); },
@@ -761,7 +820,7 @@ export class Bridge {
         // advertised; a reporting failure is warn-only and must never block the
         // rest of start().
         const endpointReport = platformBusinessEndpointReport({
-            available: platformPlane !== undefined && platformPlane.providerIdentity !== undefined,
+            available: platformPlane !== undefined && (platformPlane.providerIdentity !== undefined || this.platformTest?.coordinatedTest !== undefined),
             wsUrl: this.wsUrl,
             spkiFingerprint: tls.spkiFingerprint,
         });
@@ -978,6 +1037,8 @@ export class Bridge {
             dshVersion: this.hostDescriptor.dshVersion,
             bridgeVersion: BRIDGE_VERSION,
             ...(provider ? { provider } : {}),
+            ...this.platformTest,
+            onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
         });
         try {
             await plane.start();
@@ -1063,11 +1124,63 @@ export class Bridge {
         }
         try {
             const args = frame.args;
+            const shared = connection.platformMode && connection.platformAuthorization?.mode === "shared";
+            if (shared && !PLATFORM_SHARED_METHODS.has(frame.method))
+                throw new BridgeError("protocol/unknown-method");
+            const guard = connection.platformMode ? connection.capturePublicationGuard() : undefined;
+            let objectGuard = guard;
+            const captureSession = (sessionId) => {
+                if (!shared)
+                    return guard;
+                const fence = this.platformSessionFence(connection, sessionId);
+                const previous = objectGuard;
+                objectGuard = () => { previous?.(); fence(); };
+                this.responseFences.set(frame, objectGuard);
+                return fence;
+            };
+            const listScope = shared && PLATFORM_COLLECTION_METHODS.has(frame.method) ? this.platformListScope(connection) : undefined;
+            if (listScope)
+                this.responseFences.set(frame, listScope.authorize);
+            if (shared && PLATFORM_SESSION_METHODS.has(frame.method))
+                captureSession(requireString(args, "sessionId"));
+            if (shared && frame.method === "session/reorder" && args.beforeSessionId !== undefined) {
+                captureSession(requireString(args, "beforeSessionId"));
+            }
+            if (shared) {
+                const handled = await this.handleSharedBusiness(connection, frame, captureSession);
+                if (handled)
+                    return handled;
+                objectGuard?.();
+            }
+            const scopedAggregate = shared && ["session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/activity"].includes(frame.method)
+                ? this.platformListScope(connection) : undefined;
+            const organization = scopedAggregate && {
+                canRead: scopedAggregate.canRead,
+                authorize: () => { objectGuard?.(); scopedAggregate.authorize(); },
+            };
+            if (organization)
+                this.responseFences.set(frame, organization.authorize);
+            const attachmentFences = new Map();
+            const attachmentScope = () => ({ ...this.connectionScope(connection),
+                ...(shared ? { accountId: connection.platformPrincipal.accountId,
+                    authorize: (sessionId) => {
+                        let fence = attachmentFences.get(sessionId);
+                        if (!fence) {
+                            fence = captureSession(sessionId);
+                            if (fence)
+                                attachmentFences.set(sessionId, fence);
+                        }
+                        fence?.();
+                    } } : {}),
+            });
+            const fileScope = () => ({ ...this.connectionScope(connection),
+                ...(objectGuard ? { authorize: objectGuard } : {}),
+            });
             switch (frame.method) {
                 case "host/info":
                     return makeResOk(id, {
                         host: this.hostDescriptor,
-                        caps: this.capabilities(),
+                        caps: connection.platformMode ? this.platformCapabilities(shared) : this.capabilities(),
                         limits: { ...DEFAULT_LIMITS },
                         authEpoch: connection.authEpoch ?? 0,
                     });
@@ -1127,12 +1240,12 @@ export class Bridge {
                 case "notification/unsubscribe": {
                     if (!this.notifications || !connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_SUBSCRIBE))
                         throw new BridgeError("protocol/unknown-method");
-                    this.notifications.unsubscribe(connection.id);
+                    this.notifications.unsubscribe(connection.id, true);
                     return makeResOk(id, {});
                 }
                 case "workspace/list": {
                     const workspaceService = this.requireWorkspaces();
-                    return makeResOk(id, workspaceService.list(await this.requireSessions().listVisible()));
+                    return makeResOk(id, workspaceService.list(await this.requireSessions().listVisible(listScope), listScope?.canRead));
                 }
                 case "workspace/create":
                     return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().create({ path: requireString(args, "path") })));
@@ -1141,7 +1254,7 @@ export class Bridge {
                 case "workspace/remove":
                     return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().remove({ workspaceId: requireString(args, "workspaceId") })));
                 case "control/catalog":
-                    return makeResOk(id, { ...await this.requireControls().catalog(), canManageWorkspaces: this.workspaces?.managementAvailable === true });
+                    return makeResOk(id, { ...await this.requireControls().catalog(), canManageWorkspaces: !shared && this.workspaces?.managementAvailable === true });
                 case "command/list":
                     return makeResOk(id, await this.requireCommandCatalog().listCommands({ sessionId: requireString(args, "sessionId") }));
                 case "skill/list":
@@ -1151,7 +1264,7 @@ export class Bridge {
                 case "session/settings/get":
                     return makeResOk(id, await this.requireControls().get({ sessionId: requireString(args, "sessionId") }));
                 case "session/settings/update":
-                    return makeResOk(id, await this.requireControls().update(parseSettingsPatch(args)));
+                    return makeResOk(id, await this.requireControls().update(parseSettingsPatch(args), shared ? objectGuard : undefined));
                 case "session/list/page": {
                     const archived = parseArchivedFilter(args);
                     return makeResOk(id, await this.requireSessions().listPage({
@@ -1160,15 +1273,17 @@ export class Bridge {
                         ...(args.query === undefined ? {} : { query: optionalString(args, "query") }),
                         ...(args.cursor === undefined ? {} : { cursor: optionalString(args, "cursor") }),
                         ...(args.limit === undefined ? {} : { limit: optionalNumber(args, "limit") }),
-                    }));
+                    }, listScope));
                 }
                 case "session/list": {
                     const archived = parseArchivedFilter(args);
-                    return makeResOk(id, await this.requireSessions().list({ ...(archived === undefined ? {} : { archived }) }));
+                    return makeResOk(id, await this.requireSessions().list({ ...(archived === undefined ? {} : { archived }) }, listScope));
                 }
                 case "session/search": {
                     const archived = parseArchivedFilter(args);
-                    return makeResOk(id, await this.requireSessions().search({ query: requireString(args, "query"), ...(archived === undefined ? {} : { archived }) }));
+                    const cursor = shared ? optionalString(args, "cursor") : undefined;
+                    return makeResOk(id, await this.requireSessions().search({ query: requireString(args, "query"),
+                        ...(archived === undefined ? {} : { archived }), ...(cursor === undefined ? {} : { cursor }) }, listScope));
                 }
                 case "session/create": {
                     const cwd = optionalString(args, "cwd");
@@ -1198,14 +1313,14 @@ export class Bridge {
                     return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().archiveSession({
                         sessionId: requireString(args, "sessionId"),
                         ...(stopActivity === undefined ? {} : { stopActivity }),
-                    })));
+                    }, organization)));
                 }
                 case "session/unarchive":
-                    return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().unarchiveSession({ sessionId: requireString(args, "sessionId") })));
+                    return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().unarchiveSession({ sessionId: requireString(args, "sessionId") }, organization)));
                 case "session/pin":
-                    return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().pinSession({ sessionId: requireString(args, "sessionId") })));
+                    return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().pinSession({ sessionId: requireString(args, "sessionId") }, organization)));
                 case "session/unpin":
-                    return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().unpinSession({ sessionId: requireString(args, "sessionId") })));
+                    return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().unpinSession({ sessionId: requireString(args, "sessionId") }, organization)));
                 case "session/reorder": {
                     // Validate before the membership lookup: a malformed request must not
                     // trigger an upstream list call.
@@ -1217,17 +1332,18 @@ export class Bridge {
                     // which archive view the drag happened in, and a member the caller
                     // cannot see would otherwise be dropped from the container.
                     const containerSessions = await this.requireSessions().list({ archived: "show" });
+                    objectGuard?.();
                     return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().reorderSession({
                         sessionId,
                         ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
                         ...(requestedWorkspaceId === undefined ? {} : { workspaceId: requestedWorkspaceId }),
-                    }, containerSessions.items)));
+                    }, containerSessions.items, organization)));
                 }
                 case "session/attachment": {
                     if (!this.sessionAttachments.available)
                         throw new BridgeError("session/attachment-unavailable");
                     const generation = connection.generation;
-                    const context = this.previewContext(connection, CAP_SESSION_ATTACHMENT);
+                    const context = this.previewContext(connection, CAP_SESSION_ATTACHMENT, objectGuard);
                     const authorize = () => {
                         context.authorize();
                         if (connection.generation !== generation || connection.deviceId !== context.scope.deviceId || connection.bindingId !== context.scope.bindingId) {
@@ -1266,7 +1382,7 @@ export class Bridge {
                 case "session/goal/update":
                     if (effectiveRole !== "operator")
                         throw new BridgeError("auth/role-forbidden");
-                    return makeResOk(id, await this.goals.update(parseSessionGoalUpdateArgs(args)));
+                    return makeResOk(id, await this.goals.update(parseSessionGoalUpdateArgs(args), shared ? objectGuard : undefined));
                 case "session/queue/update": {
                     const action = parseQueueAction(args);
                     return makeResOk(id, await this.requireSessions().updateQueue({
@@ -1283,43 +1399,59 @@ export class Bridge {
                         sessionId,
                         ...(assistantStream === undefined ? {} : { assistantStream }),
                         ...(maxMessages === undefined ? {} : { maxMessages }),
-                    });
+                    }, objectGuard);
                     return makeResOk(id, value);
                 }
                 case "session/unsubscribe":
                     return makeResOk(id, this.requireSessions().unsubscribe(connection.id, requireString(args, "subId")));
                 case "session/activity":
-                    return makeResOk(id, await this.activity.list({ sessionId: requireString(args, "sessionId") }));
-                case "session/activity/history":
-                    return makeResOk(id, await this.activity.history({ sessionId: requireString(args, "sessionId"), childSessionId: requireString(args, "childSessionId"), throughSeq: optionalNumber(args, "throughSeq"), beforeSeq: optionalNumber(args, "beforeSeq"), maxMessages: optionalNumber(args, "maxMessages") }));
+                    return makeResOk(id, await this.activity.list({ sessionId: requireString(args, "sessionId") }, organization));
+                case "session/activity/history": {
+                    const childSessionId = requireString(args, "childSessionId");
+                    if (shared)
+                        captureSession(childSessionId);
+                    const authorize = shared ? () => objectGuard?.() : undefined;
+                    const canRead = shared ? (relatedId) => {
+                        try {
+                            captureSession(relatedId)?.();
+                            return true;
+                        }
+                        catch {
+                            return false;
+                        }
+                    } : undefined;
+                    return makeResOk(id, await this.activity.history({ sessionId: requireString(args, "sessionId"), childSessionId,
+                        throughSeq: optionalNumber(args, "throughSeq"), beforeSeq: optionalNumber(args, "beforeSeq"), maxMessages: optionalNumber(args, "maxMessages"),
+                    }, authorize, canRead));
+                }
                 case "session/job/output":
-                    return makeResOk(id, await this.activity.output({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), from: optionalNumber(args, "from"), maxBytes: optionalNumber(args, "maxBytes") }));
+                    return makeResOk(id, await this.activity.output({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), from: optionalNumber(args, "from"), maxBytes: optionalNumber(args, "maxBytes") }, objectGuard));
                 case "session/job/kill":
-                    return makeResOk(id, await this.activity.kill({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), reason: optionalString(args, "reason") }));
+                    return makeResOk(id, await this.activity.kill({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), reason: optionalString(args, "reason") }, objectGuard));
                 case "session/projections":
                     return makeResOk(id, await this.requireSessions().projections({ sessionId: requireString(args, "sessionId") }));
                 case "attachment/begin":
-                    return makeResOk(id, this.requireAttachments().begin(parseAttachmentBeginArgs(args), this.connectionScope(connection)));
+                    return makeResOk(id, this.requireAttachments().begin(parseAttachmentBeginArgs(args), attachmentScope()));
                 case "attachment/chunk":
-                    return makeResOk(id, this.requireAttachments().chunk(parseAttachmentChunkArgs(args), this.connectionScope(connection)));
+                    return makeResOk(id, this.requireAttachments().chunk(parseAttachmentChunkArgs(args), attachmentScope()));
                 case "attachment/commit":
-                    return makeResOk(id, await this.requireAttachments().commit({ uploadId: parseUploadId(args) }, this.connectionScope(connection)));
+                    return makeResOk(id, await this.requireAttachments().commit({ uploadId: parseUploadId(args) }, attachmentScope()));
                 case "attachment/abort":
-                    return makeResOk(id, this.requireAttachments().abort({ uploadId: parseUploadId(args) }, this.connectionScope(connection)));
+                    return makeResOk(id, this.requireAttachments().abort({ uploadId: parseUploadId(args) }, attachmentScope()));
                 case "file/list":
-                    return makeResOk(id, await this.requireFiles().list(this.connectionScope(connection), {
+                    return makeResOk(id, await this.requireFiles().list(fileScope(), {
                         sessionId: requireString(args, "sessionId"),
                         ...(optionalNumber(args, "turnWindow") === undefined ? {} : { turnWindow: optionalNumber(args, "turnWindow") }),
                         ...(optionalNumber(args, "maxItems") === undefined ? {} : { maxItems: optionalNumber(args, "maxItems") }),
                     }));
                 case "file/stat":
-                    return makeResOk(id, await this.requireFiles().stat(this.connectionScope(connection), {
+                    return makeResOk(id, await this.requireFiles().stat(fileScope(), {
                         sessionId: requireString(args, "sessionId"),
                         target: parseDeliverableTarget(args),
                         ...(optionalString(args, "expectedVersion") === undefined ? {} : { expectedVersion: optionalString(args, "expectedVersion") }),
                     }));
                 case "file/read":
-                    return makeResOk(id, await this.requireFiles().read(this.connectionScope(connection), connection.id, {
+                    return makeResOk(id, await this.requireFiles().read(fileScope(), connection.id, {
                         sessionId: requireString(args, "sessionId"),
                         target: parseDeliverableTarget(args),
                         ...(optionalNumber(args, "offset") === undefined ? {} : { offset: optionalNumber(args, "offset") }),
@@ -1328,13 +1460,13 @@ export class Bridge {
                         ...(optionalString(args, "expectedVersion") === undefined ? {} : { expectedVersion: optionalString(args, "expectedVersion") }),
                     }));
                 case "file/read/abort":
-                    return makeResOk(id, this.requireFiles().abort(this.connectionScope(connection), connection.id, {
+                    return makeResOk(id, this.requireFiles().abort(fileScope(), connection.id, {
                         sessionId: requireString(args, "sessionId"),
                         target: parseDeliverableTarget(args),
                     }));
                 case "file/preview/stat":
                 case "file/preview/read": {
-                    const ctx = this.previewContext(connection, CAP_FILE_PREVIEW);
+                    const ctx = this.previewContext(connection, CAP_FILE_PREVIEW, objectGuard);
                     if (args.format !== "pdf")
                         throw new BridgeError("protocol/args-invalid");
                     const parsed = { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args), format: "pdf", ...previewVersions(args) };
@@ -1342,20 +1474,20 @@ export class Bridge {
                     return makeResOk(id, frame.method === "file/preview/stat" ? await service.previewStat(ctx, parsed) : await service.previewRead(ctx, { ...parsed, ...previewWindow(args) }));
                 }
                 case "file/preview/abort": {
-                    const ctx = this.previewContext(connection, CAP_FILE_PREVIEW);
+                    const ctx = this.previewContext(connection, CAP_FILE_PREVIEW, objectGuard);
                     if (args.format !== "pdf")
                         throw new BridgeError("protocol/args-invalid");
                     return makeResOk(id, this.requireFilePreviews().abort(ctx, { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args) }, "pdf"));
                 }
                 case "file/resource/stat":
                 case "file/resource/read": {
-                    const ctx = this.previewContext(connection, CAP_FILE_RESOURCE);
+                    const ctx = this.previewContext(connection, CAP_FILE_RESOURCE, objectGuard);
                     const parsed = { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args), relativePath: requireString(args, "relativePath"), ...previewVersions(args) };
                     const service = this.requireFilePreviews();
                     return makeResOk(id, frame.method === "file/resource/stat" ? await service.resourceStat(ctx, parsed) : await service.resourceRead(ctx, { ...parsed, ...previewWindow(args) }));
                 }
                 case "file/resource/abort":
-                    return makeResOk(id, this.requireFilePreviews().abort(this.previewContext(connection, CAP_FILE_RESOURCE), { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args) }, "resource"));
+                    return makeResOk(id, this.requireFilePreviews().abort(this.previewContext(connection, CAP_FILE_RESOURCE, objectGuard), { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args) }, "resource"));
                 case "device/capabilities": {
                     if (!Array.isArray(args.tools))
                         throw new BridgeError("protocol/args-invalid", "tools must be an array");
@@ -1388,7 +1520,7 @@ export class Bridge {
                     await this.requireDeviceTools().revoke({ id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, send: (frame) => connection.send(frame) }, { ...(args.toolId === undefined ? {} : { toolId: requireString(args, "toolId") }), ...(args.scope === undefined ? {} : { scope: requireString(args, "scope") }) });
                     return makeResOk(id, {});
                 case "pending/list":
-                    return makeResOk(id, this.requirePending().list());
+                    return makeResOk(id, this.requirePending().list(shared ? connection : undefined, listScope?.canRead));
                 case "approval/respond": {
                     const value = requireString(args, "value");
                     if (value !== "allowed-once" && value !== "rejected")
@@ -1405,7 +1537,231 @@ export class Bridge {
             }
         }
         catch (error) {
-            return makeResError(id, toWireError(error));
+            const businessError = error instanceof PlatformSessionError
+                ? error.operationId ? new BridgeError("operation/unknown", undefined, { operationId: error.operationId }) : platformBusinessError(error.code)
+                : error;
+            return makeResError(id, toWireError(businessError));
+        }
+    }
+    platformCurrent(connection) {
+        try {
+            connection.capturePublicationGuard()();
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+    platformActor(connection) {
+        const authorization = connection.platformAuthorization;
+        if (!authorization)
+            throw new BridgeError("protocol/not-authenticated");
+        const guard = connection.capturePublicationGuard();
+        return { principal: authorization.principal, ...(authorization.signedLease && { lease: authorization.signedLease }),
+            validate: () => { try {
+                guard();
+                return true;
+            }
+            catch {
+                return false;
+            } } };
+    }
+    platformCanRead(connection, sessionId) {
+        return !!this.platformPlane?.sessions.versionFor(this.platformActor(connection), sessionId);
+    }
+    platformSessionFence(connection, sessionId) {
+        const service = this.platformPlane?.sessions;
+        const actor = this.platformActor(connection);
+        const version = service?.versionFor(actor, sessionId);
+        if (!version)
+            throw new BridgeError("session/not-found");
+        return () => {
+            if (service?.versionFor(actor, sessionId) !== version)
+                throw new BridgeError("session/not-found");
+        };
+    }
+    platformListScope(connection) {
+        const service = this.platformPlane.sessions;
+        const actor = this.platformActor(connection);
+        const authorizationRevision = service.listRevision(actor);
+        return {
+            key: JSON.stringify([actor.principal.accountId, actor.principal.registrationId, actor.principal.loginSessionId, connection.id, connection.generation]),
+            connectionId: connection.id,
+            authorizationRevision,
+            canRead: (sessionId) => !!service.versionFor(actor, sessionId),
+            authorize: () => {
+                if (service.listRevision(actor) !== authorizationRevision)
+                    throw new BridgeError("session/not-found");
+            },
+        };
+    }
+    retireSessionRecipient(accountId, sessionId) {
+        this.attachments?.retireSession(accountId, sessionId);
+        this.notifications?.retireRecipientSession(accountId, sessionId);
+        for (const connection of this.transport?.readyConnections() ?? []) {
+            if (connection.platformPrincipal?.accountId !== accountId)
+                continue;
+            this.sessions?.retireSession(connection.id, sessionId);
+            this.pending?.retireSession(connection.id, sessionId);
+            this.notifications?.retireSession(connection.id, sessionId);
+            this.files?.retireSession(connection.id, sessionId);
+            this.filePreviews?.retireSession(connection.id, sessionId);
+            this.sessionAttachments.retireSession(connection.id, sessionId);
+            connection.send({ t: SESSION_ACCESS_REVOKED_EVENT, sessionId });
+        }
+    }
+    platformCapabilities(shared) {
+        const base = this.capabilities();
+        const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
+            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, "attachment"].includes(cap)) : base;
+        return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...allowed])]
+            .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
+    }
+    async handleSharedBusiness(connection, frame, captureSession) {
+        const { id, args, method } = frame;
+        const service = this.platformPlane.sessions;
+        const actor = this.platformActor(connection);
+        const operationId = () => {
+            if (!isPlatformBusinessOperationId(args.operationId))
+                throw new BridgeError("request/invalid");
+            return args.operationId;
+        };
+        const committed = (result) => {
+            if (result.status === "failed")
+                throw platformBusinessError(result.error ?? "authority/unavailable");
+            if (result.status !== "committed")
+                throw new BridgeError("operation/unknown", undefined, { operationId: result.operationId });
+            if (result.sessionId)
+                captureSession(result.sessionId)?.();
+            return result;
+        };
+        switch (method) {
+            case "session/access/get":
+            case "session/access/set": {
+                const sessionId = requireString(args, "sessionId");
+                const parsed = method === "session/access/set" ? parseSessionAccessSetArgs(args) : undefined;
+                if (method === "session/access/set" && !parsed)
+                    throw new BridgeError("request/invalid");
+                const authorize = this.responseFences.get(frame);
+                if (parsed) {
+                    const access = await service.setAccess(actor, parsed, (check) => {
+                        this.responseFences.set(frame, () => {
+                            authorize?.();
+                            if (!check())
+                                throw new BridgeError("session/not-found");
+                        });
+                    });
+                    return makeResOk(id, access);
+                }
+                const access = service.getAccess(actor, sessionId);
+                this.responseFences.set(frame, () => {
+                    authorize?.();
+                    if (service.getAccess(actor, sessionId).accessRevision !== access.accessRevision)
+                        throw new BridgeError("revision/conflict");
+                });
+                return makeResOk(id, access);
+            }
+            case "session/operation/get": {
+                const original = operationId();
+                let result = service.operation(actor, original);
+                if (result && result.sessionId === null && ["intent", "host_dispatched", "host_recorded", "unknown"].includes(result.status)) {
+                    result = service.reconcileCreation(actor, original);
+                }
+                else if (result?.status === "unknown" && this.pending) {
+                    result = service.reconcileBusiness(actor, original, (attempt) => this.pending?.settledAnswerEvidence(attempt.deviceId, attempt.bindingId, attempt.pendingId, attempt.kind, attempt.operationId, attempt.matchesPayload));
+                }
+                if (!result)
+                    throw new BridgeError("session/not-found");
+                if (result.sessionId)
+                    captureSession(result.sessionId)?.();
+                return makeResOk(id, result);
+            }
+            case "session/create": {
+                const cwd = optionalString(args, "cwd");
+                const agentPreset = optionalString(args, "agentPreset");
+                const workspaceId = optionalString(args, "workspaceId");
+                const allowUngrouped = optionalBoolean(args, "allowUngrouped") ?? false;
+                if (workspaceId !== undefined && cwd !== undefined)
+                    throw new BridgeError("protocol/args-invalid");
+                const input = { cwd: cwd ?? null, agentPreset: agentPreset ?? null, workspaceId: workspaceId ?? null, allowUngrouped };
+                const result = await service.create(actor, { operationId: operationId(), kind: "create", input }, async (request) => {
+                    const workspace = await this.resolveCreateWorkspace(request.workspaceId ?? undefined, request.cwd ?? undefined, request.allowUngrouped);
+                    if (!actor.validate())
+                        throw new BridgeError("permission/denied");
+                    return this.requireSessions().create({ ...(workspace === undefined ? {} : { workspaceId: workspace }),
+                        ...(request.cwd === null ? {} : { cwd: request.cwd }), ...(request.agentPreset === null ? {} : { agentPreset: request.agentPreset }) }, true);
+                }, undefined, hostCreationErrorSessionId);
+                return makeResOk(id, { sessionId: committed(result).sessionId });
+            }
+            case "session/fork": {
+                const sessionId = requireString(args, "sessionId");
+                const authorize = captureSession(sessionId);
+                const input = { sessionId, atSeq: optionalNumber(args, "atSeq") ?? null, allowMigration: optionalBoolean(args, "allowMigration") ?? null };
+                const result = await service.create(actor, { operationId: operationId(), kind: "fork", sourceSessionId: sessionId, input }, (request) => {
+                    authorize?.();
+                    return this.requireSessions().fork({ sessionId: request.sessionId, ...(request.atSeq === null ? {} : { atSeq: request.atSeq }),
+                        ...(request.allowMigration === null ? {} : { allowMigration: request.allowMigration }) }, true);
+                }, undefined, hostCreationErrorSessionId);
+                return makeResOk(id, { sessionId: committed(result).sessionId });
+            }
+            case "session/send": {
+                const send = parseSendArgs(args);
+                const authorize = captureSession(send.sessionId);
+                // Keep the original ID in the business ledger and scope host deduplication to the actor.
+                const original = operationId();
+                const hostRequestId = platformSessionHostRequestId(actor.principal, original);
+                const result = await service.run(actor, { operationId: original, action: "session.send", sessionId: send.sessionId, input: send }, async (request) => {
+                    authorize?.();
+                    const scope = { ...this.connectionScope(connection), accountId: actor.principal.accountId, ...(authorize && { authorize }) };
+                    const receipt = await this.requireSessions().prompt({ ...request, requestId: hostRequestId,
+                        content: this.resolveSendContent(request, scope), contentHashMaterial: request.content }, authorize);
+                    return { ...receipt, requestId: hostRequestId };
+                });
+                return makeResOk(id, { accepted: true, requestId: committed(result).requestId ?? hostRequestId });
+            }
+            case "session/stop":
+            case "session/queue/update": {
+                const sessionId = requireString(args, "sessionId");
+                const authorize = captureSession(sessionId);
+                const queue = method === "session/queue/update" ? { sessionId, itemId: requireString(args, "itemId"), action: parseQueueAction(args) } : null;
+                committed(await service.run(actor, { operationId: operationId(), action: method, sessionId, input: queue }, (request) => {
+                    authorize?.();
+                    return request ? this.requireSessions().updateQueue(request, authorize) : this.requireSessions().cancel({ sessionId }, authorize);
+                }));
+                return makeResOk(id, { accepted: true });
+            }
+            case "approval/respond":
+            case "question/respond": {
+                const pending = this.requirePending();
+                const pendingId = requireString(args, "pendingId");
+                const storedSession = pending.sessionIdFor(pendingId);
+                const sessionId = optionalString(args, "sessionId") ?? storedSession;
+                if (!sessionId || (storedSession !== undefined && sessionId !== storedSession))
+                    throw new BridgeError("session/not-found");
+                const authorize = captureSession(sessionId);
+                const kind = method === "approval/respond" ? "approval" : "question";
+                const value = kind === "approval" ? requireString(args, "value") : null;
+                if (kind === "approval" && value !== "allowed-once" && value !== "rejected")
+                    throw new BridgeError("protocol/args-invalid");
+                if (kind === "question" && !Array.isArray(args.answers))
+                    throw new BridgeError("protocol/args-invalid");
+                const payload = value === "allowed-once" || value === "rejected" ? { value } : { answers: args.answers };
+                const original = operationId();
+                if (storedSession === undefined && !service.operation(actor, original))
+                    throw new BridgeError("session/not-found");
+                const result = await service.run(actor, { operationId: original, action: method, sessionId, input: { pendingId, payload } }, (request) => pending.respond(actor.principal.deviceId, actor.principal.bindingId, request.pendingId, kind, request.payload, (actual) => {
+                    if (actual !== sessionId)
+                        throw new BridgeError("session/not-found");
+                    authorize?.();
+                }, original), {
+                    result: (answer) => answer.settleState === "settled" ? "committed" : "unknown",
+                    error: (error) => error instanceof BridgeError && error.code === "interaction/conflict" ? "operation/conflict" : null,
+                });
+                committed(result);
+                return makeResOk(id, { submitted: true, settleState: "settled" });
+            }
+            default:
+                return undefined;
         }
     }
     /**
@@ -1531,6 +1887,7 @@ export class Bridge {
         this.pluginSessionAgents.delete(connection);
         this.deviceControl?.disconnect(connection.id);
         this.notifications?.unsubscribe(connection.id);
+        this.pending?.closeConnection(connection.id);
         this.sessions?.closeConnection(connection.id);
         this.files?.releaseConnection(connection.id);
         this.filePreviews?.releaseConnection(connection.id);
@@ -1618,11 +1975,15 @@ export class Bridge {
             }
         };
     }
-    previewContext(connection, capability) {
+    previewContext(connection, capability, objectGuard) {
         const scope = this.connectionScope(connection);
         const authorize = () => {
             if (connection.state !== "ready" || !connection.negotiatedCapabilities.includes(capability))
                 throw new BridgeError("protocol/unsupported-capability");
+            if (connection.platformMode) {
+                objectGuard?.();
+                return;
+            }
             const result = this.store && checkConnectionAuthorization(this.store.current, connection.bindingId, connection.authEpoch);
             if (!result || !result.ok)
                 throw new BridgeError(result && !result.ok ? result.code : "protocol/not-authenticated");

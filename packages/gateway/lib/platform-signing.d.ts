@@ -16,11 +16,12 @@ export declare class PlatformSigning {
     /** Local operator publishes a complete next set. The currently configured old key authorizes the transition. */
     publish(candidate: unknown): PlatformSigned<'keyset'>;
     assertActive(): void;
+    verifyBusinessLease(value: unknown, hostId: string): PlatformSigned<'business-lease'>;
     keyset(afterVersion?: number): {
         latestVersion: number;
         keyset: PlatformSigned<'keyset'>;
     };
     time(request: PlatformTimeRequest): PlatformSigned;
-    cachedDelivery(purpose: 'host-policy' | 'login-revocation', stableId: string): PlatformSigned | null;
+    cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null;
     issue<T extends Exclude<PlatformPurpose, 'keyset' | 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>, audience: PlatformAudience, stableId?: string): PlatformSigned;
 }

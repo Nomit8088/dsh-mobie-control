@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
+import { type PlatformPlaneOptions } from "./platform-plane.ts";
 export interface BridgeContext {
     sessionController: SessionControllerLike;
     userQuestions: {
@@ -128,7 +129,9 @@ export declare class Bridge {
     private stopped;
     private started;
     private readonly recentLogs;
-    constructor(ctx: BridgeContext, config: BridgeConfig);
+    private readonly responseFences;
+    private readonly platformTest;
+    constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now">);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
     private initializeStore;
@@ -144,6 +147,14 @@ export declare class Bridge {
      */
     private startPlatformPlane;
     private handleRequest;
+    private platformCurrent;
+    private platformActor;
+    private platformCanRead;
+    private platformSessionFence;
+    private platformListScope;
+    private retireSessionRecipient;
+    private platformCapabilities;
+    private handleSharedBusiness;
     /**
      * Look up an optional Host service by name. Returns undefined when the profile
      * does not compose it; never throws (a missing optional service is a normal

@@ -240,6 +240,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         platformOrigin,
         crypto,
         transport,
+        notifications,
       });
       platformAccount = platformClient;
       platformNotifications = notifications;

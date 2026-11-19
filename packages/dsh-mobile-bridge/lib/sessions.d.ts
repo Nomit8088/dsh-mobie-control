@@ -101,7 +101,28 @@ export interface SessionControllerLike extends SessionAttachmentControllerLike {
         };
     }>;
 }
+/** Optional host query service that filters the corpus before ranking and paging. */
+export interface ScopedSessionSearch {
+    searchSessions(request: {
+        query: string;
+        sessionFilters: [{
+            kind: "id";
+            values: string[];
+        }];
+        cursor?: string;
+    }, options: {
+        signal: AbortSignal;
+    }): Promise<{
+        items: readonly {
+            header: {
+                id: string;
+            };
+        }[];
+        nextCursor?: string;
+    }>;
+}
 export interface SessionServiceOptions {
+    scopedSearch?: ScopedSessionSearch | undefined;
     maxMessages?: number;
     now?: () => number;
     /** Historical title recovery is only requested for a visible page. */
@@ -160,6 +181,14 @@ export interface SessionServiceOptions {
     snapshotMaxBytes?: number;
     /** Bridge logger, so a trimmed snapshot is visible in the admin debug log. */
     log?: (level: string, message: string) => void;
+}
+export interface SessionListScope {
+    /** Trusted recipient and connection generation, supplied by the bridge. */
+    key: string;
+    authorizationRevision: string | number;
+    canRead(sessionId: string): boolean;
+    authorize(): void;
+    connectionId?: string;
 }
 /**
  * How long one upstream session scan may be reused.
@@ -234,6 +263,8 @@ export declare function mapUpstreamError(error: unknown): BridgeError;
  * different user action — refresh workspaces, fix host config, or nothing.
  */
 export declare function mapCreateError(error: unknown): BridgeError;
+/** Internal candidate for reconciliation. A Host failure is never completion evidence. */
+export declare function hostCreationErrorSessionId(error: unknown): string | null;
 /**
  * Map one host SessionSummary row to the mobile/v2 projection. Only the title
  * is kept from the official projection block: the full projection hints make a
@@ -254,7 +285,7 @@ export declare const UNGROUPED_CONTAINER_KEY = "__ungrouped__";
  */
 export interface ManualOrderStore {
     get(key: string): readonly string[] | undefined;
-    set(key: string, sessionIds: readonly string[]): Promise<void>;
+    set(key: string, sessionIds: readonly string[], authorize?: () => void): Promise<void>;
 }
 /** The one container a session belongs to: its Workspace, or the ungrouped sentinel. */
 export declare function containerKeyFor(workspaceId: string | undefined): string;
@@ -336,6 +367,11 @@ export declare function fitSnapshotToBudget(subId: string, snapshot: SessionSnap
  * `beforeSeq`, so dropping the newer end would permanently skip those records.
  */
 export declare function fitPageToBudget(records: SessionRecord[], budget: number): SessionRecord[];
+interface SearchPage {
+    items: SessionSummary[];
+    hasMore: boolean;
+    nextCursor?: string;
+}
 export declare class SessionService {
     private readonly controller;
     private readonly options;
@@ -343,6 +379,7 @@ export declare class SessionService {
     private rawCache;
     private rawFlight;
     private readonly listSnapshots;
+    private readonly searchContinuations;
     private readonly subscriptions;
     private readonly openingFollows;
     private readonly lifetime;
@@ -352,6 +389,7 @@ export declare class SessionService {
     /** Bridge-owned follow streams used only for settlement evidence (§7.5). */
     private readonly internalWatches;
     constructor(controller: SessionControllerLike, options?: SessionServiceOptions);
+    get scopedSearchAvailable(): boolean;
     private get maxMessages();
     private get timeoutMs();
     /**
@@ -401,20 +439,21 @@ export declare class SessionService {
      */
     list(args?: {
         archived?: ArchivedFilter;
-    }): Promise<{
+    }, scope?: SessionListScope): Promise<{
         items: SessionSummary[];
     }>;
+    private scopedRows;
     private organizationSignature;
     private validateListPage;
     /** Stable, bounded snapshots; only this page can trigger cold-title recovery. */
-    listPage(args?: SessionListPageArgs): Promise<SessionListPageValue>;
+    listPage(args?: SessionListPageArgs, scope?: SessionListScope): Promise<SessionListPageValue>;
     /**
      * Visible sessions under the DEFAULT filter — the source for `workspace/list`
      * counts (§5.8.1). `workspace/list` carries no `archived` argument, so its
      * counts describe what a client that never sends the field sees; that keeps
      * them consistent with the list every v1 client gets.
      */
-    listVisible(): Promise<SessionSummary[]>;
+    listVisible(scope?: SessionListScope): Promise<SessionSummary[]>;
     /**
      * Search keeps the upstream relevance order (protocol §5.8.2): visibility and
      * the `archived`/`pinned` flags apply, but neither the pinned block nor a
@@ -423,15 +462,16 @@ export declare class SessionService {
     search(args: {
         query: string;
         archived?: ArchivedFilter;
-    }): Promise<{
-        items: SessionSummary[];
-        hasMore: boolean;
-    }>;
+        cursor?: string;
+    }, scope?: SessionListScope): Promise<SearchPage>;
+    private searchVisible;
+    private searchProviderPage;
+    private searchScoped;
     create(args: {
         workspaceId?: string;
         cwd?: string;
         agentPreset?: string;
-    }): Promise<{
+    }, preserveCandidate?: boolean): Promise<{
         sessionId: string;
         agentPreset?: string;
         workspaceId?: string;
@@ -447,7 +487,7 @@ export declare class SessionService {
         sessionId: string;
         atSeq?: number;
         allowMigration?: boolean;
-    }): Promise<{
+    }, preserveCandidate?: boolean): Promise<{
         sessionId: string;
     }>;
     page(args: {
@@ -482,7 +522,7 @@ export declare class SessionService {
         sessionId: string;
         itemId: string;
         action: QueueItemAction;
-    }): Promise<{
+    }, authorize?: () => void): Promise<{
         accepted: true;
     }>;
     /** Prompt with bridge-side in-flight coalescing keyed by (sessionId, requestId). */
@@ -498,13 +538,13 @@ export declare class SessionService {
          */
         contentHashMaterial?: unknown;
         clientTimeZone?: string;
-    }): Promise<{
+    }, authorize?: () => void): Promise<{
         accepted: true;
         duplicate?: boolean;
     }>;
     cancel(args: {
         sessionId: string;
-    }): Promise<{
+    }, authorize?: () => void): Promise<{
         accepted: true;
     }>;
     resolveAgent(sessionId: string): Promise<unknown>;
@@ -514,10 +554,11 @@ export declare class SessionService {
         assistantStream?: boolean;
         maxMessages?: number;
         turnWindow?: unknown;
-    }): Promise<{
+    }, authorize?: () => void): Promise<{
         subId: string;
         snapshot: SessionSnapshot;
     }>;
+    private canPublish;
     private pump;
     private sendSubEnd;
     /**
@@ -543,6 +584,8 @@ export declare class SessionService {
     /** Drop expired internal watches (called by the bridge maintenance timer). */
     maintainInternalWatches(): void;
     closeConnection(connId: string): void;
+    retireSession(connId: string, sessionId: string): void;
+    private retireConnectionSessions;
     /** Abort both phone subscriptions and internal settlement watches on unload. */
     dispose(): void;
     /** Current open subscription ids (diagnostics/tests). */

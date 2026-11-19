@@ -48,6 +48,7 @@ export interface PlatformActionEnvelope {
   fence: PlatformRuntimeFence;
   recordId: string;
   actionId: string;
+  sessionId?: string;
   expiresAt?: number;
 }
 
@@ -102,6 +103,8 @@ export function parseNotificationEnvelope(value: unknown): NotificationEnvelopeP
     return { ok: false, reason: "invalid" };
   }
   if (!isBoundedId(record.recordId) || !isBoundedId(record.actionId)) return { ok: false, reason: "invalid" };
+  const sessionId = record.sessionId;
+  if (sessionId !== undefined && !isBoundedId(sessionId)) return { ok: false, reason: "invalid" };
 
   let expiresAt: number | undefined;
   if (record.expiresAt !== undefined) {
@@ -117,6 +120,7 @@ export function parseNotificationEnvelope(value: unknown): NotificationEnvelopeP
       fence: { bootId: f.bootId, connectionGeneration: f.connectionGeneration, taskGeneration: f.taskGeneration },
       recordId: record.recordId,
       actionId: record.actionId,
+      ...(sessionId === undefined ? {} : { sessionId }),
       ...(expiresAt === undefined ? {} : { expiresAt }),
     },
   };
@@ -203,6 +207,7 @@ export function envelopeFromAction(value: unknown): ActionEnvelopeParse {
     fence: a.fence,
     recordId,
     actionId,
+    ...(a.sessionId === undefined ? {} : { sessionId: a.sessionId }),
     ...(expiresAt === undefined ? {} : { expiresAt }),
   });
 }
@@ -396,6 +401,8 @@ export interface PlatformInboxRecord {
   recordId: string;
   scopeKey: string;
   kind: string;
+  sessionId?: string;
+  accessRevision?: number;
   actionIds: readonly string[];
   createdAt: number;
   expiresAt?: number;
@@ -409,7 +416,10 @@ export interface PlatformInboxRecord {
  */
 export interface PlatformNotificationNativeBridge {
   listInbox(scopeKey: string): Promise<readonly PlatformInboxRecord[]>;
-  record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void>;
+  record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence, alert?: boolean): Promise<void>;
+  bindScope?(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<boolean>;
+  unbindScope?(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void>;
+  retireSession?(scope: PlatformScope, fence: PlatformRuntimeFence, sessionId: string): Promise<void>;
   markRetired(scopeKey: string, categories: readonly string[]): Promise<void>;
   cancelVisible(scopeKey: string): Promise<void>;
   clearRecords(scopeKey: string): Promise<void>;
@@ -441,7 +451,10 @@ export interface PlatformNotificationRuntime {
   isRetired(scope: PlatformScope): boolean;
   /** Ordered durable retirement; safe under crash (scope stays retired). */
   retire(scope: PlatformScope): Promise<RetirementResult>;
-  record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void>;
+  bindScope(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<boolean>;
+  unbindScope(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void>;
+  retireSession(scope: PlatformScope, fence: PlatformRuntimeFence, sessionId: string): Promise<void>;
+  record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence, alert?: boolean): Promise<void>;
   listInbox(scope: PlatformScope): Promise<readonly PlatformInboxRecord[]>;
   /**
    * Gate a concrete business execution behind the pure policy. Only runs `run`
@@ -468,6 +481,18 @@ export function createPlatformNotificationRuntime(
   const now = options.now ?? Date.now;
   const bridge = options.bridge;
   const retired = new Set<string>(options.knownRetiredScopeKeys ?? []);
+  const sessionMarkers = new Map<string, { fenceKey: string; sessions: Set<string> }>();
+  const fenceKey = (fence: PlatformRuntimeFence) => JSON.stringify([fence.bootId, fence.connectionGeneration, fence.taskGeneration]);
+  const sessionRetired = (scope: PlatformScope, fence: PlatformRuntimeFence, sessionId: string) => {
+    const marker = sessionMarkers.get(platformScopeKey(scope));
+    return marker?.fenceKey === fenceKey(fence) && marker.sessions.has(sessionId);
+  };
+  let nativeTransitions = Promise.resolve();
+  function transition<T>(run: () => Promise<T>): Promise<T> {
+    const result = nativeTransitions.then(run);
+    nativeTransitions = result.then(() => {}, () => {});
+    return result;
+  }
   let disposed = false;
   let initialized = false;
 
@@ -515,10 +540,30 @@ export function createPlatformNotificationRuntime(
       if (result.retired) retired.add(plan.scopeKey);
       return result;
     },
-    async record(record, scope, fence) {
+    bindScope(scope, fence) {
       ensure();
-      if (this.isRetired(scope)) throw new Error("scope is retired");
-      if (bridge) await bridge.record(record, scope, fence);
+      return transition(async () => !retired.has(platformScopeKey(scope)) && (await bridge?.bindScope?.(scope, fence) ?? false));
+    },
+    unbindScope(scope, fence) {
+      ensure();
+      return transition(async () => { await bridge?.unbindScope?.(scope, fence); });
+    },
+    async retireSession(scope, fence, sessionId) {
+      ensure();
+      const key = platformScopeKey(scope);
+      const currentFenceKey = fenceKey(fence);
+      let marker = sessionMarkers.get(key);
+      if (marker?.fenceKey !== currentFenceKey) {
+        marker = { fenceKey: currentFenceKey, sessions: new Set() };
+        sessionMarkers.set(key, marker);
+      }
+      marker.sessions.add(sessionId);
+      await transition(async () => { await bridge?.retireSession?.(scope, fence, sessionId); });
+    },
+    async record(record, scope, fence, alert) {
+      ensure();
+      if (this.isRetired(scope) || (record.sessionId && sessionRetired(scope, fence, record.sessionId))) throw new Error("notification access is retired");
+      if (bridge) await bridge.record(record, scope, fence, alert);
     },
     async listInbox(scope) {
       ensure();
@@ -533,7 +578,12 @@ export function createPlatformNotificationRuntime(
         ...(envelope.expiresAt === undefined ? {} : { expiresAt: envelope.expiresAt }),
       });
       if (decision.decision === "drop") return { executed: false, reason: decision.reason };
-      return { executed: true, value: await run() };
+      const isRetired = () => retired.has(platformScopeKey(envelope.scope))
+        || (envelope.sessionId !== undefined && sessionRetired(envelope.scope, envelope.fence, envelope.sessionId));
+      if (isRetired()) return { executed: false, reason: "retired" };
+      const value = await run();
+      if (disposed || isRetired()) return { executed: false, reason: "retired" };
+      return { executed: true, value };
     },
     dispose() {
       disposed = true;

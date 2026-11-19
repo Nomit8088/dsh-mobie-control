@@ -28,6 +28,6 @@ export declare class ControlSettingsService {
     get(request: {
         sessionId: string;
     }): Promise<SessionControlSettings>;
-    update(request: SessionSettingsPatch): Promise<SessionControlSettings>;
+    update(request: SessionSettingsPatch, authorize?: () => void): Promise<SessionControlSettings>;
     private apply;
 }

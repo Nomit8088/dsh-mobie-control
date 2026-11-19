@@ -158,11 +158,20 @@ export interface NativeNotification {
   id: string; title: string; body: string; hostId: string; bindingId: string;
   sessionId?: string; kind: string; pendingId?: string; expiresAt?: number; revision?: string;
   actions?: Array<{ id: string; label: string }>;
+  accessRevision?: number;
+  scope?: NativePlatformScopeRecord;
+  fence?: NativePlatformFenceRecord;
+  conceal?: boolean;
 }
 export interface NativeNotificationAction {
   eventId: string; id: string; hostId: string; bindingId: string; sessionId?: string;
   kind: string; pendingId?: string; actionId: string; createdAt: number; revision?: string;
   taskId?: string; sourceId?: string;
+  scope?: NativePlatformScopeRecord & { schemaVersion: 1 };
+  fence?: NativePlatformFenceRecord;
+  bootSignature?: string;
+  expiresAt?: number;
+  accessRevision?: number;
 }
 
 // ---- platform transport / secure store / notification scope (phase C, items 16-19) --------
@@ -224,6 +233,7 @@ export interface NativePlatformInboxRecord {
   scopeKey: string;
   kind: string;
   notificationId?: string;
+  sessionId?: string;
   createdAt: number;
   actionIds: string[];
   scope: NativePlatformScopeRecord;
@@ -422,6 +432,8 @@ export interface DshMobileNativeApi {
   platformNotificationsClearScope(): Promise<boolean>;
   platformNotificationsActiveScope(): Promise<NativePlatformScopeRecord | null>;
   platformNotificationsRetireScope(scope: NativePlatformScopeRecord, categories: string[]): Promise<NativePlatformRetirementOutcome>;
+  platformNotificationsUnbindScope(scope: NativePlatformScopeRecord, fence: NativePlatformFenceRecord): Promise<boolean>;
+  platformNotificationsRetireSession(scope: NativePlatformScopeRecord, fence: NativePlatformFenceRecord, sessionId: string): Promise<boolean>;
   platformNotificationsHeadlessDecision(
     origin: "FRESH_START" | "COLD_START" | "HEADLESS_TASK" | "NOTIFICATION_ACTION" | "BOOT_RECOVERY",
     scope: NativePlatformScopeRecord | null,
@@ -435,7 +447,7 @@ export interface DshMobileNativeApi {
   platformNotificationsRecord(
     scope: NativePlatformScopeRecord,
     fence: NativePlatformFenceRecord,
-    record: { recordId: string; kind: string; actionIds?: string[]; createdAt?: number; expiresAt?: number }
+    record: { recordId: string; kind: string; sessionId?: string; actionIds?: string[]; createdAt?: number; expiresAt?: number }
   ): Promise<boolean>;
   platformNotificationsMarkRetired(scope: NativePlatformScopeRecord, categories: string[]): Promise<boolean>;
   platformNotificationsClearRecords(scope: NativePlatformScopeRecord): Promise<boolean>;

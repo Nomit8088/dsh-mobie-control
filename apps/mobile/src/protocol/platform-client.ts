@@ -1,5 +1,9 @@
 import {
   DEFAULT_LIMITS,
+  parseSessionAccessRevokedFrame,
+  platformCanonicalJson,
+  type SessionAccessSetArgs,
+  type SessionAccessView,
   type MethodArgsMap,
   type MethodValueMap,
   type ReqFrame,
@@ -7,7 +11,28 @@ import {
 import type { PinnedSocket } from "../contracts/transport.ts";
 
 /** Shared business envelopes on an already accepted v3 connection. No dial or retry. */
-export type PlatformBusinessMethod = "session/list" | "session/history" | "session/send" | "file/list";
+type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update" | "approval/respond" | "question/respond";
+type ReadMethod = "host/info" | "session/list" | "session/history" | "session/subscribe" | "session/unsubscribe" | "pending/list" | "notification/subscribe"
+  | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
+  | "attachment/begin" | "attachment/chunk" | "attachment/commit" | "attachment/abort";
+type PlatformArgs = Pick<MethodArgsMap, ReadMethod> & {
+  [M in MutatingMethod]: MethodArgsMap[M] & { operationId: string } &
+    (M extends "approval/respond" | "question/respond" ? { sessionId: string } : unknown);
+} & {
+  "session/access/get": { sessionId: string };
+  "session/access/set": SessionAccessSetArgs;
+};
+type PlatformValues = Pick<MethodValueMap, ReadMethod | MutatingMethod> & {
+  "session/access/get": SessionAccessView;
+  "session/access/set": SessionAccessView;
+};
+export type PlatformBusinessMethod = keyof PlatformArgs;
+
+interface PlatformRequestOptions {
+  /** Capture the session at dispatch, including RPCs whose wire args have no sessionId. */
+  sessionId?: string;
+  isCurrent?: () => boolean;
+}
 
 export class PlatformBusinessRpcError extends Error {
   readonly code: string;
@@ -18,7 +43,7 @@ export class PlatformBusinessRpcError extends Error {
   }
 }
 
-interface Pending {
+interface Pending extends PlatformRequestOptions {
   finish(error: PlatformBusinessRpcError | null, value?: unknown): void;
 }
 
@@ -33,27 +58,37 @@ export class PlatformBusinessRpc {
   private readonly socket: PinnedSocket;
   private readonly isCurrent: () => boolean;
 
-  constructor(socket: PinnedSocket, isCurrent: () => boolean) {
+  private readonly onPush: (frame: Record<string, unknown>) => void;
+
+  constructor(socket: PinnedSocket, isCurrent: () => boolean, onPush: (frame: Record<string, unknown>) => void) {
     this.socket = socket;
     this.isCurrent = isCurrent;
+    this.onPush = onPush;
   }
 
-  request<M extends PlatformBusinessMethod>(method: M, args: MethodArgsMap[M]): Promise<MethodValueMap[M]> {
+  request<M extends PlatformBusinessMethod>(method: M, args: PlatformArgs[M], options: PlatformRequestOptions = {}): Promise<PlatformValues[M]> {
     if (this.closed || !this.isCurrent()) return Promise.reject(new PlatformBusinessRpcError("authority/unavailable"));
+    if (options.isCurrent?.() === false) return Promise.reject(new PlatformBusinessRpcError("resource/not-found"));
     if (this.requests.size >= DEFAULT_LIMITS.maxInFlight) return Promise.reject(new PlatformBusinessRpcError("transport/queue-full"));
     const id = "p" + (++this.sequence).toString(36);
-    const frame: ReqFrame = { t: "req", id, method, args: { ...args } };
+    const frame: ReqFrame = { t: "req", id, method, args: Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined)) };
+    let encoded: string;
+    try {
+      encoded = platformCanonicalJson(frame);
+    } catch {
+      return Promise.reject(new PlatformBusinessRpcError("request/invalid"));
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => finish(new PlatformBusinessRpcError("transport/request-timeout")), 15_000);
       const finish = (error: PlatformBusinessRpcError | null, value?: unknown) => {
         clearTimeout(timer);
         this.requests.delete(id);
         if (error !== null) reject(error);
-        else resolve(value as MethodValueMap[M]);
+        else resolve(value as PlatformValues[M]);
       };
-      this.requests.set(id, { finish });
+      this.requests.set(id, { ...options, finish });
       try {
-        this.socket.send(JSON.stringify(frame));
+        this.socket.send(encoded);
       } catch {
         finish(new PlatformBusinessRpcError("authority/unavailable"));
       }
@@ -64,13 +99,27 @@ export class PlatformBusinessRpc {
     if (this.closed || !this.isCurrent()) return;
     let frame: Record<string, unknown> | undefined;
     try { frame = businessRecord(JSON.parse(text)); } catch { return; }
-    if (frame?.t !== "res" || typeof frame.id !== "string") return;
+    if (frame === undefined) return;
+    const revoked = parseSessionAccessRevokedFrame(frame);
+    if (revoked !== null) this.retireSession(revoked.sessionId);
+    if (frame.t !== "res") {
+      this.onPush(frame);
+      return;
+    }
+    if (typeof frame.id !== "string") return;
     const pending = this.requests.get(frame.id);
     if (pending === undefined) return;
-    if (frame.ok === true) pending.finish(null, frame.value);
+    if (pending.isCurrent?.() === false) pending.finish(new PlatformBusinessRpcError("resource/not-found"));
+    else if (frame.ok === true) pending.finish(null, frame.value);
     else {
       const code = frame.ok === false ? businessRecord(frame.error)?.code : undefined;
       pending.finish(new PlatformBusinessRpcError(typeof code === "string" ? code : "protocol/bad-frame"));
+    }
+  }
+
+  retireSession(sessionId: string): void {
+    for (const pending of this.requests.values()) {
+      if (pending.sessionId === sessionId) pending.finish(new PlatformBusinessRpcError("resource/not-found"));
     }
   }
 

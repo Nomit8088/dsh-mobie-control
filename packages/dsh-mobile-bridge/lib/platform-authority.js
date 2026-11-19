@@ -72,6 +72,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import { createHash, randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { parseHostPolicySnapshot, parseLoginRevocation, parsePlatformSigned, } from "@dsh-mobile/protocol";
+import { samePlatformValue, validPlatformSessionState } from "./platform-session-state.js";
 export const AUTHORITY_SCHEMA_VERSION = 1;
 function isNonNegInt(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -318,11 +319,8 @@ export class AuthorityStore {
         }
         const obj = value;
         const expected = ["audit", "controlCursor", "hostId", "operationResults", "policy", "policyRevision", "revokedLoginSessions", "schemaVersion"];
-        const allowed = [...expected, "signedPolicy"].sort();
+        const allowed = [...expected, "pendingRestrictionRevision", "sessions", "signedPolicy"].sort();
         const keys = Object.keys(obj).sort();
-        // All required fields must be present, no unknown fields allowed, plus the
-        // optional `signedPolicy` (migration-friendly: stores written before it
-        // existed have exactly the required keys and still load unchanged).
         if (keys.length < expected.length || keys.some((key) => !allowed.includes(key))) {
             throw new AuthoritySchemaError("authority: snapshot has unexpected or missing fields");
         }
@@ -339,6 +337,9 @@ export class AuthorityStore {
             throw new AuthoritySchemaError("authority: policyRevision invalid");
         if (!isNonNegInt(obj.controlCursor))
             throw new AuthoritySchemaError("authority: controlCursor invalid");
+        if (Object.hasOwn(obj, "pendingRestrictionRevision") && (!isNonNegInt(obj.pendingRestrictionRevision) || obj.pendingRestrictionRevision === 0)) {
+            throw new AuthoritySchemaError("authority: pending restriction revision invalid");
+        }
         if (obj.policy !== null && parseHostPolicySnapshot(obj.policy) === null) {
             throw new AuthoritySchemaError("authority: policy shape invalid");
         }
@@ -347,9 +348,12 @@ export class AuthorityStore {
             if (signed === null || signed.purpose !== "host-policy") {
                 throw new AuthoritySchemaError("authority: signedPolicy shape invalid");
             }
-            if (obj.policy === null) {
-                throw new AuthoritySchemaError("authority: signedPolicy present without a parsed policy");
+            if (signed.payload.hostId !== this.hostId || !samePlatformValue(signed.payload, obj.policy)) {
+                throw new AuthoritySchemaError("authority: signedPolicy mismatches parsed policy");
             }
+        }
+        if (Object.hasOwn(obj, "sessions") && !validPlatformSessionState(obj.sessions, this.hostId)) {
+            throw new AuthoritySchemaError("authority: session catalog or operation ledger invalid");
         }
         if (!Array.isArray(obj.revokedLoginSessions)) {
             throw new AuthoritySchemaError("authority: revokedLoginSessions is not an array");
@@ -398,8 +402,14 @@ export class AuthorityStore {
             throw new AuthoritySchemaError("authority: operation result desiredRevision invalid");
         if (!isNonNegInt(result.at))
             throw new AuthoritySchemaError("authority: operation result at invalid");
-        if (result.deliveryDigest !== undefined && (typeof result.deliveryDigest !== "string" || !/^[0-9a-f]{64}$/.test(result.deliveryDigest))) {
-            throw new AuthoritySchemaError("authority: operation result deliveryDigest invalid");
+        if (Object.hasOwn(result, "reconcilesUnknown") && (result.reconcilesUnknown !== true || result.status === "unknown")) {
+            throw new AuthoritySchemaError("authority: reconciliation marker invalid");
+        }
+        for (const key of ["deliveryDigest", "frozenPolicyDigest"]) {
+            const digest = result[key];
+            if (digest !== undefined && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) {
+                throw new AuthoritySchemaError(`authority: operation result ${key} invalid`);
+            }
         }
     }
     validateAuditEntry(value) {
@@ -518,7 +528,7 @@ export class AuthorityStore {
      */
     effectivePolicy() {
         const policy = this.current.policy;
-        if (policy === null)
+        if (policy === null || this.current.pendingRestrictionRevision !== undefined)
             return null;
         const overlay = this.current.revokedLoginSessions;
         if (overlay.length === 0)

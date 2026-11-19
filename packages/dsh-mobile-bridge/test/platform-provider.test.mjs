@@ -62,7 +62,12 @@ test('pinned JSONL child owns the service; effective domain, unload, replacement
     // Use only the loaded backend's supported create/flush on a synthetic root.
     const handle = await ctx.get('sessionPersistence').create({version:4, id:'w1-observation', createdAt:100, isSeeded:false});
     await handle.flush(); await handle.close();
-    await assert.rejects(plane2.observeCatalog(), /outside registered work/);
+    const beforeWrite = plane2.observedCatalogRevision;
+    await plane2.observeCatalog();
+    assert.ok(plane2.observedCatalogRevision > beforeWrite, 'stable same-root activity updates the physical observation');
+    assert.ok((await latest.list()).some(row => row.header.id === 'w1-observation'));
+    assert.equal(plane2.hasDomainAuthority(), false, 'observing an unopened domain cannot confer access');
+    assert.throws(() => plane2.authority.current, /store not loaded/);
+    await plane2.stop();
     assert.equal(latest.identity(), undefined);
-    assert.equal(plane2.observedCatalogRevision, undefined);
   });

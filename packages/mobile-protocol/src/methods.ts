@@ -315,7 +315,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
   "session/settings/update": SessionSettingsPatch;
   "session/list": { archived?: ArchivedFilter };
   "session/list/page": SessionListPageArgs;
-  "session/search": { query: string; archived?: ArchivedFilter };
+  "session/search": { query: string; archived?: ArchivedFilter; cursor?: string };
   /**
    * `workspaceId` and `cwd` are mutually exclusive (protocol §5.9.1); the
    * bridge rejects both together as `protocol/args-invalid`. `allowUngrouped`
@@ -454,7 +454,7 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
   "session/settings/update": SessionControlSettings;
   "session/list": { items: SessionSummary[] };
   "session/list/page": SessionListPageValue;
-  "session/search": { items: SessionSummary[]; hasMore: boolean };
+  "session/search": { items: SessionSummary[]; hasMore: boolean; nextCursor?: string };
   "session/create": { sessionId: string; agentPreset?: string; workspaceId?: string };
   "session/rename": { title: string; seq: number };
   "session/fork": { sessionId: string };

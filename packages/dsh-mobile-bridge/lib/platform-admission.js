@@ -63,7 +63,7 @@ export function decideAdmission(input) {
     if (!(time.now >= policy.issuedAt && time.now < policy.expiresAt)) {
         return { admit: false, code: "instance/mode-blocked" };
     }
-    if (policy.mode !== "exclusive")
+    if (policy.mode === "shared" && input.sharedVerified !== true)
         return { admit: false, code: "instance/mode-blocked" };
     const principal = input.principal;
     if (!principal)
@@ -71,7 +71,7 @@ export function decideAdmission(input) {
     if (principal.hostId !== policy.hostId)
         return { admit: false, code: "permission/denied" };
     // Only the current exclusive owner is admitted; admin/other members are denied.
-    if (!policy.exclusiveOwnerAccountId || principal.accountId !== policy.exclusiveOwnerAccountId) {
+    if (policy.mode === "exclusive" && principal.accountId !== policy.exclusiveOwnerAccountId) {
         return { admit: false, code: "permission/denied" };
     }
     // Host must still be enabled/approved and the host epoch unchanged.
@@ -108,6 +108,8 @@ export class PlatformAdmissionGate {
     halted;
     verified;
     resolveBinding;
+    sharedVerified;
+    leaseCurrent;
     /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
     stopped = false;
     constructor(deps) {
@@ -117,6 +119,8 @@ export class PlatformAdmissionGate {
         this.halted = deps.halted;
         this.verified = deps.verified;
         this.resolveBinding = deps.resolveBinding;
+        this.sharedVerified = deps.sharedVerified;
+        this.leaseCurrent = deps.leaseCurrent;
     }
     /**
      * Stop admitting new work. Called first in a host-wide lifecycle stop so the
@@ -170,8 +174,14 @@ export class PlatformAdmissionGate {
         catch {
             providerVerified = false;
         }
+        let sharedVerified = false;
+        try {
+            sharedVerified = this.sharedVerified?.() === true;
+        }
+        catch { /* unavailable */ }
         return decideAdmission({
             policy,
+            sharedVerified,
             principal: input.principal,
             time,
             trustHalted,
@@ -245,6 +255,22 @@ export class PlatformAdmissionGate {
         const certDeadline = Math.min(authz.certificateExpiresAt, binding.certificateExpiresAt);
         if (!(now < certDeadline))
             return { admit: false, code: "auth/expired" };
+        try {
+            const principal = authz.principal;
+            const policy = this.authority.effectivePolicy();
+            if (!policy || (authz.mode !== undefined && policy.mode !== authz.mode))
+                return { admit: false, code: "instance/mode-blocked" };
+            if ((policy.mode === "shared" || binding.accountId !== undefined || binding.registrationId !== undefined)
+                && (binding.accountId !== principal.accountId || binding.registrationId !== principal.registrationId)) {
+                return { admit: false, code: "permission/denied" };
+            }
+            if (this.leaseCurrent && (!authz.signedLease || !this.leaseCurrent(authz.signedLease))) {
+                return { admit: false, code: "auth/expired" };
+            }
+        }
+        catch {
+            return { admit: false, code: "authority/unavailable" };
+        }
         return this.recheck(authz.principal);
     }
     /** Capture a fence bound to a principal + entry for later re-checks. */

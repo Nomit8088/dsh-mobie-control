@@ -21,8 +21,9 @@
  *     is treated as `unknown` and never applied); `blocked`/`failed` are stored
  *     as terminal and never auto-retried or turned into a success.
  */
-import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type HostPolicySnapshot, type PlatformSigned, type PlatformTime, type SessionShareAuthorizationRequest, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
+import { type PlatformSessionService, type PlatformShareReceiptVerification } from "./platform-session-service.ts";
 import type { PlatformTrustStore } from "./platform-trust.ts";
 import type { PlatformHttpTransport, PlatformProofKey } from "./platform-http.ts";
 /** The wire shape of one control delivery (subset the bridge consumes). */
@@ -40,6 +41,8 @@ export interface WireControlPoll {
     desiredRevision: number;
     appliedRevision: number;
     controlCursor: number;
+    /** Optional when talking to a Gateway predating restrictive queue fences. */
+    restrictionPendingRevision?: number | null;
     fixedOwnerCheckpoint?: {
         domainId: string;
         ownerId: string;
@@ -98,6 +101,8 @@ export interface ControlClientOptions {
      * mode change at all) before it is classified as `revision/conflict`.
      */
     canApplyMode?: (proposal: HostPolicySnapshot | undefined, operationId: string) => boolean;
+    /** Only an explicitly injected, same-root coordinated test runtime can apply D transitions. */
+    sessions?: PlatformSessionService;
 }
 /**
  * `resultDigest = SHA-256(canonical({hostId, desiredRevision, operationId,
@@ -114,6 +119,7 @@ export declare class PlatformControlClient {
     private readonly time;
     private readonly verify;
     private readonly canApplyMode;
+    private readonly sessions;
     /**
      * operationIds that have been durably committed locally but whose ACK the
      * center has not yet confirmed. Passed to the next poll as
@@ -122,6 +128,7 @@ export declare class PlatformControlClient {
      * local high-water guess.
      */
     private readonly pendingAcks;
+    private lastUnknownCursor;
     constructor(options: ControlClientOptions);
     private get identity();
     /** `POST /api/v1/bridge/registrations` with a host-proof. */
@@ -140,6 +147,10 @@ export declare class PlatformControlClient {
         approval: string;
         hostId: string;
     }>;
+    shareReceiptVerification(): PlatformShareReceiptVerification | null;
+    requestShareReceipt(input: SessionShareAuthorizationRequest): Promise<PlatformSigned<"session-share-receipt">>;
+    reportUnassigned(): Promise<void>;
+    private postSessionControl;
     /** One poll. `waitMs` is bounded by the caller to the gateway's 25_000 ceiling. */
     poll(afterCursor: number, reconcileOperationIds?: string[], waitMs?: number): Promise<WireControlPoll>;
     /** Long-poll convenience: keep polling until a delivery arrives or the budget elapses. */
@@ -148,6 +159,8 @@ export declare class PlatformControlClient {
         budgetMs?: number;
         now?: () => number;
     }): Promise<WireControlPoll>;
+    /** Fence live admission before processing any delivery or waiting for its ACK. */
+    observeRestriction(poll: Pick<WireControlPoll, "restrictionPendingRevision" | "desiredRevision" | "controlCursor">): void;
     /**
      * Durably apply one delivery, then ACK it. Returns the ACK body that was
      * posted (or would be re-posted). Throws without ACKing if the durable commit
@@ -157,6 +170,8 @@ export declare class PlatformControlClient {
         ack: ControlAckBody;
         response: ControlAckResponse;
     }>;
+    private commitDecision;
+    private acknowledge;
     /**
      * operationIds committed-but-not-yet-ACK-confirmed, for the next poll.
      *
@@ -180,11 +195,8 @@ export declare class PlatformControlClient {
      * ORIGINAL delivery id. A mismatch is refused — we never advance the cursor or
      * install a snapshot that does not match what we durably committed.
      */
-    acceptReconciled(entry: {
-        delivery: WireControlDelivery;
-        ack: unknown;
-        operation: unknown;
-    }): Promise<void>;
+    acceptReconciled(entry: WireControlPoll["reconciliation"][number], retryUnknown?: boolean): Promise<ControlAckResponse>;
+    private matchesOriginalUnknown;
     /** Exact match between a center-stored ACK and our durable operation result. */
     private ackMatchesStored;
     /**
@@ -193,18 +205,11 @@ export declare class PlatformControlClient {
      * atomic replace) so the cursor and the applied policy never diverge.
      */
     private finalizeAfterAck;
-    /** Verify an ACK-carried snapshot and decide whether it strictly advances. */
-    private planSnapshotInstall;
+    private checkDelivery;
     private decide;
     private commitDurable;
-    private buildAck;
     private postAck;
-    /**
-     * Install the signed policy snapshot returned by an ACK/reconciliation — done
-     * inside `finalizeAfterAck` together with the cursor advance (single commit
-     * unit). See `planSnapshotInstall`.
-     */
-    /** Reconcile a lost ACK by the ORIGINAL operationId (never a fresh id). */
+    /** Reconcile a lost ACK by the original operation ID. */
     reconcile(operationId: string, afterCursor: number): Promise<ControlAckResponse | null>;
     private verifyRevocation;
     private verifyPolicy;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ControlSettingsService } from '../src/control-settings.ts';
+import { BridgeError } from '@dsh-mobile/protocol';
 
 function fixture({ blank = true, running = false, missing = [] } = {}) {
   const calls = [];
@@ -102,6 +103,25 @@ test('session becoming busy while catalog loads is rejected before any mutation'
   controller.modelCatalog = async () => { const catalog = await original(); agent.status = 'running'; return catalog; };
   await assert.rejects(() => service.update({ sessionId: 's1', model: { provider: 'p', model: 'm' }, permission: 'workspace-write' }), { code: 'session/agent-busy' });
   assert.deepEqual(calls, []);
+});
+
+test('shared settings stop a queued patch and stop between mutations on revocation', async () => {
+  const { service, controller, calls } = fixture();
+  let current = true;
+  const authorize = () => { if (!current) throw new BridgeError('session/not-found'); };
+  const selectModel = controller.selectModel;
+  controller.selectModel = async (request) => {
+    const result = await selectModel(request);
+    current = false;
+    return result;
+  };
+  const first = service.update({ sessionId: 's1', model: { provider: 'p', model: 'm' }, permission: 'workspace-write' }, authorize);
+  const second = service.update({ sessionId: 's1', preset: 'coder' }, authorize);
+  await Promise.all([
+    assert.rejects(first, { code: 'session/not-found' }),
+    assert.rejects(second, { code: 'session/not-found' }),
+  ]);
+  assert.deepEqual(calls, [['model', { sessionId: 's1', provider: 'p', model: 'm' }]]);
 });
 
 test('catalog normalizes actual DSH shapes and strips secrets, broken presets and derived permission values', async () => {

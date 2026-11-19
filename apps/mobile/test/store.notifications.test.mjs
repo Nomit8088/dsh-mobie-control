@@ -60,6 +60,7 @@ async function boot(options = {}) {
   const deps = createFakeDeps({ hosts: [first, second], sessions: [makeFakeSession({ sessionId: "s_target" }), makeFakeSession({ sessionId: "s_other" })] });
   const runtime = fakeNotifications(deps, options);
   deps.notifications = runtime;
+  if (options.platformBusiness) deps.platformBusiness = options.platformBusiness;
   const store = createAppStore(deps);
   await store.getState().init();
   await flush();
@@ -67,6 +68,35 @@ async function boot(options = {}) {
 }
 
 const target = (host = second, patch = {}) => ({ screen: "session", hostId: host.hostId, bindingId: host.bindingId, sessionId: "s_target", ...patch });
+
+test("cold scoped notification uses the platform destination and bypasses the legacy host selector", async (t) => {
+  const platform = { sessionId: "S", expiresAt: Date.now() + 10_000 };
+  const identity = {};
+  let state = { active: null, sessionId: null };
+  let onOpen;
+  const opening = new Promise((resolve) => { onOpen = resolve; });
+  let release;
+  const platformBusiness = {
+    getSnapshot: () => state,
+    async openFromNotification(incoming, isCurrent) {
+      assert.equal(incoming, platform);
+      assert.equal(isCurrent(), true);
+      onOpen();
+      await new Promise((resolve) => { release = resolve; });
+      if (!isCurrent()) return undefined;
+      state = { active: identity, sessionId: "S" };
+      return identity;
+    },
+  };
+  const { store, deps } = await boot({ coldTarget: { platform }, platformBusiness });
+  t.after(() => store.getState().dispose());
+  await opening;
+  assert.notEqual(store.getState().routes.at(-1).name, "settings");
+  release();
+  await flush();
+  assert.equal(store.getState().routes.at(-1).name, "settings");
+  assert.ok(!deps.client.calls.some(({ method }) => method === "switchHost"));
+});
 
 test("notifications restore before main connection and project permission and service state", async (t) => {
   const { store, runtime } = await boot();

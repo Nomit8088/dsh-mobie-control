@@ -36,6 +36,8 @@ export interface LocalBinding {
     /** lowercase hex SHA-256 of the raw device public key. */
     deviceKeyFingerprint: string;
     certificateExpiresAt: number;
+    accountId?: string;
+    registrationId?: string;
     revoked?: boolean;
 }
 export type BindingResolver = (bindingId: string) => LocalBinding | undefined;
@@ -50,6 +52,7 @@ export interface PlatformHandshakeDeps {
     /** Platform Serve origin the offer is bound to (must equal the challenge origin). */
     origin: string;
     now?: () => number;
+    sharedVerified?: () => boolean;
 }
 export type HandshakeStep = {
     ok: true;
@@ -71,6 +74,7 @@ export declare class PlatformHandshakeSession {
     private stage;
     private expectedChallenge;
     private lease;
+    private signedLease;
     private binding;
     private readonly origin;
     constructor(deps: PlatformHandshakeDeps, origin?: string);

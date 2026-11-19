@@ -292,6 +292,7 @@ export type OutboundFrame =
   | ResFrame
   | EventFrame
   | NotificationEventFrame
+  | import("./platform-session-access.ts").SessionAccessRevokedFrame
   | AssistantFrame
   | SubEndFrame
   | ApprovalRequestFrame

@@ -1,4 +1,4 @@
-import type { HostPolicySnapshot, PlatformAuthEpoch, PlatformTime, Principal } from "@dsh-mobile/protocol";
+import type { HostPolicySnapshot, PlatformAuthEpoch, PlatformMode, PlatformSigned, PlatformTime, Principal } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
 import type { BindingResolver } from "./platform-handshake.ts";
 /** The full business-entry inventory that must sit behind object permission + fence. */
@@ -23,6 +23,8 @@ export interface PlatformConnectionAuthorization {
     leaseExpiresAt: number;
     loginAbsoluteExpiresAt: number;
     certificateExpiresAt: number;
+    mode?: PlatformMode;
+    signedLease?: PlatformSigned<"business-lease">;
 }
 export interface AdmissionInput {
     /** The applied policy snapshot. `null`/mode null ⇒ initial mode unconfirmed. */
@@ -43,6 +45,8 @@ export interface AdmissionInput {
      * sufficient. Defaults to fail-closed when omitted.
      */
     providerVerified?: boolean;
+    /** Supplied only by the shared-capable object authority, never configuration. */
+    sharedVerified?: boolean;
 }
 export type AdmissionDecision = {
     admit: true;
@@ -82,6 +86,8 @@ export declare class PlatformAdmissionGate {
     private readonly halted;
     private readonly verified;
     private readonly resolveBinding;
+    private readonly sharedVerified;
+    private readonly leaseCurrent;
     /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
     private stopped;
     constructor(deps: {
@@ -93,6 +99,8 @@ export declare class PlatformAdmissionGate {
         verified?: () => boolean;
         /** Re-resolves the *current* platform binding for live v3 re-authorization. */
         resolveBinding?: BindingResolver;
+        sharedVerified?: () => boolean;
+        leaseCurrent?: (lease: PlatformSigned<"business-lease">) => boolean;
     });
     /**
      * Stop admitting new work. Called first in a host-wide lifecycle stop so the
