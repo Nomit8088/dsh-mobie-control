@@ -8,6 +8,8 @@
 
 阶段 D 的共享线协议沿用上述 v3 握手及能力位。隔离业务新增 `session/access/get`、`session/access/set`、`session/access/revoked` 和 `session/operation/get`，共享写入使用原业务 `operationId` 查询确认或未知状态。ACL 短回执、Bridge 未分配报告和管理员首次分配通过平台 HTTPS 控制路径交换。字段、作用域、修订和重试规则见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
 
+Gateway 为可选接入资源预留三个宿主 HTTPS POST 路径，位于 `/api/v1/bridge/resources/` 下。`report` 按 `resourceId` 和递增的 `reportRevision` 上报名称、类型及 `online`、`offline` 或 `removed`，也可用 `{ "resources": [] }` 明确上报空清单。存在尚未移除的登记时，空清单会产生修订冲突。`poll` 接受空对象并返回本宿主待执行操作，`ack` 按原 `operationId`、资源、账号、动作及修订确认 `applied`、`failed` 或 `unknown`。三条路径均要求已批准宿主提供绑定请求的证明。字段校验与返回值见 [Gateway 资源服务](../../packages/gateway/src/platform-resources.ts)。
+
 ## 1. 范围与责任
 
 手机业务只经 App 内嵌 Tailscale 用户态网络连接目标 bridge。bridge 是配对、设备绑定与业务授权的本地权威；网络登录不授予业务权限。Gateway 保留独立 APK 分发与管理。阶段 B 另提供隔离账号控制面及签名 API，生产业务签发仍受能力门槛约束。见[阶段 B HTTP 与存储契约](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。旧 LAN、Gateway relay/uplink/session/auth-sync 与可选帧加密协议均已移除。

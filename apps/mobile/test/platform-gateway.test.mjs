@@ -96,7 +96,7 @@ test("App consumes Gateway trust, reports the installed build and supports regis
   const unregistered = await waitForVersion(inventory, deviceQuery, "1.2.3");
   assert.equal(unregistered.length, 1);
   assert.deepEqual(unregistered[0], { product: "app", accountId: login.accountId, deviceId: login.deviceId,
-    registrationId: null, hostId: null, version: "1.2.3", versionCode: 42, status: "reported",
+    registrationId: null, hostId: null, hostContact: null, version: "1.2.3", versionCode: 42, status: "reported",
     lastReportedAt: unregistered[0].lastReportedAt, lastSeenAt: unregistered[0].lastReportedAt });
   assert.ok(unregistered[0].lastReportedAt > 0);
   const registration = value(await client.registerPhone());

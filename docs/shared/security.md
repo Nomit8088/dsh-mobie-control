@@ -8,6 +8,8 @@
 
 阶段 D 的隔离共享要求当前实例授权和会话 ACL 同时有效。只有 owner 能修改共享。管理员可查看有限的未分配元数据并提交首次分配，访问内容仍须具备自己的业务授权。短回执绑定原操作、会话、owner、目标集合和预期修订，Bridge 原子提交 ACL、一次性 nonce、结果和审计。移除收件人后，Bridge 和 App 按会话退役该收件人的在途结果、订阅、通知和相关读取状态。已派发而结果未知的操作只以原 `operationId` 查证。生产共享与模式转换仍受 A-05 门控。见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
 
+接入资源按 `hostId`、`resourceId` 和账号独立授权。管理员可向非实例成员授予单个资源，账号的实例成员资格、业务租约、工作区与会话 ACL 仍按各自规则校验。Gateway 持久化期望状态，以原操作的宿主 `applied` 回执确认生效，离线保留授权，显式移除资源终止授权。未来接入方须在宿主实际执行访问检查，再确认操作结果。见 [Gateway 管理台](../gateway/operations.md)。
+
 下文的 host-local 安全模型适用于未配置平台的实例。
 
 ## 身份与连接

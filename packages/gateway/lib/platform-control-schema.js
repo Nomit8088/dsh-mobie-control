@@ -1,3 +1,32 @@
+// Version 6 keeps the console alias outside the Bridge registration entity.
+export const HOST_ALIAS_SCHEMA = 'ALTER TABLE platform_control_hosts ADD COLUMN display_alias TEXT;';
+// Version 5 keeps concrete resource registrations independent of instance membership.
+export const RESOURCE_SCHEMA = `
+CREATE TABLE platform_resource_empty_reports (
+  host_id TEXT PRIMARY KEY REFERENCES platform_control_hosts(host_id), reported_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE platform_resource_registrations (
+  host_id TEXT NOT NULL REFERENCES platform_control_hosts(host_id), resource_id TEXT NOT NULL,
+  display_name TEXT NOT NULL, resource_type TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('online','offline','removed')),
+  report_revision INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0, reported_at INTEGER NOT NULL,
+  PRIMARY KEY(host_id,resource_id)
+) STRICT;
+CREATE TABLE platform_resource_grants (
+  host_id TEXT NOT NULL, resource_id TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+  desired INTEGER NOT NULL, applied INTEGER NOT NULL, pending_id TEXT,
+  PRIMARY KEY(host_id,resource_id,account_id),
+  FOREIGN KEY(host_id,resource_id) REFERENCES platform_resource_registrations(host_id,resource_id)
+) STRICT;
+CREATE INDEX platform_resource_accounts ON platform_resource_grants(account_id,host_id,resource_id);
+CREATE TABLE platform_resource_operations (
+  operation_id TEXT PRIMARY KEY, host_id TEXT NOT NULL, resource_id TEXT NOT NULL, account_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL REFERENCES platform_users(account_id), intent TEXT NOT NULL, requested_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','applied','failed','unknown','removed')), delivered INTEGER NOT NULL DEFAULT 0,
+  ack TEXT, ack_at INTEGER,
+  FOREIGN KEY(host_id,resource_id,account_id) REFERENCES platform_resource_grants(host_id,resource_id,account_id)
+) STRICT;
+CREATE INDEX platform_resource_delivery ON platform_resource_operations(host_id,state,requested_at);
+`;
 // Version 2 adds the immutable first-use reservation and host proof metadata.
 export const FIXED_DOMAIN_SCHEMA = `
 CREATE TABLE platform_fixed_hosts (

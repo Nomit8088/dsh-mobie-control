@@ -90,6 +90,28 @@ function setup(t, withFixture = true) {
     } };
 }
 
+test('schema 5 hosts keep their Bridge names and Gateway aliases survive reopen and re-registration', t => {
+  const { store, pin, reopen } = setup(t);
+  store.db.exec('ALTER TABLE platform_control_hosts DROP COLUMN display_alias; PRAGMA user_version=5;');
+  const migrated = reopen();
+  const views = control => control.consoleHosts(accountId, NOW, true);
+  assert.equal(views(migrated.control)[0].displayName, 'Fixture');
+  const registration = { ...pin, displayName: 'Fixture', description: 'Test', osVersion: 'Test', dshVersion: 'Test', bridgeVersion: 'Test' };
+  migrated.control.registerHost({ ...registration, hostId: `h_${'2'.repeat(32)}` });
+  migrated.control.setHostAlias(accountId, hostId, '  My computer  ');
+  assert.throws(() => migrated.control.setHostAlias(anotherAccount, hostId, ''), /permission\/denied/);
+  const { control } = reopen();
+  const updated = control.registerHost({ ...registration, displayName: 'New Bridge name' });
+  assert.equal(updated.displayName, 'New Bridge name');
+  assert.equal(updated.desiredRevision, 0);
+  assert.equal(control.instances(accountId, true)[0].displayName, updated.displayName);
+  assert.deepEqual(views(control).map(row => row.displayName), ['My computer', 'Fixture']);
+  control.setHostAlias(accountId, hostId, '');
+  const reset = views(reopen().control)[0];
+  assert.equal(reset.alias, null);
+  assert.equal(reset.displayName, updated.displayName);
+});
+
 test('phone restrictions track exact deliveries and preserve historical evidence', t => {
   const { store, control, registration, submit, ackFor, init, advance, reopen } = setup(t);
   init();
@@ -125,7 +147,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
   assert.equal(applied.hostAppliedRevision, ack.resultRevision);
   assert.ok(!control.consoleOperations(accountId, true).some(operation => operation.operationId === restriction.operationId));
 
-  const context = { principal: { account: { role: 'admin' } }, csrf: 'test' };
+  const context = { principal: { account: { role: 'admin', displayName: '测试管理员' } }, csrf: 'test' };
   const shareId = platformId('op_');
   const standaloneRevocationId = platformId('op_');
   store.transaction(now => {
@@ -150,14 +172,16 @@ test('phone restrictions track exact deliveries and preserve historical evidence
   control.ack(hostId, directAck);
 
   // Recreate the previous schema with its original operation, delivery, ACK and audit records.
-  store.db.exec(`DROP INDEX platform_control_parent_deliveries;
+  store.db.exec(`ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
+    DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations; DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
+    DROP INDEX platform_control_parent_deliveries;
     ALTER TABLE platform_control_outbox DROP COLUMN parent_operation_id;
     ALTER TABLE platform_control_outbox DROP COLUMN queued_at;
     ALTER TABLE platform_control_outbox DROP COLUMN ack_at;
     ALTER TABLE platform_control_operations DROP COLUMN delivery_tracking;
     PRAGMA user_version=3;`);
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 6);
   const legacyResult = operationId => migrated.control.consoleOperation(accountId, operationId, NOW + 30);
   assert.deepEqual(legacyResult(restriction.operationId), { operation: restriction, deliveries: [], deliveryTracking: 'historical' });
   const legacyDirect = legacyResult(direct.operationId);
@@ -173,10 +197,10 @@ test('phone restrictions track exact deliveries and preserve historical evidence
   const memberships = migrated.control.consoleHosts(accountId, NOW + 30)
     .map(view => ({ view, access: migrated.control.consoleHostAccess(accountId, view) }));
   const personal = personalAccess(accountId, migrated.control.consolePhones(accountId), memberships, new Map());
-  assert.match(personal, /Restricted membership/);
+  assert.match(personal, /受限成员/);
   assert.ok(personal.includes(registrationId));
   assert.ok(!personal.includes(hostId));
-  assert.doesNotMatch(personal, /Fixture|Online state|Applied revision|Effective mode/);
+  assert.doesNotMatch(personal, /Fixture|在线状态|生效修订|生效模式/);
 });
 
 test('production leaves mode unapplied and does not accept fixture claims', t => {

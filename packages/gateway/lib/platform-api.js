@@ -11,7 +11,14 @@ import { accountCheck, deviceIdCheck, emptyBody, encodedHeader, exact, exactWith
 import { PlatformWeb } from "./platform-web.js";
 import { PlatformReleaseWeb } from "./platform-release-web.js";
 import { PlatformVersionInventory } from "./platform-version.js";
+import { PlatformResources } from "./platform-resources.js";
+const resourceReport = '/api/v1/bridge/resources/report';
+const resourcePoll = '/api/v1/bridge/resources/poll';
+const resourceAck = '/api/v1/bridge/resources/ack';
 const proofRoutes = {
+    [resourceReport]: ['host-control', 'POST', true],
+    [resourcePoll]: ['host-control', 'POST', true],
+    [resourceAck]: ['host-control-ack', 'POST', true],
     '/api/v1/auth/login': ['app-login', 'POST', false],
     '/api/v1/auth/refresh': ['app-refresh', 'POST', false],
     '/api/v1/auth/logout': ['app-refresh', 'POST', false],
@@ -38,6 +45,7 @@ function bearer(req) {
     return token;
 }
 export class PlatformApi {
+    resources;
     proofs;
     web;
     versions;
@@ -52,6 +60,7 @@ export class PlatformApi {
         this.auth = auth;
         this.control = control;
         this.signing = signing;
+        this.resources = new PlatformResources(store, control);
         this.proofs = new PlatformProofs(store);
         this.versions = new PlatformVersionInventory(store, control);
         this.web = new PlatformWeb(store, auth, control, this.versions);
@@ -62,7 +71,8 @@ export class PlatformApi {
         const kind = proofRoutes[path][0];
         if (proofRoutes[path][2]) {
             requirePlatform(hostId && !deviceId && !registrationId);
-            const metadataRoute = path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH;
+            const metadataRoute = path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
+                || path === resourceReport || path === resourcePoll || path === resourceAck;
             if (metadataRoute)
                 requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
             const pinned = metadataRoute ? this.control.hostShareKey(hostId) : this.control.hostKey(hostId);
@@ -327,6 +337,22 @@ export class PlatformApi {
                     this.store.audit(now, 'session-share.issue', lease.accountId, hostId, input.operationId);
                     return { receipt };
                 }));
+                return;
+            }
+            case resourceReport:
+            case resourcePoll:
+            case resourceAck: {
+                const { hostId, now, result } = consume(now => {
+                    const hostId = identity().issuer;
+                    if (path === resourcePoll)
+                        exact(body, {});
+                    const result = path === resourceReport ? this.resources.report(hostId, body)
+                        : path === resourcePoll ? this.resources.poll(hostId) : this.resources.ack(hostId, body);
+                    this.versions.recordHostContact(hostId, now);
+                    return { hostId, now, result };
+                });
+                this.control.noteHostContact(hostId, now);
+                jsonResponse(res, 200, result);
                 return;
             }
             case PLATFORM_BRIDGE_SESSION_REPORTS_PATH: {

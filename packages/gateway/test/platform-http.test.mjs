@@ -72,9 +72,9 @@ function expectHtml(response, status = 200) {
   return response.text;
 }
 
-function controlForm(html, type) {
+function controlForm(html, type, accountId) {
   const variant = [...html.matchAll(/<form method="post" action="\/admin\/control">([\s\S]*?)<\/form>/g)]
-    .find(([, fields]) => fields.includes(`name="type" value="${type}"`));
+    .find(([, fields]) => fields.includes(`name="type" value="${type}"`) && (!accountId || fields.includes(`name="accountId" value="${accountId}"`)));
   assert.ok(variant, `missing ${type} form`);
   return Object.fromEntries([...variant[1].matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)]
     .map(([, key, value]) => [key, value]));
@@ -247,7 +247,9 @@ test('Web auth requires an exact Serve Host, Origin and session CSRF and audits 
   assert.equal(user.principal.account.accountId, invited.account.accountId);
   expectError(await post(call, path, { ...input, username: 'other.user', operationId: operationId() }, user.headers), 403, 'permission/denied');
   const overview = expectHtml(await call('/console', { headers: web.headers }));
-  for (const route of ['users', 'devices', 'instances', 'operations', 'audit', 'releases', 'versions']) assert.ok(overview.includes(`href="/console/${route}"`));
+  for (const route of ['users', 'devices', 'instances', 'operations', 'releases']) assert.ok(overview.includes(`href="/console/${route}"`));
+  assert.ok(overview.includes('href="/console/versions"'));
+  assert.ok(expectHtml(await call('/console/operations', { headers: web.headers })).includes('href="/console/audit"'));
   const personal = expectHtml(await call('/me', { headers: user.headers }));
   assert.ok(personal.includes(user.principal.loginSessionId));
   assert.ok(personal.includes('href="/me/versions"'));
@@ -703,12 +705,79 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   const initialOverview = expectHtml(await call('/console', { headers: web.headers }));
   assert.ok(initialOverview.includes(`href="${instancePage}"`));
   const initialDetail = expectHtml(await call(instancePage, { headers: web.headers }));
+  await t.test('only an administrator with session CSRF can change the console alias', async () => {
+    assert.ok(initialDetail.includes(`action="${instancePage}"`));
+    assert.match(initialDetail, /name="alias"/);
+    const alias = 'Lab <east>';
+    assert.equal((await postForm(call, instancePage, recipient.headers, { alias })).status, 403);
+    assert.equal((await postForm(call, instancePage, web.headers, { alias, csrf: 'invalid' })).status, 403);
+    for (const invalid of ['x'.repeat(129), 'one\ntwo']) {
+      assert.equal((await postForm(call, instancePage, web.headers, { alias: invalid })).status, 400);
+    }
+    assert.equal((await postForm(call, instancePage, web.headers, {})).status, 400);
+    const response = await postForm(call, instancePage, web.headers, { alias });
+    assert.equal(response.status, 303);
+    assert.equal(response.headers.location, instancePage);
+    for (const page of ['/console', '/console/instances', '/console/devices', instancePage, `${instancePage}/members`, `${instancePage}/resources`]) {
+      assert.match(expectHtml(await call(page, { headers: web.headers })), /Lab &lt;east&gt;/);
+    }
+    assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /Bridge 上报名称<\/dt><dd>Shared Fixture/);
+    assert.equal((await postForm(call, instancePage, web.headers, { alias: '' })).status, 303);
+    assert.doesNotMatch(expectHtml(await call(instancePage, { headers: web.headers })), /Lab &lt;east&gt;/);
+  });
   const approve = controlForm(initialDetail, 'instance.approval.set');
   const hostReview = await postForm(call, '/admin/control', web.headers, { ...approve, approval: 'yes' });
   assert.equal(hostReview.status, 303);
   assert.equal(hostReview.headers.location, `/console/operations/${approve.operationId}`);
-  assert.match(expectHtml(await call(hostReview.headers.location, { headers: web.headers })), /Recorded at Gateway/);
+  assert.match(expectHtml(await call(hostReview.headers.location, { headers: web.headers })), /Gateway 已记录/);
   await apply('instance.mode.set', { hostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
+  await t.test('resource drawer submits one nonmember grant and confirms revocation against signed Bridge receipts', async () => {
+    const get = async (path, headers = web.headers) => expectHtml(await call(path, { headers }));
+    const resourceId = `res_${randomBytes(16).toString('base64url')}`;
+    const drawer = `${instancePage}/resources/${resourceId}`;
+    const details = `/console/users/${targetId}`;
+    const signed = async (action, body) => expectJson(await (await prepareProof(call, {
+      path: `/api/v1/bridge/resources/${action}`, key: bridge, identity: { hostId }, body,
+    })).send(), 200);
+    assert.match(await get(`${instancePage}/resources`), /尚未上报接入资源/);
+    await signed('report', { resources: [] });
+    assert.match(await get(`${instancePage}/resources`), /实例已上报空清单/);
+    assert.equal((await call(drawer, { headers: web.headers })).status, 404);
+    await signed('report', { resourceId, reportRevision: 1, status: 'online', displayName: '归档 <NAS>', resourceType: 'NAS' });
+    assert.match(await get(`${instancePage}/members`), /启用成员/);
+    assert.ok((await get(`${instancePage}/resources`)).includes(`href="${drawer}"`));
+    assert.equal((await call(drawer, { headers: recipient.headers })).status, 403);
+    const drawerPage = await get(drawer);
+    assert.match(drawerPage, /<dialog class="drawer"/);
+    assert.match(drawerPage, /归档 &lt;NAS&gt;/);
+    assert.match(drawerPage, /仅资源访问/);
+    const grant = controlForm(drawerPage, 'resource.grant.set', targetId);
+    const submitGrant = form => postForm(call, '/admin/control', web.headers, form);
+    assert.equal((await submitGrant({ ...grant, csrf: 'invalid-token' })).status, 403);
+    const response = await submitGrant(grant);
+    assert.equal(response.status, 303);
+    assert.match(await get(response.headers.location), /待实例同步/);
+    assert.match(await get(details), /暂无已生效的资源授权/);
+    const acknowledge = async (form, granted) => {
+      const { operations } = await signed('poll', {});
+      const delivery = operations.find(op => op.operationId === form.operationId);
+      assert.equal(delivery.accountId, targetId);
+      assert.equal(delivery.granted, granted);
+      await signed('ack', { operationId: form.operationId, accountId: targetId, resourceId, granted, revision: delivery.revision, status: 'applied' });
+    };
+    await acknowledge(grant, true);
+    assert.ok((await get(details)).includes(`href="${drawer}"`));
+    assert.match(await get('/me', recipient.headers), /归档 &lt;NAS&gt;/);
+    const grantedPage = await get(drawer);
+    assert.match(grantedPage, /<details><summary>撤销访问<\/summary>/);
+    const revoke = controlForm(grantedPage, 'resource.grant.set', targetId);
+    assert.equal(revoke.granted, 'no');
+    assert.equal((await submitGrant(revoke)).status, 303);
+    assert.ok((await get(details)).includes(drawer));
+    await acknowledge(revoke, false);
+    assert.match(await get(details), /暂无已生效的资源授权/);
+    assert.ok((await get(`${instancePage}/operations`)).includes(revoke.operationId));
+  });
   const phone = identityKey();
   const login = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
   const { registrationId } = expectJson(await (await prepareProof(call, { path: '/api/v1/registrations/phones',
@@ -724,29 +793,29 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   expectJson(await (await reportAppVersion(phone, login.accessToken, '2.1.0', 210)).send(), 200);
   expectJson(await (await reportAppVersion(peerPhone, peerLogin.accessToken, '2.2.0', 220)).send(), 200);
   const reportedOverview = expectHtml(await call('/console', { headers: web.headers }));
-  assert.match(reportedOverview, /App 2\.1\.0 · build 210 · 1/);
-  assert.match(reportedOverview, /App 2\.2\.0 · build 220 · 1/);
+  assert.match(reportedOverview, /App 2\.1\.0 · 构建 210 · 1/);
+  assert.match(reportedOverview, /App 2\.2\.0 · 构建 220 · 1/);
   const devicePage = expectHtml(await call(`/console/devices/${registrationId}`, { headers: web.headers }));
-  assert.match(devicePage, /Reported App version<\/dt><dd>2\.1\.0 · build 210/);
-  assert.doesNotMatch(devicePage, /2\.2\.0 · build 220/);
+  assert.match(devicePage, /已上报 App 版本<\/dt><dd>2\.1\.0 · 构建 210/);
+  assert.doesNotMatch(devicePage, /2\.2\.0 · 构建 220/);
   assert.ok(devicePage.includes(phone.fingerprint));
   assert.ok(devicePage.includes(peerPhone.fingerprint));
   assert.ok(devicePage.includes(`/console/devices/${peerRegistrationId}`));
   assert.ok(devicePage.includes(`/console/users/${targetId}`));
-  assert.match(devicePage, /Other registrations for this device ID/);
-  assert.doesNotMatch(devicePage, /Key fingerprint changed for this account/);
+  assert.match(devicePage, /同一设备 ID 的其他登记/);
+  assert.doesNotMatch(devicePage, /此账号的同一设备 ID 已更换密钥指纹/);
   const phoneReview = await postForm(call, '/admin/control', web.headers, { ...controlForm(devicePage, 'registration.approval.set'), approval: 'yes' });
   assert.equal(phoneReview.status, 303);
   await apply('instance.member.set', { hostId, accountId, status: 'enabled' }, 2);
   await apply('instance.phone-grant.set', { hostId, accountId, registrationId, deviceId, status: 'enabled' }, 3);
   const ownPhone = expectHtml(await call('/me', { headers: web.headers }));
   assert.ok(ownPhone.includes(registrationId));
-  assert.match(ownPhone, /policy authorization current/);
+  assert.match(ownPhone, /策略授权有效/);
   const otherAccount = expectHtml(await call('/me', { headers: recipient.headers }));
   assert.ok(otherAccount.includes(peerRegistrationId));
   assert.ok(otherAccount.includes(peerPhone.fingerprint));
-  assert.match(otherAccount, /Reported App version<\/dt><dd>2\.2\.0 · build 220/);
-  assert.doesNotMatch(otherAccount, /2\.1\.0 · build 210/);
+  assert.match(otherAccount, /已上报 App 版本<\/dt><dd>2\.2\.0 · 构建 220/);
+  assert.doesNotMatch(otherAccount, /2\.1\.0 · 构建 210/);
   assert.ok(!otherAccount.includes(registrationId));
   assert.ok(!otherAccount.includes(phone.fingerprint));
   assert.ok(!otherAccount.includes(hostId));
@@ -807,7 +876,7 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   expectError(await assign('session-unassigned', 4), 409, 'revision/conflict');
   expectError(await assign('session-unassigned', undefined), 400, 'request/invalid');
   const freshPage = expectHtml(await call(instancePage, { headers: web.headers }));
-  assert.match(freshPage, /Fresh signed inventory/);
+  assert.match(freshPage, /签名清单有效/);
   assert.match(freshPage, /session-unassigned[\s\S]*workspace-opaque[\s\S]*session-unknown/);
   assert.doesNotMatch(freshPage, /never-upload-content|session-owned-in-bridge/);
   const assignment = controlForm(freshPage, 'session.owner.assign');
@@ -823,8 +892,8 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   const resultPath = `/console/operations/${assignment.operationId}`;
   assert.equal(request.headers.location, resultPath);
   const awaiting = expectHtml(await call(resultPath, { headers: web.headers }));
-  assert.match(awaiting, /Pending sync/);
-  assert.doesNotMatch(awaiting, /<dt>Result digest<\/dt>/);
+  assert.match(awaiting, /等待实例同步/);
+  assert.doesNotMatch(awaiting, /<dt>结果摘要<\/dt>/);
   const accountAudit = expectHtml(await call(`/console/audit/${targetId}`, { headers: web.headers }));
   assert.ok(accountAudit.includes(resultPath));
   const [firstDelivery] = (await controlPoll()).deliveries;
@@ -835,13 +904,13 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   assert.equal(expectJson(await call(listing, { headers: web.headers }), 200).fresh, false);
   await env.restart();
   const unobserved = expectHtml(await call(instancePage, { headers: web.headers }));
-  assert.match(unobserved, /Unobserved since Gateway start/);
-  assert.match(unobserved, /Awaiting a signed inventory report since Gateway start/);
+  assert.match(unobserved, /Gateway 启动后尚未收到联系/);
+  assert.match(unobserved, /Gateway 启动后尚未收到签名清单/);
   const restartedVersions = await versionsPage();
-  assert.match(restartedVersions, /No contact since Gateway start/);
-  assert.doesNotMatch(restartedVersions, /Host online|Host offline/);
-  assert.doesNotMatch(unobserved, /Request first assignment/);
-  assert.match(expectHtml(await call(resultPath, { headers: web.headers })), /Awaiting verification/);
+  assert.match(restartedVersions, /Gateway 启动后尚未联系/);
+  assert.doesNotMatch(restartedVersions, /主机在线|主机离线/);
+  assert.doesNotMatch(unobserved, /申请首次分配/);
+  assert.match(expectHtml(await call(resultPath, { headers: web.headers })), /等待核实/);
   assert.deepEqual(expectJson(await (await shareProof(share)).send(), 200), { receipt });
   const [retriedDelivery] = (await controlPoll()).deliveries;
   assert.deepEqual(retriedDelivery, firstDelivery);
@@ -852,24 +921,24 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
     body: { ...unknown, resultDigest: unknownDigest } })).send(), 200);
   cursors.set(hostId, retriedDelivery.cursor);
   const uncertain = expectHtml(await call(resultPath, { headers: web.headers }));
-  assert.match(uncertain, /Awaiting verification/);
-  assert.match(uncertain, /ACK status<\/dt><dd><code>unknown<\/code>/);
+  assert.match(uncertain, /等待核实/);
+  assert.match(uncertain, /ACK 状态<\/dt><dd><code>unknown<\/code>/);
   assert.ok(uncertain.includes(unknownDigest));
   const [reconciliation] = (await controlPoll([assignment.operationId])).reconciliation;
   assert.deepEqual(reconciliation.delivery, retriedDelivery);
   const confirmed = await ack(reconciliation.delivery);
   assert.deepEqual(confirmed.delivery, firstDelivery);
   const resolved = expectHtml(await call(resultPath, { headers: web.headers }));
-  assert.match(resolved, /Exact Bridge ACK/);
+  assert.match(resolved, /Bridge 最终确认/);
   assert.ok(resolved.includes(confirmed.ack.resultDigest));
-  assert.match(resolved, /Check the original operation ID/);
+  assert.match(resolved, /查询原操作 ID/);
   const lookup = await postForm(call, '/console/operations', web.headers, { operationId: assignment.operationId });
   assert.equal(lookup.status, 303);
   assert.equal(lookup.headers.location, resultPath);
   const auditPage = expectHtml(await call(`/console/audit/${assignment.operationId}`, { headers: web.headers }));
   assert.match(auditPage, /control\.submit/);
   assert.match(auditPage, /control\.ack/);
-  assert.match(auditPage, /Bridge applied/);
+  assert.match(auditPage, /Bridge 已生效/);
   assert.deepEqual((await controlPoll([assignment.operationId])).reconciliation[0].delivery, firstDelivery);
   assert.deepEqual(expectJson(await call(listing, { headers: web.headers }), 200), { hostId, policyRevision: null,
     observedAt: null, fresh: false, sessions: [] });
@@ -877,21 +946,21 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   elapsed += 59_000;
   const freshReport = expectJson(await (await report(newInventory)).send(), 200);
   elapsed += 59_999;
-  assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /Online · recent signed contact/);
+  assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /在线 · 最近收到签名联系/);
   const recentlyOnline = await versionsPage();
-  assert.match(recentlyOnline, /Host online/);
+  assert.match(recentlyOnline, /主机在线/);
   assert.ok(recentlyOnline.includes(new Date(freshReport.observedAt).toISOString()));
   elapsed += 1;
   assert.deepEqual(expectJson(await call(listing, { headers: web.headers }), 200), { hostId, policyRevision: 6,
     observedAt: freshReport.observedAt, fresh: false, sessions: [] });
   const stalePage = expectHtml(await call(instancePage, { headers: web.headers }));
-  assert.match(stalePage, /Offline · no recent signed contact/);
-  assert.match(stalePage, /Inventory is stale/);
-  assert.doesNotMatch(stalePage, /Request first assignment|session-still-unassigned/);
-  assert.match(await versionsPage(), /Host offline/);
+  assert.match(stalePage, /离线 · 近期未收到签名联系/);
+  assert.match(stalePage, /清单已过期/);
+  assert.doesNotMatch(stalePage, /申请首次分配|session-still-unassigned/);
+  assert.match(await versionsPage(), /主机离线/);
   elapsed += 30_000;
-  assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /Offline · no recent signed contact/);
-  assert.match(await versionsPage(), /Host offline/);
+  assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /离线 · 近期未收到签名联系/);
+  assert.match(await versionsPage(), /主机离线/);
   expectError(await submit('session.owner.assign', { hostId, sessionId: newInventory.sessions[0].sessionId,
     ownerAccountId: targetId, expectedAclRevision: 3 }, 6), 409, 'revision/conflict');
   expectError(await (await shareProof(share)).send(), 401, 'auth/expired');
@@ -903,8 +972,8 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   assert.equal(restrictionDelivery.operationId, grantRestriction.operationId);
   await ack(restrictionDelivery);
   const historical = expectHtml(await call(resultPath, { headers: web.headers }));
-  assert.match(historical, /Operation result revision<\/dt><dd><code>6<\/code>/);
-  assert.match(historical, /Current instance applied revision<\/dt><dd><code>7<\/code>/);
+  assert.match(historical, /操作结果修订<\/dt><dd><code>6<\/code>/);
+  assert.match(historical, /实例当前生效修订<\/dt><dd><code>7<\/code>/);
   assert.ok(historical.includes(confirmed.ack.resultDigest));
 
   const conflictInventory = { ...newInventory, policyRevision: 7 };
@@ -920,7 +989,7 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   expectJson(await (await prepareProof(call, { path: '/api/v1/bridge/control-acks', key: bridge, identity: { hostId },
     body: { ...blocked, resultDigest: blockedDigest } })).send(), 200);
   const blockedPage = expectHtml(await call(secondRequest.headers.location, { headers: web.headers }));
-  assert.match(blockedPage, /Blocked/);
+  assert.match(blockedPage, /已阻止/);
   assert.match(blockedPage, /revision\/conflict/);
   assert.ok(blockedPage.includes(blockedDigest));
   assert.ok(blockedPage.includes(`${instancePage}#first-assignment`));
@@ -938,7 +1007,7 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   const { registrationId: replacementId } = expectJson(await (await prepareProof(call, { path: '/api/v1/registrations/phones',
     key: replacement, token: replacementLogin.accessToken, identity: { deviceId }, body: { deviceId, publicKey: replacement.raw } })).send(), 202);
   const replacementPage = expectHtml(await call(`/console/devices/${replacementId}`, { headers: web.headers }));
-  assert.match(replacementPage, /Key fingerprint changed for this account/);
+  assert.match(replacementPage, /此账号的同一设备 ID 已更换密钥指纹/);
   assert.ok(replacementPage.includes(peerPhone.fingerprint));
   assert.ok(replacementPage.includes(replacement.fingerprint));
   assert.ok(replacementPage.includes(peerPath));
@@ -959,16 +1028,16 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   assert.equal(disableRequest.headers.location, disableResult);
   expectError(await call('/api/v1/me', { headers: recipient.headers }), 401, 'auth/invalid');
   const disablePending = expectHtml(await call(disableResult, { headers: web.headers }));
-  assert.match(disablePending, /Recorded at Gateway/);
-  assert.match(disablePending, /Gateway lease issuance<\/dt><dd>Stopped for this target at/);
-  assert.match(disablePending, /Policy projection/);
-  assert.match(disablePending, /Pending sync/);
-  assert.doesNotMatch(disablePending, /<dt>Result digest<\/dt>/);
+  assert.match(disablePending, /Gateway 已记录/);
+  assert.match(disablePending, /Gateway 租约签发<\/dt><dd>已停止对此目标签发于/);
+  assert.match(disablePending, /策略投递/);
+  assert.match(disablePending, /等待实例同步/);
+  assert.doesNotMatch(disablePending, /<dt>结果摘要<\/dt>/);
   const [priorLogoutDelivery] = (await controlPoll()).deliveries;
   assert.equal(priorLogoutDelivery.kind, 'login-revocation');
   const priorLogoutResult = await ack(priorLogoutDelivery);
   const stillPending = expectHtml(await call(disableResult, { headers: web.headers }));
-  assert.match(stillPending, /Pending sync/);
+  assert.match(stillPending, /等待实例同步/);
   assert.ok(!stillPending.includes(priorLogoutResult.ack.resultDigest));
   const [accountPolicyDelivery] = (await controlPoll()).deliveries;
   assert.equal(accountPolicyDelivery.kind, 'policy');
@@ -981,32 +1050,32 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   assert.notEqual(secondPolicy.operationId, accountPolicyDelivery.operationId);
   assert.ok(disablePending.includes(secondPolicy.operationId));
   const deliveryCard = (page, id) => {
-    const card = page.match(new RegExp(`<article><h3>Delivery ${id}</h3>[\\s\\S]*?</article>`))?.[0];
+    const card = page.match(new RegExp(`<article><h3>投递 ${id}</h3>[\\s\\S]*?</article>`))?.[0];
     assert.ok(card, `missing card for ${id}`);
     return card;
   };
   const disableConfirmed = expectHtml(await call(disableResult, { headers: web.headers }));
   const confirmedCard = deliveryCard(disableConfirmed, accountPolicyDelivery.operationId);
   assert.match(confirmedCard, new RegExp(hostId));
-  assert.match(confirmedCard, /Effective confirmed at Gateway/);
+  assert.match(confirmedCard, /Gateway 确认生效时间/);
   assert.ok(confirmedCard.includes(accountPolicyResult.ack.resultDigest));
-  assert.ok(confirmedCard.includes(`<dt>Result revision</dt><dd><code>${accountPolicyResult.ack.resultRevision}</code>`));
+  assert.ok(confirmedCard.includes(`<dt>结果修订</dt><dd><code>${accountPolicyResult.ack.resultRevision}</code>`));
   const pendingCard = deliveryCard(disableConfirmed, secondPolicy.operationId);
   assert.match(pendingCard, new RegExp(secondHostId));
-  assert.match(pendingCard, /Pending sync/);
-  assert.ok(pendingCard.includes(`<dt>Current instance desired revision</dt><dd><code>${secondPolicy.desiredRevision}</code>`));
-  assert.ok(pendingCard.includes(`<dt>Current instance applied revision</dt><dd><code>${secondMembership.desiredRevision}</code>`));
-  assert.doesNotMatch(pendingCard, /Exact Bridge ACK|Effective confirmed at Gateway/);
+  assert.match(pendingCard, /等待实例同步/);
+  assert.ok(pendingCard.includes(`<dt>实例当前期望修订</dt><dd><code>${secondPolicy.desiredRevision}</code>`));
+  assert.ok(pendingCard.includes(`<dt>实例当前生效修订</dt><dd><code>${secondMembership.desiredRevision}</code>`));
+  assert.doesNotMatch(pendingCard, /Bridge 最终确认|Gateway 确认生效时间/);
   assert.match(expectHtml(await call('/console', { headers: web.headers })), new RegExp(disable.operationId));
   elapsed += 60_000;
   const offline = deliveryCard(expectHtml(await call(disableResult, { headers: web.headers })), secondPolicy.operationId);
-  assert.match(offline, /Offline · no recent signed contact/);
-  assert.match(offline, /Awaiting verification/);
-  assert.doesNotMatch(offline, /Exact Bridge ACK|Effective confirmed at Gateway/);
+  assert.match(offline, /离线 · 近期未收到签名联系/);
+  assert.match(offline, /等待核实/);
+  assert.doesNotMatch(offline, /Bridge 最终确认|Gateway 确认生效时间/);
   const disableAudit = expectHtml(await call(`/console/audit/${disable.operationId}`, { headers: web.headers }));
   assert.ok(disableAudit.includes(accountPolicyDelivery.operationId));
   assert.match(disableAudit, /control\.ack/);
-  assert.match(disableAudit, /Bridge applied/);
+  assert.match(disableAudit, /Bridge 已生效/);
 
   await env.restart(null);
   expectError(await (await shareProof(share)).send(), 409, 'instance/mode-blocked');
@@ -1150,30 +1219,30 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
       const id = source.delivery.operationId;
       const resultPath = `/console/operations/${id}`;
       const detail = await getPage(resultPath);
-      assert.ok(detail.includes(field('Original delivery ID', id)));
+      assert.ok(detail.includes(field('原投递 ID', id)));
       assert.ok(detail.includes(time(logoutAt)));
       assert.ok(!detail.includes(login.principal.loginSessionId));
       assert.ok(!detail.includes(unrelated.resultDigest));
       for (const [index, result] of logoutAcks.entries()) {
         const { delivery, status, resultDigest, at } = result;
-        const card = detail.match(new RegExp(`<article><h3>Delivery ${delivery.operationId}</h3>[\\s\\S]*?</article>`))?.[0];
+        const card = detail.match(new RegExp(`<article><h3>投递 ${delivery.operationId}</h3>[\\s\\S]*?</article>`))?.[0];
         assert.ok(card, `missing delivery ${delivery.operationId} on ${resultPath}`);
         assert.ok(card.includes(hosts[index].hostId));
-        assert.ok(card.includes(field('Delivery target revision', delivery.desiredRevision)));
-        assert.ok(card.includes(field('Delivery base applied revision', delivery.baseAppliedRevision)));
-        assert.ok(card.includes(field('ACK status', status)));
-        assert.ok(card.includes(field('Result digest', resultDigest)));
+        assert.ok(card.includes(field('投递目标修订', delivery.desiredRevision)));
+        assert.ok(card.includes(field('投递基础生效修订', delivery.baseAppliedRevision)));
+        assert.ok(card.includes(field('ACK 状态', status)));
+        assert.ok(card.includes(field('结果摘要', resultDigest)));
         if (status === 'applied') {
-          assert.ok(card.includes(field('Result revision', delivery.desiredRevision)));
-          assert.ok(card.includes(`<dt>Effective confirmed at Gateway</dt><dd>${time(at)}`));
+          assert.ok(card.includes(field('结果修订', delivery.desiredRevision)));
+          assert.ok(card.includes(`<dt>Gateway 确认生效时间</dt><dd>${time(at)}`));
         } else {
-          assert.ok(card.includes(`<dt>Provisional ACK recorded at</dt><dd>${time(at)}`));
-          assert.doesNotMatch(card, /Effective confirmed at Gateway/);
+          assert.ok(card.includes(`<dt>临时 ACK 记录时间</dt><dd>${time(at)}`));
+          assert.doesNotMatch(card, /Gateway 确认生效时间/);
         }
       }
       const events = await auditEvents(id);
       assert.ok(events.some(event => event.includes('control.login-revocation') && event.includes(`href="${resultPath}"`)));
-      const exact = events.find(event => event.includes(`Bridge ${source.status}`));
+      const exact = events.find(event => event.includes(`Bridge ${source.status === 'applied' ? '已生效' : '结果未知'}`));
       assert.ok(exact.includes(source.resultDigest) && exact.includes(time(source.at)) && exact.includes(`href="${resultPath}"`));
       assert.ok(!events.some(event => event.includes(unrelated.resultDigest)));
     }
@@ -1189,8 +1258,8 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
   elapsed += 100;
   const late = await ack(hosts[1], logoutAcks[1].delivery);
   const priorEvents = await auditEvents(late.delivery.operationId);
-  assert.ok(priorEvents.some(event => event.includes('Bridge unknown') && !event.includes(late.resultDigest)));
-  assert.ok(priorEvents.some(event => event.includes('Bridge applied') && event.includes(late.resultDigest) && event.includes(time(late.at))));
+  assert.ok(priorEvents.some(event => event.includes('Bridge 结果未知') && !event.includes(late.resultDigest)));
+  assert.ok(priorEvents.some(event => event.includes('Bridge 已生效') && event.includes(late.resultDigest) && event.includes(time(late.at))));
 
   const beforeRevoke = await leaseProof(hosts[0], survivor);
   const revoked = await reviewPhone('registration.status.set', { status: 'revoked' });
@@ -1209,16 +1278,16 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
       const linked = events.filter(event => event.includes(`href="/console/operations/${review.operationId}"`));
       assert.equal(linked.length, hostIndex === undefined ? 3 : 2);
       const submitEvent = linked.find(event => event.includes('control.submit'));
-      assert.ok(submitEvent.includes(`actor <code>${adminId}</code>`));
-      assert.ok(submitEvent.includes(`affected account <code>${accountId}</code>`));
+      assert.ok(submitEvent.includes(`操作者 <code>${adminId}</code>`));
+      assert.ok(submitEvent.includes(`受影响账号 <code>${accountId}</code>`));
       for (const [index, { delivery, resultDigest, at }] of review.results.entries()) {
         const ackEvent = linked.find(event => event.includes(delivery.operationId));
         if (hostIndex !== undefined && hostIndex !== index) {
           assert.equal(ackEvent, undefined);
           continue;
         }
-        assert.ok(ackEvent.includes(`actor <code>${hosts[index].hostId}</code>`));
-        assert.ok(ackEvent.includes(`affected account <code>${accountId}</code>`));
+        assert.ok(ackEvent.includes(`操作者 <code>${hosts[index].hostId}</code>`));
+        assert.ok(ackEvent.includes(`受影响账号 <code>${accountId}</code>`));
         assert.ok(ackEvent.includes(resultDigest) && ackEvent.includes(time(at)));
       }
       for (const value of [phone.raw, phone.fingerprint, registrationId, deviceId, login.accessToken, survivor.refreshToken]) {

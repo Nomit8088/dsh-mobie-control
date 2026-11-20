@@ -83,7 +83,10 @@ export type ConsoleHostAccess = {
   members: { accountId: string; desired: PlatformStatus; applied: PlatformStatus | null; current: boolean }[];
   grants: { accountId: string; registrationId: string; desired: PlatformStatus; applied: PlatformStatus | null; current: boolean }[];
 };
+export const hostAliasMaxLength = 128;
 export type ConsoleHost = {
+  alias: string | null;
+  displayName: string;
   host: PlatformInstance;
   contact: 'online' | 'offline' | 'unobserved';
   lastContactAt: number | null;
@@ -231,6 +234,17 @@ export class PlatformControl {
     });
   }
 
+  setHostAlias(accountId: string, hostId: string, value: string): void {
+    this.store.transaction(now => {
+      this.admin(accountId);
+      requirePlatform(typeof value === 'string' && value.length <= hostAliasMaxLength && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
+      const alias = value.trim() || null;
+      const result = this.store.db.prepare('UPDATE platform_control_hosts SET display_alias=? WHERE host_id=?').run(alias, hostId);
+      requirePlatform(result.changes === 1, 'resource/not-found');
+      this.store.audit(now, 'instance.alias.set', accountId, hostId);
+    });
+  }
+
   registerPhone(accountId: string, input: PhoneRegistrationInput): PhoneRegistration {
     return this.store.transaction(now => {
       this.activeAccount(accountId);
@@ -269,17 +283,21 @@ export class PlatformControl {
     return { publicKey: phone.publicKey, keyFingerprint: phone.deviceKeyFingerprint, deviceId: phone.deviceId };
   }
 
-  instances(accountId: string, admin = false): PlatformInstance[] {
+  private instanceRows(accountId: string, admin: boolean) {
     this.activeAccount(accountId);
     if (admin) this.admin(accountId);
-    const rows = admin ? this.all<{ entity: string }>('SELECT entity FROM platform_control_hosts ORDER BY host_id')
-      : this.all<{ entity: string }>(`SELECT h.entity FROM platform_control_hosts h JOIN platform_control_members m
+    const rows = admin ? this.all<{ entity: string; display_alias: string | null }>('SELECT entity,display_alias FROM platform_control_hosts ORDER BY host_id')
+      : this.all<{ entity: string; display_alias: string | null }>(`SELECT h.entity,h.display_alias FROM platform_control_hosts h JOIN platform_control_members m
         ON m.host_id=h.host_id WHERE m.account_id=? ORDER BY h.host_id`, accountId);
     return rows.map(row => {
       const host = parsePlatformInstance(JSON.parse(row.entity));
       requirePlatform(host, 'authority/unavailable');
-      return host;
+      return { host, alias: row.display_alias };
     });
+  }
+
+  instances(accountId: string, admin = false): PlatformInstance[] {
+    return this.instanceRows(accountId, admin).map(row => row.host);
   }
 
   registrations(accountId: string, admin = false): (PhoneRegistration & { revision: number })[] {
@@ -307,7 +325,7 @@ export class PlatformControl {
   }
 
   consoleHosts(accountId: string, now: number, admin = false): ConsoleHost[] {
-    return this.instances(accountId, admin).map(host => {
+    return this.instanceRows(accountId, admin).map(({ host, alias }) => {
       const { contact, lastContactAt } = this.hostContact(host.hostId, now);
       const policy = host.policyExpiresAt === null ? 'unconfirmed' : now < host.policyExpiresAt ? 'current' : 'expired';
       const outbox = this.get<{pending: number; unknown: number; oldest: number | null}>(`SELECT
@@ -320,7 +338,7 @@ export class PlatformControl {
         || (outbox.oldest !== null && now - outbox.oldest >= controlAckWaitMs))) ? 'unverified'
         : outbox?.pending ? 'pending' : host.mode === null ? 'unconfirmed'
           : host.desiredRevision === host.appliedRevision ? 'synced' : 'diverged';
-      return { host, contact, lastContactAt, policy, sync };
+      return { host, alias, displayName: alias ?? host.displayName, contact, lastContactAt, policy, sync };
     });
   }
 

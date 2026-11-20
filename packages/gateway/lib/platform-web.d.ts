@@ -11,6 +11,7 @@ export declare class PlatformWeb {
     private readonly store;
     private readonly auth;
     private readonly control;
+    private readonly resources;
     private readonly versions;
     constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory);
     private versionItems;

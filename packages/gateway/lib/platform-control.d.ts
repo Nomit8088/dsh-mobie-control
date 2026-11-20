@@ -98,7 +98,10 @@ export type ConsoleHostAccess = {
         current: boolean;
     }[];
 };
+export declare const hostAliasMaxLength = 128;
 export type ConsoleHost = {
+    alias: string | null;
+    displayName: string;
     host: PlatformInstance;
     contact: 'online' | 'offline' | 'unobserved';
     lastContactAt: number | null;
@@ -142,6 +145,7 @@ export declare class PlatformControl {
     private phoneRow;
     private readPhone;
     registerHost(input: HostRegistrationInput): PlatformInstance;
+    setHostAlias(accountId: string, hostId: string, value: string): void;
     registerPhone(accountId: string, input: PhoneRegistrationInput): PhoneRegistration;
     hostKey(hostId: string): {
         publicKey: string;
@@ -152,6 +156,7 @@ export declare class PlatformControl {
         keyFingerprint: string;
         deviceId: string;
     } | null;
+    private instanceRows;
     instances(accountId: string, admin?: boolean): PlatformInstance[];
     registrations(accountId: string, admin?: boolean): (PhoneRegistration & {
         revision: number;

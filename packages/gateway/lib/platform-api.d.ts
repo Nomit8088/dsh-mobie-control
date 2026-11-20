@@ -5,6 +5,7 @@ import { PlatformSigning } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
 export declare class PlatformApi {
+    private readonly resources;
     private readonly proofs;
     private readonly web;
     private readonly versions;

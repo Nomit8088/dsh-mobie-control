@@ -588,13 +588,16 @@ class FakeGateway {
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
         const bodyBuf = Buffer.concat(chunks);
-        this.requestLog.push({ path: req.url, method: req.method, headers: req.headers });
+        this.requestLog.push({ path: req.url, method: req.method, headers: req.headers, body: bodyBuf.length === 0 ? null : fromUtf8(bodyBuf) });
         try {
           let result;
           if (req.url === "/api/v1/trust/keys" && req.method === "GET") {
             result = { status: 200, body: { latestVersion: 1, keyset: this.keysetEnvelope() } };
           } else if (req.url === "/api/v1/trust/time" && req.method === "POST") {
             const body = JSON.parse(fromUtf8(bodyBuf));
+            // Mirror the production gateway: the echoed request must name THIS authority's origin and
+            // platform id, so a stale keyset from a replaced platform can never pass silently here.
+            if (body?.origin !== this.origin || body?.audience?.platformId !== this.issuer) throw new HttpError(400, "request/invalid");
             result = { status: 200, body: this.timeEnvelope(body) };
           } else if (req.url === "/api/v1/auth/challenges") {
             const body = JSON.parse(fromUtf8(bodyBuf));
@@ -632,6 +635,10 @@ class FakeGateway {
 // -------------------------------------------------------------------------------------------------
 // Test harness helpers
 // -------------------------------------------------------------------------------------------------
+// Durable platform store keys (module-private in platform-account.ts; mirrored here to assert state).
+const TRUST_STORE_KEY = "dsh-mobile.platform.trust.v1";
+const TIME_STORE_KEY = "dsh-mobile.platform.time.v1";
+
 function makeStore() {
   const map = new Map();
   let failSet = 0;
@@ -687,7 +694,7 @@ async function makeSeedIdentity() {
   return { publicKey: generated.publicKey, privateKeyPkcs8: generated.privateKey };
 }
 
-async function makeClient({ gateway, clock, store, seed, bootId = "boot-1", loopbackOrigin = false, sha256, nativeSign = false }) {
+async function makeClient({ gateway, clock, store, seed, bootId = "boot-1", loopbackOrigin = false, sha256, nativeSign = false, platformId }) {
   const crypto = createNodeDeviceCrypto({ identity: seed });
   if (nativeSign) {
     const key = createPrivateKey({ key: Buffer.from(seed.privateKeyPkcs8), format: "der", type: "pkcs8" });
@@ -701,6 +708,7 @@ async function makeClient({ gateway, clock, store, seed, bootId = "boot-1", loop
     : createNodePlatformTransport({ origin: gateway.origin, dial: { host: "127.0.0.1", port: gateway.port } });
   const options = { transport, crypto, store, now: () => clock.value, monotonic: () => clock.value, bootId };
   if (sha256 !== undefined) options.sha256 = sha256;
+  if (platformId !== undefined) options.platformId = platformId;
   const client = createPlatformAccountClient(options);
   return { client, crypto, transport };
 }
@@ -1314,6 +1322,48 @@ test("trust: bootstrapTrustKeys adopts a signed keyset with no Cookie/Bearer and
     const { client: restored } = await makeClient({ gateway, clock, store, seed, bootId: "boot-2" });
     await restored.init();
     assert.equal(restored.getTrust()?.keyset.issuer, gateway.issuer);
+  });
+});
+
+test("trust: anchors from a replaced platform authority are discarded and re-bootstrapped", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async (gateway) => {
+    const store = makeStore();
+    const seed = await makeSeedIdentity();
+
+    // The platform instance BEFORE the rebuild: pinned authority, persisted anchors, verified time.
+    const oldPin = gateway.issuer;
+    const { client: oldClient } = await makeClient({ gateway, clock, store, seed, bootId: "boot-old", platformId: oldPin });
+    assert.equal((await oldClient.init()).ok, true);
+    assert.equal((await oldClient.bootstrapTrustKeys()).ok, true);
+    await primeTime(oldClient);
+    assert.equal(oldClient.getTrust()?.keyset.issuer, oldPin);
+    assert.ok(store.map.has(TRUST_STORE_KEY), "the old authority's anchors are persisted");
+    assert.ok(Number(JSON.parse(store.map.get(TIME_STORE_KEY)).lastTrustedNow) > 0, "a verified time high-water is persisted");
+
+    // Rebuild: same App data, NEW issuer, and a clock behind the previous high-water.
+    clock.value -= 120_000;
+    gateway.issuer = "gw-rebuilt";
+
+    const { client: nextClient } = await makeClient({ gateway, clock, store, seed, bootId: "boot-new", platformId: gateway.issuer });
+    assert.equal((await nextClient.init()).ok, true);
+    assert.equal(nextClient.getTrust(), null, "anchors of the replaced authority are never adopted");
+    assert.equal(store.map.get(TRUST_STORE_KEY), undefined, "anchors of the replaced authority are deleted");
+    assert.equal(store.map.get(TIME_STORE_KEY), undefined, "the replaced authority's time high-water is deleted");
+
+    // Without the discard this would send the OLD platform id (rejected) or inherit a high-water the
+    // rebuilt authority's clock cannot reach; both used to strand login with a generic failure.
+    const synced = await nextClient.syncTime();
+    assert.equal(synced.ok, true, JSON.stringify(synced));
+    assert.equal(nextClient.getTrust()?.keyset.issuer, gateway.issuer, "fresh anchors come from the new authority");
+    assert.equal(nextClient.getTrust()?.keyset.version, 1, "a fresh bootstrap starts from the served version");
+
+    const lastTime = gateway.requestLog.filter((r) => r.path === "/api/v1/trust/time").at(-1);
+    assert.equal(JSON.parse(lastTime.body).audience.platformId, gateway.issuer, "the time request names the new authority");
+    assert.ok(
+      gateway.requestLog.filter((r) => r.path === "/api/v1/trust/keys").length >= 2,
+      "the new authority's keyset is bootstrapped instead of reusing persisted anchors",
+    );
   });
 });
 

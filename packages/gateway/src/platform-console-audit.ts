@@ -20,8 +20,9 @@ function summary(row: AuditRow): string {
   const { detail, operation_id: operationId } = row;
   const resultLink = operationId ? link(operationPath(operationId), operationId) : '';
   if (row.event === 'control.ack' && detail && ['applied', 'blocked', 'failed', 'unknown'].includes(detail)) {
-    const digest = row.result_digest && /^[0-9a-f]{64}$/.test(row.result_digest) ? ` · Result digest ${code(row.result_digest)}` : '';
-    return `Bridge ${escape(detail)}${digest}${resultLink ? ` · ${resultLink}` : ''}`;
+    const digest = row.result_digest && /^[0-9a-f]{64}$/.test(row.result_digest) ? ` · 结果摘要 ${code(row.result_digest)}` : '';
+    const states: Record<string, string> = { applied: '已生效', blocked: '已阻止', failed: '失败', unknown: '结果未知' };
+    return `Bridge ${states[detail]}${digest}${resultLink ? ` · ${resultLink}` : ''}`;
   }
   if (row.event === 'control.submit' && operationIdCheck(detail)) return resultLink || code(detail);
   if ((row.event === 'control.login-revocation' || row.event === 'session-share.issue') && operationIdCheck(detail)) {
@@ -36,7 +37,7 @@ function summary(row: AuditRow): string {
   if (row.event === 'fixed-owner.whole-domain-consent' && detail) {
     try {
       const { operationId, ownerAccountId } = JSON.parse(detail) as { operationId?: unknown; ownerAccountId?: unknown };
-      if (operationIdCheck(operationId) && accountCheck(ownerAccountId)) return `${resultLink || code(operationId)} · owner ${code(ownerAccountId)}`;
+      if (operationIdCheck(operationId) && accountCheck(ownerAccountId)) return `${resultLink || code(operationId)} · 所有者 ${code(ownerAccountId)}`;
     } catch { /* A malformed detail is omitted. */ }
   }
   if (row.event === 'account.update' && detail) {
@@ -76,12 +77,12 @@ export function consoleAudit(context: ConsoleContext, store: PlatformStore, id?:
     .all({ $id: id }) : store.db.prepare(`${recent} ${order}`).all();
   const events = (matches as AuditRow[]).map(row => {
     const extra = summary(row);
-    const subject = row.subject ? ` · subject ${code(row.subject)}` : '';
-    const account = row.affected_account ? ` · affected account ${code(row.affected_account)}` : '';
-    return `${time(row.at)} · ${code(row.event)} · actor ${code(row.actor)}${subject}${account}${extra ? ` · ${extra}` : ''}`;
+    const subject = row.subject ? ` · 对象 ${code(row.subject)}` : '';
+    const account = row.affected_account ? ` · 受影响账号 ${code(row.affected_account)}` : '';
+    return `${time(row.at)} · ${code(row.event)} · 操作者 ${code(row.actor)}${subject}${account}${extra ? ` · ${extra}` : ''}`;
   });
   const filter = form(routes.audit, context.csrf,
-    `<p><label>Account, host or operation ID <input name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></label></p>`, 'Find audit events');
-  return page('Audit', `<search>${filter}</search>`
-    + `<h2>${id ? `Events for ${escape(id)}` : 'Recent events'}</h2>` + list(events, 'No matching audit events.'), context, routes.audit);
+    `<p><label>账号、主机或操作 ID <input name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></label></p>`, '查询审计事件');
+  return page('审计日志', `<search>${filter}</search>`
+    + `<h2>${id ? `${escape(id)} 的事件` : '最近事件'}</h2>` + list(events, '暂无匹配的审计事件。'), context, routes.audit);
 }

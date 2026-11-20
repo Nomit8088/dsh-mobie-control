@@ -2,14 +2,14 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PLATFORM_CLOCK_TOLERANCE_MS, platformInteger } from '@dsh-mobile/protocol';
-import { CONTROL_DELIVERY_SCHEMA, FIXED_DOMAIN_SCHEMA } from './platform-control-schema.ts';
+import { CONTROL_DELIVERY_SCHEMA, FIXED_DOMAIN_SCHEMA, HOST_ALIAS_SCHEMA, RESOURCE_SCHEMA } from './platform-control-schema.ts';
 import { AUTH_SCHEMA } from './platform-auth.ts';
 import { CONTROL_SCHEMA } from './platform-control.ts';
 import { PlatformHttpError, platformId, requirePlatform } from './platform-common.ts';
 import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
 import { inspectSqlite } from './sqlite-inspect.ts';
 
-const VERSION = 4;
+const VERSION = 6;
 const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
@@ -82,7 +82,9 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
       const outbox = new Set(db.prepare('PRAGMA table_info(platform_control_outbox)').all().map(row => row.name));
       const operations = db.prepare('PRAGMA table_info(platform_control_operations)').all();
       if (['parent_operation_id', 'queued_at', 'ack_at'].every(name => outbox.has(name))
-        && operations.some(row => row.name === 'delivery_tracking')) return 'ready';
+        && operations.some(row => row.name === 'delivery_tracking')
+        && (version < 5 || hasTables(db, ['platform_resource_empty_reports', 'platform_resource_registrations', 'platform_resource_grants', 'platform_resource_operations']))
+        && (version < 6 || db.prepare('PRAGMA table_info(platform_control_hosts)').all().some(row => row.name === 'display_alias'))) return 'ready';
     }
   }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
@@ -184,7 +186,7 @@ export class PlatformStore {
       if (checkSchema(db, APPLICATION_ID) === 'empty') {
         const now = Math.trunc(this.clock.wall());
         requirePlatform(platformInteger(now), 'auth/time-untrusted');
-        db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA + CONTROL_DELIVERY_SCHEMA);
+        db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA);
         db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
         db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
       }
@@ -193,7 +195,9 @@ export class PlatformStore {
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
       if (version === 1) db.exec(FIXED_DOMAIN_SCHEMA);
       if (version < 3) db.exec(PLATFORM_VERSION_SCHEMA);
-      if (version < 4) db.exec(CONTROL_DELIVERY_SCHEMA + `PRAGMA user_version=${VERSION};`);
+      if (version < 4) db.exec(CONTROL_DELIVERY_SCHEMA);
+      if (version < 5) db.exec(RESOURCE_SCHEMA);
+      if (version < 6) db.exec(HOST_ALIAS_SCHEMA + `PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);
       db.exec('COMMIT');

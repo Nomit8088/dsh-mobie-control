@@ -125,7 +125,13 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   const item = draft.headers.location;
   const detail = await get(item, admin);
   assert.match(detail.text, /type="file"/);
-  assert.match(detail.headers['content-security-policy'], /script-src 'nonce-[^']+'/);
+  const policy = detail.headers['content-security-policy'];
+  const styleBytes = detail.text.match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.ok(policy.includes(`style-src 'sha256-${createHash('sha256').update(styleBytes).digest('base64')}'`));
+  const scriptNonce = detail.text.match(/<script nonce="([^"]+)">/)[1];
+  assert.ok(policy.includes(`script-src 'nonce-${scriptNonce}'`));
+  assert.match(policy, /require-trusted-types-for 'script'/);
+  assert.match(detail.text, /<html lang="zh-CN">/);
   assert.equal((await post(`${item}/validate`, {}, admin)).status, 409);
   if (!apkSignature) {
     t.skip(`Android SDK apksigner is unavailable. ${sdkSetupHint}`);
@@ -167,7 +173,7 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   assert.equal((await download(fileUrl)).status, 404);
   assert.equal((await post(`${item}/validate`, {}, admin)).status, 303);
   elapsed = manifest.expiresAt - baseline + 1;
-  assert.match((await get(item, admin)).text, /Sign a fresh manifest for the same APK/);
+  assert.match((await get(item, admin)).text, /请为同一 APK 和下载文件名重新签署清单/);
   assert.equal((await upload('manifest', signManifest({ ...manifest, fileUrl: `${fileUrl}-other.apk`,
     expiresAt: baseline + elapsed + 60000 }))).status, 400);
   const renewed = signManifest({ ...manifest, issuedAt: baseline + elapsed, expiresAt: baseline + elapsed + 60000 });
@@ -179,7 +185,7 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   const published = await post('/console/releases/operations', publish, admin);
   assert.equal(published.status, 303, published.text);
   const originalResult = published.headers.location;
-  assert.match((await get(originalResult, admin)).text, /reconciled · Effective/);
+  assert.match((await get(originalResult, admin)).text, /已核对 · 已生效/);
   assert.deepEqual((await download(manifestPath)).bytes, renewed);
   assert.deepEqual((await download(fileUrl)).bytes, apk);
   const range = await download(fileUrl, { headers: { Range: 'bytes=1-3' } });
@@ -226,7 +232,7 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   ]);
   assert.deepEqual([withdrawn.status, nextPublished.status].sort(), [303, 409]);
   const winner = withdrawn.status === 303 ? { response: withdrawn, auth: resumed } : { response: nextPublished, auth: second };
-  assert.match((await get(winner.response.headers.location, winner.auth)).text, /reconciled · Effective/);
+  assert.match((await get(winner.response.headers.location, winner.auth)).text, /已核对 · 已生效/);
   assert.equal((await download(fileUrl)).status, 404);
   if (nextPublished.status === 303) {
     assert.deepEqual((await download(manifestPath)).bytes, nextManifest);

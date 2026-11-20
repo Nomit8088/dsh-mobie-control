@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isPlatformSessionId, platformCanonicalJson } from '@dsh-mobile/protocol';
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time, type ConsoleContext } from './platform-console.ts';
+import { PlatformResources, resourceIdCheck } from './platform-resources.ts';
+import { accountResources, resourceChanges, resourcePanel, resourceResult } from './platform-console-resources.ts';
 import { auditIdCheck, consoleAudit } from './platform-console-audit.ts';
 import { consoleDevices, consoleInstance, consoleInstances, consoleOperation, consoleOperations, consoleOverview, consolePhone,
   hostPath, link, list, operationPath as consoleOperationPath, personalAccess, phoneAuthorizations, phonePath, relatedAccountAccess, section, userPath } from './platform-console-control.ts';
@@ -27,6 +29,7 @@ const revision = (v: unknown): v is string => typeof v === 'string' && Number.is
 const positiveRevision = (v: unknown): v is string => revision(v) && v !== '0';
 const consolePages = new Set<string>([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
   CONSOLE_ROUTES.instances, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
+const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
 
 type BrowserLoginRow = { login_session_id: string; client_type: 'web' | 'app'; device_key_fingerprint: string | null;
@@ -41,6 +44,7 @@ export class PlatformWeb {
   private readonly store: PlatformStore;
   private readonly auth: PlatformAuth;
   private readonly control: PlatformControl;
+  private readonly resources: PlatformResources;
   private readonly versions: PlatformVersionInventory;
 
   constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions = new PlatformVersionInventory(store, control)) {
@@ -48,6 +52,7 @@ export class PlatformWeb {
     this.auth = auth;
     this.control = control;
     this.versions = versions;
+    this.resources = new PlatformResources(store, control);
   }
 
   private versionItems(query: PlatformVersionInventoryQuery = {}): PlatformVersionInventoryItem[] {
@@ -86,29 +91,33 @@ export class PlatformWeb {
       if (path === CONSOLE_ROUTES.me || (path === '/' && principal.account.role !== 'admin')) {
         const sessions = this.store.db.prepare(`SELECT login_session_id,client_type,device_key_fingerprint,created_at,last_active_at,
           access_expires_at,absolute_expires_at,revoked_at FROM platform_login_sessions WHERE account_id=? ORDER BY created_at DESC LIMIT 100`).all(accountId) as BrowserLoginRow[];
-        const logins = section('My login sessions', list(sessions.map(session => {
+        const logins = section('我的登录会话', list(sessions.map(session => {
           const current = session.login_session_id === principal.loginSessionId;
-          const status = session.revoked_at !== null ? 'Revoked' : now >= session.absolute_expires_at ? 'Expired'
-            : now >= session.access_expires_at ? 'Access expired' : 'Active';
-          return rows([['Session ID', code(session.login_session_id)], ['Client', `${session.client_type}${current ? ' · current browser' : ''}`],
-            ['Status', status], ['Opened', time(session.created_at)], ['Last activity', time(session.last_active_at)], ['Access expires', time(session.access_expires_at)],
-            ['Absolute expiry', time(session.absolute_expires_at)], ...(session.device_key_fingerprint ? [['Phone fingerprint', code(session.device_key_fingerprint)] as [string, string]] : [])]);
-        }), 'No login sessions.'));
+          const status = session.revoked_at !== null ? '已撤销' : now >= session.absolute_expires_at ? '已到期'
+            : now >= session.access_expires_at ? '访问已到期' : '有效';
+          return rows([['登录会话 ID', code(session.login_session_id)], ['客户端', `${session.client_type === 'web' ? '浏览器' : 'App'}${current ? ' · 当前浏览器' : ''}`],
+            ['状态', status], ['登录时间', time(session.created_at)], ['最近活动', time(session.last_active_at)], ['访问到期时间', time(session.access_expires_at)],
+            ['最终到期时间', time(session.absolute_expires_at)], ...(session.device_key_fingerprint ? [['手机指纹', code(session.device_key_fingerprint)] as [string, string]] : [])]);
+        }), '暂无登录会话。'));
         const instances = this.control.consoleHosts(accountId, now).map(view => ({ view, access: this.control.consoleHostAccess(accountId, view) }));
-        return consolePersonal(context, logins + personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)));
+        return consolePersonal(context, logins + personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)) + accountResources(accountId, this.resources.list(accountId),
+          new Map(instances.map(({ view }) => [view.host.hostId, view.displayName])), false));
       }
 
       requirePlatform(principal.account.role === 'admin', 'permission/denied');
-      const [, group, id] = consoleDetail.exec(path) ?? [];
+      const instance = instanceDetail.exec(path);
+      const [, group, id] = instance ? ['', 'instances', instance[1]] : consoleDetail.exec(path) ?? [];
       const operationViews = (attentionOnly = false) => this.control.consoleOperations(accountId, attentionOnly)
         .map(operation => this.control.consoleOperation(accountId, operation.operationId, now)!);
       if (path === CONSOLE_ROUTES.audit || group === 'audit') {
         requirePlatform(id === undefined || auditIdCheck(id), 'resource/not-found');
         return consoleAudit(context, this.store, id);
       }
-      if (path === CONSOLE_ROUTES.operations) return consoleOperations(context, operationViews());
+      if (path === CONSOLE_ROUTES.operations) return consoleOperations(context, operationViews(), resourceChanges(this.resources.operations(accountId), this.resources.list(accountId), this.auth.listAccounts(principal)));
       if (group === 'operations') {
         requirePlatform(operationIdCheck(id), 'resource/not-found');
+        const resourceOp = this.resources.operation(accountId, id);
+        if (resourceOp) return resourceResult(context, resourceOp);
         const operation = this.control.consoleOperation(accountId, id, now);
         requirePlatform(operation, 'resource/not-found');
         return consoleOperation(context, operation);
@@ -118,14 +127,33 @@ export class PlatformWeb {
       const hosts = this.control.consoleHosts(accountId, now, true);
       if (path === CONSOLE_ROUTES.instances) return consoleInstances(context, hosts);
       const phones = this.control.consolePhones(accountId, true);
-      if (path === '/' || path === CONSOLE_ROUTES.overview) return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems());
+      if (path === '/' || path === CONSOLE_ROUTES.overview) {
+        const resources = this.resources.list(accountId);
+        const offline = resources.filter(r => r.status === 'offline').map(r => `${link(`${hostPath(r.hostId)}/resources/${r.resourceId}`, r.displayName)} · 离线 · 最近上报 ${time(r.lastReportedAt)}`);
+        const attention = section('需要关注', list(offline, '暂无离线资源。'))
+          + section('最近资源访问变更', resourceChanges(this.resources.operations(accountId).slice(0, 3), resources, accounts()));
+        return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention);
+      }
       if (path === CONSOLE_ROUTES.devices) return consoleDevices(context, accounts(), hosts, phones, this.appVersions());
       if (group === 'instances') {
         const view = hosts.find(view => view.host.hostId === id);
         requirePlatform(view, 'resource/not-found');
         const report = this.versions.list({ product: 'bridge', hostId: view.host.hostId, limit: 1 }).items[0];
-        return consoleInstance(context, view, hosts, accounts(), phones, this.control.consoleHostAccess(accountId, view, true),
-          this.control.consoleMode(accountId, view.host.hostId), this.control.consoleInventory(accountId, view.host.hostId), report?.lastReportedAt ?? null);
+        const tab = instance?.[2] === 'members' ? 'members' : instance?.[2] === 'operations' ? 'operations' : instance?.[3] ? 'resources' : 'overview';
+        const access = this.control.consoleHostAccess(accountId, view, true);
+        let content = '';
+        if (tab === 'resources' || tab === 'operations') {
+          const resources = this.resources.list(accountId, { hostId: view.host.hostId });
+          const changes = this.resources.operations(accountId, { hostId: view.host.hostId });
+          const selected = resources.find(r => r.resourceId === instance?.[4]);
+          requirePlatform(!instance?.[4] || selected, 'resource/not-found');
+          content = tab === 'resources' ? resourcePanel(context, view.host.hostId, view.displayName, resources, changes, accounts(), access, selected, this.resources.emptyReportTime(accountId, view.host.hostId))
+            : section('资源访问变更', resourceChanges(changes, resources, accounts()));
+        }
+        const operations = tab === 'operations' ? operationViews().filter(v => v.deliveries.some(d => d.hostId === id)
+          || (v.operation && 'hostId' in v.operation.payload && v.operation.payload.hostId === id)) : [];
+        return consoleInstance(context, view, hosts, accounts(), phones, access, this.control.consoleMode(accountId, view.host.hostId),
+          this.control.consoleInventory(accountId, view.host.hostId), report?.lastReportedAt ?? null, tab, content, operations);
       }
       const instanceAccess = () => hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true) }));
       if (group === 'devices') {
@@ -140,7 +168,8 @@ export class PlatformWeb {
         const members = access.members.filter(member => member.accountId === account.accountId);
         return members.length ? [{ view, access: { members, grants: [] } }] : [];
       });
-      return consoleAccount(context, account, relatedAccountAccess(phones.filter(phone => phone.accountId === account.accountId), memberships));
+      return consoleAccount(context, account, relatedAccountAccess(phones.filter(phone => phone.accountId === account.accountId), memberships)
+        + accountResources(account.accountId, this.resources.list(accountId, { accountId: account.accountId }), new Map(hosts.map(v => [v.host.hostId, v.displayName])), true));
     });
   }
 
@@ -237,7 +266,7 @@ export class PlatformWeb {
         const fields = { token: textCheck, password: textCheck };
         const input = html && form ? exact(form, { csrf: textCheck, ...fields }) : exact(await jsonBody(req), fields);
         await this.auth.completeCredential(input.token, input.password, source, activation ? 'activate' : ['password-reset', 'local-recovery']);
-        if (html) htmlResponse(res, 200, consoleLogin(this.anonymousCsrf(req, res), activation ? 'Account activated.' : 'Password updated.'));
+        if (html) htmlResponse(res, 200, consoleLogin(this.anonymousCsrf(req, res), activation ? '账号已激活。' : '密码已更新。'));
         else jsonResponse(res, 200, { completed: true });
       }
       return true;
@@ -245,7 +274,7 @@ export class PlatformWeb {
     const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
     const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
     const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
-    const adminPage = consolePages.has(path) || consoleDetail.test(path);
+    const adminPage = consolePages.has(path) || consoleDetail.test(path) || instanceDetail.test(path);
     const known = adminPage || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
       || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
       || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || operationPath || sessionInventoryPath
@@ -291,6 +320,15 @@ export class PlatformWeb {
       return true;
     }
     const input = form ?? await jsonBody(req);
+    const detail = consoleDetail.exec(path);
+    if (form && detail?.[1] === 'instances') {
+      const hostId = detail[2];
+      requirePlatform(hostIdCheck(hostId));
+      const { alias } = exact(form, { csrf: textCheck, alias: textCheck });
+      this.control.setHostAlias(accountId, hostId, alias);
+      this.redirect(res, hostPath(hostId));
+      return true;
+    }
     if (form && path === CONSOLE_ROUTES.operations) {
       this.redirect(res, consoleOperationPath(exact(form, { csrf: textCheck, operationId: operationIdCheck }).operationId));
       return true;
@@ -330,6 +368,11 @@ export class PlatformWeb {
           const current = this.auth.webPrincipal(session, false);
           requirePlatform(current?.account.role === 'admin', 'permission/denied');
           const currentAccountId = current.account.accountId;
+          if (form?.type === 'resource.grant.set') {
+            const { operationId, target, accountId, resourceId, granted, expectedRevision } = exact(form, { csrf: textCheck, type: literal('resource.grant.set'),
+              operationId: operationIdCheck, target: hostIdCheck, resourceId: resourceIdCheck, accountId: accountCheck, granted: review, expectedRevision: revision });
+            return this.resources.setGrant(currentAccountId, { operationId, hostId: target, accountId, resourceId, granted: granted === 'yes', expectedRevision: Number(expectedRevision) });
+          }
           if ((input as { type?: unknown } | null)?.type === 'fixed-owner.claim') {
             const shared = { type: literal('fixed-owner.claim'), operationId: operationIdCheck, domainId: fingerprintCheck,
               consent: literal(wholeDomainConsent) };
@@ -348,13 +391,13 @@ export class PlatformWeb {
             ? this.auth.submitUserOperation(current, intent) : this.control.submit(currentAccountId, intent);
         });
         if (html) this.redirect(res, consoleOperationPath(operation.operationId));
-        else jsonResponse(res, ['pending_sync', 'applying', 'submitted', 'unknown'].includes(operation.status) ? 202 : 200, operation);
+        else jsonResponse(res, ['pending_sync', 'applying', 'submitted', 'unknown'].includes('status' in operation ? operation.status : operation.state) ? 202 : 200, operation);
       } catch (error) {
         if (!form || !(error instanceof PlatformHttpError) || !operationIdCheck(form.operationId) || error.status >= 500) throw error;
         const { operationId, target } = form;
         const host = hostIdCheck(target);
         const firstAssignment = form.type === 'session.owner.assign';
-        const reload = host ? `${hostPath(target)}${firstAssignment ? '#first-assignment' : ''}`
+        const reload = host ? `${hostPath(target)}${firstAssignment ? '#first-assignment' : form.type === 'resource.grant.set' && resourceIdCheck(form.resourceId) ? `/resources/${form.resourceId}` : ''}`
           : registrationCheck(target) ? phonePath(target) : accountCheck(target) ? userPath(target) : CONSOLE_ROUTES.overview;
         this.store.transaction(now => {
           const current = this.auth.webPrincipal(session, false);
@@ -362,17 +405,17 @@ export class PlatformWeb {
           this.store.audit(now, 'control.rejected', current.account.accountId, auditIdCheck(target) || registrationCheck(target) ? target : operationId,
             platformCanonicalJson({ operationId, reason: error.code }));
         });
-        const reason = error.code === 'revision/conflict' ? 'The instance, account, registration or inventory revision has changed. Open the current details, review the revisions and submit again.'
-          : error.code === 'account/last-admin' ? 'The last active administrator must remain active and retain the administrator role.'
-            : error.code === 'operation/conflict' ? 'This operation ID already identifies a different request. Check the original operation before making another change.'
-              : error.code === 'instance/mode-blocked' ? 'The current instance mode or its supported capabilities block this action.'
+        const reason = error.code === 'revision/conflict' ? '数据修订已变更。请打开当前详情，核对最新修订后重新提交。'
+          : error.code === 'account/last-admin' ? '必须保留至少一名有效管理员。'
+            : error.code === 'operation/conflict' ? '此操作与已有请求冲突。请先核对原操作和当前状态。'
+              : error.code === 'instance/mode-blocked' ? '当前实例模式或支持的能力限制了此操作。'
                 : form.type === 'instance.member.set' && error.code === 'permission/denied'
-                  ? 'Membership is blocked by the current account or instance state. In exclusive mode, switch to shared mode before enabling a second member, when supported.'
-                  : 'The request was rejected. Review the current details before submitting another change.';
-        htmlResponse(res, error.status, page('Control request rejected', `<p role="alert">${reason}</p>
-          ${rows([['Original operation ID', code(operationId)], ['Reason', code(error.code)]])}
-          <p>${link(reload, 'Open current details')} · ${link(`${CONSOLE_ROUTES.audit}/${operationId}`, 'Find audit events')}${error.code === 'operation/conflict'
-            ? ` · ${link(consoleOperationPath(operationId), 'Check the original operation ID')}` : ''}</p>`, context, CONSOLE_ROUTES.operations));
+                  ? '当前账号或实例状态限制了成员变更。独享实例需先切换到共享模式才能启用其他成员。'
+                  : '请求被拒绝。请核对当前详情后重新提交。';
+        htmlResponse(res, error.status, page('控制请求被拒绝', `<p role="alert">${reason}</p>
+          ${rows([['原操作 ID', code(operationId)], ['原因', code(error.code)]])}
+          <p>${link(reload, '查看当前详情')} · ${link(`${CONSOLE_ROUTES.audit}/${operationId}`, '查看审计事件')}${error.code === 'operation/conflict'
+            ? ` · ${link(consoleOperationPath(operationId), '查询原操作 ID')}` : ''}</p>`, context, CONSOLE_ROUTES.operations));
       }
       return true;
     } else return false;

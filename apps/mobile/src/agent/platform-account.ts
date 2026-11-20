@@ -614,9 +614,17 @@ export class PlatformAccountClient {
         const parsedTrust = parsePlatformTrustState(safeJson(rawTrust));
         if (parsedTrust !== null) this.trust = parsedTrust;
       }
+      // A replaced platform authority ships a new issuer id, but the durable store is keyed per
+      // install rather than per authority: anchors (and the signed-time high-water) of the PREVIOUS
+      // authority must never be adopted for this one. They cannot verify its signatures, and their
+      // clock high-water could permanently reject a new authority whose clock is lower. Discard them
+      // and let the next syncTime bootstrap fresh anchors through TOFU (which still verifies the
+      // keyset signature and pins the configured platform id).
+      const foreignTrust = this.trustBelongsToOtherPlatform();
+      if (foreignTrust) await this.discardForeignTrust();
 
       const rawTime = await this.store.get(PLATFORM_TIME_STORAGE_KEY);
-      if (rawTime !== null) this.restoreTimeState(safeJson(rawTime));
+      if (rawTime !== null && !foreignTrust) this.restoreTimeState(safeJson(rawTime));
 
       this.transport.setGeneration(this.generation);
       void this.reportInstalledVersion();
@@ -740,6 +748,40 @@ export class PlatformAccountClient {
       return ok(undefined);
     } catch {
       return fail("storage", true);
+    }
+  }
+
+  /**
+   * True when the loaded trust anchors belong to a DIFFERENT platform authority than the one this
+   * install is configured for (a rebuilt / replaced platform instance). Trust is bound to one issuer
+   * id: another authority's keyset can never verify this authority's signed objects.
+   */
+  private trustBelongsToOtherPlatform(): boolean {
+    return this.trust !== null && this.expectedPlatformId !== null && this.trust.keyset.issuer !== this.expectedPlatformId;
+  }
+
+  /**
+   * Drops trust anchors + signed-time state left behind by a replaced platform authority. Deletion is
+   * best effort: the in-memory state is already reset and the next bootstrap re-persists verified
+   * anchors; a failed delete only makes a later boot repeat this check instead of trusting foreign
+   * anchors.
+   */
+  private async discardForeignTrust(): Promise<void> {
+    this.trust = null;
+    this.timeAnchor = null;
+    this.lastTrustedNow = 0;
+    this.timeNowFloor = 0;
+    this.consumedTimeChallenges = [];
+    this.timeFutureSchema = false;
+    try {
+      await this.store.delete(PLATFORM_TRUST_STORAGE_KEY);
+    } catch {
+      // Best effort; the in-memory reset above already prevents using the foreign anchors.
+    }
+    try {
+      await this.store.delete(PLATFORM_TIME_STORAGE_KEY);
+    } catch {
+      // Best effort; the reset state cannot be resurrected within this boot.
     }
   }
 

@@ -6,6 +6,7 @@ import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { LeasePermissionError, PlatformHttpError } from './platform-common.ts';
 import { PlatformControl } from './platform-control.ts';
+import { code, page } from './platform-console.ts';
 import type { PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import { header, htmlResponse, jsonResponse, originCheck, safeHeaders } from './platform-http-wire.ts';
 import { PlatformSigning } from './platform-signing.ts';
@@ -96,7 +97,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
             ? { reason: failure.reason } : {};
           jsonResponse(res, failure.status, { error: failure.code, ...detail });
         }
-        else htmlResponse(res, failure.status, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Request failed</title><main><h1>Request failed</h1><p>${failure.code}</p><p><a href="/">Back to console</a></p></main></html>`);
+        else htmlResponse(res, failure.status, page('请求未完成', `<p>${code(failure.code)}</p><p><a href="/">返回管理台</a></p>`));
       });
     });
     listener.maxConnections = 256;

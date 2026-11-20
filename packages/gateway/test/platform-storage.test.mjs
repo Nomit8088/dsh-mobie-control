@@ -112,7 +112,7 @@ function failure(result, error) {
   assert.equal(result.stdout, '');
 }
 
-const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=5;';
+const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=7;';
 const distributionFuture = `CREATE TABLE gateway_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   INSERT INTO gateway_meta VALUES ('distribution_schema', '2');`;
 
@@ -157,7 +157,9 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
   store.close();
   // Reconstruct a version 1 authority: the pre-fixed-domain schema plus its user_version marker.
   withSqlite(f.options.dbPath, db => {
-    db.exec(`DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
+    db.exec(`ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
+    DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations; DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
+      DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
       DROP TABLE platform_fixed_claims; DROP TABLE platform_fixed_hosts;
       DROP INDEX platform_control_parent_deliveries;
       ALTER TABLE platform_control_outbox DROP COLUMN parent_operation_id;
@@ -173,7 +175,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       tables: db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
         AND (name LIKE 'platform_fixed_%' OR name LIKE 'platform_%_versions') ORDER BY name`).all().map(row => row.name),
-    })), { version: 4, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
+    })), { version: 6, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
   } finally { reopened.close(); }
 });
 

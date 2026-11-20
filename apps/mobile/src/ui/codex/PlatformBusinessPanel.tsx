@@ -1,4 +1,4 @@
-import { CAP_PLATFORM_SESSION_ACCESS, type QuestionItem } from "@dsh-mobile/protocol";
+import { CAP_PLATFORM_SESSION_ACCESS, CAP_WORKSPACE_LIST, type QuestionItem } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { randomUUID } from "expo-crypto";
@@ -10,7 +10,7 @@ import { encodeBase64, previewMode, shouldStartPreviewNavigation } from "../../p
 import { buildViewerDocument } from "../../preview/viewer/document.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
-import type { PlatformBusinessState, PlatformBusinessStore } from "../../store/platform-business.ts";
+import { visiblePlatformSessions, type PlatformBusinessState, type PlatformBusinessStore } from "../../store/platform-business.ts";
 import { pendingCardFromQuestion } from "../../store/logic.ts";
 import { PendingCardView } from "../components/PendingCardView.tsx";
 import { text } from "./Primitives.tsx";
@@ -69,36 +69,61 @@ function ConnectedPanel({ business, state }: { business: PlatformBusinessStore; 
   const colors = useCodexColors();
   const current = () => business.getSnapshot().active === state.active;
   const { busy, notice, run } = useAction(current);
+  const [draft, setDraft] = useState<{ workspaceId: string | null; text: string; submitted: boolean } | null>(null);
+  const visible = visiblePlatformSessions(state);
+  const canOpen = state.caps.includes("session/history") || state.caps.includes("session/subscribe");
+  const canDraft = canOpen && state.caps.includes("session/list") && state.caps.includes("session/send");
+  const refresh = async () => {
+    await business.loadCapabilities();
+    if (current()) await business.listSessions();
+    if (current()) await Promise.all([business.refreshPending(), business.subscribeNotifications()]);
+  };
   const initialized = useRef(false);
   useEffect(() => {
     if (initialized.current) return;
     initialized.current = true;
-    run(async () => {
-      await business.listSessions();
-      if (!current()) return;
-      await business.loadCapabilities();
-      if (!current()) return;
-      await Promise.all([business.refreshPending(), business.subscribeNotifications()]);
-    });
+    run(refresh);
   }, [business]);
 
   const muted = text(metrics.font.small, { color: colors.textSecondary });
   return <View style={{ gap: metrics.space.sm }}>
     <Text accessibilityLiveRegion="polite" style={muted}>{state.mode === "shared" ? "共享实例已连接" : "独享实例已连接"}</Text>
-    <Button label="刷新平台会话" disabled={busy} onPress={() => run(async () => {
-      await business.listSessions();
-      if (current()) await business.refreshPending();
-    })} />
-    {state.canCreate && <Button label="创建平台会话" disabled={busy} onPress={() => run(async () => {
-      const sessionId = await business.createSession();
-      if (!current()) return;
-      await business.listSessions();
-      if (current()) await business.openHistory(sessionId);
-      return "会话已创建";
-    }, "未能确认创建结果。请先刷新会话，避免重复创建。")} />}
-    {state.sessions?.length === 0 && <Text style={muted}>没有可用会话</Text>}
-    {state.sessions?.map(({ sessionId, title }) => <Button key={sessionId} label={title || sessionId} disabled={state.sessionId === sessionId}
+    <Button label="刷新平台会话" disabled={busy} onPress={() => run(refresh)} />
+    {state.workspaces && <>
+      <Text style={muted}>工作区（只读） · {state.workspaces.length} 个</Text>
+      <Button label="全部会话" disabled={busy || state.workspaceId === null} onPress={() => { setDraft(null); business.selectWorkspace(null); }} />
+      {state.workspaces.map(({ workspaceId, title, sessionCount }) => <Button key={workspaceId}
+        label={`${title || workspaceId} · ${sessionCount} 个可见会话`} disabled={busy || state.workspaceId === workspaceId}
+        onPress={() => { setDraft(null); business.selectWorkspace(workspaceId); }} />)}
+    </>}
+    {state.canCreate && (!state.caps.includes(CAP_WORKSPACE_LIST) || state.workspaces !== null) && (draft && draft.workspaceId === state.workspaceId && canDraft ? <>
+      <TextInput accessibilityLabel="平台新会话首条消息" placeholder="输入首条消息" placeholderTextColor={colors.textTertiary}
+        multiline maxLength={4000} editable={!busy && !draft.submitted} value={draft.text}
+        onChangeText={(value) => setDraft({ ...draft, text: value })} style={{ color: colors.text }} />
+      <Button label="创建并发送" disabled={busy || draft.submitted || !draft.text.trim()} onPress={() => run(async () => {
+        setDraft({ ...draft, submitted: true });
+        await business.sendFirstMessage(draft.text);
+        if (current()) setDraft(null);
+        return "首条消息已加入发送队列";
+      }, "首条消息未确认。请刷新并核对会话与消息，再决定是否重试。")} />
+      <Button label="关闭草稿" disabled={busy} onPress={() => setDraft(null)} />
+    </> : <Button label={state.workspaceId === null && state.workspaces ? "新建未分组会话" : "新建平台会话"} disabled={busy} onPress={() => {
+      if (canDraft) {
+        business.closeSelection();
+        setDraft({ workspaceId: state.workspaceId, text: "", submitted: false });
+        return;
+      }
+      run(async () => {
+        const sessionId = await business.createSession();
+        if (current()) await business.listSessions();
+        if (current() && canOpen && visiblePlatformSessions(business.getSnapshot())?.some((row) => row.sessionId === sessionId)) await business.openHistory(sessionId);
+        return "会话已创建";
+      }, "未能确认创建结果。请先刷新会话，避免重复创建。");
+    }} />)}
+    {visible?.length === 0 && <Text style={muted}>没有可用会话</Text>}
+    {visible?.map(({ sessionId, title }) => <Button key={sessionId} label={title || sessionId} disabled={busy || !canOpen || state.sessionId === sessionId}
       onPress={() => {
+        setDraft(null);
         void business.openHistory(sessionId).catch(() => { /* Selection panel can refresh a failed load. */ });
       }} />)}
     {state.sessionId !== null && <SelectedSession key={state.sessionId} business={business} state={state} sessionId={state.sessionId} />}
@@ -167,13 +192,13 @@ function SelectedSession({ business, state, sessionId }: { business: PlatformBus
       {messages.map(({ kind, text: value, truncated, seq }) => <Text selectable key={`${seq}:${kind}`} style={muted}>
         {kind === "user" ? "你" : "助手"} · {value}{truncated ? "（已截断）" : ""}
       </Text>)}
-      <TextInput accessibilityLabel="平台会话消息" placeholder="输入消息" placeholderTextColor={colors.textTertiary}
+      {state.caps.includes("session/send") && <><TextInput accessibilityLabel="平台会话消息" placeholder="输入消息" placeholderTextColor={colors.textTertiary}
         editable={!busy} multiline maxLength={4000} value={draft} onChangeText={setDraft} style={input} />
       <Button label="发送到平台会话" disabled={busy || draft.trim().length === 0} onPress={() => run(async () => {
         await business.sendMessage(draft);
         setDraft("");
         return "消息已加入发送队列";
-      }, "未收到发送确认。请先刷新会话，确认后再发送。")} />
+      }, "未收到发送确认。请先刷新会话，确认后再发送。")} /></>}
     </>}
     {state.caps.includes("session/stop") && <Button label="停止当前会话运行" disabled={busy} onPress={() => run(async () => {
       await business.stopSession();

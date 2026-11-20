@@ -52,7 +52,10 @@ test('v2 migration keeps registered hosts and phones with honest never-reported 
   const control = new PlatformControl(fixture.store);
   const host = control.registerHost(hostInput);
   const { registrationId } = control.registerPhone(accountId, { deviceId, publicKey: Buffer.alloc(32, 4).toString('base64url') });
-  fixture.store.db.exec(`DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
+  fixture.store.db.exec(`ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
+    DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations;
+    DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
+    DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
     DROP INDEX platform_control_parent_deliveries;
     ALTER TABLE platform_control_outbox DROP COLUMN parent_operation_id;
     ALTER TABLE platform_control_outbox DROP COLUMN queued_at;
@@ -61,7 +64,7 @@ test('v2 migration keeps registered hosts and phones with honest never-reported 
     PRAGMA user_version=2;`);
   fixture.reopen();
   const { store } = fixture;
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 6);
   const inventory = new PlatformVersionInventory(store, new PlatformControl(store));
   assert.deepEqual(inventory.list({ hostId }).items.map(({ product, version, lastReportedAt, status }) =>
     [product, version, lastReportedAt, status]), [['bridge', null, null, 'never'], ['dsh', null, null, 'never']]);

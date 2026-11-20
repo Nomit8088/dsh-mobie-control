@@ -12,7 +12,7 @@ import type { PinnedSocket } from "../contracts/transport.ts";
 
 /** Shared business envelopes on an already accepted v3 connection. No dial or retry. */
 type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update" | "approval/respond" | "question/respond";
-type ReadMethod = "host/info" | "session/list" | "session/history" | "session/subscribe" | "session/unsubscribe" | "pending/list" | "notification/subscribe"
+type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/history" | "session/subscribe" | "session/unsubscribe" | "pending/list" | "notification/subscribe"
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
   | "attachment/begin" | "attachment/chunk" | "attachment/commit" | "attachment/abort";
 type PlatformArgs = Pick<MethodArgsMap, ReadMethod> & {

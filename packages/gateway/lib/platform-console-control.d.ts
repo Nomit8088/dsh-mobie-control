@@ -9,11 +9,12 @@ export declare const operationPath: (id: string) => string;
 export declare function section(title: string, body: string): string;
 export declare function list(items: string[], empty: string): string;
 export declare function link(path: string, label: string): string;
-export declare function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[]): string;
+export declare function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[], resourceAttention?: string): string;
 export declare function consoleDevices(context: ConsoleContext, accounts: readonly PlatformAccount[], hosts: ConsoleHost[], phones: ConsolePhone[], appVersions: ReadonlyMap<string, PlatformVersionInventoryItem>): string;
 export declare function consolePhone(context: ConsoleContext, phone: ConsolePhone, peers: ConsolePhone[], accounts: readonly PlatformAccount[], instances: string, report: PlatformVersionInventoryItem | undefined): string;
 export declare function consoleInstances(context: ConsoleContext, hosts: ConsoleHost[]): string;
-export declare function consoleInstance(context: ConsoleContext, view: ConsoleHost, peers: ConsoleHost[], accounts: readonly PlatformAccount[], phones: ConsolePhone[], access: ConsoleHostAccess, mode: ReturnType<PlatformControl['consoleMode']>, inventory: ConsoleInventory, versionReportAt: number | null): string;
+export type InstanceTab = 'overview' | 'members' | 'resources' | 'operations';
+export declare function consoleInstance(context: ConsoleContext, view: ConsoleHost, peers: ConsoleHost[], accounts: readonly PlatformAccount[], phones: ConsolePhone[], access: ConsoleHostAccess, mode: ReturnType<PlatformControl['consoleMode']>, inventory: ConsoleInventory, versionReportAt: number | null, tab?: InstanceTab, resourceContent?: string, operations?: ConsoleOperation[]): string;
 export declare function relatedAccountAccess(phones: ConsolePhone[], instances: {
     view: ConsoleHost;
     access: ConsoleHostAccess;
@@ -26,5 +27,5 @@ export declare function personalAccess(accountId: string, phones: ConsolePhone[]
     view: ConsoleHost;
     access: ConsoleHostAccess;
 }[], appVersions: ReadonlyMap<string, PlatformVersionInventoryItem>): string;
-export declare function consoleOperations(context: ConsoleContext, views: ConsoleOperation[]): string;
+export declare function consoleOperations(context: ConsoleContext, views: ConsoleOperation[], resources?: string): string;
 export declare function consoleOperation(context: ConsoleContext, view: ConsoleOperation): string;

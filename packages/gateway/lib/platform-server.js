@@ -5,6 +5,7 @@ import { PlatformApi } from "./platform-api.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { LeasePermissionError, PlatformHttpError } from "./platform-common.js";
 import { PlatformControl } from "./platform-control.js";
+import { code, page } from "./platform-console.js";
 import { header, htmlResponse, jsonResponse, originCheck, safeHeaders } from "./platform-http-wire.js";
 import { PlatformSigning } from "./platform-signing.js";
 import { PlatformStore } from "./platform-store.js";
@@ -93,7 +94,7 @@ export async function startPlatform(options) {
                     jsonResponse(res, failure.status, { error: failure.code, ...detail });
                 }
                 else
-                    htmlResponse(res, failure.status, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Request failed</title><main><h1>Request failed</h1><p>${failure.code}</p><p><a href="/">Back to console</a></p></main></html>`);
+                    htmlResponse(res, failure.status, page('请求未完成', `<p>${code(failure.code)}</p><p><a href="/">返回管理台</a></p>`));
             });
         });
         listener.maxConnections = 256;

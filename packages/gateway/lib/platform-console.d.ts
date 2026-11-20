@@ -26,7 +26,8 @@ export type ConsoleContext = {
 };
 type CredentialPage = 'activate' | 'reset' | 'password-reset' | 'local-recovery';
 export declare function escape(value: string | number): string;
-export declare function page(title: string, content: string, context?: ConsoleContext, current?: string): string;
+export declare function page(title: string, content: string, context?: ConsoleContext, current?: string, script?: string): string;
+export declare function consoleTable(title: string, headings: string[], records: string[][], empty?: string): string;
 export declare function form(action: string, csrf: string, fields: string, submit: string, options?: {
     idempotent?: boolean;
 }): string;

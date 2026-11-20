@@ -20,7 +20,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { parsePlatformCanonicalWire, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
-import { PlatformBusinessStore } from "../src/store/platform-business.ts";
+import { PlatformBusinessStore, visiblePlatformSessions } from "../src/store/platform-business.ts";
 import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform-authority.ts";
 import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
 import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/platform-trust.ts";
@@ -117,7 +117,7 @@ function fixture(options = {}) {
     tlsSpkiSha256B64: pinBytes.toString("base64"),
     hostPublicKey: host.b64, hostKeyFingerprint: host.fingerprint, expiresAt: now + 2 * DAY,
   };
-  return { newHandshake, trust, leaseEnvelope, leasePayload, verifiedBinding, bindingId, accountId, registrationId,
+  return { newHandshake, trust, leaseEnvelope, leasePayload, verifiedBinding, pinBytes, bindingId, accountId, registrationId,
     deviceId, deviceFingerprint: device.fingerprint, devicePublicKey: device.b64,
     loginSessionId, devicePair: device.pair, now };
 }
@@ -172,6 +172,9 @@ function fakeTransport(f, rpcHandler = async () => { throw new Error("unexpected
     sockets,
     async request() { throw new Error("the business store must not use HTTPS requests"); },
     openSocket(url, spki, handlers) {
+      // Mirrors the real native pinned transport: PinnedTransport.validatePin rejects anything that
+      // is not exactly 43 base64url characters (sha256 of the TLS SPKI) before it dials.
+      assert.match(spki, /^[A-Za-z0-9_-]{43}$/, "native pinned transport requires a 43-character base64url SPKI pin");
       opened.push({ url, spki });
       const handshake = f.newHandshake();
       const state = { closed: false, sent: [], push: (frame) => handlers.onText(JSON.stringify(frame)) };
@@ -243,7 +246,10 @@ test("business store accepts only after the real mobile/v3 handshake + durable s
   assert.deepEqual(account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
   assert.equal(transport.opened.length, 1);
   assert.equal(transport.opened[0].url, SOCKET_URL);
-  assert.equal(transport.opened[0].spki, f.verifiedBinding.tlsSpkiSha256B64);
+  // The platform binding carries the pin in standard padded base64, while the pinned transport takes
+  // unpadded base64url (native PinnedTransport.validatePin).
+  assert.match(f.verifiedBinding.tlsSpkiSha256B64, /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/);
+  assert.equal(transport.opened[0].spki, Buffer.from(f.pinBytes).toString("base64url"));
   // The offer + hello went out as canonical wire frames and only the accepted connection is live.
   assert.equal(transport.sockets[0].sent.length, 2);
   assert.deepEqual(JSON.parse(transport.sockets[0].sent[0]).t, "platform/offer");
@@ -259,6 +265,20 @@ test("business store accepts only after the real mobile/v3 handshake + durable s
   store.disconnect();
   assert.equal(store.getSnapshot().active, null);
   assert.equal(transport.sockets[0].closed, true);
+});
+
+test("business store normalizes the platform TLS SPKI pin to the native base64url form", async () => {
+  const f = fixture();
+  const { store, transport } = makeStore(f);
+  const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const spki = transport.opened[0].spki;
+  // The binding wire form is standard padded base64; the native pinned transport needs 43 base64url chars.
+  assert.match(f.verifiedBinding.tlsSpkiSha256B64, /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/);
+  assert.match(spki, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(spki, Buffer.from(f.pinBytes).toString("base64url"));
+  assert.notEqual(f.verifiedBinding.tlsSpkiSha256B64, spki, "the store must not pass the wire base64 form through");
+  store.disconnect();
 });
 
 test("business store refuses an untrusted clock before it activates or opens a socket", async () => {
@@ -333,10 +353,98 @@ async function connectShared(t, f, options) {
   const connected = await result.store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.deepEqual(connected, { ok: true }, result.transport.sockets[0]?.error);
   assert.equal(result.store.getSnapshot().mode, "shared");
-  await result.store.listSessions();
   await result.store.loadCapabilities();
+  await result.store.listSessions();
   return result;
 }
+
+test("signed-in workspace selector includes empty workspaces and first-send creates there once", async (t) => {
+  const f = fixture({ shared: true });
+  const requests = [];
+  const items = [{ sessionId: "one", workspaceId: "used" }, { sessionId: "unassigned" }];
+  const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
+    requests.push({ method, args });
+    switch (method) {
+      case "host/info": return ok({ caps: ["workspace/list", "session/list", "session/history", "session/create", "session/send"] });
+      case "workspace/list": return ok({ items: [
+        { workspaceId: "used", title: "One", sessionCount: 1 },
+        { workspaceId: "empty", title: "Two", sessionCount: items.filter((row) => row.workspaceId === "empty").length },
+      ] });
+      case "session/list": return ok({ items });
+      case "session/create": items.push({ sessionId: "new", workspaceId: args.workspaceId }); return ok({ sessionId: "new" });
+      case "session/history": return ok(HISTORY);
+      case "session/send": return ok({ accepted: true });
+    }
+  } });
+  assert.equal(store.getSnapshot().workspaces[1].sessionCount, 0);
+  store.selectWorkspace("used");
+  assert.deepEqual(visiblePlatformSessions(store.getSnapshot()).map((row) => row.sessionId), ["one"]);
+  await store.openHistory("one");
+  store.selectWorkspace("empty");
+  assert.equal(store.getSnapshot().sessionId, null);
+  assert.deepEqual(visiblePlatformSessions(store.getSnapshot()), []);
+  assert.throws(() => store.selectWorkspace("missing"), { code: "permission/denied" });
+  await assert.rejects(store.sendFirstMessage("  "), { code: "permission/denied" });
+  assert.deepEqual(requests.filter(({ args }) => args.operationId), []);
+  await store.sendFirstMessage(" hello ");
+  const writes = requests.filter(({ args }) => args.operationId);
+  assert.deepEqual(writes.map((r) => r.method), ["session/create", "session/send"]);
+  assert.deepEqual(writes[0].args, { workspaceId: "empty", operationId: writes[0].args.operationId });
+  assert.equal(writes[1].args.sessionId, "new");
+  assert.deepEqual(writes[1].args.content, [{ type: "text", text: "hello" }]);
+  assert.equal(store.getSnapshot().sessionId, "new");
+  assert.equal(store.getSnapshot().workspaces[1].sessionCount, 1);
+  store.selectWorkspace(null);
+  assert.equal(visiblePlatformSessions(store.getSnapshot()).length, 3);
+  store.disconnect();
+  assert.equal(store.getSnapshot().workspaces, null);
+  await assert.rejects(store.sendFirstMessage("offline"), { code: "authority/unavailable" });
+});
+
+test("changing workspace while creation is in flight prevents the first message from sending", async (t) => {
+  const creating = Promise.withResolvers();
+  const created = Promise.withResolvers();
+  const methods = [];
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method }) => {
+    methods.push(method);
+    switch (method) {
+      case "host/info": return ok({ caps: ["workspace/list", "session/list", "session/history", "session/create", "session/send"] });
+      case "workspace/list": return ok({ items: [{ workspaceId: "A", title: "A", sessionCount: 0 }] });
+      case "session/list": return ok({ items: [] });
+      case "session/create": creating.resolve(); return created.promise;
+    }
+  } });
+  store.selectWorkspace("A");
+  const stopped = assert.rejects(store.sendFirstMessage("scoped text"), { code: "resource/not-found" });
+  await creating.promise;
+  store.selectWorkspace(null);
+  created.resolve(ok({ sessionId: "new" }));
+  await stopped;
+  assert.equal(methods.includes("session/send"), false);
+  assert.equal(store.getSnapshot().sessionId, null);
+});
+
+test("flat hosts keep ungrouped creation and send no unavailable workspace or message requests", async (t) => {
+  const calls = [];
+  let caps = ["session/list", "session/create"];
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    calls.push({ method, args });
+    if (method === "host/info") return ok({ caps });
+    if (method === "session/create") return ok({ sessionId: "ungrouped" });
+    return ok({ items: [] });
+  } });
+  assert.equal(store.getSnapshot().workspaces, null);
+  assert.throws(() => store.selectWorkspace("workspace"), { code: "permission/denied" });
+  await assert.rejects(store.sendFirstMessage("text"), { code: "permission/denied" });
+  assert.equal(await store.createSession(), "ungrouped");
+  assert.equal(calls.at(-1).args.allowUngrouped, true);
+  caps = [];
+  await store.loadCapabilities();
+  await store.listSessions();
+  assert.equal(store.getSnapshot().canCreate, false);
+  await assert.rejects(store.createSession(), { code: "permission/denied" });
+  assert.deepEqual(calls.map(({ method }) => method), ["host/info", "session/list", "session/create", "host/info"]);
+});
 
 test("shared owner uses revision and a canonical original operation ID for sharing, create and fork", async (t) => {
   const f = fixture({ shared: true });
@@ -347,7 +455,7 @@ test("shared owner uses revision and a canonical original operation ID for shari
   const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
     requests.push({ method, args });
     switch (method) {
-      case "host/info": return ok({ caps: ["session/access/v1"] });
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/access/v1", "session/create", "session/fork"] });
       case "session/list": return ok({ items: [{ sessionId: "S" }] });
       case "session/history": return ok(HISTORY);
       case "session/access/get": return ok(view);
@@ -395,7 +503,7 @@ test("recipient revoke gates live and replay notifications, pending, and late fi
   const both = [{ sessionId: "S" }, { sessionId: "T" }];
   const { store, transport } = await connectShared(t, f, { notifications, rpc: ({ method, args }) => {
     switch (method) {
-      case "host/info": return ok({ caps: ["session/access/v1", "file", "pending/list", "notification/subscribe"] });
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/access/v1", "file", "pending/list", "notification/subscribe"] });
       case "session/list": return ok({ items: both });
       case "session/history": return ok(HISTORY);
       case "session/access/get": return ok({ sessionId: args.sessionId, ownerAccountId: owner, sharedWith: [f.accountId], accessRevision: 3, canManageSharing: false });
@@ -447,7 +555,7 @@ test("regrant on the same store cannot publish a history response from the retir
   const oldHistory = { records: [], hasMore: true };
   const { store, transport } = await connectShared(t, f, { rpc: (frame) => {
     switch (frame.method) {
-      case "host/info": return ok({ caps: ["session/access/v1"] });
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/access/v1"] });
       case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
       case "session/history":
         if (frame.args.sessionId !== "S" || transport.sockets.length > 1) return ok(HISTORY);
@@ -472,6 +580,7 @@ test("regrant on the same store cannot publish a history response from the retir
   store.disconnect();
   assert.deepEqual(await store.connect({ hostId: HOST_ID, registrationId: f.registrationId }), { ok: true });
   assert.notEqual(store.getSnapshot().active.connectionGeneration, oldActive.connectionGeneration);
+  await store.loadCapabilities();
   await store.listSessions();
   await store.openHistory("S");
   oldSocket.push({ t: "res", id: oldRequest, ...ok(oldHistory) });
@@ -490,7 +599,7 @@ test("live questions and closure take precedence over pending reconciliation and
   let finishList;
   const { store, transport } = await connectShared(t, f, { rpc: ({ method, args }) => {
     switch (method) {
-      case "host/info": return ok({ caps: ["pending/list", "question"] });
+      case "host/info": return ok({ caps: ["session/list", "session/history", "pending/list", "question"] });
       case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
       case "session/history": return ok(HISTORY);
       case "pending/list": return new Promise((resolve) => { finishList = resolve; });
@@ -529,7 +638,7 @@ test("same account reconnect carries a notification checkpoint and silently reco
   };
   const { store } = await connectShared(t, f, { notifications, rpc: ({ method, args }) => {
     switch (method) {
-      case "host/info": return ok({ caps: ["notification/subscribe"] });
+      case "host/info": return ok({ caps: ["session/list", "session/history", "notification/subscribe"] });
       case "session/list": return ok({ items: disconnected ? [{ sessionId: "T" }] : [{ sessionId: "S" }, { sessionId: "T" }] });
       case "notification/subscribe":
         calls.push(args);
@@ -560,7 +669,7 @@ test("cold notification opens only after the real handshake and matching shared 
   const create = () => {
     const instance = makeStore(f, { accountOptions: { initialScope: scope }, rpc: ({ method, args }) => {
       switch (method) {
-        case "host/info": return ok({ caps: ["session/access/v1"] });
+        case "host/info": return ok({ caps: ["session/list", "session/history", "session/access/v1"] });
         case "session/list": return ok({ items: allowed ? [{ sessionId: "S" }] : [] });
         case "session/access/get": return ok({ sessionId: args.sessionId, ownerAccountId: alternateOwner, sharedWith: [f.accountId], accessRevision: revision, canManageSharing: false });
         case "session/history": reads++; return ok(HISTORY);
@@ -601,7 +710,7 @@ test("ordinary session follow and full file/PDF reads keep exact session and ver
   const { store, transport } = await connectShared(t, f, { rpc: ({ method, args }) => {
     requests.push({ method, args });
     switch (method) {
-      case "host/info": return ok({ caps: ["session/subscribe", "file", "file/preview"] });
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/subscribe", "file", "file/preview"] });
       case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
       case "session/subscribe": return ok({ subId: `sub-${args.sessionId}`, snapshot: { ...HISTORY, cursor: 1, projections: {} } });
       case "session/unsubscribe": return ok({});

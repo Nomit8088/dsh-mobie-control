@@ -5,6 +5,7 @@ import {
   base64Decode,
   base64Encode,
   CAP_PLATFORM_SESSION_ACCESS,
+  CAP_WORKSPACE_LIST,
   DEFAULT_LIMITS,
   checkPlatformTime,
   isPlatformShareTargetList,
@@ -61,10 +62,23 @@ export type VerifiedPlatformBinding = Readonly<PlatformBusinessBinding>;
 export interface PlatformBusinessSession {
   readonly sessionId: string;
   readonly title?: string;
+  readonly workspaceId?: string;
+}
+
+interface PlatformWorkspace {
+  readonly workspaceId: string;
+  readonly title: string;
+  readonly sessionCount: number;
+}
+
+export function visiblePlatformSessions(state: PlatformBusinessState) {
+  return state.workspaceId === null ? state.sessions : state.sessions?.filter((row) => row.workspaceId === state.workspaceId) ?? null;
 }
 
 export interface PlatformBusinessState {
   readonly active: (PlatformScope & PlatformRuntimeFence) | null;
+  readonly workspaces: readonly PlatformWorkspace[] | null;
+  readonly workspaceId: string | null;
   readonly sessions: readonly PlatformBusinessSession[] | null;
   readonly sessionId: string | null;
   readonly history: SessionPage | null;
@@ -123,7 +137,7 @@ function isSessionRecord(value: unknown): value is SessionRecord {
   return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq) && Number.isSafeInteger(event.time);
 }
 const emptyState: PlatformBusinessState = {
-  ...emptySelection, active: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [],
+  ...emptySelection, active: null, workspaces: null, workspaceId: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [],
 };
 const unavailable = () => new PlatformBusinessRpcError("authority/unavailable");
 const lostSession = () => new PlatformBusinessRpcError("resource/not-found");
@@ -175,7 +189,11 @@ function validateBinding(value: VerifiedPlatformBinding, subject: PlatformBindin
   if (value.bindingId !== platformBindingIdFromDigest(toHex(sha256(utf8(platformBindingIdInput(subject)))))) {
     throw unavailable();
   }
-  return { ...subject, bindingId: value.bindingId, socketUrl: url.href, tlsSpkiSha256B64: value.tlsSpkiSha256B64,
+  // The platform binding carries the SPKI pin in the standard padded base64 wire form, while the
+  // pinned transport (native PinnedTransport.validatePin) takes base64url without padding. Normalize
+  // once here: passing the wire form through made the native call reject before it dialed, which the
+  // UI could only report as a generic connection failure.
+  return { ...subject, bindingId: value.bindingId, socketUrl: url.href, tlsSpkiSha256B64: b64urlEncode(pin),
     hostPublicKey: value.hostPublicKey, hostKeyFingerprint: value.hostKeyFingerprint, expiresAt: value.expiresAt };
 }
 
@@ -322,8 +340,7 @@ export class PlatformBusinessStore {
           const active = this.active;
           if (active?.controller === controller) this.receivePush(active, frame);
         }) };
-      this.publish({ ...emptyState, active: identity, mode: accepted.context.mode,
-        canCreate: accepted.context.actions.includes("session.create"), canFork: accepted.context.actions.includes("session.fork") });
+      this.publish({ ...emptyState, active: identity, mode: accepted.context.mode });
       return { ok: true };
     } catch {
       return failed;
@@ -487,7 +504,12 @@ export class PlatformBusinessStore {
     const info = businessRecord(await active.rpc.request("host/info", {}));
     this.requireActive(active);
     if (!Array.isArray(info?.caps) || !info.caps.every((cap) => typeof cap === "string")) throw badFrame();
-    this.publish({ ...this.state, caps: Array.from(new Set<string>(info.caps)) });
+    const caps = Array.from(new Set<string>(info.caps));
+    this.publish({ ...this.state, caps,
+      canCreate: active.context.actions.includes("session.create") && caps.includes("session/create"),
+      canFork: active.context.actions.includes("session.fork") && caps.includes("session/fork"),
+      ...(!caps.includes(CAP_WORKSPACE_LIST) && { workspaces: null, workspaceId: null }),
+    });
   }
 
   async subscribeNotifications(): Promise<void> {
@@ -518,19 +540,39 @@ export class PlatformBusinessStore {
   async listSessions(): Promise<void> {
     const active = this.requireSessionRead();
     const sequence = ++this.listGeneration;
-    const response = businessRecord(await active.rpc.request("session/list", {}));
+    const [response, registry] = await Promise.all([
+      this.state.caps.includes("session/list") ? active.rpc.request("session/list", {}) : null,
+      this.state.caps.includes(CAP_WORKSPACE_LIST) ? active.rpc.request(CAP_WORKSPACE_LIST, {}) : null,
+    ]);
     this.requireActive(active);
-    if (!Array.isArray(response?.items)) throw badFrame();
     if (sequence !== this.listGeneration) return;
-    const sessions = response.items.map((row: unknown): PlatformBusinessSession => {
+    if ((this.state.caps.includes("session/list") && !Array.isArray(response?.items)) ||
+      (this.state.caps.includes(CAP_WORKSPACE_LIST) && !Array.isArray(registry?.items))) throw badFrame();
+    const workspaces: PlatformWorkspace[] | null = registry?.items.map((row: unknown) => {
+      const item = businessRecord(row);
+      if (typeof item?.workspaceId !== "string" || !item.workspaceId || typeof item.title !== "string" ||
+        typeof item.sessionCount !== "number" || !Number.isSafeInteger(item.sessionCount) || item.sessionCount < 0) throw badFrame();
+      return { workspaceId: item.workspaceId, title: item.title, sessionCount: item.sessionCount };
+    }) ?? null;
+    const sessions: PlatformBusinessSession[] | null = response?.items.map((row: unknown): PlatformBusinessSession => {
       const item = businessRecord(row);
       if (typeof item?.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
-      return { sessionId: item.sessionId, ...(typeof item.title === "string" ? { title: item.title } : {}) };
-    }).filter(({ sessionId }) => !active.retiredSessions.has(sessionId));
-    const currentIds = new Set(sessions.map(({ sessionId }) => sessionId));
+      return { sessionId: item.sessionId, ...(typeof item.title === "string" && { title: item.title }),
+        ...(typeof item.workspaceId === "string" && { workspaceId: item.workspaceId }) };
+    }).filter(({ sessionId }: PlatformBusinessSession) => !active.retiredSessions.has(sessionId)) ?? null;
+    const currentIds = new Set(sessions?.map(({ sessionId }) => sessionId));
+    const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
     const selected = this.state.sessionId;
-    if (selected !== null && !currentIds.has(selected)) this.closeSelection();
-    this.publish({ ...this.state, sessions, pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)) });
+    if (selected !== null && !sessions?.some((row) => row.sessionId === selected && (workspaceId === null || row.workspaceId === workspaceId))) this.closeSelection();
+    this.publish({ ...this.state, sessions, workspaceId, workspaces, pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)) });
+  }
+
+  selectWorkspace(workspaceId: string | null): void {
+    this.requireSessionRead();
+    if (workspaceId !== null && !this.state.workspaces?.some((row) => row.workspaceId === workspaceId)) throw denied();
+    if (workspaceId === this.state.workspaceId) return;
+    this.closeSelection();
+    this.publish({ ...this.state, workspaceId });
   }
 
   private dropFollow(active: Active, subId = active.follow?.subId): void {
@@ -550,6 +592,11 @@ export class PlatformBusinessStore {
   async openHistory(sessionId: string, isCurrent: () => boolean = () => true): Promise<void> {
     const active = this.requireSessionRead();
     if (!this.hasSession(active, sessionId)) throw lostSession();
+    if (!this.state.caps.includes("session/subscribe") && !this.state.caps.includes("session/history")) throw denied();
+    const workspaceId = this.state.workspaceId;
+    if (workspaceId !== null && !this.state.sessions?.some((row) => row.sessionId === sessionId && row.workspaceId === workspaceId)) {
+      this.publish({ ...this.state, workspaceId: null });
+    }
     ++this.historyGeneration;
     this.resetFile();
     this.dropFollow(active);
@@ -707,13 +754,38 @@ export class PlatformBusinessStore {
 
   async createSession(): Promise<string> {
     const active = this.requireActive();
-    if (!this.state.canCreate) throw denied();
+    const { workspaceId } = this.state;
+    const selection = this.historyGeneration;
+    const check = () => {
+      this.requireActive(active);
+      if (!this.state.canCreate || this.historyGeneration !== selection || this.state.workspaceId !== workspaceId ||
+        (this.state.caps.includes(CAP_WORKSPACE_LIST) && this.state.workspaces === null)) throw denied();
+    };
+    check();
     const operationId = await this.operationId();
-    this.requireActive(active);
-    const result = await active.rpc.request("session/create", { allowUngrouped: true, operationId });
+    check();
+    const result = await active.rpc.request("session/create", { ...(workspaceId === null ? { allowUngrouped: true } : { workspaceId }), operationId });
     this.requireActive(active);
     if (typeof result?.sessionId !== "string" || result.sessionId === "") throw badFrame();
     return result.sessionId;
+  }
+
+  async sendFirstMessage(message: string): Promise<void> {
+    const active = this.requireSessionRead();
+    const { workspaceId, caps } = this.state;
+    if (!caps.includes("session/send") || !caps.includes("session/list") ||
+      !(caps.includes("session/history") || caps.includes("session/subscribe")) || !message.trim() || message.trim().length > 4000) throw denied();
+    const generation = this.historyGeneration;
+    const id = await this.createSession();
+    this.requireActive(active);
+    await this.listSessions();
+    this.requireActive(active);
+    if (this.historyGeneration !== generation || this.state.workspaceId !== workspaceId ||
+      !visiblePlatformSessions(this.state)?.some((row) => row.sessionId === id)) throw lostSession();
+    await this.openHistory(id);
+    this.requireActive(active);
+    if (this.historyGeneration !== generation + 1 || this.state.sessionId !== id) throw lostSession();
+    await this.sendMessage(message);
   }
 
   async forkSession(sessionId: string): Promise<string> {
@@ -732,6 +804,7 @@ export class PlatformBusinessStore {
     const active = this.requireSessionRead();
     const { sessionId, history } = this.state;
     const text = message.trim();
+    if (!this.state.caps.includes("session/send")) throw denied();
     if (sessionId === null || history === null || text.length === 0 || text.length > 4000) throw unavailable();
     const guard = this.selection(active, sessionId);
     const operationId = await this.operationId();
