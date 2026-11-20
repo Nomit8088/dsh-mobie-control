@@ -200,6 +200,8 @@ export interface ChatReducer {
   applyAssistant(frame: AssistantInnerFrame): void;
   prependHistory(page: SessionPage): void;
   markResyncRequired(reason: string): void;
+  /** Drop the transient stream after the host accepts `session/stop`. Durable items stay. */
+  noteStopAccepted(): void;
   getState(): ChatViewState;
   subscribe(listener: (state: ChatViewState) => void): () => void;
   /** Force a durable assistant settlement (used when a committed seq event is missing → resync). */

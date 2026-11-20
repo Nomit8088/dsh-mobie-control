@@ -331,6 +331,11 @@ class ChatReducerImpl implements ChatReducer {
     this.emit();
   }
 
+  noteStopAccepted(): void {
+    this.clearTransientState();
+    this.emit();
+  }
+
   applyProjections(value: Record<string, unknown>): void {
     const projections = unwrapSessionProjections(value);
     if (projections === undefined) return;

@@ -1,0 +1,235 @@
+/**
+ * Shared handshake fixture for platform-business store tests.
+ * Not a test file: `node --test apps/mobile/test/*.test.mjs` must not load it twice.
+ */
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign, randomBytes, createHash } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { parsePlatformCanonicalWire, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
+import { PlatformBusinessStore } from "../src/store/platform-business.ts";
+import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform-authority.ts";
+import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
+import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/platform-trust.ts";
+import { sha256Hex, verifyEd25519 } from "../../../packages/dsh-mobile-bridge/src/platform-http.ts";
+
+const ORIGIN = "https://gateway.fixture.example.com";
+const SOCKET_URL = "wss://gateway.fixture.ts.net/mobile/v3";
+const PLATFORM = "plat_fixture";
+const HOST_ID = `h_${"1".repeat(32)}`;
+const DAY = 24 * 3600 * 1000;
+const id = (prefix) => `${prefix}${randomBytes(16).toString("base64url")}`;
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
+
+function keypair() {
+  const pair = generateKeyPairSync("ed25519");
+  const raw = Buffer.from(pair.publicKey.export({ format: "der", type: "spki" }).subarray(-32));
+  return { pair, raw, b64: raw.toString("base64url"), fingerprint: sha256Hex(raw) };
+}
+function signEnvelope(unsigned, privateKey) {
+  return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), privateKey).toString("base64url") };
+}
+function trustStore(dir, platform) {
+  const now = Date.now();
+  const keysetPayload = {
+    schemaVersion: 1, issuer: PLATFORM, version: 1, issuedAt: now - 1000, expiresAt: now + 6 * DAY,
+    keys: [{ kid: platform.fingerprint, algorithm: "Ed25519", publicKey: platform.b64,
+      purposes: ["keyset", "business-lease", "host-policy", "login-revocation", "platform-time"],
+      notBefore: now - 1000, expiresAt: now + 6 * DAY }],
+  };
+  const envelope = signEnvelope({ schemaVersion: 1, purpose: "keyset", issuer: PLATFORM,
+    audience: { kind: "platform", platformId: PLATFORM }, kid: platform.fingerprint, payload: keysetPayload }, platform.pair.privateKey);
+  const store = new PlatformTrustStore({ filePath: join(dir, "trust.json"), origin: ORIGIN, platformId: PLATFORM });
+  store.load();
+  assert.equal(store.bootstrap(envelope).ok, true);
+  return store;
+}
+
+/** Real bridge-side handshake session + a producer-shaped device binding. */
+export function fixture(options = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "app-business-"));
+  const platform = keypair();
+  const host = keypair();
+  const device = keypair();
+  const now = Date.now();
+  const accountId = id("acc_");
+  const registrationId = id("reg_");
+  const deviceId = `d_${"2".repeat(32)}`;
+  const leaseId = id("lease_");
+  const loginSessionId = id("ls_");
+  const bindingId = platformBindingIdFromDigest(sha256(platformBindingIdInput({ platformId: PLATFORM,
+    platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId, deviceId,
+    deviceKeyFingerprint: device.fingerprint })).toString("hex"));
+  const authEpoch = { account: 1, host: 1, registration: 1, membership: 1, grant: 1 };
+  const policy = {
+    schemaVersion: 1, hostId: HOST_ID, policyRevision: 5, mode: options.shared ? "shared" : "exclusive", hostEpoch: 1,
+    hostStatus: "enabled", hostApproval: "approved", exclusiveOwnerAccountId: options.shared ? null : accountId,
+    issuedAt: now - 1000, expiresAt: now + 12 * 3600 * 1000,
+    members: [{ accountId, status: "enabled", membershipEpoch: 1 }],
+    phoneGrants: [{ accountId, hostId: HOST_ID, registrationId, deviceId, status: "enabled", grantEpoch: 1 }],
+    subjectEpochs: [{ accountId, hostId: HOST_ID, registrationId, deviceId, authEpoch,
+      accountStatus: "active", registrationStatus: "enabled", registrationApproval: "approved" }],
+    revokedLoginSessions: [],
+  };
+  const leasePayload = { schemaVersion: 1, accountId, hostId: HOST_ID, registrationId, deviceId,
+    leaseId, loginSessionId, deviceKeyFingerprint: device.fingerprint, authEpoch, policyRevision: 5,
+    issuedAt: now, expiresAt: now + DAY, loginAbsoluteExpiresAt: now + 2 * DAY };
+  const leaseEnvelope = signEnvelope({ schemaVersion: 1, purpose: "business-lease", issuer: PLATFORM,
+    audience: { kind: "host", hostId: HOST_ID }, kid: platform.fingerprint, payload: leasePayload }, platform.pair.privateKey);
+
+  const trust = trustStore(dir, platform);
+  const authority = new AuthorityStore({ filePath: join(dir, "authority.json"), hostId: HOST_ID });
+  authority.load({ freshOk: true });
+  authority.mutate((draft) => { draft.policy = policy; draft.policyRevision = policy.policyRevision; });
+  const binding = { bindingId, deviceId, devicePublicKey: device.b64,
+    deviceKeyFingerprint: device.fingerprint, certificateExpiresAt: now + 2 * DAY,
+    ...(options.shared ? { accountId, registrationId } : {}) };
+
+  const newHandshake = () => new PlatformHandshakeSession({
+    hostId: HOST_ID, hostSigner: { fingerprint: host.fingerprint, publicKey: host.b64,
+      sign: (m) => new Uint8Array(sign(null, m, host.pair.privateKey)) },
+    trust, authority,
+    sharedVerified: () => options.shared === true,
+    resolveBinding: (a) => (options.bindingResolvable === false ? undefined : (a === bindingId ? binding : undefined)),
+    time: () => ({ now, lastTrustedNow: now - 1000, trusted: true }),
+    verify: verifyEd25519, origin: ORIGIN, now: () => now,
+  });
+
+  const pinBytes = randomBytes(32);
+  const verifiedBinding = {
+    platformId: PLATFORM, platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId,
+    deviceId, deviceKeyFingerprint: device.fingerprint, bindingId, socketUrl: SOCKET_URL,
+    tlsSpkiSha256B64: pinBytes.toString("base64"),
+    hostPublicKey: host.b64, hostKeyFingerprint: host.fingerprint, expiresAt: now + 2 * DAY,
+  };
+  return { newHandshake, trust, leaseEnvelope, leasePayload, verifiedBinding, pinBytes, bindingId, accountId, registrationId,
+    deviceId, deviceFingerprint: device.fingerprint, devicePublicKey: device.b64,
+    loginSessionId, devicePair: device.pair, now };
+}
+
+function fakeAccount(f, options = {}) {
+  const calls = [];
+  let generation = { bootId: options.bootId ?? "boot-1", connectionGeneration: 0, taskGeneration: 0 };
+  let scope = options.initialScope ?? null;
+  let trusted = options.trusted !== false;
+  return {
+    calls,
+    getSession: () => ({ accountId: f.accountId, deviceId: f.deviceId,
+      deviceKeyFingerprint: f.deviceFingerprint, loginSessionId: f.loginSessionId }),
+    getScope: () => (options.scopeOnGet ? options.scopeOnGet(scope) : scope),
+    getDeviceId: () => f.deviceId,
+    getDeviceKeyFingerprint: () => f.deviceFingerprint,
+    currentGeneration: () => generation,
+    bumpConnection: () => {
+      generation = { ...generation, connectionGeneration: generation.connectionGeneration + 1 };
+      return generation;
+    },
+    getTrust: () => ({ keyset: f.trust.keyset }),
+    sampleTrustedTime: () => ({ now: f.now, lastTrustedNow: f.now - 1000, trusted }),
+    syncTime: async () => { calls.push("syncTime"); return { ok: true, value: {} }; },
+    getBusinessBinding: async (input) => {
+      calls.push("getBusinessBinding");
+      if (options.binding) return options.binding(input);
+      return { ok: true, value: f.verifiedBinding };
+    },
+    activate: async () => {
+      calls.push("activate");
+      return { ok: true, value: { signedLease: f.leaseEnvelope, lease: f.leasePayload } };
+    },
+    acceptScope: async (next) => {
+      calls.push("acceptScope");
+      if (options.failAcceptScope) return options.failAcceptScope(next);
+      scope = next;
+      return { ok: true, value: undefined };
+    },
+    setTrusted(value) { trusted = value; },
+  };
+}
+
+function fakeTransport(f, rpcHandler = async () => { throw new Error("unexpected RPC"); }) {
+  const opened = [];
+  const sockets = [];
+  return {
+    kind: "android",
+    opened,
+    sockets,
+    async request() { throw new Error("the business store must not use HTTPS requests"); },
+    openSocket(url, spki, handlers) {
+      assert.match(spki, /^[A-Za-z0-9_-]{43}$/, "native pinned transport requires a 43-character base64url SPKI pin");
+      opened.push({ url, spki });
+      const handshake = f.newHandshake();
+      const state = { closed: false, sent: [], push: (frame) => handlers.onText(JSON.stringify(frame)) };
+      sockets.push(state);
+      const socket = {
+        send(text) {
+          state.sent.push(text);
+          const decoded = parsePlatformCanonicalWire(Buffer.from(text, "utf8"));
+          assert.equal(decoded.ok, true, `noncanonical wire frame on the actual App sender: ${text}`);
+          const frame = decoded.value;
+          queueMicrotask(async () => {
+            if (state.closed) return;
+            try {
+              if (frame.t === "platform/offer") {
+                const step = await handshake.offer(frame, { origin: ORIGIN, method: "POST", path: "/mobile/v3" });
+                assert.equal(step.ok, true, JSON.stringify(step));
+                if (!state.closed) handlers.onText(platformCanonicalJson(step.frame));
+                return;
+              }
+              if (frame.t === "platform/hello") {
+                const step = handshake.hello(frame);
+                assert.equal(step.ok, true, JSON.stringify(step));
+                if (!state.closed) handlers.onText(platformCanonicalJson(step.frame));
+                return;
+              }
+              if (frame.t === "req") {
+                const result = await rpcHandler(frame);
+                if (!state.closed) state.push({ t: "res", id: frame.id, ...result });
+              }
+            } catch (error) {
+              state.error = String(error);
+              handlers.onError(state.error);
+            }
+          });
+        },
+        close() { state.closed = true; handlers.onClose(1000, "closed"); },
+      };
+      queueMicrotask(() => { if (!state.closed) handlers.onOpen?.(); });
+      return socket;
+    },
+  };
+}
+
+function makeStore(f, overrides = {}) {
+  const account = overrides.account ?? fakeAccount(f, overrides.accountOptions);
+  const transport = overrides.transport ?? fakeTransport(f, overrides.rpc);
+  const store = new PlatformBusinessStore({
+    account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications,
+    settings: overrides.settings,
+    crypto: {
+      ensureIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
+      getIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
+      deleteIdentity: async () => {},
+      signText: async (context) =>
+        Buffer.from(sign(null, Buffer.from(context, "utf8"), f.devicePair.privateKey)).toString("base64url"),
+      verifyText: async () => false,
+      randomBytes: async (length) => new Uint8Array(randomBytes(length)),
+    },
+  });
+  return { store, account, transport };
+}
+
+export const ok = (value) => ({ ok: true, value });
+export const HISTORY = { records: [], hasMore: false };
+
+export async function connectShared(t, f, options) {
+  const result = makeStore(f, options);
+  t.after(() => result.store.disconnect());
+  const connected = await result.store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
+  assert.deepEqual(connected, { ok: true }, result.transport.sockets[0]?.error);
+  assert.equal(result.store.getSnapshot().mode, "shared");
+  await result.store.loadCapabilities();
+  await result.store.listSessions();
+  return result;
+}

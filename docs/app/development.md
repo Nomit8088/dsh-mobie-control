@@ -70,18 +70,18 @@ Android 网络观察通过公开的 `ConnectivityManager` / `LinkProperties` 同
 
 门禁实现在[App 入口](../../apps/mobile/App.tsx)：`AccountGate` 用 `useSyncExternalStore(client.subscribeSession, client.getAuthorizedSession)` 订阅平台会话，未登录时只渲染登录页，并在前台恢复与过期定时器上复核绝对到期时间；登录后 `ManagedSession` 驱动 overlay 前台轮询，再由 [`PlatformAdmission`](../../apps/mobile/src/ui/PlatformAdmission.tsx) 承载登记与审核进度，未就绪时只显示“手机接入”。审核通过后 overlay 状态机（[`platform-overlay.ts`](../../apps/mobile/src/agent/platform-overlay.ts) 第 4 行的 idle/unregistered/pending/blocked/enrolling/reporting/ready/retrying）领取一次性 key、启动节点并上报设备，`ready` 才挂载首页。
 
-托管版导航只保留首页（实例与会话面板）、本地助手、设备控制与设置；旧独立电脑配对、电脑管理、旧聊天页、定时计划、插件与语音界面已在源码删除（见[使用说明](usage.md)）。切换实例或登出会清理业务连接、订阅、预览与待保存文件。原生侧 `PlatformApiTransport.kt` 只用 Android 系统网络做平台 HTTP，`tailnet.go:94` 的 `StartWithAuthKey` 校验 `tskey-auth-` 前缀与主机名后启动，并在 `tailnet.go:104` 拒绝 `TS_AUTHKEY`、`TS_AUTH_KEY`、`TS_CLIENT_SECRET` 等环境覆盖；这些能力只由回归夹具使用。
+托管版导航只保留首页（实例与会话面板）、本地助手、设备控制与设置。独立 bridge 的扫码配对、电脑管理和按电脑通知没有恢复；聊天、草稿、队列、附件、目标、定时计划、插件卡片、语音和导出都做在托管会话面板内（见[使用说明](usage.md)）。切换实例或登出会清理业务连接、订阅、预览与待保存文件。原生侧 `PlatformApiTransport.kt` 只用 Android 系统网络做平台 HTTP，`tailnet.go:94` 的 `StartWithAuthKey` 校验 `tskey-auth-` 前缀与主机名后启动，并在 `tailnet.go:104` 拒绝 `TS_AUTHKEY`、`TS_AUTH_KEY`、`TS_CLIENT_SECRET` 等环境覆盖；这些能力只由回归夹具使用。
 
 设置页支持登录、手机登记、实例查询、租约申请及本地退出，并展示主业务直连状态。平台业务只有经独立 binding 校验、真实 `/mobile/v3` 握手与持久 scope 后才发布。可信时间与信任锚先持久化成功才生效，登出或切换先持久退役意图并立即围栏内存凭据。缺实例成员与缺手机授权按中心结构化 `reason` 区分显示。设备和宿主启用条件见[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 
 - 独享仍拒绝携带共享操作权限的握手响应。共享实例验证成功且宿主公布 `session/access/v1` 时，所有者可以按账号 ID 编辑接收者，以读取时的修订提交。接收者只读。界面分别提示生效、修订冲突、权限丢失、中心不可用和结果未确认。新建、分叉和共享写入随请求发送原始操作 ID。结果不明时先刷新核对，客户端不自动重发。共享分叉的确认文案说明创建者拥有默认私有副本，撤销源访问后已复制历史仍然保留。[业务 store](../../apps/mobile/src/store/platform-business.ts) · [共享界面](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)
 - 单会话撤销只淘汰当前认证连接中受影响的会话，清除其历史、待处理项、通知和原生操作，关闭当前会话详情、订阅及内存预览，并拒绝迟到或重放的数据。其他会话继续使用当前连接。重新授权后通过新的认证连接重新读取。同一运行进程中的相同登录及 scope 重连时带上通知游标，合格补收静默入库。原生先核验通知来源 scope、代次、系统启动标记和过期时间，再由前台接收一次性打开动作。冷启动走正常中心授权、绑定和直连握手，在共享模式重新核验通知所带的会话访问修订，通过才定位到设置页的平台会话。系统通知只提供打开操作。审批和问题在 App 内接收实时新增与关闭，可回答当前仍授权的待处理项。[业务 store 回归](../../apps/mobile/test/platform-business-store.test.mjs) · [原生通知](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusNotifications.kt)
-- 设置页在宿主公布跟进能力时自动订阅当前会话，并渲染快照及后续事件。宿主没有跟进能力时可手动刷新历史。工作区交付物支持文本预览、完整文件下载和 PDF 查看。宿主提供 Office 转换时可查看转换后的 PDF。所有窗口在当前会话授权下按发布坐标读取并校验版本。下载先保存在内存，经用户选择 Android 目录后才写出副本。切换会话或账号、断开连接和撤销权限会清理 App 中的预览和待保存数据。用户明确保存到目录的副本由该目录管理。[平台会话界面](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)
+- 设置页在宿主公布跟进能力时自动订阅当前会话。订阅请求 `assistantStream: true`，快照和实时帧进入 [chat reducer](../../apps/mobile/src/chat/index.ts)，文本块按约 60ms 合并发布；订阅结束且原因不是主动退订时标记需要重同步并重新订阅。宿主没有跟进能力时 `chat` 保持空，面板退回纯文本历史。工作区交付物支持文本预览、完整文件下载和 PDF 查看。宿主提供 Office 转换时可查看转换后的 PDF。所有窗口在当前会话授权下按发布坐标读取并校验版本。下载先保存在内存，经用户选择 Android 目录后才写出副本。切换会话或账号、断开连接和撤销权限会清理 App 中的预览和待保存数据。用户明确保存到目录的副本由该目录管理。[平台会话界面](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)
 - 阶段 D 的共享接入和撤销证据来自隔离夹具。App 回归使用实际握手实现验证状态与围栏，业务响应和传输使用测试夹具。Bridge 的共享准入依赖受协调的测试权威。生产共享与双向转换仍受 A-04/A-05、C20 及宿主阶段 D 条件约束。Android 系统通知、锁屏、进程终止和 Headless 启动仍待真机验收。[App 回归](../../apps/mobile/test/platform-business-store.test.mjs) · [Bridge 隔离准入](../../packages/dsh-mobile-bridge/src/platform-plane.ts) · [启用门槛](../gateway/plans/unified-platform-user-permissions.md)
 
 ## 托管面板与文件预览
 
-[托管首页](../../apps/mobile/src/screens/PlatformHomeScreen.tsx)列出平台授权的实例；连接后由[会话面板](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)承载工作区筛选、会话列表、新建/分叉、发送、审批与提问、文件预览与保存、共享账号和通知定位。会话与文件状态在[平台业务 store](../../apps/mobile/src/store/platform-business.ts) 中按登录与 scope 隔离。旧的独立 bridge 聊天页、附件上传、草稿与队列已删除；bridge 与协议接口仍按[共享协议](../shared/protocol.md)保留。
+[托管首页](../../apps/mobile/src/screens/PlatformHomeScreen.tsx)列出平台授权的实例；连接后由[会话面板](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)承载工作区筛选、会话搜索与管理、流式对话、发送队列、附件、草稿、阅读位置、审批与提问、目标与活动、命令和技能、定时计划、插件卡片、语音输入、Markdown 导出、文件预览与保存、共享账号和通知定位。会话与文件状态在[平台业务 store](../../apps/mobile/src/store/platform-business.ts) 中按登录与 scope 隔离。定时计划与插件变更不附带 `operationId`，因为 bridge 会拒绝多余字段；`schedule/run` 与插件调用返回 unknown 时不自动换新请求重试。独立 bridge 客户端没有恢复。bridge 与协议接口仍按[共享协议](../shared/protocol.md)保留。
 
 文件查看器代码在 [viewer](../../apps/mobile/src/preview/viewer) 中，通过 [构建脚本](../../apps/mobile/tools/build-preview.mjs)把 DOMPurify、Markdown、Prism、表格 Worker、PDF.js Worker 与字体/CMap/解码数据编入离线资源；修改查看器源码或依赖后，从仓库根运行：
 
@@ -156,6 +156,6 @@ App 0.6.5 / vc18 已构建并激活到网关更新通道，但 bridge 与 Gatewa
 
 ## 已删除的独立 bridge 界面
 
-2026-11-20 起，托管版 App 删除独立 bridge 客户端：扫码配对与电脑管理、按电脑消息提醒与后台连接、后台设置向导、聊天流式页与草稿、阅读位置、消息队列、会话目标、定时计划、可信插件表单、系统语音输入、正文引用与导出、附件上传及图片卡片，以及对应的 store/协议/传输/原生适配模块和测试。bridge、共享协议与 Host 扩展的实现按其模块文档保留，历史验收记录保留在[历史交接](../archive/handoff/README.md)与模块 CHANGELOG 中，不再作为 App 现状描述。
+2026-11-20 起，托管版 App 删除独立 bridge 客户端：扫码配对与电脑管理、按电脑消息提醒与后台连接、后台设置向导，以及当时挂在旧 store 上的聊天、草稿、队列、附件、目标、定时计划、插件、语音和导出。bridge、共享协议与 Host 扩展的实现按其模块文档保留，历史验收记录保留在[历史交接](../archive/handoff/README.md)与模块 CHANGELOG 中，不再作为 App 现状描述。上述聊天体验随后只接回托管会话面板，不恢复旧 host、配对、手工 Tailscale 或旧通知运行时。
 
 历史证据见[手机控制 v2](../archive/handoff/2026-10-27-phone-control-v2.md)与[开屏记录](../archive/handoff/2026-10-27-splash-appearance.md)。发布时记录本次命令、基线、结果及未覆盖环境。

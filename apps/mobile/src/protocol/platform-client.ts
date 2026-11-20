@@ -11,18 +11,25 @@ import {
 import type { PinnedSocket } from "../contracts/transport.ts";
 
 /** Shared business envelopes on an already accepted v3 connection. No dial or retry. */
-type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update" | "approval/respond" | "question/respond";
-type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/history" | "session/subscribe" | "session/unsubscribe" | "pending/list" | "notification/subscribe"
+type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update"
+  | "session/rename" | "session/archive" | "session/unarchive" | "session/pin" | "session/unpin" | "session/reorder"
+  | "session/goal/update" | "session/job/kill" | "approval/respond" | "question/respond";
+type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "pending/list" | "notification/subscribe"
+  | "session/goal/get" | "session/activity" | "session/activity/history" | "session/job/output" | "command/list" | "skill/list"
+  | "schedule/catalog" | "schedule/get" | "schedule/history" | "plugin/interactions/list"
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
   | "attachment/begin" | "attachment/chunk" | "attachment/commit" | "attachment/abort";
-type PlatformArgs = Pick<MethodArgsMap, ReadMethod> & {
+/** Host CAS methods. They reject an extra operationId, so they stay off the mutating envelope. */
+type HostMethod = "schedule/update" | "schedule/delete" | "schedule/pause" | "schedule/resume" | "schedule/run"
+  | "plugin/interactions/invoke" | "plugin/interactions/cancel";
+type PlatformArgs = Pick<MethodArgsMap, ReadMethod | HostMethod> & {
   [M in MutatingMethod]: MethodArgsMap[M] & { operationId: string } &
     (M extends "approval/respond" | "question/respond" ? { sessionId: string } : unknown);
 } & {
   "session/access/get": { sessionId: string };
   "session/access/set": SessionAccessSetArgs;
 };
-type PlatformValues = Pick<MethodValueMap, ReadMethod | MutatingMethod> & {
+type PlatformValues = Pick<MethodValueMap, ReadMethod | HostMethod | MutatingMethod> & {
   "session/access/get": SessionAccessView;
   "session/access/set": SessionAccessView;
 };

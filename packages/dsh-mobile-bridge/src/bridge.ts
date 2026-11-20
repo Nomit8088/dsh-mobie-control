@@ -421,6 +421,8 @@ const PLATFORM_SESSION_METHODS = new Set([
   "session/send", "session/stop", "session/queue/update", "session/rename", "session/goal/get", "session/goal/update",
   "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder",
   "session/settings/get", "session/settings/update", "command/list", "skill/list",
+  "schedule/get", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run",
+  "plugin/interactions/list", "plugin/interactions/invoke", "plugin/interactions/cancel",
   "file/list", "file/stat", "file/read", "file/read/abort", "file/preview/stat", "file/preview/read", "file/preview/abort",
   "file/resource/stat", "file/resource/read", "file/resource/abort", "attachment/begin",
 ]);
@@ -431,6 +433,7 @@ const PLATFORM_SHARED_METHODS = new Set([
   ...PLATFORM_SESSION_METHODS, ...PLATFORM_COLLECTION_METHODS,
   "host/info", "control/catalog", "session/create", "session/fork", "session/operation/get", "session/unsubscribe",
   "notification/unsubscribe", "approval/respond", "question/respond", "attachment/chunk", "attachment/commit", "attachment/abort",
+  "schedule/catalog",
 ]);
 
 export class Bridge {
@@ -1725,7 +1728,8 @@ export class Bridge {
   private platformCapabilities(shared: boolean): string[] {
     const base = this.capabilities();
     const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
-      CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, "attachment"].includes(cap)) : base;
+      CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, "attachment",
+      ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
     return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...allowed])]
       .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
   }

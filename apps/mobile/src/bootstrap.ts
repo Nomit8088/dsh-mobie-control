@@ -149,6 +149,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         crypto,
         transport,
         notifications,
+        settings: settingsStore,
       });
       platformOverlay = new PlatformOverlay(platformClient, tailnet);
       platformAccount = platformClient;

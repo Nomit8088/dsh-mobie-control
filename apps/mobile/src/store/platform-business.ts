@@ -27,13 +27,32 @@ import {
   type PendingItem,
   type PlatformBusinessBinding,
   type QuestionItem,
+  type AssistantInnerFrame,
+  type QueueItemAction,
+  type SendContentPart,
   type SessionAccessView,
+  type UploadedAttachment,
+  type HostCommandSummary,
+  type HostSkillSummary,
+  type SessionActivityValue,
+  type SessionGoalAction,
+  type PluginInteractionView,
+  type PluginInteractionsInvokeValue,
+  type ScheduleCatalogEntry,
+  type SessionGoalValue,
   type SessionPage,
   type SessionRecord,
 } from "@dsh-mobile/protocol";
+import { runAttachmentUpload } from "../attachments/upload.ts";
+import type { AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
+import { draftKey, encodeDraft, parseDraft, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
+import { createChatReducer } from "../chat/index.ts";
+import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
+import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { PlatformAccountClient, PlatformAccountFailure } from "../agent/platform-account.ts";
 import { platformEd25519Verify } from "../agent/platform-verify.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
+import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
 import { platformExceptionCode, type PlatformConnectStage, type PlatformFailureDiagnostics } from "../contracts/platform-diagnostics.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
@@ -64,6 +83,8 @@ export interface PlatformBusinessSession {
   readonly sessionId: string;
   readonly title?: string;
   readonly workspaceId?: string;
+  readonly archived?: boolean;
+  readonly pinned?: boolean;
 }
 
 interface PlatformWorkspace {
@@ -83,6 +104,8 @@ export interface PlatformBusinessState {
   readonly sessions: readonly PlatformBusinessSession[] | null;
   readonly sessionId: string | null;
   readonly history: SessionPage | null;
+  /** Reducer projection for the open subscription. Null when the host has no `session/subscribe`. */
+  readonly chat: ChatViewState | null;
   readonly following: boolean;
   readonly mode: AccountContextV2["mode"] | null;
   readonly canCreate: boolean;
@@ -90,6 +113,12 @@ export interface PlatformBusinessState {
   readonly caps: readonly string[];
   readonly access: SessionAccessView | null;
   readonly pending: readonly PendingItem[];
+  readonly goal: SessionGoalValue | null;
+  readonly activity: SessionActivityValue | null;
+  readonly commands: readonly HostCommandSummary[] | null;
+  readonly skills: readonly HostSkillSummary[] | null;
+  readonly schedules: readonly ScheduleCatalogEntry[] | null;
+  readonly pluginViews: readonly PluginInteractionView[] | null;
   readonly files: readonly FileListItem[] | null;
   readonly preview: { name: string; text: string } | null;
   readonly fileBytes: { name: string; bytes: Uint8Array; mode: "download" | "pdf"; missingFonts?: readonly string[] } | null;
@@ -109,6 +138,8 @@ interface Options {
   crypto: DeviceCrypto;
   transport: PinnedTransport;
   notifications?: PlatformNotificationRuntime;
+  /** Optional settings bucket for composer drafts and reading anchors. */
+  settings?: KeyValueStore;
 }
 
 interface Active {
@@ -130,7 +161,136 @@ interface Active {
   followOpening?: { sessionId: string; events: Record<string, unknown>[] };
 }
 
-const emptySelection = { sessionId: null, history: null, following: false, access: null, files: null, preview: null, fileBytes: null, accessLost: false };
+const emptySelection = {
+  sessionId: null, history: null, chat: null, following: false, access: null, files: null, preview: null, fileBytes: null, accessLost: false,
+  goal: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
+};
+/** Coalesce live assistant chunks so a burst does not republish the whole tree per frame. */
+const CHAT_PUBLISH_DELAY_MS = 60;
+
+function sendContent(message: string | readonly SendContentPart[]): SendContentPart[] {
+  if (typeof message === "string") {
+    const text = message.trim();
+    if (text.length === 0 || text.length > 4000) throw unavailable();
+    return [{ type: "text", text }];
+  }
+  if (message.length === 0 || message.length > 8) throw unavailable();
+  const content: SendContentPart[] = [];
+  for (const part of message) {
+    if (part?.type === "text") {
+      if (typeof part.text !== "string") throw unavailable();
+      const text = part.text.trim();
+      if (text.length === 0 || text.length > 4000) throw unavailable();
+      content.push({ type: "text", text });
+    } else if ((part?.type === "image" || part?.type === "file") && typeof part.attachmentId === "string"
+      && part.attachmentId.length > 0 && part.attachmentId.length <= 200) {
+      content.push({ type: part.type, attachmentId: part.attachmentId });
+    } else throw unavailable();
+  }
+  return content;
+}
+
+function queueAction(action: QueueItemAction): QueueItemAction {
+  if (action?.kind === "remove" || action?.kind === "steer") return { kind: action.kind };
+  if (action?.kind !== "edit" || !Array.isArray(action.content) || action.content.length === 0 || action.content.length > 8) throw unavailable();
+  const content: { type: "text"; text: string }[] = [];
+  for (const part of action.content) {
+    if (part?.type !== "text" || typeof part.text !== "string") throw unavailable();
+    const text = part.text.trim();
+    if (text.length === 0 || text.length > 4000) throw unavailable();
+    content.push({ type: "text", text });
+  }
+  return { kind: "edit", content };
+}
+
+function projectionEnvelope(result: unknown, asOfSeq: number): Record<string, unknown> {
+  if (result === null) return { kind: "sequenced", asOfSeq, values: {} };
+  if (typeof result !== "object" || result === null || Array.isArray(result)) throw badFrame();
+  const record = result as Record<string, unknown>;
+  if (record.kind === undefined) return record;
+  if ((record.kind === "sequenced" || record.kind === "migration-required")
+    && typeof record.values === "object" && record.values !== null && !Array.isArray(record.values)) return record;
+  throw badFrame();
+}
+
+function sessionSummary(item: Record<string, unknown>): PlatformBusinessSession {
+  if (typeof item.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
+  return {
+    sessionId: item.sessionId,
+    ...(typeof item.title === "string" && { title: item.title }),
+    ...(typeof item.workspaceId === "string" && { workspaceId: item.workspaceId }),
+    ...(item.archived === true ? { archived: true } : {}),
+    ...(item.pinned === true ? { pinned: true } : {}),
+  };
+}
+
+function parseGoal(value: unknown): SessionGoalValue {
+  const row = businessRecord(value);
+  const goal = row?.goal;
+  if (!row || (goal !== null && !isGoalView(goal))) throw badFrame();
+  return { goal: goal as SessionGoalValue["goal"] };
+}
+
+function isGoalView(value: unknown): boolean {
+  const row = businessRecord(value);
+  return row !== undefined && typeof row.id === "string" && row.id.length > 0 && typeof row.revision === "number"
+    && typeof row.objective === "string" && (row.phase === "active" || row.phase === "paused" || row.phase === "blocked" || row.phase === "complete");
+}
+
+function parseActivity(value: unknown, sessionId: string): SessionActivityValue {
+  const row = businessRecord(value);
+  const support = businessRecord(row?.support);
+  if (!row || row.sessionId !== sessionId || !Array.isArray(row.subagents) || !Array.isArray(row.jobs) || row.truncated !== true && row.truncated !== false
+    || support === undefined) throw badFrame();
+  return row as unknown as SessionActivityValue;
+}
+
+function parseNamedRows<Key extends "commands" | "skills">(value: unknown, key: Key): Key extends "commands" ? HostCommandSummary[] : HostSkillSummary[] {
+  const row = businessRecord(value);
+  const items = row?.[key];
+  if (!Array.isArray(items) || !items.every((item) => {
+    const named = businessRecord(item);
+    return named !== undefined && typeof named.name === "string" && typeof named.description === "string";
+  })) throw badFrame();
+  return items as Key extends "commands" ? HostCommandSummary[] : HostSkillSummary[];
+}
+
+function scheduleCas(entry: ScheduleCatalogEntry) {
+  const { sessionId, status, lastDelivery: _last, ...expected } = entry;
+  return { sessionId, id: entry.id, expected, expectedStatus: status };
+}
+
+function parseSchedules(value: unknown): ScheduleCatalogEntry[] {
+  const rows = businessRecord(value)?.schedules;
+  if (!Array.isArray(rows)) throw badFrame();
+  return rows.map((row) => {
+    const record = businessRecord(row);
+    if (record === undefined || typeof record.id !== "string" || typeof record.sessionId !== "string"
+      || typeof record.title !== "string" || (record.status !== "active" && record.status !== "paused" && record.status !== "inactive")) throw badFrame();
+    return row as ScheduleCatalogEntry;
+  });
+}
+
+function parsePluginViews(value: unknown): PluginInteractionView[] {
+  const views = businessRecord(value)?.views;
+  if (!Array.isArray(views)) throw badFrame();
+  return views.map((row) => {
+    const view = businessRecord(row);
+    if (view === undefined || typeof view.viewId !== "string" || typeof view.token !== "string" || typeof view.title !== "string" || !Array.isArray(view.actions)) throw badFrame();
+    return row as PluginInteractionView;
+  });
+}
+
+function parsePluginInvoke(value: unknown): PluginInteractionsInvokeValue {
+  const row = businessRecord(value);
+  if ((row?.status !== "completed" && row?.status !== "unknown") || !Array.isArray(row.effects)) throw badFrame();
+  return { status: row.status, effects: row.effects as PluginInteractionsInvokeValue["effects"] };
+}
+
+function isAssistantInner(value: unknown): value is AssistantInnerFrame {
+  const frame = businessRecord(value);
+  return frame?.type === "start" || frame?.type === "chunk" || frame?.type === "end";
+}
 
 function isSessionRecord(value: unknown): value is SessionRecord {
   const record = businessRecord(value);
@@ -208,6 +368,12 @@ export class PlatformBusinessStore {
   private historyGeneration = 0;
   private currentFile: AbortController | null = null;
   private notificationCheckpoint: { key: string; cursor: NotificationCursor } | null = null;
+  private chatReducer: ChatReducer | null = null;
+  private readonly attachmentStops = new Map<string, AbortController>();
+  private stopChat: (() => void) | null = null;
+  private chatTimer: ReturnType<typeof setTimeout> | null = null;
+  private chatQueued: ChatViewState | null = null;
+  private chatImmediate = false;
 
   private readonly options: Options;
 
@@ -227,7 +393,70 @@ export class PlatformBusinessStore {
     for (const listener of this.listeners) listener();
   }
 
+  private releaseChat(): void {
+    this.stopChat?.();
+    this.stopChat = null;
+    this.chatReducer = null;
+    if (this.chatTimer !== null) {
+      clearTimeout(this.chatTimer);
+      this.chatTimer = null;
+    }
+    this.chatQueued = null;
+  }
+
+  private bindChat(sessionId: string): ChatReducer {
+    this.releaseChat();
+    const reducer = createChatReducer(sessionId);
+    this.chatReducer = reducer;
+    this.stopChat = reducer.subscribe((state) => this.noteChat(state));
+    return reducer;
+  }
+
+  private noteChat(state: ChatViewState): void {
+    if (this.chatImmediate) {
+      this.publishChat(state);
+      return;
+    }
+    this.chatQueued = state;
+    if (this.chatTimer !== null) return;
+    this.chatTimer = setTimeout(() => {
+      this.chatTimer = null;
+      const queued = this.chatQueued;
+      this.chatQueued = null;
+      if (queued) this.publishChat(queued);
+    }, CHAT_PUBLISH_DELAY_MS);
+  }
+
+  private publishChat(state: ChatViewState): void {
+    if (this.chatReducer === null || this.state.sessionId !== state.sessionId) return;
+    this.publish({ ...this.state, chat: state });
+  }
+
+  /** `immediate` publishes the snapshot/resync before the caller returns. Chunks stay coalesced. */
+  private applyChat(run: (reducer: ChatReducer) => void, immediate: boolean): void {
+    const reducer = this.chatReducer;
+    if (reducer === null) return;
+    if (!immediate) {
+      run(reducer);
+      return;
+    }
+    this.chatImmediate = true;
+    try {
+      run(reducer);
+    } finally {
+      this.chatImmediate = false;
+      if (this.chatTimer !== null) {
+        clearTimeout(this.chatTimer);
+        this.chatTimer = null;
+      }
+      this.chatQueued = null;
+    }
+  }
+
   disconnect(): void {
+    for (const stop of this.attachmentStops.values()) stop.abort();
+    this.attachmentStops.clear();
+    this.releaseChat();
     this.resetFile();
     const attempt = this.attempt;
     const active = this.active;
@@ -430,7 +659,7 @@ export class PlatformBusinessStore {
       this.retireSession(active, revoke.sessionId);
       return;
     }
-    if (frame.t === "event" || frame.t === "sub_end") {
+    if (frame.t === "event" || frame.t === "sub_end" || frame.t === "assistant") {
       const follow = active.follow;
       if (follow === undefined) {
         const opening = active.followOpening;
@@ -441,13 +670,23 @@ export class PlatformBusinessStore {
       if (frame.subId !== follow.subId || this.state.sessionId !== follow.sessionId || !this.hasSession(active, follow.sessionId)) return;
       if (frame.t === "sub_end") {
         active.follow = undefined;
+        const reason = typeof frame.reason === "string" ? frame.reason : "error";
+        this.applyChat((reducer) => reducer.markResyncRequired(reason), true);
         this.publish({ ...this.state, following: false });
+        if (reason !== "unsubscribed") void this.followSession().catch(() => undefined);
+      } else if (frame.t === "assistant") {
+        if (frame.sessionId !== follow.sessionId || !isAssistantInner(frame.frame)) return;
+        this.applyChat((reducer) => reducer.applyAssistant(frame.frame as AssistantInnerFrame), false);
       } else {
         const record = { type: "event", event: frame.event, ...(frame.truncated === true ? { truncated: true } : {}) };
         if (frame.sessionId !== follow.sessionId || !isSessionRecord(record) || frame.seq !== record.event.seq || record.event.seq <= follow.cursor) return;
         const records = [...(this.state.history?.records ?? []), record];
         follow.cursor = record.event.seq;
         this.publish({ ...this.state, history: { records: records.slice(-500), hasMore: records.length > 500 || this.state.history?.hasMore === true } });
+        const meta: ChatEventMeta | undefined = frame.truncated === true || typeof frame.originalBytes === "number"
+          ? { ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.originalBytes === "number" ? { originalBytes: frame.originalBytes } : {}) }
+          : undefined;
+        this.applyChat((reducer) => reducer.applyEvent(record.event, meta), false);
       }
       return;
     }
@@ -563,8 +802,7 @@ export class PlatformBusinessStore {
     const sessions: PlatformBusinessSession[] | null = response?.items.map((row: unknown): PlatformBusinessSession => {
       const item = businessRecord(row);
       if (typeof item?.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
-      return { sessionId: item.sessionId, ...(typeof item.title === "string" && { title: item.title }),
-        ...(typeof item.workspaceId === "string" && { workspaceId: item.workspaceId }) };
+      return sessionSummary(item);
     }).filter(({ sessionId }: PlatformBusinessSession) => !active.retiredSessions.has(sessionId)) ?? null;
     const currentIds = new Set(sessions?.map(({ sessionId }) => sessionId));
     const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
@@ -582,7 +820,10 @@ export class PlatformBusinessStore {
   }
 
   private dropFollow(active: Active, subId = active.follow?.subId): void {
-    if (subId === active.follow?.subId) active.follow = undefined;
+    if (subId === active.follow?.subId) {
+      active.follow = undefined;
+      this.releaseChat();
+    }
     if (subId && this.active === active && active.isCurrent()) {
       void active.rpc.request("session/unsubscribe", { subId }).catch(() => {});
     }
@@ -630,7 +871,7 @@ export class PlatformBusinessStore {
     active.followOpening = opening;
     active.followAttempt = (async () => {
       // An obsolete successful subscribe still needs to release its host subscription.
-      const response = await guard.settle(active.rpc.request("session/subscribe", { sessionId, assistantStream: false, maxMessages: 40 }), true);
+      const response = await guard.settle(active.rpc.request("session/subscribe", { sessionId, assistantStream: true, maxMessages: 40 }), true);
       const subId = typeof response?.subId === "string" && response.subId.length > 0 ? response.subId : undefined;
       try {
         guard.check();
@@ -641,8 +882,11 @@ export class PlatformBusinessStore {
           || !snapshot.records.every((record) => isSessionRecord(record) && record.event.seq <= snapshot.cursor)) throw badFrame();
         active.follow = { subId, sessionId, cursor: snapshot.cursor };
         active.followOpening = undefined;
-        this.publish({ ...this.state, following: true, history: { records: snapshot.records, hasMore: snapshot.hasMore } });
+        const reducer = this.bindChat(sessionId);
+        this.applyChat((chat) => chat.applySnapshot(snapshot, sessionId), true);
+        this.publish({ ...this.state, following: true, history: { records: snapshot.records, hasMore: snapshot.hasMore }, chat: reducer.getState() });
         for (const frame of opening.events) this.receivePush(active, frame);
+        await this.restoreReading(active, sessionId, guard, isCurrent);
       } catch (error) {
         if (subId) this.dropFollow(active, subId);
         throw error;
@@ -661,6 +905,26 @@ export class PlatformBusinessStore {
     if (!isCurrent()) throw lostSession();
     if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
     this.publish({ ...this.state, history: result });
+  }
+
+  /** Page older durable history into the open chat reducer. No-op without a live subscription window. */
+  async loadOlderHistory(isCurrent: () => boolean = () => true): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId, chat } = this.state;
+    if (sessionId === null) throw lostSession();
+    if (chat === null || chat.sessionId !== sessionId || chat.hasMore !== true) return;
+    const oldest = chat.items.reduce((min, item) => Math.min(min, item.seq), Number.POSITIVE_INFINITY);
+    if (!Number.isSafeInteger(oldest)) return;
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("session/history", {
+      sessionId, throughSeq: chat.cursor, beforeSeq: oldest, maxMessages: 40,
+    }, guard.request), true);
+    guard.check();
+    if (!isCurrent()) throw lostSession();
+    if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
+    this.applyChat((reducer) => reducer.prependHistory(result), true);
+    const anchor = this.state.chat?.items.reduce((min, item) => Math.min(min, item.seq), Number.POSITIVE_INFINITY);
+    if (anchor !== undefined && Number.isSafeInteger(anchor)) await this.noteReadingPosition(anchor);
   }
 
   private async operationId(): Promise<string> {
@@ -806,20 +1070,215 @@ export class PlatformBusinessStore {
     return result.sessionId;
   }
 
-  async sendMessage(message: string): Promise<void> {
+  async sendMessage(message: string | readonly SendContentPart[], mode: "queue" | "steer" = "queue"): Promise<void> {
     const active = this.requireSessionRead();
     const { sessionId, history } = this.state;
-    const text = message.trim();
     if (!this.state.caps.includes("session/send")) throw denied();
-    if (sessionId === null || history === null || text.length === 0 || text.length > 4000) throw unavailable();
+    if (sessionId === null || history === null || (mode !== "queue" && mode !== "steer")) throw unavailable();
+    const content = sendContent(message);
     const guard = this.selection(active, sessionId);
     const operationId = await this.operationId();
     guard.check();
     const result = await guard.settle(active.rpc.request("session/send", {
-      sessionId, operationId, requestId: operationId.slice(4), mode: "queue", content: [{ type: "text", text }],
+      sessionId, operationId, requestId: operationId.slice(4), mode, content,
     }, guard.request), true);
     guard.check();
     if (result?.accepted !== true) throw badFrame();
+    await this.clearDraft(sessionId);
+  }
+
+  /** Persist the composer for the open session. An empty draft deletes the key. */
+  async saveDraft(sessionId: string, text: string, attachments: readonly DraftAttachment[] = []): Promise<void> {
+    const store = this.options.settings;
+    const hostId = this.active?.identity.hostId;
+    if (!store || !hostId || this.state.sessionId !== sessionId) return;
+    const kept: PersistedDraftAttachment[] = [];
+    for (const item of attachments) {
+      if (item.attachmentId === undefined) continue;
+      if ((item.kind !== "image" && item.kind !== "file") || item.attachmentId.length === 0 || item.attachmentId.length > 200) throw unavailable();
+      kept.push({ attachmentId: item.attachmentId, kind: item.kind, ...(item.name ? { name: item.name } : {}) });
+    }
+    if (kept.length > 8 || text.length > 4000) throw unavailable();
+    const key = draftKey(hostId, sessionId);
+    if (text.length === 0 && kept.length === 0) await store.delete(key);
+    else await store.set(key, encodeDraft({ text, attachments: kept }));
+  }
+
+  async loadDraft(sessionId = this.state.sessionId): Promise<PersistedDraft | null> {
+    const store = this.options.settings;
+    const hostId = this.active?.identity.hostId;
+    if (!store || !hostId || sessionId === null || this.state.sessionId !== sessionId) return null;
+    return parseDraft(await store.get(draftKey(hostId, sessionId)));
+  }
+
+  private async clearDraft(sessionId: string): Promise<void> {
+    const store = this.options.settings;
+    const hostId = this.active?.identity.hostId;
+    if (!store || !hostId) return;
+    await store.delete(draftKey(hostId, sessionId));
+  }
+
+  /** Remember the oldest loaded seq so the next open can page back to it. */
+  async noteReadingPosition(seq: number): Promise<void> {
+    const store = this.options.settings;
+    const hostId = this.active?.identity.hostId;
+    const sessionId = this.state.sessionId;
+    if (!store || !hostId || sessionId === null || !Number.isSafeInteger(seq) || seq < 0) return;
+    await store.set(readingPositionKey(hostId, sessionId), encodeReadingPosition({ sessionId, seq }));
+  }
+
+  private async restoreReading(
+    active: Active,
+    sessionId: string,
+    guard: { settle: <T>(work: Promise<T>, mutate?: boolean) => Promise<T>; check: () => void; request: { sessionId: string } },
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    const store = this.options.settings;
+    const hostId = active.identity.hostId;
+    if (!store || !this.state.caps.includes("session/history")) return;
+    const position = parseReadingPosition(await store.get(readingPositionKey(hostId, sessionId)), sessionId);
+    guard.check();
+    if (!isCurrent() || position === null) return;
+    const items = this.state.chat?.items ?? [];
+    const oldest = items.reduce((min, item) => Math.min(min, item.seq), Number.POSITIVE_INFINITY);
+    if (Number.isSafeInteger(oldest) && position.seq >= oldest) return;
+    const result = await guard.settle(active.rpc.request("session/history", {
+      sessionId, throughSeq: position.seq, maxMessages: 40,
+    }, guard.request), true);
+    guard.check();
+    if (!isCurrent()) throw lostSession();
+    if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
+    this.applyChat((reducer) => reducer.prependHistory(result), true);
+  }
+
+  async searchSessions(query: string, cursor?: string): Promise<{ items: PlatformBusinessSession[]; hasMore: boolean; nextCursor?: string }> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("session/search")) throw denied();
+    const text = query.trim();
+    if (text.length === 0 || text.length > 200) throw unavailable();
+    const result = await active.rpc.request("session/search", { query: text, ...(cursor === undefined ? {} : { cursor }) });
+    this.requireActive(active);
+    if (!Array.isArray(result?.items) || typeof result.hasMore !== "boolean") throw badFrame();
+    if (result.nextCursor !== undefined && typeof result.nextCursor !== "string") throw badFrame();
+    const items = result.items.map((row: unknown) => {
+      const item = businessRecord(row);
+      if (typeof item?.sessionId !== "string" || item.sessionId === "") throw badFrame();
+      return sessionSummary(item);
+    });
+    const known = new Map((this.state.sessions ?? []).map((row) => [row.sessionId, row]));
+    for (const item of items) known.set(item.sessionId, item);
+    this.publish({ ...this.state, sessions: [...known.values()] });
+    return { items, hasMore: result.hasMore, ...(result.nextCursor === undefined ? {} : { nextCursor: result.nextCursor }) };
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<void> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("session/rename") || !this.hasSession(active, sessionId)) throw denied();
+    const next = title.trim();
+    if (next.length === 0 || next.length > 200) throw unavailable();
+    const operationId = await this.operationId();
+    const result = await active.rpc.request("session/rename", { sessionId, title: next, operationId });
+    this.requireActive(active);
+    if (typeof result?.title !== "string") throw badFrame();
+    this.publish({ ...this.state, sessions: this.state.sessions?.map((row) => row.sessionId === sessionId ? { ...row, title: result.title } : row) ?? null });
+  }
+
+  async archiveSession(sessionId: string): Promise<void> {
+    await this.organize(sessionId, "session/archive", {});
+  }
+
+  async unarchiveSession(sessionId: string): Promise<void> {
+    await this.organize(sessionId, "session/unarchive", {});
+  }
+
+  async pinSession(sessionId: string): Promise<void> {
+    await this.organize(sessionId, "session/pin", {});
+  }
+
+  async unpinSession(sessionId: string): Promise<void> {
+    await this.organize(sessionId, "session/unpin", {});
+  }
+
+  async reorderSession(sessionId: string, beforeSessionId?: string): Promise<void> {
+    await this.organize(sessionId, "session/reorder", beforeSessionId === undefined ? {} : { beforeSessionId });
+  }
+
+  private async organize(sessionId: string, method: "session/archive" | "session/unarchive" | "session/pin" | "session/unpin" | "session/reorder", extra: { beforeSessionId?: string }): Promise<void> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes(method) || !this.hasSession(active, sessionId)) throw denied();
+    const operationId = await this.operationId();
+    if (method === "session/reorder") await active.rpc.request(method, { sessionId, operationId, ...extra });
+    else await active.rpc.request(method, { sessionId, operationId });
+    this.requireActive(active);
+    if (this.state.caps.includes("session/list")) await this.listSessions();
+  }
+
+  async updateQueue(itemId: string, action: QueueItemAction): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (!this.state.caps.includes("session/queue/update") || sessionId === null) throw denied();
+    if (itemId.trim().length === 0) throw unavailable();
+    const normalized = queueAction(action);
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/queue/update", {
+      sessionId, operationId, itemId, action: normalized,
+    }, guard.request), true);
+    guard.check();
+    if (result?.accepted !== true) throw badFrame();
+  }
+
+  /** Replace the open chat's queue and other projections from `session/projections`. */
+  async refreshProjections(): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId, chat } = this.state;
+    if (!this.state.caps.includes("session/projections") || sessionId === null || chat === null || chat.sessionId !== sessionId) return;
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("session/projections", { sessionId }, guard.request), true);
+    guard.check();
+    const asOfSeq = chat.projectionAsOfSeq ?? chat.cursor;
+    this.applyChat((reducer) => reducer.applyProjections(projectionEnvelope(result, asOfSeq)), true);
+  }
+
+  /**
+   * Upload one draft and return the committed attachment. The draft `localId` is the
+   * upload id, so a later call with the same id resumes at the bridge `nextIndex`.
+   */
+  async uploadAttachment(draft: DraftAttachment, bytes: Uint8Array, onProgress?: (state: AttachmentUploadState) => void): Promise<UploadedAttachment> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("attachment/begin")) throw denied();
+    const controller = new AbortController();
+    this.attachmentStops.set(draft.localId, controller);
+    const guard = this.selection(active, sessionId);
+    try {
+      return await runAttachmentUpload({
+        sessionId,
+        draft,
+        bytes,
+        limitChunkBytes: DEFAULT_LIMITS.attachmentChunkBytes,
+        isAborted: () => controller.signal.aborted,
+        onProgress,
+        request: async (method, args) => {
+          guard.check();
+          const result = await guard.settle(active.rpc.request(method, args as never, guard.request), true);
+          guard.check();
+          return result;
+        },
+      });
+    } finally {
+      if (this.attachmentStops.get(draft.localId) === controller) this.attachmentStops.delete(draft.localId);
+    }
+  }
+
+  /** Cancel a local upload and ask the bridge to drop its staged bytes. */
+  async abortAttachment(uploadId: string): Promise<void> {
+    this.attachmentStops.get(uploadId)?.abort();
+    const active = this.active;
+    const { sessionId } = this.state;
+    if (active === null || sessionId === null || !active.isCurrent() || !this.state.caps.includes("attachment/abort")) return;
+    await active.rpc.request("attachment/abort", { uploadId }).catch(() => undefined);
   }
 
   async stopSession(): Promise<void> {
@@ -832,6 +1291,7 @@ export class PlatformBusinessStore {
     const result = await guard.settle(active.rpc.request("session/stop", { sessionId, operationId }, guard.request), true);
     guard.check();
     if (result?.accepted !== true) throw badFrame();
+    this.applyChat((reducer) => reducer.noteStopAccepted(), true);
   }
 
   async refreshPending(): Promise<void> {
@@ -879,6 +1339,177 @@ export class PlatformBusinessStore {
     guard.check();
     if (response?.submitted !== true) throw badFrame();
     if (pending !== undefined && this.state.pending.includes(pending)) this.updatePending(active, pendingKey(pending), null);
+  }
+
+  async loadGoal(): Promise<SessionGoalValue> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("session/goal/get")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("session/goal/get", { sessionId }, guard.request), true);
+    guard.check();
+    const goal = parseGoal(result);
+    this.publish({ ...this.state, goal });
+    return goal;
+  }
+
+  async updateGoal(action: SessionGoalAction): Promise<SessionGoalValue> {
+    const active = this.requireSessionRead();
+    const { sessionId, goal } = this.state;
+    if (sessionId === null || goal?.goal == null || !this.state.caps.includes("session/goal/update")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const current = this.state.goal?.goal;
+    if (current == null || current.id !== goal.goal.id || current.revision !== goal.goal.revision) throw new PlatformBusinessRpcError("revision/conflict");
+    const result = await guard.settle(active.rpc.request("session/goal/update", {
+      sessionId, ref: { id: current.id, revision: current.revision }, action, operationId,
+    }, guard.request), true);
+    guard.check();
+    const next = parseGoal(result);
+    this.publish({ ...this.state, goal: next });
+    return next;
+  }
+
+  async refreshActivity(): Promise<SessionActivityValue> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("session/activity")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("session/activity", { sessionId }, guard.request), true);
+    guard.check();
+    const activity = parseActivity(result, sessionId);
+    this.publish({ ...this.state, activity });
+    return activity;
+  }
+
+  async killJob(jobId: string): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId, activity } = this.state;
+    const job = activity?.jobs.find((item) => item.id === jobId);
+    if (sessionId === null || job === undefined || activity?.support.jobKill !== true || !this.state.caps.includes("session/job/kill")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/job/kill", { sessionId, jobId, operationId }, guard.request), true);
+    guard.check();
+    if (businessRecord(result)?.jobId !== jobId) throw badFrame();
+  }
+
+  async listCommands(): Promise<readonly HostCommandSummary[]> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("command/list")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("command/list", { sessionId }, guard.request), true);
+    guard.check();
+    const commands = parseNamedRows(result, "commands");
+    this.publish({ ...this.state, commands });
+    return commands;
+  }
+
+  async listSkills(): Promise<readonly HostSkillSummary[]> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("skill/list")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("skill/list", { sessionId }, guard.request), true);
+    guard.check();
+    const skills = parseNamedRows(result, "skills");
+    this.publish({ ...this.state, skills });
+    return skills;
+  }
+
+  async loadSchedules(): Promise<readonly ScheduleCatalogEntry[]> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("schedule/read")) throw denied();
+    const result = await active.rpc.request("schedule/catalog", {});
+    const schedules = parseSchedules(result);
+    this.publish({ ...this.state, schedules });
+    return schedules;
+  }
+
+  async pauseSchedule(entry: ScheduleCatalogEntry): Promise<void> {
+    await this.transitionSchedule("schedule/pause", entry);
+  }
+
+  async resumeSchedule(entry: ScheduleCatalogEntry): Promise<void> {
+    await this.transitionSchedule("schedule/resume", entry);
+  }
+
+  async deleteSchedule(entry: ScheduleCatalogEntry): Promise<void> {
+    await this.transitionSchedule("schedule/delete", entry);
+  }
+
+  async runSchedule(entry: ScheduleCatalogEntry): Promise<"accepted" | "unknown"> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("schedule/run")) throw denied();
+    const requestId = await this.operationId();
+    const guard = this.selection(active, entry.sessionId, false);
+    const result = await guard.settle(active.rpc.request("schedule/run", { ...scheduleCas(entry), requestId }, guard.request), true);
+    guard.check();
+    const outcome = businessRecord(result)?.outcome;
+    if (outcome !== "accepted" && outcome !== "unknown") throw badFrame();
+    return outcome;
+  }
+
+  async listPluginInteractions(): Promise<readonly PluginInteractionView[]> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("plugin/interactions/v1")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("plugin/interactions/list", { sessionId }, guard.request), true);
+    guard.check();
+    const views = parsePluginViews(result);
+    this.publish({ ...this.state, pluginViews: views });
+    return views;
+  }
+
+  async invokePluginInteraction(view: PluginInteractionView, actionId: string): Promise<PluginInteractionsInvokeValue> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("plugin/interactions/v1")) throw denied();
+    const requestId = await this.operationId();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("plugin/interactions/invoke", {
+      sessionId, viewId: view.viewId, token: view.token, actionId, requestId,
+    }, guard.request), true);
+    guard.check();
+    const value = parsePluginInvoke(result);
+    if (value.status === "completed") {
+      this.publish({ ...this.state, pluginViews: (this.state.pluginViews ?? []).filter((item) => item.viewId !== view.viewId) });
+    }
+    return value;
+  }
+
+  async cancelPluginInteraction(view: PluginInteractionView): Promise<void> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("plugin/interactions/v1")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("plugin/interactions/cancel", {
+      sessionId, viewId: view.viewId, token: view.token,
+    }, guard.request), true);
+    guard.check();
+    if (businessRecord(result)?.cancelled !== true) throw badFrame();
+    this.publish({ ...this.state, pluginViews: (this.state.pluginViews ?? []).filter((item) => item.viewId !== view.viewId) });
+  }
+
+  private async transitionSchedule(method: "schedule/pause" | "schedule/resume" | "schedule/delete", entry: ScheduleCatalogEntry): Promise<void> {
+    const active = this.requireSessionRead();
+    const cap = method === "schedule/pause" ? "schedule/pause" : method === "schedule/resume" ? "schedule/resume" : "schedule/delete";
+    if (!this.state.caps.includes(cap)) throw denied();
+    const guard = this.selection(active, entry.sessionId, false);
+    const result = await guard.settle(active.rpc.request(method, scheduleCas(entry), guard.request), true);
+    guard.check();
+    if (method === "schedule/delete") {
+      if (businessRecord(result)?.deleted !== true || businessRecord(result)?.id !== entry.id) throw badFrame();
+      this.publish({ ...this.state, schedules: (this.state.schedules ?? []).filter((item) => item.id !== entry.id) });
+      return;
+    }
+    const status = businessRecord(result)?.status;
+    if (businessRecord(result)?.id !== entry.id || (status !== "active" && status !== "paused" && status !== "inactive")) throw badFrame();
+    this.publish({ ...this.state, schedules: (this.state.schedules ?? []).map((item) => item.id === entry.id ? { ...item, status } : item) });
   }
 
   private resetFile(): void {
