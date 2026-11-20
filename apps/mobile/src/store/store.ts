@@ -2523,8 +2523,10 @@ export function createAppStore(deps: AppDependencies): AppStoreApi {
         set({ updateSource: await readUpdateSource(deps.settingsStore) });
         await restoreUpdateDownload();
         try {
-          const bindings = await deps.hostStore.list();
-          const storedCurrentId = await deps.hostStore.getCurrentHostId();
+          // Managed sessions discover their instances from Gateway. A legacy QR binding
+          // from an earlier installation must never trigger an automatic business dial.
+          const bindings = deps.platformAccount ? [] : await deps.hostStore.list();
+          const storedCurrentId = deps.platformAccount ? null : await deps.hostStore.getCurrentHostId();
           const currentHostId =
             storedCurrentId !== null && bindings.some((binding) => binding.hostId === storedCurrentId)
               ? storedCurrentId

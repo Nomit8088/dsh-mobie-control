@@ -79,7 +79,8 @@ export type ConsoleDelivery = Pick<ControlDelivery, 'kind' | 'operationId' | 'de
     provisionalAck: ControlAck | null;
     state: 'pending' | 'unverified' | 'unknown' | 'applied' | 'blocked' | 'failed';
 };
-export type ConsolePhone = PhoneRegistration & {
+import { type OverlayView } from './platform-overlay.ts';
+export type ConsolePhone = PhoneRegistration & OverlayView & {
     revision: number;
     lastAppActivityAt: number | null;
 };
@@ -151,6 +152,7 @@ export declare class PlatformControl {
         publicKey: string;
         keyFingerprint: string;
     } | null;
+    overlayPhone(accountId: string, registrationId: string): PhoneRegistration | null;
     phoneKey(accountId: string, registrationId: string): {
         publicKey: string;
         keyFingerprint: string;
@@ -158,7 +160,7 @@ export declare class PlatformControl {
     } | null;
     private instanceRows;
     instances(accountId: string, admin?: boolean): PlatformInstance[];
-    registrations(accountId: string, admin?: boolean): (PhoneRegistration & {
+    registrations(accountId: string, admin?: boolean): (PhoneRegistration & OverlayView & {
         revision: number;
     })[];
     consolePhones(accountId: string, admin?: boolean): ConsolePhone[];

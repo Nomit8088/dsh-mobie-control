@@ -1,6 +1,6 @@
 # 阶段 E 独立验收与 A–E 总验收
 
-状态：2026-11-19 首次验收，待原实施会话整改。适用于本报告所列工作树。后续复核在末尾按原编号追加原反例、命令和结果，保留本次结论。
+状态：2026-11-19 首次验收，待原实施会话整改。适用于本报告所列工作树。后续复核在末尾按原编号追加原反例、命令和结果，保留本次结论。2026-11-19 追加 7.3 独立复核（adb 以外）结论。
 
 ## 1. 三项决策
 
@@ -154,3 +154,22 @@ git diff --check
 ```
 
 发布目录与 Web 定向回归 53 通过。Gateway 全量 143 通过，2 项因 Windows 文件符号链接权限跳过，APK 校验用例均执行。发布工具 34 通过，版本检查、Gateway 构建与类型检查、文档和差异检查通过。Docker Compose 校验覆盖示例配置解析，未构建镜像、启动容器或安装 systemd 单元。真实宿主、Mac Serve、Android Tailnet、设备安装和生产接管条件继续沿用本报告和[阶段 E 总交接](phase-e-evidence.md)。
+
+### 7.3 独立复核（2026-11-19，adb 以外）
+
+本节由独立复核方在 §7.1 实施方复跑之后追加，仅覆盖不依赖设备（adb）的 E-01 至 E-08 代码与回归；真机、宿主与生产接管仍属真实环境缺口（A-04、A-05、C20、D23–28、Android 系统级退役等）。
+
+- 基线：`master` HEAD `f2c5a359ae0665a886783945f9082e446d25796d`（阶段 E 实现提交），`git diff --stat` 空；仅 `data/gateway.sqlite`、[A-04 设备证据](phase-a-a04-device-evidence.md) 与 `tools/bridge-probe/phase-a-coordination-runs/*` 未跟踪。
+- 环境：Windows NT `10.0.26200`、Node `24.14.1`、pnpm `11.7.0`、JDK 17、Android SDK Build Tools `36.0.0`；`adb devices -l` 为空，设备层项不在本复核范围。
+- 方法：按第 6 节原反例逐条读改动源码并核对回归断言；随后用 `node --test` 直接复跑、`tsc --noEmit`（`packages/gateway`）做类型检查。因 pnpm 在无 TTY 下执行 `runDepsStatusCheck` 触发 `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`（要求 purge 后 `install --production`），故直连底层命令。
+- 逐项结论（均确认关闭，代码与测试双证）：
+  - **E-01**：`packages/gateway/src/platform-control.ts:398-422` `consoleOperation` 在操作账本过期时回退查 `platform_control_outbox WHERE operation_id=? AND parent_operation_id IS NULL AND kind='login-revocation'`，按 loginSessionId/accountId/revokedAt 重建逐主机 deliveries；回归 `packages/gateway/test/platform-http.test.mjs:1148-1183` 断言原交付 ID 详情含 Original delivery ID、逐主机 ACK 卡片、`env.restart()` 后仍可查、迟到确切 ACK 仅更新原交付。
+  - **E-02**：`packages/gateway/src/platform-console-audit.ts:51-87` `affected_account = coalesce(r.account_id, revocationAccount)`，`LEFT JOIN platform_control_phones r` 关联登记属主；回归 `packages/gateway/test/platform-http.test.mjs:1201-1227` 断言按账号/管理员/主机/operationId 查询均含提交与 ACK 且带受影响账号，输出不含公钥、指纹、凭据与登记标识。
+  - **E-03**：`packages/gateway/src/platform-release-files.ts:412` `pinUpdateKey` 持久化 `update_manifest_trust(singleton=1,fingerprint)`；回归 `packages/gateway/test/platform-release.test.mjs:738-739,775` 断言 `release/update-key-mismatch` 与 `release/update-key-unavailable`。
+  - **E-04**：`packages/gateway/src/platform-release-files.ts:565 actual()`（`release/live-unreadable`）与 `:624 candidateInaccessible`（EACCES/EPERM/EBUSY），`platform-release.ts:544` 使瞬时读错上抛不冻结；回归 `platform-release.test.mjs:824`（live-unreadable）与 `:679`（live-diverged）。
+  - **E-05**：`platform-release-files.ts:252` 缺 `versionCode`/`versionCodeMajor≠0` 拒绝，`platform-release.ts:425` 高水位 `versionCode-not-newer`；回归 `platform-release.test.mjs:327`。
+  - **E-06**：新模块 `packages/gateway/src/platform-apk-signature.ts`（唯一签名者匹配 `certificateSha256`）+ `platform-release.ts:375/384/392` 记录并核对准入；回归 `platform-release.test.mjs:209` `release/apk-signer-mismatch`，含真实 SDK 正例。
+  - **E-07**：`platform-control.ts:66-68`（`hostContactLifetimeMs=60_000`）、`:303-307`、`:537-551`，`platform-api.ts:329-330` 会话报告同时刷持久 `recordHostContact` 与内存 `noteHostContact`，`platform-version.ts:151-153` 版本页同一 `presence.hostContact` 且报告新鲜度用 `APP_OFFLINE_MS=86_400_000` 独立；回归 `packages/gateway/test/platform-version.test.mjs:78-139` 断言两页同源、重启后 `unobserved`、报告新鲜度独立。
+  - **E-08**：`deploy/README.md` §1/§2 已改为 `platform-start` + `/console/releases` + `#发布写者与下载接管`，旧 token 写入口摘除与唯一写者说明就位，历史 §3.1 明确标注"当前分发版禁止按其中步骤配置业务接入"；`docs/gateway/operations.md` 存在 `## 阶段 E 启用与回退`、`### 发布写者与下载接管`、`### 回退前检查` 锚点，文档断言通过。
+- 复跑结果：`node --test packages/gateway/test/*.test.mjs` 145 测试 / 143 通过 / 0 失败 / 2 跳过（Windows 无符号链接权限，与 §7.1 一致）；`node --test tools/release/*.test.mjs` 34/34 通过；`tsc --noEmit`（`packages/gateway`）通过；`node tools/docs/check-links.mjs` 通过。
+- 结论：E-01 至 E-08 的隔离层整改在代码与回归层面独立确认关闭，与 §7.1 口径一致。本复核不改变第 1 节"真实端到端未完成"：A-04（真机侧错误主机名、generation 失效、超时分类、v3 pin 需 adb/插桩）、A-05、C20（真实 Bridge 宿主）、D 真实共享与双向转换、Android 系统级退役仍需目标设备与环境。

@@ -35,7 +35,7 @@ const state = (value, generation = 1, extra = {}) => ({ state: value, generation
 const loginUrl = "https://login.tailscale.com/a/ephemeral-token";
 function nodes(tree, result = []) { if (Array.isArray(tree)) { tree.forEach(child => nodes(child, result)); } else if (tree && typeof tree === "object") { result.push(tree); nodes(tree.props?.children, result); } return result; }
 function contents(tree) { if (Array.isArray(tree)) return tree.map(contents).join(""); if (tree && typeof tree === "object") return contents(tree.props?.children); return typeof tree === "string" ? tree : ""; }
-function fixture(t, runtime) {
+function fixture(t, runtime, expanded = true) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const slots = []; let cursor = 0, effects = [], dirty = false, mounted = true, current = runtime;
   const r = { colors: codexColors("dark"), tree: null, urls: [],
@@ -48,7 +48,9 @@ function fixture(t, runtime) {
     text() { return contents(r.tree); },
     dispose() { if (!mounted) return; mounted = false; slots.forEach(slot => slot?.cleanup?.()); },
   };
-  r.render(); t.after(() => r.dispose()); return r;
+  r.render();
+  if (expanded && r.button("网络详情")) { r.button("网络详情").props.onPress(); r.render(); }
+  t.after(() => r.dispose()); return r;
 }
 function fake(patch = {}) { return { status: async () => state("stopped"), start: async () => state("starting"), login: async () => state("needs_login", 1, { authUrl: loginUrl }), stop: async () => state("stopped", 2), logout: async () => state("stopped", 3), ...patch }; }
 
@@ -99,6 +101,15 @@ test("login address wait expires and requires another explicit login action", as
   t.mock.timers.tick(1000); await r.settle();
   assert.deepEqual(r.urls, []); assert.match(r.text(), /登录地址尚未就绪，请重试登录/);
   r.button("登录网络").props.onPress(); await r.settle(); assert.deepEqual(r.urls, [loginUrl]);
+});
+
+test("connected network keeps pause and logout inside details", async t => {
+  const r = fixture(t, fake({ status: async () => state("running") }), false);
+  await r.settle();
+  assert.match(r.text(), /网络已连接/);
+  assert.ok(!r.button("暂停网络") && !r.button("退出网络登录"));
+  r.button("网络详情").props.onPress(); r.render();
+  assert.ok(r.button("暂停网络") && r.button("退出网络登录"));
 });
 
 test("new runtime ignores old node status and missing runtime hides card", async t => {

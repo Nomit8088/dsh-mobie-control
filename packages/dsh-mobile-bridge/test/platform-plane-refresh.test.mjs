@@ -14,7 +14,7 @@ import { platformSigningBytes } from "@dsh-mobile/protocol";
 import { PlatformPlane } from "../src/platform-plane.ts";
 import { sha256Hex, verifyEd25519 } from "../src/platform-http.ts";
 
-const ORIGIN = "https://gateway.fixture.ts.net";
+const ORIGIN = "https://gateway.fixture.example.com";
 const PLATFORM = "plat_fixture";
 const HOST_ID = `h_${"1".repeat(32)}`;
 const DAY = 24 * 3600 * 1000;

@@ -167,7 +167,7 @@ test("client registers the config page keyed by bundle package name", () => {
 
 test("client namespace matches the entry id cordis.patch.yml declares", () => {
   const patch = readFileSync(PATCH, "utf8");
-  const idMatch = /^\s*-\s*id:\s*(\S+)\s*$/m.exec(patch);
+  const idMatch = /^\s*-\s*id:\s*(\S+)\s*\r?\n\s*name:\s*'@dsh-mobile\/bridge'\s*$/m.exec(patch);
   assert.ok(idMatch, "cordis.patch.yml must declare an entry id");
   assert.equal(idMatch[1], "mobile-bridge");
   // dsh-settings keys its namespaces by the Loader entry id, so the client must

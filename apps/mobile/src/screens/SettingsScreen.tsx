@@ -1,27 +1,18 @@
-/**
- * SettingsScreen: clean, modern application preferences.
- *
- * Computer configuration and connection diagnostics are cleanly decoupled into
- * HostSettingsScreen and HostDetailScreen, keeping the main settings surface
- * lightweight, tidy, and free of noisy developer diagnostic logs.
- */
 import { Pressable, ScrollView, StatusBar, Text, View } from "react-native";
 
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { phaseLabel } from "../store/logic.ts";
 import type { FontScaleName, ThemeMode } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuSegmented, NeuSwitch } from "../ui/neu/controls.tsx";
-import { ChevronLeftIcon, ChevronRightIcon, DotIcon, LaptopIcon } from "../ui/codex/icons.tsx";
+import { ChevronLeftIcon, ChevronRightIcon } from "../ui/codex/icons.tsx";
 import { AgentPresetSettings } from "../ui/codex/AgentPresetSettings.tsx";
-import { Badge, Card, text } from "../ui/codex/Primitives.tsx";
+import { Card, text } from "../ui/codex/Primitives.tsx";
 import { DeviceToolsCard } from "../ui/codex/DeviceToolsCard.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
-import { APP_VERSION_FALLBACK } from "../version.ts";
+import { APP_BUILD_LABEL, APP_VERSION_FALLBACK } from "../version.ts";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
-import { TailnetCard } from "../ui/codex/TailnetCard.tsx";
 import { PlatformAccountCard } from "../ui/codex/PlatformAccountCard.tsx";
 
 const TOP_INSET = StatusBar.currentHeight ?? 24;
@@ -32,19 +23,13 @@ export function SettingsScreen() {
 
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
-  const hosts = useAppStore((state) => state.hosts);
-  const currentHostId = useAppStore((state) => state.currentHostId);
-  const phase = useAppStore((state) => state.phase);
   const appVersion = useAppStore((state) => state.appVersion);
+  const versionCode = useAppStore((state) => state.deps.appVersionCode);
   const updateSupported = useAppStore((state) => state.updateSupported);
   const diagnostics = useAppStore((state) => state.deps.diagnostics);
-  const tailnet = useAppStore((state) => state.deps.tailnet);
+  const overlay = useAppStore((state) => state.deps.platformOverlay);
   const platformAccount = useAppStore((state) => state.deps.platformAccount);
-  const platformBusiness = useAppStore((state) => state.deps.platformBusiness);
-
-  const currentHost = hosts.find((row) => row.binding.hostId === currentHostId);
-  const isOnline = phase.kind === "ready";
-
+  const clipboard = useAppStore((state) => state.deps.pluginClipboard);
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
       {/* Top Header */}
@@ -68,65 +53,7 @@ export function SettingsScreen() {
       </View>
 
       <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 40 }}>
-        <TailnetCard runtime={tailnet} />
-        {platformAccount && <PlatformAccountCard client={platformAccount} business={platformBusiness} />}
-        {/* Computer Management Section */}
-        <View style={{ gap: metrics.space.sm }}>
-          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
-            电脑与连接
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="进入电脑管理"
-            onPress={() => navigate({ name: "host_settings" })}
-            style={({ pressed }) => [
-              {
-                padding: metrics.space.lg,
-                borderRadius: 14,
-                backgroundColor: colors.bgRow,
-                borderWidth: 1,
-                borderColor: colors.border,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: metrics.space.md,
-              },
-              pressed ? { opacity: 0.75 } : null,
-            ]}
-          >
-            <View
-              style={{
-                width: 38,
-                height: 38,
-                borderRadius: 19,
-                backgroundColor: colors.bgElevated,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <LaptopIcon size={18} color={isOnline ? colors.online : colors.textSecondary} />
-            </View>
-
-            <View style={{ flex: 1, gap: 2 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>
-                  电脑管理
-                </Text>
-                {hosts.length > 0 ? (
-                  <Badge label={`${String(hosts.length)} 台电脑`} tone={isOnline ? "running" : "idle"} />
-                ) : null}
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <DotIcon size={5} color={isOnline ? colors.online : colors.textTertiary} />
-                <Text style={text(metrics.font.tiny, { color: colors.textTertiary })} numberOfLines={1}>
-                  {currentHost ? `当前：${currentHost.binding.hostName} · ${phaseLabel(phase)}` : "尚未配对电脑"}
-                </Text>
-              </View>
-              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>调整顺序、首页显示与本机备注，查看电脑详情和连接诊断</Text>
-            </View>
-
-            <ChevronRightIcon size={14} color={colors.textTertiary} />
-          </Pressable>
-        </View>
+        {platformAccount && <PlatformAccountCard client={platformAccount} overlay={overlay} clipboard={clipboard} />}
 
         <View style={{ gap: metrics.space.sm }}>
 
@@ -140,7 +67,11 @@ export function SettingsScreen() {
           <DeviceToolsCard />
         </View>
 
-        <AgentPresetSettings />
+        {/*
+          旧独立桥接构建的“按电脑保存新会话预设”偏好。托管版没有电脑配对绑定，
+          会话由平台会话面板创建，这里不再渲染；源码保留给独立 bridge 构建。
+        */}
+        {!platformAccount && <AgentPresetSettings />}
 
         {/* Appearance Section */}
         <View style={{ gap: metrics.space.sm }}>
@@ -199,10 +130,10 @@ export function SettingsScreen() {
           </Text>
           <Card style={{ gap: 4 }}>
             <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>
-              Cetus v{appVersion ?? APP_VERSION_FALLBACK}
+              Cetus v{appVersion ?? APP_VERSION_FALLBACK}{versionCode !== undefined ? ` (${versionCode})` : ""}
             </Text>
             <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-              DeepSeek Harness 原生移动端控制台
+              {APP_BUILD_LABEL ? `构建 ${APP_BUILD_LABEL}` : "DeepSeek Harness 原生移动端控制台"}
             </Text>
           </Card>
 

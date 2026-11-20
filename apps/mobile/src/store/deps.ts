@@ -25,6 +25,7 @@ import type { ModelConfig, ModelSettings } from "../agent/models.ts";
 import type { AgentEvent, AgentResult, ModelTurnRequest } from "../agent/loop.ts";
 import type { AssistantConversation } from "../agent/conversation.ts";
 import type { ChatDraftStore } from "./chat-drafts.ts";
+import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformBusinessStore } from "./platform-business.ts";
 import type { PlatformNotificationRuntime } from "../native/platform-notification-runtime.ts";
@@ -120,6 +121,7 @@ export interface AppDependencies {
    * DeepSeek assistant OAuth exposed via `localAssistant` — never conflate the two.
    */
   platformAccount?: PlatformAccountClient;
+  platformOverlay?: PlatformOverlay;
   /** Settings-launched business state backed exclusively by a fresh accepted platform connection. */
   platformBusiness?: PlatformBusinessStore;
   /**
@@ -162,6 +164,7 @@ export interface AppDependencies {
   notifications?: NotificationRuntime;
   /** Phone-local metadata preview/export; never a model or host tool. */
   diagnostics?: DiagnosticsRuntime;
+  createSessionDiagnostics?: () => DiagnosticsRuntime;
   /**
    * On-device assistant (需求③, D3): T0 offline skills + T2 cloud loop over
    * the same skill table. Absent in unit tests.
@@ -198,6 +201,7 @@ export interface AppDependencies {
   };
   /** Display-only version strings. */
   appVersion?: string;
+  appVersionCode?: number;
   platform?: string;
   /**
    * APK update bridge (docs/shared/protocol.md §15). Absent in unit tests that do not

@@ -199,7 +199,7 @@ func fakeNode(t *testing.T, f *fakeBackend) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.factory = func(string, string) backend { return f }
+	n.factory = func(string, string, string) backend { return f }
 	t.Cleanup(func() { n.Stop() })
 	return n
 }
@@ -346,5 +346,60 @@ func TestSafeAuthURL(t *testing.T) {
 		if safeAuthURL(value) != "" {
 			t.Errorf("accepted unsafe authURL")
 		}
+	}
+}
+
+func TestPlatformEnrollmentAndStateReuse(t *testing.T) {
+	const host = "cetus-phone-01abcdef"
+	const key = "tskey-auth-testfixture"
+	f := &fakeBackend{value: ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{ID: "node-id", HostName: host}}}
+	n := fakeNode(t, f)
+	var credentials []string
+	n.factory = func(dir, hostname, authKey string) backend {
+		if dir != n.stateDir || hostname != host {
+			t.Fatal("incorrect enrollment configuration")
+		}
+		credentials = append(credentials, authKey)
+		return f
+	}
+	if err := n.StartWithAuthKey(key, host); err != nil {
+		t.Fatal(err)
+	}
+	got := snapshot(t, n)
+	if got["tailscaleDeviceId"] != "node-id" || got["hostname"] != host || len(got) != 3 {
+		t.Fatal("unexpected status fields")
+	}
+	if err := n.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(n.stateDir, "node-state-fixture")
+	if err := os.WriteFile(marker, []byte("state"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("restart lost persisted node")
+	}
+	if len(credentials) != 2 || credentials[0] != key || credentials[1] != "" {
+		t.Fatal("unexpected credentials on restart")
+	}
+	if err := n.StartWithAuthKey(key, host); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("fresh enrollment reused stale state")
+	}
+	for _, name := range []string{"TS_AUTHKEY", "TS_AUTH_KEY"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "fixture")
+			if n.Start() == nil || n.StartWithAuthKey(key, host) == nil {
+				t.Fatal("accepted ambient key")
+			}
+		})
+	}
+	if n.StartWithAuthKey("", host) == nil || n.StartWithAuthKey(key, "cetus-android") == nil {
+		t.Fatal("accepted invalid enrollment")
 	}
 }

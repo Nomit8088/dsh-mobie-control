@@ -244,20 +244,20 @@ export interface HeadlessStartInput {
 }
 
 export type HeadlessStartDecision =
-  | { proceed: true; reason: "legacy" | "current" }
-  | { proceed: false; reason: "marker-unreadable" | "future-schema" | "untagged-when-configured" | "stale-boot" | PlatformActionDropReason };
+  | { proceed: true; reason: "current" }
+  | { proceed: false; reason: "unconfigured" | "marker-unreadable" | "future-schema" | "untagged-when-configured" | "stale-boot" | PlatformActionDropReason };
 
 /**
  * Mirror of the native [PlatformHeadlessFence.decideServiceStart] for the JS headless task.
  * An untagged task on a configured install must NOT bring up current-account business or
  * read credentials; unreadable/future durable state fences; a binding from a previous boot
- * fences; only an unconfigured install keeps the legacy keepalive path. PURE.
+ * fences; unconfigured installs cannot start background tasks. PURE.
  */
 export function decideHeadlessStart(input: HeadlessStartInput): HeadlessStartDecision {
   if (input.marker === "unreadable") return { proceed: false, reason: "marker-unreadable" };
   if (input.marker === "future") return { proceed: false, reason: "future-schema" };
   const untagged = !input.incomingScope || !input.incomingFence;
-  if (input.marker === "unconfigured") return { proceed: true, reason: "legacy" };
+  if (input.marker === "unconfigured") return { proceed: false, reason: "unconfigured" };
   if (untagged) return { proceed: false, reason: "untagged-when-configured" };
   if (!input.bindingFreshThisBoot) return { proceed: false, reason: "stale-boot" };
   const decision = mayExecute(input.activeScope, input.activeFence, input.incomingScope, input.incomingFence, {
@@ -311,8 +311,7 @@ export function decideHeadlessStartFromTaskData(data: unknown): HeadlessStartDec
   const marker = typeof d.platformMarker === "string" ? d.platformMarker.toUpperCase() : "";
   if (marker === "UNREADABLE") return { proceed: false, reason: "marker-unreadable" };
   if (marker === "FUTURE") return { proceed: false, reason: "future-schema" };
-  const configured = marker === "CONFIGURED" || flag(d.platformConfigured);
-  if (!configured) return { proceed: true, reason: "legacy" };
+  if (marker !== "CONFIGURED") return { proceed: false, reason: "unconfigured" };
   const scope = parseHeadlessScope(d.platformScopeJson ?? d.platformScope);
   const fence = parseHeadlessFence(d.platformFenceJson ?? d.platformFence);
   if (!scope || !fence) return { proceed: false, reason: "untagged-when-configured" };

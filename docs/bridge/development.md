@@ -2,6 +2,8 @@
 
 命令均从仓库根目录执行。推荐 Node.js 24；依赖安装使用根锁文件与 pnpm 工作区。
 
+平台模式将 `platformOrigin` 配为与 App 和 Gateway 一致的公网 HTTPS 域名，例如 `https://platform.example.com`。电脑通过官方 Tailscale 客户端入网。建议省略 `host`，使 Bridge 在启动时选择当前本机 Tailscale 地址。电脑重登换 IP 时保留原 `dataDir` 并重启 DSH，Bridge 用相同宿主密钥上报新 `socketUrl`，App 在下次获取 binding 时使用它。若 `host` 仍指定已移除的旧地址，监听将失败。
+
 ## 构建与检查
 
 ```powershell
@@ -53,7 +55,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 ## 平台控制消费端（待启用）
 
-`platformOrigin` 和 `platformId` 配置指向同一个受信 Serve 平台。`platformControlEnabled` 控制是否运行平台控制轮询。配置本身不授予权限。平台业务使用独立授权数据和精确的 `/mobile/v3` 入口，现有本地绑定不参与平台授权。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略）；模式 `applied` 只有在本机 authority 已 fsync 持久化中心签名的完整提案后才 ACK，与在途模式交叉的限制性控制以下一个更高修订收敛。首次固定 owner 实例级独享另需中心整域认领；全写者协调与独立恢复域高水位仍是共享、换主和迁移的前提。参见[阶段 C 交接](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)和[实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+电脑使用官方 Tailscale 客户端，Bridge 的 `platformOrigin` 与 App 的公网 HTTPS origin 相同，`platformId` 与该平台身份对应。省略 `host` 以自动选择本机 Tailscale IP。电脑重登入网且地址变化后，保留 `dataDir`、重启 DSH，Bridge 以原主机钥登记新 endpoint。手机下次连接获取新的 binding；清除主机钥则须重新登记。`platformControlEnabled` 控制是否运行平台控制轮询。配置本身不授予权限。平台业务使用独立授权数据和精确的 `/mobile/v3` 入口，现有本地绑定不参与平台授权。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略）；模式 `applied` 只有在本机 authority 已 fsync 持久化中心签名的完整提案后才 ACK，与在途模式交叉的限制性控制以下一个更高修订收敛。首次固定 owner 实例级独享另需中心整域认领；全写者协调与独立恢复域高水位仍是共享、换主和迁移的前提。参见[阶段 C 交接](../gateway/plans/unified-platform-user-permissions/phase-c-contracts.md)和[实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 
 ### 原历史域 provider
 

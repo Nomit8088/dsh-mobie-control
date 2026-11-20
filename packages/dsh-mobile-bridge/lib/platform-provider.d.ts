@@ -7,6 +7,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     runtimeRoot: z<string, string, "defined">;
     root: z<string, string, "defined">;
 }>>, "plain">;
+export declare const serviceName = "mobilePlatformProviderIdentity";
 type Lookup = (name: string) => unknown;
 interface Backend {
     identity: symbol;
@@ -63,7 +64,7 @@ export interface PlatformVerifiedProvider {
     unattributedChange(): void;
     close(): void;
 }
-/** Bind only the in-process registration minted by our mounted, pinned plugin. */
+/** Bind only the in-process registration minted by our mounted plugin. */
 export declare function bindPlatformProvider(options: {
     reader: ProviderReader;
     root: string;

@@ -14,7 +14,7 @@ export declare const positiveCheck: (v: unknown) => v is number;
 export declare const integerCheck: (v: unknown) => v is number;
 export declare const literal: <T extends string>(value: T) => (v: unknown) => v is T;
 export declare const roleCheck: (v: unknown) => v is "admin" | "user";
-export declare const originCheck: (v: string) => boolean;
+export { isPublicPlatformOrigin as originCheck } from '@dsh-mobile/protocol';
 export declare function exact<T>(value: unknown, checks: {
     [K in keyof T]: (v: unknown) => v is T[K];
 }): T;

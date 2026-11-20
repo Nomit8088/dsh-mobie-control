@@ -7,6 +7,7 @@ export { CONTROL_SCHEMA } from "./platform-control-schema.js";
 const sessionInventoryLifetimeMs = 60_000;
 const hostContactLifetimeMs = 60_000;
 const controlAckWaitMs = 60_000;
+import { overlayView, queueOverlayRevocation } from "./platform-overlay.js";
 export const hostAliasMaxLength = 128;
 const hostIdCheck = (value) => typeof value === 'string' && /^h_[0-9a-f]{32}$/.test(value);
 const prefixedId = (value, prefix) => typeof value === 'string' && value.startsWith(prefix)
@@ -148,6 +149,11 @@ export class PlatformControl {
         // Even a stopped host needs proof to receive and acknowledge restrictions.
         return { publicKey: host.publicKey, keyFingerprint: host.hostKeyFingerprint };
     }
+    overlayPhone(accountId, registrationId) {
+        const row = this.phoneRow(registrationId);
+        const phone = row && this.readPhone(row);
+        return phone?.accountId === accountId ? phone : null;
+    }
     phoneKey(accountId, registrationId) {
         const row = this.phoneRow(registrationId);
         if (!row)
@@ -179,7 +185,10 @@ export class PlatformControl {
             this.admin(accountId);
         const rows = admin ? this.all('SELECT entity,revision FROM platform_control_phones ORDER BY registration_id')
             : this.all('SELECT entity,revision FROM platform_control_phones WHERE account_id=? ORDER BY registration_id', accountId);
-        return rows.map(row => ({ ...this.readPhone(row), revision: row.revision }));
+        return rows.map(row => {
+            const phone = this.readPhone(row);
+            return { ...phone, revision: row.revision, ...overlayView(this.store, phone.registrationId) };
+        });
     }
     consolePhones(accountId, admin = false) {
         const phones = this.registrations(accountId, admin);
@@ -553,6 +562,8 @@ export class PlatformControl {
             requirePlatform(phone.status !== 'revoked' || operation.payload.status === 'revoked', 'permission/denied');
             phone.status = operation.payload.status;
         }
+        if (phone.status !== 'enabled' || phone.approval !== 'approved')
+            queueOverlayRevocation(this.store, phone.registrationId, now);
         phone.registrationEpoch = increment(phone.registrationEpoch);
         phone.updatedAt = now;
         requirePlatform(parsePhoneRegistration(phone), 'authority/unavailable');
@@ -856,6 +867,11 @@ export class PlatformControl {
             requirePlatform(now === transactionNow, 'authority/unavailable');
             const account = this.account(accountId);
             requirePlatform(account, 'authority/unavailable');
+            if (account.status !== 'active') {
+                for (const phone of this.all('SELECT registration_id FROM platform_control_phones WHERE account_id=?', accountId)) {
+                    queueOverlayRevocation(this.store, phone.registration_id, now);
+                }
+            }
             const projection = account.status === 'active' ? { account: accountId } : { deniedAccount: accountId };
             for (const row of this.all(`SELECT host_id FROM platform_control_members WHERE account_id=? ORDER BY host_id`, accountId)) {
                 this.queuePolicy(now, this.host(row.host_id), true, projection, parentOperationId);

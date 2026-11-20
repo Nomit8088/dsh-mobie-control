@@ -2,7 +2,7 @@
 
 状态：总体规划。阶段 B 工作项 7–13 的 Gateway 控制面已通过 2026-11-18 整改复核，B-01、B-02 已关闭。[阶段 B 独立复核](unified-platform-user-permissions/phase-b-review.md)保留首次不通过的历史记录。阶段 C 消费端已有隔离实现，并已按[阶段 C 独立复核](unified-platform-user-permissions/phase-c-review.md)的 C-01～C-10 完成整改（逐项见[阶段 C 实施证据](unified-platform-user-permissions/phase-c-evidence.md#独立复核整改c-01c-10)），生产启用和 C20 真实闭环仍受 A-04/A-05 约束。
 
-2026-11-18 用户授权分开研发准入与真实能力启用。A-11/A-12/A-13 整改及复跑见[阶段 B 隔离实施准入](unified-platform-user-permissions/phase-b-entry.md)。[阶段 A 独立复核](unified-platform-user-permissions/phase-a-review.md#9-整改独立复核2026-11-18)为限协议契约与隔离研发准备的条件通过。A-04 真实 Android/Serve 与 A-05 完整宿主能力仍待验收，真实 App 平台接入、初始平台模式、模式转换及依赖它们的真实业务授权保持阻断。
+2026-11-18 用户授权分开研发准入与真实能力启用。A-11/A-12/A-13 整改及复跑见[阶段 B 隔离实施准入](unified-platform-user-permissions/phase-b-entry.md)。[阶段 A 独立复核](unified-platform-user-permissions/phase-a-review.md#9-整改独立复核2026-11-18)为限协议契约与隔离研发准备的条件通过。A-04 真实 Android 与 A-05 完整宿主能力仍待验收。2026-11-20「平台接入」改为公网控制面，见[公网控制面与平台代发 overlay](public-control-plane.md)；该规划已于 2026-11-20 在 Gateway/bridge/App/protocol 源码落地（自动化验证见该文[实现与验收状态](public-control-plane.md#实现与验收状态2026-11-20)）。真实 App 平台接入仍需公网部署与真机现场验收，在此之前初始平台模式、模式转换及依赖它们的真实业务授权保持阻断。
 
 所属模块：Gateway 主责；bridge、App、mobile-protocol 协作。
 
@@ -32,7 +32,7 @@
 | 共享模式 | 多账号共用一个 DSH、全部工作区、项目文件与执行环境；会话默认私有，允许 owner 显式共享给本实例有效成员 |
 | 会话共享 | 保持 owner，不转交；共享全部历史、后续内容及完整业务操作；仅 owner 管共享名单，共享成员不能再次分享 |
 | 会话首次归属 | App 创建时取可信账号；共享实例的桌面/历史未归属会话由平台管理员首次分配，未知归属不向 App 暴露 |
-| 平台接入 | 自有 Mac mini 部署，无需公网 IP；Tailscale 稳定域名＋Serve HTTPS，仅 Tailnet 内访问，先加入 Tailnet 再登录平台，平台账号不负责网络入网 |
+| 平台接入 | **2026-11-20 替代**：公网 HTTPS 控制面（登录、用户、审核、授权、版本）；Tailnet 仅 App↔Bridge 业务；手机审核通过后由平台签发一次性 tagged auth key，电脑继续官方客户端。详见[公网控制面规划](public-control-plane.md)。原「Mac mini、无公网 IP、Serve 仅 Tailnet、先入网再登录、平台账号不负责入网」不再作为目标部署。当前源码已按该规划改为公网 origin（2026-11-20 落地，公网部署与真机验收待完成）。 |
 | App 账号 | 首期同时只保留一个平台账号登录态；切换先退出并退役旧账号状态，保留安装级设备密钥；不提供保存多账号免密切换 |
 | 分支 | 共享会话 fork 的 owner 为实际可信创建者，默认私有；不继承原 owner/共享名单，提示可能复制历史 |
 | 有限离线 | 业务租约不超过签发/续期后 24h 或本次 App 登录绝对到期，以较早者为准；本机策略有效期独立检查。新增登记、授权变更及续期需要平台在线 |
@@ -200,9 +200,9 @@ App 首期只保存一个平台账号登录态。持久数据作用域为 `accou
 
 ##### 9a. 平台部署与信任链
 
-平台部署于用户自有 Mac mini，无公网 IP；Web/App/bridge 均先获得 Tailnet 网络资格。采用稳定 Tailscale 域名与 Serve HTTPS，Gateway 上游仅绑定受控本机入口；平台账号不负责 Tailnet 入网。平台不可达时遵循上表租约规则，不把 Mac 作为其他 bridge 业务的必经转发节点。现有公网 APK 更新源如需保留可独立运行，只保留只读分发，不能因此暴露账号写管理入口。
+**2026-11-20 目标部署**（替代 2026-11-17「Mac mini / 无公网 IP / Serve / 先入 Tailnet 再登录」；2026-11-20 已按此将源码改为公网 origin，公网部署与真机验收待完成）：控制面为公网 DNS FQDN + 反代 TLS，`platform-start` 仍只听 loopback；Web/App/bridge 用系统网络访问同一 origin，无需先加入 Tailnet。Tailnet 只承担 App↔Bridge 业务与手机 overlay。`PlatformApiTransport` 走系统 CA + 主机名校验；业务传输继续 Tailnet＋bridge pin＋`/mobile/v3`。平台 Cookie/token 不发送给 bridge 或其他 origin。失败阻断接入，不关闭证书校验。手机 overlay 在登记审核通过后由平台签发一次性 tagged auth key。完整规则见[公网控制面规划](public-control-plane.md)。
 
-App 新增独立 `PlatformApiTransport`：经现有内嵌 Tailscale 访问配置的单个平台 origin，做系统可信证书链及主机名验证，限定协议、端口、路径与重定向；平台 Cookie/token 不发送给 bridge 或其他 origin。现有业务传输继续 Tailnet＋bridge pin＋业务路径白名单，不能通过放宽配对路径守卫接入平台。Web 使用浏览器可信 HTTPS，bridge 控制客户端同样验证证书与配置 origin。Serve 权限/HTTPS 启用条件、Android 内嵌节点 DNS/SNI/CA/代理路径必须实测；失败阻断接入，不使用关闭证书校验或回落公网直连。
+平台不可达时遵循上表租约规则，Gateway 仍不转发会话业务。现有公网 APK 更新源可独立运行，只保留只读分发，不能因此省略控制面账号认证。
 
 平台签名私钥与 APK 离线发布密钥独立。首次配置 origin 后，App/bridge 经受信 HTTPS 获取带 platformId、用途/算法、keysetRevision 与有效期的公钥集并持久保存；仅凭租约中的 kid 不建立信任。日常 keyset 更新由旧信任密钥签署，校验平台、用途、单调版本及有效期后提交，禁止降级/跨平台换钥。旧验证钥至少保留至其已签租约/策略最晚到期及协议容差；新钥先分发再签发，重叠期按实际最大签名对象寿命计算。未知 kid 或换钥验签失败停止新授权，已有可验证租约仍受原到期和撤销约束。旧钥丢失/泄露走受控本机恢复、撤销受影响签发并显式重新建信任，不静默接受未签替换；离线主机的失效传播仍受租约边界限制。
 
@@ -464,7 +464,7 @@ applyPolicy(command):
 | --- | --- | --- | --- |
 | 1 | 冻结角色/状态/错误、平台/本机数据结构及示例 | 8h | 本设计 |
 | 2 | 冻结签名字节/挑战、时间、keyset 轮换与新握手协议 | 8h | 1 |
-| 3 | 验证 Serve HTTPS 和 Android 内嵌 Tailnet 平台独立通道 | 8h | 2 |
+| 3 | 验证平台独立通道（原 Serve HTTPS；2026-11-20 起控制面改为公网 HTTPS，见[公网控制面](public-control-plane.md)；业务面仍验 Android 内嵌 Tailnet） | 8h | 2 |
 | 4 | 验证宿主 create/fork 返回、空会话复用及未知恢复证据 | 8h | 1 |
 | 5 | 验证完整枚举与桌面创建协调，确定模式转换可用条件 | 8h | 4 |
 | 6 | 冻结控制高水位/操作状态、逐登录撤销与崩溃测试矩阵 | 8h | 1、2、4、5 |
@@ -527,7 +527,7 @@ applyPolicy(command):
 | 手机资源 | 目标账号登记与来源/资源权限均有效 | 共享会话/管理员身份不自动授予屏幕、文件、日历或其他手机资源权限 |
 | 版本发布 | 三产品独立发布、App 签名+摘要、主动升级 | 同 target 覆盖、倒退构建号、坏签名、误报离线安装版本拒绝/标过期 |
 | 新版本启用/回退 | 新账号、实例/手机重登审核，保留工程与业务数据 | 不做旧 owner 映射；旧绑定导入、旧程序碰新库、备份复活授权、未知任务重放拒绝 |
-| 平台网络/信任 | Mac Serve HTTPS，App 内嵌 Tailnet 独立通道；K1 验证 K2 更新 | DNS/SNI/CA 失败、错误 origin 重定向、未知 kid/同 kid 换钥、旧 keyset 回放均拒绝 |
+| 平台网络/信任 | 公网 HTTPS origin + 系统 CA/主机名；业务仍 Tailnet+pin；K1 验证 K2 更新。源码未改前的 Serve 世代见历史契约 | DNS/SNI/CA 失败、错误 origin 重定向、未知 kid/同 kid 换钥、旧 keyset 回放均拒绝 |
 | 登录与租约边界 | 仅剩 2h 的登录签不超过 2h；L1/L2 同账号不同端 | 15min token 过期不误撤租约；L1 退出仅撤 L1，撤销记录保留覆盖最晚租约与容差 |
 | 模式失败后撤销 | r7→r8 blocked→r9 撤销，维持 r7 模式应用 r9 限制 | 不自动重跑 r8，不让快照带入失败目标；r8 unknown 时仍可撤销但不能新增依赖目标模式的权限 |
 | 分支与空对象复用 | B 从 A 共享会话 fork，新会话归 B 且私有 | 不继承共享名单；A 无自动访问权；已有他人 ACL 的空会话不能归 B，未知调用不重发 |

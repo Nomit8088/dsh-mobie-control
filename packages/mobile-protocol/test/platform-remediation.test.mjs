@@ -6,7 +6,7 @@ import * as p from '../src/index.ts';
 const id = (prefix, n = 0) => prefix + Buffer.alloc(16, n).toString('base64url');
 const nonce = n => Buffer.alloc(32, n).toString('base64url');
 const hostId = 'h_' + '0'.repeat(32), deviceId = 'd_' + '1'.repeat(32), accountId = id('acc_'), now = 1_000_001_000;
-const audience = { kind: 'host', hostId }, origin = 'https://platform.example.ts.net', issuer = 'platform-test';
+const audience = { kind: 'host', hostId }, origin = 'https://platform.example.com', issuer = 'platform-test';
 const privateKey = createPrivateKey({ key: Buffer.from('302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60', 'hex'), format: 'der', type: 'pkcs8' });
 const raw = Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex');
 const publicKey = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), raw]), type: 'spki', format: 'der' });
@@ -164,9 +164,9 @@ else {
   test('time bootstrap works without trusted local time, binds request/origin/audience and verifies real key', () => {
     const result = p.verifyPlatformTimeResponse(timeResponse, timeContext); assert.equal(result.ok, true); assert.equal(result.value.time.now, now + 100);
     const verifyTime = patch => p.verifyPlatformTimeResponse(timeResponse, { ...timeContext, ...patch });
-    for (const patch of [{ nonce: nonce(7) }, { challengeId: id('ch_', 1) }, { origin: 'https://other.example.ts.net' }, { audience: { kind: 'host', hostId: 'h_' + 'f'.repeat(32) } }]) assert.equal(verifyTime({ expected: { ...request, ...patch } }).ok, false);
+    for (const patch of [{ nonce: nonce(7) }, { challengeId: id('ch_', 1) }, { origin: 'https://other.example.com' }, { audience: { kind: 'host', hostId: 'h_' + 'f'.repeat(32) } }]) assert.equal(verifyTime({ expected: { ...request, ...patch } }).ok, false);
     assert.equal(verifyTime({ consumedChallengeIds: [request.challengeId] }).error, 'auth/replay');
-    for (const transport of [{ authenticatedHttps: false }, { redirected: true }, { origin: 'https://evil.example.ts.net' }]) assert.equal(verifyTime({ transport: { ...timeContext.transport, ...transport } }).ok, false);
+    for (const transport of [{ authenticatedHttps: false }, { redirected: true }, { origin: 'https://evil.example.com' }]) assert.equal(verifyTime({ transport: { ...timeContext.transport, ...transport } }).ok, false);
     assert.equal(verifyTime({ keyset: { ...keyset, keys: [{ ...key, publicKey: nonce(1) }] } }).error, 'auth/invalid');
     assert.equal(verifyTime({ keyset: { ...keyset, keys: [{ ...key, purposes: ['host-policy'] }] } }).error, 'auth/purpose');
     assert.equal(p.verifyPlatformTimeResponse({ ...timeResponse, signature: nonce(4) }, timeContext).ok, false);

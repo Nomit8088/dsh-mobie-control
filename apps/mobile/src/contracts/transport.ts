@@ -57,7 +57,7 @@ export interface PinnedSocketHandlers {
   /** Exactly one JSON frame per call (UTF-8 text). */
   onText: (text: string) => void;
   onClose: (code: number, reason: string) => void;
-  onError: (message: string) => void;
+  onError: (message: string, nativeCode?: string) => void;
 }
 
 export interface PinnedSocket {

@@ -47,6 +47,7 @@ class CetusBackgroundService : Service() {
     if (!passesPlatformFence(intent)) {
       // Stale / retired / other-account headless start must not bring up business,
       // read current credentials, or run the old action. Fail closed.
+      stopSelfResult(startId)
       requestId?.let { requests.remove(it)?.invoke(Result.success(mapOf("enabled" to false, "running" to false))) }
       return START_NOT_STICKY
     }
@@ -85,10 +86,9 @@ class CetusBackgroundService : Service() {
   }
 
   /**
-   * Cold-start / headless fence. Fails closed for a configured install and preserves
-   * exact legacy behaviour only for a genuinely unconfigured one:
+   * Cold-start / headless fence. A live platform binding authorizes the service.
    *
-   *  - UNCONFIGURED (never had a platform scope): proceed, as before.
+   *  - UNCONFIGURED: fence until product login and binding succeed.
    *  - CONFIGURED but the intent carries NO platform scope/fence extra: this is a stale
    *    / untagged task, so FENCE — do not launch, do not read current credentials.
    *  - CONFIGURED + extras: compare against the DURABLE active binding and require that
@@ -150,8 +150,8 @@ class CetusBackgroundService : Service() {
     internal var onStopped: (() -> Unit)? = null
     private val requests = ConcurrentHashMap<String, (Result<Map<String, Boolean>>) -> Unit>()
 
-    internal fun sync(context: Context, enabled: Boolean, names: List<String>, complete: (Result<Map<String, Boolean>>) -> Unit) {
-      if (!enabled) {
+    internal fun sync(context: Context, enabled: Boolean, names: List<String>, scopeJson: String?, fenceJson: String?, complete: (Result<Map<String, Boolean>>) -> Unit) {
+      if (!enabled || scopeJson == null || fenceJson == null) {
         stop(context)
         complete(Result.success(mapOf("enabled" to false, "running" to false)))
         return
@@ -163,22 +163,9 @@ class CetusBackgroundService : Service() {
       try {
         val intent = Intent(context, CetusBackgroundService::class.java)
           .putExtra("requestId", id).putExtra("generation", requestGeneration).putStringArrayListExtra("hostNames", ArrayList(names.take(32).map { it.take(128) }))
-        // Auto-attach the CURRENT durable binding so a user-initiated start on a
-        // configured install is not mistaken for a stale untagged task. Unconfigured
-        // installs have no active scope, so they keep the legacy no-extra path.
-        val inbox = PlatformNotificationInbox.get(context)
-        val activeScope = inbox.activeScope()
-        val activeFence = inbox.activeFence()
-        if (activeScope != null && activeFence != null) {
-          intent.putExtra("platformScopeJson", PlatformNotificationInbox.scopeToJson(activeScope).toString())
-          intent.putExtra("platformFenceJson", PlatformNotificationInbox.fenceToJson(activeFence).toString())
-        }
-        // Durable marker + freshness so the JS headless task can run the SAME fail-closed
-        // decision (decideHeadlessStartFromTaskData) even though it cannot read the inbox.
-        val marker = inbox.profileMarker()
-        intent.putExtra("platformMarker", marker.name)
-        intent.putExtra("platformConfigured", if (marker == PlatformNotificationInbox.ProfileMarker.UNCONFIGURED) "0" else "1")
-        intent.putExtra("platformBindingFresh", if (inbox.isActiveBindingFresh()) "1" else "0")
+        // Carry the producer's subject. The service compares it with the live binding on delivery.
+        intent.putExtra("platformScopeJson", scopeJson)
+        intent.putExtra("platformFenceJson", fenceJson)
         if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
         Handler(Looper.getMainLooper()).postDelayed({
           requests.remove(id)?.invoke(Result.failure(IllegalStateException("Background service start timed out")))

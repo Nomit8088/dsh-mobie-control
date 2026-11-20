@@ -9,7 +9,7 @@ export interface TrustTimeAnchor {
 }
 export interface TrustSnapshot {
     schemaVersion: typeof TRUST_SCHEMA_VERSION;
-    /** The single configured Serve origin this trust is bound to. */
+    /** The single configured public platform origin this trust is bound to. */
     origin: string;
     platformId: string;
     trust: PlatformTrustState | null;

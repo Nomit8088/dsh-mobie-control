@@ -35,7 +35,7 @@ object TailnetPinnedTlsTest {
     val history = CopyOnWriteArrayList<Map<String, Any?>>()
     val transport = PinnedTransport(cache, {}, { history.add(it); events.add(it) })
     val url get() = "https://$host:${tls.port}/pair/claim"
-    val wss get() = "wss://$host:${tls.port}/mobile/v1"
+    val wss get() = "wss://$host:${tls.port}/mobile/v3"
     fun request(id: Int = 1, pin: String = tls.pin): Map<String, Any?> = transport.request(url, pin, "POST", mapOf("Content-Type" to "application/json"), "{\"proof\":\"must-stay-pinned\"}", id)
     fun event(expected: String): Map<String, Any?> {
       val event = events.poll(WAIT_SECONDS, TimeUnit.SECONDS) ?: error("Missing $expected event")
@@ -157,7 +157,7 @@ object TailnetPinnedTlsTest {
     val fromClient = CompletableFuture<String>()
     val finish = CountDownLatch(1)
     Harness("wss-valid") { socket, request ->
-      check(request.firstLine == "GET /mobile/v1 HTTP/1.1")
+      check(request.firstLine == "GET /mobile/v3 HTTP/1.1")
       upgrade(socket.outputStream, request); sendText(socket.outputStream, "signed-challenge-placeholder")
       fromClient.complete(readClientText(socket.inputStream)); finish.awaitChecked()
     }.use { h ->

@@ -56,7 +56,7 @@ export function attachPlatformApp(t, { plane, binding, lease, signText, sessionI
     },
     transport: { openSocket(url, pin, app) {
       assert.equal(url, binding.socketUrl);
-      assert.equal(pin, binding.tlsSpkiSha256B64);
+      assert.deepEqual(Buffer.from(pin, 'base64'), Buffer.from(binding.tlsSpkiSha256B64, 'base64'));
       socket = new EventEmitter();
       socket.readyState = 1;
       socket.send = (data, done) => { done?.(); queueMicrotask(() => app.onText(data.toString())); };

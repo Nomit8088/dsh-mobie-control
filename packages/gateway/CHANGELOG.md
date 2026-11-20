@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- 平台 schema 7 持久化手机 overlay 签发与撤销任务，按云端签发属性核实节点归属。管理台展示登记与清理状态；停用账号或手机后立即拒绝新授权，云端删除失败可跨重启重试。见[手机 overlay 登记与撤销](../../docs/gateway/operations.md#手机-overlay-登记与撤销)。
+- 管理台与平台 API 共用公网 HTTPS origin。systemd 和 Compose 使用统一平台入口及 Caddy 反代，Cloud OAuth 按审核登记代发手机 key 并跟踪节点撤销。
+
+- 平台 CLI 与账号控制面使用统一公网 HTTPS 域名规则。同机反代保留 `Host`，平台上游监听 IPv4 loopback，Web CSRF 校验完整 origin。
+
 - 管理导航使用「DSH 实例」。管理员可按实例设置显示名称，方便区分多台电脑或同一电脑上的多套 DSH。
 - 管理台采用中文侧栏导航，实例详情按概况、成员与手机、扩展接入及操作记录分组。管理员可针对具体资源逐账号授权、撤销并查看原操作的宿主确认，账号详情支持反查。平台数据库 schema 5 保存资源登记身份及授权历史。见[管理实例与扩展接入](../../docs/gateway/operations.md#管理实例与扩展接入)。
 

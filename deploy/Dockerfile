@@ -1,40 +1,16 @@
-# Legacy read-only APK snapshot — Node 22, non-root, public 8443 only.
-# Build from the repository root:
-#   docker build -f deploy/Dockerfile -t dsh-gateway:local .
-FROM node:22-bookworm-slim
-
+FROM node:24-bookworm-slim
 WORKDIR /opt/dsh
-
-# Minimal workspace: protocol (runtime dep) + gateway.
-COPY package.json pnpm-lock.yaml ./
-COPY packages/mobile-protocol ./packages/mobile-protocol
-COPY packages/gateway ./packages/gateway
-
-RUN printf 'packages:\n  - "packages/*"\n' > pnpm-workspace.yaml \
-  && corepack enable \
-  && corepack prepare pnpm@11.7.0 --activate \
-  && pnpm install --no-frozen-lockfile --filter @dsh-mobile/gateway... \
-  && pnpm --filter @dsh-mobile/protocol build \
-  && pnpm --filter @dsh-mobile/gateway build \
-  && groupadd --system --gid 10001 dshgw \
-  && useradd --system --uid 10001 --gid dshgw --home-dir /var/lib/dsh-gateway --create-home --shell /usr/sbin/nologin dshgw \
-  && mkdir -p /var/lib/dsh-gateway \
-  && chown -R dshgw:dshgw /var/lib/dsh-gateway /opt/dsh
-
-USER dshgw
-WORKDIR /opt/dsh/packages/gateway
-
-# Persist the update ledger/artifacts, TLS material and admin.token.
-# Directory should be 0700 on the host bind-mount as well.
-VOLUME ["/var/lib/dsh-gateway"]
-
-# Public APK HTTPS only. Admin HTTP is 127.0.0.1:8444 inside the
-# container and is intentionally not EXPOSEd.
-EXPOSE 8443
-
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/mobile-protocol/package.json packages/mobile-protocol/
+COPY packages/gateway/package.json packages/gateway/
+RUN corepack enable && pnpm install --frozen-lockfile
+COPY packages/gateway/src packages/gateway/src
+COPY packages/gateway/tsconfig.build.json packages/gateway/
+COPY packages/mobile-protocol/src packages/mobile-protocol/src
+COPY packages/mobile-protocol/tsconfig.build.json packages/mobile-protocol/
+RUN pnpm build:gateway
+COPY deploy/platform.mjs deploy/
+USER 10001:10001
 ENV NODE_ENV=production
-# Replace at runtime: -e PUBLIC_IP=x.x.x.x  (used as cert SAN on first generate)
-ENV PUBLIC_IP=SETME
-
-# Keep 8444 inside the container.
-CMD ["sh", "-c", "exec node lib/cli.js start --port 8443 --host 0.0.0.0 --data-dir /var/lib/dsh-gateway --public-ip \"${PUBLIC_IP}\""]
+ENTRYPOINT ["node", "deploy/platform.mjs"]
+CMD ["start"]

@@ -2,6 +2,7 @@
 
 状态：当前维护。源码包 `@dsh-mobile/mobile`，当前源码版本 0.6.5，Android versionCode 18。模块独立 tag 使用 `app/vX.Y.Z`；构建与分发结果见[CHANGELOG](CHANGELOG.md)。当前版本起业务仅经内嵌 Tailscale 使用 `mobile/v2`，升级清除旧绑定并要求重新配对：[0.6.5 / versionCode 18 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-18.apk)、[更新清单](https://114.132.184.78:8443/v1/updates/apk/manifest)。上一版：[0.6.4 / versionCode 17 APK](https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-17.apk)；旧 APK 与新版 bridge 不互通。
 
+- 平台模式使用系统网络登录公网控制面，审核通过后按次加入 Tailnet，业务直连使用 `/mobile/v3`；配置与真机验收见[开发指南](../../docs/app/development.md)。
 - [使用说明](../../docs/app/usage.md)：配对、电脑/工作区、会话、附件、交付物和更新；队列消息卡提供编辑、取消排队与立即发送；任务卡保留状态清单，全部完成后默认收起，活动与队列共用紧凑入口；输入区最右侧常驻发送箭头，无内容时置灰，空输入时停止/命令保持独立。
 - [电脑管理](../../docs/app/usage.md#电脑管理)：长按手柄排序、控制快捷列表显示、点击行查看详情；首页与侧边栏同步顺序，隐藏保留配对和当前连接，偏好仅保存在本机。
 - [会话排序](../../docs/app/usage.md)：按住左侧六点手柄后上下拖动、松手保存；普通排序限同工作区非置顶会话，支持边缘自动滚动，保存后保持已加载范围并阻止旧缓存覆盖。

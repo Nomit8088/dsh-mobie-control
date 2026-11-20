@@ -217,6 +217,8 @@ internal class PlatformNotificationInbox private constructor(private val context
      * Persist the currently-active platform scope + runtime fence. Called once the
      * account/lease is published. Durable so a cold start can fence against it.
      */
+    private var boundInThisProcess = false
+
     fun setActiveScope(scope: PlatformNotificationActionPolicy.Scope, fence: PlatformNotificationActionPolicy.Fence): Boolean =
         synchronized(lock) {
             if (halted || retiredObject().has(PlatformNotificationActionPolicy.scopeKey(scope))) return false
@@ -225,11 +227,12 @@ internal class PlatformNotificationInbox private constructor(private val context
             state.put("activeFence", fenceToJson(fence))
             state.put("platformConfigured", true)
             state.put("activeBootSignature", bootSignature(context))
-            persistOrHalt()
+            persistOrHalt().also { boundInThisProcess = it }
         }
 
     /** Clear the active scope binding, e.g. after a completed logout/switch. */
     fun clearActiveScope(): Boolean = synchronized(lock) {
+        boundInThisProcess = false
         state.remove("activeScope")
         state.remove("activeFence")
         state.remove("activeBootSignature")
@@ -268,7 +271,7 @@ internal class PlatformNotificationInbox private constructor(private val context
      * before a reboot cannot be treated as the live scope.
      */
     fun isActiveBindingFresh(): Boolean = synchronized(lock) {
-        if (halted) return false
+        if (!boundInThisProcess || halted) return false
         if (state.optJSONObject("activeScope") == null || state.optJSONObject("activeFence") == null) return false
         state.optString("activeBootSignature", "") == bootSignature(context)
     }

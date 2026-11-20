@@ -16,10 +16,16 @@ import z from "@deepseek-ai/schemastery";
 import { ProviderWriterRegistry } from "./platform-writer-registry.js";
 export const name = "mobile-platform-provider";
 export const Config = z.object({ runtimeRoot: z.string().required(), root: z.string().required() });
-const version = "0.2.2-rc.1";
+// Compatibility families, not pinned artifacts. The provider adapts to whatever
+// dsh / cordis / JSONL backend is actually installed within the supported major
+// line (the same <0.3.0 range the bridge declares in engines.dsh). Exact patch,
+// prerelease and artifact digests are discovered at load time and recorded in the
+// provider identity instead of being hard-coded here.
+const dshPackage = "@deepseek-ai/dsh";
+const cordisPackage = "@deepseek-ai/cordis";
 const backendPackage = "@deepseek-ai/dsh-session-persistence-jsonl";
-const backendSha256 = "69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7";
-const serviceName = "mobilePlatformProviderIdentity";
+const supportedCordisMajor = 4;
+export const serviceName = "mobilePlatformProviderIdentity";
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 // Captured once per module evaluation. A different bridge copy cannot consume registrations.
 const providerSha256 = hash(readFileSync(new URL(import.meta.url)));
@@ -33,11 +39,14 @@ function physical(root) {
         throw new Error("provider: unavailable physical directory identity");
     return { path, key: `${st.dev}:${st.ino}` };
 }
-function assertManifest(root, expected, expectedVersion = version) {
+function installedManifest(root, expected) {
     const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-    if (manifest.name !== expected || manifest.version !== expectedVersion)
+    if (manifest.name !== expected || typeof manifest.version !== "string")
         throw new Error("provider: unsupported installed artifact");
+    return manifest;
 }
+const supportedDsh = (v) => { const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v); return !!m && m[1] === "0" && m[2] === "2" && Number(m[3]) >= 1; };
+const majorOf = (v) => { const m = /^(\d+)\./.exec(v); return m ? Number(m[1]) : Number.NaN; };
 function original(value) {
     return value && typeof value === 'object' ? Reflect.get(value, Symbol.for('cordis.original')) ?? value : value;
 }
@@ -46,27 +55,33 @@ export async function apply(ctx, config) {
     const root = physical(config.root);
     if (!isAbsolute(config.runtimeRoot))
         throw new Error("provider: absolute runtimeRoot required");
-    assertManifest(config.runtimeRoot, "@deepseek-ai/dsh");
-    const cordisRoot = join(config.runtimeRoot, "node_modules/@deepseek-ai/cordis");
-    assertManifest(cordisRoot, "@deepseek-ai/cordis", "4.1.0");
+    const dsh = installedManifest(config.runtimeRoot, dshPackage);
+    if (!supportedDsh(dsh.version))
+        throw new Error(`provider: unsupported dsh line ${dsh.version}`);
+    const cordisRoot = join(config.runtimeRoot, "node_modules", cordisPackage);
+    const cordis = installedManifest(cordisRoot, cordisPackage);
+    if (majorOf(cordis.version) !== supportedCordisMajor)
+        throw new Error(`provider: unsupported Cordis major ${cordis.version}`);
     const cordisEntry = join(cordisRoot, "lib/index.js");
-    if (hash(readFileSync(cordisEntry)) !== "627409afa06a265f7253200d3bc4648e88805c39fd3768568eb9b9518a31fe8f") {
-        throw new Error("provider: unsupported Cordis artifact");
-    }
     const { Context } = await import(__rewriteRelativeImportExtension(pathToFileURL(cordisEntry).href));
     if (!(ctx instanceof Context))
         throw new Error("provider: Cordis runtime mismatch");
+    if (typeof ctx.reflect?._getImpl !== "function")
+        throw new Error("provider: unsupported Cordis artifact");
     const pkg = join(config.runtimeRoot, "node_modules", backendPackage);
-    assertManifest(pkg, backendPackage);
+    const backendManifest = installedManifest(pkg, backendPackage);
     const entry = realpathSync.native(join(pkg, "lib/index.js"));
-    if (hash(readFileSync(entry)) !== backendSha256)
-        throw new Error("provider: JSONL artifact digest mismatch");
+    // Discovered at load, not pinned: the digest only has to stay stable across the
+    // import below and is recorded in the provider identity for evidence.
+    const backendSha256 = hash(readFileSync(entry));
     if (ctx.reflect._getImpl("sessionPersistence", false))
         throw new Error("provider: existing persistence registration");
     // A content-keyed URL prevents reuse of a stock module cached before our hash check.
     const url = pathToFileURL(entry);
     url.searchParams.set("cetus", backendSha256);
     const jsonl = await import(__rewriteRelativeImportExtension(url.href));
+    if (typeof jsonl.apply !== "function")
+        throw new Error("provider: unsupported JSONL artifact");
     if (hash(readFileSync(entry)) !== backendSha256)
         throw new Error("provider: JSONL artifact changed during load");
     const child = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root: root.path });
@@ -80,6 +95,7 @@ export async function apply(ctx, config) {
         const registry = new ProviderWriterRegistry();
         registrations.set(token, {
             root, generation: randomUUID(), backend, registry,
+            backendVersion: backendManifest.version, backendSha256,
             current: reader => reader.reflect?._getImpl("sessionPersistence", true) === impl && !registry.status().unattributed && !registry.status().stopped && ctx.reflect._getImpl("sessionPersistence", true) === impl && impl.value === backend,
         });
         ctx.provide(serviceName, token);
@@ -94,7 +110,7 @@ export async function apply(ctx, config) {
         throw error;
     }
 }
-/** Bind only the in-process registration minted by our mounted, pinned plugin. */
+/** Bind only the in-process registration minted by our mounted plugin. */
 export async function bindPlatformProvider(options) {
     const { reader, hostId, bootId } = options;
     if (!bootId || await deriveHostId(options.publicKey) !== hostId)
@@ -104,7 +120,7 @@ export async function bindPlatformProvider(options) {
     if (!mount)
         throw new Error("provider: live registration missing");
     const expected = Object.freeze({ hostId, bootId, canonicalRoot: mount.root.path, physicalDomain: mount.root.key,
-        providerGeneration: mount.generation, bridgeVersion, providerSha256, backendVersion: version, backendSha256 });
+        providerGeneration: mount.generation, bridgeVersion, providerSha256, backendVersion: mount.backendVersion, backendSha256: mount.backendSha256 });
     let closed = false;
     const identity = () => {
         try {

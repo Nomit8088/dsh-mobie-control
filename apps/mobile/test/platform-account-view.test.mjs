@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { deviceActions, diagnosticLines, emptyList, failureLabel, instanceAvailability, refreshedList, registrationLabel, sourceLabel } from "../src/ui/codex/platform-account-view.ts";
+
+const device = { accountId: "me", deviceId: "this-phone", deviceKeyFingerprint: "device-key", approval: "approved", status: "enabled" };
+const actions = state => deviceActions(state, device.accountId, device.deviceId, device.deviceKeyFingerprint);
+const success = rows => ({ ok: true, value: rows });
+const failure = { ok: false, error: "network", recoverable: true };
+
+test("only a successful current lookup can offer registration or connection", () => {
+  const initial = emptyList();
+  assert.equal(actions(initial).canRegister, false);
+  const failed = refreshedList(initial, failure, 1000);
+  assert.equal(failed.rows, null);
+  assert.equal(actions(failed).canRegister, false);
+  assert.match(sourceLabel(failed), /未知/);
+  for (const mismatch of [{ deviceId: "other-phone" }, { accountId: "other-account" }, { deviceKeyFingerprint: "other-key" }]) {
+    const list = refreshedList(failed, success([{ ...device, ...mismatch }]), 2000);
+    assert.equal(actions(list).canRegister, true);
+    assert.equal(actions(list).approved, false);
+  }
+  const list = refreshedList(initial, success([device]), 2000);
+  assert.equal(actions(list).approved, true);
+  const stale = refreshedList(list, failure, 3000);
+  assert.equal(stale.rows, list.rows);
+  assert.equal(stale.checkedAt, 2000);
+  assert.match(sourceLabel(stale), /已过期/);
+  assert.equal(actions(stale).approved, false);
+  assert.equal(actions(stale).canRegister, false);
+  const fresh = refreshedList(stale, success([]), 4000);
+  assert.equal(fresh.failure, null);
+  assert.equal(actions(fresh).canRegister, true);
+  assert.equal(actions(refreshedList(fresh, failure, 5000)).canRegister, false);
+  assert.match(registrationLabel({ ...device, status: "revoked" }), /撤销/);
+});
+
+test("a revision gap allows the authoritative lease check while an explicit mode change blocks", () => {
+  const host = { status: "enabled", approval: "approved", mode: "exclusive", exclusiveOwnerAccountId: "me", pendingModeOperationId: null,
+    appliedRevision: 4, desiredRevision: 5 };
+  assert.deepEqual(instanceAvailability(host, "me"), { connect: true, reason: "策略版本尚未同步，可尝试连接以核对此手机授权" });
+  for (const patch of [{ pendingModeOperationId: "change" }, { mode: null }, { status: "disabled" }, { approval: "pending" }, { exclusiveOwnerAccountId: "other" }]) {
+    assert.equal(instanceAvailability({ ...host, ...patch }, "me").connect, false);
+  }
+  assert.equal(instanceAvailability({ ...host, mode: "shared", exclusiveOwnerAccountId: null }, "me").connect, true);
+});
+
+test("diagnostic labels distinguish blocked grants, stages, network readiness and storage without free-form server data", () => {
+  const failed = { ok: false, recoverable: false, error: "server", code: "permission/denied", stage: "activate", status: 403 };
+  assert.match(failureLabel({ ...failed, detail: "missing-phone-grant" }, "连接实例"), /activate.*此手机缺少实例授权.*HTTP 403.*missing-phone-grant/);
+  assert.match(failureLabel({ ...failed, detail: "missing-member" }, "连接实例"), /缺少实例成员资格/);
+  assert.match(failureLabel({ ...failure, code: "ERR_TAILNET_PAUSED" }, "syncTime"), /syncTime.*暂停.*ERR_TAILNET_PAUSED/);
+  assert.match(failureLabel({ ...failure, error: "storage", stage: "acceptScope" }, "连接实例"), /acceptScope.*安全存储/);
+  assert.doesNotMatch(failureLabel({ ...failed, code: "secret-server-body", detail: "secret-detail" }, "连接实例"), /secret/);
+});
+
+test("timeline text includes the five latest request paths, HTTP or transport outcome, and duration", () => {
+  const entries = Array.from({ length: 6 }, (_, i) => ({ at: i * 1000, path: `/route-${i}`, status: 200, durationMs: 17 }));
+  entries[5] = { at: 5000, path: "/api/v1/trust/time", code: "ERR_TAILNET_NOT_READY", durationMs: 41 };
+  const lines = diagnosticLines(entries);
+  assert.equal(lines.length, 5);
+  assert.match(lines[0], /\/route-1.*HTTP 200.*17 ms/);
+  assert.match(lines[4], /\/api\/v1\/trust\/time.*ERR_TAILNET_NOT_READY.*41 ms/);
+});

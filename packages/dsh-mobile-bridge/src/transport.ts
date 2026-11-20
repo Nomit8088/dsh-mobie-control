@@ -54,7 +54,7 @@ import { PLATFORM_BUSINESS_PATH, PLATFORM_REQUIRED_CAPABILITIES, parsePlatformCa
 
 /** Optional platform (mobile/v3) business-transport wiring. Absent ⇒ /mobile/v3 404s. */
 export interface PlatformTransportOptions {
-  /** Platform Serve origin the handshake challenges are bound to. */
+  /** Platform HTTPS origin the handshake challenges are bound to. */
   origin: string;
   /** Fresh per-connection handshake session factory. */
   createSession: () => PlatformHandshakeSession;

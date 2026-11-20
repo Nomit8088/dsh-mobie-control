@@ -64,12 +64,12 @@ function sleep(ms) {
 // Origin resolution
 // -------------------------------------------------------------------------------------------------
 test("origin: accepts a real https DNS FQDN and drops the default port", () => {
-  const resolved = resolvePlatformOrigin("https://host.tailnet.ts.net:443");
-  assert.equal(resolved.origin, "https://host.tailnet.ts.net");
+  const resolved = resolvePlatformOrigin("https://host.tailnet.example.com:443");
+  assert.equal(resolved.origin, "https://host.tailnet.example.com");
   assert.equal(resolved.authenticatedHttps, true);
   assert.equal(resolved.loopback, false);
   // A trailing default port on a deeper label set is still normalised away.
-  assert.equal(resolvePlatformOrigin("HTTPS://GW.Tailnet.TS.net").origin, "https://gw.tailnet.ts.net");
+  assert.equal(resolvePlatformOrigin("HTTPS://GW.Tailnet.example.com").origin, "https://gw.tailnet.example.com");
 });
 
 test("origin: rejects plaintext non-loopback, single-label https, and loopback unless explicitly allowed", () => {
@@ -83,22 +83,22 @@ test("origin: rejects plaintext non-loopback, single-label https, and loopback u
 });
 
 test("origin: rejects userinfo, query, fragment and non-bare paths", () => {
-  expectCode(() => resolvePlatformOrigin("https://user:pass@gw.tailnet.ts.net"), "insecure-transport");
-  expectCode(() => resolvePlatformOrigin("https://gw.tailnet.ts.net?x=1"), "insecure-transport");
-  expectCode(() => resolvePlatformOrigin("https://gw.tailnet.ts.net#frag"), "insecure-transport");
-  expectCode(() => resolvePlatformOrigin("https://gw.tailnet.ts.net/api"), "insecure-transport");
+  expectCode(() => resolvePlatformOrigin("https://user:pass@gw.tailnet.example.com"), "insecure-transport");
+  expectCode(() => resolvePlatformOrigin("https://gw.tailnet.example.com?x=1"), "insecure-transport");
+  expectCode(() => resolvePlatformOrigin("https://gw.tailnet.example.com#frag"), "insecure-transport");
+  expectCode(() => resolvePlatformOrigin("https://gw.tailnet.example.com/api"), "insecure-transport");
 });
 
 test("origin: platformOriginEquals compares normalised origins", () => {
-  assert.equal(platformOriginEquals("https://gw.tailnet.ts.net", "https://gw.tailnet.ts.net:443"), true);
-  assert.equal(platformOriginEquals("https://gw.tailnet.ts.net", "https://other.tailnet.ts.net"), false);
-  assert.equal(platformOriginEquals("https://gw.tailnet.ts.net", "not a url"), false);
+  assert.equal(platformOriginEquals("https://gw.tailnet.example.com", "https://gw.tailnet.example.com:443"), true);
+  assert.equal(platformOriginEquals("https://gw.tailnet.example.com", "https://other.tailnet.example.com"), false);
+  assert.equal(platformOriginEquals("https://gw.tailnet.example.com", "not a url"), false);
 });
 
 // -------------------------------------------------------------------------------------------------
 // Pure request validation
 // -------------------------------------------------------------------------------------------------
-const ORIGIN = "https://gw.tailnet.ts.net";
+const ORIGIN = "https://gw.tailnet.example.com";
 
 test("request policy: trust endpoints must never carry a bearer credential", () => {
   expectCode(

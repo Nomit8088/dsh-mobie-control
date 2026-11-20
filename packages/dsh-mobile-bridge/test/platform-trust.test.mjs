@@ -12,7 +12,7 @@ import { sha256Hex, verifyEd25519 } from "../src/platform-http.ts";
 import { PlatformTrustStore, TrustSchemaError, TrustHaltedError } from "../src/platform-trust.ts";
 
 const PLATFORM = "plat_test";
-const ORIGIN = "https://gateway.fixture.ts.net";
+const ORIGIN = "https://gateway.fixture.example.com";
 
 function platformKey() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -65,9 +65,9 @@ test("bootstrap TOFU of a keyset from the configured origin", () => {
   assert.equal(store.isHalted(), false);
 });
 
-test("bootstrap rejects an origin that is not a trusted Serve origin", () => {
+test("bootstrap rejects an origin that is a legacy Serve origin", () => {
   assert.throws(
-    () => new PlatformTrustStore({ filePath: tmpFile(), origin: "https://evil.example.com", platformId: PLATFORM }),
+    () => new PlatformTrustStore({ filePath: tmpFile(), origin: "https://legacy.tailnet.ts.net", platformId: PLATFORM }),
     TrustSchemaError,
   );
 });

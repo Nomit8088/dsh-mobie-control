@@ -16,6 +16,32 @@ test('App version reports accept only installed-build values and safe integer bu
 
 const id = (prefix, n = 0) => prefix + Buffer.alloc(16, n).toString('base64url');
 const subject = { accountId: id('acc_'), hostId: 'h_' + '0'.repeat(32), registrationId: id('reg_'), deviceId: 'd_' + '1'.repeat(32) };
+test('public platform origins have one canonical wire identity', () => {
+  assert.equal(p.parsePublicPlatformOrigin('HTTPS://Platform.Example.com:443'), 'https://platform.example.com');
+  for (const origin of ['http://platform.example.com', 'https://one', 'https://10.0.0.1', 'https://[::1]',
+    'https://host.tail.ts.net', 'https://ts.net', 'https://user@platform.example.com', 'https://platform.example.com:8443',
+    'https://platform.example.com/', 'https://platform.example.com?', 'https://platform.example.com#', 'https://a..test']) {
+    assert.equal(p.parsePublicPlatformOrigin(origin), null, origin);
+  }
+});
+
+test('overlay requests and responses validate exact fields without echoing secrets in node responses', () => {
+  const request = { registrationId: subject.registrationId, deviceId: subject.deviceId };
+  const hostname = 'cetus-phone-abcdefgh';
+  const credentials = { authKey: 'tskey-auth-example', hostname, expiresAt: 123456, keyId: 'id-123' };
+  const report = { ...request, tailscaleDeviceId: 'device123', hostname };
+  for (const [parse, valid, invalid] of [
+    [p.parseOverlayEnrollRequest, request, { ...request, deviceId: 'unknown' }],
+    [p.parseOverlayEnrollResponse, credentials, { ...credentials, expiresAt: -1 }],
+    [p.parseOverlayNodeRequest, report, { ...report, hostname: 'arbitrary' }],
+    [p.parseOverlayNodeResponse, { status: 'enrolled' }, { status: 'pending' }],
+  ]) {
+    assert.deepEqual(parse(valid), valid);
+    assert.equal(parse(invalid), null);
+    assert.equal(parse({ ...valid, secret: 'extra' }), null);
+  }
+});
+
 const bindingId = 'b_' + '2'.repeat(32), issuedAt = 1_000_000_000;
 const time = { trusted: true, now: issuedAt + 1000, lastTrustedNow: issuedAt };
 const authEpoch = { account: 1, host: 2, registration: 3, membership: 4, grant: 5 };
@@ -33,7 +59,7 @@ const policy = { schemaVersion: 1, hostId: subject.hostId, policyRevision: 7, mo
   subjectEpochs: [{ ...subject, authEpoch, accountStatus: 'active', registrationStatus: 'enabled', registrationApproval: 'approved' }], revokedLoginSessions: [] };
 const challenge = { schemaVersion: 1, challengeId: id('ch_'), nonce: Buffer.alloc(32, 7).toString('base64url'), purpose: 'business-handshake',
   issuer: 'platform-test', audience: { kind: 'host', hostId: subject.hostId }, subject, loginSessionId: lease.loginSessionId,
-  leaseId: lease.leaseId, bindingId, origin: 'https://platform.example.ts.net', method: 'GET', path: '/mobile/ws',
+  leaseId: lease.leaseId, bindingId, origin: 'https://platform.example.com', method: 'GET', path: '/mobile/ws',
   bodyDigest: '0'.repeat(64), connectionNonce: Buffer.alloc(32, 8).toString('base64url'), issuedAt, expiresAt: issuedAt + 60_000 };
 const control = { schemaVersion: 1, operationId: id('op_'), type: 'instance.mode.set', payload: { hostId: subject.hostId, mode: 'exclusive', exclusiveOwnerAccountId: subject.accountId },
   status: 'submitted', requestedBy: subject.accountId, requestedAt: issuedAt, updatedAt: issuedAt, expectedRevision: 7,
@@ -201,7 +227,8 @@ if (process.argv.includes('--vectors')) {
       { leaseId: id('lease_', 1) }, { loginSessionId: id('ls_', 1) }, { subject: { ...subject, registrationId: id('reg_', 1) } }]) assert.equal(check({ ...challenge, ...patch }).ok, false);
     assert.equal(p.checkPlatformChallenge({ expected: challenge, received: challenge, time, consumedChallengeIds: [challenge.challengeId] }).error, 'auth/replay');
     assert.equal(p.parsePlatformChallenge({ ...challenge, purpose: 'app-login', subject: null, leaseId: null, loginSessionId: null, bindingId: null, connectionNonce: null })?.purpose, 'app-login');
-    assert.equal(p.parsePlatformChallenge({ ...challenge, origin: 'https://evil.example' }), null);
+    assert.equal(check({ ...challenge, origin: 'https://other.example' }).ok, false);
+    assert.equal(p.parsePlatformChallenge({ ...challenge, origin: 'https://legacy.fixture.ts.net' }), null);
     assert.equal(p.parsePlatformChallenge({ ...challenge, path: '/api/v1/../login' }), null);
   });
   const handshake = patch => p.decidePlatformHandshake({ lease, policy, proofChallenge: challenge,

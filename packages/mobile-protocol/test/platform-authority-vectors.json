@@ -4,10 +4,10 @@
   "vectors": [
     {
       "publicKeyRawBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
-      "canonicalUtf8": "{\"audience\":{\"hostId\":\"h_00000000000000000000000000000000\",\"kind\":\"host\"},\"issuer\":\"platform-test\",\"kid\":\"test-k1\",\"payload\":{\"expiresAt\":1000061000,\"issuedAt\":1000001000,\"request\":{\"audience\":{\"hostId\":\"h_00000000000000000000000000000000\",\"kind\":\"host\"},\"challengeId\":\"ch_BQUFBQUFBQUFBQUFBQUFBQ\",\"nonce\":\"BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\",\"origin\":\"https://platform.example.ts.net\",\"schemaVersion\":1},\"schemaVersion\":1,\"serverTime\":1000001000},\"purpose\":\"platform-time\",\"schemaVersion\":1}",
-      "signingBytesBase64url": "eyJhdWRpZW5jZSI6eyJob3N0SWQiOiJoXzAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6Imhvc3QifSwiaXNzdWVyIjoicGxhdGZvcm0tdGVzdCIsImtpZCI6InRlc3QtazEiLCJwYXlsb2FkIjp7ImV4cGlyZXNBdCI6MTAwMDA2MTAwMCwiaXNzdWVkQXQiOjEwMDAwMDEwMDAsInJlcXVlc3QiOnsiYXVkaWVuY2UiOnsiaG9zdElkIjoiaF8wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsImtpbmQiOiJob3N0In0sImNoYWxsZW5nZUlkIjoiY2hfQlFVRkJRVUZCUVVGQlFVRkJRVUZCUSIsIm5vbmNlIjoiQmdZR0JnWUdCZ1lHQmdZR0JnWUdCZ1lHQmdZR0JnWUdCZ1lHQmdZR0JnWSIsIm9yaWdpbiI6Imh0dHBzOi8vcGxhdGZvcm0uZXhhbXBsZS50cy5uZXQiLCJzY2hlbWFWZXJzaW9uIjoxfSwic2NoZW1hVmVyc2lvbiI6MSwic2VydmVyVGltZSI6MTAwMDAwMTAwMH0sInB1cnBvc2UiOiJwbGF0Zm9ybS10aW1lIiwic2NoZW1hVmVyc2lvbiI6MX0",
-      "signingBytesSha256": "8b7ec8e24ecfc247a75a73a14df744dc71c32bd71c434454ed2f8acdd57809d8",
-      "signatureBase64url": "QuiNWM8hiOgwZywxXfBZNQTJYJ_1NfWfLTRN1ISQksfzGIvSJ0iVY59bcLsGy4DtEHp7_LEtlgL8dpLaTwu-Dg",
+      "canonicalUtf8": "{\"audience\":{\"hostId\":\"h_00000000000000000000000000000000\",\"kind\":\"host\"},\"issuer\":\"platform-test\",\"kid\":\"test-k1\",\"payload\":{\"expiresAt\":1000061000,\"issuedAt\":1000001000,\"request\":{\"audience\":{\"hostId\":\"h_00000000000000000000000000000000\",\"kind\":\"host\"},\"challengeId\":\"ch_BQUFBQUFBQUFBQUFBQUFBQ\",\"nonce\":\"BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\",\"origin\":\"https://platform.example.com\",\"schemaVersion\":1},\"schemaVersion\":1,\"serverTime\":1000001000},\"purpose\":\"platform-time\",\"schemaVersion\":1}",
+      "signingBytesBase64url": "eyJhdWRpZW5jZSI6eyJob3N0SWQiOiJoXzAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6Imhvc3QifSwiaXNzdWVyIjoicGxhdGZvcm0tdGVzdCIsImtpZCI6InRlc3QtazEiLCJwYXlsb2FkIjp7ImV4cGlyZXNBdCI6MTAwMDA2MTAwMCwiaXNzdWVkQXQiOjEwMDAwMDEwMDAsInJlcXVlc3QiOnsiYXVkaWVuY2UiOnsiaG9zdElkIjoiaF8wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsImtpbmQiOiJob3N0In0sImNoYWxsZW5nZUlkIjoiY2hfQlFVRkJRVUZCUVVGQlFVRkJRVUZCUSIsIm5vbmNlIjoiQmdZR0JnWUdCZ1lHQmdZR0JnWUdCZ1lHQmdZR0JnWUdCZ1lHQmdZR0JnWSIsIm9yaWdpbiI6Imh0dHBzOi8vcGxhdGZvcm0uZXhhbXBsZS5jb20iLCJzY2hlbWFWZXJzaW9uIjoxfSwic2NoZW1hVmVyc2lvbiI6MSwic2VydmVyVGltZSI6MTAwMDAwMTAwMH0sInB1cnBvc2UiOiJwbGF0Zm9ybS10aW1lIiwic2NoZW1hVmVyc2lvbiI6MX0",
+      "signingBytesSha256": "246b6a5c8df49243d1b0d21c546759042ebb44561589997443424347bf5b040b",
+      "signatureBase64url": "nk5QgyLuVkXT27sF9Mfk1I0-QkbDPLCcs0ymfftNZB_3KqoqxO805oJkl79E99Y0V8r0u9PKZq6E-Cwd5HEnBg",
       "signed": {
         "schemaVersion": 1,
         "purpose": "platform-time",
@@ -23,7 +23,7 @@
             "schemaVersion": 1,
             "challengeId": "ch_BQUFBQUFBQUFBQUFBQUFBQ",
             "nonce": "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY",
-            "origin": "https://platform.example.ts.net",
+            "origin": "https://platform.example.com",
             "audience": {
               "kind": "host",
               "hostId": "h_00000000000000000000000000000000"
@@ -33,7 +33,7 @@
           "issuedAt": 1000001000,
           "expiresAt": 1000061000
         },
-        "signature": "QuiNWM8hiOgwZywxXfBZNQTJYJ_1NfWfLTRN1ISQksfzGIvSJ0iVY59bcLsGy4DtEHp7_LEtlgL8dpLaTwu-Dg"
+        "signature": "nk5QgyLuVkXT27sF9Mfk1I0-QkbDPLCcs0ymfftNZB_3KqoqxO805oJkl79E99Y0V8r0u9PKZq6E-Cwd5HEnBg"
       }
     },
     {

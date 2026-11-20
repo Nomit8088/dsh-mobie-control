@@ -16,7 +16,7 @@
 | 顶栏 菜单 / 鲸鱼娘头像（纯图标）/ 搜索 | src/ui/codex/AppBar.tsx -> CodexAppBar（`avatar`）+ src/ui/brand/WhaleAvatar.tsx（`variant="plain"`） |
 | 搜索输入条 | CodexSearchBar（同一文件） |
 | 横向设备胶囊：全部 / 圆点+电脑名 / 添加电脑 | CodexChipRail + src/ui/codex/view-model.ts#buildDeviceChips |
-| 灰色说明句「连接到你的电脑，以加载最近的对话串。」 | CodexControlScreen 离线分区 |
+| 无已配对电脑时的主操作 | 平台入口可用时打开设置中的账号与实例；独立电脑使用扫码配对。 |
 | 「无法连接 · NOMIT / DAISY」列表行 | CodexControlScreen 离线分区（ListRow） |
 | 顶栏下的工作区横条（点击开选择弹层） | src/ui/codex/WorkspaceRail.tsx（`WorkspaceStrip`） |
 | 会话分组标题行：`[▾/▸] [工作区 · N] [路径]` | src/ui/codex/SessionGroupHeader.tsx（`SessionGroupHeader`） |

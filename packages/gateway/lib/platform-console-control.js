@@ -89,7 +89,8 @@ export function consolePhone(context, phone, peers, accounts, instances, report)
     return page('手机登记详情', `${rows([['登记编号', code(phone.registrationId)], ['设备 ID', code(phone.deviceId)],
         ['账号', userLink(phone.accountId, accounts)], ['密钥指纹', code(phone.deviceKeyFingerprint)],
         ['审核状态', stateLabel(phone.approval)], ['启用状态', stateLabel(phone.status)], ['最近 App 活动', time(phone.lastAppActivityAt)],
-        ['已上报 App 版本', versionNumber(report)], ['最近版本上报', time(report?.lastReportedAt ?? null)],
+        ['Overlay 状态', phone.overlayStatus ? { pending: '等待节点入网', enrolled: '已入网', revoke_pending: '节点待踢', revoked: '节点已撤销' }[phone.overlayStatus] : '尚未入网'],
+        ['Overlay 主机名', phone.overlayHostname ? code(phone.overlayHostname) : '—'], ['已上报 App 版本', versionNumber(report)], ['最近版本上报', time(report?.lastReportedAt ?? null)],
         ['最近审核', time(phone.reviewedAt)], ['审核人', phone.reviewedBy ? userLink(phone.reviewedBy, accounts) : '尚未审核'],
         ['登记时间', time(phone.createdAt)], ['修订号', code(phone.revision)]])}
     ${changed ? '<p><strong>此账号的同一设备 ID 已更换密钥指纹。</strong> 批准前请核实新身份。</p>' : ''}

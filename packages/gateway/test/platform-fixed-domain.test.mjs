@@ -18,7 +18,7 @@ import { PlatformSigning } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
 
 const NOW = 1_800_000_000_000;
-const origin = 'https://gateway.fixture.ts.net';
+const origin = 'https://gateway.fixture.example.com';
 const host = new URL(origin).host;
 const username = 'fixture.admin';
 const password = ' fixtüre 密码 ';

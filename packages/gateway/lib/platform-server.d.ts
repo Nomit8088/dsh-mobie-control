@@ -1,4 +1,5 @@
 import { type ServerOptions as HttpsOptions } from 'node:https';
+import type { OverlayCloud } from './platform-overlay-cloud.ts';
 import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformControl } from './platform-control.ts';
@@ -22,6 +23,7 @@ export interface PlatformDistributionOptions {
 export declare function startPlatform(options: PlatformStoreOptions & {
     signingKey: Buffer | string;
     port: number;
+    overlayCloud?: OverlayCloud;
     fixture?: PlatformControlTestCapability;
     distribution?: PlatformDistributionOptions;
 }): Promise<{

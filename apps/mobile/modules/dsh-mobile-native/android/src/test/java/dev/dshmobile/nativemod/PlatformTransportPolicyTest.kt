@@ -4,7 +4,7 @@ package dev.dshmobile.nativemod
  * Plain-JVM regression for [PlatformTransportPolicy] and [PlatformGenerationGate].
  *
  * Run with `scripts/test-platform.ps1` (kotlinc + `java`, no Android device). It covers the portable
- * transport decisions only; the real socket / system-CA / MagicDNS / SNI / network-switch behaviour
+ * transport decisions only; the real socket / system-CA / system DNS / SNI / network-switch behaviour
  * lives in [PlatformApiTransport] and is A-04 / device-pending.
  */
 internal object PlatformTransportPolicyTest {
@@ -26,11 +26,11 @@ internal object PlatformTransportPolicyTest {
     }
 
     test("origin accepts a real https DNS FQDN and drops :443") {
-      val resolved = PlatformTransportPolicy.parseOrigin("https://host.tailnet.ts.net:443")
-      check(resolved.origin == "https://host.tailnet.ts.net") { resolved.origin }
-      check(resolved.host == "host.tailnet.ts.net")
+      val resolved = PlatformTransportPolicy.parseOrigin("https://host.example.com:443")
+      check(resolved.origin == "https://host.example.com") { resolved.origin }
+      check(resolved.host == "host.example.com")
       check(resolved.port == 443)
-      check(PlatformTransportPolicy.parseOrigin("HTTPS://GW.Tailnet.TS.net").origin == "https://gw.tailnet.ts.net")
+      check(PlatformTransportPolicy.parseOrigin("HTTPS://GW.Example.COM").origin == "https://gw.example.com")
     }
 
     test("origin rejects plaintext, single-label, IP, and unsolicited loopback") {
@@ -43,16 +43,25 @@ internal object PlatformTransportPolicyTest {
     }
 
     test("origin rejects userinfo, query, fragment and paths") {
-      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://user:pass@gw.tailnet.ts.net") }
-      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://gw.tailnet.ts.net?x=1") }
-      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://gw.tailnet.ts.net#f") }
-      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://gw.tailnet.ts.net/api") }
+      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://user:pass@gw.example.com") }
+      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://gw.example.com?x=1") }
+      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://gw.example.com#f") }
+      expectCode(PlatformApiException.ORIGIN_MISMATCH) { PlatformTransportPolicy.parseOrigin("https://gw.example.com/api") }
+    }
+
+    test("rejects private namespaces, trailing dot, extra port, invalid DNS and raw URL suffixes") {
+      for (raw in listOf("https://ts.net", "https://node.TS.NET:443", "https://host.example.",
+        "https://127.1", "https://K.example", "https://host.0xff", "https://host.example:8443", "https://host.example:",
+        "https://host.example/", " https://host.example", "https://host.example?", "https://host.example#",
+        "https://${"a".repeat(64)}.example")) {
+        check(runCatching { PlatformTransportPolicy.parseOrigin(raw) }.exceptionOrNull() is PlatformApiException) { raw }
+      }
     }
 
     test("origin equality compares normalised origins") {
-      check(PlatformTransportPolicy.originsEqual("https://gw.tailnet.ts.net", "https://gw.tailnet.ts.net:443"))
-      check(!PlatformTransportPolicy.originsEqual("https://gw.tailnet.ts.net", "https://other.tailnet.ts.net"))
-      check(!PlatformTransportPolicy.originsEqual("https://gw.tailnet.ts.net", "not a url"))
+      check(PlatformTransportPolicy.originsEqual("https://gw.example.com", "https://gw.example.com:443"))
+      check(!PlatformTransportPolicy.originsEqual("https://gw.example.com", "https://other.example.com"))
+      check(!PlatformTransportPolicy.originsEqual("https://gw.example.com", "not a url"))
     }
 
     test("trust endpoints must never carry a bearer credential") {

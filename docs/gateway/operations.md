@@ -57,9 +57,11 @@ node packages/gateway/lib/cli.js audit --limit 50 --data-dir <DATA_DIR>
 
 新服务从独立目录提供 `GET/HEAD /v1/updates/apk/manifest` 和 `/v1/updates/apk/<artifact>`，仅返回当前 live 选择的 APK，GET 支持单段 Range。APK 上限 256 MiB，清单上限 64 KiB。Android 包签名在构建端完成，使用[离线签名工具](../../tools/release/publish.mjs)对实际 APK 生成更新清单。Gateway 验证更新签名、摘要和二进制清单中必需的 `android:versionCode`，并调用配置的 Android SDK `apksigner` 验证 APK 包签名与唯一预期证书。服务配置只需公钥和签名证书摘要。App 独立验签，系统仍负责实际安装。分发与业务准入独立。字段见[协议 §15](../shared/protocol.md#15-app-在线更新apk2026-10-22)。
 
-## 阶段 B 隔离平台控制面
+<a id="阶段-b-隔离平台控制面"></a>
 
-平台使用独立 `platform.sqlite` 和明确指定的稳定 HTTPS origin，进程固定监听 `127.0.0.1` 的 HTTP 上游并校验 `Host` 与配置的 origin 主机名一致。目标 HTTPS 终止点为 Tailnet 内的 Tailscale Serve。转发头不作为来源或身份凭证。隔离研发仅使用专用数据目录、本机端口和测试凭据。平台协议及中心实现范围见[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)。
+## 公网平台控制面
+
+平台使用独立 `platform.sqlite` 和明确指定的稳定 HTTPS origin，进程固定监听 `127.0.0.1` 的 HTTP 上游并校验 `Host` 与配置的 origin 主机名一致。在同机反向代理终止公网 CA 签发的 HTTPS，监听公网域名的 443 端口，将原始 `Host` 转发至平台的 loopback 端口。控制面域名不可使用 IP、`*.ts.net`、Funnel、自定义端口或路径。Web CSRF 使用完整配置 origin。转发头不作为来源或身份凭证。隔离研发仅使用专用数据目录、本机端口和测试凭据。平台协议及中心实现范围见[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)。
 
 从仓库根执行，先构建 Gateway。以下示例为新的测试平台初始化数据库与首个管理员。预先准备测试用 Ed25519 私钥 PEM。各写命令使用同一 origin 和同一见证文件。
 
@@ -68,7 +70,7 @@ pnpm build:gateway
 
 $authority = '.tmp/platform-b-authority'
 $witness = '.tmp/platform-b-witness/witness.sqlite'
-$origin = 'https://gateway.example-tailnet.ts.net'
+$origin = 'https://platform.example.com'
 $key = Join-Path '.tmp/platform-b-keys' 'signer.pem'
 
 node packages/gateway/lib/cli.js platform-init --data-dir $authority --witness $witness --origin $origin --signing-key-file $key
@@ -88,6 +90,14 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 `platform-status` 和 `platform-audit` 只读检查主库，拒绝未知 schema 和未 checkpoint 的 WAL，不验证见证。`platform-audit` 的 `--limit` 默认为 50，范围 1–500。平台签名密钥和 APK 离线发布密钥分开保管。
 
 **见证 SQLite 必须置于授权库恢复域之外。** 示例中的同级目录只用于本地隔离实验。实际恢复流程必须从授权库备份与回滚范围排除见证，避免一并恢复旧库和旧见证而丢失独立高水位。高水位、issuer 或 origin 无法核实时停止平台授权写入和签发。恢复信任的前提与故障行为见[阶段 B 契约](plans/unified-platform-user-permissions/phase-b-contracts.md)。
+
+## 手机 overlay 登记与撤销
+
+在目标 tailnet 为 Gateway 建立限定 `tag:phone` 的 OAuth client，授予 `auth_keys`、`devices:core` 与 `devices:posture_attributes` 写权限。将 `CETUS_TAILSCALE_CLIENT_ID` 和 `CETUS_TAILSCALE_CLIENT_SECRET_FILE` 传给 `platform-start`，文件仅对服务账号可读；也支持通过 `CETUS_TAILSCALE_CLIENT_SECRET` 提供密钥，两种方式只选一种。`CETUS_TAILSCALE_TAILNET` 默认 `-`，对应 OAuth client 所属网络。全部省略时平台仍可启动，登记返回 `overlay/unavailable`。
+
+管理员批准已启用的手机登记后，App 凭账号访问令牌和设备签名向 `/api/v1/overlay/enroll` 申请一次性预授权 key。key 有效期五分钟、节点持久化，仅在签发响应中交付一次。Gateway 在 key 上写入逐次随机的 `custom:cetusEnrollment` 云端属性；收到 `/api/v1/overlay/nodes` 上报时，核对目标 tailnet 的设备 ID、非外部设备、唯一 `tag:phone`、该属性和预期 hostname。查询或写入姿态属性失败时，先检查 OAuth scope 和相应 tailnet 权限，再重试。
+
+在管理台手机详情查看 hostname 与状态。`pending` 表示等待加入或归属核实；丢失签发响应时，在本轮 key 过期和保护窗口结束后重试。`enrolled` 表示云端已确认归属。停用、撤销登记或停用账号时，平台立即拒绝新授权，并在同一事务持久化撤销任务。`revoke_pending` 表示云端清理仍待确认，已有网络路径可能继续可用。Gateway 先撤销 key，再核实并删除已归属节点；未上报节点按签发属性查找。失败时检查云端连通性、凭据和设备标签，服务每 15 秒处理到期任务，重启也会继续。`revoked` 表示清理完成。审计仅记录 key ID 或设备 ID，排查时勿收集 auth key、OAuth secret 或访问令牌。
 
 ## 阶段 D 隔离共享控制
 
@@ -109,7 +119,7 @@ D24 的管理员接口仅返回最近一次报告的未分配或未知会话元�
 
 ### 隔离启用与复查
 
-1. 用新数据根、独立见证和测试 Ed25519 信任材料执行上文 `platform-init` 和 `platform-bootstrap`。只在获准的目标 Mac 和 Tailnet origin 配置 Serve 到可用的 loopback 端口。确认可信 Host、HTTPS origin、issuer 与 keyset；确认现有 DSH 工程与会话目录可读且保留一致备份。
+1. 用新数据根、独立见证和测试 Ed25519 信任材料执行上文 `platform-init` 和 `platform-bootstrap`。配置公网 DNS、证书与同机反代。由旧 Serve 切换时使用新平台数据目录，App 与 Bridge 配置同一新 origin 并重新登记审核。确认可信 Host、HTTPS origin、issuer 与 keyset；确认现有 DSH 工程与会话目录可读且保留一致备份。
 2. `platform-start` 默认创建 `<data-dir>/release-catalog`。以平台管理员登录，重新登记每台实例与每个账号手机，按总设计核对身份和指纹，再颁发授权。保留 DSH 工程和会话内容；先按主机证据核对未归属清单，以当前修订逐项首次分配。旧 owner、绑定、登录与租约不导入。逐机核对精确 ACK，再让测试账号建立业务连接。真实初始模式、转换和共享的开放条件见阶段 E 交接。
 3. 在 `/console` 用待处理列表定位审核、策略、同步和未知操作。用 `/me` 验证普通用户自身范围，用 `/console/versions` 对照发布与上报。主机在线与控制页共用 60 秒签名联系窗口，重启后等待重新联系。库存保留上次联系和版本上报各自的时间。检查错凭据、旧 schema、逐登录撤销、外部共享接收人失权和在途模式期间的限制修订。
 4. 从停止运行的副本备份主库、见证、日志和制品；见证置于独立故障恢复域。启用前先保留一个实际下载检查基准，记录证书 SPKI、清单原文摘要、APK 摘要与 HEAD/Range。工程证据和真实组合见[阶段 E 交接](plans/unified-platform-user-permissions/phase-e-evidence.md)。
@@ -124,14 +134,14 @@ D24 的管理员接口仅返回最近一次报告的未分配或未知会话元�
 
 1. 停止旧写任务、退役旧 token 入口，核对进程管理器、容器卷、脚本、SSH/scp 账号和旧实例配置。撤销旧服务账号对新发布根的写权限，确保其他实例、直接文件投递和恢复工具无法写入该根。用历史只读服务和新版发布域分别测试，确认旧 token 无法变更 live 或 APK 字节。
 2. 在独立发布根预先上传、校验并发布经批准的签名 APK。若需要延续旧通道，且旧 APK 与原清单可复验并未过期，以旧发布记录核对既有最高 versionCode，再决定保留同一精确制品作为首个 live 或使用递增版本。不要复制旧 live 目录进新发布根，也不要共用数据卷。旧版本历史保留在原库。
-3. `platform-start --distribution-port <PORT> --distribution-host <ADDRESS> --distribution-cert-file <PEM> --distribution-key-file <PEM>` 提供独立只读 HTTPS，默认地址为 `127.0.0.1`。接管既有 App 源时延续原 HTTPS 地址与 SPKI，或事先按 App 信任流程重新配置。Gateway 以现有 App 更新公钥为默认值，隔离验证用 `--update-public-key` 指定测试公钥。发布根持久绑定更新公钥指纹，重启需保持原配置。Android 包签名校验另需 `--apk-java-path <绝对路径>`、`--apk-apksigner-jar <绝对路径>`、`--apk-certificate-sha256 <64 位十六进制摘要>`，三项同时提供。执行文件和 JAR 由运维安装，服务进程只读。使用支持识别 APK Signature Scheme v3.1 的 SDK Build Tools，隔离复跑使用 36.0.0。证书摘要从已批准的同包名安装基线核对。当前门禁仅接受唯一签名者，含证书轮换谱系的 APK 需另行完成信任交接。公开监听只接收分发路径。多设备分发使用保留客户端套接字地址的监听。经 Serve 转发的只读下载共享代理地址的每分钟 30 请求额度。
+3. `platform-start --distribution-port <PORT> --distribution-host <ADDRESS> --distribution-cert-file <PEM> --distribution-key-file <PEM>` 提供独立只读 HTTPS，默认地址为 `127.0.0.1`。接管既有 App 源时延续原 HTTPS 地址与 SPKI，或事先按 App 信任流程重新配置。Gateway 以现有 App 更新公钥为默认值，隔离验证用 `--update-public-key` 指定测试公钥。发布根持久绑定更新公钥指纹，重启需保持原配置。Android 包签名校验另需 `--apk-java-path <绝对路径>`、`--apk-apksigner-jar <绝对路径>`、`--apk-certificate-sha256 <64 位十六进制摘要>`，三项同时提供。执行文件和 JAR 由运维安装，服务进程只读。使用支持识别 APK Signature Scheme v3.1 的 SDK Build Tools，隔离复跑使用 36.0.0。证书摘要从已批准的同包名安装基线核对。当前门禁仅接受唯一签名者，含证书轮换谱系的 APK 需另行完成信任交接。公开监听只接收分发路径。多设备分发使用保留客户端套接字地址的监听。经同一反代转发的只读下载共享代理地址的每分钟 30 请求额度。
 4. 停掉旧监听前记录实际 origin 和字节。切换路由或端口后，用既有 App 配置访问目标入口，比对清单及 APK 摘要、签名、Range。新写者全程只有一个。旧监听从实际下载地址摘除后，再确认撤回能让同一地址的新 GET 返回 404。签名、下载或账本核对异常时暂停流量切换，保留两个目录与操作证据。
 5. 预先校验过的草稿需要按当前 APK 证书配置重新校验。若旧 App live 或已切换的在途操作缺包签名准入记录，保持新 App feed 隔离，保留原根和操作现场。验收需要时使用单独的旧只读监听提供经批准的快照，按本节准备新可信发布域。更新签名公钥或 APK 证书变更要先完成显式信任交接，并核对已安装 App 的信任与覆盖安装要求。
 
 ### 回退前检查
 
 1. 关闭远端业务准入并隔离 Web 发布写流量；保留本机 DSH 工程、会话文件、平台 SQLite、见证和发布根副本。暂停有故障 feed 的对外流量用监听/路由隔离。保持文件现场可供读盘对账。
-2. 对停机副本只读核对 SQLite `PRAGMA user_version`、各主机已应用修订、控制游标、撤销高水位、独立见证和签名 issuer。本版平台 schema 为 6。启动能向前迁移受支持的 1–5 版，回退程序必须能读当前 schema 并通过见证校验。保留当前库与发布根的备份。校验失败或高水位无法证明时维持远程关闭，再建立新信任、重新登记并重新授权。旧租约及控制状态由旧信任域留档。
+2. 对停机副本只读核对 SQLite `PRAGMA user_version`、各主机已应用修订、控制游标、撤销高水位、独立见证和签名 issuer。本版平台 schema 为 7。启动能向前迁移受支持的 1–6 版，回退程序必须能读当前 schema 并通过见证校验。保留当前库与发布根的备份。校验失败或高水位无法证明时维持远程关闭，再建立新信任、重新登记并重新授权。旧租约及控制状态由旧信任域留档。
 3. 在主机和中心按原操作 ID 查询未知副作用，记录 pending、blocked、failed 与确切 ACK，核对本地围栏、ACL 和会话产物。发布操作按实际 live 摘要与原 ID 对账。live 暂时不可读时下载返回 503，待存储恢复后重查原 ID，保留操作与现场。实际摘要可确定且与 previous、target 均不符时冻结该 feed，等待核实。详见[阶段 E 交接](plans/unified-platform-user-permissions/phase-e-evidence.md)。
 4. 回退旧分发监听只允许提供经批准且实际摘要明确的历史快照。若该版本曾撤回或已超过签名有效期，维持分发暂停或发布更高 versionCode 的修复版本。Android 已安装版本按系统规则保留。恢复前重复只读下载和权限检查。
 

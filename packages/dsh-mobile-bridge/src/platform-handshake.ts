@@ -78,7 +78,7 @@ export interface PlatformHandshakeDeps {
   resolveBinding: BindingResolver;
   time: () => PlatformTime;
   verify?: PlatformVerify;
-  /** Platform Serve origin the offer is bound to (must equal the challenge origin). */
+  /** Platform HTTPS origin the offer is bound to (must equal the challenge origin). */
   origin: string;
   now?: () => number;
   sharedVerified?: () => boolean;

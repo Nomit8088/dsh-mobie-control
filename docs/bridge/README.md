@@ -28,7 +28,7 @@ Bridge 是加载到电脑 DSH 进程中的插件。App 经内嵌 tailnet 将 `mo
 
 ## 实施规划
 
-- [Tailscale 多设备接入、账号隔离与 OpenFilm 扩展](plans/tailscale-multi-device-isolation.md)：S1 网络开发中；已确认手机只安装 Cetus APK，先验证内嵌用户态节点及原生 HTTPS/WSS 原型，再完成多手机接入。账号/权限后置并预留统一鉴权适配。内嵌开发原型已接入，构建及登录见[App 开发](../app/development.md#应用内-tailscale-网络原型)；真实 Android/Clash 验收待完成，电脑接入步骤见[开发与配置](development.md#tailscale-接入与现场验收)。
+- [Tailscale 多设备接入、账号隔离与 OpenFilm 扩展](plans/tailscale-multi-device-isolation.md)：S1 网络开发中；已确认手机只安装 Cetus APK，先验证内嵌用户态节点及原生 HTTPS/WSS 原型，再完成多手机接入。账号/权限后置并预留统一鉴权适配。内嵌开发原型已接入，构建及登录见[App 开发](../app/development.md#应用内-tailscale-网络原型)；真实 Android/Clash 验收待完成，电脑接入步骤见[开发与配置](development.md#tailscale-接入与现场验收)。手机交互式 Tailscale 登录与「先入 Tailnet 再登录平台」由[公网控制面规划](../gateway/plans/public-control-plane.md)替代。当前平台部署方式见[部署手册](../../deploy/README.md)。
 
 ## 状态与历史
 

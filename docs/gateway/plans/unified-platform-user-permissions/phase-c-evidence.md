@@ -182,3 +182,48 @@ node --permission '--allow-fs-read=*' --test --test-isolation=none --test-name-p
 - 探针命令（仓库根）：`node --test --test-isolation=none --test-reporter=dot --test-reporter-destination=.tmp/integration-clean.out tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs` → exit 0。真实根 catalog 与真实宿主持久行测试需显式设置 `DSH_CATALOG_RUNTIME` / `DSH_PHASE_A_RUNTIME_ROOT` 后才运行，本轮未重跑。
 - 本次保持工作区交付，版本、发布和部署状态未变。已有历史探针文件保留。C20、真实独享闭环及独立验收仍开放。
 
+## 真实 Mac + 真桥装配与 C20 尝试（2026-11-19）
+
+按要求把 `@dsh-mobile/bridge` 装到目标 Mac 上运行的 DSH，接入真实平台控制面，尝试 C20 真实独享闭环；验证后清理。结论：**信任与宿主登记已在真实 Serve HTTPS 下打通，但“独享业务访问”被 A-05 durable provider 的产物硬钉阻断（fail-closed），C20 仍待验**。
+
+环境：Mac mini macOS 26.6.2 (25G83) arm64；全局 dsh `0.2.2-rc.4`（`/opt/homebrew/lib/node_modules/@deepseek-ai/dsh`）、cordis `4.1.0`、后端 `@deepseek-ai/dsh-session-persistence-jsonl` `0.2.2-rc.4`；Tailscale `1.104.7`；platform origin `https://ymingmac-mini.tail80d7b0.ts.net`（`tailscale serve --bg 18444` 终止 HTTPS、仅 Tailnet，上游 loopback `127.0.0.1:18444`）。平台控制面在同一 Mac 重建并运行：issuer `platform_2I3uigz31y5RKK8eR13r2g`、lab-admin `acc_damBaqtyJL6ckGetBGksrQ`、schema4/generation5。bridge `0.2.0`（工作区 hoisted 打包）手动装入隔离 `DSH_HOME=/tmp/a04-dsh-home` 的 web profile，config 设 `platformOrigin`、`platformId=platform_2I3uigz31y5RKK8eR13r2g`、`platformControlEnabled: true`。
+
+- bridge 启动监听 `127.0.0.1:3199`（web）、`100.102.47.126:3780`（bridge tailnet TLS）、`127.0.0.1:3781`（admin）。
+- 首轮 `plane.start()` 失败 `connect ECONNREFUSED 100.102.47.126:443`——上一轮清理执行了 `tailscale serve --https=443 off`，443 无监听。恢复 `tailscale serve --bg 18444` 后重启，`plane.start-ok registered=true`。
+- 平台 `platform-audit` 新增 `instance.register h_34b10dd594d6442c3b39a0efd7a2e838`（此前仅 `keyset.initialized`、`account.bootstrap`）。即 `registerHost`→`POST /api/v1/bridge/registrations` 在真实 Serve HTTPS 下成功，宿主已登记。
+- 但 `plane.businessAvailable=false`、`providerIdentity=false`（未启 `platformProviderEnabled`）。
+
+A-05 硬阻断（源码定位）：
+- `packages/dsh-mobile-bridge/src/platform-plane.ts:404-406` `businessAvailable = available && hasDomainAuthority()`；`hasDomainAuthority()`（`:243-254`）要求 `providerIdentity`（durable provider），否则恒 false。准入门 `verified: () => this.hasDomainAuthority()`（`:331-351`）注释明确“Identity and catalog observations alone cannot authorize business admission. A running control loop is NOT evidence of A-05.”
+- 启用 provider 需 `mobile-platform-provider` 的 `apply()`（`packages/dsh-mobile-bridge/src/platform-provider.ts:54-70`）：硬钉 `version="0.2.2-rc.1"`（同时校验 `@deepseek-ai/dsh` 运行时与后端 `@deepseek-ai/dsh-session-persistence-jsonl`）、cordis 精确 `4.1.0` 且入口 sha256 `627409afa06a265f7253200d3bc4648e88805c39fd3768568eb9b9518a31fe8f`、后端 sha256 `69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7`。本机安装 `0.2.2-rc.4`（运行时与后端均是）→ `assertManifest` 抛 `provider: unsupported installed artifact`，provider 无法绑定。（该硬钉已在同日改为动态适配，见下节。）
+- 因此 `businessAvailable` 恒 false，`/mobile/v3` 独享业务准入 fail-closed：真机即使完成登录/登记/租约，业务连接也会被拒。C20 的“新信任 + 登记”已真实完成，“独享访问”无法在本机（rc.4）闭合。
+
+附带发现（当时）：provider 把 `0.2.2-rc.1` 产物钉死为硬编码，任何更新版本的 dsh（如本机 rc.4）都无法启用业务面。该问题已按用户要求改为动态适配，见下节。
+
+### 产物适配改为动态（2026-11-19，用户要求“不要硬编码”）
+
+问题：`packages/dsh-mobile-bridge/src/platform-provider.ts` 的 `apply()` 把 dsh/后端版本与 cordis、后端入口 sha256 全部硬编码为同一 `0.2.2-rc.1` 构建，导致已升级的宿主（目标 Mac 与本机均为 `0.2.2-rc.4`）无法绑定 provider，业务面恒 fail-closed。
+
+改法（同一文件 `platform-provider.ts`）：
+- 版本改为**兼容家族**，不再钉具体 patch/pre-release：`supportedDsh` 接受 `0.2.x`（`patch>=1`，即 engines.dsh `>=0.2.1-rc.2 <0.3.0` 的范围），`majorOf(cordis.version)===4` 接受 Cordis 4.x 主线；`installedManifest()` 只校验包名与 version 类型。
+- 摘要改为**装载时动态计算**：`backendSha256 = hash(readFileSync(entry))`，仅要求导入前后一致（`JSONL artifact changed during load`），并作为内容键 `url.searchParams.set("cetus", backendSha256)` 防缓存复用；不再与固定常量比对。
+- 结构安全不变：仍 `ctx instanceof Context`、`ctx.reflect._getImpl` 函数性检查、`_getImpl("sessionPersistence", false)` 无既有注册、`child.uid` 父子 fiber 归属校验、物理域 inode 与 boot fence、`ProviderWriterRegistry` 未归属/停止检测。
+- `ProviderIdentity.backendVersion/backendSha256` 记录**实际安装**的版本与摘要（不再报常量），便于证据对账；`bindPlatformProvider` 从挂载记录读取。
+
+验证（Windows，本地已装 `0.2.2-rc.1`）：`node --test packages/dsh-mobile-bridge/test/platform-provider.test.mjs` 2/2 通过（`backendVersion` 断言改为动态取 `package.json` 版本）；`node --test --test-concurrency=1 packages/dsh-mobile-bridge/test/*.test.mjs` = 587 tests / 586 pass / 0 fail / 1 skip。另用临时 runtime-root（`package.json` 版本改为 `0.2.2-rc.4`、`node_modules` 用 junction 指向真实安装）复跑 provider 测试 2/2 通过，且 `apply()` 对 `0.2.2-rc.4` 越过版本门（仅在伪 `ctx` 上报 `Cordis runtime mismatch`），对 `0.3.0`/`0.2.0` 报 `provider: unsupported dsh line`——即“新版宿主可绑定、跨界版本仍 fail-closed”。
+
+影响与边界：动态适配只解除“产物版本钉死”，不改变 A-05 的其它准入（`businessAvailable` 仍需 `providerIdentity` + `policy` + `claim` + `checkpoint` + `domain` 且 owner 匹配）。C20 真实独享闭环仍需在**启用真 provider 行**（`mobile-platform-provider`，配置 `runtimeRoot`/`root`）的 Mac rc.4 环境重跑，本次未重跑，C20 仍待验。
+
+### 目标 Mac（rc.4）真产物 provider 装配验证（2026-11-19）
+
+为确认动态适配在真实目标宿主上生效，在目标 Mac 用真实安装直接跑 `mobile-platform-provider` 的 `apply()` + `bindPlatformProvider()`（真实 Cordis `Context`；`runtimeRoot=/opt/homebrew/lib/node_modules/@deepseek-ai/dsh` 即 dsh `0.2.2-rc.4`、cordis `4.1.0`、后端 `dsh-session-persistence-jsonl` `0.2.2-rc.4`；`root=/tmp/a04-prov/sessions`）：
+
+- `runtime dshVersion 0.2.2-rc.4` → `APPLY_OK`（版本门、manifest、Cordis major、后端 sha、`_getImpl("sessionPersistence", false)` 无既有注册、jsonl 子挂载与 owner 校验均通过）。
+- `BIND_OK {"backendVersion":"0.2.2-rc.4","backendSha256":"69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7","providerGeneration":"<uuid>","hostMatch":true,"canonicalRoot":"/private/tmp/a04-prov/sessions"}`。
+
+即动态适配在**真实 rc.4 产物**上成功挂载并绑定 provider（`backendVersion` 报 rc.4；sha 与历史常量一致，说明后端模块源码未变、旧钉死在版本字符串而非摘要）。先前 `provider: unsupported installed artifact` 的版本阻断已消除。
+
+C20 仍未完成的原因（本次实测）：
+- 真机侧：Tailnet 上 `cetus-android-1` 当时 **offline**（last seen 1h ago），本机 `adb devices -l` 为空，无法做真机独享业务访问。
+- 组合侧：完整 C20 需一套“由 bridge provider 接管 `sessionPersistence`”的 DSH 组合——标准 `dsh web` 已由 `dsh-base` 的 `session-persistence-jsonl` 行占用（`cordis.patch.yml:138-141 root: dshHomePath('sessions')`），而 `platform-provider.ts:82` 在已有 `sessionPersistence` 注册时抛 `provider: existing persistence registration`；该组合属 A-05 生产装配范围，无法在运行中的 stock profile 开关。
+- 结论：本轮证明“动态适配在真实 rc.4 可绑定 provider”；C20 真实独享访问仍需（1）真机在线、（2）专用 A-05 组合与平台 `exclusive` 模式/claim/checkpoint 驱动，C20 仍待验。测试文件已清理（Mac `/tmp/a04-bridge2*`、`/tmp/a04-prov` 已删，无残留进程，`tailscale serve` 无配置）。

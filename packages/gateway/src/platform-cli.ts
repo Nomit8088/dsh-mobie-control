@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { originCheck, parseCanonical } from './platform-http-wire.ts';
+import { parsePublicPlatformOrigin } from '@dsh-mobile/protocol';
+import { overlayCloudFromEnv } from './platform-overlay-cloud.ts';
+import { parseCanonical } from './platform-http-wire.ts';
 import { platformServices, startPlatform } from './platform-server.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, witnessOutsideDirectory } from './platform-store.ts';
@@ -26,15 +28,16 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
     console.log(JSON.stringify(cmd === 'platform-audit' ? status.audit : status, null, 2));
     return;
   }
-  if (!values.origin || !originCheck(values.origin) || !values.witness) {
-    throw new Error('platform write commands require --origin https://host.tailnet.ts.net and --witness <outside-authority-restore-path>');
+  const origin = parsePublicPlatformOrigin(values.origin);
+  if (!origin || !values.witness) {
+    throw new Error('platform write commands require --origin https://platform.example.com and --witness <outside-authority-restore-path>');
   }
   const dataDir = resolve(values['data-dir']);
   const witnessPath = resolve(values.witness);
   if (!witnessOutsideDirectory(dataDir, witnessPath)) {
     throw new Error('platform witness must be stored outside the authority data directory');
   }
-  const options = { dbPath, origin: values.origin, witnessPath };
+  const options = { dbPath, origin, witnessPath };
   const keyFile = values['signing-key-file'];
   if (cmd === 'platform-start' || cmd === 'platform-init' || cmd === 'platform-publish-keyset') {
     if (!keyFile) throw new Error('platform signing requires --signing-key-file <Ed25519 PEM>');
@@ -59,7 +62,7 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
       throw new Error('App APK admission requires --apk-java-path, --apk-apksigner-jar and --apk-certificate-sha256 together');
     }
     const apkSignature = javaPath && apksignerJarPath && certificateSha256 ? { javaPath, apksignerJarPath, certificateSha256 } : undefined;
-    const live = await startPlatform({ ...options, signingKey: readFileSync(resolve(keyFile!)), port,
+    const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), signingKey: readFileSync(resolve(keyFile!)), port,
       distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature } });
     console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort }));
     const shutdown = () => { void live.close(); };

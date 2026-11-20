@@ -7,13 +7,15 @@ export declare function platformWebSession(req: IncomingMessage): {
     token: string;
     csrf: string;
 } | null;
+import type { PlatformOverlay } from './platform-overlay.ts';
 export declare class PlatformWeb {
+    private readonly overlay?;
     private readonly store;
     private readonly auth;
     private readonly control;
     private readonly resources;
     private readonly versions;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory);
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay);
     private versionItems;
     private appVersions;
     private origin;

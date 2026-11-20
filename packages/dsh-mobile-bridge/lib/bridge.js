@@ -6,7 +6,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk } from "@dsh-mobile/protocol";
 import { encodePairingUri } from "@dsh-mobile/protocol";
@@ -47,7 +47,7 @@ import { MobileTransport } from "./transport.js";
 import { PlatformPlane } from "./platform-plane.js";
 import { PlatformSessionError, platformSessionHostRequestId } from "./platform-session-service.js";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
-import { bindPlatformProvider } from "./platform-provider.js";
+import { bindPlatformProvider, serviceName } from "./platform-provider.js";
 import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.js";
 /** Client-minted upload ids are URL-safe and stable across reconnects. */
 const UPLOAD_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
@@ -819,11 +819,33 @@ export class Bridge {
         // there is no verified provider identity or no business endpoint was
         // advertised; a reporting failure is warn-only and must never block the
         // rest of start().
-        const endpointReport = platformBusinessEndpointReport({
-            available: platformPlane !== undefined && (platformPlane.providerIdentity !== undefined || this.platformTest?.coordinatedTest !== undefined),
+        // While the platform business path is not yet authorized the transport
+        // advertises an empty `wsUrl`, but a verified provider still needs its
+        // endpoint reported so the first fixed-owner claim can be fenced. In that
+        // bootstrap case derive the endpoint from the bound listener instead.
+        const providerPresent = platformPlane !== undefined
+            && (platformPlane.providerIdentity !== undefined || this.platformTest?.coordinatedTest !== undefined);
+        let endpointReport = platformBusinessEndpointReport({
+            available: providerPresent,
             wsUrl: this.wsUrl,
             spkiFingerprint: tls.spkiFingerprint,
         });
+        if (endpointReport === null && providerPresent && started.port !== undefined
+            && tls.spkiFingerprint !== "" && started.listenAddress !== ""
+            && started.listenAddress !== "0.0.0.0" && started.listenAddress !== "::") {
+            const host = started.listenAddress.includes(":") ? "[" + started.listenAddress + "]" : started.listenAddress;
+            endpointReport = {
+                socketUrl: "wss://" + host + ":" + started.port + "/mobile/v3",
+                tlsSpkiSha256B64: Buffer.from(tls.spkiFingerprint, "base64url").toString("base64"),
+            };
+        }
+        // Advertise the derived endpoint even before business authorization is first
+        // granted: the transport fixed its `wsUrl` at start() while
+        // `businessAvailable` was still false, so mirror the reported socket here.
+        // Actual admission is still decided per connection by `hasDomainAuthority()`.
+        if (endpointReport !== null && this.wsUrl === "") {
+            this.wsUrl = endpointReport.socketUrl;
+        }
         if (platformPlane !== undefined && endpointReport !== null) {
             try {
                 await platformPlane.reportBusinessEndpoint(endpointReport);
@@ -1003,22 +1025,32 @@ export class Bridge {
         };
     }
     /**
-     * Build and start the platform plane when a trusted Serve origin is
+     * Build and start the platform plane when a trusted public HTTPS origin is
      * configured. Trust bootstrap is best-effort: a network failure halts new
      * platform authorization (the handshake then rejects with
      * `authority/unavailable`) but never prevents the legacy mobile/v2 bridge
      * from starting.
      */
     async startPlatformPlane() {
-        const origin = this.config.platformOrigin;
+        const configuredOrigin = this.config.platformOrigin;
         const platformId = this.config.platformId;
-        if (!origin || !platformId || !this.hostIdentity)
+        if (!configuredOrigin || !platformId || !this.hostIdentity)
             return undefined;
+        const origin = parsePublicPlatformOrigin(configuredOrigin);
+        if (!origin)
+            throw new Error("bridge platformOrigin requires a public HTTPS DNS origin");
         let provider;
         if (this.config.platformProviderEnabled === true) {
             try {
                 if (!this.config.platformHistoryRoot)
                     throw new Error("provider: expected history root required");
+                // The provider row can be mounted by a later patch layer than this bridge
+                // row, so its service may not exist at bridge start. Wait briefly for it
+                // rather than permanently disabling the whole business plane.
+                const deadline = Date.now() + 5000;
+                while (this.ctx.get(serviceName) === undefined && Date.now() < deadline) {
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                }
                 provider = await bindPlatformProvider({ root: this.config.platformHistoryRoot,
                     reader: this.ctx, publicKey: this.hostIdentity.publicKey,
                     hostId: this.hostId, bootId: this.hostBootId });

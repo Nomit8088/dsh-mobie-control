@@ -1,0 +1,10 @@
+{$CETUS_PLATFORM_ORIGIN} {
+	@upgrade header Upgrade *
+	respond @upgrade 404
+	reverse_proxy 127.0.0.1:{$CETUS_PLATFORM_PORT:8444} {
+		header_up -Forwarded
+		header_up -X-Forwarded-For
+		header_up -X-Forwarded-Host
+		header_up -X-Forwarded-Proto
+	}
+}

@@ -17,7 +17,7 @@ import { platformServices, startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
 
-const origin = 'https://gateway.fixture.ts.net';
+const origin = 'https://gateway.fixture.example.com';
 const host = new URL(origin).host;
 const username = 'fixture.admin';
 const password = ' fixtüre 密码 ';
@@ -98,7 +98,7 @@ function readCookie(response, name, maxAge) {
   return cookie;
 }
 
-async function setup(t, fixture, clock) {
+async function setup(t, fixture, clock, overlayCloud) {
   const dir = mkdtempSync(join(tmpdir(), 'gateway-platform-http-'));
   const dbPath = join(dir, 'authority', 'platform.sqlite');
   const witnessPath = join(dir, 'witness', 'platform.sqlite');
@@ -114,7 +114,7 @@ async function setup(t, fixture, clock) {
   try { new PlatformSigning(store, signingKey).initialize(); } finally { store.close(); }
   const restart = async (capability = fixture) => {
     await live?.close();
-    live = await startPlatform({ ...options, port: 0, signingKey, fixture: capability,
+    live = await startPlatform({ ...options, port: 0, signingKey, fixture: capability, overlayCloud,
       fault(point) {
         if (point !== 'after-witness' || failAfterWitness === undefined) return;
         if (failAfterWitness === 0) {
@@ -140,6 +140,56 @@ async function setup(t, fixture, clock) {
     },
   };
 }
+
+test('signed overlay lifecycle fences concurrent issue and reconciles a failed delete after restart', async t => {
+  const nodes = new Map();
+  let marker, mintCount = 0, failDelete = true;
+  const deleted = [];
+  const cloud = {
+    async mint(value) { marker = value; mintCount++; return { keyId: 'key1', authKey: 'tskey-auth-once', expiresAt: Date.now() + 300000 }; },
+    async owned(value, id) { return [...nodes.values()].filter(node => node.marker === value && (!id || node.id === id)); },
+    async revokeKey(id) { assert.equal(id, 'key1'); },
+    async remove(id) { if (failDelete) throw Error('cloud offline'); deleted.push(id); nodes.delete(id); },
+  };
+  let now = Date.now();
+  const start = now;
+  const env = await setup(t, undefined, { wall: () => now, monotonic: () => now - start }, cloud);
+  const { call } = env;
+  await activate(call, env.bootstrap().token);
+  const web = await webLogin(call);
+  const phone = identityKey();
+  const login = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
+  const proof = (path, body) => prepareProof(call, { path, body, key: phone, token: login.accessToken, identity: { deviceId } });
+  const { registrationId } = expectJson(await (await proof('/api/v1/registrations/phones', { deviceId, publicKey: phone.raw })).send(), 202);
+  const subject = { deviceId, registrationId };
+  const enroll = () => proof('/api/v1/overlay/enroll', subject);
+  const control = (type, fields, expectedRevision) => post(call, '/api/v1/admin/control-operations', { type, operationId: operationId(), expectedRevision, payload: { registrationId, ...fields } }, web.headers);
+  expectError(await (await enroll()).send(), 403, 'device/not-approved');
+  expectJson(await control('registration.approval.set', { approved: true }, 0), 200);
+  const requests = await Promise.all([enroll(), enroll()]);
+  const replies = await Promise.all(requests.map(p => p.send()));
+  assert.equal(mintCount, 1);
+  const { hostname, authKey } = expectJson(replies.find(r => r.status === 200), 200);
+  assert.equal(authKey, 'tskey-auth-once');
+  expectError(replies.find(r => r.status === 503), 503, 'overlay/unavailable');
+  nodes.set('host', { hostname, marker: 'other-registration', id: 'host' });
+  nodes.set('phone', { hostname, marker, id: 'phone' });
+  const report = id => proof('/api/v1/overlay/nodes', { ...subject, hostname, tailscaleDeviceId: id });
+  expectError(await (await report('host')).send(), 409, 'overlay/mismatch');
+  for (let i = 0; i < 2; i++) assert.deepEqual(expectJson(await (await report('phone')).send(), 200), { status: 'enrolled' });
+  expectError(await (await enroll()).send(), 409, 'overlay/already-enrolled');
+  expectJson(await control('registration.status.set', { status: 'disabled' }, 1), 200);
+  expectError(await (await enroll()).send(), 403, 'device/not-approved');
+  const status = () => env.readDb('SELECT status FROM platform_overlay_nodes')[0].status;
+  assert.equal(status(), 'revoke_pending');
+  assert.ok(!JSON.stringify([...env.readDb('SELECT * FROM platform_overlay_nodes'), ...env.audit()]).includes(authKey));
+  failDelete = false; now += 20_000;
+  await env.restart();
+  for (let i = 0; i < 100 && status() !== 'revoked'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(status(), 'revoked');
+  assert.deepEqual(deleted, ['phone']);
+  assert.ok(nodes.has('host'));
+});
 
 async function webCsrf(call, session) {
   const response = await call('/api/v1/auth/web-csrf', { headers: session ? { Cookie: session } : {} });
@@ -198,7 +248,7 @@ function prepareRefresh(call, key, token, requestId) {
   return prepareProof(call, { path: '/api/v1/auth/refresh', body: { requestId }, identity: { deviceId }, key, token });
 }
 
-test('Web auth requires an exact Serve Host, Origin and session CSRF and audits the real actor', async t => {
+test('Web auth requires an exact public Host, Origin and session CSRF and audits the real actor', async t => {
   const env = await setup(t);
   const { call } = env;
   const preauth = await webCsrf(call);

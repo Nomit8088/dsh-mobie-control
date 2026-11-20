@@ -21,8 +21,9 @@
 
 ## 已确认需求的技术方案
 
-- [统一管理平台：用户、设备、实例权限与会话共享](gateway/plans/unified-platform-user-permissions.md)：规划，开发前契约已确认；Mac mini / Tailnet 内平台、统一账号与审核、独享/共享、逐登录撤销和有限离线，App 单账号切换与 Web 发布；按新版本重新登记，不迁移旧身份。阶段 A 已形成[工程契约](gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)及[实施证据](gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)，仅独立共享基础与探针；独立复核为条件通过，用户已授权按[阶段 B 隔离准入](gateway/plans/unified-platform-user-permissions/phase-b-entry.md)开始控制面研发，阶段 B 中心端已实现并有隔离集成证据。设备与全局宿主协调仍是实际能力启用门。见[阶段 B 证据](gateway/plans/unified-platform-user-permissions/phase-b-evidence.md)。
-- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](bridge/plans/tailscale-multi-device-isolation.md)：S1 tailnet-only 改造已有开发源码、待真实设备验收；单 APK、网络和 NAS/OpenFilm 后续规划继续有效。旧账号、工作区授权及一账号一 OS 实例边界以统一平台设计的替代说明为准。
+- [统一管理平台：用户、设备、实例权限与会话共享](gateway/plans/unified-platform-user-permissions.md)：规划，开发前契约已确认；统一账号与审核、独享/共享、逐登录撤销和有限离线，App 单账号切换与 Web 发布；按新版本重新登记，不迁移旧身份。原「Mac mini / Tailnet 内平台、先入网再登录」由[公网控制面与平台代发 overlay](gateway/plans/public-control-plane.md)替代。阶段 A 已形成[工程契约](gateway/plans/unified-platform-user-permissions/phase-a-contracts.md)及[实施证据](gateway/plans/unified-platform-user-permissions/phase-a-evidence.md)，仅独立共享基础与探针；独立复核为条件通过，用户已授权按[阶段 B 隔离准入](gateway/plans/unified-platform-user-permissions/phase-b-entry.md)开始控制面研发，阶段 B 中心端已实现并有隔离集成证据。设备与全局宿主协调仍是实际能力启用门。见[阶段 B 证据](gateway/plans/unified-platform-user-permissions/phase-b-evidence.md)。
+- [公网控制面与平台代发 overlay 入网](gateway/plans/public-control-plane.md)：已实现（2026-11-20 源码落地，公网与真机组合待现场验收）。公网 HTTPS、单次 tagged key 和独立业务网络的配置见[部署手册](../deploy/README.md)。
+- [Tailscale 多设备、账号隔离与 OpenFilm 扩展](bridge/plans/tailscale-multi-device-isolation.md)：S1 tailnet-only 改造已有开发源码、待真实设备验收；单 APK、网络和 NAS/OpenFilm 后续规划继续有效。旧账号、工作区授权及一账号一 OS 实例边界以统一平台设计的替代说明为准。手机交互式 Tailscale 登录由公网控制面规划替代。
 
 ## 仓库治理
 

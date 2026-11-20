@@ -27,7 +27,7 @@ import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/plat
 import { sha256Hex, verifyEd25519 } from "../../../packages/dsh-mobile-bridge/src/platform-http.ts";
 import { platformEd25519Verify } from "../src/agent/platform-verify.ts";
 
-const ORIGIN = "https://gateway.fixture.ts.net";
+const ORIGIN = "https://gateway.fixture.example.com";
 const SOCKET_URL = "wss://gateway.fixture.ts.net/mobile/v3";
 const PLATFORM = "plat_fixture";
 const HOST_ID = `h_${"1".repeat(32)}`;
@@ -285,7 +285,7 @@ test("business store refuses an untrusted clock before it activates or opens a s
   const f = fixture();
   const { store, account, transport } = makeStore(f, { accountOptions: { trusted: false } });
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
-  assert.deepEqual(result, { ok: false, error: "connection-unavailable" });
+  assert.deepEqual(result, { ok: false, error: "connection-unavailable", stage: "syncTime", code: "time-untrusted" });
   assert.deepEqual(account.calls, ["syncTime"]);
   assert.equal(transport.opened.length, 0);
   assert.equal(store.getSnapshot().active, null);
@@ -297,7 +297,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
     accountOptions: { binding: async () => ({ ok: false, error: "resource/not-found", recoverable: true }) },
   });
   assert.deepEqual(await missing.store.connect({ hostId: HOST_ID, registrationId: f.registrationId }),
-    { ok: false, error: "resource/not-found", recoverable: true });
+    { ok: false, error: "resource/not-found", recoverable: true, stage: "binding" });
   assert.deepEqual(missing.account.calls, ["syncTime", "getBusinessBinding"]);
   assert.equal(missing.transport.opened.length, 0);
 
@@ -307,7 +307,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
     accountOptions: { binding: async () => ({ ok: true, value: { ...f2.verifiedBinding, hostId: `h_${"9".repeat(32)}` } }) },
   });
   assert.deepEqual(await mismatched.store.connect({ hostId: HOST_ID, registrationId: f2.registrationId }),
-    { ok: false, error: "binding-invalid" });
+    { ok: false, error: "binding-invalid", stage: "binding" });
   assert.deepEqual(mismatched.account.calls, ["syncTime", "getBusinessBinding"]);
   assert.equal(mismatched.transport.opened.length, 0);
 
@@ -317,7 +317,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
     accountOptions: { binding: async () => ({ ok: true, value: { ...f3.verifiedBinding, bindingId: `b_${"9".repeat(32)}` } }) },
   });
   assert.deepEqual(await tampered.store.connect({ hostId: HOST_ID, registrationId: f3.registrationId }),
-    { ok: false, error: "binding-invalid" });
+    { ok: false, error: "binding-invalid", stage: "binding" });
   assert.equal(tampered.transport.opened.length, 0);
 
   // An already-revoked/unknown enrollment is refused by the bridge handshake itself, so nothing is
@@ -325,7 +325,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
   const f4 = fixture({ bindingResolvable: false });
   const revoked = makeStore(f4);
   assert.deepEqual(await revoked.store.connect({ hostId: HOST_ID, registrationId: f4.registrationId }),
-    { ok: false, error: "connection-unavailable" });
+    { ok: false, error: "connection-unavailable", stage: "ws", code: "authority/unavailable" });
   assert.deepEqual(revoked.account.calls, ["syncTime", "getBusinessBinding", "activate"]);
   assert.equal(revoked.store.getSnapshot().active, null);
 });
@@ -337,7 +337,7 @@ test("business store never publishes active when a logout races the scope accept
     accountOptions: { scopeOnGet: () => null },
   });
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
-  assert.deepEqual(result, { ok: false, error: "connection-unavailable" });
+  assert.deepEqual(result, { ok: false, error: "connection-unavailable", stage: "acceptScope", code: "stale-generation" });
   assert.deepEqual(account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
   assert.equal(store.getSnapshot().active, null);
 });
@@ -753,4 +753,33 @@ test("ordinary session follow and full file/PDF reads keep exact session and ver
   live("S", "sub-S", 4);
   live("T", "sub-T", 2);
   assert.deepEqual(store.getSnapshot().history.records.map((row) => row.event.seq), [2]);
+});
+
+
+test("platform dial failures preserve only allowlisted native codes", async () => {
+  for (const [nativeCode, code] of [["ERR_TLS_PIN_MISMATCH", "ERR_TLS_PIN_MISMATCH"], ["secret-account", "authority/unavailable"]]) {
+    const f = fixture();
+    const transport = fakeTransport(f);
+    transport.openSocket = (_url, _pin, handlers) => {
+      queueMicrotask(() => handlers.onError("sensitive socket address", nativeCode));
+      return { close() {}, send() {} };
+    };
+    const { store } = makeStore(f, { transport });
+    assert.deepEqual(await store.connect({ hostId: HOST_ID, registrationId: f.registrationId }),
+      { ok: false, error: "connection-unavailable", stage: "ws", code });
+  }
+});
+
+
+test("lease and scope failures preserve their actionable details", async () => {
+  const f = fixture();
+  const denied = { ok: false, error: "server", recoverable: false, status: 403, code: "permission/denied", detail: "missing-phone-grant" };
+  const storage = { ok: false, error: "storage", recoverable: true, code: "storage/invalid-key" };
+  for (const [stage, failure] of [["activate", denied], ["acceptScope", storage]]) {
+    const account = fakeAccount(f);
+    account[stage] = async () => failure;
+    const { store } = makeStore(f, { account });
+    assert.deepEqual(await store.connect({ hostId: HOST_ID, registrationId: f.registrationId }), { ...failure, stage });
+    assert.equal(store.getSnapshot().active, null);
+  }
 });

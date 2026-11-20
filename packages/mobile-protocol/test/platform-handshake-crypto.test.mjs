@@ -15,7 +15,7 @@ const challenge = { schemaVersion: 1, challengeId: 'ch_' + Buffer.alloc(16).toSt
   nonce: Buffer.alloc(32, 5).toString('base64url'), purpose: 'business-handshake', issuer: lease.hostId, audience: deviceAudience,
   subject: { accountId: lease.accountId, hostId: lease.hostId, registrationId: lease.registrationId, deviceId: lease.deviceId },
   loginSessionId: lease.loginSessionId, leaseId: lease.leaseId, bindingId, connectionNonce,
-  origin: 'https://platform.example.ts.net', method: 'GET', path: '/mobile/v3',
+  origin: 'https://platform.example.com', method: 'GET', path: '/mobile/v3',
   bodyDigest: createHash('sha256').update(p.platformCanonicalJson(offer)).digest('hex'), issuedAt: lease.issuedAt, expiresAt: lease.issuedAt + 60_000 };
 const time = { trusted: true, now: lease.issuedAt + 1000, lastTrustedNow: lease.issuedAt };
 const verifyRaw = (raw, message, signature) => verify(null, message,

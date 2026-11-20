@@ -17,6 +17,7 @@
  * `app.json`'s `expo.version` so it cannot silently drift again.
  */
 export const APP_VERSION_FALLBACK = "0.6.5";
+export const APP_BUILD_LABEL = process.env.EXPO_PUBLIC_CETUS_BUILD;
 
 /**
  * Prefer the installed build's versionName; fall back when the platform reports

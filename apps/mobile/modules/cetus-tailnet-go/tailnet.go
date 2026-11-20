@@ -39,11 +39,13 @@ type Node struct {
 	active     *nodeRun
 	generation uint64
 	snapshot   safeSnapshot
-	factory    func(string, string) backend
+	factory    func(string, string, string) backend
 }
 
 type safeSnapshot struct {
 	State     string `json:"state"`
+	DeviceID  string `json:"tailscaleDeviceId,omitempty"`
+	Hostname  string `json:"hostname,omitempty"`
 	AuthURL   string `json:"authUrl,omitempty"`
 	ErrorCode string `json:"errorCode,omitempty"`
 }
@@ -83,13 +85,31 @@ func NewNode(stateDir string, hostname string) (*Node, error) {
 
 // Start initializes the node and authenticated loopback proxy. It does not wait
 // for enrollment, and only the backend's real state can become running.
-func (n *Node) Start() error {
+func (n *Node) Start() error { return n.start("", "") }
+
+var enrollmentHostname = regexp.MustCompile(`^cetus-phone-[a-z0-9-]{7}[a-z0-9]$`)
+
+// StartWithAuthKey creates a fresh identity only for an explicit platform enrollment.
+// Subsequent Start calls use the persisted hostname and node credentials.
+func (n *Node) StartWithAuthKey(authKey, hostname string) error {
+	if !strings.HasPrefix(authKey, "tskey-auth-") || len(authKey) <= len("tskey-auth-") || len(authKey) > 4096 || strings.ContainsAny(authKey, " \t\r\n") || !enrollmentHostname.MatchString(hostname) {
+		return errors.New("invalid_platform_enrollment")
+	}
+	return n.start(authKey, hostname)
+}
+
+func (n *Node) start(authKey, hostname string) error {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
+	for _, key := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL"} {
+		if os.Getenv(key) != "" {
+			return errors.New("ambient_enrollment_configuration_forbidden")
+		}
+	}
 	n.mu.Lock()
 	old := n.active
 	generation := n.generation
-	if old != nil && old.ctx.Err() == nil {
+	if authKey == "" && old != nil && old.ctx.Err() == nil {
 		n.mu.Unlock()
 		return nil
 	}
@@ -97,9 +117,25 @@ func (n *Node) Start() error {
 	if old != nil {
 		n.closeRun(old)
 	}
-	for _, key := range []string{"TS_AUTHKEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL"} {
-		if os.Getenv(key) != "" {
-			return errors.New("ambient_enrollment_configuration_forbidden")
+	// tsnet ignores AuthKey if an identity already exists in its store.
+	hostnamePath := filepath.Join(n.stateDir, "platform-hostname")
+	if authKey != "" {
+		if err := os.RemoveAll(n.stateDir); err != nil {
+			return errors.New("local_state_clear_failed")
+		}
+		if err := os.MkdirAll(n.stateDir, 0700); err != nil {
+			return errors.New("local_state_create_failed")
+		}
+		if err := os.WriteFile(hostnamePath, []byte(hostname), 0600); err != nil {
+			return errors.New("hostname_save_failed")
+		}
+	} else {
+		hostname = n.hostname
+		saved, err := os.ReadFile(hostnamePath)
+		if err == nil && enrollmentHostname.Match(saved) {
+			hostname = string(saved)
+		} else if !os.IsNotExist(err) {
+			return errors.New("hostname_restore_failed")
 		}
 	}
 	if err := preparePlatformRuntime(n.stateDir); err != nil {
@@ -110,7 +146,7 @@ func (n *Node) Start() error {
 	logtail.Disable()
 	envknob.SetNoLogsNoSupport()
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &nodeRun{ctx: ctx, cancel: cancel, backend: n.factory(n.stateDir, n.hostname)}
+	r := &nodeRun{ctx: ctx, cancel: cancel, backend: n.factory(n.stateDir, hostname, authKey)}
 	n.mu.Lock()
 	if n.generation != generation {
 		n.mu.Unlock()
@@ -195,6 +231,10 @@ func (n *Node) SnapshotJSON() (string, error) {
 				n.snapshot = safeSnapshot{State: "error", ErrorCode: "status_failed"}
 			} else {
 				n.applyStatusLocked(r, status.BackendState, status.AuthURL)
+				if n.snapshot.State == "running" && status.Self != nil {
+					n.snapshot.DeviceID = string(status.Self.ID)
+					n.snapshot.Hostname = status.Self.HostName
+				}
 			}
 		}
 		n.mu.Unlock()
@@ -345,6 +385,10 @@ func (n *Node) applyStatusLocked(r *nodeRun, state, authURL string) {
 	if !ok {
 		mapped = "error"
 	}
+	if mapped != "running" {
+		n.snapshot.DeviceID = ""
+		n.snapshot.Hostname = ""
+	}
 	n.snapshot.State = mapped
 	n.snapshot.ErrorCode = ""
 	if mapped == "running" || mapped == "stopped" || mapped == "needs_machine_auth" {
@@ -373,11 +417,13 @@ type tsBackend struct {
 	client *local.Client
 }
 
-func newTSBackend(dir, hostname string) backend {
+func newTSBackend(dir, hostname, authKey string) backend {
 	discard := func(string, ...any) {}
-	return &tsBackend{server: &tsnet.Server{Dir: dir, Hostname: hostname, UserLogf: discard, Logf: discard}}
+	return &tsBackend{server: &tsnet.Server{Dir: dir, Hostname: hostname, AuthKey: authKey, UserLogf: discard, Logf: discard}}
 }
 func (b *tsBackend) start() error {
+	// Start consumes AuthKey synchronously. Do not retain it on the long-lived server.
+	defer func() { b.server.AuthKey = "" }()
 	if err := b.server.Start(); err != nil {
 		return err
 	}

@@ -21,7 +21,7 @@ function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'gateway-version-inventory-'));
   let now = NOW;
   const options = { dbPath: join(dir, 'authority.sqlite'), witnessPath: join(dir, 'witness.sqlite'),
-    origin: 'https://gateway.fixture.ts.net', clock: { wall: () => now, monotonic: () => now - NOW } };
+    origin: 'https://gateway.fixture.example.com', clock: { wall: () => now, monotonic: () => now - NOW } };
   let store = new PlatformStore({ ...options, initialize: true });
   t.after(() => { try { store.close(); } finally { rmSync(dir, { force: true, recursive: true }); } });
   return { get store() { return store; }, advance: ms => { now += ms; return now; }, reopen() {
@@ -52,7 +52,7 @@ test('v2 migration keeps registered hosts and phones with honest never-reported 
   const control = new PlatformControl(fixture.store);
   const host = control.registerHost(hostInput);
   const { registrationId } = control.registerPhone(accountId, { deviceId, publicKey: Buffer.alloc(32, 4).toString('base64url') });
-  fixture.store.db.exec(`ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
+  fixture.store.db.exec(`DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
     DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations;
     DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
     DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
@@ -64,7 +64,7 @@ test('v2 migration keeps registered hosts and phones with honest never-reported 
     PRAGMA user_version=2;`);
   fixture.reopen();
   const { store } = fixture;
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 6);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 7);
   const inventory = new PlatformVersionInventory(store, new PlatformControl(store));
   assert.deepEqual(inventory.list({ hostId }).items.map(({ product, version, lastReportedAt, status }) =>
     [product, version, lastReportedAt, status]), [['bridge', null, null, 'never'], ['dsh', null, null, 'never']]);

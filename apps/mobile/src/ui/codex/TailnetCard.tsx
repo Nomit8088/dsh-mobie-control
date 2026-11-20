@@ -22,6 +22,7 @@ export function TailnetCard({ runtime }: { runtime?: TailnetRuntime }) {
   const colors = useCodexColors();
   const [snapshot, setSnapshot] = useState<TailnetSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [message, setMessage] = useState("");
   const owner = useRef({ revision: 0, mounted: false, busy: false, generation: -1,
     login: null as { revision: number; deadline: number; opened: boolean } | null });
@@ -111,17 +112,23 @@ export function TailnetCard({ runtime }: { runtime?: TailnetRuntime }) {
 
   if (!runtime) return null;
   return <Card style={{ gap: metrics.space.md }}>
-    <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>远程网络</Text>
-    <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>
-      {snapshot ? labels[snapshot.state] : "正在读取网络状态"}
-    </Text>
-    <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>登录 Tailscale 网络后，再到电脑管理中配对电脑。</Text>
-    {message ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>{message}</Text> : null}
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-      <ActionButton label="连接网络" size="sm" disabled={busy || snapshot?.state === "running"} onPress={() => { void act("start"); }} />
-      <ActionButton label="登录网络" size="sm" disabled={busy} onPress={() => { void act("login"); }} />
-      <ActionButton label="暂停网络" size="sm" onPress={() => { void act("stop"); }} />
-      <ActionButton label="退出网络登录" size="sm" variant="danger" onPress={() => { void act("logout"); }} />
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+      <View style={{ gap: 2 }}>
+        <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>远程网络</Text>
+        <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>
+          {snapshot ? labels[snapshot.state] : "正在读取网络状态"}
+        </Text>
+      </View>
+      <ActionButton label={expanded ? "收起网络详情" : "网络详情"} size="sm" onPress={() => setExpanded(!expanded)} />
     </View>
+    {expanded && <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>平台实例和独立电脑均通过手机内置的 Tailscale 网络连接。</Text>}
+    {message ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>{message}</Text> : null}
+    {(expanded || snapshot?.state === "needs_login" || snapshot?.state === "stopped" || snapshot?.state === "error") &&
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+        {(snapshot?.state === "stopped" || snapshot?.state === "error") && <ActionButton label="连接网络" size="sm" disabled={busy} onPress={() => { void act("start"); }} />}
+        {(expanded || snapshot?.state === "needs_login") && <ActionButton label="登录网络" size="sm" disabled={busy} onPress={() => { void act("login"); }} />}
+        {expanded && <ActionButton label="暂停网络" size="sm" onPress={() => { void act("stop"); }} />}
+        {expanded && <ActionButton label="退出网络登录" size="sm" variant="danger" onPress={() => { void act("logout"); }} />}
+      </View>}
   </Card>;
 }

@@ -11,17 +11,10 @@ import { textStyle } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuButton } from "../ui/neu/buttons.tsx";
 import { NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
-import { ChatScreen } from "./ChatScreen.tsx";
-import { CodexControlScreen } from "./CodexControlScreen.tsx";
-import { FilePreviewScreen } from "./FilePreviewScreen.tsx";
-import { HostDetailScreen } from "./HostDetailScreen.tsx";
-import { HostSettingsScreen } from "./HostSettingsScreen.tsx";
+import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
-import { PairScreen } from "./PairScreen.tsx";
-import { PendingCenterScreen } from "./PendingCenterScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsScreen } from "./SettingsScreen.tsx";
-import { SchedulesScreen } from "./SchedulesScreen.tsx";
 
 export function AppNavigator() {
   const { tokens } = useTheme();
@@ -58,7 +51,7 @@ export function AppNavigator() {
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: tokens.colors.bg, gap: tokens.space.x3 }}>
         <ActivityIndicator color={tokens.colors.accent} />
-        <Text style={textStyle(tokens, "sm", { color: tokens.colors.textMuted })}>正在读取本机配对信息…</Text>
+        <Text style={textStyle(tokens, "sm", { color: tokens.colors.textMuted })}>正在读取应用设置…</Text>
       </View>
     );
   }
@@ -70,7 +63,7 @@ export function AppNavigator() {
           <Text style={textStyle(tokens, "lg", { fontWeight: tokens.font.weightSemibold })}>初始化失败</Text>
           <Text style={textStyle(tokens, "sm", { color: tokens.colors.textMuted })}>{bootError}</Text>
           <NeuHintText>
-            本机安全存储读取失败时无法恢复配对信息。可以重试；若持续失败，重新安装应用会生成新的设备身份（需要重新配对）。
+            请重试以重新读取本机数据。
           </NeuHintText>
           <NeuButton variant="primary" onPress={() => void store.getState().init()} accessibilityLabel="重试初始化">
             重试
@@ -81,45 +74,9 @@ export function AppNavigator() {
   }
 
   switch (route.name) {
-    case "hosts":
-    case "sessions":
-      return <CodexControlScreen />;
-    case "draft":
-    case "chat":
-      return <ChatScreen />;
-    case "pending":
-      return <PendingCenterScreen />;
-    case "schedules":
-      return <SchedulesScreen />;
-    case "settings":
-      return <SettingsScreen />;
-    case "device_control":
-      return <DeviceControlScreen />;
-    case "host_settings":
-      return <HostSettingsScreen />;
-    case "host_detail":
-      return <HostDetailScreen hostId={route.hostId} />;
-    case "file_preview":
-      return (
-        <FilePreviewScreen
-          sessionId={route.sessionId}
-          seq={route.seq}
-          index={route.index}
-          {...(route.title === undefined ? {} : { title: route.title })}
-        />
-      );
-    case "local_assistant":
-      return <LocalAssistantScreen />;
-    case "pair":
-      return <PairScreen />;
-    default: {
-      const exhaustive: never = route;
-      void exhaustive;
-      return (
-        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: tokens.colors.bg }}>
-          <Text style={textStyle(tokens, "base")}>未知页面</Text>
-        </View>
-      );
-    }
+    case "settings": return <SettingsScreen />;
+    case "device_control": return <DeviceControlScreen />;
+    case "local_assistant": return <LocalAssistantScreen />;
+    default: return <PlatformHomeScreen />;
   }
 }

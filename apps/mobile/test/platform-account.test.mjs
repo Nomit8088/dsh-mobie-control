@@ -45,12 +45,14 @@ import {
   verifyPlatformTimeResponse,
 } from "@dsh-mobile/protocol";
 
+import { PlatformTransportError } from "../src/contracts/platform-transport.ts";
 import { createNodePlatformTransport } from "../src/transport/platform-node.ts";
 import { createNodeDeviceCrypto } from "../src/transport/node.ts";
 import { createPlatformAccountClient } from "../src/agent/platform-account.ts";
 import { platformEd25519Verify, platformSha256 } from "../src/agent/platform-verify.ts";
 import { platformLoginStorageKey } from "../src/contracts/platform-session.ts";
 import {
+  PLATFORM_RETIREMENT_CATEGORIES,
   PLATFORM_SCOPE_RECORD_KEY,
   createPlatformScope,
   platformScopedStorageKey,
@@ -118,6 +120,8 @@ const ROUTES = new Map([
   ["/api/v1/auth/refresh", ["app-refresh", "POST"]],
   ["/api/v1/auth/logout", ["app-refresh", "POST"]],
   ["/api/v1/registrations/phones", ["app-register", "POST"]],
+  ["/api/v1/overlay/enroll", ["app-register", "POST"]],
+  ["/api/v1/overlay/nodes", ["app-register", "POST"]],
   ["/api/v1/app/instances", ["app-register", "GET"]],
   ["/api/v1/app/registrations", ["app-register", "GET"]],
   ["/api/v1/business-leases", ["lease-request", "POST"]],
@@ -127,7 +131,7 @@ const ROUTES = new Map([
 class FakeGateway {
   constructor(options = {}) {
     this.clock = options.clock ?? { value: 1_700_000_000_000 };
-    this.origin = "https://gw.tailnet.ts.net"; // logical origin (real MagicDNS-style FQDN)
+    this.origin = "https://gw.tailnet.example.com"; // logical origin (public DNS FQDN)
     this.issuer = "gw-test";
     this.accounts = new Map();
     this.sessions = new Map();
@@ -499,7 +503,7 @@ class FakeGateway {
         binding: {
           ...subject,
           bindingId,
-          socketUrl: "wss://" + new URL(this.origin).hostname + "/mobile/v3",
+          socketUrl: "wss://bridge.fixture.ts.net/mobile/v3",
           tlsSpkiSha256B64: hostPinB64,
           hostPublicKey: hostPublicKeyB64,
           hostKeyFingerprint,
@@ -568,6 +572,10 @@ class FakeGateway {
         return { status: 200, body: this.handleLogout(req) };
       case "/api/v1/registrations/phones":
         return this.handleRegister(session, body ?? {});
+      case "/api/v1/overlay/enroll":
+      case "/api/v1/overlay/nodes":
+        if (body.registrationId !== verified.identity.registrationId || body.deviceId !== verified.identity.deviceId) throw new HttpError(403, "permission/denied");
+        return { status: 200, body: this.overlayReply };
       case "/api/v1/app/instances":
         return { status: 200, body: [this.instanceFor(session.accountId)] };
       case "/api/v1/app/registrations":
@@ -758,6 +766,30 @@ test("login: proof-gated app-login persists the single session and exposes the a
     const bad = await client.login({ username: "alice", password: "nope" });
     assert.equal(bad.ok, false);
     assert.equal(bad.error, "unauthorized");
+  });
+});
+
+test("navigation admission tracks durable login, expiry and revoked refresh", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw");
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    await client.init();
+    const observed = [];
+    const unsubscribe = client.subscribeSession(() => observed.push(client.getAuthorizedSession()?.loginSessionId ?? null));
+    assert.equal(client.getAuthorizedSession(), null);
+    const login = await client.login({ username: "alice", password: "pw" });
+    assert.ok(login.ok);
+    assert.deepEqual(observed, [login.value.loginSessionId]);
+    gateway.sessions.get(login.value.loginSessionId).revoked = true;
+    assert.equal((await client.refresh()).ok, false);
+    assert.equal(client.getAuthorizedSession(), null);
+    assert.equal(observed.at(-1), null);
+    const second = await client.login({ username: "alice", password: "pw" });
+    assert.ok(second.ok);
+    clock.value = second.value.absoluteExpiresAt;
+    assert.equal(client.getAuthorizedSession(), null);
+    unsubscribe();
   });
 });
 
@@ -963,6 +995,27 @@ test("logout: offline retires durable state locally without claiming a center re
     assert.equal(store.map.get(platformLoginStorageKey(login.value.deviceId)), undefined);
     assert.equal(store.map.get(platformScopedStorageKey(scope, "drafts")), undefined);
     assert.equal(store.map.get(PLATFORM_SCOPE_RECORD_KEY), undefined);
+  });
+});
+
+test("overlay requests bind bearer, device, registration and signed body; reject invalid responses", async () => {
+  const clock = { value: Date.now() };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw");
+    const store = makeStore();
+    const { client } = await makeClient({ gateway, clock, store, seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
+    const { value: { registrationId } } = await client.registerPhone();
+    const hostname = "cetus-phone-abcdefgh";
+    gateway.overlayReply = { authKey: "one-use-secret", keyId: "key-id", expiresAt: clock.value + 60_000, hostname };
+    assert.deepEqual((await client.enrollOverlay(registrationId)).value, gateway.overlayReply);
+    assert.equal((await client.reportOverlay(registrationId, "n123", hostname)).error, "invalid-response");
+    gateway.overlayReply = { status: "enrolled" };
+    assert.deepEqual((await client.reportOverlay(registrationId, "n123", hostname)).value, gateway.overlayReply);
+    assert.equal((await client.enrollOverlay(registrationId)).error, "invalid-response");
+    assert.equal(JSON.stringify([...store.map]).includes("one-use-secret"), false);
+    assert.equal(JSON.stringify(gateway.requestLog).includes("one-use-secret"), false);
   });
 });
 
@@ -1206,6 +1259,65 @@ test("single-account switch: switching account durably retires the old scope's s
   });
 });
 
+test("scope: scoped storage keys stay inside the native secure-store key bound", () => {
+  // Real identifiers are fixed-length (acc_/reg_ + 22 base64url chars, h_/b_ + 32 hex chars) and the
+  // native PlatformSecureStore rejects logical keys longer than 200 characters. The key must be
+  // derived from a bounded digest, never from the verbose canonical scope JSON.
+  const scope = {
+    schemaVersion: 1,
+    accountId: "acc_" + "a".repeat(22),
+    hostId: "h_" + "b".repeat(32),
+    registrationId: "reg_" + "c".repeat(22),
+    bindingId: "b_" + "d".repeat(32),
+  };
+  const keys = PLATFORM_RETIREMENT_CATEGORIES.map((category) => platformScopedStorageKey(scope, category));
+  for (const key of keys) assert.ok(key.length <= 200, `secure-store key too long (${key.length}): ${key}`);
+  assert.equal(new Set(keys).size, keys.length, "each category has its own key");
+  assert.equal(platformScopedStorageKey(scope, "drafts"), platformScopedStorageKey(scope, "drafts"));
+  assert.match(platformScopedStorageKey(scope, "drafts"), /^dsh-mobile\.platform\.drafts\.v1\.[A-Za-z0-9_-]{43}$/);
+});
+
+for (const change of ["legacy", "origin", "platformId", "scope-only"]) {
+  test(`init: ${change} authority migration retires the binding before business requests`, async () => {
+    const clock = { value: 1_700_000_000_000 };
+    await withGateway({ clock }, async (gateway) => {
+      gateway.addAccount("alice", "pw");
+      const store = makeStore();
+      const seed = await makeSeedIdentity();
+      const options = { gateway, clock, store, seed, platformId: gateway.issuer };
+      const { client } = await makeClient(options);
+      await client.init();
+      const { value: login } = await client.login({ username: "alice", password: "pw" });
+      const key = platformLoginStorageKey(login.deviceId);
+      const scope = createPlatformScope({ accountId: login.accountId, hostId: gateway.hostId,
+        registrationId: "reg_" + "r".repeat(16), bindingId: "b_" + "a".repeat(32) });
+      const storedScope = change === "legacy" || change === "scope-only" ? scope : { ...scope, platformOrigin: gateway.origin, platformId: gateway.issuer };
+      await store.set(PLATFORM_SCOPE_RECORD_KEY, JSON.stringify(storedScope));
+      await store.set(platformScopedStorageKey(scope, "drafts"), "old draft");
+      if (change === "legacy") {
+        const { platformOrigin, platformId, ...unbound } = login;
+        await store.set(key, JSON.stringify({ ...unbound, schemaVersion: 1 }));
+      }
+      if (change === "origin") gateway.origin = "https://new-platform.example";
+      if (change === "platformId") options.platformId = "replacement";
+      gateway.requestLog.length = 0;
+      const { client: restarted } = await makeClient(options);
+      assert.equal((await restarted.init()).ok, true);
+      assert.equal(restarted.getScope(), null);
+      assert.equal(store.map.has(platformScopedStorageKey(scope, "drafts")), false);
+      if (change !== "scope-only") {
+        assert.equal(restarted.getSession(), null);
+        assert.equal(store.map.has(key), false);
+        assert.equal((await restarted.registerPhone()).error, "not-logged-in");
+        assert.equal((await restarted.refresh()).error, "not-logged-in");
+        assert.equal(gateway.requestLog.length, 0);
+      } else {
+        assert.equal(restarted.getSession()?.loginSessionId, login.loginSessionId);
+      }
+    });
+  });
+}
+
 test("init: a future-schema session record is refused and never deleted", async () => {
   const clock = { value: 1_700_000_000_000 };
   await withGateway({ clock }, async (gateway) => {
@@ -1214,7 +1326,7 @@ test("init: a future-schema session record is refused and never deleted", async 
     const seed = await makeSeedIdentity();
     const deviceId = await deriveDeviceId(seed.publicKey);
     const key = platformLoginStorageKey(deviceId);
-    const future = JSON.stringify({ schemaVersion: 2, deviceId, accountId: "acc_future_future_future" });
+    const future = JSON.stringify({ schemaVersion: 3, deviceId, accountId: "acc_future_future_future" });
     await store.set(key, future);
 
     const { client } = await makeClient({ gateway, clock, store, seed });
@@ -1479,7 +1591,7 @@ test("time: shared verifyPlatformTimeResponse accepts an honestly signed envelop
     schemaVersion: 1,
     challengeId: "ch_" + b64urlEncode(randomBytes(16)),
     nonce: b64urlEncode(randomBytes(32)),
-    origin: "https://gw.tailnet.ts.net",
+    origin: "https://gw.tailnet.example.com",
     audience: { kind: "platform", platformId: gateway.issuer },
   };
   const signed = gateway.timeEnvelope(request);
@@ -1488,7 +1600,7 @@ test("time: shared verifyPlatformTimeResponse accepts an honestly signed envelop
     issuer: gateway.issuer,
     expected: request,
     consumedChallengeIds: [],
-    transport: { authenticatedHttps: true, origin: "https://gw.tailnet.ts.net", redirected: false },
+    transport: { authenticatedHttps: true, origin: "https://gw.tailnet.example.com", redirected: false },
     started: { bootId: "b", monotonicMs: 1_000, wallClockMs: clock.value },
     received: { bootId: "b", monotonicMs: 1_500, wallClockMs: clock.value },
     lastTrustedNow: 0,
@@ -1632,7 +1744,7 @@ test("binding: the center-derived enrollment uses the injected digest without cr
     assert.equal(binding.value.registrationId, registrationId);
     assert.equal(binding.value.deviceId, client.getDeviceId());
     assert.equal(binding.value.deviceKeyFingerprint, client.getSession().deviceKeyFingerprint);
-    assert.equal(binding.value.socketUrl, "wss://gw.tailnet.ts.net/mobile/v3");
+    assert.equal(binding.value.socketUrl, "wss://bridge.fixture.ts.net/mobile/v3");
     assert.equal(binding.value.hostPublicKey, hostPublicKeyB64);
     assert.equal(binding.value.hostKeyFingerprint, hostKeyFingerprint);
     assert.equal(binding.value.tlsSpkiSha256B64, hostPinB64);
@@ -1650,3 +1762,35 @@ test("binding: the center-derived enrollment uses the injected digest without cr
   });
 });
 
+
+
+test("request timeline retains five safe results and preserves tailnet codes", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  const { client, transport } = await makeClient({ gateway: { origin: "https://platform.test.example.com", port: 1 }, clock,
+    store: makeStore(), seed: await makeSeedIdentity() });
+  let requests = 0;
+  transport.request = async (request) => {
+    requests++;
+    clock.value += requests;
+    if (requests === 6) throw new PlatformTransportError("network", "secret hostname", true, "ERR_TAILNET_PAUSED");
+    return { status: 403, body: JSON.stringify({ error: "secret-account", detail: "private-device" }),
+      origin: transport.origin, generation: request.generation };
+  };
+  let updates = 0;
+  const unsubscribe = client.subscribeRequestTimeline(() => updates++);
+  for (let i = 1; i <= 6; i++) {
+    const result = await client.syncTime();
+    assert.equal(result.ok, false);
+    assert.equal(result.code, i === 6 ? "ERR_TAILNET_PAUSED" : undefined);
+  }
+  unsubscribe();
+  const rows = client.getRequestTimeline();
+  assert.equal(updates, 6);
+  assert.deepEqual(rows.map(row => row.durationMs), [2, 3, 4, 5, 6]);
+  assert.deepEqual(rows.map(row => row.status), [403, 403, 403, 403, undefined]);
+  assert.equal(rows[4].code, "ERR_TAILNET_PAUSED");
+  assert.ok(rows.every(row => row.path.startsWith("/") && Number.isInteger(row.at)));
+  assert.doesNotMatch(JSON.stringify(rows), /secret|private|https:/);
+  await client.syncTime();
+  assert.equal(updates, 6);
+});

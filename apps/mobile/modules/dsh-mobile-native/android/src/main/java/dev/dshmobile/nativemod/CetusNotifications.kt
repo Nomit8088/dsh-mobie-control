@@ -103,7 +103,7 @@ internal class CetusNotifications private constructor(private val context: Conte
     val inputFence = PlatformNotificationInbox.fenceFromJson(mapToJson(raw["fence"]))
     val activeBound = platformInbox.activeScope()
     val activeBoundFence = if (activeBound != null) platformInbox.activeFence() else null
-    val inputMatchesActive = inputScope != null && activeBound != null &&
+    val inputMatchesActive = inputScope != null && activeBound != null && inputFence == activeBoundFence &&
       PlatformNotificationActionPolicy.scopeMatches(activeBound, inputScope)
     val showGate = PlatformHeadlessFence.decideShow(
       marker = gateMarker(platformInbox.profileMarker()),

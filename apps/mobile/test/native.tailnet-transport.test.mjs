@@ -18,8 +18,8 @@ const hooks = registerHooks({
     return next(url, context);
   },
 });
-let createNativeTransport, createNativeUpdateBridge, createNativeTailnet;
-try { ({ createNativeTransport, createNativeUpdateBridge, createNativeTailnet } = await import(source)); } finally { hooks.deregister(); }
+let createNativeTransport, createNativeUpdateBridge, createNativePlatformTransport, createNativeTailnet;
+try { ({ createNativeTransport, createNativeUpdateBridge, createNativePlatformTransport, createNativeTailnet } = await import(source)); } finally { hooks.deregister(); }
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const response = { status: 200, text: '{"ok":true}', tls: { protocol: "TLSv1.3", cipher: "fake", peerSpkiB64: "pin" } };
 const tick = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
@@ -92,4 +92,30 @@ test("tailnet adapter has no construction side effects and forwards only explici
   const runtime = createNativeTailnet(); assert.deepEqual(calls, []);
   for (const method of ["status", "start", "login", "stop", "logout"]) assert.equal(await runtime[method](), state);
   assert.deepEqual(calls, ["Status", "Start", "Login", "Stop", "Logout"]);
+});
+
+
+test("explicit platform enrollment forwards the supplied identity and subsequent start uses no key", async () => {
+  const snapshot = { state: "running", generation: 2, tailscaleDeviceId: "node-id", hostname: "cetus-phone-01abcdef" };
+  const calls = [];
+  native({
+    tailnetStartWithAuthKey: async (...args) => { calls.push(args); return snapshot; },
+    tailnetStart: async (...args) => { calls.push(args); return snapshot; },
+    tailnetStatus: async () => snapshot,
+  });
+  const runtime = createNativeTailnet();
+  assert.deepEqual(await runtime.startWithAuthKey("tskey-auth-fixture", snapshot.hostname), snapshot);
+  await runtime.start();
+  assert.deepEqual(await runtime.status(), snapshot);
+  assert.deepEqual(calls, [["tskey-auth-fixture", snapshot.hostname], []]);
+});
+
+test("native platform requests retain the original native network failure code", async () => {
+  for (const code of ["ERR_TAILNET_PAUSED", "ERR_TAILNET_NOT_READY"]) {
+    native({ platformTransportConfigure: async () => {}, platformTransportSetGeneration: async value => value,
+      platformRequest: async () => { throw Object.assign(new Error("internal route details"), { code }); } });
+    const transport = await createNativePlatformTransport({ origin: "https://gateway.test.example.com", bootId: "boot-1" });
+    await assert.rejects(transport.request({ method: "GET", path: "/api/v1/trust/keys", generation: transport.currentGeneration() }),
+      { code: "network", nativeCode: code });
+  }
 });

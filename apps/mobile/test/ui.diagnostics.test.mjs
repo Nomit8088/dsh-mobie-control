@@ -9,6 +9,7 @@ const cardUrl = new URL("../src/ui/codex/DiagnosticsCard.tsx", import.meta.url).
 const stub = "diagnostics-ui-test:leaves", jsx = "diagnostics-ui-test:jsx", key = "__diagnosticsUiTest";
 const hooks = registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === "../../version.ts") return next(specifier, context);
     if (context.parentURL === cardUrl) return { url: specifier === "react/jsx-runtime" ? jsx : stub, shortCircuit: true };
     return next(specifier, context);
   },

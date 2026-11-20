@@ -4,7 +4,7 @@
 
 ## 连接与编码
 
-Tailnet 内客户端使用预配置的单个 Serve HTTPS origin、系统 CA 和主机名校验。请求禁止重定向。示例 origin 为 `https://gateway.example-tailnet.ts.net`。Serve 上游固定监听 IPv4 loopback，须保留原 `Host`。Gateway 使用配置中的 origin，忽略转发头。账号接口无 Tailnet 入网或会话业务转发入口。旧静态 token 仅适用于原分发服务。
+客户端使用预配置的单个公网 HTTPS origin、系统 CA 和主机名校验。请求禁止重定向。示例 origin 为 `https://platform.example.com`。同机反代上游固定监听 IPv4 loopback，须保留原 `Host`。Gateway 使用配置中的 origin，忽略转发头。overlay 接口见[共享协议](../../../shared/protocol.md)。旧静态 token 仅适用于原分发服务。
 
 JSON 请求使用 `Content-Type: application/json` 和共享规范 UTF-8 JSON，最多 65536 字节。无压缩、BOM、重复键、查询参数或 percent 路径编码。签名使用共享用途、原始 Ed25519 公钥及签名。所有响应 `Cache-Control: no-store`。下表省略路径公共前缀 `/api/v1`。
 
@@ -53,7 +53,7 @@ ACK 精确字段为 `{operationId,status,resultRevision,controlCursor,error,resu
 
 ```text
 POST /api/v1/admin/control-operations
-Origin: https://gateway.example-tailnet.ts.net
+Origin: https://platform.example.com
 Cookie: __Host-cetus-platform=<session>
 X-CSRF-Token: <csrf>
 Content-Type: application/json

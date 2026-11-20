@@ -27,7 +27,7 @@ test('host and app proof frame domains are distinct and only business-handshake 
     purpose: 'business-handshake', issuer: lease.hostId, audience: { kind: 'host', hostId: lease.hostId },
     subject: { accountId: lease.accountId, hostId: lease.hostId, registrationId: lease.registrationId, deviceId: lease.deviceId },
     loginSessionId: lease.loginSessionId, leaseId: lease.leaseId, bindingId: offer.bindingId, connectionNonce: offer.connectionNonce,
-    origin: 'https://platform.example.ts.net', method: 'GET', path: '/mobile/v3', bodyDigest: '0'.repeat(64), issuedAt: lease.issuedAt, expiresAt: lease.issuedAt + 60_000 };
+    origin: 'https://platform.example.com', method: 'GET', path: '/mobile/v3', bodyDigest: '0'.repeat(64), issuedAt: lease.issuedAt, expiresAt: lease.issuedAt + 60_000 };
   const proof = purpose => ({ schemaVersion: 1, purpose, issuer: purpose === 'host-proof' ? lease.hostId : lease.deviceId,
     audience: purpose === 'host-proof' ? { kind: 'device', deviceId: lease.deviceId } : { kind: 'host', hostId: lease.hostId },
     kid: lease.deviceKeyFingerprint, payload: { schemaVersion: 1, keyFingerprint: lease.deviceKeyFingerprint,

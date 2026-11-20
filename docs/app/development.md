@@ -37,11 +37,13 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 `apps/mobile/android/` 是生成目录。修改 native module、Expo plugin、app.json 或版本后，先 prebuild 再构建；现有构建脚本会先 prebuild。纯 TS/TSX 开发走 Metro；release APK 使用构建时内嵌的 JS。
 
+仓库构建脚本将 Git 短提交号和 UTC 构建时间注入 `EXPO_PUBLIC_CETUS_BUILD`，用于区分相同 versionCode 的验收包。在设置的“关于”和本地诊断预览中可核对该标识。更新通道仍按 Android versionCode 判断升级。
+
 常规输出在 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建后核对实际 APK 的 versionName/versionCode 和签名，再决定发布。
 
-## 应用内 Tailscale 网络原型
+## 应用内 Tailscale 与平台代发入网
 
-当前开发源码在设置页提供“远程网络”的登录、连接、暂停和退出入口。每次安装共用一个进程级用户态节点，前台与 Headless 使用同一所有者；不注册 `VpnService`。网络登录与电脑配对独立，节点运行不会赋予业务权限。已发布的 0.6.2 APK 不包含该模块，需要重新构建配套 APK。
+托管版 App 不再在设置页提供“远程网络”手工登录、连接、暂停和退出入口；节点由平台 overlay 在审核通过后自动以一次性 `StartWithAuthKey(authKey, hostname)` 启动，前台驱动轮询，进程重启后复用已有节点状态。手工 `connect()`、暂停与退出仍保留在原生模块，供独立 bridge 构建和回归使用。每次安装共用一个进程级用户态节点，前台与 Headless 使用同一所有者；不注册 `VpnService`。入网不等于获得业务权限，实例授权仍由平台授予。
 
 [Go 模块](../../apps/mobile/modules/cetus-tailnet-go/README.md)记录锁定的 Tailscale/Go/gomobile、NDK、ABI、原生接口和升级约束。[网络构建脚本](../../tools/android-env/build-tailnet.ps1)使用仓库内独立缓存，校验依赖、执行离线 Go 回归，再生成双 ABI AAR 并验证 ELF LOAD 段的 16 KiB 页兼容；Android 构建入口会先执行这一步。初次构建需要下载锁定工具链与模块，默认 Go 下载镜像可由脚本参数调整；不会启动或注册真实节点。发布前还需随产品交付上游依赖的许可和 notices。
 
@@ -62,9 +64,13 @@ pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet-tls.ps1
 
 Android 网络观察通过公开的 `ConnectivityManager` / `LinkProperties` 同步初始默认接口并通知 SDK 切网；不读取隐藏 API，不绕过其他 VPN。离线 Go/JVM 与 Kotlin 编译不证明真实网页授权、撤销、Clash、切网、锁屏和进程恢复；按[方案原型门槛](../bridge/plans/tailscale-multi-device-isolation.md#35-单-apk-内嵌网络架构与原型门槛)完成目标设备验收，并记录 APK、内存和电量成本。普通 `fetch`、WebView、NAS 与独立 APK 更新下载器尚未自动接入此网络。
 
-## 平台账号与独享或共享连接（待启用）
+## 平台登录、手机接入与托管连接
 
-构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID` 可配置设置页的平台账号入口。这两个值是公开构建配置，分别对应唯一的 `https://<host>.<tailnet>.ts.net` Serve origin 和 Gateway 的平台标识。平台 HTTPS 使用 Android 内嵌 Tailnet、系统 CA 和主机名校验，拒绝 3xx。电脑直连使用专用 SPKI pin 和精确 `/mobile/v3` 路径。
+构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID`，App 启动即进入强制登录门禁；两者缺一时显示“平台配置或安全存储不可用”，不进入任何业务页面。这两个值是公开构建配置，分别对应唯一的公网 HTTPS origin 和 Gateway 的平台标识。平台 HTTPS 使用 Android 系统网络、系统 CA 和主机名校验，拒绝 3xx；这只走系统网络，不经内嵌 Tailnet。电脑直连使用专用 SPKI pin 和精确 `/mobile/v3` 路径。
+
+门禁实现在[App 入口](../../apps/mobile/App.tsx)：`AccountGate` 用 `useSyncExternalStore(client.subscribeSession, client.getAuthorizedSession)` 订阅平台会话，未登录时只渲染登录页，并在前台恢复与过期定时器上复核绝对到期时间；登录后 `ManagedSession` 驱动 overlay 前台轮询，再由 [`PlatformAdmission`](../../apps/mobile/src/ui/PlatformAdmission.tsx) 承载登记与审核进度，未就绪时只显示“手机接入”。审核通过后 overlay 状态机（[`platform-overlay.ts`](../../apps/mobile/src/agent/platform-overlay.ts) 第 4 行的 idle/unregistered/pending/blocked/enrolling/reporting/ready/retrying）领取一次性 key、启动节点并上报设备，`ready` 才挂载首页。
+
+托管版导航只保留首页（实例与会话面板）、本地助手、设备控制与设置；旧独立电脑配对、电脑管理、旧聊天页与定时计划界面源码保留但不再有入口（见[使用说明](usage.md)）。切换实例或登出会清理业务连接、订阅、预览与待保存文件。原生侧 `PlatformApiTransport.kt` 只用 Android 系统网络做平台 HTTP，`tailnet.go:94` 的 `StartWithAuthKey` 校验 `tskey-auth-` 前缀与主机名后启动，并在 `tailnet.go:104` 拒绝 `TS_AUTHKEY`、`TS_AUTH_KEY`、`TS_CLIENT_SECRET` 等环境覆盖；这些能力只由回归夹具和独立构建使用。
 
 设置页支持登录、手机登记、实例查询、租约申请及本地退出，并展示主业务直连状态。平台业务只有经独立 binding 校验、真实 `/mobile/v3` 握手与持久 scope 后才发布。可信时间与信任锚先持久化成功才生效，登出或切换先持久退役意图并立即围栏内存凭据。缺实例成员与缺手机授权按中心结构化 `reason` 区分显示。设备和宿主启用条件见[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 

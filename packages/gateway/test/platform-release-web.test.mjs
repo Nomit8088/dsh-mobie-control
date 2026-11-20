@@ -15,7 +15,7 @@ import { getOrCreateGatewayTls, spkiFingerprint } from '../src/tls.ts';
 import { checkServerIdentity } from 'node:tls';
 import { findApkSignatureConfig, sdkSetupHint, signedApkFixture } from './fixtures/sdk-apk.mjs';
 
-const origin = 'https://gateway.e-fixture.ts.net';
+const origin = 'https://gateway.e-fixture.example.com';
 const password = 'Isolated fixture password';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 

@@ -263,11 +263,12 @@ test("unmount cancels an active edge-scrolling grip without stale saves or state
   oldGrip.onResponderRelease(at(680, 0), gesture(380)); assert.equal(calls.scroll.length, count); assert.deepEqual(calls.reorder, []);
 });
 
-test("settings leads to computer management and describes ordering and visibility", t => {
-  const { r, calls } = fixture(t, { page: "settings" });
-  assert.match(textContent(r.tree), /电脑管理/); assert.match(textContent(r.tree), /调整顺序、首页显示/);
-  r.find("Pressable", props => props.accessibilityLabel === "进入电脑管理").props.onPress();
-  assert.deepEqual(calls.navigate, [{ name: "host_settings" }]);
+test("settings offers phone permissions without standalone pairing or manual network login", t => {
+  const { r, calls } = fixture(t, { page: "settings", patch: { deps: { tailnet: {} } } });
+  assert.equal(r.find("Pressable", props => props.accessibilityLabel === "进入电脑管理"), undefined);
+  assert.equal(r.find("TailnetCard"), undefined);
+  r.find("Pressable", props => props.accessibilityLabel === "进入手机能力与授权").props.onPress();
+  assert.deepEqual(calls.navigate, [{ name: "device_control" }]);
 });
 
 test("settings renders the platform account entry only when configured", t => {

@@ -15,9 +15,7 @@
  */
 import type { AppClient, ClientEvents } from "./contracts/client.ts";
 import { Alert, Linking, Platform } from "react-native";
-import { createNotificationRuntime } from "./native/notification-runtime.ts";
-import { createAppDiagnostics, observeDiagnosticClient } from "./native/diagnostics-integration.ts";
-import type { DiagnosticsRuntime } from "./contracts/diagnostics.ts";
+import { createAppDiagnostics } from "./native/diagnostics-integration.ts";
 import * as ExpoCrypto from "expo-crypto";
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
@@ -53,6 +51,7 @@ import { createPluginClipboard } from "./plugins/clipboard.ts";
 import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier, createNativeTailnet, createNativePlatformTransport, createNativePlatformStore, createNativePlatformNotificationBridge } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { createPlatformAccountClient, type PlatformAccountClient } from "./agent/platform-account.ts";
+import { PlatformOverlay } from "./agent/platform-overlay.ts";
 import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime, type PlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
@@ -68,16 +67,10 @@ export const APP_PLATFORM = "android";
 declare const process: { env: Record<string, string | undefined> };
 
 /**
- * Single configured platform Serve origin (`*.ts.net` FQDN, e.g.
- * `https://gateway.tailnet.ts.net`) — the normal build/ops configuration entry for the App-owned
- * platform account (phase C items 16-18). It is intentionally empty by default: with no configured
- * origin the platform account is left unwired and never falls back to an IP, a proxy, or the
- * bridge's pinned business route (contract §8 forbids public/IP/second-origin fallback).
- * Operators set both `EXPO_PUBLIC_PLATFORM_ORIGIN` (single `*.ts.net` Serve FQDN) and
- * `EXPO_PUBLIC_PLATFORM_ID` (platform authority id pinned against the keyset issuer) at build
- * configuration time; there is no runtime override.
+ * The App pins one public HTTPS origin and its keyset issuer at build time.
+ * Both settings are required to enable the platform account.
  */
-const PLATFORM_SERVE_ORIGIN = (process.env.EXPO_PUBLIC_PLATFORM_ORIGIN ?? "").trim();
+const PLATFORM_ORIGIN = process.env.EXPO_PUBLIC_PLATFORM_ORIGIN ?? "";
 const PLATFORM_AUTHORITY_ID = (process.env.EXPO_PUBLIC_PLATFORM_ID ?? "").trim();
 
 /**
@@ -191,15 +184,17 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   });
 
   // App-owned platform account (phase C items 16-18): a SEPARATE account from the DeepSeek
-  // assistant OAuth below. Wired only when a single Serve origin is configured; it gets its own
+  // assistant OAuth below. Wired only when a single public HTTPS origin is configured; it gets its own
   // independent system-CA transport (never the bridge pin) and Keystore-backed store, and a fresh
   // per-launch boot fence so a response from a previous boot can never commit to this session.
+  const tailnet = createNativeTailnet();
+  let platformOverlay: PlatformOverlay | undefined;
   let platformAccount: PlatformAccountClient | undefined;
   let platformNotifications: PlatformNotificationRuntime | undefined;
   let platformBusiness: PlatformBusinessStore | undefined;
-  if (PLATFORM_SERVE_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
+  if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
-      const platformOrigin = resolvePlatformOrigin(PLATFORM_SERVE_ORIGIN, false).origin;
+      const platformOrigin = resolvePlatformOrigin(PLATFORM_ORIGIN, false).origin;
       const platformBootId = ExpoCrypto.randomUUID();
       // Platform-scoped native notifications (item 19). The durable retirement hook runs on
       // logout/switch BEFORE the account client deletes local scope state (fail closed).
@@ -216,7 +211,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         // would throw while computing the device-key fingerprint, silently unwiring platform.
         sha256: platformSha256,
         installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
-        onInvalidated: () => platformBusiness?.disconnect(),
+        onInvalidated: event => {
+          if (!event.bindingOnly) platformOverlay?.invalidate();
+          platformBusiness?.disconnect();
+        },
+        onRegistrationChanged: () => platformOverlay?.refresh(),
         onScopeRetired: async (scope) => {
           const retired = await notifications.retire(scope);
           if (!retired.completed) throw new Error("Platform notification retirement did not complete");
@@ -235,6 +234,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         transport,
         notifications,
       });
+      platformOverlay = new PlatformOverlay(platformClient, tailnet);
       platformAccount = platformClient;
       platformNotifications = notifications;
     } catch {
@@ -380,33 +380,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     };
   })();
 
-  let diagnostics: DiagnosticsRuntime | undefined;
-  const notifications = typeof nativeModule.syncBackgroundState === "function" && typeof nativeModule.showNotification === "function"
-    ? createNotificationRuntime({
-      primary: client, subscribePrimary: hub.subscribe, hostStore, storage: settingsStore, control: control.api,
-      createClient(events) {
-        const observer = createAppClient({ transport, crypto, store: settingsStore, events: diagnostics ? observeDiagnosticClient(events, diagnostics) : events, appVersion, platform: APP_PLATFORM, logger });
-        (observer as AppClient & { deviceControlRuntime: DeviceControlRuntime }).deviceControlRuntime = control.runtime;
-        return observer;
-      },
-      presenter: {
-        syncBackgroundState: (value) => nativeModule.syncBackgroundState(value),
-        notificationPermission: () => nativeModule.notificationPermission(),
-        requestNotificationPermission: () => nativeModule.requestNotificationPermission(),
-        openNotificationSettings: () => nativeModule.openNotificationSettings(),
-        openBackgroundSettings: () => nativeModule.openBackgroundSettings(),
-        ...(typeof nativeModule.getBackgroundGuide === "function" ? { getBackgroundGuide: () => nativeModule.getBackgroundGuide!() } : {}),
-        ...(typeof nativeModule.openBackgroundGuideStep === "function" ? { openBackgroundGuideStep: (step: "autostart" | "battery" | "app_details") => nativeModule.openBackgroundGuideStep!(step) } : {}),
-        showNotification: (value) => nativeModule.showNotification(value),
-        cancelNotification: (id) => nativeModule.cancelNotification(id),
-        drainNotificationActions: () => nativeModule.drainNotificationActions(),
-        ackNotificationActions: (ids) => nativeModule.ackNotificationActions(ids),
-        subscribeActions(listener) { const subscription = nativeModule.addListener("onNotificationAction", listener); return () => subscription.remove(); },
-      },
-    }) : undefined;
-
-  diagnostics = createAppDiagnostics({ client, hostStore, appVersion, control: controlService,
-    native: nativeModule, notifications, subscribePrimary: hub.subscribe });
+  // PlatformBusinessStore publishes notifications for the accepted binding. Independent host
+  // observers would reconnect using paired-host credentials outside the product login lifecycle.
+  const createSessionDiagnostics = () => createAppDiagnostics({ client, hostStore, appVersion, control: controlService,
+    native: nativeModule, subscribePrimary: hub.subscribe });
   let dependencies: AppDependencies;
   const runSelfTest = (options?: AcceptanceOptions): Promise<RunSelfTestRow[]> =>
     runAcceptance(dependencies, options ?? {});
@@ -433,11 +410,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     },
     deviceTools,
     deviceControl: control.api,
-    ...(notifications ? { notifications } : {}),
     ...(platformAccount ? { platformAccount } : {}),
     ...(platformNotifications ? { platformNotifications } : {}),
     ...(platformBusiness ? { platformBusiness } : {}),
-    diagnostics,
+    createSessionDiagnostics,
     // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
       const skillContext = createNativeSkillContext(nativeModule, deviceKernel, deviceExecutor);
@@ -581,7 +557,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     // offering a dead button.
     update,
     verifyUpdateSignature: createNativeUpdateVerifier(),
-    tailnet: createNativeTailnet(),
+    tailnet,
+    ...(platformOverlay ? { platformOverlay } : {}),
+    ...(installedBuild && { appVersionCode: installedBuild.versionCode }),
     appVersion,
     platform: APP_PLATFORM,
   };

@@ -15,7 +15,7 @@ const op = (n) => id("bop_", n);
 const account = (n) => id("acc_", n);
 const HOST = `h_${"1".repeat(32)}`;
 const ISSUER = "plat_fixture";
-const ORIGIN = "https://gateway.fixture.ts.net";
+const ORIGIN = "https://gateway.fixture.example.com";
 const NOW = 1_780_000_000_000;
 const time = () => ({ now: NOW, lastTrustedNow: NOW, trusted: true });
 

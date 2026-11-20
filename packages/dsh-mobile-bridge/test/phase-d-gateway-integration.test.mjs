@@ -18,7 +18,7 @@ import {
 import { PlatformPlane } from '../src/platform-plane.ts';
 import { attachPlatformApp } from '../../../tools/bridge-probe/platform-app-rpc-fixture.mjs';
 
-const origin = 'https://gateway.phase-d.ts.net';
+const origin = 'https://gateway.phase-d.example.com';
 const hostId = `h_${'3'.repeat(32)}`;
 const bytes = value => Buffer.from(value).toString('base64url');
 const controlId = () => `op_${bytes(randomBytes(16))}`;

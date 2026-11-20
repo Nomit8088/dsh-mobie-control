@@ -11,7 +11,8 @@
  * future-schema rejection and the retirement manifest, but performs no I/O. The
  * account lifecycle owns the actual persistence.
  */
-import { platformCanonicalJson } from "@dsh-mobile/protocol";
+import { b64urlEncode, platformCanonicalJson, utf8 } from "@dsh-mobile/protocol";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 /** Bumped only when the persisted scope layout changes incompatibly. */
 export const PLATFORM_SCOPE_SCHEMA_VERSION = 1;
@@ -132,9 +133,18 @@ export function platformFenceMatches(
   );
 }
 
-/** Namespaced storage key for a scope-bound value; keeps accounts fully separated. */
+/**
+ * Namespaced storage key for a scope-bound value; keeps accounts fully separated.
+ *
+ * The canonical scope JSON is ~200 characters for a real account/host/registration/binding tuple
+ * (~270 in base64url), which exceeds the native secure store's 200-character key bound
+ * (`PlatformSecureStore.validateKey`), so an encoded scope must NOT be embedded verbatim. The
+ * variable part is a fixed-size digest of the canonical scope identity: still unique and stable
+ * per scope, but bounded (~85 characters including the readable category prefix).
+ */
 export function platformScopedStorageKey(scope: PlatformScope, category: string): string {
-  return "dsh-mobile.platform." + category + ".v1." + b64urlUtf8(platformScopeKey(scope));
+  const digest = b64urlEncode(sha256(utf8(platformScopeKey(scope))));
+  return "dsh-mobile.platform." + category + ".v1." + digest;
 }
 
 /** The single well-known key holding the persisted active scope record. */
@@ -171,11 +181,4 @@ export interface PlatformRetirementManifest {
  */
 export function platformRetirementManifest(scope: PlatformScope): PlatformRetirementManifest {
   return { scopeKey: platformScopeKey(scope), categories: PLATFORM_RETIREMENT_CATEGORIES };
-}
-
-function b64urlUtf8(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }

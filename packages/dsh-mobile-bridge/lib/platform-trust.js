@@ -3,7 +3,7 @@
  *
  * Responsibilities, all "stop new authorization on any anomaly" biased:
  *   - accept the **first** signing key only from an explicitly configured HTTPS
- *     Serve origin (never from `lease.kid`, an arbitrary URL or a self-signed
+ *     public platform origin (never from `lease.kid`, an arbitrary URL or a self-signed
  *     certificate), binding the origin + platformId before publishing trust;
  *   - persist the keyset and the per-key high-water `maxSignedExpiresAt` so a
  *     backup rollback or a downgrade cannot resurrect a retired key;
@@ -18,11 +18,9 @@
  * the trust decisions.
  */
 import { readFileSync } from "node:fs";
-import { PLATFORM_REPLAY_RETENTION_MS, bootstrapPlatformTrust, parsePlatformSigned, parsePlatformTrustState, recordPlatformSignedLifetime, rotatePlatformKeyset, } from "@dsh-mobile/protocol";
+import { PLATFORM_REPLAY_RETENTION_MS, isPublicPlatformOrigin, bootstrapPlatformTrust, parsePlatformSigned, parsePlatformTrustState, recordPlatformSignedLifetime, rotatePlatformKeyset, } from "@dsh-mobile/protocol";
 import { durableWriteFile } from "./platform-authority.js";
 export const TRUST_SCHEMA_VERSION = 1;
-/** Origin must be a Serve `https://<label>.<label>.ts.net` origin — no plaintext, no redirect. */
-const ORIGIN_PATTERN = /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ts\.net$/;
 export class TrustSchemaError extends Error {
     constructor(message) {
         super(message);
@@ -36,7 +34,7 @@ export class TrustHaltedError extends Error {
     }
 }
 export function isTrustedServeOrigin(origin) {
-    return ORIGIN_PATTERN.test(origin);
+    return isPublicPlatformOrigin(origin);
 }
 export class PlatformTrustStore {
     filePath;
@@ -48,7 +46,7 @@ export class PlatformTrustStore {
     loaded = false;
     constructor(options) {
         if (!isTrustedServeOrigin(options.origin)) {
-            throw new TrustSchemaError("trust: first key requires an explicit https://<label>.<label>.ts.net origin");
+            throw new TrustSchemaError("trust: first key requires an explicit canonical public HTTPS DNS origin");
         }
         this.filePath = options.filePath;
         this.origin = options.origin;

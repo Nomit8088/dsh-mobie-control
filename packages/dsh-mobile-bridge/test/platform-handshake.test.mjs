@@ -22,7 +22,7 @@ import { PlatformHandshakeSession } from "../src/platform-handshake.ts";
 import { PlatformTrustStore } from "../src/platform-trust.ts";
 import { sha256Hex, verifyEd25519 } from "../src/platform-http.ts";
 
-const ORIGIN = "https://gateway.fixture.ts.net";
+const ORIGIN = "https://gateway.fixture.example.com";
 const PLATFORM = "plat_fixture";
 const HOST_ID = `h_${"1".repeat(32)}`;
 const BINDING_ID = `b_${"3".repeat(32)}`;

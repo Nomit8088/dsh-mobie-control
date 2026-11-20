@@ -43,7 +43,8 @@
 | 单个手机任务暂停与原 owner 续接 | App + bridge | 已实现；[手机控制](../app/device-control.md#暂停和恢复单个任务)；手机任务页主动操作，清旧内容/请求并释放租约，续接须新观察，不延长 TTL/重放技能；远端需新版 bridge，真实模型/设备待验收 |
 | 手机授权分层列表、资源详情与系统权限管理 | App | 已实现；[手机控制说明](../app/device-control.md)；真实 ROM 权限弹窗及设置返回需设备验收 |
 | APK 离线签名、校验、分发、下载及安装入口 | App + Gateway | 已实现；[App 开发](../app/development.md)、[网关运维](../gateway/operations.md) |
-| 统一账号、实例、手机登记、会话授权与共享 | Gateway + Bridge + App + protocol | B 已独立复核；C/D 消费端有隔离实现，D 整改后隔离工程交付有条件通过。真实 Android、Serve、宿主及双向转换待验收。见[全链验收](../gateway/plans/unified-platform-user-permissions/phase-e-evidence.md) |
+| 公网控制面与平台代发 overlay 入网 | Gateway + App + bridge + protocol | 系统网络登录，手机审核后按次入网；真实公网 CA、Cloud 吊销与双机验证待验收。见[部署手册](../../deploy/README.md) |
+| 统一账号、实例、手机登记、会话授权与共享 | Gateway + Bridge + App + protocol | B 已独立复核；C/D 消费端有隔离实现，D 整改后隔离工程交付有条件通过。真实 Android、公网控制面、宿主及双向转换待验收。见[全链验收](../gateway/plans/unified-platform-user-permissions/phase-e-evidence.md) |
 | 管理 Web、原操作核验和版本库存 | Gateway + Bridge + App | 阶段 E 实现待独立验收。版本上报随认证身份，DSH 只盘点。见[网关运维](../gateway/operations.md) |
 | 三产品目录、发布、撤回与崩溃对账 | Gateway | 阶段 E 实现待独立验收。旧 bearer 写接口已关闭，目标部署接管及设备更新仍待验。见[发布规范](../releases.md) |
 | 开屏、深浅色、字号和减少动态效果 | App | 已实现；[视觉规范](../app/ui-style.md)；目标设备冷启动仍需回归 |

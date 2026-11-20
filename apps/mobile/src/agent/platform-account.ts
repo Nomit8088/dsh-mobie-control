@@ -49,6 +49,12 @@ import {
   platformBindingIdInput,
   type PlatformBusinessBinding,
   parsePhoneRegistration,
+  parseOverlayEnrollRequest,
+  parseOverlayEnrollResponse,
+  parseOverlayNodeRequest,
+  parseOverlayNodeResponse,
+  PLATFORM_OVERLAY_ENROLL_PATH,
+  PLATFORM_OVERLAY_NODES_PATH,
   parsePlatformChallenge,
   parsePlatformInstance,
   parsePlatformKeyset,
@@ -75,6 +81,7 @@ import {
   type PlatformTrustState,
   type PhoneRegistration,
 } from "@dsh-mobile/protocol";
+import { platformExceptionCode, safePlatformCode, type PlatformFailureDiagnostics, type PlatformRequestDiagnostic } from "../contracts/platform-diagnostics.ts";
 import { platformEd25519Verify } from "./platform-verify.ts";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -127,6 +134,13 @@ import {
   type PlatformScope,
 } from "../store/platform-scope.ts";
 
+const diagnosticPaths: ReadonlySet<string> = new Set([
+  PLATFORM_TRUST_KEYS_PATH, PLATFORM_TRUST_TIME_PATH, PLATFORM_CHALLENGE_PATH,
+  PLATFORM_LOGIN_PATH, PLATFORM_REFRESH_PATH, PLATFORM_LOGOUT_PATH, PLATFORM_REGISTER_PHONE_PATH,
+  PLATFORM_INSTANCES_PATH, PLATFORM_REGISTRATIONS_PATH, PLATFORM_BUSINESS_LEASES_PATH,
+  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_OVERLAY_ENROLL_PATH, PLATFORM_OVERLAY_NODES_PATH,
+]);
+
 /** Durable platform trust-anchor store key (keyset + key history). Holds no credentials/business state. */
 const PLATFORM_TRUST_STORAGE_KEY = "dsh-mobile.platform.trust.v1";
 /** Durable signed-time high-water store key (lastTrustedNow + consumed challenge ids). */
@@ -152,7 +166,7 @@ export type PlatformAccountErrorCode =
   | "lease-invalid"
   | "time-untrusted";
 
-export interface PlatformAccountFailure {
+export interface PlatformAccountFailure extends PlatformFailureDiagnostics {
   readonly ok: false;
   readonly error: PlatformAccountErrorCode;
   /** True when retrying later may succeed without operator action. */
@@ -196,6 +210,7 @@ export type PlatformInvalidationReason = "logout" | "switch" | "expired" | "key-
 /** Synchronous invalidation notification: fired at the instant a generation is bumped / session dropped. */
 export interface PlatformInvalidation {
   readonly reason: PlatformInvalidationReason;
+  readonly bindingOnly?: true;
   readonly generation: PlatformTransportGeneration;
   readonly accountId: string | null;
 }
@@ -258,6 +273,8 @@ export interface PlatformAccountClientOptions {
    * before any further async step; durable per-partition retirement still belongs in `onScopeRetired`.
    */
   readonly onInvalidated?: (event: PlatformInvalidation) => void;
+  /** Wake foreground approval discovery after a durable login or successful registration. */
+  readonly onRegistrationChanged?: () => void;
 }
 
 interface ProvenTarget {
@@ -297,28 +314,27 @@ function safeJson(body: string): unknown {
   }
 }
 
-/**
- * Peel B's list-envelope `revision` field from one registration entry so the strict
- * `parsePhoneRegistration` (which rejects unknown keys) can validate the entity underneath.
- * Non-object values pass through unchanged and are rejected by the parser as before.
- */
-function stripPlatformListRevision(value: unknown): unknown {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
-  const record = value as Record<string, unknown>;
-  const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(record)) {
-    if (key !== "revision") copy[key] = record[key];
-  }
-  return copy;
+/** Public overlay metadata accompanies the strict registration entity on the discovery route. */
+export type PlatformPhoneView = PhoneRegistration & {
+  overlayStatus?: "pending" | "enrolled" | "revoke_pending" | "revoked";
+  overlayHostname?: string;
+};
+
+function parsePlatformPhoneView(value: unknown): PlatformPhoneView | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { revision, overlayStatus, overlayHostname, ...entity } = value as Record<string, unknown>;
+  const phone = parsePhoneRegistration(entity);
+  if (!phone || (overlayStatus === undefined && overlayHostname === undefined)) return phone;
+  if (overlayStatus !== "pending" && overlayStatus !== "enrolled" && overlayStatus !== "revoke_pending" && overlayStatus !== "revoked") return null;
+  if (typeof overlayHostname !== "string" || !/^cetus-phone-[a-z0-9-]{7}[a-z0-9]$/.test(overlayHostname)) return null;
+  return { ...phone, overlayStatus, overlayHostname };
 }
 
 function errorCodeFrom(body: string): string | undefined {
   const parsed = safeJson(body);
   if (typeof parsed !== "object" || parsed === null) return undefined;
   const record = parsed as Record<string, unknown>;
-  if (typeof record.error === "string") return record.error;
-  if (typeof record.code === "string") return record.code;
-  return undefined;
+  return safePlatformCode(record.error) ?? safePlatformCode(record.code);
 }
 
 function errorDetailFrom(status: number, body: string): PlatformAccountErrorDetail | undefined {
@@ -348,21 +364,22 @@ function statusFailure(status: number, body: string): PlatformAccountFailure {
 
 function transportFailure(error: unknown): PlatformAccountFailure {
   if (error instanceof PlatformTransportError) {
+    const diagnostic = { code: safePlatformCode(error.nativeCode) ?? error.code };
     switch (error.code) {
       case "timeout":
-        return fail("timeout", true);
+        return fail("timeout", true, diagnostic);
       case "cancelled":
-        return fail("cancelled", false);
+        return fail("cancelled", false, diagnostic);
       case "network":
-        return fail("network", true);
+        return fail("network", true, diagnostic);
       case "generation-stale":
-        return fail("stale-generation", true);
+        return fail("stale-generation", true, diagnostic);
       case "response-too-large":
-        return fail("server", false);
+        return fail("server", false, diagnostic);
       default:
         // origin-mismatch, insecure-transport, redirect, credential-leak, invalid-request are
         // configuration/safety violations: never retryable, never a transient network fault.
-        return fail("server", false);
+        return fail("server", false, diagnostic);
     }
   }
   return fail("server", true);
@@ -384,6 +401,22 @@ function canonicalHeaderValue(value: unknown): string {
  * Single-account platform client. One instance owns one install's platform account lifecycle.
  */
 export class PlatformAccountClient {
+  private timeline: readonly PlatformRequestDiagnostic[] = [];
+  private readonly timelineListeners = new Set<() => void>();
+  readonly getRequestTimeline = () => this.timeline;
+  readonly subscribeRequestTimeline = (listener: () => void) => {
+    this.timelineListeners.add(listener);
+    return () => { this.timelineListeners.delete(listener); };
+  };
+
+  private publishTimeline(rows: readonly PlatformRequestDiagnostic[]): void {
+    this.timeline = rows;
+    for (const listener of this.timelineListeners) {
+      try { listener(); } catch { /* A diagnostics observer cannot interrupt account operations. */ }
+    }
+  }
+
+  private readonly onRegistrationChanged?: () => void;
   private readonly transport: PlatformApiTransport;
   private readonly crypto: DeviceCrypto;
   private readonly store: KeyValueStore;
@@ -394,6 +427,35 @@ export class PlatformAccountClient {
 
   private generation: PlatformTransportGeneration;
   private session: PlatformSessionRecord | null = null;
+  private readonly sessionListeners = new Set<() => void>();
+  private rejectedLoginId: string | null = null;
+
+  private rejectLogin(record: PlatformSessionRecord): void {
+    if (this.session !== record || this.rejectedLoginId === record.loginSessionId) return;
+    this.rejectedLoginId = record.loginSessionId;
+    this.bumpAll();
+    this.fireInvalidation("expired");
+    this.publishSession(null);
+    // Refresh can be called from a logout already holding the lifecycle queue.
+    // Queue durable retirement and leave any subsequently committed login intact.
+    void this.withLifecycle(async () => {
+      if (this.session === null) await this.retireLocal();
+    });
+  }
+
+  readonly subscribeSession = (listener: () => void): (() => void) => {
+    this.sessionListeners.add(listener);
+    return () => { this.sessionListeners.delete(listener); };
+  };
+
+  private publishSession(session: PlatformSessionRecord | null): void {
+    this.session = session;
+    for (const listener of this.sessionListeners) listener();
+  }
+
+  /** Only an unexpired local login can mount the protected navigation tree. */
+  readonly getAuthorizedSession = (): PlatformSessionRecord | null =>
+    !this.futureSchemaBlocked && this.session && this.clock() < this.session.absoluteExpiresAt ? this.session : null;
   private scope: PlatformScope | null = null;
   private deviceId: string | null = null;
   private fingerprint: string | null = null;
@@ -440,6 +502,7 @@ export class PlatformAccountClient {
     if (options.origin !== undefined && !platformOriginEquals(options.origin, options.transport.origin)) {
       throw new PlatformTransportError("origin-mismatch", "platform origin does not match the transport origin");
     }
+    this.onRegistrationChanged = options.onRegistrationChanged;
     this.transport = options.transport;
     this.crypto = options.crypto;
     this.store = options.store;
@@ -470,10 +533,11 @@ export class PlatformAccountClient {
   }
 
   /** Fires the synchronous invalidation observer; an observer throw must never break fencing. */
-  private fireInvalidation(reason: PlatformInvalidationReason): void {
+  private fireInvalidation(reason: PlatformInvalidationReason, bindingOnly = false): void {
+    if (this.timeline.length > 0) this.publishTimeline([]);
     if (this.onInvalidated === null) return;
     try {
-      this.onInvalidated({ reason, generation: this.generation, accountId: this.session?.accountId ?? null });
+      this.onInvalidated({ reason, ...(bindingOnly ? { bindingOnly: true } : {}), generation: this.generation, accountId: this.session?.accountId ?? null });
     } catch {
       // Observers are best-effort notification; fencing already happened before this call.
     }
@@ -540,7 +604,7 @@ export class PlatformAccountClient {
           // retirement so no stale binding can revive, but keep the reported outcome honest.
           this.fireInvalidation("logout");
           await this.store.delete(platformLoginStorageKey(identity.deviceId));
-          this.session = null;
+          this.publishSession(null);
           this.scope = null;
           try {
             await this.store.delete(PLATFORM_RETIREMENT_STORAGE_KEY);
@@ -569,13 +633,16 @@ export class PlatformAccountClient {
       if (rawSession !== null) {
         const parsed = parsePlatformSessionRecord(safeJson(rawSession));
         if (parsed.ok) {
-          if (parsed.record.deviceId === identity.deviceId && parsed.record.deviceKeyFingerprint === this.fingerprint) {
+          if (parsed.record.platformOrigin !== this.origin || parsed.record.platformId !== this.expectedPlatformId) {
+            await this.store.delete(platformLoginStorageKey(identity.deviceId));
+            this.fireInvalidation("switch");
+          } else if (parsed.record.deviceId === identity.deviceId && parsed.record.deviceKeyFingerprint === this.fingerprint) {
             if (parsed.record.absoluteExpiresAt <= this.clock()) {
               // Expired absolute login: never hydrate live tokens into memory; retire the stale record.
               await this.store.delete(platformLoginStorageKey(identity.deviceId));
               this.fireInvalidation("expired");
             } else {
-              this.session = parsed.record;
+              this.publishSession(parsed.record);
             }
           } else {
             // Belongs to a different device key (reinstall/forget): never trust it, retire it.
@@ -591,12 +658,14 @@ export class PlatformAccountClient {
 
       const rawScope = await this.store.get(PLATFORM_SCOPE_RECORD_KEY);
       if (rawScope !== null) {
-        const parsed = parsePlatformScope(safeJson(rawScope));
+        const stored = safeJson(rawScope);
+        const parsed = parsePlatformScope(stored);
         if (parsed.ok) {
           // Only hydrate a business scope that matches a still-live session for THIS account. Without a
           // live session we retire the stale scope now with unified native retirement + purge (never
           // leave a stale active binding after an expired/key-lost offline session).
-          if (this.session !== null && parsed.scope.accountId === this.session.accountId) {
+          if (this.session !== null && parsed.scope.accountId === this.session.accountId
+            && this.matchesStoredAuthority(stored)) {
             this.scope = parsed.scope;
           } else {
             const retired = await this.retireScopedState(parsed.scope, "logout");
@@ -610,9 +679,9 @@ export class PlatformAccountClient {
       }
 
       const rawTrust = await this.store.get(PLATFORM_TRUST_STORAGE_KEY);
-      if (rawTrust !== null) {
-        const parsedTrust = parsePlatformTrustState(safeJson(rawTrust));
-        if (parsedTrust !== null) this.trust = parsedTrust;
+      const storedTrust = rawTrust === null ? null : safeJson(rawTrust);
+      if (this.matchesStoredAuthority(storedTrust) && "trust" in storedTrust) {
+        this.trust = parsePlatformTrustState(storedTrust.trust);
       }
       // A replaced platform authority ships a new issuer id, but the durable store is keyed per
       // install rather than per authority: anchors (and the signed-time high-water) of the PREVIOUS
@@ -620,11 +689,12 @@ export class PlatformAccountClient {
       // clock high-water could permanently reject a new authority whose clock is lower. Discard them
       // and let the next syncTime bootstrap fresh anchors through TOFU (which still verifies the
       // keyset signature and pins the configured platform id).
-      const foreignTrust = this.trustBelongsToOtherPlatform();
+      const foreignTrust = (rawTrust !== null && !this.matchesStoredAuthority(storedTrust)) || this.trustBelongsToOtherPlatform();
       if (foreignTrust) await this.discardForeignTrust();
 
       const rawTime = await this.store.get(PLATFORM_TIME_STORAGE_KEY);
-      if (rawTime !== null && !foreignTrust) this.restoreTimeState(safeJson(rawTime));
+      const storedTime = rawTime === null ? null : safeJson(rawTime);
+      if (!foreignTrust && this.matchesStoredAuthority(storedTime)) this.restoreTimeState(storedTime);
 
       this.transport.setGeneration(this.generation);
       void this.reportInstalledVersion();
@@ -736,15 +806,20 @@ export class PlatformAccountClient {
     this.consumedTimeChallenges = [...consumed];
   }
 
+  private matchesStoredAuthority(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && "platformOrigin" in value && "platformId" in value
+      && value.platformOrigin === this.origin && value.platformId === this.expectedPlatformId;
+  }
+
   private async persistTimeState(): Promise<void> {
-    const record = { schemaVersion: 1, lastTrustedNow: this.lastTrustedNow, consumedChallengeIds: this.consumedTimeChallenges };
+    const record = { schemaVersion: 1, platformOrigin: this.origin, platformId: this.expectedPlatformId, lastTrustedNow: this.lastTrustedNow, consumedChallengeIds: this.consumedTimeChallenges };
     await this.store.set(PLATFORM_TIME_STORAGE_KEY, platformCanonicalJson(record));
   }
 
   /** Persists the (possibly high-water-advanced) trust state. Returns a storage failure, if any. */
   private async persistTrust(next: PlatformTrustState): Promise<PlatformAccountResult<void>> {
     try {
-      await this.store.set(PLATFORM_TRUST_STORAGE_KEY, platformCanonicalJson(next));
+      await this.store.set(PLATFORM_TRUST_STORAGE_KEY, platformCanonicalJson({ platformOrigin: this.origin, platformId: this.expectedPlatformId, trust: next }));
       return ok(undefined);
     } catch {
       return fail("storage", true);
@@ -981,6 +1056,8 @@ export class PlatformAccountClient {
     if (parsed.deviceKeyFingerprint !== fingerprint) return fail("invalid-response", false);
 
     const record = createPlatformSessionRecord({
+      platformOrigin: this.origin,
+      platformId: this.expectedPlatformId,
       deviceId: identity.deviceId,
       accountId: parsed.accountId,
       loginSessionId: parsed.loginSessionId,
@@ -1012,7 +1089,6 @@ export class PlatformAccountClient {
     const written = await this.persistSession(record);
     if (!written.ok) return written;
 
-    this.session = record;
     this.pendingRefresh = null;
     if (switching) {
       // Switch complete: clear the marker. A failure here is recoverable — recovery re-runs an
@@ -1023,6 +1099,8 @@ export class PlatformAccountClient {
         return fail("storage", true);
       }
     }
+    this.publishSession(record);
+    this.onRegistrationChanged?.();
     void this.reportInstalledVersion();
     return ok(record);
   }
@@ -1071,10 +1149,11 @@ export class PlatformAccountClient {
       credential: { scheme: "bearer", token: current.refreshToken },
     });
     if (!res.ok) {
-      // Transient transport failure: keep `pendingRefresh` so a retry reuses the same requestId.
+      if (res.status === 401) this.rejectLogin(current);
       return res;
     }
     if (res.value.status !== 200) {
+      if (res.value.status === 401) this.rejectLogin(current);
       if (res.value.status === 401 || res.value.status === 409) this.pendingRefresh = null;
       return statusFailure(res.value.status, res.value.body);
     }
@@ -1097,6 +1176,8 @@ export class PlatformAccountClient {
     }
 
     const next = createPlatformSessionRecord({
+      platformOrigin: current.platformOrigin,
+      platformId: current.platformId,
       deviceId: current.deviceId,
       accountId: current.accountId,
       loginSessionId: current.loginSessionId,
@@ -1114,7 +1195,7 @@ export class PlatformAccountClient {
       // gateway's already-committed reply within the 30s window.
       return written;
     }
-    this.session = next;
+    this.publishSession(next);
     this.pendingRefresh = null;
     return ok(next);
   }
@@ -1220,6 +1301,7 @@ export class PlatformAccountClient {
     if (res.value.status !== 200 && res.value.status !== 202) return statusFailure(res.value.status, res.value.body);
     const registration = parsePhoneRegistration(safeJson(res.value.body));
     if (registration === null) return fail("invalid-response", false);
+    this.onRegistrationChanged?.();
     void this.reportInstalledVersion();
     return ok(registration);
   }
@@ -1242,7 +1324,7 @@ export class PlatformAccountClient {
     return ok(list);
   }
 
-  async listRegistrations(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<readonly PhoneRegistration[]>> {
+  async listRegistrations(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<readonly PlatformPhoneView[]>> {
     const access = await this.ensureAccess();
     if (!access.ok) return access;
     const res = await this.proven({
@@ -1258,6 +1340,33 @@ export class PlatformAccountClient {
     const list = this.parseRegistrationList(res.value.body);
     if (list === null) return fail("invalid-response", false);
     return ok(list);
+  }
+
+  async enrollOverlay(registrationId: string, signal?: AbortSignal) {
+    const body = parseOverlayEnrollRequest({ registrationId, deviceId: this.deviceId });
+    if (!body) return fail("invalid-response", false);
+    return this.postOverlay(PLATFORM_OVERLAY_ENROLL_PATH, body, parseOverlayEnrollResponse, signal);
+  }
+
+  async reportOverlay(registrationId: string, tailscaleDeviceId: string, hostname: string, signal?: AbortSignal) {
+    const body = parseOverlayNodeRequest({ registrationId, deviceId: this.deviceId, tailscaleDeviceId, hostname });
+    if (!body) return fail("invalid-response", false);
+    return this.postOverlay(PLATFORM_OVERLAY_NODES_PATH, body, parseOverlayNodeResponse, signal);
+  }
+
+  private async postOverlay<T>(path: string, body: { registrationId: string; deviceId: string },
+    parse: (value: unknown) => T | null, signal?: AbortSignal): Promise<PlatformAccountResult<T>> {
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    if (generation !== this.generation || signal?.aborted) return fail("stale-generation", true);
+    const res = await this.proven({ path, method: "POST", body, signal,
+      identity: { deviceId: body.deviceId, registrationId: body.registrationId, publicKey: null, hostId: null },
+      credential: { scheme: "bearer", token: access.value.accessToken },
+    });
+    if (!res.ok) return res;
+    const value = res.value.status === 200 && res.value.origin === this.origin ? parse(safeJson(res.value.body)) : null;
+    return value === null ? fail("invalid-response", false) : ok(value);
   }
 
   /** Read the host's authenticated enrollment through the same proof-gated Serve transport as the lease. */
@@ -1406,7 +1515,7 @@ export class PlatformAccountClient {
     if (previous !== null && !platformScopeMatches(previous, scope)) {
       // New binding for a DIFFERENT scope (e.g. same host, different account): retire the previous
       // scope first so its partitions can never be read under the new account.
-      this.fireInvalidation("switch");
+      this.fireInvalidation("switch", true);
       const retired = await this.retireScopedState(previous, "switch");
       if (!retired.ok) return retired;
     }
@@ -1415,9 +1524,9 @@ export class PlatformAccountClient {
     const scopeJson = platformCanonicalJson(scope);
     try {
       await this.store.set(platformScopedStorageKey(scope, "binding-host-index"), scopeJson);
-      await this.store.set(PLATFORM_SCOPE_RECORD_KEY, scopeJson);
-    } catch {
-      return fail("storage", true);
+      await this.store.set(PLATFORM_SCOPE_RECORD_KEY, platformCanonicalJson({ ...scope, platformOrigin: this.origin, platformId: this.expectedPlatformId }));
+    } catch (error) {
+      return fail("storage", true, { code: platformExceptionCode(error) });
     }
     // Fence AFTER the durable write: a concurrent login/switch/logout during the awaits must not leave
     // a committed scope for a superseded principal.
@@ -1613,7 +1722,7 @@ export class PlatformAccountClient {
     // token, even when a later durable delete fails. A failure is a recoverable
     // error finished from the persisted marker on the next boot — never a live
     // session resurrected in memory.
-    this.session = null;
+    this.publishSession(null);
     this.pendingRefresh = null;
     this.scope = null;
     if (scope !== null) {
@@ -1659,15 +1768,12 @@ export class PlatformAccountClient {
     return out;
   }
 
-  private parseRegistrationList(body: string): readonly PhoneRegistration[] | null {
+  private parseRegistrationList(body: string): readonly PlatformPhoneView[] | null {
     const parsed = safeJson(body);
     if (!Array.isArray(parsed)) return null;
-    const out: PhoneRegistration[] = [];
+    const out: PlatformPhoneView[] = [];
     for (const item of parsed) {
-      // B's app registrations route returns `PhoneRegistration & { revision }`: the revision is a
-      // list-envelope field for admin/compare UIs, not part of the strict phone-registration entity.
-      // Peel exactly that one envelope field, then let the strict parser reject anything else.
-      const registration = parsePhoneRegistration(stripPlatformListRevision(item));
+      const registration = parsePlatformPhoneView(item);
       if (registration === null) return null;
       out.push(registration);
     }
@@ -1676,12 +1782,22 @@ export class PlatformAccountClient {
 
   private async send(request: PlatformApiRequest): Promise<PlatformAccountResult<PlatformApiResponse>> {
     if (!platformGenerationMatches(request.generation, this.generation)) return fail("stale-generation", true);
+    const started = this.monotonic();
+    const record = (status?: number, code?: string) => {
+      if (!platformGenerationMatches(request.generation, this.generation)) return;
+      const path = diagnosticPaths.has(request.path) ? request.path : "[unknown]";
+      const durationMs = Math.max(0, Math.round(this.monotonic() - started));
+      this.publishTimeline([...this.timeline.slice(-4), { at: this.clock(), path, durationMs, status, code }]);
+    };
     try {
       const response = await this.transport.request(request);
       if (!platformGenerationMatches(response.generation, this.generation)) return fail("stale-generation", true);
+      record(response.status, response.status >= 400 ? errorCodeFrom(response.body) : undefined);
       return ok(response);
     } catch (error) {
-      return transportFailure(error);
+      const failure = transportFailure(error);
+      record(undefined, failure.code ?? failure.error);
+      return failure;
     }
   }
 

@@ -175,6 +175,7 @@ export function CodexControlScreen() {
   const respondQuestion = useAppStore((state) => state.respondQuestion);
   const startPairingFlow = useAppStore((state) => state.startPairingFlow);
   const navigate = useAppStore((state) => state.navigate);
+  const platformAccount = useAppStore((state) => state.deps.platformAccount);
   const showToast = useAppStore((state) => state.showToast);
   const disconnect = useAppStore((state) => state.disconnect);
   const stopCurrentSession = useAppStore((state) => state.stopCurrentSession);
@@ -650,7 +651,7 @@ export function CodexControlScreen() {
           }}
         />
       ) : null}
-      <CodexChipRail chips={chips} onSelect={(chip) => void pickScope(chip)} onAdd={() => startPairingFlow()} />
+      <CodexChipRail chips={chips} onSelect={(chip) => void pickScope(chip)} onAdd={platformAccount ? undefined : () => startPairingFlow()} />
       {hosts.length > 0 && (visibleHosts.length === 0 || activeHost?.binding.hidden === true) ? (
         <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, gap: metrics.space.xs }}>
           {visibleHosts.length === 0 ? <Text style={text(metrics.font.small, { color: colors.textSecondary })}>尚未选择显示的电脑</Text> : null}
@@ -696,17 +697,14 @@ export function CodexControlScreen() {
         {/* No paired computer at all */}
         {hosts.length === 0 ? (
           <View style={{ paddingTop: metrics.space.lg }}>
-            <View style={{ paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.xl }}>
-              <Hint>连接到你的电脑，以加载最近的会话并远程控制 Agent。</Hint>
-            </View>
             <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
               <Card style={{ alignItems: "center", gap: metrics.space.md }}>
                 <LaptopIcon size={34} color={colors.textTertiary} />
                 <Text style={text(metrics.font.title, { weight: "600", textAlign: "center", color: colors.text })}>
-                  尚未配对电脑
+                  {platformAccount ? "平台实例" : "尚未配对电脑"}
                 </Text>
-                <Hint style={{ textAlign: "center" }}>在电脑上打开 DSH Mobile bridge，生成二维码后用手机扫描即可配对。</Hint>
-                <ActionButton label="扫码添加电脑" variant="primary" onPress={() => startPairingFlow("scan")} />
+                <Hint style={{ textAlign: "center" }}>{platformAccount ? "在设置中查看手机登记、已授权实例和平台会话。" : "在电脑上打开 DSH Mobile bridge，生成二维码后用手机扫描即可配对。"}</Hint>
+                <ActionButton label={platformAccount ? "查看平台账号与实例" : "扫码添加电脑"} variant="primary" onPress={() => platformAccount ? navigate({ name: "settings" }) : startPairingFlow("scan")} />
               </Card>
             </View>
           </View>
@@ -1077,8 +1075,8 @@ export function CodexControlScreen() {
           );
         })}
         {visibleHosts.length === 0 && hosts.length > 0 ? <Text style={text(metrics.font.small, { color: colors.textTertiary, paddingHorizontal: metrics.space.lg })}>尚未选择显示的电脑</Text> : null}
-        <SheetRow icon={<LaptopIcon size={17} color={colors.textSecondary} />} title="电脑管理" note="排序、显示与电脑详情" onPress={() => { setDrawerOpen(false); navigate({ name: "host_settings" }); }} />
-        <SheetRow icon={<PlusIcon size={16} color={colors.textSecondary} />} title="扫码配对新电脑" onPress={() => { setDrawerOpen(false); startPairingFlow("scan"); }} />
+        <SheetRow icon={<LaptopIcon size={17} color={colors.textSecondary} />} title={platformAccount ? "独立电脑管理" : "电脑管理"} note="排序、显示与电脑详情" onPress={() => { setDrawerOpen(false); navigate({ name: "host_settings" }); }} />
+        {!platformAccount && <SheetRow icon={<PlusIcon size={16} color={colors.textSecondary} />} title="扫码配对新电脑" onPress={() => { setDrawerOpen(false); startPairingFlow("scan"); }} />}
 
         <DrawerSectionLabel>控制</DrawerSectionLabel>
         <SheetRow

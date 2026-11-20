@@ -40,7 +40,7 @@ import { PlatformPlane } from '../../packages/dsh-mobile-bridge/src/platform-pla
 import { createPlatformBusinessHandshakeClient } from '../../apps/mobile/src/contracts/platform-handshake.ts';
 import { attachPlatformApp } from './platform-app-rpc-fixture.mjs';
 
-const origin = 'https://gateway.fixture.ts.net';
+const origin = 'https://gateway.fixture.example.com';
 const host = new URL(origin).host;
 const username = 'fixture.admin';
 const password = ' fixture password ';

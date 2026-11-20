@@ -187,13 +187,13 @@ export function HostSettingsScreen() {
           <Text style={text(metrics.font.header, { weight: "600", color: colors.text })}>电脑管理</Text>
           <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{pendingOrder !== null ? "正在保存顺序…" : hostsHint(hosts.length)}</Text>
         </View>
-        <Pressable accessibilityRole="button" accessibilityLabel="添加新电脑" onPress={() => startPairingFlow("scan")} hitSlop={8} style={{ padding: metrics.space.xs }}><PlusIcon size={18} color={colors.text} /></Pressable>
+        {hosts.length > 0 && <Pressable accessibilityRole="button" accessibilityLabel="添加新电脑" onPress={() => startPairingFlow("scan")} hitSlop={8} style={{ padding: metrics.space.xs }}><PlusIcon size={18} color={colors.text} /></Pressable>}
       </View>
       <ScrollView ref={scrollView} style={{ flex: 1 }} scrollEnabled={drag === null} onScroll={onScroll} scrollEventThrottle={16}
         onLayout={event => { viewport.current.height = event.nativeEvent.layout.height; }}
         onContentSizeChange={(_width, height) => { viewport.current.contentHeight = height; }}
         contentContainerStyle={{ padding: metrics.space.lg, gap: LIST_GAP }}>
-        <Text style={text(metrics.font.small, { color: colors.textSecondary })}>显示开关只影响首页电脑栏和侧边栏，不会删除配对或断开当前连接。点击电脑查看详情；长按左侧手柄调整顺序。</Text>
+        {hosts.length > 0 && <Text style={text(metrics.font.small, { color: colors.textSecondary })}>显示开关控制首页和侧边栏中的电脑。点击查看详情，长按左侧手柄调整顺序。</Text>}
         {hosts.length === 0 ? (
           <Card style={{ alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.xxl }}>
             <LaptopIcon size={36} color={colors.textTertiary} />
@@ -212,7 +212,6 @@ export function HostSettingsScreen() {
             onRowFrame={height => { heights.current.set(`${row.binding.hostId}:${row.binding.bindingId}`, height); }}
             onDragStart={startDrag} onDragMove={moveDrag} onDragEnd={endDrag} />
         ))}
-        {hosts.length > 0 ? <ActionButton label="+ 添加新电脑" variant="secondary" onPress={() => startPairingFlow("scan")} /> : null}
       </ScrollView>
       <ToastHost />
     </View>

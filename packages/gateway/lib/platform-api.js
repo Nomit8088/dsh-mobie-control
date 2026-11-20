@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS } from '@dsh-mobile/protocol';
+import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS } from '@dsh-mobile/protocol';
+import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { PlatformControl } from "./platform-control.js";
 import { validEndpoint } from "./platform-fixed-domain.js";
@@ -16,6 +17,8 @@ const resourceReport = '/api/v1/bridge/resources/report';
 const resourcePoll = '/api/v1/bridge/resources/poll';
 const resourceAck = '/api/v1/bridge/resources/ack';
 const proofRoutes = {
+    [enrollPath]: ['app-register', 'POST', false],
+    [nodePath]: ['app-register', 'POST', false],
     [resourceReport]: ['host-control', 'POST', true],
     [resourcePoll]: ['host-control', 'POST', true],
     [resourceAck]: ['host-control-ack', 'POST', true],
@@ -45,6 +48,7 @@ function bearer(req) {
     return token;
 }
 export class PlatformApi {
+    overlay;
     resources;
     proofs;
     web;
@@ -55,7 +59,8 @@ export class PlatformApi {
     auth;
     control;
     signing;
-    constructor(store, auth, control, signing, releases) {
+    constructor(store, auth, control, signing, releases, overlay = new PlatformOverlay(store)) {
+        this.overlay = overlay;
         this.store = store;
         this.auth = auth;
         this.control = control;
@@ -63,7 +68,7 @@ export class PlatformApi {
         this.resources = new PlatformResources(store, control);
         this.proofs = new PlatformProofs(store);
         this.versions = new PlatformVersionInventory(store, control);
-        this.web = new PlatformWeb(store, auth, control, this.versions);
+        this.web = new PlatformWeb(store, auth, control, this.versions, overlay);
         this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
     }
     identity(target, req) {
@@ -256,6 +261,23 @@ export class PlatformApi {
                     this.versions.bindPhoneRegistration(registration);
                     return registration;
                 }));
+                return;
+            }
+            case enrollPath:
+            case nodePath: {
+                const input = path === nodePath ? parseOverlayNodeRequest(body) : parseOverlayEnrollRequest(body);
+                requirePlatform(input);
+                const authorize = () => {
+                    const device = identity();
+                    const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
+                    requirePlatform(current && device.issuer === input.deviceId, 'auth/invalid');
+                    const phone = this.control.overlayPhone(current.account.accountId, input.registrationId);
+                    requirePlatform(phone && phone.deviceId === device.issuer && phone.deviceKeyFingerprint === device.keyFingerprint
+                        && phone.status === 'enabled' && phone.approval === 'approved', 'device/not-approved');
+                };
+                consume(authorize);
+                const node = path === nodePath && parseOverlayNodeRequest(body);
+                jsonResponse(res, 200, node ? await this.overlay.report(node, authorize) : await this.overlay.enroll(input.registrationId, authorize));
                 return;
             }
             case PLATFORM_APP_VERSION_REPORT_PATH: {

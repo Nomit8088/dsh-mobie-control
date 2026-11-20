@@ -33,6 +33,9 @@ internal class CetusTailnet private constructor(context: Context) {
   private var state = if (recovery.interrupted) "error" else "stopped"
   private var authUrl: String? = null
 
+  private var tailscaleDeviceId: String? = null
+  private var hostname: String? = null
+
   init {
     monitor.scheduleWithFixedDelay({ runCatching { status() } }, 2, 2, TimeUnit.SECONDS)
   }
@@ -86,8 +89,8 @@ internal class CetusTailnet private constructor(context: Context) {
     listeners.forEach { runCatching { it() } }
   }
 
-  private fun startLocked() {
-    if (node != null) return
+  private fun startLocked(authKey: String? = null, requestedHostname: String = "") {
+    if (node != null && authKey == null) return
     root.mkdirs()
     state = "starting"
     authUrl = null
@@ -100,11 +103,14 @@ internal class CetusTailnet private constructor(context: Context) {
         persistMode(true, active = true)
       }
       // Android >= 30 cannot expose interfaces through Go's net.Interfaces.
-      networkFeed.start()
-      val created = Tailnet.newNode(root.absolutePath, "cetus-android")
-      created.start()
-      node = created
+      val created = node ?: run {
+        networkFeed.start()
+        Tailnet.newNode(root.absolutePath, "cetus-android").also { node = it }
+      }
+      if (authKey == null) created.start() else created.startWithAuthKey(authKey, requestedHostname)
     } catch (_: Throwable) {
+      runCatching { node?.stop() }
+      node = null
       enabled = false
       synchronized(intents) { intents.issue(true); runCatching { persistMode(false) } }
       networkFeed.close()
@@ -121,6 +127,8 @@ internal class CetusTailnet private constructor(context: Context) {
       val reported = if (raw == "needs_machine_auth") "needs_approval" else raw
       val next = if (reported in setOf("stopped", "starting", "needs_login", "needs_approval", "running", "error")) reported else "error"
       if (state == "running" && next != "running") invalidateLocked()
+      tailscaleDeviceId = snapshot.optString("tailscaleDeviceId").takeIf { it.isNotEmpty() }
+      hostname = snapshot.optString("hostname").takeIf { it.isNotEmpty() }
       state = next
       authUrl = snapshot.optString("authUrl").takeIf { it.isNotEmpty() && state == "needs_login" }
     } catch (_: Throwable) {
@@ -132,7 +140,13 @@ internal class CetusTailnet private constructor(context: Context) {
 
   private fun snapshotLocked(): Map<String, Any?> = linkedMapOf<String, Any?>(
     "state" to if (intents.paused) "stopped" else state, "generation" to generation,
-  ).also { if (authUrl != null && !intents.paused) it["authUrl"] = authUrl }
+  ).also {
+    if (authUrl != null && !intents.paused) it["authUrl"] = authUrl
+    if (state == "running" && !intents.paused) {
+      tailscaleDeviceId?.let { id -> it["tailscaleDeviceId"] = id }
+      hostname?.let { name -> it["hostname"] = name }
+    }
+  }
 
   fun status(): Map<String, Any?> = synchronized(lock) {
     if (!intents.paused) {
@@ -153,6 +167,14 @@ internal class CetusTailnet private constructor(context: Context) {
     invalidateLocked()
     enabled = true
     startLocked()
+    refreshLocked()
+    snapshotLocked()
+  }
+
+  fun startWithAuthKey(ticket: Long, authKey: String, hostname: String): Map<String, Any?> = synchronized(lock) {
+    if (!enableModeLocked(ticket)) return@synchronized snapshotLocked()
+    enabled = true
+    startLocked(authKey, hostname)
     refreshLocked()
     snapshotLocked()
   }

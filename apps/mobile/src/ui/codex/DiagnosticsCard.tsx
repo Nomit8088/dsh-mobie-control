@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import type { DiagnosticsPreview, DiagnosticsRuntime } from "../../contracts/diagnostics.ts";
 import { ActionButton, Card, text } from "./Primitives.tsx";
+import { APP_BUILD_LABEL } from "../../version.ts";
 import { metrics, useCodexColors } from "./tokens.ts";
 
 /** Receives the bootstrap-owned runtime. This card never reads store or native objects. */
@@ -51,6 +52,7 @@ export function DiagnosticsCard({ runtime }: { runtime?: DiagnosticsRuntime }) {
       <ActionButton label={busy ? "处理中…" : preview ? "重新生成预览" : "生成诊断预览"} onPress={() => { void collect(); }} disabled={busy} />
       {preview ? <View style={{ gap: metrics.space.sm }}>
         <Text style={text(metrics.font.tiny, { color: colors.text })}>
+          {APP_BUILD_LABEL ? `构建 ${APP_BUILD_LABEL}\n` : ""}
           JSON 约 {Math.ceil(preview.summary.bytes / 1024)} KB · {preview.summary.eventCount} 条事件 · {preview.summary.availableSources}/{preview.summary.totalSources} 个来源可用
         </Text>
         <Text style={text(metrics.font.tiny, { color: colors.text })}>

@@ -122,7 +122,7 @@ export const Config = z.object({
     .description("允许向手机写入文件（device_fs_write）注册到 DSH 工具运行时；关闭时只有只读工具可用。")
     .volatile(),
   /**
-   * Trusted platform Serve origin (`https://<label>.<label>.ts.net`). This is
+   * Trusted platform HTTPS origin (`https://platform.example.com`). This is
    * the *only* source the bridge will bootstrap the platform signing keyset
    * from; the platform business plane (`mobile/v3`) is enabled only when both
    * this and {@link platformId} are set. Not volatile: it binds a trust anchor

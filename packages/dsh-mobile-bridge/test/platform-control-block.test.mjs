@@ -57,7 +57,7 @@ function fakeTransport() {
     loginSessionId: null,
     leaseId: null,
     bindingId: null,
-    origin: "https://gateway.fixture.ts.net",
+    origin: "https://gateway.fixture.example.com",
     method: "POST",
     path: "/api/v1/bridge/control-acks",
     bodyDigest: "a".repeat(64),
@@ -66,7 +66,7 @@ function fakeTransport() {
     expiresAt: now + 30_000,
   };
   return {
-    origin: "https://gateway.fixture.ts.net",
+    origin: "https://gateway.fixture.example.com",
     sent,
     async send(request) {
       sent.push(request);

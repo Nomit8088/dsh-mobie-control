@@ -26,7 +26,7 @@ function fixture(t) {
   let now = start;
   const options = {
     dbPath: join(dir, 'authority.sqlite'), witnessPath: join(dir, 'witness.sqlite'),
-    origin: 'https://gateway.fixture.ts.net', clock: { wall: () => now, monotonic: () => now - start },
+    origin: 'https://gateway.fixture.example.com', clock: { wall: () => now, monotonic: () => now - start },
   };
   const openStore = () => new PlatformStore(options);
   const store = new PlatformStore({ ...options, initialize: true });

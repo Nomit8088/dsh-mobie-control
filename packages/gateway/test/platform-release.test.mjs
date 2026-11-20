@@ -38,7 +38,7 @@ function fixture(t, admission = fixtureAdmission) {
   const root = mkdtempSync(join(tmpdir(), 'cetus-release-'));
   const feedRoot = join(root, 'distribution');
   const settings = {
-    origin: 'https://platform.release-fixture.ts.net',
+    origin: 'https://platform.release-fixture.example.com',
     dbPath: join(root, 'data', 'platform.sqlite'), witnessPath: join(root, 'witness', 'witness.sqlite'), initialize: true,
   };
   const key = generateKeyPairSync('ed25519');

@@ -1,6 +1,5 @@
 package dev.dshmobile.nativemod
 
-import java.net.URI
 
 /**
  * Portable platform-transport policy (phase C, item 16).
@@ -22,7 +21,7 @@ import java.net.URI
  *    account/connection.
  *
  * What this file does NOT prove (A-04 / device): real system-CA chain validation, SNI + hostname
- * verification against the Serve certificate, MagicDNS resolution inside the embedded Tailnet, and
+ * verification against the public certificate, Android system DNS, and
  * lockscreen/cold-start behaviour. Those live in [PlatformApiTransport].
  */
 internal class PlatformApiException(val code: String, message: String) : Exception(message) {
@@ -111,8 +110,9 @@ internal object PlatformTransportPolicy {
   val TRUST_PATHS: Set<String> = setOf(TRUST_KEYS_PATH, TRUST_TIME_PATH)
 
   private val PATH_PATTERN = Regex("^/api/v1/[A-Za-z0-9/_.~-]+$")
-  private val DNS_FQDN = Regex("^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
-  private val IPV4 = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
+  private val PUBLIC_AUTHORITY = Regex("[Hh][Tt][Tt][Pp][Ss]://([a-zA-Z0-9.-]+)(?::443)?")
+  private val DNS_LABEL = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+  private val TEST_LOOPBACK = Regex("http://127[.]0[.]0[.]1:([0-9]{1,5})")
   private val FORBIDDEN_HEADERS = setOf(
     "authorization", "cookie", "set-cookie", "host", "content-length", "transfer-encoding", "connection",
   )
@@ -123,62 +123,26 @@ internal object PlatformTransportPolicy {
 
   fun utf8Length(text: String): Int = text.toByteArray(Charsets.UTF_8).size
 
-  private fun isLoopbackHost(host: String): Boolean =
-    host == "localhost" || host == "::1" || host == "[::1]" || host.startsWith("127.")
-
-  private fun isIpLiteral(host: String): Boolean =
-    host.contains(':') || IPV4.matches(host)
-
-  /**
-   * Parse and normalise a configured platform origin. Common default port 443 is dropped from the
-   * serialized [PlatformOrigin.origin]; loopback is only accepted with [allowLoopback] for tests.
-   */
+  /** Mirrors the public platform origin grammar in the shared protocol. */
   fun parseOrigin(raw: String, allowLoopback: Boolean = false): PlatformOrigin {
-    val trimmed = raw.trim()
-    if (trimmed.isEmpty() || trimmed.contains('@')) throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "invalid platform origin")
-    val uri = try {
-      URI(trimmed)
-    } catch (_: Throwable) {
+    if (allowLoopback) {
+      val port = TEST_LOOPBACK.matchEntire(raw)?.groupValues?.get(1)?.toIntOrNull()
+      if (port != null && port in 1..65535) return PlatformOrigin("http://127.0.0.1:$port", "127.0.0.1", port)
+    }
+    if (!raw.startsWith("https://", ignoreCase = true)) {
+      throw PlatformApiException(PlatformApiException.INSECURE_TRANSPORT, "platform origin requires https")
+    }
+    val authority = PUBLIC_AUTHORITY.matchEntire(raw)
+    if (authority == null || raw.length > 265) {
       throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "invalid platform origin")
     }
-    val scheme = uri.scheme?.lowercase()
-      ?: throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "invalid platform origin scheme")
-    if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
-      throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "platform origin must not carry userinfo/query/fragment")
+    val host = authority.groupValues[1].lowercase()
+    val labels = host.split('.')
+    if (host.length > 253 || labels.size < 2 || host == "ts.net" || host.endsWith(".ts.net") ||
+        labels.any { !DNS_LABEL.matches(it) } || labels.last().first() !in 'a'..'z') {
+      throw PlatformApiException(PlatformApiException.INSECURE_TRANSPORT, "platform origin requires a public DNS name")
     }
-    val path = uri.rawPath ?: ""
-    if (path.isNotEmpty() && path != "/") {
-      throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "platform origin must not carry a path")
-    }
-    val rawHost = uri.host?.lowercase()
-      ?: throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "invalid platform origin host")
-    val host = rawHost.trimEnd('.')
-    if (host.isEmpty()) throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "invalid platform origin host")
-
-    val loopback = isLoopbackHost(host)
-    when (scheme) {
-      "https" -> Unit
-      "http" -> if (!(loopback && allowLoopback)) {
-        throw PlatformApiException(PlatformApiException.INSECURE_TRANSPORT, "platform transport requires https")
-      }
-      else -> throw PlatformApiException(PlatformApiException.INSECURE_TRANSPORT, "platform transport requires https")
-    }
-    if (loopback) {
-      if (!allowLoopback) throw PlatformApiException(PlatformApiException.INSECURE_TRANSPORT, "loopback platform origin is test-only")
-    } else {
-      if (isIpLiteral(host) || !DNS_FQDN.matches(host)) {
-        throw PlatformApiException(PlatformApiException.INSECURE_TRANSPORT, "platform origin must be a DNS FQDN")
-      }
-    }
-
-    val port = uri.port
-    if (!loopback && port != -1 && port != 443) {
-      throw PlatformApiException(PlatformApiException.ORIGIN_MISMATCH, "platform origin must use the default https port")
-    }
-    val effectivePort = if (port == -1) (if (scheme == "http") 80 else 443) else port
-    val includePort = loopback && port != -1
-    val origin = if (includePort) "$scheme://$host:$effectivePort" else "$scheme://$host"
-    return PlatformOrigin(origin, host, effectivePort)
+    return PlatformOrigin("https://$host", host, 443)
   }
 
   fun originsEqual(a: String, b: String): Boolean = try {

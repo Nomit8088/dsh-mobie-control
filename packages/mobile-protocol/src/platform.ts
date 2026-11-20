@@ -2,6 +2,8 @@
 import { platformParseData } from './platform-data.ts';
 export const CAP_ACCOUNT_CONTEXT_V2 = 'account/context/v2' as const;
 export const PLATFORM_SCHEMA_VERSION = 1 as const;
+export const PLATFORM_OVERLAY_ENROLL_PATH = '/api/v1/overlay/enroll' as const;
+export const PLATFORM_OVERLAY_NODES_PATH = '/api/v1/overlay/nodes' as const;
 export const PLATFORM_BUSINESS_BINDINGS_PATH = '/api/v1/business-bindings' as const;
 export interface PlatformBindingSubject extends PlatformSubject {
   platformId: string; platformOrigin: string; deviceKeyFingerprint: string;
@@ -36,6 +38,7 @@ export const PLATFORM_ERROR_CODES = [
   'trust/rollback', 'trust/key-conflict', 'permission/denied', 'device/not-approved',
   'resource/not-found', 'revision/conflict', 'operation/conflict', 'instance/mode-blocked',
   'account/last-admin', 'rate/limited', 'authority/unavailable',
+  'overlay/already-enrolled', 'overlay/mismatch', 'overlay/unavailable',
 ] as const;
 export type PlatformErrorCode = typeof PLATFORM_ERROR_CODES[number];
 export type PlatformResult<T> = { ok: true; value: T } | { ok: false; error: PlatformErrorCode };
@@ -289,16 +292,30 @@ const business: Check = v => platformExact(v, { schemaVersion: literal(1), opera
   && (['host_recorded', 'committed'].includes((v as BusinessOperation).status) ? (v as BusinessOperation).sessionId !== null : (v as BusinessOperation).status !== 'intent' || (v as BusinessOperation).sessionId === null);
 const audience: Check = v => platformExact(v, { kind: literal('host'), hostId: host })
   || platformExact(v, { kind: literal('device'), deviceId: device }) || platformExact(v, { kind: literal('platform'), platformId: text });
+/** Configuration may spell out the default port or use mixed case. Wire identities are canonical. */
+export function parsePublicPlatformOrigin(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 265 || value.trim() !== value) return null;
+  const authority = /^https:\/\/([a-z0-9.-]+)(?::443)?$/i.exec(value);
+  if (!authority) return null;
+  const host = authority[1]!.toLowerCase();
+  const labels = host.split('.');
+  if (host.length > 253 || labels.length < 2 || host === 'ts.net' || host.endsWith('.ts.net')
+    || !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+    || !/^[a-z]/.test(labels.at(-1)!)) return null;
+  return `https://${host}`;
+}
+export const isPublicPlatformOrigin = (value: unknown): value is string =>
+  typeof value === 'string' && parsePublicPlatformOrigin(value) === value;
 const challenge: Check = v => platformExact(v, { schemaVersion: literal(1), challengeId: id('ch_'), nonce: n => isPlatformBase64url(n, 32),
   purpose: oneOf(['app-login', 'app-refresh', 'app-register', 'lease-request', 'business-handshake', 'host-register', 'host-control', 'host-control-ack', 'session-share']), issuer: text, audience,
   subject: nullable(s => platformExact(s, subject)), loginSessionId: nullable(login), leaseId: nullable(lease), bindingId: nullable(binding),
-  origin: o => typeof o === 'string' && /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ts\.net$/.test(o),
+  origin: isPublicPlatformOrigin,
   method: oneOf(['POST', 'GET']), path: p => typeof p === 'string' && /^\/[A-Za-z0-9/_-]*$/.test(p) && !p.includes('//'),
   bodyDigest: fingerprint, connectionNonce: nullable(n => isPlatformBase64url(n, 32)),
   issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, PLATFORM_CHALLENGE_LIFETIME_MS)
   && ((v as PlatformChallenge).purpose !== 'business-handshake' || ((v as PlatformChallenge).subject !== null && (v as PlatformChallenge).loginSessionId !== null && (v as PlatformChallenge).leaseId !== null && (v as PlatformChallenge).bindingId !== null && (v as PlatformChallenge).connectionNonce !== null));
 const proof: Check = v => platformExact(v, { schemaVersion: literal(1), challenge, keyFingerprint: fingerprint });
-const origin: Check = o => typeof o === 'string' && /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ts\.net$/.test(o);
+const origin = isPublicPlatformOrigin;
 const timeRequest: Check = v => platformExact(v, { schemaVersion: literal(1), challengeId: id('ch_'), nonce: n => isPlatformBase64url(n, 32), origin, audience });
 const timeResponse: Check = v => platformExact(v, { schemaVersion: literal(1), request: timeRequest, serverTime: platformInteger,
   issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, PLATFORM_CHALLENGE_LIFETIME_MS)
@@ -335,6 +352,21 @@ function sameAudience(a: PlatformAudience, b: PlatformAudience): boolean {
     || a.kind === 'device' && b.kind === 'device' && a.deviceId === b.deviceId
     || a.kind === 'platform' && b.kind === 'platform' && a.platformId === b.platformId;
 }
+export interface OverlayEnrollRequest { registrationId: string; deviceId: string }
+export interface OverlayEnrollResponse { authKey: string; hostname: string; expiresAt: number; keyId: string }
+export interface OverlayNodeRequest extends OverlayEnrollRequest { tailscaleDeviceId: string; hostname: string }
+export interface OverlayNodeResponse { status: 'enrolled' }
+const overlaySubject = { registrationId: registration, deviceId: device };
+const overlayHostname: Check = v => typeof v === 'string' && /^cetus-phone-[a-z0-9-]{7}[a-z0-9]$/.test(v);
+const cloudToken: Check = v => typeof v === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(v);
+export const parseOverlayEnrollRequest = (v: unknown) => parse<OverlayEnrollRequest>(x => platformExact(x, overlaySubject), v);
+export const parseOverlayEnrollResponse = (v: unknown) => parse<OverlayEnrollResponse>(x => platformExact(x, {
+  authKey: cloudToken, hostname: overlayHostname, expiresAt: positive, keyId: cloudToken,
+}), v);
+export const parseOverlayNodeRequest = (v: unknown) => parse<OverlayNodeRequest>(x => platformExact(x, {
+  ...overlaySubject, tailscaleDeviceId: cloudToken, hostname: overlayHostname,
+}), v);
+export const parseOverlayNodeResponse = (v: unknown) => parse<OverlayNodeResponse>(x => platformExact(x, { status: literal('enrolled') }), v);
 export const parsePrincipal = (v: unknown) => parse<Principal>(principal, v);
 export const parseBusinessLease = (v: unknown) => parse<BusinessLease>(businessLease, v);
 export const parseLoginRevocation = (v: unknown) => parse<LoginRevocation>(revocation, v);

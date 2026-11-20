@@ -244,7 +244,7 @@ export interface NativePlatformInboxRecord {
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
   /** Only the current, explicitly enabled runtime; does not restart after process reclamation. */
-  syncBackgroundState(state: { enabled: boolean; hostNames: string[] }): Promise<{ enabled: boolean; running: boolean }>;
+  syncBackgroundState(state: { enabled: boolean; hostNames: string[]; platformScopeJson?: string; platformFenceJson?: string }): Promise<{ enabled: boolean; running: boolean }>;
   notificationPermission(): Promise<NativeNotificationPermission>;
   requestNotificationPermission(): Promise<NativeNotificationPermission>;
   openNotificationSettings(): Promise<void>;
@@ -321,6 +321,7 @@ export interface DshMobileNativeApi {
   // ---- app-local userspace network node (independent of bridge bindings) ------------
   tailnetStatus(): Promise<TailnetSnapshot>;
   tailnetStart(): Promise<TailnetSnapshot>;
+  tailnetStartWithAuthKey(authKey: string, hostname: string): Promise<TailnetSnapshot>;
   tailnetLogin(): Promise<TailnetSnapshot>;
   tailnetStop(): Promise<TailnetSnapshot>;
   tailnetLogout(): Promise<TailnetSnapshot>;
@@ -392,8 +393,8 @@ export interface DshMobileNativeApi {
 
   // ---- platform API transport (contracts/platform-transport.ts, phase C item 16) ------
   /**
-   * Build/replace the ONE independent system-CA HTTPS client over the embedded Tailnet for
-   * `origin` (a single `*.ts.net` FQDN). Business bridge pinning is never reused. Resolves the
+   * Build/replace the ONE independent system-network HTTPS client for
+   * `origin` (a single public FQDN). Business bridge pinning is never reused. Resolves the
    * initial zeroed generation; call again only to reconfigure the origin/boot.
    */
   platformTransportConfigure(origin: string, bootId: string): Promise<NativePlatformGeneration>;

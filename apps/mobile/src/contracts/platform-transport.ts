@@ -2,9 +2,9 @@
  * App-side platform API transport contract (main design items 16–18, phase C).
  *
  * This contract is deliberately INDEPENDENT of the system `fetch`: the App talks to the
- * single configured platform Serve origin through a dedicated channel whose TLS trust,
+ * single configured public platform origin through a dedicated channel whose TLS trust,
  * hostname verification, DNS/SNI and redirect policy are owned by the native layer
- * (embedded Tailnet on Android, see `PlatformApiTransport.kt` + `PlatformTransportPolicy.kt`).
+ * (system network on Android, see `PlatformApiTransport.kt` + `PlatformTransportPolicy.kt`).
  *
  * Invariants encoded here (pure, JVM/Node testable):
  *  - exactly ONE configured origin; a request only ever targets a relative `/api/v1/...` path;
@@ -18,7 +18,7 @@
  *  - every request carries a generation tag so a late success can never be committed to a
  *    different account/connection (staleness is checked before and after the body is read).
  */
-import { PLATFORM_MAX_HTTP_BODY_BYTES } from "@dsh-mobile/protocol";
+import { PLATFORM_MAX_HTTP_BODY_BYTES, parsePublicPlatformOrigin } from "@dsh-mobile/protocol";
 
 /** Absolute paths that form the unauthenticated trust surface. Must never carry credentials. */
 export const PLATFORM_TRUST_KEYS_PATH = "/api/v1/trust/keys";
@@ -54,10 +54,12 @@ export type PlatformTransportErrorCode =
 export class PlatformTransportError extends Error {
   readonly code: PlatformTransportErrorCode;
   readonly retryable: boolean;
-  constructor(code: PlatformTransportErrorCode, message: string, retryable?: boolean) {
+  readonly nativeCode?: string;
+  constructor(code: PlatformTransportErrorCode, message: string, retryable?: boolean, nativeCode?: string) {
     super(message);
     this.name = "PlatformTransportError";
     this.code = code;
+    this.nativeCode = nativeCode;
     this.retryable = retryable ?? (code === "timeout" || code === "network" || code === "cancelled");
   }
 }
@@ -127,38 +129,19 @@ const RESTRICTED_HEADERS = new Set([
 ]);
 const PATH_PATTERN = /^\/api\/v1\/[A-Za-z0-9/_.~-]+$/;
 const HEADER_NAME_PATTERN = /^[a-z0-9!#$%&'*+.^_`|~-]+$/;
-const DNS_LABEL_FQDN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
 
 export function isPlatformTrustPath(path: string): boolean {
   return PLATFORM_TRUST_PATHS.includes(path);
 }
 
-/** Normalizes an origin to `scheme://host[:port]` (default ports dropped, host lower-cased). */
+/** Canonical identity for platform configuration and isolated Node fixtures. */
 export function normalizePlatformOrigin(origin: string): string {
-  if (typeof origin !== "string" || origin.length === 0) {
-    throw new PlatformTransportError("insecure-transport", "platform origin is missing");
+  const result = parsePublicPlatformOrigin(origin);
+  if (result !== null) return result;
+  if (typeof origin === "string" && /^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(origin)) {
+    try { return new URL(origin).origin; } catch { /* invalid fixture port */ }
   }
-  let url: URL;
-  try {
-    url = new URL(origin);
-  } catch {
-    throw new PlatformTransportError("insecure-transport", "platform origin is not a valid URL");
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new PlatformTransportError("insecure-transport", "platform origin must use https");
-  }
-  if (url.username !== "" || url.password !== "") {
-    throw new PlatformTransportError("insecure-transport", "platform origin must not embed credentials");
-  }
-  if (url.search !== "" || url.hash !== "") {
-    throw new PlatformTransportError("insecure-transport", "platform origin must not carry query or fragment");
-  }
-  if (url.pathname !== "/" && url.pathname !== "") {
-    throw new PlatformTransportError("insecure-transport", "platform origin must be a bare origin");
-  }
-  const defaultPort = url.protocol === "https:" ? "443" : "80";
-  const host = url.hostname.toLowerCase();
-  return `${url.protocol}//${host}${url.port !== "" && url.port !== defaultPort ? ":" + url.port : ""}`;
+  throw new PlatformTransportError("insecure-transport", "platform origin must be a public HTTPS DNS origin");
 }
 
 export function isLoopbackOriginHost(hostname: string): boolean {
@@ -181,9 +164,6 @@ export function resolvePlatformOrigin(origin: string, allowLoopback = false): Pl
   const normalized = normalizePlatformOrigin(origin);
   const url = new URL(normalized);
   if (url.protocol === "https:") {
-    if (!DNS_LABEL_FQDN.test(url.hostname)) {
-      throw new PlatformTransportError("insecure-transport", "platform origin host is not a DNS FQDN");
-    }
     return { origin: normalized, authenticatedHttps: true, loopback: false };
   }
   if (allowLoopback && isLoopbackOriginHost(url.hostname)) {

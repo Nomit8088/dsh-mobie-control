@@ -281,9 +281,10 @@ test("untagged / unscoped incoming action is dropped (invalid), never bound to t
 
 // The real JS headless entrypoint (apps/mobile/index.ts) runs this decision before it keeps the
 // keepalive promise, so a stale/untagged task can never bring up current-account business.
-test("JS headless task start: unconfigured install keeps the legacy keepalive", () => {
-  assert.deepEqual(decideHeadlessStartFromTaskData({}), { proceed: true, reason: "legacy" });
-  assert.deepEqual(decideHeadlessStartFromTaskData({ platformMarker: "UNCONFIGURED" }), { proceed: true, reason: "legacy" });
+test("JS headless task start: missing, unknown and unconfigured markers release the task", () => {
+  assert.deepEqual(decideHeadlessStartFromTaskData({}), { proceed: false, reason: "unconfigured" });
+  assert.deepEqual(decideHeadlessStartFromTaskData({ platformMarker: "other", platformConfigured: true }), { proceed: false, reason: "unconfigured" });
+  assert.deepEqual(decideHeadlessStartFromTaskData({ platformMarker: "UNCONFIGURED" }), { proceed: false, reason: "unconfigured" });
 });
 
 test("JS headless task start: configured install fences untagged/unreadable/future tasks", () => {
@@ -295,7 +296,7 @@ test("JS headless task start: configured install fences untagged/unreadable/futu
   // the current account (C-09 stale-task rule).
   assert.deepEqual(decideHeadlessStartFromTaskData({ platformMarker: "CONFIGURED" }),
     { proceed: false, reason: "untagged-when-configured" });
-  assert.deepEqual(decideHeadlessStartFromTaskData({ platformConfigured: true, platformScopeJson: "{not json" }),
+  assert.deepEqual(decideHeadlessStartFromTaskData({ platformMarker: "CONFIGURED", platformScopeJson: "{not json" }),
     { proceed: false, reason: "untagged-when-configured" });
 });
 

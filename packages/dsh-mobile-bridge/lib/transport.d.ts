@@ -8,7 +8,7 @@ import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./p
 import type { AccountContextV2, Principal } from "@dsh-mobile/protocol";
 /** Optional platform (mobile/v3) business-transport wiring. Absent ⇒ /mobile/v3 404s. */
 export interface PlatformTransportOptions {
-    /** Platform Serve origin the handshake challenges are bound to. */
+    /** Platform HTTPS origin the handshake challenges are bound to. */
     origin: string;
     /** Fresh per-connection handshake session factory. */
     createSession: () => PlatformHandshakeSession;

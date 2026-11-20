@@ -70,7 +70,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      */
     deviceWriteEnabled: z<boolean, boolean, "volatile-defined">;
     /**
-     * Trusted platform Serve origin (`https://<label>.<label>.ts.net`). This is
+     * Trusted platform HTTPS origin (`https://platform.example.com`). This is
      * the *only* source the bridge will bootstrap the platform signing keyset
      * from; the platform business plane (`mobile/v3`) is enabled only when both
      * this and {@link platformId} are set. Not volatile: it binds a trust anchor
@@ -138,7 +138,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      */
     deviceWriteEnabled: z<boolean, boolean, "volatile-defined">;
     /**
-     * Trusted platform Serve origin (`https://<label>.<label>.ts.net`). This is
+     * Trusted platform HTTPS origin (`https://platform.example.com`). This is
      * the *only* source the bridge will bootstrap the platform signing keyset
      * from; the platform business plane (`mobile/v3`) is enabled only when both
      * this and {@link platformId} are set. Not volatile: it binds a trust anchor

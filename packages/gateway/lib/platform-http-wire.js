@@ -18,7 +18,7 @@ export const positiveCheck = (v) => platformInteger(v) && v > 0;
 export const integerCheck = (v) => platformInteger(v);
 export const literal = (value) => (v) => v === value;
 export const roleCheck = (v) => v === 'admin' || v === 'user';
-export const originCheck = (v) => /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ts\.net$/.test(v);
+export { isPublicPlatformOrigin as originCheck } from '@dsh-mobile/protocol';
 export function exact(value, checks) {
     requirePlatform(platformExact(value, checks));
     return value;

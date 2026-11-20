@@ -86,12 +86,17 @@ class DshMobileNativeModule : Module() {
   private var backgroundTaskContext: ReactContext? = null
   private var backgroundTaskId: Int? = null
 
-  private fun startBackgroundTimers() {
+  private fun startBackgroundTimers(scopeJson: String, fenceJson: String) {
     if (backgroundTaskId != null) return
     val context = appContext.reactContext as? ReactContext ?: throw IllegalStateException("React runtime is unavailable")
     backgroundTaskContext = context
     backgroundTaskId = HeadlessJsTaskContext.getInstance(context).startTask(
-      HeadlessJsTaskConfig("CetusBackgroundConnection", Arguments.createMap(), 0, true))
+      HeadlessJsTaskConfig("CetusBackgroundConnection", Arguments.createMap().apply {
+        putString("platformMarker", "CONFIGURED")
+        putBoolean("platformBindingFresh", true)
+        putString("platformScopeJson", scopeJson)
+        putString("platformFenceJson", fenceJson)
+      }, 0, true))
     CetusBackgroundService.onStopped = { stopBackgroundTimers() }
   }
   private fun stopBackgroundTimers() {
@@ -236,10 +241,14 @@ class DshMobileNativeModule : Module() {
         val enabled = state["enabled"] as? Boolean ?: throw IllegalArgumentException("enabled is required")
         val names = (state["hostNames"] as? List<*>)?.map { it as? String ?: throw IllegalArgumentException("Invalid host name") }
           ?: emptyList()
-        CetusBackgroundService.sync(appContext.applicationContext, enabled, names) { result ->
+        val scopeJson = state["platformScopeJson"] as? String
+        val fenceJson = state["platformFenceJson"] as? String
+        CetusBackgroundService.sync(appContext.applicationContext, enabled, names, scopeJson, fenceJson) { result ->
           result.fold(onSuccess = { value ->
             try {
-              if (enabled) startBackgroundTimers() else stopBackgroundTimers()
+              if (value["running"] == true && scopeJson != null && fenceJson != null) {
+                startBackgroundTimers(scopeJson, fenceJson)
+              } else stopBackgroundTimers()
               promise.resolve(value)
             } catch (error: Throwable) {
               CetusBackgroundService.stop(appContext.applicationContext)
@@ -458,6 +467,10 @@ class DshMobileNativeModule : Module() {
       val ticket = tailnet.reserveIntent(false)
       networkWorkers.execute { try { promise.resolve(tailnet.start(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
     }
+    AsyncFunction("tailnetStartWithAuthKey") { authKey: String, hostname: String, promise: Promise ->
+      val ticket = tailnet.reserveIntent(false)
+      networkWorkers.execute { try { promise.resolve(tailnet.startWithAuthKey(ticket, authKey, hostname)) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
     AsyncFunction("tailnetLogin") { promise: Promise ->
       val ticket = tailnet.reserveIntent(false)
       networkWorkers.execute { try { promise.resolve(tailnet.login(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
@@ -505,7 +518,7 @@ class DshMobileNativeModule : Module() {
 
     // ------------------------------------------------------------------------------------
     // Platform transport + secure store (phase C, items 16-18; contracts/platform-transport.ts)
-    // Independent system-CA HTTPS client over the embedded Tailnet; never the bridge pin.
+    // Independent system-network HTTPS client.
     // ------------------------------------------------------------------------------------
 
     AsyncFunction("platformTransportConfigure") { origin: String, bootId: String, promise: Promise ->
@@ -518,7 +531,7 @@ class DshMobileNativeModule : Module() {
           throw IllegalStateException("platform configured marker could not be persisted")
         }
         platformTransport?.dispose()
-        val created = PlatformApiTransport(appContext.applicationContext, origin, bootId)
+        val created = PlatformApiTransport(origin, bootId)
         platformTransport = created
         promise.resolve(created.currentGeneration().toNativeMap())
       } catch (error: Throwable) {

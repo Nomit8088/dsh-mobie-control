@@ -1,6 +1,6 @@
 # DSH Mobile Bridge
 
-安装在电脑 DSH 中的 Cordis 插件，将 Android App 的 `mobile/v2` 请求适配到宿主会话、工作区、审批和工具服务。仅支持内嵌 tailnet 到 bridge 的 pinned HTTPS/WSS；认证为本地 host-local，不兼容旧 LAN/Gateway 业务。
+安装在电脑 DSH 中的 Cordis 插件，将 Android App 的 `mobile/v2` 请求适配到宿主会话、工作区、审批和工具服务。独立电脑使用 host-local 配对。平台模式向统一公网 HTTPS origin 登记，业务经内嵌 Tailnet 直连 `/mobile/v3`。省略 `host`，保留 `dataDir`，IP 更换后重启并重新上报地址。
 
 当前源码版本为 **0.2.0**，对应模块 tag 命名 `bridge/v0.2.0`。这是源码版本与 tag 命名约定，不表示该 tag 已创建或该版本已发布。
 

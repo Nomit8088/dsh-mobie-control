@@ -15,7 +15,7 @@ import { createPlatformAccountClient } from "../src/agent/platform-account.ts";
 import { buildPlatformHeaders } from "../src/contracts/platform-transport.ts";
 import { createNodeDeviceCrypto } from "../src/transport/node.ts";
 
-const origin = "https://gateway.fixture.ts.net";
+const origin = "https://gateway.fixture.example.com";
 const host = new URL(origin).host;
 
 // The test transport replaces only the Serve hop. The target is a fixed local socket

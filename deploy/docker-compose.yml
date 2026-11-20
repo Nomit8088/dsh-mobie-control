@@ -1,25 +1,34 @@
-# Legacy read-only APK snapshot. Run from the repository root:
-#   docker compose -f deploy/docker-compose.yml up -d --build
-#
-# Replace PUBLIC_IP before first start (cert SAN). Port 8444 stays inside the container.
-# Read-only status: docker compose -f deploy/docker-compose.yml exec gateway node lib/cli.js status --data-dir /var/lib/dsh-gateway
-# For platform-start and independent release-root cutover, see deploy/README.md.
-
 services:
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      CETUS_PLATFORM_ORIGIN: ${CETUS_PLATFORM_ORIGIN:?required}
+      CETUS_PLATFORM_PORT: ${CETUS_PLATFORM_PORT:-8444}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
   gateway:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: dsh-gateway:local
     restart: unless-stopped
-    ports:
-      - "8443:8443"
+    network_mode: service:proxy
+    depends_on:
+      - proxy
+    env_file: ${CETUS_ENV_FILE:-/etc/cetus/platform.env}
     environment:
-      PUBLIC_IP: "<SETME>"
+      CETUS_PLATFORM_ORIGIN: ${CETUS_PLATFORM_ORIGIN:?required}
+      CETUS_PLATFORM_PORT: ${CETUS_PLATFORM_PORT:-8444}
     volumes:
-      - gateway-data:/var/lib/dsh-gateway
-    # data dir secrets: gateway.sqlite, gateway.cert, gateway.key,
-    # admin.token, update artifacts. Keep the volume private.
+      - ${CETUS_PLATFORM_DATA_DIR:?required}:${CETUS_PLATFORM_DATA_DIR}
+      - ${CETUS_WITNESS_DIR:?required}:${CETUS_WITNESS_DIR}
+      - ${CETUS_SECRETS_DIR:?required}:${CETUS_SECRETS_DIR}:ro
 
 volumes:
-  gateway-data:
+  caddy-data:
+  caddy-config:

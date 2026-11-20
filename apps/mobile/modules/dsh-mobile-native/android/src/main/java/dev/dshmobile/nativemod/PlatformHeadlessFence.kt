@@ -62,7 +62,7 @@ internal object PlatformHeadlessFence {
      */
     fun decide(input: Input): Decision {
         // No payload at all => a normal user launch of the app shell; never fenced.
-        if (input.incomingScope == null && input.incomingFence == null) return proceed("fresh-start")
+        if (input.incomingScope == null && input.incomingFence == null) return if (input.origin == Origin.FRESH_START) proceed("fresh-start") else fence("invalid")
         // Payload references a scope but there is no live active scope this boot.
         if (input.activeScope == null || input.activeFence == null) return fence("no-active-scope")
         val incomingScope = input.incomingScope ?: return fence("invalid")
@@ -96,7 +96,7 @@ internal object PlatformHeadlessFence {
      * Inputs for the service (CetusBackgroundService) startup fence. Unlike [Input] this
      * carries the [ConfigMarker] and a caller-computed [bindingFreshThisBoot] flag (from
      * the device boot signature), so:
-     *  - an unconfigured install keeps exact legacy behaviour;
+     *  - an unconfigured install cannot authorize background work;
      *  - a configured install fences an UNTAGGED task (no scope/fence extras) instead of
      *    silently launching/reading current credentials;
      *  - unreadable / future-schema marker states fail closed;
@@ -122,7 +122,7 @@ internal object PlatformHeadlessFence {
      */
     fun decideServiceStart(start: ServiceStart): Decision {
         when (start.marker) {
-            ConfigMarker.UNCONFIGURED -> return proceed("legacy")
+            ConfigMarker.UNCONFIGURED -> return fence("unconfigured")
             ConfigMarker.UNREADABLE -> return fence("marker-unreadable")
             ConfigMarker.FUTURE -> return fence("future-schema")
             ConfigMarker.CONFIGURED -> Unit
@@ -176,6 +176,7 @@ internal object PlatformHeadlessFence {
         inputHasScope: Boolean,
         inputMatchesActive: Boolean,
     ): Decision = when {
+        marker == NotificationGateMarker.UNCONFIGURED -> fence("unconfigured")
         marker == NotificationGateMarker.UNREADABLE -> fence("marker-unreadable")
         marker == NotificationGateMarker.FUTURE -> fence("future-schema")
         // A configured install must never mint a capability with no source scope tag.
@@ -186,7 +187,7 @@ internal object PlatformHeadlessFence {
         inputHasScope && !inputMatchesActive -> fence("scope-mismatch")
         hasActiveScope -> proceed("current")
         inputHasScope -> fence("no-active-scope")
-        else -> proceed("legacy")
+        else -> fence("configured-no-scope")
     }
 
     /**
@@ -204,6 +205,7 @@ internal object PlatformHeadlessFence {
         policyAllows: Boolean,
         sessionRetired: Boolean = false,
     ): Decision = when {
+        marker == NotificationGateMarker.UNCONFIGURED -> fence("unconfigured")
         marker == NotificationGateMarker.UNREADABLE -> fence("marker-unreadable")
         marker == NotificationGateMarker.FUTURE -> fence("future-schema")
         sessionRetired -> fence("session-retired")
@@ -216,7 +218,7 @@ internal object PlatformHeadlessFence {
             else -> proceed("current")
         }
         marker == NotificationGateMarker.CONFIGURED -> fence("configured-no-scope")
-        else -> proceed("legacy")
+        else -> fence("configured-no-scope")
     }
 
     /**
@@ -240,7 +242,7 @@ internal object PlatformHeadlessFence {
         if (marker == NotificationGateMarker.UNREADABLE) return fence("marker-unreadable")
         if (marker == NotificationGateMarker.FUTURE) return fence("future-schema")
         if (!actionBootMatchesCurrent) return fence("stale-boot")
-        if (marker == NotificationGateMarker.UNCONFIGURED) return proceed("legacy")
+        if (marker == NotificationGateMarker.UNCONFIGURED) return fence("unconfigured")
         return when {
             !hasActiveScope -> fence("configured-no-scope")
             !hasActiveFence -> fence("missing-fence")

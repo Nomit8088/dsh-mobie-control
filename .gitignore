@@ -40,6 +40,10 @@ tools/brand-assets/out/
 .dev.vars
 .wrangler/
 .tmp/
+# gateway local runtime data (SQLite ledger created by local runs; never source)
+/data/
+# root-level scratch files left by earlier local debugging
+/.tmp-*
 # Agent/design runtime state (cw-design progress files); never project source.
 .agents/
 *.log

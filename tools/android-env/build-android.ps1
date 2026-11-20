@@ -21,6 +21,13 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $appRoot = Join-Path $repoRoot 'apps\mobile'
 
+# Expo inlines this public label into the JS bundle used for acceptance builds.
+$sourceRevision = git -C $repoRoot rev-parse --short=10 HEAD
+if ($LASTEXITCODE -eq 0 -and $sourceRevision) {
+  $buildStamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+  $env:EXPO_PUBLIC_CETUS_BUILD = "$sourceRevision-$buildStamp"
+}
+
 $env:JAVA_HOME = $JdkRoot
 $env:ANDROID_HOME = $SdkRoot
 $env:ANDROID_SDK_ROOT = $SdkRoot

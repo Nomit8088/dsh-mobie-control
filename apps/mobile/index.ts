@@ -11,7 +11,7 @@ import { decideHeadlessStartFromTaskData } from "./src/native/platform-notificat
 AppRegistry.registerHeadlessTask("CetusBackgroundConnection", () => async (taskData: unknown) => {
   const decision = decideHeadlessStartFromTaskData(taskData);
   if (!decision.proceed) return; // fenced: release the task without starting business
-  return new Promise<void>(() => {}); // legacy/current keepalive held by the native service
+  return new Promise<void>(() => {}); // current binding keepalive held by the native service
 });
 
 import App from "./App";

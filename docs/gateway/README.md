@@ -28,7 +28,7 @@
 
 ## 相关规划
 
-- 统一管理平台按契约与宿主验证、控制面、独享、共享、管理与版本五阶段推进。见[主设计](plans/unified-platform-user-permissions.md)、[阶段 B 整改复核](plans/unified-platform-user-permissions/phase-b-review.md)、[阶段 D 第二轮复核](plans/unified-platform-user-permissions/phase-d-review.md)、[阶段 E 证据和最终交接](plans/unified-platform-user-permissions/phase-e-evidence.md)与[阶段 E 独立验收及 A–E 总验收](plans/unified-platform-user-permissions/phase-e-review.md)。生产启用继续受 Android、Serve 与宿主开放条件约束。
+- 统一管理平台按契约与宿主验证、控制面、独享、共享、管理与版本五阶段推进。见[主设计](plans/unified-platform-user-permissions.md)、[阶段 B 整改复核](plans/unified-platform-user-permissions/phase-b-review.md)、[阶段 D 第二轮复核](plans/unified-platform-user-permissions/phase-d-review.md)、[阶段 E 证据和最终交接](plans/unified-platform-user-permissions/phase-e-evidence.md)与[阶段 E 独立验收及 A–E 总验收](plans/unified-platform-user-permissions/phase-e-review.md)。反代和 loopback 上游按[部署手册](../../deploy/README.md)配置。公网控制面已于 2026-11-20 落地源码（见[实现与验收状态](plans/public-control-plane.md#实现与验收状态2026-11-20)）；生产启用仍受 Android 真机、公网部署与宿主开放条件约束。
 - [Tailscale 多设备、账号隔离与 OpenFilm 扩展](../bridge/plans/tailscale-multi-device-isolation.md)：保留单 APK、Tailnet 直连及后续 NAS/OpenFilm 规划；其中旧单 owner、独立 OS 实例和 Gateway 永久仅分发等未来边界由统一管理平台设计替代。
 
 ## 模块边界与验收

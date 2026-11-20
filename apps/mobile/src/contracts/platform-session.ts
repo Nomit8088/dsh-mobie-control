@@ -12,7 +12,7 @@
  */
 import { b64urlEncode, isPlatformBase64url, platformExact, utf8 } from "@dsh-mobile/protocol";
 
-export const PLATFORM_SESSION_SCHEMA_VERSION = 1;
+export const PLATFORM_SESSION_SCHEMA_VERSION = 2;
 export const PLATFORM_LOGIN_ACCESS_MS = 900_000;
 export const PLATFORM_LOGIN_ABSOLUTE_MS = 2_592_000_000;
 export const PLATFORM_REFRESH_WINDOW_MS = 30_000;
@@ -71,7 +71,9 @@ export function parsePlatformLoginResult(value: unknown): PlatformLoginResult | 
 
 /** The durable single-account session record persisted in the secure store. */
 export interface PlatformSessionRecord {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 2;
+  readonly platformOrigin: string;
+  readonly platformId: string | null;
   readonly deviceId: string;
   readonly accountId: string;
   readonly loginSessionId: string;
@@ -99,6 +101,8 @@ export function parsePlatformSessionRecord(value: unknown): PlatformSessionParse
   }
   const exact = platformExact(value, {
     schemaVersion: v => v === PLATFORM_SESSION_SCHEMA_VERSION,
+    platformOrigin: v => typeof v === "string" && v.length > 0,
+    platformId: v => v === null || (typeof v === "string" && v.length > 0),
     deviceId: v => typeof v === "string" && /^d_[0-9a-f]{32}$/.test(v),
     accountId: v => typeof v === "string" && ACCOUNT_ID.test(v),
     loginSessionId: v => typeof v === "string" && v.length > 0 && v.length <= 128,
@@ -116,6 +120,8 @@ export function parsePlatformSessionRecord(value: unknown): PlatformSessionParse
 }
 
 export function createPlatformSessionRecord(input: {
+  platformOrigin: string;
+  platformId: string | null;
   deviceId: string;
   accountId: string;
   loginSessionId: string;

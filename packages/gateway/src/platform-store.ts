@@ -9,7 +9,9 @@ import { PlatformHttpError, platformId, requirePlatform } from './platform-commo
 import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
 import { inspectSqlite } from './sqlite-inspect.ts';
 
-const VERSION = 6;
+import { OVERLAY_SCHEMA } from './platform-overlay.ts';
+
+const VERSION = 7;
 const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
@@ -84,7 +86,8 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
       if (['parent_operation_id', 'queued_at', 'ack_at'].every(name => outbox.has(name))
         && operations.some(row => row.name === 'delivery_tracking')
         && (version < 5 || hasTables(db, ['platform_resource_empty_reports', 'platform_resource_registrations', 'platform_resource_grants', 'platform_resource_operations']))
-        && (version < 6 || db.prepare('PRAGMA table_info(platform_control_hosts)').all().some(row => row.name === 'display_alias'))) return 'ready';
+        && (version < 6 || db.prepare('PRAGMA table_info(platform_control_hosts)').all().some(row => row.name === 'display_alias'))
+        && (version < 7 || hasTables(db, ['platform_overlay_nodes','platform_overlay_outbox']))) return 'ready';
     }
   }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
@@ -186,7 +189,7 @@ export class PlatformStore {
       if (checkSchema(db, APPLICATION_ID) === 'empty') {
         const now = Math.trunc(this.clock.wall());
         requirePlatform(platformInteger(now), 'auth/time-untrusted');
-        db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA);
+        db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA);
         db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
         db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
       }
@@ -197,7 +200,8 @@ export class PlatformStore {
       if (version < 3) db.exec(PLATFORM_VERSION_SCHEMA);
       if (version < 4) db.exec(CONTROL_DELIVERY_SCHEMA);
       if (version < 5) db.exec(RESOURCE_SCHEMA);
-      if (version < 6) db.exec(HOST_ALIAS_SCHEMA + `PRAGMA user_version=${VERSION};`);
+      if (version < 6) db.exec(HOST_ALIAS_SCHEMA);
+      if (version < 7) db.exec(OVERLAY_SCHEMA + `PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);
       db.exec('COMMIT');

@@ -30,12 +30,14 @@ export function platformWebSession(req) {
     return token ? { token, csrf: webCsrf(token) } : null;
 }
 export class PlatformWeb {
+    overlay;
     store;
     auth;
     control;
     resources;
     versions;
-    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control)) {
+    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay) {
+        this.overlay = overlay;
         this.store = store;
         this.auth = auth;
         this.control = control;
@@ -417,6 +419,11 @@ export class PlatformWeb {
                     return typeof intent.type === 'string' && intent.type.startsWith('user.')
                         ? this.auth.submitUserOperation(current, intent) : this.control.submit(currentAccountId, intent);
                 });
+                if ('type' in operation && (operation.type === 'registration.status.set' || operation.type === 'registration.approval.set')) {
+                    await this.overlay?.drain(operation.payload.registrationId);
+                }
+                else if ('type' in operation && operation.type === 'user.status.set')
+                    await this.overlay?.drain();
                 if (html)
                     this.redirect(res, consoleOperationPath(operation.operationId));
                 else

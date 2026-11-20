@@ -40,14 +40,18 @@ export function platformWebSession(req: IncomingMessage): { token: string; csrf:
   return token ? { token, csrf: webCsrf(token) } : null;
 }
 
+import type { PlatformOverlay } from './platform-overlay.ts';
+
 export class PlatformWeb {
+  private readonly overlay?: PlatformOverlay;
   private readonly store: PlatformStore;
   private readonly auth: PlatformAuth;
   private readonly control: PlatformControl;
   private readonly resources: PlatformResources;
   private readonly versions: PlatformVersionInventory;
 
-  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions = new PlatformVersionInventory(store, control)) {
+  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions = new PlatformVersionInventory(store, control), overlay?: PlatformOverlay) {
+    this.overlay = overlay;
     this.store = store;
     this.auth = auth;
     this.control = control;
@@ -390,6 +394,9 @@ export class PlatformWeb {
           return typeof intent.type === 'string' && intent.type.startsWith('user.')
             ? this.auth.submitUserOperation(current, intent) : this.control.submit(currentAccountId, intent);
         });
+        if ('type' in operation && (operation.type === 'registration.status.set' || operation.type === 'registration.approval.set')) {
+          await this.overlay?.drain(operation.payload.registrationId);
+        } else if ('type' in operation && operation.type === 'user.status.set') await this.overlay?.drain();
         if (html) this.redirect(res, consoleOperationPath(operation.operationId));
         else jsonResponse(res, ['pending_sync', 'applying', 'submitted', 'unknown'].includes('status' in operation ? operation.status : operation.state) ? 202 : 200, operation);
       } catch (error) {

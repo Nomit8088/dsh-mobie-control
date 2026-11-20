@@ -1,0 +1,98 @@
+import type { PhoneRegistration, PlatformInstance } from "@dsh-mobile/protocol";
+import type { PlatformAccountFailure, PlatformAccountResult } from "../../agent/platform-account.ts";
+import { safePlatformCode, type PlatformFailureDiagnostics, type PlatformRequestDiagnostic } from "../../contracts/platform-diagnostics.ts";
+import type { PlatformBusinessConnectResult } from "../../store/platform-business.ts";
+
+type Failure = Exclude<PlatformBusinessConnectResult, { ok: true }> & PlatformFailureDiagnostics;
+
+export function failureLabel(failure: Failure, fallbackStage: string): string {
+  const code = safePlatformCode(failure.code);
+  let reason: string;
+  switch (code) {
+    case "ERR_TAILNET_PAUSED": reason = "内置网络已暂停，请在连接设置中恢复"; break;
+    case "ERR_TAILNET_NOT_READY": reason = "内置网络尚未就绪，请检查网络登录状态"; break;
+    case "ERR_TLS_PIN_MISMATCH": reason = "实例证书指纹不匹配，请联系管理员核对绑定"; break;
+    case "auth/expired": reason = "授权已过期，请核对登录状态后重新申请"; break;
+    case "authority/unavailable": reason = "平台授权服务暂不可用，请稍后刷新或联系管理员"; break;
+    case "rate/limited": reason = "平台请求过于频繁，请稍后重试"; break;
+    case "device/not-approved": reason = "手机登记尚未获批或已失效，请检查登记"; break;
+    case "instance/mode-blocked": reason = "实例模式受限，请联系管理员核对模式或等待变更完成"; break;
+    case "revision/conflict": reason = "策略修订冲突，请刷新后重试"; break;
+    case "permission/denied":
+      reason = failure.detail === "missing-member" ? "缺少实例成员资格，请联系管理员添加成员"
+        : failure.detail === "missing-phone-grant" ? "此手机缺少实例授权，请联系管理员授权"
+        : "平台拒绝访问，请核对当前账号的权限";
+      break;
+    default:
+      switch (failure.error) {
+        case "network": reason = "无法连接平台，请检查内置网络"; break;
+        case "timeout": reason = "请求超时，请重试"; break;
+        case "unauthorized": case "not-logged-in": reason = "请核对账号信息并重新登录"; break;
+        case "storage": reason = "本机安全存储失败，请重试"; break;
+        case "time-untrusted": case "lease-invalid": reason = "无法验证平台时间或租约，请重新校时并连接"; break;
+        case "binding-unavailable": case "binding-invalid": reason = "可信实例绑定不可用，请联系管理员"; break;
+        case "connection-unavailable": reason = "实例连接未完成，请检查内置网络或稍后重试"; break;
+        default: reason = failure.status === 400 ? "平台未接受请求，请核对输入" : "平台请求未完成";
+      }
+  }
+  const detail = failure.detail === "missing-member" || failure.detail === "missing-phone-grant" ? failure.detail : undefined;
+  return [failure.stage ?? fallbackStage, reason, failure.status && `HTTP ${failure.status}`, code ?? failure.error, detail].filter(Boolean).join(" · ");
+}
+
+export function diagnosticLines(entries: readonly PlatformRequestDiagnostic[]): string[] {
+  return entries.slice(-5).map(entry => [new Date(entry.at).toLocaleString(), entry.path,
+    entry.status && `HTTP ${entry.status}`, entry.code, `${entry.durationMs} ms`].filter(Boolean).join(" · "));
+}
+
+export interface RemoteList<T> {
+  readonly rows: readonly T[] | null;
+  readonly checkedAt: number | null;
+  readonly failure: PlatformAccountFailure | null;
+}
+
+export function emptyList<T>(): RemoteList<T> {
+  return { rows: null, checkedAt: null, failure: null };
+}
+
+export function refreshedList<T>(previous: RemoteList<T>, result: PlatformAccountResult<readonly T[]>, now: number): RemoteList<T> {
+  if (!result.ok) return { ...previous, failure: result };
+  return { rows: result.value, checkedAt: now, failure: null };
+}
+
+export function sourceLabel<T>({ checkedAt, failure }: RemoteList<T>): string {
+  if (checkedAt === null) return failure ? "平台查询失败，当前状态未知" : "正在查询平台";
+  return `${failure ? "上次平台数据（已过期）" : "平台查询"} · ${new Date(checkedAt).toLocaleString()}`;
+}
+
+export function deviceActions(registrations: RemoteList<PhoneRegistration>, accountId: string | undefined,
+  deviceId: string | null, fingerprint: string | null) {
+  const phone = registrations.rows?.find(row => row.accountId === accountId && row.deviceId === deviceId
+    && row.deviceKeyFingerprint === fingerprint);
+  const current = registrations.rows !== null && registrations.failure === null;
+  return { phone, canRegister: current && !phone, approved: current && phone?.approval === "approved" && phone.status === "enabled" };
+}
+
+export function registrationLabel(registration: PhoneRegistration | undefined): string {
+  if (!registration) return "本机尚未登记";
+  if (registration.status === "revoked") return "手机登记已撤销，请联系管理员";
+  if (registration.status === "disabled") return "手机登记已停用，请联系管理员";
+  if (registration.approval === "pending") return "手机登记待审批，请等待管理员审核";
+  if (registration.approval === "rejected") return "手机登记未获批准，请联系管理员";
+  return "手机登记已批准";
+}
+
+// Gateway liveLeaseSubject verifies the applied snapshot for this specific subject.
+// A login revocation may advance desiredRevision without changing that snapshot.
+export function instanceAvailability(instance: PlatformInstance, accountId: string) {
+  if (instance.status !== "enabled") return { connect: false, reason: "实例已停用或撤销，请联系管理员" };
+  if (instance.approval !== "approved") return { connect: false, reason: "实例尚未获批，请联系管理员" };
+  if (instance.pendingModeOperationId !== null) return { connect: false, reason: "模式变更正在同步，请稍后刷新" };
+  if (instance.mode === null) return { connect: false, reason: "实例模式尚未启用，请联系管理员" };
+  if (instance.mode === "exclusive" && instance.exclusiveOwnerAccountId !== accountId) {
+    return { connect: false, reason: "独享实例属于其他账号，请联系管理员" };
+  }
+  if (instance.desiredRevision > instance.appliedRevision) {
+    return { connect: true, reason: "策略版本尚未同步，可尝试连接以核对此手机授权" };
+  }
+  return { connect: true, reason: "连接时由平台核验手机授权" };
+}

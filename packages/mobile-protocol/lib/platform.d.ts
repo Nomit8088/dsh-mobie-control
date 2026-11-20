@@ -1,5 +1,7 @@
 export declare const CAP_ACCOUNT_CONTEXT_V2: "account/context/v2";
 export declare const PLATFORM_SCHEMA_VERSION: 1;
+export declare const PLATFORM_OVERLAY_ENROLL_PATH: "/api/v1/overlay/enroll";
+export declare const PLATFORM_OVERLAY_NODES_PATH: "/api/v1/overlay/nodes";
 export declare const PLATFORM_BUSINESS_BINDINGS_PATH: "/api/v1/business-bindings";
 export interface PlatformBindingSubject extends PlatformSubject {
     platformId: string;
@@ -28,7 +30,7 @@ export declare const PLATFORM_MAX_HTTP_BODY_BYTES = 65536;
 export declare const PLATFORM_MAX_MEMBERS = 1000;
 export declare const PLATFORM_MAX_GRANTS = 10000;
 export declare const PLATFORM_MAX_REVOCATIONS = 10000;
-export declare const PLATFORM_ERROR_CODES: readonly ["request/invalid", "request/too-large", "auth/invalid", "auth/expired", "auth/purpose", "auth/audience", "auth/issuer", "auth/unknown-kid", "auth/replay", "auth/time-untrusted", "trust/rollback", "trust/key-conflict", "permission/denied", "device/not-approved", "resource/not-found", "revision/conflict", "operation/conflict", "instance/mode-blocked", "account/last-admin", "rate/limited", "authority/unavailable"];
+export declare const PLATFORM_ERROR_CODES: readonly ["request/invalid", "request/too-large", "auth/invalid", "auth/expired", "auth/purpose", "auth/audience", "auth/issuer", "auth/unknown-kid", "auth/replay", "auth/time-untrusted", "trust/rollback", "trust/key-conflict", "permission/denied", "device/not-approved", "resource/not-found", "revision/conflict", "operation/conflict", "instance/mode-blocked", "account/last-admin", "rate/limited", "authority/unavailable", "overlay/already-enrolled", "overlay/mismatch", "overlay/unavailable"];
 export type PlatformErrorCode = typeof PLATFORM_ERROR_CODES[number];
 export type PlatformResult<T> = {
     ok: true;
@@ -353,6 +355,30 @@ export declare const isPlatformAccountId: (value: unknown) => value is string;
 export declare const isPlatformSessionId: (value: unknown) => value is string;
 export declare const isPlatformBusinessOperationId: (value: unknown) => value is string;
 export declare const isPlatformShareTargetList: (value: unknown) => value is string[];
+/** Configuration may spell out the default port or use mixed case. Wire identities are canonical. */
+export declare function parsePublicPlatformOrigin(value: unknown): string | null;
+export declare const isPublicPlatformOrigin: (value: unknown) => value is string;
+export interface OverlayEnrollRequest {
+    registrationId: string;
+    deviceId: string;
+}
+export interface OverlayEnrollResponse {
+    authKey: string;
+    hostname: string;
+    expiresAt: number;
+    keyId: string;
+}
+export interface OverlayNodeRequest extends OverlayEnrollRequest {
+    tailscaleDeviceId: string;
+    hostname: string;
+}
+export interface OverlayNodeResponse {
+    status: 'enrolled';
+}
+export declare const parseOverlayEnrollRequest: (v: unknown) => OverlayEnrollRequest | null;
+export declare const parseOverlayEnrollResponse: (v: unknown) => OverlayEnrollResponse | null;
+export declare const parseOverlayNodeRequest: (v: unknown) => OverlayNodeRequest | null;
+export declare const parseOverlayNodeResponse: (v: unknown) => OverlayNodeResponse | null;
 export declare const parsePrincipal: (v: unknown) => Principal | null;
 export declare const parseBusinessLease: (v: unknown) => BusinessLease | null;
 export declare const parseLoginRevocation: (v: unknown) => LoginRevocation | null;

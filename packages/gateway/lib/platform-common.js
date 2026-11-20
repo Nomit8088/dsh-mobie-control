@@ -5,6 +5,7 @@ const errorStatus = {
     'permission/denied': 403, 'device/not-approved': 403, 'resource/not-found': 404,
     'revision/conflict': 409, 'operation/conflict': 409, 'instance/mode-blocked': 409,
     'account/last-admin': 409, 'rate/limited': 429, 'authority/unavailable': 503,
+    'overlay/already-enrolled': 409, 'overlay/mismatch': 409, 'overlay/unavailable': 503,
     'auth/time-untrusted': 503, 'trust/rollback': 503, 'trust/key-conflict': 503,
 };
 export class PlatformHttpError extends Error {

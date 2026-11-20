@@ -191,7 +191,7 @@ export function CodexChipRail({
 }: {
   chips: DeviceChip[];
   onSelect: (chip: DeviceChip) => void;
-  onAdd: () => void;
+  onAdd: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
   const dotColor: Record<DeviceChip["state"], string> = {
@@ -234,10 +234,10 @@ export function CodexChipRail({
             </Text>
           </Pill>
         ))}
-        <Pill accessibilityLabel="添加电脑" onPress={onAdd}>
+        {onAdd && <Pill accessibilityLabel="添加电脑" onPress={onAdd}>
           <PlusIcon size={13} color={colors.textSecondary} />
           <Text style={text(13, { color: colors.textSecondary })}>添加电脑</Text>
-        </Pill>
+        </Pill>}
       </ScrollView>
     </View>
   );

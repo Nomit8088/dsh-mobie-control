@@ -1,33 +1,20 @@
 [Unit]
-Description=DSH Mobile legacy read-only APK snapshot (Node.js + SQLite)
-Documentation=file:///opt/dsh-mobie-control/deploy/README.md
+Description=Cetus public control plane (loopback upstream)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-Restart=always
-RestartSec=3
-# Dedicated OS user (recommended). Create first:
-#   useradd --system --home-dir /var/lib/dsh-gateway --create-home --shell /usr/sbin/nologin dsh-gateway
-#   install -d -m 0700 -o dsh-gateway -g dsh-gateway /var/lib/dsh-gateway
-# User=dsh-gateway
-# Group=dsh-gateway
-
-# Data directory MUST be mode 0700. It holds secrets:
-#   gateway.sqlite, gateway.cert, gateway.key, admin.token and update artifacts
-# Token/key files are 0600. Do not make this directory world-readable.
-# Rebuild the Gateway and protocol lib directories before installing this unit.
-WorkingDirectory=/opt/dsh-mobie-control/packages/gateway
+User=dsh-gateway
+Group=dsh-gateway
+WorkingDirectory=/opt/dsh-mobie-control
 Environment=NODE_ENV=production
-# Replace <SETME> with the public IPv4 for the APK download certificate SAN.
-ExecStart=/usr/bin/node /opt/dsh-mobie-control/packages/gateway/lib/cli.js start --port 8443 --data-dir /var/lib/dsh-gateway --public-ip <SETME>
-
-# Public listener is 8443. Admin HTTP binds 127.0.0.1:8444 inside this process
-# (loopback + mandatory bearer) and must never be published.
+EnvironmentFile=/etc/cetus/platform.env
+ExecStart=/usr/bin/node deploy/platform.mjs start
+Restart=on-failure
+RestartSec=3
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
-LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target

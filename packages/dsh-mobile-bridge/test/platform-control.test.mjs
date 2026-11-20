@@ -47,7 +47,7 @@ function emptyCoordinatedInventory(dataDir, inventoryAvailable = () => true) {
   } };
 }
 
-const origin = 'https://gateway.fixture.ts.net';
+const origin = 'https://gateway.fixture.example.com';
 const host = new URL(origin).host;
 const username = 'fixture.admin';
 const password = ' fixture password ';

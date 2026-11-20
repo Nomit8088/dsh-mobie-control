@@ -139,7 +139,7 @@ export declare class Bridge {
     private issuePairing;
     private handlePairClaim;
     /**
-     * Build and start the platform plane when a trusted Serve origin is
+     * Build and start the platform plane when a trusted public HTTPS origin is
      * configured. Trust bootstrap is best-effort: a network failure halts new
      * platform authorization (the handshake then rejects with
      * `authority/unavailable`) but never prevents the legacy mobile/v2 bridge

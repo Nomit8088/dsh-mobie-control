@@ -4,7 +4,7 @@
  *
  * This file deliberately contains **no** policy decisions, no trust decisions
  * and no durable state. It only knows how to:
- *   - build the special Serve-origin HTTP client the gateway demands,
+ *   - build the special single-origin HTTP client the gateway demands,
  *   - hash/sign/verify with Ed25519 the way the protocol wire expects,
  *   - turn a JSON target request into the two proof headers
  *     (`X-Platform-Identity` / `X-Platform-Proof`) plus the challenge call.
@@ -18,6 +18,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
   PLATFORM_MAX_HTTP_BODY_BYTES,
+  isPublicPlatformOrigin,
   platformCanonicalJson,
   platformSigningBytes,
   type PlatformChallenge,
@@ -111,7 +112,7 @@ export interface PlatformHttpResponse {
 }
 
 export interface PlatformHttpTransport {
-  /** The configured Serve origin this transport is bound to (used to Host-check). */
+  /** The configured public HTTPS origin this transport is bound to (used to Host-check). */
   readonly origin: string;
   send(request: PlatformHttpRequest): Promise<PlatformHttpResponse>;
 }
@@ -119,9 +120,9 @@ export interface PlatformHttpTransport {
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
 
 /**
- * Node HTTP(S) transport bound to a single Serve origin.
+ * Node HTTP(S) transport bound to a single public HTTPS origin.
  *
- * Production passes `baseUrl === origin` (an `https://<label>.<label>.ts.net`
+ * Production passes `baseUrl === origin` (an `https://platform.example.com`
  * URL) so the system CA + hostname verification applies and no redirects are
  * followed (node does not follow redirects for `http.request`). The integration
  * test passes a loopback `http://127.0.0.1:<port>` base URL while still sending
@@ -133,7 +134,7 @@ export function createNodePlatformTransport(options: { baseUrl: string; origin: 
   const base = new URL(options.baseUrl);
   const origin = options.origin;
   const originHost = new URL(origin).host;
-  if (base.protocol !== "https:" && !(base.protocol === "http:" && LOOPBACK.has(base.hostname))) {
+  if (!isPublicPlatformOrigin(origin) || (options.baseUrl !== origin && !(base.protocol === "http:" && LOOPBACK.has(base.hostname)))) {
     throw new TypeError("platform-http: transport must use the trusted HTTPS origin (or loopback http for isolated tests)");
   }
   const doRequest = base.protocol === "https:" ? httpsRequest : httpRequest;

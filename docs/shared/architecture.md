@@ -2,7 +2,7 @@
 
 状态：当前维护。模块版本与发布归属见[发布规范](../releases.md)。
 
-统一平台阶段 B 提供独立 Gateway 控制面，阶段 C 增加 App 和 bridge 的平台消费者。App 通过独立的内嵌 Tailnet HTTPS 客户端访问 Gateway，业务通过带 SPKI pin 的 WebSocket 直连 bridge。真实 Mac Serve/Android 网络以及完整宿主协调仍是生产启用条件。见[阶段 B 契约](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+统一平台阶段 B 提供独立 Gateway 控制面，阶段 C 增加 App 和 bridge 的平台消费者。App 通过系统网络 HTTPS 访问同一公网 Gateway 的账号和登记接口。审核后手机按次入网，通过内嵌 Tailnet 和带 SPKI pin 的 WebSocket 直连 bridge。公网反代、Android 设备组合以及完整宿主协调仍是生产启用条件。见[阶段 B 契约](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 
 ## 产品边界
 

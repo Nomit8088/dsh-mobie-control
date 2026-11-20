@@ -189,7 +189,7 @@ function ensureSocketEventSubscription(nativeModule: DshMobileNativeModule): voi
         state.handlers.onText(event.text ?? "");
         break;
       case "error":
-        state.handlers.onError(describeSocketFailure(event));
+        state.handlers.onError(describeSocketFailure(event), event.errorCode);
         break;
       case "close": {
         if (state.closed) return;
@@ -282,7 +282,7 @@ export function createNativeTransport(): PinnedTransport {
         if (current === undefined || current.closed) return;
         current.closed = true;
         socketStates.delete(socketId);
-        if (!current.closeRequested) current.handlers.onError(toTransportError(error, expectedSpkiB64).message);
+        if (!current.closeRequested) current.handlers.onError(toTransportError(error, expectedSpkiB64).message, readNativeError(error).code);
         current.handlers.onClose(current.closeRequested ? 1000 : 1006, current.closeRequested ? "closed" : "open-failed");
       });
 
@@ -298,7 +298,7 @@ export function createNativeTransport(): PinnedTransport {
           nativeModule.sendSocket(socketId, text).catch((error: unknown) => {
             const active = socketStates.get(socketId);
             if (active === undefined) return;
-            active.handlers.onError(toTransportError(error, expectedSpkiB64).message);
+            active.handlers.onError(toTransportError(error, expectedSpkiB64).message, readNativeError(error).code);
           });
         },
         close(code?: number, reason?: string): void {
@@ -310,7 +310,7 @@ export function createNativeTransport(): PinnedTransport {
             if (active === undefined || active.closed) return;
             active.closed = true;
             socketStates.delete(socketId);
-            active.handlers.onError(toTransportError(error, expectedSpkiB64).message);
+            active.handlers.onError(toTransportError(error, expectedSpkiB64).message, readNativeError(error).code);
             active.handlers.onClose(1006, "close-failed");
           });
         },
@@ -325,6 +325,7 @@ export function createNativeTailnet(): TailnetRuntime {
   return {
     status: () => nativeModule.tailnetStatus(),
     start: () => nativeModule.tailnetStart(),
+    startWithAuthKey: (authKey, hostname) => nativeModule.tailnetStartWithAuthKey(authKey, hostname),
     login: () => nativeModule.tailnetLogin(),
     stop: () => nativeModule.tailnetStop(),
     logout: () => nativeModule.tailnetLogout(),
@@ -496,19 +497,18 @@ function platformNativeError(error: unknown): Error {
     : code === "ERR_INVALID_ARGUMENT"
       ? "invalid-request"
       : "network";
-  return new PlatformTransportError(mapped, message);
+  return new PlatformTransportError(mapped, message, undefined, code);
 }
 
 export interface NativePlatformTransportOptions {
-  /** Single configured Serve origin (`*.ts.net` FQDN), e.g. `https://gateway.tailnet.ts.net`. */
+  /** Single configured public HTTPS origin. */
   origin: string;
   /** Stable per-boot identifier; also the generation boot id. */
   bootId: string;
 }
 
 /**
- * Android `PlatformApiTransport`: the App's independent system-CA HTTPS client over the embedded
- * Tailnet (never the bridge SPKI pin, contract §8). The Kotlin layer enforces the single configured
+ * Android `PlatformApiTransport`: the App’s independent system-network HTTPS client. The Kotlin layer enforces the single configured
  * origin, "no redirects", header isolation and the boot/connection/task generation fence; this
  * adapter mirrors the JS-owned generation triple into the native gate and maps native rejection
  * codes to the contract error type. Pure policy is proven on a JVM; real Android CA/SNI/DNS is the

@@ -4,7 +4,7 @@
 
 ## 平台控制面和消费者（隔离验证）
 
-平台 API 使用 Mac mini Tailnet Serve HTTPS，并以系统 CA 和主机名校验建立信任。独享业务直连使用独立的 bridge SPKI pin 和宿主实例证明。平台控制面约束逐登录撤销、绝对到期、用途与受众、原操作对账和提交后 ACK。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略），模式 `applied` 只有在本机 authority 一次 fsync 提交持久化中心签名提案后才 ACK；`/business-leases` 的结构化 `reason` 不区分未知宿主与缺成员。阶段 C 实现了消费端和本机围栏，生产模式、绑定及业务准入继续受 A-04/A-05 门控。阶段 B 和 C 的边界及证据见[阶段 B 安全边界](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+管理 Web 和平台 API 共用一个公网 HTTPS origin，App 经系统网络访问，以系统 CA 和主机名校验建立信任。Gateway 只听 loopback，TLS 由同机反代终止。平台审核后代发一次性 `tag:phone` auth key，Cloud 节点须与登记的 `custom:cetusEnrollment` 匹配；停用时本地业务失权并跟踪 Cloud 节点删除。OAuth 与反代配置见[部署手册](../../deploy/README.md)。独享业务直连使用独立的 bridge SPKI pin 和宿主实例证明。平台控制面约束逐登录撤销、绝对到期、用途与受众、原操作对账和提交后 ACK。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略），模式 `applied` 只有在本机 authority 一次 fsync 提交持久化中心签名提案后才 ACK；`/business-leases` 的结构化 `reason` 不区分未知宿主与缺成员。阶段 C 实现了消费端和本机围栏，生产模式、绑定及业务准入继续受 A-04/A-05 门控。阶段 B 和 C 的边界及证据见[阶段 B 安全边界](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
 
 阶段 D 的隔离共享要求当前实例授权和会话 ACL 同时有效。只有 owner 能修改共享。管理员可查看有限的未分配元数据并提交首次分配，访问内容仍须具备自己的业务授权。短回执绑定原操作、会话、owner、目标集合和预期修订，Bridge 原子提交 ACL、一次性 nonce、结果和审计。移除收件人后，Bridge 和 App 按会话退役该收件人的在途结果、订阅、通知和相关读取状态。已派发而结果未知的操作只以原 `operationId` 查证。生产共享与模式转换仍受 A-05 门控。见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
 
@@ -91,6 +91,10 @@ App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清�
 协议与预算集中在[计划管理](protocol.md#516-已有定时计划管理)和[插件交互](protocol.md#517-可信插件交互)。这些边界有源码和自动化入口，当前运行中 Host 扩展未安装；没有本阶段截图或真实设备安全验收结论。
 
 ## 通知与后台操作边界
+
+平台账号登录、信任锚、可信时间和已登记的业务作用域同时绑定构建配置的 HTTPS origin 与平台标识。升级遇到缺少来源的旧登录记录，或任一配置值变化，App 会在发送凭据前退役旧身份与作用域，要求重新登录和登记。单独缺少来源的旧作用域也需要重新登记。
+
+后台服务、通知操作及 Headless JS 要求当前进程已恢复有效平台绑定，且生产者携带的作用域与代次仍然有效。独立 host 配对、旧通知和未配置的平台均无法启动后台业务。用户主动打开 App 仍可进入前台登录流程。
 
 消息提醒和后台连接的设置按 `hostId + bindingId` 隔离、默认关闭；启用通信不授予手机资源权限。忘记电脑、配对替换及吊销后，旧来源的通知、快捷操作及连接必须收敛。通知点击只表达导航意图，store 在切换前后核对有效配对，不能让旧通知命中新绑定。
 

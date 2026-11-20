@@ -7,11 +7,14 @@ export interface TailnetSnapshot {
   generation: number;
   /** Ephemeral browser authorization URL; never persist or include in diagnostics. */
   authUrl?: string;
+  tailscaleDeviceId?: string;
+  hostname?: string;
 }
 
 export interface TailnetRuntime {
   status(): Promise<TailnetSnapshot>;
   start(): Promise<TailnetSnapshot>;
+  startWithAuthKey(authKey: string, hostname: string): Promise<TailnetSnapshot>;
   login(): Promise<TailnetSnapshot>;
   /** Persist a manual pause without deleting either network credentials or bridge pairing. */
   stop(): Promise<TailnetSnapshot>;

@@ -8,6 +8,15 @@
 # `name` is the package itself, so Node resolves it through the profile's
 # node_modules rather than through a checkout-absolute path.
 - insert:
+    # Optional A-05 persistence provider. Disabled unless a profile enables it
+    # (which also disables the stock `session-persistence-jsonl` row so this row
+    # can own the `sessionPersistence` service over the same history root).
+    - id: mobile-platform-provider
+      name: '@dsh-mobile/bridge/platform-provider'
+      disabled: true
+      config:
+        runtimeRoot: ''
+        root: ''
     - id: mobile-bridge
       name: '@dsh-mobile/bridge'
       config:

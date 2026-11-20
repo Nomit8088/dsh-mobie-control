@@ -1,11 +1,6 @@
 package dev.dshmobile.nativemod
 
-import android.content.Context
-import java.io.IOException
-import java.net.InetAddress
-import java.net.Proxy
 import java.util.concurrent.TimeUnit
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,39 +15,20 @@ internal data class PlatformApiResponse(
   val connectionGeneration: Long,
 )
 
-/**
- * The App's independent platform HTTP client (phase C, item 16).
- *
- * Transport boundary (design §8):
- *  - a *separate* OkHttp stack from the bridge P1 pinned client: system-trusted CA store, OkHttp's
- *    DEFAULT hostname verifier, no SPKI pin, no bridge pairing credential;
- *  - connects to exactly one configured Serve origin over the embedded Tailnet SOCKS proxy
- *    ([TailnetSocketFactory]); MagicDNS names are resolved inside tsnet (synthetic [Dns] address),
- *    never by Android's resolver, while SNI keeps the original FQDN;
- *  - follows NO redirects and rejects any 3xx before the body is read;
- *  - trust endpoints carry no credential/cookie; credentials never leak to a second origin or log;
- *  - requests are fenced by [PlatformGenerationGate] before AND after the body, and the connection
- *    pool is torn down when the owning Tailnet generation retires.
- *
- * Pure decisions live in [PlatformTransportPolicy] (JVM-testable). This class is Android + OkHttp
- * only and is compiled by Gradle; behavioural proof on a device is A-04 / device-pending work.
- */
-internal class PlatformApiTransport(
-  context: Context,
-  configuredOrigin: String,
-  bootId: String,
-) {
-  private val appContext = context.applicationContext
+/** System DNS, HTTPS trust store and hostname verifier for the single public platform origin. */
+internal class PlatformApiTransport(configuredOrigin: String, bootId: String) {
   val origin: PlatformOrigin = PlatformTransportPolicy.parseOrigin(configuredOrigin)
   private val gate = PlatformGenerationGate(bootId)
-  private val clients = PlatformApiClientCache { host -> CetusTailnet.get(appContext).route(host) }
+  private val client = OkHttpClient.Builder()
+    .followRedirects(false)
+    .followSslRedirects(false)
+    .connectTimeout(10, TimeUnit.SECONDS)
+    .readTimeout(20, TimeUnit.SECONDS)
+    .writeTimeout(20, TimeUnit.SECONDS)
+    .build()
+  @Volatile private var disposed = false
   private val inFlight = HashMap<Int, okhttp3.Call>()
   private val inFlightLock = Any()
-
-  init {
-    // Tailnet stop/pause/retire cancels this client's requests and disposes its connection pool.
-    CetusTailnet.get(appContext).addRetirementListener { clients.retire() }
-  }
 
   val authenticatedHttps: Boolean = true
 
@@ -60,18 +36,22 @@ internal class PlatformApiTransport(
 
   fun bumpConnection() {
     gate.bumpConnection()
-    clients.retire()
+    cancelAll()
   }
 
   fun bumpTask() = gate.bumpTask()
 
   fun bumpAll() {
     gate.bumpAll()
-    clients.retire()
+    cancelAll()
   }
 
   /** Cancel every in-flight request (e.g. on logout, offline logout, or account switch). */
-  fun cancelAll() = clients.retire()
+  fun cancelAll() {
+    synchronized(inFlightLock) { inFlight.values.forEach { it.cancel() } }
+    client.dispatcher.cancelAll()
+    client.connectionPool.evictAll()
+  }
 
   /**
    * Adopt the JS-owned boot/connection/task counters into the native fence so per-request generation
@@ -121,7 +101,6 @@ internal class PlatformApiTransport(
     )
 
     val url = origin.origin + path
-    val client = clients.get(origin.host)
     val headers = PlatformTransportPolicy.buildHeaders(path, method, credentialToken != null, credentialToken, extraHeaders)
     val builder = Request.Builder().url(url)
     headers.forEach { (name, value) -> builder.header(name, value) }
@@ -129,10 +108,13 @@ internal class PlatformApiTransport(
     val requestBody = if (upper == "POST") (body ?: "").toRequestBody("application/json".toMediaType()) else null
     builder.method(upper, requestBody)
 
-    val call = client.okHttp.newCall(builder.build())
+    val call = client.newCall(builder.build())
     call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
-    if (requestId != null) {
-      synchronized(inFlightLock) { inFlight[requestId] = call }
+    synchronized(inFlightLock) {
+      if (disposed || !gate.accepts(generation)) {
+        throw PlatformApiException(PlatformApiException.GENERATION_STALE, "platform connection retired before dispatch")
+      }
+      if (requestId != null) inFlight[requestId] = call
     }
 
     try {
@@ -143,13 +125,16 @@ internal class PlatformApiTransport(
       }
 
       response.use { r ->
-        if (!gate.accepts(generation) || !client.isCurrent()) {
+        if (!gate.accepts(generation) || disposed) {
           throw PlatformApiException(PlatformApiException.GENERATION_STALE, "platform connection retired mid-flight")
         }
         if (PlatformTransportPolicy.isRedirect(r.code)) {
           throw PlatformApiException(PlatformApiException.REDIRECT, "platform origin must not redirect (${r.code})")
         }
         val text = readCapped(r)
+        if (disposed || !gate.accepts(generation)) {
+          throw PlatformApiException(PlatformApiException.GENERATION_STALE, "platform connection retired during response")
+        }
         return PlatformApiResponse(origin.origin, r.code, text, generation.connectionGeneration)
       }
     } finally {
@@ -174,65 +159,9 @@ internal class PlatformApiTransport(
     return buffer.readString(Charsets.UTF_8)
   }
 
-  fun dispose() = clients.dispose()
-}
-
-/** One system-CA OkHttp client bound to one live [TailnetRoute] generation. */
-private class PlatformApiClient(private val route: TailnetRoute) {
-  fun isCurrent(): Boolean = route.isCurrent()
-
-  val okHttp: OkHttpClient = OkHttpClient.Builder()
-    // System CA store + OkHttp default hostname verifier = real PKI + hostname checking, unlike the
-    // bridge's SPKI-pinned P1 client. Never trust-all, never skip hostname verification.
-    .socketFactory(TailnetSocketFactory(route))
-    .proxy(Proxy.NO_PROXY)
-    .dns(object : Dns {
-      // Carry the original FQDN to the SOCKS factory; tsnet resolves MagicDNS, Android does not.
-      override fun lookup(hostname: String): List<InetAddress> =
-        listOf(InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1)))
-    })
-    .followRedirects(false)
-    .followSslRedirects(false)
-    .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-    .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-    .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-    .build()
-
   fun dispose() {
-    okHttp.dispatcher.cancelAll()
-    okHttp.connectionPool.evictAll()
-    okHttp.dispatcher.executorService.shutdown()
+    disposed = true
+    cancelAll()
+    client.dispatcher.executorService.shutdown()
   }
-
-  private companion object {
-    const val CONNECT_TIMEOUT_SECONDS = 10L
-    const val READ_TIMEOUT_SECONDS = 20L
-    const val WRITE_TIMEOUT_SECONDS = 20L
-  }
-}
-
-/** Pools never cross a native node generation; retirement cancels and disposes every client. */
-private class PlatformApiClientCache(private val resolveRoute: (String) -> TailnetRoute?) {
-  private data class Key(val generation: Long)
-  private val clients = HashMap<Key, PlatformApiClient>()
-  private val lock = Any()
-
-  fun get(hostname: String): PlatformApiClient {
-    val route = resolveRoute(hostname)
-      ?: throw PlatformApiException(PlatformApiException.NETWORK, "platform origin is not on the embedded Tailnet")
-    return synchronized(lock) {
-      clients.getOrPut(Key(route.generation)) { PlatformApiClient(route) }
-    }
-  }
-
-  fun retire() {
-    val stale = synchronized(lock) {
-      val copy = clients.toMap()
-      clients.clear()
-      copy
-    }
-    stale.values.forEach { it.dispose() }
-  }
-
-  fun dispose() = retire()
 }

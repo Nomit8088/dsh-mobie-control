@@ -5,6 +5,7 @@ import {
   type PlatformBusinessHandshakeDeps,
   type PlatformResponseOutcome,
 } from "../contracts/platform-handshake.ts";
+import { safePlatformCode } from "../contracts/platform-diagnostics.ts";
 import type { PinnedSocket, PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
 
@@ -108,7 +109,10 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
           } catch (error) { stop(error); }
         }),
         onText: (text) => { void handle(text).catch(stop); },
-        onError: () => stop(new PlatformHandshakeClientError("authority/unavailable")),
+        onError: (_message, nativeCode) => {
+          const code = safePlatformCode(nativeCode) ?? "authority/unavailable";
+          stop(Object.assign(new Error(code), { code }));
+        },
         onClose: () => stop(new PlatformHandshakeClientError("authority/unavailable"), false),
       });
       if (!current()) abort();

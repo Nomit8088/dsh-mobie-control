@@ -24,7 +24,7 @@ import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/sr
 import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/platform-trust.ts";
 import { sha256Hex, verifyEd25519 } from "../../../packages/dsh-mobile-bridge/src/platform-http.ts";
 
-const ORIGIN = "https://gateway.fixture.ts.net";
+const ORIGIN = "https://gateway.fixture.example.com";
 const PLATFORM = "plat_fixture";
 const HOST_ID = `h_${"1".repeat(32)}`;
 const BINDING_ID = `b_${"3".repeat(32)}`;

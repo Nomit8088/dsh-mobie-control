@@ -13,7 +13,7 @@ import { startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
 
-const origin = 'https://resources.fixture.ts.net';
+const origin = 'https://resources.fixture.example.com';
 const hostId = `h_${'3'.repeat(32)}`;
 const secondHost = `h_${'4'.repeat(32)}`;
 const hostKey = generateKeyPairSync('ed25519');
@@ -107,11 +107,11 @@ test('resource-only accounts use exact committed ACKs and distinct registrations
 
 test('schema 4 upgrades to an empty resource catalog while keeping registered hosts', t => {
   const { store,options } = fixture(t);
-  store.db.exec(`ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
+  store.db.exec(`DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
     DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations; DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations; PRAGMA user_version=4`);
   const migrated = new PlatformStore(options);
   try {
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,6);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,7);
     assert.equal(migrated.db.prepare('SELECT COUNT(*) n FROM platform_resource_registrations').get().n,0);
     assert.equal(migrated.db.prepare('SELECT COUNT(*) n FROM platform_control_hosts').get().n,2);
   } finally { migrated.close(); }

@@ -1,6 +1,6 @@
 # DSH Mobile Gateway
 
-独立 Node.js + SQLite 服务，默认运行 APK 分发模式，提供签名清单校验、下载、流式上传和原子激活。阶段 B 已实现独立的平台控制面，并完成隔离中心端测试。现行手机业务由 App 内嵌 Tailnet 和 bridge 本地认证负责。
+独立 Node.js + SQLite 服务，默认运行 APK 分发模式，提供签名清单校验、下载、流式上传和原子激活。部署服务使用同机 TLS 反代和 loopback 上游，提供同源管理 Web 与平台 API。现行手机业务由 App 内嵌 Tailnet 和 bridge 本地认证负责。
 
 当前 [package.json](package.json) 源码版本为 **0.0.0**，模块 tag 命名为 `gateway/v0.0.0`；这是源码版本与命名约定，不表示该 tag 已存在或已有正式发布。
 
@@ -37,9 +37,9 @@ node packages/gateway/lib/cli.js start --host 127.0.0.1 --port 8443 --data-dir .
 
 ## 阶段 B 平台控制面
 
-隔离开发使用 `platform-*` 命令、独立 `platform.sqlite`、loopback HTTP 上游和配置的 Tailnet HTTPS origin。平台 CLI 要求显式数据目录，写命令还要求授权库恢复域之外的见证文件。命令和恢复说明见[阶段 B 运维](../../docs/gateway/operations.md#阶段-b-隔离平台控制面)。
+隔离开发使用 `platform-*` 命令、独立 `platform.sqlite`、loopback HTTP 上游和配置的单一公网 HTTPS origin。平台 CLI 要求显式数据目录，写命令还要求授权库恢复域之外的见证文件。命令和恢复说明见[平台运维](../../docs/gateway/operations.md#公网平台控制面)和[服务部署](../../deploy/README.md)。
 
-中心端测试覆盖账号、登记审核、授权与签名、租约与逐登录撤销、控制账本和 ACK。真实 App 平台接入、初始模式、模式转换以及依赖授权仍受 A-04/A-05 限制。阶段 C–E 尚未实施。详见[阶段 B 契约](../../docs/gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。
+中心端测试覆盖账号、登记审核、授权与签名、租约与逐登录撤销、控制账本和 ACK。真实 App 平台接入、初始模式、模式转换以及依赖授权仍受 A-04/A-05 限制。公网控制面和 Cloud 入网仍需现场验收。详见[阶段 B 契约](../../docs/gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。
 
 ## 文档与验收
 

@@ -103,6 +103,7 @@ function fixture(t, patch = {}) {
     colors: codexColors("dark"), responders: 0, rows: new Map(), tree: null,
     attachmentDraft: { attachments: [], effectiveAttachments: [], busy: false, open: false, clear() {}, close() {}, toggle() {}, remove() {}, async pick() {} },
     storeState: {
+      deps: {},
       hosts: [{ binding: { hostId: "computer", bindingId: "binding-1", hostName: "Computer", platform: "windows" }, online: true, revoked: false }],
       currentHostId: "computer", phase: { kind: "ready", generation: 1, hostBootId: "boot" }, activeSessionId: null,
       sessions: [row("a"), row("b"), row("c"), row("d")], sessionsTotal: 4, sessionsHasMore: false, sessionsLoading: false,
@@ -521,6 +522,17 @@ test("all hidden computers retain the active session feed and explicit current c
   findAll(runtime.tree, node => node.type === "ActionButton" && node.props.label === "管理电脑")[0].props.onPress();
   findAll(runtime.tree, node => node.type === "SheetRow" && node.props.title === "电脑管理")[0].props.onPress();
   assert.deepEqual(navigations, [{ name: "host_settings" }, { name: "host_settings" }]);
+});
+
+test("platform home opens account settings and leaves standalone pairing in management", t => {
+  const destinations = [];
+  const { runtime } = fixture(t, { deps: { platformAccount: {} }, hosts: [], currentHostId: null,
+    phase: { kind: "offline" }, navigate: route => destinations.push(route) });
+  assert.equal(homeRail(runtime).props.onAdd, undefined);
+  assert.equal(findAll(runtime.tree, node => node.props.title === "扫码配对新电脑").length, 0);
+  findAll(runtime.tree, node => node.props.label === "查看平台账号与实例")[0].props.onPress();
+  findAll(runtime.tree, node => node.props.title === "独立电脑管理")[0].props.onPress();
+  assert.deepEqual(destinations, [{ name: "settings" }, { name: "host_settings" }]);
 });
 
 test("restoring a hidden computer returns it to the saved slot and management remains available with no pairings", t => {

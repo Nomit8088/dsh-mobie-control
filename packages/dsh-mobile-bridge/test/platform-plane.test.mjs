@@ -21,7 +21,7 @@ import { PlatformPlane } from "../src/platform-plane.ts";
 import { platformBusinessEndpointReport } from "../src/bridge.ts";
 import { verifyEd25519 } from "../src/platform-http.ts";
 
-const ORIGIN = "https://gateway.fixture.ts.net";
+const ORIGIN = "https://gateway.fixture.example.com";
 const PLATFORM = "plat_fixture";
 const HOST_ID = `h_${"1".repeat(32)}`;
 const SOCKET_URL = "wss://100.64.1.2:8443/mobile/v3";

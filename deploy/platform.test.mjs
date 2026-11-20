@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import selfsigned from 'selfsigned';
+
+const host = 'platform.fixture.example.com';
+const origin = `https://${host}`;
+async function platform(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'cetus-deploy-'));
+  const children = [];
+  function track(child) {
+    const done = once(child, 'exit');
+    children.unshift(async () => { child.kill(); await done; });
+    return done;
+  }
+  t.after(async () => {
+    for (const stop of children) await stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.startsWith('CETUS_')) delete env[key];
+  Object.assign(env, {
+    CETUS_PLATFORM_ORIGIN: origin, CETUS_PLATFORM_PORT: '0',
+    CETUS_PLATFORM_DATA_DIR: join(dir, 'authority'), CETUS_PLATFORM_WITNESS: join(dir, 'witness', 'w.sqlite'),
+    CETUS_PLATFORM_SIGNING_KEY_FILE: join(dir, 'signing.pem'),
+  });
+  await writeFile(env.CETUS_PLATFORM_SIGNING_KEY_FILE, generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }));
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, ['deploy/platform.mjs', ...args], { env, encoding: 'utf8' }));
+  cli('init');
+  const { token } = cli('bootstrap', '--username', 'admin');
+  const proc = spawn(process.execPath, ['deploy/platform.mjs', 'start'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+  const done = track(proc);
+  const lines = createInterface({ input: proc.stdout });
+  const [line] = await Promise.race([once(lines, 'line'), done.then(() => { throw Error('Gateway exited before listen'); })]);
+  lines.close();
+  const listener = JSON.parse(line);
+  assert.equal(listener.host, '127.0.0.1');
+  assert.equal(listener.origin, origin);
+  return { env, dir, port: listener.port, track, token };
+}
+function request(port, path, { ca, headers, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = (ca ? https : http).request({ hostname: '127.0.0.1', port, path, ca, servername: host, agent: false,
+      method: body ? 'POST' : 'GET', headers: { Host: host, ...(body && { 'Content-Type': 'application/json' }), ...headers } }, res => {
+      let text = '';
+      res.setEncoding('utf8').on('data', chunk => { text += chunk; });
+      res.once('end', () => resolve({ status: res.statusCode, text, cookies: res.headers['set-cookie'] }));
+      res.once('error', reject);
+    });
+    req.once('error', reject);
+    req.setTimeout(3000, () => req.destroy(Error('request timeout')));
+    req.end(body && JSON.stringify(body));
+  });
+}
+
+test('service entry initializes, bootstraps and serves only the configured Host', async t => {
+  const { port } = await platform(t);
+  assert.equal((await request(port, '/api/v1/auth/web-csrf')).status, 200);
+  assert.equal((await request(port, '/api/v1/auth/web-csrf', { headers: { Host: 'wrong.example.com', 'X-Forwarded-Host': host } })).status, 403);
+});
+
+test('Caddy site serves admin activation, login and console over verified fixture TLS', { skip: !process.env.CADDY_BIN }, async t => {
+  const { env, dir, port, token, track } = await platform(t);
+  await mkdir(join(dir, 'caddy', 'locks'), { recursive: true });
+  const cert = await selfsigned.generate([{ name: 'commonName', value: host }], { extensions: [
+    { name: 'basicConstraints', cA: true }, { name: 'subjectAltName', altNames: [{ type: 2, value: host }] },
+  ] });
+  await writeFile(join(dir, 'cert.pem'), cert.cert);
+  await writeFile(join(dir, 'key.pem'), cert.private);
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const tlsPort = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const production = await readFile(new URL('./Caddyfile', import.meta.url), 'utf8');
+  const config = production.replace('{$CETUS_PLATFORM_ORIGIN} {', '{$CETUS_PLATFORM_ORIGIN} {\n\tbind 127.0.0.1\n\ttls cert.pem key.pem');
+  await writeFile(join(dir, 'Caddyfile'), `{\n admin off\n auto_https disable_redirects\n https_port ${tlsPort}\n persist_config off\n}\n${config}`);
+  const proxy = spawn(process.env.CADDY_BIN, ['run', '--config', 'Caddyfile'], { cwd: dir,
+    env: { ...env, APPDATA: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir, CETUS_PLATFORM_PORT: String(port) }, stdio: ['ignore', 'ignore', 'inherit'] });
+  track(proxy);
+  const call = (path, options = {}) => request(tlsPort, path, { ca: cert.cert, ...options });
+  async function csrf() {
+    const response = await call('/api/v1/auth/web-csrf');
+    assert.equal(response.status, 200);
+    return { Origin: origin, Cookie: response.cookies[0].split(';')[0], 'X-CSRF-Token': JSON.parse(response.text).csrf };
+  }
+  let headers;
+  for (let i = 0; i < 100; i++) {
+    try { headers = await csrf(); break; } catch (err) {
+      if (proxy.exitCode !== null || err.code !== 'ECONNREFUSED' || i === 99) throw err;
+      await delay(50);
+    }
+  }
+  const password = randomBytes(24).toString('hex');
+  assert.equal((await call('/api/v1/auth/activate', { headers, body: { password, token } })).status, 200);
+  const body = { clientType: 'web', password, username: 'admin' };
+  headers = await csrf();
+  assert.equal((await call('/api/v1/auth/login', { headers: { ...headers, Origin: 'https://wrong.example.com' }, body })).status, 403);
+  const login = await call('/api/v1/auth/login', { headers, body });
+  assert.equal(login.status, 200);
+  const session = login.cookies.find(cookie => !cookie.includes('Max-Age=0'));
+  for (const flag of ['Secure', 'HttpOnly', 'SameSite=Strict']) assert.ok(session.includes(flag));
+  assert.equal((await call('/console', { headers: { Cookie: session.split(';')[0] } })).status, 200);
+  assert.equal((await call('/mobile/v3', { headers: { Upgrade: 'websocket', Connection: 'Upgrade' } })).status, 404);
+});

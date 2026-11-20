@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- 平台控制支持公网 HTTPS origin，业务 binding 继续校验 Tailnet endpoint；保留主机身份并重启可上报新的 Tailnet 地址。
+
+- `platformOrigin` 接受单一公网 HTTPS 域名。电脑换 Tailscale 地址后，保留 `dataDir`、省略 `host` 并重启 DSH，可沿用实例身份上报新业务地址。
+
+- 平台 JSONL provider 产物适配改为动态：不再硬钉 `0.2.2-rc.1` 的 dsh/后端版本与 cordis、后端入口 sha256，改为兼容家族（dsh `0.2.x` 且 `patch>=1`，即 `engines.dsh` 的 `>=0.2.1-rc.2 <0.3.0`；Cordis 4.x 主线）加装载时计算后端摘要与结构校验（`Context` instanceof、`reflect._getImpl`、父子 fiber 归属、物理域 inode、boot fence、写者登记），`ProviderIdentity` 记录实际安装版本/摘要。已升级宿主（如 `0.2.2-rc.4`）可绑定 provider，跨界版本仍 fail-closed。见[阶段 C 证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+
 - 平台控制启动在中心不可用后重试经主机钥授权的注册。中心用注册记录 Bridge、DSH 版本及系统信息，用后续认证联系更新主机新鲜度。兼容声明与实际运行组合分别核验。
 
 - 阶段 D 在隔离环境实现共享会话 ACL、私有创建和 fork、在线回执 CAS、首次归属与显式模式转换。按当前账号和会话授权筛选列表、历史、待处理项和文件，并在异步返回与副作用提交前复查。撤销精确到账号与会话。原操作结果缺少可靠宿主证据时保持 unknown。生产共享和双向转换仍依赖 A05 的原根全写者证据。见[阶段 D 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-d-evidence.md)。

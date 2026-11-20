@@ -35,6 +35,7 @@ import type { PlatformAccountClient, PlatformAccountFailure } from "../agent/pla
 import { platformEd25519Verify } from "../agent/platform-verify.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
+import { platformExceptionCode, type PlatformConnectStage, type PlatformFailureDiagnostics } from "../contracts/platform-diagnostics.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import type { PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
@@ -95,10 +96,10 @@ export interface PlatformBusinessState {
   readonly accessLost: boolean;
 }
 
-export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailure | {
+export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailure | (PlatformFailureDiagnostics & {
   ok: false;
   error: "binding-unavailable" | "binding-invalid" | "connection-unavailable";
-};
+});
 
 interface Options {
   account: Pick<PlatformAccountClient, "getSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
@@ -268,36 +269,40 @@ export class PlatformBusinessStore {
     const closed = () => {
       if (this.attempt === controller || this.active?.controller === controller) this.disconnect();
     };
-    const failed = { ok: false, error: "connection-unavailable" } as const;
+    let stage: PlatformConnectStage = "syncTime";
+    const failed = (code: string) => ({ ok: false, error: "connection-unavailable", stage, code } as const);
     try {
-      if (!isCurrent()) return failed;
+      if (!isCurrent()) return failed("stale-generation");
       const timeResult = await account.syncTime({ signal: controller.signal });
-      if (!timeResult.ok) return timeResult;
-      if (!isCurrent()) return failed;
+      if (!timeResult.ok) return { ...timeResult, stage };
+      if (!isCurrent()) return failed("stale-generation");
       const time = account.sampleTrustedTime();
-      if (!checkPlatformTime(time).ok) return failed;
+      if (!checkPlatformTime(time).ok) return failed("time-untrusted");
       // The device proves its own logged-in account to the center and receives the host enrollment;
       // this is the only producer of a binding the store can trust.
+      stage = "binding";
       const incoming = await account.getBusinessBinding({
         hostId: input.hostId, registrationId: input.registrationId, signal: controller.signal,
       });
-      if (!isCurrent()) return failed;
-      if (!incoming.ok) return incoming;
+      if (!isCurrent()) return failed("stale-generation");
+      if (!incoming.ok) return { ...incoming, stage };
       const bindingTime = account.sampleTrustedTime();
-      if (!checkPlatformTime(bindingTime).ok) return failed;
+      if (!checkPlatformTime(bindingTime).ok) return failed("time-untrusted");
       let binding: VerifiedPlatformBinding;
       try { binding = validateBinding(incoming.value, subject, bindingTime.now); } catch {
-        return { ok: false, error: "binding-invalid" };
+        return { ok: false, error: "binding-invalid", stage };
       }
+      stage = "activate";
       const activation = await account.activate({ hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal });
-      if (!activation.ok) return activation;
+      if (!activation.ok) return { ...activation, stage };
+      stage = "ws";
       const nonce = b64urlEncode(await options.crypto.randomBytes(32));
       const bindingCurrent = () => {
         if (!isCurrent()) return false;
         const sample = account.sampleTrustedTime();
         return checkPlatformTime(sample).ok && sample.now < binding.expiresAt;
       };
-      if (!bindingCurrent()) return failed;
+      if (!bindingCurrent()) return failed("stale-generation");
       const accepted = await connectPlatformBusiness({
         transport: options.transport,
         url: binding.socketUrl,
@@ -317,18 +322,19 @@ export class PlatformBusinessStore {
       });
       const expiresAt = Math.min(binding.expiresAt, accepted.lease.expiresAt, accepted.context.policyExpiresAt);
       const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
-      if (!authorized()) return failed;
+      if (!authorized()) return failed("stale-generation");
+      stage = "acceptScope";
       const scope = createPlatformScope(accepted.context.scope);
-      if (expected && !platformScopeMatches(scope, expected.scope)) return failed;
+      if (expected && !platformScopeMatches(scope, expected.scope)) return failed("stale-generation");
       const committed = await account.acceptScope(scope, { generation, lease: accepted.lease, signal: controller.signal });
-      if (!committed.ok) return committed;
-      if (!authorized()) return failed;
+      if (!committed.ok) return { ...committed, stage };
+      if (!authorized()) return failed("stale-generation");
       const identity = Object.freeze({ ...scope, ...generation });
       const currentScope = () => {
         const current = account.getScope();
         return authorized() && current !== null && platformScopeMatches(scope, current);
       };
-      if (!currentScope()) return failed;
+      if (!currentScope()) return failed("stale-generation");
       const timer = setTimeout(closed, Math.max(0, expiresAt - account.sampleTrustedTime().now));
       const notificationScopeKey = JSON.stringify([platformScopeKey(scope), session.loginSessionId, subject.deviceKeyFingerprint]);
       const checkpoint = this.notificationCheckpoint;
@@ -342,8 +348,8 @@ export class PlatformBusinessStore {
         }) };
       this.publish({ ...emptyState, active: identity, mode: accepted.context.mode });
       return { ok: true };
-    } catch {
-      return failed;
+    } catch (error) {
+      return failed(platformExceptionCode(error) ?? "connection-unavailable");
     } finally {
       input.signal?.removeEventListener("abort", cancel);
       if (this.attempt === controller) this.attempt = null;

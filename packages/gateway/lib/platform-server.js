@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { PlatformReleaseCatalog, PlatformReleaseError } from "./platform-release.js";
+import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformApi } from "./platform-api.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { LeasePermissionError, PlatformHttpError } from "./platform-common.js";
@@ -48,8 +49,9 @@ function stop(server) {
 }
 export async function startPlatform(options) {
     if (!originCheck(options.origin))
-        throw new TypeError('platform origin must be a canonical Serve HTTPS origin');
+        throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
     const store = new PlatformStore(options);
+    const overlay = new PlatformOverlay(store, options.overlayCloud);
     const listeners = [];
     let releases;
     try {
@@ -60,14 +62,14 @@ export async function startPlatform(options) {
             releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey, { apkSignature: options.distribution.apkSignature });
             releases.recover();
         }
-        const api = new PlatformApi(store, auth, control, signing, releases);
+        const api = new PlatformApi(store, auth, control, signing, releases, overlay);
         const expectedHost = new URL(options.origin).host;
         const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: 10_000, requestTimeout: 35_000 };
         const listener = createServer(serverOptions, (req, res) => {
             safeHeaders(res);
             const path = req.url ?? '';
             void (async () => {
-                // Serve must preserve the configured Host. Forwarded headers are never authority.
+                // The reverse proxy must preserve the configured Host. Forwarded headers are never authority.
                 if (req.socket.remoteAddress !== '127.0.0.1' || header(req, 'host') !== expectedHost)
                     throw new PlatformHttpError('permission/denied');
                 if (releases && validDistributionPath(path) && await releases.handlePublic(req, res, path))
@@ -127,9 +129,11 @@ export async function startPlatform(options) {
             listeners.push(publicServer);
             distributionPort = await listen(publicServer, https.port, https.host);
         }
+        overlay.start();
         let closing;
         return { port, distributionPort, close() {
-                closing ??= Promise.all(listeners.map(stop)).then(() => {
+                closing ??= Promise.all(listeners.map(stop)).then(async () => {
+                    await overlay.close();
                     try {
                         releases?.close();
                     }

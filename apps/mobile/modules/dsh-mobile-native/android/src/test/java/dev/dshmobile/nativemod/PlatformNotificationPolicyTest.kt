@@ -80,7 +80,7 @@ object PlatformNotificationPolicyTest {
             ret: Set<String> = emptySet(),
         ) = PlatformHeadlessFence.ServiceStart(marker, fresh, incS, incF, actS, actF, ret)
 
-        ok("service unconfigured untagged keeps legacy", PlatformHeadlessFence.decideServiceStart(svc(marker = PlatformHeadlessFence.ConfigMarker.UNCONFIGURED, incS = null, incF = null, actS = null, actF = null)).outcome == PlatformHeadlessFence.Outcome.PROCEED); n++
+        ok("service unconfigured untagged fences", PlatformHeadlessFence.decideServiceStart(svc(marker = PlatformHeadlessFence.ConfigMarker.UNCONFIGURED, incS = null, incF = null, actS = null, actF = null)).reason == "unconfigured"); n++
         ok("service configured untagged fences", PlatformHeadlessFence.decideServiceStart(svc(incS = null, incF = null)).reason == "untagged-when-configured"); n++
         ok("service configured tagged fresh current proceeds", PlatformHeadlessFence.decideServiceStart(svc()).reason == "current"); n++
         ok("service configured tagged not-fresh fences stale-boot", PlatformHeadlessFence.decideServiceStart(svc(fresh = false)).reason == "stale-boot"); n++
@@ -92,7 +92,7 @@ object PlatformNotificationPolicyTest {
 
         // ---- notification capability gate (show / receive / drain) ----
         // show(marker, hasActiveScope, hasActiveFence, bindingFresh, inputHasScope, inputMatchesActive)
-        ok("show legacy unconfigured allowed", PlatformHeadlessFence.decideShow(G.UNCONFIGURED, false, false, false, false, false).reason == "legacy"); n++
+        ok("show unconfigured fenced", PlatformHeadlessFence.decideShow(G.UNCONFIGURED, false, false, false, false, false).reason == "unconfigured"); n++
         ok("show current configured+bound+fresh allowed", PlatformHeadlessFence.decideShow(G.CONFIGURED, true, true, true, true, true).reason == "current"); n++
         ok("show configured untagged input fences", PlatformHeadlessFence.decideShow(G.CONFIGURED, true, true, true, false, false).reason == "untagged-when-configured"); n++
         ok("show configured inbound scope but no active binding fences", PlatformHeadlessFence.decideShow(G.CONFIGURED, false, false, false, true, false).reason == "configured-no-scope"); n++
@@ -105,7 +105,7 @@ object PlatformNotificationPolicyTest {
         ok("receive stale scope A->B drops", PlatformHeadlessFence.decideReceive(G.CONFIGURED, true, true, true, true, true, policyAllows = false).reason == "policy"); n++
         ok("receive current configured allowed", PlatformHeadlessFence.decideReceive(G.CONFIGURED, true, true, true, true, true, policyAllows = true).reason == "current"); n++
         ok("receive configured no-active-scope drops (marker check)", PlatformHeadlessFence.decideReceive(G.CONFIGURED, false, false, false, true, true, false).reason == "configured-no-scope"); n++
-        ok("receive legacy no-active-scope keeps token path", PlatformHeadlessFence.decideReceive(G.UNCONFIGURED, false, false, false, false, true, false).reason == "legacy"); n++
+        ok("receive legacy no-active-scope fenced", PlatformHeadlessFence.decideReceive(G.UNCONFIGURED, false, false, false, false, true, false).reason == "unconfigured"); n++
         ok("receive untagged-when-configured drops", PlatformHeadlessFence.decideReceive(G.CONFIGURED, true, true, true, false, true, false).reason == "untagged-when-configured"); n++
         ok("receive cross-boot drops stale-boot", PlatformHeadlessFence.decideReceive(G.CONFIGURED, true, true, true, true, false, true).reason == "stale-boot"); n++
         ok("receive future marker drops", PlatformHeadlessFence.decideReceive(G.FUTURE, true, true, true, true, true, true).reason == "future-schema"); n++
@@ -113,7 +113,7 @@ object PlatformNotificationPolicyTest {
         ok("drain current configured allowed", PlatformHeadlessFence.decideFeedDrained(G.CONFIGURED, false, true, true, true, true, true, true).reason == "current"); n++
         ok("drain A->B action dropped after scope change (policy)", PlatformHeadlessFence.decideFeedDrained(G.CONFIGURED, false, true, true, true, true, true, false).reason == "policy"); n++
         ok("drain configured no-active-scope purges queued old action", PlatformHeadlessFence.decideFeedDrained(G.CONFIGURED, false, false, false, false, true, true, false).reason == "configured-no-scope"); n++
-        ok("drain legacy unconfigured allowed", PlatformHeadlessFence.decideFeedDrained(G.UNCONFIGURED, false, false, false, false, false, true, false).reason == "legacy"); n++
+        ok("drain unconfigured fenced", PlatformHeadlessFence.decideFeedDrained(G.UNCONFIGURED, false, false, false, false, false, true, false).reason == "unconfigured"); n++
         ok("drain cross-boot token dropped", PlatformHeadlessFence.decideFeedDrained(G.CONFIGURED, false, true, true, true, true, false, true).reason == "stale-boot"); n++
         ok("drain lifecycle event always allowed", PlatformHeadlessFence.decideFeedDrained(G.CONFIGURED, true, false, false, false, false, false, false).reason == "lifecycle"); n++
         ok("drain future marker drops", PlatformHeadlessFence.decideFeedDrained(G.FUTURE, false, true, true, true, true, true, true).reason == "future-schema"); n++

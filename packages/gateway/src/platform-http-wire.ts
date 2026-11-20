@@ -23,7 +23,7 @@ export const positiveCheck = (v: unknown): v is number => platformInteger(v) && 
 export const integerCheck = (v: unknown): v is number => platformInteger(v);
 export const literal = <T extends string>(value: T) => (v: unknown): v is T => v === value;
 export const roleCheck = (v: unknown): v is 'admin' | 'user' => v === 'admin' || v === 'user';
-export const originCheck = (v: string) => /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ts\.net$/.test(v);
+export { isPublicPlatformOrigin as originCheck } from '@dsh-mobile/protocol';
 
 export function exact<T>(value: unknown, checks: { [K in keyof T]: (v: unknown) => v is T[K] }): T {
   requirePlatform(platformExact(value, checks));

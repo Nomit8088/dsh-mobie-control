@@ -78,7 +78,9 @@ export type ConsoleDelivery = Pick<ControlDelivery, 'kind' | 'operationId' | 'de
   provisionalAck: ControlAck | null;
   state: 'pending' | 'unverified' | 'unknown' | 'applied' | 'blocked' | 'failed';
 };
-export type ConsolePhone = PhoneRegistration & { revision: number; lastAppActivityAt: number | null };
+import { overlayView, queueOverlayRevocation, type OverlayView } from './platform-overlay.ts';
+
+export type ConsolePhone = PhoneRegistration & OverlayView & { revision: number; lastAppActivityAt: number | null };
 export type ConsoleHostAccess = {
   members: { accountId: string; desired: PlatformStatus; applied: PlatformStatus | null; current: boolean }[];
   grants: { accountId: string; registrationId: string; desired: PlatformStatus; applied: PlatformStatus | null; current: boolean }[];
@@ -275,6 +277,12 @@ export class PlatformControl {
     return { publicKey: host.publicKey, keyFingerprint: host.hostKeyFingerprint };
   }
 
+  overlayPhone(accountId: string, registrationId: string): PhoneRegistration | null {
+    const row = this.phoneRow(registrationId);
+    const phone = row && this.readPhone(row);
+    return phone?.accountId === accountId ? phone : null;
+  }
+
   phoneKey(accountId: string, registrationId: string): { publicKey: string; keyFingerprint: string; deviceId: string } | null {
     const row = this.phoneRow(registrationId);
     if (!row) return null;
@@ -300,12 +308,15 @@ export class PlatformControl {
     return this.instanceRows(accountId, admin).map(row => row.host);
   }
 
-  registrations(accountId: string, admin = false): (PhoneRegistration & { revision: number })[] {
+  registrations(accountId: string, admin = false): (PhoneRegistration & OverlayView & { revision: number })[] {
     this.activeAccount(accountId);
     if (admin) this.admin(accountId);
     const rows = admin ? this.all<PhoneRow>('SELECT entity,revision FROM platform_control_phones ORDER BY registration_id')
       : this.all<PhoneRow>('SELECT entity,revision FROM platform_control_phones WHERE account_id=? ORDER BY registration_id', accountId);
-    return rows.map(row => ({ ...this.readPhone(row), revision: row.revision }));
+    return rows.map(row => {
+      const phone = this.readPhone(row);
+      return { ...phone, revision: row.revision, ...overlayView(this.store, phone.registrationId) };
+    });
   }
 
   consolePhones(accountId: string, admin = false): ConsolePhone[] {
@@ -700,6 +711,7 @@ export class PlatformControl {
       requirePlatform(phone.status !== 'revoked' || operation.payload.status === 'revoked', 'permission/denied');
       phone.status = operation.payload.status;
     }
+    if (phone.status !== 'enabled' || phone.approval !== 'approved') queueOverlayRevocation(this.store, phone.registrationId, now);
     phone.registrationEpoch = increment(phone.registrationEpoch);
     phone.updatedAt = now;
     requirePlatform(parsePhoneRegistration(phone), 'authority/unavailable');
@@ -1003,6 +1015,11 @@ export class PlatformControl {
       requirePlatform(now === transactionNow, 'authority/unavailable');
       const account = this.account(accountId);
       requirePlatform(account, 'authority/unavailable');
+      if (account.status !== 'active') {
+        for (const phone of this.all<{ registration_id: string }>('SELECT registration_id FROM platform_control_phones WHERE account_id=?', accountId)) {
+          queueOverlayRevocation(this.store, phone.registration_id, now);
+        }
+      }
       const projection = account.status === 'active' ? { account: accountId } : { deniedAccount: accountId };
       for (const row of this.all<{ host_id: string }>(`SELECT host_id FROM platform_control_members WHERE account_id=? ORDER BY host_id`, accountId)) {
         this.queuePolicy(now, this.host(row.host_id), true, projection, parentOperationId);
