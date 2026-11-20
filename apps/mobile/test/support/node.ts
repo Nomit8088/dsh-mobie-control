@@ -34,8 +34,8 @@ import {
   type PinnedSocketHandlers,
   type PinnedTransport,
   type TlsInfo,
-} from "../contracts/transport.ts";
-import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
+} from "../../src/contracts/transport.ts";
+import type { DeviceCrypto, DeviceIdentity } from "../../src/contracts/crypto.ts";
 
 const PIN_FAILURE_CLOSE_CODE = 4013;
 const SOCKET_OPEN_TIMEOUT_MS = 15_000;

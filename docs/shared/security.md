@@ -21,7 +21,7 @@
 - 每台电脑的 bridge 数据目录有一个本地确认的实例 owner。配对码在签发时冻结 `accountId` 与 `policyRevision`；hello 和之后的发布都再核对绑定、设备、epoch、证书和这个账号。客户端或网络传来的账号声明没有授权效力。v1/v2 授权库不原位升级，必须备份后换新目录并重新配对。源码：[账号权威](../../packages/dsh-mobile-bridge/src/account-authority.ts)。
 - 设备长期配对不依赖 DSH 浏览器 owner cookie；内部 owner 客户端只用于 bridge 对接宿主事件。
 
-源码：[bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)、[配对](../../packages/dsh-mobile-bridge/src/pairing.ts)、[App 证书校验](../../apps/mobile/src/protocol/certificate.ts)。
+源码：[bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)、[配对](../../packages/dsh-mobile-bridge/src/pairing.ts)、`App 证书校验`。
 
 ## App 内嵌网络原型
 

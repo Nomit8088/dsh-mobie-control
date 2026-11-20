@@ -2,7 +2,7 @@
  * Pure byte helpers for attachment chunking (protocol §5.10.2).
  *
  * Free of Expo/React imports so `node --test` can exercise the exact chunking
- * logic that `AppClient.uploadAttachment` feeds to the bridge.
+ * logic the platform business file upload path feeds to the bridge.
  */
 import { MAX_ATTACHMENT_CHUNK_BYTES } from "./limits.ts";
 

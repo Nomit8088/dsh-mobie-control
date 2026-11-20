@@ -46,8 +46,8 @@ import {
 } from "@dsh-mobile/protocol";
 
 import { PlatformTransportError } from "../src/contracts/platform-transport.ts";
-import { createNodePlatformTransport } from "../src/transport/platform-node.ts";
-import { createNodeDeviceCrypto } from "../src/transport/node.ts";
+import { createNodePlatformTransport } from "./support/platform-node.ts";
+import { createNodeDeviceCrypto } from "./support/node.ts";
 import { createPlatformAccountClient } from "../src/agent/platform-account.ts";
 import { platformEd25519Verify, platformSha256 } from "../src/agent/platform-verify.ts";
 import { platformLoginStorageKey } from "../src/contracts/platform-session.ts";

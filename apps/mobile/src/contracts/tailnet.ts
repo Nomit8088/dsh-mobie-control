@@ -11,13 +11,15 @@ export interface TailnetSnapshot {
   hostname?: string;
 }
 
+/**
+ * The managed App only starts the platform-issued node with a one-time auth key;
+ * interactive login and local credential deletion were part of the removed
+ * independent-bridge flow.
+ */
 export interface TailnetRuntime {
   status(): Promise<TailnetSnapshot>;
   start(): Promise<TailnetSnapshot>;
   startWithAuthKey(authKey: string, hostname: string): Promise<TailnetSnapshot>;
-  login(): Promise<TailnetSnapshot>;
-  /** Persist a manual pause without deleting either network credentials or bridge pairing. */
+  /** Release pooled connections without deleting the node state directory. */
   stop(): Promise<TailnetSnapshot>;
-  /** Remove local network credentials. Control-plane device removal remains separate. */
-  logout(): Promise<TailnetSnapshot>;
 }

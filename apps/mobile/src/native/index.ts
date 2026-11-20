@@ -326,9 +326,7 @@ export function createNativeTailnet(): TailnetRuntime {
     status: () => nativeModule.tailnetStatus(),
     start: () => nativeModule.tailnetStart(),
     startWithAuthKey: (authKey, hostname) => nativeModule.tailnetStartWithAuthKey(authKey, hostname),
-    login: () => nativeModule.tailnetLogin(),
     stop: () => nativeModule.tailnetStop(),
-    logout: () => nativeModule.tailnetLogout(),
   };
 }
 

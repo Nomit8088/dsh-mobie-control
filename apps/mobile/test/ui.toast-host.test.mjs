@@ -80,7 +80,7 @@ test("the toast-host scanner actually detects a violation (self-check)", () => {
     'import { useAppStore } from "../store/AppStoreProvider.tsx";',
     "export function FakeScreen() {",
     "  const showToast = useAppStore((state) => state.showToast);",
-    "  return <View onPress={() => showToast(\u{006}已授权\", \"success\")} />;",
+    '  return <View onPress={() => showToast("已授权", "success")} />;',
     "}",
   ].join("\n");
   assert.match(offender, /\bshowToast\(/, "the trigger probe must match a real call site");
@@ -105,10 +105,13 @@ test("the toast-host scanner actually detects a violation (self-check)", () => {
     /\bshowToast\(/.test(readFileSync(join(SCREENS_ROOT, name), "utf8")),
   );
   assert.ok(
-    directToastScreens.length >= 2,
-    `expected at least the chat/home screens to toast directly, saw ${directToastScreens.join(", ") || "none"}`,
+    directToastScreens.length >= 1,
+    `expected at least the device-control screen to toast directly, saw ${directToastScreens.join(", ") || "none"}`,
   );
+  // The settings card no longer owns toasts: it only navigates to the managed
+  // device-control screen, which owns its own chrome and host.
   const card = readFileSync(join(MOBILE_ROOT, "src", "ui", "codex", "DeviceToolsCard.tsx"), "utf8");
-  assert.match(card, /\bshowToast\(/, "the delegating card must still toast (that is why its screen needs a host)");
-  assert.doesNotMatch(card, /<ToastHost\b/, "the card must not own a host — the screen does");
+  assert.match(card, /navigate\(\{ name: "device_control" \}\)/, "the settings card must lead to the permission center");
+  assert.doesNotMatch(card, /\bshowToast\(/, "the card should delegate messaging to the permission center");
+  assert.doesNotMatch(card, /<ToastHost\b/, "the card must not own a host");
 });

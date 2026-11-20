@@ -28,7 +28,7 @@ import {
   type PlatformApiResponse,
   type PlatformApiTransport,
   type PlatformTransportGeneration,
-} from "../contracts/platform-transport.ts";
+} from "../../src/contracts/platform-transport.ts";
 
 export interface NodePlatformTransportOptions {
   /** The single configured Serve origin. Must be https (or loopback http in tests). */

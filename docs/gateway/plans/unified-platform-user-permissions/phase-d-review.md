@@ -107,7 +107,7 @@ A 提交 `op1` r1→r2，再提交 `op2` r2→r3。精确重试 `op1` 在普通 
 
 ### D-11 · P1 · 原生冷启动平台通知动作未接入业务
 
-平台通知生成 `actionIds: []`，原生可打开 App 外壳。实际 inbox drain 对带 scope/fence 动作 ACK 后返回，Headless 只保活，`runAction` 仅在 JS 回归被人工调用。当前 App 开发指南准确描述 shell-only，D 实施证据称冷启已核验 scope 后分派与实际路径不一致。通过标准为先验仍授权的 B 冷启系统点击并在重新取权后导航至 S，或按冻结产品契约明确收窄为仅外壳。若保留快捷答复要求，在系统已锁屏/杀进程场景核对原 ID 和当前 ACL 的 Bridge 请求。对已撤 B/S、换号及重启旧 PendingIntent 验证无导航、无内容、无业务副作用，其他收件人和 S2 继续，重新授权后旧动作不能复活。见[通知构造](../../../../apps/mobile/src/store/platform-business.ts#L350)、[inbox drain](../../../../apps/mobile/src/native/notification-runtime.ts#L372)、[App Headless 入口](../../../../apps/mobile/index.ts#L11)、[App 指南](../../../app/development.md#L71)。
+平台通知生成 `actionIds: []`，原生可打开 App 外壳。实际 inbox drain 对带 scope/fence 动作 ACK 后返回，Headless 只保活，`runAction` 仅在 JS 回归被人工调用。当前 App 开发指南准确描述 shell-only，D 实施证据称冷启已核验 scope 后分派与实际路径不一致。通过标准为先验仍授权的 B 冷启系统点击并在重新取权后导航至 S，或按冻结产品契约明确收窄为仅外壳。若保留快捷答复要求，在系统已锁屏/杀进程场景核对原 ID 和当前 ACL 的 Bridge 请求。对已撤 B/S、换号及重启旧 PendingIntent 验证无导航、无内容、无业务副作用，其他收件人和 S2 继续，重新授权后旧动作不能复活。见[通知构造](../../../../apps/mobile/src/store/platform-business.ts#L350)、`inbox drain`、[App Headless 入口](../../../../apps/mobile/index.ts#L11)、[App 指南](../../../app/development.md#L71)。
 
 ### D-12 · P2 · 普通平台 App 面板的会话操作和文件消费范围不足
 
@@ -225,7 +225,7 @@ A05-01～12 均未达到真实关闭标准。固定 owner 只用于经显式合�
 | D-09 | 支持作用域查询的宿主先接收授权会话 ID 过滤条件，再裁剪搜索页。续页绑定主体、查询、归档过滤及授权投影，发布前重查。夹具把未授权匹配放在全局窗口前端，核对授权命中、顺序、续页、串用及撤销。无此查询能力的宿主对共享连接不公布搜索能力。见[发布测试](../../../../packages/dsh-mobile-bridge/test/phase-d-publication.test.mjs)。 |
 | D-10（Bridge） | 相同收件人的回放窗口保留到断线之后，重新订阅时按当前授权代次投影。覆盖 B/S 撤销与重新共享、B 的其他会话仍可回放，以及其他收件人的游标拒绝。明确取消订阅关闭回放窗口。见[发布测试](../../../../packages/dsh-mobile-bridge/test/phase-d-publication.test.mjs)。 |
 | D-10（App） | 普通业务面板消费审批、问题和关闭事件。回归覆盖推送与 pending 刷新交错、答案使用原业务 ID、撤销后旧卡片拒绝，以及同一登录且同一 scope 的静默重放。见[业务 store 回归](../../../../apps/mobile/test/platform-business-store.test.mjs)。 |
-| D-11 | 正常点击经原生一次性 inbox 和 JS drain，重新获取当前同一 scope 的连接。共享会话必须仍可见且 ACL 修订与记录一致才导航。覆盖换号、过期、同进程旧代和撤销后重新共享。快捷审批和答复仍在 App 内发起，Android 系统真实冷启动待验证。见[通知运行时回归](../../../../apps/mobile/test/notifications.runtime.test.mjs)和[App 开发指南](../../../app/development.md)。 |
+| D-11 | 正常点击经原生一次性 inbox 和 JS drain，重新获取当前同一 scope 的连接。共享会话必须仍可见且 ACL 修订与记录一致才导航。覆盖换号、过期、同进程旧代和撤销后重新共享。快捷审批和答复仍在 App 内发起，Android 系统真实冷启动待验证。见`通知运行时回归`和[App 开发指南](../../../app/development.md)。 |
 | D-12 | 普通会话面板启用 follow、完整交付物下载、PDF 预览和可访问的提交中反馈。文件版本固定，多窗口读取或目录选择期间失权即清除面板内容；落盘前确认仍是同一份当前文件。Android 保存、预览与前后台交互待授权设备复验。见[会话面板](../../../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)和[业务 store 回归](../../../../apps/mobile/test/platform-business-store.test.mjs)。 |
 | D-13 | A/B 共用一个 `bop_` ID 发相同文本，两个 actor 各一次宿主调用、实际 `requestId` 不同且与各自持久记录对应。同 actor 同参复用，异参冲突。见[分派测试](../../../../packages/dsh-mobile-bridge/test/phase-d-dispatcher.test.mjs)。 |
 | 安装态 provider | 已安装 DSH `0.2.2-rc.1` 在临时根正常 create/flush/close 并推进物理观察修订，未开启实例不会加载业务权威或授予访问。实际 provider 与合作写者测试合计 5/5；固定 owner 与共享采用各自的隔离验证。见[provider 测试](../../../../packages/dsh-mobile-bridge/test/platform-provider.test.mjs)和[合作写者测试](../../../../packages/dsh-mobile-bridge/test/platform-writer-registry.test.mjs)。

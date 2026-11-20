@@ -19,7 +19,6 @@
     "test:gateway": "node --test packages/gateway/test/*.test.mjs",
     "test:release": "node --test tools/release/*.test.mjs",
     "typecheck:mobile": "pnpm --filter @dsh-mobile/mobile typecheck",
-    "e2e:mobile": "node tools/mobile-e2e/run.mjs",
     "release:list": "node tools/release/module-release.mjs list",
     "release:check": "node tools/release/module-release.mjs check",
     "release:version": "node tools/release/module-release.mjs version",

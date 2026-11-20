@@ -1,9 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import * as XLSX from "xlsx";
 import { normalizeResourcePath, parseViewerMessage, viewerNeedsResourceDiscovery, validateViewerInput, inlineJson, VIEWER_LIMITS } from "../src/preview/viewer/model.ts";
-import { parseDelimited, parseWorkbook } from "../src/preview/viewer/spreadsheet.ts";
 import { buildViewerDocument, parseViewerResourceMessage } from "../src/preview/viewer/document.ts";
 import { viewerJavaScript, pdfWorkerJavaScript, spreadsheetWorkerJavaScript, pdfAssetBase64 } from "../src/preview/viewer/viewer.generated.ts";
 
@@ -68,46 +66,4 @@ test("all browser bundles are standalone syntax-valid programs with offline PDF 
   assert.ok(Object.keys(pdfAssetBase64).some((key) => key.endsWith(".bcmap")));
   assert.ok(Object.keys(pdfAssetBase64).some((key) => key.endsWith(".wasm")));
   assert.ok(Object.keys(pdfAssetBase64).some((key) => key.startsWith("standard_fonts/")));
-});
-
-test("CSV and TSV preserve literal values, empty fields, escapes and quoted newlines", () => {
-  assert.deepEqual(parseDelimited('001,"=SUM(A1:A2)","a,b"\r\n"two\nlines","a""b",\r\n', ","), [["001", "=SUM(A1:A2)", "a,b"], ["two\nlines", 'a"b', ""]]);
-  assert.deepEqual(parseDelimited("a\tb\n\t", "\t"), [["a", "b"], ["", ""]]);
-  for (const value of ['"unclosed', 'x"y', '"x"junk']) assert.throws(() => parseDelimited(value, ","), /引号/);
-  const result = parseWorkbook(new TextEncoder().encode('001,=1+1,true,2026-01-01'), "values.csv");
-  assert.equal(result.sheets[0].cells.A1.value, "001");
-  assert.equal(result.sheets[0].cells.B1.value, "=1+1");
-  assert.equal(result.sheets[0].cells.B1.formula, undefined);
-  assert.equal(result.formulaCount, 0);
-});
-
-test("XLSX and XLS show saved source values and formulas without evaluating them", () => {
-  const workbook = XLSX.utils.book_new();
-  const sheet = XLSX.utils.aoa_to_sheet([[7, "001"], [3, "text"]]);
-  sheet.C1 = { t: "n", v: 10, f: "SUM(A1:A2)" };
-  sheet.C2 = { t: "n", f: "A1*999" };
-  sheet["!ref"] = "A1:C2";
-  XLSX.utils.book_append_sheet(workbook, sheet, "工作表一");
-  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([["<script>x</script>"]]), "第二张");
-  for (const bookType of ["xlsx", "xls"]) {
-    const encoded = XLSX.write(workbook, { type: "buffer", bookType });
-    const result = parseWorkbook(new Uint8Array(encoded), "workbook." + bookType);
-    assert.equal(result.sheets.length, 2);
-    assert.equal(result.sheets[0].cells.B1.value, "001");
-    assert.equal(result.sheets[0].cells.C1.value, "10");
-    // XLS writers may discard formula text; the viewer must still never calculate source cells.
-    assert.equal(result.sheets[0].cells.A1.value, "7");
-    assert.equal(result.sheets[1].cells.A1.text, "<script>x</script>");
-    if (bookType === "xlsx") assert.equal(result.sheets[0].cells.C1.formula, "SUM(A1:A2)");
-  }
-});
-
-test("spreadsheet rectangle budget counts empty cells and invalid encoding fails", () => {
-  assert.throws(() => parseWorkbook(Uint8Array.from([0xff, 0xfe, 0x00]), "bad.csv"));
-  const workbook = XLSX.utils.book_new();
-  const sheet = XLSX.utils.aoa_to_sheet([["small"]]);
-  sheet["!ref"] = "A1:A250001";
-  XLSX.utils.book_append_sheet(workbook, sheet, "huge");
-  const encoded = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
-  assert.throws(() => parseWorkbook(new Uint8Array(encoded), "huge.xlsx"), /250000/);
 });

@@ -17,7 +17,7 @@ pnpm test:protocol
 
 [构建配置](../../packages/dsh-mobile-bridge/tsconfig.build.json)输出 `packages/dsh-mobile-bridge/lib`，同时生成类型声明并改写相对 `.ts` 导入。插件发行文件还包含 [client/index.js](../../packages/dsh-mobile-bridge/client/index.js) 和 [cordis.patch.yml](../../packages/dsh-mobile-bridge/cordis.patch.yml)。协议包导出编译产物，必须先构建；检查通过后也要重建 bridge，实际使用时在维护窗口重启使用该插件的 DSH；本轮未重启当前宿主。
 
-已有真实进程探针命令是 `pnpm probe:bridge`，App 联调入口为 `pnpm e2e:mobile`；二者须显式指定 `--tailnet-host <本机tailnetIP>` 或 `CETUS_TAILNET_HOST`，不再默认 loopback。这些命令会启动隔离 DSH/bridge 并产生测试会话，应在需要真实联调时使用；普通模块测试使用上面的单元/协议命令。根 `pnpm typecheck` 覆盖各后端包与工具，不覆盖手机 App。
+已有真实进程探针命令是 `pnpm probe:bridge`，须显式指定 `--tailnet-host <本机tailnetIP>` 或 `CETUS_TAILNET_HOST`，不默认 loopback。该命令会启动隔离 DSH/bridge 并产生测试会话，应在需要真实联调时使用；普通模块测试使用上面的单元/协议命令。App 旧独立 bridge 客户端与对应的 `tools/mobile-e2e` 场景矩阵已于 2026-11-20 删除，托管版 App 使用 `apps/mobile/test` 与真机现场验收，不再有 Node 侧 Headless 联调入口。根 `pnpm typecheck` 覆盖各后端包与工具，不覆盖手机 App。
 
 ## 安装与页面
 

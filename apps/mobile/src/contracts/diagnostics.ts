@@ -1,5 +1,14 @@
 /** Local diagnostic data. No store/native result is ever serialized wholesale. */
-import type { ConnectionDiagnostics } from "./host.ts";
+
+/** Observed facts for the current business connection; absent measurements stay unknown. */
+export interface ConnectionDiagnostics {
+  transport?: "tailnet";
+  /** Local dial start through authenticated hello. */
+  connectDurationMs?: number;
+  /** Application heartbeat round trip; includes peer scheduling, not a network-only ping. */
+  roundTripMs?: number;
+}
+
 export const DIAGNOSTIC_SCHEMA_VERSION = 2 as const;
 export const DIAGNOSTIC_TRANSPORTS = ["tailnet"] as const;
 export const DIAGNOSTIC_MAX_BYTES = 128 * 1024;

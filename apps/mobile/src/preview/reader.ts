@@ -21,7 +21,7 @@ export interface DeliverableRef {
   index: number;
 }
 
-/** Minimal host API the reader needs (bound to AppClient.fileStat/fileRead). */
+/** Minimal host API the reader needs (bound to the platform business file APIs). */
 export interface DeliverableFileApi {
   stat(args: { sessionId: string; target: { seq: number; index: number }; expectedVersion?: string }): Promise<FileStatValue>;
   read(args: {

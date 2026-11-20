@@ -1,17 +1,12 @@
 /** Phone UI/transport integration. Only bootstrap receives this administrative surface. */
 import { sha256 } from "@noble/hashes/sha2.js";
-import { type DeviceControlMethod, type DeviceControlEventFrame } from "@dsh-mobile/protocol";
 import type { DshMobileNativeApi, NativeControlDocument, NativeDeviceSystemPermission } from "../../modules/dsh-mobile-native/index.ts";
 import type { DeviceControlApi, DeviceControlResource, DeviceControlRequest, DeviceControlSnapshot } from "../contracts/device-control.ts";
-import type { DeviceControlRuntime } from "../contracts/control-runtime.ts";
-import type { HostStore, HostBinding } from "../contracts/host.ts";
-import type { AppClient } from "../contracts/client.ts";
 import { ControlError, projectControlEvent, type ControlService, type ControlResource, type ControlPermissionRequest, type ControlSnapshot, type ControlAction } from "../device/control-service.ts";
 import type { DeviceKernel } from "../device/executor.ts";
 
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "expired"]);
 const iso = (n: number) => new Date(n).toISOString();
-export const hostControlSourceId = (host: Pick<HostBinding, "hostId" | "bindingId">) => "host:" + host.hostId + ":" + host.bindingId;
 const resourceId = (identity: unknown) => "resource:" + [...sha256(new TextEncoder().encode(JSON.stringify(identity)))].map((n) => n.toString(16).padStart(2, "0")).join("");
 function viewResource(r: ControlResource): DeviceControlResource {
   return { resourceId: r.resourceId, kind: r.kind, displayName: r.displayName, systemActions: [...r.systemActions],
@@ -21,21 +16,25 @@ function documentResource(picked: NativeControlDocument): ControlResource {
   return { resourceId: resourceId(["document", picked.provider, picked.documentId, picked.userId]), kind: "file", displayName: picked.displayName,
     userId: picked.userId, selection: picked.selection, ...(picked.mimeType ? { mimeType: picked.mimeType } : {}), locator: { uri: picked.uri, provider: picked.provider, documentId: picked.documentId }, systemActions: picked.systemActions as ControlAction[] };
 }
+
+/**
+ * Managed-mode projection of the phone device-control service.
+ *
+ * The only task source is the on-device assistant: the platform business flow
+ * never dispatches device work to the phone, so there is no paired-host
+ * registration and no incoming control runtime any more.
+ */
 export async function createControlAdministration(options: {
-  service: ControlService; native: DshMobileNativeApi; hostStore: HostStore; client: AppClient;
+  service: ControlService; native: DshMobileNativeApi;
   platform: DeviceKernel; migrationPending(): Promise<boolean>;
   migrationDirectories?(): Promise<Array<{ displayName: string; mode: "ro" | "rw"; available: boolean }>>;
-}): Promise<{ api: DeviceControlApi; runtime: DeviceControlRuntime }> {
-  const { service, native, client } = options;
+}): Promise<{ api: DeviceControlApi }> {
+  const { service, native } = options;
   const listeners = new Set<() => void>();
   const emit = () => { for (const listener of listeners) { try { listener(); } catch { /* UI listeners do not own execution. */ } } };
   service.subscribe(emit);
-  const destination = (sourceId: string) => sourceId === "local:assistant" ? "本机所选模型服务；图片与必要文件内容会发送到该服务" : "此已配对电脑及其当前所选模型服务；电脑附件可能随会话保留";
-  async function registerSources() {
-    await service.registerSource({ sourceId: "local:assistant", kind: "local", displayName: "本机助手" });
-    for (const host of await options.hostStore.list()) await service.registerSource({ sourceId: hostControlSourceId(host), kind: "host", displayName: host.hostName });
-  }
-  await registerSources();
+  const destination = () => "本机所选模型服务；图片与必要文件内容会发送到该服务";
+  await service.registerSource({ sourceId: "local:assistant", kind: "local", displayName: "本机助手" });
   await service.registerResource({ resourceId: "resource:media", kind: "media", displayName: "相册元数据", systemActions: ["read"] });
   await service.registerResource({ resourceId: "resource:calendar", kind: "calendar", displayName: "日历", systemActions: ["read"] });
   const capabilities = await native.deviceControlCapabilities();
@@ -49,7 +48,7 @@ export async function createControlAdministration(options: {
       targetSummary: original, originalTargetSummary: original, actions: [...request.actions], state: request.state, deadlineAt: iso(request.deadlineAt), selectionRevision: request.selectionRevision,
       ...(resolved ? { resolvedResource: viewResource(resolved) } : {}), needsSelection: !resolved,
       selectionKind: request.target.kind === "intent" ? request.target.intent.kind : resolved?.kind === "app" ? "app" : resolved?.kind === "directory" ? "directory" : "file",
-      selectionChanged: request.selectionChanged, ...(request.reason?.startsWith("selection_accepted:") ? { replacesRequestId: request.reason.slice("selection_accepted:".length) } : {}), dataDestination: destination(request.sourceId) };
+      selectionChanged: request.selectionChanged, ...(request.reason?.startsWith("selection_accepted:") ? { replacesRequestId: request.reason.slice("selection_accepted:".length) } : {}), dataDestination: destination() };
   };
   const systemPermissions = async (tools: Array<{ id: string; state: string }>): Promise<NativeDeviceSystemPermission[]> => {
     if (typeof native.deviceSystemPermissionStates === "function") return native.deviceSystemPermissionStates();
@@ -71,8 +70,7 @@ export async function createControlAdministration(options: {
   };
   const api: DeviceControlApi = {
     async snapshot() {
-      await registerSources();
-      const [s, caps, tools, hosts, migrationPending] = await Promise.all([service.snapshot(), native.deviceControlCapabilities(), options.platform.toolStates(), options.hostStore.list(), options.migrationPending()]);
+      const [s, caps, tools, migrationPending] = await Promise.all([service.snapshot(), native.deviceControlCapabilities(), options.platform.toolStates(), options.migrationPending()]);
       const localPolicy = s.sources.find((r) => r.sourceId === "local:assistant");
       const anyGrant = (kind: string) => s.grants.some((g) => s.resources.find((r) => r.resourceId === g.resourceId)?.kind === kind);
       const permissions = await systemPermissions(tools);
@@ -88,8 +86,8 @@ export async function createControlAdministration(options: {
           { id: "media", label: "相册", status: mediaPermission.status === "unknown" ? "unknown" : mediaPermission.status === "partial" ? "partial" : available("media", mediaPermission.status === "granted"), systemPermission: mediaPermission, canRequestSystemPermission: true },
           { id: "calendar", label: "日历", status: calendarPermission.status === "unknown" ? "unknown" : available("calendar", calendarPermission.status === "granted"), systemPermission: calendarPermission, canRequestSystemPermission: true },
         ],
-        sources: s.sources.map((source) => { const host = hosts.find((h) => hostControlSourceId(h) === source.sourceId); return { sourceId: source.sourceId, kind: source.kind, displayName: source.displayName ?? host?.hostName ?? (source.kind === "local" ? "本机助手" : "已配对电脑"), enabled: source.enabled,
-          online: source.kind === "local" ? Boolean(localPolicy) : client.phase.kind === "ready" && client.currentHost !== null && hostControlSourceId(client.currentHost) === source.sourceId, dataDestination: destination(source.sourceId) }; }),
+        sources: s.sources.map((source) => ({ sourceId: source.sourceId, kind: source.kind, displayName: source.displayName ?? (source.kind === "local" ? "本机助手" : "手机来源"), enabled: source.enabled,
+          online: source.kind === "local" ? Boolean(localPolicy) : false, dataDestination: destination() })),
         resources: s.resources.map(viewResource), grants: s.grants.map((g) => ({ ...g })),
         tasks: s.tasks.filter((t) => !TERMINAL.has(t.state)).map((t) => ({ taskId: t.taskId, sourceId: t.sourceId, summary: "手机任务 " + t.taskId, state: t.state, generation: t.generation, controlsUi: s.lease?.taskId === t.taskId })),
         requests: s.requests.map((r) => requestView(r, s)),
@@ -164,24 +162,5 @@ export async function createControlAdministration(options: {
     },
     async decideRequest(input) { const result = await service.decideRequest(input); emit(); return { state: result.state }; },
   };
-  const runtime: DeviceControlRuntime = {
-    async connect(identity) {
-      const hosts = await options.hostStore.list();
-      const host = hosts.find((h) => h.hostId === identity.hostId && h.bindingId === identity.bindingId);
-      if (!host || identity.sourceId !== hostControlSourceId(host)) throw new ControlError("device/identity-invalid", "配对来源已失效");
-      await service.registerSource({ sourceId: identity.sourceId, kind: "host", displayName: host.hostName });
-      const caller = await service.connectSource({ sourceId: identity.sourceId, kind: "host", connectionId: identity.connectionId, authLeaseExpiresAt: identity.authLeaseExpiresAt });
-      return {
-        async rpc(method: DeviceControlMethod, args: Record<string, unknown>) {
-          if (method === "device/control/open" && (args.deviceId !== identity.deviceId || (args.owner as { hostBootId?: string } | undefined)?.hostBootId !== identity.hostBootId)) throw new ControlError("device/identity-invalid", "任务设备或宿主代次不符");
-          return service.rpc(caller, method, args);
-        },
-        subscribe(listener: (event: DeviceControlEventFrame) => void) {
-          return service.subscribe((event) => { if (event.sourceId !== identity.sourceId || event.connectionId !== identity.connectionId) return; const wire = projectControlEvent(event); if (wire) listener(wire); });
-        },
-        disconnect: () => service.disconnect(caller),
-      };
-    },
-  };
-  return { api, runtime };
+  return { api };
 }

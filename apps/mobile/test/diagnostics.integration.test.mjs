@@ -1,113 +1,125 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAppDiagnostics, observeDiagnosticClient } from '../src/native/diagnostics-integration.ts';
+import { createAppDiagnostics } from '../src/native/diagnostics-integration.ts';
 
-async function harness() {
-  let primary, controlEvent;
+const secret = 'sensitive-platform-token-13800138000';
+
+function harness(overrides = {}) {
+  let controlEvent;
   let unsubscribed = 0;
-  const secret = 'sensitive-host-token-13800138000';
-  const client = { phase: { kind: 'ready', generation: 3, hostBootId: secret } };
-  const system = { apiLevel: 35, buildVersionCode: 8, token: secret };
   const control = {
-    async snapshot() { return { sources: [{ sourceId: secret }], tasks: [{ state: 'ready', taskId: secret }], requests: [{ state: 'pending', target: secret }], resources: [{ text: secret }], operations: [{ result: { observation: { nodes: [{ text: secret }] } } }] }; },
+    async snapshot() {
+      return {
+        sources: [{ sourceId: secret }],
+        tasks: [{ state: 'ready', taskId: secret }, { state: 'succeeded', taskId: secret }],
+        requests: [{ state: 'pending', target: secret }, { state: 'approved', target: secret }],
+        resources: [{ text: secret }],
+        operations: [{ result: { observation: { nodes: [{ text: secret }] } } }],
+      };
+    },
     subscribe(callback) { controlEvent = callback; return () => { unsubscribed++; }; },
   };
-  const notifications = {
-    snapshot() { return { supported: true, permissionGranted: true, backgroundRunning: false,
-      hosts: [{ hostId: secret, hostName: secret, messages: true, background: false, connected: true, suspended: false }],
-      channels: { [secret]: true }, error: secret }; },
-    subscribe() { return () => { unsubscribed++; }; },
-  };
-  const runtime = createAppDiagnostics({ client, control, notifications, appVersion: '0.5.3',
-    hostStore: { list: async () => [{ hostId: secret, certificate: secret }] },
-    native: { diagnosticsGetSystemFacts: async () => system },
-    subscribePrimary(callback) { primary = callback; return () => { unsubscribed++; }; },
+  const system = { apiLevel: 35, buildVersionCode: 8, networkAvailable: true, token: secret };
+  const runtime = createAppDiagnostics({
+    appVersion: '0.5.3',
+    appVersionCode: 12,
+    control,
+    native: { diagnosticsGetSystemFacts: async () => system, ...overrides.native },
   });
-  return { runtime, primary, controlEvent, client, system, secret, cleanupCount: () => unsubscribed };
+  return { runtime, get controlEvent() { return controlEvent; }, system, cleanupCount: () => unsubscribed };
 }
 
-test('primary and background connection diagnostic taps preserve callbacks and record sanitized snapshots', async () => {
-  const h = await harness();
+test('managed diagnostics project app/system/control facts and never fake a business connection', async () => {
+  const h = harness();
   try {
-    const primaryNetwork = { transport: 'tailnet', connectDurationMs: 300, roundTripMs: 25 };
-    h.client.connectionDiagnostics = { ...primaryNetwork, hostId: h.secret, url: h.secret };
-    Object.assign(h.system, { networkAvailable: true, networkBlocked: false, ssid: h.secret, ip: h.secret });
-    const primaryPayload = { ...primaryNetwork, hostId: h.secret, url: h.secret, closeReason: h.secret };
-    h.primary.onConnectionDiagnostic(primaryPayload);
-    const forwarded = [];
-    const background = observeDiagnosticClient({
-      onPhase() {}, onConnectionDiagnostic(value) { forwarded.push(value); },
-    }, h.runtime);
-    const backgroundNetwork = { transport: 'tailnet', connectDurationMs: 0, roundTripMs: 10 };
-    const backgroundPayload = { ...backgroundNetwork, bindingId: h.secret, address: h.secret };
-    background.onConnectionDiagnostic(backgroundPayload);
-    assert.deepEqual(forwarded, [backgroundPayload]);
-    assert.equal(forwarded[0], backgroundPayload, 'notification callback must receive the original event exactly once');
-    primaryPayload.roundTripMs = 999;
-    backgroundPayload.transport = 'tailnet';
     const preview = await h.runtime.collect();
     const bundle = JSON.parse(preview.json);
-    const networkEvents = bundle.events.filter(event => event.category === 'connection' && event.code === 'network');
-    assert.deepEqual(networkEvents.map(({ sequence, elapsedMs, ...event }) => event), [
-      { category: 'connection', code: 'network', scope: 'primary', ...primaryNetwork },
-      { category: 'connection', code: 'network', scope: 'background', ...backgroundNetwork },
-    ]);
-    assert.deepEqual(bundle.facts.connection, { phase: 'ready', generation: 3, pairedCount: 1, readyCount: 1, ...primaryNetwork });
-    assert.deepEqual(preview.summary.connection, bundle.facts.connection);
-    assert.deepEqual(preview.summary.network, { networkAvailable: true, networkBlocked: false });
-    assert.equal(preview.json.includes(h.secret), false);
-    assert.ok(Object.isFrozen(preview.summary.connection) && Object.isFrozen(preview.summary.network));
-    h.client.phase = { kind: 'reconnecting', attempt: 1, nextRetryInMs: 500, lastReason: h.secret };
-    Object.assign(h.system, { networkAvailable: false, networkBlocked: true });
-    const recovering = await h.runtime.collect();
-    assert.deepEqual(recovering.summary.connection, { phase: 'recovering', pairedCount: 1, readyCount: 1 });
-    assert.deepEqual(recovering.summary.network, { networkAvailable: false, networkBlocked: true });
-    assert.equal(preview.summary.connection.transport, 'tailnet', 'reviewed ready snapshot must not become live connection state');
-    assert.deepEqual(preview.summary.network, { networkAvailable: true, networkBlocked: false });
+    assert.deepEqual(bundle.facts.app, { version: '0.5.3', buildVersionCode: 12, platform: 'android' });
+    assert.deepEqual(bundle.facts.connection, {});
+    assert.deepEqual(bundle.facts.control, {
+      supported: true, sourceCount: 1, taskCount: 2, activeTaskCount: 1,
+      pendingRequestCount: 1, resourceCount: 1, operationCount: 1,
+    });
+    assert.deepEqual(preview.summary.connection, {});
+    assert.equal(preview.json.includes(secret), false, 'ids and raw payloads must never reach the bundle');
+    assert.equal(bundle.sources.system, 'available');
+    assert.equal(bundle.sources.control, 'available');
   } finally { h.runtime.dispose(); }
-  assert.equal(h.cleanupCount(), 3);
 });
 
-test('background connection tap sanitizes invalid optional data and works without an original callback', async () => {
-  const h = await harness();
+test('system facts stay optional and sanitized, and an absent native reader degrades the source', async () => {
+  const h = harness({ native: { diagnosticsGetSystemFacts: undefined } });
   try {
-    const background = observeDiagnosticClient({ onPhase() {} }, h.runtime);
-    assert.doesNotThrow(() => background.onConnectionDiagnostic({ transport: h.secret, fallbackReason: h.secret, connectDurationMs: -1, roundTripMs: Infinity, message: h.secret }));
     const bundle = JSON.parse((await h.runtime.collect()).json);
-    const network = bundle.events.filter(event => event.code === 'network');
-    assert.equal(network.length, 1);
-    const { sequence, elapsedMs, ...event } = network[0];
-    assert.deepEqual(event, { category: 'connection', code: 'network', scope: 'background' });
-    assert.equal(JSON.stringify(bundle).includes(h.secret), false);
+    assert.equal(bundle.sources.system, 'unavailable');
+    assert.equal(bundle.facts.system.apiLevel, undefined);
+    assert.equal(bundle.sources.control, 'available');
   } finally { h.runtime.dispose(); }
 });
 
-test('real diagnostics integration projects metadata only from primary/background/control sources', async () => {
-  const h = await harness();
+test('native system facts keep only whitelisted enum/boolean fields', async () => {
+  const h = harness({ native: { diagnosticsGetSystemFacts: async () => ({ apiLevel: 35, manufacturer: 'samsung', lowRamDevice: false, networkBlocked: true, hostId: secret, address: secret }) } });
   try {
-    h.primary.onPhase({ kind: 'fatal', message: h.secret, code: h.secret });
-    h.primary.onResyncRequired(h.secret, h.secret);
-    h.primary.onRpcDiagnostic({ outcome: 'failure', code: 'timeout', stage: 'queued', dispatchState: 'not_started', elapsedMs: 200, queued: 2, inFlight: 1, arguments: h.secret });
-    h.controlEvent({ kind: 'operation', state: 'dispatched', taskId: h.secret, sourceId: h.secret, generation: 4,
-      operation: { phase: 'dispatched', effect: 'unknown', verification: 'not_checked', error: { message: h.secret } } });
-    let forwarded = 0;
-    const background = observeDiagnosticClient({ onPhase() { forwarded++; }, onBye() { forwarded++; }, onRpcDiagnostic() { forwarded++; } }, h.runtime);
-    background.onPhase({ kind: 'reconnecting', lastReason: h.secret, attempt: 1, nextRetryInMs: 500 });
-    background.onBye({ code: 1006, reason: h.secret });
-    background.onRpcDiagnostic({ outcome: 'failure', code: 'queue_full', stage: 'admission', dispatchState: 'not_started', elapsedMs: 0, queued: 64, inFlight: 4 });
-    assert.equal(forwarded, 3);
-    const preview = await h.runtime.collect();
-    const bundle = JSON.parse(preview.json);
-    assert.ok(!preview.json.includes(h.secret));
-    assert.deepEqual(bundle.facts.connection, { phase: 'ready', generation: 3, pairedCount: 1, readyCount: 1 });
-    assert.equal(bundle.facts.control.operationCount, 1);
-    assert.equal(bundle.facts.notifications.enabledChannelCount, 1);
-    assert.ok(bundle.events.some(event => event.scope === 'background' && event.phase === 'recovering'));
-    assert.ok(bundle.events.some(event => event.category === 'rpc' && event.resultCode === 'timeout' && event.queueCount === 2));
-    assert.ok(bundle.events.some(event => event.category === 'control' && event.effect === 'unknown'));
-    assert.equal((await h.runtime.availability()).supported, false, 'old native builds cannot offer export');
+    const bundle = JSON.parse((await h.runtime.collect()).json);
+    assert.deepEqual(bundle.facts.system, { apiLevel: 35, manufacturer: 'samsung', lowRamDevice: false, networkBlocked: true });
+    assert.equal((await h.runtime.collect()).json.includes(secret), false);
   } finally { h.runtime.dispose(); }
-  assert.equal(h.cleanupCount(), 3);
+});
+
+test('control events are projected to flat enums and the lifecycle start is recorded', async () => {
+  const h = harness();
+  try {
+    h.controlEvent({ kind: 'operation', state: 'dispatched', taskId: secret, sourceId: secret, generation: 4,
+      operation: { phase: 'dispatched', effect: 'unknown', verification: 'not_checked', error: { message: secret } } });
+    h.controlEvent({ kind: 'phase', state: 'running', taskId: secret });
+    const bundle = JSON.parse((await h.runtime.collect()).json);
+    const lifecycle = bundle.events.filter(event => event.category === 'lifecycle');
+    assert.deepEqual(lifecycle.map(({ sequence, elapsedMs, ...event }) => event), [{ category: 'lifecycle', code: 'start' }]);
+    const control = bundle.events.filter(event => event.category === 'control');
+    assert.deepEqual(control.map(({ sequence, elapsedMs, ...event }) => event), [
+      { category: 'control', code: 'operation', phase: 'dispatched', effect: 'unknown', verification: 'not_checked', generation: 4 },
+      { category: 'control', code: 'phase', phase: 'running' },
+    ]);
+    assert.equal(JSON.stringify(bundle).includes(secret), false);
+  } finally { h.runtime.dispose(); }
+});
+
+test('dispose unsubscribes control exactly once and stays idempotent', async () => {
+  const h = harness();
   h.runtime.dispose();
-  assert.equal(h.cleanupCount(), 3, 'cleanup is idempotent');
+  assert.equal(h.cleanupCount(), 1);
+  h.runtime.dispose();
+  assert.equal(h.cleanupCount(), 1);
+});
+
+test('export availability requires a real native prepare/export bridge', async () => {
+  const bare = harness();
+  try {
+    assert.equal((await bare.runtime.availability()).supported, false);
+    const preview = await bare.runtime.collect();
+    assert.equal((await bare.runtime.export(preview)).status, 'unavailable');
+  } finally { bare.runtime.dispose(); }
+
+  let prepared = 0;
+  let exported = 0;
+  const bridged = harness({ native: { diagnosticsPrepare: async () => { prepared++; return { supported: true, schemaVersion: 2, maxBytes: 128 * 1024 }; }, diagnosticsExport: async (json) => { exported++; return { status: 'saved', bytes: json.length }; } } });
+  try {
+    assert.equal((await bridged.runtime.availability()).supported, true);
+    const preview = await bridged.runtime.collect();
+    assert.equal((await bridged.runtime.export(preview)).status, 'saved');
+    assert.equal(prepared, 2, 'availability and export each revalidate the native bridge');
+    assert.equal(exported, 1);
+  } finally { bridged.runtime.dispose(); }
+});
+
+test('an unrecognized event shape is dropped instead of polluting the bundle', async () => {
+  const h = harness();
+  try {
+    h.runtime.record({ category: 'connection', code: 'network', transport: 'carrier-pigeon', hostId: secret });
+    const bundle = JSON.parse((await h.runtime.collect()).json);
+    const network = bundle.events.filter(event => event.category === 'connection');
+    assert.equal(network.length, 1);
+    assert.equal(network[0].transport, undefined, 'unknown transport values must be dropped');
+    assert.equal(JSON.stringify(bundle).includes(secret), false);
+  } finally { h.runtime.dispose(); }
 });

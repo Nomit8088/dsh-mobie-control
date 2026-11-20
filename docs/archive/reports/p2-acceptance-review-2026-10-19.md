@@ -19,7 +19,7 @@
 - [协议包](../../../packages/mobile-protocol/src/index.ts)：mobile/v1 帧、方法、签名上下文、证书与二维码。
 - [Host bridge](../../../packages/dsh-mobile-bridge/src/index.ts)：DSH 插件，适配 sessionController，持久事件/assistant 流与官方 owner 审批通道，提供 LAN TLS/配对/吊销。
 - [移动端装配](../../../apps/mobile/src/bootstrap.ts)：原生网络与身份、安全存储、协议客户端、聊天 reducer 和 UI store 的实际接线。
-- [AppClient](../../../apps/mobile/src/protocol/app-client.ts)、[connection](../../../apps/mobile/src/protocol/connection.ts)：连接、握手、RPC、订阅与恢复。
+- `AppClient`、`connection`：连接、握手、RPC、订阅与恢复。
 - [聊天 reducer](../../../apps/mobile/src/chat/reducer.ts)、[界面 store](../../../apps/mobile/src/store/store.ts)：展示与界面状态。
 - [Android 原生模块](../../../apps/mobile/modules/dsh-mobile-native/index.ts)：独立 OkHttp/SPKI pin 与原生 Ed25519 签名；软件 seed 由 Keystore AES-GCM 包装，不能称为硬件 Ed25519。
 
@@ -39,7 +39,7 @@
 | 真实 DSH + bridge + App 协议客户端 | 10/10 通过，exit 0；processErrors=[] | smoke/basic/r2/r1/r3/r4/r5/r6/r7/s29；Node 传输，不是 Android UI |
 | Android 真机/模拟器与 release | 未执行 | 工具链/设备/历史产物均不在当前工作区 |
 
-10/10 的覆盖边界：现有 [R1 场景](../../../tools/mobile-e2e/scenarios/30-r1.mjs#L65) 使用 ProtocolConnection 手动 close/connect/subscribe，并未跑 AppClient.runRecovery 与正式 UI store 的恢复交接；[R2 场景](../../../tools/mobile-e2e/scenarios/20-r2.mjs#L35) 验证并发 requestId 幂等/冲突，没有模拟仅发送响应丢失。故这些 PASS 与上述定向缺陷同时成立，不能据此勾选所有产品验收项。
+10/10 的覆盖边界：现有 `R1 场景` 使用 ProtocolConnection 手动 close/connect/subscribe，并未跑 AppClient.runRecovery 与正式 UI store 的恢复交接；`R2 场景` 验证并发 requestId 幂等/冲突，没有模拟仅发送响应丢失。故这些 PASS 与上述定向缺陷同时成立，不能据此勾选所有产品验收项。
 
 Windows 环境问题已单独定位：默认 fs.realpathSync 对 pnpm 的 Global 前缀 junction 返回别名路径，原生 realpathSync.native 返回真实目标。前者导致 workspace TypeScript 被当作 node_modules 内源码拒绝剥离，也导致 selfsigned 找不到间接依赖。仅在本轮测试进程用 .tmp 兼容文件（历史本地证据：`.tmp/p2-acceptance/native-realpath.cjs`，未随仓库保存） 调整路径解析，不修改应用源码或依赖内容。Node 默认测试子进程还被沙箱 spawn EPERM 拒绝，单测用 --test-isolation=none；真实进程测试按原命令扩大权限运行。
 
@@ -59,7 +59,7 @@ node --require ./.tmp/p2-acceptance/native-realpath.cjs .tmp/p2-acceptance/repro
 
 ### A1 高：公开自检深链可使用现有绑定发送外部指定文本
 
-证据：[App 入口](../../../apps/mobile/App.tsx#L135)、[深链解析](../../../apps/mobile/src/selftest.ts#L138)、[使用既有绑定](../../../apps/mobile/src/selftest.ts#L240)、[新建会话](../../../apps/mobile/src/selftest.ts#L309)、[发送](../../../apps/mobile/src/selftest.ts#L468)。
+证据：[App 入口](../../../apps/mobile/App.tsx#L135)、`深链解析`、`使用既有绑定`、`新建会话`、`发送`。
 
 触发：App 已配对且主机可达，第三方 App 发出 VIEW intent 或用户打开 dshmobile://selftest?marker=外部文本。入口没有开发构建限制、可信来源校验或本地确认，选择现有绑定后自动创建会话并发送；cfg 中传入有效 pairUri 还可以绕过正常配对页的指纹确认。createSession 失败时会复用既有会话。
 
@@ -79,7 +79,7 @@ node --require ./.tmp/p2-acceptance/native-realpath.cjs .tmp/p2-acceptance/repro
 
 ### A3 高：订阅响应后紧跟的首个增量会被丢弃
 
-证据：[等待 RPC 后才注册订阅](../../../apps/mobile/src/protocol/connection.ts#L1397)、[未知订阅直接丢帧](../../../apps/mobile/src/protocol/connection.ts#L1142)。
+证据：`等待 RPC 后才注册订阅`、`未知订阅直接丢帧`。
 
 触发：服务器合法地连续发送 subscribe 响应、event(seq=cursor+1)，第二帧在 subscribe 的 await continuation 安装 subs 前被处理。首帧被当作 unknown subscription 丢弃；随后 seq=cursor+2 引发错误 gap/resync。现有测试均在 await subscribe 完成后才发事件，未覆盖这一边界。
 
@@ -87,7 +87,7 @@ node --require ./.tmp/p2-acceptance/native-realpath.cjs .tmp/p2-acceptance/repro
 
 ### A4 高：恢复快照延迟应用会覆盖期间收到的有效增量
 
-证据：[恢复 subscribe 后缓存 snapshot](../../../apps/mobile/src/protocol/app-client.ts#L710)、[随后等待 session/list](../../../apps/mobile/src/protocol/app-client.ts#L727)、[直接转发增量](../../../apps/mobile/src/protocol/app-client.ts#L604)、[最终把旧快照交给 store](../../../apps/mobile/src/protocol/app-client.ts#L889)。
+证据：`恢复 subscribe 后缓存 snapshot`、`随后等待 session/list`、`直接转发增量`、`最终把旧快照交给 store`。
 
 独立审查定向复现：恢复 snapshot cursor=0 后阻塞 session/list，注入 event seq=1，onEvent 已收到；恢复完成后 openSession 返回 cursor=0 的旧快照，store 重建覆盖之前的有效事件。assistant 帧有同类窗口。属于 R1 的不丢消息要求缺口。
 
@@ -95,7 +95,7 @@ node --require ./.tmp/p2-acceptance/native-realpath.cjs .tmp/p2-acceptance/repro
 
 ### A5 高：离线完成的 pending 不失效，重启后的 revision 又不能换代
 
-证据：[恢复仅调用 applyPendingList](../../../apps/mobile/src/protocol/app-client.ts#L696)、[只增加列表内条目、不处理缺失项](../../../apps/mobile/src/protocol/app-client.ts#L741)、[UI ready 处理](../../../apps/mobile/src/store/store.ts#L418)。
+证据：`恢复仅调用 applyPendingList`、`只增加列表内条目、不处理缺失项`、[UI ready 处理](../../../apps/mobile/src/store/store.ts#L418)。
 
 独立审查真实 AppClient+store 内存复现：断线前 old 卡为 pending/revision5；桌面离线期间处理后，恢复 pending/list 返回 revision6/items=[]；UI 卡仍 pending/answerable=true，storeRevision=5，clientRevision=6。界面只有收到新的 approval/question 推送才顺带 refreshPending，空列表没有触发对账。
 
@@ -105,7 +105,7 @@ node --require ./.tmp/p2-acceptance/native-realpath.cjs .tmp/p2-acceptance/repro
 
 ### A6 高：旧连接尝试的失败会污染新 host 的重连状态
 
-证据：[beginConnect 成功分支有 token 检查，catch/finally 没有](../../../apps/mobile/src/protocol/app-client.ts#L433)、[错误处理](../../../apps/mobile/src/protocol/app-client.ts#L468)。
+证据：`beginConnect 成功分支有 token 检查，catch/finally 没有`、`错误处理`。
 
 独立审查复现：A 握手未结束时切换 B，A 的迟到 catch 仍执行 handleConnectFailure 并把 stopped 设为 true；B 随后虽 ready，断开后却变 offline 且不再重连。旧连接的 onClose 有隔离，connect promise 的失败路径没有同等隔离。
 
@@ -119,8 +119,8 @@ node --require ./.tmp/p2-acceptance/native-realpath.cjs .tmp/p2-acceptance/repro
 |---|---|---|
 | A7 中：设置自检越过发送选择 | includeSend=false 仍进入默认 basic 验收，新建会话、发送并最终断连 | [设置](../../../apps/mobile/src/screens/SettingsScreen.tsx#L49)、[无条件高级自检](../../../apps/mobile/src/store/store.ts#L1310)、[真实装配](../../../apps/mobile/src/bootstrap.ts#L110)；本轮定向确认 sendAttempts=1 |
 | A8 中：审批/提问瞬时失败后不能重试 | 一次网络超时令卡变 failed；即使 pending/list 仍 answerable=true，刷新也不会恢复按钮，默认 active 筛选还隐藏该卡 | [答复入口](../../../apps/mobile/src/store/store.ts#L1055)、[合并跳过 failed](../../../apps/mobile/src/store/logic.ts#L774)、[提问同类](../../../apps/mobile/src/store/logic.ts#L809)；独立定向复现 |
-| A9 中：仅 RPC 响应丢失时发送不能及时恢复 | WS 仍 ready 时 session/send 超时只进 outbox，flush 仅恢复时触发，Promise 等到队列超时或下一次重连；R2 现有用例只验证服务端幂等 | [sendMessage](../../../apps/mobile/src/protocol/app-client.ts#L964)、[恢复 flush](../../../apps/mobile/src/protocol/app-client.ts#L732)；独立定向缩短 RPC deadline 后确认 ready/请求1/队列1/Promise未决 |
-| A10 中：工具执行时可能没有停止入口 | 有 running 工具卡但无 assistant 临时流，唯一停止按钮随 streaming 行消失 | [ChatScreen](../../../apps/mobile/src/screens/ChatScreen.tsx#L194)；真实 reducer 状态与静态 UI 条件确认，未设备点击 |
+| A9 中：仅 RPC 响应丢失时发送不能及时恢复 | WS 仍 ready 时 session/send 超时只进 outbox，flush 仅恢复时触发，Promise 等到队列超时或下一次重连；R2 现有用例只验证服务端幂等 | `sendMessage`、`恢复 flush`；独立定向缩短 RPC deadline 后确认 ready/请求1/队列1/Promise未决 |
+| A10 中：工具执行时可能没有停止入口 | 有 running 工具卡但无 assistant 临时流，唯一停止按钮随 streaming 行消失 | `ChatScreen`；真实 reducer 状态与静态 UI 条件确认，未设备点击 |
 | A11 中：安全存储更新先毁旧值 | 超过1800字节的分块绑定更新先删旧chunks；新值中途写失败会丢旧绑定 | [writeValue](../../../apps/mobile/src/storage/secure-store.ts#L116)；独立 mock 写入失败后 get=null |
 | A12 中：删除失败假成功与分块残留 | 底层删除异常被吞，索引仍移除；正常删除大值也遗留chunks，UI还显示已忘记 | [safeDelete](../../../apps/mobile/src/storage/secure-store.ts#L80)、[delete](../../../apps/mobile/src/storage/secure-store.ts#L173)、[UI](../../../apps/mobile/src/store/store.ts#L713)；独立 mock get仍有值而keys为空；残留仍加密，不宣称明文泄露 |
 | A13 中：初始化重试保留旧错误壳 | 初次存储失败后恢复，再 init 成功仍带 bootError，导航继续错误页 | [init](../../../apps/mobile/src/store/store.ts#L568)、[错误壳](../../../apps/mobile/src/screens/AppNavigator.tsx#L50)；本轮定向 ready 但 bootError 仍在 |

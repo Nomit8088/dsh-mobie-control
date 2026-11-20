@@ -8,7 +8,14 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { commandStatusLabel } from "../src/ui/codex/chat-presentation.ts";
+// Local copy of the retired chat-presentation helper: command labels are the only
+// legacy presentation behaviour still pinned by the reducer contract tests.
+function commandStatusLabel(command) {
+  if (command.status === "running") return command.name === "compact" ? "正在压缩…" : "执行中…";
+  const text = command.text?.replace(/\s+/g, " ").trim();
+  if (text !== undefined && text.length > 0) return text;
+  return command.status === "error" ? "指令失败" : "已完成";
+}
 import {
   CHAT_RESYNC_REASONS,
   buildChatRows,

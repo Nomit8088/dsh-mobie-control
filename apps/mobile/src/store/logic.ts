@@ -1,148 +1,11 @@
 /**
- * Pure UI logic for the mobile store and screens.
+ * Pure UI logic shared by the managed App shell and screens.
  *
  * Deliberately free of React / React Native / zustand imports so it can be
- * unit-tested with `node --test` (Node 24 type stripping): all domain rules
- * for connection banners, pending cards, pairing input safety, formatting and
- * the connection self-test live here.
+ * unit-tested with `node --test` (Node 24 type stripping): error description,
+ * log redaction and the approval/question card rules live here.
  */
 import type { ApprovalRequestFrame, InteractionClosedFrame, PendingItem, QuestionItem, QuestionRequestFrame, RespondValue } from "@dsh-mobile/protocol";
-import type { ConnectionPhase, HostBinding } from "../contracts/host.ts";
-import type { SelfTestStep } from "./deps.ts";
-
-// ---------------------------------------------------------------------------
-// Small utilities
-// ---------------------------------------------------------------------------
-
-export function clampText(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return text.slice(0, Math.max(0, max - 1)) + "…";
-}
-
-/** URL-safe requestId for session/send (protocol §5.3: 8-128 chars). */
-export function makeRequestId(now: number = Date.now(), random: () => number = Math.random): string {
-  const time = Math.floor(now).toString(36);
-  const noise = Math.floor(random() * 0xffffffff)
-    .toString(36)
-    .padStart(7, "0");
-  return `r_${time}${noise}`;
-}
-
-/** Request ids must stay stable for retries; timeout/error surfaces keep them. */
-export function isRequestId(value: string): boolean {
-  return /^[A-Za-z0-9._-]{8,128}$/.test(value);
-}
-
-// ---------------------------------------------------------------------------
-// Pairing: QR / manual input safety (task requirement #6)
-// ---------------------------------------------------------------------------
-
-export const PAIRING_URI_SCHEME = "dshmobile://";
-export const MAX_SCANNED_PAYLOAD_CHARS = 2048;
-
-export type PairingRawCheck =
-  | { ok: true; uri: string }
-  | { ok: false; title: string; hint: string };
-
-/**
- * Cheap, allocation-free checks before handing a scanned/pasted payload to
- * PairingApi.parse(). Rejects non-dshmobile schemes (including http/https),
- * absurd lengths and embedded whitespace. Full field validation (v/u/h/hn/hk/
- * fp/c/exp) happens in the protocol parser; this function's job is to give a
- * friendly message and refuse untrusted schemes early.
- */
-export function checkPairingRaw(raw: string): PairingRawCheck {
-  const uri = raw.trim();
-  if (uri.length === 0) {
-    return { ok: false, title: "没有读取到内容", hint: "请对准电脑上的配对二维码，或改用手填。" };
-  }
-  if (uri.length > MAX_SCANNED_PAYLOAD_CHARS) {
-    return { ok: false, title: "二维码内容过长，已拒绝", hint: "DSH Mobile 的配对链接不会这么长，请确认二维码来源。" };
-  }
-  if (/^https?:\/\//i.test(uri)) {
-    return { ok: false, title: "这是网页链接，不是配对二维码", hint: "配对二维码必须以 dshmobile://pair/v2 开头。" };
-  }
-  if (/\s/.test(uri)) {
-    return { ok: false, title: "二维码内容包含空白字符", hint: "请重新扫描；手填时不要输入空格。" };
-  }
-  if (!uri.toLowerCase().startsWith("dshmobile://")) {
-    return { ok: false, title: "不是 DSH Mobile 配对二维码", hint: "请在电脑端的 DSH Mobile bridge 页面生成配对二维码。" };
-  }
-  return { ok: true, uri };
-}
-
-const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-/** Normalise "k7q2 m4xz" / "K7Q2-M4XZ" to "K7Q2-M4XZ"; null when invalid. */
-export function normalizePairCode(input: string): string | null {
-  const compact = input.replace(/[\s-]/g, "").toUpperCase();
-  if (compact.length !== 8) return null;
-  for (const char of compact) {
-    if (!CROCKFORD_ALPHABET.includes(char)) return null;
-  }
-  return `${compact.slice(0, 4)}-${compact.slice(4)}`;
-}
-
-const B64URL_32_BYTES = /^[A-Za-z0-9_-]{43}$/;
-const HOST_ID_PATTERN = /^h_[0-9a-f]{32}$/;
-
-export interface ManualPairingInput {
-  wsUrl: string;
-  pairCode: string;
-  hostId?: string;
-  hostPubKey?: string;
-  tlsFp?: string;
-}
-
-export interface ManualPairingErrors {
-  wsUrl?: string;
-  pairCode?: string;
-  hostId?: string;
-  hostPubKey?: string;
-  tlsFp?: string;
-}
-
-/**
- * Manual fallback cannot pin the host identity unless hk/fp are supplied:
- * docs/archive/design/native-mobile-remote-design.md §4.4 ("手填短码不提供身份认证").
- * Only wss:// is accepted: plaintext/ws downgrade is a protocol violation.
- */
-export function validateManualPairing(input: ManualPairingInput): ManualPairingErrors {
-  const errors: ManualPairingErrors = {};
-  const wsUrl = input.wsUrl.trim();
-  if (wsUrl.length === 0) {
-    errors.wsUrl = "请输入电脑地址（wss://…）";
-  } else if (/^(ws|http):\/\//i.test(wsUrl)) {
-    errors.wsUrl = "必须使用 wss:// 加密地址，明文连接已禁用";
-  } else if (!/^wss:\/\/[^\s/]+/i.test(wsUrl)) {
-    errors.wsUrl = "地址必须以 wss:// 开头";
-  }
-  if (normalizePairCode(input.pairCode) === null) {
-    errors.pairCode = "配对码是 8 位字符（可带连字符），例如 K7Q2-M4XZ";
-  }
-  const hostId = input.hostId?.trim();
-  if (hostId !== undefined && hostId.length > 0 && !HOST_ID_PATTERN.test(hostId)) {
-    errors.hostId = "主机 ID 格式应为 h_ 加 32 位十六进制";
-  }
-  const hostPubKey = input.hostPubKey?.trim();
-  if (hostPubKey !== undefined && hostPubKey.length > 0 && !B64URL_32_BYTES.test(hostPubKey)) {
-    errors.hostPubKey = "主机公钥应是 base64url 编码的 32 字节（43 个字符）";
-  }
-  const tlsFp = input.tlsFp?.trim();
-  if (tlsFp !== undefined && tlsFp.length > 0 && !B64URL_32_BYTES.test(tlsFp)) {
-    errors.tlsFp = "证书指纹应是 base64url 编码的 32 字节（43 个字符）";
-  }
-  return errors;
-}
-
-export function hasManualPairingErrors(errors: ManualPairingErrors): boolean {
-  return Object.values(errors).some((value) => value !== undefined);
-}
-
-export function isPairingPayloadExpired(payload: { exp: number }, now: number = Date.now()): boolean {
-  return payload.exp <= now;
-}
-
 // ---------------------------------------------------------------------------
 // Error description (never leak pairing codes / URIs)
 // ---------------------------------------------------------------------------
@@ -150,9 +13,9 @@ export function isPairingPayloadExpired(payload: { exp: number }, now: number = 
 export function redactSensitive(text: string): string {
   return clampText(
     text
-      .replace(/dshmobile:\/\/\S+/gi, "[已隐藏配对链接]")
+      .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [已隐藏凭据]")
+      .replace(/\btskey-[A-Za-z0-9-]+/g, "[已隐藏凭据]")
       .replace(/[?&](c|hk|fp)=[A-Za-z0-9_-]+/gi, "")
-      .replace(/\b[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}\b/g, "[配对码]")
       .replace(/\s+/g, " ")
       .trim(),
     180,
@@ -188,60 +51,6 @@ function errorMessage(error: unknown): string {
   return "";
 }
 
-/** Friendly, log-safe description for pairing failures. */
-export function describePairingError(error: unknown): DescribedError {
-  const name = errorName(error);
-  const code = errorCodeOf(error);
-  const message = errorMessage(error);
-  if (name === "TlsPinMismatchError" || /SPKI pin mismatch|pin mismatch/i.test(message)) {
-    return {
-      title: "证书指纹不匹配，已中止配对",
-      hint: "没有向电脑发送任何设备身份。请确认二维码来自这台电脑；证书轮换后需要重新生成二维码。",
-      ...(code === undefined ? {} : { code }),
-    };
-  }
-  if (code !== undefined) {
-    if (code === "auth/pairing-code-invalid" || code === "auth/pairing-code-used") {
-      return { title: "配对码无效、已过期或已被使用", hint: "请在电脑上重新生成一个配对码，再扫码或手填。", code };
-    }
-    if (code === "auth/pairing-rate-limited" || code === "transport/rate-limited") {
-      return { title: "尝试次数过多，已被限速", hint: "请等待一分钟左右再试，不要连续重试。", code };
-    }
-    if (code === "protocol/version-unsupported" || code === "internal/unsupported-dsh-version") {
-      return { title: "版本不兼容", hint: "请升级 App 或电脑端的 DSH Mobile bridge 后重试。", code };
-    }
-    if (code === "auth/bad-proof" || code === "auth/certificate-expired") {
-      return { title: "设备身份校验失败", hint: "请在本机设置中忘记该电脑后重新配对。", code };
-    }
-    if (code === "tls-required" || code === "auth/tls-required") {
-      return { title: "连接未使用加密 TLS", hint: "配对必须走 wss/https；请检查电脑地址。", code };
-    }
-    if (code.startsWith("transport/") || code === "internal/upstream-timeout") {
-      return { title: "无法连接电脑", hint: "请确认手机内嵌 Tailscale 已连接到电脑所在网络，且电脑端 bridge 正在运行。", code };
-    }
-  }
-  if (/timeout|timed out|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|network|socket|closed/i.test(message)) {
-    return { title: "无法连接电脑", hint: "请确认手机内嵌 Tailscale 已连接到电脑所在网络，且电脑端 bridge 正在运行。", ...(code ? { code } : {}) };
-  }
-  if (/pairing URI must use the dshmobile/i.test(message)) {
-    return { title: "不是 DSH Mobile 的配对二维码", hint: "二维码内容必须以 dshmobile://pair/v2 开头。", ...(code ? { code } : {}) };
-  }
-  if (/pairing URI missing field/i.test(message)) {
-    return { title: "二维码缺少必要字段", hint: "二维码可能不完整，请在电脑上重新生成。", ...(code ? { code } : {}) };
-  }
-  if (/pairing URI protocol version unsupported/i.test(message)) {
-    return { title: "二维码版本不受支持", hint: "请升级 App 后重新扫码。", ...(code ? { code } : {}) };
-  }
-  if (/host key must be 32|fingerprint must be 32|not a valid URL/i.test(message)) {
-    return { title: "二维码内容无效", hint: "请在电脑上重新生成配对二维码。", ...(code ? { code } : {}) };
-  }
-  return {
-    title: "配对失败",
-    hint: message.length > 0 ? redactSensitive(message) : "请稍后重试；如果反复失败，请在电脑上重新生成配对码。",
-    ...(code === undefined ? {} : { code }),
-  };
-}
-
 /** Generic error text for toasts/banners (already logged-safe). */
 export function describeError(error: unknown): string {
   const code = errorCodeOf(error);
@@ -252,210 +61,6 @@ export function describeError(error: unknown): string {
   // a bug report rather than a diagnosis.
   if (code !== undefined && base !== code && base.length > 0) return `${code}: ${base}`;
   return code !== undefined ? code : base;
-}
-
-// ---------------------------------------------------------------------------
-// Host / session formatting
-// ---------------------------------------------------------------------------
-
-export function hostPlatformLabel(platform: string): string {
-  switch (platform.toLowerCase()) {
-    case "windows":
-    case "win32":
-      return "Windows";
-    case "macos":
-    case "darwin":
-    case "mac":
-      return "macOS";
-    case "linux":
-      return "Linux";
-    default:
-      return platform.length > 0 ? platform : "未知平台";
-  }
-}
-
-export function shortHostId(hostId: string): string {
-  return hostId.length <= 12 ? hostId : `${hostId.slice(0, 10)}…`;
-}
-
-/** 32-byte base64url fingerprint shown in fixed-width groups for visual diffing. */
-export function formatFingerprint(value: string): string {
-  const groups = value.match(/.{1,4}/g);
-  return groups === null ? value : groups.join(" ");
-}
-
-export function formatClock(ts: number): string {
-  const date = new Date(ts);
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  return `${hours}:${minutes}`;
-}
-
-export function formatRelativeTime(now: number, ts: number | undefined): string {
-  if (ts === undefined || !Number.isFinite(ts)) return "未知时间";
-  const delta = Math.max(0, now - ts);
-  if (delta < 60_000) return "刚刚";
-  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)} 分钟前`;
-  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)} 小时前`;
-  if (delta < 86_400_000 * 7) return `${Math.floor(delta / 86_400_000)} 天前`;
-  const date = new Date(ts);
-  return `${date.getMonth() + 1}月${date.getDate()}日`;
-}
-
-export function sessionTitle(session: { title?: string; sessionId: string }): string {
-  const title = session.title?.trim();
-  if (title !== undefined && title.length > 0) return title;
-  return "未命名会话";
-}
-
-export function sessionSubtitle(session: { running?: boolean; updatedAt?: number; cwd?: string }, now: number): string {
-  const parts: string[] = [];
-  if (session.running === true) parts.push("运行中");
-  parts.push(formatRelativeTime(now, session.updatedAt));
-  if (session.cwd !== undefined && session.cwd.length > 0) parts.push(session.cwd);
-  return parts.join(" · ");
-}
-
-export function hostSummary(host: HostBinding, now: number): string {
-  const parts = [hostPlatformLabel(host.platform), formatRelativeTime(now, host.lastUsedAt ?? host.lastSeenAt ?? host.addedAt)];
-  return parts.join(" · ");
-}
-
-/** WSS display: drop credentials if any ever sneak into a URL. */
-export function displayUrl(url: string): string {
-  return redactSensitive(url.replace(/^([a-z]+:\/\/)[^@/]+@/i, "$1"));
-}
-
-// ---------------------------------------------------------------------------
-// Connection phase -> banner / diagnostics
-// ---------------------------------------------------------------------------
-
-export type BannerTone = "info" | "warn" | "danger" | "success";
-
-export interface ConnectionBannerModel {
-  visible: boolean;
-  tone: BannerTone;
-  title: string;
-  detail?: string;
-  action: "retry" | "pair" | "none";
-  /** True when the banner represents a hard failure that needs user action. */
-  sticky: boolean;
-}
-
-export function deriveConnectionBanner(
-  phase: ConnectionPhase,
-  options?: { hasHost?: boolean; now?: number; receivedAt?: number },
-): ConnectionBannerModel {
-  const hasHost = options?.hasHost ?? true;
-  const now = options?.now ?? Date.now();
-  switch (phase.kind) {
-    case "ready":
-      return { visible: false, tone: "success", title: "已连接", action: "none", sticky: false };
-    case "connecting":
-      return {
-        visible: true,
-        tone: "info",
-        title: phase.attempt > 1 ? `正在重新连接（第 ${phase.attempt} 次）…` : "正在连接电脑…",
-        action: "none",
-        sticky: false,
-      };
-    case "handshaking":
-      return { visible: true, tone: "info", title: "正在进行设备认证…", action: "none", sticky: false };
-    case "reconnecting": {
-      const elapsed = options?.receivedAt === undefined ? 0 : Math.max(0, now - options.receivedAt);
-      const remainingMs = Math.max(0, phase.nextRetryInMs - elapsed);
-      const seconds = Math.ceil(remainingMs / 1000);
-      const closeHint = phase.lastCloseCode === undefined ? "" : `（关闭码 ${phase.lastCloseCode}）`;
-      return {
-        visible: true,
-        tone: "warn",
-        title: "连接已断开，正在重连",
-        detail: seconds > 0 ? `${seconds} 秒后重试${closeHint}` : `正在重试${closeHint}`,
-        action: "retry",
-        sticky: false,
-      };
-    }
-    case "revoked":
-      return {
-        visible: true,
-        tone: "danger",
-        title: "授权已被电脑吊销",
-        detail: `该电脑已解除本机授权，请重新配对。${phase.reason.length > 0 ? `（${redactSensitive(phase.reason)}）` : ""}`,
-        action: "pair",
-        sticky: true,
-      };
-    case "fatal":
-      return {
-        visible: true,
-        tone: "danger",
-        title: "连接失败",
-        detail: `${phase.code !== undefined ? `[${phase.code}] ` : ""}${redactSensitive(phase.message)}`,
-        action: hasHost ? "retry" : "none",
-        sticky: true,
-      };
-    case "offline":
-    default:
-      return {
-        visible: true,
-        tone: "warn",
-        title: hasHost ? "未连接电脑" : "还没有配对电脑",
-        detail: hasHost ? "点击重试，或到「我的电脑」切换其他电脑。" : "先添加一台电脑：扫码或手填配对。",
-        action: hasHost ? "retry" : "none",
-        sticky: true,
-      };
-  }
-}
-
-export function closeCodeMeaning(code: number | undefined): string {
-  if (code === undefined) return "无关闭记录";
-  switch (code) {
-    case 1000:
-      return "正常关闭";
-    case 4001:
-      return "绑定已吊销（需重新配对）";
-    case 4002:
-      return "协议版本不支持";
-    case 4003:
-      return "认证失败";
-    case 4004:
-      return "认证超时";
-    case 4005:
-      return "被同绑定新连接取代";
-    case 4006:
-      return "背压/缓冲超限";
-    case 4007:
-      return "帧过大";
-    case 4008:
-      return "空闲超时";
-    case 4009:
-      return "电脑端重启";
-    case 4011:
-      return "被限速";
-    case 4013:
-      return "要求 TLS";
-    default:
-      return `关闭码 ${code}`;
-  }
-}
-
-export function phaseLabel(phase: ConnectionPhase): string {
-  switch (phase.kind) {
-    case "ready":
-      return "已连接";
-    case "connecting":
-      return "连接中";
-    case "handshaking":
-      return "认证中";
-    case "reconnecting":
-      return "重连中";
-    case "revoked":
-      return "已吊销";
-    case "fatal":
-      return "连接失败";
-    case "offline":
-    default:
-      return "未连接";
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -986,43 +591,22 @@ export function summarizeQuestionAnswers(answers: ReadonlyArray<{ selected: stri
 }
 
 // ---------------------------------------------------------------------------
-// Self test
-// ---------------------------------------------------------------------------
 
-export function summarizeSelfTest(steps: ReadonlyArray<SelfTestStep>): { ok: boolean; passed: number; failed: number; skipped: number } {
-  let passed = 0;
-  let failed = 0;
-  let skipped = 0;
-  for (const step of steps) {
-    if (step.status === "pass") passed += 1;
-    else if (step.status === "fail") failed += 1;
-    else skipped += 1;
-  }
-  return { ok: failed === 0 && passed > 0, passed, failed, skipped };
+export function clampText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return text.slice(0, Math.max(0, max - 1)) + "…";
 }
 
-export function selfTestTone(status: SelfTestStep["status"]): "success" | "danger" | "muted" {
-  return status === "pass" ? "success" : status === "fail" ? "danger" : "muted";
+/** URL-safe requestId for session/send (protocol §5.3: 8-128 chars). */
+export function makeRequestId(now: number = Date.now(), random: () => number = Math.random): string {
+  const time = Math.floor(now).toString(36);
+  const noise = Math.floor(random() * 0xffffffff)
+    .toString(36)
+    .padStart(7, "0");
+  return `r_${time}${noise}`;
 }
 
-export function selfTestStatusLabel(status: SelfTestStep["status"]): string {
-  return status === "pass" ? "PASS" : status === "fail" ? "FAIL" : "SKIP";
-}
-
-/** Case-insensitive match on a command or skill name and its description. */
-export function paletteMatches(entry: { name: string; description: string }, query: string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (needle.length === 0) return true;
-  return entry.name.toLowerCase().includes(needle) || entry.description.toLowerCase().includes(needle);
-}
-
-/**
- * Insert a host skill gesture into the composer. The host recognizes a
- * whitespace-bounded `/name`; an existing gesture is left alone.
- */
-export function skillInvocationDraft(current: string, name: string): string {
-  const gesture = new RegExp(`(^|\\s)/${name}(?=\\s|$)`);
-  if (gesture.test(current)) return current;
-  const trimmed = current.trim();
-  return trimmed.length === 0 ? `/${name} ` : `/${name} ${trimmed}`;
+/** Request ids must stay stable for retries; timeout/error surfaces keep them. */
+export function isRequestId(value: string): boolean {
+  return /^[A-Za-z0-9._-]{8,128}$/.test(value);
 }

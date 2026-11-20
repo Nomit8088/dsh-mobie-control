@@ -2,61 +2,57 @@
  * App bootstrap (Lead-owned integration point).
  *
  * Wires the real platform pieces into the UI store dependency container
- * (`src/store/deps.ts`):
- *   native module → pinned TLS transport + Ed25519 device crypto (private key
- *                   never leaves Android secure storage)
- *   expo-secure-store → host bindings + settings
- *   protocol client → AppClient facade (`src/protocol`)
- *   chat reducer → per-session S29 reducer (`src/chat`)
+ * (`src/store/deps.ts`). The hosted product has exactly one connection path: the
+ * Gateway-managed platform account mints a one-time tailnet enrollment for this
+ * phone, and business traffic runs over that node. No QR pairing, host store or
+ * manual tailnet login exists any more.
  *
- * The ClientEvents object handed to the protocol client fans out to every
- * subscriber (UI store, acceptance self-test, diagnostics). Screens never talk
- * to transports, frame types or the native module directly.
+ *   native module → Ed25519 device crypto + update bridge
+ *   expo-secure-store → settings/grants + platform store
+ *   platform client → login gate, phone registration, overlay node, business
+ *   local assistant → on-device skills over the policy-enforcing executor
  */
-import type { AppClient, ClientEvents } from "./contracts/client.ts";
 import { Alert, Linking, Platform } from "react-native";
-import { createAppDiagnostics } from "./native/diagnostics-integration.ts";
 import * as ExpoCrypto from "expo-crypto";
+
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
-import type { AppDependencies, RunSelfTestRow } from "./store/deps.ts";
-import { createChatReducer } from "./chat/index.ts";
-import { createAppClient, pairWithQr, createPairingApi } from "./protocol/index.ts";
-import { readAttachmentBytes } from "./attachments/picker.ts";
-import { DeliverableCache } from "./preview/cache.ts";
-import { createExpoCacheOps, deliverableCacheKey } from "./preview/expo-cache.ts";
+import type { AppDependencies } from "./store/deps.ts";
+import { createAppDiagnostics } from "./native/diagnostics-integration.ts";
 import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
-import { authorizeDeviceKernel, createDeviceToolsApi, DeviceAuthorization } from "./device/authorization.ts";
+import { authorizeDeviceKernel, DeviceAuthorization } from "./device/authorization.ts";
 import { createNativeDeviceKernel } from "./device/native-kernel.ts";
 import { createControlService } from "./device/control-service.ts";
 import { createNativeControlAdapter } from "./device/control-native.ts";
-import { createControlAdministration, hostControlSourceId } from "./native/control-integration.ts";
+import { createControlAdministration } from "./native/control-integration.ts";
 import { invalidateLegacyControlAuthority } from "./native/control-migration.ts";
-import type { DeviceControlRuntime } from "./contracts/control-runtime.ts";
 import { LocalTaskOwnerController, type LocalResumeContext } from "./agent/task-owner.ts";
-import { FilePolicyEngine, createFilePolicyStore, type FileGrant } from "./device/file-policy.ts";
+import { FilePolicyEngine, createFilePolicyStore } from "./device/file-policy.ts";
 import { availableSkills, matchSkillOffline, validateSkillArgs } from "./agent/skills.ts";
 import { type AgentEvent, type AgentResult, type ModelTurnRequest } from "./agent/loop.ts";
 import { createConversationStore, applyAssistantEvent, boundHistory, summarizeSkillResult } from "./agent/conversation.ts";
 import { createCompatibleModel, createModelSettings, modelCapabilities, supportsModelImages } from "./agent/models.ts";
 import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
-import { createHostStore } from "./store/host-store.ts";
-import { migrateToTailnet } from "./storage/tailnet-migration.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
-import { createChatDraftStore } from "./store/chat-drafts.ts";
-import { createAppConversationExport } from "./native/conversation-export.ts";
-import { createNativeSpeechInput } from "./speech/native.ts";
 import { createPluginClipboard } from "./plugins/clipboard.ts";
-import { createNativeTransport, createNativeCrypto, createNativeUpdateBridge, createNativeUpdateVerifier, createNativeTailnet, createNativePlatformTransport, createNativePlatformStore, createNativePlatformNotificationBridge } from "./native/index.ts";
+import {
+  createNativeCrypto,
+  createNativePlatformNotificationBridge,
+  createNativePlatformStore,
+  createNativePlatformTransport,
+  createNativeTailnet,
+  createNativeTransport,
+  createNativeUpdateBridge,
+  createNativeUpdateVerifier,
+} from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { createPlatformAccountClient, type PlatformAccountClient } from "./agent/platform-account.ts";
 import { PlatformOverlay } from "./agent/platform-overlay.ts";
 import { platformSha256 } from "./agent/platform-verify.ts";
-import { createPlatformNotificationRuntime, type PlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
+import { createPlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
-import { runAcceptance, type AcceptanceOptions } from "./selftest.ts";
 import { resolveAppVersion } from "./version.ts";
 
 export const APP_PLATFORM = "android";
@@ -73,61 +69,6 @@ declare const process: { env: Record<string, string | undefined> };
 const PLATFORM_ORIGIN = process.env.EXPO_PUBLIC_PLATFORM_ORIGIN ?? "";
 const PLATFORM_AUTHORITY_ID = (process.env.EXPO_PUBLIC_PLATFORM_ID ?? "").trim();
 
-/**
- * Android `Intent` grant flags, mirrored here because the flag mask travels across the
- * native bridge as a plain number. Source: `android.content.Intent`
- * (`FLAG_GRANT_READ_URI_PERMISSION` = 0x1, `FLAG_GRANT_WRITE_URI_PERMISSION` = 0x2).
- *
- * `safPickTree` reports the mask the picker *actually* granted; these are used to
- * decide the real ro/rw mode and to clip what gets persisted.
- */
-const FLAG_GRANT_READ_URI_PERMISSION = 0x1;
-const FLAG_GRANT_WRITE_URI_PERMISSION = 0x2;
-
-type EventListener = Partial<ClientEvents>;
-
-/** Fan-out used by the protocol client so several consumers observe one stream. */
-function createEventHub(): { events: ClientEvents; subscribe(handlers: EventListener): () => void } {
-  const listeners = new Set<EventListener>();
-  const dispatch = (invoke: (handlers: EventListener) => void): void => {
-    for (const handlers of [...listeners]) {
-      try {
-        invoke(handlers);
-      } catch {
-        // A broken UI listener must never break connectivity or the self test.
-      }
-    }
-  };
-  const events: ClientEvents = {
-    onConnectionDiagnostic: (value) => dispatch((h) => h.onConnectionDiagnostic?.(value)),
-    onRpcDiagnostic: (value) => dispatch((h) => h.onRpcDiagnostic?.(value)),
-    onNotification: (frame) => dispatch((h) => h.onNotification?.(frame)),
-    onPendingReconciled: (list) => dispatch((h) => h.onPendingReconciled?.(list)),
-    onSessionsReconciled: (items) => dispatch((h) => h.onSessionsReconciled?.(items)),
-    onPhase: (phase) => dispatch((h) => h.onPhase?.(phase)),
-    onEvent: (frame) => dispatch((h) => h.onEvent?.(frame)),
-    onAssistant: (frame) => dispatch((h) => h.onAssistant?.(frame)),
-    onSubEnd: (frame) => dispatch((h) => h.onSubEnd?.(frame)),
-    onApproval: (frame) => dispatch((h) => h.onApproval?.(frame)),
-    onQuestion: (frame) => dispatch((h) => h.onQuestion?.(frame)),
-    onInteractionClosed: (frame) => dispatch((h) => h.onInteractionClosed?.(frame)),
-    onBindingRevoked: (frame) => dispatch((h) => h.onBindingRevoked?.(frame)),
-    onBye: (frame) => dispatch((h) => h.onBye?.(frame)),
-    onResyncRequired: (sessionId, reason) => dispatch((h) => h.onResyncRequired?.(sessionId, reason)),
-    onAssistantRebaseline: (sessionId, attemptId, reason) =>
-      dispatch((h) => h.onAssistantRebaseline?.(sessionId, attemptId, reason)),
-  };
-  return {
-    events,
-    subscribe(handlers: EventListener): () => void {
-      listeners.add(handlers);
-      return () => {
-        listeners.delete(handlers);
-      };
-    },
-  };
-}
-
 async function readInstalledAppBuild(update: ApkUpdateBridge): Promise<AppBuildInfo | undefined> {
   try {
     return await update.getBuildInfo();
@@ -143,8 +84,6 @@ async function readInstalledAppBuild(update: ApkUpdateBridge): Promise<AppBuildI
 export async function createAppDependencies(): Promise<AppDependencies> {
   const transport = createNativeTransport();
   const crypto = createNativeCrypto();
-  // Ensure the device identity exists before the first pairing flow so the UI
-  // can show the device id/fingerprint and pairing never blocks on keygen.
   const deviceIdentity = await crypto.ensureIdentity();
 
   // Created once: the update bridge is both the version source below and the
@@ -156,47 +95,24 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   const settingsStore: KeyValueStore = createSecureStore("dsh-mobile/settings/v1/");
   const nativeModule = getNativeModule();
   const controlStorage = createSecureStore("dsh-mobile/control-authority/v2/");
-  const cacheOps = createExpoCacheOps();
-  await migrateToTailnet({
-    settings: createSecureStore("dsh-mobile/settings/v1/", { strict: true }),
-    legacyHosts: createSecureStore("dsh-mobile/hosts/v1/", { strict: true }),
-    legacyPartitions: [createSecureStore("dsh-mobile/chat-drafts/v1/", { strict: true }), createSecureStore("dsh-mobile/chat-reading/v1/", { strict: true })],
-    control: createSecureStore("dsh-mobile/control-authority/v2/", { strict: true }),
-    revokeTask: (taskId) => nativeModule.deviceControlRevokeTask(taskId),
-    clearCache: () => { if (!cacheOps.clearAll) throw new Error("缓存清理不可用"); return cacheOps.clearAll(); },
-  });
-  const hostStore = createHostStore(createSecureStore("dsh-mobile/tailnet/v2/hosts/"));
-  const hub = createEventHub();
-
-  let client: AppClient | null = null;
   const logger = (line: string): void => {
-    // Never log frames, tokens, pairing codes or key material.
+    // Never log tokens, frames or key material.
     console.log("[app] " + line);
   };
-  client = createAppClient({
-    transport,
-    crypto,
-    store: settingsStore,
-    events: hub.events,
-    appVersion,
-    platform: APP_PLATFORM,
-    logger,
-  });
 
-  // App-owned platform account (phase C items 16-18): a SEPARATE account from the DeepSeek
-  // assistant OAuth below. Wired only when a single public HTTPS origin is configured; it gets its own
-  // independent system-CA transport (never the bridge pin) and Keystore-backed store, and a fresh
-  // per-launch boot fence so a response from a previous boot can never commit to this session.
+  // App-owned platform account: a SEPARATE account from the DeepSeek assistant OAuth
+  // below. Wired only when a single public HTTPS origin is configured; it gets its own
+  // independent system-CA transport (never a pinned bridge), a Keystore-backed store and
+  // a fresh per-launch boot fence so a response from a previous boot cannot commit.
   const tailnet = createNativeTailnet();
   let platformOverlay: PlatformOverlay | undefined;
   let platformAccount: PlatformAccountClient | undefined;
-  let platformNotifications: PlatformNotificationRuntime | undefined;
   let platformBusiness: PlatformBusinessStore | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
       const platformOrigin = resolvePlatformOrigin(PLATFORM_ORIGIN, false).origin;
       const platformBootId = ExpoCrypto.randomUUID();
-      // Platform-scoped native notifications (item 19). The durable retirement hook runs on
+      // Platform-scoped native notifications. The durable retirement hook runs on
       // logout/switch BEFORE the account client deletes local scope state (fail closed).
       const notifications = createPlatformNotificationRuntime({ bridge: createNativePlatformNotificationBridge() });
       await notifications.init();
@@ -207,8 +123,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         origin: platformOrigin,
         platformId: PLATFORM_AUTHORITY_ID,
         bootId: platformBootId,
-        // Hermes has no `crypto.subtle` (device-verified on app-release.apk): the protocol default
-        // would throw while computing the device-key fingerprint, silently unwiring platform.
+        // Hermes has no `crypto.subtle`: the protocol default would throw while computing
+        // the device-key fingerprint, silently unwiring platform.
         sha256: platformSha256,
         installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
         onInvalidated: event => {
@@ -236,18 +152,17 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       });
       platformOverlay = new PlatformOverlay(platformClient, tailnet);
       platformAccount = platformClient;
-      platformNotifications = notifications;
     } catch {
       // Invalid origin config: leave the platform account unwired rather than silently falling
-      // back. The UI reports it as unavailable; no ad-hoc proxy or public origin is introduced.
+      // back. The UI reports it as unavailable (the root gate demands a platform account).
       platformAccount = undefined;
-      platformNotifications = undefined;
+      platformBusiness = undefined;
+      platformOverlay = undefined;
     }
   }
 
-  // Device tool channel (protocol §5.12): the executor runs bridge-dispatched
-  // calls against the native kernel and reports outcomes over the same socket.
-  // L2 file policy (需求① 读写分离): SAF/appdir grants + write tickets.
+  // Phone-local file policy: survives as the read/write gate of the on-device
+  // assistant and as the source for the legacy-grant migration report.
   const legacyFileStore = createFilePolicyStore(settingsStore);
   const filePolicy = new FilePolicyEngine(legacyFileStore);
   const writeGate: WriteGate = {
@@ -282,7 +197,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     id: () => ExpoCrypto.randomUUID(),
   });
   const control = await createControlAdministration({
-    service: controlService, native: nativeModule, hostStore, client, platform: platformKernel,
+    service: controlService, native: nativeModule, platform: platformKernel,
     migrationPending: async () => (await filePolicy.listGrants()).length > 0,
     migrationDirectories: async () => {
       const [grants, states] = await Promise.all([filePolicy.listGrants(), platformKernel.toolStates()]);
@@ -290,26 +205,14 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       return grants.map((grant) => ({ displayName: grant.displayName, mode: grant.mode, available: roots.includes(grant.treeUri ?? grant.absPath ?? "") }));
     },
   });
-  (client as AppClient & { deviceControlRuntime: DeviceControlRuntime }).deviceControlRuntime = control.runtime;
-  // Removing a paired source takes effect on this phone, even while that host is offline.
-  const removeHost = hostStore.remove.bind(hostStore);
-  hostStore.remove = async (hostId) => {
-    const host = await hostStore.get(hostId);
-    if (host) {
-      await controlService.registerSource({ sourceId: hostControlSourceId(host), kind: "host", displayName: host.hostName });
-      await controlService.setSourceEnabled(hostControlSourceId(host), false);
-    }
-    await removeHost(hostId);
-  };
   const deviceKernel = authorizeDeviceKernel(platformKernel, deviceAuthorization);
+  // The on-device assistant is the only caller left. There is no bridge socket to
+  // report device results to, so the sink stays local.
   const deviceExecutor = new DeviceExecutor(
     deviceKernel,
-    { sendDeviceResult: (input) => client!.sendDeviceResult?.(input) },
+    { sendDeviceResult: () => undefined },
     (line) => console.log("[device] " + line),
     writeGate,
-    // Read side of L2 (读写分离): every fs/media read re-checks the policy so a
-    // revoked grant stops reads too, not just writes. `resolveRead` never returns
-    // `needs-confirm`, so any non-allow decision is a denial.
     {
       resolveRead: async (target: string) => {
         const decision = await filePolicy.resolveRead(target);
@@ -318,103 +221,22 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       },
     },
   );
-  (client as unknown as { deviceExecutor: unknown }).deviceExecutor = deviceExecutor;
-  const deviceTools = createDeviceToolsApi({
-    client,
-    platform: platformKernel,
-    kernel: deviceKernel,
-    authorization: deviceAuthorization,
-    ensurePermission: (permission) => nativeModule.ensureDevicePermission(permission),
-    // App-owned files need an L2 grant as well as an independent list/read switch.
-    onGrant: async (toolId, scope) => {
-      if ((toolId !== "fs.list" && toolId !== "fs.read") || scope !== toolId + ":*") return;
-      const roots = (await platformKernel.toolStates()).find((row) => row.id === toolId)?.granted ?? [];
-      for (const absPath of roots.filter((root) => !root.startsWith("content://"))) {
-        await filePolicy.addGrant({ displayName: "应用目录", absPath, mode: "ro", source: "appdir", expiresAt: null });
-      }
-    },
-  });
-  deviceTools.saf = {
-      pick: async (writable: boolean) => {
-        const picked = await nativeModule.safPickTree();
-        // Cancel and "no persistable grant" both land here; nothing to record.
-        if (picked === null) return null;
-        const canWrite = writable && (picked.flags & FLAG_GRANT_WRITE_URI_PERMISSION) !== 0;
-        // Persist exactly the READ/WRITE bits that are actually held; drop WRITE when
-        // the caller asked for read-only or the picker never granted it.
-        const persistFlags =
-          (picked.flags & FLAG_GRANT_READ_URI_PERMISSION) |
-          (canWrite ? FLAG_GRANT_WRITE_URI_PERMISSION : 0);
-        await nativeModule.safPersistTree(picked.uri, persistFlags);
-        const treeUri = picked.uri;
-        const mode = canWrite ? "rw" : "ro";
-        const label = decodeURIComponent(treeUri.split(":").pop() ?? "文件夹");
-        const grant = await filePolicy.addGrant({
-          // Label follows the real mode, not the requested one.
-          displayName: label + (canWrite ? "（可写）" : "（只读）"),
-          treeUri,
-          mode,
-          source: "saf",
-          expiresAt: null,
-        });
-        return grant;
-      },
-      release: async (grantId: string) => {
-        const grants = await filePolicy.listGrants();
-        const grant = grants.find((row) => row.grantId === grantId);
-        await filePolicy.revokeGrant(grantId);
-        if (grant?.treeUri !== undefined) await nativeModule.safReleaseTree(grant.treeUri);
-        await deviceTools.refresh();
-      },
-      grants: () => filePolicy.listGrants().then((rows) => rows.filter((row) => row.source === "saf")),
-  };
 
-  const pairing = (() => {
-    const base = createPairingApi();
-    return {
-      parse: base.parse,
-      manualTarget: base.manualTarget,
-      // Bind platform transport/crypto here: screens only pass the target.
-      claim: (target: import("./contracts/client.ts").PairingTarget) =>
-        pairWithQr({ uri: target.uri, transport, crypto, platform: APP_PLATFORM, appVersion, logger }),
-    };
-  })();
-
-  // PlatformBusinessStore publishes notifications for the accepted binding. Independent host
-  // observers would reconnect using paired-host credentials outside the product login lifecycle.
-  const createSessionDiagnostics = () => createAppDiagnostics({ client, hostStore, appVersion, control: controlService,
-    native: nativeModule, subscribePrimary: hub.subscribe });
-  let dependencies: AppDependencies;
-  const runSelfTest = (options?: AcceptanceOptions): Promise<RunSelfTestRow[]> =>
-    runAcceptance(dependencies, options ?? {});
-  dependencies = {
-    client,
-    hostStore,
-    pairing,
+  const dependencies: AppDependencies = {
     crypto,
-    createChatReducer,
     settingsStore,
-    chatDrafts: createChatDraftStore(createSecureStore("dsh-mobile/tailnet/v2/chat-drafts/")),
-    chatReadingStore: createSecureStore("dsh-mobile/tailnet/v2/chat-reading/"),
-    conversationExport: createAppConversationExport(nativeModule),
-    speech: createNativeSpeechInput(nativeModule),
     pluginClipboard: createPluginClipboard(nativeModule),
-    subscribeClientEvents: hub.subscribe,
-    runSelfTest,
-    // Only platform seam for attachments: the store stays React/Expo-free.
-    readAttachmentBytes,
-    // Deliverable preview (protocol §5.11): platform seam for the byte cache.
-    deliverablePreview: {
-      cache: new DeliverableCache(cacheOps),
-      cacheKey: deliverableCacheKey,
-    },
-    deviceTools,
     deviceControl: control.api,
     ...(platformAccount ? { platformAccount } : {}),
-    ...(platformNotifications ? { platformNotifications } : {}),
+    ...(platformOverlay ? { platformOverlay } : {}),
     ...(platformBusiness ? { platformBusiness } : {}),
-    createSessionDiagnostics,
-    // On-device assistant (需求③): T0 offline + T2 cloud over one skill table.
+    diagnostics: createAppDiagnostics({
+      appVersion,
+      ...(installedBuild === undefined ? {} : { appVersionCode: installedBuild.versionCode }),
+      control: controlService,
+      native: nativeModule,
+    }),
+    // On-device assistant: T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
       const skillContext = createNativeSkillContext(nativeModule, deviceKernel, deviceExecutor);
       const models = createModelSettings(settingsStore);
@@ -557,8 +379,6 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     // offering a dead button.
     update,
     verifyUpdateSignature: createNativeUpdateVerifier(),
-    tailnet,
-    ...(platformOverlay ? { platformOverlay } : {}),
     ...(installedBuild && { appVersionCode: installedBuild.versionCode }),
     appVersion,
     platform: APP_PLATFORM,

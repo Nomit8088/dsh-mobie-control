@@ -88,10 +88,13 @@ test("socket closed during startup suppresses late open and text but reports one
 
 test("tailnet adapter has no construction side effects and forwards only explicit operations", async () => {
   const calls = [], state = { state: "stopped", generation: 4 };
-  native(Object.fromEntries(["Status", "Start", "Login", "Stop", "Logout"].map(name => ["tailnet" + name, async () => { calls.push(name); return state; }])));
+  native(Object.fromEntries(["Status", "Start", "Stop"].map(name => ["tailnet" + name, async () => { calls.push(name); return state; }])));
   const runtime = createNativeTailnet(); assert.deepEqual(calls, []);
-  for (const method of ["status", "start", "login", "stop", "logout"]) assert.equal(await runtime[method](), state);
-  assert.deepEqual(calls, ["Status", "Start", "Login", "Stop", "Logout"]);
+  for (const method of ["status", "start", "stop"]) assert.equal(await runtime[method](), state);
+  assert.deepEqual(calls, ["Status", "Start", "Stop"]);
+  assert.equal(typeof runtime.startWithAuthKey, "function");
+  assert.equal(runtime.login, undefined);
+  assert.equal(runtime.logout, undefined);
 });
 
 

@@ -1061,7 +1061,7 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 
 两组方法在源文件读准入、各窗口及派生内容发布前复查 operator、绑定、设备、证书、epoch、租约和源版本；连接关闭/服务释放取消任务和清缓存。取消后即使宿主转换忽略信号也不回填。`file/resource/abort` 取消同连接同根的所有资源请求，`file/preview/abort` 取消转换并清该根 PDF 缓存。
 
-新增方法级错误：`file/resource-forbidden`（路径/类型/包含关系拒绝）、`file/preview-failed`（转换失败）、`file/preview-busy`（预算占用）、`file/cancelled`（已取消）；超限和冲突复用 `file/too-large` / `file/conflict`。不加入连接致命错误。App 所有查看器离线运行，HTML 交互框架隔离且渲染阶段不暴露原生消息桥；用户行为和设备验收边界见[App 使用](../app/usage.md#附件与交付物)。
+新增方法级错误：`file/resource-forbidden`（路径/类型/包含关系拒绝）、`file/preview-failed`（转换失败）、`file/preview-busy`（预算占用）、`file/cancelled`（已取消）；超限和冲突复用 `file/too-large` / `file/conflict`。不加入连接致命错误。App 所有查看器离线运行，HTML 交互框架隔离且渲染阶段不暴露原生消息桥；用户行为边界见[App 使用](../app/usage.md)。
 
 ### 5.12 设备工具通道（D1 历史接口与当前 v2）
 

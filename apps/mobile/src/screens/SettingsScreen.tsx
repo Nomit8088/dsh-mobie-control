@@ -5,7 +5,6 @@ import type { FontScaleName, ThemeMode } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuSegmented, NeuSwitch } from "../ui/neu/controls.tsx";
 import { ChevronLeftIcon, ChevronRightIcon } from "../ui/codex/icons.tsx";
-import { AgentPresetSettings } from "../ui/codex/AgentPresetSettings.tsx";
 import { Card, text } from "../ui/codex/Primitives.tsx";
 import { DeviceToolsCard } from "../ui/codex/DeviceToolsCard.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
@@ -66,12 +65,6 @@ export function SettingsScreen() {
           </Pressable>
           <DeviceToolsCard />
         </View>
-
-        {/*
-          旧独立桥接构建的“按电脑保存新会话预设”偏好。托管版没有电脑配对绑定，
-          会话由平台会话面板创建，这里不再渲染；源码保留给独立 bridge 构建。
-        */}
-        {!platformAccount && <AgentPresetSettings />}
 
         {/* Appearance Section */}
         <View style={{ gap: metrics.space.sm }}>

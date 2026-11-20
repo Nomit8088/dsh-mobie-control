@@ -10,12 +10,10 @@ import assert from "node:assert/strict";
 
 import { UPDATE_SOURCE_KEY } from "../src/update/source.ts";
 import { createAppStore } from "../src/store/store.ts";
-import { createFakeDeps, makeFakeHost, makeFakeSession } from "../src/store/fake-client.ts";
 import {
   UPDATE_MANIFEST_VERSION,
-  UPDATE_SIGNING_PUBLIC_KEY,
-  apkUpdateContext,
   signApkUpdate,
+  verifyText,
 } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "../../../packages/mobile-protocol/src/sign.ts";
 import { b64urlDecode } from "../../../packages/mobile-protocol/src/util.ts";
@@ -23,6 +21,19 @@ import { b64urlDecode } from "../../../packages/mobile-protocol/src/util.ts";
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 const BUILD = { packageName: "dev.dshmobile.app", versionCode: 4, versionName: "0.1.4" };
+const SOURCE = { origin: "https://updates.example:8443", spki: "H".repeat(43) };
+
+/** Minimal in-memory `KeyValueStore`: only update-source persistence is exercised here. */
+function memoryStore(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    async get(key) { return data.get(key) ?? null; },
+    async set(key, value) { data.set(key, value); },
+    async delete(key) { data.delete(key); },
+    async keys(prefix = "") { return [...data.keys()].filter((key) => key.startsWith(prefix)); },
+    raw: data,
+  };
+}
 
 /**
  * A fake update bridge that records every call, so "was a download attempted?"
@@ -54,11 +65,9 @@ function makeUpdateBridge({ manifest, status = 200, download } = {}) {
 }
 
 /** Verifier bound to the REAL release key path, so the trust chain is not faked. */
-function makeVerifier(identity) {
-  return async (publicKeyB64url, context, signatureB64url) => {
-    const { verifyText } = await import("@dsh-mobile/protocol");
-    return verifyText(b64urlDecode(publicKeyB64url), context, signatureB64url);
-  };
+function makeVerifier() {
+  return async (publicKeyB64url, context, signatureB64url) =>
+    verifyText(b64urlDecode(publicKeyB64url), context, signatureB64url);
 }
 
 async function manifestFor(identity, overrides = {}) {
@@ -78,26 +87,20 @@ async function manifestFor(identity, overrides = {}) {
   return signApkUpdate(identity, body);
 }
 
-async function fixture({ manifest, update, verifyIdentity, hostOverrides } = {}) {
+/** Managed dependency set: the store only needs storage, the update bridge and the verifier. */
+function makeDeps(update, { config = SOURCE, verify } = {}) {
+  const settingsStore = memoryStore();
+  if (config !== null) settingsStore.raw.set(UPDATE_SOURCE_KEY, JSON.stringify(config));
+  return { crypto: {}, settingsStore, update, verifyUpdateSignature: verify };
+}
+
+async function fixture({ manifest, update, verify, config } = {}) {
   const updateBridge = makeUpdateBridge({ manifest, ...(update ?? {}) });
-  const deps = createFakeDeps({
-    sessions: [makeFakeSession({ sessionId: "s_1", workspaceId: "w1" })],
-    workspaces: [{ workspaceId: "w1", title: "alpha", path: "D:/projects/alpha", sessionCount: 1, createdAt: "x", updatedAt: "y" }],
-    ...(hostOverrides ?? {}),
-  });
-  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://114.132.184.78:8443", spki: "H".repeat(43) }));
-  const host = makeFakeHost();
-  deps.hostStore.list = async () => [host];
-  deps.hostStore.getCurrentHostId = async () => host.hostId;
-  const identity = verifyIdentity ?? (await generateEd25519Identity());
-  const store = createAppStore({
-    ...deps,
-    update: updateBridge,
-    verifyUpdateSignature: makeVerifier(identity),
-  });
+  const deps = makeDeps(updateBridge, { config, verify: verify ?? makeVerifier() });
+  const store = createAppStore(deps);
   await store.getState().init();
   await tick();
-  return { store, updateBridge, identity, state: () => store.getState() };
+  return { store, updateBridge, settingsStore: deps.settingsStore, state: () => store.getState() };
 }
 
 test("a manifest signed by a key the app does NOT pin is refused", async () => {
@@ -120,7 +123,7 @@ test("a tampered manifest is refused and never downloaded", async () => {
   const manifest = await manifestFor(identity, { versionCode: 9 });
   // Swap the artifact AFTER signing (classic compromised-gateway move).
   const tampered = { ...manifest, fileUrl: "/v1/updates/apk/evil.apk" };
-  const { state, updateBridge } = await fixture({ manifest: tampered, verifyIdentity: identity });
+  const { state, updateBridge } = await fixture({ manifest: tampered, verify: makeVerifier() });
   const status = await state().checkForUpdate();
   // Signed by a key the app does not pin, so the signature check fails first.
   assert.equal(status.kind, "failed");
@@ -131,12 +134,8 @@ test("a tampered manifest is refused and never downloaded", async () => {
 test("no update source configured means no update check at all", async () => {
   const identity = await generateEd25519Identity();
   const manifest = await manifestFor(identity);
-  const deps = createFakeDeps({ sessions: [], workspaces: null });
-  const host = makeFakeHost({});
-  deps.hostStore.list = async () => [host];
-  deps.hostStore.getCurrentHostId = async () => host.hostId;
   const updateBridge = makeUpdateBridge({ manifest });
-  const store = createAppStore({ ...deps, update: updateBridge, verifyUpdateSignature: makeVerifier(identity) });
+  const store = createAppStore({ crypto: {}, settingsStore: memoryStore(), update: updateBridge, verifyUpdateSignature: makeVerifier() });
   await store.getState().init();
   await tick();
   const status = await store.getState().checkForUpdate();
@@ -146,15 +145,13 @@ test("no update source configured means no update check at all", async () => {
 });
 
 test("404 from the update source is 'up to date', not an error", async () => {
-  const identity = await generateEd25519Identity();
   const { state } = await fixture({ manifest: null, update: { status: 404 } });
   const status = await state().checkForUpdate();
   assert.equal(status.kind, "up-to-date");
 });
 
 test("a build without the update bridge reports unsupported instead of failing oddly", async () => {
-  const deps = createFakeDeps({ sessions: [], workspaces: null });
-  const store = createAppStore(deps);
+  const store = createAppStore({ crypto: {}, settingsStore: memoryStore() });
   await store.getState().init();
   await tick();
   assert.equal(store.getState().updateSupported, false);
@@ -169,21 +166,12 @@ test("install is only reached after a verified download whose digest matches", a
   // the protocol package's update tests.
   const identity = await generateEd25519Identity();
   const manifest = await manifestFor(identity);
-  const deps = createFakeDeps({ sessions: [], workspaces: null });
-  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://114.132.184.78:8443", spki: "H".repeat(43) }));
-  const host = makeFakeHost();
-  deps.hostStore.list = async () => [host];
-  deps.hostStore.getCurrentHostId = async () => host.hostId;
   const updateBridge = makeUpdateBridge({
     manifest,
     download: { path: "/cache/updates/dsh-mobile-7.apk", sizeBytes: manifest.sizeBytes, sha256: manifest.sha256 },
   });
-  const store = createAppStore({
-    ...deps,
-    update: updateBridge,
-    // Approve everything: this test is about ordering + digest cross-check.
-    verifyUpdateSignature: async () => true,
-  });
+  // Approve everything: this test is about ordering + digest cross-check.
+  const store = createAppStore(makeDeps(updateBridge, { verify: async () => true }));
   await store.getState().init();
   await tick();
   const ready = await store.getState().downloadAndInstallUpdate();
@@ -193,23 +181,18 @@ test("install is only reached after a verified download whose digest matches", a
   assert.equal(updateBridge.calls.install.length, 1);
   assert.equal(updateBridge.calls.download[0].fileName, "dsh-mobile-7.apk");
   assert.equal(updateBridge.calls.download[0].expectedSha256, manifest.sha256);
-  assert.equal(updateBridge.calls.download[0].url, "https://114.132.184.78:8443/v1/updates/apk/dsh-mobile-7.apk");
+  assert.equal(updateBridge.calls.download[0].url, "https://updates.example:8443/v1/updates/apk/dsh-mobile-7.apk");
 });
 
 test("a native download whose digest disagrees is never installed", async () => {
   const identity = await generateEd25519Identity();
   const manifest = await manifestFor(identity);
-  const deps = createFakeDeps({ sessions: [], workspaces: null });
-  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://114.132.184.78:8443", spki: "H".repeat(43) }));
-  const host = makeFakeHost();
-  deps.hostStore.list = async () => [host];
-  deps.hostStore.getCurrentHostId = async () => host.hostId;
   const updateBridge = makeUpdateBridge({
     manifest,
     // Native reports a DIFFERENT digest (a regression or a swapped file).
     download: { path: "/cache/updates/x.apk", sizeBytes: manifest.sizeBytes, sha256: "f".repeat(64) },
   });
-  const store = createAppStore({ ...deps, update: updateBridge, verifyUpdateSignature: async () => true });
+  const store = createAppStore(makeDeps(updateBridge, { verify: async () => true }));
   await store.getState().init();
   await tick();
   const status = await store.getState().downloadAndInstallUpdate();
@@ -220,15 +203,11 @@ test("a native download whose digest disagrees is never installed", async () => 
 async function updateFlow(overrides = {}, verifyUpdateSignature = async () => true) {
   const manifest = await manifestFor(await generateEd25519Identity());
   const bridge = Object.assign(makeUpdateBridge({ manifest }), overrides);
-  const deps = createFakeDeps({ sessions: [], workspaces: null });
-  await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify({ origin: "https://updates.example:8443", spki: "H".repeat(43) }));
-  const host = makeFakeHost();
-  deps.hostStore.list = async () => [host];
-  deps.hostStore.getCurrentHostId = async () => host.hostId;
-  const makeStore = () => createAppStore({ ...deps, update: bridge, verifyUpdateSignature });
+  const deps = makeDeps(bridge, { verify: verifyUpdateSignature });
+  const makeStore = () => createAppStore(deps);
   const store = makeStore();
   await store.getState().init();
-  return { store, bridge, manifest, makeStore };
+  return { store, bridge, manifest, makeStore, deps };
 }
 
 function deferred() {
@@ -257,7 +236,6 @@ test("dismissing installer keeps an offline-capable install action and never dow
   const state = () => store.getState();
   await state().downloadAndInstallUpdate();
   // No connection or gateway is required to reopen a cached installer.
-  store.setState({ currentHostId: null, hosts: [] });
   await state().checkForUpdate();
   assert.equal(state().updateStatus.kind, "ready-to-install", "checking cannot hide the cached installer");
   await state().installDownloadedUpdate();
@@ -280,7 +258,6 @@ test("redownload preflight failures retain the old offline installer", async () 
   bridge.requestManifest = async () => { throw new Error("network offline"); };
   result = await store.getState().downloadAndInstallUpdate({ redownload: true });
   assert.equal(result.kind, "ready-to-install", "a fetch error preserves the artifact");
-  store.setState({ currentHostId: null, hosts: [] });
   result = await store.getState().downloadAndInstallUpdate({ redownload: true });
   assert.equal(result.kind, "ready-to-install", "no gateway still permits the cached install");
   await store.getState().installDownloadedUpdate();
@@ -326,7 +303,6 @@ test("progress survives background/disconnection and completion does not launch 
   await store.getState().checkForUpdate();
   assert.equal(bridge.calls.download.length, 1, "duplicate taps/checks must not replace the task");
   store.getState().setForeground(false);
-  store.setState({ currentHostId: null });
   events.emit(snapshotFor(input, { status: "verifying", receivedBytes: manifest.sizeBytes }));
   assert.equal(store.getState().updateStatus.kind, "verifying");
   pending.resolve({ path: "/cache/update.apk", sizeBytes: manifest.sizeBytes, sha256: manifest.sha256 });

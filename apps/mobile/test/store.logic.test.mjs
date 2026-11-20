@@ -1,8 +1,7 @@
 /**
  * Pure UI-logic tests (`node --test apps/mobile/test/store.logic.test.mjs`).
- * Covers: pairing input safety, friendly error descriptions without secrets,
- * pending card state machine (no fake success), banner derivation, formatting
- * and self-test summaries.
+ * Covers the managed shell's pure helpers: friendly error descriptions without
+ * secrets, the pending card state machine (no fake success) and formatting.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -13,33 +12,17 @@ import {
   applyClosedToPending,
   applyRespondResult,
   buildQuestionAnswers,
-  checkPairingRaw,
-  closeCodeMeaning,
-  deriveConnectionBanner,
-  describePairingError,
-  formatFingerprint,
   formatOutcome,
-  formatRelativeTime,
-  isPairingPayloadExpired,
   makeRequestId,
-  paletteMatches,
-  skillInvocationDraft,
   mergePendingList,
-  normalizePairCode,
   pendingCardFromApproval,
   pendingCardFromQuestion,
   pendingStatusLabel,
   pendingStatusTone,
   redactSensitive,
-  selfTestStatusLabel,
   summarizeQuestionAnswers,
-  summarizeSelfTest,
   toggleQuestionOption,
-  validateManualPairing,
 } from "../src/store/logic.ts";
-
-const HOST_ID = "h_0123456789abcdef0123456789abcdef";
-const FP = "A".repeat(43);
 
 function approvalFrame(overrides = {}) {
   return {
@@ -75,90 +58,13 @@ function questionFrame(overrides = {}) {
   };
 }
 
-test("checkPairingRaw rejects http/https and foreign schemes", () => {
-  assert.equal(checkPairingRaw("https://evil.example/pair").ok, false);
-  assert.equal(checkPairingRaw("http://192.168.1.8:3780/").ok, false);
-  assert.equal(checkPairingRaw("dshmobilex://pair/v2?v=mobile%2Fv1").ok, false);
-  assert.equal(checkPairingRaw("   ").ok, false);
-  const long = "dshmobile://pair/v2?" + "a".repeat(3000);
-  const longResult = checkPairingRaw(long);
-  assert.equal(longResult.ok, false);
-  assert.match(longResult.title, /过长/);
-  assert.equal(checkPairingRaw("dshmobile://pair/v2?v=mobile%2Fv1").ok, true);
-});
-
-test("checkPairingRaw rejects embedded whitespace", () => {
-  const result = checkPairingRaw("dshmobile://pair/v2?u=wss://a b");
-  assert.equal(result.ok, false);
-  assert.match(result.title, /空白/);
-});
-
-test("normalizePairCode accepts Crockford with separators", () => {
-  assert.equal(normalizePairCode("k7q2-m4xz"), "K7Q2-M4XZ");
-  assert.equal(normalizePairCode(" K7Q2 M4XZ "), "K7Q2-M4XZ");
-  assert.equal(normalizePairCode("K7Q2-M4X"), null);
-  assert.equal(normalizePairCode("K7Q2-M4XI"), null); // I not in Crockford
-  assert.equal(normalizePairCode(""), null);
-});
-
-test("validateManualPairing enforces wss and field formats", () => {
-  const bad = validateManualPairing({ wsUrl: "http://192.168.1.8:3780/mobile/v2", pairCode: "K7Q2-M4XZ" });
-  assert.match(bad.wsUrl, /wss/);
-  const bad2 = validateManualPairing({ wsUrl: "ws://192.168.1.8:3780/mobile/v2", pairCode: "K7Q2-M4XZ" });
-  assert.match(bad2.wsUrl, /加密|wss/);
-  const bad3 = validateManualPairing({
-    wsUrl: "wss://192.168.1.8:3780/mobile/v2",
-    pairCode: "k7q2-m4xz",
-    hostId: "not-a-host",
-    hostPubKey: "short",
-    tlsFp: "short",
-  });
-  assert.ok(bad3.hostId);
-  assert.ok(bad3.hostPubKey);
-  assert.ok(bad3.tlsFp);
-  const good = validateManualPairing({
-    wsUrl: "wss://192.168.1.8:3780/mobile/v2",
-    pairCode: "K7Q2-M4XZ",
-    hostId: HOST_ID,
-    hostPubKey: FP,
-    tlsFp: FP,
-  });
-  assert.deepEqual(good, {});
-});
-
-test("isPairingPayloadExpired compares against clock", () => {
-  assert.equal(isPairingPayloadExpired({ exp: 1000 }, 999), false);
-  assert.equal(isPairingPayloadExpired({ exp: 1000 }, 1000), true);
-});
-
-test("redactSensitive hides pairing URIs and codes", () => {
-  const text = redactSensitive("failed for dshmobile://pair/v2?c=K7Q2-M4XZ and code K7Q2-M4XZ");
-  assert.ok(!text.includes("dshmobile://"));
-  assert.ok(!text.includes("K7Q2-M4XZ"));
-});
-
-test("describePairingError maps pin mismatch, code, rate limit and network errors", () => {
-  const pinError = Object.assign(new Error("TLS SPKI pin mismatch: expected A, got B"), { name: "TlsPinMismatchError" });
-  const pin = describePairingError(pinError);
-  assert.match(pin.title, /指纹/);
-  assert.match(pin.hint, /没有向电脑发送/);
-
-  const codeError = Object.assign(new Error("pairing code invalid, expired or already used"), {
-    code: "auth/pairing-code-invalid",
-  });
-  assert.match(describePairingError(codeError).title, /配对码/);
-
-  const limited = Object.assign(new Error("too many"), { code: "auth/pairing-rate-limited" });
-  assert.match(describePairingError(limited).title, /限速/);
-
-  const offline = describePairingError(new Error("connect ECONNREFUSED 192.168.1.8:3780"));
-  assert.match(offline.title, /无法连接/);
-
-  const parseFail = describePairingError(new TypeError("pairing URI missing field hk"));
-  assert.match(parseFail.title, /缺少必要字段/);
-
-  const leaky = describePairingError(new TypeError("pairing URI must use the dshmobile:// scheme for dshmobile://pair/v2?c=ABCD-EFGH"));
-  assert.ok(!leaky.hint.includes("ABCD-EFGH"));
+test("redactSensitive hides bearer tokens and platform enrollment keys", () => {
+  const raw = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and key tskey-auth-abc123";
+  const redacted = redactSensitive(raw);
+  assert.ok(!redacted.includes("eyJhbGciOiJIUzI1NiJ9.payload.sig"));
+  assert.ok(!redacted.includes("tskey-auth-abc123"));
+  assert.match(redacted, /Bearer \[已隐藏凭据\]/);
+  assert.equal(redactSensitive("a\n\n b   c"), "a b c");
 });
 
 test("approval card: commandText/diffText/displayReason pass through", () => {
@@ -321,58 +227,9 @@ test("question card keeps open/continued semantics", () => {
   assert.match(unavailable.statusDetail, /回合已结束/);
 });
 
-test("deriveConnectionBanner covers ready/reconnecting/revoked/fatal/offline", () => {
-  assert.equal(deriveConnectionBanner({ kind: "ready", generation: 1, hostBootId: "b", since: 0 }).visible, false);
-
-  const reconnecting = deriveConnectionBanner(
-    { kind: "reconnecting", attempt: 2, nextRetryInMs: 5000, lastCloseCode: 4009 },
-    { hasHost: true, now: 2000, receivedAt: 0 },
-  );
-  assert.equal(reconnecting.visible, true);
-  assert.equal(reconnecting.action, "retry");
-  assert.match(reconnecting.detail, /3 秒后重试/);
-  assert.match(reconnecting.detail, /4009/);
-
-  const revoked = deriveConnectionBanner({ kind: "revoked", reason: "binding revoked" });
-  assert.equal(revoked.action, "pair");
-  assert.equal(revoked.sticky, true);
-
-  const fatal = deriveConnectionBanner({ kind: "fatal", code: "tls", message: "pin mismatch" });
-  assert.equal(fatal.tone, "danger");
-
-  const offline = deriveConnectionBanner({ kind: "offline" }, { hasHost: false });
-  assert.match(offline.title, /还没有配对电脑/);
-  assert.equal(offline.action, "none");
-});
-
-test("diagnostics and formatting helpers", () => {
-  assert.match(closeCodeMeaning(4001), /吊销/);
-  assert.match(closeCodeMeaning(4009), /重启/);
-  assert.equal(formatFingerprint("ABCDEFGH"), "ABCD EFGH");
-  assert.equal(formatRelativeTime(0, 30_000), "刚刚");
-  assert.equal(formatRelativeTime(0, -1000), "刚刚");
-  assert.match(formatRelativeTime(3_600_000 * 2, 0), /小时前/);
+test("request ids stay within the protocol character budget", () => {
   const requestId = makeRequestId(1_760_000_000_000, () => 0.5);
   assert.match(requestId, /^[A-Za-z0-9._-]{8,128}$/);
-});
-
-test("skill gestures and palette filtering", () => {
-  assert.equal(skillInvocationDraft("", "obsidian-sync"), "/obsidian-sync ");
-  assert.equal(skillInvocationDraft("  帮我记一下  ", "obsidian-sync"), "/obsidian-sync 帮我记一下");
-  assert.equal(skillInvocationDraft("请用 /obsidian-sync 记一下", "obsidian-sync"), "请用 /obsidian-sync 记一下");
-  assert.equal(paletteMatches({ name: "compact", description: "压缩会话" }, "压"), true);
-  assert.equal(paletteMatches({ name: "compact", description: "压缩会话" }, "goal"), false);
-  assert.equal(paletteMatches({ name: "goal", description: "目标" }, "  "), true);
-});
-
-test("self test summaries", () => {
-  const summary = summarizeSelfTest([
-    { id: "a", label: "A", status: "pass" },
-    { id: "b", label: "B", status: "fail" },
-    { id: "c", label: "C", status: "skip" },
-  ]);
-  assert.deepEqual(summary, { ok: false, passed: 1, failed: 1, skipped: 1 });
-  assert.equal(selfTestStatusLabel("pass"), "PASS");
-  assert.equal(summarizeSelfTest([{ id: "a", label: "A", status: "pass" }]).ok, true);
-  assert.equal(summarizeSelfTest([]).ok, false);
+  assert.equal(makeRequestId(1, () => 0).length, makeRequestId(1, () => 0).length);
+  assert.notEqual(makeRequestId(1, () => 0.1), makeRequestId(1, () => 0.2));
 });

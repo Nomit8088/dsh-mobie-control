@@ -228,7 +228,7 @@ APK：仓库路径为 `apps/mobile/android/app/build/outputs/apk/debug/app-debug
 ```powershell
 adb devices                                   # 期望 emulator-5554
 adb install -r apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
-# 协议层日志（AppClient/Connection 使用 logger，ReactNativeJS 前缀）
+# 协议层日志（业务层与原生传输使用 logger，ReactNativeJS 前缀）
 adb logcat -s ReactNativeJS:V *:S
 # 只看本模块相关的 native 崩溃/异常
 adb logcat -s AndroidRuntime:E ExpoModules:V ReactNativeJS:V

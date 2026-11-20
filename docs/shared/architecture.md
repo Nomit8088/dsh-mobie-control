@@ -49,13 +49,13 @@ App / AppNavigator / screens / UI
           Kotlin Expo 原生模块
 ```
 
-[store](../../apps/mobile/src/store/store.ts)管理导航、会话、队列和状态；[AppClient](../../apps/mobile/src/protocol/app-client.ts)管理 tailnet 重连、恢复与 RPC。界面通过依赖契约调用业务，传输与原生实现集中在 bootstrap 接线。
+[store](../../apps/mobile/src/store/store.ts)管理导航、会话、队列和状态；`AppClient`管理 tailnet 重连、恢复与 RPC。界面通过依赖契约调用业务，传输与原生实现集中在 bootstrap 接线。
 
 手机控制 v2 将本地助手与各 `hostId + bindingId` 区分为来源，任务绑定 owner/origin、连接和 generation。手机端[ControlService](../../apps/mobile/src/device/control-service.ts)为授权与任务权威，原生层执行前继续检查，SQLite 操作账本用于派发记录。详见[手机控制](../app/device-control.md)。
 
 ## 消息提醒与后台连接
 
-App 的[通知运行时](../../apps/mobile/src/native/notification-runtime.ts)负责按 `hostId + bindingId` 持久保存独立的消息/后台开关、连接编排、去重和快捷操作；[通知契约](../../apps/mobile/src/contracts/notifications.ts)供 store 与界面调用。当前正在查看的电脑复用主 AppClient，其他启用提醒或后台连接的电脑使用独立客户端；每个绑定仍只保留一个实际业务连接，不把通知层变成第二个授权权威。
+App 的`通知运行时`负责按 `hostId + bindingId` 持久保存独立的消息/后台开关、连接编排、去重和快捷操作；[通知契约](../../apps/mobile/src/contracts/notifications.ts)供 store 与界面调用。当前正在查看的电脑复用主 AppClient，其他启用提醒或后台连接的电脑使用独立客户端；每个绑定仍只保留一个实际业务连接，不把通知层变成第二个授权权威。
 
 用户启用后台运行后，Android 前台服务和 Headless JS 维持 App 进程存活期的连接、心跳及重连，服务通知显示当前运行状态。未启用后台的连接在退后台时停止，返回前台可恢复；手动断开记录持久暂停，只有显式连接/重试解除。原生通知点击和按钮进入操作队列，运行时复核来源和最新请求，store 保留离线导航目标并在连接 ready 后打开。
 
@@ -78,7 +78,7 @@ bridge 的[主会话通知服务](../../packages/dsh-mobile-bridge/src/notificat
 | `tools/android-env`、`tools/ui-preview`、`tools/brand-assets`、`tools/mobile-spikes` | App |
 | `tools/release/publish.mjs`、`upload.mjs` | App 的签名与分发流程（依赖网关管理接口） |
 | `deploy/` | Gateway 部署资产 |
-| `tools/mobile-e2e`、`tools/reducer-fixtures`、`tools/tls-lab` | 跨模块验证 |
+| `tools/mobile-e2e`（仅保留 tailnet/dsh 辅助）、`tools/reducer-fixtures`、`tools/tls-lab` | 跨模块验证 |
 | `tools/docs`、`tools/release/module-release.mjs` | 仓库公共治理 |
 
 工具留在现有稳定路径，模块指南提供入口。开发联调使用独立数据目录与端口，当前 GUI/线上连接不随文档或版本整理自动重启。

@@ -47,7 +47,7 @@
 | 设备授权 | [store](../../../packages/dsh-mobile-bridge/src/store.ts) 的绑定只有 `operator`，没有账号归属；[auth](../../../packages/dsh-mobile-bridge/src/auth.ts) 检查绑定、吊销和 epoch | 增加实例 owner、绑定账号归属及统一资源授权上下文 |
 | 工作区 | [workspaces](../../../packages/dsh-mobile-bridge/src/workspaces.ts) 已有列表、创建、重命名、移除；会话按工作区组织 | 复用已有业务，增加归属/授权；不重复实现注册表 |
 | 会话等业务 | [分发器](../../../packages/dsh-mobile-bridge/src/bridge.ts) 对实例共享控制器调用；当前配对手机按同实例操作员使用 | 先隔离实例，再覆盖会话、pending、通知、文件等全部访问面 |
-| App 作用域 | [聊天正文缓存](../../../apps/mobile/src/store/chat-history-cache.ts) 已有 host/binding/boot 分区；[store](../../../apps/mobile/src/store/store.ts) 的会话列表缓存 key 只含 archived/workspace/query | 列表与 sessionIndex 纳入完整实例作用域；该跨电脑路径有静态证据，需定向复现与回归，本文不宣称已修复 |
+| App 作用域 | `聊天正文缓存` 已有 host/binding/boot 分区；[store](../../../apps/mobile/src/store/store.ts) 的会话列表缓存 key 只含 archived/workspace/query | 列表与 sessionIndex 纳入完整实例作用域；该跨电脑路径有静态证据，需定向复现与回归，本文不宣称已修复 |
 | 手机内嵌网络 | 当前开发原型经 [Go 模块](../../../apps/mobile/modules/cetus-tailnet-go/README.md) 与受认证 loopback SOCKS 接入；[原生客户端](../../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PinnedTls.kt) 继续 OkHttp pin 校验并按 pin/网络代次缓存，[传输契约](../../../apps/mobile/src/contracts/transport.ts) 补请求取消 | 已完成构建与离线 TLS/WSS 纵向回归；仍须第 3.5 节真实授权、两手机及成本门槛 |
 | 网络诊断 | [诊断契约](../../../apps/mobile/src/contracts/diagnostics.ts) 仅 `tailnet`；该字段表示应用路径 | 复用应用路径定义，显示 tailnet 主机连接；Tailscale P2P 类型作为独立、可未知的测量，不为旧客户端保留专门兼容路径 |
 | 插件交互 | [mobileInteractions](../../../packages/dsh-mobile-bridge/src/plugin-interactions.ts) 是已有会话内的受限表单/动作，handler 有短时限 | 顶级资料库采用独立可选契约；不把长任务塞入插件卡片 handler |
@@ -111,7 +111,7 @@ adminPort: 3781
 - 升级时按第 11 节停用旧实例、隔离旧 bridge 身份与手机配对数据；新版读取明确配置的 Tailscale 监听地址后，再签发新的配对码。只更改二维码地址但监听不可达仍视为配置失败。
 - 新配对只接受有效 `wss` 主机、端口和产品路径，重新保存经配对验证的 SPKI、主机公钥与新 binding；不从旧配对记录复制信任或账号归属。
 - 新版后续若需要改变地址，首期要求断开并忘记该绑定、在本机管理端撤销对应绑定后重新配对；不提供保留原 binding 的在线编辑承诺。旧订阅、通知客户端及原生动作必须随精确解绑退役，迟到回调不能恢复已忘记的绑定。
-- [App 连接](../../../apps/mobile/src/protocol/app-client.ts)只保留 tailnet；清除旧 relay 偏好、绑定及远端授权，不导入旧路径或凭据。
+- `App 连接`只保留 tailnet；清除旧 relay 偏好、绑定及远端授权，不导入旧路径或凭据。
 - 更新源与业务中继分开处理。首轮升级使用另行交付的签名 APK；独立更新源仅从当前旧电脑或唯一合法旧源提取公开 HTTPS origin/pin，多源不猜，不迁移凭据，用户可单独配置；APK 固定验签公钥保持，不为更新强制业务经 Gateway。
 - 当前 Android 是 SPKI 固定路径，证书缺新地址 SAN 不应直接推导为必须轮换密钥。全量初始化产生新身份时按新配对建立信任；浏览器打开 OpenFilm 的 HTTPS、Cookie 与主机名验证另行设计。
 
@@ -418,7 +418,7 @@ DSH、文件系统和 bridge 数据库之间没有分布式事务。实施时为
 | --- | --- | --- |
 | protocol | 现有 frames/methods/constants；新增 account/extension/library 类型文件 | 版本化类型、校验、错误、资源作用域和能力协商；不复制常量 |
 | bridge | config、store、auth、bridge 分发、各业务 service | owner 与授权上下文、端点配置、结果发布守卫；扩展注册、探测与本地关联账本 |
-| App | contracts、bootstrap、host-store、store、notification-runtime | 新账号分区、重新初始化与精确解绑、统一 Scope；编译期页面注册与独立扩展状态；不建设旧绑定迁移与在线地址编辑 |
+| App | contracts、bootstrap、store、agent/platform-overlay | 新账号分区、重新初始化与精确解绑、统一 Scope；编译期页面注册与独立扩展状态；不建设旧绑定迁移与在线地址编辑（2026-11-20 起 App 只保留平台托管流程，独立电脑配对源码已删除） |
 | App 原生 | 独立用户态网络模块、现有 pinned TLS、通知与构建接线 | 单 APK 节点登录/存储/生命周期与 HTTPS/WSS 适配；连接池按网络路径和节点代次隔离；保留 pin 和权限边界，原型通过后冻结接口并真实 Android 回归 |
 | Gateway | 独立 APK 分发 | 无业务准入、透传或账号权威；保留签名清单与产物 |
 | 部署/工具 | 后续新增各模块脚本和运维指南 | Mac/Windows 实例清单、启动监督、备份恢复、诊断；不把账号清单写成秘密分发包 |

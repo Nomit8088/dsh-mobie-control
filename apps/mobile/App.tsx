@@ -246,7 +246,7 @@ function ManagedSession({ deps, client, onBootError }: { deps: AppDependencies; 
 }
 
 function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootError: (failed: boolean) => void }) {
-  const store = useMemo(() => createAppStore({ ...deps, diagnostics: deps.createSessionDiagnostics?.() ?? deps.diagnostics }), [deps]);
+  const store = useMemo(() => createAppStore(deps), [deps]);
   const { resolvedScheme } = useTheme();
   useEffect(() => {
     const sync = () => onBootError(store.getState().bootError !== undefined);

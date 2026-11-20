@@ -1,7 +1,8 @@
 /**
  * AppNavigator: the custom lightweight navigation stack (no expo-router).
  * Renders the top route of `store.routes`; Android hardware back pops the
- * stack (and closes the active session subscription when leaving chat).
+ * stack. The managed shell has only the platform home, its detail pages and
+ * settings, so there is no chat session to close on back.
  */
 import { useEffect } from "react";
 import { ActivityIndicator, BackHandler, Text, View } from "react-native";
@@ -22,23 +23,13 @@ export function AppNavigator() {
   const ready = useAppStore((state) => state.ready);
   const bootError = useAppStore((state) => state.bootError);
   const routes = useAppStore((state) => state.routes);
-  const route = routes[routes.length - 1] ?? { name: "hosts" as const };
+  const route = routes[routes.length - 1] ?? { name: "home" as const };
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       const state = store.getState();
       const before = state.routes;
-      const top = before[before.length - 1];
-      if (top?.name === "chat" || top?.name === "draft") {
-        // Chat is a detail page: the hardware back button must always take the
-        // user back to the list it was opened from, even if a stale stack left
-        // chat as the root route (previously this was a dead end).
-        state.leaveChat();
-      } else if (before.length > 1) {
-        // A route opened *by* the chat (deliverable preview) pops back into the
-        // chat first; only the next press leaves it.
-        state.back();
-      }
+      if (before.length > 1) state.back();
       // Only claim the key when it actually did something. Returning `true` for
       // a no-op back press is indistinguishable from a frozen UI ("按了没反应"),
       // so a press that changed nothing is handed back to the system instead.
