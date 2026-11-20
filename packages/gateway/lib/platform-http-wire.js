@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { RESOURCE_DRAWER_SCRIPT } from "./platform-console-resource-script.js";
+import { CONSOLE_FILTER_SCRIPT } from "./platform-console-filter-script.js";
 import { PLATFORM_MAX_HTTP_BODY_BYTES, isPlatformBase64url, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, platformInteger, } from '@dsh-mobile/protocol';
 import { PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { CONSOLE_STYLE_SOURCE } from "./platform-console-style.js";
@@ -123,7 +124,9 @@ export function checkCsrf(expected, supplied) {
     requirePlatform(expected && tokenCheck(supplied) && timingSafeEqual(Buffer.from(expected), Buffer.from(supplied)), 'permission/denied');
 }
 const defaultPolicy = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
-const drawerSource = `'sha256-${createHash('sha256').update(RESOURCE_DRAWER_SCRIPT).digest('base64')}'`;
+const consoleScripts = [RESOURCE_DRAWER_SCRIPT, CONSOLE_FILTER_SCRIPT].map(script => ({
+    markup: `<script>${script}</script>`, source: `'sha256-${createHash('sha256').update(script).digest('base64')}'`,
+}));
 export function safeHeaders(res) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -140,8 +143,9 @@ export function htmlResponse(res, status, body) {
     // A same-origin form POST needs its real Origin. Chromium can send Origin: null
     // when the document's referrer policy is no-referrer.
     if (!res.hasHeader('Content-Security-Policy') || res.getHeader('Content-Security-Policy') === defaultPolicy) {
-        const scriptPolicy = body.includes(`<script>${RESOURCE_DRAWER_SCRIPT}</script>`) ? `; script-src ${drawerSource}` : '';
-        res.setHeader('Content-Security-Policy', `${defaultPolicy}; style-src ${CONSOLE_STYLE_SOURCE}${scriptPolicy}`);
+        const scripts = consoleScripts.filter(({ markup }) => body.includes(markup)).map(({ source }) => source);
+        const scriptPolicy = scripts.length ? `; script-src ${scripts.join(' ')}` : '';
+        res.setHeader('Content-Security-Policy', `${defaultPolicy}; img-src 'self'; style-src ${CONSOLE_STYLE_SOURCE}${scriptPolicy}`);
     }
     res.writeHead(status, {
         'Content-Type': 'text/html; charset=utf-8',

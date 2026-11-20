@@ -56,9 +56,23 @@ export async function runPlatformCommand(cmd, values) {
             throw new Error('App APK admission requires --apk-java-path, --apk-apksigner-jar and --apk-certificate-sha256 together');
         }
         const apkSignature = javaPath && apksignerJarPath && certificateSha256 ? { javaPath, apksignerJarPath, certificateSha256 } : undefined;
-        const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), signingKey: readFileSync(resolve(keyFile)), port,
+        const timeoutMs = (label, value) => {
+            if (value === undefined)
+                return undefined;
+            const ms = Number(value);
+            if (!Number.isSafeInteger(ms) || ms <= 0)
+                throw new Error(`invalid --${label} (expected positive integer milliseconds)`);
+            return ms;
+        };
+        const timeouts = {
+            headersMs: timeoutMs('headers-timeout-ms', values['headers-timeout-ms']),
+            requestMs: timeoutMs('request-timeout-ms', values['request-timeout-ms']),
+            uploadMs: timeoutMs('upload-timeout-ms', values['upload-timeout-ms']),
+            downloadMs: timeoutMs('download-timeout-ms', values['download-timeout-ms']),
+        };
+        const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), signingKey: readFileSync(resolve(keyFile)), port, timeouts,
             distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature } });
-        console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort }));
+        console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort, timeouts: live.timeouts }));
         const shutdown = () => { void live.close(); };
         process.once('SIGINT', shutdown);
         process.once('SIGTERM', shutdown);

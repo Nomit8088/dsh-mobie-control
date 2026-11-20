@@ -2,15 +2,21 @@ import { readFileSync } from 'node:fs';
 import { PlatformHttpError, requirePlatform } from './platform-common.ts';
 
 const api = 'https://api.tailscale.com/api/v2';
-const attribute = 'custom:cetusEnrollment';
 const safeId = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,512}$/.test(v);
 const record = (v: unknown): Record<string, unknown> => {
   requirePlatform(v && typeof v === 'object' && !Array.isArray(v), 'overlay/unavailable');
   return v as Record<string, unknown>;
 };
+// Ownership proof: the gateway derives a per-registration hostname `cetus-phone-<suffix>`
+// and mints the key with only the `tag:phone` tag. A tailnet node counts as this
+// registration's node when it is not external, carries exactly `tag:phone`, and its hostname
+// equals the derived one. A server-assigned custom posture attribute would be stronger, but
+// writing nodeAttributes needs a paid Tailscale plan (Free tailnets answer 403
+// "feature not available on current billing plan"), so this is the accepted boundary: only
+// this OAuth client or a tailnet administrator can create a tag:phone node under that name.
 export interface OverlayCloud {
   mint(marker: string): Promise<{ keyId: string; authKey: string; expiresAt: number }>;
-  owned(marker: string, filter?: string): Promise<{ id: string; hostname: string }[]>;
+  owned(hostname: string, filter?: string): Promise<{ id: string; hostname: string }[]>;
   revokeKey(id: string): Promise<void>;
   remove(id: string): Promise<void>;
 }
@@ -48,11 +54,11 @@ export class TailscaleCloud implements OverlayCloud {
   private get network() { return `/tailnet/${encodeURIComponent(this.tailnet)}`; }
   async mint(marker: string) {
     const key = await this.call(this.network + '/keys', 'POST', { description: 'Cetus phone ' + marker, expirySeconds: 300,
-      capabilities: { devices: { create: { reusable: false, ephemeral: false, preauthorized: true, tags: ['tag:phone'], nodeAttributes: { [attribute]: marker } } } } });
+      capabilities: { devices: { create: { reusable: false, ephemeral: false, preauthorized: true, tags: ['tag:phone'] } } } });
     requirePlatform(safeId(key.id) && safeId(key.key) && key.key.startsWith('tskey-auth-') && typeof key.expires === 'string' && Number.isFinite(Date.parse(key.expires)), 'overlay/unavailable');
     return { keyId: key.id, authKey: key.key, expiresAt: Date.parse(key.expires) };
   }
-  async owned(marker: string, filter?: string) {
+  async owned(hostname: string, filter?: string) {
     const { devices } = await this.call(this.network + '/devices?fields=all');
     requirePlatform(Array.isArray(devices), 'overlay/unavailable');
     const matches: { id: string; hostname: string }[] = [];
@@ -64,8 +70,7 @@ export class TailscaleCloud implements OverlayCloud {
         continue;
       }
       requirePlatform(safeId(d.nodeId) && typeof d.hostname === 'string', 'overlay/unavailable');
-      const result = await this.call(`/device/${d.nodeId}/attributes`);
-      if (record(result.attributes)[attribute] !== marker) {
+      if (d.hostname.toLowerCase() !== hostname.toLowerCase()) {
         requirePlatform(!filter, 'overlay/mismatch');
         continue;
       }

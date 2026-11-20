@@ -107,6 +107,12 @@ export class PlatformApi {
             requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
             subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
         }
+        else if (path === enrollPath || path === nodePath) {
+            // Overlay calls are phone-scoped but keep the `app-register` purpose and carry no host, so a client may
+            // bind its own registrationId into the proof identity (the App does). The registration itself is still
+            // authorized against the caller's account in the enroll/report handler.
+            requirePlatform(hostId === null);
+        }
         else
             requirePlatform(hostId === null && registrationId === null);
         return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject };

@@ -4,7 +4,7 @@ export interface OverlayCloud {
         authKey: string;
         expiresAt: number;
     }>;
-    owned(marker: string, filter?: string): Promise<{
+    owned(hostname: string, filter?: string): Promise<{
         id: string;
         hostname: string;
     }[]>;
@@ -28,7 +28,7 @@ export declare class TailscaleCloud implements OverlayCloud {
         authKey: string;
         expiresAt: number;
     }>;
-    owned(marker: string, filter?: string): Promise<{
+    owned(hostname: string, filter?: string): Promise<{
         id: string;
         hostname: string;
     }[]>;

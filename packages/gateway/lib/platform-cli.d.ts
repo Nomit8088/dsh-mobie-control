@@ -17,5 +17,9 @@ export interface PlatformCliOptions {
     'apk-java-path'?: string;
     'apk-apksigner-jar'?: string;
     'apk-certificate-sha256'?: string;
+    'headers-timeout-ms'?: string;
+    'request-timeout-ms'?: string;
+    'upload-timeout-ms'?: string;
+    'download-timeout-ms'?: string;
 }
 export declare function runPlatformCommand(cmd: string, values: PlatformCliOptions): Promise<void>;

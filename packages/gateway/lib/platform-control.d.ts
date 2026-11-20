@@ -80,7 +80,9 @@ export type ConsoleDelivery = Pick<ControlDelivery, 'kind' | 'operationId' | 'de
     state: 'pending' | 'unverified' | 'unknown' | 'applied' | 'blocked' | 'failed';
 };
 import { type OverlayView } from './platform-overlay.ts';
+export declare const phoneAliasMaxLength = 128;
 export type ConsolePhone = PhoneRegistration & OverlayView & {
+    alias: string | null;
     revision: number;
     lastAppActivityAt: number | null;
 };
@@ -148,6 +150,7 @@ export declare class PlatformControl {
     registerHost(input: HostRegistrationInput): PlatformInstance;
     setHostAlias(accountId: string, hostId: string, value: string): void;
     registerPhone(accountId: string, input: PhoneRegistrationInput): PhoneRegistration;
+    setPhoneAlias(accountId: string, registrationId: string, value: string): void;
     hostKey(hostId: string): {
         publicKey: string;
         keyFingerprint: string;
@@ -160,6 +163,8 @@ export declare class PlatformControl {
     } | null;
     private instanceRows;
     instances(accountId: string, admin?: boolean): PlatformInstance[];
+    private registrationRows;
+    private registrationView;
     registrations(accountId: string, admin?: boolean): (PhoneRegistration & OverlayView & {
         revision: number;
     })[];

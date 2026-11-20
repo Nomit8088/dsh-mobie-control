@@ -43,7 +43,7 @@ export class PlatformOverlay {
             const prior = this.row(id);
             requirePlatform(prior?.status !== 'revoke_pending', 'overlay/unavailable');
             if (prior && prior.status !== 'revoked') {
-                const found = await cloud.owned(prior.marker, prior.tailscale_device_id ?? undefined);
+                const found = await cloud.owned(prior.hostname, prior.tailscale_device_id ?? undefined);
                 const bound = this.store.transaction(now => {
                     authorize();
                     const current = this.row(id);
@@ -100,7 +100,7 @@ export class PlatformOverlay {
         const row = this.store.transaction(() => { authorize(); return this.row(input.registrationId); });
         requirePlatform(row, 'resource/not-found');
         requirePlatform((row.status === 'pending' || row.status === 'enrolled') && input.hostname === row.hostname, 'overlay/mismatch');
-        const devices = await this.cloudApi().owned(row.marker, input.tailscaleDeviceId);
+        const devices = await this.cloudApi().owned(row.hostname, input.tailscaleDeviceId);
         requirePlatform(devices.length === 1 && devices[0].hostname === row.hostname, 'overlay/mismatch');
         this.store.transaction(now => {
             authorize();
@@ -118,7 +118,7 @@ export class PlatformOverlay {
             const cloud = this.cloudApi();
             if (row.last_key_id)
                 await cloud.revokeKey(row.last_key_id);
-            const devices = await cloud.owned(row.marker, row.tailscale_device_id ?? undefined);
+            const devices = await cloud.owned(row.hostname, row.tailscale_device_id ?? undefined);
             requirePlatform(devices.length <= 1, 'overlay/mismatch');
             for (const device of devices)
                 await cloud.remove(device.id);

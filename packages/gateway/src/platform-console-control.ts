@@ -1,7 +1,7 @@
 import type { ControlOperation, PlatformStatus } from '@dsh-mobile/protocol';
 import type { PlatformAccount } from './platform-auth.ts';
-import { accountLabel, code, consoleTable, CONSOLE_ROUTES as routes, escape, form, hidden, operationForm, page, rows, time, type ConsoleContext } from './platform-console.ts';
-import { hostAliasMaxLength } from './platform-control.ts';
+import { accountLabel, code, consoleTable, CONSOLE_ROUTES as routes, escape, form, hidden, icon, mascot, operationForm, page, renameAction, rows, time, type ConsoleContext } from './platform-console.ts';
+import { hostAliasMaxLength, phoneAliasMaxLength } from './platform-control.ts';
 import type { ConsoleDelivery, ConsoleHost, ConsoleHostAccess, ConsoleInventory, ConsoleOperation, ConsolePhone, PlatformControl } from './platform-control.ts';
 import { RESOURCE_DRAWER_SCRIPT } from './platform-console-resource-script.ts';
 import { wholeDomainConsent } from './platform-fixed-domain.ts';
@@ -29,6 +29,9 @@ const states: Record<string, string> = {
   current: '有效', expired: '已过期', unconfirmed: '待确认', exclusive: '独享', shared: '共享', unassigned: '待分配',
 };
 const stateLabel = (value: string) => states[value] ?? escape(value);
+const statePill = (value: string) => `<span class="pill ${['approved', 'enabled', 'online'].includes(value) ? 'active'
+  : ['disabled', 'rejected', 'revoked', 'offline'].includes(value) ? 'off' : value === 'pending' ? 'pending' : ''}">${stateLabel(value)}</span>`;
+const contactPill = (contact: ConsoleHost['contact']) => `<span class="pill ${contact === 'online' ? 'active' : contact === 'offline' ? 'off' : ''}">${({ online: '在线', offline: '离线', unobserved: '尚无联系' })[contact]}</span>`;
 
 const syncLabels: Record<ConsoleHost['sync'], string> = {
   synced: '已同步', pending: '等待实例同步', unverified: '等待核实',
@@ -43,9 +46,16 @@ const operationLabels: Record<ControlOperation['status'], string> = {
   failed: '失败', unknown: '等待核实',
 };
 const hostLabel = ({ host, displayName }: ConsoleHost) => `${displayName} · ${host.hostId}`;
-const phoneLabel = (phone: ConsolePhone) => `${phone.deviceId} · ${phone.registrationId}`;
+const phoneName = (phone: ConsolePhone) => phone.alias ?? `手机 · ${phone.deviceId.slice(-8)}`;
 const hostLink = (view: ConsoleHost) => link(hostPath(view.host.hostId), hostLabel(view));
-const phoneLink = (phone: ConsolePhone) => link(phonePath(phone.registrationId), phoneLabel(phone));
+const phoneLink = (phone: ConsolePhone) => link(phonePath(phone.registrationId), phoneName(phone));
+const entity = (path: string, label: string, reference: string) =>
+  `<a class="entity" href="${escape(path)}">${escape(label)}</a><small class="identifier">${code(reference)}</small>`;
+const accountCell = (id: string, accounts: readonly PlatformAccount[]) => {
+  const account = accounts.find(account => account.accountId === id);
+  return account ? entity(userPath(id), account.displayName, `@${account.username}`) : link(userPath(id), id);
+};
+const deviceStatus = (approval: string, status: string) => `<div class="status-group">${statePill(approval)}${statePill(status)}</div>`;
 const userLink = (id: string, accounts: readonly PlatformAccount[]) => {
   const account = accounts.find(account => account.accountId === id);
   return link(userPath(id), account ? accountLabel(account) : id);
@@ -61,24 +71,45 @@ export function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], p
     const label = `${versionProduct[report.product]} ${versionNumber(report)}`;
     versionCounts.set(label, (versionCounts.get(label) ?? 0) + 1);
   }
-  return page('概览', `<p>当前账号 ${escape(accountLabel(context.principal.account))}。</p>
-    ${resourceAttention}
-    ${section('待审核设备', list([
-      ...hosts.filter(({ host }) => host.approval === 'pending').map(hostLink),
-      ...phones.filter(phone => phone.approval === 'pending').map(phone => `${phoneLink(phone)} · 账号 ${code(phone.accountId)}`),
-    ], '暂无待审核设备。'))}
-    ${section('实例运行状态', list(hosts.map(view => `${hostLink(view)} · ${contactLabels[view.contact]} · 策略 ${stateLabel(view.policy)} · ${syncLabels[view.sync]} · 最近签名联系 ${time(view.lastContactAt)}`), '暂无已登记实例。'))}
-    ${section('待确认操作', list(operations.map(operationListItem), '暂无待确认操作。'))}
-    ${section('已上报版本', list([...versionCounts].map(([label, count]) => `${label} · ${count}`), '暂无版本上报。') + `<p>${link(routes.versions, '查看版本清单')}</p>`)}`, context, routes.overview);
+  const pending = [
+    ...hosts.filter(({ host }) => host.approval === 'pending').map(hostLink),
+    ...phones.filter(phone => phone.approval === 'pending').map(phoneLink),
+  ];
+  const stats = [
+    ['computer', '已登记电脑', hosts.length, `${routes.devices}#computers`],
+    ['phone', '已登记手机', phones.length, `${routes.devices}#phones`],
+    ['instances', '在线实例', hosts.filter(({ contact }) => contact === 'online').length, routes.instances],
+    ['operations', '待审核设备', pending.length, '#pending-devices'],
+  ] as const;
+  return page('概览', `<div class="hero"><div class="hero-copy"><h2>你好，${escape(context.principal.account.displayName)}</h2>
+      <p>查看设备登记、实例连接和待处理的审核。</p><a class="button" href="${routes.devices}">管理设备 ${icon('arrow')}</a></div>${mascot('hero-mascot', 260)}</div>
+    <nav class="stats" aria-label="管理概况">${stats.map(([glyph, label, count, path]) => `<a class="stat" href="${path}">${icon(glyph)}<strong>${count}</strong><span>${label}</span></a>`).join('')}</nav>
+    <div class="cards">
+      <section class="panel" id="pending-devices" tabindex="-1"><h2>待审核设备</h2>${list(pending, '暂无待审核设备。')}</section>
+      ${section('待确认操作', list(operations.map(operationListItem), '暂无待确认操作。'))}
+    </div>
+    ${section('实例运行状态', consoleTable('最近签名联系', ['实例', '连接', '策略', '同步', '最近联系'], hosts.map(view => [
+      entity(hostPath(view.host.hostId), view.displayName, view.host.hostId), contactPill(view.contact), stateLabel(view.policy), syncLabels[view.sync], time(view.lastContactAt),
+    ]), '暂无已登记实例。'))}
+    <div class="cards">${resourceAttention}
+    ${section('已上报版本', list([...versionCounts].map(([label, count]) => `${label} · ${count}`), '暂无版本上报。') + `<p>${link(routes.versions, '查看版本清单')}</p>`)}</div>`, context, routes.overview);
 }
 
 export function consoleDevices(context: ConsoleContext, accounts: readonly PlatformAccount[], hosts: ConsoleHost[], phones: ConsolePhone[], appVersions: ReadonlyMap<string, PlatformVersionInventoryItem>): string {
-  const computers = hosts.map(view => [hostLink(view), code(view.host.hostKeyFingerprint), `Bridge ${escape(view.host.bridgeVersion)} · DSH ${escape(view.host.dshVersion)}`,
-    stateLabel(view.host.approval), stateLabel(view.host.status), contactLabels[view.contact], time(view.lastContactAt)]);
-  const registrations = phones.map(phone => [phoneLink(phone), userLink(phone.accountId, accounts), code(phone.deviceKeyFingerprint),
-    versionNumber(appVersions.get(phone.registrationId)), stateLabel(phone.approval), stateLabel(phone.status), time(phone.lastAppActivityAt)]);
-  return page('设备', section('电脑', consoleTable('已登记电脑', ['显示名称', '密钥指纹', '版本', '审核状态', '启用状态', '在线状态', '最近联系'], computers, '暂无已登记电脑。'))
-    + section('手机登记', consoleTable('已登记手机', ['设备', '关联账号', '密钥指纹', 'App 版本', '审核状态', '启用状态', '最近活动'], registrations, '暂无已登记手机。')), context, routes.devices);
+  const computers = hosts.map(view => {
+    const path = hostPath(view.host.hostId);
+    return [entity(path, view.displayName, view.host.hostId), `Bridge ${escape(view.host.bridgeVersion)}<small>DSH ${escape(view.host.dshVersion)}</small>`,
+      deviceStatus(view.host.approval, view.host.status), contactPill(view.contact), time(view.lastContactAt, '尚未联系', true), renameAction(path, view.displayName)];
+  });
+  const registrations = phones.map(phone => {
+    const name = phoneName(phone);
+    const path = phonePath(phone.registrationId);
+    return [entity(path, name, phone.registrationId), accountCell(phone.accountId, accounts),
+      versionNumber(appVersions.get(phone.registrationId)), deviceStatus(phone.approval, phone.status), time(phone.lastAppActivityAt, '尚未上报', true), renameAction(path, name)];
+  });
+  return page('设备', `<nav class="tabs" aria-label="设备类型"><a href="#computers">电脑 · ${hosts.length}</a><a href="#phones">手机 · ${phones.length}</a></nav>
+    <section class="panel" id="computers" tabindex="-1"><h2>电脑</h2>${consoleTable('已登记电脑', ['电脑', '版本', '状态', '连接', '最近联系', '操作'], computers, '暂无已登记电脑。', '查找电脑')}</section>
+    <section class="panel" id="phones" tabindex="-1"><h2>手机登记</h2>${consoleTable('已登记手机', ['手机', '关联账号', 'App 版本', '状态', '最近活动', '操作'], registrations, '暂无已登记手机。', '查找手机')}</section>`, context, routes.devices);
 }
 
 function select(name: string, label: string, options: [string, string][], selected?: string): string {
@@ -102,21 +133,36 @@ function reviewForms(context: ConsoleContext, kind: 'instance' | 'registration',
 export function consolePhone(context: ConsoleContext, phone: ConsolePhone, peers: ConsolePhone[], accounts: readonly PlatformAccount[], instances: string, report: PlatformVersionInventoryItem | undefined): string {
   const related = peers.filter(peer => peer.registrationId !== phone.registrationId && peer.deviceId === phone.deviceId);
   const changed = related.some(peer => peer.accountId === phone.accountId && peer.deviceKeyFingerprint !== phone.deviceKeyFingerprint);
-  return page('手机登记详情', `${rows([['登记编号', code(phone.registrationId)], ['设备 ID', code(phone.deviceId)],
-    ['账号', userLink(phone.accountId, accounts)], ['密钥指纹', code(phone.deviceKeyFingerprint)],
-    ['审核状态', stateLabel(phone.approval)], ['启用状态', stateLabel(phone.status)], ['最近 App 活动', time(phone.lastAppActivityAt)],
-    ['Overlay 状态', phone.overlayStatus ? { pending: '等待节点入网', enrolled: '已入网', revoke_pending: '节点待踢', revoked: '节点已撤销' }[phone.overlayStatus] : '尚未入网'],
-    ['Overlay 主机名', phone.overlayHostname ? code(phone.overlayHostname) : '—'], ['已上报 App 版本', versionNumber(report)], ['最近版本上报', time(report?.lastReportedAt ?? null)],
-    ['最近审核', time(phone.reviewedAt)], ['审核人', phone.reviewedBy ? userLink(phone.reviewedBy, accounts) : '尚未审核'],
-    ['登记时间', time(phone.createdAt)], ['修订号', code(phone.revision)]])}
-    ${changed ? '<p><strong>此账号的同一设备 ID 已更换密钥指纹。</strong> 批准前请核实新身份。</p>' : ''}
+  const path = phonePath(phone.registrationId);
+  const name = phoneName(phone);
+  return page(name, `<div class="status-group">${statePill(phone.approval)}${statePill(phone.status)}<span class="muted">手机登记详情</span></div>
+    <div class="detail-grid">
+      ${section('登记资料', rows([['账号', accountCell(phone.accountId, accounts)], ['登记编号', code(phone.registrationId)],
+        ['设备 ID', code(phone.deviceId)], ['密钥指纹', code(phone.deviceKeyFingerprint)], ['登记时间', time(phone.createdAt)], ['修订号', code(phone.revision)]]))}
+      <section id="name-editor" class="name-editor" tabindex="-1"><h2>重命名手机</h2>
+        <p id="name-saved" class="notice fragment-notice" tabindex="-1" role="status">手机显示名称已保存。</p>
+        ${form(path, context.csrf, `<p><label for="phone-alias">手机显示名称</label><input id="phone-alias" name="alias" value="${escape(phone.alias ?? '')}" maxlength="${phoneAliasMaxLength}" aria-describedby="phone-name-hint"></p>
+          <p id="phone-name-hint" class="muted">名称仅在管理端显示。清空后使用设备编号后八位。</p>`, '保存显示名称')}
+      </section>
+    </div>
+    ${changed ? '<p role="alert"><strong>此账号的同一设备 ID 已更换密钥指纹。</strong> 批准前请核实新身份。</p>' : ''}
+    ${section('审核与启用', rows([['最近审核', time(phone.reviewedAt)], ['审核人', phone.reviewedBy ? userLink(phone.reviewedBy, accounts) : '尚未审核']])
+      + `<div class="edit-grid">${reviewForms(context, 'registration', phone.registrationId, phone.revision, phone.status)}</div>`)}
+    ${section('连接与版本', rows([['最近 App 活动', time(phone.lastAppActivityAt)],
+      ['Overlay 状态', phone.overlayStatus ? { pending: '等待节点入网', enrolled: '已入网', revoke_pending: '节点待踢', revoked: '节点已撤销' }[phone.overlayStatus] : '尚未入网'],
+      ['Overlay 主机名', phone.overlayHostname ? code(phone.overlayHostname) : '—'], ['已上报 App 版本', versionNumber(report)], ['最近版本上报', time(report?.lastReportedAt ?? null)]]))}
     ${related.length ? section('同一设备 ID 的其他登记', '<p>每条登记分别关联账号与审核决定。</p>' + list(related.map(peer => `${phoneLink(peer)} · ${userLink(peer.accountId, accounts)} · ${code(peer.deviceKeyFingerprint)} · ${stateLabel(peer.approval)} · ${stateLabel(peer.status)}`), '')) : ''}
-    ${section('审核与启用', reviewForms(context, 'registration', phone.registrationId, phone.revision, phone.status))}
-    ${section('实例授权', instances)}`, context, routes.devices);
+    ${section('实例授权', instances)}`, context, routes.devices, '', renameAction(path, name)
+      + `<a class="button button-quiet" href="${routes.audit}/${escape(phone.registrationId)}">查看审计</a>`);
 }
 
 export function consoleInstances(context: ConsoleContext, hosts: ConsoleHost[]): string {
-  return page('DSH 实例', list(hosts.map(view => `${hostLink(view)} · ${stateLabel(view.host.mode ?? 'unconfirmed')} · 期望 ${view.host.desiredRevision} / 生效 ${view.host.appliedRevision} · ${syncLabels[view.sync]}`), '暂无已登记实例。'), context, routes.instances);
+  return page('DSH 实例', consoleTable('实例目录', ['实例', '连接', '模式', '同步状态', '修订', '操作'], hosts.map(view => {
+    const { host, displayName } = view;
+    const path = hostPath(host.hostId);
+    return [entity(path, displayName, host.hostId), contactPill(view.contact), statePill(host.mode ?? 'unconfirmed'), syncLabels[view.sync],
+      `期望 ${host.desiredRevision} / 生效 ${host.appliedRevision}`, renameAction(path, displayName)];
+  }), '暂无已登记实例。', '查找实例'), context, routes.instances);
 }
 
 function hostFacts(view: ConsoleHost, owner: string): string {
@@ -200,17 +246,24 @@ export function consoleInstance(context: ConsoleContext, view: ConsoleHost, peer
   const eligible = new Set(access.members.filter(member => member.current).map(member => member.accountId));
   const base = hostPath(host.hostId);
   const nav = `<nav class="tabs" aria-label="实例详情">${tabs.map(([key, label]) => `<a href="${escape(key === 'overview' ? base : `${base}/${key}`)}"${key === tab ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav>`;
-  const render = (content: string) => page(view.displayName, `<p>${link(routes.instances, 'DSH 实例')} › ${escape(view.displayName)}</p>${nav}${content}`, context, routes.instances, tab === 'resources' ? `<script>${RESOURCE_DRAWER_SCRIPT}</script>` : '');
+  const render = (content: string) => page(view.displayName, `${nav}${content}`, context, routes.instances,
+    tab === 'resources' ? `<script>${RESOURCE_DRAWER_SCRIPT}</script>` : '', renameAction(base, view.displayName));
   if (tab === 'members') return render(hostAccess(context, view, access, accounts, phones));
   if (tab === 'resources') return render(resourceContent);
   if (tab === 'operations') return render(section('操作记录', list(operations.map(operationListItem), '暂无实例操作记录。')) + resourceContent);
-  return render(`${hostFacts(view, host.exclusiveOwnerAccountId ? userLink(host.exclusiveOwnerAccountId, accounts) : '无')}
-    ${rows([['Bridge 上报名称', escape(host.displayName)], ['密钥指纹', code(host.hostKeyFingerprint)], ['描述', escape(host.description)], ['系统版本', escape(host.osVersion)],
-      ['DSH 版本', escape(host.dshVersion)], ['Bridge 版本', escape(host.bridgeVersion)], ['最近版本上报', time(versionReportAt)]])}
-    ${form(base, context.csrf, `<p><label>实例显示别名 <input name="alias" value="${escape(view.alias ?? '')}" maxlength="${hostAliasMaxLength}" aria-describedby="alias-hint"></label></p><p id="alias-hint">留空后使用 Bridge 最近上报的名称。</p>`, '保存显示名称')}
+  return render(`<div class="status-group">${contactPill(view.contact)}${statePill(host.approval)}${statePill(host.status)}</div>
+    <div class="detail-grid">
+      ${section('实例资料', rows([['Bridge 上报名称', escape(host.displayName)], ['密钥指纹', code(host.hostKeyFingerprint)], ['描述', escape(host.description)], ['系统版本', escape(host.osVersion)],
+        ['DSH 版本', escape(host.dshVersion)], ['Bridge 版本', escape(host.bridgeVersion)], ['最近版本上报', time(versionReportAt)]]))}
+      <section id="name-editor" class="name-editor" tabindex="-1"><h2>重命名电脑</h2>
+        <p id="name-saved" class="notice fragment-notice" tabindex="-1" role="status">电脑显示名称已保存。</p>
+        ${form(base, context.csrf, `<p><label for="host-alias">实例显示别名</label><input id="host-alias" name="alias" value="${escape(view.alias ?? '')}" maxlength="${hostAliasMaxLength}" aria-describedby="alias-hint"></p><p id="alias-hint" class="muted">留空后使用 Bridge 最近上报的名称。</p>`, '保存显示名称')}
+      </section>
+    </div>
     ${duplicates.length ? section('同名电脑', '<p><strong>请核实实例 ID 和密钥指纹。</strong> 每台电脑拥有独立身份。</p>'
       + list(duplicates.map(peer => `${hostLink(peer)} · ${code(peer.host.hostKeyFingerprint)}`), '')) : ''}
-    ${section('审核与启用', reviewForms(context, 'instance', host.hostId, host.desiredRevision, host.status))}
+    ${section('连接与策略', hostFacts(view, host.exclusiveOwnerAccountId ? userLink(host.exclusiveOwnerAccountId, accounts) : '无'))}
+    ${section('审核与启用', `<div class="edit-grid">${reviewForms(context, 'instance', host.hostId, host.desiredRevision, host.status)}</div>`)}
     ${section('模式变更', hostMode(context, view, mode, accounts))}
     <section id="first-assignment"><h2>会话首次分配</h2>${inventoryForms(context, view, inventory, accounts.filter(account => eligible.has(account.accountId)))}</section>`);
 }
@@ -255,6 +308,14 @@ const deliveryLabels: Record<ConsoleDelivery['state'], string> = {
   applied: '已生效', blocked: '已阻止', failed: '失败',
 };
 
+const operationTitles: Record<ControlOperation['type'], string> = {
+  'user.profile.set': '重命名账号', 'user.status.set': '更改账号状态', 'user.role.set': '更改账号角色',
+  'registration.approval.set': '审核手机登记', 'registration.status.set': '更改手机访问状态',
+  'instance.approval.set': '审核实例登记', 'instance.status.set': '更改实例访问状态',
+  'instance.member.set': '更改实例成员', 'instance.phone-grant.set': '更改手机授权', 'instance.mode.set': '切换实例模式',
+  'session.owner.assign': '分配会话所有者',
+};
+
 function operationListItem(view: ConsoleOperation): string {
   const { operation, deliveries, deliveryTracking } = view;
   const counts = new Map<string, number>();
@@ -264,8 +325,11 @@ function operationListItem(view: ConsoleOperation): string {
   }
   const summary = [...counts].map(([label, count]) => `${label} (${count})`).join(', ');
   const bridge = summary ? ` · Bridge 投递 ${summary}` : deliveryTracking === 'historical' ? ' · 缺少 Bridge 投递历史' : '';
-  if (!operation) return `${link(operationPath(view.revocation.operationId), view.revocation.operationId)} · 登录撤销${bridge}`;
-  return `${link(operationPath(operation.operationId), operation.operationId)} · ${escape(operation.type)} · ${operationStatus(operation, deliveries)}${bridge}`;
+  const id = operation ? operation.operationId : view.revocation.operationId;
+  const title = operation ? operationTitles[operation.type] : '登录撤销';
+  const status = operation ? operationStatus(operation, deliveries) : 'Gateway 已撤销';
+  return `<a class="entity" href="${operationPath(id)}">${escape(title)}</a> <span class="pill">${escape(status)}</span>
+    <small class="operation-meta">${code(id)}${bridge}</small>`;
 }
 
 const deliveryKinds: Record<ConsoleDelivery['kind'], string> = {

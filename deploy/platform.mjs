@@ -26,5 +26,8 @@ await runPlatformCommand(`platform-${command}`, {
   'distribution-host': env.CETUS_DISTRIBUTION_HOST,
   'distribution-cert-file': env.CETUS_DISTRIBUTION_CERT_FILE,
   'distribution-key-file': env.CETUS_DISTRIBUTION_KEY_FILE,
+  'request-timeout-ms': env.CETUS_PLATFORM_REQUEST_TIMEOUT_MS,
+  'upload-timeout-ms': env.CETUS_PLATFORM_UPLOAD_TIMEOUT_MS,
+  'download-timeout-ms': env.CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS,
   ...values,
 });

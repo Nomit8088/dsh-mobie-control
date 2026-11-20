@@ -9,6 +9,8 @@
 !packages/gateway/tsconfig.build.json
 !packages/gateway/src/
 !packages/gateway/src/**
+!packages/gateway/assets/
+!packages/gateway/assets/cetus-whale-maid.svg
 !packages/mobile-protocol/
 !packages/mobile-protocol/package.json
 !packages/mobile-protocol/tsconfig.build.json

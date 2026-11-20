@@ -8,11 +8,16 @@ const sessionInventoryLifetimeMs = 60_000;
 const hostContactLifetimeMs = 60_000;
 const controlAckWaitMs = 60_000;
 import { overlayView, queueOverlayRevocation } from "./platform-overlay.js";
+export const phoneAliasMaxLength = 128;
 export const hostAliasMaxLength = 128;
 const hostIdCheck = (value) => typeof value === 'string' && /^h_[0-9a-f]{32}$/.test(value);
 const prefixedId = (value, prefix) => typeof value === 'string' && value.startsWith(prefix)
     && isPlatformBase64url(value.slice(prefix.length), 16);
 const digestCheck = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+function normalizeDisplayAlias(value, maxLength) {
+    requirePlatform(typeof value === 'string' && value.length <= maxLength && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
+    return value.trim() || null;
+}
 const increment = (value) => {
     requirePlatform(platformInteger(value + 1), 'authority/unavailable');
     return value + 1;
@@ -114,8 +119,7 @@ export class PlatformControl {
     setHostAlias(accountId, hostId, value) {
         this.store.transaction(now => {
             this.admin(accountId);
-            requirePlatform(typeof value === 'string' && value.length <= hostAliasMaxLength && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
-            const alias = value.trim() || null;
+            const alias = normalizeDisplayAlias(value, hostAliasMaxLength);
             const result = this.store.db.prepare('UPDATE platform_control_hosts SET display_alias=? WHERE host_id=?').run(alias, hostId);
             requirePlatform(result.changes === 1, 'resource/not-found');
             this.store.audit(now, 'instance.alias.set', accountId, hostId);
@@ -140,6 +144,15 @@ export class PlatformControl {
             this.run('INSERT INTO platform_control_phones(registration_id,account_id,device_id,status,entity) VALUES(?,?,?,?,?)', phone.registrationId, phone.accountId, phone.deviceId, phone.status, platformCanonicalJson(phone));
             this.store.audit(now, 'registration.create', accountId, phone.registrationId);
             return phone;
+        });
+    }
+    setPhoneAlias(accountId, registrationId, value) {
+        this.store.transaction(now => {
+            this.admin(accountId);
+            const alias = normalizeDisplayAlias(value, phoneAliasMaxLength);
+            const result = this.store.db.prepare('UPDATE platform_control_phones SET display_alias=? WHERE registration_id=?').run(alias, registrationId);
+            requirePlatform(result.changes === 1, 'resource/not-found');
+            this.store.audit(now, 'registration.alias.set', accountId, registrationId);
         });
     }
     hostKey(hostId) {
@@ -179,24 +192,27 @@ export class PlatformControl {
     instances(accountId, admin = false) {
         return this.instanceRows(accountId, admin).map(row => row.host);
     }
-    registrations(accountId, admin = false) {
+    registrationRows(accountId, admin) {
         this.activeAccount(accountId);
         if (admin)
             this.admin(accountId);
-        const rows = admin ? this.all('SELECT entity,revision FROM platform_control_phones ORDER BY registration_id')
-            : this.all('SELECT entity,revision FROM platform_control_phones WHERE account_id=? ORDER BY registration_id', accountId);
-        return rows.map(row => {
-            const phone = this.readPhone(row);
-            return { ...phone, revision: row.revision, ...overlayView(this.store, phone.registrationId) };
-        });
+        return admin ? this.all('SELECT entity,revision,display_alias FROM platform_control_phones ORDER BY registration_id')
+            : this.all('SELECT entity,revision,NULL AS display_alias FROM platform_control_phones WHERE account_id=? ORDER BY registration_id', accountId);
+    }
+    registrationView(row) {
+        const phone = this.readPhone(row);
+        return { ...phone, revision: row.revision, ...overlayView(this.store, phone.registrationId) };
+    }
+    registrations(accountId, admin = false) {
+        return this.registrationRows(accountId, admin).map(row => this.registrationView(row));
     }
     consolePhones(accountId, admin = false) {
-        const phones = this.registrations(accountId, admin);
-        return phones.map(phone => {
+        return this.registrationRows(accountId, admin).map(row => {
+            const phone = this.registrationView(row);
             const activity = this.get(`SELECT max(s.last_active_at) AS last
         FROM platform_login_sessions s JOIN platform_login_devices d ON d.login_session_id=s.login_session_id
         WHERE s.account_id=? AND d.device_id=? AND d.key_fingerprint=?`, phone.accountId, phone.deviceId, phone.deviceKeyFingerprint);
-            return { ...phone, lastAppActivityAt: activity?.last ?? null };
+            return { ...phone, alias: row.display_alias, lastAppActivityAt: activity?.last ?? null };
         });
     }
     hostContact(hostId, now) {

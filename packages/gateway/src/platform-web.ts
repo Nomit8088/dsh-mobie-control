@@ -8,7 +8,7 @@ import { auditIdCheck, consoleAudit } from './platform-console-audit.ts';
 import { consoleDevices, consoleInstance, consoleInstances, consoleOperation, consoleOperations, consoleOverview, consolePhone,
   hostPath, link, list, operationPath as consoleOperationPath, personalAccess, phoneAuthorizations, phonePath, relatedAccountAccess, section, userPath } from './platform-console-control.ts';
 import type { CredentialIssue, PlatformAuth } from './platform-auth.ts';
-import type { ControlIntent, PlatformControl } from './platform-control.ts';
+import { phoneAliasMaxLength, type ControlIntent, type PlatformControl } from './platform-control.ts';
 import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 import { wholeDomainConsent } from './platform-fixed-domain.ts';
 import { accountCheck, checkCsrf, cookie, emptyBody, exact, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, registrationCheck, roleCheck, textCheck } from './platform-http-wire.ts';
@@ -330,7 +330,26 @@ export class PlatformWeb {
       requirePlatform(hostIdCheck(hostId));
       const { alias } = exact(form, { csrf: textCheck, alias: textCheck });
       this.control.setHostAlias(accountId, hostId, alias);
-      this.redirect(res, hostPath(hostId));
+      this.redirect(res, `${hostPath(hostId)}#name-saved`);
+      return true;
+    }
+    if (form && detail?.[1] === 'devices') {
+      const registrationId = detail[2];
+      requirePlatform(registrationCheck(registrationId), 'resource/not-found');
+      const detailPath = phonePath(registrationId);
+      try {
+        const { alias } = exact(form, { csrf: textCheck, alias: textCheck });
+        this.store.transaction(() => {
+          const current = this.auth.webPrincipal(session, false);
+          requirePlatform(current?.account.role === 'admin', 'permission/denied');
+          this.control.setPhoneAlias(current.account.accountId, registrationId, alias);
+        });
+        this.redirect(res, `${detailPath}#name-saved`);
+      } catch (error) {
+        if (!(error instanceof PlatformHttpError) || error.code !== 'request/invalid') throw error;
+        htmlResponse(res, error.status, page('无法保存手机显示名称', `<p tabindex="-1" autofocus>请输入最多 ${phoneAliasMaxLength} 个字符的单行名称，避免使用控制字符。留空可恢复默认名称。</p>
+          <p>${link(detailPath, '返回设备详情')}</p>`, context, CONSOLE_ROUTES.devices));
+      }
       return true;
     }
     if (form && path === CONSOLE_ROUTES.operations) {
@@ -397,7 +416,9 @@ export class PlatformWeb {
         if ('type' in operation && (operation.type === 'registration.status.set' || operation.type === 'registration.approval.set')) {
           await this.overlay?.drain(operation.payload.registrationId);
         } else if ('type' in operation && operation.type === 'user.status.set') await this.overlay?.drain();
-        if (html) this.redirect(res, consoleOperationPath(operation.operationId));
+        if (html && 'type' in operation && operation.type === 'user.profile.set' && operation.status === 'applied') {
+          this.redirect(res, `${CONSOLE_ROUTES.users}/${operation.payload.accountId}#name-saved`);
+        } else if (html) this.redirect(res, consoleOperationPath(operation.operationId));
         else jsonResponse(res, ['pending_sync', 'applying', 'submitted', 'unknown'].includes('status' in operation ? operation.status : operation.state) ? 202 : 200, operation);
       } catch (error) {
         if (!form || !(error instanceof PlatformHttpError) || !operationIdCheck(form.operationId) || error.status >= 500) throw error;
@@ -409,7 +430,7 @@ export class PlatformWeb {
         this.store.transaction(now => {
           const current = this.auth.webPrincipal(session, false);
           requirePlatform(current?.account.role === 'admin', 'permission/denied');
-          this.store.audit(now, 'control.rejected', current.account.accountId, auditIdCheck(target) || registrationCheck(target) ? target : operationId,
+          this.store.audit(now, 'control.rejected', current.account.accountId, auditIdCheck(target) ? target : operationId,
             platformCanonicalJson({ operationId, reason: error.code }));
         });
         const reason = error.code === 'revision/conflict' ? '数据修订已变更。请打开当前详情，核对最新修订后重新提交。'

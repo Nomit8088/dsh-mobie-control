@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { PlatformAuth } from './platform-auth.ts';
-import type { PlatformControl } from './platform-control.ts';
+import { type PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 import { PlatformVersionInventory } from './platform-version.ts';
 export declare function platformWebSession(req: IncomingMessage): {

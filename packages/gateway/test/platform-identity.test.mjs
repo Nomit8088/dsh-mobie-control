@@ -303,7 +303,8 @@ test('attempt limits count rejected authentication and HTML escapes user content
   assert.ok(consoleLogin('csrf', '<Done>').includes('&lt;Done&gt;'));
   assert.ok(html.includes(`<code>${issue.token}</code>`));
   assert.equal(html.includes(`href="${issue.token}`), false);
-  assert.equal(html.includes('<script'), false);
+  assert.equal([...html.matchAll(/<script>/g)].length, 1);
+  assert.doesNotMatch(html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '', /onerror|member\.one|csrf/);
   assert.match(consoleLogin('csrf'), /autocomplete="current-password"/);
   assert.match(consoleCredential('csrf', 'activate'), /autocomplete="new-password"/);
   assert.match(consoleCredential('csrf', 'password-reset'), /method="post" action="\/reset"/);

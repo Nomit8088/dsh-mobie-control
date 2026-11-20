@@ -1,3 +1,6 @@
+// Version 8 keeps console aliases outside phone registration entities and overlay state.
+export const PHONE_ALIAS_SCHEMA = 'ALTER TABLE platform_control_phones ADD COLUMN display_alias TEXT;';
+
 // Version 6 keeps the console alias outside the Bridge registration entity.
 export const HOST_ALIAS_SCHEMA = 'ALTER TABLE platform_control_hosts ADD COLUMN display_alias TEXT;';
 

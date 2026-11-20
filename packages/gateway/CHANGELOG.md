@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+- App 的 overlay 挑战可携带自身 `registrationId`。此前 `/api/v1/overlay/enroll` 与 `/api/v1/overlay/nodes` 沿用 `app-register` 用途却按其它 `app-register` 接口要求 `registrationId` 为空，真机在身份上下文里带上登记 id 时挑战一律返回 400 `request/invalid`，登记永远到不了 `enroll`，`platform_overlay_nodes` 与 `platform_overlay_outbox` 保持空表、手机侧无限重试。现在两条 overlay 路径在无宿主（`hostId` 为空）时允许该字段；账号、设备、批准与启用状态仍由处理函数复核。见[手机 overlay 登记与撤销](../../docs/gateway/operations.md#手机-overlay-登记与撤销)。
+
+- 管理台使用 App 原版鲸鱼娘 SVG，更新导航、概览、表格和详情布局。设备、账号和实例列表支持搜索与重命名入口。平台 SQLite schema 8 持久化手机登记的显示名称及修改审计。见[管理设备与账号](../../docs/gateway/operations.md#管理设备与账号)。
+
+- 手机 overlay 归属核实改为 hostname + `tag:phone`，不再依赖云端自定义姿态属性 `custom:cetusEnrollment`。该属性需要付费 Tailscale 套餐，Free tailnet 在创建带 `nodeAttributes` 的 key 时返回 403 `feature not available on current billing plan`，使登记一律落到 `overlay/unavailable`。Gateway 仍按登记 id 派生唯一 hostname `cetus-phone-<suffix>` 并以仅含 `tag:phone` 的预授权 key 签发，收到上报时核对非外部设备、唯一 `tag:phone` 标签与 hostname 一致。OAuth client 不再需要 `devices:posture_attributes` 权限。见[手机 overlay 登记与撤销](../../docs/gateway/operations.md#手机-overlay-登记与撤销)。
+
+- 平台 HTTP 超时拆分为独立可配的 headers/request/upload/download 四个预算（`CETUS_PLATFORM_REQUEST_TIMEOUT_MS`、`CETUS_PLATFORM_UPLOAD_TIMEOUT_MS`、`CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS`）。上传与下载各自独立默认 600000ms（10 分钟），其余控制面整请求接收默认 35000ms，解决大 APK 上传在 35 秒内传不完而超时的问题。见[部署手册](../../deploy/README.md)。
+
 - 平台 schema 7 持久化手机 overlay 签发与撤销任务，按云端签发属性核实节点归属。管理台展示登记与清理状态；停用账号或手机后立即拒绝新授权，云端删除失败可跨重启重试。见[手机 overlay 登记与撤销](../../docs/gateway/operations.md#手机-overlay-登记与撤销)。
 - 管理台与平台 API 共用公网 HTTPS origin。systemd 和 Compose 使用统一平台入口及 Caddy 反代，Cloud OAuth 按审核登记代发手机 key 并跟踪节点撤销。
 

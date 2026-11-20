@@ -1,9 +1,9 @@
 import { code, CONSOLE_ROUTES as routes, escape, form, page, time, type ConsoleContext } from './platform-console.ts';
-import { link, list, operationPath } from './platform-console-control.ts';
-import { accountCheck, hostIdCheck, operationIdCheck } from './platform-http-wire.ts';
+import { link, list, operationPath, section } from './platform-console-control.ts';
+import { accountCheck, hostIdCheck, operationIdCheck, registrationCheck } from './platform-http-wire.ts';
 import type { PlatformStore } from './platform-store.ts';
 
-export const auditIdCheck = (value: unknown): value is string => accountCheck(value) || hostIdCheck(value) || operationIdCheck(value);
+export const auditIdCheck = (value: unknown): value is string => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value);
 
 type AuditRow = {
   at: number;
@@ -68,7 +68,7 @@ export function consoleAudit(context: ConsoleContext, store: PlatformStore, id?:
   const order = 'ORDER BY a.id DESC LIMIT 100';
   const matches = id ? store.db.prepare(`${recent}
     WHERE a.actor=$id OR a.subject=$id OR a.detail=$id OR o.operation_id=$id
-      OR r.account_id=$id OR ${revocationAccount}=$id
+      OR r.account_id=$id OR r.registration_id=$id OR ${revocationAccount}=$id
       OR json_extract(CASE WHEN json_valid(a.detail) THEN a.detail END,'$.operationId')=$id
       OR json_extract(o.body,'$.requestedBy')=$id OR json_extract(o.body,'$.payload.accountId')=$id
       OR json_extract(o.body,'$.payload.ownerAccountId')=$id OR o.host_id=$id
@@ -82,7 +82,7 @@ export function consoleAudit(context: ConsoleContext, store: PlatformStore, id?:
     return `${time(row.at)} · ${code(row.event)} · 操作者 ${code(row.actor)}${subject}${account}${extra ? ` · ${extra}` : ''}`;
   });
   const filter = form(routes.audit, context.csrf,
-    `<p><label>账号、主机或操作 ID <input name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></label></p>`, '查询审计事件');
-  return page('审计日志', `<search>${filter}</search>`
-    + `<h2>${id ? `${escape(id)} 的事件` : '最近事件'}</h2>` + list(events, '暂无匹配的审计事件。'), context, routes.audit);
+    `<p><label for="audit-subject">账号、实例、手机登记或操作 ID</label><input id="audit-subject" name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></p>`, '查询审计事件');
+  return page('审计日志', section('查询审计', `<search>${filter}</search>`)
+    + section(id ? `${id} 的事件` : '最近事件', list(events, '暂无匹配的审计事件。')), context, routes.audit);
 }

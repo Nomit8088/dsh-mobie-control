@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { PlatformHttpError, requirePlatform } from "./platform-common.js";
 const api = 'https://api.tailscale.com/api/v2';
-const attribute = 'custom:cetusEnrollment';
 const safeId = (v) => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,512}$/.test(v);
 const record = (v) => {
     requirePlatform(v && typeof v === 'object' && !Array.isArray(v), 'overlay/unavailable');
@@ -50,11 +49,11 @@ export class TailscaleCloud {
     get network() { return `/tailnet/${encodeURIComponent(this.tailnet)}`; }
     async mint(marker) {
         const key = await this.call(this.network + '/keys', 'POST', { description: 'Cetus phone ' + marker, expirySeconds: 300,
-            capabilities: { devices: { create: { reusable: false, ephemeral: false, preauthorized: true, tags: ['tag:phone'], nodeAttributes: { [attribute]: marker } } } } });
+            capabilities: { devices: { create: { reusable: false, ephemeral: false, preauthorized: true, tags: ['tag:phone'] } } } });
         requirePlatform(safeId(key.id) && safeId(key.key) && key.key.startsWith('tskey-auth-') && typeof key.expires === 'string' && Number.isFinite(Date.parse(key.expires)), 'overlay/unavailable');
         return { keyId: key.id, authKey: key.key, expiresAt: Date.parse(key.expires) };
     }
-    async owned(marker, filter) {
+    async owned(hostname, filter) {
         const { devices } = await this.call(this.network + '/devices?fields=all');
         requirePlatform(Array.isArray(devices), 'overlay/unavailable');
         const matches = [];
@@ -67,8 +66,7 @@ export class TailscaleCloud {
                 continue;
             }
             requirePlatform(safeId(d.nodeId) && typeof d.hostname === 'string', 'overlay/unavailable');
-            const result = await this.call(`/device/${d.nodeId}/attributes`);
-            if (record(result.attributes)[attribute] !== marker) {
+            if (d.hostname.toLowerCase() !== hostname.toLowerCase()) {
                 requirePlatform(!filter, 'overlay/mismatch');
                 continue;
             }

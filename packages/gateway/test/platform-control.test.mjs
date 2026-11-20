@@ -92,7 +92,7 @@ function setup(t, withFixture = true) {
 
 test('schema 5 hosts keep their Bridge names and Gateway aliases survive reopen and re-registration', t => {
   const { store, pin, reopen } = setup(t);
-  store.db.exec('DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias; PRAGMA user_version=5;');
+  store.db.exec('DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias; ALTER TABLE platform_control_phones DROP COLUMN display_alias; PRAGMA user_version=5;');
   const migrated = reopen();
   const views = control => control.consoleHosts(accountId, NOW, true);
   assert.equal(views(migrated.control)[0].displayName, 'Fixture');
@@ -110,6 +110,21 @@ test('schema 5 hosts keep their Bridge names and Gateway aliases survive reopen 
   const reset = views(reopen().control)[0];
   assert.equal(reset.alias, null);
   assert.equal(reset.displayName, updated.displayName);
+});
+
+test('schema 7 phone registrations migrate and keep console aliases separate from identity', t => {
+  const { store, registration, reopen } = setup(t);
+  store.db.exec('ALTER TABLE platform_control_phones DROP COLUMN display_alias; PRAGMA user_version=7;');
+  const { control } = reopen();
+  const [initial] = control.consolePhones(accountId, true);
+  assert.equal(initial.alias, null);
+  control.setPhoneAlias(accountId, registration.registrationId, '  值班手机 🐋  ');
+  const migrated = reopen();
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 8);
+  assert.equal(migrated.control.consolePhones(accountId, true)[0].alias, '值班手机 🐋');
+  assert.deepEqual(migrated.control.registrations(accountId, true), [{ ...registration, revision: 0 }]);
+  migrated.control.setPhoneAlias(accountId, registration.registrationId, ' ');
+  assert.equal(reopen().control.consolePhones(accountId, true)[0].alias, null);
 });
 
 test('phone restrictions track exact deliveries and preserve historical evidence', t => {
@@ -172,7 +187,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
   control.ack(hostId, directAck);
 
   // Recreate the previous schema with its original operation, delivery, ACK and audit records.
-  store.db.exec(`DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias;
+  store.db.exec(`DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias; ALTER TABLE platform_control_phones DROP COLUMN display_alias;
     DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations; DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
     DROP INDEX platform_control_parent_deliveries;
     ALTER TABLE platform_control_outbox DROP COLUMN parent_operation_id;
@@ -181,7 +196,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
     ALTER TABLE platform_control_operations DROP COLUMN delivery_tracking;
     PRAGMA user_version=3;`);
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 7);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 8);
   const legacyResult = operationId => migrated.control.consoleOperation(accountId, operationId, NOW + 30);
   assert.deepEqual(legacyResult(restriction.operationId), { operation: restriction, deliveries: [], deliveryTracking: 'historical' });
   const legacyDirect = legacyResult(direct.operationId);

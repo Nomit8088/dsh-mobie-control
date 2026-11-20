@@ -22,11 +22,12 @@
 | `CETUS_PLATFORM_DATA_DIR`、`CETUS_PLATFORM_WITNESS` | 绝对 authority 目录与独立恢复域内的见证文件。服务账号需可写两者。 |
 | `CETUS_PLATFORM_SIGNING_KEY_FILE` | Gateway 可读的 Ed25519 平台签名私钥 PEM，与 APK 发布密钥分开。 |
 | `CETUS_PLATFORM_PORT` | loopback HTTP 上游，模板为 8444。Gateway 和反代使用同一值。 |
+| `CETUS_PLATFORM_REQUEST_TIMEOUT_MS`、`CETUS_PLATFORM_UPLOAD_TIMEOUT_MS`、`CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS` | 可选，毫秒。控制面整请求接收预算默认 35000；上传与下载各自独立预算默认 600000（10 分钟），用于放宽大 APK 上传/下载，不影响其余请求的短预算。 |
 | `CETUS_TAILSCALE_CLIENT_ID`、`CETUS_TAILSCALE_CLIENT_SECRET_FILE` | Tailscale Cloud OAuth client 与仅含 secret 的文件。也可仅设置 `CETUS_TAILSCALE_CLIENT_SECRET` 作为密钥来源。 |
 | `CETUS_TAILSCALE_TAILNET` | Cloud API 的 tailnet 标识，`-` 代表 OAuth client 所属网络。 |
 | `CETUS_SECRETS_DIR`、`CETUS_WITNESS_DIR` | Compose 按相同绝对路径分别挂载只读的密钥目录和可写的见证目录。 |
 
-在 Tailscale 管理端为网关创建专用 OAuth client，授权 `auth_keys`、`devices:core`、`devices:posture_attributes`，将授权范围限定到 `tag:phone`。配置可创建带此标签的 key 的 tag ownership。建 key 设置 `custom:cetusEnrollment`，随后 Gateway 从 Cloud 核对该属性、本网络节点身份及标签，再确认手机与登记的对应关系。给 `tag:phone` 至获准电脑的 TCP 3780 配置最小 grant，同时检查已有的宽范围 grants/ACL。电脑通过官方客户端入网。手机审核后按次获得短期、一次性、预授权 key，停用或撤销后应检查节点已删除或进入待重试状态。OAuth secret 和 auth key 均不可放入 APK 或请求日志。
+在 Tailscale 管理端为网关创建专用 OAuth client，授权 `auth_keys` 与 `devices:core`，将授权范围限定到 `tag:phone`；ACL 的 `tagOwners` 需包含 `tag:phone`。Gateway 按登记派生唯一 hostname `cetus-phone-<suffix>`，以仅含 `tag:phone` 的预授权 key 签发；收到节点上报时从 Cloud 核对目标 tailnet 节点的非外部身份、唯一 `tag:phone` 标签和 hostname 与登记一致，再确认手机与登记的对应关系。逐次随机的云端姿态属性（`custom:cetusEnrollment`）需要付费 Tailscale 套餐，Free 网络建 key 时会返回 `feature not available on current billing plan`，因此不再依赖它：可信边界是本 OAuth client 与该 tailnet 的管理员。给 `tag:phone` 至获准电脑的 TCP 3780 配置最小 grant，同时检查已有的宽范围 grants/ACL。电脑通过官方客户端入网。手机审核后按次获得短期、一次性、预授权 key，停用或撤销后应检查节点已删除或进入待重试状态。OAuth secret 和 auth key 均不可放入 APK 或请求日志。
 
 ### systemd 或 Compose 启动
 

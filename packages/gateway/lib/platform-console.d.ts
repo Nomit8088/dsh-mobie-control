@@ -26,8 +26,24 @@ export type ConsoleContext = {
 };
 type CredentialPage = 'activate' | 'reset' | 'password-reset' | 'local-recovery';
 export declare function escape(value: string | number): string;
-export declare function page(title: string, content: string, context?: ConsoleContext, current?: string, script?: string): string;
-export declare function consoleTable(title: string, headings: string[], records: string[][], empty?: string): string;
+declare const icons: {
+    readonly overview: "<rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.3\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.3\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.3\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.3\"/>";
+    readonly users: "<circle cx=\"10\" cy=\"8\" r=\"3\"/><path d=\"M4 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2M17 5a3 3 0 0 1 0 6m2 3a4 4 0 0 1 2 4v2\"/>";
+    readonly computer: "<rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"2\"/><path d=\"M12 16v4m-4 0h8\"/>";
+    readonly phone: "<rect x=\"7\" y=\"2.5\" width=\"10\" height=\"19\" rx=\"2\"/><path d=\"M11 18h2\"/>";
+    readonly instances: "<rect x=\"3\" y=\"4\" width=\"18\" height=\"7\" rx=\"2\"/><rect x=\"3\" y=\"14\" width=\"18\" height=\"7\" rx=\"2\"/><path d=\"M7 7.5h.01M7 17.5h.01m4-10h6m-6 10h6\"/>";
+    readonly releases: "<path d=\"m3 7 9-4 9 4v10l-9 4-9-4Zm0 0 9 4 9-4m-9 4v10M7.5 5l9 4\"/>";
+    readonly operations: "<rect x=\"5\" y=\"4\" width=\"14\" height=\"17\" rx=\"2\"/><path d=\"M9 4V2m6 2V2m-6 8h6m-6 4h6m-6 4h4\"/>";
+    readonly edit: "<path d=\"m14.5 5.5 4 4M4 20l4.5-1 12-12a2.8 2.8 0 0 0-4-4l-12 12L4 20Z\"/>";
+    readonly arrow: "<path d=\"M4 12h15m-6-6 6 6-6 6\"/>";
+    readonly search: "<circle cx=\"10.5\" cy=\"10.5\" r=\"5.5\"/><path d=\"m15 15 4 4\"/>";
+};
+export declare function icon(name: keyof typeof icons): string;
+export declare function mascot(className: string, size: number): string;
+export declare function page(title: string, content: string, context?: ConsoleContext, current?: string, script?: string, headingActions?: string): string;
+export declare function consoleTable(title: string, headings: string[], records: string[][], empty?: string, filterLabel?: string): string;
+export declare function notice(message?: string): string;
+export declare function renameAction(path: string, name: string): string;
 export declare function form(action: string, csrf: string, fields: string, submit: string, options?: {
     idempotent?: boolean;
 }): string;
@@ -35,7 +51,7 @@ export declare function consoleLogin(csrf: string, message?: string): string;
 export declare function consoleCredential(csrf: string, purpose: CredentialPage, message?: string): string;
 export declare function hidden(name: string, value: string | number): string;
 export declare function operationForm(csrf: string, type: string, target: string, revision: number, fields: string, submit: string): string;
-export declare function time(value: number | null, missing?: string): string;
+export declare function time(value: number | null, missing?: string, compact?: boolean): string;
 export declare function rows(fields: [string, string][]): string;
 export declare const code: (value: string | number) => string;
 export declare const accountLabel: (account: PlatformAccount) => string;

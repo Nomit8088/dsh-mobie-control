@@ -20,14 +20,35 @@ export interface PlatformDistributionOptions {
         host: string;
     };
 }
+export declare const DEFAULT_PLATFORM_TIMEOUTS: {
+    readonly headersMs: 10000;
+    readonly requestMs: 35000;
+    readonly uploadMs: 600000;
+    readonly downloadMs: 600000;
+};
+export interface PlatformTimeoutOptions {
+    headersMs?: number;
+    requestMs?: number;
+    uploadMs?: number;
+    downloadMs?: number;
+}
+type ResolvedPlatformTimeouts = {
+    headersMs: number;
+    requestMs: number;
+    uploadMs: number;
+    downloadMs: number;
+};
 export declare function startPlatform(options: PlatformStoreOptions & {
     signingKey: Buffer | string;
     port: number;
     overlayCloud?: OverlayCloud;
     fixture?: PlatformControlTestCapability;
     distribution?: PlatformDistributionOptions;
+    timeouts?: PlatformTimeoutOptions;
 }): Promise<{
     port: number;
     distributionPort?: number;
+    timeouts: ResolvedPlatformTimeouts;
     close(): Promise<void>;
 }>;
+export {};

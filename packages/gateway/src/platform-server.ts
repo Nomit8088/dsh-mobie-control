@@ -1,4 +1,4 @@
-import { createServer, type Server, type RequestListener } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type RequestListener, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type ServerOptions as HttpsOptions } from 'node:https';
 import { PlatformReleaseCatalog, PlatformReleaseError } from './platform-release.ts';
 import { PlatformOverlay } from './platform-overlay.ts';
@@ -9,6 +9,7 @@ import { PlatformAuth } from './platform-auth.ts';
 import { LeasePermissionError, PlatformHttpError } from './platform-common.ts';
 import { PlatformControl } from './platform-control.ts';
 import { code, page } from './platform-console.ts';
+import { handleConsoleBrandAsset } from './platform-console-brand.ts';
 import type { PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import { header, htmlResponse, jsonResponse, originCheck, safeHeaders } from './platform-http-wire.ts';
 import { PlatformSigning } from './platform-signing.ts';
@@ -42,6 +43,46 @@ export interface PlatformDistributionOptions {
 
 const validDistributionPath = (path: string) => /^\/v1\/updates\/(?:[A-Za-z0-9_-]+\/){0,2}[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(path);
 
+export const DEFAULT_PLATFORM_TIMEOUTS = { headersMs: 10_000, requestMs: 35_000, uploadMs: 600_000, downloadMs: 600_000 } as const;
+
+export interface PlatformTimeoutOptions {
+  headersMs?: number; requestMs?: number; uploadMs?: number; downloadMs?: number;
+}
+
+type ResolvedPlatformTimeouts = { headersMs: number; requestMs: number; uploadMs: number; downloadMs: number };
+
+function timeoutValue(label: string, value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`platform ${label} timeout must be a positive integer of milliseconds`);
+  }
+  return value;
+}
+
+const releaseUploadPath = (path: string) => /^\/console\/releases\/items\/[A-Za-z0-9_-]{1,128}\/(?:apk|manifest)$/.test(path);
+
+// The server-level requestTimeout admits the largest upload, so the shorter
+// control-plane budget is enforced per request: a client that has not delivered
+// the full request body within requestMs loses the connection.
+function limitRequestBody(req: IncomingMessage, res: ServerResponse, ms: number): void {
+  const timer = setTimeout(() => { if (!req.complete) req.destroy(); }, ms);
+  timer.unref();
+  const clear = () => clearTimeout(timer);
+  req.once('end', clear);
+  req.once('close', clear);
+  res.once('finish', clear);
+  res.once('close', clear);
+}
+
+// Bound how long a download response may stay open, independent of the request budget.
+function limitResponseStream(res: ServerResponse, ms: number): void {
+  const timer = setTimeout(() => { if (!res.writableEnded) res.destroy(); }, ms);
+  timer.unref();
+  const clear = () => clearTimeout(timer);
+  res.once('finish', clear);
+  res.once('close', clear);
+}
+
 async function listen(server: Server, port: number, host: string): Promise<number> {
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -61,8 +102,15 @@ function stop(server: Server): Promise<void> {
 
 export async function startPlatform(options: PlatformStoreOptions & { signingKey: Buffer | string; port: number;
   overlayCloud?: OverlayCloud; fixture?: PlatformControlTestCapability; distribution?: PlatformDistributionOptions;
-}): Promise<{ port: number; distributionPort?: number; close(): Promise<void> }> {
+  timeouts?: PlatformTimeoutOptions;
+}): Promise<{ port: number; distributionPort?: number; timeouts: ResolvedPlatformTimeouts; close(): Promise<void> }> {
   if (!originCheck(options.origin)) throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
+  const timeouts: ResolvedPlatformTimeouts = {
+    headersMs: timeoutValue('headers', options.timeouts?.headersMs, DEFAULT_PLATFORM_TIMEOUTS.headersMs),
+    requestMs: timeoutValue('request', options.timeouts?.requestMs, DEFAULT_PLATFORM_TIMEOUTS.requestMs),
+    uploadMs: timeoutValue('upload', options.timeouts?.uploadMs, DEFAULT_PLATFORM_TIMEOUTS.uploadMs),
+    downloadMs: timeoutValue('download', options.timeouts?.downloadMs, DEFAULT_PLATFORM_TIMEOUTS.downloadMs),
+  };
   const store = new PlatformStore(options);
   const overlay = new PlatformOverlay(store, options.overlayCloud);
   const listeners: Server[] = [];
@@ -78,13 +126,18 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     }
     const api = new PlatformApi(store, auth, control, signing, releases, overlay);
     const expectedHost = new URL(options.origin).host;
-    const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: 10_000, requestTimeout: 35_000 };
+    const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
+      requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
     const listener = createServer(serverOptions, (req, res) => {
       safeHeaders(res);
       const path = req.url ?? '';
+      if (releases !== undefined && validDistributionPath(path)) limitResponseStream(res, timeouts.downloadMs);
+      else if (releaseUploadPath(path)) req.setTimeout(timeouts.uploadMs, () => req.destroy());
+      else limitRequestBody(req, res, timeouts.requestMs);
       void (async () => {
         // The reverse proxy must preserve the configured Host. Forwarded headers are never authority.
         if (req.socket.remoteAddress !== '127.0.0.1' || header(req, 'host') !== expectedHost) throw new PlatformHttpError('permission/denied');
+        if (await handleConsoleBrandAsset(req, res, path)) return;
         if (releases && validDistributionPath(path) && await releases.handlePublic(req, res, path)) return;
         if (path.includes('//') || !/^\/(?:[A-Za-z0-9_/-]*[A-Za-z0-9_-])?$/.test(path)) throw new PlatformHttpError('request/invalid');
         await api.handle(req, res, path);
@@ -112,6 +165,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
       const catalog = releases;
       const distributionHandler: RequestListener = (req, res) => {
         safeHeaders(res);
+        limitResponseStream(res, timeouts.downloadMs);
         const path = req.url ?? '';
         void (async () => {
           if (validDistributionPath(path) && await catalog.handlePublic(req, res, path)) return;
@@ -130,7 +184,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     }
     overlay.start();
     let closing: Promise<void> | undefined;
-    return { port, distributionPort, close() {
+    return { port, distributionPort, timeouts, close() {
       closing ??= Promise.all(listeners.map(stop)).then(async () => {
         await overlay.close();
         try { releases?.close(); } finally { store.close(); }

@@ -147,7 +147,7 @@ test('signed overlay lifecycle fences concurrent issue and reconciles a failed d
   const deleted = [];
   const cloud = {
     async mint(value) { marker = value; mintCount++; return { keyId: 'key1', authKey: 'tskey-auth-once', expiresAt: Date.now() + 300000 }; },
-    async owned(value, id) { return [...nodes.values()].filter(node => node.marker === value && (!id || node.id === id)); },
+    async owned(value, id) { return [...nodes.values()].filter(node => node.hostname === value && (!id || node.id === id)); },
     async revokeKey(id) { assert.equal(id, 'key1'); },
     async remove(id) { if (failDelete) throw Error('cloud offline'); deleted.push(id); nodes.delete(id); },
   };
@@ -159,12 +159,16 @@ test('signed overlay lifecycle fences concurrent issue and reconciles a failed d
   const web = await webLogin(call);
   const phone = identityKey();
   const login = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
-  const proof = (path, body) => prepareProof(call, { path, body, key: phone, token: login.accessToken, identity: { deviceId } });
+  const proof = (path, body, identity = { deviceId }) => prepareProof(call, { path, body, key: phone, token: login.accessToken, identity });
   const { registrationId } = expectJson(await (await proof('/api/v1/registrations/phones', { deviceId, publicKey: phone.raw })).send(), 202);
   const subject = { deviceId, registrationId };
   const enroll = () => proof('/api/v1/overlay/enroll', subject);
   const control = (type, fields, expectedRevision) => post(call, '/api/v1/admin/control-operations', { type, operationId: operationId(), expectedRevision, payload: { registrationId, ...fields } }, web.headers);
   expectError(await (await enroll()).send(), 403, 'device/not-approved');
+  // The App binds its own registrationId into the overlay proof identity. That must reach the handler and be
+  // rejected only on approval state, not fail challenge validation with request/invalid.
+  expectError(await (await proof('/api/v1/overlay/enroll', subject, { deviceId, registrationId })).send(), 403, 'device/not-approved');
+  expectError(await (await proof('/api/v1/overlay/nodes', { ...subject, hostname: 'cetus-phone-abcdefgh', tailscaleDeviceId: 'n1' }, { deviceId, registrationId })).send(), 403, 'device/not-approved');
   expectJson(await control('registration.approval.set', { approved: true }, 0), 200);
   const requests = await Promise.all([enroll(), enroll()]);
   const replies = await Promise.all(requests.map(p => p.send()));
@@ -172,7 +176,7 @@ test('signed overlay lifecycle fences concurrent issue and reconciles a failed d
   const { hostname, authKey } = expectJson(replies.find(r => r.status === 200), 200);
   assert.equal(authKey, 'tskey-auth-once');
   expectError(replies.find(r => r.status === 503), 503, 'overlay/unavailable');
-  nodes.set('host', { hostname, marker: 'other-registration', id: 'host' });
+  nodes.set('host', { hostname: 'cetus-phone-other', marker: 'other-registration', id: 'host' });
   nodes.set('phone', { hostname, marker, id: 'phone' });
   const report = id => proof('/api/v1/overlay/nodes', { ...subject, hostname, tailscaleDeviceId: id });
   expectError(await (await report('host')).send(), 409, 'overlay/mismatch');
@@ -299,7 +303,30 @@ test('Web auth requires an exact public Host, Origin and session CSRF and audits
   const overview = expectHtml(await call('/console', { headers: web.headers }));
   for (const route of ['users', 'devices', 'instances', 'operations', 'releases']) assert.ok(overview.includes(`href="/console/${route}"`));
   assert.ok(overview.includes('href="/console/versions"'));
+  const mascotPath = '/assets/cetus-whale-maid.svg';
+  assert.ok(overview.includes(`src="${mascotPath}"`));
+  const mascot = await call(mascotPath);
+  assert.equal(mascot.status, 200);
+  assert.equal(mascot.headers['content-type'], 'image/svg+xml');
+  assert.match(mascot.text, /<svg\b/);
+  assert.equal((await call(mascotPath, { method: 'HEAD' })).text, '');
   assert.ok(expectHtml(await call('/console/operations', { headers: web.headers })).includes('href="/console/audit"'));
+
+  const accountPath = `/console/users/${invited.account.accountId}`;
+  const directory = await call('/console/users', { headers: web.headers });
+  const directoryHtml = expectHtml(directory);
+  assert.ok(directoryHtml.includes(`href="${accountPath}#name-editor"`));
+  const [filterScript] = [...directoryHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+  assert.ok(filterScript);
+  assert.ok(directory.headers['content-security-policy'].includes(`'sha256-${createHash('sha256').update(filterScript).digest('base64')}'`));
+  const renamed = await postForm(call, '/admin/control', web.headers, {
+    ...controlForm(expectHtml(await call(accountPath, { headers: web.headers })), 'user.profile.set'), displayName: '研发 <值班>',
+  });
+  assert.equal(renamed.status, 303);
+  assert.equal(renamed.headers.location, `${accountPath}#name-saved`);
+  assert.match(expectHtml(await call(accountPath, { headers: web.headers })), /研发 &lt;值班&gt;/);
+  const renamedMember = (await webLogin(call, input.username)).principal.account;
+  assert.equal(renamedMember.displayName, '研发 <值班>');
   const personal = expectHtml(await call('/me', { headers: user.headers }));
   assert.ok(personal.includes(user.principal.loginSessionId));
   assert.ok(personal.includes('href="/me/versions"'));
@@ -335,7 +362,7 @@ test('Web auth requires an exact public Host, Origin and session CSRF and audits
   const controlPath = '/api/v1/admin/control-operations';
   const role = (account, desiredRole) => ({ operationId: operationId(), expectedRevision: account.accountRevision,
     type: 'user.role.set', payload: { accountId: account.accountId, role: desiredRole } });
-  expectJson(await post(call, controlPath, role(user.principal.account, 'admin'), freshAdmin.headers), 200);
+  expectJson(await post(call, controlPath, role(renamedMember, 'admin'), freshAdmin.headers), 200);
   const secondAdmin = await webLogin(call, input.username);
   const race = await Promise.all([
     post(call, controlPath, role(secondAdmin.principal.account, 'user'), freshAdmin.headers),
@@ -767,7 +794,7 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
     assert.equal((await postForm(call, instancePage, web.headers, {})).status, 400);
     const response = await postForm(call, instancePage, web.headers, { alias });
     assert.equal(response.status, 303);
-    assert.equal(response.headers.location, instancePage);
+    assert.equal(response.headers.location, `${instancePage}#name-saved`);
     for (const page of ['/console', '/console/instances', '/console/devices', instancePage, `${instancePage}/members`, `${instancePage}/resources`]) {
       assert.match(expectHtml(await call(page, { headers: web.headers })), /Lab &lt;east&gt;/);
     }
@@ -845,7 +872,34 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   const reportedOverview = expectHtml(await call('/console', { headers: web.headers }));
   assert.match(reportedOverview, /App 2\.1\.0 · 构建 210 · 1/);
   assert.match(reportedOverview, /App 2\.2\.0 · 构建 220 · 1/);
-  const devicePage = expectHtml(await call(`/console/devices/${registrationId}`, { headers: web.headers }));
+  const devicePath = `/console/devices/${registrationId}`;
+  await t.test('phone aliases are admin-only and scoped to one registration', async () => {
+    const alias = '  值班 <手机>  ';
+    const save = (fields, headers = web.headers, overrides) => postForm(call, devicePath, headers, fields, overrides);
+    assert.equal((await save({ alias }, recipient.headers)).status, 403);
+    assert.equal((await save({ alias, csrf: 'invalid' })).status, 403);
+    assert.equal((await save({ alias }, web.headers, { Origin: 'https://other.example' })).status, 403);
+    for (const fields of [{ alias: 'x'.repeat(129) }, { alias: '一\n二' }, {}]) {
+      assert.match(expectHtml(await save(fields), 400), /无法保存手机显示名称/);
+    }
+    const response = await save({ alias });
+    assert.equal(response.status, 303);
+    assert.equal(response.headers.location, `${devicePath}#name-saved`);
+    assert.match(expectHtml(await call('/console/devices', { headers: web.headers })), /值班 &lt;手机&gt;/);
+    assert.match(expectHtml(await call(devicePath, { headers: web.headers })), /id="name-saved"/);
+    assert.doesNotMatch(expectHtml(await call(`/console/devices/${peerRegistrationId}`, { headers: web.headers })), /<h1>值班 &lt;手机&gt;/);
+    const registration = expectJson(await call('/api/v1/admin/registrations', { headers: web.headers }), 200)
+      .find(item => item.registrationId === registrationId);
+    assert.equal(registration.revision, 0);
+    assert.equal(Object.hasOwn(registration, 'alias'), false);
+    const [event] = env.audit().filter(item => item.event === 'registration.alias.set');
+    assert.deepEqual([event.actor, event.subject], [accountId, registrationId]);
+    const auditPath = `/console/audit/${registrationId}`;
+    assert.match(expectHtml(await call(auditPath, { headers: web.headers })), /registration\.alias\.set/);
+    assert.equal((await save({ alias: '' })).status, 303);
+    assert.doesNotMatch(expectHtml(await call(devicePath, { headers: web.headers })), /值班 &lt;手机&gt;/);
+  });
+  const devicePage = expectHtml(await call(devicePath, { headers: web.headers }));
   assert.match(devicePage, /已上报 App 版本<\/dt><dd>2\.1\.0 · 构建 210/);
   assert.doesNotMatch(devicePage, /2\.2\.0 · 构建 220/);
   assert.ok(devicePage.includes(phone.fingerprint));

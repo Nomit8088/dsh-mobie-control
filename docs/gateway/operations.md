@@ -51,6 +51,23 @@ node packages/gateway/lib/cli.js audit --limit 50 --data-dir <DATA_DIR>
 
 在部署新程序或使用 CLI 打开旧库前，先备份一致 SQLite、TLS、admin token 和发布目录。使用停服一致备份或 SQLite 在线备份。分发库启动不再强制切换到 WAL。若现有库有非空 WAL，程序停止打开，须由运维保留一致备份并核对后 checkpoint。Linux 专用账户/dataDir 0700、敏感文件 0600；Windows 落实对应 ACL。更新目录公开，不存凭据。当前任务没有运行线上迁移、重启或删除任何线上记录。
 
+## 平台备份与整机迁移
+
+托管平台的状态全部落在 `/var/lib` 与 `/etc`，规模很小，可整机平滑迁移。按下列清单原样带走：
+
+| 路径 | 内容 |
+| --- | --- |
+| `/var/lib/cetus/authority/platform.sqlite`（连同 `-wal`、`-shm`） | 平台身份 meta、账号、手机登记、overlay 节点、控制操作、发布目录与审计；以停服一致备份或 `sqlite3 .backup` 取得 |
+| `/var/lib/cetus/authority/release-catalog/` | 已发布 APK 与精确 manifest 等发布产物 |
+| `/var/lib/cetus-witness/witness.sqlite` | 授权见证；留在 authority 的备份恢复域之外，不与 `platform.sqlite` 一起进退 |
+| `/etc/cetus/keys/platform-ed25519.pem` | 平台签名私钥，即身份根，决定 issuer / 平台 id 及与 App 更新公钥的对应关系；丢失则旧 APK 校不准发布 |
+| `/etc/cetus/keys/tailscale-oauth.secret` | Tailscale OAuth client secret，迁移后继续用同一 client 现签手机 key |
+| `/etc/cetus/platform.env` | `CETUS_PLATFORM_ORIGIN`、端口、数据/见证目录、超时预算与 `CETUS_TAILSCALE_*` 三行 |
+
+必须保持不变的是 `CETUS_PLATFORM_ORIGIN`：换域名、换非 443 公网端口或改用 `.ts.net` 都等于新平台世代，需要新 authority、新见证、新平台身份并重新登记手机与电脑（见[部署手册](../../deploy/README.md)）。同一 origin 下整机迁移则 App、已装 APK 和已批准登记都无需改动。
+
+切换顺序：停旧容器 → 一致备份并 checkpoint → 传输后逐文件核对 sha256 → 起新容器 → 装同域 Caddy TLS 并加载 → 用 `GET /login` 与平台 API 冒烟 → 抽查 `platform_meta`、手机登记与 overlay 节点。迁移窗口内不要让新旧两台同时运行：同一 OAuth client 双写会让 key 签发与撤销互相干扰。已入网手机节点是 tailnet 持久设备（非 ephemeral），换机后仍按 hostname + `tag:phone` 核实，登记库保存的 `tailscale_device_id` 可继续用于撤销。
+
 ## APK 分发入口
 
 旧默认 `start` 模式继续从旧目录读取已发布字节。管理 Bearer 只可查询 `GET /admin/updates`、`GET /admin/updates/artifact?name=<name>`、状态和审计。认证后的 `stage`、`activate`、`deactivate`、`remove` 写请求返回 410。发布脚本的静态 token 写入口已退役。新发布只通过 `platform-start` 的 `/console/releases` 执行，详见下方启用步骤。
@@ -93,11 +110,13 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 
 ## 手机 overlay 登记与撤销
 
-在目标 tailnet 为 Gateway 建立限定 `tag:phone` 的 OAuth client，授予 `auth_keys`、`devices:core` 与 `devices:posture_attributes` 写权限。将 `CETUS_TAILSCALE_CLIENT_ID` 和 `CETUS_TAILSCALE_CLIENT_SECRET_FILE` 传给 `platform-start`，文件仅对服务账号可读；也支持通过 `CETUS_TAILSCALE_CLIENT_SECRET` 提供密钥，两种方式只选一种。`CETUS_TAILSCALE_TAILNET` 默认 `-`，对应 OAuth client 所属网络。全部省略时平台仍可启动，登记返回 `overlay/unavailable`。
+在目标 tailnet 为 Gateway 建立限定 `tag:phone` 的 OAuth client，授予 `auth_keys` 与 `devices:core`。将 `CETUS_TAILSCALE_CLIENT_ID` 和 `CETUS_TAILSCALE_CLIENT_SECRET_FILE` 传给 `platform-start`，文件仅对服务账号可读；也支持通过 `CETUS_TAILSCALE_CLIENT_SECRET` 提供密钥，两种方式只选一种。`CETUS_TAILSCALE_TAILNET` 默认 `-`，对应 OAuth client 所属网络。全部省略时平台仍可启动，登记返回 `overlay/unavailable`。
 
-管理员批准已启用的手机登记后，App 凭账号访问令牌和设备签名向 `/api/v1/overlay/enroll` 申请一次性预授权 key。key 有效期五分钟、节点持久化，仅在签发响应中交付一次。Gateway 在 key 上写入逐次随机的 `custom:cetusEnrollment` 云端属性；收到 `/api/v1/overlay/nodes` 上报时，核对目标 tailnet 的设备 ID、非外部设备、唯一 `tag:phone`、该属性和预期 hostname。查询或写入姿态属性失败时，先检查 OAuth scope 和相应 tailnet 权限，再重试。
+管理员批准已启用的手机登记后，App 凭账号访问令牌和设备签名向 `/api/v1/overlay/enroll` 申请一次性预授权 key。key 有效期五分钟、节点持久化，仅在签发响应中交付一次。Gateway 按登记 id 派生唯一 hostname `cetus-phone-<suffix>`，以仅含 `tag:phone` 的预授权 key 签发；收到 `/api/v1/overlay/nodes` 上报时，核对目标 tailnet 的设备 ID、非外部设备、唯一 `tag:phone` 标签，以及 hostname 与登记一致。不使用云端姿态属性：`custom:cetusEnrollment` 这类自定义属性属于付费 Tailscale 套餐，Free 网络建 key 会返回 `feature not available on current billing plan`，此时归属可信边界是本 OAuth client 与该 tailnet 的管理员。
 
-在管理台手机详情查看 hostname 与状态。`pending` 表示等待加入或归属核实；丢失签发响应时，在本轮 key 过期和保护窗口结束后重试。`enrolled` 表示云端已确认归属。停用、撤销登记或停用账号时，平台立即拒绝新授权，并在同一事务持久化撤销任务。`revoke_pending` 表示云端清理仍待确认，已有网络路径可能继续可用。Gateway 先撤销 key，再核实并删除已归属节点；未上报节点按签发属性查找。失败时检查云端连通性、凭据和设备标签，服务每 15 秒处理到期任务，重启也会继续。`revoked` 表示清理完成。审计仅记录 key ID 或设备 ID，排查时勿收集 auth key、OAuth secret 或访问令牌。
+overlay 两个路径沿用 `app-register` 签名用途但属于手机自身范围，不涉及宿主：App 在挑战的身份上下文中会带上自己的 `registrationId`，Gateway 允许该字段存在（其它 `app-register` 接口仍要求 `registrationId` 为空）。登记是否属于该账号、设备是否已批准仍由处理函数按账号与设备指纹复核，身份里的 `registrationId` 只加强绑定，不构成授权来源。
+
+在管理台手机详情查看 hostname 与状态。`pending` 表示等待加入或归属核实；丢失签发响应时，在本轮 key 过期和保护窗口结束后重试。`enrolled` 表示云端已确认归属。停用、撤销登记或停用账号时，平台立即拒绝新授权，并在同一事务持久化撤销任务。`revoke_pending` 表示云端清理仍待确认，已有网络路径可能继续可用。Gateway 先撤销 key，再核实并删除已归属节点；未上报节点按 hostname 查找。失败时检查云端连通性、凭据和设备标签，服务每 15 秒处理到期任务，重启也会继续。`revoked` 表示清理完成。审计仅记录 key ID 或设备 ID，排查时勿收集 auth key、OAuth secret 或访问令牌。
 
 ## 阶段 D 隔离共享控制
 
@@ -107,9 +126,17 @@ Bridge 在认证控制轮询发现更高的待处理限制修订时，先持久�
 
 D24 的管理员接口仅返回最近一次报告的未分配或未知会话元数据。管理员只能以新鲜 `unassigned` 项的 ACL 修订和中心实例期望修订提交 `session.owner.assign`。报告满 60 秒、实例修订变化、策略过期或进程重启后，应等待 Bridge 重新报告。`unknown` 项须由 Bridge 按原业务操作 ID 核验。首次分配须等 Bridge 完成本机 CAS 并 ACK，再按原控制操作 ID 查询确认。内容访问依旧要求管理员账号具备相应的实例授权与会话 ACL。管理接口见[阶段 D 契约](plans/unified-platform-user-permissions/phase-d-contracts.md)。
 
+## 管理设备与账号
+
+管理员登录 `/console` 后，可在概览查看待审核设备与实例连接状态。从「设备」按名称、登记编号或关联账号查找手机，在「账号」按显示名称、用户名或账号 ID 查找账号。列表和详情均有「重命名」入口。
+
+- 手机显示名称按登记保存，清空后用设备编号的末八位显示。保存会写入 `registration.alias.set` 审计。审核、设备身份与授权沿用原登记。
+- 电脑显示名称按实例保存，清空后恢复 Bridge 最近上报的名称。同一台电脑上的多套 DSH 可以分别命名。
+- 账号的显示名称可通过资料表单修改，登录继续使用原用户名。操作结果可从「操作与审计」查阅。
+
 ## 管理实例与扩展接入
 
-管理员登录 `/console` 后，从「DSH 实例」打开对应的 DSH。每一行对应一个独立登记的 `hostId`，同一台电脑也可以运行多个使用独立身份的实例。管理员可在实例概况中设置显示名称，例如「办公室电脑 · 开发」，清空后恢复 Bridge 上报的名称。遇到同名实例时，用实例 ID 和公钥指纹核对目标。在「成员与手机」管理 DSH 业务准入，在「扩展接入」选择该电脑登记的具体资源，再按账号授权或撤销。账号详情可以反查其关联实例与资源。
+从「DSH 实例」打开对应的 DSH。每一行对应一个独立登记的 `hostId`，遇到同名实例时用实例 ID 和公钥指纹核对目标。在「成员与手机」管理 DSH 业务准入，在「扩展接入」选择该电脑登记的具体资源，再按账号授权或撤销。账号详情可以反查其关联实例与资源。
 
 资源由电脑端接入程序登记。即使名称相同，每次新登记也有独立身份。一个有效账号可以单独获授某个资源，无需加入 DSH 实例。核对访问变更时，按原操作 ID 查看电脑端确认结果。临时离线会保留授权；电脑明确移除该登记后，其授权结束。再次登记同名资源需要重新授权。NAS 提供端及 App 中浏览 NAS 内容的入口属于后续接入。
 
@@ -141,7 +168,7 @@ D24 的管理员接口仅返回最近一次报告的未分配或未知会话元�
 ### 回退前检查
 
 1. 关闭远端业务准入并隔离 Web 发布写流量；保留本机 DSH 工程、会话文件、平台 SQLite、见证和发布根副本。暂停有故障 feed 的对外流量用监听/路由隔离。保持文件现场可供读盘对账。
-2. 对停机副本只读核对 SQLite `PRAGMA user_version`、各主机已应用修订、控制游标、撤销高水位、独立见证和签名 issuer。本版平台 schema 为 7。启动能向前迁移受支持的 1–6 版，回退程序必须能读当前 schema 并通过见证校验。保留当前库与发布根的备份。校验失败或高水位无法证明时维持远程关闭，再建立新信任、重新登记并重新授权。旧租约及控制状态由旧信任域留档。
+2. 对停机副本只读核对 SQLite `PRAGMA user_version`、各主机已应用修订、控制游标、撤销高水位、独立见证和签名 issuer。本版平台 schema 为 8。启动能向前迁移受支持的 1–7 版，回退程序必须能读当前 schema 并通过见证校验。保留当前库与发布根的备份。校验失败或高水位无法证明时维持远程关闭，再建立新信任、重新登记并重新授权。旧租约及控制状态由旧信任域留档。
 3. 在主机和中心按原操作 ID 查询未知副作用，记录 pending、blocked、failed 与确切 ACK，核对本地围栏、ACL 和会话产物。发布操作按实际 live 摘要与原 ID 对账。live 暂时不可读时下载返回 503，待存储恢复后重查原 ID，保留操作与现场。实际摘要可确定且与 previous、target 均不符时冻结该 feed，等待核实。详见[阶段 E 交接](plans/unified-platform-user-permissions/phase-e-evidence.md)。
 4. 回退旧分发监听只允许提供经批准且实际摘要明确的历史快照。若该版本曾撤回或已超过签名有效期，维持分发暂停或发布更高 versionCode 的修复版本。Android 已安装版本按系统规则保留。恢复前重复只读下载和权限检查。
 

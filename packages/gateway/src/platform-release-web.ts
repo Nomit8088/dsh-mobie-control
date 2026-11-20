@@ -232,7 +232,7 @@ export class PlatformReleaseWeb {
       let script = '';
       if (options.upload) {
         const nonce = randomBytes(18).toString('base64');
-        res.setHeader('Content-Security-Policy', `default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; style-src ${CONSOLE_STYLE_SOURCE}; script-src 'nonce-${nonce}'; connect-src 'self'; require-trusted-types-for 'script'`);
+        res.setHeader('Content-Security-Policy', `default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; img-src 'self'; style-src ${CONSOLE_STYLE_SOURCE}; script-src 'nonce-${nonce}'; connect-src 'self'; require-trusted-types-for 'script'`);
         script = `<script nonce="${nonce}">${UPLOAD_SCRIPT}</script>`;
       }
       htmlResponse(res, options.status ?? 200, consolePage(title, content, { principal, csrf }, currentRoute, script));
