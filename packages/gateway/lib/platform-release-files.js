@@ -485,7 +485,7 @@ export class ReleaseFiles {
         requireRelease(DIGEST.test(digest) && lstatSync(directory).isDirectory(), 'release/storage-invalid', 503);
         return join(directory, digest);
     }
-    async stage(req, maxBytes) {
+    async stage(req, maxBytes, expectedSha256) {
         const length = req.headers['content-length'];
         requireRelease(length === undefined || (/^\d+$/.test(length) && Number(length) <= maxBytes), 'release/upload-too-large', 413);
         requireRelease(req.headers['content-encoding'] === undefined || req.headers['content-encoding'] === 'identity', 'release/upload-encoding', 415);
@@ -512,6 +512,7 @@ export class ReleaseFiles {
             await file.sync();
             await file.close();
             const blob = { sha256: hash.digest('hex'), sizeBytes };
+            requireRelease(expectedSha256 === undefined || blob.sha256 === expectedSha256, 'release/upload-digest-mismatch');
             const destination = this.blobPath(this.staging, blob.sha256);
             linkNew(temporary, destination);
             closeSync(openVerified(destination, blob));

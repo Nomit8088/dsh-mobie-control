@@ -1,14 +1,17 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { PlatformReleaseCatalog, PlatformReleaseError } from "./platform-release.js";
+import { requireRelease } from "./platform-release-contract.js";
+import { MAX_ARTIFACT_BYTES } from "./updates.js";
 import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformApi } from "./platform-api.js";
 import { PlatformAuth } from "./platform-auth.js";
-import { LeasePermissionError, PlatformHttpError } from "./platform-common.js";
+import { LeasePermissionError, PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { PlatformControl } from "./platform-control.js";
 import { code, page } from "./platform-console.js";
 import { handleConsoleBrandAsset } from "./platform-console-brand.js";
-import { header, htmlResponse, jsonResponse, originCheck, safeHeaders } from "./platform-http-wire.js";
+import { header, htmlResponse, jsonResponse, originCheck, safeHeaders, tokenCheck } from "./platform-http-wire.js";
 import { PlatformSigning } from "./platform-signing.js";
 import { PlatformStore } from "./platform-store.js";
 export function platformServices(store, fixture, signing) {
@@ -42,6 +45,8 @@ function timeoutValue(label, value, fallback) {
     return value;
 }
 const releaseUploadPath = (path) => /^\/console\/releases\/items\/[A-Za-z0-9_-]{1,128}\/(?:apk|manifest)$/.test(path);
+const apkUploadPath = /^\/api\/v1\/releases\/items\/([A-Za-z0-9_-]{1,128})\/apk$/;
+const stageAppApkPath = '/api/v1/releases/app/apk';
 // The server-level requestTimeout admits the largest upload, so the shorter
 // control-plane budget is enforced per request: a client that has not delivered
 // the full request body within requestMs loses the connection.
@@ -83,6 +88,11 @@ function stop(server) {
 export async function startPlatform(options) {
     if (!originCheck(options.origin))
         throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
+    const uploadKey = options.distribution?.apkUploadKey;
+    if (uploadKey !== undefined && !tokenCheck(uploadKey)) {
+        throw new TypeError('APK upload key must be a base64url-encoded 32-byte token');
+    }
+    const expectedUploadKey = uploadKey === undefined ? undefined : Buffer.from(uploadKey, 'ascii');
     const timeouts = {
         headersMs: timeoutValue('headers', options.timeouts?.headersMs, DEFAULT_PLATFORM_TIMEOUTS.headersMs),
         requestMs: timeoutValue('request', options.timeouts?.requestMs, DEFAULT_PLATFORM_TIMEOUTS.requestMs),
@@ -108,10 +118,13 @@ export async function startPlatform(options) {
         const listener = createServer(serverOptions, (req, res) => {
             safeHeaders(res);
             const path = req.url ?? '';
+            const apkUpload = apkUploadPath.exec(path);
+            const stageAppApk = path === stageAppApkPath;
             if (releases !== undefined && validDistributionPath(path))
                 limitResponseStream(res, timeouts.downloadMs);
-            else if (releaseUploadPath(path))
+            else if (releaseUploadPath(path) || (expectedUploadKey && (apkUpload || stageAppApk) && req.method === 'POST')) {
                 req.setTimeout(timeouts.uploadMs, () => req.destroy());
+            }
             else
                 limitRequestBody(req, res, timeouts.requestMs);
             void (async () => {
@@ -124,6 +137,34 @@ export async function startPlatform(options) {
                     return;
                 if (path.includes('//') || !/^\/(?:[A-Za-z0-9_/-]*[A-Za-z0-9_-])?$/.test(path))
                     throw new PlatformHttpError('request/invalid');
+                if (apkUpload || stageAppApk) {
+                    requirePlatform(releases && expectedUploadKey && req.method === 'POST', 'resource/not-found');
+                    const authorize = () => {
+                        const supplied = /^Bearer (\S+)$/i.exec(header(req, 'authorization') ?? '')?.[1];
+                        requirePlatform(tokenCheck(supplied) && timingSafeEqual(expectedUploadKey, Buffer.from(supplied, 'ascii')), 'auth/invalid');
+                    };
+                    const actor = 'service:apk-upload-key';
+                    if (apkUpload) {
+                        await releases.upload(apkUpload[1], 'apk', req, actor, authorize);
+                        jsonResponse(res, 200, { stored: true });
+                    }
+                    else {
+                        authorize();
+                        requireRelease(header(req, 'content-type') === 'application/vnd.android.package-archive', 'release/upload-content-type', 415);
+                        const length = header(req, 'content-length');
+                        requireRelease(length !== undefined, 'release/upload-length-required', 411);
+                        const sizeBytes = Number(length);
+                        requireRelease(sizeBytes <= MAX_ARTIFACT_BYTES, 'release/upload-too-large', 413);
+                        requireRelease(Number.isSafeInteger(sizeBytes) && sizeBytes > 0, 'release/upload-invalid');
+                        const sha256 = header(req, 'x-cetus-apk-sha256');
+                        requireRelease(sha256 && /^[0-9a-f]{64}$/.test(sha256), 'release/upload-invalid-digest');
+                        const versionCode = header(req, 'x-cetus-version-code');
+                        requireRelease(versionCode && /^[1-9]\d*$/.test(versionCode), 'release/invalid-version-code');
+                        const receipt = await releases.stageAppApk(header(req, 'x-cetus-version'), Number(versionCode), { sha256, sizeBytes }, req, actor, authorize);
+                        jsonResponse(res, 200, receipt);
+                    }
+                    return;
+                }
                 await api.handle(req, res, path);
             })().catch((error) => {
                 if (res.destroyed)

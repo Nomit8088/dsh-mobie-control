@@ -75,8 +75,10 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
       uploadMs: timeoutMs('upload-timeout-ms', values['upload-timeout-ms']),
       downloadMs: timeoutMs('download-timeout-ms', values['download-timeout-ms']),
     };
+    const uploadKeyFile = process.env.CETUS_APK_UPLOAD_KEY_FILE;
+    const apkUploadKey = uploadKeyFile === undefined ? undefined : readFileSync(uploadKeyFile, 'utf8').trim();
     const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), signingKey: readFileSync(resolve(keyFile!)), port, timeouts,
-      distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature } });
+      distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature, apkUploadKey } });
     console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort, timeouts: live.timeouts }));
     const shutdown = () => { void live.close(); };
     process.once('SIGINT', shutdown);

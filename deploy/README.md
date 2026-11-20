@@ -21,6 +21,7 @@
 | --- | --- |
 | `CETUS_PLATFORM_DATA_DIR`、`CETUS_PLATFORM_WITNESS` | 绝对 authority 目录与独立恢复域内的见证文件。服务账号需可写两者。 |
 | `CETUS_PLATFORM_SIGNING_KEY_FILE` | Gateway 可读的 Ed25519 平台签名私钥 PEM，与 APK 发布密钥分开。 |
+| `CETUS_APK_UPLOAD_KEY_FILE` | 可选。服务账号可读的 APK 上传密钥文件绝对路径，Compose 中放在只读密钥挂载内。[配置与请求样例](../docs/gateway/operations.md#用密钥上传-apk) |
 | `CETUS_PLATFORM_PORT` | loopback HTTP 上游，模板为 8444。Gateway 和反代使用同一值。 |
 | `CETUS_PLATFORM_REQUEST_TIMEOUT_MS`、`CETUS_PLATFORM_UPLOAD_TIMEOUT_MS`、`CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS` | 可选，毫秒。控制面整请求接收预算默认 35000；上传与下载各自独立预算默认 600000（10 分钟），用于放宽大 APK 上传/下载，不影响其余请求的短预算。 |
 | `CETUS_TAILSCALE_CLIENT_ID`、`CETUS_TAILSCALE_CLIENT_SECRET_FILE` | Tailscale Cloud OAuth client 与仅含 secret 的文件。也可仅设置 `CETUS_TAILSCALE_CLIENT_SECRET` 作为密钥来源。 |

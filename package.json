@@ -23,6 +23,7 @@
     "release:check": "node tools/release/module-release.mjs check",
     "release:version": "node tools/release/module-release.mjs version",
     "release:prepare": "node tools/release/module-release.mjs prepare",
+    "release:upload": "node tools/release/upload.mjs",
     "build:bridge": "pnpm --filter @dsh-mobile/bridge build",
     "build:app": "pnpm --filter @dsh-mobile/mobile build",
     "build:gateway": "pnpm --filter @dsh-mobile/gateway build",

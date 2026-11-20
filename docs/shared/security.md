@@ -35,6 +35,8 @@
 
 默认分发进程的 HTTPS 只允许 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`；本机 Bearer 管理仅能读状态、审计与旧分发库存。旧分发写路由返回 410。平台进程经受信 HTTPS origin 提供 Cookie 会话，管理员写操作同时检查当前角色、Origin 和 CSRF。可选独立 HTTPS 分发监听器只公开健康和更新读取。业务入口在 Bridge，它重验当前平台授权和本机策略。
 
+平台可配置独立 Bearer 密钥，允许创建 App 草稿并暂存原始 APK，也可向既有 App 草稿上传 APK。当前密钥的调用范围是两条 APK 上传端点，草稿和暂存操作记入审计。清单提交、校验、发布及撤回继续使用管理员会话。密钥文件在启动时读取，轮换时重启平台进程。[密钥配置与调用](../gateway/operations.md#用密钥上传-apk)
+
 首次加载旧 SQLite 时，新代码事务删除 hosts/devices/bindings/device_sessions/join_codes 和旧中继审计，保留 gateway_id、APK 发布清单原文/账本和更新审计，标记 distribution_schema=1。仅清理 dataDir 下 worker.credential 及其 .tmp 普通文件，不递归或跟随软链；保留 admin.token、gateway.cert/key 和 updates。升级前备份一致数据库与发布目录；该开发迁移不表示线上已执行。源码：[Server](../../packages/gateway/src/server.ts)、[数据库](../../packages/gateway/src/db.ts)、[更新管理](../../packages/gateway/src/update-admin.ts)。
 
 ## 手机控制 v2

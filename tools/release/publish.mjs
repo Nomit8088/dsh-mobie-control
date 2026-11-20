@@ -158,11 +158,13 @@ export function hashFile(path) {
  * Returns null when aapt2 cannot be located, so the caller can decide whether an
  * explicit --version-code is acceptable.
  */
-export function readApkBadging(apkPath, aaptPath) {
+export function readApkBadging(apkPath, aaptPath, { env, stdio } = {}) {
   if (!aaptPath || !existsSync(aaptPath)) return null;
   let text;
   try {
-    text = execFileSync(aaptPath, ["dump", "badging", apkPath], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+    text = execFileSync(aaptPath, ["dump", "badging", apkPath], {
+      encoding: "utf8", maxBuffer: 8 * 1024 * 1024, env, stdio,
+    });
   } catch (error) {
     throw new Error(`aapt2 failed on ${basename(apkPath)}: ${error.message}`);
   }
@@ -171,8 +173,8 @@ export function readApkBadging(apkPath, aaptPath) {
   return { package: match[1], versionCode: Number(match[2]), versionName: match[3] };
 }
 
-function findAapt() {
-  const root = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
+export function findAapt(env = process.env) {
+  const root = env.ANDROID_HOME || env.ANDROID_SDK_ROOT;
   if (!root) return null;
   const buildTools = join(root, "build-tools");
   if (!existsSync(buildTools)) return null;

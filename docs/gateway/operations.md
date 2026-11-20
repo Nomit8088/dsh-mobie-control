@@ -157,6 +157,21 @@ D24 的管理员接口仅返回最近一次报告的未分配或未知会话元�
 
 「撤回版本」停止对应的分发，保留发布与审计历史；已安装的客户端保留其本地版本。未校验的 App 草稿可移除暂存文件。当前页面没有删除历史版本、清理正式制品或批量触发各台电脑安装的操作。
 
+### 用密钥上传 APK
+
+在 `platform-start` 的运行环境设置 `CETUS_APK_UPLOAD_KEY_FILE` 指向服务账号可读的密钥文件。文件仅存放一个 32 字节随机值的无填充 base64url 编码（43 个字符），可用 `node -p "require('node:crypto').randomBytes(32).toString('base64url')"` 生成。生产可放在部署密钥目录中，文件权限设为 `0600` 或等效 ACL。Gateway 在启动时读取文件，轮换后重启服务。省略该环境变量时上传端点关闭。
+
+在已配置 Android SDK 和 Release 签名的 Windows 环境中，从仓库根目录构建并上传。`&&` 仅在构建成功后执行上传。已有签名 APK 时可单独运行 `pnpm release:upload`。CLI 从 APK 读取版本和构建号，计算 SHA-256，通过平台 HTTPS origin 上传原始字节。Gateway 在字节校验通过后自动创建或复用 App 草稿。
+
+```powershell
+$env:DSH_REQUIRE_RELEASE_SIGNING = '1'
+pnpm build:app && pnpm release:upload --origin https://platform.example.com --apk apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+```
+
+CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前用户通过 `ConvertFrom-SecureString` 加密的凭据，默认读取 `%LOCALAPPDATA%\Cetus\Credentials\CETUS_APK_UPLOAD_KEY.dpapi`，可用 `--key-file` 覆盖。找不到 Android SDK 的 `aapt2` 时用 `--aapt <可执行文件路径>` 指定。命令核对 Gateway 回执中的版本、构建号、SHA-256 和字节数，再输出草稿 ID。
+
+同一 APK 可安全重试。版本相同但构建号、文件不同，或版本已发布或撤回时，服务返回 `409`。管理员可在未校验的草稿中移除旧 APK 后重传。暂存后的清单上传、校验、发布仍按[管理台流程](#从管理台选择当前版本)执行。草稿和 APK 暂存审计使用 `service:apk-upload-key`。旧 CI 可以继续使用按草稿 ID 上传的接口。[上传协议](../shared/protocol.md#154-平台发布管理)
+
 ### 发布写者与下载接管
 
 1. 停止旧写任务、退役旧 token 入口，核对进程管理器、容器卷、脚本、SSH/scp 账号和旧实例配置。撤销旧服务账号对新发布根的写权限，确保其他实例、直接文件投递和恢复工具无法写入该根。用历史只读服务和新版发布域分别测试，确认旧 token 无法变更 live 或 APK 字节。

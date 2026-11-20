@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { apkUpdateContext, b64urlDecode, UPDATE_MANIFEST_VERSION, UPDATE_SIGNING_PUBLIC_KEY, verifyApkUpdate } from '@dsh-mobile/protocol';
+import { apkUpdateContext, b64urlDecode, PLATFORM_BUSINESS_PROTOCOL, UPDATE_MANIFEST_VERSION, UPDATE_SIGNING_PUBLIC_KEY, verifyApkUpdate } from '@dsh-mobile/protocol';
 import { verifyEd25519 } from './platform-signing.ts';
 import { MAX_ARTIFACT_BYTES, MANIFEST_SEGMENT } from './updates.ts';
 import { canonicalPath, type PlatformStore } from './platform-store.ts';
@@ -261,16 +261,24 @@ export class PlatformReleaseCatalog {
   createDraft(input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease {
     const draft = parseDraft(input);
     return this.write(actor, authorize, now => {
-      const db = this.store.db;
-      requireRelease(!db.prepare('SELECT 1 FROM platform_releases WHERE product=? AND version=?').get(draft.product, draft.version),
+      requireRelease(!this.store.db.prepare('SELECT 1 FROM platform_releases WHERE product=? AND version=?').get(draft.product, draft.version),
         'release/version-exists', 409);
-      const releaseId = `release_${randomUUID()}`;
-      db.prepare(`INSERT INTO platform_releases(release_id,product,version,version_code,compatibility,upgrade_instructions,created_by,created_at)
-        VALUES (?,?,?,?,?,?,?,?)`).run(releaseId, draft.product, draft.version, draft.versionCode ?? null,
-        JSON.stringify(draft.compatibility), draft.upgradeInstructions ?? null, actor, now);
-      for (const artifact of draft.artifacts) this.insertArtifact(releaseId, artifact);
-      this.store.audit(now, 'release/draft-created', actor, releaseId, draft.product);
-      return this.getRelease(releaseId);
+      return this.getRelease(this.insertDraft(draft, actor, now));
+    });
+  }
+
+  async stageAppApk(version: string | undefined, versionCode: number, expected: StoredBlob, req: IncomingMessage,
+    actor: string, authorize: ReleaseAuthorize): Promise<StoredBlob & { stored: true; releaseId: string; version: string; versionCode: number }> {
+    authorize();
+    const draft = parseDraft({ product: 'app', version, versionCode, compatibility: { protocol: PLATFORM_BUSINESS_PROTOCOL } });
+    this.appDraftForUpload(draft.version, versionCode, expected);
+    const blob = await this.files.stage(req, MAX_ARTIFACT_BYTES, expected.sha256);
+    return this.write(actor, authorize, now => {
+      const current = this.appDraftForUpload(draft.version, versionCode, blob);
+      const release = current ?? this.release(this.insertDraft(draft, actor, now));
+      const artifact = { target: APP_APK, kind: 'apk' as const, reference: `sha256:${blob.sha256}`, ...blob };
+      if (this.addArtifact(release, artifact)) this.store.audit(now, 'release/artifact-uploaded', actor, release.releaseId, artifact.target);
+      return { stored: true, releaseId: release.releaseId, version: release.version, versionCode, ...blob };
     });
   }
 
@@ -469,6 +477,27 @@ export class PlatformReleaseCatalog {
     const release = this.release(id);
     requireRelease(release.status === 'draft' && this.pending(release.product)?.releaseId !== id, 'release/draft-immutable', 409);
     return release;
+  }
+
+  private insertDraft(draft: ReturnType<typeof parseDraft>, actor: string, now: number): string {
+    const releaseId = `release_${randomUUID()}`;
+    this.store.db.prepare(`INSERT INTO platform_releases(release_id,product,version,version_code,compatibility,upgrade_instructions,created_by,created_at)
+      VALUES (?,?,?,?,?,?,?,?)`).run(releaseId, draft.product, draft.version, draft.versionCode ?? null,
+      JSON.stringify(draft.compatibility), draft.upgradeInstructions ?? null, actor, now);
+    for (const artifact of draft.artifacts) this.insertArtifact(releaseId, artifact);
+    this.store.audit(now, 'release/draft-created', actor, releaseId, draft.product);
+    return releaseId;
+  }
+
+  private appDraftForUpload(version: string, versionCode: number, blob: StoredBlob): ReleaseRow | undefined {
+    this.ensureOpen();
+    const row = this.store.db.prepare("SELECT release_id FROM platform_releases WHERE product='app' AND version=?").get(version);
+    if (!row) return undefined;
+    const draft = this.draft(String(row.release_id));
+    requireRelease(draft.versionCode === versionCode, 'release/version-code-conflict', 409);
+    const apk = this.artifacts(draft.releaseId).find(item => item.kind === 'apk');
+    requireRelease(!apk || (apk.sha256 === blob.sha256 && apk.sizeBytes === blob.sizeBytes), 'release/target-exists', 409);
+    return draft;
   }
 
   private artifacts(releaseId: string): ReleaseArtifact[] {

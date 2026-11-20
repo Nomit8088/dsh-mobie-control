@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Gateway 可通过 `CETUS_APK_UPLOAD_KEY_FILE` 启用独立 Bearer 上传。`pnpm release:upload` 从本地 APK 提取版本和构建号，Gateway 校验摘要后自动创建或复用 App 草稿并暂存文件。按草稿 ID 上传的旧接口继续可用。[配置与调用](../../docs/gateway/operations.md#用密钥上传-apk)
+
 - App 的 overlay 挑战可携带自身 `registrationId`。此前 `/api/v1/overlay/enroll` 与 `/api/v1/overlay/nodes` 沿用 `app-register` 用途却按其它 `app-register` 接口要求 `registrationId` 为空，真机在身份上下文里带上登记 id 时挑战一律返回 400 `request/invalid`，登记永远到不了 `enroll`，`platform_overlay_nodes` 与 `platform_overlay_outbox` 保持空表、手机侧无限重试。现在两条 overlay 路径在无宿主（`hostId` 为空）时允许该字段；账号、设备、批准与启用状态仍由处理函数复核。见[手机 overlay 登记与撤销](../../docs/gateway/operations.md#手机-overlay-登记与撤销)。
 
 - 管理台使用 App 原版鲸鱼娘 SVG，更新导航、概览、表格和详情布局。设备、账号和实例列表支持搜索与重命名入口。平台 SQLite schema 8 持久化手机登记的显示名称及修改审计。见[管理设备与账号](../../docs/gateway/operations.md#管理设备与账号)。

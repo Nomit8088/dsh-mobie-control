@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type PlatformStore } from './platform-store.ts';
 import { type PlatformRelease, type ReleaseAuthorize, type ReleaseFeed, type ReleaseOperation, type ReleaseUploadKind } from './platform-release-contract.ts';
 import { type ApkSignatureConfig, type ApkSignatureVerifier } from './platform-apk-signature.ts';
+import { type StoredBlob } from './platform-release-files.ts';
 export { PlatformReleaseError } from './platform-release-contract.ts';
 export type { PlatformRelease, ReleaseArtifact, ReleaseDraftInput, ReleaseFeed, ReleaseOperation, ReleaseOperationInput, ReleaseProduct } from './platform-release-contract.ts';
 type FaultPoint = 'after-prepared' | 'after-candidate' | 'after-materialized' | 'before-switch' | 'before-replace' | 'after-switch' | 'after-activated' | 'before-reconcile' | 'after-reconciled';
@@ -33,6 +34,12 @@ export declare class PlatformReleaseCatalog {
     getRelease(releaseId: string): PlatformRelease;
     getOperation(operationId: string): ReleaseOperation;
     createDraft(input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
+    stageAppApk(version: string | undefined, versionCode: number, expected: StoredBlob, req: IncomingMessage, actor: string, authorize: ReleaseAuthorize): Promise<StoredBlob & {
+        stored: true;
+        releaseId: string;
+        version: string;
+        versionCode: number;
+    }>;
     registerArtifact(releaseId: string, input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
     upload(releaseId: string, kind: ReleaseUploadKind, req: IncomingMessage, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease>;
     discardStagedUpload(releaseId: string, target: string, expectedRevision: number, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
@@ -46,6 +53,8 @@ export declare class PlatformReleaseCatalog {
     private ensureOpen;
     private release;
     private draft;
+    private insertDraft;
+    private appDraftForUpload;
     private artifacts;
     private releaseView;
     private insertArtifact;

@@ -2326,6 +2326,10 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 `platform-start` 的 `/console/releases` 使用管理员 Web 会话、精确 Origin 与 CSRF。App 上传 APK 和离线签名清单原文，服务验证格式、大小、摘要、有效期、签名及递增 `versionCode`。Bridge 和 Gateway 登记受控的版本化制品或镜像 digest；DSH 只做安装版本库存。旧 `/admin/updates` 和单件摘要支持已发布历史库存查询，旧 token 写操作返回 410；旧发布域的变更记录保留为历史证据。
 
+可选的 `POST /api/v1/releases/app/apk` 接收原始 APK 字节，使用 `Content-Type: application/vnd.android.package-archive`，并提交 `Content-Length`（1 至 256 MiB 对应字节数）、`X-Cetus-Version`（`X.Y.Z`）、`X-Cetus-Version-Code`（1 至 2100000000 的十进制整数）和 `X-Cetus-Apk-Sha256`（64 个小写十六进制字符）。Gateway 校验接收字节的 SHA-256 后，在同一账本事务中创建或复用该 App 版本的草稿并登记 APK。新建草稿的协议兼容字段使用当前 `mobile/v3`。成功返回 HTTP 200，JSON 包含 `stored: true`、`releaseId`、`version`、`versionCode`、`sha256` 和 `sizeBytes`。同一 APK 重试返回同一草稿；同版本的构建号或文件冲突，以及草稿已进入发布操作、发布或撤回，返回 409。草稿与 APK 暂存后需走管理员签名清单、校验和发布流程。
+
+旧 `POST /api/v1/releases/items/<releaseId>/apk` 继续向已有 App 草稿上传 APK，成功回执为 `200 {"stored":true}`。两条路径均使用 `Authorization: Bearer <key>`，密钥缺失或错误返回 `401 auth/invalid`，端点停用时返回 `404 resource/not-found`。[部署和调用](../gateway/operations.md#用密钥上传-apk)
+
 发布或撤回以 release 修订和独立 feed 修订做 CAS，原 ID 绑定操作者和参数。中心先持久化操作意图与制品引用，再同步并原子切换 live，最后结算 SQLite 与审计。启动或按原 ID 重试时核对 live 摘要。目标已对外可见但最终提交异常时保留未知；目标匹配则补结算，原始值匹配且证据齐备则续行，其他值冻结该 feed。操作步骤见[网关运维](../gateway/operations.md#阶段-e-启用与回退)。
 
 ### 15.5 发布流程（`tools/release/publish.mjs`）

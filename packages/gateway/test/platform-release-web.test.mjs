@@ -74,6 +74,106 @@ async function login(port, username, invitation) {
   return { port, headers, csrf: JSON.parse(csrf.text).csrf };
 }
 
+const appApkPath = '/api/v1/releases/app/apk';
+
+function stageApk(port, body, version, versionCode, headers) {
+  return request(port, appApkPath, { method: 'POST', body, headers: {
+    'Content-Type': 'application/vnd.android.package-archive', 'X-Cetus-Version': version,
+    'X-Cetus-Version-Code': String(versionCode), 'X-Cetus-Apk-Sha256': sha256(body), ...headers,
+  } });
+}
+
+test('optional APK upload key stages only App APKs and can create or reuse drafts', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-release-upload-key-'));
+  let live;
+  t.after(async () => {
+    try { await live?.close(); } finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  });
+  const options = { origin, dbPath: join(root, 'authority', 'platform.sqlite'), witnessPath: join(root, 'witness', 'platform.sqlite') };
+  const signingKey = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const authority = new PlatformStore({ ...options, initialize: true });
+  let adminToken;
+  try {
+    new PlatformSigning(authority, signingKey).initialize();
+    adminToken = platformServices(authority).auth.bootstrap('release.admin', 'Release Admin').token;
+  } finally { authority.close(); }
+  const distribution = { root: join(root, 'catalog') };
+  const start = apkUploadKey => startPlatform({ ...options, signingKey, port: 0, distribution: { ...distribution, apkUploadKey } });
+  const key = randomBytes(32).toString('base64url');
+  const headers = { Authorization: `Bearer ${key}` };
+  const body = Buffer.from('unvalidated APK fixture');
+  const upload = (item, options) => request(live.port, `${item}/apk`, { method: 'POST', body, ...options });
+  const absent = '/api/v1/releases/items/absent';
+  await assert.rejects(start('invalid-configured-key'), /APK upload key must be/);
+  live = await start();
+  assert.equal((await upload(absent, { headers })).status, 404);
+  assert.equal((await stageApk(live.port, body, '8.0.1', 901, headers)).status, 404);
+  await live.close();
+  live = await start(key);
+  assert.equal((await upload(absent)).status, 401);
+  assert.equal((await upload(absent, { headers })).status, 404);
+  assert.equal((await upload(absent, { method: 'GET', headers, body: undefined })).status, 404);
+  const admin = await login(live.port, 'release.admin', adminToken);
+  const newDraft = payload => form('/console/releases/draft', { csrf: admin.csrf, ...payload }, admin);
+  const draft = await newDraft({ product: 'app', version: '8.0.0', versionCode: '900', protocol: 'mobile/v3' });
+  assert.equal(draft.status, 303, draft.text);
+  const consoleItem = draft.headers.location;
+  const apiItem = consoleItem.replace('/console/', '/api/v1/');
+  const wrongKey = randomBytes(32).toString('base64url');
+  for (const invalidHeaders of [{}, admin.headers, { Authorization: `Bearer ${wrongKey}` }]) {
+    const denied = await upload(apiItem, { headers: invalidHeaders });
+    assert.equal(denied.status, 401, denied.text);
+    assert.deepEqual(JSON.parse(denied.text), { error: 'auth/invalid' });
+  }
+  assert.equal((await upload(consoleItem, { headers })).status, 401);
+  assert.equal((await request(live.port, `${apiItem}/manifest`, { method: 'POST', headers, body })).status, 404);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const stored = await upload(apiItem, { headers });
+    assert.equal(stored.status, 200, stored.text);
+    assert.deepEqual(JSON.parse(stored.text), { stored: true });
+  }
+  assert.equal((await upload(apiItem, { headers, body: Buffer.from('different bytes') })).status, 409);
+  const bridge = await newDraft({ product: 'bridge', version: '8.0.0', protocol: 'mobile/v3', dsh: '8.x', instructions: 'Test upgrade instructions' });
+  assert.equal(bridge.status, 303, bridge.text);
+  assert.equal((await upload(bridge.headers.location.replace('/console/', '/api/v1/'), { headers })).status, 400);
+  assert.match((await request(live.port, consoleItem, { headers: admin.headers })).text, new RegExp(sha256(body)));
+
+  for (const invalidHeaders of [{}, admin.headers, { Authorization: `Bearer ${wrongKey}` }]) {
+    assert.equal((await stageApk(live.port, body, '8.0.1', 901, invalidHeaders)).status, 401);
+  }
+  assert.equal((await request(live.port, appApkPath, { headers })).status, 404);
+  assert.equal((await stageApk(live.port, body, '8.0.1', 901, { ...headers, 'Content-Type': 'text/plain' })).status, 415);
+  assert.equal((await stageApk(live.port, body, '8.0.1', '9e2', headers)).status, 400);
+  assert.equal((await stageApk(live.port, body, '../bad', 901, headers)).status, 400);
+  const invalidDigest = await stageApk(live.port, body, '8.0.1', 901, { ...headers, 'X-Cetus-Apk-Sha256': sha256(Buffer.from('incorrect')) });
+  assert.equal(invalidDigest.status, 400);
+  assert.deepEqual(JSON.parse(invalidDigest.text), { error: 'release/upload-digest-mismatch' });
+  assert.doesNotMatch((await request(live.port, '/console/releases', { headers: admin.headers })).text, /8\.0\.1/);
+
+  const existing = await stageApk(live.port, body, '8.0.0', 900, headers);
+  assert.equal(existing.status, 200, existing.text);
+  assert.equal(JSON.parse(existing.text).releaseId, apiItem.split('/').at(-1));
+  const newBody = Buffer.from('new APK fixture');
+  const submit = (apk = newBody, versionCode = 901) => stageApk(live.port, apk, '8.0.1', versionCode, headers);
+  const [first, retry] = await Promise.all([submit(), submit()]);
+  assert.equal(first.status, 200, first.text);
+  assert.equal(retry.status, 200, retry.text);
+  const receipt = JSON.parse(first.text);
+  assert.match(receipt.releaseId, /^release_/);
+  assert.deepEqual(receipt, { stored: true, releaseId: receipt.releaseId, version: '8.0.1', versionCode: 901,
+    sha256: sha256(newBody), sizeBytes: newBody.length });
+  assert.deepEqual(JSON.parse(retry.text), receipt);
+  assert.equal((await submit(Buffer.from('other APK bytes'))).status, 409);
+  assert.equal((await submit(newBody, 902)).status, 409);
+  const newItem = `/console/releases/items/${receipt.releaseId}`;
+  const created = await request(live.port, newItem, { headers: admin.headers });
+  assert.equal(created.status, 200, created.text);
+  assert.match(created.text, new RegExp(receipt.sha256));
+  assert.match(created.text, /mobile\/v3/);
+  assert.equal((await form(`${newItem}/validate`, { csrf: admin.csrf }, { port: live.port, headers })).status, 401);
+  assert.equal((await request(live.port, '/v1/updates/apk/manifest')).status, 404);
+});
+
 test('normal Web release forms, permission fences and pinned read-only HTTPS use the same live bytes', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-release-web-'));
   let live;
@@ -98,7 +198,9 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   } finally { authority.close(); }
   const tls = await getOrCreateGatewayTls(join(root, 'tls'));
   const apkSignature = findApkSignatureConfig();
-  const distribution = { root: join(root, 'catalog'), updatePublicKey, apkSignature,
+  const apkUploadKey = randomBytes(32).toString('base64url');
+  const uploadHeaders = { Authorization: `Bearer ${apkUploadKey}` };
+  const distribution = { root: join(root, 'catalog'), updatePublicKey, apkSignature, apkUploadKey,
     https: { host: '127.0.0.1', port: 0, tls: { cert: tls.certPem, key: tls.keyPem } } };
   const start = (publicPort = 0) => startPlatform({ ...options, signingKey, port: 0,
     distribution: { ...distribution, https: { ...distribution.https, port: publicPort } } });
@@ -208,18 +310,17 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
     'Content-Type': 'application/json', 'X-CSRF-Token': resumed.csrf }, body: '{"displayName":"Second Administrator","operationId":"op_BBBBBBBBBBBBBBBBBBBBBA","role":"admin","username":"release.second"}' });
   assert.equal(secondInvite.status, 201, secondInvite.text);
   const second = await login(live.port, 'release.second', JSON.parse(secondInvite.text).token);
-  const nextDraft = await post('/console/releases/draft', { ...draftData, version: '8.0.1', versionCode: '901' }, second);
-  assert.equal(nextDraft.status, 303, nextDraft.text);
-  const nextItem = nextDraft.headers.location;
+  assert.equal((await stageApk(live.port, apk, '8.0.0', 900, uploadHeaders)).status, 409);
   const nextUrl = '/v1/updates/apk/isolated-901.apk';
   const nextApk = signedApkFixture(901);
+  const nextDraft = await stageApk(live.port, nextApk, '8.0.1', 901, uploadHeaders);
+  assert.equal(nextDraft.status, 200, nextDraft.text);
+  const nextItem = `/console/releases/items/${JSON.parse(nextDraft.text).releaseId}`;
   const nextManifest = signManifest({ ...manifest, versionName: '8.0.1', versionCode: 901, fileUrl: nextUrl,
     sha256: sha256(nextApk), sizeBytes: nextApk.length, issuedAt: baseline + elapsed, expiresAt: baseline + elapsed + 60000 });
-  for (const [target, body] of [['apk', nextApk], ['manifest', nextManifest]]) {
-    const result = await request(live.port, `${nextItem}/${target}`, { method: 'POST', body,
-      headers: { ...second.headers, Origin: origin, 'Content-Type': 'application/octet-stream', 'X-CSRF-Token': second.csrf } });
-    assert.equal(result.status, 200, result.text);
-  }
+  const manifestUpload = await request(live.port, `${nextItem}/manifest`, { method: 'POST', body: nextManifest,
+    headers: { ...second.headers, Origin: origin, 'Content-Type': 'application/octet-stream', 'X-CSRF-Token': second.csrf } });
+  assert.equal(manifestUpload.status, 200, manifestUpload.text);
   assert.equal((await post(`${nextItem}/validate`, {}, second)).status, 303);
   const withdraw = fields((await get(item, resumed)).text);
   const nextPublish = fields((await get(nextItem, second)).text);

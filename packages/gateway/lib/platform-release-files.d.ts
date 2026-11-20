@@ -17,7 +17,7 @@ export declare class ReleaseFiles {
     pinUpdateKey(fingerprint: string | null, verifyLegacy: () => void): void;
     pruneStaging(referenced: ReadonlySet<string>): void;
     private blobPath;
-    stage(req: IncomingMessage, maxBytes: number): Promise<StoredBlob>;
+    stage(req: IncomingMessage, maxBytes: number, expectedSha256?: string): Promise<StoredBlob>;
     readStaged(blob: StoredBlob, limit: number): Buffer;
     verifyStagedApk(blob: StoredBlob, expectedVersion: number, inspectSignature: (path: string) => Promise<void>): Promise<void>;
     materialize(blob: StoredBlob): void;

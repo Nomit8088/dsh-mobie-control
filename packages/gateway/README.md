@@ -35,6 +35,8 @@ node packages/gateway/lib/cli.js start --host 127.0.0.1 --port 8443 --data-dir .
 
 迁移前备份一致 SQLite 与发布目录。详细接口和保留项见[运维指南](../../docs/gateway/operations.md)。
 
+本地与 CI 可凭独立 APK 上传密钥自动创建或复用 App 草稿并暂存已签名的文件。[配置和调用](../../docs/gateway/operations.md#用密钥上传-apk)
+
 ## 阶段 B 平台控制面
 
 隔离开发使用 `platform-*` 命令、独立 `platform.sqlite`、loopback HTTP 上游和配置的单一公网 HTTPS origin。平台 CLI 要求显式数据目录，写命令还要求授权库恢复域之外的见证文件。命令和恢复说明见[平台运维](../../docs/gateway/operations.md#公网平台控制面)和[服务部署](../../deploy/README.md)。
