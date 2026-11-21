@@ -756,6 +756,61 @@ test("ordinary session follow and full file/PDF reads keep exact session and ver
 });
 
 
+test("session deliverable view reads original bytes and pinned relative resources", async (t) => {
+  const f = fixture({ shared: true });
+  const note = { name: "notes.md", kind: "text", inWorkspace: true, seq: 4, index: 0 };
+  const image = { name: "shot.png", kind: "binary", inWorkspace: true, seq: 4, index: 1 };
+  const archive = { name: "bundle.zip", kind: "binary", inWorkspace: true, seq: 4, index: 2 };
+  const huge = { name: "huge.md", kind: "text", inWorkspace: true, seq: 4, index: 3 };
+  const files = [note, image, archive, huge];
+  const markdown = Buffer.from("# Hi\n");
+  const png = Buffer.from("png!");
+  const requests = [];
+  const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
+    requests.push({ method, args });
+    const item = files.find((file) => file.index === args.target?.index) ?? note;
+    const body = item.name === "shot.png" ? png : markdown;
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/subscribe", "file", "file/preview", "file/resource"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/subscribe": return ok({ subId: "sub-S", snapshot: { ...HISTORY, cursor: 1, projections: {} } });
+      case "session/unsubscribe": return ok({});
+      case "file/list": return ok({ sessionId: args.sessionId, items: files });
+      case "file/stat": return ok({ ...item, version: "source-v1", bytes: item.name === "huge.md" ? 9 * 1024 * 1024 : body.length });
+      case "file/read": {
+        const slice = body.subarray(args.offset, args.offset + args.length);
+        return ok({ kind: item.kind, offset: args.offset, length: slice.length, bytes: body.length,
+          data: slice.toString("base64"), version: "source-v1", eof: args.offset + slice.length === body.length });
+      }
+      case "file/resource/stat": return ok({ name: "a.png", bytes: png.length, version: "res-v1", sourceVersion: "source-v1" });
+      case "file/resource/read": return ok({ offset: args.offset, length: png.length, bytes: png.length,
+        data: png.toString("base64"), version: "res-v1", sourceVersion: "source-v1", eof: true });
+      case "file/resource/abort": return ok({});
+    }
+  } });
+  await store.openHistory("S");
+  await store.loadFiles();
+  await store.readFile(note, "view");
+  const viewed = store.getSnapshot().fileBytes;
+  assert.equal(viewed.mode, "markdown");
+  assert.equal(Buffer.from(viewed.bytes).toString(), "# Hi\n");
+  assert.equal(viewed.sourceVersion, "source-v1");
+  assert.deepEqual(viewed.target, { seq: 4, index: 0 });
+  const loaded = await store.readPreviewResources(["images/a b.png"]);
+  assert.equal(loaded["images/a b.png"].mime, "image/png");
+  assert.equal(Buffer.from(loaded["images/a b.png"].base64, "base64").toString(), "png!");
+  assert.equal(requests.find((entry) => entry.method === "file/resource/stat").args.relativePath, "images/a%20b.png");
+  assert.equal(requests.find((entry) => entry.method === "file/resource/stat").args.expectedSourceVersion, "source-v1");
+  await assert.rejects(store.readPreviewResources(["../secret.png"]), { code: "permission/denied" });
+  const readsBefore = requests.filter((entry) => entry.method === "file/read").length;
+  await assert.rejects(store.readFile(archive, "view"), { code: "permission/denied" });
+  await assert.rejects(store.readFile(huge, "view"), { code: "permission/denied" });
+  assert.equal(requests.filter((entry) => entry.method === "file/read").length, readsBefore);
+  await store.readFile(image, "view");
+  assert.equal(store.getSnapshot().fileBytes.mode, "image");
+  assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "png!");
+});
+
 test("platform dial failures preserve only allowlisted native codes", async () => {
   for (const [nativeCode, code] of [["ERR_TLS_PIN_MISMATCH", "ERR_TLS_PIN_MISMATCH"], ["secret-account", "authority/unavailable"]]) {
     const f = fixture();

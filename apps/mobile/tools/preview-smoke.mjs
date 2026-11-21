@@ -146,6 +146,12 @@ try {
   assert.equal(await evaluate("document.querySelector('.markdown script')"), null);
   console.log("PASS Markdown formatting / local SVG image / script sanitization");
 
+  await open("missing.md", { mode: "markdown", content: "# Kept\n\n![diagram](images/missing.png)", resources: {} });
+  await until("document.querySelector('.markdown .image-alt')?.textContent === 'diagram'");
+  assert.equal(await evaluate("document.querySelector('.markdown h1').textContent"), "Kept");
+  assert.equal(await evaluate("document.querySelector('.error')"), null);
+  console.log("PASS Markdown keeps the document when a local image is missing");
+
   await open("sample.ts", { mode: "code", content: 'const x: string = "<script>unsafe</script>";\nconsole.log(x);' });
   await until("!!document.querySelector('.token.keyword')");
   assert.equal(await evaluate("document.querySelector('.line-numbers').textContent"), "1\n2");
@@ -198,7 +204,7 @@ try {
   console.log("PASS spreadsheet worker deadline / worker termination / visible failure");
 
   assert.equal(responses.some((url) => /^https?:/.test(url) && !url.startsWith(base)), false, "viewer loaded an external HTTP response");
-  console.log("All 10 offline viewer browser smoke scenarios passed.");
+  console.log("All 11 offline viewer browser smoke scenarios passed.");
 } catch (error) {
   activeError = error;
   console.error("Viewer smoke failed:", error);

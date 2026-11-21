@@ -22,6 +22,7 @@ import {
   type AccountContextV2,
   type DeliverableTarget,
   type FileListItem,
+  type FileResourceStatValue,
   type MethodArgsMap,
   type NotificationCursor,
   type PendingItem,
@@ -60,8 +61,10 @@ import type { PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
 import type { PlatformNotificationRuntime } from "../native/platform-notification-runtime.ts";
 import { readPreviewBytes } from "../preview/derived-reader.ts";
-import { previewMode, renderByteLimit } from "../preview/model.ts";
+import { resourceRelativePath, viewableDeliverableMode } from "../preview/deliverable-view.ts";
+import { encodeBase64, previewMode, renderByteLimit, resourceMime } from "../preview/model.ts";
 import { downloadDeliverable } from "../preview/reader.ts";
+import { normalizeResourcePath, VIEWER_LIMITS, type ViewerMode, type ViewerResource } from "../preview/viewer/model.ts";
 import { businessRecord, PlatformBusinessRpc, PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { connectPlatformBusiness } from "../transport/platform-business.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
@@ -85,6 +88,8 @@ export interface PlatformBusinessSession {
   readonly workspaceId?: string;
   readonly archived?: boolean;
   readonly pinned?: boolean;
+  readonly running?: boolean;
+  readonly updatedAt?: number;
 }
 
 interface PlatformWorkspace {
@@ -99,11 +104,13 @@ export function visiblePlatformSessions(state: PlatformBusinessState) {
 
 export interface PlatformBusinessState {
   readonly active: (PlatformScope & PlatformRuntimeFence) | null;
+  readonly hostLabel: string | null;
   readonly workspaces: readonly PlatformWorkspace[] | null;
   readonly workspaceId: string | null;
   readonly sessions: readonly PlatformBusinessSession[] | null;
   readonly sessionId: string | null;
   readonly history: SessionPage | null;
+  readonly historyStatus: "loading" | "failed" | null;
   /** Reducer projection for the open subscription. Null when the host has no `session/subscribe`. */
   readonly chat: ChatViewState | null;
   readonly following: boolean;
@@ -113,6 +120,7 @@ export interface PlatformBusinessState {
   readonly caps: readonly string[];
   readonly access: SessionAccessView | null;
   readonly pending: readonly PendingItem[];
+  readonly pendingFocus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null;
   readonly goal: SessionGoalValue | null;
   readonly activity: SessionActivityValue | null;
   readonly commands: readonly HostCommandSummary[] | null;
@@ -121,7 +129,14 @@ export interface PlatformBusinessState {
   readonly pluginViews: readonly PluginInteractionView[] | null;
   readonly files: readonly FileListItem[] | null;
   readonly preview: { name: string; text: string } | null;
-  readonly fileBytes: { name: string; bytes: Uint8Array; mode: "download" | "pdf"; missingFonts?: readonly string[] } | null;
+  readonly fileBytes: {
+    name: string;
+    bytes: Uint8Array;
+    mode: "download" | ViewerMode;
+    missingFonts?: readonly string[];
+    sourceVersion?: string;
+    target?: DeliverableTarget;
+  } | null;
   readonly accessLost: boolean;
 }
 
@@ -162,7 +177,7 @@ interface Active {
 }
 
 const emptySelection = {
-  sessionId: null, history: null, chat: null, following: false, access: null, files: null, preview: null, fileBytes: null, accessLost: false,
+  sessionId: null, pendingFocus: null, history: null, historyStatus: null, chat: null, following: false, access: null, files: null, preview: null, fileBytes: null, accessLost: false,
   goal: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
 };
 /** Coalesce live assistant chunks so a burst does not republish the whole tree per frame. */
@@ -221,6 +236,8 @@ function sessionSummary(item: Record<string, unknown>): PlatformBusinessSession 
     ...(typeof item.workspaceId === "string" && { workspaceId: item.workspaceId }),
     ...(item.archived === true ? { archived: true } : {}),
     ...(item.pinned === true ? { pinned: true } : {}),
+    ...(typeof item.running === "boolean" ? { running: item.running } : {}),
+    ...(typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) && item.updatedAt > 0 ? { updatedAt: item.updatedAt } : {}),
   };
 }
 
@@ -367,6 +384,7 @@ export class PlatformBusinessStore {
   private listGeneration = 0;
   private historyGeneration = 0;
   private currentFile: AbortController | null = null;
+  private resourceAbort: AbortController | null = null;
   private notificationCheckpoint: { key: string; cursor: NotificationCursor } | null = null;
   private chatReducer: ChatReducer | null = null;
   private readonly attachmentStops = new Map<string, AbortController>();
@@ -807,7 +825,8 @@ export class PlatformBusinessStore {
     const currentIds = new Set(sessions?.map(({ sessionId }) => sessionId));
     const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
     const selected = this.state.sessionId;
-    if (selected !== null && !sessions?.some((row) => row.sessionId === selected && (workspaceId === null || row.workspaceId === workspaceId))) this.closeSelection();
+    if (selected !== null && !sessions?.some((row) => row.sessionId === selected &&
+      (this.state.pendingFocus !== null || workspaceId === null || row.workspaceId === workspaceId))) this.closeSelection();
     this.publish({ ...this.state, sessions, workspaceId, workspaces, pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)) });
   }
 
@@ -836,20 +855,36 @@ export class PlatformBusinessStore {
     this.publish({ ...this.state, ...emptySelection });
   }
 
+  async openPending(item: PendingItem): Promise<void> {
+    this.requireSessionRead();
+    if (!this.state.pending.some((current) => current.sessionId === item.sessionId && pendingKey(current) === pendingKey(item))) throw lostSession();
+    const { kind, pendingId, sessionId } = item;
+    await this.openSelection(sessionId, () => true, { kind, pendingId, sessionId });
+  }
+
   async openHistory(sessionId: string, isCurrent: () => boolean = () => true): Promise<void> {
+    await this.openSelection(sessionId, isCurrent, null);
+  }
+
+  private async openSelection(sessionId: string, isCurrent: () => boolean, pendingFocus: PlatformBusinessState["pendingFocus"]): Promise<void> {
     const active = this.requireSessionRead();
     if (!this.hasSession(active, sessionId)) throw lostSession();
     if (!this.state.caps.includes("session/subscribe") && !this.state.caps.includes("session/history")) throw denied();
     const workspaceId = this.state.workspaceId;
-    if (workspaceId !== null && !this.state.sessions?.some((row) => row.sessionId === sessionId && row.workspaceId === workspaceId)) {
-      this.publish({ ...this.state, workspaceId: null });
-    }
+    const nextWorkspaceId = pendingFocus === null && workspaceId !== null &&
+      !this.state.sessions?.some((row) => row.sessionId === sessionId && row.workspaceId === workspaceId) ? null : workspaceId;
     ++this.historyGeneration;
     this.resetFile();
     this.dropFollow(active);
-    this.publish({ ...this.state, ...emptySelection, sessionId });
-    if (this.state.caps.includes("session/subscribe")) await this.followSession(isCurrent);
-    else await this.refreshHistory(isCurrent);
+    this.publish({ ...this.state, ...emptySelection, workspaceId: nextWorkspaceId, sessionId, pendingFocus, historyStatus: "loading" });
+    const guard = this.selection(active, sessionId);
+    try {
+      if (this.state.caps.includes("session/subscribe")) await this.followSession(isCurrent);
+      else await this.refreshHistory(isCurrent);
+    } catch (error) {
+      if (guard.request.isCurrent() && this.state.history === null) this.publish({ ...this.state, historyStatus: "failed" });
+      throw error;
+    }
   }
 
   async followSession(isCurrent: () => boolean = () => true): Promise<void> {
@@ -884,7 +919,7 @@ export class PlatformBusinessStore {
         active.followOpening = undefined;
         const reducer = this.bindChat(sessionId);
         this.applyChat((chat) => chat.applySnapshot(snapshot, sessionId), true);
-        this.publish({ ...this.state, following: true, history: { records: snapshot.records, hasMore: snapshot.hasMore }, chat: reducer.getState() });
+        this.publish({ ...this.state, following: true, historyStatus: null, history: { records: snapshot.records, hasMore: snapshot.hasMore }, chat: reducer.getState() });
         for (const frame of opening.events) this.receivePush(active, frame);
         await this.restoreReading(active, sessionId, guard, isCurrent);
       } catch (error) {
@@ -904,7 +939,7 @@ export class PlatformBusinessStore {
     guard.check();
     if (!isCurrent()) throw lostSession();
     if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
-    this.publish({ ...this.state, history: result });
+    this.publish({ ...this.state, history: result, historyStatus: null });
   }
 
   /** Page older durable history into the open chat reducer. No-op without a live subscription window. */
@@ -1084,14 +1119,17 @@ export class PlatformBusinessStore {
     }, guard.request), true);
     guard.check();
     if (result?.accepted !== true) throw badFrame();
-    await this.clearDraft(sessionId);
+    // The host accepted the message even if local draft cleanup fails.
+    await this.options.settings?.delete(draftKey(platformScopeKey(active.identity), sessionId)).catch(() => {});
   }
 
-  /** Persist the composer for the open session. An empty draft deletes the key. */
-  async saveDraft(sessionId: string, text: string, attachments: readonly DraftAttachment[] = []): Promise<void> {
+  /** Persist the open composer, or flush a closing composer from the same connection. */
+  async saveDraft(sessionId: string, text: string, attachments: readonly DraftAttachment[] = [],
+    owner?: NonNullable<PlatformBusinessState["active"]>): Promise<void> {
     const store = this.options.settings;
-    const hostId = this.active?.identity.hostId;
-    if (!store || !hostId || this.state.sessionId !== sessionId) return;
+    const active = this.active;
+    if (!store || !active || !this.hasSession(active, sessionId)) return;
+    if (owner ? active.identity !== owner : this.state.sessionId !== sessionId) return;
     const kept: PersistedDraftAttachment[] = [];
     for (const item of attachments) {
       if (item.attachmentId === undefined) continue;
@@ -1099,32 +1137,28 @@ export class PlatformBusinessStore {
       kept.push({ attachmentId: item.attachmentId, kind: item.kind, ...(item.name ? { name: item.name } : {}) });
     }
     if (kept.length > 8 || text.length > 4000) throw unavailable();
-    const key = draftKey(hostId, sessionId);
+    const key = draftKey(platformScopeKey(active.identity), sessionId);
     if (text.length === 0 && kept.length === 0) await store.delete(key);
     else await store.set(key, encodeDraft({ text, attachments: kept }));
   }
 
   async loadDraft(sessionId = this.state.sessionId): Promise<PersistedDraft | null> {
     const store = this.options.settings;
-    const hostId = this.active?.identity.hostId;
-    if (!store || !hostId || sessionId === null || this.state.sessionId !== sessionId) return null;
-    return parseDraft(await store.get(draftKey(hostId, sessionId)));
-  }
-
-  private async clearDraft(sessionId: string): Promise<void> {
-    const store = this.options.settings;
-    const hostId = this.active?.identity.hostId;
-    if (!store || !hostId) return;
-    await store.delete(draftKey(hostId, sessionId));
+    const active = this.active;
+    if (!store || !active || sessionId === null || this.state.sessionId !== sessionId) return null;
+    const guard = this.selection(active, sessionId);
+    const raw = await store.get(draftKey(platformScopeKey(active.identity), sessionId));
+    if (!guard.request.isCurrent()) return null;
+    return parseDraft(raw);
   }
 
   /** Remember the oldest loaded seq so the next open can page back to it. */
   async noteReadingPosition(seq: number): Promise<void> {
     const store = this.options.settings;
-    const hostId = this.active?.identity.hostId;
+    const active = this.active;
     const sessionId = this.state.sessionId;
-    if (!store || !hostId || sessionId === null || !Number.isSafeInteger(seq) || seq < 0) return;
-    await store.set(readingPositionKey(hostId, sessionId), encodeReadingPosition({ sessionId, seq }));
+    if (!store || !active || sessionId === null || !this.hasSession(active, sessionId) || !Number.isSafeInteger(seq) || seq < 0) return;
+    await store.set(readingPositionKey(platformScopeKey(active.identity), sessionId), encodeReadingPosition({ sessionId, seq }));
   }
 
   private async restoreReading(
@@ -1134,9 +1168,8 @@ export class PlatformBusinessStore {
     isCurrent: () => boolean,
   ): Promise<void> {
     const store = this.options.settings;
-    const hostId = active.identity.hostId;
     if (!store || !this.state.caps.includes("session/history")) return;
-    const position = parseReadingPosition(await store.get(readingPositionKey(hostId, sessionId)), sessionId);
+    const position = parseReadingPosition(await store.get(readingPositionKey(platformScopeKey(active.identity), sessionId)), sessionId);
     guard.check();
     if (!isCurrent() || position === null) return;
     const items = this.state.chat?.items ?? [];
@@ -1515,6 +1548,8 @@ export class PlatformBusinessStore {
   private resetFile(): void {
     this.currentFile?.abort();
     this.currentFile = null;
+    this.resourceAbort?.abort();
+    this.resourceAbort = null;
   }
 
   closeFile(): void {
@@ -1569,16 +1604,18 @@ export class PlatformBusinessStore {
     this.publish({ ...this.state, preview: { name: item.name, text: fromUtf8(bytes) + (read.eof ? "" : "\n…") } });
   }
 
-  async readFile(target: DeliverableTarget, mode: "download" | "pdf"): Promise<void> {
+  async readFile(target: DeliverableTarget, mode: "download" | "pdf" | "view"): Promise<void> {
     const { active, args, check, request, signal } = this.fileRequest(target);
     const stat = await active.rpc.request("file/stat", args, request);
     check();
     if (!stat || stat.inWorkspace !== true || typeof stat.name !== "string" || !stat.name || !stat.version
       || stat.bytes === undefined || !Number.isSafeInteger(stat.bytes) || stat.bytes < 0 || stat.bytes > DEFAULT_LIMITS.fileMaxBytes) throw denied();
     const kind = previewMode(stat.name, stat.kind);
+    const viewMode = viewableDeliverableMode(stat.name, stat.kind);
     const derived = mode === "pdf" && kind === "office";
     const pdfArgs = { ...args, format: "pdf" as const, expectedSourceVersion: stat.version };
     if (mode === "pdf" && kind !== "pdf" && (!derived || !this.state.caps.includes("file/preview"))) throw denied();
+    if (mode === "view" && (viewMode === null || stat.bytes > renderByteLimit(kind))) throw denied();
     const abort = () => {
       if (this.active !== active || !active.isCurrent() || active.retiredSessions.has(args.sessionId)) return;
       const operation = derived ? active.rpc.request("file/preview/abort", { ...args, format: "pdf" })
@@ -1603,6 +1640,7 @@ export class PlatformBusinessStore {
         missingFonts = rendered.missingFonts;
       } else {
         if (mode === "pdf" && stat.bytes > renderByteLimit("pdf")) throw denied();
+        if (mode === "view" && stat.bytes > renderByteLimit(kind)) throw denied();
         bytes = new Uint8Array(stat.bytes);
         const result = await downloadDeliverable({ stat: async () => stat, read: async (window) => {
           check();
@@ -1617,9 +1655,82 @@ export class PlatformBusinessStore {
         if (result.received !== stat.bytes) throw badFrame();
       }
       check();
-      this.publish({ ...this.state, fileBytes: { name: stat.name, mode, bytes, missingFonts } });
+      const storedMode = mode === "view" ? viewMode : mode;
+      if (storedMode === null) throw denied();
+      this.publish({
+        ...this.state,
+        fileBytes: {
+          name: stat.name, mode: storedMode, bytes, ...(missingFonts === undefined ? {} : { missingFonts }),
+          ...(mode === "download" ? {} : { sourceVersion: stat.version, target: args.target }),
+        },
+      });
     } finally {
       signal.removeEventListener("abort", abort);
+    }
+  }
+
+  /** Read viewer-discovered HTML/Markdown dependencies. The caller remounts the document without a native bridge. */
+  async readPreviewResources(paths: readonly string[]): Promise<Record<string, ViewerResource>> {
+    const active = this.requireSessionRead();
+    const file = this.state.fileBytes;
+    const sessionId = this.state.sessionId;
+    if (!file?.target || !file.sourceVersion || sessionId === null || (file.mode !== "markdown" && file.mode !== "html")) throw denied();
+    if (!this.state.caps.includes("file/resource") || paths.length > VIEWER_LIMITS.resources) throw denied();
+    const unique: string[] = [];
+    for (const path of paths) {
+      if (normalizeResourcePath(path) !== path) throw denied();
+      if (!unique.includes(path)) unique.push(path);
+    }
+    if (unique.length === 0) return {};
+    const guard = this.selection(active, sessionId);
+    this.resourceAbort?.abort();
+    const controller = new AbortController();
+    this.resourceAbort = controller;
+    const signal = controller.signal;
+    const root = { sessionId, target: file.target };
+    const abort = () => {
+      if (this.active !== active || !active.isCurrent() || active.retiredSessions.has(sessionId)) return;
+      void active.rpc.request("file/resource/abort", root).catch(() => {});
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const resources: Record<string, ViewerResource> = {};
+      let total = file.bytes.byteLength;
+      for (const path of unique) {
+        const request = {
+          sessionId,
+          isCurrent: () => !signal.aborted && this.resourceAbort === controller && guard.request.isCurrent() && this.state.fileBytes === file,
+        };
+        const check = () => { guard.check(); if (!request.isCurrent()) throw lostSession(); };
+        const relativePath = resourceRelativePath(path);
+        const stat: FileResourceStatValue = await active.rpc.request("file/resource/stat", { ...root, relativePath, expectedSourceVersion: file.sourceVersion }, request);
+        check();
+        if (!stat || stat.sourceVersion !== file.sourceVersion || typeof stat.version !== "string" || stat.version.length === 0
+          || !Number.isSafeInteger(stat.bytes) || stat.bytes < 0 || stat.bytes > VIEWER_LIMITS.resourceBytes) throw badFrame();
+        if (total + stat.bytes > VIEWER_LIMITS.totalBytes) throw denied();
+        const bytes = await readPreviewBytes(async (offset, length) => {
+          check();
+          const value = await active.rpc.request("file/resource/read", {
+            ...root, relativePath, expectedSourceVersion: file.sourceVersion, expectedVersion: stat.version, offset, length,
+          }, request);
+          check();
+          return value;
+        }, {
+          bytes: stat.bytes, maxBytes: VIEWER_LIMITS.resourceBytes, version: stat.version, sourceVersion: file.sourceVersion,
+          chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal,
+        });
+        check();
+        total += bytes.byteLength;
+        const mime = resourceMime(path);
+        if (mime === "application/octet-stream") throw denied();
+        resources[path] = { base64: encodeBase64(bytes), mime };
+      }
+      guard.check();
+      if (this.state.fileBytes !== file) throw lostSession();
+      return resources;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (this.resourceAbort === controller) this.resourceAbort = null;
     }
   }
 }

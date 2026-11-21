@@ -18,6 +18,7 @@ type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/sea
   | "session/goal/get" | "session/activity" | "session/activity/history" | "session/job/output" | "command/list" | "skill/list"
   | "schedule/catalog" | "schedule/get" | "schedule/history" | "plugin/interactions/list"
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
+  | "file/resource/stat" | "file/resource/read" | "file/resource/abort"
   | "attachment/begin" | "attachment/chunk" | "attachment/commit" | "attachment/abort";
 /** Host CAS methods. They reject an extra operationId, so they stay off the mutating envelope. */
 type HostMethod = "schedule/update" | "schedule/delete" | "schedule/pause" | "schedule/resume" | "schedule/run"

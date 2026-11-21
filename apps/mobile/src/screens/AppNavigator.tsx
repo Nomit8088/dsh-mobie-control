@@ -1,21 +1,20 @@
-/**
- * AppNavigator: the custom lightweight navigation stack (no expo-router).
- * Renders the top route of `store.routes`; Android hardware back pops the
- * stack. The managed shell has only the platform home, its detail pages and
- * settings, so there is no chat session to close on back.
- */
-import { useEffect } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, BackHandler, Text, View } from "react-native";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
+import type { PlatformBusinessState } from "../store/platform-business.ts";
 import { textStyle } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuButton } from "../ui/neu/buttons.tsx";
 import { NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
+import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsScreen } from "./SettingsScreen.tsx";
+
+const noBusinessSubscription = () => () => {};
+const noBusinessState = () => null;
 
 export function AppNavigator() {
   const { tokens } = useTheme();
@@ -24,19 +23,26 @@ export function AppNavigator() {
   const bootError = useAppStore((state) => state.bootError);
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
+  const business = useAppStore(state => state.deps.platformBusiness);
+  const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
+  const [draftOwner, setDraftOwner] = useState<PlatformBusinessState["active"]>(null);
+  const selected = businessState?.active && businessState.active !== draftOwner ? businessState.sessionId : null;
+  const homeVisible = route.name === "home" && selected === null;
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       const state = store.getState();
       const before = state.routes;
-      if (before.length > 1) state.back();
-      // Only claim the key when it actually did something. Returning `true` for
-      // a no-op back press is indistinguishable from a frozen UI ("按了没反应"),
-      // so a press that changed nothing is handed back to the system instead.
-      return store.getState().routes !== before;
+      if (before.length > 1) {
+        state.back();
+        return store.getState().routes !== before;
+      }
+      if (!business || business.getSnapshot().sessionId === null) return false;
+      business.closeSelection();
+      return true;
     });
     return () => subscription.remove();
-  }, [store]);
+  }, [business, store]);
 
   if (!ready) {
     return (
@@ -64,10 +70,16 @@ export function AppNavigator() {
     );
   }
 
-  switch (route.name) {
-    case "settings": return <SettingsScreen />;
-    case "device_control": return <DeviceControlScreen />;
-    case "local_assistant": return <LocalAssistantScreen />;
-    default: return <PlatformHomeScreen />;
-  }
+  return <View style={{ flex: 1, backgroundColor: tokens.colors.bg }}>
+    <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}
+      accessibilityElementsHidden={!homeVisible} importantForAccessibility={homeVisible ? "auto" : "no-hide-descendants"}>
+      <PlatformHomeScreen visible={homeVisible} onDraftOwnerChange={setDraftOwner} />
+    </View>
+    {route.name === "home" && business && businessState?.active && selected !== null &&
+      <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
+        sessionId={selected} onBack={() => business.closeSelection()} />}
+    {route.name === "settings" && <SettingsScreen />}
+    {route.name === "device_control" && <DeviceControlScreen />}
+    {route.name === "local_assistant" && <LocalAssistantScreen />}
+  </View>;
 }
