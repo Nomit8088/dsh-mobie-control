@@ -1,14 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 const require = createRequire(import.meta.url);
 const withSplashAppearance = require("../plugins/withSplashAppearance.js");
 const { injectSplashAppearance } = withSplashAppearance;
 const readMobile = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
-// Deliberately in-memory fixtures: this suite neither prebuilds nor edits android/.
+// In-memory startup fixtures keep the Expo-generated project out of these checks.
 const kotlinApplication = `package dev.dshmobile.app
 import android.app.Application
 class MainApplication : Application() {
@@ -81,15 +84,57 @@ test("Expo mod registration runs the tested transform without filesystem generat
   assert.equal(repeat.modResults.contents, result.modResults.contents);
 });
 
-test("app config chooses a 72dp splash with white light / black dark backgrounds", () => {
+test("Expo generates a background-only Android splash and clears previous logo variants", async (t) => {
   const { expo } = JSON.parse(readMobile("app.json"));
+  const [, splash] = expo.plugins.find((plugin) => Array.isArray(plugin) && plugin[0] === "expo-splash-screen");
+  const drawable = splash.android.drawable.icon;
   assert.equal(expo.android.userInterfaceStyle, "automatic");
-  const splash = expo.plugins.find((plugin) => Array.isArray(plugin) && plugin[0] === "expo-splash-screen")[1];
-  assert.equal(splash.imageWidth, 72);
-  assert.equal(splash.resizeMode, "contain");
-  assert.equal(splash.backgroundColor.toLowerCase(), "#ffffff");
-  assert.equal(splash.dark.backgroundColor.toLowerCase(), "#000000");
   assert.equal(expo.plugins.filter((plugin) => plugin === "./plugins/withSplashAppearance.js").length, 1);
+  assert.deepEqual(splash.ios, { image: "./assets/splash-icon.png", imageWidth: 72, resizeMode: "contain" });
+
+  const projectRoot = await mkdtemp(join(tmpdir(), "cetus-splash-test-"));
+  t.after(() => rm(projectRoot, { force: true, recursive: true }));
+  const res = join(projectRoot, "android/app/src/main/res");
+  const logoPaths = ["drawable-mdpi", "drawable-night-xxxhdpi"].map((dir) => join(res, dir, "splashscreen_logo.png"));
+  for (const path of logoPaths) {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, "previous splash logo");
+  }
+  const source = join(projectRoot, drawable);
+  await mkdir(dirname(source), { recursive: true });
+  await copyFile(new URL(`../${drawable}`, import.meta.url), source);
+
+  const { default: withSplashScreen } = require("expo-splash-screen/app.plugin.js");
+  const { XML } = require("expo/config-plugins");
+  const config = withSplashScreen({ name: expo.name, slug: expo.slug, _internal: { projectRoot } }, splash);
+  async function runMod(modName) {
+    const result = await config.mods.android[modName]({
+      ...config,
+      modRequest: { platform: "android", modName, projectRoot },
+      modResults: { resources: {} },
+    });
+    return result.modResults;
+  }
+  await runMod("dangerous");
+  const readDrawable = async (name) => XML.parseXMLAsync(await readFile(join(res, `drawable/${name}.xml`), "utf8"));
+  const { "layer-list": transparentIcon } = await readDrawable("splashscreen_logo");
+  assert.deepEqual(transparentIcon.item, [{ $: { "android:drawable": "@android:color/transparent" } }]);
+  const { "layer-list": startingLayer } = await readDrawable("ic_launcher_background");
+  assert.deepEqual(startingLayer.item, [{ $: { "android:drawable": "@color/splashscreen_background" } }]);
+  const resourcePaths = await readdir(res, { recursive: true });
+  assert.deepEqual(resourcePaths.filter((path) => path.includes("splashscreen_logo")), [join("drawable", "splashscreen_logo.xml")]);
+
+  const { resources: { style } } = await runMod("styles");
+  const theme = style.find(({ $ }) => $.name === "Theme.App.SplashScreen");
+  assert.equal(theme.$.parent, "Theme.SplashScreen");
+  const themeItems = Object.fromEntries(theme.item.map(({ $, _ }) => [$.name, _]));
+  assert.equal(themeItems.windowSplashScreenAnimatedIcon, "@drawable/splashscreen_logo");
+  assert.equal(themeItems.windowSplashScreenBackground, "@color/splashscreen_background");
+  assert.equal(themeItems.postSplashScreenTheme, "@style/AppTheme");
+  for (const [modName, expected] of [["colors", "#ffffff"], ["colorsNight", "#000000"]]) {
+    const { resources: { color } } = await runMod(modName);
+    assert.equal(color.find(({ $ }) => $.name === "splashscreen_background")._.toLowerCase(), expected);
+  }
 });
 
 test("bridge persists before resolving and runs UI mode changes on the main queue", () => {

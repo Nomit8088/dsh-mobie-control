@@ -2,6 +2,7 @@ import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay, PlatformOverlayState } from "../agent/platform-overlay.ts";
+import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import { PlatformEntryPage } from "./PlatformEntryPage.tsx";
 import { ActionButton, Card, text } from "./codex/Primitives.tsx";
 import { failureLabel } from "./codex/platform-account-view.ts";
@@ -22,17 +23,33 @@ const progress: Record<PlatformOverlayState, {
   retrying: { title: "正在重试接入", detail: "暂时无法确认接入状态。", indicator: "progress" },
 };
 
-export function PlatformAdmission({ client, overlay, children }: { client: PlatformAccountClient; overlay: PlatformOverlay; children: ReactNode }) {
+export function canResumePlatformHome(phase: PlatformOverlayState, hasPriorConnection: boolean): boolean {
+  return phase === "ready" || (hasPriorConnection && (phase === "idle" || phase === "retrying" || phase === "enrolling" || phase === "reporting"));
+}
+
+export function platformStartupProgress(phase: PlatformOverlayState, hasPriorConnection: boolean): string | null {
+  if (canResumePlatformHome(phase, hasPriorConnection)) return null;
+  return phase === "idle" || phase === "enrolling" || phase === "reporting" ? progress[phase].title : null;
+}
+
+const noSubscription = () => () => {};
+
+export function PlatformAdmission({ client, overlay, recent, children }: {
+  client: PlatformAccountClient; overlay: PlatformOverlay; recent?: PlatformRecentSessions | undefined; children: ReactNode;
+}) {
   const phase = useSyncExternalStore(overlay.subscribe, overlay.getSnapshot);
+  const cached = useSyncExternalStore(recent?.subscribe ?? noSubscription, () => Boolean(recent?.getSnapshot().hosts.length));
+  const [previouslyConnected] = useState(() => client.getScope() !== null);
   const [admitted, setAdmitted] = useState(false);
   const [pendingAction, setPendingAction] = useState<"register" | "logout" | null>(null);
   const [error, setError] = useState("");
   const colors = useCodexColors();
-  // Preserve an established lease across a transient control-plane outage. A confirmed
-  // registration loss immediately unmounts the previous instance and its navigation.
-  const allowed = phase === "ready" || (admitted && phase === "retrying");
-  if (admitted !== allowed) setAdmitted(allowed);
-  if (allowed) return <>{children}</>;
+  const recovering = phase === "retrying" || phase === "enrolling" || phase === "reporting";
+  if (phase === "ready" && !admitted) setAdmitted(true);
+  if (admitted && phase !== "ready" && !recovering) setAdmitted(false);
+  if (canResumePlatformHome(phase, cached || previouslyConnected) || (recovering && admitted)) {
+    return <>{children}</>;
+  }
 
   const busy = pendingAction !== null;
   const action = async (register: boolean) => {

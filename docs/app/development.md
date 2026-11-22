@@ -35,11 +35,12 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID`，分别指定公网 HTTPS origin 和 Gateway 平台标识。配置或安全存储不可用时显示初始化错误。平台 HTTPS 走 Android 系统网络，执行系统 CA 与主机名校验并拒绝重定向。业务使用绑定中的地址与 SPKI 经内嵌 Tailnet 连接精确的 `/mobile/v3`。
 
-[App 入口](../../apps/mobile/App.tsx)订阅平台会话，在回到前台及到期时复核登录绝对期限。[手机接入](../../apps/mobile/src/ui/PlatformAdmission.tsx)在首次达到 `ready` 后挂载业务页面，已接入时允许短暂 `retrying`。确认登记丢失时卸载业务页面。[overlay 状态机](../../apps/mobile/src/agent/platform-overlay.ts)由前台轮询驱动，完成登记核对、节点启动与上报。
+[App 入口](../../apps/mobile/App.tsx)订阅平台会话，在回到前台及到期时复核登录绝对期限。[手机接入](../../apps/mobile/src/ui/PlatformAdmission.tsx)在首次达到 `ready` 后挂载首页。已有成功连接记录的有效登录可先显示首页，登记与网络恢复在前台异步进行。确认登记丢失时卸载业务页面。[overlay 状态机](../../apps/mobile/src/agent/platform-overlay.ts)完成登记核对、节点启动与上报，首页连接时复用其就绪的登记 ID。
 
 [业务 store](../../apps/mobile/src/store/platform-business.ts)校验独立 binding，完成 `/mobile/v3` 握手与持久 scope 接线后才发布连接。可信时间与信任锚持久化后才生效，登出和 scope 变更先围栏旧凭据。接口及错误见[共享协议](../shared/protocol.md)。
 
 - [首页](../../apps/mobile/src/screens/PlatformHomeScreen.tsx)承载电脑切换与[会话列表](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)。[导航器](../../apps/mobile/src/screens/AppNavigator.tsx)根据业务选中的会话显示独立[会话窗口](../../apps/mobile/src/screens/PlatformChatScreen.tsx)。连接、会话和本地投影按登录及 scope 隔离。`assistantStream: true` 的快照及实时帧进入[聊天 reducer](../../apps/mobile/src/chat/index.ts)，订阅异常结束时按当前会话重新同步，缺少跟进能力时从已保存历史渲染消息和工具活动。
+- [最近会话缓存](../../apps/mobile/src/store/platform-recent.ts)使用 Android Keystore 加密存储，归属当前平台、登录和设备，每台电脑的记录还校验手机登记代次及业务绑定。会话通过历史或订阅读取成功后才记入摘要。网络请求失败时保留摘要，重新取得授权列表后更新标题并清除不可见记录。首页以只读方式显示缓存，实时业务 store 独立建连、加载和授权。
 - 有权限的共享会话所有者按账号 ID 和 ACL 修订更新共享，接收者的共享配置是只读。创建、分叉及授权写入使用原 `operationId`。结果未知时刷新核对。单会话撤销退役对应待处理项、通知、预览和订阅。重新授权后经新的认证连接重读。共享生产准入边界见[Bridge 开发](../bridge/development.md#平台控制消费端)。
 - 电脑选择器的任务概览在前台按需逐台读取 `host/info`、`session/list` 和 `pending/list`。当前电脑复用原业务连接，其他电脑使用各自的 binding、租约、SPKI 和限时连接，保留当前持久 scope。概览只保留内存计数及查询时间，关闭、切换、退到后台或超时后清除。撤销、身份或连接代次失效时丢弃迟到结果。
 - [会话时间线](../../apps/mobile/src/chat/transcript.ts)用消息时间戳按手机本地日期分组。右上角详情按授权读取宿主的 `sessionStats`、`tokenUsage` 和 `contextPressure`，缺失数据和迁移缓存不作为运行统计。

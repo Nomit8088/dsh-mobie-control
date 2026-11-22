@@ -22,7 +22,7 @@
 
 ## 开屏与品牌
 
-[启动入口](../../apps/mobile/App.tsx)保持原生开屏，直到 JS 层完成布局并可显示当前主题。JS [开屏动画](../../apps/mobile/src/ui/brand/SplashAnimation.tsx)每次启动尝试播放一次，遵循系统减少动态效果设置，初始化失败时让出界面以便重试。位图和生成的品牌几何数据维护在[品牌资源](../../apps/mobile/assets/brand)与[品牌组件](../../apps/mobile/src/ui/brand)。
+Android 原生启动页只显示浅色或深色背景。JS 层完成布局并加载主题后，由[启动入口](../../apps/mobile/App.tsx)播放一次 [Cetus 开屏动画](../../apps/mobile/src/ui/brand/SplashAnimation.tsx)。正常启动的最短播放时间为 650 毫秒，退出淡出 140 毫秒。需要等待手机接入时，开屏显示查询登记、连接托管网络或确认节点的进度，持续等待最多 5 秒后让出手机接入页。初始化失败时立即显示重试入口。系统减少动态效果开启时，等待期间使用静态画面，就绪后直接进入目标页面。位图和品牌几何数据见[品牌资源](../../apps/mobile/assets/brand)与[品牌组件](../../apps/mobile/src/ui/brand)。
 
 ## 界面验证
 

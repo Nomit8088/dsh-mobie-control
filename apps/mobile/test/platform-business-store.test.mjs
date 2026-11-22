@@ -21,6 +21,7 @@ import test from "node:test";
 
 import { parsePlatformCanonicalWire, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
 import { PlatformBusinessStore, visiblePlatformSessions } from "../src/store/platform-business.ts";
+import { PlatformRecentSessions } from "../src/store/platform-recent.ts";
 import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform-authority.ts";
 import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
 import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/platform-trust.ts";
@@ -222,7 +223,7 @@ function makeStore(f, overrides = {}) {
   const account = overrides.account ?? fakeAccount(f, overrides.accountOptions);
   const transport = overrides.transport ?? fakeTransport(f, overrides.rpc);
   const store = new PlatformBusinessStore({
-    account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications,
+    account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications, recent: overrides.recent,
     crypto: {
       ensureIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
       getIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
@@ -345,6 +346,55 @@ test("business store never publishes active when a logout races the scope accept
 const ok = (value) => ({ ok: true, value });
 const error = (code) => ({ ok: false, error: { code } });
 const HISTORY = { records: [], hasMore: false };
+
+test("opened session summaries survive a cold start without creating live business authority", async t => {
+  const f = fixture({ shared: true });
+  const account = fakeAccount(f);
+  const owner = { ...account.getSession(), platformId: PLATFORM, platformOrigin: ORIGIN };
+  const records = new Map();
+  const storage = {
+    get: async key => records.get(key) ?? null,
+    set: async (key, value) => { records.set(key, value); },
+    delete: async key => { records.delete(key); },
+  };
+  const recent = new PlatformRecentSessions(storage, () => f.now);
+  await recent.init(owner);
+  recent.confirmRegistration({ registrationId: f.registrationId, epoch: 1 });
+  const { store, transport } = makeStore(f, { account, recent, rpc: async ({ method, args }) => {
+    if (method === "host/info") return ok({ caps: ["session/list", "session/history"] });
+    if (method === "session/list") return ok({ items: [{ sessionId: "A", title: "Already opened", updatedAt: f.now - 1000 },
+      { sessionId: "B", title: "Never opened successfully" }] });
+    if (method === "session/history") return args.sessionId === "A" ? ok(HISTORY) : error("resource/not-found");
+    throw new Error(`Unexpected method ${method}`);
+  } });
+  t.after(() => store.disconnect());
+  assert.equal((await store.connect({ hostId: HOST_ID, registrationId: f.registrationId, displayName: "Computer" })).ok, true);
+  await store.loadCapabilities();
+  await store.listSessions();
+  assert.deepEqual(recent.getSnapshot().hosts[0].sessions, []);
+  await store.openHistory("A");
+  await assert.rejects(store.openHistory("B"));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const restored = new PlatformRecentSessions(storage);
+  await restored.init(owner);
+  assert.equal(restored.getSnapshot().preferredHostId, HOST_ID);
+  assert.deepEqual(restored.getSnapshot().hosts[0].sessions, [{
+    sessionId: "A", title: "Already opened", updatedAt: f.now - 1000, openedAt: f.now,
+  }]);
+  const offlineStore = makeStore(f, { recent: restored }).store;
+  assert.equal(offlineStore.getSnapshot().active, null);
+  assert.equal(offlineStore.getSnapshot().sessions, null);
+  await assert.rejects(offlineStore.openHistory("A"));
+
+  transport.sockets[0].push({ t: "session/access/revoked", sessionId: "A" });
+  assert.deepEqual(recent.getSnapshot().hosts[0].sessions, []);
+  restored.confirmRegistration({ registrationId: f.registrationId, epoch: 2 });
+  assert.deepEqual(restored.getSnapshot().hosts, []);
+  recent.setSession(null);
+  await recent.retireLogin();
+  assert.equal(records.size, 0);
+});
 const operationId = /^bop_[A-Za-z0-9_-]{21}[AQgw]$/;
 
 async function connectShared(t, f, options) {

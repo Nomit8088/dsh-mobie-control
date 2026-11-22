@@ -3,7 +3,7 @@
  * (`apps/mobile/src/ui/brand/SplashAnimation.tsx`).
  *
  * The splash screen is the first frame of the product, and every one of its
- * numbers is a decision the user made: a ~700 ms entrance with a restrained
+ * numbers is a decision the user made: a ~300 ms entrance with a restrained
  * overshoot, a ~1.8% breathe, and an occasional blink. These tests pin those
  * numbers as contracts rather than letting them drift with an edit to the curve.
  *
@@ -31,7 +31,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import ts from "typescript";
-import { SPLASH_MIN_VISIBLE_MS } from "../src/ui/brand/splash-timeline.ts";
+import { SPLASH_CONNECTION_WAIT_MS, SPLASH_EXIT_MS, SPLASH_MIN_VISIBLE_MS } from "../src/ui/brand/splash-timeline.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const componentPath = join(here, "..", "src", "ui", "brand", "SplashAnimation.tsx");
@@ -41,7 +41,7 @@ const appSource = readFileSync(join(here, "..", "App.tsx"), "utf8");
 
 // Execute the real BootSplash function with a deterministic hook/effect clock.
 // This tests the lifecycle without introducing a React Native renderer dependency.
-function bootFixture({ loaded = true, scheme = "dark" } = {}) {
+function bootFixture({ loaded = true, scheme = "dark", initializing = false, connection = null } = {}) {
   let theme = { settingsLoaded: loaded, resolvedScheme: scheme };
   const boot = appSource.slice(appSource.indexOf("function BootSplash("), appSource.indexOf("function BootStage("));
   const compiled = ts.transpileModule(boot, {
@@ -104,12 +104,12 @@ function bootFixture({ loaded = true, scheme = "dark" } = {}) {
     },
   };
   const BootSplash = new Function(
-    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "useTheme", "CODEX_COLORS", "StatusBar", "hideNativeSplash", "setTimeout", "clearTimeout", "SPLASH_MIN_VISIBLE_MS",
+    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "useTheme", "CODEX_COLORS", "StatusBar", "hideNativeSplash", "setTimeout", "clearTimeout", "Text", "SPLASH_MIN_VISIBLE_MS", "SPLASH_CONNECTION_WAIT_MS", "SPLASH_EXIT_MS",
     `${compiled}\nreturn BootSplash;`,
   )(
     ...Object.values(react), Animated, AccessibilityInfo, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", () => theme, { dark: { bg: "#000000" }, light: { bg: "#FFFFFF" } }, "StatusBar", () => { hidden++; },
     (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + delay }); return id; },
-    (id) => timers.delete(id), SPLASH_MIN_VISIBLE_MS,
+    (id) => timers.delete(id), "Text", SPLASH_MIN_VISIBLE_MS, SPLASH_CONNECTION_WAIT_MS, SPLASH_EXIT_MS,
   );
   const flush = () => {
     let renders = 0;
@@ -117,7 +117,7 @@ function bootFixture({ loaded = true, scheme = "dark" } = {}) {
       assert.ok(++renders < 20, "boot effects must settle");
       dirty = false;
       cursor = 0;
-      output = BootSplash({ failed });
+      output = BootSplash({ failed, initializing, connection });
       const effects = pendingEffects;
       pendingEffects = [];
       effects.forEach((effect) => effect());
@@ -132,6 +132,7 @@ function bootFixture({ loaded = true, scheme = "dark" } = {}) {
     async motion(enabled) { resolveMotion(enabled); await Promise.resolve(); flush(); },
     motionChanged(enabled) { motionListener(enabled); flush(); },
     fail() { failed = true; dirty = true; flush(); },
+    progress(label) { initializing = false; connection = label; dirty = true; flush(); },
     advance(ms) {
       clock += ms;
       for (const [id, timer] of timers) {
@@ -144,9 +145,8 @@ function bootFixture({ loaded = true, scheme = "dark" } = {}) {
   };
 }
 
-test("native splash hands off on layout and the visible timeline lasts 3.5 seconds", async () => {
-  assert.match(appSource, /import \{ SPLASH_MIN_VISIBLE_MS \} from "\.\/src\/ui\/brand\/splash-timeline\.ts"/);
-  assert.equal(SPLASH_MIN_VISIBLE_MS, 3500);
+test("native splash hands off on layout and the quick path has a 650 ms minimum", async () => {
+  assert.equal(SPLASH_MIN_VISIBLE_MS, 650);
   const boot = bootFixture();
   await boot.motion(false);
   assert.equal(boot.hidden, 0);
@@ -154,13 +154,13 @@ test("native splash hands off on layout and the visible timeline lasts 3.5 secon
   boot.layout();
   assert.equal(boot.hidden, 1);
   assert.equal(boot.output.children[1].props.still, false);
-  boot.advance(3499);
+  boot.advance(SPLASH_MIN_VISIBLE_MS - 1);
   assert.equal(boot.exits.length, 0);
   boot.layout();
   assert.equal(boot.timers.size, 1, "repeat layouts do not restart the timeline");
   boot.advance(1);
   assert.equal(boot.exits.length, 1);
-  assert.equal(boot.exits[0].config.duration, 260);
+  assert.equal(boot.exits[0].config.duration, 140);
   assert.equal(boot.output.props.pointerEvents, "none");
   boot.finishFade();
   assert.equal(boot.output, null, "the finished overlay and its animation loops unmount");
@@ -176,17 +176,52 @@ test("saved appearance is ready before native handoff or visible playback starts
   assert.equal(boot.hidden, 0);
   assert.equal(boot.timers.size, 0);
   assert.equal(boot.exits.length, 0);
-  assert.equal(boot.output.children[1].props.still, true);
+  assert.equal(boot.output.children[1], false);
   boot.themeLoaded("light");
   assert.equal(boot.hidden, 1);
   assert.equal(boot.output.props.style[1].backgroundColor, "#FFFFFF");
   assert.equal(boot.output.children[0].props.style, "dark");
   assert.equal(boot.output.children[1].props.scheme, "light");
   assert.equal(boot.output.children[1].props.still, false);
-  boot.advance(3499);
+  boot.advance(SPLASH_MIN_VISIBLE_MS - 1);
   assert.equal(boot.exits.length, 0);
   boot.advance(1);
   assert.equal(boot.exits.length, 1);
+  boot.unmount();
+});
+
+test("platform phases update the same splash and release it as soon as admission settles", async () => {
+  const boot = bootFixture({ initializing: true });
+  boot.layout();
+  assert.equal(boot.output.children[1], false, "an unresolved motion setting must not draw a preliminary mascot");
+  await boot.motion(false);
+  boot.advance(SPLASH_MIN_VISIBLE_MS);
+  assert.equal(boot.output.children[2].children[0], "正在启动 Cetus…");
+  boot.progress("正在查询手机登记");
+  assert.equal(boot.output.children[2].children[0], "正在查询手机登记");
+  boot.progress("正在连接托管网络");
+  assert.equal(boot.output.children[2].children[0], "正在连接托管网络");
+  assert.equal(boot.hidden, 1);
+  assert.equal(boot.exits.length, 0);
+  boot.progress(null);
+  assert.equal(boot.exits.length, 1);
+  boot.finishFade();
+  boot.progress("正在确认网络节点");
+  assert.equal(boot.output, null, "later network activity does not replay the splash");
+  boot.unmount();
+});
+
+test("a slow platform hands off to admission controls within five seconds across phase changes", async () => {
+  const boot = bootFixture({ connection: "正在查询手机登记" });
+  await boot.motion(false);
+  boot.layout();
+  boot.advance(SPLASH_CONNECTION_WAIT_MS - 1);
+  boot.progress("正在确认网络节点");
+  assert.equal(boot.exits.length, 0);
+  boot.advance(1);
+  assert.equal(boot.exits.length, 1);
+  boot.finishFade();
+  assert.equal(boot.output, null);
   boot.unmount();
 });
 
@@ -219,16 +254,16 @@ test("startup failure releases the native window even while appearance is pendin
   boot.unmount();
 });
 
-test("system reduced motion shows still art and exits without a fade", async () => {
-  const boot = bootFixture();
+test("system reduced motion shows still art while waiting and skips the minimum playback", async () => {
+  const boot = bootFixture({ connection: "正在连接托管网络" });
   await boot.motion(true);
   boot.layout();
   assert.equal(boot.output.children[1].props.still, true);
-  boot.advance(3500);
-  assert.equal(boot.output, null, "still mode does not depend on onSettled firing");
+  boot.progress(null);
+  assert.equal(boot.output, null);
   assert.equal(boot.exits.length, 0);
   boot.unmount();
-  const changed = bootFixture();
+  const changed = bootFixture({ initializing: true });
   changed.motionChanged(true);
   await changed.motion(false);
   changed.layout();
@@ -240,7 +275,7 @@ test("live reduced motion changes stop the exit and early unmount clears the clo
   const boot = bootFixture();
   await boot.motion(false);
   boot.layout();
-  boot.advance(3500);
+  boot.advance(SPLASH_MIN_VISIBLE_MS);
   boot.motionChanged(true);
   assert.equal(boot.output, null);
   assert.equal(boot.exits[0].stopped, true);
@@ -254,8 +289,7 @@ test("live reduced motion changes stop the exit and early unmount clears the clo
 
 test("dependency readiness keeps one overlay and render errors release the native window", () => {
   assert.equal([...appSource.matchAll(/<BootSplash\b/g)].length, 1);
-  assert.match(appSource, /<BootSplash key=\{attempt\} failed=\{error !== null \|\| storeBootFailed\}/);
-  assert.doesNotMatch(appSource, /ready=\{storeReady\}|ready=\{false\}/);
+  assert.match(appSource, /<BootSplash key=\{attempt\}[^>]+connection=\{connection\}/);
   assert.match(appSource.slice(appSource.indexOf("class ErrorBoundary")), /onLayout=\{hideNativeSplash\}/);
 });
 
@@ -453,7 +487,7 @@ test("the stage follows the app theme with a compact character on the short axis
 /* Mirrored contracts, asserted against the source                            */
 /* -------------------------------------------------------------------------- */
 
-const ENTRANCE_DURATION_MS = 700;
+const ENTRANCE_DURATION_MS = 300;
 const ENTRANCE_FROM_SCALE = 0.62;
 const ENTRANCE_DECAY = 9;
 const ENTRANCE_OMEGA = Math.sqrt(ENTRANCE_DECAY * ENTRANCE_DECAY - Math.PI * Math.PI);

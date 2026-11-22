@@ -266,6 +266,8 @@ export interface PlatformAccountClientOptions {
    * so a crash mid-retirement fails closed rather than reviving stale actions.
    */
   readonly onScopeRetired?: (scope: PlatformScope) => void | Promise<void>;
+  /** Durable retirement of login-wide data, including metadata from previously connected hosts. */
+  readonly onLoginRetired?: () => Promise<void>;
   /**
    * Synchronous invalidation observer, fired at the exact moment the account/connection generation is
    * bumped or the session is dropped (logout, account switch, expired hydrate, device-key loss). It is
@@ -475,6 +477,7 @@ export class PlatformAccountClient {
   private consumedTimeChallenges: string[] = [];
   private readonly monotonic: () => number;
   private readonly onScopeRetired: ((scope: PlatformScope) => void | Promise<void>) | null;
+  private readonly onLoginRetired: PlatformAccountClientOptions["onLoginRetired"];
   private readonly onInvalidated: ((event: PlatformInvalidation) => void) | null;
 
   /** A persisted time record written by a NEWER app schema: refuse trusted time rather than downgrade. */
@@ -518,6 +521,7 @@ export class PlatformAccountClient {
     const bootId = options.bootId && options.bootId.length > 0 ? options.bootId : `boot-${this.clock()}-${Math.random().toString(36).slice(2)}`;
     this.generation = createPlatformGeneration(bootId, 0, 0);
     this.onScopeRetired = options.onScopeRetired ?? null;
+    this.onLoginRetired = options.onLoginRetired;
     this.onInvalidated = options.onInvalidated ?? null;
     this.transport.setGeneration(this.generation);
   }
@@ -599,6 +603,7 @@ export class PlatformAccountClient {
       const rawPending = await this.store.get(PLATFORM_RETIREMENT_STORAGE_KEY);
       if (rawPending !== null) {
         const marker = this.parseRetirementMarker(safeJson(rawPending));
+        if (marker === null || marker.reason === "logout" || marker.nextLoginSessionId !== null) await this.onLoginRetired?.();
         if (marker === null) {
           // Unparseable / legacy marker (older app shape): fail closed and force a full logout-style
           // retirement so no stale binding can revive, but keep the reported outcome honest.
@@ -1080,6 +1085,7 @@ export class PlatformAccountClient {
       this.fireInvalidation("switch");
       const staged = await this.stageRetirement(oldScope, "switch", record.accountId, record.loginSessionId);
       if (!staged.ok) return staged;
+      try { await this.onLoginRetired?.(); } catch { return fail("storage", true); }
       if (oldScope !== null) {
         const retired = await this.runRetirement(oldScope);
         if (!retired.ok) return retired;
@@ -1725,6 +1731,7 @@ export class PlatformAccountClient {
     this.publishSession(null);
     this.pendingRefresh = null;
     this.scope = null;
+    try { await this.onLoginRetired?.(); } catch { return fail("storage", true); }
     if (scope !== null) {
       const retired = await this.runRetirement(scope);
       if (!retired.ok) return retired;

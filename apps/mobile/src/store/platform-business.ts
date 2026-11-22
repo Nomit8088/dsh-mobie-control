@@ -68,6 +68,7 @@ import { downloadDeliverable } from "../preview/reader.ts";
 import { normalizeResourcePath, VIEWER_LIMITS, type ViewerMode, type ViewerResource } from "../preview/viewer/model.ts";
 import { businessRecord, PlatformBusinessRpc, PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
+import type { PlatformRecentSessions } from "./platform-recent.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
 
 export interface PlatformBindingSubject {
@@ -163,6 +164,7 @@ interface Options {
   notifications?: PlatformNotificationRuntime;
   /** Optional settings bucket for composer drafts and reading anchors. */
   settings?: KeyValueStore;
+  recent?: PlatformRecentSessions;
 }
 
 interface Active {
@@ -603,7 +605,10 @@ export class PlatformBusinessStore {
         onText: (text) => { if (this.active?.controller === controller) this.active.rpc.receive(text); },
         onClosed: closed,
       });
-      if (!opened.ok) return opened;
+      if (!opened.ok) {
+        if (isCurrent()) this.retireDeniedHost(subject.hostId, opened);
+        return opened;
+      }
       const { accepted, expiresAt, authorized } = opened;
       const scope = createPlatformScope(accepted.context.scope);
       if (expected && !platformScopeMatches(scope, expected.scope)) return failed("stale-generation");
@@ -627,6 +632,8 @@ export class PlatformBusinessStore {
           const active = this.active;
           if (active?.controller === controller) this.receivePush(active, frame);
         }) };
+      if (accepted.context.actions.includes("session.read")) options.recent?.recordConnection(scope, input.displayName, expected === undefined);
+      else options.recent?.forgetHost(scope.hostId);
       this.publish({ ...emptyState, active: identity, mode: accepted.context.mode, hostLabel: input.displayName?.trim() || null });
       return { ok: true };
     } catch (error) {
@@ -635,6 +642,12 @@ export class PlatformBusinessStore {
       input.signal?.removeEventListener("abort", cancel);
       if (this.attempt === controller) this.attempt = null;
       if (this.active?.controller !== controller) controller.abort();
+    }
+  }
+
+  private retireDeniedHost(hostId: string, failure: PlatformFailureDiagnostics): void {
+    if (failure.stage !== "syncTime" && (failure.code === "permission/denied" || failure.code === "auth/binding-revoked" || failure.code === "device/not-approved")) {
+      this.options.recent?.forgetHost(hostId);
     }
   }
 
@@ -673,11 +686,23 @@ export class PlatformBusinessStore {
           onText: (text) => auxiliary?.receive(text),
           onClosed: () => { cancel(); auxiliary?.close(); },
         });
-        if (!opened.ok || !opened.authorized() || !opened.accepted.context.actions.includes("session.read")) throw unavailable();
+        if (!opened.ok) {
+          if (current()) this.retireDeniedHost(input.hostId, opened);
+          throw unavailable();
+        }
+        if (!opened.authorized()) throw unavailable();
+        if (!opened.accepted.context.actions.includes("session.read")) {
+          this.options.recent?.forgetHost(input.hostId);
+          throw unavailable();
+        }
+        const overviewScope = createPlatformScope(opened.accepted.context.scope);
         authorized = opened.authorized;
         auxiliary = rpc = new PlatformBusinessRpc(opened.accepted.socket, authorized, (frame) => {
           const revoked = parseSessionAccessRevokedFrame(frame);
-          if (revoked) retired.add(revoked.sessionId);
+          if (revoked) {
+            retired.add(revoked.sessionId);
+            this.options.recent?.forgetSession(overviewScope, revoked.sessionId);
+          }
         });
       }
       const guard = { isCurrent: authorized };
@@ -764,6 +789,7 @@ export class PlatformBusinessStore {
   private retireSession(active: Active, sessionId: string): void {
     if (this.active !== active || active.retiredSessions.has(sessionId)) return;
     active.retiredSessions.add(sessionId);
+    this.options.recent?.forgetSession(active.identity, sessionId);
     active.rpc.retireSession(sessionId);
     const selected = this.state.sessionId === sessionId;
     if (selected) {
@@ -942,6 +968,7 @@ export class PlatformBusinessStore {
       if (typeof item?.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
       return sessionSummary(item);
     }).filter(({ sessionId }: PlatformBusinessSession) => !active.retiredSessions.has(sessionId)) ?? null;
+    this.options.recent?.reconcileSessions(active.identity, sessions ?? []);
     const currentIds = new Set(sessions?.map(({ sessionId }) => sessionId));
     const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
     const selected = this.state.sessionId;
@@ -1003,6 +1030,10 @@ export class PlatformBusinessStore {
     try {
       if (this.state.caps.includes("session/subscribe")) await this.followSession(isCurrent);
       else await this.refreshHistory(isCurrent);
+      if (isCurrent() && guard.request.isCurrent()) {
+        const summary = this.state.sessions?.find(row => row.sessionId === sessionId);
+        if (summary) this.options.recent?.recordOpened(active.identity, summary);
+      }
     } catch (error) {
       if (guard.request.isCurrent() && this.state.history === null) this.publish({ ...this.state, historyStatus: "failed" });
       throw error;
@@ -1335,7 +1366,9 @@ export class PlatformBusinessStore {
     const result = await active.rpc.request("session/rename", { sessionId, title: next, operationId });
     this.requireActive(active);
     if (typeof result?.title !== "string") throw badFrame();
-    this.publish({ ...this.state, sessions: this.state.sessions?.map((row) => row.sessionId === sessionId ? { ...row, title: result.title } : row) ?? null });
+    const sessions = this.state.sessions?.map((row) => row.sessionId === sessionId ? { ...row, title: result.title } : row) ?? null;
+    if (sessions) this.options.recent?.reconcileSessions(active.identity, sessions);
+    this.publish({ ...this.state, sessions });
   }
 
   async archiveSession(sessionId: string): Promise<void> {

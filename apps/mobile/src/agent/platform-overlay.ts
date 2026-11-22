@@ -7,6 +7,7 @@ export interface PlatformOverlayOptions {
   now?: () => number;
   offlineRestartDelayMs?: number;
   restartCooldownMs?: number;
+  onRegistrationChecked?: (registration: { registrationId: string; epoch: number } | null) => void;
 }
 
 /** Foreground-owned poller. Only the phase is published. The auth key lives in one enrollment call. */
@@ -34,6 +35,7 @@ export class PlatformOverlay {
   private readonly now: () => number;
   private readonly offlineRestartDelayMs: number;
   private readonly restartCooldownMs: number;
+  private readonly onRegistrationChecked: PlatformOverlayOptions["onRegistrationChecked"];
 
   constructor(account: PlatformAccountClient, tailnet: TailnetRuntime, options: PlatformOverlayOptions = {}) {
     this.account = account;
@@ -41,9 +43,11 @@ export class PlatformOverlay {
     this.now = options.now ?? Date.now;
     this.offlineRestartDelayMs = options.offlineRestartDelayMs ?? 15_000;
     this.restartCooldownMs = options.restartCooldownMs ?? 30_000;
+    this.onRegistrationChecked = options.onRegistrationChecked;
   }
 
   readonly getSnapshot = () => this.state;
+  readonly getReadyRegistrationId = () => this.state === "ready" ? this.confirmed?.registrationId ?? null : null;
   readonly subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -114,7 +118,7 @@ export class PlatformOverlay {
       if (this.mustStop) await this.stopNode();
       if (!controller.signal.aborted) await this.reconcile(controller.signal);
     } catch {
-      if (!controller.signal.aborted) this.publish("retrying");
+      if (!controller.signal.aborted) this.retryUnlessAdmissionDenied();
     } finally {
       // A native start already dispatched at logout can finish after the first stop.
       if (generation !== this.accountGeneration) {
@@ -131,11 +135,16 @@ export class PlatformOverlay {
     }
   }
 
+  private retryUnlessAdmissionDenied() {
+    if (this.state !== "blocked" && this.state !== "unregistered" && this.state !== "pending") this.publish("retrying");
+  }
+
   private async handleFailure(result: PlatformAccountFailure) {
     if (result.status === 403 || result.error === "unauthorized" || result.code === "overlay/mismatch") {
-      await this.stopNode();
+      this.onRegistrationChecked?.(null);
       this.publish("blocked");
-    } else this.publish("retrying");
+      await this.stopNode();
+    } else this.retryUnlessAdmissionDenied();
   }
 
   private async reconcile(signal: AbortSignal) {
@@ -151,10 +160,17 @@ export class PlatformOverlay {
     const phone = result.value.find(row => row.deviceId === session.deviceId && row.accountId === session.accountId
       && row.deviceKeyFingerprint === session.deviceKeyFingerprint);
     if (!phone || phone.status !== "enabled" || phone.approval !== "approved" || phone.overlayStatus === "revoke_pending") {
+      this.onRegistrationChecked?.(null);
+      this.publish(!phone ? "unregistered" : phone.status === "enabled" && phone.approval === "pending" ? "pending" : "blocked");
       await this.stopNode();
-      if (!signal.aborted) this.publish(!phone ? "unregistered" : phone.status === "enabled" && phone.approval === "pending" ? "pending" : "blocked");
       return;
     }
+    if (this.confirmed && (phone.overlayStatus === "revoked" || this.confirmed.registrationId !== phone.registrationId || this.confirmed.epoch !== phone.registrationEpoch)) {
+      this.confirmed = undefined;
+      this.publish("retrying");
+    }
+    const registration = { registrationId: phone.registrationId, epoch: phone.registrationEpoch };
+    this.onRegistrationChecked?.(phone.overlayStatus === "revoked" ? null : registration);
 
     const isOnline = (snapshot: TailnetSnapshot) => snapshot.state === "running" && snapshot.online === true;
     let node = await this.tailnet.status();
@@ -237,7 +253,8 @@ export class PlatformOverlay {
     const report = await this.account.reportOverlay(id, node.tailscaleDeviceId, hostname, signal);
     if (signal.aborted) return;
     if (!report.ok) return this.handleFailure(report);
-    this.confirmed = { registrationId: id, epoch: phone.registrationEpoch, device: node.tailscaleDeviceId, generation: node.generation };
+    this.onRegistrationChecked?.(registration);
+    this.confirmed = { ...registration, device: node.tailscaleDeviceId, generation: node.generation };
     this.joining = undefined;
     this.publish("ready");
   }

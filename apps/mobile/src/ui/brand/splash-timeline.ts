@@ -1,6 +1,8 @@
 /** Shared timing and geometry for the native splash and its offline preview. */
-export const SPLASH_MIN_VISIBLE_MS = 3500;
-export const SONG_DELAY_MS = 780;
+export const SPLASH_MIN_VISIBLE_MS = 650;
+export const SPLASH_EXIT_MS = 140;
+export const SPLASH_CONNECTION_WAIT_MS = 5000;
+export const SONG_DELAY_MS = 220;
 export const SONG_TRANSITION_MS = 380;
 export const SONG_HOLD_MS = 1300;
 export const SONG_PERIOD_MS = 2 * (SONG_HOLD_MS + SONG_TRANSITION_MS);

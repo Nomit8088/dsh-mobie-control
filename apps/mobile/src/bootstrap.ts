@@ -53,6 +53,7 @@ import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
+import { PlatformRecentSessions } from "./store/platform-recent.ts";
 import { resolveAppVersion } from "./version.ts";
 
 export const APP_PLATFORM = "android";
@@ -105,6 +106,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformOverlay: PlatformOverlay | undefined;
   let platformAccount: PlatformAccountClient | undefined;
   let platformBusiness: PlatformBusinessStore | undefined;
+  let platformRecent: PlatformRecentSessions | undefined;
   let update: ApkUpdateBridge | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
@@ -116,10 +118,12 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       await notifications.init();
       const platformTransport = await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId });
       update = createNativeUpdateBridge(platformOrigin);
+      const platformStorage = createNativePlatformStore();
+      const recent = new PlatformRecentSessions(platformStorage);
       const platformClient = createPlatformAccountClient({
         transport: platformTransport,
         crypto,
-        store: createNativePlatformStore(),
+        store: platformStorage,
         origin: platformOrigin,
         platformId: PLATFORM_AUTHORITY_ID,
         bootId: platformBootId,
@@ -128,9 +132,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         sha256: platformSha256,
         installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
         onInvalidated: event => {
-          if (!event.bindingOnly) platformOverlay?.invalidate();
+          if (!event.bindingOnly) {
+            recent.setSession(null);
+            platformOverlay?.invalidate();
+          }
           platformBusiness?.disconnect();
         },
+        onLoginRetired: () => recent.retireLogin(),
         onRegistrationChanged: () => platformOverlay?.refresh(),
         onScopeRetired: async (scope) => {
           const retired = await notifications.retire(scope);
@@ -142,6 +150,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         // Report the failing phase instead of a generic message so device logs are actionable.
         throw new Error("Platform account state could not be recovered: " + initialized.error);
       }
+      await recent.init(platformClient.getAuthorizedSession());
+      platformClient.subscribeSession(() => recent.setSession(platformClient.getAuthorizedSession()));
       platformBusiness = new PlatformBusinessStore({
         account: platformClient,
         platformId: PLATFORM_AUTHORITY_ID,
@@ -150,8 +160,14 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         transport,
         notifications,
         settings: settingsStore,
+        recent,
       });
-      platformOverlay = new PlatformOverlay(platformClient, tailnet);
+      platformOverlay = new PlatformOverlay(platformClient, tailnet, {
+        onRegistrationChecked: registration => {
+          if (recent.confirmRegistration(registration)) platformBusiness?.disconnect();
+        },
+      });
+      platformRecent = recent;
       platformAccount = platformClient;
     } catch {
       // Invalid origin config: leave the platform account unwired rather than silently falling
@@ -231,6 +247,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformAccount ? { platformAccount } : {}),
     ...(platformOverlay ? { platformOverlay } : {}),
     ...(platformBusiness ? { platformBusiness } : {}),
+    ...(platformRecent ? { platformRecent } : {}),
     diagnostics: createAppDiagnostics({
       appVersion,
       ...(installedBuild === undefined ? {} : { appVersionCode: installedBuild.versionCode }),

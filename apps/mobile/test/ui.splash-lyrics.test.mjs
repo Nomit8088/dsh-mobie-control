@@ -29,8 +29,8 @@ test("every point of the lyric loop keeps a readable layer and bounded opacity",
   }
 });
 
-test("normal startup leaves time to read both lines before the exit", () => {
-  const secondVisibleAt = SONG_DELAY_MS + SONG_HOLD_MS + SONG_TRANSITION_MS;
-  assert.ok(SPLASH_MIN_VISIBLE_MS - secondVisibleAt >= 900);
-  assert.equal(opacity(1, (SPLASH_MIN_VISIBLE_MS - SONG_DELAY_MS) / SONG_PERIOD_MS), 1);
+test("the first lyric appears in the short startup and a longer wait can show the second", () => {
+  assert.ok(SONG_DELAY_MS + SONG_TRANSITION_MS <= SPLASH_MIN_VISIBLE_MS);
+  assert.equal(opacity(0, (SPLASH_MIN_VISIBLE_MS - SONG_DELAY_MS) / SONG_PERIOD_MS), 1);
+  assert.equal(opacity(1, (SONG_HOLD_MS + SONG_TRANSITION_MS) / SONG_PERIOD_MS), 1);
 });

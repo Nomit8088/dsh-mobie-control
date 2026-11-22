@@ -1,10 +1,10 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
-import { AccessibilityInfo, ActivityIndicator, Animated, AppState, Easing, StyleSheet, Text, View } from "react-native";
+import { AccessibilityInfo, Animated, AppState, Easing, StyleSheet, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import * as SplashScreen from "expo-splash-screen";
 
 import { createAppDependencies } from "./src/bootstrap.ts";
-import { PlatformAdmission } from "./src/ui/PlatformAdmission.tsx";
+import { PlatformAdmission, platformStartupProgress } from "./src/ui/PlatformAdmission.tsx";
 import { PlatformLoginScreen } from "./src/screens/PlatformLoginScreen.tsx";
 import type { PlatformAccountClient } from "./src/agent/platform-account.ts";
 import type { AppDependencies } from "./src/store/deps.ts";
@@ -14,7 +14,7 @@ import { createAppStore } from "./src/store/store.ts";
 import { AppNavigator } from "./src/screens/AppNavigator.tsx";
 import { ThemeProvider, useTheme } from "./src/theme/ThemeProvider.tsx";
 import { SplashAnimation } from "./src/ui/brand/SplashAnimation.tsx";
-import { SPLASH_MIN_VISIBLE_MS } from "./src/ui/brand/splash-timeline.ts";
+import { SPLASH_CONNECTION_WAIT_MS, SPLASH_EXIT_MS, SPLASH_MIN_VISIBLE_MS } from "./src/ui/brand/splash-timeline.ts";
 import { CODEX_COLORS } from "./src/ui/codex/palette.ts";
 import { createSecureStore } from "./src/storage/secure-store.ts";
 
@@ -34,30 +34,27 @@ function hideNativeSplash(): void {
   void SplashScreen.hideAsync().catch(() => undefined);
 }
 
-/**
- * One bounded playback per boot attempt. App readiness never hides the native
- * splash or restarts this component: the JS stage must actually be visible while
- * its timeline runs. Slow initialization reveals the loading shell afterwards;
- * startup errors bypass the minimum so the retry controls remain reachable.
- */
-function BootSplash({ failed }: { failed: boolean }) {
+/** One visual surface for startup and the initial, bounded wait for platform admission. */
+function BootSplash({ failed, initializing, connection }: { failed: boolean; initializing: boolean; connection: string | null }) {
   const { resolvedScheme, settingsLoaded } = useTheme();
   const colors = CODEX_COLORS[resolvedScheme];
   const fade = useRef(new Animated.Value(1)).current;
   const [laidOut, setLaidOut] = useState(false);
   const [minimumElapsed, setMinimumElapsed] = useState(false);
+  const [connectionTimedOut, setConnectionTimedOut] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [removed, setRemoved] = useState(false);
-  // Start conservatively until the system preference arrives.
-  const [reduceMotion, setReduceMotion] = useState(true);
+  const [reduceMotion, setReduceMotion] = useState<boolean | null>(null);
+  const visible = laidOut && settingsLoaded;
+  const waitingForConnection = connection !== null && !connectionTimedOut;
 
   const handleLayout = useCallback(() => {
     setLaidOut(true);
   }, []);
 
   useEffect(() => {
-    if (laidOut && (settingsLoaded || failed)) hideNativeSplash();
-  }, [laidOut, settingsLoaded, failed]);
+    if (visible || (laidOut && failed)) hideNativeSplash();
+  }, [visible, laidOut, failed]);
 
   useEffect(() => {
     if (removed) return;
@@ -67,9 +64,10 @@ function BootSplash({ failed }: { failed: boolean }) {
       changed = true;
       if (active) setReduceMotion(enabled);
     });
-    void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
+    const setInitialMotion = (enabled: boolean) => {
       if (active && !changed) setReduceMotion(enabled);
-    }).catch(() => undefined);
+    };
+    void AccessibilityInfo.isReduceMotionEnabled().then(setInitialMotion, () => setInitialMotion(true));
     return () => {
       active = false;
       subscription.remove();
@@ -77,21 +75,32 @@ function BootSplash({ failed }: { failed: boolean }) {
   }, [removed]);
 
   useEffect(() => {
-    if (!laidOut || !settingsLoaded || removed) return;
+    if (!visible || dismissed) return;
     const timer = setTimeout(() => setMinimumElapsed(true), SPLASH_MIN_VISIBLE_MS);
     return () => clearTimeout(timer);
-  }, [laidOut, settingsLoaded, removed]);
+  }, [visible, dismissed]);
 
   useEffect(() => {
-    if (!laidOut || (!failed && !minimumElapsed) || removed) return;
-    setDismissed(true);
-    if (reduceMotion || failed) {
+    if (!visible || !waitingForConnection || dismissed) return;
+    const timer = setTimeout(() => setConnectionTimedOut(true), SPLASH_CONNECTION_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [visible, waitingForConnection, dismissed]);
+
+  useEffect(() => {
+    if (laidOut && (failed || (visible && (minimumElapsed || reduceMotion === true) && !initializing && !waitingForConnection))) {
+      setDismissed(true);
+    }
+  }, [laidOut, visible, failed, minimumElapsed, reduceMotion, initializing, waitingForConnection]);
+
+  useEffect(() => {
+    if (!dismissed || removed) return;
+    if (reduceMotion !== false || failed) {
       setRemoved(true);
       return;
     }
     const exit = Animated.timing(fade, {
       toValue: 0,
-      duration: 260,
+      duration: SPLASH_EXIT_MS,
       easing: Easing.out(Easing.quad),
       useNativeDriver: true,
     });
@@ -99,9 +108,10 @@ function BootSplash({ failed }: { failed: boolean }) {
       if (finished) setRemoved(true);
     });
     return () => exit.stop();
-  }, [laidOut, failed, minimumElapsed, reduceMotion, removed, fade]);
+  }, [dismissed, failed, reduceMotion, removed, fade]);
 
   if (removed) return null;
+  const status = waitingForConnection ? connection : initializing && minimumElapsed ? "正在启动 Cetus…" : null;
   return (
     <Animated.View
       onLayout={handleLayout}
@@ -109,12 +119,18 @@ function BootSplash({ failed }: { failed: boolean }) {
       style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg, opacity: fade }]}
     >
       <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
-      <SplashAnimation scheme={resolvedScheme} still={reduceMotion || !laidOut || !settingsLoaded} />
+      {visible && reduceMotion !== null && <SplashAnimation scheme={resolvedScheme} still={reduceMotion} />}
+      {visible && status !== null && !dismissed && (
+        <Text accessibilityLiveRegion="polite" style={{ position: "absolute", top: "50%", marginTop: 60,
+          left: 24, right: 24, color: colors.textSecondary, fontSize: 14, textAlign: "center" }}>
+          {status}
+        </Text>
+      )}
     </Animated.View>
   );
 }
 
-/** Loading and retry UI revealed when the bounded startup overlay exits. */
+/** Centered recovery UI for startup errors. */
 function BootStage({ children }: { children: ReactNode }) {
   const { resolvedScheme } = useTheme();
   return (
@@ -134,6 +150,10 @@ export default function App() {
   );
 }
 
+const noSubscription = () => () => {};
+const noSession = () => null;
+const idleOverlay = () => "idle" as const;
+
 function BootApp() {
   const { resolvedScheme, settingsLoaded } = useTheme();
   const colors = CODEX_COLORS[resolvedScheme];
@@ -141,11 +161,19 @@ function BootApp() {
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [storeBootFailed, setStoreBootFailed] = useState(false);
+  const account = deps?.platformAccount;
+  const overlay = deps?.platformOverlay;
+  const recent = deps?.platformRecent;
+  const session = useSyncExternalStore(account?.subscribeSession ?? noSubscription, account?.getAuthorizedSession ?? noSession);
+  const phase = useSyncExternalStore(overlay?.subscribe ?? noSubscription, overlay?.getSnapshot ?? idleOverlay);
+  const cached = useSyncExternalStore(recent?.subscribe ?? noSubscription, () => Boolean(recent?.getSnapshot().hosts.length));
+  const connection = session && overlay ? platformStartupProgress(phase, cached || account?.getScope() != null) : null;
 
   useEffect(() => {
     let cancelled = false;
     setError(null);
     setDeps(null);
+    setStoreBootFailed(false);
     createAppDependencies()
       .then((created) => {
         if (!cancelled) setDeps(created);
@@ -161,7 +189,7 @@ function BootApp() {
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
       {deps === null ? (
-        <BootShell error={error} onRetry={() => {
+        error !== null && <BootShell error={error} onRetry={() => {
           setError(null);
           setAttempt((value) => value + 1);
         }} />
@@ -169,43 +197,35 @@ function BootApp() {
         deps.platformAccount ? <AccountGate deps={deps} client={deps.platformAccount} onBootError={setStoreBootFailed} />
           : <BootShell error="平台配置或安全存储不可用，请核对安装包配置后重试" onRetry={() => setAttempt(value => value + 1)} />
       ) : null}
-      <BootSplash key={attempt} failed={error !== null || storeBootFailed} />
+      <BootSplash key={attempt} failed={error !== null || storeBootFailed || (deps !== null && !account)}
+        initializing={deps === null} connection={connection} />
     </View>
   );
 }
 
-function BootShell({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+function BootShell({ error, onRetry }: { error: string; onRetry: () => void }) {
   const { resolvedScheme } = useTheme();
   const colors = CODEX_COLORS[resolvedScheme];
   return (
     <BootStage>
       <Text style={{ color: colors.text, fontSize: 18, fontWeight: "600" }}>{APP_NAME}</Text>
-      {error === null ? (
-        <>
-          <ActivityIndicator color={colors.text} />
-          <Text style={{ color: colors.textSecondary, fontSize: 14 }}>正在初始化安全存储与设备身份…</Text>
-        </>
-      ) : (
-        <>
-          <Text style={{ color: "#f87171", fontSize: 15, textAlign: "center" }}>初始化失败：{error}</Text>
-          <Text
-            accessibilityRole="button"
-            accessibilityLabel="重试初始化"
-            onPress={onRetry}
-            style={{
-              color: "#000000",
-              backgroundColor: CODEX_COLORS.dark.accent,
-              paddingHorizontal: 20,
-              paddingVertical: 12,
-              borderRadius: 999,
-              fontSize: 16,
-              overflow: "hidden",
-            }}
-          >
-            重试
-          </Text>
-        </>
-      )}
+      <Text style={{ color: "#f87171", fontSize: 15, textAlign: "center" }}>初始化失败：{error}</Text>
+      <Text
+        accessibilityRole="button"
+        accessibilityLabel="重试初始化"
+        onPress={onRetry}
+        style={{
+          color: "#000000",
+          backgroundColor: CODEX_COLORS.dark.accent,
+          paddingHorizontal: 20,
+          paddingVertical: 12,
+          borderRadius: 999,
+          fontSize: 16,
+          overflow: "hidden",
+        }}
+      >
+        重试
+      </Text>
     </BootStage>
   );
 }
@@ -240,7 +260,7 @@ function ManagedSession({ deps, client, onBootError }: { deps: AppDependencies; 
     return () => { subscription.remove(); overlay?.setForeground(false); };
   }, [overlay]);
   if (!overlay) return <BootStage><Text>托管网络组件不可用，请更新安装包</Text></BootStage>;
-  return <PlatformAdmission client={client} overlay={overlay}>
+  return <PlatformAdmission client={client} overlay={overlay} recent={deps.platformRecent}>
     <AuthorizedShell deps={deps} onBootError={onBootError} />
   </PlatformAdmission>;
 }

@@ -9,10 +9,11 @@ import { recentTurnLabels } from "./home-sessions.ts";
 import { ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
-export function PlatformBusinessPanel({ business, visible, renderHeader, onDraftOwnerChange }: {
+export function PlatformBusinessPanel({ business, visible, renderHeader, initialSessionFallback, onDraftOwnerChange }: {
   business: PlatformBusinessStore;
   visible: boolean;
   renderHeader: (onSearch?: () => void) => ReactNode;
+  initialSessionFallback?: ReactNode;
   onDraftOwnerChange: (owner: PlatformBusinessState["active"]) => void;
 }) {
   const state = useSyncExternalStore(business.subscribe, business.getSnapshot);
@@ -25,6 +26,7 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
   const rowRefresh = useRef<Promise<void> | null>(null);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [initialListComplete, setInitialListComplete] = useState(false);
   const [notice, setNotice] = useState("");
   const [sheet, setSheet] = useState<"workspaces" | "schedules" | "session" | "draft" | null>(null);
   const [draft, setDraft] = useState({ text: "", submitted: false });
@@ -67,7 +69,10 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
     try {
       await business.loadCapabilities();
       if (current()) await business.listSessions();
-      if (current()) await Promise.all([business.refreshPending(), business.subscribeNotifications()]);
+      if (current()) {
+        setInitialListComplete(true);
+        await Promise.all([business.refreshPending(), business.subscribeNotifications()]);
+      }
     } finally {
       if (current()) setRefreshing(false);
     }
@@ -211,6 +216,14 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
     }
     setSheet(null);
   };
+  if (initialSessionFallback && state.sessions === null && !initialListComplete) return <>
+    {renderHeader()}
+    {notice ? <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
+      <Hint>{notice}</Hint>
+      <ActionButton label="重新读取会话" style={{ alignSelf: "flex-start" }} disabled={busy} onPress={() => run(refresh)} />
+    </View> : <Hint style={{ paddingHorizontal: metrics.space.xl }}>正在读取会话…</Hint>}
+    {initialSessionFallback}
+  </>;
   return <>
     {renderHeader(caps.includes("session/search") ? () => {
       if (search) searchField.current?.focus();

@@ -8,7 +8,7 @@
  *
  * Timeline:
  *
- *   t=0 ─────────────────── 700ms ──────────────────────────────▶ (loops forever)
+ *   t=0 ─────────────────── 300ms ──────────────────────────────▶ (loops forever)
  *       opacity 0 → 1                       breathe 1 → 1.018 → 1, 3400ms
  *       scale 0.62 → 1, 3.5% overshoot      blink every ~4200ms, 130ms shut
  *
@@ -78,7 +78,7 @@ export interface SplashAnimationProps {
 export const CHARACTER_SCALE = 0.18;
 
 /** One-shot entrance, ms. Short enough to feel like a launch, not a load. */
-export const ENTRANCE_DURATION_MS = 700;
+export const ENTRANCE_DURATION_MS = 300;
 
 /** Scale the character starts at, i.e. how far it "springs up" from. */
 export const ENTRANCE_FROM_SCALE = 0.62;
@@ -431,7 +431,7 @@ export const ENTRANCE_KEYFRAMES = 32;
  * way the output range is set, either the overshoot is clipped away or the start
  * is pushed up. The curve has to be baked into the keyframes instead.
  *
- * 32 segments over 700 ms is a sample every ~22 ms, so the polygon stays within
+ * 32 segments keep the sampled polygon within
  * ~0.05% of the true scale curve — well under the ~3.5% peak it exists to
  * reproduce — while keeping the native driver's keyframe table small.
  *

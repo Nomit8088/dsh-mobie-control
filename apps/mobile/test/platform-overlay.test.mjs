@@ -37,6 +37,7 @@ function fixture(t, options = {}) {
     ...(options.now ? { now: options.now } : {}),
     ...(options.offlineRestartDelayMs !== undefined ? { offlineRestartDelayMs: options.offlineRestartDelayMs } : {}),
     ...(options.restartCooldownMs !== undefined ? { restartCooldownMs: options.restartCooldownMs } : {}),
+    onRegistrationChecked: options.onRegistrationChecked,
   });
   t.after(() => overlay.setForeground(false));
   return {
@@ -76,6 +77,35 @@ test("foreground polls until approval, reports once, then stops on loss and enro
   overlay.refresh(); await settle();
   assert.deepEqual(calls.slice(-4), ["list", "enroll", "key-start", "report"]);
   assert.deepEqual(states, ["pending", "enrolling", "reporting", "ready", "blocked", "enrolling", "reporting", "ready"]);
+});
+
+test("only a ready overlay supplies a registration for business connection", async t => {
+  const checked = [];
+  const { overlay, phone, account } = fixture(t, { onRegistrationChecked: value => checked.push(value) });
+  Object.assign(phone, { approval: "approved", overlayStatus: "enrolled", overlayHostname: hostname });
+  assert.equal(overlay.getReadyRegistrationId(), null);
+  overlay.setForeground(true);
+  await settle();
+  assert.equal(overlay.getReadyRegistrationId(), phone.registrationId);
+  assert.deepEqual(checked.at(-1), { registrationId: phone.registrationId, epoch: 1 });
+
+  account.listRegistrations = async () => ({ ok: false, error: "network" });
+  overlay.refresh();
+  await settle();
+  assert.equal(overlay.getSnapshot(), "retrying");
+  assert.equal(overlay.getReadyRegistrationId(), null);
+  assert.deepEqual(checked.at(-1), { registrationId: phone.registrationId, epoch: 1 });
+
+  account.listRegistrations = async () => ok([]);
+  overlay.refresh();
+  await settle();
+  assert.equal(overlay.getSnapshot(), "unregistered");
+  assert.equal(checked.at(-1), null);
+
+  account.listRegistrations = async () => ({ ok: false, error: "network" });
+  overlay.refresh();
+  await settle();
+  assert.equal(overlay.getSnapshot(), "unregistered");
 });
 
 test("background cancels late credentials, resume retries and restores enrolled node", async t => {
