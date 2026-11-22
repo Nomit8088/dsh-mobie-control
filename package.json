@@ -25,6 +25,7 @@
     "release:upload": "node tools/release/upload.mjs",
     "build:bridge": "pnpm --filter @dsh-mobile/bridge build",
     "build:app": "pnpm --filter @dsh-mobile/mobile build",
+    "build:app:macos": "bash tools/android-env/build-android.sh",
     "build:gateway": "pnpm --filter @dsh-mobile/gateway build",
     "test:bridge": "pnpm --filter @dsh-mobile/bridge test",
     "test:app": "pnpm --filter @dsh-mobile/mobile test",

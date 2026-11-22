@@ -1,6 +1,8 @@
-# Android build environment on Windows
+# Android build environment
 
 These scripts set up a portable Temurin JDK, the Android SDK and an emulator under the configured paths. See the [App development guide](../../docs/app/development.md) for the current managed connection and device checks.
+
+The PowerShell scripts below target Windows. On macOS/Linux use [`build-android.sh`](build-android.sh), which builds the pinned tailnet AAR, runs `expo prebuild`, produces a signed Release APK and copies it to `$CETUS_TOOLCHAIN/out`. The toolchain can live on an external disk; see [macOS and external toolchains](#macos-and-external-toolchains).
 
 ## What gets installed
 
@@ -87,6 +89,49 @@ Use `-Windowed` with `start-emulator.ps1` to show the emulator directly, or use 
    `adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS`.
 5. Native changes (`apps/mobile/modules/*`, `app.json` plugins) are **not**
    hot-reloaded; rebuild with `-Install`.
+
+## macOS and external toolchains
+
+`build-android.sh` keeps every JDK, SDK, NDK, Go and Gradle artifact in one directory outside the repository, so the whole toolchain can sit on an external APFS disk. The default root is `/Volumes/EXT-1TB/android-toolchain`; override it with `CETUS_TOOLCHAIN`.
+
+```text
+$CETUS_TOOLCHAIN/
+  jdk-17/          Temurin 17 (Contents/Home layout)
+  android-sdk/     platform-tools 37.0.3, platforms/android-37.0, build-tools/37.0.0,
+                   ndk/27.1.12297006, cmake/3.22.1-2, cmdline-tools/latest
+  go/              Go 1.27.4
+  go-cache/        GOPATH, module cache and the pinned gobind/gomobile tools
+  gradle-home/     Gradle distribution, dependency cache and init.d mirrors
+  out/             built APKs and SHA-256 files
+  keys/official/   release keystore, passwords.json and the update-manifest key pair
+  keys/archive-*/  retired keys, kept only for reference
+```
+
+One-time toolchain setup (macOS, Apple Silicon):
+
+```sh
+# Temurin 17 and Go come as portable tarballs; unpack them into jdk-17/ and go/.
+# The Android SDK is installed through cmdline-tools; a reachable mirror avoids
+# the slow dl.google.com package download.
+export SDK_TEST_BASE_URL='https://mirrors.cloud.tencent.com/AndroidSDK/'
+sdkmanager --sdk_root="$CETUS_TOOLCHAIN/android-sdk" --install \
+  'platform-tools' 'platforms;android-37.0' 'build-tools;37.0.0' \
+  'ndk;27.1.12297006' 'cmake;3.22.1' 'platforms;android-36' 'build-tools;36.0.0'
+yes | sdkmanager --sdk_root="$CETUS_TOOLCHAIN/android-sdk" --licenses
+```
+
+Build and verify from the repository root:
+
+```sh
+EXPO_PUBLIC_PLATFORM_ORIGIN=https://<public-gateway-origin> \
+EXPO_PUBLIC_PLATFORM_ID=<gateway keyset issuer> \
+CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
+  tools/android-env/build-android.sh
+```
+
+Both platform values are required: the managed App boots to "平台配置或安全存储不可用" without them, so the script fails instead of producing an unusable APK. Put the pair in `$CETUS_TOOLCHAIN/platform.env` (mode 600) or point `CETUS_PLATFORM_ENV_FILE` at another file to avoid exporting them every time. The issuer is the Gateway keyset issuer (`platform_meta.issuer`, also returned by `GET <origin>/api/v1/trust/keys`).
+
+The script refuses to build without `apps/mobile/keystore.properties`, runs the pinned Go tests, writes `$CETUS_TOOLCHAIN/out/cetus-<version>-vc<code>-release.apk`, and prints the signing certificate plus SHA-256. `--clean`, `--skip-tailnet` and `--skip-tests` shorten iteration. Android only allows in-place upgrades signed by the same key: keep `keys/` backed up, otherwise uninstall (which also clears the Keystore-wrapped device identity and requires re-pairing).
 
 ## Build + install the debug app
 
