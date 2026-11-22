@@ -81,7 +81,7 @@ pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug�
 
 ### 共享会话
 
-共享实现按账号和当前会话 ACL 投影业务。创建及分叉经同根证据确认后发布新会话，分叉初始仅调用者可见。撤销会围栏对应会话的发布、待处理项、通知和文件。未确认的写入使用原 `operationId` 对账。首次 owner 分配需要新鲜的 `unassigned` 报告、当前策略和 ACL 修订 CAS。
+共享实现按账号和当前会话 ACL 投影业务。创建及分叉经同根证据确认后发布新会话，分叉初始仅调用者可见。撤销会围栏对应会话的发布、待处理项、通知和文件。模型设置与已登记命令的写入要求当前会话所有者，Bridge 在派发与读回时校验原授权。未确认的写入使用原 `operationId` 对账。首次 owner 分配需要新鲜的 `unassigned` 报告、当前策略和 ACL 修订 CAS。
 
 共享模式准入目前由 `coordinatedTest` 隔离夹具提供同根完整清单、同步全写者围栏和恢复水位证据。生产 provider 的当前授权路径为固定 owner 独享。共享、换主和迁移的生产边界见[现状表](../shared/feature-matrix.md)。
 

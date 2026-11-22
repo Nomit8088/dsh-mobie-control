@@ -304,7 +304,8 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
   "workspace/remove": { workspaceId: string };
   "control/catalog": Record<string, never>;
   "command/list": { sessionId: string };
-  "command/execute": { sessionId: string; requestId: string; name: string; args?: string };
+  /** Shared mobile/v3 requires an operationId for durable command settlement. */
+  "command/execute": { sessionId: string; requestId: string; name: string; args?: string; operationId?: string };
   /**
    * Existing sessions pass `sessionId`. A new draft passes `draft: true` and,
    * when a workspace is selected, its `workspaceId`. The two forms are mutually
@@ -312,7 +313,8 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
    */
   "skill/list": { sessionId: string } | { draft: true; workspaceId?: string };
   "session/settings/get": { sessionId: string };
-  "session/settings/update": SessionSettingsPatch;
+  /** Shared mobile/v3 requires an operationId for durable settings settlement. */
+  "session/settings/update": SessionSettingsPatch & { operationId?: string };
   "session/list": { archived?: ArchivedFilter };
   "session/list/page": SessionListPageArgs;
   "session/search": { query: string; archived?: ArchivedFilter; cursor?: string };

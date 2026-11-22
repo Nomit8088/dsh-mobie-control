@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { page, snapshot, userMessage } from "../../../tools/reducer-fixtures/build.mjs";
-import { parseDraft } from "../src/chat/draft.ts";
+import { composerPrompt, parseDraft } from "../src/chat/draft.ts";
 import { parseReadingPosition } from "../src/chat/reading-position.ts";
 import { connectShared, fixture, HISTORY, ok } from "./platform-business-harness.mjs";
 
@@ -48,7 +48,14 @@ test("drafts persist across a reconnect and a successful send deletes them", asy
   const second = await connectShared(t, f, { settings, rpc });
   await second.store.openHistory("S");
   assert.equal((await second.store.loadDraft("S"))?.text, "还没发出去");
-  await second.store.sendMessage("发出去了");
+  await second.store.saveDraft("S", "", [], undefined, "review-code");
+  const skillDraft = await second.store.loadDraft("S");
+  assert.deepEqual(skillDraft, { text: "", attachments: [], skill: "review-code" });
+  assert.equal(composerPrompt(skillDraft.text, skillDraft.skill), "/review-code");
+  await second.store.sendMessage(composerPrompt("发出去了", skillDraft.skill));
+  assert.deepEqual(calls.findLast((call) => call.method === "session/send").args.content, [
+    { type: "text", text: "/review-code\n发出去了" },
+  ]);
   assert.equal(await second.store.loadDraft("S"), null);
   assert.equal(parseDraft("{"), null);
 });

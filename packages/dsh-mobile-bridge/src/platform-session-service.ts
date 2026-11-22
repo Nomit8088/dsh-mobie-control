@@ -499,22 +499,38 @@ export class PlatformSessionService {
 
   async run<Input, Result>(actor: PlatformSessionActor, args: { operationId: string; action: string; sessionId: string; input: Input },
     invoke: (input: Input) => Promise<Result> | Result,
-    settlement?: { error?: (error: unknown) => PlatformErrorCode | null; result?: (result: Result) => "committed" | "unknown" },
+    settlement?: { error?: (error: unknown) => string | null; result?: (result: Result) => "committed" | "unknown" },
   ): Promise<PlatformBusinessOperationResult> {
     const { operationId, action, sessionId } = args;
     if (isCreation(action) || action === "session.access.set" || !isPlatformSessionId(sessionId)) return deny("request/invalid");
     const input = safeInput(args.input);
-    const existing = this.begin(actor, operationId, action, sessionId, input);
-    if (existing) return existing;
+    try {
+      const existing = this.begin(actor, operationId, action, sessionId, input);
+      if (existing) return existing;
+    } catch (error) {
+      if (error instanceof AuthorityCommitError || this.authority.unavailable !== undefined) return deny("authority/unavailable");
+      throw error;
+    }
+    const settle = (result: unknown, status: PlatformBusinessOperationResult["status"], terminalError?: string | null) => {
+      try {
+        this.recordHost(actor, operationId, sessionId, result, status, terminalError);
+        return this.operation(actor, operationId) ?? deny("authority/unavailable");
+      } catch (error) {
+        if (error instanceof AuthorityCommitError || this.authority.unavailable !== undefined
+          || (error instanceof PlatformSessionError && error.code === "authority/unavailable")) {
+          throw new PlatformSessionError("authority/unavailable", operationId);
+        }
+        throw error;
+      }
+    };
     let result: Result;
     try { result = await invoke(input); }
     catch (error) {
-      const terminalError = settlement?.error?.(error) ?? null;
-      this.recordHost(actor, operationId, sessionId, error, terminalError ? "failed" : "unknown", terminalError);
-      return this.operation(actor, operationId) ?? deny("authority/unavailable");
+      const code = settlement?.error?.(error);
+      const terminalError = code && sessionMetadataId(code.replace("/", ":")) ? code : null;
+      return settle(error, terminalError ? "failed" : "unknown", terminalError);
     }
-    this.recordHost(actor, operationId, sessionId, result, settlement?.result?.(result) ?? "committed");
-    return this.operation(actor, operationId) ?? deny("authority/unavailable");
+    return settle(result, settlement?.result?.(result) ?? "committed");
   }
 
   /** Promote the original pending answer from exact, settled host evidence. */
@@ -556,7 +572,7 @@ export class PlatformSessionService {
   }
 
   private recordHost(actor: PlatformSessionActor, operationId: string, sessionId: string | null, result: unknown,
-    status: PlatformBusinessOperationResult["status"], terminalError: PlatformErrorCode | null = null): void {
+    status: PlatformBusinessOperationResult["status"], terminalError: string | null = null): void {
     this.authority.mutate((draft) => {
       const row = this.getOperation(draft, actor, operationId);
       if (!row || !unsettled(row)) return deny("operation/conflict");

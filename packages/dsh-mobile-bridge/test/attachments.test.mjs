@@ -6,6 +6,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { BridgeError, CAP_ATTACHMENT } from "@dsh-mobile/protocol";
 import { AttachmentService } from "../src/attachments.ts";
 import { Bridge } from "../src/bridge.ts";
 import { SessionService } from "../src/sessions.ts";
@@ -484,7 +485,7 @@ function fakeFileUploads() {
   };
 }
 
-function bridgeFixture({ attachments } = {}) {
+function bridgeFixture({ attachments, platformCaps, authorize = () => undefined } = {}) {
   const bridge = new Bridge({ get: () => undefined }, { dataDir: ".tmp/unused-attachment-dispatch" });
   const now = Date.now();
   bridge.store = {
@@ -510,6 +511,12 @@ function bridgeFixture({ attachments } = {}) {
   };
   if (attachments !== undefined) bridge.attachments = attachments;
   const connection = { bindingId: "b1", deviceId: "d1", authEpoch: 1, close: () => undefined };
+  if (platformCaps !== undefined) {
+    bridge.store = { current: { devices: {}, bindings: {} } };
+    bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) } };
+    Object.assign(connection, { platformMode: true, platformPrincipal: { accountId: "account1" },
+      platformAuthorization: { mode: "exclusive" }, negotiatedCapabilities: platformCaps, capturePublicationGuard: () => authorize });
+  }
   const rpc = (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args });
   return { bridge, prompts, rpc };
 }
@@ -533,6 +540,36 @@ test("the attachment capability is advertised only when fileUploads is available
 
   const neverStarted = bridgeFixture({});
   assert.equal(neverStarted.bridge.capabilities().includes("attachment"), false);
+});
+
+test("managed exclusive attachments use the canonical capability and fence file completion", async () => {
+  let authorized = true;
+  let revokeOnUpload = false;
+  const attachments = new AttachmentService({ fileUploads: { async uploadStream({ data }) {
+    for await (const _chunk of data) { /* Consume the authorized chunks. */ }
+    if (revokeOnUpload) authorized = false;
+    return { receiptId: "managed-file-receipt" };
+  } } });
+  const denied = bridgeFixture({ attachments, platformCaps: ["attachment/begin"] });
+  const payload = { uploadId: "u_managed_01", sessionId: "s1", kind: "file", name: "sample.txt", byteLength: 1 };
+  assert.equal((await denied.rpc("attachment/begin", payload)).error.code, "attachment/unavailable");
+  const { rpc, prompts } = bridgeFixture({ attachments, platformCaps: [CAP_ATTACHMENT], authorize: () => {
+    if (!authorized) throw new BridgeError("auth/binding-revoked");
+  } });
+  assert.ok((await rpc("host/info", {})).value.caps.includes(CAP_ATTACHMENT));
+  assert.equal((await rpc("attachment/begin", payload)).ok, true);
+  assert.equal((await rpc("attachment/chunk", { uploadId: payload.uploadId, index: 0, data: "QQ==" })).ok, true);
+  const commit = await rpc("attachment/commit", { uploadId: payload.uploadId });
+  assert.equal(commit.ok, true);
+  const send = await rpc("session/send", { sessionId: payload.sessionId, requestId: "req-managed1", content: [
+    { type: "file", attachmentId: commit.value.attachmentId },
+  ] });
+  assert.equal(send.ok, true);
+  assert.equal(prompts.length, 1);
+  assert.equal((await rpc("attachment/begin", { ...payload, uploadId: "u_managed_02" })).ok, true);
+  assert.equal((await rpc("attachment/chunk", { uploadId: "u_managed_02", index: 0, data: "QQ==" })).ok, true);
+  revokeOnUpload = true;
+  assert.equal((await rpc("attachment/commit", { uploadId: "u_managed_02" })).error.code, "auth/binding-revoked");
 });
 
 test("bridge dispatches attachment methods with connection scope and resolves send content", async () => {

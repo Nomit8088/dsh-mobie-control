@@ -103,7 +103,8 @@ export class CommandCatalogService {
         const fitted = fitRows(skills);
         return { skills: fitted.items, ...(fitted.truncated ? { truncated: true } : {}) };
     }
-    async execute(args) {
+    async execute(args, options = {}) {
+        options.authorize?.();
         if (!this.commandsAvailable)
             throw new BridgeError("command/unavailable");
         const input = row(args);
@@ -119,6 +120,7 @@ export class CommandCatalogService {
             throw new BridgeError("command/invalid-params", "invalid args");
         }
         const agent = await this.resolve(sessionId);
+        options.authorize?.();
         const commands = this.commands();
         const found = commands.find(agent, name);
         if (found === undefined || this.commandSummary(found) === undefined)
@@ -130,7 +132,14 @@ export class CommandCatalogService {
         if (argText !== undefined && descriptor.input === undefined)
             throw new BridgeError("command/unexpected-input");
         const line = argText === undefined ? `/${name}` : `/${name} ${argText}`;
-        return this.once(sessionId, requestId, line, () => this.run(commands, agent, line));
+        return this.once(JSON.stringify([options.requestScope ?? null, sessionId, requestId]), line, () => {
+            options.onDispatch?.();
+            return this.run(commands, agent, line).catch((error) => {
+                if (options.unknownOnError)
+                    throw new BridgeError("operation/unknown");
+                throw error;
+            });
+        });
     }
     async run(commands, agent, line) {
         let execution;
@@ -156,14 +165,18 @@ export class CommandCatalogService {
             ...(message.length > 0 ? { text: message } : {}),
         };
     }
-    once(sessionId, requestId, line, run) {
-        const key = `${sessionId}\u0000${requestId}`;
+    once(key, line, run) {
         const now = Date.now();
+        for (const [id, execution] of this.settled) {
+            if (now - execution.at < SETTLED_MS)
+                break;
+            this.settled.delete(id);
+        }
         const previous = this.settled.get(key);
-        if (previous !== undefined && now - previous.at < SETTLED_MS) {
+        if (previous !== undefined) {
             if (previous.line !== line)
                 throw new BridgeError("command/request-id-conflict");
-            return Promise.resolve({ ...previous.value, duplicate: true });
+            return previous.result.then((value) => ({ ...value, duplicate: true }));
         }
         const flight = this.flights.get(key);
         if (flight !== undefined) {
@@ -171,12 +184,11 @@ export class CommandCatalogService {
                 throw new BridgeError("command/request-id-conflict");
             return flight.promise;
         }
-        const promise = run().then((value) => {
-            this.settled.set(key, { line, value, at: Date.now() });
-            return value;
-        });
+        const promise = run();
         this.flights.set(key, { line, promise });
         return promise.finally(() => {
+            // A rejected host invocation can still have produced side effects.
+            this.settled.set(key, { line, result: promise, at: Date.now() });
             if (this.flights.get(key)?.promise === promise)
                 this.flights.delete(key);
         });

@@ -392,12 +392,14 @@ major 不等于 `mobile/v2` 时返回 `protocol/version-unsupported` / 4002。�
 | `workspace/remove` | `{workspaceId}` | `{workspaceId}`；工作区管理，不授予任意目录删除 |
 | `control/catalog` | `{}` | `ControlCatalog`：无凭据模型/预设/权限选项及 canSelect/canManage 标志 |
 | `session/settings/get` | `{sessionId}` | `SessionControlSettings`：会话 ID、可选 model/preset/permission、blank/running |
-| `session/settings/update` | `{sessionId,model?,preset?,permission?}` | 更新后的 `SessionControlSettings` |
+| `session/settings/update` | `{sessionId,model?,preset?,permission?,operationId?}` | 读回更新后的 `SessionControlSettings`；共享 `mobile/v3` 需要 `operationId` |
 | `command/list` | `{sessionId}` | `{commands,truncated?}`；当前 Agent 可执行命令目录 |
-| `command/execute` | `{sessionId,requestId,name,args?}` | `CommandExecuteValue`；按原会话执行，unknown 不自动重放 |
+| `command/execute` | `{sessionId,requestId,name,args?,operationId?}` | `CommandExecuteValue`；共享 `mobile/v3` 需要 `operationId`，结果未知时不自动重放 |
 | `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
 
-`ModelSelection = {provider,model,reasoningEffort?}`。仅 permission 的更新可在生成/工具运行中经宿主官方 `/permission` 修改并读回；模型、预设或含它们的混合补丁要求空闲。写入均继续检查 operator、会话归属与选项有效性。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
+`ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。DSH 0.2.2-rc.4 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。独立连接继续检查 operator。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
+
+手机附件能力位为 `attachment`，以上传方法 `attachment/begin`、`attachment/chunk`、`attachment/commit` 和 `attachment/abort` 提供传输。`skill/list` 的技能通过用户草稿首行 `/名称` 随 `session/send` 交给宿主识别。
 - `SessionSummary` 只下发手机需要的字段（bridge 裁剪）：`sessionId`、`title`、`running`、`blank`、
   `updatedAt`、`parentSessionId`、`origin`、`cwd`（可脱敏为 basename）、`agentAvailable`、`projections`（裁剪后）、
   `workspaceId`（**bridge 派生**，见 §5.8）、`archived`（归档行，仅在筛选模式允许返回归档行时出现）、

@@ -113,7 +113,7 @@ export declare class PlatformSessionService {
         sessionId: string;
         input: Input;
     }, invoke: (input: Input) => Promise<Result> | Result, settlement?: {
-        error?: (error: unknown) => PlatformErrorCode | null;
+        error?: (error: unknown) => string | null;
         result?: (result: Result) => "committed" | "unknown";
     }): Promise<PlatformBusinessOperationResult>;
     /** Promote the original pending answer from exact, settled host evidence. */

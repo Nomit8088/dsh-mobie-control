@@ -81,7 +81,7 @@ test("the managed store uploads through the platform session and can abort", asy
   const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
     calls.push({ method, args });
     switch (method) {
-      case "host/info": return ok({ caps: ["session/list", "session/history", "attachment/begin", "attachment/chunk", "attachment/commit", "attachment/abort"] });
+      case "host/info": return ok({ caps: ["session/list", "session/history", "attachment"] });
       case "session/list": return ok({ items: [{ sessionId: "S" }] });
       case "session/history": return ok({ records: [], hasMore: false });
       case "attachment/begin": return ok(begin(0));

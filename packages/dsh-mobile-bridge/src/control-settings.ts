@@ -144,14 +144,19 @@ export class ControlSettingsService {
     return agent as unknown as AgentLike;
   }
 
-  private async read(sessionId: string, agent: AgentLike): Promise<SessionControlSettings> {
+  private async read(sessionId: string, agent: AgentLike, expectedModel?: ModelSelection): Promise<SessionControlSettings> {
     if (typeof this.controller.projections !== "function") throw new BridgeError("control/unavailable");
     const projected = row(await this.controller.projections({ sessionId }, AbortSignal.timeout(15_000)));
     const values = row(projected.values);
     const metadata = row(values.sessionListMetadata);
     if (typeof metadata.blank !== "boolean") throw new BridgeError("control/unavailable", "session blank-state projection unavailable");
     const modelState = row(values.modelSelection);
-    const model = selection(modelState.next) ?? selection(modelState.lastUsed) ?? selection(agent.options);
+    const projectedModel = selection(modelState.next) ?? selection(modelState.lastUsed);
+    if (expectedModel !== undefined && (projectedModel?.provider !== expectedModel.provider || projectedModel.model !== expectedModel.model
+        || projectedModel.reasoningEffort !== expectedModel.reasoningEffort)) {
+      throw new BridgeError("operation/unknown", "DSH has not confirmed the requested model selection");
+    }
+    const model = projectedModel ?? selection(agent.options);
     const { presets, permissions } = this.services();
     const preset = text(values.agentPreset) ? values.agentPreset : presets?.composedPreset?.(agent.ctx);
     const permission = permissions?.current?.(agent.session) ?? row(values.permissions).currentValue;
@@ -164,17 +169,17 @@ export class ControlSettingsService {
     try { return await this.read(id, await this.resolve(id)); } catch (error) { throw domainError(error); }
   }
 
-  async update(request: SessionSettingsPatch, authorize?: () => void): Promise<SessionControlSettings> {
+  async update(request: SessionSettingsPatch, authorize?: () => void, onDispatch?: () => void): Promise<SessionControlSettings> {
     const id = bounded(request.sessionId, "sessionId");
     const previous = this.pending.get(id) ?? Promise.resolve();
-    const operation = previous.catch(() => undefined).then(() => this.apply(id, request, authorize));
+    const operation = previous.catch(() => undefined).then(() => this.apply(id, request, authorize, onDispatch));
     this.pending.set(id, operation);
     try { return await operation; }
     catch (error) { throw domainError(error); }
     finally { if (this.pending.get(id) === operation) this.pending.delete(id); }
   }
 
-  private async apply(sessionId: string, patch: SessionSettingsPatch, authorize?: () => void): Promise<SessionControlSettings> {
+  private async apply(sessionId: string, patch: SessionSettingsPatch, authorize?: () => void, onDispatch?: () => void): Promise<SessionControlSettings> {
     authorize?.();
     const agent = await this.resolve(sessionId);
     authorize?.();
@@ -206,22 +211,29 @@ export class ControlSettingsService {
       if (!catalog.canSelectPermission) throw new BridgeError("control/permission-unavailable");
       if (!catalog.permissions.some((option) => option.id === patch.permission)) throw new BridgeError("control/invalid-permission");
     }
-    const requireWritable = (): void => {
+    const beforeMutation = (): void => {
       authorize?.();
       if (needsIdle && agent.status !== "idle") throw new BridgeError("session/agent-busy", "session became busy while loading settings");
+      onDispatch?.();
     };
-    requireWritable();
-    if (patch.preset !== undefined) await presets!.select!(agent, patch.preset);
-    requireWritable();
-    if (patch.model !== undefined) await this.controller.selectModel!({
-      sessionId, provider: patch.model.provider, model: patch.model.model,
-      ...(patch.model.reasoningEffort === undefined ? {} : { reasoningEffort: patch.model.reasoningEffort }),
-    });
+    if (patch.preset !== undefined) {
+      beforeMutation();
+      await presets!.select!(agent, patch.preset);
+    }
+    if (patch.model !== undefined) {
+      beforeMutation();
+      await this.controller.selectModel!({
+        sessionId, provider: patch.model.provider, model: patch.model.model,
+        ...(patch.model.reasoningEffort === undefined ? {} : { reasoningEffort: patch.model.reasoningEffort }),
+      });
+    }
     if (patch.permission !== undefined) {
-      requireWritable();
+      beforeMutation();
       const execution = row(await commands!.execute!(agent, `/permission ${patch.permission}`, [], AbortSignal.timeout(15_000)));
       if (row(execution.result).kind !== "success") throw new BridgeError("control/permission-unavailable", "permission command was unavailable or rejected");
     }
-    return this.read(sessionId, agent);
+    const settings = await this.read(sessionId, agent, patch.model);
+    authorize?.();
+    return settings;
   }
 }

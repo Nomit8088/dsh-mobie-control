@@ -13,9 +13,10 @@ import type { PinnedSocket } from "../contracts/transport.ts";
 /** Shared business envelopes on an already accepted v3 connection. No dial or retry. */
 type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update"
   | "session/rename" | "session/archive" | "session/unarchive" | "session/pin" | "session/unpin" | "session/reorder"
-  | "session/goal/update" | "session/job/kill" | "approval/respond" | "question/respond";
+  | "session/goal/update" | "session/job/kill" | "approval/respond" | "question/respond" | "session/settings/update" | "command/execute";
 type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "pending/list" | "notification/subscribe"
   | "session/goal/get" | "session/activity" | "session/activity/history" | "session/job/output" | "command/list" | "skill/list"
+  | "control/catalog" | "session/settings/get"
   | "schedule/catalog" | "schedule/get" | "schedule/history" | "plugin/interactions/list"
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
   | "file/resource/stat" | "file/resource/read" | "file/resource/abort"

@@ -317,11 +317,13 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
     "command/list": {
         sessionId: string;
     };
+    /** Shared mobile/v3 requires an operationId for durable command settlement. */
     "command/execute": {
         sessionId: string;
         requestId: string;
         name: string;
         args?: string;
+        operationId?: string;
     };
     /**
      * Existing sessions pass `sessionId`. A new draft passes `draft: true` and,
@@ -337,7 +339,10 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
     "session/settings/get": {
         sessionId: string;
     };
-    "session/settings/update": SessionSettingsPatch;
+    /** Shared mobile/v3 requires an operationId for durable settings settlement. */
+    "session/settings/update": SessionSettingsPatch & {
+        operationId?: string;
+    };
     "session/list": {
         archived?: ArchivedFilter;
     };

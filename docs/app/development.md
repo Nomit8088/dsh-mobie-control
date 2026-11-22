@@ -31,6 +31,21 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 直接调用原生构建脚本或启动 Metro 前，先重建修改过的查看器资源。调试 APK 使用 `-Install` 显式安装。产物通常位于 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建脚本将 Git 短提交号和 UTC 构建时间注入 `EXPO_PUBLIC_CETUS_BUILD`，在“关于”和本地诊断预览中可核对。Android 更新仍按 `versionCode` 判定。
 
+### macOS 与外置磁盘工具链
+
+Windows 之外可用 [`build-android.sh`](../../tools/android-env/build-android.sh) 在 macOS 构建 Release APK。JDK、Android SDK、NDK、Go 与 Gradle 缓存都放在仓库外的一个目录，可整体置于外置 APFS 磁盘（默认 `CETUS_TOOLCHAIN=/Volumes/EXT-1TB/android-toolchain`，目录布局与一次性安装命令见[构建环境说明](../../tools/android-env/README.md#macos-and-external-toolchains)）。
+
+```sh
+EXPO_PUBLIC_PLATFORM_ORIGIN=https://<公网 Gateway origin> \
+EXPO_PUBLIC_PLATFORM_ID=<Gateway keyset issuer> \
+CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
+  tools/android-env/build-android.sh
+```
+
+两个平台值也可以用 `$CETUS_TOOLCHAIN/platform.env`（或 `CETUS_PLATFORM_ENV_FILE` 指定的文件）提供。构建脚本在缺值时直接失败：托管 App 没有平台配置会停在“平台配置或安全存储不可用”，而不是登录页。`platformId` 是 Gateway 首次启动生成的 keyset issuer，可从部署机 `platform_meta.issuer` 或同 origin 的 `GET /api/v1/trust/keys` 读取。
+
+脚本构建固定的 tailnet AAR、执行 `expo prebuild`、用 `apps/mobile/keystore.properties` 签名 `assembleRelease`，核对证书与 `versionCode` 后把 APK 和 SHA-256 写入 `$CETUS_TOOLCHAIN/out/`。签名密钥不入库：Android 只允许同一密钥覆盖升级，更换密钥必须先卸载（会清除 Keystore 包裹的设备身份并要求重新接入）。未配置密钥、缺少 SDK 组件或 `DSH_REQUIRE_RELEASE_SIGNING=1` 未满足时脚本直接失败。APK 构建通过不包含真机安装、相机或键盘验收。
+
 ## 平台登录、手机接入与托管连接
 
 构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID`，分别指定公网 HTTPS origin 和 Gateway 平台标识。配置或安全存储不可用时显示初始化错误。平台 HTTPS 走 Android 系统网络，执行系统 CA 与主机名校验并拒绝重定向。业务使用绑定中的地址与 SPKI 经内嵌 Tailnet 连接精确的 `/mobile/v3`。
@@ -43,7 +58,8 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 - [最近会话缓存](../../apps/mobile/src/store/platform-recent.ts)使用 Android Keystore 加密存储，归属当前平台、登录和设备，每台电脑的记录还校验手机登记代次及业务绑定。会话通过历史或订阅读取成功后才记入摘要。网络请求失败时保留摘要，重新取得授权列表后更新标题并清除不可见记录。首页以只读方式显示缓存，实时业务 store 独立建连、加载和授权。
 - 有权限的共享会话所有者按账号 ID 和 ACL 修订更新共享，接收者的共享配置是只读。创建、分叉及授权写入使用原 `operationId`。结果未知时刷新核对。单会话撤销退役对应待处理项、通知、预览和订阅。重新授权后经新的认证连接重读。共享生产准入边界见[Bridge 开发](../bridge/development.md#平台控制消费端)。
 - 电脑选择器的任务概览在前台按需逐台读取 `host/info`、`session/list` 和 `pending/list`。当前电脑复用原业务连接，其他电脑使用各自的 binding、租约、SPKI 和限时连接，保留当前持久 scope。概览只保留内存计数及查询时间，关闭、切换、退到后台或超时后清除。撤销、身份或连接代次失效时丢弃迟到结果。
-- [会话时间线](../../apps/mobile/src/chat/transcript.ts)用消息时间戳按手机本地日期分组。右上角详情按授权读取宿主的 `sessionStats`、`tokenUsage` 和 `contextPressure`，缺失数据和迁移缓存不作为运行统计。
+- [会话时间线](../../apps/mobile/src/chat/transcript.ts)用消息时间戳按手机本地日期分组。头像状态读取实时回合边界、流式消息、工具活动和待处理事项。右上角详情按授权读取宿主的 `sessionStats`、`tokenUsage` 和 `contextPressure`，缺失数据和迁移缓存不作为运行统计。
+- 输入区模型面板经 `control/catalog`、`session/settings/get` 读取当前会话和可选模型，经 `session/settings/update` 读回设置后的实际值。命令先读取 `command/list`，用户确认后调用 `command/execute`，宿主的命令事件进入时间线。`skill/list` 提供用户可调用的技能，草稿保存单个技能名，发送时在正文首行添加宿主识别的 `/名称`。手机附件按 `attachment` 能力启用，上传方法仍为 `attachment/*`。参见[会话控制协议](../shared/protocol.md#51-方法总表按实际能力协商的业务白名单)。
 - [离线演示](../../apps/mobile/src/screens/ChatDemoScreen.tsx)从登录页进入，以本机合成事件驱动正式 reducer、聊天组件和交付查看器。它覆盖工具详情、Markdown、实时思考、模拟审批和示例文件预览。
 - 平台通知随当前 scope 和连接代次校验，补收事件静默对账。收到的回合结算也用于当前电脑的近期结果，系统通知权限单独控制。通知提供打开 App 的入口，审批和提问在会话内结算。后台接线受当前登录与原生运行代次约束。Android 通知、锁屏及冷启动行为须用目标设备核对。[通知运行时](../../apps/mobile/src/native/platform-notification-runtime.ts) · [App 入口](../../apps/mobile/index.ts)
 - 定时计划与插件调用使用各自的请求契约。`schedule/run` 与插件调用返回 `unknown` 时保留原请求结果，不自动重试。

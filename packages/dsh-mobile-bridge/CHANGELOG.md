@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 托管会话恢复模型和思考强度查询与更新、命令执行及技能目录。共享会话由 owner 修改模型或执行目录命令，并按原 `operationId` 持久核对结果。模型更新返回宿主投影确认值。附件上传沿用 `attachment` 能力，分片和提交继续核对原连接授权。
+
 - 平台历史目录扫描放行 DSH `0.2.2`（POSIX）在会话目录旁保留的普通 `session.lock` 租约文件，不参与日志计数与指纹；只有该文件而无日志仍按 `no-artifact` 拦截，别名/链接按 `aliased-artifact` 拦截。修复该文件导致 `domain-catalog/blocked/unsupported-artifact` 与 `provider-missing`、`/mobile/v3` 503。
 
 - `mobile-platform-provider` 共存模式下若原 `session-persistence-jsonl` 在运行中被卸载（如同一 patch 并发停用），provider 监听 `sessionPersistence` 服务移除事件并自动挂载同包 JSONL 后端接管，避免 `sessionPersistence` 空洞导致 `workspace`、`session-controller`、`mobile-bridge` 卡在 `pending`。新增真实 Cordis 运行时的热卸载接管回归，并修正 macOS `/var`→`/private/var` 路径断言。

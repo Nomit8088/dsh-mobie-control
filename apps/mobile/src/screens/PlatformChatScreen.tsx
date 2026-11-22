@@ -1,7 +1,7 @@
-import { CAP_PLATFORM_SESSION_ACCESS, type QuestionItem } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, type HostCommandSummary, type HostSkillSummary, type ModelSelection, type QuestionItem } from "@dsh-mobile/protocol";
 import { Directory } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AppState, FlatList, Keyboard, ScrollView, Share, StatusBar, Text, TextInput, View } from "react-native";
+import { AppState, FlatList, Keyboard, Pressable, Share, StatusBar, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
@@ -9,6 +9,7 @@ import { pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } f
 import { buildSendContent, hasSendableContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
 import { ChatRowsCache, chatTurnActive, createChatReducer, queueStripSummary, type ChatRowModel } from "../chat/index.ts";
 import { renderConversationMarkdown } from "../chat/conversation-export.ts";
+import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
 import { latestTurnRunning, orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
 import type { ChatToolItem } from "../contracts/chat.ts";
 import type { SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
@@ -19,13 +20,17 @@ import { createNativeSpeechInput } from "../speech/native.ts";
 import { pendingCardFromQuestion } from "../store/logic.ts";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
 import { platformScopeKey } from "../store/platform-scope.ts";
+import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
+import { SESSION_AVATAR_LABELS, sessionAvatarFromChat } from "../ui/brand/session-avatar-status.ts";
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { DeliverablePreview } from "../ui/codex/DeliverablePreview.tsx";
 import { ChatRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
-import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, DotIcon, FileIcon, GalleryIcon, InfoIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Pill, text } from "../ui/codex/Primitives.tsx";
+import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
+import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
@@ -40,13 +45,16 @@ const TOP_INSET = StatusBar.currentHeight ?? 24;
 type Pending = PlatformBusinessState["pending"][number];
 type Active = NonNullable<PlatformBusinessState["active"]>;
 type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
-type Draft = { text: string; attachments: DraftAttachment[] };
-type Sheet = "session" | "more" | "activity" | "commands" | "plugins" | "queue" | "access" | "files" | "preview" | "attachments" | "tool" | "reasoning";
+type Draft = { text: string; attachments: DraftAttachment[]; skill?: string | undefined };
+type BasicSheet = "session" | "more" | "activity" | "plugins" | "queue" | "access" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
+type Sheet = BasicSheet | "commands" | "model";
+type ModelView = Awaited<ReturnType<PlatformBusinessStore["loadSessionModel"]>>;
+type LoadState = { loading?: boolean; error?: string };
 
-const sheetTitles: Record<Sheet, string> = {
-  session: "会话详情", more: "更多操作", activity: "目标与活动", commands: "命令与技能", plugins: "插件交互", queue: "发送队列",
+const sheetTitles: Record<BasicSheet, string> = {
+  session: "会话详情", more: "更多操作", activity: "目标与活动", plugins: "插件交互", queue: "发送队列",
   access: "访问与分叉", files: "交付文件", preview: "文件预览", attachments: "添加附件",
-  tool: "工具调用", reasoning: "思考过程",
+  tool: "工具调用", reasoning: "思考过程", "send-options": "发送选项",
 };
 
 // A close can publish before Android unmounts the screen. Wait for the previous
@@ -84,6 +92,10 @@ function failureLabel(error: unknown, fallback: string): string {
     case "authority/unavailable": return "平台中心或授权服务暂不可用，未能确认操作";
     case "operation/conflict": return "操作发生冲突，请刷新并核对当前状态";
     case "session/steer-unavailable": return "当前回合暂时无法介入，草稿已保留";
+    case "session/agent-busy": return "本轮结束后可修改";
+    case "control/model-unavailable": return "此电脑暂时无法切换模型";
+    case "attachment/not-found":
+    case "attachment/expired": return "附件已过期或不可用，请移除并重新添加";
     case "operation/unknown":
     case "transport/request-timeout": return "未能确认操作结果。请先刷新并核对，避免重复提交";
     default: return fallback;
@@ -146,6 +158,16 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
   const [refreshing, setRefreshing] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sheet, setSheet] = useState<Sheet | null>(null);
+  const [modelView, setModelView] = useState<ModelView | null>(null);
+  const [modelRead, setModelRead] = useState<LoadState>({});
+  const modelReadVersion = useRef(0);
+  const [modelSaving, setModelSaving] = useState(false);
+  const [commandRead, setCommandRead] = useState<LoadState>({});
+  const [skillRead, setSkillRead] = useState<LoadState>({});
+  const [commandRunning, setCommandRunning] = useState(false);
+  const [commandError, setCommandError] = useState<{ name: string; message: string }>();
+  const commandOpenedFromSlash = useRef(false);
+  const [unconfirmedCommands, setUnconfirmedCommands] = useState<ReadonlySet<string>>(() => new Set());
   const [tool, setTool] = useState<ChatToolItem | null>(null);
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
   const [reasoning, setReasoning] = useState("");
@@ -181,7 +203,7 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
     if (!owner || !restored.current || !dirty.current) return;
     const saved = latestDraft.current;
     dirty.current = false;
-    return trackDraftOperation(owner, sessionId, () => business.saveDraft(sessionId, saved.text, saved.attachments, owner)).then(() => {
+    return trackDraftOperation(owner, sessionId, () => business.saveDraft(sessionId, saved.text, saved.attachments, owner, saved.skill)).then(() => {
       if (current()) setDraftNotice("");
     }).catch(() => {
       if (latestDraft.current === saved) dirty.current = true;
@@ -211,7 +233,7 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
         if (cancelled || !current()) return;
         const saved = await business.loadDraft(sessionId);
         if (cancelled || !current() || !saved) return;
-        const next = { text: saved.text, attachments: saved.attachments.map((item) => ({ localId: item.attachmentId,
+        const next = { text: saved.text, skill: saved.skill, attachments: saved.attachments.map((item) => ({ localId: item.attachmentId,
           kind: item.kind, name: item.name ?? item.attachmentId, byteLength: 0, attachmentId: item.attachmentId })) };
         latestDraft.current = next;
         setDraft(next);
@@ -268,7 +290,9 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
 
   const pendingHere = useMemo(() => orderPendingCards(state.pending.filter((item) => item.sessionId === sessionId), state.pendingFocus),
     [state.pending, state.pendingFocus, sessionId]);
-  const pendingCount = pendingHere.filter((item) => item.answerable).length;
+  const approvalCount = pendingHere.filter((item) => item.answerable && item.kind === "approval").length;
+  const questionCount = pendingHere.filter((item) => item.answerable && item.kind === "question").length;
+  const pendingCount = approvalCount + questionCount;
   const rowsCache = useMemo(() => new ChatRowsCache(), [business, owner, sessionId]);
   const fallbackRows = useMemo<ChatRowModel[]>(() => {
     if (state.chat !== null || state.history === null) return [];
@@ -286,17 +310,132 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
   const sessionContext = [state.hostLabel || "当前电脑", workspace].filter(Boolean).join(" / ");
   const supportsFollow = state.caps.includes("session/subscribe");
   const canWrite = state.history !== null && state.caps.includes("session/send");
-  const allowAttachments = state.caps.includes("attachment/begin");
+  const allowAttachments = state.caps.includes(CAP_ATTACHMENT);
+  const canReadModel = state.caps.includes("session/settings/get");
+  const canListCommands = state.caps.includes("command/list");
+  const canListSkills = state.caps.includes("skill/list");
   const activeTurn = isTurnRunning(state, sessionId);
+  const ownerOnlyReason = state.mode !== "shared" ? undefined : state.access === null ? "正在确认当前会话的访问权限" :
+    state.access.ownerAccountId !== owner?.accountId ? "只有会话所有者可以执行此操作" : undefined;
+  const modelRunning = activeTurn || (!state.following && modelView?.settings.running === true);
+  const modelUnavailable = !canReadModel ? "此电脑未提供会话模型设置" :
+    !state.caps.includes("session/settings/update") || !state.caps.includes("control/catalog") ? "此电脑仅提供只读会话模型" :
+    ownerOnlyReason ?? (modelRunning ? "本轮结束后可修改" :
+      modelView?.catalog?.canSelectModel === false ? "此电脑未开放模型选择" : undefined);
+  const commandUnavailable = ownerOnlyReason ?? (!state.caps.includes("command/execute") ? "此电脑仅提供命令目录" : undefined);
   const queue = state.caps.includes("session/projections") ? state.chat?.queue : undefined;
   const queueCount = queue?.status === "ready" ? queue.items.length : 0;
-  const canSend = canWrite && draftReady && draft.attachments.every((item) => item.attachmentId !== undefined) && hasSendableContent(draft.text, draft.attachments);
+  const prompt = composerPrompt(draft.text, draft.skill);
+  const canSend = canWrite && draftReady && prompt.length <= DRAFT_LIMIT &&
+    (draft.skill === undefined || canListSkills) && (draft.attachments.length === 0 || allowAttachments) &&
+    draft.attachments.every((item) => item.attachmentId !== undefined) && hasSendableContent(prompt, draft.attachments);
   const voiceBusy = voice.phase !== "idle";
   const muted = text(metrics.font.small, { color: colors.textSecondary });
   const input = { color: colors.text, borderColor: colors.border, borderWidth: 1, borderRadius: 10,
     backgroundColor: colors.bgRow, padding: metrics.space.md };
 
   const openSheet = (next: Sheet) => { speechRef.current?.cancel(); Keyboard.dismiss(); setNotice(""); setSheet(next); };
+  const reloadModel = () => {
+    if (!current() || !canReadModel || modelSaving) return;
+    const version = ++modelReadVersion.current;
+    setModelRead({ loading: true });
+    const isLatest = () => current() && version === modelReadVersion.current;
+    void business.loadSessionModel().then((value) => {
+      if (!isLatest()) return;
+      setModelView(value);
+      setModelRead({});
+    }).catch((error: unknown) => {
+      if (isLatest()) setModelRead({ error: failureLabel(error, "暂时无法读取模型设置") });
+    });
+  };
+  useEffect(() => { reloadModel(); }, [business, owner, sessionId, canReadModel]);
+  const openModel = () => {
+    openSheet("model");
+    reloadModel();
+  };
+  const applyModel = (model: ModelSelection) => run(async () => {
+    if (modelUnavailable || modelRead.loading || modelRead.error || modelView === null) return;
+    modelReadVersion.current += 1;
+    setModelSaving(true);
+    try {
+      const settings = await business.updateSessionModel(model);
+      if (!current()) return;
+      setModelView({ ...modelView, settings });
+      setSheet((open) => open === "model" ? null : open);
+      return "会话模型设置已更新";
+    } catch (error) {
+      if (current()) setModelRead({ error: failureLabel(error, "未能应用模型设置") });
+    } finally {
+      if (current()) setModelSaving(false);
+    }
+  });
+  const reloadCatalog = (category: "commands" | "skills") => {
+    const commands = category === "commands";
+    if (!current() || (commands ? !canListCommands || commandRead.loading : !canListSkills || skillRead.loading)) return;
+    const label = commands ? "命令" : "技能";
+    const setRead = commands ? setCommandRead : setSkillRead;
+    setRead({ loading: true });
+    void (commands ? business.listCommands() : business.listSkills()).then(() => {
+      if (current()) setRead({});
+    }).catch((error: unknown) => {
+      if (current()) setRead({ error: failureLabel(error, `暂时无法读取${label}`) });
+    });
+  };
+  const openCommands = (fromSlash = false) => {
+    commandOpenedFromSlash.current = fromSlash;
+    openSheet("commands");
+    setCommandError(undefined);
+    reloadCatalog("commands");
+    reloadCatalog("skills");
+  };
+  const editComposerText = (value: string) => {
+    if (action.current) return;
+    const openCatalog = value === "/" && !latestDraft.current.text.trim() && (canListCommands || canListSkills);
+    changeText(value);
+    if (openCatalog) openCommands(true);
+  };
+  const insertSkill = (skill: HostSkillSummary) => {
+    if (!current() || !canWrite || !draftReady || action.current || skill.commandConflict || !isDraftSkillName(skill.name)) return;
+    const previous = latestDraft.current;
+    const body = commandOpenedFromSlash.current && previous.text === "/" ? "" : previous.text;
+    if (composerPrompt(body, skill.name).length > DRAFT_LIMIT) {
+      setNotice("请缩短草稿后再添加技能");
+      setSheet(null);
+      return;
+    }
+    changeDraft({ ...previous, text: body, skill: skill.name });
+    setSheet(null);
+  };
+  const executeCommand = (command: HostCommandSummary, args?: string) => run(async () => {
+    if (commandUnavailable || command.attachments || unconfirmedCommands.has(command.name)) return;
+    const removeOpener = commandOpenedFromSlash.current && latestDraft.current.text === "/";
+    setCommandRunning(true);
+    setCommandError(undefined);
+    try {
+      const result = await business.executeCommand(command.name, args);
+      if (!current()) return;
+      if (!business.getSnapshot().following) {
+        const sync = supportsFollow ? business.followSession(current) : business.refreshHistory(current);
+        await sync.catch(() => undefined);
+      }
+      if (!current()) return;
+      if (result.kind === "error") {
+        setCommandError({ name: command.name, message: result.text || `/${command.name} 执行失败` });
+        return;
+      }
+      if (removeOpener && latestDraft.current.text === "/") changeText("");
+      setSheet((open) => open === "commands" ? null : open);
+      return result.text || `已执行 /${command.name}`;
+    } catch (error) {
+      if (!current()) return;
+      setCommandError({ name: command.name, message: failureLabel(error, "未能确认命令执行") });
+      if (error instanceof PlatformBusinessRpcError && ["operation/unknown", "transport/request-timeout", "authority/unavailable"].includes(error.code)) {
+        setUnconfirmedCommands((previous) => new Set([...previous, command.name]));
+      }
+    } finally {
+      if (current()) setCommandRunning(false);
+    }
+  });
   const openSessionDetails = () => {
     openSheet("session");
     if (state.chat !== null && state.caps.includes("session/projections")) {
@@ -379,6 +518,7 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
 
   const send = (mode: "queue" | "steer" = "queue") => run(async () => {
     if (!canSend) return;
+    setSheet(null);
     speechRef.current?.cancel();
     setSending(true);
     try {
@@ -461,13 +601,14 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
         }} />}
         {(state.caps.includes("session/goal/get") || state.caps.includes("session/activity")) && menu("目标与活动", "activity")}
         {queue && menu("发送队列", "queue", queueStripSummary(queue, 0, { online: true, supported: true }))}
-        {(state.caps.includes("command/list") || state.caps.includes("skill/list") || state.caps.includes("plugin/interactions/v1") ||
+        {!canWrite && canReadModel && <SheetRow title="模型与思考强度" onPress={openModel} trailing={<ChevronRightIcon />} />}
+        {(!canWrite && (canListCommands || canListSkills) || state.caps.includes("plugin/interactions/v1") ||
           accessAvailable || state.canFork || state.chat !== null) && menu("更多操作", "more")}
       </>;
       break;
     case "more":
       sheetBody = <>
-        {(state.caps.includes("command/list") || state.caps.includes("skill/list")) && menu("命令与技能", "commands")}
+        {!canWrite && (canListCommands || canListSkills) && <SheetRow title="命令与技能" onPress={() => openCommands()} trailing={<ChevronRightIcon />} />}
         {state.caps.includes("plugin/interactions/v1") && menu("插件交互", "plugins")}
         {(accessAvailable || state.canFork) && menu("访问与分叉", "access")}
         {state.chat !== null && button("导出会话", exportConversation)}
@@ -504,17 +645,10 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
         </View>)}
       </>;
       break;
-    case "commands":
+    case "send-options":
       sheetBody = <>
-        {state.caps.includes("command/list") && button("刷新命令", () => run(async () => { await business.listCommands(); return "命令已刷新"; }))}
-        {state.commands?.map((command) => <ActionButton key={command.name} label={`/${command.name}`} variant="secondary"
-          disabled={busy || !draftReady || command.attachments === true} onPress={() => {
-            const value = latestDraft.current.text;
-            closeSheet();
-            changeText(`${value}${value.trim() ? " " : ""}/${command.name} `);
-          }} />)}
-        {state.caps.includes("skill/list") && button("刷新技能", () => run(async () => { await business.listSkills(); return "技能已刷新"; }))}
-        {state.skills?.map((skill) => <Text key={skill.name} style={muted}>{`技能 · ${skill.name} · ${skill.description}`}</Text>)}
+        <SheetRow title="排队发送" note="当前回合结束后处理" onPress={() => send()} />
+        {activeTurn && state.following && <SheetRow title="现在介入" note="向正在运行的回合追加指示" onPress={() => send("steer")} />}
       </>;
       break;
     case "plugins":
@@ -670,11 +804,12 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
       </View>;
       break;
     case "attachments":
-      sheetBody = allowAttachments && !busy && <>
-        <SheetRow title="拍照" icon={<CameraIcon color={colors.text} />} onPress={() => addAttachments(pickFromCamera)} />
-        <SheetRow title="从相册选择" icon={<GalleryIcon color={colors.text} />} onPress={() => addAttachments(pickFromLibrary)} />
-        <SheetRow title="选择文件" icon={<FileIcon color={colors.text} />} onPress={() => addAttachments(pickFromFiles)} />
-      </>;
+      sheetBody = !allowAttachments ? <Text style={muted}>此电脑未开放附件</Text> : busy || !draftReady ?
+        <Text accessibilityLiveRegion="polite" style={muted}>{busy ? "正在处理当前操作…" : "正在恢复会话草稿…"}</Text> : <>
+          <SheetRow title="拍照" icon={<CameraIcon color={colors.text} />} onPress={() => addAttachments(pickFromCamera)} />
+          <SheetRow title="从相册选择" icon={<GalleryIcon color={colors.text} />} onPress={() => addAttachments(pickFromLibrary)} />
+          <SheetRow title="选择文件" icon={<FileIcon color={colors.text} />} onPress={() => addAttachments(pickFromFiles)} />
+        </>;
       break;
   }
 
@@ -698,8 +833,28 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
       <Text style={muted}>{pendingCount ? `待处理 · ${pendingCount}` : "回到最新"}</Text>
     </Pill>
   </View>;
-  const taskLabel = pendingCount ? `${pendingCount} 项待处理` : activeTurn ? state.following ? "运行中" : "上次运行中" : undefined;
-  const connectionLabel = !supportsFollow ? "历史记录" : state.following ? "实时更新" : initialLoading ? "正在接收更新…" : "更新已断开";
+  const avatarStatus = sessionAvatarFromChat({
+    connection: !supportsFollow ? "history" : state.following ? "live" : initialLoading || refreshing ? "connecting" : "disconnected",
+    chat: state.chat,
+    history: state.history,
+    recentTurn: state.recentTurns.find((event) => event.sessionId === sessionId),
+    running: activeTurn,
+    pendingApproval: approvalCount > 0,
+    pendingQuestion: questionCount > 0,
+  });
+  const taskLabel = avatarStatus === "approval" || avatarStatus === "question" ?
+    [approvalCount ? `${approvalCount} 项待审批` : "", questionCount ? `${questionCount} 项待回答` : ""].filter(Boolean).join(" · ") :
+    avatarStatus === "disconnected" && activeTurn ? "更新已断开 · 上次同步时仍在运行" : SESSION_AVATAR_LABELS[avatarStatus];
+  const currentModel = modelView?.settings.model;
+  const currentModelOption = modelView?.catalog?.models.find((model) => model.provider === currentModel?.provider && model.model === currentModel.model);
+  const showStop = activeTurn && state.caps.includes("session/stop");
+  const headerText = <>
+    <Text accessibilityRole="header" numberOfLines={1} style={text(metrics.font.header, { color: colors.text, weight: "600" })}>{title}</Text>
+    <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", flexWrap: "wrap", columnGap: metrics.space.xs }}>
+      <Text numberOfLines={1} style={[muted, { flexShrink: 1 }]}>{sessionContext}</Text>
+      <Text style={text(metrics.font.tiny, { color: avatarStatus === "approval" ? colors.warn : colors.textSecondary })}>{`· ${taskLabel}`}</Text>
+    </View>
+  </>;
 
   return <View style={{ flex: 1, paddingTop: TOP_INSET, backgroundColor: colors.bg }}>
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
@@ -707,21 +862,17 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
       <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); void flushDraft(); onBack(); }}>
         <ChevronLeftIcon size={18} color={colors.text} />
       </ComposerIconButton>
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text accessibilityRole="header" numberOfLines={1} style={text(metrics.font.header, { color: colors.text, weight: "600" })}>{title}</Text>
-        <Text numberOfLines={1} style={text(metrics.font.tiny, { color: colors.textSecondary })}>{sessionContext}</Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.xs }} accessibilityLiveRegion="polite">
-          <DotIcon color={state.following ? colors.online : colors.textTertiary} />
-          <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>{connectionLabel}</Text>
-          {taskLabel && <Text style={text(metrics.font.tiny, { color: pendingCount ? colors.warn : colors.textSecondary })}>· {taskLabel}</Text>}
-        </View>
-      </View>
-      <ComposerIconButton label={initialLoading ? "正在加载会话消息" : supportsFollow && !state.following ? "重新连接会话更新" : "刷新会话"}
-        onPress={refresh} disabled={busy || initialLoading} busy={initialLoading}>
-        <RefreshIcon color={colors.textSecondary} />
-      </ComposerIconButton>
+      <SessionAvatar status={avatarStatus} />
+      {pendingCount > 0 && state.following ? <Pressable accessibilityRole="button"
+        accessibilityLabel={`${title}，${sessionContext}，查看待处理事项，${taskLabel}`} onPress={jumpToLatest}
+        style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, paddingVertical: metrics.space.xs, justifyContent: "center", opacity: pressed ? 0.72 : 1 })}>
+        {headerText}
+      </Pressable> : <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs }}>{headerText}</View>}
+      {showStop && <ComposerIconButton label="停止当前会话运行" disabled={busy} onPress={stop}>
+        <StopIcon color={colors.textSecondary} />
+      </ComposerIconButton>}
       <ComposerIconButton label="会话详情" onPress={openSessionDetails}>
-        <InfoIcon size={19} color={colors.textSecondary} />
+        <Text style={text(metrics.font.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
     </View>
     <KeyboardViewport>
@@ -729,33 +880,42 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
         onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
         maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
         contentContainerStyle={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, gap: metrics.space.md }}
-        ListEmptyComponent={state.history === null || pendingHere.length === 0 ? <Text accessibilityLiveRegion="polite"
-          style={[muted, { textAlign: "center", paddingVertical: metrics.space.xl }]}>
-          {initialLoading ? "正在加载会话消息…" : state.historyStatus === "failed" ? "未能加载会话消息，可点击刷新重试" :
-            state.history === null ? "会话消息尚未加载，可点击刷新" : "这段历史没有可显示的消息"}
-        </Text> : undefined}
+        ListEmptyComponent={state.history === null || pendingHere.length === 0 ? <View style={{ alignItems: "center", paddingVertical: metrics.space.xl, gap: metrics.space.sm }}>
+          <Text accessibilityLiveRegion="polite" style={muted}>
+            {initialLoading ? "正在加载会话消息…" : state.historyStatus === "failed" ? "未能加载会话消息" :
+              state.history === null ? "会话消息尚未加载" : "这段历史没有可显示的消息"}
+          </Text>
+          {state.history === null && !initialLoading && button("重新加载会话", refresh)}
+        </View> : undefined}
         ListHeaderComponent={pendingHeader}
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
           variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : undefined}
         renderItem={({ item }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
           onOpenTool={openTool} onOpenReasoning={openReasoning} {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})} />} />
-      {canWrite ? <CodexComposer value={draft.text} onChange={(value) => { if (!action.current) changeText(value); }}
-        onSend={() => send()} onSteer={activeTurn && state.following ? () => send("steer") : undefined} showSendChoices={activeTurn}
-        onAttachments={allowAttachments ? () => openSheet("attachments") : undefined} onVoice={startVoice}
-        onStop={activeTurn && state.caps.includes("session/stop") ? stop : undefined}
+      {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText}
+        onSend={() => send()} onSendOptions={activeTurn && state.following ? () => openSheet("send-options") : undefined}
+        onAttachments={() => openSheet("attachments")} onCommands={() => openCommands()} onVoice={startVoice}
+        modelControl={{ label: currentModelOption?.label ?? currentModel?.model ?? "模型设置",
+          effort: currentModel && (currentModel.reasoningEffort !== undefined || currentModelOption?.reasoningEfforts?.length) ?
+            modelEffortLabel(currentModel.reasoningEffort) : undefined, onPress: openModel }}
         voiceLabel={voiceLabel} voiceBusy={voiceBusy} voiceDisabled={voiceDisabled}
         sendLabel={activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
         sending={sending} bottomInset={BOTTOM_INSET} accessory={<>
           {latestShortcut}
           {queueCount > 0 && button(`发送队列 · ${queueCount}`, () => openSheet("queue"))}
-          {allowAttachments && draft.attachments.length > 0 && <ScrollView keyboardShouldPersistTaps="handled"
-            style={{ maxHeight: 105 }} contentContainerStyle={{ gap: metrics.space.xs }}>
-            <AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy} onRemove={removeAttachment} />
-            {draft.attachments.filter((item) => uploads[item.localId]?.status === "failed").map((item) => <ActionButton
-              key={item.localId} label={`重试上传 ${item.name}`} variant="secondary" disabled={busy}
-              onPress={() => run(async () => await uploadDraft(item) ? "附件已上传" : "附件上传失败，可重试或移除")} />)}
-          </ScrollView>}
+          {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy}
+            onRemove={removeAttachment} onRetry={(item) => run(async () => await uploadDraft(item) ? "附件已上传" : "附件上传失败，可重试或移除")} />}
+          {draft.skill && <Pressable accessibilityRole="button" accessibilityLabel={`移除技能 ${draft.skill}`} disabled={busy}
+            onPress={() => changeDraft({ ...latestDraft.current, skill: undefined })}
+            style={{ minHeight: 44, alignSelf: "flex-start", maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
+              paddingHorizontal: metrics.space.md, borderRadius: metrics.radius.chip, backgroundColor: colors.bgPill }}>
+            <Text style={muted} numberOfLines={1}>{`技能 · ${draft.skill}`}</Text>
+            <CloseIcon color={colors.textSecondary} size={12} />
+          </Pressable>}
+          {draft.attachments.length > 0 && !allowAttachments && showNotice("此电脑未开放附件，请移除附件后发送", true)}
+          {draft.skill !== undefined && !canListSkills && showNotice("此电脑未开放技能，请移除技能后发送", true)}
+          {prompt.length > DRAFT_LIMIT && showNotice("消息与技能名称合计超出长度限制，请缩短草稿", true)}
           {!draftReady && showNotice("正在恢复会话草稿…")}
           {voiceBusy && showNotice(voice.phase === "listening" ? "正在聆听…" : voice.phase === "transcribing" ? "正在识别…" : "正在启动语音…")}
           {voice.error && showNotice(voice.error === "permission_denied" || voice.error === "permission_blocked" ?
@@ -765,10 +925,28 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
         </>} /> : <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: BOTTOM_INSET }}>
           {latestShortcut}
           {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
-          {activeTurn && state.caps.includes("session/stop") && button("停止当前会话运行", stop)}
         </View>}
     </KeyboardViewport>
-    {sheet !== null && <CodexSheet visible onClose={closeSheet} title={sheetTitles[sheet]} bottomInset={BOTTOM_INSET}
+    {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET}
+      models={modelView?.catalog?.models ?? []} {...(currentModel && { current: currentModel })}
+      loading={modelRead.loading ?? false} saving={modelSaving} {...(modelRead.error && { error: modelRead.error })}
+      {...(modelUnavailable && { unavailableReason: modelUnavailable })}
+      applyNote="应用后，宿主也会尝试将这组设置保存为此电脑新会话的默认值。"
+      onRetry={reloadModel} onApply={applyModel} />}
+    {sheet === "commands" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET}
+      initialTab={canListCommands || !canListSkills ? "commands" : "skills"}
+      {...(state.commands && { commands: state.commands })} {...(state.skills && { skills: state.skills })}
+      commandsLoading={commandRead.loading ?? false} skillsLoading={skillRead.loading ?? false}
+      {...(commandRead.error && { commandsError: commandRead.error })} {...(skillRead.error && { skillsError: skillRead.error })}
+      {...(!canListCommands && { commandsUnavailableReason: "此电脑未提供命令目录" })}
+      {...(!canListSkills && { skillsUnavailableReason: "此电脑未提供技能目录" })}
+      {...(commandUnavailable && { commandExecutionUnavailableReason: commandUnavailable })}
+      {...((!canWrite || !draftReady) && { skillInsertionUnavailableReason: "当前会话暂时无法编辑草稿" })}
+      commandUnavailableReason={(item) => unconfirmedCommands.has(item.name) ? "执行结果待确认，请查看会话中的命令记录" : undefined}
+      executing={commandRunning} {...(commandError && { executionError: commandError })}
+      onRetryCommands={() => reloadCatalog("commands")} onRetrySkills={() => reloadCatalog("skills")}
+      onExecute={executeCommand} onInsertSkill={insertSkill} />}
+    {sheet !== null && sheet !== "model" && sheet !== "commands" && <CodexSheet visible onClose={closeSheet} title={sheetTitles[sheet]} bottomInset={BOTTOM_INSET}
       avoidKeyboard={sheet === "access" || sheet === "activity" || sheet === "queue"}
       scroll={sheet !== "preview" || state.fileBytes?.mode === "download" || state.fileBytes == null}>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>

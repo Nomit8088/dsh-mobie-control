@@ -5,6 +5,12 @@ export interface CommandCatalogContext {
 export interface CommandCatalogController {
     resolveAgent?(sessionId: string): Promise<unknown>;
 }
+interface CommandExecutionOptions {
+    authorize?: (() => void) | undefined;
+    onDispatch?: (() => void) | undefined;
+    requestScope?: string;
+    unknownOnError?: boolean;
+}
 export declare class CommandCatalogService {
     private readonly settled;
     private readonly flights;
@@ -26,7 +32,7 @@ export declare class CommandCatalogService {
         skills: HostSkillSummary[];
         truncated?: boolean;
     }>;
-    execute(args: unknown): Promise<CommandExecuteValue>;
+    execute(args: unknown, options?: CommandExecutionOptions): Promise<CommandExecuteValue>;
     private run;
     private once;
     private commandSummary;
@@ -37,3 +43,4 @@ export declare class CommandCatalogService {
     private skills;
     private optional;
 }
+export {};

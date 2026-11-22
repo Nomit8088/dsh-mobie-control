@@ -4,6 +4,7 @@ import {
   b64urlEncode,
   base64Decode,
   base64Encode,
+  CAP_ATTACHMENT,
   CAP_PLATFORM_SESSION_ACCESS,
   CAP_WORKSPACE_LIST,
   DEFAULT_LIMITS,
@@ -20,6 +21,10 @@ import {
   toHex,
   utf8,
   type AccountContextV2,
+  type CommandExecuteValue,
+  type ControlCatalog,
+  type ModelSelection,
+  type SessionControlSettings,
   type DeliverableTarget,
   type FileListItem,
   type FileResourceStatValue,
@@ -47,7 +52,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { runAttachmentUpload } from "../attachments/upload.ts";
 import type { AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
-import { draftKey, encodeDraft, parseDraft, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
+import { draftKey, encodeDraft, isDraftSkillName, parseDraft, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
 import { createChatReducer } from "../chat/index.ts";
 import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
 import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
@@ -280,6 +285,29 @@ function parseNamedRows<Key extends "commands" | "skills">(value: unknown, key: 
     return named !== undefined && typeof named.name === "string" && typeof named.description === "string";
   })) throw badFrame();
   return items as Key extends "commands" ? HostCommandSummary[] : HostSkillSummary[];
+}
+
+function isModelSelection(value: unknown): value is ModelSelection {
+  const row = businessRecord(value);
+  return typeof row?.provider === "string" && row.provider.length > 0 && typeof row.model === "string" && row.model.length > 0
+    && (row.reasoningEffort === undefined || typeof row.reasoningEffort === "string");
+}
+
+function parseControlCatalog(value: unknown): ControlCatalog {
+  const row = businessRecord(value);
+  if (!row || !Array.isArray(row.models) || !row.models.every((item) => {
+    const option = businessRecord(item);
+    return option !== undefined && isModelSelection(option) && typeof option.id === "string" && typeof option.label === "string"
+      && (option.reasoningEfforts === undefined || Array.isArray(option.reasoningEfforts) && option.reasoningEfforts.every((effort) => typeof effort === "string"));
+  }) || typeof row.canSelectModel !== "boolean") throw badFrame();
+  return row as unknown as ControlCatalog;
+}
+
+function parseSessionControl(value: unknown, sessionId: string): SessionControlSettings {
+  const row = businessRecord(value);
+  if (!row || row.sessionId !== sessionId || typeof row.blank !== "boolean" || typeof row.running !== "boolean"
+    || (row.model !== undefined && !isModelSelection(row.model))) throw badFrame();
+  return row as unknown as SessionControlSettings;
 }
 
 function scheduleCas(entry: ScheduleCatalogEntry) {
@@ -1278,7 +1306,7 @@ export class PlatformBusinessStore {
 
   /** Persist the open composer, or flush a closing composer from the same connection. */
   async saveDraft(sessionId: string, text: string, attachments: readonly DraftAttachment[] = [],
-    owner?: NonNullable<PlatformBusinessState["active"]>): Promise<void> {
+    owner?: NonNullable<PlatformBusinessState["active"]>, skill?: string): Promise<void> {
     const store = this.options.settings;
     const active = this.active;
     if (!store || !active || !this.hasSession(active, sessionId)) return;
@@ -1289,10 +1317,10 @@ export class PlatformBusinessStore {
       if ((item.kind !== "image" && item.kind !== "file") || item.attachmentId.length === 0 || item.attachmentId.length > 200) throw unavailable();
       kept.push({ attachmentId: item.attachmentId, kind: item.kind, ...(item.name ? { name: item.name } : {}) });
     }
-    if (kept.length > 8 || text.length > 4000) throw unavailable();
+    if (kept.length > 8 || text.length > 4000 || (skill !== undefined && !isDraftSkillName(skill))) throw unavailable();
     const key = draftKey(platformScopeKey(active.identity), sessionId);
-    if (text.length === 0 && kept.length === 0) await store.delete(key);
-    else await store.set(key, encodeDraft({ text, attachments: kept }));
+    if (text.length === 0 && kept.length === 0 && skill === undefined) await store.delete(key);
+    else await store.set(key, encodeDraft({ text, attachments: kept, ...(skill === undefined ? {} : { skill }) }));
   }
 
   async loadDraft(sessionId = this.state.sessionId): Promise<PersistedDraft | null> {
@@ -1436,7 +1464,7 @@ export class PlatformBusinessStore {
   async uploadAttachment(draft: DraftAttachment, bytes: Uint8Array, onProgress?: (state: AttachmentUploadState) => void): Promise<UploadedAttachment> {
     const active = this.requireSessionRead();
     const { sessionId } = this.state;
-    if (sessionId === null || !this.state.caps.includes("attachment/begin")) throw denied();
+    if (sessionId === null || !this.state.caps.includes(CAP_ATTACHMENT)) throw denied();
     const controller = new AbortController();
     this.attachmentStops.set(draft.localId, controller);
     const guard = this.selection(active, sessionId);
@@ -1465,7 +1493,7 @@ export class PlatformBusinessStore {
     this.attachmentStops.get(uploadId)?.abort();
     const active = this.active;
     const { sessionId } = this.state;
-    if (active === null || sessionId === null || !active.isCurrent() || !this.state.caps.includes("attachment/abort")) return;
+    if (active === null || sessionId === null || !active.isCurrent() || !this.state.caps.includes(CAP_ATTACHMENT)) return;
     await active.rpc.request("attachment/abort", { uploadId }).catch(() => undefined);
   }
 
@@ -1582,6 +1610,48 @@ export class PlatformBusinessStore {
     const result = await guard.settle(active.rpc.request("session/job/kill", { sessionId, jobId, operationId }, guard.request), true);
     guard.check();
     if (businessRecord(result)?.jobId !== jobId) throw badFrame();
+  }
+
+  async loadSessionModel(): Promise<{ catalog: ControlCatalog | null; settings: SessionControlSettings }> {
+    const active = this.requireSessionRead();
+    const { sessionId, caps } = this.state;
+    if (sessionId === null || !caps.includes("session/settings/get")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const [settings, catalog] = await Promise.all([
+      guard.settle(active.rpc.request("session/settings/get", { sessionId }, guard.request), true),
+      caps.includes("control/catalog") ? active.rpc.request("control/catalog", {}, guard.request) : null,
+    ]);
+    guard.check();
+    return { settings: parseSessionControl(settings, sessionId), catalog: catalog === null ? null : parseControlCatalog(catalog) };
+  }
+
+  async updateSessionModel(model: ModelSelection): Promise<SessionControlSettings> {
+    const active = this.requireSessionRead();
+    const { sessionId, caps } = this.state;
+    if (sessionId === null || !caps.includes("session/settings/update")) throw denied();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/settings/update", { sessionId, operationId, model }, guard.request), true);
+    guard.check();
+    return parseSessionControl(result, sessionId);
+  }
+
+  async executeCommand(name: string, args?: string): Promise<CommandExecuteValue> {
+    const active = this.requireSessionRead();
+    const { sessionId, caps, commands } = this.state;
+    if (sessionId === null || !caps.includes("command/execute")) throw denied();
+    const command = commands?.find((item) => item.name === name);
+    if (command === undefined || command.attachments === true) throw denied();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("command/execute", {
+      sessionId, operationId, requestId: operationId.slice(4), name, ...(args?.trim() ? { args: args.trim() } : {}),
+    }, guard.request), true);
+    guard.check();
+    if ((result?.kind !== "success" && result?.kind !== "error") || (result.text !== undefined && typeof result.text !== "string")) throw badFrame();
+    return result;
   }
 
   async listCommands(): Promise<readonly HostCommandSummary[]> {

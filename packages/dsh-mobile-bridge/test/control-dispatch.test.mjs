@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { BridgeError } from '@dsh-mobile/protocol';
 import { Bridge } from '../src/bridge.ts';
+import { CommandCatalogService } from '../src/command-catalog.ts';
 
-function fixture({ revoked = false } = {}) {
+function fixture({ revoked = false, exclusive = false, resolveAgent } = {}) {
   const calls = [];
   const bridge = new Bridge({ get: () => undefined }, { dataDir: '.tmp/unused-control-dispatch' });
   const now = Date.now();
@@ -21,9 +23,31 @@ function fixture({ revoked = false } = {}) {
     available: true, settingsAvailable: true,
     catalog: async () => ({ models: [], presets: [], permissions: [], canSelectModel: false, canSelectPreset: false, canSelectPermission: false, canManageWorkspaces: false }),
     get: async ({ sessionId }) => ({ sessionId, blank: true, running: false }),
-    update: async (args) => { calls.push(['update', args]); return { ...args, blank: true, running: false }; },
+    update: async (args, authorize) => { authorize?.(); calls.push(['update', args]); return { ...args, blank: true, running: false }; },
   };
   const connection = { bindingId: 'b1', deviceId: 'd1', authEpoch: 1, close: () => undefined };
+  let authorizeCurrent = true;
+  if (exclusive) {
+    const command = { name: 'compact' };
+    const commands = { list: () => [command], find: (_agent, name) => name === command.name ? command : undefined,
+      async execute(_agent, line) {
+        calls.push(['command', line]);
+        throw new Error('fixture lost command receipt');
+      },
+    };
+    bridge.commandCatalog = new CommandCatalogService({ get: (name) => name === 'commands' ? commands : undefined }, {
+      resolveAgent: async () => {
+        await resolveAgent?.(() => { authorizeCurrent = false; });
+        return { agent: { session: {}, status: 'idle' } };
+      },
+    });
+    bridge.store = { current: { devices: {}, bindings: {} } };
+    bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: authorizeCurrent }) } };
+    Object.assign(connection, { platformMode: true, platformPrincipal: { accountId: 'owner' }, platformAuthorization: { mode: 'exclusive' },
+      negotiatedCapabilities: bridge.platformCapabilities(false), capturePublicationGuard: () => () => {
+        if (!authorizeCurrent) throw new BridgeError('auth/binding-revoked');
+      } });
+  }
   const rpc = (method, args) => bridge.handleRequest(connection, { t: 'req', id: 'r1', method, args });
   return { bridge, calls, rpc };
 }
@@ -37,6 +61,28 @@ test('authorized workspace and settings verbs are dispatched to the validated ad
   assert.equal(response.ok, true);
   assert.deepEqual(calls.map((call) => call[0]), ['create', 'rename', 'remove', 'update']);
   assert.equal((await rpc('control/catalog', {})).value.canManageWorkspaces, true);
+});
+
+test('managed exclusive controls accept normal host arguments with optional operation IDs', async () => {
+  const { rpc, calls } = fixture({ exclusive: true });
+  const operationId = `bop_${Buffer.alloc(16, 1).toString('base64url')}`;
+  const model = { provider: 'p', model: 'm', reasoningEffort: 'high' };
+  assert.deepEqual((await rpc('session/settings/update', { sessionId: 's1', model, operationId })).value.model, model);
+  assert.deepEqual(calls[0], ['update', { sessionId: 's1', model }]);
+  const command = { sessionId: 's1', name: 'compact', requestId: 'request1', operationId };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await rpc('command/execute', command);
+    assert.equal(response.error.code, 'operation/unknown');
+    assert.equal(response.error.details.operationId, operationId);
+  }
+  assert.deepEqual(calls.slice(1), [['command', '/compact']]);
+});
+
+test('managed commands recheck authorization after awaiting the host agent and before dispatch', async () => {
+  const { rpc, calls } = fixture({ exclusive: true, resolveAgent: (revoke) => revoke() });
+  const response = await rpc('command/execute', { sessionId: 's1', name: 'compact', requestId: 'request1' });
+  assert.equal(response.error.code, 'auth/binding-revoked');
+  assert.deepEqual(calls, []);
 });
 
 test('every new write rechecks binding revocation before any host call', async () => {

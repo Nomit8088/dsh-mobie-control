@@ -155,7 +155,7 @@ export interface ChatViewState {
   /** Snapshot cursor of the current subscription. */
   cursor: number;
   /** Most recent durable turn boundary observed in the loaded transcript. */
-  turnBoundary?: { seq: number; running: boolean };
+  turnBoundary?: { seq: number; running: boolean; reason?: unknown };
   hasMore: boolean;
   loadingHistory: boolean;
   streaming?: StreamingRow;

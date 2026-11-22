@@ -766,7 +766,8 @@ class ChatReducerImpl implements ChatReducer {
       }
       case "turn/end": {
         if (seq > (this.state.turnBoundary?.seq ?? -1)) {
-          this.state = { ...this.state, turnBoundary: { seq, running: false } };
+          const reason = asRecord(event.data)?.reason;
+          this.state = { ...this.state, turnBoundary: { seq, running: false, ...(reason === undefined ? {} : { reason }) } };
         }
         this.handleTurnEnd(event, seq, time);
         return;

@@ -6,7 +6,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
+import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
@@ -354,7 +354,7 @@ const PLATFORM_SESSION_METHODS = new Set([
     "session/attachment", "session/activity", "session/activity/history", "session/job/output", "session/job/kill",
     "session/send", "session/stop", "session/queue/update", "session/rename", "session/goal/get", "session/goal/update",
     "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder",
-    "session/settings/get", "session/settings/update", "command/list", "skill/list",
+    "session/settings/get", "session/settings/update", "command/list", "command/execute", "skill/list",
     "schedule/get", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run",
     "plugin/interactions/list", "plugin/interactions/invoke", "plugin/interactions/cancel",
     "file/list", "file/stat", "file/read", "file/read/abort", "file/preview/stat", "file/preview/read", "file/preview/abort",
@@ -1123,6 +1123,9 @@ export class Bridge {
             const shared = connection.platformMode && connection.platformAuthorization?.mode === "shared";
             if (shared && !PLATFORM_SHARED_METHODS.has(frame.method))
                 throw new BridgeError("protocol/unknown-method");
+            if (connection.platformMode && ["control/catalog", "session/settings/get", "session/settings/update", "command/list", "command/execute", "skill/list"].includes(frame.method)
+                && !connection.negotiatedCapabilities.includes(frame.method))
+                throw new BridgeError("protocol/unsupported-capability");
             const guard = connection.platformMode ? connection.capturePublicationGuard() : undefined;
             let objectGuard = guard;
             const captureSession = (sessionId) => {
@@ -1157,18 +1160,24 @@ export class Bridge {
             if (organization)
                 this.responseFences.set(frame, organization.authorize);
             const attachmentFences = new Map();
-            const attachmentScope = () => ({ ...this.connectionScope(connection),
-                ...(shared ? { accountId: connection.platformPrincipal.accountId,
-                    authorize: (sessionId) => {
-                        let fence = attachmentFences.get(sessionId);
-                        if (!fence) {
-                            fence = captureSession(sessionId);
-                            if (fence)
-                                attachmentFences.set(sessionId, fence);
-                        }
-                        fence?.();
-                    } } : {}),
-            });
+            const attachmentScope = () => {
+                if (connection.platformMode && (!connection.negotiatedCapabilities.includes(CAP_ATTACHMENT) || this.attachments?.available !== true)) {
+                    throw new BridgeError("attachment/unavailable");
+                }
+                return { ...this.connectionScope(connection),
+                    ...(shared ? { accountId: connection.platformPrincipal.accountId,
+                        authorize: (sessionId) => {
+                            guard?.();
+                            let fence = attachmentFences.get(sessionId);
+                            if (!fence) {
+                                fence = captureSession(sessionId);
+                                if (fence)
+                                    attachmentFences.set(sessionId, fence);
+                            }
+                            fence?.();
+                        } } : guard ? { authorize: guard } : {}),
+                };
+            };
             const fileScope = () => ({ ...this.connectionScope(connection),
                 ...(objectGuard ? { authorize: objectGuard } : {}),
             });
@@ -1256,11 +1265,32 @@ export class Bridge {
                 case "skill/list":
                     return makeResOk(id, await this.requireCommandCatalog().listSkills(await this.skillListRequest(args)));
                 case "command/execute":
-                    return makeResOk(id, await this.requireCommandCatalog().execute(args));
+                case "session/settings/update": {
+                    if (effectiveRole !== "operator")
+                        throw new BridgeError("auth/role-forbidden");
+                    const { operationId, ...parameters } = args;
+                    if (connection.platformMode && operationId !== undefined && !isPlatformBusinessOperationId(operationId))
+                        throw new BridgeError("request/invalid");
+                    let settingsDispatched = false;
+                    try {
+                        if (frame.method === "command/execute") {
+                            return makeResOk(id, await this.requireCommandCatalog().execute(parameters, {
+                                authorize: guard, unknownOnError: connection.platformMode,
+                                ...(connection.platformPrincipal ? { requestScope: connection.platformPrincipal.accountId } : {}),
+                            }));
+                        }
+                        const patch = parseSettingsPatch(connection.platformMode ? parameters : args);
+                        return makeResOk(id, await this.requireControls().update(patch, guard, () => { settingsDispatched = true; }));
+                    }
+                    catch (error) {
+                        if (connection.platformMode && (settingsDispatched || error instanceof BridgeError && error.code === "operation/unknown")) {
+                            throw new BridgeError("operation/unknown", undefined, operationId === undefined ? undefined : { operationId });
+                        }
+                        throw error;
+                    }
+                }
                 case "session/settings/get":
                     return makeResOk(id, await this.requireControls().get({ sessionId: requireString(args, "sessionId") }));
-                case "session/settings/update":
-                    return makeResOk(id, await this.requireControls().update(parseSettingsPatch(args), shared ? objectGuard : undefined));
                 case "session/list/page": {
                     const archived = parseArchivedFilter(args);
                     return makeResOk(id, await this.requireSessions().listPage({
@@ -1361,7 +1391,8 @@ export class Bridge {
                     // Attachments are resolved *before* the idempotency table in
                     // SessionService.prompt: the raw content (ids only) is what makes a
                     // retry hash identical, while DSH receives the resolved bytes/receipt.
-                    const content = this.resolveSendContent(send, this.connectionScope(connection));
+                    const scope = send.content.some((part) => part.type !== "text") ? attachmentScope() : this.connectionScope(connection);
+                    const content = this.resolveSendContent(send, scope);
                     return makeResOk(id, await this.requireSessions().prompt({
                         sessionId: send.sessionId,
                         requestId: send.requestId,
@@ -1369,7 +1400,7 @@ export class Bridge {
                         content,
                         contentHashMaterial: send.content,
                         ...(send.clientTimeZone === undefined ? {} : { clientTimeZone: send.clientTimeZone }),
-                    }));
+                    }, guard));
                 }
                 case "session/stop":
                     return makeResOk(id, await this.requireSessions().cancel({ sessionId: requireString(args, "sessionId") }));
@@ -1609,7 +1640,7 @@ export class Bridge {
     platformCapabilities(shared) {
         const base = this.capabilities();
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
-            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, "attachment",
+            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
             ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
         return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...allowed])]
             .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
@@ -1673,6 +1704,47 @@ export class Bridge {
                     captureSession(result.sessionId)?.();
                 return makeResOk(id, result);
             }
+            case "session/settings/update":
+            case "command/execute": {
+                const original = operationId();
+                const { operationId: _operationId, ...parameters } = args;
+                const sessionId = requireString(parameters, "sessionId");
+                const fence = this.responseFences.get(frame);
+                const authorize = () => {
+                    fence?.();
+                    if (service.getAccess(actor, sessionId).ownerAccountId !== actor.principal.accountId)
+                        throw new BridgeError("permission/denied");
+                };
+                authorize();
+                const patch = method === "session/settings/update" ? parseSettingsPatch(parameters) : undefined;
+                let dispatched = false;
+                let value;
+                const onDispatch = () => { dispatched = true; };
+                const result = await service.run(actor, { operationId: original, action: method, sessionId, input: patch ?? parameters }, async (request) => {
+                    if (method === "session/settings/update") {
+                        value = await this.requireControls().update(request, authorize, onDispatch);
+                    }
+                    else {
+                        const execution = await this.requireCommandCatalog().execute(request, {
+                            authorize, onDispatch, unknownOnError: true, requestScope: actor.principal.accountId,
+                        });
+                        value = execution;
+                        if (execution.kind === "error")
+                            throw new BridgeError("command/failed");
+                    }
+                }, {
+                    error: (error) => error instanceof BridgeError && (value !== undefined || !dispatched && error.code !== "operation/unknown") ? error.code : null,
+                });
+                authorize();
+                if (result.status === "failed" && value !== undefined)
+                    return makeResOk(id, value);
+                committed(result);
+                if (value !== undefined)
+                    return makeResOk(id, value);
+                // A committed replay confirms the write without re-running it. Settings
+                // are read back live and command output is available from host history.
+                return makeResOk(id, patch !== undefined ? await this.requireControls().get({ sessionId }) : { kind: "success", duplicate: true });
+            }
             case "session/create": {
                 const cwd = optionalString(args, "cwd");
                 const agentPreset = optionalString(args, "agentPreset");
@@ -1709,6 +1781,8 @@ export class Bridge {
                 const hostRequestId = platformSessionHostRequestId(actor.principal, original);
                 const result = await service.run(actor, { operationId: original, action: "session.send", sessionId: send.sessionId, input: send }, async (request) => {
                     authorize?.();
+                    if (request.content.some((part) => part.type !== "text") && !connection.negotiatedCapabilities.includes(CAP_ATTACHMENT))
+                        throw new BridgeError("attachment/unavailable");
                     const scope = { ...this.connectionScope(connection), accountId: actor.principal.accountId, ...(authorize && { authorize }) };
                     const receipt = await this.requireSessions().prompt({ ...request, requestId: hostRequestId,
                         content: this.resolveSendContent(request, scope), contentHashMaterial: request.content }, authorize);
@@ -1819,7 +1893,7 @@ export class Bridge {
                 continue;
             if (cap === CAP_SESSION_ATTACHMENT && !this.sessionAttachments.available)
                 continue;
-            if (cap === "attachment" && this.attachments?.available !== true)
+            if (cap === CAP_ATTACHMENT && this.attachments?.available !== true)
                 continue;
             if (cap === CAP_FILE && this.files?.available !== true)
                 continue;

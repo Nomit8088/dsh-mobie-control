@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { platformShareTargetBytes, platformSigningBytes } from '@dsh-mobile/protocol';
 import { Bridge } from '../src/bridge.ts';
+import { CommandCatalogService } from '../src/command-catalog.ts';
+import { ControlSettingsService } from '../src/control-settings.ts';
 import { FileService } from '../src/files.ts';
 import { PendingManager } from '../src/pending.ts';
 import { AuthorityStore } from '../src/platform-authority.ts';
@@ -86,13 +88,34 @@ function fixture(t, options = {}) {
   };
   const reads = [];
   const prompts = [];
+  const commandCalls = [];
+  const settingsCalls = [];
+  const choices = new Map();
+  const route = { provider: 'p', model: 'm' };
+  const command = { name: 'compact', description: 'Summarize the session', input: { hint: 'Instructions' } };
+  const commands = {
+    list: () => [command], find: (_agent, name) => name === command.name ? command : undefined,
+    async execute(agent, line) {
+      commandCalls.push({ sessionId: agent.session.id, line });
+      options.onHostCommand?.();
+      if (line.endsWith('uncertain')) throw new Error('lost host result');
+      return { commandId: 'cmd-fixture', result: { kind: line.endsWith('rejected') ? 'error' : 'success', text: 'Host result' } };
+    },
+  };
   const controller = {
     prompt: async (request) => { prompts.push(request); return { accepted: true }; },
     list: async () => ({ items: hostRows }),
     search: async () => ({ items: hostRows, hasMore: true }),
     create: async () => createOnHost('session.create', 'created', null),
     fork: async ({ sessionId }) => createOnHost('session.fork', 'forked', sessionId),
-    projections: async () => ({ kind: 'sequenced', asOfSeq: 1, values: {} }),
+    resolveAgent: async (sessionId) => ({ agent: { status: 'idle', session: { id: sessionId } } }),
+    modelCatalog: async () => ({ groups: [{ id: 'p', models: [{ id: 'm', reasoning: { efforts: [{ id: 'high' }] } }] }] }),
+    selectModel: async ({ sessionId, ...selection }) => {
+      settingsCalls.push({ sessionId, ...selection });
+      if (!options.staleSettings) choices.set(sessionId, selection);
+      return { selected: selection };
+    },
+    projections: async ({ sessionId }) => ({ kind: 'sequenced', asOfSeq: 1, values: { sessionListMetadata: { blank: false }, modelSelection: { next: choices.get(sessionId) ?? route } } }),
     page: async (request) => {
       reads.push(request);
       if (request.address?.kind === 'subagent') await options.onChildRead?.();
@@ -100,8 +123,13 @@ function fixture(t, options = {}) {
     },
   };
   const subagents = { listDescendants: async () => [{ kind: 'child', id: 'child', parentId: 'parent', depth: 1, mode: 'continuable' }] };
-  const bridge = new Bridge({ sessionController: controller, get: (name) => name === 'subagents' ? subagents : undefined }, { dataDir: dir });
+  const skills = { list: async () => [{ name: 'review', description: 'Review changes', invocation: { userInvocable: true } }] };
+  const services = { subagents, commands, skills };
+  const ctx = { sessionController: controller, get: (name) => services[name] };
+  const bridge = new Bridge(ctx, { dataDir: dir });
   bridge.store = { current: { devices: {}, bindings: {} } };
+  bridge.controls = new ControlSettingsService(ctx, controller);
+  bridge.commandCatalog = new CommandCatalogService(ctx, controller);
   bridge.sessions = new SessionService(controller, { scopedSearch: {
     searchSessions: async ({ sessionFilters: [{ values }] }) => ({ items: values.map(id => ({ header: { id } })) }),
   } });
@@ -143,7 +171,8 @@ function fixture(t, options = {}) {
   const admission = { recheckConnection: ({ principal }) => ({ admit: authority.current.policy.members.some(
     ({ accountId, status }) => accountId === principal.accountId && status === 'enabled'), code: 'permission/denied' }) };
   bridge.platformPlane = { admission, sessions };
-  const transport = new MobileTransport({ platformTransport: { admission, createSession: () => undefined } }, {
+  const transport = new MobileTransport({ platformTransport: { admission, createSession: () => undefined,
+    capabilities: ({ mode }) => bridge.platformCapabilities(mode === 'shared') } }, {
     onRequest: async (connection, frame) => {
       const response = await bridge.handleRequest(connection, frame);
       await options.beforePublication?.(frame, response);
@@ -201,7 +230,7 @@ function fixture(t, options = {}) {
     member.membershipEpoch += 1;
     draft.policy.policyRevision = ++draft.policyRevision;
   });
-  return { rpc, pending, effects, reads, fileReads, prompts, connections, setSharedWith, disableMember, authority };
+  return { rpc, pending, effects, reads, fileReads, prompts, commandCalls, settingsCalls, connections, setSharedWith, disableMember, authority };
 }
 
 const listIds = (response) => {
@@ -268,6 +297,74 @@ test('shared prompts with the same original ID dispatch once per actor', async (
     assert.equal(record.requestId, result.value.requestId);
   }
   assert.equal(prompts.length, 2);
+});
+
+test('shared controls read visible sessions and durably deduplicate only owner writes', async (t) => {
+  const { rpc, commandCalls, settingsCalls } = fixture(t);
+  const settingsArgs = { sessionId: 'parent', model: { provider: 'p', model: 'm', reasoningEffort: 'high' }, operationId: operationId(60) };
+  const commandArgs = { sessionId: 'parent', requestId: 'request-compact', name: 'compact', operationId: operationId(61) };
+  const info = await rpc('B', 'host/info');
+  for (const cap of ['control/catalog', 'session/settings/get', 'session/settings/update', 'command/list', 'command/execute', 'skill/list']) {
+    assert.ok(info.value.caps.includes(cap));
+  }
+  assert.equal((await rpc('B', 'control/catalog')).value.canSelectModel, true);
+  assert.equal((await rpc('B', 'session/settings/get', { sessionId: 'parent' })).value.model.model, 'm');
+  assert.equal((await rpc('B', 'command/list', { sessionId: 'parent' })).value.commands[0].name, 'compact');
+  assert.equal((await rpc('B', 'skill/list', { sessionId: 'parent' })).value.skills[0].name, 'review');
+  errorCode(await rpc('C', 'session/settings/update', settingsArgs), 'session/not-found');
+  errorCode(await rpc('B', 'session/settings/update', settingsArgs), 'permission/denied');
+  errorCode(await rpc('B', 'command/execute', commandArgs), 'permission/denied');
+  errorCode(await rpc('A', 'command/execute', { ...commandArgs, operationId: undefined }), 'request/invalid');
+  assert.deepEqual(settingsCalls, []);
+  assert.deepEqual(commandCalls, []);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await rpc('A', 'session/settings/update', settingsArgs);
+    assert.deepEqual(response.value.model, settingsArgs.model);
+  }
+  assert.equal(settingsCalls.length, 1);
+  assert.equal((await rpc('A', 'session/operation/get', { operationId: settingsArgs.operationId })).value.status, 'committed');
+  assert.deepEqual((await rpc('A', 'command/execute', commandArgs)).value, { kind: 'success', text: 'Host result', commandId: 'cmd-fixture' });
+  assert.deepEqual((await rpc('A', 'command/execute', commandArgs)).value, { kind: 'success', duplicate: true });
+  errorCode(await rpc('A', 'command/execute', { ...commandArgs, args: 'different' }), 'operation/conflict');
+  assert.equal(commandCalls.length, 1);
+});
+
+test('shared controls preserve failed and unknown originals without dispatching them again', async (t) => {
+  const { rpc, commandCalls, settingsCalls } = fixture(t, { staleSettings: true });
+  const settingsArgs = { sessionId: 'parent', model: { provider: 'p', model: 'm', reasoningEffort: 'high' }, operationId: operationId(62) };
+  const commandArgs = { sessionId: 'parent', requestId: 'request-uncertain', name: 'compact', args: 'uncertain', operationId: operationId(63) };
+  for (const [method, args] of [['session/settings/update', settingsArgs], ['command/execute', commandArgs]]) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await rpc('A', method, args);
+      errorCode(response, 'operation/unknown');
+      assert.equal(response.error.details.operationId, args.operationId);
+    }
+    assert.equal((await rpc('A', 'session/operation/get', { operationId: args.operationId })).value.status, 'unknown');
+  }
+  const failed = { ...commandArgs, requestId: 'request-rejected', args: 'rejected', operationId: operationId(64) };
+  assert.equal((await rpc('A', 'command/execute', failed)).value.kind, 'error');
+  assert.equal((await rpc('A', 'session/operation/get', { operationId: failed.operationId })).value.status, 'failed');
+  errorCode(await rpc('A', 'command/execute', failed), 'command/failed');
+  assert.equal(settingsCalls.length, 1);
+  assert.equal(commandCalls.length, 2);
+});
+
+test('shared command commit interruption fences publication and recovers the original intent without replay', async (t) => {
+  let interrupt = false;
+  const { rpc, commandCalls, authority } = fixture(t, {
+    onHostCommand: () => { interrupt = true; },
+    authorityFault: { beforeRename() { if (interrupt) throw new Error('fixture interruption recording the host return'); } },
+  });
+  const args = { sessionId: 'parent', requestId: 'request-interrupted', name: 'compact', operationId: operationId(65) };
+  errorCode(await rpc('A', 'command/execute', args), 'session/not-found');
+  interrupt = false;
+  authority.load();
+  assert.equal((await rpc('A', 'session/operation/get', { operationId: args.operationId })).value.status, 'unknown');
+  const duplicate = await rpc('A', 'command/execute', args);
+  errorCode(duplicate, 'operation/unknown');
+  assert.equal(duplicate.error.details.operationId, args.operationId);
+  assert.equal(commandCalls.length, 1);
 });
 
 test('pending dispatcher binds one host effect and later durable evidence to the original operation', async (t) => {

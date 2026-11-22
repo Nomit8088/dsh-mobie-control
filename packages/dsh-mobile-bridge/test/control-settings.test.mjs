@@ -151,6 +151,17 @@ test('update uses flat model API and canonical permission command, with fresh re
   assert.equal(result.permission, 'danger-full-access');
 });
 
+test('model update needs matching session projection readback, even if the host returns a selection', async () => {
+  const { service, controller, values, agent } = fixture();
+  const model = { provider: 'p', model: 'm', reasoningEffort: 'high' };
+  controller.selectModel = async () => ({ selected: model });
+  await assert.rejects(() => service.update({ sessionId: 's1', model }), { code: 'operation/unknown' });
+  assert.equal((await service.get({ sessionId: 's1' })).model.reasoningEffort, 'low');
+  delete values.modelSelection;
+  agent.options = model;
+  await assert.rejects(() => service.update({ sessionId: 's1', model }), { code: 'operation/unknown' });
+});
+
 test('model mutation strips extra wire fields and cannot overwrite canonical session identity', async () => {
   const { service, calls } = fixture();
   await service.update({ sessionId: 's1', model: { provider: 'p', model: 'm', sessionId: 'foreign', apiKey: 'SECRET' } });

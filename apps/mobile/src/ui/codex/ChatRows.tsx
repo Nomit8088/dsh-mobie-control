@@ -2,6 +2,7 @@ import { Pressable, Text, View } from "react-native";
 
 import { messageDate, type TranscriptRow } from "../../chat/transcript.ts";
 import type { ChatItem, ChatToolItem } from "../../contracts/chat.ts";
+import { SessionAvatar } from "../brand/SessionAvatar.tsx";
 import { ChevronRightIcon, FileIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
@@ -48,6 +49,10 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   const hasText = content.trim().length > 0;
   const hasReasoning = reasoning !== undefined && reasoning.trim().length > 0 && onOpenReasoning !== undefined;
   return <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+      <SessionAvatar status="history" variant="reply" />
+      <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>DeepSeek Harness</Text>
+    </View>
     <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.md, borderRadius: 18, borderBottomLeftRadius: 4,
       backgroundColor: colors.bg, borderWidth: 1, borderColor: streaming ? colors.borderStrong : colors.border, gap: metrics.space.sm }}>
       {hasReasoning && <Pressable accessibilityRole="button" accessibilityLabel="查看思考过程"
@@ -96,7 +101,14 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   if (item.kind === "tool") return tools([item]);
   const muted = text(metrics.font.small, { color: colors.textSecondary });
   if (item.kind === "notice") return <Text style={muted}>{item.text}</Text>;
-  if (item.kind === "command") return <Text style={muted}>指令 · {item.name}</Text>;
+  if (item.kind === "command") return <View style={{ alignSelf: "flex-start", maxWidth: "94%", padding: metrics.space.md,
+    gap: metrics.space.xs, borderWidth: 1, borderRadius: metrics.radius.card, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
+    <Text style={text(metrics.font.small, { color: item.status === "error" ? colors.danger : colors.text, weight: "500" })}>
+      {`/${item.name} · ${item.status === "running" ? "执行中" : item.status === "success" ? "已执行" : "执行失败"}`}
+    </Text>
+    {item.text && <Text selectable style={muted}>{item.text}</Text>}
+    <MessageTime time={item.time} />
+  </View>;
   if (item.kind === "unknown") return <Text style={muted}>未识别事件 · {item.eventType}</Text>;
   return <View style={{ gap: metrics.space.xs }}>
     {item.files.map((file) => <Pressable key={`${file.seq}:${file.index}`} accessibilityRole={onOpenDeliverable ? "button" : undefined}

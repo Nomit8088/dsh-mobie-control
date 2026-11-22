@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, TextInput, useWindowDimensions, View } from "react-native";
-import { ArrowUpIcon, MicIcon, PlusIcon, StopIcon } from "./icons.tsx";
-import { ActionButton } from "./Primitives.tsx";
+import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
+import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlashIcon } from "./icons.tsx";
+import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
 const INPUT_MIN_HEIGHT = 44;
@@ -28,18 +28,18 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 }
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
-export function CodexComposer({ value, onChange, onSend, onSteer, onAttachments, onVoice, onStop,
-  inputLabel = "平台会话消息", sendLabel, showSendChoices = false, voiceLabel, voiceBusy, voiceDisabled, placeholder, disabled, canSend, sending, bottomInset, accessory }: {
+export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttachments, onCommands, modelControl, onVoice,
+  inputLabel = "平台会话消息", sendLabel, voiceLabel, voiceBusy, voiceDisabled, placeholder, disabled, canSend, sending, bottomInset, accessory }: {
   value: string;
   onChange: (next: string) => void;
   onSend: () => void;
-  onSteer?: (() => void) | undefined;
+  onSendOptions?: (() => void) | undefined;
   onAttachments?: (() => void) | undefined;
+  onCommands?: (() => void) | undefined;
+  modelControl?: { label: string; effort?: string | undefined; onPress: () => void };
   onVoice?: (() => void) | undefined;
-  onStop?: (() => void) | undefined;
   inputLabel?: string;
   sendLabel: string;
-  showSendChoices?: boolean;
   voiceLabel: string;
   voiceBusy: boolean;
   voiceDisabled: boolean;
@@ -51,47 +51,68 @@ export function CodexComposer({ value, onChange, onSend, onSteer, onAttachments,
   accessory?: ReactNode;
 }) {
   const colors = useCodexColors();
-  const { height } = useWindowDimensions();
+  const { width, height, fontScale } = useWindowDimensions();
   const [measurement, setMeasurement] = useState({ text: "", height: INPUT_MIN_HEIGHT });
   const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(LINE_HEIGHT * 6 + VERTICAL_PADDING * 2, Math.floor(height * 0.28)));
-  // Native may omit measurements after a programmatic text insertion.
   const lineFloor = value.split("\n").length * LINE_HEIGHT + VERTICAL_PADDING * 2;
   const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
+  const stacked = modelControl !== undefined;
+  const separateModel = stacked && (width < (onSendOptions ? 355 : 315) || fontScale >= 1.35);
+  const model = modelControl && <Pressable accessibilityRole="button"
+    accessibilityLabel={`模型设置，${modelControl.label}${modelControl.effort ? `，思考强度 ${modelControl.effort}` : ""}`}
+    onPress={modelControl.onPress}
+    style={({ pressed }) => ({ minHeight: 44, minWidth: 0, flex: separateModel ? 0 : 1, flexDirection: "row", alignItems: "center",
+      paddingHorizontal: metrics.space.sm, gap: metrics.space.xs, borderRadius: metrics.radius.chip,
+      backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+    <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.text, flexShrink: 1, weight: "500" })}>{modelControl.label}</Text>
+    {modelControl.effort && <Text numberOfLines={1} style={text(metrics.font.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
+    <ChevronDownIcon color={colors.textSecondary} />
+  </Pressable>;
+  const input = <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
+    placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
+    editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top" maxLength={4000}
+    onContentSizeChange={({ nativeEvent }) => {
+      const measured = Math.round(nativeEvent.contentSize.height);
+      if (!Number.isFinite(measured) || measured <= 0) return;
+      setMeasurement((previous) => {
+        const nextHeight = previous.text === value ? Math.max(previous.height, measured) : measured;
+        return previous.text === value && previous.height === nextHeight ? previous : { text: value, height: nextHeight };
+      });
+    }}
+    style={{ ...(stacked ? {} : { flex: 1 }), minWidth: 0, height: inputHeight, color: colors.text,
+      fontSize: metrics.font.body, lineHeight: LINE_HEIGHT, paddingHorizontal: stacked ? metrics.space.md : metrics.space.sm,
+      paddingVertical: VERTICAL_PADDING }} />;
+  const attachment = onAttachments && <ComposerIconButton label="添加附件" onPress={onAttachments}>
+    <PlusIcon size={18} color={colors.text} />
+  </ComposerIconButton>;
+  const voice = onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
+    <MicIcon size={17} color={voiceBusy ? colors.online : colors.textSecondary} />
+  </ComposerIconButton>;
+  const send = <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={onSend}>
+    {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
+  </ComposerIconButton>;
   return <View style={{ backgroundColor: colors.bg, paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.xs,
     paddingBottom: bottomInset, gap: metrics.space.xs }}>
     {accessory}
-    <View style={{ minHeight: 56, borderRadius: metrics.radius.capsule, borderWidth: 1, borderColor: colors.capsuleBorder,
-      backgroundColor: colors.capsule, flexDirection: "row", paddingHorizontal: metrics.space.sm,
-      paddingVertical: metrics.space.xs, alignItems: inputHeight > INPUT_MIN_HEIGHT ? "flex-end" : "center" }}>
-      {onAttachments && <ComposerIconButton label="添加附件" disabled={disabled} onPress={onAttachments}>
-        <PlusIcon size={18} color={colors.text} />
-      </ComposerIconButton>}
-      <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
-        placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
-        editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top" maxLength={4000}
-        onContentSizeChange={({ nativeEvent }) => {
-          const measured = Math.round(nativeEvent.contentSize.height);
-          if (!Number.isFinite(measured) || measured <= 0) return;
-          setMeasurement((previous) => {
-            const nextHeight = previous.text === value ? Math.max(previous.height, measured) : measured;
-            return previous.text === value && previous.height === nextHeight ? previous : { text: value, height: nextHeight };
-          });
-        }}
-        style={{ flex: 1, minWidth: 0, height: inputHeight, color: colors.text, fontSize: metrics.font.body, lineHeight: LINE_HEIGHT,
-          paddingHorizontal: metrics.space.sm, paddingVertical: VERTICAL_PADDING }} />
-      {onStop && <ComposerIconButton label="停止当前会话运行" disabled={disabled} onPress={onStop}>
-        <StopIcon color={colors.text} />
-      </ComposerIconButton>}
-      {onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
-        <MicIcon size={17} color={voiceBusy ? colors.online : colors.textSecondary} />
-      </ComposerIconButton>}
-      {!showSendChoices && <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={onSend}>
-        {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
-      </ComposerIconButton>}
+    <View style={{ minHeight: 56, borderRadius: stacked ? metrics.radius.sheet : metrics.radius.capsule,
+      borderWidth: 1, borderColor: colors.capsuleBorder, backgroundColor: colors.capsule, paddingHorizontal: metrics.space.sm,
+      paddingVertical: metrics.space.xs, ...(stacked ? {} : { flexDirection: "row", alignItems: "center" }) }}>
+      {stacked ? <>
+        {input}
+        {separateModel && model}
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          {attachment}
+          {onCommands && <ComposerIconButton label="命令与技能" onPress={onCommands}>
+            <SlashIcon color={colors.text} />
+          </ComposerIconButton>}
+          {separateModel ? <View style={{ flex: 1 }} /> : model}
+          {voice}
+          {send}
+          {onSendOptions && <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>
+            <ChevronDownIcon color={colors.textSecondary} />
+          </ComposerIconButton>}
+        </View>
+      </> : <>{attachment}{input}{voice}{send}</>}
     </View>
-    {showSendChoices && <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: metrics.space.sm }}>
-      {onSteer && <ActionButton label="现在介入" disabled={disabled || !canSend} onPress={onSteer} />}
-      <ActionButton label={sending ? "正在发送…" : sendLabel} variant="primary" disabled={disabled || !canSend} onPress={onSend} />
-    </View>}
   </View>;
 }

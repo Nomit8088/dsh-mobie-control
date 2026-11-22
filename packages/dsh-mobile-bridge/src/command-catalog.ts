@@ -82,8 +82,15 @@ function fitRows<T>(items: T[]): { items: T[]; truncated: boolean } {
 
 interface SettledExecution {
   line: string;
-  value: CommandExecuteValue;
+  result: Promise<CommandExecuteValue>;
   at: number;
+}
+
+interface CommandExecutionOptions {
+  authorize?: (() => void) | undefined;
+  onDispatch?: (() => void) | undefined;
+  requestScope?: string;
+  unknownOnError?: boolean;
 }
 
 interface Flight {
@@ -156,7 +163,8 @@ export class CommandCatalogService {
     return { skills: fitted.items, ...(fitted.truncated ? { truncated: true } : {}) };
   }
 
-  async execute(args: unknown): Promise<CommandExecuteValue> {
+  async execute(args: unknown, options: CommandExecutionOptions = {}): Promise<CommandExecuteValue> {
+    options.authorize?.();
     if (!this.commandsAvailable) throw new BridgeError("command/unavailable");
     const input = row(args);
     const sessionId = bounded(input.sessionId, "sessionId");
@@ -169,6 +177,7 @@ export class CommandCatalogService {
       throw new BridgeError("command/invalid-params", "invalid args");
     }
     const agent = await this.resolve(sessionId);
+    options.authorize?.();
     const commands = this.commands()!;
     const found = commands.find!(agent, name);
     if (found === undefined || this.commandSummary(found as CommandDescriptorLike) === undefined) throw new BridgeError("command/unknown");
@@ -177,7 +186,13 @@ export class CommandCatalogService {
     const argText = typeof rawArgs === "string" && rawArgs.length > 0 ? rawArgs : undefined;
     if (argText !== undefined && descriptor.input === undefined) throw new BridgeError("command/unexpected-input");
     const line = argText === undefined ? `/${name}` : `/${name} ${argText}`;
-    return this.once(sessionId, requestId, line, () => this.run(commands, agent, line));
+    return this.once(JSON.stringify([options.requestScope ?? null, sessionId, requestId]), line, () => {
+      options.onDispatch?.();
+      return this.run(commands, agent, line).catch((error: unknown) => {
+        if (options.unknownOnError) throw new BridgeError("operation/unknown");
+        throw error;
+      });
+    });
   }
 
   private async run(commands: CommandsLike, agent: AgentLike, line: string): Promise<CommandExecuteValue> {
@@ -201,25 +216,27 @@ export class CommandCatalogService {
     };
   }
 
-  private once(sessionId: string, requestId: string, line: string, run: () => Promise<CommandExecuteValue>): Promise<CommandExecuteValue> {
-    const key = `${sessionId}\u0000${requestId}`;
+  private once(key: string, line: string, run: () => Promise<CommandExecuteValue>): Promise<CommandExecuteValue> {
     const now = Date.now();
+    for (const [id, execution] of this.settled) {
+      if (now - execution.at < SETTLED_MS) break;
+      this.settled.delete(id);
+    }
     const previous = this.settled.get(key);
-    if (previous !== undefined && now - previous.at < SETTLED_MS) {
+    if (previous !== undefined) {
       if (previous.line !== line) throw new BridgeError("command/request-id-conflict");
-      return Promise.resolve({ ...previous.value, duplicate: true });
+      return previous.result.then((value) => ({ ...value, duplicate: true }));
     }
     const flight = this.flights.get(key);
     if (flight !== undefined) {
       if (flight.line !== line) throw new BridgeError("command/request-id-conflict");
       return flight.promise;
     }
-    const promise = run().then((value) => {
-      this.settled.set(key, { line, value, at: Date.now() });
-      return value;
-    });
+    const promise = run();
     this.flights.set(key, { line, promise });
     return promise.finally(() => {
+      // A rejected host invocation can still have produced side effects.
+      this.settled.set(key, { line, result: promise, at: Date.now() });
       if (this.flights.get(key)?.promise === promise) this.flights.delete(key);
     });
   }
