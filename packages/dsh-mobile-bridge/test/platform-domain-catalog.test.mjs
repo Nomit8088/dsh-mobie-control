@@ -135,3 +135,24 @@ test("in-flight change, future generations, missing provider path and errors blo
   await f.add("c", "session.v99.jsonl.zstd");
   await assert.rejects(observeDomainCatalog(f), /unsupported-artifact/);
 });
+
+test("POSIX session.lock lease file alongside logs does not block catalog observation", async t => {
+  const f = await fixture(t);
+  await f.add("a", "session.v4.jsonl.zstd");
+  await writeFile(join(f.root, "project", "a", "session.lock"), "");
+  const observed = await observeDomainCatalog(f);
+  assert.equal(observed.revision, 1);
+  assert.deepEqual(observed.observation.counts, { legacy: 0, v3: 0, v4: 1 });
+  assert.deepEqual(observed.observation.issues, []);
+
+  // A bare session.lock without any log artifact still blocks as no-artifact.
+  await mkdir(join(f.root, "project", "orphan"), { recursive: true });
+  await writeFile(join(f.root, "project", "orphan", "session.lock"), "");
+  await assert.rejects(observeDomainCatalog(f), /no-artifact/);
+
+  // Non-regular session.lock directory fails closed as aliased-artifact.
+  await rm(join(f.root, "project", "orphan"), { recursive: true, force: true });
+  await rm(join(f.root, "project", "a", "session.lock"), { recursive: true, force: true });
+  await mkdir(join(f.root, "project", "a", "session.lock"));
+  await assert.rejects(observeDomainCatalog(f), /aliased-artifact/);
+});

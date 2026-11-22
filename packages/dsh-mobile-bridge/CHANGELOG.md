@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- 平台历史目录扫描放行 DSH `0.2.2`（POSIX）在会话目录旁保留的普通 `session.lock` 租约文件，不参与日志计数与指纹；只有该文件而无日志仍按 `no-artifact` 拦截，别名/链接按 `aliased-artifact` 拦截。修复该文件导致 `domain-catalog/blocked/unsupported-artifact` 与 `provider-missing`、`/mobile/v3` 503。
+
+- `mobile-platform-provider` 共存模式下若原 `session-persistence-jsonl` 在运行中被卸载（如同一 patch 并发停用），provider 监听 `sessionPersistence` 服务移除事件并自动挂载同包 JSONL 后端接管，避免 `sessionPersistence` 空洞导致 `workspace`、`session-controller`、`mobile-bridge` 卡在 `pending`。新增真实 Cordis 运行时的热卸载接管回归，并修正 macOS `/var`→`/private/var` 路径断言。
+
+- 新增部署工具 `tools/bridge-platform-preflight.mjs`（origin/issuer、runtimeRoot、历史目录扫描、旧平台认领体检）与 `tools/bridge-v3-deploy.mjs`（v2/陈旧拷贝守卫 + 构建 + 冷启动 + `/admin/debug` 验收）。
+
 - 移除 Bridge 扫码配对页、配对码签发（包括启动时签发）及 `/mobile/v2/pair/claim`。DSH Web 与 loopback 管理入口转到绑定列表，仍可查看和吊销本机授权。独立 `/mobile/v2` 保留已有有效绑定的连接，新设备通过 Gateway 登记并使用 `/mobile/v3`。
 
 - 平台控制支持公网 HTTPS origin，业务 binding 继续校验 Tailnet endpoint；保留主机身份并重启可上报新的 Tailnet 地址。

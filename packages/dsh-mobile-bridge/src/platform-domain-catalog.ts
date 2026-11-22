@@ -48,6 +48,12 @@ async function physical(root: string) {
       const sessionPath = join(projectPath, session.name);
       const files = new Set<string>();
       for (const file of await names(sessionPath)) {
+        // DSH >= 0.2.2 POSIX persistence keeps a session.lock lease file beside logs.
+        if (file.name === "session.lock") {
+          const st = await lstat(join(sessionPath, file.name), { bigint: true });
+          if (!file.isFile() || !st.isFile() || st.nlink !== 1n) issues.add("aliased-artifact");
+          continue;
+        }
         const match = generations.exec(file.name);
         if (!match || !file.isFile()) { issues.add("unsupported-artifact"); continue; }
         const filePath = join(sessionPath, file.name);

@@ -56,6 +56,29 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 
 当前 provider 支持 DSH `0.2.x`（patch 至少 1）与 Cordis `4.x`，在启动时使用真实安装产物的摘要、原历史目录物理身份及服务 fiber 核对组合。运行期间产物、目录身份或 fiber 漂移会阻断核验。固定 owner 的实例级独享还需中心整域认领和新鲜 checkpoint。监听绑定后 Bridge 以标准 base64 SPKI pin 上报 `/mobile/v3` endpoint，真正准入由当前域授权决定。[Provider 源码](../../packages/dsh-mobile-bridge/src/platform-provider.ts) · [平台接线](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
 
+#### 切换到 v3 与部署前置检查
+
+平台持久化所有权切换（启用 `mobile-platform-provider`、停用 `session-persistence-jsonl`）不能在运行中的 profile 上热更新：Cordis loader 会并发应用同一次 patch 的增删条目，provider 可能在旧 JSONL 行销毁前先进入共存分支，导致随后的 `sessionPersistence` 消失，`workspace`、`session-controller`、`mobile-bridge` 一起卡在 `pending`。切换以及 `runtimeRoot`/`root` 变更一律写入配置后**冷启动** profile（停止 `dsh web` 再启动），不要用插件开关或 HMR 完成。
+
+部署前在目标宿主机先运行体检，退出码为 0 才重启：
+
+```sh
+node tools/bridge-platform-preflight.mjs --admin
+```
+
+它校验 `platformOrigin` 是公网 HTTPS DNS origin（拒绝 `*.ts.net`、Funnel 与 IP）且其 `/api/v1/trust/keys` 的 `issuer` 等于 `platformId`；`runtimeRoot` 内有受支持的 DSH `0.2.x`、Cordis `4.x` 与 `dsh-session-persistence-jsonl`；历史根目录规范且不存在目录扫描会拦截的工件；旧平台遗留的 `.cetus-fixed-owner.v1`/`.cetus-domain-*.sqlite` 认领与当前 `platformId` 不符时先备份改名。`--admin` 额外读取运行中 `/admin/debug`，核对 provider/domain/catalog/policy 是否就绪；`policy-missing` 表示还需在平台 `/console` 批准该主机。
+
+一键冷部署（先校验、后构建、再冷启动；默认只校验）：
+
+```sh
+pnpm deploy:v3          # 只校验并打印重启计划（等价 node tools/bridge-v3-deploy.mjs）
+pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug（等价加 --yes）
+```
+
+脚本会拒绝：依赖不是指向 checkout 的 `link:`/`file:`（防止旧的 `0.2.0` 手拷重新出现，退回 v2）、未在 `dsh.profile.bundles` 选中、缺 `platformOrigin`/`platformId`、`session-persistence-jsonl` 未停用；重启后还要确认 `providerIdentity/domain/catalogRevision` 就绪。若共存期间原 stock 持久化在运行中被卸载，新版 provider 会自动挂载同包 JSONL 后端接管，避免 `sessionPersistence` 空洞让 `workspace`/`session-controller`/`mobile-bridge` 卡在 `pending`。
+
+历史目录扫描放行 DSH `0.2.2`（POSIX）在会话目录旁保留的普通 `session.lock` 租约文件，但不计入日志计数与指纹；只有 `session.lock` 而无日志仍按 `no-artifact` 拦截。见[目录扫描](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)。
+
 ### 共享会话
 
 共享实现按账号和当前会话 ACL 投影业务。创建及分叉经同根证据确认后发布新会话，分叉初始仅调用者可见。撤销会围栏对应会话的发布、待处理项、通知和文件。未确认的写入使用原 `operationId` 对账。首次 owner 分配需要新鲜的 `unassigned` 报告、当前策略和 ACL 修订 CAS。

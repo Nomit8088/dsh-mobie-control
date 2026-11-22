@@ -20,8 +20,11 @@ test('discovered JSONL child owns the service; effective domain, unload, replace
   {skip: runtimeRoot ? false : 'set DSH_PHASE_A_RUNTIME_ROOT to the supported installation'}, async t => {
     const temp = await mkdtemp(join(tmpdir(), 'bridge-provider-'));
     t.after(() => rm(temp, {recursive:true, force:true}));
-    const root = join(temp, 'history'), copy = join(temp, 'copy'), dataDir = join(temp, 'authority');
+    let root = join(temp, 'history'), copy = join(temp, 'copy'), dataDir = join(temp, 'authority');
     for (const dir of [root, copy, dataDir]) await mkdir(dir);
+    // macOS tmpdir() lives under the /var -> /private/var symlink; the provider
+    // canonicalises with realpath, so compare against canonical paths.
+    root = await realpath(root); copy = await realpath(copy); dataDir = await realpath(dataDir);
     const { Context } = await import(pathToFileURL(join(runtimeRoot, 'node_modules/@deepseek-ai/cordis/lib/index.js')).href);
     const ctx = new Context();
     t.after(() => ctx.fiber.dispose());
@@ -140,4 +143,51 @@ test('coexists with stock session-persistence-jsonl on same root and never break
       assert.ok(ctx.get('sessionPersistence'), 'DSH sessionPersistence must stay alive when provider identity fails');
       await assert.rejects(row.bindPlatformProvider({ reader: ctx, root, hostId, publicKey: hostIdentity.publicKey, bootId: 'boot-bad-dsh' }), /registration missing/);
     }
+  });
+
+test('takes over when a coexisting stock persistence backend is unmounted at runtime (config-hot-reload hazard)',
+  {skip: runtimeRoot ? false : 'set DSH_PHASE_A_RUNTIME_ROOT to the supported installation'}, async t => {
+    const temp = await mkdtemp(join(tmpdir(), 'bridge-provider-takeover-'));
+    t.after(() => rm(temp, {recursive:true, force:true}));
+    const root = await realpath(await mkdir(join(temp, 'history'), { recursive: true }) ?? join(temp, 'history'));
+    const { Context } = await import(pathToFileURL(join(runtimeRoot, 'node_modules/@deepseek-ai/cordis/lib/index.js')).href);
+    const jsonl = await import(pathToFileURL(join(runtimeRoot, 'node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js')).href);
+    const hostIdentity = await generateEd25519Identity();
+    const hostId = await deriveHostId(hostIdentity.publicKey);
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+
+    const stockFiber = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root });
+    await stockFiber.await();
+    const providerFiber = ctx.plugin({ name: row.name, apply: row.apply, Config: row.Config }, { root, runtimeRoot });
+    await providerFiber.await();
+    const first = await row.bindPlatformProvider({ reader: ctx, root, hostId, publicKey: hostIdentity.publicKey, bootId: 'boot-coexist' });
+    assert.ok(first.identity(), 'provider coexists with stock persistence once verified');
+
+    // Simulate the same config patch disabling session-persistence-jsonl: the stock
+    // backend unmounts while the provider is already active. The provider must take
+    // over so DSH never loses sessionPersistence.
+    await stockFiber.dispose();
+    const deadline = Date.now() + 3000;
+    while (ctx.get('sessionPersistence') === undefined && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(ctx.get('sessionPersistence'), 'sessionPersistence survives stock removal via provider takeover');
+
+    let rebound;
+    const reboundDeadline = Date.now() + 3000;
+    while (!rebound && Date.now() < reboundDeadline) {
+      try {
+        rebound = await row.bindPlatformProvider({ reader: ctx, root, hostId, publicKey: hostIdentity.publicKey, bootId: 'boot-takeover' });
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+    assert.ok(rebound, 'provider identity is available after takeover');
+    const handle = await ctx.get('sessionPersistence').create({ version: 4, id: 'after-takeover', createdAt: 100, isSeeded: false });
+    await handle.flush(); await handle.close();
+    assert.ok((await rebound.list()).some((entry) => entry.header.id === 'after-takeover'));
+
+    await providerFiber.dispose();
+    assert.equal(rebound.identity(), undefined);
   });

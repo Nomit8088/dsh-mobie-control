@@ -46,6 +46,10 @@ interface PluginContext {
   // Version-specific Cordis implementation record: distinguish the actual owner
   // from a service reporting the same name or SessionPersistence.identity.
   reflect: { _getImpl(name: string, strict: boolean): { value: Backend; ctx: { fiber: Fiber } } | undefined };
+  // Cordis emits this when a service binding is refreshed; `value` is undefined
+  // once the implementation is removed. Used to take over if a coexisting stock
+  // persistence backend is unmounted at runtime.
+  on?(event: "internal/service", listener: (name: string, value: unknown) => void): (() => void) | undefined;
 }
 export type ProviderReader = { get: Lookup; reflect?: PluginContext["reflect"] };
 function physical(root: string) {
@@ -100,6 +104,79 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
     return { backendManifest, entry, backendSha256 };
   };
 
+  // Mount our own copy of the installed JSONL backend over the history root and
+  // expose the platform provider identity. Returns whether the identity was
+  // issued; even when it was not (runtime verification failed), the child keeps
+  // `sessionPersistence` live so DSH workspaces and session lists do not break.
+  const mountBackend = async (): Promise<{ identity: boolean; cleanup: () => Promise<void> }> => {
+    let runtime: { backendManifest: { name: string; version: string }; entry: string; backendSha256: string } | undefined;
+    let runtimeError: unknown;
+    try {
+      runtime = await verifyInstalledRuntime();
+    } catch (error) {
+      runtimeError = error;
+    }
+
+    let entry: string;
+    if (runtime) {
+      entry = runtime.entry;
+    } else {
+      try {
+        entry = realpathSync.native(join(config.runtimeRoot, "node_modules", backendPackage, "lib/index.js"));
+      } catch {
+        throw runtimeError;
+      }
+    }
+
+    // A content-keyed URL prevents reuse of a stock module cached before our hash check.
+    const url = pathToFileURL(entry);
+    if (runtime) url.searchParams.set("cetus", runtime.backendSha256);
+    const jsonl = await import(url.href);
+    if (typeof (jsonl as { apply?: unknown }).apply !== "function") throw new Error("provider: unsupported JSONL artifact");
+    if (runtime && hash(readFileSync(entry)) !== runtime.backendSha256) {
+      runtimeError = new Error("provider: JSONL artifact changed during load");
+    }
+
+    const child = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root: root.path });
+    try {
+      await child.await();
+    } catch (error) {
+      await child.dispose();
+      throw error;
+    }
+
+    // Once child.await() succeeds, DSH's sessionPersistence is live. If provider
+    // verification failed, NEVER dispose child (which would break DSH workspace &
+    // session lists); simply withhold mobilePlatformProviderIdentity.
+    if (runtimeError || !runtime) {
+      warn(`mobile-platform-provider: keeping sessionPersistence active without platform provider identity (${runtimeError instanceof Error ? runtimeError.message : String(runtimeError)})`);
+      return { identity: false, cleanup: async () => {} };
+    }
+    const impl = ctx.reflect?._getImpl?.("sessionPersistence", true);
+    if (!impl || child.uid === null || impl.ctx.fiber.parent?.fiber?.uid !== child.uid) {
+      warn("mobile-platform-provider: keeping sessionPersistence active without platform provider identity (provider: JSONL registration owner mismatch)");
+      return { identity: false, cleanup: async () => {} };
+    }
+
+    const backend = impl.value;
+    const token = Object.freeze({});
+    const registry = new ProviderWriterRegistry();
+    registrations.set(token, {
+      root, generation: randomUUID(), backend, registry,
+      backendVersion: runtime.backendManifest.version, backendSha256: runtime.backendSha256,
+      current: reader => reader.reflect?._getImpl("sessionPersistence", true) === impl && !registry.status().unattributed && !registry.status().stopped && ctx.reflect._getImpl("sessionPersistence", true) === impl && impl.value === backend,
+    });
+    ctx.provide(serviceName, token);
+    return {
+      identity: true,
+      cleanup: async () => {
+        const drained = registry.stop();
+        registrations.delete(token);
+        await drained;
+      },
+    };
+  };
+
   const existing = ctx.reflect?._getImpl?.("sessionPersistence", true) ?? ctx.reflect?._getImpl?.("sessionPersistence", false);
   if (existing) {
     // Coexistence mode: stock session-persistence-jsonl is already mounted.
@@ -130,8 +207,39 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
         backendVersion: runtime.backendManifest.version, backendSha256: runtime.backendSha256,
         current: reader => reader.reflect?._getImpl("sessionPersistence", true) === existing && !registry.status().unattributed && !registry.status().stopped && ctx.reflect._getImpl("sessionPersistence", true) === existing && existing.value === backend,
       });
-      ctx.provide(serviceName, token);
+      const releaseIdentity = ctx.provide(serviceName, token) as (() => Promise<void>) | undefined;
+      // A configuration patch that both enables this row and disables
+      // `session-persistence-jsonl` is applied by Cordis concurrently. That can
+      // make us enter coexistence against a stock backend that is being unmounted
+      // in the same tick; if it disappears while we are active, take ownership so
+      // DSH never loses `sessionPersistence` (which would strand workspace,
+      // session-controller and the bridge in `pending`).
+      let disposed = false;
+      let takeover: Promise<void> | undefined;
+      let takeoverCleanup: (() => Promise<void>) | undefined;
+      const offService = ctx.on?.("internal/service", (name, value) => {
+        if (disposed || takeover !== undefined || name !== "sessionPersistence" || value !== undefined) return;
+        takeover = (async () => {
+          try {
+            await releaseIdentity?.();
+          } catch { /* the identity provision may already be released */ }
+          registrations.delete(token);
+          const drained = registry.stop();
+          await drained;
+          const mounted = await mountBackend();
+          if (mounted.identity) takeoverCleanup = mounted.cleanup;
+          warn(mounted.identity
+            ? "mobile-platform-provider: stock persistence removed at runtime; took over with own JSONL backend"
+            : "mobile-platform-provider: stock persistence removed at runtime; own JSONL backend is live without provider identity");
+        })().catch((error: unknown) => {
+          warn(`mobile-platform-provider: takeover after stock persistence removal failed (${error instanceof Error ? error.message : String(error)})`);
+        });
+      });
       return async () => {
+        disposed = true;
+        try { offService?.(); } catch { /* already disposed by the fiber */ }
+        if (takeover) await takeover;
+        if (takeoverCleanup) await takeoverCleanup();
         const drained = registry.stop();
         registrations.delete(token);
         await drained;
@@ -142,69 +250,8 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
     }
   }
 
-  let runtime: { backendManifest: { name: string; version: string }; entry: string; backendSha256: string } | undefined;
-  let runtimeError: unknown;
-  try {
-    runtime = await verifyInstalledRuntime();
-  } catch (error) {
-    runtimeError = error;
-  }
-
-  let entry: string;
-  if (runtime) {
-    entry = runtime.entry;
-  } else {
-    try {
-      entry = realpathSync.native(join(config.runtimeRoot, "node_modules", backendPackage, "lib/index.js"));
-    } catch {
-      throw runtimeError;
-    }
-  }
-
-  // A content-keyed URL prevents reuse of a stock module cached before our hash check.
-  const url = pathToFileURL(entry);
-  if (runtime) url.searchParams.set("cetus", runtime.backendSha256);
-  const jsonl = await import(url.href);
-  if (typeof (jsonl as { apply?: unknown }).apply !== "function") throw new Error("provider: unsupported JSONL artifact");
-  if (runtime && hash(readFileSync(entry)) !== runtime.backendSha256) {
-    runtimeError = new Error("provider: JSONL artifact changed during load");
-  }
-
-  const child = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root: root.path });
-  try {
-    await child.await();
-  } catch (error) {
-    await child.dispose();
-    throw error;
-  }
-
-  // Once child.await() succeeds, DSH's sessionPersistence is live. If provider
-  // verification failed, NEVER dispose child (which would break DSH workspace &
-  // session lists); simply withhold mobilePlatformProviderIdentity.
-  if (runtimeError || !runtime) {
-    warn(`mobile-platform-provider: keeping sessionPersistence active without platform provider identity (${runtimeError instanceof Error ? runtimeError.message : String(runtimeError)})`);
-    return () => {};
-  }
-  const impl = ctx.reflect?._getImpl?.("sessionPersistence", true);
-  if (!impl || child.uid === null || impl.ctx.fiber.parent?.fiber?.uid !== child.uid) {
-    warn("mobile-platform-provider: keeping sessionPersistence active without platform provider identity (provider: JSONL registration owner mismatch)");
-    return () => {};
-  }
-
-  const backend = impl.value;
-  const token = Object.freeze({});
-  const registry = new ProviderWriterRegistry();
-  registrations.set(token, {
-    root, generation: randomUUID(), backend, registry,
-    backendVersion: runtime.backendManifest.version, backendSha256: runtime.backendSha256,
-    current: reader => reader.reflect?._getImpl("sessionPersistence", true) === impl && !registry.status().unattributed && !registry.status().stopped && ctx.reflect._getImpl("sessionPersistence", true) === impl && impl.value === backend,
-  });
-  ctx.provide(serviceName, token);
-  return async () => {
-    const drained = registry.stop();
-    registrations.delete(token);
-    await drained;
-  };
+  const mounted = await mountBackend();
+  return mounted.cleanup;
 }
 
 export interface ProviderIdentity {

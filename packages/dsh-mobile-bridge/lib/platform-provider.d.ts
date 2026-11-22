@@ -45,6 +45,7 @@ interface PluginContext {
             };
         } | undefined;
     };
+    on?(event: "internal/service", listener: (name: string, value: unknown) => void): (() => void) | undefined;
 }
 export type ProviderReader = {
     get: Lookup;

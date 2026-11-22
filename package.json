@@ -32,7 +32,10 @@
     "typecheck:app": "pnpm --filter @dsh-mobile/mobile typecheck",
     "typecheck:gateway": "pnpm --filter @dsh-mobile/gateway typecheck",
     "docs:check": "node tools/docs/check-links.mjs",
-    "test:docs": "node --test tools/docs/*.test.mjs"
+    "test:docs": "node --test tools/docs/*.test.mjs",
+    "preflight:bridge": "node tools/bridge-platform-preflight.mjs",
+    "deploy:v3": "node tools/bridge-v3-deploy.mjs",
+    "deploy:v3:apply": "node tools/bridge-v3-deploy.mjs --yes"
   },
   "dependencies": {
     "selfsigned": "^5.5.0",
