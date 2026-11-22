@@ -69,9 +69,9 @@ declare const process: { env: Record<string, string | undefined> };
 const PLATFORM_ORIGIN = process.env.EXPO_PUBLIC_PLATFORM_ORIGIN ?? "";
 const PLATFORM_AUTHORITY_ID = (process.env.EXPO_PUBLIC_PLATFORM_ID ?? "").trim();
 
-async function readInstalledAppBuild(update: ApkUpdateBridge): Promise<AppBuildInfo | undefined> {
+async function readInstalledAppBuild(): Promise<AppBuildInfo | undefined> {
   try {
-    return await update.getBuildInfo();
+    return await getNativeModule().getAppBuildInfo();
   } catch {
     return undefined;
   }
@@ -86,10 +86,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   const crypto = createNativeCrypto();
   const deviceIdentity = await crypto.ensureIdentity();
 
-  // Created once: the update bridge is both the version source below and the
-  // store's APK self-update seam (docs/shared/protocol.md §15).
-  const update = createNativeUpdateBridge();
-  const installedBuild = await readInstalledAppBuild(update);
+  const installedBuild = await readInstalledAppBuild();
   const appVersion = resolveAppVersion(installedBuild?.versionName);
 
   const settingsStore: KeyValueStore = createSecureStore("dsh-mobile/settings/v1/");
@@ -108,6 +105,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformOverlay: PlatformOverlay | undefined;
   let platformAccount: PlatformAccountClient | undefined;
   let platformBusiness: PlatformBusinessStore | undefined;
+  let update: ApkUpdateBridge | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
       const platformOrigin = resolvePlatformOrigin(PLATFORM_ORIGIN, false).origin;
@@ -116,8 +114,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       // logout/switch BEFORE the account client deletes local scope state (fail closed).
       const notifications = createPlatformNotificationRuntime({ bridge: createNativePlatformNotificationBridge() });
       await notifications.init();
+      const platformTransport = await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId });
+      update = createNativeUpdateBridge(platformOrigin);
       const platformClient = createPlatformAccountClient({
-        transport: await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId }),
+        transport: platformTransport,
         crypto,
         store: createNativePlatformStore(),
         origin: platformOrigin,
@@ -375,11 +375,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
       };
     })(),
-    // APK self-update (docs/shared/protocol.md §15): the store depends on the contract
-    // only; a build without the native module reports "unsupported" instead of
-    // offering a dead button.
-    update,
-    verifyUpdateSignature: createNativeUpdateVerifier(),
+    ...(update === undefined ? {} : { update, verifyUpdateSignature: createNativeUpdateVerifier() }),
     ...(installedBuild && { appVersionCode: installedBuild.versionCode }),
     appVersion,
     platform: APP_PLATFORM,

@@ -54,11 +54,9 @@ export function ToolCallGroup({ items, expanded, onToggle, onOpen }: {
       onPress={onToggle} style={({ pressed }) => ({ minHeight: 48, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm,
         flexDirection: "row", alignItems: "center", gap: metrics.space.sm, opacity: pressed ? 0.75 : 1 })}>
       <GearIcon size={14} color={tone} />
-      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-        <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.text, weight: "600" })}>工具调用 · {items.length} 次</Text>
-        <Text numberOfLines={1} style={text(metrics.font.micro, { color: colors.textTertiary, mono: true })}>{summary.names}</Text>
-        <Text numberOfLines={2} style={text(metrics.font.micro, { color: tone })}>{summary.status}</Text>
-      </View>
+      <Text style={text(metrics.font.small, { flex: 1, color: tone, weight: "500" })}>
+        {`${items.length} 次工具调用${summary.errors ? ` · ${summary.errors} 项失败` : ""}${summary.running ? ` · ${summary.running} 项执行中` : ""}`}
+      </Text>
       <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{expanded ? "收起 ▾" : "展开 ▸"}</Text>
     </Pressable>
     {expanded && <View style={{ borderTopWidth: 1, borderTopColor: colors.border, padding: metrics.space.sm, gap: metrics.space.xs }}>

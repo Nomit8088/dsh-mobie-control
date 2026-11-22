@@ -1,6 +1,5 @@
 export interface AdminDeps {
     info(): Promise<Record<string, unknown>>;
-    newPairing(ipOverride?: string): Promise<Record<string, unknown>>;
     bindings(): Record<string, unknown>;
     revoke(input: unknown): Promise<Record<string, unknown>>;
     debug(): Record<string, unknown>;

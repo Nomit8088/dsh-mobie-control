@@ -58,7 +58,6 @@ const NOT_EDITABLE = [
   "adminHost",
   "dataDir",
   "dshVersion",
-  "pairTtlMs",
 ];
 
 test("entry module exports no default, so Config is not shadowed", async () => {

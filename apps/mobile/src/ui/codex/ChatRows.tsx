@@ -1,18 +1,19 @@
 import { Pressable, Text, View } from "react-native";
 
-import type { ChatRowModel } from "../../chat/index.ts";
+import { messageDate, type TranscriptRow } from "../../chat/transcript.ts";
 import type { ChatItem, ChatToolItem } from "../../contracts/chat.ts";
+import { ChevronRightIcon, FileIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
-import { ToolCallGroup, ToolCallPill } from "./ToolCallViews.tsx";
+import { ToolCallGroup } from "./ToolCallViews.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
 type Message = Extract<ChatItem, { kind: "assistant" | "user" }>;
 
 function MessageTime({ time }: { time: number }) {
   const colors = useCodexColors();
-  const date = new Date(time);
-  if (time <= 0 || !Number.isFinite(date.getTime())) return null;
+  const date = messageDate(time);
+  if (!date) return null;
   const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
   return <Text style={text(metrics.font.micro, { color: colors.textTertiary, paddingHorizontal: 4 })}>{clock}</Text>;
 }
@@ -67,7 +68,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
 }
 
 export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable }: {
-  row: ChatRowModel;
+  row: TranscriptRow;
   expandedTools: ReadonlySet<string>;
   onToggleTools: (items: readonly ChatToolItem[]) => void;
   onOpenTool: (item: ChatToolItem) => void;
@@ -76,22 +77,37 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
 }) {
   const colors = useCodexColors();
   if (row.kind === "streaming") return <AssistantBubble content={row.text} reasoning={row.reasoningText} streaming onOpenReasoning={onOpenReasoning} />;
-  if (row.kind === "tool-group") return <ToolCallGroup items={row.items}
-    expanded={row.items.some((item) => expandedTools.has(item.id))} onToggle={() => onToggleTools(row.items)} onOpen={onOpenTool} />;
+  if (row.kind === "date") {
+    const line = { flex: 1, height: 1, backgroundColor: colors.hairline };
+    return <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs }}>
+      <View style={line} />
+      <Text accessibilityRole="header" style={text(metrics.font.tiny, { color: colors.textSecondary })}>{row.label}</Text>
+      <View style={line} />
+    </View>;
+  }
   if (row.kind === "pending") return null;
+  const tools = (items: readonly ChatToolItem[]) => <ToolCallGroup items={items}
+    expanded={items.some((item) => expandedTools.has(item.id))} onToggle={() => onToggleTools(items)} onOpen={onOpenTool} />;
+  if (row.kind === "tool-group") return tools(row.items);
 
   const { item } = row;
   if (item.kind === "user") return <UserBubble item={item} />;
   if (item.kind === "assistant") return <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} />;
-  if (item.kind === "tool") return <ToolCallPill item={item} onOpen={onOpenTool} />;
+  if (item.kind === "tool") return tools([item]);
   const muted = text(metrics.font.small, { color: colors.textSecondary });
   if (item.kind === "notice") return <Text style={muted}>{item.text}</Text>;
   if (item.kind === "command") return <Text style={muted}>指令 · {item.name}</Text>;
   if (item.kind === "unknown") return <Text style={muted}>未识别事件 · {item.eventType}</Text>;
-  return <View style={{ gap: 2 }}>
-    {item.files.map((file) => <Pressable key={`${file.seq}:${file.index}`} accessibilityRole="button"
-      accessibilityLabel={`打开交付物 ${file.name}`} onPress={() => onOpenDeliverable?.(file.seq, file.index)}>
-      <Text style={muted}>交付物 · {file.name}</Text>
+  return <View style={{ gap: metrics.space.xs }}>
+    {item.files.map((file) => <Pressable key={`${file.seq}:${file.index}`} accessibilityRole={onOpenDeliverable ? "button" : undefined}
+      accessibilityLabel={`${onOpenDeliverable ? "打开交付文件" : "交付文件"} ${file.name}`}
+      disabled={!onOpenDeliverable} onPress={() => onOpenDeliverable?.(file.seq, file.index)}
+      style={({ pressed }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
+        paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, borderWidth: 1, borderRadius: metrics.radius.card,
+        borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgElevated })}>
+      <FileIcon color={colors.textSecondary} />
+      <Text numberOfLines={2} style={text(metrics.font.small, { flex: 1, color: colors.text, weight: "500" })}>{file.name}</Text>
+      {onOpenDeliverable && <ChevronRightIcon color={colors.textSecondary} />}
     </Pressable>)}
   </View>;
 }

@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { pairingFixture } from './pairing-fixture.mjs';
 /**
  * Real-admin-API acceptance check for task-1 (no DSH process needed).
  *
@@ -23,8 +22,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { AdminServer, isLoopback } from '../../packages/dsh-mobile-bridge/src/admin.ts';
-import { loadOrCreateAdminToken, ADMIN_TOKEN_FILE } from '../../packages/dsh-mobile-bridge/src/admin-token.ts';
-import { renderBindingsHtml, renderPairingHtml } from '../../packages/dsh-mobile-bridge/src/admin-html.ts';
+import { loadOrCreateAdminToken } from '../../packages/dsh-mobile-bridge/src/admin-token.ts';
+import { renderBindingsHtml } from '../../packages/dsh-mobile-bridge/src/admin-html.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
@@ -75,7 +74,6 @@ const TOKEN = tokenInfo.token;
 
 const server = new AdminServer({
   info: async () => ({ host: { hostId: state.hostId, name: 'check-host' }, adminUrl: server.url }),
-  newPairing: async () => pairingFixture({ hostId: state.hostId, hostName: 'check-host' }),
   bindings: () => ({ hostId: state.hostId, items: state.bindings.map((item) => ({ ...item })) }),
   revoke: async (input) => {
     const body = typeof input === 'object' && input !== null ? input : {};
@@ -155,7 +153,6 @@ check('html/status-badges', html.includes('badge-active') && html.includes('badg
 check('html/revoked-row-disabled', /class="binding revoked"/.test(html), 'revoked binding rendered as non-actionable');
 check('html/confirm-modal', html.includes('confirm-mask') && html.includes('我已知晓该操作不可撤销') && html.includes('confirm-input'), 'second confirmation layer (checkbox + typed name) present');
 check('html/no-lastseen-fiction', !html.includes('最后活跃：') && html.includes('不采集设备的「最后活跃时间 / IP 区域」'), 'lastSeen gap stated explicitly, no fabricated value');
-check('html/nav-to-pairing', html.includes('/admin/pair/new?format=html&amp;token='), 'back-link carries the token');
 check('html/no-token-in-text', !html.includes('>' + TOKEN + '<') && !html.includes(TOKEN + '</'), 'token never rendered as page text');
 const xssHtml = renderBindingsHtml({
   hostId: 'h_xss',
@@ -173,23 +170,17 @@ const xssHtml = renderBindingsHtml({
       revokedAt: null,
     },
   ],
-});
+}, '/admin/revoke');
 check(
   'html/escapes-device-strings',
   !xssHtml.includes('<script>alert("device")</script>') && !xssHtml.includes('onerror=alert(1)>') && xssHtml.includes('&lt;script&gt;'),
   'device-controlled strings are HTML-escaped in the device list',
 );
 
-const pairingHtml = await call('/pair/new?format=html&token=' + encodeURIComponent(TOKEN));
-const pairing = pairingHtml.text;
-check('html/pairing-200', pairingHtml.status === 200 && pairing.includes('DSH Mobile 配对'), 'pairing page -> ' + pairingHtml.status + ' (' + pairing.length + ' bytes)');
-check('html/pairing-nav-to-bindings', pairing.includes('/admin/bindings?format=html&amp;token='), 'pairing page links to the device list');
-check('html/pairing-fetch-token', pairing.includes('"authorization": "Bearer " + state.adminToken'), 'in-page refresh fetch sends the bearer token');
-check('html/pairing-ids', ['id="qrcode"', 'id="code-val"', 'id="timer-bar"', 'id="timer-text"', 'id="ip-select"', 'id="info-ws"', 'id="info-fp"', 'id="toast"', 'id="btn-refresh"', 'id="btn-copy-code"'].every((id) => pairing.includes(id)), 'every DOM id the inline JS depends on is intact');
-check('html/pairing-qr-lib', pairing.includes('var QRCode;!function(){'), 'inlined qrcode.js still present verbatim');
-
-const emptyHtml = renderBindingsHtml({ hostId: 'h_empty', items: [], adminToken: TOKEN });
-check('html/empty-state', emptyHtml.includes('尚未配对任何设备') && emptyHtml.includes('/admin/pair/new?format=html'), 'empty state + pairing link');
+const entry = await call('?format=html&token=' + encodeURIComponent(TOKEN));
+check('html/browser-entry', entry.status === 200 && entry.text.includes('本机设备绑定'), 'admin browser entry renders the binding list');
+const emptyHtml = renderBindingsHtml({ hostId: 'h_empty', items: [], adminToken: TOKEN }, '/admin/revoke');
+check('html/empty-state', emptyHtml.includes('暂无本机设备绑定'), 'empty state is shown');
 
 // 4. revoke + server-side confirmation --------------------------------------
 const noConfirm = await call('/revoke', {
@@ -230,7 +221,6 @@ check('loopback/reject-lan', !isLoopback('192.168.1.20') && !isLoopback('10.0.0.
 const { mkdirSync } = await import('node:fs');
 mkdirSync(OUT_DIR, { recursive: true });
 writeFileSync(path.join(OUT_DIR, 'bindings.html'), html, 'utf8');
-writeFileSync(path.join(OUT_DIR, 'pairing.html'), pairing, 'utf8');
 writeFileSync(path.join(OUT_DIR, 'unauthorized.html'), unauthorizedHtml.text, 'utf8');
 writeFileSync(path.join(OUT_DIR, 'empty-bindings.html'), emptyHtml, 'utf8');
 writeFileSync(path.join(OUT_DIR, 'result.json'), JSON.stringify({ ok: results.every((entry) => entry.ok), checks: results, tokenFile: tokenInfo.path }, null, 2), 'utf8');

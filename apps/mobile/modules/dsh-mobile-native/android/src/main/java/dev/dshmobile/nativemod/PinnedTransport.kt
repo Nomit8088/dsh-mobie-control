@@ -328,12 +328,28 @@ internal class PinnedTransport(
           "actualSpkiB64" to mismatch.actualSpkiB64
         )
       } else {
-        emitSocketEvent(
-          socketId,
-          "error",
-          "errorCode" to "ERR_TRANSPORT",
-          "message" to (t.message ?: "websocket failure")
-        )
+        val httpStatus = response?.code
+        val errorCode = when (httpStatus) {
+          404 -> "ERR_BRIDGE_ENDPOINT_NOT_FOUND"
+          503 -> "ERR_BRIDGE_UNAVAILABLE"
+          else -> "ERR_TRANSPORT"
+        }
+        if (httpStatus != null) {
+          emitSocketEvent(
+            socketId,
+            "error",
+            "errorCode" to errorCode,
+            "httpStatus" to httpStatus,
+            "message" to (t.message ?: "websocket failure (HTTP $httpStatus)")
+          )
+        } else {
+          emitSocketEvent(
+            socketId,
+            "error",
+            "errorCode" to errorCode,
+            "message" to (t.message ?: "websocket failure")
+          )
+        }
       }
       // Always emit a terminal close event (browser WebSocket semantics: error then close 1006)
       // so the JS adapter can release handlers deterministically.

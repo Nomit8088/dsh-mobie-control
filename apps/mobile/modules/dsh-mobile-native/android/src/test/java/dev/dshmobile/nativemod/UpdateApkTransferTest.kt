@@ -26,7 +26,7 @@ class UpdateApkTransferTest {
         suite::invalidAndOverflowingContentRangesAreRejected,
         suite::wrongContentLengthIsRejectedWithoutWriting,
         suite::unknownLengthCannotExceedManifestBounds,
-        suite::permanentHttpAndTlsPinFailuresAreNotRetried,
+        suite::permanentHttpAndTlsFailuresAreNotRetried,
         suite::transientHttpIsRetried,
         suite::completePartNeedsNoNetworkButStillRequiresHashVerification,
         suite::changedCacheSizeFailsVerification,
@@ -58,7 +58,7 @@ class UpdateApkTransferTest {
   }
   private val payload = "a-complete-apk-body".toByteArray()
   private val sha = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it.toInt() and 255) }
-  private fun spec() = UpdateDownloadRequest.create("https://gateway.test/apk", "a".repeat(43), sha, payload.size.toDouble(), "release.apk")
+  private fun spec() = UpdateDownloadRequest.create("https://gateway.test", "/v1/updates/apk/release.apk", sha, payload.size.toDouble())
   private fun response(request: Request, code: Int, bytes: ByteArray, range: String? = null, declared: Long = bytes.size.toLong()): Response {
     val body = object : ResponseBody() {
       private val content = Buffer().write(bytes)
@@ -177,7 +177,7 @@ class UpdateApkTransferTest {
     assertTrue(part.length() <= payload.size)
   }
 
-  fun permanentHttpAndTlsPinFailuresAreNotRetried() {
+  fun permanentHttpAndTlsFailuresAreNotRetried() {
     var calls = 0
     val part = temporary.newFile()
     assertThrows(UpdateHttpException::class.java) {
@@ -186,7 +186,7 @@ class UpdateApkTransferTest {
     assertEquals(1, calls)
     calls = 0
     assertThrows(PinnedTransportException::class.java) {
-      UpdateApkTransfer.download(spec(), part, execute = { calls++; throw PinnedTransportException("ERR_TLS_PIN_MISMATCH", "wrong pin") }, progress = { _, _ -> })
+      UpdateApkTransfer.download(spec(), part, execute = { calls++; throw PinnedTransportException("ERR_UPDATE_TLS", "Gateway certificate rejected") }, progress = { _, _ -> })
     }
     assertEquals(1, calls)
   }
@@ -229,10 +229,15 @@ class UpdateApkTransferTest {
 
   fun validationRejectsUnsafeInputs() {
     listOf(Double.NaN, Double.POSITIVE_INFINITY, 0.0, -1.0, 2.5, UpdateDownloadRequest.MAX_BYTES + 1.0).forEach { size ->
-      assertThrows(PinnedTransportException::class.java) { UpdateDownloadRequest.create(spec().url, spec().expectedSpkiB64, sha, size, "update.apk") }
+      assertThrows(PinnedTransportException::class.java) { UpdateDownloadRequest.create(spec().origin, spec().fileUrl, sha, size) }
     }
-    assertThrows(PinnedTransportException::class.java) { UpdateDownloadRequest.create("http://gateway.test/a", "a".repeat(43), sha, 1.0, "a.apk") }
-    assertThrows(PinnedTransportException::class.java) { UpdateDownloadRequest.create(spec().url, "a".repeat(43), sha, 1.0, "../a.apk") }
-    assertThrows(PinnedTransportException::class.java) { UpdateDownloadRequest.create(spec().url, "a".repeat(43), sha.uppercase(), 1.0, "a.apk") }
+    assertThrows(PlatformApiException::class.java) { UpdateDownloadRequest.create("http://gateway.test", spec().fileUrl, sha, 1.0) }
+    assertThrows(PlatformApiException::class.java) { UpdateDownloadRequest.create("https://gateway.test/other", spec().fileUrl, sha, 1.0) }
+    val badPaths = listOf("https://other.test/apk", "//other.test/apk", "/v1/updates/apk/../a.apk", "/v1/updates/apk/manifest", "/v1/updates/apk/a.apk?x=1")
+    badPaths.forEach { path ->
+      assertThrows(PinnedTransportException::class.java) { UpdateDownloadRequest.create(spec().origin, path, sha, 1.0) }
+    }
+    assertThrows(PinnedTransportException::class.java) { UpdateDownloadRequest.create(spec().origin, spec().fileUrl, sha.uppercase(), 1.0) }
+    assertEquals("https://gateway.test/v1/updates/apk/release.apk", spec().url)
   }
 }

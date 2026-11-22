@@ -39,6 +39,10 @@ export interface PlatformPlaneOptions {
     dataDir: string;
     /** Local, revocable evidence of backend identity only. */
     provider?: PlatformVerifiedProvider;
+    /** Optional recovery hook to re-bind a lost or late-mounted provider. */
+    rebindProvider?: () => Promise<PlatformVerifiedProvider | undefined>;
+    /** Optional diagnostic logger for catalog/poll/recovery events. */
+    log?: (level: "info" | "warn" | "error", message: string) => void;
     /** Direct test composition only. The plugin never resolves these from host configuration. */
     coordinatedTest?: {
         adapter: PlatformSessionTestAdapter;
@@ -59,6 +63,35 @@ export interface PlatformPlaneOptions {
     now?: () => number;
 }
 import type { PlatformVerifiedProvider } from "./platform-provider.ts";
+export interface PlatformBusinessAvailabilityDiagnostics {
+    available: boolean;
+    reason: string;
+    subConditions: {
+        healthy: boolean;
+        trustHalted: boolean;
+        stopped: boolean;
+        coordinatedTest: boolean;
+        providerIdentity: boolean;
+        domain: boolean;
+        claim: boolean;
+        policy: boolean;
+        policyExclusive: boolean;
+        policyDomainMatch: boolean;
+        policyOwnerMatch: boolean;
+        checkpoint: boolean;
+        checkpointFresh: boolean;
+        checkpointAgeMs: number | null;
+        checkpointDomainMatch: boolean;
+        checkpointOwnerMatch: boolean;
+        checkpointCursorMatch: boolean;
+        checkpointRevisionMatch: boolean;
+        floorMatch: boolean;
+    };
+    catalogRevision: number | undefined;
+    lastCatalogError: string | undefined;
+    lastPollError: string | undefined;
+    phoneBindingsCount: number;
+}
 export interface PlatformPlaneDurabilityReport {
     authority: AuthorityStore["durability"];
     trust: AuthorityStore["durability"];
@@ -81,7 +114,9 @@ export declare class PlatformPlane {
     private readonly origin_;
     private readonly transport;
     private readonly hostSigner;
-    private readonly verifiedProvider;
+    private verifiedProvider;
+    private readonly rebindProvider;
+    private readonly logFn;
     private readonly dataDir;
     private endpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
@@ -93,9 +128,15 @@ export declare class PlatformPlane {
     private checkpoint?;
     private checkpointTime;
     private catalogRevision;
+    private lastRebindAttemptMs;
+    private recoveringProvider;
+    private lastCatalogError;
+    private lastPollError;
     get providerIdentity(): Readonly<import("./platform-provider.ts").ProviderIdentity> | undefined;
     get observedCatalogRevision(): number | undefined;
     observeCatalog(): Promise<void>;
+    tryRecoverProvider(force?: boolean): Promise<boolean>;
+    businessAvailabilityDiagnostics(): PlatformBusinessAvailabilityDiagnostics;
     private hasCoordinatedTestAuthority;
     /** Requires independently implemented domain-wide writer and binding authority. */
     protected hasDomainAuthority(): boolean;

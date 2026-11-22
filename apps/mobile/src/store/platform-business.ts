@@ -23,6 +23,7 @@ import {
   type DeliverableTarget,
   type FileListItem,
   type FileResourceStatValue,
+  type HostNotificationEvent,
   type MethodArgsMap,
   type NotificationCursor,
   type PendingItem,
@@ -66,7 +67,7 @@ import { encodeBase64, previewMode, renderByteLimit, resourceMime } from "../pre
 import { downloadDeliverable } from "../preview/reader.ts";
 import { normalizeResourcePath, VIEWER_LIMITS, type ViewerMode, type ViewerResource } from "../preview/viewer/model.ts";
 import { businessRecord, PlatformBusinessRpc, PlatformBusinessRpcError } from "../protocol/platform-client.ts";
-import { connectPlatformBusiness } from "../transport/platform-business.ts";
+import { connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
 
 export interface PlatformBindingSubject {
@@ -90,6 +91,12 @@ export interface PlatformBusinessSession {
   readonly pinned?: boolean;
   readonly running?: boolean;
   readonly updatedAt?: number;
+}
+
+export interface PlatformHostOverview {
+  readonly checkedAt: number;
+  readonly running?: number;
+  readonly pending?: number;
 }
 
 interface PlatformWorkspace {
@@ -120,6 +127,7 @@ export interface PlatformBusinessState {
   readonly caps: readonly string[];
   readonly access: SessionAccessView | null;
   readonly pending: readonly PendingItem[];
+  readonly recentTurns: readonly HostNotificationEvent[];
   readonly pendingFocus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null;
   readonly goal: SessionGoalValue | null;
   readonly activity: SessionActivityValue | null;
@@ -315,7 +323,7 @@ function isSessionRecord(value: unknown): value is SessionRecord {
   return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq) && Number.isSafeInteger(event.time);
 }
 const emptyState: PlatformBusinessState = {
-  ...emptySelection, active: null, workspaces: null, workspaceId: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [],
+  ...emptySelection, active: null, hostLabel: null, workspaces: null, workspaceId: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
 };
 const unavailable = () => new PlatformBusinessRpcError("authority/unavailable");
 const lostSession = () => new PlatformBusinessRpcError("resource/not-found");
@@ -380,6 +388,7 @@ export class PlatformBusinessStore {
   private state = emptyState;
   private active: Active | null = null;
   private attempt: AbortController | null = null;
+  private overview: AbortController | null = null;
   private listeners = new Set<() => void>();
   private listGeneration = 0;
   private historyGeneration = 0;
@@ -472,6 +481,8 @@ export class PlatformBusinessStore {
   }
 
   disconnect(): void {
+    this.overview?.abort();
+    this.overview = null;
     for (const stop of this.attachmentStops.values()) stop.abort();
     this.attachmentStops.clear();
     this.releaseChat();
@@ -490,32 +501,16 @@ export class PlatformBusinessStore {
     if (this.state !== emptyState) this.publish(emptyState);
   }
 
-  async connect(input: { hostId: string; registrationId: string; signal?: AbortSignal },
-    expected?: { scope: PlatformScope; isCurrent: () => boolean }): Promise<PlatformBusinessConnectResult> {
-    this.disconnect();
-    const { account } = this.options;
-    const session = account.getSession();
-    if (session === null) return { ok: false, error: "not-logged-in", recoverable: true };
-    const controller = new AbortController();
-    this.attempt = controller;
-    const cancel = () => controller.abort();
-    input.signal?.addEventListener("abort", cancel, { once: true });
-    if (input.signal?.aborted) cancel();
-    const generation = account.bumpConnection();
+  private async openHost(subject: PlatformBindingSubject, controller: AbortController, isCurrent: () => boolean,
+    callbacks: Pick<PlatformBusinessConnectOptions, "onText" | "onClosed">): Promise<
+    Exclude<PlatformBusinessConnectResult, { ok: true }> | {
+      ok: true;
+      accepted: Awaited<ReturnType<typeof connectPlatformBusiness>>;
+      expiresAt: number;
+      authorized: () => boolean;
+    }> {
     const options = this.options;
-    const subject: PlatformBindingSubject = Object.freeze({ platformId: options.platformId, platformOrigin: options.platformOrigin,
-      accountId: session.accountId, hostId: input.hostId, registrationId: input.registrationId,
-      deviceId: session.deviceId, deviceKeyFingerprint: session.deviceKeyFingerprint });
-    const isCurrent = () => !controller.signal.aborted
-      && (this.attempt === controller || this.active?.controller === controller)
-      && (this.active?.controller === controller || (expected?.isCurrent() ?? true))
-      && platformGenerationMatches(generation, account.currentGeneration())
-      && account.getSession()?.loginSessionId === session.loginSessionId
-      && account.getSession()?.accountId === subject.accountId
-      && account.getDeviceKeyFingerprint() === subject.deviceKeyFingerprint && account.getDeviceId() === subject.deviceId;
-    const closed = () => {
-      if (this.attempt === controller || this.active?.controller === controller) this.disconnect();
-    };
+    const { account } = options;
     let stage: PlatformConnectStage = "syncTime";
     const failed = (code: string) => ({ ok: false, error: "connection-unavailable", stage, code } as const);
     try {
@@ -529,7 +524,7 @@ export class PlatformBusinessStore {
       // this is the only producer of a binding the store can trust.
       stage = "binding";
       const incoming = await account.getBusinessBinding({
-        hostId: input.hostId, registrationId: input.registrationId, signal: controller.signal,
+        hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
       });
       if (!isCurrent()) return failed("stale-generation");
       if (!incoming.ok) return { ...incoming, stage };
@@ -563,14 +558,53 @@ export class PlatformBusinessStore {
           sha256Hex: (bytes) => toHex(sha256(bytes)), time: () => account.sampleTrustedTime(), isCurrent: bindingCurrent,
         },
         signal: controller.signal,
-        // Unsolicited frames before durable scope acceptance cannot reach the store.
-        onText: (text) => { if (this.active?.controller === controller) this.active.rpc.receive(text); },
-        onClosed: closed,
+        ...callbacks,
       });
       const expiresAt = Math.min(binding.expiresAt, accepted.lease.expiresAt, accepted.context.policyExpiresAt);
       const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
       if (!authorized()) return failed("stale-generation");
-      stage = "acceptScope";
+      return { ok: true, accepted, expiresAt, authorized };
+    } catch (error) {
+      return failed(platformExceptionCode(error) ?? "connection-unavailable");
+    }
+  }
+
+  async connect(input: { hostId: string; registrationId: string; displayName?: string; signal?: AbortSignal },
+    expected?: { scope: PlatformScope; isCurrent: () => boolean }): Promise<PlatformBusinessConnectResult> {
+    this.disconnect();
+    const { account } = this.options;
+    const session = account.getSession();
+    if (session === null) return { ok: false, error: "not-logged-in", recoverable: true };
+    const controller = new AbortController();
+    this.attempt = controller;
+    const cancel = () => controller.abort();
+    input.signal?.addEventListener("abort", cancel, { once: true });
+    if (input.signal?.aborted) cancel();
+    const generation = account.bumpConnection();
+    const options = this.options;
+    const subject: PlatformBindingSubject = Object.freeze({ platformId: options.platformId, platformOrigin: options.platformOrigin,
+      accountId: session.accountId, hostId: input.hostId, registrationId: input.registrationId,
+      deviceId: session.deviceId, deviceKeyFingerprint: session.deviceKeyFingerprint });
+    const isCurrent = () => !controller.signal.aborted
+      && (this.attempt === controller || this.active?.controller === controller)
+      && (this.active?.controller === controller || (expected?.isCurrent() ?? true))
+      && platformGenerationMatches(generation, account.currentGeneration())
+      && account.getSession()?.loginSessionId === session.loginSessionId
+      && account.getSession()?.accountId === subject.accountId
+      && account.getDeviceKeyFingerprint() === subject.deviceKeyFingerprint && account.getDeviceId() === subject.deviceId;
+    const closed = () => {
+      if (this.attempt === controller || this.active?.controller === controller) this.disconnect();
+    };
+    const stage = "acceptScope";
+    const failed = (code: string) => ({ ok: false, error: "connection-unavailable", stage, code } as const);
+    try {
+      const opened = await this.openHost(subject, controller, isCurrent, {
+        // Unsolicited frames before durable scope acceptance cannot reach the store.
+        onText: (text) => { if (this.active?.controller === controller) this.active.rpc.receive(text); },
+        onClosed: closed,
+      });
+      if (!opened.ok) return opened;
+      const { accepted, expiresAt, authorized } = opened;
       const scope = createPlatformScope(accepted.context.scope);
       if (expected && !platformScopeMatches(scope, expected.scope)) return failed("stale-generation");
       const committed = await account.acceptScope(scope, { generation, lease: accepted.lease, signal: controller.signal });
@@ -593,7 +627,7 @@ export class PlatformBusinessStore {
           const active = this.active;
           if (active?.controller === controller) this.receivePush(active, frame);
         }) };
-      this.publish({ ...emptyState, active: identity, mode: accepted.context.mode });
+      this.publish({ ...emptyState, active: identity, mode: accepted.context.mode, hostLabel: input.displayName?.trim() || null });
       return { ok: true };
     } catch (error) {
       return failed(platformExceptionCode(error) ?? "connection-unavailable");
@@ -601,6 +635,84 @@ export class PlatformBusinessStore {
       input.signal?.removeEventListener("abort", cancel);
       if (this.attempt === controller) this.attempt = null;
       if (this.active?.controller !== controller) controller.abort();
+    }
+  }
+
+  /** A short-lived read of another computer's authorized sessions. It never installs a foreground scope. */
+  async readHostOverview(input: { hostId: string; registrationId: string; signal: AbortSignal }): Promise<PlatformHostOverview> {
+    const { account, platformId, platformOrigin } = this.options;
+    const session = account.getSession();
+    if (session === null || this.attempt || this.overview || input.signal.aborted) throw unavailable();
+    const foreground = this.active;
+    const generation = account.currentGeneration();
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    input.signal.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(cancel, 15_000);
+    this.overview = controller;
+    const current = () => !controller.signal.aborted && this.active === foreground && !this.attempt
+      && platformGenerationMatches(generation, account.currentGeneration())
+      && account.getSession()?.loginSessionId === session.loginSessionId
+      && account.getSession()?.accountId === session.accountId
+      && account.getDeviceId() === session.deviceId && account.getDeviceKeyFingerprint() === session.deviceKeyFingerprint;
+    const selected = foreground?.identity.hostId === input.hostId;
+    const retired = new Set<string>();
+    let auxiliary: PlatformBusinessRpc | undefined;
+    try {
+      let rpc: PlatformBusinessRpc;
+      let authorized: () => boolean;
+      if (selected) {
+        const active = this.requireSessionRead();
+        if (active.identity.registrationId !== input.registrationId) throw unavailable();
+        authorized = () => current() && active.isCurrent();
+        rpc = active.rpc;
+      } else {
+        const opened = await this.openHost({ platformId, platformOrigin, accountId: session.accountId,
+          hostId: input.hostId, registrationId: input.registrationId, deviceId: session.deviceId,
+          deviceKeyFingerprint: session.deviceKeyFingerprint }, controller, current, {
+          onText: (text) => auxiliary?.receive(text),
+          onClosed: () => { cancel(); auxiliary?.close(); },
+        });
+        if (!opened.ok || !opened.authorized() || !opened.accepted.context.actions.includes("session.read")) throw unavailable();
+        authorized = opened.authorized;
+        auxiliary = rpc = new PlatformBusinessRpc(opened.accepted.socket, authorized, (frame) => {
+          const revoked = parseSessionAccessRevokedFrame(frame);
+          if (revoked) retired.add(revoked.sessionId);
+        });
+      }
+      const guard = { isCurrent: authorized };
+      const host = await rpc.request("host/info", {}, guard);
+      if (!Array.isArray(host?.caps) || !authorized()) throw unavailable();
+      const [sessions, decisions] = await Promise.all([
+        host.caps.includes("session/list") ? rpc.request("session/list", {}, guard).catch(() => null) : null,
+        host.caps.includes("pending/list") ? rpc.request("pending/list", {}, guard).catch(() => null) : null,
+      ]);
+      if (!authorized()) throw unavailable();
+      const visible = Array.isArray(sessions?.items) ? sessions.items.map((item) => {
+        const row = businessRecord(item);
+        if (!row) throw badFrame();
+        return sessionSummary(row);
+      }).filter((item) => !retired.has(item.sessionId) && !(selected && foreground?.retiredSessions.has(item.sessionId))) : null;
+      const now = account.sampleTrustedTime().now;
+      const ids = visible === null ? null : new Set(visible.map((row) => row.sessionId));
+      let pending: number | undefined;
+      if (ids && Array.isArray(decisions?.items)) {
+        const keys = new Set<string>();
+        for (const value of decisions.items) {
+          const item = parsePending(value);
+          if (item?.answerable && ids.has(item.sessionId) && (item.expiresAt === undefined || item.expiresAt > now)) {
+            keys.add(pendingKey(item));
+          }
+        }
+        pending = keys.size;
+      }
+      const running = visible?.every((item) => item.running !== undefined) ? visible.filter((item) => item.running).length : undefined;
+      return { checkedAt: Date.now(), ...(running === undefined ? {} : { running }), ...(pending === undefined ? {} : { pending }) };
+    } finally {
+      clearTimeout(timer);
+      input.signal.removeEventListener("abort", cancel);
+      cancel();
+      if (this.overview === controller) this.overview = null;
     }
   }
 
@@ -661,7 +773,8 @@ export class PlatformBusinessStore {
     }
     this.publish({ ...this.state, ...(selected ? { ...emptySelection, accessLost: true } : {}),
       sessions: this.state.sessions?.filter((session) => session.sessionId !== sessionId) ?? null,
-      pending: this.state.pending.filter((item) => item.sessionId !== sessionId) });
+      pending: this.state.pending.filter((item) => item.sessionId !== sessionId),
+      recentTurns: this.state.recentTurns.filter((item) => item.sessionId !== sessionId) });
     if (this.options.notifications) {
       void this.options.notifications.retireSession(active.identity, active.identity, sessionId).catch(() => {
         // The in-memory scope is already fenced. Stop producing native actions if persistence failed.
@@ -738,7 +851,10 @@ export class PlatformBusinessStore {
   private recordNotification(active: Active, value: unknown, alert = true): void {
     try {
       const { event } = parseNotificationEventFrame(value);
+      const previousBoot = active.notificationCursor?.hostBootId;
       if (!this.hasSession(active, event.sessionId) || !this.advanceNotificationCursor(active, event.cursor)) return;
+      const recentTurns = previousBoot === event.cursor.hostBootId ? this.state.recentTurns : [];
+      this.publish({ ...this.state, recentTurns: [event, ...recentTurns.filter((item) => item.sessionId !== event.sessionId)].slice(0, 50) });
       if (active.nativeNotificationsReady && this.options.notifications) {
         void this.saveNotification(active, event, alert).catch(() => {});
       }
@@ -778,12 +894,11 @@ export class PlatformBusinessStore {
   async subscribeNotifications(): Promise<void> {
     const active = this.requireSessionRead();
     const notifications = this.options.notifications;
-    if (!this.state.caps.includes("notification/subscribe") || !notifications) return;
+    if (!this.state.caps.includes("notification/subscribe")) return;
     if (active.notificationSync) return active.notificationSync;
     active.notificationSync = (async () => {
-      active.nativeNotificationsReady = await notifications.bindScope(active.identity, active.identity);
+      active.nativeNotificationsReady = await notifications?.bindScope(active.identity, active.identity).catch(() => false) ?? false;
       this.requireActive(active);
-      if (!active.nativeNotificationsReady) return;
       const cursor = active.notificationCursor;
       const response = await active.rpc.request("notification/subscribe", cursor ? { cursor } : {});
       this.requireActive(active);
@@ -795,7 +910,12 @@ export class PlatformBusinessStore {
         this.recordNotification(active, { t: "notification/event", event }, false);
       }
       if (checkpoint && (!active.notificationCursor || active.notificationCursor.hostBootId === checkpoint.hostBootId
-        || active.notificationCursor === cursor)) this.advanceNotificationCursor(active, checkpoint);
+        || active.notificationCursor === cursor)) {
+        if (response.reset && active.notificationCursor === cursor && this.state.recentTurns.length > 0) {
+          this.publish({ ...this.state, recentTurns: [] });
+        }
+        this.advanceNotificationCursor(active, checkpoint);
+      }
     })().finally(() => { active.notificationSync = undefined; });
     return active.notificationSync;
   }
@@ -827,7 +947,9 @@ export class PlatformBusinessStore {
     const selected = this.state.sessionId;
     if (selected !== null && !sessions?.some((row) => row.sessionId === selected &&
       (this.state.pendingFocus !== null || workspaceId === null || row.workspaceId === workspaceId))) this.closeSelection();
-    this.publish({ ...this.state, sessions, workspaceId, workspaces, pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)) });
+    this.publish({ ...this.state, sessions, workspaceId, workspaces,
+      pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)),
+      recentTurns: this.state.recentTurns.filter((item) => currentIds.has(item.sessionId)) });
   }
 
   selectWorkspace(workspaceId: string | null): void {
@@ -1457,6 +1579,7 @@ export class PlatformBusinessStore {
     const active = this.requireSessionRead();
     if (!this.state.caps.includes("schedule/read")) throw denied();
     const result = await active.rpc.request("schedule/catalog", {});
+    this.requireActive(active);
     const schedules = parseSchedules(result);
     this.publish({ ...this.state, schedules });
     return schedules;

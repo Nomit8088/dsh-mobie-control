@@ -52,7 +52,7 @@ export function describeDownloadFailure(code?: string): string {
     case "ERR_UPDATE_DIGEST_MISMATCH":
     case "ERR_UPDATE_SIZE_MISMATCH":
     case "ERR_UPDATE_RANGE": return "安装包校验失败，请重新下载";
-    case "ERR_TLS_PIN_MISMATCH": return "更新服务器身份验证失败，已停止下载";
+    case "ERR_UPDATE_TLS": return "网关 HTTPS 身份验证失败，已停止下载";
     case "ERR_UPDATE_SERVICE": return "无法启动后台下载，请返回应用重试";
     case "ERR_UPDATE_TIMEOUT":
     case "ERR_UPDATE_INTERRUPTED": return "后台下载已停止，点击继续下载";
@@ -110,32 +110,11 @@ export function decideUpdate(
   return { kind: "failed", message: describeUpdateRefusal(verification.reason) };
 }
 
-/**
- * File name derived from the manifest path, for the cache file.
- *
- * The path is `/v1/updates/apk/<flat-name>`; we take only the last segment and
- * re-validate it, so a manifest that somehow carries a separator (it cannot pass
- * verification, but defence in depth) cannot choose a path for the native writer.
- */
-export function artifactFileName(fileUrl: string): string {
-  const prefix = "/v1/updates/apk/";
-  // Refuse an unexpected shape outright instead of taking "the last segment":
-  // silently reinterpreting `/a/b.apk` as `b.apk` would mean the app and the
-  // update server disagree about which file was named.
-  if (!fileUrl.startsWith(prefix)) throw new Error("更新包路径无效");
-  const segment = fileUrl.slice(prefix.length);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(segment)) {
-    throw new Error("更新包文件名无效");
-  }
-  return segment;
-}
-
-/** Resolve only APK endpoints against the separately pinned HTTPS update origin. */
-export function artifactUrl(updateOrigin: string, fileUrl: string): string {
-  const url = new URL(updateOrigin);
-  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new Error("应用更新源地址无效");
-  if (fileUrl !== "/v1/updates/apk/manifest") artifactFileName(fileUrl);
-  return url.origin + fileUrl;
+/** Match the Gateway's public APK route, excluding the reserved manifest segment. */
+export function isGatewayApkPath(fileUrl: string): boolean {
+  return fileUrl !== "/v1/updates/apk/manifest"
+    && /^\/v1\/updates\/apk\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(fileUrl)
+    && !/[\r\n]$/.test(fileUrl);
 }
 
 /** One-line status copy for the settings row. */

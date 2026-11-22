@@ -42,6 +42,7 @@ export interface NativeSocketEvent {
   message?: string;
   /** Stable native error code for `event === "error"` (e.g. `ERR_TLS_PIN_MISMATCH`). */
   errorCode?: string;
+  httpStatus?: number;
   expectedSpkiB64?: string;
   actualSpkiB64?: string;
 }
@@ -72,11 +73,10 @@ export interface NativeDownloadedApk {
 
 /** Persisted native task state; the event payload has this same shape. */
 export interface NativeUpdateDownloadState {
-  url: string;
-  expectedSpkiB64: string;
+  origin: string;
+  fileUrl: string;
   expectedSha256: string;
   expectedSizeBytes: number;
-  fileName: string;
   status: "downloading" | "verifying" | "ready" | "failed";
   receivedBytes: number;
   totalBytes: number;
@@ -321,6 +321,7 @@ export interface DshMobileNativeApi {
   // ---- app-local userspace network node (independent of bridge bindings) ------------
   tailnetStatus(): Promise<TailnetSnapshot>;
   tailnetStart(): Promise<TailnetSnapshot>;
+  tailnetRestart?(): Promise<TailnetSnapshot>;
   tailnetStartWithAuthKey(authKey: string, hostname: string): Promise<TailnetSnapshot>;
   tailnetLogin(): Promise<TailnetSnapshot>;
   tailnetStop(): Promise<TailnetSnapshot>;
@@ -347,13 +348,12 @@ export interface DshMobileNativeApi {
 
   // ---- app build info + APK update (contracts/update.ts, protocol §15) ----------------
   getAppBuildInfo(): Promise<NativeAppBuildInfo>;
-  /** Streams to app cache, verifies sha256+size, returns the verified path. */
+  requestUpdateManifest(): Promise<{ status: number; body: string }>;
+  /** Streams from the configured Gateway, verifies sha256+size, returns the cached path. */
   downloadUpdateApk(
-    url: string,
-    expectedSpkiB64: string,
+    fileUrl: string,
     expectedSha256: string,
-    expectedSizeBytes: number,
-    fileName: string
+    expectedSizeBytes: number
   ): Promise<NativeDownloadedApk>;
   getUpdateDownloadState(): Promise<NativeUpdateDownloadState | null>;
   /** Rechecks SHA-256/size; permission settings may open with ERR_UPDATE_INSTALL_PERMISSION. */

@@ -33,17 +33,13 @@ window.__ModuleLoader__.load({
     var NS = "mobile-bridge";
     /** Bundle package name, the key `plugins.bundle.config` is registered under. */
     var BUNDLE = "@dsh-mobile/bridge";
-    /**
-     * The pairing page the Host registers on the DSH Web server. Relative to the
-     * GUI origin, so it works behind a proxy prefix and needs no configured
-     * public URL; `target="_blank"` keeps the settings panel from being replaced.
-     */
-    var PAIR_PATH = "/mobile-bridge/pair";
+    /** The local bindings page uses the same DSH Web origin and session. */
+    var BINDINGS_PATH = "/mobile-bridge/bindings";
 
     var inject = ["slots", "locale", "configForms"];
 
     var zh = {
-      summary: "Tailscale 虚拟内网配对桥：手机 App 连本机 DSH 的端口与默认 Workspace。",
+      summary: "Tailscale 虚拟内网桥：手机 App 连本机 DSH 的端口与默认 Workspace。",
       title: "DSH Mobile Tailscale 桥",
       intro: "手机 App 通过这里配置的端口直连本机 DSH。所有改动写入当前 profile，重启 DSH 后生效。",
       loading: "正在读取 Host 配置…",
@@ -56,14 +52,9 @@ window.__ModuleLoader__.load({
       reset: "重置为默认",
       overridden: "已覆盖",
       restartHint: "改动只写入当前 profile；bridge 在启动时读取这些值，因此需要重启 DSH 才生效。",
-      pairTitle: "扫码配对",
-      pairHint: "手机 App 扫码即可连接本机。打开后二维码会显示在这里，也可以在同一页管理已配对设备。",
-      pairOpen: "➜ 打开扫码配对页",
-      pairUnavailable: "本机 Web 服务没有开放插件页面（headless 启动时如此）。改用下面的 loopback 管理地址。",
-      adminHint: "loopback 管理地址（仅本机、需要 admin token）：",
-      adminTokenHint: "token 在启动日志的「mobile-bridge admin (loopback only)」一行，或读文件：",
-      copied: "已复制",
-      copy: "复制",
+      bindingsTitle: "本机设备绑定",
+      bindingsHint: "查看或撤销现有本机绑定。新手机请在 Cetus App 登录平台并完成登记。",
+      bindingsOpen: "管理本机设备绑定",
       restarted: "需重启",
       invalid: "有字段格式不正确，先修正再保存。",
       "f:hostName": "电脑显示名称",
@@ -96,14 +87,9 @@ window.__ModuleLoader__.load({
       reset: "Reset to default",
       overridden: "Overridden",
       restartHint: "Changes are written to the active profile only; the bridge reads them at start-up, so a DSH restart is required.",
-      pairTitle: "Scan to pair",
-      pairHint: "Pair the phone app by scanning the QR code. That page also lists and revokes paired devices.",
-      pairOpen: "➜ Open the pairing page",
-      pairUnavailable: "This host exposes no plugin pages (as in a headless run). Use the loopback admin address below instead.",
-      adminHint: "Loopback admin address (this machine only, needs the admin token):",
-      adminTokenHint: "The token is on the start-up line “mobile-bridge admin (loopback only)”, or in the file:",
-      copied: "Copied",
-      copy: "Copy",
+      bindingsTitle: "Local device bindings",
+      bindingsHint: "View or revoke existing local bindings. To enroll a new phone, sign in to the platform in the Cetus app and complete device enrollment.",
+      bindingsOpen: "Manage local device bindings",
       restarted: "needs restart",
       invalid: "Some fields are invalid; fix them before saving.",
       "f:hostName": "Computer display name",
@@ -151,9 +137,8 @@ window.__ModuleLoader__.load({
       primary: { background: "var(--dsw-alias-button-primary-fill, #2563eb)", borderColor: "transparent", color: "var(--dsw-alias-label-primary-inverted, #fff)" },
       status: { fontSize: "12px", color: "var(--dsw-alias-label-tertiary, #6b7280)" },
       error: { fontSize: "12px", color: "var(--dsw-alias-state-error-primary, #dc2626)" },
-      mono: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "12px", color: "var(--dsw-alias-label-secondary, inherit)" },
       divider: { height: "0.5px", background: "var(--dsw-alias-border-l2, #e2e8f0)", margin: "2px 0" },
-      pairBox: { display: "flex", flexDirection: "column", gap: "8px", padding: "14px 16px", borderRadius: "12px", background: "var(--dsw-alias-bg-layer-3, #eef2f7)" },
+      bindingsBox: { display: "flex", flexDirection: "column", gap: "8px", padding: "14px 16px", borderRadius: "12px", background: "var(--dsw-alias-bg-layer-3, #eef2f7)" },
       link: { display: "inline-flex", alignItems: "center", gap: "6px", alignSelf: "flex-start", padding: "8px 16px", fontSize: "13px", fontWeight: 600, borderRadius: "8px", textDecoration: "none", background: "var(--dsw-alias-button-primary-fill, #2563eb)", color: "var(--dsw-alias-label-primary-inverted, #fff)" },
     };
 
@@ -291,9 +276,6 @@ window.__ModuleLoader__.load({
 
         var value = snapshot.value || {};
         var editable = snapshot.writable !== false;
-        // The loopback admin port is a *start-up* value, so the displayed hint
-        // follows the saved config, not the user's unsaved draft.
-        var adminBase = "http://127.0.0.1:" + String(value.adminPort === undefined ? 3781 : value.adminPort);
         var rows = FIELDS.map(function (field) {
           var overridden = snapshot.user !== undefined && snapshot.user !== null && Object.prototype.hasOwnProperty.call(snapshot.user, field.key);
           var field_hint = t("h:" + field.key);
@@ -326,14 +308,10 @@ window.__ModuleLoader__.load({
         });
 
         return h("div", { style: S.card },
-          // The pairing entry comes FIRST: it is the reason the plugin exists and
-          // the one thing a user could not discover before. It is a real link to
-          // the Host-served page (/mobile-bridge/pair), authenticated by the DSH
-          // browser session, so it never carries a credential of its own.
-          h("div", { style: S.pairBox },
-            h("h3", { style: S.heading }, t("pairTitle")),
-            h("p", { style: S.hint }, t("pairHint")),
-            h("a", { style: S.link, href: PAIR_PATH, target: "_blank", rel: "noreferrer" }, t("pairOpen")),
+          h("div", { style: S.bindingsBox },
+            h("h3", { style: S.heading }, t("bindingsTitle")),
+            h("p", { style: S.hint }, t("bindingsHint")),
+            h("a", { style: S.link, href: BINDINGS_PATH, target: "_blank", rel: "noreferrer" }, t("bindingsOpen")),
           ),
           h("div", { style: S.divider }),
           h("h3", { style: S.heading }, t("title")),
@@ -341,8 +319,6 @@ window.__ModuleLoader__.load({
           rows,
           h("div", { style: S.divider }),
           h("p", { style: S.hint }, t("restartHint")),
-          h("p", { style: S.hint }, t("adminHint"), " ", h("span", { style: S.mono }, adminBase + "/admin/bindings?format=html&token=…")),
-          h("p", { style: S.hint }, t("adminTokenHint"), " ", h("span", { style: S.mono }, "$DSH_HOME/mobile-bridge/admin.token")),
           editable ? null : h("p", { style: S.hint }, t("readonly")),
           h("div", { style: S.actions },
             h("button", { type: "button", style: Object.assign({}, S.button, S.primary), disabled: !editable || ui.busy, onClick: save }, ui.busy ? t("saving") : t("save")),

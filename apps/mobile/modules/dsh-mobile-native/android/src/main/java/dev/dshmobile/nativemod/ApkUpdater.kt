@@ -12,19 +12,23 @@ import android.provider.Settings
 import android.util.AtomicFile
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import okhttp3.Call
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 /** Application-scoped owner. Expo module destruction only removes that runtime's listeners. */
 internal class ApkUpdater private constructor(private val context: Context) {
   private val lock = Any()
   private val main = Handler(Looper.getMainLooper())
   private val installExecutor = Executors.newSingleThreadExecutor()
+  // Lives with the download service and carries no platform account state.
+  private val client by lazy { createPlatformHttpsClient() }
   private val stateFile = AtomicFile(File(context.noBackupFilesDir, "dsh-update-download.json"))
   private val listeners = mutableMapOf<Any, (Map<String, Any?>) -> Unit>()
   private data class Waiter(val owner: Any, val taskId: String, val completion: (Map<String, Any?>?, Throwable?) -> Unit)
@@ -43,8 +47,8 @@ internal class ApkUpdater private constructor(private val context: Context) {
     private fun active(state: Map<String, Any?>?) = state?.get("status") in listOf("downloading", "verifying")
     private fun number(state: Map<String, Any?>, key: String) = (state[key] as? Number)?.toLong() ?: 0L
     private fun request(state: Map<String, Any?>) = UpdateDownloadRequest.create(
-      state["url"] as String, state["expectedSpkiB64"] as String, state["expectedSha256"] as String,
-      number(state, "expectedSizeBytes").toDouble(), state["fileName"] as String,
+      state["origin"] as String, state["fileUrl"] as String, state["expectedSha256"] as String,
+      number(state, "expectedSizeBytes").toDouble(),
     )
     private fun jsonMap(json: JSONObject): Map<String, Any?> = json.keys().asSequence().associateWith { key ->
       json.get(key).let { if (it == JSONObject.NULL) null else it }
@@ -61,8 +65,25 @@ internal class ApkUpdater private constructor(private val context: Context) {
     waiters.removeAll { it.owner === owner }
   }
 
-  fun getState(): Map<String, Any?>? {
-    val state = synchronized(lock) { snapshot?.toMap() } ?: return null
+  fun requestManifest(origin: PlatformOrigin): Map<String, Any> {
+    val request = Request.Builder().url(origin.origin + UpdateDownloadRequest.MANIFEST_PATH)
+      .header("Accept", "application/json").get().build()
+    val call = client.newCall(request)
+    call.timeout().timeout(PlatformTransportPolicy.DEFAULT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    return try {
+      call.execute().use { response ->
+        if (PlatformTransportPolicy.isRedirect(response.code)) {
+          throw PlatformApiException(PlatformApiException.REDIRECT, "Gateway update manifest must not redirect")
+        }
+        mapOf("status" to response.code, "body" to if (response.code == 200) readCapped(response) else "")
+      }
+    } catch (error: IOException) {
+      throw PlatformTransportPolicy.classifyFailure(error)
+    }
+  }
+
+  fun getState(origin: String): Map<String, Any?>? {
+    val state = synchronized(lock) { snapshot?.takeIf { it["origin"] == origin }?.toMap() } ?: return null
     if (state["status"] == "ready") {
       val file = artifact(request(state).expectedSha256)
       if (!file.isFile || file.length() != number(state, "expectedSizeBytes")) {
@@ -87,7 +108,7 @@ internal class ApkUpdater private constructor(private val context: Context) {
       // sticky service after ordinary process reclamation; foreground launch limits apply.
       startServiceIfNeeded()
     }
-    return synchronized(lock) { snapshot?.toMap() }
+    return synchronized(lock) { snapshot?.takeIf { it["origin"] == origin }?.toMap() }
   }
 
   fun download(spec: UpdateDownloadRequest, owner: Any, completion: (Map<String, Any?>?, Throwable?) -> Unit) {
@@ -101,9 +122,9 @@ internal class ApkUpdater private constructor(private val context: Context) {
       } else {
         val taskId = UUID.randomUUID().toString()
         snapshot = mapOf(
-          "taskId" to taskId, "url" to spec.url, "expectedSpkiB64" to spec.expectedSpkiB64,
+          "taskId" to taskId, "origin" to spec.origin, "fileUrl" to spec.fileUrl,
           "expectedSha256" to spec.expectedSha256, "expectedSizeBytes" to spec.expectedSizeBytes,
-          "fileName" to spec.fileName, "status" to "downloading", "receivedBytes" to partial(spec.expectedSha256).length(),
+          "status" to "downloading", "receivedBytes" to partial(spec.expectedSha256).length(),
           "totalBytes" to spec.expectedSizeBytes, "bytesPerSecond" to 0L, "attempt" to 0,
           "installedVersionCodeAtDownload" to installedVersionCode(),
           "eventSequence" to number(current ?: emptyMap(), "eventSequence"),
@@ -158,7 +179,6 @@ internal class ApkUpdater private constructor(private val context: Context) {
     }
     val taskId = state["taskId"] as String
     val spec = request(state)
-    val client = PinnedClient(spec.expectedSpkiB64) // Lifetime is independent of the Expo module.
     val part = partial(spec.expectedSha256)
     val target = artifact(spec.expectedSha256)
     try {
@@ -171,15 +191,13 @@ internal class ApkUpdater private constructor(private val context: Context) {
         var lastAttempt = 0
         publish(taskId, mapOf("status" to "downloading", "receivedBytes" to lastBytes, "bytesPerSecond" to 0L))
         UpdateApkTransfer.download(spec, part, execute = { httpRequest ->
-          val call: Call = client.httpClient.newCall(httpRequest)
+          val call = client.newCall(httpRequest)
           service.activeCall = call
           try {
             service.checkRunning()
             call.execute()
-          } catch (error: IOException) {
-            val mismatch = client.consumePinMismatch()
-            if (mismatch != null) throw PinnedTransportException("ERR_TLS_PIN_MISMATCH", mismatch.message ?: "TLS pin mismatch", mismatch.actualSpkiB64, error)
-            throw error
+          } catch (error: SSLException) {
+            throw PinnedTransportException("ERR_UPDATE_TLS", "Gateway HTTPS connection failed", cause = error)
           }
         }, progress = { bytes, attempt ->
           val now = SystemClock.elapsedRealtime()
@@ -217,7 +235,6 @@ internal class ApkUpdater private constructor(private val context: Context) {
       fail(taskId, error)
     } finally {
       service.activeCall = null
-      client.dispose()
       synchronized(lock) { if (workerTaskId == taskId) workerTaskId = null }
     }
   }
@@ -284,7 +301,7 @@ internal class ApkUpdater private constructor(private val context: Context) {
   }
 
   /** User-initiated only. Hash on a separate executor, then request permission/installer on main. */
-  fun install(path: String, activity: Activity, completion: (Throwable?) -> Unit) {
+  fun install(path: String, origin: String, activity: Activity, completion: (Throwable?) -> Unit) {
     installExecutor.execute {
       var digest: String? = null
       try {
@@ -298,7 +315,9 @@ internal class ApkUpdater private constructor(private val context: Context) {
           val record = metadata(digest).openRead().use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
           request(jsonMap(record)).also { installing.add(digest) }
         }
-        if (saved.expectedSha256 != digest) throw PinnedTransportException("ERR_UPDATE_BAD_PATH", "cache metadata digest differs from path")
+        if (saved.expectedSha256 != digest || saved.origin != origin) {
+          throw PinnedTransportException("ERR_UPDATE_BAD_PATH", "cached APK does not match this Gateway and digest")
+        }
         try {
           UpdateApkTransfer.verify(file, saved.expectedSha256, saved.expectedSizeBytes)
         } catch (error: UpdateIntegrityException) {

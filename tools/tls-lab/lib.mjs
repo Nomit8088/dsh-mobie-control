@@ -5,7 +5,7 @@
  * SHA-256 pinning (base64url), and the exact Node/ws client behavior for a
  * pinned WSS connection. Lab only — not shipped to production.
  *
- * Docs: docs/archive/design/security-v1-draft.md §4.1, docs/shared/protocol.md §3.2.1 (`fp` in QR payload).
+ * Docs: docs/shared/protocol.md §3.2.1 (`fp` in QR payload).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';

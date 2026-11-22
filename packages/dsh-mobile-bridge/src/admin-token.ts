@@ -1,5 +1,5 @@
 /**
- * Admin bearer token for the loopback admin API (docs/archive/design/security-v1-draft.md §17.2).
+ * Admin bearer token for the loopback admin API (docs/shared/security.md).
  *
  * Stored next to the bridge state at `<dataDir>/admin.token`:
  *   - 32 random bytes, base64url without padding (43 chars), one trailing "\n";

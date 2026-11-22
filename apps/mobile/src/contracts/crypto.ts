@@ -3,7 +3,7 @@
  *
  * The Android implementation must keep the Ed25519 private key in secure
  * storage and never expose it to JS; JS only sends signing-context text and
- * receives a base64url signature (docs/archive/design/security-v1-draft.md §5.1, §11). The Node
+ * receives a base64url signature (docs/shared/security.md). The Node
  * implementation (tests/e2e) uses WebCrypto and an in-memory/文件 key for the
  * fake phone only.
  */

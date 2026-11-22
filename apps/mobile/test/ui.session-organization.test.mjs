@@ -1,6 +1,6 @@
 /**
  * Pure-logic coverage for the home screen's session organisation surface
- * (docs/archive/handoff/2026-10-21-session-organization.md §4.3, §4.4).
+ * (docs/shared/protocol.md §5.8).
  *
  * The React components themselves need a device renderer, so the decisions worth
  * locking down — sheet copy and order, dragging eligibility, and the

@@ -12,10 +12,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Offline integration of the actual TLS, SOCKS, cache and transport production sources. */
 object TailnetPinnedTlsTest {
   private lateinit var certificates: Path
-  private val names = listOf("https-valid", "https-wrong-pin", "socks-rejected", "cancel-before-dispatch", "cancel-after-dispatch", "retire-after-dispatch", "wss-valid", "wss-wrong-pin", "wss-close-before-open", "wss-close-during-upgrade", "wss-retire-during-upgrade", "queued-work-retired", "route-wait-work-retired")
+  private val names = listOf("https-valid", "https-wrong-pin", "socks-rejected", "cancel-before-dispatch", "cancel-after-dispatch", "retire-after-dispatch", "wss-valid", "wss-wrong-pin", "wss-http-404", "wss-http-503", "wss-close-before-open", "wss-close-during-upgrade", "wss-retire-during-upgrade", "queued-work-retired", "route-wait-work-retired")
   @JvmStatic fun main(args: Array<String>) {
     certificates = Path.of(args.single())
-    val tests: List<() -> Unit> = listOf(::httpsValid, ::httpsWrongPin, ::socksRejected, ::cancelBeforeDispatch, { cancelledAfterDispatch(false) }, { cancelledAfterDispatch(true) }, ::wssValid, ::wssWrongPin, ::wssCloseBeforeOpen, { wssCloseDuringUpgrade(false) }, { wssCloseDuringUpgrade(true) }, { queuedWorkRetired(false) }, { queuedWorkRetired(true) })
+    val tests: List<() -> Unit> = listOf(::httpsValid, ::httpsWrongPin, ::socksRejected, ::cancelBeforeDispatch, { cancelledAfterDispatch(false) }, { cancelledAfterDispatch(true) }, ::wssValid, ::wssWrongPin, { wssHttpRejected(404, "ERR_BRIDGE_ENDPOINT_NOT_FOUND") }, { wssHttpRejected(503, "ERR_BRIDGE_UNAVAILABLE") }, ::wssCloseBeforeOpen, { wssCloseDuringUpgrade(false) }, { wssCloseDuringUpgrade(true) }, { queuedWorkRetired(false) }, { queuedWorkRetired(true) })
     val failures = ArrayList<Throwable>()
     tests.forEachIndexed { index, test ->
       try { test(); println("PASS ${names[index]}") }
@@ -179,6 +179,19 @@ object TailnetPinnedTlsTest {
       check(error["errorCode"] == "ERR_TLS_PIN_MISMATCH" && error["actualSpkiB64"] == h.tls.pin)
       h.event("close"); assertNoApplicationRequest(h)
       check(h.history.none { it["event"] == "open" || it["event"] == "text" })
+    }
+  }
+  private fun wssHttpRejected(status: Int, expectedCode: String) {
+    Harness("wss-http-$status") { socket, _ ->
+      val reason = if (status == 503) "Service Unavailable" else "Not Found"
+      socket.outputStream.write("HTTP/1.1 $status $reason\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+      socket.outputStream.flush()
+    }.use { h ->
+      h.transport.openSocket(h.wss, h.tls.pin, 1)
+      val error = h.event("error")
+      check(error["errorCode"] == expectedCode && error["httpStatus"] == status) { "Expected $expectedCode/$status, got $error" }
+      h.event("close")
+      h.tls.done.bounded(); h.proxy.done.bounded()
     }
   }
   private fun wssCloseBeforeOpen() {

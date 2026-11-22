@@ -9,8 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  artifactFileName,
-  artifactUrl,
+  isGatewayApkPath,
   decideUpdate,
   decodeBase64Url,
   describeUpdateRefusal,
@@ -61,24 +60,15 @@ test("every refusal reason has user-facing copy", () => {
   assert.equal(describeUpdateRefusal("signature").includes("signature"), false);
 });
 
-test("artifactFileName takes only the last segment and refuses anything else", () => {
-  assert.equal(artifactFileName("/v1/updates/apk/dsh-mobile-7.apk"), "dsh-mobile-7.apk");
+test("Gateway APK path permits only one public artifact segment", () => {
+  assert.equal(isGatewayApkPath("/v1/updates/apk/dsh-mobile-7.apk"), true);
   for (const bad of [
-    "/v1/updates/apk/",
-    "/v1/updates/apk/..",
-    "/v1/updates/apk/a/b.apk",
-    "/v1/updates/apk/" + "a".repeat(200),
-    "/v1/updates/apk/.hidden",
+    "/v1/updates/apk/", "/v1/updates/apk/..", "/v1/updates/apk/a/b.apk",
+    "/v1/updates/apk/" + "a".repeat(200), "/v1/updates/apk/.hidden", "/v1/updates/apk/manifest",
+    "https://other.example/v1/updates/apk/x.apk", "//other.example/x.apk", "/v1/updates/apk/x.apk?q=1",
   ]) {
-    assert.throws(() => artifactFileName(bad), /无效/, bad);
+    assert.equal(isGatewayApkPath(bad), false, bad);
   }
-});
-
-test("artifactUrl resolves only against the independent pinned HTTPS origin", () => {
-  assert.equal(artifactUrl("https://updates.example:8443", "/v1/updates/apk/x.apk"), "https://updates.example:8443/v1/updates/apk/x.apk");
-  assert.throws(() => artifactUrl("wss://updates.example", "/v1/updates/apk/x.apk"), /无效/);
-  assert.throws(() => artifactUrl("https://updates.example/path", "/v1/updates/apk/x.apk"), /无效/);
-  assert.throws(() => artifactUrl("https://updates.example", "//evil.example/x.apk"), /无效/);
 });
 
 test("downloadMatchesManifest rejects a swapped or truncated file", () => {

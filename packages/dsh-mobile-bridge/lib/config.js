@@ -33,7 +33,7 @@ export const Config = z.object({
         .default(3780)
         .description("手机连接的端口（TLS/WSS）。修改后需要重启 DSH 才会生效。")
         .volatile(),
-    /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
+    /** Display name advertised in `challenge`/`hello_ok`. */
     hostName: z
         .string()
         .description("电脑在手机上显示的名称。留空则使用「DSH Host」。")
@@ -51,8 +51,6 @@ export const Config = z.object({
         .default(3781)
         .description("本机管理页面端口（仅 127.0.0.1）。修改后需要重启 DSH 才会生效。")
         .volatile(),
-    /** Pairing code lifetime. */
-    pairTtlMs: z.number().step(1).min(1000),
     /** Message window used for session subscribe and history. */
     maxMessages: z
         .number()

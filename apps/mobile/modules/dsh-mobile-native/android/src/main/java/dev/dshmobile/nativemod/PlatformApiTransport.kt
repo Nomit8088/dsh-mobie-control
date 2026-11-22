@@ -15,17 +15,19 @@ internal data class PlatformApiResponse(
   val connectionGeneration: Long,
 )
 
-/** System DNS, HTTPS trust store and hostname verifier for the single public platform origin. */
+/** System DNS, HTTPS trust store and hostname verifier for the public Gateway. */
+internal fun createPlatformHttpsClient(): OkHttpClient = OkHttpClient.Builder()
+  .followRedirects(false)
+  .followSslRedirects(false)
+  .connectTimeout(10, TimeUnit.SECONDS)
+  .readTimeout(20, TimeUnit.SECONDS)
+  .writeTimeout(20, TimeUnit.SECONDS)
+  .build()
+
 internal class PlatformApiTransport(configuredOrigin: String, bootId: String) {
   val origin: PlatformOrigin = PlatformTransportPolicy.parseOrigin(configuredOrigin)
   private val gate = PlatformGenerationGate(bootId)
-  private val client = OkHttpClient.Builder()
-    .followRedirects(false)
-    .followSslRedirects(false)
-    .connectTimeout(10, TimeUnit.SECONDS)
-    .readTimeout(20, TimeUnit.SECONDS)
-    .writeTimeout(20, TimeUnit.SECONDS)
-    .build()
+  private val client = createPlatformHttpsClient()
   @Volatile private var disposed = false
   private val inFlight = HashMap<Int, okhttp3.Call>()
   private val inFlightLock = Any()
@@ -144,24 +146,24 @@ internal class PlatformApiTransport(configuredOrigin: String, bootId: String) {
     }
   }
 
-  private fun readCapped(response: okhttp3.Response): String {
-    val source = response.body?.source() ?: return ""
-    val buffer = Buffer()
-    var total = 0L
-    while (true) {
-      val read = source.read(buffer, 8_192L)
-      if (read == -1L) break
-      total += read
-      if (total > PlatformTransportPolicy.MAX_BODY_BYTES) {
-        throw PlatformApiException(PlatformApiException.RESPONSE_TOO_LARGE, "platform response too large")
-      }
-    }
-    return buffer.readString(Charsets.UTF_8)
-  }
-
   fun dispose() {
     disposed = true
     cancelAll()
     client.dispatcher.executorService.shutdown()
   }
+}
+
+internal fun readCapped(response: okhttp3.Response): String {
+  val source = response.body?.source() ?: return ""
+  val buffer = Buffer()
+  var total = 0L
+  while (true) {
+    val read = source.read(buffer, 8_192L)
+    if (read == -1L) break
+    total += read
+    if (total > PlatformTransportPolicy.MAX_BODY_BYTES) {
+      throw PlatformApiException(PlatformApiException.RESPONSE_TOO_LARGE, "platform response too large")
+    }
+  }
+  return buffer.readString(Charsets.UTF_8)
 }

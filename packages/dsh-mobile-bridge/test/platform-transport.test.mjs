@@ -50,3 +50,16 @@ test("non-exact targets never resolve to legacy v2 either", () => {
   assert.equal(decideTransportUpgrade("/mobile/v2/", false, false).action, "reject");
   assert.deepEqual(decideTransportUpgrade("/mobile/v2", false, false), { action: "v2" });
 });
+
+test("reject statuses distinguish unavailable /mobile/v3 in platform mode (503) from unknown/blocked routes (404)", () => {
+  assert.deepEqual(decideTransportUpgrade("/mobile/v3", true, false), {
+    action: "reject",
+    status: 503,
+    reason: "platform business path unavailable",
+  });
+  assert.equal(decideTransportUpgrade("/mobile/v3", false, false).status, 404);
+  assert.equal(decideTransportUpgrade("/mobile/v2", true, false).status, 404);
+  assert.equal(decideTransportUpgrade("/mobile/v2", true, true).status, 404);
+  assert.equal(decideTransportUpgrade("/mobile/v3?x=1", true, false).status, 404);
+  assert.equal(decideTransportUpgrade("/unknown", true, false).status, 404);
+});

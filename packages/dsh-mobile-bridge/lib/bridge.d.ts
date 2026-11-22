@@ -96,7 +96,6 @@ export declare class Bridge {
     private readonly config;
     private readonly dataDir;
     private store;
-    private pairing;
     private sessions;
     /** Cold-title recovery for historical sessions without a cached projection. */
     private titleSummaries;
@@ -114,7 +113,7 @@ export declare class Bridge {
     private transport;
     private platformPlane;
     private admin;
-    /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
+    /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     private adminToken;
     private adminTokenPath;
     private adminTokenCreated;
@@ -136,8 +135,7 @@ export declare class Bridge {
     start(): Promise<void>;
     private initializeStore;
     private startOwnerWithRetry;
-    private issuePairing;
-    private handlePairClaim;
+    private bindProviderOnce;
     /**
      * Build and start the platform plane when a trusted public HTTPS origin is
      * configured. Trust bootstrap is best-effort: a network failure halts new
@@ -217,7 +215,6 @@ export declare class Bridge {
     private accountAuthority;
     private adminAccountStatus;
     private adminInitializeAccount;
-    private adminNewPairing;
     private adminBindings;
     private adminRevoke;
     private log;
@@ -231,7 +228,7 @@ export declare class Bridge {
      */
     private announce;
     /**
-     * Serve the pairing and device pages from the DSH Web server, so the GUI has
+     * Serve the legacy device bindings pages from the DSH Web server, so the GUI has
      * an entry point a user can actually click (see web-pages.ts for why). Both
      * halves are optional: without a route registry or the browser-session guard
      * the plugin keeps working through the loopback admin listener alone.

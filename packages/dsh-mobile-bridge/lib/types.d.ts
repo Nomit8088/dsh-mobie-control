@@ -6,7 +6,7 @@ export interface BridgeConfig {
     host?: string;
     /** TLS listener port (default 3780). */
     port?: number;
-    /** Display name advertised in challenge/hello_ok and the QR payload. */
+    /** Display name advertised in challenge/hello_ok. */
     hostName?: string;
     /** Directory holding bridge-state.json; defaults to $DSH_HOME/mobile-bridge. */
     dataDir?: string;
@@ -14,8 +14,6 @@ export interface BridgeConfig {
     adminHost?: string;
     /** Admin listener port (default 3781). */
     adminPort?: number;
-    /** Pairing code lifetime; defaults to 60s. */
-    pairTtlMs?: number;
     /** Message window used for session subscribe/history. */
     maxMessages?: number;
     /** Per-message outbound backpressure budget. */
@@ -98,10 +96,5 @@ export interface HostDescriptor {
     platform: string;
     dshVersion: string;
     bridgeVersion: string;
-}
-export interface PairingCodeInfo {
-    code: string;
-    expiresAt: number;
-    pairingUri: string;
 }
 export {};

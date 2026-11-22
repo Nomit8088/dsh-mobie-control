@@ -1,7 +1,6 @@
 /**
  * Tailnet TLS material: a persistent self-signed certificate whose SPKI
- * SHA-256 fingerprint is the pairing trust anchor (docs/archive/design/security-v1-draft.md §4.1,
- * docs/shared/protocol.md §2.1).
+ * SHA-256 fingerprint pins the business connection (docs/shared/security.md).
  */
 import { createHash, createPublicKey, X509Certificate } from "node:crypto";
 import { networkInterfaces } from "node:os";

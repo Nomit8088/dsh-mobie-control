@@ -49,6 +49,8 @@ test("diagnostic labels distinguish blocked grants, stages, network readiness an
   assert.match(failureLabel({ ...failed, detail: "missing-phone-grant" }, "连接实例"), /activate.*此手机缺少实例授权.*HTTP 403.*missing-phone-grant/);
   assert.match(failureLabel({ ...failed, detail: "missing-member" }, "连接实例"), /缺少实例成员资格/);
   assert.match(failureLabel({ ...failure, code: "ERR_TAILNET_PAUSED" }, "syncTime"), /syncTime.*暂停.*ERR_TAILNET_PAUSED/);
+  assert.match(failureLabel({ ...failure, code: "ERR_BRIDGE_UNAVAILABLE", stage: "ws" }, "连接实例"), /ws.*暂未就绪.*ERR_BRIDGE_UNAVAILABLE/);
+  assert.match(failureLabel({ ...failure, code: "ERR_BRIDGE_ENDPOINT_NOT_FOUND", stage: "ws" }, "连接实例"), /ws.*HTTP 404.*ERR_BRIDGE_ENDPOINT_NOT_FOUND/);
   assert.match(failureLabel({ ...failure, error: "storage", stage: "acceptScope" }, "连接实例"), /acceptScope.*安全存储/);
   assert.doesNotMatch(failureLabel({ ...failed, code: "secret-server-body", detail: "secret-detail" }, "连接实例"), /secret/);
 });

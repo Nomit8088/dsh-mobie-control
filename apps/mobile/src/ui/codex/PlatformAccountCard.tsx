@@ -41,7 +41,7 @@ export function PlatformAccountCard({ client, overlay, clipboard }: {
       if (!result.ok) return failureLabel(result, "登记手机");
       if (!signal.aborted) overlay?.refresh();
     })} />}
-    {overlay && <ActionButton label="刷新托管网络状态" onPress={() => overlay.refresh()} disabled={busy} />}
+    {overlay && <ActionButton label="刷新托管网络状态" onPress={() => overlay.refresh({ recover: true })} disabled={busy} />}
     <ActionButton size="sm" label={diagnostics ? "收起平台诊断" : "查看平台诊断"} onPress={() => setDiagnostics(!diagnostics)} />
     {diagnostics && <>
       <Text selectable style={muted}>{lines.join("\n") || "暂无平台请求记录"}</Text>

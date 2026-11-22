@@ -50,37 +50,39 @@ function trustStore(dir, platform) {
 /** Real bridge-side handshake session + a producer-shaped device binding. */
 export function fixture(options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "app-business-"));
-  const platform = keypair();
+  const hostId = options.hostId ?? HOST_ID;
+  const socketUrl = options.socketUrl ?? SOCKET_URL;
+  const platform = options.identity?.platform ?? keypair();
   const host = keypair();
-  const device = keypair();
-  const now = Date.now();
-  const accountId = id("acc_");
-  const registrationId = id("reg_");
+  const device = options.identity?.device ?? keypair();
+  const now = options.identity?.now ?? Date.now();
+  const accountId = options.identity?.accountId ?? id("acc_");
+  const registrationId = options.identity?.registrationId ?? id("reg_");
   const deviceId = `d_${"2".repeat(32)}`;
   const leaseId = id("lease_");
-  const loginSessionId = id("ls_");
+  const loginSessionId = options.identity?.loginSessionId ?? id("ls_");
   const bindingId = platformBindingIdFromDigest(sha256(platformBindingIdInput({ platformId: PLATFORM,
-    platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId, deviceId,
+    platformOrigin: ORIGIN, accountId, hostId, registrationId, deviceId,
     deviceKeyFingerprint: device.fingerprint })).toString("hex"));
   const authEpoch = { account: 1, host: 1, registration: 1, membership: 1, grant: 1 };
   const policy = {
-    schemaVersion: 1, hostId: HOST_ID, policyRevision: 5, mode: options.shared ? "shared" : "exclusive", hostEpoch: 1,
+    schemaVersion: 1, hostId, policyRevision: 5, mode: options.shared ? "shared" : "exclusive", hostEpoch: 1,
     hostStatus: "enabled", hostApproval: "approved", exclusiveOwnerAccountId: options.shared ? null : accountId,
     issuedAt: now - 1000, expiresAt: now + 12 * 3600 * 1000,
     members: [{ accountId, status: "enabled", membershipEpoch: 1 }],
-    phoneGrants: [{ accountId, hostId: HOST_ID, registrationId, deviceId, status: "enabled", grantEpoch: 1 }],
-    subjectEpochs: [{ accountId, hostId: HOST_ID, registrationId, deviceId, authEpoch,
+    phoneGrants: [{ accountId, hostId, registrationId, deviceId, status: "enabled", grantEpoch: 1 }],
+    subjectEpochs: [{ accountId, hostId, registrationId, deviceId, authEpoch,
       accountStatus: "active", registrationStatus: "enabled", registrationApproval: "approved" }],
     revokedLoginSessions: [],
   };
-  const leasePayload = { schemaVersion: 1, accountId, hostId: HOST_ID, registrationId, deviceId,
+  const leasePayload = { schemaVersion: 1, accountId, hostId, registrationId, deviceId,
     leaseId, loginSessionId, deviceKeyFingerprint: device.fingerprint, authEpoch, policyRevision: 5,
     issuedAt: now, expiresAt: now + DAY, loginAbsoluteExpiresAt: now + 2 * DAY };
   const leaseEnvelope = signEnvelope({ schemaVersion: 1, purpose: "business-lease", issuer: PLATFORM,
-    audience: { kind: "host", hostId: HOST_ID }, kid: platform.fingerprint, payload: leasePayload }, platform.pair.privateKey);
+    audience: { kind: "host", hostId }, kid: platform.fingerprint, payload: leasePayload }, platform.pair.privateKey);
 
   const trust = trustStore(dir, platform);
-  const authority = new AuthorityStore({ filePath: join(dir, "authority.json"), hostId: HOST_ID });
+  const authority = new AuthorityStore({ filePath: join(dir, "authority.json"), hostId });
   authority.load({ freshOk: true });
   authority.mutate((draft) => { draft.policy = policy; draft.policyRevision = policy.policyRevision; });
   const binding = { bindingId, deviceId, devicePublicKey: device.b64,
@@ -88,7 +90,7 @@ export function fixture(options = {}) {
     ...(options.shared ? { accountId, registrationId } : {}) };
 
   const newHandshake = () => new PlatformHandshakeSession({
-    hostId: HOST_ID, hostSigner: { fingerprint: host.fingerprint, publicKey: host.b64,
+    hostId, hostSigner: { fingerprint: host.fingerprint, publicKey: host.b64,
       sign: (m) => new Uint8Array(sign(null, m, host.pair.privateKey)) },
     trust, authority,
     sharedVerified: () => options.shared === true,
@@ -99,14 +101,14 @@ export function fixture(options = {}) {
 
   const pinBytes = randomBytes(32);
   const verifiedBinding = {
-    platformId: PLATFORM, platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId,
-    deviceId, deviceKeyFingerprint: device.fingerprint, bindingId, socketUrl: SOCKET_URL,
+    platformId: PLATFORM, platformOrigin: ORIGIN, accountId, hostId, registrationId,
+    deviceId, deviceKeyFingerprint: device.fingerprint, bindingId, socketUrl,
     tlsSpkiSha256B64: pinBytes.toString("base64"),
     hostPublicKey: host.b64, hostKeyFingerprint: host.fingerprint, expiresAt: now + 2 * DAY,
   };
   return { newHandshake, trust, leaseEnvelope, leasePayload, verifiedBinding, pinBytes, bindingId, accountId, registrationId,
     deviceId, deviceFingerprint: device.fingerprint, devicePublicKey: device.b64,
-    loginSessionId, devicePair: device.pair, now };
+    loginSessionId, devicePair: device.pair, now, identity: { platform, device, accountId, registrationId, loginSessionId, now } };
 }
 
 function fakeAccount(f, options = {}) {
@@ -134,8 +136,9 @@ function fakeAccount(f, options = {}) {
       if (options.binding) return options.binding(input);
       return { ok: true, value: f.verifiedBinding };
     },
-    activate: async () => {
+    activate: async (input) => {
       calls.push("activate");
+      if (options.activation) return options.activation(input);
       return { ok: true, value: { signedLease: f.leaseEnvelope, lease: f.leasePayload } };
     },
     acceptScope: async (next) => {
@@ -148,7 +151,7 @@ function fakeAccount(f, options = {}) {
   };
 }
 
-function fakeTransport(f, rpcHandler = async () => { throw new Error("unexpected RPC"); }) {
+export function fakeTransport(f, rpcHandler = async () => { throw new Error("unexpected RPC"); }) {
   const opened = [];
   const sockets = [];
   return {

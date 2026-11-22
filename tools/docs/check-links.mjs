@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Check local Markdown destinations in maintained and archived repository documents. */
+/** Check local Markdown destinations in repository documents. */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve, relative } from 'node:path';
@@ -57,12 +57,6 @@ export function main(root = process.cwd()) {
     .filter(file => !file.startsWith('.verify-smoke/') && !file.startsWith('.tmp/'))
     .map(file => resolve(root, file));
   const result = checkDocuments(root, files);
-  const catalogPath = resolve(root, 'docs/archive/catalog.json');
-  if (existsSync(catalogPath)) {
-    for (const item of JSON.parse(readFileSync(catalogPath, 'utf8')).documents) {
-      if (!existsSync(resolve(root, item.to))) result.errors.push({ file: 'docs/archive/catalog.json', line: 1, destination: item.to, reason: 'migration destination missing' });
-    }
-  }
   for (const item of result.errors) console.error(`${item.file}:${item.line}: ${item.destination} (${item.reason})`);
   console.log(`Documentation: ${result.documents} Markdown files, ${result.checkedLinks} local links, ${result.errors.length} errors. External URLs and heading anchors are not checked.`);
   return result.errors.length ? 1 : 0;

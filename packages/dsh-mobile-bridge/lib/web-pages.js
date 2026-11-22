@@ -1,74 +1,13 @@
-import { BridgeError } from "@dsh-mobile/protocol";
-import { renderAccountSetupHtml, renderBindingsHtml, renderPairingHtml } from "./admin-html.js";
+import { renderBindingsHtml } from "./admin-html.js";
 import { assertRevokeConfirmation, projectBindings, readBody, reply, replyHtml, wantsHtml } from "./admin-shared.js";
 /** Path prefix claimed on the Host's Web server. */
 export const WEB_PAGES_PATH = "/mobile-bridge";
-/** Link table for the pages when they are served from the Web server. */
-export function webLinks() {
-    return {
-        pairPage: WEB_PAGES_PATH + "/pair",
-        bindingsPage: WEB_PAGES_PATH + "/bindings",
-        pairNewJson: WEB_PAGES_PATH + "/pair/new?format=json",
-        bindingsJson: WEB_PAGES_PATH + "/bindings?format=json",
-        revoke: WEB_PAGES_PATH + "/revoke",
-    };
-}
-/**
- * Route one request. Returns false when the pathname is not ours, so a caller
- * can treat the prefix as a shared namespace instead of a private one.
- */
 async function dispatch(deps, request, response, url) {
     const pathname = url.pathname;
     const html = wantsHtml(request, url);
     if ((request.method === "GET" || request.method === "HEAD") && (pathname === WEB_PAGES_PATH || pathname === WEB_PAGES_PATH + "/")) {
-        // The bare prefix is the entry point a link in the configuration page
-        // points at; landing on the QR page is the whole point of the feature.
-        response.writeHead(302, { location: WEB_PAGES_PATH + "/pair", "cache-control": "no-store" });
+        response.writeHead(302, { location: WEB_PAGES_PATH + "/bindings", "cache-control": "no-store" });
         response.end();
-        return;
-    }
-    const isPairNew = pathname === WEB_PAGES_PATH + "/pair" || pathname === WEB_PAGES_PATH + "/pair/new";
-    if ((request.method === "GET" || request.method === "POST") && isPairNew) {
-        const ip = url.searchParams.get("ip") || undefined;
-        let pairing;
-        try {
-            pairing = await deps.newPairing(ip);
-        }
-        catch (error) {
-            if (error instanceof BridgeError && error.code === "account/not-initialized" && deps.accountStatus !== undefined) {
-                const status = deps.accountStatus();
-                const hostId = String(status.hostId ?? "");
-                if (!html) {
-                    reply(response, 409, { error: error.message, code: error.code, hostId });
-                    return;
-                }
-                replyHtml(response, 409, renderAccountSetupHtml({
-                    hostId,
-                    action: WEB_PAGES_PATH + "/account/initialize",
-                    message: "这台电脑还没有本机账号。确认后才会签发配对码；旧授权不会被导入。",
-                }));
-                return;
-            }
-            throw error;
-        }
-        if (!html) {
-            reply(response, 200, pairing);
-            return;
-        }
-        const qr = pairing.qr ?? {};
-        const currentIp = ip || (qr.u ? new URL(String(qr.u)).hostname.replace(/^\[|\]$/g, "") : "");
-        replyHtml(response, 200, renderPairingHtml({
-            code: String(pairing.code || ""),
-            expiresAt: Number(pairing.expiresAt || 0),
-            pairingUri: String(pairing.pairingUri || ""),
-            wsUrl: String(qr.u || ""),
-            hostName: String(qr.hn || "我的电脑"),
-            hostId: String(qr.h || ""),
-            tlsFp: String(qr.fp || ""),
-            tailnetAddresses: Array.isArray(pairing.tailnetAddresses) ? pairing.tailnetAddresses : [],
-            currentIp,
-            links: webLinks(),
-        }));
         return;
     }
     if ((request.method === "GET" || request.method === "HEAD") && pathname === WEB_PAGES_PATH + "/bindings") {
@@ -77,10 +16,7 @@ async function dispatch(deps, request, response, url) {
             reply(response, 200, listing);
             return;
         }
-        // No token: the page authenticates with the session cookie, so the document
-        // carries nothing worth stealing. The link table is still required, because
-        // the page must link back to the QR screen.
-        replyHtml(response, 200, renderBindingsHtml({ ...projectBindings(listing), links: webLinks() }));
+        replyHtml(response, 200, renderBindingsHtml(projectBindings(listing), WEB_PAGES_PATH + "/revoke"));
         return;
     }
     if (request.method === "POST" && pathname === WEB_PAGES_PATH + "/revoke") {

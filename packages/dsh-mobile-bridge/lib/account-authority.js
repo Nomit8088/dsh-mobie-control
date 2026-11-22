@@ -2,7 +2,7 @@
 import { ACCOUNT_ACTIONS, BridgeError, b64urlEncode, randomBytes, parseAccountContext, parseAccountOwnerInitializeArgs, } from "@dsh-mobile/protocol";
 export function requireInstanceOwner(data) {
     if (data.owner === undefined)
-        throw new BridgeError("account/not-initialized", "initialize this instance owner from the local management page before pairing");
+        throw new BridgeError("account/not-initialized", "this instance has no local owner");
     return data.owner;
 }
 export function accountContextFor(data, binding, device) {

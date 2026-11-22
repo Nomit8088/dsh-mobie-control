@@ -1,0 +1,89 @@
+# 公网平台与 mobile/v3 契约
+
+状态：当前维护。适用于 Gateway 控制面、托管 App 和配置平台的 Bridge。部署、管理和恢复操作见[网关运维](../gateway/operations.md)。独立 Bridge 的 `mobile/v2`、共用业务方法和 APK 分发见[共享协议](protocol.md)。
+
+## 网络与信任
+
+- 浏览器、App 和 Bridge 使用同一个预配置的公网 HTTPS DNS origin。App 的平台请求走 Android 系统网络。客户端使用系统 CA 和主机名验证，禁止重定向。`parsePublicPlatformOrigin` 只接受公网 DNS 名称和默认 HTTPS 端口 443，规范化为不带端口的小写 origin。IP、`ts.net` 及其子域、用户信息、路径（含结尾 `/`）、查询和片段均不接受。Gateway 平台进程在 IPv4 loopback 接受同机反代请求，反代保留原 `Host`。
+- 手机获准入网后，经 App 内嵌 Tailscale 直连精确 `wss://…/mobile/v3` 路径。业务连接校验独立的 Bridge SPKI pin 和登记的宿主公钥。平台 Cookie/Bearer 留在控制面。托管 App 匿名从同一 Gateway 公网 origin 查询签名清单和下载 APK，见 [APK 更新协议](protocol.md#apk-更新分发)。
+- 可信公钥由同 origin 的 `GET /api/v1/trust/keys` 引导，持久绑定 origin 与 `platformId`。请求头 `X-Platform-Keyset-Version` 可用于逐版本取更新；后续由既有可信钥签署，修订递增，同修订只能对账同对象。验证钥和 keyset 必须覆盖对象完整寿命。密钥标识不得复用，签发期限高水位与钥历史持久保留。信任链断裂时停止业务授权，按运维流程重建。
+- `POST /api/v1/trust/time` 接收 `{schemaVersion:1,challengeId,nonce,origin,audience}`。签名回复完整回显请求，`serverTime=issuedAt`，有效期至多 60 秒。可信时间取保守上界，同一 boot 内按单调时钟推进并持久保留高水位；重启、显著回拨或高水位失配时重新在线引导。签发时钟误差上限 5 秒；到期瞬间即拒绝。信任端点不带 Cookie 或 Bearer。
+
+实现见[公网 origin、密钥与签名](../../packages/mobile-protocol/src/platform.ts)、[时间校验](../../packages/mobile-protocol/src/platform-time.ts)和 [Gateway HTTP](../../packages/gateway/src/platform-api.ts)。
+
+## HTTP 与持钥证明
+
+平台 API 位于 `/api/v1`。普通 JSON 请求限 64 KiB，使用 `application/json` 与规范 UTF-8 JSON。签名输入拒绝重复键、未知字段、非法 Unicode 和非安全整数，键按 ASCII 顺序编码，数组保留原顺序。Ed25519 签名覆盖 `{schemaVersion,purpose,issuer,audience,kid,payload}`，公钥及签名用无填充 base64url，SHA-256 摘要用 64 位小写 hex。校验端独立决定用途、签发者、受众和预期持钥身份，再验证签名、时间和当前权限。
+
+持钥请求先向 `POST /api/v1/auth/challenges` 提交 `{path,bodyDigest,deviceId,publicKey,hostId,registrationId}`，未用身份字段显式传 `null`。目标请求在 `X-Platform-Identity` 和 `X-Platform-Proof` 带规范 JSON 的无填充 base64url 编码，proof 的 `kid` 是实际设备或实例钥指纹。challenge 绑定 origin、方法、精确路径、原始规范请求摘要和适用的账号、设备、登记、实例或登录上下文。有效期 60 秒且单次消费，重试使用新 challenge，原操作 ID 保持。普通 GET 摘要取空字节串，控制轮询取 `X-Platform-Poll` 解码后的规范字节。
+
+| 路径（省略 `/api/v1`） | 认证与作用 |
+| --- | --- |
+| `GET /auth/web-csrf`、`POST /auth/{login,activate,reset-password,logout}` | Web 启动/会话 Cookie 与 CSRF。写操作检查精确 Origin；Web 会话 30 分钟闲置、12 小时绝对到期。 |
+| `POST /auth/{login,refresh,logout}` | App 登录密码与设备钥证明，刷新使用 refresh Bearer，退出使用 access Bearer。访问凭据 15 分钟，登录绝对到期 30 天；轮换不延长绝对期限。 |
+| `POST /registrations/phones`、`GET /app/{instances,registrations}` | App access Bearer 和 `app-register` 证明。新设备登记待审核，库存限制为当前账户。 |
+| `POST /business-leases`、`POST /business-bindings` | App access Bearer 和 `lease-request` 证明，请求 `{hostId,registrationId}`。分别返回签名租约和可信业务绑定。 |
+| `POST /bridge/registrations` | 宿主 `host-register` 证明。首次公钥自签只建立待审核记录，随注册可上报版本、固定域和业务端点。 |
+| `GET /bridge/control`、`POST /bridge/control-acks` | 登记实例钥，分别使用 `host-control` 和 `host-control-ack`。 |
+| `GET /me`、`GET /me/{instances,registrations}`、`POST /me/password` | 当前 Web 会话。改密需 CSRF，成功使旧登录退役。 |
+| `GET /admin/{users,instances,registrations,audit}`、`GET /admin/operations/<operationId>` | 当前管理员 Web 会话，原操作查询返回账本结果。 |
+| `POST /admin/users`、`POST /admin/users/<accountId>/{invitations,password-resets}`、`POST /admin/control-operations` | 当前管理员 Web 会话、Origin 和 CSRF。邀请/重置代码只在签发时展示。 |
+
+`/business-leases` 的 `permission/denied` 响应可附 `reason: missing-member` 或 `missing-phone-grant`，未知宿主与缺成员使用同一结果。`revision/conflict` 要求重读权威状态，`operation/conflict` 表示同 ID 参数不一致。结果未明须按原 ID 核实。
+
+## 手机 overlay 登记
+
+两条路径使用 App access Bearer 与 `app-register` 证明，处理前复核当前账号、设备和已批准登记。证明可以绑定 `registrationId`，`hostId` 为空。
+
+| 路径 | 请求 | 成功响应 |
+| --- | --- | --- |
+| `POST /api/v1/overlay/enroll` | `{registrationId,deviceId}` | `{authKey,hostname,expiresAt,keyId}` |
+| `POST /api/v1/overlay/nodes` | `{registrationId,deviceId,tailscaleDeviceId,hostname}` | `{status:"enrolled"}` |
+
+Gateway 以独立 OAuth 客户端领取一次性 `tag:phone` key，按登记派生 `cetus-phone-<suffix>` 主机名。报告时向 Cloud 核对节点标识、标签和主机名。`authKey` 只在领取成功里返回。已入网、领用不可用和节点不匹配分别为 `overlay/already-enrolled`、`overlay/unavailable` 和 `overlay/mismatch`。停用或撤销先阻断业务并持久跟踪 Cloud 节点删除；设备侧退役本机网络状态。见[网关接入与撤销](../gateway/operations.md#手机-overlay-登记与撤销)。
+
+## 策略、租约与控制同步
+
+Gateway 管理账号、登录、手机登记、实例、成员和手机授权。`authEpoch={account,host,registration,membership,grant}` 每项必须与当前策略严格相等。逐登录撤销按 `loginSessionId` 保留，单会话退出不会撤销同账号其他登录。`BusinessLease` 绑定设备钥、实例、登录及策略修订，`expiresAt=min(issuedAt+86400000,loginAbsoluteExpiresAt)`。完整 `HostPolicySnapshot` 有独立的至多 24 小时寿命，携带已确认模式、owner、授权和仍需保留的登录撤销。策略过期或本机不再具备可信时间时停止准入。
+
+`X-Platform-Poll` 传 `{afterCursor,reconcileOperationIds,waitMs}`，初始游标为 0，等待至多 25000 ms。投递为 `operation`、`policy` 或 `login-revocation`，携原 ID、目标修订和已应用基线。宿主先提交策略、撤销、控制结果、消费游标及审计，再发送 `{operationId,status,resultRevision,controlCursor,error,resultDigest}`。摘要覆盖 `{hostId,desiredRevision,operationId,status,resultRevision,controlCursor,error}` 的规范字节。ACK 丢失按原 ID 重发同结果或查询。游标、高水位及单项结果分别判断；`unknown` 可推进投递，仍须查原操作。模式 `applied` 确认同一 `hostId:policyRevision` 的完整冻结签名提案，限制性变更通过更高修订收敛，未落盘的限制性投递可先触发本机围栏。
+
+Gateway 的授权库和独立见证按固定锁序提交，两者及高水位一同回退时无法从这些文件本身识别。Bridge 单份 authority 文件提交成功后才发布内存与 `applied`。停止、恢复和备份约束见[运维](../gateway/operations.md#数据与不兼容迁移)，实现见 [Gateway 控制](../../packages/gateway/src/platform-control.ts)和 [Bridge authority](../../packages/dsh-mobile-bridge/src/platform-authority.ts)。
+
+## mobile/v3 握手与固定 owner
+
+`mobile/v3` 使用独立的 canonical JSON 握手，授权 schema 为 1，必需能力为 `account/context/v2`、`platform/lease/v1` 和 `session/access/v1`。App 发 `platform/offer`（schema、能力、binding、32 字节连接 nonce、租约）；Bridge 校验准入后发 `platform/challenge`（`host-proof`）；App 验证登记的宿主钥后回 `platform/hello`（`app-proof`）；Bridge 验证并消费预存的一次性 challenge 后返回 `platform/accepted` 和 `AccountContextV2`，失败以 `platform/rejected` 终止。两份 proof 共享 offer 摘要及连接上下文，各自校验受众和对应钥。只有完整握手成功才能 ready、替换同 binding 连接和发布业务。之后每次请求及异步发布再核对当前策略、登录、租约、绑定及连接代次。见[握手类型](../../packages/mobile-protocol/src/platform-handshake.ts)和 [Bridge 准入](../../packages/dsh-mobile-bridge/src/platform-admission.ts)。
+
+- 固定 owner 初次认领绑定物理会话域与一个独享账号。管理员显式确认 `all-existing-history-and-future-desktop-business`，覆盖该域已有历史和未来桌面业务。已认领域不得换 owner、换域或转共享。带 `fixedOwnerDomainId` 的签名策略只可包含该 owner 的主体授权。
+- Bridge 注册固定域及业务地址后，控制轮询可附 `{domainId,ownerId,policyRevision,controlCursor}` checkpoint 及当前合格的手机 binding。Bridge 核对本机认领、策略修订、游标与 checkpoint 新鲜度（60 秒）。
+- App 依据平台返回的 `PlatformBusinessBinding` 复核账号、实例、登记、设备钥、平台 origin 和标识、宿主钥和 SPKI、路由与期限，重算确定性 `bindingId`。运行状态按账号、实例、登记和 binding 隔离；换号、失权或平台来源变化时先围栏旧工作并持久退役，再清理连接、通知和凭据。
+
+## 共享会话与原操作
+
+共享模式同时检查当前实例授权和该会话 ACL。管理员可在新鲜的匿名化未分配清单中查看有限元数据并申请首次归属 CAS；内容可见性遵守同一业务授权规则。查询只返回可见会话，附件、交付物、通知和在途结果发布仍复核当前会话资格。共享方法以协商白名单为准。
+
+| 接口 | 当前契约 |
+| --- | --- |
+| `session/access/get` | `{sessionId}`，当前会话访问者可读。 |
+| `session/access/set` | `{sessionId,sharedWith,expectedRevision,operationId}`，仅 owner 写目标全集，空集恢复私有。 |
+| 访问响应 | `{sessionId,ownerAccountId,sharedWith,accessRevision,canManageSharing}`。 |
+| `session/access/revoked` | `{t:"session/access/revoked",sessionId}`，按会话退役收件人的订阅、通知、文件和在途内容。 |
+| `session/operation/get` | `{operationId}` 查询受当前 ACL 保护的原业务结果；创建未提交时隐藏候选 ID。 |
+| `POST /api/v1/bridge/share-authorizations` | `session-share` 宿主证明，核对 owner 租约及目标成员，返回至多 60 秒的 `session-share-receipt`。 |
+| `POST /api/v1/bridge/reports` | 上报当前策略修订下有限的未分配/未知会话元数据；管理员查询 `/api/v1/admin/instances/<hostId>/unassigned-sessions`，仅新鲜的未分配记录可申请归属。 |
+
+共享回执绑定原 `bop_` 操作、宿主、会话、owner、目标名单摘要、预期 ACL 修订和随机 nonce；名单按共享规范化函数计算。Bridge 在同一次 authority 提交中 CAS 写 ACL、消费 nonce、保存原结果及审计。共享写入使用原 `bop_` 和规范请求摘要查重。创建和分叉先保留意图及派发标记，再调用宿主至多一次；只有可核实归属和宿主完成证据的结果才可提交和发布。结果未知按原 ID 查询，保留隔离候选，禁止自动重新派发。分叉目标归调用者私有。模式转换必须在同域完整清单及写者围栏中完成，存在未知操作、未分配对象或与目标模式不相容的授权时阻断。
+
+实现见[会话访问类型](../../packages/mobile-protocol/src/platform-session-access.ts)、[共享回执](../../packages/mobile-protocol/src/platform-share.ts)及[会话权威](../../packages/dsh-mobile-bridge/src/platform-session-service.ts)。
+
+## 版本上报和接入资源
+
+`POST /api/v1/app/version-report` 使用 App access Bearer 和 `app-register` 证明上报安装版本。Bridge 和 DSH 版本通过宿主登记上报。版本库存独立于授权。可选接入资源使用 `/api/v1/bridge/resources/{report,poll,ack}`，仅已批准实例可用。`report` 按 `resourceId` 与递增 `reportRevision` 报告 `online`、`offline` 或 `removed`；`poll` 接受空对象读取待处理操作；`ack` 按原操作、账号、资源、动作和修订确认 `applied`、`failed` 或 `unknown`。资源以 host、resource、account 分别授权，独立于实例成员与会话 ACL。接入方在宿主实际执行权限检查并确认结果。见[资源服务](../../packages/gateway/src/platform-resources.ts)。
+
+## 生产准入与验收
+
+公网账号、审核、overlay 和发布管理具备实现。固定 owner、共享、模式转换和依赖的业务准入须按当前 provider 与模式门分别判定。正常生产配置不提供隔离测试 provider；共享和模式转换仍受完整宿主协调、持久恢复和独立高水位约束。控制轮询就绪、单进程写者表或部分库存的通过不能授予生产模式能力。
+
+- 公网与设备链路需在目标反代及真实 Android 上验证 CA/SNI、系统网络登录、Cloud 节点登记/删除、内嵌 Tailnet 和 Bridge SPKI、切网、锁屏、冷启动及双设备授权退役。
+- 宿主能力需覆盖实际加载版本和物理会话域、冷热及隐藏/归档/空白完整库存、桌面/CLI/插件/后台的全写者围栏、创建及分叉的原 ID 证据、撤销竞争、有序排空、崩溃恢复和独立恢复高水位。逐眼核对 ACK 与真实对象、ACL、操作账本及本机产物。
+- 发布接管、撤回及崩溃恢复在目标部署文件系统验证；下载 origin、SPKI、签名、字节与 Android 安装分别核实。见[现状与验收](feature-matrix.md)。

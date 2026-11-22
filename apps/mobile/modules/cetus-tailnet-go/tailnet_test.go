@@ -221,19 +221,19 @@ func TestSnapshotUsesRealStateAndNeverLeaksIdentity(t *testing.T) {
 	if err := n.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if got := snapshot(t, n); got["state"] != "needs_login" || got["authUrl"] != nil {
+	if got := snapshot(t, n); got["state"] != "needs_login" || got["online"] != false || got["authUrl"] != nil {
 		t.Fatalf("unexpected pre-login snapshot %v", got)
 	}
 	if err := n.Login(); err != nil {
 		t.Fatal(err)
 	}
-	if got := snapshot(t, n); got["state"] != "needs_login" || got["authUrl"] == nil || len(got) != 2 {
+	if got := snapshot(t, n); got["state"] != "needs_login" || got["online"] != false || got["backendState"] != "NeedsLogin" || got["authUrl"] == nil || len(got) != 4 {
 		t.Fatalf("snapshot did not whitelist auth %v", got)
 	}
 	f.mu.Lock()
 	f.value.BackendState = "Running"
 	f.mu.Unlock()
-	if got := snapshot(t, n); got["state"] != "running" || len(got) != 1 {
+	if got := snapshot(t, n); got["state"] != "running" || got["online"] != false || got["backendState"] != "Running" || got["authUrl"] != nil || len(got) != 3 {
 		t.Fatalf("running must clear URL %v", got)
 	}
 	n.mu.Lock()
@@ -242,7 +242,7 @@ func TestSnapshotUsesRealStateAndNeverLeaksIdentity(t *testing.T) {
 	n.Stop()
 	state := ipn.Running
 	n.applyNotify(old, &ipn.Notify{State: &state})
-	if got := snapshot(t, n); got["state"] != "stopped" || len(got) != 1 {
+	if got := snapshot(t, n); got["state"] != "stopped" || got["online"] != false || len(got) != 2 {
 		t.Fatalf("late callback resurrected node %v", got)
 	}
 }
@@ -352,22 +352,30 @@ func TestSafeAuthURL(t *testing.T) {
 func TestPlatformEnrollmentAndStateReuse(t *testing.T) {
 	const host = "cetus-phone-01abcdef"
 	const key = "tskey-auth-testfixture"
-	f := &fakeBackend{value: ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{ID: "node-id", HostName: host}}}
+	f := &fakeBackend{value: ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{ID: "node-id", HostName: host, Online: true}}}
 	n := fakeNode(t, f)
 	var credentials []string
+	var hostnames []string
 	n.factory = func(dir, hostname, authKey string) backend {
-		if dir != n.stateDir || hostname != host {
-			t.Fatal("incorrect enrollment configuration")
+		if dir != n.stateDir {
+			t.Fatal("incorrect enrollment directory")
 		}
 		credentials = append(credentials, authKey)
+		hostnames = append(hostnames, hostname)
 		return f
 	}
 	if err := n.StartWithAuthKey(key, host); err != nil {
 		t.Fatal(err)
 	}
 	got := snapshot(t, n)
-	if got["tailscaleDeviceId"] != "node-id" || got["hostname"] != host || len(got) != 3 {
-		t.Fatal("unexpected status fields")
+	if got["tailscaleDeviceId"] != "node-id" || got["hostname"] != host || got["online"] != true || got["backendState"] != "Running" || len(got) != 5 {
+		t.Fatalf("unexpected online status fields %v", got)
+	}
+	f.mu.Lock()
+	f.value.Self.Online = false
+	f.mu.Unlock()
+	if off := snapshot(t, n); off["state"] != "running" || off["online"] != false || off["backendState"] != "Running" {
+		t.Fatalf("expected running+offline snapshot %v", off)
 	}
 	if err := n.Stop(); err != nil {
 		t.Fatal(err)
@@ -382,8 +390,38 @@ func TestPlatformEnrollmentAndStateReuse(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("restart lost persisted node")
 	}
-	if len(credentials) != 2 || credentials[0] != key || credentials[1] != "" {
+	if len(credentials) != 2 || credentials[0] != key || credentials[1] != "" || hostnames[1] != host {
 		t.Fatal("unexpected credentials on restart")
+	}
+	// Restart tears down an active nodeRun while preserving stateDir and platform-hostname.
+	n.mu.Lock()
+	beforeRestart := n.active
+	n.mu.Unlock()
+	if err := n.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	afterRestart := n.active
+	n.mu.Unlock()
+	if afterRestart == nil || afterRestart == beforeRestart || beforeRestart.ctx.Err() == nil {
+		t.Fatal("Restart did not replace active run")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("Restart lost persisted node")
+	}
+	if len(credentials) != 3 || credentials[2] != "" || hostnames[2] != host {
+		t.Fatal("Restart did not reuse persisted identity/hostname")
+	}
+	// Start recreates a node stuck in error state even while ctx is non-cancelled.
+	n.failRun(afterRestart, "watch_failed")
+	if err := n.Start(); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	afterErrorRecover := n.active
+	n.mu.Unlock()
+	if afterErrorRecover == nil || afterErrorRecover == afterRestart {
+		t.Fatal("Start did not recreate node from error state")
 	}
 	if err := n.StartWithAuthKey(key, host); err != nil {
 		t.Fatal(err)
@@ -394,7 +432,7 @@ func TestPlatformEnrollmentAndStateReuse(t *testing.T) {
 	for _, name := range []string{"TS_AUTHKEY", "TS_AUTH_KEY"} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, "fixture")
-			if n.Start() == nil || n.StartWithAuthKey(key, host) == nil {
+			if n.Start() == nil || n.StartWithAuthKey(key, host) == nil || n.Restart() == nil {
 				t.Fatal("accepted ambient key")
 			}
 		})

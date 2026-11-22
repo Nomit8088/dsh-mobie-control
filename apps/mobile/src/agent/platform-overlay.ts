@@ -3,6 +3,12 @@ import type { TailnetRuntime, TailnetSnapshot } from "../contracts/tailnet.ts";
 
 export type PlatformOverlayState = "idle" | "unregistered" | "pending" | "blocked" | "enrolling" | "reporting" | "ready" | "retrying";
 
+export interface PlatformOverlayOptions {
+  now?: () => number;
+  offlineRestartDelayMs?: number;
+  restartCooldownMs?: number;
+}
+
 /** Foreground-owned poller. Only the phase is published. The auth key lives in one enrollment call. */
 export class PlatformOverlay {
   private state: PlatformOverlayState = "idle";
@@ -19,13 +25,22 @@ export class PlatformOverlay {
   private stopped = false;
   private confirmed?: { registrationId: string; epoch: number; device: string; generation: number };
   private joining?: { hostname: string; registrationId: string; expiresAt: number };
+  private offlineSince?: number;
+  private lastRestartAt?: number;
+  private manualRecoverRequested = false;
 
   private readonly account: PlatformAccountClient;
   private readonly tailnet: TailnetRuntime;
+  private readonly now: () => number;
+  private readonly offlineRestartDelayMs: number;
+  private readonly restartCooldownMs: number;
 
-  constructor(account: PlatformAccountClient, tailnet: TailnetRuntime) {
+  constructor(account: PlatformAccountClient, tailnet: TailnetRuntime, options: PlatformOverlayOptions = {}) {
     this.account = account;
     this.tailnet = tailnet;
+    this.now = options.now ?? Date.now;
+    this.offlineRestartDelayMs = options.offlineRestartDelayMs ?? 15_000;
+    this.restartCooldownMs = options.restartCooldownMs ?? 30_000;
   }
 
   readonly getSnapshot = () => this.state;
@@ -49,7 +64,8 @@ export class PlatformOverlay {
     }
   }
 
-  refresh() {
+  refresh(options?: { recover?: boolean }) {
+    if (options?.recover) this.manualRecoverRequested = true;
     if (!this.foreground) return;
     clearTimeout(this.timer);
     if (this.active) { this.wake = true; return; }
@@ -70,6 +86,8 @@ export class PlatformOverlay {
   private async stopNode() {
     this.joining = undefined;
     this.confirmed = undefined;
+    this.offlineSince = undefined;
+    this.manualRecoverRequested = false;
     if (this.stopping) return this.stopping;
     if (this.stopped && !this.mustStop) return;
     this.mustStop = true;
@@ -79,6 +97,12 @@ export class PlatformOverlay {
       this.mustStop = false;
     }).finally(() => { this.stopping = undefined; });
     return this.stopping;
+  }
+
+  private async restartNode(): Promise<TailnetSnapshot> {
+    if (this.tailnet.restart) return this.tailnet.restart();
+    await this.tailnet.stop();
+    return this.tailnet.start();
   }
 
   private async run() {
@@ -132,27 +156,65 @@ export class PlatformOverlay {
       return;
     }
 
+    const isOnline = (snapshot: TailnetSnapshot) => snapshot.state === "running" && snapshot.online === true;
     let node = await this.tailnet.status();
     if (signal.aborted) return;
     const id = phone.registrationId;
     const confirmed = this.confirmed;
     if (phone.overlayStatus === "enrolled" && confirmed?.registrationId === id && confirmed.epoch === phone.registrationEpoch
-      && node.state === "running" && node.hostname === phone.overlayHostname && confirmed.generation === node.generation
-      && confirmed.device === node.tailscaleDeviceId) { this.publish("ready"); return; }
+      && isOnline(node) && node.hostname === phone.overlayHostname && confirmed.generation === node.generation
+      && confirmed.device === node.tailscaleDeviceId) {
+      this.offlineSince = undefined;
+      this.manualRecoverRequested = false;
+      this.publish("ready");
+      return;
+    }
 
     let hostname = phone.overlayHostname;
     const joining = this.joining;
-    const inProgress = joining?.registrationId === id && joining.expiresAt > Date.now();
+    const inProgress = joining?.registrationId === id && joining.expiresAt > this.now();
     this.stopped = false;
     if (inProgress) hostname = joining.hostname;
-    const canReport = (snapshot: TailnetSnapshot) => snapshot.state === "running" && snapshot.hostname === hostname && !!snapshot.tailscaleDeviceId;
-    // Restore a confirmed node, or finish reporting a pending enrollment after a process restart.
-    if (hostname && (phone.overlayStatus === "enrolled" || phone.overlayStatus === "pending") && node.state === "stopped") {
-      node = await this.tailnet.start();
-      if (signal.aborted) return;
+    const canReport = (snapshot: TailnetSnapshot) =>
+      isOnline(snapshot) && snapshot.hostname === hostname && !!snapshot.tailscaleDeviceId;
+    // Restore a confirmed node, finish reporting a pending enrollment, or recover an offline/errored node.
+    if (hostname && (phone.overlayStatus === "enrolled" || phone.overlayStatus === "pending")) {
+      if (node.state === "stopped") {
+        this.offlineSince = undefined;
+        this.manualRecoverRequested = false;
+        node = await this.tailnet.start();
+        if (signal.aborted) return;
+      } else if (node.state === "error") {
+        this.offlineSince = undefined;
+        this.manualRecoverRequested = false;
+        this.lastRestartAt = this.now();
+        node = await this.restartNode();
+        if (signal.aborted) return;
+        if (node.state === "error") { this.publish("retrying"); return; }
+      }
+      if (node.state === "running" && !isOnline(node) && (!node.hostname || node.hostname === hostname)) {
+        const currentTime = this.now();
+        this.offlineSince ??= currentTime;
+        const sinceRestart = this.lastRestartAt === undefined ? Number.POSITIVE_INFINITY : currentTime - this.lastRestartAt;
+        const shouldRestart =
+          (this.manualRecoverRequested && sinceRestart >= 5_000)
+          || (currentTime - this.offlineSince >= this.offlineRestartDelayMs && sinceRestart >= this.restartCooldownMs);
+        if (shouldRestart) {
+          this.manualRecoverRequested = false;
+          this.offlineSince = undefined;
+          this.lastRestartAt = currentTime;
+          node = await this.restartNode();
+          if (signal.aborted) return;
+        }
+        if (!canReport(node)) {
+          if (node.state === "starting") this.publish("enrolling");
+          else this.publish("retrying");
+          return;
+        }
+      }
     }
     if (!((inProgress || phone.overlayStatus === "enrolled" || phone.overlayStatus === "pending") && canReport(node))) {
-      if ((inProgress || phone.overlayStatus === "enrolled") && node.state === "starting") { this.publish("enrolling"); return; }
+      if ((inProgress || phone.overlayStatus === "enrolled" || phone.overlayStatus === "pending") && node.state === "starting") { this.publish("enrolling"); return; }
       this.publish("enrolling");
       const credentials = await this.account.enrollOverlay(id, signal);
       if (signal.aborted) return;
@@ -161,7 +223,7 @@ export class PlatformOverlay {
         node = await this.tailnet.start();
       } else {
         const key = credentials.value;
-        if (key.expiresAt <= Date.now()) { this.publish("retrying"); return; }
+        if (key.expiresAt <= this.now()) { this.publish("retrying"); return; }
         hostname = key.hostname;
         this.joining = { registrationId: id, hostname, expiresAt: key.expiresAt };
         node = await this.tailnet.startWithAuthKey(key.authKey, key.hostname);
@@ -169,6 +231,8 @@ export class PlatformOverlay {
       if (signal.aborted) return;
     }
     if (!hostname || !canReport(node) || !node.tailscaleDeviceId) { this.publish("retrying"); return; }
+    this.offlineSince = undefined;
+    this.manualRecoverRequested = false;
     this.publish("reporting");
     const report = await this.account.reportOverlay(id, node.tailscaleDeviceId, hostname, signal);
     if (signal.aborted) return;

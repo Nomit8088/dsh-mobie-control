@@ -1,5 +1,5 @@
 /**
- * Session organization (docs/archive/handoff/2026-10-21-session-organization.md §2):
+ * Session organization (docs/shared/protocol.md §5.8):
  * archive-filter visibility, the bridge-owned manual order, and the five
  * organization verbs.
  *

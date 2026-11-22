@@ -1,10 +1,9 @@
 /**
- * Tailnet mobile/v2 transport: HTTPS listener (pairing) + WSS listener (mobile/v2)
+ * Tailnet WSS transport for mobile/v3 and existing mobile/v2 bindings,
  * with challenge/hello authentication, per-binding supersede, app-level ping,
  * idle timeout and outbound backpressure (docs/shared/protocol.md §2).
  */
 import { createServer, type Server } from "node:https";
-import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import type { WebSocket, WebSocketServer } from "ws";
@@ -78,8 +77,6 @@ export interface TransportDeps {
   hostBootId: string;
   bindHost: string;
   port: number;
-  adminHost: string;
-  adminPort: number;
   /**
    * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). Defaults to
    * {@link DEFAULT_LIMITS}. Callers that build payloads (session snapshots,
@@ -87,7 +84,6 @@ export interface TransportDeps {
    * their assumption still aborts the connection here.
    */
   maxFrameBytes?: number;
-  pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
   /** Present only when the platform business plane is configured. */
   platformTransport?: PlatformTransportOptions;
   /**
@@ -102,13 +98,17 @@ export interface TransportDeps {
    * "platformTransport is wired" when omitted.
    */
   isPlatformAvailable?: () => boolean;
+  /** Optional diagnostic reason when `isPlatformAvailable()` returns false. */
+  platformUnavailableReason?: () => string;
+  /** Optional best-effort recovery trigger on rejected `/mobile/v3` upgrade. */
+  onPlatformUnavailableUpgrade?: () => void;
 }
 
 /** Result of deciding how to route an inbound WebSocket upgrade path. */
 export type TransportUpgrade =
   | { action: "v2" }
   | { action: "v3" }
-  | { action: "reject"; reason: string };
+  | { action: "reject"; reason: string; status?: 404 | 503 };
 
 /**
  * Pure, side-effect-free upgrade routing. Kept separate from the listener so the
@@ -133,15 +133,20 @@ export function decideTransportUpgrade(
   platformAvailable: boolean,
 ): TransportUpgrade {
   if (rawTarget.includes("?") || rawTarget.includes("#")) {
-    return { action: "reject", reason: "non-canonical target" };
+    return { action: "reject", status: 404, reason: "non-canonical target" };
   }
   if (rawTarget === PLATFORM_BUSINESS_PATH) {
-    return platformAvailable ? { action: "v3" } : { action: "reject", reason: "platform business path unavailable" };
+    if (platformAvailable) return { action: "v3" };
+    return {
+      action: "reject",
+      status: platformRequired ? 503 : 404,
+      reason: "platform business path unavailable",
+    };
   }
   if (rawTarget === "/mobile/v2") {
-    return platformRequired ? { action: "reject", reason: "platform mode requires mobile/v3" } : { action: "v2" };
+    return platformRequired ? { action: "reject", status: 404, reason: "platform mode requires mobile/v3" } : { action: "v2" };
   }
-  return { action: "reject", reason: "unknown path" };
+  return { action: "reject", status: 404, reason: "unknown path" };
 }
 
 export interface TransportCallbacks {
@@ -164,31 +169,6 @@ export interface TransportCallbacks {
 }
 
 const CHALLENGE_TIMEOUT_MS = 30_000;
-const MAX_PAIR_BODY_BYTES = 64 * 1024;
-
-function jsonResponse(response: ServerResponse, status: number, value: unknown): void {
-  const text = JSON.stringify(value);
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-  response.end(text);
-}
-
-function readBody(request: IncomingMessage, limit: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    request.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > limit) {
-        reject(new BridgeError("transport/frame-too-large", "pairing request body too large"));
-        request.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    request.on("error", reject);
-  });
-}
 
 function closeCodeFor(error: BridgeError): number {
   switch (error.code) {
@@ -732,6 +712,7 @@ export class MobileTransport {
   private wss: WebSocketServer | undefined;
   private readonly connections = new Set<MobileConnection>();
   private generationCounter = 0;
+  private lastUnavailableLogAt = 0;
   private readonly now: () => number;
   readonly log: (level: string, message: string) => void;
 
@@ -819,7 +800,10 @@ export class MobileTransport {
   async start(): Promise<{ wsUrl: string; httpUrl: string; listenAddress: string; port: number }> {
     if (!isTailnetHost(this.deps.bindHost)) throw new Error("bridge listener requires a Tailscale IP address");
     const { certPem, keyPem } = this.deps.tls;
-    const httpsServer = createServer({ cert: certPem, key: keyPem }, (request, response) => void this.handleHttp(request, response));
+    const httpsServer = createServer({ cert: certPem, key: keyPem }, (_request, response) => {
+      response.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      response.end(JSON.stringify({ error: new BridgeError("protocol/not-found", "not found").toWire() }));
+    });
     const wss = new RealWebSocketServer({ noServer: true });
     httpsServer.on("upgrade", (request, socket, head) => {
       // Match the EXACT raw request target for the route decision (no `new URL`
@@ -832,6 +816,18 @@ export class MobileTransport {
         this.deps.isPlatformAvailable ? this.deps.isPlatformAvailable() : this.deps.platformTransport !== undefined,
       );
       if (upgrade.action === "reject") {
+        if (upgrade.status === 503) {
+          const now = this.now();
+          if (now - this.lastUnavailableLogAt >= 10_000) {
+            this.lastUnavailableLogAt = now;
+            const detail = this.deps.platformUnavailableReason?.() ?? upgrade.reason;
+            this.log("warn", "rejected /mobile/v3 upgrade (HTTP 503): " + detail);
+          }
+          this.deps.onPlatformUnavailableUpgrade?.();
+          socket.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nX-Cetus-Error: authority/unavailable\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+          return;
+        }
         socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
         socket.destroy();
         return;
@@ -875,48 +871,17 @@ export class MobileTransport {
     else advertisePath = "/mobile/v2";
     const wsUrl = advertisePath === null ? "" : "wss://" + hostForUrl + ":" + port + advertisePath;
     if (advertisePath === null) {
-      this.log("warn", "platform business endpoint disabled: no verified provider; not advertising a mobile/v3 path, and legacy /mobile/v2 is blocked in platform mode");
+      const detail = this.deps.platformUnavailableReason?.() ?? "platform authority not ready";
+      this.log("warn", "platform business endpoint waiting (" + detail + "); /mobile/v3 answers HTTP 503 until ready, and legacy /mobile/v2 is blocked in platform mode");
     } else {
       this.log("info", advertisePath + " listening on " + wsUrl + (platformRequired ? "" : " (SPKI " + this.deps.tls.spkiFingerprint + ")"));
     }
-    this.log("info", "pairing admin listening on http://" + this.deps.adminHost + ":" + this.deps.adminPort + "/admin");
     return {
       wsUrl,
       httpUrl: "https://" + hostForUrl + ":" + port,
       listenAddress: this.deps.bindHost,
       port,
     };
-  }
-
-  private async handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const url = new URL(request.url ?? "/", "https://bridge.invalid");
-    // Legacy trust path: the HTTP pairing claim issues legacy pairings/bindings.
-    // When the platform plane is explicitly configured the only business path is
-    // /mobile/v3, so refuse to bootstrap legacy trust over HTTP. Unconfigured
-    // deployments keep the exact legacy behaviour.
-    if (this.deps.platformRequired === true) {
-      response.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      response.end(JSON.stringify({ error: { code: "protocol/unknown-method", message: "platform mode requires mobile/v3" } }));
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/mobile/v2/pair/claim") {
-      try {
-        const bodyText = await readBody(request, MAX_PAIR_BODY_BYTES);
-        let body: unknown;
-        try {
-          body = JSON.parse(bodyText);
-        } catch {
-          throw new BridgeError("protocol/bad-frame", "pair/claim body is not JSON");
-        }
-        const value = await this.deps.pairingHandler(body, request.socket.remoteAddress ?? "unknown");
-        jsonResponse(response, 200, value);
-      } catch (error) {
-        const wire = toWireError(error);
-        jsonResponse(response, error instanceof BridgeError ? 400 : 500, { error: wire });
-      }
-      return;
-    }
-    jsonResponse(response, 404, { error: new BridgeError("protocol/not-found", "not found").toWire() });
   }
 
   async stop(): Promise<void> {

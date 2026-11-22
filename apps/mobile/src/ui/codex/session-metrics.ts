@@ -49,6 +49,7 @@ export function sessionProjectionAsOfSeq(value: unknown): number | undefined {
  * Unknown/invalid fields remain absent, and no cost is fabricated from tokens.
  */
 export function normalizeSessionMetrics(value: unknown): SessionMetrics | null {
+  if (record(value)?.kind === "migration-required") return null;
   const projections = unwrapSessionProjections(value);
   if (projections === undefined) return null;
   const stats = record(projections.sessionStats);

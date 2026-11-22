@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Image, Keyboard, Pressable, StatusBar, StyleSheet, Text, View } from "react-native";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
+import { AppState, Image, Keyboard, Pressable, ScrollView, StatusBar, StyleSheet, Text, View } from "react-native";
 import type { PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
+import type { PlatformBusinessState, PlatformBusinessStore, PlatformHostOverview } from "../store/platform-business.ts";
 import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountCard.tsx";
-import { ActionButton, Hint, ListRow, Pill, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, DrawerSectionLabel, SheetRow } from "../ui/codex/Sheet.tsx";
-import { ChevronDownIcon, DotIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon } from "../ui/codex/icons.tsx";
+import { DotIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon } from "../ui/codex/icons.tsx";
 import { deviceActions, emptyList, failureLabel, instanceAvailability, refreshedList } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
@@ -47,7 +47,12 @@ function Home({ visible, client, accountId, business, overlay, onDraftOwnerChang
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [drawer, setDrawer] = useState(false);
   const [computerPicker, setComputerPicker] = useState(false);
+  const [overviewRequest, setOverviewRequest] = useState(0);
+  const [overview, setOverview] = useState<ReadonlyMap<string, PlatformHostOverview | "loading" | "unavailable">>(new Map());
+  const [overviewBusy, setOverviewBusy] = useState(false);
+  const [overviewNotice, setOverviewNotice] = useState("");
   const autoConnectTried = useRef(false);
+  const computerOffset = useRef(0);
   const { busy, notice, run } = usePlatformAction(client);
   const load = useCallback(async (signal: AbortSignal) => {
     const result = await client.listInstances({ signal }).catch(() => ({ ok: false, error: "network", recoverable: true } as const));
@@ -71,7 +76,7 @@ function Home({ visible, client, accountId, business, overlay, onDraftOwnerChang
           overlay.refresh();
           return "请在设置中核对手机登记与托管网络状态";
         }
-        const connection = await business.connect({ hostId: instance.hostId, registrationId: phone.registrationId, signal });
+        const connection = await business.connect({ hostId: instance.hostId, displayName: instance.displayName, registrationId: phone.registrationId, signal });
         if (!connection.ok) return failureLabel(connection, `连接${instance.displayName}`);
       } finally {
         if (!signal.aborted) setConnectingId(null);
@@ -86,34 +91,92 @@ function Home({ visible, client, accountId, business, overlay, onDraftOwnerChang
     if (available?.length === 1) connect(available[0]!);
   }, [accountId, business, busy, connect, currentHost, instances, phase, visible]);
 
+  useEffect(() => {
+    setOverview(new Map());
+    setOverviewNotice("");
+    setOverviewBusy(false);
+    const controller = new AbortController();
+    const { signal } = controller;
+    if (!overviewRequest || !computerPicker || !visible || !business || phase !== "ready" || !instances.rows || instances.failure) return;
+    const hosts = instances.rows.filter((item) => instanceAvailability(item, accountId).connect);
+    const stop = () => {
+      controller.abort();
+      setOverview(new Map());
+      setOverviewRequest(0);
+      setOverviewBusy(false);
+    };
+    const app = AppState.addEventListener("change", (next) => { if (next !== "active") stop(); });
+    const expiry = setTimeout(stop, 90_000);
+    setOverviewBusy(true);
+    setOverview(new Map(hosts.map((item) => [item.hostId, "loading"] as const)));
+    void (async () => {
+      try {
+        const result = await client.listRegistrations({ signal });
+        if (signal.aborted) return;
+        if (!result.ok) throw Error("registration-unavailable");
+        const { phone, approved } = deviceActions({ rows: result.value, checkedAt: Date.now(), failure: null },
+          accountId, client.getDeviceId(), client.getDeviceKeyFingerprint());
+        if (!approved || !phone) throw Error("registration-unavailable");
+        for (const item of hosts) {
+          if (signal.aborted) break;
+          const summary = await business.readHostOverview({ hostId: item.hostId, registrationId: phone.registrationId, signal })
+            .catch(() => "unavailable" as const);
+          if (!signal.aborted) setOverview((previous) => new Map(previous).set(item.hostId, summary));
+        }
+      } catch {
+        if (!signal.aborted) {
+          setOverview(new Map());
+          setOverviewNotice("无法读取任务概览，请核对手机登记后重试");
+        }
+      } finally {
+        if (!signal.aborted) setOverviewBusy(false);
+      }
+    })();
+    return () => { controller.abort(); app.remove(); clearTimeout(expiry); };
+  }, [accountId, active, business, client, computerPicker, instances, overviewRequest, phase, visible]);
+
+  const closeComputerPicker = () => {
+    setComputerPicker(false);
+    setOverviewRequest(0);
+  };
   const host = instances.rows?.find(instance => instance.hostId === currentHost);
-  const connectingHost = instances.rows?.find(instance => instance.hostId === connectingId);
   const usable = business && currentHost !== null && (phase === "ready" || phase === "retrying");
   const connected = Boolean(usable) && phase === "ready";
   const note = instances.failure ? failureLabel(instances.failure, "查询电脑") : notice;
   const canSwitch = !busy && !instances.failure && phase === "ready" && Boolean(business);
+  const hostLabel = currentHost === null ? null : host?.displayName || business?.getSnapshot().hostLabel || currentHost;
   const activeStatus = connected ? "已连接" : phase === "retrying" ? "网络重试中" : "未连接";
-  const pickerTitle = connectingHost?.displayName || connectingId || host?.displayName || currentHost || "选择电脑";
-  const pickerStatus = connectingId ? "正在连接…" : currentHost ? activeStatus : "未连接";
-  const pickerColor = connectingId || pickerStatus === "网络重试中" ? colors.warn : connected ? colors.online : colors.textSecondary;
+  const activeColor = connected ? colors.online : phase === "retrying" ? colors.warn : colors.textTertiary;
 
   function header(onSearch?: () => void) {
     return <>
       <View style={styles.header}>
         <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
         <Image source={whaleMark} accessibilityLabel="Cetus" style={{ width: 40, height: 40 }} resizeMode="contain" />
-        {onSearch ? <MenuButton label="搜索会话" onPress={onSearch}><SearchIcon color={colors.text} /></MenuButton> : <View style={styles.icon} />}
+        {onSearch ? <MenuButton label="搜索会话" onPress={onSearch}><SearchIcon color={colors.text} /></MenuButton>
+          : <MenuButton label="刷新电脑" disabled={busy} onPress={() => run(load)}><RefreshIcon color={colors.text} /></MenuButton>}
       </View>
-      <View style={{ borderBottomWidth: 1, borderBottomColor: colors.hairline, paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm }}>
-        <Pill accessibilityLabel={`选择电脑，${pickerTitle === "选择电脑" ? pickerStatus : `${pickerTitle}，${pickerStatus}`}`} 
-          onPress={() => { Keyboard.dismiss(); setComputerPicker(true); }} style={{ alignSelf: "flex-start", maxWidth: "100%", minHeight: 44 }}>
-          <LaptopIcon size={15} color={colors.textSecondary} />
-          <Text numberOfLines={1} style={text(metrics.font.small, { flexShrink: 1, color: colors.text, weight: "600" })}>{pickerTitle}</Text>
-          <DotIcon color={pickerColor} />
-          <Text style={text(metrics.font.small, { color: pickerColor })}>{pickerStatus}</Text>
-          <ChevronDownIcon color={colors.textSecondary} />
-        </Pill>
-      </View>
+      {(hostLabel || Boolean(instances.rows?.length)) && <View style={[styles.computerRail, { borderBottomColor: colors.hairline }]}>
+        <ComputerRail offset={computerOffset}>
+          {hostLabel && !host && <ComputerChip title={hostLabel} status={activeStatus} dotColor={activeColor} selected disabled={busy} />}
+          {instances.rows?.map(instance => {
+            const selected = currentHost === instance.hostId;
+            const connecting = connectingId === instance.hostId;
+            const available = instanceAvailability(instance, accountId);
+            const status = connecting ? "正在连接" : selected ? activeStatus : available.connect ? "未连接，可尝试连接" : available.reason;
+            return <ComputerChip key={instance.hostId} title={instance.displayName} status={status}
+              dotColor={connecting ? colors.warn : selected ? activeColor : colors.textTertiary}
+              selected={selected} disabled={busy || (!selected && (!canSwitch || !available.connect))}
+              onPress={selected ? undefined : () => { Keyboard.dismiss(); connect(instance); }} />;
+          })}
+        </ComputerRail>
+        <MenuButton label="电脑管理与任务概览" disabled={connectingId !== null}
+          onPress={() => { Keyboard.dismiss(); setComputerPicker(true); }}>
+          <View style={styles.moreIcon}>
+            <DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} />
+          </View>
+        </MenuButton>
+      </View>}
       {usable && note !== "" && <Hint style={{ paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm }}>{note}</Hint>}
     </>;
   }
@@ -132,29 +195,35 @@ function Home({ visible, client, accountId, business, overlay, onDraftOwnerChang
         {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={() => run(load)} disabled={busy} />}
       </View>
     </>}
-    <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={12} onClose={() => setComputerPicker(false)}>
-      {currentHost && !host && <ComputerPickerRow title={currentHost} status={activeStatus} selected connected={connected}
-        onPress={() => setComputerPicker(false)} />}
+    <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={12} onClose={closeComputerPicker}>
+      {business && phase === "ready" && !instances.failure && instances.rows?.some((item) => instanceAvailability(item, accountId).connect) &&
+        <ActionButton label={overviewBusy ? "正在读取任务概览…" : overviewRequest ? "刷新任务概览" : "查看各电脑任务"}
+          style={{ marginHorizontal: metrics.space.xl }} disabled={busy || overviewBusy}
+          onPress={() => setOverviewRequest((request) => request + 1)} />}
+      {!!overviewNotice && <Hint style={styles.pickerHint}>{overviewNotice}</Hint>}
+      {hostLabel && !host && <ComputerPickerRow title={hostLabel} status={activeStatus} selected connected={connected}
+        onPress={closeComputerPicker} />}
       {instances.rows?.map(instance => {
         const available = instanceAvailability(instance, accountId);
         const selected = currentHost === instance.hostId;
         const connecting = connectingId === instance.hostId;
         const mode = instance.mode === "shared" ? "共享" : instance.mode === "exclusive" ? "独享" : "待配置";
         const status = connecting ? "正在连接…" : selected ? activeStatus : available.connect ? `未连接 · ${available.reason}` : available.reason;
-        const onPress = selected ? () => setComputerPicker(false) : canSwitch && available.connect ? () => {
-          setComputerPicker(false);
+        const onPress = selected ? closeComputerPicker : canSwitch && available.connect ? () => {
+          closeComputerPicker();
           connect(instance);
         } : undefined;
         return <ComputerPickerRow key={instance.hostId} title={instance.displayName} mode={mode} status={status}
-          selected={selected} connected={selected && connected} onPress={onPress} />;
+          summary={overviewLabel(overview.get(instance.hostId))} selected={selected} connected={selected && connected} onPress={onPress} />;
       })}
       {instances.rows === null && !instances.failure && <Hint style={styles.pickerHint}>正在查询电脑…</Hint>}
       {instances.rows?.length === 0 && !currentHost && <Hint style={styles.pickerHint}>暂无可用电脑</Hint>}
       {phase !== "ready" && <Hint style={styles.pickerHint}>{phase ? overlayLabels[phase] : "托管网络服务不可用"}</Hint>}
       {!!note && <Hint style={styles.pickerHint}>{note}</Hint>}
-      <SheetRow icon={<RefreshIcon />} title="刷新电脑" onPress={() => run(load)} />
-      {business && currentHost && <SheetRow title="断开当前电脑" icon={<PowerIcon />} danger onPress={() => {
-        setComputerPicker(false);
+      {!busy && <SheetRow icon={<RefreshIcon />} title="刷新电脑" onPress={() => run(load)} />}
+      {busy && instances.rows !== null && !connectingId && <Hint style={styles.pickerHint}>正在刷新电脑…</Hint>}
+      {!busy && business && currentHost && <SheetRow title="断开当前电脑" icon={<PowerIcon />} danger onPress={() => {
+        closeComputerPicker();
         business.disconnect();
       }} />}
     </CodexSheet>
@@ -174,48 +243,93 @@ function MenuButton({ label, children, onPress, disabled = false }: {
   disabled?: boolean;
 }) {
   const colors = useCodexColors();
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled}
-    onPress={onPress} style={({ pressed }) => [styles.icon, { opacity: disabled ? 0.45 : 1, backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
+    style={({ pressed }) => [styles.icon, { backgroundColor: pressed ? colors.bgRow : "transparent", opacity: disabled ? 0.45 : 1 }]}>
     {children}
   </Pressable>;
 }
 
-function ComputerRail({ rows, currentHost, connectingId, canSwitch, accountId, onSelect, onManage }: {
-  accountId: string;
-  rows: readonly PlatformInstance[] | null;
-  currentHost: string | null;
-  connectingId: string | null;
-  canSwitch: boolean;
-  onSelect: (instance: PlatformInstance) => void;
-  onManage: () => void;
+function ComputerRail({ offset, children }: { offset: RefObject<number>; children: ReactNode }) {
+  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const initialOffset = useRef({ x: offset.current, y: 0 }).current;
+  const restored = useRef(false);
+  return <ScrollView ref={scroll} horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+    style={styles.computerScroll} contentContainerStyle={styles.computerChips} contentOffset={initialOffset} scrollEventThrottle={32}
+    onScroll={({ nativeEvent }) => { offset.current = nativeEvent.contentOffset.x; }}
+    onContentSizeChange={() => {
+      if (restored.current) return;
+      restored.current = true;
+      if (initialOffset.x > 0) scroll.current?.scrollTo({ x: initialOffset.x, animated: false });
+    }}>
+    {children}
+  </ScrollView>;
+}
+
+function ComputerChip({ title, status, dotColor, selected, disabled, onPress }: {
+  title: string;
+  status: string;
+  dotColor: string;
+  selected: boolean;
+  disabled: boolean;
+  onPress?: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
-  return <View style={{ borderBottomWidth: 1, borderBottomColor: colors.hairline, paddingVertical: metrics.space.sm }}>
-    <ScrollView horizontal showsHorizontalScrollIndicator={false}
-      contentContainerStyle={{ alignItems: "center", paddingHorizontal: metrics.space.lg, gap: metrics.space.sm }}>
-      {rows?.map(instance => {
-        const selected = currentHost === instance.hostId;
-        const connecting = connectingId === instance.hostId;
-        const status = selected ? "已连接" : connecting ? "正在连接" : "切换电脑";
-        return <Pill key={instance.hostId} tone={selected ? "active" : "idle"} style={{ minHeight: 44 }}
-          accessibilityLabel={`${instance.displayName}，${status}`} onPress={() => {
-            if (selected || !canSwitch || !instanceAvailability(instance, accountId).connect) onManage();
-            else onSelect(instance);
-          }}>
-          <View style={[styles.dot, { backgroundColor: selected ? colors.online : connecting ? colors.warn : colors.textTertiary }]} />
-          <LaptopIcon size={15} color={colors.textSecondary} />
-          <Text numberOfLines={1} style={text(metrics.font.small, { maxWidth: 180, color: selected ? colors.text : colors.textSecondary, weight: selected ? "600" : "500" })}>{instance.displayName}</Text>
-        </Pill>;
-      })}
-      <Pill style={{ minHeight: 44 }} onPress={onManage} accessibilityLabel="管理电脑">
-        <Text style={text(metrics.font.small, { color: colors.textSecondary })}>电脑管理</Text>
-      </Pill>
-    </ScrollView>
-  </View>;
+  return <Pressable accessible accessibilityRole={onPress ? "button" : "text"} accessibilityLabel={`${title}，${status}`}
+    accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
+    style={({ pressed }) => [styles.computerChip, {
+      backgroundColor: selected ? colors.bgPill : colors.bgPillIdle,
+      borderColor: selected ? colors.borderStrong : colors.border,
+      opacity: pressed ? 0.7 : 1,
+    }]}>
+    <DotIcon color={dotColor} />
+    <LaptopIcon size={15} color={colors.textSecondary} />
+    <Text numberOfLines={1} style={text(metrics.font.body, { flexShrink: 1, color: disabled && !selected ? colors.textSecondary : colors.text,
+      weight: selected ? "600" : "500" })}>{title}</Text>
+  </Pressable>;
+}
+
+function overviewLabel(summary: PlatformHostOverview | "loading" | "unavailable" | undefined): string | undefined {
+  if (summary === undefined) return undefined;
+  if (summary === "loading") return "等待读取任务…";
+  if (summary === "unavailable" || (summary.running === undefined && summary.pending === undefined)) return "任务状态未知";
+  const at = new Date(summary.checkedAt).toLocaleTimeString();
+  return [summary.running === undefined ? "运行状态未知" : `运行中 ${summary.running}`,
+    summary.pending === undefined ? "待处理状态未知" : `待处理 ${summary.pending}`, `${at} 查询`].join(" · ");
+}
+
+function ComputerPickerRow({ title, mode, status, summary, selected, connected, onPress }: {
+  title: string;
+  mode?: string;
+  status: string;
+  summary?: string | undefined;
+  selected: boolean;
+  connected: boolean;
+  onPress: (() => void) | undefined;
+}) {
+  const colors = useCodexColors();
+  const detail = mode ? `${mode} · ${status}` : status;
+  return <ListRow onPress={onPress} accessibilityLabel={[title, detail, summary].filter(Boolean).join("，")}
+    style={[styles.pickerRow, { backgroundColor: selected ? colors.bgRow : "transparent" }]}>
+    <View style={styles.pickerIcon}><LaptopIcon color={connected ? colors.online : colors.textSecondary} /></View>
+    <View style={{ flex: 1, gap: 2 }}>
+      <Text style={text(metrics.font.body, { weight: selected ? "600" : "500", color: colors.text })}>{title}</Text>
+      <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>{detail}</Text>
+      {summary && <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>{summary}</Text>}
+    </View>
+  </ListRow>;
 }
 
 const styles = StyleSheet.create({
   header: { minHeight: 56, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.lg },
   icon: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
-  dot: { width: 6, height: 6, borderRadius: 3 },
+  computerRail: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingLeft: metrics.space.lg, paddingRight: metrics.space.sm, paddingVertical: metrics.space.sm },
+  computerScroll: { flexGrow: 0, flexShrink: 1 },
+  computerChips: { gap: metrics.space.sm, alignItems: "center" },
+  computerChip: { maxWidth: 195, minHeight: 44, paddingHorizontal: 14, paddingVertical: metrics.space.sm,
+    flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderRadius: 22, borderWidth: 1 },
+  moreIcon: { flexDirection: "row", alignItems: "center", gap: 3 },
+  pickerHint: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },
+  pickerIcon: { width: 26, alignItems: "center" },
+  pickerRow: { flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.md + 2 },
 });

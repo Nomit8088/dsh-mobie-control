@@ -3,8 +3,7 @@
  * Static + real-browser validation of the generated admin pages.
  *
  *   1. extract every <script> body and syntax-check it with new Function()
- *      (catches a broken template literal / escaping mistake in the inlined
- *      QR library or the page logic);
+ *      (catches template literal or escaping mistakes in the page logic);
  *   2. load the page in headless Edge/Chrome via CDP and report console errors
  *      plus a screenshot.
  *
@@ -15,7 +14,6 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
-import { pairingFixture } from './pairing-fixture.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
@@ -41,7 +39,7 @@ function check(id, ok, detail) {
   console.log((ok ? 'PASS ' : 'FAIL ') + id + ' :: ' + detail);
 }
 
-const { renderBindingsHtml, renderPairingHtml, renderUnauthorizedHtml } = await import(
+const { renderBindingsHtml, renderUnauthorizedHtml } = await import(
   '../../packages/dsh-mobile-bridge/src/admin-html.ts'
 );
 
@@ -55,12 +53,8 @@ const bindingsHtml = renderBindingsHtml({
     { bindingId: 'bind_bbbbbbbbbbbbbbbbbbbbbbbb', deviceId: 'dev_2222222222222222222222222222', deviceName: 'iPad Air', platform: 'ios', role: 'operator', authEpoch: 3, createdAt: now - 7_200_000, certificateExpiresAt: now + 90 * 86_400_000, revokedAt: null },
     { bindingId: 'bind_cccccccccccccccccccccccc', deviceId: 'dev_3333333333333333333333333333', deviceName: null, platform: null, role: 'operator', authEpoch: 2, createdAt: now - 1_800_000, certificateExpiresAt: now + 30 * 86_400_000, revokedAt: now - 1_000_000 },
   ],
-});
-const pairingHtml = renderPairingHtml({
-  ...pairingFixture({ expiresAt: now + 60_000 }),
-  adminToken: TOKEN,
-});
-const emptyHtml = renderBindingsHtml({ hostId: 'h_empty', items: [], adminToken: TOKEN });
+}, '/admin/revoke');
+const emptyHtml = renderBindingsHtml({ hostId: 'h_empty', items: [], adminToken: TOKEN }, '/admin/revoke');
 const unauthorizedHtml = renderUnauthorizedHtml();
 
 // 1. script syntax -----------------------------------------------------------
@@ -71,7 +65,7 @@ function scriptBodies(html) {
   while ((match = pattern.exec(html)) !== null) bodies.push(match[1]);
   return bodies;
 }
-for (const [name, html] of [['pairing', pairingHtml], ['bindings', bindingsHtml], ['empty', emptyHtml]]) {
+for (const [name, html] of [['bindings', bindingsHtml], ['empty', emptyHtml]]) {
   const bodies = scriptBodies(html);
   check('js/' + name + '/script-count', bodies.length > 0, bodies.length + ' inline script blocks');
   let failure;
@@ -96,7 +90,6 @@ for (const [name, html] of [['pairing', pairingHtml], ['bindings', bindingsHtml]
 }
 
 writeFileSync(path.join(OUT_DIR, 'bindings.html'), bindingsHtml, 'utf8');
-writeFileSync(path.join(OUT_DIR, 'pairing.html'), pairingHtml, 'utf8');
 writeFileSync(path.join(OUT_DIR, 'empty-bindings.html'), emptyHtml, 'utf8');
 writeFileSync(path.join(OUT_DIR, 'unauthorized.html'), unauthorizedHtml, 'utf8');
 
@@ -106,7 +99,7 @@ if (browserPath === undefined) {
 } else {
   const profile = path.join(OUT_DIR, 'profile');
   rmSync(profile, { recursive: true, force: true });
-  const pages = { 'bindings.html': 'bindings', 'pairing.html': 'pairing', 'empty-bindings.html': 'empty-bindings', 'unauthorized.html': 'unauthorized' };
+  const pages = { 'bindings.html': 'bindings', 'empty-bindings.html': 'empty-bindings', 'unauthorized.html': 'unauthorized' };
   // Serve over HTTP so relative links and fetch() behave exactly like production.
   const fileBodies = new Map();
   for (const file of Object.keys(pages)) {

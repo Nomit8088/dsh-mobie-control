@@ -1,6 +1,5 @@
 package dev.dshmobile.nativemod
 
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import java.io.File
@@ -10,30 +9,31 @@ import java.security.MessageDigest
 
 /** Kept independent of Android so resume/integrity rules can be exercised on the JVM. */
 internal data class UpdateDownloadRequest(
-  val url: String,
-  val expectedSpkiB64: String,
+  val origin: String,
+  val fileUrl: String,
   val expectedSha256: String,
   val expectedSizeBytes: Long,
-  val fileName: String,
 ) {
+  val url: String get() = origin + fileUrl
+
   companion object {
     const val MAX_BYTES = 256L * 1024 * 1024
+    const val APK_PREFIX = "/v1/updates/apk/"
+    const val MANIFEST_PATH = "${APK_PREFIX}manifest"
+    private val artifactName = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
-    fun create(url: String, pin: String, sha: String, size: Double, name: String): UpdateDownloadRequest {
-      val parsed = url.toHttpUrlOrNull()
-        ?: throw PinnedTransportException("ERR_INVALID_ARGUMENT", "invalid update URL")
-      if (!parsed.isHttps) throw PinnedTransportException("ERR_URL_NOT_SECURE", "updates require HTTPS")
-      require(Regex("^[A-Za-z0-9_-]{43}$").matches(pin)) { "expectedSpkiB64 must be 43 base64url characters" }
+    fun create(origin: String, fileUrl: String, sha: String, size: Double): UpdateDownloadRequest {
+      val gatewayOrigin = PlatformTransportPolicy.parseOrigin(origin).origin
+      if (!fileUrl.startsWith(APK_PREFIX) || fileUrl == MANIFEST_PATH || !artifactName.matches(fileUrl.removePrefix(APK_PREFIX))) {
+        throw PinnedTransportException("ERR_UPDATE_BAD_PATH", "invalid Gateway APK path")
+      }
       if (!Regex("^[0-9a-f]{64}$").matches(sha)) {
         throw PinnedTransportException("ERR_UPDATE_BAD_DIGEST", "sha256 must be 64 lowercase hex characters")
       }
       if (!size.isFinite() || size <= 0 || size > MAX_BYTES || size != size.toLong().toDouble()) {
         throw PinnedTransportException("ERR_UPDATE_BAD_SIZE", "sizeBytes must be a positive integer at most 256 MiB")
       }
-      if (!Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$").matches(name)) {
-        throw PinnedTransportException("ERR_UPDATE_BAD_NAME", "file name must be flat")
-      }
-      return UpdateDownloadRequest(parsed.toString(), pin, sha, size.toLong(), name)
+      return UpdateDownloadRequest(gatewayOrigin, fileUrl, sha, size.toLong())
     }
   }
 }
@@ -46,8 +46,7 @@ internal object UpdateApkTransfer {
 
   /**
    * A failed transport leaves its bytes on disk. Only a full-file hash can promote a part.
-   * execute must use a dedicated pinned client with redirects disabled; pin failures must
-   * be converted to PinnedTransportException so they are never retried as network errors.
+   * execute uses Gateway HTTPS with redirects disabled and treats TLS verification failures as terminal.
    */
   fun download(
     request: UpdateDownloadRequest,

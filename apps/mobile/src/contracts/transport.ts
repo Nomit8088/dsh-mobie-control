@@ -4,7 +4,7 @@
  * native module implement the same interface, so the protocol client never
  * depends on a platform API directly.
  *
- * Security requirements (docs/shared/protocol.md §2.1, docs/archive/design/security-v1-draft.md §4.1):
+ * Security requirements (docs/shared/security.md):
  * - a certificate whose SPKI SHA-256 does not equal the pinned value MUST abort
  *   the handshake before any frame is written; there is no "ignore TLS" mode.
  * - `expectedSpkiB64` is base64url(sha256(SPKI DER)) without padding.

@@ -1,6 +1,6 @@
 /**
  * File policy engine (D2, 需求① 读写分离): the App-level enforcement layer
- * above OS-level grants (docs/archive/research/device-capabilities-android.md §6).
+ * above OS-level grants (docs/app/device-control.md).
  *
  * Two-level model, stated plainly:
  *  - L1 OS grants (SAF tree URIs with persistable flags, or All files access)

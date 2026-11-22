@@ -19,15 +19,13 @@ import {
 } from "@dsh-mobile/protocol";
 import type { AppDependencies } from "./deps.ts";
 import { clampText, describeError, errorCodeOf, redactSensitive } from "./logic.ts";
-import { normalizeUpdateSource, readUpdateSource, UPDATE_SOURCE_KEY, type UpdateSource } from "../update/source.ts";
 import {
   decideUpdate,
+  decodeBase64Url,
   describeDownloadFailure,
   describeUpdateRefusal,
-  artifactFileName,
-  artifactUrl,
-  decodeBase64Url,
   downloadMatchesManifest,
+  isGatewayApkPath,
   type UpdateStatus,
 } from "../update/logic.ts";
 import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } from "../contracts/update.ts";
@@ -55,7 +53,6 @@ export interface AppState {
   bootError?: string;
   routes: ScreenRoute[];
   updateStatus: UpdateStatus;
-  updateSource: UpdateSource | null;
   appBuild?: AppBuildInfo;
   updateSupported: boolean;
   appVersion?: string;
@@ -72,7 +69,6 @@ export interface AppActions {
   back(): void;
   showToast(text: string, tone?: ToastState["tone"], options?: { toastKey?: string }): void;
   dismissToast(): void;
-  setUpdateSource(input: UpdateSource): Promise<boolean>;
   checkForUpdate(): Promise<UpdateStatus>;
   downloadAndInstallUpdate(options?: { redownload?: boolean }): Promise<UpdateStatus>;
   installDownloadedUpdate(): Promise<UpdateStatus>;
@@ -88,7 +84,6 @@ const INITIAL_STATE: Omit<AppState, "deps"> = {
   ready: false,
   routes: [{ name: "home" }],
   updateStatus: { kind: "idle" },
-  updateSource: null,
   updateSupported: false,
   appForeground: true,
 };
@@ -110,8 +105,8 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
       if (disposed || get().updateStatus.kind === "checking" || (updateOperation && expectedDownload === null)) return;
       if (snapshot.eventSequence !== undefined && snapshot.eventSequence <= lastUpdateEventSequence) return;
       if (expectedDownload !== null && (
-        new URL(snapshot.url).href !== new URL(expectedDownload.url).href || snapshot.expectedSpkiB64 !== expectedDownload.expectedSpkiB64
-        || snapshot.expectedSha256 !== expectedDownload.expectedSha256 || snapshot.expectedSizeBytes !== expectedDownload.expectedSizeBytes
+        snapshot.fileUrl !== expectedDownload.fileUrl || snapshot.expectedSha256 !== expectedDownload.expectedSha256
+        || snapshot.expectedSizeBytes !== expectedDownload.expectedSizeBytes
       )) return;
       updateRevision += 1;
       if (snapshot.eventSequence !== undefined) lastUpdateEventSequence = snapshot.eventSequence;
@@ -153,20 +148,18 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
 
     /** Fetch + verify the manifest with the key compiled into this build. */
     async function fetchVerifiedManifest(
-      source: UpdateSource,
       build: AppBuildInfo,
     ): Promise<{ ok: true; manifest: SignedApkUpdateManifest } | { ok: false; message: string } | "up-to-date"> {
       const bridge = deps.update;
       const verify = deps.verifyUpdateSignature;
       if (bridge === undefined || verify === undefined) return { ok: false, message: "此版本不支持在线更新" };
-      const response = await bridge.requestManifest(artifactUrl(source.origin, "/v1/updates/apk/manifest"), source.spki);
+      const response = await bridge.requestManifest();
       if (response.status === 404) {
         // Nothing published yet is a normal state, not an error.
         return "up-to-date";
       }
-      if (response.status !== 200 || response.json === undefined) {
-        return { ok: false, message: `检查更新失败（HTTP ${String(response.status)}）` };
-      }
+      if (response.status !== 200) return { ok: false, message: `检查更新失败（HTTP ${String(response.status)}）` };
+      if (response.json === undefined) return { ok: false, message: describeUpdateRefusal("malformed") };
       const manifest = response.json as SignedApkUpdateManifest;
       // Verify BEFORE reading any field from the manifest. The public key is the
       // one compiled into this build, never one supplied by the server.
@@ -177,7 +170,11 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
         (publicKeyRaw, message, signature) =>
           verify(b64urlEncode(publicKeyRaw), new TextDecoder().decode(message), b64urlEncode(signature)),
       );
-      if (!verification.ok) return { ok: false, message: describeUpdateRefusal(verification.reason) };
+      if (!verification.ok) {
+        if (verification.reason === "not-newer") return "up-to-date";
+        return { ok: false, message: describeUpdateRefusal(verification.reason) };
+      }
+      if (!isGatewayApkPath(manifest.fileUrl)) return { ok: false, message: describeUpdateRefusal("malformed") };
       return { ok: true, manifest };
     }
 
@@ -206,7 +203,6 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
             console.log("[update] could not read build info: " + describeError(error));
           }
         }
-        set({ updateSource: await readUpdateSource(deps.settingsStore) });
         await restoreUpdateDownload();
         if (!disposed) set({ ready: true, bootError: undefined });
       },
@@ -240,20 +236,6 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
         if (get().toast !== undefined) set({ toast: undefined });
       },
 
-      async setUpdateSource(input) {
-        if (updateOperation || ["checking", "downloading", "verifying"].includes(get().updateStatus.kind)) return false;
-        try {
-          const source = normalizeUpdateSource(input);
-          await deps.settingsStore.set(UPDATE_SOURCE_KEY, JSON.stringify(source));
-          if (!disposed) set({ updateSource: source });
-          get().showToast("已保存应用更新源", "success");
-          return true;
-        } catch (error) {
-          get().showToast(describeError(error), "error");
-          return false;
-        }
-      },
-
       async checkForUpdate() {
         const current = get().updateStatus;
         if (disposed || updateOperation || current.kind === "checking" || current.kind === "downloading"
@@ -266,17 +248,11 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
           set({ updateStatus: status });
           return status;
         }
-        const source = get().updateSource;
-        if (!source) {
-          const status: UpdateStatus = { kind: "failed", message: "请先配置应用更新源和证书指纹" };
-          set({ updateStatus: status });
-          return status;
-        }
         set({ updateStatus: { kind: "checking" } });
         try {
           const build = get().appBuild ?? (await bridge.getBuildInfo());
           if (!disposed) set({ appBuild: build });
-          const fetched = await fetchVerifiedManifest(source, build);
+          const fetched = await fetchVerifiedManifest(build);
           if (fetched === "up-to-date") {
             const status: UpdateStatus = { kind: "up-to-date", versionName: build.versionName };
             if (!disposed) set({ updateStatus: status });
@@ -310,14 +286,6 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
           set({ updateStatus: status });
           return status;
         }
-        const source = get().updateSource;
-        if (!source) {
-          const status: UpdateStatus = downloadedUpdate !== null
-            ? { kind: "ready-to-install", versionName: downloadedUpdate.versionName, message: "未配置应用更新源，仍可安装已下载版本" }
-            : { kind: "failed", message: "请先配置应用更新源和证书指纹", retry: "download" };
-          set({ updateStatus: status });
-          return status;
-        }
         updateOperation = true;
         updateRevision += 1;
         expectedDownload = null;
@@ -328,7 +296,7 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
           // Fetch and VERIFY the manifest in the same breath as downloading it:
           // the digest we check the bytes against must come from a manifest that
           // was authenticated now, not from a status object left in state.
-          const fetched = await fetchVerifiedManifest(source, build);
+          const fetched = await fetchVerifiedManifest(build);
           if (fetched === "up-to-date") {
             const status: UpdateStatus = { kind: "up-to-date", versionName: build.versionName };
             if (!disposed) set({ updateStatus: status });
@@ -350,11 +318,9 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
             downloadedUpdate = null;
           }
           expectedDownload = {
-            url: artifactUrl(source.origin, manifest.fileUrl),
-            expectedSpkiB64: source.spki,
+            fileUrl: manifest.fileUrl,
             expectedSha256: manifest.sha256,
             expectedSizeBytes: manifest.sizeBytes,
-            fileName: artifactFileName(manifest.fileUrl),
           };
           set({ updateStatus: { kind: "downloading", receivedBytes: 0, totalBytes: manifest.sizeBytes } });
           const download = await bridge.downloadApk(expectedDownload);

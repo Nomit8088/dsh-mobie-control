@@ -11,7 +11,7 @@
  * (the provider row is a structural fake over an empty temp directory).
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -288,4 +288,104 @@ test("malformed phone binding entries are skipped, never mapped into admission",
   const { plane } = await makePlane({ withProvider: false, poll });
   await plane.pollOnce();
   assert.equal(plane.bindings.size, 0, "invalid entries are skipped rather than trusted");
+});
+
+test("observeCatalog retries transient disk-changed without closing provider, while integrity errors close it", async () => {
+  const { plane, provider, root } = await makePlane();
+  let closed = 0;
+  let active = true;
+  const origClose = provider.close;
+  const fixedIdentity = fakeProvider(root).identity();
+  provider.identity = () => (active ? fixedIdentity : undefined);
+  provider.close = () => { closed += 1; active = false; origClose(); };
+
+  let calls = 0;
+  const sessDir = join(root, "proj", "sess-1");
+  const sessFile = join(sessDir, "session.v4.jsonl");
+  mkdirSync(sessDir, { recursive: true });
+  writeFileSync(sessFile, '{"type":"header"}\n');
+  provider.list = async () => {
+    calls += 1;
+    if (calls === 1) {
+      // Simulate active session write during scan (first!==second fingerprint -> disk-changed only).
+      writeFileSync(sessFile, '{"type":"header"}\n{"seq":1}\n');
+    }
+    return [{ header: { id: "sess-1" }, location: { path: sessFile } }];
+  };
+
+  await plane.observeCatalog();
+  assert.equal(calls, 2, "retried after transient disk-changed");
+  assert.equal(closed, 0, "transient disk-changed must not close provider");
+  assert.ok(plane.providerIdentity, "providerIdentity remains intact");
+  assert.equal(plane.observedCatalogRevision, 1);
+
+  // Repeated transient disk-changed exhausts retries and throws, still WITHOUT closing provider.
+  let stormCalls = 0;
+  provider.list = async () => {
+    stormCalls += 1;
+    writeFileSync(sessFile, `{"n":${stormCalls}}\n`);
+    return [{ header: { id: "sess-1" }, location: { path: sessFile } }];
+  };
+  await assert.rejects(() => plane.observeCatalog(), /disk-changed/);
+  assert.equal(stormCalls, 3);
+  assert.equal(closed, 0, "persistent disk-changed still does not permanently kill provider");
+  assert.ok(plane.providerIdentity);
+
+  // Non-transient integrity failure (unsupported artifact) DOES close the provider.
+  writeFileSync(join(sessDir, "session.v99.jsonl"), "bad");
+  provider.list = async () => [{ header: { id: "sess-1" }, location: { path: sessFile } }];
+  await assert.rejects(() => plane.observeCatalog(), /unsupported-artifact/);
+  assert.equal(closed, 1);
+  assert.equal(plane.providerIdentity, undefined);
+});
+
+test("tryRecoverProvider rebinds a lost provider and businessAvailabilityDiagnostics reports exact sub-conditions", async () => {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "plane-recover-")));
+  const root = join(base, "history");
+  mkdirSync(root);
+  const dataDir = join(base, "state");
+  mkdirSync(dataDir);
+  const hostIdentity = await generateEd25519Identity();
+  const transport = fakeTransport(emptyPoll());
+  let rebinds = 0;
+  const plane = new PlatformPlane({
+    hostId: HOST_ID,
+    hostName: "fixture",
+    hostIdentity,
+    origin: ORIGIN,
+    platformId: PLATFORM,
+    dataDir,
+    rebindProvider: async () => {
+      rebinds += 1;
+      return fakeProvider(root);
+    },
+    dshVersion: "test",
+    bridgeVersion: "test",
+    transport,
+    clock: () => ({ bootId: "boot-1", monotonicMs: 10_000, wallClockMs: NOW }),
+    now: () => NOW,
+    verify: verifyEd25519,
+  });
+  await plane.authority.load({ freshOk: true });
+  plane.bootstrapKeyset = async () => {};
+  plane.refreshTime = async () => {};
+  await plane.start({ registerHost: false });
+
+  const initialDiag = plane.businessAvailabilityDiagnostics();
+  assert.equal(initialDiag.available, false);
+  assert.equal(initialDiag.reason, "provider-missing");
+  assert.equal(initialDiag.subConditions.healthy, true);
+  assert.equal(initialDiag.subConditions.providerIdentity, false);
+
+  const recovered = await plane.tryRecoverProvider();
+  assert.equal(recovered, true);
+  assert.equal(rebinds, 1);
+  assert.ok(plane.providerIdentity);
+  assert.equal(plane.observedCatalogRevision, 1);
+
+  const afterRecover = plane.businessAvailabilityDiagnostics();
+  assert.equal(afterRecover.available, false);
+  assert.equal(afterRecover.reason, "policy-missing");
+  assert.equal(afterRecover.subConditions.providerIdentity, true);
+  assert.equal(afterRecover.subConditions.domain, true);
 });

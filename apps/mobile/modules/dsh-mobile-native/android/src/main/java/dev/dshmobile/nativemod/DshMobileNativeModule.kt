@@ -467,6 +467,10 @@ class DshMobileNativeModule : Module() {
       val ticket = tailnet.reserveIntent(false)
       networkWorkers.execute { try { promise.resolve(tailnet.start(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
     }
+    AsyncFunction("tailnetRestart") { promise: Promise ->
+      val ticket = tailnet.reserveIntent(false)
+      networkWorkers.execute { try { promise.resolve(tailnet.restart(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
     AsyncFunction("tailnetStartWithAuthKey") { authKey: String, hostname: String, promise: Promise ->
       val ticket = tailnet.reserveIntent(false)
       networkWorkers.execute { try { promise.resolve(tailnet.startWithAuthKey(ticket, authKey, hostname)) } catch (error: Throwable) { promise.rejectNative(error) } }
@@ -949,19 +953,30 @@ class DshMobileNativeModule : Module() {
       }
     }
 
-    /**
-     * Stream the APK at [url] (pinned to [expectedSpkiB64]) into app cache and verify
-     * its SHA-256/size against the signed manifest before returning the path.
-     */
+    AsyncFunction("requestUpdateManifest") { promise: Promise ->
+      try {
+        val origin = requirePlatformTransport().origin
+        networkWorkers.execute {
+          try {
+            promise.resolve(updater.requestManifest(origin))
+          } catch (error: Throwable) {
+            promise.rejectNative(error)
+          }
+        }
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    /** Stream the signed Gateway artifact to app cache and verify its SHA-256 and size. */
     AsyncFunction("downloadUpdateApk") {
-      url: String,
-      expectedSpkiB64: String,
+      fileUrl: String,
       expectedSha256: String,
       expectedSizeBytes: Double,
-      fileName: String,
       promise: Promise ->
       try {
-        val spec = UpdateDownloadRequest.create(url, expectedSpkiB64, expectedSha256, expectedSizeBytes, fileName)
+        val origin = requirePlatformTransport().origin.origin
+        val spec = UpdateDownloadRequest.create(origin, fileUrl, expectedSha256, expectedSizeBytes)
         updater.download(spec, updateListenerOwner) { result, error ->
           if (error != null) promise.rejectNative(error) else promise.resolve(result)
         }
@@ -972,7 +987,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("getUpdateDownloadState") { promise: Promise ->
       try {
-        promise.resolve(updater.getState())
+        promise.resolve(updater.getState(requirePlatformTransport().origin.origin))
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }
@@ -983,7 +998,7 @@ class DshMobileNativeModule : Module() {
       try {
         val activity = appContext.currentActivity
           ?: throw PinnedTransportException("ERR_UPDATE_FOREGROUND_REQUIRED", "return to the app before installing")
-        updater.install(path, activity) { error ->
+        updater.install(path, requirePlatformTransport().origin.origin, activity) { error ->
           if (error != null) promise.rejectNative(error) else promise.resolve(null)
         }
       } catch (error: Throwable) {

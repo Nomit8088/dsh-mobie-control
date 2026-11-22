@@ -1,13 +1,10 @@
-# Android build environment (P2)
+# Android build environment on Windows
 
-The P2 acceptance target is an Android emulator/device, so the repo carries the
-exact bootstrap used to produce the evidence in [docs/archive/reports/p2-report.md](../../docs/archive/reports/p2-report.md).
-Everything installs under `D:\dev\...` without admin rights: the JDK is a portable
-Temurin zip and the Android SDK is a command-line-tools install.
+These scripts set up a portable Temurin JDK, the Android SDK and an emulator under the configured paths. See the [App development guide](../../docs/app/development.md) for the current managed connection and device checks.
 
 ## What gets installed
 
-| Component | Path | Version used for P2 evidence |
+| Component | Path | Default version or path |
 |---|---|---|
 | JDK 17 (Temurin, portable) | `D:\dev\jdk-17` | 17.x |
 | Android SDK | `D:\dev\android-sdk` | cmdline-tools latest |
@@ -63,14 +60,7 @@ only), `-Stop` (shut emulator + Metro down).
 The debug APK does **not** embed a JS bundle (`assets/index.android.bundle` is
 absent), which is why the UI always comes from Metro.
 
-### Why the emulator window was invisible before
-
-`start-emulator.ps1` used to launch with `-no-window` (headless) plus
-`-WindowStyle Hidden`. The process was `qemu-system-x86_64-headless` and had **no
-window at all**, so the only way to see the UI was `adb exec-out screencap`.
-Pass `-Windowed` (or use `dev-ui.ps1` without `-Headless`) for a real window; the
-process then appears as `qemu-system-x86_64` with title
-`Android Emulator - dsh_p2:5554` and a non-zero `MainWindowHandle`.
+Use `-Windowed` with `start-emulator.ps1` to show the emulator directly, or use `dev-ui.ps1` without `-Headless`.
 
 ### Reading the script's output
 
@@ -120,9 +110,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tools/android-env/start-emulator.p
 # headless alternative: -Headless (default when -NoWindow is passed)
 ```
 
-The P2 evidence used a headless emulator (`-no-window -gpu off`) because the host
-session has no interactive display; `adb exec-out screencap -p` is used for the
-screenshots in the report. The emulator uses the Windows Hypervisor Platform (WHPX).
+The emulator uses Windows Hypervisor Platform (WHPX). Capture a screen with `adb exec-out screencap -p`.
 
 Known issue: an emulator killed mid-boot leaves `hardware-qemu.ini.lock` /
 `multiinstance.lock` behind and the next launch fails with

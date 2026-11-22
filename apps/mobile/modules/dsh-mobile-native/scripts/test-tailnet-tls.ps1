@@ -39,7 +39,7 @@ $sources = @(
 )
 & (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClasspath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $classpath -d $classes @sources
 if ($LASTEXITCODE -ne 0) { throw "Tailnet TLS JVM test compilation failed ($LASTEXITCODE)" }
-$testNames = @('https-valid','https-wrong-pin','socks-rejected','cancel-before-dispatch','cancel-after-dispatch','retire-after-dispatch','wss-valid','wss-wrong-pin','wss-close-before-open','wss-close-during-upgrade','wss-retire-during-upgrade','queued-work-retired','route-wait-work-retired')
+$testNames = @('https-valid','https-wrong-pin','socks-rejected','cancel-before-dispatch','cancel-after-dispatch','retire-after-dispatch','wss-valid','wss-wrong-pin','wss-http-404','wss-http-503','wss-close-before-open','wss-close-during-upgrade','wss-retire-during-upgrade','queued-work-retired','route-wait-work-retired')
 foreach ($testName in $testNames) {
   & (Join-Path $JdkRoot 'bin\keytool.exe') '-J-Duser.language=en' '-J-Duser.country=US' -genkeypair -alias peer -keyalg EC -groupname secp256r1 -validity 2 -dname 'CN=localhost-test-only' -storetype PKCS12 -keystore (Join-Path $certificates "$testName.p12") -storepass test-only-password -keypass test-only-password -noprompt
   if ($LASTEXITCODE -ne 0) { throw "Test-only certificate generation failed for $testName ($LASTEXITCODE)" }

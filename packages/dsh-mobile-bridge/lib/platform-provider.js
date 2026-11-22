@@ -55,60 +55,142 @@ export async function apply(ctx, config) {
     const root = physical(config.root);
     if (!isAbsolute(config.runtimeRoot))
         throw new Error("provider: absolute runtimeRoot required");
-    const dsh = installedManifest(config.runtimeRoot, dshPackage);
-    if (!supportedDsh(dsh.version))
-        throw new Error(`provider: unsupported dsh line ${dsh.version}`);
-    const cordisRoot = join(config.runtimeRoot, "node_modules", cordisPackage);
-    const cordis = installedManifest(cordisRoot, cordisPackage);
-    if (majorOf(cordis.version) !== supportedCordisMajor)
-        throw new Error(`provider: unsupported Cordis major ${cordis.version}`);
-    const cordisEntry = join(cordisRoot, "lib/index.js");
-    const { Context } = await import(__rewriteRelativeImportExtension(pathToFileURL(cordisEntry).href));
-    if (!(ctx instanceof Context))
-        throw new Error("provider: Cordis runtime mismatch");
-    if (typeof ctx.reflect?._getImpl !== "function")
-        throw new Error("provider: unsupported Cordis artifact");
-    const pkg = join(config.runtimeRoot, "node_modules", backendPackage);
-    const backendManifest = installedManifest(pkg, backendPackage);
-    const entry = realpathSync.native(join(pkg, "lib/index.js"));
-    // Discovered at load, not pinned: the digest only has to stay stable across the
-    // import below and is recorded in the provider identity for evidence.
-    const backendSha256 = hash(readFileSync(entry));
-    if (ctx.reflect._getImpl("sessionPersistence", false))
-        throw new Error("provider: existing persistence registration");
+    const warn = (message) => {
+        try {
+            ctx.logger?.warn(message);
+        }
+        catch { /* logging must not break host startup */ }
+    };
+    const verifyInstalledRuntime = async () => {
+        const dsh = installedManifest(config.runtimeRoot, dshPackage);
+        if (!supportedDsh(dsh.version))
+            throw new Error(`provider: unsupported dsh line ${dsh.version}`);
+        const cordisRoot = join(config.runtimeRoot, "node_modules", cordisPackage);
+        const cordis = installedManifest(cordisRoot, cordisPackage);
+        if (majorOf(cordis.version) !== supportedCordisMajor)
+            throw new Error(`provider: unsupported Cordis major ${cordis.version}`);
+        const cordisEntry = join(cordisRoot, "lib/index.js");
+        const { Context } = await import(__rewriteRelativeImportExtension(pathToFileURL(cordisEntry).href));
+        if (!(ctx instanceof Context))
+            throw new Error("provider: Cordis runtime mismatch");
+        if (typeof ctx.reflect?._getImpl !== "function")
+            throw new Error("provider: unsupported Cordis artifact");
+        const pkg = join(config.runtimeRoot, "node_modules", backendPackage);
+        const backendManifest = installedManifest(pkg, backendPackage);
+        const entry = realpathSync.native(join(pkg, "lib/index.js"));
+        // Discovered at load, not pinned: the digest only has to stay stable across the
+        // import below and is recorded in the provider identity for evidence.
+        const backendSha256 = hash(readFileSync(entry));
+        return { backendManifest, entry, backendSha256 };
+    };
+    const existing = ctx.reflect?._getImpl?.("sessionPersistence", true) ?? ctx.reflect?._getImpl?.("sessionPersistence", false);
+    if (existing) {
+        // Coexistence mode: stock session-persistence-jsonl is already mounted.
+        // Verify it is the genuine installed JSONL backend over the exact physical
+        // root before issuing an identity; on any mismatch fail closed WITHOUT
+        // throwing or disrupting DSH's active sessionPersistence.
+        try {
+            const runtime = await verifyInstalledRuntime();
+            const backend = existing.value;
+            const strictImpl = ctx.reflect._getImpl("sessionPersistence", true);
+            if (strictImpl !== existing)
+                throw new Error("provider: existing persistence implementation not strictly visible");
+            if (backend?.name !== "session-persistence-jsonl" || backend?.constructor?.name !== "JsonlSessionPersistence" || typeof backend?.list !== "function") {
+                throw new Error("provider: existing persistence backend mismatch");
+            }
+            if (typeof backend.root !== "string")
+                throw new Error("provider: existing persistence root unavailable");
+            const existingRoot = physical(backend.root);
+            if (existingRoot.path !== root.path || existingRoot.key !== root.key) {
+                throw new Error("provider: existing persistence root mismatch");
+            }
+            if (existing.ctx?.fiber?.runtime?.name !== "session-persistence-jsonl-service"
+                || existing.ctx?.fiber?.parent?.fiber?.runtime?.name !== "session-persistence-jsonl") {
+                throw new Error("provider: existing persistence fiber owner mismatch");
+            }
+            const token = Object.freeze({});
+            const registry = new ProviderWriterRegistry();
+            registrations.set(token, {
+                root, generation: randomUUID(), backend, registry,
+                backendVersion: runtime.backendManifest.version, backendSha256: runtime.backendSha256,
+                current: reader => reader.reflect?._getImpl("sessionPersistence", true) === existing && !registry.status().unattributed && !registry.status().stopped && ctx.reflect._getImpl("sessionPersistence", true) === existing && existing.value === backend,
+            });
+            ctx.provide(serviceName, token);
+            return async () => {
+                const drained = registry.stop();
+                registrations.delete(token);
+                await drained;
+            };
+        }
+        catch (error) {
+            warn(`mobile-platform-provider: keeping existing sessionPersistence without platform provider identity (${error instanceof Error ? error.message : String(error)})`);
+            return () => { };
+        }
+    }
+    let runtime;
+    let runtimeError;
+    try {
+        runtime = await verifyInstalledRuntime();
+    }
+    catch (error) {
+        runtimeError = error;
+    }
+    let entry;
+    if (runtime) {
+        entry = runtime.entry;
+    }
+    else {
+        try {
+            entry = realpathSync.native(join(config.runtimeRoot, "node_modules", backendPackage, "lib/index.js"));
+        }
+        catch {
+            throw runtimeError;
+        }
+    }
     // A content-keyed URL prevents reuse of a stock module cached before our hash check.
     const url = pathToFileURL(entry);
-    url.searchParams.set("cetus", backendSha256);
+    if (runtime)
+        url.searchParams.set("cetus", runtime.backendSha256);
     const jsonl = await import(__rewriteRelativeImportExtension(url.href));
     if (typeof jsonl.apply !== "function")
         throw new Error("provider: unsupported JSONL artifact");
-    if (hash(readFileSync(entry)) !== backendSha256)
-        throw new Error("provider: JSONL artifact changed during load");
+    if (runtime && hash(readFileSync(entry)) !== runtime.backendSha256) {
+        runtimeError = new Error("provider: JSONL artifact changed during load");
+    }
     const child = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root: root.path });
     try {
         await child.await();
-        const impl = ctx.reflect._getImpl("sessionPersistence", true);
-        if (!impl || child.uid === null || impl.ctx.fiber.parent.fiber.uid !== child.uid)
-            throw new Error("provider: JSONL registration owner mismatch");
-        const backend = impl.value;
-        const token = Object.freeze({});
-        const registry = new ProviderWriterRegistry();
-        registrations.set(token, {
-            root, generation: randomUUID(), backend, registry,
-            backendVersion: backendManifest.version, backendSha256,
-            current: reader => reader.reflect?._getImpl("sessionPersistence", true) === impl && !registry.status().unattributed && !registry.status().stopped && ctx.reflect._getImpl("sessionPersistence", true) === impl && impl.value === backend,
-        });
-        ctx.provide(serviceName, token);
-        return async () => {
-            const drained = registry.stop();
-            registrations.delete(token);
-            await drained;
-        };
     }
     catch (error) {
         await child.dispose();
         throw error;
     }
+    // Once child.await() succeeds, DSH's sessionPersistence is live. If provider
+    // verification failed, NEVER dispose child (which would break DSH workspace &
+    // session lists); simply withhold mobilePlatformProviderIdentity.
+    if (runtimeError || !runtime) {
+        warn(`mobile-platform-provider: keeping sessionPersistence active without platform provider identity (${runtimeError instanceof Error ? runtimeError.message : String(runtimeError)})`);
+        return () => { };
+    }
+    const impl = ctx.reflect?._getImpl?.("sessionPersistence", true);
+    if (!impl || child.uid === null || impl.ctx.fiber.parent?.fiber?.uid !== child.uid) {
+        warn("mobile-platform-provider: keeping sessionPersistence active without platform provider identity (provider: JSONL registration owner mismatch)");
+        return () => { };
+    }
+    const backend = impl.value;
+    const token = Object.freeze({});
+    const registry = new ProviderWriterRegistry();
+    registrations.set(token, {
+        root, generation: randomUUID(), backend, registry,
+        backendVersion: runtime.backendManifest.version, backendSha256: runtime.backendSha256,
+        current: reader => reader.reflect?._getImpl("sessionPersistence", true) === impl && !registry.status().unattributed && !registry.status().stopped && ctx.reflect._getImpl("sessionPersistence", true) === impl && impl.value === backend,
+    });
+    ctx.provide(serviceName, token);
+    return async () => {
+        const drained = registry.stop();
+        registrations.delete(token);
+        await drained;
+    };
 }
 /** Bind only the in-process registration minted by our mounted plugin. */
 export async function bindPlatformProvider(options) {

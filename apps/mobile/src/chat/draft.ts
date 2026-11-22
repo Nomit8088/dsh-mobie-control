@@ -1,5 +1,5 @@
 /**
- * Composer draft persisted per host and session.
+ * Composer draft persisted per managed scope and session.
  *
  * Attachments keep only the committed `attachmentId` plus enough display
  * metadata to restore the chip. Local thumbnail URIs are not written.
@@ -16,8 +16,8 @@ export interface PersistedDraft {
   readonly attachments: readonly PersistedDraftAttachment[];
 }
 
-export function draftKey(hostId: string, sessionId: string): string {
-  return `draft/${hostId}/${encodeURIComponent(sessionId)}`;
+export function draftKey(scopeKey: string, sessionId: string): string {
+  return `platform-draft/${encodeURIComponent(scopeKey)}/${encodeURIComponent(sessionId)}`;
 }
 
 export function encodeDraft(draft: PersistedDraft): string {

@@ -43,11 +43,13 @@ type Node struct {
 }
 
 type safeSnapshot struct {
-	State     string `json:"state"`
-	DeviceID  string `json:"tailscaleDeviceId,omitempty"`
-	Hostname  string `json:"hostname,omitempty"`
-	AuthURL   string `json:"authUrl,omitempty"`
-	ErrorCode string `json:"errorCode,omitempty"`
+	State        string `json:"state"`
+	BackendState string `json:"backendState,omitempty"`
+	Online       bool   `json:"online"`
+	DeviceID     string `json:"tailscaleDeviceId,omitempty"`
+	Hostname     string `json:"hostname,omitempty"`
+	AuthURL      string `json:"authUrl,omitempty"`
+	ErrorCode    string `json:"errorCode,omitempty"`
 }
 
 type backend interface {
@@ -85,7 +87,10 @@ func NewNode(stateDir string, hostname string) (*Node, error) {
 
 // Start initializes the node and authenticated loopback proxy. It does not wait
 // for enrollment, and only the backend's real state can become running.
-func (n *Node) Start() error { return n.start("", "") }
+func (n *Node) Start() error { return n.start("", "", false) }
+
+// Restart tears down any active node run and restarts using persisted state.
+func (n *Node) Restart() error { return n.start("", "", true) }
 
 var enrollmentHostname = regexp.MustCompile(`^cetus-phone-[a-z0-9-]{7}[a-z0-9]$`)
 
@@ -95,10 +100,10 @@ func (n *Node) StartWithAuthKey(authKey, hostname string) error {
 	if !strings.HasPrefix(authKey, "tskey-auth-") || len(authKey) <= len("tskey-auth-") || len(authKey) > 4096 || strings.ContainsAny(authKey, " \t\r\n") || !enrollmentHostname.MatchString(hostname) {
 		return errors.New("invalid_platform_enrollment")
 	}
-	return n.start(authKey, hostname)
+	return n.start(authKey, hostname, true)
 }
 
-func (n *Node) start(authKey, hostname string) error {
+func (n *Node) start(authKey, hostname string, force bool) error {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
 	for _, key := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL"} {
@@ -109,7 +114,7 @@ func (n *Node) start(authKey, hostname string) error {
 	n.mu.Lock()
 	old := n.active
 	generation := n.generation
-	if authKey == "" && old != nil && old.ctx.Err() == nil {
+	if !force && authKey == "" && old != nil && old.ctx.Err() == nil && n.snapshot.State != "error" {
 		n.mu.Unlock()
 		return nil
 	}
@@ -228,12 +233,15 @@ func (n *Node) SnapshotJSON() (string, error) {
 		n.mu.Lock()
 		if n.active == r && r.ctx.Err() == nil {
 			if err != nil {
-				n.snapshot = safeSnapshot{State: "error", ErrorCode: "status_failed"}
+				n.snapshot = safeSnapshot{State: "error", Online: false, ErrorCode: "status_failed"}
 			} else {
 				n.applyStatusLocked(r, status.BackendState, status.AuthURL)
 				if n.snapshot.State == "running" && status.Self != nil {
+					n.snapshot.Online = status.Self.Online
 					n.snapshot.DeviceID = string(status.Self.ID)
 					n.snapshot.Hostname = status.Self.HostName
+				} else {
+					n.snapshot.Online = false
 				}
 			}
 		}
@@ -384,8 +392,12 @@ func (n *Node) applyStatusLocked(r *nodeRun, state, authURL string) {
 	mapped, ok := states[state]
 	if !ok {
 		mapped = "error"
+		n.snapshot.BackendState = ""
+	} else {
+		n.snapshot.BackendState = state
 	}
 	if mapped != "running" {
+		n.snapshot.Online = false
 		n.snapshot.DeviceID = ""
 		n.snapshot.Hostname = ""
 	}

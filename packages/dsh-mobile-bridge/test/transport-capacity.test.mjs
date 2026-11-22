@@ -51,8 +51,7 @@ async function fixture(t, caps = []) {
   const transport = new MobileTransport({
     store: { current: data }, hostIdentity: host, hostId: "host", hostName: "test", platform: "win32",
     dshVersion: "test", bridgeVersion: "test", tls: {}, caps, hostBootId: "boot",
-    bindHost: "127.0.0.1", port: 0, adminHost: "127.0.0.1", adminPort: 0,
-    pairingHandler: async () => {},
+    bindHost: "127.0.0.1", port: 0,
   }, { onReady(connection) { ready.push(connection); }, onRequest() {}, onClose() {} }, () => {});
   t.after(() => transport.stop());
   const open = () => {

@@ -1,35 +1,31 @@
 # 当前安全与权限模型
 
-状态：当前维护；依据当前源码。线协议字段见[协议](protocol.md)，宿主带版本事实见[实现事实](implementation-facts.md)。早期 JWT / Cloudflare / 推送设想保留在[历史草案](../archive/design/security-v1-draft.md)。
+状态：当前维护。覆盖公网平台、独立 Bridge、App 本机权限、文件及 APK。协议细节见[平台](platform.md)与[业务和更新](protocol.md)。
 
-## 平台控制面和消费者（隔离验证）
+## 平台控制面与业务授权
 
-管理 Web 和平台 API 共用一个公网 HTTPS origin，App 经系统网络访问，以系统 CA 和主机名校验建立信任。Gateway 只听 loopback，TLS 由同机反代终止。平台审核后代发一次性 `tag:phone` auth key，Cloud 节点须带唯一 `tag:phone` 标签且 hostname 与登记派生的 `cetus-phone-<suffix>` 一致（自定义云端姿态属性属付费套餐，不作为依赖；可信边界为 Gateway 的 OAuth client 与该 tailnet 管理员）；停用时本地业务失权并跟踪 Cloud 节点删除。OAuth 与反代配置见[部署手册](../../deploy/README.md)。独享业务直连使用独立的 bridge SPKI pin 和宿主实例证明。平台控制面约束逐登录撤销、绝对到期、用途与受众、原操作对账和提交后 ACK。已接受的 v3 连接在每个业务请求与内容发布前重验完整授权（binding、证书截止、租约与登录绝对期限、当前策略），模式 `applied` 只有在本机 authority 一次 fsync 提交持久化中心签名提案后才 ACK；`/business-leases` 的结构化 `reason` 不区分未知宿主与缺成员。阶段 C 实现了消费端和本机围栏，生产模式、绑定及业务准入继续受 A-04/A-05 门控。阶段 B 和 C 的边界及证据见[阶段 B 安全边界](../gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)和[阶段 C 实施证据](../gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+控制面与浏览器管理使用同一公网 HTTPS origin。App 使用系统 CA 和主机名校验，Gateway 平台上游只听 loopback，TLS 由同机反代处理。一次性手机入网凭据仅发给已批准登记，Gateway 向 Cloud 核对标签、节点和主机名；停用立即使业务授权失效，并持久追踪节点删除。App 的控制面和 APK 下载都校验 Gateway 的系统 CA 和主机名；Bridge 业务连接独立核对 SPKI。见[部署](../../deploy/README.md)和[平台协议](platform.md)。
 
-阶段 D 的隔离共享要求当前实例授权和会话 ACL 同时有效。只有 owner 能修改共享。管理员可查看有限的未分配元数据并提交首次分配，访问内容仍须具备自己的业务授权。短回执绑定原操作、会话、owner、目标集合和预期修订，Bridge 原子提交 ACL、一次性 nonce、结果和审计。移除收件人后，Bridge 和 App 按会话退役该收件人的在途结果、订阅、通知和相关读取状态。已派发而结果未知的操作只以原 `operationId` 查证。生产共享与模式转换仍受 A-05 门控。见[阶段 D 契约](../gateway/plans/unified-platform-user-permissions/phase-d-contracts.md)。
+Bridge 在接受连接、执行业务和发布异步内容时复核持钥身份、租约、登录、策略、连接及会话资格。模式变更由 Bridge 持久提交后确认。共享写入要求当前 owner，其短回执绑定原操作、会话、目标名单和 ACL 修订。管理员通过有限、匿名化清单发起首次分配，会话正文仍须具备业务授权。收件人失权会退役在途结果和订阅；未知按原操作核实。生产固定 owner 需要实际宿主 provider 与物理域，生产共享与模式转换需要完整协调。
 
-接入资源按 `hostId`、`resourceId` 和账号独立授权。管理员可向非实例成员授予单个资源，账号的实例成员资格、业务租约、工作区与会话 ACL 仍按各自规则校验。Gateway 持久化期望状态，以原操作的宿主 `applied` 回执确认生效，离线保留授权，显式移除资源终止授权。未来接入方须在宿主实际执行访问检查，再确认操作结果。见 [Gateway 管理台](../gateway/operations.md)。
+接入资源按 `hostId`、`resourceId` 和账号独立授权。实际接入方检查宿主访问权限并用原操作回执确认。[网关运维](../gateway/operations.md)
 
-下文的 host-local 安全模型适用于未配置平台的实例。
+手机跨电脑任务概览使用每台宿主独立的业务绑定、租约和 SPKI 校验，复用已有会话读授权，仅在前台按需查询。App 在内存保留获授权的会话运行与待处理计数，查看期间沿用原业务 scope。关闭概览、切换连接或退到后台时结束查询并清除展示。[App 开发](../app/development.md#平台登录手机接入与托管连接)
 
-## 身份与连接
+## 独立 Bridge 身份与连接
 
-- 手机生成 Ed25519 设备身份；主机签发绑定证书。二维码携带主机公钥、TLS SPKI 指纹与一次性配对信息。
-- 业务只允许经内嵌 tailnet 连接 bridge，固定该主机 SPKI，并使用 mobile/v2 主机/设备 V2 签名；唯一 transport 为 `tailnet`，authMode 为 `host-local`。
-- bridge 握手与逐请求检查设备、绑定、签名、证书期限、吊销和严格相等的 authEpoch；异步完成后再次核对原连接与授权，防止迟到 ready/结果。
-- 本地授权与网络 ACL 分别执行；不同手机使用独立 binding，只有证明同 binding 的重连才能替换旧连接。新端清除旧业务绑定及远端控制来源权限，旧二维码、证书、LAN/relay 路径不导入，保留本地助手与 DSH 内容。见[兼容规则](compatibility.md)。
-- 每台电脑的 bridge 数据目录有一个本地确认的实例 owner。配对码在签发时冻结 `accountId` 与 `policyRevision`；hello 和之后的发布都再核对绑定、设备、epoch、证书和这个账号。客户端或网络传来的账号声明没有授权效力。v1/v2 授权库不原位升级，必须备份后换新目录并重新配对。源码：[账号权威](../../packages/dsh-mobile-bridge/src/account-authority.ts)。
-- 设备长期配对不依赖 DSH 浏览器 owner cookie；内部 owner 客户端只用于 bridge 对接宿主事件。
+- 独立客户端使用已有 Ed25519 设备身份、绑定证书和主机 SPKI pin，经 Tailnet 使用 `/mobile/v2` 的主机与设备签名认证。transport 为 `tailnet`，authMode 为 `host-local`。新设备通过平台登记。
+- Bridge 在握手时验证签名，并在握手及逐请求时核对设备、绑定、证书期限、吊销和严格相等的 `authEpoch`。异步完成后再次核对原连接与授权。
+- 本地授权与网络 ACL 分别执行。不同手机各用独立绑定，只有证明持有同一绑定的重连才能替换旧连接。现行托管 App 使用平台授权，旧独立绑定和远端控制来源权限不导入。见[兼容规则](compatibility.md)。
+- 独立 Bridge 以本机数据目录内的实例 owner 为权威，hello 和之后的发布复核绑定的 `accountId` 与策略版本。旧 schema 1/2 授权库需备份，失效绑定的设备经平台重新登记。见[账号权威](../../packages/dsh-mobile-bridge/src/account-authority.ts)。
+- DSH 浏览器会话和 loopback admin token 分别保护各自的本机绑定管理入口。设备业务连接通过已有绑定独立鉴权。见 [Bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)。
 
-源码：[bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)、[配对](../../packages/dsh-mobile-bridge/src/pairing.ts)、`App 证书校验`。
+## App 内嵌 Tailscale
 
-## App 内嵌网络原型
+手机先经系统网络访问平台，登记获准后由 App 原生网络用一次性 key 建立节点。用户态 Tailscale 不注册系统 VPN，身份保存在 App 私有 `noBackupFilesDir`。本机停止连接保留节点目录，退役才清除本机状态，云端删除由 Gateway 跟踪。
 
-当前开发原型将用户态 Tailscale 放在现有 pinned HTTPS/WSS 下方，不注册系统 VPN。网络授权与 bridge 业务绑定分别校验；节点就绪不等于获得会话、文件或手机操作权限。网络身份仅存 App 私有 `noBackupFilesDir`，与设备私钥和配对记录分开；暂停持久化，退出停止写入后清理本机网络状态，保留业务绑定，不声称控制面节点已被删除。
+业务 SOCKS 监听 loopback，运行期认证不进入 JS；仅允许 tailnet TCP，MagicDNS 使用 SDK 当前网络图，OkHttp 继续校验 Bridge SPKI。原生按路由/连接代次复核派发和结果，暂停、退役或重连使旧回调失效。已派发而结果未知的业务不自动重放。[App 开发](../app/development.md#应用内-tailscale-与平台代发入网)
 
-原生独立 SOCKS 监听 loopback，采用每次运行随机认证，仅允许 tailnet TCP，禁止 LocalAPI、公共/LAN 目标、UDP 与出口节点。MagicDNS 只从 SDK 当前网络图解析，用户态 TCP 不回退系统拨号；OkHttp 继续校验真实主机 SPKI。代理凭据及 Android 接口事实不进入 JS，SDK 原始日志、标准路由日志和 logtail 上传关闭；登录 URL 只经校验后短暂交给系统浏览器，不写诊断或通用日志。
-
-原生收到请求时捕获操作修订，并在排队后、路由解析后与结果发布前复核；暂停、退出、重新登录或节点退役会取消旧 HTTP/WSS 和连接池，旧工作不能借新节点派发。已发送但结果未知的业务不自动重放。该边界经离线真实 TLS/WSS 回归，网页授权、Android 生命周期及 Clash 组合仍需设备验收。构建、范围和源码入口见 [App 开发](../app/development.md#应用内-tailscale-网络原型)。
 
 ## APK 分发服务
 
@@ -41,7 +37,7 @@
 
 ## 手机控制 v2
 
-手机统一权限服务是本地助手和配对电脑共同的最终执行权威。
+托管 App 的本地助手通过统一权限服务使用已授予的手机能力。Bridge 的远端能力契约继续保留，当前托管 App 未接线远端手机资源执行。
 
 - 配对身份、系统权限、资源选择与动作授权分别判断；配对本身不授予手机文件或应用访问权。
 - 来源策略按本地助手或 `hostId + bindingId` 隔离，资源以真实选择的 app / file / directory 标识引用。
@@ -84,27 +80,20 @@ App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清�
 
 ## 定时计划与可信插件交互
 
-计划读写沿用当前绑定、证书、authEpoch及实际连接校验，写入额外要求 operator；异步完成后再次校验，旧连接结果不进入新电脑范围。手机只管理已有计划，所有变更带原 session/id、完整规则记录和状态做 CAS，冲突不覆盖。立即运行在原会话投递，可能启动模型及工具；accepted 和 history 仅证明 durable inbox 接收。Host 扩展先持久预留 requestId 才尝试投递，unknown 保留去重且不自动另起 ID，不以“结果未知”当作未发生；删除计划不撤回已排队消息。安装和数据迁移边界见[兼容说明](compatibility.md#第三阶段计划管理与插件交互)。
+计划读写沿用当前绑定、证书、authEpoch及实际连接校验，写入额外要求 operator；异步完成后再次校验，旧连接结果不进入新电脑范围。手机只管理已有计划，所有变更带原 session/id、完整规则记录和状态做 CAS，冲突不覆盖。立即运行在原会话投递，可能启动模型及工具；accepted 和 history 仅证明 durable inbox 接收。Host 扩展先持久预留 requestId 才尝试投递，unknown 保留去重且不自动另起 ID，不以“结果未知”当作未发生；删除计划不撤回已排队消息。安装和数据迁移边界见[兼容说明](compatibility.md#定时计划与插件交互)。
 
 `mobileInteractions` 只供可信宿主插件注册 handler，bridge 为已注册卡片签发 viewId/token 租约并绑定设备、实际 transport、会话及注册生命周期，actionId 必须属于该注册定义；工具结果 metadata、模型文字或自报 pluginId 不授予执行权。bridge 在读/调用前后核对 operator、会话可见性与原 Agent 身份；不把隐藏、空白、子代理或归档会话当成可操作对象。字段使用文本、单/多选和确认的闭合 schema，required confirm 必须为 true；不执行 URL、命令或下发的 JavaScript。
 
 租约 60 秒且单次消费，handler 最多等待 3 秒；相同 requestId/参数可复用原进程内结果，不承诺崩溃后 exactly-once。取消、断连、过期或插件卸载退役租约并发出 AbortSignal，但无法回滚可信插件已执行的副作用，provider 仍须落实自身授权与幂等。unknown 无效果且不自动重投。App 效果只在原始点击 3 秒内、同电脑/配对/连接/聊天路由且前台时应用；填入还需原 draftRevision，用户编辑后不回填，不自动发送。原生复制再次核对原期限、前台和 Activity 焦点，旧 APK 缺接线时拒绝，过期结果不能通过续租或刷新延长原点击。
 
-协议与预算集中在[计划管理](protocol.md#516-已有定时计划管理)和[插件交互](protocol.md#517-可信插件交互)。这些边界有源码和自动化入口，当前运行中 Host 扩展未安装；没有本阶段截图或真实设备安全验收结论。
+协议与预算见[计划管理](protocol.md#516-已有定时计划管理)和[插件交互](protocol.md#517-可信插件交互)。
 
 ## 通知与后台操作边界
 
-平台账号登录、信任锚、可信时间和已登记的业务作用域同时绑定构建配置的 HTTPS origin 与平台标识。升级遇到缺少来源的旧登录记录，或任一配置值变化，App 会在发送凭据前退役旧身份与作用域，要求重新登录和登记。单独缺少来源的旧作用域也需要重新登记。
+平台登录、信任锚、可信时间和已登记作用域绑定构建配置的 HTTPS origin 与平台标识。来源缺失或变更时，App 在发送凭据前退役旧身份和作用域。
 
-后台服务、通知操作及 Headless JS 要求当前进程已恢复有效平台绑定，且生产者携带的作用域与代次仍然有效。独立 host 配对、旧通知和未配置的平台均无法启动后台业务。用户主动打开 App 仍可进入前台登录流程。
+后台服务与通知动作要求当前进程能恢复有效平台绑定，按来源和 generation 再校验。当前托管界面提供系统通知，打开通知可进入 App。过期作用域和未知结果不得进入另一绑定或自动重放。系统通知、控制期间的原生持续提示及本地停止分别检查系统权限；厂商独立推送与进程回收后的送达尚未接入。
 
-消息提醒和后台连接的设置按 `hostId + bindingId` 隔离、默认关闭；启用通信不授予手机资源权限。忘记电脑、配对替换及吊销后，旧来源的通知、快捷操作及连接必须收敛。通知点击只表达导航意图，store 在切换前后核对有效配对，不能让旧通知命中新绑定。
-
-通知按钮经原生操作队列交给同一业务运行时，再核对原始请求、有效期、资源和最新权威状态。快捷允许仅限内容可完整核对的短命令审批，或资源已选择、无差异且不含删除的当前手机任务；系统权限、无障碍及资源选择仍需系统界面。拒绝/回答沿用现有仲裁与 ControlService，不创建长期授权，不在断线或结果未知时自动重放。回答受理不等于持久结算，其他端已处理时旧按钮失效。
-
-原生控制提示在屏幕观察/操作期间显示并提供本地停止，停止先使执行上下文失效，随后同步任务状态；派发和结果释放继续执行现有来源/generation 检查。通知权限、通知渠道、后台服务和控制权限分别检查，不能用前台服务绕过锁屏或资源授权。
-
-本期使用 Android 系统通知及进程存活期连接，没有把消息交给 MiPush 或其他厂商。每台电脑可以关闭通知预览：关闭后标题、正文和快捷按钮都换成通用文案，避免在正文不可见时点按审批。锁屏使用的 publicVersion 始终只显示“Cetus / 有一条新通知”。未关闭预览时，通知栏仍可能展示电脑名称、命令摘要、问题和手机资源摘要。服务不能保证被系统回收后送达，原生提示和快捷操作的锁屏/ROM 行为仍需设备验收。
 
 ## 本地诊断导出
 
@@ -128,9 +117,9 @@ ROM 向导只提供导航和实际系统读数，不推断无法查询的厂商�
 
 ## APK 更新
 
-更新源独立保存 HTTPS origin 与 SPKI，可从唯一可确认的旧源仅提取公开 URL/pin，不迁移业务凭据；详见[迁移规则](compatibility.md#mobilev2-不兼容升级)。
+托管 App 按构建配置访问平台 Gateway，同源匿名读取签名清单和 APK，不携带登录、设备或 Bridge 凭据。Android 原生传输校验系统 CA 和主机名并拒绝重定向。旧客户端的独立 HTTPS/SPKI 下载见[兼容规则](compatibility.md#部署与升级组合)。
 
-更新清单由发布者的离线 Ed25519 私钥签名，公钥编译进 App。Gateway 只持有校验公钥，核对签名、有效期、文件名、版本和字节摘要，并检查 APK 的 ZIP 结构及 AndroidManifest.xml 条目。Android 构建工具和系统继续承担 APK 签名、二进制 manifest 及覆盖安装检查。匿名下载只从当前 live 目录描述符选择公开对象，撤回后不接收对应新下载。版本目录进程独占存储根和写入权限，核实异常按原操作 ID 及 live 摘要处理。
+发布者离线签署 Ed25519 更新清单，公钥编译进 App。Gateway 验证清单签名和实际 APK 字节；管理台启用 APK 准入时额外校验二进制清单中的构建号、Android 包签名及预期证书。App 独立核对清单与下载字节，Android 处理覆盖安装。匿名下载由当前 live 目录决定，撤回后不接收对应新下载。异常按原操作 ID 及 live 摘要核实。
 
 源码：[更新协议](../../packages/mobile-protocol/src/update.ts)、[离线发布工具](../../tools/release/publish.mjs)、[版本目录](../../packages/gateway/src/platform-release.ts)、[App 更新逻辑](../../apps/mobile/src/update/logic.ts)。
 

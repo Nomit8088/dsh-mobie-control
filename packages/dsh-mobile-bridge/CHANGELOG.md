@@ -4,25 +4,26 @@
 
 ## Unreleased
 
+- 移除 Bridge 扫码配对页、配对码签发（包括启动时签发）及 `/mobile/v2/pair/claim`。DSH Web 与 loopback 管理入口转到绑定列表，仍可查看和吊销本机授权。独立 `/mobile/v2` 保留已有有效绑定的连接，新设备通过 Gateway 登记并使用 `/mobile/v3`。
+
 - 平台控制支持公网 HTTPS origin，业务 binding 继续校验 Tailnet endpoint；保留主机身份并重启可上报新的 Tailnet 地址。
 
 - `platformOrigin` 接受单一公网 HTTPS 域名。电脑换 Tailscale 地址后，保留 `dataDir`、省略 `host` 并重启 DSH，可沿用实例身份上报新业务地址。
 
-- 平台 JSONL provider 产物适配改为动态：不再硬钉 `0.2.2-rc.1` 的 dsh/后端版本与 cordis、后端入口 sha256，改为兼容家族（dsh `0.2.x` 且 `patch>=1`，即 `engines.dsh` 的 `>=0.2.1-rc.2 <0.3.0`；Cordis 4.x 主线）加装载时计算后端摘要与结构校验（`Context` instanceof、`reflect._getImpl`、父子 fiber 归属、物理域 inode、boot fence、写者登记），`ProviderIdentity` 记录实际安装版本/摘要。已升级宿主（如 `0.2.2-rc.4`）可绑定 provider，跨界版本仍 fail-closed。见[阶段 C 证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+- 平台 JSONL provider 产物适配改为动态：不再硬钉 `0.2.2-rc.1` 的 dsh/后端版本与 cordis、后端入口 sha256，改为兼容家族（dsh `0.2.x` 且 `patch>=1`，即 `engines.dsh` 的 `>=0.2.1-rc.2 <0.3.0`；Cordis 4.x 主线）加装载时计算后端摘要与结构校验（`Context` instanceof、`reflect._getImpl`、父子 fiber 归属、物理域 inode、boot fence、写者登记），`ProviderIdentity` 记录实际安装版本/摘要。已升级宿主（如 `0.2.2-rc.4`）可绑定 provider，跨界版本仍 fail-closed。见[原历史域 provider](../../docs/bridge/development.md#原历史域-provider)。
 
 - 平台控制启动在中心不可用后重试经主机钥授权的注册。中心用注册记录 Bridge、DSH 版本及系统信息，用后续认证联系更新主机新鲜度。兼容声明与实际运行组合分别核验。
 
-- 阶段 D 在隔离环境实现共享会话 ACL、私有创建和 fork、在线回执 CAS、首次归属与显式模式转换。按当前账号和会话授权筛选列表、历史、待处理项和文件，并在异步返回与副作用提交前复查。撤销精确到账号与会话。原操作结果缺少可靠宿主证据时保持 unknown。生产共享和双向转换仍依赖 A05 的原根全写者证据。见[阶段 D 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-d-evidence.md)。
+- 阶段 D 在隔离环境实现共享会话 ACL、私有创建和 fork、在线回执 CAS、首次归属与显式模式转换。按当前账号和会话授权筛选列表、历史、待处理项和文件，并在异步返回与副作用提交前复查。撤销精确到账号与会话。原操作结果缺少可靠宿主证据时保持 unknown。生产共享和双向转换仍依赖 A05 的原根全写者证据。见[共享会话契约](../../docs/shared/platform.md#共享会话与原操作)。
 
-- 增加默认关闭的同包 JSONL provider 身份核对、原历史 catalog 与本地观察水位，并在 `platformProviderEnabled=true` 时按 `platformHistoryRoot` 装配生产身份（`hostId`、canonical 根、物理域、已加载产物与启动代次；默认关闭，替换测试注入路径）。新增首次固定 owner 实例级独享：原根 marker 与相邻 anchor 双证据认领、authority 代次 floor、固定域 authority 门（provider 身份、认领、fresh checkpoint、当前策略与游标同时成立才提交模式、解析业务绑定或允许准入）、transport 启动后补报 `/mobile/v3` endpoint、poll checkpoint 与手机绑定严格校验。协作写者可撤销登记并排空，原根的跨进程写者仍阻断生产模式。加固 authority 在异常退出、目录 flush 失败、未来 schema 与备份恢复时的判定。见[宿主和恢复取证](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md#宿主生产支撑复验)。
+- 增加默认关闭的同包 JSONL provider 身份核对、原历史 catalog 与本地观察水位，并在 `platformProviderEnabled=true` 时按 `platformHistoryRoot` 装配生产身份（`hostId`、canonical 根、物理域、已加载产物与启动代次；默认关闭，替换测试注入路径）。新增首次固定 owner 实例级独享：原根 marker 与相邻 anchor 双证据认领、authority 代次 floor、固定域 authority 门（provider 身份、认领、fresh checkpoint、当前策略与游标同时成立才提交模式、解析业务绑定或允许准入）、transport 启动后补报 `/mobile/v3` endpoint、poll checkpoint 与手机绑定严格校验。协作写者可撤销登记并排空，原根的跨进程写者仍阻断生产模式。加固 authority 在异常退出、目录 flush 失败、未来 schema 与备份恢复时的判定。见[原历史域 provider](../../docs/bridge/development.md#原历史域-provider)。
 
-- 按阶段 C 独立复核完成 bridge 侧 C-01/C-02/C-03/C-04/C-05 整改：v3 已接受连接改为逐请求重验完整授权（binding/吊销、证书截止、租约与登录绝对期限、当前策略），握手线协议双向严格 canonical 并在 hello 时重新解析当前 binding；`applied` ACK 前先以一次本机 authority 提交（fsync）持久化完整 mode/owner/策略，ACK 丢失按原 `operationId` 对账；关停顺序统一为 stop admission → drain → flush/close；验签成功后先持久化每钥签名寿命高水位，keyset 轮换只接受连续版本；无已验证宿主 provider 时生产模式提交与 v3 业务保持关闭。见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+- 按阶段 C 独立复核完成 bridge 侧 C-01/C-02/C-03/C-04/C-05 整改：v3 已接受连接改为逐请求重验完整授权（binding/吊销、证书截止、租约与登录绝对期限、当前策略），握手线协议双向严格 canonical 并在 hello 时重新解析当前 binding；`applied` ACK 前先以一次本机 authority 提交（fsync）持久化完整 mode/owner/策略，ACK 丢失按原 `operationId` 对账；关停顺序统一为 stop admission → drain → flush/close；验签成功后先持久化每钥签名寿命高水位，keyset 轮换只接受连续版本；无已验证宿主 provider 时生产模式提交与 v3 业务保持关闭。见[公网平台契约](../../docs/shared/platform.md)。
 
-- 增加平台信任、本机控制状态、按原操作查询和 `mobile/v3` 独享准入的隔离实现。生产初始模式提交和业务准入等待实际宿主持久能力。见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md)。
+- 增加平台信任、本机控制状态、按原操作查询和 `mobile/v3` 独享准入的隔离实现。生产初始模式提交和业务准入等待实际宿主持久能力。见[公网平台契约](../../docs/shared/platform.md)。
 
-- 本机管理页 `POST /admin/account/initialize` 与 `/mobile-bridge/account/initialize` 在确认 hostId 后创建实例 owner。未初始化时配对页返回 409 并展示确认表单，不签发配对码。
-- 实例 owner 改为本地管理页确认后才签发配对码。store schema 3 把账号和策略版本冻结在配对码与绑定上；v1/v2 不再原位清空后继续使用，读取时返回 `account/schema-upgrade-required`，需要新的数据目录和重新配对。hello 必须接受 `account/context/v1`，`hello_ok` 下发只读账号上下文。断连会中止该连接上尚未登记完成的会话跟随。
-- Bridge 切换到纯 Tailscale 虚拟内网：仅监听具体的本机 Tailscale IP，未找到地址或配置为 LAN/公网/通配地址时启动失败，不回退其他网络。二维码与配对响应只发布实际监听的 `wss://…/mobile/v2`，签名与二维码采用 v2 契约。
+- 本机管理 API 支持查询实例 owner 状态和确认 `hostId` 后初始化 owner。本机授权库 schema 3 保留绑定中的账号和策略版本。独立 `mobile/v2` hello 必须接受 `account/context/v1`，`hello_ok` 下发只读账号上下文。断连会中止该连接上尚未登记完成的会话跟随。
+- Bridge 的业务入口仅监听具体的本机 Tailscale IP。找不到该地址或配置为 LAN、公共或通配地址时启动失败。
 - 删除 Gateway uplink、绑定授权同步、relay 虚拟连接、业务诊断与配置，以及自定义 E2EE 和 Gateway 租约分支；保留 pinned TLS、Ed25519 证明、本地绑定 epoch/吊销与设备权限控制。
 - 早期 v1 原位清空授权的行为已停止。当前 schema 3 拒绝 v1/v2，不改写旧文件，也不把旧设备、绑定或配对导入新账号。
 - Tailnet 连接仍限制为最多 8 条已认证连接及 8 条待认证握手；满额仅允许有界验证后的同绑定重连替换，保留异步验签/断连/吊销竞态与帧预算回归。未执行真实 Mac/Android/Tailscale 网络验收。
@@ -61,7 +62,7 @@
 - 新增独立能力 `session/goal/get` 与 `session/goal/update`，对接宿主本地 `goals` 服务的读取、编辑、暂停、恢复和清除；根据实际服务方法公布能力，无能力时维持旧客户端兼容。
 - 目标写入要求 operator 绑定及目标 ID/revision，完整参数校验在调用前完成；冲突、预算/阶段拒绝、目标不存在与服务不可用分别返回非自动重试错误。清除保留历史并返回下一 revision 的 tombstone，不调用停止或发送。
 
-### 当前源码能力基线
+### 0.2.0 发布时的能力基线
 
 - Cordis bundle 安装、DSH Web 配置与同源扫码/设备管理页，插件释放时清理连接与计时器。
 - LAN TLS、设备证书、一次性配对、挑战认证、绑定吊销和本机管理接口。
@@ -71,13 +72,4 @@
 - Gateway uplink、授权同步与复查、手机控制 v2 的来源/任务/续接和图片接线。
 - 建立模块 README、开发文档及独立变更记录。
 
-### 验证与历史依据
-
-- [P1 bridge 验收报告](../../docs/archive/reports/p1-bridge-report.md)：早期 LAN 原型范围。
-- [Gateway 初始实现交接](../../docs/archive/handoff/2026-10-20-p3-gateway-impl.md)。
-- [会话列表优化](../../docs/archive/handoff/2026-10-26-session-list-scaling.md)、[工作区活动](../../docs/archive/handoff/2026-10-26-workspace-activity.md)。
-- [发送队列交接](../../docs/archive/handoff/2026-10-27-send-while-busy-queue.md)。
-- [手机控制 v2 实施与验证](../../docs/archive/handoff/2026-10-27-phone-control-v2.md)及[真实 SDK 原型范围](SDK-PROTOTYPE.md)。
-- [归档总变更记录](../../docs/archive/changelog.md)。
-
-上述链接是对应时间的证据，不等于当前源码重新执行过全部验收。将来发布时，应将已完成条目归入实际版本，记录该次检查、产物与兼容范围。
+当前实现见[插件开发指南](../../docs/bridge/development.md)和[现状与验收](../../docs/shared/feature-matrix.md)。

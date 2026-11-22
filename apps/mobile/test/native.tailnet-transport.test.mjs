@@ -62,14 +62,28 @@ test("abort between native resolution and JS continuation still rejects", async 
   await assert.rejects(pending, { name: "AbortError" });
 });
 
-test("settled request removes abort listener and manifest has a unique request id", async () => {
+test("settled Bridge request removes its abort listener", async () => {
   const fake = native(), controller = new AbortController();
   const transport = createNativeTransport();
   assert.deepEqual((await transport.request("https://100.64.0.8/mobile/v2/pair/claim", "pin", { signal: controller.signal })).json, { ok: true });
   controller.abort(); assert.deepEqual(fake.cancels, []);
-  await createNativeUpdateBridge().requestManifest("https://fake/manifest", "pin");
-  assert.notEqual(fake.calls[0][5], fake.calls[1][5]);
-  assert.equal(typeof fake.calls[1][5], "number");
+});
+
+test("Gateway update requests use the dedicated native methods with no caller origin or credentials", async () => {
+  const manifestArgs = [], downloadArgs = [];
+  const fake = native({
+    requestUpdateManifest: async (...args) => { manifestArgs.push(args); return { status: 200, body: '{"signed":true}' }; },
+    downloadUpdateApk: async (...args) => { downloadArgs.push(args); return { path: "/cache/apk", sha256: args[1], sizeBytes: args[2] }; },
+  });
+  const bridge = createNativeUpdateBridge("https://gateway.test");
+  assert.deepEqual(await bridge.requestManifest(), { status: 200, json: { signed: true } });
+  const artifact = { fileUrl: "/v1/updates/apk/release.apk", expectedSha256: "a".repeat(64), expectedSizeBytes: 512 };
+  assert.deepEqual(await bridge.downloadApk(artifact), {
+    path: "/cache/apk", sha256: artifact.expectedSha256, sizeBytes: artifact.expectedSizeBytes,
+  });
+  assert.deepEqual(manifestArgs, [[]]);
+  assert.deepEqual(downloadArgs, [[artifact.fileUrl, artifact.expectedSha256, artifact.expectedSizeBytes]]);
+  assert.deepEqual(fake.calls, []);
 });
 
 test("socket closed during startup suppresses late open and text but reports one close", async () => {
@@ -87,14 +101,25 @@ test("socket closed during startup suppresses late open and text but reports one
 });
 
 test("tailnet adapter has no construction side effects and forwards only explicit operations", async () => {
-  const calls = [], state = { state: "stopped", generation: 4 };
-  native(Object.fromEntries(["Status", "Start", "Stop"].map(name => ["tailnet" + name, async () => { calls.push(name); return state; }])));
+  const calls = [], state = { state: "stopped", online: false, generation: 4 };
+  native(Object.fromEntries(["Status", "Start", "Restart", "Stop"].map(name => ["tailnet" + name, async () => { calls.push(name); return state; }])));
   const runtime = createNativeTailnet(); assert.deepEqual(calls, []);
-  for (const method of ["status", "start", "stop"]) assert.equal(await runtime[method](), state);
-  assert.deepEqual(calls, ["Status", "Start", "Stop"]);
+  for (const method of ["status", "start", "restart", "stop"]) assert.equal(await runtime[method](), state);
+  assert.deepEqual(calls, ["Status", "Start", "Restart", "Stop"]);
   assert.equal(typeof runtime.startWithAuthKey, "function");
   assert.equal(runtime.login, undefined);
   assert.equal(runtime.logout, undefined);
+});
+
+test("tailnet adapter restart falls back to stop then start when tailnetRestart is absent", async () => {
+  const calls = [], state = { state: "running", online: true, generation: 5 };
+  native({
+    tailnetStop: async () => { calls.push("Stop"); return { state: "stopped", online: false, generation: 5 }; },
+    tailnetStart: async () => { calls.push("Start"); return state; },
+  });
+  const runtime = createNativeTailnet();
+  assert.deepEqual(await runtime.restart(), state);
+  assert.deepEqual(calls, ["Stop", "Start"]);
 });
 
 

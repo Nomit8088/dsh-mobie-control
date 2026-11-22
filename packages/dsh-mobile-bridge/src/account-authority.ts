@@ -7,7 +7,7 @@ import {
 import type { BridgeStore, StoreData, StoredBinding, StoredDevice } from "./store.ts";
 
 export function requireInstanceOwner(data: StoreData): AccountOwner {
-  if (data.owner === undefined) throw new BridgeError("account/not-initialized", "initialize this instance owner from the local management page before pairing");
+  if (data.owner === undefined) throw new BridgeError("account/not-initialized", "this instance has no local owner");
   return data.owner;
 }
 

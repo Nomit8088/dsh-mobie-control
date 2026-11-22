@@ -11,6 +11,8 @@ export function failureLabel(failure: Failure, fallbackStage: string): string {
   switch (code) {
     case "ERR_TAILNET_PAUSED": reason = "内置网络已暂停，请在连接设置中恢复"; break;
     case "ERR_TAILNET_NOT_READY": reason = "内置网络尚未就绪，请检查网络登录状态"; break;
+    case "ERR_BRIDGE_UNAVAILABLE": reason = "电脑端平台服务暂未就绪，请检查 DSH bridge 状态后稍后重试"; break;
+    case "ERR_BRIDGE_ENDPOINT_NOT_FOUND": reason = "电脑端未开启托管连接入口（HTTP 404），请检查 DSH bridge 配置"; break;
     case "ERR_TLS_PIN_MISMATCH": reason = "实例证书指纹不匹配，请联系管理员核对绑定"; break;
     case "auth/expired": reason = "授权已过期，请核对登录状态后重新申请"; break;
     case "authority/unavailable": reason = "平台授权服务暂不可用，请稍后刷新或联系管理员"; break;

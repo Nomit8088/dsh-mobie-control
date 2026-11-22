@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, TextInput, useWindowDimensions, View } from "react-native";
-import { ArrowUpIcon, MicIcon, PlusIcon, SlidersIcon, StopIcon } from "./icons.tsx";
+import { ArrowUpIcon, MicIcon, PlusIcon, StopIcon } from "./icons.tsx";
+import { ActionButton } from "./Primitives.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
 const INPUT_MIN_HEIGHT = 44;
@@ -27,17 +28,18 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 }
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
-export function CodexComposer({ value, onChange, onSend, onSteer, onSendOptions, onAttachments, onVoice, onStop,
-  sendLabel, voiceLabel, voiceBusy, voiceDisabled, placeholder, disabled, canSend, sending, bottomInset, accessory }: {
+export function CodexComposer({ value, onChange, onSend, onSteer, onAttachments, onVoice, onStop,
+  inputLabel = "平台会话消息", sendLabel, showSendChoices = false, voiceLabel, voiceBusy, voiceDisabled, placeholder, disabled, canSend, sending, bottomInset, accessory }: {
   value: string;
   onChange: (next: string) => void;
   onSend: () => void;
   onSteer?: (() => void) | undefined;
-  onSendOptions?: (() => void) | undefined;
   onAttachments?: (() => void) | undefined;
   onVoice?: (() => void) | undefined;
   onStop?: (() => void) | undefined;
+  inputLabel?: string;
   sendLabel: string;
+  showSendChoices?: boolean;
   voiceLabel: string;
   voiceBusy: boolean;
   voiceDisabled: boolean;
@@ -64,7 +66,7 @@ export function CodexComposer({ value, onChange, onSend, onSteer, onSendOptions,
       {onAttachments && <ComposerIconButton label="添加附件" disabled={disabled} onPress={onAttachments}>
         <PlusIcon size={18} color={colors.text} />
       </ComposerIconButton>}
-      <TextInput accessibilityLabel="平台会话消息" accessibilityHint="回车换行，使用发送按钮提交"
+      <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
         placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
         editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top" maxLength={4000}
         onContentSizeChange={({ nativeEvent }) => {
@@ -80,15 +82,16 @@ export function CodexComposer({ value, onChange, onSend, onSteer, onSendOptions,
       {onStop && <ComposerIconButton label="停止当前会话运行" disabled={disabled} onPress={onStop}>
         <StopIcon color={colors.text} />
       </ComposerIconButton>}
-      {onSendOptions ? <ComposerIconButton label="选择发送模式" disabled={disabled} onPress={onSendOptions}>
-        <SlidersIcon size={16} color={colors.textSecondary} />
-      </ComposerIconButton> : onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
+      {onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
         <MicIcon size={17} color={voiceBusy ? colors.online : colors.textSecondary} />
       </ComposerIconButton>}
-      <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled
-        hint={onSteer ? "长按可插入当前回合" : undefined} onPress={onSend} onLongPress={onSteer}>
+      {!showSendChoices && <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={onSend}>
         {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
-      </ComposerIconButton>
+      </ComposerIconButton>}
     </View>
+    {showSendChoices && <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: metrics.space.sm }}>
+      {onSteer && <ActionButton label="现在介入" disabled={disabled || !canSend} onPress={onSteer} />}
+      <ActionButton label={sending ? "正在发送…" : sendLabel} variant="primary" disabled={disabled || !canSend} onPress={onSend} />
+    </View>}
   </View>;
 }

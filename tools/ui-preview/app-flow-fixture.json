@@ -1,0 +1,39 @@
+{
+  "hosts": [
+    {
+      "id": "desk", "name": "我的电脑", "mode": "独享", "status": "online", "write": true,
+      "workspaces": [{"id":"go","name":"GoPrograms"},{"id":"log","name":"bklog"},{"id":"news","name":"news"},{"id":"coucou","name":"coucou"}],
+      "sessions": [
+        {
+          "id":"nav", "workspace":"go", "title":"完成 Kafka 预览方案", "pinned":true, "running":true, "pending":"approval", "time":"14:52",
+          "stats":{"turns":7,"steps":500,"tokensPerSecond":62,"totalTokens":33000000,"cacheHit":93,"contextUsed":21},
+          "messages":[
+            ["user","核对 Kafka 预览页面和 Android 构建流程，整理一份验收记录。","2026-11-21T14:48:00+08:00"],
+            ["tools",[{"name":"read","args":{"file":"docs/app/usage.md"},"output":"已读取会话操作与连接状态说明。"},{"name":"pwsh","args":{"command":"pnpm typecheck:app"},"output":"类型检查通过。"}],"2026-11-21T14:51:00+08:00"],
+            ["assistant","### 预览流程已接通\n\n- **首页**支持切换工作区和定位待审批事项。\n- **类型检查**已通过。\n\n下一步运行 Android 构建检查。","2026-11-21T14:52:00+08:00"]
+          ],
+          "older":[["user","先整理验收范围和工作区。","2026-11-20T16:26:00+08:00"],["assistant","### 验收范围\n\n1. 核对会话和工作区导航。\n2. 检查新旧消息与工具活动。\n3. 保存通过的交付结果。\n\n```powershell\npnpm typecheck:app\npnpm test:app\n```","2026-11-20T16:27:00+08:00"]]
+        },
+        {"id":"check","workspace":"go","title":"检查 Android 构建结果","pending":"question","running":true,"time":"14:49","messages":[["user","帮我核对构建流程。","2026-11-21T14:45:00+08:00"],["assistant","Android bundle 已导出。接下来需要你确认先检查哪部分。","2026-11-21T14:49:00+08:00"]]},
+        {"id":"logs","workspace":"log","title":"整理日志采集配置","recent":"刚完成","time":"14:38","artifact":"build-notes","messages":[["user","把日志采集变更整理成文件。","2026-11-21T14:30:00+08:00"],["tools",[{"name":"read","args":{"file":"docs/app/usage.md"},"output":"已读取日志和诊断入口。"}],"2026-11-21T14:33:00+08:00"],["assistant","### 日志采集配置\n\n| 项目 | 结果 |\n| --- | --- |\n| 采集入口 | 已记录 |\n| 敏感字段 | 已脱敏 |\n| 运行检查 | 已整理 |\n\n详细步骤见下方交付文件。","2026-11-21T14:38:00+08:00"]]},
+        {"id":"report","workspace":"news","title":"汇总本周动态","running":true,"thinking":"先按工作区核对记录，再整理各项进展。","time":"14:26","messages":[["user","整理本周的进展。","2026-11-21T14:23:00+08:00"],["assistant","正在合并各工作区的更新。","2026-11-21T14:25:00+08:00"],["tools",[{"name":"read","args":{"file":"weekly-notes.md"},"status":"failed","output":"工作区中尚无这份记录。"},{"name":"search","args":{"query":"本周更新"},"status":"running","output":"正在查找更新记录…"}],"2026-11-21T14:26:00+08:00"]]},
+        {"id":"past","workspace":"go","title":"旧版 App 验证记录","archived":true,"time":"昨天","messages":[]}
+      ],
+      "schedules": [{"id":"morning","title":"工作日构建摘要","time":"工作日 09:30","active":true},{"id":"weekly","title":"周五整理工作区","time":"周五 17:00","active":false}]
+    },
+    {
+      "id":"lab", "name":"测试主机", "mode":"共享", "status":"online", "write":false,
+      "workspaces":[{"id":"smoke","name":"android-smoke"},{"id":"bridge","name":"dsh-mobile-bridge"}],
+      "sessions":[{"id":"smoke","workspace":"smoke","title":"验证共享实例访问","time":"14:47","messages":[["assistant","这是当前账号可查看的演示会话。此实例未向该账号提供发送和管理权限。","2026-11-21T14:47:00+08:00"]]},{"id":"bridge","workspace":"bridge","title":"桥接协议兼容检查","time":"13:20","messages":[["assistant","已记录兼容检查结果。","2026-11-21T13:20:00+08:00"]]}],
+      "schedules":[]
+    },
+    {"id":"spare","name":"备用电脑","mode":"独享","status":"offline","workspaces":[],"sessions":[],"schedules":[]}
+  ],
+  "deliveries": {
+    "build-notes": {"name":"build-notes.md","description":"构建与运行检查记录","source":"## 构建与运行检查\n\n1. 导出 Android bundle。\n2. 核对会话与工作区导航。\n3. 检查 Gateway 更新入口。\n\n```powershell\npnpm test:app\n```"},
+    "inspection": {"name":"巡检报告.md","description":"示例巡检报告","source":"## 巡检报告\n\n| 检查项 | 结果 |\n| --- | --- |\n| 服务状态 | 正常 |\n| 磁盘空间 | 充足 |\n\n**后续事项**\n\n- 下次巡检时复核磁盘空间。\n- 以上结果来自内置样例。"}
+  },
+  "demo": {
+    "messages":[["user","看看巡检样例"],["tools",[{"name":"read","args":{"file":"巡检样例"},"output":"服务正常，剩余磁盘空间 68%。"},{"name":"search","args":{"query":"告警"},"output":"样例中未发现告警。"}]], ["assistant","### 巡检摘要\n\n- 服务运行正常。\n- 磁盘剩余 **68%**。\n\n发送演示消息，体验实时思考、审批和报告预览。"]]
+  }
+}

@@ -33,17 +33,19 @@ test("normalizes whole-session stats with DSH decode and input-cache semantics",
   });
 });
 
-test("accepts direct values, snapshot envelope, sequenced and migration-required envelopes", () => {
+test("normalizes authoritative projections and leaves migration hints out of statistics", () => {
   const projectionValues = values();
   for (const wrapper of [
     projectionValues,
     { asOfSeq: 125, values: projectionValues },
     { kind: "sequenced", asOfSeq: 125, values: projectionValues },
-    { kind: "migration-required", values: projectionValues },
   ]) {
     assert.equal(unwrapSessionProjections(wrapper), projectionValues);
     assert.equal(normalizeSessionMetrics(wrapper).turns, 12);
   }
+  const migration = { kind: "migration-required", values: projectionValues };
+  assert.equal(unwrapSessionProjections(migration), projectionValues);
+  assert.equal(normalizeSessionMetrics(migration), null);
   assert.equal(sessionProjectionAsOfSeq({ asOfSeq: 125, values: projectionValues }), 125);
   assert.equal(sessionProjectionAsOfSeq({ kind: "sequenced", asOfSeq: 125, values: projectionValues }), 125);
   assert.equal(sessionProjectionAsOfSeq({ kind: "migration-required", asOfSeq: 125, values: projectionValues }), undefined);
@@ -173,7 +175,7 @@ test("sequenced polls reject older projection blocks without comparing against c
 test("missing authoritative values clear prior figures and migration has no sequenced watermark", () => {
   const reducer = createChatReducer("s1");
   reducer.applySnapshot(snapshot({ values: values(), asOfSeq: 99 }), "s1");
-  reducer.applyProjections({ kind: "migration-required", values: { todos: [] } });
+  reducer.applyProjections({ kind: "migration-required", values: { ...values(), todos: [] } });
   assert.equal(reducer.getState().metrics, null);
   assert.equal(reducer.getState().projectionAsOfSeq, undefined);
   assert.deepEqual(reducer.getState().todos, []);

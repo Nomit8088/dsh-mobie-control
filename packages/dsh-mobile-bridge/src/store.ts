@@ -1,6 +1,6 @@
 /**
- * Durable bridge state: host identity, TLS material, devices, bindings and
- * pairing records. Writes are serialized and atomic (tmp file + rename).
+ * Durable bridge state: host identity, TLS material, devices and bindings.
+ * Writes are serialized and atomic (tmp file + rename).
  *
  * Security note (P1): the JSON file contains the host Ed25519 private key. It
  * lives under the bridge data directory with best-effort 0600 permissions on
@@ -12,7 +12,6 @@ import {
   b64urlDecode,
   b64urlEncode,
   nowMs,
-  type SignedBindingCertificate,
   type Ed25519Identity,
   parseAccountOwner,
   type AccountOwner,
@@ -57,24 +56,6 @@ export interface StoredBinding {
   revokedAt?: number;
 }
 
-export type PairingState = "available" | "claiming" | "claimed" | "expired";
-
-export interface StoredPairing {
-  codeHash: string;
-  state: PairingState;
-  createdAt: number;
-  expiresAt: number;
-  claimId?: string;
-  devicePubKey?: string;
-  deviceId?: string;
-  bindingId?: string;
-  claimedAt?: number;
-  certificate?: SignedBindingCertificate;
-  /** Owner and policy frozen when this one-time code was issued. */
-  accountId: string;
-  policyRevision: number;
-}
-
 export interface StoreData {
   version: typeof STORE_VERSION;
   host: StoredHost;
@@ -83,7 +64,8 @@ export interface StoreData {
   owner?: AccountOwner;
   devices: Record<string, StoredDevice>;
   bindings: Record<string, StoredBinding>;
-  pairings: Record<string, StoredPairing>;
+  /** Historical enrollment records retained in v3 stores for the owner safety check. */
+  pairings: Record<string, unknown>;
   hostBootCount: number;
   /**
    * Bridge-owned manual session order per container (docs/shared/protocol.md §5.8.4),

@@ -1,6 +1,6 @@
 /**
  * Pure rules for the home screen's session organisation surface
- * (docs/archive/handoff/2026-10-21-session-organization.md §4.3, §4.4).
+ * (docs/shared/protocol.md §5.8).
  *
  * Kept free of React / React Native imports — like `view-model.ts` and
  * `store/logic.ts` — so the archived-filter menu, the reorder gate and the

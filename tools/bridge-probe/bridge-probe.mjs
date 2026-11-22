@@ -2,7 +2,7 @@
 /**
  * bridge-probe - P1 acceptance client for the mobile/v2 Host bridge.
  *
- * The probe is the "fake phone": it pairs over pinned system-tailnet TLS, authenticates the
+ * The probe is the "fake phone": it loads test bindings, connects over pinned Tailnet TLS, authenticates the
  * bridge with an Ed25519 device key and drives real DSH sessions through the
  * bridge. It spawns its own temporary dsh web instance with the bridge plugin,
  * records evidence, and prints a R1-R6 acceptance matrix.
@@ -16,32 +16,32 @@
  */
 import { spawn, execFile } from 'node:child_process';
 import { createServer, connect as netConnect } from 'node:net';
-import { createWriteStream, existsSync, mkdirSync, writeFileSync, appendFileSync, readFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, rmSync } from 'node:fs';
 import crypto, { randomUUID } from 'node:crypto';
-import https from 'node:https';
 import tls from 'node:tls';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { extractDshWebUrl } from '../mobile-e2e/lib/dsh.mjs';
-import { resolveTailnetHost, tailnetWsUrl, pairClaimUrl } from '../mobile-e2e/lib/tailnet.mjs';
+import { resolveTailnetHost, tailnetWsUrl } from '../mobile-e2e/lib/tailnet.mjs';
 import WebSocket from 'ws';
 import {
   PROTOCOL_VERSION,
-  b64urlDecode,
+  deriveHostId,
   b64urlEncode,
   deriveDeviceId,
   generateEd25519Identity,
-  pairClaimContext,
+  newBindingId,
   authProofContext,
   hostProofContext,
   signText,
   verifyText,
   verifyBindingCertificate,
-  encodePairingUri,
-  parsePairingUri,
-  constantTimeEqual,
+  signBindingCertificate,
 } from '../../packages/mobile-protocol/src/index.ts';
+import { AccountAuthority } from '../../packages/dsh-mobile-bridge/src/account-authority.ts';
+import { BridgeStore, newStoreData } from '../../packages/dsh-mobile-bridge/src/store.ts';
+import { generateTlsMaterial } from '../../packages/dsh-mobile-bridge/src/tls.ts';
 
 const execFileAsync = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -56,7 +56,8 @@ const DEFAULT_WORKSPACE = path.join(OUT_DIR, 'default-workspace');
  */
 const PROBE_HOME = path.join(OUT_DIR, 'dsh-home');
 const PATCH_PATH = path.join(OUT_DIR, 'bridge.patch.yml');
-const BRIDGE_DATA_DIR = path.join(OUT_DIR, 'bridge-data');
+const BRIDGE_DATA_DIR = path.join(OUT_DIR, 'bridge-data-' + randomUUID());
+const HOST_NAME = 'P1 Probe Host';
 const PROGRESS_PATH = path.join(OUT_DIR, 'progress.log');
 const EVIDENCE_PATH = path.join(OUT_DIR, 'evidence.log');
 const RESULT_PATH = path.join(OUT_DIR, 'result.json');
@@ -223,7 +224,7 @@ function writePatchFile() {
     '        port: ' + OPT.bridgePort,
     '        adminHost: "127.0.0.1"',
     '        adminPort: ' + OPT.adminPort,
-    '        hostName: "P1 Probe Host"',
+    '        hostName: "' + HOST_NAME + '"',
     '        dataDir: "' + BRIDGE_DATA_DIR.replace(/\\/g, '/') + '"',
     '        dshVersion: "0.2.1-rc.2"',
     '        maxMessages: 50',
@@ -316,7 +317,7 @@ class DshProcess {
 }
 
 /**
- * Admin token (docs/archive/design/security-v1-draft.md §17.2): the bridge writes `<dataDir>/admin.token`
+ * Admin token (docs/shared/security.md): the bridge writes `<dataDir>/admin.token`
  * on first start. Read it lazily and retry, because `waitAdminReady()` may poll
  * before the file exists; after ADMIN_TOKEN_WAIT_MS we fail with a clear error
  * instead of looping forever.
@@ -370,7 +371,7 @@ async function waitAdminReady(timeoutMs) {
 }
 
 // ---------------------------------------------------------------------------
-// pinned TLS + HTTP
+// SPKI pinning for the mobile/v2 socket
 // ---------------------------------------------------------------------------
 function fpFromPeerCertificate(peer) {
   const cert = new crypto.X509Certificate(Buffer.from(peer.raw));
@@ -387,59 +388,6 @@ class TlsPinMismatchError extends Error {
   }
 }
 
-async function connectPinned(host, port, expectedFp) {
-  const socket = tls.connect({ host, port, rejectUnauthorized: false, minVersion: 'TLSv1.2' });
-  await new Promise((resolve, reject) => {
-    socket.once('secureConnect', resolve);
-    socket.once('error', reject);
-  });
-  const peer = socket.getPeerCertificate(true);
-  const actual = fpFromPeerCertificate(peer);
-  if (!expectedFp || actual !== expectedFp) {
-    socket.destroy();
-    throw new TlsPinMismatchError(expectedFp, actual);
-  }
-  return { socket, protocol: socket.getProtocol(), cipher: socket.getCipher(), peerPin: actual };
-}
-
-async function pinnedHttpsJson(urlStr, expectedFp, options) {
-  const u = new URL(urlStr);
-  const port = Number(u.port || 443);
-  const pinned = await connectPinned(u.hostname, port, expectedFp);
-  const bodyText = options && options.body !== undefined ? JSON.stringify(options.body) : undefined;
-  const headers = Object.assign({ accept: 'application/json' }, (options && options.headers) || {});
-  if (bodyText !== undefined) {
-    headers['content-type'] = 'application/json';
-    headers['content-length'] = Buffer.byteLength(bodyText);
-  }
-  const response = await new Promise((resolve, reject) => {
-    const request = https.request({
-      host: u.hostname,
-      port,
-      path: u.pathname + u.search,
-      method: (options && options.method) || 'GET',
-      headers,
-      createConnection: () => pinned.socket,
-      agent: false,
-      rejectUnauthorized: false,
-    }, (res) => {
-      let data = '';
-      res.on('data', (chunk) => { data += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: data }));
-    });
-    request.on('error', reject);
-    if (bodyText !== undefined) request.write(bodyText);
-    request.end();
-  });
-  let json;
-  try { json = JSON.parse(response.text); } catch { json = undefined; }
-  return Object.assign({}, response, { json, pin: pinned.peerPin, tls: { protocol: pinned.protocol, cipher: pinned.cipher } });
-}
-
-
-// ---------------------------------------------------------------------------
-// ws pinned connection for the mobile/v2 socket
-// ---------------------------------------------------------------------------
 function pinnedCreateConnection(expectedFp) {
   return function createConnection(options) {
     const socket = tls.connect(Object.assign({}, options, { rejectUnauthorized: false, minVersion: 'TLSv1.2' }));
@@ -454,66 +402,46 @@ function pinnedCreateConnection(expectedFp) {
 }
 
 // ---------------------------------------------------------------------------
-// pairing
+// authorized binding fixtures
 // ---------------------------------------------------------------------------
-async function pairDevice(adminInfo) {
-  const issued = await adminJson('/pair/new');
-  const pairing = parsePairingUri(issued.pairingUri);
-  if (pairing.h !== adminInfo.host.hostId) throw new Error('pairing QR hostId does not match admin hostId');
-  if (pairing.fp !== adminInfo.tlsFp) throw new Error('pairing QR fp does not match admin tlsFp');
-  if (pairing.u !== adminInfo.wsUrl || pairing.u !== tailnetWsUrl(OPT.tailnetHost, OPT.bridgePort)) throw new Error('pairing QR wsUrl does not match the configured tailnet listener');
-  const device = await generateEd25519Identity();
-  const devicePubKey = b64urlEncode(device.publicKey);
-  const deviceId = await deriveDeviceId(device.publicKey);
-  const claimProof = await signText(device.privateKey, pairClaimContext(pairing.c, pairing.h, deviceId));
-  const claimUrl = pairClaimUrl(pairing.u);
-  const response = await pinnedHttpsJson(claimUrl, pairing.fp, {
-    method: 'POST',
-    body: {
-      v: PROTOCOL_VERSION,
-      code: pairing.c,
-      device: { deviceId, pubKey: devicePubKey, platform: 'probe', appVersion: '0.1.0' },
-      claimProof: { alg: 'Ed25519', sig: claimProof },
-    },
-  });
-  evidence('pair/claim response (TLS pinned; certificate redacted)', {
-    httpStatus: response.status,
-    tls: response.tls,
-    host: response.json && response.json.host,
-    binding: response.json && response.json.binding,
-    duplicate: response.json && response.json.duplicate,
-    endpoints: response.json && response.json.endpoints,
-    certificate: response.json && response.json.certificate ? { bindingId: response.json.certificate.bindingId, authEpoch: response.json.certificate.authEpoch, tlsFp: response.json.certificate.tlsFp, sigAlg: response.json.certificate.sig && response.json.certificate.sig.alg } : null,
-  });
-  if (response.status !== 200 || response.json === undefined) throw new Error('pair/claim failed: HTTP ' + response.status + ' ' + response.text.slice(0, 500));
-  const certificate = response.json.certificate;
-  if (certificate === undefined) throw new Error('pair/claim returned no certificate');
-  const hostPubKeyRaw = b64urlDecode(pairing.hk);
-  const verification = await verifyBindingCertificate(hostPubKeyRaw, certificate, {
-    hostId: pairing.h,
-    deviceId,
-    devicePubKey: device.publicKey,
-    tlsFp: pairing.fp,
-  });
-  if (!verification.ok) throw new Error('binding certificate verification failed: ' + verification.reason);
-  assertStep('pairing', true, 'pair/claim over pinned TLS; binding ' + response.json.binding.bindingId + ' authEpoch=' + response.json.binding.authEpoch);
-  return { device, devicePubKey, deviceId, pairing, certificate, claim: response.json };
-}
-
-async function pairAgain(pairingState) {
-  const issued = await adminJson('/pair/new');
-  const pairing = parsePairingUri(issued.pairingUri);
-  const device = pairingState.device;
-  const deviceId = pairingState.deviceId;
-  const devicePubKey = pairingState.devicePubKey;
-  const claimProof = await signText(device.privateKey, pairClaimContext(pairing.c, pairing.h, deviceId));
-  const claimUrl = pairClaimUrl(pairing.u);
-  const response = await pinnedHttpsJson(claimUrl, pairing.fp, {
-    method: 'POST',
-    body: { v: PROTOCOL_VERSION, code: pairing.c, device: { deviceId, pubKey: devicePubKey, platform: 'probe', appVersion: '0.1.0' }, claimProof: { alg: 'Ed25519', sig: claimProof } },
-  });
-  if (response.status !== 200 || response.json === undefined) throw new Error('second pairing failed: HTTP ' + response.status);
-  return { pairing, binding: response.json.binding, certificate: response.json.certificate, claim: response.json };
+async function initializeProbeBindings() {
+  // The real bridge reads preauthorized mobile/v2 bindings from this run's private data directory.
+  const identity = await generateEd25519Identity();
+  const hostId = await deriveHostId(identity.publicKey);
+  const hostPubKey = b64urlEncode(identity.publicKey);
+  const { material } = await generateTlsMaterial(HOST_NAME, [OPT.tailnetHost]);
+  const tlsFp = material.spkiFingerprint;
+  const wsUrl = tailnetWsUrl(OPT.tailnetHost, OPT.bridgePort);
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + 24 * 60 * 60 * 1000;
+  const store = new BridgeStore({ dataDir: BRIDGE_DATA_DIR });
+  await store.initialize(newStoreData({
+    host: { hostId, hostName: HOST_NAME, publicKey: hostPubKey, privateKey: b64urlEncode(identity.privateKey), createdAt: issuedAt },
+    tls: material,
+  }));
+  const owner = await new AccountAuthority(store).initialize({ hostId, displayName: 'Bridge Probe Owner', confirm: true });
+  const fixtures = {};
+  for (const name of ['primary', 'multiDevice', 'deviceRevoke', 'bindingRevoke', 'activeClose']) {
+    const device = await generateEd25519Identity();
+    const deviceId = await deriveDeviceId(device.publicKey);
+    const devicePubKey = b64urlEncode(device.publicKey);
+    const bindingId = newBindingId();
+    const authEpoch = 1;
+    const role = 'operator';
+    const certificate = await signBindingCertificate(identity, {
+      v: PROTOCOL_VERSION, kind: 'binding-certificate', hostId, hostName: HOST_NAME,
+      hostPubKey, deviceId, devicePubKey, bindingId, role, authEpoch, tlsFp, issuedAt, expiresAt,
+    });
+    fixtures[name] = { device, deviceId, certificate, hostId, hostPublicKey: identity.publicKey, wsUrl, tlsFp };
+    await store.mutate((state) => {
+      state.devices[deviceId] = { deviceId, publicKey: devicePubKey, platform: 'probe', createdAt: issuedAt };
+      state.bindings[bindingId] = {
+        bindingId, deviceId, hostId, role, authEpoch, certificateExpiresAt: expiresAt,
+        authMode: 'host-local', accountId: owner.accountId, policyRevision: owner.policyRevision, createdAt: issuedAt,
+      };
+    });
+  }
+  return fixtures;
 }
 
 async function waitAfter(client, mark, predicate, timeoutMs, label) {
@@ -540,8 +468,8 @@ const REQUIRED_CAPS = [
 ];
 
 class MobileClient {
-  constructor(pairingState, label) {
-    this.pairingState = pairingState;
+  constructor(bindingState, label) {
+    this.bindingState = bindingState;
     this.label = label || 'phone-A';
     this.ws = undefined;
     this.frames = [];
@@ -555,8 +483,8 @@ class MobileClient {
   }
 
   async connect() {
-    const url = this.pairingState.pairing.u;
-    const expectedFp = this.pairingState.pairing.fp;
+    const url = this.bindingState.wsUrl;
+    const expectedFp = this.bindingState.tlsFp;
     const ws = new WebSocket(url, { createConnection: pinnedCreateConnection(expectedFp) });
     this.ws = ws;
     ws.on('message', (raw) => this.onMessage(raw));
@@ -573,27 +501,27 @@ class MobileClient {
       ws.once('unexpected-response', (request, response) => { clearTimeout(timer); reject(new Error('mobile WS upgrade rejected HTTP ' + response.statusCode)); });
     });
     const challenge = await this.waitFor((frame) => frame.t === 'challenge', 10000, 'challenge');
-    const hostPubKeyRaw = b64urlDecode(this.pairingState.pairing.hk);
-    if (challenge.hostId !== this.pairingState.pairing.h) throw new Error('challenge hostId mismatch');
-    const certCheck = await verifyBindingCertificate(hostPubKeyRaw, this.pairingState.certificate, {
-      hostId: this.pairingState.pairing.h,
-      deviceId: this.pairingState.deviceId,
-      devicePubKey: this.pairingState.device.publicKey,
-      tlsFp: this.pairingState.pairing.fp,
+    const hostPubKeyRaw = this.bindingState.hostPublicKey;
+    if (challenge.hostId !== this.bindingState.hostId) throw new Error('challenge hostId mismatch');
+    const certCheck = await verifyBindingCertificate(hostPubKeyRaw, this.bindingState.certificate, {
+      hostId: this.bindingState.hostId,
+      deviceId: this.bindingState.deviceId,
+      devicePubKey: this.bindingState.device.publicKey,
+      tlsFp: this.bindingState.tlsFp,
     });
     if (!certCheck.ok) throw new Error('binding certificate invalid at connect: ' + certCheck.reason);
     const proofOk = await verifyText(hostPubKeyRaw, hostProofContext(challenge.nonce, challenge.hostId, challenge.transport.kind), challenge.hostProof.sig);
-    if (!proofOk) throw new Error('challenge hostProof did not verify against paired hostPubKey');
+    if (!proofOk) throw new Error('challenge hostProof did not verify against fixture host public key');
     if (challenge.transport.kind !== 'tailnet') throw new Error('unexpected transport kind ' + challenge.transport.kind);
-    const authEpoch = this.pairingState.certificate.authEpoch;
-    const helloProof = await signText(this.pairingState.device.privateKey, authProofContext(challenge.nonce, this.pairingState.pairing.h, this.pairingState.deviceId, this.pairingState.certificate.bindingId, authEpoch));
+    const authEpoch = this.bindingState.certificate.authEpoch;
+    const helloProof = await signText(this.bindingState.device.privateKey, authProofContext(challenge.nonce, this.bindingState.hostId, this.bindingState.deviceId, this.bindingState.certificate.bindingId, authEpoch));
     this.send({
       t: 'hello',
       v: PROTOCOL_VERSION,
       nonce: challenge.nonce,
-      hostId: this.pairingState.pairing.h,
-      deviceId: this.pairingState.deviceId,
-      bindingId: this.pairingState.certificate.bindingId,
+      hostId: this.bindingState.hostId,
+      deviceId: this.bindingState.deviceId,
+      bindingId: this.bindingState.certificate.bindingId,
       authEpoch,
       proof: { alg: 'Ed25519', sig: helloProof },
       app: { name: 'bridge-probe', version: '0.1.0', platform: 'node' },
@@ -611,8 +539,8 @@ class MobileClient {
       throw error;
     }
     const helloOk = helloResult.ok;
-    if (helloOk.host.hostId !== this.pairingState.pairing.h) throw new Error('hello_ok host mismatch');
-    if (helloOk.binding.bindingId !== this.pairingState.certificate.bindingId) throw new Error('hello_ok binding mismatch');
+    if (helloOk.host.hostId !== this.bindingState.hostId) throw new Error('hello_ok host mismatch');
+    if (helloOk.binding.bindingId !== this.bindingState.certificate.bindingId) throw new Error('hello_ok binding mismatch');
     if (helloOk.binding.authEpoch !== authEpoch) throw new Error('hello_ok authEpoch mismatch');
     for (const cap of REQUIRED_CAPS) {
       if (!helloOk.caps.includes(cap)) throw new Error('bridge does not advertise required capability ' + cap);
@@ -1084,21 +1012,6 @@ function assistantPayload(entries) {
 // scenarios
 // ---------------------------------------------------------------------------
 
-async function claimWithDevice(adminInfo, device, issued) {
-  const pairing = parsePairingUri(issued.pairingUri);
-  const deviceId = await deriveDeviceId(device.publicKey);
-  const sig = await signText(device.privateKey, pairClaimContext(pairing.c, pairing.h, deviceId));
-  const claimUrl = pairClaimUrl(pairing.u);
-  return pinnedHttpsJson(claimUrl, pairing.fp, {
-    method: 'POST',
-    body: {
-      v: PROTOCOL_VERSION,
-      code: pairing.c,
-      device: { deviceId, pubKey: b64urlEncode(device.publicKey), platform: 'probe', appVersion: '0.1.0' },
-      claimProof: { alg: 'Ed25519', sig },
-    },
-  });
-}
 async function waitQuestionFrame(mobile, mark, timeoutMs) {
   return waitAfter(mobile, mark, (frame) => frame.t === 'question/request', timeoutMs || 120000, 'question/request');
 }
@@ -1116,9 +1029,9 @@ function scenario(id, name, fn) {
   SCENARIOS.push({ id, name, fn, status: 'pending', error: undefined, detail: undefined });
 }
 
-scenario('basic', 'pairing + pinned TLS + handshake + host/info + session/list', async (ctx) => {
+scenario('basic', 'authorized binding + pinned TLS + handshake + host/info + session/list', async (ctx) => {
   const info = await ctx.mobile.req('host/info', {});
-  assertStep('basic/host-info', info && info.host && info.host.hostId === ctx.pairingState.pairing.h && Array.isArray(info.caps), 'host/info hostId+caps', { host: info && info.host, caps: info && info.caps.length });
+  assertStep('basic/host-info', info && info.host && info.host.hostId === ctx.bindingState.hostId && Array.isArray(info.caps), 'host/info hostId+caps', { host: info && info.host, caps: info && info.caps.length });
   const list = await ctx.mobile.req('session/list', {});
   assertStep('basic/session-list', list && Array.isArray(list.items), 'session/list returned ' + (list && list.items ? list.items.length : '?') + ' items');
   return { caps: info.caps.length };
@@ -1187,7 +1100,7 @@ scenario('r1', 'R1 stream continuity across disconnect: snapshot+assistant basel
   mobile.close();
   await sleep(900);
 
-  const phone2 = new MobileClient(ctx.pairingState, 'phone-A2');
+  const phone2 = new MobileClient(ctx.bindingState, 'phone-A2');
   await phone2.connect();
   ctx.mobile = phone2;
   const sub2 = await phone2.subscribe(sessionId);
@@ -1252,7 +1165,7 @@ scenario('r3', 'R3 pending survives phone disconnect: pending/list + redelivery,
   mobile.close();
   await sleep(600);
 
-  const phone2 = new MobileClient(ctx.pairingState, 'phone-A3');
+  const phone2 = new MobileClient(ctx.bindingState, 'phone-A3');
   await phone2.connect();
   ctx.mobile = phone2;
   const sub2 = await phone2.subscribe(sessionId);
@@ -1423,41 +1336,9 @@ scenario('q1-nosub', 'q1 question without session subscription: projection polli
   return { pendingId: question.pendingId, closedReason: closed.reason };
 });
 
-scenario('pair-race', 'concurrent pairing: 8 same-device claims -> one binding/certificate; two devices -> one winner', async (ctx) => {
-  const adminInfo = await adminJson('/info');
-  const issued = await adminJson('/pair/new');
-  const device = await generateEd25519Identity();
-  const deviceId = await deriveDeviceId(device.publicKey);
-  const responses = await Promise.all(Array.from({ length: 8 }, () => claimWithDevice(adminInfo, device, issued)));
-  const successes = responses.filter((response) => response.status === 200 && response.json && response.json.certificate);
-  assertStep('pair-race/same-device-all-succeed', successes.length === 8, '8 concurrent same-device claims: HTTP 200 count=' + successes.length + ' statuses=' + JSON.stringify(responses.map((response) => response.status)));
-  const bindingIds = new Set(successes.map((response) => response.json.binding.bindingId));
-  const signatures = new Set(successes.map((response) => response.json.certificate.sig.sig));
-  assertStep('pair-race/same-device-one-binding', bindingIds.size === 1, 'all responses returned one bindingId (' + [...bindingIds].join(',') + ')');
-  assertStep('pair-race/same-device-one-certificate', signatures.size === 1, 'all responses returned the same certificate signature');
-  const bindingsAfterSame = await adminBindings();
-  const deviceBindings = bindingsAfterSame.items.filter((item) => item.deviceId === deviceId);
-  assertStep('pair-race/store-one-binding', deviceBindings.length === 1, 'admin/bindings shows exactly one binding for the device (got ' + deviceBindings.length + ')');
-
-  const issued2 = await adminJson('/pair/new');
-  const deviceA = await generateEd25519Identity();
-  const deviceB = await generateEd25519Identity();
-  const [responseA, responseB] = await Promise.all([claimWithDevice(adminInfo, deviceA, issued2), claimWithDevice(adminInfo, deviceB, issued2)]);
-  const winnerCount = [responseA, responseB].filter((response) => response.status === 200).length;
-  const loser = responseA.status === 200 ? responseB : responseA;
-  const loserCode = loser.json && loser.json.error ? loser.json.error.code : undefined;
-  assertStep('pair-race/different-devices-one-winner', winnerCount === 1, 'two devices racing one code: winners=' + winnerCount + '; loser HTTP=' + loser.status + ' code=' + loserCode);
-  const bindingsAfterRace = await adminBindings();
-  const winnerDeviceId = responseA.status === 200 ? await deriveDeviceId(deviceA.publicKey) : await deriveDeviceId(deviceB.publicKey);
-  const winnerBindings = bindingsAfterRace.items.filter((item) => item.deviceId === winnerDeviceId);
-  assertStep('pair-race/different-devices-one-binding', winnerBindings.length === 1, 'the winning device has exactly one binding');
-  return { sameDeviceResponses: responses.length, bindingId: [...bindingIds][0], differentDeviceLoser: loserCode ?? loser.status };
-});
-
 scenario('multi-device', 'multi-device pending: broadcast to two phones, one answer settles both; revoke notifies only that device', async (ctx) => {
   const mobileA = ctx.mobile;
-  const adminInfo = await adminJson('/info');
-  const second = await pairDevice(adminInfo);
+  const second = ctx.fixtures.multiDevice;
   const phoneB = new MobileClient(second, 'phone-B');
   await phoneB.connect();
   const sessionId = await createSession(mobileA, 'multi-device');
@@ -1518,8 +1399,7 @@ scenario('multi-device', 'multi-device pending: broadcast to two phones, one ans
 
 scenario('device-revoke', 'device-level revocation: all bindings revoked, active WS closed, reconnect rejected', async (ctx) => {
   const mobile = ctx.mobile;
-  const adminInfo = await adminJson('/info');
-  const device = await pairDevice(adminInfo);
+  const device = ctx.fixtures.deviceRevoke;
   const phone = new MobileClient(device, 'phone-device');
   await phone.connect();
   const before = await adminBindings();
@@ -1544,8 +1424,7 @@ scenario('device-revoke', 'device-level revocation: all bindings revoked, active
 
 scenario('r6', 'R6 LAN revocation: protocol §8.5 P1 conditions 1-5 (+ client behavior note)', async (ctx) => {
   const mobile = ctx.mobile;
-  const adminInfo = await adminJson('/info');
-  const second = await pairDevice(adminInfo);
+  const second = ctx.fixtures.bindingRevoke;
   const phoneB = new MobileClient(second, 'phone-B');
   await phoneB.connect();
   const sessionId = await createSession(mobile, 'r6');
@@ -1593,7 +1472,7 @@ scenario('r6', 'R6 LAN revocation: protocol §8.5 P1 conditions 1-5 (+ client be
 
   // §8.5 #3 + #5: a second device with a live pending gets the pending revoked
   // notice and a proactive 4001 close; the pending stays valid for other devices.
-  const third = await pairDevice(adminInfo);
+  const third = ctx.fixtures.activeClose;
   const phoneC = new MobileClient(third, 'phone-C');
   await phoneC.connect();
   const frameC = await phoneC.waitFor((frame) => frame.t === 'approval/request' && frame.pendingId === approval.pendingId, 15000, 'phone-C pending snapshot').catch(() => undefined);
@@ -1725,7 +1604,7 @@ scenario('r5', 'R5 DSH restart: hostBootId changes, persisted identity survives,
   ctx.dsh = dsh2;
   const adminInfo2 = await waitAdminReady(60000);
   assertStep('r5/tls-identity-persisted', adminInfo2.tlsFp === oldTlsFp, 'TLS pin persisted across restart (tlsFp unchanged)');
-  const phone2 = new MobileClient(ctx.pairingState, 'phone-A5');
+  const phone2 = new MobileClient(ctx.bindingState, 'phone-A5');
   await phone2.connect();
   ctx.mobile = phone2;
   assertStep('r5/host-boot-id-rotated', phone2.helloOk.hostBootId !== oldBootId, 'hostBootId changed across DSH restart');
@@ -1746,23 +1625,29 @@ scenario('r5', 'R5 DSH restart: hostBootId changes, persisted identity survives,
 // ---------------------------------------------------------------------------
 async function main() {
   progress('bridge-probe starting; dsh port=' + OPT.port + ' bridge=' + OPT.bridgePort + ' admin=' + OPT.adminPort);
-  writePatchFile();
+  const available = SCENARIOS.map((entry) => entry.id);
+  const requested = OPT.only === 'all' ? available : OPT.only.split(',').map((id) => id.trim());
+  const unknown = requested.filter((id) => !available.includes(id));
+  if (unknown.length > 0) throw new Error('unknown scenarios: ' + unknown.join(', ') + '. Available: ' + available.join(', '));
   const result = { startedAt: nowIso(), scenarios: null, steps: STEPS, cleanup: null, ok: false };
   let dsh;
   let mobile;
   let desktop;
   let ctx;
   try {
+    const fixtures = await initializeProbeBindings();
+    writePatchFile();
     dsh = await DshProcess.launch('main');
     const adminInfo = await waitAdminReady(90000);
     evidence('bridge admin info', { host: adminInfo.host, wsUrl: adminInfo.wsUrl, tlsFp: adminInfo.tlsFp, caps: adminInfo.caps });
-    const pairingState = await pairDevice(adminInfo);
-    mobile = new MobileClient(pairingState, 'phone-A');
+    const bindingState = fixtures.primary;
+    assertStep('binding-fixture', adminInfo.host.hostId === bindingState.hostId && adminInfo.tlsFp === bindingState.tlsFp && adminInfo.wsUrl === bindingState.wsUrl,
+      'bridge advertises the fixture host, TLS pin and configured Tailnet endpoint');
+    mobile = new MobileClient(bindingState, 'phone-A');
     const helloOk = await mobile.connect();
     desktop = new DesktopOwner(dsh.httpBase, dsh.tokenUrl, 'desktop-like');
     await desktop.connect();
-    ctx = { dsh, mobile, desktop, pairingState, adminInfo };
-    const requested = OPT.only === 'all' ? SCENARIOS.map((entry) => entry.id) : OPT.only.split(',').map((id) => id.trim());
+    ctx = { dsh, mobile, desktop, bindingState, fixtures, adminInfo };
     for (const entry of SCENARIOS) {
       if (!requested.includes(entry.id)) {
         entry.status = 'skip';
@@ -1800,6 +1685,9 @@ async function main() {
       cleanup.port3999Closed = await waitPortClosed(OPT.port, 30000);
       cleanup.bridgePortClosed = await waitPortClosed(OPT.bridgePort, 15000, OPT.tailnetHost);
       cleanup.adminPortClosed = await waitPortClosed(OPT.adminPort, 15000);
+      if (cleanup.port3999Closed && cleanup.bridgePortClosed && cleanup.adminPortClosed) {
+        rmSync(BRIDGE_DATA_DIR, { recursive: true, force: true });
+      }
     }
     result.cleanup = cleanup;
     progress('cleanup: ' + JSON.stringify(cleanup));

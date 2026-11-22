@@ -30,8 +30,6 @@ export interface TransportDeps {
     hostBootId: string;
     bindHost: string;
     port: number;
-    adminHost: string;
-    adminPort: number;
     /**
      * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). Defaults to
      * {@link DEFAULT_LIMITS}. Callers that build payloads (session snapshots,
@@ -39,7 +37,6 @@ export interface TransportDeps {
      * their assumption still aborts the connection here.
      */
     maxFrameBytes?: number;
-    pairingHandler: (body: unknown, remoteIp: string) => Promise<unknown>;
     /** Present only when the platform business plane is configured. */
     platformTransport?: PlatformTransportOptions;
     /**
@@ -54,6 +51,10 @@ export interface TransportDeps {
      * "platformTransport is wired" when omitted.
      */
     isPlatformAvailable?: () => boolean;
+    /** Optional diagnostic reason when `isPlatformAvailable()` returns false. */
+    platformUnavailableReason?: () => string;
+    /** Optional best-effort recovery trigger on rejected `/mobile/v3` upgrade. */
+    onPlatformUnavailableUpgrade?: () => void;
 }
 /** Result of deciding how to route an inbound WebSocket upgrade path. */
 export type TransportUpgrade = {
@@ -63,6 +64,7 @@ export type TransportUpgrade = {
 } | {
     action: "reject";
     reason: string;
+    status?: 404 | 503;
 };
 /**
  * Pure, side-effect-free upgrade routing. Kept separate from the listener so the
@@ -174,6 +176,7 @@ export declare class MobileTransport {
     private wss;
     private readonly connections;
     private generationCounter;
+    private lastUnavailableLogAt;
     private readonly now;
     readonly log: (level: string, message: string) => void;
     constructor(deps: TransportDeps, callbacks: TransportCallbacks, log: (level: string, message: string) => void, now?: () => number);
@@ -207,6 +210,5 @@ export declare class MobileTransport {
         listenAddress: string;
         port: number;
     }>;
-    private handleHttp;
     stop(): Promise<void>;
 }

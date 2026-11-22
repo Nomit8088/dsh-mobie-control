@@ -2,7 +2,7 @@ package dev.dshmobile.nativemod
 
 /**
  * Phase C — item 19: pure policy for platform-scoped notification action
- * retirement (docs/gateway/plans/unified-platform-user-permissions.md §9, §19).
+ * retirement (docs/shared/security.md).
  *
  * This is the native twin of the JS pure policy in
  * apps/mobile/src/native/platform-notification-runtime.ts. Both must return the

@@ -11,8 +11,8 @@ export interface ReadingPosition {
   readonly seq: number;
 }
 
-export function readingPositionKey(hostId: string, sessionId: string): string {
-  return `reading/${hostId}/${encodeURIComponent(sessionId)}`;
+export function readingPositionKey(scopeKey: string, sessionId: string): string {
+  return `reading/${encodeURIComponent(scopeKey)}/${encodeURIComponent(sessionId)}`;
 }
 
 export function encodeReadingPosition(position: ReadingPosition): string {

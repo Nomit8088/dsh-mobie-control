@@ -1,6 +1,6 @@
 /**
- * Durable bridge state: host identity, TLS material, devices, bindings and
- * pairing records. Writes are serialized and atomic (tmp file + rename).
+ * Durable bridge state: host identity, TLS material, devices and bindings.
+ * Writes are serialized and atomic (tmp file + rename).
  *
  * Security note (P1): the JSON file contains the host Ed25519 private key. It
  * lives under the bridge data directory with best-effort 0600 permissions on

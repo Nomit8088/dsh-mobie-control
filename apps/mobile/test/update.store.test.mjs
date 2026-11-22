@@ -8,7 +8,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { UPDATE_SOURCE_KEY } from "../src/update/source.ts";
 import { createAppStore } from "../src/store/store.ts";
 import {
   UPDATE_MANIFEST_VERSION,
@@ -21,20 +20,6 @@ import { b64urlDecode } from "../../../packages/mobile-protocol/src/util.ts";
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 const BUILD = { packageName: "dev.dshmobile.app", versionCode: 4, versionName: "0.1.4" };
-const SOURCE = { origin: "https://updates.example:8443", spki: "H".repeat(43) };
-
-/** Minimal in-memory `KeyValueStore`: only update-source persistence is exercised here. */
-function memoryStore(initial = {}) {
-  const data = new Map(Object.entries(initial));
-  return {
-    async get(key) { return data.get(key) ?? null; },
-    async set(key, value) { data.set(key, value); },
-    async delete(key) { data.delete(key); },
-    async keys(prefix = "") { return [...data.keys()].filter((key) => key.startsWith(prefix)); },
-    raw: data,
-  };
-}
-
 /**
  * A fake update bridge that records every call, so "was a download attempted?"
  * is an assertion rather than an inference.
@@ -46,9 +31,9 @@ function makeUpdateBridge({ manifest, status = 200, download } = {}) {
     async getBuildInfo() {
       return BUILD;
     },
-    async requestManifest(url, pin) {
-      calls.manifest.push({ url, pin });
-      return { status, text: JSON.stringify(manifest ?? null), json: manifest ?? undefined };
+    async requestManifest(...args) {
+      calls.manifest.push(args);
+      return { status, json: manifest ?? undefined };
     },
     async downloadApk(input) {
       calls.download.push(input);
@@ -87,20 +72,17 @@ async function manifestFor(identity, overrides = {}) {
   return signApkUpdate(identity, body);
 }
 
-/** Managed dependency set: the store only needs storage, the update bridge and the verifier. */
-function makeDeps(update, { config = SOURCE, verify } = {}) {
-  const settingsStore = memoryStore();
-  if (config !== null) settingsStore.raw.set(UPDATE_SOURCE_KEY, JSON.stringify(config));
-  return { crypto: {}, settingsStore, update, verifyUpdateSignature: verify };
+function makeDeps(update, { verify } = {}) {
+  return { update, verifyUpdateSignature: verify };
 }
 
-async function fixture({ manifest, update, verify, config } = {}) {
+async function fixture({ manifest, update, verify } = {}) {
   const updateBridge = makeUpdateBridge({ manifest, ...(update ?? {}) });
-  const deps = makeDeps(updateBridge, { config, verify: verify ?? makeVerifier() });
+  const deps = makeDeps(updateBridge, { verify: verify ?? makeVerifier() });
   const store = createAppStore(deps);
   await store.getState().init();
   await tick();
-  return { store, updateBridge, settingsStore: deps.settingsStore, state: () => store.getState() };
+  return { store, updateBridge, state: () => store.getState() };
 }
 
 test("a manifest signed by a key the app does NOT pin is refused", async () => {
@@ -131,27 +113,40 @@ test("a tampered manifest is refused and never downloaded", async () => {
   assert.equal(updateBridge.calls.install.length, 0);
 });
 
-test("no update source configured means no update check at all", async () => {
-  const identity = await generateEd25519Identity();
-  const manifest = await manifestFor(identity);
-  const updateBridge = makeUpdateBridge({ manifest });
-  const store = createAppStore({ crypto: {}, settingsStore: memoryStore(), update: updateBridge, verifyUpdateSignature: makeVerifier() });
-  await store.getState().init();
-  await tick();
-  const status = await store.getState().checkForUpdate();
-  assert.equal(status.kind, "failed");
-  assert.match(status.message, /配置应用更新源/);
-  assert.equal(updateBridge.calls.manifest.length, 0, "never even ask an unpinned origin");
+test("checking asks the configured Gateway without a manual source", async () => {
+  const manifest = await manifestFor(await generateEd25519Identity());
+  const { state, updateBridge } = await fixture({ manifest, verify: async () => true });
+  assert.equal((await state().checkForUpdate()).kind, "available");
+  assert.deepEqual(updateBridge.calls.manifest, [[]]);
 });
 
-test("404 from the update source is 'up to date', not an error", async () => {
+test("an equal or older Gateway release offers no download", async () => {
+  const identity = await generateEd25519Identity();
+  for (const versionCode of [BUILD.versionCode, BUILD.versionCode - 1]) {
+    const manifest = await manifestFor(identity, { versionCode });
+    const { state, updateBridge } = await fixture({ manifest, verify: async () => true });
+    assert.equal((await state().checkForUpdate()).kind, "up-to-date");
+    assert.equal((await state().downloadAndInstallUpdate()).kind, "up-to-date");
+    assert.equal(updateBridge.calls.download.length, 0);
+  }
+});
+
+test("an authenticated manifest outside the Gateway APK route is refused", async () => {
+  const manifest = await manifestFor(await generateEd25519Identity(), { fileUrl: "/unrelated.apk" });
+  const { state, updateBridge } = await fixture({ manifest, verify: async () => true });
+  assert.equal((await state().checkForUpdate()).kind, "failed");
+  assert.equal((await state().downloadAndInstallUpdate()).kind, "failed");
+  assert.equal(updateBridge.calls.download.length, 0);
+});
+
+test("404 from the Gateway means no update is available", async () => {
   const { state } = await fixture({ manifest: null, update: { status: 404 } });
   const status = await state().checkForUpdate();
   assert.equal(status.kind, "up-to-date");
 });
 
 test("a build without the update bridge reports unsupported instead of failing oddly", async () => {
-  const store = createAppStore({ crypto: {}, settingsStore: memoryStore() });
+  const store = createAppStore({});
   await store.getState().init();
   await tick();
   assert.equal(store.getState().updateSupported, false);
@@ -179,9 +174,9 @@ test("install is only reached after a verified download whose digest matches", a
   assert.equal(updateBridge.calls.clear.length, 0, "normal download preserves resumable partials");
   assert.equal(updateBridge.calls.download.length, 1);
   assert.equal(updateBridge.calls.install.length, 1);
-  assert.equal(updateBridge.calls.download[0].fileName, "dsh-mobile-7.apk");
-  assert.equal(updateBridge.calls.download[0].expectedSha256, manifest.sha256);
-  assert.equal(updateBridge.calls.download[0].url, "https://updates.example:8443/v1/updates/apk/dsh-mobile-7.apk");
+  assert.deepEqual(updateBridge.calls.download[0], {
+    fileUrl: manifest.fileUrl, expectedSha256: manifest.sha256, expectedSizeBytes: manifest.sizeBytes,
+  });
 });
 
 test("a native download whose digest disagrees is never installed", async () => {
@@ -322,8 +317,7 @@ test("a recreated store restores the native task and ready APK without a new man
   const events = nativeEvents();
   const { store, bridge, manifest, makeStore } = await updateFlow(events);
   const input = {
-    url: "https://updates.example:8443/v1/updates/apk/dsh-mobile-7.apk", expectedSpkiB64: "H".repeat(43),
-    expectedSha256: manifest.sha256, expectedSizeBytes: manifest.sizeBytes, fileName: "dsh-mobile-7.apk",
+    fileUrl: manifest.fileUrl, expectedSha256: manifest.sha256, expectedSizeBytes: manifest.sizeBytes,
   };
   store.getState().dispose();
   events.emit(snapshotFor(input));
@@ -389,7 +383,7 @@ test("invalidated cache returns to download instead of an unusable ready state",
 test("late progress cannot replace a newer ready snapshot", async () => {
   const events = nativeEvents();
   const { store, manifest } = await updateFlow(events);
-  const input = { url: "https://updates.example/update.apk", expectedSpkiB64: "H".repeat(43), expectedSha256: manifest.sha256, expectedSizeBytes: manifest.sizeBytes, fileName: "update.apk" };
+  const input = { fileUrl: manifest.fileUrl, expectedSha256: manifest.sha256, expectedSizeBytes: manifest.sizeBytes };
   events.emit(snapshotFor(input, { eventSequence: 3, status: "ready", path: "/cache/update.apk", sha256: manifest.sha256, sizeBytes: manifest.sizeBytes }));
   events.emit(snapshotFor(input, { eventSequence: 2 }));
   assert.equal(store.getState().updateStatus.kind, "ready-to-install");

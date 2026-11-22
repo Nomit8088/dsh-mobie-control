@@ -1,8 +1,17 @@
-# tools/tls-lab — mobile/v2 tailnet TLS + SPKI pinning lab
+# TLS 验证工具
 
-阶段 A 的独立平台 CA 通道与业务 pin 实验分开：平台的 [Node 反例及设备步骤](phase-a-platform-evidence.md)、[OkHttp + 生产 TailnetSocketFactory JVM 原型](phase-a-platform-native-evidence.md)均有可复现入口与证据级别，后者不等于真实 Android/Serve 验证。以下是现有业务 TLS 实验。
+平台 TLS 和业务 SPKI 用不同的信任路径。以下两条分别验证 Node 对照和 Android 模块的独立 JVM 用例：
 
-独立 TLS 实验脚本，验证证书生成、SPKI SHA-256 base64url 指纹、HTTPS/WSS、正确/错误 pin、TLS 1.2+ 与证书轮换。此目录源自 P1 LAN 实验，当前脚本已切换为显式本机 tailnetIP 和 `/mobile/v2`；旧报告只代表其记录的历史版本，不能作为当前 tailnet 验收结果。
+```powershell
+node --test tools/tls-lab/phase-a-platform.test.mjs
+pwsh -File tools/tls-lab/phase-a-platform-native.ps1
+```
+
+JVM 入口使用本地 JDK 和 Gradle 依赖缓存，结果保存在忽略的 `phase-a-platform-native-runs/`。Android 与目标反代的验收要求见[公网平台契约](../../docs/shared/platform.md#生产准入与验收)。
+
+## 独立 Bridge 业务 TLS
+
+独立实验验证证书生成与轮换、SPKI SHA-256 base64url 指纹、正确与错误 pin、HTTPS/WSS 及 TLS 1.2+。指定本机 Tailnet IP，业务路径为 `/mobile/v2`。
 
 | 文件 | 作用 |
 |---|---|

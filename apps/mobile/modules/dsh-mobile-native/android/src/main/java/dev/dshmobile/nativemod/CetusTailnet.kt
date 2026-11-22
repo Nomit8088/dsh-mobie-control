@@ -31,6 +31,8 @@ internal class CetusTailnet private constructor(context: Context) {
   private var node: Node? = null
   private var generation = 0L
   private var state = if (recovery.interrupted) "error" else "stopped"
+  private var online = false
+  private var backendState: String? = null
   private var authUrl: String? = null
 
   private var tailscaleDeviceId: String? = null
@@ -89,10 +91,17 @@ internal class CetusTailnet private constructor(context: Context) {
     listeners.forEach { runCatching { it() } }
   }
 
-  private fun startLocked(authKey: String? = null, requestedHostname: String = "") {
-    if (node != null && authKey == null) return
+  private fun startLocked(authKey: String? = null, requestedHostname: String = "", forceRestart: Boolean = false) {
+    if (node != null && authKey == null && !forceRestart && state != "error") return
+    if (node != null && authKey == null) {
+      runCatching { node?.stop() }
+      node = null
+      networkFeed.close()
+    }
     root.mkdirs()
     state = "starting"
+    online = false
+    backendState = null
     authUrl = null
     invalidateLocked()
     try {
@@ -112,6 +121,8 @@ internal class CetusTailnet private constructor(context: Context) {
       runCatching { node?.stop() }
       node = null
       enabled = false
+      online = false
+      backendState = null
       synchronized(intents) { intents.issue(true); runCatching { persistMode(false) } }
       networkFeed.close()
       state = "error"
@@ -126,21 +137,30 @@ internal class CetusTailnet private constructor(context: Context) {
       val raw = snapshot.optString("state", "error")
       val reported = if (raw == "needs_machine_auth") "needs_approval" else raw
       val next = if (reported in setOf("stopped", "starting", "needs_login", "needs_approval", "running", "error")) reported else "error"
-      if (state == "running" && next != "running") invalidateLocked()
+      val nextOnline = next == "running" && snapshot.optBoolean("online", false)
+      val nextBackendState = snapshot.optString("backendState").takeIf { it.isNotEmpty() }
+      if ((state == "running" && next != "running") || (online && !nextOnline)) invalidateLocked()
       tailscaleDeviceId = snapshot.optString("tailscaleDeviceId").takeIf { it.isNotEmpty() }
       hostname = snapshot.optString("hostname").takeIf { it.isNotEmpty() }
       state = next
+      online = nextOnline
+      backendState = nextBackendState
       authUrl = snapshot.optString("authUrl").takeIf { it.isNotEmpty() && state == "needs_login" }
     } catch (_: Throwable) {
-      if (state == "running") invalidateLocked()
+      if (state == "running" || online) invalidateLocked()
       state = "error"
+      online = false
+      backendState = null
       authUrl = null
     }
   }
 
   private fun snapshotLocked(): Map<String, Any?> = linkedMapOf<String, Any?>(
-    "state" to if (intents.paused) "stopped" else state, "generation" to generation,
+    "state" to if (intents.paused) "stopped" else state,
+    "online" to (!intents.paused && state == "running" && online),
+    "generation" to generation,
   ).also {
+    if (!intents.paused && backendState != null) it["backendState"] = backendState
     if (authUrl != null && !intents.paused) it["authUrl"] = authUrl
     if (state == "running" && !intents.paused) {
       tailscaleDeviceId?.let { id -> it["tailscaleDeviceId"] = id }
@@ -167,6 +187,15 @@ internal class CetusTailnet private constructor(context: Context) {
     invalidateLocked()
     enabled = true
     startLocked()
+    refreshLocked()
+    snapshotLocked()
+  }
+
+  fun restart(ticket: Long): Map<String, Any?> = synchronized(lock) {
+    if (!enableModeLocked(ticket)) return@synchronized snapshotLocked()
+    invalidateLocked()
+    enabled = true
+    startLocked(forceRestart = true)
     refreshLocked()
     snapshotLocked()
   }
@@ -198,6 +227,8 @@ internal class CetusTailnet private constructor(context: Context) {
     val previous = node
     node = null
     state = "stopped"
+    online = false
+    backendState = null
     authUrl = null
     runCatching { previous?.stop() }
     networkFeed.close()
@@ -211,6 +242,8 @@ internal class CetusTailnet private constructor(context: Context) {
     val previous = node
     node = null
     state = "stopped"
+    online = false
+    backendState = null
     authUrl = null
     try {
       if (previous != null) previous.logout()
@@ -235,13 +268,13 @@ internal class CetusTailnet private constructor(context: Context) {
       if (!enabled || intents.paused) throw PinnedTransportException("ERR_TAILNET_PAUSED", "请先在设置中启用内置网络")
       startLocked()
       refreshLocked()
-      if (state != "running") throw PinnedTransportException("ERR_TAILNET_NOT_READY", "内置网络尚未就绪，请检查登录或设备审批")
+      if (state != "running" || !online) throw PinnedTransportException("ERR_TAILNET_NOT_READY", "内置网络尚未在线，请稍候重连")
       val current = node!!
       val captured = generation
       val retirement = intents.retirement
       TailnetRoute(captured, current.port().toInt(), current.username(), current.password()) {
         !intents.paused && intents.retirement == retirement && synchronized(lock) {
-          enabled && node === current && generation == captured && state == "running"
+          enabled && node === current && generation == captured && state == "running" && online
         }
       }
     }

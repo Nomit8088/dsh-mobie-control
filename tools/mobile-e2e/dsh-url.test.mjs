@@ -5,7 +5,7 @@ import { extractDshWebUrl } from "./lib/dsh.mjs";
 test("bridge admin URL printed before async DSH startup is never the web endpoint", () => {
   const admin = "[mobile-bridge] mobile-bridge admin (loopback only): http://127.0.0.1:3789/?token=admin-fixture\r\n";
   assert.equal(extractDshWebUrl(admin, 3998), undefined);
-  const output = admin + "[mobile-bridge] pairing QR in the DSH Web UI: http://127.0.0.1:3998/mobile-bridge/pair\r\n" + "dsh web: http://127.0.0.1:3998/?token=launch-fixture\r\n";
+  const output = admin + "[mobile-bridge] mobile-bridge bindings in the DSH Web UI: http://127.0.0.1:3998/mobile-bridge/bindings\r\n" + "dsh web: http://127.0.0.1:3998/?token=launch-fixture\r\n";
   assert.equal(extractDshWebUrl(output, 3998), "http://127.0.0.1:3998/?token=launch-fixture");
 });
 

@@ -37,8 +37,8 @@ async function connect(t, onRequest, maxFrameBytes = MIB) {
     } },
     hostIdentity: host, hostId: "host", hostName: "test", platform: "win32",
     dshVersion: "test", bridgeVersion: "test", tls: {}, caps, hostBootId: "boot",
-    bindHost: "100.101.102.103", port: 0, adminHost: "127.0.0.1", adminPort: 0,
-    maxFrameBytes, pairingHandler: async () => {},
+    bindHost: "100.101.102.103", port: 0,
+    maxFrameBytes,
   }, { onReady: ready.resolve, onRequest, onClose() {} }, () => {});
   const challenged = next("challenge");
   const connection = new MobileConnection(transport, socket, "127.0.0.1", () => now);

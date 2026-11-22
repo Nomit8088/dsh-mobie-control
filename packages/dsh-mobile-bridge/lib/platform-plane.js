@@ -147,6 +147,8 @@ export class PlatformPlane {
     transport;
     hostSigner;
     verifiedProvider;
+    rebindProvider;
+    logFn;
     dataDir;
     endpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
@@ -158,6 +160,10 @@ export class PlatformPlane {
     checkpoint;
     checkpointTime = 0;
     catalogRevision;
+    lastRebindAttemptMs = 0;
+    recoveringProvider;
+    lastCatalogError;
+    lastPollError;
     get providerIdentity() { return this.verifiedProvider?.identity(); }
     get observedCatalogRevision() { return this.providerIdentity ? this.catalogRevision : undefined; }
     async observeCatalog() {
@@ -166,18 +172,241 @@ export class PlatformPlane {
         if (!provider || !identity || identity.hostId !== this.hostId)
             return;
         const { observeDomainCatalog } = await import("./platform-domain-catalog.js");
+        const isTransient = (error) => error instanceof Error
+            && /^domain-catalog\/(?:blocked\/(?:(?:disk-changed|empty-artifact)(?:,(?:disk-changed|empty-artifact))*)|stale-observation)$/.test(error.message);
+        const backoffs = [150, 300];
+        let lastError;
+        for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+            if (this.stopped)
+                return;
+            try {
+                const { revision } = await observeDomainCatalog({
+                    root: identity.canonicalRoot,
+                    hostId: this.hostId,
+                    dataDir: this.dataDir,
+                    list: () => provider.list(),
+                    minimumRevision: this.catalogRevision,
+                });
+                if (provider.identity() !== identity)
+                    throw new Error("provider: stale catalog observation");
+                // A fixed owner includes new desktop sessions in the same physical root.
+                this.catalogRevision = revision;
+                this.lastCatalogError = undefined;
+                return;
+            }
+            catch (error) {
+                lastError = error;
+                if (attempt < backoffs.length && !this.stopped && provider.identity() === identity && isTransient(error)) {
+                    await new Promise((resolve) => setTimeout(resolve, backoffs[attempt]));
+                    continue;
+                }
+                break;
+            }
+        }
+        this.lastCatalogError = lastError instanceof Error ? lastError.message : String(lastError);
+        // Transient disk changes from active desktop sessions must NOT permanently
+        // revoke the verified provider; keep the previous catalog revision intact.
+        if (provider.identity() === identity && isTransient(lastError)) {
+            this.logFn?.("warn", `platform domain catalog transient check deferred: ${this.lastCatalogError}`);
+            throw lastError;
+        }
+        this.logFn?.("warn", `platform domain catalog failed (closing provider): ${this.lastCatalogError}`);
+        provider.close();
+        throw lastError;
+    }
+    async tryRecoverProvider(force = false) {
+        if (this.stopped || this.providerIdentity !== undefined || !this.rebindProvider)
+            return false;
+        if (this.recoveringProvider)
+            return this.recoveringProvider;
+        const nowMono = this.clock().monotonicMs;
+        if (!force && this.lastRebindAttemptMs > 0 && nowMono - this.lastRebindAttemptMs < 5_000)
+            return false;
+        this.lastRebindAttemptMs = nowMono;
+        const work = (async () => {
+            try {
+                const candidate = await this.rebindProvider();
+                if (!candidate)
+                    return false;
+                if (this.stopped) {
+                    candidate.close();
+                    return false;
+                }
+                const identity = candidate.identity();
+                if (!identity || identity.hostId !== this.hostId) {
+                    candidate.close();
+                    return false;
+                }
+                let nextDomain;
+                let nextClaim;
+                try {
+                    nextDomain = new FixedOwnerDomain(identity.canonicalRoot);
+                    nextClaim = nextDomain.read();
+                    if (nextClaim) {
+                        if (nextClaim.hostId !== this.hostId || nextClaim.platformId !== this.platformId
+                            || nextClaim.authorityPath !== resolve(this.authority.filePath)) {
+                            candidate.close();
+                            return false;
+                        }
+                        if (nextDomain.floor(nextClaim) !== this.authority.commitGeneration) {
+                            candidate.close();
+                            return false;
+                        }
+                    }
+                }
+                catch {
+                    candidate.close();
+                    return false;
+                }
+                this.verifiedProvider = candidate;
+                this.domain = nextDomain;
+                this.claim = nextClaim;
+                await this.observeCatalog().catch((error) => {
+                    this.logFn?.("warn", `platform catalog observation during provider recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+                });
+                if (!this.stopped && this.registered && this.endpoint && this.catalogRevision !== undefined) {
+                    await this.registerHost().catch((error) => {
+                        this.logFn?.("warn", `platform host re-registration after provider recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+                    });
+                }
+                this.logFn?.("info", "platform provider identity recovered");
+                return this.providerIdentity !== undefined;
+            }
+            catch (error) {
+                this.logFn?.("warn", `platform provider recovery attempt failed: ${error instanceof Error ? error.message : String(error)}`);
+                return false;
+            }
+        })();
+        this.recoveringProvider = work;
         try {
-            const { revision } = await observeDomainCatalog({ root: identity.canonicalRoot, hostId: this.hostId,
-                dataDir: this.dataDir, list: () => provider.list(), minimumRevision: this.catalogRevision });
-            if (provider.identity() !== identity)
-                throw new Error("provider: stale catalog observation");
-            // A fixed owner includes new desktop sessions in the same physical root.
-            this.catalogRevision = revision;
+            return await work;
         }
-        catch (error) {
-            provider.close();
-            throw error;
+        finally {
+            if (this.recoveringProvider === work)
+                this.recoveringProvider = undefined;
         }
+    }
+    businessAvailabilityDiagnostics() {
+        const coordinatedTest = this.hasCoordinatedTestAuthority();
+        const healthy = this.healthy;
+        let trustHalted = true;
+        try {
+            trustHalted = this.trust.isHalted();
+        }
+        catch {
+            trustHalted = true;
+        }
+        const stopped = this.stopped;
+        const providerIdentity = !!this.providerIdentity;
+        const domain = !!this.domain;
+        const claim = !!this.claim;
+        let policy = null;
+        try {
+            policy = this.authority.current.policy;
+        }
+        catch {
+            policy = null;
+        }
+        const checkpoint = this.checkpoint;
+        let checkpointAgeMs = null;
+        let checkpointFresh = false;
+        if (checkpoint) {
+            try {
+                checkpointAgeMs = Math.max(0, this.clock().monotonicMs - this.checkpointTime);
+                checkpointFresh = checkpointAgeMs < 60_000;
+            }
+            catch {
+                checkpointAgeMs = null;
+                checkpointFresh = false;
+            }
+        }
+        const policyExclusive = !!policy && policy.mode === "exclusive";
+        const policyDomainMatch = !!(policy && this.domain && policy.fixedOwnerDomainId === this.domain.domainId);
+        const policyOwnerMatch = !!(policy && this.claim && policy.exclusiveOwnerAccountId === this.claim.ownerId);
+        const checkpointDomainMatch = !!(checkpoint && this.domain && checkpoint.domainId === this.domain.domainId);
+        const checkpointOwnerMatch = !!(checkpoint && this.claim && checkpoint.ownerId === this.claim.ownerId);
+        let checkpointCursorMatch = false;
+        let checkpointRevisionMatch = false;
+        let floorMatch = false;
+        try {
+            checkpointCursorMatch = !!(checkpoint && checkpoint.controlCursor === this.authority.current.controlCursor);
+            checkpointRevisionMatch = !!(checkpoint && policy && checkpoint.policyRevision === policy.policyRevision);
+            floorMatch = !!(this.domain && this.claim && this.domain.floor(this.claim) === this.authority.commitGeneration);
+        }
+        catch {
+            checkpointCursorMatch = false;
+            checkpointRevisionMatch = false;
+            floorMatch = false;
+        }
+        const available = this.businessAvailable;
+        let reason = "ok";
+        if (!available) {
+            if (stopped)
+                reason = "stopped";
+            else if (!healthy)
+                reason = "unhealthy";
+            else if (trustHalted)
+                reason = "trust-halted";
+            else if (!providerIdentity)
+                reason = "provider-missing";
+            else if (!domain)
+                reason = "domain-missing";
+            else if (!policy)
+                reason = "policy-missing";
+            else if (!claim)
+                reason = "claim-missing";
+            else if (!checkpoint)
+                reason = "checkpoint-missing";
+            else if (!checkpointFresh)
+                reason = "checkpoint-stale";
+            else if (!policyExclusive)
+                reason = "policy-mode-not-exclusive";
+            else if (!policyDomainMatch)
+                reason = "policy-domain-mismatch";
+            else if (!policyOwnerMatch)
+                reason = "policy-owner-mismatch";
+            else if (!checkpointDomainMatch)
+                reason = "checkpoint-domain-mismatch";
+            else if (!checkpointOwnerMatch)
+                reason = "checkpoint-owner-mismatch";
+            else if (!checkpointCursorMatch)
+                reason = "checkpoint-cursor-mismatch";
+            else if (!checkpointRevisionMatch)
+                reason = "checkpoint-revision-mismatch";
+            else if (!floorMatch)
+                reason = "domain-floor-mismatch";
+            else
+                reason = "unavailable";
+        }
+        return {
+            available,
+            reason,
+            subConditions: {
+                healthy,
+                trustHalted,
+                stopped,
+                coordinatedTest,
+                providerIdentity,
+                domain,
+                claim,
+                policy: !!policy,
+                policyExclusive,
+                policyDomainMatch,
+                policyOwnerMatch,
+                checkpoint: !!checkpoint,
+                checkpointFresh,
+                checkpointAgeMs,
+                checkpointDomainMatch,
+                checkpointOwnerMatch,
+                checkpointCursorMatch,
+                checkpointRevisionMatch,
+                floorMatch,
+            },
+            catalogRevision: this.observedCatalogRevision,
+            lastCatalogError: this.lastCatalogError,
+            lastPollError: this.lastPollError,
+            phoneBindingsCount: this.bindings.size,
+        };
     }
     hasCoordinatedTestAuthority() {
         try {
@@ -255,6 +484,8 @@ export class PlatformPlane {
         this.bootSample = this.clock();
         this.verify = options.verify ?? verifyEd25519;
         this.verifiedProvider = options.provider;
+        this.rebindProvider = options.rebindProvider;
+        this.logFn = options.log;
         this.dataDir = options.dataDir;
         this.endpoint = options.endpoint;
         const identity = this.providerIdentity;
@@ -328,7 +559,9 @@ export class PlatformPlane {
     async start(options = {}) {
         this.healthy = false;
         this.refreshRegistration = options.registerHost !== false;
-        await this.observeCatalog().catch(() => undefined);
+        await this.observeCatalog().catch((error) => {
+            this.logFn?.("warn", `platform initial catalog observation failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
         this.trust.load();
         this.claim = this.domain?.read();
         if (this.claim && (this.claim.hostId !== this.hostId || this.claim.platformId !== this.platformId ||
@@ -502,6 +735,10 @@ export class PlatformPlane {
         // so it is never lost), but nothing new begins after stopAdmission().
         if (this.stopped)
             return poll;
+        this.lastPollError = undefined;
+        if (!this.providerIdentity && this.rebindProvider) {
+            await this.tryRecoverProvider().catch(() => false);
+        }
         this.control.observeRestriction(poll);
         // Preserve the preceding roster while applying unrelated restrictions. Live
         // admission independently checks the committed policy, including every grant.
@@ -600,7 +837,12 @@ export class PlatformPlane {
                             idleDelay = 1_000;
                         backoffMs = 0;
                     }
-                    catch {
+                    catch (error) {
+                        const message = error instanceof Error ? error.message : String(error);
+                        if (message !== this.lastPollError) {
+                            this.lastPollError = message;
+                            this.logFn?.("warn", `platform control poll failed: ${message}`);
+                        }
                         // Transient network/authority/reconciliation-mismatch errors are
                         // retried after a bounded backoff on the next tick.
                         backoffMs = backoffMs === 0 ? 1_000 : Math.min(backoffMs * 2, 30_000);
@@ -647,7 +889,10 @@ export class PlatformPlane {
             return;
         this.refreshing = true;
         try {
-            await this.track(() => this.observeCatalog().catch(() => undefined));
+            await this.track(() => this.tryRecoverProvider().catch(() => false));
+            await this.track(() => this.observeCatalog().catch((error) => {
+                this.logFn?.("warn", `platform periodic catalog observation failed: ${error instanceof Error ? error.message : String(error)}`);
+            }));
             await this.track(() => this.refreshKeyset().catch(() => undefined));
             await this.track(() => this.refreshTime().catch(() => undefined));
             // Repeat the existing signed registration so a running host can repopulate inventory

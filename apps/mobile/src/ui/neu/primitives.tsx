@@ -1,7 +1,7 @@
 /**
  * Neumorphic surface primitives: NeuCard / NeuDivider / NeuBadge / NeuHintText.
  * Press feedback always switches the shadow (raised -> inset); nothing is
- * translated or scaled (docs/archive/design/mobile-ui-style.md §3/§4).
+ * translated or scaled (docs/app/ui-style.md).
  */
 import type { ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";

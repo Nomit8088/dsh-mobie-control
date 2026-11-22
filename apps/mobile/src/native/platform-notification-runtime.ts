@@ -1,7 +1,7 @@
 /**
  * Phase C — item 19: platform-scoped native notification records, a persistent
  * inbox, click / reply / approve action retirement and the headless cold-start
- * fence (docs/gateway/plans/unified-platform-user-permissions.md §9, §19).
+ * fence (docs/shared/security.md).
  *
  * Two layers live here:
  *

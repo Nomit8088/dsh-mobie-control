@@ -1,30 +1,7 @@
-/**
- * The pairing / device pages inside the DSH Web GUI.
- *
- * Why this exists: the bridge used to expose those pages only on its own
- * loopback listener (`http://127.0.0.1:<adminPort>/admin/...`), guarded by an
- * admin bearer token that the operator had to copy out of
- * `<dataDir>/admin.token` by hand. Nothing in the GUI linked there, so a user
- * who enabled the plugin had no discoverable way to scan the QR code — the
- * configuration page could only print the URL as inert text.
- *
- * This module registers the same two pages on the Host's own Web server under
- * `/mobile-bridge/`, which means:
- *   - they are reachable from the GUI's origin, so a link in the configuration
- *     page just works;
- *   - authentication is the DSH browser session itself
- *     (`ctx.connection.authorizeIndex`), which already minted the signed
- *     authority-bound cookie. No token is rendered into the document, no token
- *     appears in a URL, and no new credential surface is introduced.
- *
- * The admin listener keeps working unchanged: headless callers (probe, e2e,
- * curl) still use it, and it is the only surface reachable when the Web server
- * is absent (headless/ACP profiles).
- */
+/** Local device management on the DSH Web server, using the DSH browser session. */
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { BridgeError } from "@dsh-mobile/protocol";
-import { renderAccountSetupHtml, renderBindingsHtml, renderPairingHtml, type AdminPageLinks } from "./admin-html.ts";
+import { renderBindingsHtml } from "./admin-html.ts";
 import { assertRevokeConfirmation, projectBindings, readBody, reply, replyHtml, wantsHtml } from "./admin-shared.ts";
 
 /** Path prefix claimed on the Host's Web server. */
@@ -47,7 +24,7 @@ export interface WebPagesServer {
  *
  * `authorizeIndex` owns the 401 response and — importantly — only mints a
  * browser cookie for a `?token=` navigation whose pathname is exactly `/`.
- * A sub-path such as `/mobile-bridge/pair` can therefore never trade a launch
+ * A sub-path such as `/mobile-bridge/bindings` can therefore never trade a launch
  * token for a session; it can only *verify* one that already exists. That is
  * why `isAuthenticated` is consulted first and unauthenticated navigations are
  * redirected to the GUI root instead of being refused outright.
@@ -60,7 +37,6 @@ export interface WebPagesConnection {
 
 export interface WebPagesDeps {
   /** Same sources the admin listener uses; the bridge owns the data. */
-  newPairing(ipOverride?: string): Promise<Record<string, unknown>>;
   bindings(): Record<string, unknown>;
   revoke(input: unknown): Promise<Record<string, unknown>>;
   hostInfo(): Record<string, unknown>;
@@ -69,78 +45,13 @@ export interface WebPagesDeps {
   log(level: "info" | "warn" | "error", message: string): void;
 }
 
-/** Link table for the pages when they are served from the Web server. */
-export function webLinks(): AdminPageLinks {
-  return {
-    pairPage: WEB_PAGES_PATH + "/pair",
-    bindingsPage: WEB_PAGES_PATH + "/bindings",
-    pairNewJson: WEB_PAGES_PATH + "/pair/new?format=json",
-    bindingsJson: WEB_PAGES_PATH + "/bindings?format=json",
-    revoke: WEB_PAGES_PATH + "/revoke",
-  };
-}
-
-/**
- * Route one request. Returns false when the pathname is not ours, so a caller
- * can treat the prefix as a shared namespace instead of a private one.
- */
 async function dispatch(deps: WebPagesDeps, request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
   const pathname = url.pathname;
   const html = wantsHtml(request, url);
 
   if ((request.method === "GET" || request.method === "HEAD") && (pathname === WEB_PAGES_PATH || pathname === WEB_PAGES_PATH + "/")) {
-    // The bare prefix is the entry point a link in the configuration page
-    // points at; landing on the QR page is the whole point of the feature.
-    response.writeHead(302, { location: WEB_PAGES_PATH + "/pair", "cache-control": "no-store" });
+    response.writeHead(302, { location: WEB_PAGES_PATH + "/bindings", "cache-control": "no-store" });
     response.end();
-    return;
-  }
-
-  const isPairNew = pathname === WEB_PAGES_PATH + "/pair" || pathname === WEB_PAGES_PATH + "/pair/new";
-  if ((request.method === "GET" || request.method === "POST") && isPairNew) {
-    const ip = url.searchParams.get("ip") || undefined;
-    let pairing: Record<string, unknown>;
-    try {
-      pairing = await deps.newPairing(ip);
-    } catch (error) {
-      if (error instanceof BridgeError && error.code === "account/not-initialized" && deps.accountStatus !== undefined) {
-        const status = deps.accountStatus();
-        const hostId = String(status.hostId ?? "");
-        if (!html) {
-          reply(response, 409, { error: error.message, code: error.code, hostId });
-          return;
-        }
-        replyHtml(response, 409, renderAccountSetupHtml({
-          hostId,
-          action: WEB_PAGES_PATH + "/account/initialize",
-          message: "这台电脑还没有本机账号。确认后才会签发配对码；旧授权不会被导入。",
-        }));
-        return;
-      }
-      throw error;
-    }
-    if (!html) {
-      reply(response, 200, pairing);
-      return;
-    }
-    const qr = (pairing.qr as Record<string, unknown> | undefined) ?? {};
-    const currentIp = ip || (qr.u ? new URL(String(qr.u)).hostname.replace(/^\[|\]$/g, "") : "");
-    replyHtml(
-      response,
-      200,
-      renderPairingHtml({
-        code: String(pairing.code || ""),
-        expiresAt: Number(pairing.expiresAt || 0),
-        pairingUri: String(pairing.pairingUri || ""),
-        wsUrl: String(qr.u || ""),
-        hostName: String(qr.hn || "我的电脑"),
-        hostId: String(qr.h || ""),
-        tlsFp: String(qr.fp || ""),
-        tailnetAddresses: Array.isArray(pairing.tailnetAddresses) ? (pairing.tailnetAddresses as string[]) : [],
-        currentIp,
-        links: webLinks(),
-      }),
-    );
     return;
   }
 
@@ -150,10 +61,7 @@ async function dispatch(deps: WebPagesDeps, request: IncomingMessage, response: 
       reply(response, 200, listing);
       return;
     }
-    // No token: the page authenticates with the session cookie, so the document
-    // carries nothing worth stealing. The link table is still required, because
-    // the page must link back to the QR screen.
-    replyHtml(response, 200, renderBindingsHtml({ ...projectBindings(listing), links: webLinks() }));
+    replyHtml(response, 200, renderBindingsHtml(projectBindings(listing), WEB_PAGES_PATH + "/revoke"));
     return;
   }
 

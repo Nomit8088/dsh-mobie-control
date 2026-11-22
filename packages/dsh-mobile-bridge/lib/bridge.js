@@ -6,10 +6,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, PROTOCOL_VERSION } from "@dsh-mobile/protocol";
+import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk } from "@dsh-mobile/protocol";
-import { encodePairingUri } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
 import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDATE } from "@dsh-mobile/protocol";
@@ -31,7 +30,6 @@ import { CAP_DEVICE_CONTROL_V2 } from "@dsh-mobile/protocol";
 import { FileService } from "./files.js";
 import { FilePreviewService } from "./file-preview.js";
 import { checkConnectionAuthorization } from "./auth.js";
-import { PairingManager } from "./pairing.js";
 import { PendingManager } from "./pending.js";
 import { OwnerEventClient } from "./owner-client.js";
 import { hostCreationErrorSessionId, SessionService } from "./sessions.js";
@@ -357,6 +355,8 @@ const PLATFORM_SESSION_METHODS = new Set([
     "session/send", "session/stop", "session/queue/update", "session/rename", "session/goal/get", "session/goal/update",
     "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder",
     "session/settings/get", "session/settings/update", "command/list", "skill/list",
+    "schedule/get", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run",
+    "plugin/interactions/list", "plugin/interactions/invoke", "plugin/interactions/cancel",
     "file/list", "file/stat", "file/read", "file/read/abort", "file/preview/stat", "file/preview/read", "file/preview/abort",
     "file/resource/stat", "file/resource/read", "file/resource/abort", "attachment/begin",
 ]);
@@ -367,6 +367,7 @@ const PLATFORM_SHARED_METHODS = new Set([
     ...PLATFORM_SESSION_METHODS, ...PLATFORM_COLLECTION_METHODS,
     "host/info", "control/catalog", "session/create", "session/fork", "session/operation/get", "session/unsubscribe",
     "notification/unsubscribe", "approval/respond", "question/respond", "attachment/chunk", "attachment/commit", "attachment/abort",
+    "schedule/catalog",
 ]);
 export class Bridge {
     sessionAttachments;
@@ -380,7 +381,6 @@ export class Bridge {
     config;
     dataDir;
     store;
-    pairing;
     sessions;
     /** Cold-title recovery for historical sessions without a cached projection. */
     titleSummaries;
@@ -398,7 +398,7 @@ export class Bridge {
     transport;
     platformPlane;
     admin;
-    /** Bearer token guarding every /admin/* route (docs/archive/design/security-v1-draft.md §17.2). */
+    /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     adminToken = "";
     adminTokenPath = "";
     adminTokenCreated = false;
@@ -460,17 +460,6 @@ export class Bridge {
         const port = this.config.port ?? 3780;
         const adminHost = this.config.adminHost ?? "127.0.0.1";
         const adminPort = this.config.adminPort ?? 3781;
-        const pairing = new PairingManager(store, {
-            hostId: this.hostId,
-            hostName: this.hostName,
-            hostIdentity: this.hostIdentity,
-            tlsFp: tls.spkiFingerprint,
-            dshVersion: this.hostDescriptor.dshVersion,
-            platform: process.platform,
-            bridgeVersion: BRIDGE_VERSION,
-            pairTtlMs: this.config.pairTtlMs,
-        });
-        this.pairing = pairing;
         let pending;
         /**
          * Bridge-owned manual session order (protocol §5.8.4). DSH's registry array
@@ -653,7 +642,7 @@ export class Bridge {
         // The channel is constructed here, inside start(), so a bad registration
         // (unsupported schema, a `register()` that throws) must not be allowed to
         // abort the rest of start(): that would leave the transport, the in-GUI
-        // pages and the pairing route unstarted while index.ts only logs one line.
+        // pages unregistered while index.ts only logs one line.
         // Degrading to "no device capability" keeps the bridge usable.
         this.deviceTools = undefined;
         const toolsCandidate = this.optionalService("tools");
@@ -763,10 +752,7 @@ export class Bridge {
             hostBootId: this.hostBootId,
             bindHost,
             port,
-            adminHost,
-            adminPort,
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
-            pairingHandler: (body, remoteIp) => this.handlePairClaim(body, remoteIp),
             ...(platformPlane === undefined
                 ? {}
                 : {
@@ -783,6 +769,8 @@ export class Bridge {
             // no verified provider, so `businessAvailable` is false and /mobile/v3 is
             // refused at the upgrade. Legacy /mobile/v2 is unaffected when unconfigured.
             isPlatformAvailable: () => platformPlane !== undefined && platformPlane.businessAvailable,
+            platformUnavailableReason: () => platformPlane?.businessAvailabilityDiagnostics().reason ?? "platform-plane-uninitialized",
+            onPlatformUnavailableUpgrade: () => { void platformPlane?.tryRecoverProvider().catch(() => undefined); },
         }, {
             onReady: (connection) => {
                 this.log("info", "phone authenticated: device=" +
@@ -856,7 +844,6 @@ export class Bridge {
         }
         const admin = new AdminServer({
             info: async () => this.adminInfo(),
-            newPairing: async (ipOverride) => this.adminNewPairing(ipOverride),
             accountStatus: () => this.adminAccountStatus(),
             initializeAccount: (input) => this.adminInitializeAccount(input),
             bindings: () => this.adminBindings(),
@@ -869,7 +856,7 @@ export class Bridge {
         // The admin listener must never be able to take the rest of the bridge down
         // with it. It binds a configurable port, and a second DSH instance (or a
         // leftover probe) on that port would otherwise throw EADDRINUSE here and
-        // abort start() — which is exactly how the in-GUI pages and the pairing QR
+        // abort start() — which is exactly how the in-GUI pages
         // used to become unreachable without a single visible error.
         try {
             await admin.start(adminHost, adminPort);
@@ -896,28 +883,12 @@ export class Bridge {
         // primary way in, and it does not depend on the loopback listener binding.
         this.registerGuiPages();
         this.maintenanceTimer = setInterval(() => {
-            void this.pairing?.maintain();
             this.sessions?.maintainInternalWatches();
             this.attachments?.maintain();
         }, 30_000);
         this.maintenanceTimer.unref?.();
         this.startOwnerWithRetry();
         this.log("info", "tailnet bridge ready: " + (this.wsUrl || "(no business endpoint)") + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
-        try {
-            const pairingInfo = await this.issuePairing();
-            this.log("info", "pairing code issued (not logged; open " + WEB_PAGES_PATH + "/pair in the DSH Web UI or GET /admin/pair/new on the admin port), expires " + new Date(pairingInfo.expiresAt).toISOString());
-        }
-        catch (error) {
-            if (error instanceof BridgeError && error.code === "account/not-initialized") {
-                this.log("info", "pairing stays closed until this instance owner is initialized from the local management page");
-            }
-            else if (error instanceof BridgeError && error.code === "authority/unavailable") {
-                this.log("warn", "pairing disabled: " + error.message);
-            }
-            else {
-                throw error;
-            }
-        }
     }
     async initializeStore() {
         await mkdir(this.dataDir, { recursive: true });
@@ -971,58 +942,26 @@ export class Bridge {
             this.log("warn", "owner $events client first connect failed: " + (error instanceof Error ? error.message : String(error)) + "; the client keeps retrying in the background");
         });
     }
-    async issuePairing(ipOverride) {
-        if (this.pairing === undefined)
-            throw new BridgeError("internal/bridge-error", "pairing manager not ready");
-        const wsUrl = this.wsUrl;
-        // In platform mode with no verified provider there is no acceptable business
-        // endpoint (transport advertises an empty wsUrl). Refuse to mint a pairing
-        // code/QR pointing at nothing rather than publish a dead legacy URL.
-        if (wsUrl === "") {
-            throw new BridgeError("authority/unavailable", "platform business endpoint unavailable: no verified provider");
+    async bindProviderOnce() {
+        if (this.config.platformProviderEnabled !== true || !this.hostIdentity)
+            return undefined;
+        if (!this.config.platformHistoryRoot) {
+            this.log("warn", "platform provider identity unavailable: platformHistoryRoot is not configured");
+            return undefined;
         }
-        if (ipOverride && ipOverride !== new URL(wsUrl).hostname.replace(/^\[|\]$/g, "")) {
-            throw new BridgeError("protocol/args-invalid", "pairing address must match the active tailnet listener");
+        try {
+            return await bindPlatformProvider({
+                root: this.config.platformHistoryRoot,
+                reader: this.ctx,
+                publicKey: this.hostIdentity.publicKey,
+                hostId: this.hostId,
+                bootId: this.hostBootId,
+            });
         }
-        const issued = await this.pairing.issue();
-        const uri = encodePairingUri({
-            v: PROTOCOL_VERSION,
-            u: wsUrl,
-            h: this.hostId,
-            hn: this.hostName,
-            hk: b64urlEncode(this.hostIdentity?.publicKey ?? new Uint8Array(32)),
-            fp: this.store?.current.tls.spkiFingerprint ?? "",
-            c: issued.code,
-            exp: issued.expiresAt,
-        });
-        return { code: issued.code, expiresAt: issued.expiresAt, pairingUri: uri, wsUrl };
-    }
-    async handlePairClaim(body, remoteIp) {
-        const input = asObject(body);
-        if (input.v !== PROTOCOL_VERSION)
-            throw new BridgeError("protocol/version-unsupported");
-        const device = asObject(input.device);
-        const proof = asObject(input.claimProof);
-        const claim = {
-            code: requireString(input, "code"),
-            device: {
-                deviceId: requireString(device, "deviceId"),
-                pubKey: requireString(device, "pubKey"),
-                ...(optionalString(device, "platform") === undefined ? {} : { platform: optionalString(device, "platform") }),
-                ...(optionalString(device, "appVersion") === undefined ? {} : { appVersion: optionalString(device, "appVersion") }),
-            },
-            claimProof: { alg: requireString(proof, "alg"), sig: requireString(proof, "sig") },
-        };
-        if (this.pairing === undefined)
-            throw new BridgeError("internal/bridge-error", "pairing manager not ready");
-        const result = await this.pairing.claim(claim, remoteIp);
-        return {
-            host: result.host,
-            binding: result.binding,
-            certificate: result.certificate,
-            endpoints: { wss: this.wsUrl },
-            ...(result.duplicate ? { duplicate: true } : {}),
-        };
+        catch (error) {
+            this.log("warn", "platform provider identity unavailable: " + (error instanceof Error ? error.message : String(error)));
+            return undefined;
+        }
     }
     /**
      * Build and start the platform plane when a trusted public HTTPS origin is
@@ -1041,9 +980,7 @@ export class Bridge {
             throw new Error("bridge platformOrigin requires a public HTTPS DNS origin");
         let provider;
         if (this.config.platformProviderEnabled === true) {
-            try {
-                if (!this.config.platformHistoryRoot)
-                    throw new Error("provider: expected history root required");
+            if (this.config.platformHistoryRoot) {
                 // The provider row can be mounted by a later patch layer than this bridge
                 // row, so its service may not exist at bridge start. Wait briefly for it
                 // rather than permanently disabling the whole business plane.
@@ -1051,13 +988,8 @@ export class Bridge {
                 while (this.ctx.get(serviceName) === undefined && Date.now() < deadline) {
                     await new Promise((resolve) => setTimeout(resolve, 25));
                 }
-                provider = await bindPlatformProvider({ root: this.config.platformHistoryRoot,
-                    reader: this.ctx, publicKey: this.hostIdentity.publicKey,
-                    hostId: this.hostId, bootId: this.hostBootId });
             }
-            catch {
-                this.log("warn", "platform provider identity unavailable");
-            }
+            provider = await this.bindProviderOnce();
         }
         const plane = new PlatformPlane({
             hostId: this.hostId,
@@ -1068,7 +1000,9 @@ export class Bridge {
             dataDir: this.dataDir,
             dshVersion: this.hostDescriptor.dshVersion,
             bridgeVersion: BRIDGE_VERSION,
+            log: (level, message) => this.log(level, message),
             ...(provider ? { provider } : {}),
+            ...(this.config.platformProviderEnabled === true ? { rebindProvider: () => this.bindProviderOnce() } : {}),
             ...this.platformTest,
             onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
         });
@@ -1079,7 +1013,37 @@ export class Bridge {
             this.log("warn", "platform plane start failed: " + (error instanceof Error ? error.message : String(error)));
         }
         if (this.config.platformControlEnabled !== false) {
-            plane.startControlLoop();
+            let startLoopImmediate = true;
+            if (plane.available) {
+                let initialPollTimer;
+                const initialPoll = plane.pollOnce(0);
+                try {
+                    await Promise.race([
+                        initialPoll,
+                        new Promise((_, reject) => {
+                            initialPollTimer = setTimeout(() => reject(new Error("initial control poll timed out")), 2_000);
+                            initialPollTimer.unref?.();
+                        }),
+                    ]);
+                }
+                catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    this.log("warn", "initial platform control poll deferred: " + message);
+                    if (message === "initial control poll timed out") {
+                        startLoopImmediate = false;
+                        void initialPoll.catch(() => undefined).finally(() => {
+                            if (!this.stopped)
+                                plane.startControlLoop();
+                        });
+                    }
+                }
+                finally {
+                    if (initialPollTimer !== undefined)
+                        clearTimeout(initialPollTimer);
+                }
+            }
+            if (startLoopImmediate)
+                plane.startControlLoop();
             // Bounded keyset + trusted-time refresh so long-running planes do not rely on
             // a single boot-time bootstrap. Each refresh is independently fail-closed
             // (updateKeyset halts trust on a bad rotation; time falls back to untrusted).
@@ -1645,7 +1609,8 @@ export class Bridge {
     platformCapabilities(shared) {
         const base = this.capabilities();
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
-            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, "attachment"].includes(cap)) : base;
+            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, "attachment",
+            ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
         return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...allowed])]
             .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
     }
@@ -2127,6 +2092,7 @@ export class Bridge {
             owner: this.owner?.diagnostics() ?? null,
             pending: this.pending?.debugState() ?? null,
             subscriptions: this.sessions?.activeSubscriptionIds() ?? [],
+            platform: this.platformPlane?.businessAvailabilityDiagnostics() ?? null,
         };
     }
     adminInfo() {
@@ -2152,25 +2118,6 @@ export class Bridge {
     async adminInitializeAccount(input) {
         const owner = await this.accountAuthority().initialize(input);
         return { initialized: true, owner };
-    }
-    async adminNewPairing(ipOverride) {
-        const issued = await this.issuePairing(ipOverride);
-        return {
-            code: issued.code,
-            expiresAt: issued.expiresAt,
-            pairingUri: issued.pairingUri,
-            tailnetAddresses: [new URL(this.wsUrl).hostname.replace(/^\[|\]$/g, "")],
-            qr: {
-                v: PROTOCOL_VERSION,
-                u: issued.wsUrl,
-                h: this.hostId,
-                hn: this.hostName,
-                hk: b64urlEncode(this.hostIdentity?.publicKey ?? new Uint8Array(32)),
-                fp: this.store?.current.tls.spkiFingerprint ?? "",
-                c: issued.code,
-                exp: issued.expiresAt,
-            },
-        };
     }
     adminBindings() {
         const data = this.store?.current;
@@ -2310,7 +2257,7 @@ export class Bridge {
         }
     }
     /**
-     * Serve the pairing and device pages from the DSH Web server, so the GUI has
+     * Serve the legacy device bindings pages from the DSH Web server, so the GUI has
      * an entry point a user can actually click (see web-pages.ts for why). Both
      * halves are optional: without a route registry or the browser-session guard
      * the plugin keeps working through the loopback admin listener alone.
@@ -2346,7 +2293,6 @@ export class Bridge {
                 // header, so it is the only honest source for the cookie's Secure flag.
                 secure: base.startsWith("https:"),
                 deps: {
-                    newPairing: (ipOverride) => this.adminNewPairing(ipOverride),
                     accountStatus: () => this.adminAccountStatus(),
                     initializeAccount: (input) => this.adminInitializeAccount(input),
                     bindings: () => this.adminBindings(),
@@ -2356,8 +2302,8 @@ export class Bridge {
                 },
             });
             this.shutdownDisposers.push(dispose);
-            const url = base + WEB_PAGES_PATH + "/pair";
-            this.announce("pairing QR in the DSH Web UI: " + url);
+            const url = base + WEB_PAGES_PATH + "/bindings";
+            this.announce("mobile-bridge bindings in the DSH Web UI: " + url);
         }
         catch (error) {
             // A duplicate route means another bridge instance already claimed the

@@ -3,7 +3,7 @@
  * coordinates `{sessionId, seq, index}` against the session's durable log and
  * serves bounded byte windows through the Host `fs` service.
  *
- * Design constraints (docs/archive/research/file-preview-host.md):
+ * Design constraints (docs/shared/protocol.md §5.11):
  *  - State-free: the host keeps no download sessions; reconnects resume by
  *    re-sending `(offset, length)`. `file/read/abort` is therefore a
  *    cooperative no-op that only aborts reads still in flight.

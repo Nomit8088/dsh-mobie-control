@@ -151,8 +151,7 @@ function fixture() {
     store: { current: { devices: {}, bindings: {} } },
     hostIdentity, hostId: HOST_ID, hostName: "test", platform: "win32",
     dshVersion: "test", bridgeVersion: "test", tls: {}, caps: ["account/context/v2", "platform/lease/v1", "session/access/v1"],
-    hostBootId: "boot", bindHost: "127.0.0.1", port: 0, adminHost: "127.0.0.1", adminPort: 0,
-    pairingHandler: async () => {},
+    hostBootId: "boot", bindHost: "127.0.0.1", port: 0,
     platformRequired: true,
     isPlatformAvailable: () => true,
     platformTransport: { origin: ORIGIN, createSession, admission },
@@ -283,7 +282,7 @@ test("production default (no verified provider) leaves the v3 handshake unavaila
     hostIdentity: { publicKey: f.host.raw, privateKey: Buffer.from(f.host.pair.privateKey.export({ format: "der", type: "pkcs8" })) },
     hostId: HOST_ID, hostName: "test", platform: "win32", dshVersion: "test", bridgeVersion: "test", tls: {},
     caps: ["account/context/v2", "platform/lease/v1", "session/access/v1"], hostBootId: "boot",
-    bindHost: "127.0.0.1", port: 0, adminHost: "127.0.0.1", adminPort: 0, pairingHandler: async () => {},
+    bindHost: "127.0.0.1", port: 0,
     platformRequired: true, isPlatformAvailable: () => false,
     platformTransport: { origin: ORIGIN, createSession, admission },
   }, { onReady() {}, onRequest() {}, onClose() {} }, () => Date.now());

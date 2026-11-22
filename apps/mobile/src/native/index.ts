@@ -5,7 +5,7 @@
  * The rest of the app depends only on the read-only contracts
  * (`apps/mobile/src/contracts/{transport,crypto}.ts`), so this file is the single place that
  * knows about the native bridge. Security requirements (docs/shared/protocol.md §2.1, §3.1,
- * §3.3.4; docs/archive/design/security-v1-draft.md §5.1, §11) are enforced in native code:
+ * §3.3.4; docs/shared/security.md) are enforced in native code:
  *  - TLS peer SPKI pin mismatch aborts before any frame/identity byte is written;
  *  - the Ed25519 private key never crosses into JS; only signatures/public keys do.
  */
@@ -325,6 +325,9 @@ export function createNativeTailnet(): TailnetRuntime {
   return {
     status: () => nativeModule.tailnetStatus(),
     start: () => nativeModule.tailnetStart(),
+    restart: () => nativeModule.tailnetRestart
+      ? nativeModule.tailnetRestart()
+      : nativeModule.tailnetStop().then(() => nativeModule.tailnetStart()),
     startWithAuthKey: (authKey, hostname) => nativeModule.tailnetStartWithAuthKey(authKey, hostname),
     stop: () => nativeModule.tailnetStop(),
   };
@@ -337,43 +340,18 @@ export function createNativeTailnet(): TailnetRuntime {
 /**
  * Android `ApkUpdateBridge`.
  *
- * Trust split, deliberately:
- *  - this layer transports bytes (small manifest JSON over the pinned request path,
- *    the big APK streamed natively to disk) and reports facts;
- *  - the DECISION (verify signature, compare versionCode) stays in the pure app
- *    layer, so it is unit-testable and cannot be bypassed by native code.
+ * Native transport fetches the public Gateway manifest and streams the APK to disk.
+ * The App verifies the manifest and compares it with the installed build.
  */
-export function createNativeUpdateBridge(): ApkUpdateBridge {
+export function createNativeUpdateBridge(origin: string): ApkUpdateBridge {
   const nativeModule = getNativeModule();
 
   return {
-    async getBuildInfo() {
-      const info = await nativeModule.getAppBuildInfo();
-      return {
-        packageName: info.packageName,
-        versionCode: info.versionCode,
-        versionName: info.versionName,
-      };
-    },
+    getBuildInfo: () => nativeModule.getAppBuildInfo(),
 
-    async requestManifest(url: string, expectedSpkiB64: string) {
-      try {
-        const response = await nativeModule.request(url, expectedSpkiB64, "GET", { accept: "application/json" }, null, nextRequestId++);
-        const result: PinnedHttpResponse = {
-          status: response.status,
-          text: response.text,
-          tls: {
-            protocol: response.tls.protocol,
-            cipher: response.tls.cipher,
-            peerSpkiB64: response.tls.peerSpkiB64,
-          },
-        };
-        const json = tryParseJson(response.text);
-        if (json !== undefined) result.json = json;
-        return result;
-      } catch (error) {
-        throw toTransportError(error, expectedSpkiB64);
-      }
+    async requestManifest() {
+      const { status, body } = await nativeModule.requestUpdateManifest();
+      return { status, json: status === 200 ? tryParseJson(body) : undefined };
     },
 
     async downloadApk(input) {
@@ -382,11 +360,9 @@ export function createNativeUpdateBridge(): ApkUpdateBridge {
         await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS).catch(() => undefined);
       }
       const value = await nativeModule.downloadUpdateApk(
-        input.url,
-        input.expectedSpkiB64,
+        input.fileUrl,
         input.expectedSha256,
         input.expectedSizeBytes,
-        input.fileName,
       );
       return { path: value.path, sizeBytes: value.sizeBytes, sha256: value.sha256 };
     },
@@ -396,7 +372,9 @@ export function createNativeUpdateBridge(): ApkUpdateBridge {
     },
 
     subscribeDownloadState(listener) {
-      const subscription = nativeModule.addListener("onUpdateDownloadEvent", listener);
+      const subscription = nativeModule.addListener("onUpdateDownloadEvent", (snapshot) => {
+        if (snapshot.origin === origin) listener(snapshot);
+      });
       return () => subscription.remove();
     },
 
@@ -423,7 +401,7 @@ export function createNativeUpdateVerifier(): UpdateVerifier {
 
 /**
  * Android `DeviceCrypto`: Ed25519 identity whose private key is sealed inside Android
- * Keystore-backed native storage; signing happens in Kotlin (docs/archive/design/security-v1-draft.md §5.1/§11).
+ * Keystore-backed native storage; signing happens in Kotlin (docs/shared/security.md).
  */
 export function createNativeCrypto(): DeviceCrypto {
   const nativeModule = getNativeModule();

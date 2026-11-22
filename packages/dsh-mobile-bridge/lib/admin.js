@@ -1,8 +1,7 @@
 /**
- * Loopback-only admin surface for the desktop side of P1/P2: show the pairing
- * QR payload, list bindings, and revoke them.
+ * Loopback-only admin surface for listing and revoking local device bindings.
  *
- * Two independent gates, in this order (docs/archive/design/security-v1-draft.md §17.2):
+ * Two independent gates, in this order (docs/shared/security.md):
  *   1. loopback-only peer check — a non-loopback peer is 403 before any token
  *      comparison, so the token is never even looked at from the LAN;
  *   2. admin token — `Authorization: Bearer <token>` or `?token=<token>`.
@@ -13,8 +12,7 @@
  */
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { BridgeError } from "@dsh-mobile/protocol";
-import { renderAccountSetupHtml, renderBindingsHtml, renderPairingHtml, renderUnauthorizedHtml, loopbackLinks } from "./admin-html.js";
+import { renderBindingsHtml, renderUnauthorizedHtml } from "./admin-html.js";
 import { assertRevokeConfirmation, projectBindings, readBody, reply, replyHtml, wantsHtml } from "./admin-shared.js";
 export function isLoopback(address) {
     if (address === undefined)
@@ -115,62 +113,17 @@ export class AdminServer {
                 reply(response, 200, await this.deps.initializeAccount(await readBody(request)));
                 return;
             }
-            const isPairNew = url.pathname === "/admin/pair/new" || url.pathname === "/admin/pair" || url.pathname === "/admin" || url.pathname === "/";
-            if ((request.method === "GET" || request.method === "POST") && isPairNew) {
-                const ip = url.searchParams.get("ip") || undefined;
-                let pairing;
-                try {
-                    pairing = await this.deps.newPairing(ip);
-                }
-                catch (error) {
-                    if (error instanceof BridgeError && error.code === "account/not-initialized" && this.deps.accountStatus !== undefined) {
-                        const status = this.deps.accountStatus();
-                        const hostId = String(status.hostId ?? "");
-                        if (html) {
-                            const token = encodeURIComponent(this.deps.token());
-                            replyHtml(response, 409, renderAccountSetupHtml({
-                                hostId,
-                                action: "/admin/account/initialize?token=" + token,
-                                message: "这台电脑还没有本机账号。确认后才会签发配对码；旧授权不会被导入。",
-                            }));
-                            return;
-                        }
-                        reply(response, 409, { error: error.message, code: error.code, hostId });
-                        return;
-                    }
-                    throw error;
-                }
-                if (html) {
-                    const qr = pairing.qr ?? {};
-                    const token = this.deps.token();
-                    const pageData = {
-                        code: String(pairing.code || ""),
-                        expiresAt: Number(pairing.expiresAt || 0),
-                        pairingUri: String(pairing.pairingUri || ""),
-                        wsUrl: String(qr.u || ""),
-                        hostName: String(qr.hn || "我的电脑"),
-                        hostId: String(qr.h || ""),
-                        tlsFp: String(qr.fp || ""),
-                        tailnetAddresses: Array.isArray(pairing.tailnetAddresses) ? pairing.tailnetAddresses : [],
-                        currentIp: ip || (qr.u ? new URL(String(qr.u)).hostname.replace(/^\[|\]$/g, "") : ""),
-                        adminToken: token,
-                        links: loopbackLinks(token),
-                    };
-                    replyHtml(response, 200, renderPairingHtml(pageData));
-                    return;
-                }
-                reply(response, 200, pairing);
-                return;
-            }
             if (request.method === "GET" && url.pathname === "/admin/debug") {
                 reply(response, 200, this.deps.debug());
                 return;
             }
-            if (request.method === "GET" && url.pathname === "/admin/bindings") {
+            const isBindings = url.pathname === "/admin/bindings";
+            const isBrowserEntry = html && (url.pathname === "/admin" || url.pathname === "/");
+            if ((request.method === "GET" && isBindings) || ((request.method === "GET" || request.method === "HEAD") && isBrowserEntry)) {
                 const listing = this.deps.bindings();
                 if (html) {
                     const token = this.deps.token();
-                    replyHtml(response, 200, renderBindingsHtml(projectBindings(listing, token)));
+                    replyHtml(response, 200, renderBindingsHtml(projectBindings(listing, token), "/admin/revoke"));
                     return;
                 }
                 reply(response, 200, listing);

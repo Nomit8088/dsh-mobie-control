@@ -7,8 +7,6 @@
  * pure and testable, while build info, persistent background transfer and installer
  * interaction remain platform code.
  */
-import type { PinnedHttpResponse } from "./transport.ts";
-
 /** Installed build identity, read from Android's PackageManager. */
 export interface AppBuildInfo {
   packageName: string;
@@ -26,11 +24,9 @@ export interface DownloadedApk {
 }
 
 export interface ApkDownloadInput {
-  url: string;
-  expectedSpkiB64: string;
+  fileUrl: string;
   expectedSha256: string;
   expectedSizeBytes: number;
-  fileName: string;
 }
 
 /** Retained by Android so a resumed/recreated JS runtime can recover the task. */
@@ -52,10 +48,8 @@ export interface ApkDownloadState extends ApkDownloadInput {
 export interface ApkUpdateBridge {
   /** Read the installed build's identity. */
   getBuildInfo(): Promise<AppBuildInfo>;
-  /**
-   * Fetch the manifest through the independent pinned APK delivery channel.
-   */
-  requestManifest(url: string, expectedSpkiB64: string): Promise<PinnedHttpResponse>;
+  /** Fetch the public manifest from the configured Gateway. */
+  requestManifest(): Promise<{ status: number; json?: unknown }>;
   /**
    * Stream the APK to app cache and verify it against the manifest's sha256/size.
    * Must reject rather than return an unverified file.

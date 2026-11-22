@@ -349,7 +349,7 @@ class ChatReducerImpl implements ChatReducer {
       ...this.state,
       projections: { ...projections },
       projectionAsOfSeq: asOfSeq,
-      metrics: normalizeSessionMetrics(projections),
+      metrics: normalizeSessionMetrics(value),
       // The queue is derived, never accumulated: every accepted projection block
       // REPLACES it. A transition to `unknown` (the host detached the agent, so
       // the inbox left the projection set) therefore clears the rows instead of
@@ -427,7 +427,7 @@ class ChatReducerImpl implements ChatReducer {
       lastError: undefined,
       projectionAsOfSeq: sessionProjectionAsOfSeq(record.projections),
       projections: projections === undefined ? undefined : { ...projections },
-      metrics: normalizeSessionMetrics(projections),
+      metrics: normalizeSessionMetrics(record.projections),
       // A fresh snapshot is a new baseline: the queue is re-derived from ITS
       // projections, never carried over from the pre-resync window.
       queue: parseInboxProjection(projections?.inbox),
@@ -756,12 +756,18 @@ class ChatReducerImpl implements ChatReducer {
         this.handleToolResult(event, seq);
         return;
       case "turn/start": {
+        if (seq > (this.state.turnBoundary?.seq ?? -1)) {
+          this.state = { ...this.state, turnBoundary: { seq, running: true } };
+        }
         const coords = extractTurnCoordinates(event.data);
         this.currentTurn = coords.turn ?? this.currentTurn;
         this.currentStep = null;
         return;
       }
       case "turn/end": {
+        if (seq > (this.state.turnBoundary?.seq ?? -1)) {
+          this.state = { ...this.state, turnBoundary: { seq, running: false } };
+        }
         this.handleTurnEnd(event, seq, time);
         return;
       }

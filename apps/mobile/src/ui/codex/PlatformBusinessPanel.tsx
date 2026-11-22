@@ -1,11 +1,12 @@
-import { CAP_WORKSPACE_LIST } from "@dsh-mobile/protocol";
+import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem, type ScheduleStatus } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Keyboard, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
+import { AppState, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
 import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessState, type PlatformBusinessStore } from "../../store/platform-business.ts";
-import { ActionButton, Hint, Pill, SectionHeader, text } from "./Primitives.tsx";
+import { ActionButton, Badge, Hint, ListRow, Pill, SectionHeader, text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
-import { ChevronDownIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
+import { recentTurnLabels } from "./home-sessions.ts";
+import { ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
 export function PlatformBusinessPanel({ business, visible, renderHeader, onDraftOwnerChange }: {
@@ -16,9 +17,12 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
 }) {
   const state = useSyncExternalStore(business.subscribe, business.getSnapshot);
   const colors = useCodexColors();
+  const { width, fontScale } = useWindowDimensions();
+  const compactWorkspace = width - 2 * metrics.space.lg < 368 * fontScale;
   const owner = useRef(state.active).current;
   const current = () => owner !== null && business.getSnapshot().active === owner;
-  const inFlight = useRef(false);
+  const inFlight = useRef<Promise<void> | null>(null);
+  const rowRefresh = useRef<Promise<void> | null>(null);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState("");
@@ -29,20 +33,31 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
   const [found, setFound] = useState<{ query: string; ids: string[]; nextCursor?: string } | null>(null);
   const [menuId, setMenuId] = useState<string | null>(null);
   const [rename, setRename] = useState("");
+  const [recentClock, setRecentClock] = useState(Date.now);
   const searchField = useRef<React.ComponentRef<typeof TextInput>>(null);
   const initialized = useRef(false);
+  const wasVisible = useRef(visible);
+  const homeVisible = useRef(visible);
+  homeVisible.current = visible;
 
   function run(action: () => Promise<string | void>, fallback = "暂时无法读取会话数据") {
     if (inFlight.current || !current()) return;
-    inFlight.current = true;
     setBusy(true);
     setNotice("");
-    void action().then(result => {
-      if (result && current()) setNotice(result);
-    }).catch((error: unknown) => {
-      if (current()) setNotice(failureLabel(error, fallback));
-    }).finally(() => {
-      inFlight.current = false;
+    inFlight.current = (async () => {
+      try {
+        if (rowRefresh.current) {
+          await rowRefresh.current;
+          if (!homeVisible.current || AppState.currentState !== "active") return;
+        }
+        if (!current()) return;
+        const result = await action();
+        if (result && current()) setNotice(result);
+      } catch (error) {
+        if (current()) setNotice(failureLabel(error, fallback));
+      }
+    })().finally(() => {
+      inFlight.current = null;
       if (current()) setBusy(false);
     });
   }
@@ -64,16 +79,66 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
     run(refresh);
   }, [business]);
 
+  useEffect(() => {
+    const returnedHome = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if (!visible || owner === null) return;
+    let disposed = false;
+
+    async function refreshRows() {
+      while (inFlight.current && !disposed) await inFlight.current;
+      if (disposed || rowRefresh.current || AppState.currentState !== "active") return;
+      const snapshot = business.getSnapshot();
+      if (snapshot.active !== owner || snapshot.sessionId !== null || !snapshot.caps.includes("session/list")) return;
+      rowRefresh.current = business.listSessions().catch(() => {
+        // Preserve the displayed rows. Pull-to-refresh can report connection errors.
+      }).finally(() => { rowRefresh.current = null; });
+    }
+
+    if (returnedHome) void refreshRows();
+    const appState = AppState.addEventListener("change", phase => {
+      if (phase !== "active") return;
+      setRecentClock(Date.now());
+      void refreshRows();
+    });
+    return () => { disposed = true; appState.remove(); };
+  }, [business, owner, visible]);
+
   const { caps } = state;
   const canOpen = caps.includes("session/history") || caps.includes("session/subscribe");
   const canDraft = canOpen && caps.includes("session/list") && caps.includes("session/send");
   const canCreate = state.canCreate && (!caps.includes(CAP_WORKSPACE_LIST) || state.workspaces !== null);
   const sessionById = new Map(state.sessions?.map(row => [row.sessionId, row]));
+  const workspaceSessions = visiblePlatformSessions(state);
   const rows = found ? found.ids.flatMap(id => {
     const session = sessionById.get(id);
     return session ? [session] : [];
-  }) : visiblePlatformSessions(state);
+  }) : workspaceSessions;
   const workspace = state.workspaces?.find(row => row.workspaceId === state.workspaceId);
+  const workspaceTitle = workspace ? workspace.title || workspace.workspaceId : "全部工作区";
+  const workspaceCount = state.workspaces === null ? "" : [
+    `${state.workspaces.length} 个工作区`,
+    workspaceSessions === null ? "" : `${workspaceSessions.length} 个会话`,
+  ].filter(Boolean).join(" · ");
+  const workspaceById = new Map(state.workspaces?.map(row => [row.workspaceId, row]));
+  const pendingLabelsBySession = new Map<string, Set<string>>();
+  for (const item of state.pending) {
+    const labels = pendingLabelsBySession.get(item.sessionId) ?? new Set<string>();
+    labels.add(pendingLabel(item));
+    pendingLabelsBySession.set(item.sessionId, labels);
+  }
+  const recentSessionIds = new Set(search ? undefined : rows?.filter(row => !row.running && !pendingLabelsBySession.has(row.sessionId))
+    .map(row => row.sessionId));
+  const { labels: recentLabels, expiresAt: recentLabelsExpireAt } = recentTurnLabels(state.recentTurns, recentSessionIds, recentClock);
+  useEffect(() => {
+    if (visible) setRecentClock(Date.now());
+  }, [state.recentTurns, visible]);
+  useEffect(() => {
+    if (!visible || recentLabelsExpireAt === undefined) return;
+    const timer = setTimeout(() => setRecentClock(Date.now()), Math.max(1, recentLabelsExpireAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [recentClock, recentLabelsExpireAt, visible]);
+
   const selectedRow = menuId === null ? undefined : sessionById.get(menuId);
   const muted = text(metrics.font.small, { color: colors.textSecondary });
   const field = [text(metrics.font.body, { color: colors.text }), {
@@ -120,6 +185,17 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
     }, "未能确认创建结果。请先刷新会话，核对是否已经创建。");
   }
 
+  function openSession(open: () => Promise<void>, fallback: string) {
+    Keyboard.dismiss();
+    run(async () => {
+      try { await open(); }
+      catch (error) {
+        // The chat screen displays a history error once its selection is open.
+        if (business.getSnapshot().sessionId === null) throw error;
+      }
+    }, fallback);
+  }
+
   function manage(row: PlatformBusinessSession) {
     Keyboard.dismiss();
     setMenuId(row.sessionId);
@@ -140,6 +216,19 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
       if (search) searchField.current?.focus();
       else setSearch(true);
     } : undefined)}
+    {state.workspaces && <Pressable accessibilityRole="button" accessibilityLabel={`选择工作区，${workspaceTitle}，${workspaceCount}`}
+      accessibilityState={{ disabled: busy }} disabled={busy} onPress={() => { Keyboard.dismiss(); setSheet("workspaces"); }}
+      style={({ pressed }) => [styles.workspacePicker, { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle }]}>
+      <WorkspaceIcon color={colors.textSecondary} />
+      <View style={[styles.workspaceLabels, compactWorkspace && styles.workspaceLabelsCompact]}>
+        <View style={styles.workspaceName}>
+          <Text style={muted}>工作区</Text>
+          <Text numberOfLines={1} style={text(metrics.font.body, { flexShrink: 1, color: colors.text, weight: "600" })}>{workspaceTitle}</Text>
+        </View>
+        <Text style={muted}>{workspaceCount}</Text>
+      </View>
+      <ChevronRightIcon color={colors.textSecondary} />
+    </Pressable>}
     {search && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, padding: metrics.space.lg }}>
       <TextInput ref={searchField} autoFocus accessibilityLabel="搜索会话" placeholder="搜索会话" placeholderTextColor={colors.textTertiary}
         editable={!busy} maxLength={200} returnKeyType="search" value={query} onChangeText={setQuery}
@@ -152,47 +241,54 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
         setFound(null);
       }}><CloseIcon color={colors.text} /></IconAction>
     </View>}
-    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.sm }}>
-      {state.workspaces && <Pill accessibilityLabel={`选择工作区，当前${workspace?.title || "全部工作区"}`} onPress={() => { if (!busy) setSheet("workspaces"); }} style={{ flexShrink: 1, minHeight: 44 }}>
-        <Text numberOfLines={1} style={[muted, { flexShrink: 1 }]}>{workspace ? workspace.title || workspace.workspaceId : "全部工作区"}</Text>
-        <ChevronDownIcon color={colors.textSecondary} />
-      </Pill>}
-      <View style={{ flex: 1 }} />
-      {caps.includes("schedule/read") && <Pill onPress={() => {
-        setSheet("schedules");
-        run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
-      }} accessibilityLabel="查看定时计划" style={{ minHeight: 44 }}><Text style={muted}>定时计划</Text></Pill>}
-      <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon color={colors.textSecondary} /></IconAction>
-    </View>
     {state.accessLost && <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.warn, paddingHorizontal: metrics.space.xl }]}>此会话的访问权限已失效</Text>}
     {(notice || (busy && !refreshing)) && sheet === null ? <Text accessibilityLiveRegion="polite" style={[muted, { paddingHorizontal: metrics.space.xl }]}>{notice || "操作提交中…"}</Text> : null}
     <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: metrics.space.xxl }}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />}>
+      {!search && state.pending.length > 0 && <>
+        <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />
+        {state.pending.map(item => {
+          const session = sessionById.get(item.sessionId);
+          const workspaceId = session?.workspaceId ?? item.workspaceId;
+          return <PendingHomeRow key={`${item.kind}:${item.pendingId}`} item={item}
+            sessionTitle={session?.title || item.sessionId} workspaceTitle={workspaceId ? workspaceById.get(workspaceId)?.title : undefined}
+            onPress={busy || !canOpen ? undefined : () => openSession(() => business.openPending(item), "暂时无法打开待处理事项")} />;
+        })}
+      </>}
       <SectionHeader title={found ? `搜索结果 · ${rows?.length ?? 0}` : rows ? `会话 · ${rows.length}` : "会话"}
-        trailing={canCreate ? <Pill onPress={() => { if (!busy) createSession(); }} accessibilityLabel="新建会话" style={{ minHeight: 44 }}>
-          <PlusIcon size={16} color={colors.text} /><Text style={text(metrics.font.small, { color: colors.text, weight: "600" })}>新建</Text>
-        </Pill> : undefined} />
+        trailing={<View style={styles.sessionActions}>
+          {!search && caps.includes("schedule/read") && <Pressable accessibilityLabel="查看定时计划" accessibilityRole="button"
+            accessibilityState={{ disabled: busy }} disabled={busy} onPress={() => {
+              setSheet("schedules");
+              run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
+            }} style={({ pressed }) => [styles.scheduleEntry, { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : "transparent",
+              opacity: busy ? 0.45 : 1 }]}>
+            <ScheduleIcon color={colors.textSecondary} /><Text style={muted}>定时计划</Text>
+          </Pressable>}
+          <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon color={colors.textSecondary} /></IconAction>
+          {canCreate && <Pill onPress={() => { if (!busy) createSession(); }} accessibilityLabel="新建会话" style={{ minHeight: 44 }}>
+            <PlusIcon size={16} color={colors.text} /><Text style={text(metrics.font.small, { color: colors.text, weight: "600" })}>新建</Text>
+          </Pill>}
+        </View>} />
       {rows === null ? <Hint style={{ padding: metrics.space.xl }}>{refreshing ? "正在读取会话…" : "暂无可显示的会话"}</Hint> : null}
       {rows?.length === 0 && <Hint style={{ padding: metrics.space.xl }}>{found ? "没有匹配的会话" : "这个工作区还没有可见会话"}</Hint>}
       {rows?.map(row => {
         const title = row.title || row.sessionId;
-        const workspaceLabel = state.workspaces?.find(item => item.workspaceId === row.workspaceId)?.title;
-        const hasPending = state.pending.some(item => item.sessionId === row.sessionId);
-        const note = [workspaceLabel, row.pinned && "置顶", row.archived && "已归档", hasPending && "待处理"].filter(Boolean).join(" · ");
+        const workspaceLabel = row.workspaceId ? workspaceById.get(row.workspaceId)?.title : undefined;
+        const pendingLabels = pendingLabelsBySession.get(row.sessionId);
+        const note = [...(pendingLabels ?? []), row.running && "运行中", recentLabels.get(row.sessionId), row.pinned && "置顶",
+          row.archived && "已归档", workspaceLabel, formatUpdatedAt(row.updatedAt)].filter(Boolean).join(" · ");
+        const dotColor = pendingLabels ? colors.warn : row.running ? colors.online : colors.textTertiary;
         return <View key={row.sessionId} style={{ flexDirection: "row", alignItems: "center", borderBottomWidth: 1, borderBottomColor: colors.hairline, paddingRight: metrics.space.lg }}>
           <Pressable accessibilityRole="button" accessibilityLabel={note ? `${title}，${note}` : title}
             accessibilityState={{ disabled: busy || !canOpen }} disabled={busy || !canOpen} onLongPress={canManage ? () => manage(row) : undefined}
-            onPress={() => {
-              Keyboard.dismiss();
-              void business.openHistory(row.sessionId).catch((error: unknown) => {
-                if (current() && business.getSnapshot().sessionId === null) setNotice(failureLabel(error, "暂时无法打开会话"));
-              });
-            }} style={({ pressed }) => ({ flex: 1, minHeight: 62, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md,
+            onPress={() => openSession(() => business.openHistory(row.sessionId), "暂时无法打开会话")}
+            style={({ pressed }) => ({ flex: 1, minHeight: 62, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md,
               flexDirection: "row", alignItems: "center", gap: metrics.space.md, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
-            <DotIcon size={7} color={hasPending ? colors.warn : colors.textTertiary} />
+            <DotIcon size={7} color={dotColor} />
             <View style={{ flex: 1, gap: metrics.space.xs }}>
               <Text numberOfLines={2} style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{title}</Text>
-              {note ? <Text numberOfLines={1} style={muted}>{note}</Text> : null}
+              {note ? <Text numberOfLines={2} style={muted}>{note}</Text> : null}
             </View>
           </Pressable>
           {canManage && <IconAction label={`管理会话 ${title}`} disabled={busy} onPress={() => manage(row)}><SlidersIcon color={colors.textSecondary} /></IconAction>}
@@ -237,12 +333,14 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
       </>}
       {(busy || notice) && <Hint style={{ paddingHorizontal: metrics.space.xl }}>{busy ? "操作提交中…" : notice}</Hint>}
     </CodexSheet>
-    <CodexSheet visible={visible && sheet === "schedules"} title="定时计划" bottomInset={12} onClose={closeSheet}>
-      <SheetRow title="刷新定时计划" onPress={() => run(async () => { await business.loadSchedules(); }, "无法读取定时计划")} />
+    <CodexSheet visible={visible && sheet === "schedules"} title="定时计划"
+      subtitle={[state.hostLabel ?? state.active?.hostId, state.schedules && `${state.schedules.length} 项`].filter(Boolean).join(" · ")}
+      bottomInset={12} onClose={closeSheet}>
+      <SheetRow icon={<RefreshIcon />} title="刷新定时计划" onPress={() => run(async () => { await business.loadSchedules(); }, "无法读取定时计划")} />
       {state.schedules?.length === 0 && <Hint style={{ paddingHorizontal: metrics.space.xl }}>暂无定时计划</Hint>}
       {state.schedules?.map(item => <View key={item.id} style={{ padding: metrics.space.xl, gap: metrics.space.sm, borderBottomWidth: 1, borderBottomColor: colors.hairline }}>
         <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{item.title}</Text>
-        <Text style={muted}>{`${item.status} · ${item.scheduledAt}`}</Text>
+        <Text style={muted}>{`${scheduleStatusLabels[item.status]} · ${formatScheduledAt(item.scheduledAt)}`}</Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
           {item.status === "active" && caps.includes("schedule/pause") && <ActionButton label="暂停" size="sm" disabled={busy} onPress={() => run(async () => { await business.pauseSchedule(item); return "已暂停"; })} />}
           {item.status === "paused" && caps.includes("schedule/resume") && <ActionButton label="继续" size="sm" disabled={busy} onPress={() => run(async () => { await business.resumeSchedule(item); return "已继续"; })} />}
@@ -266,6 +364,65 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, onDraft
   }
 }
 
+function pendingLabel(item: PendingItem) {
+  return item.kind === "approval" ? "待审批" : "待回答";
+}
+
+function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
+  item: PendingItem;
+  sessionTitle: string;
+  workspaceTitle: string | undefined;
+  onPress: (() => void) | undefined;
+}) {
+  const colors = useCodexColors();
+  const label = pendingLabel(item);
+  const question = item.kind === "question" ? (item.questions[0] as QuestionItem | undefined) : undefined;
+  const subject = item.kind === "approval" ? item.toolName.trim() : question?.header?.trim() || question?.question.trim();
+  const context = [sessionTitle, workspaceTitle, !item.answerable && "仅查看"].filter(Boolean).join(" · ");
+  return <ListRow onPress={onPress} accessibilityLabel={[label, subject, context].filter(Boolean).join("，")}
+    style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.md }}>
+    <Badge label={label} tone={item.kind === "approval" ? "warn" : "idle"} />
+    <View style={{ flex: 1, gap: metrics.space.xs }}>
+      <Text numberOfLines={2} style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{subject || sessionTitle}</Text>
+      {(subject || workspaceTitle || !item.answerable) && <Text numberOfLines={2} style={text(metrics.font.small, { color: colors.textSecondary })}>{context}</Text>}
+    </View>
+    {onPress && <ChevronRightIcon color={colors.textSecondary} />}
+  </ListRow>;
+}
+
+const scheduleStatusLabels: Record<ScheduleStatus, string> = {
+  active: "已启用",
+  paused: "已暂停",
+  inactive: "未启用",
+};
+
+const updatedAtFormat = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const scheduledAtFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+function formatScheduledAt(value: string): string {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? scheduledAtFormat.format(date) : value;
+}
+
+function formatUpdatedAt(value: number | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? updatedAtFormat.format(date) : undefined;
+}
+
+function WorkspaceIcon({ color }: { color: string }) {
+  return <View style={styles.workspaceIcon}>
+    <View style={[styles.workspaceIconTab, { borderColor: color }]} />
+    <View style={[styles.workspaceIconBody, { borderColor: color }]} />
+  </View>;
+}
+
+function ScheduleIcon({ color }: { color: string }) {
+  return <View style={[styles.scheduleIcon, { borderColor: color }]}>
+    <View style={[styles.scheduleIconHands, { borderColor: color }]} />
+  </View>;
+}
+
 function IconAction({ label, children, onPress, disabled = false }: {
   label: string;
   children: ReactNode;
@@ -279,6 +436,24 @@ function IconAction({ label, children, onPress, disabled = false }: {
     {children}
   </Pressable>;
 }
+
+const styles = StyleSheet.create({
+  workspacePicker: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, marginHorizontal: metrics.space.lg,
+    marginTop: metrics.space.sm, minHeight: 48, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm,
+    borderRadius: metrics.radius.card, borderWidth: 1 },
+  workspaceLabels: { flex: 1, flexDirection: "row", alignItems: "center", gap: metrics.space.sm },
+  workspaceLabelsCompact: { flexDirection: "column", alignItems: "stretch", gap: metrics.space.xs },
+  workspaceName: { flexShrink: 1, flexDirection: "row", alignItems: "center", gap: metrics.space.sm },
+  workspaceIcon: { width: 18, height: 16 },
+  workspaceIconTab: { position: "absolute", left: 1, top: 1, width: 8, height: 5, borderWidth: 1.5,
+    borderBottomWidth: 0, borderTopLeftRadius: 2, borderTopRightRadius: 2 },
+  workspaceIconBody: { position: "absolute", left: 1, right: 1, top: 5, bottom: 0, borderWidth: 1.5, borderRadius: 2 },
+  sessionActions: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.xs },
+  scheduleEntry: { minHeight: 44, minWidth: 44, maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: metrics.space.xs,
+    paddingHorizontal: metrics.space.sm, borderRadius: metrics.radius.chip, borderWidth: 1 },
+  scheduleIcon: { width: 14, height: 14, borderRadius: 7, borderWidth: 1.5 },
+  scheduleIconHands: { width: 4, height: 5, position: "absolute", top: 2, left: 5, borderLeftWidth: 1.5, borderBottomWidth: 1.5 },
+});
 
 function failureLabel(error: unknown, fallback: string): string {
   switch (error instanceof PlatformBusinessRpcError ? error.code : null) {

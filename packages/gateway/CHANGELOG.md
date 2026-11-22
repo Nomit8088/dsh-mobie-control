@@ -23,9 +23,9 @@
 - 管理台采用中文侧栏导航，实例详情按概况、成员与手机、扩展接入及操作记录分组。管理员可针对具体资源逐账号授权、撤销并查看原操作的宿主确认，账号详情支持反查。平台数据库 schema 5 保存资源登记身份及授权历史。见[管理实例与扩展接入](../../docs/gateway/operations.md#管理实例与扩展接入)。
 
 - 阶段 E 增加 Web 概览、审核与授权详情、逐宿主控制结果、审计和个人中心。逐登录撤销支持原交付 ID、签名 ACK 结果摘要和逐主机历史。手机审批和撤销保持实际 actor 与受影响账号可查。控制和库存共用主机的 60 秒签名联系窗口，安装版本及最后报告时间独立显示。
-- 增加三产品版本目录、App 签名清单与 APK 上传、不可变目标和只读分发。App 校验要求实际二进制 `android:versionCode`、Android SDK 包签名验证与预期证书。发布根绑定更新公钥。发布与撤回使用 feed CAS、SQLite 操作账本及 live 摘要恢复，暂时不可读保留原 ID。停用旧 Bearer 发布写入。账号手机和主机版本库存以签名身份登记，平台数据库升级到 schema 4。验收边界见[阶段 E 证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-e-evidence.md)。
+- 增加三产品版本目录、App 签名清单与 APK 上传、不可变目标和只读分发。App 校验要求实际二进制 `android:versionCode`、Android SDK 包签名验证与预期证书。发布根绑定更新公钥。发布与撤回使用 feed CAS、SQLite 操作账本及 live 摘要恢复，暂时不可读保留原 ID。停用旧 Bearer 发布写入。账号手机和主机版本库存以签名身份登记，平台数据库升级到 schema 4。见[管理台发布与撤回](../../docs/gateway/operations.md#管理台发布与撤回)。
 
-- 阶段 D 增加共享名单在线核验及短期签名回执、限时未归属元数据和管理员首次分配 CAS。Gateway 核对当前实例、账号、登录和手机资格。会话 ACL、历史、正文与文件均由 Bridge 管理。共享和双向转换的生产准入仍受 A05 约束。见[阶段 D 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-d-evidence.md)。
+- 阶段 D 增加共享名单在线核验及短期签名回执、限时未归属元数据和管理员首次分配 CAS。Gateway 核对当前实例、账号、登录和手机资格。会话 ACL、历史、正文与文件均由 Bridge 管理。共享和双向转换的生产准入仍受 A05 约束。见[共享会话契约](../../docs/shared/platform.md#共享会话与原操作)。
 
 ### 阶段 C 固定 owner 首次独享（工作区交付，隔离实现）
 
@@ -38,7 +38,7 @@
 
 ### 阶段 C 独立复核整改（C-02/C-10）
 
-- 模式投递携带中心已签名的完整 `host-policy` 提案快照；宿主 ACK 确认的就是该冻结提案，中心持久化后才以确认结果应答。由于同一 `${hostId}:${policyRevision}` 不能以不同字节重签，取消了原 B-01 在 ACK 时重建合并快照的做法：与在途模式操作交叉的限制性控制改以各自更高的 `policyRevision` 投递，残留窗口内中心继续按实时登录撤销/成员/手机授权表拒绝新租约。逐项证据见[阶段 C 实施证据](../../docs/gateway/plans/unified-platform-user-permissions/phase-c-evidence.md#独立复核整改c-01c-10)。
+- 模式投递携带中心已签名的完整 `host-policy` 提案快照；宿主 ACK 确认的就是该冻结提案，中心持久化后才以确认结果应答。由于同一 `${hostId}:${policyRevision}` 不能以不同字节重签，取消了原 B-01 在 ACK 时重建合并快照的做法：与在途模式操作交叉的限制性控制改以各自更高的 `policyRevision` 投递，残留窗口内中心继续按实时登录撤销/成员/手机授权表拒绝新租约。见[策略、租约与控制同步](../../docs/shared/platform.md#策略租约与控制同步)。
 - `POST /api/v1/business-leases` 的成员与手机授权拒绝附带结构化 `reason`（`missing-member` / `missing-phone-grant`），未知宿主与缺成员返回相同原因以防枚举，其他路径与错误响应不扩张字段。
 
 ### 阶段 B Gateway 平台控制面（已通过 2026-11-18 整改复核，保留首次不通过历史）
@@ -48,7 +48,7 @@
 - 新增独立平台 SQLite schema、读写前版本检查、事务审计与回退见证。显式 `platform-*` CLI 提供初始化、启动、首管引导、恢复、只读检查与签名 keyset 发布。见证数据库必须保留在授权数据库的恢复域之外。
 - 新增本机首管和恢复、一次性激活/重置、Argon2id 口令、持久限流、受最后管理员约束的最小 Web 管理入口，以及绑定设备持钥证明的 App 登录与刷新服务端。
 - 新增实例和手机登记审核、中心成员/手机授权状态、签名时间与 keyset、租约和逐登录撤销事务，以及控制账本、outbox、轮询与 ACK 对账。初始模式、模式转换及依赖授权在正式能力启用前保持阻断。签发与持久 ACK 的正向中心测试使用隔离主机夹具。
-- Gateway 测试覆盖 SQLite 未来 schema 拒绝、并发首管、回退见证和提交故障、Web 权限、App 持钥及刷新轮换、中心撤销和 ACK。真实 Android/Serve 及完整宿主 authority 仍分别受 A-04/A-05 约束，C–E 未实施。[阶段 B 契约](../../docs/gateway/plans/unified-platform-user-permissions/phase-b-contracts.md)。
+- Gateway 测试覆盖 SQLite 未来 schema 拒绝、并发首管、回退见证和提交故障、Web 权限、App 持钥及刷新轮换、中心撤销和 ACK。真实 Android/Serve 及完整宿主 authority 仍分别受 A-04/A-05 约束。
 
 ### Gateway 缩减为 APK 分发服务
 
@@ -65,7 +65,7 @@
 - 按当前源码重建 lib，包含先前未同步的 relay 帧预算和背压产物；没有新增对应业务逻辑。
 - 当前运维说明明确凭据正常重启复用，以及 CLI 落库与管理 HTTP 在线断链的差异。
 
-### 当前源码能力基线
+### 初始分发能力基线
 
 - 自托管 Node.js + SQLite APK 分发服务，公开 HTTPS 和独立本机管理监听器。
 - admin Bearer 与 TLS 身份持久化，公开更新接口独立限速。
@@ -73,13 +73,4 @@
 - 分发状态、发布审计及旧中继数据库的事务迁移。
 - 建立模块 README、运维文档和独立变更记录。
 
-### 历史依据
-
-- [Gateway 初始实现](../../docs/archive/handoff/2026-10-20-p3-gateway-impl.md)。
-- [公网中继诊断记录](../../docs/archive/handoff/2026-10-22-public-relay-diagnosis.md)。
-- [APK 在线更新](../../docs/archive/handoff/2026-10-22-apk-online-update.md)。
-- [APK 上传/管理面](../../docs/archive/handoff/2026-10-24-gateway-apk-upload.md)。
-- [手机控制 v2 验证范围](../../docs/archive/handoff/2026-10-27-phone-control-v2.md)。
-- [原网关设计](../../docs/archive/design/p3-selfhost-gateway.md)、[归档总变更记录](../../docs/archive/changelog.md)。
-
-历史方案与报告保留当时的上下文，当前行为以[源码地图](../../docs/gateway/README.md)及[运维指南](../../docs/gateway/operations.md)为准。将来正式发布时再记录实际 tag、兼容范围、产物和验收结果。
+当前实现见[源码地图](../../docs/gateway/README.md)及[运维指南](../../docs/gateway/operations.md)。

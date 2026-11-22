@@ -16,12 +16,17 @@ interface Backend {
             id: string;
         };
     }[]>;
+    name?: string;
+    root?: string;
 }
 interface Fiber {
     uid: number | null;
     await(): Promise<void>;
-    parent: {
-        fiber: Fiber;
+    runtime?: {
+        name?: string;
+    };
+    parent?: {
+        fiber?: Fiber;
     };
     dispose(): Promise<void>;
 }
@@ -29,6 +34,9 @@ interface PluginContext {
     get: Lookup;
     provide(name: string, value: object): unknown;
     plugin(plugin: object, config: object): Fiber;
+    logger?: {
+        warn(message: string): void;
+    };
     reflect: {
         _getImpl(name: string, strict: boolean): {
             value: Backend;

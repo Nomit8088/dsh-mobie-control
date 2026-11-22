@@ -5,20 +5,21 @@ import { PlatformOverlay } from "../src/agent/platform-overlay.ts";
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const ok = value => ({ ok: true, value });
 const hostname = "cetus-phone-abcdef12";
-function fixture(t) {
+function fixture(t, options = {}) {
   const session = { accountId: "account", deviceId: "device", deviceKeyFingerprint: "fp", loginSessionId: "login" };
   const phone = { ...session, registrationId: "registration", registrationEpoch: 1, status: "enabled", approval: "pending" };
-  const running = { state: "running", hostname, tailscaleDeviceId: "n123", generation: 1 };
-  const stopped = { state: "stopped", generation: 1 };
+  const running = { state: "running", online: true, hostname, tailscaleDeviceId: "n123", generation: 1 };
+  const stopped = { state: "stopped", online: false, generation: 1 };
   const calls = [];
-  let node = stopped;
+  let node = options.initialNode ?? stopped;
+  let restartResult = running;
   const account = {
     getSession: () => session,
     listRegistrations: async () => { calls.push("list"); return ok([phone]); },
     enrollOverlay: async () => { calls.push("enroll"); return ok({ authKey: "secret", hostname, expiresAt: Date.now() + 30_000 }); },
     reportOverlay: async (id, device, name) => {
       calls.push("report");
-      assert.deepEqual([id, device, name], [phone.registrationId, running.tailscaleDeviceId, hostname]);
+      assert.deepEqual([id, device, name], [phone.registrationId, node.tailscaleDeviceId ?? running.tailscaleDeviceId, hostname]);
       Object.assign(phone, { overlayStatus: "enrolled", overlayHostname: hostname });
       return ok({ status: "enrolled" });
     },
@@ -29,9 +30,26 @@ function fixture(t) {
     start: async () => { calls.push("restore"); return node = running; },
     stop: async () => { calls.push("stop"); return node = stopped; },
   };
-  const overlay = new PlatformOverlay(account, tailnet);
+  if (options.withRestart) {
+    tailnet.restart = async () => { calls.push("restart"); return node = restartResult; };
+  }
+  const overlay = new PlatformOverlay(account, tailnet, {
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.offlineRestartDelayMs !== undefined ? { offlineRestartDelayMs: options.offlineRestartDelayMs } : {}),
+    ...(options.restartCooldownMs !== undefined ? { restartCooldownMs: options.restartCooldownMs } : {}),
+  });
   t.after(() => overlay.setForeground(false));
-  return { overlay, phone, account, tailnet, calls, running };
+  return {
+    overlay,
+    phone,
+    account,
+    tailnet,
+    calls,
+    running,
+    stopped,
+    setNode: next => { node = next; },
+    setRestartResult: next => { restartResult = next; },
+  };
 }
 
 test("foreground polls until approval, reports once, then stops on loss and enrolls again", async t => {
@@ -103,4 +121,112 @@ test("an expired or unavailable key is retried in foreground without exposing it
   overlay.setForeground(false);
   t.mock.timers.tick(60_000); await settle();
   assert.deepEqual(calls, ["list", "list"]);
+});
+
+test("running node with online=false or online=undefined never becomes ready, waits grace period, restarts with cooldown, and reports once online", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let nowMs = 1_000_000;
+  const { overlay, phone, calls, setNode, setRestartResult } = fixture(t, {
+    now: () => nowMs,
+    offlineRestartDelayMs: 15_000,
+    restartCooldownMs: 30_000,
+    initialNode: { state: "running", online: false, hostname, tailscaleDeviceId: "n123", generation: 1 },
+    withRestart: true,
+  });
+  Object.assign(phone, { approval: "approved", overlayStatus: "enrolled", overlayHostname: hostname });
+
+  overlay.setForeground(true); await settle();
+  assert.equal(overlay.getSnapshot(), "retrying");
+  assert.deepEqual(calls, ["list"]);
+
+  setNode({ state: "running", hostname, tailscaleDeviceId: "n123", generation: 1 });
+  overlay.refresh(); await settle();
+  assert.equal(overlay.getSnapshot(), "retrying");
+  assert.equal(calls.includes("restart"), false);
+  assert.equal(calls.includes("report"), false);
+
+  setNode({ state: "running", online: false, hostname, tailscaleDeviceId: "n123", generation: 1 });
+  nowMs += 14_000;
+  overlay.refresh(); await settle();
+  assert.equal(calls.includes("restart"), false);
+
+  nowMs += 2_000;
+  setRestartResult({ state: "running", online: false, hostname, tailscaleDeviceId: "n123", generation: 2 });
+  overlay.refresh(); await settle();
+  assert.equal(calls.filter(x => x === "restart").length, 1);
+  assert.equal(overlay.getSnapshot(), "retrying");
+  assert.equal(calls.includes("enroll"), false);
+
+  nowMs += 20_000;
+  overlay.refresh(); await settle();
+  assert.equal(calls.filter(x => x === "restart").length, 1);
+
+  nowMs += 15_000;
+  setRestartResult({ state: "running", online: true, hostname, tailscaleDeviceId: "n123", generation: 3 });
+  overlay.refresh(); await settle();
+  assert.equal(calls.filter(x => x === "restart").length, 2);
+  assert.equal(calls.filter(x => x === "report").length, 1);
+  assert.equal(calls.includes("enroll"), false);
+  assert.equal(overlay.getSnapshot(), "ready");
+});
+
+test("manual refresh({ recover: true }) restarts offline node immediately and respects 5s cooldown", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let nowMs = 2_000_000;
+  const { overlay, phone, calls, setRestartResult } = fixture(t, {
+    now: () => nowMs,
+    initialNode: { state: "running", online: false, hostname, tailscaleDeviceId: "n123", generation: 1 },
+    withRestart: true,
+  });
+  Object.assign(phone, { approval: "approved", overlayStatus: "enrolled", overlayHostname: hostname });
+
+  overlay.setForeground(true); await settle();
+  assert.equal(overlay.getSnapshot(), "retrying");
+  assert.equal(calls.filter(x => x === "restart").length, 0);
+
+  setRestartResult({ state: "running", online: false, hostname, tailscaleDeviceId: "n123", generation: 2 });
+  overlay.refresh({ recover: true }); await settle();
+  assert.equal(calls.filter(x => x === "restart").length, 1);
+  assert.equal(overlay.getSnapshot(), "retrying");
+
+  nowMs += 3_000;
+  overlay.refresh({ recover: true }); await settle();
+  assert.equal(calls.filter(x => x === "restart").length, 1);
+
+  nowMs += 2_000;
+  setRestartResult({ state: "running", online: true, hostname, tailscaleDeviceId: "n123", generation: 3 });
+  overlay.refresh({ recover: true }); await settle();
+  assert.equal(calls.filter(x => x === "restart").length, 2);
+  assert.equal(calls.filter(x => x === "report").length, 1);
+  assert.equal(overlay.getSnapshot(), "ready");
+});
+
+test("errored enrolled node recovers via restart and falls back to stop+start when restart is unavailable", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  {
+    const { overlay, phone, calls, setRestartResult } = fixture(t, {
+      initialNode: { state: "error", online: false, generation: 1 },
+      withRestart: true,
+    });
+    Object.assign(phone, { approval: "approved", overlayStatus: "enrolled", overlayHostname: hostname });
+    setRestartResult({ state: "running", online: true, hostname, tailscaleDeviceId: "n123", generation: 2 });
+
+    overlay.setForeground(true); await settle();
+    assert.equal(calls.filter(x => x === "restart").length, 1);
+    assert.equal(calls.includes("enroll"), false);
+    assert.equal(calls.filter(x => x === "report").length, 1);
+    assert.equal(overlay.getSnapshot(), "ready");
+  }
+  {
+    const { overlay, phone, calls } = fixture(t, {
+      initialNode: { state: "error", online: false, generation: 1 },
+      withRestart: false,
+    });
+    Object.assign(phone, { approval: "approved", overlayStatus: "enrolled", overlayHostname: hostname });
+
+    overlay.setForeground(true); await settle();
+    assert.deepEqual(calls, ["list", "stop", "restore", "report"]);
+    assert.equal(calls.includes("enroll"), false);
+    assert.equal(overlay.getSnapshot(), "ready");
+  }
 });

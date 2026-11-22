@@ -26,7 +26,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     host: z<string, string, "plain">;
     /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
     port: z<number, number, "volatile-defined">;
-    /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
+    /** Display name advertised in `challenge`/`hello_ok`. */
     hostName: z<string, string, "volatile">;
     /** Directory holding bridge-state.json and admin.token. */
     dataDir: z<string, string, "plain">;
@@ -34,8 +34,6 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     adminHost: z<string, string, "plain">;
     /** Admin listener port for the loopback management surface. */
     adminPort: z<number, number, "volatile-defined">;
-    /** Pairing code lifetime. */
-    pairTtlMs: z<number, number, "plain">;
     /** Message window used for session subscribe and history. */
     maxMessages: z<number, number, "volatile-defined">;
     /**
@@ -94,7 +92,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     host: z<string, string, "plain">;
     /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
     port: z<number, number, "volatile-defined">;
-    /** Display name advertised in `challenge`/`hello_ok` and the pairing QR. */
+    /** Display name advertised in `challenge`/`hello_ok`. */
     hostName: z<string, string, "volatile">;
     /** Directory holding bridge-state.json and admin.token. */
     dataDir: z<string, string, "plain">;
@@ -102,8 +100,6 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     adminHost: z<string, string, "plain">;
     /** Admin listener port for the loopback management surface. */
     adminPort: z<number, number, "volatile-defined">;
-    /** Pairing code lifetime. */
-    pairTtlMs: z<number, number, "plain">;
     /** Message window used for session subscribe and history. */
     maxMessages: z<number, number, "volatile-defined">;
     /**

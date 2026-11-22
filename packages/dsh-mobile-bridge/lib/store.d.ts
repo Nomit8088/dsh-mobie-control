@@ -1,4 +1,4 @@
-import { nowMs, type SignedBindingCertificate, type Ed25519Identity, type AccountOwner } from "@dsh-mobile/protocol";
+import { nowMs, type Ed25519Identity, type AccountOwner } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
 export declare const STORE_VERSION = 3;
 export interface StoredHost {
@@ -32,22 +32,6 @@ export interface StoredBinding {
     createdAt: number;
     revokedAt?: number;
 }
-export type PairingState = "available" | "claiming" | "claimed" | "expired";
-export interface StoredPairing {
-    codeHash: string;
-    state: PairingState;
-    createdAt: number;
-    expiresAt: number;
-    claimId?: string;
-    devicePubKey?: string;
-    deviceId?: string;
-    bindingId?: string;
-    claimedAt?: number;
-    certificate?: SignedBindingCertificate;
-    /** Owner and policy frozen when this one-time code was issued. */
-    accountId: string;
-    policyRevision: number;
-}
 export interface StoreData {
     version: typeof STORE_VERSION;
     host: StoredHost;
@@ -56,7 +40,8 @@ export interface StoreData {
     owner?: AccountOwner;
     devices: Record<string, StoredDevice>;
     bindings: Record<string, StoredBinding>;
-    pairings: Record<string, StoredPairing>;
+    /** Historical enrollment records retained in v3 stores for the owner safety check. */
+    pairings: Record<string, unknown>;
     hostBootCount: number;
     /**
      * Bridge-owned manual session order per container (docs/shared/protocol.md §5.8.4),

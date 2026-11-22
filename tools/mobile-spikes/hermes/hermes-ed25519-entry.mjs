@@ -11,7 +11,7 @@
  * or any polyfill, so a PASS proves the handshake/reducer-facing crypto works in
  * the same class of JS runtime the Expo app ships (Hermes), not under V8/Node.
  *
- * It checks (docs/shared/protocol.md §3.1/§3.3.4, docs/archive/reports/p2-spikes.md §2):
+ * It checks (docs/shared/protocol.md §3.1/§3.3.4):
  *   1. Hermes has no crypto.getRandomValues / crypto.subtle.
  *   2. @noble/ed25519's default async path throws without SHA-512 wiring.
  *   3. RFC 8032 test vector 1 sign/verify (deterministic Ed25519).
