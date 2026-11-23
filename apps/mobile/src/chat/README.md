@@ -41,7 +41,10 @@ reducer.markResyncRequired("reason");                  // client-side gap/sub_en
   `tool/result` updates the same card to `done`/`error` and fills `resultText`.
   A result without a loaded call (page boundary) becomes a completed placeholder.
 - `kind:'notice'` rows are informational: compaction checkpoints and failed
-  `turn/end` reasons (`severity:'warn'`). Completed turns add no row.
+  `turn/end` reasons (`severity:'warn'`). A checkpoint keeps its clean
+  `compaction/summary` Markdown and is rendered in a bordered notice card with
+  headings, lists and inline code; other notices stay plain text. Completed
+  turns add no row.
 - `kind:'unknown'` placeholders preserve unknown/newer durable event types
   (`eventType`, `seq`) without breaking seq continuity. Known log-only DSH
   events (`request/header`, `compaction/*`, `assistant/attempt`, …) render

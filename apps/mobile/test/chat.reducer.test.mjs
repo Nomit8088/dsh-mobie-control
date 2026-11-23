@@ -147,6 +147,27 @@ test("live surfaceOp.replace deletes the sourceEventSeqs range then inserts the 
   assert.match(notice.text, /compacted one\+two/);
 });
 
+test("compaction checkpoint notice keeps clean Markdown for the formatted notice card", () => {
+  const reducer = build();
+  reducer.applySnapshot(snapshot({
+    cursor: 2,
+    records: [userMessage(1, 100, "one"), assistantMessage(2, 110, "two")],
+  }), "s");
+  reducer.applyEvent(compactionCheckpointMessage(3, 130, {
+    compactionId: "cmp_md",
+    startSeq: 1,
+    endSeq: 2,
+    shadowedSeqs: [1, 2],
+    sourceEventSeqs: [1, 2],
+    text: "## 摘要\n\n- 保留 `npm test`\n- **已完成**",
+  }));
+  const notice = itemsOfKind(reducer.getState(), "notice")[0];
+  assert.equal(notice.kind, "notice");
+  assert.notEqual(notice.compaction, undefined);
+  assert.match(notice.text, /^## 摘要/);
+  assert.match(notice.text, /`npm test`/);
+});
+
 test("live replace without sourceEventSeqs falls back to the numeric startSeq..endSeq span", () => {
   const reducer = build();
   reducer.applySnapshot(snapshot({

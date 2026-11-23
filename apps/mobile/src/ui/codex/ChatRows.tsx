@@ -100,7 +100,19 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   if (item.kind === "assistant") return <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} />;
   if (item.kind === "tool") return tools([item]);
   const muted = text(metrics.font.small, { color: colors.textSecondary });
-  if (item.kind === "notice") return <Text style={muted}>{item.text}</Text>;
+  if (item.kind === "notice") {
+    if (item.compaction !== undefined) {
+      const count = item.compaction.recordCount;
+      const label = count === undefined ? "上下文已压缩" : `上下文已压缩 · ${count} 条记录`;
+      return <View style={{ alignSelf: "stretch", gap: metrics.space.xs, padding: metrics.space.md,
+        borderRadius: metrics.radius.card, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
+        <Text style={text(metrics.font.tiny, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
+        <MarkdownBlock source={item.text} />
+        {item.truncated && <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+      </View>;
+    }
+    return <Text style={muted}>{item.text}</Text>;
+  }
   if (item.kind === "command") return <View style={{ alignSelf: "flex-start", maxWidth: "94%", padding: metrics.space.md,
     gap: metrics.space.xs, borderWidth: 1, borderRadius: metrics.radius.card, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
     <Text style={text(metrics.font.small, { color: item.status === "error" ? colors.danger : colors.text, weight: "500" })}>
