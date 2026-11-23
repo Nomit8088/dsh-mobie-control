@@ -47,7 +47,33 @@ docker compose --env-file /etc/cetus/platform.env -f deploy/docker-compose.yml r
 docker compose --env-file /etc/cetus/platform.env -f deploy/docker-compose.yml up -d
 ```
 
-使用其他环境文件时，同时把 `CETUS_ENV_FILE` 设为它的绝对路径。默认 [Dockerfile](Dockerfile) 镜像未安装 Java 与 Android Build Tools，启用 APK 准入时将相应工具装入或挂载到容器并设置三个 `CETUS_APK_*` 值。如果在容器中面向外部提供独立 APK 下载 TLS 监听，设置相应的分发地址、TLS 和端口，并在 `proxy.ports` 发布分发端口。[Compose 定义](docker-compose.yml)
+使用其他环境文件时，同时把 `CETUS_ENV_FILE` 设为它的绝对路径。提供独立的外部 APK 下载 TLS 监听时，设置分发地址、TLS 和端口，并在 `proxy.ports` 发布分发端口。[Compose 定义](docker-compose.yml)
+
+### 容器 APK 签名准入
+
+[Gateway 镜像](Dockerfile)在构建时安装 Debian Bookworm 的 OpenJDK 17，容器内路径为 `/usr/bin/java`。验证 App 草稿及提供已发布的 App 更新时，保留以下验签配置和只读挂载，确保重建容器后可以继续使用现有更新源。
+
+1. 从官方 Android SDK Build Tools **36.0.0** 取得 `build-tools/36.0.0/lib/apksigner.jar`。可以在 SDK 环境用 `sdkmanager "build-tools;36.0.0"` 安装后拷贝 JAR 到部署主机。将 JAR 安装到 `CETUS_SECRETS_DIR`（模板使用 `/etc/cetus/keys`），由宿主管理员持有，保证容器 UID `10001` 可读。Compose 会将该目录以同路径只读挂载。
+2. 在 `/etc/cetus/platform.env` 同时设置以下三项。把证书占位值替换成批准上线的同包名 APK 的签名证书 SHA-256（64 个十六进制字符），可用同版 `apksigner verify --print-certs` 核对。
+
+   ```dotenv
+   CETUS_APK_JAVA_PATH=/usr/bin/java
+   CETUS_APK_APKSIGNER_JAR=/etc/cetus/keys/apksigner.jar
+   CETUS_APK_CERTIFICATE_SHA256=<现有安装版的签名证书摘要>
+   ```
+
+3. 按 Compose 步骤构建镜像并启动或重建服务。从仓库根目录在运行中的容器内检查 Java 和 JAR，命令使用与 Gateway 相同的容器账号。
+
+   ```sh
+   docker compose --env-file /etc/cetus/platform.env -f deploy/docker-compose.yml \
+     exec -T gateway /bin/sh -ec '
+       "$CETUS_APK_JAVA_PATH" -version
+       test -r "$CETUS_APK_APKSIGNER_JAR"
+       "$CETUS_APK_JAVA_PATH" -jar "$CETUS_APK_APKSIGNER_JAR" version
+     '
+   ```
+
+Build Tools 37.0.0 生成的 APK 可以用上述 36.0.0 验签器校验。37.0.0 的验签器为 v2 签名输出 `V2 Signer:`，当前 Gateway 查找 `Signer #1 certificate SHA-256 digest:`，因此使用 37.0.0 的 JAR 校验这类 APK 时会返回 `release/apk-verifier-unavailable`。更换验签器后，按[管理台发布流程](../docs/gateway/operations.md#管理台发布与撤回)校验 App 草稿。已有 live 版本时，从生产 origin 检查匿名更新清单和实际 APK 下载。
 
 ## 部署后检查
 

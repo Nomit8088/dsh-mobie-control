@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Gateway 容器镜像提供 OpenJDK 17。App 发布通过只读卷加载 Android SDK Build Tools 36.0.0 的 `apksigner.jar`，部署手册记录了版本要求、配置和验证步骤。[容器 APK 签名准入](../../deploy/README.md#容器-apk-签名准入)
+
 - 可选 FCM 独立推送支持设备持钥通道登记、逐电脑偏好、宿主签名收件证据、有界 SQLite 投递账本和点击目标核对。默认关闭，由配置启用。
 
 - Gateway 可通过 `CETUS_APK_UPLOAD_KEY_FILE` 启用独立 Bearer 上传。`pnpm release:upload` 从本地 APK 提取版本和构建号，Gateway 校验摘要后自动创建或复用 App 草稿并暂存文件。按草稿 ID 上传的旧接口继续可用。[配置与调用](../../docs/gateway/operations.md#用密钥上传-apk)

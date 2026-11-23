@@ -131,7 +131,7 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 1. 备份原库、TLS 和经批准的只读快照，从实际下载入口记录 origin、SPKI、清单原文摘要、APK SHA-256 和 HEAD/Range 结果。停掉旧写进程、定时任务与直接文件投递，核对容器卷、脚本、SSH/scp 和恢复工具权限。在新发布根只保留一个写者，用旧 token 请求旧写入口核对拒绝及字节摘要。
 2. 在独立根 `<data-dir>/release-catalog` 通过管理台上传和校验经批准的制品。延续旧通道时核对旧库最高 `versionCode`。仍有效且可重新验证的原 APK 和精确清单可作为首个 live，也可选递增版本。旧库与发布根独立保留。旧草稿按当前 APK 证书配置重验。发布或在途记录缺 APK 签名准入证据时保持新 App feed 隔离，留存原操作与文件现场。
 3. 独立 HTTPS 下载使用 `platform-start --distribution-port <PORT> --distribution-host <ADDRESS> --distribution-cert-file <PEM> --distribution-key-file <PEM>`，地址默认 `127.0.0.1`。如接管已安装 App 的源，维持原 HTTPS 地址和 SPKI，或先完成 App 信任交接。Gateway 使用现有 App 更新公钥，测试可用 `--update-public-key`。发布根绑定公钥指纹，重启保持相同信任。批量分发时核对限流，当前为每个套接字来源每分钟 30 请求，经同一反代的下载共享该额度。[平台 CLI](../../packages/gateway/src/platform-cli.ts) · [当前下载实现](../../packages/gateway/src/platform-release-public.ts)
-4. APK 包签名准入需同时设置 `--apk-java-path <绝对路径>`、`--apk-apksigner-jar <绝对路径>`、`--apk-certificate-sha256 <64 位十六进制摘要>`。从批准的同包名安装基线核对证书。解析验证输出需要支持 APK Signature Scheme v3.1 的 SDK Build Tools，例如模板中的 36.0.0。当前要求唯一的预期签名证书，使用 v3.1 签名或带 v3 证书轮换谱系的 APK 会被拒绝。更新公钥或 APK 证书发生变更时核对客户端验签与 Android 覆盖安装信任。[APK 签名验证](../../packages/gateway/src/platform-apk-signature.ts)
+4. APK 包签名准入需同时设置 `--apk-java-path <绝对路径>`、`--apk-apksigner-jar <绝对路径>`、`--apk-certificate-sha256 <64 位十六进制摘要>`。从批准的同包名安装基线核对证书。使用已验证的 SDK Build Tools 36.0.0 验签器，容器配置及输出兼容性见[容器 APK 签名准入](../../deploy/README.md#容器-apk-签名准入)。当前要求唯一的预期签名证书，使用 v3.1 签名或带 v3 证书轮换谱系的 APK 会被拒绝。更新公钥或 APK 证书发生变更时核对客户端验签与 Android 覆盖安装信任。[APK 签名验证](../../packages/gateway/src/platform-apk-signature.ts)
 5. 用实际 App 配置从接管后的地址复查 TLS/SPKI、清单签名、APK SHA-256 和 Range。摘除旧监听后用同一地址核对撤回的两个新请求均为 404，并用原操作 ID 核对已生效的结果。地址、字节、见证或唯一写者无法核实时保留现场并暂停切换。
 
 ## 数据与不兼容迁移
