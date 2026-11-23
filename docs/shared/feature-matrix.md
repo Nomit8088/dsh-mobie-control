@@ -20,7 +20,7 @@
 
 设置阶段 A 于 2026-11-23 基于 `eb29da4` 及本次工作区改动验证。`pnpm typecheck:app` 通过，`pnpm test:app` 通过 958 项，缺少本机真实会话夹具的 1 项按原测试规则跳过。Expo Android JS 导出、离线验收变体的 Gradle 构建与签名检查也已通过。[App 开发](../app/development.md#设置账号与电脑管理)
 
-后续实现基线为 `ccbc5f9`。App 回归 973 通过、1 跳过，Bridge 594 通过、5 个依赖目标宿主的用例跳过，Gateway 使用 Build Tools 36.0.0 时 160 项全部通过，共享协议 141 项全部通过。Android Kotlin 与合并清单覆盖默认、FCM 配置不完整和完整合成配置三种变体。最终 APK `0.6.7`（versionCode `21`）使用默认配置，已核对签名、16 KiB ZIP 对齐和两种 ABI，并在 Android 15 arm64 模拟器验证安装、冷启动、离线演示及返回登录。实际 FCM 和目标宿主链路的验收范围见下表。
+后续实现基线为 `ccbc5f9`。App 回归 973 通过、1 跳过，Bridge 594 通过、5 个依赖目标宿主的用例跳过，Gateway 使用 Build Tools 36.0.0 时 160 项全部通过，共享协议 141 项全部通过。Android Kotlin 与合并清单覆盖默认、FCM 配置不完整和完整合成配置三种变体。最终 APK `0.6.7`（versionCode `21`）使用默认配置，已核对签名、16 KiB ZIP 对齐和两种 ABI，并在 Android 15 arm64 模拟器验证安装、冷启动、离线演示及返回登录。另在本机 DSH `0.2.2-rc.4` 单独通过 5 项默认跳过的宿主夹具，覆盖 provider、SDK 和只读目录一致性。实际 FCM 和目标宿主链路的验收范围见下表。
 
 | 范围 | 验收观测 |
 | --- | --- |
