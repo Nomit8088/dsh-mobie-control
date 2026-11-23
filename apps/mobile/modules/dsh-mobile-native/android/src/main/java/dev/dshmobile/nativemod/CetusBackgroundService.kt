@@ -1,7 +1,8 @@
 package dev.dshmobile.nativemod
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -13,174 +14,447 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
+import android.util.AtomicFile
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-/** User-enabled remote connection runtime; never a dataSync transfer or automatic process restart. */
-class CetusBackgroundService : Service() {
-  private val main = Handler(Looper.getMainLooper())
-  private var wakeLock: PowerManager.WakeLock? = null
-  private var generation = -1L
-  private val renew = object : Runnable {
-    override fun run() {
-      wakeLock?.acquire(10 * 60_000L)
-      main.postDelayed(this, 5 * 60_000L)
-    }
+internal object CetusBackgroundPolicy {
+  data class Summary(val configured: Int, val connected: Int?) {
+    val text: String get() = connected?.let { "已连接 $it / $configured 台" } ?: "已启用 $configured 台"
   }
 
-  override fun onCreate() {
-    super.onCreate()
-    val power = getSystemService(POWER_SERVICE) as PowerManager
-    wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:remote-connection").apply {
-      setReferenceCounted(false)
+  fun summary(state: Map<String, Any?>): Summary {
+    // Older JS sends host names. Only their count leaves the bridge.
+    val configured = count(state, "configuredCount") ?: (state["hostNames"] as? List<*>)?.size ?: 0
+    val connected = count(state, "connectedCount")
+    require(connected == null || connected <= configured) { "connectedCount exceeds configuredCount" }
+    return Summary(configured, connected)
+  }
+
+  private fun count(state: Map<String, Any?>, key: String): Int? {
+    val value = state[key] ?: return null
+    val number = (value as? Number)?.toDouble() ?: throw IllegalArgumentException("Invalid $key")
+    require(number in 0.0..Int.MAX_VALUE.toDouble() && number == number.toInt().toDouble()) { "Invalid $key" }
+    return number.toInt()
+  }
+
+  fun startBlock(
+    foreground: Boolean,
+    backgroundRestricted: Boolean,
+    userStopped: Boolean,
+    userInitiated: Boolean,
+  ): String? = when {
+    userStopped && !(foreground && userInitiated) -> "userStopped"
+    !foreground -> "notForeground"
+    backgroundRestricted -> "backgroundRestricted"
+    else -> null
+  }
+
+  fun canRefreshSummary(bindingCurrent: Boolean, sameVerifiedLogin: Boolean, anchorSupplied: Boolean, summary: Summary): Boolean =
+    bindingCurrent || (sameVerifiedLogin && !anchorSupplied && summary.connected == 0)
+
+  fun hasUserStopEvidence(startedAt: Long, exitedAt: Long, exitReason: Int): Boolean =
+    startedAt > 0L && exitedAt >= startedAt && exitReason == ApplicationExitInfo.REASON_USER_REQUESTED
+}
+
+/** One user-enabled foreground service. Android may terminate it without a lifecycle callback. */
+class CetusBackgroundService : Service() {
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var session: Session? = null
+  private val renew = object : Runnable {
+    override fun run() {
+      val current = session ?: return
+      if (!canKeepRunning(this@CetusBackgroundService, current)) {
+        stop(this@CetusBackgroundService, "platformFence")
+        return
+      }
+      try {
+        wakeLock?.acquire(10 * 60_000L)
+        main.postDelayed(this, 5 * 60_000L)
+      } catch (_: Exception) {
+        stop(this@CetusBackgroundService, "startFailed")
+      }
     }
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    val requestId = intent?.getStringExtra("requestId")
-    val names = intent?.getStringArrayListExtra("hostNames") ?: arrayListOf()
-    generation = intent?.getLongExtra("generation", -1L) ?: -1L
-    if (!passesPlatformFence(intent)) {
-      // Stale / retired / other-account headless start must not bring up business,
-      // read current credentials, or run the old action. Fail closed.
-      stopSelfResult(startId)
-      requestId?.let { requests.remove(it)?.invoke(Result.success(mapOf("enabled" to false, "running" to false))) }
+    val request = pending
+    if (request == null || request.id != intent?.getStringExtra("requestId")) {
+      if (request == null && active == null) stopSelfResult(startId)
       return START_NOT_STICKY
     }
-    if (!desiredEnabled || generation != desiredGeneration.get()) {
-      requestId?.let { requests.remove(it)?.invoke(Result.success(mapOf("enabled" to false, "running" to false))) }
-      if (!desiredEnabled) stopSelfResult(startId)
-      return START_NOT_STICKY
-    }
-    try {
-      val manager = getSystemService(NotificationManager::class.java)
-      CetusNotifications.get(this).createChannels()
-      val launch = packageManager.getLaunchIntentForPackage(packageName)
-        ?: throw IllegalStateException("Application launcher unavailable")
-      val notification = NotificationCompat.Builder(this, CetusNotifications.CHANNEL_CONNECTION)
-        .setSmallIcon(android.R.drawable.stat_notify_sync)
-        .setContentTitle("Cetus 后台连接已开启")
-        .setContentText(names.joinToString("、").ifBlank { "保持已启用电脑的连接与消息提醒" })
-        .setStyle(NotificationCompat.BigTextStyle().bigText("保持连接：${names.joinToString("、")}。可在 Cetus 中按电脑关闭。"))
-        .setContentIntent(PendingIntent.getActivity(this, 6201, launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
-        .setCategory(NotificationCompat.CATEGORY_SERVICE)
-        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-        .setOngoing(true).setOnlyAlertOnce(true).build()
-      ServiceCompat.startForeground(this, NOTIFICATION_ID, notification,
-        if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
-      running = true
-      main.removeCallbacks(renew)
-      renew.run()
-      requestId?.let { requests.remove(it)?.invoke(Result.success(mapOf("enabled" to true, "running" to true))) }
-    } catch (error: Exception) {
-      running = false
-      requestId?.let { requests.remove(it)?.invoke(Result.failure(error)) }
+    takePending()
+    val next = request.session
+    if (!canStart(this, next)) {
+      reason = "platformFence"
       stopSelfResult(startId)
+    } else {
+      try {
+        CetusNotifications.get(this).ensureChannels()
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(next.summary),
+          if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
+        val power = getSystemService(PowerManager::class.java)
+          ?: throw IllegalStateException("PowerManager unavailable")
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:remote-connection").apply {
+          setReferenceCounted(false)
+          acquire(10 * 60_000L)
+        }
+        session = next
+        next.client.activate(next.proof.scopeJson, next.proof.fenceJson)
+        check(writeMarkers(this, Process.myPid(), System.currentTimeMillis())) { "Could not record service start" }
+        active = this
+        activeLoginEpoch = next.loginEpoch
+        main.postDelayed(renew, 5 * 60_000L)
+      } catch (error: Exception) {
+        reason = startError(error)
+        release()
+        stopSelfResult(startId)
+      }
     }
+    publish(this, next.client, request.complete)
     return START_NOT_STICKY
   }
 
-  /**
-   * Cold-start / headless fence. A live platform binding authorizes the service.
-   *
-   *  - UNCONFIGURED: fence until product login and binding succeed.
-   *  - CONFIGURED but the intent carries NO platform scope/fence extra: this is a stale
-   *    / untagged task, so FENCE — do not launch, do not read current credentials.
-   *  - CONFIGURED + extras: compare against the DURABLE active binding and require that
-   *    binding to have been written on the CURRENT device boot (device-derived boot
-   *    signature), so the "current boot" is never taken from the intent itself.
-   *  - UNREADABLE / FUTURE durable state: FENCE (never fall back to legacy).
-   */
-  private fun passesPlatformFence(intent: Intent?): Boolean {
-    val inbox = PlatformNotificationInbox.get(this)
-    val marker = when (inbox.profileMarker()) {
-      PlatformNotificationInbox.ProfileMarker.UNCONFIGURED -> PlatformHeadlessFence.ConfigMarker.UNCONFIGURED
-      PlatformNotificationInbox.ProfileMarker.UNREADABLE -> PlatformHeadlessFence.ConfigMarker.UNREADABLE
-      PlatformNotificationInbox.ProfileMarker.FUTURE -> PlatformHeadlessFence.ConfigMarker.FUTURE
-      PlatformNotificationInbox.ProfileMarker.CONFIGURED -> PlatformHeadlessFence.ConfigMarker.CONFIGURED
+  private fun notification(summary: CetusBackgroundPolicy.Summary): Notification {
+    val builder = NotificationCompat.Builder(this, CetusNotifications.CHANNEL_CONNECTION)
+      .setSmallIcon(android.R.drawable.stat_notify_sync)
+      .setContentTitle("Cetus 后台连接")
+      .setContentText(summary.text)
+      .setCategory(NotificationCompat.CATEGORY_SERVICE)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setOngoing(true)
+      .setOnlyAlertOnce(true)
+    packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
+      builder.setContentIntent(PendingIntent.getActivity(this, 6201,
+        launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
     }
-    val scopeJson = intent?.getStringExtra("platformScopeJson")
-    val fenceJson = intent?.getStringExtra("platformFenceJson")
-    val scope = scopeJson?.let { runCatching { PlatformNotificationInbox.scopeFromJson(JSONObject(it)) }.getOrNull() }
-    val fence = fenceJson?.let { runCatching { PlatformNotificationInbox.fenceFromJson(JSONObject(it)) }.getOrNull() }
-    val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
-    val decision = PlatformHeadlessFence.decideServiceStart(
-      PlatformHeadlessFence.ServiceStart(
-        marker = marker,
-        bindingFreshThisBoot = inbox.isActiveBindingFresh(),
-        incomingScope = scope,
-        incomingFence = fence,
-        activeScope = inbox.activeScope(),
-        activeFence = inbox.activeFence(),
-        retiredScopeKeys = inbox.retiredScopeKeys(),
-        credentialsAvailable = true,
-        deviceLocked = keyguard?.isKeyguardLocked == true,
-        actionRequiresUserPresence = false,
-      ),
-    )
-    return !decision.fenced
+    return builder.build()
+  }
+
+  private fun update(next: Session) {
+    val previous = checkNotNull(session)
+    if (next.summary != previous.summary) {
+      // Revoking notification permission must not stop an otherwise active service.
+      try {
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(next.summary))
+      } catch (_: SecurityException) { }
+    }
+    if (next.client !== previous.client || next.proof != previous.proof) {
+      previous.client.deactivate()
+      session = next
+      next.client.activate(next.proof.scopeJson, next.proof.fenceJson)
+    } else {
+      session = next
+    }
+  }
+
+  private fun release() {
+    main.removeCallbacks(renew)
+    wakeLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+    wakeLock = null
+    session?.client?.let { runCatching(it.deactivate) }
+    session = null
+    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
   }
 
   override fun onDestroy() {
-    running = false
-    main.removeCallbacksAndMessages(null)
-    if (wakeLock?.isHeld == true) wakeLock?.release()
-    wakeLock = null
-    onStopped?.invoke()
-    if (desiredEnabled && generation == desiredGeneration.get()) {
-      desiredEnabled = false
-      CetusNotifications.get(this).backgroundStopped()
+    val client = session?.client
+    release()
+    if (active === this) {
+      active = null
+      activeLoginEpoch = null
+      interrupted = true
+      writeMarkers(this)
+      publish(this, client)
+      runCatching { CetusNotifications.get(this).backgroundStopped() }
     }
-    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     super.onDestroy()
   }
+
   override fun onBind(intent: Intent?): IBinder? = null
+
+  internal class Client(
+    val activate: (String, String) -> Unit,
+    val deactivate: () -> Unit,
+    private val changed: (Map<String, Any?>) -> Unit,
+  ) {
+    private var lastState: Map<String, Any?>? = null
+
+    fun publish(state: Map<String, Any?>) {
+      if (state == lastState) return
+      lastState = state
+      runCatching { changed(state) }
+    }
+  }
+
+  private data class Proof(val scopeJson: String, val fenceJson: String)
+  private data class Session(
+    val client: Client,
+    val proof: Proof,
+    val summary: CetusBackgroundPolicy.Summary,
+    val loginKey: String?,
+    val loginEpoch: Long,
+  )
+  private class StartRequest(var session: Session, val complete: (Map<String, Any?>) -> Unit) {
+    val id: String = UUID.randomUUID().toString()
+    lateinit var timeout: Runnable
+  }
 
   companion object {
     private const val NOTIFICATION_ID = 6844
-    @Volatile internal var running = false
-      private set
-    @Volatile private var desiredEnabled = false
-    private val desiredGeneration = AtomicLong(0)
-    internal var onStopped: (() -> Unit)? = null
-    private val requests = ConcurrentHashMap<String, (Result<Map<String, Boolean>>) -> Unit>()
+    private const val STOP_MARKER = "cetus-background-service-v1.json"
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    // Start/stop requests and Android service callbacks run on the main thread.
+    private val loginEpoch = AtomicLong()
+    private var pending: StartRequest? = null
+    private var active: CetusBackgroundService? = null
+    @Volatile private var activeLoginEpoch: Long? = null
+    internal val running: Boolean get() = activeLoginEpoch == loginEpoch.get()
+    private var recovered = false
+    private var enabled = false
+    private var interrupted = false
+    private var userStopped = false
+    private var reason: String? = null
 
-    internal fun sync(context: Context, enabled: Boolean, names: List<String>, scopeJson: String?, fenceJson: String?, complete: (Result<Map<String, Boolean>>) -> Unit) {
-      if (!enabled || scopeJson == null || fenceJson == null) {
-        stop(context)
-        complete(Result.success(mapOf("enabled" to false, "running" to false)))
+    internal fun snapshot(context: Context): Map<String, Any?> {
+      recoverMarkers(context)
+      val restricted = backgroundRestricted(context)
+      val currentReason = when {
+        userStopped -> "userStopped"
+        enabled && !running && pending == null && restricted == true -> "backgroundRestricted"
+        reason == "backgroundRestricted" && restricted == false -> null
+        else -> reason
+      }
+      val status = when {
+        running -> "running"
+        pending != null -> "starting"
+        userStopped -> "stopped"
+        currentReason != null -> "restricted"
+        interrupted || enabled -> "stopped"
+        else -> "off"
+      }
+      return buildMap {
+        put("enabled", enabled)
+        put("running", running)
+        put("status", status)
+        put("userStopped", userStopped)
+        currentReason?.let { put("reason", it) }
+        restricted?.let { put("backgroundRestricted", it) }
+      }
+    }
+
+    internal fun sync(
+      context: Context,
+      client: Client,
+      requested: Boolean,
+      summary: CetusBackgroundPolicy.Summary,
+      scopeJson: String?,
+      fenceJson: String?,
+      loginKey: String?,
+      foreground: Boolean,
+      userInitiated: Boolean,
+      complete: (Map<String, Any?>) -> Unit,
+    ) {
+      recoverMarkers(context)
+      stopRetiredLogin(context)
+      val requestEpoch = loginEpoch.get()
+      if (loginKey != null && !inbox(context).isBackgroundLoginKey(loginKey)) {
+        complete(snapshot(context))
         return
       }
-      val id = UUID.randomUUID().toString()
-      val requestGeneration = desiredGeneration.incrementAndGet()
-      desiredEnabled = true
-      requests[id] = complete
+      if (userInitiated && !foreground) {
+        complete(snapshot(context) + ("reason" to "notForeground"))
+        return
+      }
+      if (!requested || summary.configured == 0) {
+        val session = active?.session ?: pending?.session
+        if (session?.loginKey != null && session.loginKey != loginKey) {
+          complete(snapshot(context))
+          return
+        }
+        if (!requested && userInitiated) userStopped = true
+        enabled = false
+        interrupted = false
+        stop(context)
+        publish(context, client, complete)
+        return
+      }
+      enabled = true
+      val proof = if (scopeJson == null || fenceJson == null) null else Proof(scopeJson, fenceJson)
+      val currentProof = proof?.takeIf { passesPlatformFence(context, it) }
+      val verifiedLogin = loginKey != null && isCurrentBackgroundLogin(context, loginKey)
+      val runningService = active
+      val previous = runningService?.session
+      if (runningService != null && previous != null) {
+        if (!canKeepRunning(context, previous)) {
+          stop(context, "platformFence")
+        } else if (previous.loginKey == loginKey && requestEpoch == previous.loginEpoch &&
+          CetusBackgroundPolicy.canRefreshSummary(currentProof != null, verifiedLogin, scopeJson != null || fenceJson != null, summary)) {
+          try {
+            runningService.update(Session(client, currentProof ?: previous.proof, summary, loginKey, requestEpoch))
+          } catch (error: Exception) {
+            stop(context, startError(error))
+          }
+        }
+        publish(context, client, complete)
+        return
+      }
+      if (currentProof == null || (loginKey != null && !verifiedLogin) || requestEpoch != loginEpoch.get()) {
+        if (pending == null) reason = "platformFence"
+        publish(context, client, complete)
+        return
+      }
+      val next = Session(client, currentProof, summary, loginKey, requestEpoch)
+      pending?.let {
+        if (it.session.loginEpoch == requestEpoch && it.session.loginKey == loginKey) it.session = next
+        publish(context, client, complete)
+        return
+      }
+      reason = CetusBackgroundPolicy.startBlock(foreground, backgroundRestricted(context) == true, userStopped, userInitiated)
+      if (reason != null) {
+        publish(context, client, complete)
+        return
+      }
+      if (userStopped) {
+        userStopped = false
+        if (!writeMarkers(context)) {
+          userStopped = true
+          publish(context, client, complete)
+          return
+        }
+      }
+      interrupted = false
+      val start = StartRequest(next, complete)
+      start.timeout = Runnable { if (pending === start) stop(context, "startFailed") }
+      pending = start
       try {
-        val intent = Intent(context, CetusBackgroundService::class.java)
-          .putExtra("requestId", id).putExtra("generation", requestGeneration).putStringArrayListExtra("hostNames", ArrayList(names.take(32).map { it.take(128) }))
-        // Carry the producer's subject. The service compares it with the live binding on delivery.
-        intent.putExtra("platformScopeJson", scopeJson)
-        intent.putExtra("platformFenceJson", fenceJson)
-        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
-        Handler(Looper.getMainLooper()).postDelayed({
-          requests.remove(id)?.invoke(Result.failure(IllegalStateException("Background service start timed out")))
-        }, 8_000)
+        val intent = serviceIntent(context).putExtra("requestId", start.id)
+        val component = if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+        check(component != null) { "Background service unavailable" }
+        main.postDelayed(start.timeout, 4_000L)
+        publish(context, client)
       } catch (error: Exception) {
-        requests.remove(id)?.invoke(Result.failure(error))
+        stop(context, startError(error))
       }
     }
 
-    internal fun stop(context: Context) {
-      desiredEnabled = false
-      desiredGeneration.incrementAndGet()
-      running = false
-      context.stopService(Intent(context, CetusBackgroundService::class.java))
-      onStopped?.invoke()
+    internal fun detach(context: Context, client: Client) {
+      if (Looper.myLooper() != Looper.getMainLooper()) {
+        main.post { detach(context, client) }
+        return
+      }
+      if (active?.session?.client === client || pending?.session?.client === client) {
+        enabled = false
+        interrupted = false
+        stop(context)
+      }
     }
+
+    internal fun platformLoginChanged(context: Context) {
+      // The login fence changes synchronously. OS service cleanup belongs on the main thread.
+      loginEpoch.incrementAndGet()
+      main.post { stopRetiredLogin(context) }
+    }
+
+    private fun stopRetiredLogin(context: Context) {
+      val current = active?.session ?: pending?.session ?: return
+      if (current.loginEpoch == loginEpoch.get()) return
+      enabled = false
+      interrupted = false
+      stop(context)
+    }
+
+    private fun serviceIntent(context: Context) = Intent(context, CetusBackgroundService::class.java)
+
+    private fun takePending(): StartRequest? = pending?.also {
+      pending = null
+      main.removeCallbacks(it.timeout)
+    }
+
+    private fun stop(context: Context, stoppedReason: String? = null) {
+      reason = stoppedReason
+      val start = takePending()
+      val previous = active
+      val client = previous?.session?.client ?: start?.session?.client
+      active = null
+      activeLoginEpoch = null
+      previous?.release()
+      if (!writeMarkers(context)) reason = "startFailed"
+      if (previous != null || start != null) context.stopService(serviceIntent(context))
+      publish(context, client, start?.complete)
+    }
+
+    private fun publish(context: Context, client: Client?, complete: ((Map<String, Any?>) -> Unit)? = null) {
+      val state = snapshot(context)
+      client?.publish(state)
+      complete?.invoke(state)
+    }
+
+    private fun backgroundRestricted(context: Context): Boolean? = if (Build.VERSION.SDK_INT >= 28) {
+      runCatching { context.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted }.getOrNull()
+    } else null
+
+    private fun startError(error: Exception): String = if (Build.VERSION.SDK_INT >= 31 && error is android.app.ForegroundServiceStartNotAllowedException) {
+      "startDenied"
+    } else "startFailed"
+
+    private fun inbox(context: Context) = PlatformNotificationInbox.get(context)
+
+    private fun isCurrentBackgroundLogin(context: Context, key: String): Boolean =
+      inbox(context).isCurrentBackgroundLogin(key)
+
+    private fun canStart(context: Context, session: Session): Boolean =
+      canKeepRunning(context, session) && passesPlatformFence(context, session.proof)
+
+    private fun canKeepRunning(context: Context, session: Session): Boolean = session.loginEpoch == loginEpoch.get() &&
+      (session.loginKey?.let { isCurrentBackgroundLogin(context, it) } ?: passesPlatformFence(context, session.proof))
+
+    private fun passesPlatformFence(context: Context, proof: Proof): Boolean = runCatching {
+      val scope = PlatformNotificationInbox.scopeFromJson(JSONObject(proof.scopeJson)) ?: return false
+      val fence = PlatformNotificationInbox.fenceFromJson(JSONObject(proof.fenceJson)) ?: return false
+      inbox(context).activeBinding(scope)?.fence == fence
+    }.getOrDefault(false)
+
+    private fun recoverMarkers(context: Context) {
+      if (recovered) return
+      val marker = runCatching { JSONObject(String(markerFile(context).readFully(), Charsets.UTF_8)) }.getOrNull()
+      userStopped = marker?.optBoolean("userStopped") == true
+      val pid = marker?.optInt("runningPid") ?: 0
+      val since = marker?.optLong("runningSince") ?: 0L
+      if (pid != 0 && since > 0L) {
+        interrupted = true
+        if (Build.VERSION.SDK_INT >= 30) {
+          // The system Active apps Stop button kills the process without onDestroy.
+          val exit = runCatching {
+            context.getSystemService(ActivityManager::class.java)
+              ?.getHistoricalProcessExitReasons(context.packageName, pid, 1)?.firstOrNull()
+          }.getOrNull()
+          if (exit != null && CetusBackgroundPolicy.hasUserStopEvidence(since, exit.timestamp, exit.reason)) userStopped = true
+        }
+        writeMarkers(context)
+      }
+      recovered = true
+    }
+
+    private fun markerFile(context: Context) = AtomicFile(File(context.noBackupFilesDir, STOP_MARKER))
+
+    private fun writeMarkers(context: Context, pid: Int = 0, since: Long = 0L): Boolean = runCatching {
+      val data = JSONObject().put("userStopped", userStopped).put("runningPid", pid).put("runningSince", since)
+      val file = markerFile(context)
+      val stream = file.startWrite()
+      try {
+        stream.write(data.toString().toByteArray(Charsets.UTF_8))
+        file.finishWrite(stream)
+      } catch (error: Exception) {
+        file.failWrite(stream)
+        throw error
+      }
+    }.isSuccess
   }
 }

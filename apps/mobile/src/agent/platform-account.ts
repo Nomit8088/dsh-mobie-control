@@ -226,6 +226,7 @@ export interface PlatformScopeAcceptInput {
   readonly generation: PlatformTransportGeneration;
   /** The verified BusinessLease that backs this binding (exact-principal checked against the live session). */
   readonly lease: BusinessLease;
+  readonly retainOtherHost?: boolean;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }
@@ -1577,16 +1578,19 @@ export class PlatformAccountClient {
     if (!platformGenerationMatches(input.generation, this.generation) || this.session?.loginSessionId !== session.loginSessionId) {
       return fail("stale-generation", true);
     }
-    return this.commitScope(scope, session, input.generation);
+    return this.commitScope(scope, session, input);
   }
 
   private async commitScope(
     scope: PlatformScope,
     session: PlatformSessionRecord,
-    generation: PlatformTransportGeneration,
+    input: PlatformScopeAcceptInput,
   ): Promise<PlatformAccountResult<PlatformScope>> {
     const previous = await this.readPersistedScope();
-    if (previous !== null && !platformScopeMatches(previous, scope)) {
+    if (input.signal?.aborted) return fail("cancelled", true);
+    const retain = input.retainOtherHost && previous?.accountId === scope.accountId
+      && previous.registrationId === scope.registrationId && previous.hostId !== scope.hostId;
+    if (previous !== null && !platformScopeMatches(previous, scope) && !retain) {
       // New binding for a DIFFERENT scope (e.g. same host, different account): retire the previous
       // scope first so its partitions can never be read under the new account.
       this.fireInvalidation("switch", true);
@@ -1604,7 +1608,7 @@ export class PlatformAccountClient {
     }
     // Fence AFTER the durable write: a concurrent login/switch/logout during the awaits must not leave
     // a committed scope for a superseded principal.
-    if (!platformGenerationMatches(generation, this.generation)
+    if (!platformGenerationMatches(input.generation, this.generation)
       || this.session === null
       || this.session.loginSessionId !== session.loginSessionId
       || this.session.accountId !== session.accountId) {

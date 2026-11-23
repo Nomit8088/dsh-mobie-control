@@ -241,10 +241,22 @@ export interface NativePlatformInboxRecord {
   expiresAt?: number;
 }
 
+export interface NativeBackgroundState {
+  enabled: boolean;
+  running: boolean;
+  status: "off" | "starting" | "running" | "stopping" | "stopped" | "restricted";
+  reason?: "notForeground" | "backgroundRestricted" | "platformFence" | "userStopped" | "startDenied" | "startFailed";
+  userStopped: boolean;
+  backgroundRestricted?: boolean;
+}
+
 /** Native module surface of `DshMobileNative` (Android only). */
 export interface DshMobileNativeApi {
   /** Only the current, explicitly enabled runtime; does not restart after process reclamation. */
-  syncBackgroundState(state: { enabled: boolean; hostNames: string[]; platformScopeJson?: string; platformFenceJson?: string }): Promise<{ enabled: boolean; running: boolean }>;
+  syncBackgroundState(state: { enabled: boolean; hostNames?: string[]; configuredCount?: number; connectedCount?: number;
+    userInitiated?: boolean; loginKey?: string; platformScopeJson?: string; platformFenceJson?: string }): Promise<NativeBackgroundState>;
+  getBackgroundState?(): Promise<NativeBackgroundState>;
+  showTestNotification?(): Promise<"posted" | "blocked" | "notForeground" | "failed">;
   notificationPermission(): Promise<NativeNotificationPermission>;
   requestNotificationPermission(): Promise<NativeNotificationPermission>;
   openNotificationSettings(): Promise<void>;
@@ -429,6 +441,10 @@ export interface DshMobileNativeApi {
   platformSecureKeys(prefix: string): Promise<string[]>;
 
   // ---- platform notification scope lifecycle + inbox (phase C item 19) -----------------
+  platformNotificationsSetLogin?(loginKey: string | null): boolean;
+  platformNotificationsRebindScopeForLogin?(scope: NativePlatformScopeRecord, fence: NativePlatformFenceRecord, loginKey: string): Promise<boolean>;
+  platformNotificationsBindScopeForLogin?(scope: NativePlatformScopeRecord, fence: NativePlatformFenceRecord, loginKey: string): Promise<boolean>;
+  platformNotificationsCancel?(scope: NativePlatformScopeRecord, fence: NativePlatformFenceRecord, id: string): Promise<boolean>;
   platformNotificationsBindScope(scope: NativePlatformScopeRecord, fence: NativePlatformFenceRecord): Promise<boolean>;
   platformNotificationsClearScope(): Promise<boolean>;
   platformNotificationsActiveScope(): Promise<NativePlatformScopeRecord | null>;
@@ -457,6 +473,7 @@ export interface DshMobileNativeApi {
 export type DshMobileNativeEvents = {
   onSpeechEvent: (event: SpeechNativeEvent) => void;
   onNotificationAction: (action: NativeNotificationAction) => void;
+  onBackgroundState: (snapshot: NativeBackgroundState) => void;
   onSocketEvent: (event: NativeSocketEvent) => void;
   onUpdateDownloadEvent: (snapshot: NativeUpdateDownloadState) => void;
 };

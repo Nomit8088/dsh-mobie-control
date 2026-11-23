@@ -31,6 +31,7 @@ export interface PlatformNotificationDestination {
   fence: PlatformRuntimeFence;
   sessionId: string;
   accessRevision?: number;
+  pending?: { kind: "approval" | "question"; pendingId: string };
   expiresAt: number;
 }
 

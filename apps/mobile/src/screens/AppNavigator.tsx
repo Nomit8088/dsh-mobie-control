@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, BackHandler, Text, View } from "react-native";
+import { ActivityIndicator, Alert, AppState, BackHandler, Text, View } from "react-native";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
@@ -27,7 +27,7 @@ export function AppNavigator() {
   const bootError = useAppStore((state) => state.bootError);
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
-  const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, pluginClipboard } = useAppStore(state => state.deps);
+  const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, pluginClipboard, observePlatformNotificationTaps } = useAppStore(state => state.deps);
   const back = useAppStore(state => state.back);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
   const [newSession, setNewSession] = useState<NewSessionDraftTarget | null>(null);
@@ -58,6 +58,27 @@ export function AppNavigator() {
     });
     return () => subscription.remove();
   }, [business, newSession, store]);
+
+  useEffect(() => {
+    if (!ready || !business) return;
+    let revision = 0;
+    const open = (run: (current: () => boolean) => Promise<ReturnType<NonNullable<typeof business>["getSnapshot"]>["active"] | undefined>) => {
+      if (draftBusy.current) return;
+      const attempt = ++revision;
+      const routesBefore = store.getState().routes;
+      const current = () => revision === attempt && store.getState().routes === routesBefore && AppState.currentState === "active";
+      void run(current).then(active => {
+        if (!current()) return;
+        if (!active) Alert.alert("无法打开提醒", "提醒已过期，或当前无法访问该会话。");
+        else {
+          setNewSession(null);
+          store.setState({ routes: [{ name: "home" }] });
+        }
+      });
+    };
+    const stopOnline = observePlatformNotificationTaps?.(target => open(current => business.openFromNotification(target, current)));
+    return () => { revision++; stopOnline?.(); };
+  }, [business, observePlatformNotificationTaps, ready, store]);
 
   if (!ready) {
     return (

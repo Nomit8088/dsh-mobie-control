@@ -59,7 +59,7 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["account/context/v1", "schedule/read", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run", "plugin/interactions/v1", "host/info", "notification/subscribe", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device"];
+export declare const BRIDGE_CAPABILITIES: readonly ["account/context/v1", "schedule/read", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run", "plugin/interactions/v1", "host/info", "notification/subscribe", "notification/pending", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_SESSION_GOAL_GET: "session/goal/get";
 export declare const CAP_SESSION_GOAL_UPDATE: "session/goal/update";
@@ -95,6 +95,8 @@ export declare const DEVICE_CONTROL_LIMITS: {
 export declare const CAP_WORKSPACE_LIST: "workspace/list";
 /** Optional host-wide, explicitly subscribed live notification stream. */
 export declare const CAP_NOTIFICATION_SUBSCRIBE: "notification/subscribe";
+/** Optional live-only pending reminder lifecycle. No subscription or replay. */
+export declare const CAP_NOTIFICATION_PENDING: "notification/pending";
 /**
  * Capability bit gating pending-inbox mutation (protocol §5.13).
  *

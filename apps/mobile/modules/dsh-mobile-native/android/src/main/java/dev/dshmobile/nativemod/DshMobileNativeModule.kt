@@ -57,7 +57,7 @@ class DshMobileNativeModule : Module() {
   // Platform (phase C, items 16-18): an independent, system-CA HTTPS client over the embedded
   // Tailnet plus the encrypted platform credential store. Configured once at bootstrap from JS.
   @Volatile private var platformTransport: PlatformApiTransport? = null
-  private val platformSecureStore by lazy { PlatformSecureStore(appContext.applicationContext) }
+  private val platformSecureStore by lazy { PlatformSecureStore.get(appContext.applicationContext) }
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
   private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
@@ -85,11 +85,23 @@ class DshMobileNativeModule : Module() {
   private val notificationListener: (Map<String, Any?>) -> Unit = { sendEvent("onNotificationAction", it) }
   private var backgroundTaskContext: ReactContext? = null
   private var backgroundTaskId: Int? = null
+  private val backgroundClient = CetusBackgroundService.Client(
+    ::startBackgroundTimers,
+    ::stopBackgroundTimers,
+    { state -> sendEvent("onBackgroundState", state) },
+  )
+
+  private fun backgroundActionIsForeground(): Boolean {
+    val react = appContext.reactContext as? ReactContext ?: return false
+    val activity = appContext.currentActivity ?: return false
+    val keyguard = activity.getSystemService(android.app.KeyguardManager::class.java)
+    return react.lifecycleState == com.facebook.react.common.LifecycleState.RESUMED &&
+      !activity.isFinishing && !activity.isDestroyed && activity.window.decorView.isShown && keyguard?.isKeyguardLocked == false
+  }
 
   private fun startBackgroundTimers(scopeJson: String, fenceJson: String) {
-    if (backgroundTaskId != null) return
     val context = appContext.reactContext as? ReactContext ?: throw IllegalStateException("React runtime is unavailable")
-    backgroundTaskContext = context
+    check(context.hasActiveReactInstance()) { "React runtime is unavailable" }
     backgroundTaskId = HeadlessJsTaskContext.getInstance(context).startTask(
       HeadlessJsTaskConfig("CetusBackgroundConnection", Arguments.createMap().apply {
         putString("platformMarker", "CONFIGURED")
@@ -97,12 +109,14 @@ class DshMobileNativeModule : Module() {
         putString("platformScopeJson", scopeJson)
         putString("platformFenceJson", fenceJson)
       }, 0, true))
-    CetusBackgroundService.onStopped = { stopBackgroundTimers() }
+    backgroundTaskContext = context
   }
+
   private fun stopBackgroundTimers() {
     val context = backgroundTaskContext
     val id = backgroundTaskId
-    backgroundTaskId = null; backgroundTaskContext = null
+    backgroundTaskId = null
+    backgroundTaskContext = null
     if (context != null && id != null) HeadlessJsTaskContext.getInstance(context).finishTask(id)
   }
   private fun readNotificationPermission(complete: (Map<String, Any?>) -> Unit) {
@@ -207,7 +221,7 @@ class DshMobileNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent")
+    Events("onSocketEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState")
 
     // Synchronous JSI setter retires a queued MAIN effect before it touches the clipboard.
     Function("setPluginCopyOwner") { token: String ->
@@ -235,28 +249,27 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("speechCancel") { requestId: String -> speechRecognizer.cancel(requestId) }.runOnQueue(Queues.MAIN)
     OnActivityEntersBackground { pluginEffectsForeground = false; pluginCopyOwner = ""; speechRecognizer.setForeground(false) }
 
-
+    AsyncFunction("getBackgroundState") {
+      CetusBackgroundService.snapshot(appContext.applicationContext)
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("syncBackgroundState") { state: Map<String, Any?>, promise: Promise ->
       try {
         val enabled = state["enabled"] as? Boolean ?: throw IllegalArgumentException("enabled is required")
-        val names = (state["hostNames"] as? List<*>)?.map { it as? String ?: throw IllegalArgumentException("Invalid host name") }
-          ?: emptyList()
-        val scopeJson = state["platformScopeJson"] as? String
-        val fenceJson = state["platformFenceJson"] as? String
-        CetusBackgroundService.sync(appContext.applicationContext, enabled, names, scopeJson, fenceJson) { result ->
-          result.fold(onSuccess = { value ->
-            try {
-              if (value["running"] == true && scopeJson != null && fenceJson != null) {
-                startBackgroundTimers(scopeJson, fenceJson)
-              } else stopBackgroundTimers()
-              promise.resolve(value)
-            } catch (error: Throwable) {
-              CetusBackgroundService.stop(appContext.applicationContext)
-              promise.reject("ERR_BACKGROUND_RUNTIME", error.message, error)
-            }
-          }, onFailure = { error -> promise.reject("ERR_BACKGROUND_START", error.message, error) })
-        }
-      } catch (error: Throwable) { promise.reject("ERR_BACKGROUND_START", error.message, error) }
+        CetusBackgroundService.sync(
+          appContext.applicationContext,
+          backgroundClient,
+          enabled,
+          CetusBackgroundPolicy.summary(state),
+          state["platformScopeJson"] as? String,
+          state["platformFenceJson"] as? String,
+          state["loginKey"] as? String,
+          backgroundActionIsForeground(),
+          state["userInitiated"] == true,
+        ) { promise.resolve(it) }
+      } catch (error: Exception) { promise.reject("ERR_BACKGROUND_START", error.message, error) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("showTestNotification") {
+      if (backgroundActionIsForeground()) notifications().showTestNotification() else "notForeground"
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("notificationPermission") { promise: Promise ->
       try { readNotificationPermission { promise.resolve(it) } }
@@ -329,9 +342,7 @@ class DshMobileNativeModule : Module() {
       speechRecognizer.destroy()
       networkStatus.stop()
       notifications().removeListener(notificationListener)
-      CetusBackgroundService.stop(appContext.applicationContext)
-      stopBackgroundTimers()
-      CetusBackgroundService.onStopped = null
+      CetusBackgroundService.detach(appContext.applicationContext, backgroundClient)
       controlRuntime().stopAll()
       documentPicker.cancel()
       diagnosticExporter.destroy()
@@ -699,9 +710,37 @@ class DshMobileNativeModule : Module() {
     }
 
     // ------------------------------------------------------------------------------------
-    // Platform notification scope lifecycle + inbox (phase C, item 19). Thin bindings over
-    // app-notify's already-working CetusNotifications / PlatformNotificationInbox internals.
+    // Platform notification scope lifecycle and inbox.
     // ------------------------------------------------------------------------------------
+
+    Function("platformNotificationsSetLogin") { loginKey: String? ->
+      val context = appContext.applicationContext
+      notifications().setPlatformLogin(loginKey) { CetusBackgroundService.platformLoginChanged(context) }
+    }
+
+    AsyncFunction("platformNotificationsBindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
+      try {
+        promise.resolve(notifications().bindPlatformScope(requireScope(scopeJson), requireFence(fenceJson), loginKey))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsRebindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
+      try {
+        promise.resolve(notifications().bindPlatformScope(requireScope(scopeJson), requireFence(fenceJson), loginKey, freshProof = true))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformNotificationsCancel") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, id: String, promise: Promise ->
+      try {
+        promise.resolve(notifications().cancelPlatformNotification(requireScope(scopeJson), requireFence(fenceJson), id))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
 
     AsyncFunction("platformNotificationsBindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
       try {
@@ -816,7 +855,7 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("platformNotificationsMarkRetired") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
       try {
         promise.resolve(
-          PlatformNotificationInbox.get(appContext.applicationContext).markRetired(requireScope(scopeJson), categories),
+          notifications().retirePlatformScope(requireScope(scopeJson), categories).retired,
         )
       } catch (error: Throwable) {
         promise.rejectNative(error)

@@ -96,6 +96,7 @@ export class PlatformComputers {
   private state = empty;
   private owner: Owner | null = null;
   private foreground = false;
+  private backgroundRetention = false;
   private registration: { registrationId: string; epoch: number } | null = null;
   private request: { controller: AbortController; done: Promise<void> } | null = null;
   private retry: ReturnType<typeof setTimeout> | undefined;
@@ -129,7 +130,19 @@ export class PlatformComputers {
     if (foreground) {
       this.syncSession();
       void this.refresh();
-    } else {
+    } else if (!this.backgroundRetention) {
+      this.cancelRefresh();
+      if (this.state.refreshing) this.publish({ ...this.state, refreshing: false });
+    }
+  }
+
+  setBackgroundRetention(enabled: boolean): void {
+    if (this.backgroundRetention === enabled) return;
+    this.backgroundRetention = enabled;
+    if (enabled) {
+      this.syncSession();
+      void this.refresh();
+    } else if (!this.foreground) {
       this.cancelRefresh();
       if (this.state.refreshing) this.publish({ ...this.state, refreshing: false });
     }
@@ -220,7 +233,7 @@ export class PlatformComputers {
 
   private loadList(attempt: number): Promise<void> {
     const owner = this.owner;
-    if (!owner || !this.foreground || !this.current(owner)) return Promise.resolve();
+    if (!owner || (!this.foreground && !this.backgroundRetention) || !this.current(owner)) return Promise.resolve();
     if (this.request) return this.request.done;
     clearTimeout(this.retry);
     const controller = new AbortController();
@@ -243,6 +256,7 @@ export class PlatformComputers {
       const delay = retryDelays[attempt];
       const retry = result.ok ? result.value.some(row => row.pendingModeOperationId !== null) : result.recoverable;
       if (delay !== undefined && retry) this.retry = setTimeout(() => void this.loadList(attempt + 1), delay);
+      else if (this.backgroundRetention) this.retry = setTimeout(() => void this.loadList(0), 30_000);
     });
     this.request = { controller, done };
     this.publish({ ...this.state, refreshing: true });

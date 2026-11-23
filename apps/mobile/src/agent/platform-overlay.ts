@@ -15,6 +15,7 @@ export class PlatformOverlay {
   private state: PlatformOverlayState = "idle";
   private readonly listeners = new Set<() => void>();
   private foreground = false;
+  private backgroundRetention = false;
   private timer?: ReturnType<typeof setTimeout>;
   private active?: AbortController;
   private wake = false;
@@ -62,15 +63,26 @@ export class PlatformOverlay {
     if (this.foreground === active) return;
     this.foreground = active;
     if (active) this.refresh();
-    else {
-      clearTimeout(this.timer);
-      this.active?.abort();
+    else if (!this.backgroundRetention) this.pausePolling();
+  }
+
+  setBackgroundRetention(enabled: boolean): void {
+    if (this.backgroundRetention === enabled) return;
+    this.backgroundRetention = enabled;
+    if (!this.foreground) {
+      if (enabled) this.refresh();
+      else this.pausePolling();
     }
+  }
+
+  private pausePolling(): void {
+    clearTimeout(this.timer);
+    this.active?.abort();
   }
 
   refresh(options?: { recover?: boolean }) {
     if (options?.recover) this.manualRecoverRequested = true;
-    if (!this.foreground) return;
+    if (!this.foreground && !this.backgroundRetention) return;
     clearTimeout(this.timer);
     if (this.active) { this.wake = true; return; }
     void this.run();
@@ -127,9 +139,9 @@ export class PlatformOverlay {
         await this.stopNode().catch(() => {});
       }
       this.active = undefined;
-      if (this.foreground) {
+      if (this.foreground || this.backgroundRetention) {
         this.failures = this.state === "retrying" ? Math.min(5, this.failures + 1) : 0;
-        const delay = this.failures ? Math.min(60_000, 2_000 * 2 ** (this.failures - 1)) : 5_000;
+        const delay = this.failures ? Math.min(60_000, 2_000 * 2 ** (this.failures - 1)) : this.foreground ? 5_000 : 30_000;
         this.timer = setTimeout(() => this.refresh(), this.wake ? 0 : delay);
       }
     }
@@ -170,6 +182,13 @@ export class PlatformOverlay {
       this.publish("retrying");
     }
     const registration = { registrationId: phone.registrationId, epoch: phone.registrationEpoch };
+    if (!this.foreground && (phone.overlayStatus !== "enrolled" || this.confirmed?.registrationId !== registration.registrationId
+      || this.confirmed.epoch !== registration.epoch)) {
+      this.onRegistrationChecked?.(null);
+      this.publish("retrying");
+      await this.stopNode();
+      return;
+    }
     this.onRegistrationChecked?.(phone.overlayStatus === "revoked" ? null : registration);
 
     const isOnline = (snapshot: TailnetSnapshot) => snapshot.state === "running" && snapshot.online === true;
@@ -231,6 +250,7 @@ export class PlatformOverlay {
     }
     if (!((inProgress || phone.overlayStatus === "enrolled" || phone.overlayStatus === "pending") && canReport(node))) {
       if ((inProgress || phone.overlayStatus === "enrolled" || phone.overlayStatus === "pending") && node.state === "starting") { this.publish("enrolling"); return; }
+      if (!this.foreground) { this.publish("retrying"); return; }
       this.publish("enrolling");
       const credentials = await this.account.enrollOverlay(id, signal);
       if (signal.aborted) return;

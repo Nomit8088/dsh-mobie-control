@@ -250,7 +250,7 @@ test("management checks do not switch the current computer and disconnect only o
       ? { ok: false, error: "server", code: "permission/denied", detail: "missing-phone-grant" }
       : currentFailure ?? { ok: true, value: f.verifiedBinding } },
     onHostAccessChecked: (event) => access.push(event),
-    notifications: { unbindScope: async (scope) => { unbound.push(scope.hostId); } },
+    notifications: { retire: async () => ({ completed: true }), unbindScope: async (scope) => { unbound.push(scope.hostId); } },
   });
   t.after(() => store.disconnect());
   assert.equal((await store.connect({ hostId: HOST_ID, registrationId: f.registrationId })).ok, true);

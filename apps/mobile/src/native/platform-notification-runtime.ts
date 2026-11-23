@@ -402,6 +402,7 @@ export interface PlatformInboxRecord {
   kind: string;
   sessionId?: string;
   accessRevision?: number;
+  pendingId?: string;
   actionIds: readonly string[];
   createdAt: number;
   expiresAt?: number;
@@ -416,7 +417,10 @@ export interface PlatformInboxRecord {
 export interface PlatformNotificationNativeBridge {
   listInbox(scopeKey: string): Promise<readonly PlatformInboxRecord[]>;
   record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence, alert?: boolean): Promise<void>;
-  bindScope?(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<boolean>;
+  setLogin?(loginKey: string | null): boolean;
+  bindScope?(scope: PlatformScope, fence: PlatformRuntimeFence, loginKey?: string): Promise<boolean>;
+  rebindScope?(scope: PlatformScope, fence: PlatformRuntimeFence, loginKey: string): Promise<boolean>;
+  cancel?(scope: PlatformScope, fence: PlatformRuntimeFence, id: string): Promise<boolean>;
   unbindScope?(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void>;
   retireSession?(scope: PlatformScope, fence: PlatformRuntimeFence, sessionId: string): Promise<void>;
   markRetired(scopeKey: string, categories: readonly string[]): Promise<void>;
@@ -450,7 +454,9 @@ export interface PlatformNotificationRuntime {
   isRetired(scope: PlatformScope): boolean;
   /** Ordered durable retirement; safe under crash (scope stays retired). */
   retire(scope: PlatformScope): Promise<RetirementResult>;
-  bindScope(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<boolean>;
+  setLogin(loginKey: string | null): boolean;
+  bindScope(scope: PlatformScope, fence: PlatformRuntimeFence, isCurrent?: () => boolean): Promise<boolean>;
+  cancel(scope: PlatformScope, fence: PlatformRuntimeFence, id: string): Promise<boolean>;
   unbindScope(scope: PlatformScope, fence: PlatformRuntimeFence): Promise<void>;
   retireSession(scope: PlatformScope, fence: PlatformRuntimeFence, sessionId: string): Promise<void>;
   record(record: PlatformInboxRecord, scope: PlatformScope, fence: PlatformRuntimeFence, alert?: boolean): Promise<void>;
@@ -487,6 +493,7 @@ export function createPlatformNotificationRuntime(
     return marker?.fenceKey === fenceKey(fence) && marker.sessions.has(sessionId);
   };
   let nativeTransitions = Promise.resolve();
+  let loginKey: string | null | undefined;
   function transition<T>(run: () => Promise<T>): Promise<T> {
     const result = nativeTransitions.then(run);
     nativeTransitions = result.then(() => {}, () => {});
@@ -523,25 +530,43 @@ export function createPlatformNotificationRuntime(
     async retire(scope) {
       ensure();
       const plan = planNotificationRetirement(scope);
-      const result = await executeNotificationRetirement(scope, {
-        markRetired: async () => {
-          if (bridge) await bridge.markRetired(plan.scopeKey, plan.categories);
-          retired.add(plan.scopeKey);
-        },
-        cancelVisible: async () => {
-          if (bridge) await bridge.cancelVisible(plan.scopeKey);
-        },
-        clearRecords: async () => {
-          if (bridge) await bridge.clearRecords(plan.scopeKey);
-        },
-      });
-      // A crash/failure after the durable marker still leaves the scope retired; mirror that.
-      if (result.retired) retired.add(plan.scopeKey);
-      return result;
+      // Fence this scope synchronously; share the queue with native bind/unbind.
+      retired.add(plan.scopeKey);
+      return transition(() => executeNotificationRetirement(scope, {
+        markRetired: async () => { await bridge?.markRetired(plan.scopeKey, plan.categories); },
+        cancelVisible: async () => { await bridge?.cancelVisible(plan.scopeKey); },
+        clearRecords: async () => { await bridge?.clearRecords(plan.scopeKey); },
+      }));
     },
-    bindScope(scope, fence) {
+    setLogin(key) {
       ensure();
-      return transition(async () => !retired.has(platformScopeKey(scope)) && (await bridge?.bindScope?.(scope, fence) ?? false));
+      if (loginKey === key) return true;
+      if (bridge?.setLogin && !bridge.setLogin(key)) return false;
+      if (bridge?.setLogin) {
+        loginKey = key;
+        sessionMarkers.clear();
+      }
+      return true;
+    },
+    bindScope(scope, fence, isCurrent) {
+      ensure();
+      const expected = loginKey;
+      return transition(async () => {
+        if (expected === null || loginKey !== expected || isCurrent?.() === false) return false;
+        const key = platformScopeKey(scope);
+        const rebound = expected && isCurrent && bridge?.rebindScope;
+        if (rebound) {
+          const bound = await rebound(scope, fence, expected);
+          if (!bound || isCurrent() === false || loginKey !== expected) return false;
+          retired.delete(key);
+          return true;
+        }
+        return !retired.has(key) && (await bridge?.bindScope?.(scope, fence, expected) ?? false);
+      });
+    },
+    cancel(scope, fence, id) {
+      ensure();
+      return transition(async () => await bridge?.cancel?.(scope, fence, id) ?? false);
     },
     unbindScope(scope, fence) {
       ensure();

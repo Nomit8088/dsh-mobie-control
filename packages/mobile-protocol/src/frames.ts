@@ -6,7 +6,7 @@ import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION, type Limits 
 import { BridgeError, type WireError } from "./errors.ts";
 import { utf8 } from "./util.ts";
 import { isDeviceControlMethod, validateDeviceControlArgs, parseDeviceControlEvent, type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
-import type { NotificationEventFrame } from "./notifications.ts";
+import type { NotificationEventFrame, PendingNotificationFrame } from "./notifications.ts";
 export type TransportKind = "tailnet";
 
 export interface HostInfo {
@@ -292,6 +292,7 @@ export type OutboundFrame =
   | ResFrame
   | EventFrame
   | NotificationEventFrame
+  | PendingNotificationFrame
   | import("./platform-session-access.ts").SessionAccessRevokedFrame
   | AssistantFrame
   | SubEndFrame

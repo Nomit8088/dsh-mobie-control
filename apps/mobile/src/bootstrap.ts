@@ -14,6 +14,9 @@
  */
 import { Alert, Linking, Platform } from "react-native";
 import * as ExpoCrypto from "expo-crypto";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { utf8 } from "@dsh-mobile/protocol";
 
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
@@ -54,7 +57,11 @@ import { createPlatformNotificationRuntime } from "./native/platform-notificatio
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
-import { PlatformComputers } from "./store/platform-computers.ts";
+import { allowsCachedHost, PlatformComputers } from "./store/platform-computers.ts";
+import { PlatformBackground } from "./store/platform-background.ts";
+import { createPlatformHostPreferences } from "./store/platform-host-preferences.ts";
+import { createPlatformNotificationTaps } from "./native/platform-notification-taps.ts";
+import { createPlatformBackgroundService } from "./native/platform-background-service.ts";
 import { createNotificationSettings } from "./native/notification-settings.ts";
 import { resolveAppVersion } from "./version.ts";
 
@@ -110,6 +117,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformBusiness: PlatformBusinessStore | undefined;
   let platformRecent: PlatformRecentSessions | undefined;
   let platformComputers: PlatformComputers | undefined;
+  let platformBackground: PlatformBackground | undefined;
   let update: ApkUpdateBridge | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
@@ -117,6 +125,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const platformBootId = ExpoCrypto.randomUUID();
       // Platform-scoped native notifications. The durable retirement hook runs on
       // logout/switch BEFORE the account client deletes local scope state (fail closed).
+      let nativeLoginKey: string | null = null;
       const notifications = createPlatformNotificationRuntime({ bridge: createNativePlatformNotificationBridge() });
       await notifications.init();
       const platformTransport = await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId });
@@ -136,6 +145,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
         onInvalidated: event => {
           if (!event.bindingOnly) {
+            notifications.setLogin(null);
+            nativeLoginKey = null;
+            platformBackground?.invalidate();
+            platformBusiness?.invalidateConnections();
             recent.setSession(null);
             platformOverlay?.invalidate();
           }
@@ -160,9 +173,27 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const loadRecentDisplay = () => computers.loadPreferences(recent.getSnapshot().hosts.map(row => row.hostId));
       loadRecentDisplay();
       recent.subscribe(loadRecentDisplay);
+      // Preserve the implicit result-reminder behavior only for the previously configured account.
+      const migrationKey = "dsh-mobile.platform.legacy-notification-account.v1";
+      let legacyNotificationAccount = await platformStorage.get(migrationKey).catch(() => "");
+      if (legacyNotificationAccount === null) {
+        legacyNotificationAccount = platformClient.getScope()?.accountId ?? "";
+        await platformStorage.set(migrationKey, legacyNotificationAccount || "none").catch(() => {});
+      }
+      const syncNativeLogin = () => {
+        const session = platformClient.getAuthorizedSession();
+        const registration = computers.getRegistration();
+        const next = session && registration ? bytesToHex(sha256(utf8(JSON.stringify([
+          session.platformId, session.platformOrigin, session.accountId, session.loginSessionId,
+          registration.registrationId, registration.epoch, session.deviceKeyFingerprint,
+        ])))) : null;
+        if (notifications.setLogin(next)) nativeLoginKey = next;
+      };
       platformClient.subscribeSession(() => {
         computers.syncSession();
         recent.setSession(platformClient.getAuthorizedSession());
+        syncNativeLogin();
+        platformBackground?.schedule();
       });
       platformBusiness = new PlatformBusinessStore({
         account: platformClient,
@@ -174,13 +205,50 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         settings: settingsStore,
         newSessionSettings: createSecureStore("dsh-mobile/new-session-drafts/v1/", { strict: true }),
         recent,
+        verifiedRegistration: computers.getRegistration,
+        allowsReminder: (hostId, kind) => platformBackground?.allowsReminder(hostId, kind) ?? false,
         onHostAccessChecked: result => computers.noteHostAccess(result),
       });
+      const business = platformBusiness;
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {
         onRegistrationChecked: registration => {
+          const previous = computers.getRegistration();
           computers.confirmRegistration(registration);
-          if (recent.confirmRegistration(registration)) platformBusiness?.disconnect();
+          if (previous && (registration?.registrationId !== previous.registrationId || registration.epoch !== previous.epoch)) {
+            platformBackground?.invalidate();
+            business.invalidateConnections();
+          }
+          syncNativeLogin();
+          recent.confirmRegistration(registration);
+          platformBackground?.schedule();
         },
+      });
+      const overlay = platformOverlay;
+      platformBackground = new PlatformBackground({
+        admission: () => {
+          const session = platformClient.getAuthorizedSession();
+          const registration = computers.getRegistration();
+          if (!session || !registration) return null;
+          const { accountId, loginSessionId } = session;
+          const platformId = PLATFORM_AUTHORITY_ID;
+          const { registrationId, epoch } = registration;
+          const { rows, denied } = computers.getSnapshot();
+          return { identity: { platformId, platformOrigin, accountId, registrationId }, loginSessionId, registrationEpoch: epoch,
+            overlayReady: overlay.getReadyRegistrationId() === registrationId,
+            hosts: (rows ?? []).map(row => ({ hostId: row.hostId, canConnect: allowsCachedHost(row, accountId), denied: denied.has(row.hostId) })) };
+        },
+        preferences: createPlatformHostPreferences(platformStorage),
+        service: createPlatformBackgroundService(nativeModule, () => nativeLoginKey),
+        hold: (hostId, signal, onClosed) => business.holdBackground(hostId, computers.getRegistration()?.registrationId ?? "", signal, onClosed),
+        legacyTurnResults: identity => legacyNotificationAccount === identity.accountId,
+      });
+      const background = platformBackground;
+      computers.subscribe(() => background.schedule());
+      overlay.subscribe(() => background.schedule());
+      background.subscribe(() => {
+        const running = background.getSnapshot().service?.running === true;
+        overlay.setBackgroundRetention(running);
+        computers.setBackgroundRetention(running);
       });
       platformRecent = recent;
       platformComputers = computers;
@@ -265,6 +333,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformBusiness ? { platformBusiness } : {}),
     ...(platformRecent ? { platformRecent } : {}),
     ...(platformComputers ? { platformComputers } : {}),
+    ...(platformBackground ? { platformBackground } : {}),
+    ...(platformBusiness ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule) } : {}),
     notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({
       appVersion,

@@ -275,6 +275,7 @@ function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootE
     const foreground = (active: boolean) => {
       store.getState().setForeground(active);
       deps.platformComputers?.setForeground(active);
+      deps.platformBackground?.setForeground(active);
     };
     foreground(AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", next => foreground(next === "active"));

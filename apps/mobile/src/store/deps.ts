@@ -1,3 +1,4 @@
+import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
 /**
  * Runtime dependency container injected into the UI/store by the app bootstrap
  * (`apps/mobile/src/bootstrap.ts`).
@@ -22,6 +23,7 @@ import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformBusinessStore } from "./platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
 import type { PlatformComputers } from "./platform-computers.ts";
+import type { PlatformBackground } from "./platform-background.ts";
 import type { NotificationSettings } from "../native/notification-settings.ts";
 
 export interface AppDependencies {
@@ -38,6 +40,8 @@ export interface AppDependencies {
   platformBusiness?: PlatformBusinessStore;
   platformRecent?: PlatformRecentSessions;
   platformComputers?: PlatformComputers;
+  platformBackground?: PlatformBackground;
+  observePlatformNotificationTaps?: (open: (target: PlatformNotificationDestination) => void) => () => void;
   notificationSettings?: NotificationSettings;
   /**
    * Phone-owned v2 administration (settings, permissions, tasks, audit). The UI

@@ -73,6 +73,7 @@ export const BRIDGE_CAPABILITIES = [
   CAP_PLUGIN_INTERACTIONS,
   "host/info",
   "notification/subscribe",
+  "notification/pending",
   "workspace/list",
   "workspace/create",
   "workspace/rename",
@@ -173,6 +174,8 @@ export const CAP_WORKSPACE_LIST = "workspace/list" as const;
 
 /** Optional host-wide, explicitly subscribed live notification stream. */
 export const CAP_NOTIFICATION_SUBSCRIBE = "notification/subscribe" as const;
+/** Optional live-only pending reminder lifecycle. No subscription or replay. */
+export const CAP_NOTIFICATION_PENDING = "notification/pending" as const;
 
 /**
  * Capability bit gating pending-inbox mutation (protocol §5.13).

@@ -17,10 +17,26 @@ export interface HostNotificationEvent {
     /** Original host turn/end reason.kind, including future unknown variants. */
     reason: string;
     workspaceId?: string;
+    /** Stable source identity for deduplication with independent push. */
+    pushEventId?: string;
 }
 export interface NotificationEventFrame {
     t: "notification/event";
     event: HostNotificationEvent;
+}
+/** Live-only reminder lifecycle. The existing pending RPCs remain authoritative for cards and answers. */
+export interface PendingNotificationEvent {
+    id: string;
+    kind: "approval" | "question";
+    state: "opened" | "closed";
+    sessionId: string;
+    pendingId: string;
+    at: number;
+    expiresAt: number;
+}
+export interface PendingNotificationFrame {
+    t: "notification/pending";
+    event: PendingNotificationEvent;
 }
 export interface NotificationSubscribeArgs {
     cursor?: NotificationCursor;
@@ -34,3 +50,4 @@ export interface NotificationSubscribeValue {
 }
 export declare function parseNotificationSubscribeArgs(value: unknown): NotificationSubscribeArgs;
 export declare function parseNotificationEventFrame(value: unknown): NotificationEventFrame;
+export declare function parsePendingNotificationFrame(value: unknown): PendingNotificationFrame;

@@ -337,7 +337,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
       {!listing ? <SheetRow icon={<RefreshIcon />} title="刷新电脑" onPress={refreshComputers} />
         : <Hint style={styles.pickerHint}>正在刷新电脑…</Hint>}
       {business && selectedId && (active || connectingId || targetHostId === selectedId) &&
-        <SheetRow title={active ? "断开当前电脑" : "停止自动连接"} icon={<PowerIcon />} danger onPress={() => {
+        <SheetRow title={active ? "断开当前前台连接" : "停止自动连接"} icon={<PowerIcon />} danger onPress={() => {
           closeComputerPicker();
           cancelDial();
           setSelection({ hostId: selectedId, reconnect: false });

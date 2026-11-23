@@ -657,8 +657,21 @@ export function createNativePlatformNotificationBridge(): PlatformNotificationNa
         ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
       }));
     },
-    bindScope(scope, fence) {
+    ...(typeof nativeModule.platformNotificationsSetLogin === "function" && {
+      setLogin: (key: string | null) => nativeModule.platformNotificationsSetLogin!(key),
+    }),
+    ...(typeof nativeModule.platformNotificationsRebindScopeForLogin === "function" && {
+      rebindScope: (scope: PlatformScope, fence: PlatformRuntimeFence, key: string) => nativeModule.platformNotificationsRebindScopeForLogin!(
+        toNativePlatformScope(scope), toNativePlatformFence(fence), key),
+    }),
+    bindScope(scope, fence, loginKey) {
+      if (loginKey && nativeModule.platformNotificationsBindScopeForLogin) {
+        return nativeModule.platformNotificationsBindScopeForLogin(toNativePlatformScope(scope), toNativePlatformFence(fence), loginKey);
+      }
       return nativeModule.platformNotificationsBindScope(toNativePlatformScope(scope), toNativePlatformFence(fence));
+    },
+    cancel(scope, fence, id) {
+      return nativeModule.platformNotificationsCancel?.(toNativePlatformScope(scope), toNativePlatformFence(fence), id) ?? Promise.resolve(false);
     },
     async unbindScope(scope, fence) {
       await nativeModule.platformNotificationsUnbindScope(toNativePlatformScope(scope), toNativePlatformFence(fence));
@@ -672,8 +685,9 @@ export function createNativePlatformNotificationBridge(): PlatformNotificationNa
       const nativeFence = toNativePlatformFence(fence);
       if (alert && record.sessionId !== undefined) {
         const shown = await nativeModule.showNotification({
-          id: record.recordId, title: "Cetus", body: "会话运行有更新，打开应用查看", conceal: true,
+          id: record.recordId, title: "Cetus", body: "会话有更新，打开应用查看", conceal: true,
           kind: record.kind, hostId: scope.hostId, bindingId: scope.bindingId, sessionId: record.sessionId,
+          ...(record.pendingId && { pendingId: record.pendingId }),
           scope: nativeScope, fence: nativeFence, ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
           ...(record.accessRevision === undefined ? {} : { accessRevision: record.accessRevision }),
         }).then(() => true, () => false);

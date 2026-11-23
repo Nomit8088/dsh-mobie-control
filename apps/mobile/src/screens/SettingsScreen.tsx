@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Image, Pressable, Text, View, useWindowDimensions } from "react-native";
 
 import whaleMark from "../../assets/brand/whale-maid.png";
 import { useNotificationSettings } from "../native/notification-settings.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { emptyPlatformBackground, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
+import { noComputersSubscription } from "../store/platform-computers.ts";
 import { FONT_SCALE_FACTORS, type FontScaleName, type ThemeMode } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
@@ -34,6 +36,19 @@ const CHANNELS = [
   ["cetus-phone-control", "手机查看与操作"],
 ] as const;
 
+const SERVICE_LABELS: Record<PlatformBackgroundServiceState["status"], string> = {
+  off: "未运行", starting: "正在启动…", running: "运行中", stopping: "正在停止…", stopped: "已停止", restricted: "受限",
+};
+
+const SERVICE_REASONS: Record<NonNullable<PlatformBackgroundServiceState["reason"]>, string> = {
+  notForeground: "请打开 App 以启动后台服务",
+  backgroundRestricted: "Android 限制了后台运行",
+  platformFence: "等待电脑连接并核实授权",
+  userStopped: "用户已停止服务",
+  startDenied: "Android 阻止了服务启动",
+  startFailed: "后台服务启动失败",
+};
+
 export function SettingsScreen() {
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
@@ -60,8 +75,10 @@ export function SettingsNotificationsScreen() {
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
   const showToast = useAppStore((state) => state.showToast);
-  const api = useAppStore((state) => state.deps.notificationSettings);
+  const { notificationSettings: api, platformBackground: background } = useAppStore(state => state.deps);
   const { snapshot, refresh } = useNotificationSettings(api);
+  const runtime = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
+    background?.getSnapshot ?? emptyPlatformBackground);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const mounted = useRef(false);
@@ -91,26 +108,62 @@ export function SettingsNotificationsScreen() {
   const permission = snapshot?.notificationsEnabled;
   const request = api?.requestPermission;
   const openBackground = api?.openBackgroundSettings;
+  const showTestNotification = api?.showTestNotification;
+  const canRequest = permission === false && snapshot?.canAskAgain && request;
+  const testBlocked = !showTestNotification ? "当前版本不可用"
+    : permission === false && !canRequest ? "系统通知未允许"
+    : snapshot?.channels?.["cetus-session-results"] === false ? "会话结果通道已关闭" : undefined;
+  const { service, identity, hosts, enabledCount, connectedCount } = runtime;
+  const backgroundRestricted = service?.reason === "backgroundRestricted" ? true
+    : service?.backgroundRestricted ?? snapshot?.backgroundRestricted;
+  const countUnknown = background ? "等待手机登记与电脑授权" : "不可用";
+  const needsRestart = service?.userStopped || service?.reason === "startFailed" || service?.reason === "startDenied";
+  const canResume = identity && needsRestart && [...hosts.values()].some(host => host.preferences.backgroundEnabled && host.status !== "notAuthorized");
+
+  const testNotification = () => {
+    if (!showTestNotification || testBlocked) return;
+    void run(async () => {
+      if (canRequest) await canRequest();
+      if (!mounted.current) return;
+      const outcome = await showTestNotification();
+      if (!mounted.current) return;
+      switch (outcome) {
+        case "posted": showToast("已试发通知"); break;
+        case "blocked": showToast("系统设置阻止了试发通知，请核对通知权限与会话结果通道。", "error"); break;
+        case "notForeground": showToast("请在 App 前台试发通知。", "error"); break;
+        case "failed": showToast("试发通知失败", "error"); break;
+      }
+    }, "试发通知失败", true);
+  };
+
   return (
     <ManagementPage title="通知与后台" onBack={back}>
       <ManagementGroup title="系统通知">
         <ManagementRow label="系统通知权限" value={showState(permission, "已允许", "未允许")} />
-        {permission === false && snapshot?.canAskAgain && request ? (
-          <ManagementRow label="允许通知" disabled={busy} onPress={() => void run(request, "无法请求系统通知权限", true)} />
+        {canRequest ? (
+          <ManagementRow label="允许通知" disabled={busy} onPress={() => void run(canRequest, "无法请求系统通知权限", true)} />
         ) : null}
         {api ? <ManagementRow label="打开系统设置" disabled={busy} onPress={() => void run(() => api.openSettings(), "无法打开系统设置")} /> : null}
-        <ManagementRow label="试发通知" leading={<SettingsGlyph kind="bell" />} value="当前版本不可用" />
+        <ManagementRow label="试发通知" subtitle={testBlocked ?? "使用会话结果通道"} leading={<SettingsGlyph kind="bell" />}
+          disabled={busy || !!testBlocked} onPress={showTestNotification ? testNotification : undefined} />
       </ManagementGroup>
       <ManagementGroup title="通知通道">
         {api?.channelsSupported === false ? <ManagementRow label="Android 此版本没有独立通知通道" /> : CHANNELS.map(([id, label]) => (
           <ManagementRow key={id} label={label} value={showState(snapshot?.channels?.[id], "可接收", "接收受阻")} />
         ))}
       </ManagementGroup>
-      <ManagementGroup title="后台连接" hint="当前版本尚未提供逐台后台连接。">
-        <ManagementRow label="本机后台服务" value={showState(snapshot?.backgroundRunning, "运行中", "未运行")} />
-        <ManagementRow label="Android 后台限制" value={showState(snapshot?.backgroundRestricted, "受限", "未限制")} />
-        <ManagementRow label="后台已开启的电脑" value="不可用" />
-        <ManagementRow label="后台已连接的电脑" value="不可用" />
+      <ManagementGroup title="后台连接">
+        <ManagementRow label="本机前台服务" value={service ? SERVICE_LABELS[service.status] : showState(snapshot?.backgroundRunning, "运行中", "未运行")}
+          subtitle={service?.reason ? SERVICE_REASONS[service.reason] : undefined} />
+        <ManagementRow label="Android 后台限制" value={showState(backgroundRestricted, "受限", "未限制")} />
+        <ManagementRow label="后台已开启的电脑" value={identity ? enabledCount : countUnknown} />
+        <ManagementRow label="后台已连接的电脑" value={identity ? connectedCount : countUnknown}
+          subtitle={identity && connectedCount > 0 && service?.running === false ? "前台服务尚未运行" : undefined} />
+        {background && canResume ? <ManagementRow label={service?.userStopped ? "恢复后台服务" : "重试启动后台服务"}
+          subtitle={backgroundRestricted ? "Android 限制了后台运行" : undefined} disabled={busy || backgroundRestricted === true}
+          onPress={() => void run(async () => {
+            if (!await background.resume()) throw new Error("Background service cannot be resumed");
+          }, "无法恢复后台服务", true)} /> : null}
         {openBackground ? <ManagementRow label="打开系统电池设置" disabled={busy}
           onPress={() => void run(openBackground, "无法打开系统电池设置")} /> : null}
         <ManagementRow label="管理各电脑的连接" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />

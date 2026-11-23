@@ -5,11 +5,8 @@ private typealias G = PlatformHeadlessFence.NotificationGateMarker
 /**
  * Plain-JVM regression for account-scope notification fencing and session revocation.
  *
- * No device and no Gradle instrumentation: it exercises the allow/drop decision of
- * [PlatformNotificationActionPolicy.mayExecute] and the startup fence of
- * [PlatformHeadlessFence.decide], which are the security-critical, side-effect-free
- * cores the native broadcast receiver / headless entry points call before executing
- * anything. Run with `scripts/test-platform-notification.ps1`.
+ * Exercises [PlatformNotificationBindings], the action policy and the headless fence
+ * on a plain JVM. Run with `scripts/test-platform-notification.ps1`.
  *
  * What this does NOT cover (device / Android-runtime only): AtomicFile durability
  * across process death, real PendingIntent delivery, actual visible-notification
@@ -146,6 +143,55 @@ object PlatformNotificationPolicyTest {
         ok("D drain preserves an unrelated current session", drain(f, f, "T").reason == "current"); n++
         ok("D drain cannot send an old S action to a fresh S generation", drain(fGen, f, "S").fenced); n++
         ok("D drain allows an S action minted on the fresh S generation", drain(fGen, fGen, "S").reason == "current"); n++
+
+        // Exercise the same process-local registry used by the inbox and service.
+        val bindings = PlatformNotificationBindings()
+        val secondHost = s.copy(hostId = "h_" + "f".repeat(32), bindingId = "b_" + "f".repeat(32))
+        val nextFence = fGen.copy(connectionGeneration = 3L)
+        ok("a fresh process starts with no authoritative notification binding", bindings.get(s) == null); n++
+        ok("legacy binding cannot accumulate multiple scopes", bindings.bind(s, f, null) &&
+            bindings.bind(secondHost, f, null) && bindings.get(s) == null && bindings.single()?.scope == secondHost); n++
+        ok("enabling login-managed mode immediately clears legacy binding", bindings.setLogin("login-a") && bindings.get(secondHost) == null); n++
+        ok("an installed login key alone does not authorize service reuse", bindings.matchesLogin("login-a") && !bindings.hasVerifiedLogin("login-a")); n++
+        ok("legacy or stale login key cannot bind in managed mode", !bindings.bind(s, fGen, null) &&
+            !bindings.bind(s, fGen, "stale")); n++
+        ok("same-login known scopes keep independent exact fences", bindings.bind(s, fGen, "login-a") &&
+            bindings.bind(secondHost, nextFence, "login-a") && bindings.get(s)?.fence == fGen &&
+            bindings.get(secondHost)?.fence == nextFence && bindings.single() == null); n++
+        ok("managed login refuses cross-account, registration, and runtime boot", !bindings.bind(sOther.copy(accountId = "acc_fedcba9876543210"), fGen, "login-a") &&
+            !bindings.bind(sOther.copy(registrationId = "reg_fedcba9876543210"), fGen, "login-a") &&
+            !bindings.bind(sOther, fGen.copy(bootId = "boot-2"), "login-a")); n++
+        ok("an idempotent login update preserves existing bindings", !bindings.setLogin("login-a") && bindings.get(s)?.fence == fGen); n++
+        bindings.remove(s, f)
+        ok("stale unbind preserves a newer fence", bindings.get(s)?.fence == fGen); n++
+        bindings.remove(s, fGen)
+        bindings.remove(secondHost, nextFence)
+        ok("a network disconnect fences both producers and keeps a verified service login", bindings.get(s) == null &&
+            bindings.get(secondHost) == null && bindings.hasVerifiedLogin("login-a")); n++
+        bindings.retire(s)
+        ok("one explicit retirement preserves another verified scope", bindings.hasVerifiedLogin("login-a")); n++
+        bindings.retire(secondHost)
+        ok("scope retirement leaves only the verified registration available for service retry", bindings.hasVerifiedLogin("login-a") &&
+            bindings.get(s) == null && bindings.get(secondHost) == null); n++
+        var recoveryAttempts = 0
+        ok("a late old fence is rejected before tombstone clearance", !bindings.bind(s, fGen, "login-a") { recoveryAttempts++; true } &&
+            recoveryAttempts == 0 && bindings.latestFence(s) == fGen); n++
+        ok("failed durable regrant never installs a binding", !bindings.bind(s, nextFence, "login-a") { false } && bindings.get(s) == null); n++
+        ok("new generation can be installed after verified durable regrant", bindings.bind(s, nextFence, "login-a") { recoveryAttempts++; true } &&
+            recoveryAttempts == 1 && bindings.get(s)?.fence == nextFence && bindings.hasVerifiedLogin("login-a")); n++
+        ok("regrant comparison rejects equal or older generations for same boot", !PlatformNotificationBindings.isAfter(nextFence, nextFence) &&
+            !PlatformNotificationBindings.isAfter(fGen, nextFence) && PlatformNotificationBindings.isAfter(nextFence, fGen)); n++
+        ok("a fresh runtime boot can supersede a prior durable fence", PlatformNotificationBindings.isAfter(f.copy(bootId = "boot-2"), nextFence)); n++
+        ok("same-account relogin synchronously clears all prior scopes and service authorization", bindings.setLogin("login-b") &&
+            bindings.get(s) == null && bindings.get(secondHost) == null && !bindings.hasVerifiedLogin("login-a") && !bindings.hasVerifiedLogin("login-b")); n++
+        ok("relogin blocks both stale key and same-process fence reuse", !bindings.bind(s, nextFence.copy(connectionGeneration = 4L), "login-a") &&
+            !bindings.bind(s, nextFence, "login-b")); n++
+        ok("logout blocks new scoped binds immediately", bindings.setLogin(null) && !bindings.matchesLogin("login-b") &&
+            !bindings.bind(s, nextFence.copy(connectionGeneration = 4L), "login-b")); n++
+        val prefix = PlatformNotificationBindings.tagPrefix(s)
+        val tag = PlatformNotificationBindings.tagPrefix(s, nextFence) + "repeated-event-id"
+        ok("same event ID is isolated by scope and fence cleanup prefixes", tag.startsWith(prefix) &&
+            !tag.startsWith(PlatformNotificationBindings.tagPrefix(secondHost)) && !tag.startsWith(PlatformNotificationBindings.tagPrefix(s, fGen))); n++
 
         println("ALL PASS ($n checks)")
     }

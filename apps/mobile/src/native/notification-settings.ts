@@ -18,6 +18,7 @@ export interface NotificationSettings {
   openSettings(): Promise<void>;
   openBackgroundSettings?(): Promise<void>;
   requestPermission?(): Promise<void>;
+  showTestNotification?(): Promise<"posted" | "blocked" | "notForeground" | "failed">;
 }
 
 /** Re-read after the user returns from Android settings and discard stale reads. */
@@ -47,7 +48,7 @@ export function useNotificationSettings(api?: NotificationSettings) {
 }
 
 type NativeSettings = Partial<Pick<DshMobileNativeModule,
-  "notificationPermission" | "requestNotificationPermission" | "openNotificationSettings" | "openBackgroundSettings">>;
+  "notificationPermission" | "requestNotificationPermission" | "openNotificationSettings" | "openBackgroundSettings" | "showTestNotification">>;
 
 export function createNotificationSettings(native: NativeSettings): NotificationSettings {
   const android = Platform.OS === "android";
@@ -89,6 +90,9 @@ export function createNotificationSettings(native: NativeSettings): Notification
     },
     openBackgroundSettings: android && typeof native.openBackgroundSettings === "function"
       ? async () => { await native.openBackgroundSettings?.(); }
+      : undefined,
+    showTestNotification: android && native.showTestNotification
+      ? () => native.showTestNotification!()
       : undefined,
     requestPermission: api >= 33 && typeof native.requestNotificationPermission === "function"
       ? async () => { await native.requestNotificationPermission?.(); }

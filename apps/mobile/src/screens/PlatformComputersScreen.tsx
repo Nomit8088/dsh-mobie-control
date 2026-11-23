@@ -1,12 +1,15 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AppState, Keyboard, Pressable, RefreshControl, Text, TextInput, View } from "react-native";
 import type { PlatformInstance } from "@dsh-mobile/protocol";
 import type { PlatformOverlayState } from "../agent/platform-overlay.ts";
 import { useNotificationSettings } from "../native/notification-settings.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { emptyPlatformBackground, type PlatformBackgroundHost, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
 import { COMPUTER_NAME_LIMIT, computerIcons, computerPresentation, emptyComputers, noComputersSubscription,
   type ComputerIconKey, type PlatformComputersSnapshot } from "../store/platform-computers.ts";
+import { DEFAULT_PLATFORM_HOST_REMINDER_KINDS, resolvePlatformHostReminders, type PlatformHostPreferencePatch,
+  type PlatformReminderKind } from "../store/platform-host-preferences.ts";
 import { FONT_SCALE_FACTORS } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
@@ -17,7 +20,29 @@ import { failureLabel, instanceAvailability, sourceLabel } from "../ui/codex/pla
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { NeuSwitch } from "../ui/neu/controls.tsx";
 
+const REMINDERS = [
+  { kind: "approval", label: "审批", capability: "notification/pending", channel: "cetus-interactions" },
+  { kind: "question", label: "提问", capability: "notification/pending", channel: "cetus-interactions" },
+  { kind: "turn-result", label: "回合结果", capability: "notification/subscribe", channel: "cetus-session-results" },
+] as const;
+
+function backgroundConnectionLabel(host: PlatformBackgroundHost, service: PlatformBackgroundServiceState | null): string {
+  if (host.status === "off") return "已关闭";
+  if (host.status === "notAuthorized") return "此手机未获电脑授权";
+  if (host.status === "unsupported" || !service) return "本机后台服务不可用";
+  if (service.backgroundRestricted || service.reason === "backgroundRestricted") return "Android 限制了后台运行";
+  if (service.userStopped) return "后台服务已停止，可在「通知与后台」恢复";
+  if (service.reason === "startDenied") return "Android 阻止了后台服务启动";
+  if (service.reason === "startFailed") return "后台服务启动失败";
+  if (service.reason === "platformFence") return "后台服务正在等待有效授权";
+  if (service.reason === "notForeground") return "请打开 App 以启动后台服务";
+  if (host.status === "connected") return service.running ? "已连接" : "电脑已连接，等待后台服务";
+  if (host.status === "connecting") return "正在连接电脑…";
+  if (host.status === "restricted") return "后台连接受限";
+  return "电脑未连接，等待重试";
+}
 
 function useComputers() {
   const { platformAccount: account, platformOverlay: overlay, platformBusiness: business, platformComputers: directory } = useAppStore(state => state.deps);
@@ -74,18 +99,24 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
   const { settings } = useTheme();
   const fontScale = FONT_SCALE_FACTORS[settings.fontScale];
   const back = useAppStore(state => state.back);
-  const business = useAppStore(state => state.deps.platformBusiness);
-  const notificationSettings = useAppStore(state => state.deps.notificationSettings);
-  const { snapshot: notifications } = useNotificationSettings(notificationSettings);
-  const onlineReminders = useSyncExternalStore(business?.subscribe ?? noComputersSubscription,
-    () => business?.getSnapshot().onlineReminders ?? false);
+  const navigate = useAppStore(state => state.navigate);
+  const showToast = useAppStore(state => state.showToast);
+  const { platformBusiness: business, platformOverlay: overlay, platformBackground: background,
+    notificationSettings } = useAppStore(state => state.deps);
+  const backgroundSnapshot = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
+    background?.getSnapshot ?? emptyPlatformBackground);
+  const businessCaps = useSyncExternalStore(business?.subscribe ?? noComputersSubscription,
+    () => business?.getSnapshot().caps);
+  const { snapshot: notifications, refresh: refreshNotifications } = useNotificationSettings(notificationSettings);
   const { session, directory, instances, active, phase } = useComputers();
-  const overlay = useAppStore(state => state.deps.platformOverlay);
   const registrationId = overlay?.getReadyRegistrationId();
   const [editor, setEditor] = useState<"name" | "icon" | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [savingConnection, setSavingConnection] = useState(false);
+  const pendingConnection = useRef(false);
+  const mounted = useRef(false);
   const row = instances.rows?.find(item => item.hostId === hostId);
   const presentation = computerPresentation(instances, hostId);
   const { displayNameOverride, originalName, title, iconKey } = presentation;
@@ -106,21 +137,83 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     if (!row) setEditor(null);
   }, [row]);
 
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   if (!session || !directory || !row) return <ManagementPage title="电脑设置" onBack={back}>
     <Hint>{instances.rows === null ? "尚未核实此电脑的权限" : "平台当前未返回这台电脑，请核对账号的电脑授权。"}</Hint>
   </ManagementPage>;
 
   const status = connectionLabel(row, instances, active, phase, session.accountId);
-  const connected = active?.accountId === session.accountId && active.hostId === hostId && phase === "ready";
+  const connected = active?.accountId === session.accountId && active.hostId === hostId
+    && active.registrationId === registrationId && phase === "ready";
+  const identity = backgroundSnapshot.identity;
+  const scope = identity && identity.accountId === session.accountId && identity.platformId === session.platformId
+    && identity.platformOrigin === session.platformOrigin && identity.registrationId === directory.getRegistration()?.registrationId
+    ? { ...identity, hostId } : null;
+  const backgroundHost = scope ? backgroundSnapshot.hosts.get(hostId) : undefined;
+  const { service } = backgroundSnapshot;
   const restriction = instances.denied.has(hostId) || !instanceAvailability(row, session.accountId).connect;
-  const resultChannel = notifications?.channels?.["cetus-session-results"];
-  let reminderStatus = "当前未订阅";
-  if (restriction) reminderStatus = "授权受限";
-  else if (notifications?.notificationsEnabled === false) reminderStatus = "系统通知已关闭";
-  else if (!connected) reminderStatus = "需连接电脑";
-  else if (resultChannel === false) reminderStatus = "回合结果通道已关闭";
-  else if (onlineReminders) reminderStatus = notifications?.notificationsEnabled === true
-    && (!notificationSettings?.channelsSupported || resultChannel === true) ? "已订阅" : "已订阅 · 系统状态未知";
+  const preferenceBlock = restriction ? status
+    : backgroundHost?.status === "notAuthorized" ? "此手机未获电脑授权"
+    : !background ? "逐台设置不可用"
+    : !scope ? "等待手机登记与电脑授权核实"
+    : !backgroundHost ? "本机偏好暂不可用" : undefined;
+  const backgroundEnabled = backgroundHost?.preferences.backgroundEnabled === true;
+  const backgroundRestricted = service?.backgroundRestricted === true || service?.reason === "backgroundRestricted"
+    || notifications?.backgroundRestricted === true;
+  const backgroundBlock = preferenceBlock ?? (backgroundEnabled ? undefined : backgroundRestricted ? "Android 限制了后台运行"
+    : !service ? "本机后台服务暂不可用" : undefined);
+  const backgroundStatus = preferenceBlock ?? (backgroundEnabled && backgroundRestricted ? "Android 限制了后台运行"
+    : backgroundEnabled && phase && phase !== "ready" ? overlayLabels[phase]
+    : backgroundHost ? backgroundConnectionLabel(backgroundHost, service) : undefined);
+
+  const reminders = backgroundHost && resolvePlatformHostReminders(backgroundHost.preferences, backgroundHost.legacyTurnResults);
+  const explicitKinds = backgroundHost?.preferences.reminders?.kinds ?? DEFAULT_PLATFORM_HOST_REMINDER_KINDS;
+  const capabilities = connected && businessCaps?.length
+    ? REMINDERS.filter(({ capability }) => businessCaps.includes(capability)).map(({ kind }) => kind)
+    : backgroundHost?.reminderCapabilities;
+  const online = connected || (backgroundHost?.status === "connected" && service?.running === true);
+  const hasReminders = reminders?.enabled === true;
+  const chosenSupported = REMINDERS.filter(({ kind }) => reminders?.kinds.includes(kind) && capabilities?.includes(kind));
+  let reminderStatus = "已关闭";
+  if (preferenceBlock) reminderStatus = preferenceBlock;
+  else if (hasReminders) {
+    if (!reminders.kinds.length) reminderStatus = "请选择提醒类型";
+    else if (notifications?.notificationsEnabled === false) reminderStatus = "系统通知已关闭";
+    else if (!online) reminderStatus = "等待电脑连接";
+    else if (!capabilities) reminderStatus = "正在核对电脑支持的提醒类型";
+    else if (!chosenSupported.length) reminderStatus = "电脑未提供已选的提醒类型";
+    else if (notificationSettings?.channelsSupported && chosenSupported.every(({ channel }) => notifications?.channels?.[channel] === false)) {
+      reminderStatus = "已选通知通道均已关闭";
+    } else if (notifications?.notificationsEnabled !== true
+      || (notificationSettings?.channelsSupported && chosenSupported.every(({ channel }) => notifications?.channels?.[channel] !== true))) {
+      reminderStatus = "系统通知状态未知";
+    } else reminderStatus = "可接收在线提醒";
+  }
+
+  const saveConnectionPreference = async (patch: PlatformHostPreferencePatch, askPermission = false) => {
+    if (!background || !scope || pendingConnection.current) return;
+    pendingConnection.current = true;
+    setSavingConnection(true);
+    try {
+      if (!await background.updatePreferences(scope, patch).catch(() => false)) {
+        if (mounted.current) showToast("未能保存此电脑的设置，请核对授权后重试。", "error");
+        return;
+      }
+      if (askPermission && mounted.current && AppState.currentState === "active" && notifications?.notificationsEnabled === false
+        && notifications.canAskAgain && notificationSettings?.requestPermission) {
+        try { await notificationSettings.requestPermission(); }
+        catch { if (mounted.current) showToast("无法请求系统通知权限", "error"); }
+        finally { if (mounted.current) refreshNotifications(); }
+      }
+    } finally {
+      pendingConnection.current = false;
+      if (mounted.current) setSavingConnection(false);
+    }
+  };
   const closeEditor = () => { if (!busy) setEditor(null); };
   const save = async (patch: { displayNameOverride?: string; iconKey?: ComputerIconKey }) => {
     setNotice("");
@@ -142,13 +235,37 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
       <ManagementRow label="图标" value={computerIcons[iconKey]} disabled={editingUnavailable}
         leading={<ComputerIcon iconKey={iconKey} />} onPress={() => { setNotice(""); setEditor("icon"); }} />
     </ManagementGroup>
-    <ManagementGroup title="连接" hint={restriction ? status : "当前版本支持首页的前台连接。按电脑启用后台连接尚未开放。"}>
+    <ManagementGroup title="连接">
       <ManagementRow label="前台状态" value={connected ? "当前连接" : restriction ? "授权受限" : "未连接"} />
-      <ManagementRow label="后台长连接" value="尚未开放" />
+      <ManagementRow label="后台长连接" subtitle={backgroundBlock ?? backgroundStatus} value={
+        <NeuSwitch value={backgroundEnabled} disabled={savingConnection || !!backgroundBlock}
+          accessibilityLabel="后台长连接" accessibilityHint={backgroundBlock ?? backgroundStatus}
+          onValueChange={value => void saveConnectionPreference({ backgroundEnabled: value })} />
+      } />
     </ManagementGroup>
-    <ManagementGroup title="通知" hint="独立推送和逐台提醒设置尚未开放。可在「通知与后台」查看 Android 通知权限。">
-      <ManagementRow label="在线回合提醒" value={reminderStatus} />
-      <ManagementRow label="消息提醒设置" value="尚未开放" />
+    <ManagementGroup title="通知">
+      <ManagementRow label="在线提醒" subtitle={hasReminders && backgroundHost?.preferences.reminders === null
+        ? `沿用旧版回合提醒 · ${reminderStatus}` : reminderStatus} value={
+        <NeuSwitch value={hasReminders} disabled={savingConnection || !!preferenceBlock}
+          accessibilityLabel="在线提醒" accessibilityHint={reminderStatus}
+          onValueChange={enabled => void saveConnectionPreference({ reminders: { enabled, kinds: explicitKinds } }, enabled)} />
+      } />
+      {hasReminders && REMINDERS.map(({ kind, label, channel }) => {
+        const selected = reminders.kinds.includes(kind);
+        const unsupported = capabilities !== undefined && !capabilities.includes(kind);
+        const hint = preferenceBlock ?? (unsupported ? "电脑未提供此类在线提醒"
+          : notifications?.channels?.[channel] === false ? "Android 通知通道已关闭" : undefined);
+        return <ManagementRow key={kind} label={label} subtitle={hint} value={
+          <NeuSwitch value={selected} disabled={savingConnection || !!preferenceBlock || (unsupported && !selected)}
+            accessibilityLabel={`${label}提醒`} accessibilityHint={hint} onValueChange={enabled => {
+              const kinds: readonly PlatformReminderKind[] = enabled ? [...reminders.kinds, kind] : reminders.kinds.filter(item => item !== kind);
+              void saveConnectionPreference({ reminders: { enabled: true, kinds } }, enabled);
+            }} />
+        } />;
+      })}
+      {hasReminders && (notifications?.notificationsEnabled === false
+        || REMINDERS.some(({ kind, channel }) => reminders.kinds.includes(kind) && notifications?.channels?.[channel] === false))
+        ? <ManagementRow label="管理系统通知" onPress={() => navigate({ name: "settings_notifications" })} /> : null}
     </ManagementGroup>
     <CodexSheet visible={editor === "name"} onClose={closeEditor} title="编辑显示名" bottomInset={12} avoidKeyboard>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>

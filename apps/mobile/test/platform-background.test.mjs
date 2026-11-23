@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { PlatformBackground } from "../src/store/platform-background.ts";
+
+const identity = { platformId: "platform", platformOrigin: "https://local.example", accountId: "account", registrationId: "registration" };
+const rows = ["A", "B", "C"].map(hostId => ({ hostId, canConnect: true, denied: false }));
+const off = { enabled: false, running: false, status: "off", userStopped: false };
+const running = { ...off, enabled: true, running: true, status: "running" };
+const disabledByUser = { ...off, status: "stopped", reason: "userStopped", userStopped: true };
+
+function fixture(t, initialService = off) {
+  let admission = { identity, loginSessionId: "login", registrationEpoch: 1, overlayReady: true, hosts: rows };
+  let system = initialService;
+  let notify;
+  const requests = [];
+  const opens = [];
+  const preferences = new Map([["A", { backgroundEnabled: true, reminders: null }], ["B", { backgroundEnabled: true, reminders: null }]]);
+  const background = new PlatformBackground({
+    admission: () => admission,
+    legacyTurnResults: () => false,
+    preferences: {
+      read: async ({ hostId }) => preferences.get(hostId) ?? { backgroundEnabled: false, reminders: null },
+      update: async ({ hostId }, patch) => {
+        const value = { ...preferences.get(hostId), ...patch };
+        preferences.set(hostId, value);
+        return value;
+      },
+    },
+    service: {
+      async read() { return system; },
+      subscribe(listener) { notify = listener; return () => {}; },
+      async sync(intent) {
+        requests.push(intent);
+        if (!intent.enabled) return system = off;
+        if (system.userStopped && !intent.userInitiated) return system;
+        return system = running;
+      },
+    },
+    hold(hostId, signal, onClosed) {
+      const pending = Promise.withResolvers();
+      opens.push({ hostId, signal, close: onClosed,
+        ready: () => pending.resolve({ ok: true, identity: { ...identity, hostId, bindingId: hostId, connectionGeneration: opens.length } }),
+      });
+      return { ready: pending.promise, release() {} };
+    },
+  });
+  const update = (patch) => { admission = { ...admission, ...patch }; background.schedule(); };
+  t.after(() => { background.setForeground(false); admission = null; background.invalidate(); });
+  return { background, update, requests, opens, observe: state => { system = state; notify(state); } };
+}
+
+test("starts one service for two ready computers and retains retries while backgrounded", async t => {
+  const { background, update, opens, requests, observe } = fixture(t);
+  background.setForeground(true);
+  await setImmediate();
+  assert.deepEqual(opens.map(open => open.hostId), ["A", "B"]);
+  assert.equal(background.getSnapshot().connectedCount, 0);
+  assert.equal(requests.length, 0);
+  opens.forEach(open => open.ready());
+  await setImmediate();
+  assert.equal(background.getSnapshot().service.running, true);
+  assert.deepEqual(requests.at(-1).configuredCount, 2);
+  assert.deepEqual(requests.at(-1).connectedCount, 2);
+
+  background.setForeground(false);
+  await setImmediate();
+  opens[0].close();
+  opens[1].close();
+  await setImmediate();
+  assert.equal(requests.at(-1).enabled, true);
+  assert.equal(requests.at(-1).connectedCount, 0);
+  assert.equal(requests.at(-1).anchor, null);
+  assert.equal(background.getSnapshot().hosts.get("A").status, "retrying");
+
+  observe(disabledByUser);
+  await setImmediate();
+  assert.equal(background.getSnapshot().hosts.get("A").status, "restricted");
+  assert.equal(background.getSnapshot().enabledCount, 2);
+
+  update({ hosts: rows.filter(row => row.hostId === "C") });
+  await setImmediate();
+  assert.equal(background.getSnapshot().enabledCount, 0);
+  assert.equal(background.getSnapshot().hosts.has("A"), false);
+});
+
+test("resume requires current foreground intent and changed registration fences old accesses", async t => {
+  const { background, update, opens, requests } = fixture(t, disabledByUser);
+  background.setForeground(true);
+  await setImmediate();
+  assert.equal(opens.length, 0);
+  assert.equal(await background.resume(), true);
+  await setImmediate();
+  opens[0].ready();
+  await setImmediate();
+  assert.equal(requests.some(request => request.enabled && request.userInitiated), true);
+  assert.equal(background.getSnapshot().connectedCount, 1);
+  const old = [...opens];
+  update({ identity: { ...identity, registrationId: "changed" }, registrationEpoch: 2 });
+  await setImmediate();
+  assert.ok(old.every(open => open.signal.aborted));
+  assert.equal(await background.updatePreferences({ ...identity, hostId: "B" }, { backgroundEnabled: false }), false);
+  assert.equal(background.getSnapshot().identity.registrationId, "changed");
+});

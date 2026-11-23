@@ -43,7 +43,10 @@ interface PlatformRequestOptions {
   /** Capture the session at dispatch, including RPCs whose wire args have no sessionId. */
   sessionId?: string;
   isCurrent?: () => boolean;
+  owner?: object;
 }
+
+export type PlatformBusinessRpcView = Pick<PlatformBusinessRpc, "request" | "retireSession" | "close">;
 
 export class PlatformBusinessRpcError extends Error {
   readonly code: string;
@@ -104,6 +107,23 @@ export class PlatformBusinessRpc {
         finish(new PlatformBusinessRpcError("authority/unavailable"));
       }
     });
+  }
+
+  /** Closing a screen's view rejects just its pending responses on a shared socket. */
+  view(isCurrent: () => boolean): PlatformBusinessRpcView {
+    const owner = {};
+    let closed = false;
+    return {
+      request: <M extends PlatformBusinessMethod>(method: M, args: PlatformArgs[M], options: PlatformRequestOptions = {}) =>
+        this.request(method, args, { ...options, owner, isCurrent: () => !closed && isCurrent() && options.isCurrent?.() !== false }),
+      retireSession: sessionId => this.retireSession(sessionId),
+      close: () => {
+        closed = true;
+        for (const request of this.requests.values()) {
+          if (request.owner === owner) request.finish(new PlatformBusinessRpcError("authority/unavailable"));
+        }
+      },
+    };
   }
 
   receive(text: string): void {
