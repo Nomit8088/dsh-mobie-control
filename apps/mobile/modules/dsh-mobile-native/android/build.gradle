@@ -42,6 +42,8 @@ def extractTailnet = tasks.register('extractCetusTailnet', Sync) {
 }
 tasks.named('preBuild').configure { dependsOn extractTailnet }
 
+apply from: 'cetus-push.gradle'
+
 dependencies {
   implementation files(layout.buildDirectory.file('tailnet-sdk/classes.jar')).builtBy(extractTailnet)
   // Direct API use of HeadlessJsTaskContext keeps RN timers active while our FGS is enabled.

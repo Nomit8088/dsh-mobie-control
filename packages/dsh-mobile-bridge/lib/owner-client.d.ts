@@ -29,6 +29,7 @@ export type RemoteEventOutcome = {
     };
 };
 export interface OwnerClientCallbacks {
+    beforeStreamOpen?(): void;
     onReady(info: {
         clientId: string;
         host?: unknown;

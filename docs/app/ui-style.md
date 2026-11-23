@@ -12,8 +12,8 @@
 | [会话窗口](../../apps/mobile/src/screens/PlatformChatScreen.tsx) | 顶栏显示标题、电脑、工作区和鲸鱼娘状态环，待处理文字可跳到会话卡片。右上角详情提供统计和同步操作。消息下方显示时间，跨日期分隔，工具与命令在时间线内显示。输入区随键盘调整，返回首页时保留筛选和列表位置。 |
 | [设备控制](../../apps/mobile/src/screens/DeviceControlScreen.tsx) | 总览显示能力、来源、待授权与任务入口。来源内按资源分类，列表保持紧凑并可搜索，授权、撤销和系统权限在详情处理。 |
 | [账号管理](../../apps/mobile/src/screens/PlatformAccountScreen.tsx) | 顶部展示账号摘要，分组展示账号资料和本机接入，提供平台诊断及退出登录。 |
-| [电脑管理](../../apps/mobile/src/screens/PlatformComputersScreen.tsx) | 列表展示每台电脑的图标、显示名、系统及连接或授权状态。详情分为显示、连接、通知三组，显示名和图标在底部面板编辑。 |
-| [设置](../../apps/mobile/src/screens/SettingsScreen.tsx) | 「通用」含通知与后台、手机能力与授权、外观与显示，「应用」含关于与更新。通知页分别显示权限、通道和后台读数。外观页使用分段选项与简化渲染开关。 |
+| [电脑管理](../../apps/mobile/src/screens/PlatformComputersScreen.tsx) | 列表展示每台电脑的图标、显示名、系统及连接或授权状态。详情分为显示、连接、通知三组。前台连接状态、后台开关与实际状态分别呈现，提醒类型和可选推送在通知组设置。显示名和图标在底部面板编辑。 |
+| [设置](../../apps/mobile/src/screens/SettingsScreen.tsx) | 「通用」含通知与后台、手机能力与授权、外观与显示，「应用」含关于与更新。通知页分别显示权限、通道、后台服务、电脑计数和独立推送状态。外观页使用分段选项与简化渲染开关。 |
 
 ## 主题与状态
 

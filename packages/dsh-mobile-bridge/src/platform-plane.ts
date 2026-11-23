@@ -26,6 +26,7 @@ import {
   type PlatformTime,
   type PlatformTimeRequest,
   type PlatformVerify,
+  type PushRecipient,
 } from "@dsh-mobile/protocol";
 import { resolve } from "node:path";
 import { FixedOwnerDomain, type FixedOwnerClaim } from "./platform-fixed-owner.ts";
@@ -34,6 +35,7 @@ import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
 import { PlatformSessionService, type PlatformSessionTestAdapter } from "./platform-session-service.ts";
+import { BridgePushReporter, type LocalPushAuthorization } from "./push.ts";
 import {
   PlatformAdmissionGate,
 } from "./platform-admission.ts";
@@ -233,6 +235,7 @@ export class PlatformPlane {
   private readonly origin_: string;
   private readonly transport: PlatformHttpTransport;
   private readonly hostSigner: Ed25519Signer;
+  private readonly pushTransport: PlatformHttpTransport;
   private verifiedProvider: PlatformVerifiedProvider | undefined;
   private readonly rebindProvider: PlatformPlaneOptions["rebindProvider"];
   private readonly logFn: PlatformPlaneOptions["log"];
@@ -530,6 +533,7 @@ export class PlatformPlane {
     const identity = this.providerIdentity;
     if (identity && identity.hostId === this.hostId) this.domain = new FixedOwnerDomain(identity.canonicalRoot);
     this.transport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin });
+    this.pushTransport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin, timeoutMs: 5_000 });
 
     this.trust = new PlatformTrustStore({
       filePath: `${options.dataDir}/platform-trust.json`,
@@ -592,6 +596,40 @@ export class PlatformPlane {
       // blocked, not applied.
       canApplyMode: (proposal, id) => this.claimProposal(proposal, id),
     });
+  }
+
+  createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean): BridgePushReporter {
+    return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.pushTransport, now: this.now, pendingCurrent,
+      currentPolicyRevision: () => this.currentPushPolicy()?.policy.policyRevision ?? null,
+      authorize: (event, recipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations()) });
+  }
+
+  private currentPushPolicy(): { policy: HostPolicySnapshot; checkedAt: number } | null {
+    if (this.stopped || !this.businessAvailable || this.authority.unavailable !== undefined) return null;
+    const policy = this.authority.effectivePolicy();
+    const time = this.time();
+    if (!policy || policy.hostStatus !== "enabled" || policy.hostApproval !== "approved" || !time.trusted
+      || time.now < policy.issuedAt || time.now >= policy.expiresAt) return null;
+    return { policy, checkedAt: time.now };
+  }
+
+  private authorizePush(sessionId: string, recipients: readonly PushRecipient[], online: ReadonlySet<string>): LocalPushAuthorization | null {
+    const current = this.currentPushPolicy();
+    if (!current) return null;
+    const { policy, checkedAt } = current;
+    const access = this.sessions.pushAccess(policy, sessionId, recipients.map(recipient => recipient.accountId));
+    if (!access) return null;
+    const subscriptionIds = recipients.filter(({ accountId, registrationId }) => {
+      if (online.has(registrationId) || !access.accounts.has(accountId)) return false;
+      const subject = policy.subjectEpochs.find(row => row.accountId === accountId && row.registrationId === registrationId);
+      const member = policy.members.find(row => row.accountId === accountId);
+      const grant = policy.phoneGrants.find(row => row.accountId === accountId && row.registrationId === registrationId && row.deviceId === subject?.deviceId);
+      return subject?.accountStatus === "active" && subject.registrationStatus === "enabled" && subject.registrationApproval === "approved"
+        && subject.authEpoch.host === policy.hostEpoch && member?.status === "enabled" && subject.authEpoch.membership === member.membershipEpoch
+        && grant?.status === "enabled" && subject.authEpoch.grant === grant.grantEpoch;
+    }).map(recipient => recipient.subscriptionId).sort();
+    return { checkedAt, policyRevision: policy.policyRevision, policyExpiresAt: policy.expiresAt,
+      aclRevision: access.aclRevision, subscriptionIds };
   }
 
   /** Load durable state and, on first boot, bootstrap trust from the origin. */

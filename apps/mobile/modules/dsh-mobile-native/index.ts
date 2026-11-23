@@ -159,6 +159,7 @@ export interface NativeNotification {
   sessionId?: string; kind: string; pendingId?: string; expiresAt?: number; revision?: string;
   actions?: Array<{ id: string; label: string }>;
   accessRevision?: number;
+  pushEventId?: string;
   scope?: NativePlatformScopeRecord;
   fence?: NativePlatformFenceRecord;
   conceal?: boolean;

@@ -7,6 +7,8 @@ import { MAX_ARTIFACT_BYTES } from './updates.ts';
 import { PlatformOverlay } from './platform-overlay.ts';
 import type { OverlayCloud } from './platform-overlay-cloud.ts';
 import { PlatformApi } from './platform-api.ts';
+import { PlatformPush } from './platform-push.ts';
+import type { PushProvider } from './platform-push-provider.ts';
 import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { LeasePermissionError, PlatformHttpError, requirePlatform } from './platform-common.ts';
@@ -109,6 +111,7 @@ function stop(server: Server): Promise<void> {
 export async function startPlatform(options: PlatformStoreOptions & { signingKey: Buffer | string; port: number;
   overlayCloud?: OverlayCloud; fixture?: PlatformControlTestCapability; distribution?: PlatformDistributionOptions;
   timeouts?: PlatformTimeoutOptions;
+  pushProvider?: PushProvider;
 }): Promise<{ port: number; distributionPort?: number; timeouts: ResolvedPlatformTimeouts; close(): Promise<void> }> {
   if (!originCheck(options.origin)) throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
   const uploadKey = options.distribution?.apkUploadKey;
@@ -135,7 +138,8 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
         { apkSignature: options.distribution.apkSignature });
       releases.recover();
     }
-    const api = new PlatformApi(store, auth, control, signing, releases, overlay);
+    const push = new PlatformPush(store, control, options.pushProvider);
+    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push);
     const expectedHost = new URL(options.origin).host;
     const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
       requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
@@ -224,10 +228,10 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
       distributionPort = await listen(publicServer, https.port, https.host);
     }
     overlay.start();
+    push.start();
     let closing: Promise<void> | undefined;
     return { port, distributionPort, timeouts, close() {
-      closing ??= Promise.all(listeners.map(stop)).then(async () => {
-        await overlay.close();
+      closing ??= Promise.all([...listeners.map(stop), push.close(), overlay.close()]).then(() => {
         try { releases?.close(); } finally { store.close(); }
       });
       return closing;

@@ -27,7 +27,7 @@ export function AppNavigator() {
   const bootError = useAppStore((state) => state.bootError);
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
-  const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, pluginClipboard, observePlatformNotificationTaps } = useAppStore(state => state.deps);
+  const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformPush, pluginClipboard, observePlatformNotificationTaps } = useAppStore(state => state.deps);
   const back = useAppStore(state => state.back);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
   const [newSession, setNewSession] = useState<NewSessionDraftTarget | null>(null);
@@ -62,11 +62,11 @@ export function AppNavigator() {
   useEffect(() => {
     if (!ready || !business) return;
     let revision = 0;
-    const open = (run: (current: () => boolean) => Promise<ReturnType<NonNullable<typeof business>["getSnapshot"]>["active"] | undefined>) => {
+    const open = (run: (current: () => boolean) => Promise<ReturnType<NonNullable<typeof business>["getSnapshot"]>["active"] | undefined>, authorized = () => true) => {
       if (draftBusy.current) return;
       const attempt = ++revision;
       const routesBefore = store.getState().routes;
-      const current = () => revision === attempt && store.getState().routes === routesBefore && AppState.currentState === "active";
+      const current = () => revision === attempt && store.getState().routes === routesBefore && AppState.currentState === "active" && authorized();
       void run(current).then(active => {
         if (!current()) return;
         if (!active) Alert.alert("无法打开提醒", "提醒已过期，或当前无法访问该会话。");
@@ -77,8 +77,12 @@ export function AppNavigator() {
       });
     };
     const stopOnline = observePlatformNotificationTaps?.(target => open(current => business.openFromNotification(target, current)));
-    return () => { revision++; stopOnline?.(); };
-  }, [business, observePlatformNotificationTaps, ready, store]);
+    const stopPush = platformPush?.observeOpens((target, authorized) => {
+      const registration = platformComputers?.getRegistration();
+      if (registration) open(current => business.openResolvedPush(target, registration.registrationId, current), authorized);
+    }, () => Alert.alert("无法打开提醒", "提醒已过期，或当前无法访问该会话。"));
+    return () => { revision++; stopOnline?.(); stopPush?.(); };
+  }, [business, observePlatformNotificationTaps, platformComputers, platformPush, ready, store]);
 
   if (!ready) {
     return (

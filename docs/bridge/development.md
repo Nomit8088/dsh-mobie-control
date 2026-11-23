@@ -40,6 +40,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `deviceWriteEnabled` | 默认 `false`，控制 `device_fs_write` 的注册。 |
 | `platformOrigin` / `platformId` | 平台公网 HTTPS 域名 origin 与平台身份。两项都配置时业务入口切为 `/mobile/v3`。 |
 | `platformControlEnabled` | 默认 `true`，启动平台控制轮询和信任刷新。 |
+| `platformPushEnabled` | 默认 `false`。启用后依赖当前平台控制、可信时间、已生效的宿主策略及同 origin Gateway 的 `push/v1`。 |
 | `platformProviderEnabled` / `platformHistoryRoot` | provider 默认关闭，启用时必须指定既有会话历史目录的绝对路径。 |
 
 数据目录保存本机授权数据、主机身份、TLS 材料和管理凭据。保留该目录以维持原宿主身份。开发探针用独立 `DSH_HOME` 或 `dataDir`。
@@ -47,6 +48,12 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 ## 平台控制消费端
 
 电脑通过官方 Tailscale 客户端入网。`platformOrigin` 和 `platformId` 分别与 Gateway 和 App 所用的公网 HTTPS origin 和身份一致。Bridge 从该 origin 获取签名密钥并轮询策略。模式 `applied` 只在本地持久化中心签名的完整提案后 ACK。`/mobile/v3` 升级前检查实例授权，连接中每次业务请求及发布也要核对 binding、证书、租约、登录期限和当前策略。[共享协议](../shared/protocol.md) · [安全模型](../shared/security.md)
+
+### 实时提醒与独立推送
+
+桥接审批和提问沿用宿主 owner 事件及 pending 注册表。Bridge 核对当前业务连接授权及会话可见性后，以 `notification/pending` 提醒能确认是实时产生的事项。宿主 owner 连接开始时可能重投未结算请求，恢复项只进入常规 pending 投影。回合结束沿用 `notification/subscribe`，订阅恢复保持静默。见[业务通知](../shared/protocol.md#515-主会话回合结束通知)。
+
+启用 `platformPushEnabled` 后，Bridge 只联系同一个 `platformOrigin`。Gateway 报告支持推送且当前宿主证据有效时，Bridge 用登记主机钥进行收件人查询和事件上报。Bridge 按登记排除当时业务连接已就绪的手机，并在发送及后续刷新之前复核当前连接、宿主模式和会话 ACL。短期证据每 20 秒刷新，有效期最多 30 秒。待处理项结算、取消或失效时撤销仍有效的投递。临时提交失败按有界退避重试，事件队列驻留内存并随进程退出清空。生产环境端到端送达随所用 Gateway、推送 provider 和 Android 设备验收。
 
 ### 原历史域 provider
 

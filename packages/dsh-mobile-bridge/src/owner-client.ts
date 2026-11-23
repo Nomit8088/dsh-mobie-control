@@ -26,6 +26,7 @@ export type RemoteEventOutcome =
   | { kind: "rejected"; error: { name: string; message: string; code?: string; details?: unknown } };
 
 export interface OwnerClientCallbacks {
+  beforeStreamOpen?(): void;
   onReady(info: { clientId: string; host?: unknown; generation: number }): void;
   onWaterfall(frame: WaterfallFrame): void;
   onCancel(eventId: string): void;
@@ -191,6 +192,7 @@ export class OwnerEventClient {
       });
     });
     this.streamId = "events";
+    this.callbacks.beforeStreamOpen?.();
     socket.send(JSON.stringify({ type: "open", streamId: this.streamId, endpoint: "$events", payload: { args: {} } }));
   }
 

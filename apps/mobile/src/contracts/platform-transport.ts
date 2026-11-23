@@ -18,12 +18,12 @@
  *  - every request carries a generation tag so a late success can never be committed to a
  *    different account/connection (staleness is checked before and after the body is read).
  */
-import { PLATFORM_MAX_HTTP_BODY_BYTES, parsePublicPlatformOrigin } from "@dsh-mobile/protocol";
+import { PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_PUSH_CAPABILITIES_PATH, parsePublicPlatformOrigin } from "@dsh-mobile/protocol";
 
 /** Absolute paths that form the unauthenticated trust surface. Must never carry credentials. */
 export const PLATFORM_TRUST_KEYS_PATH = "/api/v1/trust/keys";
 export const PLATFORM_TRUST_TIME_PATH = "/api/v1/trust/time";
-export const PLATFORM_TRUST_PATHS: readonly string[] = [PLATFORM_TRUST_KEYS_PATH, PLATFORM_TRUST_TIME_PATH];
+export const PLATFORM_TRUST_PATHS: readonly string[] = [PLATFORM_TRUST_KEYS_PATH, PLATFORM_TRUST_TIME_PATH, PLATFORM_PUSH_CAPABILITIES_PATH];
 
 /** Endpoints used by the App account/registration/lease bootstrap (all proof-gated except trust). */
 export const PLATFORM_CHALLENGE_PATH = "/api/v1/auth/challenges";

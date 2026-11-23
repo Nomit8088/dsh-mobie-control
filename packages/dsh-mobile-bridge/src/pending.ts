@@ -13,8 +13,10 @@
  *    projection; they settle from the ask_user_question tool/result answers
  *    event when a subscription forwards it, otherwise they close unconfirmed.
  */
+import { randomUUID } from "node:crypto";
 import {
   BridgeError,
+  PUSH_EVENT_LIFETIME_MS,
   makeApprovalFrame,
   makeInteractionClosed,
   makeQuestionFrame,
@@ -96,6 +98,8 @@ export interface PendingManagerDeps {
    * outcome through `approval/decided` / `tool/result` (protocol §7.5).
    */
   watchSession?: (sessionId: string) => void;
+  claimFreshRequest?: (frame: WaterfallFrame) => (() => boolean) | undefined;
+  onReminder?: (record: PendingRecord, state: "opened" | "closed", expiresAt: number) => void;
   now?: () => number;
   retentionMs?: number;
   /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */
@@ -203,8 +207,8 @@ export class PendingManager {
   private readonly retained = new Map<string, PendingRecord>();
   private revision = 0;
   private readonly scopedRevisions = new Map<string, { signature: string; revision: number }>();
-  private counter = 0;
   private ownerGeneration = 0;
+  private readonly reminders = new Map<string, { record: PendingRecord; expiresAt: number; alive: () => boolean; timer: NodeJS.Timeout }>();
   private readonly asked = new Map<string, DurableApprovalAsked>();
   private readonly askCalls = new Map<string, Array<{ callId: string; at: number; used: boolean }>>();
   private readonly toolCalls = new Map<string, Array<{ callId: string; name?: string; arguments?: unknown; at: number }>>();
@@ -228,9 +232,30 @@ export class PendingManager {
     return this.revision;
   }
 
-  private nextPendingId(): string {
-    this.counter += 1;
-    return "p_" + this.counter.toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  private nextPendingId(): string { return "p_" + randomUUID(); }
+
+  reminderCurrent(pendingId: string): boolean {
+    const reminder = this.reminders.get(pendingId);
+    return !!reminder && !this.disposed && reminder.expiresAt > this.now() && reminder.alive()
+      && reminder.record.settleState === "pending" && reminder.record.answerable;
+  }
+
+  private openReminder(record: PendingRecord, alive: (() => boolean) | undefined): void {
+    if (!alive?.() || !this.deps.onReminder || this.disposed) return;
+    const expiresAt = Math.min(record.createdAt + PUSH_EVENT_LIFETIME_MS, record.expiresAt ?? Infinity);
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= this.now()) return;
+    const timer = setTimeout(() => this.closeReminder(record.pendingId), expiresAt - this.now());
+    timer.unref?.();
+    this.reminders.set(record.pendingId, { record, expiresAt, alive, timer });
+    this.deps.onReminder(record, "opened", expiresAt);
+  }
+
+  private closeReminder(pendingId: string): void {
+    const reminder = this.reminders.get(pendingId);
+    if (!reminder) return;
+    this.reminders.delete(pendingId);
+    clearTimeout(reminder.timer);
+    this.deps.onReminder?.(reminder.record, "closed", reminder.expiresAt);
   }
 
   private bumpRevision(): void {
@@ -257,6 +282,7 @@ export class PendingManager {
   }
 
   onOwnerDisconnect(reason: string): void {
+    for (const pendingId of this.reminders.keys()) this.closeReminder(pendingId);
     this.deps.log("warn", "owner event client disconnected: " + reason);
   }
 
@@ -275,6 +301,7 @@ export class PendingManager {
     const isApproval = eventName === "approval/request";
     const isQuestion = eventName === "user-questions/request";
     if (!isApproval && !isQuestion) return;
+    const fresh = this.deps.claimFreshRequest?.(frame);
     const sessionId = frame.agentId;
     const existingId = this.byEventId.get(frame.eventId);
     if (existingId !== undefined) {
@@ -322,6 +349,7 @@ export class PendingManager {
       this.byEventId.set(frame.eventId, record.pendingId);
       this.bumpRevision();
       this.broadcastRecord(record);
+      this.openReminder(record, fresh);
       return;
     }
     const questions = Array.isArray(request.questions) ? (request.questions as QuestionItem[]) : [];
@@ -349,6 +377,7 @@ export class PendingManager {
     this.byEventId.set(frame.eventId, record.pendingId);
     this.bumpRevision();
     this.broadcastRecord(record);
+    this.openReminder(record, fresh);
   }
 
   onCancel(eventId: string): void {
@@ -357,6 +386,7 @@ export class PendingManager {
     const record = this.live.get(pendingId);
     if (record === undefined) return;
     record.cancelSeen = true;
+    this.closeReminder(record.pendingId);
     if (record.cancelTimer !== undefined) return;
     record.cancelTimer = setTimeout(() => {
       record.cancelTimer = undefined;
@@ -551,6 +581,7 @@ export class PendingManager {
         throw new BridgeError("internal/upstream-error", "approval answer was not accepted by the host");
       }
       acknowledge();
+      this.closeReminder(record.pendingId);
       this.scheduleSettleGrace(record, OPEN_QUESTION_SETTLE_GRACE_MS);
       return { submitted: true, settleState: "submitted", duplicate: false };
     }
@@ -590,6 +621,7 @@ export class PendingManager {
       record.answer = { value: answers, deviceId, ...(bindingId === undefined ? {} : { bindingId }), at: this.now() };
       record.settleState = "queued";
       acknowledge();
+      this.closeReminder(record.pendingId);
       this.bumpRevision();
       this.scheduleSettleGrace(record, CONTINUED_QUESTION_SETTLE_GRACE_MS);
       return { submitted: true, settleState: "queued", duplicate: false };
@@ -607,6 +639,7 @@ export class PendingManager {
       throw new BridgeError("internal/upstream-error", "question answer was not accepted by the host");
     }
     acknowledge();
+    this.closeReminder(record.pendingId);
     this.scheduleSettleGrace(record, OPEN_QUESTION_SETTLE_GRACE_MS);
     return { submitted: true, settleState: "submitted", duplicate: false };
   }
@@ -1045,6 +1078,7 @@ export class PendingManager {
   }
 
   private close(record: PendingRecord, reason: InteractionClosedFrame["reason"], options: { external?: boolean }): void {
+    this.closeReminder(record.pendingId);
     if (record.settleTimer !== undefined) {
       clearTimeout(record.settleTimer);
       record.settleTimer = undefined;
@@ -1089,6 +1123,8 @@ export class PendingManager {
     this.disposed = true;
     if (this.evidenceTimer !== undefined) clearInterval(this.evidenceTimer);
     if (this.redeliveryTimer !== undefined) clearTimeout(this.redeliveryTimer);
+    for (const reminder of this.reminders.values()) clearTimeout(reminder.timer);
+    this.reminders.clear();
     for (const record of [...this.live.values(), ...this.retained.values()]) {
       if (record.cancelTimer !== undefined) clearTimeout(record.cancelTimer);
       if (record.settleTimer !== undefined) clearTimeout(record.settleTimer);

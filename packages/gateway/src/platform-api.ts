@@ -5,6 +5,9 @@ import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatform
   parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
+  PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
+  PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH,
+  parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest,
   type BusinessLease, type HostPolicySnapshot } from '@dsh-mobile/protocol';
 import { PlatformOverlay } from './platform-overlay.ts';
 import { PlatformAuth } from './platform-auth.ts';
@@ -21,6 +24,7 @@ import { PlatformReleaseWeb } from './platform-release-web.ts';
 import { PlatformVersionInventory } from './platform-version.ts';
 
 import { PlatformResources } from './platform-resources.ts';
+import { PlatformPush, type PushAppIdentity } from './platform-push.ts';
 
 const resourceReport = '/api/v1/bridge/resources/report';
 const resourcePoll = '/api/v1/bridge/resources/poll';
@@ -38,6 +42,10 @@ const proofRoutes = {
   '/api/v1/app/instances': ['app-register', 'GET', false],
   '/api/v1/app/registrations': ['app-register', 'GET', false],
   [PLATFORM_APP_VERSION_REPORT_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_PUSH_CHANNEL_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_PUSH_PREFERENCES_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_PUSH_RESOLVE_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_PUSH_STATUS_PATH]: ['app-register', 'POST', false],
   '/api/v1/business-leases': ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
   '/api/v1/bridge/registrations': ['host-register', 'POST', true],
@@ -45,11 +53,15 @@ const proofRoutes = {
   '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
   [PLATFORM_SHARE_AUTHORIZATIONS_PATH]: ['session-share', 'POST', true],
   [PLATFORM_BRIDGE_SESSION_REPORTS_PATH]: ['host-control', 'POST', true],
+  [PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH]: ['host-control', 'POST', true],
+  [PLATFORM_BRIDGE_PUSH_EVENTS_PATH]: ['host-control', 'POST', true],
 } as const;
 const pathCheck = (p: unknown): p is keyof typeof proofRoutes => typeof p === 'string' && Object.hasOwn(proofRoutes, p);
 const jsonType = /^application\/json(?:;\s*charset=utf-8)?$/i;
 const requestIdCheck = (v: unknown): v is string => operationIdCheck(v) || isPlatformBase64url(v, 16);
 type Target = { path: keyof typeof proofRoutes; bodyDigest: string; deviceId: string | null; publicKey: string | null; hostId: string | null; registrationId: string | null };
+const isAppPushPath = (path: Target['path']) => path === PLATFORM_APP_PUSH_CHANNEL_PATH || path === PLATFORM_APP_PUSH_PREFERENCES_PATH
+  || path === PLATFORM_APP_PUSH_RESOLVE_PATH || path === PLATFORM_APP_PUSH_STATUS_PATH;
 const targetFields = { deviceId: nullable(deviceIdCheck), publicKey: nullable(publicKeyCheck), hostId: nullable(hostIdCheck), registrationId: nullable(registrationCheck) };
 
 function bearer(req: IncomingMessage): string {
@@ -72,8 +84,11 @@ export class PlatformApi {
   private readonly auth: PlatformAuth;
   private readonly control: PlatformControl;
   private readonly signing: PlatformSigning;
+  private readonly push: PlatformPush;
 
-  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay = new PlatformOverlay(store)) {
+  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning,
+    releases?: PlatformReleaseCatalog, overlay = new PlatformOverlay(store), push = new PlatformPush(store, control)) {
+    this.push = push;
     this.overlay = overlay;
     this.store = store;
     this.auth = auth;
@@ -92,7 +107,8 @@ export class PlatformApi {
     if (proofRoutes[path][2]) {
       requirePlatform(hostId && !deviceId && !registrationId);
       const metadataRoute = path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
-        || path === resourceReport || path === resourcePoll || path === resourceAck;
+        || path === resourceReport || path === resourcePoll || path === resourceAck
+        || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH;
       if (metadataRoute) requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
       const pinned = metadataRoute ? this.control.hostShareKey(hostId) : this.control.hostKey(hostId);
       if (kind === 'host-register') {
@@ -120,6 +136,11 @@ export class PlatformApi {
       const registration = this.control.phoneKey(principal.account.accountId, registrationId);
       requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
       subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
+    } else if (isAppPushPath(path)) {
+      requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
+      const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
+      requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
+        && phone.status === 'enabled' && phone.approval === 'approved', 'device/not-approved');
     } else if (path === enrollPath || path === nodePath) {
       // Overlay calls are phone-scoped but keep the `app-register` purpose and carry no host, so a client may
       // bind its own registrationId into the proof identity (the App does). The registration itself is still
@@ -178,6 +199,11 @@ export class PlatformApi {
   async handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
     const method = req.method;
     if (path.startsWith('/api/v1/trust/')) requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
+    if (method === 'GET' && path === PLATFORM_PUSH_CAPABILITIES_PATH) {
+      emptyBody(req);
+      this.store.rate('trust:push', 600, 60_000);
+      jsonResponse(res, 200, this.push.capabilities()); return;
+    }
     if (method === 'GET' && path === '/api/v1/trust/keys') {
       emptyBody(req);
       const value = header(req, 'x-platform-keyset-version');
@@ -228,7 +254,44 @@ export class PlatformApi {
     const identity = () => this.identity({ path, bodyDigest, ...context }, req);
     const id = proof.payload.challenge.challengeId;
     const consume = <T>(fn: (now: number) => T): T => this.proofs.consume(id, proof, request, identity, fn);
+    const pushIdentity = (registrationId: string): PushAppIdentity => {
+      const device = identity();
+      const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
+      requirePlatform(current && registrationId === context.registrationId && device.loginSessionId === current.loginSessionId, 'auth/invalid');
+      return { accountId: current.account.accountId, loginId: current.loginSessionId, deviceId: device.issuer,
+        keyFingerprint: device.keyFingerprint, registrationId };
+    };
     switch (path) {
+      case PLATFORM_APP_PUSH_CHANNEL_PATH: {
+        const input = parsePushChannelRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.push.writeChannel(pushIdentity(input.registrationId), input, now))); return;
+      }
+      case PLATFORM_APP_PUSH_PREFERENCES_PATH: {
+        const input = parsePushPreferencesRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.push.writePreferences(pushIdentity(input.registrationId), input, now))); return;
+      }
+      case PLATFORM_APP_PUSH_STATUS_PATH: {
+        const input = parsePushStatusRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.push.status(pushIdentity(input.registrationId), input.hostId, now))); return;
+      }
+      case PLATFORM_APP_PUSH_RESOLVE_PATH: {
+        const input = parsePushResolveRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.push.resolve(pushIdentity(input.registrationId), input.deliveryId, now))); return;
+      }
+      case PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH: {
+        const input = parsePushRecipientsRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.push.recipients(identity().issuer, input.kind, now))); return;
+      }
+      case PLATFORM_BRIDGE_PUSH_EVENTS_PATH: {
+        const input = parsePushEventRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.push.writeEvent(identity().issuer, input, now))); return;
+      }
       case '/api/v1/auth/login': {
         const input = exact(body, { clientType: literal('app'), username: textCheck, password: textCheck });
         this.proofs.check(id, proof, request, identity);

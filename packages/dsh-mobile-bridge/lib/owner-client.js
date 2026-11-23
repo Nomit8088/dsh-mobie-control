@@ -162,6 +162,7 @@ export class OwnerEventClient {
             });
         });
         this.streamId = "events";
+        this.callbacks.beforeStreamOpen?.();
         socket.send(JSON.stringify({ type: "open", streamId: this.streamId, endpoint: "$events", payload: { args: {} } }));
     }
     handleMessage(text) {

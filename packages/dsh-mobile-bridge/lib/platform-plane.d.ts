@@ -19,6 +19,7 @@ import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
 import { PlatformSessionService, type PlatformSessionTestAdapter } from "./platform-session-service.ts";
+import { BridgePushReporter } from "./push.ts";
 import { PlatformAdmissionGate } from "./platform-admission.ts";
 import { PlatformHandshakeSession, type LocalBinding } from "./platform-handshake.ts";
 import { type PlatformHttpTransport } from "./platform-http.ts";
@@ -114,6 +115,7 @@ export declare class PlatformPlane {
     private readonly origin_;
     private readonly transport;
     private readonly hostSigner;
+    private readonly pushTransport;
     private verifiedProvider;
     private readonly rebindProvider;
     private readonly logFn;
@@ -156,6 +158,9 @@ export declare class PlatformPlane {
     /** True only after `start()` fully succeeded; fail-closed until then. */
     private healthy;
     constructor(options: PlatformPlaneOptions);
+    createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean): BridgePushReporter;
+    private currentPushPolicy;
+    private authorizePush;
     /** Load durable state and, on first boot, bootstrap trust from the origin. */
     start(options?: {
         registerHost?: boolean;

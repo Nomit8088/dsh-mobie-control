@@ -5,6 +5,7 @@ import { PlatformControl } from './platform-control.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
+import { PlatformPush } from './platform-push.ts';
 export declare class PlatformApi {
     private readonly overlay;
     private readonly resources;
@@ -17,7 +18,8 @@ export declare class PlatformApi {
     private readonly auth;
     private readonly control;
     private readonly signing;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay);
+    private readonly push;
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush);
     private identity;
     private signPolicy;
     private controlResult;

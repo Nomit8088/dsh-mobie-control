@@ -36,7 +36,7 @@ export interface BridgeContext {
         error(message: string): void;
     };
     /** Cordis event listener: `dispose` for lifecycle, `tools/pre-execute` for the DSH approval hook. */
-    on(event: string, handler: (...args: never[]) => unknown): void;
+    on(event: string, handler: (...args: never[]) => unknown, prepend?: boolean): void;
     /**
      * Optional-service lookup (cordis `ctx.get`). Workspace services exist only on
      * hosts composing the web app (implementation-facts.md §L9), so they are
@@ -105,6 +105,8 @@ export declare class Bridge {
     private deviceTools;
     private deviceControl;
     private notifications;
+    private push;
+    private pendingFreshness;
     private owner;
     private pending;
     private workspaces;
@@ -145,6 +147,10 @@ export declare class Bridge {
      */
     private startPlatformPlane;
     private handleRequest;
+    private notificationConnectionCurrent;
+    private readyRegistrations;
+    private enqueuePush;
+    private publishPendingReminder;
     private platformCurrent;
     private platformActor;
     private platformCanRead;

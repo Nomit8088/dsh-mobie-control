@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { FcmPushProvider } from '../src/platform-push-provider.ts';
 import {
   PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS,
   PLATFORM_SHARE_AUTHORIZATIONS_PATH, platformCanonicalJson, platformShareTargetBytes, platformSigningBytes,
+  PLATFORM_APP_PUSH_CHANNEL_PATH as pushChannel, PLATFORM_APP_PUSH_PREFERENCES_PATH as pushPreferences,
+  PLATFORM_APP_PUSH_RESOLVE_PATH as pushResolve, PLATFORM_APP_PUSH_STATUS_PATH as pushStatus,
+  PLATFORM_BRIDGE_PUSH_EVENTS_PATH as pushEvents, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH as pushRecipients,
+  PLATFORM_PUSH_CAPABILITIES_PATH as pushCapabilities, makePushEventId, parsePushProviderData, PUSH_CAPABILITY,
 } from '@dsh-mobile/protocol';
 import { loadOrCreateAdminToken } from '../src/credentials.ts';
 import { controlAckResultDigest } from '../src/platform-control.ts';
@@ -98,7 +104,7 @@ function readCookie(response, name, maxAge) {
   return cookie;
 }
 
-async function setup(t, fixture, clock, overlayCloud) {
+async function setup(t, fixture, clock, overlayCloud, pushProvider) {
   const dir = mkdtempSync(join(tmpdir(), 'gateway-platform-http-'));
   const dbPath = join(dir, 'authority', 'platform.sqlite');
   const witnessPath = join(dir, 'witness', 'platform.sqlite');
@@ -112,9 +118,9 @@ async function setup(t, fixture, clock, overlayCloud) {
   });
   const store = new PlatformStore({ ...options, initialize: true });
   try { new PlatformSigning(store, signingKey).initialize(); } finally { store.close(); }
-  const restart = async (capability = fixture) => {
+  const restart = async (capability = fixture, provider = pushProvider) => {
     await live?.close();
-    live = await startPlatform({ ...options, port: 0, signingKey, fixture: capability, overlayCloud,
+    live = await startPlatform({ ...options, port: 0, signingKey, fixture: capability, overlayCloud, pushProvider: provider,
       fault(point) {
         if (point !== 'after-witness' || failAfterWitness === undefined) return;
         if (failAfterWitness === 0) {
@@ -1399,4 +1405,239 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
       }
     }
   }
+});
+
+async function eventually(check, label) {
+  for (let i = 0; i < 250; i++) {
+    if (check()) return;
+    await delay(20);
+  }
+  assert.fail(`timed out: ${label}`);
+}
+
+test('proof-bound offline push recovers the same delivery, rechecks eligibility and fences token rotation', async t => {
+  const bridge = identityKey();
+  const pin = { hostId, publicKey: bridge.raw };
+  const fixture = verifyPlatformControlFixtures([pin], [{ ...pin,
+    signature: sign(null, platformControlFixtureBytes(pin), bridge.privateKey).toString('base64url') }]);
+  const start = Date.now();
+  let elapsed = 0;
+  const now = () => start + elapsed;
+  const attempts = [];
+  let respond;
+  const responses = [];
+  const provider = { name: 'fcm', async prepare() {
+    return { async send(message, signal) {
+      attempts.push(message);
+      const handler = responses.shift();
+      return typeof handler === 'function' ? handler(signal) : handler ?? { status: 'accepted' };
+    } };
+  } };
+  const env = await setup(t, fixture, { wall: now, monotonic: () => elapsed }, undefined, provider);
+  const { call, readDb } = env;
+  assert.deepEqual(expectJson(await call(pushCapabilities), 200), { schemaVersion: 1, capabilities: [PUSH_CAPABILITY], providers: ['fcm'] });
+  await activate(call, env.bootstrap().token);
+  const web = await webLogin(call);
+  const accountId = web.principal.account.accountId;
+  const hostProof = (path, body, key = bridge) => prepareProof(call, { path, body, key, identity: { hostId } });
+  const hostPost = async (path, body, status = 200) => expectJson(await (await hostProof(path, body)).send(), status);
+  const register = await prepareProof(call, { path: '/api/v1/bridge/registrations', key: bridge, identity: pin,
+    body: { ...pin, displayName: 'Push fixture', description: '', osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' } });
+  expectJson(await register.send(), 202);
+  const submit = (type, payload, expectedRevision) => post(call, '/api/v1/admin/control-operations', {
+    type, payload, expectedRevision, operationId: operationId(),
+  }, web.headers);
+  let cursor = 0;
+  async function apply(type, payload, expectedRevision) {
+    const operation = expectJson(await submit(type, { hostId, ...payload }, expectedRevision), 202);
+    const poll = await prepareProof(call, { method: 'GET', path: '/api/v1/bridge/control', key: bridge, identity: { hostId },
+      body: { afterCursor: cursor, waitMs: 0, reconcileOperationIds: [] } });
+    const [delivery] = expectJson(await poll.send(), 200).deliveries;
+    assert.equal(delivery.operationId, operation.operationId);
+    const ack = { operationId: delivery.operationId, controlCursor: delivery.cursor, status: 'applied',
+      resultRevision: delivery.desiredRevision, error: null };
+    await hostPost('/api/v1/bridge/control-acks', { ...ack, resultDigest: controlAckResultDigest(hostId, delivery, ack) });
+    cursor = delivery.cursor;
+  }
+  expectJson(await submit('instance.approval.set', { hostId, approved: true }, 0), 200);
+  await apply('instance.mode.set', { mode: 'shared', exclusiveOwnerAccountId: null }, 1);
+  const phone = identityKey();
+  const login = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
+  const phoneProof = async (path, body, identity = { deviceId }, accessToken = login.accessToken) =>
+    prepareProof(call, { path, body, key: phone, token: accessToken, identity });
+  const { registrationId } = expectJson(await (await phoneProof('/api/v1/registrations/phones', { deviceId, publicKey: phone.raw })).send(), 202);
+  const bind = { schemaVersion: 1, action: 'bind', requestId: randomUUID(), registrationId, channelGeneration: 1,
+    provider: 'fcm', token: 'fixture-token-one' };
+  const appProof = (path, body, accessToken) => phoneProof(path, body, { deviceId, registrationId }, accessToken);
+  const appPost = async (path, body, status = 200, accessToken) => expectJson(await (await appProof(path, body, accessToken)).send(), status);
+  const challengeInput = { path: pushChannel, bodyDigest: digest(platformCanonicalJson(bind)), deviceId, publicKey: null, hostId: null, registrationId };
+  expectError(await post(call, '/api/v1/auth/challenges', challengeInput, bearer(login.accessToken)), 403, 'device/not-approved');
+  expectJson(await submit('registration.approval.set', { registrationId, approved: true }, 0), 200);
+  await apply('instance.member.set', { accountId, status: 'enabled' }, 2);
+  await apply('instance.phone-grant.set', { accountId, registrationId, deviceId, status: 'enabled' }, 3);
+
+  const kind = 'question/request';
+  const status = { schemaVersion: 1, registrationId, hostId };
+  const preference = { ...status, channelGeneration: 1, revision: 1, requestId: randomUUID(), kinds: [kind] };
+  const roster = () => hostPost(pushRecipients, { schemaVersion: 1, kind });
+  async function event(seq, rosterValue, aclRevision = 1) {
+    const sessionId = 'fixture-session';
+    const pendingId = `fixture-pending-${seq}`;
+    const eventId = await makePushEventId(hostId, kind, sessionId, pendingId);
+    return { schemaVersion: 1, action: 'publish', requestId: randomUUID(), eventId, kind, sessionId, pendingId,
+      occurredAt: now(), expiresAt: now() + 120_000,
+      authorization: { revision: 1, policyRevision: rosterValue.policyRevision, aclRevision, checkedAt: now(), expiresAt: now() + 30_000,
+        subscriptionIds: rosterValue.recipients.map(row => row.subscriptionId) } };
+  }
+  const update = (publication, revision, subscriptionIds = publication.authorization.subscriptionIds) => ({ ...publication,
+    requestId: randomUUID(), authorization: { ...publication.authorization, revision, checkedAt: now(), expiresAt: now() + 30_000, subscriptionIds } });
+  const delivery = eventId => readDb('SELECT * FROM platform_push_deliveries WHERE event_id=?', eventId)[0];
+  const resolve = async (id, statusCode = 200, accessToken) => appPost(pushResolve, { schemaVersion: 1, registrationId, deliveryId: id }, statusCode, accessToken);
+
+  expectError(await post(call, pushChannel, bind, bearer(login.accessToken)), 401, 'auth/invalid');
+  const channelRequest = await appProof(pushChannel, bind);
+  const wrongPath = await appProof(pushChannel, preference);
+  expectError(await wrongPath.send({ target: pushPreferences }), 401, 'auth/invalid');
+  const wrongRegistration = await appProof(pushChannel, { ...bind, registrationId: `reg_${randomBytes(16).toString('base64url')}` });
+  expectError(await wrongRegistration.send(), 401, 'auth/invalid');
+  expectError(await channelRequest.send({ payload: { ...bind, token: 'fixture-token-other' } }), 401, 'auth/invalid');
+  assert.equal(expectJson(await channelRequest.send(), 200).active, true);
+  expectError(await channelRequest.send(), 401, 'auth/replay');
+  assert.deepEqual(await appPost(pushChannel, bind), { schemaVersion: 1, channelGeneration: 1, active: true });
+  assert.equal((await appPost(pushStatus, status)).hostAvailable, false);
+  assert.deepEqual(await appPost(pushPreferences, preference, 503), { error: 'authority/unavailable' });
+  expectError(await (await hostProof(pushRecipients, { schemaVersion: 1, kind }, identityKey())).send(), 401, 'auth/unknown-kid');
+  assert.deepEqual((await roster()).recipients, []);
+  assert.equal((await appPost(pushStatus, status)).hostAvailable, true);
+  const subscribed = await appPost(pushPreferences, preference);
+  assert.deepEqual(await appPost(pushPreferences, preference), subscribed);
+  assert.deepEqual(await appPost(pushPreferences, { ...preference, requestId: randomUUID(), kinds: [] }, 409), { error: 'revision/conflict' });
+  const subscriptionId = subscribed.subscriptions[0].subscriptionId;
+  const registered = await roster();
+  assert.deepEqual(registered.recipients, [{ accountId, registrationId, subscriptionId }]);
+  const unknownSubscription = `ps_${randomBytes(24).toString('base64url')}`;
+  const ignored = await event(0, { ...registered, recipients: [{ subscriptionId: unknownSubscription }] });
+  assert.equal((await hostPost(pushEvents, ignored)).queued, 0);
+  assert.deepEqual((await hostPost(pushRecipients, { schemaVersion: 1, kind: 'approval/request' })).recipients, []);
+
+  // Stop with a provider call already dispatched, then restart after its SQLite claim becomes eligible.
+  responses.push(signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })));
+  const first = await event(1, registered);
+  const stale = { ...first, requestId: randomUUID(), authorization: { ...first.authorization,
+    checkedAt: now() - 30_001, expiresAt: now() - 1 } };
+  assert.deepEqual(await hostPost(pushEvents, stale, 401), { error: 'auth/expired' });
+  const accepted = await hostPost(pushEvents, first);
+  assert.equal(accepted.queued, 1);
+  assert.deepEqual(await hostPost(pushEvents, first), accepted);
+  assert.deepEqual(await hostPost(pushEvents, { ...first, expiresAt: first.expiresAt + 1 }, 409), { error: 'operation/conflict' });
+  await eventually(() => attempts.length === 1, 'first dispatch');
+  const sent = attempts[0];
+  assert.deepEqual(parsePushProviderData(sent.data), sent.data);
+  assert.equal(sent.token, bind.token);
+  assert.equal(sent.data.subscriptionId, subscriptionId);
+  assert.equal(sent.data.eventId, first.eventId);
+  assert.equal(sent.ttlMs, 30_000);
+  assert.equal(JSON.stringify(sent.data).includes('fixture-'), false);
+  elapsed += 16_000;
+  await env.restart();
+  await eventually(() => delivery(first.eventId)?.state === 'accepted', 'durable in-flight claim recovery');
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].data.deliveryId, sent.data.deliveryId);
+  assert.equal(delivery(first.eventId).attempts, 2);
+  assert.deepEqual(await resolve(sent.data.deliveryId), { schemaVersion: 1, eventId: first.eventId, kind,
+    hostId, sessionId: first.sessionId, pendingId: first.pendingId, expiresAt: first.authorization.expiresAt });
+  const empty = update(first, 2, []);
+  assert.equal((await hostPost(pushEvents, empty)).invalidated, 1);
+  assert.deepEqual(await resolve(sent.data.deliveryId, 404), { error: 'resource/not-found' });
+  assert.deepEqual(await hostPost(pushEvents, { ...first, requestId: randomUUID() }, 409), { error: 'revision/conflict' });
+
+  // Provider retry waits for refreshed host evidence; a later approval is never inferred by the Gateway.
+  responses.push({ status: 'retry', retryAfterMs: 40_000 });
+  const second = await event(2, registered);
+  await hostPost(pushEvents, second);
+  await eventually(() => delivery(second.eventId)?.state === 'queued' && delivery(second.eventId)?.attempts === 1, 'saved retry delay');
+  elapsed += 41_000;
+  await env.restart();
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(await resolve(attempts[2].data.deliveryId, 404), { error: 'resource/not-found' });
+  await hostPost(pushEvents, update(second, 2));
+  await eventually(() => delivery(second.eventId)?.state === 'accepted', 'retry under refreshed host evidence');
+  assert.equal(attempts.length, 4);
+  assert.equal(attempts[2].data.deliveryId, attempts[3].data.deliveryId);
+  const revoke = { schemaVersion: 1, action: 'revoke', requestId: randomUUID(), eventId: second.eventId, expiresAt: second.expiresAt };
+  assert.equal((await hostPost(pushEvents, revoke)).state, 'revoked');
+  assert.equal((await hostPost(pushEvents, update(second, 3))).state, 'revoked');
+  assert.deepEqual(await resolve(attempts[3].data.deliveryId, 404), { error: 'resource/not-found' });
+
+  responses.push(() => new Promise(resolve => { respond = resolve; }));
+  const third = await event(3, registered, 2);
+  await hostPost(pushEvents, third);
+  await eventually(() => !!respond, 'old token in flight');
+  const rotated = { ...bind, requestId: randomUUID(), channelGeneration: 2, token: 'fixture-token-two' };
+  await appPost(pushChannel, rotated);
+  respond({ status: 'invalid-token' });
+  assert.equal((await appPost(pushStatus, status)).channelState, 'active');
+  assert.deepEqual(await resolve(attempts[4].data.deliveryId, 404), { error: 'resource/not-found' });
+  const fourth = await event(4, registered, 2);
+  responses.push({ status: 'invalid-token' });
+  await hostPost(pushEvents, fourth);
+  await eventually(() => delivery(fourth.eventId)?.state === 'invalidated', 'provider-declared invalid token');
+  assert.deepEqual(await appPost(pushStatus, status), { schemaVersion: 1, hostAvailable: true,
+    channelGeneration: 2, channelActive: false, channelState: 'invalid-token' });
+  assert.deepEqual(await appPost(pushChannel, { ...rotated, requestId: randomUUID(), channelGeneration: 3 }, 409), { error: 'revision/conflict' });
+  assert.deepEqual((await roster()).recipients, []);
+  assert.equal(readDb('SELECT token FROM platform_push_channels')[0].token, null);
+  assert.equal(JSON.stringify(env.audit()).includes(rotated.token), false);
+
+  const nextLogin = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
+  assert.deepEqual(await appPost(pushStatus, status, 401), { error: 'auth/invalid' });
+  assert.equal((await appPost(pushStatus, status, 200, nextLogin.accessToken)).channelState, 'missing');
+  await appPost(pushChannel, { ...rotated, requestId: randomUUID(), channelGeneration: 1, token: 'fixture-token-three' }, 200, nextLogin.accessToken);
+  assert.deepEqual((await roster()).recipients, []);
+  assert.deepEqual(await resolve(attempts[4].data.deliveryId, 404, nextLogin.accessToken), { error: 'resource/not-found' });
+  await env.restart(fixture, null);
+  assert.deepEqual(expectJson(await call(pushCapabilities), 200), { schemaVersion: 1, capabilities: [], providers: [] });
+  assert.equal((await appPost(pushStatus, status, 200, nextLogin.accessToken)).hostAvailable, false);
+  assert.deepEqual(await hostPost(pushRecipients, { schemaVersion: 1, kind }, 503), { error: 'authority/unavailable' });
+});
+
+test('FCM HTTP v1 sends only opaque data and distinguishes rate limits from invalid tokens', async () => {
+  const key = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const accessToken = 'fixture-oauth-token';
+  const tokenUrl = 'https://oauth2.googleapis.com/token';
+  const fcmUrl = 'https://fcm.googleapis.com/v1/projects/fixture-project/messages:send';
+  const email = 'cetus@fixture-project.iam.gserviceaccount.com';
+  const calls = [];
+  const responses = [Response.json({ name: 'projects/fixture-project/messages/opaque' }),
+    Response.json({ error: { details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'UNREGISTERED' }] } }, { status: 404 }),
+    Response.json({ error: {} }, { status: 429, headers: { 'Retry-After': '80' } }),
+    Response.json({ error: {} }, { status: 404 })];
+  const provider = new FcmPushProvider({ type: 'service_account', project_id: 'fixture-project', client_email: email,
+    private_key: key.privateKey.export({ type: 'pkcs8', format: 'pem' }), token_uri: tokenUrl }, async (url, options) => {
+    calls.push(url);
+    assert.equal(options.redirect, 'error');
+    if (url === tokenUrl) {
+      const assertion = options.body.get('assertion');
+      const [header, claims, signature] = assertion.split('.');
+      const json = JSON.parse(Buffer.from(claims, 'base64url').toString());
+      assert.equal(json.iss, email);
+      assert.equal(json.aud, tokenUrl);
+      assert.equal(json.scope, 'https://www.googleapis.com/auth/firebase.messaging');
+      assert.ok(verify('RSA-SHA256', Buffer.from(`${header}.${claims}`), key.publicKey, Buffer.from(signature, 'base64url')));
+      return Response.json({ access_token: accessToken, expires_in: 3600, token_type: 'Bearer' });
+    }
+    assert.equal(url, fcmUrl);
+    assert.equal(options.headers.authorization, `Bearer ${accessToken}`);
+    assert.deepEqual(JSON.parse(options.body), { message: { token: 'fixture-provider-token', data,
+      android: { priority: 'HIGH', ttl: '24s' } } });
+    return responses.shift();
+  });
+  const data = { v: '1', deliveryId: `pd_${'a'.repeat(32)}`, subscriptionId: `ps_${'b'.repeat(32)}`,
+    eventId: `pe_${'c'.repeat(64)}`, channelGeneration: '2', expiresAt: String(Date.now() + 24_999) };
+  const signal = new AbortController().signal;
+  for (const expected of [{ status: 'accepted' }, { status: 'invalid-token' }, { status: 'retry', retryAfterMs: 80_000 }, { status: 'failed' }]) {
+    const sender = await provider.prepare(signal);
+    assert.deepEqual(await sender.send({ token: 'fixture-provider-token', data, ttlMs: 24_999 }, signal), expected);
+  }
+  assert.deepEqual(calls, [tokenUrl, fcmUrl, fcmUrl, fcmUrl, fcmUrl]);
 });

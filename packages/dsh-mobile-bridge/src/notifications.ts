@@ -6,6 +6,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { BridgeError, CAP_NOTIFICATION_SUBSCRIBE, type HostNotificationEvent, type NotificationCursor, type NotificationOutcome, type NotificationSubscribeArgs, type NotificationSubscribeValue } from "@dsh-mobile/protocol";
+import { hostPushEventId } from "./push.ts";
 import type { MobileSink } from "./sessions.ts";
 
 interface NotificationSink extends MobileSink { readonly negotiatedCapabilities?: readonly string[] }
@@ -25,6 +26,8 @@ interface ScopedReplay {
 }
 interface Options {
   hostBootId: string;
+  hostId?: string;
+  onLiveTurn?(event: HostNotificationEvent): void;
   authorize(connection: NotificationSink): boolean;
   isScoped?(connection: NotificationSink): boolean;
   authorizeSession?(connection: NotificationSink, sessionId: string): boolean;
@@ -157,11 +160,14 @@ export class NotificationService {
     this.seen.set(session, event.seq);
     const cursor = { hostBootId: this.options.hostBootId, seq: ++this.sequence };
     const workspaceId = this.options.workspaceIdForSession?.(session.id);
+    const pushEventId = this.options.hostId && hostPushEventId(this.options.hostId, "session/turn-ended", session.id, event.seq);
     const notification: HostNotificationEvent = {
       id: this.options.hostBootId + ":" + cursor.seq, cursor, kind: "session/turn-ended", sessionId: session.id,
       turn: data.turn, seq: event.seq, at: event.time, outcome: outcome(reason), reason: reason.kind,
       ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(pushEventId ? { pushEventId } : {}),
     };
+    this.options.onLiveTurn?.(notification);
     this.ring.push(notification);
     if (this.ring.length > this.capacity) this.ring.shift();
     for (const connection of this.subscribers.values()) {

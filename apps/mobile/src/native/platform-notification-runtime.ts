@@ -403,6 +403,7 @@ export interface PlatformInboxRecord {
   sessionId?: string;
   accessRevision?: number;
   pendingId?: string;
+  pushEventId?: string;
   actionIds: readonly string[];
   createdAt: number;
   expiresAt?: number;

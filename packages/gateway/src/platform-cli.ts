@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parsePublicPlatformOrigin } from '@dsh-mobile/protocol';
 import { overlayCloudFromEnv } from './platform-overlay-cloud.ts';
+import { pushProviderFromEnv } from './platform-push-provider.ts';
 import { parseCanonical } from './platform-http-wire.ts';
 import { platformServices, startPlatform } from './platform-server.ts';
 import { PlatformSigning } from './platform-signing.ts';
@@ -77,7 +78,8 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
     };
     const uploadKeyFile = process.env.CETUS_APK_UPLOAD_KEY_FILE;
     const apkUploadKey = uploadKeyFile === undefined ? undefined : readFileSync(uploadKeyFile, 'utf8').trim();
-    const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), signingKey: readFileSync(resolve(keyFile!)), port, timeouts,
+    const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), pushProvider: pushProviderFromEnv(),
+      signingKey: readFileSync(resolve(keyFile!)), port, timeouts,
       distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature, apkUploadKey } });
     console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort, timeouts: live.timeouts }));
     const shutdown = () => { void live.close(); };

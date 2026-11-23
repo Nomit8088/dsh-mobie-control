@@ -36,6 +36,7 @@ import {
   type PendingItem,
   type PendingNotificationEvent,
   type PlatformBusinessBinding,
+  type PushResolveResponse,
   type QuestionItem,
   type AssistantInnerFrame,
   type QueueItemAction,
@@ -178,6 +179,7 @@ interface Options {
   transport: PinnedTransport;
   notifications?: PlatformNotificationRuntime;
   verifiedRegistration?: () => { registrationId: string; epoch: number } | null;
+  onPendingReminderClosed?: (hostId: string, eventId: string) => void;
   allowsReminder?: (hostId: string, kind: "turn-result" | "approval" | "question") => boolean;
   /** Optional settings bucket for composer drafts and reading anchors. */
   settings?: KeyValueStore;
@@ -1003,8 +1005,12 @@ export class PlatformBusinessStore {
       if (this.active?.connection !== connection) this.retireConnectionSession(connection, revoke.sessionId);
       return;
     }
-    if (frame.t === "notification/pending" && state?.nativeReady && state.caps?.includes(CAP_NOTIFICATION_PENDING)) {
-      try { this.recordPendingNotification(connection, state, parsePendingNotificationFrame(frame).event); } catch { /* Malformed live event. */ }
+    if (frame.t === "notification/pending") {
+      try {
+        const event = parsePendingNotificationFrame(frame).event;
+        if (event.state === "closed") this.options.onPendingReminderClosed?.(connection.identity.hostId, event.id);
+        if (state?.nativeReady && state.caps?.includes(CAP_NOTIFICATION_PENDING)) this.recordPendingNotification(connection, state, event);
+      } catch { /* Malformed live event. */ }
     }
     if (frame.t === "notification/event" && state?.caps?.includes("notification/subscribe")) {
       this.recordNotification(connection, state, frame, state.subscribed);
@@ -1041,6 +1047,7 @@ export class PlatformBusinessStore {
     if (!isCurrent() || !allowed()) return;
     const now = Date.now();
     await this.options.notifications?.record({ recordId: event.id, kind: event.kind, sessionId: event.sessionId, accessRevision,
+      pushEventId: event.pushEventId,
       scopeKey: platformScopeKey(identity), actionIds: [], createdAt: now, expiresAt: now + 15 * 60_000,
     }, identity, identity, alert);
   }
@@ -1079,7 +1086,7 @@ export class PlatformBusinessStore {
       })) return;
       const accessRevision = connection.context.mode === "shared" ? await this.notificationAccessRevision(connection, state, event.sessionId, isCurrent) : undefined;
       if (!isCurrent() || !allowed() || (connection.context.mode === "shared" && accessRevision === undefined)) return;
-      await notifications.record({ recordId: event.id, kind: event.kind, sessionId: event.sessionId,
+      await notifications.record({ recordId: event.id, pushEventId: event.id, kind: event.kind, sessionId: event.sessionId,
         pendingId: event.pendingId, accessRevision, scopeKey: platformScopeKey(identity), actionIds: [], createdAt: Date.now(),
         expiresAt: Date.now() + Math.min(15 * 60_000, event.expiresAt - this.options.account.sampleTrustedTime().now),
       }, identity, identity, true);
@@ -1406,6 +1413,24 @@ export class PlatformBusinessStore {
       const active = this.requireSessionRead();
       if (!platformScopeMatches(active.identity, target.scope)) return;
       return this.openReminderSession(active, target.sessionId, stillCurrent, target.pending, { revision: target.accessRevision });
+    } catch { /* Denied or unreachable targets cannot open a session. */ }
+  }
+
+  async openResolvedPush(target: PushResolveResponse, registrationId: string, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
+    const stillCurrent = () => isCurrent() && Date.now() < target.expiresAt;
+    if (!stillCurrent() || this.attempt !== null) return;
+    try {
+      if (this.active?.identity.hostId !== target.hostId || this.active.identity.registrationId !== registrationId || !this.active.isCurrent()) {
+        const result = await this.connect({ hostId: target.hostId, registrationId }, { isCurrent: stillCurrent });
+        if (!result.ok || !stillCurrent()) return;
+      }
+      const active = this.requireSessionRead();
+      if (active.identity.hostId !== target.hostId || active.identity.registrationId !== registrationId) return;
+      const pending = target.kind === "session/turn-ended" ? undefined : {
+        kind: target.kind === "approval/request" ? "approval" as const : "question" as const,
+        pendingId: target.pendingId,
+      };
+      return this.openReminderSession(active, target.sessionId, stillCurrent, pending);
     } catch { /* Denied or unreachable targets cannot open a session. */ }
   }
 

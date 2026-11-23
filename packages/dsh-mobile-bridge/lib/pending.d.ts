@@ -1,18 +1,3 @@
-/**
- * Pending interaction registry: approvals and questions forwarded from the
- * loopback owner client, broadcast to every online operator device, settled
- * only from durable evidence, with honest submitted / settled /
- * closed-unconfirmed states (docs/shared/protocol.md §7).
- *
- * Question settlement sources (P1):
- *  - timed questions: session events tool/result (pending -> continued, answers
- *    -> settled) matched by toolCallId, plus a projection poll fallback so a
- *    phone that is not subscribing to the session still gets a result;
- *  - continued answers: user/message with source kind user-question-reply;
- *  - legacy (non-timed) questions are not tracked by the DSH userQuestions
- *    projection; they settle from the ask_user_question tool/result answers
- *    event when a subscription forwards it, otherwise they close unconfirmed.
- */
 import { type AnswerValue, type InteractionClosedFrame, type OutboundFrame, type PendingItem, type QuestionAnswerItem, type QuestionItem, type QuestionPhase, type RawSessionEvent, type RespondValue } from "@dsh-mobile/protocol";
 import type { MobileSink } from "./sessions.ts";
 import { SessionService } from "./sessions.ts";
@@ -92,6 +77,8 @@ export interface PendingManagerDeps {
      * outcome through `approval/decided` / `tool/result` (protocol §7.5).
      */
     watchSession?: (sessionId: string) => void;
+    claimFreshRequest?: (frame: WaterfallFrame) => (() => boolean) | undefined;
+    onReminder?: (record: PendingRecord, state: "opened" | "closed", expiresAt: number) => void;
     now?: () => number;
     retentionMs?: number;
     /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */
@@ -106,8 +93,8 @@ export declare class PendingManager {
     private readonly retained;
     private revision;
     private readonly scopedRevisions;
-    private counter;
     private ownerGeneration;
+    private readonly reminders;
     private readonly asked;
     private readonly askCalls;
     private readonly toolCalls;
@@ -120,6 +107,9 @@ export declare class PendingManager {
     constructor(deps: PendingManagerDeps);
     get currentRevision(): number;
     private nextPendingId;
+    reminderCurrent(pendingId: string): boolean;
+    private openReminder;
+    private closeReminder;
     private bumpRevision;
     onOwnerReady(info: {
         clientId: string;

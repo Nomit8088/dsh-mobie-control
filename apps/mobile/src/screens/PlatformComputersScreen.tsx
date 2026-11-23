@@ -1,3 +1,4 @@
+import { platformPushStatusLabel, unsupportedPlatformPush } from "../store/platform-push.ts";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AppState, Keyboard, Pressable, RefreshControl, Text, TextInput, View } from "react-native";
 import type { PlatformInstance } from "@dsh-mobile/protocol";
@@ -101,10 +102,11 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
   const back = useAppStore(state => state.back);
   const navigate = useAppStore(state => state.navigate);
   const showToast = useAppStore(state => state.showToast);
-  const { platformBusiness: business, platformOverlay: overlay, platformBackground: background,
+  const { platformBusiness: business, platformOverlay: overlay, platformBackground: background, platformPush: push,
     notificationSettings } = useAppStore(state => state.deps);
   const backgroundSnapshot = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
     background?.getSnapshot ?? emptyPlatformBackground);
+  const pushStatus = useSyncExternalStore(push?.subscribe ?? noComputersSubscription, push?.getSnapshot ?? unsupportedPlatformPush);
   const businessCaps = useSyncExternalStore(business?.subscribe ?? noComputersSubscription,
     () => business?.getSnapshot().caps);
   const { snapshot: notifications, refresh: refreshNotifications } = useNotificationSettings(notificationSettings);
@@ -177,6 +179,13 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     : backgroundHost?.reminderCapabilities;
   const online = connected || (backgroundHost?.status === "connected" && service?.running === true);
   const hasReminders = reminders?.enabled === true;
+  const pushEnabled = backgroundHost?.preferences.pushEnabled === true;
+  const pushBlock = preferenceBlock ?? (!pushEnabled && (pushStatus.status === "unsupported" || pushStatus.status === "checking")
+    ? platformPushStatusLabel(pushStatus) : undefined);
+  const pushLabel = pushBlock ?? (!pushEnabled ? "已关闭" : !backgroundHost?.preferences.reminders?.enabled ? "请开启并选择提醒类型"
+    : pushStatus.hosts.get(hostId) === "unsupported" ? "这台电脑暂不支持独立推送"
+    : pushStatus.hosts.get(hostId) === "syncing" ? "推送待同步"
+    : pushStatus.status === "active" && pushStatus.hosts.get(hostId) !== "active" ? "推送待同步" : platformPushStatusLabel(pushStatus));
   const chosenSupported = REMINDERS.filter(({ kind }) => reminders?.kinds.includes(kind) && capabilities?.includes(kind));
   let reminderStatus = "已关闭";
   if (preferenceBlock) reminderStatus = preferenceBlock;
@@ -244,11 +253,18 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
       } />
     </ManagementGroup>
     <ManagementGroup title="通知">
-      <ManagementRow label="在线提醒" subtitle={hasReminders && backgroundHost?.preferences.reminders === null
+      <ManagementRow label="提醒" subtitle={hasReminders && backgroundHost?.preferences.reminders === null
         ? `沿用旧版回合提醒 · ${reminderStatus}` : reminderStatus} value={
         <NeuSwitch value={hasReminders} disabled={savingConnection || !!preferenceBlock}
-          accessibilityLabel="在线提醒" accessibilityHint={reminderStatus}
+          accessibilityLabel="提醒" accessibilityHint={reminderStatus}
           onValueChange={enabled => void saveConnectionPreference({ reminders: { enabled, kinds: explicitKinds } }, enabled)} />
+      } />
+      <ManagementRow label="独立推送" subtitle={pushLabel} value={
+        <NeuSwitch value={pushEnabled} disabled={savingConnection || !!pushBlock}
+          accessibilityLabel="独立推送" accessibilityHint={pushLabel}
+          onValueChange={enabled => void saveConnectionPreference({ pushEnabled: enabled,
+            ...(enabled && backgroundHost?.preferences.reminders === null && { reminders: { enabled: true, kinds: explicitKinds } }),
+          }, enabled)} />
       } />
       {hasReminders && REMINDERS.map(({ kind, label, channel }) => {
         const selected = reminders.kinds.includes(kind);
@@ -256,7 +272,7 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
         const hint = preferenceBlock ?? (unsupported ? "电脑未提供此类在线提醒"
           : notifications?.channels?.[channel] === false ? "Android 通知通道已关闭" : undefined);
         return <ManagementRow key={kind} label={label} subtitle={hint} value={
-          <NeuSwitch value={selected} disabled={savingConnection || !!preferenceBlock || (unsupported && !selected)}
+          <NeuSwitch value={selected} disabled={savingConnection || !!preferenceBlock || (unsupported && !selected && !pushEnabled)}
             accessibilityLabel={`${label}提醒`} accessibilityHint={hint} onValueChange={enabled => {
               const kinds: readonly PlatformReminderKind[] = enabled ? [...reminders.kinds, kind] : reminders.kinds.filter(item => item !== kind);
               void saveConnectionPreference({ reminders: { enabled: true, kinds } }, enabled);

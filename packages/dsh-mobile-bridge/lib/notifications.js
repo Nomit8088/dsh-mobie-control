@@ -6,6 +6,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { BridgeError, CAP_NOTIFICATION_SUBSCRIBE } from "@dsh-mobile/protocol";
+import { hostPushEventId } from "./push.js";
 function row(value) { return value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined; }
 function integer(value) { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0; }
 function outcome(reason) {
@@ -160,11 +161,14 @@ export class NotificationService {
         this.seen.set(session, event.seq);
         const cursor = { hostBootId: this.options.hostBootId, seq: ++this.sequence };
         const workspaceId = this.options.workspaceIdForSession?.(session.id);
+        const pushEventId = this.options.hostId && hostPushEventId(this.options.hostId, "session/turn-ended", session.id, event.seq);
         const notification = {
             id: this.options.hostBootId + ":" + cursor.seq, cursor, kind: "session/turn-ended", sessionId: session.id,
             turn: data.turn, seq: event.seq, at: event.time, outcome: outcome(reason), reason: reason.kind,
             ...(workspaceId === undefined ? {} : { workspaceId }),
+            ...(pushEventId ? { pushEventId } : {}),
         };
+        this.options.onLiveTurn?.(notification);
         this.ring.push(notification);
         if (this.ring.length > this.capacity)
             this.ring.shift();

@@ -22,6 +22,7 @@ import { AuthorityStore } from "./platform-authority.js";
 import { PlatformTrustStore } from "./platform-trust.js";
 import { PlatformControlClient } from "./platform-control.js";
 import { PlatformSessionService } from "./platform-session-service.js";
+import { BridgePushReporter } from "./push.js";
 import { PlatformAdmissionGate, } from "./platform-admission.js";
 import { PlatformHandshakeSession, } from "./platform-handshake.js";
 import { createNodePlatformTransport, ed25519SignerFromIdentity, verifyEd25519, } from "./platform-http.js";
@@ -146,6 +147,7 @@ export class PlatformPlane {
     origin_;
     transport;
     hostSigner;
+    pushTransport;
     verifiedProvider;
     rebindProvider;
     logFn;
@@ -492,6 +494,7 @@ export class PlatformPlane {
         if (identity && identity.hostId === this.hostId)
             this.domain = new FixedOwnerDomain(identity.canonicalRoot);
         this.transport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin });
+        this.pushTransport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin, timeoutMs: 5_000 });
         this.trust = new PlatformTrustStore({
             filePath: `${options.dataDir}/platform-trust.json`,
             origin: options.origin,
@@ -554,6 +557,42 @@ export class PlatformPlane {
             // blocked, not applied.
             canApplyMode: (proposal, id) => this.claimProposal(proposal, id),
         });
+    }
+    createPushReporter(readyRegistrations, pendingCurrent) {
+        return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.pushTransport, now: this.now, pendingCurrent,
+            currentPolicyRevision: () => this.currentPushPolicy()?.policy.policyRevision ?? null,
+            authorize: (event, recipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations()) });
+    }
+    currentPushPolicy() {
+        if (this.stopped || !this.businessAvailable || this.authority.unavailable !== undefined)
+            return null;
+        const policy = this.authority.effectivePolicy();
+        const time = this.time();
+        if (!policy || policy.hostStatus !== "enabled" || policy.hostApproval !== "approved" || !time.trusted
+            || time.now < policy.issuedAt || time.now >= policy.expiresAt)
+            return null;
+        return { policy, checkedAt: time.now };
+    }
+    authorizePush(sessionId, recipients, online) {
+        const current = this.currentPushPolicy();
+        if (!current)
+            return null;
+        const { policy, checkedAt } = current;
+        const access = this.sessions.pushAccess(policy, sessionId, recipients.map(recipient => recipient.accountId));
+        if (!access)
+            return null;
+        const subscriptionIds = recipients.filter(({ accountId, registrationId }) => {
+            if (online.has(registrationId) || !access.accounts.has(accountId))
+                return false;
+            const subject = policy.subjectEpochs.find(row => row.accountId === accountId && row.registrationId === registrationId);
+            const member = policy.members.find(row => row.accountId === accountId);
+            const grant = policy.phoneGrants.find(row => row.accountId === accountId && row.registrationId === registrationId && row.deviceId === subject?.deviceId);
+            return subject?.accountStatus === "active" && subject.registrationStatus === "enabled" && subject.registrationApproval === "approved"
+                && subject.authEpoch.host === policy.hostEpoch && member?.status === "enabled" && subject.authEpoch.membership === member.membershipEpoch
+                && grant?.status === "enabled" && subject.authEpoch.grant === grant.grantEpoch;
+        }).map(recipient => recipient.subscriptionId).sort();
+        return { checkedAt, policyRevision: policy.policyRevision, policyExpiresAt: policy.expiresAt,
+            aclRevision: access.aclRevision, subscriptionIds };
     }
     /** Load durable state and, on first boot, bootstrap trust from the origin. */
     async start(options = {}) {

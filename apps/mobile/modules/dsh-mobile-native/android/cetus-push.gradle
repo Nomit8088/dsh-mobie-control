@@ -1,0 +1,34 @@
+// Opt-in Firebase SDK and Android client identifiers. Server provider credentials are separate.
+def fcmEnabled = providers.environmentVariable('CETUS_FCM_ENABLED').orNull == '1'
+def fcmResources = [
+  google_app_id: 'CETUS_FCM_APP_ID',
+  gcm_defaultSenderId: 'CETUS_FCM_SENDER_ID',
+  google_api_key: 'CETUS_FCM_API_KEY',
+  project_id: 'CETUS_FCM_PROJECT_ID',
+].collectEntries { name, variable -> [(name): providers.environmentVariable(variable).orNull] }
+def resourcePatterns = [
+  google_app_id: /1:[0-9]+:android:[a-f0-9]+/,
+  gcm_defaultSenderId: /[0-9]+/,
+  google_api_key: /[A-Za-z0-9_-]+/,
+  project_id: /[a-z0-9][a-z0-9-]*/,
+]
+def configured = fcmEnabled && fcmResources.every { name, value ->
+  value != null && value ==~ resourcePatterns[name]
+} && fcmResources.google_app_id.split(':')[1] == fcmResources.gcm_defaultSenderId
+
+android {
+  if (configured) buildFeatures.resValues = true
+  defaultConfig {
+    manifestPlaceholders.cetusFcmRequested = fcmEnabled.toString()
+    manifestPlaceholders.cetusFcmServiceEnabled = configured.toString()
+    if (configured) fcmResources.each { name, value -> resValue 'string', name, value }
+  }
+  sourceSets.main.java.srcDir(configured ? 'src/pushFcm/java' : 'src/pushNone/java')
+}
+
+if (configured) {
+  dependencies {
+    implementation 'com.google.firebase:firebase-messaging:25.0.2'
+    implementation 'com.google.android.gms:play-services-base:18.5.0'
+  }
+}

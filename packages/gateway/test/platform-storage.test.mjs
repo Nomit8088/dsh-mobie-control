@@ -17,6 +17,7 @@ import {
 import { GatewayDb } from '../src/db.ts';
 import { PlatformSigning, verifyEd25519 } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
+import { removePushSchema } from './push-schema-fixture.mjs';
 
 const origin = 'https://platform.fixture.example.com';
 const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
@@ -112,7 +113,7 @@ function failure(result, error) {
   assert.equal(result.stdout, '');
 }
 
-const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=9;';
+const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=10;';
 const distributionFuture = `CREATE TABLE gateway_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   INSERT INTO gateway_meta VALUES ('distribution_schema', '2');`;
 
@@ -157,6 +158,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
   store.close();
   // Reconstruct a version 1 authority: the pre-fixed-domain schema plus its user_version marker.
   withSqlite(f.options.dbPath, db => {
+    removePushSchema(db);
     db.exec(`DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias; ALTER TABLE platform_control_phones DROP COLUMN display_alias;
     DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations; DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
       DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
@@ -175,8 +177,26 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       tables: db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
         AND (name LIKE 'platform_fixed_%' OR name LIKE 'platform_%_versions') ORDER BY name`).all().map(row => row.name),
-    })), { version: 8, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
+    })), { version: 9, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
   } finally { reopened.close(); }
+});
+
+test('version 8 authority acquires empty push tables and retains the same authority identity', t => {
+  const f = fixture(t);
+  const original = new PlatformStore({ ...f.options, initialize: true });
+  const issuer = original.issuer;
+  original.close();
+  withSqlite(f.options.dbPath, db => {
+    removePushSchema(db);
+    db.exec('PRAGMA user_version=8;');
+  });
+  const migrated = new PlatformStore(f.options);
+  try {
+    assert.equal(migrated.issuer, issuer);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 9);
+    assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_deliveries').get().n, 0);
+    assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_channels').get().n, 0);
+  } finally { migrated.close(); }
 });
 
 test('version 2 authority stores without fixed-domain tables are rejected', async t => {
@@ -184,6 +204,7 @@ test('version 2 authority stores without fixed-domain tables are rejected', asyn
   new PlatformStore({ ...f.options, initialize: true }).close();
   // Keep the version 2 marker but remove the tables that marker now promises.
   withSqlite(f.options.dbPath, db => {
+    removePushSchema(db);
     db.exec(`DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
       DROP TABLE platform_fixed_claims; DROP TABLE platform_fixed_hosts; PRAGMA user_version=2;`);
   });

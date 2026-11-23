@@ -6,6 +6,7 @@ import { requireRelease } from "./platform-release-contract.js";
 import { MAX_ARTIFACT_BYTES } from "./updates.js";
 import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformApi } from "./platform-api.js";
+import { PlatformPush } from "./platform-push.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { LeasePermissionError, PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { PlatformControl } from "./platform-control.js";
@@ -111,7 +112,8 @@ export async function startPlatform(options) {
             releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey, { apkSignature: options.distribution.apkSignature });
             releases.recover();
         }
-        const api = new PlatformApi(store, auth, control, signing, releases, overlay);
+        const push = new PlatformPush(store, control, options.pushProvider);
+        const api = new PlatformApi(store, auth, control, signing, releases, overlay, push);
         const expectedHost = new URL(options.origin).host;
         const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
             requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
@@ -220,10 +222,10 @@ export async function startPlatform(options) {
             distributionPort = await listen(publicServer, https.port, https.host);
         }
         overlay.start();
+        push.start();
         let closing;
         return { port, distributionPort, timeouts, close() {
-                closing ??= Promise.all(listeners.map(stop)).then(async () => {
-                    await overlay.close();
+                closing ??= Promise.all([...listeners.map(stop), push.close(), overlay.close()]).then(() => {
                     try {
                         releases?.close();
                     }

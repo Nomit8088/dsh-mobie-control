@@ -1,0 +1,57 @@
+import { type PushCapabilities, type PushChannelRequest, type PushChannelResponse, type PushEventRequest, type PushEventResponse, type PushKind, type PushPreferencesRequest, type PushPreferencesResponse, type PushRecipientsResponse, type PushResolveResponse, type PushStatusResponse } from '@dsh-mobile/protocol';
+import type { PlatformControl } from './platform-control.ts';
+import type { PushProvider } from './platform-push-provider.ts';
+import type { PlatformStore } from './platform-store.ts';
+export type PushAppIdentity = {
+    accountId: string;
+    loginId: string;
+    deviceId: string;
+    keyFingerprint: string;
+    registrationId: string;
+};
+export declare class PlatformPush {
+    private readonly stopping;
+    private timer?;
+    private running?;
+    private maintenanceAt;
+    private readonly store;
+    private readonly control;
+    private readonly provider?;
+    constructor(store: PlatformStore, control: PlatformControl, provider?: PushProvider);
+    capabilities(): PushCapabilities;
+    private get;
+    private all;
+    private run;
+    private room;
+    private request;
+    private channel;
+    private event;
+    private assertPhone;
+    private latestLogin;
+    private invalidateChannel;
+    private retireChannel;
+    writeChannel(identity: PushAppIdentity, input: PushChannelRequest, now: number): PushChannelResponse;
+    private hostAvailable;
+    status(identity: PushAppIdentity, hostId: string, now: number): PushStatusResponse;
+    writePreferences(identity: PushAppIdentity, input: PushPreferencesRequest, now: number): PushPreferencesResponse;
+    private eligibleChannel;
+    recipients(hostId: string, kind: PushKind, now: number): PushRecipientsResponse;
+    private checkNewEvent;
+    writeEvent(hostId: string, input: PushEventRequest, now: number): PushEventResponse;
+    private observeAcl;
+    private publish;
+    private eventStats;
+    private delivery;
+    private authorizeDelivery;
+    resolve(identity: PushAppIdentity, deliveryId: string, now: number): PushResolveResponse;
+    private invalidateDelivery;
+    private reap;
+    private claim;
+    private dispatchMessage;
+    private finish;
+    private deliver;
+    /** One bounded pass. A crash after entering the provider reuses the same opaque delivery ID. */
+    private drain;
+    start(): void;
+    close(): Promise<void>;
+}

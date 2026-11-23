@@ -45,7 +45,7 @@ export function attachPlatformApp(t, { plane, binding, lease, signText, sessionI
     platformId: binding.platformId, platformOrigin: binding.platformOrigin,
     crypto: { randomBytes: async length => randomBytes(length), signText },
     account: {
-      getSession: () => session, getScope: () => scope,
+      getSession: () => session, getAuthorizedSession: () => session, getScope: () => scope,
       getDeviceId: () => session.deviceId, getDeviceKeyFingerprint: () => session.deviceKeyFingerprint,
       bumpConnection: () => (generation = { ...generation, connectionGeneration: generation.connectionGeneration + 1 }),
       currentGeneration: () => generation, getTrust: () => ({ keyset: plane.trust.keyset }),

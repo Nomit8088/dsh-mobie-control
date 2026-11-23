@@ -176,7 +176,8 @@ internal class CetusNotifications private constructor(private val context: Conte
       persist()
       manager.notify(tag, 1, builder.build())
     }
-    publish()
+    val pushEventId = raw["pushEventId"] as? String
+    if (pushEventId == null) publish() else CetusPushNotifications.get(context).publishOnline(scope, pushEventId, publish)
   }
 
   @Synchronized fun cancel(id: String) {

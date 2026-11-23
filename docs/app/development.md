@@ -70,7 +70,16 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - [导航器](../../apps/mobile/src/screens/AppNavigator.tsx)保留首页及其筛选和会话列表，在独立路由挂载[设置](../../apps/mobile/src/screens/SettingsScreen.tsx)、[账号管理](../../apps/mobile/src/screens/PlatformAccountScreen.tsx)和[电脑管理](../../apps/mobile/src/screens/PlatformComputersScreen.tsx)。管理页复用[管理页组件](../../apps/mobile/src/ui/codex/ManagementPage.tsx)，手机权限沿用[设备控制](../../apps/mobile/src/screens/DeviceControlScreen.tsx)。
 - [电脑目录](../../apps/mobile/src/store/platform-computers.ts)在 [bootstrap](../../apps/mobile/src/bootstrap.ts)组装，供首页与电脑管理共享当前登录的实例读数。刷新失败可展示上次核实的列表。明确失权按当前登录与设备登记处理，实时连接仍走原授权流程。电脑显示名与图标经 Android 安全存储保存，键由平台标识、平台地址、账号 ID 和 `hostId` 派生。偏好记录带版本，写入按电脑串行。显示名去除首尾空白，空值使用平台原名。旧记录中未知的图标值回退到默认电脑图标。
 - [平台账号客户端](../../apps/mobile/src/agent/platform-account.ts)从登录和刷新响应的 `principal.account` 取得账号资料，经[会话契约](../../apps/mobile/src/contracts/platform-session.ts)验证后单独缓存，并与当前登录及设备身份核对。旧登录仍可读取，首次成功取得资料后补齐显示名与用户名。修改密码入口只打开已配置 HTTPS 平台的 `/me`。
-- [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。现有平台通知和后台服务继续由原运行时管理。试发、逐台后台连接、逐台提醒及独立推送暂未接入。[现状表](../shared/feature-matrix.md#当前实现)
+- [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。支持本机试发，以及逐台持久化的后台连接和提醒偏好。[现状表](../shared/feature-matrix.md#当前实现)
+
+- [连接协调器](../../apps/mobile/src/transport/platform-connections.ts)为当前登录、登记代次及电脑共用一个已通过 `mobile/v3` 握手的 socket。会话、概览和后台分别占用，最后一个占用释放后关闭。后台连接由 [App 协调器](../../apps/mobile/src/store/platform-background.ts)与 [Android 服务](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusBackgroundService.kt)共同管理，单服务最多同时拨号两台。进入后台后仍定期核实登记和电脑状态，明确失权结束该电脑的连接和通知。
+- 在线提醒按绑定及连接代次记录。`notification/subscribe` 的补收结果静默应用，`notification/pending` 仅通知当前仍可处理的实时事项。点击后读回获授权会话及待处理项，审批和回答在 Chat 内结算。[共享协议](../shared/protocol.md#515-主会话回合结束通知)
+
+### 可选 FCM 构建
+
+默认安装包只启用在线提醒。构建带 FCM 的安装包时，设置 `CETUS_FCM_ENABLED=1` 及 Firebase Android App 的四项客户端配置 `CETUS_FCM_APP_ID`、`CETUS_FCM_SENDER_ID`、`CETUS_FCM_API_KEY`、`CETUS_FCM_PROJECT_ID`。Android 应用 ID、签名限制及 Firebase 项目须与目标配置一致。服务账号专供 Gateway 运维，Android 构建只使用上述客户端配置。[Gradle 接线](../../apps/mobile/modules/dsh-mobile-native/android/cetus-push.gradle) · [Gateway 运维](../gateway/operations.md#独立推送)
+
+[推送接收模块](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusPushNotifications.kt)独立于 RN 页面处理 data-only 消息。收到后核对本机登录、登记、通道代次、订阅、不透明 ID、期限及通知权限。切换登录或关闭逐台偏好时更新本机围栏，Gateway 再异步确认。通知状态区分已登记、待同步和系统权限，端到端到达需用目标设备实测。
 
 ## 应用内 Tailscale 与平台代发入网
 

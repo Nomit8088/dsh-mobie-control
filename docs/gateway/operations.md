@@ -79,6 +79,12 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 
 平台重启后等待主机重新签名联系，控制页的在线窗口为 60 秒。Bridge 观察到更高的待处理限制修订时会持久化准入围栏，再重试较早的 ACK。核对停用或注销时，用原 ID 查看中心控制结果，并检查 Bridge 已应用的限制修订和准入围栏。[Bridge 控制实现](../../packages/dsh-mobile-bridge/src/platform-control.ts)
 
+## 独立推送
+
+`platform-start` 可从 `CETUS_FCM_SERVICE_ACCOUNT_FILE` 读取 FCM HTTP v1 服务账号。文件由目标运行账号读取并保存在服务端密钥目录。FCM 默认关闭，部署时先在测试环境核对对应 Firebase Android 应用、Bridge 的启用配置和 App 的通道登记。[FCM provider](../../packages/gateway/src/platform-push-provider.ts) · [Android 构建](../app/development.md#可选-fcm-构建)
+
+宿主事件短期记录在 SQLite 投递账本。发送前复核登录、手机、电脑授权和当前订阅，授权证据到期后等宿主刷新。瞬时失败可有界重试，永久无效 token 结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际 Android 展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token 或会话内容。[平台协议](../shared/platform.md#独立推送)
+
 ## APK 分发与旧快照
 
 | 入口 | 默认监听与用途 |

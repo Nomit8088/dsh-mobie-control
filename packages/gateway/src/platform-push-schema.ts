@@ -1,0 +1,63 @@
+export const PUSH_SCHEMA = `
+  CREATE INDEX platform_login_devices_push_device ON platform_login_devices(device_id,key_fingerprint);
+  CREATE TABLE platform_push_hosts (
+    host_id TEXT PRIMARY KEY REFERENCES platform_control_hosts(host_id),
+    policy_revision INTEGER NOT NULL, observed_until INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX platform_push_host_retention ON platform_push_hosts(observed_until);
+  CREATE TABLE platform_push_channels (
+    registration_id TEXT PRIMARY KEY REFERENCES platform_control_phones(registration_id),
+    login_id TEXT NOT NULL REFERENCES platform_login_sessions(login_session_id),
+    account_id TEXT NOT NULL, device_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
+    registration_epoch INTEGER NOT NULL, generation INTEGER NOT NULL, provider TEXT NOT NULL,
+    token TEXT, bound_at INTEGER NOT NULL, invalid_token_digest TEXT
+  ) STRICT;
+  CREATE UNIQUE INDEX platform_push_channel_token ON platform_push_channels(provider,token) WHERE token IS NOT NULL;
+  CREATE INDEX platform_push_channel_login ON platform_push_channels(login_id);
+  CREATE TABLE platform_push_preferences (
+    registration_id TEXT NOT NULL REFERENCES platform_push_channels(registration_id) ON DELETE CASCADE,
+    host_id TEXT NOT NULL REFERENCES platform_control_hosts(host_id),
+    revision INTEGER NOT NULL, kinds TEXT NOT NULL,
+    PRIMARY KEY(registration_id,host_id)
+  ) STRICT;
+  CREATE TABLE platform_push_subscriptions (
+    subscription_id TEXT PRIMARY KEY,
+    registration_id TEXT NOT NULL, host_id TEXT NOT NULL, kind TEXT NOT NULL, enabled_at INTEGER NOT NULL,
+    UNIQUE(registration_id,host_id,kind),
+    FOREIGN KEY(registration_id,host_id) REFERENCES platform_push_preferences(registration_id,host_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX platform_push_subscription_candidates ON platform_push_subscriptions(host_id,kind,registration_id);
+  CREATE TABLE platform_push_events (
+    host_id TEXT NOT NULL REFERENCES platform_control_hosts(host_id), event_id TEXT NOT NULL,
+    kind TEXT, session_id TEXT, pending_id TEXT, target_digest TEXT,
+    expires_at INTEGER NOT NULL, retain_until INTEGER NOT NULL, revoked INTEGER NOT NULL,
+    revision INTEGER, policy_revision INTEGER, acl_revision INTEGER, authorized_until INTEGER, authorization_digest TEXT,
+    PRIMARY KEY(host_id,event_id)
+  ) STRICT;
+  CREATE INDEX platform_push_event_retention ON platform_push_events(retain_until);
+  CREATE TABLE platform_push_acl (
+    host_id TEXT NOT NULL, session_id TEXT NOT NULL, revision INTEGER NOT NULL, retain_until INTEGER NOT NULL,
+    PRIMARY KEY(host_id,session_id)
+  ) STRICT;
+  CREATE INDEX platform_push_acl_retention ON platform_push_acl(retain_until);
+  CREATE TABLE platform_push_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL, event_id TEXT NOT NULL,
+    subscription_id TEXT NOT NULL, registration_id TEXT NOT NULL, login_id TEXT NOT NULL, generation INTEGER NOT NULL, epochs TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','sending','accepted','invalidated')),
+    next_at INTEGER NOT NULL, claim_until INTEGER, attempt_id TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+    dispatched_at INTEGER, accepted_at INTEGER,
+    UNIQUE(host_id,event_id,registration_id,login_id),
+    FOREIGN KEY(host_id,event_id) REFERENCES platform_push_events(host_id,event_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX platform_push_due ON platform_push_deliveries(state,next_at);
+  CREATE INDEX platform_push_claims ON platform_push_deliveries(state,claim_until);
+  CREATE INDEX platform_push_delivery_channel ON platform_push_deliveries(registration_id,login_id,generation);
+  CREATE INDEX platform_push_delivery_subscription ON platform_push_deliveries(subscription_id);
+  CREATE TABLE platform_push_requests (
+    actor TEXT NOT NULL, scope TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, response TEXT NOT NULL,
+    retain_until INTEGER NOT NULL,
+    PRIMARY KEY(actor,scope,request_id)
+  ) STRICT;
+  CREATE INDEX platform_push_request_retention ON platform_push_requests(retain_until);
+`;

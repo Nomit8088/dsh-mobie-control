@@ -28,3 +28,4 @@ export * from "./platform-time.ts";
 export * from "./platform-share.ts";
 export * from "./platform-session-access.ts";
 export * from "./platform-version.ts";
+export * from "./push.ts";

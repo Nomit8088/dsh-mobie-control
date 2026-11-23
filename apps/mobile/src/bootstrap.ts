@@ -50,6 +50,7 @@ import {
   createNativeUpdateVerifier,
 } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
+import { getNativePlatformPush } from "../modules/dsh-mobile-native/push.ts";
 import { createPlatformAccountClient, type PlatformAccountClient } from "./agent/platform-account.ts";
 import { PlatformOverlay } from "./agent/platform-overlay.ts";
 import { platformSha256 } from "./agent/platform-verify.ts";
@@ -59,6 +60,8 @@ import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
 import { allowsCachedHost, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
+import { PlatformPush } from "./store/platform-push.ts";
+import type { PlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createPlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createPlatformNotificationTaps } from "./native/platform-notification-taps.ts";
 import { createPlatformBackgroundService } from "./native/platform-background-service.ts";
@@ -118,6 +121,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformRecent: PlatformRecentSessions | undefined;
   let platformComputers: PlatformComputers | undefined;
   let platformBackground: PlatformBackground | undefined;
+  let platformPush: PlatformPush | undefined;
   let update: ApkUpdateBridge | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
@@ -147,6 +151,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           if (!event.bindingOnly) {
             notifications.setLogin(null);
             nativeLoginKey = null;
+            platformPush?.invalidate();
             platformBackground?.invalidate();
             platformBusiness?.invalidateConnections();
             recent.setSession(null);
@@ -154,7 +159,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           }
           platformBusiness?.disconnect();
         },
-        onLoginRetired: () => recent.retireLogin(),
+        onLoginRetired: async () => {
+          if (platformPush?.invalidate() === false) throw new Error("Local push retirement failed");
+          await recent.retireLogin();
+        },
         onRegistrationChanged: () => platformOverlay?.refresh(),
         onScopeRetired: async (scope) => {
           const retired = await notifications.retire(scope);
@@ -187,7 +195,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           session.platformId, session.platformOrigin, session.accountId, session.loginSessionId,
           registration.registrationId, registration.epoch, session.deviceKeyFingerprint,
         ])))) : null;
-        if (notifications.setLogin(next)) nativeLoginKey = next;
+        if (nativeLoginKey !== null && next !== nativeLoginKey) platformPush?.invalidate();
+        nativeLoginKey = notifications.setLogin(next) ? next : null;
+        platformPush?.schedule();
       };
       platformClient.subscribeSession(() => {
         computers.syncSession();
@@ -207,11 +217,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         recent,
         verifiedRegistration: computers.getRegistration,
         allowsReminder: (hostId, kind) => platformBackground?.allowsReminder(hostId, kind) ?? false,
+        onPendingReminderClosed: (hostId, eventId) => platformPush?.retireEvent(hostId, eventId),
         onHostAccessChecked: result => computers.noteHostAccess(result),
       });
       const business = platformBusiness;
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {
         onRegistrationChecked: registration => {
+          if (!registration) platformPush?.invalidate();
           const previous = computers.getRegistration();
           computers.confirmRegistration(registration);
           if (previous && (registration?.registrationId !== previous.registrationId || registration.epoch !== previous.epoch)) {
@@ -241,6 +253,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         service: createPlatformBackgroundService(nativeModule, () => nativeLoginKey),
         hold: (hostId, signal, onClosed) => business.holdBackground(hostId, computers.getRegistration()?.registrationId ?? "", signal, onClosed),
         legacyTurnResults: identity => legacyNotificationAccount === identity.accountId,
+        onPreferenceSaved: () => platformPush?.applyLocalIntents() ?? Promise.resolve(),
       });
       const background = platformBackground;
       computers.subscribe(() => background.schedule());
@@ -250,6 +263,41 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         overlay.setBackgroundRetention(running);
         computers.setBackgroundRetention(running);
       });
+      const nativePush = getNativePlatformPush();
+      if (nativePush) {
+        const push = platformPush = new PlatformPush({ native: nativePush, account: platformClient,
+          admission: () => {
+            const session = platformClient.getAuthorizedSession();
+            const registration = computers.getRegistration();
+            if (!session || !registration || !nativeLoginKey) return null;
+            const { rows, denied } = computers.getSnapshot();
+            const known = background.getSnapshot().hosts;
+            const hosts = rows === null ? null : new Map<string, PlatformHostPreferences | null | undefined>();
+            for (const row of rows ?? []) {
+              const host = known.get(row.hostId);
+              if (!allowsCachedHost(row, session.accountId) || denied.has(row.hostId) || host?.status === "notAuthorized") {
+                hosts?.set(row.hostId, null);
+              } else if (host) hosts?.set(row.hostId, host.preferences);
+              else hosts?.set(row.hostId, undefined);
+            }
+            return { scope: { scopeKey: nativeLoginKey, platformId: PLATFORM_AUTHORITY_ID, platformOrigin, deviceId: session.deviceId,
+              accountId: session.accountId, loginSessionId: session.loginSessionId, registrationId: registration.registrationId,
+              registrationEpoch: registration.epoch, absoluteExpiresAt: session.absoluteExpiresAt },
+              hosts, routeReady: overlay.getReadyRegistrationId() === registration.registrationId };
+          },
+        });
+        let previous = "";
+        background.subscribe(() => {
+          const snapshot = background.getSnapshot();
+          const current = JSON.stringify([snapshot.identity, [...snapshot.hosts].map(([hostId, host]) =>
+            [hostId, host.status === "notAuthorized", host.preferences.pushEnabled, host.preferences.reminders])]);
+          if (previous === current) return;
+          previous = current;
+          void push.applyLocalIntents().catch(() => push.schedule());
+        });
+        overlay.subscribe(() => push.schedule());
+      }
+      syncNativeLogin();
       platformRecent = recent;
       platformComputers = computers;
       platformAccount = platformClient;
@@ -334,6 +382,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformRecent ? { platformRecent } : {}),
     ...(platformComputers ? { platformComputers } : {}),
     ...(platformBackground ? { platformBackground } : {}),
+    ...(platformPush ? { platformPush } : {}),
     ...(platformBusiness ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule) } : {}),
     notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({

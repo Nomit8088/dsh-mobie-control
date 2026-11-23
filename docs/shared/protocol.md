@@ -159,6 +159,7 @@ major 不等于 `mobile/v2` 时返回 `protocol/version-unsupported` / 4002。�
 | `error` | S→C | 任意 | 致命错误，随后 `bye`（RPC 级错误用 `res.ok=false`） |
 | `bye` | 双向 | 关闭 | §2.8 |
 | `notification/event` | S→C | 显式通知订阅 | 主会话实时回合终态，按独立 cursor 去重；旧客户端不被动接收（§5.15） |
+| `notification/pending` | S→C | 同名可选能力 | 可核实的实时待处理提醒与结算撤销（§5.15） |
 | `event` | S→C | 订阅 | 持久事件（§6.2） |
 | `assistant` | S→C | 订阅 | 临时 assistant 帧（§6.3） |
 | `sub_end` | S→C | 订阅 | 订阅结束及原因（§6.5） |
@@ -464,7 +465,7 @@ major 不等于 `mobile/v2` 时返回 `protocol/version-unsupported` / 4002。�
 ```
 
 - `throughSeq` 必须是**这次 follow 打开帧里的 `cursor`**（官方定义：对应 follow 打开帧的 inclusive log cut），
-  或已知的已提交 seq；`throughSeq = -1` 表示空/从头。
+  或已知的已提交序号，值为包含式上界，`0` 只覆盖第 0 条事件。Bridge 内部文件列表扫描省略该参数，以宿主观测到的末尾开始。
 - 向前翻页用 `beforeSeq`；`page` **不激活 Agent**（冷读）。
 - 响应形状 ✅：官方 `SessionPage` 为 `{records, hasMore}`（`dsh-api-session-controller/lib/types/types.d.ts:534–537`），
   `records` 是 `{type:'event', event}` 条目，与 subscribe snapshot 的 `records` 同构（便于 UI 合并）。
@@ -1135,6 +1136,10 @@ bridge 只处理宿主实时提交的主会话 `turn/end`，排除子代理、�
 事件环只保留当前 bridge 进程内最近至多 256 项，不是持久通知历史。正常重连返回游标后的 `events` 供静默恢复，不重新弹出历史完成提醒；首次订阅、启动代次变更或游标已超出事件环（含高于当前序号）时返回 `{cursor:当前游标,events:[],reset:true}`。例如传入旧 `hostBootId` 时应更新基线，不能据空 events 宣称离线期间没有任务完成。负数或非法 cursor 返回 `protocol/args-invalid`，非法事件帧返回 `protocol/bad-frame`。
 
 托管 App 在当前连接和授权范围内处理实时通知，按同一范围保存游标，并静默对账恢复事件。系统通知可打开 App 外壳，平台通知动作列表为空。审批和提问在会话内提交，手机授权由 ControlService 管理。送达依赖活跃业务连接和 Android 通知权限。[App 开发](../app/development.md#平台登录手机接入与托管连接)
+
+支持 `notification/pending` 的托管 Bridge 仅向当前获授权的连接推送 `{t:"notification/pending",event:{id,kind,state,sessionId,pendingId,at,expiresAt}}`。`kind` 为 `approval` 或 `question`，`state` 为 `opened` 或 `closed`，同一事项的开启与结算使用同一 `id`。宿主恢复的待办只进入权威列表。App 对 `opened` 重读 `pending/list` 并核对当前授权和期限，对 `closed` 取消对应通知。共享会话另核对访问修订。
+
+回合通知可同时带 `pushEventId`，用于与独立推送按同一稳定事件 ID 去重。独立推送平台接口见[平台协议](platform.md#独立推送)。
 
 ### 5.16 已有定时计划管理
 

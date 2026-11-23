@@ -66,6 +66,7 @@ interface Options {
   service?: PlatformBackgroundService;
   hold(hostId: string, signal: AbortSignal, onClosed: () => void): BackgroundHold;
   legacyTurnResults: (identity: PreferenceIdentity) => boolean;
+  onPreferenceSaved?: () => Promise<void>;
 }
 
 interface HostEntry {
@@ -173,6 +174,7 @@ export class PlatformBackground {
       host.preferences = saved;
       if (patch.backgroundEnabled && this.service?.userStopped && this.foreground) this.resumePending = true;
       this.reconcile();
+      await this.options.onPreferenceSaved?.();
       return this.canEdit(host);
     } catch { return false; }
   }

@@ -1407,6 +1407,23 @@ export class PlatformControl {
         expiresAt: platformLeaseExpiresAt(now, login.absolute_expires_at), loginAbsoluteExpiresAt: login.absolute_expires_at } };
   }
 
+  /** Require an applied host mode and policy before accepting push authorization from the host. */
+  pushPolicy(hostId: string, now: number): HostPolicySnapshot {
+    requirePlatform(this.hostRow(hostId), 'permission/denied');
+    const host = this.host(hostId);
+    requirePlatform(host.status === 'enabled' && host.approval === 'approved', 'permission/denied');
+    requirePlatform(host.pendingModeOperationId === null && (this.fixedConfirmed(host) || this.sharedFixture(host)), 'instance/mode-blocked');
+    requirePlatform(!this.hasUnrepresentableRestriction(host), 'authority/unavailable');
+    const snapshot = this.snapshot(hostId);
+    requirePlatform(snapshot && snapshot.policyRevision === host.appliedRevision && snapshot.expiresAt > now, 'auth/expired');
+    return snapshot;
+  }
+
+  /** Push uses the absolute app login deadline while the device is disconnected. */
+  pushEligibility(input: LeaseEligibilityInput, now: number): Omit<BusinessLease, 'leaseId'> {
+    return this.liveLeaseSubject(input, now, false).claims;
+  }
+
   leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'> {
     return this.store.transaction(now => this.liveLeaseSubject(input, now, true).claims);
   }

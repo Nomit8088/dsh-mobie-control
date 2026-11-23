@@ -16,7 +16,9 @@ import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDA
 import { CAP_SESSION_ATTACHMENT, parseSessionAttachmentArgs } from "@dsh-mobile/protocol";
 import { SessionAttachmentService } from "./session-attachment.ts";
 import { NotificationService } from "./notifications.ts";
-import { CAP_NOTIFICATION_SUBSCRIBE, parseNotificationSubscribeArgs } from "@dsh-mobile/protocol";
+import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS,
+  parseNotificationSubscribeArgs, type PendingNotificationEvent } from "@dsh-mobile/protocol";
+import { hostPushEventId, type BridgePushReporter, type LivePushEvent } from "./push.ts";
 import { GoalService } from "./goals.ts";
 import { ScheduleService } from "./schedules.ts";
 import { PluginActionRegistry, type MobileInteractionsService } from "./plugin-interactions.ts";
@@ -32,7 +34,8 @@ import type { DeviceCapabilityReport } from "@dsh-mobile/protocol";
 import { FileService, type FileSystemLike } from "./files.ts";
 import { FilePreviewService, type OfficeConverterLike } from "./file-preview.ts";
 import { checkConnectionAuthorization } from "./auth.ts";
-import { PendingManager } from "./pending.ts";
+import { PendingManager, type PendingRecord } from "./pending.ts";
+import { PendingFreshness } from "./pending-freshness.ts";
 import { OwnerEventClient } from "./owner-client.ts";
 import { hostCreationErrorSessionId, SessionService, type DsPromptContentPart, type ManualOrderStore, type MobileSink, type ScopedSessionSearch, type SessionControllerLike } from "./sessions.ts";
 import { TitleSummaryService, type SessionSummaryPersistenceLike } from "./title-summary.ts";
@@ -78,7 +81,7 @@ export interface BridgeContext {
   };
   logger: { info(message: string): void; warn(message: string): void; error(message: string): void };
   /** Cordis event listener: `dispose` for lifecycle, `tools/pre-execute` for the DSH approval hook. */
-  on(event: string, handler: (...args: never[]) => unknown): void;
+  on(event: string, handler: (...args: never[]) => unknown, prepend?: boolean): void;
   /**
    * Optional-service lookup (cordis `ctx.get`). Workspace services exist only on
    * hosts composing the web app (implementation-facts.md §L9), so they are
@@ -455,6 +458,8 @@ export class Bridge {
   private deviceTools: DeviceToolChannel | undefined;
   private deviceControl: DeviceControlChannel | undefined;
   private notifications: NotificationService | undefined;
+  private push: BridgePushReporter | undefined;
+  private pendingFreshness: PendingFreshness | undefined;
   private owner: OwnerEventClient | undefined;
   private pending: PendingManager | undefined;
   private workspaces: WorkspaceService | undefined;
@@ -562,12 +567,13 @@ export class Bridge {
     if (typeof this.ctx.on === "function") {
       const notifications = new NotificationService({
         hostBootId: this.hostBootId,
-        authorize: (sink) => {
-          const connection = sink as MobileConnection;
-          if (connection.platformMode) return this.platformCurrent(connection);
-          const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
-          return authorization.ok && authorization.binding.role === "operator" && authorization.binding.deviceId === connection.deviceId && authorization.binding.certificateExpiresAt > Date.now();
+        hostId: this.hostId,
+        onLiveTurn: (event) => {
+          if (!event.pushEventId) return;
+          this.enqueuePush({ eventId: event.pushEventId, kind: event.kind, sessionId: event.sessionId,
+            occurredAt: event.at, expiresAt: event.at + PUSH_EVENT_LIFETIME_MS });
         },
+        authorize: (sink) => this.notificationConnectionCurrent(sink as MobileConnection),
         isScoped: (sink) => (sink as MobileConnection).platformMode && (sink as MobileConnection).platformAuthorization?.mode === "shared",
         scopedRecipient: (sink) => {
           const connection = sink as MobileConnection;
@@ -777,6 +783,10 @@ export class Bridge {
     // Asynchronous owner callbacks must not resolve an inactive context.
     const webServer = this.ctx.webServer;
     const connection = this.ctx.connection;
+    const pendingSource = this.optionalService<{ getPendingRemoteEvents(): readonly { event: string; agentId: string }[] }>("typertGateway");
+    const freshness = typeof pendingSource?.getPendingRemoteEvents === "function" && typeof this.ctx.on === "function"
+      ? new PendingFreshness(pendingSource, (event, handler, prepend) => this.ctx.on(event, handler, prepend)) : undefined;
+    this.pendingFreshness = freshness;
     const owner = new OwnerEventClient(
       {
         getOrigin: () => webServer.getOrigin(),
@@ -784,13 +794,18 @@ export class Bridge {
         log: (level, message) => this.log(level, message),
       },
       {
+        beforeStreamOpen: () => freshness?.beforeOpen(),
         onReady: (info) => {
           this.log("info", "owner $events ready (clientId " + info.clientId.slice(0, 8) + "…)");
+          freshness?.onReady();
           pending?.onOwnerReady({ clientId: info.clientId, generation: info.generation });
         },
         onWaterfall: (frame) => pending?.onWaterfall(frame),
         onCancel: (eventId) => pending?.onCancel(eventId),
-        onDisconnect: (reason) => pending?.onOwnerDisconnect(reason),
+        onDisconnect: (reason) => {
+          freshness?.disconnect();
+          pending?.onOwnerDisconnect(reason);
+        },
       },
     );
     this.owner = owner;
@@ -808,6 +823,10 @@ export class Bridge {
         }
       },
       strictApprovalEvidence: this.config.platformOrigin !== undefined && this.config.platformId !== undefined,
+      ...(freshness ? {
+        claimFreshRequest: (frame) => freshness.claim(frame),
+        onReminder: (record, state, expiresAt) => this.publishPendingReminder(record, state, expiresAt),
+      } : {}),
       sendTo: (connection: MobileSink, frame) => {
         connection.send(frame);
       },
@@ -823,6 +842,10 @@ export class Bridge {
 
     const platformPlane = await this.startPlatformPlane();
     this.platformPlane = platformPlane;
+    if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
+      this.push = platformPlane.createPushReporter(() => this.readyRegistrations(), (id) => pending?.reminderCurrent(id) === true);
+      this.push.start();
+    }
 
     const transport = new MobileTransport(
       {
@@ -878,6 +901,7 @@ export class Bridge {
             "platform business authenticated: account=" + principal.accountId + " device=" + principal.deviceId + " mode=" + context.mode,
           );
           pending?.sendSnapshotTo(connection, context.mode === "shared" ? (id) => this.platformCanRead(connection, id) : undefined);
+          this.push?.recheck();
           if (context.mode === "exclusive") this.deviceControl?.connect(this.deviceConnection(connection));
         },
         authorizeResponse: (_connection, frame) => this.responseFences.get(frame)?.(),
@@ -1655,6 +1679,42 @@ export class Bridge {
     }
   }
 
+  private notificationConnectionCurrent(connection: MobileConnection): boolean {
+    if (connection.platformMode) return this.platformCurrent(connection);
+    if (!this.store) return false;
+    const authorization = checkConnectionAuthorization(this.store.current, connection.bindingId, connection.authEpoch);
+    return authorization.ok && authorization.binding.role === "operator" && authorization.binding.deviceId === connection.deviceId
+      && authorization.binding.certificateExpiresAt > Date.now();
+  }
+
+  private readyRegistrations(): ReadonlySet<string> {
+    const registrations = new Set<string>();
+    for (const connection of this.transport?.readyConnections() ?? []) {
+      if (connection.platformPrincipal && this.platformCurrent(connection)) registrations.add(connection.platformPrincipal.registrationId);
+    }
+    return registrations;
+  }
+
+  private enqueuePush(event: LivePushEvent): void {
+    this.push?.enqueue(event, this.readyRegistrations());
+  }
+
+  private publishPendingReminder(record: PendingRecord, state: PendingNotificationEvent["state"], expiresAt: number): void {
+    const kind = record.kind === "approval" ? "approval/request" : "question/request";
+    const id = hostPushEventId(this.hostId, kind, record.sessionId, record.pendingId);
+    if (!id) return;
+    if (state === "opened") this.enqueuePush({ eventId: id, kind, sessionId: record.sessionId, pendingId: record.pendingId,
+      occurredAt: record.createdAt, expiresAt });
+    else this.push?.revoke(id);
+    const event: PendingNotificationEvent = { id, kind: record.kind, state, sessionId: record.sessionId, pendingId: record.pendingId,
+      at: state === "opened" ? record.createdAt : Date.now(), expiresAt };
+    for (const connection of this.transport?.readyConnections() ?? []) {
+      if (!connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_PENDING) || !this.notificationConnectionCurrent(connection)) continue;
+      if (connection.platformMode && !this.platformCanRead(connection, record.sessionId)) continue;
+      connection.send({ t: "notification/pending", event });
+    }
+  }
+
   private platformCurrent(connection: MobileConnection): boolean {
     try { connection.capturePublicationGuard()(); return true; } catch { return false; }
   }
@@ -1699,6 +1759,7 @@ export class Bridge {
   private retireSessionRecipient(accountId: string, sessionId: string): void {
     this.attachments?.retireSession(accountId, sessionId);
     this.notifications?.retireRecipientSession(accountId, sessionId);
+    this.push?.recheck(sessionId);
     for (const connection of this.transport?.readyConnections() ?? []) {
       if (connection.platformPrincipal?.accountId !== accountId) continue;
       this.sessions?.retireSession(connection.id, sessionId);
@@ -1714,9 +1775,9 @@ export class Bridge {
   private platformCapabilities(shared: boolean): string[] {
     const base = this.capabilities();
     const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
-      CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
+      CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
       ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
-    return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...allowed])]
+    return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...(this.push?.available ? [PUSH_CAPABILITY] : []), ...allowed])]
       .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
   }
 
@@ -1926,6 +1987,7 @@ export class Bridge {
       if (cap === CAP_PLUGIN_INTERACTIONS && !this.pluginInteractionsProvided) continue;
       if (SCHEDULE_CAPABILITIES.includes(cap as typeof SCHEDULE_CAPABILITIES[number]) && !this.scheduleCapabilityAvailable(cap)) continue;
       if (cap === CAP_NOTIFICATION_SUBSCRIBE && !this.notifications) continue;
+      if (cap === CAP_NOTIFICATION_PENDING && !this.pendingFreshness) continue;
       if (cap === "session/activity/history" && !activity.subagents) continue;
       if (cap === "session/job/output" && !activity.jobOutput) continue;
       if (cap === "session/job/kill" && !activity.jobKill) continue;
@@ -1996,6 +2058,7 @@ export class Bridge {
     this.deviceControl?.disconnect(connection.id);
     this.notifications?.unsubscribe(connection.id);
     this.pending?.closeConnection(connection.id);
+    if (connection.platformPrincipal) this.push?.recheck();
     this.sessions?.closeConnection(connection.id);
     this.files?.releaseConnection(connection.id);
     this.filePreviews?.releaseConnection(connection.id);
@@ -2432,6 +2495,8 @@ export class Bridge {
     this.filePreviews?.dispose();
     this.sessionAttachments.dispose();
     this.notifications?.dispose();
+    this.pendingFreshness?.disconnect();
+    this.push?.dispose();
     this.deviceControl?.dispose();
     this.pending?.dispose();
     this.sessions?.dispose();

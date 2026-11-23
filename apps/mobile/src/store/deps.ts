@@ -1,3 +1,4 @@
+import type { PlatformPush } from "./platform-push.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
 /**
  * Runtime dependency container injected into the UI/store by the app bootstrap
@@ -41,6 +42,7 @@ export interface AppDependencies {
   platformRecent?: PlatformRecentSessions;
   platformComputers?: PlatformComputers;
   platformBackground?: PlatformBackground;
+  platformPush?: PlatformPush;
   observePlatformNotificationTaps?: (open: (target: PlatformNotificationDestination) => void) => () => void;
   notificationSettings?: NotificationSettings;
   /**

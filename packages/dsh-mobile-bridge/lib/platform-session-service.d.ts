@@ -88,6 +88,12 @@ export declare class PlatformSessionService {
     private readState;
     private actorPolicy;
     private visible;
+    private visibleForAccount;
+    /** Use the same session visibility policy for accounts with vetted offline registrations. */
+    pushAccess(policy: HostPolicySnapshot, sessionId: string, accountIds: readonly string[]): {
+        aclRevision: number | null;
+        accounts: Set<string>;
+    } | null;
     view(actor: PlatformSessionActor, sessionId: string): PlatformSessionAccess | null;
     getAccess(actor: PlatformSessionActor, sessionId: string): PlatformSessionAccess;
     versionFor(actor: PlatformSessionActor, sessionId: string): string | null;

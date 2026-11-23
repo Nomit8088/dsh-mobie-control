@@ -264,6 +264,10 @@ export declare class PlatformControl {
     ack(hostId: string, ack: ControlAck): ControlDeliveryResult;
     private hasUnrepresentableRestriction;
     private liveLeaseSubject;
+    /** Require an applied host mode and policy before accepting push authorization from the host. */
+    pushPolicy(hostId: string, now: number): HostPolicySnapshot;
+    /** Push uses the absolute app login deadline while the device is disconnected. */
+    pushEligibility(input: LeaseEligibilityInput, now: number): Omit<BusinessLease, 'leaseId'>;
     leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'>;
     /** Recheck a verified owner lease against live authority in the receipt signing transaction. */
     shareAuthorization(hostId: string, lease: BusinessLease, targets: readonly string[], now: number): number;

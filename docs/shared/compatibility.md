@@ -21,7 +21,8 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | 能力 | 缺失时的行为 |
 | --- | --- |
 | 工作区、控制投影、排队、会话目标 | 按各方法的 capability 降级。旧目标投影只读，运行时自动继续状态需要实际 `goals` 服务与 activation。 |
-| 通知 | `notification/subscribe` 协商后才发送 `notification/event`；使用独立 `hostBootId + seq`，重启或游标越界静默建立新基线。Android 通知与后台能力再由当前 App 运行时和系统权限决定。 |
+| 通知 | `notification/subscribe` 协商后才发送 `notification/event`；使用独立 `hostBootId + seq`，重启或游标越界静默建立新基线。`notification/pending` 只在宿主能区分实时事项及恢复时协商。Android 通知与后台能力由当前 App 运行时和系统权限决定。 |
+| 独立推送 | `push/v1`、可用的 FCM 配置、支持推送的 Bridge、Android Google Play 服务和逐台偏好都须满足。其余组合仍可使用已协商的在线提醒。 |
 | 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeToPdf.convert` 及转换代次。缺少扩展时保留支持的单文件读取。 |
 | 会话输入控制 | 模型、命令和技能按宿主能力和当前会话权限开放。缺少配置写入能力时可显示已读到的模型，缺少命令执行时目录仅供查看。手机附件需 `attachment` 能力。 |
 | 历史消息图片 | `session/attachment` 只在宿主具备对应方法时协商。缺失时保留图片占位和文字。 |

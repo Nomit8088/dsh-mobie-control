@@ -1,3 +1,4 @@
+import { platformPushStatusLabel, unsupportedPlatformPush } from "../store/platform-push.ts";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Image, Pressable, Text, View, useWindowDimensions } from "react-native";
 
@@ -75,10 +76,11 @@ export function SettingsNotificationsScreen() {
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
   const showToast = useAppStore((state) => state.showToast);
-  const { notificationSettings: api, platformBackground: background } = useAppStore(state => state.deps);
+  const { notificationSettings: api, platformBackground: background, platformPush: push } = useAppStore(state => state.deps);
   const { snapshot, refresh } = useNotificationSettings(api);
   const runtime = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
     background?.getSnapshot ?? emptyPlatformBackground);
+  const pushState = useSyncExternalStore(push?.subscribe ?? noComputersSubscription, push?.getSnapshot ?? unsupportedPlatformPush);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const mounted = useRef(false);
@@ -151,6 +153,10 @@ export function SettingsNotificationsScreen() {
         {api?.channelsSupported === false ? <ManagementRow label="Android 此版本没有独立通知通道" /> : CHANNELS.map(([id, label]) => (
           <ManagementRow key={id} label={label} value={showState(snapshot?.channels?.[id], "可接收", "接收受阻")} />
         ))}
+      </ManagementGroup>
+      <ManagementGroup title="独立推送">
+        <ManagementRow label="推送通道" value={platformPushStatusLabel(pushState)} />
+        <ManagementRow label="管理各电脑的提醒" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />
       </ManagementGroup>
       <ManagementGroup title="后台连接">
         <ManagementRow label="本机前台服务" value={service ? SERVICE_LABELS[service.status] : showState(snapshot?.backgroundRunning, "运行中", "未运行")}

@@ -1,4 +1,4 @@
-import { type NotificationSubscribeArgs, type NotificationSubscribeValue } from "@dsh-mobile/protocol";
+import { type HostNotificationEvent, type NotificationSubscribeArgs, type NotificationSubscribeValue } from "@dsh-mobile/protocol";
 import type { MobileSink } from "./sessions.ts";
 interface NotificationSink extends MobileSink {
     readonly negotiatedCapabilities?: readonly string[];
@@ -11,6 +11,8 @@ export interface ScopedNotificationRecipient {
 }
 interface Options {
     hostBootId: string;
+    hostId?: string;
+    onLiveTurn?(event: HostNotificationEvent): void;
     authorize(connection: NotificationSink): boolean;
     isScoped?(connection: NotificationSink): boolean;
     authorizeSession?(connection: NotificationSink, sessionId: string): boolean;

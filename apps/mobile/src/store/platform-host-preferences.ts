@@ -21,12 +21,14 @@ export interface PlatformHostReminderPreferences {
 
 export interface PlatformHostPreferences {
   readonly backgroundEnabled: boolean;
+  readonly pushEnabled?: boolean;
   /** Missing explicit intent leaves the caller's legacy policy in effect. */
   readonly reminders: PlatformHostReminderPreferences | null;
 }
 
 export interface PlatformHostPreferencePatch {
   readonly backgroundEnabled?: boolean;
+  readonly pushEnabled?: boolean;
   readonly reminders?: PlatformHostReminderPreferences;
 }
 
@@ -76,11 +78,12 @@ function parsePreferences(raw: string | null): PlatformHostPreferences {
   if (raw === null) return { backgroundEnabled: false, reminders: null };
   if (raw.length > MAX_RECORD_LENGTH) throw new Error("Invalid platform host preferences");
   const record: unknown = JSON.parse(raw);
-  if (!isRecord(record) || record.version !== VERSION || typeof record.backgroundEnabled !== "boolean") {
+  if (!isRecord(record) || record.version !== VERSION || typeof record.backgroundEnabled !== "boolean" || (record.pushEnabled !== undefined && typeof record.pushEnabled !== "boolean")) {
     throw new Error("Invalid platform host preferences or unsupported version");
   }
   return {
     backgroundEnabled: record.backgroundEnabled,
+    ...(typeof record.pushEnabled === "boolean" && { pushEnabled: record.pushEnabled }),
     reminders: record.reminders === null ? null : parseReminders(record.reminders),
   };
 }
@@ -97,6 +100,8 @@ export function createPlatformHostPreferences(storage: KeyValueStore): PlatformH
     async update(scope, patch) {
       const key = platformHostPreferenceStorageKey(scope);
       const backgroundEnabled = patch.backgroundEnabled;
+      const pushEnabled = patch.pushEnabled;
+      if (pushEnabled !== undefined && typeof pushEnabled !== "boolean") throw new Error("Invalid push preference");
       if (backgroundEnabled !== undefined && typeof backgroundEnabled !== "boolean") {
         throw new Error("Invalid platform host background preference");
       }
@@ -105,9 +110,10 @@ export function createPlatformHostPreferences(storage: KeyValueStore): PlatformH
         const current = await read(key);
         const next = {
           backgroundEnabled: backgroundEnabled ?? current.backgroundEnabled,
+          ...((pushEnabled ?? current.pushEnabled) !== undefined && { pushEnabled: pushEnabled ?? current.pushEnabled }),
           reminders: reminders ?? current.reminders,
         };
-        if (backgroundEnabled !== undefined || reminders !== undefined) {
+        if (backgroundEnabled !== undefined || pushEnabled !== undefined || reminders !== undefined) {
           await storage.set(key, JSON.stringify({ version: VERSION, ...next }));
         }
         return next;

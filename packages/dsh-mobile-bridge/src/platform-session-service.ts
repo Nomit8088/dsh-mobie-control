@@ -209,8 +209,11 @@ export class PlatformSessionService {
 
   private visible(actor: PlatformSessionActor, sessionId: string, snapshot: AuthoritySnapshot): { access: PlatformSessionAccess; version: string } | null {
     const policy = this.actorPolicy(actor, snapshot);
+    return this.visibleForAccount(actor.principal.accountId, sessionId, policy, snapshot);
+  }
+
+  private visibleForAccount(account: string, sessionId: string, policy: HostPolicySnapshot, snapshot: AuthoritySnapshot): { access: PlatformSessionAccess; version: string } | null {
     const state = this.readState(snapshot);
-    const account = actor.principal.accountId;
     const entry = catalogEntry(state, sessionId);
     const owner = entry?.acl.ownerAccountId;
     if (policy.mode === "exclusive") {
@@ -220,6 +223,25 @@ export class PlatformSessionService {
     }
     if (!entry || !owner || !Object.hasOwn(entry.grants, account)) return null;
     return { access: accessOf(entry.acl, account, true), version: `s:${state?.modeSequence ?? 0}:${entry.grants[account]}` };
+  }
+
+  /** Use the same session visibility policy for accounts with vetted offline registrations. */
+  pushAccess(policy: HostPolicySnapshot, sessionId: string, accountIds: readonly string[]): { aclRevision: number | null; accounts: Set<string> } | null {
+    if (!isPlatformSessionId(sessionId) || this.authority.unavailable !== undefined) return null;
+    const snapshot = this.authority.current;
+    try {
+      if (policy.mode === "exclusive") {
+        const owner = policy.exclusiveOwnerAccountId;
+        return owner && this.visibleForAccount(owner, sessionId, policy, snapshot)
+          ? { aclRevision: null, accounts: new Set([owner]) } : null;
+      }
+      if (!this.coordinated) return null;
+      const entry = catalogEntry(this.readState(snapshot), sessionId);
+      if (!entry?.acl.ownerAccountId) return null;
+      const accounts = new Set(accountIds.filter(account => activeMember(policy, account)
+        && this.visibleForAccount(account, sessionId, policy, snapshot) !== null));
+      return { aclRevision: entry.acl.aclRevision, accounts };
+    } catch (error) { if (error instanceof PlatformSessionError) return null; throw error; }
   }
 
   view(actor: PlatformSessionActor, sessionId: string): PlatformSessionAccess | null {

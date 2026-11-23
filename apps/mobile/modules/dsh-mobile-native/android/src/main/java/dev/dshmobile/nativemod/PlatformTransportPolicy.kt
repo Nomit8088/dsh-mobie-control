@@ -14,7 +14,7 @@ package dev.dshmobile.nativemod
  *    no userinfo/query/fragment/non-root path);
  *  - every redirect (including same-origin and 3xx with a body) is a configuration error, handled
  *    before the body is read — never followed, never replays credentials to Location;
- *  - the two trust endpoints (`/api/v1/trust/keys`, `/api/v1/trust/time`) must NEVER carry a bearer
+ *  - the public trust endpoints must NEVER carry a bearer
  *    credential or cookie, and callers cannot smuggle an authorization/cookie/host header;
  *  - each request is fenced by a boot/connection/task generation so a late response that resolves
  *    after a tailnet restart, network switch or account switch cannot be committed to the current
@@ -107,7 +107,7 @@ internal object PlatformTransportPolicy {
   const val DEFAULT_TIMEOUT_MS = 15_000L
   const val TRUST_KEYS_PATH = "/api/v1/trust/keys"
   const val TRUST_TIME_PATH = "/api/v1/trust/time"
-  val TRUST_PATHS: Set<String> = setOf(TRUST_KEYS_PATH, TRUST_TIME_PATH)
+  val TRUST_PATHS: Set<String> = setOf(TRUST_KEYS_PATH, TRUST_TIME_PATH, "/api/v1/trust/push")
 
   private val PATH_PATTERN = Regex("^/api/v1/[A-Za-z0-9/_.~-]+$")
   private val PUBLIC_AUTHORITY = Regex("[Hh][Tt][Tt][Pp][Ss]://([a-zA-Z0-9.-]+)(?::443)?")

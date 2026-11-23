@@ -13,7 +13,8 @@
  *    projection; they settle from the ask_user_question tool/result answers
  *    event when a subscription forwards it, otherwise they close unconfirmed.
  */
-import { BridgeError, makeApprovalFrame, makeInteractionClosed, makeQuestionFrame, } from "@dsh-mobile/protocol";
+import { randomUUID } from "node:crypto";
+import { BridgeError, PUSH_EVENT_LIFETIME_MS, makeApprovalFrame, makeInteractionClosed, makeQuestionFrame, } from "@dsh-mobile/protocol";
 import { SessionService } from "./sessions.js";
 const QUESTION_EVIDENCE_POLL_MS = 1500;
 const OPEN_QUESTION_SETTLE_GRACE_MS = 12_000;
@@ -114,8 +115,8 @@ export class PendingManager {
     retained = new Map();
     revision = 0;
     scopedRevisions = new Map();
-    counter = 0;
     ownerGeneration = 0;
+    reminders = new Map();
     asked = new Map();
     askCalls = new Map();
     toolCalls = new Map();
@@ -136,9 +137,30 @@ export class PendingManager {
     get currentRevision() {
         return this.revision;
     }
-    nextPendingId() {
-        this.counter += 1;
-        return "p_" + this.counter.toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+    nextPendingId() { return "p_" + randomUUID(); }
+    reminderCurrent(pendingId) {
+        const reminder = this.reminders.get(pendingId);
+        return !!reminder && !this.disposed && reminder.expiresAt > this.now() && reminder.alive()
+            && reminder.record.settleState === "pending" && reminder.record.answerable;
+    }
+    openReminder(record, alive) {
+        if (!alive?.() || !this.deps.onReminder || this.disposed)
+            return;
+        const expiresAt = Math.min(record.createdAt + PUSH_EVENT_LIFETIME_MS, record.expiresAt ?? Infinity);
+        if (!Number.isSafeInteger(expiresAt) || expiresAt <= this.now())
+            return;
+        const timer = setTimeout(() => this.closeReminder(record.pendingId), expiresAt - this.now());
+        timer.unref?.();
+        this.reminders.set(record.pendingId, { record, expiresAt, alive, timer });
+        this.deps.onReminder(record, "opened", expiresAt);
+    }
+    closeReminder(pendingId) {
+        const reminder = this.reminders.get(pendingId);
+        if (!reminder)
+            return;
+        this.reminders.delete(pendingId);
+        clearTimeout(reminder.timer);
+        this.deps.onReminder?.(reminder.record, "closed", reminder.expiresAt);
     }
     bumpRevision() {
         this.revision += 1;
@@ -169,6 +191,8 @@ export class PendingManager {
             this.broadcastRecord(record);
     }
     onOwnerDisconnect(reason) {
+        for (const pendingId of this.reminders.keys())
+            this.closeReminder(pendingId);
         this.deps.log("warn", "owner event client disconnected: " + reason);
     }
     assignRecentAskCall(sessionId) {
@@ -188,6 +212,7 @@ export class PendingManager {
         const isQuestion = eventName === "user-questions/request";
         if (!isApproval && !isQuestion)
             return;
+        const fresh = this.deps.claimFreshRequest?.(frame);
         const sessionId = frame.agentId;
         const existingId = this.byEventId.get(frame.eventId);
         if (existingId !== undefined) {
@@ -235,6 +260,7 @@ export class PendingManager {
             this.byEventId.set(frame.eventId, record.pendingId);
             this.bumpRevision();
             this.broadcastRecord(record);
+            this.openReminder(record, fresh);
             return;
         }
         const questions = Array.isArray(request.questions) ? request.questions : [];
@@ -262,6 +288,7 @@ export class PendingManager {
         this.byEventId.set(frame.eventId, record.pendingId);
         this.bumpRevision();
         this.broadcastRecord(record);
+        this.openReminder(record, fresh);
     }
     onCancel(eventId) {
         const pendingId = this.byEventId.get(eventId);
@@ -271,6 +298,7 @@ export class PendingManager {
         if (record === undefined)
             return;
         record.cancelSeen = true;
+        this.closeReminder(record.pendingId);
         if (record.cancelTimer !== undefined)
             return;
         record.cancelTimer = setTimeout(() => {
@@ -478,6 +506,7 @@ export class PendingManager {
                 throw new BridgeError("internal/upstream-error", "approval answer was not accepted by the host");
             }
             acknowledge();
+            this.closeReminder(record.pendingId);
             this.scheduleSettleGrace(record, OPEN_QUESTION_SETTLE_GRACE_MS);
             return { submitted: true, settleState: "submitted", duplicate: false };
         }
@@ -518,6 +547,7 @@ export class PendingManager {
             record.answer = { value: answers, deviceId, ...(bindingId === undefined ? {} : { bindingId }), at: this.now() };
             record.settleState = "queued";
             acknowledge();
+            this.closeReminder(record.pendingId);
             this.bumpRevision();
             this.scheduleSettleGrace(record, CONTINUED_QUESTION_SETTLE_GRACE_MS);
             return { submitted: true, settleState: "queued", duplicate: false };
@@ -536,6 +566,7 @@ export class PendingManager {
             throw new BridgeError("internal/upstream-error", "question answer was not accepted by the host");
         }
         acknowledge();
+        this.closeReminder(record.pendingId);
         this.scheduleSettleGrace(record, OPEN_QUESTION_SETTLE_GRACE_MS);
         return { submitted: true, settleState: "submitted", duplicate: false };
     }
@@ -990,6 +1021,7 @@ export class PendingManager {
         }
     }
     close(record, reason, options) {
+        this.closeReminder(record.pendingId);
         if (record.settleTimer !== undefined) {
             clearTimeout(record.settleTimer);
             record.settleTimer = undefined;
@@ -1037,6 +1069,9 @@ export class PendingManager {
             clearInterval(this.evidenceTimer);
         if (this.redeliveryTimer !== undefined)
             clearTimeout(this.redeliveryTimer);
+        for (const reminder of this.reminders.values())
+            clearTimeout(reminder.timer);
+        this.reminders.clear();
         for (const record of [...this.live.values(), ...this.retained.values()]) {
             if (record.cancelTimer !== undefined)
                 clearTimeout(record.cancelTimer);

@@ -10,8 +10,9 @@ import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
 import { inspectSqlite } from './sqlite-inspect.ts';
 
 import { OVERLAY_SCHEMA } from './platform-overlay.ts';
+import { PUSH_SCHEMA } from './platform-push-schema.ts';
 
-const VERSION = 8;
+const VERSION = 9;
 const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
@@ -88,7 +89,9 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
         && (version < 5 || hasTables(db, ['platform_resource_empty_reports', 'platform_resource_registrations', 'platform_resource_grants', 'platform_resource_operations']))
         && (version < 6 || db.prepare('PRAGMA table_info(platform_control_hosts)').all().some(row => row.name === 'display_alias'))
         && (version < 7 || hasTables(db, ['platform_overlay_nodes','platform_overlay_outbox']))
-        && (version < 8 || db.prepare('PRAGMA table_info(platform_control_phones)').all().some(row => row.name === 'display_alias'))) return 'ready';
+        && (version < 8 || db.prepare('PRAGMA table_info(platform_control_phones)').all().some(row => row.name === 'display_alias'))
+        && (version < 9 || hasTables(db, ['platform_push_hosts', 'platform_push_channels', 'platform_push_preferences', 'platform_push_subscriptions',
+          'platform_push_events', 'platform_push_acl', 'platform_push_deliveries', 'platform_push_requests']))) return 'ready';
     }
   }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
@@ -191,7 +194,7 @@ export class PlatformStore {
         const now = Math.trunc(this.clock.wall());
         requirePlatform(platformInteger(now), 'auth/time-untrusted');
         db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA
-          + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA);
+          + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA + PUSH_SCHEMA);
         db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
         db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
       }
@@ -204,7 +207,8 @@ export class PlatformStore {
       if (version < 5) db.exec(RESOURCE_SCHEMA);
       if (version < 6) db.exec(HOST_ALIAS_SCHEMA);
       if (version < 7) db.exec(OVERLAY_SCHEMA);
-      if (version < 8) db.exec(PHONE_ALIAS_SCHEMA + `PRAGMA user_version=${VERSION};`);
+      if (version < 8) db.exec(PHONE_ALIAS_SCHEMA);
+      if (version < 9) db.exec(PUSH_SCHEMA + `PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);
       db.exec('COMMIT');

@@ -155,8 +155,14 @@ internal class PlatformSecureStore(
     }
   }
 
-  private companion object {
-    const val KEYSTORE = "AndroidKeyStore"
+  companion object {
+    @Volatile private var instance: PlatformSecureStore? = null
+
+    fun get(context: Context): PlatformSecureStore = instance ?: synchronized(this) {
+      instance ?: PlatformSecureStore(context.applicationContext).also { instance = it }
+    }
+
+    private const val KEYSTORE = "AndroidKeyStore"
     const val ALIAS = "dsh-mobile-platform-v1"
     const val TRANSFORMATION = "AES/GCM/NoPadding"
     const val IV_BYTES = 12

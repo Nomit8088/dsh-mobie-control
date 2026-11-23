@@ -1,5 +1,6 @@
 import { type ServerOptions as HttpsOptions } from 'node:https';
 import type { OverlayCloud } from './platform-overlay-cloud.ts';
+import type { PushProvider } from './platform-push-provider.ts';
 import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformControl } from './platform-control.ts';
@@ -46,6 +47,7 @@ export declare function startPlatform(options: PlatformStoreOptions & {
     fixture?: PlatformControlTestCapability;
     distribution?: PlatformDistributionOptions;
     timeouts?: PlatformTimeoutOptions;
+    pushProvider?: PushProvider;
 }): Promise<{
     port: number;
     distributionPort?: number;

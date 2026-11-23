@@ -1,6 +1,9 @@
 {
   "platforms": ["android"],
   "android": {
-    "modules": ["dev.dshmobile.nativemod.DshMobileNativeModule"]
+    "modules": [
+      "dev.dshmobile.nativemod.DshMobileNativeModule",
+      "dev.dshmobile.nativemod.DshMobilePushModule"
+    ]
   }
 }

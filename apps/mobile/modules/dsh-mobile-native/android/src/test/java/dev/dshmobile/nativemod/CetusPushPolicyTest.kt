@@ -1,0 +1,52 @@
+package dev.dshmobile.nativemod
+
+object CetusPushPolicyTest {
+  @JvmStatic fun main(args: Array<String>) {
+    val now = 1_800_000_000_000L
+    val host = "h_" + "23".repeat(16)
+    val otherHost = "h_" + "54".repeat(16)
+    val scope = "ab".repeat(32)
+    val otherScope = "cd".repeat(32)
+    val subscription = "ps_" + "s".repeat(32)
+    val kind = "session/turn-ended"
+    val wire = mapOf("v" to "1", "eventId" to "pe_" + "ab".repeat(32), "deliveryId" to "pd_" + "d".repeat(32),
+      "subscriptionId" to subscription, "channelGeneration" to "2", "expiresAt" to (now + 30_000).toString())
+    val message = checkNotNull(CetusPushPolicy.envelope(wire))
+    for (invalid in listOf(wire - "deliveryId", wire + ("title" to "sensitive"), wire + ("v" to "2"),
+      wire + ("eventId" to "pe_OLD"), wire + ("channelGeneration" to "02"), wire + ("channelGeneration" to "+2"),
+      wire + ("expiresAt" to "9007199254740992"))) {
+      check(CetusPushPolicy.envelope(invalid) == null)
+    }
+    println("PASS exact data-only envelope, opaque IDs, and canonical timestamps")
+
+    val preference = CetusPushPolicy.Preference(1, setOf(kind))
+    val subscriptions = mapOf(kind to subscription)
+    val enabled = checkNotNull(preference.apply(1, subscriptions))
+    val deny = CetusPushPolicy.Preference(2, emptySet())
+    check(deny.apply(1, subscriptions) == null)
+    check(deny.apply(2, subscriptions) == null)
+    check(deny.apply(2, emptyMap())?.subscriptions == emptyMap<String, String>())
+    check(enabled.apply(1, mapOf(kind to "ps_" + "x".repeat(32))) == null)
+    val active = mapOf(host to enabled)
+    check(CetusPushPolicy.eligibleHost(message, now, now + 30_000, 2, active) == host)
+    check(CetusPushPolicy.eligibleHost(message, now, now + 30_000, 1, active) == null)
+    check(CetusPushPolicy.eligibleHost(message, now, now, 2, active) == null)
+    check(CetusPushPolicy.eligibleHost(message.copy(expiresAt = now), now, now + 30_000, 2, active) == null)
+    check(CetusPushPolicy.eligibleHost(message.copy(expiresAt = now + 35_001), now, now + 30_000, 2, active) == null)
+    check(CetusPushPolicy.eligibleHost(message, now, now + 30_000, 2, mapOf(host to deny)) == null)
+    check(CetusPushPolicy.eligibleHost(message, now, now + 30_000, 2, mapOf(host to enabled, otherHost to enabled)) == null)
+    println("PASS expiry, login, generation, known subscription and enable/disable revision fences")
+
+    val providerKey = CetusPushPolicy.dedupKey(scope, host, message.eventId)
+    val onlineKey = CetusPushPolicy.dedupKey(scope, host, wire.getValue("eventId"))
+    val seen = checkNotNull(CetusPushPolicy.claim(emptyMap(), providerKey, now))
+    check(CetusPushPolicy.claim(seen, onlineKey, now + 600_000) == null)
+    check(CetusPushPolicy.claim(seen, onlineKey, now + 605_000) != null)
+    check(CetusPushPolicy.claim(seen, CetusPushPolicy.dedupKey(scope, otherHost, message.eventId), now) != null)
+    check(CetusPushPolicy.claim(seen, CetusPushPolicy.dedupKey(otherScope, host, message.eventId), now) != null)
+    val full = (1..CetusPushPolicy.MAX_SEEN).associate { "event-$it" to now + 1 }
+    check(CetusPushPolicy.claim(full, onlineKey, now) == null)
+    check(CetusPushPolicy.claim(full, onlineKey, now + 1)?.size == 1)
+    println("PASS shared online and provider dedup, scope partitioning, and bounded retention")
+  }
+}

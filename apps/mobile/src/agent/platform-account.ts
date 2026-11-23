@@ -70,6 +70,22 @@ import {
   utf8,
   verifyPlatformSigned,
   verifyPlatformTimeResponse,
+  PLATFORM_APP_PUSH_CHANNEL_PATH,
+  PLATFORM_APP_PUSH_PREFERENCES_PATH,
+  PLATFORM_APP_PUSH_RESOLVE_PATH,
+  PLATFORM_APP_PUSH_STATUS_PATH,
+  PLATFORM_PUSH_CAPABILITIES_PATH,
+  parsePushCapabilities,
+  parsePushChannelRequest,
+  parsePushChannelResponse,
+  parsePushPreferencesRequest,
+  parsePushPreferencesResponse,
+  parsePushResolveRequest,
+  parsePushResolveResponse,
+  parsePushStatusRequest,
+  parsePushStatusResponse,
+  type PushChannelRequest,
+  type PushPreferencesRequest,
   type BusinessLease,
   type PlatformAppVersionReport,
   type PlatformClockSample,
@@ -144,6 +160,7 @@ const diagnosticPaths: ReadonlySet<string> = new Set([
   PLATFORM_LOGIN_PATH, PLATFORM_REFRESH_PATH, PLATFORM_LOGOUT_PATH, PLATFORM_REGISTER_PHONE_PATH,
   PLATFORM_INSTANCES_PATH, PLATFORM_REGISTRATIONS_PATH, PLATFORM_BUSINESS_LEASES_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_OVERLAY_ENROLL_PATH, PLATFORM_OVERLAY_NODES_PATH,
+  PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
 ]);
 
 /** Durable platform trust-anchor store key (keyset + key history). Holds no credentials/business state. */
@@ -1442,6 +1459,52 @@ export class PlatformAccountClient {
     if (!res.ok) return res;
     const value = res.value.status === 200 && res.value.origin === this.origin ? parse(safeJson(res.value.body)) : null;
     return value === null ? fail("invalid-response", false) : ok(value);
+  }
+
+  async getPushCapabilities(signal?: AbortSignal) {
+    const response = await this.send({ path: PLATFORM_PUSH_CAPABILITIES_PATH, method: "GET", generation: this.generation, signal });
+    if (!response.ok) return response;
+    if (response.value.status !== 200) return statusFailure(response.value.status, response.value.body);
+    const value = parsePushCapabilities(safeJson(response.value.body));
+    return value ? ok(value) : fail("invalid-response", false);
+  }
+
+  updatePushChannel(input: Omit<Extract<PushChannelRequest, { action: "bind" }>, "schemaVersion" | "requestId"> |
+    Omit<Extract<PushChannelRequest, { action: "retire" }>, "schemaVersion" | "requestId">, signal?: AbortSignal) {
+    return this.pushRequest(PLATFORM_APP_PUSH_CHANNEL_PATH, input, parsePushChannelRequest, parsePushChannelResponse, signal);
+  }
+
+  updatePushPreferences(input: Omit<PushPreferencesRequest, "schemaVersion" | "requestId">, signal?: AbortSignal) {
+    return this.pushRequest(PLATFORM_APP_PUSH_PREFERENCES_PATH, input, parsePushPreferencesRequest, parsePushPreferencesResponse, signal);
+  }
+
+  getHostPushStatus(registrationId: string, hostId: string, signal?: AbortSignal) {
+    return this.pushRequest(PLATFORM_APP_PUSH_STATUS_PATH, { registrationId, hostId }, parsePushStatusRequest, parsePushStatusResponse, signal);
+  }
+
+  resolvePushDelivery(registrationId: string, deliveryId: string, signal?: AbortSignal) {
+    return this.pushRequest(PLATFORM_APP_PUSH_RESOLVE_PATH, { registrationId, deliveryId }, parsePushResolveRequest, parsePushResolveResponse, signal);
+  }
+
+  private async pushRequest<T, I extends { registrationId: string }>(path: string, input: I,
+    parseRequest: (value: unknown) => object | null, parseResponse: (value: unknown) => T | null,
+    signal?: AbortSignal): Promise<PlatformAccountResult<T>> {
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    const body = parseRequest({ ...input, schemaVersion: 1,
+      ...((path === PLATFORM_APP_PUSH_RESOLVE_PATH || path === PLATFORM_APP_PUSH_STATUS_PATH) ? {} : { requestId: await this.makeRequestId() }) });
+    if (!body) return fail("invalid-response", false);
+    if (signal?.aborted || !platformGenerationMatches(generation, this.generation) || this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId) {
+      return fail("stale-generation", true);
+    }
+    const response = await this.proven({ path, method: "POST", body, signal,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId: input.registrationId },
+      credential: { scheme: "bearer", token: session.accessToken } });
+    if (!response.ok) return response;
+    const value = parseResponse(safeJson(response.value.body));
+    return response.value.origin === this.origin && value ? ok(value) : fail("invalid-response", false);
   }
 
   /** Read the host's authenticated enrollment through the same proof-gated Serve transport as the lease. */

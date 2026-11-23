@@ -12,6 +12,7 @@ import { controlAckResultDigest, PlatformControl } from '../src/platform-control
 import { platformControlFixtureBytes, verifyPlatformControlFixtures } from '../src/platform-control-test-capability.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
+import { removePushSchema } from './push-schema-fixture.mjs';
 
 const NOW = 1_800_000_000_000;
 const hostId = `h_${'1'.repeat(32)}`;
@@ -92,6 +93,7 @@ function setup(t, withFixture = true) {
 
 test('schema 5 hosts keep their Bridge names and Gateway aliases survive reopen and re-registration', t => {
   const { store, pin, reopen } = setup(t);
+  removePushSchema(store.db);
   store.db.exec('DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias; ALTER TABLE platform_control_phones DROP COLUMN display_alias; PRAGMA user_version=5;');
   const migrated = reopen();
   const views = control => control.consoleHosts(accountId, NOW, true);
@@ -114,13 +116,14 @@ test('schema 5 hosts keep their Bridge names and Gateway aliases survive reopen 
 
 test('schema 7 phone registrations migrate and keep console aliases separate from identity', t => {
   const { store, registration, reopen } = setup(t);
+  removePushSchema(store.db);
   store.db.exec('ALTER TABLE platform_control_phones DROP COLUMN display_alias; PRAGMA user_version=7;');
   const { control } = reopen();
   const [initial] = control.consolePhones(accountId, true);
   assert.equal(initial.alias, null);
   control.setPhoneAlias(accountId, registration.registrationId, '  值班手机 🐋  ');
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 8);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 9);
   assert.equal(migrated.control.consolePhones(accountId, true)[0].alias, '值班手机 🐋');
   assert.deepEqual(migrated.control.registrations(accountId, true), [{ ...registration, revision: 0 }]);
   migrated.control.setPhoneAlias(accountId, registration.registrationId, ' ');
@@ -187,6 +190,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
   control.ack(hostId, directAck);
 
   // Recreate the previous schema with its original operation, delivery, ACK and audit records.
+  removePushSchema(store.db);
   store.db.exec(`DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias; ALTER TABLE platform_control_phones DROP COLUMN display_alias;
     DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations; DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
     DROP INDEX platform_control_parent_deliveries;
@@ -196,7 +200,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
     ALTER TABLE platform_control_operations DROP COLUMN delivery_tracking;
     PRAGMA user_version=3;`);
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 8);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 9);
   const legacyResult = operationId => migrated.control.consoleOperation(accountId, operationId, NOW + 30);
   assert.deepEqual(legacyResult(restriction.operationId), { operation: restriction, deliveries: [], deliveryTracking: 'historical' });
   const legacyDirect = legacyResult(direct.operationId);

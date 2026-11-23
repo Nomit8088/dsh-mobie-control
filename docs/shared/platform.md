@@ -87,3 +87,9 @@ Gateway 的授权库和独立见证按固定锁序提交，两者及高水位一
 - 公网与设备链路需在目标反代及真实 Android 上验证 CA/SNI、系统网络登录、Cloud 节点登记/删除、内嵌 Tailnet 和 Bridge SPKI、切网、锁屏、冷启动及双设备授权退役。
 - 宿主能力需覆盖实际加载版本和物理会话域、冷热及隐藏/归档/空白完整库存、桌面/CLI/插件/后台的全写者围栏、创建及分叉的原 ID 证据、撤销竞争、有序排空、崩溃恢复和独立恢复高水位。逐眼核对 ACK 与真实对象、ACL、操作账本及本机产物。
 - 发布接管、撤回及崩溃恢复在目标部署文件系统验证；下载 origin、SPKI、签名、字节与 Android 安装分别核实。见[现状与验收](feature-matrix.md)。
+
+## 独立推送
+
+App 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/v1` 和 `fcm`。`POST /api/v1/app/push/{channel,preferences,status,resolve}` 使用 App 设备持钥证明和当前 Bearer，正文和签名绑定当前手机登记。通道代次与逐电脑偏好修订递增。`status` 反映宿主近期签名联系和当前通道，包括永久 token 失效。`resolve` 只用投递 ID 核对当前主体后返回最少导航信息。
+
+`POST /api/v1/bridge/push/{recipients,events}` 使用登记宿主钥和 `host-control` 证明。Bridge 核对会话可见性和待处理状态，并按当前手机 ready 连接筛选选定的收件订阅。Gateway 只在新鲜的授权证据和自身准入均有效时尝试投递。投递 payload 只带版本、投递 ID、订阅 ID、去重事件 ID、通道代次及短期限。App 点击重新核对平台目标并走业务连接，处理仍在 Chat 内完成。[共享契约](../../packages/mobile-protocol/src/push.ts) · [网关运维](../gateway/operations.md#独立推送)
