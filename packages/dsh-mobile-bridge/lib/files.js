@@ -114,56 +114,49 @@ export class FileService {
         const maxItems = clampInt(args.maxItems ?? this.limits.listMaxItems, 1, this.limits.listMaxItems, "maxItems");
         const workspaceRoot = await this.workspaceRootOf(sessionId);
         check();
-        const declarations = [];
+        const byPath = new Map();
         let truncated = false;
         let beforeSeq;
-        // `hasMore` of the newest page fetched: true means the durable log still
-        // holds older records this call did not read.
-        let lastHasMore = false;
-        for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-            const value = await this.sessions.page({ sessionId, throughSeq: 0, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+        scan: for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+            const value = await this.sessions.page({ sessionId, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
             check();
-            lastHasMore = value.hasMore === true;
-            const presented = value.records.filter((record) => record.event.type === "deliverables/presented");
-            for (const record of presented) {
-                const data = record.event.data;
-                if (!isPresentedData(data))
-                    continue;
-                if (args.turnWindow !== undefined && data.turn < args.turnWindow)
-                    continue;
-                data.files.forEach((file, index) => {
-                    if (declarations.length >= maxItems)
-                        return;
-                    if (isPresentedFile(file)) {
-                        declarations.push({ path: file.path, description: file.description, turn: data.turn, callId: data.callId, index, seq: record.event.seq });
-                    }
-                });
-            }
-            if (declarations.length >= maxItems || !value.hasMore)
-                break;
+            truncated = value.hasMore;
             const oldest = value.records[0]?.event.seq;
-            if (oldest === undefined || value.records.length === 0)
+            if (oldest === undefined)
+                break;
+            const newest = value.records[value.records.length - 1].event.seq;
+            if (!Number.isSafeInteger(oldest) || oldest < 0 || (beforeSeq !== undefined && (oldest >= beforeSeq || newest >= beforeSeq))) {
+                truncated = true;
+                break;
+            }
+            // Host pages are chronological. Read newest first so each path uses its latest coordinates.
+            for (let index = value.records.length - 1; index >= 0; index -= 1) {
+                const { event } = value.records[index];
+                if (event.type !== "deliverables/presented" || !isPresentedData(event.data))
+                    continue;
+                const { turn, callId, files } = event.data;
+                if (args.turnWindow !== undefined && turn < args.turnWindow)
+                    continue;
+                for (const [fileIndex, file] of files.entries()) {
+                    if (!isPresentedFile(file) || byPath.has(file.path))
+                        continue;
+                    // The limit only makes a complete scan partial if it omits another path.
+                    if (byPath.size === maxItems) {
+                        truncated = true;
+                        break scan;
+                    }
+                    byPath.set(file.path, { path: file.path, description: file.description, turn, callId, index: fileIndex, seq: event.seq });
+                }
+            }
+            if (!value.hasMore)
                 break;
             beforeSeq = oldest;
-        }
-        // Either the item cap clipped the set, or the page budget ran out while the
-        // log still had more to give: in both cases the caller must not read this
-        // list as complete.
-        if (declarations.length >= maxItems || lastHasMore)
-            truncated = true;
-        // Keep the newest declaration per path: later turns re-presenting the same
-        // file supersede older cards.
-        const byPath = new Map();
-        for (const declaration of declarations) {
-            byPath.set(declaration.path, declaration);
         }
         const items = [];
         for (const declaration of byPath.values()) {
             const item = await this.itemFor(scope, sessionId, declaration);
             check();
             items.push(item);
-            if (items.length >= maxItems)
-                break;
         }
         return { sessionId, ...(workspaceRoot === undefined ? {} : { workspaceRoot }), items, truncated };
     }

@@ -70,7 +70,7 @@ import type { PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
 import type { PlatformNotificationRuntime } from "../native/platform-notification-runtime.ts";
 import { readPreviewBytes } from "../preview/derived-reader.ts";
-import { resourceRelativePath, viewableDeliverableMode } from "../preview/deliverable-view.ts";
+import { deliverablePreviewAction, resourceRelativePath, viewableDeliverableMode } from "../preview/deliverable-view.ts";
 import { encodeBase64, previewMode, renderByteLimit, resourceMime } from "../preview/model.ts";
 import { downloadDeliverable } from "../preview/reader.ts";
 import { normalizeResourcePath, VIEWER_LIMITS, type ViewerMode, type ViewerResource } from "../preview/viewer/model.ts";
@@ -147,6 +147,7 @@ export interface PlatformBusinessState {
   readonly schedules: readonly ScheduleCatalogEntry[] | null;
   readonly pluginViews: readonly PluginInteractionView[] | null;
   readonly files: readonly FileListItem[] | null;
+  readonly filesTruncated: boolean;
   readonly preview: { name: string; text: string } | null;
   readonly fileBytes: {
     name: string;
@@ -199,7 +200,8 @@ interface Active {
 }
 
 const emptySelection = {
-  sessionId: null, pendingFocus: null, history: null, historyStatus: null, chat: null, following: false, access: null, files: null, preview: null, fileBytes: null, accessLost: false,
+  sessionId: null, pendingFocus: null, history: null, historyStatus: null, chat: null, following: false, access: null,
+  files: null, filesTruncated: false, preview: null, fileBytes: null, accessLost: false,
   goal: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
 };
 /** Coalesce live assistant chunks so a burst does not republish the whole tree per frame. */
@@ -2158,63 +2160,95 @@ export class PlatformBusinessStore {
 
   private fileRequest(target: DeliverableTarget) {
     const active = this.requireSessionRead();
-    const { sessionId, files } = this.state;
-    const item = files?.find(({ seq, index }) => target.seq === seq && target.index === index);
-    if (sessionId === null || !this.state.caps.includes("file") || !item || item.absent || !item.inWorkspace) throw denied();
+    const { sessionId } = this.state;
+    if (sessionId === null) throw lostSession();
+    if (!this.state.caps.includes("file")) throw new PlatformBusinessRpcError("protocol/unsupported-capability");
+    const { seq, index } = target;
+    if (!Number.isSafeInteger(seq) || seq < 0 || !Number.isSafeInteger(index) || index < 0) {
+      throw new PlatformBusinessRpcError("request/invalid");
+    }
     const guard = this.selection(active, sessionId);
     this.closeFile();
     const controller = new AbortController();
     this.currentFile = controller;
     const isCurrent = () => !controller.signal.aborted && this.currentFile === controller && guard.request.isCurrent();
     const check = () => { guard.check(); if (!isCurrent()) throw lostSession(); };
-    return { active, item, args: { sessionId, target: { seq: item.seq, index: item.index } }, check,
-      request: { sessionId, isCurrent }, signal: controller.signal };
+    const args = { sessionId, target: { seq, index } };
+    const request = { sessionId, isCurrent };
+    const settle = async <T>(result: Promise<T>): Promise<T> => {
+      let value: T;
+      try {
+        value = await result;
+      } catch (error) {
+        if (isCurrent() && error instanceof PlatformBusinessRpcError && error.code === "resource/not-found") {
+          this.retireSession(active, sessionId);
+        }
+        throw error;
+      }
+      check();
+      return value;
+    };
+    const stat = async () => {
+      const value = await settle(active.rpc.request("file/stat", args, request));
+      if (!value || businessRecord(value)?.absent === true) throw new PlatformBusinessRpcError("file/not-found");
+      if (value.inWorkspace !== true) throw new PlatformBusinessRpcError("file/workspace-unverified");
+      if (typeof value.name !== "string" || !value.name || !["text", "binary", "unknown"].includes(value.kind)) throw badFrame();
+      if (typeof value.version !== "string" || !value.version) throw new PlatformBusinessRpcError("file/unavailable");
+      if (value.bytes !== undefined && (!Number.isSafeInteger(value.bytes) || value.bytes < 0)) throw badFrame();
+      if (value.bytes !== undefined && value.bytes > DEFAULT_LIMITS.fileMaxBytes) throw new PlatformBusinessRpcError("file/too-large");
+      return { ...value, version: value.version };
+    };
+    return { active, args, check, request, settle, stat, signal: controller.signal };
   }
 
   async loadFiles(): Promise<void> {
     const active = this.requireSessionRead();
     const { sessionId } = this.state;
-    if (sessionId === null || !this.state.caps.includes("file")) throw denied();
+    if (sessionId === null) throw lostSession();
+    if (!this.state.caps.includes("file")) throw new PlatformBusinessRpcError("protocol/unsupported-capability");
     const guard = this.selection(active, sessionId);
     const result = await guard.settle(active.rpc.request("file/list", { sessionId, maxItems: 30 }, guard.request), true);
     guard.check();
-    if (result?.sessionId !== sessionId || !Array.isArray(result.items) || !result.items.every((item) => item && typeof item.name === "string"
-      && Number.isSafeInteger(item.seq) && item.seq >= 0 && Number.isSafeInteger(item.index) && item.index >= 0)) throw badFrame();
-    this.publish({ ...this.state, files: result.items });
+    if (result?.sessionId !== sessionId || typeof result.truncated !== "boolean" || !Array.isArray(result.items)
+      || !result.items.every((item) => item && typeof item.name === "string"
+        && Number.isSafeInteger(item.seq) && item.seq >= 0 && Number.isSafeInteger(item.index) && item.index >= 0)) throw badFrame();
+    this.publish({ ...this.state, files: result.items, filesTruncated: result.truncated });
   }
 
   async previewText(target: DeliverableTarget): Promise<void> {
-    const { active, args, item, check, request } = this.fileRequest(target);
-    if (item.kind !== "text" || !item.previewable) throw denied();
-    const stat = await active.rpc.request("file/stat", args, request);
-    check();
-    if (stat?.kind !== "text" || !stat.previewable || stat.inWorkspace !== true || !stat.version) throw denied();
+    const { active, args, check, stat: getStat, request, settle } = this.fileRequest(target);
+    const stat = await getStat();
+    if (stat.kind !== "text") throw new PlatformBusinessRpcError("file/preview-unsupported");
+    if (stat.previewable !== true) throw new PlatformBusinessRpcError("file/preview-too-large");
     // A bounded, in-memory preview. Never persist host bytes or expose resource URLs to this panel.
     const length = 8192;
-    const read = await active.rpc.request("file/read", {
+    const read = await settle(active.rpc.request("file/read", {
       ...args, offset: 0, length, purpose: "preview", expectedVersion: stat.version,
-    }, request);
-    check();
-    if (read?.kind !== "text" || read.offset !== 0 || read.version !== stat.version
-      || !Number.isSafeInteger(read.length) || read.length < 0 || read.length > length
+    }, request));
+    if (read?.kind !== "text" || read.offset !== 0 || !Number.isSafeInteger(read.length) || read.length < 0 || read.length > length
       || typeof read.data !== "string" || read.data.length > Math.ceil(length / 3) * 4) throw badFrame();
+    if (read.version !== stat.version) throw new PlatformBusinessRpcError("file/conflict");
     const bytes = base64Decode(read.data);
     if (bytes.length !== read.length || base64Encode(bytes) !== read.data) throw badFrame();
-    this.publish({ ...this.state, preview: { name: item.name, text: fromUtf8(bytes) + (read.eof ? "" : "\n…") } });
+    check();
+    this.publish({ ...this.state, preview: { name: stat.name, text: fromUtf8(bytes) + (read.eof ? "" : "\n…") } });
   }
 
-  async readFile(target: DeliverableTarget, mode: "download" | "pdf" | "view"): Promise<void> {
-    const { active, args, check, request, signal } = this.fileRequest(target);
-    const stat = await active.rpc.request("file/stat", args, request);
-    check();
-    if (!stat || stat.inWorkspace !== true || typeof stat.name !== "string" || !stat.name || !stat.version
-      || stat.bytes === undefined || !Number.isSafeInteger(stat.bytes) || stat.bytes < 0 || stat.bytes > DEFAULT_LIMITS.fileMaxBytes) throw denied();
+  async readFile(target: DeliverableTarget, requestedMode: "download" | "pdf" | "view" | "preview" = "preview"): Promise<void> {
+    const { active, args, check, request, settle, stat: getStat, signal } = this.fileRequest(target);
+    const stat = await getStat();
+    if (stat.bytes === undefined) throw new PlatformBusinessRpcError("file/unavailable");
     const kind = previewMode(stat.name, stat.kind);
-    const viewMode = viewableDeliverableMode(stat.name, stat.kind);
+    const mode = requestedMode === "preview" ? deliverablePreviewAction(stat.name, stat.kind, this.state.caps) : requestedMode;
+    const storedMode = mode === "view" ? viewableDeliverableMode(stat.name, stat.kind) : mode;
     const derived = mode === "pdf" && kind === "office";
+    if (storedMode === null || (mode === "pdf" && kind !== "pdf" && (!derived || !this.state.caps.includes("file/preview")))) {
+      throw new PlatformBusinessRpcError("file/preview-unsupported");
+    }
+    if (mode !== "download" && !derived && stat.bytes > renderByteLimit(kind)) {
+      throw new PlatformBusinessRpcError("file/preview-too-large");
+    }
     const pdfArgs = { ...args, format: "pdf" as const, expectedSourceVersion: stat.version };
-    if (mode === "pdf" && kind !== "pdf" && (!derived || !this.state.caps.includes("file/preview"))) throw denied();
-    if (mode === "view" && (viewMode === null || stat.bytes > renderByteLimit(kind))) throw denied();
     const abort = () => {
       if (this.active !== active || !active.isCurrent() || active.retiredSessions.has(args.sessionId)) return;
       const operation = derived ? active.rpc.request("file/preview/abort", { ...args, format: "pdf" })
@@ -2226,36 +2260,34 @@ export class PlatformBusinessStore {
       let bytes: Uint8Array;
       let missingFonts: string[] | undefined;
       if (derived) {
-        const rendered = await active.rpc.request("file/preview/stat", pdfArgs, request);
-        check();
-        if (rendered?.sourceVersion !== stat.version || !rendered.version || !Array.isArray(rendered.missingFonts)
+        const rendered = await settle(active.rpc.request("file/preview/stat", pdfArgs, request));
+        if (!rendered || typeof rendered.sourceVersion !== "string" || typeof rendered.version !== "string" || !rendered.version
+          || !Number.isSafeInteger(rendered.bytes) || rendered.bytes < 0 || !Array.isArray(rendered.missingFonts)
           || !rendered.missingFonts.every((font) => typeof font === "string")) throw badFrame();
+        if (rendered.sourceVersion !== stat.version) throw new PlatformBusinessRpcError("file/conflict");
+        const maxBytes = renderByteLimit("pdf");
+        if (rendered.bytes > maxBytes) throw new PlatformBusinessRpcError("file/preview-too-large");
         bytes = await readPreviewBytes(async (offset, length) => {
-          check();
-          const value = await active.rpc.request("file/preview/read", { ...pdfArgs, expectedVersion: rendered.version, offset, length }, request);
-          check();
+          const value = await settle(active.rpc.request("file/preview/read", { ...pdfArgs, expectedVersion: rendered.version, offset, length }, request));
+          if (!value) throw badFrame();
+          if (value.sourceVersion !== stat.version || value.version !== rendered.version) throw new PlatformBusinessRpcError("file/conflict");
           return value;
-        }, { ...rendered, maxBytes: renderByteLimit("pdf"), chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal });
+        }, { ...rendered, maxBytes, chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal });
         missingFonts = rendered.missingFonts;
       } else {
-        if (mode === "pdf" && stat.bytes > renderByteLimit("pdf")) throw denied();
-        if (mode === "view" && stat.bytes > renderByteLimit(kind)) throw denied();
         bytes = new Uint8Array(stat.bytes);
         const result = await downloadDeliverable({ stat: async () => stat, read: async (window) => {
-          check();
-          const value = await active.rpc.request("file/read", window, request);
-          check();
-          if (value?.bytes !== stat.bytes || value.kind !== stat.kind || (value.offset + value.length === stat.bytes && !value.eof)) throw badFrame();
+          const value = await settle(active.rpc.request("file/read", window, request));
+          if (!value) throw badFrame();
+          if (value.version !== stat.version) throw new PlatformBusinessRpcError("file/conflict");
+          if (value.bytes !== stat.bytes || value.kind !== stat.kind || (value.offset + value.length === stat.bytes && !value.eof)) throw badFrame();
           return value;
         } }, { sessionId: args.sessionId, ...args.target }, {
           purpose: "download", expectedVersion: stat.version, chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal,
         }, async (chunk, offset) => { check(); bytes.set(chunk, offset); });
-        check();
         if (result.received !== stat.bytes) throw badFrame();
       }
       check();
-      const storedMode = mode === "view" ? viewMode : mode;
-      if (storedMode === null) throw denied();
       this.publish({
         ...this.state,
         fileBytes: {

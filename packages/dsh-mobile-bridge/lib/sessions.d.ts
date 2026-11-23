@@ -492,7 +492,7 @@ export declare class SessionService {
     }>;
     page(args: {
         sessionId: string;
-        throughSeq: number;
+        throughSeq?: number;
         beforeSeq?: number;
         maxMessages?: number;
         turnWindow?: unknown;

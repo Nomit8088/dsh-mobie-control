@@ -1,6 +1,6 @@
 # Cetus 设置、电脑管理与通知技术实现方案
 
-阶段 A 已落实到 App 源码，当前行为见[使用说明](usage.md)、[开发指南](development.md#设置账号与电脑管理)和[现状表](../shared/feature-matrix.md)。阶段 B、C 待实施，下文保留两阶段的拟议契约及第 6 节的独立缺陷记录。设计依据是已确认的 Android 设置预览，原方案源码基线为 `eb29da4`。本地交互预览位于 `tools/ui-preview/out/settings-preview.html`，目录由工具生成。
+阶段 A 已落实到 App 源码，当前行为见[使用说明](usage.md)、[开发指南](development.md#设置账号与电脑管理)和[现状表](../shared/feature-matrix.md)。阶段 B、C 待实施，下文保留两阶段的拟议契约和交付物修复的验收范围。设计依据是已确认的 Android 设置预览，原方案源码基线为 `eb29da4`。本地交互预览位于 `tools/ui-preview/out/settings-preview.html`，目录由工具生成。
 
 ## 1. 交付范围与实施顺序
 
@@ -10,7 +10,7 @@
 | B · 多电脑后台连接与在线提醒 | 逐台开启后台连接，系统前台服务汇总状态。已连接的电脑按当前能力和用户设置呈现本机通知 | App TypeScript、Android 原生；若旧事件无法区分实时与恢复，再补可选 Bridge / protocol 扩展 |
 | C · 独立推送 | 手机业务连接断开或 App 进程被系统回收时，已接入的设备仍可收到提醒，点击后进入获授权的会话 | App Android、Bridge、Gateway、共享 protocol、相应部署配置 |
 
-后续先验证 B 的多电脑后台连接，再独立验证 C 的推送链路。C 的手机型号、Google Play 服务可用性、推送凭据和部署覆盖范围可提前确定。交付文件无法打开是独立的 App / Bridge 缺陷，见第 6 节。
+后续先验证 B 的多电脑后台连接，再独立验证 C 的推送链路。C 的手机型号、Google Play 服务可用性、推送凭据和部署覆盖范围可提前确定。交付物修复与 B、C 分别验证，结果见第 6 节。
 
 ## 2. 阶段 A 现状与后续偏好
 
@@ -88,30 +88,8 @@
 - B 运行 App 类型检查、测试、原生 JVM/Gradle 检查与 APK 构建，再用至少两台 Bridge 和一台目标 Android 验证真实链路。C 增加 Gateway/Bridge 测试与端到端投递；改共享协议时先构建 protocol，再验证三个消费模块和兼容组合。原生 APK 构建流程见 [App 开发](development.md)，模块命令及产物要求见 [仓库约定](../../AGENTS.md)。
 - 实施后更新相应模块 `Unreleased`、[App 使用说明](usage.md)、[视觉规范](ui-style.md)、[功能现状](../shared/feature-matrix.md)及实际变更的协议、权限和运维说明，随后将此交接稿并入正式文档。构建、安装、发布和生产部署按各自任务验收。
 
-## 6. 会话交付物可见但无法打开
+## 6. 会话交付物读取修复
 
-### 6.1 复现与根因
+Bridge 从 DSH 观测到的日志末尾扫描交付声明，按最新路径去重并标记截断。App 的历史卡片直接按声明坐标请求 `file/stat`，随后按工作区授权、当前版本和读取限额进行预览或下载。公开 `session/history` 仍使用原有分页参数。[App 使用](usage.md#审批提问与交付文件) · [文件协议](../shared/protocol.md#511-交付物文件读取s16主机手机字节通道)
 
-故障发生在点击会话里的 `settings-implementation.md` 交付卡片时。App 打开「交付文件」底部面板，同时显示「没有交付文件」和「此交付物暂不可用」。这是主机 `present` 交付物，手机上传的附件使用另一条链路。[文件协议](../shared/protocol.md#511-交付物文件读取s16主机手机字节通道)
-
-1. 会话时间线从 `deliverables/presented` 事件生成卡片，保留真实的 `seq` 和原始文件数组下标 `index`。本次会话日志中该文件的声明是 `{seq: 2381, index: 0}`，源文件位于会话工作区。[交付物事件解析](../../apps/mobile/src/chat/parse.ts)
-2. App 的 `selectFile()` 要求该坐标先出现在 `file/list` 返回的缓存中，且 `inWorkspace` 为真、未标记 `absent`。首次点击会刷新列表，匹配不到就停止，`file/stat`、`file/read` 和 Markdown 查看器均未执行。[会话卡片打开逻辑](../../apps/mobile/src/screens/PlatformChatScreen.tsx) · [App 文件读取](../../apps/mobile/src/store/platform-business.ts)
-3. Bridge `FileService.list()` 对宿主调用 `page({ throughSeq: 0, ... })`。DSH `0.2.2-rc.4` 的 `throughSeq` 是包含式上界，省略才表示从当前日志末尾读取。`0` 只覆盖第 `0` 条事件，Bridge 因此得到 `items: []` 与 `truncated: false`。此处影响所有经这条列表路径发现的交付格式，`.md` 和同一会话的 `.html` 都受影响。现有 Bridge 测试替身将 `throughSeq` 当下界，反向的分页语义掩盖了这处错误。[Bridge 列表与按坐标读取](../../packages/dsh-mobile-bridge/src/files.ts) · [会话分页适配](../../packages/dsh-mobile-bridge/src/sessions.ts) · [现有文件测试](../../packages/dsh-mobile-bridge/test/files.test.mjs)
-
-已用当前会话的真实持久日志、已安装 DSH `0.2.2-rc.4` 的分页实现、现有 Bridge `SessionService` / `FileService` 及宿主本地文件服务离线回放。原查询返回 0 项；仅在试验适配器中省略列表扫描的 `throughSeq` 后，返回 `settings-implementation.md` 和 `settings-preview.html` 两项。现有 `file/stat` / `file/read` 按声明坐标可完整读出 Markdown，字节与源文件一致，`inWorkspace: true`、`kind: text`，App 已选择 `view` 模式。当前仓库的 Bridge 构建产物也包含相同的 `throughSeq: 0`。验证范围为源码和离线回放，手机 APK / 运行中的 Bridge 仍需实施后的端到端验收。[Bridge 构建产物](../../packages/dsh-mobile-bridge/lib/files.js) · [查看器格式选择](../../apps/mobile/src/preview/deliverable-view.ts)
-
-### 6.2 修复落点与交付顺序
-
-| 顺序 | 模块 | 实现要求 |
-| --- | --- | --- |
-| 1 · 恢复文件列表 | Bridge | 允许内部 `SessionService.page()` 省略 `throughSeq`，省略时也从宿主请求对象中移除该字段。`FileService.list()` 首次从宿主观测到的末尾读取，后续以当前返回最早记录的 `seq` 作排他 `beforeSeq`。保留页数和条数上限，校验游标持续前进，按实际未扫描完的范围准确标记 `truncated`。同一路径跨页面重声明时保留 `seq` 最大的条目，按最新优先使用列表条数预算。`file/stat` 的坐标精确查找继续固定 `throughSeq: target.seq` 和 `beforeSeq: target.seq + 1`，手机公开 `session/history` 保持原必填契约 |
-| 2 · 让卡片按坐标打开 | App | 点击历史卡片时，直接用当前会话的 `{seq, index}` 调用 Bridge `file/stat`。文件列表继续用于浏览，也可复用已经拿到的匹配元数据，最终读取以当前 `stat` 为准。把 `fileRequest()` 中依赖列表成员的判断改为当前会话、`file` 能力、可信坐标和 `stat` 的工作区、版本及限额校验。按 `stat.name` 和 `kind` 选用现有查看器；可下载但无法预览时提供保存入口。卡片无需因为旧声明去重、列表截断或旧 Bridge 返回空列表而失效 |
-| 3 · 显示实际失败阶段 | App | 文件列表保留 `truncated` 并区分「没有交付文件」和「仅列出部分交付文件」。按卡片打开时区分「源文件或声明不可用」「工作区范围未通过」「会话权限已失效」「断线」「文件版本变化」「超出预览上限」。列表的空结果与单个文件失败分别显示，保留适用的重试或下载入口。旧协议把若干 `stat` 错误压为 `absent` 时使用对应的通用提示 |
-
-第 1 项修好后，当前 App 可从修复后的列表恢复查看最近已列出的文件。第 2 项可独立适配当前已支持 `file/stat` 的 Bridge，解决旧列表或截断场景下的卡片点击。普通 Markdown 使用现有隔离查看器和原始分片读取能力，关联图片按协商到的 `file/resource` 能力加载。两端均保留当前会话 ACL、工作区政策、文件版本、分片限额、取消与连接代次检查，手机只传声明坐标，主机从持久事件查找路径。当前托管 App 仅直接读取 `inWorkspace === true` 的源文件。修复验证用工作区内的交付物。[现有安全边界](../shared/security.md) · [查看器动作选择](../../apps/mobile/src/preview/deliverable-view.ts)
-
-### 6.3 回归验收
-
-- Bridge 增加能复现此故障的回归。用宿主语义模拟 `seq <= throughSeq`、`seq < beforeSeq`、省略上界取观测末尾，至少用一条 `seq > 0` 的 `.md` 交付声明验证列表结果。覆盖空会话、跨页同路径重声明、页数截断、坐标精确查找。已有文件测试的分页替身改为相同语义，避免测试继续接受 `throughSeq: 0` 作为末尾哨兵。[Bridge 文件测试](../../packages/dsh-mobile-bridge/test/files.test.mjs)
-- App 回归用 `file/list` 空或截断、目标声明仍能 `file/stat` 的同一会话，点击卡片后应读取完整 `.md`，进入 `markdown` 模式。另覆盖坐标不存在、目录越界或工作区未知、源文件移动、版本变化、撤权及切换会话时迟到的读回执。读取失败应能看到具体原因。[App 文件读取测试](../../apps/mobile/test/platform-business-store.test.mjs)
-- Bridge 修复后构建并核对跟踪的 `lib`，运行 Bridge 与 App 类型检查和测试。真机上用同一会话先打开原有 `.md` 卡片，再从文件列表打开 `.html`，核对完整正文、原文件保存及旧版桥接组合。记录实际加载的 Bridge 产物和 APK 版本。按实际变更更新两模块的 `Unreleased`、[App 使用说明](usage.md)及[现状表](../shared/feature-matrix.md)。
+Bridge 已在 DSH `0.2.2-rc.4` 分页语义下通过本地构建、类型检查与回归。App 定向回归覆盖空列表与截断列表、精确坐标、文件版本变化、失权和迟到结果。最终 APK 验收须用实际加载的 Bridge 分别打开同一会话内的 Markdown 卡片和文件列表中的 HTML，核对完整正文、保存原文件及旧 Bridge 兼容。[Bridge 文件回归](../../packages/dsh-mobile-bridge/test/files.test.mjs) · [App 文件回归](../../apps/mobile/test/platform-business-store.test.mjs)

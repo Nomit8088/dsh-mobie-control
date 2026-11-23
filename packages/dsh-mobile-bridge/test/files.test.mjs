@@ -8,6 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { FileService } from "../src/files.ts";
+import { SessionService } from "../src/sessions.ts";
 
 const WORKSPACE = "D:\\ws";
 const OUTSIDE = "C:\\Users\\nomit\\.ssh";
@@ -44,22 +45,41 @@ function fakeFs(files) {
   };
 }
 
-/** Minimal SessionService: pages exactly the requested seq, lists cwd. */
-function fakeSessions(events, cwd = WORKSPACE) {
-  return {
+/** The host reads up to the inclusive cut, excluding beforeSeq, and returns a chronological page. */
+function fakeSessions(events, pageRequests) {
+  return new SessionService({
     page: async (args) => {
-      const records = events
-        .filter((event) => event.seq >= args.throughSeq && event.seq < (args.beforeSeq ?? Number.MAX_SAFE_INTEGER))
-        .map((event) => ({ type: "event", event }));
-      // fitPageToBudget keeps oldest-first order; the service re-sorts nothing.
-      return { records, hasMore: false };
+      pageRequests?.push(args);
+      const cursor = args.throughSeq ?? events.at(-1)?.seq ?? -1;
+      assert.ok(cursor <= (events.at(-1)?.seq ?? -1), "the host rejects a cut beyond the observed end");
+      const eligible = events.filter((event) => event.seq <= cursor && event.seq < (args.beforeSeq ?? Infinity));
+      let start = 0;
+      let messages = 0;
+      for (let index = eligible.length - 1; index >= 0; index -= 1) {
+        const event = eligible[index];
+        if ((event.type === "assistant/message" || event.type === "user/message") && event.surfaceOp === "append") {
+          messages += 1;
+          if (messages >= (args.maxMessages ?? 50)) {
+            start = index;
+            break;
+          }
+        }
+      }
+      const records = eligible.slice(start).map((event) => ({ type: "event", event }));
+      return { records, hasMore: start > 0 };
     },
-    list: async () => ({ items: [{ sessionId: "s_1", cwd }] }),
-  };
+    list: async () => ({ items: [{ sessionId: "s_1", cwd: WORKSPACE }] }),
+  });
 }
 
 function presentedEvent(seq, files, turn = 2) {
   return { type: "deliverables/presented", seq, time: 1, data: { turn, callId: "call_x", files } };
+}
+
+function messageEvents(fromSeq, count) {
+  return Array.from({ length: count }, (_, index) => ({
+    type: "assistant/message", seq: fromSeq + index, time: 1, data: {}, surfaceOp: "append",
+  }));
 }
 
 const TEXT_BYTES = new TextEncoder().encode("# hello\ndeliverable body\n");
@@ -67,7 +87,7 @@ const TEXT_BYTES = new TextEncoder().encode("# hello\ndeliverable body\n");
 function makeService(files, events, options = {}) {
   return new FileService({
     fs: fakeFs(files),
-    sessions: fakeSessions(events),
+    sessions: fakeSessions(events, options.pageRequests),
     limits: {
       chunkBytes: 8,
       maxBytes: 1024,
@@ -81,12 +101,24 @@ function makeService(files, events, options = {}) {
 
 const SCOPE = { deviceId: "d1", bindingId: "b1" };
 
-test("stat resolves coordinates to the declared file with inWorkspace", async () => {
+test("stat uses the exact history cut and original file index", async () => {
+  const pageRequests = [];
   const service = makeService(
     new Map([["D:\\ws\\docs\\report.md", { version: "v1", bytes: TEXT_BYTES }]]),
-    [presentedEvent(9, [{ path: "docs/report.md", description: "报告" }])],
+    [
+      presentedEvent(0, [{ path: "docs/report.md" }]),
+      presentedEvent(9, [null, { path: "docs/report.md", description: "报告" }]),
+      presentedEvent(10, [{ path: "later.md" }]),
+    ],
+    { pageRequests },
   );
-  const value = await service.stat(SCOPE, { sessionId: "s_1", target: { seq: 9, index: 0 } });
+  const value = await service.stat(SCOPE, { sessionId: "s_1", target: { seq: 9, index: 1 } });
+  const original = await service.stat(SCOPE, { sessionId: "s_1", target: { seq: 0, index: 0 } });
+  assert.deepEqual(original, value);
+  assert.deepEqual(pageRequests, [
+    { address: { kind: "session", sessionId: "s_1" }, throughSeq: 9, beforeSeq: 10, maxMessages: 1 },
+    { address: { kind: "session", sessionId: "s_1" }, throughSeq: 0, beforeSeq: 1, maxMessages: 1 },
+  ]);
   assert.equal(value.name, "report.md");
   assert.equal(value.kind, "text");
   assert.equal(value.previewable, true);
@@ -113,9 +145,10 @@ test("stat reports out-of-workspace declarations instead of hiding them", async 
 test("coordinates are the only address: wrong seq/index is not-found", async () => {
   const service = makeService(
     new Map([["D:\\ws\\a.md", { version: "v1", bytes: TEXT_BYTES }]]),
-    [presentedEvent(9, [{ path: "a.md" }])],
+    [presentedEvent(9, [{ path: "a.md" }]), ...messageEvents(11, 1)],
   );
-  await assert.rejects(() => service.stat(SCOPE, { sessionId: "s_1", target: { seq: 8, index: 0 } }), (error) => error.code === "file/not-found");
+  await assert.rejects(() => service.stat(SCOPE, { sessionId: "s_1", target: { seq: 10, index: 0 } }), (error) => error.code === "file/not-found");
+  await assert.rejects(() => service.stat(SCOPE, { sessionId: "s_1", target: { seq: 11, index: 0 } }), (error) => error.code === "file/not-found");
   await assert.rejects(() => service.stat(SCOPE, { sessionId: "s_1", target: { seq: 9, index: 3 } }), (error) => error.code === "file/not-found");
 });
 
@@ -199,25 +232,64 @@ test("empty connection scope is refused", async () => {
   );
 });
 
-test("file/list folds declarations and keeps the newest per path", async () => {
+test("file/list starts at the observed end and deduplicates paths across exclusive pages", async () => {
+  const pageRequests = [];
   const events = [
     presentedEvent(1, [{ path: "docs/a.md", description: "旧版" }]),
-    presentedEvent(2, [{ path: "docs/b.md" }]),
-    presentedEvent(3, [{ path: "docs/a.md", description: "新版" }]),
-    { type: "assistant/message", seq: 4, time: 1, data: {} },
+    presentedEvent(2, [{ path: "docs/b.html" }]),
+    ...messageEvents(3, 200),
+    presentedEvent(203, [null, { path: "docs/a.md", description: "新版" }]),
   ];
   const files = new Map([
     ["D:\\ws\\docs\\a.md", { version: "v1", bytes: TEXT_BYTES }],
-    ["D:\\ws\\docs\\b.md", { version: "v1", bytes: TEXT_BYTES }],
+    ["D:\\ws\\docs\\b.html", { version: "v1", bytes: TEXT_BYTES }],
   ]);
-  const service = makeService(files, events);
-  const value = await service.list(SCOPE, { sessionId: "s_1" });
-  assert.equal(value.items.length, 2);
-  const a = value.items.find((item) => item.name === "a.md");
-  assert.equal(a.seq, 3); // newest declaration wins
-  assert.equal(a.description, "新版");
-  assert.equal(a.inWorkspace, true);
-  assert.equal(a.kind, "text");
+  const service = makeService(files, events, { pageRequests });
+  const value = await service.list(SCOPE, { sessionId: "s_1", maxItems: 2 });
+  assert.deepEqual(pageRequests.slice(0, 2), [
+    { address: { kind: "session", sessionId: "s_1" }, maxMessages: 200 },
+    { address: { kind: "session", sessionId: "s_1" }, beforeSeq: 3, maxMessages: 200 },
+  ]);
+  assert.deepEqual(value.items.map(({ name, seq, index }) => ({ name, seq, index })), [
+    { name: "a.md", seq: 203, index: 1 },
+    { name: "b.html", seq: 2, index: 0 },
+  ]);
+  const [markdown] = value.items;
+  assert.equal(markdown.description, "新版");
+  assert.equal(markdown.inWorkspace, true);
+  assert.equal(markdown.kind, "text");
+  assert.equal(value.truncated, false);
+});
+
+test("file/list spends the item budget on the newest unique paths", async () => {
+  const service = makeService(new Map(), [
+    presentedEvent(1, [{ path: "older.md" }, { path: "another.md" }]),
+    presentedEvent(2, [{ path: "latest.md" }, { path: "latest.md" }]),
+  ]);
+  const value = await service.list(SCOPE, { sessionId: "s_1", maxItems: 2 });
+  assert.deepEqual(value.items.map(({ name, seq }) => ({ name, seq })), [
+    { name: "latest.md", seq: 2 },
+    { name: "older.md", seq: 1 },
+  ]);
+  assert.equal(value.truncated, true);
+});
+
+test("file/list scans past an exactly full page before treating repeats as complete", async () => {
+  const service = makeService(new Map(), [
+    presentedEvent(0, [{ path: "a.md" }]),
+    ...messageEvents(1, 200),
+    presentedEvent(201, [{ path: "a.md" }]),
+  ]);
+  const value = await service.list(SCOPE, { sessionId: "s_1", maxItems: 1 });
+  assert.deepEqual(value.items.map(({ seq }) => seq), [201]);
+  assert.equal(value.truncated, false);
+});
+
+test("file/list of an empty session is complete", async () => {
+  const service = makeService(new Map(), []);
+  assert.deepEqual(await service.list(SCOPE, { sessionId: "s_1" }), {
+    sessionId: "s_1", workspaceRoot: WORKSPACE, items: [], truncated: false,
+  });
 });
 
 test("file/list keeps absent files visible with absent:true", async () => {
@@ -282,32 +354,36 @@ test("abort cancels only the matching in-flight coordinates", async () => {
   release();
 });
 
-test("file/list reports truncated when the page budget runs out with hasMore", async () => {
-  // The durable log still holds older records, but MAX_LIST_PAGES is spent:
-  // reporting truncated=false here would read as a complete list.
-  const filler = { type: "assistant/message", seq: 5, time: 1, data: {} };
-  let pages = 0;
-  const service = new FileService({
-    fs: fakeFs(new Map()),
-    sessions: {
-      page: async () => {
-        pages += 1;
-        return { records: [{ type: "event", event: filler }], hasMore: true };
-      },
-      list: async () => ({ items: [{ sessionId: "s_1", cwd: WORKSPACE }] }),
-    },
-    limits: { chunkBytes: 8, maxBytes: 1024, previewMaxBytes: 64, maxInFlight: 2, listMaxItems: 8 },
-  });
-  const value = await service.list(SCOPE, { sessionId: "s_1" });
-  assert.equal(value.items.length, 0);
-  assert.equal(pages, 10, "stops at the page budget");
-  assert.equal(value.truncated, true);
+test("file/list reports whether history remains at the page limit", async () => {
+  for (const [messageCount, truncated] of [[2000, false], [2001, true]]) {
+    const pageRequests = [];
+    const service = makeService(new Map(), messageEvents(0, messageCount), { pageRequests });
+    const value = await service.list(SCOPE, { sessionId: "s_1" });
+    assert.equal(value.items.length, 0);
+    assert.equal(pageRequests.length, 10);
+    assert.equal(value.truncated, truncated);
+  }
 });
 
-test("file/list is not truncated when the log is exhausted", async () => {
-  const service = makeService(new Map(), [presentedEvent(2, [{ path: "a.md" }])]);
-  const value = await service.list(SCOPE, { sessionId: "s_1" });
-  assert.equal(value.truncated, false);
+test("file/list stops and reports partial history if the cursor cannot advance", async () => {
+  const record = { type: "event", event: messageEvents(5, 1)[0] };
+  for (const [pages, expectedCalls] of [[[record], 2], [[], 1]]) {
+    const pageRequests = [];
+    const service = new FileService({
+      fs: fakeFs(new Map()),
+      sessions: new SessionService({
+        page: async (request) => {
+          pageRequests.push(request);
+          return { records: pages, hasMore: true };
+        },
+        list: async () => ({ items: [{ sessionId: "s_1", cwd: WORKSPACE }] }),
+      }),
+    });
+    const value = await service.list(SCOPE, { sessionId: "s_1" });
+    assert.equal(pageRequests.length, expectedCalls);
+    assert.deepEqual(value.items, []);
+    assert.equal(value.truncated, true);
+  }
 });
 
 test("releaseConnection rejects queued reads instead of parking them forever", async () => {

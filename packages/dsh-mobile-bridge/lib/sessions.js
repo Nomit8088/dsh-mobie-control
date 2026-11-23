@@ -1065,8 +1065,9 @@ export class SessionService {
         try {
             const request = {
                 address: { kind: "session", sessionId: args.sessionId },
-                throughSeq: args.throughSeq,
             };
+            if (args.throughSeq !== undefined)
+                request.throughSeq = args.throughSeq;
             if (args.beforeSeq !== undefined)
                 request.beforeSeq = args.beforeSeq;
             if (args.maxMessages !== undefined)

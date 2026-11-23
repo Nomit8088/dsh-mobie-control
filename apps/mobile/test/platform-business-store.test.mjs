@@ -639,7 +639,7 @@ test("recipient revoke gates live and replay notifications, pending, and late fi
       case "session/access/get": return ok({ sessionId: args.sessionId, ownerAccountId: owner, sharedWith: [f.accountId], accessRevision: 3, canManageSharing: false });
       case "pending/list": return holdPending ? new Promise((resolve) => { releasePending = resolve; }) : ok({ items: [pending("S"), pending("T")] });
       case "notification/subscribe": return ok({ events: [event("S", 1), event("T", 2)] });
-      case "file/list": return ok({ sessionId: args.sessionId, items: [file] });
+      case "file/list": return ok({ sessionId: args.sessionId, items: [file], truncated: true });
       case "file/stat": return ok({ ...file, version: "v1" });
       case "file/read": return new Promise((resolve) => { releaseRead = resolve; startRead(); });
     }
@@ -668,6 +668,7 @@ test("recipient revoke gates live and replay notifications, pending, and late fi
   assert.equal(store.getSnapshot().active, active);
   assert.equal(store.getSnapshot().accessLost, true);
   for (const key of ["sessionId", "access", "history", "files", "preview"]) assert.equal(store.getSnapshot()[key], null);
+  assert.equal(store.getSnapshot().filesTruncated, false);
   assert.deepEqual(store.getSnapshot().sessions.map(({ sessionId }) => sessionId), ["T"]);
   assert.deepEqual(store.getSnapshot().pending.map(({ sessionId }) => sessionId), ["T"]);
   assert.deepEqual(retired, [[f.accountId, active.connectionGeneration, "S"]]);
@@ -844,7 +845,7 @@ test("ordinary session follow and full file/PDF reads keep exact session and ver
       case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
       case "session/subscribe": return ok({ subId: `sub-${args.sessionId}`, snapshot: { ...HISTORY, cursor: 1, projections: {} } });
       case "session/unsubscribe": return ok({});
-      case "file/list": return ok({ sessionId: args.sessionId, items: files });
+      case "file/list": return ok({ sessionId: args.sessionId, items: files, truncated: false });
       case "file/stat": return ok({ ...files[args.target.index], version: "source-v1", bytes: 6 });
       case "file/read": return ok({ kind: "binary", offset: args.offset, length: 3, bytes: 6,
         data: args.offset === 0 ? "YWJj" : "ZGVm", version: "source-v1", eof: args.offset === 3 });
@@ -886,16 +887,17 @@ test("ordinary session follow and full file/PDF reads keep exact session and ver
 });
 
 
-test("session deliverable view reads original bytes and pinned relative resources", async (t) => {
+test("historical deliverable opens by stat with no list, an empty list, or a truncated list", async (t) => {
   const f = fixture({ shared: true });
   const note = { name: "notes.md", kind: "text", inWorkspace: true, seq: 4, index: 0 };
   const image = { name: "shot.png", kind: "binary", inWorkspace: true, seq: 4, index: 1 };
   const archive = { name: "bundle.zip", kind: "binary", inWorkspace: true, seq: 4, index: 2 };
   const huge = { name: "huge.md", kind: "text", inWorkspace: true, seq: 4, index: 3 };
   const files = [note, image, archive, huge];
-  const markdown = Buffer.from("# Hi\n");
+  const markdown = Buffer.from("# Hi\n".repeat(60_000));
   const png = Buffer.from("png!");
   const requests = [];
+  let listing = { items: [], truncated: false };
   const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
     requests.push({ method, args });
     const item = files.find((file) => file.index === args.target?.index) ?? note;
@@ -905,7 +907,7 @@ test("session deliverable view reads original bytes and pinned relative resource
       case "session/list": return ok({ items: [{ sessionId: "S" }] });
       case "session/subscribe": return ok({ subId: "sub-S", snapshot: { ...HISTORY, cursor: 1, projections: {} } });
       case "session/unsubscribe": return ok({});
-      case "file/list": return ok({ sessionId: args.sessionId, items: files });
+      case "file/list": return ok({ sessionId: args.sessionId, ...listing });
       case "file/stat": return ok({ ...item, version: "source-v1", bytes: item.name === "huge.md" ? 9 * 1024 * 1024 : body.length });
       case "file/read": {
         const slice = body.subarray(args.offset, args.offset + args.length);
@@ -919,13 +921,29 @@ test("session deliverable view reads original bytes and pinned relative resource
     }
   } });
   await store.openHistory("S");
-  await store.loadFiles();
-  await store.readFile(note, "view");
-  const viewed = store.getSnapshot().fileBytes;
-  assert.equal(viewed.mode, "markdown");
-  assert.equal(Buffer.from(viewed.bytes).toString(), "# Hi\n");
-  assert.equal(viewed.sourceVersion, "source-v1");
-  assert.deepEqual(viewed.target, { seq: 4, index: 0 });
+  for (const list of [null, { items: [], truncated: false }, { items: [{ ...note, seq: 19 }], truncated: true }, { items: [], truncated: true }]) {
+    if (list !== null) {
+      listing = list;
+      await store.loadFiles();
+      assert.deepEqual(store.getSnapshot().files, list.items);
+      assert.equal(store.getSnapshot().filesTruncated, list.truncated);
+    }
+    const before = requests.length;
+    await store.readFile(note);
+    assert.deepEqual(requests[before], { method: "file/stat", args: { sessionId: "S", target: { seq: 4, index: 0 } } });
+    const windows = requests.slice(before + 1);
+    assert.equal(windows.length, 2);
+    for (const [index, { method, args }] of windows.entries()) {
+      assert.equal(method, "file/read");
+      assert.deepEqual(args, { sessionId: "S", target: { seq: 4, index: 0 }, offset: index * 256 * 1024,
+        length: 256 * 1024, purpose: "download", expectedVersion: "source-v1" });
+    }
+    const viewed = store.getSnapshot().fileBytes;
+    assert.equal(viewed.mode, "markdown");
+    assert.deepEqual(Buffer.from(viewed.bytes), markdown);
+    assert.equal(viewed.sourceVersion, "source-v1");
+    assert.deepEqual(viewed.target, { seq: 4, index: 0 });
+  }
   const loaded = await store.readPreviewResources(["images/a b.png"]);
   assert.equal(loaded["images/a b.png"].mime, "image/png");
   assert.equal(Buffer.from(loaded["images/a b.png"].base64, "base64").toString(), "png!");
@@ -933,12 +951,96 @@ test("session deliverable view reads original bytes and pinned relative resource
   assert.equal(requests.find((entry) => entry.method === "file/resource/stat").args.expectedSourceVersion, "source-v1");
   await assert.rejects(store.readPreviewResources(["../secret.png"]), { code: "permission/denied" });
   const readsBefore = requests.filter((entry) => entry.method === "file/read").length;
-  await assert.rejects(store.readFile(archive, "view"), { code: "permission/denied" });
-  await assert.rejects(store.readFile(huge, "view"), { code: "permission/denied" });
+  await assert.rejects(store.readFile(archive), { code: "file/preview-unsupported" });
+  await assert.rejects(store.readFile(huge), { code: "file/preview-too-large" });
   assert.equal(requests.filter((entry) => entry.method === "file/read").length, readsBefore);
-  await store.readFile(image, "view");
+  await store.readFile(archive, "download");
+  assert.equal(store.getSnapshot().fileBytes.mode, "download");
+  assert.deepEqual(Buffer.from(store.getSnapshot().fileBytes.bytes), markdown);
+  await store.readFile(image);
   assert.equal(store.getSnapshot().fileBytes.mode, "image");
   assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "png!");
+});
+
+test("historical deliverable fails closed on unavailable sources, workspace, versions, and session authority", async (t) => {
+  const f = fixture({ shared: true });
+  const target = { seq: 12, index: 0 };
+  const available = { name: "note.md", kind: "text", inWorkspace: true, bytes: 6, version: "v1" };
+  let stat = ok(available);
+  let readResult = () => error("file/not-found");
+  let stats = 0;
+  let reads = 0;
+  const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/history", "file"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
+      case "session/history": return ok(HISTORY);
+      case "file/stat": stats++; return stat;
+      case "file/read": reads++; return readResult(args);
+    }
+  } });
+  await store.openHistory("S");
+  for (const invalid of [{ seq: -1, index: 0 }, { seq: 1, index: 0.5 }, { seq: Number.MAX_SAFE_INTEGER + 1, index: 0 }]) {
+    await assert.rejects(store.readFile(invalid), { code: "request/invalid" });
+  }
+  assert.equal(stats, 0);
+  for (const [reply, code] of [
+    [error("file/not-found"), "file/not-found"],
+    [ok({ absent: true }), "file/not-found"],
+    [error("file/not-regular-file"), "file/not-regular-file"],
+    [ok({ ...available, inWorkspace: false }), "file/workspace-unverified"],
+    [ok({ name: "note.md", kind: "text", bytes: 6, version: "v1" }), "file/workspace-unverified"],
+    [ok({ name: "note.md", kind: "text", inWorkspace: true, bytes: 6 }), "file/unavailable"],
+    [ok({ ...available, bytes: 65 * 1024 * 1024 }), "file/too-large"],
+  ]) {
+    stat = reply;
+    await assert.rejects(store.readFile(target), { code });
+    assert.equal(store.getSnapshot().fileBytes, null);
+  }
+  assert.equal(reads, 0);
+  stat = ok(available);
+  await assert.rejects(store.readFile(target), { code: "file/not-found" }, "source moved after stat");
+  readResult = ({ offset }) => ok({ offset, length: 3, bytes: 6, data: "YWJj", kind: "text",
+    version: offset === 0 ? "v1" : "v2", eof: offset === 3 });
+  await assert.rejects(store.readFile(target), { code: "file/conflict" });
+  assert.equal(reads, 3);
+  assert.equal(store.getSnapshot().fileBytes, null);
+  stat = error("resource/not-found");
+  await assert.rejects(store.readFile(target), { code: "resource/not-found" });
+  assert.equal(store.getSnapshot().accessLost, true);
+  assert.deepEqual(store.getSnapshot().sessions, [{ sessionId: "T" }]);
+});
+
+test("historical deliverable discards late windows after sheet close, session switch, and disconnect", async (t) => {
+  const f = fixture({ shared: true });
+  const target = { seq: 12, index: 0 };
+  let start;
+  const { store } = await connectShared(t, f, { rpc: ({ method }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/history", "file"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
+      case "session/history": return ok(HISTORY);
+      case "file/stat": return ok({ name: "note.md", kind: "text", inWorkspace: true, bytes: 3, version: "v1" });
+      case "file/read": return new Promise((resolve) => start(resolve));
+      case "file/read/abort": return ok({});
+    }
+  } });
+  await store.openHistory("S");
+  for (const [retire, expectedCode, sessionId] of [
+    [() => store.closeFile(), "resource/not-found", "S"],
+    [() => store.openHistory("T"), "resource/not-found", "T"],
+    [() => store.disconnect(), "authority/unavailable", null],
+  ]) {
+    const reading = new Promise((resolve) => { start = resolve; });
+    const failed = assert.rejects(store.readFile(target), { code: expectedCode });
+    const release = await reading;
+    await retire();
+    release(ok({ offset: 0, length: 3, bytes: 3, data: "YWJj", kind: "text", version: "v1", eof: true }));
+    await failed;
+    assert.equal(store.getSnapshot().sessionId, sessionId);
+    assert.equal(store.getSnapshot().fileBytes, null);
+    assert.equal(store.getSnapshot().accessLost, false);
+  }
 });
 
 test("platform dial failures preserve only allowlisted native codes", async () => {

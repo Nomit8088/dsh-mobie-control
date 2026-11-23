@@ -1244,12 +1244,12 @@ export class SessionService {
     }
   }
 
-  async page(args: { sessionId: string; throughSeq: number; beforeSeq?: number; maxMessages?: number; turnWindow?: unknown }): Promise<{ records: SessionRecord[]; hasMore: boolean }> {
+  async page(args: { sessionId: string; throughSeq?: number; beforeSeq?: number; maxMessages?: number; turnWindow?: unknown }): Promise<{ records: SessionRecord[]; hasMore: boolean }> {
     try {
       const request: Record<string, unknown> = {
         address: { kind: "session", sessionId: args.sessionId },
-        throughSeq: args.throughSeq,
       };
+      if (args.throughSeq !== undefined) request.throughSeq = args.throughSeq;
       if (args.beforeSeq !== undefined) request.beforeSeq = args.beforeSeq;
       if (args.maxMessages !== undefined) request.maxMessages = args.maxMessages;
       if (args.turnWindow !== undefined) request.turnWindow = args.turnWindow;

@@ -1,4 +1,4 @@
-import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, type HostCommandSummary, type HostSkillSummary, type ModelSelection, type QuestionItem } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ModelSelection, type QuestionItem } from "@dsh-mobile/protocol";
 import { Directory } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AppState, FlatList, Keyboard, Pressable, Share, StatusBar, Text, TextInput, View } from "react-native";
@@ -49,6 +49,8 @@ type BasicSheet = "session" | "more" | "activity" | "plugins" | "queue" | "acces
 type Sheet = BasicSheet | "commands" | "model";
 type ModelView = Awaited<ReturnType<PlatformBusinessStore["loadSessionModel"]>>;
 type LoadState = { loading?: boolean; error?: string };
+type FileSelection = DeliverableTarget & { mode: "preview" | "download"; fromList: boolean };
+type FileFailure = { message: string; retry?: boolean; download?: boolean };
 
 const sheetTitles: Record<BasicSheet, string> = {
   session: "会话详情", more: "更多操作", activity: "目标与活动", plugins: "插件交互", queue: "发送队列",
@@ -80,6 +82,31 @@ function failureLabel(error: unknown, fallback: string): string {
     case "operation/unknown":
     case "transport/request-timeout": return "未能确认操作结果。请先刷新并核对，避免重复提交";
     default: return fallback;
+  }
+}
+
+function fileFailure(error: unknown, fallback: string): FileFailure {
+  switch (error instanceof PlatformBusinessRpcError ? error.code : null) {
+    case "file/not-found":
+    case "file/absent":
+    case "file/not-regular-file": return { message: "源文件或交付声明不可用", retry: true };
+    case "file/workspace-unverified": return { message: "无法确认源文件位于此会话的工作区内" };
+    case "resource/not-found":
+    case "session/not-found":
+    case "permission/denied":
+    case "auth/role-forbidden": return { message: "此会话的访问权限已失效" };
+    case "authority/unavailable": return { message: "电脑连接或授权服务暂不可用", retry: true };
+    case "transport/request-timeout": return { message: "读取超时，请检查电脑连接后重试", retry: true };
+    case "file/conflict": return { message: "文件版本已变化，请重新读取", retry: true };
+    case "file/preview-too-large": return { message: "文件超出预览大小上限", download: true };
+    case "file/too-large": return { message: "文件超出读取上限" };
+    case "file/preview-unsupported":
+    case "file/binary-unsupported": return { message: "此文件无法预览", download: true };
+    case "file/preview-failed": return { message: "电脑未能生成 PDF 预览", retry: true, download: true };
+    case "file/preview-busy": return { message: "电脑的文件预览服务繁忙", retry: true, download: true };
+    case "file/unavailable": return { message: "暂时无法读取源文件", retry: true };
+    case "protocol/unsupported-capability": return { message: "此电脑未提供交付文件读取" };
+    default: return { message: fallback, retry: true };
   }
 }
 
@@ -138,6 +165,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [refreshing, setRefreshing] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sheet, setSheet] = useState<Sheet | null>(null);
+  const fileAttempt = useRef<FileSelection | null>(null);
+  const [fileStatus, setFileStatus] = useState<{ selection: FileSelection; error?: FileFailure } | null>(null);
   const [modelView, setModelView] = useState<ModelView | null>(null);
   const [modelRead, setModelRead] = useState<LoadState>({});
   const modelReadVersion = useRef(0);
@@ -428,7 +457,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   };
   const closeSheet = () => {
     Keyboard.dismiss();
-    if (sheet === "preview" || sheet === "files") business.closeFile();
+    if (sheet === "preview" || sheet === "files") {
+      fileAttempt.current = null;
+      setFileStatus(null);
+      business.closeFile();
+    }
     setSheet(null);
   };
   const refresh = () => run(async () => {
@@ -515,19 +548,23 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     await Share.share({ message: preview.markdown });
   }, "暂时无法导出会话");
 
-  const selectFile = (seq: number, index: number) => run(async () => {
-    if (!business.getSnapshot().files?.some((item) => item.seq === seq && item.index === index && item.inWorkspace && !item.absent)) {
-      await business.loadFiles();
+  const refreshFiles = () => run(async () => {
+    try { await business.loadFiles(); }
+    catch (error) { return fileFailure(error, "无法读取交付文件列表").message; }
+  });
+  const openFile = (selection: FileSelection) => run(async () => {
+    fileAttempt.current = selection;
+    setFileStatus({ selection });
+    openSheet("preview");
+    const { seq, index, mode } = selection;
+    try { await business.readFile({ seq, index }, mode); }
+    catch (error) {
+      if (current() && fileAttempt.current === selection) {
+        setFileStatus({ selection, error: fileFailure(error, mode === "download" ? "无法下载此文件" : "无法预览此文件") });
+      }
     }
-    if (!current()) return;
-    const file = business.getSnapshot().files?.find((item) => item.seq === seq && item.index === index && item.inWorkspace && !item.absent);
-    if (!file) { setSheet("files"); return "此交付物暂不可用"; }
-    const action = deliverablePreviewAction(file.name, file.kind, business.getSnapshot().caps);
-    setSheet("files");
-    if (!action) return;
-    await business.readFile({ seq, index }, action);
-    if (current()) setSheet("preview");
-  }, "暂时无法读取此交付物");
+  });
+  const selectFile = (seq: number, index: number) => openFile({ seq, index, mode: "preview", fromList: false });
 
   const showNotice = (value: string, warning = false) => value.length > 0 && <Text accessibilityLiveRegion="polite"
     style={text(metrics.font.tiny, { color: warning ? colors.warn : colors.textSecondary })}>{value}</Text>;
@@ -554,7 +591,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
         {state.caps.includes("file") && <SheetRow title="交付文件" trailing={<ChevronRightIcon color={colors.textSecondary} />} onPress={() => {
           openSheet("files");
-          if (business.getSnapshot().files === null) run(() => business.loadFiles(), "无法读取交付文件");
+          if (business.getSnapshot().files === null) refreshFiles();
         }} />}
         {(state.caps.includes("session/goal/get") || state.caps.includes("session/activity")) && menu("目标与活动", "activity")}
         {queue && menu("发送队列", "queue", queueStripSummary(queue, 0, { online: true, supported: true }))}
@@ -704,30 +741,31 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       break;
     case "files":
       sheetBody = <>
-        {button(state.files === null ? "查看会话交付文件" : "刷新交付文件", () => run(async () => { await business.loadFiles(); }, "无法读取交付文件"))}
-        {state.files?.length === 0 && <Text style={muted}>没有交付文件</Text>}
+        {button(state.files === null ? "查看会话交付文件" : "刷新交付文件", refreshFiles)}
+        {state.filesTruncated && <Text style={muted}>仅列出部分交付文件</Text>}
+        {state.files?.length === 0 && !state.filesTruncated && <Text style={muted}>没有交付文件</Text>}
         {state.files?.map(({ seq, index, name, inWorkspace, kind, absent }) => {
           const action = deliverablePreviewAction(name, kind, state.caps);
           const office = previewMode(name, kind) === "office";
           return <View key={`${seq}:${index}`} style={{ gap: metrics.space.xs }}>
             <Text selectable style={muted}>{name}</Text>
-            {inWorkspace && !absent && <>
-              {action && button(`${office ? "PDF 预览" : "预览"} ${name}`, () => run(async () => {
-                await business.readFile({ seq, index }, action);
-                if (current()) setSheet("preview");
-              }, "无法预览此文件"))}
-              {button(`下载 ${name}`, () => run(async () => {
-                await business.readFile({ seq, index }, "download");
-                if (current()) setSheet("preview");
-                return "完整文件已下载，可以保存到手机";
-              }, "无法下载此文件"))}
-            </>}
+            {inWorkspace === true && absent !== true ? <>
+              {action && button(`${office ? "PDF 预览" : "预览"} ${name}`,
+                () => openFile({ seq, index, mode: "preview", fromList: true }))}
+              {button(`下载 ${name}`, () => openFile({ seq, index, mode: "download", fromList: true }))}
+            </> : <Text style={muted}>{absent === true ? "源文件暂不可用" : "无法确认源文件位于此会话的工作区内"}</Text>}
           </View>;
         })}
       </>;
       break;
     case "preview":
       sheetBody = <>
+        {fileStatus?.error && <>
+          {showNotice(fileStatus.error.message, true)}
+          {fileStatus.error.retry && button("重新读取", () => openFile(fileStatus.selection))}
+          {fileStatus.error.download && fileStatus.selection.mode === "preview" &&
+            button("下载原文件", () => openFile({ ...fileStatus.selection, mode: "download" }))}
+        </>}
         {state.preview && <View style={{ gap: metrics.space.sm }}>
           <Text style={muted}>{state.preview.name}</Text>
           <Text selectable style={text(metrics.font.body, { color: colors.text })}>{state.preview.text}</Text>
@@ -746,7 +784,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           catch (error) { if (file.exists) file.delete(); throw error; }
           return "已保存到选择的文件夹";
         }, "未保存文件"))}
-        {button("返回交付文件", () => { business.closeFile(); setSheet("files"); })}
+        {fileStatus?.selection.fromList && button("返回交付文件", () => { closeSheet(); setSheet("files"); })}
       </>;
       break;
     case "tool": {
