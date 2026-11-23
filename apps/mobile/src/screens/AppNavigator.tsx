@@ -117,7 +117,7 @@ export function AppNavigator() {
     </View>
     {route.name === "home" && business && businessState && newSession &&
       <NewSessionScreen key={newSessionDraftKey(newSession)} target={newSession} computerTitle={computerTitle} business={business} state={businessState}
-        onBusyChange={busy => { draftBusy.current = busy; }} onClose={() => setNewSession(null)} />}
+        onChangeTarget={setNewSession} onBusyChange={busy => { draftBusy.current = busy; }} onClose={() => setNewSession(null)} />}
     {route.name === "home" && business && businessState?.active && selected !== null &&
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
         sessionId={selected} computerTitle={computerTitle} onBack={() => business.closeSelection()} />}

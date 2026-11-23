@@ -1,6 +1,6 @@
 import { CAP_ATTACHMENT, CAP_WORKSPACE_LIST, type ControlCatalog, type HostCommandSummary, type HostSkillSummary } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState } from "react";
-import { Alert, Keyboard, StatusBar, Text, View } from "react-native";
+import { Alert, Keyboard, Pressable, StatusBar, Text, View } from "react-native";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import { isPickedAttachmentInCache, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
 import type { AttachmentUploadState } from "../attachments/types.ts";
@@ -15,7 +15,7 @@ import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker, type SessionCommandTab } from "../ui/codex/SessionCommandPicker.tsx";
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
-import { CameraIcon, ChevronLeftIcon, CloseIcon, FileIcon, GalleryIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 
@@ -34,11 +34,13 @@ function failureLabel(error: unknown, fallback: string): string {
   }
 }
 
-export function NewSessionScreen({ business, state, target, computerTitle, onClose, onBusyChange }: {
+export function NewSessionScreen({ business, state, target, computerTitle, onChangeTarget, onClose, onBusyChange }: {
   business: PlatformBusinessStore;
   state: PlatformBusinessState;
   target: NewSessionDraftTarget;
   computerTitle?: string | undefined;
+  /** Retarget the draft to another workspace (parent remounts on the new draft key). */
+  onChangeTarget: (target: NewSessionDraftTarget) => void;
   onClose: () => void;
   onBusyChange: (busy: boolean) => void;
 }) {
@@ -46,11 +48,12 @@ export function NewSessionScreen({ business, state, target, computerTitle, onClo
   const mounted = useRef(false);
   const latest = useRef(EMPTY_DRAFT);
   const action = useRef(false);
+  const promptedWorkspace = useRef(false);
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
-  const [sheet, setSheet] = useState<"attachments" | "model" | "catalog" | null>(null);
+  const [sheet, setSheet] = useState<"attachments" | "model" | "catalog" | "workspace" | null>(null);
   const [initialTab, setInitialTab] = useState<SessionCommandTab>("commands");
   const [models, setModels] = useState<Catalog<ControlCatalog>>({});
   const [skills, setSkills] = useState<Catalog<readonly HostSkillSummary[]>>({});
@@ -65,8 +68,17 @@ export function NewSessionScreen({ business, state, target, computerTitle, onClo
   const sameHost = owner !== null && platformScopeMatches(owner, target.scope);
   const connected = allowed && sameHost && state.caps.length > 0;
   const online = connected ? state.caps : [];
-  const canCreate = connected && state.canCreate && (!online.includes(CAP_WORKSPACE_LIST) || state.workspaces !== null)
-    && (target.workspaceId === null || state.workspaces?.some(row => row.workspaceId === target.workspaceId) === true);
+  const hasWorkspaceCap = online.includes(CAP_WORKSPACE_LIST);
+  const workspaces = state.workspaces;
+  const selectedWorkspace = target.workspaceId !== null && workspaces?.some(row => row.workspaceId === target.workspaceId) === true;
+  // Force an explicit workspace choice only when the host exposes workspaces: a session
+  // must not silently land in "Ungrouped" (protocol §5.9.2). A host with no registry
+  // (or an empty one) keeps the flat, ungrouped create path.
+  const needsWorkspace = hasWorkspaceCap && workspaces !== null && workspaces.length > 0;
+  const currentWorkspaceLabel = target.workspaceLabel ?? workspaces?.find(row => row.workspaceId === target.workspaceId)?.title
+    ?? (needsWorkspace ? "请选择工作区" : "未分组");
+  const canCreate = connected && state.canCreate && (!hasWorkspaceCap || workspaces !== null)
+    && (!needsWorkspace || selectedWorkspace);
   const canSend = online.includes("session/send") && (draft.sessionId !== undefined || canCreate);
   const canReadModels = online.includes("control/catalog") && online.includes("session/settings/get") && online.includes("session/settings/update");
   const canUseModel = canReadModels && models.items?.canSelectModel !== false;
@@ -92,6 +104,15 @@ export function NewSessionScreen({ business, state, target, computerTitle, onClo
 
   useEffect(() => { loadDraft(); }, [business, target]);
   useEffect(() => { setUploads({}); }, [owner]);
+  // Opened from "All workspaces": prompt for an explicit workspace once, so a new
+  // session never silently lands in "Ungrouped".
+  useEffect(() => {
+    if (!ready || promptedWorkspace.current) return;
+    if (needsWorkspace && !selectedWorkspace) {
+      promptedWorkspace.current = true;
+      setSheet("workspace");
+    }
+  }, [ready, needsWorkspace, selectedWorkspace]);
 
   const save = async (value: NewSessionDraft, debounceMs = 0) => {
     latest.current = value;
@@ -230,14 +251,62 @@ export function NewSessionScreen({ business, state, target, computerTitle, onClo
     && (!draft.attachments.length || online.includes(CAP_ATTACHMENT)) && (!draft.skill || canUseSkills)
     && (!draft.model || canUseModel);
 
+  // A created session already belongs to a workspace; the draft cannot be retargeted after that.
+  const workspaceLocked = busy || !ready || Boolean(draft.pending) || sent || draft.sessionId !== undefined;
+  const chooseWorkspace = (row: { workspaceId: string; title: string }) => {
+    if (workspaceLocked || row.workspaceId === target.workspaceId) { setSheet(null); return; }
+    const nextTarget: NewSessionDraftTarget = { ...target, workspaceId: row.workspaceId, workspaceLabel: row.title || row.workspaceId };
+    setSheet(null);
+    setNotice("");
+    action.current = true;
+    onBusyChange(true);
+    const carry = latest.current;
+    const meaningful = carry.text.trim() !== "" || carry.attachments.length > 0
+      || carry.model !== undefined || carry.skill !== undefined;
+    void (async () => {
+      // Move what the user already typed into the chosen workspace's draft so switching
+      // never wipes it. An empty editor keeps whatever draft that workspace already had.
+      let toSave: NewSessionDraft = carry;
+      if (!meaningful) {
+        const existing = await business.loadNewSessionDraft(nextTarget).catch(() => null);
+        if (existing) toSave = existing;
+      }
+      await business.saveNewSessionDraft(nextTarget, toSave);
+      if (meaningful) await business.saveNewSessionDraft(target, null).catch(() => undefined);
+    })().then(() => {
+      if (!mounted.current) { action.current = false; onBusyChange(false); return; }
+      action.current = false;
+      onBusyChange(false);
+      onChangeTarget(nextTarget);
+    }).catch(() => {
+      action.current = false;
+      onBusyChange(false);
+      if (mounted.current) setNotice("切换工作区失败，已保留当前内容。");
+    });
+  };
+
   return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: StatusBar.currentHeight ?? 24 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm }}>
       <ComposerIconButton label="返回会话列表" onPress={close} disabled={busy}><ChevronLeftIcon color={colors.text} /></ComposerIconButton>
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text accessibilityRole="header" style={text(metrics.font.header, { color: colors.text, weight: "600" })}>新建会话</Text>
-        <Text numberOfLines={1} style={muted}>{[computerTitle || target.hostLabel, target.workspaceLabel ?? "未分组"].join(" / ")}</Text>
+        <Text numberOfLines={1} style={muted}>{computerTitle || target.hostLabel}</Text>
       </View>
     </View>
+    {hasWorkspaceCap && <Pressable accessibilityRole="button" accessibilityLabel={`工作区，${currentWorkspaceLabel}`}
+      accessibilityState={{ disabled: workspaceLocked }} disabled={workspaceLocked}
+      onPress={() => selectSheet("workspace")}
+      style={({ pressed }) => [{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
+        marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm, paddingHorizontal: metrics.space.md,
+        paddingVertical: metrics.space.sm + 2, borderRadius: metrics.radius.card, borderWidth: 1,
+        borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle }]}>
+      <WorkspaceGlyph color={colors.textSecondary} />
+      <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
+        <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>工作区</Text>
+        <Text numberOfLines={1} style={text(metrics.font.body, { color: selectedWorkspace ? colors.text : colors.warn, weight: "600" })}>{currentWorkspaceLabel}</Text>
+      </View>
+      <ChevronRightIcon color={colors.textSecondary} />
+    </Pressable>}
     {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>
       <CodexComposer expanded value={draft.text} onChange={value => {
         if (editingDisabled) return;
@@ -251,6 +320,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onClo
         modelControl={{ label: selectedModel?.label ?? draft.model?.model ?? "模型设置", effort: draft.model ? modelEffortLabel(draft.model.reasoningEffort) : undefined,
           onPress: () => { selectSheet("model"); if (!editingDisabled) loadModels(); } }} accessory={<>
           {!connected && !sent && <Text accessibilityLiveRegion="polite" style={muted}>{sameHost ? "正在读取电脑能力…" : "电脑未连接 · 可继续编辑草稿"}</Text>}
+          {connected && !sent && needsWorkspace && !selectedWorkspace && <Text accessibilityLiveRegion="polite" style={muted}>请先选择工作区，再创建会话。</Text>}
           {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments.map(item => isPickedAttachmentInCache(item) ? item : { ...item, uri: undefined })}
             uploads={uploads} disabled={editingDisabled} onRemove={id => edit({ ...latest.current, attachments: latest.current.attachments.filter(item => item.localId !== id) })} />}
           {draft.skill && <Pill onPress={editingDisabled ? undefined : removeSkill} accessibilityLabel={`移除技能 ${draft.skill}`} style={{ alignSelf: "flex-start" }}>
@@ -316,5 +386,21 @@ export function NewSessionScreen({ business, state, target, computerTitle, onClo
           throw error;
         }
       }, "未能确认命令结果，草稿已保留。")} />}
+    {allowed && sheet === "workspace" && <CodexSheet visible title="选择工作区" subtitle="新会话将归入所选工作区" bottomInset={BOTTOM_INSET} onClose={closeSheet}>
+      {workspaces === null
+        ? <View style={{ paddingHorizontal: metrics.space.xl }}><Hint>正在读取工作区…</Hint></View>
+        : workspaces.length === 0
+          ? <View style={{ paddingHorizontal: metrics.space.xl }}><Hint>这台电脑还没有工作区。</Hint></View>
+          : workspaces.map(row => <SheetRow key={row.workspaceId} title={row.title || row.workspaceId}
+            selected={row.workspaceId === target.workspaceId} onPress={() => chooseWorkspace(row)} />)}
+    </CodexSheet>}
+  </View>;
+}
+
+/** Small folder glyph for the workspace row (the Codex icon set has none). */
+function WorkspaceGlyph({ color }: { color: string }) {
+  return <View style={{ width: 20, height: 16, justifyContent: "flex-end" }}>
+    <View style={{ position: "absolute", left: 1, top: 0, width: 9, height: 4, borderTopLeftRadius: 2, borderTopRightRadius: 2, borderWidth: 1.5, borderBottomWidth: 0, borderColor: color }} />
+    <View style={{ width: 18, height: 12, borderRadius: 2.5, borderWidth: 1.5, borderColor: color }} />
   </View>;
 }
