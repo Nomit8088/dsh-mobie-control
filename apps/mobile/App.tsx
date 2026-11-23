@@ -275,6 +275,7 @@ function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootE
     const foreground = (active: boolean) => {
       store.getState().setForeground(active);
       deps.platformComputers?.setForeground(active);
+      deps.platformBusiness?.setForeground(active);
       deps.platformBackground?.setForeground(active);
       deps.platformPush?.setForeground(active);
     };

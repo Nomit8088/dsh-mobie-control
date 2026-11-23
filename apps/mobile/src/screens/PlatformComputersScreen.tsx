@@ -29,17 +29,21 @@ const REMINDERS = [
   { kind: "turn-result", label: "回合结果", capability: "notification/subscribe", channel: "cetus-session-results" },
 ] as const;
 
-function backgroundConnectionLabel(host: PlatformBackgroundHost, service: PlatformBackgroundServiceState | null): string {
+function backgroundConnectionLabel(host: PlatformBackgroundHost, service: PlatformBackgroundServiceState | null,
+  phase: PlatformOverlayState | null): string {
   if (host.status === "off") return "已关闭";
   if (host.status === "notAuthorized") return "此手机未获电脑授权";
   if (host.status === "unsupported" || !service) return "本机后台服务不可用";
   if (service.backgroundRestricted || service.reason === "backgroundRestricted") return "Android 限制了后台运行";
-  if (service.userStopped) return "后台服务已停止，可在「通知与后台」恢复";
+  if (service.userStopped) return "后台服务已停止";
   if (service.reason === "startDenied") return "Android 阻止了后台服务启动";
   if (service.reason === "startFailed") return "后台服务启动失败";
   if (service.reason === "platformFence") return "后台服务正在等待有效授权";
   if (service.reason === "notForeground") return "请打开 App 以启动后台服务";
-  if (host.status === "connected") return service.running ? "已连接" : "电脑已连接，等待后台服务";
+  if (host.status === "connected") return service.running ? "后台已连接" : "电脑已连接，等待后台服务";
+  if (host.status === "reconnecting") return phase === "ready" ? "后台连接已中断，正在重连" : "后台连接已中断，等待网络恢复";
+  if (service.status === "stopped") return "后台服务已中断，正在恢复";
+  if (phase && phase !== "ready") return overlayLabels[phase];
   if (host.status === "connecting") return "正在连接电脑…";
   if (host.status === "restricted") return "后台连接受限";
   return "电脑未连接，等待重试";
@@ -71,6 +75,11 @@ export function PlatformComputersScreen() {
   const back = useAppStore(state => state.back);
   const navigate = useAppStore(state => state.navigate);
   const { session, directory, instances, active, phase } = useComputers();
+  const background = useAppStore(state => state.deps.platformBackground);
+  const runtime = useSyncExternalStore(background?.subscribe ?? noComputersSubscription, background?.getSnapshot ?? emptyPlatformBackground);
+  const identity = runtime.identity;
+  const sameRegistration = identity && session && identity.accountId === session.accountId && identity.platformId === session.platformId
+    && identity.platformOrigin === session.platformOrigin && identity.registrationId === directory?.getRegistration()?.registrationId;
   const refresh = () => { void directory?.refresh(); };
   const { rows, refreshing, failure } = instances;
   return <ManagementPage title="电脑管理" onBack={back} trailing={
@@ -80,7 +89,12 @@ export function PlatformComputersScreen() {
     {directory && session && rows?.length ? <ManagementGroup title="当前账号的电脑" hint={sourceLabel(instances)}>
       {rows.map(row => {
         const { title, iconKey } = computerPresentation(instances, row.hostId, row.displayName);
-        const status = connectionLabel(row, instances, active, phase, session.accountId);
+        const foregroundStatus = connectionLabel(row, instances, active, phase, session.accountId);
+        const host = sameRegistration ? runtime.hosts.get(row.hostId) : undefined;
+        const backgroundStatus = host?.preferences.backgroundEnabled && host.status !== "notAuthorized" && !instances.denied.has(row.hostId)
+          ? backgroundConnectionLabel(host, runtime.service, phase) : undefined;
+        const foregroundConnected = active?.accountId === session.accountId && active.hostId === row.hostId && phase === "ready";
+        const status = backgroundStatus && foregroundConnected ? `${foregroundStatus}\n${backgroundStatus}` : backgroundStatus ?? foregroundStatus;
         return <ManagementRow key={row.hostId} label={title} subtitle={`${row.osVersion} · ${status}`}
           leading={<ManagementTile><ComputerIcon iconKey={iconKey} /></ManagementTile>}
           onPress={() => navigate({ name: "computer_detail", hostId: row.hostId })} />;
@@ -166,11 +180,11 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
   const backgroundEnabled = backgroundHost?.preferences.backgroundEnabled === true;
   const backgroundRestricted = service?.backgroundRestricted === true || service?.reason === "backgroundRestricted"
     || notifications?.backgroundRestricted === true;
-  const backgroundBlock = preferenceBlock ?? (backgroundEnabled ? undefined : backgroundRestricted ? "Android 限制了后台运行"
-    : !service ? "本机后台服务暂不可用" : undefined);
-  const backgroundStatus = preferenceBlock ?? (backgroundEnabled && backgroundRestricted ? "Android 限制了后台运行"
-    : backgroundEnabled && phase && phase !== "ready" ? overlayLabels[phase]
-    : backgroundHost ? backgroundConnectionLabel(backgroundHost, service) : undefined);
+  const backgroundBlock = preferenceBlock ?? (!backgroundEnabled && !service ? "本机后台服务暂不可用" : undefined);
+  const backgroundStatus = backgroundEnabled && backgroundRestricted ? "Android 限制了后台运行"
+    : backgroundHost ? backgroundConnectionLabel(backgroundHost, service, phase) : undefined;
+  const canResume = backgroundEnabled && !preferenceBlock && !backgroundRestricted
+    && (service?.userStopped || service?.reason === "startDenied" || service?.reason === "startFailed");
 
   const reminders = backgroundHost && resolvePlatformHostReminders(backgroundHost.preferences, backgroundHost.legacyTurnResults);
   const explicitKinds = backgroundHost?.preferences.reminders?.kinds ?? DEFAULT_PLATFORM_HOST_REMINDER_KINDS;
@@ -223,6 +237,13 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
       if (mounted.current) setSavingConnection(false);
     }
   };
+  const openBackgroundSettings = async () => {
+    if (notificationSettings?.openBackgroundSettings) {
+      try { await notificationSettings.openBackgroundSettings(); return; }
+      catch { /* The in-app settings still show the available system actions. */ }
+    }
+    if (mounted.current) navigate({ name: "settings_notifications" });
+  };
   const closeEditor = () => { if (!busy) setEditor(null); };
   const save = async (patch: { displayNameOverride?: string; iconKey?: ComputerIconKey }) => {
     setNotice("");
@@ -244,13 +265,19 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
       <ManagementRow label="图标" value={computerIcons[iconKey]} disabled={editingUnavailable}
         leading={<ComputerIcon iconKey={iconKey} />} onPress={() => { setNotice(""); setEditor("icon"); }} />
     </ManagementGroup>
-    <ManagementGroup title="连接">
+    <ManagementGroup title="连接" hint={!backgroundEnabled && !backgroundBlock ? "开启后会在锁屏或切换 App 时尝试保持这台电脑在线，可能增加耗电。" : undefined}>
       <ManagementRow label="前台状态" value={connected ? "当前连接" : restriction ? "授权受限" : "未连接"} />
       <ManagementRow label="后台长连接" subtitle={backgroundBlock ?? backgroundStatus} value={
         <NeuSwitch value={backgroundEnabled} disabled={savingConnection || !!backgroundBlock}
           accessibilityLabel="后台长连接" accessibilityHint={backgroundBlock ?? backgroundStatus}
           onValueChange={value => void saveConnectionPreference({ backgroundEnabled: value })} />
       } />
+      {canResume && background ? <ManagementRow label={service?.userStopped ? "恢复后台服务" : "重试启动后台服务"}
+        onPress={() => void background.resume().then(ok => {
+          if (!ok && mounted.current) showToast("无法恢复后台服务，请核对电脑授权后重试。", "error");
+        })} /> : null}
+      {backgroundEnabled && !preferenceBlock && backgroundRestricted ? <ManagementRow label="打开 Android 后台设置"
+        onPress={() => void openBackgroundSettings()} /> : null}
     </ManagementGroup>
     <ManagementGroup title="通知">
       <ManagementRow label="提醒" subtitle={hasReminders && backgroundHost?.preferences.reminders === null

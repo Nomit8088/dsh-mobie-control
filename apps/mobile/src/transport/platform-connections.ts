@@ -33,6 +33,7 @@ export interface PlatformConnection {
 }
 
 interface ConnectionListener {
+  keepInBackground?: boolean;
   onFrame?(frame: Record<string, unknown>): void;
   onClosed?(): void;
 }
@@ -69,8 +70,22 @@ export class PlatformConnections<F extends ConnectionFailure> {
   private readonly options: Options<F>;
   private readonly entries = new Map<string, Entry<F>>();
   private sequence = 0;
+  private foreground = false;
 
   constructor(options: Options<F>) { this.options = options; }
+
+  setForeground(foreground: boolean): void {
+    if (this.foreground === foreground) return;
+    this.foreground = foreground;
+    for (const entry of this.entries.values()) {
+      this.updateHeartbeat(entry);
+      if (foreground) entry.connection?.rpc.probeIfIdle();
+    }
+  }
+
+  private updateHeartbeat(entry: Entry<F>): void {
+    entry.connection?.rpc.setHeartbeatEnabled(this.foreground || [...entry.holders].some(holder => holder.keepInBackground));
+  }
 
   acquire(subject: PlatformConnectionSubject, listener: ConnectionListener = {}, signal?: AbortSignal): PlatformConnectionHold<F> {
     if (signal?.aborted || !this.options.current(subject)) return { ready: Promise.resolve(this.options.cancelled()), release() {} };
@@ -85,6 +100,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
     // Each acquisition gets its own ownership even if callers pass the same listener object.
     const holder = { ...listener };
     entry.holders.add(holder);
+    this.updateHeartbeat(entry);
     let released = false;
     let settle: (result: Result<F>) => void;
     const ready = new Promise<Result<F>>(resolve => { settle = resolve; });
@@ -95,6 +111,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
       settle(this.options.cancelled());
       entry.holders.delete(holder);
       if (!entry.holders.size) this.close(key, entry);
+      else this.updateHeartbeat(entry);
     };
     // Closing the physical socket also detaches signals held by long-lived owners.
     holder.onClosed = () => {
@@ -149,8 +166,9 @@ export class PlatformConnections<F extends ConnectionFailure> {
       const rpc = new PlatformBusinessRpc(socket, authorized, frame => {
         if (entry.connection && authorized()) options.onFrame?.(entry.connection, frame);
         for (const holder of [...entry.holders]) if (authorized() && entry.holders.has(holder)) holder.onFrame?.(frame);
-      });
+      }, () => this.close(key, entry));
       entry.connection = { subject, identity, context, lease, rpc, isCurrent: authorized };
+      this.updateHeartbeat(entry);
       entry.timer = setTimeout(() => this.close(key, entry), Math.max(0, opened.expiresAt - options.now()));
       return { ok: true, connection: entry.connection };
     }).catch(() => options.cancelled());

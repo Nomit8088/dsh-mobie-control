@@ -72,7 +72,8 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - [平台账号客户端](../../apps/mobile/src/agent/platform-account.ts)从登录和刷新响应的 `principal.account` 取得账号资料，经[会话契约](../../apps/mobile/src/contracts/platform-session.ts)验证后单独缓存，并与当前登录及设备身份核对。旧登录仍可读取，首次成功取得资料后补齐显示名与用户名。修改密码入口只打开已配置 HTTPS 平台的 `/me`。
 - [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。支持本机试发，以及逐台持久化的后台连接和提醒偏好。[现状表](../shared/feature-matrix.md#当前实现)
 
-- [连接协调器](../../apps/mobile/src/transport/platform-connections.ts)为当前登录、登记代次及电脑共用一个已通过 `mobile/v3` 握手的 socket。会话、概览和后台分别占用，最后一个占用释放后关闭。后台连接由 [App 协调器](../../apps/mobile/src/store/platform-background.ts)与 [Android 服务](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusBackgroundService.kt)共同管理，单服务最多同时拨号两台。进入后台后仍定期核实登记和电脑状态，明确失权结束该电脑的连接和通知。
+- [连接协调器](../../apps/mobile/src/transport/platform-connections.ts)为当前登录、登记代次及电脑共用一个已通过 `mobile/v3` 握手的 socket。会话、概览和后台分别占用，最后一个占用释放后关闭。前台和已取得后台占用的连接使用同一份[应用层心跳](../../apps/mobile/src/protocol/platform-client.ts)，空闲时发 `ping`，回到前台时尽快探活。连续两次等不到匹配的 `pong`，期间也没有有效 RPC 响应，连接协调器只关闭该电脑的连接。
+- 后台连接由 [App 协调器](../../apps/mobile/src/store/platform-background.ts)与 [Android 服务](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusBackgroundService.kt)共同管理，单服务最多同时拨号两台。暂时无法核实 overlay 时保留已有连接，待网络恢复后再拨号。服务运行期间仍定期核实登记和电脑状态，明确失权结束该电脑的连接和通知。
 - 在线提醒按绑定及连接代次记录。`notification/subscribe` 的补收结果静默应用，`notification/pending` 仅通知当前仍可处理的实时事项。点击后读回获授权会话及待处理项，审批和回答在 Chat 内结算。[共享协议](../shared/protocol.md#515-主会话回合结束通知)
 
 ### 可选 FCM 构建

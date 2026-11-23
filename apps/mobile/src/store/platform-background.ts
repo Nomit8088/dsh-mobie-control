@@ -4,7 +4,7 @@ import {
   type PlatformHostPreferencePatch, type PlatformHostPreferenceScope, type PlatformHostPreferences, type PlatformReminderKind,
 } from "./platform-host-preferences.ts";
 
-export type PlatformBackgroundHostStatus = "off" | "connecting" | "connected" | "retrying" | "restricted" | "notAuthorized" | "unsupported";
+export type PlatformBackgroundHostStatus = "off" | "connecting" | "connected" | "retrying" | "reconnecting" | "restricted" | "notAuthorized" | "unsupported";
 type PreferenceIdentity = Omit<PlatformHostPreferenceScope, "hostId">;
 type Fence = PlatformScope & PlatformRuntimeFence;
 
@@ -76,6 +76,7 @@ interface HostEntry {
   controller?: AbortController;
   connection?: Fence;
   capabilities?: readonly PlatformReminderKind[];
+  hasConnected: boolean;
   denied: boolean;
   retryAt: number;
   failures: number;
@@ -171,7 +172,13 @@ export class PlatformBackground {
     try {
       const saved = await this.options.preferences.update(scope, patch);
       if (!this.canEdit(host)) return false;
+      const backgroundChanged = host.preferences?.backgroundEnabled !== saved.backgroundEnabled;
       host.preferences = saved;
+      if (backgroundChanged) {
+        host.hasConnected = false;
+        host.failures = 0;
+        host.retryAt = 0;
+      }
       if (patch.backgroundEnabled && this.service?.userStopped && this.foreground) this.resumePending = true;
       this.reconcile();
       await this.options.onPreferenceSaved?.();
@@ -233,7 +240,11 @@ export class PlatformBackground {
       } else this.loadPreferences(admission, candidate);
     }
 
-    for (const host of this.hosts.values()) if (!this.canHold(host)) this.release(host);
+    const overlayReady = admission?.overlayReady === true;
+    // A temporary overlay check failure can coexist with a working authenticated socket.
+    for (const host of this.hosts.values()) {
+      if (!this.canHold(host) || (!overlayReady && !host.connection)) this.release(host);
+    }
     let dials = 0;
     let enabled = 0;
     let connected = 0;
@@ -246,7 +257,7 @@ export class PlatformBackground {
     let next = Infinity;
     const now = Date.now();
     for (const host of this.hosts.values()) {
-      if (dials >= maxConcurrentDials || host.controller || !this.canHold(host)) continue;
+      if (!overlayReady || dials >= maxConcurrentDials || host.controller || !this.canHold(host)) continue;
       if (host.retryAt > now) { next = Math.min(next, host.retryAt); continue; }
       dials++;
       this.start(host);
@@ -257,14 +268,14 @@ export class PlatformBackground {
   }
 
   private canHold(host: HostEntry): boolean {
-    return !!this.options.service && this.service !== null && this.admission?.overlayReady === true
+    return !!this.options.service && this.service !== null
       && (this.foreground || this.service.running) && !this.service.backgroundRestricted
       && (!this.service.userStopped || this.resumePending) && host.preferences?.backgroundEnabled === true
       && host.candidate.canConnect && !host.candidate.denied && !host.denied;
   }
 
   private loadPreferences(admission: Admission, candidate: BackgroundCandidate): void {
-    const host: HostEntry = { admission, candidate, denied: false, retryAt: 0, failures: 0 };
+    const host: HostEntry = { admission, candidate, hasConnected: false, denied: false, retryAt: 0, failures: 0 };
     this.hosts.set(candidate.hostId, host);
     void this.options.preferences.read({ ...admission.identity, hostId: candidate.hostId }).then(preferences => {
       if (this.hosts.get(candidate.hostId) !== host) return;
@@ -293,6 +304,7 @@ export class PlatformBackground {
       if (!current()) { hold.release(); return; }
       if (!result.ok) { failed(result.denied); return; }
       host.connection = result.identity;
+      host.hasConnected = true;
       host.capabilities = result.capabilities;
       host.failures = 0;
       this.schedule();
@@ -335,9 +347,9 @@ export class PlatformBackground {
       const enabled = host.preferences.backgroundEnabled;
       const unauthorized = host.candidate.denied || !host.candidate.canConnect || host.denied;
       const status: PlatformBackgroundHostStatus = unauthorized ? "notAuthorized" : !enabled ? "off"
-        : !this.options.service ? "unsupported" : host.connection ? "connected" : host.controller ? "connecting"
-        : this.service?.backgroundRestricted || this.service?.userStopped ? "restricted" : "retrying";
-      if (enabled) enabledCount++;
+        : !this.options.service ? "unsupported" : this.service?.backgroundRestricted || this.service?.userStopped ? "restricted"
+        : host.connection ? "connected" : host.hasConnected ? "reconnecting" : host.controller ? "connecting" : "retrying";
+      if (enabled && !unauthorized) enabledCount++;
       if (host.connection) connectedCount++;
       hosts.set(hostId, { status, preferences: host.preferences, legacyTurnResults: this.options.legacyTurnResults(host.admission.identity),
         ...(host.capabilities && { reminderCapabilities: host.capabilities }) });

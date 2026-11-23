@@ -71,7 +71,7 @@ test("starts one service for two ready computers and retains retries while backg
   assert.equal(requests.at(-1).enabled, true);
   assert.equal(requests.at(-1).connectedCount, 0);
   assert.equal(requests.at(-1).anchor, null);
-  assert.equal(background.getSnapshot().hosts.get("A").status, "retrying");
+  assert.equal(background.getSnapshot().hosts.get("A").status, "reconnecting");
 
   observe(disabledByUser);
   await setImmediate();
@@ -101,4 +101,54 @@ test("resume requires current foreground intent and changed registration fences 
   assert.ok(old.every(open => open.signal.aborted));
   assert.equal(await background.updatePreferences({ ...identity, hostId: "B" }, { backgroundEnabled: false }), false);
   assert.equal(background.getSnapshot().identity.registrationId, "changed");
+});
+
+test("a temporary overlay failure leaves ready background hosts online and waits before dialing", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { background, update, opens, requests } = fixture(t);
+  background.setForeground(true);
+  await setImmediate();
+  opens[0].ready();
+  await setImmediate();
+  background.setForeground(false);
+  update({ overlayReady: false });
+  await setImmediate();
+  assert.equal(opens[0].signal.aborted, false);
+  assert.equal(opens[1].signal.aborted, true);
+  assert.equal(background.getSnapshot().hosts.get("A").status, "connected");
+  assert.equal(requests.at(-1).connectedCount, 1);
+
+  opens[0].close();
+  await setImmediate();
+  assert.equal(background.getSnapshot().hosts.get("A").status, "reconnecting");
+  assert.equal(background.getSnapshot().service.running, true);
+  t.mock.timers.tick(2_000);
+  await setImmediate();
+  assert.equal(opens.length, 2);
+
+  update({ overlayReady: true });
+  await setImmediate();
+  assert.deepEqual(opens.slice(2).map(open => open.hostId), ["A", "B"]);
+  opens[2].ready();
+  opens[3].ready();
+  await setImmediate();
+  assert.equal(background.getSnapshot().hosts.get("A").status, "connected");
+  assert.equal(background.getSnapshot().connectedCount, 2);
+});
+
+test("turning off one computer releases only its background hold", async t => {
+  const { background, opens, requests } = fixture(t);
+  background.setForeground(true);
+  await setImmediate();
+  opens.forEach(open => open.ready());
+  await setImmediate();
+  assert.equal(background.getSnapshot().hosts.get("C").status, "off");
+  assert.equal(await background.updatePreferences({ ...identity, hostId: "A" }, { backgroundEnabled: false }), true);
+  await setImmediate();
+  assert.equal(opens[0].signal.aborted, true);
+  assert.equal(opens[1].signal.aborted, false);
+  assert.equal(background.getSnapshot().hosts.get("A").status, "off");
+  assert.equal(background.getSnapshot().hosts.get("B").status, "connected");
+  assert.equal(requests.at(-1).connectedCount, 1);
+  assert.equal(requests.at(-1).enabled, true);
 });

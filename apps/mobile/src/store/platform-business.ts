@@ -664,6 +664,10 @@ export class PlatformBusinessStore {
     });
   }
 
+  setForeground(foreground: boolean): void {
+    this.connections.setForeground(foreground);
+  }
+
   invalidateConnections(): void {
     this.disconnect();
     this.connections.invalidate(() => true);
@@ -1155,7 +1159,7 @@ export class PlatformBusinessStore {
     const subject = this.subject(hostId, registrationId);
     const session = this.options.account.getAuthorizedSession();
     if (!subject || !session) return { ready: Promise.resolve({ ok: false, denied: true } as const), release() {} };
-    const hold = this.connections.acquire(subject, { onClosed }, signal);
+    const hold = this.connections.acquire(subject, { keepInBackground: true, onClosed }, signal);
     return {
       release: hold.release,
       ready: hold.ready.then(async result => {
