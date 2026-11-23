@@ -77,6 +77,7 @@ import { normalizeResourcePath, VIEWER_LIMITS, type ViewerMode, type ViewerResou
 import { businessRecord, PlatformBusinessRpc, PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
+import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
 
 export interface PlatformBindingSubject {
@@ -121,6 +122,7 @@ export function visiblePlatformSessions(state: PlatformBusinessState) {
 export interface PlatformBusinessState {
   readonly active: (PlatformScope & PlatformRuntimeFence) | null;
   readonly hostLabel: string | null;
+  readonly onlineReminders: boolean;
   readonly workspaces: readonly PlatformWorkspace[] | null;
   readonly workspaceId: string | null;
   readonly sessions: readonly PlatformBusinessSession[] | null;
@@ -174,6 +176,7 @@ interface Options {
   settings?: KeyValueStore;
   newSessionSettings?: KeyValueStore;
   recent?: PlatformRecentSessions;
+  onHostAccessChecked?: (result: ComputerAccessCheck) => void;
 }
 
 interface Active {
@@ -357,7 +360,7 @@ function isSessionRecord(value: unknown): value is SessionRecord {
   return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq) && Number.isSafeInteger(event.time);
 }
 const emptyState: PlatformBusinessState = {
-  ...emptySelection, active: null, hostLabel: null, workspaces: null, workspaceId: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
+  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
 };
 const unavailable = () => new PlatformBusinessRpcError("authority/unavailable");
 const lostSession = () => new PlatformBusinessRpcError("resource/not-found");
@@ -422,6 +425,7 @@ export class PlatformBusinessStore {
   private state = emptyState;
   private active: Active | null = null;
   private attempt: AbortController | null = null;
+  private attemptHostId: string | null = null;
   private overview: AbortController | null = null;
   private listeners = new Set<() => void>();
   private listGeneration = 0;
@@ -527,6 +531,7 @@ export class PlatformBusinessStore {
     const attempt = this.attempt;
     const active = this.active;
     this.attempt = null;
+    this.attemptHostId = null;
     this.active = null;
     if (active !== null) {
       clearTimeout(active.timer);
@@ -614,6 +619,7 @@ export class PlatformBusinessStore {
     if (session === null) return { ok: false, error: "not-logged-in", recoverable: true };
     const controller = new AbortController();
     this.attempt = controller;
+    this.attemptHostId = input.hostId;
     const cancel = () => controller.abort();
     input.signal?.addEventListener("abort", cancel, { once: true });
     if (input.signal?.aborted) cancel();
@@ -641,7 +647,7 @@ export class PlatformBusinessStore {
         onClosed: closed,
       });
       if (!opened.ok) {
-        if (isCurrent()) this.retireDeniedHost(subject.hostId, opened);
+        if (isCurrent()) this.retireDeniedHost({ ...input, session, failure: opened });
         return opened;
       }
       const { accepted, expiresAt, authorized } = opened;
@@ -670,22 +676,55 @@ export class PlatformBusinessStore {
       if (accepted.context.actions.includes("session.read")) options.recent?.recordConnection(scope, input.displayName, expected === undefined);
       else options.recent?.forgetHost(scope.hostId);
       this.deniedDraftHosts.delete(subject.hostId);
+      options.onHostAccessChecked?.({ hostId: subject.hostId, registrationId: subject.registrationId, session, failure: null });
       this.publish({ ...emptyState, active: identity, mode: accepted.context.mode, hostLabel: input.displayName?.trim() || null });
       return { ok: true };
     } catch (error) {
       return failed(platformExceptionCode(error) ?? "connection-unavailable");
     } finally {
       input.signal?.removeEventListener("abort", cancel);
-      if (this.attempt === controller) this.attempt = null;
+      if (this.attempt === controller) {
+        this.attempt = null;
+        this.attemptHostId = null;
+      }
       if (this.active?.controller !== controller) controller.abort();
     }
   }
 
-  private retireDeniedHost(hostId: string, failure: PlatformFailureDiagnostics): void {
-    if (failure.stage !== "syncTime" && (failure.code === "permission/denied" || failure.code === "auth/binding-revoked" || failure.code === "device/not-approved")) {
-      this.options.recent?.forgetHost(hostId);
-      this.noteDraftHostDenied(hostId);
+  private retireDeniedHost(result: ComputerAccessCheck): void {
+    if (!result.failure || !hostAccessDenied(result.failure)) return;
+    this.options.recent?.forgetHost(result.hostId);
+    this.noteDraftHostDenied(result.hostId);
+    this.options.onHostAccessChecked?.(result);
+  }
+
+  /** Check the phone grant via the existing binding read without opening a socket or changing scope. */
+  async verifyHostAccess(hostId: string, registrationId: string, signal: AbortSignal, registrationCurrent = () => true): Promise<void> {
+    const account = this.options.account;
+    const session = account.getAuthorizedSession();
+    if (!session || signal.aborted || !registrationCurrent()) return;
+    const active = this.active;
+    const result = await account.getBusinessBinding({ hostId, registrationId, signal });
+    if (signal.aborted || !registrationCurrent() || account.getAuthorizedSession()?.loginSessionId !== session.loginSessionId) return;
+    if (!result.ok) {
+      const failure = { ...result, stage: "binding" } as const;
+      if (!hostAccessDenied(failure)) return;
+      this.retireDeniedHost({ hostId, registrationId, session, failure });
+      if (active && this.active === active && active.identity.hostId === hostId
+        && active.identity.registrationId === registrationId) this.disconnect();
+    } else {
+      this.options.onHostAccessChecked?.({ hostId, registrationId, session, failure: null });
     }
+  }
+
+  /** Reconcile only from a successful list for the current login. */
+  reconcileHosts(allowedHostIds: readonly string[]): void {
+    const allowed = new Set(allowedHostIds);
+    const scope = this.options.account.getScope();
+    if (scope && !allowed.has(scope.hostId)) this.noteDraftHostDenied(scope.hostId);
+    if ((this.active && !allowed.has(this.active.identity.hostId))
+      || (this.attemptHostId && !allowed.has(this.attemptHostId))) this.disconnect();
+    this.options.recent?.reconcileHosts(allowedHostIds);
   }
 
   noteDraftHostDenied(hostId: string): void {
@@ -731,10 +770,11 @@ export class PlatformBusinessStore {
           onClosed: () => { cancel(); auxiliary?.close(); },
         });
         if (!opened.ok) {
-          if (current()) this.retireDeniedHost(input.hostId, opened);
+          if (current()) this.retireDeniedHost({ ...input, session, failure: opened });
           throw unavailable();
         }
         if (!opened.authorized()) throw unavailable();
+      this.options.onHostAccessChecked?.({ hostId: input.hostId, registrationId: input.registrationId, session, failure: null });
         if (!opened.accepted.context.actions.includes("session.read")) {
           this.options.recent?.forgetHost(input.hostId);
           throw unavailable();
@@ -988,7 +1028,13 @@ export class PlatformBusinessStore {
         }
         this.advanceNotificationCursor(active, checkpoint);
       }
-    })().finally(() => { active.notificationSync = undefined; });
+      if (this.state.onlineReminders !== active.nativeNotificationsReady) {
+        this.publish({ ...this.state, onlineReminders: active.nativeNotificationsReady });
+      }
+    })().catch((error: unknown) => {
+      if (this.active === active && this.state.onlineReminders) this.publish({ ...this.state, onlineReminders: false });
+      throw error;
+    }).finally(() => { active.notificationSync = undefined; });
     return active.notificationSync;
   }
 

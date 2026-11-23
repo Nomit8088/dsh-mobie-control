@@ -114,10 +114,11 @@ function SessionPendingCard({ item, busy, business, sessionId, run, pendingAppro
     onConfirmChange={(confirming) => setPendingApproval(confirming ? item : null)} onRespond={respond} />;
 }
 
-export function PlatformChatScreen({ business, state, sessionId, onBack }: {
+export function PlatformChatScreen({ business, state, sessionId, computerTitle, onBack }: {
   business: PlatformBusinessStore;
   state: PlatformBusinessState;
   sessionId: string;
+  computerTitle?: string | undefined;
   onBack: () => void;
 }) {
   const colors = useCodexColors();
@@ -274,7 +275,7 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
   const session = state.sessions?.find((row) => row.sessionId === sessionId);
   const title = session?.title?.trim() || sessionId;
   const workspace = state.workspaces?.find((row) => row.workspaceId === session?.workspaceId)?.title;
-  const sessionContext = [state.hostLabel || "当前电脑", workspace].filter(Boolean).join(" / ");
+  const sessionContext = [computerTitle || state.hostLabel || "当前电脑", workspace].filter(Boolean).join(" / ");
   const supportsFollow = state.caps.includes("session/subscribe");
   const canWrite = state.history !== null && state.caps.includes("session/send");
   const allowAttachments = state.caps.includes(CAP_ATTACHMENT);

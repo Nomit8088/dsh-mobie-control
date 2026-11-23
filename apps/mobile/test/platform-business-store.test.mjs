@@ -132,6 +132,7 @@ function fakeAccount(f, options = {}) {
     calls,
     getSession: () => ({ accountId: f.accountId, deviceId: f.deviceId,
       deviceKeyFingerprint: f.deviceFingerprint, loginSessionId: f.loginSessionId }),
+    getAuthorizedSession: () => account.getSession(),
     getScope: () => (options.scopeOnGet ? options.scopeOnGet(scope) : scope),
     getDeviceId: () => f.deviceId,
     getDeviceKeyFingerprint: () => f.deviceFingerprint,
@@ -224,6 +225,7 @@ function makeStore(f, overrides = {}) {
   const transport = overrides.transport ?? fakeTransport(f, overrides.rpc);
   const store = new PlatformBusinessStore({
     account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications, recent: overrides.recent,
+    onHostAccessChecked: overrides.onHostAccessChecked,
     crypto: {
       ensureIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
       getIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
@@ -236,6 +238,56 @@ function makeStore(f, overrides = {}) {
   });
   return { store, account, transport };
 }
+
+test("management checks do not switch the current computer and disconnect only on explicit loss of access", async (t) => {
+  const f = fixture();
+  let currentFailure;
+  const access = [];
+  const unbound = [];
+  const otherId = `h_${"3".repeat(32)}`;
+  const { store, account, transport } = makeStore(f, {
+    accountOptions: { binding: ({ hostId }) => hostId === otherId
+      ? { ok: false, error: "server", code: "permission/denied", detail: "missing-phone-grant" }
+      : currentFailure ?? { ok: true, value: f.verifiedBinding } },
+    onHostAccessChecked: (event) => access.push(event),
+    notifications: { unbindScope: async (scope) => { unbound.push(scope.hostId); } },
+  });
+  t.after(() => store.disconnect());
+  assert.equal((await store.connect({ hostId: HOST_ID, registrationId: f.registrationId })).ok, true);
+  const active = store.getSnapshot().active;
+  const scope = account.getScope();
+  const { signal } = new AbortController();
+  await store.verifyHostAccess(otherId, f.registrationId, signal);
+  assert.equal(store.getSnapshot().active, active);
+  assert.equal(account.getScope(), scope);
+  assert.equal(transport.opened.length, 1);
+  assert.equal(access.at(-1).failure.detail, "missing-phone-grant");
+  currentFailure = { ok: false, error: "network", recoverable: true };
+  await store.verifyHostAccess(HOST_ID, f.registrationId, signal);
+  assert.equal(store.getSnapshot().active, active);
+  currentFailure = { ok: false, error: "server", code: "auth/binding-revoked" };
+  await store.verifyHostAccess(HOST_ID, f.registrationId, signal);
+  assert.equal(store.getSnapshot().active, null);
+  assert.deepEqual(unbound, [HOST_ID]);
+  assert.equal(transport.sockets[0].closed, true);
+});
+
+test("a verified list retires a dial racing removal without opening a socket", async () => {
+  const f = fixture();
+  const binding = Promise.withResolvers();
+  const checking = Promise.withResolvers();
+  const { store, transport } = makeStore(f, { accountOptions: { binding: () => {
+    checking.resolve();
+    return binding.promise;
+  } } });
+  const pending = store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
+  await checking.promise;
+  store.reconcileHosts([]);
+  binding.resolve({ ok: true, value: f.verifiedBinding });
+  assert.equal((await pending).ok, false);
+  assert.equal(store.getSnapshot().active, null);
+  assert.equal(transport.opened.length, 0);
+});
 
 test("business store accepts only after the real mobile/v3 handshake + durable scope, then publishes active", async () => {
   const f = fixture();

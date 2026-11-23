@@ -10,9 +10,10 @@ import { recentTurnLabels } from "./home-sessions.ts";
 import { ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
-export function PlatformBusinessPanel({ business, visible, renderHeader, initialSessionFallback, onNewSession }: {
+export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, initialSessionFallback, onNewSession }: {
   business: PlatformBusinessStore;
   visible: boolean;
+  computerTitle?: string | undefined;
   renderHeader: (onSearch?: () => void) => ReactNode;
   initialSessionFallback?: ReactNode;
   onNewSession: (target: NewSessionDraftTarget) => void;
@@ -325,7 +326,7 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, initial
       {(busy || notice) && <Hint style={{ paddingHorizontal: metrics.space.xl }}>{busy ? "操作提交中…" : notice}</Hint>}
     </CodexSheet>
     <CodexSheet visible={visible && sheet === "schedules"} title="定时计划"
-      subtitle={[state.hostLabel ?? state.active?.hostId, state.schedules && `${state.schedules.length} 项`].filter(Boolean).join(" · ")}
+      subtitle={[computerTitle ?? state.hostLabel ?? state.active?.hostId, state.schedules && `${state.schedules.length} 项`].filter(Boolean).join(" · ")}
       bottomInset={12} onClose={closeSheet}>
       <SheetRow icon={<RefreshIcon />} title="刷新定时计划" onPress={() => run(async () => { await business.loadSchedules(); }, "无法读取定时计划")} />
       {state.schedules?.length === 0 && <Hint style={{ paddingHorizontal: metrics.space.xl }}>暂无定时计划</Hint>}

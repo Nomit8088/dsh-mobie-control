@@ -1,156 +1,233 @@
-import { Pressable, ScrollView, StatusBar, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Image, Pressable, Text, View, useWindowDimensions } from "react-native";
 
+import whaleMark from "../../assets/brand/whale-maid.png";
+import { useNotificationSettings } from "../native/notification-settings.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import type { FontScaleName, ThemeMode } from "../theme/neumorphism.ts";
+import { FONT_SCALE_FACTORS, type FontScaleName, type ThemeMode } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
-import { NeuSegmented, NeuSwitch } from "../ui/neu/controls.tsx";
-import { ChevronLeftIcon, ChevronRightIcon } from "../ui/codex/icons.tsx";
-import { Card, text } from "../ui/codex/Primitives.tsx";
-import { DeviceToolsCard } from "../ui/codex/DeviceToolsCard.tsx";
+import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
+import { InfoIcon, LaptopIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
+import { text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
-import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { NeuSwitch } from "../ui/neu/controls.tsx";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_BUILD_LABEL, APP_VERSION_FALLBACK } from "../version.ts";
-import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
-import { PlatformAccountCard } from "../ui/codex/PlatformAccountCard.tsx";
 
-const TOP_INSET = StatusBar.currentHeight ?? 24;
+const THEME_OPTIONS = [
+  { value: "system", label: "跟随系统" },
+  { value: "light", label: "浅色" },
+  { value: "dark", label: "深色" },
+] as const;
+
+const FONT_OPTIONS = [
+  { value: "small", label: "小" },
+  { value: "standard", label: "标准" },
+  { value: "large", label: "大" },
+] as const;
+
+const CHANNELS = [
+  ["cetus-session-results", "会话结果"],
+  ["cetus-interactions", "审批、提问与手机授权"],
+  ["cetus-background-connection", "后台连接状态"],
+  ["cetus-phone-control", "手机查看与操作"],
+] as const;
 
 export function SettingsScreen() {
-  const colors = useCodexColors();
-  const { settings, setMode, setFontScale, setSimplifiedShadows } = useTheme();
-
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
-  const appVersion = useAppStore((state) => state.appVersion);
-  const versionCode = useAppStore((state) => state.deps.appVersionCode);
-  const updateSupported = useAppStore((state) => state.updateSupported);
-  const diagnostics = useAppStore((state) => state.deps.diagnostics);
-  const overlay = useAppStore((state) => state.deps.platformOverlay);
-  const platformAccount = useAppStore((state) => state.deps.platformAccount);
-  const clipboard = useAppStore((state) => state.deps.pluginClipboard);
+  const version = useAppStore((state) => state.appVersion) ?? APP_VERSION_FALLBACK;
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
-      {/* Top Header */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: metrics.space.lg,
-          paddingVertical: metrics.space.md,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.hairline,
-          gap: metrics.space.md,
-        }}
-      >
-        <Pressable accessibilityRole="button" accessibilityLabel="返回" onPress={back} hitSlop={10} style={{ padding: metrics.space.xs }}>
-          <ChevronLeftIcon size={18} color={colors.text} />
-        </Pressable>
-        <Text style={text(metrics.font.header, { weight: "600", color: colors.text })}>
-          设置
-        </Text>
+    <ManagementPage title="设置" onBack={back}>
+      <ManagementGroup title="通用">
+        <ManagementRow label="通知与后台" subtitle="系统通知权限、后台连接状态" leading={<SettingsGlyph kind="bell" />}
+          onPress={() => navigate({ name: "settings_notifications" })} />
+        <ManagementRow label="手机能力与授权" leading={<SettingsGlyph kind="phone" />}
+          onPress={() => navigate({ name: "device_control" })} />
+        <ManagementRow label="外观与显示" leading={<SettingsGlyph kind="sun" />}
+          onPress={() => navigate({ name: "settings_appearance" })} />
+      </ManagementGroup>
+      <ManagementGroup title="应用">
+        <ManagementRow label="关于与更新" leading={<InfoIcon size={18} />} value={`v${version}`}
+          onPress={() => navigate({ name: "settings_about" })} />
+      </ManagementGroup>
+    </ManagementPage>
+  );
+}
+
+export function SettingsNotificationsScreen() {
+  const back = useAppStore((state) => state.back);
+  const navigate = useAppStore((state) => state.navigate);
+  const showToast = useAppStore((state) => state.showToast);
+  const api = useAppStore((state) => state.deps.notificationSettings);
+  const { snapshot, refresh } = useNotificationSettings(api);
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  async function run(action: () => Promise<void>, failure: string, reread = false) {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    try { await action(); }
+    catch { if (mounted.current) showToast(failure, "error"); }
+    finally {
+      pending.current = false;
+      if (mounted.current) {
+        setBusy(false);
+        if (reread) refresh();
+      }
+    }
+  }
+
+  const unknown = !api ? "不可用" : snapshot === undefined ? "读取中…" : "未知";
+  const showState = (value: boolean | undefined, yes: string, no: string) => value === true ? yes : value === false ? no : unknown;
+  const permission = snapshot?.notificationsEnabled;
+  const request = api?.requestPermission;
+  const openBackground = api?.openBackgroundSettings;
+  return (
+    <ManagementPage title="通知与后台" onBack={back}>
+      <ManagementGroup title="系统通知">
+        <ManagementRow label="系统通知权限" value={showState(permission, "已允许", "未允许")} />
+        {permission === false && snapshot?.canAskAgain && request ? (
+          <ManagementRow label="允许通知" disabled={busy} onPress={() => void run(request, "无法请求系统通知权限", true)} />
+        ) : null}
+        {api ? <ManagementRow label="打开系统设置" disabled={busy} onPress={() => void run(() => api.openSettings(), "无法打开系统设置")} /> : null}
+        <ManagementRow label="试发通知" leading={<SettingsGlyph kind="bell" />} value="当前版本不可用" />
+      </ManagementGroup>
+      <ManagementGroup title="通知通道">
+        {api?.channelsSupported === false ? <ManagementRow label="Android 此版本没有独立通知通道" /> : CHANNELS.map(([id, label]) => (
+          <ManagementRow key={id} label={label} value={showState(snapshot?.channels?.[id], "可接收", "接收受阻")} />
+        ))}
+      </ManagementGroup>
+      <ManagementGroup title="后台连接" hint="当前版本尚未提供逐台后台连接。">
+        <ManagementRow label="本机后台服务" value={showState(snapshot?.backgroundRunning, "运行中", "未运行")} />
+        <ManagementRow label="Android 后台限制" value={showState(snapshot?.backgroundRestricted, "受限", "未限制")} />
+        <ManagementRow label="后台已开启的电脑" value="不可用" />
+        <ManagementRow label="后台已连接的电脑" value="不可用" />
+        {openBackground ? <ManagementRow label="打开系统电池设置" disabled={busy}
+          onPress={() => void run(openBackground, "无法打开系统电池设置")} /> : null}
+        <ManagementRow label="管理各电脑的连接" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />
+      </ManagementGroup>
+    </ManagementPage>
+  );
+}
+
+export function SettingsAppearanceScreen() {
+  const back = useAppStore((state) => state.back);
+  const { settings, setMode, setFontScale, setSimplifiedShadows } = useTheme();
+  return (
+    <ManagementPage title="外观与显示" onBack={back}>
+      <ManagementGroup title="主题">
+        <AppearanceChoices<ThemeMode> label="深色模式" options={THEME_OPTIONS} value={settings.mode} onChange={setMode} />
+      </ManagementGroup>
+      <ManagementGroup title="显示">
+        <AppearanceChoices<FontScaleName> label="字号大小" options={FONT_OPTIONS} value={settings.fontScale} onChange={setFontScale} />
+        <ManagementRow label="简化渲染" subtitle="减少阴影与图层效果" value={(
+          <NeuSwitch value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows}
+            accessibilityLabel="简化渲染" accessibilityHint="减少阴影与图层效果" />
+        )} />
+      </ManagementGroup>
+    </ManagementPage>
+  );
+}
+
+function AppearanceChoices<T extends string>({ label, options, value, onChange }: {
+  label: string;
+  options: readonly { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  const colors = useCodexColors();
+  const { settings } = useTheme();
+  const scale = FONT_SCALE_FACTORS[settings.fontScale];
+  const window = useWindowDimensions();
+  const vertical = (window.width - 2 * (metrics.space.lg + metrics.space.md)) / (scale * window.fontScale) < 215;
+  return (
+    <View style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
+      <Text style={text(metrics.font.body * scale, { weight: "600", color: colors.text })}>{label}</Text>
+      <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: vertical ? "column" : "row",
+        padding: 3, gap: 3, borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.bgRow }}>
+        {options.map((option) => {
+          const selected = option.value === value;
+          return (
+            <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: selected }}
+              onPress={() => onChange(option.value)} style={({ pressed }) => ({ flex: vertical ? undefined : 1, minHeight: 44,
+                borderRadius: 9, alignItems: "center", justifyContent: "center", padding: 4,
+                backgroundColor: selected ? colors.bg : pressed ? colors.bgPill : "transparent" })}>
+              <Text style={text(metrics.font.body * scale, { color: selected ? colors.text : colors.textSecondary,
+                textAlign: "center", weight: selected ? "600" : "400" })}>{option.label}</Text>
+            </Pressable>
+          );
+        })}
       </View>
+    </View>
+  );
+}
 
-      <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.lg, paddingBottom: 40 }}>
-        {platformAccount && <PlatformAccountCard client={platformAccount} overlay={overlay} clipboard={clipboard} />}
+export function SettingsAboutScreen() {
+  const back = useAppStore((state) => state.back);
+  const version = useAppStore((state) => state.appVersion) ?? APP_VERSION_FALLBACK;
+  const versionCode = useAppStore((state) => state.appBuild?.versionCode ?? state.deps.appVersionCode);
+  const updateSupported = useAppStore((state) => state.updateSupported);
+  const updateStatus = useAppStore((state) => state.updateStatus);
+  const checkForUpdate = useAppStore((state) => state.checkForUpdate);
+  const diagnostics = useAppStore((state) => state.deps.diagnostics);
+  const [showUpdates, setShowUpdates] = useState(updateStatus.kind !== "idle");
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const versionLine = `Android · v${version}${versionCode !== undefined ? ` (${versionCode})` : ""}`;
+  return (
+    <ManagementPage title="关于与更新" onBack={back}>
+      <ManagementHero title="Cetus" subtitle={APP_BUILD_LABEL ? `${versionLine}\n构建 ${APP_BUILD_LABEL}` : versionLine}
+        leading={<Image source={whaleMark} style={{ width: 52, height: 52 }} resizeMode="contain" />} />
+      <ManagementGroup>
+        {updateSupported ? <ManagementRow label={showUpdates ? "应用更新" : "检查更新"} leading={<RefreshIcon size={18} />} expanded={showUpdates}
+          onPress={() => {
+            setShowUpdates(!showUpdates);
+            if (!showUpdates && updateStatus.kind === "idle") void checkForUpdate();
+          }} /> : <ManagementRow label="应用更新" leading={<RefreshIcon size={18} />} value="当前版本不可用" />}
+        <ManagementRow label="本地诊断" leading={<InfoIcon size={18} />} expanded={showDiagnostics} onPress={() => setShowDiagnostics(!showDiagnostics)} />
+      </ManagementGroup>
+      {showUpdates && updateSupported ? <AppUpdateCard /> : null}
+      {showDiagnostics ? <DiagnosticsCard runtime={diagnostics} /> : null}
+    </ManagementPage>
+  );
+}
 
-        <View style={{ gap: metrics.space.sm }}>
-
-          <Pressable accessibilityRole="button" accessibilityLabel="进入手机能力与授权" onPress={() => navigate({ name: "device_control" })} style={({ pressed }) => ({ padding: metrics.space.lg, borderRadius: 14, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border, flexDirection: "row", alignItems: "center", gap: metrics.space.md, opacity: pressed ? 0.75 : 1 })}>
-            <View style={{ flex: 1, gap: 4 }}>
-              <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>手机能力与授权</Text>
-
-            </View>
-            <ChevronRightIcon size={14} color={colors.textTertiary} />
-          </Pressable>
-          <DeviceToolsCard />
+function SettingsGlyph({ kind }: { kind: "bell" | "phone" | "sun" }) {
+  const { textSecondary: color } = useCodexColors();
+  if (kind === "phone") return (
+    <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ width: 11, height: 17, borderColor: color, borderWidth: 1.5, borderRadius: 3,
+        alignItems: "center", justifyContent: "flex-end", paddingBottom: 1.5 }}>
+        <View style={{ width: 3, height: 1, borderRadius: 1, backgroundColor: color }} />
+      </View>
+    </View>
+  );
+  if (kind === "bell") return (
+    <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ width: 11, height: 11, borderColor: color, borderWidth: 1.5, borderBottomWidth: 0,
+        borderTopLeftRadius: 6, borderTopRightRadius: 6 }} />
+      <View style={{ width: 15, height: 1.5, borderRadius: 1, backgroundColor: color }} />
+      <View style={{ width: 3, height: 1.5, marginTop: 2, borderRadius: 1, backgroundColor: color }} />
+    </View>
+  );
+  return (
+    <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ width: 8, height: 8, borderRadius: 4, borderWidth: 1.5, borderColor: color }} />
+      {[0, 45, 90, 135].map((angle) => (
+        <View key={angle} style={{ position: "absolute", top: 0, left: 8.25, width: 1.5, height: 18,
+          justifyContent: "space-between", transform: [{ rotate: `${angle}deg` }] }}>
+          <View style={{ height: 3, borderRadius: 1, backgroundColor: color }} />
+          <View style={{ height: 3, borderRadius: 1, backgroundColor: color }} />
         </View>
-
-        {/* Appearance Section */}
-        <View style={{ gap: metrics.space.sm }}>
-          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
-            外观与显示
-          </Text>
-          <Card style={{ gap: metrics.space.md }}>
-            <View style={{ gap: metrics.space.xs }}>
-              <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>深色模式</Text>
-              <NeuSegmented<ThemeMode>
-                value={settings.mode}
-                onChange={setMode}
-                accessibilityLabel="深色模式选择"
-                options={[
-                  { value: "system", label: "跟随系统" },
-                  { value: "light", label: "浅色" },
-                  { value: "dark", label: "深色" },
-                ]}
-              />
-            </View>
-
-            <View style={{ gap: metrics.space.xs }}>
-              <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>字号大小</Text>
-              <NeuSegmented<FontScaleName>
-                value={settings.fontScale}
-                onChange={setFontScale}
-                accessibilityLabel="字号选择"
-                options={[
-                  { value: "small", label: "小" },
-                  { value: "standard", label: "标准" },
-                  { value: "large", label: "大" },
-                ]}
-              />
-            </View>
-
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: metrics.space.xs }}>
-              <View style={{ gap: 2, flex: 1, paddingRight: metrics.space.md }}>
-                <Text style={text(metrics.font.small, { color: colors.text, weight: "500" })}>简化渲染</Text>
-                <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>减少阴影与图层效果</Text>
-              </View>
-              <NeuSwitch
-                value={settings.simplifiedShadows}
-                onValueChange={setSimplifiedShadows}
-                accessibilityLabel="简化渲染"
-              />
-            </View>
-          </Card>
-
-
-        </View>
-
-        {/* About Section */}
-        <View style={{ gap: metrics.space.sm }}>
-          <Text style={text(metrics.font.tiny, { color: colors.textTertiary, weight: "600", letterSpacing: 0.6 })}>
-            关于
-          </Text>
-          <Card style={{ gap: 4 }}>
-            <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>
-              Cetus v{appVersion ?? APP_VERSION_FALLBACK}{versionCode !== undefined ? ` (${versionCode})` : ""}
-            </Text>
-            <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>
-              {APP_BUILD_LABEL ? `构建 ${APP_BUILD_LABEL}` : "DeepSeek Harness 原生移动端控制台"}
-            </Text>
-          </Card>
-
-          {/*
-            APK update (docs/shared/protocol.md §15). Hidden entirely when the build cannot
-            self-update, rather than showing a button that always fails. The status
-            line is the single place that explains WHY an update was refused
-            (bad signature / expired / already newest), so a failed check never
-            looks like a dead button.
-          */}
-          {updateSupported ? <AppUpdateCard /> : null}
-          <DiagnosticsCard runtime={diagnostics} />
-        </View>
-      </ScrollView>
-
-      {/*
-        Toast host (the settings surface owns its chrome instead of using
-        ScreenScaffold). Without this, every `showToast` this screen triggers —
-        device-tool authorizations, folder grants, SAF picker cancellations —
-        only writes store state and expires unseen, so a pressed button looks
-        dead. Absolute-positioned and `pointerEvents="box-none"`, so it never
-        intercepts scroll or taps.
-      */}
-      <ToastHost />
+      ))}
     </View>
   );
 }

@@ -8,51 +8,43 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { PlatformBusinessConnectResult, PlatformBusinessStore, PlatformHostOverview } from "../store/platform-business.ts";
 import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
+import { computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
+import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
-import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountCard.tsx";
+import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, SectionHeader, text } from "../ui/codex/Primitives.tsx";
-import { CodexSheet, Drawer, DrawerSectionLabel, SheetRow } from "../ui/codex/Sheet.tsx";
-import { DotIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon } from "../ui/codex/icons.tsx";
-import { emptyList, failureLabel, instanceAvailability, refreshedList } from "../ui/codex/platform-account-view.ts";
+import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
+import { DotIcon, GearIcon, LaptopIcon, MailIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon } from "../ui/codex/icons.tsx";
+import { failureLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 
 export function PlatformHomeScreen({ visible, onNewSession }: {
   visible: boolean;
   onNewSession: (target: NewSessionDraftTarget) => void;
 }) {
-  const { platformAccount, platformBusiness, platformOverlay, platformRecent } = useAppStore(state => state.deps);
+  const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers } = useAppStore(state => state.deps);
   const session = platformAccount?.getAuthorizedSession();
   const colors = useCodexColors();
   if (!platformAccount || !session) return <View style={{ flex: 1, backgroundColor: colors.bg, justifyContent: "center", padding: metrics.space.xl }}>
     <Hint>平台账号不可用</Hint>
   </View>;
   return <Home key={session.loginSessionId} visible={visible} client={platformAccount} accountId={session.accountId}
-    loginSessionId={session.loginSessionId} business={platformBusiness} overlay={platformOverlay} recent={platformRecent}
+    loginSessionId={session.loginSessionId} business={platformBusiness} overlay={platformOverlay} recent={platformRecent} directory={platformComputers}
     onNewSession={onNewSession} />;
 }
 
 type RecentSnapshot = ReturnType<PlatformRecentSessions["getSnapshot"]>;
 type RecentHost = RecentSnapshot["hosts"][number];
 type ConnectFailure = Exclude<PlatformBusinessConnectResult, { ok: true }>;
-type Computer = { hostId: string; title: string; instance?: PlatformInstance; cached?: RecentHost };
+type Computer = { hostId: string; title: string; iconKey: ComputerIconKey; instance?: PlatformInstance; cached?: RecentHost };
 
 const noSubscription = () => () => {};
 const emptyRecent: RecentSnapshot = { preferredHostId: null, autoConnectSuppressed: false, hosts: [] };
 const noRecent = () => emptyRecent;
 const retryDelays = [1000, 3000, 8000] as const;
 
-function allowsCachedHost(instance: PlatformInstance, accountId: string) {
-  return instance.status === "enabled" && instance.approval === "approved"
-    && (instance.mode !== "exclusive" || instance.exclusiveOwnerAccountId === accountId);
-}
-
-function deniedHost(failure: ConnectFailure) {
-  return failure.stage !== "syncTime" && (failure.code === "permission/denied" || failure.code === "auth/binding-revoked"
-    || failure.code === "device/not-approved");
-}
-
 function retryable(failure: ConnectFailure) {
-  if (deniedHost(failure)) return false;
+  if (hostAccessDenied(failure)) return false;
   if ("recoverable" in failure) return failure.recoverable || failure.code === "instance/mode-blocked";
   if (failure.error !== "connection-unavailable") return false;
   switch (failure.code) {
@@ -63,7 +55,7 @@ function retryable(failure: ConnectFailure) {
   }
 }
 
-function Home({ visible, client, accountId, loginSessionId, business, overlay, recent, onNewSession }: {
+function Home({ visible, client, accountId, loginSessionId, business, overlay, recent, directory, onNewSession }: {
   visible: boolean;
   client: PlatformAccountClient;
   accountId: string;
@@ -71,6 +63,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
   business: PlatformBusinessStore | undefined;
   overlay: PlatformOverlay | undefined;
   recent: PlatformRecentSessions | undefined;
+  directory: PlatformComputers | undefined;
   onNewSession: (target: NewSessionDraftTarget) => void;
 }) {
   const colors = useCodexColors();
@@ -84,16 +77,14 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
   const homeVisible = useRef(visible);
   homeVisible.current = visible;
   const ready = phase === "ready";
-  const [instances, setInstances] = useState(emptyList<PlatformInstance>);
-  const [listing, setListing] = useState(false);
-  const [refreshRequest, setRefreshRequest] = useState(0);
-  const [selection, setSelection] = useState<{ hostId: string; reconnect: boolean } | null>(null);
+  const displayName = useSyncExternalStore(client.subscribeAccountProfile, client.getAccountDisplayName);
+  const instances = useSyncExternalStore(directory?.subscribe ?? noComputersSubscription, directory?.getSnapshot ?? emptyComputers);
+  const listing = instances.refreshing;
+  const [selection, setSelection] = useState<{ hostId: string; reconnect: boolean; retryDenied?: boolean } | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [retry, setRetry] = useState<{ hostId: string; attempts: number; nextAt: number | null } | null>(null);
   const [notice, setNotice] = useState("");
   const dial = useRef<{ hostId: string; controller: AbortController } | null>(null);
-  const discover = useRef<AbortController | null>(null);
-  const denied = useRef(new Set<string>());
   const [drawer, setDrawer] = useState(false);
   const [computerPicker, setComputerPicker] = useState(false);
   const [overviewRequest, setOverviewRequest] = useState(0);
@@ -113,10 +104,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
     const app = AppState.addEventListener("change", (next) => {
       if (next !== "active") {
         cancelDial();
-        discover.current?.abort();
         setRetry(null);
-      } else {
-        setRefreshRequest(request => request + 1);
       }
       setAppState(next);
     });
@@ -128,45 +116,6 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
     if (!foreground) setRetry(null);
   }, [cancelDial, foreground, ready]);
   useEffect(() => () => { dial.current?.controller.abort(); dial.current = null; }, []);
-
-  useEffect(() => {
-    if (!foreground) { setListing(false); return; }
-    const controller = new AbortController();
-    const { signal } = controller;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    async function load(attempt: number) {
-      if (signal.aborted || !isCurrentHome()) return;
-      discover.current = controller;
-      setListing(true);
-      const result = await client.listInstances({ signal }).catch(() => ({ ok: false, error: "network", recoverable: true } as const));
-      if (signal.aborted || !isCurrentHome()) return;
-      discover.current = null;
-      setListing(false);
-      if (result.ok) {
-        // The Gateway lists membership rows, including disabled members. Absence and restrictive
-        // host state are authoritative here; binding/activation verifies the phone grant separately.
-        const allowed = result.value.filter(instance => allowsCachedHost(instance, accountId)).map(instance => instance.hostId);
-        if (dial.current && !allowed.includes(dial.current.hostId)) cancelDial();
-        const connected = business?.getSnapshot().active;
-        const scope = client.getScope();
-        if (scope?.accountId === accountId && !allowed.includes(scope.hostId)) business?.noteDraftHostDenied(scope.hostId);
-        if (connected?.accountId === accountId && !allowed.includes(connected.hostId)) business?.disconnect();
-        recent?.reconcileHosts(allowed);
-      }
-      setInstances(previous => refreshedList(previous, result, Date.now()));
-      const delay = retryDelays[attempt];
-      const recheck = result.ok ? result.value.some(instance => instance.pendingModeOperationId !== null) : result.recoverable;
-      if (recheck && delay !== undefined) timer = setTimeout(() => void load(attempt + 1), delay);
-    }
-
-    void load(0);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-      if (discover.current === controller) discover.current = null;
-    };
-  }, [accountId, business, cancelDial, client, foreground, isCurrentHome, ready, recent, refreshRequest]);
 
   useEffect(() => {
     if (active === null) return;
@@ -186,17 +135,20 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
   const targetInstance = instances.rows?.find(instance => instance.hostId === targetHostId);
   const targetCache = hosts.find(host => host.hostId === targetHostId);
   const targetCanConnect = targetInstance ? instanceAvailability(targetInstance, accountId).connect : instances.rows === null && Boolean(targetCache);
-  const targetLabel = targetInstance?.displayName || targetCache?.displayName || targetHostId;
+  const targetOriginalName = targetInstance?.displayName || targetCache?.displayName || targetHostId;
+  const targetDenied = targetHostId !== null && instances.denied.has(targetHostId) && !selection?.retryDenied;
 
   useEffect(() => {
-    if (!foreground || !ready || !business || !targetHostId || !targetLabel || !targetCanConnect
-      || active || listing || connectingId || denied.current.has(targetHostId)) return;
+    if (!foreground || !ready || !business || !targetHostId || !targetOriginalName || !targetCanConnect
+      || active || listing || connectingId || targetDenied) return;
     const previous = retry?.hostId === targetHostId ? retry : null;
     if (previous?.nextAt === null) return;
     const attempts = previous?.attempts ?? 0;
     const timer = setTimeout(() => {
       const registrationId = overlay?.getReadyRegistrationId();
-      if (!registrationId || discover.current || dial.current || business.getSnapshot().active || !isCurrentHome()) return;
+      const current = directory?.getSnapshot();
+      if (!registrationId || current?.refreshing || dial.current || business.getSnapshot().active || !isCurrentHome()) return;
+      if (current?.rows && !current.rows.some(row => row.hostId === targetHostId && instanceAvailability(row, accountId).connect)) return;
       const controller = new AbortController();
       const { signal } = controller;
       dial.current = { hostId: targetHostId, controller };
@@ -204,12 +156,13 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
       setNotice("");
       // A successful socket that closes immediately also consumes a retry until it stays connected.
       const delay = retryDelays[attempts];
-      void business.connect({ hostId: targetHostId, displayName: targetLabel, registrationId, signal })
+      void business.connect({ hostId: targetHostId, displayName: targetOriginalName, registrationId, signal })
         .catch(() => ({ ok: false, error: "connection-unavailable" } as const)).then((result: PlatformBusinessConnectResult) => {
           if (signal.aborted || !isCurrentHome() || dial.current?.controller !== controller) return;
           if (!result.ok) {
-            if (deniedHost(result)) denied.current.add(targetHostId);
-            setNotice(failureLabel(result, `连接${targetLabel}`));
+            if (hostAccessDenied(result)) setSelection(current => current?.hostId === targetHostId ? { ...current, retryDenied: false } : current);
+            const label = computerPresentation(directory?.getSnapshot() ?? emptyComputers(), targetHostId, targetOriginalName).title;
+            setNotice(failureLabel(result, `连接${label}`));
           }
           setRetry({ hostId: targetHostId, attempts: attempts + 1,
             nextAt: delay !== undefined && (result.ok || retryable(result)) ? Date.now() + delay : null });
@@ -220,8 +173,8 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
         });
     }, Math.max(0, (previous?.nextAt ?? 0) - Date.now()));
     return () => clearTimeout(timer);
-  }, [active, business, connectingId, foreground, instances, isCurrentHome, listing, overlay, ready, retry,
-    targetCanConnect, targetHostId, targetLabel]);
+  }, [accountId, active, business, connectingId, directory, foreground, isCurrentHome, listing, overlay, ready, retry,
+    targetCanConnect, targetDenied, targetHostId, targetOriginalName]);
 
   useEffect(() => {
     setOverview(new Map());
@@ -254,28 +207,30 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
       if (!signal.aborted) setOverviewBusy(false);
     })();
     return () => { controller.abort(); app.remove(); clearTimeout(expiry); };
-  }, [accountId, active, business, computerPicker, connectingId, foreground, isCurrentHome, instances, overlay, overviewRequest, ready]);
+  }, [accountId, active, business, computerPicker, connectingId, foreground, isCurrentHome, instances.rows, instances.failure, overlay, overviewRequest, ready]);
 
   const closeComputerPicker = () => {
     setComputerPicker(false);
     setOverviewRequest(0);
   };
   const computers = new Map<string, Computer>();
-  for (const instance of instances.rows ?? []) computers.set(instance.hostId, { hostId: instance.hostId, title: instance.displayName, instance });
+  for (const instance of instances.rows ?? []) {
+    computers.set(instance.hostId, { hostId: instance.hostId, ...computerPresentation(instances, instance.hostId), instance });
+  }
   for (const cached of hosts) {
     const listed = computers.get(cached.hostId);
     if (listed) listed.cached = cached;
-    else computers.set(cached.hostId, { hostId: cached.hostId, title: cached.displayName, cached });
+    else computers.set(cached.hostId, { hostId: cached.hostId, ...computerPresentation(instances, cached.hostId, cached.displayName), cached });
   }
   if (active && !computers.has(active.hostId)) {
-    computers.set(active.hostId, { hostId: active.hostId, title: business?.getSnapshot().hostLabel || active.hostId });
+    computers.set(active.hostId, { hostId: active.hostId, ...computerPresentation(instances, active.hostId, business?.getSnapshot().hostLabel) });
   }
   const selectedComputer = (active ? computers.get(active.hostId) : undefined)
     ?? (selection ? computers.get(selection.hostId) : undefined)
     ?? (targetHostId ? computers.get(targetHostId) : undefined)
     ?? hosts.map(host => computers.get(host.hostId)).find(Boolean);
   const selectedId = selectedComputer?.hostId;
-  const cachedSessions = selectedComputer?.cached && <CachedSessions host={selectedComputer.cached} />;
+  const cachedSessions = selectedComputer?.cached && <CachedSessions host={selectedComputer.cached} computerTitle={selectedComputer.title} />;
   const live = business && active && (ready || phase === "retrying");
   const connected = Boolean(live) && ready;
   const activeStatus = connected ? "已连接" : phase === "retrying" ? "网络重试中" : "未连接";
@@ -284,17 +239,16 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
 
   function refreshComputers() {
     if (!dial.current) setRetry(null);
-    setRefreshRequest(request => request + 1);
+    void directory?.refresh();
     if (!ready) overlay?.refresh({ recover: true });
   }
 
   function chooseComputer(hostId: string) {
     Keyboard.dismiss();
     cancelDial();
-    denied.current.delete(hostId);
     setRetry(null);
     setNotice("");
-    setSelection({ hostId, reconnect: true });
+    setSelection({ hostId, reconnect: true, retryDenied: true });
     setOverviewRequest(0);
     const current = business?.getSnapshot().active;
     if (current && current.hostId !== hostId) business?.disconnect();
@@ -304,7 +258,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
   function computerStatus(computer: Computer) {
     if (connectingId === computer.hostId) return "正在连接";
     if (active?.hostId === computer.hostId) return activeStatus;
-    if (denied.current.has(computer.hostId)) return "平台拒绝访问";
+    if (instances.denied.has(computer.hostId)) return "平台拒绝访问";
     const available = computer.instance && instanceAvailability(computer.instance, accountId);
     if (available && !available.connect) return available.reason;
     return computer.cached ? "未连接 · 有本机缓存" : available?.reason ?? "未连接";
@@ -322,12 +276,12 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
         {onSearch ? <MenuButton label="搜索会话" onPress={onSearch}><SearchIcon color={colors.text} /></MenuButton>
           : <MenuButton label="刷新电脑" disabled={listing} onPress={refreshComputers}><RefreshIcon color={colors.text} /></MenuButton>}
       </View>
-      {computers.size > 0 && <View style={[styles.computerRail, { borderBottomColor: colors.hairline }]}>
+      <View style={[styles.computerRail, { borderBottomColor: colors.hairline }]}>
         <ComputerRail offset={computerOffset}>
           {[...computers.values()].map(computer => {
             const selected = selectedId === computer.hostId;
             const pressable = active?.hostId !== computer.hostId && connectingId !== computer.hostId && canChoose(computer);
-            return <ComputerChip key={computer.hostId} title={computer.title} status={computerStatus(computer)}
+            return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={computerStatus(computer)}
               dotColor={connectingId === computer.hostId ? colors.warn : active?.hostId === computer.hostId ? activeColor : colors.textTertiary}
               selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
           })}
@@ -337,7 +291,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
             <DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} />
           </View>
         </MenuButton>
-      </View>}
+      </View>
       {cachedSessions && !live && <Hint style={styles.pickerHint}>
         {connectingId ? "正在连接电脑…" : notice ? "暂时无法连接电脑" : ready ? "电脑未连接" : phase ? overlayLabels[phase] : "托管网络服务不可用"}
       </Hint>}
@@ -345,7 +299,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
     </>;
   }
   return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: StatusBar.currentHeight ?? 24 }}>
-    {live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} renderHeader={header}
+    {live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} computerTitle={selectedComputer?.title} renderHeader={header}
       initialSessionFallback={cachedSessions} onNewSession={onNewSession} /> : <>
       {header()}
       {cachedSessions ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
@@ -371,7 +325,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
           closeComputerPicker();
           chooseComputer(computer.hostId);
         } : undefined;
-        return <ComputerPickerRow key={computer.hostId} title={computer.title} mode={mode} status={computerStatus(computer)}
+        return <ComputerPickerRow key={computer.hostId} title={computer.title} iconKey={computer.iconKey} mode={mode} status={computerStatus(computer)}
           summary={overviewLabel(overview.get(computer.hostId))} selected={selectedId === computer.hostId} connected={connectedHere && connected}
           onPress={onPress} />;
       })}
@@ -379,6 +333,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
       {!ready && <Hint style={styles.pickerHint}>{phase ? overlayLabels[phase] : "托管网络服务不可用"}</Hint>}
       {!!notice && <Hint style={styles.pickerHint}>{notice}</Hint>}
       {!!listNotice && <Hint style={styles.pickerHint}>{listNotice}</Hint>}
+      <SheetRow icon={<ComputerIcon />} title="电脑管理" onPress={() => { closeComputerPicker(); navigate({ name: "computers" }); }} />
       {!listing ? <SheetRow icon={<RefreshIcon />} title="刷新电脑" onPress={refreshComputers} />
         : <Hint style={styles.pickerHint}>正在刷新电脑…</Hint>}
       {business && selectedId && (active || connectingId || targetHostId === selectedId) &&
@@ -393,19 +348,24 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
         }} />}
     </CodexSheet>
     <Drawer visible={visible && drawer} onClose={() => setDrawer(false)} title="Cetus"
-      brand={<Image source={whaleMark} style={{ width: 44, height: 44 }} resizeMode="contain" />}>
-      <DrawerSectionLabel>应用</DrawerSectionLabel>
-      <SheetRow title="本地助手" onPress={() => { setDrawer(false); navigate({ name: "local_assistant" }); }} />
+      brand={<Image source={whaleMark} style={{ width: 34, height: 34 }} resizeMode="contain" />}>
+      <View style={[styles.accountEntry, { backgroundColor: colors.bgRow, borderColor: colors.border }]}>
+        <SheetRow title={displayName} note="账号管理" accessibilityLabel={`${displayName}，账号管理`}
+          icon={<Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{[...displayName][0]}</Text>}
+          onPress={() => { setDrawer(false); navigate({ name: "platform_account" }); }} />
+      </View>
+      <SheetRow title="本机助手" icon={<MailIcon />} onPress={() => { setDrawer(false); navigate({ name: "local_assistant" }); }} />
+      <SheetRow title="电脑管理" icon={<ComputerIcon />} onPress={() => { setDrawer(false); navigate({ name: "computers" }); }} />
       <SheetRow title="设置" icon={<GearIcon />} onPress={() => { setDrawer(false); navigate({ name: "settings" }); }} />
     </Drawer>
   </View>;
 }
 
-function CachedSessions({ host }: { host: RecentHost }) {
+function CachedSessions({ host, computerTitle }: { host: RecentHost; computerTitle: string }) {
   const colors = useCodexColors();
   return <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: metrics.space.xxl }}>
     <SectionHeader title="最近打开的会话" />
-    <Hint style={styles.pickerHint}>本机缓存 · 仅供查看</Hint>
+    <Hint style={styles.pickerHint}>{computerTitle} · 本机缓存 · 仅供查看</Hint>
     {host.sessions.length === 0 && <Hint style={styles.pickerHint}>此电脑暂无已打开的会话</Hint>}
     {host.sessions.map(session => {
       const opened = `打开于 ${new Date(session.openedAt).toLocaleString()}`;
@@ -450,8 +410,9 @@ function ComputerRail({ offset, children }: { offset: RefObject<number>; childre
   </ScrollView>;
 }
 
-function ComputerChip({ title, status, dotColor, selected, disabled, onPress }: {
+function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, onPress }: {
   title: string;
+  iconKey: ComputerIconKey;
   status: string;
   dotColor: string;
   selected: boolean;
@@ -467,7 +428,7 @@ function ComputerChip({ title, status, dotColor, selected, disabled, onPress }: 
       opacity: pressed ? 0.7 : 1,
     }]}>
     <DotIcon color={dotColor} />
-    <LaptopIcon size={15} color={colors.textSecondary} />
+    <ComputerIcon iconKey={iconKey} size={15} color={colors.textSecondary} />
     <Text numberOfLines={1} style={text(metrics.font.body, { flexShrink: 1, color: disabled && !selected ? colors.textSecondary : colors.text,
       weight: selected ? "600" : "500" })}>{title}</Text>
   </Pressable>;
@@ -482,8 +443,9 @@ function overviewLabel(summary: PlatformHostOverview | "loading" | "unavailable"
     summary.pending === undefined ? "待处理状态未知" : `待处理 ${summary.pending}`, `${at} 查询`].join(" · ");
 }
 
-function ComputerPickerRow({ title, mode, status, summary, selected, connected, onPress }: {
+function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, connected, onPress }: {
   title: string;
+  iconKey: ComputerIconKey;
   mode?: string;
   status: string;
   summary?: string | undefined;
@@ -495,7 +457,7 @@ function ComputerPickerRow({ title, mode, status, summary, selected, connected, 
   const detail = mode ? `${mode} · ${status}` : status;
   return <ListRow onPress={onPress} accessibilityLabel={[title, detail, summary].filter(Boolean).join("，")}
     style={[styles.pickerRow, { backgroundColor: selected ? colors.bgRow : "transparent" }]}>
-    <View style={styles.pickerIcon}><LaptopIcon color={connected ? colors.online : colors.textSecondary} /></View>
+    <View style={styles.pickerIcon}><ComputerIcon iconKey={iconKey} color={connected ? colors.online : colors.textSecondary} /></View>
     <View style={{ flex: 1, gap: 2 }}>
       <Text style={text(metrics.font.body, { weight: selected ? "600" : "500", color: colors.text })}>{title}</Text>
       <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>{detail}</Text>
@@ -509,7 +471,8 @@ const styles = StyleSheet.create({
   icon: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
   computerRail: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderBottomWidth: StyleSheet.hairlineWidth,
     paddingLeft: metrics.space.lg, paddingRight: metrics.space.sm, paddingVertical: metrics.space.sm },
-  computerScroll: { flexGrow: 0, flexShrink: 1 },
+  computerScroll: { flex: 1 },
+  accountEntry: { marginHorizontal: metrics.space.lg, marginBottom: metrics.space.md, borderRadius: 16, borderWidth: 1, overflow: "hidden" },
   computerChips: { gap: metrics.space.sm, alignItems: "center" },
   computerChip: { maxWidth: 195, minHeight: 44, paddingHorizontal: 14, paddingVertical: metrics.space.sm,
     flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderRadius: 22, borderWidth: 1 },

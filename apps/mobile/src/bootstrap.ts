@@ -54,6 +54,8 @@ import { createPlatformNotificationRuntime } from "./native/platform-notificatio
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
+import { PlatformComputers } from "./store/platform-computers.ts";
+import { createNotificationSettings } from "./native/notification-settings.ts";
 import { resolveAppVersion } from "./version.ts";
 
 export const APP_PLATFORM = "android";
@@ -107,6 +109,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformAccount: PlatformAccountClient | undefined;
   let platformBusiness: PlatformBusinessStore | undefined;
   let platformRecent: PlatformRecentSessions | undefined;
+  let platformComputers: PlatformComputers | undefined;
   let update: ApkUpdateBridge | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
@@ -151,7 +154,16 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         throw new Error("Platform account state could not be recovered: " + initialized.error);
       }
       await recent.init(platformClient.getAuthorizedSession());
-      platformClient.subscribeSession(() => recent.setSession(platformClient.getAuthorizedSession()));
+      const computers = new PlatformComputers({ account: platformClient, storage: platformStorage,
+        onListVerified: allowed => platformBusiness?.reconcileHosts(allowed) });
+      computers.syncSession();
+      const loadRecentDisplay = () => computers.loadPreferences(recent.getSnapshot().hosts.map(row => row.hostId));
+      loadRecentDisplay();
+      recent.subscribe(loadRecentDisplay);
+      platformClient.subscribeSession(() => {
+        computers.syncSession();
+        recent.setSession(platformClient.getAuthorizedSession());
+      });
       platformBusiness = new PlatformBusinessStore({
         account: platformClient,
         platformId: PLATFORM_AUTHORITY_ID,
@@ -162,13 +174,16 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         settings: settingsStore,
         newSessionSettings: createSecureStore("dsh-mobile/new-session-drafts/v1/", { strict: true }),
         recent,
+        onHostAccessChecked: result => computers.noteHostAccess(result),
       });
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {
         onRegistrationChecked: registration => {
+          computers.confirmRegistration(registration);
           if (recent.confirmRegistration(registration)) platformBusiness?.disconnect();
         },
       });
       platformRecent = recent;
+      platformComputers = computers;
       platformAccount = platformClient;
     } catch {
       // Invalid origin config: leave the platform account unwired rather than silently falling
@@ -249,6 +264,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformOverlay ? { platformOverlay } : {}),
     ...(platformBusiness ? { platformBusiness } : {}),
     ...(platformRecent ? { platformRecent } : {}),
+    ...(platformComputers ? { platformComputers } : {}),
+    notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({
       appVersion,
       ...(installedBuild === undefined ? {} : { appVersionCode: installedBuild.versionCode }),

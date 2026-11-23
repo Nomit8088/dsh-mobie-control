@@ -62,6 +62,7 @@ import {
   parsePlatformTimeRequest,
   parsePlatformTimeResponse,
   parsePlatformTrustState,
+  parsePublicPlatformOrigin,
   recordPlatformSignedLifetime,
   rotatePlatformKeyset,
   sha256,
@@ -107,10 +108,14 @@ import {
 } from "../contracts/platform-transport.ts";
 import {
   PLATFORM_REFRESH_WINDOW_MS,
+  createPlatformAccountProfileRecord,
   createPlatformSessionRecord,
+  parsePlatformAccountProfileRecord,
   parsePlatformLoginResult,
   parsePlatformSessionRecord,
+  platformAccountProfileStorageKey,
   platformLoginStorageKey,
+  type PlatformAccountProfile,
   type PlatformSessionRecord,
 } from "../contracts/platform-session.ts";
 import {
@@ -428,8 +433,11 @@ export class PlatformAccountClient {
   private readonly digest: (bytes: Uint8Array) => Promise<Uint8Array>;
 
   private generation: PlatformTransportGeneration;
+  private loginEpoch = 0;
   private session: PlatformSessionRecord | null = null;
   private readonly sessionListeners = new Set<() => void>();
+  private accountProfile: PlatformAccountProfile | null = null;
+  private readonly profileListeners = new Set<() => void>();
   private rejectedLoginId: string | null = null;
 
   private rejectLogin(record: PlatformSessionRecord): void {
@@ -440,9 +448,9 @@ export class PlatformAccountClient {
     this.publishSession(null);
     // Refresh can be called from a logout already holding the lifecycle queue.
     // Queue durable retirement and leave any subsequently committed login intact.
-    void this.withLifecycle(async () => {
+    void this.withLifecycle(() => this.withSessionWrites(async () => {
       if (this.session === null) await this.retireLocal();
-    });
+    }));
   }
 
   readonly subscribeSession = (listener: () => void): (() => void) => {
@@ -450,9 +458,37 @@ export class PlatformAccountClient {
     return () => { this.sessionListeners.delete(listener); };
   };
 
-  private publishSession(session: PlatformSessionRecord | null): void {
+  readonly subscribeAccountProfile = (listener: () => void): (() => void) => {
+    this.profileListeners.add(listener);
+    return () => { this.profileListeners.delete(listener); };
+  };
+
+  readonly getAccountProfile = (): PlatformAccountProfile | null =>
+    this.getAuthorizedSession() === null ? null : this.accountProfile;
+
+  readonly getAccountDisplayName = (): string => this.getAccountProfile()?.displayName ?? "平台账号";
+
+  getPlatformOrigin(): string {
+    return this.origin;
+  }
+
+  getAccountCenterUrl(): string | null {
+    const origin = parsePublicPlatformOrigin(this.origin);
+    return origin === null ? null : `${origin}/me`;
+  }
+
+  private publishSession(session: PlatformSessionRecord | null, profile: PlatformAccountProfile | null = null): void {
+    const previous = this.accountProfile;
+    const profileChanged = previous?.accountId !== profile?.accountId || previous?.username !== profile?.username
+      || previous?.displayName !== profile?.displayName;
     this.session = session;
+    if (profileChanged) this.accountProfile = profile;
     for (const listener of this.sessionListeners) listener();
+    if (profileChanged) {
+      for (const listener of this.profileListeners) {
+        try { listener(); } catch { /* A profile observer cannot interrupt account operations. */ }
+      }
+    }
   }
 
   /** Only an unexpired local login can mount the protected navigation tree. */
@@ -484,7 +520,13 @@ export class PlatformAccountClient {
   private timeFutureSchema = false;
 
   private pendingRefresh: PendingRefresh | null = null;
-  private refreshInFlight: Promise<PlatformAccountResult<PlatformSessionRecord>> | null = null;
+  private refreshInFlight: {
+    readonly session: PlatformSessionRecord;
+    readonly promise: Promise<PlatformAccountResult<PlatformSessionRecord>>;
+  } | null = null;
+  // Refresh performs HTTP outside the lifecycle queue because logout may refresh its access token.
+  // Serialize its disk commit with login and retirement so a delayed write cannot revive old data.
+  private sessionWriteTail: Promise<unknown> = Promise.resolve();
   private readonly installedVersion: PlatformAppVersionReport | null;
   private versionReport: {
     loginSessionId: string;
@@ -536,6 +578,12 @@ export class PlatformAccountClient {
     return run;
   }
 
+  private withSessionWrites<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.sessionWriteTail.then(task, task);
+    this.sessionWriteTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   /** Fires the synchronous invalidation observer; an observer throw must never break fencing. */
   private fireInvalidation(reason: PlatformInvalidationReason, bindingOnly = false): void {
     if (this.timeline.length > 0) this.publishTimeline([]);
@@ -576,6 +624,7 @@ export class PlatformAccountClient {
   }
 
   private bumpAll(): void {
+    this.loginEpoch++;
     this.generation = {
       bootId: this.generation.bootId,
       connectionGeneration: this.generation.connectionGeneration + 1,
@@ -590,7 +639,11 @@ export class PlatformAccountClient {
    * Loads the persisted single-account session + scope into memory and validates them against the
    * current install device key. A future-schema record is never reinterpreted (and never deleted).
    */
-  async init(): Promise<PlatformAccountResult<void>> {
+  init(): Promise<PlatformAccountResult<void>> {
+    return this.withLifecycle(() => this.withSessionWrites(() => this.initInner()));
+  }
+
+  private async initInner(): Promise<PlatformAccountResult<void>> {
     try {
       const identity = await this.crypto.ensureIdentity();
       this.deviceId = identity.deviceId;
@@ -647,7 +700,8 @@ export class PlatformAccountClient {
               await this.store.delete(platformLoginStorageKey(identity.deviceId));
               this.fireInvalidation("expired");
             } else {
-              this.publishSession(parsed.record);
+              const profile = await this.loadAccountProfile(parsed.record);
+              this.publishSession(parsed.record, profile);
             }
           } else {
             // Belongs to a different device key (reinstall/forget): never trust it, retire it.
@@ -660,6 +714,8 @@ export class PlatformAccountClient {
           await this.store.delete(platformLoginStorageKey(identity.deviceId));
         }
       }
+
+      if (this.session === null && !this.futureSchemaBlocked) await this.storeAccountProfile(identity.deviceId, null);
 
       const rawScope = await this.store.get(PLATFORM_SCOPE_RECORD_KEY);
       if (rawScope !== null) {
@@ -1074,6 +1130,10 @@ export class PlatformAccountClient {
       absoluteExpiresAt: parsed.absoluteExpiresAt,
     });
 
+    return this.withSessionWrites(() => this.commitLogin(record, parsed.profile));
+  }
+
+  private async commitLogin(record: PlatformSessionRecord, profile: PlatformAccountProfile | null): Promise<PlatformAccountResult<PlatformSessionRecord>> {
     // Account switch: retire the previous account's scoped state and commit the new session as ONE
     // durable transition. Order: write a typed "switch" marker (old scope + new identities) BEFORE any
     // delete, retire old partitions, persist the new session, THEN clear the marker. A failure at any
@@ -1105,31 +1165,32 @@ export class PlatformAccountClient {
         return fail("storage", true);
       }
     }
-    this.publishSession(record);
+    await this.storeAccountProfile(record.deviceId, profile === null ? null : createPlatformAccountProfileRecord(record, profile));
+    this.publishSession(record, profile);
     this.onRegistrationChanged?.();
     void this.reportInstalledVersion();
     return ok(record);
   }
 
-  /** Refreshes the access token. Concurrent callers share one in-flight refresh. */
+  /** Refreshes the access token. Concurrent callers for the same session share one refresh. */
   refresh(): Promise<PlatformAccountResult<PlatformSessionRecord>> {
-    if (this.refreshInFlight !== null) return this.refreshInFlight;
-    const run = this.doRefresh();
-    this.refreshInFlight = run;
-    void run.finally(() => {
-      if (this.refreshInFlight === run) this.refreshInFlight = null;
-    });
-    return run;
+    const current = this.session;
+    if (current === null) return Promise.resolve(fail("not-logged-in", false));
+    if (this.refreshInFlight?.session === current) return this.refreshInFlight.promise;
+    const promise = this.doRefresh(current);
+    this.refreshInFlight = { session: current, promise };
+    const clear = () => {
+      if (this.refreshInFlight?.promise === promise) this.refreshInFlight = null;
+    };
+    void promise.then(clear, clear);
+    return promise;
   }
 
-  private async doRefresh(): Promise<PlatformAccountResult<PlatformSessionRecord>> {
-    const current = this.session;
-    if (current === null) return fail("not-logged-in", false);
-    // Capture the exact principal + generation this refresh is bound to. A concurrent login/switch/
-    // logout (or a rotate) during the await MUST fence the reply — never commit it to the new account.
-    const capturedGeneration = this.generation;
-    const capturedLoginSessionId = current.loginSessionId;
-    const capturedAccountId = current.accountId;
+  private async doRefresh(current: PlatformSessionRecord): Promise<PlatformAccountResult<PlatformSessionRecord>> {
+    const generation = this.generation;
+    const loginEpoch = this.loginEpoch;
+    const currentLogin = () => this.loginEpoch === loginEpoch && this.getAuthorizedSession() === current;
+    const currentRequest = () => currentLogin() && platformGenerationMatches(generation, this.generation);
     const now = this.clock();
     if (now >= current.absoluteExpiresAt) {
       // Login absolute lifetime reached: must reauthenticate; a refresh may never extend it.
@@ -1139,11 +1200,9 @@ export class PlatformAccountClient {
 
     let pending = this.pendingRefresh;
     if (pending === null || now >= pending.deadline || pending.token !== current.refreshToken) {
-      pending = {
-        requestId: await this.makeRequestId(),
-        deadline: now + PLATFORM_REFRESH_WINDOW_MS,
-        token: current.refreshToken,
-      };
+      const requestId = await this.makeRequestId();
+      if (!currentRequest()) return fail("stale-generation", true);
+      pending = { requestId, deadline: now + PLATFORM_REFRESH_WINDOW_MS, token: current.refreshToken };
       this.pendingRefresh = pending;
     }
 
@@ -1154,6 +1213,7 @@ export class PlatformAccountClient {
       identity: { deviceId: this.deviceId ?? current.deviceId, publicKey: null, hostId: null, registrationId: null },
       credential: { scheme: "bearer", token: current.refreshToken },
     });
+    if (!currentRequest()) return fail("stale-generation", true);
     if (!res.ok) {
       if (res.status === 401) this.rejectLogin(current);
       return res;
@@ -1167,20 +1227,11 @@ export class PlatformAccountClient {
     const parsed = parsePlatformLoginResult(safeJson(res.value.body));
     if (parsed === null) return fail("invalid-response", false);
     if (parsed.accountId !== current.accountId) return fail("invalid-response", false);
-    if (parsed.loginSessionId !== capturedLoginSessionId) return fail("invalid-response", false);
+    if (parsed.loginSessionId !== current.loginSessionId) return fail("invalid-response", false);
     if (parsed.deviceKeyFingerprint !== current.deviceKeyFingerprint) return fail("invalid-response", false);
     if (parsed.rotation <= current.rotation) return fail("invalid-response", false);
     // A refresh MUST NOT extend the login absolute expiry.
     if (parsed.absoluteExpiresAt !== current.absoluteExpiresAt) return fail("invalid-response", false);
-    // Post-await fence: if a login/switch/logout (or rotate) advanced the generation or swapped the
-    // session identity while we awaited, the reply belongs to a superseded principal — drop it.
-    if (!platformGenerationMatches(capturedGeneration, this.generation)) {
-      return fail("stale-generation", true);
-    }
-    if (this.session === null || this.session.loginSessionId !== capturedLoginSessionId || this.session.accountId !== capturedAccountId) {
-      return fail("stale-generation", true);
-    }
-
     const next = createPlatformSessionRecord({
       platformOrigin: current.platformOrigin,
       platformId: current.platformId,
@@ -1195,15 +1246,22 @@ export class PlatformAccountClient {
       absoluteExpiresAt: current.absoluteExpiresAt,
     });
 
-    const written = await this.persistSession(next);
-    if (!written.ok) {
-      // Storage failed: keep the old durable record + pending requestId so a retry can recover the
-      // gateway's already-committed reply within the 30s window.
-      return written;
-    }
-    this.publishSession(next);
-    this.pendingRefresh = null;
-    return ok(next);
+    return this.withSessionWrites(async () => {
+      if (!currentRequest()) return fail("stale-generation", true);
+      const written = await this.persistSession(next);
+      // Keep the same requestId after a storage failure so the server reply can be recovered.
+      if (!written.ok) return written;
+      if (!currentLogin()) return fail("stale-generation", true);
+      if (parsed.profile !== null) {
+        await this.storeAccountProfile(next.deviceId, createPlatformAccountProfileRecord(next, parsed.profile));
+      }
+      if (!currentLogin()) return fail("stale-generation", true);
+      const requestStillCurrent = currentRequest();
+      this.pendingRefresh = null;
+      // A completed credential rotation and profile belong to the active login across task changes.
+      this.publishSession(next, parsed.profile ?? this.accountProfile);
+      return requestStillCurrent ? ok(next) : fail("stale-generation", true);
+    });
   }
 
   /** Ensures a non-expired access token, refreshing transparently when needed. */
@@ -1254,8 +1312,13 @@ export class PlatformAccountClient {
    * from the gateway sets `serverRevoked:true`; a storage failure aborts with a recoverable error
    * and never clears memory as if logout succeeded.
    */
-  logout(options: { offline?: boolean; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<PlatformLogoutOutcome>> {
-    return this.withLifecycle(() => this.logoutInner(options));
+  logout(options: { offline?: boolean; signal?: AbortSignal; timeoutMs?: number; expectedLoginSessionId?: string } = {}): Promise<PlatformAccountResult<PlatformLogoutOutcome>> {
+    return this.withLifecycle(() => {
+      if (options.expectedLoginSessionId !== undefined && this.getAuthorizedSession()?.loginSessionId !== options.expectedLoginSessionId) {
+        return Promise.resolve(fail("stale-generation", false));
+      }
+      return this.logoutInner(options);
+    });
   }
 
   private async logoutInner(options: { offline?: boolean; signal?: AbortSignal; timeoutMs?: number }): Promise<PlatformAccountResult<PlatformLogoutOutcome>> {
@@ -1283,7 +1346,7 @@ export class PlatformAccountClient {
       }
     }
 
-    const retired = await this.retireLocal();
+    const retired = await this.withSessionWrites(() => this.retireLocal());
     if (!retired.ok) return retired;
     return ok({ serverRevoked, localRetired: true });
   }
@@ -1291,9 +1354,11 @@ export class PlatformAccountClient {
   // ----- registration / discovery / lease --------------------------------
 
   async registerPhone(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<PhoneRegistration>> {
+    const generation = this.generation;
     const access = await this.access();
     if (!access.ok) return access;
     const identity = await this.crypto.ensureIdentity();
+    if (!platformGenerationMatches(generation, this.generation)) return fail("stale-generation", true);
     const res = await this.proven({
       path: PLATFORM_REGISTER_PHONE_PATH,
       method: "POST",
@@ -1306,7 +1371,8 @@ export class PlatformAccountClient {
     if (!res.ok) return res;
     if (res.value.status !== 200 && res.value.status !== 202) return statusFailure(res.value.status, res.value.body);
     const registration = parsePhoneRegistration(safeJson(res.value.body));
-    if (registration === null) return fail("invalid-response", false);
+    if (!registration || registration.accountId !== access.value.accountId || registration.deviceId !== access.value.deviceId
+      || registration.deviceKeyFingerprint !== access.value.deviceKeyFingerprint) return fail("invalid-response", false);
     this.onRegistrationChanged?.();
     void this.reportInstalledVersion();
     return ok(registration);
@@ -1331,8 +1397,10 @@ export class PlatformAccountClient {
   }
 
   async listRegistrations(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<readonly PlatformPhoneView[]>> {
+    const generation = this.generation;
     const access = await this.ensureAccess();
     if (!access.ok) return access;
+    if (!platformGenerationMatches(generation, this.generation)) return fail("stale-generation", true);
     const res = await this.proven({
       path: PLATFORM_REGISTRATIONS_PATH,
       method: "GET",
@@ -1607,6 +1675,25 @@ export class PlatformAccountClient {
     }
   }
 
+  private async loadAccountProfile(session: PlatformSessionRecord): Promise<PlatformAccountProfile | null> {
+    try {
+      const raw = await this.store.get(platformAccountProfileStorageKey(session.deviceId));
+      return raw === null ? null : parsePlatformAccountProfileRecord(safeJson(raw), session);
+    } catch {
+      return null;
+    }
+  }
+
+  private async storeAccountProfile(deviceId: string, record: ReturnType<typeof createPlatformAccountProfileRecord> | null): Promise<void> {
+    try {
+      const key = platformAccountProfileStorageKey(deviceId);
+      if (record === null) await this.store.delete(key);
+      else await this.store.set(key, platformCanonicalJson(record));
+    } catch {
+      // Display data is optional; a cache failure cannot invalidate usable credentials.
+    }
+  }
+
   /**
    * Deletes the durable scoped storage for one scope (every retired category + the scope record).
    * Idempotent, so recovery may safely re-run it. It does NOT touch the pending-retirement marker or
@@ -1742,6 +1829,7 @@ export class PlatformAccountClient {
       } catch {
         return fail("storage", true);
       }
+      await this.storeAccountProfile(deviceId, null);
     }
     try {
       await this.store.delete(PLATFORM_RETIREMENT_STORAGE_KEY);

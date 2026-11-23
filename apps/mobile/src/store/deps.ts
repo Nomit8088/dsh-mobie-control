@@ -21,6 +21,8 @@ import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformBusinessStore } from "./platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
+import type { PlatformComputers } from "./platform-computers.ts";
+import type { NotificationSettings } from "../native/notification-settings.ts";
 
 export interface AppDependencies {
   /** Phone-local key material for business leases and platform HTTP proofs. */
@@ -35,6 +37,8 @@ export interface AppDependencies {
   /** Business sessions/approval/files backed by a platform-authorized instance. */
   platformBusiness?: PlatformBusinessStore;
   platformRecent?: PlatformRecentSessions;
+  platformComputers?: PlatformComputers;
+  notificationSettings?: NotificationSettings;
   /**
    * Phone-owned v2 administration (settings, permissions, tasks, audit). The UI
    * never constructs a second policy engine; native stores the authority.

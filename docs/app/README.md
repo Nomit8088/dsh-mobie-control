@@ -11,3 +11,5 @@
 | [App CHANGELOG](../../apps/mobile/CHANGELOG.md) | 源码变更与已记录的发布结果 |
 
 跨模块接口和运行范围见[协议](../shared/protocol.md)、[权限模型](../shared/security.md)与[现状表](../shared/feature-matrix.md)。发布规则见[独立发布](../releases.md)。
+
+设置、账号和电脑管理见[使用说明](usage.md#侧栏账号与电脑管理)。后续后台连接、独立推送及交付物缺陷记录见[设置、电脑管理与通知实施记录](settings-implementation.md)。

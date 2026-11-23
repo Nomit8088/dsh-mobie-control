@@ -10,7 +10,7 @@
  *  - login absolute expiry: 30 days from login and NEVER extended by a refresh;
  *  - a refresh may only shorten the current access window, never push `absoluteExpiresAt`.
  */
-import { b64urlEncode, isPlatformBase64url, platformExact, utf8 } from "@dsh-mobile/protocol";
+import { b64urlEncode, isPlatformAccountId, isPlatformBase64url, platformExact, utf8 } from "@dsh-mobile/protocol";
 
 export const PLATFORM_SESSION_SCHEMA_VERSION = 2;
 export const PLATFORM_LOGIN_ACCESS_MS = 900_000;
@@ -28,9 +28,25 @@ function isAbsentOrNull(value: unknown): boolean {
   return value === undefined || value === null;
 }
 
-/** Raw result of `POST /api/v1/auth/login` (an AppLogin body). */
+export interface PlatformAccountProfile {
+  readonly accountId: string;
+  readonly username: string;
+  readonly displayName: string;
+}
+
+function parseAccountProfile(value: unknown): PlatformAccountProfile | null {
+  if (!isRecord(value)) return null;
+  const { accountId, username, displayName } = value;
+  if (!isPlatformAccountId(accountId) || typeof username !== "string" || !/^[a-z0-9][a-z0-9._-]{2,63}$/.test(username)) return null;
+  if (typeof displayName !== "string" || displayName.length === 0 || displayName.length > 160 || displayName.trim() !== displayName
+    || [...displayName].length > 80 || /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(displayName)) return null;
+  return { accountId, username, displayName };
+}
+
+/** Parsed AppLogin body returned by both login and refresh. */
 export interface PlatformLoginResult {
   readonly accountId: string;
+  readonly profile: PlatformAccountProfile | null;
   readonly loginSessionId: string;
   readonly deviceKeyFingerprint: string;
   readonly accessToken: string;
@@ -59,6 +75,7 @@ export function parsePlatformLoginResult(value: unknown): PlatformLoginResult | 
   if (!isPlatformBase64url(value.accessToken, 32) || !isPlatformBase64url(value.refreshToken, 32)) return null;
   return {
     accountId: account.accountId,
+    profile: parseAccountProfile(account),
     loginSessionId: principal.loginSessionId,
     deviceKeyFingerprint: principal.deviceKeyFingerprint,
     accessToken: value.accessToken,
@@ -148,6 +165,38 @@ export function platformLoginStorageKey(deviceId: string): string {
     throw new TypeError("invalid platform login key");
   }
   return "dsh-mobile.platform.login.v1." + b64urlEncode(utf8(`device\u0000${deviceId}`));
+}
+
+/** Profile cache for the active login. Its scope must match the separately stored credentials. */
+export function parsePlatformAccountProfileRecord(value: unknown, session: PlatformSessionRecord): PlatformAccountProfile | null {
+  if (!platformExact(value, {
+    schemaVersion: v => v === 1,
+    platformOrigin: v => v === session.platformOrigin,
+    platformId: v => v === session.platformId,
+    loginSessionId: v => v === session.loginSessionId,
+    deviceKeyFingerprint: v => v === session.deviceKeyFingerprint,
+    profile: isRecord,
+  }) || !isRecord(value)) return null;
+  const profile = parseAccountProfile(value.profile);
+  return profile?.accountId === session.accountId ? profile : null;
+}
+
+export function createPlatformAccountProfileRecord(session: PlatformSessionRecord, profile: PlatformAccountProfile) {
+  return {
+    schemaVersion: 1,
+    platformOrigin: session.platformOrigin,
+    platformId: session.platformId,
+    loginSessionId: session.loginSessionId,
+    deviceKeyFingerprint: session.deviceKeyFingerprint,
+    profile,
+  };
+}
+
+export function platformAccountProfileStorageKey(deviceId: string): string {
+  if (!/^d_[0-9a-f]{32}$/.test(deviceId)) {
+    throw new TypeError("invalid platform account profile key");
+  }
+  return "dsh-mobile.platform.profile.v1." + b64urlEncode(utf8(`device\u0000${deviceId}`));
 }
 
 export function isPlatformLoginAbsent(value: unknown): boolean {

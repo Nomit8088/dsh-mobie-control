@@ -36,7 +36,10 @@ import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } 
  */
 export type ScreenRoute =
   | { name: "home" }
-  | { name: "settings" }
+  | { name: "settings" | "settings_notifications" | "settings_appearance" | "settings_about" }
+  | { name: "platform_account" }
+  | { name: "computers" }
+  | { name: "computer_detail"; hostId: string }
   | { name: "device_control" }
   /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
   | { name: "local_assistant" };
@@ -216,7 +219,7 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
       navigate(route) {
         const routes = get().routes;
         const top = routes[routes.length - 1];
-        if (top?.name === route.name) return;
+        if (top?.name === route.name && (route.name !== "computer_detail" || (top.name === "computer_detail" && top.hostId === route.hostId))) return;
         set({ routes: [...routes, route] });
       },
 

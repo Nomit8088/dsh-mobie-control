@@ -50,7 +50,7 @@ import { createNodePlatformTransport } from "./support/platform-node.ts";
 import { createNodeDeviceCrypto } from "./support/node.ts";
 import { createPlatformAccountClient } from "../src/agent/platform-account.ts";
 import { platformEd25519Verify, platformSha256 } from "../src/agent/platform-verify.ts";
-import { platformLoginStorageKey } from "../src/contracts/platform-session.ts";
+import { platformAccountProfileStorageKey, platformLoginStorageKey } from "../src/contracts/platform-session.ts";
 import {
   PLATFORM_RETIREMENT_CATEGORIES,
   PLATFORM_SCOPE_RECORD_KEY,
@@ -164,18 +164,19 @@ class FakeGateway {
   token() {
     return b64urlEncode(randomBytes(32));
   }
-  addAccount(username, password) {
+  addAccount(username, password, displayName = username) {
     const accountId = "acc_" + b64urlEncode(randomBytes(16));
-    this.accounts.set(username, { accountId, password });
+    this.accounts.set(username, { accountId, username, displayName, password });
     return accountId;
   }
 
   accountView(accountId) {
+    const { username, displayName } = [...this.accounts.values()].find(account => account.accountId === accountId);
     return {
       schemaVersion: 1,
       accountId,
-      username: "user",
-      displayName: "User",
+      username,
+      displayName,
       role: "user",
       status: "active",
       accountEpoch: 1,
@@ -766,6 +767,180 @@ test("login: proof-gated app-login persists the single session and exposes the a
     const bad = await client.login({ username: "alice", password: "nope" });
     assert.equal(bad.ok, false);
     assert.equal(bad.error, "unauthorized");
+  });
+});
+
+test("account profile: old login restores without profile and first successful refresh fills the separate cache", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    const accountId = gateway.addAccount("alice", "pw", "林舟");
+    const options = { gateway, clock, store: makeStore(), seed: await makeSeedIdentity() };
+    const { client } = await makeClient(options);
+    await client.init();
+    const login = await client.login({ username: "alice", password: "pw" });
+    assert.ok(login.ok);
+    const key = platformAccountProfileStorageKey(login.value.deviceId);
+    const rawSession = JSON.parse(options.store.map.get(platformLoginStorageKey(login.value.deviceId)));
+    assert.equal("profile" in rawSession, false);
+    assert.equal("username" in rawSession, false);
+    assert.equal("displayName" in rawSession, false);
+    const cached = JSON.parse(options.store.map.get(key));
+    assert.deepEqual(cached.profile, { accountId, username: "alice", displayName: "林舟" });
+    assert.equal("accessToken" in cached, false);
+    assert.equal("refreshToken" in cached, false);
+
+    options.store.map.delete(key);
+    const { client: upgraded } = await makeClient({ ...options, bootId: "upgrade" });
+    const names = [];
+    upgraded.subscribeAccountProfile(() => names.push(upgraded.getAccountDisplayName()));
+    assert.ok((await upgraded.init()).ok);
+    assert.equal(upgraded.getAuthorizedSession().loginSessionId, login.value.loginSessionId);
+    assert.equal(upgraded.getAccountDisplayName(), "平台账号");
+    assert.ok((await upgraded.refresh()).ok);
+    gateway.accounts.get("alice").displayName = "新名字";
+    assert.ok((await upgraded.refresh()).ok);
+    assert.ok((await upgraded.refresh()).ok);
+    assert.deepEqual(names, ["林舟", "新名字"]);
+
+    const { client: restarted } = await makeClient({ ...options, bootId: "restart" });
+    assert.ok((await restarted.init()).ok);
+    assert.equal(restarted.getAccountDisplayName(), "新名字");
+    assert.equal(restarted.getAccountCenterUrl(), `${gateway.origin}/me`);
+    assert.equal(restarted.getPlatformOrigin(), gateway.origin);
+    const { client: loopback } = await makeClient({ ...options, loopbackOrigin: true });
+    assert.equal(loopback.getAccountCenterUrl(), null);
+  });
+});
+
+test("account profile: rejects malformed and foreign cached data without losing a valid login", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw", "林舟");
+    const accountId = gateway.addAccount("bob", "pw", "小柏");
+    const options = { gateway, clock, store: makeStore(), seed: await makeSeedIdentity(), platformId: gateway.issuer };
+    const { client } = await makeClient(options);
+    await client.init();
+    const login = await client.login({ username: "alice", password: "pw" });
+    assert.ok(login.ok);
+    const key = platformAccountProfileStorageKey(login.value.deviceId);
+    const cached = JSON.parse(options.store.map.get(key));
+    for (const foreign of [
+      { ...cached, schemaVersion: 2 },
+      { ...cached, platformOrigin: "https://other.example.com" },
+      { ...cached, platformId: "other-platform" },
+      { ...cached, deviceKeyFingerprint: "f".repeat(64) },
+      { ...cached, loginSessionId: "different-login" },
+      { ...cached, profile: { ...cached.profile, accountId } },
+      { ...cached, profile: { ...cached.profile, username: "invalid username" } },
+      { ...cached, profile: { ...cached.profile, displayName: "Hidden\u0000Name" } },
+    ]) {
+      options.store.map.set(key, JSON.stringify(foreign));
+      const { client: restarted } = await makeClient(options);
+      assert.ok((await restarted.init()).ok);
+      assert.equal(restarted.getAuthorizedSession().loginSessionId, login.value.loginSessionId);
+      assert.equal(restarted.getAccountDisplayName(), "平台账号");
+    }
+    gateway.accounts.get("alice").displayName = "x".repeat(81);
+    assert.ok((await client.refresh()).ok);
+    assert.equal(client.getAccountDisplayName(), "林舟");
+    clock.value = login.value.absoluteExpiresAt;
+    assert.equal(client.getAccountProfile(), null);
+  });
+});
+
+test("account profile: a refresh response from the previous login cannot update the new account", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw", "林舟");
+    const accountId = gateway.addAccount("bob", "pw", "小柏");
+    const options = { gateway, clock, store: makeStore(), seed: await makeSeedIdentity() };
+    const { client, transport } = await makeClient(options);
+    await client.init();
+    assert.ok((await client.login({ username: "alice", password: "pw" })).ok);
+    gateway.accounts.get("alice").displayName = "迟到的名字";
+    const responded = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const request = transport.request.bind(transport);
+    let holdRefresh = true;
+    transport.request = async input => {
+      const response = await request(input);
+      if (holdRefresh && input.path === "/api/v1/auth/refresh") {
+        holdRefresh = false;
+        responded.resolve();
+        await release.promise;
+      }
+      return response;
+    };
+    const previousRefresh = client.refresh();
+    await responded.promise;
+    try {
+      const next = await client.login({ username: "bob", password: "pw" });
+      assert.ok(next.ok);
+      assert.equal(next.value.accountId, accountId);
+      const nextRefresh = await client.refresh();
+      assert.ok(nextRefresh.ok);
+      assert.equal(nextRefresh.value.accountId, accountId);
+    } finally {
+      release.resolve();
+    }
+    assert.equal((await previousRefresh).error, "stale-generation");
+    assert.equal(client.getAccountDisplayName(), "小柏");
+    const { client: restarted } = await makeClient({ ...options, bootId: "restart" });
+    assert.ok((await restarted.init()).ok);
+    assert.deepEqual(restarted.getAccountProfile(), { accountId, username: "bob", displayName: "小柏" });
+  });
+});
+
+test("account profile: logout fences a refresh whose profile write is still in flight", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw", "林舟");
+    const options = { gateway, clock, store: makeStore(), seed: await makeSeedIdentity() };
+    const { client } = await makeClient(options);
+    await client.init();
+    const login = await client.login({ username: "alice", password: "pw" });
+    assert.ok(login.ok);
+    const key = platformAccountProfileStorageKey(login.value.deviceId);
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const set = options.store.set.bind(options.store);
+    options.store.set = async (storageKey, value) => {
+      if (storageKey === key) {
+        started.resolve();
+        await release.promise;
+      }
+      await set(storageKey, value);
+    };
+    const names = [];
+    client.subscribeAccountProfile(() => names.push(client.getAccountDisplayName()));
+    gateway.accounts.get("alice").displayName = "迟到的名字";
+    const refresh = client.refresh();
+    await started.promise;
+    const logout = client.logout({ offline: true });
+    await Promise.resolve(); // Allow the queued logout to fence its predecessor before disk unblocks.
+    release.resolve();
+    assert.equal((await refresh).error, "stale-generation");
+    assert.ok((await logout).ok);
+    assert.deepEqual(names, ["平台账号"]);
+    assert.equal(options.store.map.has(key), false);
+    assert.equal(options.store.map.has(platformLoginStorageKey(login.value.deviceId)), false);
+  });
+});
+
+test("logout: a confirmation queued behind a different login cannot sign out that account", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw");
+    gateway.addAccount("bob", "pw");
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    assert.ok((await client.init()).ok);
+    const original = await client.login({ username: "alice", password: "pw" });
+    assert.ok(original.ok);
+    const switchLogin = client.login({ username: "bob", password: "pw" });
+    const logout = client.logout({ offline: true, expectedLoginSessionId: original.value.loginSessionId });
+    assert.ok((await switchLogin).ok);
+    assert.equal((await logout).error, "stale-generation");
+    assert.equal(client.getAccountProfile().username, "bob");
   });
 });
 

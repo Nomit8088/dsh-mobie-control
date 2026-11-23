@@ -65,6 +65,13 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - 平台通知随当前 scope 和连接代次校验，补收事件静默对账。收到的回合结算也用于当前电脑的近期结果，系统通知权限单独控制。通知提供打开 App 的入口，审批和提问在会话内结算。后台接线受当前登录与原生运行代次约束。Android 通知、锁屏及冷启动行为须用目标设备核对。[通知运行时](../../apps/mobile/src/native/platform-notification-runtime.ts) · [App 入口](../../apps/mobile/index.ts)
 - 定时计划与插件调用使用各自的请求契约。`schedule/run` 与插件调用返回 `unknown` 时保留原请求结果，不自动重试。
 
+## 设置、账号与电脑管理
+
+- [导航器](../../apps/mobile/src/screens/AppNavigator.tsx)保留首页及其筛选和会话列表，在独立路由挂载[设置](../../apps/mobile/src/screens/SettingsScreen.tsx)、[账号管理](../../apps/mobile/src/screens/PlatformAccountScreen.tsx)和[电脑管理](../../apps/mobile/src/screens/PlatformComputersScreen.tsx)。管理页复用[管理页组件](../../apps/mobile/src/ui/codex/ManagementPage.tsx)，手机权限沿用[设备控制](../../apps/mobile/src/screens/DeviceControlScreen.tsx)。
+- [电脑目录](../../apps/mobile/src/store/platform-computers.ts)在 [bootstrap](../../apps/mobile/src/bootstrap.ts)组装，供首页与电脑管理共享当前登录的实例读数。刷新失败可展示上次核实的列表。明确失权按当前登录与设备登记处理，实时连接仍走原授权流程。电脑显示名与图标经 Android 安全存储保存，键由平台标识、平台地址、账号 ID 和 `hostId` 派生。偏好记录带版本，写入按电脑串行。显示名去除首尾空白，空值使用平台原名。旧记录中未知的图标值回退到默认电脑图标。
+- [平台账号客户端](../../apps/mobile/src/agent/platform-account.ts)从登录和刷新响应的 `principal.account` 取得账号资料，经[会话契约](../../apps/mobile/src/contracts/platform-session.ts)验证后单独缓存，并与当前登录及设备身份核对。旧登录仍可读取，首次成功取得资料后补齐显示名与用户名。修改密码入口只打开已配置 HTTPS 平台的 `/me`。
+- [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。现有平台通知和后台服务继续由原运行时管理。试发、逐台后台连接、逐台提醒及独立推送暂未接入。[现状表](../shared/feature-matrix.md#当前实现)
+
 ## 应用内 Tailscale 与平台代发入网
 
 平台审核通过后，App 短暂持有一次性 auth key，以 `startWithAuthKey` 启动 Android 内嵌节点。已有登记可用 `start()` 恢复原节点状态。App 每次安装使用一个进程级用户态节点，无需 Android 系统 VPN 授权。停用手机、登出或切换账号时停止节点并围栏在途工作。原生 `stop()` 保留节点状态，显式的原生 `logout()` 清理状态目录。[Android 节点](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusTailnet.kt)

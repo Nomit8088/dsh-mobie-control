@@ -12,7 +12,10 @@ import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
-import { SettingsScreen } from "./SettingsScreen.tsx";
+import { SettingsAboutScreen, SettingsAppearanceScreen, SettingsNotificationsScreen, SettingsScreen } from "./SettingsScreen.tsx";
+import { PlatformAccountScreen } from "./PlatformAccountScreen.tsx";
+import { PlatformComputersScreen, PlatformComputerDetailScreen } from "./PlatformComputersScreen.tsx";
+import { computerPresentation, emptyComputers, noComputersSubscription } from "../store/platform-computers.ts";
 
 const noBusinessSubscription = () => () => {};
 const noBusinessState = () => null;
@@ -24,10 +27,15 @@ export function AppNavigator() {
   const bootError = useAppStore((state) => state.bootError);
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
-  const business = useAppStore(state => state.deps.platformBusiness);
+  const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, pluginClipboard } = useAppStore(state => state.deps);
+  const back = useAppStore(state => state.back);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
   const [newSession, setNewSession] = useState<NewSessionDraftTarget | null>(null);
   const draftBusy = useRef(false);
+  const visibleHost = newSession?.scope.hostId ?? businessState?.active?.hostId;
+  const computerTitle = useSyncExternalStore(platformComputers?.subscribe ?? noComputersSubscription, () => visibleHost
+    ? computerPresentation(platformComputers?.getSnapshot() ?? emptyComputers(), visibleHost, newSession?.hostLabel ?? businessState?.hostLabel).title
+    : undefined);
   const selected = !newSession && businessState?.active ? businessState.sessionId : null;
   const homeVisible = route.name === "home" && selected === null && newSession === null;
   const keepHomeConnected = homeVisible || (route.name === "home" && newSession !== null);
@@ -83,12 +91,23 @@ export function AppNavigator() {
       <PlatformHomeScreen visible={keepHomeConnected} onNewSession={setNewSession} />
     </View>
     {route.name === "home" && business && businessState && newSession &&
-      <NewSessionScreen key={newSessionDraftKey(newSession)} target={newSession} business={business} state={businessState}
+      <NewSessionScreen key={newSessionDraftKey(newSession)} target={newSession} computerTitle={computerTitle} business={business} state={businessState}
         onBusyChange={busy => { draftBusy.current = busy; }} onClose={() => setNewSession(null)} />}
     {route.name === "home" && business && businessState?.active && selected !== null &&
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
-        sessionId={selected} onBack={() => business.closeSelection()} />}
+        sessionId={selected} computerTitle={computerTitle} onBack={() => business.closeSelection()} />}
+    {route.name === "platform_account" && platformAccount &&
+      <PlatformAccountScreen client={platformAccount} overlay={platformOverlay} clipboard={pluginClipboard} onBack={back} />}
+    {routes.some(item => item.name === "computers") &&
+      <View style={{ flex: 1, display: route.name === "computers" ? "flex" : "none" }}
+        importantForAccessibility={route.name === "computers" ? "auto" : "no-hide-descendants"}>
+        <PlatformComputersScreen />
+      </View>}
+    {route.name === "computer_detail" && <PlatformComputerDetailScreen key={route.hostId} hostId={route.hostId} />}
     {route.name === "settings" && <SettingsScreen />}
+    {route.name === "settings_notifications" && <SettingsNotificationsScreen />}
+    {route.name === "settings_appearance" && <SettingsAppearanceScreen />}
+    {route.name === "settings_about" && <SettingsAboutScreen />}
     {route.name === "device_control" && <DeviceControlScreen />}
     {route.name === "local_assistant" && <LocalAssistantScreen />}
   </View>;

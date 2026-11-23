@@ -34,10 +34,11 @@ function failureLabel(error: unknown, fallback: string): string {
   }
 }
 
-export function NewSessionScreen({ business, state, target, onClose, onBusyChange }: {
+export function NewSessionScreen({ business, state, target, computerTitle, onClose, onBusyChange }: {
   business: PlatformBusinessStore;
   state: PlatformBusinessState;
   target: NewSessionDraftTarget;
+  computerTitle?: string | undefined;
   onClose: () => void;
   onBusyChange: (busy: boolean) => void;
 }) {
@@ -234,7 +235,7 @@ export function NewSessionScreen({ business, state, target, onClose, onBusyChang
       <ComposerIconButton label="返回会话列表" onPress={close} disabled={busy}><ChevronLeftIcon color={colors.text} /></ComposerIconButton>
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text accessibilityRole="header" style={text(metrics.font.header, { color: colors.text, weight: "600" })}>新建会话</Text>
-        <Text numberOfLines={1} style={muted}>{[target.hostLabel, target.workspaceLabel ?? "未分组"].join(" / ")}</Text>
+        <Text numberOfLines={1} style={muted}>{[computerTitle || target.hostLabel, target.workspaceLabel ?? "未分组"].join(" / ")}</Text>
       </View>
     </View>
     {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>

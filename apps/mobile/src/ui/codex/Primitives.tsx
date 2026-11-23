@@ -226,10 +226,11 @@ export function SectionHeader({
 }
 
 /** Muted explanatory line (the screenshot's grey paragraph). */
-export function Hint({ children, style }: { children: ReactNode; style?: StyleProp<TextStyle> }) {
+export function Hint({ children, style, accessibilityLiveRegion }: { children: ReactNode; style?: StyleProp<TextStyle>;
+  accessibilityLiveRegion?: "none" | "polite" | "assertive" }) {
   const colors = useCodexColors();
   return (
-    <Text style={[text(metrics.font.body, { color: colors.textSecondary, lineHeight: 23 }), style]}>{children}</Text>
+    <Text accessibilityLiveRegion={accessibilityLiveRegion} style={[text(metrics.font.body, { color: colors.textSecondary, lineHeight: 23 }), style]}>{children}</Text>
   );
 }
 

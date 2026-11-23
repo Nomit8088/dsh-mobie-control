@@ -9,13 +9,9 @@
  * button. That is exactly how the 设备工具授权 card looked: all six buttons
  * greyed (the shared `busy` flag) and appeared to do nothing.
  *
- * `ScreenScaffold` renders a host internally, so scaffolded screens satisfy the
- * invariant too. Screens that drive toasts only *indirectly* (through a store
- * action such as `renameHost`, or through a child card such as
- * `DeviceToolsCard`) hold no literal call and are invisible to that scan — so the
- * regression this bug actually shipped as is also pinned **directly** on the
- * Settings screen below. Do not read this file as full coverage of every path
- * that can set `state.toast`; it checks what it can prove from source.
+ * ScreenScaffold and ManagementPage render a host internally. A source scan
+ * cannot follow navigation or indirect toast calls, so the settings entry and
+ * its permission screen are checked separately.
  *
  * Intentionally source-level, like ui.codex-text-color.test.mjs: no emulator,
  * and it cannot pass vacuously (see the self-check at the bottom).
@@ -40,8 +36,8 @@ function findToastScreensWithoutHost() {
     // type import) must not trip the scanner.
     if (!/\bshowToast\(/.test(source)) continue;
     const rendersHost = /<ToastHost\b/.test(source);
-    const rendersScaffold = /<ScreenScaffold\b/.test(source);
-    if (rendersHost || rendersScaffold) continue;
+    const rendersPageWithHost = /<(?:ScreenScaffold|ManagementPage)\b/.test(source);
+    if (rendersHost || rendersPageWithHost) continue;
     const at = source.search(/\bshowToast\(/);
     const line = at < 0 ? 1 : source.slice(0, at).split("\n").length;
     findings.push(`${relative(MOBILE_ROOT, file)}:${line}`);
@@ -49,28 +45,24 @@ function findToastScreensWithoutHost() {
   return findings;
 }
 
-test("every screen that calls showToast renders a ToastHost or ScreenScaffold", () => {
+test("every screen that calls showToast renders a ToastHost or a page component with one", () => {
   const findings = findToastScreensWithoutHost();
   assert.deepEqual(
     findings,
     [],
-    `screens whose toasts can never be seen (add <ToastHost /> or use ScreenScaffold):\n${findings.join("\n")}`,
+    `screens whose toasts can never be seen (add <ToastHost /> or use a page with one):\n${findings.join("\n")}`,
   );
 });
 
-test("the settings screen renders a host for the authorisation card's toasts", () => {
-  // The reported bug: 设备工具授权 pressed six buttons that only greyed. The card
-  // toasts, SettingsScreen owns its chrome (no ScreenScaffold), and nothing
-  // rendered the toast. Scan-scoped: the screen has no literal showToast, so the
-  // general guard above cannot see this pairing.
+test("settings leads to phone capability administration with visible toast feedback", () => {
   const settings = readFileSync(join(SCREENS_ROOT, "SettingsScreen.tsx"), "utf8");
-  assert.match(settings, /<DeviceToolsCard\b/, "the settings screen must still mount the grant card");
-  assert.doesNotMatch(settings, /<ScreenScaffold\b/, "it owns its chrome, so scaffold cannot cover it");
-  assert.match(
-    settings,
-    /<ToastHost\b/,
-    "SettingsScreen renders no host: every authorisation/folder toast would silently expire",
-  );
+  const authorization = /<ManagementRow label="手机能力与授权"[\s\S]*?(?=<ManagementRow|<\/ManagementGroup>)/.exec(settings);
+  assert.ok(authorization, "settings must have a phone capability entry");
+  assert.match(authorization[0], /navigate\(\{ name: "device_control" \}\)/);
+  const deviceControl = readFileSync(join(SCREENS_ROOT, "DeviceControlScreen.tsx"), "utf8");
+  assert.match(deviceControl, /<ToastHost\b/, "phone capability administration must show authorization feedback");
+  const managementPage = readFileSync(join(MOBILE_ROOT, "src", "ui", "codex", "ManagementPage.tsx"), "utf8");
+  assert.match(managementPage, /<ToastHost\b/, "management screens rely on their shared page for toast feedback");
 });
 
 test("the toast-host scanner actually detects a violation (self-check)", () => {
@@ -97,21 +89,8 @@ test("the toast-host scanner actually detects a violation (self-check)", () => {
   const files = readdirSync(SCREENS_ROOT).filter((name) => name.endsWith(".tsx"));
   assert.ok(files.length > 5, "scanner must see the real screens directory");
 
-  // The guard is screen-scoped on purpose: a shared component (the 设备工具授权
-  // card) owns no chrome and delegates the host to whatever screen mounts it, so
-  // demanding a host per component would be false. Pin that boundary here so a
-  // future "fix" cannot quietly widen the scan into noise, or narrow it to nothing.
   const directToastScreens = files.filter((name) =>
     /\bshowToast\(/.test(readFileSync(join(SCREENS_ROOT, name), "utf8")),
   );
-  assert.ok(
-    directToastScreens.length >= 1,
-    `expected at least the device-control screen to toast directly, saw ${directToastScreens.join(", ") || "none"}`,
-  );
-  // The settings card no longer owns toasts: it only navigates to the managed
-  // device-control screen, which owns its own chrome and host.
-  const card = readFileSync(join(MOBILE_ROOT, "src", "ui", "codex", "DeviceToolsCard.tsx"), "utf8");
-  assert.match(card, /navigate\(\{ name: "device_control" \}\)/, "the settings card must lead to the permission center");
-  assert.doesNotMatch(card, /\bshowToast\(/, "the card should delegate messaging to the permission center");
-  assert.doesNotMatch(card, /<ToastHost\b/, "the card must not own a host");
+  assert.ok(directToastScreens.includes("DeviceControlScreen.tsx"), "the scanner must cover device control");
 });

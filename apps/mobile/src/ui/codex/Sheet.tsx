@@ -3,7 +3,7 @@
  */
 import { Fragment, type ReactNode } from "react";
 import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
-import { Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { Modal, Pressable, ScrollView, StatusBar, Text, View } from "react-native";
 
 import { CloseIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
@@ -179,13 +179,20 @@ export function Drawer({
             backgroundColor: colors.bgElevated,
             borderRightWidth: 1,
             borderRightColor: colors.border,
-            paddingTop: 56,
+            paddingTop: metrics.space.lg + (StatusBar.currentHeight ?? 24),
             paddingBottom: metrics.space.xl,
           }}
         >
-          <View style={{ paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.lg, gap: 6 }}>
-            {brand === undefined ? null : <View style={{ paddingBottom: 4 }}>{brand}</View>}
-            <Text style={text(metrics.font.large, { weight: "700", color: colors.text })}>{title}</Text>
+          <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, minHeight: 44 }}>
+              {brand}
+              <Text accessibilityRole="header" style={text(metrics.font.large, { flex: 1, weight: "700", color: colors.text })}>{title}</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="关闭菜单" onPress={onClose}
+                style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
+                  backgroundColor: pressed ? colors.bgRow : "transparent" })}>
+                <CloseIcon color={colors.textSecondary} />
+              </Pressable>
+            </View>
             {subtitle === undefined ? null : (
               <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{subtitle}</Text>
             )}
@@ -197,22 +204,8 @@ export function Drawer({
             <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.md }}>{footer}</View>
           )}
         </View>
-        <Pressable accessibilityRole="button" accessibilityLabel="关闭菜单" onPress={onClose} style={{ flex: 1 }} />
+        <Pressable accessible={false} importantForAccessibility="no" onPress={onClose} style={{ flex: 1 }} />
       </View>
     </Modal>
-  );
-}
-
-export function DrawerSectionLabel({ children }: { children: string }) {
-  const colors = useCodexColors();
-  return (
-    <Text
-      style={[
-        text(metrics.font.micro, { color: colors.textTertiary, weight: "700", letterSpacing: 0.8 }),
-        { paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.lg, paddingBottom: metrics.space.sm },
-      ]}
-    >
-      {children.toUpperCase()}
-    </Text>
   );
 }

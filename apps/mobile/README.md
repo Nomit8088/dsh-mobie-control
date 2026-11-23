@@ -2,7 +2,7 @@
 
 状态：当前维护。源码包 `@dsh-mobile/mobile` 当前版本为 `0.6.7`，Android `versionCode` 为 `21`。首次完成平台登录和手机接入后进入首页，可切换账号获授权的电脑并打开独立会话窗口。曾连接电脑的有效登录可直接进入首页，等待连接期间可查看按电脑保存的最近会话摘要。实时业务经内嵌 Tailnet 直连 `/mobile/v3`。本地助手和手机控制在通过平台门禁后可用。
 
-应用更新使用构建配置指定的 Gateway。构建、分发和真机结果以实际产物及 [CHANGELOG](CHANGELOG.md) 为准。
+首页侧栏提供账号、本机助手、电脑管理和设置。电脑管理支持本机显示名与图标；设置提供 Android 通知状态和系统入口、手机授权、外观、本地诊断及应用更新。应用更新使用构建配置指定的 Gateway。构建、分发和真机结果以实际产物及 [CHANGELOG](CHANGELOG.md) 为准。
 
 - [使用说明](../../docs/app/usage.md)
 - [开发、构建与交付](../../docs/app/development.md)
@@ -15,8 +15,8 @@
 | 目录 / 入口 | 职责 |
 | --- | --- |
 | [App.tsx](App.tsx) / [bootstrap.ts](src/bootstrap.ts) | 启动、主题、平台门禁与依赖接线 |
-| [screens](src/screens) / [ui](src/ui) | 平台登录、手机接入、托管首页、设置、本地助手和设备控制 |
-| [store](src/store) | 导航、更新和平台业务状态 |
+| [screens](src/screens) / [ui](src/ui) | 平台登录、手机接入、托管首页、账号与电脑管理、设置、本地助手和设备控制 |
+| [store](src/store) | 导航、更新、电脑目录与平台业务状态 |
 | [contracts](src/contracts) | UI、平台客户端、存储及原生契约 |
 | [transport](src/transport) / [protocol](src/protocol) / [chat](src/chat) | 平台连接、业务客户端与聊天投影 |
 | [agent](src/agent) / [device](src/device) | 平台账号、可信连接、手机入网、本地助手与统一权限服务 |

@@ -569,50 +569,27 @@ export function KeyboardIcon({ size = 16, color, style }: IconProps) {
   );
 }
 
+function SideChevron({ size, color, style, direction }: IconProps & { size: number; color: string; direction: "left" | "right" }) {
+  const stroke = Math.max(1.6, size * 0.14);
+  const arm = size * 0.55;
+  const offset = arm * Math.SQRT1_2 / 2 - stroke * 0.25;
+  const angle = direction === "right" ? 45 : -45;
+  return <View style={[{ width: size * 0.64, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+    <View style={{ position: "absolute", width: arm, height: stroke, borderRadius: stroke, backgroundColor: color,
+      transform: [{ translateY: -offset }, { rotate: `${angle}deg` }] }} />
+    <View style={{ position: "absolute", width: arm, height: stroke, borderRadius: stroke, backgroundColor: color,
+      transform: [{ translateY: offset }, { rotate: `${-angle}deg` }] }} />
+  </View>;
+}
+
 /** Chevron pointing right (list disclosure). */
 export function ChevronRightIcon({ size = 12, color, style }: IconProps) {
-  const ink = useIconColor(color, "tertiary");
-  const stroke = Math.max(1.6, size * 0.14);
-  const arm = size * 0.7;
-  return (
-    <View style={[{ width: size * 0.6, height: size, justifyContent: "center", alignItems: "center" }, style]}>
-      <View style={{ width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "45deg" }], marginTop: -arm * 0.28 }} />
-      <View
-        style={{
-          position: "absolute",
-          width: arm,
-          height: stroke,
-          borderRadius: stroke,
-          backgroundColor: ink,
-          transform: [{ rotate: "-45deg" }],
-          marginTop: arm * 0.28,
-        }}
-      />
-    </View>
-  );
+  return <SideChevron size={size} color={useIconColor(color, "tertiary")} style={style} direction="right" />;
 }
 
 /** Chevron pointing left (back). */
 export function ChevronLeftIcon({ size = 14, color, style }: IconProps) {
-  const ink = useIconColor(color, "text");
-  const stroke = Math.max(1.8, size * 0.14);
-  const arm = size * 0.72;
-  return (
-    <View style={[{ width: size * 0.62, height: size, justifyContent: "center", alignItems: "center" }, style]}>
-      <View style={{ width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "-45deg" }], marginTop: -arm * 0.3 }} />
-      <View
-        style={{
-          position: "absolute",
-          width: arm,
-          height: stroke,
-          borderRadius: stroke,
-          backgroundColor: ink,
-          transform: [{ rotate: "45deg" }],
-          marginTop: arm * 0.3,
-        }}
-      />
-    </View>
-  );
+  return <SideChevron size={size} color={useIconColor(color, "text")} style={style} direction="left" />;
 }
 
 /** Six-dot grip: the session card's drag handle. */
