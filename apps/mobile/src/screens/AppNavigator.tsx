@@ -1,8 +1,9 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, BackHandler, Text, View } from "react-native";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
-import type { PlatformBusinessState } from "../store/platform-business.ts";
+import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
+import { NewSessionScreen } from "./NewSessionScreen.tsx";
 import { textStyle } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuButton } from "../ui/neu/buttons.tsx";
@@ -25,9 +26,11 @@ export function AppNavigator() {
   const route = routes[routes.length - 1] ?? { name: "home" as const };
   const business = useAppStore(state => state.deps.platformBusiness);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
-  const [draftOwner, setDraftOwner] = useState<PlatformBusinessState["active"]>(null);
-  const selected = businessState?.active && businessState.active !== draftOwner ? businessState.sessionId : null;
-  const homeVisible = route.name === "home" && selected === null;
+  const [newSession, setNewSession] = useState<NewSessionDraftTarget | null>(null);
+  const draftBusy = useRef(false);
+  const selected = !newSession && businessState?.active ? businessState.sessionId : null;
+  const homeVisible = route.name === "home" && selected === null && newSession === null;
+  const keepHomeConnected = homeVisible || (route.name === "home" && newSession !== null);
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -37,12 +40,16 @@ export function AppNavigator() {
         state.back();
         return store.getState().routes !== before;
       }
+      if (newSession !== null) {
+        if (!draftBusy.current) setNewSession(null);
+        return true;
+      }
       if (!business || business.getSnapshot().sessionId === null) return false;
       business.closeSelection();
       return true;
     });
     return () => subscription.remove();
-  }, [business, store]);
+  }, [business, newSession, store]);
 
   if (!ready) {
     return (
@@ -73,8 +80,11 @@ export function AppNavigator() {
   return <View style={{ flex: 1, backgroundColor: tokens.colors.bg }}>
     <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}
       accessibilityElementsHidden={!homeVisible} importantForAccessibility={homeVisible ? "auto" : "no-hide-descendants"}>
-      <PlatformHomeScreen visible={homeVisible} onDraftOwnerChange={setDraftOwner} />
+      <PlatformHomeScreen visible={keepHomeConnected} onNewSession={setNewSession} />
     </View>
+    {route.name === "home" && business && businessState && newSession &&
+      <NewSessionScreen key={newSessionDraftKey(newSession)} target={newSession} business={business} state={businessState}
+        onBusyChange={busy => { draftBusy.current = busy; }} onClose={() => setNewSession(null)} />}
     {route.name === "home" && business && businessState?.active && selected !== null &&
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
         sessionId={selected} onBack={() => business.closeSelection()} />}

@@ -43,7 +43,6 @@ const DRAFT_LIMIT = 4000;
 const TOP_INSET = StatusBar.currentHeight ?? 24;
 
 type Pending = PlatformBusinessState["pending"][number];
-type Active = NonNullable<PlatformBusinessState["active"]>;
 type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
 type Draft = { text: string; attachments: DraftAttachment[]; skill?: string | undefined };
 type BasicSheet = "session" | "more" | "activity" | "plugins" | "queue" | "access" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
@@ -56,24 +55,6 @@ const sheetTitles: Record<BasicSheet, string> = {
   access: "访问与分叉", files: "交付文件", preview: "文件预览", attachments: "添加附件",
   tool: "工具调用", reasoning: "思考过程", "send-options": "发送选项",
 };
-
-// A close can publish before Android unmounts the screen. Wait for the previous
-// screen's final save when it reopens in the same authenticated runtime.
-const draftWrites = new WeakMap<Active, Map<string, Promise<void>>>();
-
-function trackDraftOperation(owner: Active, sessionId: string, perform: () => Promise<void>) {
-  let writes = draftWrites.get(owner);
-  if (!writes) {
-    writes = new Map();
-    draftWrites.set(owner, writes);
-  }
-  const previous = writes.get(sessionId);
-  const result = previous ? previous.then(perform, perform) : perform();
-  const settled = result.then(() => {}, () => {});
-  writes.set(sessionId, settled);
-  void settled.then(() => { if (writes.get(sessionId) === settled) writes.delete(sessionId); });
-  return result;
-}
 
 function isTurnRunning(state: PlatformBusinessState, sessionId: string): boolean {
   const boundary = state.chat?.turnBoundary;
@@ -144,9 +125,7 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
   const mounted = useRef(false);
   const action = useRef(false);
   const restored = useRef(false);
-  const dirty = useRef(false);
   const revision = useRef(0);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [draft, setDraft] = useState<Draft>({ text: "", attachments: [] });
   const latestDraft = useRef(draft);
   const [draftReady, setDraftReady] = useState(false);
@@ -198,26 +177,16 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
       if (current()) setBusy(false);
     });
   };
-  const flushDraft = () => {
-    clearTimeout(timer.current);
-    if (!owner || !restored.current || !dirty.current) return;
-    const saved = latestDraft.current;
-    dirty.current = false;
-    return trackDraftOperation(owner, sessionId, () => business.saveDraft(sessionId, saved.text, saved.attachments, owner, saved.skill)).then(() => {
-      if (current()) setDraftNotice("");
-    }).catch(() => {
-      if (latestDraft.current === saved) dirty.current = true;
-      if (current()) setDraftNotice("草稿未能保存到手机，当前输入仍保留");
-    });
-  };
   const changeDraft = (next: Draft) => {
-    if (!current() || !restored.current) return;
-    revision.current += 1;
+    if (!owner || !current() || !restored.current) return;
+    const edit = ++revision.current;
     latestDraft.current = next;
     setDraft(next);
-    dirty.current = true;
-    clearTimeout(timer.current);
-    timer.current = setTimeout(flushDraft, 300);
+    void business.saveDraft(sessionId, next.text, next.attachments, owner, next.skill, 300).then(() => {
+      if (current() && revision.current === edit) setDraftNotice("");
+    }).catch(() => {
+      if (current() && revision.current === edit) setDraftNotice("草稿未能保存到手机，当前输入仍保留");
+    });
   };
   const changeText = (value: string) => {
     if (value.length <= DRAFT_LIMIT) changeDraft({ ...latestDraft.current, text: value });
@@ -229,7 +198,6 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
     let cancelled = false;
     const restore = async () => {
       try {
-        await (owner ? draftWrites.get(owner)?.get(sessionId) : undefined);
         if (cancelled || !current()) return;
         const saved = await business.loadDraft(sessionId);
         if (cancelled || !current() || !saved) return;
@@ -250,7 +218,6 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
     return () => {
       cancelled = true;
       mounted.current = false;
-      void flushDraft();
     };
   }, [business, owner, sessionId]);
 
@@ -522,28 +489,17 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
     speechRef.current?.cancel();
     setSending(true);
     try {
-      await flushDraft();
-      if (owner) await draftWrites.get(owner)?.get(sessionId);
-      if (!current()) return;
       if (mode === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) return "当前回合已结束，草稿已保留";
       const value = latestDraft.current;
-      const dispatch = async () => {
-        if (!current()) throw new PlatformBusinessRpcError("resource/not-found");
-        await business.sendMessage(buildSendContent(value.text.trim(), value.attachments), mode);
+      await business.sendMessage(buildSendContent(composerPrompt(value.text, value.skill), value.attachments), mode);
+      if (current() && latestDraft.current === value) {
         const empty: Draft = { text: "", attachments: [] };
-        dirty.current = false;
+        revision.current += 1;
         latestDraft.current = empty;
-        if (current()) {
-          setDraft(empty);
-          setUploads({});
-        }
-        if (owner) {
-          try { await business.saveDraft(sessionId, empty.text, empty.attachments, owner); }
-          catch { if (current()) setDraftNotice("消息已发送，手机上的草稿未能清除"); }
-        }
-      };
-      if (owner) await trackDraftOperation(owner, sessionId, dispatch);
-      else await dispatch();
+        setDraft(empty);
+        setDraftNotice("");
+        setUploads({});
+      }
       return mode === "steer" ? "主机已接收介入消息" : "主机已接收消息";
     } finally {
       if (current()) setSending(false);
@@ -859,7 +815,7 @@ export function PlatformChatScreen({ business, state, sessionId, onBack }: {
   return <View style={{ flex: 1, paddingTop: TOP_INSET, backgroundColor: colors.bg }}>
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
       gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-      <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); void flushDraft(); onBack(); }}>
+      <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
         <ChevronLeftIcon size={18} color={colors.text} />
       </ComposerIconButton>
       <SessionAvatar status={avatarStatus} />

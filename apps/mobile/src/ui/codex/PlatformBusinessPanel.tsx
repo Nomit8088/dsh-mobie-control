@@ -2,19 +2,20 @@ import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem, type ScheduleS
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AppState, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
 import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
-import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessState, type PlatformBusinessStore } from "../../store/platform-business.ts";
+import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
+import type { NewSessionDraftTarget } from "../../chat/new-session-draft.ts";
 import { ActionButton, Badge, Hint, ListRow, Pill, SectionHeader, text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { recentTurnLabels } from "./home-sessions.ts";
 import { ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
-export function PlatformBusinessPanel({ business, visible, renderHeader, initialSessionFallback, onDraftOwnerChange }: {
+export function PlatformBusinessPanel({ business, visible, renderHeader, initialSessionFallback, onNewSession }: {
   business: PlatformBusinessStore;
   visible: boolean;
   renderHeader: (onSearch?: () => void) => ReactNode;
   initialSessionFallback?: ReactNode;
-  onDraftOwnerChange: (owner: PlatformBusinessState["active"]) => void;
+  onNewSession: (target: NewSessionDraftTarget) => void;
 }) {
   const state = useSyncExternalStore(business.subscribe, business.getSnapshot);
   const colors = useCodexColors();
@@ -28,8 +29,7 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, initial
   const [refreshing, setRefreshing] = useState(false);
   const [initialListComplete, setInitialListComplete] = useState(false);
   const [notice, setNotice] = useState("");
-  const [sheet, setSheet] = useState<"workspaces" | "schedules" | "session" | "draft" | null>(null);
-  const [draft, setDraft] = useState({ text: "", submitted: false });
+  const [sheet, setSheet] = useState<"workspaces" | "schedules" | "session" | null>(null);
   const [search, setSearch] = useState(false);
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<{ query: string; ids: string[]; nextCursor?: string } | null>(null);
@@ -174,10 +174,11 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, initial
 
   function createSession() {
     if (canDraft) {
-      business.closeSelection();
-      setDraft({ text: "", submitted: false });
-      onDraftOwnerChange(owner);
-      setSheet("draft");
+      const target = business.newSessionTarget();
+      if (target) {
+        business.closeSelection();
+        onNewSession(target);
+      }
       return;
     }
     run(async () => {
@@ -209,13 +210,7 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, initial
   }
 
   const canManage = ["session/rename", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder"].some(cap => caps.includes(cap));
-  const closeSheet = () => {
-    if (sheet === "draft") {
-      if (busy) return;
-      onDraftOwnerChange(null);
-    }
-    setSheet(null);
-  };
+  const closeSheet = () => setSheet(null);
   if (initialSessionFallback && state.sessions === null && !initialListComplete) return <>
     {renderHeader()}
     {notice ? <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
@@ -313,23 +308,6 @@ export function PlatformBusinessPanel({ business, visible, renderHeader, initial
       <SheetRow title="全部工作区" selected={state.workspaceId === null} onPress={() => selectWorkspace(null)} />
       {state.workspaces?.map(row => <SheetRow key={row.workspaceId} title={row.title || row.workspaceId}
         note={`${row.sessionCount} 个可见会话`} selected={state.workspaceId === row.workspaceId} onPress={() => selectWorkspace(row.workspaceId)} />)}
-    </CodexSheet>
-    <CodexSheet visible={visible && sheet === "draft"} title="新建会话" subtitle={workspace?.title || (state.workspaces ? "未分组" : undefined)} bottomInset={12} onClose={closeSheet} avoidKeyboard>
-      <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
-        <TextInput accessibilityLabel="首条消息" placeholder="输入首条消息" placeholderTextColor={colors.textTertiary}
-          multiline maxLength={4000} editable={!busy && !draft.submitted} value={draft.text}
-          onChangeText={value => setDraft({ text: value, submitted: false })} style={[field, { minHeight: 104, maxHeight: 220, paddingVertical: metrics.space.md, textAlignVertical: "top" }]} />
-        {(busy || notice) && <Text accessibilityLiveRegion="polite" style={muted}>{busy ? "正在创建会话…" : notice}</Text>}
-        <ActionButton label="创建并发送" variant="primary" disabled={busy || draft.submitted || !draft.text.trim()} onPress={() => run(async () => {
-          Keyboard.dismiss();
-          setDraft({ ...draft, submitted: true });
-          await business.sendFirstMessage(draft.text);
-          if (current()) {
-            setSheet(null);
-            onDraftOwnerChange(null);
-          }
-        }, "首条消息未确认。请刷新并核对会话与消息，再决定是否重试。")} />
-      </View>
     </CodexSheet>
     <CodexSheet visible={visible && sheet === "session" && selectedRow !== undefined} title="管理会话" subtitle={selectedRow?.title} bottomInset={12} onClose={closeSheet} avoidKeyboard>
       {selectedRow && <>

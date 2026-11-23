@@ -27,6 +27,8 @@ export async function runAttachmentUpload(input: {
   request: (method: AttachmentUploadMethod, args: Record<string, unknown>) => Promise<unknown>;
   isAborted?: () => boolean;
   onProgress?: (state: AttachmentUploadState) => void;
+  /** Recover a commit whose response was lost without resending attachment bytes. */
+  recoverCommit?: boolean;
 }): Promise<UploadedAttachment> {
   const { draft, bytes } = input;
   if (!isAttachmentLocalId(draft.localId) || bytes.length !== draft.byteLength || draft.byteLength <= 0) {
@@ -36,14 +38,23 @@ export async function runAttachmentUpload(input: {
     input.onProgress?.({ localId: draft.localId, status, progress, ...extra });
   };
   report("uploading", 0);
-  const began = await input.request("attachment/begin", {
-    uploadId: draft.localId,
-    sessionId: input.sessionId,
-    kind: draft.kind,
-    ...(draft.name.length > 0 ? { name: draft.name } : {}),
-    ...(draft.mediaType !== undefined ? { mediaType: draft.mediaType } : {}),
-    byteLength: draft.byteLength,
-  });
+  let began: unknown;
+  try {
+    began = await input.request("attachment/begin", {
+      uploadId: draft.localId,
+      sessionId: input.sessionId,
+      kind: draft.kind,
+      ...(draft.name.length > 0 ? { name: draft.name } : {}),
+      ...(draft.mediaType !== undefined ? { mediaType: draft.mediaType } : {}),
+      byteLength: draft.byteLength,
+    });
+  } catch (error) {
+    if (!input.recoverCommit || !(error instanceof Error) || !("code" in error) || error.code !== "attachment/conflict") throw error;
+    const receipt = await input.request("attachment/commit", { uploadId: draft.localId });
+    if (!isUploaded(receipt, draft)) throw error;
+    report("uploaded", 1, { attachmentId: receipt.attachmentId });
+    return receipt;
+  }
   if (!isBegin(began)) throw new AttachmentUploadError("附件上传无法开始");
   const chunks = splitIntoChunks(bytes, uploadChunkBytes(began.chunkBytes, input.limitChunkBytes));
   if (began.nextIndex > chunks.length) throw new AttachmentUploadError("附件上传进度无效");

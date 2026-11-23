@@ -1,0 +1,319 @@
+import { CAP_ATTACHMENT, CAP_WORKSPACE_LIST, type ControlCatalog, type HostCommandSummary, type HostSkillSummary } from "@dsh-mobile/protocol";
+import { useEffect, useRef, useState } from "react";
+import { Alert, Keyboard, StatusBar, Text, View } from "react-native";
+import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
+import { isPickedAttachmentInCache, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
+import type { AttachmentUploadState } from "../attachments/types.ts";
+import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
+import type { NewSessionDraft, NewSessionDraftTarget } from "../chat/new-session-draft.ts";
+import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
+import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
+import { platformScopeMatches } from "../store/platform-scope.ts";
+import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
+import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
+import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
+import { SessionCommandPicker, type SessionCommandTab } from "../ui/codex/SessionCommandPicker.tsx";
+import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
+import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
+import { CameraIcon, ChevronLeftIcon, CloseIcon, FileIcon, GalleryIcon } from "../ui/codex/icons.tsx";
+import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+
+const EMPTY_DRAFT: NewSessionDraft = { text: "", attachments: [] };
+const BOTTOM_INSET = 12;
+type Catalog<T> = { items?: T; loading?: boolean; error?: string };
+
+function failureLabel(error: unknown, fallback: string): string {
+  switch (error instanceof PlatformBusinessRpcError ? error.code : undefined) {
+    case "permission/denied": return "这台电脑当前未授权此操作，草稿已保留。";
+    case "session/not-found": case "resource/not-found": return "暂时无法访问这个会话，草稿已保留。";
+    case "skill/unavailable": return "这项技能在新会话中不可用。可以更换或移除技能后发送。";
+    case "control/model-unavailable": return "电脑未能确认所选模型。可以重试或改用电脑默认模型。";
+    case "operation/unknown": case "transport/request-timeout": return "电脑尚未确认操作结果，草稿已保留。";
+    default: return fallback;
+  }
+}
+
+export function NewSessionScreen({ business, state, target, onClose, onBusyChange }: {
+  business: PlatformBusinessStore;
+  state: PlatformBusinessState;
+  target: NewSessionDraftTarget;
+  onClose: () => void;
+  onBusyChange: (busy: boolean) => void;
+}) {
+  const colors = useCodexColors();
+  const mounted = useRef(false);
+  const latest = useRef(EMPTY_DRAFT);
+  const action = useRef(false);
+  const [draft, setDraft] = useState(EMPTY_DRAFT);
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sheet, setSheet] = useState<"attachments" | "model" | "catalog" | null>(null);
+  const [initialTab, setInitialTab] = useState<SessionCommandTab>("commands");
+  const [models, setModels] = useState<Catalog<ControlCatalog>>({});
+  const [skills, setSkills] = useState<Catalog<readonly HostSkillSummary[]>>({});
+  const [commands, setCommands] = useState<Catalog<readonly HostCommandSummary[]>>({});
+  const [commandError, setCommandError] = useState<{ name: string; message: string }>();
+  const [uploads, setUploads] = useState<Record<string, AttachmentUploadState>>({});
+  const [notice, setNotice] = useState("");
+  const [storageNotice, setStorageNotice] = useState("");
+  const [sent, setSent] = useState(false);
+  const owner = state.active;
+  const allowed = business.canAccessNewSessionDraft(target);
+  const sameHost = owner !== null && platformScopeMatches(owner, target.scope);
+  const connected = allowed && sameHost && state.caps.length > 0;
+  const online = connected ? state.caps : [];
+  const canCreate = connected && state.canCreate && (!online.includes(CAP_WORKSPACE_LIST) || state.workspaces !== null)
+    && (target.workspaceId === null || state.workspaces?.some(row => row.workspaceId === target.workspaceId) === true);
+  const canSend = online.includes("session/send") && (draft.sessionId !== undefined || canCreate);
+  const canReadModels = online.includes("control/catalog") && online.includes("session/settings/get") && online.includes("session/settings/update");
+  const canUseModel = canReadModels && models.items?.canSelectModel !== false;
+  const canUseSkills = online.includes("skill/list");
+  const canUseCommands = online.includes("command/list");
+  const requiresSessionForSkill = state.mode === "shared" && draft.sessionId === undefined;
+  const muted = text(metrics.font.small, { color: colors.textSecondary });
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  function loadDraft() {
+    setStorageNotice("");
+    void business.loadNewSessionDraft(target).then(value => {
+      if (!mounted.current) return;
+      latest.current = value ?? EMPTY_DRAFT;
+      setDraft(latest.current);
+      setReady(true);
+    }).catch(() => { if (mounted.current) setStorageNotice("暂时无法读取本机草稿。"); });
+  }
+
+  useEffect(() => { loadDraft(); }, [business, target]);
+  useEffect(() => { setUploads({}); }, [owner]);
+
+  const save = async (value: NewSessionDraft, debounceMs = 0) => {
+    latest.current = value;
+    if (mounted.current) setDraft(value);
+    try {
+      await business.saveNewSessionDraft(target, value, debounceMs);
+      if (mounted.current && latest.current === value) setStorageNotice("");
+    } catch (error) {
+      if (mounted.current && latest.current === value) setStorageNotice("本机草稿保存失败，内容仍在当前编辑页。");
+      throw error;
+    }
+  };
+  const edit = (value: NewSessionDraft) => { void save(value, 250).catch(() => {}); };
+  const close = () => { if (!action.current) { Keyboard.dismiss(); onClose(); } };
+  const closeSheet = () => { if (!action.current) setSheet(null); };
+  const selectSheet = (value: typeof sheet) => {
+    if (!ready || action.current || sent || draft.pending) return;
+    Keyboard.dismiss();
+    setNotice("");
+    setSheet(value);
+  };
+  const run = (work: () => Promise<void>, fallback: string) => {
+    if (action.current || !ready || !business.canAccessNewSessionDraft(target)) return;
+    action.current = true;
+    onBusyChange(true);
+    setBusy(true);
+    setNotice("");
+    void work().catch(error => {
+      if (mounted.current) setNotice(failureLabel(error, fallback));
+    }).finally(() => {
+      action.current = false;
+      onBusyChange(false);
+      if (mounted.current) { setBusy(false); setSending(false); }
+    });
+  };
+
+  const loadModels = () => {
+    if (!canReadModels || models.loading) return;
+    setModels({ loading: true });
+    void business.loadNewSessionModels(target).then(items => { if (mounted.current) setModels({ items }); })
+      .catch(error => { if (mounted.current) setModels({ error: failureLabel(error, "暂时无法读取模型目录") }); });
+  };
+
+  const loadCatalog = (kind: SessionCommandTab, sessionId = latest.current.sessionId) => {
+    if (kind === "commands") {
+      if (!canUseCommands || sessionId === undefined) return;
+      setCommands({ loading: true });
+      void business.listNewSessionCommands(target, sessionId).then(items => { if (mounted.current) setCommands({ items }); })
+        .catch(error => { if (mounted.current) setCommands({ error: failureLabel(error, "暂时无法读取命令目录") }); });
+      return;
+    }
+    if (!canUseSkills || (state.mode === "shared" && sessionId === undefined)) return;
+    setSkills({ loading: true });
+    void business.listNewSessionSkills(target, sessionId).then(items => { if (mounted.current) setSkills({ items }); })
+      .catch(error => { if (mounted.current) setSkills({ error: failureLabel(error, "暂时无法读取技能目录") }); });
+  };
+
+  const openCatalog = () => {
+    const tab = canUseSkills && (!canUseCommands || (draft.sessionId === undefined && !requiresSessionForSkill)) ? "skills" : "commands";
+    setInitialTab(tab);
+    setCommandError(undefined);
+    selectSheet("catalog");
+    loadCatalog("commands");
+    loadCatalog("skills");
+  };
+  const add = (pick: typeof pickFromFiles) => run(async () => {
+    const limits = DEFAULT_ATTACHMENT_LIMITS;
+    const maxCount = limits.maxCount - latest.current.attachments.length;
+    if (maxCount === 0) { setNotice(`每条消息最多添加 ${limits.maxCount} 个附件。`); return; }
+    const result = await pick({ limits, maxCount });
+    if (!mounted.current || !business.canAccessNewSessionDraft(target)) return;
+    if (result.attachments.length > 0) {
+      setSheet(null);
+      await save({ ...latest.current, attachments: [...latest.current.attachments, ...result.attachments] });
+    }
+    if (result.error) setNotice(result.error);
+  }, "暂时无法保存所选附件。");
+  const accepted = async () => {
+    if (mounted.current) { setSent(true); setDraft(EMPTY_DRAFT); }
+    latest.current = EMPTY_DRAFT;
+    await business.saveNewSessionDraft(target, null).catch(() => {
+      if (mounted.current) setStorageNotice("电脑已接收首条消息，本机草稿未能清除。");
+    });
+  };
+  const send = () => run(async () => {
+    setSending(true);
+    Keyboard.dismiss();
+    const outcome = await business.sendNewSessionDraft(target, latest.current, {
+      save, accepted, readAttachment: readPickedAttachmentBytes,
+      onUpload: update => { if (mounted.current) setUploads(previous => ({ ...previous, [update.localId]: update })); },
+    });
+    if (!mounted.current) return;
+    if (outcome === "opened") onClose();
+    else setNotice("电脑已接收首条消息。可以返回并刷新会话列表。");
+  }, "未能完成发送。请检查连接或附件后重试。");
+
+  const prepare = () => run(async () => {
+    try {
+      const { sessionId } = await business.prepareNewSession(target, latest.current, save);
+      if (!mounted.current) return;
+      loadCatalog("commands", sessionId);
+      loadCatalog("skills", sessionId);
+    } catch (error) {
+      if (mounted.current && latest.current.pending) setSheet(null);
+      throw error;
+    }
+  }, "暂时无法创建会话，草稿已保留。");
+  const check = () => run(async () => {
+    const result = await business.checkNewSessionOperation(target, latest.current, save, accepted);
+    if (!mounted.current) return;
+    if (result === "opened") { onClose(); return; }
+    setNotice({ sent: "电脑已接收首条消息。", confirmed: "电脑已确认原操作。", failed: "电脑确认原操作失败，可以重试。", unknown: "电脑尚未确认原操作，可以稍后核对。" }[result]);
+  }, "暂时无法核对结果。请在电脑端查看此会话或稍后重试。");
+  const clearPending = () => Alert.alert("已在电脑上核对？", "只有确认原操作没有执行后，才恢复提交。再次提交会产生新的操作。", [
+    { text: "取消", style: "cancel" },
+    { text: "确认未执行", onPress: () => {
+      if (!mounted.current || action.current || !latest.current.pending) return;
+      const { pending: _pending, ...value } = latest.current;
+      edit(value);
+      setNotice("");
+    } },
+  ]);
+  const insertSkill = (item: HostSkillSummary) => {
+    if (!isDraftSkillName(item.name) || item.commandConflict || action.current || latest.current.pending) return;
+    const body = latest.current.text === "/" ? "" : latest.current.text;
+    if (composerPrompt(body, item.name).length > 4000) { setSheet(null); setNotice("请缩短正文后再添加技能。"); return; }
+    edit({ ...latest.current, text: body, skill: item.name });
+    setSheet(null);
+  };
+  const removeModel = () => { const { model: _model, ...value } = latest.current; edit(value); setSheet(null); };
+  const removeSkill = () => { const { skill: _skill, ...value } = latest.current; edit(value); };
+  const prompt = composerPrompt(draft.text, draft.skill);
+  const editingDisabled = busy || !ready || Boolean(draft.pending) || sent;
+  const selectedModel = models.items?.models.find(model => model.provider === draft.model?.provider && model.model === draft.model.model);
+  const promptReady = prompt.length <= 4000 && Boolean(prompt || draft.attachments.length)
+    && (!draft.attachments.length || online.includes(CAP_ATTACHMENT)) && (!draft.skill || canUseSkills)
+    && (!draft.model || canUseModel);
+
+  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: StatusBar.currentHeight ?? 24 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm }}>
+      <ComposerIconButton label="返回会话列表" onPress={close} disabled={busy}><ChevronLeftIcon color={colors.text} /></ComposerIconButton>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text accessibilityRole="header" style={text(metrics.font.header, { color: colors.text, weight: "600" })}>新建会话</Text>
+        <Text numberOfLines={1} style={muted}>{[target.hostLabel, target.workspaceLabel ?? "未分组"].join(" / ")}</Text>
+      </View>
+    </View>
+    {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>
+      <CodexComposer expanded value={draft.text} onChange={value => {
+        if (editingDisabled) return;
+        const open = value === "/" && !latest.current.text.trim();
+        edit({ ...latest.current, text: value });
+        if (open) openCatalog();
+      }} placeholder="输入首条消息…" inputLabel="首条消息" onSend={send} sendLabel={draft.sessionId ? "发送首条消息" : "创建并发送"}
+        disabled={editingDisabled} canSend={canSend && promptReady} sending={sending} bottomInset={BOTTOM_INSET}
+        onAttachments={editingDisabled ? undefined : () => selectSheet("attachments")}
+        onCommands={editingDisabled ? undefined : openCatalog}
+        modelControl={{ label: selectedModel?.label ?? draft.model?.model ?? "模型设置", effort: draft.model ? modelEffortLabel(draft.model.reasoningEffort) : undefined,
+          onPress: () => { selectSheet("model"); if (!editingDisabled) loadModels(); } }} accessory={<>
+          {!connected && !sent && <Text accessibilityLiveRegion="polite" style={muted}>{sameHost ? "正在读取电脑能力…" : "电脑未连接 · 可继续编辑草稿"}</Text>}
+          {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments.map(item => isPickedAttachmentInCache(item) ? item : { ...item, uri: undefined })}
+            uploads={uploads} disabled={editingDisabled} onRemove={id => edit({ ...latest.current, attachments: latest.current.attachments.filter(item => item.localId !== id) })} />}
+          {draft.skill && <Pill onPress={editingDisabled ? undefined : removeSkill} accessibilityLabel={`移除技能 ${draft.skill}`} style={{ alignSelf: "flex-start" }}>
+            <Text style={muted}>技能 · {draft.skill}</Text><CloseIcon color={colors.textSecondary} />
+          </Pill>}
+          {draft.pending && !busy && <View style={{ gap: metrics.space.xs }}>
+            <Hint>上次操作结果待确认，草稿已保留。</Hint>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
+              {state.mode === "shared" && <ActionButton label="核对上次操作" disabled={!connected} onPress={check} />}
+              <ActionButton label="我已在电脑上核对" onPress={clearPending} />
+            </View>
+          </View>}
+          {draft.attachments.length > 0 && connected && !online.includes(CAP_ATTACHMENT) && <Hint>这台电脑当前未开放附件。移除附件后可发送。</Hint>}
+          {prompt.length > 4000 && <Hint>正文与技能名称合计最多 4000 字。</Hint>}
+          {storageNotice && <Hint>{storageNotice}</Hint>}
+          {!ready && storageNotice && <ActionButton label="重试读取草稿" onPress={loadDraft} />}
+          {ready && !storageNotice && !draft.pending && busy && <Hint>{sending ? "正在准备并发送首条消息…" : "正在处理…"}</Hint>}
+          {notice && <Text accessibilityLiveRegion="polite" style={muted}>{notice}</Text>}
+          {sent && <ActionButton label="返回会话列表" onPress={close} />}
+        </>} />
+    </KeyboardViewport>}
+    {allowed && sheet === "attachments" && <CodexSheet visible title="添加附件" bottomInset={BOTTOM_INSET} onClose={closeSheet}>
+      {connected && !online.includes(CAP_ATTACHMENT) ? <View style={{ paddingHorizontal: metrics.space.xl }}><Hint>这台电脑当前未开放附件。</Hint></View> : <>
+        <SheetRow title="拍照" icon={<CameraIcon color={colors.text} />} onPress={() => add(pickFromCamera)} />
+        <SheetRow title="从相册选择" icon={<GalleryIcon color={colors.text} />} onPress={() => add(pickFromLibrary)} />
+        <SheetRow title="选择文件" icon={<FileIcon color={colors.text} />} onPress={() => add(pickFromFiles)} />
+      </>}
+    </CodexSheet>}
+    {allowed && sheet === "model" && <>
+      <SessionModelPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET} models={models.items?.models ?? []}
+        {...(draft.model && { current: draft.model })} {...(models.loading && { loading: true })} {...(models.error && { error: models.error })}
+        {...(!canUseModel && { unavailableReason: connected ? "这台电脑未开放模型选择。" : "连接电脑后可读取模型目录。" })}
+        applyLabel="保存到草稿" applyNote="电脑会在首发前应用设置，并可能记为以后新会话的默认值。"
+        {...(draft.model && { onReset: removeModel })} onRetry={loadModels}
+        onApply={model => { edit({ ...latest.current, model }); setSheet(null); }} />
+    </>}
+    {allowed && sheet === "catalog" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET} initialTab={initialTab}
+      {...(commands.items && { commands: commands.items })} {...(skills.items && { skills: skills.items })}
+      {...(commands.loading && { commandsLoading: true })} {...(skills.loading && { skillsLoading: true })}
+      {...(commands.error && { commandsError: commands.error })} {...(skills.error && { skillsError: skills.error })}
+      {...((!canUseCommands || draft.sessionId === undefined) && { commandsUnavailableReason: !connected ? "连接电脑后可查看命令。" : canUseCommands ? "创建会话后可查看和执行宿主命令，当前草稿会保留。" : "此电脑未开放命令目录。" })}
+      {...((!canUseSkills || requiresSessionForSkill) && { skillsUnavailableReason: !connected ? "连接电脑后可查看技能。" : canUseSkills ? "此电脑要求先创建会话才能查看技能，当前草稿会保留。" : "此电脑未开放技能目录。" })}
+      {...((busy || draft.pending || !online.includes("command/execute")) && { commandExecutionUnavailableReason: "当前暂时无法执行命令。" })}
+      {...((busy || draft.pending) && { skillInsertionUnavailableReason: "请等待当前操作完成。" })}
+      {...(canCreate && !busy && !draft.pending && draft.sessionId === undefined && { prepareCatalog: {
+        label: "创建会话并加载目录", onPress: prepare, commands: canUseCommands, skills: canUseSkills && requiresSessionForSkill,
+      } })}
+      executing={busy} {...(commandError && { executionError: commandError })} {...(notice && { notice })}
+      onRetryCommands={() => loadCatalog("commands")} onRetrySkills={() => loadCatalog("skills")} onInsertSkill={insertSkill}
+      onExecute={(command, args) => run(async () => {
+        setCommandError(undefined);
+        try {
+          const result = await business.executeNewSessionCommand(target, latest.current, command.name, args, save);
+          if (!mounted.current) return;
+          if (result.kind === "error") { setCommandError({ name: command.name, message: result.text || "执行命令失败" }); return; }
+          if (latest.current.text === "/") edit({ ...latest.current, text: "" });
+          setSheet(null);
+          setNotice(result.text || `已执行 /${command.name}`);
+        } catch (error) {
+          if (!mounted.current) return;
+          if (latest.current.pending) setSheet(null);
+          else setCommandError({ name: command.name, message: failureLabel(error, "未能执行命令") });
+          throw error;
+        }
+      }, "未能确认命令结果，草稿已保留。")} />}
+  </View>;
+}

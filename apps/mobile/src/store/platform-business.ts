@@ -51,8 +51,11 @@ import {
   type SessionRecord,
 } from "@dsh-mobile/protocol";
 import { runAttachmentUpload } from "../attachments/upload.ts";
-import type { AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
-import { draftKey, encodeDraft, isDraftSkillName, parseDraft, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
+import { buildSendContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
+import { DEFAULT_ATTACHMENT_LIMITS, makeAttachmentLocalId } from "../attachments/limits.ts";
+import { NewSessionDrafts, type NewSessionDraft, type NewSessionDraftPending, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
+import { composerPrompt, draftKey, isDraftSkillName, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
+import { existingDraftStorage } from "../chat/existing-draft-storage.ts";
 import { createChatReducer } from "../chat/index.ts";
 import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
 import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
@@ -160,7 +163,7 @@ export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailur
 });
 
 interface Options {
-  account: Pick<PlatformAccountClient, "getSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
+  account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
     "bumpConnection" | "getTrust" | "sampleTrustedTime" | "syncTime" | "activate" | "acceptScope" | "getBusinessBinding">;
   platformId: string;
   platformOrigin: string;
@@ -169,6 +172,7 @@ interface Options {
   notifications?: PlatformNotificationRuntime;
   /** Optional settings bucket for composer drafts and reading anchors. */
   settings?: KeyValueStore;
+  newSessionSettings?: KeyValueStore;
   recent?: PlatformRecentSessions;
 }
 
@@ -433,9 +437,12 @@ export class PlatformBusinessStore {
   private chatImmediate = false;
 
   private readonly options: Options;
+  private readonly newSessionDrafts: NewSessionDrafts;
+  private readonly deniedDraftHosts = new Map<string, string>();
 
   constructor(options: Options) {
     this.options = options;
+    this.newSessionDrafts = new NewSessionDrafts(options.newSessionSettings ?? options.settings);
   }
 
   readonly getSnapshot = (): PlatformBusinessState => this.state;
@@ -662,6 +669,7 @@ export class PlatformBusinessStore {
         }) };
       if (accepted.context.actions.includes("session.read")) options.recent?.recordConnection(scope, input.displayName, expected === undefined);
       else options.recent?.forgetHost(scope.hostId);
+      this.deniedDraftHosts.delete(subject.hostId);
       this.publish({ ...emptyState, active: identity, mode: accepted.context.mode, hostLabel: input.displayName?.trim() || null });
       return { ok: true };
     } catch (error) {
@@ -676,7 +684,15 @@ export class PlatformBusinessStore {
   private retireDeniedHost(hostId: string, failure: PlatformFailureDiagnostics): void {
     if (failure.stage !== "syncTime" && (failure.code === "permission/denied" || failure.code === "auth/binding-revoked" || failure.code === "device/not-approved")) {
       this.options.recent?.forgetHost(hostId);
+      this.noteDraftHostDenied(hostId);
     }
+  }
+
+  noteDraftHostDenied(hostId: string): void {
+    const login = this.options.account.getSession()?.loginSessionId;
+    if (!login || this.options.account.getScope()?.hostId !== hostId || this.deniedDraftHosts.get(hostId) === login) return;
+    this.deniedDraftHosts.set(hostId, login);
+    this.publish({ ...this.state });
   }
 
   /** A short-lived read of another computer's authorized sessions. It never installs a foreground scope. */
@@ -817,6 +833,8 @@ export class PlatformBusinessStore {
   private retireSession(active: Active, sessionId: string): void {
     if (this.active !== active || active.retiredSessions.has(sessionId)) return;
     active.retiredSessions.add(sessionId);
+    const settings = this.options.settings;
+    if (settings) void existingDraftStorage(settings).retire(draftKey(platformScopeKey(active.identity), sessionId)).catch(() => {});
     this.options.recent?.forgetSession(active.identity, sessionId);
     active.rpc.retireSession(sessionId);
     const selected = this.state.sessionId === sessionId;
@@ -1102,7 +1120,10 @@ export class PlatformBusinessStore {
         this.applyChat((chat) => chat.applySnapshot(snapshot, sessionId), true);
         this.publish({ ...this.state, following: true, historyStatus: null, history: { records: snapshot.records, hasMore: snapshot.hasMore }, chat: reducer.getState() });
         for (const frame of opening.events) this.receivePush(active, frame);
-        await this.restoreReading(active, sessionId, guard, isCurrent);
+        // Keep the live window and its paging control if optional history recovery fails.
+        await this.restoreReading(active, reducer, guard, isCurrent).catch(() => undefined);
+        guard.check();
+        if (!isCurrent()) throw lostSession();
       } catch (error) {
         if (subId) this.dropFollow(active, subId);
         throw error;
@@ -1123,24 +1144,44 @@ export class PlatformBusinessStore {
     this.publish({ ...this.state, history: result, historyStatus: null });
   }
 
-  /** Page older durable history into the open chat reducer. No-op without a live subscription window. */
+  /** Page older durable history into the open chat reducer. */
   async loadOlderHistory(isCurrent: () => boolean = () => true): Promise<void> {
     const active = this.requireSessionRead();
-    const { sessionId, chat } = this.state;
+    const { sessionId } = this.state;
     if (sessionId === null) throw lostSession();
-    if (chat === null || chat.sessionId !== sessionId || chat.hasMore !== true) return;
-    const oldest = chat.items.reduce((min, item) => Math.min(min, item.seq), Number.POSITIVE_INFINITY);
-    if (!Number.isSafeInteger(oldest)) return;
+    if (!this.state.caps.includes("session/history")) return;
     const guard = this.selection(active, sessionId);
+    // Opening a subscription can already be paging back to the saved position.
+    if (active.followAttempt) await active.followAttempt;
+    guard.check();
+    const reducer = this.chatReducer;
+    if (reducer === null || !await this.prependOlderHistory(active, reducer, guard, isCurrent)) return;
+    const anchor = reducer.getHistoryBeforeSeq();
+    if (anchor !== null && this.chatReducer === reducer && guard.request.isCurrent() && isCurrent()) {
+      await this.noteReadingPosition(anchor);
+    }
+  }
+
+  private async prependOlderHistory(active: Active, reducer: ChatReducer, guard: ReturnType<PlatformBusinessStore["selection"]>,
+    isCurrent: () => boolean): Promise<boolean> {
+    const { sessionId, cursor, hasMore } = reducer.getState();
+    const beforeSeq = reducer.getHistoryBeforeSeq();
+    const windowIsCurrent = () => this.chatReducer === reducer && this.state.following && isCurrent()
+      && reducer.getHistoryBeforeSeq() === beforeSeq;
+    if (!hasMore || beforeSeq === null || !windowIsCurrent()) return false;
     const result = await guard.settle(active.rpc.request("session/history", {
-      sessionId, throughSeq: chat.cursor, beforeSeq: oldest, maxMessages: 40,
+      sessionId, throughSeq: cursor, beforeSeq, maxMessages: 40,
     }, guard.request), true);
     guard.check();
-    if (!isCurrent()) throw lostSession();
-    if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
-    this.applyChat((reducer) => reducer.prependHistory(result), true);
-    const anchor = this.state.chat?.items.reduce((min, item) => Math.min(min, item.seq), Number.POSITIVE_INFINITY);
-    if (anchor !== undefined && Number.isSafeInteger(anchor)) await this.noteReadingPosition(anchor);
+    if (!windowIsCurrent()) return false;
+    // A prepend can only extend the current raw event window. A missing range
+    // must not let a distant page replace the window's pagination state.
+    if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean"
+      || (result.records.length === 0 && (beforeSeq !== 0 || result.hasMore))
+      || !result.records.every((record, index) => isSessionRecord(record)
+        && record.event.seq === beforeSeq - result.records.length + index)) throw badFrame();
+    this.applyChat((chat) => chat.prependHistory(result), true);
+    return result.records.length > 0;
   }
 
   private async operationId(): Promise<string> {
@@ -1238,6 +1279,239 @@ export class PlatformBusinessStore {
     return result;
   }
 
+  newSessionTarget(): NewSessionDraftTarget | null {
+    const { active, hostLabel, workspaceId, workspaces, caps, canCreate } = this.state;
+    const login = this.options.account.getAuthorizedSession();
+    if (!active || !login || !canCreate || !caps.includes("session/send") || !caps.includes("session/list")
+      || !(caps.includes("session/history") || caps.includes("session/subscribe"))) return null;
+    const workspaceLabel = workspaces?.find(row => row.workspaceId === workspaceId)?.title;
+    return { scope: active, loginSessionId: login.loginSessionId, hostLabel: hostLabel || active.hostId, workspaceId,
+      ...(workspaceLabel && { workspaceLabel }) };
+  }
+
+  canAccessNewSessionDraft(target: NewSessionDraftTarget): boolean {
+    const login = this.options.account.getAuthorizedSession();
+    const scope = this.options.account.getScope();
+    return login?.loginSessionId === target.loginSessionId && login.accountId === target.scope.accountId
+      && this.deniedDraftHosts.get(target.scope.hostId) !== target.loginSessionId
+      && scope !== null && platformScopeMatches(scope, target.scope);
+  }
+
+  async loadNewSessionDraft(target: NewSessionDraftTarget): Promise<NewSessionDraft | null> {
+    if (!this.canAccessNewSessionDraft(target)) throw denied();
+    const draft = await this.newSessionDrafts.load(target);
+    if (!this.canAccessNewSessionDraft(target)) throw denied();
+    return draft;
+  }
+
+  async saveNewSessionDraft(target: NewSessionDraftTarget, draft: NewSessionDraft | null, debounceMs = 0): Promise<void> {
+    if (!this.canAccessNewSessionDraft(target)) throw denied();
+    await (draft === null ? this.newSessionDrafts.clear(target) : this.newSessionDrafts.save(target, draft, debounceMs));
+  }
+
+  private newSessionGuard(target: NewSessionDraftTarget, active: Active, sessionId?: string) {
+    const isCurrent = () => this.active === active && active.isCurrent()
+      && platformScopeMatches(active.identity, target.scope) && this.canAccessNewSessionDraft(target)
+      && (sessionId === undefined || !active.retiredSessions.has(sessionId));
+    const check = () => { if (!isCurrent()) throw unavailable(); };
+    check();
+    return { check, isCurrent, ...(sessionId === undefined ? {} : { sessionId }) };
+  }
+
+  async loadNewSessionModels(target: NewSessionDraftTarget): Promise<ControlCatalog> {
+    const active = this.requireSessionRead();
+    const guard = this.newSessionGuard(target, active);
+    if (!this.state.caps.includes("control/catalog")) throw denied();
+    const catalog = await active.rpc.request("control/catalog", {}, guard);
+    guard.check();
+    return parseControlCatalog(catalog);
+  }
+
+  async listNewSessionSkills(target: NewSessionDraftTarget, sessionId?: string): Promise<readonly HostSkillSummary[]> {
+    const active = this.requireSessionRead();
+    const guard = this.newSessionGuard(target, active, sessionId);
+    if (!this.state.caps.includes("skill/list") || (sessionId === undefined && active.context.mode === "shared")) throw denied();
+    const result = await active.rpc.request("skill/list", sessionId ? { sessionId } : {
+      draft: true, ...(target.workspaceId === null ? {} : { workspaceId: target.workspaceId }),
+    }, guard);
+    guard.check();
+    return parseNamedRows(result, "skills");
+  }
+
+  async listNewSessionCommands(target: NewSessionDraftTarget, sessionId: string): Promise<readonly HostCommandSummary[]> {
+    const active = this.requireSessionRead();
+    const guard = this.newSessionGuard(target, active, sessionId);
+    if (!this.state.caps.includes("command/list")) throw denied();
+    const result = await active.rpc.request("command/list", { sessionId }, guard);
+    guard.check();
+    return parseNamedRows(result, "commands");
+  }
+
+  private async runNewSessionMutation<T>(target: NewSessionDraftTarget, draft: NewSessionDraft, kind: NewSessionDraftPending["kind"],
+    guard: ReturnType<PlatformBusinessStore["newSessionGuard"]>, save: (draft: NewSessionDraft) => Promise<void>,
+    dispatch: (operationId: string) => Promise<T>): Promise<T> {
+    if (draft.pending) throw new PlatformBusinessRpcError("operation/unknown");
+    const operationId = await this.operationId();
+    guard.check();
+    try {
+      await save({ ...draft, pending: { kind, operationId } });
+    } catch (error) {
+      if (this.canAccessNewSessionDraft(target)) await save(draft).catch(() => undefined);
+      throw error;
+    }
+    if (!guard.isCurrent()) {
+      if (this.canAccessNewSessionDraft(target)) await save(draft);
+      throw unavailable();
+    }
+    try {
+      return await dispatch(operationId);
+    } catch (error) {
+      // A host rejection is distinct from a lost response or an uncertain dispatch.
+      if (guard.isCurrent() && error instanceof PlatformBusinessRpcError && ![
+        "operation/unknown", "transport/request-timeout", "authority/unavailable", "protocol/bad-frame", "operation/conflict",
+      ].includes(error.code)) await save(draft);
+      throw error;
+    }
+  }
+
+  async prepareNewSession(target: NewSessionDraftTarget, draft: NewSessionDraft,
+    save: (draft: NewSessionDraft) => Promise<void>): Promise<NewSessionDraft & { sessionId: string }> {
+    const active = this.requireSessionRead();
+    const guard = this.newSessionGuard(target, active, draft.sessionId);
+    if (draft.pending) throw new PlatformBusinessRpcError("operation/unknown");
+    if (draft.sessionId !== undefined) return { ...draft, sessionId: draft.sessionId };
+    if (!this.state.canCreate || (this.state.caps.includes(CAP_WORKSPACE_LIST) && this.state.workspaces === null)
+      || (target.workspaceId !== null && !this.state.workspaces?.some(row => row.workspaceId === target.workspaceId))) throw denied();
+    const sessionId = await this.runNewSessionMutation(target, draft, "create", guard, save,
+      operationId => this.requestSessionCreate(active, target.workspaceId, operationId, guard));
+    const prepared = { ...draft, sessionId };
+    await save(prepared);
+    guard.check();
+    return prepared;
+  }
+
+  private async applyNewSessionModel(active: Active, target: NewSessionDraftTarget, sessionId: string, model: ModelSelection): Promise<void> {
+    const guard = this.newSessionGuard(target, active, sessionId);
+    if (!this.state.caps.includes("session/settings/get") || !this.state.caps.includes("session/settings/update")) throw denied();
+    const matches = (settings: SessionControlSettings) => settings.model?.provider === model.provider
+      && settings.model.model === model.model && settings.model.reasoningEffort === model.reasoningEffort;
+    const current = await active.rpc.request("session/settings/get", { sessionId }, guard);
+    guard.check();
+    if (matches(parseSessionControl(current, sessionId))) return;
+    const operationId = await this.operationId();
+    guard.check();
+    const applied = await active.rpc.request("session/settings/update", { sessionId, operationId, model }, guard);
+    guard.check();
+    if (!matches(parseSessionControl(applied, sessionId))) throw new PlatformBusinessRpcError("control/model-unavailable");
+  }
+
+  async sendNewSessionDraft(target: NewSessionDraftTarget, draft: NewSessionDraft, options: {
+    save: (draft: NewSessionDraft) => Promise<void>;
+    accepted: () => Promise<void>;
+    readAttachment: (draft: DraftAttachment) => Promise<Uint8Array>;
+    onUpload?: (state: AttachmentUploadState) => void;
+  }): Promise<"opened" | "sent"> {
+    const active = this.requireSessionRead();
+    const { caps } = this.state;
+    const prompt = composerPrompt(draft.text, draft.skill);
+    if (!caps.includes("session/send") || !caps.includes("session/list") || !(caps.includes("session/history") || caps.includes("session/subscribe"))
+      || prompt.length > 4000 || (!prompt && draft.attachments.length === 0)
+      || draft.attachments.length > DEFAULT_ATTACHMENT_LIMITS.maxCount
+      || (draft.attachments.length > 0 && !caps.includes(CAP_ATTACHMENT))
+      || (draft.model && !(caps.includes("session/settings/get") && caps.includes("session/settings/update")))
+      || (draft.skill && !caps.includes("skill/list"))) throw denied();
+    let prepared = await this.prepareNewSession(target, draft, options.save);
+    const sessionId = prepared.sessionId;
+    const guard = this.newSessionGuard(target, active, sessionId);
+    if (draft.skill && !(await this.listNewSessionSkills(target, sessionId))
+      .some(skill => skill.name === draft.skill && !skill.commandConflict)) throw new PlatformBusinessRpcError("skill/unavailable");
+    if (draft.model) await this.applyNewSessionModel(active, target, sessionId, draft.model);
+    const uploaded: DraftAttachment[] = [];
+    for (const item of draft.attachments) {
+      guard.check();
+      try {
+        const bytes = await options.readAttachment(item);
+        guard.check();
+        const upload = (attachment: DraftAttachment) => this.uploadToSession(active, sessionId, attachment, bytes, guard, options.onUpload, true);
+        let receipt: UploadedAttachment;
+        try {
+          receipt = await upload(item);
+        } catch (error) {
+          if (!(error instanceof PlatformBusinessRpcError) || error.code !== "attachment/expired") throw error;
+          const renewed = { ...item, localId: makeAttachmentLocalId() };
+          prepared = { ...prepared, attachments: prepared.attachments.map(row => row.localId === item.localId ? renewed : row) };
+          await options.save(prepared);
+          guard.check();
+          receipt = await upload(renewed);
+        }
+        uploaded.push({ ...item, attachmentId: receipt.attachmentId });
+      } catch (error) {
+        options.onUpload?.({ localId: item.localId, progress: 0, status: "failed" });
+        throw error;
+      }
+    }
+    const content = sendContent(buildSendContent(prompt, uploaded));
+    await this.runNewSessionMutation(target, prepared, "send", guard, options.save,
+      operationId => this.submitMessage(active, sessionId, operationId, content, "queue", guard.isCurrent));
+    await options.accepted();
+    return this.openSentNewSession(target, active, sessionId);
+  }
+
+  async executeNewSessionCommand(target: NewSessionDraftTarget, draft: NewSessionDraft, name: string, args: string | undefined,
+    save: (draft: NewSessionDraft) => Promise<void>): Promise<CommandExecuteValue> {
+    const active = this.requireSessionRead();
+    const { sessionId } = draft;
+    if (sessionId === undefined || !this.state.caps.includes("command/execute")) throw denied();
+    const guard = this.newSessionGuard(target, active, sessionId);
+    const command = (await this.listNewSessionCommands(target, sessionId)).find(item => item.name === name);
+    if (!command || command.attachments) throw denied();
+    if (draft.model) await this.applyNewSessionModel(active, target, sessionId, draft.model);
+    const result = await this.runNewSessionMutation(target, draft, "command", guard, save, async operationId => {
+      const response = await active.rpc.request("command/execute", {
+        sessionId, operationId, requestId: operationId.slice(4), name, ...(args?.trim() ? { args: args.trim() } : {}),
+      }, guard);
+      if ((response?.kind !== "success" && response?.kind !== "error") || (response.text !== undefined && typeof response.text !== "string")) throw badFrame();
+      return response;
+    });
+    await save(draft);
+    return result;
+  }
+
+  async checkNewSessionOperation(target: NewSessionDraftTarget, draft: NewSessionDraft, save: (draft: NewSessionDraft) => Promise<void>,
+    accepted: () => Promise<void>): Promise<"opened" | "sent" | "confirmed" | "failed" | "unknown"> {
+    const active = this.requireSessionRead();
+    const guard = this.newSessionGuard(target, active, draft.sessionId);
+    if (!draft.pending || active.context.mode !== "shared") return "unknown";
+    const { kind, operationId } = draft.pending;
+    const result = businessRecord(await active.rpc.request("session/operation/get", { operationId }, guard));
+    guard.check();
+    if (result?.operationId !== operationId) throw badFrame();
+    const { pending: _pending, ...editable } = draft;
+    if (result.status === "failed") { await save(editable); return "failed"; }
+    if (result.status !== "committed") return "unknown";
+    const { sessionId } = result;
+    if (typeof sessionId !== "string" || sessionId.length === 0 || sessionId.length > 512
+      || (kind !== "create" && sessionId !== draft.sessionId)) throw badFrame();
+    if (kind === "send") {
+      await accepted();
+      return this.openSentNewSession(target, active, sessionId);
+    }
+    await save({ ...editable, sessionId });
+    return "confirmed";
+  }
+
+  private async openSentNewSession(target: NewSessionDraftTarget, active: Active, sessionId: string): Promise<"opened" | "sent"> {
+    if (this.active !== active || !active.isCurrent() || !this.canAccessNewSessionDraft(target)) return "sent";
+    const selection = this.historyGeneration;
+    try {
+      await this.listSessions();
+      if (this.historyGeneration === selection && this.state.sessionId === null && this.hasSession(active, sessionId)) {
+        await this.openHistory(sessionId);
+      }
+    } catch { /* The receipt is confirmed and a later list refresh can locate the session. */ }
+    return this.active === active && this.state.sessionId === sessionId ? "opened" : "sent";
+  }
+
   async createSession(): Promise<string> {
     const active = this.requireActive();
     const { workspaceId } = this.state;
@@ -1250,28 +1524,50 @@ export class PlatformBusinessStore {
     check();
     const operationId = await this.operationId();
     check();
-    const result = await active.rpc.request("session/create", { ...(workspaceId === null ? { allowUngrouped: true } : { workspaceId }), operationId });
+    const sessionId = await this.requestSessionCreate(active, workspaceId, operationId);
     this.requireActive(active);
-    if (typeof result?.sessionId !== "string" || result.sessionId === "") throw badFrame();
+    return sessionId;
+  }
+
+  private async requestSessionCreate(active: Active, workspaceId: string | null, operationId: string,
+    request?: { isCurrent: () => boolean }): Promise<string> {
+    const result = await active.rpc.request("session/create", {
+      ...(workspaceId === null ? { allowUngrouped: true } : { workspaceId }), operationId,
+    }, request);
+    if (typeof result?.sessionId !== "string" || result.sessionId.length === 0 || result.sessionId.length > 512) throw badFrame();
     return result.sessionId;
   }
 
-  async sendFirstMessage(message: string): Promise<void> {
+  async sendFirstMessage(message: string): Promise<"opened" | "sent"> {
     const active = this.requireSessionRead();
     const { workspaceId, caps } = this.state;
+    const text = message.trim();
     if (!caps.includes("session/send") || !caps.includes("session/list") ||
-      !(caps.includes("session/history") || caps.includes("session/subscribe")) || !message.trim() || message.trim().length > 4000) throw denied();
+      !(caps.includes("session/history") || caps.includes("session/subscribe")) || !text || text.length > 4000) throw denied();
     const generation = this.historyGeneration;
+    const draftIsCurrent = () => this.active === active && active.isCurrent() &&
+      this.historyGeneration === generation && this.state.workspaceId === workspaceId;
     const id = await this.createSession();
-    this.requireActive(active);
-    await this.listSessions();
-    this.requireActive(active);
-    if (this.historyGeneration !== generation || this.state.workspaceId !== workspaceId ||
-      !visiblePlatformSessions(this.state)?.some((row) => row.sessionId === id)) throw lostSession();
-    await this.openHistory(id);
-    this.requireActive(active);
-    if (this.historyGeneration !== generation + 1 || this.state.sessionId !== id) throw lostSession();
-    await this.sendMessage(message);
+    const canSend = () => this.active === active && active.isCurrent() &&
+      !active.retiredSessions.has(id) && this.state.caps.includes("session/send");
+    if (!draftIsCurrent() || !canSend()) throw lostSession();
+    const operationId = await this.operationId();
+    if (!draftIsCurrent() || !canSend()) throw lostSession();
+
+    // The create receipt identifies the new session. The host hides it from
+    // the normal list while blank and still checks access on session/send.
+    await this.submitMessage(active, id, operationId, [{ type: "text", text }], "queue", canSend);
+    if (!draftIsCurrent()) return "sent";
+    try {
+      await this.listSessions();
+      if (draftIsCurrent() && visiblePlatformSessions(this.state)?.some((row) => row.sessionId === id)) {
+        await this.openHistory(id);
+      }
+    } catch {
+      // The host already accepted the message. Chat can show a history error
+      // if it opened, and the list can be refreshed if it did not.
+    }
+    return this.active === active && this.state.sessionId === id ? "opened" : "sent";
   }
 
   async forkSession(sessionId: string): Promise<string> {
@@ -1293,24 +1589,54 @@ export class PlatformBusinessStore {
     if (sessionId === null || history === null || (mode !== "queue" && mode !== "steer")) throw unavailable();
     const content = sendContent(message);
     const guard = this.selection(active, sessionId);
-    const operationId = await this.operationId();
-    guard.check();
-    const result = await guard.settle(active.rpc.request("session/send", {
-      sessionId, operationId, requestId: operationId.slice(4), mode, content,
-    }, guard.request), true);
-    guard.check();
-    if (result?.accepted !== true) throw badFrame();
-    // The host accepted the message even if local draft cleanup fails.
-    await this.options.settings?.delete(draftKey(platformScopeKey(active.identity), sessionId)).catch(() => {});
+    const settings = this.options.settings;
+    const authorization = settings ? this.chatDraftAuthorization(active) : null;
+    const storage = settings && authorization ? existingDraftStorage(settings) : null;
+    const key = draftKey(platformScopeKey(active.identity), sessionId);
+    const send = async () => {
+      guard.check();
+      const operationId = await this.operationId();
+      guard.check();
+      await guard.settle(this.submitMessage(active, sessionId, operationId, content, mode, guard.request.isCurrent), true);
+      // An acknowledged send clears the preceding draft even if its socket has closed.
+      if (authorization?.isCurrent() && !active.retiredSessions.has(sessionId)) await storage?.clear(key).catch(() => {});
+      guard.check();
+    };
+    if (storage) await storage.run(key, send);
+    else await send();
   }
 
-  /** Persist the open composer, or flush a closing composer from the same connection. */
+  private async submitMessage(active: Active, sessionId: string, operationId: string, content: SendContentPart[],
+    mode: "queue" | "steer", isCurrent: () => boolean): Promise<void> {
+    const result = await active.rpc.request("session/send", {
+      sessionId, operationId, requestId: operationId.slice(4), mode, content,
+    }, { sessionId, isCurrent });
+    if (result?.accepted !== true) throw badFrame();
+  }
+
+  private chatDraftAuthorization(active: Active) {
+    const { account } = this.options;
+    const { identity } = active;
+    const login = account.getAuthorizedSession();
+    if (login === null || login.accountId !== identity.accountId) return null;
+    const isCurrent = () => {
+      const current = account.getAuthorizedSession();
+      const scope = account.getScope();
+      return current !== null && current.accountId === identity.accountId && current.loginSessionId === login.loginSessionId
+        && current.deviceKeyFingerprint === login.deviceKeyFingerprint && scope !== null && platformScopeMatches(scope, identity);
+    };
+    return isCurrent() ? { loginSessionId: login.loginSessionId, isCurrent } : null;
+  }
+
+  /** Stage an edit while the composer owns a live session. Only the local I/O is delayed. */
   async saveDraft(sessionId: string, text: string, attachments: readonly DraftAttachment[] = [],
-    owner?: NonNullable<PlatformBusinessState["active"]>, skill?: string): Promise<void> {
+    owner?: NonNullable<PlatformBusinessState["active"]>, skill?: string, debounceMs = 0): Promise<void> {
     const store = this.options.settings;
     const active = this.active;
     if (!store || !active || !this.hasSession(active, sessionId)) return;
     if (owner ? active.identity !== owner : this.state.sessionId !== sessionId) return;
+    const authorization = this.chatDraftAuthorization(active);
+    if (authorization === null) return;
     const kept: PersistedDraftAttachment[] = [];
     for (const item of attachments) {
       if (item.attachmentId === undefined) continue;
@@ -1318,9 +1644,9 @@ export class PlatformBusinessStore {
       kept.push({ attachmentId: item.attachmentId, kind: item.kind, ...(item.name ? { name: item.name } : {}) });
     }
     if (kept.length > 8 || text.length > 4000 || (skill !== undefined && !isDraftSkillName(skill))) throw unavailable();
-    const key = draftKey(platformScopeKey(active.identity), sessionId);
-    if (text.length === 0 && kept.length === 0 && skill === undefined) await store.delete(key);
-    else await store.set(key, encodeDraft({ text, attachments: kept, ...(skill === undefined ? {} : { skill }) }));
+    await existingDraftStorage(store).save(draftKey(platformScopeKey(active.identity), sessionId),
+      { text, attachments: kept, ...(skill === undefined ? {} : { skill }) }, authorization.loginSessionId,
+      () => authorization.isCurrent() && !active.retiredSessions.has(sessionId), debounceMs);
   }
 
   async loadDraft(sessionId = this.state.sessionId): Promise<PersistedDraft | null> {
@@ -1328,9 +1654,10 @@ export class PlatformBusinessStore {
     const active = this.active;
     if (!store || !active || sessionId === null || this.state.sessionId !== sessionId) return null;
     const guard = this.selection(active, sessionId);
-    const raw = await store.get(draftKey(platformScopeKey(active.identity), sessionId));
-    if (!guard.request.isCurrent()) return null;
-    return parseDraft(raw);
+    const authorization = this.chatDraftAuthorization(active);
+    if (authorization === null) return null;
+    return existingDraftStorage(store).read(draftKey(platformScopeKey(active.identity), sessionId), authorization.loginSessionId,
+      () => authorization.isCurrent() && guard.request.isCurrent());
   }
 
   /** Remember the oldest loaded seq so the next open can page back to it. */
@@ -1342,27 +1669,18 @@ export class PlatformBusinessStore {
     await store.set(readingPositionKey(platformScopeKey(active.identity), sessionId), encodeReadingPosition({ sessionId, seq }));
   }
 
-  private async restoreReading(
-    active: Active,
-    sessionId: string,
-    guard: { settle: <T>(work: Promise<T>, mutate?: boolean) => Promise<T>; check: () => void; request: { sessionId: string } },
-    isCurrent: () => boolean,
-  ): Promise<void> {
+  private async restoreReading(active: Active, reducer: ChatReducer, guard: ReturnType<PlatformBusinessStore["selection"]>,
+    isCurrent: () => boolean): Promise<void> {
     const store = this.options.settings;
-    if (!store || !this.state.caps.includes("session/history")) return;
+    if (!store || !this.state.caps.includes("session/history") || !reducer.getState().hasMore) return;
+    const { sessionId } = reducer.getState();
     const position = parseReadingPosition(await store.get(readingPositionKey(platformScopeKey(active.identity), sessionId)), sessionId);
     guard.check();
-    if (!isCurrent() || position === null) return;
-    const items = this.state.chat?.items ?? [];
-    const oldest = items.reduce((min, item) => Math.min(min, item.seq), Number.POSITIVE_INFINITY);
-    if (Number.isSafeInteger(oldest) && position.seq >= oldest) return;
-    const result = await guard.settle(active.rpc.request("session/history", {
-      sessionId, throughSeq: position.seq, maxMessages: 40,
-    }, guard.request), true);
-    guard.check();
-    if (!isCurrent()) throw lostSession();
-    if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
-    this.applyChat((reducer) => reducer.prependHistory(result), true);
+    if (position === null) return;
+    for (let beforeSeq = reducer.getHistoryBeforeSeq(); beforeSeq !== null && beforeSeq > position.seq;
+      beforeSeq = reducer.getHistoryBeforeSeq()) {
+      if (!await this.prependOlderHistory(active, reducer, guard, isCurrent)) return;
+    }
   }
 
   async searchSessions(query: string, cursor?: string): Promise<{ items: PlatformBusinessSession[]; hasMore: boolean; nextCursor?: string }> {
@@ -1465,9 +1783,17 @@ export class PlatformBusinessStore {
     const active = this.requireSessionRead();
     const { sessionId } = this.state;
     if (sessionId === null || !this.state.caps.includes(CAP_ATTACHMENT)) throw denied();
+    const guard = this.selection(active, sessionId);
+    return guard.settle(this.uploadToSession(active, sessionId, draft, bytes, {
+      check: guard.check, isCurrent: guard.request.isCurrent,
+    }, onProgress), true);
+  }
+
+  private async uploadToSession(active: Active, sessionId: string, draft: DraftAttachment, bytes: Uint8Array,
+    guard: { check: () => void; isCurrent: () => boolean }, onProgress?: (state: AttachmentUploadState) => void,
+    recoverCommit = false): Promise<UploadedAttachment> {
     const controller = new AbortController();
     this.attachmentStops.set(draft.localId, controller);
-    const guard = this.selection(active, sessionId);
     try {
       return await runAttachmentUpload({
         sessionId,
@@ -1476,9 +1802,10 @@ export class PlatformBusinessStore {
         limitChunkBytes: DEFAULT_LIMITS.attachmentChunkBytes,
         isAborted: () => controller.signal.aborted,
         onProgress,
+        recoverCommit,
         request: async (method, args) => {
           guard.check();
-          const result = await guard.settle(active.rpc.request(method, args as never, guard.request), true);
+          const result = await active.rpc.request(method, args as never, { sessionId, isCurrent: guard.isCurrent });
           guard.check();
           return result;
         },

@@ -116,10 +116,12 @@ function fakeAccount(f, options = {}) {
   let generation = { bootId: options.bootId ?? "boot-1", connectionGeneration: 0, taskGeneration: 0 };
   let scope = options.initialScope ?? null;
   let trusted = options.trusted !== false;
+  const session = { accountId: f.accountId, deviceId: f.deviceId,
+    deviceKeyFingerprint: f.deviceFingerprint, loginSessionId: f.loginSessionId };
   return {
     calls,
-    getSession: () => ({ accountId: f.accountId, deviceId: f.deviceId,
-      deviceKeyFingerprint: f.deviceFingerprint, loginSessionId: f.loginSessionId }),
+    getSession: () => session,
+    getAuthorizedSession: () => options.authorizedSession ? options.authorizedSession(session) : session,
     getScope: () => (options.scopeOnGet ? options.scopeOnGet(scope) : scope),
     getDeviceId: () => f.deviceId,
     getDeviceKeyFingerprint: () => f.deviceFingerprint,
@@ -229,7 +231,7 @@ export const HISTORY = { records: [], hasMore: false };
 export async function connectShared(t, f, options) {
   const result = makeStore(f, options);
   t.after(() => result.store.disconnect());
-  const connected = await result.store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
+  const connected = await result.store.connect({ hostId: f.verifiedBinding.hostId, registrationId: f.registrationId });
   assert.deepEqual(connected, { ok: true }, result.transport.sockets[0]?.error);
   assert.equal(result.store.getSnapshot().mode, "shared");
   await result.store.loadCapabilities();

@@ -4,7 +4,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { page, snapshot, userMessage } from "../../../tools/reducer-fixtures/build.mjs";
+import { assistantMessage, page, snapshot, stepEnd, turnEnd, turnStart, userMessage } from "../../../tools/reducer-fixtures/build.mjs";
 import { composerPrompt, parseDraft } from "../src/chat/draft.ts";
 import { parseReadingPosition } from "../src/chat/reading-position.ts";
 import { connectShared, fixture, HISTORY, ok } from "./platform-business-harness.mjs";
@@ -66,7 +66,7 @@ test("closing chat flushes the current draft and rejects a retired connection or
     switch (method) {
       case "host/info": return ok({ caps: CAPS });
       case "session/list": return ok({ items: [{ sessionId: "S", title: "同标识会话" }] });
-      case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({ cursor: 2, hasMore: false, records: [userMessage(2, 100, "hello")] }) });
+      case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({ cursor: 2, hasMore: true, records: [userMessage(2, 100, "hello")] }) });
       case "session/unsubscribe": return ok({});
       default: throw new Error(method);
     }
@@ -87,7 +87,7 @@ test("closing chat flushes the current draft and rejects a retired connection or
   other.store.disconnect();
 
   const next = await connectShared(t, identity, { settings, rpc: ({ method, args }) => method === "session/history"
-    ? (assert.equal(args.throughSeq, 0), ok(page([userMessage(0, 90, "更早")], false))) : rpc({ method }) });
+    ? (assert.equal(args.beforeSeq, 2), ok(page([userMessage(0, 90, "更早"), turnStart(1, 95, 1)], false))) : rpc({ method }) });
   await next.store.openHistory("S");
   await next.store.saveDraft("S", "过期窗口的草稿", [], owner);
   assert.equal((await next.store.loadDraft("S"))?.text, "退出时的草稿");
@@ -115,32 +115,72 @@ test("opening a session reports loading and failed history until a retry succeed
   assert.deepEqual(store.getSnapshot().history, HISTORY);
 });
 
-test("opening a session pages history through the saved reading seq", async (t) => {
+test("reopening a clipped chat restores both turns without jumping past the intervening history", async (t) => {
   const settings = memoryStore();
-  const calls = [];
-  const f = fixture({ shared: true });
-  const { store } = await connectShared(t, f, { settings, rpc: ({ method, args }) => {
-    calls.push({ method, args });
+  const historyRequests = [];
+  const events = [
+    turnStart(0, 90, 1), userMessage(1, 91, "第一轮提问"), assistantMessage(2, 92, "第一轮回复"), turnEnd(3, 93, 1),
+    turnStart(4, 94, 2), userMessage(5, 95, "第二轮提问"), assistantMessage(6, 96, "第二轮回复", { turn: 2 }), turnEnd(7, 97, 2),
+  ];
+  const { store } = await connectShared(t, fixture({ shared: true }), { settings, rpc: ({ method, args }) => {
     switch (method) {
       case "host/info": return ok({ caps: CAPS });
       case "session/list": return ok({ items: [{ sessionId: "S", title: "阅读" }] });
-      case "session/history": return ok(page([userMessage(0, 90, "更早")], false));
-      case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({ cursor: 2, hasMore: true, records: [userMessage(2, 100, "现在")] }) });
+      case "session/history": {
+        historyRequests.push(args);
+        const end = Math.min(args.beforeSeq ?? Infinity, args.throughSeq + 1);
+        const start = Math.max(0, end - 3);
+        return ok(page(events.slice(start, end), start > 0));
+      }
+      case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({ cursor: 7, hasMore: true, records: events.slice(6) }) });
       case "session/unsubscribe": return ok({});
       default: throw new Error(method);
     }
   } });
   await store.openHistory("S");
-  assert.equal(calls.some((call) => call.method === "session/history"), false);
+  assert.equal(historyRequests.length, 0);
+  await store.noteReadingPosition(1);
+  store.closeSelection();
+  await store.openHistory("S");
+  assert.deepEqual(store.getSnapshot().chat?.items.map(({ text }) => text), ["第一轮提问", "第一轮回复", "第二轮提问", "第二轮回复"]);
+  assert.deepEqual(historyRequests, [
+    { sessionId: "S", beforeSeq: 6, throughSeq: 7, maxMessages: 40 },
+    { sessionId: "S", beforeSeq: 3, throughSeq: 7, maxMessages: 40 },
+  ]);
+  assert.equal(store.getSnapshot().chat.hasMore, false);
+  const raw = (await settings.keys("reading/"))[0];
+  assert.equal(parseReadingPosition(await settings.get(raw), "S")?.seq, 1);
+});
+
+test("a broken restore page leaves the live window and can be retried from the raw event boundary", async (t) => {
+  const settings = memoryStore();
+  const historyRequests = [];
+  const { store } = await connectShared(t, fixture({ shared: true }), { settings, rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: CAPS });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({ cursor: 3, hasMore: true }) });
+      case "session/history":
+        historyRequests.push(args.beforeSeq);
+        if (args.beforeSeq === 4) return ok(page([turnEnd(3, 103, 1)], true));
+        if (historyRequests.length === 2) return ok(page([userMessage(0, 100, "隔开的旧消息")], false));
+        return ok(page([userMessage(0, 100, "提问"), assistantMessage(1, 101, "回复"), stepEnd(2, 102, 1, 1)], false));
+      case "session/unsubscribe": return ok({});
+      default: throw new Error(method);
+    }
+  } });
+  await store.openHistory("S");
   await store.noteReadingPosition(0);
   store.closeSelection();
   await store.openHistory("S");
-  const history = calls.filter((call) => call.method === "session/history");
-  assert.equal(history.at(-1)?.args.throughSeq, 0);
-  assert.equal(history.at(-1)?.args.beforeSeq, undefined);
-  assert.equal(store.getSnapshot().chat?.items.some((item) => item.kind === "user" && item.text === "更早"), true);
-  const raw = (await settings.keys("reading/"))[0];
-  assert.equal(parseReadingPosition(await settings.get(raw), "S")?.seq, 0);
+  assert.deepEqual(historyRequests, [4, 3]);
+  assert.equal(store.getSnapshot().following, true);
+  assert.deepEqual(store.getSnapshot().chat.items, []);
+  assert.equal(store.getSnapshot().chat.hasMore, true);
+  await store.loadOlderHistory();
+  assert.deepEqual(historyRequests, [4, 3, 3]);
+  assert.deepEqual(store.getSnapshot().chat.items.map(({ text }) => text), ["提问", "回复"]);
+  assert.equal(store.getSnapshot().chat.hasMore, false);
 });
 
 test("session search keeps the cursor and rename updates the visible title", async (t) => {

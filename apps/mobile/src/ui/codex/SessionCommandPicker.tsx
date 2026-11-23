@@ -31,6 +31,9 @@ export interface SessionCommandPickerProps {
   initialTab?: SessionCommandTab;
   onRetryCommands?: () => void;
   onRetrySkills?: () => void;
+  /** Action shown when a new draft needs a real session before loading this tab. */
+  prepareCatalog?: { label: string; onPress: () => void; commands: boolean; skills: boolean };
+  notice?: string;
   onExecute: (command: HostCommandSummary, args?: string) => void;
   onInsertSkill: (skill: HostSkillSummary) => void;
 }
@@ -49,7 +52,7 @@ export function SessionCommandPicker(props: SessionCommandPickerProps) {
 function CommandSheet({ visible, bottomInset, onClose, commands, skills, commandsLoading, skillsLoading, commandsError, skillsError,
   commandsUnavailableReason, skillsUnavailableReason, commandExecutionUnavailableReason, commandUnavailableReason,
   skillInsertionUnavailableReason, executing = false, executionError, initialQuery = "", initialTab = "commands", onRetryCommands, onRetrySkills,
-  onExecute, onInsertSkill }: SessionCommandPickerProps) {
+  onExecute, onInsertSkill, prepareCatalog, notice }: SessionCommandPickerProps) {
   const colors = useCodexColors();
   const [tab, setTab] = useState<SessionCommandTab>(initialTab);
   const [query, setQuery] = useState(initialQuery);
@@ -104,6 +107,8 @@ function CommandSheet({ visible, bottomInset, onClose, commands, skills, command
             <Text accessibilityLiveRegion="polite" style={muted}>{`正在加载${listLabel}…`}</Text>
           </View>}
           {unavailable && <Text accessibilityLiveRegion="polite" style={muted}>{unavailable}</Text>}
+          {unavailable && !executing && prepareCatalog?.[tab] && <ActionButton label={prepareCatalog.label} onPress={prepareCatalog.onPress} />}
+          {notice && <Text accessibilityLiveRegion="polite" style={muted}>{notice}</Text>}
           {!unavailable && actionUnavailable && <Text accessibilityLiveRegion="polite" style={muted}>{actionUnavailable}</Text>}
           {error && <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.danger })}>{error}</Text>}
           {!loading && !error && !unavailable && results?.length === 0 &&

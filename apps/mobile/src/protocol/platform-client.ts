@@ -30,10 +30,12 @@ type PlatformArgs = Pick<MethodArgsMap, ReadMethod | HostMethod> & {
 } & {
   "session/access/get": { sessionId: string };
   "session/access/set": SessionAccessSetArgs;
+  "session/operation/get": { operationId: string };
 };
 type PlatformValues = Pick<MethodValueMap, ReadMethod | HostMethod | MutatingMethod> & {
   "session/access/get": SessionAccessView;
   "session/access/set": SessionAccessView;
+  "session/operation/get": unknown;
 };
 export type PlatformBusinessMethod = keyof PlatformArgs;
 

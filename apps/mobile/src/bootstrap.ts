@@ -160,6 +160,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         transport,
         notifications,
         settings: settingsStore,
+        newSessionSettings: createSecureStore("dsh-mobile/new-session-drafts/v1/", { strict: true }),
         recent,
       });
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {

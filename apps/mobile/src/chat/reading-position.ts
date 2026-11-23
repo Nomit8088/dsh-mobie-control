@@ -1,9 +1,8 @@
 /**
  * Durable reading anchor for one managed session.
  *
- * The phone stores `{ sessionId, seq }` and, on the next open, asks
- * `session/history` for the page ending at that seq. Thumbnail bytes and
- * draft text do not belong here.
+ * The phone stores `{ sessionId, seq }`. On the next open, it pages backward
+ * from the current history window until it reaches this event or the beginning.
  */
 
 export interface ReadingPosition {

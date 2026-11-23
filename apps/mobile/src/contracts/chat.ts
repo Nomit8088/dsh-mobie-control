@@ -201,6 +201,8 @@ export interface ChatReducer {
   applyEvent(event: RawSessionEvent, meta?: ChatEventMeta): void;
   applyAssistant(frame: AssistantInnerFrame): void;
   prependHistory(page: SessionPage): void;
+  /** Exclusive cursor for the next older page, including an empty opening snapshot. */
+  getHistoryBeforeSeq(): number | null;
   markResyncRequired(reason: string): void;
   /** Drop the transient stream after the host accepts `session/stop`. Durable items stay. */
   noteStopAccepted(): void;

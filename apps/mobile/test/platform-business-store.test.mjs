@@ -408,10 +408,11 @@ async function connectShared(t, f, options) {
   return result;
 }
 
-test("signed-in workspace selector includes empty workspaces and first-send creates there once", async (t) => {
+test("first-send creates in an empty workspace and sends before the new session appears in the list", async (t) => {
   const f = fixture({ shared: true });
   const requests = [];
   const items = [{ sessionId: "one", workspaceId: "used" }, { sessionId: "unassigned" }];
+  let created;
   const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
     requests.push({ method, args });
     switch (method) {
@@ -421,9 +422,12 @@ test("signed-in workspace selector includes empty workspaces and first-send crea
         { workspaceId: "empty", title: "Two", sessionCount: items.filter((row) => row.workspaceId === "empty").length },
       ] });
       case "session/list": return ok({ items });
-      case "session/create": items.push({ sessionId: "new", workspaceId: args.workspaceId }); return ok({ sessionId: "new" });
+      case "session/create": created = { sessionId: "new", workspaceId: args.workspaceId }; return ok({ sessionId: created.sessionId });
       case "session/history": return ok(HISTORY);
-      case "session/send": return ok({ accepted: true });
+      case "session/send":
+        assert.equal(args.sessionId, created.sessionId);
+        items.push(created);
+        return ok({ accepted: true });
     }
   } });
   assert.equal(store.getSnapshot().workspaces[1].sessionCount, 0);
@@ -436,7 +440,11 @@ test("signed-in workspace selector includes empty workspaces and first-send crea
   assert.throws(() => store.selectWorkspace("missing"), { code: "permission/denied" });
   await assert.rejects(store.sendFirstMessage("  "), { code: "permission/denied" });
   assert.deepEqual(requests.filter(({ args }) => args.operationId), []);
-  await store.sendFirstMessage(" hello ");
+  assert.equal(await store.sendFirstMessage(" hello "), "opened");
+  const fromCreate = requests.findIndex(({ method }) => method === "session/create");
+  assert.deepEqual(requests.slice(fromCreate).map(({ method }) => method), [
+    "session/create", "session/send", "session/list", "workspace/list", "session/history",
+  ]);
   const writes = requests.filter(({ args }) => args.operationId);
   assert.deepEqual(writes.map((r) => r.method), ["session/create", "session/send"]);
   assert.deepEqual(writes[0].args, { workspaceId: "empty", operationId: writes[0].args.operationId });
@@ -449,6 +457,26 @@ test("signed-in workspace selector includes empty workspaces and first-send crea
   store.disconnect();
   assert.equal(store.getSnapshot().workspaces, null);
   await assert.rejects(store.sendFirstMessage("offline"), { code: "authority/unavailable" });
+});
+
+test("an accepted ungrouped first message stays sent when the session list refresh fails", async (t) => {
+  const requests = [];
+  let accepted = false;
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    requests.push({ method, args });
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/create", "session/send"] });
+      case "session/list": return accepted ? error("authority/unavailable") : ok({ items: [] });
+      case "session/create": return ok({ sessionId: "new" });
+      case "session/send": accepted = true; return ok({ accepted: true });
+    }
+  } });
+  assert.equal(await store.sendFirstMessage("first message"), "sent");
+  const writes = requests.filter(({ args }) => args.operationId);
+  assert.deepEqual(writes.map(({ method }) => method), ["session/create", "session/send"]);
+  assert.equal(writes[0].args.allowUngrouped, true);
+  assert.equal(writes[1].args.sessionId, "new");
+  assert.equal(store.getSnapshot().sessionId, null);
 });
 
 test("changing workspace while creation is in flight prevents the first message from sending", async (t) => {

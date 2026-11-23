@@ -20,7 +20,9 @@ export interface SessionModelPickerProps {
   unavailableReason?: string;
   /** Extra scope information shown beside the apply action. */
   applyNote?: string;
+  applyLabel?: string;
   onRetry?: () => void;
+  onReset?: () => void;
   onApply: (selection: ModelSelection) => void;
 }
 
@@ -48,7 +50,7 @@ export function SessionModelPicker(props: SessionModelPickerProps) {
 }
 
 function ModelSheet({ visible, onClose, bottomInset, models, current, loading = false, saving = false, error, unavailableReason,
-  applyNote, onRetry, onApply }: SessionModelPickerProps) {
+  applyNote, applyLabel = "应用到当前会话", onRetry, onReset, onApply }: SessionModelPickerProps) {
   const colors = useCodexColors();
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<ModelSelection>();
@@ -78,6 +80,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
           ` · ${modelEffortLabel(current.reasoningEffort)}` : ""}`}
       </Text>}
       {unavailableReason && <Text accessibilityLiveRegion="polite" style={muted}>{unavailableReason}</Text>}
+      {onReset && <ActionButton label="使用电脑默认模型" onPress={onReset} disabled={saving} />}
       {error && <View style={{ gap: metrics.space.sm }}>
         <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.danger })}>{error}</Text>
         {onRetry && <ActionButton label="重新读取模型设置" onPress={onRetry} disabled={loading || saving} />}
@@ -138,7 +141,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
       </View>}
       {unavailableReason === undefined && (models.length > 0 || saving) && <>
         {applyNote && <Text style={muted}>{applyNote}</Text>}
-        <ActionButton label={saving ? "正在应用…" : "应用到当前会话"} variant="primary" disabled={!canApply}
+        <ActionButton label={saving ? "正在应用…" : applyLabel} variant="primary" disabled={!canApply}
           onPress={() => {
             if (!canApply || selection === undefined) return;
             Keyboard.dismiss();

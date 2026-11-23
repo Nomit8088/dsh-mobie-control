@@ -29,7 +29,8 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttachments, onCommands, modelControl, onVoice,
-  inputLabel = "平台会话消息", sendLabel, voiceLabel, voiceBusy, voiceDisabled, placeholder, disabled, canSend, sending, bottomInset, accessory }: {
+  inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
+  placeholder, disabled, canSend, sending, bottomInset, accessory, expanded = false }: {
   value: string;
   onChange: (next: string) => void;
   onSend: () => void;
@@ -40,9 +41,10 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   onVoice?: (() => void) | undefined;
   inputLabel?: string;
   sendLabel: string;
-  voiceLabel: string;
-  voiceBusy: boolean;
-  voiceDisabled: boolean;
+  voiceLabel?: string;
+  voiceBusy?: boolean;
+  voiceDisabled?: boolean;
+  expanded?: boolean;
   placeholder: string;
   disabled: boolean;
   canSend: boolean;
@@ -56,8 +58,8 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(LINE_HEIGHT * 6 + VERTICAL_PADDING * 2, Math.floor(height * 0.28)));
   const lineFloor = value.split("\n").length * LINE_HEIGHT + VERTICAL_PADDING * 2;
   const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
-  const stacked = modelControl !== undefined;
-  const separateModel = stacked && (width < (onSendOptions ? 355 : 315) || fontScale >= 1.35);
+  const stacked = expanded || modelControl !== undefined || onCommands !== undefined;
+  const separateModel = modelControl !== undefined && (width < (onSendOptions ? 355 : 315) || fontScale >= 1.35);
   const model = modelControl && <Pressable accessibilityRole="button"
     accessibilityLabel={`模型设置，${modelControl.label}${modelControl.effort ? `，思考强度 ${modelControl.effort}` : ""}`}
     onPress={modelControl.onPress}
@@ -79,7 +81,7 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
         return previous.text === value && previous.height === nextHeight ? previous : { text: value, height: nextHeight };
       });
     }}
-    style={{ ...(stacked ? {} : { flex: 1 }), minWidth: 0, height: inputHeight, color: colors.text,
+    style={{ ...(expanded ? { flex: 1, minHeight: INPUT_MIN_HEIGHT } : { ...(stacked ? {} : { flex: 1 }), height: inputHeight }), minWidth: 0, color: colors.text,
       fontSize: metrics.font.body, lineHeight: LINE_HEIGHT, paddingHorizontal: stacked ? metrics.space.md : metrics.space.sm,
       paddingVertical: VERTICAL_PADDING }} />;
   const attachment = onAttachments && <ComposerIconButton label="添加附件" onPress={onAttachments}>
@@ -92,11 +94,11 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
     {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
   </ComposerIconButton>;
   return <View style={{ backgroundColor: colors.bg, paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.xs,
-    paddingBottom: bottomInset, gap: metrics.space.xs }}>
+    paddingBottom: bottomInset, gap: metrics.space.xs, ...(expanded && { flex: 1 }) }}>
     {accessory}
     <View style={{ minHeight: 56, borderRadius: stacked ? metrics.radius.sheet : metrics.radius.capsule,
       borderWidth: 1, borderColor: colors.capsuleBorder, backgroundColor: colors.capsule, paddingHorizontal: metrics.space.sm,
-      paddingVertical: metrics.space.xs, ...(stacked ? {} : { flexDirection: "row", alignItems: "center" }) }}>
+      paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }), ...(stacked ? {} : { flexDirection: "row", alignItems: "center" }) }}>
       {stacked ? <>
         {input}
         {separateModel && model}
@@ -105,7 +107,7 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
           {onCommands && <ComposerIconButton label="命令与技能" onPress={onCommands}>
             <SlashIcon color={colors.text} />
           </ComposerIconButton>}
-          {separateModel ? <View style={{ flex: 1 }} /> : model}
+          {separateModel || !model ? <View style={{ flex: 1 }} /> : model}
           {voice}
           {send}
           {onSendOptions && <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>

@@ -303,6 +303,10 @@ class ChatReducerImpl implements ChatReducer {
     return this.state;
   }
 
+  getHistoryBeforeSeq(): number | null {
+    return this.minAppliedSeq;
+  }
+
   subscribe(listener: (state: ChatViewState) => void): () => void {
     this.listeners.add(listener);
     return () => {

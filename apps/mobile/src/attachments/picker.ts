@@ -21,7 +21,7 @@
  * byte (protocol: 单个文件按原字节保存，不做内容转换).
  */
 import * as DocumentPicker from "expo-document-picker";
-import { File } from "expo-file-system";
+import { File, Paths } from "expo-file-system";
 import { manipulateAsync, SaveFormat, type Action } from "expo-image-manipulator";
 import * as ImagePicker from "expo-image-picker";
 import type { DraftAttachment, AttachmentLimits } from "./types.ts";
@@ -283,6 +283,21 @@ function sanitizeDisplayName(raw: string | null | undefined): string | undefined
  * Throws for a missing/deleted draft; the store turns that into a localized
  * send error and keeps the draft so the user can remove/re-pick it.
  */
+export function isPickedAttachmentInCache(draft: DraftAttachment): boolean {
+  try {
+    if (draft.uri === undefined) return false;
+    const root = decodeURIComponent(Paths.cache.uri).replace(/\/+$/, "") + "/";
+    const uri = decodeURIComponent(draft.uri);
+    return uri.startsWith(root) && !/[\\\u0000-\u001f\u007f?#]/.test(uri)
+      && uri.slice(root.length).split("/").every(segment => segment !== "" && segment !== "." && segment !== "..");
+  } catch { return false; }
+}
+
+export async function readPickedAttachmentBytes(draft: DraftAttachment): Promise<Uint8Array> {
+  if (!isPickedAttachmentInCache(draft)) throw new Error(`请重新选择附件「${draft.name}」`);
+  return readAttachmentBytes(draft);
+}
+
 export async function readAttachmentBytes(draft: DraftAttachment): Promise<Uint8Array> {
   if (draft.uri === undefined || draft.uri.length === 0) {
     throw new Error(`附件「${draft.name}」缺少本地文件，请重新选择`);

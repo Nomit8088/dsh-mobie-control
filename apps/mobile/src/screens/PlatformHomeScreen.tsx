@@ -5,7 +5,8 @@ import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import type { PlatformBusinessConnectResult, PlatformBusinessState, PlatformBusinessStore, PlatformHostOverview } from "../store/platform-business.ts";
+import type { PlatformBusinessConnectResult, PlatformBusinessStore, PlatformHostOverview } from "../store/platform-business.ts";
+import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountCard.tsx";
@@ -15,9 +16,9 @@ import { DotIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, Search
 import { emptyList, failureLabel, instanceAvailability, refreshedList } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 
-export function PlatformHomeScreen({ visible, onDraftOwnerChange }: {
+export function PlatformHomeScreen({ visible, onNewSession }: {
   visible: boolean;
-  onDraftOwnerChange: (owner: PlatformBusinessState["active"]) => void;
+  onNewSession: (target: NewSessionDraftTarget) => void;
 }) {
   const { platformAccount, platformBusiness, platformOverlay, platformRecent } = useAppStore(state => state.deps);
   const session = platformAccount?.getAuthorizedSession();
@@ -27,7 +28,7 @@ export function PlatformHomeScreen({ visible, onDraftOwnerChange }: {
   </View>;
   return <Home key={session.loginSessionId} visible={visible} client={platformAccount} accountId={session.accountId}
     loginSessionId={session.loginSessionId} business={platformBusiness} overlay={platformOverlay} recent={platformRecent}
-    onDraftOwnerChange={onDraftOwnerChange} />;
+    onNewSession={onNewSession} />;
 }
 
 type RecentSnapshot = ReturnType<PlatformRecentSessions["getSnapshot"]>;
@@ -62,7 +63,7 @@ function retryable(failure: ConnectFailure) {
   }
 }
 
-function Home({ visible, client, accountId, loginSessionId, business, overlay, recent, onDraftOwnerChange }: {
+function Home({ visible, client, accountId, loginSessionId, business, overlay, recent, onNewSession }: {
   visible: boolean;
   client: PlatformAccountClient;
   accountId: string;
@@ -70,7 +71,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
   business: PlatformBusinessStore | undefined;
   overlay: PlatformOverlay | undefined;
   recent: PlatformRecentSessions | undefined;
-  onDraftOwnerChange: (owner: PlatformBusinessState["active"]) => void;
+  onNewSession: (target: NewSessionDraftTarget) => void;
 }) {
   const colors = useCodexColors();
   const navigate = useAppStore(state => state.navigate);
@@ -148,6 +149,8 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
         const allowed = result.value.filter(instance => allowsCachedHost(instance, accountId)).map(instance => instance.hostId);
         if (dial.current && !allowed.includes(dial.current.hostId)) cancelDial();
         const connected = business?.getSnapshot().active;
+        const scope = client.getScope();
+        if (scope?.accountId === accountId && !allowed.includes(scope.hostId)) business?.noteDraftHostDenied(scope.hostId);
         if (connected?.accountId === accountId && !allowed.includes(connected.hostId)) business?.disconnect();
         recent?.reconcileHosts(allowed);
       }
@@ -343,7 +346,7 @@ function Home({ visible, client, accountId, loginSessionId, business, overlay, r
   }
   return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: StatusBar.currentHeight ?? 24 }}>
     {live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} renderHeader={header}
-      initialSessionFallback={cachedSessions} onDraftOwnerChange={onDraftOwnerChange} /> : <>
+      initialSessionFallback={cachedSessions} onNewSession={onNewSession} /> : <>
       {header()}
       {cachedSessions ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
         <LaptopIcon size={28} color={colors.textSecondary} />

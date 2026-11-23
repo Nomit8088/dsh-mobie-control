@@ -30,8 +30,8 @@ export function draftKey(scopeKey: string, sessionId: string): string {
   return `platform-draft/${encodeURIComponent(scopeKey)}/${encodeURIComponent(sessionId)}`;
 }
 
-export function encodeDraft(draft: PersistedDraft): string {
-  return JSON.stringify({ text: draft.text, attachments: draft.attachments, skill: draft.skill });
+export function encodeDraft(draft: PersistedDraft, loginSessionId?: string): string {
+  return JSON.stringify({ text: draft.text, attachments: draft.attachments, skill: draft.skill, loginSessionId });
 }
 
 export function parseDraft(raw: string | null): PersistedDraft | null {
