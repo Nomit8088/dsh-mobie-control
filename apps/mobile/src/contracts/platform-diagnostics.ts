@@ -1,6 +1,21 @@
 import { PLATFORM_ERROR_CODES } from "@dsh-mobile/protocol";
 
-export type PlatformConnectStage = "syncTime" | "binding" | "activate" | "ws" | "acceptScope";
+export type PlatformConnectStage = "syncTime" | "binding" | "activate" | "ws" | "handshake" | "acceptScope";
+
+export type PlatformProbeOutcome = "pong" | "rpc" | "timeout" | "closed" | "stale" | "cancelled";
+
+export type PlatformConnectionDiagnostic =
+  | { path: "mobile/v3 connect" | "mobile/v3 attach"; durationMs: number; stages: Partial<Record<PlatformConnectStage | "acquire", number>>;
+      outcome: "connected" | "failed" | "cancelled"; trust?: "reused" | "synced"; code?: string }
+  | { path: "mobile/v3 foreground probe"; durationMs: number; outcome: PlatformProbeOutcome };
+
+export function platformMonotonicNow(): number {
+  return globalThis.performance?.now() ?? Date.now();
+}
+
+export function platformElapsedMs(started: number): number {
+  return Math.max(0, Math.round(platformMonotonicNow() - started));
+}
 
 export interface PlatformFailureDiagnostics {
   readonly stage?: PlatformConnectStage;
@@ -15,12 +30,14 @@ export interface PlatformRequestDiagnostic {
   readonly status?: number;
   readonly code?: string;
   readonly durationMs: number;
+  readonly connection?: PlatformConnectionDiagnostic;
 }
 
 // Only protocol constants and known native failures can be copied to the clipboard. A free-form
 // code may contain the same sensitive values as an exception message or a response body.
 const knownCodes: ReadonlySet<string> = new Set([
   ...PLATFORM_ERROR_CODES, "protocol/incompatible",
+  "binding-invalid", "connection-unavailable", "stale-generation", "time-untrusted",
   "ERR_INVALID_ARGUMENT", "ERR_URL_NOT_SECURE", "ERR_UNEXPECTED_BINARY_FRAME", "ERR_TLS_PIN_MISMATCH",
   "ERR_SOCKET_CLOSED", "ERR_SOCKET_UNKNOWN", "ERR_SOCKET_SEND_FAILED", "ERR_TRANSPORT", "ERR_REQUEST_CANCELLED",
   "ERR_BRIDGE_ENDPOINT_NOT_FOUND", "ERR_BRIDGE_UNAVAILABLE",

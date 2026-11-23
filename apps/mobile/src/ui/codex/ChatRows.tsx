@@ -37,12 +37,13 @@ function UserBubble({ item }: { item: Extract<Message, { kind: "user" }> }) {
   </View>;
 }
 
-function AssistantBubble({ content, reasoning, time, truncated, streaming = false, onOpenReasoning }: {
+function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning }: {
   content: string;
   reasoning?: string | undefined;
   time?: number;
   truncated?: boolean | undefined;
   streaming?: boolean;
+  linksEnabled?: boolean;
   onOpenReasoning?: (reasoning: string) => void;
 }) {
   const colors = useCodexColors();
@@ -63,13 +64,18 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
         <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>深度思考中 · 点击查看</Text>
         <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>▸</Text>
       </Pressable>}
-      {hasText && <MarkdownBlock source={content} />}
+      {hasText && <MarkdownBlock source={content} linksEnabled={linksEnabled} />}
       {streaming && !hasText && !hasReasoning && <Text style={text(metrics.font.body, { color: colors.textSecondary })}>正在组织回答…</Text>}
       {streaming && (hasText || !hasReasoning) && <Text importantForAccessibility="no" style={text(metrics.font.small, { color: colors.warn })}>▍</Text>}
       {truncated && <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
     </View>
     {time !== undefined && <MessageTime time={time} />}
   </View>;
+}
+
+export function ChatMessageRow({ item, linksEnabled = true }: { item: Message; linksEnabled?: boolean }) {
+  return item.kind === "user" ? <UserBubble item={item} />
+    : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled} />;
 }
 
 export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable }: {
@@ -96,8 +102,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   if (row.kind === "tool-group") return tools(row.items);
 
   const { item } = row;
-  if (item.kind === "user") return <UserBubble item={item} />;
-  if (item.kind === "assistant") return <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} />;
+  if (item.kind === "user" || item.kind === "assistant") return <ChatMessageRow item={item} />;
   if (item.kind === "tool") return tools([item]);
   const muted = text(metrics.font.small, { color: colors.textSecondary });
   if (item.kind === "notice") {

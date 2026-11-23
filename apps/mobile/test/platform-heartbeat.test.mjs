@@ -14,6 +14,7 @@ const background = { keepInBackground: true };
 function fixture(t) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
   const sockets = [];
+  const probes = [];
   const connections = new PlatformConnections({
     async open(subject, controller, isCurrent, callbacks) {
       const socket = { sent: [], signal: controller.signal, reply: true, receive: frame => callbacks.onText(JSON.stringify(frame)) };
@@ -39,17 +40,18 @@ function fixture(t) {
           },
         },
         expiresAt: Date.now() + 60 * 60_000,
-        authorized: isCurrent,
+        authorized: () => socket.authorized !== false && isCurrent(),
       };
     },
     current: () => true,
     cancelled: () => ({ ok: false }),
     bootId: () => "boot",
     now: Date.now,
+    onForegroundProbe: (subject, outcome, durationMs) => probes.push({ hostId: subject.hostId, outcome, durationMs }),
   });
   t.after(() => connections.invalidate(() => true));
   const hold = (digit, listener) => connections.acquire({ ...identity, hostId: `h_${digit.repeat(32)}` }, listener);
-  return { connections, sockets, hold, tick: ms => t.mock.timers.tick(ms) };
+  return { connections, sockets, probes, hold, tick: ms => t.mock.timers.tick(ms) };
 }
 
 test("one heartbeat keeps the opted-in computer connected across five idle minutes in background", async t => {
@@ -119,9 +121,9 @@ test("a wrong pong and two missed probes close only their socket and allow a fre
 });
 
 test("foreground resumes with one probe for an idle socket and a real RPC response resets misses", async t => {
-  const { connections, hold, sockets, tick } = fixture(t);
+  const { connections, hold, sockets, probes, tick } = fixture(t);
   const { connection } = await hold("1").ready;
-  tick(pingIntervalMs);
+  tick(6_000);
   sockets[0].reply = false;
   connections.setForeground(true);
   connections.setForeground(true);
@@ -136,4 +138,36 @@ test("foreground resumes with one probe for an idle socket and a real RPC respon
   tick(pongTimeoutMs);
   assert.equal(sockets[0].signal.aborted, false);
   assert.deepEqual(sockets[0].sent.map(frame => frame.t), ["ping", "req", "ping"]);
+  assert.deepEqual(probes.map(probe => probe.outcome), ["timeout"]);
+  assert.ok(Number.isSafeInteger(probes[0].durationMs));
+});
+
+test("foreground preserves healthy socket identity and immediately retires stale authorization", async t => {
+  const { connections, hold, sockets, probes, tick } = fixture(t);
+  const first = await hold("1", background).ready;
+  await hold("2", background).ready;
+  sockets[1].authorized = false;
+  tick(6_000);
+  connections.setForeground(true);
+  assert.equal(sockets[0].sent.length, 1);
+  assert.equal(sockets[0].signal.aborted, false);
+  assert.equal(sockets[1].signal.aborted, true);
+  assert.equal(sockets[1].sent.length, 0);
+  assert.strictEqual((await hold("1").ready).connection, first.connection);
+  assert.deepEqual(probes.map(({ outcome }) => outcome), ["pong", "stale"]);
+});
+
+test("foreground reuses an outstanding background ping and closes only after consecutive misses", async t => {
+  const { connections, hold, sockets, probes, tick } = fixture(t);
+  await hold("1", background).ready;
+  sockets[0].reply = false;
+  tick(pingIntervalMs);
+  connections.setForeground(true);
+  assert.equal(sockets[0].sent.length, 1);
+  tick(pongTimeoutMs);
+  assert.deepEqual(probes.map(({ outcome }) => outcome), ["timeout"]);
+  assert.equal(sockets[0].signal.aborted, false);
+  tick(pingIntervalMs - pongTimeoutMs);
+  tick(pongTimeoutMs);
+  assert.equal(sockets[0].signal.aborted, true);
 });

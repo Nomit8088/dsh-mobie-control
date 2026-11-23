@@ -33,6 +33,9 @@
  */
 import {
   advancePlatformTime,
+  checkPlatformTime,
+  checkPlatformWindow,
+  PLATFORM_MAX_LIFETIME_MS,
   b64urlDecode,
   b64urlEncode,
   bootstrapPlatformTrust,
@@ -44,7 +47,10 @@ import {
   parsePlatformAppVersionReport,
   PLATFORM_APP_VERSION_REPORT_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH,
+  PLATFORM_INSTANCE_PRESENCE_HEADER,
+  PLATFORM_INSTANCE_PRESENCE_VERSION,
   parsePlatformBusinessBinding,
+  parsePlatformComputerDirectory,
   platformBindingIdFromDigest,
   platformBindingIdInput,
   type PlatformBusinessBinding,
@@ -90,6 +96,7 @@ import {
   type PlatformAppVersionReport,
   type PlatformClockSample,
   type PlatformInstance,
+  type PlatformInstancePresence,
   type PlatformKeyset,
   type PlatformSigned,
   type PlatformTime,
@@ -98,7 +105,7 @@ import {
   type PlatformTrustState,
   type PhoneRegistration,
 } from "@dsh-mobile/protocol";
-import { platformExceptionCode, safePlatformCode, type PlatformFailureDiagnostics, type PlatformRequestDiagnostic } from "../contracts/platform-diagnostics.ts";
+import { platformExceptionCode, safePlatformCode, type PlatformConnectionDiagnostic, type PlatformFailureDiagnostics, type PlatformRequestDiagnostic } from "../contracts/platform-diagnostics.ts";
 import { platformEd25519Verify } from "./platform-verify.ts";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -306,6 +313,7 @@ interface ProvenTarget {
   readonly path: string;
   readonly method: "GET" | "POST";
   readonly body?: unknown;
+  readonly headers?: PlatformApiRequest["headers"];
   readonly identity: {
     readonly deviceId: string;
     readonly publicKey: string | null;
@@ -433,6 +441,16 @@ export class PlatformAccountClient {
     this.timelineListeners.add(listener);
     return () => { this.timelineListeners.delete(listener); };
   };
+
+  recordConnectionDiagnostic(connection: PlatformConnectionDiagnostic, generation: PlatformTransportGeneration): void {
+    if (!platformGenerationMatches(generation, this.generation)) return;
+    const safe = "stages" in connection ? { ...connection, code: safePlatformCode(connection.code) } : connection;
+    const recent = this.timeline.filter(row => row.connection?.path === safe.path).slice(-1);
+    this.publishTimeline([
+      ...this.timeline.filter(row => row.connection?.path !== safe.path || recent.includes(row)),
+      { path: safe.path, at: this.clock(), durationMs: safe.durationMs, connection: safe },
+    ]);
+  }
 
   private publishTimeline(rows: readonly PlatformRequestDiagnostic[]): void {
     this.timeline = rows;
@@ -1017,6 +1035,33 @@ export class PlatformAccountClient {
     return ok(next);
   }
 
+  /** Reuse a verified same-boot anchor for business connections, or obtain a new signed sample. */
+  ensureBusinessTime(input: { signal?: AbortSignal } = {}): Promise<PlatformAccountResult<"reused" | "synced">> {
+    return this.withLifecycle(async () => {
+      if (input.signal?.aborted) return fail("cancelled", true);
+      if (this.timeFutureSchema) return fail("invalid-response", false, { code: "time-future-schema" });
+      const time = this.sampleTrustedTime();
+      let keyset = this.trust?.keyset;
+      // Refresh while the installed keys can still authenticate the rotation, before leases signed
+      // for the normal lifetime start falling outside the keyset's validity window.
+      if (keyset && checkPlatformTime(time).ok && keyset.expiresAt - time.now <= PLATFORM_MAX_LIFETIME_MS) {
+        const refreshed = await this.bootstrapTrustKeys(input);
+        if (!refreshed.ok) return refreshed;
+        if (input.signal?.aborted) return fail("cancelled", true);
+        keyset = refreshed.value.keyset;
+      }
+      if (keyset && checkPlatformWindow(keyset.issuedAt, keyset.expiresAt, this.sampleTrustedTime()).ok) return ok("reused");
+      const synced = await this.syncTime(input);
+      if (!synced.ok) return synced;
+      const sampled = this.sampleTrustedTime();
+      keyset = this.trust?.keyset;
+      if (!keyset || !checkPlatformWindow(keyset.issuedAt, keyset.expiresAt, sampled).ok) {
+        return fail("time-untrusted", true, { code: "auth/time-untrusted" });
+      }
+      return ok("synced");
+    });
+  }
+
   /**
    * Recovers a VERIFIED signed server-time anchor from POST /api/v1/trust/time (no Cookie/Bearer).
    * Uses the shared `verifyPlatformTimeResponse`: the echoed request must equal what we sent, the
@@ -1397,21 +1442,51 @@ export class PlatformAccountClient {
   }
 
   async listInstances(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<readonly PlatformInstance[]>> {
+    const res = await this.requestInstances(input, false);
+    if (!res.ok) return res;
+    const list = this.parseInstanceList(safeJson(res.value.body));
+    return list === null ? fail("invalid-response", false) : ok(list);
+  }
+
+  async listComputerDirectory(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<{
+    rows: readonly PlatformInstance[];
+    /** null indicates that only the legacy row array was available. Omitted entries have unknown presence. */
+    presence: readonly PlatformInstancePresence[] | null;
+  }>> {
+    const generation = this.generation;
+    const res = await this.requestInstances(input, true);
+    if (!res.ok) {
+      if (res.code !== "response-too-large") return res;
+      if (!platformGenerationMatches(generation, this.generation)) return fail("stale-generation", true);
+      // Presence adds bytes to a previously valid directory near the existing transport response cap.
+      const legacy = await this.listInstances(input);
+      return legacy.ok ? ok({ rows: legacy.value, presence: null }) : legacy;
+    }
+    const response = safeJson(res.value.body);
+    if (Array.isArray(response)) {
+      const rows = this.parseInstanceList(response);
+      return rows === null ? fail("invalid-response", false) : ok({ rows, presence: null });
+    }
+    const directory = parsePlatformComputerDirectory(response);
+    return directory === null ? fail("invalid-response", false) : ok({ rows: directory.rows, presence: directory.presence });
+  }
+
+  private async requestInstances(input: { signal?: AbortSignal; timeoutMs?: number }, withPresence: boolean) {
+    const generation = this.generation;
     const access = await this.ensureAccess();
     if (!access.ok) return access;
+    if (!platformGenerationMatches(generation, this.generation)) return fail("stale-generation", true);
     const res = await this.proven({
       path: PLATFORM_INSTANCES_PATH,
       method: "GET",
-      identity: { deviceId: this.deviceId ?? access.value.deviceId, publicKey: null, hostId: null, registrationId: null },
+      headers: withPresence ? { [PLATFORM_INSTANCE_PRESENCE_HEADER]: PLATFORM_INSTANCE_PRESENCE_VERSION } : undefined,
+      identity: { deviceId: access.value.deviceId, publicKey: null, hostId: null, registrationId: null },
       credential: { scheme: "bearer", token: access.value.accessToken },
       signal: input.signal,
       timeoutMs: input.timeoutMs,
     });
-    if (!res.ok) return res;
-    if (res.value.status !== 200) return statusFailure(res.value.status, res.value.body);
-    const list = this.parseInstanceList(res.value.body);
-    if (list === null) return fail("invalid-response", false);
-    return ok(list);
+    if (!res.ok || res.value.status === 200) return res;
+    return statusFailure(res.value.status, res.value.body);
   }
 
   async listRegistrations(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<readonly PlatformPhoneView[]>> {
@@ -1576,16 +1651,29 @@ export class PlatformAccountClient {
     }
     // The lease is a bounded authorization, not a clock: verifying it needs served trusted time, so
     // without a verified anchor we refuse to publish an active business scope on a bare lease.
-    const nowTask = this.verifiedTime();
-    if (nowTask === null) return fail("time-untrusted", true, { code: "time-required" });
-    const verified = verifyPlatformSigned(signed, {
+    const time = this.sampleTrustedTime();
+    if (!checkPlatformTime(time).ok) return fail("time-untrusted", true, { code: "time-required" });
+    const verifyLease = (keyset: PlatformKeyset, sample: PlatformTime) => verifyPlatformSigned(signed, {
       purpose: "business-lease",
-      issuer: trustState.keyset.issuer,
+      issuer: keyset.issuer,
       audience: { kind: "host", hostId: lease.hostId },
-      keyset: trustState.keyset,
-      time: nowTask,
+      keyset,
+      time: sample,
       verify: platformEd25519Verify,
     });
+    let verified = verifyLease(trustState.keyset, time);
+    if (!verified.ok && (verified.error === "auth/unknown-kid" || verified.error === "auth/expired")) {
+      const priorVersion = trustState.keyset.version;
+      const refreshed = await this.bootstrapTrustKeys({ signal: input.signal, timeoutMs: input.timeoutMs });
+      if (!refreshed.ok) return refreshed;
+      if (input.signal?.aborted) return fail("cancelled", true);
+      if (!platformGenerationMatches(res.value.generation, this.generation)
+        || this.session?.loginSessionId !== session.loginSessionId) return fail("stale-generation", true);
+      if (refreshed.value.keyset.version > priorVersion) {
+        trustState = refreshed.value;
+        verified = verifyLease(trustState.keyset, this.sampleTrustedTime());
+      }
+    }
     if (!verified.ok) return fail("lease-invalid", false, { code: verified.error });
     // A cryptographically valid lease still cannot be used after its expiry.
     if (this.clock() >= lease.expiresAt) return fail("lease-invalid", false, { code: "lease-expired" });
@@ -1918,8 +2006,7 @@ export class PlatformAccountClient {
     }
   }
 
-  private parseInstanceList(body: string): readonly PlatformInstance[] | null {
-    const parsed = safeJson(body);
+  private parseInstanceList(parsed: unknown): readonly PlatformInstance[] | null {
     if (!Array.isArray(parsed)) return null;
     const out: PlatformInstance[] = [];
     for (const item of parsed) {
@@ -1949,7 +2036,11 @@ export class PlatformAccountClient {
       if (!platformGenerationMatches(request.generation, this.generation)) return;
       const path = diagnosticPaths.has(request.path) ? request.path : "[unknown]";
       const durationMs = Math.max(0, Math.round(this.monotonic() - started));
-      this.publishTimeline([...this.timeline.slice(-4), { at: this.clock(), path, durationMs, status, code }]);
+      const recent = this.timeline.filter(row => row.connection === undefined).slice(-4);
+      this.publishTimeline([
+        ...this.timeline.filter(row => row.connection !== undefined || recent.includes(row)),
+        { at: this.clock(), path, durationMs, status, code },
+      ]);
     };
     try {
       const response = await this.transport.request(request);
@@ -2028,7 +2119,7 @@ export class PlatformAccountClient {
       path: target.path,
       method: target.method,
       body: target.body === undefined ? undefined : bodyText,
-      headers: { "x-platform-identity": identityHeader, "x-platform-proof": proofHeader },
+      headers: { ...target.headers, "x-platform-identity": identityHeader, "x-platform-proof": proofHeader },
       credential: target.credential,
       generation,
       signal: target.signal,

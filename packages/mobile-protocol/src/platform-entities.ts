@@ -27,6 +27,23 @@ export interface PlatformInstance {
   desiredRevision: number; appliedRevision: number; policyIssuedAt: number | null; policyExpiresAt: number | null;
   pendingModeOperationId: string | null; createdAt: number; updatedAt: number;
 }
+export const PLATFORM_INSTANCE_PRESENCE_HEADER = 'x-platform-instance-presence';
+export const PLATFORM_INSTANCE_PRESENCE_VERSION = '1';
+export const PLATFORM_INSTANCE_PRESENCE_MS = 60_000;
+
+export interface PlatformInstancePresence {
+  hostId: string;
+  state: 'online' | 'offline';
+  /** Remaining validity at response construction. An omitted host has unknown presence. */
+  validForMs: number;
+}
+
+export interface PlatformComputerDirectory {
+  schemaVersion: 1;
+  rows: readonly PlatformInstance[];
+  presence: readonly PlatformInstancePresence[];
+}
+
 export interface InstanceMembership {
   schemaVersion: 1; accountId: string; hostId: string; status: PlatformStatus;
   membershipEpoch: number; createdAt: number; updatedAt: number;
@@ -99,6 +116,23 @@ function instanceValid(v: PlatformInstance): boolean {
     && (v.mode === null ? v.appliedRevision === 0 && v.policyIssuedAt === null && v.policyExpiresAt === null
       : v.appliedRevision > 0 && v.policyIssuedAt !== null && v.policyExpiresAt !== null
         && v.policyExpiresAt > v.policyIssuedAt && v.policyExpiresAt - v.policyIssuedAt <= PLATFORM_MAX_LIFETIME_MS);
+}
+export function parsePlatformComputerDirectory(value: unknown): PlatformComputerDirectory | null {
+  return parse(value, v => {
+    if (!exact(v, { schemaVersion: literal, rows: Array.isArray, presence: Array.isArray })) return false;
+    const { rows, presence } = v as PlatformComputerDirectory;
+    const hostIds = new Set<string>();
+    for (const row of rows) {
+      if (!parsePlatformInstance(row) || hostIds.has(row.hostId)) return false;
+      hostIds.add(row.hostId);
+    }
+    for (const item of presence) {
+      if (!exact(item, { hostId: host, state: enumOf(['online', 'offline']),
+        validForMs: ms => positive(ms) && (ms as number) <= PLATFORM_INSTANCE_PRESENCE_MS })
+        || !hostIds.delete(item.hostId)) return false;
+    }
+    return true;
+  });
 }
 export function parseInstanceMembership(value: unknown): InstanceMembership | null {
   return parse(value, v => exact(v, { schemaVersion: literal, accountId: account, hostId: host, status, membershipEpoch: positive, ...timestamps })

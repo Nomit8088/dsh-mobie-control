@@ -125,6 +125,7 @@ function fixture(options = {}) {
 
 function fakeAccount(f, options = {}) {
   const calls = [];
+  const diagnostics = [];
   let generation = { bootId: options.bootId ?? "boot-1", connectionGeneration: 0, taskGeneration: 0 };
   let scope = options.initialScope ?? null;
   let trusted = options.trusted !== false;
@@ -143,7 +144,9 @@ function fakeAccount(f, options = {}) {
     },
     getTrust: () => ({ keyset: f.trust.keyset }),
     sampleTrustedTime: () => ({ now: f.now, lastTrustedNow: f.now - 1000, trusted }),
-    syncTime: async () => { calls.push("syncTime"); return { ok: true, value: {} }; },
+    ensureBusinessTime: async () => { calls.push("ensureBusinessTime"); return { ok: true, value: "reused" }; },
+    diagnostics,
+    recordConnectionDiagnostic: (entry) => diagnostics.push(entry),
     getBusinessBinding: async (input) => {
       calls.push("getBusinessBinding");
       if (options.binding) return options.binding(input);
@@ -296,7 +299,16 @@ test("business store accepts only after the real mobile/v3 handshake + durable s
 
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.deepEqual(account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
+  assert.deepEqual(account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate", "acceptScope"]);
+  const [diagnostic, attached] = account.diagnostics;
+  assert.equal(diagnostic.path, "mobile/v3 connect");
+  assert.equal(diagnostic.outcome, "connected");
+  assert.equal(diagnostic.trust, "reused");
+  assert.deepEqual(Object.keys(diagnostic.stages), ["syncTime", "binding", "activate", "ws", "handshake"]);
+  assert.ok(Object.values(diagnostic.stages).every(duration => Number.isSafeInteger(duration) && duration >= 0));
+  assert.equal(attached.path, "mobile/v3 attach");
+  assert.equal(attached.outcome, "connected");
+  assert.deepEqual(Object.keys(attached.stages), ["acquire", "acceptScope"]);
   assert.equal(transport.opened.length, 1);
   assert.equal(transport.opened[0].url, SOCKET_URL);
   // The platform binding carries the pin in standard padded base64, while the pinned transport takes
@@ -339,7 +351,7 @@ test("business store refuses an untrusted clock before it activates or opens a s
   const { store, account, transport } = makeStore(f, { accountOptions: { trusted: false } });
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.deepEqual(result, { ok: false, error: "connection-unavailable", stage: "syncTime", code: "time-untrusted" });
-  assert.deepEqual(account.calls, ["syncTime"]);
+  assert.deepEqual(account.calls, ["ensureBusinessTime"]);
   assert.equal(transport.opened.length, 0);
   assert.equal(store.getSnapshot().active, null);
 });
@@ -351,7 +363,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
   });
   assert.deepEqual(await missing.store.connect({ hostId: HOST_ID, registrationId: f.registrationId }),
     { ok: false, error: "resource/not-found", recoverable: true, stage: "binding" });
-  assert.deepEqual(missing.account.calls, ["syncTime", "getBusinessBinding"]);
+  assert.deepEqual(missing.account.calls, ["ensureBusinessTime", "getBusinessBinding"]);
   assert.equal(missing.transport.opened.length, 0);
 
   // A descriptor for a different host cannot be bound to this subject: refused before activation.
@@ -361,7 +373,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
   });
   assert.deepEqual(await mismatched.store.connect({ hostId: HOST_ID, registrationId: f2.registrationId }),
     { ok: false, error: "binding-invalid", stage: "binding" });
-  assert.deepEqual(mismatched.account.calls, ["syncTime", "getBusinessBinding"]);
+  assert.deepEqual(mismatched.account.calls, ["ensureBusinessTime", "getBusinessBinding"]);
   assert.equal(mismatched.transport.opened.length, 0);
 
   // The id is derived from the subject tuple, so a producer cannot re-label the enrollment.
@@ -378,8 +390,10 @@ test("business store refuses a missing, mismatched, or tampered producer binding
   const f4 = fixture({ bindingResolvable: false });
   const revoked = makeStore(f4);
   assert.deepEqual(await revoked.store.connect({ hostId: HOST_ID, registrationId: f4.registrationId }),
-    { ok: false, error: "connection-unavailable", stage: "ws", code: "authority/unavailable" });
-  assert.deepEqual(revoked.account.calls, ["syncTime", "getBusinessBinding", "activate"]);
+    { ok: false, error: "connection-unavailable", stage: "handshake", code: "authority/unavailable" });
+  assert.equal(revoked.account.diagnostics.at(-1).outcome, "failed");
+  assert.ok(Object.hasOwn(revoked.account.diagnostics.at(-1).stages, "handshake"));
+  assert.deepEqual(revoked.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate"]);
   assert.equal(revoked.store.getSnapshot().active, null);
 });
 
@@ -391,7 +405,7 @@ test("business store never publishes active when a logout races the scope accept
   });
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.deepEqual(result, { ok: false, error: "connection-unavailable", stage: "acceptScope", code: "stale-generation" });
-  assert.deepEqual(account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
+  assert.deepEqual(account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate", "acceptScope"]);
   assert.equal(store.getSnapshot().active, null);
 });
 
@@ -399,7 +413,7 @@ const ok = (value) => ({ ok: true, value });
 const error = (code) => ({ ok: false, error: { code } });
 const HISTORY = { records: [], hasMore: false };
 
-test("opened session summaries survive a cold start without creating live business authority", async t => {
+test("authorized session lists and durable history survive a cold start without creating live business authority", async t => {
   const f = fixture({ shared: true });
   const account = fakeAccount(f);
   const owner = { ...account.getSession(), platformId: PLATFORM, platformOrigin: ORIGIN };
@@ -413,10 +427,13 @@ test("opened session summaries survive a cold start without creating live busine
   await recent.init(owner);
   recent.confirmRegistration({ registrationId: f.registrationId, epoch: 1 });
   const { store, transport } = makeStore(f, { account, recent, rpc: async ({ method, args }) => {
-    if (method === "host/info") return ok({ caps: ["session/list", "session/history"] });
-    if (method === "session/list") return ok({ items: [{ sessionId: "A", title: "Already opened", updatedAt: f.now - 1000 },
+    if (method === "host/info") return ok({ caps: ["session/list", "session/history", "workspace/list"] });
+    if (method === "workspace/list") return ok({ items: [{ workspaceId: "W", title: "Workspace", sessionCount: 1 }] });
+    if (method === "session/list") return ok({ items: [{ sessionId: "A", title: "Already opened", updatedAt: f.now - 1000, workspaceId: "W" },
       { sessionId: "B", title: "Never opened successfully" }] });
-    if (method === "session/history") return args.sessionId === "A" ? ok(HISTORY) : error("resource/not-found");
+    if (method === "session/history") return args.sessionId === "A" ? ok({ hasMore: true, records: [{ type: "event", event: {
+      type: "assistant/message", seq: 10, time: f.now, data: { content: "Durable answer" },
+    } }] }) : error("resource/not-found");
     throw new Error(`Unexpected method ${method}`);
   } });
   t.after(() => store.disconnect());
@@ -432,8 +449,15 @@ test("opened session summaries survive a cold start without creating live busine
   await restored.init(owner);
   assert.equal(restored.getSnapshot().preferredHostId, HOST_ID);
   assert.deepEqual(restored.getSnapshot().hosts[0].sessions, [{
-    sessionId: "A", title: "Already opened", updatedAt: f.now - 1000, openedAt: f.now,
+    sessionId: "A", title: "Already opened", updatedAt: f.now - 1000, openedAt: f.now, workspaceId: "W",
   }]);
+  assert.deepEqual(restored.getSnapshot().hosts[0].sessionList, [{
+    sessionId: "A", title: "Already opened", updatedAt: f.now - 1000, workspaceId: "W",
+  }]);
+  assert.deepEqual(restored.getSnapshot().hosts[0].workspaces, [{ workspaceId: "W", title: "Workspace", sessionCount: 1 }]);
+  assert.deepEqual(restored.getHistory(HOST_ID, "A", f.verifiedBinding.bindingId), {
+    savedAt: f.now, partial: true, messages: [{ role: "assistant", text: "Durable answer", time: f.now }],
+  });
   const offlineStore = makeStore(f, { recent: restored }).store;
   assert.equal(offlineStore.getSnapshot().active, null);
   assert.equal(offlineStore.getSnapshot().sessions, null);
@@ -441,12 +465,68 @@ test("opened session summaries survive a cold start without creating live busine
 
   transport.sockets[0].push({ t: "session/access/revoked", sessionId: "A" });
   assert.deepEqual(recent.getSnapshot().hosts[0].sessions, []);
+  assert.deepEqual(recent.getSnapshot().hosts[0].sessionList, []);
+  assert.equal(recent.getHistory(HOST_ID, "A"), null);
   restored.confirmRegistration({ registrationId: f.registrationId, epoch: 2 });
   assert.deepEqual(restored.getSnapshot().hosts, []);
   recent.setSession(null);
   await recent.retireLogin();
   assert.equal(records.size, 0);
 });
+test("subscribed cache follows accepted durable messages and excludes transient assistant chunks", async t => {
+  const f = fixture({ shared: true });
+  const account = fakeAccount(f);
+  const owner = { ...account.getSession(), platformId: PLATFORM, platformOrigin: ORIGIN };
+  const records = new Map();
+  const storage = {
+    get: async key => records.get(key) ?? null,
+    set: async (key, value) => { records.set(key, value); },
+    delete: async key => { records.delete(key); },
+  };
+  const recent = new PlatformRecentSessions(storage, () => f.now);
+  await recent.init(owner);
+  recent.confirmRegistration({ registrationId: f.registrationId, epoch: 1 });
+  const user = { type: "user/message", seq: 1, time: f.now, data: { source: { kind: "user" }, content: "First prompt" } };
+  const answer = { type: "assistant/message", seq: 2, time: f.now + 1, data: { content: "Committed answer" } };
+  const { store, transport } = makeStore(f, { account, recent, rpc: async ({ method }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/subscribe"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/subscribe": return ok({ subId: "sub-S", snapshot: {
+        cursor: 1, records: [{ type: "event", event: user }], hasMore: false, projections: { inbox: "pending" },
+      } });
+      case "session/unsubscribe": return ok({});
+      default: throw new Error(method);
+    }
+  } });
+  t.after(() => store.disconnect());
+  assert.equal((await store.connect({ hostId: HOST_ID, registrationId: f.registrationId })).ok, true);
+  await store.loadCapabilities();
+  await store.listSessions();
+  await store.openHistory("S");
+  const history = () => recent.getHistory(HOST_ID, "S");
+  assert.deepEqual(history().messages, [{ role: "user", text: "First prompt", time: f.now }]);
+
+  const push = transport.sockets[0].push;
+  const envelope = { subId: "sub-S", sessionId: "S" };
+  push({ ...envelope, t: "assistant", frame: { type: "chunk", text: "Transient text" } });
+  push({ ...envelope, t: "event", subId: "wrong-sub", seq: 2, event: answer });
+  assert.equal(history().messages.length, 1);
+  push({ ...envelope, t: "event", seq: 2, event: answer, truncated: true });
+  assert.deepEqual(history(), { savedAt: f.now, partial: true, messages: [
+    { role: "user", text: "First prompt", time: f.now },
+    { role: "assistant", text: "Committed answer", time: f.now + 1, truncated: true },
+  ] });
+  push({ ...envelope, t: "event", seq: 99, event: { ...answer, seq: 99, data: { content: "Gap text" } } });
+  assert.equal(history().messages.length, 2);
+  store.disconnect();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const restored = new PlatformRecentSessions(storage);
+  await restored.init(owner);
+  assert.deepEqual(restored.getHistory(HOST_ID, "S"), history());
+});
+
 const operationId = /^bop_[A-Za-z0-9_-]{21}[AQgw]$/;
 
 async function connectShared(t, f, options) {
@@ -814,7 +894,7 @@ test("cold notification opens only after the real handshake and matching shared 
   const matching = create();
   assert.equal(await matching.store.openFromNotification(target, () => true), matching.store.getSnapshot().active);
   assert.equal(matching.store.getSnapshot().sessionId, "S");
-  assert.deepEqual(matching.account.calls, ["syncTime", "getBusinessBinding", "activate", "acceptScope"]);
+  assert.deepEqual(matching.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate", "acceptScope"]);
   const warm = matching.store.getSnapshot().active;
   assert.equal(await matching.store.openFromNotification({ ...target, fence: warm }, () => true), warm);
   assert.equal(await matching.store.openFromNotification(target, () => true), undefined);

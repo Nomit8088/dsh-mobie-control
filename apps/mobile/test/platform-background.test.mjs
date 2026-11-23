@@ -136,6 +136,22 @@ test("a temporary overlay failure leaves ready background hosts online and waits
   assert.equal(background.getSnapshot().connectedCount, 2);
 });
 
+test("offline observations defer new dials while authenticated sockets stay connected", async t => {
+  const { background, update, opens } = fixture(t);
+  update({ hosts: rows.map(row => ({ ...row, offline: row.hostId === "B" })) });
+  background.setForeground(true);
+  await setImmediate();
+  assert.deepEqual(opens.map(open => open.hostId), ["A"]);
+  opens[0].ready();
+  await setImmediate();
+
+  update({ hosts: rows.map(row => ({ ...row, offline: row.hostId === "A" })) });
+  await setImmediate();
+  assert.deepEqual(opens.map(open => open.hostId), ["A", "B"]);
+  assert.equal(opens[0].signal.aborted, false);
+  assert.equal(background.getSnapshot().hosts.get("A").status, "connected");
+});
+
 test("turning off one computer releases only its background hold", async t => {
   const { background, opens, requests } = fixture(t);
   background.setForeground(true);

@@ -1,6 +1,6 @@
 import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem, type ScheduleStatus } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { AppState, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, AppState, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
 import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
 import type { NewSessionDraftTarget } from "../../chat/new-session-draft.ts";
@@ -10,12 +10,15 @@ import { recentTurnLabels } from "./home-sessions.ts";
 import { ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
 import { metrics, useCodexColors } from "./tokens.ts";
 
-export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, initialSessionFallback, onNewSession }: {
+export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, initialSessionFallback, preferredWorkspaceId,
+  onWorkspaceChange, onNewSession }: {
   business: PlatformBusinessStore;
   visible: boolean;
   computerTitle?: string | undefined;
   renderHeader: (onSearch?: () => void) => ReactNode;
   initialSessionFallback?: ReactNode;
+  preferredWorkspaceId: string | null;
+  onWorkspaceChange: (id: string | null) => void;
   onNewSession: (target: NewSessionDraftTarget) => void;
 }) {
   const state = useSyncExternalStore(business.subscribe, business.getSnapshot);
@@ -39,6 +42,8 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const [recentClock, setRecentClock] = useState(Date.now);
   const searchField = useRef<React.ComponentRef<typeof TextInput>>(null);
   const initialized = useRef(false);
+  const restoreWorkspace = useRef(preferredWorkspaceId);
+  restoreWorkspace.current = preferredWorkspaceId;
   const wasVisible = useRef(visible);
   const homeVisible = useRef(visible);
   homeVisible.current = visible;
@@ -69,21 +74,27 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     setRefreshing(true);
     try {
       await business.loadCapabilities();
-      if (current()) await business.listSessions();
-      if (current()) {
+      if (current() && homeVisible.current) await business.listSessions();
+      if (current() && homeVisible.current) {
+        const workspaceId = restoreWorkspace.current;
+        const snapshot = business.getSnapshot();
+        if (!snapshot.sessionId && workspaceId && snapshot.workspaces?.some(row => row.workspaceId === workspaceId)) {
+          business.selectWorkspace(workspaceId);
+        }
         setInitialListComplete(true);
         await Promise.all([business.refreshPending(), business.subscribeNotifications()]);
       }
     } finally {
+      if (!homeVisible.current) initialized.current = false;
       if (current()) setRefreshing(false);
     }
   }
 
   useEffect(() => {
-    if (initialized.current) return;
+    if (!visible || initialized.current) return;
     initialized.current = true;
     run(refresh);
-  }, [business]);
+  }, [business, visible]);
 
   useEffect(() => {
     const returnedHome = visible && !wasVisible.current;
@@ -166,6 +177,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   function selectWorkspace(workspaceId: string | null) {
     run(async () => {
       business.selectWorkspace(workspaceId);
+      onWorkspaceChange(workspaceId);
       setFound(null);
       setQuery("");
       setSearch(false);
@@ -217,7 +229,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     {notice ? <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
       <Hint>{notice}</Hint>
       <ActionButton label="重新读取会话" style={{ alignSelf: "flex-start" }} disabled={busy} onPress={() => run(refresh)} />
-    </View> : <Hint style={{ paddingHorizontal: metrics.space.xl }}>正在读取会话…</Hint>}
+    </View> : <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm }}>
+      <ActivityIndicator size="small" color={colors.warn} /><Hint accessibilityLiveRegion="polite">正在同步工作区与会话…</Hint>
+    </View>}
     {initialSessionFallback}
   </>;
   return <>

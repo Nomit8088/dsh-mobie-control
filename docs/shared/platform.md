@@ -29,6 +29,8 @@
 | `GET /admin/{users,instances,registrations,audit}`、`GET /admin/operations/<operationId>` | 当前管理员 Web 会话，原操作查询返回账本结果。 |
 | `POST /admin/users`、`POST /admin/users/<accountId>/{invitations,password-resets}`、`POST /admin/control-operations` | 当前管理员 Web 会话、Origin 和 CSRF。邀请/重置代码只在签发时展示。 |
 
+`GET /api/v1/app/instances` 携带 `X-Platform-Instance-Presence: 1` 时可返回 `{schemaVersion:1,rows,presence}`。`rows` 保留实例数组，`presence` 是 `{hostId,state,validForMs}` 数组。`state` 为 `online` 或 `offline`，仅对符合当前账号资格的电脑报告。依据为网关 60 秒内是否收到 Bridge 签名联系，网关重启后尚未联系过的电脑省略状态。App 按单调时钟判断 `validForMs`，缺失、过期或刷新失败视为未知。该信号用于展示和拨号调度，业务授权继续走 binding、租约与 Bridge 握手。旧 App 不带请求头时仍收到原数组。新 App 接受旧网关的数组响应，扩展结果超出传输容量时也可回退原数组。
+
 `/business-leases` 的 `permission/denied` 响应可附 `reason: missing-member` 或 `missing-phone-grant`，未知宿主与缺成员使用同一结果。`revision/conflict` 要求重读权威状态，`operation/conflict` 表示同 ID 参数不一致。结果未明须按原 ID 核实。
 
 ## 手机 overlay 登记

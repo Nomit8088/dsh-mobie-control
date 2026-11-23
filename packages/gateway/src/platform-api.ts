@@ -4,7 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest,
   parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
-  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
+  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
   PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
   PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH,
   parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest,
@@ -358,11 +359,13 @@ export class PlatformApi {
       }
       case '/api/v1/app/instances':
       case '/api/v1/app/registrations': {
-        jsonResponse(res, 200, consume(() => {
+        jsonResponse(res, 200, consume(now => {
           const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
           requirePlatform(current, 'auth/invalid');
           const accountId = current.account.accountId;
-          return path === '/api/v1/app/instances' ? this.control.instances(accountId) : this.control.registrations(accountId);
+          if (path === '/api/v1/app/registrations') return this.control.registrations(accountId);
+          return header(req, PLATFORM_INSTANCE_PRESENCE_HEADER) === PLATFORM_INSTANCE_PRESENCE_VERSION
+            ? this.control.appComputerDirectory(accountId, now) : this.control.instances(accountId);
         }));
         return;
       }

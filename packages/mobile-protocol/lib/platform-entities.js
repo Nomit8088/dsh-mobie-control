@@ -6,6 +6,9 @@ export const PLATFORM_WEB_ABSOLUTE_MS = 43_200_000;
 export const PLATFORM_APP_ACCESS_MS = 900_000;
 export const PLATFORM_APP_ABSOLUTE_MS = 2_592_000_000;
 export const PLATFORM_REFRESH_RETRY_MS = 30_000;
+export const PLATFORM_INSTANCE_PRESENCE_HEADER = 'x-platform-instance-presence';
+export const PLATFORM_INSTANCE_PRESENCE_VERSION = '1';
+export const PLATFORM_INSTANCE_PRESENCE_MS = 60_000;
 const exact = platformExact;
 const literal = v => v === 1;
 const enumOf = (values) => v => typeof v === 'string' && values.includes(v);
@@ -59,6 +62,26 @@ function instanceValid(v) {
         && (v.mode === null ? v.appliedRevision === 0 && v.policyIssuedAt === null && v.policyExpiresAt === null
             : v.appliedRevision > 0 && v.policyIssuedAt !== null && v.policyExpiresAt !== null
                 && v.policyExpiresAt > v.policyIssuedAt && v.policyExpiresAt - v.policyIssuedAt <= PLATFORM_MAX_LIFETIME_MS);
+}
+export function parsePlatformComputerDirectory(value) {
+    return parse(value, v => {
+        if (!exact(v, { schemaVersion: literal, rows: Array.isArray, presence: Array.isArray }))
+            return false;
+        const { rows, presence } = v;
+        const hostIds = new Set();
+        for (const row of rows) {
+            if (!parsePlatformInstance(row) || hostIds.has(row.hostId))
+                return false;
+            hostIds.add(row.hostId);
+        }
+        for (const item of presence) {
+            if (!exact(item, { hostId: host, state: enumOf(['online', 'offline']),
+                validForMs: ms => positive(ms) && ms <= PLATFORM_INSTANCE_PRESENCE_MS })
+                || !hostIds.delete(item.hostId))
+                return false;
+        }
+        return true;
+    });
 }
 export function parseInstanceMembership(value) {
     return parse(value, v => exact(v, { schemaVersion: literal, accountId: account, hostId: host, status, membershipEpoch: positive, ...timestamps })

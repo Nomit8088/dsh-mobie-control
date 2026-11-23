@@ -10,7 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { FcmPushProvider } from '../src/platform-push-provider.ts';
 import {
   PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS,
-  PLATFORM_SHARE_AUTHORIZATIONS_PATH, platformCanonicalJson, platformShareTargetBytes, platformSigningBytes,
+  PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_MS, PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_SHARE_AUTHORIZATIONS_PATH, parsePlatformComputerDirectory, parsePlatformInstance, platformCanonicalJson, platformShareTargetBytes, platformSigningBytes,
   PLATFORM_APP_PUSH_CHANNEL_PATH as pushChannel, PLATFORM_APP_PUSH_PREFERENCES_PATH as pushPreferences,
   PLATFORM_APP_PUSH_RESOLVE_PATH as pushResolve, PLATFORM_APP_PUSH_STATUS_PATH as pushStatus,
   PLATFORM_BRIDGE_PUSH_EVENTS_PATH as pushEvents, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH as pushRecipients,
@@ -228,7 +229,7 @@ async function webLogin(call, loginUsername = username) {
 
 async function prepareProof(call, { path, body, identity, key, token, method = 'POST' }) {
   const context = { deviceId: null, publicKey: null, hostId: null, registrationId: null, ...identity };
-  const bodyDigest = digest(platformCanonicalJson(body));
+  const bodyDigest = digest(body === undefined ? '' : platformCanonicalJson(body));
   const headers = token === undefined ? {} : bearer(token);
   const challenge = expectJson(await post(call, '/api/v1/auth/challenges', { path, bodyDigest, ...context }, headers), 201);
   assert.equal(challenge.path, path);
@@ -239,12 +240,13 @@ async function prepareProof(call, { path, body, identity, key, token, method = '
   const unsigned = { schemaVersion: 1, purpose: context.deviceId ? 'app-proof' : 'host-proof',
     issuer: challenge.issuer, audience: challenge.audience, kid: key.fingerprint,
     payload: { schemaVersion: 1, keyFingerprint: key.fingerprint, challenge } };
-  const send = ({ signer = key, payload = body, target = path } = {}) => {
+  const send = ({ signer = key, payload = body, target = path, extraHeaders = {} } = {}) => {
     const signature = sign(null, platformSigningBytes(unsigned), signer.privateKey).toString('base64url');
-    const proofHeaders = { ...headers, 'X-Platform-Proof': encodeHeader({ ...unsigned, signature }),
+    const proofHeaders = { ...extraHeaders, ...headers, 'X-Platform-Proof': encodeHeader({ ...unsigned, signature }),
       'X-Platform-Identity': encodeHeader(context) };
-    return method === 'GET' ? call(target, { headers: { ...proofHeaders, 'X-Platform-Poll': encodeHeader(payload) } })
-      : post(call, target, payload, proofHeaders);
+    if (method !== 'GET') return post(call, target, payload, proofHeaders);
+    if (payload !== undefined) proofHeaders['X-Platform-Poll'] = encodeHeader(payload);
+    return call(target, { headers: proofHeaders });
   };
   return { send, challenge };
 }
@@ -1190,6 +1192,85 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   await env.restart(null);
   expectError(await (await shareProof(share)).send(), 409, 'instance/mode-blocked');
   expectError(await (await report({ ...inventory, sessions: [] })).send(), 409, 'instance/mode-blocked');
+});
+
+test('App computer directory exposes only current account presence from authenticated Bridge contact', async t => {
+  const bridge = identityKey();
+  const pin = { hostId, publicKey: bridge.raw };
+  const signedPin = { ...pin, signature: sign(null, platformControlFixtureBytes(pin), bridge.privateKey).toString('base64url') };
+  const start = Date.now();
+  let elapsed = 0;
+  const env = await setup(t, verifyPlatformControlFixtures([pin], [signedPin]), {
+    wall: () => start + elapsed, monotonic: () => elapsed,
+  });
+  const { call } = env;
+  await activate(call, env.bootstrap().token);
+  const admin = await webLogin(call);
+  const accountId = admin.principal.account.accountId;
+  const otherUsername = 'fixture.other-presence';
+  const other = expectJson(await post(call, '/api/v1/admin/users', {
+    username: otherUsername, displayName: 'Other account', role: 'user', operationId: operationId(),
+  }, admin.headers), 201);
+  await activate(call, other.token);
+  const appAccess = async (key, loginUsername) => expectJson(await (await prepareAppLogin(call, key, loginUsername)).send(), 200).accessToken;
+  const phone = identityKey(), otherPhone = identityKey();
+  const token = await appAccess(phone, username), otherToken = await appAccess(otherPhone, otherUsername);
+  const path = '/api/v1/app/instances';
+  const extraHeaders = { [PLATFORM_INSTANCE_PRESENCE_HEADER]: PLATFORM_INSTANCE_PRESENCE_VERSION };
+  const proof = (key, token) => prepareProof(call, { path, method: 'GET', key, token, identity: { deviceId } });
+  const directory = async (key = phone, access = token) => {
+    const response = await (await proof(key, access)).send({ extraHeaders });
+    assert.equal(response.headers['cache-control'], 'no-store');
+    const data = expectJson(response, 200);
+    assert.deepEqual(parsePlatformComputerDirectory(data), data);
+    return data;
+  };
+  expectError(await call(path, { headers: { ...extraHeaders, ...bearer(token) } }), 401, 'auth/invalid');
+  expectError(await (await proof(phone, token)).send({ extraHeaders, signer: otherPhone }), 401, 'auth/invalid');
+
+  expectJson(await (await prepareProof(call, { path: '/api/v1/bridge/registrations', key: bridge, identity: pin,
+    body: { ...pin, displayName: 'Presence fixture', description: 'Isolated', osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' } })).send(), 202);
+  const submit = async (type, expectedRevision, payload, status) => expectJson(await post(call, '/api/v1/admin/control-operations', {
+    type, expectedRevision, payload: { hostId, ...payload }, operationId: operationId(),
+  }, admin.headers), status);
+  let cursor = 0;
+  const hostProof = (path, body, method) => prepareProof(call, { path, body, method, key: bridge, identity: { hostId } });
+  const poll = () => hostProof('/api/v1/bridge/control', { afterCursor: cursor, waitMs: 0, reconcileOperationIds: [] }, 'GET');
+  const apply = async (type, revision, payload) => {
+    const operation = await submit(type, revision, payload, 202);
+    const [delivery] = expectJson(await (await poll()).send(), 200).deliveries;
+    assert.equal(delivery.operationId, operation.operationId);
+    const ack = { operationId: delivery.operationId, controlCursor: delivery.cursor, status: 'applied',
+      resultRevision: delivery.desiredRevision, error: null };
+    expectJson(await (await hostProof('/api/v1/bridge/control-acks', { ...ack, resultDigest: controlAckResultDigest(hostId, delivery, ack) })).send(), 200);
+    cursor = delivery.cursor;
+  };
+  await submit('instance.approval.set', 0, { approved: true }, 200);
+  await apply('instance.mode.set', 1, { mode: 'shared', exclusiveOwnerAccountId: null });
+  await apply('instance.member.set', 2, { accountId, status: 'enabled' });
+
+  const observed = await directory();
+  assert.deepEqual(observed.rows.map(row => row.hostId), [hostId]);
+  assert.deepEqual(observed.presence, [{ hostId, state: 'online', validForMs: PLATFORM_INSTANCE_PRESENCE_MS }]);
+  const legacy = expectJson(await (await proof(phone, token)).send(), 200);
+  assert.deepEqual(legacy, observed.rows);
+  assert.deepEqual(legacy.map(parsePlatformInstance), legacy);
+  const unsupported = expectJson(await (await proof(phone, token)).send({ extraHeaders: { [PLATFORM_INSTANCE_PRESENCE_HEADER]: '2' } }), 200);
+  assert.deepEqual(unsupported, legacy);
+  assert.deepEqual(await directory(otherPhone, otherToken), { schemaVersion: 1, rows: [], presence: [] });
+
+  elapsed += PLATFORM_INSTANCE_PRESENCE_MS - 1;
+  assert.deepEqual((await directory()).presence, [{ hostId, state: 'online', validForMs: 1 }]);
+  elapsed++;
+  expectError(await (await poll()).send({ signer: identityKey() }), 401, 'auth/invalid');
+  assert.deepEqual((await directory()).presence, [{ hostId, state: 'offline', validForMs: PLATFORM_INSTANCE_PRESENCE_MS }]);
+  await env.restart();
+  assert.deepEqual((await directory()).presence, []);
+  expectJson(await (await poll()).send(), 200);
+  assert.deepEqual((await directory()).presence, observed.presence);
+
+  await submit('instance.member.set', 3, { accountId, status: 'disabled' }, 202);
+  assert.deepEqual((await directory()).presence, [], 'restriction hides presence before the Bridge acknowledges it');
 });
 
 test('E-01 and E-02: signed dual-host logout evidence and cross-account phone audit survive restart', async t => {

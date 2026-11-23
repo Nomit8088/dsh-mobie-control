@@ -17,6 +17,7 @@ export interface PlatformBusinessConnectOptions {
   expectedSpkiB64: string;
   handshake: PlatformBusinessHandshakeDeps;
   signal: AbortSignal;
+  onSocketOpen?: () => void;
   onText: (text: string) => void;
   onClosed: () => void;
 }
@@ -103,6 +104,7 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
           if (state !== "connecting") return;
           if (!current()) return abort();
           try {
+            options.onSocketOpen?.();
             const offer = client.offer();
             state = "offered";
             raw?.send(platformCanonicalJson(offer));

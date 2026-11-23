@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
+import test from "node:test";
+import { platformBindingIdFromDigest, platformBindingIdInput } from "@dsh-mobile/protocol";
+import { PLATFORM_RECENT_STORAGE_KEY, PlatformRecentSessions } from "../src/store/platform-recent.ts";
+
+const NOW = 1_760_000_000_000;
+const OWNER = {
+  platformOrigin: "https://gateway.fixture.example.com", platformId: "fixture",
+  accountId: `acc_${"A".repeat(22)}`, loginSessionId: `ls_${"L".repeat(22)}`,
+  deviceId: `d_${"b".repeat(32)}`, deviceKeyFingerprint: "c".repeat(64),
+};
+const REGISTRATION = { registrationId: `reg_${"R".repeat(22)}`, epoch: 3 };
+const HOST_ID = `h_${"d".repeat(32)}`;
+
+function scope(hostId = HOST_ID, registrationId = REGISTRATION.registrationId) {
+  const subject = { ...OWNER, hostId, registrationId };
+  const bindingId = platformBindingIdFromDigest(createHash("sha256").update(platformBindingIdInput(subject)).digest("hex"));
+  return { schemaVersion: 1, accountId: OWNER.accountId, hostId, registrationId, bindingId };
+}
+
+function memory(initial = null) {
+  let raw = initial;
+  return {
+    snapshot: () => raw,
+    async get() { return raw; },
+    async set(key, value) {
+      assert.equal(key, PLATFORM_RECENT_STORAGE_KEY);
+      assert.ok(Buffer.byteLength(value, "utf8") <= 96 * 1024);
+      raw = value;
+    },
+    async delete() { raw = null; },
+  };
+}
+
+function legacyHost(binding = scope()) {
+  return JSON.stringify({ version: 1, owner: JSON.stringify([OWNER.platformOrigin, OWNER.platformId, OWNER.accountId,
+    OWNER.deviceId, OWNER.deviceKeyFingerprint, OWNER.loginSessionId]), preferredHostId: HOST_ID,
+    hosts: [{ scope: binding, registrationEpoch: REGISTRATION.epoch, displayName: "mac mini",
+      sessions: [{ sessionId: "S", openedAt: NOW, title: "Cached title" }] }] });
+}
+
+function event(seq, type, data) {
+  return { type: "event", event: { type, seq, time: NOW + seq, data } };
+}
+
+async function openCache(storage = memory()) {
+  const cache = new PlatformRecentSessions(storage, () => NOW);
+  await cache.init(OWNER);
+  cache.confirmRegistration(REGISTRATION);
+  return cache;
+}
+
+test("migrates v1 without inventing cached lists or history and clears rehydration mismatches", async () => {
+  const storage = memory(legacyHost());
+  const cache = new PlatformRecentSessions(storage);
+  await cache.init(OWNER);
+  const [host] = cache.getSnapshot().hosts;
+  assert.deepEqual(host.sessions, [{ sessionId: "S", openedAt: NOW, title: "Cached title" }]);
+  assert.equal(host.sessionList, null);
+  assert.equal(host.workspaces, null);
+  assert.equal(cache.getHistory(HOST_ID, "S"), null);
+  assert.deepEqual(cache.getCachedScope(HOST_ID), scope());
+  assert.equal(JSON.parse(storage.snapshot()).version, 2);
+  assert.equal(cache.isCacheTarget(HOST_ID, "S", scope().bindingId), true);
+  assert.equal(cache.isCacheTarget(HOST_ID, "S", `b_${"f".repeat(32)}`), false);
+
+  const wrongLogin = new PlatformRecentSessions(storage);
+  await wrongLogin.init({ ...OWNER, loginSessionId: "different" });
+  assert.deepEqual(wrongLogin.getSnapshot().hosts, []);
+  assert.equal(storage.snapshot(), null);
+
+  const wrongBinding = memory(legacyHost({ ...scope(), bindingId: `b_${"f".repeat(32)}` }));
+  const other = new PlatformRecentSessions(wrongBinding);
+  await other.init(OWNER);
+  assert.deepEqual(other.getSnapshot().hosts, []);
+  assert.equal(wrongBinding.snapshot(), null);
+});
+
+test("only retains the bounded read-only conversation projection and clears it on a registration change", async () => {
+  const storage = memory();
+  const cache = await openCache(storage);
+  const binding = scope();
+  const other = scope(`h_${"e".repeat(32)}`);
+  const session = { sessionId: "S", title: "Title", workspaceId: "W", updatedAt: NOW, running: true, credential: "session-credential" };
+  const workspace = { workspaceId: "W", title: "Workspace", sessionCount: 1, path: "/private/workspace" };
+  const page = {
+    hasMore: false,
+    records: [
+      event(1, "user/message", { message: { source: { kind: "runtime-context" }, content: "injected-runtime" } }),
+      event(2, "user/message", { message: { source: { kind: "user" }, content: [
+        { type: "text", text: "hello" }, { type: "image", attachment: { data: "attachment-bytes" } },
+      ] } }),
+      event(3, "tool/call", { callId: "tool-id", name: "bash", args: { secret: "tool-secret" } }),
+      event(4, "assistant/message", { message: { content: [
+        { type: "thinking", text: "private-reasoning" }, { type: "text", text: "world" },
+      ] } }),
+    ],
+  };
+  for (const host of [binding, other]) {
+    cache.recordConnection(host, "Computer", true);
+    cache.reconcileLists(host, [session], [workspace]);
+    cache.recordOpened(host, session);
+    cache.recordHistory(host, "S", page);
+  }
+  await setImmediate();
+  for (const excluded of ["session-credential", "running", "/private/workspace", "injected-runtime", "attachment-bytes",
+    "tool-secret", "private-reasoning"]) assert.ok(!storage.snapshot().includes(excluded), excluded);
+
+  const restored = await openCache(storage);
+  assert.deepEqual(restored.getHistory(HOST_ID, "S", binding.bindingId), {
+    savedAt: NOW, partial: false, messages: [
+      { role: "user", text: "hello", time: NOW + 2 }, { role: "assistant", text: "world", time: NOW + 4 },
+    ],
+  });
+  assert.equal(restored.getHistory(HOST_ID, "S", other.bindingId), null);
+  assert.deepEqual(restored.getSnapshot().hosts.find(host => host.hostId === HOST_ID).sessionList,
+    [{ sessionId: "S", title: "Title", workspaceId: "W", updatedAt: NOW }]);
+  restored.reconcileLists(binding, [], [workspace]);
+  assert.equal(restored.isCacheTarget(HOST_ID, "S"), false);
+  assert.notEqual(restored.getHistory(other.hostId, "S"), null);
+
+  restored.confirmRegistration({ ...REGISTRATION, epoch: 4 });
+  assert.equal(restored.getCachedScope(other.hostId), null);
+  assert.equal(restored.getHistory(other.hostId, "S"), null);
+  await setImmediate();
+  assert.equal(storage.snapshot(), null);
+});
+
+test("bounds multibyte lists, recent windows and encrypted record size across computers", async () => {
+  const storage = memory();
+  const cache = await openCache(storage);
+  const rows = Array.from({ length: 120 }, (_, i) => ({ sessionId: `S${i}`, title: "测试".repeat(300) }));
+  const registry = Array.from({ length: 120 }, (_, i) => ({ workspaceId: `W${i}`, title: "工作区".repeat(300), sessionCount: 1 }));
+  const page = { hasMore: false, records: Array.from({ length: 40 }, (_, i) => event(i, "assistant/message", { content: `${i}-${"🧩".repeat(4400)}` })) };
+  for (let i = 1; i <= 7; i++) {
+    const binding = scope(`h_${i.toString().repeat(32)}`);
+    cache.recordConnection(binding, "Computer", true);
+    cache.reconcileLists(binding, rows, registry);
+    for (const row of rows.slice(0, 5)) cache.recordHistory(binding, row.sessionId, page);
+  }
+  await setImmediate();
+  const raw = storage.snapshot();
+  assert.ok(Buffer.byteLength(raw, "utf8") <= 96 * 1024);
+  const latestHost = cache.getSnapshot().hosts[0];
+  assert.equal(latestHost.hostId, `h_${"7".repeat(32)}`);
+  assert.equal(cache.getSnapshot().hosts.length, 6);
+  assert.equal(latestHost.listPartial, true);
+  assert.ok(latestHost.sessionList.length < rows.length);
+  assert.ok(latestHost.workspaces.length < registry.length);
+  const history = cache.getHistory(latestHost.hostId, "S4");
+  assert.ok(history.partial);
+  assert.ok(history.messages.length > 0 && history.messages.length <= 40);
+  const last = history.messages.at(-1);
+  assert.match(last.text, /^39-/);
+  assert.ok(last.text.length <= 8192);
+  assert.equal(last.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(last.text), "utf8") <= 12 * 1024);
+  assert.doesNotMatch(last.text, /[\uD800-\uDBFF]$/);
+
+  const restored = await openCache(storage);
+  assert.deepEqual(restored.getSnapshot(), cache.getSnapshot());
+  assert.deepEqual(restored.getHistory(latestHost.hostId, "S4"), history);
+});
+
+test("an in-flight initial read cannot republish a newly denied registration or changed login", async () => {
+  for (const invalidate of [cache => cache.confirmRegistration(null), cache => cache.setSession({ ...OWNER, loginSessionId: "next" })]) {
+    const storage = memory(legacyHost());
+    let finish;
+    const raw = storage.snapshot();
+    storage.get = () => new Promise(resolve => { finish = () => resolve(raw); });
+    const cache = new PlatformRecentSessions(storage);
+    const reading = cache.init(OWNER);
+    invalidate(cache);
+    finish();
+    await reading;
+    await setImmediate();
+    assert.deepEqual(cache.getSnapshot().hosts, []);
+    assert.equal(storage.snapshot(), null);
+  }
+});

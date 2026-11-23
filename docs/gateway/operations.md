@@ -77,7 +77,7 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 - **首次固定所有者独享**。在 Bridge 配置同一平台 origin、平台 ID，并显式启用 `platformProviderEnabled` 和 `platformHistoryRoot`，加载与真实历史目录匹配的 `@dsh-mobile/bridge/platform-provider`。Bridge 核验已加载的持久层与启动代次，登记物理域和带 SPKI pin 的 Tailnet `/mobile/v3` 地址。Gateway 仅在实例尚无生效模式、待处理模式、策略或成员时接受首次认领，要求实例和目标账号有效并明确授权整个物理域的既有历史和未来桌面会话。先按原 ID 确认 Bridge ACK 与生效策略，再为该所有者配置成员和手机授权。运行时还要求有效的本机物理域认领、代次与新鲜签名 checkpoint。管理员身份只授予管理操作，业务访问依赖成员、手机及实例授权。[Bridge 装配](../../packages/dsh-mobile-bridge/src/bridge.ts) · [固定域控制](../../packages/gateway/src/platform-control.ts) · [Bridge 准入](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
 - **共享、模式转换与首次分配**。正向路径需要绑定 `hostId` 和宿主公钥的测试夹具及显式注入的同根协调适配器。普通 `platform-start` 无共享夹具开关。测试环境仅在共享实例批准、启用、策略与修订有效、库存报告在 60 秒内时允许管理员用最新 `unassigned` 项的 ACL 修订和实例期望修订提交 `session.owner.assign`。实例修订变化、策略过期、报告到期或服务重启后等候新报告。`unknown` 由 Bridge 按原业务操作 ID 核验，首次分配结果以 Bridge 本机 CAS 和原操作 ID 的 ACK 为准。会话访问仍受实例与会话 ACL 约束。[中心固定域测试](../../packages/gateway/test/platform-fixed-domain.test.mjs) · [中心 HTTP 测试](../../packages/gateway/test/platform-http.test.mjs) · [宿主协调入口](../../packages/dsh-mobile-bridge/src/platform-session-service.ts)
 
-平台重启后等待主机重新签名联系，控制页的在线窗口为 60 秒。Bridge 观察到更高的待处理限制修订时会持久化准入围栏，再重试较早的 ACK。核对停用或注销时，用原 ID 查看中心控制结果，并检查 Bridge 已应用的限制修订和准入围栏。[Bridge 控制实现](../../packages/dsh-mobile-bridge/src/platform-control.ts)
+管理台和支持在线状态的 App 共用 Bridge 签名联系记录，在线窗口为 60 秒。平台重启后等待 Bridge 重新联系，相应状态暂为未知。排查「Gateway 显示在线但手机连不上」时，分别核对 Bridge 的控制轮询和手机到 Bridge 的 Tailnet/WSS 链路。Bridge 观察到更高的待处理限制修订时会持久化准入围栏，再重试较早的 ACK。核对停用或注销时，用原 ID 查看中心控制结果，并检查 Bridge 已应用的限制修订和准入围栏。[Bridge 控制实现](../../packages/dsh-mobile-bridge/src/platform-control.ts)
 
 ## 独立推送
 

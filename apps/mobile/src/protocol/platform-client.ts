@@ -9,7 +9,10 @@ import {
   type PingFrame,
   type ReqFrame,
 } from "@dsh-mobile/protocol";
+import { platformElapsedMs, platformMonotonicNow, type PlatformProbeOutcome } from "../contracts/platform-diagnostics.ts";
 import type { PinnedSocket } from "../contracts/transport.ts";
+
+const FOREGROUND_PROBE_IDLE_MS = 5_000;
 
 /** Shared business envelopes on an already accepted v3 connection. No dial or retry. */
 type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update"
@@ -77,24 +80,26 @@ export class PlatformBusinessRpc {
   private readonly onUnresponsive: () => void;
   private heartbeatEnabled = false;
   private heartbeatTimer?: ReturnType<typeof setTimeout>;
-  private pendingPing?: { at: number; sentAt: number };
+  private pendingPing?: { at: number; sentAt: number; started: number; foreground: boolean };
+  private readonly onForegroundProbe?: (outcome: PlatformProbeOutcome, durationMs: number) => void;
   private lastPingAt = 0;
   private lastRoundTripAt = Date.now();
   private missedPongs = 0;
 
   constructor(socket: PinnedSocket, isCurrent: () => boolean, onPush: (frame: Record<string, unknown>) => void,
-    onUnresponsive: () => void) {
+    onUnresponsive: () => void, onForegroundProbe?: (outcome: PlatformProbeOutcome, durationMs: number) => void) {
     this.socket = socket;
     this.isCurrent = isCurrent;
     this.onPush = onPush;
     this.onUnresponsive = onUnresponsive;
+    this.onForegroundProbe = onForegroundProbe;
   }
 
   setHeartbeatEnabled(enabled: boolean): void {
     if (this.closed || this.heartbeatEnabled === enabled) return;
     this.heartbeatEnabled = enabled;
     clearTimeout(this.heartbeatTimer);
-    this.pendingPing = undefined;
+    this.finishPing("cancelled");
     this.missedPongs = 0;
     if (enabled) this.schedulePing(DEFAULT_LIMITS.pingIntervalMs);
   }
@@ -103,15 +108,18 @@ export class PlatformBusinessRpc {
     if (!this.heartbeatEnabled || this.closed) return;
     const now = Date.now();
     const idle = now - this.lastRoundTripAt;
-    if (idle >= 0 && idle < DEFAULT_LIMITS.pingIntervalMs) return;
+    if (idle >= 0 && idle < FOREGROUND_PROBE_IDLE_MS) return;
     if (this.pendingPing) {
       const elapsed = now - this.pendingPing.sentAt;
-      if (elapsed >= 0 && elapsed < DEFAULT_LIMITS.pongTimeoutMs) return;
+      if (elapsed >= 0 && elapsed < DEFAULT_LIMITS.pongTimeoutMs) {
+        this.pendingPing.foreground = true;
+        return;
+      }
       // A suspended JS runtime may only now be able to process the old timeout.
-      this.pendingPing = undefined;
+      this.finishPing("timeout");
       this.missedPongs = 0;
     }
-    this.sendPing();
+    this.sendPing(true);
   }
 
   private schedulePing(delay: number): void {
@@ -119,16 +127,16 @@ export class PlatformBusinessRpc {
     this.heartbeatTimer = setTimeout(() => this.sendPing(), delay);
   }
 
-  private sendPing(): void {
+  private sendPing(foreground = false): void {
     if (!this.heartbeatEnabled || this.closed) return;
     clearTimeout(this.heartbeatTimer);
     if (!this.isCurrent()) { this.onUnresponsive(); return; }
     const sentAt = Date.now();
     const at = Math.max(sentAt, this.lastPingAt + 1);
     this.lastPingAt = at;
-    this.pendingPing = { at, sentAt };
+    this.pendingPing = { at, sentAt, started: platformMonotonicNow(), foreground };
     this.heartbeatTimer = setTimeout(() => {
-      this.pendingPing = undefined;
+      this.finishPing("timeout");
       if (++this.missedPongs >= 2) this.onUnresponsive();
       else this.schedulePing(DEFAULT_LIMITS.pingIntervalMs - DEFAULT_LIMITS.pongTimeoutMs);
     }, DEFAULT_LIMITS.pongTimeoutMs);
@@ -137,9 +145,15 @@ export class PlatformBusinessRpc {
     catch { this.onUnresponsive(); }
   }
 
-  private noteRoundTrip(): void {
-    this.lastRoundTripAt = Date.now();
+  private finishPing(outcome: PlatformProbeOutcome): void {
+    const pending = this.pendingPing;
     this.pendingPing = undefined;
+    if (pending?.foreground) this.onForegroundProbe?.(outcome, platformElapsedMs(pending.started));
+  }
+
+  private noteRoundTrip(outcome: "pong" | "rpc"): void {
+    this.lastRoundTripAt = Date.now();
+    this.finishPing(outcome);
     this.missedPongs = 0;
     if (this.heartbeatEnabled) this.schedulePing(DEFAULT_LIMITS.pingIntervalMs);
   }
@@ -196,7 +210,7 @@ export class PlatformBusinessRpc {
     try { frame = businessRecord(JSON.parse(text)); } catch { return; }
     if (frame === undefined) return;
     if (frame.t === "pong") {
-      if (this.pendingPing?.at !== undefined && frame.at === this.pendingPing.at) this.noteRoundTrip();
+      if (this.pendingPing?.at !== undefined && frame.at === this.pendingPing.at) this.noteRoundTrip("pong");
       return;
     }
     const revoked = parseSessionAccessRevokedFrame(frame);
@@ -208,7 +222,7 @@ export class PlatformBusinessRpc {
     if (typeof frame.id !== "string") return;
     const pending = this.requests.get(frame.id);
     if (pending === undefined) return;
-    if (frame.ok === true || frame.ok === false) this.noteRoundTrip();
+    if (frame.ok === true || frame.ok === false) this.noteRoundTrip("rpc");
     if (pending.isCurrent?.() === false) pending.finish(new PlatformBusinessRpcError("resource/not-found"));
     else if (frame.ok === true) pending.finish(null, frame.value);
     else {
@@ -224,6 +238,7 @@ export class PlatformBusinessRpc {
   }
 
   close(): void {
+    this.finishPing("closed");
     this.setHeartbeatEnabled(false);
     this.closed = true;
     for (const pending of this.requests.values()) pending.finish(new PlatformBusinessRpcError("authority/unavailable"));

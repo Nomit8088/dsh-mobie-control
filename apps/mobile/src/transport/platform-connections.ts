@@ -1,4 +1,5 @@
 import { type AccountContextV2, type BusinessLease } from "@dsh-mobile/protocol";
+import type { PlatformProbeOutcome } from "../contracts/platform-diagnostics.ts";
 import type { PinnedSocket } from "../contracts/transport.ts";
 import { PlatformBusinessRpc } from "../protocol/platform-client.ts";
 import { createPlatformScope, type PlatformRuntimeFence, type PlatformScope } from "../store/platform-scope.ts";
@@ -52,6 +53,7 @@ interface Options<F extends ConnectionFailure> {
   cancelled(): F;
   bootId(): string;
   now(): number;
+  onForegroundProbe?(subject: PlatformConnectionSubject, outcome: PlatformProbeOutcome, durationMs: number): void;
   onFrame?(connection: PlatformConnection, frame: Record<string, unknown>): void;
   onClosed?(connection: PlatformConnection): void;
 }
@@ -77,7 +79,12 @@ export class PlatformConnections<F extends ConnectionFailure> {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
-    for (const entry of this.entries.values()) {
+    for (const [key, entry] of this.entries) {
+      if (foreground && entry.connection && !entry.connection.isCurrent()) {
+        this.options.onForegroundProbe?.(entry.subject, "stale", 0);
+        this.close(key, entry);
+        continue;
+      }
       this.updateHeartbeat(entry);
       if (foreground) entry.connection?.rpc.probeIfIdle();
     }
@@ -166,7 +173,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
       const rpc = new PlatformBusinessRpc(socket, authorized, frame => {
         if (entry.connection && authorized()) options.onFrame?.(entry.connection, frame);
         for (const holder of [...entry.holders]) if (authorized() && entry.holders.has(holder)) holder.onFrame?.(frame);
-      }, () => this.close(key, entry));
+      }, () => this.close(key, entry), (outcome, durationMs) => options.onForegroundProbe?.(subject, outcome, durationMs));
       entry.connection = { subject, identity, context, lease, rpc, isCurrent: authorized };
       this.updateHeartbeat(entry);
       entry.timer = setTimeout(() => this.close(key, entry), Math.max(0, opened.expiresAt - options.now()));

@@ -63,3 +63,20 @@ test("timeline text includes the five latest request paths, HTTP or transport ou
   assert.match(lines[0], /\/route-1.*HTTP 200.*17 ms/);
   assert.match(lines[4], /\/api\/v1\/trust\/time.*ERR_TAILNET_NOT_READY.*41 ms/);
 });
+
+test("connection diagnostics keep stage timings and probe outcomes beside the latest HTTP requests", () => {
+  const at = 1000;
+  const dial = { path: "mobile/v3 connect", durationMs: 2100, outcome: "failed", trust: "reused",
+    stages: { syncTime: 0, binding: 50, activate: 50, ws: 2000 }, code: "ERR_TAILNET_NOT_READY" };
+  const probe = { path: "mobile/v3 foreground probe", durationMs: 32, outcome: "pong" };
+  const attach = { path: "mobile/v3 attach", durationMs: 24, outcome: "connected", stages: { acquire: 0, acceptScope: 24 }, code: "private-detail" };
+  const rows = [dial, probe, attach].map(connection => ({ at, path: connection.path, durationMs: connection.durationMs, connection }));
+  for (let i = 0; i < 6; i++) rows.push({ at, path: `/request-${i}`, durationMs: 1 });
+  const lines = diagnosticLines(rows);
+  assert.equal(lines.length, 8);
+  assert.match(lines[0], /建连.*连接失败.*2100 ms.*复用可信时间.*可信时间 0 ms.*WSS 2000 ms.*ERR_TAILNET_NOT_READY/);
+  assert.match(lines[1], /前台探活.*收到心跳回应.*32 ms/);
+  assert.match(lines[2], /会话接续.*连接成功.*等待连接 0 ms.*会话接续 24 ms/);
+  assert.doesNotMatch(lines[2], /private-detail/);
+  assert.doesNotMatch(lines.join("\n"), /request-0/);
+});

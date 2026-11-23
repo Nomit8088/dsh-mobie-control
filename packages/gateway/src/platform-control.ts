@@ -1,14 +1,16 @@
 import { FixedDomains, wholeDomainConsent, businessBindingId, validEndpoint, type BusinessEndpoint } from './platform-fixed-domain.ts';
 import { type SQLInputValue } from 'node:sqlite';
 import {
-  PLATFORM_ERROR_CODES, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, decideControlAdmission, decidePlatformPolicyInstall,
+  PLATFORM_ERROR_CODES, PLATFORM_INSTANCE_PRESENCE_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES,
+  decideControlAdmission, decidePlatformPolicyInstall,
   isPlatformBase64url, isRestrictiveControl,
   parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership, parsePlatformSessionInventoryReport,
   parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformBusinessBinding, parsePlatformInstance,
   platformCanonicalJson, platformEpochsEqual, platformExact, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil,
   type BusinessLease, type ControlOperation, type HostPolicySnapshot, type InstanceMembership,
   type LoginRevocation, type PhoneInstanceGrant, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode,
-  type PlatformInstance, type PlatformRole, type PlatformSessionInventoryReport, type PlatformStatus, type PlatformSubject,
+  type PlatformComputerDirectory, type PlatformInstance, type PlatformInstancePresence, type PlatformRole,
+  type PlatformSessionInventoryReport, type PlatformStatus, type PlatformSubject,
 } from '@dsh-mobile/protocol';
 import { LeasePermissionError, platformId, requirePlatform, sha256 } from './platform-common.ts';
 import { isVerifiedControlFixture, type PlatformControlTestCapability } from './platform-control-test-capability.ts';
@@ -65,7 +67,6 @@ type LoginRow = { account_id: string; client_type: 'web' | 'app'; device_key_fin
 type GrantRow = { entity: string; device_id: string };
 type SessionInventory = PlatformSessionInventoryReport & { observedAt: number; desiredRevision: number };
 const sessionInventoryLifetimeMs = 60_000;
-const hostContactLifetimeMs = 60_000;
 const controlAckWaitMs = 60_000;
 export type ConsoleDelivery = Pick<ControlDelivery, 'kind' | 'operationId' | 'desiredRevision' | 'baseAppliedRevision' | 'cursor'> & {
   hostId: string;
@@ -311,18 +312,36 @@ export class PlatformControl {
   private instanceRows(accountId: string, admin: boolean) {
     this.activeAccount(accountId);
     if (admin) this.admin(accountId);
-    const rows = admin ? this.all<{ entity: string; display_alias: string | null }>('SELECT entity,display_alias FROM platform_control_hosts ORDER BY host_id')
-      : this.all<{ entity: string; display_alias: string | null }>(`SELECT h.entity,h.display_alias FROM platform_control_hosts h JOIN platform_control_members m
-        ON m.host_id=h.host_id WHERE m.account_id=? ORDER BY h.host_id`, accountId);
+    type Row = { entity: string; display_alias: string | null; member_status: string | null };
+    const rows = admin ? this.all<Row>('SELECT entity,display_alias,NULL AS member_status FROM platform_control_hosts ORDER BY host_id')
+      : this.all<Row>(`SELECT h.entity,h.display_alias,json_extract(m.entity,'$.status') AS member_status
+        FROM platform_control_hosts h JOIN platform_control_members m ON m.host_id=h.host_id
+        WHERE m.account_id=? ORDER BY h.host_id`, accountId);
     return rows.map(row => {
       const host = parsePlatformInstance(JSON.parse(row.entity));
       requirePlatform(host, 'authority/unavailable');
-      return { host, alias: row.display_alias };
+      return { host, alias: row.display_alias, memberStatus: row.member_status };
     });
   }
 
   instances(accountId: string, admin = false): PlatformInstance[] {
     return this.instanceRows(accountId, admin).map(row => row.host);
+  }
+
+  appComputerDirectory(accountId: string, now: number): PlatformComputerDirectory {
+    const rows: PlatformInstance[] = [];
+    const presence: PlatformInstancePresence[] = [];
+    for (const { host, memberStatus } of this.instanceRows(accountId, false)) {
+      rows.push(host);
+      if (memberStatus !== 'enabled' || host.status !== 'enabled' || host.approval !== 'approved'
+        || (host.mode === 'exclusive' && host.exclusiveOwnerAccountId !== accountId)) continue;
+      const { contact, lastContactAt } = this.hostContact(host.hostId, now);
+      if (contact === 'unobserved' || lastContactAt === null) continue;
+      const validForMs = contact === 'online'
+        ? PLATFORM_INSTANCE_PRESENCE_MS - Math.max(0, now - lastContactAt) : PLATFORM_INSTANCE_PRESENCE_MS;
+      presence.push({ hostId: host.hostId, state: contact, validForMs });
+    }
+    return { schemaVersion: 1, rows, presence };
   }
 
   private registrationRows(accountId: string, admin: boolean): ConsolePhoneRow[] {
@@ -353,7 +372,7 @@ export class PlatformControl {
 
   hostContact(hostId: string, now: number): Pick<ConsoleHost, 'contact' | 'lastContactAt'> {
     const lastContactAt = this.hostContacts.get(hostId) ?? null;
-    const contact = lastContactAt === null ? 'unobserved' : now - lastContactAt < hostContactLifetimeMs ? 'online' : 'offline';
+    const contact = lastContactAt === null ? 'unobserved' : now - lastContactAt < PLATFORM_INSTANCE_PRESENCE_MS ? 'online' : 'offline';
     return { contact, lastContactAt };
   }
 

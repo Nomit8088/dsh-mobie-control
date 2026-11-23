@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Alert, AppState, BackHandler, Text, View } from "react-native";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
@@ -9,6 +9,7 @@ import { useTheme } from "../theme/ThemeProvider.tsx";
 import { NeuButton } from "../ui/neu/buttons.tsx";
 import { NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
 import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
+import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
@@ -16,9 +17,13 @@ import { SettingsAboutScreen, SettingsAppearanceScreen, SettingsNotificationsScr
 import { PlatformAccountScreen } from "./PlatformAccountScreen.tsx";
 import { PlatformComputersScreen, PlatformComputerDetailScreen } from "./PlatformComputersScreen.tsx";
 import { computerPresentation, emptyComputers, noComputersSubscription } from "../store/platform-computers.ts";
+import { restoreCachedSelection } from "../store/platform-session-recovery.ts";
 
 const noBusinessSubscription = () => () => {};
 const noBusinessState = () => null;
+const noRecent = () => null;
+
+type SessionRecoveryTarget = { hostId: string; sessionId: string; bindingId: string; loginSessionId: string };
 
 export function AppNavigator() {
   const { tokens } = useTheme();
@@ -27,18 +32,105 @@ export function AppNavigator() {
   const bootError = useAppStore((state) => state.bootError);
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
-  const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformPush, pluginClipboard, observePlatformNotificationTaps } = useAppStore(state => state.deps);
+  const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
+    platformPush, pluginClipboard, observePlatformNotificationTaps } = useAppStore(state => state.deps);
   const back = useAppStore(state => state.back);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
+  const cache = useSyncExternalStore(recent?.subscribe ?? noBusinessSubscription, recent?.getSnapshot ?? noRecent);
   const [newSession, setNewSession] = useState<NewSessionDraftTarget | null>(null);
+  const [recovery, setRecovery] = useState<SessionRecoveryTarget | null>(null);
+  const [connectionStatus, setConnectionStatus] = useState<SessionRecoveryStatus>("connecting");
+  const [failedRecovery, setFailedRecovery] = useState<{ target: SessionRecoveryTarget; generation: number; retry: number } | null>(null);
+  const [retryRecovery, setRetryRecovery] = useState(0);
+  const recoveryRef = useRef<SessionRecoveryTarget | null>(null);
   const draftBusy = useRef(false);
-  const visibleHost = newSession?.scope.hostId ?? businessState?.active?.hostId;
+  const replaceRecovery = useCallback((target: SessionRecoveryTarget | null) => {
+    recoveryRef.current = target;
+    setRecovery(target);
+    setRetryRecovery(0);
+    setConnectionStatus("connecting");
+    setFailedRecovery(null);
+  }, []);
+  const closeChat = useCallback(() => {
+    replaceRecovery(null);
+    business?.closeSelection();
+  }, [business, replaceRecovery]);
+
+  const login = platformAccount?.getAuthorizedSession();
+  const active = !newSession ? businessState?.active ?? null : null;
+  const selected = active ? businessState?.sessionId ?? null : null;
+  const cachedHost = cache?.hosts.find(host => host.hostId === recovery?.hostId);
+  const cachedTarget = recovery && cachedHost && login?.loginSessionId === recovery.loginSessionId
+    && recent?.isCacheTarget(recovery.hostId, recovery.sessionId, recovery.bindingId) ? recovery : null;
+  const recovering = route.name === "home" && !newSession && cachedTarget;
+  const matchesSelection = recovering && active?.hostId === recovering.hostId && active.bindingId === recovering.bindingId
+    && selected === recovering.sessionId;
+  const liveChat = selected !== null && (!matchesSelection || businessState?.history !== null);
+  const cachedChat = recovering && !liveChat ? recovering : null;
+  const cachedRow = cachedHost?.sessionList?.find(row => row.sessionId === cachedChat?.sessionId)
+    ?? cachedHost?.sessions.find(row => row.sessionId === cachedChat?.sessionId);
+  const cachedWorkspace = cachedHost?.workspaces?.find(row => row.workspaceId === cachedRow?.workspaceId)?.title;
+  const history = cachedChat ? recent?.getHistory(cachedChat.hostId, cachedChat.sessionId, cachedChat.bindingId) ?? null : null;
+  const visibleHost = newSession?.scope.hostId ?? cachedChat?.hostId ?? active?.hostId;
   const computerTitle = useSyncExternalStore(platformComputers?.subscribe ?? noComputersSubscription, () => visibleHost
-    ? computerPresentation(platformComputers?.getSnapshot() ?? emptyComputers(), visibleHost, newSession?.hostLabel ?? businessState?.hostLabel).title
+    ? computerPresentation(platformComputers?.getSnapshot() ?? emptyComputers(), visibleHost,
+      newSession?.hostLabel ?? (cachedChat ? cachedHost?.displayName : businessState?.hostLabel)).title
     : undefined);
-  const selected = !newSession && businessState?.active ? businessState.sessionId : null;
-  const homeVisible = route.name === "home" && selected === null && newSession === null;
-  const keepHomeConnected = homeVisible || (route.name === "home" && newSession !== null);
+  const homeVisible = route.name === "home" && !liveChat && !cachedChat && newSession === null;
+
+  const openCachedSession = useCallback((hostId: string, sessionId: string) => {
+    const scope = recent?.getCachedScope(hostId);
+    const currentLogin = platformAccount?.getAuthorizedSession();
+    if (!scope || scope.accountId !== currentLogin?.accountId || !recent?.isCacheTarget(hostId, sessionId, scope.bindingId)) return;
+    replaceRecovery({ hostId, sessionId, bindingId: scope.bindingId, loginSessionId: currentLogin.loginSessionId });
+  }, [platformAccount, recent, replaceRecovery]);
+
+  useLayoutEffect(() => {
+    // Remember the authorized selection while the socket is live so a transient disconnect can keep the reader open.
+    if (route.name !== "home" || !active || selected === null || !login) return;
+    const previous = recoveryRef.current;
+    if (previous?.hostId === active.hostId && previous.sessionId === selected && previous.bindingId === active.bindingId
+      && previous.loginSessionId === login.loginSessionId) return;
+    if (recent?.isCacheTarget(active.hostId, selected, active.bindingId)) {
+      replaceRecovery({ hostId: active.hostId, sessionId: selected, bindingId: active.bindingId, loginSessionId: login.loginSessionId });
+    } else if (previous) replaceRecovery(null);
+  }, [active, businessState?.history, login, recent, replaceRecovery, route.name, selected]);
+
+  useEffect(() => {
+    if (recovery && !cachedTarget) replaceRecovery(null);
+  }, [cachedTarget, recovery, replaceRecovery]);
+
+  useEffect(() => {
+    if (!recovering || !business || active?.hostId !== recovering.hostId || active.bindingId !== recovering.bindingId) return;
+    let cancelled = false;
+    let attempted = false;
+    const current = () => !cancelled && recoveryRef.current === recovering
+      && store.getState().routes.at(-1)?.name === "home" && business.getSnapshot().active === active
+      && platformAccount?.getAuthorizedSession()?.loginSessionId === recovering.loginSessionId
+      && recent?.isCacheTarget(recovering.hostId, recovering.sessionId, recovering.bindingId) === true;
+    const resume = () => {
+      if (attempted || AppState.currentState !== "active" || !current()) return;
+      const initial = business.getSnapshot();
+      if (initial.sessionId !== null) return;
+      attempted = true;
+      void restoreCachedSelection(business, recovering.sessionId, current).catch(() => {
+        if (current()) setFailedRecovery({ target: recovering, generation: active.connectionGeneration, retry: retryRecovery });
+      });
+    };
+    const app = AppState.addEventListener("change", resume);
+    resume();
+    return () => { cancelled = true; app.remove(); };
+  }, [active, business, platformAccount, recent, recovering, retryRecovery, store]);
+
+  const retryChat = () => {
+    if (!cachedChat) return;
+    if (matchesSelection) business?.closeSelection();
+    setConnectionStatus("connecting");
+    setRetryRecovery(value => value + 1);
+  };
+  const recoveryFailed = (matchesSelection && businessState?.historyStatus === "failed")
+    || (failedRecovery?.target === cachedChat && failedRecovery.generation === active?.connectionGeneration && failedRecovery.retry === retryRecovery);
+  const cachedChatStatus = recoveryFailed ? "failed" : connectionStatus;
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -52,12 +144,12 @@ export function AppNavigator() {
         if (!draftBusy.current) setNewSession(null);
         return true;
       }
-      if (!business || business.getSnapshot().sessionId === null) return false;
-      business.closeSelection();
+      if (!recoveryRef.current && (business?.getSnapshot().sessionId ?? null) === null) return false;
+      closeChat();
       return true;
     });
     return () => subscription.remove();
-  }, [business, newSession, store]);
+  }, [business, closeChat, newSession, store]);
 
   useEffect(() => {
     if (!ready || !business) return;
@@ -113,14 +205,19 @@ export function AppNavigator() {
   return <View style={{ flex: 1, backgroundColor: tokens.colors.bg }}>
     <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}
       accessibilityElementsHidden={!homeVisible} importantForAccessibility={homeVisible ? "auto" : "no-hide-descendants"}>
-      <PlatformHomeScreen visible={keepHomeConnected} onNewSession={setNewSession} />
+      <PlatformHomeScreen visible={homeVisible} maintainConnection={route.name === "home"}
+        recoveryHostId={cachedChat?.hostId ?? null} retryRecovery={retryRecovery} onConnectionStatus={setConnectionStatus}
+        onOpenCachedSession={openCachedSession} onNewSession={setNewSession} />
     </View>
     {route.name === "home" && business && businessState && newSession &&
       <NewSessionScreen key={newSessionDraftKey(newSession)} target={newSession} computerTitle={computerTitle} business={business} state={businessState}
         onChangeTarget={setNewSession} onBusyChange={busy => { draftBusy.current = busy; }} onClose={() => setNewSession(null)} />}
-    {route.name === "home" && business && businessState?.active && selected !== null &&
+    {route.name === "home" && liveChat && business && businessState?.active && selected !== null &&
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
-        sessionId={selected} computerTitle={computerTitle} onBack={() => business.closeSelection()} />}
+        sessionId={selected} computerTitle={computerTitle} onBack={closeChat} />}
+    {cachedChat && <PlatformCachedChatScreen key={`${cachedChat.bindingId}:${cachedChat.sessionId}`} title={cachedRow?.title || cachedChat.sessionId}
+      computer={computerTitle || cachedHost?.displayName || "电脑"} workspace={cachedWorkspace} history={history}
+      status={cachedChatStatus} onBack={closeChat} onRetry={retryChat} />}
     {route.name === "platform_account" && platformAccount &&
       <PlatformAccountScreen client={platformAccount} overlay={platformOverlay} clipboard={pluginClipboard} onBack={back} />}
     {routes.some(item => item.name === "computers") &&

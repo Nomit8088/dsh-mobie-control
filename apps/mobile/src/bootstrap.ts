@@ -58,7 +58,7 @@ import { createPlatformNotificationRuntime } from "./native/platform-notificatio
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
-import { allowsCachedHost, PlatformComputers } from "./store/platform-computers.ts";
+import { allowsCachedHost, computerPresence, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
 import { PlatformPush } from "./store/platform-push.ts";
 import type { PlatformHostPreferences } from "./store/platform-host-preferences.ts";
@@ -244,10 +244,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           const { accountId, loginSessionId } = session;
           const platformId = PLATFORM_AUTHORITY_ID;
           const { registrationId, epoch } = registration;
-          const { rows, denied } = computers.getSnapshot();
+          const directory = computers.getSnapshot();
           return { identity: { platformId, platformOrigin, accountId, registrationId }, loginSessionId, registrationEpoch: epoch,
             overlayReady: overlay.getReadyRegistrationId() === registrationId,
-            hosts: (rows ?? []).map(row => ({ hostId: row.hostId, canConnect: allowsCachedHost(row, accountId), denied: denied.has(row.hostId) })) };
+            hosts: (directory.rows ?? []).map(row => ({ hostId: row.hostId, canConnect: allowsCachedHost(row, accountId),
+              denied: directory.denied.has(row.hostId), offline: computerPresence(directory, row.hostId) === "offline" })) };
         },
         preferences: createPlatformHostPreferences(platformStorage),
         service: createPlatformBackgroundService(nativeModule, () => nativeLoginKey),

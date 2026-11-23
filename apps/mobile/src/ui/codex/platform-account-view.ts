@@ -41,9 +41,30 @@ export function failureLabel(failure: Failure, fallbackStage: string): string {
   return [failure.stage ?? fallbackStage, reason, failure.status && `HTTP ${failure.status}`, code ?? failure.error, detail].filter(Boolean).join(" · ");
 }
 
+const timingLabels = { syncTime: "可信时间", binding: "绑定", activate: "租约", ws: "WSS", handshake: "握手",
+  acquire: "等待连接", acceptScope: "会话接续" } as const;
+const probeLabels = { pong: "收到心跳回应", rpc: "收到业务响应", timeout: "等待超时", closed: "连接结束",
+  stale: "连接需要重新验证", cancelled: "探活已取消" } as const;
+const connectLabels = { connected: "连接成功", failed: "连接失败", cancelled: "连接已取消" } as const;
+
 export function diagnosticLines(entries: readonly PlatformRequestDiagnostic[]): string[] {
-  return entries.slice(-5).map(entry => [new Date(entry.at).toLocaleString(), entry.path,
-    entry.status && `HTTP ${entry.status}`, entry.code, `${entry.durationMs} ms`].filter(Boolean).join(" · "));
+  const requests = entries.filter(entry => !entry.connection).slice(-5);
+  return entries.filter(entry => entry.connection || requests.includes(entry)).map(entry => {
+    const at = new Date(entry.at).toLocaleString();
+    const total = `${entry.durationMs} ms`;
+    const detail = entry.connection;
+    if (detail?.path === "mobile/v3 foreground probe") return [at, "mobile/v3 前台探活", probeLabels[detail.outcome], total].join(" · ");
+    if (detail && "stages" in detail) {
+      const stages = Object.entries(timingLabels).flatMap(([stage, label]) => {
+        const duration = detail.stages[stage as keyof typeof timingLabels];
+        return duration === undefined ? [] : [`${label} ${duration} ms`];
+      });
+      const trust = detail.trust === "reused" ? "复用可信时间" : detail.trust === "synced" ? "已在线校时" : undefined;
+      const label = detail.path === "mobile/v3 attach" ? "mobile/v3 会话接续" : "mobile/v3 建连";
+      return [at, label, connectLabels[detail.outcome], total, trust, ...stages, safePlatformCode(detail.code)].filter(Boolean).join(" · ");
+    }
+    return [at, entry.path, entry.status && `HTTP ${entry.status}`, entry.code, total].filter(Boolean).join(" · ");
+  });
 }
 
 export interface RemoteList<T> {

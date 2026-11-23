@@ -68,7 +68,7 @@ import { platformEd25519Verify } from "../agent/platform-verify.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
-import { platformExceptionCode, type PlatformConnectStage, type PlatformFailureDiagnostics } from "../contracts/platform-diagnostics.ts";
+import { platformElapsedMs, platformExceptionCode, platformMonotonicNow, type PlatformConnectStage, type PlatformFailureDiagnostics } from "../contracts/platform-diagnostics.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import type { PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
@@ -172,7 +172,7 @@ export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailur
 
 interface Options {
   account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
-    "getTrust" | "sampleTrustedTime" | "syncTime" | "activate" | "acceptScope" | "getBusinessBinding">;
+    "getTrust" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic">;
   platformId: string;
   platformOrigin: string;
   crypto: DeviceCrypto;
@@ -470,6 +470,10 @@ export class PlatformBusinessStore {
       cancelled: () => ({ ok: false, error: "connection-unavailable", stage: "ws", code: "stale-generation" }),
       bootId: () => options.account.currentGeneration().bootId,
       now: () => options.account.sampleTrustedTime().now,
+      onForegroundProbe: (subject, outcome, durationMs) => {
+        if (this.currentSubject(subject)) options.account.recordConnectionDiagnostic({ path: "mobile/v3 foreground probe", outcome, durationMs },
+          options.account.currentGeneration());
+      },
       onFrame: (connection, frame) => this.receiveConnectionNotification(connection, frame),
       onClosed: connection => {
         void options.notifications?.unbindScope(connection.identity, connection.identity).catch(() => {});
@@ -581,33 +585,50 @@ export class PlatformBusinessStore {
     }> {
     const options = this.options;
     const { account } = options;
+    const generation = account.currentGeneration();
+    const started = platformMonotonicNow();
+    let stageStarted = started;
     let stage: PlatformConnectStage = "syncTime";
-    const failed = (code: string) => ({ ok: false, error: "connection-unavailable", stage, code } as const);
+    const stages: Partial<Record<PlatformConnectStage, number>> = {};
+    let trust: "reused" | "synced" | undefined;
+    let connected = false;
+    let failureCode: string | undefined;
+    const nextStage = (next: PlatformConnectStage) => {
+      stages[stage] = platformElapsedMs(stageStarted);
+      stage = next;
+      stageStarted = platformMonotonicNow();
+    };
+    const rejected = <F extends Exclude<PlatformBusinessConnectResult, { ok: true }>>(failure: F) => {
+      failureCode = failure.code ?? failure.error;
+      return { ...failure, stage };
+    };
+    const failed = (code: string) => rejected({ ok: false, error: "connection-unavailable", code } as const);
     try {
       if (!isCurrent()) return failed("stale-generation");
-      const timeResult = await account.syncTime({ signal: controller.signal });
-      if (!timeResult.ok) return { ...timeResult, stage };
+      const timeResult = await account.ensureBusinessTime({ signal: controller.signal });
+      if (!timeResult.ok) return rejected(timeResult);
+      trust = timeResult.value;
       if (!isCurrent()) return failed("stale-generation");
       const time = account.sampleTrustedTime();
       if (!checkPlatformTime(time).ok) return failed("time-untrusted");
       // The device proves its own logged-in account to the center and receives the host enrollment;
       // this is the only producer of a binding the store can trust.
-      stage = "binding";
+      nextStage("binding");
       const incoming = await account.getBusinessBinding({
         hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
       });
       if (!isCurrent()) return failed("stale-generation");
-      if (!incoming.ok) return { ...incoming, stage };
+      if (!incoming.ok) return rejected(incoming);
       const bindingTime = account.sampleTrustedTime();
       if (!checkPlatformTime(bindingTime).ok) return failed("time-untrusted");
       let binding: VerifiedPlatformBinding;
       try { binding = validateBinding(incoming.value, subject, bindingTime.now); } catch {
-        return { ok: false, error: "binding-invalid", stage };
+        return rejected({ ok: false, error: "binding-invalid" });
       }
-      stage = "activate";
+      nextStage("activate");
       const activation = await account.activate({ hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal });
-      if (!activation.ok) return { ...activation, stage };
-      stage = "ws";
+      if (!activation.ok) return rejected(activation);
+      nextStage("ws");
       const nonce = b64urlEncode(await options.crypto.randomBytes(32));
       const bindingCurrent = () => {
         if (!isCurrent()) return false;
@@ -628,14 +649,23 @@ export class PlatformBusinessStore {
           sha256Hex: (bytes) => toHex(sha256(bytes)), time: () => account.sampleTrustedTime(), isCurrent: bindingCurrent,
         },
         signal: controller.signal,
+        onSocketOpen: () => nextStage("handshake"),
         ...callbacks,
       });
       const expiresAt = Math.min(binding.expiresAt, accepted.lease.expiresAt, accepted.context.policyExpiresAt);
       const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
-      if (!authorized()) return failed("stale-generation");
+      if (!authorized()) {
+        accepted.socket.close();
+        return failed("stale-generation");
+      }
+      connected = true;
       return { ok: true, accepted, expiresAt, authorized };
     } catch (error) {
       return failed(platformExceptionCode(error) ?? "connection-unavailable");
+    } finally {
+      stages[stage] = platformElapsedMs(stageStarted);
+      account.recordConnectionDiagnostic({ path: "mobile/v3 connect", durationMs: platformElapsedMs(started), stages, trust,
+        outcome: connected ? "connected" : controller.signal.aborted ? "cancelled" : "failed", code: failureCode }, generation);
     }
   }
 
@@ -690,7 +720,14 @@ export class PlatformBusinessStore {
     const generation = account.currentGeneration();
     const stillCurrent = () => !controller.signal.aborted && this.currentSubject(subject) && (expected?.isCurrent() ?? true)
       && platformGenerationMatches(generation, account.currentGeneration());
-    const fail = (code: string) => ({ ok: false, error: "connection-unavailable", stage: "acceptScope", code } as const);
+    const started = platformMonotonicNow();
+    let scopeStarted: number | undefined;
+    let attached = false;
+    let failureCode: string | undefined;
+    const fail = (code: string) => {
+      failureCode = code;
+      return { ok: false, error: "connection-unavailable", stage: "acceptScope", code } as const;
+    };
     try {
       const hold = this.connections.acquire(subject, {
         onFrame: frame => { if (this.active?.controller === controller) this.receivePush(this.active, frame); },
@@ -701,13 +738,17 @@ export class PlatformBusinessStore {
         if (stillCurrent()) this.retireDeniedHost({ ...input, session, failure: result });
         return result;
       }
+      scopeStarted = platformMonotonicNow();
       const connection = result.connection;
       const { identity, context } = connection;
       if (!stillCurrent() || (expected?.scope && !platformScopeMatches(identity, expected.scope))) return fail("stale-generation");
       const scope = createPlatformScope(identity);
       const committed = await account.acceptScope(scope, { generation, lease: connection.lease,
         signal: controller.signal, retainOtherHost: true });
-      if (!committed.ok) return { ...committed, stage: "acceptScope" };
+      if (!committed.ok) {
+        failureCode = committed.code ?? committed.error;
+        return { ...committed, stage: "acceptScope" };
+      }
       const isCurrent = () => {
         const current = account.getScope();
         return !controller.signal.aborted && connection.isCurrent() && current !== null && platformScopeMatches(scope, current);
@@ -720,10 +761,16 @@ export class PlatformBusinessStore {
       this.deniedDraftHosts.delete(subject.hostId);
       this.options.onHostAccessChecked?.({ hostId: subject.hostId, registrationId: subject.registrationId, session, failure: null });
       this.publish({ ...emptyState, active: identity, mode: context.mode, hostLabel: input.displayName?.trim() || null });
+      attached = true;
       return { ok: true };
     } catch (error) {
       return fail(platformExceptionCode(error) ?? "connection-unavailable");
     } finally {
+      if (scopeStarted !== undefined) {
+        account.recordConnectionDiagnostic({ path: "mobile/v3 attach", durationMs: platformElapsedMs(started),
+          stages: { acquire: Math.round(scopeStarted - started), acceptScope: platformElapsedMs(scopeStarted) },
+          outcome: attached ? "connected" : controller.signal.aborted ? "cancelled" : "failed", code: failureCode }, generation);
+      }
       input.signal?.removeEventListener("abort", cancel);
       if (this.attempt === controller) {
         this.attempt = null;
@@ -892,7 +939,6 @@ export class PlatformBusinessStore {
     this.retireConnectionSession(active.connection, sessionId);
     const settings = this.options.settings;
     if (settings) void existingDraftStorage(settings).retire(draftKey(platformScopeKey(active.identity), sessionId)).catch(() => {});
-    this.options.recent?.forgetSession(active.identity, sessionId);
     active.rpc.retireSession(sessionId);
     const selected = this.state.sessionId === sessionId;
     if (selected) {
@@ -954,11 +1000,18 @@ export class PlatformBusinessStore {
         if (frame.sessionId !== follow.sessionId || !isSessionRecord(record) || frame.seq !== record.event.seq || record.event.seq <= follow.cursor) return;
         const records = [...(this.state.history?.records ?? []), record];
         follow.cursor = record.event.seq;
-        this.publish({ ...this.state, history: { records: records.slice(-500), hasMore: records.length > 500 || this.state.history?.hasMore === true } });
+        const history = { records: records.slice(-500), hasMore: records.length > 500 || this.state.history?.hasMore === true };
+        this.publish({ ...this.state, history });
         const meta: ChatEventMeta | undefined = frame.truncated === true || typeof frame.originalBytes === "number"
           ? { ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.originalBytes === "number" ? { originalBytes: frame.originalBytes } : {}) }
           : undefined;
         this.applyChat((reducer) => reducer.applyEvent(record.event, meta), false);
+        const { type, seq, surfaceOp } = record.event;
+        if ((type === "user/message" || type === "assistant/message" || surfaceOp !== undefined)
+          && active.follow === follow && this.state.history === history && this.state.sessionId === follow.sessionId
+          && this.hasSession(active, follow.sessionId) && this.chatReducer?.getState().lastSeq === seq) {
+          this.options.recent?.recordHistory(active.identity, follow.sessionId, history);
+        }
       }
       return;
     }
@@ -1209,7 +1262,7 @@ export class PlatformBusinessStore {
       if (typeof item?.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
       return sessionSummary(item);
     }).filter(({ sessionId }: PlatformBusinessSession) => !active.retiredSessions.has(sessionId)) ?? null;
-    this.options.recent?.reconcileSessions(active.identity, sessions ?? []);
+    this.options.recent?.reconcileLists(active.identity, sessions, workspaces);
     const currentIds = new Set(sessions?.map(({ sessionId }) => sessionId));
     const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
     const selected = this.state.sessionId;
@@ -1313,7 +1366,11 @@ export class PlatformBusinessStore {
         active.followOpening = undefined;
         const reducer = this.bindChat(sessionId);
         this.applyChat((chat) => chat.applySnapshot(snapshot, sessionId), true);
-        this.publish({ ...this.state, following: true, historyStatus: null, history: { records: snapshot.records, hasMore: snapshot.hasMore }, chat: reducer.getState() });
+        const history = { records: snapshot.records, hasMore: snapshot.hasMore };
+        this.publish({ ...this.state, following: true, historyStatus: null, history, chat: reducer.getState() });
+        if (isCurrent() && guard.request.isCurrent() && this.state.history === history) {
+          this.options.recent?.recordHistory(active.identity, sessionId, history);
+        }
         for (const frame of opening.events) this.receivePush(active, frame);
         // Keep the live window and its paging control if optional history recovery fails.
         await this.restoreReading(active, reducer, guard, isCurrent).catch(() => undefined);
@@ -1337,6 +1394,9 @@ export class PlatformBusinessStore {
     if (!isCurrent()) throw lostSession();
     if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
     this.publish({ ...this.state, history: result, historyStatus: null });
+    if (isCurrent() && guard.request.isCurrent() && this.state.history === result) {
+      this.options.recent?.recordHistory(active.identity, sessionId, result);
+    }
   }
 
   /** Page older durable history into the open chat reducer. */
@@ -1949,7 +2009,7 @@ export class PlatformBusinessStore {
     this.requireActive(active);
     if (typeof result?.title !== "string") throw badFrame();
     const sessions = this.state.sessions?.map((row) => row.sessionId === sessionId ? { ...row, title: result.title } : row) ?? null;
-    if (sessions) this.options.recent?.reconcileSessions(active.identity, sessions);
+    this.options.recent?.renameSession(active.identity, sessionId, result.title);
     this.publish({ ...this.state, sessions });
   }
 

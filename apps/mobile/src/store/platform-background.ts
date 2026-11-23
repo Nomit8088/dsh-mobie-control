@@ -27,6 +27,7 @@ interface BackgroundCandidate {
   readonly hostId: string;
   readonly canConnect: boolean;
   readonly denied: boolean;
+  readonly offline?: boolean;
 }
 
 interface Admission {
@@ -236,6 +237,10 @@ export class PlatformBackground {
           host.denied = false;
           host.retryAt = 0;
         }
+        if (host.candidate.offline && !candidate.offline) {
+          host.retryAt = 0;
+          host.failures = 0;
+        }
         host.candidate = candidate;
       } else this.loadPreferences(admission, candidate);
     }
@@ -257,7 +262,7 @@ export class PlatformBackground {
     let next = Infinity;
     const now = Date.now();
     for (const host of this.hosts.values()) {
-      if (!overlayReady || dials >= maxConcurrentDials || host.controller || !this.canHold(host)) continue;
+      if (!overlayReady || dials >= maxConcurrentDials || host.controller || host.candidate.offline || !this.canHold(host)) continue;
       if (host.retryAt > now) { next = Math.min(next, host.retryAt); continue; }
       dials++;
       this.start(host);

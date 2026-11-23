@@ -1,11 +1,10 @@
 import { FixedDomains, wholeDomainConsent, businessBindingId, validEndpoint } from "./platform-fixed-domain.js";
 import {} from 'node:sqlite';
-import { PLATFORM_ERROR_CODES, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, decideControlAdmission, decidePlatformPolicyInstall, isPlatformBase64url, isRestrictiveControl, parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership, parsePlatformSessionInventoryReport, parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformBusinessBinding, parsePlatformInstance, platformCanonicalJson, platformEpochsEqual, platformExact, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, } from '@dsh-mobile/protocol';
+import { PLATFORM_ERROR_CODES, PLATFORM_INSTANCE_PRESENCE_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, decideControlAdmission, decidePlatformPolicyInstall, isPlatformBase64url, isRestrictiveControl, parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership, parsePlatformSessionInventoryReport, parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformBusinessBinding, parsePlatformInstance, platformCanonicalJson, platformEpochsEqual, platformExact, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, } from '@dsh-mobile/protocol';
 import { LeasePermissionError, platformId, requirePlatform, sha256 } from "./platform-common.js";
 import { isVerifiedControlFixture } from "./platform-control-test-capability.js";
 export { CONTROL_SCHEMA } from "./platform-control-schema.js";
 const sessionInventoryLifetimeMs = 60_000;
-const hostContactLifetimeMs = 60_000;
 const controlAckWaitMs = 60_000;
 import { overlayView, queueOverlayRevocation } from "./platform-overlay.js";
 export const phoneAliasMaxLength = 128;
@@ -180,17 +179,35 @@ export class PlatformControl {
         this.activeAccount(accountId);
         if (admin)
             this.admin(accountId);
-        const rows = admin ? this.all('SELECT entity,display_alias FROM platform_control_hosts ORDER BY host_id')
-            : this.all(`SELECT h.entity,h.display_alias FROM platform_control_hosts h JOIN platform_control_members m
-        ON m.host_id=h.host_id WHERE m.account_id=? ORDER BY h.host_id`, accountId);
+        const rows = admin ? this.all('SELECT entity,display_alias,NULL AS member_status FROM platform_control_hosts ORDER BY host_id')
+            : this.all(`SELECT h.entity,h.display_alias,json_extract(m.entity,'$.status') AS member_status
+        FROM platform_control_hosts h JOIN platform_control_members m ON m.host_id=h.host_id
+        WHERE m.account_id=? ORDER BY h.host_id`, accountId);
         return rows.map(row => {
             const host = parsePlatformInstance(JSON.parse(row.entity));
             requirePlatform(host, 'authority/unavailable');
-            return { host, alias: row.display_alias };
+            return { host, alias: row.display_alias, memberStatus: row.member_status };
         });
     }
     instances(accountId, admin = false) {
         return this.instanceRows(accountId, admin).map(row => row.host);
+    }
+    appComputerDirectory(accountId, now) {
+        const rows = [];
+        const presence = [];
+        for (const { host, memberStatus } of this.instanceRows(accountId, false)) {
+            rows.push(host);
+            if (memberStatus !== 'enabled' || host.status !== 'enabled' || host.approval !== 'approved'
+                || (host.mode === 'exclusive' && host.exclusiveOwnerAccountId !== accountId))
+                continue;
+            const { contact, lastContactAt } = this.hostContact(host.hostId, now);
+            if (contact === 'unobserved' || lastContactAt === null)
+                continue;
+            const validForMs = contact === 'online'
+                ? PLATFORM_INSTANCE_PRESENCE_MS - Math.max(0, now - lastContactAt) : PLATFORM_INSTANCE_PRESENCE_MS;
+            presence.push({ hostId: host.hostId, state: contact, validForMs });
+        }
+        return { schemaVersion: 1, rows, presence };
     }
     registrationRows(accountId, admin) {
         this.activeAccount(accountId);
@@ -217,7 +234,7 @@ export class PlatformControl {
     }
     hostContact(hostId, now) {
         const lastContactAt = this.hostContacts.get(hostId) ?? null;
-        const contact = lastContactAt === null ? 'unobserved' : now - lastContactAt < hostContactLifetimeMs ? 'online' : 'offline';
+        const contact = lastContactAt === null ? 'unobserved' : now - lastContactAt < PLATFORM_INSTANCE_PRESENCE_MS ? 'online' : 'offline';
         return { contact, lastContactAt };
     }
     consoleHosts(accountId, now, admin = false) {

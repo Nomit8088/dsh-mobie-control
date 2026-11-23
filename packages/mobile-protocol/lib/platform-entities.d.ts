@@ -55,6 +55,20 @@ export interface PlatformInstance {
     createdAt: number;
     updatedAt: number;
 }
+export declare const PLATFORM_INSTANCE_PRESENCE_HEADER = "x-platform-instance-presence";
+export declare const PLATFORM_INSTANCE_PRESENCE_VERSION = "1";
+export declare const PLATFORM_INSTANCE_PRESENCE_MS = 60000;
+export interface PlatformInstancePresence {
+    hostId: string;
+    state: 'online' | 'offline';
+    /** Remaining validity at response construction. An omitted host has unknown presence. */
+    validForMs: number;
+}
+export interface PlatformComputerDirectory {
+    schemaVersion: 1;
+    rows: readonly PlatformInstance[];
+    presence: readonly PlatformInstancePresence[];
+}
 export interface InstanceMembership {
     schemaVersion: 1;
     accountId: string;
@@ -105,6 +119,7 @@ export interface OneTimeCredential {
 export declare function parsePlatformUser(value: unknown): PlatformUser | null;
 export declare function parsePhoneRegistration(value: unknown): PhoneRegistration | null;
 export declare function parsePlatformInstance(value: unknown): PlatformInstance | null;
+export declare function parsePlatformComputerDirectory(value: unknown): PlatformComputerDirectory | null;
 export declare function parseInstanceMembership(value: unknown): InstanceMembership | null;
 export declare function parsePhoneInstanceGrant(value: unknown): PhoneInstanceGrant | null;
 export declare function parseLoginSession(value: unknown): LoginSession | null;

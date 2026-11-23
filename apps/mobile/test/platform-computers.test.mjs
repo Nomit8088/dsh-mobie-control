@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { PlatformComputers, computerDisplayStorageKey, computerPresentation } from "../src/store/platform-computers.ts";
+import { PlatformComputers, computerDisplayStorageKey, computerPresence, computerPresentation } from "../src/store/platform-computers.ts";
 
 const hostA = `h_${"1".repeat(32)}`;
 const hostB = `h_${"2".repeat(32)}`;
@@ -10,13 +10,13 @@ const owner = {
 };
 const computer = (hostId, status = "enabled") => ({ hostId, displayName: "同名电脑", status, approval: "approved", mode: "shared", pendingModeOperationId: null });
 const rows = [computer(hostA), computer(hostB)];
-const ok = (value) => ({ ok: true, value });
+const ok = (rows, presence = null) => ({ ok: true, value: { rows, presence } });
 const failed = { ok: false, error: "network", recoverable: false };
 
 function fixture({ login = owner, values = new Map(), list = () => ok(rows), read } = {}) {
   const verified = [];
   const store = new PlatformComputers({
-    account: { getAuthorizedSession: () => login, listInstances: async () => list() },
+    account: { getAuthorizedSession: () => login, listComputerDirectory: async () => list() },
     storage: {
       get: async (key) => read ? read(key) : values.get(key) ?? null,
       set: async (key, value) => { values.set(key, value); },
@@ -55,6 +55,61 @@ test("computer discovery distinguishes first load, failed refresh, restricted ro
   await env.load();
   assert.deepEqual(env.store.getSnapshot().rows, []);
   assert.equal(env.store.getSnapshot().failure, null);
+});
+
+test("directory presence expires to unknown, refreshes in foreground and clears on Gateway failure", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  let result = ok(rows, [
+    { hostId: hostA, state: "online", validForMs: 1_000 },
+    { hostId: hostB, state: "offline", validForMs: 60_000 },
+  ]);
+  let calls = 0;
+  const env = fixture({ list: () => { calls++; return result; } });
+  t.after(() => env.store.setForeground(false));
+  const presence = (hostId) => computerPresence(env.store.getSnapshot(), hostId);
+  await env.load();
+  assert.equal(presence(hostA), "online");
+  assert.equal(presence(hostB), "offline");
+  const previous = env.store.getSnapshot();
+  t.mock.timers.tick(1_000);
+  assert.notEqual(env.store.getSnapshot(), previous, "expiry notifies external-store subscribers");
+  assert.equal(presence(hostA), "unknown");
+  assert.equal(presence(hostB), "offline");
+  result = ok(rows, [{ hostId: hostB, state: "online", validForMs: 60_000 }]);
+  t.mock.timers.tick(29_000);
+  await setImmediate();
+  assert.equal(calls, 2);
+  assert.equal(presence(hostB), "online");
+  result = failed;
+  await env.load();
+  assert.equal(presence(hostB), "unknown");
+  assert.deepEqual(env.store.getSnapshot().rows, rows);
+});
+
+test("a response aged in transit and late presence from a previous login stay unknown", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const delayed = Promise.withResolvers();
+  let response = delayed.promise;
+  const env = fixture({ list: () => response });
+  t.after(() => env.store.setForeground(false));
+  const original = env.store.refresh();
+  await setImmediate();
+  t.mock.timers.tick(2_000);
+  delayed.resolve(ok(rows, [{ hostId: hostA, state: "online", validForMs: 1_000 }]));
+  await original;
+  assert.equal(computerPresence(env.store.getSnapshot(), hostA), "unknown");
+
+  const priorLogin = Promise.withResolvers();
+  response = priorLogin.promise;
+  const pending = env.store.refresh();
+  await setImmediate();
+  response = ok(rows);
+  env.setLogin({ ...owner, accountId: "another-account", loginSessionId: "another-login" });
+  assert.equal(computerPresence(env.store.getSnapshot(), hostA), "unknown");
+  await env.load();
+  priorLogin.resolve(ok(rows, [{ hostId: hostA, state: "offline", validForMs: 60_000 }]));
+  await pending;
+  assert.equal(computerPresence(env.store.getSnapshot(), hostA), "unknown");
 });
 
 test("same-name computers are keyed by ID and edits survive a process restart and a new login for the same account", async (t) => {

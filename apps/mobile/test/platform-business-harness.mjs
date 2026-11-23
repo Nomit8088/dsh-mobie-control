@@ -132,7 +132,8 @@ function fakeAccount(f, options = {}) {
     },
     getTrust: () => ({ keyset: f.trust.keyset }),
     sampleTrustedTime: () => ({ now: f.now, lastTrustedNow: f.now - 1000, trusted }),
-    syncTime: async () => { calls.push("syncTime"); return { ok: true, value: {} }; },
+    ensureBusinessTime: async () => ({ ok: true, value: "reused" }),
+    recordConnectionDiagnostic: () => {},
     getBusinessBinding: async (input) => {
       calls.push("getBusinessBinding");
       if (options.binding) return options.binding(input);

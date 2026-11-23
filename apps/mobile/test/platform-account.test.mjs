@@ -34,6 +34,9 @@ import {
   parsePlatformChallenge,
   parsePlatformKeyset,
   parsePlatformSigned,
+  PLATFORM_KEY_PREPUBLISH_MS,
+  PLATFORM_INSTANCE_PRESENCE_HEADER,
+  PLATFORM_INSTANCE_PRESENCE_VERSION,
   platformBindingIdFromDigest,
   platformBindingIdInput,
   platformCanonicalJson,
@@ -577,8 +580,11 @@ class FakeGateway {
       case "/api/v1/overlay/nodes":
         if (body.registrationId !== verified.identity.registrationId || body.deviceId !== verified.identity.deviceId) throw new HttpError(403, "permission/denied");
         return { status: 200, body: this.overlayReply };
-      case "/api/v1/app/instances":
-        return { status: 200, body: [this.instanceFor(session.accountId)] };
+      case "/api/v1/app/instances": {
+        const rows = [this.instanceFor(session.accountId)];
+        return { status: 200, body: req.headers[PLATFORM_INSTANCE_PRESENCE_HEADER] === PLATFORM_INSTANCE_PRESENCE_VERSION
+          ? this.computerDirectory?.(rows) ?? rows : rows };
+      }
       case "/api/v1/app/registrations":
         return { status: 200, body: [...this.registrations.values()].filter((r) => r.accountId === session.accountId) };
       case "/api/v1/business-leases":
@@ -1307,6 +1313,37 @@ test("register + discovery: phone registration and instance/registration listing
   });
 });
 
+test("computer directory negotiates presence on the existing proof route with legacy fallback", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw");
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
+    const list = await client.listInstances();
+    assert.equal(list.ok, true);
+    const requestsBefore = gateway.requestLog.length;
+    assert.deepEqual(await client.listComputerDirectory(), { ok: true, value: { rows: list.value, presence: null } });
+    const requests = gateway.requestLog.slice(requestsBefore);
+    assert.deepEqual(requests.map(request => request.path), ["/api/v1/auth/challenges", "/api/v1/app/instances"]);
+    assert.equal(requests[0].headers[PLATFORM_INSTANCE_PRESENCE_HEADER], undefined);
+    assert.equal(requests[1].headers[PLATFORM_INSTANCE_PRESENCE_HEADER], PLATFORM_INSTANCE_PRESENCE_VERSION);
+
+    const sample = { hostId: gateway.hostId, state: "online", validForMs: 40_000 };
+    gateway.computerDirectory = rows => ({ schemaVersion: 1, rows, presence: [sample] });
+    assert.deepEqual(await client.listComputerDirectory(), { ok: true, value: { rows: list.value, presence: [sample] } });
+    assert.deepEqual(await client.listInstances(), list, "legacy calls still receive strict instance rows");
+    for (const presence of [[{ ...sample, hostId: "h_" + "f".repeat(32) }], [sample, sample],
+      [{ ...sample, validForMs: 60_001 }], [{ ...sample, validForMs: 0 }], [{ ...sample, state: "unknown" }]]) {
+      gateway.computerDirectory = rows => ({ schemaVersion: 1, rows, presence });
+      assert.equal((await client.listComputerDirectory()).error, "invalid-response");
+    }
+    gateway.computerDirectory = rows => ({ schemaVersion: 1, rows, presence: Array(1_500).fill(sample) });
+    assert.deepEqual(await client.listComputerDirectory(), { ok: true, value: { rows: list.value, presence: null } },
+      "an opt-in response over the existing size limit retries the legacy rows");
+  });
+});
+
 test("lease: bounded expiry and signed envelope without establishing a binding", async () => {
   const clock = { value: 1_700_000_000_000 };
   await withGateway({ clock }, async (gateway) => {
@@ -1685,6 +1722,104 @@ test("trust: syncTime bootstraps anchors first and fails closed when the time re
     assert.ok(["server", "invalid-response"].includes(res.error), "unexpected error " + res.error);
     assert.ok(gateway.requestLog.some((r) => r.path === "/api/v1/trust/keys"), "trust anchors are bootstrapped first");
     assert.equal(client.getTrust()?.keyset.issuer, gateway.issuer, "trust anchors were adopted before the time step");
+  });
+});
+
+test("business time syncs once, reuses a same-boot anchor and rejects an expired keyset", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async (gateway) => {
+    const store = makeStore();
+    const seed = await makeSeedIdentity();
+    const { client } = await makeClient({ gateway, clock, store, seed });
+    await client.init();
+    const timeRequests = () => gateway.requestLog.filter(r => r.path === "/api/v1/trust/time").length;
+    const first = await Promise.all([client.ensureBusinessTime(), client.ensureBusinessTime()]);
+    assert.deepEqual(first.map(result => result.value), ["synced", "reused"]);
+    assert.equal(timeRequests(), 1);
+    clock.value += 120_000;
+    assert.equal((await client.ensureBusinessTime()).value, "reused");
+    assert.equal(timeRequests(), 1);
+
+    const { client: rebooted } = await makeClient({ gateway, clock, store, seed, bootId: "boot-2" });
+    await rebooted.init();
+    assert.equal(rebooted.sampleTrustedTime().trusted, false);
+    assert.equal((await rebooted.ensureBusinessTime()).value, "synced");
+    assert.equal(timeRequests(), 2);
+    clock.value = rebooted.getTrust().keyset.expiresAt;
+    assert.equal(rebooted.sampleTrustedTime().trusted, true);
+    assert.equal((await rebooted.ensureBusinessTime()).ok, false, "an anchor alone cannot authorize an expired keyset");
+    assert.equal(timeRequests(), 3);
+  });
+});
+
+test("business time refreshes a near-expiry keyset while the current signer can authorize its replacement", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async (gateway) => {
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.ensureBusinessTime()).value, "synced");
+    const oldSet = client.getTrust().keyset;
+    clock.value = oldSet.expiresAt - 60_000;
+    const { signature, ...unsigned } = gateway.keysetEnvelope(2);
+    unsigned.payload.keys[0].notBefore = oldSet.keys[0].notBefore;
+    gateway.keysetEnvelope = () => signEnvelope(unsigned);
+    const before = gateway.requestLog.length;
+    assert.equal((await client.ensureBusinessTime()).value, "reused");
+    assert.equal(client.getTrust().keyset.version, 2);
+    assert.deepEqual(gateway.requestLog.slice(before).map(r => r.path), ["/api/v1/trust/keys"]);
+  });
+});
+
+test("business time cannot reuse an anchor after a clock rollback and fails closed if signed sync is rejected", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async (gateway) => {
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.ensureBusinessTime()).value, "synced");
+    clock.value -= 60_000;
+    assert.equal(client.sampleTrustedTime().trusted, false);
+    assert.equal((await client.ensureBusinessTime()).ok, false);
+    assert.equal(gateway.requestLog.filter(r => r.path === "/api/v1/trust/time").length, 2);
+    assert.equal(client.sampleTrustedTime().trusted, false);
+  });
+});
+
+test("a warm lease signed by a new key refreshes the keyset and verifies the same lease", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async (gateway) => {
+    gateway.addAccount("alice", "pw");
+    const store = makeStore();
+    const { client } = await makeClient({ gateway, clock, store, seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.ensureBusinessTime()).value, "synced");
+    const rotated = generateKeyPairSync("ed25519");
+    const publicKey = rawOf(rotated.publicKey);
+    const kid = fingerprintOfRaw(publicKey);
+    const { signature, ...unsigned } = gateway.keysetEnvelope(2);
+    const { payload } = unsigned;
+    const keys = [...payload.keys, { ...payload.keys[0], kid, publicKey: b64urlEncode(publicKey),
+      purposes: ["business-lease"], notBefore: payload.issuedAt + PLATFORM_KEY_PREPUBLISH_MS }];
+    gateway.keysetEnvelope = () => signEnvelope({ ...unsigned, payload: { ...payload, keys } });
+    clock.value += PLATFORM_KEY_PREPUBLISH_MS;
+    assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
+    const phone = await client.registerPhone();
+    assert.equal(phone.ok, true);
+    const issue = gateway.handleLease.bind(gateway);
+    gateway.handleLease = (...args) => {
+      const { signature, ...unsigned } = issue(...args);
+      return signEnvelopeWith({ ...unsigned, kid }, rotated.privateKey);
+    };
+
+    const before = gateway.requestLog.length;
+    assert.equal((await client.ensureBusinessTime()).value, "reused");
+    const activation = await client.activate({ hostId: gateway.hostId, registrationId: phone.value.registrationId });
+    assert.equal(activation.ok, true, JSON.stringify(activation));
+    assert.equal(activation.value.signedLease.kid, kid);
+    assert.equal(client.getTrust().keyset.version, 2);
+    assert.equal(JSON.parse(store.map.get(TRUST_STORE_KEY)).trust.keyset.version, 2);
+    assert.deepEqual(gateway.requestLog.slice(before).map(r => r.path), [
+      "/api/v1/auth/challenges", "/api/v1/business-leases", "/api/v1/trust/keys",
+    ]);
   });
 });
 

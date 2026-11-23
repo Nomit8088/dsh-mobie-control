@@ -1,5 +1,5 @@
 import { type BusinessEndpoint } from './platform-fixed-domain.ts';
-import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode, type PlatformInstance, type PlatformSessionInventoryReport, type PlatformStatus } from '@dsh-mobile/protocol';
+import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode, type PlatformComputerDirectory, type PlatformInstance, type PlatformSessionInventoryReport, type PlatformStatus } from '@dsh-mobile/protocol';
 import { type PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import type { PlatformStore } from './platform-store.ts';
 export { CONTROL_SCHEMA } from './platform-control-schema.ts';
@@ -163,6 +163,7 @@ export declare class PlatformControl {
     } | null;
     private instanceRows;
     instances(accountId: string, admin?: boolean): PlatformInstance[];
+    appComputerDirectory(accountId: string, now: number): PlatformComputerDirectory;
     private registrationRows;
     private registrationView;
     registrations(accountId: string, admin?: boolean): (PhoneRegistration & OverlayView & {

@@ -15,7 +15,7 @@ function openLink(destination: string): void {
   if (url) void Linking.openURL(url).catch(() => { /* A missing native handler must not crash the reply. */ });
 }
 
-function inlineContent(nodes: MarkdownInline[], colors: CodexColors, insideLink = false): ReactNode[] {
+function inlineContent(nodes: MarkdownInline[], colors: CodexColors, linksEnabled: boolean): ReactNode[] {
   return nodes.map((node, index) => {
     const key = String(index);
     if (node.type === "text") return node.content;
@@ -23,7 +23,7 @@ function inlineContent(nodes: MarkdownInline[], colors: CodexColors, insideLink 
       return <Text key={key} style={text(metrics.font.small, { color: colors.text, mono: true, backgroundColor: colors.bgPill })}>{node.content}</Text>;
     }
     if (node.type === "link") {
-      const url = insideLink ? undefined : safeMarkdownUrl(node.destination);
+      const url = linksEnabled ? safeMarkdownUrl(node.destination) : undefined;
       return (
         <Text
           key={key}
@@ -32,7 +32,7 @@ function inlineContent(nodes: MarkdownInline[], colors: CodexColors, insideLink 
           onPress={url ? () => openLink(url) : undefined}
           style={{ color: url ? colors.accent : colors.text, ...(url ? { textDecorationLine: "underline" } : {}) }}
         >
-          {inlineContent(node.children, colors, insideLink || !!url)}
+          {inlineContent(node.children, colors, false)}
         </Text>
       );
     }
@@ -46,13 +46,13 @@ function inlineContent(nodes: MarkdownInline[], colors: CodexColors, insideLink 
           ...(node.type === "delete" ? { textDecorationLine: "line-through" } : {}),
         }}
       >
-        {inlineContent(node.children, colors, insideLink)}
+        {inlineContent(node.children, colors, linksEnabled)}
       </Text>
     );
   });
 }
 
-function blockContent(nodes: MarkdownNode[], colors: CodexColors): ReactNode[] {
+function blockContent(nodes: MarkdownNode[], colors: CodexColors, linksEnabled: boolean): ReactNode[] {
   return nodes.map((node, index) => {
     const key = `${node.type}:${String(index)}`;
     if (node.type === "paragraph" || node.type === "heading") {
@@ -65,7 +65,7 @@ function blockContent(nodes: MarkdownNode[], colors: CodexColors): ReactNode[] {
           accessibilityRole={heading ? "header" : undefined}
           style={text(size, { color: colors.text, weight: heading ? "700" : "400", lineHeight: Math.round(size * 1.5) })}
         >
-          {inlineContent(node.children, colors)}
+          {inlineContent(node.children, colors, linksEnabled)}
         </Text>
       );
     }
@@ -73,7 +73,7 @@ function blockContent(nodes: MarkdownNode[], colors: CodexColors): ReactNode[] {
       return <CodeBlock key={key} language={node.language ?? ""} code={node.content} />;
     }
     if (node.type === "quote") {
-      return <View key={key} style={{ borderLeftWidth: 3, borderLeftColor: colors.borderStrong, paddingLeft: metrics.space.md, gap: metrics.space.sm, minWidth: 0 }}>{blockContent(node.children, colors)}</View>;
+      return <View key={key} style={{ borderLeftWidth: 3, borderLeftColor: colors.borderStrong, paddingLeft: metrics.space.md, gap: metrics.space.sm, minWidth: 0 }}>{blockContent(node.children, colors, linksEnabled)}</View>;
     }
     if (node.type === "rule") return <View key={key} style={{ height: 1, backgroundColor: colors.border, marginVertical: metrics.space.xs }} />;
     if (node.type === "list") {
@@ -84,7 +84,7 @@ function blockContent(nodes: MarkdownNode[], colors: CodexColors): ReactNode[] {
               <Text style={text(metrics.font.body, { color: colors.textSecondary, lineHeight: 23, minWidth: node.ordered ? 28 : 18, textAlign: "right" })}>
                 {item.checked !== undefined ? item.checked ? "☑" : "☐" : node.ordered ? `${String(node.start + itemIndex)}.` : "•"}
               </Text>
-              <View style={{ flex: 1, minWidth: 0, gap: metrics.space.sm }}>{blockContent(item.children, colors)}</View>
+              <View style={{ flex: 1, minWidth: 0, gap: metrics.space.sm }}>{blockContent(item.children, colors, linksEnabled)}</View>
             </View>
           ))}
         </View>
@@ -97,7 +97,7 @@ function blockContent(nodes: MarkdownNode[], colors: CodexColors): ReactNode[] {
             <View key={String(rowIndex)} style={{ flexDirection: "row", backgroundColor: rowIndex === 0 ? colors.bgRow : colors.bgElevated }}>
               {row.map((cell, column) => (
                 <View key={String(column)} style={{ width: TABLE_COLUMN_WIDTH, padding: metrics.space.sm, borderTopWidth: rowIndex === 0 ? 0 : 1, borderTopColor: colors.border, borderLeftWidth: column === 0 ? 0 : 1, borderLeftColor: colors.border }}>
-                  <Text selectable style={text(metrics.font.small, { color: colors.text, weight: rowIndex === 0 ? "600" : "400", lineHeight: 20, textAlign: node.alignments[column] ?? "left" })}>{inlineContent(cell, colors)}</Text>
+                  <Text selectable style={text(metrics.font.small, { color: colors.text, weight: rowIndex === 0 ? "600" : "400", lineHeight: 20, textAlign: node.alignments[column] ?? "left" })}>{inlineContent(cell, colors, linksEnabled)}</Text>
                 </View>
               ))}
             </View>
@@ -108,8 +108,8 @@ function blockContent(nodes: MarkdownNode[], colors: CodexColors): ReactNode[] {
   });
 }
 
-export const MarkdownBlock = memo(function MarkdownBlock({ source }: { source: string }) {
+export const MarkdownBlock = memo(function MarkdownBlock({ source, linksEnabled = true }: { source: string; linksEnabled?: boolean }) {
   const colors = useCodexColors();
   const blocks = useMemo(() => parseMarkdown(source), [source]);
-  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: metrics.space.md }}>{blockContent(blocks, colors)}</View>;
+  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: metrics.space.md }}>{blockContent(blocks, colors, linksEnabled)}</View>;
 });

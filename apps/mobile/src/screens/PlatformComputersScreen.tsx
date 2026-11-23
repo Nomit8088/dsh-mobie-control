@@ -7,7 +7,7 @@ import { useNotificationSettings } from "../native/notification-settings.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { emptyPlatformBackground, type PlatformBackgroundHost, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
-import { COMPUTER_NAME_LIMIT, computerIcons, computerPresentation, emptyComputers, noComputersSubscription,
+import { COMPUTER_NAME_LIMIT, computerIcons, computerPresence, computerPresentation, emptyComputers, noComputersSubscription,
   type ComputerIconKey, type PlatformComputersSnapshot } from "../store/platform-computers.ts";
 import { DEFAULT_PLATFORM_HOST_REMINDER_KINDS, resolvePlatformHostReminders, type PlatformHostPreferencePatch,
   type PlatformReminderKind } from "../store/platform-host-preferences.ts";
@@ -65,9 +65,12 @@ function connectionLabel(row: PlatformInstance, state: PlatformComputersSnapshot
   if (denied) return "电脑授权受限";
   const permission = instanceAvailability(row, accountId);
   if (!permission.connect) return permission.reason;
-  if (active?.accountId === accountId && active.hostId === row.hostId && phase === "ready") return "当前连接";
+  if (active?.accountId === accountId && active.hostId === row.hostId) return "当前连接";
+  const presence = computerPresence(state, row.hostId);
+  if (presence === "offline") return "电脑离线";
+  if (presence === "online") return "电脑在线 · 手机未连接";
   if (phase !== "ready") return phase ? overlayLabels[phase] : "托管网络服务不可用";
-  return state.failure ? "未连接 · 平台状态待核实" : `未连接 · ${permission.reason}`;
+  return "未连接 · 电脑状态未知";
 }
 
 export function PlatformComputersScreen() {
@@ -93,8 +96,7 @@ export function PlatformComputersScreen() {
         const host = sameRegistration ? runtime.hosts.get(row.hostId) : undefined;
         const backgroundStatus = host?.preferences.backgroundEnabled && host.status !== "notAuthorized" && !instances.denied.has(row.hostId)
           ? backgroundConnectionLabel(host, runtime.service, phase) : undefined;
-        const foregroundConnected = active?.accountId === session.accountId && active.hostId === row.hostId && phase === "ready";
-        const status = backgroundStatus && foregroundConnected ? `${foregroundStatus}\n${backgroundStatus}` : backgroundStatus ?? foregroundStatus;
+        const status = backgroundStatus ? `${foregroundStatus}\n${backgroundStatus}` : foregroundStatus;
         return <ManagementRow key={row.hostId} label={title} subtitle={`${row.osVersion} · ${status}`}
           leading={<ManagementTile><ComputerIcon iconKey={iconKey} /></ManagementTile>}
           onPress={() => navigate({ name: "computer_detail", hostId: row.hostId })} />;

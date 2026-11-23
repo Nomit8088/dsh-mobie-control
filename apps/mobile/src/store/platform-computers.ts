@@ -1,8 +1,8 @@
-import { utf8, type PlatformInstance } from "@dsh-mobile/protocol";
+import { PLATFORM_INSTANCE_PRESENCE_MS, utf8, type PlatformInstance, type PlatformInstancePresence } from "@dsh-mobile/protocol";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { PlatformAccountClient, PlatformAccountFailure } from "../agent/platform-account.ts";
-import type { PlatformFailureDiagnostics } from "../contracts/platform-diagnostics.ts";
+import { platformMonotonicNow, type PlatformFailureDiagnostics } from "../contracts/platform-diagnostics.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 
@@ -66,8 +66,17 @@ export interface ComputerAccessCheck {
   readonly failure: PlatformFailureDiagnostics | null;
 }
 
+interface ComputerPresenceSample {
+  readonly state: PlatformInstancePresence["state"];
+  readonly observedAt: number;
+  readonly expiresAt: number;
+  readonly wallObservedAt: number;
+  readonly wallExpiresAt: number;
+}
+
 export interface PlatformComputersSnapshot {
   readonly rows: readonly PlatformInstance[] | null;
+  readonly presence: ReadonlyMap<string, ComputerPresenceSample>;
   readonly checkedAt: number | null;
   readonly failure: PlatformAccountFailure | null;
   readonly refreshing: boolean;
@@ -76,8 +85,18 @@ export interface PlatformComputersSnapshot {
 }
 
 const empty: PlatformComputersSnapshot = {
-  rows: null, checkedAt: null, failure: null, refreshing: false, denied: new Map(), preferences: new Map(),
+  rows: null, presence: new Map(), checkedAt: null, failure: null, refreshing: false, denied: new Map(), preferences: new Map(),
 };
+
+function presenceRemaining(sample: ComputerPresenceSample, now: number, wallNow: number): number {
+  if (now < sample.observedAt || wallNow < sample.wallObservedAt) return 0;
+  return Math.min(sample.expiresAt - now, sample.wallExpiresAt - wallNow);
+}
+
+export function computerPresence(state: PlatformComputersSnapshot, hostId: string, now = platformMonotonicNow()) {
+  const sample = state.presence.get(hostId);
+  return !state.denied.has(hostId) && sample && presenceRemaining(sample, now, Date.now()) > 0 ? sample.state : "unknown";
+}
 
 export function computerPresentation(state: PlatformComputersSnapshot, hostId: string, fallback?: string | null) {
   const originalName = state.rows?.find(row => row.hostId === hostId)?.displayName || fallback || hostId;
@@ -86,7 +105,7 @@ export function computerPresentation(state: PlatformComputersSnapshot, hostId: s
 }
 
 interface Options {
-  account: Pick<PlatformAccountClient, "getAuthorizedSession" | "listInstances">;
+  account: Pick<PlatformAccountClient, "getAuthorizedSession" | "listComputerDirectory">;
   storage: KeyValueStore;
   onListVerified: (allowedHostIds: readonly string[]) => void;
 }
@@ -100,6 +119,8 @@ export class PlatformComputers {
   private registration: { registrationId: string; epoch: number } | null = null;
   private request: { controller: AbortController; done: Promise<void> } | null = null;
   private retry: ReturnType<typeof setTimeout> | undefined;
+  private presenceExpiry: ReturnType<typeof setTimeout> | undefined;
+  private presenceSupported = false;
   private readonly queues = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
 
@@ -120,6 +141,7 @@ export class PlatformComputers {
     this.cancelRefresh();
     this.owner = session;
     this.registration = null;
+    this.presenceSupported = false;
     this.publish(empty);
     if (this.foreground && session) void this.refresh();
   }
@@ -129,6 +151,7 @@ export class PlatformComputers {
     this.foreground = foreground;
     if (foreground) {
       this.syncSession();
+      this.expirePresence();
       void this.refresh();
     } else if (!this.backgroundRetention) {
       this.cancelRefresh();
@@ -229,6 +252,22 @@ export class PlatformComputers {
     this.request?.controller.abort();
     this.request = null;
     clearTimeout(this.retry);
+    clearTimeout(this.presenceExpiry);
+  }
+
+  private expirePresence(): void {
+    clearTimeout(this.presenceExpiry);
+    const now = platformMonotonicNow(), wallNow = Date.now();
+    const presence = new Map<string, ComputerPresenceSample>();
+    let nextExpiry = Infinity;
+    for (const [hostId, sample] of this.state.presence) {
+      const remaining = presenceRemaining(sample, now, wallNow);
+      if (remaining <= 0) continue;
+      presence.set(hostId, sample);
+      nextExpiry = Math.min(nextExpiry, remaining);
+    }
+    if (Number.isFinite(nextExpiry)) this.presenceExpiry = setTimeout(() => this.expirePresence(), Math.ceil(nextExpiry));
+    if (presence.size !== this.state.presence.size) this.publish({ ...this.state, presence });
   }
 
   private loadList(attempt: number): Promise<void> {
@@ -240,23 +279,40 @@ export class PlatformComputers {
     const { signal } = controller;
     const done = Promise.resolve().then(async () => {
       if (signal.aborted) return;
-      const result = await this.options.account.listInstances({ signal })
+      // Measure from before the request so transit and proof setup never extend Gateway freshness.
+      const observedAt = platformMonotonicNow(), wallObservedAt = Date.now();
+      const result = await this.options.account.listComputerDirectory({ signal })
         .catch(() => ({ ok: false, error: "network", recoverable: true } as const));
       if (signal.aborted || !this.current(owner)) return;
       this.request = null;
+      const presence = new Map<string, ComputerPresenceSample>();
       if (result.ok) {
-        const ids = new Set(result.value.map(row => row.hostId));
+        const { rows, presence: observations } = result.value;
+        this.presenceSupported = observations !== null;
+        const ids = new Set(rows.map(row => row.hostId));
         const denied = new Map([...this.state.denied].filter(([hostId]) => ids.has(hostId)));
-        this.publish({ ...this.state, rows: result.value, checkedAt: Date.now(), failure: null, refreshing: false, denied });
-        this.options.onListVerified(result.value.filter(row => allowsCachedHost(row, owner.accountId)).map(row => row.hostId));
+        const now = platformMonotonicNow(), wallNow = Date.now();
+        for (const { hostId, state, validForMs } of observations ?? []) {
+          const sample = { state, observedAt, expiresAt: observedAt + validForMs,
+            wallObservedAt, wallExpiresAt: wallObservedAt + validForMs };
+          if (presenceRemaining(sample, now, wallNow) > 0) presence.set(hostId, sample);
+        }
+        this.publish({ ...this.state, rows, presence, checkedAt: wallNow, failure: null, refreshing: false, denied });
+        if (!this.current(owner)) return;
+        this.options.onListVerified(rows.filter(row => allowsCachedHost(row, owner.accountId)).map(row => row.hostId));
         this.loadPreferences([...ids]);
       } else {
-        this.publish({ ...this.state, failure: result, refreshing: false });
+        this.publish({ ...this.state, presence, failure: result, refreshing: false });
       }
+      if (!this.current(owner) || (!this.foreground && !this.backgroundRetention)) return;
+      this.expirePresence();
+      if (this.request) return;
       const delay = retryDelays[attempt];
-      const retry = result.ok ? result.value.some(row => row.pendingModeOperationId !== null) : result.recoverable;
+      const retry = result.ok ? result.value.rows.some(row => row.pendingModeOperationId !== null) : result.recoverable;
       if (delay !== undefined && retry) this.retry = setTimeout(() => void this.loadList(attempt + 1), delay);
-      else if (this.backgroundRetention) this.retry = setTimeout(() => void this.loadList(0), 30_000);
+      else if (this.backgroundRetention || (this.presenceSupported && (result.ok || retry))) {
+        this.retry = setTimeout(() => void this.loadList(0), PLATFORM_INSTANCE_PRESENCE_MS / 2);
+      }
     });
     this.request = { controller, done };
     this.publish({ ...this.state, refreshing: true });
