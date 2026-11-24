@@ -56,7 +56,6 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const showToast = useAppStore((storeState) => storeState.showToast);
   const mounted = useRef(false);
   const latest = useRef(EMPTY_DRAFT);
   const action = useRef(false);
@@ -236,7 +235,6 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     });
     if (!mounted.current) return;
     if (outcome === "opened") {
-      showToast("已创建会话并发送首条消息", "success");
       onClose();
     } else setNotice("电脑已接收首条消息。可以返回并刷新会话列表。");
   }, "未能完成发送。请检查连接或附件后重试。");

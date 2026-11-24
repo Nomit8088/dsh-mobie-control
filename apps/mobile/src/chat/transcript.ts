@@ -1,7 +1,112 @@
-import type { PendingItem, SessionPage } from "@dsh-mobile/protocol";
+import type { PendingItem, RawSessionEvent, SessionPage } from "@dsh-mobile/protocol";
+import { asRecord, asTime, extractTurnCoordinates, isHumanUserMessage, parseSurfaceOp } from "./parse.ts";
 import type { ChatRowModel } from "./reducer.ts";
 
-export type TranscriptRow = ChatRowModel | { kind: "date"; key: string; label: string };
+export interface TurnForkPoint {
+  atSeq: number;
+  turn?: number;
+  time: number;
+}
+
+export type TranscriptRow =
+  | Exclude<ChatRowModel, { kind: "item" }>
+  | (Extract<ChatRowModel, { kind: "item" }> & { forkPoint?: TurnForkPoint })
+  | { kind: "date"; key: string; label: string };
+
+type ForkEvidence =
+  | { kind: "reset" }
+  | { kind: "start"; turn: number | undefined }
+  | { kind: "reply"; turn: number | undefined; seq: number }
+  | { kind: "end"; turn: number | undefined; seq: number; time: number }
+  | { kind: "activity" };
+
+/** Keep the small set of boundary facts needed across live events and older pages. */
+export class TurnForkHistory {
+  private evidence: ForkEvidence[] = [];
+  private firstSeq: number | undefined;
+  private lastSeq: number | undefined;
+
+  append(event: RawSessionEvent): void {
+    this.firstSeq ??= event.seq;
+    if (this.lastSeq !== undefined && event.seq !== this.lastSeq + 1) this.evidence.push({ kind: "reset" });
+    this.lastSeq = event.seq;
+    switch (event.type) {
+      case "turn/start":
+        this.evidence.push({ kind: "start", turn: extractTurnCoordinates(event.data).turn });
+        break;
+      case "turn/end":
+        if (asRecord(asRecord(event.data)?.reason)?.kind === "forked") {
+          this.evidence.push({ kind: "reset" });
+        } else {
+          this.evidence.push({ kind: "end", turn: extractTurnCoordinates(event.data).turn, seq: event.seq, time: asTime(event.time) ?? 0 });
+        }
+        break;
+      case "assistant/message":
+        if (parseSurfaceOp(event.surfaceOp).kind === "replace") break;
+        this.evidence.push({ kind: "reply", turn: extractTurnCoordinates(event.data).turn, seq: event.seq });
+        break;
+      case "session/end-seed":
+        this.evidence.push({ kind: "reset" });
+        break;
+      case "user/message":
+        if (parseSurfaceOp(event.surfaceOp).kind === "replace" || !isHumanUserMessage(event.data)) break;
+        this.evidence.push({ kind: "activity" });
+        break;
+      case "tool/call":
+      case "tool/result":
+      case "assistant/attempt":
+      case "llm/retry":
+        this.evidence.push({ kind: "activity" });
+        break;
+    }
+  }
+
+  prepend(older: TurnForkHistory): void {
+    if (older.lastSeq === undefined) return;
+    const hasGap = this.firstSeq !== undefined && older.lastSeq + 1 !== this.firstSeq;
+    this.evidence = older.evidence.concat(hasGap ? [{ kind: "reset" }] : [], this.evidence);
+    this.firstSeq = older.firstSeq;
+    this.lastSeq ??= older.lastSeq;
+  }
+
+  points(): ReadonlyMap<number, TurnForkPoint> {
+    const points = new Map<number, TurnForkPoint>();
+    let start: Extract<ForkEvidence, { kind: "start" }> | undefined;
+    let reply: Extract<ForkEvidence, { kind: "reply" }> | undefined;
+    for (const evidence of this.evidence) {
+      switch (evidence.kind) {
+        case "start":
+          start = evidence;
+          reply = undefined;
+          break;
+        case "reply":
+          reply = evidence;
+          break;
+        case "activity":
+          reply = undefined;
+          break;
+        case "end": {
+          const turn = evidence.turn ?? start?.turn ?? reply?.turn;
+          // A partial page can prove ownership with matching coordinates.
+          // Coordinate-less records need both durable turn boundaries and a contiguous window.
+          const knownTurn = start !== undefined || (evidence.turn !== undefined && reply?.turn === evidence.turn);
+          if (reply && knownTurn && (reply.turn === undefined || reply.turn === turn) &&
+            (start?.turn === undefined || start.turn === turn)) {
+            points.set(reply.seq, { atSeq: evidence.seq, time: evidence.time, ...(turn === undefined ? {} : { turn }) });
+          }
+          start = undefined;
+          reply = undefined;
+          break;
+        }
+        case "reset":
+          start = undefined;
+          reply = undefined;
+          break;
+      }
+    }
+    return points;
+  }
+}
 
 export function messageDate(time: number): Date | undefined {
   const date = new Date(time);
@@ -9,7 +114,7 @@ export function messageDate(time: number): Date | undefined {
 }
 
 /** Render local-day boundaries oldest first, then return rows for the inverted list. */
-export function transcriptRows(rows: readonly ChatRowModel[]): TranscriptRow[] {
+export function transcriptRows(rows: readonly ChatRowModel[], turnForkPoints?: ReadonlyMap<number, TurnForkPoint>): TranscriptRow[] {
   const timeline: TranscriptRow[] = [];
   let previousDay: string | undefined;
   for (const row of [...rows].reverse()) {
@@ -21,6 +126,13 @@ export function transcriptRows(rows: readonly ChatRowModel[]): TranscriptRow[] {
           timeline.push({ kind: "date", key: `date:${row.key}`, label: day });
           previousDay = day;
         }
+      }
+    }
+    if (row.kind === "item" && row.item.kind === "assistant") {
+      const forkPoint = turnForkPoints?.get(row.item.seq);
+      if (forkPoint !== undefined) {
+        timeline.push({ ...row, forkPoint });
+        continue;
       }
     }
     timeline.push(row);

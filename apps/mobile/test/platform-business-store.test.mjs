@@ -690,7 +690,31 @@ test("shared owner uses revision and a canonical original operation ID for shari
   for (const { args } of writes) assert.match(args.operationId, operationId);
   assert.equal(new Set(writes.map(({ args }) => args.operationId)).size, writes.length);
   assert.deepEqual(writes[0].args, { sessionId: "S", sharedWith: [recipient], expectedRevision: 2, operationId: writes[0].args.operationId });
-  assert.equal(writes[3].args.sessionId, "S");
+  assert.deepEqual(writes[3].args, { sessionId: "S", operationId: writes[3].args.operationId });
+});
+
+test("a historical fork sends the exact inclusive seq and requires the chat selection", async (t) => {
+  const writes = [];
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/fork"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "other" }] });
+      case "session/history": return ok(HISTORY);
+      case "session/fork": writes.push(args); return ok({ sessionId: "F" });
+    }
+  } });
+  await store.openHistory("S");
+  await assert.rejects(store.forkSession("other", "chat", 7), { code: "resource/not-found" });
+  for (const invalid of [-1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(store.forkSession("S", "chat", invalid), { code: "protocol/bad-frame" });
+  }
+  assert.equal(await store.forkSession("S", "chat", 7), "F");
+  assert.equal(await store.forkSession("S", "chat", 0), "F");
+  assert.equal(writes.length, 2);
+  for (const [index, atSeq] of [7, 0].entries()) {
+    assert.match(writes[index].operationId, operationId);
+    assert.deepEqual(writes[index], { sessionId: "S", atSeq, operationId: writes[index].operationId });
+  }
 });
 
 test("recipient revoke gates live and replay notifications, pending, and late file results, while other sessions stay active", async (t) => {

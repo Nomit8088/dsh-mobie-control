@@ -156,6 +156,8 @@ export interface ChatViewState {
   cursor: number;
   /** Most recent durable turn boundary observed in the loaded transcript. */
   turnBoundary?: { seq: number; running: boolean; reason?: unknown };
+  /** Verified durable fork boundary, keyed by the closing assistant event seq. */
+  turnForkPoints?: ReadonlyMap<number, import("../chat/transcript.ts").TurnForkPoint>;
   hasMore: boolean;
   loadingHistory: boolean;
   streaming?: StreamingRow;

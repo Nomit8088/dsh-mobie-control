@@ -556,6 +556,7 @@ export class PlatformBusinessStore {
   private listeners = new Set<() => void>();
   private listGeneration = 0;
   private historyGeneration = 0;
+  private goalReadGeneration = 0;
   private currentFile: AbortController | null = null;
   private resourceAbort: AbortController | null = null;
   private readonly connectionNotifications = new WeakMap<PlatformConnection, ConnectionNotifications>();
@@ -2049,13 +2050,16 @@ export class PlatformBusinessStore {
     return this.active === active && this.state.sessionId === id ? "opened" : "sent";
   }
 
-  async forkSession(sessionId: string, source: "chat" | "list" = "chat"): Promise<string> {
+  async forkSession(sessionId: string, source: "chat" | "list" = "chat", atSeq?: number): Promise<string> {
     const active = this.requireSessionRead();
     if (!this.state.canFork) throw denied();
     const guard = this.selection(active, sessionId, source === "chat");
+    if (atSeq !== undefined && (!Number.isSafeInteger(atSeq) || atSeq < 0)) throw badFrame();
     const operationId = await this.operationId();
     guard.check();
-    const result = await guard.settle(active.rpc.request("session/fork", { sessionId, operationId }, guard.request), true);
+    const result = await guard.settle(active.rpc.request("session/fork", {
+      sessionId, operationId, ...(atSeq === undefined ? {} : { atSeq }),
+    }, guard.request), true);
     guard.check();
     if (typeof result?.sessionId !== "string" || result.sessionId === "" || result.sessionId === sessionId) throw badFrame();
     return result.sessionId;
@@ -2373,14 +2377,15 @@ export class PlatformBusinessStore {
     const { sessionId } = this.state;
     if (sessionId === null || !this.state.caps.includes("session/goal/get")) throw denied();
     const guard = this.selection(active, sessionId);
+    const generation = ++this.goalReadGeneration;
     const result = await guard.settle(active.rpc.request("session/goal/get", { sessionId }, guard.request), true);
     guard.check();
     const goal = parseGoal(result);
-    this.publish({ ...this.state, goal });
+    if (generation === this.goalReadGeneration) this.publish({ ...this.state, goal });
     return goal;
   }
 
-  async updateGoal(action: SessionGoalAction): Promise<SessionGoalValue> {
+  async updateGoal(action: SessionGoalAction, expected?: { id: string; revision: number }): Promise<SessionGoalValue> {
     const active = this.requireSessionRead();
     const { sessionId, goal } = this.state;
     if (sessionId === null || goal?.goal == null || !this.state.caps.includes("session/goal/update")) throw denied();
@@ -2388,12 +2393,14 @@ export class PlatformBusinessStore {
     const operationId = await this.operationId();
     guard.check();
     const current = this.state.goal?.goal;
-    if (current == null || current.id !== goal.goal.id || current.revision !== goal.goal.revision) throw new PlatformBusinessRpcError("revision/conflict");
+    const reference = expected ?? goal.goal;
+    if (current == null || current.id !== reference.id || current.revision !== reference.revision) throw new PlatformBusinessRpcError("goal/stale-revision");
     const result = await guard.settle(active.rpc.request("session/goal/update", {
       sessionId, ref: { id: current.id, revision: current.revision }, action, operationId,
     }, guard.request), true);
     guard.check();
     const next = parseGoal(result);
+    this.goalReadGeneration += 1;
     this.publish({ ...this.state, goal: next });
     return next;
   }

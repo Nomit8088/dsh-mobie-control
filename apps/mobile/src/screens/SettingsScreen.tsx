@@ -180,7 +180,8 @@ export function SettingsNotificationsScreen() {
 
 export function SettingsAppearanceScreen() {
   const back = useAppStore((state) => state.back);
-  const { settings, setMode, setFontScale, setSimplifiedShadows } = useTheme();
+  const { settings, setMode, setFontScale, setSimplifiedShadows,
+    setShowSessionGoal, setShowSessionSendQueue, setShowSessionActivities } = useTheme();
   return (
     <ManagementPage title="外观与显示" onBack={back}>
       <ManagementGroup title="主题">
@@ -188,12 +189,31 @@ export function SettingsAppearanceScreen() {
       </ManagementGroup>
       <ManagementGroup title="显示">
         <AppearanceChoices<FontScaleName> label="字号大小" options={FONT_OPTIONS} value={settings.fontScale} onChange={setFontScale} />
-        <ManagementRow label="减少动画" subtitle="关闭头像呼吸与进度动画" value={(
-          <NeuSwitch value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows}
-            accessibilityLabel="减少动画" accessibilityHint="关闭头像呼吸与进度动画" />
-        )} />
+        <AppearanceSwitch label="减少动画" subtitle="关闭头像呼吸与进度动画"
+          value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows} />
+      </ManagementGroup>
+      <ManagementGroup title="会话页面" hint="开关即时应用到所有会话。">
+        <AppearanceSwitch label="计划" subtitle="在会话顶部显示计划和操作"
+          value={settings.showSessionGoal} onValueChange={setShowSessionGoal} />
+        <AppearanceSwitch label="发送队列" subtitle="在输入框上方显示待发送消息"
+          value={settings.showSessionSendQueue} onValueChange={setShowSessionSendQueue} />
+        <AppearanceSwitch label="子代理与后台任务" subtitle="运行状态、记录与输出"
+          value={settings.showSessionActivities} onValueChange={setShowSessionActivities} />
       </ManagementGroup>
     </ManagementPage>
+  );
+}
+
+function AppearanceSwitch({ label, subtitle, value, onValueChange }: {
+  label: string;
+  subtitle: string;
+  value: boolean;
+  onValueChange: (value: boolean) => void;
+}) {
+  return (
+    <ManagementRow label={label} subtitle={subtitle} value={(
+      <NeuSwitch value={value} onValueChange={onValueChange} accessibilityLabel={label} accessibilityHint={subtitle} />
+    )} />
   );
 }
 

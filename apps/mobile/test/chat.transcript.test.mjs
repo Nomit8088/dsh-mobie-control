@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { buildChatRows, createChatReducer } from "../src/chat/reducer.ts";
 import { transcriptRows } from "../src/chat/transcript.ts";
 
 const message = (key, kind, time) => ({ kind: "item", key, item: { kind, time, text: key } });
@@ -23,4 +24,60 @@ test("a missing timestamp preserves the message without inserting a day", () => 
   const invalid = message("unknown-time", "assistant", 0);
   const previous = message("dated", "user", at(20, 18, 31));
   assert.deepEqual(transcriptRows([invalid, previous]), [invalid, previous, dateRow("dated", 20)]);
+});
+
+const event = (seq, type, data = {}, surfaceOp) => ({ seq, type, time: at(21, 0, seq), data, surfaceOp });
+const assistant = (seq, turn, value = `Reply ${seq}`) => event(seq, "assistant/message", {
+  turn, message: { role: "assistant", content: [{ type: "text", text: value }] },
+}, "append");
+const end = (seq, turn) => event(seq, "turn/end", { turn, reason: { kind: "completed" } });
+const page = (events, hasMore = false) => ({ records: events.map(event => ({ type: "event", event })), hasMore });
+const snapshot = (reducer, events) => reducer.applySnapshot({ ...page(events, true), cursor: events.at(-1).seq, projections: {} }, "session");
+const points = (reducer) => {
+  const state = reducer.getState();
+  return transcriptRows(buildChatRows(state, []), state.turnForkPoints).flatMap(row =>
+    row.kind === "item" && row.forkPoint ? [[row.item.seq, row.forkPoint]] : []);
+};
+
+test("only the closing assistant reply gets a fork point after the durable inclusive turn end", () => {
+  const reducer = createChatReducer("session");
+  snapshot(reducer, [event(1, "turn/start", { turn: 1 }), assistant(2, 1), event(3, "tool/call"),
+    event(4, "tool/result"), assistant(5, 1), event(6, "step/end", { turn: 1, step: 2 })]);
+  assert.deepEqual(points(reducer), []);
+  reducer.applyEvent(end(7, 1));
+  reducer.applyEvent(event(8, "turn/start", { turn: 2 }));
+  reducer.applyEvent(assistant(9, 2));
+  assert.deepEqual(points(reducer), [[5, { atSeq: 7, turn: 1, time: at(21, 0, 7) }]]);
+  reducer.applyEvent(end(10, 2));
+  assert.deepEqual(points(reducer), [
+    [9, { atSeq: 10, turn: 2, time: at(21, 0, 10) }],
+    [5, { atSeq: 7, turn: 1, time: at(21, 0, 7) }],
+  ]);
+});
+
+test("older coordinate-less history needs both durable boundaries and a contiguous page seam", () => {
+  const reducer = createChatReducer("session");
+  snapshot(reducer, [assistant(4), end(5)]);
+  assert.deepEqual(points(reducer), []);
+  reducer.prependHistory(page([event(2, "turn/start"), event(3, "step/start")]));
+  assert.deepEqual(points(reducer), [[4, { atSeq: 5, time: at(21, 0, 5) }]]);
+
+  snapshot(reducer, [assistant(4), end(5)]);
+  reducer.prependHistory(page([event(2, "turn/start")]));
+  assert.deepEqual(points(reducer), []);
+});
+
+test("partial history can prove a reply by matching turn coordinates and excludes ambiguous ends", () => {
+  const reducer = createChatReducer("session");
+  snapshot(reducer, [assistant(4, 1), end(5, 1)]);
+  assert.deepEqual(points(reducer), [[4, { atSeq: 5, turn: 1, time: at(21, 0, 5) }]]);
+  snapshot(reducer, [assistant(4, 1), end(5, 2)]);
+  assert.deepEqual(points(reducer), []);
+  snapshot(reducer, [assistant(4, 1), end(6, 1)]);
+  assert.deepEqual(points(reducer), []);
+  snapshot(reducer, [assistant(4, 1), event(5, "tool/call"), end(6, 1)]);
+  assert.deepEqual(points(reducer), []);
+  snapshot(reducer, [assistant(4, 1), event(5, "session/end-seed"),
+    event(6, "turn/end", { turn: 1, reason: { kind: "forked" } })]);
+  assert.deepEqual(points(reducer), []);
 });

@@ -528,7 +528,6 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       } catch {
         return "会话已分叉，列表或历史暂时无法读取";
       }
-      return "会话已分叉";
     }, "未能确认分叉结果，请刷新会话后核对");
   }
 

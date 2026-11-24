@@ -29,7 +29,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttachments, onCommands, modelControl, permissionControl, onVoice,
   inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
-  placeholder, disabled, canSend, sending, bottomInset, accessory, expanded = false }: {
+  placeholder, disabled, canSend, sending, bottomInset, accessory, dock, expanded = false }: {
   value: string;
   onChange: (next: string) => void;
   onSend: () => void;
@@ -51,6 +51,7 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   sending: boolean;
   bottomInset: number;
   accessory?: ReactNode;
+  dock?: ReactNode;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -103,26 +104,29 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   return <View style={{ backgroundColor: colors.bg, paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.xs,
     paddingBottom: bottomInset, gap: metrics.space.xs, ...(expanded && { flex: 1 }) }}>
     {accessory}
-    <View style={{ minHeight: 56, borderRadius: stacked ? metrics.radius.sheet : metrics.radius.capsule,
-      borderWidth: 1, borderColor: colors.capsuleBorder, backgroundColor: colors.capsule, paddingHorizontal: metrics.space.sm,
-      paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }), ...(stacked ? {} : { flexDirection: "row", alignItems: "center" }) }}>
-      {stacked ? <>
-        {input}
-        {separateModel && model}
-        <View style={{ flexDirection: "row", alignItems: "center" }}>
-          {attachment}
-          {onCommands && <ComposerIconButton label="命令与技能" onPress={onCommands}>
-            <SlashIcon color={colors.text} />
-          </ComposerIconButton>}
-          {permission}
-          {separateModel || !model ? <View style={{ flex: 1 }} /> : model}
-          {voice}
-          {send}
-          {onSendOptions && <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>
-            <ChevronDownIcon color={colors.textSecondary} />
-          </ComposerIconButton>}
-        </View>
-      </> : <>{attachment}{input}{voice}{send}</>}
+    <View style={expanded ? { flex: 1 } : undefined}>
+      {dock}
+      <View style={{ minHeight: 56, borderRadius: stacked ? metrics.radius.sheet : metrics.radius.capsule,
+        borderWidth: 1, borderColor: colors.capsuleBorder, backgroundColor: colors.capsule, paddingHorizontal: metrics.space.sm,
+        paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }), ...(stacked ? {} : { flexDirection: "row", alignItems: "center" }) }}>
+        {stacked ? <>
+          {input}
+          {separateModel && model}
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            {attachment}
+            {onCommands && <ComposerIconButton label="命令与技能" onPress={onCommands}>
+              <SlashIcon color={colors.text} />
+            </ComposerIconButton>}
+            {permission}
+            {separateModel || !model ? <View style={{ flex: 1 }} /> : model}
+            {voice}
+            {send}
+            {onSendOptions && <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>
+              <ChevronDownIcon color={colors.textSecondary} />
+            </ComposerIconButton>}
+          </View>
+        </> : <>{attachment}{input}{voice}{send}</>}
+      </View>
     </View>
   </View>;
 }

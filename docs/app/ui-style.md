@@ -9,11 +9,11 @@
 | [登录](../../apps/mobile/src/screens/PlatformLoginScreen.tsx)与[手机接入](../../apps/mobile/src/ui/PlatformAdmission.tsx) | 复用鲸鱼标识、主题和表单样式。登录和手机接入分别展示当前操作，错误和审核状态就地更新。 |
 | [首页](../../apps/mobile/src/screens/PlatformHomeScreen.tsx) | 鲸鱼顶栏提供菜单和会话搜索。侧栏顶部从账号显示名进入账号管理，下方依次提供本机助手、电脑管理和设置。横向电脑栏用来切换实例，右侧入口打开电脑管理和任务概览。 |
 | [会话列表](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx) | 在线与缓存共用工作区选择器和会话行。`FlatList` 虚拟化展示会话，标题下方显示相对时间及可用的状态徽章。会话区标题旁按能力提供归档筛选、定时计划（含[计划详情与历史面板](../../apps/mobile/src/ui/codex/ScheduleDetailSheet.tsx)）、刷新图标和「新建」按钮。普通会话左侧的六点把手用于同工作区、同归档状态拖拽，当前行浮起，邻近行让位。开启「减少动画」时行直接移位。置顶会话按宿主顺序在前并显示图钉徽章。行尾省略号打开管理面板，分叉先确认，复制 Session ID 后给出反馈。缓存状态与同步进度显示在会话区标题旁，「全部工作区」默认只显示各组标题和缓存数量。 |
-| [会话窗口](../../apps/mobile/src/screens/PlatformChatScreen.tsx) | 顶栏显示标题、电脑、工作区和鲸鱼娘状态环，待处理文字可跳到会话卡片；顶栏下方展示可折叠[任务进度条](../../apps/mobile/src/ui/codex/SessionProgressStrip.tsx)。右上角详情与二级面板使用[弹窗卡片分组](../../apps/mobile/src/ui/codex/Sheet.tsx)并支持多级返回导航，按能力提供[权限与预设选择器](../../apps/mobile/src/ui/codex/SessionPermissionPicker.tsx)（含高风险完全权限二次确认）与[子代理/后台任务详情视图](../../apps/mobile/src/ui/codex/ActivityDetailViews.tsx)，交付物、导出预览与历史图片附件使用[全屏预览弹窗](../../apps/mobile/src/ui/codex/DeliverablePreview.tsx)。消息下方显示时间与复制/引用操作，跨日期分隔，审批与提问卡片支持原因/差异折叠与统一问答交互，工具、命令与可预览图片卡片在时间线内显示。输入区随键盘调整，返回首页时保留筛选和列表位置。 |
+| [会话窗口](../../apps/mobile/src/screens/PlatformChatScreen.tsx) | 顶栏显示标题、电脑、工作区和鲸鱼娘状态环，待处理文字可跳到会话卡片。计划与子代理和后台任务同组放在顶栏下方。非空发送队列贴在输入框上方，单条显示摘要和图标，多条可展开。消息左下角使用图标提供复制、引用及已结束回合的分叉。右上角详情及下级窗口可逐级返回，交付文件、导出和图片附件支持全屏预览。输入区随键盘调整，返回首页时保留筛选和列表位置。 |
 | [设备控制](../../apps/mobile/src/screens/DeviceControlScreen.tsx) | 总览显示能力、来源、待授权与任务入口。来源内按资源分类，列表保持紧凑并可搜索，授权、撤销和系统权限在详情处理。 |
 | [账号管理](../../apps/mobile/src/screens/PlatformAccountScreen.tsx) | 顶部展示账号摘要，分组展示账号资料和本机接入，提供平台诊断及退出登录。 |
 | [电脑管理](../../apps/mobile/src/screens/PlatformComputersScreen.tsx) | 列表展示每台电脑的图标、显示名、系统及连接或授权状态。详情分为显示、连接、通知三组。前台连接状态、后台开关与实际状态分别呈现，提醒类型和可选推送在通知组设置。显示名和图标在底部面板编辑。 |
-| [设置](../../apps/mobile/src/screens/SettingsScreen.tsx) | 「通用」含通知与后台、手机能力与授权、外观与显示，「应用」含关于与更新。通知页分别显示权限、通道、后台服务、电脑计数和独立推送状态。外观页使用分段选项与减少动画开关。 |
+| [设置](../../apps/mobile/src/screens/SettingsScreen.tsx) | 「通用」含通知与后台、手机能力与授权、外观与显示，「应用」含关于与更新。通知页分别显示权限、通道、后台服务、电脑计数和独立推送状态。外观页使用分段选项、减少动画开关和三个独立的会话面板开关。 |
 
 ## 主题与状态
 

@@ -81,6 +81,7 @@ import {
   type CompactionSummaryInfo,
   type TextBuffers,
 } from "./parse.ts";
+import { TurnForkHistory } from "./transcript.ts";
 
 /**
  * Extra per-event metadata supplied by the protocol client. The `ChatReducer`
@@ -277,6 +278,7 @@ class ChatReducerImpl implements ChatReducer {
   private assistantRevision = 0;
   /** Lowest seq covered by the loaded window; history pages must be older. */
   private minAppliedSeq: number | null = null;
+  private turnForkHistory = new TurnForkHistory();
   /** Durable settlements seen before their `end` frame (official pending map). */
   private readonly staged = new Map<number, StagedSettlement>();
   /** Recently ended attempt ids (detects duplicate/chunk-after-end violations). */
@@ -383,15 +385,18 @@ class ChatReducerImpl implements ChatReducer {
       return;
     }
     this.state = createEmptyChatState(sessionId);
+    this.turnForkHistory = new TurnForkHistory();
     this.resetTransientState();
 
     const events = collectRecords(record.records);
     let maxSeq = -1;
     for (const event of events) {
+      this.turnForkHistory.append(event);
       this.beginEvent(hasTruncationFlag(event));
       this.applyDurable(event, true);
       maxSeq = Math.max(maxSeq, event.seq as number);
     }
+    this.updateTurnForkPoints();
 
     const cursor = asNonNegativeInt(record.cursor) ?? (maxSeq >= 0 ? maxSeq : 0);
     const firstSeq = events.length > 0 ? (events[0]?.seq as number) : cursor + 1;
@@ -454,16 +459,20 @@ class ChatReducerImpl implements ChatReducer {
     }
     const events = collectRecords(record.records);
     const threshold = this.minAppliedSeq ?? this.state.cursor + 1;
+    const olderForkHistory = new TurnForkHistory();
     let floor = threshold;
     for (const event of events) {
       const seq = event.seq as number;
       // Whole-page prepend: keep only seqs older than the loaded window.
       if (seq >= threshold) continue;
+      olderForkHistory.append(event);
       this.beginEvent(hasTruncationFlag(event));
       this.applyDurable(event, true);
       floor = Math.min(floor, seq);
     }
     this.minAppliedSeq = floor;
+    this.turnForkHistory.prepend(olderForkHistory);
+    this.updateTurnForkPoints();
     this.state = {
       ...this.state,
       hasMore: asRecord(page)?.hasMore === true,
@@ -504,11 +513,18 @@ class ChatReducerImpl implements ChatReducer {
       this.markResyncRequired(CHAT_RESYNC_REASONS.seqGap);
       return;
     }
+    this.turnForkHistory.append(event);
     this.beginEvent(hasTruncationFlag(event, meta?.truncated));
     this.applyDurable(event, false);
     this.state = { ...this.state, lastSeq: seq };
+    if (type === "turn/end") this.updateTurnForkPoints();
     this.checkSettlementProgress();
     this.emit();
+  }
+
+  private updateTurnForkPoints(): void {
+    const points = this.turnForkHistory.points();
+    if (points.size > 0 || this.state.turnForkPoints !== undefined) this.state = { ...this.state, turnForkPoints: points };
   }
 
   // -------------------------------------------------------------------------

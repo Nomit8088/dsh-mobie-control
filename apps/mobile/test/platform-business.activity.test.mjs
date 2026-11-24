@@ -30,7 +30,9 @@ test("goal update sends the current revision and activity refresh replaces the r
       case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({ cursor: 1, hasMore: false, records: [userMessage(1, 100, "你好")] }) });
       case "session/unsubscribe": return ok({});
       case "session/goal/get": return ok({ goal: GOAL });
-      case "session/goal/update": return ok({ goal: { ...GOAL, revision: 2, objective: args.action.objective, phase: args.action.kind === "pause" ? "paused" : GOAL.phase } });
+      case "session/goal/update": return args.action.kind === "clear"
+        ? ok({ goal: null, cleared: { id: GOAL.id, revision: 3 } })
+        : ok({ goal: { ...GOAL, revision: 2, objective: args.action.objective } });
       case "session/activity": return ok({
         sessionId: "S", support: { subagents: true, jobs: true, jobOutput: false, jobKill: true }, truncated: false,
         subagents: [{ id: "c1", parentSessionId: "S", depth: 1, mode: "one-shot", label: "检索", activity: "running", hasChildren: false, historyAvailable: false }],
@@ -50,6 +52,11 @@ test("goal update sends the current revision and activity refresh replaces the r
   assert.equal(update?.args.ref.revision, 1);
   assert.equal(update?.args.action.objective, "补齐托管聊天");
   assert.equal(store.getSnapshot().goal?.goal?.revision, 2);
+  await assert.rejects(store.updateGoal({ kind: "clear" }, { id: GOAL.id, revision: 1 }), { code: "goal/stale-revision" });
+  assert.equal(calls.filter((call) => call.method === "session/goal/update").length, 1);
+  await store.updateGoal({ kind: "clear" }, { id: GOAL.id, revision: 2 });
+  assert.equal(calls.findLast((call) => call.method === "session/goal/update").args.ref.revision, 2);
+  assert.equal(store.getSnapshot().goal?.goal, null);
   const activity = await store.refreshActivity();
   assert.equal(activity.subagents[0]?.label, "检索");
   assert.equal(store.getSnapshot().activity?.jobs[0]?.id, "j1");

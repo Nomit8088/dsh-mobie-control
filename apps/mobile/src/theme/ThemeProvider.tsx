@@ -1,8 +1,8 @@
 /**
  * Theme + accessibility settings provider.
  *
- * Owns the user-facing appearance settings (dark mode / font size / simplified
- * shadows) and the system accessibility flags (reduce motion). Settings are
+ * Owns the user-facing appearance and session display settings and the system
+ * accessibility flag for reduced motion. Settings are
  * persisted through the injected KeyValueStore (expo-secure-store on Android)
  * under `dsh-mobile/settings/v1`; they are app-wide, never per host.
  */
@@ -29,12 +29,18 @@ export interface AppearanceSettings {
   mode: ThemeMode;
   fontScale: FontScaleName;
   simplifiedShadows: boolean;
+  showSessionGoal: boolean;
+  showSessionSendQueue: boolean;
+  showSessionActivities: boolean;
 }
 
 const DEFAULT_SETTINGS: AppearanceSettings = {
   mode: "dark",
   fontScale: "standard",
   simplifiedShadows: false,
+  showSessionGoal: true,
+  showSessionSendQueue: true,
+  showSessionActivities: true,
 };
 
 export interface ThemeContextValue {
@@ -46,6 +52,9 @@ export interface ThemeContextValue {
   setMode(mode: ThemeMode): void;
   setFontScale(fontScale: FontScaleName): void;
   setSimplifiedShadows(value: boolean): void;
+  setShowSessionGoal(value: boolean): void;
+  setShowSessionSendQueue(value: boolean): void;
+  setShowSessionActivities(value: boolean): void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -58,7 +67,7 @@ function parseSettings(raw: string | null): AppearanceSettings {
     const record = parsed as Record<string, unknown>;
     const mode = record.mode;
     const fontScale = record.fontScale;
-    const simplifiedShadows = record.simplifiedShadows;
+    const { simplifiedShadows, showSessionGoal, showSessionSendQueue, showSessionActivities } = record;
     return {
       mode: mode === "light" || mode === "dark" || mode === "system" ? mode : DEFAULT_SETTINGS.mode,
       fontScale:
@@ -66,6 +75,9 @@ function parseSettings(raw: string | null): AppearanceSettings {
           ? fontScale
           : DEFAULT_SETTINGS.fontScale,
       simplifiedShadows: typeof simplifiedShadows === "boolean" ? simplifiedShadows : DEFAULT_SETTINGS.simplifiedShadows,
+      showSessionGoal: typeof showSessionGoal === "boolean" ? showSessionGoal : DEFAULT_SETTINGS.showSessionGoal,
+      showSessionSendQueue: typeof showSessionSendQueue === "boolean" ? showSessionSendQueue : DEFAULT_SETTINGS.showSessionSendQueue,
+      showSessionActivities: typeof showSessionActivities === "boolean" ? showSessionActivities : DEFAULT_SETTINGS.showSessionActivities,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -82,7 +94,9 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   const [settings, setSettings] = useState<AppearanceSettings>(DEFAULT_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [systemReduceMotion, setSystemReduceMotion] = useState(false);
-  const loadedRef = useRef(false);
+  const currentSettings = useRef<AppearanceSettings>(DEFAULT_SETTINGS);
+  const loadedStore = useRef<KeyValueStore | null>(null);
+  const pendingWrite = useRef(Promise.resolve());
 
   useEffect(() => {
     let cancelled = false;
@@ -90,13 +104,15 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       .get(SETTINGS_STORAGE_KEY)
       .then((raw) => {
         if (cancelled) return;
-        setSettings(parseSettings(raw));
-        loadedRef.current = true;
+        const next = parseSettings(raw);
+        currentSettings.current = next;
+        setSettings(next);
+        loadedStore.current = settingsStore;
         setSettingsLoaded(true);
       })
       .catch(() => {
         if (cancelled) return;
-        loadedRef.current = true;
+        loadedStore.current = settingsStore;
         setSettingsLoaded(true);
       });
     return () => {
@@ -130,23 +146,18 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
     }
   }, [settingsLoaded, settings.mode]);
 
-  const persist = useCallback(
-    (next: AppearanceSettings) => {
-      // Fire-and-forget: a settings write failure must never block the UI.
-      void settingsStore.set(SETTINGS_STORAGE_KEY, JSON.stringify(next)).catch(() => undefined);
-    },
-    [settingsStore],
-  );
-
   const update = useCallback(
     (patch: Partial<AppearanceSettings>) => {
-      setSettings((current) => {
-        const next = { ...current, ...patch };
-        persist(next);
-        return next;
-      });
+      if (loadedStore.current !== settingsStore) return;
+      const next = { ...currentSettings.current, ...patch };
+      currentSettings.current = next;
+      setSettings(next);
+      // Store complete snapshots in order so rapid changes retain every preference.
+      pendingWrite.current = pendingWrite.current
+        .then(() => settingsStore.set(SETTINGS_STORAGE_KEY, JSON.stringify(next)))
+        .catch(() => undefined);
     },
-    [persist],
+    [settingsStore],
   );
 
   const setMode = useCallback((mode: ThemeMode) => update({ mode }), [update]);
@@ -155,6 +166,10 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
     (simplifiedShadows: boolean) => update({ simplifiedShadows }),
     [update],
   );
+
+  const setShowSessionGoal = useCallback((showSessionGoal: boolean) => update({ showSessionGoal }), [update]);
+  const setShowSessionSendQueue = useCallback((showSessionSendQueue: boolean) => update({ showSessionSendQueue }), [update]);
+  const setShowSessionActivities = useCallback((showSessionActivities: boolean) => update({ showSessionActivities }), [update]);
 
   const resolvedScheme: ResolvedScheme =
     settings.mode === "light" ? "light" : settings.mode === "dark" ? "dark" : systemScheme === "dark" ? "dark" : "light";
@@ -180,8 +195,12 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       setMode,
       setFontScale,
       setSimplifiedShadows,
+      setShowSessionGoal,
+      setShowSessionSendQueue,
+      setShowSessionActivities,
     }),
-    [tokens, settings, resolvedScheme, reduceMotion, settingsLoaded, setMode, setFontScale, setSimplifiedShadows],
+    [tokens, settings, resolvedScheme, reduceMotion, settingsLoaded, setMode, setFontScale,
+      setSimplifiedShadows, setShowSessionGoal, setShowSessionSendQueue, setShowSessionActivities],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

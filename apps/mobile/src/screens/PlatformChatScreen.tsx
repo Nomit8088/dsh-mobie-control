@@ -1,15 +1,16 @@
-import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
 import { Directory } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AppState, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
+import { Alert, AppState, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import { pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
 import { buildSendContent, hasSendableContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
-import { ChatRowsCache, chatTurnActive, createChatReducer, queueStripSummary, type ChatRowModel } from "../chat/index.ts";
+import { ChatRowsCache, chatTurnActive, createChatReducer } from "../chat/index.ts";
 import { renderConversationMarkdown } from "../chat/conversation-export.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
+import type { QueuedMessageView } from "../chat/queue.ts";
 import { appendMessageQuote } from "../chat/message-quote.ts";
 import { latestTurnRunning, orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
 import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
@@ -21,6 +22,7 @@ import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
 import { platformScopeKey } from "../store/platform-scope.ts";
+import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import { SESSION_AVATAR_LABELS, sessionAvatarFromChat } from "../ui/brand/session-avatar-status.ts";
 import { JobOutputView, SubagentHistoryView } from "../ui/codex/ActivityDetailViews.tsx";
@@ -39,7 +41,9 @@ import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPi
 import { PermissionPresetIcon, SessionPermissionPicker, SessionPresetPicker } from "../ui/codex/SessionPermissionPicker.tsx";
 import { imageFilenameWithExt, isHighRiskPermissionPreset, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
+import { SessionActionIcon } from "../ui/codex/SessionActionIcon.tsx";
 import { SessionProgressStrip } from "../ui/codex/SessionProgressStrip.tsx";
+import { SessionQueueDock } from "../ui/codex/SessionQueueDock.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
@@ -53,7 +57,7 @@ const DRAFT_LIMIT = 4000;
 type Pending = PlatformBusinessState["pending"][number];
 type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
 type Draft = { text: string; attachments: DraftAttachment[]; skill?: string | undefined };
-type BasicSheet = "session" | "more" | "activity" | "job-output" | "subagent-history" | "plugins" | "queue" | "access" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
+type BasicSheet = "session" | "more" | "plan" | "activity" | "fork" | "job-output" | "subagent-history" | "plugins" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
 type Sheet = BasicSheet | "commands" | "model" | "permission" | "preset";
 type ModelView = Awaited<ReturnType<PlatformBusinessStore["loadSessionModel"]>>;
 type LoadState = { loading?: boolean; error?: string };
@@ -78,8 +82,8 @@ type ImagePreviewState = {
 };
 
 const sheetTitles: Record<BasicSheet, string> = {
-  session: "会话详情", more: "更多操作", activity: "目标与活动", "job-output": "后台任务输出", "subagent-history": "子代理记录",
-  plugins: "插件交互", queue: "发送队列", access: "访问与分叉", files: "交付文件", preview: "文件预览",
+  session: "会话详情", more: "更多操作", plan: "计划", activity: "子代理与后台任务", fork: "从此轮分叉", "job-output": "后台任务输出", "subagent-history": "子代理记录",
+  plugins: "插件交互", files: "交付文件", preview: "文件预览",
   attachments: "添加附件", tool: "工具调用", reasoning: "思考过程", "send-options": "发送选项",
 };
 
@@ -96,7 +100,9 @@ function failureLabel(error: unknown, fallback: string): string {
   switch (error instanceof PlatformBusinessRpcError ? error.code : null) {
     case "resource/not-found": return "此会话已不可用，可能已失去访问权限";
     case "permission/denied": return "当前账号不再有权执行此操作";
-    case "revision/conflict": return "共享设置已变更。请重新读取后再编辑";
+    case "revision/conflict": return "设置已变更，请刷新后重新编辑";
+    case "goal/stale-revision": return "计划已变更，请重新打开计划后再编辑";
+    case "goal/not-found": return "计划已被移除，请刷新后核对";
     case "authority/unavailable": return "平台中心或授权服务暂不可用，未能确认操作";
     case "operation/conflict": return "操作发生冲突，请刷新并核对当前状态";
     case "session/steer-unavailable": return "当前回合暂时无法介入，草稿已保留";
@@ -205,6 +211,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { settings } = useTheme();
   const insets = useScreenInsets();
   const showToast = useAppStore((storeState) => storeState.showToast);
   const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
@@ -252,12 +259,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [reasoning, setReasoning] = useState("");
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const transcriptRef = useRef<FlatList<TranscriptRow>>(null);
-  const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null);
-  const [shareDraft, setShareDraft] = useState<{ value: string; revision: number } | null>(null);
-  const [confirmFork, setConfirmFork] = useState(false);
+  const [forkPoint, setForkPoint] = useState<{ atSeq: number; turn?: number; time: number } | null>(null);
   const [forkNotice, setForkNotice] = useState("");
   const [pendingApproval, setPendingApproval] = useState<Pending | null>(null);
-  const [goalDraft, setGoalDraft] = useState("");
+  const [goalDraft, setGoalDraft] = useState<{ id: string; revision: number; text: string } | null>(null);
   const [jobDetail, setJobDetail] = useState<JobDetailState | null>(null);
   const jobDetailRef = useRef(jobDetail);
   jobDetailRef.current = jobDetail;
@@ -376,15 +381,16 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const questionCount = pendingHere.filter((item) => item.answerable && item.kind === "question").length;
   const pendingCount = approvalCount + questionCount;
   const rowsCache = useMemo(() => new ChatRowsCache(), [business, owner, sessionId]);
-  const fallbackRows = useMemo<ChatRowModel[]>(() => {
-    if (state.chat !== null || state.history === null) return [];
+  const fallbackChat = useMemo(() => {
+    if (state.chat !== null || state.history === null) return null;
     const reducer = createChatReducer(sessionId);
     const cursor = state.history.records.reduce((max, { event }) => Math.max(max, event.seq), 0);
     reducer.applySnapshot({ ...state.history, cursor, projections: {} }, sessionId);
-    return new ChatRowsCache().getRows(reducer.getState(), [], owner);
-  }, [owner, state.chat, state.history, sessionId]);
-  const rows = useMemo(() => transcriptRows(state.chat !== null ? rowsCache.getRows(state.chat, [], owner) : fallbackRows),
-    [fallbackRows, owner, rowsCache, state.chat]);
+    return reducer.getState();
+  }, [state.chat, state.history, sessionId]);
+  const chatForRows = state.chat ?? fallbackChat;
+  const rows = useMemo(() => chatForRows === null ? [] : transcriptRows(rowsCache.getRows(chatForRows, [], owner), chatForRows.turnForkPoints),
+    [chatForRows, owner, rowsCache]);
 
   const session = state.sessions?.find((row) => row.sessionId === sessionId);
   const title = session?.title?.trim() || sessionId;
@@ -419,7 +425,23 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       modelView?.catalog?.canSelectPreset === false ? "此电脑未开放 Agent 预设切换" : undefined);
   const commandUnavailable = ownerOnlyReason ?? (!state.caps.includes("command/execute") ? "此电脑仅提供命令目录" : undefined);
   const queue = state.caps.includes("session/projections") ? state.chat?.queue : undefined;
-  const queueCount = queue?.status === "ready" ? queue.items.length : 0;
+  const hasMoreActions = (!canWrite && (canListCommands || canListSkills)) ||
+    state.caps.includes("plugin/interactions/v1") || state.chat !== null;
+  const projectedGoal = state.chat?.goal;
+  const directGoal = state.goal?.goal;
+  const currentGoal = state.goal === null ? projectedGoal : directGoal;
+  const hasPlan = Boolean(currentGoal || state.chat?.todos?.length);
+  const canLoadGoal = settings.showSessionGoal && state.caps.includes("session/goal/get");
+  const showActivities = settings.showSessionActivities && state.caps.includes("session/activity");
+  const projectedGoalId = projectedGoal?.id;
+  const projectedGoalRevision = projectedGoal?.revision;
+  const projectedGoalAbsent = projectedGoal === null;
+  useEffect(() => {
+    if (canLoadGoal && owner) void business.loadGoal().catch(() => undefined);
+  }, [business, owner, sessionId, canLoadGoal, projectedGoalId, projectedGoalRevision, projectedGoalAbsent]);
+  useEffect(() => {
+    if (showActivities && owner) void business.refreshActivity().catch(() => undefined);
+  }, [business, owner, sessionId, showActivities]);
   const prompt = composerPrompt(draft.text, draft.skill);
   const canSend = canWrite && draftReady && prompt.length <= DRAFT_LIMIT &&
     (draft.skill === undefined || canListSkills) && (draft.attachments.length === 0 || allowAttachments) &&
@@ -435,8 +457,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       share: (message) => Share.share({ message }),
     }).then((outcome) => {
       if (!mounted.current) return;
-      if (outcome === "copied") showToast("已复制到剪贴板", "success");
-      else if (outcome === "failed") showToast("复制失败", "error");
+      if (outcome === "failed") showToast("复制失败", "error");
     });
   };
   const quoteMessage = (item: ChatItem) => {
@@ -448,7 +469,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       return;
     }
     changeText(next);
-    showToast("已加入引用", "info");
   };
 
   const openSheet = (next: Sheet) => {
@@ -691,16 +711,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     sheetOpenRef.current = null;
     updateSheetStack(() => []);
   };
-  const openActivitySheet = (push: boolean) => {
-    if (push) pushSheet("activity");
-    else openSheet("activity");
-    const snapshot = business.getSnapshot();
-    if (snapshot.caps.includes("session/goal/get") && snapshot.goal === null) {
-      void business.loadGoal().catch(() => undefined);
-    }
-    if (snapshot.caps.includes("session/activity") && snapshot.activity === null) {
-      void business.refreshActivity().catch(() => undefined);
-    }
+  const openActivitySheet = () => {
+    openSheet("activity");
+    run(async () => { await business.refreshActivity(); }, "暂时无法读取子代理与后台任务");
   };
   const loadJobOutput = (job: SessionJob, fromStart = false) => {
     if (!current() || !state.caps.includes("session/job/output")) return;
@@ -914,7 +927,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     speechRef.current?.cancel();
     setSending(true);
     try {
-      if (mode === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) return "当前回合已结束，草稿已保留";
+      if (mode === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) {
+        throw new PlatformBusinessRpcError("session/steer-unavailable");
+      }
       const value = latestDraft.current;
       await business.sendMessage(buildSendContent(composerPrompt(value.text, value.skill), value.attachments), mode);
       if (current() && latestDraft.current === value) {
@@ -925,7 +940,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         setDraftNotice("");
         setUploads({});
       }
-      return mode === "steer" ? "主机已接收介入消息" : "主机已接收消息";
     } finally {
       if (current()) setSending(false);
     }
@@ -989,24 +1003,104 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const voiceDisabled = busy || !draftReady || voice.availability === "unavailable" || voice.phase === "starting";
 
   const cardGroup = { padding: 0, overflow: "hidden", gap: 0 } as const;
+  const canUpdateGoal = canLoadGoal && state.caps.includes("session/goal/update") && ownerOnlyReason === undefined;
+  const planRef = currentGoal && typeof currentGoal.id === "string" && typeof currentGoal.revision === "number"
+    ? { id: currentGoal.id, revision: currentGoal.revision } : null;
+  const editingPlan = canUpdateGoal && goalDraft && planRef?.id === goalDraft.id ? goalDraft : null;
+  const updatePlan = (ref: { id: string; revision: number }, change: SessionGoalAction) => run(async () => {
+    const { goal } = await business.loadGoal();
+    if (goal?.id !== ref.id || goal.revision !== ref.revision) {
+      throw new PlatformBusinessRpcError("goal/stale-revision");
+    }
+    await business.updateGoal(change, ref);
+    setGoalDraft(null);
+    Keyboard.dismiss();
+  }, "暂时无法更新计划，请刷新后核对");
+  const confirmPlanDeletion = (ref: { id: string; revision: number }) => Alert.alert("删除计划", "确认后会移除当前会话计划。", [
+    { text: "取消", style: "cancel" },
+    { text: "删除", style: "destructive", onPress: () => updatePlan(ref, { kind: "clear" }) },
+  ]);
+  const paused = currentGoal?.phase === "paused";
+  const resumePlan = paused || currentGoal?.phase === "blocked" || directGoal?.activation === "disarmed";
+  const planStatus = paused ? "已暂停" : currentGoal?.phase === "blocked" ? "受阻" : currentGoal?.phase === "complete" ? "已完成"
+    : resumePlan ? "待继续" : currentGoal?.phase === "active" ? "进行中" : "";
+  const todoCount = state.chat?.todos?.length ?? 0;
+  const todosComplete = state.chat?.todos?.filter((item) => item.status === "completed").length ?? 0;
+  const runningActivities = state.activity === null ? null : state.activity.subagents.filter((agent) => agent.activity === "running").length +
+    state.activity.jobs.filter((job) => job.status === "running").length;
+  const showPlan = settings.showSessionGoal && (hasPlan || canLoadGoal && state.goal === null);
+  const sessionPanels = (showPlan || showActivities) && <Card style={{ ...cardGroup, marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs }}>
+    {showPlan && (editingPlan ? <View style={{ padding: metrics.space.sm, gap: metrics.space.xs }}>
+      <TextInput accessibilityLabel="编辑计划" multiline editable={!busy} value={editingPlan.text} maxLength={GOAL_MAX_OBJECTIVE_CHARS}
+        onChangeText={(value) => setGoalDraft({ ...editingPlan, text: value })} style={[input, { minHeight: 44, maxHeight: 120 }]} />
+      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: metrics.space.xs }}>
+        <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setGoalDraft(null)} />
+        <ActionButton label="保存" size="sm" variant="primary" disabled={busy || !editingPlan.text.trim()}
+          onPress={() => updatePlan(editingPlan, { kind: "edit", objective: editingPlan.text.trim() })} />
+      </View>
+    </View> : <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", paddingLeft: metrics.space.sm }}>
+      <Pressable accessibilityRole="button" accessibilityLabel={["查看计划", planStatus, currentGoal?.objective].filter(Boolean).join("，")}
+        onPress={() => openSheet("plan")} style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row",
+          alignItems: "center", gap: metrics.space.xs, opacity: pressed ? 0.65 : 1 })}>
+        <SessionActionIcon kind="goal" />
+        <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{!currentGoal && todoCount > 0 ? "待办" : "计划"}</Text>
+        <Text numberOfLines={1} style={text(fonts.tiny, { color: paused ? colors.warn : colors.textSecondary, flex: 1 })}>
+          {[planStatus, currentGoal?.objective || (todoCount > 0 ? `任务 ${todosComplete}/${todoCount}` : "")].filter(Boolean).join(" · ")}
+        </Text>
+      </Pressable>
+      {canUpdateGoal && planRef && currentGoal && <>
+        <ComposerIconButton label="编辑计划" disabled={busy}
+          onPress={() => setGoalDraft({ ...planRef, text: currentGoal.objective ?? "" })}><SessionActionIcon kind="edit" /></ComposerIconButton>
+        {currentGoal.phase !== "complete" && <ComposerIconButton label={resumePlan ? "继续计划" : "暂停计划"} disabled={busy}
+          onPress={() => updatePlan(planRef, { kind: resumePlan ? "resume" : "pause" })}>
+          <SessionActionIcon kind={resumePlan ? "resume" : "pause"} />
+        </ComposerIconButton>}
+        <ComposerIconButton label="删除计划" disabled={busy} onPress={() => confirmPlanDeletion(planRef)}><SessionActionIcon kind="delete" /></ComposerIconButton>
+      </>}
+    </View>)}
+    {showActivities && <Pressable accessibilityRole="button" onPress={openActivitySheet} style={({ pressed }) => ({
+      minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.md,
+      borderTopWidth: showPlan ? 1 : 0, borderTopColor: colors.hairline, backgroundColor: pressed ? colors.bgPill : "transparent",
+    })}>
+      <Text style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>子代理与后台任务</Text>
+      {runningActivities !== null && <Text style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>
+        {runningActivities > 0 ? `${runningActivities} 项运行中` : "暂无运行中"}
+      </Text>}
+      <ChevronRightIcon color={colors.textSecondary} />
+    </Pressable>}
+  </Card>;
+  const updateQueue = async (itemId: string, change: Parameters<PlatformBusinessStore["updateQueue"]>[1]) => {
+    if (change.kind === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) throw new PlatformBusinessRpcError("session/steer-unavailable");
+    await business.updateQueue(itemId, change);
+    if (!business.getSnapshot().following) {
+      try { await business.refreshProjections(); }
+      catch { if (current()) setNotice("操作已确认，暂时无法刷新队列"); }
+    }
+  };
+  const deleteQueued = (item: QueuedMessageView) => Alert.alert("删除待发送消息", item.text.slice(0, 200), [
+    { text: "取消", style: "cancel" },
+    { text: "删除", style: "destructive", onPress: () => run(() => updateQueue(item.id, { kind: "remove" }), "未能确认删除，请重新同步会话后核对") },
+  ]);
+  const queueDock = settings.showSessionSendQueue && queue?.status === "ready" && queue.items.length > 0 ? <SessionQueueDock
+    items={queue.items} busy={busy} canUpdate={state.caps.includes("session/queue/update")} canSteer={activeTurn && state.following}
+    onSave={(id, value, done) => run(async () => {
+      await updateQueue(id, { kind: "edit", content: [{ type: "text", text: value }] });
+      done();
+      Keyboard.dismiss();
+    }, "未能确认队列消息保存，请重新同步会话后核对")}
+    onDelete={deleteQueued} onSendNow={(id) => run(() => updateQueue(id, { kind: "steer" }), "未能确认发送，请重新同步会话后核对")} /> : null;
   let sheetBody: ReactNode = null;
   switch (sheet) {
     case "session":
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || state.caps.includes("session/goal/get") || state.caps.includes("session/activity") ||
-          queue || canReadModel || !canWrite && (canListCommands || canListSkills) ||
-          state.caps.includes("plugin/interactions/v1") || accessAvailable || state.canFork || state.chat !== null) && (
+        {(state.caps.includes("file") || canReadModel || hasMoreActions) && (
           <Card style={cardGroup}>
             {state.caps.includes("file") && <SheetRow title="交付文件" trailing={<ChevronRightIcon color={colors.textSecondary} />} onPress={() => {
               pushSheet("files");
               if (business.getSnapshot().files === null) refreshFiles();
             }} />}
-            {(state.caps.includes("session/goal/get") || state.caps.includes("session/activity")) && (
-              <SheetRow title="目标与活动" onPress={() => openActivitySheet(true)} trailing={<ChevronRightIcon color={colors.textSecondary} />} />
-            )}
-            {queue && menu("发送队列", "queue", queueStripSummary(queue, 0, { online: true, supported: true }))}
             {canReadModel && <SheetRow
               title="权限预设"
               note={permissionOptionLabel(currentPermission, permissionOptions)}
@@ -1022,8 +1116,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               trailing={<ChevronRightIcon color={colors.textSecondary} />}
             />}
             {!canWrite && canReadModel && <SheetRow title="模型与思考强度" onPress={openModel} trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
-            {(!canWrite && (canListCommands || canListSkills) || state.caps.includes("plugin/interactions/v1") ||
-              accessAvailable || state.canFork || state.chat !== null) && menu("更多操作", "more")}
+            {hasMoreActions && menu("更多操作", "more")}
           </Card>
         )}
       </>;
@@ -1032,43 +1125,23 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       sheetBody = <Card style={cardGroup}>
         {!canWrite && (canListCommands || canListSkills) && <SheetRow title="命令与技能" onPress={() => openCommands()} trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
         {state.caps.includes("plugin/interactions/v1") && menu("插件交互", "plugins")}
-        {(accessAvailable || state.canFork) && menu("访问与分叉", "access")}
         {state.chat !== null && <SheetRow title="导出会话（预览与保存）" onPress={exportConversation} trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
       </Card>;
       break;
-    case "activity": {
-      const currentGoal = state.goal?.goal ?? state.chat?.goal;
-      const goalPhase = currentGoal?.phase;
-      const goalPhaseTone = goalPhase === "blocked" ? "warn" : goalPhase === "complete" ? "success" : goalPhase === "active" ? "running" : "idle";
+    case "plan":
       sheetBody = <>
-        {state.caps.includes("session/goal/get") && <Card>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs, flex: 1 }}>
-              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>会话目标</Text>
-              {goalPhase ? <Badge label={goalPhase} tone={goalPhaseTone} /> : null}
-            </View>
-            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(async () => { await business.loadGoal(); })} />
-          </View>
-          {currentGoal ? <>
-            {currentGoal.objective ? <Text selectable style={text(fonts.small, { color: colors.text, lineHeight: Math.round(fonts.small * 1.45) })}>{currentGoal.objective}</Text> : null}
-            {currentGoal.blockedReason ? <Text style={text(fonts.tiny, { color: colors.warn })}>{currentGoal.blockedReason.message}</Text> : null}
-            {state.caps.includes("session/goal/update") && <>
-              <TextInput accessibilityLabel="会话目标" placeholder="修改目标" placeholderTextColor={colors.textTertiary}
-                editable={!busy} maxLength={DRAFT_LIMIT} value={goalDraft} onChangeText={setGoalDraft} style={input} />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-                <ActionButton label="保存目标" size="sm" variant="primary" disabled={busy || !goalDraft.trim()} onPress={() => run(async () => {
-                  await business.updateGoal({ kind: "edit", objective: goalDraft.trim() });
-                  setGoalDraft("");
-                  return "目标已更新";
-                })} />
-                <ActionButton label={goalPhase === "paused" ? "继续目标" : "暂停目标"} size="sm" disabled={busy} onPress={() => run(async () => {
-                  await business.updateGoal({ kind: goalPhase === "paused" ? "resume" : "pause" });
-                  return "目标状态已更新";
-                })} />
-              </View>
-            </>}
-          </> : <Text style={muted}>尚未读取目标，点击刷新查看</Text>}
+        {currentGoal?.objective && <Card>
+          <Text selectable style={text(fonts.body, { color: colors.text })}>{currentGoal.objective}</Text>
+          {currentGoal.blockedReason && <Text style={text(fonts.small, { color: colors.warn })}>{currentGoal.blockedReason.message}</Text>}
         </Card>}
+        <SessionProgressStrip todos={state.chat?.todos} />
+        {state.caps.includes("session/goal/get") && <ActionButton label="刷新计划" size="sm" disabled={busy}
+          onPress={() => run(async () => { await business.loadGoal(); }, "暂时无法刷新计划")} />}
+        {!hasPlan && <Text style={muted}>暂无计划</Text>}
+      </>;
+      break;
+    case "activity": {
+      sheetBody = <>
         {state.caps.includes("session/activity") && <Card>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
             <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>子代理与后台任务</Text>
@@ -1207,100 +1280,37 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         </Card>)}
       </>;
       break;
-    case "queue":
-      sheetBody = queue && <>
-        <Card>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-            <Text style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{queueStripSummary(queue, 0, { online: true, supported: true })}</Text>
-            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(() => business.refreshProjections(), "未能刷新发送队列")} />
-          </View>
-        </Card>
-        {queue.status === "ready" && queue.items.length === 0 && <Text style={muted}>发送队列为空</Text>}
-        {queue.status === "ready" && queue.items.map((item) => <Card key={item.id}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
-            <Badge label={item.target === "next-turn" ? "下一轮" : "队列"} tone="idle" />
-          </View>
-          <Text selectable style={text(fonts.small, { color: colors.text, lineHeight: Math.round(fonts.small * 1.45) })}>{item.text}</Text>
-          {state.caps.includes("session/queue/update") && (queueEdit?.id === item.id ? <>
-            <TextInput accessibilityLabel="编辑排队消息" placeholderTextColor={colors.textTertiary} editable={!busy}
-              multiline maxLength={DRAFT_LIMIT} value={queueEdit.text} onChangeText={(value) => setQueueEdit({ id: item.id, text: value })} style={input} />
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-              <ActionButton label="保存" size="sm" variant="primary" disabled={busy || !queueEdit.text.trim()} onPress={() => run(async () => {
-                await business.updateQueue(item.id, { kind: "edit", content: [{ type: "text", text: queueEdit.text }] });
-                setQueueEdit(null);
-                return "排队消息已更新";
-              })} />
-              <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setQueueEdit(null)} />
-            </View>
-          </> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-            {item.target === "next-turn" && activeTurn && (
-              <ActionButton label="提前执行" size="sm" variant="primary" disabled={busy} onPress={() => run(async () => {
-                await business.updateQueue(item.id, { kind: "steer" }); return "已请求提前执行";
-              })} />
-            )}
-            {item.textOnly === true && (
-              <ActionButton label="编辑" size="sm" disabled={busy} onPress={() => setQueueEdit({ id: item.id, text: item.text })} />
-            )}
-            <ActionButton label="移出队列" size="sm" variant="danger" disabled={busy} onPress={() => run(async () => {
-              await business.updateQueue(item.id, { kind: "remove" }); return "已移出队列";
-            })} />
-          </View>)}
-        </Card>)}
-      </>;
-      break;
-    case "access":
-      sheetBody = <>
-        {accessAvailable && <Card>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-            <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>会话访问权限</Text>
-            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(async () => { await business.getSessionAccess(); setShareDraft(null); })} />
-          </View>
-          {state.access ? <>
-            <Text style={muted}>所有者 · {state.access.ownerAccountId}</Text>
-            {state.access.canManageSharing ? <>
-              <Text style={muted}>当前共享账号 · {state.access.sharedWith.join("、") || "无"}</Text>
-              <TextInput accessibilityLabel="共享账号 ID，每行一个" placeholder="每行输入一个账号 ID"
-                placeholderTextColor={colors.textTertiary} editable={!busy} multiline maxLength={4096}
-                value={shareDraft?.value ?? state.access.sharedWith.join("\n")}
-                onChangeText={(value) => {
-                  const access = state.access;
-                  if (access) setShareDraft((previous) => ({ value, revision: previous?.revision ?? access.accessRevision }));
-                }} style={input} />
-              <ActionButton label="保存共享设置" size="sm" variant="primary" disabled={busy || shareDraft === null} onPress={() => {
-                if (!shareDraft) return;
-                run(async () => {
-                  try { await business.setSessionAccess(shareDraft.value.split(/\r?\n/).map((id) => id.trim()).filter(Boolean), shareDraft.revision); }
-                  catch (error) {
-                    if (error instanceof PlatformBusinessRpcError && error.code === "request/invalid") return "请检查账号 ID，移除重复项或会话所有者";
-                    throw error;
-                  }
-                  setShareDraft(null);
-                  return "共享设置已生效";
-                }, "未能确认共享设置。请刷新并核对当前访问设置");
-              }} />
-            </> : <Text style={muted}>共享设置为只读</Text>}
-          </> : <Text style={muted}>尚未读取会话访问权限</Text>}
-        </Card>}
-        {state.canFork && <Card>
-          <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>分叉会话</Text>
-          {confirmFork ? <>
-            <Text style={muted}>{state.mode === "shared" ?
-              "你将拥有新的私有会话。它会复制源会话历史。即使你以后失去源会话的访问权限，复制的历史仍会保留。" : "分叉会新建一个会话，并复制源会话历史。"}</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-              <ActionButton label="确认分叉" size="sm" variant="primary" disabled={busy} onPress={() => run(async () => {
-                setConfirmFork(false);
-                setForkNotice("请先刷新会话并核对分叉结果，再决定是否重试");
-                const id = await business.forkSession(sessionId);
+    case "fork":
+      sheetBody = forkPoint && <Card>
+        <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
+          {forkPoint.turn === undefined ? "此轮回复" : `第 ${forkPoint.turn} 轮`}
+        </Text>
+        <Text style={muted}>{state.mode === "shared" ?
+          "新建一个私有会话，复制截至此轮结束的历史。复制的历史会保留在新会话中。" : "新建会话并复制截至此轮结束的历史。"}</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+          <ActionButton label="取消" size="sm" disabled={busy} onPress={closeSheet} />
+          <ActionButton label="确认分叉" size="sm" variant="primary" disabled={busy || !state.canFork || forkNotice !== ""}
+            onPress={() => run(async () => {
+              let forkCreated = false;
+              try {
+                const id = await business.forkSession(sessionId, "chat", forkPoint.atSeq);
+                forkCreated = true;
                 if (!current()) return;
                 await business.listSessions();
                 if (current()) await business.openHistory(id);
-              }, "未能确认分叉结果。请刷新会话并核对，避免重复分叉")} />
-              <ActionButton label="取消分叉" size="sm" disabled={busy} onPress={() => setConfirmFork(false)} />
-            </View>
-          </> : <ActionButton label="分叉会话" size="sm" disabled={busy} onPress={() => setConfirmFork(true)} />}
-          {showNotice(forkNotice, true)}
-        </Card>}
-      </>;
+              } catch (error) {
+                if (!current()) return;
+                const code = error instanceof PlatformBusinessRpcError ? error.code : undefined;
+                if (forkCreated || code === "operation/unknown" || code === "transport/request-timeout") {
+                  setForkNotice(forkCreated ? "分叉已创建，暂时无法打开。请在会话列表中查找。" : "请先刷新会话列表核对分叉结果。");
+                  return;
+                }
+                throw error;
+              }
+            }, "未能确认分叉结果，请刷新会话列表核对")} />
+        </View>
+        {showNotice(forkNotice, true)}
+      </Card>;
       break;
     case "files":
       sheetBody = <>
@@ -1413,13 +1423,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
     </View>
-    <SessionProgressStrip
-      todos={state.chat?.todos}
-      goal={state.chat?.goal ?? state.goal?.goal}
-      onOpenActivity={(state.caps.includes("session/goal/get") || state.caps.includes("session/activity"))
-        ? () => openActivitySheet(false)
-        : undefined}
-    />
+    {sessionPanels}
     <KeyboardViewport>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
@@ -1438,6 +1442,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         renderItem={({ item }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
           onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
           onQuoteMessage={canWrite && draftReady ? quoteMessage : undefined}
+          onForkTurn={state.canFork ? (point) => {
+            if (action.current || !current()) return;
+            if (forkPoint?.atSeq !== point.atSeq) setForkNotice("");
+            setForkPoint(point);
+            openSheet("fork");
+          } : undefined}
           {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})}
           {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} />} />
       {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText}
@@ -1457,9 +1467,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         voiceLabel={voiceLabel} voiceBusy={voiceBusy} voiceDisabled={voiceDisabled}
         sendLabel={activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
-        sending={sending} bottomInset={insets.bottom} accessory={<>
+        sending={sending} bottomInset={insets.bottom} dock={queueDock} accessory={<>
           {latestShortcut}
-          {queueCount > 0 && button(`发送队列 · ${queueCount}`, () => openSheet("queue"))}
           {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy}
             onRemove={removeAttachment} onRetry={(item) => run(async () => await uploadDraft(item) ? "附件已上传" : "附件上传失败，可重试或移除")} />}
           {draft.skill && <Pressable accessibilityRole="button" accessibilityLabel={`移除技能 ${draft.skill}`} disabled={busy}
@@ -1480,7 +1489,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           {sheet === null && showNotice(busy && !sending ? "操作提交中…" : notice)}
         </>} /> : <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: insets.bottom }}>
           {latestShortcut}
-          {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
+          {queueDock}
+           {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
         </View>}
     </KeyboardViewport>
     {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={insets.bottom}
@@ -1520,7 +1530,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     {sheet !== null && sheet !== "model" && sheet !== "permission" && sheet !== "preset" && sheet !== "commands" && sheet !== "preview" && (
       <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
         title={sheetTitles[sheet]} bottomInset={insets.bottom}
-        avoidKeyboard={sheet === "access" || sheet === "activity" || sheet === "queue"}>
+        avoidKeyboard={sheet === "plan" || sheet === "activity"}>
         <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
           {sheetBody}
           {showNotice(busy ? "操作提交中…" : notice)}

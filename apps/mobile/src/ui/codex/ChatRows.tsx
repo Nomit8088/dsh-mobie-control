@@ -2,10 +2,10 @@ import { Pressable, Text, View } from "react-native";
 import { isDurableAttachmentId } from "@dsh-mobile/protocol";
 
 import { messageText } from "../../chat/message-quote.ts";
-import { messageDate, type TranscriptRow } from "../../chat/transcript.ts";
+import { messageDate, type TranscriptRow, type TurnForkPoint } from "../../chat/transcript.ts";
 import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { SessionAvatar } from "../brand/SessionAvatar.tsx";
-import { ChevronRightIcon, FileIcon, GalleryIcon } from "./icons.tsx";
+import { ChevronRightIcon, CopyIcon, FileIcon, ForkIcon, GalleryIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
 import { formatByteSize } from "./session-progress.ts";
@@ -23,17 +23,22 @@ function MessageTime({ time }: { time: number }) {
   return <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: 4 })}>{clock}</Text>;
 }
 
-function BubbleAction({ label, accessibilityLabel, onPress }: {
-  label: string;
+function BubbleAction({ kind, accessibilityLabel, onPress }: {
+  kind: "copy" | "quote" | "fork";
   accessibilityLabel: string;
   onPress: () => void;
 }) {
   const colors = useCodexColors();
-  const fonts = useCodexFonts();
-  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} hitSlop={6} onPress={onPress}
-    style={({ pressed }) => ({ minHeight: 32, justifyContent: "center", paddingHorizontal: metrics.space.xs, borderRadius: 6,
+  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} onPress={onPress}
+    style={({ pressed }) => ({ width: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 8,
       backgroundColor: pressed ? colors.bgRow : "transparent" })}>
-    <Text style={text(fonts.micro, { color: colors.textTertiary, weight: "500" })}>{label}</Text>
+    <View importantForAccessibility="no-hide-descendants">
+      {kind === "copy" && <CopyIcon size={17} />}
+      {kind === "fork" && <ForkIcon size={17} />}
+      {kind === "quote" && <Text allowFontScaling={false} style={text(20, {
+        color: colors.textSecondary, weight: "700", lineHeight: 20, includeFontPadding: false,
+      })}>❞</Text>}
+    </View>
   </Pressable>;
 }
 
@@ -114,14 +119,14 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onOpenImageAttachment }:
       {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
     </View> : null}
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
-      {canQuote && <BubbleAction label="引用" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.(item)} />}
-      {canCopy && <BubbleAction label="复制" accessibilityLabel="复制此消息" onPress={() => onCopyText?.(item.text)} />}
+      {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.(item)} />}
+      {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制此消息" onPress={() => onCopyText?.(item.text)} />}
       <MessageTime time={item.time} />
     </View>
   </View>;
 }
 
-function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote }: {
+function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork }: {
   content: string;
   reasoning?: string | undefined;
   time?: number;
@@ -131,6 +136,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   onOpenReasoning?: (reasoning: string) => void;
   onCopyText?: ((value: string) => void) | undefined;
   onQuote?: (() => void) | undefined;
+  onFork?: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -138,6 +144,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   const hasReasoning = reasoning !== undefined && reasoning.trim().length > 0 && onOpenReasoning !== undefined;
   const canCopy = !streaming && hasText && onCopyText !== undefined;
   const canQuote = !streaming && hasText && onQuote !== undefined;
+  const canFork = !streaming && hasText && onFork !== undefined;
   return <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
       <SessionAvatar status="history" variant="reply" />
@@ -160,29 +167,31 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
       {streaming && (hasText || !hasReasoning) && <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>}
       {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
     </View>
-    {(time !== undefined || canCopy || canQuote) && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
+    {(time !== undefined || canCopy || canQuote || canFork) && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2 }}>
       {time !== undefined && <MessageTime time={time} />}
-      {canCopy && <BubbleAction label="复制" accessibilityLabel="复制助手回复" onPress={() => onCopyText(content)} />}
-      {canQuote && <BubbleAction label="引用" accessibilityLabel="引用助手回复" onPress={onQuote} />}
+      {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制助手回复" onPress={() => onCopyText(content)} />}
+      {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用助手回复" onPress={onQuote} />}
+      {canFork && <BubbleAction kind="fork" accessibilityLabel="从此轮分叉" onPress={onFork} />}
     </View>}
   </View>;
 }
 
-export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onOpenImageAttachment }: {
+export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onOpenImageAttachment, onFork }: {
   item: Message;
   linksEnabled?: boolean;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
+  onFork?: (() => void) | undefined;
 }) {
   return item.kind === "user"
     ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment} />
     : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled}
-        onCopyText={onCopyText}
+        onCopyText={onCopyText} onFork={onFork}
         onQuote={onQuoteMessage && messageText(item) !== null ? () => onQuoteMessage(item) : undefined} />;
 }
 
-export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage }: {
+export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage, onForkTurn }: {
   row: TranscriptRow;
   expandedTools: ReadonlySet<string>;
   onToggleTools: (items: readonly ChatToolItem[]) => void;
@@ -192,6 +201,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
+  onForkTurn?: ((point: TurnForkPoint) => void) | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -209,9 +219,10 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
     expanded={items.some((item) => expandedTools.has(item.id))} onToggle={() => onToggleTools(items)} onOpen={onOpenTool} />;
   if (row.kind === "tool-group") return tools(row.items);
 
-  const { item } = row;
+  const { item, forkPoint } = row;
   if (item.kind === "user" || item.kind === "assistant") {
-    return <ChatMessageRow item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment} />;
+    return <ChatMessageRow item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment}
+      onFork={forkPoint && onForkTurn ? () => onForkTurn(forkPoint) : undefined} />;
   }
   if (item.kind === "tool") return tools([item]);
   const muted = text(fonts.small, { color: colors.textSecondary });
