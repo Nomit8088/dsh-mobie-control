@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
 import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlashIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
+import { PermissionPresetIcon } from "./SessionPermissionPicker.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const INPUT_MIN_HEIGHT = 44;
@@ -26,7 +27,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 }
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
-export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttachments, onCommands, modelControl, onVoice,
+export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttachments, onCommands, modelControl, permissionControl, onVoice,
   inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
   placeholder, disabled, canSend, sending, bottomInset, accessory, expanded = false }: {
   value: string;
@@ -36,6 +37,7 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   onAttachments?: (() => void) | undefined;
   onCommands?: (() => void) | undefined;
   modelControl?: { label: string; effort?: string | undefined; onPress: () => void };
+  permissionControl?: { id?: string | undefined; label: string; highRisk?: boolean | undefined; onPress: () => void } | undefined;
   onVoice?: (() => void) | undefined;
   inputLabel?: string;
   sendLabel: string;
@@ -59,8 +61,9 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * 6 + verticalPadding * 2, Math.floor(height * 0.28)));
   const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
   const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
-  const stacked = expanded || modelControl !== undefined || onCommands !== undefined;
-  const separateModel = modelControl !== undefined && (width < (onSendOptions ? 355 : 315) || fontScale >= 1.35);
+  const stacked = expanded || modelControl !== undefined || permissionControl !== undefined || onCommands !== undefined;
+  const extraWidth = permissionControl ? 44 : 0;
+  const separateModel = modelControl !== undefined && (width < (onSendOptions ? 355 : 315) + extraWidth || fontScale >= 1.35);
   const model = modelControl && <Pressable accessibilityRole="button"
     accessibilityLabel={`模型设置，${modelControl.label}${modelControl.effort ? `，思考强度 ${modelControl.effort}` : ""}`}
     onPress={modelControl.onPress}
@@ -71,6 +74,9 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
     {modelControl.effort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
     <ChevronDownIcon color={colors.textSecondary} />
   </Pressable>;
+  const permission = permissionControl && <ComposerIconButton label={`权限预设，${permissionControl.label}`} onPress={permissionControl.onPress}>
+    <PermissionPresetIcon id={permissionControl.id} size={17} color={permissionControl.highRisk ? colors.danger : colors.textSecondary} />
+  </ComposerIconButton>;
   const input = <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
     editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top" maxLength={4000}
@@ -108,6 +114,7 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
           {onCommands && <ComposerIconButton label="命令与技能" onPress={onCommands}>
             <SlashIcon color={colors.text} />
           </ComposerIconButton>}
+          {permission}
           {separateModel || !model ? <View style={{ flex: 1 }} /> : model}
           {voice}
           {send}

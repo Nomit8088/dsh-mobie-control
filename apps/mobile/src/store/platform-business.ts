@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
+  BridgeError,
   b64urlDecode,
   b64urlEncode,
   base64Decode,
@@ -7,16 +8,24 @@ import {
   CAP_ATTACHMENT,
   CAP_NOTIFICATION_PENDING,
   CAP_PLATFORM_SESSION_ACCESS,
+  CAP_SESSION_ATTACHMENT,
   CAP_WORKSPACE_LIST,
   DEFAULT_LIMITS,
+  SCHEDULE_MAX_PROMPT_BYTES,
+  SESSION_ATTACHMENT_LIMITS,
   checkPlatformTime,
+  decodeScheduleHistoryValue,
+  decodeScheduleValue,
+  isDurableAttachmentId,
   isPlatformShareTargetList,
   fromUtf8,
   parseNotificationEventFrame,
   parsePendingNotificationFrame,
   parseNotificationSubscribeArgs,
+  parseScheduleUpdateArgs,
   parseSessionAccessRevokedFrame,
   parseSessionAccessView,
+  parseSessionAttachmentValue,
   PLATFORM_BUSINESS_PATH,
   platformBindingIdFromDigest,
   platformBindingIdInput,
@@ -26,6 +35,8 @@ import {
   type ArchivedFilter,
   type CommandExecuteValue,
   type ControlCatalog,
+  type ControlOption,
+  type ImageMediaType,
   type ModelSelection,
   type SessionControlSettings,
   type DeliverableTarget,
@@ -43,15 +54,22 @@ import {
   type QueueItemAction,
   type SendContentPart,
   type SessionAccessView,
+  type SessionAttachmentValue,
   type UploadedAttachment,
   type HostCommandSummary,
   type HostSkillSummary,
   type SessionActivityValue,
+  type SessionActivityHistoryValue,
   type SessionGoalAction,
   type PluginInteractionView,
   type PluginInteractionsInvokeValue,
   type ScheduleCatalogEntry,
+  type ScheduleHistoryValue,
+  type ScheduleTimingChange,
   type SessionGoalValue,
+  type SessionJob,
+  type SessionJobChunk,
+  type SessionJobOutputValue,
   type SessionPage,
   type SessionRecord,
 } from "@dsh-mobile/protocol";
@@ -109,6 +127,17 @@ export interface PlatformBusinessSession {
   readonly running?: boolean;
   readonly updatedAt?: number;
 }
+
+export interface SessionAttachmentData {
+  readonly attachmentId: string;
+  readonly mediaType: ImageMediaType;
+  readonly bytes: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}
+
+const SESSION_ATTACHMENT_CACHE_MAX_ENTRIES = 8;
+const SESSION_ATTACHMENT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
 export interface PlatformHostOverview {
   readonly checkedAt: number;
@@ -321,6 +350,20 @@ function isModelSelection(value: unknown): value is ModelSelection {
     && (row.reasoningEffort === undefined || typeof row.reasoningEffort === "string");
 }
 
+function isControlOption(value: unknown): value is ControlOption {
+  const row = businessRecord(value);
+  return row !== undefined && typeof row.id === "string" && row.id.length > 0 && typeof row.label === "string"
+    && (row.description === undefined || typeof row.description === "string");
+}
+
+function isValidPresetId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function isValidPermissionId(value: unknown): value is string {
+  return typeof value === "string" && value !== "custom" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
+}
+
 function parseControlCatalog(value: unknown): ControlCatalog {
   const row = businessRecord(value);
   if (!row || !Array.isArray(row.models) || !row.models.every((item) => {
@@ -328,14 +371,76 @@ function parseControlCatalog(value: unknown): ControlCatalog {
     return option !== undefined && isModelSelection(option) && typeof option.id === "string" && typeof option.label === "string"
       && (option.reasoningEfforts === undefined || Array.isArray(option.reasoningEfforts) && option.reasoningEfforts.every((effort) => typeof effort === "string"));
   }) || typeof row.canSelectModel !== "boolean") throw badFrame();
-  return row as unknown as ControlCatalog;
+  if (row.presets !== undefined && (!Array.isArray(row.presets) || !row.presets.every(isControlOption))) throw badFrame();
+  if (row.permissions !== undefined && (!Array.isArray(row.permissions) || !row.permissions.every(isControlOption))) throw badFrame();
+  if (row.canSelectPreset !== undefined && typeof row.canSelectPreset !== "boolean") throw badFrame();
+  if (row.canSelectPermission !== undefined && typeof row.canSelectPermission !== "boolean") throw badFrame();
+  if (row.canManageWorkspaces !== undefined && typeof row.canManageWorkspaces !== "boolean") throw badFrame();
+  return {
+    ...row,
+    models: row.models as ControlCatalog["models"],
+    presets: (row.presets ?? []) as ControlCatalog["presets"],
+    permissions: (row.permissions ?? []) as ControlCatalog["permissions"],
+    canSelectModel: row.canSelectModel,
+    canSelectPreset: row.canSelectPreset ?? false,
+    canSelectPermission: row.canSelectPermission ?? false,
+    canManageWorkspaces: row.canManageWorkspaces ?? false,
+  };
 }
 
 function parseSessionControl(value: unknown, sessionId: string): SessionControlSettings {
   const row = businessRecord(value);
   if (!row || row.sessionId !== sessionId || typeof row.blank !== "boolean" || typeof row.running !== "boolean"
-    || (row.model !== undefined && !isModelSelection(row.model))) throw badFrame();
+    || (row.model !== undefined && !isModelSelection(row.model))
+    || (row.preset !== undefined && (typeof row.preset !== "string" || row.preset.length === 0))
+    || (row.permission !== undefined && (typeof row.permission !== "string" || row.permission.length === 0))) throw badFrame();
   return row as unknown as SessionControlSettings;
+}
+
+function parseJobRecord(value: unknown, sessionId: string, jobId: string): SessionJob {
+  const job = businessRecord(value);
+  const output = businessRecord(job?.output);
+  if (!job || job.id !== jobId || job.owner !== sessionId || typeof job.kind !== "string" || typeof job.label !== "string"
+    || !["running", "stopping", "completed", "killed", "failed"].includes(String(job.status))
+    || !Number.isSafeInteger(job.startedAt) || (job.startedAt as number) < 0
+    || (job.finishedAt !== undefined && (!Number.isSafeInteger(job.finishedAt) || (job.finishedAt as number) < 0))
+    || (job.progress !== undefined && typeof job.progress !== "string")
+    || (job.detail !== undefined && typeof job.detail !== "string")
+    || !output || !Number.isSafeInteger(output.total) || (output.total as number) < 0
+    || !Number.isSafeInteger(output.earliest) || (output.earliest as number) < 0) throw badFrame();
+  return job as unknown as SessionJob;
+}
+
+function parseJobOutput(value: unknown, sessionId: string, jobId: string): SessionJobOutputValue {
+  const row = businessRecord(value);
+  if (!row || row.sessionId !== sessionId || !Array.isArray(row.chunks)
+    || !Number.isSafeInteger(row.next) || (row.next as number) < 0
+    || typeof row.lossy !== "boolean" || typeof row.truncated !== "boolean") throw badFrame();
+  const job = parseJobRecord(row.job, sessionId, jobId);
+  const chunks: SessionJobChunk[] = row.chunks.map((entry) => {
+    const chunk = businessRecord(entry);
+    if (!chunk || !Number.isSafeInteger(chunk.at) || (chunk.at as number) < 0 || typeof chunk.text !== "string"
+      || (chunk.channel !== undefined && chunk.channel !== "stdout" && chunk.channel !== "stderr" && chunk.channel !== "log")
+      || (chunk.gapBefore !== undefined && chunk.gapBefore !== true)) throw badFrame();
+    return chunk as unknown as SessionJobChunk;
+  });
+  return { sessionId, job, chunks, next: row.next as number, lossy: row.lossy, truncated: row.truncated };
+}
+
+function parseActivityHistory(value: unknown, sessionId: string, childSessionId: string): SessionActivityHistoryValue {
+  const row = businessRecord(value);
+  if (!row || row.sessionId !== sessionId || row.childSessionId !== childSessionId
+    || !Number.isSafeInteger(row.cursor) || (row.cursor as number) < 0
+    || typeof row.hasMore !== "boolean" || typeof row.truncated !== "boolean"
+    || !Array.isArray(row.records) || !row.records.every(isSessionRecord)) throw badFrame();
+  return {
+    sessionId,
+    childSessionId,
+    cursor: row.cursor as number,
+    records: row.records,
+    hasMore: row.hasMore,
+    truncated: row.truncated,
+  };
 }
 
 function scheduleCas(entry: ScheduleCatalogEntry) {
@@ -459,6 +564,7 @@ export class PlatformBusinessStore {
   private readonly connections: PlatformConnections<Exclude<PlatformBusinessConnectResult, { ok: true }>>;
   private chatReducer: ChatReducer | null = null;
   private readonly attachmentStops = new Map<string, AbortController>();
+  private readonly sessionAttachmentCache = new Map<string, { scopeKey: string; sessionId: string; value: SessionAttachmentData }>();
   private stopChat: (() => void) | null = null;
   private chatTimer: ReturnType<typeof setTimeout> | null = null;
   private chatQueued: ChatViewState | null = null;
@@ -565,6 +671,7 @@ export class PlatformBusinessStore {
     this.overview = null;
     for (const stop of this.attachmentStops.values()) stop.abort();
     this.attachmentStops.clear();
+    this.sessionAttachmentCache.clear();
     this.releaseChat();
     this.resetFile();
     const attempt = this.attempt;
@@ -943,6 +1050,10 @@ export class PlatformBusinessStore {
   private retireSession(active: Active, sessionId: string): void {
     if (this.active !== active || active.retiredSessions.has(sessionId)) return;
     this.retireConnectionSession(active.connection, sessionId);
+    const scopeKey = this.sessionAttachmentScopeKey(active);
+    for (const [key, entry] of this.sessionAttachmentCache) {
+      if (entry.scopeKey === scopeKey && entry.sessionId === sessionId) this.sessionAttachmentCache.delete(key);
+    }
     const settings = this.options.settings;
     if (settings) void existingDraftStorage(settings).retire(draftKey(platformScopeKey(active.identity), sessionId)).catch(() => {});
     active.rpc.retireSession(sessionId);
@@ -1335,6 +1446,7 @@ export class PlatformBusinessStore {
 
   closeSelection(): void {
     ++this.historyGeneration;
+    this.sessionAttachmentCache.clear();
     this.resetFile();
     if (this.active) this.dropFollow(this.active);
     this.publish({ ...this.state, ...emptySelection });
@@ -1718,29 +1830,49 @@ export class PlatformBusinessStore {
     const guard = this.newSessionGuard(target, active, draft.sessionId);
     if (draft.pending) throw new PlatformBusinessRpcError("operation/unknown");
     if (draft.sessionId !== undefined) return { ...draft, sessionId: draft.sessionId };
+    if (draft.preset !== undefined && !isValidPresetId(draft.preset)) throw unavailable();
     if (!this.state.canCreate || (this.state.caps.includes(CAP_WORKSPACE_LIST) && this.state.workspaces === null)
       || (target.workspaceId !== null && !this.state.workspaces?.some(row => row.workspaceId === target.workspaceId))) throw denied();
     const sessionId = await this.runNewSessionMutation(target, draft, "create", guard, save,
-      operationId => this.requestSessionCreate(active, target.workspaceId, operationId, guard));
+      operationId => this.requestSessionCreate(active, target.workspaceId, operationId, guard, draft.preset));
     const prepared = { ...draft, sessionId };
     await save(prepared);
     guard.check();
     return prepared;
   }
 
-  private async applyNewSessionModel(active: Active, target: NewSessionDraftTarget, sessionId: string, model: ModelSelection): Promise<void> {
+  private async applyNewSessionSettings(active: Active, target: NewSessionDraftTarget, sessionId: string, desired: {
+    model?: ModelSelection | undefined;
+    preset?: string | undefined;
+    permission?: string | undefined;
+  }): Promise<void> {
+    if (desired.model === undefined && desired.preset === undefined && desired.permission === undefined) return;
     const guard = this.newSessionGuard(target, active, sessionId);
     if (!this.state.caps.includes("session/settings/get") || !this.state.caps.includes("session/settings/update")) throw denied();
-    const matches = (settings: SessionControlSettings) => settings.model?.provider === model.provider
-      && settings.model.model === model.model && settings.model.reasoningEffort === model.reasoningEffort;
-    const current = await active.rpc.request("session/settings/get", { sessionId }, guard);
+    const modelMatches = (settings: SessionControlSettings) => desired.model === undefined || (
+      settings.model?.provider === desired.model.provider
+      && settings.model.model === desired.model.model
+      && settings.model.reasoningEffort === desired.model.reasoningEffort
+    );
+    const current = parseSessionControl(await active.rpc.request("session/settings/get", { sessionId }, guard), sessionId);
     guard.check();
-    if (matches(parseSessionControl(current, sessionId))) return;
+    const needModel = !modelMatches(current);
+    const needPreset = desired.preset !== undefined && current.blank && current.preset !== desired.preset;
+    const needPermission = desired.permission !== undefined && current.permission !== desired.permission;
+    if (!needModel && !needPreset && !needPermission) return;
     const operationId = await this.operationId();
     guard.check();
-    const applied = await active.rpc.request("session/settings/update", { sessionId, operationId, model }, guard);
+    const applied = parseSessionControl(await active.rpc.request("session/settings/update", {
+      sessionId,
+      operationId,
+      ...(needModel && desired.model !== undefined ? { model: desired.model } : {}),
+      ...(needPreset && desired.preset !== undefined ? { preset: desired.preset } : {}),
+      ...(needPermission && desired.permission !== undefined ? { permission: desired.permission } : {}),
+    }, guard), sessionId);
     guard.check();
-    if (!matches(parseSessionControl(applied, sessionId))) throw new PlatformBusinessRpcError("control/model-unavailable");
+    if (needPreset && applied.preset !== desired.preset) throw new PlatformBusinessRpcError("control/preset-unavailable");
+    if (needModel && !modelMatches(applied)) throw new PlatformBusinessRpcError("control/model-unavailable");
+    if (needPermission && applied.permission !== desired.permission) throw new PlatformBusinessRpcError("control/permission-unavailable");
   }
 
   async sendNewSessionDraft(target: NewSessionDraftTarget, draft: NewSessionDraft, options: {
@@ -1752,18 +1884,21 @@ export class PlatformBusinessStore {
     const active = this.requireSessionRead();
     const { caps } = this.state;
     const prompt = composerPrompt(draft.text, draft.skill);
+    const hasSettings = draft.model !== undefined || draft.preset !== undefined || draft.permission !== undefined;
     if (!caps.includes("session/send") || !caps.includes("session/list") || !(caps.includes("session/history") || caps.includes("session/subscribe"))
       || prompt.length > 4000 || (!prompt && draft.attachments.length === 0)
       || draft.attachments.length > DEFAULT_ATTACHMENT_LIMITS.maxCount
       || (draft.attachments.length > 0 && !caps.includes(CAP_ATTACHMENT))
-      || (draft.model && !(caps.includes("session/settings/get") && caps.includes("session/settings/update")))
+      || (hasSettings && !(caps.includes("session/settings/get") && caps.includes("session/settings/update")))
+      || (draft.preset !== undefined && !isValidPresetId(draft.preset))
+      || (draft.permission !== undefined && !isValidPermissionId(draft.permission))
       || (draft.skill && !caps.includes("skill/list"))) throw denied();
     let prepared = await this.prepareNewSession(target, draft, options.save);
     const sessionId = prepared.sessionId;
     const guard = this.newSessionGuard(target, active, sessionId);
     if (draft.skill && !(await this.listNewSessionSkills(target, sessionId))
       .some(skill => skill.name === draft.skill && !skill.commandConflict)) throw new PlatformBusinessRpcError("skill/unavailable");
-    if (draft.model) await this.applyNewSessionModel(active, target, sessionId, draft.model);
+    await this.applyNewSessionSettings(active, target, sessionId, { model: draft.model, preset: draft.preset, permission: draft.permission });
     const uploaded: DraftAttachment[] = [];
     for (const item of draft.attachments) {
       guard.check();
@@ -1799,11 +1934,15 @@ export class PlatformBusinessStore {
     save: (draft: NewSessionDraft) => Promise<void>): Promise<CommandExecuteValue> {
     const active = this.requireSessionRead();
     const { sessionId } = draft;
-    if (sessionId === undefined || !this.state.caps.includes("command/execute")) throw denied();
+    const hasSettings = draft.model !== undefined || draft.preset !== undefined || draft.permission !== undefined;
+    if (sessionId === undefined || !this.state.caps.includes("command/execute")
+      || (hasSettings && !(this.state.caps.includes("session/settings/get") && this.state.caps.includes("session/settings/update")))
+      || (draft.preset !== undefined && !isValidPresetId(draft.preset))
+      || (draft.permission !== undefined && !isValidPermissionId(draft.permission))) throw denied();
     const guard = this.newSessionGuard(target, active, sessionId);
     const command = (await this.listNewSessionCommands(target, sessionId)).find(item => item.name === name);
     if (!command || command.attachments) throw denied();
-    if (draft.model) await this.applyNewSessionModel(active, target, sessionId, draft.model);
+    await this.applyNewSessionSettings(active, target, sessionId, { model: draft.model, preset: draft.preset, permission: draft.permission });
     const result = await this.runNewSessionMutation(target, draft, "command", guard, save, async operationId => {
       const response = await active.rpc.request("command/execute", {
         sessionId, operationId, requestId: operationId.slice(4), name, ...(args?.trim() ? { args: args.trim() } : {}),
@@ -1868,9 +2007,11 @@ export class PlatformBusinessStore {
   }
 
   private async requestSessionCreate(active: Active, workspaceId: string | null, operationId: string,
-    request?: { isCurrent: () => boolean }): Promise<string> {
+    request?: { isCurrent: () => boolean }, agentPreset?: string): Promise<string> {
     const result = await active.rpc.request("session/create", {
-      ...(workspaceId === null ? { allowUngrouped: true } : { workspaceId }), operationId,
+      ...(workspaceId === null ? { allowUngrouped: true } : { workspaceId }),
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      operationId,
     }, request);
     if (typeof result?.sessionId !== "string" || result.sessionId.length === 0 || result.sessionId.length > 512) throw badFrame();
     return result.sessionId;
@@ -2282,6 +2423,145 @@ export class PlatformBusinessStore {
     if (businessRecord(result)?.jobId !== jobId) throw badFrame();
   }
 
+  async readJobOutput(jobId: string, options?: { from?: number; maxBytes?: number }): Promise<SessionJobOutputValue> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("session/job/output")) throw denied();
+    if (!jobId.trim() || jobId.length > 256) throw unavailable();
+    if (options?.from !== undefined && (!Number.isSafeInteger(options.from) || options.from < 0)) throw unavailable();
+    if (options?.maxBytes !== undefined && (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1 || options.maxBytes > 65_536)) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("session/job/output", {
+      sessionId,
+      jobId,
+      ...(options?.from === undefined ? {} : { from: options.from }),
+      ...(options?.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+    }, guard.request), true);
+    guard.check();
+    const parsed = parseJobOutput(result, sessionId, jobId);
+    const activity = this.state.activity;
+    if (activity?.sessionId === sessionId && activity.jobs.some((item) => item.id === parsed.job.id)) {
+      this.publish({
+        ...this.state,
+        activity: {
+          ...activity,
+          jobs: activity.jobs.map((item) => item.id === parsed.job.id ? parsed.job : item),
+        },
+      });
+    }
+    return parsed;
+  }
+
+  async loadSubagentHistory(childSessionId: string, options?: {
+    throughSeq?: number;
+    beforeSeq?: number;
+    maxMessages?: number;
+  }): Promise<SessionActivityHistoryValue> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || !this.state.caps.includes("session/activity/history")) throw denied();
+    if (!childSessionId.trim() || childSessionId.length > 256) throw unavailable();
+    if (options?.beforeSeq !== undefined && options?.throughSeq === undefined) throw unavailable();
+    if (options?.throughSeq !== undefined && (!Number.isSafeInteger(options.throughSeq) || options.throughSeq < 0)) throw unavailable();
+    if (options?.beforeSeq !== undefined && (!Number.isSafeInteger(options.beforeSeq) || options.beforeSeq < 0)) throw unavailable();
+    if (options?.maxMessages !== undefined && (!Number.isSafeInteger(options.maxMessages) || options.maxMessages < 1 || options.maxMessages > 100)) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(active.rpc.request("session/activity/history", {
+      sessionId,
+      childSessionId,
+      ...(options?.throughSeq === undefined ? {} : { throughSeq: options.throughSeq }),
+      ...(options?.beforeSeq === undefined ? {} : { beforeSeq: options.beforeSeq }),
+      ...(options?.maxMessages === undefined ? {} : { maxMessages: options.maxMessages }),
+    }, guard.request), true);
+    guard.check();
+    return parseActivityHistory(result, sessionId, childSessionId);
+  }
+
+  private sessionAttachmentScopeKey(active: Active): string {
+    return JSON.stringify([active.identity.accountId, active.identity.hostId, active.identity.bindingId, active.identity.connectionGeneration]);
+  }
+
+  private storeSessionAttachmentCache(key: string, scopeKey: string, sessionId: string, value: SessionAttachmentData): void {
+    if (value.bytes.byteLength > SESSION_ATTACHMENT_CACHE_MAX_BYTES) return;
+    this.sessionAttachmentCache.delete(key);
+    this.sessionAttachmentCache.set(key, { scopeKey, sessionId, value });
+    let totalBytes = 0;
+    for (const entry of this.sessionAttachmentCache.values()) totalBytes += entry.value.bytes.byteLength;
+    while (this.sessionAttachmentCache.size > SESSION_ATTACHMENT_CACHE_MAX_ENTRIES || totalBytes > SESSION_ATTACHMENT_CACHE_MAX_BYTES) {
+      const oldestKey = this.sessionAttachmentCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      totalBytes -= this.sessionAttachmentCache.get(oldestKey)!.value.bytes.byteLength;
+      this.sessionAttachmentCache.delete(oldestKey);
+    }
+  }
+
+  async readSessionAttachment(attachmentId: string, signal?: AbortSignal): Promise<SessionAttachmentData> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (!isDurableAttachmentId(attachmentId)) throw new PlatformBusinessRpcError("protocol/args-invalid");
+    if (sessionId === null || !this.state.caps.includes(CAP_SESSION_ATTACHMENT)) throw denied();
+    if (signal?.aborted) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const scopeKey = this.sessionAttachmentScopeKey(active);
+    const cacheKey = JSON.stringify([scopeKey, sessionId, attachmentId]);
+    const cached = this.sessionAttachmentCache.get(cacheKey);
+    if (cached !== undefined) {
+      this.sessionAttachmentCache.delete(cacheKey);
+      this.sessionAttachmentCache.set(cacheKey, cached);
+      return cached.value;
+    }
+    let offset = 0;
+    let bytes: Uint8Array | null = null;
+    let totalBytes = 0;
+    let mediaType: ImageMediaType | null = null;
+    let width = 0;
+    let height = 0;
+    while (true) {
+      if (signal?.aborted) throw unavailable();
+      guard.check();
+      const raw = await guard.settle(active.rpc.request("session/attachment", {
+        sessionId,
+        attachmentId,
+        offset,
+        length: SESSION_ATTACHMENT_LIMITS.chunkBytes,
+      }, {
+        sessionId,
+        isCurrent: () => signal?.aborted !== true && guard.request.isCurrent(),
+      }), true);
+      if (signal?.aborted) throw unavailable();
+      guard.check();
+      let chunk: SessionAttachmentValue;
+      try {
+        chunk = parseSessionAttachmentValue(raw);
+      } catch {
+        throw badFrame();
+      }
+      if (chunk.attachmentId !== attachmentId || chunk.offset !== offset) throw badFrame();
+      if (chunk.length === 0 && !chunk.eof) throw badFrame();
+      if (bytes === null) {
+        totalBytes = chunk.bytes;
+        mediaType = chunk.mediaType;
+        width = chunk.width;
+        height = chunk.height;
+        bytes = new Uint8Array(totalBytes);
+      } else if (chunk.bytes !== totalBytes || chunk.mediaType !== mediaType || chunk.width !== width || chunk.height !== height) {
+        throw badFrame();
+      }
+      const decoded = base64Decode(chunk.data);
+      if (decoded.length !== chunk.length || offset + decoded.length > totalBytes) throw badFrame();
+      bytes.set(decoded, offset);
+      offset += decoded.length;
+      if (chunk.eof) break;
+    }
+    if (bytes === null || mediaType === null || offset !== totalBytes) throw badFrame();
+    if (toHex(sha256(bytes)) !== attachmentId.slice(7)) {
+      throw new PlatformBusinessRpcError("session/attachment-invalid");
+    }
+    const result: SessionAttachmentData = { attachmentId, mediaType, bytes, width, height };
+    this.storeSessionAttachmentCache(cacheKey, scopeKey, sessionId, result);
+    return result;
+  }
+
   async loadSessionModel(): Promise<{ catalog: ControlCatalog | null; settings: SessionControlSettings }> {
     const active = this.requireSessionRead();
     const { sessionId, caps } = this.state;
@@ -2303,6 +2583,32 @@ export class PlatformBusinessStore {
     const operationId = await this.operationId();
     guard.check();
     const result = await guard.settle(active.rpc.request("session/settings/update", { sessionId, operationId, model }, guard.request), true);
+    guard.check();
+    return parseSessionControl(result, sessionId);
+  }
+
+  async updateSessionPermission(permission: string): Promise<SessionControlSettings> {
+    const active = this.requireSessionRead();
+    const { sessionId, caps } = this.state;
+    if (sessionId === null || !caps.includes("session/settings/update")) throw denied();
+    if (!isValidPermissionId(permission)) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/settings/update", { sessionId, operationId, permission }, guard.request), true);
+    guard.check();
+    return parseSessionControl(result, sessionId);
+  }
+
+  async updateSessionPreset(preset: string): Promise<SessionControlSettings> {
+    const active = this.requireSessionRead();
+    const { sessionId, caps } = this.state;
+    if (sessionId === null || !caps.includes("session/settings/update")) throw denied();
+    if (!isValidPresetId(preset)) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const operationId = await this.operationId();
+    guard.check();
+    const result = await guard.settle(active.rpc.request("session/settings/update", { sessionId, operationId, preset }, guard.request), true);
     guard.check();
     return parseSessionControl(result, sessionId);
   }
@@ -2356,6 +2662,108 @@ export class PlatformBusinessStore {
     const schedules = parseSchedules(result);
     this.publish({ ...this.state, schedules });
     return schedules;
+  }
+
+  async getSchedule(sessionId: string, id: string): Promise<ScheduleCatalogEntry> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("schedule/read")) throw denied();
+    if (!id.trim() || id.length > 256) throw unavailable();
+    const guard = this.selection(active, sessionId, false);
+    const result = await guard.settle(active.rpc.request("schedule/get", { sessionId, id }, guard.request), true);
+    guard.check();
+    let schedule: ScheduleCatalogEntry;
+    try {
+      schedule = decodeScheduleValue(result).schedule;
+    } catch {
+      throw badFrame();
+    }
+    if (schedule.id !== id || schedule.sessionId !== sessionId) throw badFrame();
+    if (this.state.schedules !== null) {
+      const exists = this.state.schedules.some((item) => item.id === id && item.sessionId === sessionId);
+      const schedules = exists
+        ? this.state.schedules.map((item) => item.id === id && item.sessionId === sessionId ? schedule : item)
+        : [...this.state.schedules, schedule];
+      this.publish({ ...this.state, schedules });
+    }
+    return schedule;
+  }
+
+  async updateSchedule(entry: ScheduleCatalogEntry, patch: {
+    title?: string;
+    prompt?: string;
+    change?: ScheduleTimingChange;
+  }): Promise<ScheduleCatalogEntry> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("schedule/update")) throw denied();
+    if (patch.title === undefined && patch.prompt === undefined && patch.change === undefined) {
+      throw new PlatformBusinessRpcError("schedule/invalid-params");
+    }
+    if (patch.prompt !== undefined && utf8(patch.prompt).length > SCHEDULE_MAX_PROMPT_BYTES) {
+      throw new PlatformBusinessRpcError("schedule/limit-exceeded");
+    }
+    let validatedArgs: ReturnType<typeof parseScheduleUpdateArgs>;
+    try {
+      validatedArgs = parseScheduleUpdateArgs({
+        ...scheduleCas(entry),
+        ...(patch.title === undefined ? {} : { title: patch.title }),
+        ...(patch.prompt === undefined ? {} : { prompt: patch.prompt }),
+        ...(patch.change === undefined ? {} : { change: patch.change }),
+      });
+    } catch (error) {
+      if (error instanceof BridgeError) throw new PlatformBusinessRpcError(error.code);
+      throw new PlatformBusinessRpcError("schedule/invalid-params");
+    }
+    if (validatedArgs.change !== undefined && !(validatedArgs.change.kind === "at" && typeof validatedArgs.change.at === "string")) {
+      throw new PlatformBusinessRpcError("schedule/unsupported");
+    }
+    const guard = this.selection(active, entry.sessionId, false);
+    const result = await guard.settle(active.rpc.request("schedule/update", validatedArgs, guard.request), true);
+    guard.check();
+    let updated: ScheduleCatalogEntry;
+    try {
+      updated = decodeScheduleValue(result).schedule;
+    } catch {
+      throw badFrame();
+    }
+    if (updated.id !== entry.id || updated.sessionId !== entry.sessionId) throw badFrame();
+    if (this.state.schedules !== null) {
+      this.publish({
+        ...this.state,
+        schedules: this.state.schedules.map((item) => item.id === entry.id && item.sessionId === entry.sessionId ? updated : item),
+      });
+    }
+    return updated;
+  }
+
+  async loadScheduleHistory(sessionId: string, id: string, options?: {
+    limit?: number;
+    before?: string;
+  }): Promise<ScheduleHistoryValue> {
+    const active = this.requireSessionRead();
+    if (!this.state.caps.includes("schedule/history")) throw denied();
+    if (!id.trim() || id.length > 256) throw unavailable();
+    if (options?.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100)) {
+      throw new PlatformBusinessRpcError("schedule/invalid-params");
+    }
+    if (options?.before !== undefined && (!options.before.trim() || options.before.length > 256 || /[\u0000-\u001f\u007f]/.test(options.before))) {
+      throw new PlatformBusinessRpcError("schedule/invalid-params");
+    }
+    const guard = this.selection(active, sessionId, false);
+    const result = await guard.settle(active.rpc.request("schedule/history", {
+      sessionId,
+      id,
+      ...(options?.limit === undefined ? {} : { limit: options.limit }),
+      ...(options?.before === undefined ? {} : { before: options.before }),
+    }, guard.request), true);
+    guard.check();
+    let history: ScheduleHistoryValue;
+    try {
+      history = decodeScheduleHistoryValue(result);
+    } catch {
+      throw badFrame();
+    }
+    if (history.id !== id) throw badFrame();
+    return history;
   }
 
   async pauseSchedule(entry: ScheduleCatalogEntry): Promise<void> {
@@ -2438,7 +2846,15 @@ export class PlatformBusinessStore {
     }
     const status = businessRecord(result)?.status;
     if (businessRecord(result)?.id !== entry.id || (status !== "active" && status !== "paused" && status !== "inactive")) throw badFrame();
-    this.publish({ ...this.state, schedules: (this.state.schedules ?? []).map((item) => item.id === entry.id ? { ...item, status } : item) });
+    const nextScheduledAt = businessRecord(businessRecord(result)?.record)?.scheduledAt;
+    this.publish({
+      ...this.state,
+      schedules: (this.state.schedules ?? []).map((item) => item.id === entry.id ? {
+        ...item,
+        status,
+        ...(typeof nextScheduledAt === "string" && nextScheduledAt ? { scheduledAt: nextScheduledAt } : {}),
+      } : item),
+    });
   }
 
   private resetFile(): void {

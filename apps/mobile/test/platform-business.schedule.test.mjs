@@ -86,3 +86,109 @@ test("conversation export orders user and assistant text and skips other items",
   assert.match(ready.status === "ready" ? ready.markdown : "", /## 你\n\n你好\n\n## 助手\n\n好/);
   assert.equal(renderConversationMarkdown({ hasMore: false, items: [] }).status, "empty");
 });
+
+test("schedule get, update CAS without operationId, conflict non-retry, and history paging", async (t) => {
+  const calls = [];
+  const f = fixture({ shared: true });
+  let entry = {
+    id: "sch-2",
+    sessionId: "S",
+    title: "每日播报",
+    prompt: "生成日报",
+    scheduledAt: "2026-11-24T01:00:00.000Z",
+    kind: "daily",
+    time: "09:00:00",
+    timeZone: "Asia/Shanghai",
+    status: "active",
+  };
+  let atEntry = {
+    id: "sch-at",
+    sessionId: "S",
+    title: "单次检查",
+    prompt: "检查构建",
+    scheduledAt: "2026-12-01T01:00:00.000Z",
+    kind: "at",
+    status: "active",
+  };
+  let triggerConflict = false;
+  const { store } = await connectShared(t, f, { rpc: ({ method, args }) => {
+    calls.push({ method, args });
+    if (method === "host/info") return ok({ caps: [...CAPS, "schedule/update", "schedule/history"] });
+    if (method === "session/list") return ok({ items: [{ sessionId: "S", title: "计划会话" }] });
+    if (method === "schedule/catalog") return ok({ schedules: [entry, atEntry] });
+    if (method === "schedule/get") return ok({ schedule: args.id === atEntry.id ? atEntry : entry });
+    if (method === "schedule/update") {
+      if (triggerConflict) return { ok: false, error: { code: "schedule/conflict" } };
+      if (args.id === atEntry.id) {
+        atEntry = {
+          ...atEntry,
+          ...(args.title ? { title: args.title } : {}),
+          ...(args.prompt ? { prompt: args.prompt } : {}),
+          ...(args.change?.kind === "at" && typeof args.change.at === "string" ? { scheduledAt: args.change.at } : {}),
+        };
+        return ok({ schedule: atEntry });
+      }
+      entry = {
+        ...entry,
+        ...(args.title ? { title: args.title } : {}),
+        ...(args.prompt ? { prompt: args.prompt } : {}),
+      };
+      return ok({ schedule: entry });
+    }
+    if (method === "schedule/history") {
+      if (args.before === "m-2") {
+        return ok({
+          id: entry.id,
+          records: [{ scheduledAt: "2026-11-22T01:00:00.000Z", deliveredAt: "2026-11-22T01:00:02.000Z", messageId: "m-1" }],
+          earlierRecordsUnavailable: true,
+          earlierRecordsPruned: true,
+          retention: { days: 30, records: 100 },
+        });
+      }
+      return ok({
+        id: entry.id,
+        records: [{ scheduledAt: "2026-11-23T01:00:00.000Z", deliveredAt: "2026-11-23T01:00:01.000Z", messageId: "m-2", prompt: "生成日报" }],
+        earlierRecordsUnavailable: false,
+        earlierRecordsPruned: false,
+        retention: { days: 30, records: 100 },
+        nextBefore: "m-2",
+      });
+    }
+    return ok({});
+  } });
+  await store.loadSchedules();
+  const refreshed = await store.getSchedule("S", "sch-2");
+  assert.equal(refreshed.title, "每日播报");
+
+  await assert.rejects(() => store.updateSchedule(refreshed, {}), { code: "schedule/invalid-params" });
+  await assert.rejects(() => store.updateSchedule(refreshed, { change: { kind: "every", every_seconds: 1800 } }), { code: "schedule/unsupported" });
+
+  const updated = await store.updateSchedule(refreshed, { title: "新版播报" });
+  assert.equal(updated.title, "新版播报");
+  assert.equal(updated.kind, "daily");
+  assert.equal(updated.time, "09:00:00");
+  assert.equal(updated.timeZone, "Asia/Shanghai");
+  assert.equal(store.getSnapshot().schedules[0].title, "新版播报");
+  const updateCall = calls.find((call) => call.method === "schedule/update");
+  assert.equal("operationId" in updateCall.args, false);
+  assert.equal(updateCall.args.expectedStatus, "active");
+
+  const updatedAt = await store.updateSchedule(atEntry, {
+    title: "单次提醒",
+    change: { kind: "at", at: "2026-12-01T09:30:00+08:00" },
+  });
+  assert.equal(updatedAt.title, "单次提醒");
+  assert.equal(updatedAt.scheduledAt, "2026-12-01T09:30:00+08:00");
+
+  triggerConflict = true;
+  const beforeUpdateCount = calls.filter((call) => call.method === "schedule/update").length;
+  await assert.rejects(() => store.updateSchedule(updated, { prompt: "新内容" }), { code: "schedule/conflict" });
+  assert.equal(calls.filter((call) => call.method === "schedule/update").length, beforeUpdateCount + 1);
+
+  const page1 = await store.loadScheduleHistory("S", "sch-2", { limit: 20 });
+  assert.equal(page1.records.length, 1);
+  assert.equal(page1.nextBefore, "m-2");
+  const page2 = await store.loadScheduleHistory("S", "sch-2", { before: page1.nextBefore });
+  assert.equal(page2.records[0].messageId, "m-1");
+  assert.equal(page2.earlierRecordsPruned, true);
+});

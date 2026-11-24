@@ -1,4 +1,4 @@
-import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ModelSelection, type QuestionItem } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
 import { Directory } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AppState, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
@@ -12,7 +12,7 @@ import { renderConversationMarkdown } from "../chat/conversation-export.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
 import { appendMessageQuote } from "../chat/message-quote.ts";
 import { latestTurnRunning, orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
-import type { ChatItem, ChatToolItem } from "../contracts/chat.ts";
+import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import type { SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
 import { deliverablePreviewAction } from "../preview/deliverable-view.ts";
 import { previewMode } from "../preview/model.ts";
@@ -23,17 +23,21 @@ import type { PlatformBusinessState, PlatformBusinessStore } from "../store/plat
 import { platformScopeKey } from "../store/platform-scope.ts";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import { SESSION_AVATAR_LABELS, sessionAvatarFromChat } from "../ui/brand/session-avatar-status.ts";
+import { JobOutputView, SubagentHistoryView } from "../ui/codex/ActivityDetailViews.tsx";
+import { appendJobOutput, oldestRecordSeq, type JobOutputBuffer } from "../ui/codex/activity-helpers.ts";
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
 import { ChatRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
-import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, StopIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "../ui/codex/Primitives.tsx";
 import { QuestionRequestCard } from "../ui/codex/QuestionRequestCard.tsx";
 import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
 import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
+import { PermissionPresetIcon, SessionPermissionPicker, SessionPresetPicker } from "../ui/codex/SessionPermissionPicker.tsx";
+import { imageFilenameWithExt, isHighRiskPermissionPreset, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { SessionProgressStrip } from "../ui/codex/SessionProgressStrip.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
@@ -49,17 +53,34 @@ const DRAFT_LIMIT = 4000;
 type Pending = PlatformBusinessState["pending"][number];
 type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
 type Draft = { text: string; attachments: DraftAttachment[]; skill?: string | undefined };
-type BasicSheet = "session" | "more" | "activity" | "plugins" | "queue" | "access" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
-type Sheet = BasicSheet | "commands" | "model";
+type BasicSheet = "session" | "more" | "activity" | "job-output" | "subagent-history" | "plugins" | "queue" | "access" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
+type Sheet = BasicSheet | "commands" | "model" | "permission" | "preset";
 type ModelView = Awaited<ReturnType<PlatformBusinessStore["loadSessionModel"]>>;
 type LoadState = { loading?: boolean; error?: string };
 type FileSelection = DeliverableTarget & { mode: "preview" | "download"; fromList: boolean };
 type FileFailure = { message: string; retry?: boolean; download?: boolean };
+type JobDetailState = { job: SessionJob; buffer: JobOutputBuffer | null; loading: boolean; error?: string | undefined; autoRefresh: boolean };
+type SubagentDetailState = {
+  subagent: SessionSubagent;
+  records: readonly SessionRecord[];
+  cursor: number | null;
+  hasMore: boolean;
+  truncated: boolean;
+  loading: boolean;
+  loadingOlder: boolean;
+  error?: string | undefined;
+};
+type ImagePreviewState = {
+  attachment: ChatAttachmentView;
+  loading: boolean;
+  file?: { name: string; mediaType: ImageMediaType; bytes: Uint8Array; width: number; height: number } | undefined;
+  error?: { message: string; retry?: boolean } | undefined;
+};
 
 const sheetTitles: Record<BasicSheet, string> = {
-  session: "会话详情", more: "更多操作", activity: "目标与活动", plugins: "插件交互", queue: "发送队列",
-  access: "访问与分叉", files: "交付文件", preview: "文件预览", attachments: "添加附件",
-  tool: "工具调用", reasoning: "思考过程", "send-options": "发送选项",
+  session: "会话详情", more: "更多操作", activity: "目标与活动", "job-output": "后台任务输出", "subagent-history": "子代理记录",
+  plugins: "插件交互", queue: "发送队列", access: "访问与分叉", files: "交付文件", preview: "文件预览",
+  attachments: "添加附件", tool: "工具调用", reasoning: "思考过程", "send-options": "发送选项",
 };
 
 function isTurnRunning(state: PlatformBusinessState, sessionId: string): boolean {
@@ -81,6 +102,11 @@ function failureLabel(error: unknown, fallback: string): string {
     case "session/steer-unavailable": return "当前回合暂时无法介入，草稿已保留";
     case "session/agent-busy": return "本轮结束后可修改";
     case "control/model-unavailable": return "此电脑暂时无法切换模型";
+    case "control/permission-unavailable": return "此电脑暂未开放权限预设切换";
+    case "control/invalid-permission": return "所选权限预设无效，请刷新后重试";
+    case "control/preset-unavailable": return "此电脑暂未开放 Agent 预设切换";
+    case "agent-preset/locked": return "会话已开始，Agent 预设不可修改";
+    case "agent-preset/not-found": return "所选 Agent 预设已不可用，请刷新后重试";
     case "attachment/not-found":
     case "attachment/expired": return "附件已过期或不可用，请移除并重新添加";
     case "operation/unknown":
@@ -111,6 +137,24 @@ function fileFailure(error: unknown, fallback: string): FileFailure {
     case "file/unavailable": return { message: "暂时无法读取源文件", retry: true };
     case "protocol/unsupported-capability": return { message: "此电脑未提供交付文件读取" };
     default: return { message: fallback, retry: true };
+  }
+}
+
+function attachmentFailure(error: unknown): { message: string; retry?: boolean } {
+  switch (error instanceof PlatformBusinessRpcError ? error.code : null) {
+    case "protocol/args-invalid":
+    case "session/attachment-invalid": return { message: "此图片引用无效或完整性校验失败" };
+    case "session/attachment-too-large": return { message: "历史图片超出大小或像素上限" };
+    case "session/attachment-busy": return { message: "历史图片读取繁忙，请稍后重试", retry: true };
+    case "session/attachment-unavailable":
+    case "protocol/unsupported-capability": return { message: "此电脑暂不支持读取历史图片" };
+    case "session/attachment-read-failed": return { message: "未能从电脑读取此图片", retry: true };
+    case "resource/not-found":
+    case "session/not-found":
+    case "permission/denied": return { message: "此会话已不可用，可能已失去访问权限" };
+    case "authority/unavailable":
+    case "transport/request-timeout": return { message: "读取历史图片超时或连接不可用", retry: true };
+    default: return { message: "无法读取历史图片", retry: true };
   }
 }
 
@@ -214,6 +258,17 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [forkNotice, setForkNotice] = useState("");
   const [pendingApproval, setPendingApproval] = useState<Pending | null>(null);
   const [goalDraft, setGoalDraft] = useState("");
+  const [jobDetail, setJobDetail] = useState<JobDetailState | null>(null);
+  const jobDetailRef = useRef(jobDetail);
+  jobDetailRef.current = jobDetail;
+  const jobDetailVersion = useRef(0);
+  const [subagentDetail, setSubagentDetail] = useState<SubagentDetailState | null>(null);
+  const subagentDetailRef = useRef(subagentDetail);
+  subagentDetailRef.current = subagentDetail;
+  const subagentVersion = useRef(0);
+  const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
+  const [imagePreviewNotice, setImagePreviewNotice] = useState("");
+  const imagePreviewAbort = useRef<AbortController | null>(null);
 
   useEffect(() => () => pluginClipboard?.retire(), [pluginClipboard]);
 
@@ -349,6 +404,19 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     !state.caps.includes("session/settings/update") || !state.caps.includes("control/catalog") ? "此电脑仅提供只读会话模型" :
     ownerOnlyReason ?? (modelRunning ? "本轮结束后可修改" :
       modelView?.catalog?.canSelectModel === false ? "此电脑未开放模型选择" : undefined);
+  const permissionOptions = modelView?.catalog?.permissions ?? [];
+  const currentPermission = modelView?.settings.permission;
+  const permissionHighRisk = Boolean(currentPermission && isHighRiskPermissionPreset(currentPermission));
+  const permissionUnavailable = !canReadModel ? "此电脑未提供权限预设设置" :
+    !state.caps.includes("session/settings/update") || !state.caps.includes("control/catalog") ? "此电脑仅提供只读权限预设" :
+    ownerOnlyReason ?? (modelView?.catalog?.canSelectPermission === false ? "此电脑未开放权限预设切换" : undefined);
+  const presetOptions = modelView?.catalog?.presets ?? [];
+  const currentPreset = modelView?.settings.preset;
+  const presetLocked = modelView?.settings.blank === false;
+  const presetUnavailable = !canReadModel ? "此电脑未提供 Agent 预设设置" :
+    !state.caps.includes("session/settings/update") || !state.caps.includes("control/catalog") ? "此电脑仅提供只读 Agent 预设" :
+    ownerOnlyReason ?? (presetLocked ? "会话已开始，Agent 预设不可修改" : modelRunning ? "本轮结束后可修改" :
+      modelView?.catalog?.canSelectPreset === false ? "此电脑未开放 Agent 预设切换" : undefined);
   const commandUnavailable = ownerOnlyReason ?? (!state.caps.includes("command/execute") ? "此电脑仅提供命令目录" : undefined);
   const queue = state.caps.includes("session/projections") ? state.chat?.queue : undefined;
   const queueCount = queue?.status === "ready" ? queue.items.length : 0;
@@ -413,10 +481,30 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   useEffect(() => {
     setExportPreview(null);
     setExportNotice("");
+    setJobDetail(null);
+    setSubagentDetail(null);
+    imagePreviewAbort.current?.abort();
+    imagePreviewAbort.current = null;
+    setImagePreview(null);
+    setImagePreviewNotice("");
+    return () => {
+      imagePreviewAbort.current?.abort();
+      imagePreviewAbort.current = null;
+    };
   }, [business, owner, sessionId]);
   useEffect(() => { reloadModel(); }, [business, owner, sessionId, canReadModel]);
   const openModel = () => {
     openSheet("model");
+    reloadModel();
+  };
+  const openPermission = (push = false) => {
+    if (push) pushSheet("permission");
+    else openSheet("permission");
+    reloadModel();
+  };
+  const openPreset = (push = false) => {
+    if (push) pushSheet("preset");
+    else openSheet("preset");
     reloadModel();
   };
   const applyModel = (model: ModelSelection) => run(async () => {
@@ -433,6 +521,50 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       return "会话模型设置已更新";
     } catch (error) {
       if (current()) setModelRead({ error: failureLabel(error, "未能应用模型设置") });
+    } finally {
+      if (current()) setModelSaving(false);
+    }
+  });
+  const applyPermission = (permissionId: string) => run(async () => {
+    modelReadVersion.current += 1;
+    setModelSaving(true);
+    try {
+      const latest = business.getSnapshot();
+      const stillOwner = latest.mode !== "shared" || (latest.access !== null && latest.access.ownerAccountId === owner?.accountId);
+      if (!current() || !stillOwner || !latest.caps.includes("session/settings/update") || !latest.caps.includes("control/catalog")
+        || modelRead.loading || modelRead.error || modelView === null || modelView.catalog?.canSelectPermission === false
+        || !modelView.catalog?.permissions.some((option) => option.id === permissionId)) {
+        throw new PlatformBusinessRpcError("control/permission-unavailable");
+      }
+      const settings = await business.updateSessionPermission(permissionId);
+      if (!current()) return;
+      setModelView({ ...modelView, settings });
+      if (sheetOpenRef.current === "permission") {
+        popSheet();
+      }
+      return "会话权限预设已更新";
+    } catch (error) {
+      if (current()) setModelRead({ error: failureLabel(error, "未能应用权限预设") });
+    } finally {
+      if (current()) setModelSaving(false);
+    }
+  });
+  const applyPreset = (presetId: string) => run(async () => {
+    modelReadVersion.current += 1;
+    setModelSaving(true);
+    try {
+      if (presetUnavailable || modelRead.loading || modelRead.error || modelView === null || !modelView.settings.blank) {
+        throw new PlatformBusinessRpcError("control/preset-unavailable");
+      }
+      const settings = await business.updateSessionPreset(presetId);
+      if (!current()) return;
+      setModelView({ ...modelView, settings });
+      if (sheetOpenRef.current === "preset") {
+        popSheet();
+      }
+      return "会话 Agent 预设已更新";
+    } catch (error) {
+      if (current()) setModelRead({ error: failureLabel(error, "未能应用 Agent 预设") });
     } finally {
       if (current()) setModelSaving(false);
     }
@@ -535,6 +667,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       fileAttempt.current = null;
       setFileStatus(null);
       business.closeFile();
+    } else if (sheetOpenRef.current === "job-output") {
+      jobDetailVersion.current += 1;
+      setJobDetail(null);
+    } else if (sheetOpenRef.current === "subagent-history") {
+      subagentVersion.current += 1;
+      setSubagentDetail(null);
     }
     updateSheetStack((previous) => previous.slice(0, -1));
   };
@@ -546,8 +684,176 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       setFileStatus(null);
       business.closeFile();
     }
+    jobDetailVersion.current += 1;
+    subagentVersion.current += 1;
+    setJobDetail(null);
+    setSubagentDetail(null);
     sheetOpenRef.current = null;
     updateSheetStack(() => []);
+  };
+  const openActivitySheet = (push: boolean) => {
+    if (push) pushSheet("activity");
+    else openSheet("activity");
+    const snapshot = business.getSnapshot();
+    if (snapshot.caps.includes("session/goal/get") && snapshot.goal === null) {
+      void business.loadGoal().catch(() => undefined);
+    }
+    if (snapshot.caps.includes("session/activity") && snapshot.activity === null) {
+      void business.refreshActivity().catch(() => undefined);
+    }
+  };
+  const loadJobOutput = (job: SessionJob, fromStart = false) => {
+    if (!current() || !state.caps.includes("session/job/output")) return;
+    const version = ++jobDetailVersion.current;
+    const existing = jobDetailRef.current;
+    const isSameJob = existing?.job.id === job.id;
+    const from = fromStart ? 0 : (isSameJob ? existing.buffer?.next ?? 0 : 0);
+    setJobDetail((previous) => ({
+      job: previous?.job.id === job.id ? previous.job : job,
+      buffer: fromStart || previous?.job.id !== job.id ? null : previous.buffer,
+      loading: true,
+      autoRefresh: previous?.job.id === job.id ? previous.autoRefresh : job.status === "running",
+    }));
+    void business.readJobOutput(job.id, { from }).then((response) => {
+      if (!current() || version !== jobDetailVersion.current) return;
+      setJobDetail((previous) => {
+        const prevBuffer = !fromStart && previous?.job.id === response.job.id ? previous.buffer : null;
+        const buffer = appendJobOutput(prevBuffer, response);
+        return {
+          job: response.job,
+          buffer,
+          loading: false,
+          autoRefresh: response.job.status === "running" && (previous?.autoRefresh ?? false),
+        };
+      });
+    }).catch((error: unknown) => {
+      if (!current() || version !== jobDetailVersion.current) return;
+      setJobDetail((previous) => previous ? {
+        ...previous,
+        loading: false,
+        autoRefresh: false,
+        error: failureLabel(error, "无法读取后台任务输出"),
+      } : null);
+    });
+  };
+  const openJobOutput = (job: SessionJob) => {
+    pushSheet("job-output");
+    loadJobOutput(job, true);
+  };
+  useEffect(() => {
+    if (sheet !== "job-output" || !jobDetail?.autoRefresh || jobDetail.job.status !== "running") return;
+    const timer = setInterval(() => {
+      const latest = jobDetailRef.current;
+      if (!current() || sheetOpenRef.current !== "job-output" || !latest || !latest.autoRefresh || latest.loading || AppState.currentState !== "active") {
+        return;
+      }
+      if (latest.job.status !== "running") return;
+      loadJobOutput(latest.job, false);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [sheet, jobDetail?.autoRefresh, jobDetail?.job.id, jobDetail?.job.status]);
+  const openSubagentHistory = (subagent: SessionSubagent) => {
+    if (!current() || !state.caps.includes("session/activity/history")) return;
+    const version = ++subagentVersion.current;
+    pushSheet("subagent-history");
+    setSubagentDetail({
+      subagent,
+      records: [],
+      cursor: null,
+      hasMore: false,
+      truncated: false,
+      loading: true,
+      loadingOlder: false,
+    });
+    void business.loadSubagentHistory(subagent.id).then((page) => {
+      if (!current() || version !== subagentVersion.current) return;
+      setSubagentDetail({
+        subagent,
+        records: page.records,
+        cursor: page.cursor,
+        hasMore: page.hasMore,
+        truncated: page.truncated,
+        loading: false,
+        loadingOlder: false,
+      });
+    }).catch((error: unknown) => {
+      if (!current() || version !== subagentVersion.current) return;
+      setSubagentDetail((previous) => previous ? {
+        ...previous,
+        loading: false,
+        error: failureLabel(error, "无法读取子代理记录"),
+      } : null);
+    });
+  };
+  const loadOlderSubagentHistory = () => {
+    const activeDetail = subagentDetailRef.current;
+    if (!current() || !activeDetail || activeDetail.cursor === null || !activeDetail.hasMore || activeDetail.loadingOlder || activeDetail.loading) {
+      return;
+    }
+    const beforeSeq = oldestRecordSeq(activeDetail.records);
+    if (beforeSeq === undefined) return;
+    const version = ++subagentVersion.current;
+    setSubagentDetail((previous) => previous ? { ...previous, loadingOlder: true, error: undefined } : null);
+    void business.loadSubagentHistory(activeDetail.subagent.id, {
+      throughSeq: activeDetail.cursor,
+      beforeSeq,
+    }).then((page) => {
+      if (!current() || version !== subagentVersion.current) return;
+      setSubagentDetail((previous) => {
+        if (!previous || previous.subagent.id !== page.childSessionId) return previous;
+        const existingSeqs = new Set(previous.records.map((item) => item.event.seq));
+        const older = page.records.filter((item) => !existingSeqs.has(item.event.seq));
+        return {
+          ...previous,
+          records: [...older, ...previous.records],
+          hasMore: page.hasMore,
+          truncated: previous.truncated || page.truncated,
+          loadingOlder: false,
+        };
+      });
+    }).catch((error: unknown) => {
+      if (!current() || version !== subagentVersion.current) return;
+      setSubagentDetail((previous) => previous ? {
+        ...previous,
+        loadingOlder: false,
+        error: failureLabel(error, "未能加载更早的子代理记录"),
+      } : null);
+    });
+  };
+  const closeImagePreview = () => {
+    imagePreviewAbort.current?.abort();
+    imagePreviewAbort.current = null;
+    setImagePreview(null);
+    setImagePreviewNotice("");
+  };
+  const openImageAttachment = (attachment: ChatAttachmentView) => {
+    if (!current() || !state.caps.includes(CAP_SESSION_ATTACHMENT) || !attachment.attachmentId) return;
+    imagePreviewAbort.current?.abort();
+    const controller = new AbortController();
+    imagePreviewAbort.current = controller;
+    setImagePreviewNotice("");
+    setImagePreview({ attachment, loading: true });
+    void business.readSessionAttachment(attachment.attachmentId, controller.signal).then((loaded) => {
+      if (!current() || controller.signal.aborted || imagePreviewAbort.current !== controller) return;
+      setImagePreview({
+        attachment,
+        loading: false,
+        file: {
+          name: imageFilenameWithExt(attachment.name, loaded.mediaType),
+          mediaType: loaded.mediaType,
+          bytes: loaded.bytes,
+          width: loaded.width,
+          height: loaded.height,
+        },
+      });
+    }).catch((error: unknown) => {
+      if (!current() || controller.signal.aborted || imagePreviewAbort.current !== controller) return;
+      setImagePreview({
+        attachment,
+        loading: false,
+        error: attachmentFailure(error),
+      });
+    });
   };
   const refresh = () => run(async () => {
     setRefreshing(true);
@@ -690,15 +996,31 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
         {(state.caps.includes("file") || state.caps.includes("session/goal/get") || state.caps.includes("session/activity") ||
-          queue || (!canWrite && canReadModel) || !canWrite && (canListCommands || canListSkills) ||
+          queue || canReadModel || !canWrite && (canListCommands || canListSkills) ||
           state.caps.includes("plugin/interactions/v1") || accessAvailable || state.canFork || state.chat !== null) && (
           <Card style={cardGroup}>
             {state.caps.includes("file") && <SheetRow title="交付文件" trailing={<ChevronRightIcon color={colors.textSecondary} />} onPress={() => {
               pushSheet("files");
               if (business.getSnapshot().files === null) refreshFiles();
             }} />}
-            {(state.caps.includes("session/goal/get") || state.caps.includes("session/activity")) && menu("目标与活动", "activity")}
+            {(state.caps.includes("session/goal/get") || state.caps.includes("session/activity")) && (
+              <SheetRow title="目标与活动" onPress={() => openActivitySheet(true)} trailing={<ChevronRightIcon color={colors.textSecondary} />} />
+            )}
             {queue && menu("发送队列", "queue", queueStripSummary(queue, 0, { online: true, supported: true }))}
+            {canReadModel && <SheetRow
+              title="权限预设"
+              note={permissionOptionLabel(currentPermission, permissionOptions)}
+              icon={<PermissionPresetIcon id={currentPermission} size={18} color={permissionHighRisk ? colors.danger : colors.textSecondary} />}
+              onPress={() => openPermission(true)}
+              trailing={<ChevronRightIcon color={colors.textSecondary} />}
+            />}
+            {canReadModel && <SheetRow
+              title="Agent 预设"
+              note={presetOptionLabel(currentPreset, presetOptions)}
+              icon={<SparkIcon size={16} color={colors.textSecondary} />}
+              onPress={() => openPreset(true)}
+              trailing={<ChevronRightIcon color={colors.textSecondary} />}
+            />}
             {!canWrite && canReadModel && <SheetRow title="模型与思考强度" onPress={openModel} trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
             {(!canWrite && (canListCommands || canListSkills) || state.caps.includes("plugin/interactions/v1") ||
               accessAvailable || state.canFork || state.chat !== null) && menu("更多操作", "more")}
@@ -759,9 +1081,28 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             <Text style={muted}>当前没有运行中的子代理或后台任务</Text>
           )}
           {state.activity?.subagents.map((agent) => (
-            <View key={agent.id} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-              <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>{`子代理 · ${agent.label ?? agent.id}`}</Text>
-              <Badge label={agent.activity} tone={agent.activity === "running" ? "running" : "idle"} />
+            <View
+              key={agent.id}
+              style={{
+                gap: metrics.space.xs,
+                paddingTop: metrics.space.xs,
+                paddingLeft: Math.min(3, Math.max(0, agent.depth - 1)) * 12,
+                borderTopWidth: 1,
+                borderTopColor: colors.hairline,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                <Text style={text(fonts.small, { color: colors.text, weight: "500", flex: 1 })}>{`子代理 · ${agent.label ?? agent.id}`}</Text>
+                <Badge label={agent.activity} tone={agent.activity === "running" ? "running" : "idle"} />
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+                  {`${agent.mode}${agent.diagnostic ? ` · ${agent.diagnostic}` : ""}`}
+                </Text>
+                {agent.historyAvailable && state.caps.includes("session/activity/history") && (
+                  <ActionButton label="查看记录" size="sm" disabled={busy} onPress={() => openSubagentHistory(agent)} />
+                )}
+              </View>
             </View>
           ))}
           {state.activity?.jobs.map((job) => (
@@ -770,17 +1111,68 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
                 <Text style={text(fonts.small, { color: colors.text, weight: "500", flex: 1 })}>{job.label}</Text>
                 <Badge label={job.status} tone={job.status === "running" ? "running" : job.status === "failed" ? "danger" : "idle"} />
               </View>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+                {`${job.kind} · 输出 ${formatByteSize(job.output.total)}`}
+              </Text>
               {job.progress ? <Text style={muted}>{job.progress}</Text> : null}
-              {state.activity?.support.jobKill === true && job.status === "running" && state.caps.includes("session/job/kill") && (
-                <ActionButton label={`停止 ${job.label}`} size="sm" variant="danger" disabled={busy}
-                  onPress={() => run(async () => { await business.killJob(job.id); return "已请求停止任务"; })} />
-              )}
+              {job.detail ? <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{job.detail}</Text> : null}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+                {state.activity?.support.jobOutput === true && state.caps.includes("session/job/output") && (
+                  <ActionButton label="查看输出" size="sm" disabled={busy} onPress={() => openJobOutput(job)} />
+                )}
+                {state.activity?.support.jobKill === true && job.status === "running" && state.caps.includes("session/job/kill") && (
+                  <ActionButton label={`停止 ${job.label}`} size="sm" variant="danger" disabled={busy}
+                    onPress={() => run(async () => { await business.killJob(job.id); return "已请求停止任务"; })} />
+                )}
+              </View>
             </View>
           ))}
         </Card>}
       </>;
       break;
     }
+    case "job-output":
+      sheetBody = jobDetail && (
+        <JobOutputView
+          job={jobDetail.job}
+          buffer={jobDetail.buffer}
+          loading={jobDetail.loading}
+          error={jobDetail.error}
+          busy={busy}
+          canKill={state.activity?.support.jobKill === true && state.caps.includes("session/job/kill")}
+          autoRefresh={jobDetail.autoRefresh}
+          onToggleAutoRefresh={() => setJobDetail((previous) => previous ? { ...previous, autoRefresh: !previous.autoRefresh } : null)}
+          onRefresh={(fromStart = false) => {
+            if (jobDetailRef.current) loadJobOutput(jobDetailRef.current.job, fromStart);
+          }}
+          onCopyText={copyText}
+          onKill={state.activity?.support.jobKill === true && jobDetail.job.status === "running" && state.caps.includes("session/job/kill")
+            ? () => run(async () => {
+              await business.killJob(jobDetail.job.id);
+              if (jobDetailRef.current) loadJobOutput(jobDetailRef.current.job, false);
+              return "已请求停止任务";
+            })
+            : undefined}
+        />
+      );
+      break;
+    case "subagent-history":
+      sheetBody = subagentDetail && (
+        <SubagentHistoryView
+          subagent={subagentDetail.subagent}
+          records={subagentDetail.records}
+          cursor={subagentDetail.cursor}
+          hasMore={subagentDetail.hasMore}
+          truncated={subagentDetail.truncated}
+          loading={subagentDetail.loading}
+          loadingOlder={subagentDetail.loadingOlder}
+          error={subagentDetail.error}
+          onRefresh={() => openSubagentHistory(subagentDetail.subagent)}
+          onLoadOlder={loadOlderSubagentHistory}
+          onCopyText={copyText}
+        />
+      );
+      break;
     case "send-options":
       sheetBody = <Card style={cardGroup}>
         <SheetRow title="排队发送" note="当前回合结束后处理" onPress={() => send()} />
@@ -1025,7 +1417,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       todos={state.chat?.todos}
       goal={state.chat?.goal ?? state.goal?.goal}
       onOpenActivity={(state.caps.includes("session/goal/get") || state.caps.includes("session/activity"))
-        ? () => openSheet("activity")
+        ? () => openActivitySheet(false)
         : undefined}
     />
     <KeyboardViewport>
@@ -1046,13 +1438,22 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         renderItem={({ item }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
           onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
           onQuoteMessage={canWrite && draftReady ? quoteMessage : undefined}
-          {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})} />} />
+          {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})}
+          {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} />} />
       {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText}
         onSend={() => send()} onSendOptions={activeTurn && state.following ? () => openSheet("send-options") : undefined}
         onAttachments={() => openSheet("attachments")} onCommands={() => openCommands()} onVoice={startVoice}
         modelControl={{ label: currentModelOption?.label ?? currentModel?.model ?? "模型设置",
           effort: currentModel && (currentModel.reasoningEffort !== undefined || currentModelOption?.reasoningEfforts?.length) ?
             modelEffortLabel(currentModel.reasoningEffort) : undefined, onPress: openModel }}
+        {...(canReadModel && (permissionOptions.length > 0 || currentPermission !== undefined) ? {
+          permissionControl: {
+            id: currentPermission,
+            label: permissionOptionLabel(currentPermission, permissionOptions),
+            highRisk: permissionHighRisk,
+            onPress: () => openPermission(false),
+          },
+        } : {})}
         voiceLabel={voiceLabel} voiceBusy={voiceBusy} voiceDisabled={voiceDisabled}
         sendLabel={activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
@@ -1088,6 +1489,21 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       {...(modelUnavailable && { unavailableReason: modelUnavailable })}
       applyNote="应用后，宿主也会尝试将这组设置保存为此电脑新会话的默认值。"
       onRetry={reloadModel} onApply={applyModel} />}
+    {sheet === "permission" && <SessionPermissionPicker visible onClose={closeSheet}
+      onBack={sheetStack.length > 1 ? popSheet : undefined} bottomInset={insets.bottom}
+      permissions={permissionOptions} current={currentPermission}
+      loading={modelRead.loading ?? false} saving={modelSaving} error={modelRead.error}
+      unavailableReason={permissionUnavailable}
+      computerTitle={computerTitle || state.hostLabel || "当前电脑"} sessionTitle={title}
+      applyNote="权限预设立即对当前会话生效；运行中切换需等待当前工具完成。"
+      onRetry={reloadModel} onSelect={applyPermission} />}
+    {sheet === "preset" && <SessionPresetPicker visible onClose={closeSheet}
+      onBack={sheetStack.length > 1 ? popSheet : undefined} bottomInset={insets.bottom}
+      presets={presetOptions} current={currentPreset}
+      loading={modelRead.loading ?? false} saving={modelSaving} error={modelRead.error}
+      unavailableReason={presetUnavailable}
+      applyNote="Agent 预设仅可在未开始对话的空白会话中切换。"
+      onRetry={reloadModel} onSelect={applyPreset} />}
     {sheet === "commands" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom}
       initialTab={canListCommands || !canListSkills ? "commands" : "skills"}
       {...(state.commands && { commands: state.commands })} {...(state.skills && { skills: state.skills })}
@@ -1101,7 +1517,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       executing={commandRunning} {...(commandError && { executionError: commandError })}
       onRetryCommands={() => reloadCatalog("commands")} onRetrySkills={() => reloadCatalog("skills")}
       onExecute={executeCommand} onInsertSkill={insertSkill} />}
-    {sheet !== null && sheet !== "model" && sheet !== "commands" && sheet !== "preview" && (
+    {sheet !== null && sheet !== "model" && sheet !== "permission" && sheet !== "preset" && sheet !== "commands" && sheet !== "preview" && (
       <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
         title={sheetTitles[sheet]} bottomInset={insets.bottom}
         avoidKeyboard={sheet === "access" || sheet === "activity" || sheet === "queue"}>
@@ -1174,6 +1590,37 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             if (mounted.current) setExportNotice("暂时无法导出会话");
           });
         }}
+      />
+    )}
+    {imagePreview !== null && (
+      <DeliverablePreviewModal
+        visible
+        title={imagePreview.file?.name ?? imagePreview.attachment.name}
+        subtitle={imagePreview.file
+          ? `${imagePreview.file.width}×${imagePreview.file.height} · ${formatByteSize(imagePreview.file.bytes.byteLength)}`
+          : imagePreview.loading ? "正在读取历史图片…" : undefined}
+        file={imagePreview.file ? {
+          name: imagePreview.file.name,
+          mode: "image",
+          bytes: imagePreview.file.bytes,
+        } : null}
+        loading={imagePreview.loading}
+        busy={busy}
+        error={imagePreview.error}
+        notice={imagePreviewNotice}
+        onClose={closeImagePreview}
+        onRetry={imagePreview.error?.retry ? () => openImageAttachment(imagePreview.attachment) : undefined}
+        onSave={imagePreview.file ? {
+          label: "保存到手机",
+          onPress: () => {
+            const target = imagePreview.file;
+            if (!target) return;
+            setImagePreviewNotice("");
+            void saveBytesToPhone(target.name, target.bytes, target.mediaType, () => current())
+              .then((saved) => { if (saved && mounted.current) setImagePreviewNotice("已保存图片到选择的文件夹"); })
+              .catch(() => { if (mounted.current) setImagePreviewNotice("未保存图片"); });
+          },
+        } : undefined}
       />
     )}
     <ToastHost bottomOffset={insets.bottom + 116} />

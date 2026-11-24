@@ -166,3 +166,31 @@ test("a new-session command is confirmed explicitly and preserves unsent text", 
   assert.equal(calls.find(x => x.method === "command/execute").args.args, "sample");
   assert.equal(calls.some(x => x.method === "session/send"), false);
 });
+
+test("first send passes agentPreset on session/create and applies permission via session/settings/update", async (t) => {
+  const calls = [];
+  let createdPreset;
+  const result = await opened(t, { rpc: ({ method, args }) => {
+    calls.push({ method, args });
+    switch (method) {
+      case "session/list": return ok({ items: [] });
+      case "session/create":
+        createdPreset = args.agentPreset;
+        return ok({ sessionId: "new" });
+      case "session/settings/get":
+        return ok({ sessionId: args.sessionId, blank: true, running: false, preset: createdPreset, permission: "read-only" });
+      case "session/settings/update":
+        return ok({ sessionId: args.sessionId, blank: true, running: false, preset: createdPreset, permission: args.permission });
+      case "session/send":
+        return ok({ accepted: true });
+    }
+  } });
+  const draft = { text: "使用权限与预设", attachments: [], preset: "reviewer", permission: "workspace-write" };
+  await result.save(draft);
+  assert.equal(await result.store.sendNewSessionDraft(result.target, draft, result.options), "sent");
+  const createCall = calls.find(x => x.method === "session/create");
+  assert.equal(createCall.args.agentPreset, "reviewer");
+  const updateCall = calls.find(x => x.method === "session/settings/update");
+  assert.deepEqual(updateCall.args.permission, "workspace-write");
+  assert.equal("preset" in updateCall.args, false);
+});

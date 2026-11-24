@@ -78,7 +78,8 @@ test("distinct account, login, host, registration, binding, and workspace target
 test("codec preserves local attachments, selected options, receipt, and all operation kinds", () => {
   const expected = {
     text: "  找找附件里的内容\n", attachments: [image, file],
-    model: { provider: "codex", model: "gpt-6", reasoningEffort: "high" }, skill: "review-code", sessionId: "session-created-on-host",
+    model: { provider: "codex", model: "gpt-6", reasoningEffort: "high" },
+    preset: "coder", permission: "workspace-write", skill: "review-code", sessionId: "session-created-on-host",
   };
   for (const kind of ["create", "send", "command"]) {
     const saved = { ...expected, pending: { kind, operationId } };
@@ -111,6 +112,10 @@ test("codec rejects malformed fields, duplicate uploads, and unsupported persist
     { ...draft("x"), attachments: [{ ...image, mediaType: "image/svg+xml" }] },
     { ...draft("x"), model: { provider: " ", model: "model" } },
     { ...draft("x"), model: { provider: "one", model: "two", reasoningEffort: 2 } },
+    { ...draft("x"), preset: "  coder  " },
+    { ...draft("x"), preset: "coder\nline" },
+    { ...draft("x"), permission: "custom" },
+    { ...draft("x"), permission: "workspace write" },
     { ...draft("x"), skill: "../../skill" },
     { ...draft("x"), sessionId: "" },
     { ...draft("x"), pending: { kind: "model", operationId } },

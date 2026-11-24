@@ -1,11 +1,12 @@
-import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem, type ScheduleStatus } from "@dsh-mobile/protocol";
+import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, AppState, FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
-import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
 import type { NewSessionDraftTarget } from "../../chat/new-session-draft.ts";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
-import { ActionButton, Badge, Hint, ListRow, Pill, SectionHeader, text } from "./Primitives.tsx";
+import { ActionButton, Badge, Card, Hint, ListRow, Pill, SectionHeader, text } from "./Primitives.tsx";
+import { ScheduleDetailSheet } from "./ScheduleDetailSheet.tsx";
+import { SCHEDULE_STATUS_LABELS, formatScheduleRule, scheduleFailureLabel } from "./schedule-format.ts";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { formatRelativeTime, recentTurnLabels } from "./home-sessions.ts";
 import { ArchiveIcon, ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
@@ -46,7 +47,8 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const [refreshing, setRefreshing] = useState(false);
   const [initialListComplete, setInitialListComplete] = useState(false);
   const [notice, setNotice] = useState("");
-  const [sheet, setSheet] = useState<"workspaces" | "filter" | "schedules" | "session" | null>(null);
+  const [sheet, setSheet] = useState<"workspaces" | "filter" | "schedules" | "schedule-detail" | "session" | null>(null);
+  const [selectedScheduleKey, setSelectedScheduleKey] = useState<{ sessionId: string; id: string } | null>(null);
   const [search, setSearch] = useState(false);
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<{ query: string; ids: string[]; nextCursor?: string } | null>(null);
@@ -242,7 +244,13 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }
 
   const canManage = ["session/rename", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder"].some(cap => caps.includes(cap));
-  const closeSheet = () => setSheet(null);
+  const selectedSchedule = selectedScheduleKey && state.schedules
+    ? state.schedules.find(item => item.id === selectedScheduleKey.id && item.sessionId === selectedScheduleKey.sessionId)
+    : undefined;
+  const closeSheet = () => {
+    setSheet(null);
+    setSelectedScheduleKey(null);
+  };
   if (initialSessionFallback && state.sessions === null && !initialListComplete) return <>
     {renderHeader()}
     {notice ? <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
@@ -429,21 +437,69 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       bottomInset={insets.bottom} onClose={closeSheet}>
       <SheetRow icon={<RefreshIcon />} title="刷新定时计划" onPress={() => run(async () => { await business.loadSchedules(); }, "无法读取定时计划")} />
       {state.schedules?.length === 0 && <Hint style={{ paddingHorizontal: metrics.space.xl }}>暂无定时计划</Hint>}
-      {state.schedules?.map(item => <View key={item.id} style={{ padding: metrics.space.xl, gap: metrics.space.sm, borderBottomWidth: 1, borderBottomColor: colors.hairline }}>
-        <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{item.title}</Text>
-        <Text style={muted}>{`${scheduleStatusLabels[item.status]} · ${formatScheduledAt(item.scheduledAt)}`}</Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-          {item.status === "active" && caps.includes("schedule/pause") && <ActionButton label="暂停" size="sm" disabled={busy} onPress={() => run(async () => { await business.pauseSchedule(item); return "已暂停"; })} />}
-          {item.status === "paused" && caps.includes("schedule/resume") && <ActionButton label="继续" size="sm" disabled={busy} onPress={() => run(async () => { await business.resumeSchedule(item); return "已继续"; })} />}
-          {caps.includes("schedule/run") && item.status !== "inactive" && <ActionButton label="运行一次" size="sm" disabled={busy} onPress={() => run(async () => {
-            const outcome = await business.runSchedule(item);
-            return outcome === "unknown" ? "运行结果未知，请勿重复提交" : "已请求运行一次";
-          })} />}
-          {caps.includes("schedule/delete") && <ActionButton label="删除" size="sm" variant="danger" disabled={busy} onPress={() => run(async () => { await business.deleteSchedule(item); return "已删除"; })} />}
+      {state.schedules && state.schedules.length > 0 && (
+        <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.sm, gap: metrics.space.md }}>
+          {state.schedules.map(item => {
+            const ownerSession = sessionById.get(item.sessionId);
+            const tone = item.status === "active" ? "running" : item.status === "paused" ? "warn" : "muted";
+            return (
+              <Card key={`${item.sessionId}:${item.id}`}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                  <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{item.title}</Text>
+                  <Badge label={SCHEDULE_STATUS_LABELS[item.status]} tone={tone} />
+                </View>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>{formatScheduleRule(item)}</Text>
+                <Text style={text(fonts.tiny, { color: colors.textTertiary })}>
+                  {`${formatScheduledAt(item.scheduledAt)} · ${ownerSession?.title || item.sessionId}`}
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+                  <ActionButton label="详情 / 历史" size="sm" variant="primary" disabled={busy} onPress={() => {
+                    setNotice("");
+                    setSelectedScheduleKey({ sessionId: item.sessionId, id: item.id });
+                    setSheet("schedule-detail");
+                  }} />
+                  {item.status === "active" && caps.includes("schedule/pause") && <ActionButton label="暂停" size="sm" disabled={busy} onPress={() => run(async () => { await business.pauseSchedule(item); return "已暂停"; })} />}
+                  {item.status === "paused" && caps.includes("schedule/resume") && <ActionButton label="继续" size="sm" disabled={busy} onPress={() => run(async () => { await business.resumeSchedule(item); return "已继续"; })} />}
+                  {caps.includes("schedule/run") && item.status !== "inactive" && <ActionButton label="运行一次" size="sm" disabled={busy} onPress={() => run(async () => {
+                    const outcome = await business.runSchedule(item);
+                    return outcome === "unknown" ? "运行结果未知，请勿重复提交" : "已请求运行一次";
+                  })} />}
+                </View>
+              </Card>
+            );
+          })}
         </View>
-      </View>)}
-      {(busy || notice) && <Hint style={{ paddingHorizontal: metrics.space.xl }}>{busy ? "操作提交中…" : notice}</Hint>}
+      )}
+      {(busy || notice) && <Hint style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.sm }}>{busy ? "操作提交中…" : notice}</Hint>}
     </CodexSheet>
+    <ScheduleDetailSheet
+      visible={visible && sheet === "schedule-detail"}
+      entry={selectedSchedule}
+      sessionTitle={selectedSchedule ? sessionById.get(selectedSchedule.sessionId)?.title : undefined}
+      computerTitle={computerTitle ?? state.hostLabel ?? state.active?.hostId}
+      canUpdate={caps.includes("schedule/update")}
+      canHistory={caps.includes("schedule/history")}
+      canPause={caps.includes("schedule/pause")}
+      canResume={caps.includes("schedule/resume")}
+      canRun={caps.includes("schedule/run")}
+      canDelete={caps.includes("schedule/delete")}
+      canOpenSession={Boolean(canOpen && selectedSchedule && sessionById.has(selectedSchedule.sessionId))}
+      busy={busy}
+      bottomInset={insets.bottom}
+      onBack={() => setSheet("schedules")}
+      onClose={closeSheet}
+      onRefresh={(item) => business.getSchedule(item.sessionId, item.id)}
+      onUpdate={(item, patch) => business.updateSchedule(item, patch)}
+      onLoadHistory={(item, opts) => business.loadScheduleHistory(item.sessionId, item.id, opts)}
+      onPause={(item) => business.pauseSchedule(item)}
+      onResume={(item) => business.resumeSchedule(item)}
+      onRun={(item) => business.runSchedule(item)}
+      onDelete={(item) => business.deleteSchedule(item)}
+      onOpenSession={(sessionId) => {
+        closeSheet();
+        openSession(() => business.openHistory(sessionId), "暂时无法打开所属会话");
+      }}
+    />
   </>;
 
   function sessionAction(action: () => Promise<void>, message: string) {
@@ -481,12 +537,6 @@ function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
     {onPress && <ChevronRightIcon color={colors.textSecondary} />}
   </ListRow>;
 }
-
-const scheduleStatusLabels: Record<ScheduleStatus, string> = {
-  active: "已启用",
-  paused: "已暂停",
-  inactive: "未启用",
-};
 
 const scheduledAtFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -541,13 +591,5 @@ const styles = StyleSheet.create({
 });
 
 function failureLabel(error: unknown, fallback: string): string {
-  switch (error instanceof PlatformBusinessRpcError ? error.code : null) {
-    case "resource/not-found": return "此会话已不可用，可能已失去访问权限";
-    case "permission/denied": return "当前账号不再有权执行此操作";
-    case "authority/unavailable": return "平台授权服务暂不可用，请稍后重试";
-    case "operation/conflict": return "操作发生冲突，请刷新并核对当前状态";
-    case "operation/unknown":
-    case "transport/request-timeout": return "未能确认操作结果。请先刷新并核对，避免重复提交";
-    default: return fallback;
-  }
+  return scheduleFailureLabel(error, fallback);
 }

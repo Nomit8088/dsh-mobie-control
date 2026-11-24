@@ -18,7 +18,7 @@ const FOREGROUND_PROBE_IDLE_MS = 5_000;
 type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update"
   | "session/rename" | "session/archive" | "session/unarchive" | "session/pin" | "session/unpin" | "session/reorder"
   | "session/goal/update" | "session/job/kill" | "approval/respond" | "question/respond" | "session/settings/update" | "command/execute";
-type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "pending/list" | "notification/subscribe"
+type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "session/attachment" | "pending/list" | "notification/subscribe"
   | "session/goal/get" | "session/activity" | "session/activity/history" | "session/job/output" | "command/list" | "skill/list"
   | "control/catalog" | "session/settings/get"
   | "schedule/catalog" | "schedule/get" | "schedule/history" | "plugin/interactions/list"

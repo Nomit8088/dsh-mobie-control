@@ -15,8 +15,10 @@ import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker, type SessionCommandTab } from "../ui/codex/SessionCommandPicker.tsx";
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
+import { PermissionPresetIcon, SessionPermissionPicker, SessionPresetPicker } from "../ui/codex/SessionPermissionPicker.tsx";
+import { isHighRiskPermissionPreset, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
-import { CameraIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
@@ -31,6 +33,11 @@ function failureLabel(error: unknown, fallback: string): string {
     case "session/not-found": case "resource/not-found": return "暂时无法访问这个会话，草稿已保留。";
     case "skill/unavailable": return "这项技能在新会话中不可用。可以更换或移除技能后发送。";
     case "control/model-unavailable": return "电脑未能确认所选模型。可以重试或改用电脑默认模型。";
+    case "control/permission-unavailable": return "电脑未能确认所选权限预设。可以重试或改用电脑默认权限。";
+    case "control/invalid-permission": return "所选权限预设不可用，请更换或使用默认权限。";
+    case "control/preset-unavailable":
+    case "agent-preset/not-found": return "所选 Agent 预设不可用。可以更换或使用电脑默认预设。";
+    case "agent-preset/locked": return "会话已开始，Agent 预设不可修改。";
     case "operation/unknown": case "transport/request-timeout": return "电脑尚未确认操作结果，草稿已保留。";
     default: return fallback;
   }
@@ -58,9 +65,10 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
-  const [sheet, setSheet] = useState<"attachments" | "model" | "catalog" | "workspace" | null>(null);
+  const [sheet, setSheet] = useState<"attachments" | "model" | "permission" | "preset" | "catalog" | "workspace" | null>(null);
   const [initialTab, setInitialTab] = useState<SessionCommandTab>("commands");
   const [models, setModels] = useState<Catalog<ControlCatalog>>({});
+  const loadedCatalog = useRef(false);
   const [skills, setSkills] = useState<Catalog<readonly HostSkillSummary[]>>({});
   const [commands, setCommands] = useState<Catalog<readonly HostCommandSummary[]>>({});
   const [commandError, setCommandError] = useState<{ name: string; message: string }>();
@@ -87,6 +95,13 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const canSend = online.includes("session/send") && (draft.sessionId !== undefined || canCreate);
   const canReadModels = online.includes("control/catalog") && online.includes("session/settings/get") && online.includes("session/settings/update");
   const canUseModel = canReadModels && models.items?.canSelectModel !== false;
+  const canUsePreset = canReadModels && models.items?.canSelectPreset !== false;
+  const canUsePermission = canReadModels && models.items?.canSelectPermission !== false;
+  const presetOptions = models.items?.presets ?? [];
+  const permissionOptions = models.items?.permissions ?? [];
+  const showPresetControl = Boolean((models.items?.canSelectPreset && presetOptions.length > 0) || draft.preset);
+  const showPermissionControl = Boolean((models.items?.canSelectPermission && permissionOptions.length > 0) || draft.permission);
+  const permissionHighRisk = Boolean(draft.permission && isHighRiskPermissionPreset(draft.permission));
   const canUseSkills = online.includes("skill/list");
   const canUseCommands = online.includes("command/list");
   const requiresSessionForSkill = state.mode === "shared" && draft.sessionId === undefined;
@@ -160,6 +175,16 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     void business.loadNewSessionModels(target).then(items => { if (mounted.current) setModels({ items }); })
       .catch(error => { if (mounted.current) setModels({ error: failureLabel(error, "暂时无法读取模型目录") }); });
   };
+  useEffect(() => {
+    if (!connected) {
+      loadedCatalog.current = false;
+      return;
+    }
+    if (canReadModels && !loadedCatalog.current && !models.items && !models.loading) {
+      loadedCatalog.current = true;
+      loadModels();
+    }
+  }, [connected, canReadModels]);
 
   const loadCatalog = (kind: SessionCommandTab, sessionId = latest.current.sessionId) => {
     if (kind === "commands") {
@@ -250,13 +275,17 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     setSheet(null);
   };
   const removeModel = () => { const { model: _model, ...value } = latest.current; edit(value); setSheet(null); };
+  const removePreset = () => { const { preset: _preset, ...value } = latest.current; edit(value); setSheet(null); };
+  const removePermission = () => { const { permission: _permission, ...value } = latest.current; edit(value); setSheet(null); };
   const removeSkill = () => { const { skill: _skill, ...value } = latest.current; edit(value); };
   const prompt = composerPrompt(draft.text, draft.skill);
   const editingDisabled = busy || !ready || Boolean(draft.pending) || sent;
   const selectedModel = models.items?.models.find(model => model.provider === draft.model?.provider && model.model === draft.model.model);
   const promptReady = prompt.length <= 4000 && Boolean(prompt || draft.attachments.length)
     && (!draft.attachments.length || online.includes(CAP_ATTACHMENT)) && (!draft.skill || canUseSkills)
-    && (!draft.model || canUseModel);
+    && (!draft.model || canUseModel)
+    && (!draft.preset || canUsePreset)
+    && (!draft.permission || canUsePermission);
 
   // A created session already belongs to a workspace; the draft cannot be retargeted after that.
   const workspaceLocked = busy || !ready || Boolean(draft.pending) || sent || draft.sessionId !== undefined;
@@ -269,7 +298,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     onBusyChange(true);
     const carry = latest.current;
     const meaningful = carry.text.trim() !== "" || carry.attachments.length > 0
-      || carry.model !== undefined || carry.skill !== undefined;
+      || carry.model !== undefined || carry.preset !== undefined || carry.permission !== undefined || carry.skill !== undefined;
     void (async () => {
       // Move what the user already typed into the chosen workspace's draft so switching
       // never wipes it. An empty editor keeps whatever draft that workspace already had.
@@ -314,6 +343,34 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       </View>
       <ChevronRightIcon color={colors.textSecondary} />
     </Pressable>}
+    {(showPresetControl || showPermissionControl) && (
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm }}>
+        {showPresetControl && (
+          <Pill
+            tone={draft.preset ? "active" : "idle"}
+            accessibilityLabel={`Agent 预设，${presetOptionLabel(draft.preset, presetOptions)}`}
+            onPress={editingDisabled ? undefined : () => { selectSheet("preset"); if (!models.items && !models.loading) loadModels(); }}
+          >
+            <SparkIcon size={15} color={colors.textSecondary} />
+            <Text style={text(fonts.small, { color: colors.text, weight: draft.preset ? "600" : "400" })}>
+              {`Agent · ${presetOptionLabel(draft.preset, presetOptions)}`}
+            </Text>
+          </Pill>
+        )}
+        {showPermissionControl && (
+          <Pill
+            tone={permissionHighRisk ? "danger" : draft.permission ? "active" : "idle"}
+            accessibilityLabel={`权限预设，${permissionOptionLabel(draft.permission, permissionOptions)}`}
+            onPress={editingDisabled ? undefined : () => { selectSheet("permission"); if (!models.items && !models.loading) loadModels(); }}
+          >
+            <PermissionPresetIcon id={draft.permission} size={15} color={permissionHighRisk ? colors.danger : colors.textSecondary} />
+            <Text style={text(fonts.small, { color: permissionHighRisk ? colors.danger : colors.text, weight: draft.permission ? "600" : "400" })}>
+              {`权限 · ${permissionOptionLabel(draft.permission, permissionOptions)}`}
+            </Text>
+          </Pill>
+        )}
+      </View>
+    )}
     {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>
       <CodexComposer expanded value={draft.text} onChange={value => {
         if (editingDisabled) return;
@@ -341,6 +398,8 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
             </View>
           </View>}
           {draft.attachments.length > 0 && connected && !online.includes(CAP_ATTACHMENT) && <Hint>这台电脑当前未开放附件。移除附件后可发送。</Hint>}
+          {draft.preset !== undefined && connected && !canUsePreset && <Hint>这台电脑当前未开放所选 Agent 预设，可改回电脑默认预设。</Hint>}
+          {draft.permission !== undefined && connected && !canUsePermission && <Hint>这台电脑当前未开放所选权限预设，可改回电脑默认权限。</Hint>}
           {prompt.length > 4000 && <Hint>正文与技能名称合计最多 4000 字。</Hint>}
           {storageNotice && <Hint>{storageNotice}</Hint>}
           {!ready && storageNotice && <ActionButton label="重试读取草稿" onPress={loadDraft} />}
@@ -364,6 +423,40 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         {...(draft.model && { onReset: removeModel })} onRetry={loadModels}
         onApply={model => { edit({ ...latest.current, model }); setSheet(null); }} />
     </>}
+    {allowed && sheet === "permission" && (
+      <SessionPermissionPicker
+        visible
+        onClose={closeSheet}
+        bottomInset={insets.bottom}
+        permissions={permissionOptions}
+        current={draft.permission}
+        loading={models.loading ?? false}
+        error={models.error}
+        unavailableReason={!canUsePermission ? (connected ? "这台电脑未开放权限预设选择。" : "连接电脑后可读取权限预设。") : undefined}
+        computerTitle={computerTitle || target.hostLabel}
+        sessionTitle={currentWorkspaceLabel ? `新建会话（${currentWorkspaceLabel}）` : "新建会话"}
+        applyNote="电脑会在首发或执行命令前应用所选权限预设。"
+        onRetry={loadModels}
+        onReset={draft.permission ? removePermission : undefined}
+        onSelect={permission => { edit({ ...latest.current, permission }); setSheet(null); }}
+      />
+    )}
+    {allowed && sheet === "preset" && (
+      <SessionPresetPicker
+        visible
+        onClose={closeSheet}
+        bottomInset={insets.bottom}
+        presets={presetOptions}
+        current={draft.preset}
+        loading={models.loading ?? false}
+        error={models.error}
+        unavailableReason={!canUsePreset ? (connected ? "这台电脑未开放 Agent 预设选择。" : "连接电脑后可读取 Agent 预设。") : undefined}
+        applyNote="仅可在未开始对话的新会话创建时指定 Agent 预设。"
+        onRetry={loadModels}
+        onReset={draft.preset ? removePreset : undefined}
+        onSelect={preset => { edit({ ...latest.current, preset }); setSheet(null); }}
+      />
+    )}
     {allowed && sheet === "catalog" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom} initialTab={initialTab}
       {...(commands.items && { commands: commands.items })} {...(skills.items && { skills: skills.items })}
       {...(commands.loading && { commandsLoading: true })} {...(skills.loading && { skillsLoading: true })}

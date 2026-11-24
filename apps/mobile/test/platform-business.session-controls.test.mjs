@@ -74,3 +74,59 @@ test("model replies from a previous selected session cannot populate the new ses
   finish();
   await rejected;
 });
+
+test("permission and agent preset updates send operationId, allow mid-turn permission change, and reject invalid IDs", async (t) => {
+  const fullCatalog = {
+    models: [modelOption],
+    presets: [{ id: "coder", label: "Coder", description: "Default coder" }, { id: "reviewer", label: "Reviewer" }],
+    permissions: [
+      { id: "read-only", label: "Read Only", description: "No writes" },
+      { id: "workspace-write", label: "Workspace" },
+      { id: "danger-full-access", label: "Full Access", description: "Unrestricted" },
+    ],
+    canSelectModel: true,
+    canSelectPreset: true,
+    canSelectPermission: true,
+    canManageWorkspaces: false,
+  };
+  let currentSettings = { sessionId: "S", model: defaultModel, preset: "coder", permission: "read-only", blank: true, running: true };
+  const updates = [];
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    switch (method) {
+      case "control/catalog": return ok(fullCatalog);
+      case "session/settings/get": return ok(currentSettings);
+      case "session/settings/update": {
+        updates.push(args);
+        currentSettings = {
+          ...currentSettings,
+          ...(args.permission ? { permission: args.permission } : {}),
+          ...(args.preset ? { preset: args.preset } : {}),
+        };
+        return ok(currentSettings);
+      }
+      default: return hostInfo(method);
+    }
+  } });
+  await store.openHistory("S");
+  const loaded = await store.loadSessionModel();
+  assert.deepEqual(loaded.catalog, fullCatalog);
+  assert.equal(loaded.settings.permission, "read-only");
+  assert.equal(loaded.settings.preset, "coder");
+
+  await assert.rejects(() => store.updateSessionPermission("custom"), { code: "authority/unavailable" });
+  await assert.rejects(() => store.updateSessionPermission("workspace-write\n/model x"), { code: "authority/unavailable" });
+  const permUpdated = await store.updateSessionPermission("danger-full-access");
+  assert.equal(permUpdated.permission, "danger-full-access");
+  assert.match(updates[0].operationId, /^bop_[\w-]{22}$/);
+
+  await assert.rejects(() => store.updateSessionPreset("  coder  "), { code: "authority/unavailable" });
+  const presetUpdated = await store.updateSessionPreset("reviewer");
+  assert.equal(presetUpdated.preset, "reviewer");
+  assert.equal(updates[1].preset, "reviewer");
+  assert.match(updates[1].operationId, /^bop_[\w-]{22}$/);
+
+  const inFlight = store.updateSessionPermission("workspace-write");
+  const stale = assert.rejects(inFlight, { code: "resource/not-found" });
+  await store.openHistory("T");
+  await stale;
+});

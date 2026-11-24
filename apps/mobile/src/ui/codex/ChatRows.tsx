@@ -1,12 +1,14 @@
 import { Pressable, Text, View } from "react-native";
+import { isDurableAttachmentId } from "@dsh-mobile/protocol";
 
 import { messageText } from "../../chat/message-quote.ts";
 import { messageDate, type TranscriptRow } from "../../chat/transcript.ts";
-import type { ChatItem, ChatToolItem } from "../../contracts/chat.ts";
+import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { SessionAvatar } from "../brand/SessionAvatar.tsx";
-import { ChevronRightIcon, FileIcon } from "./icons.tsx";
+import { ChevronRightIcon, FileIcon, GalleryIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
+import { formatByteSize } from "./session-progress.ts";
 import { ToolCallGroup } from "./ToolCallViews.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -35,10 +37,11 @@ function BubbleAction({ label, accessibilityLabel, onPress }: {
   </Pressable>;
 }
 
-function UserBubble({ item, onCopyText, onQuoteMessage }: {
+function UserBubble({ item, onCopyText, onQuoteMessage, onOpenImageAttachment }: {
   item: Extract<Message, { kind: "user" }>;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
+  onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -46,9 +49,62 @@ function UserBubble({ item, onCopyText, onQuoteMessage }: {
   const canCopy = Boolean(body && onCopyText);
   const canQuote = Boolean(onQuoteMessage && messageText(item) !== null);
   return <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: "86%", gap: metrics.space.xs }}>
-    {item.attachments?.map((attachment, index) => <Text key={index} selectable style={text(fonts.small, {
-      color: colors.textSecondary, backgroundColor: colors.bgRow, borderRadius: 8, padding: metrics.space.sm,
-    })}>{attachment.name}</Text>)}
+    {item.attachments?.map((attachment, index) => {
+      const canPreview = attachment.kind === "image" && isDurableAttachmentId(attachment.attachmentId) && onOpenImageAttachment !== undefined;
+      const meta = [
+        attachment.width && attachment.height ? `${attachment.width}×${attachment.height}` : "",
+        attachment.bytes ? formatByteSize(attachment.bytes) : "",
+      ].filter(Boolean).join(" · ");
+      if (canPreview) {
+        return <Pressable
+          key={`${attachment.attachmentId ?? "img"}:${index}`}
+          accessibilityRole="button"
+          accessibilityLabel={`预览图片 ${attachment.name}${meta ? `，${meta}` : ""}`}
+          onPress={() => onOpenImageAttachment(attachment)}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            maxWidth: "100%",
+            flexDirection: "row",
+            alignItems: "center",
+            gap: metrics.space.sm,
+            paddingHorizontal: metrics.space.md,
+            paddingVertical: metrics.space.sm,
+            borderRadius: metrics.radius.card,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: pressed ? colors.bgPill : colors.bgRow,
+          })}
+        >
+          <GalleryIcon size={16} color={colors.text} />
+          <View style={{ flexShrink: 1, gap: 2 }}>
+            <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "500" })}>{attachment.name}</Text>
+            <Text style={text(fonts.micro, { color: colors.textSecondary })}>{meta ? `${meta} · 点击预览` : "点击预览"}</Text>
+          </View>
+          <ChevronRightIcon size={12} color={colors.textSecondary} />
+        </Pressable>;
+      }
+      return <View
+        key={`${attachment.attachmentId ?? "att"}:${index}`}
+        style={{
+          maxWidth: "100%",
+          flexDirection: "row",
+          alignItems: "center",
+          gap: metrics.space.sm,
+          paddingHorizontal: metrics.space.md,
+          paddingVertical: metrics.space.sm,
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: colors.hairline,
+          backgroundColor: colors.bgRow,
+        }}
+      >
+        {attachment.kind === "image" ? <GalleryIcon size={15} color={colors.textSecondary} /> : <FileIcon size={15} color={colors.textSecondary} />}
+        <View style={{ flexShrink: 1, gap: 2 }}>
+          <Text numberOfLines={1} selectable style={text(fonts.small, { color: colors.textSecondary })}>{attachment.name}</Text>
+          {meta ? <Text style={text(fonts.micro, { color: colors.textTertiary })}>{meta}</Text> : null}
+        </View>
+      </View>;
+    })}
     {(body || item.truncated) ? <View style={{ maxWidth: "100%", paddingHorizontal: metrics.space.lg,
       paddingVertical: metrics.space.md, borderRadius: 22, borderBottomRightRadius: 6, backgroundColor: colors.accentSoft,
       borderWidth: 1, borderColor: colors.border, gap: metrics.space.xs }}>
@@ -112,26 +168,28 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   </View>;
 }
 
-export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage }: {
+export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onOpenImageAttachment }: {
   item: Message;
   linksEnabled?: boolean;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
+  onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
 }) {
   return item.kind === "user"
-    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} />
+    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment} />
     : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled}
         onCopyText={onCopyText}
         onQuote={onQuoteMessage && messageText(item) !== null ? () => onQuoteMessage(item) : undefined} />;
 }
 
-export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onCopyText, onQuoteMessage }: {
+export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage }: {
   row: TranscriptRow;
   expandedTools: ReadonlySet<string>;
   onToggleTools: (items: readonly ChatToolItem[]) => void;
   onOpenTool: (item: ChatToolItem) => void;
   onOpenReasoning: (reasoning: string) => void;
   onOpenDeliverable?: (seq: number, index: number) => void;
+  onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
 }) {
@@ -153,7 +211,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
 
   const { item } = row;
   if (item.kind === "user" || item.kind === "assistant") {
-    return <ChatMessageRow item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} />;
+    return <ChatMessageRow item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment} />;
   }
   if (item.kind === "tool") return tools([item]);
   const muted = text(fonts.small, { color: colors.textSecondary });
