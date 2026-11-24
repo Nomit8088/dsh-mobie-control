@@ -204,6 +204,37 @@ export function applyArchivedFilter<T extends Pick<SessionSummary, "archived">>(
   return sessions.filter((session) => (mode === "only" ? session.archived === true : session.archived !== true));
 }
 
+export interface SessionReorderTargets {
+  readonly moveUp: { readonly beforeSessionId: string | undefined } | null;
+  readonly moveDown: { readonly beforeSessionId: string | undefined } | null;
+  readonly moveToTop: { readonly beforeSessionId: string | undefined } | null;
+  readonly moveToBottom: { readonly beforeSessionId: undefined } | null;
+}
+
+/** Derive legal manual-move targets for one session inside its workspace/pin/archive peer group. */
+export function sessionReorderTargets<
+  T extends { readonly sessionId: string; readonly workspaceId?: string; readonly pinned?: boolean; readonly archived?: boolean },
+>(rows: ReadonlyArray<T>, sessionId: string): SessionReorderTargets {
+  const current = rows.find((row) => row.sessionId === sessionId);
+  if (!current) return { moveUp: null, moveDown: null, moveToTop: null, moveToBottom: null };
+  const peers = rows
+    .filter(
+      (row) =>
+        row.workspaceId === current.workspaceId &&
+        Boolean(row.pinned) === Boolean(current.pinned) &&
+        Boolean(row.archived) === Boolean(current.archived),
+    )
+    .map((row) => row.sessionId);
+  const index = peers.indexOf(sessionId);
+  if (index < 0 || peers.length <= 1) return { moveUp: null, moveDown: null, moveToTop: null, moveToBottom: null };
+  return {
+    moveUp: index > 0 ? { beforeSessionId: dropBeforeSessionId(peers, sessionId, index - 1) } : null,
+    moveDown: index < peers.length - 1 ? { beforeSessionId: dropBeforeSessionId(peers, sessionId, index + 1) } : null,
+    moveToTop: index > 0 ? { beforeSessionId: dropBeforeSessionId(peers, sessionId, 0) } : null,
+    moveToBottom: index < peers.length - 1 ? { beforeSessionId: undefined } : null,
+  };
+}
+
 /**
  * Re-project the host's authoritative archived set onto the rows on screen.
  *
@@ -217,22 +248,22 @@ export function applyArchivedFilter<T extends Pick<SessionSummary, "archived">>(
  * a refresh that failed keeps the previous rows, and only the authoritative set
  * can say which of them are still visible.
  */
-export function applyArchivedSet(
-  sessions: ReadonlyArray<SessionSummary>,
+export function applyArchivedSet<T extends Pick<SessionSummary, "sessionId" | "archived">>(
+  sessions: ReadonlyArray<T>,
   mode: ArchivedFilter,
   archivedSessionIds: readonly string[] | undefined,
-): SessionSummary[] {
+): T[] {
   if (archivedSessionIds === undefined) return applyArchivedFilter(sessions, mode);
   const archived = new Set(archivedSessionIds);
-  const marked: SessionSummary[] = sessions.map((session) => {
+  const marked: T[] = sessions.map((session) => {
     // The host never sends `archived: false`; a row that is not archived must
     // not carry the key at all, exactly like the bridge's own rows.
     if (!archived.has(session.sessionId)) {
       const { archived: _ignored, ...rest } = session;
       void _ignored;
-      return rest;
+      return rest as T;
     }
-    return { ...session, archived: true };
+    return { ...session, archived: true } as T;
   });
   return applyArchivedFilter(marked, mode);
 }

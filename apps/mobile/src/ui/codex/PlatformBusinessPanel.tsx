@@ -1,13 +1,23 @@
 import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem, type ScheduleStatus } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ActivityIndicator, AppState, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, AppState, FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
 import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
 import type { NewSessionDraftTarget } from "../../chat/new-session-draft.ts";
+import { useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { ActionButton, Badge, Hint, ListRow, Pill, SectionHeader, text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
-import { recentTurnLabels } from "./home-sessions.ts";
-import { ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
+import { formatRelativeTime, recentTurnLabels } from "./home-sessions.ts";
+import { ArchiveIcon, ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
+import {
+  ARCHIVED_FILTER_OPTIONS,
+  archivedFilterLabel,
+  canReorderGroup,
+  isArchivedSession,
+  isDefaultArchivedFilter,
+  sessionReorderTargets,
+  showArchivedFilterButton,
+} from "./session-organization.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, initialSessionFallback, preferredWorkspaceId,
@@ -25,6 +35,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const state = useSyncExternalStore(business.subscribe, business.getSnapshot);
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const insets = useScreenInsets();
   const { width, fontScale } = useWindowDimensions();
   const compactWorkspace = width - 2 * metrics.space.lg < 368 * fontScale;
   const owner = useRef(state.active).current;
@@ -35,7 +46,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const [refreshing, setRefreshing] = useState(false);
   const [initialListComplete, setInitialListComplete] = useState(false);
   const [notice, setNotice] = useState("");
-  const [sheet, setSheet] = useState<"workspaces" | "schedules" | "session" | null>(null);
+  const [sheet, setSheet] = useState<"workspaces" | "filter" | "schedules" | "session" | null>(null);
   const [search, setSearch] = useState(false);
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<{ query: string; ids: string[]; nextCursor?: string } | null>(null);
@@ -151,7 +162,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }
   const recentSessionIds = new Set(search ? undefined : rows?.filter(row => !row.running && !pendingLabelsBySession.has(row.sessionId))
     .map(row => row.sessionId));
-  const { labels: recentLabels, expiresAt: recentLabelsExpireAt } = recentTurnLabels(state.recentTurns, recentSessionIds, recentClock);
+  const { labels: recentLabels, tones: recentTones, expiresAt: recentLabelsExpireAt } = recentTurnLabels(state.recentTurns, recentSessionIds, recentClock);
   useEffect(() => {
     if (visible) setRecentClock(Date.now());
   }, [state.recentTurns, visible]);
@@ -162,6 +173,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }, [recentClock, recentLabelsExpireAt, visible]);
 
   const selectedRow = menuId === null ? undefined : sessionById.get(menuId);
+  const reorderTargets = selectedRow && found === null && canReorderGroup({ reorderCapability: caps.includes("session/reorder"), searching: false })
+    ? sessionReorderTargets(rows ?? [], selectedRow.sessionId)
+    : null;
   const muted = text(fonts.small, { color: colors.textSecondary });
   const field = [text(fonts.body, { color: colors.text }), {
     backgroundColor: colors.bgRow, borderRadius: metrics.radius.card, paddingHorizontal: metrics.space.md,
@@ -271,65 +285,128 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     </View>}
     {state.accessLost && <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.warn, paddingHorizontal: metrics.space.xl }]}>此会话的访问权限已失效</Text>}
     {(notice || (busy && !refreshing)) && sheet === null ? <Text accessibilityLiveRegion="polite" style={[muted, { paddingHorizontal: metrics.space.xl }]}>{notice || "操作提交中…"}</Text> : null}
-    <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: metrics.space.xxl }}
-      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />}>
-      {!search && state.pending.length > 0 && <>
-        <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />
-        {state.pending.map(item => {
-          const session = sessionById.get(item.sessionId);
-          const workspaceId = session?.workspaceId ?? item.workspaceId;
-          return <PendingHomeRow key={`${item.kind}:${item.pendingId}`} item={item}
-            sessionTitle={session?.title || item.sessionId} workspaceTitle={workspaceId ? workspaceById.get(workspaceId)?.title : undefined}
-            onPress={busy || !canOpen ? undefined : () => openSession(() => business.openPending(item), "暂时无法打开待处理事项")} />;
-        })}
+    <FlatList<PlatformBusinessSession>
+      data={rows ?? []}
+      extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canManage, canOpen]}
+      keyExtractor={(row) => row.sessionId}
+      style={{ flex: 1 }}
+      keyboardShouldPersistTaps="handled"
+      contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />}
+      ListHeaderComponent={<>
+        {!search && state.pending.length > 0 && <>
+          <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />
+          {state.pending.map(item => {
+            const session = sessionById.get(item.sessionId);
+            const workspaceId = session?.workspaceId ?? item.workspaceId;
+            return <PendingHomeRow key={`${item.kind}:${item.pendingId}`} item={item}
+              sessionTitle={session?.title || item.sessionId} workspaceTitle={workspaceId ? workspaceById.get(workspaceId)?.title : undefined}
+              onPress={busy || !canOpen ? undefined : () => openSession(() => business.openPending(item), "暂时无法打开待处理事项")} />;
+          })}
+        </>}
+        <SectionHeader title={found ? `搜索结果 · ${rows?.length ?? 0}` : rows ? `会话 · ${rows.length}` : "会话"}
+          trailing={<View style={styles.sessionActions}>
+            {!search && showArchivedFilterButton({ workspacesAvailable: state.workspaces !== null }) && (
+              <View style={{ position: "relative" }}>
+                <IconAction label={`筛选会话，当前：${archivedFilterLabel(state.archivedFilter)}`} disabled={busy}
+                  onPress={() => { Keyboard.dismiss(); setSheet("filter"); }}>
+                  <ArchiveIcon color={!isDefaultArchivedFilter(state.archivedFilter) ? colors.text : colors.textSecondary} />
+                </IconAction>
+                {!isDefaultArchivedFilter(state.archivedFilter) && (
+                  <View pointerEvents="none" style={{ position: "absolute", top: 9, right: 9, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.warn }} />
+                )}
+              </View>
+            )}
+            {!search && caps.includes("schedule/read") && <Pressable accessibilityLabel="查看定时计划" accessibilityRole="button"
+              accessibilityState={{ disabled: busy }} disabled={busy} onPress={() => {
+                setSheet("schedules");
+                run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
+              }} style={({ pressed }) => [styles.scheduleEntry, { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : "transparent",
+                opacity: busy ? 0.45 : 1 }]}>
+              <ScheduleIcon color={colors.textSecondary} /><Text style={muted}>定时计划</Text>
+            </Pressable>}
+            <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon color={colors.textSecondary} /></IconAction>
+            {canCreate && <Pill onPress={() => { if (!busy) createSession(); }} accessibilityLabel="新建会话" style={{ minHeight: 44 }}>
+              <PlusIcon size={16} color={colors.text} /><Text style={text(fonts.small, { color: colors.text, weight: "600" })}>新建</Text>
+            </Pill>}
+          </View>} />
+        {!search && !isDefaultArchivedFilter(state.archivedFilter) && (
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.sm, gap: metrics.space.sm }}>
+            <Badge label={archivedFilterLabel(state.archivedFilter)} tone="idle" />
+            <Pressable accessibilityRole="button" accessibilityLabel="恢复隐藏已归档" disabled={busy}
+              onPress={() => run(async () => { await business.setArchivedFilter("hide"); }, "无法切换筛选")}
+              style={({ pressed }) => ({ minHeight: 34, paddingHorizontal: metrics.space.sm, justifyContent: "center", opacity: busy ? 0.45 : pressed ? 0.7 : 1 })}>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>恢复默认</Text>
+            </Pressable>
+          </View>
+        )}
       </>}
-      <SectionHeader title={found ? `搜索结果 · ${rows?.length ?? 0}` : rows ? `会话 · ${rows.length}` : "会话"}
-        trailing={<View style={styles.sessionActions}>
-          {!search && caps.includes("schedule/read") && <Pressable accessibilityLabel="查看定时计划" accessibilityRole="button"
-            accessibilityState={{ disabled: busy }} disabled={busy} onPress={() => {
-              setSheet("schedules");
-              run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
-            }} style={({ pressed }) => [styles.scheduleEntry, { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : "transparent",
-              opacity: busy ? 0.45 : 1 }]}>
-            <ScheduleIcon color={colors.textSecondary} /><Text style={muted}>定时计划</Text>
-          </Pressable>}
-          <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon color={colors.textSecondary} /></IconAction>
-          {canCreate && <Pill onPress={() => { if (!busy) createSession(); }} accessibilityLabel="新建会话" style={{ minHeight: 44 }}>
-            <PlusIcon size={16} color={colors.text} /><Text style={text(fonts.small, { color: colors.text, weight: "600" })}>新建</Text>
-          </Pill>}
-        </View>} />
-      {rows === null ? <Hint style={{ padding: metrics.space.xl }}>{refreshing ? "正在读取会话…" : "暂无可显示的会话"}</Hint> : null}
-      {rows?.length === 0 && <Hint style={{ padding: metrics.space.xl }}>{found ? "没有匹配的会话" : "这个工作区还没有可见会话"}</Hint>}
-      {rows?.map(row => {
+      ListEmptyComponent={rows === null
+        ? <Hint style={{ padding: metrics.space.xl }}>{refreshing ? "正在读取会话…" : "暂无可显示的会话"}</Hint>
+        : <Hint style={{ padding: metrics.space.xl }}>
+            {found ? "没有匹配的会话" : state.archivedFilter === "only" ? "没有已归档的会话" : "这个工作区还没有可见会话"}
+          </Hint>}
+      ListFooterComponent={found?.nextCursor
+        ? <ActionButton label="更多搜索结果" disabled={busy || found.query !== query.trim()} onPress={() => searchSessions(true)}
+            style={{ alignSelf: "center", marginTop: metrics.space.lg }} />
+        : undefined}
+      renderItem={({ item: row }) => {
         const title = row.title || row.sessionId;
-        const workspaceLabel = row.workspaceId ? workspaceById.get(row.workspaceId)?.title : undefined;
+        const archived = isArchivedSession(row);
+        const showWorkspace = state.workspaceId === null || search;
+        const workspaceLabel = showWorkspace && row.workspaceId ? workspaceById.get(row.workspaceId)?.title : undefined;
         const pendingLabels = pendingLabelsBySession.get(row.sessionId);
-        const note = [...(pendingLabels ?? []), row.running && "运行中", recentLabels.get(row.sessionId), row.pinned && "置顶",
-          row.archived && "已归档", workspaceLabel, formatUpdatedAt(row.updatedAt)].filter(Boolean).join(" · ");
+        const recentLabel = recentLabels.get(row.sessionId);
+        const recentTone = recentTones.get(row.sessionId) ?? "muted";
+        const timeLabel = formatRelativeTime(row.updatedAt, recentClock);
+        const accessibilitySummary = [...(pendingLabels ?? []), row.running && "运行中", recentLabel, row.pinned && "置顶",
+          archived && "已归档", workspaceLabel, timeLabel].filter(Boolean).join(" · ");
+        const hasMeta = Boolean(pendingLabels?.size || row.running || recentLabel || row.pinned || archived || workspaceLabel);
         const dotColor = pendingLabels ? colors.warn : row.running ? colors.online : colors.textTertiary;
-        return <View key={row.sessionId} style={{ flexDirection: "row", alignItems: "center", borderBottomWidth: 1, borderBottomColor: colors.hairline, paddingRight: metrics.space.lg }}>
-          <Pressable accessibilityRole="button" accessibilityLabel={note ? `${title}，${note}` : title}
+        return <View style={{ flexDirection: "row", alignItems: "center", borderBottomWidth: 1, borderBottomColor: colors.hairline, paddingRight: metrics.space.lg }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={accessibilitySummary ? `${title}，${accessibilitySummary}` : title}
             accessibilityState={{ disabled: busy || !canOpen }} disabled={busy || !canOpen} onLongPress={canManage ? () => manage(row) : undefined}
             onPress={() => openSession(() => business.openHistory(row.sessionId), "暂时无法打开会话")}
             style={({ pressed }) => ({ flex: 1, minHeight: 62, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md,
               flexDirection: "row", alignItems: "center", gap: metrics.space.md, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
             <DotIcon size={7} color={dotColor} />
             <View style={{ flex: 1, gap: metrics.space.xs }}>
-              <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{title}</Text>
-              {note ? <Text numberOfLines={2} style={muted}>{note}</Text> : null}
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                <Text numberOfLines={2} style={text(fonts.body, { color: archived ? colors.textSecondary : colors.text, weight: "600", flex: 1 })}>{title}</Text>
+                {timeLabel ? <Text style={text(fonts.micro, { color: colors.textTertiary })}>{timeLabel}</Text> : null}
+              </View>
+              {hasMeta && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.xs }}>
+                {pendingLabels ? [...pendingLabels].map((label) => (
+                  <Badge key={label} label={label} tone={label === "待审批" ? "warn" : "idle"} />
+                )) : null}
+                {row.running ? <Badge label="运行中" tone="running" /> : null}
+                {recentLabel ? <Badge label={recentLabel} tone={recentTone} /> : null}
+                {row.pinned ? <Badge label="置顶" tone="idle" /> : null}
+                {archived ? <Badge label="已归档" tone="muted" /> : null}
+                {workspaceLabel ? <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textTertiary, flexShrink: 1 })}>{workspaceLabel}</Text> : null}
+              </View>}
             </View>
           </Pressable>
           {canManage && <IconAction label={`管理会话 ${title}`} disabled={busy} onPress={() => manage(row)}><SlidersIcon color={colors.textSecondary} /></IconAction>}
         </View>;
-      })}
-      {found?.nextCursor && <ActionButton label="更多搜索结果" disabled={busy || found.query !== query.trim()} onPress={() => searchSessions(true)} style={{ alignSelf: "center", marginTop: metrics.space.lg }} />}
-    </ScrollView>
-    <CodexSheet visible={visible && sheet === "workspaces"} title="工作区" bottomInset={12} onClose={closeSheet}>
+      }}
+    />
+    <CodexSheet visible={visible && sheet === "workspaces"} title="工作区" bottomInset={insets.bottom} onClose={closeSheet}>
       <SheetRow title="全部工作区" selected={state.workspaceId === null} onPress={() => selectWorkspace(null)} />
       {state.workspaces?.map(row => <SheetRow key={row.workspaceId} title={row.title || row.workspaceId}
         note={`${row.sessionCount} 个可见会话`} selected={state.workspaceId === row.workspaceId} onPress={() => selectWorkspace(row.workspaceId)} />)}
     </CodexSheet>
-    <CodexSheet visible={visible && sheet === "session" && selectedRow !== undefined} title="管理会话" subtitle={selectedRow?.title} bottomInset={12} onClose={closeSheet} avoidKeyboard>
+    <CodexSheet visible={visible && sheet === "filter"} title="筛选会话" bottomInset={insets.bottom} onClose={closeSheet}>
+      {ARCHIVED_FILTER_OPTIONS.map((option) => (
+        <SheetRow key={option.mode} title={option.title} selected={state.archivedFilter === option.mode}
+          onPress={() => run(async () => {
+            await business.setArchivedFilter(option.mode);
+            if (current()) setSheet(null);
+            return `已切换为${option.label}`;
+          }, "无法切换筛选")} />
+      ))}
+    </CodexSheet>
+    <CodexSheet visible={visible && sheet === "session" && selectedRow !== undefined} title="管理会话" subtitle={selectedRow?.title} bottomInset={insets.bottom} onClose={closeSheet} avoidKeyboard>
       {selectedRow && <>
         {caps.includes("session/rename") && <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm, marginBottom: metrics.space.sm }}>
           <TextInput accessibilityLabel="会话标题" placeholder="会话标题" placeholderTextColor={colors.textTertiary} editable={!busy} maxLength={200}
@@ -340,13 +417,16 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         {!selectedRow.archived && caps.includes("session/archive") && <SheetRow title="归档" onPress={() => sessionAction(() => business.archiveSession(selectedRow.sessionId), "已归档")} />}
         {selectedRow.pinned && caps.includes("session/unpin") && <SheetRow title="取消置顶" onPress={() => sessionAction(() => business.unpinSession(selectedRow.sessionId), "已取消置顶")} />}
         {!selectedRow.pinned && caps.includes("session/pin") && <SheetRow title="置顶" onPress={() => sessionAction(() => business.pinSession(selectedRow.sessionId), "已置顶")} />}
-        {found === null && caps.includes("session/reorder") && <SheetRow title="移到列表末尾" onPress={() => sessionAction(() => business.reorderSession(selectedRow.sessionId), "顺序已更新")} />}
+        {reorderTargets?.moveUp && <SheetRow title="上移一位" onPress={() => sessionAction(() => business.reorderSession(selectedRow.sessionId, reorderTargets.moveUp!.beforeSessionId), "顺序已更新")} />}
+        {reorderTargets?.moveDown && <SheetRow title="下移一位" onPress={() => sessionAction(() => business.reorderSession(selectedRow.sessionId, reorderTargets.moveDown!.beforeSessionId), "顺序已更新")} />}
+        {reorderTargets?.moveToTop && <SheetRow title="移到顶部" onPress={() => sessionAction(() => business.reorderSession(selectedRow.sessionId, reorderTargets.moveToTop!.beforeSessionId), "顺序已更新")} />}
+        {reorderTargets?.moveToBottom && <SheetRow title="移到列表末尾" onPress={() => sessionAction(() => business.reorderSession(selectedRow.sessionId), "顺序已更新")} />}
       </>}
       {(busy || notice) && <Hint style={{ paddingHorizontal: metrics.space.xl }}>{busy ? "操作提交中…" : notice}</Hint>}
     </CodexSheet>
     <CodexSheet visible={visible && sheet === "schedules"} title="定时计划"
       subtitle={[computerTitle ?? state.hostLabel ?? state.active?.hostId, state.schedules && `${state.schedules.length} 项`].filter(Boolean).join(" · ")}
-      bottomInset={12} onClose={closeSheet}>
+      bottomInset={insets.bottom} onClose={closeSheet}>
       <SheetRow icon={<RefreshIcon />} title="刷新定时计划" onPress={() => run(async () => { await business.loadSchedules(); }, "无法读取定时计划")} />
       {state.schedules?.length === 0 && <Hint style={{ paddingHorizontal: metrics.space.xl }}>暂无定时计划</Hint>}
       {state.schedules?.map(item => <View key={item.id} style={{ padding: metrics.space.xl, gap: metrics.space.sm, borderBottomWidth: 1, borderBottomColor: colors.hairline }}>
@@ -408,18 +488,11 @@ const scheduleStatusLabels: Record<ScheduleStatus, string> = {
   inactive: "未启用",
 };
 
-const updatedAtFormat = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const scheduledAtFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 function formatScheduledAt(value: string): string {
   const date = new Date(value);
   return Number.isFinite(date.getTime()) ? scheduledAtFormat.format(date) : value;
-}
-
-function formatUpdatedAt(value: number | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? updatedAtFormat.format(date) : undefined;
 }
 
 function WorkspaceIcon({ color }: { color: string }) {

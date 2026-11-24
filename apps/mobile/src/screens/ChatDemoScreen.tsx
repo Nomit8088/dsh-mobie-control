@@ -10,7 +10,7 @@ import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { ChatRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
-import { DeliverablePreview } from "../ui/codex/DeliverablePreview.tsx";
+import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
 import { ChevronLeftIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { text } from "../ui/codex/Primitives.tsx";
@@ -130,13 +130,15 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
         voiceLabel="" voiceBusy={false} voiceDisabled={true} placeholder={phase === "approval" ? "等待演示审批…" : "输入演示消息…"}
         disabled={waiting} canSend={draft.trim().length > 0} sending={false} bottomInset={insets.bottom} />
     </KeyboardViewport>
-    {sheet !== null && <CodexSheet visible onClose={() => setSheet(null)} bottomInset={insets.bottom} scroll={sheet.kind !== "preview"}
-      title={sheet.kind === "reasoning" ? "思考过程" : sheet.kind === "tool" ? "工具详情" : DEMO_FILE_NAME}>
+    {(sheet?.kind === "reasoning" || sheet?.kind === "tool") && <CodexSheet visible onClose={() => setSheet(null)} bottomInset={insets.bottom}
+      title={sheet.kind === "reasoning" ? "思考过程" : "工具详情"}>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
         {sheet.kind === "reasoning" && <MarkdownBlock source={chat.streaming?.reasoningText ?? sheet.source} />}
         {sheet.kind === "tool" && <ToolCallDetail item={sheet.item} />}
-        {previewFile !== null && <DeliverablePreview file={previewFile} />}
       </View>
     </CodexSheet>}
+    {sheet?.kind === "preview" && previewFile !== null && (
+      <DeliverablePreviewModal visible title={DEMO_FILE_NAME} subtitle="Markdown · 示例文件" file={previewFile} onClose={() => setSheet(null)} />
+    )}
   </View>;
 }

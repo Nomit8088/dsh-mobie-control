@@ -26,14 +26,16 @@ import { SESSION_AVATAR_LABELS, sessionAvatarFromChat } from "../ui/brand/sessio
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
-import { DeliverablePreview } from "../ui/codex/DeliverablePreview.tsx";
+import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
 import { ChatRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, StopIcon } from "../ui/codex/icons.tsx";
-import { ActionButton, Pill, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, Badge, Card, Pill, text } from "../ui/codex/Primitives.tsx";
 import { QuestionRequestCard } from "../ui/codex/QuestionRequestCard.tsx";
 import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
 import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
+import { formatByteSize } from "../ui/codex/session-progress.ts";
+import { SessionProgressStrip } from "../ui/codex/SessionProgressStrip.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
@@ -177,15 +179,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [sending, setSending] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [sheet, setSheet] = useState<Sheet | null>(null);
+  const [sheetStack, setSheetStack] = useState<readonly Sheet[]>([]);
+  const sheet = sheetStack.at(-1) ?? null;
   const sheetOpenRef = useRef<Sheet | null>(null);
-  const setSheetState = (next: Sheet | null | ((current: Sheet | null) => Sheet | null)) => {
-    setSheet((previous) => {
-      const resolved = typeof next === "function" ? next(previous) : next;
-      sheetOpenRef.current = resolved;
+  const updateSheetStack = (updater: (previous: readonly Sheet[]) => readonly Sheet[]) => {
+    setSheetStack((previous) => {
+      const resolved = updater(previous);
+      sheetOpenRef.current = resolved.at(-1) ?? null;
       return resolved;
     });
   };
+  const [exportPreview, setExportPreview] = useState<{ name: string; markdown: string; bytes: Uint8Array } | null>(null);
+  const [exportNotice, setExportNotice] = useState("");
   const fileAttempt = useRef<FileSelection | null>(null);
   const [fileStatus, setFileStatus] = useState<{ selection: FileSelection; error?: FileFailure } | null>(null);
   const [modelView, setModelView] = useState<ModelView | null>(null);
@@ -378,7 +383,20 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     showToast("已加入引用", "info");
   };
 
-  const openSheet = (next: Sheet) => { speechRef.current?.cancel(); Keyboard.dismiss(); setNotice(""); sheetOpenRef.current = next; setSheetState(next); };
+  const openSheet = (next: Sheet) => {
+    speechRef.current?.cancel();
+    Keyboard.dismiss();
+    setNotice("");
+    sheetOpenRef.current = next;
+    updateSheetStack(() => [next]);
+  };
+  const pushSheet = (next: Sheet) => {
+    speechRef.current?.cancel();
+    Keyboard.dismiss();
+    setNotice("");
+    sheetOpenRef.current = next;
+    updateSheetStack((previous) => (previous.at(-1) === next ? previous : [...previous, next]));
+  };
   const reloadModel = () => {
     if (!current() || !canReadModel || modelSaving) return;
     const version = ++modelReadVersion.current;
@@ -392,6 +410,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (isLatest()) setModelRead({ error: failureLabel(error, "暂时无法读取模型设置") });
     });
   };
+  useEffect(() => {
+    setExportPreview(null);
+    setExportNotice("");
+  }, [business, owner, sessionId]);
   useEffect(() => { reloadModel(); }, [business, owner, sessionId, canReadModel]);
   const openModel = () => {
     openSheet("model");
@@ -406,8 +428,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (!current()) return;
       setModelView({ ...modelView, settings });
       if (sheetOpenRef.current === "model") {
-        sheetOpenRef.current = null;
-        setSheetState(null);
+        closeSheet();
       }
       return "会话模型设置已更新";
     } catch (error) {
@@ -447,11 +468,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const body = commandOpenedFromSlash.current && previous.text === "/" ? "" : previous.text;
     if (composerPrompt(body, skill.name).length > DRAFT_LIMIT) {
       setNotice("请缩短草稿后再添加技能");
-      setSheet(null);
+      closeSheet();
       return;
     }
     changeDraft({ ...previous, text: body, skill: skill.name });
-    setSheet(null);
+    closeSheet();
   };
   const executeCommand = (command: HostCommandSummary, args?: string) => run(async () => {
     if (commandUnavailable || command.attachments || unconfirmedCommands.has(command.name)) return;
@@ -472,8 +493,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       }
       if (removeOpener && latestDraft.current.text === "/") changeText("");
       if (sheetOpenRef.current === "commands") {
-        sheetOpenRef.current = null;
-        setSheetState(null);
+        closeSheet();
       }
       return result.text || `已执行 /${command.name}`;
     } catch (error) {
@@ -508,15 +528,26 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       return next;
     });
   };
+  const popSheet = () => {
+    Keyboard.dismiss();
+    setNotice("");
+    if (sheetOpenRef.current === "preview") {
+      fileAttempt.current = null;
+      setFileStatus(null);
+      business.closeFile();
+    }
+    updateSheetStack((previous) => previous.slice(0, -1));
+  };
   const closeSheet = () => {
     Keyboard.dismiss();
-    if (sheetOpenRef.current === "preview" || sheetOpenRef.current === "files") {
+    setNotice("");
+    if (fileAttempt.current !== null || business.getSnapshot().fileBytes !== null || business.getSnapshot().preview !== null) {
       fileAttempt.current = null;
       setFileStatus(null);
       business.closeFile();
     }
     sheetOpenRef.current = null;
-    setSheetState(null);
+    updateSheetStack(() => []);
   };
   const refresh = () => run(async () => {
     setRefreshing(true);
@@ -556,8 +587,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const selected = picked.attachments.slice(0, remaining);
     if (selected.length === 0) return picked.error;
     changeDraft({ ...latestDraft.current, attachments: [...latestDraft.current.attachments, ...selected] });
-    sheetOpenRef.current = null;
-    setSheetState(null);
+    closeSheet();
     let failed = 0;
     for (const item of selected) {
       if (!current()) return;
@@ -574,8 +604,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
 
   const send = (mode: "queue" | "steer" = "queue") => run(async () => {
     if (!canSend) return;
-    sheetOpenRef.current = null;
-    setSheetState(null);
+    closeSheet();
     speechRef.current?.cancel();
     setSending(true);
     try {
@@ -595,14 +624,28 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (current()) setSending(false);
     }
   }, "未收到发送确认。请先刷新会话，确认后再发送");
-  const exportConversation = () => run(async () => {
+  const saveBytesToPhone = async (rawName: string, bytes: Uint8Array, mimeType: string, guard: () => boolean) => {
+    const directory = await Directory.pickDirectoryAsync();
+    if (!guard()) return false;
+    const name = rawName.replace(/[\\/]/g, "_").replace(/[\u0000-\u001f\u007f]/g, "_").slice(0, 180);
+    if (!name.trim() || name === "." || name === "..") throw new Error("Invalid file name");
+    const file = directory.createFile(name, mimeType);
+    try { file.write(bytes); }
+    catch (error) { if (file.exists) file.delete(); throw error; }
+    return true;
+  };
+  const exportConversation = () => {
     const chat = business.getSnapshot().chat;
-    if (chat === null) return "没有可导出的消息";
+    if (chat === null) { showToast("没有可导出的消息", "info"); return; }
     const preview = renderConversationMarkdown(chat);
-    if (preview.status === "empty") return "没有可导出的消息";
-    if (preview.status !== "ready") return "会话超出导出限制";
-    await Share.share({ message: preview.markdown });
-  }, "暂时无法导出会话");
+    if (preview.status === "empty") { showToast("没有可导出的消息", "info"); return; }
+    if (preview.status !== "ready") { showToast("会话超出导出限制", "warn"); return; }
+    const base = title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim() || sessionId;
+    const name = `${base.slice(0, 80)}.md`;
+    closeSheet();
+    setExportNotice("");
+    setExportPreview({ name, markdown: preview.markdown, bytes: new TextEncoder().encode(preview.markdown) });
+  };
 
   const refreshFiles = () => run(async () => {
     try { await business.loadFiles(); }
@@ -611,7 +654,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const openFile = (selection: FileSelection) => run(async () => {
     fileAttempt.current = selection;
     setFileStatus({ selection });
-    openSheet("preview");
+    pushSheet("preview");
     const { seq, index, mode } = selection;
     try { await business.readFile({ seq, index }, mode); }
     catch (error) {
@@ -626,7 +669,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     style={text(fonts.tiny, { color: warning ? colors.warn : colors.textSecondary })}>{value}</Text>;
   const button = (label: string, onPress: () => void, disabled = false) =>
     <ActionButton label={label} variant="secondary" disabled={busy || disabled} onPress={onPress} />;
-  const menu = (label: string, next: Sheet, note?: string) => <SheetRow title={label} note={note} onPress={() => openSheet(next)}
+  const menu = (label: string, next: Sheet, note?: string) => <SheetRow title={label} note={note} onPress={() => pushSheet(next)}
     trailing={<ChevronRightIcon color={colors.textSecondary} />} />;
   const startVoice = () => {
     const speech = speechRef.current;
@@ -639,121 +682,188 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     voice.phase === "transcribing" ? "取消语音识别" : "语音输入";
   const voiceDisabled = busy || !draftReady || voice.availability === "unavailable" || voice.phase === "starting";
 
+  const cardGroup = { padding: 0, overflow: "hidden", gap: 0 } as const;
   let sheetBody: ReactNode = null;
   switch (sheet) {
     case "session":
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {state.caps.includes("file") && <SheetRow title="交付文件" trailing={<ChevronRightIcon color={colors.textSecondary} />} onPress={() => {
-          openSheet("files");
-          if (business.getSnapshot().files === null) refreshFiles();
-        }} />}
-        {(state.caps.includes("session/goal/get") || state.caps.includes("session/activity")) && menu("目标与活动", "activity")}
-        {queue && menu("发送队列", "queue", queueStripSummary(queue, 0, { online: true, supported: true }))}
-        {!canWrite && canReadModel && <SheetRow title="模型与思考强度" onPress={openModel} trailing={<ChevronRightIcon />} />}
-        {(!canWrite && (canListCommands || canListSkills) || state.caps.includes("plugin/interactions/v1") ||
-          accessAvailable || state.canFork || state.chat !== null) && menu("更多操作", "more")}
+        {(state.caps.includes("file") || state.caps.includes("session/goal/get") || state.caps.includes("session/activity") ||
+          queue || (!canWrite && canReadModel) || !canWrite && (canListCommands || canListSkills) ||
+          state.caps.includes("plugin/interactions/v1") || accessAvailable || state.canFork || state.chat !== null) && (
+          <Card style={cardGroup}>
+            {state.caps.includes("file") && <SheetRow title="交付文件" trailing={<ChevronRightIcon color={colors.textSecondary} />} onPress={() => {
+              pushSheet("files");
+              if (business.getSnapshot().files === null) refreshFiles();
+            }} />}
+            {(state.caps.includes("session/goal/get") || state.caps.includes("session/activity")) && menu("目标与活动", "activity")}
+            {queue && menu("发送队列", "queue", queueStripSummary(queue, 0, { online: true, supported: true }))}
+            {!canWrite && canReadModel && <SheetRow title="模型与思考强度" onPress={openModel} trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
+            {(!canWrite && (canListCommands || canListSkills) || state.caps.includes("plugin/interactions/v1") ||
+              accessAvailable || state.canFork || state.chat !== null) && menu("更多操作", "more")}
+          </Card>
+        )}
       </>;
       break;
     case "more":
-      sheetBody = <>
-        {!canWrite && (canListCommands || canListSkills) && <SheetRow title="命令与技能" onPress={() => openCommands()} trailing={<ChevronRightIcon />} />}
+      sheetBody = <Card style={cardGroup}>
+        {!canWrite && (canListCommands || canListSkills) && <SheetRow title="命令与技能" onPress={() => openCommands()} trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
         {state.caps.includes("plugin/interactions/v1") && menu("插件交互", "plugins")}
         {(accessAvailable || state.canFork) && menu("访问与分叉", "access")}
-        {state.chat !== null && button("导出会话", exportConversation)}
-      </>;
+        {state.chat !== null && <SheetRow title="导出会话（预览与保存）" onPress={exportConversation} trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
+      </Card>;
       break;
-    case "activity":
+    case "activity": {
+      const currentGoal = state.goal?.goal ?? state.chat?.goal;
+      const goalPhase = currentGoal?.phase;
+      const goalPhaseTone = goalPhase === "blocked" ? "warn" : goalPhase === "complete" ? "success" : goalPhase === "active" ? "running" : "idle";
       sheetBody = <>
-        {state.caps.includes("session/goal/get") && button("刷新会话目标", () => run(async () => { await business.loadGoal(); }))}
-        {state.goal?.goal && <>
-          <Text style={muted}>{`目标 · ${state.goal.goal.phase} · ${state.goal.goal.objective}`}</Text>
-          {state.caps.includes("session/goal/update") && <>
-            <TextInput accessibilityLabel="会话目标" placeholder="修改目标" placeholderTextColor={colors.textTertiary}
-              editable={!busy} maxLength={DRAFT_LIMIT} value={goalDraft} onChangeText={setGoalDraft} style={input} />
-            {button("保存目标", () => run(async () => {
-              await business.updateGoal({ kind: "edit", objective: goalDraft.trim() });
-              setGoalDraft("");
-              return "目标已更新";
-            }), !goalDraft.trim())}
-            {button(state.goal.goal.phase === "paused" ? "继续目标" : "暂停目标", () => run(async () => {
-              await business.updateGoal({ kind: state.goal?.goal?.phase === "paused" ? "resume" : "pause" });
-              return "目标状态已更新";
-            }))}
-          </>}
-        </>}
-        {state.caps.includes("session/activity") && button("刷新会话活动", () => run(async () => {
-          const activity = await business.refreshActivity();
-          return `活动已刷新 · 子代理 ${activity.subagents.length} · 任务 ${activity.jobs.length}`;
-        }))}
-        {state.activity?.subagents.map((agent) => <Text key={agent.id} style={muted}>{`子代理 · ${agent.label ?? agent.id} · ${agent.activity}`}</Text>)}
-        {state.activity?.jobs.map((job) => <View key={job.id} style={{ gap: metrics.space.xs }}>
-          <Text style={muted}>{`后台任务 · ${job.label} · ${job.status}${job.progress ? ` · ${job.progress}` : ""}`}</Text>
-          {state.activity?.support.jobKill === true && job.status === "running" && state.caps.includes("session/job/kill") &&
-            button(`停止 ${job.label}`, () => run(async () => { await business.killJob(job.id); return "已请求停止任务"; }))}
-        </View>)}
+        {state.caps.includes("session/goal/get") && <Card>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs, flex: 1 }}>
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>会话目标</Text>
+              {goalPhase ? <Badge label={goalPhase} tone={goalPhaseTone} /> : null}
+            </View>
+            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(async () => { await business.loadGoal(); })} />
+          </View>
+          {currentGoal ? <>
+            {currentGoal.objective ? <Text selectable style={text(fonts.small, { color: colors.text, lineHeight: Math.round(fonts.small * 1.45) })}>{currentGoal.objective}</Text> : null}
+            {currentGoal.blockedReason ? <Text style={text(fonts.tiny, { color: colors.warn })}>{currentGoal.blockedReason.message}</Text> : null}
+            {state.caps.includes("session/goal/update") && <>
+              <TextInput accessibilityLabel="会话目标" placeholder="修改目标" placeholderTextColor={colors.textTertiary}
+                editable={!busy} maxLength={DRAFT_LIMIT} value={goalDraft} onChangeText={setGoalDraft} style={input} />
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+                <ActionButton label="保存目标" size="sm" variant="primary" disabled={busy || !goalDraft.trim()} onPress={() => run(async () => {
+                  await business.updateGoal({ kind: "edit", objective: goalDraft.trim() });
+                  setGoalDraft("");
+                  return "目标已更新";
+                })} />
+                <ActionButton label={goalPhase === "paused" ? "继续目标" : "暂停目标"} size="sm" disabled={busy} onPress={() => run(async () => {
+                  await business.updateGoal({ kind: goalPhase === "paused" ? "resume" : "pause" });
+                  return "目标状态已更新";
+                })} />
+              </View>
+            </>}
+          </> : <Text style={muted}>尚未读取目标，点击刷新查看</Text>}
+        </Card>}
+        {state.caps.includes("session/activity") && <Card>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+            <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>子代理与后台任务</Text>
+            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(async () => {
+              const activity = await business.refreshActivity();
+              return `活动已刷新 · 子代理 ${activity.subagents.length} · 任务 ${activity.jobs.length}`;
+            })} />
+          </View>
+          {state.activity && state.activity.subagents.length === 0 && state.activity.jobs.length === 0 && (
+            <Text style={muted}>当前没有运行中的子代理或后台任务</Text>
+          )}
+          {state.activity?.subagents.map((agent) => (
+            <View key={agent.id} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+              <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>{`子代理 · ${agent.label ?? agent.id}`}</Text>
+              <Badge label={agent.activity} tone={agent.activity === "running" ? "running" : "idle"} />
+            </View>
+          ))}
+          {state.activity?.jobs.map((job) => (
+            <View key={job.id} style={{ gap: metrics.space.xs, paddingTop: metrics.space.xs, borderTopWidth: 1, borderTopColor: colors.hairline }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                <Text style={text(fonts.small, { color: colors.text, weight: "500", flex: 1 })}>{job.label}</Text>
+                <Badge label={job.status} tone={job.status === "running" ? "running" : job.status === "failed" ? "danger" : "idle"} />
+              </View>
+              {job.progress ? <Text style={muted}>{job.progress}</Text> : null}
+              {state.activity?.support.jobKill === true && job.status === "running" && state.caps.includes("session/job/kill") && (
+                <ActionButton label={`停止 ${job.label}`} size="sm" variant="danger" disabled={busy}
+                  onPress={() => run(async () => { await business.killJob(job.id); return "已请求停止任务"; })} />
+              )}
+            </View>
+          ))}
+        </Card>}
       </>;
       break;
+    }
     case "send-options":
-      sheetBody = <>
+      sheetBody = <Card style={cardGroup}>
         <SheetRow title="排队发送" note="当前回合结束后处理" onPress={() => send()} />
         {activeTurn && state.following && <SheetRow title="现在介入" note="向正在运行的回合追加指示" onPress={() => send("steer")} />}
-      </>;
+      </Card>;
       break;
     case "plugins":
       sheetBody = <>
         {button("刷新插件交互", () => run(async () => { const cards = await business.listPluginInteractions(); return `插件卡片 ${cards.length}`; }))}
-        {state.pluginViews?.map((view) => <View key={view.viewId} style={{ gap: metrics.space.xs }}>
-          <Text style={muted}>{`${view.title}${view.text ? ` · ${view.text}` : ""}`}</Text>
-          {view.actions.map((item) => <ActionButton key={item.actionId} variant="secondary" label={item.label} disabled={busy || !draftReady}
-            onPress={() => run(async () => {
-              const version = revision.current;
-              const value = await business.invokePluginInteraction(view, item.actionId);
-              if (!current()) return;
-              if (value.status === "unknown") return "插件结果未知，请勿重复提交";
-              const insert = value.effects.flatMap((effect) => effect.type === "insert" ? [effect.text] : []).join("");
-              if (insert) {
-                if (revision.current !== version || AppState.currentState !== "active") return "插件操作已完成，未改写当前草稿";
-                if (latestDraft.current.text.length + insert.length > DRAFT_LIMIT) return "插件返回的文字超出草稿长度限制，原输入已保留";
-                changeText(latestDraft.current.text + insert);
-              }
-              return "插件操作已完成";
-            })} />)}
-          {button("关闭插件卡片", () => run(async () => { await business.cancelPluginInteraction(view); return "已关闭插件卡片"; }))}
-        </View>)}
+        {state.pluginViews?.length === 0 && <Text style={muted}>当前没有插件交互卡片</Text>}
+        {state.pluginViews?.map((view) => <Card key={view.viewId}>
+          <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{view.title}</Text>
+          {view.text ? <Text style={muted}>{view.text}</Text> : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+            {view.actions.map((item) => <ActionButton key={item.actionId} size="sm" variant="secondary" label={item.label} disabled={busy || !draftReady}
+              onPress={() => run(async () => {
+                const version = revision.current;
+                const value = await business.invokePluginInteraction(view, item.actionId);
+                if (!current()) return;
+                if (value.status === "unknown") return "插件结果未知，请勿重复提交";
+                const insert = value.effects.flatMap((effect) => effect.type === "insert" ? [effect.text] : []).join("");
+                if (insert) {
+                  if (revision.current !== version || AppState.currentState !== "active") return "插件操作已完成，未改写当前草稿";
+                  if (latestDraft.current.text.length + insert.length > DRAFT_LIMIT) return "插件返回的文字超出草稿长度限制，原输入已保留";
+                  changeText(latestDraft.current.text + insert);
+                }
+                return "插件操作已完成";
+              })} />)}
+            <ActionButton label="关闭卡片" size="sm" disabled={busy}
+              onPress={() => run(async () => { await business.cancelPluginInteraction(view); return "已关闭插件卡片"; })} />
+          </View>
+        </Card>)}
       </>;
       break;
     case "queue":
       sheetBody = queue && <>
-        <Text style={muted}>{queueStripSummary(queue, 0, { online: true, supported: true })}</Text>
-        {button("刷新队列", () => run(() => business.refreshProjections(), "未能刷新发送队列"))}
-        {queue.status === "ready" && queue.items.map((item) => <View key={item.id} style={{ gap: metrics.space.xs }}>
-          <Text selectable style={muted}>{item.text}</Text>
-          {state.caps.includes("session/queue/update") && <>
-            {button("移出队列", () => run(async () => { await business.updateQueue(item.id, { kind: "remove" }); return "已移出队列"; }))}
-            {item.target === "next-turn" && activeTurn && button("提前执行", () => run(async () => {
-              await business.updateQueue(item.id, { kind: "steer" }); return "已请求提前执行";
-            }))}
-            {item.textOnly === true && (queueEdit?.id === item.id ? <>
-              <TextInput accessibilityLabel="编辑排队消息" placeholderTextColor={colors.textTertiary} editable={!busy}
-                multiline maxLength={DRAFT_LIMIT} value={queueEdit.text} onChangeText={(value) => setQueueEdit({ id: item.id, text: value })} style={input} />
-              {button("保存排队消息", () => run(async () => {
+        <Card>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+            <Text style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{queueStripSummary(queue, 0, { online: true, supported: true })}</Text>
+            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(() => business.refreshProjections(), "未能刷新发送队列")} />
+          </View>
+        </Card>
+        {queue.status === "ready" && queue.items.length === 0 && <Text style={muted}>发送队列为空</Text>}
+        {queue.status === "ready" && queue.items.map((item) => <Card key={item.id}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
+            <Badge label={item.target === "next-turn" ? "下一轮" : "队列"} tone="idle" />
+          </View>
+          <Text selectable style={text(fonts.small, { color: colors.text, lineHeight: Math.round(fonts.small * 1.45) })}>{item.text}</Text>
+          {state.caps.includes("session/queue/update") && (queueEdit?.id === item.id ? <>
+            <TextInput accessibilityLabel="编辑排队消息" placeholderTextColor={colors.textTertiary} editable={!busy}
+              multiline maxLength={DRAFT_LIMIT} value={queueEdit.text} onChangeText={(value) => setQueueEdit({ id: item.id, text: value })} style={input} />
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+              <ActionButton label="保存" size="sm" variant="primary" disabled={busy || !queueEdit.text.trim()} onPress={() => run(async () => {
                 await business.updateQueue(item.id, { kind: "edit", content: [{ type: "text", text: queueEdit.text }] });
                 setQueueEdit(null);
                 return "排队消息已更新";
-              }), !queueEdit.text.trim())}
-              {button("取消编辑", () => setQueueEdit(null))}
-            </> : button("编辑排队消息", () => setQueueEdit({ id: item.id, text: item.text })))}
-          </>}
-        </View>)}
+              })} />
+              <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setQueueEdit(null)} />
+            </View>
+          </> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+            {item.target === "next-turn" && activeTurn && (
+              <ActionButton label="提前执行" size="sm" variant="primary" disabled={busy} onPress={() => run(async () => {
+                await business.updateQueue(item.id, { kind: "steer" }); return "已请求提前执行";
+              })} />
+            )}
+            {item.textOnly === true && (
+              <ActionButton label="编辑" size="sm" disabled={busy} onPress={() => setQueueEdit({ id: item.id, text: item.text })} />
+            )}
+            <ActionButton label="移出队列" size="sm" variant="danger" disabled={busy} onPress={() => run(async () => {
+              await business.updateQueue(item.id, { kind: "remove" }); return "已移出队列";
+            })} />
+          </View>)}
+        </Card>)}
       </>;
       break;
     case "access":
       sheetBody = <>
-        {accessAvailable && <>
-          {button("刷新会话访问设置", () => run(async () => { await business.getSessionAccess(); setShareDraft(null); }))}
-          {state.access && <>
+        {accessAvailable && <Card>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+            <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>会话访问权限</Text>
+            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(async () => { await business.getSessionAccess(); setShareDraft(null); })} />
+          </View>
+          {state.access ? <>
             <Text style={muted}>所有者 · {state.access.ownerAccountId}</Text>
             {state.access.canManageSharing ? <>
               <Text style={muted}>当前共享账号 · {state.access.sharedWith.join("、") || "无"}</Text>
@@ -764,7 +874,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
                   const access = state.access;
                   if (access) setShareDraft((previous) => ({ value, revision: previous?.revision ?? access.accessRevision }));
                 }} style={input} />
-              {button("保存共享设置", () => {
+              <ActionButton label="保存共享设置" size="sm" variant="primary" disabled={busy || shareDraft === null} onPress={() => {
                 if (!shareDraft) return;
                 run(async () => {
                   try { await business.setSessionAccess(shareDraft.value.split(/\r?\n/).map((id) => id.trim()).filter(Boolean), shareDraft.revision); }
@@ -775,72 +885,57 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
                   setShareDraft(null);
                   return "共享设置已生效";
                 }, "未能确认共享设置。请刷新并核对当前访问设置");
-              }, shareDraft === null)}
+              }} />
             </> : <Text style={muted}>共享设置为只读</Text>}
-          </>}
-        </>}
-        {state.canFork && (confirmFork ? <>
-          <Text style={muted}>{state.mode === "shared" ?
-            "你将拥有新的私有会话。它会复制源会话历史。即使你以后失去源会话的访问权限，复制的历史仍会保留。" : "分叉会新建一个会话，并复制源会话历史。"}</Text>
-          {button("确认分叉", () => run(async () => {
-            setConfirmFork(false);
-            setForkNotice("请先刷新会话并核对分叉结果，再决定是否重试");
-            const id = await business.forkSession(sessionId);
-            if (!current()) return;
-            await business.listSessions();
-            if (current()) await business.openHistory(id);
-          }, "未能确认分叉结果。请刷新会话并核对，避免重复分叉"))}
-          {button("取消分叉", () => setConfirmFork(false))}
-        </> : button("分叉会话", () => setConfirmFork(true)))}
-        {showNotice(forkNotice, true)}
+          </> : <Text style={muted}>尚未读取会话访问权限</Text>}
+        </Card>}
+        {state.canFork && <Card>
+          <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>分叉会话</Text>
+          {confirmFork ? <>
+            <Text style={muted}>{state.mode === "shared" ?
+              "你将拥有新的私有会话。它会复制源会话历史。即使你以后失去源会话的访问权限，复制的历史仍会保留。" : "分叉会新建一个会话，并复制源会话历史。"}</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+              <ActionButton label="确认分叉" size="sm" variant="primary" disabled={busy} onPress={() => run(async () => {
+                setConfirmFork(false);
+                setForkNotice("请先刷新会话并核对分叉结果，再决定是否重试");
+                const id = await business.forkSession(sessionId);
+                if (!current()) return;
+                await business.listSessions();
+                if (current()) await business.openHistory(id);
+              }, "未能确认分叉结果。请刷新会话并核对，避免重复分叉")} />
+              <ActionButton label="取消分叉" size="sm" disabled={busy} onPress={() => setConfirmFork(false)} />
+            </View>
+          </> : <ActionButton label="分叉会话" size="sm" disabled={busy} onPress={() => setConfirmFork(true)} />}
+          {showNotice(forkNotice, true)}
+        </Card>}
       </>;
       break;
     case "files":
       sheetBody = <>
-        {button(state.files === null ? "查看会话交付文件" : "刷新交付文件", refreshFiles)}
-        {state.filesTruncated && <Text style={muted}>仅列出部分交付文件</Text>}
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+          <Text style={muted}>{state.files ? `共 ${state.files.length} 个交付文件` : "点击加载交付文件"}</Text>
+          <ActionButton label={state.files === null ? "加载列表" : "刷新"} size="sm" disabled={busy} onPress={refreshFiles} />
+        </View>
+        {state.filesTruncated && <Text style={text(fonts.tiny, { color: colors.warn })}>仅列出部分交付文件</Text>}
         {state.files?.length === 0 && !state.filesTruncated && <Text style={muted}>没有交付文件</Text>}
         {state.files?.map(({ seq, index, name, inWorkspace, kind, absent }) => {
           const action = deliverablePreviewAction(name, kind, state.caps);
           const office = previewMode(name, kind) === "office";
-          return <View key={`${seq}:${index}`} style={{ gap: metrics.space.xs }}>
-            <Text selectable style={muted}>{name}</Text>
-            {inWorkspace === true && absent !== true ? <>
-              {action && button(`${office ? "PDF 预览" : "预览"} ${name}`,
-                () => openFile({ seq, index, mode: "preview", fromList: true }))}
-              {button(`下载 ${name}`, () => openFile({ seq, index, mode: "download", fromList: true }))}
-            </> : <Text style={muted}>{absent === true ? "源文件暂不可用" : "无法确认源文件位于此会话的工作区内"}</Text>}
-          </View>;
+          return <Card key={`${seq}:${index}`}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+              <FileIcon size={16} color={colors.textSecondary} />
+              <Text selectable style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{name}</Text>
+            </View>
+            {inWorkspace === true && absent !== true ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+              {action && <ActionButton label={office ? "PDF 预览" : "预览"} size="sm" variant="primary" disabled={busy}
+                onPress={() => openFile({ seq, index, mode: "preview", fromList: true })} />}
+              <ActionButton label="下载" size="sm" disabled={busy}
+                onPress={() => openFile({ seq, index, mode: "download", fromList: true })} />
+            </View> : <Text style={text(fonts.tiny, { color: colors.warn })}>
+              {absent === true ? "源文件暂不可用" : "无法确认源文件位于此会话的工作区内"}
+            </Text>}
+          </Card>;
         })}
-      </>;
-      break;
-    case "preview":
-      sheetBody = <>
-        {fileStatus?.error && <>
-          {showNotice(fileStatus.error.message, true)}
-          {fileStatus.error.retry && button("重新读取", () => openFile(fileStatus.selection))}
-          {fileStatus.error.download && fileStatus.selection.mode === "preview" &&
-            button("下载原文件", () => openFile({ ...fileStatus.selection, mode: "download" }))}
-        </>}
-        {state.preview && <View style={{ gap: metrics.space.sm }}>
-          <Text style={muted}>{state.preview.name}</Text>
-          <Text selectable style={text(fonts.body, { color: colors.text })}>{state.preview.text}</Text>
-        </View>}
-        {state.fileBytes && state.fileBytes.mode !== "download" && <DeliverablePreview file={state.fileBytes}
-          loadResources={state.caps.includes("file/resource") ? (paths) => business.readPreviewResources(paths) : undefined} />}
-        {state.fileBytes?.mode === "download" && button(`保存 ${state.fileBytes.name} 到手机`, () => run(async () => {
-          const download = state.fileBytes;
-          if (!download || business.getSnapshot().fileBytes !== download) return;
-          const directory = await Directory.pickDirectoryAsync();
-          if (!current() || business.getSnapshot().fileBytes !== download) return;
-          const name = download.name.replace(/[\\/]/g, "_").replace(/[\u0000-\u001f\u007f]/g, "_").slice(0, 180);
-          if (!name.trim() || name === "." || name === "..") throw new Error("Invalid file name");
-          const file = directory.createFile(name, "application/octet-stream");
-          try { file.write(download.bytes); }
-          catch (error) { if (file.exists) file.delete(); throw error; }
-          return "已保存到选择的文件夹";
-        }, "未保存文件"))}
-        {fileStatus?.selection.fromList && button("返回交付文件", () => { closeSheet(); openSheet("files"); })}
       </>;
       break;
     case "tool": {
@@ -850,17 +945,17 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       break;
     }
     case "reasoning":
-      sheetBody = <View style={input}>
+      sheetBody = <Card>
         <Text selectable style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.45) })}>{reasoning}</Text>
-      </View>;
+      </Card>;
       break;
     case "attachments":
       sheetBody = !allowAttachments ? <Text style={muted}>此电脑未开放附件</Text> : busy || !draftReady ?
-        <Text accessibilityLiveRegion="polite" style={muted}>{busy ? "正在处理当前操作…" : "正在恢复会话草稿…"}</Text> : <>
+        <Text accessibilityLiveRegion="polite" style={muted}>{busy ? "正在处理当前操作…" : "正在恢复会话草稿…"}</Text> : <Card style={cardGroup}>
           <SheetRow title="拍照" icon={<CameraIcon color={colors.text} />} onPress={() => addAttachments(pickFromCamera)} />
           <SheetRow title="从相册选择" icon={<GalleryIcon color={colors.text} />} onPress={() => addAttachments(pickFromLibrary)} />
           <SheetRow title="选择文件" icon={<FileIcon color={colors.text} />} onPress={() => addAttachments(pickFromFiles)} />
-        </>;
+        </Card>;
       break;
   }
 
@@ -926,6 +1021,13 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
     </View>
+    <SessionProgressStrip
+      todos={state.chat?.todos}
+      goal={state.chat?.goal ?? state.goal?.goal}
+      onOpenActivity={(state.caps.includes("session/goal/get") || state.caps.includes("session/activity"))
+        ? () => openSheet("activity")
+        : undefined}
+    />
     <KeyboardViewport>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
@@ -999,14 +1101,81 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       executing={commandRunning} {...(commandError && { executionError: commandError })}
       onRetryCommands={() => reloadCatalog("commands")} onRetrySkills={() => reloadCatalog("skills")}
       onExecute={executeCommand} onInsertSkill={insertSkill} />}
-    {sheet !== null && sheet !== "model" && sheet !== "commands" && <CodexSheet visible onClose={closeSheet} title={sheetTitles[sheet]} bottomInset={insets.bottom}
-      avoidKeyboard={sheet === "access" || sheet === "activity" || sheet === "queue"}
-      scroll={sheet !== "preview" || state.fileBytes?.mode === "download" || state.fileBytes == null}>
-      <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
-        {sheetBody}
-        {showNotice(busy ? "操作提交中…" : notice)}
-      </View>
-    </CodexSheet>}
+    {sheet !== null && sheet !== "model" && sheet !== "commands" && sheet !== "preview" && (
+      <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
+        title={sheetTitles[sheet]} bottomInset={insets.bottom}
+        avoidKeyboard={sheet === "access" || sheet === "activity" || sheet === "queue"}>
+        <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
+          {sheetBody}
+          {showNotice(busy ? "操作提交中…" : notice)}
+        </View>
+      </CodexSheet>
+    )}
+    {sheet === "preview" && (() => {
+      const fileBytes = state.fileBytes;
+      const previewTitle = fileBytes?.name ?? state.preview?.name ?? sheetTitles.preview;
+      const previewSubtitle = fileBytes
+        ? `${fileBytes.derived ? "PDF 预览" : fileBytes.mode === "download" ? "下载文件" : fileBytes.mode.toUpperCase()} · ${formatByteSize(fileBytes.bytes.byteLength)}`
+        : fileStatus?.selection.mode === "download" ? "准备下载…" : "读取文件中…";
+      return (
+        <DeliverablePreviewModal
+          visible
+          title={previewTitle}
+          subtitle={previewSubtitle}
+          file={fileBytes}
+          textPreview={state.preview}
+          loading={!fileStatus?.error && fileBytes === null && state.preview === null}
+          busy={busy}
+          error={fileStatus?.error}
+          notice={busy ? "正在处理文件…" : notice}
+          loadResources={state.caps.includes("file/resource") ? (paths) => business.readPreviewResources(paths) : undefined}
+          onBack={sheetStack.length > 1 ? popSheet : undefined}
+          onClose={closeSheet}
+          onRetry={fileStatus?.selection ? () => openFile(fileStatus.selection) : undefined}
+          onDownloadOriginal={fileStatus?.selection && (fileBytes?.derived === true || (fileStatus.error?.download && fileStatus.selection.mode === "preview"))
+            ? () => openFile({ ...fileStatus.selection, mode: "download" })
+            : undefined}
+          onSave={fileBytes ? {
+            label: fileBytes.derived ? "保存 PDF" : "保存到手机",
+            onPress: () => run(async () => {
+              const download = business.getSnapshot().fileBytes;
+              if (!download || download !== fileBytes) return;
+              const saveName = download.derived && !/\.pdf$/i.test(download.name) ? `${download.name}.pdf` : download.name;
+              const mimeType = download.derived || download.mode === "pdf" ? "application/pdf" : "application/octet-stream";
+              const saved = await saveBytesToPhone(saveName, download.bytes, mimeType,
+                () => current() && business.getSnapshot().fileBytes === download);
+              if (saved) return "已保存到选择的文件夹";
+            }, "未保存文件"),
+          } : undefined}
+        />
+      );
+    })()}
+    {exportPreview !== null && (
+      <DeliverablePreviewModal
+        visible
+        title={exportPreview.name}
+        subtitle={`Markdown · ${formatByteSize(exportPreview.bytes.byteLength)}`}
+        file={{ name: exportPreview.name, mode: "markdown", bytes: exportPreview.bytes }}
+        notice={exportNotice}
+        onClose={() => { setExportPreview(null); setExportNotice(""); }}
+        onSave={{
+          label: "保存 .md",
+          onPress: () => {
+            const target = exportPreview;
+            setExportNotice("");
+            void saveBytesToPhone(target.name, target.bytes, "text/markdown", () => current())
+              .then((saved) => { if (saved && mounted.current) setExportNotice("已保存为 Markdown 文件"); })
+              .catch(() => { if (mounted.current) setExportNotice("未保存文件"); });
+          },
+        }}
+        onShare={() => {
+          const target = exportPreview;
+          void Share.share({ message: target.markdown }).catch(() => {
+            if (mounted.current) setExportNotice("暂时无法导出会话");
+          });
+        }}
+      />
+    )}
     <ToastHost bottomOffset={insets.bottom + 116} />
   </View>;
 }

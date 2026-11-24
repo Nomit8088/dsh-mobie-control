@@ -944,12 +944,15 @@ test("ordinary session follow and full file/PDF reads keep exact session and ver
   await store.loadFiles();
   await store.readFile(pdf, "download");
   assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "abcdef");
+  assert.equal(store.getSnapshot().fileBytes.derived, undefined);
   assert.deepEqual(requests.filter(({ method }) => method === "file/read").map(({ args }) => [args.target.seq, args.offset, args.purpose, args.expectedVersion]),
     [[1, 0, "download", "source-v1"], [1, 3, "download", "source-v1"]]);
   await store.readFile(pdf, "pdf");
   assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "abcdef");
+  assert.equal(store.getSnapshot().fileBytes.derived, undefined);
   await store.readFile(office, "pdf");
   assert.equal(Buffer.from(store.getSnapshot().fileBytes.bytes).toString(), "pdf");
+  assert.equal(store.getSnapshot().fileBytes.derived, true);
   assert.deepEqual(requests.find(({ method }) => method === "file/preview/read").args, {
     sessionId: "S", target: { seq: 1, index: 1 }, format: "pdf", expectedVersion: "pdf-v1", expectedSourceVersion: "source-v1", offset: 0, length: 3,
   });
@@ -1149,4 +1152,47 @@ test("lease and scope failures preserve their actionable details", async () => {
     assert.deepEqual(await store.connect({ hostId: HOST_ID, registrationId: f.registrationId }), { ...failure, stage });
     assert.equal(store.getSnapshot().active, null);
   }
+});
+
+test("recent session cache only reconciles when archivedFilter is hide", async (t) => {
+  const f = fixture({ shared: true });
+  const account = fakeAccount(f);
+  const owner = { ...account.getSession(), platformId: PLATFORM, platformOrigin: ORIGIN };
+  const records = new Map();
+  const storage = {
+    get: async (key) => records.get(key) ?? null,
+    set: async (key, value) => { records.set(key, value); },
+    delete: async (key) => { records.delete(key); },
+  };
+  const recent = new PlatformRecentSessions(storage, () => f.now);
+  await recent.init(owner);
+  recent.confirmRegistration({ registrationId: f.registrationId, epoch: 1 });
+  let activeRows = [{ sessionId: "active-1" }];
+  const { store } = await connectShared(t, f, {
+    account,
+    recent,
+    rpc: ({ method, args }) => {
+      switch (method) {
+        case "host/info": return ok({ caps: ["session/list"] });
+        case "session/list":
+          return ok({
+            items: args.archived === "only"
+              ? [{ sessionId: "arch-1", archived: true }]
+              : args.archived === "show"
+                ? [...activeRows, { sessionId: "arch-1", archived: true }]
+                : activeRows,
+          });
+        default: throw new Error(method);
+      }
+    },
+  });
+  const cachedIds = () => recent.getSnapshot().hosts[0]?.sessionList?.map((row) => row.sessionId);
+  assert.deepEqual(cachedIds(), ["active-1"]);
+  await store.setArchivedFilter("show");
+  assert.deepEqual(cachedIds(), ["active-1"]);
+  await store.setArchivedFilter("only");
+  assert.deepEqual(cachedIds(), ["active-1"]);
+  activeRows = [{ sessionId: "active-1" }, { sessionId: "active-2" }];
+  await store.setArchivedFilter("hide");
+  assert.deepEqual(cachedIds(), ["active-1", "active-2"]);
 });

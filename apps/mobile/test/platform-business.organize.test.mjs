@@ -217,3 +217,77 @@ test("session search keeps the cursor and rename updates the visible title", asy
   assert.equal(calls.some((call) => call.method === "session/archive" && call.args.sessionId === "S"), true);
   assert.equal(HISTORY.records.length, 0);
 });
+
+test("archived filter propagates to session/list and session/search and preserves pending under archived-only", async (t) => {
+  const f = fixture({ shared: true });
+  const calls = [];
+  const allRows = [
+    { sessionId: "active-1", title: "进行中会话", workspaceId: "ws-1" },
+    { sessionId: "arch-1", title: "历史归档", workspaceId: "ws-1", archived: true },
+  ];
+  const { store } = await connectShared(t, f, {
+    rpc: ({ method, args }) => {
+      calls.push({ method, args });
+      switch (method) {
+        case "host/info":
+          return ok({ caps: ["workspace/list", "session/list", "session/search", "pending/list", "approval"] });
+        case "workspace/list":
+          return ok({
+            items: [{ workspaceId: "ws-1", title: "主工作区", sessionCount: 1 }],
+            archivedSessionIds: ["arch-1"],
+          });
+        case "session/list": {
+          const mode = args.archived ?? "hide";
+          const items = mode === "show"
+            ? allRows
+            : mode === "only"
+              ? allRows.filter((row) => row.sessionId === "arch-1").map(({ archived: _ignored, ...rest }) => rest)
+              : allRows.filter((row) => row.sessionId === "active-1");
+          return ok({ items });
+        }
+        case "session/search":
+          return ok({ items: allRows.filter((row) => args.archived === "only" ? row.sessionId === "arch-1" : true), hasMore: false });
+        case "pending/list":
+          return ok({
+            items: [{
+              kind: "approval",
+              pendingId: "p-1",
+              sessionId: "active-1",
+              agentId: "agent",
+              toolName: "shell",
+              createdAt: f.now,
+              answerable: true,
+            }],
+          });
+        default:
+          throw new Error(method);
+      }
+    },
+  });
+
+  await store.refreshPending();
+  assert.equal(store.getSnapshot().archivedFilter, "hide");
+  assert.deepEqual(calls.find((c) => c.method === "session/list")?.args, {});
+  assert.deepEqual(store.getSnapshot().sessions?.map((r) => r.sessionId), ["active-1"]);
+  assert.equal(store.getSnapshot().pending.length, 1);
+
+  await store.setArchivedFilter("show");
+  assert.equal(store.getSnapshot().archivedFilter, "show");
+  assert.deepEqual(calls.findLast((c) => c.method === "session/list")?.args, { archived: "show" });
+  assert.deepEqual(store.getSnapshot().sessions?.map((r) => [r.sessionId, Boolean(r.archived)]), [
+    ["active-1", false],
+    ["arch-1", true],
+  ]);
+
+  await store.searchSessions("归档");
+  assert.deepEqual(calls.findLast((c) => c.method === "session/search")?.args, { query: "归档", archived: "show" });
+
+  await store.setArchivedFilter("only");
+  assert.deepEqual(calls.findLast((c) => c.method === "session/list")?.args, { archived: "only" });
+  assert.deepEqual(store.getSnapshot().sessions?.map((r) => [r.sessionId, Boolean(r.archived)]), [["arch-1", true]]);
+  assert.equal(store.getSnapshot().pending.length, 1, "active pending approvals survive archived-only browsing");
+
+  await store.setArchivedFilter("hide");
+  assert.deepEqual(calls.findLast((c) => c.method === "session/list")?.args, {});
+  assert.deepEqual(store.getSnapshot().sessions?.map((r) => r.sessionId), ["active-1"]);
+});

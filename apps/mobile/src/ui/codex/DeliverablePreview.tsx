@@ -1,16 +1,19 @@
 import { randomUUID } from "expo-crypto";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Text, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Modal, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { encodeBase64, shouldStartPreviewNavigation } from "../../preview/model.ts";
 import { buildViewerDocument, parseViewerMessage, viewerNeedsResourceDiscovery, type ViewerResource } from "../../preview/viewer/document.ts";
 import type { ViewerMode } from "../../preview/viewer/model.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { text } from "./Primitives.tsx";
+import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { ActionButton, Card, text } from "./Primitives.tsx";
+import { ChevronLeftIcon, CloseIcon, FileIcon } from "./icons.tsx";
+import { formatByteSize } from "./session-progress.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-interface PreviewFile {
+export interface PreviewFile {
   mode: ViewerMode | "download";
   name: string;
   bytes: Uint8Array;
@@ -26,9 +29,10 @@ function initialViewerState(file: PreviewFile, allowResources: boolean) {
   };
 }
 
-export function DeliverablePreview({ file, loadResources }: {
+export function DeliverablePreview({ file, loadResources, fill = false }: {
   file: PreviewFile;
   loadResources?: ((paths: string[]) => Promise<Record<string, ViewerResource>>) | undefined;
+  fill?: boolean | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -65,7 +69,7 @@ export function DeliverablePreview({ file, loadResources }: {
   function updateResources(loaded: Record<string, ViewerResource>, keepInteractive: boolean) {
     setViewer(current => current === viewer ? { ...current, resources: loaded, interactive: keepInteractive } : current);
   }
-  return <View style={{ height: Math.min(480, height * 0.64), gap: metrics.space.xs }}>
+  return <View style={{ ...(fill ? { flex: 1 } : { height: Math.min(480, height * 0.64) }), gap: metrics.space.xs }}>
     {Boolean(file.missingFonts?.length) && <Text style={text(fonts.small, { color: colors.warn })}>
       缺少字体，排版可能不同 · {file.missingFonts?.join("、")}
     </Text>}
@@ -89,4 +93,221 @@ export function DeliverablePreview({ file, loadResources }: {
         );
       } } : {})} />}
   </View>;
+}
+
+export interface DeliverablePreviewModalProps {
+  visible: boolean;
+  title: string;
+  subtitle?: string | undefined;
+  file?: PreviewFile | null | undefined;
+  textPreview?: { name: string; text: string } | null | undefined;
+  loading?: boolean | undefined;
+  busy?: boolean | undefined;
+  error?: { message: string; retry?: boolean; download?: boolean } | null | undefined;
+  notice?: string | undefined;
+  loadResources?: ((paths: string[]) => Promise<Record<string, ViewerResource>>) | undefined;
+  onBack?: (() => void) | undefined;
+  onClose: () => void;
+  onRetry?: (() => void) | undefined;
+  onSave?: { label: string; onPress: () => void } | undefined;
+  onShare?: (() => void) | undefined;
+  onDownloadOriginal?: (() => void) | undefined;
+}
+
+export function DeliverablePreviewModal({
+  visible,
+  title,
+  subtitle,
+  file,
+  textPreview,
+  loading = false,
+  busy = false,
+  error,
+  notice,
+  loadResources,
+  onBack,
+  onClose,
+  onRetry,
+  onSave,
+  onShare,
+  onDownloadOriginal,
+}: DeliverablePreviewModalProps) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
+  const showDownloadOriginal = Boolean(onDownloadOriginal && !error && file && file.mode !== "download");
+  const showFooter = Boolean(notice) || showDownloadOriginal;
+
+  return (
+    <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onBack ?? onClose}>
+      <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+        <View
+          style={{
+            minHeight: 56,
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: metrics.space.sm,
+            paddingVertical: metrics.space.xs,
+            gap: metrics.space.xs,
+            backgroundColor: colors.bgHeader,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={onBack ? "返回交付文件" : "关闭预览"}
+            onPress={onBack ?? onClose}
+            style={({ pressed }) => ({
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? colors.bgRow : "transparent",
+            })}
+          >
+            {onBack ? <ChevronLeftIcon size={18} color={colors.text} /> : <CloseIcon size={16} color={colors.text} />}
+          </Pressable>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
+              {title}
+            </Text>
+            {subtitle ? (
+              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+                {subtitle}
+              </Text>
+            ) : null}
+          </View>
+          {onShare ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="分享"
+              disabled={busy}
+              onPress={onShare}
+              style={({ pressed }) => ({
+                minHeight: 38,
+                paddingHorizontal: metrics.space.md,
+                borderRadius: metrics.radius.chip,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.45 : 1,
+              })}
+            >
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>分享</Text>
+            </Pressable>
+          ) : null}
+          {onSave ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={onSave.label}
+              disabled={busy}
+              onPress={onSave.onPress}
+              style={({ pressed }) => ({
+                minHeight: 38,
+                paddingHorizontal: metrics.space.md,
+                borderRadius: metrics.radius.chip,
+                borderWidth: 1,
+                borderColor: colors.borderStrong,
+                backgroundColor: pressed ? colors.bgRow : colors.bgPill,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.45 : 1,
+              })}
+            >
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{onSave.label}</Text>
+            </Pressable>
+          ) : null}
+          {onBack ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="关闭预览"
+              onPress={onClose}
+              style={({ pressed }) => ({
+                width: 44,
+                height: 44,
+                borderRadius: 22,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? colors.bgRow : "transparent",
+              })}
+            >
+              <CloseIcon size={16} color={colors.textSecondary} />
+            </Pressable>
+          ) : null}
+        </View>
+        <View style={{ flex: 1, paddingHorizontal: metrics.space.md, paddingTop: metrics.space.sm, paddingBottom: showFooter ? metrics.space.sm : insets.bottom + metrics.space.md, gap: metrics.space.sm }}>
+          {loading ? (
+            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: metrics.space.md }}>
+              <ActivityIndicator size="small" color={colors.text} />
+              <Text style={text(fonts.small, { color: colors.textSecondary })}>正在读取文件…</Text>
+            </View>
+          ) : error ? (
+            <View style={{ padding: metrics.space.md }}>
+              <Card>
+                <Text style={text(fonts.body, { color: colors.warn, lineHeight: Math.round(fonts.body * 1.45) })}>{error.message}</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+                  {error.retry && onRetry ? (
+                    <ActionButton label="重新读取" size="sm" disabled={busy} onPress={onRetry} />
+                  ) : null}
+                  {error.download && onDownloadOriginal ? (
+                    <ActionButton label="下载原文件" size="sm" variant="primary" disabled={busy} onPress={onDownloadOriginal} />
+                  ) : null}
+                </View>
+              </Card>
+            </View>
+          ) : file && file.mode !== "download" ? (
+            <DeliverablePreview file={file} fill loadResources={loadResources} />
+          ) : file && file.mode === "download" ? (
+            <View style={{ flex: 1, justifyContent: "center", paddingHorizontal: metrics.space.lg }}>
+              <Card accent>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+                  <FileIcon size={20} color={colors.text} />
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text selectable style={text(fonts.body, { color: colors.text, weight: "600" })}>{file.name}</Text>
+                    <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+                      {`${formatByteSize(file.bytes.byteLength)} · 此格式暂不支持内嵌预览`}
+                    </Text>
+                  </View>
+                </View>
+                {onSave ? (
+                  <ActionButton label={onSave.label} variant="primary" disabled={busy} onPress={onSave.onPress} />
+                ) : null}
+              </Card>
+            </View>
+          ) : textPreview ? (
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: metrics.space.sm, gap: metrics.space.sm }}>
+              <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{textPreview.name}</Text>
+              <Text selectable style={text(fonts.body, { color: colors.text, lineHeight: Math.round(fonts.body * 1.5) })}>{textPreview.text}</Text>
+            </ScrollView>
+          ) : null}
+        </View>
+        {showFooter ? (
+          <View
+            style={{
+              paddingHorizontal: metrics.space.lg,
+              paddingTop: metrics.space.sm,
+              paddingBottom: insets.bottom + metrics.space.md,
+              borderTopWidth: 1,
+              borderTopColor: colors.hairline,
+              backgroundColor: colors.bgHeader,
+              gap: metrics.space.sm,
+            }}
+          >
+            {notice ? (
+              <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.textSecondary })}>
+                {notice}
+              </Text>
+            ) : null}
+            {showDownloadOriginal && onDownloadOriginal ? (
+              <ActionButton label="下载原文件" size="sm" variant="secondary" disabled={busy} onPress={onDownloadOriginal} />
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    </Modal>
+  );
 }

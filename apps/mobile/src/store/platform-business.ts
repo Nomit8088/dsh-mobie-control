@@ -23,6 +23,7 @@ import {
   toHex,
   utf8,
   type AccountContextV2,
+  type ArchivedFilter,
   type CommandExecuteValue,
   type ControlCatalog,
   type ModelSelection,
@@ -82,6 +83,7 @@ import { businessRecord, PlatformBusinessRpcError, type PlatformBusinessRpcView 
 import { PlatformConnections, type PlatformConnection, type PlatformConnectionSubject } from "../transport/platform-connections.ts";
 import { connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
+import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
 
@@ -121,7 +123,8 @@ interface PlatformWorkspace {
 }
 
 export function visiblePlatformSessions(state: PlatformBusinessState) {
-  return state.workspaceId === null ? state.sessions : state.sessions?.filter((row) => row.workspaceId === state.workspaceId) ?? null;
+  const byWorkspace = state.workspaceId === null ? state.sessions : state.sessions?.filter((row) => row.workspaceId === state.workspaceId) ?? null;
+  return byWorkspace === null ? null : applyArchivedFilter(byWorkspace, state.archivedFilter ?? "hide");
 }
 
 export interface PlatformBusinessState {
@@ -130,6 +133,8 @@ export interface PlatformBusinessState {
   readonly onlineReminders: boolean;
   readonly workspaces: readonly PlatformWorkspace[] | null;
   readonly workspaceId: string | null;
+  readonly archivedFilter: ArchivedFilter;
+  readonly archivedSessionIds?: readonly string[] | undefined;
   readonly sessions: readonly PlatformBusinessSession[] | null;
   readonly sessionId: string | null;
   readonly history: SessionPage | null;
@@ -158,6 +163,7 @@ export interface PlatformBusinessState {
     name: string;
     bytes: Uint8Array;
     mode: "download" | ViewerMode;
+    derived?: boolean;
     missingFonts?: readonly string[];
     sourceVersion?: string;
     target?: DeliverableTarget;
@@ -375,7 +381,7 @@ function isSessionRecord(value: unknown): value is SessionRecord {
   return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq) && Number.isSafeInteger(event.time);
 }
 const emptyState: PlatformBusinessState = {
-  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
+  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, archivedFilter: "hide", sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
 };
 const unavailable = () => new PlatformBusinessRpcError("authority/unavailable");
 const lostSession = () => new PlatformBusinessRpcError("resource/not-found");
@@ -1243,8 +1249,11 @@ export class PlatformBusinessStore {
   async listSessions(): Promise<void> {
     const active = this.requireSessionRead();
     const sequence = ++this.listGeneration;
+    const requestedFilter = this.state.archivedFilter;
     const [response, registry] = await Promise.all([
-      this.state.caps.includes("session/list") ? active.rpc.request("session/list", {}) : null,
+      this.state.caps.includes("session/list")
+        ? active.rpc.request("session/list", requestedFilter === "hide" ? {} : { archived: requestedFilter })
+        : null,
       this.state.caps.includes(CAP_WORKSPACE_LIST) ? active.rpc.request(CAP_WORKSPACE_LIST, {}) : null,
     ]);
     this.requireActive(active);
@@ -1257,20 +1266,53 @@ export class PlatformBusinessStore {
         typeof item.sessionCount !== "number" || !Number.isSafeInteger(item.sessionCount) || item.sessionCount < 0) throw badFrame();
       return { workspaceId: item.workspaceId, title: item.title, sessionCount: item.sessionCount };
     }) ?? null;
-    const sessions: PlatformBusinessSession[] | null = response?.items.map((row: unknown): PlatformBusinessSession => {
+    const archivedSessionIds = Array.isArray(registry?.archivedSessionIds) && registry.archivedSessionIds.every((id) => typeof id === "string")
+      ? (registry.archivedSessionIds as string[])
+      : undefined;
+    const effectiveFilter = this.state.archivedFilter;
+    const parsedSessions: PlatformBusinessSession[] | null = response?.items.map((row: unknown): PlatformBusinessSession => {
       const item = businessRecord(row);
       if (typeof item?.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
       return sessionSummary(item);
     }).filter(({ sessionId }: PlatformBusinessSession) => !active.retiredSessions.has(sessionId)) ?? null;
-    this.options.recent?.reconcileLists(active.identity, sessions, workspaces);
-    const currentIds = new Set(sessions?.map(({ sessionId }) => sessionId));
+    const sessions = parsedSessions === null
+      ? null
+      : archivedSessionIds !== undefined
+        ? applyArchivedSet(parsedSessions, effectiveFilter, archivedSessionIds)
+        : applyArchivedFilter(parsedSessions, effectiveFilter);
+    if (requestedFilter === "hide" && effectiveFilter === "hide") {
+      this.options.recent?.reconcileLists(active.identity, sessions, workspaces);
+    }
+    const currentIds = new Set(parsedSessions?.map(({ sessionId }) => sessionId));
     const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
     const selected = this.state.sessionId;
-    if (selected !== null && !sessions?.some((row) => row.sessionId === selected &&
+    if (requestedFilter !== "only" && selected !== null && !sessions?.some((row) => row.sessionId === selected &&
       (this.state.pendingFocus !== null || workspaceId === null || row.workspaceId === workspaceId))) this.closeSelection();
-    this.publish({ ...this.state, sessions, workspaceId, workspaces,
-      pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)),
-      recentTurns: this.state.recentTurns.filter((item) => currentIds.has(item.sessionId)) });
+    const nextState: PlatformBusinessState = {
+      ...this.state,
+      sessions,
+      workspaceId,
+      workspaces,
+      ...(requestedFilter === "only"
+        ? {}
+        : {
+            pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)),
+            recentTurns: this.state.recentTurns.filter((item) => currentIds.has(item.sessionId)),
+          }),
+    };
+    if (archivedSessionIds !== undefined) this.publish({ ...nextState, archivedSessionIds });
+    else {
+      const { archivedSessionIds: _removed, ...withoutArchivedIds } = nextState;
+      void _removed;
+      this.publish(withoutArchivedIds);
+    }
+  }
+
+  async setArchivedFilter(mode: ArchivedFilter): Promise<void> {
+    this.requireSessionRead();
+    if (mode === this.state.archivedFilter) return;
+    this.publish({ ...this.state, archivedFilter: mode });
+    if (this.state.caps.includes("session/list")) await this.listSessions();
   }
 
   selectWorkspace(workspaceId: string | null): void {
@@ -1984,7 +2026,12 @@ export class PlatformBusinessStore {
     if (!this.state.caps.includes("session/search")) throw denied();
     const text = query.trim();
     if (text.length === 0 || text.length > 200) throw unavailable();
-    const result = await active.rpc.request("session/search", { query: text, ...(cursor === undefined ? {} : { cursor }) });
+    const filter = this.state.archivedFilter;
+    const result = await active.rpc.request("session/search", {
+      query: text,
+      ...(filter === "hide" ? {} : { archived: filter }),
+      ...(cursor === undefined ? {} : { cursor }),
+    });
     this.requireActive(active);
     if (!Array.isArray(result?.items) || typeof result.hasMore !== "boolean") throw badFrame();
     if (result.nextCursor !== undefined && typeof result.nextCursor !== "string") throw badFrame();
@@ -2540,6 +2587,7 @@ export class PlatformBusinessStore {
         ...this.state,
         fileBytes: {
           name: stat.name, mode: storedMode, bytes, ...(missingFonts === undefined ? {} : { missingFonts }),
+          ...(derived ? { derived: true } : {}),
           ...(mode === "download" ? {} : { sourceVersion: stat.version, target: args.target }),
         },
       });

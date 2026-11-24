@@ -6,13 +6,15 @@ import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { Modal, Pressable, ScrollView, Text, View } from "react-native";
 
-import { CloseIcon } from "./icons.tsx";
+import { ChevronLeftIcon, CloseIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export interface SheetProps {
   visible: boolean;
   onClose: () => void;
+  onBack?: (() => void) | undefined;
+  headerAction?: ReactNode | undefined;
   title?: string;
   subtitle?: string;
   children: ReactNode;
@@ -21,14 +23,14 @@ export interface SheetProps {
   avoidKeyboard?: boolean;
 }
 
-export function CodexSheet({ visible, onClose, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false }: SheetProps) {
+export function CodexSheet({ visible, onClose, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false }: SheetProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
   const resolvedBottom = Math.max(bottomInset, insets.bottom);
   const Viewport = avoidKeyboard ? KeyboardViewport : Fragment;
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onBack ?? onClose}>
       <Viewport>
       <View style={{ flex: 1, justifyContent: "flex-end" }}>
         <Pressable
@@ -60,15 +62,35 @@ export function CodexSheet({ visible, onClose, title, subtitle, children, bottom
                 paddingHorizontal: metrics.space.xl,
                 paddingTop: metrics.space.sm,
                 paddingBottom: metrics.space.lg,
-                gap: metrics.space.md,
+                gap: metrics.space.sm,
               }}
             >
+              {onBack ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="返回上一级"
+                  onPress={onBack}
+                  hitSlop={8}
+                  style={({ pressed }) => ({
+                    minWidth: 44,
+                    minHeight: 44,
+                    marginLeft: -metrics.space.sm,
+                    borderRadius: 22,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: pressed ? colors.bgRow : "transparent",
+                  })}
+                >
+                  <ChevronLeftIcon size={18} color={colors.text} />
+                </Pressable>
+              ) : null}
               <View style={{ flex: 1, gap: 5 }}>
                 <Text accessibilityRole="header" style={text(fonts.header, { weight: "600", color: colors.text })}>{title}</Text>
                 {subtitle === undefined ? null : (
                   <Text style={text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.55) })}>{subtitle}</Text>
                 )}
               </View>
+              {headerAction}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="关闭"
