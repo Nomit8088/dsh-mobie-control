@@ -9,10 +9,13 @@ import {
   CAP_NOTIFICATION_PENDING,
   CAP_PLATFORM_SESSION_ACCESS,
   CAP_SESSION_ATTACHMENT,
+  CAP_SESSION_REFERENCES,
+  CAP_SESSION_TURN_DIFF,
   CAP_WORKSPACE_LIST,
   DEFAULT_LIMITS,
   SCHEDULE_MAX_PROMPT_BYTES,
   SESSION_ATTACHMENT_LIMITS,
+  SESSION_REFERENCE_LIMITS,
   checkPlatformTime,
   decodeScheduleHistoryValue,
   decodeScheduleValue,
@@ -26,6 +29,8 @@ import {
   parseSessionAccessRevokedFrame,
   parseSessionAccessView,
   parseSessionAttachmentValue,
+  parseTurnDiffPatch,
+  parseTurnDiffSummary,
   PLATFORM_BUSINESS_PATH,
   platformBindingIdFromDigest,
   platformBindingIdInput,
@@ -55,6 +60,8 @@ import {
   type SendContentPart,
   type SessionAccessView,
   type SessionAttachmentValue,
+  type SessionReferenceCandidate,
+  type SessionReferenceCandidatesResult,
   type UploadedAttachment,
   type HostCommandSummary,
   type HostSkillSummary,
@@ -566,6 +573,12 @@ export class PlatformBusinessStore {
   private chatReducer: ChatReducer | null = null;
   private readonly attachmentStops = new Map<string, AbortController>();
   private readonly sessionAttachmentCache = new Map<string, { scopeKey: string; sessionId: string; value: SessionAttachmentData }>();
+  private readonly compactionAttempts = new Map<string, {
+    subject: PlatformConnectionSubject;
+    operationId: string;
+    afterSeq: number | null;
+    status: "working" | "unknown";
+  }>();
   private stopChat: (() => void) | null = null;
   private chatTimer: ReturnType<typeof setTimeout> | null = null;
   private chatQueued: ChatViewState | null = null;
@@ -802,6 +815,9 @@ export class PlatformBusinessStore {
   }
 
   private revokeConnections(matches: (subject: PlatformConnectionSubject) => boolean): void {
+    for (const [key, attempt] of this.compactionAttempts) {
+      if (matches(attempt.subject)) this.compactionAttempts.delete(key);
+    }
     this.connections.invalidate(matches, connection => {
       this.notificationCheckpoints.delete(this.notificationKey(connection));
       void this.options.notifications?.retire(connection.identity).catch(() => {});
@@ -813,6 +829,7 @@ export class PlatformBusinessStore {
   }
 
   invalidateConnections(): void {
+    this.compactionAttempts.clear();
     this.disconnect();
     this.connections.invalidate(() => true);
     this.notificationCheckpoints.clear();
@@ -1081,6 +1098,7 @@ export class PlatformBusinessStore {
     if (retired.has(sessionId)) return;
     retired.add(sessionId);
     const { identity } = connection;
+    this.compactionAttempts.delete(this.compactionAttemptKey(connection, sessionId));
     this.options.recent?.forgetSession(identity, sessionId);
     void this.options.notifications?.retireSession(identity, identity, sessionId).catch(() => {
       const state = this.connectionNotifications.get(connection);
@@ -1787,6 +1805,15 @@ export class PlatformBusinessStore {
     }, guard);
     guard.check();
     return parseNamedRows(result, "skills");
+  }
+
+  async listNewSessionReferences(target: NewSessionDraftTarget, sessionId: string | undefined, query: string, quoted: boolean,
+    signal?: AbortSignal): Promise<SessionReferenceCandidatesResult> {
+    const active = this.active;
+    if (!active || !sessionId || !this.canAccessNewSessionDraft(target)) return { available: false };
+    const isCurrent = () => this.active === active && active.isCurrent() && platformScopeMatches(active.identity, target.scope)
+      && this.canAccessNewSessionDraft(target) && !active.retiredSessions.has(sessionId);
+    return this.requestSessionReferences(active, { sessionId, query, quoted }, isCurrent, signal);
   }
 
   async listNewSessionCommands(target: NewSessionDraftTarget, sessionId: string): Promise<readonly HostCommandSummary[]> {
@@ -2502,6 +2529,29 @@ export class PlatformBusinessStore {
     }
   }
 
+  async readTurnDiffSummary(sessionId: string, seq: number, signal: AbortSignal) {
+    return parseTurnDiffSummary(await this.readTurnDiff(sessionId, seq, undefined, signal));
+  }
+
+  async readTurnDiffPatch(sessionId: string, seq: number, index: number, signal: AbortSignal) {
+    return parseTurnDiffPatch(await this.readTurnDiff(sessionId, seq, index, signal));
+  }
+
+  private async readTurnDiff(sessionId: string, seq: number, index: number | undefined, signal: AbortSignal) {
+    const active = this.requireSessionRead();
+    if (this.state.sessionId !== sessionId || !this.state.caps.includes(CAP_SESSION_TURN_DIFF)) throw denied();
+    if (signal.aborted) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const options = { sessionId, isCurrent: () => !signal.aborted && guard.request.isCurrent() };
+    const request = index === undefined
+      ? active.rpc.request("session/turn-diff/summary", { sessionId, seq }, options)
+      : active.rpc.request("session/turn-diff/patch", { sessionId, seq, index }, options);
+    const result = await guard.settle<unknown>(request, true);
+    if (signal.aborted) throw unavailable();
+    guard.check();
+    return result;
+  }
+
   async readSessionAttachment(attachmentId: string, signal?: AbortSignal): Promise<SessionAttachmentData> {
     const active = this.requireSessionRead();
     const { sessionId } = this.state;
@@ -2620,7 +2670,7 @@ export class PlatformBusinessStore {
     return parseSessionControl(result, sessionId);
   }
 
-  async executeCommand(name: string, args?: string): Promise<CommandExecuteValue> {
+  async executeCommand(name: string, args?: string, options?: { onDispatched?: (operationId: string) => void }): Promise<CommandExecuteValue> {
     const active = this.requireSessionRead();
     const { sessionId, caps, commands } = this.state;
     if (sessionId === null || !caps.includes("command/execute")) throw denied();
@@ -2629,12 +2679,87 @@ export class PlatformBusinessStore {
     const guard = this.selection(active, sessionId);
     const operationId = await this.operationId();
     guard.check();
-    const result = await guard.settle(active.rpc.request("command/execute", {
+    const compactionKey = name === "compact" ? this.compactionAttemptKey(active.connection, sessionId) : undefined;
+    if (compactionKey !== undefined && this.compactionAttempts.has(compactionKey)) {
+      throw new PlatformBusinessRpcError("operation/unknown");
+    }
+    options?.onDispatched?.(operationId);
+    if (compactionKey !== undefined) {
+      const cursor = this.chatReducer?.getState().lastSeq;
+      const afterSeq = cursor ?? this.state.history?.records.reduce((seq, record) => Math.max(seq, record.event.seq), -1) ?? null;
+      this.compactionAttempts.set(compactionKey, {
+        subject: active.connection.subject, operationId, status: "working", afterSeq,
+      });
+      if (this.compactionAttempts.size > 64) {
+        const oldest = this.compactionAttempts.keys().next().value;
+        if (oldest !== undefined) this.compactionAttempts.delete(oldest);
+      }
+    }
+    const request = guard.settle(active.rpc.request("command/execute", {
       sessionId, operationId, requestId: operationId.slice(4), name, ...(args?.trim() ? { args: args.trim() } : {}),
     }, guard.request), true);
+    if (compactionKey !== undefined) this.publish({ ...this.state });
+    try {
+      const result = await request;
+      guard.check();
+      if ((result?.kind !== "success" && result?.kind !== "error") || (result.text !== undefined && typeof result.text !== "string")) throw badFrame();
+      this.settleCompactionAttempt(compactionKey, operationId, false);
+      return result;
+    } catch (error) {
+      const unknown = error instanceof PlatformBusinessRpcError && ["operation/unknown", "transport/request-timeout",
+        "authority/unavailable", "resource/not-found", "protocol/bad-frame"].includes(error.code);
+      this.settleCompactionAttempt(compactionKey, operationId, unknown);
+      throw error;
+    }
+  }
+
+  private compactionAttemptKey(connection: PlatformConnection, sessionId: string): string {
+    return JSON.stringify([connection.subject.loginSessionId, connection.subject.registrationEpoch, platformScopeKey(connection.identity), sessionId]);
+  }
+
+  getPendingCompaction(): { operationId: string; afterSeq: number | null; status: "working" | "unknown" } | undefined {
+    const active = this.active;
+    const { sessionId } = this.state;
+    if (!active || sessionId === null || !this.hasSession(active, sessionId)) return undefined;
+    return this.compactionAttempts.get(this.compactionAttemptKey(active.connection, sessionId));
+  }
+
+  clearPendingCompaction(operationId: string): void {
+    const active = this.active;
+    const { sessionId } = this.state;
+    if (!active || sessionId === null || !this.hasSession(active, sessionId)) return;
+    this.settleCompactionAttempt(this.compactionAttemptKey(active.connection, sessionId), operationId, false);
+  }
+
+  private settleCompactionAttempt(key: string | undefined, operationId: string, unknown: boolean): void {
+    if (key === undefined) return;
+    const attempt = this.compactionAttempts.get(key);
+    if (attempt?.operationId !== operationId) return;
+    if (unknown) this.compactionAttempts.set(key, { ...attempt, status: "unknown" });
+    else this.compactionAttempts.delete(key);
+    const active = this.active;
+    const { sessionId } = this.state;
+    if (active && sessionId !== null && this.compactionAttemptKey(active.connection, sessionId) === key) this.publish({ ...this.state });
+  }
+
+  async readCommandOperation(operationId: string): Promise<"success" | "failed" | "unknown"> {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    if (sessionId === null || active.context.mode !== "shared") return "unknown";
+    const guard = this.selection(active, sessionId);
+    let result: ReturnType<typeof businessRecord>;
+    try {
+      result = businessRecord(await active.rpc.request("session/operation/get", { operationId }, guard.request));
+    } catch (error) {
+      // An absent operation does not establish that the session itself was revoked.
+      if (error instanceof PlatformBusinessRpcError && ["resource/not-found", "session/not-found"].includes(error.code)) return "unknown";
+      throw error;
+    }
     guard.check();
-    if ((result?.kind !== "success" && result?.kind !== "error") || (result.text !== undefined && typeof result.text !== "string")) throw badFrame();
-    return result;
+    if (result?.operationId !== operationId || result.sessionId !== sessionId) throw badFrame();
+    if (result.status === "committed") return "success";
+    if (result.status === "failed") return "failed";
+    return "unknown";
   }
 
   async listCommands(): Promise<readonly HostCommandSummary[]> {
@@ -2659,6 +2784,41 @@ export class PlatformBusinessStore {
     const skills = parseNamedRows(result, "skills");
     this.publish({ ...this.state, skills });
     return skills;
+  }
+
+  async listSessionReferences(query: string, quoted: boolean, signal?: AbortSignal): Promise<SessionReferenceCandidatesResult> {
+    const { sessionId } = this.state;
+    const active = this.active;
+    if (!active || !sessionId) return { available: false };
+    const generation = this.historyGeneration;
+    const isCurrent = () => this.state.sessionId === sessionId && this.historyGeneration === generation && this.hasSession(active, sessionId);
+    return this.requestSessionReferences(active, { sessionId, query, quoted }, isCurrent, signal);
+  }
+
+  private async requestSessionReferences(active: Active, args: MethodArgsMap["session/references/list"],
+    isCurrent: () => boolean, signal?: AbortSignal): Promise<SessionReferenceCandidatesResult> {
+    if (active.context.mode !== "exclusive" || !active.context.actions.includes("session.read")
+        || !this.state.caps.includes(CAP_SESSION_REFERENCES) || signal?.aborted || !isCurrent()
+        || args.query.length > SESSION_REFERENCE_LIMITS.queryChars) return { available: false };
+    try {
+      const value = businessRecord(await active.rpc.request(CAP_SESSION_REFERENCES, args, { sessionId: args.sessionId, isCurrent, signal }));
+      if (!isCurrent() || signal?.aborted || value?.available !== true || !Array.isArray(value.candidates)
+          || value.candidates.length > SESSION_REFERENCE_LIMITS.itemsPerSource * 2) return { available: false };
+      const candidates: SessionReferenceCandidate[] = [];
+      for (const candidate of value.candidates) {
+        const row = businessRecord(candidate);
+        if (!row || (row.kind !== "file" && row.kind !== "directory" && row.kind !== "session")
+            || (args.quoted && row.kind === "session") || typeof row.label !== "string" || row.label === ""
+            || row.label.length > SESSION_REFERENCE_LIMITS.itemChars || typeof row.mention !== "string" || !row.mention.startsWith("@")
+            || row.mention.length > SESSION_REFERENCE_LIMITS.itemChars || /[\u0000-\u001f\u007f-\u009f]/u.test(row.mention)) {
+          return { available: false };
+        }
+        candidates.push({ kind: row.kind, label: row.label, mention: row.mention });
+      }
+      return { available: true, candidates };
+    } catch {
+      return { available: false };
+    }
   }
 
   async loadSchedules(): Promise<readonly ScheduleCatalogEntry[]> {

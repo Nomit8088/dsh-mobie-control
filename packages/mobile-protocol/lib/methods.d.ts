@@ -1,6 +1,7 @@
 /** mobile/v2 method args and values (docs/shared/protocol.md §5, §7). */
 import type { AccountContext } from "./account.ts";
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
+import type { TurnDiffArgs, TurnDiffPatch, TurnDiffPatchArgs, TurnDiffSummary } from "./turn-diff.ts";
 import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
 import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
@@ -269,6 +270,18 @@ export interface HostSkillSummary {
     /** A host command owns this name; the command wins and the skill row is not invocable. */
     commandConflict?: boolean;
 }
+export interface SessionReferenceCandidate {
+    kind: "file" | "directory" | "session";
+    label: string;
+    /** Complete replacement for the active @ token, including the trigger. */
+    mention: string;
+}
+export type SessionReferenceCandidatesResult = {
+    available: true;
+    candidates: SessionReferenceCandidate[];
+} | {
+    available: false;
+};
 export interface CommandExecuteValue {
     commandId?: string;
     kind: "success" | "error";
@@ -278,6 +291,8 @@ export interface CommandExecuteValue {
 export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap {
     "account/context": Record<string, never>;
     "session/attachment": SessionAttachmentArgs;
+    "session/turn-diff/summary": TurnDiffArgs;
+    "session/turn-diff/patch": TurnDiffPatchArgs;
     "session/activity": {
         sessionId: string;
     };
@@ -335,6 +350,11 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
     } | {
         draft: true;
         workspaceId?: string;
+    };
+    "session/references/list": {
+        sessionId: string;
+        query: string;
+        quoted: boolean;
     };
     "session/settings/get": {
         sessionId: string;
@@ -558,6 +578,8 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
 export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & {
     "account/context": AccountContext;
     "session/attachment": SessionAttachmentValue;
+    "session/turn-diff/summary": TurnDiffSummary | null;
+    "session/turn-diff/patch": TurnDiffPatch | null;
     "notification/subscribe": NotificationSubscribeValue;
     "notification/unsubscribe": Record<string, never>;
     "session/activity": SessionActivityValue;
@@ -590,6 +612,7 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
         skills: HostSkillSummary[];
         truncated?: boolean;
     };
+    "session/references/list": SessionReferenceCandidatesResult;
     "session/settings/get": SessionControlSettings;
     "session/settings/update": SessionControlSettings;
     "session/list": {

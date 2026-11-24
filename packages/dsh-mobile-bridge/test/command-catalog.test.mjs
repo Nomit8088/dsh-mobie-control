@@ -92,6 +92,14 @@ test("execute reconstructs a catalog line and refuses raw or hidden commands", a
   assert.equal(calls.filter((call) => call[0] === "execute").length, 2);
 });
 
+test("only compact gets the longer host cancellation deadline", async (t) => {
+  const { service } = fixture();
+  const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  await service.execute({ sessionId: "s1", requestId: "r_compact", name: "compact" });
+  await service.execute({ sessionId: "s1", requestId: "r_context", name: "goal" });
+  assert.deepEqual(timeout.mock.calls.map((call) => call.arguments[0]), [120_000, 15_000]);
+});
+
 test("a draft lists skills from a workspace directory and does not invent command conflicts", async () => {
   const calls = [];
   const service = new CommandCatalogService({

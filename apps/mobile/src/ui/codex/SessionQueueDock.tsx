@@ -10,8 +10,9 @@ import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const MAX_MESSAGE_LENGTH = 4000;
 
-export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onDelete, onSendNow }: {
+export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onDelete, onSendNow, attached = true }: {
   items: readonly QueuedMessageView[];
+  attached?: boolean;
   busy: boolean;
   canUpdate: boolean;
   canSteer: boolean;
@@ -27,8 +28,8 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
   const multiple = items.length > 1;
   const open = !multiple || expanded || editing !== null;
   const label = `${items.length} 条待发送`;
-  return <View style={{ marginHorizontal: metrics.space.xs, backgroundColor: colors.bgSection,
-    borderColor: colors.capsuleBorder, borderWidth: 1, borderBottomWidth: 0, borderTopLeftRadius: 12, borderTopRightRadius: 12 }}>
+  return <View style={{ backgroundColor: colors.bgSection, borderColor: colors.capsuleBorder, borderWidth: 1, borderRadius: 12,
+    ...(attached && { marginHorizontal: metrics.space.xs, borderBottomWidth: 0, borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }) }}>
     {multiple && <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ expanded: open, disabled: editing !== null }}
       disabled={editing !== null} onPress={() => setExpanded(!expanded)} style={({ pressed }) => ({
         minHeight: 44, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md, gap: metrics.space.sm,

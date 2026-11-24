@@ -18,6 +18,7 @@ export {
   chatTurnActive,
   createChatReducer,
   createEmptyChatState,
+  findCompactionCommand,
   isStreamingVisible,
   streamingDisplayReasoning,
   streamingDisplayText,

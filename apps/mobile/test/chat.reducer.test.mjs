@@ -20,6 +20,7 @@ import {
   CHAT_RESYNC_REASONS,
   buildChatRows,
   createChatReducer,
+  findCompactionCommand,
   isStreamingVisible,
   streamingDisplayReasoning,
   streamingDisplayText,
@@ -801,6 +802,23 @@ test("S14: an attachments-only user message still produces a visible row with me
     { kind: "image", name: "photo.jpg", mediaType: "image/jpeg", bytes: 1234, width: 800, height: 600 },
     { kind: "file", name: "notes.txt", bytes: 99 },
   ]);
+});
+
+test("a closed checkpoint reconciles its host command after a lost response without matching ambiguous commands", () => {
+  const reducer = build();
+  reducer.applySnapshot(snapshot({ cursor: 1, records: [event("command/run", 1, 100, { commandId: "c_compact", name: "compact" })] }), "s");
+  reducer.applyEvent(event("compaction/start", 2, 110, { compactionId: "cmp", sourceCommandId: "c_compact" }));
+  reducer.applyEvent(compactionSummary(3, 120, { compactionId: "cmp", shadowedSeqs: [], shadowedTokenCount: 12 }));
+  reducer.applyEvent(compactionCheckpointMessage(4, 130, { compactionId: "cmp", startSeq: 20, endSeq: 20, sourceEventSeqs: [20] }));
+  assert.equal(findCompactionCommand(reducer.getState().items, 0).status, "running");
+  reducer.applyEvent(event("compaction/end", 5, 140, { compactionId: "cmp", sourceCommandId: "c_compact" }));
+  assert.equal(findCompactionCommand(reducer.getState().items, 0).status, "success");
+  assert.equal(buildChatRows(reducer.getState(), []).some((row) => row.item?.kind === "command"), false);
+  reducer.applyEvent(event("command/run", 6, 150, { commandId: "c_other", name: "compact" }));
+  assert.equal(findCompactionCommand(reducer.getState().items, 0), undefined);
+  assert.equal(findCompactionCommand(reducer.getState().items, 0, "c_compact").status, "success");
+  reducer.applyEvent(event("command/done", 7, 160, { commandId: "c_compact", kind: "error", text: "Could not flush" }));
+  assert.equal(findCompactionCommand(reducer.getState().items, 0, "c_compact").status, "error");
 });
 
 test("command lifecycle stays one transcript row and folds a finished compact into its checkpoint", () => {

@@ -7,7 +7,7 @@
 | 托管 `/mobile/v3` | 托管 App 经内嵌 Tailnet 直连。平台授予 binding 与租约，Bridge 按有效平台授权和宿主会话域准入。固定 owner 独享要求完成原会话域认领。共享由隔离回归覆盖。 |
 | 独立 `/mobile/v2` | 未配置平台的 Bridge 为已有有效 `host-local` 绑定提供兼容连接、绑定管理和手机控制通道。新设备通过 Gateway 平台登记，使用 `/mobile/v3`。 |
 
-Bridge 适配会话、工作区、流式对话、审批与提问、附件及交付物。定时计划、目标、插件交互等按宿主能力公布，实际范围见[共享协议](../../docs/shared/protocol.md)。
+Bridge 适配会话、工作区、流式对话、审批与提问、附件及交付物。定时计划、目标、插件交互、引用候选和回合文件差异按宿主及连接能力公布，实际范围见[共享协议](../../docs/shared/protocol.md)。
 
 - [构建、安装、配置与排障](../../docs/bridge/development.md)
 - [源码地图](../../docs/bridge/README.md#源码地图)

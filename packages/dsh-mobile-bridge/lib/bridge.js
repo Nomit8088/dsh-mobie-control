@@ -14,6 +14,8 @@ import { generateEd25519Identity } from "@dsh-mobile/protocol";
 import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDATE } from "@dsh-mobile/protocol";
 import { CAP_SESSION_ATTACHMENT, parseSessionAttachmentArgs } from "@dsh-mobile/protocol";
 import { SessionAttachmentService } from "./session-attachment.js";
+import { CAP_SESSION_TURN_DIFF, TURN_DIFF_LIMITS, parseTurnDiffArgs } from "@dsh-mobile/protocol";
+import { TurnDiffService } from "./turn-diff.js";
 import { NotificationService } from "./notifications.js";
 import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS, parseNotificationSubscribeArgs } from "@dsh-mobile/protocol";
 import { hostPushEventId } from "./push.js";
@@ -37,6 +39,8 @@ import { OwnerEventClient } from "./owner-client.js";
 import { hostCreationErrorSessionId, SessionService } from "./sessions.js";
 import { TitleSummaryService } from "./title-summary.js";
 import { CommandCatalogService } from "./command-catalog.js";
+import { CAP_SESSION_REFERENCES } from "@dsh-mobile/protocol";
+import { SessionReferenceService } from "./session-references.js";
 import { ControlSettingsService } from "./control-settings.js";
 import { WorkspaceService } from "./workspaces.js";
 import { AccountAuthority } from "./account-authority.js";
@@ -374,6 +378,7 @@ const PLATFORM_SHARED_METHODS = new Set([
 export class Bridge {
     sessionAttachments;
     activity;
+    sessionReferences;
     goals;
     schedules;
     pluginInteractions = new PluginActionRegistry();
@@ -418,11 +423,13 @@ export class Bridge {
     started = false;
     recentLogs = [];
     responseFences = new WeakMap();
+    turnDiffs = new TurnDiffService(() => this.optionalService("workspaceChanges"));
     platformTest;
     constructor(ctx, config, platformTest) {
         this.platformTest = platformTest;
         this.ctx = ctx;
         this.goals = new GoalService(ctx, ctx.sessionController);
+        this.sessionReferences = new SessionReferenceService(ctx.sessionController, name => this.optionalService(name));
         this.schedules = new ScheduleService(ctx);
         // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
         // every read below is a plain value. See plainBridgeConfig().
@@ -782,7 +789,7 @@ export class Bridge {
                         origin: platformPlane.origin,
                         createSession: () => platformPlane.createHandshakeSession(),
                         admission: platformPlane.admission,
-                        capabilities: (context) => this.platformCapabilities(context.mode === "shared"),
+                        capabilities: (context) => this.platformCapabilities(context.mode === "shared", context),
                     },
                 }),
             platformRequired: this.config.platformOrigin !== undefined && this.config.platformId !== undefined,
@@ -1208,7 +1215,7 @@ export class Bridge {
                 case "host/info":
                     return makeResOk(id, {
                         host: this.hostDescriptor,
-                        caps: connection.platformMode ? this.platformCapabilities(shared) : this.capabilities(),
+                        caps: connection.platformMode ? this.platformCapabilities(shared, connection.platformContext) : this.capabilities(),
                         limits: { ...DEFAULT_LIMITS },
                         authEpoch: connection.authEpoch ?? 0,
                     });
@@ -1287,6 +1294,22 @@ export class Bridge {
                     return makeResOk(id, await this.requireCommandCatalog().listCommands({ sessionId: requireString(args, "sessionId") }));
                 case "skill/list":
                     return makeResOk(id, await this.requireCommandCatalog().listSkills(await this.skillListRequest(args)));
+                case CAP_SESSION_REFERENCES: {
+                    if (!connection.platformMode)
+                        throw new BridgeError("protocol/unknown-method");
+                    if (!connection.negotiatedCapabilities.includes(CAP_SESSION_REFERENCES))
+                        throw new BridgeError("protocol/unsupported-capability");
+                    const authorize = () => {
+                        guard?.();
+                        if (connection.platformAuthorization?.mode !== "exclusive" || !this.canListSessionReferences(connection.platformContext)) {
+                            throw new BridgeError("protocol/unsupported-capability");
+                        }
+                    };
+                    authorize();
+                    this.responseFences.set(frame, authorize);
+                    const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(5_000)]);
+                    return makeResOk(id, await this.sessionReferences.list(args, signal, authorize));
+                }
                 case "command/execute":
                 case "session/settings/update": {
                     if (effectiveRole !== "operator")
@@ -1387,6 +1410,26 @@ export class Bridge {
                         ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
                         ...(requestedWorkspaceId === undefined ? {} : { workspaceId: requestedWorkspaceId }),
                     }, containerSessions.items, organization)));
+                }
+                case "session/turn-diff/summary":
+                case "session/turn-diff/patch": {
+                    if (!this.turnDiffs.available)
+                        throw new BridgeError("protocol/unsupported-capability");
+                    const context = this.previewContext(connection, CAP_SESSION_TURN_DIFF, objectGuard);
+                    const generation = connection.generation;
+                    const authorize = () => {
+                        context.authorize();
+                        if (connection.generation !== generation)
+                            throw new BridgeError("protocol/not-authenticated");
+                    };
+                    this.responseFences.set(frame, authorize);
+                    const maxBytes = Math.min(TURN_DIFF_LIMITS.patchBytes, (this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes) -
+                        Buffer.byteLength(JSON.stringify(makeResOk(id, null))));
+                    const value = frame.method === "session/turn-diff/summary"
+                        ? this.turnDiffs.summary(parseTurnDiffArgs(args, false), maxBytes)
+                        : await this.turnDiffs.patch(parseTurnDiffArgs(args, true), maxBytes, AbortSignal.any([connection.signal, AbortSignal.timeout(10_000)]));
+                    authorize();
+                    return makeResOk(id, value);
                 }
                 case "session/attachment": {
                     if (!this.sessionAttachments.available)
@@ -1701,8 +1744,17 @@ export class Bridge {
             connection.send({ t: SESSION_ACCESS_REVOKED_EVENT, sessionId });
         }
     }
-    platformCapabilities(shared) {
+    canListSessionReferences(context) {
+        if (context?.mode !== "exclusive" || !context.actions.includes("session.read"))
+            return false;
+        const policy = this.platformPlane?.authority.effectivePolicy();
+        return !!policy?.fixedOwnerDomainId && policy.mode === "exclusive"
+            && policy.exclusiveOwnerAccountId === context.principal.accountId;
+    }
+    platformCapabilities(shared, context) {
         const base = this.capabilities();
+        if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available)
+            base.push(CAP_SESSION_REFERENCES);
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
             CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
             ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
@@ -1958,6 +2010,8 @@ export class Bridge {
             if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true)
                 continue;
             if (cap === CAP_SESSION_ATTACHMENT && !this.sessionAttachments.available)
+                continue;
+            if (cap === CAP_SESSION_TURN_DIFF && !this.turnDiffs.available)
                 continue;
             if (cap === CAP_ATTACHMENT && this.attachments?.available !== true)
                 continue;

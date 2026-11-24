@@ -8,10 +8,17 @@ export interface TurnForkPoint {
   time: number;
 }
 
+export interface TurnDiffMarker {
+  eventSeq: number;
+  /** The turn's closing boundary when it is loaded. */
+  endSeq?: number;
+}
+
 export type TranscriptRow =
   | Exclude<ChatRowModel, { kind: "item" }>
   | (Extract<ChatRowModel, { kind: "item" }> & { forkPoint?: TurnForkPoint })
-  | { kind: "date"; key: string; label: string };
+  | { kind: "date"; key: string; label: string }
+  | { kind: "turnDiff"; key: string; eventSeq: number };
 
 type ForkEvidence =
   | { kind: "reset" }
@@ -114,10 +121,24 @@ export function messageDate(time: number): Date | undefined {
 }
 
 /** Render local-day boundaries oldest first, then return rows for the inverted list. */
-export function transcriptRows(rows: readonly ChatRowModel[], turnForkPoints?: ReadonlyMap<number, TurnForkPoint>): TranscriptRow[] {
+export function transcriptRows(rows: readonly ChatRowModel[], turnForkPoints?: ReadonlyMap<number, TurnForkPoint>,
+  turnDiffMarkers?: ReadonlyMap<number, TurnDiffMarker>): TranscriptRow[] {
   const timeline: TranscriptRow[] = [];
+  const markers = [...(turnDiffMarkers?.entries() ?? [])].sort(([, a], [, b]) => (a.endSeq ?? a.eventSeq) - (b.endSeq ?? b.eventSeq));
+  let markerIndex = 0;
+  function appendDiffRows(beforeSeq: number) {
+    while (markerIndex < markers.length) {
+      const [turn, marker] = markers[markerIndex]!;
+      if ((marker.endSeq ?? marker.eventSeq) >= beforeSeq) break;
+      timeline.push({ kind: "turnDiff", key: `turnDiff:${turn}`, eventSeq: marker.eventSeq });
+      markerIndex++;
+    }
+  }
   let previousDay: string | undefined;
   for (const row of [...rows].reverse()) {
+    if (markers.length > 0) {
+      appendDiffRows(row.kind === "item" ? row.item.seq : row.kind === "tool-group" ? row.items[0]?.seq ?? Infinity : Infinity);
+    }
     if (row.kind === "item" && (row.item.kind === "user" || row.item.kind === "assistant")) {
       const date = messageDate(row.item.time);
       if (date) {
@@ -137,6 +158,7 @@ export function transcriptRows(rows: readonly ChatRowModel[], turnForkPoints?: R
     }
     timeline.push(row);
   }
+  appendDiffRows(Infinity);
   return timeline.reverse();
 }
 

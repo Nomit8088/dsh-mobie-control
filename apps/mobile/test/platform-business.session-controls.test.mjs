@@ -55,6 +55,50 @@ test("managed controls read host options, confirm model and effort, and explicit
   assert.deepEqual(execution, { sessionId: "S", operationId: execution.operationId, requestId: execution.operationId.slice(4), name: "context", args: "summary" });
 });
 
+test("an unknown compact survives reconnect in its original session and reads back the same operation without replay", async (t) => {
+  const host = fixture({ shared: true });
+  let dispatched;
+  let executions = 0;
+  let settlementAvailable = false;
+  const { store } = await connectShared(t, host, { rpc: ({ method, args }) => {
+    if (method === "command/list") return ok({ commands: [{ name: "compact", description: "Compact history" }] });
+    if (method === "command/execute") {
+      executions++;
+      dispatched = args.operationId;
+      return { ok: false, error: { code: "operation/unknown" } };
+    }
+    if (method === "session/operation/get") {
+      assert.equal(args.operationId, dispatched);
+      return settlementAvailable ? ok({ operationId: dispatched, sessionId: "S", status: "committed" })
+        : { ok: false, error: { code: "resource/not-found" } };
+    }
+    return hostInfo(method);
+  } });
+  await store.openHistory("S");
+  await store.listCommands();
+  await assert.rejects(store.executeCommand("compact"), { code: "operation/unknown" });
+  assert.equal(store.getPendingCompaction().operationId, dispatched);
+  assert.equal(store.getPendingCompaction().status, "unknown");
+  await assert.rejects(store.executeCommand("compact"), { code: "operation/unknown" });
+  assert.equal(executions, 1);
+
+  await store.openHistory("T");
+  assert.equal(store.getPendingCompaction(), undefined);
+  store.disconnect();
+  assert.deepEqual(await store.connect({ hostId: host.verifiedBinding.hostId, registrationId: host.registrationId }), { ok: true });
+  await store.loadCapabilities();
+  await store.listSessions();
+  await store.openHistory("S");
+  assert.equal(store.getPendingCompaction().operationId, dispatched);
+  assert.equal(await store.readCommandOperation(dispatched), "unknown");
+  assert.equal(store.getSnapshot().sessionId, "S");
+  settlementAvailable = true;
+  assert.equal(await store.readCommandOperation(dispatched), "success");
+  store.clearPendingCompaction(dispatched);
+  assert.equal(store.getPendingCompaction(), undefined);
+  assert.equal(executions, 1);
+});
+
 test("model replies from a previous selected session cannot populate the new session", async (t) => {
   let finish;
   const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {

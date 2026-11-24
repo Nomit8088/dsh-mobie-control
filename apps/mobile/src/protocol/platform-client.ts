@@ -13,6 +13,9 @@ import { platformElapsedMs, platformMonotonicNow, type PlatformProbeOutcome } fr
 import type { PinnedSocket } from "../contracts/transport.ts";
 
 const FOREGROUND_PROBE_IDLE_MS = 5_000;
+const REQUEST_TIMEOUT_MS = 15_000;
+// Allow the host's 120-second compaction deadline to settle before the RPC expires.
+const COMPACTION_REQUEST_TIMEOUT_MS = 135_000;
 
 /** Shared business envelopes on an already accepted v3 connection. No dial or retry. */
 type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update"
@@ -20,7 +23,8 @@ type MutatingMethod = "session/create" | "session/fork" | "session/send" | "sess
   | "session/goal/update" | "session/job/kill" | "approval/respond" | "question/respond" | "session/settings/update" | "command/execute";
 type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "session/attachment" | "pending/list" | "notification/subscribe"
   | "session/goal/get" | "session/activity" | "session/activity/history" | "session/job/output" | "command/list" | "skill/list"
-  | "control/catalog" | "session/settings/get"
+  | "control/catalog" | "session/settings/get" | "session/references/list"
+  | "session/turn-diff/summary" | "session/turn-diff/patch"
   | "schedule/catalog" | "schedule/get" | "schedule/history" | "plugin/interactions/list"
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
   | "file/resource/stat" | "file/resource/read" | "file/resource/abort"
@@ -47,6 +51,7 @@ interface PlatformRequestOptions {
   /** Capture the session at dispatch, including RPCs whose wire args have no sessionId. */
   sessionId?: string;
   isCurrent?: () => boolean;
+  signal?: AbortSignal;
   owner?: object;
 }
 
@@ -160,6 +165,7 @@ export class PlatformBusinessRpc {
 
   request<M extends PlatformBusinessMethod>(method: M, args: PlatformArgs[M], options: PlatformRequestOptions = {}): Promise<PlatformValues[M]> {
     if (this.closed || !this.isCurrent()) return Promise.reject(new PlatformBusinessRpcError("authority/unavailable"));
+    if (options.signal?.aborted) return Promise.reject(new PlatformBusinessRpcError("transport/request-cancelled"));
     if (options.isCurrent?.() === false) return Promise.reject(new PlatformBusinessRpcError("resource/not-found"));
     if (this.requests.size >= DEFAULT_LIMITS.maxInFlight) return Promise.reject(new PlatformBusinessRpcError("transport/queue-full"));
     const id = "p" + (++this.sequence).toString(36);
@@ -170,15 +176,20 @@ export class PlatformBusinessRpc {
     } catch {
       return Promise.reject(new PlatformBusinessRpcError("request/invalid"));
     }
+    const timeoutMs = method === "command/execute" && frame.args?.name === "compact"
+      ? COMPACTION_REQUEST_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => finish(new PlatformBusinessRpcError("transport/request-timeout")), 15_000);
+      const timer = setTimeout(() => finish(new PlatformBusinessRpcError("transport/request-timeout")), timeoutMs);
+      const cancel = () => finish(new PlatformBusinessRpcError("transport/request-cancelled"));
       const finish = (error: PlatformBusinessRpcError | null, value?: unknown) => {
         clearTimeout(timer);
+        options.signal?.removeEventListener("abort", cancel);
         this.requests.delete(id);
         if (error !== null) reject(error);
         else resolve(value as PlatformValues[M]);
       };
       this.requests.set(id, { ...options, finish });
+      options.signal?.addEventListener("abort", cancel, { once: true });
       try {
         this.socket.send(encoded);
       } catch {

@@ -1,10 +1,14 @@
-import { CAP_ATTACHMENT, CAP_WORKSPACE_LIST, type ControlCatalog, type HostCommandSummary, type HostSkillSummary } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_WORKSPACE_LIST, type ControlCatalog, type HostCommandSummary, type HostSkillSummary } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState } from "react";
 import { Alert, Keyboard, Pressable, Text, View } from "react-native";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import { isPickedAttachmentInCache, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
 import type { AttachmentUploadState } from "../attachments/types.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
+import { rankInputCandidates, replaceTrigger, type InputTrigger } from "../chat/input-trigger.ts";
+import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
+import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
+import { useComposerReferences } from "../ui/hooks/useComposerReferences.ts";
 import type { NewSessionDraft, NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
@@ -65,7 +69,8 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [sheet, setSheet] = useState<"attachments" | "model" | "permission" | "preset" | "catalog" | "workspace" | null>(null);
-  const [initialTab, setInitialTab] = useState<SessionCommandTab>("commands");
+  const [initialCommand, setInitialCommand] = useState<string>();
+  const catalogTrigger = useRef<{ at: InputTrigger; value: string } | undefined>(undefined);
   const [models, setModels] = useState<Catalog<ControlCatalog>>({});
   const loadedCatalog = useRef(false);
   const [skills, setSkills] = useState<Catalog<readonly HostSkillSummary[]>>({});
@@ -199,13 +204,11 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       .catch(error => { if (mounted.current) setSkills({ error: failureLabel(error, "暂时无法读取技能目录") }); });
   };
 
-  const openCatalog = () => {
-    const tab = canUseSkills && (!canUseCommands || (draft.sessionId === undefined && !requiresSessionForSkill)) ? "skills" : "commands";
-    setInitialTab(tab);
+  const openCatalogCommand = (command: HostCommandSummary, at: InputTrigger) => {
+    catalogTrigger.current = { at, value: latest.current.text };
+    setInitialCommand(command.name);
     setCommandError(undefined);
     selectSheet("catalog");
-    loadCatalog("commands");
-    loadCatalog("skills");
   };
   const add = (pick: typeof pickFromFiles) => run(async () => {
     const limits = DEFAULT_ATTACHMENT_LIMITS;
@@ -265,12 +268,13 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       setNotice("");
     } },
   ]);
-  const insertSkill = (item: HostSkillSummary) => {
+  const insertSkill = (item: HostSkillSummary, at?: InputTrigger) => {
     if (!isDraftSkillName(item.name) || item.commandConflict || action.current || latest.current.pending) return;
-    const body = latest.current.text === "/" ? "" : latest.current.text;
-    if (composerPrompt(body, item.name).length > 4000) { setSheet(null); setNotice("请缩短正文后再添加技能。"); return; }
+    const body = at ? replaceTrigger(latest.current.text, at, "") : latest.current.text;
+    if (composerPrompt(body, item.name).length > 4000) { setNotice("请缩短正文后再添加技能。"); return; }
+    if (at) composerTrigger.replace(at, "");
     edit({ ...latest.current, text: body, skill: item.name });
-    setSheet(null);
+    if (!at) setSheet(null);
   };
   const removeModel = () => { const { model: _model, ...value } = latest.current; edit(value); setSheet(null); };
   const removePreset = () => { const { preset: _preset, ...value } = latest.current; edit(value); setSheet(null); };
@@ -278,6 +282,51 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const removeSkill = () => { const { skill: _skill, ...value } = latest.current; edit(value); };
   const prompt = composerPrompt(draft.text, draft.skill);
   const editingDisabled = busy || !ready || Boolean(draft.pending) || sent;
+  const composerTrigger = useComposerTrigger(draft.text, allowed && !editingDisabled && sheet === null,
+    canUseSkills && (!canUseCommands || draft.sessionId === undefined && !requiresSessionForSkill) ? "skills" : "commands");
+  const trigger = composerTrigger.trigger;
+  const catalogSource = trigger?.mark === "/" ? composerTrigger.source : undefined;
+  useEffect(() => {
+    if (catalogSource === "commands" && !commands.items && !commands.loading) loadCatalog("commands");
+    if (catalogSource === "skills" && !skills.items && !skills.loading) loadCatalog("skills");
+  }, [catalogSource, draft.sessionId, owner, canUseCommands, canUseSkills]);
+  const references = useComposerReferences(trigger, JSON.stringify([owner?.connectionGeneration, draft.sessionId]),
+    draft.sessionId !== undefined && online.includes(CAP_SESSION_REFERENCES),
+    (query, quoted, signal) => business.listNewSessionReferences(target, draft.sessionId, query, quoted, signal));
+  const suggestions = (() => {
+    if (!trigger) return undefined;
+    const needsSession = draft.sessionId === undefined;
+    const prepareAction = canCreate && needsSession ? { label: "创建会话并加载候选", onPress: prepare } : undefined;
+    if (trigger.mark === "@") return <ComposerSuggestions source="references" onSource={composerTrigger.setSource}
+      onClose={composerTrigger.dismiss} loading={references.loading} message={references.message}
+      action={online.includes(CAP_SESSION_REFERENCES) ? prepareAction : undefined}
+      items={references.candidates.map(item => ({ key: `${item.kind}:${item.mention}`, name: item.label,
+        description: item.kind === "directory" ? "工作区目录" : item.kind === "session" ? "会话" : "工作区文件",
+        onPick: () => {
+          const suffix = item.kind === "directory" || /^\s/u.test(draft.text.slice(trigger.end)) ? "" : " ";
+          const mention = item.mention + suffix;
+          if (draft.text.length - (trigger.end - trigger.start) + mention.length > 4000) {
+            setNotice("草稿空间不足，未插入引用。");
+            return;
+          }
+          edit({ ...latest.current, text: composerTrigger.replace(trigger, mention, item.kind !== "directory") });
+        } }))} />;
+    const showCommands = composerTrigger.source === "commands";
+    const reading = showCommands ? commands : skills;
+    const available = showCommands ? canUseCommands : canUseSkills;
+    const requiresSession = showCommands ? needsSession : requiresSessionForSkill;
+    const label = showCommands ? "命令" : "技能";
+    const items: ComposerSuggestion[] = showCommands ? rankInputCandidates((commands.items ?? []).filter(item => trigger.leading || item.hint === undefined), trigger.query)
+      .map(item => ({ key: item.name, name: `/${item.name}`, description: item.description,
+        disabled: item.attachments || !online.includes("command/execute"), onPick: () => openCatalogCommand(item, trigger) })) :
+      rankInputCandidates(skills.items ?? [], trigger.query).map(item => ({ key: item.name, name: `/${item.name}`, description: item.description,
+        disabled: item.commandConflict, onPick: () => insertSkill(item, trigger) }));
+    return <ComposerSuggestions source={composerTrigger.source} onSource={composerTrigger.setSource} onClose={composerTrigger.dismiss}
+      items={available && !requiresSession ? items : []} loading={available && !requiresSession && reading.loading}
+      message={!available ? `此电脑未提供${label}目录` : requiresSession ? `创建会话后可读取${label}目录` : reading.error ??
+        (reading.items && items.length === 0 ? `没有匹配的${label}` : undefined)}
+      action={available && requiresSession ? prepareAction : reading.error ? { label: "重试", onPress: () => loadCatalog(composerTrigger.source) } : undefined} />;
+  })();
   const selectedModel = models.items?.models.find(model => model.provider === draft.model?.provider && model.model === draft.model.model);
   const promptReady = prompt.length <= 4000 && Boolean(prompt || draft.attachments.length)
     && (!draft.attachments.length || online.includes(CAP_ATTACHMENT)) && (!draft.skill || canUseSkills)
@@ -370,15 +419,13 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       </View>
     )}
     {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>
-      <CodexComposer expanded value={draft.text} onChange={value => {
+      <CodexComposer expanded value={draft.text} {...composerTrigger.input} suggestions={suggestions} onChange={value => {
         if (editingDisabled) return;
-        const open = value === "/" && !latest.current.text.trim();
+        composerTrigger.onChange(value);
         edit({ ...latest.current, text: value });
-        if (open) openCatalog();
       }} placeholder="输入首条消息…" inputLabel="首条消息" onSend={send} sendLabel={draft.sessionId ? "发送首条消息" : "创建并发送"}
         disabled={editingDisabled} canSend={canSend && promptReady} sending={sending} bottomInset={insets.bottom}
         onAttachments={editingDisabled ? undefined : () => selectSheet("attachments")}
-        onCommands={editingDisabled ? undefined : openCatalog}
         modelControl={{ label: selectedModel?.label ?? draft.model?.model ?? "模型设置", effort: draft.model ? modelEffortLabel(draft.model.reasoningEffort) : undefined,
           onPress: () => { selectSheet("model"); if (!editingDisabled) loadModels(); } }} accessory={<>
           {!connected && !sent && <Text accessibilityLiveRegion="polite" style={muted}>{sameHost ? "正在读取电脑能力…" : "电脑未连接 · 可继续编辑草稿"}</Text>}
@@ -455,7 +502,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         onSelect={preset => { edit({ ...latest.current, preset }); setSheet(null); }}
       />
     )}
-    {allowed && sheet === "catalog" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom} initialTab={initialTab}
+    {allowed && sheet === "catalog" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom} initialCommand={initialCommand}
       {...(commands.items && { commands: commands.items })} {...(skills.items && { skills: skills.items })}
       {...(commands.loading && { commandsLoading: true })} {...(skills.loading && { skillsLoading: true })}
       {...(commands.error && { commandsError: commands.error })} {...(skills.error && { skillsError: skills.error })}
@@ -474,7 +521,8 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           const result = await business.executeNewSessionCommand(target, latest.current, command.name, args, save);
           if (!mounted.current) return;
           if (result.kind === "error") { setCommandError({ name: command.name, message: result.text || "执行命令失败" }); return; }
-          if (latest.current.text === "/") edit({ ...latest.current, text: "" });
+          const opener = catalogTrigger.current;
+          if (opener && latest.current.text === opener.value) edit({ ...latest.current, text: composerTrigger.replace(opener.at, "") });
           setSheet(null);
           setNotice(result.text || `已执行 /${command.name}`);
         } catch (error) {

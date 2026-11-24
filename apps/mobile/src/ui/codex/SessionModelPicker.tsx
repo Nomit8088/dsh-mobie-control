@@ -76,7 +76,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
 
   return <CodexSheet visible={visible} onClose={close} title="模型与思考强度" bottomInset={bottomInset} avoidKeyboard>
     <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
-      {current && <Text style={muted}>
+      {current && (!currentModel || !canEdit) && <Text style={muted}>
         {`当前 · ${currentModel?.label ?? current.model}${current.reasoningEffort !== undefined || currentModel?.reasoningEfforts?.length ?
           ` · ${modelEffortLabel(current.reasoningEffort)}` : ""}`}
       </Text>}
@@ -119,7 +119,8 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
                   <Text style={text(fonts.body, { color: colors.text, weight: isSelected ? "600" : "500" })}>{model.label}</Text>
                   <Text style={muted}>{model.provider}</Text>
                 </View>
-                {(isSelected || isCurrent) && <Text style={muted}>{isCurrent ? "当前" : "已选"}</Text>}
+                {isSelected ? <Text accessible={false} style={text(fonts.body, { color: colors.accent, weight: "600" })}>✓</Text> :
+                  isCurrent && <Text style={muted}>当前</Text>}
               </Pressable>;
             })}
           </ScrollView>}

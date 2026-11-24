@@ -236,16 +236,18 @@ export function buildChatTransientRows<Card extends ChatRowPendingCard>(
 export function buildChatHistoryRows<Card extends ChatRowPendingCard>(items: readonly ChatItem[]): ChatRowModel<Card>[] {
   const rows: ChatRowModel<Card>[] = [];
   const foldedCommandSeqs = new Set<number>();
+  const completedCommandIds = new Set<string>();
   for (const item of items) {
-    const sourceSeq = item.kind === "notice" ? item.compaction?.sourceSeq : undefined;
+    if (item.kind !== "notice" || item.compaction === undefined) continue;
+    const { sourceSeq, completedCommandId } = item.compaction;
     if (sourceSeq !== undefined) foldedCommandSeqs.add(sourceSeq);
+    if (completedCommandId !== undefined) completedCommandIds.add(completedCommandId);
   }
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
     if (item === undefined) continue;
-    if (item.kind === "command" && item.status === "success" && item.sourceSeq !== undefined && foldedCommandSeqs.has(item.sourceSeq)) {
-      continue;
-    }
+    if (item.kind === "command" && item.status !== "error" && (completedCommandIds.has(item.commandId)
+      || item.status === "success" && item.sourceSeq !== undefined && foldedCommandSeqs.has(item.sourceSeq))) continue;
     if (item.kind === "tool") {
       const tools: ChatToolItem[] = [item];
       while (index > 0) {
@@ -266,6 +268,30 @@ export function buildChatHistoryRows<Card extends ChatRowPendingCard>(items: rea
   return rows;
 }
 
+/** Find the durable row for a pending compact request when the history identifies it. */
+export function findCompactionCommand(items: readonly ChatItem[], afterSeq: number | null, commandId?: string):
+  Extract<ChatItem, { kind: "command" }> | undefined {
+  let match: Extract<ChatItem, { kind: "command" }> | undefined;
+  for (const item of items) {
+    if (item.kind !== "command") continue;
+    if (commandId === item.commandId || commandId === undefined && afterSeq !== null && item.seq > afterSeq && item.name === "compact") {
+      if (match !== undefined) return undefined;
+      match = item;
+    }
+  }
+  if (match !== undefined && match.status !== "running") return match;
+  const id = commandId ?? match?.commandId;
+  if (id === undefined) return match;
+  // A closed checkpoint can outlive its command/done event.
+  for (const item of items) {
+    if (item.kind !== "notice" || item.compaction?.completedCommandId !== id) continue;
+    const sourceSeq = item.compaction.sourceSeq;
+    return { kind: "command", id: "command_" + id, name: "compact", status: "success", commandId: id,
+      seq: match?.seq ?? item.seq, time: match?.time ?? item.time, ...(sourceSeq === undefined ? {} : { sourceSeq }) };
+  }
+  return match;
+}
+
 /** Build one reducer for a session (Lead/UI integration factory). */
 export function createChatReducer(sessionId: string): ChatReducer {
   return new ChatReducerImpl(sessionId);
@@ -279,6 +305,7 @@ class ChatReducerImpl implements ChatReducer {
   /** Lowest seq covered by the loaded window; history pages must be older. */
   private minAppliedSeq: number | null = null;
   private turnForkHistory = new TurnForkHistory();
+  private readonly turnDiffEnds = new Map<number, number>();
   /** Durable settlements seen before their `end` frame (official pending map). */
   private readonly staged = new Map<number, StagedSettlement>();
   /** Recently ended attempt ids (detects duplicate/chunk-after-end violations). */
@@ -386,6 +413,7 @@ class ChatReducerImpl implements ChatReducer {
     }
     this.state = createEmptyChatState(sessionId);
     this.turnForkHistory = new TurnForkHistory();
+    this.turnDiffEnds.clear();
     this.resetTransientState();
 
     const events = collectRecords(record.records);
@@ -784,7 +812,24 @@ class ChatReducerImpl implements ChatReducer {
         this.currentStep = null;
         return;
       }
+      case "workspace/changes": {
+        const turn = asNonNegativeInt(asRecord(event.data)?.turn);
+        if (turn === undefined || seq <= (this.state.turnDiffMarkers?.get(turn)?.eventSeq ?? -1)) return;
+        const endSeq = this.turnDiffEnds.get(turn);
+        this.state = { ...this.state, turnDiffMarkers: new Map(this.state.turnDiffMarkers).set(turn,
+          { eventSeq: seq, ...(endSeq === undefined ? {} : { endSeq }) }) };
+        return;
+      }
       case "turn/end": {
+        const turn = extractTurnCoordinates(event.data).turn;
+        if (turn !== undefined && seq > (this.turnDiffEnds.get(turn) ?? -1)) {
+          this.turnDiffEnds.set(turn, seq);
+          const marker = this.state.turnDiffMarkers?.get(turn);
+          if (marker !== undefined) {
+            this.state = { ...this.state, turnDiffMarkers: new Map(this.state.turnDiffMarkers).set(turn,
+              { eventSeq: marker.eventSeq, endSeq: seq }) };
+          }
+        }
         if (seq > (this.state.turnBoundary?.seq ?? -1)) {
           const reason = asRecord(event.data)?.reason;
           this.state = { ...this.state, turnBoundary: { seq, running: false, ...(reason === undefined ? {} : { reason }) } };
@@ -804,6 +849,10 @@ class ChatReducerImpl implements ChatReducer {
       }
       case "compaction/summary": {
         this.rememberCompactionSummary(event);
+        return;
+      }
+      case "compaction/end": {
+        this.completeCompactionNotice(event);
         return;
       }
       case "command/run": {
@@ -935,10 +984,20 @@ class ChatReducerImpl implements ChatReducer {
   // -------------------------------------------------------------------------
 
   private handleUserMessage(event: RawSessionEvent, seq: number, time: number): void {
-    const truncated = this.itemTruncatedFlag(extractUserText(event.data));
+    const userText = extractUserText(event.data);
+    const truncated = this.itemTruncatedFlag(userText);
     if (isCompactCheckpointMessage(event.data)) {
-      const info = this.compactionSummaryInfo(event);
-      const text = info?.text || extractUserText(event.data);
+      const data = asRecord(event.data);
+      const source = asRecord((asRecord(data?.message) ?? data)?.source);
+      const compactionId = asString(source?.compactionId);
+      const info = compactionId === undefined ? undefined : this.compactionSummaries.get(compactionId);
+      // An older page may omit compaction/summary but still include the framed checkpoint.
+      const openTag = "<compacted-summary>";
+      const closeTag = "</compacted-summary>";
+      const start = userText.indexOf(openTag);
+      const framedSummary = start < 0 ? undefined : userText.slice(start + openTag.length,
+        userText.endsWith(closeTag) ? -closeTag.length : undefined);
+      const text = info?.text || (framedSummary ?? userText);
       this.upsertItem({
         kind: "notice",
         id: "notice_" + seq,
@@ -946,10 +1005,11 @@ class ChatReducerImpl implements ChatReducer {
         time,
         text: text === "" ? "Context compacted" : text,
         severity: "info",
-        compaction: info === undefined ? {} : {
-          ...(info.recordCount === undefined ? {} : { recordCount: info.recordCount }),
-          ...(info.tokenCount === undefined ? {} : { tokenCount: info.tokenCount }),
-          ...(info.seq === undefined ? {} : { sourceSeq: info.seq }),
+        compaction: {
+          ...(compactionId === undefined ? {} : { compactionId }),
+          ...(info?.recordCount === undefined ? {} : { recordCount: info.recordCount }),
+          ...(info?.tokenCount === undefined ? {} : { tokenCount: info.tokenCount }),
+          ...(info?.seq === undefined ? {} : { sourceSeq: info.seq }),
         },
         ...(truncated || this.itemTruncatedFlag(text) ? { truncated: true } : {}),
       });
@@ -1234,13 +1294,14 @@ class ChatReducerImpl implements ChatReducer {
     return -1;
   }
 
-  private compactionSummaryInfo(event: RawSessionEvent): CompactionSummaryInfo | undefined {
+  private completeCompactionNotice(event: RawSessionEvent): void {
     const data = asRecord(event.data);
-    const message = data === undefined ? undefined : asRecord(data.message);
-    const source = message === undefined ? asRecord(data?.source) : asRecord(message.source);
-    const compactionId = source === undefined ? undefined : asString(source.compactionId);
-    if (compactionId === undefined) return undefined;
-    return this.compactionSummaries.get(compactionId);
+    const compactionId = asString(data?.compactionId);
+    const completedCommandId = asString(data?.sourceCommandId);
+    if (compactionId === undefined || !completedCommandId || data?.error !== undefined) return;
+    const notice = this.state.items.find((item) => item.kind === "notice" && item.compaction?.compactionId === compactionId);
+    if (notice?.kind !== "notice" || notice.compaction === undefined) return;
+    this.upsertItem({ ...notice, compaction: { ...notice.compaction, completedCommandId } });
   }
 
   // -------------------------------------------------------------------------

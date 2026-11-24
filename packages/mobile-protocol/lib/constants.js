@@ -85,6 +85,7 @@ export const BRIDGE_CAPABILITIES = [
     "session/reorder",
     "session/history",
     "session/attachment",
+    "session/turn-diff",
     "session/send",
     /** Pending-inbox mutation (protocol §5.13). Conditional: see CAP_SESSION_QUEUE. */
     "session/queue",
@@ -142,6 +143,9 @@ export const DEVICE_CONTROL_LIMITS = {
 };
 /** Capability bit gating the workspace grouping surface (protocol §5.8). */
 export const CAP_WORKSPACE_LIST = "workspace/list";
+/** Host reference autocomplete is offered only on fixed-owner platform connections. */
+export const CAP_SESSION_REFERENCES = "session/references/list";
+export const SESSION_REFERENCE_LIMITS = { queryChars: 512, itemChars: 1536, itemsPerSource: 20 };
 /** Optional host-wide, explicitly subscribed live notification stream. */
 export const CAP_NOTIFICATION_SUBSCRIBE = "notification/subscribe";
 /** Optional live-only pending reminder lifecycle. No subscription or replay. */

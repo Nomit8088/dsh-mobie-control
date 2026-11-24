@@ -1,4 +1,4 @@
-import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
 import { Directory } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, AppState, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
@@ -7,9 +7,10 @@ import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import { pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
 import { buildSendContent, hasSendableContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
-import { ChatRowsCache, chatTurnActive, createChatReducer } from "../chat/index.ts";
+import { ChatRowsCache, chatTurnActive, createChatReducer, findCompactionCommand, queueStripSummary } from "../chat/index.ts";
 import { renderConversationMarkdown } from "../chat/conversation-export.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
+import { rankInputCandidates, replaceTrigger, type InputTrigger } from "../chat/input-trigger.ts";
 import type { QueuedMessageView } from "../chat/queue.ts";
 import { appendMessageQuote } from "../chat/message-quote.ts";
 import { latestTurnRunning, orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
@@ -31,8 +32,10 @@ import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
-import { ChatRow } from "../ui/codex/ChatRows.tsx";
+import { ChatRow, CompactionStatusRow } from "../ui/codex/ChatRows.tsx";
+import { TurnDiffPanel } from "../ui/codex/TurnDiffPanel.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
+import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
 import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "../ui/codex/Primitives.tsx";
 import { QuestionRequestCard } from "../ui/codex/QuestionRequestCard.tsx";
@@ -51,13 +54,15 @@ import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
+import { useComposerReferences } from "../ui/hooks/useComposerReferences.ts";
 
 const DRAFT_LIMIT = 4000;
 
 type Pending = PlatformBusinessState["pending"][number];
 type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
 type Draft = { text: string; attachments: DraftAttachment[]; skill?: string | undefined };
-type BasicSheet = "session" | "more" | "plan" | "activity" | "fork" | "job-output" | "subagent-history" | "plugins" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
+type BasicSheet = "session" | "more" | "plan" | "queue" | "activity" | "fork" | "job-output" | "subagent-history" | "plugins" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options";
 type Sheet = BasicSheet | "commands" | "model" | "permission" | "preset";
 type ModelView = Awaited<ReturnType<PlatformBusinessStore["loadSessionModel"]>>;
 type LoadState = { loading?: boolean; error?: string };
@@ -82,7 +87,7 @@ type ImagePreviewState = {
 };
 
 const sheetTitles: Record<BasicSheet, string> = {
-  session: "会话详情", more: "更多操作", plan: "计划", activity: "子代理与后台任务", fork: "从此轮分叉", "job-output": "后台任务输出", "subagent-history": "子代理记录",
+  session: "会话详情", more: "更多操作", plan: "计划", queue: "发送队列", activity: "子代理与后台任务", fork: "从此轮分叉", "job-output": "后台任务输出", "subagent-history": "子代理记录",
   plugins: "插件交互", files: "交付文件", preview: "文件预览",
   attachments: "添加附件", tool: "工具调用", reasoning: "思考过程", "send-options": "发送选项",
 };
@@ -251,8 +256,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [commandRead, setCommandRead] = useState<LoadState>({});
   const [skillRead, setSkillRead] = useState<LoadState>({});
   const [commandRunning, setCommandRunning] = useState(false);
+  const [compactOutcome, setCompactOutcome] = useState<{ status: "success" | "failed"; afterSeq: number | null;
+    commandId?: string | undefined; detail?: string | undefined }>();
+  const compactDispatching = useRef(false);
   const [commandError, setCommandError] = useState<{ name: string; message: string }>();
-  const commandOpenedFromSlash = useRef(false);
+  const [selectedCommand, setSelectedCommand] = useState<string>();
+  const commandTrigger = useRef<{ at: InputTrigger; value: string } | undefined>(undefined);
   const [unconfirmedCommands, setUnconfirmedCommands] = useState<ReadonlySet<string>>(() => new Set());
   const [tool, setTool] = useState<ChatToolItem | null>(null);
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
@@ -389,8 +398,39 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     return reducer.getState();
   }, [state.chat, state.history, sessionId]);
   const chatForRows = state.chat ?? fallbackChat;
-  const rows = useMemo(() => chatForRows === null ? [] : transcriptRows(rowsCache.getRows(chatForRows, [], owner), chatForRows.turnForkPoints),
-    [chatForRows, owner, rowsCache]);
+  const rows = useMemo(() => chatForRows === null ? [] : transcriptRows(rowsCache.getRows(chatForRows, [], owner), chatForRows.turnForkPoints,
+    state.caps.includes(CAP_SESSION_TURN_DIFF) ? chatForRows.turnDiffMarkers : undefined), [chatForRows, owner, rowsCache, state.caps]);
+  const pendingCompaction = business.getPendingCompaction();
+  const compactCommand = pendingCompaction && chatForRows ? findCompactionCommand(chatForRows.items, pendingCompaction.afterSeq) : undefined;
+  const pendingCompactId = pendingCompaction?.operationId;
+  const compactSettled = compactCommand !== undefined && compactCommand.status !== "running";
+  useEffect(() => {
+    if (!pendingCompaction || !pendingCompactId || pendingCompaction.status !== "unknown") return;
+    if (compactSettled) {
+      business.clearPendingCompaction(pendingCompactId);
+      return;
+    }
+    const canFollow = state.caps.includes("session/subscribe");
+    if (state.mode !== "shared" && state.following) return;
+    let retired = false;
+    let checking = false;
+    const valid = () => !retired && current();
+    const reconcile = () => {
+      if (checking || !valid()) return;
+      checking = true;
+      const sync = business.getSnapshot().following ? undefined :
+        (canFollow ? business.followSession(valid) : business.refreshHistory(valid));
+      const ledger = state.mode === "shared" ? business.readCommandOperation(pendingCompactId).then((outcome) => {
+        if (!valid() || outcome === "unknown") return;
+        business.clearPendingCompaction(pendingCompactId);
+        setCompactOutcome({ status: outcome, afterSeq: pendingCompaction.afterSeq });
+      }) : undefined;
+      void Promise.allSettled([sync, ledger]).then(() => { checking = false; });
+    };
+    reconcile();
+    const timer = setInterval(reconcile, 5_000);
+    return () => { retired = true; clearInterval(timer); };
+  }, [business, owner, sessionId, pendingCompactId, pendingCompaction?.status, compactSettled, state.mode, state.following, state.caps]);
 
   const session = state.sessions?.find((row) => row.sessionId === sessionId);
   const title = session?.title?.trim() || sessionId;
@@ -402,6 +442,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const canReadModel = state.caps.includes("session/settings/get");
   const canListCommands = state.caps.includes("command/list");
   const canListSkills = state.caps.includes("skill/list");
+  const composerTrigger = useComposerTrigger(draft.text, canWrite && draftReady && !busy && sheet === null,
+    canListCommands || !canListSkills ? "commands" : "skills");
+  const trigger = composerTrigger.trigger;
+  const catalogSource = trigger?.mark === "/" ? composerTrigger.source : undefined;
+  const references = useComposerReferences(trigger, JSON.stringify([owner?.connectionGeneration, sessionId]), state.caps.includes(CAP_SESSION_REFERENCES),
+    (query, quoted, signal) => business.listSessionReferences(query, quoted, signal));
   const activeTurn = isTurnRunning(state, sessionId);
   const ownerOnlyReason = state.mode !== "shared" ? undefined : state.access === null ? "正在确认当前会话的访问权限" :
     state.access.ownerAccountId !== owner?.accountId ? "只有会话所有者可以执行此操作" : undefined;
@@ -431,19 +477,22 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const directGoal = state.goal?.goal;
   const currentGoal = state.goal === null ? projectedGoal : directGoal;
   const hasPlan = Boolean(currentGoal || state.chat?.todos?.length);
-  const canLoadGoal = settings.showSessionGoal && state.caps.includes("session/goal/get");
-  const showActivities = settings.showSessionActivities && state.caps.includes("session/activity");
+  const canLoadGoal = state.caps.includes("session/goal/get");
+  const canReadActivities = state.caps.includes("session/activity");
+  const showActivities = settings.showSessionActivities && canReadActivities;
+  const observeGoal = canLoadGoal && (settings.showSessionGoal || sheet === "plan");
   const projectedGoalId = projectedGoal?.id;
   const projectedGoalRevision = projectedGoal?.revision;
   const projectedGoalAbsent = projectedGoal === null;
   useEffect(() => {
-    if (canLoadGoal && owner) void business.loadGoal().catch(() => undefined);
-  }, [business, owner, sessionId, canLoadGoal, projectedGoalId, projectedGoalRevision, projectedGoalAbsent]);
+    if (observeGoal && owner) void business.loadGoal().catch(() => undefined);
+  }, [business, owner, sessionId, observeGoal, projectedGoalId, projectedGoalRevision, projectedGoalAbsent]);
   useEffect(() => {
     if (showActivities && owner) void business.refreshActivity().catch(() => undefined);
   }, [business, owner, sessionId, showActivities]);
   const prompt = composerPrompt(draft.text, draft.skill);
-  const canSend = canWrite && draftReady && prompt.length <= DRAFT_LIMIT &&
+  const compactDraft = draft.text.trim() === "/compact" && canListCommands && draft.skill === undefined && draft.attachments.length === 0;
+  const canSend = canWrite && draftReady && (!compactDraft || (!commandUnavailable && !pendingCompaction && !activeTurn)) && prompt.length <= DRAFT_LIMIT &&
     (draft.skill === undefined || canListSkills) && (draft.attachments.length === 0 || allowAttachments) &&
     draft.attachments.every((item) => item.attachmentId !== undefined) && hasSendableContent(prompt, draft.attachments);
   const voiceBusy = voice.phase !== "idle";
@@ -601,34 +650,69 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (current()) setRead({ error: failureLabel(error, `暂时无法读取${label}`) });
     });
   };
-  const openCommands = (fromSlash = false) => {
-    commandOpenedFromSlash.current = fromSlash;
-    openSheet("commands");
+  useEffect(() => {
+    if (catalogSource === "commands" && state.commands === undefined) reloadCatalog("commands");
+    if (catalogSource === "skills" && state.skills === undefined) reloadCatalog("skills");
+  }, [catalogSource, owner, sessionId, canListCommands, canListSkills]);
+
+  const openCommands = (command?: HostCommandSummary, at?: InputTrigger) => {
+    commandTrigger.current = at && { at, value: latestDraft.current.text };
+    setSelectedCommand(command?.name);
     setCommandError(undefined);
-    reloadCatalog("commands");
-    reloadCatalog("skills");
+    openSheet("commands");
+    if (!command) {
+      reloadCatalog("commands");
+      reloadCatalog("skills");
+    }
   };
   const editComposerText = (value: string) => {
     if (action.current) return;
-    const openCatalog = value === "/" && !latestDraft.current.text.trim() && (canListCommands || canListSkills);
+    composerTrigger.onChange(value);
     changeText(value);
-    if (openCatalog) openCommands(true);
   };
-  const insertSkill = (skill: HostSkillSummary) => {
+  const insertSkill = (skill: HostSkillSummary, at?: InputTrigger) => {
     if (!current() || !canWrite || !draftReady || action.current || skill.commandConflict || !isDraftSkillName(skill.name)) return;
     const previous = latestDraft.current;
-    const body = commandOpenedFromSlash.current && previous.text === "/" ? "" : previous.text;
+    const body = at ? replaceTrigger(previous.text, at, "") : previous.text;
     if (composerPrompt(body, skill.name).length > DRAFT_LIMIT) {
       setNotice("请缩短草稿后再添加技能");
       closeSheet();
       return;
     }
+    if (at) composerTrigger.replace(at, "");
     changeDraft({ ...previous, text: body, skill: skill.name });
-    closeSheet();
+    if (!at) closeSheet();
   };
-  const executeCommand = (command: HostCommandSummary, args?: string) => run(async () => {
+  const consumeCommandTrigger = (at: { at: InputTrigger; value: string } | undefined) => {
+    if (at && latestDraft.current.text === at.value) changeText(composerTrigger.replace(at.at, ""));
+  };
+  const executeCompact = (at?: { at: InputTrigger; value: string }) => {
+    if (!current() || action.current || commandUnavailable || compactDispatching.current || pendingCompaction || activeTurn) return;
+    compactDispatching.current = true;
+    setCompactOutcome(undefined);
+    const afterSeq = chatForRows?.lastSeq ?? null;
+    const request = async () => {
+      const commands = business.getSnapshot().commands ?? await business.listCommands();
+      if (!current() || !commands.some(item => item.name === "compact" && !item.attachments)) {
+        throw new PlatformBusinessRpcError("command/unavailable");
+      }
+      return business.executeCommand("compact", undefined, { onDispatched: () => consumeCommandTrigger(at) });
+    };
+    void request().then(async result => {
+      if (!current()) return;
+      if (!business.getSnapshot().following) {
+        await (supportsFollow ? business.followSession(current) : business.refreshHistory(current)).catch(() => undefined);
+      }
+      if (current()) setCompactOutcome({ status: result.kind === "success" ? "success" : "failed", afterSeq,
+        commandId: result.commandId, detail: result.text });
+    }).catch((error: unknown) => {
+      if (!current() || business.getPendingCompaction()) return;
+      setCompactOutcome({ status: "failed", afterSeq, detail: failureLabel(error, "未能执行压缩") });
+    }).finally(() => { compactDispatching.current = false; });
+  };
+  const executeOtherCommand = (command: HostCommandSummary, args?: string) => run(async () => {
     if (commandUnavailable || command.attachments || unconfirmedCommands.has(command.name)) return;
-    const removeOpener = commandOpenedFromSlash.current && latestDraft.current.text === "/";
+    const at = commandTrigger.current;
     setCommandRunning(true);
     setCommandError(undefined);
     try {
@@ -643,7 +727,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         setCommandError({ name: command.name, message: result.text || `/${command.name} 执行失败` });
         return;
       }
-      if (removeOpener && latestDraft.current.text === "/") changeText("");
+      consumeCommandTrigger(at);
       if (sheetOpenRef.current === "commands") {
         closeSheet();
       }
@@ -658,6 +742,45 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (current()) setCommandRunning(false);
     }
   });
+  const executeCommand = (command: HostCommandSummary, args?: string) => {
+    if (command.name !== "compact") return executeOtherCommand(command, args);
+    if (sheetOpenRef.current === "commands") closeSheet();
+    executeCompact(commandTrigger.current);
+  };
+  const insertReference = (at: InputTrigger, mention: string, directory: boolean) => {
+    const insert = directory || /^\s/u.test(draft.text.slice(at.end)) ? mention : `${mention} `;
+    if (draft.text.length - (at.end - at.start) + insert.length > DRAFT_LIMIT) {
+      setNotice("草稿空间不足，未插入引用");
+      return;
+    }
+    changeText(composerTrigger.replace(at, insert, !directory));
+  };
+  const suggestions = (() => {
+    if (!trigger) return undefined;
+    if (trigger.mark === "@") return <ComposerSuggestions source="references" onSource={composerTrigger.setSource}
+      loading={references.loading} message={references.message} onClose={composerTrigger.dismiss}
+      items={references.candidates.map(item => ({ key: `${item.kind}:${item.mention}`, name: item.label,
+        description: item.kind === "directory" ? "工作区目录" : item.kind === "session" ? "会话" : "工作区文件",
+        onPick: () => insertReference(trigger, item.mention, item.kind === "directory") }))} />;
+    const commands = composerTrigger.source === "commands";
+    const reading = commands ? commandRead : skillRead;
+    const available = commands ? canListCommands : canListSkills;
+    const label = commands ? "命令" : "技能";
+    const items: ComposerSuggestion[] = commands ? rankInputCandidates((state.commands ?? []).filter(item => trigger.leading || item.hint === undefined), trigger.query)
+      .map(item => ({ key: item.name, name: `/${item.name}`, description: item.description,
+        disabled: Boolean(commandUnavailable || item.attachments || unconfirmedCommands.has(item.name) ||
+          item.name === "compact" && (pendingCompaction || activeTurn || compactCommand?.status === "running")),
+        onPick: () => {
+          if (item.name === "compact") executeCompact({ at: trigger, value: latestDraft.current.text });
+          else openCommands(item, trigger);
+        } })) : rankInputCandidates(state.skills ?? [], trigger.query)
+      .map(item => ({ key: item.name, name: `/${item.name}`, description: item.description,
+        disabled: item.commandConflict, onPick: () => insertSkill(item, trigger) }));
+    return <ComposerSuggestions source={composerTrigger.source} onSource={composerTrigger.setSource} items={available ? items : []}
+      loading={reading.loading || available && !reading.error && (commands ? state.commands : state.skills) === undefined}
+      message={!available ? `此电脑未提供${label}目录` : reading.error ?? (items.length === 0 && (commands ? state.commands : state.skills) !== undefined ? `没有匹配的${label}` : undefined)}
+      action={reading.error ? { label: "重试", onPress: () => reloadCatalog(composerTrigger.source) } : undefined} onClose={composerTrigger.dismiss} />;
+  })();
   const openSessionDetails = () => {
     openSheet("session");
     if (state.chat !== null && state.caps.includes("session/projections")) {
@@ -711,8 +834,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     sheetOpenRef.current = null;
     updateSheetStack(() => []);
   };
-  const openActivitySheet = () => {
-    openSheet("activity");
+  const openActivitySheet = (fromDetails = false) => {
+    if (fromDetails) pushSheet("activity");
+    else openSheet("activity");
     run(async () => { await business.refreshActivity(); }, "暂时无法读取子代理与后台任务");
   };
   const loadJobOutput = (job: SessionJob, fromStart = false) => {
@@ -1028,17 +1152,27 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const todosComplete = state.chat?.todos?.filter((item) => item.status === "completed").length ?? 0;
   const runningActivities = state.activity === null ? null : state.activity.subagents.filter((agent) => agent.activity === "running").length +
     state.activity.jobs.filter((job) => job.status === "running").length;
+  const planEditor = editingPlan && <View style={{ padding: metrics.space.sm, gap: metrics.space.xs }}>
+    <TextInput accessibilityLabel="编辑计划" multiline editable={!busy} value={editingPlan.text} maxLength={GOAL_MAX_OBJECTIVE_CHARS}
+      onChangeText={(value) => setGoalDraft({ ...editingPlan, text: value })} style={[input, { minHeight: 44, maxHeight: 120 }]} />
+    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: metrics.space.xs }}>
+      <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setGoalDraft(null)} />
+      <ActionButton label="保存" size="sm" variant="primary" disabled={busy || !editingPlan.text.trim()}
+        onPress={() => updatePlan(editingPlan, { kind: "edit", objective: editingPlan.text.trim() })} />
+    </View>
+  </View>;
+  const planControls = canUpdateGoal && planRef && currentGoal && <>
+    <ComposerIconButton label="编辑计划" disabled={busy}
+      onPress={() => setGoalDraft({ ...planRef, text: currentGoal.objective ?? "" })}><SessionActionIcon kind="edit" /></ComposerIconButton>
+    {currentGoal.phase !== "complete" && <ComposerIconButton label={resumePlan ? "继续计划" : "暂停计划"} disabled={busy}
+      onPress={() => updatePlan(planRef, { kind: resumePlan ? "resume" : "pause" })}>
+      <SessionActionIcon kind={resumePlan ? "resume" : "pause"} />
+    </ComposerIconButton>}
+    <ComposerIconButton label="删除计划" disabled={busy} onPress={() => confirmPlanDeletion(planRef)}><SessionActionIcon kind="delete" /></ComposerIconButton>
+  </>;
   const showPlan = settings.showSessionGoal && (hasPlan || canLoadGoal && state.goal === null);
   const sessionPanels = (showPlan || showActivities) && <Card style={{ ...cardGroup, marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs }}>
-    {showPlan && (editingPlan ? <View style={{ padding: metrics.space.sm, gap: metrics.space.xs }}>
-      <TextInput accessibilityLabel="编辑计划" multiline editable={!busy} value={editingPlan.text} maxLength={GOAL_MAX_OBJECTIVE_CHARS}
-        onChangeText={(value) => setGoalDraft({ ...editingPlan, text: value })} style={[input, { minHeight: 44, maxHeight: 120 }]} />
-      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: metrics.space.xs }}>
-        <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setGoalDraft(null)} />
-        <ActionButton label="保存" size="sm" variant="primary" disabled={busy || !editingPlan.text.trim()}
-          onPress={() => updatePlan(editingPlan, { kind: "edit", objective: editingPlan.text.trim() })} />
-      </View>
-    </View> : <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", paddingLeft: metrics.space.sm }}>
+    {showPlan && (editingPlan ? planEditor : <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", paddingLeft: metrics.space.sm }}>
       <Pressable accessibilityRole="button" accessibilityLabel={["查看计划", planStatus, currentGoal?.objective].filter(Boolean).join("，")}
         onPress={() => openSheet("plan")} style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row",
           alignItems: "center", gap: metrics.space.xs, opacity: pressed ? 0.65 : 1 })}>
@@ -1048,17 +1182,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           {[planStatus, currentGoal?.objective || (todoCount > 0 ? `任务 ${todosComplete}/${todoCount}` : "")].filter(Boolean).join(" · ")}
         </Text>
       </Pressable>
-      {canUpdateGoal && planRef && currentGoal && <>
-        <ComposerIconButton label="编辑计划" disabled={busy}
-          onPress={() => setGoalDraft({ ...planRef, text: currentGoal.objective ?? "" })}><SessionActionIcon kind="edit" /></ComposerIconButton>
-        {currentGoal.phase !== "complete" && <ComposerIconButton label={resumePlan ? "继续计划" : "暂停计划"} disabled={busy}
-          onPress={() => updatePlan(planRef, { kind: resumePlan ? "resume" : "pause" })}>
-          <SessionActionIcon kind={resumePlan ? "resume" : "pause"} />
-        </ComposerIconButton>}
-        <ComposerIconButton label="删除计划" disabled={busy} onPress={() => confirmPlanDeletion(planRef)}><SessionActionIcon kind="delete" /></ComposerIconButton>
-      </>}
+      {planControls}
     </View>)}
-    {showActivities && <Pressable accessibilityRole="button" onPress={openActivitySheet} style={({ pressed }) => ({
+    {showActivities && <Pressable accessibilityRole="button" onPress={() => openActivitySheet()} style={({ pressed }) => ({
       minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.md,
       borderTopWidth: showPlan ? 1 : 0, borderTopColor: colors.hairline, backgroundColor: pressed ? colors.bgPill : "transparent",
     })}>
@@ -1081,26 +1207,34 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     { text: "取消", style: "cancel" },
     { text: "删除", style: "destructive", onPress: () => run(() => updateQueue(item.id, { kind: "remove" }), "未能确认删除，请重新同步会话后核对") },
   ]);
-  const queueDock = settings.showSessionSendQueue && queue?.status === "ready" && queue.items.length > 0 ? <SessionQueueDock
-    items={queue.items} busy={busy} canUpdate={state.caps.includes("session/queue/update")} canSteer={activeTurn && state.following}
+  const queueContent = queue?.status === "ready" && queue.items.length > 0 ? <SessionQueueDock
+    attached={settings.showSessionSendQueue} items={queue.items} busy={busy} canUpdate={state.caps.includes("session/queue/update")} canSteer={activeTurn && state.following}
     onSave={(id, value, done) => run(async () => {
       await updateQueue(id, { kind: "edit", content: [{ type: "text", text: value }] });
       done();
       Keyboard.dismiss();
     }, "未能确认队列消息保存，请重新同步会话后核对")}
     onDelete={deleteQueued} onSendNow={(id) => run(() => updateQueue(id, { kind: "steer" }), "未能确认发送，请重新同步会话后核对")} /> : null;
+  const queueDock = settings.showSessionSendQueue ? queueContent : null;
+  const planInDetails = !settings.showSessionGoal && (hasPlan || canLoadGoal);
+  const queueInDetails = !settings.showSessionSendQueue && state.caps.includes("session/projections");
+  const activitiesInDetails = !settings.showSessionActivities && canReadActivities;
   let sheetBody: ReactNode = null;
   switch (sheet) {
     case "session":
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || canReadModel || hasMoreActions) && (
+        {(state.caps.includes("file") || canReadModel || hasMoreActions || planInDetails || queueInDetails || activitiesInDetails) && (
           <Card style={cardGroup}>
             {state.caps.includes("file") && <SheetRow title="交付文件" trailing={<ChevronRightIcon color={colors.textSecondary} />} onPress={() => {
               pushSheet("files");
               if (business.getSnapshot().files === null) refreshFiles();
             }} />}
+            {planInDetails && menu("计划", "plan", planStatus || undefined)}
+            {queueInDetails && menu("发送队列", "queue", queue && queueStripSummary(queue, 0, { online: true, supported: true }))}
+            {activitiesInDetails && <SheetRow title="子代理与后台任务" onPress={() => openActivitySheet(true)}
+              trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
             {canReadModel && <SheetRow
               title="权限预设"
               note={permissionOptionLabel(currentPermission, permissionOptions)}
@@ -1134,10 +1268,20 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           <Text selectable style={text(fonts.body, { color: colors.text })}>{currentGoal.objective}</Text>
           {currentGoal.blockedReason && <Text style={text(fonts.small, { color: colors.warn })}>{currentGoal.blockedReason.message}</Text>}
         </Card>}
+        {!settings.showSessionGoal && (editingPlan ? planEditor : planControls && <Card>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end" }}>{planControls}</View>
+        </Card>)}
         <SessionProgressStrip todos={state.chat?.todos} />
         {state.caps.includes("session/goal/get") && <ActionButton label="刷新计划" size="sm" disabled={busy}
           onPress={() => run(async () => { await business.loadGoal(); }, "暂时无法刷新计划")} />}
         {!hasPlan && <Text style={muted}>暂无计划</Text>}
+      </>;
+      break;
+    case "queue":
+      sheetBody = <>
+        {queueContent ?? <Text style={muted}>{queue?.status === "ready" ? "发送队列为空" : "暂时无法读取发送队列"}</Text>}
+        {state.chat !== null && <ActionButton label="刷新发送队列" size="sm" disabled={busy}
+          onPress={() => run(() => business.refreshProjections(), "暂时无法刷新发送队列")} />}
       </>;
       break;
     case "activity": {
@@ -1367,7 +1511,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     Keyboard.dismiss();
     transcriptRef.current?.scrollToOffset({ offset: 0, animated: true });
   };
-  const pendingHeader = pendingHere.length > 0 ? <View style={{ gap: metrics.space.sm }}>
+  const settledCompact = compactOutcome && chatForRows ? findCompactionCommand(chatForRows.items, compactOutcome.afterSeq, compactOutcome.commandId) : undefined;
+  const compactDisplay = compactOutcome && settledCompact?.status !== "success" && settledCompact?.status !== "error" ? compactOutcome : undefined;
+  const compactMarker = pendingCompaction && !compactCommand ? <CompactionStatusRow status={pendingCompaction.status} /> :
+    !pendingCompaction && compactDisplay ? <CompactionStatusRow status={compactDisplay.status} detail={compactDisplay.detail} /> : undefined;
+  const pendingHeader = pendingHere.length > 0 || compactMarker ? <View style={{ gap: metrics.space.sm }}>
+    {compactMarker}
     {pendingHere.map((item) => <View key={`${item.kind}:${item.pendingId}`} style={pendingMatches(item, state.pendingFocus) ? {
       borderWidth: 1, borderColor: colors.warn, borderRadius: metrics.radius.card, padding: metrics.space.xs,
     } : undefined}>
@@ -1439,7 +1588,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         ListHeaderComponent={pendingHeader}
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
           variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : undefined}
-        renderItem={({ item }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
+        renderItem={({ item }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq} /> :
+          <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
+          compactionOutcomeUnknown={pendingCompaction?.status === "unknown" && item.kind === "item" && item.item.id === compactCommand?.id}
           onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
           onQuoteMessage={canWrite && draftReady ? quoteMessage : undefined}
           onForkTurn={state.canFork ? (point) => {
@@ -1450,9 +1601,13 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           } : undefined}
           {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})}
           {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} />} />
-      {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText}
-        onSend={() => send()} onSendOptions={activeTurn && state.following ? () => openSheet("send-options") : undefined}
-        onAttachments={() => openSheet("attachments")} onCommands={() => openCommands()} onVoice={startVoice}
+      {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText} {...composerTrigger.input} suggestions={suggestions}
+        onSend={() => {
+          if (!compactDraft) { send(); return; }
+          const value = latestDraft.current.text;
+          executeCompact({ at: { mark: "/", query: "compact", leading: true, quoted: false, start: 0, end: value.length }, value });
+        }} onSendOptions={!compactDraft && activeTurn && state.following ? () => openSheet("send-options") : undefined}
+        onAttachments={() => openSheet("attachments")} onVoice={startVoice}
         modelControl={{ label: currentModelOption?.label ?? currentModel?.model ?? "模型设置",
           effort: currentModel && (currentModel.reasoningEffort !== undefined || currentModelOption?.reasoningEfforts?.length) ?
             modelEffortLabel(currentModel.reasoningEffort) : undefined, onPress: openModel }}
@@ -1515,7 +1670,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       applyNote="Agent 预设仅可在未开始对话的空白会话中切换。"
       onRetry={reloadModel} onSelect={applyPreset} />}
     {sheet === "commands" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom}
-      initialTab={canListCommands || !canListSkills ? "commands" : "skills"}
+      initialTab={canListCommands || !canListSkills ? "commands" : "skills"} initialCommand={selectedCommand}
       {...(state.commands && { commands: state.commands })} {...(state.skills && { skills: state.skills })}
       commandsLoading={commandRead.loading ?? false} skillsLoading={skillRead.loading ?? false}
       {...(commandRead.error && { commandsError: commandRead.error })} {...(skillRead.error && { skillsError: skillRead.error })}
@@ -1530,7 +1685,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     {sheet !== null && sheet !== "model" && sheet !== "permission" && sheet !== "preset" && sheet !== "commands" && sheet !== "preview" && (
       <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
         title={sheetTitles[sheet]} bottomInset={insets.bottom}
-        avoidKeyboard={sheet === "plan" || sheet === "activity"}>
+        avoidKeyboard={sheet === "plan" || sheet === "queue" || sheet === "activity"}>
         <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
           {sheetBody}
           {showNotice(busy ? "操作提交中…" : notice)}

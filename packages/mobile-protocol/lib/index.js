@@ -15,6 +15,7 @@ export * from "./activity.js";
 export * from "./device-control.js";
 export * from "./notifications.js";
 export * from "./session-attachment.js";
+export * from "./turn-diff.js";
 export * from "./tailnet.js";
 export * from "./schedules.js";
 export * from "./plugin-interactions.js";

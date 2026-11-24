@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mobile/mobile",
-  "version": "0.6.8",
+  "version": "0.6.10",
   "private": true,
   "main": "index.ts",
   "scripts": {

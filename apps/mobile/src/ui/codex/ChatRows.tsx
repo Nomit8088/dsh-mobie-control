@@ -1,11 +1,13 @@
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Animated, Easing, Pressable, Text, View } from "react-native";
 import { isDurableAttachmentId } from "@dsh-mobile/protocol";
 
 import { messageText } from "../../chat/message-quote.ts";
 import { messageDate, type TranscriptRow, type TurnForkPoint } from "../../chat/transcript.ts";
 import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { SessionAvatar } from "../brand/SessionAvatar.tsx";
-import { ChevronRightIcon, CopyIcon, FileIcon, ForkIcon, GalleryIcon } from "./icons.tsx";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { ChevronDownIcon, ChevronRightIcon, CopyIcon, FileIcon, ForkIcon, GalleryIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
 import { formatByteSize } from "./session-progress.ts";
@@ -23,6 +25,17 @@ function MessageTime({ time }: { time: number }) {
   return <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: 4 })}>{clock}</Text>;
 }
 
+function QuoteBubbleIcon() {
+  const { textSecondary: ink } = useCodexColors();
+  return <View style={{ width: 19, height: 19, alignItems: "center", paddingTop: 1 }}>
+    <View style={{ width: 16, height: 13, borderRadius: 3, borderWidth: 1.4, borderColor: ink, alignItems: "center", justifyContent: "center" }}>
+      <Text allowFontScaling={false} style={text(12, { color: ink, lineHeight: 10, weight: "700", includeFontPadding: false })}>“</Text>
+    </View>
+    <View style={{ position: "absolute", left: 4, top: 12, width: 5, height: 5,
+      borderLeftWidth: 1.4, borderBottomWidth: 1.4, borderColor: ink, transform: [{ skewY: "-35deg" }] }} />
+  </View>;
+}
+
 function BubbleAction({ kind, accessibilityLabel, onPress }: {
   kind: "copy" | "quote" | "fork";
   accessibilityLabel: string;
@@ -35,9 +48,7 @@ function BubbleAction({ kind, accessibilityLabel, onPress }: {
     <View importantForAccessibility="no-hide-descendants">
       {kind === "copy" && <CopyIcon size={17} />}
       {kind === "fork" && <ForkIcon size={17} />}
-      {kind === "quote" && <Text allowFontScaling={false} style={text(20, {
-        color: colors.textSecondary, weight: "700", lineHeight: 20, includeFontPadding: false,
-      })}>❞</Text>}
+      {kind === "quote" && <QuoteBubbleIcon />}
     </View>
   </Pressable>;
 }
@@ -191,7 +202,104 @@ export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteM
         onQuote={onQuoteMessage && messageText(item) !== null ? () => onQuoteMessage(item) : undefined} />;
 }
 
-export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage, onForkTurn }: {
+function CompactionIcon() {
+  const colors = useCodexColors();
+  return <View importantForAccessibility="no-hide-descendants" style={{ width: 18, height: 19, flexShrink: 0 }}>
+    {[8, 5].map((top) => <View key={top} style={{ position: "absolute", left: 4, top, width: 10, height: 10,
+      borderRightWidth: 1.3, borderBottomWidth: 1.3, borderColor: colors.textSecondary,
+      transform: [{ scaleY: 0.65 }, { rotate: "45deg" }] }} />)}
+    <View style={{ position: "absolute", left: 4, top: 2, width: 10, height: 10, borderWidth: 1.3,
+      borderColor: colors.textSecondary, transform: [{ scaleY: 0.65 }, { rotate: "45deg" }] }} />
+  </View>;
+}
+
+const COMPACTING_LABEL = "正在压缩…";
+
+function CompactingText() {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const { reduceMotion } = useTheme();
+  const progress = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (reduceMotion) return;
+    const sweep = Animated.loop(Animated.timing(progress, {
+      toValue: 1, duration: 2_000, easing: Easing.linear, useNativeDriver: true, isInteraction: false,
+    }));
+    sweep.start();
+    return () => sweep.stop();
+  }, [progress, reduceMotion]);
+
+  const baseStyle = text(fonts.small, { color: colors.textSecondary });
+  if (reduceMotion) return <Text style={baseStyle}>{COMPACTING_LABEL}</Text>;
+  return <View importantForAccessibility="no-hide-descendants" style={{ flexDirection: "row" }}>
+    {Array.from(COMPACTING_LABEL, (character, index) => {
+      const center = (index + 1.5) / (COMPACTING_LABEL.length + 2);
+      const opacity = progress.interpolate({ inputRange: [0, center - 0.15, center, center + 0.15, 1], outputRange: [0, 0, 1, 0, 0] });
+      return <View key={index}>
+        <Text style={baseStyle}>{character}</Text>
+        <Animated.Text style={[baseStyle, { position: "absolute", left: 0, top: 0, color: colors.text, opacity }]}>{character}</Animated.Text>
+      </View>;
+    })}
+  </View>;
+}
+
+export function CompactionStatusRow({ status, detail }: {
+  status: "working" | "unknown" | "failed" | "success";
+  detail?: string | undefined;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const label = status === "working" ? COMPACTING_LABEL : status === "unknown" ? "等待主机确认压缩结果"
+    : status === "failed" ? "压缩失败" : "已执行";
+  return <View accessible accessibilityRole="text" accessibilityLiveRegion="polite" accessibilityLabel={[`/compact · ${label}`, detail].filter(Boolean).join("。")}
+    style={{ gap: metrics.space.xs }}>
+    <View style={{ minHeight: 42, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm }}>
+      <CompactionIcon />
+      <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>/compact</Text>
+      <Text style={text(fonts.small, { color: colors.textSecondary })}>·</Text>
+      {status === "working" ? <CompactingText /> : <Text style={text(fonts.small, {
+        color: status === "failed" ? colors.danger : colors.textSecondary, flexShrink: 1,
+      })}>{label}</Text>}
+    </View>
+    {detail && <Text selectable style={text(fonts.small, { color: colors.textSecondary, marginLeft: 25 })}>{detail}</Text>}
+  </View>;
+}
+
+function CompactionSummary({ item, onCopyText }: {
+  item: Extract<ChatItem, { kind: "notice" }>;
+  onCopyText?: ((value: string) => void) | undefined;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [expanded, setExpanded] = useState(false);
+  const count = item.compaction?.recordCount;
+  const tokens = item.compaction?.tokenCount;
+  const tokenLabel = tokens === undefined ? "" : `约 ${tokens < 1_000 ? tokens : `${Math.round(tokens / 100) / 10}k`} tokens`;
+  const meta = count === undefined ? tokenLabel : `${count} 条记录${tokenLabel ? `（${tokenLabel}）` : ""}`;
+  return <View>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
+      accessibilityLabel={meta ? `上下文已压缩，${meta}` : "上下文已压缩"} onPress={() => setExpanded(!expanded)}
+      style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, opacity: pressed ? 0.7 : 1 })}>
+      <CompactionIcon />
+      <View style={{ flex: 1, flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: metrics.space.sm }}>
+        <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>上下文已压缩</Text>
+        {meta ? <Text style={text(fonts.small, { color: colors.textSecondary })}>· {meta}</Text> : null}
+      </View>
+      {expanded ? <View style={{ transform: [{ rotate: "180deg" }] }}><ChevronDownIcon color={colors.textSecondary} /></View>
+        : <ChevronDownIcon color={colors.textSecondary} />}
+    </Pressable>
+    {expanded && <View style={{ marginLeft: 9, marginBottom: metrics.space.md, paddingLeft: metrics.space.md,
+      borderLeftWidth: 1, borderLeftColor: colors.border, gap: metrics.space.xs }}>
+      <MarkdownBlock source={item.text} onCopyCode={onCopyText} />
+      {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+      <Pressable accessibilityRole="button" onPress={() => setExpanded(false)} style={{ minHeight: 44, alignSelf: "flex-start", justifyContent: "center" }}>
+        <Text style={text(fonts.small, { color: colors.accent })}>收起压缩摘要</Text>
+      </Pressable>
+    </View>}
+  </View>;
+}
+
+export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage, onForkTurn, compactionOutcomeUnknown }: {
   row: TranscriptRow;
   expandedTools: ReadonlySet<string>;
   onToggleTools: (items: readonly ChatToolItem[]) => void;
@@ -202,6 +310,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onForkTurn?: ((point: TurnForkPoint) => void) | undefined;
+  compactionOutcomeUnknown?: boolean;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -214,7 +323,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
       <View style={line} />
     </View>;
   }
-  if (row.kind === "pending") return null;
+  if (row.kind === "pending" || row.kind === "turnDiff") return null;
   const tools = (items: readonly ChatToolItem[]) => <ToolCallGroup items={items}
     expanded={items.some((item) => expandedTools.has(item.id))} onToggle={() => onToggleTools(items)} onOpen={onOpenTool} />;
   if (row.kind === "tool-group") return tools(row.items);
@@ -227,17 +336,13 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   if (item.kind === "tool") return tools([item]);
   const muted = text(fonts.small, { color: colors.textSecondary });
   if (item.kind === "notice") {
-    if (item.compaction !== undefined) {
-      const count = item.compaction.recordCount;
-      const label = count === undefined ? "上下文已压缩" : `上下文已压缩 · ${count} 条记录`;
-      return <View style={{ alignSelf: "stretch", gap: metrics.space.xs, padding: metrics.space.md,
-        borderRadius: metrics.radius.card, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
-        <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
-        <MarkdownBlock source={item.text} onCopyCode={onCopyText} />
-        {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
-      </View>;
-    }
+    if (item.compaction !== undefined) return <CompactionSummary item={item} onCopyText={onCopyText} />;
     return <Text style={muted}>{item.text}</Text>;
+  }
+  if (item.kind === "command" && item.name === "compact") {
+    const status = item.status === "running" ? compactionOutcomeUnknown ? "unknown" : "working"
+      : item.status === "error" ? "failed" : "success";
+    return <CompactionStatusRow status={status} detail={item.text} />;
   }
   if (item.kind === "command") return <View style={{ alignSelf: "flex-start", maxWidth: "94%", padding: metrics.space.md,
     gap: metrics.space.xs, borderWidth: 1, borderRadius: metrics.radius.card, borderColor: colors.border, backgroundColor: colors.bgElevated }}>

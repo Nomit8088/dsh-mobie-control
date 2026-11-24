@@ -14,6 +14,8 @@ pnpm test:protocol
 
 `build:bridge` 先构建共享 protocol，再生成 Bridge `lib`、类型声明及编译后的相对导入。发行包另包含 [Web 客户端](../../packages/dsh-mobile-bridge/client/index.js)和 [Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)。构建后要在目标 DSH profile 重新加载插件。包的 DSH engines 范围为 `>=0.2.1-rc.2 <0.3.0`，宿主可选接口的证据与适用版本见[宿主实现事实](../shared/implementation-facts.md)。
 
+`/compact` 单独使用 120 秒宿主执行时限。引用候选按需调用宿主的 `fileReferences` 和 `sessionReferenceResolver`。回合 diff 使用 `workspaceChanges` 按持久会话事件的序号查询宿主暂存的比较结果。宿主重启或释放会话后，原事件可能仍可读取，但快照不再可用。协商和权限范围见[业务协议](../shared/protocol.md)及[安全模型](../shared/security.md)。
+
 托管链路的隔离宿主和 provider 验证见 [Bridge 探针说明](../../tools/bridge-probe/README.md#隔离宿主与托管链路)。
 
 ## 安装与页面

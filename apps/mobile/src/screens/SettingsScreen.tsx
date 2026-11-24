@@ -192,7 +192,7 @@ export function SettingsAppearanceScreen() {
         <AppearanceSwitch label="减少动画" subtitle="关闭头像呼吸与进度动画"
           value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows} />
       </ManagementGroup>
-      <ManagementGroup title="会话页面" hint="开关即时应用到所有会话。">
+      <ManagementGroup title="会话页面" hint="开启后在主会话显示，关闭后可在右上角「会话详情」查看。设置应用于所有会话。">
         <AppearanceSwitch label="计划" subtitle="在会话顶部显示计划和操作"
           value={settings.showSessionGoal} onValueChange={setShowSessionGoal} />
         <AppearanceSwitch label="发送队列" subtitle="在输入框上方显示待发送消息"

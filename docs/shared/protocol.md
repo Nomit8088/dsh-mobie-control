@@ -395,7 +395,10 @@ major 不等于 `mobile/v2` 时返回 `protocol/version-unsupported` / 4002。�
 | `session/settings/get` | `{sessionId}` | `SessionControlSettings`：会话 ID、可选 model/preset/permission、blank/running |
 | `session/settings/update` | `{sessionId,model?,preset?,permission?,operationId?}` | 读回更新后的 `SessionControlSettings`；共享 `mobile/v3` 需要 `operationId` |
 | `command/list` | `{sessionId}` | `{commands,truncated?}`；当前 Agent 可执行命令目录 |
-| `command/execute` | `{sessionId,requestId,name,args?,operationId?}` | `CommandExecuteValue`；共享 `mobile/v3` 需要 `operationId`，结果未知时不自动重放 |
+| `command/execute` | `{sessionId,requestId,name,args?,operationId?}` | `CommandExecuteValue`。共享 `mobile/v3` 需要 `operationId`，结果未知时用原 ID 核对。`compact` 使用独立执行时限 |
+| `session/references/list` | `{sessionId,query,quoted}` | 可用状态与宿主文件、目录或会话引用候选。只在固定所有者连接及宿主引用服务可用时协商 |
+| `session/turn-diff/summary` | `{sessionId,seq}` | `TurnDiffSummary` 或 `null`。协商 `session/turn-diff` 后按 `workspace/changes` 原始序号读取工作区相对路径、计数及文件索引 |
+| `session/turn-diff/patch` | `{sessionId,seq,index}` | `TurnDiffPatch` 或 `null`。通过同一事件及文件索引读取宿主差异，可能返回二进制或超限状态 |
 | `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
 
 `ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。DSH 0.2.2-rc.4 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。独立连接继续检查 operator。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。

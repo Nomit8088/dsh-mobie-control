@@ -87,6 +87,7 @@ export declare function platformBusinessEndpointReport(input: {
 export declare class Bridge {
     private readonly sessionAttachments;
     private readonly activity;
+    private readonly sessionReferences;
     private readonly goals;
     private readonly schedules;
     private readonly pluginInteractions;
@@ -131,6 +132,7 @@ export declare class Bridge {
     private started;
     private readonly recentLogs;
     private readonly responseFences;
+    private readonly turnDiffs;
     private readonly platformTest;
     constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now">);
     get hostDescriptor(): HostDescriptor;
@@ -157,6 +159,7 @@ export declare class Bridge {
     private platformSessionFence;
     private platformListScope;
     private retireSessionRecipient;
+    private canListSessionReferences;
     private platformCapabilities;
     private handleSharedBusiness;
     /**

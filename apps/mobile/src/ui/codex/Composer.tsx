@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
-import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlashIcon } from "./icons.tsx";
+import type { InputSelection } from "../../chat/input-trigger.ts";
+import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { PermissionPresetIcon } from "./SessionPermissionPicker.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -27,15 +28,17 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 }
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
-export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttachments, onCommands, modelControl, permissionControl, onVoice,
-  inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
-  placeholder, disabled, canSend, sending, bottomInset, accessory, dock, expanded = false }: {
+export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onSendOptions, onAttachments, modelControl,
+  permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
+  placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false }: {
   value: string;
   onChange: (next: string) => void;
+  selection?: InputSelection | undefined;
+  onSelectionChange?: ((selection: InputSelection) => void) | undefined;
+  onFocusChange?: ((focused: boolean) => void) | undefined;
   onSend: () => void;
   onSendOptions?: (() => void) | undefined;
   onAttachments?: (() => void) | undefined;
-  onCommands?: (() => void) | undefined;
   modelControl?: { label: string; effort?: string | undefined; onPress: () => void };
   permissionControl?: { id?: string | undefined; label: string; highRisk?: boolean | undefined; onPress: () => void } | undefined;
   onVoice?: (() => void) | undefined;
@@ -51,6 +54,7 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   sending: boolean;
   bottomInset: number;
   accessory?: ReactNode;
+  suggestions?: ReactNode;
   dock?: ReactNode;
 }) {
   const colors = useCodexColors();
@@ -62,18 +66,21 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * 6 + verticalPadding * 2, Math.floor(height * 0.28)));
   const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
   const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
-  const stacked = expanded || modelControl !== undefined || permissionControl !== undefined || onCommands !== undefined;
-  const extraWidth = permissionControl ? 44 : 0;
-  const separateModel = modelControl !== undefined && (width < (onSendOptions ? 355 : 315) + extraWidth || fontScale >= 1.35);
+  const stacked = expanded || modelControl !== undefined || permissionControl !== undefined;
+  const toolCount = 1 + [onAttachments, onSendOptions, permissionControl, onVoice].filter(Boolean).length;
+  const toolbarWidth = width - 2 * (metrics.space.lg + metrics.space.sm + 1);
+  const separateModel = modelControl !== undefined && (toolbarWidth - toolCount * 44 < 118 * fontScale);
   const model = modelControl && <Pressable accessibilityRole="button"
     accessibilityLabel={`模型设置，${modelControl.label}${modelControl.effort ? `，思考强度 ${modelControl.effort}` : ""}`}
     onPress={modelControl.onPress}
     style={({ pressed }) => ({ minHeight: 44, minWidth: 0, flex: separateModel ? 0 : 1, flexDirection: "row", alignItems: "center",
       paddingHorizontal: metrics.space.sm, gap: metrics.space.xs, borderRadius: metrics.radius.chip,
       backgroundColor: pressed ? colors.bgPill : "transparent" })}>
-    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, flexShrink: 1, weight: "500" })}>{modelControl.label}</Text>
-    {modelControl.effort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
-    <ChevronDownIcon color={colors.textSecondary} />
+    <View style={{ flexShrink: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: metrics.space.xs }}>
+      <Text style={text(fonts.small, { color: colors.text, maxWidth: "100%", weight: "600" })}>{modelControl.label}</Text>
+      {modelControl.effort && <Text style={text(fonts.tiny, { color: colors.textSecondary, maxWidth: "100%" })}>· {modelControl.effort}</Text>}
+    </View>
+    <ChevronDownIcon size={12} color={colors.textSecondary} />
   </Pressable>;
   const permission = permissionControl && <ComposerIconButton label={`权限预设，${permissionControl.label}`} onPress={permissionControl.onPress}>
     <PermissionPresetIcon id={permissionControl.id} size={17} color={permissionControl.highRisk ? colors.danger : colors.textSecondary} />
@@ -81,6 +88,8 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   const input = <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
     editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top" maxLength={4000}
+    selection={selection} onSelectionChange={onSelectionChange && ((event) => onSelectionChange(event.nativeEvent.selection))}
+    onFocus={onFocusChange && (() => onFocusChange(true))} onBlur={onFocusChange && (() => onFocusChange(false))}
     onContentSizeChange={({ nativeEvent }) => {
       const measured = Math.round(nativeEvent.contentSize.height);
       if (!Number.isFinite(measured) || measured <= 0) return;
@@ -104,6 +113,7 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   return <View style={{ backgroundColor: colors.bg, paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.xs,
     paddingBottom: bottomInset, gap: metrics.space.xs, ...(expanded && { flex: 1 }) }}>
     {accessory}
+    {suggestions}
     <View style={expanded ? { flex: 1 } : undefined}>
       {dock}
       <View style={{ minHeight: 56, borderRadius: stacked ? metrics.radius.sheet : metrics.radius.capsule,
@@ -114,11 +124,8 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
           {separateModel && model}
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             {attachment}
-            {onCommands && <ComposerIconButton label="命令与技能" onPress={onCommands}>
-              <SlashIcon color={colors.text} />
-            </ComposerIconButton>}
-            {permission}
             {separateModel || !model ? <View style={{ flex: 1 }} /> : model}
+            {permission}
             {voice}
             {send}
             {onSendOptions && <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>

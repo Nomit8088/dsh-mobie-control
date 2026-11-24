@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_LIMITS } from "@dsh-mobile/protocol";
 import { PlatformConnections } from "../src/transport/platform-connections.ts";
+import { PlatformBusinessRpc } from "../src/protocol/platform-client.ts";
 
 const { pingIntervalMs, pongTimeoutMs, idleTimeoutMs } = DEFAULT_LIMITS;
 const identity = {
@@ -53,6 +54,22 @@ function fixture(t) {
   const hold = (digit, listener) => connections.acquire({ ...identity, hostId: `h_${digit.repeat(32)}` }, listener);
   return { connections, sockets, probes, hold, tick: ms => t.mock.timers.tick(ms) };
 }
+
+test("compact can receive a response after 38.75s while ordinary commands keep their 15s deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sent = [];
+  const rpc = new PlatformBusinessRpc({ send: (raw) => sent.push(JSON.parse(raw)) }, () => true, () => {}, () => {});
+  t.after(() => rpc.close());
+  const args = { sessionId: "s", operationId: "operation", requestId: "request" };
+  const normal = assert.rejects(rpc.request("command/execute", { ...args, name: "context" }), { code: "transport/request-timeout" });
+  const compact = rpc.request("command/execute", { ...args, name: "compact" });
+  t.mock.timers.tick(15_000);
+  await normal;
+  t.mock.timers.tick(23_750);
+  const value = { kind: "success", commandId: "host-command" };
+  rpc.receive(JSON.stringify({ t: "res", id: sent[1].id, ok: true, value }));
+  assert.deepEqual(await compact, value);
+});
 
 test("one heartbeat keeps the opted-in computer connected across five idle minutes in background", async t => {
   const { connections, hold, sockets, tick } = fixture(t);

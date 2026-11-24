@@ -81,3 +81,24 @@ test("partial history can prove a reply by matching turn coordinates and exclude
     event(6, "turn/end", { turn: 1, reason: { kind: "forked" } })]);
   assert.deepEqual(points(reducer), []);
 });
+
+test("the latest native changes event is placed after its own turn and before newer replies", () => {
+  const reducer = createChatReducer("session");
+  snapshot(reducer, [assistant(2, 1), event(3, "workspace/changes", { turn: 1 }), end(4, 1),
+    event(5, "turn/start", { turn: 2 }), assistant(6, 2)]);
+  reducer.applyEvent(event(7, "workspace/changes", { turn: 1 }));
+  const state = reducer.getState();
+  const rows = transcriptRows(buildChatRows(state, []), state.turnForkPoints, state.turnDiffMarkers);
+  assert.deepEqual(rows.flatMap((row) => row.kind === "turnDiff" ? [row.eventSeq] :
+    row.kind === "item" && row.item.kind === "assistant" ? [row.item.seq] : []), [6, 7, 2]);
+  assert.equal(state.unknownEvents, 0);
+});
+
+test("history paging updates a marker position while retaining its latest comparison", () => {
+  const reducer = createChatReducer("session");
+  snapshot(reducer, [assistant(7, 2), event(8, "workspace/changes", { turn: 1 })]);
+  reducer.prependHistory(page([assistant(3, 1), event(4, "workspace/changes", { turn: 1 }), end(5, 1)]));
+  assert.deepEqual([...reducer.getState().turnDiffMarkers.values()], [{ eventSeq: 8, endSeq: 5 }]);
+  snapshot(reducer, [assistant(1, 1)]);
+  assert.equal(reducer.getState().turnDiffMarkers, undefined);
+});

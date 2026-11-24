@@ -11,6 +11,8 @@ const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const REQUEST_ID = /^[A-Za-z0-9._-]{8,128}$/;
 const HIDDEN_DEFINITION = "@deepseek-ai/dsh-permission-presets";
 const SETTLED_MS = 60_000;
+const COMMAND_TIMEOUT_MS = 15_000;
+const COMPACTION_TIMEOUT_MS = 120_000;
 const MAX_ROWS = 256;
 const MAX_ARG_CHARS = 2_000;
 const DOMAIN_BYTES = 64 * 1024;
@@ -134,17 +136,18 @@ export class CommandCatalogService {
         const line = argText === undefined ? `/${name}` : `/${name} ${argText}`;
         return this.once(JSON.stringify([options.requestScope ?? null, sessionId, requestId]), line, () => {
             options.onDispatch?.();
-            return this.run(commands, agent, line).catch((error) => {
+            const timeoutMs = name === "compact" ? COMPACTION_TIMEOUT_MS : COMMAND_TIMEOUT_MS;
+            return this.run(commands, agent, line, timeoutMs).catch((error) => {
                 if (options.unknownOnError)
                     throw new BridgeError("operation/unknown");
                 throw error;
             });
         });
     }
-    async run(commands, agent, line) {
+    async run(commands, agent, line, timeoutMs) {
         let execution;
         try {
-            execution = await commands.execute(agent, line, [], AbortSignal.timeout(15_000));
+            execution = await commands.execute(agent, line, [], AbortSignal.timeout(timeoutMs));
         }
         catch (error) {
             if (error instanceof BridgeError)

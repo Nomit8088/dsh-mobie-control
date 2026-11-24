@@ -75,7 +75,9 @@ export type ChatItem =
   | { kind: "user"; id: string; seq: number; time: number; text: string; truncated?: boolean; attachments?: ChatAttachmentView[] }
   | { kind: "assistant"; id: string; seq: number; time: number; text: string; truncated?: boolean }
   | ChatToolItem
-  | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn"; compaction?: { recordCount?: number; tokenCount?: number; sourceSeq?: number }; truncated?: boolean }
+  | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn"; compaction?: {
+      recordCount?: number; tokenCount?: number; sourceSeq?: number; compactionId?: string; completedCommandId?: string;
+    }; truncated?: boolean }
   | { kind: "command"; id: string; seq: number; time: number; commandId: string; name: string; status: "running" | "success" | "error"; text?: string; sourceSeq?: number }
   | { kind: "unknown"; id: string; seq: number; time: number; eventType: string }
   | { kind: "deliverable"; id: string; seq: number; time: number; files: ChatDeliverableView[] };
@@ -158,6 +160,8 @@ export interface ChatViewState {
   turnBoundary?: { seq: number; running: boolean; reason?: unknown };
   /** Verified durable fork boundary, keyed by the closing assistant event seq. */
   turnForkPoints?: ReadonlyMap<number, import("../chat/transcript.ts").TurnForkPoint>;
+  /** Latest native workspace changes announcement for each loaded turn. */
+  turnDiffMarkers?: ReadonlyMap<number, import("../chat/transcript.ts").TurnDiffMarker>;
   hasMore: boolean;
   loadingHistory: boolean;
   streaming?: StreamingRow;

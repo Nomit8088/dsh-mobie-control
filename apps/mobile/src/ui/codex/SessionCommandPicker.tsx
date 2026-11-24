@@ -29,6 +29,7 @@ export interface SessionCommandPickerProps {
   executionError?: { name: string; message: string };
   initialQuery?: string;
   initialTab?: SessionCommandTab;
+  initialCommand?: string | undefined;
   onRetryCommands?: () => void;
   onRetrySkills?: () => void;
   /** Action shown when a new draft needs a real session before loading this tab. */
@@ -52,12 +53,12 @@ export function SessionCommandPicker(props: SessionCommandPickerProps) {
 function CommandSheet({ visible, bottomInset, onClose, commands, skills, commandsLoading, skillsLoading, commandsError, skillsError,
   commandsUnavailableReason, skillsUnavailableReason, commandExecutionUnavailableReason, commandUnavailableReason,
   skillInsertionUnavailableReason, executing = false, executionError, initialQuery = "", initialTab = "commands", onRetryCommands, onRetrySkills,
-  onExecute, onInsertSkill, prepareCatalog, notice }: SessionCommandPickerProps) {
+  onExecute, onInsertSkill, prepareCatalog, notice, initialCommand }: SessionCommandPickerProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [tab, setTab] = useState<SessionCommandTab>(initialTab);
   const [query, setQuery] = useState(initialQuery);
-  const [selectedName, setSelectedName] = useState<string>();
+  const [selectedName, setSelectedName] = useState(initialCommand);
   const selected = commands?.find((command) => command.name === selectedName);
   const search = query.trim().replace(/^\//, "").toLowerCase();
   const matches = (item: { name: string; description: string }) => `${item.name} ${item.description}`.toLowerCase().includes(search);
