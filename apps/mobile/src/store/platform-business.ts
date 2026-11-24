@@ -2049,10 +2049,10 @@ export class PlatformBusinessStore {
     return this.active === active && this.state.sessionId === id ? "opened" : "sent";
   }
 
-  async forkSession(sessionId: string): Promise<string> {
+  async forkSession(sessionId: string, source: "chat" | "list" = "chat"): Promise<string> {
     const active = this.requireSessionRead();
     if (!this.state.canFork) throw denied();
-    const guard = this.selection(active, sessionId);
+    const guard = this.selection(active, sessionId, source === "chat");
     const operationId = await this.operationId();
     guard.check();
     const result = await guard.settle(active.rpc.request("session/fork", { sessionId, operationId }, guard.request), true);

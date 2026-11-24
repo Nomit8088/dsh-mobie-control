@@ -83,7 +83,7 @@ test("only retains the bounded read-only conversation projection and clears it o
   const cache = await openCache(storage);
   const binding = scope();
   const other = scope(`h_${"e".repeat(32)}`);
-  const session = { sessionId: "S", title: "Title", workspaceId: "W", updatedAt: NOW, running: true, credential: "session-credential" };
+  const session = { sessionId: "S", title: "Title", workspaceId: "W", updatedAt: NOW, pinned: true, running: true, credential: "session-credential" };
   const workspace = { workspaceId: "W", title: "Workspace", sessionCount: 1, path: "/private/workspace" };
   const page = {
     hasMore: false,
@@ -116,7 +116,11 @@ test("only retains the bounded read-only conversation projection and clears it o
   });
   assert.equal(restored.getHistory(HOST_ID, "S", other.bindingId), null);
   assert.deepEqual(restored.getSnapshot().hosts.find(host => host.hostId === HOST_ID).sessionList,
-    [{ sessionId: "S", title: "Title", workspaceId: "W", updatedAt: NOW }]);
+    [{ sessionId: "S", title: "Title", workspaceId: "W", updatedAt: NOW, pinned: true }]);
+  restored.reconcileLists(binding, [{ ...session, pinned: false }], [workspace]);
+  const unpinned = restored.getSnapshot().hosts.find(host => host.hostId === HOST_ID);
+  assert.equal(unpinned.sessionList[0].pinned, undefined);
+  assert.equal(unpinned.sessions[0].pinned, undefined);
   restored.reconcileLists(binding, [], [workspace]);
   assert.equal(restored.isCacheTarget(HOST_ID, "S"), false);
   assert.notEqual(restored.getHistory(other.hostId, "S"), null);
@@ -126,6 +130,36 @@ test("only retains the bounded read-only conversation projection and clears it o
   assert.equal(restored.getHistory(other.hostId, "S"), null);
   await setImmediate();
   assert.equal(storage.snapshot(), null);
+});
+
+test("remembers each computer's workspace across cold starts and refreshes", async () => {
+  const storage = memory();
+  const cache = await openCache(storage);
+  const first = scope();
+  const second = scope(`h_${"e".repeat(32)}`);
+  const registry = ["W1", "W2"].map(workspaceId => ({ workspaceId, title: workspaceId, sessionCount: 0 }));
+  for (const host of [first, second]) {
+    cache.recordConnection(host, "Computer", true);
+    cache.reconcileLists(host, [], registry);
+  }
+  cache.setPreferredWorkspace(first, "W1");
+  cache.setPreferredWorkspace(second, "W2");
+  await setImmediate();
+
+  const restored = new PlatformRecentSessions(storage);
+  await restored.init(OWNER);
+  const preference = hostId => restored.getSnapshot().hosts.find(host => host.hostId === hostId)?.preferredWorkspaceId;
+  assert.equal(preference(first.hostId), "W1");
+  assert.equal(preference(second.hostId), "W2");
+  restored.setPreferredWorkspace(first, null);
+  assert.equal(preference(first.hostId), undefined);
+  restored.setPreferredWorkspace({ ...second, bindingId: first.bindingId }, "W1");
+  restored.confirmRegistration(REGISTRATION);
+  restored.recordConnection(second, "Renamed", true);
+  restored.reconcileLists(second, [], registry);
+  assert.equal(preference(second.hostId), "W2");
+  restored.reconcileLists(second, [], registry.slice(0, 1));
+  assert.equal(preference(second.hostId), undefined);
 });
 
 test("bounds multibyte lists, recent windows and encrypted record size across computers", async () => {

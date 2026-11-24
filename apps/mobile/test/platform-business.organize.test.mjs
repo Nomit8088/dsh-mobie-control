@@ -218,6 +218,57 @@ test("session search keeps the cursor and rename updates the visible title", asy
   assert.equal(HISTORY.records.length, 0);
 });
 
+test("pin and unpin refresh authoritative host ordering, including host-side changes", async (t) => {
+  let pinned = ["B"];
+  const writes = [];
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/pin", "session/unpin"] });
+      case "session/list": return ok({ items: [...pinned.map(sessionId => ({ sessionId, pinned: true })),
+        ...["A", "B"].filter(id => !pinned.includes(id)).map(sessionId => ({ sessionId }))] });
+      case "session/pin":
+        writes.push(args);
+        pinned = [args.sessionId, ...pinned.filter(id => id !== args.sessionId)];
+        return ok({ pinnedSessionIds: pinned });
+      case "session/unpin":
+        writes.push(args);
+        pinned = pinned.filter(id => id !== args.sessionId);
+        return ok({ pinnedSessionIds: pinned });
+      default: throw new Error(method);
+    }
+  } });
+  const rows = () => store.getSnapshot().sessions.map(row => [row.sessionId, !!row.pinned]);
+  assert.deepEqual(rows(), [["B", true], ["A", false]]);
+  await store.pinSession("A");
+  assert.deepEqual(rows(), [["A", true], ["B", true]]);
+  await store.unpinSession("B");
+  assert.deepEqual(rows(), [["A", true], ["B", false]]);
+  pinned = ["B"];
+  await store.listSessions();
+  assert.deepEqual(rows(), [["B", true], ["A", false]]);
+  assert.deepEqual(writes.map(({ sessionId }) => sessionId), ["A", "B"]);
+});
+
+test("home can fork a listed session without opening it and still fences unlisted or retired sessions", async (t) => {
+  const writes = [];
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/fork"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/fork": writes.push(args); return ok({ sessionId: "F" });
+      default: throw new Error(method);
+    }
+  } });
+  await assert.rejects(store.forkSession("S"), { code: "resource/not-found" });
+  await assert.rejects(store.forkSession("X", "list"), { code: "resource/not-found" });
+  assert.equal(await store.forkSession("S", "list"), "F");
+  assert.equal(store.getSnapshot().sessionId, null);
+  store.disconnect();
+  await assert.rejects(store.forkSession("S", "list"));
+  assert.deepEqual(writes.map(({ sessionId }) => sessionId), ["S"]);
+  assert.match(writes[0].operationId, /^bop_[A-Za-z0-9_-]{21}[AQgw]$/);
+});
+
 test("archived filter propagates to session/list and session/search and preserves pending under archived-only", async (t) => {
   const f = fixture({ shared: true });
   const calls = [];

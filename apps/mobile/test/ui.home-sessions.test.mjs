@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { recentTurnLabels } from "../src/ui/codex/home-sessions.ts";
+import { cachedHomeRows, recentTurnLabels } from "../src/ui/codex/home-sessions.ts";
+
+const cachedHost = {
+  workspaces: [{ workspaceId: "a", title: "Alpha" }, { workspaceId: "b", title: "Beta" }],
+  sessionList: [{ sessionId: "one", workspaceId: "a" }, { sessionId: "two", workspaceId: "b" }, { sessionId: "three" }],
+  sessions: [{ sessionId: "one", title: "Older duplicate", workspaceId: "b" }, { sessionId: "four", workspaceId: "a" },
+    { sessionId: "five", workspaceId: "workspace-outside-cache" }],
+};
+
+test("all cached workspaces start collapsed and conversations without a cached workspace stay reachable", () => {
+  const view = cachedHomeRows(cachedHost, false);
+  assert.equal(view.total, 5);
+  assert.deepEqual(view.rows.map(row => [row.workspaceId, row.count]), [["a", 2], ["b", 1], [null, 2]]);
+  assert.deepEqual(cachedHomeRows(cachedHost, true).rows.slice(3).map(row => row.session.sessionId), ["three", "five"]);
+});
+
+test("cached workspace selection shows only that workspace in directory order and legacy rows stay accessible", () => {
+  const selected = cachedHomeRows({ ...cachedHost, preferredWorkspaceId: "a" }, false);
+  assert.equal(selected.workspace.title, "Alpha");
+  assert.equal(selected.total, 2);
+  assert.deepEqual(selected.rows.map(row => row.session.sessionId), ["one", "four"]);
+  assert.equal(cachedHomeRows({ ...cachedHost, preferredWorkspaceId: "missing" }, false).rows[0].kind, "group");
+  const legacy = cachedHomeRows({ workspaces: null, sessionList: null, sessions: [{ sessionId: "old" }] }, false);
+  assert.equal(legacy.rows[0].session.sessionId, "old");
+});
 
 const now = 1_800_000_000_000;
 const windowMs = 15 * 60 * 1_000;

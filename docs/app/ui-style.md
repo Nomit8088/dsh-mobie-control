@@ -8,7 +8,7 @@
 | --- | --- |
 | [登录](../../apps/mobile/src/screens/PlatformLoginScreen.tsx)与[手机接入](../../apps/mobile/src/ui/PlatformAdmission.tsx) | 复用鲸鱼标识、主题和表单样式。登录和手机接入分别展示当前操作，错误和审核状态就地更新。 |
 | [首页](../../apps/mobile/src/screens/PlatformHomeScreen.tsx) | 鲸鱼顶栏提供菜单和会话搜索。侧栏顶部从账号显示名进入账号管理，下方依次提供本机助手、电脑管理和设置。横向电脑栏用来切换实例，右侧入口打开电脑管理和任务概览。 |
-| [会话列表](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx) | 全宽工作区卡片显示当前筛选和数量，使用 `FlatList` 虚拟化展示会话并标注置顶、运行、待处理、回合结果、归档徽章与右对齐相对时间；会话标题旁按能力提供归档筛选、定时计划（含[计划详情与历史面板](../../apps/mobile/src/ui/codex/ScheduleDetailSheet.tsx)）、刷新和新建，管理面板支持上移、下移、置顶与末尾调整。 |
+| [会话列表](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx) | 在线与缓存共用工作区选择器和会话行。`FlatList` 虚拟化展示会话，标题下方显示相对时间及可用的状态徽章。会话区标题旁按能力提供归档筛选、定时计划（含[计划详情与历史面板](../../apps/mobile/src/ui/codex/ScheduleDetailSheet.tsx)）、刷新图标和「新建」按钮。普通会话左侧的六点把手用于同工作区、同归档状态拖拽，当前行浮起，邻近行让位。开启「减少动画」时行直接移位。置顶会话按宿主顺序在前并显示图钉徽章。行尾省略号打开管理面板，分叉先确认，复制 Session ID 后给出反馈。缓存状态与同步进度显示在会话区标题旁，「全部工作区」默认只显示各组标题和缓存数量。 |
 | [会话窗口](../../apps/mobile/src/screens/PlatformChatScreen.tsx) | 顶栏显示标题、电脑、工作区和鲸鱼娘状态环，待处理文字可跳到会话卡片；顶栏下方展示可折叠[任务进度条](../../apps/mobile/src/ui/codex/SessionProgressStrip.tsx)。右上角详情与二级面板使用[弹窗卡片分组](../../apps/mobile/src/ui/codex/Sheet.tsx)并支持多级返回导航，按能力提供[权限与预设选择器](../../apps/mobile/src/ui/codex/SessionPermissionPicker.tsx)（含高风险完全权限二次确认）与[子代理/后台任务详情视图](../../apps/mobile/src/ui/codex/ActivityDetailViews.tsx)，交付物、导出预览与历史图片附件使用[全屏预览弹窗](../../apps/mobile/src/ui/codex/DeliverablePreview.tsx)。消息下方显示时间与复制/引用操作，跨日期分隔，审批与提问卡片支持原因/差异折叠与统一问答交互，工具、命令与可预览图片卡片在时间线内显示。输入区随键盘调整，返回首页时保留筛选和列表位置。 |
 | [设备控制](../../apps/mobile/src/screens/DeviceControlScreen.tsx) | 总览显示能力、来源、待授权与任务入口。来源内按资源分类，列表保持紧凑并可搜索，授权、撤销和系统权限在详情处理。 |
 | [账号管理](../../apps/mobile/src/screens/PlatformAccountScreen.tsx) | 顶部展示账号摘要，分组展示账号资料和本机接入，提供平台诊断及退出登录。 |

@@ -660,21 +660,34 @@ export function PinIcon({ size = 16, color, style }: IconProps) {
   );
 }
 
-/** Fork: one line splitting into two. */
+/** Branch outline, matching the DSH session menu's fork metaphor. */
 export function ForkIcon({ size = 16, color, style }: IconProps) {
   const ink = useIconColor(color, "secondary");
-  const stroke = Math.max(1.4, size * 0.1);
-  const arm = size * 0.36;
-  const forkY = size * 0.46;
-  return (
-    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
-      <View style={{ position: "absolute", top: 0, width: stroke, height: forkY, borderRadius: stroke, backgroundColor: ink }} />
-      <View style={{ position: "absolute", top: forkY, left: 0, width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "-40deg" }] }} />
-      <View style={{ position: "absolute", top: forkY, right: 0, width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink, transform: [{ rotate: "40deg" }] }} />
-      <View style={{ position: "absolute", top: forkY + arm * 0.6, left: size * 0.1, width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
-      <View style={{ position: "absolute", top: forkY + arm * 0.6, right: size * 0.1, width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
-    </View>
-  );
+  const stroke = Math.max(1.4, size * 0.09);
+  const node = size * 0.27;
+  const track = { position: "absolute" as const, left: node / 2 - stroke / 2, backgroundColor: ink, width: stroke };
+  const circle = { position: "absolute" as const, width: node, height: node, borderRadius: node / 2, borderWidth: stroke, borderColor: ink };
+  return <View style={[{ width: size, height: size }, style]}>
+    <View style={[track, { top: node, bottom: node }]} />
+    <View style={{ position: "absolute", left: node / 2, right: node / 2 - stroke / 2,
+      top: node + size * 0.1, height: size * 0.44, borderRightWidth: stroke, borderBottomWidth: stroke,
+      borderColor: ink, borderBottomRightRadius: size * 0.5 }} />
+    <View style={[circle, { top: 0, left: 0 }]} />
+    <View style={[circle, { bottom: 0, left: 0 }]} />
+    <View style={[circle, { top: size * 0.1, right: 0 }]} />
+  </View>;
+}
+
+/** Two overlapping outlines for copying an identifier. */
+export function CopyIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.09);
+  const square = size * 0.68;
+  const frame = { position: "absolute" as const, width: square, height: square, borderRadius: size * 0.14, borderColor: ink };
+  return <View style={[{ width: size, height: size }, style]}>
+    <View style={[frame, { top: 0, left: 0, borderTopWidth: stroke, borderLeftWidth: stroke }]} />
+    <View style={[frame, { right: 0, bottom: 0, borderWidth: stroke }]} />
+  </View>;
 }
 
 /*

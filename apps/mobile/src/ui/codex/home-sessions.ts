@@ -1,4 +1,39 @@
 import type { HostNotificationEvent, NotificationOutcome } from "@dsh-mobile/protocol";
+import type { OfflinePlatformSession, RecentPlatformHost } from "../../store/platform-recent.ts";
+
+type CachedHomeRow = { kind: "group"; key: string; workspaceId: string | null; title: string; count: number }
+  | { kind: "session"; key: string; session: OfflinePlatformSession };
+
+export function cachedHomeRows(host: RecentPlatformHost, otherExpanded: boolean) {
+  const workspaces = host.workspaces ?? [];
+  const workspace = workspaces.find(row => row.workspaceId === host.preferredWorkspaceId);
+  const ordered = new Map(host.sessionList?.map(row => [row.sessionId, row]));
+  for (const session of host.sessions) if (!ordered.has(session.sessionId)) ordered.set(session.sessionId, session);
+
+  const byWorkspace = new Map(workspaces.map(row => [row.workspaceId, [] as OfflinePlatformSession[]]));
+  const other: OfflinePlatformSession[] = [];
+  for (const session of ordered.values()) {
+    (byWorkspace.get(session.workspaceId ?? "") ?? other).push(session);
+  }
+  const counts = new Map([...byWorkspace].map(([id, items]) => [id, items.length]));
+  const sessionRow = (session: OfflinePlatformSession): CachedHomeRow => ({ kind: "session", key: `session:${session.sessionId}`, session });
+  if (workspace || workspaces.length === 0) {
+    const items = workspace ? byWorkspace.get(workspace.workspaceId) ?? [] : [...ordered.values()];
+    return { workspace, counts, rows: items.map(sessionRow), total: items.length };
+  }
+
+  const rows: CachedHomeRow[] = [];
+  for (const row of workspaces) {
+    const count = counts.get(row.workspaceId) ?? 0;
+    if (count) rows.push({ kind: "group", key: `workspace:${row.workspaceId}`, workspaceId: row.workspaceId,
+      title: row.title || row.workspaceId, count });
+  }
+  if (other.length) {
+    rows.push({ kind: "group", key: "other", workspaceId: null, title: "其他会话", count: other.length });
+    if (otherExpanded) rows.push(...other.map(sessionRow));
+  }
+  return { workspace, counts, rows, total: ordered.size };
+}
 
 const RECENT_TURN_WINDOW_MS = 15 * 60 * 1_000;
 const RECENT_TURN_LIMIT = 3;

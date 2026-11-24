@@ -130,15 +130,13 @@ export function dropBeforeSessionId(
 }
 
 /**
- * Whether long-press reorder is offered for the whole list.
+ * Whether session drag handles are available in the list.
  *
  * The host must advertise `session/reorder`; an active search result keeps the
  * upstream relevance order (`session/search` never re-sorts), so dragging is
  * disabled while a query is present.
  *
- * This gates **dragging only**. The grip itself stays visible because it is also
- * the session menu's only entry point, so pin/rename/fork/archive stay reachable
- * while searching (T5-F3).
+ * Session management uses a separate menu and remains available while searching.
  */
 export function canReorderGroup(options: {
   reorderCapability: boolean;
@@ -204,35 +202,26 @@ export function applyArchivedFilter<T extends Pick<SessionSummary, "archived">>(
   return sessions.filter((session) => (mode === "only" ? session.archived === true : session.archived !== true));
 }
 
-export interface SessionReorderTargets {
-  readonly moveUp: { readonly beforeSessionId: string | undefined } | null;
-  readonly moveDown: { readonly beforeSessionId: string | undefined } | null;
-  readonly moveToTop: { readonly beforeSessionId: string | undefined } | null;
-  readonly moveToBottom: { readonly beforeSessionId: undefined } | null;
+type SessionOrderRow = Pick<SessionSummary, "sessionId" | "workspaceId" | "pinned" | "archived">;
+
+export function canMoveSessionBeside(source: SessionOrderRow, target: SessionOrderRow): boolean {
+  return !source.pinned && !target.pinned && source.workspaceId === target.workspaceId
+    && Boolean(source.archived) === Boolean(target.archived);
 }
 
-/** Derive legal manual-move targets for one session inside its workspace/pin/archive peer group. */
-export function sessionReorderTargets<
-  T extends { readonly sessionId: string; readonly workspaceId?: string; readonly pinned?: boolean; readonly archived?: boolean },
->(rows: ReadonlyArray<T>, sessionId: string): SessionReorderTargets {
-  const current = rows.find((row) => row.sessionId === sessionId);
-  if (!current) return { moveUp: null, moveDown: null, moveToTop: null, moveToBottom: null };
-  const peers = rows
-    .filter(
-      (row) =>
-        row.workspaceId === current.workspaceId &&
-        Boolean(row.pinned) === Boolean(current.pinned) &&
-        Boolean(row.archived) === Boolean(current.archived),
-    )
-    .map((row) => row.sessionId);
-  const index = peers.indexOf(sessionId);
-  if (index < 0 || peers.length <= 1) return { moveUp: null, moveDown: null, moveToTop: null, moveToBottom: null };
-  return {
-    moveUp: index > 0 ? { beforeSessionId: dropBeforeSessionId(peers, sessionId, index - 1) } : null,
-    moveDown: index < peers.length - 1 ? { beforeSessionId: dropBeforeSessionId(peers, sessionId, index + 1) } : null,
-    moveToTop: index > 0 ? { beforeSessionId: dropBeforeSessionId(peers, sessionId, 0) } : null,
-    moveToBottom: index < peers.length - 1 ? { beforeSessionId: undefined } : null,
-  };
+/** Move between the visible slots of one group, leaving other groups in place. */
+export function moveSessionInList<T extends SessionOrderRow>(rows: readonly T[], source: T, targetId: string) {
+  const slots = rows.map((row, index) => ({ row, index })).filter(({ row }) => canMoveSessionBeside(source, row));
+  const peers = slots.map(({ row }) => row);
+  const from = peers.findIndex(row => row.sessionId === source.sessionId);
+  const to = peers.findIndex(row => row.sessionId === targetId);
+  if (from < 0 || to < 0 || from === to) return null;
+  const beforeSessionId = dropBeforeSessionId(peers.map(row => row.sessionId), source.sessionId, to);
+  peers.splice(from, 1);
+  peers.splice(to, 0, source);
+  const reordered = [...rows];
+  slots.forEach(({ index }, i) => { reordered[index] = peers[i]!; });
+  return { rows: reordered, beforeSessionId };
 }
 
 /**

@@ -36,6 +36,7 @@ export interface OfflinePlatformSession {
   readonly title?: string;
   readonly updatedAt?: number;
   readonly workspaceId?: string;
+  readonly pinned?: boolean;
 }
 
 export interface RecentPlatformSession extends OfflinePlatformSession {
@@ -71,6 +72,7 @@ export interface RecentPlatformHost {
   readonly sessions: readonly RecentPlatformSession[];
   readonly sessionList: readonly OfflinePlatformSession[] | null;
   readonly workspaces: readonly OfflinePlatformWorkspace[] | null;
+  readonly preferredWorkspaceId?: string;
   readonly listPartial: boolean;
 }
 
@@ -161,7 +163,8 @@ function projectSession(value: unknown): OfflinePlatformSession | null {
   const title = typeof row.title === "string" ? clip(row.title.trim(), MAX_TITLE) : "";
   return { sessionId: row.sessionId, ...(title ? { title } : {}),
     ...(timestamp(row.updatedAt) ? { updatedAt: row.updatedAt } : {}),
-    ...(id(row.workspaceId) ? { workspaceId: row.workspaceId } : {}) };
+    ...(id(row.workspaceId) ? { workspaceId: row.workspaceId } : {}),
+    ...(row.pinned === true ? { pinned: true } : {}) };
 }
 
 function projectRecent(value: unknown): RecentPlatformSession | null {
@@ -222,7 +225,8 @@ function parseSnapshot(raw: string, owner: SessionOwner): StoredSnapshot | null 
       const listPartial = parsed.version === 2 && (row.listPartial === true || list?.length !== sessionList?.length
         || registry?.length !== workspaces?.length);
       hosts.push({ hostId: scope.scope.hostId, displayName: clip(row.displayName, MAX_TITLE) || scope.scope.hostId,
-        scope: scope.scope, registrationEpoch: row.registrationEpoch, sessions, sessionList, workspaces, histories, listPartial });
+        scope: scope.scope, registrationEpoch: row.registrationEpoch, sessions, sessionList, workspaces, histories, listPartial,
+        ...(parsed.version === 2 && id(row.preferredWorkspaceId) ? { preferredWorkspaceId: row.preferredWorkspaceId } : {}) });
     }
     return {
       hosts,
@@ -360,7 +364,8 @@ export class PlatformRecentSessions {
       schemaVersion: scope.schemaVersion, accountId: scope.accountId, hostId: scope.hostId,
       registrationId: scope.registrationId, bindingId: scope.bindingId,
     }, registrationEpoch: registration.epoch, sessions: current?.sessions ?? [], sessionList: current?.sessionList ?? null,
-    workspaces: current?.workspaces ?? null, histories: current?.histories ?? [], listPartial: current?.listPartial ?? false };
+    workspaces: current?.workspaces ?? null, histories: current?.histories ?? [], listPartial: current?.listPartial ?? false,
+      ...(current?.preferredWorkspaceId ? { preferredWorkspaceId: current.preferredWorkspaceId } : {}) };
     const hosts = [host, ...this.state.hosts.filter(item => item.hostId !== scope.hostId)].slice(0, MAX_HOSTS);
     const preferredHostId = preferred ? scope.hostId : hosts.find(item => item.hostId === this.state.preferredHostId)?.hostId ?? null;
     this.commit({ hosts, preferredHostId, autoConnectSuppressed: preferred ? false : this.state.autoConnectSuppressed });
@@ -373,6 +378,15 @@ export class PlatformRecentSessions {
     this.commit({ ...this.state, preferredHostId: hostId, autoConnectSuppressed });
   }
 
+  setPreferredWorkspace(scope: PlatformScope, workspaceId: string | null): void {
+    if (workspaceId !== null && !id(workspaceId)) return;
+    this.updateHost(scope, host => {
+      const { preferredWorkspaceId, ...rest } = host;
+      if (workspaceId === preferredWorkspaceId) return host;
+      return workspaceId === null ? rest : { ...rest, preferredWorkspaceId: workspaceId };
+    }, true);
+  }
+
   recordOpened(scope: PlatformScope, row: OfflinePlatformSession): void {
     const recent = projectRecent({ ...row, openedAt: this.now() });
     if (!recent) return;
@@ -383,19 +397,21 @@ export class PlatformRecentSessions {
 
   /** Only a successful, unfiltered session/list response replaces the cached session directory. */
   reconcileLists(scope: PlatformScope, rows: readonly OfflinePlatformSession[] | null, registry: readonly OfflinePlatformWorkspace[] | null): void {
-    this.updateHost(scope, host => {
+    this.updateHost(scope, ({ preferredWorkspaceId, ...host }) => {
+      const preference = preferredWorkspaceId && (registry === null || registry.some(row => row.workspaceId === preferredWorkspaceId))
+        ? { preferredWorkspaceId } : {};
       const authorized = rows && new Map(rows.map(row => [row.sessionId, projectSession(row)]));
       const workspaces = registry && boundedPrefix(registry.slice(0, MAX_WORKSPACES).map(projectWorkspace).filter(item => item !== null),
         MAX_WORKSPACES, WORKSPACE_BYTES);
       const sessionList = rows && boundedPrefix(rows.slice(0, MAX_SESSION_ROWS).map(projectSession).filter(item => item !== null),
         MAX_SESSION_ROWS, DIRECTORY_BYTES);
-      if (!authorized) return { ...host, workspaces, listPartial: host.listPartial || registry?.length !== workspaces?.length };
+      if (!authorized) return { ...host, ...preference, workspaces, listPartial: host.listPartial || registry?.length !== workspaces?.length };
       const sessions = boundedPrefix(host.sessions.flatMap(cached => {
         const live = authorized.get(cached.sessionId);
         return live ? [{ ...live, openedAt: cached.openedAt }] : [];
       }), MAX_RECENT_SESSIONS, RECENT_BYTES);
       const histories = host.histories.filter(history => authorized.get(history.sessionId) != null);
-      return { ...host, workspaces, sessionList, sessions, histories,
+      return { ...host, ...preference, workspaces, sessionList, sessions, histories,
         listPartial: rows?.length !== sessionList?.length || registry?.length !== workspaces?.length };
     });
   }
@@ -451,9 +467,11 @@ export class PlatformRecentSessions {
     this.filterHosts(host => allowed.has(host.hostId));
   }
 
-  private updateHost(scope: PlatformScope, update: (host: StoredHost) => StoredHost): void {
+  private updateHost(scope: PlatformScope, update: (host: StoredHost) => StoredHost, allowUnconfirmedRegistration = false): void {
     const current = this.state.hosts.find(host => platformScopeMatches(host.scope, scope));
-    if (!current || !this.registration || !matchesRegistration(current, this.registration)) return;
+    if (!current) return;
+    // Browsing preferences can change as soon as a cached host is available on cold start.
+    if (!(allowUnconfirmedRegistration && this.registration === undefined) && !matchesRegistration(current, this.registration ?? null)) return;
     const next = update(current);
     if (next === current || JSON.stringify(next) === JSON.stringify(current)) return;
     this.commit({ ...this.state, hosts: this.state.hosts.map(host => host === current ? next : host) });

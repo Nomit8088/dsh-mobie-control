@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, AppState, Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
@@ -10,10 +10,11 @@ import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
+import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
-import { ActionButton, Hint, ListRow, SectionHeader, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { DotIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
@@ -93,7 +94,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const listing = instances.refreshing;
   const [selection, setSelection] = useState<{ hostId: string; reconnect: boolean; retryDenied?: boolean } | null>(null);
   const [forcedHost, setForcedHost] = useState<string | null>(null);
-  const [cachedWorkspace, setCachedWorkspace] = useState<{ hostId: string; id: string | null } | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [retry, setRetry] = useState<{ hostId: string; attempts: number; nextAt: number | null } | null>(null);
   const [notice, setNotice] = useState("");
@@ -290,10 +290,12 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     : offlineLabel || (targetDenied ? "此手机未获电脑访问权限" : notice ? "暂时无法连接电脑"
       : selectedPresence === "online" ? "电脑在线 · 手机未连接" : "电脑未连接 · 状态未知");
   const listNotice = instances.failure && failureLabel(instances.failure, "查询电脑");
-  const cachedSessions = selectedComputer?.cached && <CachedSessions key={selectedId} host={selectedComputer.cached} visible={visible}
-    workspaceId={cachedWorkspace?.hostId === selectedId ? cachedWorkspace?.id ?? null : null}
-    onSelectWorkspace={id => setCachedWorkspace({ hostId: selectedComputer.hostId, id })}
-    onOpen={sessionId => onOpenCachedSession(selectedComputer.hostId, sessionId)} />;
+  const cachedHost = selectedComputer?.cached;
+  const cachedScope = cachedHost && recent?.getCachedScope(cachedHost.hostId);
+  const renderCachedSessions = cachedHost ? (status?: ReactNode) => <CachedHomeSessions key={cachedHost.hostId}
+    host={cachedHost} visible={visible} status={status}
+    onSelectWorkspace={id => { if (cachedScope) recent?.setPreferredWorkspace(cachedScope, id); }}
+    onOpen={sessionId => onOpenCachedSession(cachedHost.hostId, sessionId)} /> : undefined;
 
   function refreshComputers() {
     if (!dial.current) {
@@ -365,10 +367,11 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   }
   return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
     {live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} computerTitle={selectedComputer?.title} renderHeader={header}
-      initialSessionFallback={cachedSessions} preferredWorkspaceId={cachedWorkspace?.hostId === active.hostId ? cachedWorkspace.id : null}
-      onWorkspaceChange={id => setCachedWorkspace({ hostId: active.hostId, id })} onNewSession={onNewSession} onToast={showToast} /> : <>
+      renderCachedSessions={renderCachedSessions}
+      readPreferredWorkspace={() => recent?.getSnapshot().hosts.find(host => host.hostId === active.hostId)?.preferredWorkspaceId ?? null}
+      onWorkspaceChange={id => recent?.setPreferredWorkspace(active, id)} onNewSession={onNewSession} onToast={showToast} /> : <>
       {header()}
-      {cachedSessions ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
+      {renderCachedSessions?.() ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
         <LaptopIcon size={28} color={colors.textSecondary} />
         <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>
           {selectedComputer ? selectedComputer.title : instances.rows === null && !instances.failure ? "正在查询电脑…"
@@ -426,55 +429,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     </Drawer>
     <ToastHost bottomOffset={insets.bottom + 24} />
   </View>;
-}
-
-function CachedSessions({ host, visible, workspaceId, onSelectWorkspace, onOpen }: {
-  host: RecentHost;
-  visible: boolean;
-  workspaceId: string | null;
-  onSelectWorkspace: (id: string | null) => void;
-  onOpen: (sessionId: string) => void;
-}) {
-  const colors = useCodexColors();
-  const fonts = useCodexFonts();
-  const insets = useScreenInsets();
-  const [picker, setPicker] = useState(false);
-  const workspace = host.workspaces?.find(row => row.workspaceId === workspaceId);
-  const allRows = host.sessionList === null ? host.sessions : [
-    ...host.sessionList,
-    ...host.sessions.filter(session => !host.sessionList?.some(row => row.sessionId === session.sessionId)),
-  ];
-  const rows = workspace ? allRows.filter(session => session.workspaceId === workspace.workspaceId) : allRows;
-  const select = (id: string | null) => { onSelectWorkspace(id); setPicker(false); };
-  return <>
-    {Boolean(host.workspaces?.length) && <ListRow onPress={() => setPicker(true)} accessibilityLabel={`选择工作区，${workspace?.title || "全部工作区"}`}>
-      <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{workspace?.title || "全部工作区"}</Text>
-      <Hint>{host.workspaces?.length} 个工作区</Hint>
-    </ListRow>}
-    <FlatList data={rows} keyExtractor={session => session.sessionId} style={{ flex: 1 }}
-      contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
-      ListHeaderComponent={<SectionHeader title={host.sessionList === null ? "最近打开的会话 · 本机缓存" : "会话 · 本机缓存"} />}
-      ListEmptyComponent={<Hint style={styles.pickerHint}>这个工作区没有已缓存的会话</Hint>}
-      ListFooterComponent={host.listPartial ? <Hint style={styles.pickerHint}>当前显示部分会话，连接后可查看完整列表。</Hint> : undefined}
-      renderItem={({ item: session }) => {
-        const title = session.title || session.sessionId;
-        const updated = session.updatedAt === undefined ? null : new Date(session.updatedAt).toLocaleString();
-        const workspaceTitle = !workspace && host.workspaces?.find(row => row.workspaceId === session.workspaceId)?.title;
-        const context = [workspaceTitle, updated].filter(Boolean).join(" · ");
-        return <ListRow onPress={() => onOpen(session.sessionId)} accessibilityLabel={[title, context].filter(Boolean).join("，")} style={styles.cachedRow}>
-          <DotIcon size={7} color={colors.textTertiary} />
-          <View style={{ flex: 1, gap: metrics.space.xs }}>
-            <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{title}</Text>
-            {context ? <Hint>{context}</Hint> : null}
-          </View>
-        </ListRow>;
-      }} />
-    <CodexSheet visible={visible && picker} title="工作区" bottomInset={insets.bottom} onClose={() => setPicker(false)}>
-      <SheetRow title="全部工作区" selected={!workspace} onPress={() => select(null)} />
-      {host.workspaces?.map(row => <SheetRow key={row.workspaceId} title={row.title || row.workspaceId}
-        note={`${row.sessionCount} 个会话`} selected={row.workspaceId === workspace?.workspaceId} onPress={() => select(row.workspaceId)} />)}
-    </CodexSheet>
-  </>;
 }
 
 function MenuButton({ label, children, onPress, disabled = false }: {
@@ -577,7 +531,6 @@ const styles = StyleSheet.create({
   moreIcon: { flexDirection: "row", alignItems: "center", gap: 3 },
   connectionStatus: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
     paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },
-  cachedRow: { minHeight: 62, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.md },
   pickerHint: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },
   pickerIcon: { width: 26, alignItems: "center" },
   pickerRow: { flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.md + 2 },

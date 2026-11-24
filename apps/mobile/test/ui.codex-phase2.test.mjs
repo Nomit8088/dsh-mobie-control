@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { formatRelativeTime, recentTurnLabels, recentTurnTone } from "../src/ui/codex/home-sessions.ts";
-import { applyArchivedSet, sessionReorderTargets } from "../src/ui/codex/session-organization.ts";
+import { applyArchivedSet, moveSessionInList } from "../src/ui/codex/session-organization.ts";
 import { formatByteSize, summarizeSessionProgress } from "../src/ui/codex/session-progress.ts";
 
 test("summarizeSessionProgress returns null when todos and goal are absent or empty", () => {
@@ -122,47 +122,25 @@ test("formatRelativeTime and recentTurnLabels produce compact labels and semanti
   assert.equal(tones.get("s3"), "muted");
 });
 
-test("sessionReorderTargets isolates workspace/pin/archive peer groups and computes beforeSessionId", () => {
-  const rows = [
-    { sessionId: "pin-1", workspaceId: "ws-a", pinned: true },
-    { sessionId: "a-1", workspaceId: "ws-a", running: true, updatedAt: 10 },
-    { sessionId: "a-2", workspaceId: "ws-a" },
-    { sessionId: "a-3", workspaceId: "ws-a" },
-    { sessionId: "b-1", workspaceId: "ws-b" },
-    { sessionId: "arch-1", workspaceId: "ws-a", archived: true },
-  ];
-
-  // Single item in pinned/ws-b/archived buckets cannot reorder.
-  assert.deepEqual(sessionReorderTargets(rows, "pin-1"), {
-    moveUp: null,
-    moveDown: null,
-    moveToTop: null,
-    moveToBottom: null,
+test("drag moves only matching workspace/archived peers and preserves pinned order", () => {
+  const pin = { sessionId: "pin-1", workspaceId: "ws-a", pinned: true };
+  const pin2 = { sessionId: "pin-2", workspaceId: "ws-a", pinned: true };
+  const a = { sessionId: "a-1", workspaceId: "ws-a", running: true };
+  const b = { sessionId: "b-1", workspaceId: "ws-b" };
+  const c = { sessionId: "a-2", workspaceId: "ws-a" };
+  const d = { sessionId: "a-3", workspaceId: "ws-a" };
+  const archived = { sessionId: "arch-1", workspaceId: "ws-a", archived: true };
+  const rows = [pin, pin2, a, b, c, archived, d];
+  assert.equal(moveSessionInList(rows, pin, pin2.sessionId), null);
+  for (const item of [a, b, archived, pin]) assert.equal(moveSessionInList(rows, a, item.sessionId), null);
+  assert.deepEqual(moveSessionInList(rows, a, c.sessionId), {
+    rows: [pin, pin2, c, b, a, archived, d], beforeSessionId: d.sessionId,
   });
-  assert.deepEqual(sessionReorderTargets(rows, "b-1").moveDown, null);
-
-  // First normal item in ws-a: can move down / to bottom, cannot move up / to top.
-  assert.deepEqual(sessionReorderTargets(rows, "a-1"), {
-    moveUp: null,
-    moveDown: { beforeSessionId: "a-3" },
-    moveToTop: null,
-    moveToBottom: { beforeSessionId: undefined },
+  assert.deepEqual(moveSessionInList(rows, c, d.sessionId), {
+    rows: [pin, pin2, a, b, d, archived, c], beforeSessionId: undefined,
   });
-
-  // Middle normal item in ws-a.
-  assert.deepEqual(sessionReorderTargets(rows, "a-2"), {
-    moveUp: { beforeSessionId: "a-1" },
-    moveDown: { beforeSessionId: undefined },
-    moveToTop: { beforeSessionId: "a-1" },
-    moveToBottom: { beforeSessionId: undefined },
-  });
-
-  // Bottom normal item in ws-a.
-  assert.deepEqual(sessionReorderTargets(rows, "a-3"), {
-    moveUp: { beforeSessionId: "a-2" },
-    moveDown: null,
-    moveToTop: { beforeSessionId: "a-1" },
-    moveToBottom: null,
+  assert.deepEqual(moveSessionInList(rows, d, a.sessionId), {
+    rows: [pin, pin2, d, b, a, archived, c], beforeSessionId: a.sessionId,
   });
 });
 
