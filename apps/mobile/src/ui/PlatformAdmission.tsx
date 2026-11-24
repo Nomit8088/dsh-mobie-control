@@ -6,7 +6,7 @@ import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import { PlatformEntryPage } from "./PlatformEntryPage.tsx";
 import { ActionButton, Card, text } from "./codex/Primitives.tsx";
 import { failureLabel } from "./codex/platform-account-view.ts";
-import { metrics, useCodexColors } from "./codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./codex/tokens.ts";
 
 const progress: Record<PlatformOverlayState, {
   title: string;
@@ -44,6 +44,7 @@ export function PlatformAdmission({ client, overlay, recent, children }: {
   const [pendingAction, setPendingAction] = useState<"register" | "logout" | null>(null);
   const [error, setError] = useState("");
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const recovering = phase === "retrying" || phase === "enrolling" || phase === "reporting";
   if (phase === "ready" && !admitted) setAdmitted(true);
   if (admitted && phase !== "ready" && !recovering) setAdmitted(false);
@@ -75,15 +76,15 @@ export function PlatformAdmission({ client, overlay, recent, children }: {
                 <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors[status.indicator] }} />
               )}
             </View>
-            <Text accessibilityLiveRegion="polite" style={text(metrics.font.title, { color: colors.text, weight: "600", flex: 1 })}>
+            <Text accessibilityLiveRegion="polite" style={text(fonts.title, { color: colors.text, weight: "600", flex: 1 })}>
               {status.title}
             </Text>
           </View>
-          {status.detail && <Text style={text(metrics.font.body, { color: colors.textSecondary })}>{status.detail}</Text>}
+          {status.detail && <Text style={text(fonts.body, { color: colors.textSecondary })}>{status.detail}</Text>}
         </Card>
         {error ? (
           <Text accessibilityRole="alert" accessibilityLiveRegion="polite"
-            style={text(metrics.font.small, { color: colors.danger, backgroundColor: colors.dangerSoft, borderRadius: 10, padding: metrics.space.md })}>
+            style={text(fonts.small, { color: colors.danger, backgroundColor: colors.dangerSoft, borderRadius: 10, padding: metrics.space.md })}>
             {error}
           </Text>
         ) : null}

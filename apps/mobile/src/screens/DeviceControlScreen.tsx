@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AppState, BackHandler, Pressable, ScrollView, StatusBar, Text, View } from "react-native";
+import { AppState, BackHandler, Pressable, ScrollView, Text, View } from "react-native";
 import type { DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceGrantAction } from "../contracts/device-control.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { describeError } from "../store/logic.ts";
 import { ChevronLeftIcon, ChevronRightIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { ControlBody, ControlList, ControlNote, ControlRow, ControlSearch, ControlSection, ControlToggle } from "./device-control-components.tsx";
 import { ACTION_LABELS, CAPABILITY_LABELS, CATEGORY_CAPABILITIES, CATEGORY_LABELS, actionSummary, activeRequest, approveRequest, categoryAuthorizationCount, categoryResources, changeGrantAction, grantDraft, pendingRequests, requestApprovalProblem, resourceAuthorization, selectionConfirmationKey, systemPermissionView, taskStateLabel, type ResourceCategory } from "./device-control-model.ts";
 
 const REQUEST_STATES = { pending: "待授权", approved: "已批准", denied: "已拒绝", cancelled: "已取消", expired: "已到期", superseded: "已被新选择替代" };
-const TOP_INSET = StatusBar.currentHeight ?? 24;
 type PageData =
   | { kind: "overview" | "sources" | "requests" | "policy" | "audit" | "migration" | "tasks" }
   | { kind: "source"; sourceId: string }
@@ -24,6 +24,8 @@ type Page = PageData & { key: string };
 
 export function DeviceControlScreen() {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
   const api = useAppStore((state) => state.deps.deviceControl);
   const storeBack = useAppStore((state) => state.back);
   const showToast = useAppStore((state) => state.showToast);
@@ -331,14 +333,14 @@ export function DeviceControlScreen() {
       <ActionButton label="选择控制来源" onPress={() => push({ kind: "sources" })} />
     </PageScroll>;
   }
-  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
+  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
     <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: 8 }}>
       <Pressable accessibilityRole="button" accessibilityLabel={pages.length > 1 ? "返回上一级" : "返回设置"} onPress={back} style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}><ChevronLeftIcon size={20} color={colors.text} /></Pressable>
-      <Text accessibilityRole="header" numberOfLines={2} style={text(metrics.font.header, { color: colors.text, weight: "600", flex: 1, lineHeight: 25 })}>{title}</Text>
+      <Text accessibilityRole="header" numberOfLines={2} style={text(fonts.header, { color: colors.text, weight: "600", flex: 1, lineHeight: Math.round(fonts.header * 1.4) })}>{title}</Text>
       <ActionButton label={busy("refresh") ? "刷新中" : "刷新"} disabled={busy("refresh")} onPress={() => void run("refresh", async () => { await reload(); })} />
     </View>
     {error && snapshot ? <View style={{ padding: 12 }}><ControlBody muted>{error}。当前状态未知，请刷新后再保存。</ControlBody></View> : null}
-    <View key={page.key} style={{ flex: 1 }}>{content}</View>{footer}<ToastHost />
+    <View key={page.key} style={{ flex: 1 }}>{content}</View>{footer}<ToastHost bottomOffset={insets.bottom + 72} />
   </View>;
 }
 function PendingRequestsCard({ requests, sourceName, onOpen, onAll }: {
@@ -348,21 +350,22 @@ function PendingRequestsCard({ requests, sourceName, onOpen, onAll }: {
   onAll: () => void;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return <View accessibilityLiveRegion="polite" style={{ borderRadius: 16, borderWidth: 1, borderColor: colors.warn, backgroundColor: colors.bgElevated, overflow: "hidden" }}>
     <Pressable accessibilityRole="button" accessibilityLabel="待授权请求" onPress={onAll}
       style={({ pressed }) => ({ minHeight: 52, paddingHorizontal: 16, paddingVertical: 12, flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: pressed ? colors.bgRow : undefined })}>
       <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.warn }} />
-      <Text style={text(metrics.font.body, { color: colors.text, weight: "600", flex: 1 })}>待授权请求</Text>
-      <Text style={text(metrics.font.small, { color: colors.warn, weight: "600" })}>{requests.length} 项</Text>
+      <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>待授权请求</Text>
+      <Text style={text(fonts.small, { color: colors.warn, weight: "600" })}>{requests.length} 项</Text>
       <ChevronRightIcon size={16} color={colors.textTertiary} />
     </Pressable>
     {requests.slice(0, 2).map((request) => <Pressable key={request.requestId}
       accessibilityRole="button" accessibilityLabel={`处理 ${sourceName(request.sourceId)} 的授权请求：${request.targetSummary}`}
       onPress={() => onOpen(request)}
       style={({ pressed }) => ({ minHeight: 76, paddingHorizontal: 16, paddingVertical: 12, gap: 4, borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: pressed ? colors.bgRow : undefined })}>
-      <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{sourceName(request.sourceId)}</Text>
-      <Text style={text(metrics.font.body, { color: colors.text, weight: "500", lineHeight: 23 })}>{request.targetSummary}</Text>
-      <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{actionSummary(request.actions)} · 仅此任务</Text>
+      <Text style={text(fonts.small, { color: colors.textSecondary })}>{sourceName(request.sourceId)}</Text>
+      <Text style={text(fonts.body, { color: colors.text, weight: "500", lineHeight: Math.round(fonts.body * 1.53) })}>{request.targetSummary}</Text>
+      <Text style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.55) })}>{actionSummary(request.actions)} · 仅此任务</Text>
     </Pressable>)}
   </View>;
 }
@@ -371,5 +374,6 @@ function PageScroll({ children }: { children: ReactNode }) {
 }
 function Footer({ children }: { children: ReactNode }) {
   const colors = useCodexColors();
-  return <View style={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: 24, gap: 8, borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: colors.bg }}>{children}</View>;
+  const insets = useScreenInsets();
+  return <View style={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: Math.max(24, insets.bottom + 12), gap: 8, borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: colors.bg }}>{children}</View>;
 }

@@ -81,7 +81,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   const systemScheme = useColorScheme();
   const [settings, setSettings] = useState<AppearanceSettings>(DEFAULT_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const [systemReduceMotion, setSystemReduceMotion] = useState(false);
   const loadedRef = useRef(false);
 
   useEffect(() => {
@@ -107,7 +107,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   useEffect(() => {
     let cancelled = false;
     const apply = (value: boolean) => {
-      if (!cancelled) setReduceMotion(value);
+      if (!cancelled) setSystemReduceMotion(value);
     };
     AccessibilityInfo.isReduceMotionEnabled()
       .then(apply)
@@ -167,6 +167,8 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       }),
     [resolvedScheme, settings.fontScale, settings.simplifiedShadows],
   );
+
+  const reduceMotion = systemReduceMotion || settings.simplifiedShadows;
 
   const value = useMemo<ThemeContextValue>(
     () => ({

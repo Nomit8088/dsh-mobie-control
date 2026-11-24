@@ -2,11 +2,9 @@ import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
 import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlashIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const INPUT_MIN_HEIGHT = 44;
-const LINE_HEIGHT = Math.round(metrics.font.body * 1.4);
-const VERTICAL_PADDING = Math.floor((INPUT_MIN_HEIGHT - LINE_HEIGHT) / 2);
 
 export function ComposerIconButton({ label, hint, children, onPress, onLongPress, disabled = false, busy = false, filled = false }: {
   label: string;
@@ -53,10 +51,13 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
   accessory?: ReactNode;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const lineHeight = Math.round(fonts.body * 1.4);
+  const verticalPadding = Math.max(4, Math.floor((INPUT_MIN_HEIGHT - lineHeight) / 2));
   const { width, height, fontScale } = useWindowDimensions();
   const [measurement, setMeasurement] = useState({ text: "", height: INPUT_MIN_HEIGHT });
-  const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(LINE_HEIGHT * 6 + VERTICAL_PADDING * 2, Math.floor(height * 0.28)));
-  const lineFloor = value.split("\n").length * LINE_HEIGHT + VERTICAL_PADDING * 2;
+  const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * 6 + verticalPadding * 2, Math.floor(height * 0.28)));
+  const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
   const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
   const stacked = expanded || modelControl !== undefined || onCommands !== undefined;
   const separateModel = modelControl !== undefined && (width < (onSendOptions ? 355 : 315) || fontScale >= 1.35);
@@ -66,8 +67,8 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
     style={({ pressed }) => ({ minHeight: 44, minWidth: 0, flex: separateModel ? 0 : 1, flexDirection: "row", alignItems: "center",
       paddingHorizontal: metrics.space.sm, gap: metrics.space.xs, borderRadius: metrics.radius.chip,
       backgroundColor: pressed ? colors.bgPill : "transparent" })}>
-    <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.text, flexShrink: 1, weight: "500" })}>{modelControl.label}</Text>
-    {modelControl.effort && <Text numberOfLines={1} style={text(metrics.font.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
+    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, flexShrink: 1, weight: "500" })}>{modelControl.label}</Text>
+    {modelControl.effort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
     <ChevronDownIcon color={colors.textSecondary} />
   </Pressable>;
   const input = <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
@@ -82,8 +83,8 @@ export function CodexComposer({ value, onChange, onSend, onSendOptions, onAttach
       });
     }}
     style={{ ...(expanded ? { flex: 1, minHeight: INPUT_MIN_HEIGHT } : { ...(stacked ? {} : { flex: 1 }), height: inputHeight }), minWidth: 0, color: colors.text,
-      fontSize: metrics.font.body, lineHeight: LINE_HEIGHT, paddingHorizontal: stacked ? metrics.space.md : metrics.space.sm,
-      paddingVertical: VERTICAL_PADDING }} />;
+      fontSize: fonts.body, lineHeight, paddingHorizontal: stacked ? metrics.space.md : metrics.space.sm,
+      paddingVertical: verticalPadding }} />;
   const attachment = onAttachments && <ComposerIconButton label="添加附件" onPress={onAttachments}>
     <PlusIcon size={18} color={colors.text} />
   </ComposerIconButton>;

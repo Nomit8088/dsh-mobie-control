@@ -11,8 +11,6 @@ import { COMPUTER_NAME_LIMIT, computerIcons, computerPresence, computerPresentat
   type ComputerIconKey, type PlatformComputersSnapshot } from "../store/platform-computers.ts";
 import { DEFAULT_PLATFORM_HOST_REMINDER_KINDS, resolvePlatformHostReminders, type PlatformHostPreferencePatch,
   type PlatformReminderKind } from "../store/platform-host-preferences.ts";
-import { FONT_SCALE_FACTORS } from "../theme/neumorphism.ts";
-import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementIconButton, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
@@ -20,7 +18,7 @@ import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountContr
 import { failureLabel, instanceAvailability, sourceLabel } from "../ui/codex/platform-account-view.ts";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { NeuSwitch } from "../ui/neu/controls.tsx";
 
 const REMINDERS = [
@@ -113,8 +111,7 @@ export function PlatformComputersScreen() {
 
 export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
   const colors = useCodexColors();
-  const { settings } = useTheme();
-  const fontScale = FONT_SCALE_FACTORS[settings.fontScale];
+  const fonts = useCodexFonts();
   const back = useAppStore(state => state.back);
   const navigate = useAppStore(state => state.navigate);
   const showToast = useAppStore(state => state.showToast);
@@ -314,10 +311,10 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     </ManagementGroup>
     <CodexSheet visible={editor === "name"} onClose={closeEditor} title="编辑显示名" bottomInset={12} avoidKeyboard>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
-        <Text style={text(metrics.font.body * fontScale, { color: colors.text, weight: "600" })}>本机显示名</Text>
+        <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>本机显示名</Text>
         <TextInput accessibilityLabel="本机显示名" value={name} placeholder={originalName} placeholderTextColor={colors.textTertiary}
           onChangeText={value => setName([...value].slice(0, COMPUTER_NAME_LIMIT).join(""))} editable={!busy} maxLength={COMPUTER_NAME_LIMIT * 2}
-          style={text(metrics.font.body * fontScale, { color: colors.text, minHeight: 48, paddingHorizontal: metrics.space.md,
+          style={text(fonts.body, { color: colors.text, minHeight: 48, paddingHorizontal: metrics.space.md,
             borderWidth: 1, borderColor: colors.borderStrong, borderRadius: 12, backgroundColor: colors.bgRow })} />
         <Hint>留空可恢复电脑原名，最多 {COMPUTER_NAME_LIMIT} 个字符。</Hint>
         {!!notice && <Hint accessibilityLiveRegion="polite">{notice}</Hint>}
@@ -337,7 +334,7 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
               borderWidth: 1, borderRadius: 12, borderColor: key === iconKey ? colors.textSecondary : colors.border,
               backgroundColor: pressed || key === iconKey ? colors.bgPill : colors.bgElevated })}>
             <ComputerIcon iconKey={key} size={24} />
-            <Text style={text(metrics.font.small * fontScale, { color: colors.text, textAlign: "center" })}>{computerIcons[key]}</Text>
+            <Text style={text(fonts.small, { color: colors.text, textAlign: "center" })}>{computerIcons[key]}</Text>
           </Pressable>)}
         </View>
         {!!notice && <Hint accessibilityLiveRegion="polite">{notice}</Hint>}

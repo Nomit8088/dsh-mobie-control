@@ -8,10 +8,10 @@ import { ActionButton, Badge, Hint, ListRow, Pill, SectionHeader, text } from ".
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { recentTurnLabels } from "./home-sessions.ts";
 import { ChevronRightIcon, CloseIcon, DotIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon } from "./icons.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, initialSessionFallback, preferredWorkspaceId,
-  onWorkspaceChange, onNewSession }: {
+  onWorkspaceChange, onNewSession, onToast }: {
   business: PlatformBusinessStore;
   visible: boolean;
   computerTitle?: string | undefined;
@@ -20,9 +20,11 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   preferredWorkspaceId: string | null;
   onWorkspaceChange: (id: string | null) => void;
   onNewSession: (target: NewSessionDraftTarget) => void;
+  onToast?: ((text: string, tone?: "info" | "success" | "warn" | "error") => void) | undefined;
 }) {
   const state = useSyncExternalStore(business.subscribe, business.getSnapshot);
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const { width, fontScale } = useWindowDimensions();
   const compactWorkspace = width - 2 * metrics.space.lg < 368 * fontScale;
   const owner = useRef(state.active).current;
@@ -60,7 +62,10 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         }
         if (!current()) return;
         const result = await action();
-        if (result && current()) setNotice(result);
+        if (result && current()) {
+          if (onToast) onToast(result, result.includes("未知") ? "warn" : "success");
+          else setNotice(result);
+        }
       } catch (error) {
         if (current()) setNotice(failureLabel(error, fallback));
       }
@@ -157,8 +162,8 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }, [recentClock, recentLabelsExpireAt, visible]);
 
   const selectedRow = menuId === null ? undefined : sessionById.get(menuId);
-  const muted = text(metrics.font.small, { color: colors.textSecondary });
-  const field = [text(metrics.font.body, { color: colors.text }), {
+  const muted = text(fonts.small, { color: colors.textSecondary });
+  const field = [text(fonts.body, { color: colors.text }), {
     backgroundColor: colors.bgRow, borderRadius: metrics.radius.card, paddingHorizontal: metrics.space.md,
   }];
 
@@ -246,7 +251,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       <View style={[styles.workspaceLabels, compactWorkspace && styles.workspaceLabelsCompact]}>
         <View style={styles.workspaceName}>
           <Text style={muted}>工作区</Text>
-          <Text numberOfLines={1} style={text(metrics.font.body, { flexShrink: 1, color: colors.text, weight: "600" })}>{workspaceTitle}</Text>
+          <Text numberOfLines={1} style={text(fonts.body, { flexShrink: 1, color: colors.text, weight: "600" })}>{workspaceTitle}</Text>
         </View>
         <Text style={muted}>{workspaceCount}</Text>
       </View>
@@ -290,7 +295,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
           </Pressable>}
           <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon color={colors.textSecondary} /></IconAction>
           {canCreate && <Pill onPress={() => { if (!busy) createSession(); }} accessibilityLabel="新建会话" style={{ minHeight: 44 }}>
-            <PlusIcon size={16} color={colors.text} /><Text style={text(metrics.font.small, { color: colors.text, weight: "600" })}>新建</Text>
+            <PlusIcon size={16} color={colors.text} /><Text style={text(fonts.small, { color: colors.text, weight: "600" })}>新建</Text>
           </Pill>}
         </View>} />
       {rows === null ? <Hint style={{ padding: metrics.space.xl }}>{refreshing ? "正在读取会话…" : "暂无可显示的会话"}</Hint> : null}
@@ -310,7 +315,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
               flexDirection: "row", alignItems: "center", gap: metrics.space.md, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
             <DotIcon size={7} color={dotColor} />
             <View style={{ flex: 1, gap: metrics.space.xs }}>
-              <Text numberOfLines={2} style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{title}</Text>
+              <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{title}</Text>
               {note ? <Text numberOfLines={2} style={muted}>{note}</Text> : null}
             </View>
           </Pressable>
@@ -345,7 +350,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       <SheetRow icon={<RefreshIcon />} title="刷新定时计划" onPress={() => run(async () => { await business.loadSchedules(); }, "无法读取定时计划")} />
       {state.schedules?.length === 0 && <Hint style={{ paddingHorizontal: metrics.space.xl }}>暂无定时计划</Hint>}
       {state.schedules?.map(item => <View key={item.id} style={{ padding: metrics.space.xl, gap: metrics.space.sm, borderBottomWidth: 1, borderBottomColor: colors.hairline }}>
-        <Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{item.title}</Text>
+        <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{item.title}</Text>
         <Text style={muted}>{`${scheduleStatusLabels[item.status]} · ${formatScheduledAt(item.scheduledAt)}`}</Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
           {item.status === "active" && caps.includes("schedule/pause") && <ActionButton label="暂停" size="sm" disabled={busy} onPress={() => run(async () => { await business.pauseSchedule(item); return "已暂停"; })} />}
@@ -381,6 +386,7 @@ function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
   onPress: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const label = pendingLabel(item);
   const question = item.kind === "question" ? (item.questions[0] as QuestionItem | undefined) : undefined;
   const subject = item.kind === "approval" ? item.toolName.trim() : question?.header?.trim() || question?.question.trim();
@@ -389,8 +395,8 @@ function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
     style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.md }}>
     <Badge label={label} tone={item.kind === "approval" ? "warn" : "idle"} />
     <View style={{ flex: 1, gap: metrics.space.xs }}>
-      <Text numberOfLines={2} style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{subject || sessionTitle}</Text>
-      {(subject || workspaceTitle || !item.answerable) && <Text numberOfLines={2} style={text(metrics.font.small, { color: colors.textSecondary })}>{context}</Text>}
+      <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{subject || sessionTitle}</Text>
+      {(subject || workspaceTitle || !item.answerable) && <Text numberOfLines={2} style={text(fonts.small, { color: colors.textSecondary })}>{context}</Text>}
     </View>
     {onPress && <ChevronRightIcon color={colors.textSecondary} />}
   </ListRow>;

@@ -5,7 +5,7 @@
 import type { ReactNode } from "react";
 import { Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 
-import { useCodexColors, metrics, type CodexColors } from "./tokens.ts";
+import { useCodexColors, useCodexFonts, useCodexFontScale, metrics, type CodexColors } from "./tokens.ts";
 
 /**
  * Options for {@link text}.
@@ -159,6 +159,8 @@ export function ActionButton({
   style?: StyleProp<ViewStyle>;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const fontScale = useCodexFontScale();
   const background = variant === "primary" ? colors.text : variant === "danger" ? colors.dangerSoft : colors.bgPill;
   const ink = variant === "primary" ? colors.invert : variant === "danger" ? colors.danger : colors.text;
   return (
@@ -183,7 +185,7 @@ export function ActionButton({
         style,
       ]}
     >
-      <Text style={text(size === "sm" ? metrics.font.small : 14, { color: ink, weight: "600", textAlign: "center" })}>
+      <Text style={text(size === "sm" ? fonts.small : Math.round(14 * fontScale * 2) / 2, { color: ink, weight: "600", textAlign: "center" })}>
         {label}
       </Text>
     </Pressable>
@@ -201,6 +203,7 @@ export function SectionHeader({
   tone?: "default" | "alert";
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return (
     <View
       style={{
@@ -216,7 +219,7 @@ export function SectionHeader({
     >
       <Text
         accessibilityRole="header"
-        style={text(metrics.font.title, { weight: "600", color: tone === "alert" ? colors.warn : colors.text })}
+        style={text(fonts.title, { weight: "600", color: tone === "alert" ? colors.warn : colors.text })}
       >
         {title}
       </Text>
@@ -229,8 +232,9 @@ export function SectionHeader({
 export function Hint({ children, style, accessibilityLiveRegion }: { children: ReactNode; style?: StyleProp<TextStyle>;
   accessibilityLiveRegion?: "none" | "polite" | "assertive" }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return (
-    <Text accessibilityLiveRegion={accessibilityLiveRegion} style={[text(metrics.font.body, { color: colors.textSecondary, lineHeight: 23 }), style]}>{children}</Text>
+    <Text accessibilityLiveRegion={accessibilityLiveRegion} style={[text(fonts.body, { color: colors.textSecondary, lineHeight: Math.round(fonts.body * 1.53) }), style]}>{children}</Text>
   );
 }
 
@@ -286,6 +290,7 @@ export type BadgeTone =
 
 export function Badge({ label, tone }: { label: string; tone: BadgeTone }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const map: Record<BadgeTone, { bg: string; fg: string }> = {
     running: { bg: colors.onlineSoft, fg: colors.online },
     idle: { bg: colors.bgPill, fg: colors.textSecondary },
@@ -301,7 +306,7 @@ export function Badge({ label, tone }: { label: string; tone: BadgeTone }) {
   const chosen = map[tone];
   return (
     <View style={{ backgroundColor: chosen.bg, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 }}>
-      <Text style={text(metrics.font.tiny, { color: chosen.fg, weight: "600" })}>{label}</Text>
+      <Text style={text(fonts.tiny, { color: chosen.fg, weight: "600" })}>{label}</Text>
     </View>
   );
 }

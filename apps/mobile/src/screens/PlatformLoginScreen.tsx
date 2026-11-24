@@ -1,17 +1,19 @@
 import { useRef, useState, type ComponentRef } from "react";
-import { Keyboard, Text, TextInput, View } from "react-native";
+import { Keyboard, Pressable, Text, TextInput, View } from "react-native";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import { PlatformEntryPage } from "../ui/PlatformEntryPage.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { failureLabel } from "../ui/codex/platform-account-view.ts";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import { ChatDemoScreen } from "./ChatDemoScreen.tsx";
 
 export function PlatformLoginScreen({ client }: { client: PlatformAccountClient }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [focused, setFocused] = useState<"username" | "password" | null>(null);
   const [demoOpen, setDemoOpen] = useState(false);
   const passwordInput = useRef<ComponentRef<typeof TextInput>>(null);
@@ -29,8 +31,8 @@ export function PlatformLoginScreen({ client }: { client: PlatformAccountClient 
 
   if (demoOpen) return <ChatDemoScreen onBack={() => setDemoOpen(false)} />;
 
-  const label = text(metrics.font.small, { color: colors.text, weight: "600" });
-  const field = text(metrics.font.body, {
+  const label = text(fonts.small, { color: colors.text, weight: "600" });
+  const field = text(fonts.body, {
     color: colors.text,
     minHeight: 52,
     borderRadius: metrics.radius.card,
@@ -67,29 +69,61 @@ export function PlatformLoginScreen({ client }: { client: PlatformAccountClient 
         </View>
         <View style={{ gap: metrics.space.sm }}>
           <Text style={label}>密码</Text>
-          <TextInput
-            ref={passwordInput}
-            accessibilityLabel="平台密码"
-            accessibilityState={{ disabled: busy }}
-            autoComplete="current-password"
-            autoCapitalize="none"
-            autoCorrect={false}
-            secureTextEntry
-            editable={!busy}
-            value={password}
-            onChangeText={setPassword}
-            onFocus={() => setFocused("password")}
-            onBlur={() => setFocused(null)}
-            onSubmitEditing={submit}
-            returnKeyType="go"
-            submitBehavior="submit"
-            underlineColorAndroid="transparent"
-            style={[field, focused === "password" && focusBorder]}
-          />
+          <View style={[{
+            minHeight: 52,
+            flexDirection: "row",
+            alignItems: "center",
+            borderRadius: metrics.radius.card,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.bgElevated,
+            paddingLeft: metrics.space.lg,
+            paddingRight: metrics.space.xs,
+          }, focused === "password" && focusBorder]}>
+            <TextInput
+              ref={passwordInput}
+              accessibilityLabel="平台密码"
+              accessibilityState={{ disabled: busy }}
+              autoComplete="current-password"
+              autoCapitalize="none"
+              autoCorrect={false}
+              secureTextEntry={!showPassword}
+              editable={!busy}
+              value={password}
+              onChangeText={setPassword}
+              onFocus={() => setFocused("password")}
+              onBlur={() => setFocused(null)}
+              onSubmitEditing={submit}
+              returnKeyType="go"
+              submitBehavior="submit"
+              underlineColorAndroid="transparent"
+              style={text(fonts.body, { color: colors.text, flex: 1, minHeight: 48, paddingVertical: metrics.space.md })}
+            />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={showPassword ? "隐藏密码" : "显示密码"}
+              accessibilityState={{ disabled: busy }}
+              disabled={busy}
+              onPress={() => setShowPassword((visible) => !visible)}
+              style={({ pressed }) => ({
+                minWidth: 44,
+                minHeight: 44,
+                paddingHorizontal: metrics.space.sm,
+                borderRadius: 10,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.45 : pressed ? 0.7 : 1,
+              })}
+            >
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
+                {showPassword ? "隐藏" : "显示"}
+              </Text>
+            </Pressable>
+          </View>
         </View>
         {notice ? (
           <Text accessibilityRole="alert" accessibilityLiveRegion="polite"
-            style={text(metrics.font.small, { color: colors.danger, backgroundColor: colors.dangerSoft, borderRadius: 10, padding: metrics.space.md })}>
+            style={text(fonts.small, { color: colors.danger, backgroundColor: colors.dangerSoft, borderRadius: 10, padding: metrics.space.md })}>
             {notice}
           </Text>
         ) : null}

@@ -3,7 +3,7 @@ import type { AttachmentUploadState, DraftAttachment } from "../../attachments/t
 import { ComposerIconButton } from "./Composer.tsx";
 import { CloseIcon, FileIcon, GalleryIcon, RefreshIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export function AttachmentDock({ drafts, uploads, disabled, onRemove, onRetry }: {
   drafts: readonly DraftAttachment[];
@@ -13,6 +13,7 @@ export function AttachmentDock({ drafts, uploads, disabled, onRemove, onRetry }:
   onRetry?: ((draft: DraftAttachment) => void) | undefined;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   if (drafts.length === 0) return null;
   return <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false}
     contentContainerStyle={{ gap: metrics.space.sm }}>
@@ -27,8 +28,8 @@ export function AttachmentDock({ drafts, uploads, disabled, onRemove, onRetry }:
           style={{ width: 32, height: 32, borderRadius: 6, backgroundColor: colors.bgRow }} /> :
           <GalleryIcon color={colors.textSecondary} /> : <FileIcon color={colors.textSecondary} />}
         <View style={{ maxWidth: 136, minWidth: 60 }}>
-          <Text style={text(metrics.font.small, { color: colors.text })} numberOfLines={1}>{draft.name}</Text>
-          <Text style={text(metrics.font.tiny, { color: failed ? colors.danger : colors.textSecondary })}>{label}</Text>
+          <Text style={text(fonts.small, { color: colors.text })} numberOfLines={1}>{draft.name}</Text>
+          <Text style={text(fonts.tiny, { color: failed ? colors.danger : colors.textSecondary })}>{label}</Text>
         </View>
         {failed && onRetry && <ComposerIconButton label={`重试上传 ${draft.name}`} disabled={disabled ?? false} onPress={() => onRetry(draft)}>
           <RefreshIcon size={14} color={colors.textSecondary} />

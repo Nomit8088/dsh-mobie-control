@@ -5,7 +5,7 @@ import type { ControlModelOption, ModelSelection } from "@dsh-mobile/protocol";
 import { SearchIcon } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export interface SessionModelPickerProps {
   visible: boolean;
@@ -52,6 +52,7 @@ export function SessionModelPicker(props: SessionModelPickerProps) {
 function ModelSheet({ visible, onClose, bottomInset, models, current, loading = false, saving = false, error, unavailableReason,
   applyNote, applyLabel = "应用到当前会话", onRetry, onReset, onApply }: SessionModelPickerProps) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<ModelSelection>();
   const selection = draft ?? current;
@@ -64,7 +65,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
   const canApply = canEdit && !error && selectedModel !== undefined && different && (selectedEffort === undefined || efforts.includes(selectedEffort));
   const search = query.trim().toLowerCase();
   const results = models.filter((model) => `${model.label} ${model.provider} ${model.model}`.toLowerCase().includes(search));
-  const muted = text(metrics.font.small, { color: colors.textSecondary });
+  const muted = text(fonts.small, { color: colors.textSecondary });
   const updateDraft = (model: ControlModelOption, effort: string | undefined) => {
     setDraft({ provider: model.provider, model: model.model, ...(effort === undefined ? {} : { reasoningEffort: effort }) });
   };
@@ -82,7 +83,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
       {unavailableReason && <Text accessibilityLiveRegion="polite" style={muted}>{unavailableReason}</Text>}
       {onReset && <ActionButton label="使用电脑默认模型" onPress={onReset} disabled={saving} />}
       {error && <View style={{ gap: metrics.space.sm }}>
-        <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.danger })}>{error}</Text>
+        <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{error}</Text>
         {onRetry && <ActionButton label="重新读取模型设置" onPress={onRetry} disabled={loading || saving} />}
       </View>}
       {loading && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
@@ -95,7 +96,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
           <SearchIcon size={16} color={colors.textSecondary} />
           <TextInput accessibilityLabel="搜索模型" placeholder="搜索模型" placeholderTextColor={colors.textTertiary}
             autoCapitalize="none" autoCorrect={false} value={query} onChangeText={setQuery} editable={!saving}
-            style={text(metrics.font.body, { color: colors.text, minHeight: 44, flex: 1 })} />
+            style={text(fonts.body, { color: colors.text, minHeight: 44, flex: 1 })} />
         </View>
         {results.length === 0 ? <Text style={muted}>没有匹配的模型</Text> :
           <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: 224 }}>
@@ -115,7 +116,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
                   paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, borderRadius: metrics.radius.chip,
                   backgroundColor: isSelected || pressed ? colors.bgRow : "transparent" })}>
                 <View style={{ flex: 1, minWidth: 0, gap: metrics.space.xs }}>
-                  <Text style={text(metrics.font.body, { color: colors.text, weight: isSelected ? "600" : "500" })}>{model.label}</Text>
+                  <Text style={text(fonts.body, { color: colors.text, weight: isSelected ? "600" : "500" })}>{model.label}</Text>
                   <Text style={muted}>{model.provider}</Text>
                 </View>
                 {(isSelected || isCurrent) && <Text style={muted}>{isCurrent ? "当前" : "已选"}</Text>}
@@ -125,7 +126,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
       </>}
       {!loading && models.length === 0 && unavailableReason === undefined && !error && <Text style={muted}>这台电脑没有可选模型</Text>}
       {selectedModel && efforts.length > 0 && <View style={{ gap: metrics.space.sm }}>
-        <Text accessibilityRole="header" style={text(metrics.font.body, { color: colors.text, weight: "600" })}>思考强度</Text>
+        <Text accessibilityRole="header" style={text(fonts.body, { color: colors.text, weight: "600" })}>思考强度</Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
           {[undefined, ...efforts].map((effort) => {
             const checked = selectedEffort === effort;
@@ -134,7 +135,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
               style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", paddingVertical: metrics.space.sm, paddingHorizontal: metrics.space.md,
                 borderWidth: 1, borderRadius: metrics.radius.chip, borderColor: checked ? colors.borderStrong : colors.border,
                 backgroundColor: checked || pressed ? colors.bgPill : colors.bgPillIdle })}>
-              <Text style={text(metrics.font.small, { color: colors.text, weight: checked ? "600" : "400" })}>{modelEffortLabel(effort)}</Text>
+              <Text style={text(fonts.small, { color: colors.text, weight: checked ? "600" : "400" })}>{modelEffortLabel(effort)}</Text>
             </Pressable>;
           })}
         </View>

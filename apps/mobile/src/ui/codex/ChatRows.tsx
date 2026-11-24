@@ -1,5 +1,6 @@
 import { Pressable, Text, View } from "react-native";
 
+import { messageText } from "../../chat/message-quote.ts";
 import { messageDate, type TranscriptRow } from "../../chat/transcript.ts";
 import type { ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { SessionAvatar } from "../brand/SessionAvatar.tsx";
@@ -7,37 +8,64 @@ import { ChevronRightIcon, FileIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
 import { ToolCallGroup } from "./ToolCallViews.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 type Message = Extract<ChatItem, { kind: "assistant" | "user" }>;
 
 function MessageTime({ time }: { time: number }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const date = messageDate(time);
   if (!date) return null;
   const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  return <Text style={text(metrics.font.micro, { color: colors.textTertiary, paddingHorizontal: 4 })}>{clock}</Text>;
+  return <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: 4 })}>{clock}</Text>;
 }
 
-function UserBubble({ item }: { item: Extract<Message, { kind: "user" }> }) {
+function BubbleAction({ label, accessibilityLabel, onPress }: {
+  label: string;
+  accessibilityLabel: string;
+  onPress: () => void;
+}) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} hitSlop={6} onPress={onPress}
+    style={({ pressed }) => ({ minHeight: 32, justifyContent: "center", paddingHorizontal: metrics.space.xs, borderRadius: 6,
+      backgroundColor: pressed ? colors.bgRow : "transparent" })}>
+    <Text style={text(fonts.micro, { color: colors.textTertiary, weight: "500" })}>{label}</Text>
+  </Pressable>;
+}
+
+function UserBubble({ item, onCopyText, onQuoteMessage }: {
+  item: Extract<Message, { kind: "user" }>;
+  onCopyText?: ((value: string) => void) | undefined;
+  onQuoteMessage?: ((item: ChatItem) => void) | undefined;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const body = item.text.trim();
+  const canCopy = Boolean(body && onCopyText);
+  const canQuote = Boolean(onQuoteMessage && messageText(item) !== null);
   return <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: "86%", gap: metrics.space.xs }}>
-    {item.attachments?.map((attachment, index) => <Text key={index} selectable style={text(metrics.font.small, {
+    {item.attachments?.map((attachment, index) => <Text key={index} selectable style={text(fonts.small, {
       color: colors.textSecondary, backgroundColor: colors.bgRow, borderRadius: 8, padding: metrics.space.sm,
     })}>{attachment.name}</Text>)}
-    {(item.text.trim() || item.truncated) ? <View style={{ maxWidth: "100%", paddingHorizontal: metrics.space.lg,
+    {(body || item.truncated) ? <View style={{ maxWidth: "100%", paddingHorizontal: metrics.space.lg,
       paddingVertical: metrics.space.md, borderRadius: 22, borderBottomRightRadius: 6, backgroundColor: colors.accentSoft,
       borderWidth: 1, borderColor: colors.border, gap: metrics.space.xs }}>
-      {item.text.trim() ? <Text selectable style={text(metrics.font.body, {
-        color: colors.text, lineHeight: Math.round(metrics.font.body * 1.45),
+      {body ? <Text selectable style={text(fonts.body, {
+        color: colors.text, lineHeight: Math.round(fonts.body * 1.45),
       })}>{item.text}</Text> : null}
-      {item.truncated && <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+      {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
     </View> : null}
-    <MessageTime time={item.time} />
+    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
+      {canQuote && <BubbleAction label="引用" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.(item)} />}
+      {canCopy && <BubbleAction label="复制" accessibilityLabel="复制此消息" onPress={() => onCopyText?.(item.text)} />}
+      <MessageTime time={item.time} />
+    </View>
   </View>;
 }
 
-function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning }: {
+function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote }: {
   content: string;
   reasoning?: string | undefined;
   time?: number;
@@ -45,14 +73,19 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   streaming?: boolean;
   linksEnabled?: boolean;
   onOpenReasoning?: (reasoning: string) => void;
+  onCopyText?: ((value: string) => void) | undefined;
+  onQuote?: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const hasText = content.trim().length > 0;
   const hasReasoning = reasoning !== undefined && reasoning.trim().length > 0 && onOpenReasoning !== undefined;
+  const canCopy = !streaming && hasText && onCopyText !== undefined;
+  const canQuote = !streaming && hasText && onQuote !== undefined;
   return <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
       <SessionAvatar status="history" variant="reply" />
-      <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>DeepSeek Harness</Text>
+      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>DeepSeek Harness</Text>
     </View>
     <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.md, borderRadius: 18, borderBottomLeftRadius: 4,
       backgroundColor: colors.bg, borderWidth: 1, borderColor: streaming ? colors.borderStrong : colors.border, gap: metrics.space.sm }}>
@@ -60,39 +93,56 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
         onPress={() => onOpenReasoning(reasoning)} style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center",
           gap: metrics.space.sm, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs,
           backgroundColor: colors.bgElevated, borderRadius: 8, borderWidth: 1, borderColor: colors.border, opacity: pressed ? 0.7 : 1 })}>
-        <Text style={text(metrics.font.small, { color: colors.text })}>🧠</Text>
-        <Text style={text(metrics.font.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>深度思考中 · 点击查看</Text>
-        <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>▸</Text>
+        <Text style={text(fonts.small, { color: colors.text })}>🧠</Text>
+        <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>
+          {streaming && !hasText ? "深度思考中 · 点击查看" : "深度思考 · 点击查看"}
+        </Text>
+        <Text style={text(fonts.tiny, { color: colors.textTertiary })}>▸</Text>
       </Pressable>}
-      {hasText && <MarkdownBlock source={content} linksEnabled={linksEnabled} />}
-      {streaming && !hasText && !hasReasoning && <Text style={text(metrics.font.body, { color: colors.textSecondary })}>正在组织回答…</Text>}
-      {streaming && (hasText || !hasReasoning) && <Text importantForAccessibility="no" style={text(metrics.font.small, { color: colors.warn })}>▍</Text>}
-      {truncated && <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+      {hasText && <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} />}
+      {streaming && !hasText && !hasReasoning && <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>}
+      {streaming && (hasText || !hasReasoning) && <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>}
+      {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
     </View>
-    {time !== undefined && <MessageTime time={time} />}
+    {(time !== undefined || canCopy || canQuote) && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
+      {time !== undefined && <MessageTime time={time} />}
+      {canCopy && <BubbleAction label="复制" accessibilityLabel="复制助手回复" onPress={() => onCopyText(content)} />}
+      {canQuote && <BubbleAction label="引用" accessibilityLabel="引用助手回复" onPress={onQuote} />}
+    </View>}
   </View>;
 }
 
-export function ChatMessageRow({ item, linksEnabled = true }: { item: Message; linksEnabled?: boolean }) {
-  return item.kind === "user" ? <UserBubble item={item} />
-    : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled} />;
+export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage }: {
+  item: Message;
+  linksEnabled?: boolean;
+  onCopyText?: ((value: string) => void) | undefined;
+  onQuoteMessage?: ((item: ChatItem) => void) | undefined;
+}) {
+  return item.kind === "user"
+    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} />
+    : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled}
+        onCopyText={onCopyText}
+        onQuote={onQuoteMessage && messageText(item) !== null ? () => onQuoteMessage(item) : undefined} />;
 }
 
-export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable }: {
+export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onCopyText, onQuoteMessage }: {
   row: TranscriptRow;
   expandedTools: ReadonlySet<string>;
   onToggleTools: (items: readonly ChatToolItem[]) => void;
   onOpenTool: (item: ChatToolItem) => void;
   onOpenReasoning: (reasoning: string) => void;
   onOpenDeliverable?: (seq: number, index: number) => void;
+  onCopyText?: ((value: string) => void) | undefined;
+  onQuoteMessage?: ((item: ChatItem) => void) | undefined;
 }) {
   const colors = useCodexColors();
-  if (row.kind === "streaming") return <AssistantBubble content={row.text} reasoning={row.reasoningText} streaming onOpenReasoning={onOpenReasoning} />;
+  const fonts = useCodexFonts();
+  if (row.kind === "streaming") return <AssistantBubble content={row.text} reasoning={row.reasoningText} streaming onOpenReasoning={onOpenReasoning} onCopyText={onCopyText} />;
   if (row.kind === "date") {
     const line = { flex: 1, height: 1, backgroundColor: colors.hairline };
     return <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs }}>
       <View style={line} />
-      <Text accessibilityRole="header" style={text(metrics.font.tiny, { color: colors.textSecondary })}>{row.label}</Text>
+      <Text accessibilityRole="header" style={text(fonts.tiny, { color: colors.textSecondary })}>{row.label}</Text>
       <View style={line} />
     </View>;
   }
@@ -102,25 +152,27 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   if (row.kind === "tool-group") return tools(row.items);
 
   const { item } = row;
-  if (item.kind === "user" || item.kind === "assistant") return <ChatMessageRow item={item} />;
+  if (item.kind === "user" || item.kind === "assistant") {
+    return <ChatMessageRow item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} />;
+  }
   if (item.kind === "tool") return tools([item]);
-  const muted = text(metrics.font.small, { color: colors.textSecondary });
+  const muted = text(fonts.small, { color: colors.textSecondary });
   if (item.kind === "notice") {
     if (item.compaction !== undefined) {
       const count = item.compaction.recordCount;
       const label = count === undefined ? "上下文已压缩" : `上下文已压缩 · ${count} 条记录`;
       return <View style={{ alignSelf: "stretch", gap: metrics.space.xs, padding: metrics.space.md,
         borderRadius: metrics.radius.card, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
-        <Text style={text(metrics.font.tiny, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
-        <MarkdownBlock source={item.text} />
-        {item.truncated && <Text style={text(metrics.font.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+        <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
+        <MarkdownBlock source={item.text} onCopyCode={onCopyText} />
+        {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
       </View>;
     }
     return <Text style={muted}>{item.text}</Text>;
   }
   if (item.kind === "command") return <View style={{ alignSelf: "flex-start", maxWidth: "94%", padding: metrics.space.md,
     gap: metrics.space.xs, borderWidth: 1, borderRadius: metrics.radius.card, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
-    <Text style={text(metrics.font.small, { color: item.status === "error" ? colors.danger : colors.text, weight: "500" })}>
+    <Text style={text(fonts.small, { color: item.status === "error" ? colors.danger : colors.text, weight: "500" })}>
       {`/${item.name} · ${item.status === "running" ? "执行中" : item.status === "success" ? "已执行" : "执行失败"}`}
     </Text>
     {item.text && <Text selectable style={muted}>{item.text}</Text>}
@@ -135,7 +187,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
         paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, borderWidth: 1, borderRadius: metrics.radius.card,
         borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgElevated })}>
       <FileIcon color={colors.textSecondary} />
-      <Text numberOfLines={2} style={text(metrics.font.small, { flex: 1, color: colors.text, weight: "500" })}>{file.name}</Text>
+      <Text numberOfLines={2} style={text(fonts.small, { flex: 1, color: colors.text, weight: "500" })}>{file.name}</Text>
       {onOpenDeliverable && <ChevronRightIcon color={colors.textSecondary} />}
     </Pressable>)}
   </View>;

@@ -1,20 +1,14 @@
 import { Children, isValidElement, type ComponentRef, type ReactNode, type Ref } from "react";
-import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View, useWindowDimensions, type ScrollViewProps } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ScrollViewProps } from "react-native";
 
-import { FONT_SCALE_FACTORS } from "../../theme/neumorphism.ts";
-import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { ToastHost } from "../components/ToastHost.tsx";
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from "./icons.tsx";
 import { Card, text } from "./Primitives.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "./tokens.ts";
 
 const PAGE_INSET = metrics.space.lg;
 const ROW_INSET = metrics.space.md;
-const TOP_INSET = StatusBar.currentHeight ?? 24;
-
-function useManagementFontScale() {
-  return FONT_SCALE_FACTORS[useTheme().settings.fontScale];
-}
 
 export function ManagementPage({ title, onBack, trailing, children, scrollRef, scrollProps }: {
   title: string;
@@ -25,30 +19,31 @@ export function ManagementPage({ title, onBack, trailing, children, scrollRef, s
   scrollProps?: Omit<ScrollViewProps, "children" | "style" | "contentContainerStyle">;
 }) {
   const colors = useCodexColors();
-  const fontScale = useManagementFontScale();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: TOP_INSET }}>
+    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
       <View style={{ minHeight: 55, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: metrics.space.sm,
         paddingVertical: 3, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline }}>
         <ManagementIconButton label="返回" onPress={onBack}><ChevronLeftIcon size={18} color={colors.text} /></ManagementIconButton>
-        <Text accessibilityRole="header" style={text(metrics.font.header * fontScale, { color: colors.text, weight: "600", flex: 1 })}>{title}</Text>
+        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600", flex: 1 })}>{title}</Text>
         {trailing}
       </View>
       <ScrollView ref={scrollRef} keyboardShouldPersistTaps="handled" {...scrollProps} style={{ flex: 1 }}
-        contentContainerStyle={{ padding: PAGE_INSET, paddingBottom: metrics.space.xxl, gap: metrics.space.lg }}>
+        contentContainerStyle={{ padding: PAGE_INSET, paddingBottom: metrics.space.xxl + insets.bottom, gap: metrics.space.lg }}>
         {children}
       </ScrollView>
-      <ToastHost />
+      <ToastHost bottomOffset={insets.bottom + 72} />
     </View>
   );
 }
 
 export function ManagementGroup({ title, hint, children }: { title?: string; hint?: string; children: ReactNode }) {
   const colors = useCodexColors();
-  const fontScale = useManagementFontScale();
+  const fonts = useCodexFonts();
   return (
     <View style={{ gap: metrics.space.sm }}>
-      {title ? <Text accessibilityRole="header" style={text(metrics.font.tiny * fontScale, { color: colors.textSecondary, weight: "600", marginHorizontal: metrics.space.xs })}>{title}</Text> : null}
+      {title ? <Text accessibilityRole="header" style={text(fonts.tiny, { color: colors.textSecondary, weight: "600", marginHorizontal: metrics.space.xs })}>{title}</Text> : null}
       <Card style={{ padding: 0, gap: 0, overflow: "hidden" }}>
         {Children.toArray(children).map((child, index) => (
           <View key={isValidElement(child) ? child.key : index}
@@ -57,7 +52,7 @@ export function ManagementGroup({ title, hint, children }: { title?: string; hin
           </View>
         ))}
       </Card>
-      {hint ? <Text style={text(metrics.font.tiny * fontScale, { color: colors.textSecondary, marginHorizontal: metrics.space.xs })}>{hint}</Text> : null}
+      {hint ? <Text style={text(fonts.tiny, { color: colors.textSecondary, marginHorizontal: metrics.space.xs })}>{hint}</Text> : null}
     </View>
   );
 }
@@ -75,18 +70,19 @@ export function ManagementRow({ label, subtitle, leading, value, onPress, disabl
   accessibilityLabel?: string;
 }) {
   const colors = useCodexColors();
-  const fontScale = useManagementFontScale();
+  const fonts = useCodexFonts();
+  const fontScale = useCodexFontScale();
   const window = useWindowDimensions();
   const stackValue = (window.width - 2 * (PAGE_INSET + ROW_INSET)) / (window.fontScale * fontScale) < 250;
   const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
   const renderedValue = typeof value === "string" || typeof value === "number" ? (
-    <Text style={text(metrics.font.small * fontScale, { color: colors.textSecondary, textAlign: stackValue ? "left" : "right" })}>{value}</Text>
+    <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: stackValue ? "left" : "right" })}>{value}</Text>
   ) : value;
   const content = <>
     {leading != null ? <View style={{ flexShrink: 0 }} importantForAccessibility="no-hide-descendants">{leading}</View> : null}
     <View style={{ flex: 1, gap: 2 }}>
-      <Text style={text(metrics.font.body * fontScale, { color: tone === "danger" ? colors.danger : colors.text, weight: "600" })}>{label}</Text>
-      {subtitle ? <Text style={text(metrics.font.small * fontScale, { color: colors.textSecondary })}>{subtitle}</Text> : null}
+      <Text style={text(fonts.body, { color: tone === "danger" ? colors.danger : colors.text, weight: "600" })}>{label}</Text>
+      {subtitle ? <Text style={text(fonts.small, { color: colors.textSecondary })}>{subtitle}</Text> : null}
       {stackValue && renderedValue != null ? <View style={{ alignItems: "flex-start" }}>{renderedValue}</View> : null}
     </View>
     {!stackValue && renderedValue != null ? <View style={{ maxWidth: "53%", flexShrink: 1, alignItems: "flex-end" }}>{renderedValue}</View> : null}
@@ -104,13 +100,13 @@ export function ManagementRow({ label, subtitle, leading, value, onPress, disabl
 
 export function ManagementHero({ title, subtitle, leading }: { title: string; subtitle?: string; leading: ReactNode }) {
   const colors = useCodexColors();
-  const fontScale = useManagementFontScale();
+  const fonts = useCodexFonts();
   return (
     <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.md }}>
       <View style={{ flexShrink: 0 }} importantForAccessibility="no-hide-descendants">{leading}</View>
       <View style={{ flex: 1, gap: 3 }}>
-        <Text style={text(metrics.font.header * fontScale, { color: colors.text, weight: "600" })}>{title}</Text>
-        {subtitle ? <Text style={text(metrics.font.small * fontScale, { color: colors.textSecondary })}>{subtitle}</Text> : null}
+        <Text style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
+        {subtitle ? <Text style={text(fonts.small, { color: colors.textSecondary })}>{subtitle}</Text> : null}
       </View>
     </Card>
   );

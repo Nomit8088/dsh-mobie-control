@@ -1,12 +1,15 @@
-import { Text, View } from "react-native";
+import { useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
 
-import { ActionButton, text } from "./Primitives.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { ActionButton, Badge, text } from "./Primitives.tsx";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function ApprovalRequestCard({ toolName, displayReason, commandText, answerable, busy = false, confirming, onConfirmChange, onRespond }: {
+export function ApprovalRequestCard({ toolName, displayReason, reason, commandText, diffText, answerable, busy = false, confirming, onConfirmChange, onRespond }: {
   toolName: string;
   displayReason?: string | undefined;
+  reason?: string | undefined;
   commandText?: string | undefined;
+  diffText?: string | undefined;
   answerable: boolean;
   busy?: boolean;
   confirming: boolean;
@@ -14,20 +17,68 @@ export function ApprovalRequestCard({ toolName, displayReason, commandText, answ
   onRespond: (value: "allowed-once" | "rejected") => void;
 }) {
   const colors = useCodexColors();
-  const muted = text(metrics.font.small, { color: colors.textSecondary });
+  const fonts = useCodexFonts();
+  const [expanded, setExpanded] = useState(false);
+  const muted = text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.45) });
+  const command = commandText?.trim();
+  const diff = diffText?.trim();
+  const extraReason = reason?.trim() && reason.trim() !== displayReason?.trim() ? reason.trim() : undefined;
+  const combined = [command, diff].filter(Boolean).join("\n");
+  const collapsible = Boolean(command && diff) || combined.length > 160 || combined.split("\n").length > 4;
+  const monoBox = {
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.bgRow,
+    padding: metrics.space.md,
+    gap: metrics.space.xs,
+  } as const;
+  const monoText = text(fonts.tiny, { color: colors.text, mono: true, lineHeight: Math.round(fonts.tiny * 1.45) });
+
   return <View style={{ backgroundColor: colors.bgElevated, borderRadius: metrics.radius.card, borderWidth: 1,
-    borderColor: colors.border, padding: metrics.space.md, gap: metrics.space.sm }}>
-    <Text style={text(metrics.font.body, { weight: "600", color: colors.text })}>{`待审批 · ${toolName}`}</Text>
-    {answerable && <>
-      {displayReason && <Text style={muted}>{displayReason}</Text>}
-      {commandText && <Text selectable style={muted}>{commandText}</Text>}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-        {confirming ? <>
-          <ActionButton label="确认允许一次" variant="primary" disabled={busy} onPress={() => onRespond("allowed-once")} />
-          <ActionButton label="取消" onPress={() => onConfirmChange(false)} />
-        </> : <ActionButton label="允许一次" disabled={busy} onPress={() => onConfirmChange(true)} />}
-        <ActionButton label="拒绝" disabled={busy} onPress={() => onRespond("rejected")} />
-      </View>
-    </>}
+    borderColor: colors.borderStrong, padding: metrics.space.md, gap: metrics.space.sm }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+      <Badge label="待审批" tone="warn" />
+      <Text numberOfLines={2} style={text(fonts.body, { weight: "600", color: colors.text, flex: 1 })}>{toolName}</Text>
+    </View>
+    {displayReason?.trim() ? <Text style={muted}>{displayReason.trim()}</Text> : null}
+    {extraReason ? <Text style={text(fonts.tiny, { color: colors.textTertiary, lineHeight: Math.round(fonts.tiny * 1.45) })}>{extraReason}</Text> : null}
+    {(command || diff) && <View style={{ gap: metrics.space.xs }}>
+      {collapsible && <Pressable accessibilityRole="button" accessibilityLabel={expanded ? "收起详情" : "展开完整内容"}
+        onPress={() => setExpanded((value) => !value)}
+        style={({ pressed }) => ({ minHeight: 34, alignSelf: "flex-start", justifyContent: "center", opacity: pressed ? 0.7 : 1 })}>
+        <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
+          {expanded ? "收起命令 / 差异 ▾" : "展开命令 / 差异 ▸"}
+        </Text>
+      </Pressable>}
+      {!collapsible || !expanded ? <View style={monoBox}>
+        {command ? <>
+          {diff ? <Text style={text(fonts.micro, { color: colors.textTertiary, weight: "600" })}>命令</Text> : null}
+          <Text selectable numberOfLines={collapsible ? 4 : undefined} style={monoText}>{command}</Text>
+        </> : null}
+        {diff ? <>
+          {command ? <Text style={text(fonts.micro, { color: colors.textTertiary, weight: "600" })}>变更差异</Text> : null}
+          <Text selectable numberOfLines={collapsible ? 4 : undefined} style={monoText}>{diff}</Text>
+        </> : null}
+      </View> : <ScrollView nestedScrollEnabled style={[monoBox, { maxHeight: 220 }]}>
+        <View style={{ gap: metrics.space.sm }}>
+          {command ? <View style={{ gap: metrics.space.xs }}>
+            {diff ? <Text style={text(fonts.micro, { color: colors.textTertiary, weight: "600" })}>命令</Text> : null}
+            <Text selectable style={monoText}>{command}</Text>
+          </View> : null}
+          {diff ? <View style={{ gap: metrics.space.xs }}>
+            {command ? <Text style={text(fonts.micro, { color: colors.textTertiary, weight: "600" })}>变更差异</Text> : null}
+            <Text selectable style={monoText}>{diff}</Text>
+          </View> : null}
+        </View>
+      </ScrollView>}
+    </View>}
+    {answerable ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, paddingTop: metrics.space.xs }}>
+      {confirming ? <>
+        <ActionButton label="确认允许一次" variant="primary" disabled={busy} onPress={() => onRespond("allowed-once")} />
+        <ActionButton label="取消" disabled={busy} onPress={() => onConfirmChange(false)} />
+      </> : <ActionButton label="允许一次" disabled={busy} onPress={() => onConfirmChange(true)} />}
+      <ActionButton label="拒绝" variant="danger" disabled={busy} onPress={() => onRespond("rejected")} />
+    </View> : <Text style={text(fonts.tiny, { color: colors.textSecondary })}>当前仅可查看，请在电脑端或由会话所有者处理。</Text>}
   </View>;
 }

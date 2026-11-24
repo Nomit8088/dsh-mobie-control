@@ -19,12 +19,15 @@ const hooks = registerHooks({
     }).outputText };
     if (url === jsx) return { format: "module", shortCircuit: true, source: 'export const jsx=(type,props)=>({type,props:props??{}});export const jsxs=jsx;export const Fragment="Fragment";' };
     if (url === stub) return { format: "module", shortCircuit: true, source: `
+      import {metrics} from ${JSON.stringify(new URL("../src/ui/codex/palette.ts", import.meta.url).href)};
+      export {metrics};
       const runtime=()=>globalThis.${key};
       export const useRef=value=>runtime().useRef(value),useState=value=>runtime().useState(value),useEffect=(effect,deps)=>runtime().useEffect(effect,deps);
       export const useCodexColors=()=>runtime().colors;
+      export const useCodexFonts=()=>metrics.font;
+      export const useCodexFontScale=()=>1;
       export const Text="Text",View="View",ActionButton="ActionButton",Card="Card";
       export const text=(font,options)=>({font,...options});
-      export {metrics} from ${JSON.stringify(new URL("../src/ui/codex/palette.ts", import.meta.url).href)};
     ` };
     return next(url, context);
   },

@@ -8,7 +8,7 @@ import { buildViewerDocument, parseViewerMessage, viewerNeedsResourceDiscovery, 
 import type { ViewerMode } from "../../preview/viewer/model.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { text } from "./Primitives.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 interface PreviewFile {
   mode: ViewerMode | "download";
@@ -31,6 +31,7 @@ export function DeliverablePreview({ file, loadResources }: {
   loadResources?: ((paths: string[]) => Promise<Record<string, ViewerResource>>) | undefined;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const { tokens } = useTheme();
   const { height } = useWindowDimensions();
   const allowResources = loadResources !== undefined && (file.mode === "markdown" || file.mode === "html");
@@ -65,10 +66,10 @@ export function DeliverablePreview({ file, loadResources }: {
     setViewer(current => current === viewer ? { ...current, resources: loaded, interactive: keepInteractive } : current);
   }
   return <View style={{ height: Math.min(480, height * 0.64), gap: metrics.space.xs }}>
-    {Boolean(file.missingFonts?.length) && <Text style={text(metrics.font.small, { color: colors.warn })}>
+    {Boolean(file.missingFonts?.length) && <Text style={text(fonts.small, { color: colors.warn })}>
       缺少字体，排版可能不同 · {file.missingFonts?.join("、")}
     </Text>}
-    {document.error ? <Text style={text(metrics.font.small, { color: colors.warn })}>{document.error}</Text> : <WebView
+    {document.error ? <Text style={text(fonts.small, { color: colors.warn })}>{document.error}</Text> : <WebView
       key={nonce} source={{ html: document.html, baseUrl: "https://preview.invalid/" }} style={{ flex: 1, backgroundColor: colors.bg }}
       originWhitelist={["*"]} javaScriptEnabled domStorageEnabled={false} allowFileAccess={false}
       allowFileAccessFromFileURLs={false} allowUniversalAccessFromFileURLs={false} sharedCookiesEnabled={false}

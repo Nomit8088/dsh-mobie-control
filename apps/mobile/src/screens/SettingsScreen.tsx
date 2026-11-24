@@ -7,13 +7,13 @@ import { useNotificationSettings } from "../native/notification-settings.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { emptyPlatformBackground, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import { noComputersSubscription } from "../store/platform-computers.ts";
-import { FONT_SCALE_FACTORS, type FontScaleName, type ThemeMode } from "../theme/neumorphism.ts";
+import { type FontScaleName, type ThemeMode } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
 import { InfoIcon, LaptopIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { text } from "../ui/codex/Primitives.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "../ui/codex/tokens.ts";
 import { NeuSwitch } from "../ui/neu/controls.tsx";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_BUILD_LABEL, APP_VERSION_FALLBACK } from "../version.ts";
@@ -188,9 +188,9 @@ export function SettingsAppearanceScreen() {
       </ManagementGroup>
       <ManagementGroup title="显示">
         <AppearanceChoices<FontScaleName> label="字号大小" options={FONT_OPTIONS} value={settings.fontScale} onChange={setFontScale} />
-        <ManagementRow label="简化渲染" subtitle="减少阴影与图层效果" value={(
+        <ManagementRow label="减少动画" subtitle="关闭头像呼吸与进度动画" value={(
           <NeuSwitch value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows}
-            accessibilityLabel="简化渲染" accessibilityHint="减少阴影与图层效果" />
+            accessibilityLabel="减少动画" accessibilityHint="关闭头像呼吸与进度动画" />
         )} />
       </ManagementGroup>
     </ManagementPage>
@@ -204,13 +204,13 @@ function AppearanceChoices<T extends string>({ label, options, value, onChange }
   onChange: (value: T) => void;
 }) {
   const colors = useCodexColors();
-  const { settings } = useTheme();
-  const scale = FONT_SCALE_FACTORS[settings.fontScale];
+  const fonts = useCodexFonts();
+  const scale = useCodexFontScale();
   const window = useWindowDimensions();
   const vertical = (window.width - 2 * (metrics.space.lg + metrics.space.md)) / (scale * window.fontScale) < 215;
   return (
     <View style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
-      <Text style={text(metrics.font.body * scale, { weight: "600", color: colors.text })}>{label}</Text>
+      <Text style={text(fonts.body, { weight: "600", color: colors.text })}>{label}</Text>
       <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: vertical ? "column" : "row",
         padding: 3, gap: 3, borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.bgRow }}>
         {options.map((option) => {
@@ -220,7 +220,7 @@ function AppearanceChoices<T extends string>({ label, options, value, onChange }
               onPress={() => onChange(option.value)} style={({ pressed }) => ({ flex: vertical ? undefined : 1, minHeight: 44,
                 borderRadius: 9, alignItems: "center", justifyContent: "center", padding: 4,
                 backgroundColor: selected ? colors.bg : pressed ? colors.bgPill : "transparent" })}>
-              <Text style={text(metrics.font.body * scale, { color: selected ? colors.text : colors.textSecondary,
+              <Text style={text(fonts.body, { color: selected ? colors.text : colors.textSecondary,
                 textAlign: "center", weight: selected ? "600" : "400" })}>{option.label}</Text>
             </Pressable>
           );

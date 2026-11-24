@@ -6,14 +6,12 @@ import type { PlatformOverlay, PlatformOverlayState } from "../agent/platform-ov
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { FONT_SCALE_FACTORS } from "../theme/neumorphism.ts";
-import { useTheme } from "../theme/ThemeProvider.tsx";
 import { DotIcon, InfoIcon, PermissionReadOnlyIcon, PowerIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
 import { PlatformSignOutSheet, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { deviceActions, diagnosticLines, emptyList, failureLabel, refreshedList, sourceLabel } from "../ui/codex/platform-account-view.ts";
 import { text } from "../ui/codex/Primitives.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 
 interface PlatformAccountScreenProps {
@@ -44,7 +42,7 @@ export function PlatformAccountScreen(props: PlatformAccountScreenProps) {
 
 function AccountScreen({ client, overlay, clipboard, onBack, session }: PlatformAccountScreenProps & { session: PlatformSessionRecord }) {
   const colors = useCodexColors();
-  const fontScale = FONT_SCALE_FACTORS[useTheme().settings.fontScale];
+  const fonts = useCodexFonts();
   const showToast = useAppStore(state => state.showToast);
   const profile = useSyncExternalStore(client.subscribeAccountProfile, client.getAccountProfile);
   const phase = useOverlayState(overlay);
@@ -94,7 +92,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   const networkColor = network.tone ? colors[network.tone] : colors.textSecondary;
   const networkValue = <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
     <DotIcon size={7} color={networkColor} />
-    <Text accessibilityLiveRegion="polite" style={text(metrics.font.small * fontScale, { color: networkColor, flexShrink: 1 })}>{network.label}</Text>
+    <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: networkColor, flexShrink: 1 })}>{network.label}</Text>
   </View>;
   const centerUrl = client.getAccountCenterUrl();
   const accountIdLabel = `${accountId.slice(0, 8)}…${accountId.slice(-4)}`;
@@ -103,7 +101,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
     await clipboard.copy(content, Date.now() + 3000);
     if (!signal.aborted && currentLogin()) showToast(confirmation, "success");
   });
-  const feedback = notice ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.small * fontScale, { color: colors.textSecondary })}>{notice}</Text> : null;
+  const feedback = notice ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>{notice}</Text> : null;
 
   if (diagnostics) {
     const entries = diagnosticLines(timeline);
@@ -115,7 +113,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         <ManagementRow label="托管网络" value={networkValue} />
       </ManagementGroup>
       <ManagementGroup title="最近平台请求">
-        <Text selectable style={text(metrics.font.small * fontScale, { color: colors.textSecondary, padding: metrics.space.md })}>
+        <Text selectable style={text(fonts.small, { color: colors.textSecondary, padding: metrics.space.md })}>
           {entries.join("\n") || "暂无平台请求记录"}
         </Text>
         <ManagementRow label="复制诊断摘要" disabled={busy || !clipboard || entries.length === 0}
@@ -128,7 +126,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   return <ManagementPage key="account" title="账号管理" onBack={onBack}>
     <ManagementHero title={client.getAccountDisplayName()} subtitle={profile ? `@${profile.username} · Cetus 平台` : "Cetus 平台"}
       leading={<ManagementTile size={52}>{profile
-        ? <Text style={text(metrics.font.header, { color: colors.text, weight: "600" })}>{Array.from(profile.displayName)[0]}</Text>
+        ? <Text style={text(fonts.header, { color: colors.text, weight: "600" })}>{Array.from(profile.displayName)[0]}</Text>
         : <Image source={whaleMark} accessible={false} resizeMode="contain" style={{ width: 34, height: 34 }} />}
       </ManagementTile>} />
     <ManagementGroup title="账号资料">

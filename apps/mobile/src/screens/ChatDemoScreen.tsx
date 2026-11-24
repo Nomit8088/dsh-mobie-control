@@ -1,6 +1,6 @@
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useMemo, useState } from "react";
-import { BackHandler, FlatList, Keyboard, StatusBar as NativeStatusBar, Text, View } from "react-native";
+import { BackHandler, FlatList, Keyboard, Text, View } from "react-native";
 
 import { buildChatRows } from "../chat/index.ts";
 import { createChatDemo, DEMO_APPROVAL_TOOL, DEMO_FILE_MARKDOWN, DEMO_FILE_NAME, DEMO_PROMPT } from "../chat/demo.ts";
@@ -16,10 +16,10 @@ import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
-const BOTTOM_INSET = 12;
 const REPLAY_DELAYS = { thinking: 1000, requesting: 1000, reporting: 550 };
 
 type DemoSheet = { kind: "reasoning"; source: string } | { kind: "tool"; item: ChatToolItem } | { kind: "preview" };
@@ -34,6 +34,8 @@ export function ChatDemoScreen({ onBack }: { onBack: () => void }) {
 
 function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: () => void }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
   const { resolvedScheme } = useTheme();
   const [demo] = useState(createChatDemo);
   const [{ chat, phase }, setSnapshot] = useState(demo.getSnapshot);
@@ -89,7 +91,7 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
   }
 
   const waiting = phase !== "idle";
-  return <View style={{ flex: 1, paddingTop: NativeStatusBar.currentHeight ?? 24, backgroundColor: colors.bg }}>
+  return <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
     <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
       gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
@@ -97,8 +99,8 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
         <ChevronLeftIcon size={18} color={colors.text} />
       </ComposerIconButton>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text accessibilityRole="header" style={text(metrics.font.header, { color: colors.text, weight: "600" })}>离线演示</Text>
-        <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>使用内置样例，所有操作仅在本机模拟</Text>
+        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>离线演示</Text>
+        <Text style={text(fonts.tiny, { color: colors.textSecondary })}>使用内置样例，所有操作仅在本机模拟</Text>
       </View>
       <ComposerIconButton label="重新演示" onPress={onRestart}>
         <RefreshIcon color={colors.textSecondary} />
@@ -126,9 +128,9 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
           }} />} />
       <CodexComposer value={draft} onChange={setDraft} onSend={send} inputLabel="演示消息" sendLabel="发送演示消息"
         voiceLabel="" voiceBusy={false} voiceDisabled={true} placeholder={phase === "approval" ? "等待演示审批…" : "输入演示消息…"}
-        disabled={waiting} canSend={draft.trim().length > 0} sending={false} bottomInset={BOTTOM_INSET} />
+        disabled={waiting} canSend={draft.trim().length > 0} sending={false} bottomInset={insets.bottom} />
     </KeyboardViewport>
-    {sheet !== null && <CodexSheet visible onClose={() => setSheet(null)} bottomInset={BOTTOM_INSET} scroll={sheet.kind !== "preview"}
+    {sheet !== null && <CodexSheet visible onClose={() => setSheet(null)} bottomInset={insets.bottom} scroll={sheet.kind !== "preview"}
       title={sheet.kind === "reasoning" ? "思考过程" : sheet.kind === "tool" ? "工具详情" : DEMO_FILE_NAME}>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
         {sheet.kind === "reasoning" && <MarkdownBlock source={chat.streaming?.reasoningText ?? sheet.source} />}

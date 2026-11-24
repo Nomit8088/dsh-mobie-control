@@ -2,13 +2,14 @@ import { Text, View } from "react-native";
 
 import type { SessionMetrics } from "../../contracts/chat.ts";
 import { text } from "./Primitives.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const counts = new Intl.NumberFormat("zh-CN");
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
 export function SessionStatistics({ value }: { value: SessionMetrics }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const { turns, steps, tokensPerSecond, inputTokens, outputTokens, cacheHitPercent, contextTokens, contextLimit } = value;
   const execution = [
     turns !== undefined && `${counts.format(turns)} 轮`,
@@ -24,12 +25,16 @@ export function SessionStatistics({ value }: { value: SessionMetrics }) {
     ? Math.min(100, Math.round(contextTokens / contextLimit * 100)) : undefined;
   if (!execution && !usage && occupancy === undefined) return null;
 
-  const label = text(metrics.font.tiny, { color: colors.textSecondary });
-  const amount = text(metrics.font.small, { color: colors.text, weight: "500", textAlign: "right", flexShrink: 1 });
+  const occupancyColor = occupancy === undefined ? colors.textSecondary
+    : occupancy >= 90 ? colors.danger
+    : occupancy >= 75 ? colors.warn
+    : colors.textSecondary;
+  const label = text(fonts.tiny, { color: colors.textSecondary });
+  const amount = text(fonts.small, { color: colors.text, weight: "500", textAlign: "right", flexShrink: 1 });
   const rowStyle = { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: metrics.space.sm } as const;
   return <View style={{ padding: metrics.space.md, gap: metrics.space.sm, backgroundColor: colors.bgElevated,
     borderColor: colors.border, borderWidth: 1, borderRadius: metrics.radius.card }}>
-    <Text accessibilityRole="header" style={text(metrics.font.small, { color: colors.text, weight: "600" })}>运行统计</Text>
+    <Text accessibilityRole="header" style={text(fonts.small, { color: colors.text, weight: "600" })}>运行统计</Text>
     {execution ? <View style={rowStyle}>
       <Text style={label}>执行记录</Text>
       <Text style={amount}>{execution}</Text>
@@ -43,9 +48,9 @@ export function SessionStatistics({ value }: { value: SessionMetrics }) {
       <Text style={label}>上下文占用</Text>
       <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
         <View style={{ width: 56, height: 4, borderRadius: 2, backgroundColor: colors.borderStrong, overflow: "hidden" }}>
-          <View style={{ width: `${occupancy}%`, height: "100%", backgroundColor: colors.textSecondary }} />
+          <View style={{ width: `${occupancy}%`, height: "100%", backgroundColor: occupancyColor }} />
         </View>
-        <Text style={amount}>{occupancy}%</Text>
+        <Text style={text(fonts.small, { color: occupancyColor === colors.textSecondary ? colors.text : occupancyColor, weight: "500", textAlign: "right", flexShrink: 1 })}>{occupancy}%</Text>
       </View>
     </View>}
   </View>;

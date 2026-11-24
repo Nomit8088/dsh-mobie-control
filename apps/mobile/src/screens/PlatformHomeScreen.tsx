@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Pressable, ScrollView, StatusBar, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
@@ -15,9 +15,11 @@ import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, SectionHeader, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
-import { DotIcon, GearIcon, LaptopIcon, MailIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon } from "../ui/codex/icons.tsx";
+import { DotIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 interface HomeStateProps {
   visible: boolean;
@@ -73,7 +75,10 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   directory: PlatformComputers | undefined;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
   const navigate = useAppStore(state => state.navigate);
+  const showToast = useAppStore(state => state.showToast);
   const phase = useOverlayState(overlay);
   const connectedScope = useSyncExternalStore(business?.subscribe ?? noSubscription, () => business?.getSnapshot().active ?? null);
   const active = connectedScope?.accountId === accountId ? connectedScope : null;
@@ -358,14 +363,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       </View>}
     </>;
   }
-  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: StatusBar.currentHeight ?? 24 }}>
+  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
     {live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} computerTitle={selectedComputer?.title} renderHeader={header}
       initialSessionFallback={cachedSessions} preferredWorkspaceId={cachedWorkspace?.hostId === active.hostId ? cachedWorkspace.id : null}
-      onWorkspaceChange={id => setCachedWorkspace({ hostId: active.hostId, id })} onNewSession={onNewSession} /> : <>
+      onWorkspaceChange={id => setCachedWorkspace({ hostId: active.hostId, id })} onNewSession={onNewSession} onToast={showToast} /> : <>
       {header()}
       {cachedSessions ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
         <LaptopIcon size={28} color={colors.textSecondary} />
-        <Text accessibilityRole="header" style={text(metrics.font.header, { color: colors.text, weight: "600" })}>
+        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>
           {selectedComputer ? selectedComputer.title : instances.rows === null && !instances.failure ? "正在查询电脑…"
             : computers.size ? "选择一台电脑" : instances.failure ? "暂时无法查询电脑" : "暂无可用电脑"}
         </Text>
@@ -374,7 +379,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={refreshComputers} disabled={listing} />}
       </View>}
     </>}
-    <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={12} onClose={closeComputerPicker}>
+    <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={insets.bottom} onClose={closeComputerPicker}>
       {business && ready && !instances.failure && Boolean(available?.length) &&
         <ActionButton label={overviewBusy ? "正在读取任务概览…" : overviewRequest ? "刷新任务概览" : "查看各电脑任务"}
           style={{ marginHorizontal: metrics.space.xl }} disabled={overviewBusy || connectingId !== null}
@@ -412,13 +417,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       brand={<Image source={whaleMark} style={{ width: 34, height: 34 }} resizeMode="contain" />}>
       <View style={[styles.accountEntry, { backgroundColor: colors.bgRow, borderColor: colors.border }]}>
         <SheetRow title={displayName} note="账号管理" accessibilityLabel={`${displayName}，账号管理`}
-          icon={<Text style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{[...displayName][0]}</Text>}
+          icon={<Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{[...displayName][0]}</Text>}
           onPress={() => { setDrawer(false); navigate({ name: "platform_account" }); }} />
       </View>
-      <SheetRow title="本机助手" icon={<MailIcon />} onPress={() => { setDrawer(false); navigate({ name: "local_assistant" }); }} />
+      <SheetRow title="本机助手" icon={<SparkIcon />} onPress={() => { setDrawer(false); navigate({ name: "local_assistant" }); }} />
       <SheetRow title="电脑管理" icon={<ComputerIcon />} onPress={() => { setDrawer(false); navigate({ name: "computers" }); }} />
       <SheetRow title="设置" icon={<GearIcon />} onPress={() => { setDrawer(false); navigate({ name: "settings" }); }} />
     </Drawer>
+    <ToastHost bottomOffset={insets.bottom + 24} />
   </View>;
 }
 
@@ -430,6 +436,8 @@ function CachedSessions({ host, visible, workspaceId, onSelectWorkspace, onOpen 
   onOpen: (sessionId: string) => void;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
   const [picker, setPicker] = useState(false);
   const workspace = host.workspaces?.find(row => row.workspaceId === workspaceId);
   const allRows = host.sessionList === null ? host.sessions : [
@@ -440,11 +448,11 @@ function CachedSessions({ host, visible, workspaceId, onSelectWorkspace, onOpen 
   const select = (id: string | null) => { onSelectWorkspace(id); setPicker(false); };
   return <>
     {Boolean(host.workspaces?.length) && <ListRow onPress={() => setPicker(true)} accessibilityLabel={`选择工作区，${workspace?.title || "全部工作区"}`}>
-      <Text style={text(metrics.font.body, { color: colors.text, weight: "600", flex: 1 })}>{workspace?.title || "全部工作区"}</Text>
+      <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{workspace?.title || "全部工作区"}</Text>
       <Hint>{host.workspaces?.length} 个工作区</Hint>
     </ListRow>}
     <FlatList data={rows} keyExtractor={session => session.sessionId} style={{ flex: 1 }}
-      contentContainerStyle={{ paddingBottom: metrics.space.xxl }}
+      contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
       ListHeaderComponent={<SectionHeader title={host.sessionList === null ? "最近打开的会话 · 本机缓存" : "会话 · 本机缓存"} />}
       ListEmptyComponent={<Hint style={styles.pickerHint}>这个工作区没有已缓存的会话</Hint>}
       ListFooterComponent={host.listPartial ? <Hint style={styles.pickerHint}>当前显示部分会话，连接后可查看完整列表。</Hint> : undefined}
@@ -456,12 +464,12 @@ function CachedSessions({ host, visible, workspaceId, onSelectWorkspace, onOpen 
         return <ListRow onPress={() => onOpen(session.sessionId)} accessibilityLabel={[title, context].filter(Boolean).join("，")} style={styles.cachedRow}>
           <DotIcon size={7} color={colors.textTertiary} />
           <View style={{ flex: 1, gap: metrics.space.xs }}>
-            <Text numberOfLines={2} style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{title}</Text>
+            <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{title}</Text>
             {context ? <Hint>{context}</Hint> : null}
           </View>
         </ListRow>;
       }} />
-    <CodexSheet visible={visible && picker} title="工作区" bottomInset={12} onClose={() => setPicker(false)}>
+    <CodexSheet visible={visible && picker} title="工作区" bottomInset={insets.bottom} onClose={() => setPicker(false)}>
       <SheetRow title="全部工作区" selected={!workspace} onPress={() => select(null)} />
       {host.workspaces?.map(row => <SheetRow key={row.workspaceId} title={row.title || row.workspaceId}
         note={`${row.sessionCount} 个会话`} selected={row.workspaceId === workspace?.workspaceId} onPress={() => select(row.workspaceId)} />)}
@@ -508,6 +516,7 @@ function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, on
   onPress?: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return <Pressable accessible accessibilityRole={onPress ? "button" : "text"} accessibilityLabel={`${title}，${status}`}
     accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [styles.computerChip, {
@@ -517,7 +526,7 @@ function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, on
     }]}>
     <DotIcon color={dotColor} />
     <ComputerIcon iconKey={iconKey} size={15} color={colors.textSecondary} />
-    <Text numberOfLines={1} style={text(metrics.font.body, { flexShrink: 1, color: disabled && !selected ? colors.textSecondary : colors.text,
+    <Text numberOfLines={1} style={text(fonts.body, { flexShrink: 1, color: disabled && !selected ? colors.textSecondary : colors.text,
       weight: selected ? "600" : "500" })}>{title}</Text>
   </Pressable>;
 }
@@ -542,14 +551,15 @@ function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, co
   onPress: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const detail = mode ? `${mode} · ${status}` : status;
   return <ListRow onPress={onPress} accessibilityLabel={[title, detail, summary].filter(Boolean).join("，")}
     style={[styles.pickerRow, { backgroundColor: selected ? colors.bgRow : "transparent" }]}>
     <View style={styles.pickerIcon}><ComputerIcon iconKey={iconKey} color={connected ? colors.online : colors.textSecondary} /></View>
     <View style={{ flex: 1, gap: 2 }}>
-      <Text style={text(metrics.font.body, { weight: selected ? "600" : "500", color: colors.text })}>{title}</Text>
-      <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>{detail}</Text>
-      {summary && <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>{summary}</Text>}
+      <Text style={text(fonts.body, { weight: selected ? "600" : "500", color: colors.text })}>{title}</Text>
+      <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{detail}</Text>
+      {summary && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{summary}</Text>}
     </View>
   </ListRow>;
 }

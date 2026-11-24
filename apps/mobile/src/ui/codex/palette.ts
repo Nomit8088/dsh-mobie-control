@@ -7,6 +7,31 @@ export const metrics = {
   font: { micro: 11, tiny: 12, small: 13, body: 15, title: 16, header: 18, large: 20 },
 } as const;
 
+export type CodexFontSizes = {
+  readonly micro: number;
+  readonly tiny: number;
+  readonly small: number;
+  readonly body: number;
+  readonly title: number;
+  readonly header: number;
+  readonly large: number;
+};
+
+/** Scale every font step by the user-chosen factor, rounded to half-points. */
+export function scaledCodexFonts(factor: number): CodexFontSizes {
+  const safeFactor = Number.isFinite(factor) && factor > 0 ? factor : 1;
+  const scale = (value: number): number => Math.round(value * safeFactor * 2) / 2;
+  return {
+    micro: scale(metrics.font.micro),
+    tiny: scale(metrics.font.tiny),
+    small: scale(metrics.font.small),
+    body: scale(metrics.font.body),
+    title: scale(metrics.font.title),
+    header: scale(metrics.font.header),
+    large: scale(metrics.font.large),
+  };
+}
+
 export const COMPOSER_CLEARANCE = 128;
 
 /**

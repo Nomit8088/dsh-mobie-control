@@ -23,6 +23,7 @@ const hooks = registerHooks({
       if (specifier.endsWith('/icons.tsx')) return { url: stub + 'icons', shortCircuit: true };
       if (specifier.endsWith('controls.tsx')) return { url: stub + 'controls', shortCircuit: true };
       if (specifier.endsWith('ToastHost.tsx')) return { url: stub + 'toast', shortCircuit: true };
+      if (specifier.endsWith('useScreenInsets.ts')) return { url: stub + 'insets', shortCircuit: true };
     }
     return next(specifier, context);
   },
@@ -36,10 +37,11 @@ const hooks = registerHooks({
         'react-native': `export const View='View',Text='Text',Pressable='Pressable',ScrollView='ScrollView',TextInput='TextInput',FlatList='FlatList';export const StatusBar={currentHeight:24};export const AppState={addEventListener:(_,fn)=>globalThis.__dc.listen('app',fn)};export const BackHandler={addEventListener:(_,fn)=>globalThis.__dc.listen('back',fn)};`,
         store: `export const useAppStore=selector=>selector(globalThis.__dc.store);`,
         logic: `export const describeError=value=>value?.message??String(value);`,
-        tokens: `export const metrics=globalThis.__deviceControlPalette.metrics;export const useCodexColors=()=>globalThis.__deviceControlPalette.colors;`,
+        tokens: `export const metrics=globalThis.__deviceControlPalette.metrics;export const useCodexColors=()=>globalThis.__deviceControlPalette.colors;export const useCodexFonts=()=>globalThis.__deviceControlPalette.metrics.font;export const useCodexFontScale=()=>1;`,
         icons: `export const ChevronLeftIcon='ChevronLeftIcon',ChevronRightIcon='ChevronRightIcon';`,
         controls: `export const NeuSwitch=({accessibilityLabel,...props})=>({type:'Switch',props:{...props,accessibilityLabel}});`,
         toast: `export const ToastHost=()=>null;`,
+        insets: `export const useScreenInsets=()=>({top:24,bottom:12});`,
       };
       return { format: 'module', shortCircuit: true, source: sources[kind] };
     }

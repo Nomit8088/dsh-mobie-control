@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, TextInput, View, useWindowDimensions, type TextStyle } from "react-native";
 import { text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export type DshControlAction = void | Promise<unknown>;
 export interface DshConfigItem {
@@ -20,6 +20,7 @@ export interface DshConfigBarProps { items: readonly DshConfigItem[]; compact?: 
 /** The primary controls share the available width. */
 export function DshConfigBar({ items, compact = false }: DshConfigBarProps) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const { width } = useWindowDimensions();
   if (compact) return <View style={{ flexDirection: "row", paddingHorizontal: metrics.space.lg, alignItems: "center", minHeight: 36 }}>
     {items.map((item, index) => <Pressable key={item.key} accessibilityRole="button" accessibilityLabel={item.accessibilityLabel ?? item.label} hitSlop={{ top: 4, bottom: 4 }}
@@ -28,8 +29,8 @@ export function DshConfigBar({ items, compact = false }: DshConfigBarProps) {
         maxWidth: index === 0 ? undefined : "48%", flexDirection: "row", alignItems: "center", gap: 5,
         paddingHorizontal: 6, borderRadius: 12, backgroundColor: pressed ? colors.bgRow : "transparent", opacity: item.disabled ? 0.45 : 1 })}>
       {item.icon}
-      <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.compactLabel ?? item.label}</Text>
-      <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>⌄</Text>
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.compactLabel ?? item.label}</Text>
+      <Text style={text(fonts.micro, { color: colors.textTertiary })}>⌄</Text>
     </Pressable>)}
   </View>;
   const primaryCount = Math.max(1, Math.min(2, items.length));
@@ -42,8 +43,8 @@ export function DshConfigBar({ items, compact = false }: DshConfigBarProps) {
         justifyContent: "center", paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm,
         borderRadius: metrics.radius.chip, borderWidth: 1, borderColor: colors.border,
         backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle, opacity: item.disabled ? 0.45 : 1 })}>
-      <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.label}</Text>
-      <Text style={text(metrics.font.micro, { color: colors.textTertiary })}>▾</Text>
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.label}</Text>
+      <Text style={text(fonts.micro, { color: colors.textTertiary })}>▾</Text>
     </Pressable>)}
   </ScrollView>;
 }
@@ -77,13 +78,15 @@ export interface DshSelectionSheetProps {
 
 function ErrorLine({ message }: { message?: string | null }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   if (!message) return null;
-  return <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.danger, lineHeight: 21 })}>{message}</Text>;
+  return <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger, lineHeight: Math.round(fonts.small * 1.55) })}>{message}</Text>;
 }
 
 /** Search only the actual host catalog; callbacks own every mutation. */
 export function DshSelectionSheet({ visible, title, subtitle, options, busy = false, error, onSelect, onClose, footer, onBack, showSearch = true }: DshSelectionSheetProps) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const [query, setQuery] = useState("");
   const [selecting, setSelecting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -109,24 +112,24 @@ export function DshSelectionSheet({ visible, title, subtitle, options, busy = fa
       {onBack ? <Pressable accessibilityRole="button" accessibilityLabel="返回模型列表" disabled={blocked}
         onPress={() => { if (!busy && !lock.current) onBack(); }}
         style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", opacity: blocked ? 0.45 : 1, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
-        <Text style={text(metrics.font.body, { color: colors.textSecondary })}>‹ 返回模型列表</Text>
+        <Text style={text(fonts.body, { color: colors.textSecondary })}>‹ 返回模型列表</Text>
       </Pressable> : null}
       {showSearch ? <TextInput accessibilityLabel={`搜索${title}`} placeholder="搜索名称或说明" placeholderTextColor={colors.textTertiary}
         value={query} onChangeText={setQuery} autoCorrect={false} editable={!blocked}
-        style={[text(metrics.font.body, { color: colors.text }), { minHeight: 44, paddingHorizontal: metrics.space.md,
+        style={[text(fonts.body, { color: colors.text }), { minHeight: 44, paddingHorizontal: metrics.space.md,
           paddingVertical: metrics.space.md, borderRadius: metrics.radius.chip, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border }]} /> : null}
       <ErrorLine message={error || localError} />
-      {blocked ? <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.textSecondary })}>正在加载…</Text> : null}
+      {blocked ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>正在加载…</Text> : null}
     </View>
-    {filtered.length === 0 ? <Text style={text(metrics.font.body, { color: colors.textSecondary, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.lg })}>
+    {filtered.length === 0 ? <Text style={text(fonts.body, { color: colors.textSecondary, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.lg })}>
       {options.length === 0 ? "暂无可选项" : "没有匹配的选项"}
     </Text> : filtered.map((option) => {
       const accessibilityLabel = `${option.label}${option.description ? `，${option.description}` : ""}${option.badgesLabel ? `，${option.badgesLabel}` : ""}${option.valueLabel ? `，思考强度：${option.valueLabel}` : ""}${option.disclosure ? "，选择思考强度" : ""}`;
       const trailing = <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, maxWidth: "52%" }}>
         {option.badges}
-        {option.valueLabel ? <Text style={text(metrics.font.small, { color: colors.textSecondary, flexShrink: 1 })}>{option.valueLabel}</Text> : null}
-        {option.selected ? <Text style={text(metrics.font.body, { color: colors.text })}>✓</Text> : null}
-        {option.disclosure ? <Text style={text(metrics.font.header, { color: colors.textTertiary })}>›</Text> : null}
+        {option.valueLabel ? <Text style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{option.valueLabel}</Text> : null}
+        {option.selected ? <Text style={text(fonts.body, { color: colors.text })}>✓</Text> : null}
+        {option.disclosure ? <Text style={text(fonts.header, { color: colors.textTertiary })}>›</Text> : null}
       </View>;
       return blocked || option.disabled ? <View key={option.id} accessible accessibilityRole="button" accessibilityLabel={accessibilityLabel}
         accessibilityState={{ disabled: true, selected: option.selected === true }}
@@ -134,8 +137,8 @@ export function DshSelectionSheet({ visible, title, subtitle, options, busy = fa
           borderBottomWidth: 1, borderBottomColor: colors.hairline, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
           opacity: 0.45, backgroundColor: option.selected ? colors.bgRow : "transparent" }}>
         <View style={{ flex: 1, gap: 4 }}>
-          <Text style={text(metrics.font.body, { color: colors.text, weight: option.selected ? "600" : "400" })}>{option.label}</Text>
-          {option.description ? <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{option.description}</Text> : null}
+          <Text style={text(fonts.body, { color: colors.text, weight: option.selected ? "600" : "400" })}>{option.label}</Text>
+          {option.description ? <Text style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.55) })}>{option.description}</Text> : null}
         </View>
         {trailing}
       </View> : <SheetRow key={option.id} title={option.label} note={option.description} selected={option.selected}
@@ -170,6 +173,7 @@ function formatCount(value: number | null | undefined): string { return formatNu
 export function SessionMetricsBar({ turns, steps, tokensPerSecond, cacheHitPercent, contextTokens, contextLimit,
   inputTokens, outputTokens, cachedTokens, cost, workspaceLabel, presetLabel, presetDescription }: SessionMetricsBarProps) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const [expanded, setExpanded] = useState(false);
   const cache = typeof cacheHitPercent === "number" && cacheHitPercent <= 100 && cacheHitPercent >= 0 && Number.isFinite(cacheHitPercent)
     ? cacheHitPercent < 100 && cacheHitPercent.toFixed(2) === "100.00" ? "<100%" : `${formatNumber(cacheHitPercent)}%` : "—";
@@ -183,14 +187,14 @@ export function SessionMetricsBar({ turns, steps, tokensPerSecond, cacheHitPerce
     ...(cost === null || cost === undefined ? [] : [["费用", costLabel] as [string, string]]),
   ];
   const summary = `轮 ${formatCount(turns)} · 步 ${formatCount(steps)} · ${formatNumber(tokensPerSecond)} tok/s · 缓存 ${cache} · 上下文 ${formatCount(contextTokens)}/${formatCount(contextLimit)}`;
-  const statStyle: TextStyle = text(metrics.font.tiny, { color: colors.textSecondary, lineHeight: 20 });
+  const statStyle: TextStyle = text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.6) });
   return <View style={{ borderTopWidth: 1, borderTopColor: colors.hairline }}>
     <Pressable accessibilityRole="button" accessibilityLabel={`上下文与会话信息，Agent 预设 ${presetLabel ?? "未提供"}，${summary}，点击${expanded ? "收起" : "展开"}详情`}
       accessibilityState={{ expanded }} onPress={() => setExpanded((value) => !value)}
       style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm,
         justifyContent: "center", backgroundColor: pressed ? colors.bgRow : "transparent" })}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm, marginBottom: 2 }}>
-        <Text numberOfLines={1} style={text(metrics.font.small, { color: colors.textSecondary, flex: 1 })}>Agent · {presetLabel?.trim() || "未提供"}</Text>
+        <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flex: 1 })}>Agent · {presetLabel?.trim() || "未提供"}</Text>
         <Text style={statStyle}>{expanded ? "▴" : "▾"}</Text>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm }}>
@@ -202,12 +206,12 @@ export function SessionMetricsBar({ turns, steps, tokensPerSecond, cacheHitPerce
     </Pressable>
     {expanded ? <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.md, gap: metrics.space.sm }}>
       {rows.map(([label, value]) => <View key={label} style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: metrics.space.sm }}>
-        <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{label}</Text>
-        <Text selectable style={text(metrics.font.small, { color: colors.text, flexShrink: 1 })}>{value}</Text>
+        <Text style={text(fonts.small, { color: colors.textSecondary })}>{label}</Text>
+        <Text selectable style={text(fonts.small, { color: colors.text, flexShrink: 1 })}>{value}</Text>
       </View>)}
-      {presetDescription ? <Text style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: 21 })}>{presetDescription}</Text> : null}
-      <Text style={text(metrics.font.tiny, { color: colors.textTertiary, lineHeight: 19 })}>新会话的默认 Agent 预设可在设置中选择。</Text>
-      <Text style={text(metrics.font.tiny, { color: colors.textTertiary, lineHeight: 19 })}>— 表示电脑未提供该指标。速率为生成 Token / 解码时间；缓存命中只计算输入侧。上下文为下一次请求的估计占用，不是累计费用。</Text>
+      {presetDescription ? <Text style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.55) })}>{presetDescription}</Text> : null}
+      <Text style={text(fonts.tiny, { color: colors.textTertiary, lineHeight: Math.round(fonts.tiny * 1.55) })}>新会话的默认 Agent 预设可在设置中选择。</Text>
+      <Text style={text(fonts.tiny, { color: colors.textTertiary, lineHeight: Math.round(fonts.tiny * 1.55) })}>— 表示电脑未提供该指标。速率为生成 Token / 解码时间；缓存命中只计算输入侧。上下文为下一次请求的估计占用，不是累计费用。</Text>
     </View> : null}
   </View>;
 }

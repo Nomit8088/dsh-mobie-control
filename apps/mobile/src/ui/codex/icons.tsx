@@ -827,3 +827,18 @@ export function PermissionAutoReviewIcon({ size = 20, color, style }: IconProps)
     </View>
   );
 }
+
+/** Four-point geometric spark for the on-device assistant. */
+export function SparkIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.095);
+  const arm = size * 0.86;
+  const diag = size * 0.46;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ position: "absolute", width: stroke, height: arm, borderRadius: stroke, backgroundColor: ink }} />
+      <View style={{ position: "absolute", width: arm, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+      <View style={{ position: "absolute", width: diag, height: diag, borderWidth: stroke, borderColor: ink, borderRadius: stroke * 0.6, transform: [{ rotate: "45deg" }] }} />
+    </View>
+  );
+}

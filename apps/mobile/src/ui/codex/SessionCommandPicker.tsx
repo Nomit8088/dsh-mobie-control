@@ -5,7 +5,7 @@ import type { HostCommandSummary, HostSkillSummary } from "@dsh-mobile/protocol"
 import { ChevronRightIcon, SearchIcon } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export type SessionCommandTab = "commands" | "skills";
 
@@ -54,6 +54,7 @@ function CommandSheet({ visible, bottomInset, onClose, commands, skills, command
   skillInsertionUnavailableReason, executing = false, executionError, initialQuery = "", initialTab = "commands", onRetryCommands, onRetrySkills,
   onExecute, onInsertSkill, prepareCatalog, notice }: SessionCommandPickerProps) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const [tab, setTab] = useState<SessionCommandTab>(initialTab);
   const [query, setQuery] = useState(initialQuery);
   const [selectedName, setSelectedName] = useState<string>();
@@ -70,7 +71,7 @@ function CommandSheet({ visible, bottomInset, onClose, commands, skills, command
   const unavailable = showingCommands ? commandsUnavailableReason : skillsUnavailableReason;
   const actionUnavailable = showingCommands ? commandExecutionUnavailableReason : skillInsertionUnavailableReason;
   const retry = showingCommands ? onRetryCommands : onRetrySkills;
-  const muted = text(metrics.font.small, { color: colors.textSecondary });
+  const muted = text(fonts.small, { color: colors.textSecondary });
   const commandReason = (command: HostCommandSummary) => commandUnavailableReason?.(command) ??
     (command.attachments ? "此命令要求附件，目前无法执行" : undefined);
   const close = () => {
@@ -89,7 +90,7 @@ function CommandSheet({ visible, bottomInset, onClose, commands, skills, command
           {tabs.map(({ id, label }) => <Pressable key={id} accessibilityRole="tab" accessibilityState={{ selected: id === tab }}
             onPress={() => setTab(id)} style={({ pressed }) => ({ flex: 1, minHeight: 44, justifyContent: "center", padding: metrics.space.sm,
               borderRadius: metrics.radius.card - 4, backgroundColor: id === tab || pressed ? colors.bgSheet : "transparent" })}>
-            <Text style={text(metrics.font.body, { color: id === tab ? colors.text : colors.textSecondary, textAlign: "center",
+            <Text style={text(fonts.body, { color: id === tab ? colors.text : colors.textSecondary, textAlign: "center",
               weight: id === tab ? "600" : "400" })}>{label}</Text>
           </Pressable>)}
         </View>
@@ -98,7 +99,7 @@ function CommandSheet({ visible, bottomInset, onClose, commands, skills, command
           <SearchIcon size={16} color={colors.textSecondary} />
           <TextInput accessibilityLabel={`搜索${listLabel}`} placeholder={`搜索${listLabel}`} placeholderTextColor={colors.textTertiary}
             autoCapitalize="none" autoCorrect={false} value={query} onChangeText={setQuery}
-            style={text(metrics.font.body, { color: colors.text, minHeight: 44, flex: 1 })} />
+            style={text(fonts.body, { color: colors.text, minHeight: 44, flex: 1 })} />
         </View>
         <ScrollView key={tab} keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }}
           contentContainerStyle={{ gap: metrics.space.xs, paddingBottom: metrics.space.xs }}>
@@ -110,7 +111,7 @@ function CommandSheet({ visible, bottomInset, onClose, commands, skills, command
           {unavailable && !executing && prepareCatalog?.[tab] && <ActionButton label={prepareCatalog.label} onPress={prepareCatalog.onPress} />}
           {notice && <Text accessibilityLiveRegion="polite" style={muted}>{notice}</Text>}
           {!unavailable && actionUnavailable && <Text accessibilityLiveRegion="polite" style={muted}>{actionUnavailable}</Text>}
-          {error && <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.danger })}>{error}</Text>}
+          {error && <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{error}</Text>}
           {!loading && !error && !unavailable && results?.length === 0 &&
             <Text style={muted}>{search ? `没有匹配的${listLabel}` : `此会话没有可用${listLabel}`}</Text>}
           {!loading && !unavailable && (error || results === undefined) && retry &&
@@ -138,15 +139,16 @@ function CatalogRow({ name, description, reason, opensDetails, disabled, onPress
   onPress: () => void;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return <Pressable accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
     accessibilityLabel={[name, description, reason].filter(Boolean).join("，")} accessibilityHint={opensDetails ? "查看命令详情" : "将技能加入草稿"}
     style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
       paddingVertical: metrics.space.sm, paddingHorizontal: metrics.space.sm, borderBottomWidth: 1, borderBottomColor: colors.hairline,
       backgroundColor: pressed ? colors.bgRow : "transparent" })}>
     <View style={{ flex: 1, minWidth: 0, gap: metrics.space.xs }}>
-      <Text style={text(metrics.font.body, { color: disabled ? colors.textSecondary : colors.text, weight: "600" })}>{name}</Text>
-      {description.length > 0 && <Text style={text(metrics.font.small, { color: colors.textSecondary })}>{description}</Text>}
-      {reason && <Text style={text(metrics.font.small, { color: colors.warn })}>{reason}</Text>}
+      <Text style={text(fonts.body, { color: disabled ? colors.textSecondary : colors.text, weight: "600" })}>{name}</Text>
+      {description.length > 0 && <Text style={text(fonts.small, { color: colors.textSecondary })}>{description}</Text>}
+      {reason && <Text style={text(fonts.small, { color: colors.warn })}>{reason}</Text>}
     </View>
     {opensDetails && <ChevronRightIcon color={colors.textSecondary} />}
   </Pressable>;
@@ -161,10 +163,11 @@ function CommandDetails({ command, executing, error, unavailable, onBack, onExec
   onExecute: (command: HostCommandSummary, args?: string) => void;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const [args, setArgs] = useState("");
   const [attempted, setAttempted] = useState(false);
   const inputError = command.hint !== undefined && COMMAND_ARGUMENT_CONTROLS.test(args) ? "参数需写在同一行，且不能包含制表符等控制字符" : undefined;
-  const muted = text(metrics.font.body, { color: colors.textSecondary });
+  const muted = text(fonts.body, { color: colors.textSecondary });
   const canExecute = unavailable === undefined && inputError === undefined && !executing;
 
   return <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
@@ -174,12 +177,12 @@ function CommandDetails({ command, executing, error, unavailable, onBack, onExec
       <TextInput accessibilityLabel={`${command.name} 的参数`} placeholder={command.hint} placeholderTextColor={colors.textTertiary}
         autoCapitalize="none" autoCorrect={false} value={args} maxLength={COMMAND_ARGUMENT_LIMIT} editable={!executing && unavailable === undefined}
         onChangeText={(value) => { setArgs(value); setAttempted(false); }}
-        style={text(metrics.font.body, { color: colors.text, minHeight: 44, borderWidth: 1, borderColor: colors.border,
+        style={text(fonts.body, { color: colors.text, minHeight: 44, borderWidth: 1, borderColor: colors.border,
           borderRadius: metrics.radius.card, backgroundColor: colors.bgRow, paddingHorizontal: metrics.space.md })} />
     </View>}
     {unavailable && <Text accessibilityLiveRegion="polite" style={muted}>{unavailable}</Text>}
     {(inputError || (attempted && error && error !== unavailable)) &&
-      <Text accessibilityLiveRegion="polite" style={text(metrics.font.small, { color: colors.danger })}>{inputError || error}</Text>}
+      <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{inputError || error}</Text>}
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
       <ActionButton label="返回目录" onPress={onBack} disabled={executing} />
       <ActionButton label={executing ? "正在执行…" : "执行命令"} variant="primary" disabled={!canExecute} onPress={() => {

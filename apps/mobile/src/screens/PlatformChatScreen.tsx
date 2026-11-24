@@ -1,7 +1,7 @@
 import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ModelSelection, type QuestionItem } from "@dsh-mobile/protocol";
 import { Directory } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AppState, FlatList, Keyboard, Pressable, Share, StatusBar, Text, TextInput, View } from "react-native";
+import { AppState, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
@@ -10,37 +10,39 @@ import { buildSendContent, hasSendableContent, type AttachmentUploadState, type 
 import { ChatRowsCache, chatTurnActive, createChatReducer, queueStripSummary, type ChatRowModel } from "../chat/index.ts";
 import { renderConversationMarkdown } from "../chat/conversation-export.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
+import { appendMessageQuote } from "../chat/message-quote.ts";
 import { latestTurnRunning, orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
-import type { ChatToolItem } from "../contracts/chat.ts";
+import type { ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import type { SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
 import { deliverablePreviewAction } from "../preview/deliverable-view.ts";
 import { previewMode } from "../preview/model.ts";
 import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
-import { pendingCardFromQuestion } from "../store/logic.ts";
+import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
 import { platformScopeKey } from "../store/platform-scope.ts";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import { SESSION_AVATAR_LABELS, sessionAvatarFromChat } from "../ui/brand/session-avatar-status.ts";
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
+import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { DeliverablePreview } from "../ui/codex/DeliverablePreview.tsx";
 import { ChatRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Pill, text } from "../ui/codex/Primitives.tsx";
+import { QuestionRequestCard } from "../ui/codex/QuestionRequestCard.tsx";
 import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
 import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
-import { PendingCardView } from "../ui/components/PendingCardView.tsx";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
-const BOTTOM_INSET = 12;
 const DRAFT_LIMIT = 4000;
-const TOP_INSET = StatusBar.currentHeight ?? 24;
 
 type Pending = PlatformBusinessState["pending"][number];
 type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
@@ -123,12 +125,18 @@ function SessionPendingCard({ item, busy, business, sessionId, run, pendingAppro
     if (!business.getSnapshot().pending.includes(item)) throw new PlatformBusinessRpcError("permission/denied");
   };
   if (item.kind === "question") {
-    return <PendingCardView compact card={pendingCardFromQuestion({ ...item, questions: item.questions as QuestionItem[], answerable: item.answerable && !busy })}
-      onApprove={() => {}} onAnswer={(answers) => run(async () => {
+    return <QuestionRequestCard
+      pendingId={item.pendingId}
+      phase={item.phase}
+      questions={item.questions as QuestionItem[]}
+      answerable={item.answerable}
+      busy={busy}
+      onAnswer={(answers) => run(async () => {
         checkPending();
         await business.respondPending(sessionId, item.pendingId, { kind: "question", answers });
         return "答复已提交";
-      }, "未能提交答复")} />;
+      }, "未能提交答复")}
+    />;
   }
   const respond = (value: "allowed-once" | "rejected") => run(async () => {
     checkPending();
@@ -136,9 +144,10 @@ function SessionPendingCard({ item, busy, business, sessionId, run, pendingAppro
     setPendingApproval(null);
     return "审批已提交";
   }, "未能提交审批");
-  return <ApprovalRequestCard toolName={item.toolName} displayReason={item.displayReason} commandText={item.commandText}
-    answerable={item.answerable} busy={busy} confirming={pendingApproval === item}
-    onConfirmChange={(confirming) => setPendingApproval(confirming ? item : null)} onRespond={respond} />;
+  return <ApprovalRequestCard toolName={item.toolName} displayReason={item.displayReason} reason={item.reason}
+    commandText={item.commandText} diffText={item.diffText} answerable={item.answerable} busy={busy}
+    confirming={pendingApproval === item} onConfirmChange={(confirming) => setPendingApproval(confirming ? item : null)}
+    onRespond={respond} />;
 }
 
 export function PlatformChatScreen({ business, state, sessionId, computerTitle, onBack }: {
@@ -149,6 +158,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   onBack: () => void;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
+  const showToast = useAppStore((storeState) => storeState.showToast);
+  const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
   const owner = state.active;
   const mounted = useRef(false);
   const action = useRef(false);
@@ -165,6 +178,14 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [refreshing, setRefreshing] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sheet, setSheet] = useState<Sheet | null>(null);
+  const sheetOpenRef = useRef<Sheet | null>(null);
+  const setSheetState = (next: Sheet | null | ((current: Sheet | null) => Sheet | null)) => {
+    setSheet((previous) => {
+      const resolved = typeof next === "function" ? next(previous) : next;
+      sheetOpenRef.current = resolved;
+      return resolved;
+    });
+  };
   const fileAttempt = useRef<FileSelection | null>(null);
   const [fileStatus, setFileStatus] = useState<{ selection: FileSelection; error?: FileFailure } | null>(null);
   const [modelView, setModelView] = useState<ModelView | null>(null);
@@ -189,6 +210,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [pendingApproval, setPendingApproval] = useState<Pending | null>(null);
   const [goalDraft, setGoalDraft] = useState("");
 
+  useEffect(() => () => pluginClipboard?.retire(), [pluginClipboard]);
+
   const current = () => {
     const snapshot = business.getSnapshot();
     return mounted.current && owner !== null && snapshot.active === owner && snapshot.sessionId === sessionId;
@@ -199,7 +222,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     setBusy(true);
     setNotice("");
     void Promise.resolve().then(() => current() ? work() : undefined).then((message) => {
-      if (message && current()) setNotice(message);
+      if (!message || !current()) return;
+      if (sheetOpenRef.current !== null) setNotice(message);
+      else showToast(message, message.includes("未知") ? "warn" : "success");
     }).catch((error: unknown) => {
       if (current()) setNotice(failureLabel(error, fallback));
     }).finally(() => {
@@ -327,11 +352,33 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     (draft.skill === undefined || canListSkills) && (draft.attachments.length === 0 || allowAttachments) &&
     draft.attachments.every((item) => item.attachmentId !== undefined) && hasSendableContent(prompt, draft.attachments);
   const voiceBusy = voice.phase !== "idle";
-  const muted = text(metrics.font.small, { color: colors.textSecondary });
-  const input = { color: colors.text, borderColor: colors.border, borderWidth: 1, borderRadius: 10,
+  const muted = text(fonts.small, { color: colors.textSecondary });
+  const input = { color: colors.text, fontSize: fonts.body, borderColor: colors.border, borderWidth: 1, borderRadius: 10,
     backgroundColor: colors.bgRow, padding: metrics.space.md };
 
-  const openSheet = (next: Sheet) => { speechRef.current?.cancel(); Keyboard.dismiss(); setNotice(""); setSheet(next); };
+  const copyText = (value: string) => {
+    void copyOrShareText(value, {
+      clipboard: pluginClipboard,
+      share: (message) => Share.share({ message }),
+    }).then((outcome) => {
+      if (!mounted.current) return;
+      if (outcome === "copied") showToast("已复制到剪贴板", "success");
+      else if (outcome === "failed") showToast("复制失败", "error");
+    });
+  };
+  const quoteMessage = (item: ChatItem) => {
+    if (!canWrite || !draftReady || action.current) return;
+    const next = appendMessageQuote(latestDraft.current.text, item);
+    if (next === null) return;
+    if (next.length > DRAFT_LIMIT) {
+      showToast(`草稿最多可输入 ${DRAFT_LIMIT} 个字符，未能加入引用`, "warn");
+      return;
+    }
+    changeText(next);
+    showToast("已加入引用", "info");
+  };
+
+  const openSheet = (next: Sheet) => { speechRef.current?.cancel(); Keyboard.dismiss(); setNotice(""); sheetOpenRef.current = next; setSheetState(next); };
   const reloadModel = () => {
     if (!current() || !canReadModel || modelSaving) return;
     const version = ++modelReadVersion.current;
@@ -358,7 +405,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       const settings = await business.updateSessionModel(model);
       if (!current()) return;
       setModelView({ ...modelView, settings });
-      setSheet((open) => open === "model" ? null : open);
+      if (sheetOpenRef.current === "model") {
+        sheetOpenRef.current = null;
+        setSheetState(null);
+      }
       return "会话模型设置已更新";
     } catch (error) {
       if (current()) setModelRead({ error: failureLabel(error, "未能应用模型设置") });
@@ -421,7 +471,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         return;
       }
       if (removeOpener && latestDraft.current.text === "/") changeText("");
-      setSheet((open) => open === "commands" ? null : open);
+      if (sheetOpenRef.current === "commands") {
+        sheetOpenRef.current = null;
+        setSheetState(null);
+      }
       return result.text || `已执行 /${command.name}`;
     } catch (error) {
       if (!current()) return;
@@ -457,12 +510,13 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   };
   const closeSheet = () => {
     Keyboard.dismiss();
-    if (sheet === "preview" || sheet === "files") {
+    if (sheetOpenRef.current === "preview" || sheetOpenRef.current === "files") {
       fileAttempt.current = null;
       setFileStatus(null);
       business.closeFile();
     }
-    setSheet(null);
+    sheetOpenRef.current = null;
+    setSheetState(null);
   };
   const refresh = () => run(async () => {
     setRefreshing(true);
@@ -502,7 +556,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const selected = picked.attachments.slice(0, remaining);
     if (selected.length === 0) return picked.error;
     changeDraft({ ...latestDraft.current, attachments: [...latestDraft.current.attachments, ...selected] });
-    setSheet(null);
+    sheetOpenRef.current = null;
+    setSheetState(null);
     let failed = 0;
     for (const item of selected) {
       if (!current()) return;
@@ -519,7 +574,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
 
   const send = (mode: "queue" | "steer" = "queue") => run(async () => {
     if (!canSend) return;
-    setSheet(null);
+    sheetOpenRef.current = null;
+    setSheetState(null);
     speechRef.current?.cancel();
     setSending(true);
     try {
@@ -567,7 +623,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const selectFile = (seq: number, index: number) => openFile({ seq, index, mode: "preview", fromList: false });
 
   const showNotice = (value: string, warning = false) => value.length > 0 && <Text accessibilityLiveRegion="polite"
-    style={text(metrics.font.tiny, { color: warning ? colors.warn : colors.textSecondary })}>{value}</Text>;
+    style={text(fonts.tiny, { color: warning ? colors.warn : colors.textSecondary })}>{value}</Text>;
   const button = (label: string, onPress: () => void, disabled = false) =>
     <ActionButton label={label} variant="secondary" disabled={busy || disabled} onPress={onPress} />;
   const menu = (label: string, next: Sheet, note?: string) => <SheetRow title={label} note={note} onPress={() => openSheet(next)}
@@ -768,7 +824,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         </>}
         {state.preview && <View style={{ gap: metrics.space.sm }}>
           <Text style={muted}>{state.preview.name}</Text>
-          <Text selectable style={text(metrics.font.body, { color: colors.text })}>{state.preview.text}</Text>
+          <Text selectable style={text(fonts.body, { color: colors.text })}>{state.preview.text}</Text>
         </View>}
         {state.fileBytes && state.fileBytes.mode !== "download" && <DeliverablePreview file={state.fileBytes}
           loadResources={state.caps.includes("file/resource") ? (paths) => business.readPreviewResources(paths) : undefined} />}
@@ -784,7 +840,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           catch (error) { if (file.exists) file.delete(); throw error; }
           return "已保存到选择的文件夹";
         }, "未保存文件"))}
-        {fileStatus?.selection.fromList && button("返回交付文件", () => { closeSheet(); setSheet("files"); })}
+        {fileStatus?.selection.fromList && button("返回交付文件", () => { closeSheet(); openSheet("files"); })}
       </>;
       break;
     case "tool": {
@@ -795,7 +851,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     }
     case "reasoning":
       sheetBody = <View style={input}>
-        <Text selectable style={text(metrics.font.small, { color: colors.textSecondary, lineHeight: Math.round(metrics.font.small * 1.45) })}>{reasoning}</Text>
+        <Text selectable style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.45) })}>{reasoning}</Text>
       </View>;
       break;
     case "attachments":
@@ -844,14 +900,14 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const currentModelOption = modelView?.catalog?.models.find((model) => model.provider === currentModel?.provider && model.model === currentModel.model);
   const showStop = activeTurn && state.caps.includes("session/stop");
   const headerText = <>
-    <Text accessibilityRole="header" numberOfLines={1} style={text(metrics.font.header, { color: colors.text, weight: "600" })}>{title}</Text>
+    <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", flexWrap: "wrap", columnGap: metrics.space.xs }}>
       <Text numberOfLines={1} style={[muted, { flexShrink: 1 }]}>{sessionContext}</Text>
-      <Text style={text(metrics.font.tiny, { color: avatarStatus === "approval" ? colors.warn : colors.textSecondary })}>{`· ${taskLabel}`}</Text>
+      <Text style={text(fonts.tiny, { color: avatarStatus === "approval" ? colors.warn : colors.textSecondary })}>{`· ${taskLabel}`}</Text>
     </View>
   </>;
 
-  return <View style={{ flex: 1, paddingTop: TOP_INSET, backgroundColor: colors.bg }}>
+  return <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
       gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
@@ -867,7 +923,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         <StopIcon color={colors.textSecondary} />
       </ComposerIconButton>}
       <ComposerIconButton label="会话详情" onPress={openSessionDetails}>
-        <Text style={text(metrics.font.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
+        <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
     </View>
     <KeyboardViewport>
@@ -886,7 +942,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
           variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : undefined}
         renderItem={({ item }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
-          onOpenTool={openTool} onOpenReasoning={openReasoning} {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})} />} />
+          onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
+          onQuoteMessage={canWrite && draftReady ? quoteMessage : undefined}
+          {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})} />} />
       {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText}
         onSend={() => send()} onSendOptions={activeTurn && state.following ? () => openSheet("send-options") : undefined}
         onAttachments={() => openSheet("attachments")} onCommands={() => openCommands()} onVoice={startVoice}
@@ -896,7 +954,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         voiceLabel={voiceLabel} voiceBusy={voiceBusy} voiceDisabled={voiceDisabled}
         sendLabel={activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
-        sending={sending} bottomInset={BOTTOM_INSET} accessory={<>
+        sending={sending} bottomInset={insets.bottom} accessory={<>
           {latestShortcut}
           {queueCount > 0 && button(`发送队列 · ${queueCount}`, () => openSheet("queue"))}
           {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy}
@@ -917,18 +975,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             "未获得录音权限，请检查系统的麦克风权限" : "语音输入未完成，请重试", true)}
           {showNotice(draftNotice, true)}
           {sheet === null && showNotice(busy && !sending ? "操作提交中…" : notice)}
-        </>} /> : <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: BOTTOM_INSET }}>
+        </>} /> : <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: insets.bottom }}>
           {latestShortcut}
           {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
         </View>}
     </KeyboardViewport>
-    {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET}
+    {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={insets.bottom}
       models={modelView?.catalog?.models ?? []} {...(currentModel && { current: currentModel })}
       loading={modelRead.loading ?? false} saving={modelSaving} {...(modelRead.error && { error: modelRead.error })}
       {...(modelUnavailable && { unavailableReason: modelUnavailable })}
       applyNote="应用后，宿主也会尝试将这组设置保存为此电脑新会话的默认值。"
       onRetry={reloadModel} onApply={applyModel} />}
-    {sheet === "commands" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET}
+    {sheet === "commands" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom}
       initialTab={canListCommands || !canListSkills ? "commands" : "skills"}
       {...(state.commands && { commands: state.commands })} {...(state.skills && { skills: state.skills })}
       commandsLoading={commandRead.loading ?? false} skillsLoading={skillRead.loading ?? false}
@@ -941,7 +999,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       executing={commandRunning} {...(commandError && { executionError: commandError })}
       onRetryCommands={() => reloadCatalog("commands")} onRetrySkills={() => reloadCatalog("skills")}
       onExecute={executeCommand} onInsertSkill={insertSkill} />}
-    {sheet !== null && sheet !== "model" && sheet !== "commands" && <CodexSheet visible onClose={closeSheet} title={sheetTitles[sheet]} bottomInset={BOTTOM_INSET}
+    {sheet !== null && sheet !== "model" && sheet !== "commands" && <CodexSheet visible onClose={closeSheet} title={sheetTitles[sheet]} bottomInset={insets.bottom}
       avoidKeyboard={sheet === "access" || sheet === "activity" || sheet === "queue"}
       scroll={sheet !== "preview" || state.fileBytes?.mode === "download" || state.fileBytes == null}>
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
@@ -949,5 +1007,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         {showNotice(busy ? "操作提交中…" : notice)}
       </View>
     </CodexSheet>}
+    <ToastHost bottomOffset={insets.bottom + 116} />
   </View>;
 }

@@ -1,14 +1,18 @@
 import type { ReactNode } from "react";
 import { StatusBar } from "expo-status-bar";
-import { Image, KeyboardAvoidingView, Platform, ScrollView, StatusBar as NativeStatusBar, Text, View } from "react-native";
+import { Image, KeyboardAvoidingView, Platform, ScrollView, Text, View } from "react-native";
 import whaleMaid from "../../assets/brand/whale-maid.png";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { text } from "./codex/Primitives.tsx";
-import { codexColors, metrics } from "./codex/tokens.ts";
+import { codexColors, metrics, useCodexFonts, useCodexFontScale } from "./codex/tokens.ts";
+import { useScreenInsets } from "./hooks/useScreenInsets.ts";
 
 export function PlatformEntryPage({ title, children }: { title: string; children: ReactNode }) {
   const { resolvedScheme } = useTheme();
   const colors = codexColors(resolvedScheme);
+  const fonts = useCodexFonts();
+  const fontScale = useCodexFontScale();
+  const insets = useScreenInsets();
 
   return (
     <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={{ flex: 1, backgroundColor: colors.bg }}>
@@ -22,8 +26,8 @@ export function PlatformEntryPage({ title, children }: { title: string; children
           alignItems: "center",
           justifyContent: "center",
           paddingHorizontal: metrics.space.xxl,
-          paddingTop: (NativeStatusBar.currentHeight ?? 0) + metrics.space.xl,
-          paddingBottom: metrics.space.xxl + metrics.space.lg,
+          paddingTop: insets.top + metrics.space.xl,
+          paddingBottom: insets.bottom + metrics.space.xxl + metrics.space.lg,
         }}
       >
         <View style={{ width: "100%", maxWidth: 420, gap: metrics.space.xxl }}>
@@ -35,9 +39,9 @@ export function PlatformEntryPage({ title, children }: { title: string; children
               }}>
                 <Image source={whaleMaid} accessible={false} resizeMode="contain" style={{ width: 36, height: 36 }} />
               </View>
-              <Text style={text(metrics.font.header, { color: colors.text, weight: "600", flexShrink: 1 })}>Cetus</Text>
+              <Text style={text(fonts.header, { color: colors.text, weight: "600", flexShrink: 1 })}>Cetus</Text>
             </View>
-            <Text accessibilityRole="header" style={text(28, { color: colors.text, weight: "700" })}>{title}</Text>
+            <Text accessibilityRole="header" style={text(Math.round(28 * fontScale * 2) / 2, { color: colors.text, weight: "700" })}>{title}</Text>
           </View>
           {children}
         </View>

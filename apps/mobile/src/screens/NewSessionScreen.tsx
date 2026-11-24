@@ -1,12 +1,13 @@
 import { CAP_ATTACHMENT, CAP_WORKSPACE_LIST, type ControlCatalog, type HostCommandSummary, type HostSkillSummary } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState } from "react";
-import { Alert, Keyboard, Pressable, StatusBar, Text, View } from "react-native";
+import { Alert, Keyboard, Pressable, Text, View } from "react-native";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import { isPickedAttachmentInCache, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
 import type { AttachmentUploadState } from "../attachments/types.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
 import type { NewSessionDraft, NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
+import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
 import { platformScopeMatches } from "../store/platform-scope.ts";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
@@ -16,11 +17,12 @@ import { SessionCommandPicker, type SessionCommandTab } from "../ui/codex/Sessio
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { CameraIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon } from "../ui/codex/icons.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 const EMPTY_DRAFT: NewSessionDraft = { text: "", attachments: [] };
-const BOTTOM_INSET = 12;
 type Catalog<T> = { items?: T; loading?: boolean; error?: string };
 
 function failureLabel(error: unknown, fallback: string): string {
@@ -45,6 +47,9 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   onBusyChange: (busy: boolean) => void;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
+  const showToast = useAppStore((storeState) => storeState.showToast);
   const mounted = useRef(false);
   const latest = useRef(EMPTY_DRAFT);
   const action = useRef(false);
@@ -85,7 +90,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const canUseSkills = online.includes("skill/list");
   const canUseCommands = online.includes("command/list");
   const requiresSessionForSkill = state.mode === "shared" && draft.sessionId === undefined;
-  const muted = text(metrics.font.small, { color: colors.textSecondary });
+  const muted = text(fonts.small, { color: colors.textSecondary });
 
   useEffect(() => {
     mounted.current = true;
@@ -205,8 +210,10 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       onUpload: update => { if (mounted.current) setUploads(previous => ({ ...previous, [update.localId]: update })); },
     });
     if (!mounted.current) return;
-    if (outcome === "opened") onClose();
-    else setNotice("电脑已接收首条消息。可以返回并刷新会话列表。");
+    if (outcome === "opened") {
+      showToast("已创建会话并发送首条消息", "success");
+      onClose();
+    } else setNotice("电脑已接收首条消息。可以返回并刷新会话列表。");
   }, "未能完成发送。请检查连接或附件后重试。");
 
   const prepare = () => run(async () => {
@@ -285,11 +292,11 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     });
   };
 
-  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: StatusBar.currentHeight ?? 24 }}>
+  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm }}>
       <ComposerIconButton label="返回会话列表" onPress={close} disabled={busy}><ChevronLeftIcon color={colors.text} /></ComposerIconButton>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text accessibilityRole="header" style={text(metrics.font.header, { color: colors.text, weight: "600" })}>新建会话</Text>
+        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>新建会话</Text>
         <Text numberOfLines={1} style={muted}>{computerTitle || target.hostLabel}</Text>
       </View>
     </View>
@@ -302,8 +309,8 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle }]}>
       <WorkspaceGlyph color={colors.textSecondary} />
       <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
-        <Text style={text(metrics.font.tiny, { color: colors.textSecondary })}>工作区</Text>
-        <Text numberOfLines={1} style={text(metrics.font.body, { color: selectedWorkspace ? colors.text : colors.warn, weight: "600" })}>{currentWorkspaceLabel}</Text>
+        <Text style={text(fonts.tiny, { color: colors.textSecondary })}>工作区</Text>
+        <Text numberOfLines={1} style={text(fonts.body, { color: selectedWorkspace ? colors.text : colors.warn, weight: "600" })}>{currentWorkspaceLabel}</Text>
       </View>
       <ChevronRightIcon color={colors.textSecondary} />
     </Pressable>}
@@ -314,7 +321,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         edit({ ...latest.current, text: value });
         if (open) openCatalog();
       }} placeholder="输入首条消息…" inputLabel="首条消息" onSend={send} sendLabel={draft.sessionId ? "发送首条消息" : "创建并发送"}
-        disabled={editingDisabled} canSend={canSend && promptReady} sending={sending} bottomInset={BOTTOM_INSET}
+        disabled={editingDisabled} canSend={canSend && promptReady} sending={sending} bottomInset={insets.bottom}
         onAttachments={editingDisabled ? undefined : () => selectSheet("attachments")}
         onCommands={editingDisabled ? undefined : openCatalog}
         modelControl={{ label: selectedModel?.label ?? draft.model?.model ?? "模型设置", effort: draft.model ? modelEffortLabel(draft.model.reasoningEffort) : undefined,
@@ -342,7 +349,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           {sent && <ActionButton label="返回会话列表" onPress={close} />}
         </>} />
     </KeyboardViewport>}
-    {allowed && sheet === "attachments" && <CodexSheet visible title="添加附件" bottomInset={BOTTOM_INSET} onClose={closeSheet}>
+    {allowed && sheet === "attachments" && <CodexSheet visible title="添加附件" bottomInset={insets.bottom} onClose={closeSheet}>
       {connected && !online.includes(CAP_ATTACHMENT) ? <View style={{ paddingHorizontal: metrics.space.xl }}><Hint>这台电脑当前未开放附件。</Hint></View> : <>
         <SheetRow title="拍照" icon={<CameraIcon color={colors.text} />} onPress={() => add(pickFromCamera)} />
         <SheetRow title="从相册选择" icon={<GalleryIcon color={colors.text} />} onPress={() => add(pickFromLibrary)} />
@@ -350,14 +357,14 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       </>}
     </CodexSheet>}
     {allowed && sheet === "model" && <>
-      <SessionModelPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET} models={models.items?.models ?? []}
+      <SessionModelPicker visible onClose={closeSheet} bottomInset={insets.bottom} models={models.items?.models ?? []}
         {...(draft.model && { current: draft.model })} {...(models.loading && { loading: true })} {...(models.error && { error: models.error })}
         {...(!canUseModel && { unavailableReason: connected ? "这台电脑未开放模型选择。" : "连接电脑后可读取模型目录。" })}
         applyLabel="保存到草稿" applyNote="电脑会在首发前应用设置，并可能记为以后新会话的默认值。"
         {...(draft.model && { onReset: removeModel })} onRetry={loadModels}
         onApply={model => { edit({ ...latest.current, model }); setSheet(null); }} />
     </>}
-    {allowed && sheet === "catalog" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={BOTTOM_INSET} initialTab={initialTab}
+    {allowed && sheet === "catalog" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom} initialTab={initialTab}
       {...(commands.items && { commands: commands.items })} {...(skills.items && { skills: skills.items })}
       {...(commands.loading && { commandsLoading: true })} {...(skills.loading && { skillsLoading: true })}
       {...(commands.error && { commandsError: commands.error })} {...(skills.error && { skillsError: skills.error })}
@@ -386,7 +393,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           throw error;
         }
       }, "未能确认命令结果，草稿已保留。")} />}
-    {allowed && sheet === "workspace" && <CodexSheet visible title="选择工作区" subtitle="新会话将归入所选工作区" bottomInset={BOTTOM_INSET} onClose={closeSheet}>
+    {allowed && sheet === "workspace" && <CodexSheet visible title="选择工作区" subtitle="新会话将归入所选工作区" bottomInset={insets.bottom} onClose={closeSheet}>
       {workspaces === null
         ? <View style={{ paddingHorizontal: metrics.space.xl }}><Hint>正在读取工作区…</Hint></View>
         : workspaces.length === 0
@@ -394,6 +401,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           : workspaces.map(row => <SheetRow key={row.workspaceId} title={row.title || row.workspaceId}
             selected={row.workspaceId === target.workspaceId} onPress={() => chooseWorkspace(row)} />)}
     </CodexSheet>}
+    <ToastHost bottomOffset={insets.bottom + 116} />
   </View>;
 }
 

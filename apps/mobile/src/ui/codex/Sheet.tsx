@@ -3,11 +3,12 @@
  */
 import { Fragment, type ReactNode } from "react";
 import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
-import { Modal, Pressable, ScrollView, StatusBar, Text, View } from "react-native";
+import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { Modal, Pressable, ScrollView, Text, View } from "react-native";
 
 import { CloseIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
-import { metrics, useCodexColors } from "./tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export interface SheetProps {
   visible: boolean;
@@ -22,6 +23,9 @@ export interface SheetProps {
 
 export function CodexSheet({ visible, onClose, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false }: SheetProps) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
+  const resolvedBottom = Math.max(bottomInset, insets.bottom);
   const Viewport = avoidKeyboard ? KeyboardViewport : Fragment;
   return (
     <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
@@ -41,7 +45,7 @@ export function CodexSheet({ visible, onClose, title, subtitle, children, bottom
             borderTopWidth: 1,
             borderColor: colors.border,
             paddingTop: metrics.space.sm,
-            paddingBottom: bottomInset + metrics.space.lg,
+            paddingBottom: resolvedBottom + metrics.space.lg,
             maxHeight: "86%",
           }}
         >
@@ -60,9 +64,9 @@ export function CodexSheet({ visible, onClose, title, subtitle, children, bottom
               }}
             >
               <View style={{ flex: 1, gap: 5 }}>
-                <Text accessibilityRole="header" style={text(metrics.font.header, { weight: "600", color: colors.text })}>{title}</Text>
+                <Text accessibilityRole="header" style={text(fonts.header, { weight: "600", color: colors.text })}>{title}</Text>
                 {subtitle === undefined ? null : (
-                  <Text style={text(metrics.font.tiny, { color: colors.textSecondary, lineHeight: 19 })}>{subtitle}</Text>
+                  <Text style={text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.55) })}>{subtitle}</Text>
                 )}
               </View>
               <Pressable
@@ -120,6 +124,7 @@ export function SheetRow({
   accessibilityLabel?: string;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return (
     <Pressable
       accessibilityRole="button"
@@ -143,8 +148,8 @@ export function SheetRow({
     >
       {icon === undefined ? null : <View style={{ width: 26, alignItems: "center" }}>{icon}</View>}
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={text(metrics.font.body, { weight: selected ? "600" : "500", color: danger ? colors.danger : colors.text })}>{title}</Text>
-        {note === undefined ? null : <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{note}</Text>}
+        <Text style={text(fonts.body, { weight: selected ? "600" : "500", color: danger ? colors.danger : colors.text })}>{title}</Text>
+        {note === undefined ? null : <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{note}</Text>}
       </View>
       {trailing}
     </Pressable>
@@ -170,6 +175,8 @@ export function Drawer({
   footer?: ReactNode;
 }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
   return (
     <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
       <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.overlay }}>
@@ -179,14 +186,14 @@ export function Drawer({
             backgroundColor: colors.bgElevated,
             borderRightWidth: 1,
             borderRightColor: colors.border,
-            paddingTop: metrics.space.lg + (StatusBar.currentHeight ?? 24),
-            paddingBottom: metrics.space.xl,
+            paddingTop: metrics.space.lg + insets.top,
+            paddingBottom: insets.bottom + metrics.space.sm,
           }}
         >
           <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.sm }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, minHeight: 44 }}>
               {brand}
-              <Text accessibilityRole="header" style={text(metrics.font.large, { flex: 1, weight: "700", color: colors.text })}>{title}</Text>
+              <Text accessibilityRole="header" style={text(fonts.large, { flex: 1, weight: "700", color: colors.text })}>{title}</Text>
               <Pressable accessibilityRole="button" accessibilityLabel="关闭菜单" onPress={onClose}
                 style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
                   backgroundColor: pressed ? colors.bgRow : "transparent" })}>
@@ -194,7 +201,7 @@ export function Drawer({
               </Pressable>
             </View>
             {subtitle === undefined ? null : (
-              <Text style={text(metrics.font.tiny, { color: colors.textTertiary })}>{subtitle}</Text>
+              <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{subtitle}</Text>
             )}
           </View>
           <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: metrics.space.lg }}>

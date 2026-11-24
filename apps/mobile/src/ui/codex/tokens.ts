@@ -5,13 +5,36 @@
  * the design previewer); this module only adds the React hook that resolves the
  * palette for the active theme.
  */
+import { useMemo } from "react";
+import { FONT_SCALE_FACTORS } from "../../theme/neumorphism.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { codexColors, type CodexColors } from "./palette.ts";
+import { codexColors, scaledCodexFonts, type CodexColors, type CodexFontSizes } from "./palette.ts";
 
-export { COMPOSER_CLEARANCE, codexColors, metrics, SECTION_CARD_GAP, SECTION_CARD_INSET, type CodexColors } from "./palette.ts";
+export {
+  COMPOSER_CLEARANCE,
+  codexColors,
+  metrics,
+  scaledCodexFonts,
+  SECTION_CARD_GAP,
+  SECTION_CARD_INSET,
+  type CodexColors,
+  type CodexFontSizes,
+} from "./palette.ts";
 
 /** Resolved palette for the current theme. */
 export function useCodexColors(): CodexColors {
   const { tokens } = useTheme();
   return codexColors(tokens.scheme);
+}
+
+/** Multiplier corresponding to the active font-size preference. */
+export function useCodexFontScale(): number {
+  const { settings } = useTheme();
+  return FONT_SCALE_FACTORS[settings.fontScale];
+}
+
+/** Resolved font ramp scaled by the user's appearance preference. */
+export function useCodexFonts(): CodexFontSizes {
+  const scale = useCodexFontScale();
+  return useMemo(() => scaledCodexFonts(scale), [scale]);
 }

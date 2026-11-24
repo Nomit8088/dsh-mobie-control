@@ -3,17 +3,19 @@ import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 import { useEffect, useRef } from "react";
 import { ChevronRightIcon } from "../ui/codex/icons.tsx";
 import { text } from "../ui/codex/Primitives.tsx";
-import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { NeuSwitch } from "../ui/neu/controls.tsx";
 
 export function ControlBody({ children, muted = false }: { children: ReactNode; muted?: boolean }) {
   const colors = useCodexColors();
-  return <Text style={text(metrics.font.small, { color: muted ? colors.textSecondary : colors.text, lineHeight: 22 })}>{children}</Text>;
+  const fonts = useCodexFonts();
+  return <Text style={text(fonts.small, { color: muted ? colors.textSecondary : colors.text, lineHeight: Math.round(fonts.small * 1.55) })}>{children}</Text>;
 }
 export function ControlSection({ title, children }: { title?: string; children: ReactNode }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return <View style={{ gap: 8 }}>
-    {title ? <Text accessibilityRole="header" style={text(metrics.font.tiny, { color: colors.textSecondary, weight: "600" })}>{title}</Text> : null}
+    {title ? <Text accessibilityRole="header" style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{title}</Text> : null}
     <View style={{ borderRadius: 16, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bgElevated, overflow: "hidden" }}>{children}</View>
   </View>;
 }
@@ -23,9 +25,10 @@ export function ControlNote({ children }: { children: ReactNode }) {
 /** Compact setting rows, with a full 44dp+ target and readable secondary text. */
 export function ControlRow({ title, subtitle, value, onPress, disabled = false }: { title: string; subtitle?: string; value?: string; onPress?: () => void; disabled?: boolean }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const contents = <>
-    <View style={{ flex: 1, gap: 4 }}><Text style={text(metrics.font.body, { color: disabled ? colors.textTertiary : colors.text, lineHeight: 23 })}>{title}</Text>{subtitle ? <ControlBody muted>{subtitle}</ControlBody> : null}</View>
-    {value ? <Text style={text(metrics.font.tiny, { color: colors.textSecondary, maxWidth: "40%", textAlign: "right", lineHeight: 20 })}>{value}</Text> : null}
+    <View style={{ flex: 1, gap: 4 }}><Text style={text(fonts.body, { color: disabled ? colors.textTertiary : colors.text, lineHeight: Math.round(fonts.body * 1.53) })}>{title}</Text>{subtitle ? <ControlBody muted>{subtitle}</ControlBody> : null}</View>
+    {value ? <Text style={text(fonts.tiny, { color: colors.textSecondary, maxWidth: "40%", textAlign: "right", lineHeight: Math.round(fonts.tiny * 1.55) })}>{value}</Text> : null}
     {onPress ? <ChevronRightIcon size={16} color={colors.textTertiary} /> : null}
   </>;
   const style = { minHeight: 56, paddingHorizontal: 16, paddingVertical: 12, gap: 12, flexDirection: "row" as const, alignItems: "center" as const, borderBottomWidth: 1, borderBottomColor: colors.hairline };
@@ -39,8 +42,9 @@ export function ControlToggle({ label, detail, value, disabled = false, onChange
 }
 export function ControlSearch({ query, onChange, label }: { query: string; onChange: (value: string) => void; label: string }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return <TextInput accessibilityLabel={label} placeholder={label} placeholderTextColor={colors.textTertiary} value={query} onChangeText={onChange} autoCorrect={false} autoCapitalize="none" clearButtonMode="while-editing"
-    style={[text(metrics.font.body, { color: colors.text }), { minHeight: 44, borderRadius: 12, backgroundColor: colors.bgPill, marginHorizontal: 16, marginVertical: 12, paddingHorizontal: 14, paddingVertical: 10 }]} />;
+    style={[text(fonts.body, { color: colors.text }), { minHeight: 44, borderRadius: 12, backgroundColor: colors.bgPill, marginHorizontal: 16, marginVertical: 12, paddingHorizontal: 14, paddingVertical: 10 }]} />;
 }
 /** Each stack entry owns query/offset. Re-entering a detail's parent restores both. */
 export function ControlList<T>({ data, itemKey, renderItem, header, empty, offset = 0, onScroll, resetKey }: {
