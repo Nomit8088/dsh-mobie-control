@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 修复 DSH 提出的无选项问题缺少回答输入框，填入非空文本后可提交。
+
 ## 0.6.10 · 2026-11-24 · versionCode 24
 
 - 构建与测试。基于 `4b5b52a` 生成 macOS 签名 Release APK。App 类型检查通过，回归通过 1,034 项、跳过 1 项。已核对包名 `dev.dshmobile.app`、构建号 `24`、与上一版相同的唯一签名证书及内嵌 JS bundle。真机覆盖安装待验收。

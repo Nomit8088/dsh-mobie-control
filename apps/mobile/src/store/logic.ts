@@ -548,12 +548,17 @@ export function toggleQuestionOption(question: QuestionItem, draft: QuestionDraf
   return { ...draft, selected };
 }
 
+/** DSH sends optionless text questions without an explicit allowCustom field. */
+export function acceptsQuestionText(question: QuestionItem): boolean {
+  return question.allowCustom ?? (question.options?.length ?? 0) === 0;
+}
+
 export function isQuestionDraftAnswerable(question: QuestionItem, draft: QuestionDraft): boolean {
   if (draft.selected.length > 0) {
     if (question.multiSelect !== true && draft.selected.length > 1) return false;
     return true;
   }
-  return question.allowCustom === true && draft.custom.trim().length > 0;
+  return acceptsQuestionText(question) && draft.custom.trim().length > 0;
 }
 
 export function allQuestionsAnswerable(questions: ReadonlyArray<QuestionItem>, drafts: QuestionDrafts): boolean {

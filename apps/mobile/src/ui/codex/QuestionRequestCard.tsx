@@ -3,6 +3,7 @@ import { Pressable, Text, TextInput, View } from "react-native";
 import type { QuestionAnswerItem, QuestionItem, QuestionPhase } from "@dsh-mobile/protocol";
 
 import {
+  acceptsQuestionText,
   allQuestionsAnswerable,
   buildQuestionAnswers,
   emptyQuestionDrafts,
@@ -130,12 +131,14 @@ export function QuestionRequestCard({
                 );
               })}
             </View>
-            {question.allowCustom === true ? (
+            {acceptsQuestionText(question) ? (
               <View style={{ gap: metrics.space.xs }}>
-                <Text style={text(fonts.tiny, { color: colors.textSecondary })}>自定义回答（可选）</Text>
+                <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+                  {question.options?.length ? "自定义回答（可选）" : "回答"}
+                </Text>
                 <TextInput
                   accessibilityLabel={`问题 ${question.id} 的自定义回答`}
-                  placeholder={question.multiSelect === true ? "补充说明…" : "若选项不合适，可直接输入"}
+                  placeholder={!question.options?.length ? "输入回答…" : question.multiSelect === true ? "补充说明…" : "若选项不合适，可直接输入"}
                   placeholderTextColor={colors.textTertiary}
                   value={draft.custom}
                   editable={respondable}

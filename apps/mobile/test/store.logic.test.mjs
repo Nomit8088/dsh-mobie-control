@@ -214,6 +214,17 @@ test("question drafts: single/multi select and custom answers", () => {
   assert.match(summarizeQuestionAnswers(answers), /端到端/);
 });
 
+test("optionless host questions accept typed answers without allowCustom", () => {
+  const question = { id: "path", question: "请输入路径" };
+  const drafts = { path: { selected: [], custom: "  /tmp/example  " } };
+  assert.equal(allQuestionsAnswerable([question], drafts), true);
+  assert.equal(allQuestionsAnswerable([{ ...question, options: [] }], drafts), true);
+  assert.equal(allQuestionsAnswerable([{ ...question, allowCustom: false }], drafts), false);
+  assert.equal(allQuestionsAnswerable([{ ...question, options: [{ label: "继续" }] }], drafts), false);
+  assert.equal(allQuestionsAnswerable([question], { path: { selected: [], custom: "  " } }), false);
+  assert.deepEqual(buildQuestionAnswers([question], drafts), [{ id: "path", selected: [], custom: "/tmp/example" }]);
+});
+
 test("question card keeps open/continued semantics", () => {
   const openCard = pendingCardFromQuestion(questionFrame());
   assert.equal(openCard.question.phase, "open");
