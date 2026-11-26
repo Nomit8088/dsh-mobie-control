@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, AppState, Pressable, ScrollView, Text, View } from "react-native";
 import type { SessionRecord, SessionSubagent } from "@dsh-mobile/protocol";
 
 import { ChatRow } from "./ChatRows.tsx";
+import { StopIcon } from "./icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "./Primitives.tsx";
 import { ToolCallDetail } from "./ToolCallViews.tsx";
 import type { ChatToolItem } from "../../contracts/chat.ts";
-import { buildSubagentRows, oldestRecordSeq, type JobOutputBuffer } from "./activity-helpers.ts";
+import { buildSubagentRows, jobSummaryLabel, oldestRecordSeq, type JobOutputBuffer } from "./activity-helpers.ts";
 import { formatByteSize } from "./session-progress.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -30,6 +31,42 @@ function jobStatusTone(status: JobOutputBuffer["job"]["status"]): "running" | "d
     case "completed":
       return "idle";
   }
+}
+
+export function JobStatusBadge({ status }: { status: JobOutputBuffer["job"]["status"] }) {
+  return <Badge label={JOB_STATUS_LABELS[status]} tone={jobStatusTone(status)} />;
+}
+
+export function JobStopButton({ label, disabled, onStop }: { label: string; disabled: boolean; onStop: () => void }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [armedUntil, setArmedUntil] = useState(0);
+  const deadline = useRef(0);
+  const disarm = () => { deadline.current = 0; setArmedUntil(0); };
+  useEffect(() => {
+    if (armedUntil === 0) return;
+    const timeout = setTimeout(disarm, Math.max(0, armedUntil - Date.now()));
+    const app = AppState.addEventListener("change", (state) => { if (state !== "active") disarm(); });
+    return () => { clearTimeout(timeout); app.remove(); };
+  }, [armedUntil]);
+  useEffect(() => { if (disabled) disarm(); }, [disabled]);
+  const armed = armedUntil > 0 && !disabled;
+  return <Pressable accessibilityRole="button" accessibilityLabel={`${armed ? "确认停止任务" : "停止任务"}，${label}`}
+    accessibilityState={{ disabled }} disabled={disabled} onPress={() => {
+      if (deadline.current > Date.now()) {
+        disarm();
+        onStop();
+      } else {
+        deadline.current = Date.now() + 3000;
+        setArmedUntil(deadline.current);
+      }
+    }}
+    style={({ pressed }) => ({ minWidth: 44, minHeight: 44, paddingHorizontal: armed ? metrics.space.sm : 0,
+      alignItems: "center", justifyContent: "center", borderRadius: metrics.radius.chip,
+      backgroundColor: armed || pressed ? colors.dangerSoft : "transparent", opacity: disabled ? 0.42 : 1 })}>
+    {armed ? <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.danger, weight: "600" })}>确认停止</Text>
+      : <StopIcon size={10} color={colors.danger} />}
+  </Pressable>;
 }
 
 export interface JobOutputViewProps {
@@ -80,7 +117,8 @@ export function JobOutputView({
               {`${displayJob.kind} · 总输出 ${formatByteSize(displayJob.output.total)}`}
             </Text>
           </View>
-          <Badge label={JOB_STATUS_LABELS[displayJob.status]} tone={jobStatusTone(displayJob.status)} />
+          <JobStatusBadge status={displayJob.status} />
+          {canKill && displayJob.status === "running" && onKill ? <JobStopButton label={jobSummaryLabel(displayJob)} disabled={busy} onStop={onKill} /> : null}
         </View>
         {displayJob.progress ? <Text style={muted}>{displayJob.progress}</Text> : null}
         {displayJob.detail ? <Text selectable style={text(fonts.tiny, { color: colors.textTertiary })}>{displayJob.detail}</Text> : null}
@@ -100,9 +138,6 @@ export function JobOutputView({
           ) : null}
           {buffer?.plainText && onCopyText ? (
             <ActionButton label="复制输出" size="sm" disabled={loading} onPress={() => onCopyText(buffer.plainText)} />
-          ) : null}
-          {canKill && displayJob.status === "running" && onKill ? (
-            <ActionButton label="停止任务" size="sm" variant="danger" disabled={busy} onPress={onKill} />
           ) : null}
         </View>
       </Card>

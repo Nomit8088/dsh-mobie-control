@@ -86,6 +86,10 @@ export function appendJobOutput(
   };
 }
 
+export function jobSummaryLabel(job: SessionJob): string {
+  return job.label.trim().split(/\r\n|[\r\n]/, 1)[0] || job.kind || job.id;
+}
+
 export function oldestRecordSeq(records: readonly SessionRecord[]): number | undefined {
   let oldest: number | undefined;
   for (const record of records) {

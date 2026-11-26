@@ -45,6 +45,7 @@ import { PermissionPresetIcon, SessionPermissionPicker, SessionPresetPicker } fr
 import { imageFilenameWithExt, isHighRiskPermissionPreset, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { SessionActionIcon } from "../ui/codex/SessionActionIcon.tsx";
+import { isLiveJob, SessionActivityList, type ActivitySelection } from "../ui/codex/SessionActivityList.tsx";
 import { SessionProgressStrip } from "../ui/codex/SessionProgressStrip.tsx";
 import { SessionQueueDock } from "../ui/codex/SessionQueueDock.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
@@ -272,6 +273,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [forkNotice, setForkNotice] = useState("");
   const [pendingApproval, setPendingApproval] = useState<Pending | null>(null);
   const [goalDraft, setGoalDraft] = useState<{ id: string; revision: number; text: string } | null>(null);
+  const [expandedActivity, setExpandedActivity] = useState<ActivitySelection | null>(null);
   const [jobDetail, setJobDetail] = useState<JobDetailState | null>(null);
   const jobDetailRef = useRef(jobDetail);
   jobDetailRef.current = jobDetail;
@@ -476,9 +478,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const projectedGoal = state.chat?.goal;
   const directGoal = state.goal?.goal;
   const currentGoal = state.goal === null ? projectedGoal : directGoal;
-  const hasPlan = Boolean(currentGoal || state.chat?.todos?.length);
+  const todos = state.chat?.todos?.filter((item) => item.content.trim().length > 0) ?? [];
+  const hasPlan = Boolean(currentGoal || todos.length);
   const canLoadGoal = state.caps.includes("session/goal/get");
   const canReadActivities = state.caps.includes("session/activity");
+  const canReadJobOutput = state.activity?.support.jobOutput === true && state.caps.includes("session/job/output");
+  const canStopJob = state.activity?.support.jobKill === true && state.caps.includes("session/job/kill");
   const showActivities = settings.showSessionActivities && canReadActivities;
   const observeGoal = canLoadGoal && (settings.showSessionGoal || sheet === "plan");
   const projectedGoalId = projectedGoal?.id;
@@ -803,6 +808,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       return next;
     });
   };
+  const clearJobOutput = () => {
+    jobDetailVersion.current += 1;
+    jobDetailRef.current = null;
+    setJobDetail(null);
+  };
+  const clearActivitySelection = () => {
+    setExpandedActivity(null);
+    clearJobOutput();
+  };
   const popSheet = () => {
     Keyboard.dismiss();
     setNotice("");
@@ -810,9 +824,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       fileAttempt.current = null;
       setFileStatus(null);
       business.closeFile();
-    } else if (sheetOpenRef.current === "job-output") {
-      jobDetailVersion.current += 1;
-      setJobDetail(null);
+    } else if (sheetOpenRef.current === "activity") {
+      clearActivitySelection();
     } else if (sheetOpenRef.current === "subagent-history") {
       subagentVersion.current += 1;
       setSubagentDetail(null);
@@ -827,20 +840,20 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       setFileStatus(null);
       business.closeFile();
     }
-    jobDetailVersion.current += 1;
+    clearActivitySelection();
     subagentVersion.current += 1;
-    setJobDetail(null);
     setSubagentDetail(null);
     sheetOpenRef.current = null;
     updateSheetStack(() => []);
   };
+  const refreshActivity = () => run(async () => { await business.refreshActivity(); }, "暂时无法读取子代理与后台任务");
   const openActivitySheet = (fromDetails = false) => {
     if (fromDetails) pushSheet("activity");
     else openSheet("activity");
-    run(async () => { await business.refreshActivity(); }, "暂时无法读取子代理与后台任务");
+    refreshActivity();
   };
   const loadJobOutput = (job: SessionJob, fromStart = false) => {
-    if (!current() || !state.caps.includes("session/job/output")) return;
+    if (!current() || !canReadJobOutput) return;
     const version = ++jobDetailVersion.current;
     const existing = jobDetailRef.current;
     const isSameJob = existing?.job.id === job.id;
@@ -849,7 +862,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       job: previous?.job.id === job.id ? previous.job : job,
       buffer: fromStart || previous?.job.id !== job.id ? null : previous.buffer,
       loading: true,
-      autoRefresh: previous?.job.id === job.id ? previous.autoRefresh : job.status === "running",
+      autoRefresh: previous?.job.id === job.id ? previous.autoRefresh : isLiveJob(job.status),
     }));
     void business.readJobOutput(job.id, { from }).then((response) => {
       if (!current() || version !== jobDetailVersion.current) return;
@@ -860,7 +873,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           job: response.job,
           buffer,
           loading: false,
-          autoRefresh: response.job.status === "running" && (previous?.autoRefresh ?? false),
+          autoRefresh: isLiveJob(response.job.status) && (previous?.autoRefresh ?? false),
         };
       });
     }).catch((error: unknown) => {
@@ -873,22 +886,60 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       } : null);
     });
   };
+  const selectActivity = (next: ActivitySelection) => {
+    const collapse = expandedActivity?.kind === next.kind && expandedActivity.id === next.id;
+    clearJobOutput();
+    setExpandedActivity(collapse ? null : next);
+    if (!collapse && next.kind === "job") {
+      const job = state.activity?.jobs.find((item) => item.id === next.id);
+      if (job) loadJobOutput(job, true);
+    }
+  };
   const openJobOutput = (job: SessionJob) => {
     pushSheet("job-output");
-    loadJobOutput(job, true);
+    const details = jobDetailRef.current;
+    if (details?.job.id !== job.id || details.error) loadJobOutput(job, details?.job.id !== job.id);
   };
+  const stopJob = (job: SessionJob) => run(async () => {
+    const latest = business.getSnapshot().activity?.jobs.find((item) => item.id === job.id);
+    if (latest?.status !== "running") return;
+    await business.killJob(job.id);
+    if (!current()) return;
+    const refreshed = await business.refreshActivity().catch(() => null);
+    if (!current()) return;
+    const openDetails = jobDetailRef.current;
+    if (openDetails?.job.id === job.id) {
+      loadJobOutput(refreshed?.jobs.find((item) => item.id === job.id) ?? openDetails.job);
+    }
+    return "已请求停止任务";
+  }, "暂时无法停止任务");
+  const observingJob = sheet === "job-output" || (sheet === "activity" && expandedActivity?.kind === "job" &&
+    state.activity?.jobs.some((job) => job.id === expandedActivity.id));
   useEffect(() => {
-    if (sheet !== "job-output" || !jobDetail?.autoRefresh || jobDetail.job.status !== "running") return;
+    if (!observingJob || !canReadJobOutput || !jobDetail?.autoRefresh || !isLiveJob(jobDetail.job.status)) return;
+    const observedSheet = sheet;
+    const observedId = jobDetail.job.id;
     const timer = setInterval(() => {
       const latest = jobDetailRef.current;
-      if (!current() || sheetOpenRef.current !== "job-output" || !latest || !latest.autoRefresh || latest.loading || AppState.currentState !== "active") {
-        return;
-      }
-      if (latest.job.status !== "running") return;
-      loadJobOutput(latest.job, false);
+      if (!current() || action.current || sheetOpenRef.current !== observedSheet || latest?.job.id !== observedId || !latest.autoRefresh ||
+        latest.loading || !isLiveJob(latest.job.status) || AppState.currentState !== "active") return;
+      loadJobOutput(latest.job);
     }, 2500);
     return () => clearInterval(timer);
-  }, [sheet, jobDetail?.autoRefresh, jobDetail?.job.id, jobDetail?.job.status]);
+  }, [sheet, observingJob, canReadJobOutput, jobDetail?.autoRefresh, jobDetail?.job.id, jobDetail?.job.status]);
+  const observingLiveOutput = observingJob && canReadJobOutput && jobDetail?.autoRefresh && isLiveJob(jobDetail.job.status);
+  const hasLiveActivity = state.activity?.jobs.some((job) => isLiveJob(job.status)) === true ||
+    state.activity?.subagents.some((agent) => agent.activity === "running") === true;
+  useEffect(() => {
+    if (sheet !== "activity" || !canReadActivities || !hasLiveActivity || observingLiveOutput) return;
+    let loading = false;
+    const timer = setInterval(() => {
+      if (loading || action.current || !current() || sheetOpenRef.current !== "activity" || AppState.currentState !== "active") return;
+      loading = true;
+      void business.refreshActivity().catch(() => undefined).finally(() => { loading = false; });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [business, owner, sessionId, sheet, canReadActivities, hasLiveActivity, observingLiveOutput]);
   const openSubagentHistory = (subagent: SessionSubagent) => {
     if (!current() || !state.caps.includes("session/activity/history")) return;
     const version = ++subagentVersion.current;
@@ -1138,10 +1189,14 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const resumePlan = paused || currentGoal?.phase === "blocked" || directGoal?.activation === "disarmed";
   const planStatus = paused ? "已暂停" : currentGoal?.phase === "blocked" ? "受阻" : currentGoal?.phase === "complete" ? "已完成"
     : resumePlan ? "待继续" : currentGoal?.phase === "active" ? "进行中" : "";
-  const todoCount = state.chat?.todos?.length ?? 0;
-  const todosComplete = state.chat?.todos?.filter((item) => item.status === "completed").length ?? 0;
+  const todoCount = todos.length;
+  const todosComplete = todos.filter((item) => item.status === "completed").length;
+  const planTitle = !currentGoal && todoCount > 0 ? "待办" : "计划";
+  const todoProgress = todoCount > 0 ? `${todosComplete}/${todoCount}` : undefined;
+  const planSummary = currentGoal ? [planStatus, todoProgress].filter(Boolean).join(" · ") :
+    todoProgress ? `${todoProgress} 已完成` : "";
   const runningActivities = state.activity === null ? null : state.activity.subagents.filter((agent) => agent.activity === "running").length +
-    state.activity.jobs.filter((job) => job.status === "running").length;
+    state.activity.jobs.filter((job) => isLiveJob(job.status)).length;
   const planEditor = editingPlan && <View style={{ padding: metrics.space.sm, gap: metrics.space.xs }}>
     <TextInput accessibilityLabel="编辑计划" multiline editable={!busy} value={editingPlan.text} maxLength={GOAL_MAX_OBJECTIVE_CHARS}
       onChangeText={(value) => setGoalDraft({ ...editingPlan, text: value })} style={[input, { minHeight: 44, maxHeight: 120 }]} />
@@ -1160,25 +1215,22 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </ComposerIconButton>}
     <ComposerIconButton label="删除计划" disabled={busy} onPress={() => confirmPlanDeletion(planRef)}><SessionActionIcon kind="delete" /></ComposerIconButton>
   </>;
-  const showPlan = settings.showSessionGoal && (hasPlan || canLoadGoal && state.goal === null);
+  const showPlan = settings.showSessionGoal && hasPlan;
   const sessionPanels = (showPlan || showActivities) && <Card style={{ ...cardGroup, marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs }}>
-    {showPlan && (editingPlan ? planEditor : <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", paddingLeft: metrics.space.sm }}>
-      <Pressable accessibilityRole="button" accessibilityLabel={["查看计划", planStatus, currentGoal?.objective].filter(Boolean).join("，")}
-        onPress={() => openSheet("plan")} style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row",
-          alignItems: "center", gap: metrics.space.xs, opacity: pressed ? 0.65 : 1 })}>
-        <SessionActionIcon kind="goal" />
-        <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{!currentGoal && todoCount > 0 ? "待办" : "计划"}</Text>
-        <Text numberOfLines={1} style={text(fonts.tiny, { color: paused ? colors.warn : colors.textSecondary, flex: 1 })}>
-          {[planStatus, currentGoal?.objective || (todoCount > 0 ? `任务 ${todosComplete}/${todoCount}` : "")].filter(Boolean).join(" · ")}
-        </Text>
-      </Pressable>
-      {planControls}
-    </View>)}
+    {showPlan && <Pressable accessibilityRole="button" accessibilityLabel={[`查看${planTitle}`, planSummary].filter(Boolean).join("，")}
+      onPress={() => openSheet("plan")} style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center",
+        gap: metrics.space.sm, paddingHorizontal: metrics.space.md, backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+      <SessionActionIcon kind="goal" />
+      <Text style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{planTitle}</Text>
+      {planSummary ? <Text numberOfLines={1} style={text(fonts.tiny, { color: paused ? colors.warn : colors.textSecondary, flexShrink: 1 })}>{planSummary}</Text> : null}
+      <ChevronRightIcon color={colors.textSecondary} />
+    </Pressable>}
     {showActivities && <Pressable accessibilityRole="button" onPress={() => openActivitySheet()} style={({ pressed }) => ({
       minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.md,
       borderTopWidth: showPlan ? 1 : 0, borderTopColor: colors.hairline, backgroundColor: pressed ? colors.bgPill : "transparent",
     })}>
-      <Text style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>子代理与后台任务</Text>
+      <SessionActionIcon kind="activity" />
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>子代理与后台任务</Text>
       {runningActivities !== null && <Text style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>
         {runningActivities > 0 ? `${runningActivities} 项运行中` : "暂无运行中"}
       </Text>}
@@ -1221,7 +1273,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               pushSheet("files");
               if (business.getSnapshot().files === null) refreshFiles();
             }} />}
-            {planInDetails && menu("计划", "plan", planStatus || undefined)}
+            {planInDetails && menu(planTitle, "plan", planSummary || undefined)}
             {queueInDetails && menu("发送队列", "queue", queue && queueStripSummary(queue, 0, { online: true, supported: true }))}
             {activitiesInDetails && <SheetRow title="子代理与后台任务" onPress={() => openActivitySheet(true)}
               trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
@@ -1254,14 +1306,16 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       break;
     case "plan":
       sheetBody = <>
-        {currentGoal?.objective && <Card>
-          <Text selectable style={text(fonts.body, { color: colors.text })}>{currentGoal.objective}</Text>
+        {currentGoal && <Card>
+          {planStatus ? <View style={{ alignSelf: "flex-start" }}><Badge label={planStatus}
+            tone={resumePlan ? "warn" : currentGoal.phase === "active" ? "running" : "idle"} /></View> : null}
+          {currentGoal.objective ? <Text selectable style={text(fonts.body, { color: colors.text })}>{currentGoal.objective}</Text> : null}
           {currentGoal.blockedReason && <Text style={text(fonts.small, { color: colors.warn })}>{currentGoal.blockedReason.message}</Text>}
+          {editingPlan ? planEditor : planControls && <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end" }}>
+            {planControls}
+          </View>}
         </Card>}
-        {!settings.showSessionGoal && (editingPlan ? planEditor : planControls && <Card>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end" }}>{planControls}</View>
-        </Card>)}
-        <SessionProgressStrip todos={state.chat?.todos} />
+        <SessionProgressStrip todos={todos} />
         {state.caps.includes("session/goal/get") && <ActionButton label="刷新计划" size="sm" disabled={busy}
           onPress={() => run(async () => { await business.loadGoal(); }, "暂时无法刷新计划")} />}
         {!hasPlan && <Text style={muted}>暂无计划</Text>}
@@ -1274,70 +1328,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           onPress={() => run(() => business.refreshProjections(), "暂时无法刷新发送队列")} />}
       </>;
       break;
-    case "activity": {
-      sheetBody = <>
-        {state.caps.includes("session/activity") && <Card>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-            <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>子代理与后台任务</Text>
-            <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => run(async () => {
-              const activity = await business.refreshActivity();
-              return `活动已刷新 · 子代理 ${activity.subagents.length} · 任务 ${activity.jobs.length}`;
-            })} />
-          </View>
-          {state.activity && state.activity.subagents.length === 0 && state.activity.jobs.length === 0 && (
-            <Text style={muted}>当前没有运行中的子代理或后台任务</Text>
-          )}
-          {state.activity?.subagents.map((agent) => (
-            <View
-              key={agent.id}
-              style={{
-                gap: metrics.space.xs,
-                paddingTop: metrics.space.xs,
-                paddingLeft: Math.min(3, Math.max(0, agent.depth - 1)) * 12,
-                borderTopWidth: 1,
-                borderTopColor: colors.hairline,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-                <Text style={text(fonts.small, { color: colors.text, weight: "500", flex: 1 })}>{`子代理 · ${agent.label ?? agent.id}`}</Text>
-                <Badge label={agent.activity} tone={agent.activity === "running" ? "running" : "idle"} />
-              </View>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-                <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
-                  {`${agent.mode}${agent.diagnostic ? ` · ${agent.diagnostic}` : ""}`}
-                </Text>
-                {agent.historyAvailable && state.caps.includes("session/activity/history") && (
-                  <ActionButton label="查看记录" size="sm" disabled={busy} onPress={() => openSubagentHistory(agent)} />
-                )}
-              </View>
-            </View>
-          ))}
-          {state.activity?.jobs.map((job) => (
-            <View key={job.id} style={{ gap: metrics.space.xs, paddingTop: metrics.space.xs, borderTopWidth: 1, borderTopColor: colors.hairline }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-                <Text style={text(fonts.small, { color: colors.text, weight: "500", flex: 1 })}>{job.label}</Text>
-                <Badge label={job.status} tone={job.status === "running" ? "running" : job.status === "failed" ? "danger" : "idle"} />
-              </View>
-              <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
-                {`${job.kind} · 输出 ${formatByteSize(job.output.total)}`}
-              </Text>
-              {job.progress ? <Text style={muted}>{job.progress}</Text> : null}
-              {job.detail ? <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{job.detail}</Text> : null}
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-                {state.activity?.support.jobOutput === true && state.caps.includes("session/job/output") && (
-                  <ActionButton label="查看输出" size="sm" disabled={busy} onPress={() => openJobOutput(job)} />
-                )}
-                {state.activity?.support.jobKill === true && job.status === "running" && state.caps.includes("session/job/kill") && (
-                  <ActionButton label={`停止 ${job.label}`} size="sm" variant="danger" disabled={busy}
-                    onPress={() => run(async () => { await business.killJob(job.id); return "已请求停止任务"; })} />
-                )}
-              </View>
-            </View>
-          ))}
-        </Card>}
-      </>;
+    case "activity":
+      sheetBody = canReadActivities ? <SessionActivityList activity={state.activity} selection={expandedActivity}
+        output={expandedActivity?.kind === "job" && jobDetail?.job.id === expandedActivity.id ? jobDetail : null}
+        canReadOutput={canReadJobOutput} canReadHistory={state.caps.includes("session/activity/history")} canStop={canStopJob}
+        busy={busy} onSelect={selectActivity} onOutput={openJobOutput} onHistory={openSubagentHistory} onStop={stopJob} /> : null;
       break;
-    }
     case "job-output":
       sheetBody = jobDetail && (
         <JobOutputView
@@ -1346,20 +1342,14 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           loading={jobDetail.loading}
           error={jobDetail.error}
           busy={busy}
-          canKill={state.activity?.support.jobKill === true && state.caps.includes("session/job/kill")}
+          canKill={canStopJob && state.activity?.jobs.some((job) => job.id === jobDetail.job.id && job.status === "running") === true}
           autoRefresh={jobDetail.autoRefresh}
           onToggleAutoRefresh={() => setJobDetail((previous) => previous ? { ...previous, autoRefresh: !previous.autoRefresh } : null)}
           onRefresh={(fromStart = false) => {
             if (jobDetailRef.current) loadJobOutput(jobDetailRef.current.job, fromStart);
           }}
           onCopyText={copyText}
-          onKill={state.activity?.support.jobKill === true && jobDetail.job.status === "running" && state.caps.includes("session/job/kill")
-            ? () => run(async () => {
-              await business.killJob(jobDetail.job.id);
-              if (jobDetailRef.current) loadJobOutput(jobDetailRef.current.job, false);
-              return "已请求停止任务";
-            })
-            : undefined}
+          onKill={() => stopJob(jobDetail.job)}
         />
       );
       break;
@@ -1596,7 +1586,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           if (!compactDraft) { send(); return; }
           const value = latestDraft.current.text;
           executeCompact({ at: { mark: "/", query: "compact", leading: true, quoted: false, start: 0, end: value.length }, value });
-        }} onSendOptions={!compactDraft && activeTurn && state.following ? () => openSheet("send-options") : undefined}
+        }} reserveSendOptions onSendOptions={!compactDraft && activeTurn && state.following ? () => openSheet("send-options") : undefined}
         onAttachments={() => openSheet("attachments")} onVoice={startVoice}
         modelControl={{ label: currentModelOption?.label ?? currentModel?.model ?? "模型设置",
           effort: currentModel && (currentModel.reasoningEffort !== undefined || currentModelOption?.reasoningEfforts?.length) ?
@@ -1674,7 +1664,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       onExecute={executeCommand} onInsertSkill={insertSkill} />}
     {sheet !== null && sheet !== "model" && sheet !== "permission" && sheet !== "preset" && sheet !== "commands" && sheet !== "preview" && (
       <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
-        title={sheetTitles[sheet]} bottomInset={insets.bottom}
+        title={sheet === "plan" ? planTitle : sheetTitles[sheet]} bottomInset={insets.bottom}
+        headerAction={sheet === "activity" && canReadActivities ? <ComposerIconButton label="刷新活动" disabled={busy} onPress={refreshActivity}>
+          <RefreshIcon color={colors.textSecondary} />
+        </ComposerIconButton> : undefined}
         avoidKeyboard={sheet === "plan" || sheet === "queue" || sheet === "activity"}>
         <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
           {sheetBody}
