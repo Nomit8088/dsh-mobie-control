@@ -30,6 +30,26 @@ const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 // Captured once per module evaluation. A different bridge copy cannot consume registrations.
 const providerSha256 = hash(readFileSync(new URL(import.meta.url)));
 const bridgeVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+export function implementationOwner(impl) {
+    return impl?.ctx?.fiber ?? impl?.fiber;
+}
+/** Normalize listed sessions to the location-bearing shape catalogs verify. */
+export function withSessionLocations(rows, locate) {
+    if (typeof locate !== "function")
+        return rows;
+    return rows.map(row => {
+        if (row.location?.path)
+            return row;
+        try {
+            const path = locate(row.header)?.path;
+            return path ? { ...row, location: { kind: "jsonl", path } } : row;
+        }
+        catch {
+            // A header without a resolvable artifact path stays unmatched (fail closed).
+            return row;
+        }
+    });
+}
 function physical(root) {
     if (!isAbsolute(root))
         throw new Error("provider: absolute history root required");
@@ -136,7 +156,7 @@ export async function apply(ctx, config) {
             return { identity: false, cleanup: async () => { } };
         }
         const impl = ctx.reflect?._getImpl?.("sessionPersistence", true);
-        if (!impl || child.uid === null || impl.ctx.fiber.parent?.fiber?.uid !== child.uid) {
+        if (!impl || child.uid === null || implementationOwner(impl)?.parent?.fiber?.uid !== child.uid) {
             warn("mobile-platform-provider: keeping sessionPersistence active without platform provider identity (provider: JSONL registration owner mismatch)");
             return { identity: false, cleanup: async () => { } };
         }
@@ -179,8 +199,9 @@ export async function apply(ctx, config) {
             if (existingRoot.path !== root.path || existingRoot.key !== root.key) {
                 throw new Error("provider: existing persistence root mismatch");
             }
-            if (existing.ctx?.fiber?.runtime?.name !== "session-persistence-jsonl-service"
-                || existing.ctx?.fiber?.parent?.fiber?.runtime?.name !== "session-persistence-jsonl") {
+            const existingOwner = implementationOwner(existing);
+            if (existingOwner?.runtime?.name !== "session-persistence-jsonl-service"
+                || existingOwner.parent?.fiber?.runtime?.name !== "session-persistence-jsonl") {
                 throw new Error("provider: existing persistence fiber owner mismatch");
             }
             const token = Object.freeze({});
@@ -277,6 +298,6 @@ export async function bindPlatformProvider(options) {
             const rows = await mount.backend.list();
             if (!identity())
                 throw new Error("provider: changed during list");
-            return rows;
+            return withSessionLocations(rows, mount.backend.locate?.bind(mount.backend));
         } });
 }

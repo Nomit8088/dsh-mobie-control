@@ -63,7 +63,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 
 在 `mobile-platform-provider` 行看到 `provider: absolute history root required` 时，检查该行的 `root` 是否为空或使用了相对路径。修正后重启对应 profile。如果 Bridge 同时报告 `platform provider identity unavailable`，检查 `platformHistoryRoot` 是否已配置、是否指向同一目录，以及 provider 行是否已成功加载。Bridge 启动和托管业务准入分别核对。
 
-当前 provider 支持 DSH `0.2.x`（patch 至少 1）与 Cordis `4.x`，在启动时使用真实安装产物的摘要、原历史目录物理身份及服务 fiber 核对组合。运行期间产物、目录身份或 fiber 漂移会阻断核验。目录物理身份使用 inode 与创建时间，不包含 `st_dev`：后者是挂载标识，macOS 重启或卷变化会重新分配，曾使固定 owner 与目录清单在重启后失配、平台面启动失败并让 `/mobile/v3` 返回 503。旧记录仍带包含 `st_dev` 的身份时，Bridge 在挂载号区间内核对同一 inode 与创建时间后沿用原固定域 ID，避免网关已签策略失效；无法核对时仍 fail-closed。固定 owner 的实例级独享还需中心整域认领和新鲜 checkpoint。监听绑定后 Bridge 以标准 base64 SPKI pin 上报 `/mobile/v3` endpoint，真正准入由当前域授权决定。[Provider 源码](../../packages/dsh-mobile-bridge/src/platform-provider.ts) · [平台接线](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
+当前 provider 支持 DSH `0.2.x`（patch 至少 1）与 Cordis `4.x`，在启动时使用真实安装产物的摘要、原历史目录物理身份及服务 fiber 核对组合。Cordis `4.0.x` 的服务实现记录把所属 fiber 放在 `fiber`，`4.1.x` 放在 `ctx.fiber`，两者都按其 JSONL 子 fiber 归属核对。旧宿主 `list()` 不提供 `location` 时用后端 `locate()` 补齐绝对路径供目录扫描，解析不了的行仍按未匹配阻断。运行期间产物、目录身份或 fiber 漂移会阻断核验。目录物理身份使用 inode 与创建时间，不包含 `st_dev`：后者是挂载标识，macOS 重启或卷变化会重新分配，曾使固定 owner 与目录清单在重启后失配、平台面启动失败并让 `/mobile/v3` 返回 503。旧记录仍带包含 `st_dev` 的身份时，Bridge 在挂载号区间内核对同一 inode 与创建时间后沿用原固定域 ID，避免网关已签策略失效；无法核对时仍 fail-closed。固定 owner 的实例级独享还需中心整域认领和新鲜 checkpoint。监听绑定后 Bridge 以标准 base64 SPKI pin 上报 `/mobile/v3` endpoint，真正准入由当前域授权决定。[Provider 源码](../../packages/dsh-mobile-bridge/src/platform-provider.ts) · [平台接线](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
 
 #### 切换到 v3 与部署前置检查
 

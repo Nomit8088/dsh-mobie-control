@@ -9,13 +9,22 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
 }>>, "plain">;
 export declare const serviceName = "mobilePlatformProviderIdentity";
 type Lookup = (name: string) => unknown;
+interface ListedSession {
+    header: {
+        id: string;
+        cwd?: string;
+    };
+    location?: {
+        kind?: string;
+        path?: string;
+    };
+}
 interface Backend {
     identity: symbol;
-    list(): Promise<readonly {
-        header: {
-            id: string;
-        };
-    }[]>;
+    list(): Promise<readonly ListedSession[]>;
+    locate?(header: ListedSession["header"]): {
+        path?: string;
+    } | undefined;
     name?: string;
     root?: string;
 }
@@ -30,6 +39,13 @@ interface Fiber {
     };
     dispose(): Promise<void>;
 }
+interface ServiceImpl {
+    value: Backend;
+    fiber?: Fiber;
+    ctx?: {
+        fiber: Fiber;
+    };
+}
 interface PluginContext {
     get: Lookup;
     provide(name: string, value: object): unknown;
@@ -38,12 +54,7 @@ interface PluginContext {
         warn(message: string): void;
     };
     reflect: {
-        _getImpl(name: string, strict: boolean): {
-            value: Backend;
-            ctx: {
-                fiber: Fiber;
-            };
-        } | undefined;
+        _getImpl(name: string, strict: boolean): ServiceImpl | undefined;
     };
     on?(event: "internal/service", listener: (name: string, value: unknown) => void): (() => void) | undefined;
 }
@@ -51,6 +62,9 @@ export type ProviderReader = {
     get: Lookup;
     reflect?: PluginContext["reflect"];
 };
+export declare function implementationOwner(impl: ServiceImpl | undefined): Fiber | undefined;
+/** Normalize listed sessions to the location-bearing shape catalogs verify. */
+export declare function withSessionLocations(rows: readonly ListedSession[], locate: Backend["locate"]): readonly ListedSession[];
 export declare function apply(ctx: PluginContext, config: {
     runtimeRoot: string;
     root: string;

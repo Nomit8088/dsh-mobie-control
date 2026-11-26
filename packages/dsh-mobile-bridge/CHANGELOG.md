@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 修复在 DSH `0.2.1-rc.2`（Cordis 4.0.5）上 `dsh web` 启动失败的问题：Cordis 4.0.x 的服务实现记录直接暴露 `fiber`，4.1.x 暴露 `ctx.fiber`，`mobile-platform-provider` 现同时接受两种形态，仍要求归属为本插件挂载的 JSONL 子 fiber，失配继续 fail-closed。旧宿主 `list()` 不返回 `location` 时按后端 `locate()` 补齐绝对产物路径，使历史目录 catalog 可在同一根上核对；无法解析的行保持未匹配并阻断。
+
 - 修复物理域身份包含 `st_dev` 导致 macOS 重启或挂载变化后固定 owner 记录与目录清单失配、平台面启动失败且 `/mobile/v3` 返回 503 的问题。域身份改用 inode + 创建时间；旧记录在挂载号区间内核对同一 inode/创建时间后沿用原固定域 ID，避免网关已签策略失效，无法核对的记录仍 fail-closed。
 
 - `/compact` 使用独立的执行时限，允许生成长会话摘要。
