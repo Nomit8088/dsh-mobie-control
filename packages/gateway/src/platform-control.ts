@@ -836,11 +836,18 @@ export class PlatformControl {
     return this.insertOperation(deliveryOperation, host.hostId);
   }
 
+  private hasPendingDelivery(hostId: string): boolean {
+    return !!this.get(`SELECT 1 FROM platform_control_outbox WHERE host_id=?
+      AND (ack IS NULL OR json_extract(ack,'$.status')='unknown') LIMIT 1`, hostId);
+  }
+
+  consoleHostSettled(host: PlatformInstance): boolean {
+    return host.pendingModeOperationId === null && !this.hasPendingDelivery(host.hostId);
+  }
+
   private requireSettled(host: PlatformInstance): void {
     requirePlatform(host.pendingModeOperationId === null, 'instance/mode-blocked');
-    const pending = this.get(`SELECT 1 FROM platform_control_outbox WHERE host_id=?
-      AND (ack IS NULL OR json_extract(ack,'$.status')='unknown') LIMIT 1`, host.hostId);
-    requirePlatform(!pending, 'revision/conflict');
+    requirePlatform(!this.hasPendingDelivery(host.hostId), 'revision/conflict');
   }
 
   private validateMode(host: PlatformInstance, operation: Extract<ControlOperation, { type: 'instance.mode.set' }>): void {
@@ -1445,6 +1452,11 @@ export class PlatformControl {
 
   leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'> {
     return this.store.transaction(now => this.liveLeaseSubject(input, now, true).claims);
+  }
+
+  /** Read authorization uses the authenticated connection's lease and absolute login deadline. */
+  resourceEligibility(input: LeaseEligibilityInput, now: number): Omit<BusinessLease, 'leaseId'> {
+    return this.liveLeaseSubject(input, now, false).claims;
   }
 
   /** Recheck a verified owner lease against live authority in the receipt signing transaction. */

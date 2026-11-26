@@ -1,0 +1,57 @@
+import { CONSOLE_ROUTES, escape, form, hidden, page } from "./platform-console.js";
+import { hostPath, operationPath, phonePath, reviewReceipt, userPath } from "./platform-console-control.js";
+import { newNasId } from "./platform-nas.js";
+import { RELATIONSHIP_SCRIPT } from "./platform-console-relationship-script.js";
+export const relationshipsPath = '/console/relationships';
+export const relationshipControlPath = '/admin/relationships';
+export function consoleRelationships(context, accounts, instances, phones, resources, nas, selection = {}) {
+    const data = {
+        csrf: context.csrf, control: CONSOLE_ROUTES.control, relationshipControl: relationshipControlPath,
+        selectedAccount: selection.accountId ?? context.principal.account.accountId,
+        accounts: accounts.map(a => ({ id: a.accountId, kind: 'account', name: a.displayName, username: a.username, status: a.status, href: userPath(a.accountId) })),
+        phones: phones.map(p => ({ id: p.registrationId, kind: 'phone', name: p.alias ?? `手机 · ${p.deviceId.slice(-8)}`, accountId: p.accountId,
+            approval: p.approval, status: p.status, revision: p.revision, overlay: p.overlayStatus, href: phonePath(p.registrationId) })),
+        hosts: instances.map(({ view, access, settled }) => {
+            const { host } = view;
+            return { id: host.hostId, kind: 'host', name: view.displayName, mode: host.mode, approval: host.approval, status: host.status,
+                owner: host.exclusiveOwnerAccountId, contact: view.contact, policy: view.policy, sync: view.sync, revision: host.desiredRevision,
+                settled, href: hostPath(host.hostId), members: access.members, grants: access.grants };
+        }),
+        resources: resources.filter(r => r.status !== 'removed').map(r => ({ id: `${r.hostId}_${r.resourceId}`, kind: 'resource', name: r.displayName,
+            hostId: r.hostId, resourceId: r.resourceId, type: r.resourceType, status: r.status, revision: r.revision,
+            grants: r.grants, href: `${hostPath(r.hostId)}/resources/${r.resourceId}` })),
+        nas: nas.map(r => ({ id: r.resourceId, kind: 'nas', name: r.displayName, accounts: r.accounts, paths: r.paths })),
+    };
+    const json = JSON.stringify(data).replaceAll('<', '\\u003c');
+    const options = data.accounts.map(a => `<option value="${escape(a.id)}"${a.id === data.selectedAccount ? ' selected' : ''}>${escape(a.name)} · @${escape(a.username)}</option>`).join('');
+    const create = form(relationshipControlPath, context.csrf, hidden('type', 'nas.create') + hidden('resourceId', newNasId())
+        + hidden('workspaceAccount', data.selectedAccount) + '<label for="nas-name">共享目录名称</label><input id="nas-name" name="displayName" required maxlength="128" placeholder="例如 项目归档">', '登记 NAS 共享目录');
+    const resourceNotice = selection.resourceOperation ? `<p class="notice" role="status">资源授权已提交 <a href="${operationPath(selection.resourceOperation.operationId)}">查看操作与审计</a></p>` : '';
+    const body = `${reviewReceipt(selection.review)}${resourceNotice}${selection.saved ? '<p id="relationship-saved" class="notice" role="status">关联设置已保存。</p>' : ''}
+    ${selection.error ? `<p role="alert">${escape(selection.error)}</p>` : ''}
+    <div class="relationship" id="relationship" hidden>
+      <div class="relationship-bar">
+        <label for="relationship-account">聚焦账号 <select id="relationship-account">${options}</select></label>
+        <div class="relationship-views" role="group" aria-label="关系视图"><button type="button" id="relationship-instances" aria-pressed="true">实例访问</button><button type="button" id="relationship-resources" aria-pressed="false">资源访问</button></div>
+        <div class="relationship-views" role="group" aria-label="画布缩放"><button type="button" id="relationship-zoom-out" aria-label="缩小">−</button><output id="relationship-zoom">100%</output><button type="button" id="relationship-zoom-in" aria-label="放大">＋</button><button type="button" id="relationship-fit">适应画布</button></div>
+        <button type="button" id="relationship-review">待审核 <span id="relationship-review-count"></span></button>
+      </div>
+      <div class="relationship-work">
+        <div class="relationship-main">
+          <div class="relationship-canvas" id="relationship-canvas" role="region" tabindex="0" aria-label="账号关系画布"><div class="relationship-grid" id="relationship-grid"></div><canvas id="relationship-wires" aria-hidden="true"></canvas></div>
+          <div class="relationship-legend" id="relationship-legend" aria-label="关系图例"></div>
+          <div class="relationship-trays" id="relationship-trays">
+            <div class="relationship-tray-bar"><strong>可关联</strong><label for="relationship-receiver">实例接收方 <select id="relationship-receiver"></select></label></div>
+            <div class="relationship-tray"><h2>DSH 实例</h2><div id="relationship-host-tray"></div></div>
+            <div class="relationship-tray"><h2>NAS 共享目录</h2><div id="relationship-nas-tray"></div></div>
+            <div class="relationship-tray"><h2>实例上报资源</h2><div id="relationship-resource-tray"></div></div>
+          </div>
+        </div>
+        <aside class="relationship-inspector" id="relationship-inspector" aria-label="节点详情"></aside>
+      </div>
+      <details class="relationship-create" id="relationship-create"><summary>登记 NAS 共享目录</summary><p>同一共享目录只登记一次。登记后在详情中添加读取实例，把资源 ID 配置到对应 Bridge。</p>${create}</details>
+    </div>
+    <noscript><p>关系画布需要 JavaScript。仍可通过 <a href="${CONSOLE_ROUTES.users}">账号</a>、<a href="${CONSOLE_ROUTES.instances}">DSH 实例</a>和<a href="${CONSOLE_ROUTES.devices}">设备</a>办理日常管理。</p></noscript>
+    <script type="application/json" id="relationship-data">${json}</script>`;
+    return page('账号关系', body, context, relationshipsPath, `<script>${RELATIONSHIP_SCRIPT}</script>`, `<a class="button button-quiet" href="${CONSOLE_ROUTES.overview}">运行概览</a>`);
+}

@@ -1,9 +1,10 @@
 import { argon2, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
-  decideControlAdmission, isPlatformBase64url, parseControlOperation, parsePlatformUser,
+  decideControlAdmission, isPlatformBase64url, isPlatformPassword, isPlatformProfileUsername,
+  parseControlOperation, parsePlatformProfileNameRequest, parsePlatformUser,
   platformCanonicalJson, platformExact, platformInteger, PLATFORM_APP_ABSOLUTE_MS, PLATFORM_APP_ACCESS_MS,
   PLATFORM_REFRESH_RETRY_MS, PLATFORM_WEB_ABSOLUTE_MS, PLATFORM_WEB_IDLE_MS,
-  type ControlOperation, type OneTimeCredential, type PlatformUser,
+  type ControlOperation, type OneTimeCredential, type PlatformProfile, type PlatformUser,
 } from '@dsh-mobile/protocol';
 import { platformId, PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 import type { ControlIntent } from './platform-control.ts';
@@ -99,7 +100,6 @@ type RefreshRetry = {
   requestId: string; bodyDigest: string; expiresAt: number; monotonicDeadline: number; sessionId: string; accountId: string;
   fingerprint: string; reply: AppLogin; accessHash: string; refreshHash: string;
 };
-const USERNAME = /^[a-z0-9][a-z0-9._-]{2,63}$/;
 const CHECK_DIGEST = /^[a-f0-9]{64}$/;
 const REQUEST_ID = /^[a-zA-Z0-9._:-]{1,128}$/;
 const PHC_PREFIX = '$argon2id$v=19$m=65536,t=3,p=1$';
@@ -115,12 +115,6 @@ function secret(): string { return randomBytes(32).toString('base64url'); }
 
 function digestToken(token: string): string | null {
   return isPlatformBase64url(token, 32) ? sha256(token) : null;
-}
-
-function validPassword(password: string): boolean {
-  if (typeof password !== 'string' || password.length > 1024 || /[\ud800-\udfff]/u.test(password)) return false;
-  const bytes = Buffer.byteLength(password, 'utf8');
-  return bytes >= 8 && bytes <= 1024;
 }
 
 function base64(value: Buffer): string { return value.toString('base64').replace(/=+$/, ''); }
@@ -140,6 +134,11 @@ function accountView(user: UserRow): PlatformAccount {
     role: user.role, status: user.status, accountEpoch: user.account_epoch, accountRevision: user.account_revision,
     createdAt: user.created_at, updatedAt: user.updated_at,
   };
+}
+
+function profileView(account: PlatformAccount): PlatformProfile {
+  const { accountEpoch, ...profile } = account;
+  return profile;
 }
 
 function principalView(user: UserRow, session: SessionRow): PlatformPrincipal {
@@ -211,7 +210,7 @@ export class PlatformAuth {
   ): Promise<PlatformAccount> {
     const digest = digestToken(token);
     this.rateLimit('credential', source, digest, 30, 5);
-    requirePlatform(validPassword(password));
+    requirePlatform(isPlatformPassword(password));
     requirePlatform(digest, 'auth/invalid');
     this.store.transaction(now => this.availableCredential(digest, now, purpose));
     const hash = await this.hashPassword(password);
@@ -225,9 +224,9 @@ export class PlatformAuth {
   }
 
   async authenticate(username: string, password: string, source: string): Promise<VerifiedPassword> {
-    const name = typeof username === 'string' && USERNAME.test(username) ? username : null;
+    const name = isPlatformProfileUsername(username) ? username : null;
     this.rateLimit('login', source, name, 30, 8);
-    requirePlatform(validPassword(password), 'auth/invalid');
+    requirePlatform(isPlatformPassword(password), 'auth/invalid');
     const user = name ? this.findUserByName(name) : undefined;
     const storedHash = user?.status === 'active' ? user.password_hash : null;
     const matches = await this.passwordMatches(password, storedHash);
@@ -339,12 +338,27 @@ export class PlatformAuth {
     });
   }
 
+  selfProfile(principal: PlatformPrincipal): PlatformProfile {
+    return this.store.transaction(now => profileView(accountView(this.currentActor(principal, now))));
+  }
+
+  changeDisplayName(principal: PlatformPrincipal, input: unknown): PlatformProfile {
+    const patch = parsePlatformProfileNameRequest(input);
+    requirePlatform(patch);
+    return this.store.transaction(now => {
+      const user = this.currentActor(principal, now);
+      return profileView(this.applyAccountPatch(principal, user, patch, now));
+    });
+  }
+
   async changePassword(principal: PlatformPrincipal, currentPassword: string, newPassword: string, source: string): Promise<void> {
     this.rateLimit('password-change', source, principal.account.accountId, 30, 8);
-    requirePlatform(validPassword(newPassword));
-    requirePlatform(validPassword(currentPassword), 'auth/invalid');
+    requirePlatform(isPlatformPassword(newPassword));
+    // App distinguishes a rejected current password from a request that lost its authenticated session.
+    const invalidPassword = () => new PlatformHttpError('auth/invalid', principal.clientType === 'app' ? 403 : 401);
+    if (!isPlatformPassword(currentPassword)) throw invalidPassword();
     const initial = this.store.transaction(now => this.currentActor(principal, now));
-    requirePlatform(await this.passwordMatches(currentPassword, initial.password_hash), 'auth/invalid');
+    if (!await this.passwordMatches(currentPassword, initial.password_hash)) throw invalidPassword();
     const hash = await this.hashPassword(newPassword);
     this.store.transaction(now => {
       const user = this.currentActor(principal, now);

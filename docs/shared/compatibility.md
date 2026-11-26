@@ -23,6 +23,8 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | 工作区、控制投影、排队、会话目标 | 按各方法的 capability 降级。旧目标投影只读，运行时自动继续状态需要实际 `goals` 服务与 activation。 |
 | 通知 | `notification/subscribe` 协商后才发送 `notification/event`；使用独立 `hostBootId + seq`，重启或游标越界静默建立新基线。`notification/pending` 只在宿主能区分实时事项及恢复时协商。Android 通知与后台能力由当前 App 运行时和系统权限决定。 |
 | 独立推送 | `push/v1`、可用的 FCM 配置、支持推送的 Bridge、Android Google Play 服务和逐台偏好都须满足。其余组合仍可使用已协商的在线提醒。 |
+| NAS 共享目录 | 需要支持 NAS 的 Gateway、配置挂载的 `mobile/v3` Bridge，以及能识别 `nas/read/v1` 的 App。旧实例上报的资源不自动取得 NAS 权限。 |
+| 自助账号修改 | 新版 Gateway 提供 App 带设备证明的资料和改密接口。旧 Gateway 可继续登录，App 保留缓存资料，原生写入需要更新 Gateway。 |
 | 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeToPdf.convert` 及转换代次。缺少扩展时保留支持的单文件读取。 |
 | 会话输入控制 | 模型、命令和技能按宿主能力及当前会话权限开放。缺少配置写入能力时可显示已读到的模型，缺少命令执行时目录仅供查看。手机附件需 `attachment` 能力。输入引用和回合差异分别协商 `session/references/list` 和 `session/turn-diff`。缺少能力时引用面板显示不可用，时间线省略 diff。压缩时限修复需同时升级 App 和 Bridge。 |
 | 历史消息图片 | `session/attachment` 只在宿主具备对应方法时协商。缺失时保留图片占位和文字。 |

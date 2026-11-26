@@ -233,6 +233,8 @@ export declare class PlatformControl {
     private localResult;
     private submitPhone;
     private submitHost;
+    private hasPendingDelivery;
+    consoleHostSettled(host: PlatformInstance): boolean;
     private requireSettled;
     private validateMode;
     private validateModeMembership;
@@ -270,6 +272,8 @@ export declare class PlatformControl {
     /** Push uses the absolute app login deadline while the device is disconnected. */
     pushEligibility(input: LeaseEligibilityInput, now: number): Omit<BusinessLease, 'leaseId'>;
     leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'>;
+    /** Read authorization uses the authenticated connection's lease and absolute login deadline. */
+    resourceEligibility(input: LeaseEligibilityInput, now: number): Omit<BusinessLease, 'leaseId'>;
     /** Recheck a verified owner lease against live authority in the receipt signing transaction. */
     shareAuthorization(hostId: string, lease: BusinessLease, targets: readonly string[], now: number): number;
     /** Called inside the signing transaction. Never publish a lease until the transaction commits. */

@@ -113,7 +113,7 @@ function failure(result, error) {
   assert.equal(result.stdout, '');
 }
 
-const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=10;';
+const platformFuture = 'PRAGMA application_id=0x43455450; PRAGMA user_version=11;';
 const distributionFuture = `CREATE TABLE gateway_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   INSERT INTO gateway_meta VALUES ('distribution_schema', '2');`;
 
@@ -177,7 +177,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       tables: db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
         AND (name LIKE 'platform_fixed_%' OR name LIKE 'platform_%_versions') ORDER BY name`).all().map(row => row.name),
-    })), { version: 9, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
+    })), { version: 10, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
   } finally { reopened.close(); }
 });
 
@@ -193,9 +193,26 @@ test('version 8 authority acquires empty push tables and retains the same author
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 9);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 10);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_deliveries').get().n, 0);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_channels').get().n, 0);
+  } finally { migrated.close(); }
+});
+
+test('version 9 authorities migrate to the NAS catalog without importing grants', t => {
+  const f = fixture(t);
+  const original = new PlatformStore({ ...f.options, initialize: true });
+  const issuer = original.issuer;
+  original.close();
+  withSqlite(f.options.dbPath, db => db.exec(`DROP TABLE platform_nas_grants; DROP TABLE platform_nas_paths;
+    DROP TABLE platform_nas_resources; PRAGMA user_version=9;`));
+  const migrated = new PlatformStore(f.options);
+  try {
+    assert.equal(migrated.issuer, issuer);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 10);
+    for (const table of ['platform_nas_resources', 'platform_nas_paths', 'platform_nas_grants']) {
+      assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
+    }
   } finally { migrated.close(); }
 });
 

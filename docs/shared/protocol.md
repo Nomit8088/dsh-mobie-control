@@ -1192,6 +1192,18 @@ effects 闭合为 `{type:"insert"|"copy"|"toast",text}` 或 `{type:"refresh"}`�
 
 每次最多 16 张卡、每卡 8 actions、每 action 8 fields、每选择 16 options；单字段文本 1000 字符、values 总量 4096 字节、单卡 16 KiB。返回 insert/copy/toast 分别最多 2000/8000/160 字符；拒绝未知结构。错误使用 `plugin/invalid-params`、`unavailable`、`limit`、`view-expired`、`view-consumed`、`request-conflict`、`handler-failed`。App 界面及原生复制需相应新版本，当前无本阶段截图或设备实测结论。
 
+### 5.18 NAS 共享目录只读访问
+
+`nas/read/v1` 由配置了 NAS 根目录的托管 Bridge 在 `host/info` 公布。方法只接受当前已认证的 `mobile/v3`，通过现有连接向选定实例请求目录及非持久文件数据。[平台授权](platform.md#nas-共享目录)
+
+| 方法 | 请求 | 结果 |
+| --- | --- | --- |
+| `nas/list` | `{}` | `{resources:[{resourceId,displayName}]}` |
+| `nas/directory` | `{resourceId,path}` | `{entries:[{name,kind,size}],truncated}`，`kind` 为 `file` 或 `directory`，目录的 `size` 为 `null` |
+| `nas/read` | `{resourceId,path,offset,length,version?}` | `{bytesBase64,offset,size,version}` |
+
+`path` 是相对目录分段数组，空数组表示共享目录根。拒绝绝对路径、`..` 和链接，文件只能从本地配置的共享目录根下读取。首个窗口从偏移量 0 开始，后续窗口携相同文件版本，版本变化需要重新打开。目录最多 200 项，单文件最多 20 MiB，每个原始窗口最多 64 KiB。大小、安全检查和线格式见[共享类型](../../packages/mobile-protocol/src/platform-nas.ts)。
+
 ## 6. 订阅、持久事件与 assistant 流
 
 ### 6.1 订阅生命周期

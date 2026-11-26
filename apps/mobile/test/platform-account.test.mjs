@@ -37,6 +37,10 @@ import {
   PLATFORM_KEY_PREPUBLISH_MS,
   PLATFORM_INSTANCE_PRESENCE_HEADER,
   PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_APP_PROFILE_PATH,
+  PLATFORM_APP_PROFILE_NAME_PATH,
+  PLATFORM_APP_PROFILE_PASSWORD_PATH,
+  parsePlatformProfileNameRequest,
   platformBindingIdFromDigest,
   platformBindingIdInput,
   platformCanonicalJson,
@@ -127,6 +131,9 @@ const ROUTES = new Map([
   ["/api/v1/overlay/nodes", ["app-register", "POST"]],
   ["/api/v1/app/instances", ["app-register", "GET"]],
   ["/api/v1/app/registrations", ["app-register", "GET"]],
+  [PLATFORM_APP_PROFILE_PATH, ["app-register", "GET"]],
+  [PLATFORM_APP_PROFILE_NAME_PATH, ["app-register", "POST"]],
+  [PLATFORM_APP_PROFILE_PASSWORD_PATH, ["app-register", "POST"]],
   ["/api/v1/business-leases", ["lease-request", "POST"]],
   ["/api/v1/business-bindings", ["lease-request", "POST"]],
 ]);
@@ -169,12 +176,12 @@ class FakeGateway {
   }
   addAccount(username, password, displayName = username) {
     const accountId = "acc_" + b64urlEncode(randomBytes(16));
-    this.accounts.set(username, { accountId, username, displayName, password });
+    this.accounts.set(username, { accountId, username, displayName, password, accountRevision: 1, createdAt: this.now() });
     return accountId;
   }
 
   accountView(accountId) {
-    const { username, displayName } = [...this.accounts.values()].find(account => account.accountId === accountId);
+    const { username, displayName, accountRevision, createdAt } = [...this.accounts.values()].find(account => account.accountId === accountId);
     return {
       schemaVersion: 1,
       accountId,
@@ -183,9 +190,9 @@ class FakeGateway {
       role: "user",
       status: "active",
       accountEpoch: 1,
-      accountRevision: 1,
-      createdAt: this.now() - 1000,
-      updatedAt: this.now(),
+      accountRevision,
+      createdAt,
+      updatedAt: createdAt,
     };
   }
 
@@ -574,6 +581,27 @@ class FakeGateway {
         return { status: 200, body: this.handleRefresh(req, body ?? {}, bodyBuf) };
       case "/api/v1/auth/logout":
         return { status: 200, body: this.handleLogout(req) };
+      case PLATFORM_APP_PROFILE_PASSWORD_PATH: {
+        const account = [...this.accounts.values()].find(account => account.accountId === session.accountId);
+        if (body.currentPassword !== account.password) throw new HttpError(403, "auth/invalid");
+        account.password = body.newPassword;
+        for (const login of this.sessions.values()) {
+          if (login.accountId === session.accountId) login.revoked = true;
+        }
+        return { status: 200, body: { changed: true } };
+      }
+      case PLATFORM_APP_PROFILE_NAME_PATH:
+      case PLATFORM_APP_PROFILE_PATH: {
+        if (path === PLATFORM_APP_PROFILE_NAME_PATH) {
+          const update = parsePlatformProfileNameRequest(body);
+          if (!update) throw new HttpError(400, "request/invalid");
+          const account = [...this.accounts.values()].find(account => account.accountId === session.accountId);
+          account.displayName = update.displayName;
+          account.accountRevision++;
+        }
+        const { accountEpoch, ...profile } = this.accountView(session.accountId);
+        return { status: 200, body: profile };
+      }
       case "/api/v1/registrations/phones":
         return this.handleRegister(session, body ?? {});
       case "/api/v1/overlay/enroll":
@@ -791,7 +819,12 @@ test("account profile: old login restores without profile and first successful r
     assert.equal("username" in rawSession, false);
     assert.equal("displayName" in rawSession, false);
     const cached = JSON.parse(options.store.map.get(key));
-    assert.deepEqual(cached.profile, { accountId, username: "alice", displayName: "林舟" });
+    assert.equal(cached.profile.accountId, accountId);
+    assert.equal(cached.profile.username, "alice");
+    assert.equal(cached.profile.displayName, "林舟");
+    assert.equal(cached.profile.role, "user");
+    assert.equal(cached.profile.status, "active");
+    assert.ok(!Object.hasOwn(cached.profile, "accountEpoch"));
     assert.equal("accessToken" in cached, false);
     assert.equal("refreshToken" in cached, false);
 
@@ -811,10 +844,14 @@ test("account profile: old login restores without profile and first successful r
     const { client: restarted } = await makeClient({ ...options, bootId: "restart" });
     assert.ok((await restarted.init()).ok);
     assert.equal(restarted.getAccountDisplayName(), "新名字");
-    assert.equal(restarted.getAccountCenterUrl(), `${gateway.origin}/me`);
     assert.equal(restarted.getPlatformOrigin(), gateway.origin);
-    const { client: loopback } = await makeClient({ ...options, loopbackOrigin: true });
-    assert.equal(loopback.getAccountCenterUrl(), null);
+
+    options.store.map.set(key, JSON.stringify({ ...cached, profile: { accountId, username: "alice", displayName: "旧缓存" } }));
+    const { client: legacy } = await makeClient({ ...options, bootId: "legacy-cache" });
+    assert.ok((await legacy.init()).ok);
+    assert.deepEqual(legacy.getAccountProfile(), { accountId, username: "alice", displayName: "旧缓存" });
+    assert.ok((await legacy.getProfile()).ok);
+    assert.equal(legacy.getAccountProfile().role, "user");
   });
 });
 
@@ -893,7 +930,9 @@ test("account profile: a refresh response from the previous login cannot update 
     assert.equal(client.getAccountDisplayName(), "小柏");
     const { client: restarted } = await makeClient({ ...options, bootId: "restart" });
     assert.ok((await restarted.init()).ok);
-    assert.deepEqual(restarted.getAccountProfile(), { accountId, username: "bob", displayName: "小柏" });
+    assert.equal(restarted.getAccountProfile().accountId, accountId);
+    assert.equal(restarted.getAccountProfile().username, "bob");
+    assert.equal(restarted.getAccountDisplayName(), "小柏");
   });
 });
 
@@ -930,6 +969,138 @@ test("account profile: logout fences a refresh whose profile write is still in f
     assert.deepEqual(names, ["平台账号"]);
     assert.equal(options.store.map.has(key), false);
     assert.equal(options.store.map.has(platformLoginStorageKey(login.value.deviceId)), false);
+  });
+});
+
+test("native profile: validates inputs, updates the profile and fences a delayed old read", async () => {
+  await withGateway({}, async gateway => {
+    gateway.addAccount("alice", "old password", "Alice");
+    const options = { gateway, clock: gateway.clock, store: makeStore(), seed: await makeSeedIdentity(), platformId: gateway.issuer };
+    const { client, transport } = await makeClient(options);
+    assert.ok((await client.init()).ok);
+    const login = await client.login({ username: "alice", password: "old password" });
+    assert.ok(login.ok);
+    const requestCount = gateway.requestLog.length;
+    for (const name of [" ", "x".repeat(81), "alice\nname", "name\u2028more", "\ud800"]) {
+      assert.equal((await client.updateDisplayName(name)).error, "invalid-input");
+    }
+    assert.equal(gateway.requestLog.length, requestCount);
+
+    const responded = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const request = transport.request.bind(transport);
+    transport.request = async input => {
+      const response = await request(input);
+      if (input.path === PLATFORM_APP_PROFILE_PATH) {
+        responded.resolve();
+        await release.promise;
+      }
+      return response;
+    };
+    const delayedRead = client.getProfile();
+    await responded.promise;
+    try {
+      const renamed = await client.updateDisplayName("  海鲸🐋  ");
+      assert.ok(renamed.ok);
+      assert.equal(renamed.value.displayName, "海鲸🐋");
+      assert.equal(renamed.value.accountRevision, 2);
+      assert.equal(client.getAuthorizedSession(), login.value);
+    } finally {
+      release.resolve();
+    }
+    assert.equal((await delayedRead).value.displayName, "海鲸🐋");
+    assert.equal(client.getAccountDisplayName(), "海鲸🐋");
+    const { client: restart } = await makeClient({ ...options, bootId: "renamed-cache" });
+    assert.ok((await restart.init()).ok);
+    assert.equal(restart.getAccountDisplayName(), "海鲸🐋");
+  });
+});
+
+test("native password: requires confirmation, preserves a rejected login and retires on success", async () => {
+  await withGateway({}, async gateway => {
+    gateway.addAccount("alice", "old password", "Alice");
+    const options = { gateway, clock: gateway.clock, store: makeStore(), seed: await makeSeedIdentity() };
+    const { client } = await makeClient(options);
+    assert.ok((await client.init()).ok);
+    const login = await client.login({ username: "alice", password: "old password" });
+    assert.ok(login.ok);
+    const newPassword = "  新密码🐋  ";
+    const input = { currentPassword: "old password", newPassword, confirmation: newPassword };
+    const requestCount = gateway.requestLog.length;
+    assert.equal((await client.changePassword({ ...input, confirmation: newPassword.trim() })).error, "invalid-input");
+    assert.equal(gateway.requestLog.length, requestCount);
+    const rejected = await client.changePassword({ ...input, currentPassword: "wrong password" });
+    assert.equal(rejected.status, 403);
+    assert.equal(client.getAuthorizedSession(), login.value);
+    assert.equal(client.getPasswordChangeNotice(), null);
+    options.store.failNextSet();
+    assert.equal((await client.changePassword(input)).error, "storage");
+    assert.equal(gateway.requestLog.filter(request => request.path === PLATFORM_APP_PROFILE_PASSWORD_PATH).length, 1);
+    assert.equal(client.getAuthorizedSession(), login.value);
+
+    assert.ok((await client.changePassword(input)).ok);
+    assert.equal(client.getPasswordChangeNotice(), "changed");
+    assert.equal(client.getAuthorizedSession(), null);
+    assert.equal(client.getAccountProfile(), null);
+    const wire = gateway.requestLog.filter(request => request.path === PLATFORM_APP_PROFILE_PASSWORD_PATH).at(-1);
+    assert.deepEqual(JSON.parse(wire.body), { currentPassword: input.currentPassword, newPassword });
+    assert.equal(gateway.requestLog.some(request => request.path === "/api/v1/auth/logout"), false);
+    assert.equal(options.store.map.has(platformLoginStorageKey(login.value.deviceId)), false);
+    assert.equal(options.store.map.has(platformAccountProfileStorageKey(login.value.deviceId)), false);
+    assert.ok((await client.login({ username: "alice", password: newPassword })).ok);
+    assert.equal(client.getPasswordChangeNotice(), null);
+  });
+});
+
+test("native password: an unauthorized response after dispatch retires the possibly revoked login", async () => {
+  await withGateway({}, async gateway => {
+    gateway.addAccount("alice", "old password");
+    const options = { gateway, clock: gateway.clock, store: makeStore(), seed: await makeSeedIdentity() };
+    const { client, transport } = await makeClient(options);
+    assert.ok((await client.init()).ok);
+    const login = await client.login({ username: "alice", password: "old password" });
+    assert.ok(login.ok);
+    const request = transport.request.bind(transport);
+    transport.request = async input => {
+      const response = await request(input);
+      return input.path === PLATFORM_APP_PROFILE_PASSWORD_PATH
+        ? { ...response, status: 401, body: '{"error":"auth/invalid"}' } : response;
+    };
+    const result = await client.changePassword({ currentPassword: "old password", newPassword: "new password", confirmation: "new password" });
+    assert.equal(result.status, 401);
+    assert.equal(client.getPasswordChangeNotice(), "outcome-unknown");
+    assert.equal(client.getAuthorizedSession(), null);
+    assert.equal(options.store.map.has(platformLoginStorageKey(login.value.deviceId)), false);
+    assert.equal(gateway.requestLog.filter(request => request.path === PLATFORM_APP_PROFILE_PASSWORD_PATH).length, 1);
+  });
+});
+
+test("native password: a lost response and interrupted cleanup cannot revive stale credentials", async () => {
+  await withGateway({}, async gateway => {
+    gateway.addAccount("alice", "old password");
+    const options = { gateway, clock: gateway.clock, store: makeStore(), seed: await makeSeedIdentity() };
+    const { client, transport } = await makeClient(options);
+    assert.ok((await client.init()).ok);
+    const login = await client.login({ username: "alice", password: "old password" });
+    assert.ok(login.ok);
+    const request = transport.request.bind(transport);
+    transport.request = async input => {
+      const result = await request(input);
+      if (input.path === PLATFORM_APP_PROFILE_PASSWORD_PATH) throw new PlatformTransportError("network", "reply lost after commit");
+      return result;
+    };
+    options.store.failNextDelete();
+    const result = await client.changePassword({ currentPassword: "old password", newPassword: "new password", confirmation: "new password" });
+    assert.equal(result.error, "storage");
+    assert.equal(client.getPasswordChangeNotice(), "local-retirement-pending");
+    assert.equal(client.getAuthorizedSession(), null);
+    assert.equal(options.store.map.has(platformLoginStorageKey(login.value.deviceId)), true);
+    assert.equal((await client.login({ username: "alice", password: "new password" })).error, "storage");
+    const { client: restart } = await makeClient({ ...options, bootId: "password-retirement" });
+    assert.ok((await restart.init()).ok);
+    assert.equal(restart.getAuthorizedSession(), null);
+    assert.equal(options.store.map.has(platformLoginStorageKey(login.value.deviceId)), false);
+    assert.ok((await restart.login({ username: "alice", password: "new password" })).ok);
   });
 });
 

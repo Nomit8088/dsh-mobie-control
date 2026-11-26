@@ -6,6 +6,8 @@ import {
   type SessionAccessView,
   type MethodArgsMap,
   type MethodValueMap,
+  type NasReadRequest,
+  type NasTarget,
   type PingFrame,
   type ReqFrame,
 } from "@dsh-mobile/protocol";
@@ -39,11 +41,17 @@ type PlatformArgs = Pick<MethodArgsMap, ReadMethod | HostMethod> & {
   "session/access/get": { sessionId: string };
   "session/access/set": SessionAccessSetArgs;
   "session/operation/get": { operationId: string };
+  "nas/list": Record<string, never>;
+  "nas/directory": NasTarget;
+  "nas/read": NasReadRequest;
 };
 type PlatformValues = Pick<MethodValueMap, ReadMethod | HostMethod | MutatingMethod> & {
   "session/access/get": SessionAccessView;
   "session/access/set": SessionAccessView;
   "session/operation/get": unknown;
+  "nas/list": unknown;
+  "nas/directory": unknown;
+  "nas/read": unknown;
 };
 export type PlatformBusinessMethod = keyof PlatformArgs;
 

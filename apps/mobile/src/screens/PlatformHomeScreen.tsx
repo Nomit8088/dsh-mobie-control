@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
 import { ActivityIndicator, AppState, Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import type { PlatformInstance } from "@dsh-mobile/protocol";
+import { CAP_NAS, type PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
@@ -16,7 +16,7 @@ import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
-import { DotIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { DotIcon, FileIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -83,6 +83,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const phase = useOverlayState(overlay);
   const connectedScope = useSyncExternalStore(business?.subscribe ?? noSubscription, () => business?.getSnapshot().active ?? null);
   const active = connectedScope?.accountId === accountId ? connectedScope : null;
+  const nasAvailable = useSyncExternalStore(business?.subscribe ?? noSubscription,
+    () => business?.getSnapshot().caps.includes(CAP_NAS) === true);
   const { preferredHostId, autoConnectSuppressed, hosts } = useSyncExternalStore(recent?.subscribe ?? noSubscription, recent?.getSnapshot ?? noRecent);
   const [appState, setAppState] = useState(AppState.currentState);
   const foreground = maintainConnection && appState === "active";
@@ -424,6 +426,18 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           onPress={() => { setDrawer(false); navigate({ name: "platform_account" }); }} />
       </View>
       <SheetRow title="本机助手" icon={<SparkIcon />} onPress={() => { setDrawer(false); navigate({ name: "local_assistant" }); }} />
+      {active && (nasAvailable ? <SheetRow title="NAS 文件" icon={<FileIcon />} note={selectedComputer?.title ?? "当前电脑"}
+        onPress={() => {
+          const nas = business?.nasFor(active);
+          setDrawer(false);
+          if (!isCurrentHome() || !nas || nas.status() !== "ready") {
+            showToast("当前连接无法读取 NAS，请检查电脑连接", "warn");
+            return;
+          }
+          navigate({ name: "platform_nas", client: nas, computerTitle: selectedComputer?.title ?? "当前电脑" });
+        }} /> : <Hint style={{ paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm }}>
+        当前连接未提供 NAS 读取能力
+      </Hint>)}
       <SheetRow title="电脑管理" icon={<ComputerIcon />} onPress={() => { setDrawer(false); navigate({ name: "computers" }); }} />
       <SheetRow title="设置" icon={<GearIcon />} onPress={() => { setDrawer(false); navigate({ name: "settings" }); }} />
     </Drawer>

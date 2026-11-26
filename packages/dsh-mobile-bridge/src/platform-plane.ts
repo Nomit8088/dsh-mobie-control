@@ -34,6 +34,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
+import type { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionService, type PlatformSessionTestAdapter } from "./platform-session-service.ts";
 import { BridgePushReporter, type LocalPushAuthorization } from "./push.ts";
 import {
@@ -235,7 +236,7 @@ export class PlatformPlane {
   private readonly origin_: string;
   private readonly transport: PlatformHttpTransport;
   private readonly hostSigner: Ed25519Signer;
-  private readonly pushTransport: PlatformHttpTransport;
+  private readonly shortRequestTransport: PlatformHttpTransport;
   private verifiedProvider: PlatformVerifiedProvider | undefined;
   private readonly rebindProvider: PlatformPlaneOptions["rebindProvider"];
   private readonly logFn: PlatformPlaneOptions["log"];
@@ -504,6 +505,7 @@ export class PlatformPlane {
   private bootSample: PlatformClockSample;
   private controlTimer: ReturnType<typeof setTimeout> | undefined;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private nasReportTimer: ReturnType<typeof setTimeout> | undefined;
   private polling = false;
   private refreshing = false;
   private stopped = false;
@@ -533,7 +535,7 @@ export class PlatformPlane {
     const identity = this.providerIdentity;
     if (identity && identity.hostId === this.hostId) this.domain = new FixedOwnerDomain(identity.canonicalRoot);
     this.transport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin });
-    this.pushTransport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin, timeoutMs: 5_000 });
+    this.shortRequestTransport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin, timeoutMs: 5_000 });
 
     this.trust = new PlatformTrustStore({
       filePath: `${options.dataDir}/platform-trust.json`,
@@ -586,6 +588,7 @@ export class PlatformPlane {
     this.control = new PlatformControlClient({
       hostId: options.hostId,
       transport: this.transport,
+      nasTransport: this.shortRequestTransport,
       signer: this.hostSigner,
       authority: this.authority,
       sessions: this.sessions,
@@ -599,7 +602,7 @@ export class PlatformPlane {
   }
 
   createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean): BridgePushReporter {
-    return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.pushTransport, now: this.now, pendingCurrent,
+    return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.shortRequestTransport, now: this.now, pendingCurrent,
       currentPolicyRevision: () => this.currentPushPolicy()?.policy.policyRevision ?? null,
       authorize: (event, recipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations()) });
   }
@@ -958,6 +961,29 @@ export class PlatformPlane {
     schedule();
   }
 
+  /** NAS readiness expires independently of the policy polling and trust refresh cadence. */
+  startNasReporting(files: PlatformNasFiles, intervalMs = 25_000): void {
+    if (this.nasReportTimer !== undefined || this.stopped) return;
+    const schedule = (delay: number) => {
+      if (this.stopped) return;
+      this.nasReportTimer = setTimeout(() => {
+        void this.track(async () => {
+          const report = await files.report();
+          if (this.stopped) return;
+          // A complete empty report clears earlier evidence after roots are removed.
+          if (report.resources.length === 0) {
+            await this.control.reportNas(report).catch(() => undefined);
+            return;
+          }
+          await this.control.reportNas(report);
+          schedule(intervalMs);
+        }).catch(() => schedule(intervalMs));
+      }, delay);
+      this.nasReportTimer.unref();
+    };
+    schedule(0);
+  }
+
   private async refreshOnce(): Promise<void> {
     if (this.refreshing || this.stopped) return;
     this.refreshing = true;
@@ -1018,6 +1044,8 @@ export class PlatformPlane {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
     }
+    clearTimeout(this.nasReportTimer);
+    this.nasReportTimer = undefined;
     // 2) drain: let an in-flight poll/refresh round settle before the caller
     //    closes the transport, so no ACK/publish runs after close.
     await this.drain();

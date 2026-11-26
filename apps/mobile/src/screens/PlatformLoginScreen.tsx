@@ -1,4 +1,4 @@
-import { useRef, useState, type ComponentRef } from "react";
+import { useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
 import { Keyboard, Pressable, Text, TextInput, View } from "react-native";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import { PlatformEntryPage } from "../ui/PlatformEntryPage.tsx";
@@ -7,6 +7,13 @@ import { failureLabel } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import { ChatDemoScreen } from "./ChatDemoScreen.tsx";
+
+const passwordChangeMessages = {
+  changed: "密码已修改，请使用新密码登录。",
+  rejected: "平台拒绝了此次密码修改，本机已退出。请使用原密码登录。",
+  "outcome-unknown": "未能确认密码修改结果，本机已退出。请先尝试使用新密码登录。",
+  "local-retirement-pending": "本机安全清理尚未完成，请重新启动 App 后登录。",
+};
 
 export function PlatformLoginScreen({ client }: { client: PlatformAccountClient }) {
   const colors = useCodexColors();
@@ -18,7 +25,8 @@ export function PlatformLoginScreen({ client }: { client: PlatformAccountClient 
   const [demoOpen, setDemoOpen] = useState(false);
   const passwordInput = useRef<ComponentRef<typeof TextInput>>(null);
   const { busy, notice, run } = usePlatformAction(client);
-  const disabled = busy || !username.trim() || !password;
+  const passwordChange = useSyncExternalStore(client.subscribeSession, client.getPasswordChangeNotice);
+  const disabled = busy || !username.trim() || !password || passwordChange === "local-retirement-pending";
 
   function submit() {
     if (disabled) return;
@@ -47,6 +55,8 @@ export function PlatformLoginScreen({ client }: { client: PlatformAccountClient 
   return (
     <PlatformEntryPage title="登录平台账号">
       <View style={{ gap: metrics.space.lg }}>
+        {passwordChange && <Text accessibilityLiveRegion="polite"
+          style={text(fonts.small, { color: colors.textSecondary })}>{passwordChangeMessages[passwordChange]}</Text>}
         <View style={{ gap: metrics.space.sm }}>
           <Text style={label}>账号</Text>
           <TextInput

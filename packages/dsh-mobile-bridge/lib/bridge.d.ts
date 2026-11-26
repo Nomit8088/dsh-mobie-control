@@ -115,6 +115,7 @@ export declare class Bridge {
     private commandCatalog;
     private transport;
     private platformPlane;
+    private readonly nas;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     private adminToken;
@@ -149,6 +150,7 @@ export declare class Bridge {
      */
     private startPlatformPlane;
     private handleRequest;
+    private handleNasRequest;
     private notificationConnectionCurrent;
     private readyRegistrations;
     private enqueuePush;

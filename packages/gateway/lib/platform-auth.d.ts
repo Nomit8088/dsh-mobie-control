@@ -1,4 +1,4 @@
-import { type ControlOperation, type OneTimeCredential, type PlatformUser } from '@dsh-mobile/protocol';
+import { type ControlOperation, type OneTimeCredential, type PlatformProfile, type PlatformUser } from '@dsh-mobile/protocol';
 import type { ControlIntent } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 export { PlatformHttpError as PlatformAuthError } from './platform-common.ts';
@@ -75,6 +75,8 @@ export declare class PlatformAuth {
     /** Execute synchronously inside the transaction that consumes a fresh device-proof challenge. */
     refreshApp(token: string, deviceKeyFingerprint: string, requestId: string, bodyDigest: string): AppLogin;
     logout(principal: PlatformPrincipal): void;
+    selfProfile(principal: PlatformPrincipal): PlatformProfile;
+    changeDisplayName(principal: PlatformPrincipal, input: unknown): PlatformProfile;
     changePassword(principal: PlatformPrincipal, currentPassword: string, newPassword: string, source: string): Promise<void>;
     submitUserOperation(actor: PlatformPrincipal, input: ControlIntent): ControlOperation;
     changeAccount(actor: PlatformPrincipal, accountId: string, patch: AccountPatch): PlatformAccount;

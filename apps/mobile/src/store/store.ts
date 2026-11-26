@@ -17,6 +17,7 @@ import {
   verifyApkUpdate,
   type SignedApkUpdateManifest,
 } from "@dsh-mobile/protocol";
+import type { PlatformNasClient } from "../protocol/platform-nas.ts";
 import type { AppDependencies } from "./deps.ts";
 import { clampText, describeError, errorCodeOf, redactSensitive } from "./logic.ts";
 import {
@@ -40,6 +41,7 @@ export type ScreenRoute =
   | { name: "platform_account" }
   | { name: "computers" }
   | { name: "computer_detail"; hostId: string }
+  | { name: "platform_nas"; client: PlatformNasClient; computerTitle: string }
   | { name: "device_control" }
   /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
   | { name: "local_assistant" };

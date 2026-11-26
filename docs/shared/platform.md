@@ -25,13 +25,18 @@
 | `POST /business-leases`、`POST /business-bindings` | App access Bearer 和 `lease-request` 证明，请求 `{hostId,registrationId}`。分别返回签名租约和可信业务绑定。 |
 | `POST /bridge/registrations` | 宿主 `host-register` 证明。首次公钥自签只建立待审核记录，随注册可上报版本、固定域和业务端点。 |
 | `GET /bridge/control`、`POST /bridge/control-acks` | 登记实例钥，分别使用 `host-control` 和 `host-control-ack`。 |
-| `GET /me`、`GET /me/{instances,registrations}`、`POST /me/password` | 当前 Web 会话。改密需 CSRF，成功使旧登录退役。 |
+| `GET /me`、`GET /me/{instances,registrations}`、`POST /me/{profile,password}` | 当前 Web 会话。资料和密码写入需精确 Origin 与 CSRF。 |
+| `GET /app/profile`、`POST /app/profile/{display-name,password}` | 当前 App access Bearer 与 `app-register` 设备证明。证明的宿主和登记字段为空。 |
 | `GET /admin/{users,instances,registrations,audit}`、`GET /admin/operations/<operationId>` | 当前管理员 Web 会话，原操作查询返回账本结果。 |
 | `POST /admin/users`、`POST /admin/users/<accountId>/{invitations,password-resets}`、`POST /admin/control-operations` | 当前管理员 Web 会话、Origin 和 CSRF。邀请/重置代码只在签发时展示。 |
 
 `GET /api/v1/app/instances` 携带 `X-Platform-Instance-Presence: 1` 时可返回 `{schemaVersion:1,rows,presence}`。`rows` 保留实例数组，`presence` 是 `{hostId,state,validForMs}` 数组。`state` 为 `online` 或 `offline`，仅对符合当前账号资格的电脑报告。依据为网关 60 秒内是否收到 Bridge 签名联系，网关重启后尚未联系过的电脑省略状态。App 按单调时钟判断 `validForMs`，缺失、过期或刷新失败视为未知。该信号用于展示和拨号调度，业务授权继续走 binding、租约与 Bridge 握手。旧 App 不带请求头时仍收到原数组。新 App 接受旧网关的数组响应，扩展结果超出传输容量时也可回退原数组。
 
 `/business-leases` 的 `permission/denied` 响应可附 `reason: missing-member` 或 `missing-phone-grant`，未知宿主与缺成员使用同一结果。`revision/conflict` 要求重读权威状态，`operation/conflict` 表示同 ID 参数不一致。结果未明须按原 ID 核实。
+
+### 自助资料和密码
+
+App 资料接口返回账号 ID、用户名、显示名称、角色、状态、创建时间与资料修订。改名请求只包含 `{displayName}`，长度为 1–80 Unicode 码点，成功后保留登录。密码请求发送 `{currentPassword,newPassword}`，成功返回 `{changed:true}`，并撤销该账号的 Web 与 App 登录、排队发送 Bridge 登录撤销。App 在派发前在安全存储写入退役标记。提交结果不确定时回到登录页核对。Web 改名使用 `/api/v1/me/profile` 或 `/me/profile` 表单，用户身份取自当前会话。[资料契约](../../packages/mobile-protocol/src/platform-profile.ts)
 
 ## 手机 overlay 登记
 
@@ -89,6 +94,17 @@ Gateway 的授权库和独立见证按固定锁序提交，两者及高水位一
 - 公网与设备链路需在目标反代及真实 Android 上验证 CA/SNI、系统网络登录、Cloud 节点登记/删除、内嵌 Tailnet 和 Bridge SPKI、切网、锁屏、冷启动及双设备授权退役。
 - 宿主能力需覆盖实际加载版本和物理会话域、冷热及隐藏/归档/空白完整库存、桌面/CLI/插件/后台的全写者围栏、创建及分叉的原 ID 证据、撤销竞争、有序排空、崩溃恢复和独立恢复高水位。逐眼核对 ACK 与真实对象、ACL、操作账本及本机产物。
 - 发布接管、撤回及崩溃恢复在目标部署文件系统验证；下载 origin、SPKI、签名、字节与 Android 安装分别核实。见[现状与验收](feature-matrix.md)。
+
+## NAS 共享目录
+
+Gateway 为同一 NAS 共享目录分配一个 `nas_` 资源 ID，按 `(resourceId, accountId)` 保存账号读取授权，按 `(resourceId, hostId)` 保存获准提供该共享的实例。管理员从「账号关系」分别维护这两条关系。
+
+| 路径 | 宿主证明和数据 |
+| --- | --- |
+| `POST /api/v1/bridge/nas/report` | `host-control`，`{resources:[{resourceId,readable}]}`，返回 `{reported:true}`。只更新已关联的实例路径，完整报告中缺少的路径视为不可读。证据有效期 90 秒。 |
+| `POST /api/v1/bridge/nas/authorize` | `host-control`，`{lease,resourceId}`，其中 `lease` 是为该实例签发的当前 `business-lease` 信封。`resourceId:null` 列出可访问资源，指定 ID 时仅返回该项或拒绝。响应为 `{resources:[{resourceId,displayName}]}`。 |
+
+Gateway 复核宿主证明、签名租约、当前账号与登录、登记设备、已生效成员和手机准入、账号 NAS 授权及本实例的最新可读证据。桥接端在列目录或取文件字节的前后查询此授权。App 业务请求通过当前已认证的 Tailnet WSS 发往该实例，文件字节由 Bridge 原路返回。 [NAS 线协议](../../packages/mobile-protocol/src/platform-nas.ts) · [业务 RPC](protocol.md#518-nas-共享目录只读访问)
 
 ## 独立推送
 

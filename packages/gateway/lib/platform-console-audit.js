@@ -1,7 +1,8 @@
+import { isNasResourceId } from '@dsh-mobile/protocol';
 import { code, CONSOLE_ROUTES as routes, escape, form, page, time } from "./platform-console.js";
 import { link, list, operationPath, section } from "./platform-console-control.js";
 import { accountCheck, hostIdCheck, operationIdCheck, registrationCheck } from "./platform-http-wire.js";
-export const auditIdCheck = (value) => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value);
+export const auditIdCheck = (value) => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value) || isNasResourceId(value);
 function summary(row) {
     const { detail, operation_id: operationId } = row;
     const resultLink = operationId ? link(operationPath(operationId), operationId) : '';
@@ -31,6 +32,10 @@ function summary(row) {
         }
         catch { /* A malformed detail is omitted. */ }
     }
+    if ((row.event === 'nas.grant' || row.event === 'nas.revoke') && accountCheck(detail))
+        return `账号 ${link(`${routes.users}/${detail}`, detail)}`;
+    if ((row.event === 'nas.path.enable' || row.event === 'nas.path.remove') && hostIdCheck(detail))
+        return `读取实例 ${link(`${routes.instances}/${detail}`, detail)}`;
     if (row.event === 'account.update' && detail) {
         try {
             const { role, status } = JSON.parse(detail);
@@ -73,7 +78,7 @@ export function consoleAudit(context, store, id) {
         const account = row.affected_account ? ` · 受影响账号 ${code(row.affected_account)}` : '';
         return `${time(row.at)} · ${code(row.event)} · 操作者 ${code(row.actor)}${subject}${account}${extra ? ` · ${extra}` : ''}`;
     });
-    const filter = form(routes.audit, context.csrf, `<p><label for="audit-subject">账号、实例、手机登记或操作 ID</label><input id="audit-subject" name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></p>`, '查询审计事件');
+    const filter = form(routes.audit, context.csrf, `<p><label for="audit-subject">账号、实例、手机登记、NAS 或操作 ID</label><input id="audit-subject" name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></p>`, '查询审计事件');
     return page('审计日志', section('查询审计', `<search>${filter}</search>`)
         + section(id ? `${id} 的事件` : '最近事件', list(events, '暂无匹配的审计事件。')), context, routes.audit);
 }

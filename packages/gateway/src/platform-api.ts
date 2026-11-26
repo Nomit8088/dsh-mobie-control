@@ -5,7 +5,9 @@ import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatform
   parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH,
   PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
+  PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport,
   PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
   PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH,
   parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest,
@@ -25,6 +27,7 @@ import { PlatformReleaseWeb } from './platform-release-web.ts';
 import { PlatformVersionInventory } from './platform-version.ts';
 
 import { PlatformResources } from './platform-resources.ts';
+import { PlatformNas } from './platform-nas.ts';
 import { PlatformPush, type PushAppIdentity } from './platform-push.ts';
 
 const resourceReport = '/api/v1/bridge/resources/report';
@@ -36,12 +39,17 @@ const proofRoutes = {
   [resourceReport]: ['host-control', 'POST', true],
   [resourcePoll]: ['host-control', 'POST', true],
   [resourceAck]: ['host-control-ack', 'POST', true],
+  [PLATFORM_NAS_REPORT_PATH]: ['host-control', 'POST', true],
+  [PLATFORM_NAS_AUTHORIZE_PATH]: ['host-control', 'POST', true],
   '/api/v1/auth/login': ['app-login', 'POST', false],
   '/api/v1/auth/refresh': ['app-refresh', 'POST', false],
   '/api/v1/auth/logout': ['app-refresh', 'POST', false],
   '/api/v1/registrations/phones': ['app-register', 'POST', false],
   '/api/v1/app/instances': ['app-register', 'GET', false],
   '/api/v1/app/registrations': ['app-register', 'GET', false],
+  [PLATFORM_APP_PROFILE_PATH]: ['app-register', 'GET', false],
+  [PLATFORM_APP_PROFILE_NAME_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_PROFILE_PASSWORD_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_VERSION_REPORT_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_CHANNEL_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_PREFERENCES_PATH]: ['app-register', 'POST', false],
@@ -75,6 +83,7 @@ function bearer(req: IncomingMessage): string {
 export class PlatformApi {
   private readonly overlay: PlatformOverlay;
   private readonly resources: PlatformResources;
+  private readonly nas: PlatformNas;
   private readonly proofs: PlatformProofs;
   private readonly web: PlatformWeb;
   private readonly versions: PlatformVersionInventory;
@@ -96,6 +105,7 @@ export class PlatformApi {
     this.control = control;
     this.signing = signing;
     this.resources = new PlatformResources(store, control);
+    this.nas = new PlatformNas(store, control);
     this.proofs = new PlatformProofs(store);
     this.versions = new PlatformVersionInventory(store, control);
     this.web = new PlatformWeb(store, auth, control, this.versions, overlay);
@@ -109,6 +119,7 @@ export class PlatformApi {
       requirePlatform(hostId && !deviceId && !registrationId);
       const metadataRoute = path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
         || path === resourceReport || path === resourcePoll || path === resourceAck
+        || path === PLATFORM_NAS_REPORT_PATH || path === PLATFORM_NAS_AUTHORIZE_PATH
         || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH;
       if (metadataRoute) requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
       const pinned = metadataRoute ? this.control.hostShareKey(hostId) : this.control.hostKey(hostId);
@@ -124,6 +135,9 @@ export class PlatformApi {
       return { issuer: deviceId, publicKey, keyFingerprint: ed25519Fingerprint(publicKey), loginSessionId: null, subject: null };
     }
     requirePlatform(deviceId && publicKey === null);
+    if (path === PLATFORM_APP_PROFILE_PATH || path === PLATFORM_APP_PROFILE_NAME_PATH || path === PLATFORM_APP_PROFILE_PASSWORD_PATH) {
+      requirePlatform(header(req, 'cookie') === undefined, 'auth/invalid');
+    }
     const principal = path === '/api/v1/auth/refresh' ? this.auth.appRefreshPrincipal(bearer(req))
       : this.auth.appAccessPrincipal(bearer(req));
     requirePlatform(principal, 'auth/invalid');
@@ -220,11 +234,18 @@ export class PlatformApi {
       jsonResponse(res, 200, this.signing.time(body)); return;
     }
     if (method === 'POST' && path === '/api/v1/auth/challenges') {
-      this.store.rate('proof:issue', 600, 60_000);
+      this.store.rate('proof:issue:ingress', 6_600, 60_000);
       const target = exact(await jsonBody(req), { path: pathCheck, bodyDigest: fingerprintCheck, ...targetFields });
       const [purpose, method, host] = proofRoutes[target.path];
       const subject = target.deviceId ?? target.hostId;
-      if (subject) this.store.rate(`proof:issue:${subject}`, 120, 60_000);
+      if (target.path === PLATFORM_NAS_AUTHORIZE_PATH) {
+        // Bounded file windows need independent quotas so an ordinary read cannot exhaust login and control proofs.
+        this.store.rate('proof:nas:issue', 6_000, 60_000);
+        if (subject) this.store.rate(`proof:nas:issue:${subject}`, 1_200, 60_000);
+      } else {
+        this.store.rate('proof:issue', 600, 60_000);
+        if (subject) this.store.rate(`proof:issue:${subject}`, 120, 60_000);
+      }
       jsonResponse(res, 201, this.proofs.create({ path: target.path, bodyDigest: target.bodyDigest, purpose, method, host }, () => this.identity(target, req))); return;
     }
     if (pathCheck(path) && method === proofRoutes[path][1] && header(req, 'x-platform-proof') !== undefined) {
@@ -236,7 +257,8 @@ export class PlatformApi {
   }
 
   private async proven(req: IncomingMessage, res: ServerResponse, path: keyof typeof proofRoutes): Promise<void> {
-    this.store.rate('proof:use', 600, 60_000);
+    if (path === PLATFORM_NAS_AUTHORIZE_PATH) this.store.rate('proof:nas:use', 6_000, 60_000);
+    else this.store.rate('proof:use', 600, 60_000);
     const [purpose, method, host] = proofRoutes[path];
     const proof = parsePlatformSigned(encodedHeader(req, 'x-platform-proof'));
     requirePlatform(proof?.purpose === (host ? 'host-proof' : 'app-proof'), 'auth/invalid');
@@ -263,6 +285,26 @@ export class PlatformApi {
         keyFingerprint: device.keyFingerprint, registrationId };
     };
     switch (path) {
+      case PLATFORM_APP_PROFILE_PATH:
+      case PLATFORM_APP_PROFILE_NAME_PATH:
+      case PLATFORM_APP_PROFILE_PASSWORD_PATH: {
+        const authorize = () => {
+          const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
+          requirePlatform(current, 'auth/invalid');
+          return current;
+        };
+        if (path === PLATFORM_APP_PROFILE_PASSWORD_PATH) {
+          const input = exact(body, { currentPassword: textCheck, newPassword: textCheck });
+          const principal = consume(authorize);
+          await this.auth.changePassword(principal, input.currentPassword, input.newPassword, 'serve:loopback');
+          jsonResponse(res, 200, { changed: true });
+        } else {
+          const profile = consume(() => path === PLATFORM_APP_PROFILE_PATH ? this.auth.selfProfile(authorize())
+            : this.auth.changeDisplayName(authorize(), body));
+          jsonResponse(res, 200, profile);
+        }
+        return;
+      }
       case PLATFORM_APP_PUSH_CHANNEL_PATH: {
         const input = parsePushChannelRequest(body);
         requirePlatform(input);
@@ -422,6 +464,26 @@ export class PlatformApi {
           } }, { kind: 'host', hostId }, stableId);
           this.store.audit(now, 'session-share.issue', lease.accountId, hostId, input.operationId);
           return { receipt };
+        })); return;
+      }
+      case PLATFORM_NAS_REPORT_PATH: {
+        const report = parseNasReport(body);
+        requirePlatform(report);
+        const { hostId, now, result } = consume(now => {
+          const hostId = identity().issuer;
+          this.versions.recordHostContact(hostId, now);
+          return { hostId, now, result: this.nas.report(hostId, report, now) };
+        });
+        this.control.noteHostContact(hostId, now);
+        jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_NAS_AUTHORIZE_PATH: {
+        const input = parseNasAuthorization(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => {
+          const hostId = identity().issuer;
+          const lease = this.signing.verifyBusinessLease(input.lease, hostId).payload;
+          return this.nas.authorize(hostId, lease, input.resourceId, now);
         })); return;
       }
       case resourceReport:

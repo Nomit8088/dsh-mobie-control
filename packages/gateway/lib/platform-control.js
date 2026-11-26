@@ -686,11 +686,16 @@ export class PlatformControl {
         this.enqueue(now, host, { kind: 'operation', operation: deliveryOperation }, snapshot, restrictive, snapshotNeeded && restrictive ? allowance : null);
         return this.insertOperation(deliveryOperation, host.hostId);
     }
+    hasPendingDelivery(hostId) {
+        return !!this.get(`SELECT 1 FROM platform_control_outbox WHERE host_id=?
+      AND (ack IS NULL OR json_extract(ack,'$.status')='unknown') LIMIT 1`, hostId);
+    }
+    consoleHostSettled(host) {
+        return host.pendingModeOperationId === null && !this.hasPendingDelivery(host.hostId);
+    }
     requireSettled(host) {
         requirePlatform(host.pendingModeOperationId === null, 'instance/mode-blocked');
-        const pending = this.get(`SELECT 1 FROM platform_control_outbox WHERE host_id=?
-      AND (ack IS NULL OR json_extract(ack,'$.status')='unknown') LIMIT 1`, host.hostId);
-        requirePlatform(!pending, 'revision/conflict');
+        requirePlatform(!this.hasPendingDelivery(host.hostId), 'revision/conflict');
     }
     validateMode(host, operation) {
         requirePlatform(host.approval === 'approved' && host.status === 'enabled', 'permission/denied');
@@ -1284,6 +1289,10 @@ export class PlatformControl {
     }
     leaseEligibility(input) {
         return this.store.transaction(now => this.liveLeaseSubject(input, now, true).claims);
+    }
+    /** Read authorization uses the authenticated connection's lease and absolute login deadline. */
+    resourceEligibility(input, now) {
+        return this.liveLeaseSubject(input, now, false).claims;
     }
     /** Recheck a verified owner lease against live authority in the receipt signing transaction. */
     shareAuthorization(hostId, lease, targets, now) {

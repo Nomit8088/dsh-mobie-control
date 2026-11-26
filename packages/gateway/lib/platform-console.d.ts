@@ -16,6 +16,7 @@ export declare const CONSOLE_ROUTES: {
     readonly versions: "/console/versions";
     readonly myVersions: "/me/versions";
     readonly control: "/admin/control";
+    readonly changeProfile: "/me/profile";
     readonly changePassword: "/me/password";
     readonly createAccount: "/admin/users/create";
     readonly account: (accountId: string, action: "reinvite" | "reset") => string;
@@ -57,5 +58,5 @@ export declare const code: (value: string | number) => string;
 export declare const accountLabel: (account: PlatformAccount) => string;
 export declare function consoleAccount(context: ConsoleContext, account: PlatformAccount, related: string): string;
 export declare function consoleUsers(context: ConsoleContext, accounts: readonly PlatformAccount[], issue?: CredentialIssue): string;
-export declare function consolePersonal(context: ConsoleContext, details: string): string;
+export declare function consolePersonal(context: ConsoleContext, details: string, profileError?: string): string;
 export {};

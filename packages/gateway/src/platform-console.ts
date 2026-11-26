@@ -1,3 +1,4 @@
+import { PLATFORM_DISPLAY_NAME_MAX_LENGTH } from '@dsh-mobile/protocol';
 import { platformId } from './platform-common.ts';
 import { CONSOLE_STYLE } from './platform-console-style.ts';
 import { CONSOLE_FILTER_SCRIPT } from './platform-console-filter-script.ts';
@@ -9,7 +10,7 @@ export const CONSOLE_ROUTES = {
   overview: '/console', users: '/console/users', devices: '/console/devices', instances: '/console/instances',
   operations: '/console/operations', audit: '/console/audit', me: '/me', releases: '/console/releases',
   versions: '/console/versions', myVersions: '/me/versions', control: '/admin/control',
-  changePassword: '/me/password', createAccount: '/admin/users/create',
+  changeProfile: '/me/profile', changePassword: '/me/password', createAccount: '/admin/users/create',
   account: (accountId: string, action: 'reinvite' | 'reset') => `/admin/users/${encodeURIComponent(accountId)}/${action}`,
 } as const;
 
@@ -52,7 +53,8 @@ export function mascot(className: string, size: number): string {
 }
 
 const sections = [
-  [routes.overview, '概览', 'overview'], [routes.users, '账号', 'users'], [routes.devices, '设备', 'computer'],
+  ['/console/relationships', '账号关系', 'overview'], [routes.overview, '概览', 'overview'],
+  [routes.users, '账号', 'users'], [routes.devices, '设备', 'computer'],
   [routes.instances, 'DSH 实例', 'instances'], [routes.releases, '版本管理', 'releases'], [routes.operations, '操作与审计', 'operations'],
 ] as const;
 const personalSections = [[routes.me, '个人中心', 'users'], [routes.myVersions, '我的版本', 'releases']] as const;
@@ -231,21 +233,30 @@ export function consoleUsers(context: ConsoleContext, accounts: readonly Platfor
     </section>`, context, CONSOLE_ROUTES.users, '', '<a class="button button-primary" href="#create-account">创建账号</a>');
 }
 
-export function consolePersonal(context: ConsoleContext, details: string): string {
+export function consolePersonal(context: ConsoleContext, details: string, profileError?: string): string {
   const { csrf, principal } = context;
   const account = principal.account;
-  return page('个人中心', `${rows([['显示名称', escape(account.displayName)], ['用户名', escape(account.username)],
-    ['账号 ID', code(account.accountId)], ['角色', accountRoles[account.role]], ['账号状态', accountStates[account.status]]])}
-    ${details}
-    ${form(CONSOLE_ROUTES.logout, csrf, '', '退出登录')}
+  return page('个人中心', `<div class="detail-grid">
+    <section aria-labelledby="account-profile">
+      <h2 id="account-profile">账号资料</h2>
+      ${rows([['用户名', escape(account.username)], ['账号 ID', code(account.accountId)], ['角色', accountRoles[account.role]],
+        ['账号状态', accountStates[account.status]], ['创建时间', time(account.createdAt)]])}
+      <p id="name-saved" class="notice fragment-notice" tabindex="-1" role="status">显示名称已保存。</p>
+      ${profileError ? `<p role="alert" tabindex="-1" autofocus>${escape(profileError)}</p>` : ''}
+      ${form(routes.changeProfile, csrf, `<p><label for="profile-display-name">显示名称</label>
+        <input id="profile-display-name" name="displayName" value="${escape(account.displayName)}" maxlength="${2 * PLATFORM_DISPLAY_NAME_MAX_LENGTH}" autocomplete="nickname" required></p>`, '保存显示名称')}
+    </section>
     <section aria-labelledby="change-password">
       <h2 id="change-password">修改密码</h2>
-      ${form(CONSOLE_ROUTES.changePassword, csrf, `
+      <p class="muted">修改密码后，所有浏览器和 App 登录会失效。</p>
+      ${form(routes.changePassword, csrf, `
         <p><label for="change-password-username">用户名</label>
           <input id="change-password-username" autocomplete="username" value="${escape(account.username)}" readonly></p>
         <p><label for="current-password">当前密码</label>
           <input id="current-password" name="currentPassword" type="password" autocomplete="current-password" required></p>
         <p><label for="new-password">新密码</label>
           <input id="new-password" name="newPassword" type="password" autocomplete="new-password" required></p>`, '修改密码')}
-    </section>`, context, CONSOLE_ROUTES.me);
+    </section></div>
+    ${form(routes.logout, csrf, '', '退出登录')}
+    ${details}`, context, routes.me);
 }

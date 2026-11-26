@@ -22,8 +22,17 @@
  *     as terminal and never auto-retried or turned into a success.
  */
 import {
+  BridgeError,
   decidePlatformPolicyInstall,
   isRestrictiveControl,
+  parseNasAuthorization,
+  parseNasListResponse,
+  parseNasReport,
+  PLATFORM_NAS_AUTHORIZE_PATH,
+  PLATFORM_NAS_REPORT_PATH,
+  type NasAuthorization,
+  type NasListResponse,
+  type NasReport,
   parseControlOperation,
   parsePlatformSessionInventoryReport,
   parsePlatformSigned,
@@ -91,6 +100,7 @@ export interface ControlAckResponse {
 export interface ControlClientOptions {
   hostId: string;
   transport: PlatformHttpTransport;
+  nasTransport?: PlatformHttpTransport;
   signer: PlatformProofKey;
   authority: AuthorityStore;
   trust: PlatformTrustStore;
@@ -165,6 +175,7 @@ export function controlAckResultDigest(
 export class PlatformControlClient {
   private readonly hostId: string;
   private readonly transport: PlatformHttpTransport;
+  private readonly nasTransport: PlatformHttpTransport;
   private readonly signer: PlatformProofKey;
   private readonly authority: AuthorityStore;
   private readonly trust: PlatformTrustStore;
@@ -185,6 +196,7 @@ export class PlatformControlClient {
   constructor(options: ControlClientOptions) {
     this.hostId = options.hostId;
     this.transport = options.transport;
+    this.nasTransport = options.nasTransport ?? options.transport;
     this.signer = options.signer;
     this.authority = options.authority;
     this.trust = options.trust;
@@ -271,6 +283,40 @@ export class PlatformControlClient {
       if (error instanceof PlatformSessionError) throw error;
       throw new PlatformSessionError("authority/unavailable");
     }
+  }
+
+  async reportNas(input: NasReport): Promise<boolean> {
+    const payload = parseNasReport(input);
+    if (!payload) throw new BridgeError("request/invalid");
+    const value = await this.postNasControl(PLATFORM_NAS_REPORT_PATH, payload);
+    if (value === null) return false;
+    if (!value || typeof value !== "object" || Object.keys(value).length !== 1 || !Object.hasOwn(value, "reported")
+      || (value as { reported?: unknown }).reported !== true) throw new BridgeError("authority/unavailable");
+    return true;
+  }
+
+  async authorizeNas(input: NasAuthorization): Promise<NasListResponse> {
+    const payload = parseNasAuthorization(input);
+    if (!payload || payload.lease.payload.hostId !== this.hostId) throw new BridgeError("request/invalid");
+    const result = parseNasListResponse(await this.postNasControl(PLATFORM_NAS_AUTHORIZE_PATH, payload));
+    if (!result) throw new BridgeError("authority/unavailable");
+    if (payload.resourceId !== null && (result.resources.length !== 1 || result.resources[0]?.resourceId !== payload.resourceId)) {
+      throw new BridgeError("permission/denied");
+    }
+    return result;
+  }
+
+  private async postNasControl(path: string, payload: unknown): Promise<unknown> {
+    try {
+      const { headers, body } = await signPlatformRequest(this.nasTransport, this.signer, { method: "POST", path, payload, identity: this.identity });
+      const response = await this.nasTransport.send({ method: "POST", path, headers, body });
+      if (response.status === 404) return null;
+      if (response.status === 200) return response.json();
+      if (response.status === 401 || response.status === 403) throw new BridgeError("permission/denied");
+    } catch (error) {
+      if (error instanceof BridgeError) throw error;
+    }
+    throw new BridgeError("authority/unavailable");
   }
 
   // ---- poll / ack -----------------------------------------------------------

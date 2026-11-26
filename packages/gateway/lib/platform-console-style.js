@@ -159,6 +159,57 @@ form { margin-block: 12px; }
 .line details[open] { flex-basis: 100%; }
 .confirm { padding: 10px; background: #fff5f1; }
 .confirm form { display: inline; }
+.relationship { --graph-gap: clamp(76px,9vw,126px); border: 1px solid var(--line); border-radius: 14px; background: #fff; overflow: hidden; }
+.relationship-bar,.relationship-tray-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+.relationship label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.relationship select { margin: 0; min-height: 34px; padding: 4px 9px; max-width: min(18rem,100%); }
+.relationship-views { display: flex; gap: 3px; background: #edf3f7; border-radius: 8px; padding: 3px; }
+.relationship-views button { min-height: 30px; border: 1px solid transparent; padding: 3px 8px; background: transparent; font-size: 13px; }
+.relationship-views [aria-pressed=true] { border-color: var(--line); background: white; color: var(--accent-dark); }
+.relationship-views output { min-width: 37px; align-self: center; text-align: center; color: var(--muted); font-size: 12px; }
+.relationship-work { display: grid; grid-template-columns: minmax(0,1fr) minmax(250px,28%); }
+.relationship-main { min-width: 0; }
+.relationship-canvas { position: relative; isolation: isolate; max-height: 64vh; overflow: auto; background: #f8fbfc radial-gradient(circle,#ccdce3 1px,transparent 1.1px) 0 0/18px 18px; }
+.relationship-grid { position: relative; min-height: 385px; min-width: calc(420px + var(--graph-gap) + var(--graph-gap)); display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: var(--graph-gap); padding: 21px clamp(17px,2vw,32px) 30px; }
+.relationship-column { display: flex; flex-direction: column; min-width: 0; }
+.relationship-column h2 { color: #445e71; font-size: 13px; margin: 0 0 20px; }
+.relationship-stack { display: flex; flex-direction: column; justify-content: center; flex: 1; gap: 20px; }
+.relationship-node { position: relative; z-index: 1; min-width: 0; width: 100%; min-height: 77px; text-align: left; display: grid; gap: 2px; padding: 9px 11px; border-radius: 10px; border-color: #cbdde7; box-shadow: 0 4px 12px #20395017; white-space: normal; }
+.relationship-node[data-kind=account] { border-top: 3px solid #7a5aad; }
+.relationship-node[aria-pressed=true],.relationship-target { border-color: #6c59b2; box-shadow: 0 0 0 3px #e3daf7; }
+.relationship-target { outline: 2px dashed #6c59b2; outline-offset: 4px; }
+.relationship-node strong { line-height: 1.35; overflow-wrap: anywhere; }
+.relationship-node small,.relationship-kind { color: #526b80; font-size: 11px; font-weight: 600; }
+.relationship-empty { margin: 0; padding: 10px; color: #53677a; border: 1px dashed #bfcfdc; border-radius: 8px; text-align: center; background: #f5f9fb; font-size: 12px; }
+#relationship-wires { position: absolute; inset: 0 auto auto 0; pointer-events: none; }
+.relationship-legend { color: var(--muted); font-size: 12px; padding: 8px 14px; border-block: 1px solid var(--line); }
+.relationship-trays { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
+.relationship-tray-bar { grid-column: 1/-1; background: #f6f9fb; padding-block: 7px; }
+.relationship-tray { min-width: 0; padding: 10px 12px; }
+.relationship-tray + .relationship-tray { border-left: 1px solid var(--line); }
+.relationship-tray h2 { color: #445e71; font-size: 12px; margin: 0 0 6px; }
+.relationship-tray > div { display: flex; flex-wrap: wrap; gap: 5px; }
+.relationship-source,.relationship-ghost { text-align: left; border-color: #d6dce8; border-radius: 6px; padding: 4px 8px; min-height: 32px; background: #f7f8fd; font-size: 12px; cursor: grab; touch-action: none; user-select: none; }
+.relationship-source::before { content: '⠿'; color: var(--muted); margin-right: 4px; }
+.relationship-ghost { position: fixed; z-index: 9; inset: 0 auto auto 0; pointer-events: none; border: 1px solid #9c8dc7; box-shadow: 0 4px 12px #2423432b; }
+.relationship-inspector { padding: 14px 15px; min-width: 0; border-left: 1px solid var(--line); background: #fcfdfd; }
+.relationship-inspector h2 { margin-top: 4px; margin-bottom: 8px; }
+.relationship-inspector h3 { margin-block: 13px 8px; }
+.relationship-inspector dl { grid-template-columns: minmax(55px,33%) minmax(0,1fr); gap: 5px 8px; font-size: 13px; }
+.relationship-inspector a { font-size: 13px; }
+.relationship-route,.relationship-confirm,.relationship-review-box { margin-block: 9px; padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: #f6f9fb; }
+.relationship-confirm { border-color: #ddd5f3; background: #f8f5fd; }
+.relationship-confirm h3,.relationship-review-box h3 { margin-top: 0; }
+.relationship-confirm p,.relationship-route { font-size: 13px; }
+.relationship-route .pill { margin-inline-start: 5px; white-space: normal; }
+.relationship-route button { display: block; font-size: 12px; padding: 3px 0; min-height: 30px; }
+.relationship-item { margin: 3px 0; background: #fff; display: block; text-align: left; width: 100%; padding: 6px 9px; min-height: 33px; font-size: 13px; }
+.relationship-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 0; }
+.relationship-form button { min-height: 34px; padding: 4px 8px; font-size: 13px; }
+.relationship-create { border-top: 1px solid var(--line); padding: 8px 14px; }
+.relationship-create p { color: var(--muted); font-size: 13px; }
+@media (max-width: 1120px) { .relationship-work { grid-template-columns: minmax(0,1fr); }.relationship-inspector { border-top: 1px solid var(--line); border-left: 0; } }
+@media (max-width: 650px) { .relationship-trays { grid-template-columns: minmax(0,1fr); }.relationship-tray + .relationship-tray { border-left: 0; border-top: 1px solid var(--line); } }
 @media (max-width: 980px) { :root { --sidebar: 192px; } }
 @media (max-width: 720px) {
   .sidebar { position: static; width: auto; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; padding: 12px 14px; }

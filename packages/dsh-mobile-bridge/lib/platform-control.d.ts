@@ -21,7 +21,7 @@
  *     is treated as `unknown` and never applied); `blocked`/`failed` are stored
  *     as terminal and never auto-retried or turned into a success.
  */
-import { type HostPolicySnapshot, type PlatformSigned, type PlatformTime, type SessionShareAuthorizationRequest, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type NasAuthorization, type NasListResponse, type NasReport, type HostPolicySnapshot, type PlatformSigned, type PlatformTime, type SessionShareAuthorizationRequest, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
 import { type PlatformSessionService, type PlatformShareReceiptVerification } from "./platform-session-service.ts";
 import type { PlatformTrustStore } from "./platform-trust.ts";
@@ -82,6 +82,7 @@ export interface ControlAckResponse {
 export interface ControlClientOptions {
     hostId: string;
     transport: PlatformHttpTransport;
+    nasTransport?: PlatformHttpTransport;
     signer: PlatformProofKey;
     authority: AuthorityStore;
     trust: PlatformTrustStore;
@@ -113,6 +114,7 @@ export declare function controlAckResultDigest(hostId: string, delivery: Pick<Wi
 export declare class PlatformControlClient {
     private readonly hostId;
     private readonly transport;
+    private readonly nasTransport;
     private readonly signer;
     private readonly authority;
     private readonly trust;
@@ -151,6 +153,9 @@ export declare class PlatformControlClient {
     requestShareReceipt(input: SessionShareAuthorizationRequest): Promise<PlatformSigned<"session-share-receipt">>;
     reportUnassigned(): Promise<void>;
     private postSessionControl;
+    reportNas(input: NasReport): Promise<boolean>;
+    authorizeNas(input: NasAuthorization): Promise<NasListResponse>;
+    private postNasControl;
     /** One poll. `waitMs` is bounded by the caller to the gateway's 25_000 ceiling. */
     poll(afterCursor: number, reconcileOperationIds?: string[], waitMs?: number): Promise<WireControlPoll>;
     /** Long-poll convenience: keep polling until a delivery arrives or the budget elapses. */

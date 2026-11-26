@@ -32,6 +32,8 @@
 
 ## 文件和更新
 
+NAS 读取走当前 `mobile/v3` 业务连接。Gateway 保存共享目录、账号授权与各实例的读取证据，Bridge 核对当前授权后从本地只读挂载读取，向 App 返回目录和文件字节。[NAS 平台协议](platform.md#nas-共享目录)
+
 发送附件使用 `attachment/*`，Bridge 转成 DSH 图片 part 或上传 receipt。宿主 `present` 交付物按会话事件坐标读取，App 分片缓存、离线预览并允许用户保存。手机本地文件另走 Android 授权的工作目录和 SAF。更新清单离线签名，App 独立校验清单与 APK 字节后交 Android 安装。[安全模型](security.md) · [网关运维](../gateway/operations.md)
 
 ## 工具归属

@@ -124,13 +124,24 @@ const approvals = () => select('approval', '审核决定', [['yes', '批准'], [
 const accessStatus = (selected?: PlatformStatus, options = accessOptions) => select('status', '访问状态', options, selected);
 const accountOptions = (accounts: readonly PlatformAccount[]): [string, string][] => accounts.map(account => [account.accountId, accountLabel(account)]);
 
+export function reviewReceipt(view: ConsoleOperation | undefined): string {
+  const op = view?.operation;
+  if (!view || !op) return '';
+  const waiting = view.deliveries.some(delivery => ['pending', 'unverified', 'unknown'].includes(delivery.state));
+  const failed = view.deliveries.some(delivery => ['failed', 'blocked'].includes(delivery.state));
+  const status = failed ? '部分 Bridge 回执需核实' : waiting ? '等待 Bridge 确认' : operationStatus(op, view.deliveries);
+  const label = op.type.endsWith('.approval.set') ? '审核操作已提交' : '关联操作已提交';
+  return `<div id="review-receipt" class="notice" role="status">${label} · ${escape(status)} <a href="${operationPath(op.operationId)}">查看操作与审计</a></div>`;
+}
+
 function reviewForms(context: ConsoleContext, kind: 'instance' | 'registration', id: string, revision: number, status: PlatformStatus): string {
   if (status === 'revoked') return '<p>该设备身份已撤销，审核和访问控制已关闭。</p>';
   return operationForm(context.csrf, `${kind}.approval.set`, id, revision, approvals(), '保存审核决定')
     + operationForm(context.csrf, `${kind}.status.set`, id, revision, accessStatus(status), '保存设备访问设置');
 }
 
-export function consolePhone(context: ConsoleContext, phone: ConsolePhone, peers: ConsolePhone[], accounts: readonly PlatformAccount[], instances: string, report: PlatformVersionInventoryItem | undefined): string {
+export function consolePhone(context: ConsoleContext, phone: ConsolePhone, peers: ConsolePhone[], accounts: readonly PlatformAccount[], instances: string,
+  report: PlatformVersionInventoryItem | undefined, review?: ConsoleOperation): string {
   const related = peers.filter(peer => peer.registrationId !== phone.registrationId && peer.deviceId === phone.deviceId);
   const changed = related.some(peer => peer.accountId === phone.accountId && peer.deviceKeyFingerprint !== phone.deviceKeyFingerprint);
   const path = phonePath(phone.registrationId);
@@ -146,7 +157,7 @@ export function consolePhone(context: ConsoleContext, phone: ConsolePhone, peers
       </section>
     </div>
     ${changed ? '<p role="alert"><strong>此账号的同一设备 ID 已更换密钥指纹。</strong> 批准前请核实新身份。</p>' : ''}
-    ${section('审核与启用', rows([['最近审核', time(phone.reviewedAt)], ['审核人', phone.reviewedBy ? userLink(phone.reviewedBy, accounts) : '尚未审核']])
+    ${section('审核与启用', reviewReceipt(review) + rows([['最近审核', time(phone.reviewedAt)], ['审核人', phone.reviewedBy ? userLink(phone.reviewedBy, accounts) : '尚未审核']])
       + `<div class="edit-grid">${reviewForms(context, 'registration', phone.registrationId, phone.revision, phone.status)}</div>`)}
     ${section('连接与版本', rows([['最近 App 活动', time(phone.lastAppActivityAt)],
       ['Overlay 状态', phone.overlayStatus ? { pending: '等待节点入网', enrolled: '已入网', revoke_pending: '节点待踢', revoked: '节点已撤销' }[phone.overlayStatus] : '尚未入网'],
@@ -240,7 +251,7 @@ const tabs: [InstanceTab, string][] = [['overview', '概况'], ['members', '成�
 
 export function consoleInstance(context: ConsoleContext, view: ConsoleHost, peers: ConsoleHost[], accounts: readonly PlatformAccount[], phones: ConsolePhone[],
   access: ConsoleHostAccess, mode: ReturnType<PlatformControl['consoleMode']>, inventory: ConsoleInventory, versionReportAt: number | null,
-  tab: InstanceTab = 'overview', resourceContent = '', operations: ConsoleOperation[] = []): string {
+  tab: InstanceTab = 'overview', resourceContent = '', operations: ConsoleOperation[] = [], review?: ConsoleOperation): string {
   const { host } = view;
   const duplicates = peers.filter(peer => peer.host.hostId !== host.hostId && peer.displayName === view.displayName);
   const eligible = new Set(access.members.filter(member => member.current).map(member => member.accountId));
@@ -263,7 +274,7 @@ export function consoleInstance(context: ConsoleContext, view: ConsoleHost, peer
     ${duplicates.length ? section('同名电脑', '<p><strong>请核实实例 ID 和密钥指纹。</strong> 每台电脑拥有独立身份。</p>'
       + list(duplicates.map(peer => `${hostLink(peer)} · ${code(peer.host.hostKeyFingerprint)}`), '')) : ''}
     ${section('连接与策略', hostFacts(view, host.exclusiveOwnerAccountId ? userLink(host.exclusiveOwnerAccountId, accounts) : '无'))}
-    ${section('审核与启用', `<div class="edit-grid">${reviewForms(context, 'instance', host.hostId, host.desiredRevision, host.status)}</div>`)}
+    ${section('审核与启用', `${reviewReceipt(review)}<div class="edit-grid">${reviewForms(context, 'instance', host.hostId, host.desiredRevision, host.status)}</div>`)}
     ${section('模式变更', hostMode(context, view, mode, accounts))}
     <section id="first-assignment"><h2>会话首次分配</h2>${inventoryForms(context, view, inventory, accounts.filter(account => eligible.has(account.accountId)))}</section>`);
 }

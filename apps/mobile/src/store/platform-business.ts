@@ -6,6 +6,7 @@ import {
   base64Decode,
   base64Encode,
   CAP_ATTACHMENT,
+  CAP_NAS,
   CAP_NOTIFICATION_PENDING,
   CAP_PLATFORM_SESSION_ACCESS,
   CAP_SESSION_ATTACHMENT,
@@ -105,6 +106,7 @@ import { encodeBase64, previewMode, renderByteLimit, resourceMime } from "../pre
 import { downloadDeliverable } from "../preview/reader.ts";
 import { normalizeResourcePath, VIEWER_LIMITS, type ViewerMode, type ViewerResource } from "../preview/viewer/model.ts";
 import { businessRecord, PlatformBusinessRpcError, type PlatformBusinessRpcView } from "../protocol/platform-client.ts";
+import { createPlatformNasClient, type PlatformNasStatus } from "../protocol/platform-nas.ts";
 import { PlatformConnections, type PlatformConnection, type PlatformConnectionSubject } from "../transport/platform-connections.ts";
 import { connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
@@ -1299,6 +1301,16 @@ export class PlatformBusinessStore {
       canFork: active.context.actions.includes("session.fork") && caps.includes("session/fork"),
       ...(!caps.includes(CAP_WORKSPACE_LIST) && { workspaces: null, workspaceId: null }),
     });
+  }
+
+  nasFor(expected: NonNullable<PlatformBusinessState["active"]>) {
+    const active = this.active;
+    if (!active || active.identity !== expected) return null;
+    const status = (): PlatformNasStatus => {
+      if (this.active !== active || !active.isCurrent()) return "disconnected";
+      return this.state.caps.includes(CAP_NAS) ? "ready" : "unsupported";
+    };
+    return createPlatformNasClient(active.rpc, status);
   }
 
   async subscribeNotifications(): Promise<void> {

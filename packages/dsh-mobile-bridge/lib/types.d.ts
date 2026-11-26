@@ -64,6 +64,8 @@ export interface BridgeConfig {
     /** Opt in to observing the mounted same-package provider for this existing history root. */
     platformProviderEnabled?: boolean;
     platformHistoryRoot?: string;
+    /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
+    platformNasRoots?: Record<string, string>;
 }
 export interface TlsMaterial {
     certPem: string;

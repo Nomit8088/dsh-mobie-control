@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 新增账号关系画布、按接收方筛选的拖拽托盘和就地审核回执。个人中心和 App API 支持本人改名及改密。 [管理指南](../../docs/gateway/operations.md#管理设备与账号)
+- SQLite schema 10 为 NAS 共享目录记录独立账号授权及多实例读取路径。托管 Bridge 按当前实例、设备租约和新鲜读取上报核对每次访问。 [NAS 共享目录](../../docs/gateway/operations.md#nas-共享目录)
+
 - App 电脑列表可选择同时获取当前账号内的电脑在线状态，复用 Bridge 签名联系记录和 60 秒在线窗口。旧 App 继续收到原列表数组。[平台接口](../../docs/shared/platform.md#http-与持钥证明)
 
 - Gateway 容器镜像提供 OpenJDK 17。App 发布通过只读卷加载 Android SDK Build Tools 36.0.0 的 `apksigner.jar`，部署手册记录了版本要求、配置和验证步骤。[容器 APK 签名准入](../../deploy/README.md#容器-apk-签名准入)

@@ -11,6 +11,8 @@ import { FcmPushProvider } from '../src/platform-push-provider.ts';
 import {
   PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS,
   PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_MS, PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_WEB_PROFILE_PATH,
+  PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH,
   PLATFORM_SHARE_AUTHORIZATIONS_PATH, parsePlatformComputerDirectory, parsePlatformInstance, platformCanonicalJson, platformShareTargetBytes, platformSigningBytes,
   PLATFORM_APP_PUSH_CHANNEL_PATH as pushChannel, PLATFORM_APP_PUSH_PREFERENCES_PATH as pushPreferences,
   PLATFORM_APP_PUSH_RESOLVE_PATH as pushResolve, PLATFORM_APP_PUSH_STATUS_PATH as pushStatus,
@@ -378,6 +380,91 @@ test('Web auth requires an exact public Host, Origin and session CSRF and audits
   ]);
   assert.deepEqual(race.map(response => response.status).sort(), [200, 401]);
   assert.equal(env.readDb("SELECT count(*) AS n FROM platform_users WHERE role='admin' AND status='active'")[0].n, 1);
+});
+
+test('self profile serves both web roles and App PoP, and password change retires only that account', async t => {
+  const env = await setup(t);
+  const { call } = env;
+  const bootstrap = env.bootstrap();
+  await activate(call, bootstrap.token);
+  const admin = await webLogin(call);
+  const memberName = 'profile.member';
+  const invitation = expectJson(await post(call, '/api/v1/admin/users', {
+    username: memberName, displayName: 'Initial Member', role: 'user', operationId: operationId(),
+  }, admin.headers), 201);
+  await activate(call, invitation.token);
+  const member = await webLogin(call, memberName);
+  for (const login of [admin, member]) {
+    const page = expectHtml(await call('/me', { headers: login.headers }));
+    assert.match(page, /action="\/me\/profile"/);
+    assert.match(page, /action="\/me\/password"/);
+    assert.match(page, /创建时间/);
+  }
+  const adminRename = await postForm(call, '/me/profile', admin.headers, { displayName: '负责人' });
+  assert.equal(adminRename.status, 303);
+  assert.equal(adminRename.headers.location, '/me#name-saved');
+  expectError(await post(call, PLATFORM_WEB_PROFILE_PATH, { displayName: '拒绝' }, { ...member.headers, Origin: `${origin}/` }), 403, 'permission/denied');
+  expectError(await post(call, PLATFORM_WEB_PROFILE_PATH, { displayName: '拒绝' }, { ...member.headers, 'X-CSRF-Token': admin.headers['X-CSRF-Token'] }), 403, 'permission/denied');
+  expectError(await post(call, PLATFORM_WEB_PROFILE_PATH, { displayName: '拒绝', accountId: bootstrap.account.accountId }, member.headers), 400, 'request/invalid');
+  assert.match(expectHtml(await postForm(call, '/me/profile', member.headers, { displayName: '  ' }), 400), /role="alert"/);
+  const webProfile = expectJson(await post(call, PLATFORM_WEB_PROFILE_PATH, { displayName: ' 研发 <值班> ' }, member.headers), 200);
+  assert.equal(webProfile.displayName, '研发 <值班>');
+  assert.equal(webProfile.accountRevision, member.principal.account.accountRevision + 1);
+  assert.equal(webProfile.username, memberName);
+  assert.equal(webProfile.role, 'user');
+  assert.doesNotMatch(JSON.stringify(webProfile), /accountEpoch|password|token/i);
+  assert.match(expectHtml(await call('/me', { headers: member.headers })), /研发 &lt;值班&gt;/);
+
+  const key = identityKey();
+  const login = expectJson(await (await prepareAppLogin(call, key, memberName)).send(), 200);
+  const anotherKey = identityKey();
+  const another = expectJson(await (await prepareAppLogin(call, anotherKey, memberName)).send(), 200);
+  const prep = (path, body) => prepareProof(call, { path, body, key, identity: { deviceId }, token: login.accessToken,
+    method: body === undefined ? 'GET' : 'POST' });
+  expectError(await call(PLATFORM_APP_PROFILE_PATH, { headers: bearer(login.accessToken) }), 401, 'auth/invalid');
+  const read = await prep(PLATFORM_APP_PROFILE_PATH);
+  expectError(await read.send({ signer: anotherKey }), 401, 'auth/invalid');
+  expectError(await read.send({ extraHeaders: { Cookie: member.headers.Cookie } }), 401, 'auth/invalid');
+  assert.deepEqual(expectJson(await read.send(), 200), webProfile);
+  expectError(await read.send(), 401, 'auth/replay');
+  expectError(await (await prep(PLATFORM_APP_PROFILE_NAME_PATH, { displayName: '越权', role: 'admin' })).send(), 400, 'request/invalid');
+  expectError(await (await prep(PLATFORM_APP_PROFILE_NAME_PATH, { displayName: `bad\u0000name` })).send(), 400, 'request/invalid');
+  const rename = await prep(PLATFORM_APP_PROFILE_NAME_PATH, { displayName: ' 手机名称 ' });
+  expectError(await rename.send({ payload: { displayName: '篡改' } }), 401, 'auth/invalid');
+  const appProfile = expectJson(await rename.send(), 200);
+  assert.equal(appProfile.displayName, '手机名称');
+  assert.equal(appProfile.accountRevision, webProfile.accountRevision + 1);
+  const sameName = expectJson(await (await prep(PLATFORM_APP_PROFILE_NAME_PATH, { displayName: '手机名称' })).send(), 200);
+  assert.deepEqual(sameName, appProfile);
+  const webAfterRename = expectJson(await call('/api/v1/me', { headers: member.headers }), 200);
+  assert.equal(webAfterRename.loginSessionId, member.principal.loginSessionId);
+  assert.equal(webAfterRename.account.accountEpoch, member.principal.account.accountEpoch);
+  assert.equal(webAfterRename.account.displayName, appProfile.displayName);
+
+  const newPassword = ' 新 密 码 🐋 ';
+  const bad = await prep(PLATFORM_APP_PROFILE_PASSWORD_PATH, { currentPassword: 'incorrect-password', newPassword });
+  expectError(await bad.send(), 403, 'auth/invalid');
+  expectError(await bad.send(), 401, 'auth/replay');
+  const candidate = await prep(PLATFORM_APP_PROFILE_PASSWORD_PATH, { currentPassword: password, newPassword });
+  expectError(await candidate.send({ payload: { currentPassword: password, newPassword: `${newPassword} altered` } }), 401, 'auth/invalid');
+  assert.deepEqual(expectJson(await candidate.send(), 200), { changed: true });
+  expectError(await candidate.send(), 401, 'auth/invalid');
+  expectError(await call('/api/v1/me', { headers: member.headers }), 401, 'auth/invalid');
+  for (const token of [login.accessToken, another.accessToken]) expectError(await post(call, '/api/v1/auth/challenges', {
+    path: PLATFORM_APP_PROFILE_PATH, bodyDigest: digest(''), deviceId, publicKey: null, registrationId: null, hostId: null,
+  }, bearer(token)), 401, 'auth/invalid');
+  for (const token of [login.refreshToken, another.refreshToken]) expectError(await post(call, '/api/v1/auth/challenges', {
+    path: '/api/v1/auth/refresh', bodyDigest: digest('{}'), deviceId, publicKey: null, registrationId: null, hostId: null,
+  }, bearer(token)), 401, 'auth/invalid');
+  const preauth = await webCsrf(call);
+  expectError(await post(call, '/api/v1/auth/login', { clientType: 'web', username: memberName, password }, preauth), 401, 'auth/invalid');
+  const after = expectJson(await post(call, '/api/v1/auth/login', { clientType: 'web', username: memberName, password: newPassword }, preauth), 200);
+  assert.equal(after.account.accountEpoch, member.principal.account.accountEpoch + 1);
+  assert.equal(after.account.displayName, appProfile.displayName);
+  assert.equal(expectJson(await call('/api/v1/me', { headers: admin.headers }), 200).account.displayName, '负责人');
+  const passwordAudit = env.audit().filter(row => row.event === 'account.password-change');
+  assert.deepEqual(passwordAudit.map(({ actor, subject }) => [actor, subject]), [[invitation.account.accountId, invitation.account.accountId]]);
+  assert.doesNotMatch(JSON.stringify(env.audit()), /incorrect-password|新 密 码/);
 });
 
 test('App proof is bound to its body and Ed25519 key, consumed once and stays consumed after restart', async t => {
@@ -813,8 +900,10 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   const approve = controlForm(initialDetail, 'instance.approval.set');
   const hostReview = await postForm(call, '/admin/control', web.headers, { ...approve, approval: 'yes' });
   assert.equal(hostReview.status, 303);
-  assert.equal(hostReview.headers.location, `/console/operations/${approve.operationId}`);
-  assert.match(expectHtml(await call(hostReview.headers.location, { headers: web.headers })), /Gateway 已记录/);
+  assert.equal(hostReview.headers.location, `${instancePage}/review/${approve.operationId}#review-receipt`);
+  const hostReceipt = expectHtml(await call(hostReview.headers.location.split('#')[0], { headers: web.headers }));
+  assert.match(hostReceipt, /审核操作已提交 · Gateway 已记录/);
+  assert.ok(hostReceipt.includes(`href="/console/operations/${approve.operationId}"`));
   await apply('instance.mode.set', { hostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
   await t.test('resource drawer submits one nonmember grant and confirms revocation against signed Bridge receipts', async () => {
     const get = async (path, headers = web.headers) => expectHtml(await call(path, { headers }));
@@ -916,8 +1005,11 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   assert.ok(devicePage.includes(`/console/users/${targetId}`));
   assert.match(devicePage, /同一设备 ID 的其他登记/);
   assert.doesNotMatch(devicePage, /此账号的同一设备 ID 已更换密钥指纹/);
-  const phoneReview = await postForm(call, '/admin/control', web.headers, { ...controlForm(devicePage, 'registration.approval.set'), approval: 'yes' });
+  const phoneDecision = controlForm(devicePage, 'registration.approval.set');
+  const phoneReview = await postForm(call, '/admin/control', web.headers, { ...phoneDecision, approval: 'yes' });
   assert.equal(phoneReview.status, 303);
+  assert.equal(phoneReview.headers.location, `${devicePath}/review/${phoneDecision.operationId}#review-receipt`);
+  assert.match(expectHtml(await call(phoneReview.headers.location.split('#')[0], { headers: web.headers })), /审核操作已提交/);
   await apply('instance.member.set', { hostId, accountId, status: 'enabled' }, 2);
   await apply('instance.phone-grant.set', { hostId, accountId, registrationId, deviceId, status: 'enabled' }, 3);
   const ownPhone = expectHtml(await call('/me', { headers: web.headers }));
@@ -1353,7 +1445,8 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
     const form = controlForm(await getPage(`/console/devices/${registrationId}`), type);
     const response = await postForm(call, '/admin/control', admin.headers, { ...form, ...fields });
     assert.equal(response.status, 303, response.text);
-    assert.equal(response.headers.location, `/console/operations/${form.operationId}`);
+    assert.equal(response.headers.location, type === 'registration.approval.set'
+      ? `/console/devices/${registrationId}/review/${form.operationId}#review-receipt` : `/console/operations/${form.operationId}`);
     const results = [];
     for (const host of hosts) {
       elapsed += 100;
@@ -1375,6 +1468,60 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
   for (const host of hosts) leases.push(await lease(host, login));
   const survivorLease = await lease(hosts[0], survivor);
   assert.equal(survivorLease.loginSessionId, survivor.principal.loginSessionId);
+  const nasId = `nas_${randomBytes(16).toString('base64url')}`;
+  const nasName = '项目归档 </script><script>示例</script>';
+  const nasEdit = (fields, headers = admin.headers) => postForm(call, '/admin/relationships', headers, { workspaceAccount: accountId, resourceId: nasId, ...fields });
+  const nasHost = async (host, path, body) => (await prepareProof(call, { path, key: host.key, identity: { hostId: host.hostId }, body })).send();
+  await t.test('one NAS catalog entry needs the specific host path, account grant, and a valid mobile lease', async () => {
+    const definition = { type: 'nas.create', displayName: nasName };
+    assert.equal((await nasEdit(definition, owner.headers)).status, 403);
+    assert.equal((await nasEdit({ ...definition, csrf: 'invalid' })).status, 403);
+    assert.equal((await nasEdit(definition)).headers.location, `/console/relationships/${accountId}/saved#${nasId}`);
+    const page = await call(`/console/relationships/${accountId}`, { headers: admin.headers });
+    const html = expectHtml(page);
+    assert.match(page.headers['content-security-policy'], /script-src 'sha256-/);
+    assert.match(html, /项目归档 \\u003c\/script>/);
+    assert.doesNotMatch(html, /项目归档 <\/script>/);
+    assert.equal((await call(`/console/relationships/${accountId}`, { headers: owner.headers })).status, 403);
+
+    const [first, second] = hosts;
+    const [leaseFirst, leaseSecond] = await Promise.all(hosts.map(async host => expectJson(await (await leaseProof(host, login)).send(), 200)));
+    const report = (host, resources = [{ resourceId: nasId, readable: true }]) => nasHost(host, PLATFORM_NAS_REPORT_PATH, { resources });
+    const authorize = (host, lease, resourceId = nasId) => nasHost(host, PLATFORM_NAS_AUTHORIZE_PATH, { lease, resourceId });
+    const setPath = (host, enabled = 'yes') => nasEdit({ type: 'nas.path.set', hostId: host.hostId, enabled });
+    const setGrant = granted => nasEdit({ type: 'nas.grant.set', accountId, granted });
+    const allowed = { resources: [{ resourceId: nasId, displayName: nasName }] };
+
+    assert.equal((await setPath(first)).status, 303);
+    assert.deepEqual(expectJson(await report(first), 200), { reported: true });
+    expectError(await authorize(first, leaseFirst), 403, 'permission/denied');
+    assert.equal((await setGrant('yes')).status, 303);
+    assert.deepEqual(expectJson(await authorize(first, leaseFirst, null), 200), allowed);
+    assert.deepEqual(expectJson(await authorize(first, leaseFirst), 200), allowed);
+    expectError(await authorize(second, leaseFirst), 401, 'auth/invalid');
+    assert.deepEqual(expectJson(await report(second), 200), { reported: true });
+    assert.deepEqual(expectJson(await authorize(second, leaseSecond, null), 200), { resources: [] });
+    assert.equal((await setPath(second)).status, 303);
+    expectError(await authorize(second, leaseSecond), 403, 'permission/denied');
+    await report(second);
+    assert.deepEqual(expectJson(await authorize(second, leaseSecond), 200), allowed);
+    await report(first, []);
+    expectError(await authorize(first, leaseFirst), 403, 'permission/denied');
+    await report(first);
+    elapsed += 90_000;
+    expectError(await authorize(first, leaseFirst), 403, 'permission/denied');
+    await report(second);
+    assert.equal((await setGrant('no')).status, 303);
+    expectError(await authorize(second, leaseSecond), 403, 'permission/denied');
+    assert.equal((await setGrant('yes')).status, 303);
+    assert.equal((await setPath(second, 'no')).status, 303);
+    expectError(await authorize(second, leaseSecond), 403, 'permission/denied');
+    assert.match(await getPage(`/console/audit/${nasId}`), /nas\.path\.remove/);
+    await report(first);
+    assert.deepEqual(expectJson(await authorize(first, leaseFirst), 200), allowed);
+  });
+  const nasLeaseBeforeLogout = expectJson(await (await leaseProof(hosts[0], login)).send(), 200);
+  leases[0] = assertSigned(nasLeaseBeforeLogout, 'business-lease');
   const preLogoutLeaseProof = await leaseProof(hosts[0], login);
   elapsed += 100;
   const logoutAt = clockTime();
@@ -1382,6 +1529,7 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
     identity: { deviceId }, body: { clientType: 'app' } });
   assert.deepEqual(expectJson(await logout.send(), 200), { revoked: true });
   expectError(await preLogoutLeaseProof.send(), 401, 'auth/invalid');
+  expectError(await nasHost(hosts[0], PLATFORM_NAS_AUTHORIZE_PATH, { lease: nasLeaseBeforeLogout, resourceId: nasId }), 401, 'auth/invalid');
   const logoutAcks = [];
   for (const [index, host] of hosts.entries()) {
     elapsed += 100;

@@ -41,6 +41,7 @@ import {
   bootstrapPlatformTrust,
   fromUtf8,
   platformCanonicalJson,
+  platformExact,
   platformLeaseExpiresAt,
   platformSigningBytes,
   parseBusinessLease,
@@ -68,7 +69,12 @@ import {
   parsePlatformTimeRequest,
   parsePlatformTimeResponse,
   parsePlatformTrustState,
-  parsePublicPlatformOrigin,
+  isPlatformPassword,
+  parsePlatformProfile,
+  parsePlatformProfileNameRequest,
+  PLATFORM_APP_PROFILE_PATH,
+  PLATFORM_APP_PROFILE_NAME_PATH,
+  PLATFORM_APP_PROFILE_PASSWORD_PATH,
   recordPlatformSignedLifetime,
   rotatePlatformKeyset,
   sha256,
@@ -98,6 +104,8 @@ import {
   type PlatformInstance,
   type PlatformInstancePresence,
   type PlatformKeyset,
+  type PlatformProfile,
+  type PlatformProfilePasswordRequest,
   type PlatformSigned,
   type PlatformTime,
   type PlatformTimeAnchor,
@@ -167,6 +175,7 @@ const diagnosticPaths: ReadonlySet<string> = new Set([
   PLATFORM_LOGIN_PATH, PLATFORM_REFRESH_PATH, PLATFORM_LOGOUT_PATH, PLATFORM_REGISTER_PHONE_PATH,
   PLATFORM_INSTANCES_PATH, PLATFORM_REGISTRATIONS_PATH, PLATFORM_BUSINESS_LEASES_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_OVERLAY_ENROLL_PATH, PLATFORM_OVERLAY_NODES_PATH,
+  PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH,
   PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
 ]);
 
@@ -183,6 +192,7 @@ const PLATFORM_RETIREMENT_STORAGE_KEY = "{{SECRET_re7iremk}}";
 
 export type PlatformAccountErrorCode =
   | "not-logged-in"
+  | "invalid-input"
   | "network"
   | "timeout"
   | "cancelled"
@@ -323,7 +333,12 @@ interface ProvenTarget {
   readonly credential?: { readonly scheme: "bearer"; readonly token: string };
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly expectedProfileLogin?: string;
+  readonly beforeDispatch?: () => Promise<PlatformAccountResult<void>>;
 }
+
+type ProfileRequestOptions = { signal?: AbortSignal; timeoutMs?: number; expectedLoginSessionId?: string };
+type PasswordChangeNotice = "changed" | "rejected" | "outcome-unknown" | "local-retirement-pending";
 
 interface PendingRefresh {
   readonly requestId: string;
@@ -473,6 +488,8 @@ export class PlatformAccountClient {
   private session: PlatformSessionRecord | null = null;
   private readonly sessionListeners = new Set<() => void>();
   private accountProfile: PlatformAccountProfile | null = null;
+  private passwordChangeNotice: PasswordChangeNotice | null = null;
+  readonly getPasswordChangeNotice = (): PasswordChangeNotice | null => this.passwordChangeNotice;
   private readonly profileListeners = new Set<() => void>();
   private rejectedLoginId: string | null = null;
 
@@ -508,23 +525,28 @@ export class PlatformAccountClient {
     return this.origin;
   }
 
-  getAccountCenterUrl(): string | null {
-    const origin = parsePublicPlatformOrigin(this.origin);
-    return origin === null ? null : `${origin}/me`;
+  private publishProfile(profile: PlatformAccountProfile | null): void {
+    const previous = this.accountProfile;
+    if (previous?.accountId === profile?.accountId && previous?.username === profile?.username
+      && previous?.displayName === profile?.displayName && previous?.accountRevision === profile?.accountRevision
+      && previous?.role === profile?.role && previous?.status === profile?.status
+      && previous?.createdAt === profile?.createdAt && previous?.updatedAt === profile?.updatedAt) return;
+    this.accountProfile = profile;
+    for (const listener of this.profileListeners) {
+      try { listener(); } catch { /* A profile observer cannot interrupt account operations. */ }
+    }
   }
 
   private publishSession(session: PlatformSessionRecord | null, profile: PlatformAccountProfile | null = null): void {
-    const previous = this.accountProfile;
-    const profileChanged = previous?.accountId !== profile?.accountId || previous?.username !== profile?.username
-      || previous?.displayName !== profile?.displayName;
     this.session = session;
-    if (profileChanged) this.accountProfile = profile;
+    if (session !== null) this.passwordChangeNotice = null;
+    this.publishProfile(profile);
     for (const listener of this.sessionListeners) listener();
-    if (profileChanged) {
-      for (const listener of this.profileListeners) {
-        try { listener(); } catch { /* A profile observer cannot interrupt account operations. */ }
-      }
-    }
+  }
+
+  private profileIsOlder(profile: PlatformAccountProfile): boolean {
+    const current = this.accountProfile;
+    return current?.accountId === profile.accountId && (current.accountRevision ?? 0) > (profile.accountRevision ?? 0);
   }
 
   /** Only an unexpired local login can mount the protected navigation tree. */
@@ -1153,7 +1175,7 @@ export class PlatformAccountClient {
   }
 
   private async loginInner(input: { username: string; password: string; signal?: AbortSignal; timeoutMs?: number }): Promise<PlatformAccountResult<PlatformSessionRecord>> {
-    if (this.futureSchemaBlocked) return fail("storage", false);
+    if (this.futureSchemaBlocked || this.passwordChangeNotice === "local-retirement-pending") return fail("storage", false);
     let identity: DeviceIdentity;
     try {
       identity = await this.crypto.ensureIdentity();
@@ -1315,14 +1337,15 @@ export class PlatformAccountClient {
       // Keep the same requestId after a storage failure so the server reply can be recovered.
       if (!written.ok) return written;
       if (!currentLogin()) return fail("stale-generation", true);
-      if (parsed.profile !== null) {
-        await this.storeAccountProfile(next.deviceId, createPlatformAccountProfileRecord(next, parsed.profile));
+      const profile = parsed.profile !== null && !this.profileIsOlder(parsed.profile) ? parsed.profile : null;
+      if (profile !== null) {
+        await this.storeAccountProfile(next.deviceId, createPlatformAccountProfileRecord(next, profile));
       }
       if (!currentLogin()) return fail("stale-generation", true);
       const requestStillCurrent = currentRequest();
       this.pendingRefresh = null;
       // A completed credential rotation and profile belong to the active login across task changes.
-      this.publishSession(next, parsed.profile ?? this.accountProfile);
+      this.publishSession(next, profile ?? this.accountProfile);
       return requestStillCurrent ? ok(next) : fail("stale-generation", true);
     });
   }
@@ -1412,6 +1435,108 @@ export class PlatformAccountClient {
     const retired = await this.withSessionWrites(() => this.retireLocal());
     if (!retired.ok) return retired;
     return ok({ serverRevoked, localRetired: true });
+  }
+
+  // ----- own account profile ---------------------------------------------
+
+  getProfile(options: ProfileRequestOptions = {}): Promise<PlatformAccountResult<PlatformAccountProfile>> {
+    return this.requestProfile(PLATFORM_APP_PROFILE_PATH, undefined, options);
+  }
+
+  updateDisplayName(displayName: string, options: ProfileRequestOptions = {}): Promise<PlatformAccountResult<PlatformAccountProfile>> {
+    const body = parsePlatformProfileNameRequest({ displayName });
+    return body === null ? Promise.resolve(fail("invalid-input", false))
+      : this.requestProfile(PLATFORM_APP_PROFILE_NAME_PATH, body, options);
+  }
+
+  private async requestProfile(path: string, body: { displayName: string } | undefined,
+    options: ProfileRequestOptions): Promise<PlatformAccountResult<PlatformAccountProfile>> {
+    const session = this.getAuthorizedSession();
+    if (!session) return fail("not-logged-in", false);
+    const generation = this.generation;
+    const loginEpoch = this.loginEpoch;
+    const current = () => this.loginEpoch === loginEpoch && this.getAuthorizedSession()?.loginSessionId === session.loginSessionId
+      && platformGenerationMatches(generation, this.generation);
+    if (options.expectedLoginSessionId !== undefined && options.expectedLoginSessionId !== session.loginSessionId) {
+      return fail("stale-generation", false);
+    }
+    const access = await this.access();
+    if (!access.ok) return access;
+    if (!current()) return fail("stale-generation", true);
+    const res = await this.proven({
+      path, method: body === undefined ? "GET" : "POST", body,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId: null },
+      credential: { scheme: "bearer", token: access.value.accessToken },
+      signal: options.signal, timeoutMs: options.timeoutMs, expectedProfileLogin: session.loginSessionId,
+    });
+    if (!res.ok) return res;
+    if (!current()) return fail("stale-generation", true);
+    const profile = parsePlatformProfile(safeJson(res.value.body));
+    if (res.value.status !== 200 || profile?.accountId !== session.accountId || profile.status !== "active"
+      || (body !== undefined && profile.displayName !== body.displayName)) return fail("invalid-response", false);
+    return this.withSessionWrites(async () => {
+      if (!current()) return fail("stale-generation", true);
+      if (this.profileIsOlder(profile)) return ok(this.accountProfile!);
+      await this.storeAccountProfile(session.deviceId, createPlatformAccountProfileRecord(session, profile));
+      if (!current()) return fail("stale-generation", true);
+      this.publishProfile(profile);
+      return ok(profile);
+    });
+  }
+
+  changePassword(input: PlatformProfilePasswordRequest & { confirmation: string } & ProfileRequestOptions): Promise<PlatformAccountResult<void>> {
+    const { currentPassword, newPassword, confirmation, signal, timeoutMs } = input;
+    if (!isPlatformPassword(currentPassword) || !isPlatformPassword(newPassword) || confirmation !== newPassword) {
+      return Promise.resolve(fail("invalid-input", false));
+    }
+    const loginId = input.expectedLoginSessionId ?? this.getAuthorizedSession()?.loginSessionId;
+    if (loginId === undefined) return Promise.resolve(fail("not-logged-in", false));
+    return this.withLifecycle(async () => {
+      if (signal?.aborted) return fail("cancelled", false);
+      if (this.getAuthorizedSession()?.loginSessionId !== loginId) return fail("stale-generation", false);
+      const access = await this.access();
+      if (!access.ok) return access;
+      const session = access.value;
+      if (this.getAuthorizedSession()?.loginSessionId !== loginId || session.loginSessionId !== loginId) {
+        return fail("stale-generation", false);
+      }
+      // If the process exits after dispatch, finish retiring the old credentials on next boot.
+      let staged: { scope: PlatformScope | null } | undefined;
+      const res = await this.proven({
+        path: PLATFORM_APP_PROFILE_PASSWORD_PATH, method: "POST", body: { currentPassword, newPassword },
+        identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId: null },
+        credential: { scheme: "bearer", token: session.accessToken },
+        signal, timeoutMs, expectedProfileLogin: loginId,
+        beforeDispatch: () => this.withSessionWrites(async () => {
+          if (this.getAuthorizedSession()?.loginSessionId !== loginId) return fail("stale-generation", false);
+          const scope = await this.readPersistedScope();
+          const result = await this.stageRetirement(scope, "logout");
+          if (result.ok) staged = { scope };
+          return result;
+        }),
+      });
+      if (!staged) return res.ok ? fail("invalid-response", false) : res;
+      // A replay after a committed change can lose authorization. Treat that 401 as uncertain.
+      const rejected = !res.ok && res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 408;
+      if (rejected) {
+        try {
+          await this.store.delete(PLATFORM_RETIREMENT_STORAGE_KEY);
+          return res;
+        } catch {
+          // Keep the durable retirement intent and complete it below.
+        }
+      }
+      const confirmed = res.ok && res.value.status === 200 && platformExact(safeJson(res.value.body), { changed: v => v === true });
+      this.bumpAll();
+      this.fireInvalidation("logout");
+      const retired = await this.withSessionWrites(() => this.retireLocal(staged));
+      this.passwordChangeNotice = !retired.ok ? "local-retirement-pending"
+        : confirmed ? "changed" : rejected ? "rejected" : "outcome-unknown";
+      for (const listener of this.sessionListeners) listener();
+      if (!retired.ok) return retired;
+      if (!confirmed) return res.ok ? fail("invalid-response", false) : res;
+      return ok(undefined);
+    });
   }
 
   // ----- registration / discovery / lease --------------------------------
@@ -1960,11 +2085,13 @@ export class PlatformAccountClient {
    * deletion, then the login record is deleted, then scoped storage is purged. Any failure is a
    * recoverable error, never a fake safe logout.
    */
-  private async retireLocal(): Promise<PlatformAccountResult<void>> {
+  private async retireLocal(staged?: { scope: PlatformScope | null }): Promise<PlatformAccountResult<void>> {
     const deviceId = this.deviceId ?? this.session?.deviceId ?? null;
-    const scope = this.scope ?? (await this.readPersistedScope());
-    const staged = await this.stageRetirement(scope, "logout");
-    if (!staged.ok) return staged;
+    const scope = staged ? staged.scope : this.scope ?? (await this.readPersistedScope());
+    if (!staged) {
+      const result = await this.stageRetirement(scope, "logout");
+      if (!result.ok) return result;
+    }
     // Fence in-memory credentials the moment the durable retirement intent exists
     // (C-08): from here on the account may never publish business or hand out a
     // token, even when a later durable delete fails. A failure is a recoverable
@@ -2087,6 +2214,12 @@ export class PlatformAccountClient {
     }
     const challenge = parsePlatformChallenge(safeJson(challengeRes.value.body));
     if (challenge === null) return fail("invalid-response", false);
+    if (target.expectedProfileLogin !== undefined && (challenge.loginSessionId !== target.expectedProfileLogin
+      || challenge.purpose !== "app-register" || challenge.origin !== this.origin || challenge.issuer !== target.identity.deviceId
+      || challenge.path !== target.path || challenge.method !== target.method || challenge.bodyDigest !== challengeBody.bodyDigest
+      || (this.expectedPlatformId !== null && (challenge.audience.kind !== "platform" || challenge.audience.platformId !== this.expectedPlatformId)))) {
+      return fail("invalid-response", false);
+    }
 
     // 2) sign app-proof
     const fingerprint = this.fingerprint ?? (target.identity.publicKey !== null ? await fingerprintOfPublicKey(target.identity.publicKey, this.digest) : null);
@@ -2115,6 +2248,12 @@ export class PlatformAccountClient {
       registrationId: target.identity.registrationId,
     });
     const proofHeader = canonicalHeaderValue(proofEnvelope);
+    if (target.beforeDispatch) {
+      if (target.signal?.aborted) return fail("cancelled", false);
+      if (!platformGenerationMatches(generation, this.generation)) return fail("stale-generation", true);
+      const prepared = await target.beforeDispatch();
+      if (!prepared.ok) return prepared;
+    }
     const targetRes = await this.send({
       path: target.path,
       method: target.method,

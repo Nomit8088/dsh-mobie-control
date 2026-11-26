@@ -11,6 +11,7 @@ import { NeuCard, NeuHintText } from "../ui/neu/primitives.tsx";
 import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
+import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsAboutScreen, SettingsAppearanceScreen, SettingsNotificationsScreen, SettingsScreen } from "./SettingsScreen.tsx";
@@ -136,6 +137,7 @@ export function AppNavigator() {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       const state = store.getState();
       const before = state.routes;
+      if (before.at(-1)?.name === "platform_nas") return false;
       if (before.length > 1) {
         state.back();
         return store.getState().routes !== before;
@@ -226,6 +228,7 @@ export function AppNavigator() {
         <PlatformComputersScreen />
       </View>}
     {route.name === "computer_detail" && <PlatformComputerDetailScreen key={route.hostId} hostId={route.hostId} />}
+    {route.name === "platform_nas" && business && <PlatformNasScreen route={route} business={business} />}
     {route.name === "settings" && <SettingsScreen />}
     {route.name === "settings_notifications" && <SettingsNotificationsScreen />}
     {route.name === "settings_appearance" && <SettingsAppearanceScreen />}

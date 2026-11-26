@@ -18,6 +18,7 @@ import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from 
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
+import type { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionService, type PlatformSessionTestAdapter } from "./platform-session-service.ts";
 import { BridgePushReporter } from "./push.ts";
 import { PlatformAdmissionGate } from "./platform-admission.ts";
@@ -115,7 +116,7 @@ export declare class PlatformPlane {
     private readonly origin_;
     private readonly transport;
     private readonly hostSigner;
-    private readonly pushTransport;
+    private readonly shortRequestTransport;
     private verifiedProvider;
     private readonly rebindProvider;
     private readonly logFn;
@@ -149,6 +150,7 @@ export declare class PlatformPlane {
     private bootSample;
     private controlTimer;
     private refreshTimer;
+    private nasReportTimer;
     private polling;
     private refreshing;
     private stopped;
@@ -238,6 +240,8 @@ export declare class PlatformPlane {
         intervalMs?: number;
         jitterMs?: number;
     }): void;
+    /** NAS readiness expires independently of the policy polling and trust refresh cadence. */
+    startNasReporting(files: PlatformNasFiles, intervalMs?: number): void;
     private refreshOnce;
     /**
      * Fetch the latest keyset and, when it advanced, apply it through

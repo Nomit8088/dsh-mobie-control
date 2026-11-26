@@ -9,6 +9,8 @@
 
 Bridge 适配会话、工作区、流式对话、审批与提问、附件及交付物。定时计划、目标、插件交互、引用候选和回合文件差异按宿主及连接能力公布，实际范围见[共享协议](../../docs/shared/protocol.md)。
 
+配置了只读挂载的托管 Bridge 还可为已获授权的 App 提供 NAS 浏览。 [NAS 挂载](../../docs/bridge/development.md#nas-共享只读挂载)
+
 - [构建、安装、配置与排障](../../docs/bridge/development.md)
 - [源码地图](../../docs/bridge/README.md#源码地图)
 - [安全与权限模型](../../docs/shared/security.md)

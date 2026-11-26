@@ -69,7 +69,8 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 
 - [导航器](../../apps/mobile/src/screens/AppNavigator.tsx)保留首页及其筛选和会话列表，在独立路由挂载[设置](../../apps/mobile/src/screens/SettingsScreen.tsx)、[账号管理](../../apps/mobile/src/screens/PlatformAccountScreen.tsx)和[电脑管理](../../apps/mobile/src/screens/PlatformComputersScreen.tsx)。管理页复用[管理页组件](../../apps/mobile/src/ui/codex/ManagementPage.tsx)，手机权限沿用[设备控制](../../apps/mobile/src/screens/DeviceControlScreen.tsx)。
 - [电脑目录](../../apps/mobile/src/store/platform-computers.ts)在 [bootstrap](../../apps/mobile/src/bootstrap.ts)组装，供首页与电脑管理共享当前登录的实例读数。刷新失败可展示上次核实的列表。明确失权按当前登录与设备登记处理，实时连接仍走原授权流程。电脑显示名与图标经 Android 安全存储保存，键由平台标识、平台地址、账号 ID 和 `hostId` 派生。偏好记录带版本，写入按电脑串行。显示名去除首尾空白，空值使用平台原名。旧记录中未知的图标值回退到默认电脑图标。
-- [平台账号客户端](../../apps/mobile/src/agent/platform-account.ts)从登录和刷新响应的 `principal.account` 取得账号资料，经[会话契约](../../apps/mobile/src/contracts/platform-session.ts)验证后单独缓存，并与当前登录及设备身份核对。旧登录仍可读取，首次成功取得资料后补齐显示名与用户名。修改密码入口只打开已配置 HTTPS 平台的 `/me`。
+- [平台账号客户端](../../apps/mobile/src/agent/platform-account.ts)从登录、刷新和自助资料接口读取账号，经[会话契约](../../apps/mobile/src/contracts/platform-session.ts)验证后单独缓存，并与当前登录及设备身份核对。原生账号页可改名和改密。写入需要 `app-register` 设备证明，改密先写安全存储退役标记，返回后关闭原登录和业务作用域。接口见[自助资料和密码](../shared/platform.md#自助资料和密码)。
+- [NAS 文件页](../../apps/mobile/src/screens/PlatformNasScreen.tsx)只在选定实例的 `host/info` 公布 `nas/read/v1` 时进入读取流程。目录及文件请求随原连接、账号和页面代次失效。文件按版本分片读取，复用离线查看器及 Android 保存入口。
 - [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。支持本机试发，以及逐台持久化的后台连接和提醒偏好。[现状表](../shared/feature-matrix.md#当前实现)
 
 - [连接协调器](../../apps/mobile/src/transport/platform-connections.ts)为当前登录、登记代次及电脑共用一个已通过 `mobile/v3` 握手的 socket。会话、概览和后台分别占用，最后一个占用释放后关闭。前台和已取得后台占用的连接使用同一份[应用层心跳](../../apps/mobile/src/protocol/platform-client.ts)，空闲时发 `ping`，回到前台时尽快探活。连续两次等不到匹配的 `pong`，期间也没有有效 RPC 响应，连接协调器只关闭该电脑的连接。

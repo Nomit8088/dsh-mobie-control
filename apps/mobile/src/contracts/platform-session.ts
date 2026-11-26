@@ -10,7 +10,10 @@
  *  - login absolute expiry: 30 days from login and NEVER extended by a refresh;
  *  - a refresh may only shorten the current access window, never push `absoluteExpiresAt`.
  */
-import { b64urlEncode, isPlatformAccountId, isPlatformBase64url, platformExact, utf8 } from "@dsh-mobile/protocol";
+import {
+  b64urlEncode, isPlatformAccountId, isPlatformBase64url, isPlatformDisplayName, isPlatformProfileUsername,
+  parsePlatformProfile, platformExact, utf8, type PlatformProfile,
+} from "@dsh-mobile/protocol";
 
 export const PLATFORM_SESSION_SCHEMA_VERSION = 2;
 export const PLATFORM_LOGIN_ACCESS_MS = 900_000;
@@ -28,19 +31,16 @@ function isAbsentOrNull(value: unknown): boolean {
   return value === undefined || value === null;
 }
 
-export interface PlatformAccountProfile {
-  readonly accountId: string;
-  readonly username: string;
-  readonly displayName: string;
-}
+type PlatformAccountIdentity = Pick<PlatformProfile, "accountId" | "username" | "displayName">;
+export type PlatformAccountProfile = Readonly<PlatformAccountIdentity & Partial<Omit<PlatformProfile, keyof PlatformAccountIdentity>>>;
 
 function parseAccountProfile(value: unknown): PlatformAccountProfile | null {
   if (!isRecord(value)) return null;
-  const { accountId, username, displayName } = value;
-  if (!isPlatformAccountId(accountId) || typeof username !== "string" || !/^[a-z0-9][a-z0-9._-]{2,63}$/.test(username)) return null;
-  if (typeof displayName !== "string" || displayName.length === 0 || displayName.length > 160 || displayName.trim() !== displayName
-    || [...displayName].length > 80 || /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(displayName)) return null;
-  return { accountId, username, displayName };
+  // Login/refresh also carry authorization metadata. Only the profile projection enters the cache.
+  const { accountId, username, displayName, schemaVersion, role, status, createdAt, updatedAt, accountRevision } = value;
+  if (!isPlatformAccountId(accountId) || !isPlatformProfileUsername(username) || !isPlatformDisplayName(displayName)) return null;
+  return parsePlatformProfile({ accountId, username, displayName, schemaVersion, role, status, createdAt, updatedAt, accountRevision })
+    ?? { accountId, username, displayName };
 }
 
 /** Parsed AppLogin body returned by both login and refresh. */

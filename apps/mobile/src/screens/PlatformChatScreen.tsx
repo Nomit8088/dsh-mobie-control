@@ -1,5 +1,4 @@
 import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
-import { Directory } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, AppState, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
@@ -18,6 +17,7 @@ import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../contracts/ch
 import type { SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
 import { deliverablePreviewAction } from "../preview/deliverable-view.ts";
 import { previewMode } from "../preview/model.ts";
+import { saveBytesToPhone } from "../preview/save-to-phone.ts";
 import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
@@ -1068,16 +1068,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (current()) setSending(false);
     }
   }, "未收到发送确认。请先刷新会话，确认后再发送");
-  const saveBytesToPhone = async (rawName: string, bytes: Uint8Array, mimeType: string, guard: () => boolean) => {
-    const directory = await Directory.pickDirectoryAsync();
-    if (!guard()) return false;
-    const name = rawName.replace(/[\\/]/g, "_").replace(/[\u0000-\u001f\u007f]/g, "_").slice(0, 180);
-    if (!name.trim() || name === "." || name === "..") throw new Error("Invalid file name");
-    const file = directory.createFile(name, mimeType);
-    try { file.write(bytes); }
-    catch (error) { if (file.exists) file.delete(); throw error; }
-    return true;
-  };
   const exportConversation = () => {
     const chat = business.getSnapshot().chat;
     if (chat === null) { showToast("没有可导出的消息", "info"); return; }

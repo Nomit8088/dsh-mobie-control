@@ -9,6 +9,7 @@ import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk } from "@dsh-mobile/protocol";
+import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
 import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDATE } from "@dsh-mobile/protocol";
@@ -49,6 +50,7 @@ import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validat
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
 import { PlatformPlane } from "./platform-plane.js";
+import { PlatformNasFiles } from "./platform-nas.js";
 import { PlatformSessionError, platformSessionHostRequestId } from "./platform-session-service.js";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
 import { bindPlatformProvider, serviceName } from "./platform-provider.js";
@@ -373,7 +375,7 @@ const PLATFORM_SHARED_METHODS = new Set([
     ...PLATFORM_SESSION_METHODS, ...PLATFORM_COLLECTION_METHODS,
     "host/info", "control/catalog", "session/create", "session/fork", "session/operation/get", "session/unsubscribe",
     "notification/unsubscribe", "approval/respond", "question/respond", "attachment/chunk", "attachment/commit", "attachment/abort",
-    "schedule/catalog",
+    "schedule/catalog", "nas/list", "nas/directory", "nas/read",
 ]);
 export class Bridge {
     sessionAttachments;
@@ -406,6 +408,7 @@ export class Bridge {
     commandCatalog;
     transport;
     platformPlane;
+    nas;
     admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     adminToken = "";
@@ -434,6 +437,7 @@ export class Bridge {
         // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
         // every read below is a plain value. See plainBridgeConfig().
         this.config = plainBridgeConfig(config);
+        this.nas = new PlatformNasFiles(this.config.platformNasRoots);
         this.sessionAttachments = new SessionAttachmentService(ctx.sessionController, this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes);
         this.activity = new ActivityService(ctx.sessionController, {
             getService: (name) => this.optionalService(name),
@@ -1043,6 +1047,7 @@ export class Bridge {
             this.log("warn", "platform plane start failed: " + (error instanceof Error ? error.message : String(error)));
         }
         if (this.config.platformControlEnabled !== false) {
+            plane.startNasReporting(this.nas);
             let startLoopImmediate = true;
             if (plane.available) {
                 let initialPollTimer;
@@ -1212,6 +1217,10 @@ export class Bridge {
                 ...(objectGuard ? { authorize: objectGuard } : {}),
             });
             switch (frame.method) {
+                case "nas/list":
+                case "nas/directory":
+                case "nas/read":
+                    return await this.handleNasRequest(connection, frame);
                 case "host/info":
                     return makeResOk(id, {
                         host: this.hostDescriptor,
@@ -1636,6 +1645,71 @@ export class Bridge {
             return makeResError(id, toWireError(businessError));
         }
     }
+    async handleNasRequest(connection, { id, method, args }) {
+        if (!connection.platformMode)
+            throw new BridgeError("protocol/unknown-method");
+        if (!connection.negotiatedCapabilities.includes(CAP_NAS) || !this.nas.configured || this.config.platformControlEnabled === false) {
+            throw new BridgeError("protocol/unsupported-capability");
+        }
+        const plane = this.platformPlane;
+        const authorization = connection.platformAuthorization;
+        const context = connection.platformContext;
+        const lease = authorization?.signedLease;
+        if (!plane || !context || !lease || context.principal !== authorization.principal)
+            throw new BridgeError("protocol/not-authenticated");
+        const guard = connection.capturePublicationGuard();
+        const assertCurrent = () => {
+            guard();
+            if (this.platformPlane !== plane || connection.platformAuthorization !== authorization || connection.platformContext !== context) {
+                throw new BridgeError("protocol/not-authenticated");
+            }
+        };
+        const maxFrameBytes = this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes;
+        const availableBytes = (value) => maxFrameBytes - Buffer.byteLength(JSON.stringify(makeResOk(id, value)));
+        const authorize = async (resourceId) => {
+            assertCurrent();
+            const result = await plane.control.authorizeNas({ lease, resourceId });
+            assertCurrent();
+            return result.resources;
+        };
+        return this.nas.run(async () => {
+            if (method === "nas/list") {
+                if (Object.keys(args).length !== 0)
+                    throw new BridgeError("protocol/args-invalid");
+                const initial = await authorize(null);
+                const readable = new Set();
+                for (const { resourceId } of initial) {
+                    assertCurrent();
+                    if (await this.nas.readable(resourceId))
+                        readable.add(resourceId);
+                }
+                const current = await authorize(null);
+                const value = { resources: current.filter(({ resourceId }) => readable.has(resourceId)) };
+                if (availableBytes(value) < 0)
+                    throw new BridgeError("transport/frame-too-large");
+                return makeResOk(id, value);
+            }
+            if (method === "nas/directory") {
+                const target = parseNasTarget(args);
+                if (!target)
+                    throw new BridgeError("protocol/args-invalid");
+                const authorizeTarget = async () => { await authorize(target.resourceId); };
+                await authorizeTarget();
+                const value = await this.nas.directory(target, assertCurrent, authorizeTarget, availableBytes({ entries: [], truncated: false }));
+                assertCurrent();
+                return makeResOk(id, value);
+            }
+            const request = parseNasReadRequest(args);
+            if (!request)
+                throw new BridgeError("protocol/args-invalid");
+            const authorizeTarget = async () => { await authorize(request.resourceId); };
+            await authorizeTarget();
+            const base64Budget = availableBytes({ bytesBase64: "", offset: request.offset, size: NAS_LIMITS.fileBytes, version: "0".repeat(64) });
+            const value = await this.nas.read(request, assertCurrent, authorizeTarget, base64Budget);
+            assertCurrent();
+            return makeResOk(id, value);
+        });
+    }
     notificationConnectionCurrent(connection) {
         if (connection.platformMode)
             return this.platformCurrent(connection);
@@ -1758,7 +1832,8 @@ export class Bridge {
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
             CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
             ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
-        return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...(this.push?.available ? [PUSH_CAPABILITY] : []), ...allowed])]
+        const nasCaps = this.nas.configured && this.config.platformControlEnabled !== false ? [CAP_NAS] : [];
+        return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...(this.push?.available ? [PUSH_CAPABILITY] : []), ...nasCaps, ...allowed])]
             .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
     }
     async handleSharedBusiness(connection, frame, captureSession) {

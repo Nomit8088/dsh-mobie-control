@@ -51,6 +51,12 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 
 电脑通过官方 Tailscale 客户端入网。`platformOrigin` 和 `platformId` 分别与 Gateway 和 App 所用的公网 HTTPS origin 和身份一致。Bridge 从该 origin 获取签名密钥并轮询策略。模式 `applied` 只在本地持久化中心签名的完整提案后 ACK。`/mobile/v3` 升级前检查实例授权，连接中每次业务请求及发布也要核对 binding、证书、租约、登录期限和当前策略。[共享协议](../shared/protocol.md) · [安全模型](../shared/security.md)
 
+### NAS 共享只读挂载
+
+使用操作系统把 NAS 共享目录只读挂载到本地。在 Bridge 配置 `platformNasRoots`，以管理台生成的 NAS 资源 ID 为键，以本机绝对挂载目录为值。同一个 NAS 共享目录在多台实例使用同一资源 ID。路径和 NAS 凭据保存在宿主侧，Gateway 只接收资源 ID 和可读证据。重启对应 Bridge 后，在管理台核对实例的上报状态。[Gateway 运维](../gateway/operations.md#nas-共享目录)
+
+Bridge 需要能验证目录描述符和根目录身份的文件系统。目前 Linux 使用 `/proc/self/fd`，macOS 使用经文件 ID 核验的路径。无法证明目录范围时拒绝访问，Windows 暂不提供 NAS 读取。根目录身份在进程内绑定，移走或替换挂载后需恢复原挂载或重启 Bridge 后重新核对。文件操作复核当前租约、目录授权和根路径，支持目录列表与只读分片。实际网络挂载须依目标环境验收。[Bridge 实现](../../packages/dsh-mobile-bridge/src/platform-nas.ts)
+
 ### 实时提醒与独立推送
 
 桥接审批和提问沿用宿主 owner 事件及 pending 注册表。Bridge 核对当前业务连接授权及会话可见性后，以 `notification/pending` 提醒能确认是实时产生的事项。宿主 owner 连接开始时可能重投未结算请求，恢复项只进入常规 pending 投影。回合结束沿用 `notification/subscribe`，订阅恢复保持静默。见[业务通知](../shared/protocol.md#515-主会话回合结束通知)。

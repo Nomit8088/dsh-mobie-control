@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { RESOURCE_DRAWER_SCRIPT } from './platform-console-resource-script.ts';
 import { CONSOLE_FILTER_SCRIPT } from './platform-console-filter-script.ts';
+import { RELATIONSHIP_SCRIPT } from './platform-console-relationship-script.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   PLATFORM_MAX_HTTP_BODY_BYTES, isPlatformBase64url, parsePlatformCanonicalWire,
@@ -142,7 +143,7 @@ export function checkCsrf(expected: string | null, supplied: unknown): void {
 
 const defaultPolicy = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-const consoleScripts = [RESOURCE_DRAWER_SCRIPT, CONSOLE_FILTER_SCRIPT].map(script => ({
+const consoleScripts = [RESOURCE_DRAWER_SCRIPT, CONSOLE_FILTER_SCRIPT, RELATIONSHIP_SCRIPT].map(script => ({
   markup: `<script>${script}</script>`, source: `'sha256-${createHash('sha256').update(script).digest('base64')}'`,
 }));
 

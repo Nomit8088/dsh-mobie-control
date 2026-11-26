@@ -147,7 +147,7 @@ export class PlatformPlane {
     origin_;
     transport;
     hostSigner;
-    pushTransport;
+    shortRequestTransport;
     verifiedProvider;
     rebindProvider;
     logFn;
@@ -465,6 +465,7 @@ export class PlatformPlane {
     bootSample;
     controlTimer;
     refreshTimer;
+    nasReportTimer;
     polling = false;
     refreshing = false;
     stopped = false;
@@ -494,7 +495,7 @@ export class PlatformPlane {
         if (identity && identity.hostId === this.hostId)
             this.domain = new FixedOwnerDomain(identity.canonicalRoot);
         this.transport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin });
-        this.pushTransport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin, timeoutMs: 5_000 });
+        this.shortRequestTransport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin, timeoutMs: 5_000 });
         this.trust = new PlatformTrustStore({
             filePath: `${options.dataDir}/platform-trust.json`,
             origin: options.origin,
@@ -547,6 +548,7 @@ export class PlatformPlane {
         this.control = new PlatformControlClient({
             hostId: options.hostId,
             transport: this.transport,
+            nasTransport: this.shortRequestTransport,
             signer: this.hostSigner,
             authority: this.authority,
             sessions: this.sessions,
@@ -559,7 +561,7 @@ export class PlatformPlane {
         });
     }
     createPushReporter(readyRegistrations, pendingCurrent) {
-        return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.pushTransport, now: this.now, pendingCurrent,
+        return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.shortRequestTransport, now: this.now, pendingCurrent,
             currentPolicyRevision: () => this.currentPushPolicy()?.policy.policyRevision ?? null,
             authorize: (event, recipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations()) });
     }
@@ -923,6 +925,31 @@ export class PlatformPlane {
         };
         schedule();
     }
+    /** NAS readiness expires independently of the policy polling and trust refresh cadence. */
+    startNasReporting(files, intervalMs = 25_000) {
+        if (this.nasReportTimer !== undefined || this.stopped)
+            return;
+        const schedule = (delay) => {
+            if (this.stopped)
+                return;
+            this.nasReportTimer = setTimeout(() => {
+                void this.track(async () => {
+                    const report = await files.report();
+                    if (this.stopped)
+                        return;
+                    // A complete empty report clears earlier evidence after roots are removed.
+                    if (report.resources.length === 0) {
+                        await this.control.reportNas(report).catch(() => undefined);
+                        return;
+                    }
+                    await this.control.reportNas(report);
+                    schedule(intervalMs);
+                }).catch(() => schedule(intervalMs));
+            }, delay);
+            this.nasReportTimer.unref();
+        };
+        schedule(0);
+    }
     async refreshOnce() {
         if (this.refreshing || this.stopped)
             return;
@@ -988,6 +1015,8 @@ export class PlatformPlane {
             clearTimeout(this.refreshTimer);
             this.refreshTimer = undefined;
         }
+        clearTimeout(this.nasReportTimer);
+        this.nasReportTimer = undefined;
         // 2) drain: let an in-flight poll/refresh round settle before the caller
         //    closes the transport, so no ACK/publish runs after close.
         await this.drain();

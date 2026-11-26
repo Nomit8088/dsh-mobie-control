@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { BackHandler, Image, Linking, Text, View } from "react-native";
+import { AppState, BackHandler, Image, Keyboard, Text, TextInput, View, type TextInputProps } from "react-native";
+import {
+  isPlatformPassword, parsePlatformProfileNameRequest, PLATFORM_DISPLAY_NAME_MAX_LENGTH,
+  PLATFORM_PASSWORD_MAX_BYTES, PLATFORM_PASSWORD_MIN_BYTES,
+} from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
-import type { PlatformAccountClient, PlatformPhoneView } from "../agent/platform-account.ts";
+import type { PlatformAccountClient, PlatformAccountFailure, PlatformPhoneView } from "../agent/platform-account.ts";
 import type { PlatformOverlay, PlatformOverlayState } from "../agent/platform-overlay.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
@@ -10,7 +14,7 @@ import { DotIcon, InfoIcon, PermissionReadOnlyIcon, PowerIcon, RefreshIcon } fro
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
 import { PlatformSignOutSheet, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { deviceActions, diagnosticLines, emptyList, failureLabel, refreshedList, sourceLabel } from "../ui/codex/platform-account-view.ts";
-import { text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 
@@ -23,6 +27,9 @@ interface PlatformAccountScreenProps {
 
 const registrationLabels = { enabled: "已登记", disabled: "已停用", revoked: "已撤销" };
 const approvalLabels = { approved: "已通过", pending: "待审核", rejected: "未通过" };
+const accountRoles = { admin: "管理员", user: "普通用户" };
+const accountStates = { active: "已启用", disabled: "已停用", invited: "待激活" };
+type EditAccount = "name" | "password";
 const overlayStatusLabels: Record<PlatformOverlayState, { label: string; tone?: "online" | "warn" }> = {
   idle: { label: "正在检查" },
   unregistered: { label: "未接入" },
@@ -50,6 +57,8 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   const { busy, notice, run } = usePlatformAction(client);
   const [registrations, setRegistrations] = useState(emptyList<PlatformPhoneView>);
   const [diagnostics, setDiagnostics] = useState(false);
+  const [edit, setEdit] = useState<EditAccount | null>(null);
+  const [profileFailure, setProfileFailure] = useState<PlatformAccountFailure | null>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const { accountId, loginSessionId, deviceId, deviceKeyFingerprint } = session;
   const currentLogin = useCallback(() => {
@@ -65,7 +74,16 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
     return result;
   }, [client, currentLogin]);
 
+  const readProfile = useCallback(async (signal: AbortSignal) => {
+    const result = await client.getProfile({ signal, expectedLoginSessionId: loginSessionId });
+    if (!signal.aborted && currentLogin()) setProfileFailure(result.ok ? null : result);
+  }, [client, currentLogin, loginSessionId]);
   useEffect(() => { run(async signal => { await readRegistration(signal); }); }, [readRegistration, run]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void readProfile(controller.signal);
+    return () => controller.abort();
+  }, [readProfile]);
   useEffect(() => () => clipboard?.retire(), [clipboard]);
   useEffect(() => {
     if (!diagnostics) return;
@@ -94,7 +112,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
     <DotIcon size={7} color={networkColor} />
     <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: networkColor, flexShrink: 1 })}>{network.label}</Text>
   </View>;
-  const centerUrl = client.getAccountCenterUrl();
+  const profileUnavailable = profileFailure?.status === 404 || profileFailure?.code === "request/invalid";
   const accountIdLabel = `${accountId.slice(0, 8)}…${accountId.slice(-4)}`;
   const copy = (content: string, confirmation: string) => run(async signal => {
     if (!clipboard || !currentLogin()) return;
@@ -102,6 +120,13 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
     if (!signal.aborted && currentLogin()) showToast(confirmation, "success");
   });
   const feedback = notice ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>{notice}</Text> : null;
+
+  if (edit) return <AccountEditScreen mode={edit} client={client} loginSessionId={loginSessionId}
+    displayName={profile?.displayName ?? ""} onBack={() => setEdit(null)} onSaved={() => {
+      setProfileFailure(null);
+      setEdit(null);
+      showToast("显示名称已保存", "success");
+    }} />;
 
   if (diagnostics) {
     const entries = diagnosticLines(timeline);
@@ -129,15 +154,21 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         ? <Text style={text(fonts.header, { color: colors.text, weight: "600" })}>{Array.from(profile.displayName)[0]}</Text>
         : <Image source={whaleMark} accessible={false} resizeMode="contain" style={{ width: 34, height: 34 }} />}
       </ManagementTile>} />
-    <ManagementGroup title="账号资料">
+    <ManagementGroup title="账号资料" hint={profileUnavailable ? "当前 Gateway 版本暂不支持 App 内修改账号资料。" : undefined}>
+      <ManagementRow label="显示名称" value={profile?.displayName ?? "未知"} disabled={profileUnavailable}
+        onPress={() => setEdit("name")} />
+      <ManagementRow label="用户名" value={profile?.username ?? "未知"} />
+      <ManagementRow label="角色" value={profile?.role ? accountRoles[profile.role] : "未知"} />
+      <ManagementRow label="账号状态" value={profile?.status ? accountStates[profile.status] : "未知"} />
+      {profile?.createdAt !== undefined && <ManagementRow label="创建时间" value={new Date(profile.createdAt).toLocaleDateString()} />}
       <ManagementRow label="当前平台" value={client.getPlatformOrigin()} />
       <ManagementRow label="账号 ID" value={clipboard ? accountIdLabel : accountId}
         accessibilityLabel={clipboard ? `复制账号 ID，${accountId}` : undefined}
         {...(clipboard ? { disabled: busy, onPress: () => copy(accountId, "已复制账号 ID") } : {})} />
       <ManagementRow label="修改密码" leading={<PermissionReadOnlyIcon size={18} color={colors.textSecondary} />}
-        disabled={busy || centerUrl === null} onPress={() => run(async () => {
-          if (centerUrl && currentLogin()) await Linking.openURL(centerUrl);
-        })} />
+        disabled={profileUnavailable} onPress={() => setEdit("password")} />
+      {profileFailure && <ManagementRow label="刷新账号资料" leading={<RefreshIcon size={18} color={colors.textSecondary} />}
+        disabled={busy} onPress={() => run(readProfile)} />}
     </ManagementGroup>
     <ManagementGroup title="本机接入" {...(registrations.failure ? { hint: sourceLabel(registrations) } : {})}>
       <ManagementRow label="手机登记" value={registrationLabel} />
@@ -173,5 +204,78 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         if (!result.ok) return failureLabel(result, "退出账号");
       });
     }} />}
+  </ManagementPage>;
+}
+
+function AccountEditScreen({ mode, client, loginSessionId, displayName, onBack, onSaved }: {
+  mode: EditAccount;
+  client: PlatformAccountClient;
+  loginSessionId: string;
+  displayName: string;
+  onBack: () => void;
+  onSaved: () => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [name, setName] = useState(displayName);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const { busy, notice, run } = usePlatformAction(client);
+  const passwordMode = mode === "password";
+  const passwordRule = `新密码需为 ${PLATFORM_PASSWORD_MIN_BYTES} 至 ${PLATFORM_PASSWORD_MAX_BYTES} 个 UTF-8 字节。`;
+  const clearPasswords = useCallback(() => {
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmation("");
+  }, []);
+
+  useEffect(() => {
+    const back = BackHandler.addEventListener("hardwareBackPress", () => { onBack(); return true; });
+    return () => back.remove();
+  }, [onBack]);
+  useEffect(() => {
+    if (!passwordMode) return;
+    const state = AppState.addEventListener("change", next => { if (next === "background") clearPasswords(); });
+    return () => state.remove();
+  }, [passwordMode, clearPasswords]);
+
+  const field = (label: string, options: TextInputProps) => <View style={{ gap: metrics.space.sm }}>
+    <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{label}</Text>
+    <TextInput {...options} accessibilityLabel={label} editable={!busy} autoCorrect={false} underlineColorAndroid="transparent"
+      style={text(fonts.body, { color: colors.text, minHeight: 52, borderRadius: metrics.radius.card, borderWidth: 1,
+        borderColor: colors.border, backgroundColor: colors.bgElevated, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm })} />
+  </View>;
+  const passwordInput = { secureTextEntry: true, autoCapitalize: "none", maxLength: PLATFORM_PASSWORD_MAX_BYTES } as const;
+  const submit = () => run(async signal => {
+    if (!passwordMode) {
+      const input = parsePlatformProfileNameRequest({ displayName: name });
+      if (!input) return `请输入 1 至 ${PLATFORM_DISPLAY_NAME_MAX_LENGTH} 个字符的单行显示名称。`;
+      Keyboard.dismiss();
+      const result = await client.updateDisplayName(input.displayName, { signal, expectedLoginSessionId: loginSessionId });
+      if (!result.ok) return failureLabel(result, "保存显示名称");
+      if (!signal.aborted) onSaved();
+      return;
+    }
+    if (!isPlatformPassword(currentPassword)) return "请输入有效的当前密码。";
+    if (!isPlatformPassword(newPassword)) return passwordRule;
+    if (newPassword !== confirmation) return "两次输入的新密码不一致。";
+    Keyboard.dismiss();
+    clearPasswords();
+    const result = await client.changePassword({ currentPassword, newPassword, confirmation, signal, expectedLoginSessionId: loginSessionId });
+    if (result.ok) return;
+    if (result.status === 403 && result.code === "auth/invalid") return "当前密码有误，请核对后重试。";
+    return failureLabel(result, "修改密码");
+  });
+
+  return <ManagementPage title={passwordMode ? "修改密码" : "修改显示名称"} onBack={onBack}>
+    {passwordMode ? <>
+      {field("当前密码", { ...passwordInput, value: currentPassword, onChangeText: setCurrentPassword, autoComplete: "current-password" })}
+      {field("新密码", { ...passwordInput, value: newPassword, onChangeText: setNewPassword, autoComplete: "new-password" })}
+      {field("确认新密码", { ...passwordInput, value: confirmation, onChangeText: setConfirmation, autoComplete: "off" })}
+      <Text style={text(fonts.small, { color: colors.textSecondary })}>{passwordRule}修改后，所有浏览器和 App 登录会失效。</Text>
+    </> : field("显示名称", { value: name, onChangeText: setName, autoComplete: "off", maxLength: 2 * PLATFORM_DISPLAY_NAME_MAX_LENGTH })}
+    {notice && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{notice}</Text>}
+    <ActionButton label={busy ? "正在保存…" : passwordMode ? "修改密码" : "保存显示名称"} variant="primary" disabled={busy} onPress={submit} />
   </ManagementPage>;
 }

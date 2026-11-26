@@ -18,6 +18,7 @@
  * key the bridge understands, or a valid patch file stops loading.
  */
 import z from "@deepseek-ai/schemastery";
+import { parsePlatformNasRoots } from "./platform-nas.js";
 export const Config = z.object({
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
@@ -134,4 +135,6 @@ export const Config = z.object({
     platformPushEnabled: z.boolean().default(false),
     platformProviderEnabled: z.boolean().default(false),
     platformHistoryRoot: z.string(),
+    /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
+    platformNasRoots: z.transform(z.any(), (value) => Object.fromEntries(parsePlatformNasRoots(value))),
 });

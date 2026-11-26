@@ -14,6 +14,7 @@ export declare class PlatformWeb {
     private readonly auth;
     private readonly control;
     private readonly resources;
+    private readonly nas;
     private readonly versions;
     constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay);
     private versionItems;
@@ -22,6 +23,7 @@ export declare class PlatformWeb {
     private anonymousCsrf;
     private redirect;
     private browserPage;
+    private saveNas;
     private controlIntent;
     handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean>;
 }
