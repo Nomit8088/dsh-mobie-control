@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { legacyDomainMatches, stableDomainId, type PhysicalDirectoryStat } from "./physical-domain.ts";
 
 // Physical observations only. Content restore needs the complete event/projection plugin set.
 // Even two equal scans cannot replace a writer fence through authority commit.
@@ -25,7 +26,7 @@ async function physical(root: string) {
   const hash = createHash("sha256");
   let visited = 0;
   const rootStat = await lstat(root, { bigint: true });
-  const domain = digest(JSON.stringify([root, String(rootStat.dev), String(rootStat.ino), String(rootStat.birthtimeNs)]));
+  const domain = stableDomainId({ dev: rootStat.dev, ino: rootStat.ino, birthtimeNs: rootStat.birthtimeNs }, [root]);
   hash.update(domain);
   async function names(dir: string) {
     if ((await realpath(dir)) !== dir || !(await lstat(dir)).isDirectory()) throw failure("redirected-directory");
@@ -160,7 +161,18 @@ export async function observeDomainCatalog(options: {
     if ((prior?.revision ?? 0) < minimumRevision) throw failure("revision-rollback");
     const observation = await scanDomainCatalog(history, list);
     if (observation.issues.length) throw failure(`blocked/${observation.issues.join(",")}`);
-    if (prior && (prior.host !== hostId || prior.domain !== observation.domain)) throw failure("binding-changed");
+    if (prior) {
+      // Older builds hashed `st_dev`, which moves with the mount; a record from
+      // such a build is the same domain when only the device number changed.
+      // Adopt the stable id below (this write migrates the cursor).
+      let sameDomain = prior.domain === observation.domain;
+      if (!sameDomain) {
+        const stat = await lstat(history, { bigint: true });
+        const identity: PhysicalDirectoryStat = { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs };
+        sameDomain = stat.isDirectory() && legacyDomainMatches(prior.domain, identity, [history]);
+      }
+      if (prior.host !== hostId || !sameDomain) throw failure("binding-changed");
+    }
     db.exec("BEGIN IMMEDIATE");
     const current = read();
     if (current?.revision !== prior?.revision || current?.fingerprint !== prior?.fingerprint ||

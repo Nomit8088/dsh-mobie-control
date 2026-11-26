@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile, rm, realpath, readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { observeDomainCatalog, scanDomainCatalog } from "../src/platform-domain-catalog.ts";
+
+/** The identity an older build wrote: it hashed st_dev too. Default: a nearby
+ * mount id so only the device number differs. */
+function legacyCatalogId(root, overrides = {}) {
+  const st = statSync(root, { bigint: true });
+  return createHash("sha256").update(JSON.stringify([
+    root, String(overrides.dev ?? (st.dev ^ 1n)), String(overrides.ino ?? st.ino), String(overrides.birthtimeNs ?? st.birthtimeNs),
+  ])).digest("hex");
+}
 
 async function fixture(t) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "bridge-domain-catalog-")));
@@ -134,6 +145,32 @@ test("in-flight change, future generations, missing provider path and errors blo
   await assert.rejects(scanDomainCatalog(f.root, async () => { throw Error("PRIVATE_CONTENT"); }), { message: "domain-catalog/source-unavailable" });
   await f.add("c", "session.v99.jsonl.zstd");
   await assert.rejects(observeDomainCatalog(f), /unsupported-artifact/);
+});
+
+test("a cursor written under a legacy mount id migrates instead of blocking", async t => {
+  const f = await fixture(t);
+  await f.add("a", "session.jsonl.zstd");
+  const first = await observeDomainCatalog(f);
+  const file = join(f.dataDir, "platform-domain-catalog.sqlite");
+  const legacy = legacyCatalogId(f.root);
+  let db = new DatabaseSync(file);
+  try { db.prepare("UPDATE cursor SET domain=?").run(legacy); } finally { db.close(); }
+  const migrated = await observeDomainCatalog(f);
+  assert.equal(migrated.observation.domain, first.observation.domain);
+  assert.equal(migrated.revision, first.revision);
+  db = new DatabaseSync(file);
+  try { assert.equal(db.prepare("SELECT domain FROM cursor").get().domain, first.observation.domain); } finally { db.close(); }
+});
+
+test("a cursor for a different directory still blocks", async t => {
+  const f = await fixture(t);
+  await f.add("a", "session.jsonl.zstd");
+  await observeDomainCatalog(f);
+  const file = join(f.dataDir, "platform-domain-catalog.sqlite");
+  const st = statSync(f.root, { bigint: true });
+  const db = new DatabaseSync(file);
+  try { db.prepare("UPDATE cursor SET domain=?").run(legacyCatalogId(f.root, { ino: st.ino + 1n })); } finally { db.close(); }
+  await assert.rejects(observeDomainCatalog(f), /binding-changed/);
 });
 
 test("POSIX session.lock lease file alongside logs does not block catalog observation", async t => {

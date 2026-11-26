@@ -11,13 +11,26 @@ export interface FixedOwnerClaim {
  * same physical directory. Lost, corrupt or partially initialized evidence blocks.
  * A restore of ALL local evidence requires an independent central witness. */
 export declare class FixedOwnerDomain {
-    readonly domainId: string;
+    /** Canonical domain id: the stable id for a new claim, or the id a pre-existing
+     * record was enrolled under (the platform's signed policy already names it). */
+    get domainId(): string;
     private readonly root;
+    private readonly identity;
+    private readonly stableId;
     private readonly marker;
     private readonly anchor;
+    private enrolledDomain;
     private observedClaim;
     private observedFloor;
     constructor(root: string);
+    /**
+     * Resolve the domain id stored on a record. Older builds hashed `st_dev`,
+     * which moves with the mount, so the same directory can carry an id that no
+     * longer recomputes after a reboot. Keep that id when the legacy formula over
+     * this inode and creation time proves it belongs to this directory; otherwise
+     * fail closed.
+     */
+    private canonicalDomain;
     private exists;
     private row;
     private snapshot;

@@ -15,9 +15,13 @@
 // Exit 2 = profile is not configured for v3 yet
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// Built module; absent before the first build, so the identity check is optional.
+const physical = await import(new URL('../packages/dsh-mobile-bridge/lib/physical-domain.js', import.meta.url))
+  .catch(() => null);
 
 const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const args = Object.fromEntries(process.argv.slice(2).map((a) => {
@@ -166,13 +170,23 @@ try {
   else {
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(anchor, { readOnly: true });
-    const row = db.prepare('SELECT claim, floor FROM owner').get();
+    const row = db.prepare('SELECT domain, claim, floor FROM owner').get();
     db.close();
     const claim = JSON.parse(row.claim);
     if (claim.platformId !== platformId) {
       warn(`existing claim is for platformId ${claim.platformId}, not ${platformId}; `
         + 'back up and rename .cetus-fixed-owner.v1 + .cetus-domain-*.sqlite before enabling (new platform identity)');
-    } else ok(`existing claim matches platformId`);
+    } else if (physical && typeof physical.stableDomainId === 'function') {
+      // platformId alone is not enough: the claim must also belong to this
+      // physical history root. `st_dev` is a mount id and may move across
+      // reboots, so accept the legacy identity only when inode + birthtime match.
+      const st = statSync(root, { bigint: true });
+      const identity = { dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs };
+      if (row.domain === physical.stableDomainId(identity)) ok('existing claim matches this history root');
+      else if (physical.legacyDomainMatches(row.domain, identity)) {
+        ok('existing claim uses the pre-mount-stability identity; it is adopted on start');
+      } else fail('existing claim domain belongs to a different physical history root; do not restart into this configuration');
+    } else ok(`existing claim matches platformId (identity module missing; rebuild to check the domain)`);
   }
 } catch (error) {
   warn(`domain evidence check skipped: ${error.message}`);

@@ -37,7 +37,9 @@ function physical(root) {
     const st = statSync(path, { bigint: true });
     if (!st.isDirectory() || !st.ino)
         throw new Error("provider: unavailable physical directory identity");
-    return { path, key: `${st.dev}:${st.ino}` };
+    // `st_dev` is a mount id (macOS reassigns it across reboots); inode + creation
+    // time keep the identity stable across mounts while still catching a swap.
+    return { path, key: `${st.ino}:${st.birthtimeNs}` };
 }
 function installedManifest(root, expected) {
     const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));

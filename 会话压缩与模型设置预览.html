@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cetus 会话压缩与模型设置预览</title>
+<style>
+:root{font:16px/1.5 system-ui,"PingFang SC",sans-serif;color:#202321;background:#eaece9;--muted:#575e59;--line:#daddd9;--surface:#f2f3f1;--accent:#17604f;--tint:#e1f2eb}*{box-sizing:border-box}body{margin:0}button,input{font:inherit;color:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.45}button:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}[hidden]{display:none!important}
+.preview{width:min(100%,460px);margin:auto}.demo{padding:10px 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px}.demo strong{margin-right:4px}.demo button{border:1px solid #c9cecb;border-radius:20px;padding:4px 9px;background:white}.demo button[aria-pressed=true]{background:var(--accent);color:white;border-color:var(--accent)}
+.phone{position:relative;isolation:isolate;display:flex;flex-direction:column;background:#fff;min-height:560px;height:min(860px,calc(100dvh - 55px));overflow:hidden;border:1px solid var(--line);border-radius:18px}.header{display:flex;gap:11px;align-items:center;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--surface)}.profile{width:33px;height:33px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--tint);color:var(--accent);font-weight:700;border:1px solid #a5c5b8}.session{min-width:0;flex:1}.session b{display:block;font-size:17px}.session small{color:var(--muted)}.header>span:last-child{font-size:20px}
+.timeline{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:11px;padding:14px 16px}.plan{padding:9px 11px;background:var(--surface);border-radius:12px;font-size:14px;display:flex;gap:9px;align-items:center}.plan span:first-child{color:var(--accent);font-weight:650}.plan span:nth-child(2){flex:1}.date{text-align:center;color:var(--muted);font-size:12px;margin-top:auto}.bubble{border:1px solid var(--line);border-radius:16px;padding:10px 13px;max-width:94%;margin:0}.user{align-self:flex-end;background:var(--tint);max-width:85%}.reply{border-bottom-left-radius:5px}.actions{font-size:13px;color:var(--muted);display:flex;gap:12px;padding:0 3px}
+summary{cursor:pointer;list-style:none}summary::-webkit-details-marker{display:none}
+.chevron{flex:none;width:8px;height:8px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(45deg);margin:0 3px 4px}
+.composer{margin:2px 15px 7px;flex:none;background:var(--surface);border:1px solid var(--line);border-radius:22px}.composer textarea{display:block;width:100%;resize:none;border:0;background:transparent;padding:4px 6px;min-height:34px;font:inherit}.model{align-items:center;line-height:1.3}.toolbar{align-items:center;margin-top:3px}.tool{display:grid;place-items:center;border:0;background:transparent;border-radius:50%;font-size:22px}.tool svg,.actions svg{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;width:19px;height:19px}.tool.send{background:#daddda;color:#555e58;width:36px;height:36px}.home{height:4px;width:63px;background:#acb1ae;border-radius:5px;margin:0 auto 6px;flex:none}
+.sheet{position:absolute;inset:auto 0 0;width:100%;max-width:none;max-height:92%;margin:0;padding:15px 18px 18px;border:1px solid var(--line);border-radius:22px 22px 0 0;background:white;color:inherit;box-shadow:0 -6px 30px #0002;overflow:auto}.sheet::backdrop{background:#171c194d}.sheet-head{display:flex;justify-content:space-between;align-items:center;gap:8px}.sheet h2{font-size:19px;margin:0}.sheet h3{font-size:14px;margin:13px 0 7px}.close{border:0;background:var(--surface);border-radius:50%;width:36px;height:36px;font-size:21px}.current{color:var(--muted);font-size:13px;margin:8px 0 0;overflow-wrap:anywhere}.search{width:100%;border:1px solid var(--line);background:var(--surface);border-radius:9px;padding:8px 10px;margin-top:11px}.options{display:grid;gap:4px;margin-top:6px}.option{display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;padding:8px 10px;text-align:left;border:1px solid transparent;background:white;border-radius:9px;font-size:14px}.option b{display:block;overflow-wrap:anywhere}.option small{display:block;color:var(--muted)}.option[aria-checked=true],.efforts button[aria-checked=true]{background:var(--tint);border-color:#9dc8ba;color:#154b3e}.efforts{display:flex;flex-wrap:wrap;gap:6px}.efforts button{border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:6px 10px;font-size:13px}.apply{width:100%;margin-top:13px;border:0;background:var(--accent);color:white;border-radius:10px;min-height:44px;font-weight:650}.empty{font-size:14px;color:var(--muted)}
+/* Per-turn file changes */
+.turn-diff { min-width: 0; border: 1px solid var(--line); border-radius: 14px; background: #fbfcfb; }
+.diff-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; padding: 10px 12px 6px; font-size: 13px; }
+.diff-heading h2 { margin: 0; font-size: inherit; font-weight: 650; }
+.diff-file + .diff-file { border-top: 1px solid #eaedea; }
+.diff-file > summary { display: grid; grid-template-columns: 9px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 5px 12px; min-height: 44px; }
+.diff-file > summary:hover, .diff-more:hover { background: #eef2ef; }
+.diff-file > summary .chevron { width: 6px; height: 6px; margin: -1px 0 0; transform: rotate(-45deg); }
+.diff-file[open] > summary .chevron { transform: rotate(45deg); }
+.diff-file-label { min-width: 0; font-size: 13px; font-weight: 600; display: flex; align-items: baseline; gap: 7px; }
+.diff-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.diff-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 400; }
+.diff-counts { display: inline-flex; gap: 6px; font: 12px ui-monospace, monospace; white-space: nowrap; }
+.diff-added { color: #17603e; }
+.diff-removed { color: #a13732; }
+.diff-patch { margin: 0 9px 7px; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.diff-patch-path { display: block; padding: 5px 8px; border-bottom: 1px solid var(--line); background: #f1f4f2; color: var(--muted); overflow-wrap: anywhere; font: 11px/1.5 ui-monospace, monospace; }
+.diff-patch pre { margin: 0; padding: 4px 0; max-height: 230px; overflow: auto; background: white; font: 12px/1.65 ui-monospace, monospace; }
+.diff-patch code { display: block; width: max-content; min-width: 100%; }
+.diff-line { display: flex; gap: 8px; padding: 0 8px; }
+.diff-lines { flex: none; text-align: right; min-width: 6ch; opacity: .75; user-select: none; }
+.diff-patch .diff-added { background: #e6f4ec; }
+.diff-patch .diff-removed { background: #fcebea; }
+.diff-more { width: 100%; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 13px 13px; background: transparent; color: var(--accent); font-size: 13px; font-weight: 600; min-height: 42px; }
+/* Timeline marker and disclosure */
+.timeline > * { flex-shrink: 0; }
+.compaction { margin: 1px 0 0; color: #626964; font-size: 13px; }
+.compaction-line { display: flex; align-items: center; gap: 7px; min-height: 42px; padding: 5px 2px; line-height: 1.4; }
+.compaction > summary { padding: 5px 2px; }
+.compaction-icon { flex: none; width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
+.compaction-title { flex: none; color: #424a45; font-weight: 600; }
+.compaction-dot { opacity: .6; }
+.compaction-meta { min-width: 0; }
+.compaction-state { color: #626964; }
+.compaction-disclosure { margin-left: auto; }
+.compaction[open] > summary { position: sticky; top: 0; z-index: 1; background: #fff; }
+.compaction[open] > summary .compaction-disclosure { transform: rotate(225deg); }
+.compaction-body { margin: 1px 0 10px 10px; padding: 1px 8px 1px 13px; border-left: 1px solid #dde3df; color: #48524c; font-size: 14px; line-height: 1.7; }
+.compaction-body h3 { font-size: 14px; color: #27332c; margin: 10px 0 3px; }
+.compaction-body p { margin: 4px 0 9px; }
+.compaction-body ul { margin: 3px 0 10px; padding-left: 20px; }
+.compaction[data-kind=failed] .compaction-state { color: #a13732; }
+.compaction[data-kind=working] .compaction-state {
+  color: #5d6660;
+  background: linear-gradient(105deg, #5d6660 38%, #7a9d90 48%, #bad1c8 52%, #5d6660 62%) 100% 50% / 270% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: compact-sweep 2s linear infinite;
+}
+@keyframes compact-sweep { to { background-position: 0 50%; } }
+@media (prefers-reduced-motion: reduce) {
+  .compaction[data-kind=working] .compaction-state { animation: none; background: none; -webkit-text-fill-color: currentColor; }
+}
+/* Input tools and cursor suggestions */
+.composer { padding: 9px 8px 5px; }
+.toolbar { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; column-gap: 4px; }
+.tool-group { display: flex; align-items: center; }
+.tool { width: 44px; height: 44px; }
+.tool.send { width: 40px; height: 40px; }
+.tool.send:enabled { background: var(--accent); color: #fff; }
+.model { justify-self: start; box-sizing: border-box; max-width: 100%; min-width: 0; min-height: 44px; display: grid; grid-template-columns: minmax(0, 1fr) 8px; gap: 7px; padding: 4px 7px; border: 0; border-radius: 9px; background: transparent; }
+.model:hover, .model:active { background: #e8ece9; }
+.model-text { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; text-align: left; }
+.model-name { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.effort { font-size: 12px; color: #56645e; }
+.model .chevron { width: 6px; height: 6px; border-width: 1.5px; margin: 0; justify-self: center; }
+.chooser { flex: 0 1 auto; min-height: 0; margin: 0 15px 5px; padding: 0 9px 8px; border: 1px solid var(--line); border-radius: 17px; background: #fafbf9; display: flex; flex-direction: column; }
+.chooser-head { min-height: 46px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 1px; border-bottom: 1px solid #e5e8e4; }
+.chooser-head strong { font-size: 13px; margin-left: 8px; }
+.chooser-switch { display: flex; align-items: center; gap: 3px; }
+.chooser-switch button, .chooser-close { border: 0; border-radius: 9px; min-height: 36px; padding: 0 10px; background: transparent; color: var(--muted); font-size: 13px; }
+.chooser-switch [aria-pressed=true] { background: var(--tint); color: var(--accent); font-weight: 650; }
+.chooser-close { font-size: 19px; }
+.chooser-list { min-height: 0; max-height: min(29dvh, 228px); overflow: auto; overscroll-behavior: contain; padding-top: 4px; }
+.candidate { width: 100%; min-height: 46px; display: flex; align-items: center; gap: 9px; padding: 5px 8px; border: 0; border-radius: 9px; text-align: left; background: transparent; }
+.candidate:hover, .candidate:focus-visible { background: var(--tint); }
+.candidate-icon { flex: 0 0 21px; color: var(--accent); font: 14px ui-monospace, monospace; text-align: center; }
+.candidate-name { display: block; overflow-wrap: anywhere; font-size: 14px; }
+.candidate-details { display: block; color: var(--muted); font-size: 12px; }
+.chooser-empty { margin: 10px; font-size: 13px; color: var(--muted); }
+@media(max-width:340px){.tool{width:40px}.toolbar{grid-template-columns:40px minmax(0, 1fr) auto}.chooser{margin-inline:10px}}
+/* Bottom sheet selection */
+.sheet { padding: 14px 18px 18px; }
+.sheet-head { margin-bottom: 13px; }
+.search { margin: 0; padding: 9px 11px; border-color: transparent; }
+.options { gap: 0; margin-top: 7px; }
+.option { min-height: 48px; padding: 6px 9px; border-radius: 8px; }
+.option[aria-checked=true] { border-color: transparent; background: #edf3ef; color: #173d32; }
+.option-check { flex: none; font-size: 16px; color: var(--accent); }
+.sheet h3 { margin-top: 16px; }
+.efforts { gap: 4px; }
+.efforts button { min-height: 40px; padding: 5px 9px; border-color: transparent; }
+.efforts button[aria-checked=true] { border-color: #9dc8ba; }
+.apply { margin-top: 17px; }
+@media(max-width:480px){.phone{border-inline:0;border-radius:0}}
+@media(max-width:340px){.timeline{padding-inline:11px}.composer{margin-inline:10px}.compaction-line{gap:5px}.compaction-meta{font-size:12px}}
+</style>
+</head>
+<body>
+<main class="preview">
+  <nav class="demo" aria-label="预览状态"><strong>压缩状态</strong><button type="button" data-state="complete" aria-pressed="true">已完成</button><button type="button" data-state="working" aria-pressed="false">压缩中</button><button type="button" data-state="unknown" aria-pressed="false">等待确认</button><button type="button" data-state="failed" aria-pressed="false">失败</button></nav>
+  <section class="phone" aria-label="Cetus 会话预览">
+    <header class="header"><span aria-hidden="true">❮</span><span class="profile" aria-hidden="true">C</span><div class="session"><b>优化会话界面与分叉入口</b><small>mac mini / dsh-mobie-control</small></div><span aria-hidden="true">⋯</span></header>
+    <div class="timeline">
+      <div class="plan" id="plan"><span>已完成</span><span>优化 Android 会话页面</span></div>
+      <div class="date">今天</div>
+      <p class="bubble user">先看一下会话里压缩和模型设置的显示。</p>
+      <p class="bubble reply">会话较长时，可以用 <code>/compact</code> 压缩早期上下文。</p>
+      <div class="actions"><time>20:17</time><svg viewBox="0 0 24 24" aria-label="复制" role="img"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></svg><svg viewBox="0 0 24 24" aria-label="引用" role="img"><path d="M6 4.5h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7L6 21v-3.5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"/><path d="M10.5 8.5c-1.4.6-2 1.7-2 3h2m5-3c-1.4.6-2 1.7-2 3h2"/></svg><svg viewBox="0 0 24 24" aria-label="分叉" role="img"><path d="M6 18V6m0 7h8a4 4 0 0 0 4-4V6"/><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/></svg></div>
+      <section class="turn-diff" aria-labelledby="diff-title">
+        <header class="diff-heading"><h2 id="diff-title">本轮文件变更</h2><span id="diff-total" class="diff-counts"></span></header>
+        <div id="diff-files"></div>
+        <div id="diff-extra" hidden></div>
+        <button class="diff-more" id="diff-more" type="button" aria-controls="diff-extra" aria-expanded="false" hidden></button>
+      </section>
+      <details class="compaction" id="complete">
+        <summary class="compaction-line">
+          <svg class="compaction-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m10 2 8 5-8 5-8-5 8-5Zm-8 8 8 5 8-5M2 13l8 5 8-5"/></svg>
+          <span class="compaction-title">上下文已压缩</span><span class="compaction-dot" aria-hidden="true">·</span>
+          <span class="compaction-meta">48 条记录（约 18k tokens）</span><span class="chevron compaction-disclosure" aria-hidden="true"></span>
+        </summary>
+        <div class="compaction-body">
+          <h3>会话界面</h3>
+          <p>已完成 Android 会话页面的布局调整。</p>
+          <ul><li>计划、发送队列和子代理入口可分别放在主会话或会话详情。</li><li>发送队列位于输入框上方，支持编辑和立即发送。</li><li>回复下方提供复制、引用和从当前回合分叉的操作。</li></ul>
+          <h3>接下来</h3>
+          <p>确认压缩状态的展示、摘要折叠和模型设置入口。</p>
+        </div>
+      </details>
+      <div class="compaction" id="progress" role="status" aria-atomic="true" hidden>
+        <div class="compaction-line">
+          <svg class="compaction-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m10 2 8 5-8 5-8-5 8-5Zm-8 8 8 5 8-5M2 13l8 5 8-5"/></svg>
+          <span class="compaction-title">/compact</span><span class="compaction-dot" aria-hidden="true">·</span>
+          <span id="progress-title" class="compaction-state"></span>
+        </div>
+      </div>
+    </div>
+    <section class="chooser" id="chooser" aria-label="输入候选" hidden>
+      <div class="chooser-head">
+        <div class="chooser-switch" id="chooser-switch" role="group" aria-label="候选类型">
+          <button type="button" data-source="commands" aria-pressed="true">命令</button>
+          <button type="button" data-source="skills" aria-pressed="false">技能</button>
+        </div>
+        <strong id="references-label" hidden>引用</strong>
+        <button type="button" class="chooser-close" id="chooser-close" aria-label="关闭候选">×</button>
+      </div>
+      <div class="chooser-list" id="chooser-list"></div>
+    </section>
+    <div class="composer">
+      <textarea id="draft" rows="2" aria-label="消息" aria-controls="chooser" placeholder="发送消息…"></textarea>
+      <div class="toolbar" aria-label="输入工具">
+        <span class="tool" aria-hidden="true">＋</span>
+        <button type="button" id="open-model" class="model" aria-haspopup="dialog">
+          <span class="model-text"><span class="model-name" id="active-model">GPT-6.2 Sol</span><span class="effort" id="active-effort">· 极高思考</span></span>
+          <span class="chevron" aria-hidden="true"></span>
+        </button>
+        <div class="tool-group">
+          <button class="tool" type="button" id="open-permission" aria-label="权限预设" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7-3 7-11V5l-7-2-7 2v5c0 8 7 11 7 11Z"/><path d="m9 12 2 2 4-4"/></svg></button>
+          <span class="tool" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3"/></svg></span>
+          <button type="button" class="tool send" id="send" aria-label="发送预览消息" disabled>↑</button>
+        </div>
+      </div>
+    </div>
+    <div class="home" aria-hidden="true"></div>
+    <dialog class="sheet" id="permission-sheet" aria-labelledby="permission-title">
+      <div class="sheet-head"><h2 id="permission-title">权限预设</h2><button class="close" id="close-permission" type="button" aria-label="关闭">×</button></div>
+      <p class="current">当前使用电脑的会话权限预设。</p>
+    </dialog>
+    <dialog class="sheet" id="model-sheet" aria-labelledby="sheet-title">
+      <div class="sheet-head"><h2 id="sheet-title">模型与思考强度</h2><button class="close" id="close-model" type="button" aria-label="关闭">×</button></div>
+      <input class="search" id="search" type="search" aria-label="搜索模型" placeholder="搜索模型">
+      <div class="options" id="models" role="radiogroup" aria-label="模型"></div>
+      <p id="empty-models" class="empty" hidden>没有匹配的模型</p>
+      <section id="effort-section"><h3 id="effort-title">思考强度</h3><div class="efforts" id="efforts" role="radiogroup" aria-labelledby="effort-title"></div></section>
+      <button class="apply" id="apply" type="button" disabled>应用到当前会话</button>
+    </dialog>
+  </section>
+</main>
+<script>
+const get = (id) => document.getElementById(id);
+
+const exampleDiff = [
+  {path: 'apps/mobile/src/ui/codex/Composer.tsx', oldStart: 91, newStart: 91, before: ['{commandsButton}', '{modelAndTools}'], after: ['{modelControl}', '{permissionControl}', '{voiceControl}', '{sendButton}']},
+  {path: 'apps/mobile/src/screens/PlatformChatScreen.tsx', oldStart: 1471, newStart: 1471, before: ['onCommands={openCommands}'], after: ['suggestions={composerSuggestions}', 'onSelectionChange={updateSelection}']},
+  {path: 'apps/mobile/src/ui/codex/ComposerSuggestions.tsx', oldStart: 0, newStart: 1, before: [], after: ['export function ComposerSuggestions({ selection, items }: Props) {', '  return <SuggestionList items={items} selection={selection} />;', '}']},
+  {path: 'apps/mobile/src/chat/input-trigger.ts', oldStart: 0, newStart: 1, before: [], after: ['export const supportedTriggers = ["/", "@"] as const;', 'export const slashSources = ["commands", "skills"] as const;']},
+  {path: 'apps/mobile/src/ui/codex/ChatRows.tsx', oldStart: 228, newStart: 228, before: ['return <MarkdownBlock source={item.text} />;'], after: ['return <CompactionNotice item={item} />;']},
+  {path: 'apps/mobile/src/ui/codex/CompactionNotice.tsx', oldStart: 0, newStart: 1, before: [], after: ['export function CompactionNotice({ item }: Props) {', '  return <Disclosure title="上下文已压缩" body={item.text} />;', '}']},
+  {path: 'apps/mobile/CHANGELOG.md', oldStart: 5, newStart: 5, before: [], after: ['- 支持在输入框中打开命令、技能和引用候选。', '- 压缩摘要默认折叠。']},
+];
+const defaultDiffCount = 5;
+
+function diffElement(tag, className, text) {
+  const element = document.createElement(tag);
+  element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+function diffCounts(added, removed) {
+  const counts = diffElement('span', 'diff-counts');
+  counts.append(diffElement('span', 'diff-added', `+${added}`), diffElement('span', 'diff-removed', `−${removed}`));
+  return counts;
+}
+function createDiffFile(file) {
+  const row = diffElement('details', 'diff-file');
+  const summary = document.createElement('summary');
+  const chevron = diffElement('span', 'chevron');
+  chevron.setAttribute('aria-hidden', 'true');
+  const label = diffElement('span', 'diff-file-label');
+  const slash = file.path.lastIndexOf('/');
+  label.append(diffElement('span', 'diff-name', file.path.slice(slash + 1)), diffElement('span', 'diff-path', file.path.slice(0, slash)));
+  summary.append(chevron, label, diffCounts(file.after.length, file.before.length));
+  row.append(summary);
+  row.addEventListener('toggle', () => {
+    if (!row.open || row.children.length > 1) return;
+    const patch = diffElement('div', 'diff-patch');
+    const pre = document.createElement('pre');
+    pre.tabIndex = 0;
+    pre.setAttribute('aria-label', '文件 diff');
+    const code = document.createElement('code');
+    code.append(diffElement('span', 'diff-line', `@@ -${file.oldStart},${file.before.length} +${file.newStart},${file.after.length} @@`));
+    for (const [lines, start, sign, className] of [[file.before, file.oldStart, '−', 'diff-removed'], [file.after, file.newStart, '+', 'diff-added']]) {
+      lines.forEach((text, index) => {
+        const line = diffElement('span', `diff-line ${className}`);
+        const number = diffElement('span', 'diff-lines', String(start + index));
+        number.setAttribute('aria-hidden', 'true');
+        line.append(number, diffElement('span', '', `${sign} ${text}`));
+        code.append(line);
+      });
+    }
+    pre.append(code);
+    patch.append(diffElement('span', 'diff-patch-path', file.path), pre);
+    row.append(patch);
+  });
+  return row;
+}
+function renderTurnDiff(files) {
+  const next = get('diff-extra');
+  const toggle = get('diff-more');
+  const extraCount = Math.max(0, files.length - defaultDiffCount);
+  const summary = get('diff-total');
+  get('diff-title').textContent = `本轮文件变更 · ${files.length} 个`;
+  summary.replaceChildren(diffCounts(files.reduce((total, file) => total + file.after.length, 0), files.reduce((total, file) => total + file.before.length, 0)));
+  get('diff-files').replaceChildren(...files.slice(0, defaultDiffCount).map(createDiffFile));
+  next.replaceChildren(...files.slice(defaultDiffCount).map(createDiffFile));
+  toggle.closest('.turn-diff').hidden = files.length === 0;
+  toggle.hidden = extraCount === 0;
+  function setExpanded(expanded) {
+    next.hidden = !expanded;
+    toggle.textContent = expanded ? '收起其余文件' : `展开其余 ${extraCount} 个文件`;
+    toggle.setAttribute('aria-expanded', String(expanded));
+  }
+  setExpanded(false);
+  toggle.onclick = () => setExpanded(next.hidden);
+}
+renderTurnDiff(exampleDiff);
+
+const progress = get('progress');
+const complete = get('complete');
+const stateButtons = document.querySelectorAll('[data-state]');
+const editor = get('draft');
+const chooser = get('chooser');
+const chooserList = get('chooser-list');
+const sourceButtons = document.querySelectorAll('[data-source]');
+const send = get('send');
+const states = {
+  working: '正在压缩…',
+  unknown: '等待主机确认压缩结果',
+  failed: '压缩失败，主机执行超时',
+};
+let simulatedRun;
+function showCompaction(state) {
+  clearTimeout(simulatedRun);
+  for (const button of stateButtons) button.setAttribute('aria-pressed', String(button.dataset.state === state));
+  complete.hidden = state !== 'complete';
+  complete.open = false;
+  progress.hidden = state === 'complete';
+  progress.dataset.kind = state;
+  get('progress-title').textContent = states[state] ?? '';
+  refreshEditor();
+}
+for (const button of stateButtons) button.onclick = () => showCompaction(button.dataset.state);
+
+// Match the installed DSH detector for plain drafts and editor selections.
+function findTrigger(text, caret) {
+  const before = text.slice(0, caret);
+  const quoted = /(?:^|\s)(@"([^"]*))$/u.exec(before);
+  const mention = quoted ?? /(?:^|\s)(@([^\s]*))$/u.exec(before);
+  if (mention) return {mark: '@', query: mention[2], quoted: Boolean(quoted), start: caret - mention[1].length, end: caret};
+  for (let index = caret - 1; index >= 0; index--) {
+    const char = text.charAt(index);
+    if (/\s/u.test(char)) break;
+    if (char !== '/') continue;
+    const previous = text.charAt(index - 1);
+    if (/[\p{L}\p{N}_]/u.test(previous) || previous === '/') continue;
+    if (previous === ':' && index >= 2 && !/\s/u.test(text.charAt(index - 2))) continue;
+    return {mark: '/', query: text.slice(index + 1, caret), start: index, end: caret};
+  }
+  return null;
+}
+const catalog = {
+  commands: [
+    {name: 'compact', detail: '压缩早期会话上下文'},
+    {name: 'goal', detail: '查看或管理会话计划'},
+    {name: 'model', detail: '设置模型和思考强度'},
+  ],
+  skills: [
+    {name: 'dsh-doc', detail: '查询 DSH 文档与安装版本'},
+    {name: 'office', detail: '处理 Office 文档和 PDF'},
+    {name: 'office-docx', detail: '创建和检查 Word 文档'},
+  ],
+  references: [
+    {name: 'README.md', detail: '工作区文件', ref: 'README.md'},
+    {name: 'apps/mobile/', detail: '工作区目录', ref: 'apps/mobile/'},
+    {name: '会话压缩与模型设置预览.html', detail: '工作区文件', ref: '会话压缩与模型设置预览.html'},
+    {name: '优化会话界面与分叉入口', detail: '会话', ref: 'session:example'},
+  ],
+};
+let activeTrigger = null;
+let source = 'commands';
+let dismissed = null;
+let composing = false;
+function replaceTrigger(hit, value) {
+  editor.setRangeText(value, hit.start, hit.end, 'end');
+  editor.focus();
+}
+function startCompact() {
+  if (['working', 'unknown'].includes(progress.dataset.kind)) return;
+  showCompaction('working');
+  simulatedRun = setTimeout(() => showCompaction('complete'), 3600);
+}
+function pickCandidate(hit, item) {
+  if (hit.mark === '@') {
+    const wrap = hit.quoted || /\s/u.test(item.ref);
+    replaceTrigger(hit, `${wrap ? `@"${item.ref}"` : `@${item.ref}`} `);
+  } else if (source === 'skills') {
+    replaceTrigger(hit, `/${item.name} `);
+  } else if (item.name === 'compact') {
+    replaceTrigger(hit, '');
+    startCompact();
+  } else {
+    replaceTrigger(hit, '');
+    if (item.name === 'model') get('open-model').click();
+    if (item.name === 'goal') get('plan').scrollIntoView({block: 'nearest'});
+  }
+  refreshEditor();
+}
+function matchesCandidate(item, hit) {
+  const query = hit.query.toLowerCase();
+  if (hit.mark === '@') return (!hit.quoted || item.detail !== '会话') && `${item.name} ${item.ref}`.toLowerCase().includes(query);
+  let index = 0;
+  for (const char of item.name.toLowerCase()) if (char === query[index]) index++;
+  return index === query.length;
+}
+function refreshEditor() {
+  send.disabled = editor.value.trim() === '' || (editor.value.trim() === '/compact' && ['working', 'unknown'].includes(progress.dataset.kind));
+  const hit = composing || editor.selectionStart !== editor.selectionEnd ? null : findTrigger(editor.value, editor.selectionStart);
+  if (hit?.mark !== activeTrigger?.mark || hit?.start !== activeTrigger?.start) source = 'commands';
+  activeTrigger = hit;
+  const signature = hit ? `${editor.value}:${hit.end}` : null;
+  if (dismissed !== signature) dismissed = null;
+  chooser.hidden = !hit || signature === dismissed;
+  if (chooser.hidden) return;
+  const isReference = hit.mark === '@';
+  get('chooser-switch').hidden = isReference;
+  get('references-label').hidden = !isReference;
+  for (const button of sourceButtons) button.setAttribute('aria-pressed', String(button.dataset.source === source));
+  const matches = catalog[isReference ? 'references' : source].filter(item => matchesCandidate(item, hit));
+  if (!isReference) matches.sort((a, b) => Number(b.name.startsWith(hit.query.toLowerCase())) - Number(a.name.startsWith(hit.query.toLowerCase())));
+  const rows = matches.map(item => {
+    const button = document.createElement('button');
+    button.className = 'candidate';
+    button.type = 'button';
+    button.disabled = !isReference && source === 'commands' && item.name === 'compact' && ['working', 'unknown'].includes(progress.dataset.kind);
+    const icon = document.createElement('span');
+    icon.className = 'candidate-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = isReference ? '@' : source === 'skills' ? '◇' : '›_';
+    const content = document.createElement('span');
+    const name = document.createElement('strong');
+    name.className = 'candidate-name';
+    name.textContent = isReference ? item.name : `/${item.name}`;
+    const detail = document.createElement('small');
+    detail.className = 'candidate-details';
+    detail.textContent = item.detail;
+    content.append(name, detail);
+    button.append(icon, content);
+    button.onclick = () => pickCandidate(hit, item);
+    return button;
+  });
+  if (!rows.length) {
+    const empty = document.createElement('p');
+    empty.className = 'chooser-empty';
+    empty.textContent = isReference ? '没有匹配的引用' : source === 'skills' ? '没有匹配的技能' : '没有匹配的命令';
+    rows.push(empty);
+  }
+  chooserList.replaceChildren(...rows);
+}
+// Keep editor focus while touching the picker so the keyboard can stay open.
+chooser.addEventListener('mousedown', (event) => event.preventDefault());
+for (const button of sourceButtons) button.onclick = () => {
+  source = button.dataset.source;
+  refreshEditor();
+};
+function closeChooser() {
+  dismissed = activeTrigger ? `${editor.value}:${activeTrigger.end}` : null;
+  refreshEditor();
+}
+get('chooser-close').onclick = closeChooser;
+for (const event of ['input', 'click', 'select', 'focus']) editor.addEventListener(event, refreshEditor);
+editor.addEventListener('compositionstart', () => { composing = true; refreshEditor(); });
+editor.addEventListener('compositionend', () => { composing = false; refreshEditor(); });
+document.addEventListener('selectionchange', () => {
+  if (document.activeElement === editor) refreshEditor();
+});
+editor.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !chooser.hidden) { event.preventDefault(); closeChooser(); }
+});
+send.onclick = () => {
+  const text = editor.value.trim();
+  if (!text) return;
+  editor.value = '';
+  if (text === '/compact') {
+    startCompact();
+  } else {
+    const message = document.createElement('p');
+    message.className = 'bubble user';
+    message.textContent = text;
+    const timeline = document.querySelector('.timeline');
+    timeline.append(message);
+    timeline.scrollTop = timeline.scrollHeight;
+  }
+  refreshEditor();
+};
+get('open-permission').onclick = () => get('permission-sheet').showModal();
+get('close-permission').onclick = () => get('permission-sheet').close();
+const models = [
+  {label: 'GPT-6.2 Sol', provider: 'Magpie Responses', efforts: ['低', '中', '高', '极高']},
+  {label: 'Claude Sonnet 4.6', provider: 'Anthropic', efforts: ['低', '中', '高']},
+  {label: 'DeepSeek V3.2', provider: 'DeepSeek', efforts: []},
+];
+let current = {model: models[0], effort: '极高'};
+let draft = {...current};
+const sheet = get('model-sheet');
+const search = get('search');
+const apply = get('apply');
+const effortText = ({model, effort}) => model.efforts.length ? (effort ? `${effort}思考` : '默认思考强度') : '无可调思考强度';
+function radio(label, checked, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.setAttribute('role', 'radio');
+  button.setAttribute('aria-checked', String(checked));
+  button.textContent = label;
+  button.onclick = onClick;
+  return button;
+}
+function render() {
+  const filtered = models.filter((model) => `${model.label} ${model.provider}`.toLowerCase().includes(search.value.trim().toLowerCase()));
+  get('empty-models').hidden = filtered.length !== 0;
+  get('models').replaceChildren(...filtered.map((model) => {
+    const button = radio('', draft.model === model, () => {
+      if (draft.model === model) return;
+      draft = {model, effort: current.model === model ? current.effort : undefined};
+      render();
+      get('models').querySelector('[aria-checked=true]')?.focus();
+    });
+    button.className = 'option';
+    const description = document.createElement('span');
+    const name = document.createElement('b');
+    name.textContent = model.label;
+    const provider = document.createElement('small');
+    provider.textContent = model.provider;
+    description.append(name, provider);
+    button.append(description);
+    if (draft.model === model) {
+      const check = document.createElement('span');
+      check.className = 'option-check';
+      check.textContent = '✓';
+      check.setAttribute('aria-hidden', 'true');
+      button.append(check);
+    }
+    return button;
+  }));
+  get('effort-section').hidden = draft.model.efforts.length === 0;
+  get('efforts').replaceChildren(...[undefined, ...draft.model.efforts].map((effort) => radio(effort ?? '模型默认', draft.effort === effort, () => {
+    draft.effort = effort;
+    render();
+    get('efforts').querySelector('[aria-checked=true]')?.focus();
+  })));
+  apply.disabled = draft.model === current.model && draft.effort === current.effort;
+}
+get('open-model').onclick = () => {
+  draft = {...current};
+  search.value = '';
+  render();
+  sheet.showModal();
+};
+get('close-model').onclick = () => sheet.close();
+search.oninput = render;
+apply.onclick = () => {
+  current = {...draft};
+  get('active-model').textContent = current.model.label;
+  get('active-effort').textContent = `· ${effortText(current)}`;
+  sheet.close();
+};
+</script>
+</body>
+</html>

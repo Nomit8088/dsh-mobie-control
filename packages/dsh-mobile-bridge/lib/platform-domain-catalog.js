@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { legacyDomainMatches, stableDomainId } from "./physical-domain.js";
 const generations = /^session(?:\.v(3|4))?\.jsonl(?:\.zstd)?$/;
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const failure = (code) => new Error(`domain-catalog/${code}`);
@@ -19,7 +20,7 @@ async function physical(root) {
     const hash = createHash("sha256");
     let visited = 0;
     const rootStat = await lstat(root, { bigint: true });
-    const domain = digest(JSON.stringify([root, String(rootStat.dev), String(rootStat.ino), String(rootStat.birthtimeNs)]));
+    const domain = stableDomainId({ dev: rootStat.dev, ino: rootStat.ino, birthtimeNs: rootStat.birthtimeNs }, [root]);
     hash.update(domain);
     async function names(dir) {
         if ((await realpath(dir)) !== dir || !(await lstat(dir)).isDirectory())
@@ -178,8 +179,19 @@ export async function observeDomainCatalog(options) {
         const observation = await scanDomainCatalog(history, list);
         if (observation.issues.length)
             throw failure(`blocked/${observation.issues.join(",")}`);
-        if (prior && (prior.host !== hostId || prior.domain !== observation.domain))
-            throw failure("binding-changed");
+        if (prior) {
+            // Older builds hashed `st_dev`, which moves with the mount; a record from
+            // such a build is the same domain when only the device number changed.
+            // Adopt the stable id below (this write migrates the cursor).
+            let sameDomain = prior.domain === observation.domain;
+            if (!sameDomain) {
+                const stat = await lstat(history, { bigint: true });
+                const identity = { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs };
+                sameDomain = stat.isDirectory() && legacyDomainMatches(prior.domain, identity, [history]);
+            }
+            if (prior.host !== hostId || !sameDomain)
+                throw failure("binding-changed");
+        }
         db.exec("BEGIN IMMEDIATE");
         const current = read();
         if (current?.revision !== prior?.revision || current?.fingerprint !== prior?.fingerprint ||

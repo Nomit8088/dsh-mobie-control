@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { closeSync, lstatSync, openSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { legacyDomainMatches, stableDomainId } from "./physical-domain.js";
 const failure = (reason) => new Error(`fixed-owner/${reason}`);
 const hash = (text) => createHash('sha256').update(text).digest('hex');
-function directoryId(path) {
+function physicalIdentity(path) {
     const stat = statSync(path, { bigint: true });
     if (!stat.isDirectory() || !stat.ino)
         throw failure('unknown-physical-directory');
-    return hash(JSON.stringify([String(stat.dev), String(stat.ino), String(stat.birthtimeNs)]));
+    return { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs };
 }
 function claimText(claim) {
     const { hostId, platformId, ownerId, authorityPath, operationId } = claim;
@@ -36,17 +37,23 @@ function present(path) {
  * same physical directory. Lost, corrupt or partially initialized evidence blocks.
  * A restore of ALL local evidence requires an independent central witness. */
 export class FixedOwnerDomain {
-    domainId;
+    /** Canonical domain id: the stable id for a new claim, or the id a pre-existing
+     * record was enrolled under (the platform's signed policy already names it). */
+    get domainId() { return this.enrolledDomain ?? this.stableId; }
     root;
+    identity;
+    stableId;
     marker;
     anchor;
+    enrolledDomain;
     observedClaim;
     observedFloor = 0;
     constructor(root) {
         if (!isAbsolute(root))
             throw failure('absolute-root-required');
         this.root = realpathSync.native(root);
-        this.domainId = directoryId(this.root);
+        this.identity = physicalIdentity(this.root);
+        this.stableId = stableDomainId(this.identity);
         this.marker = join(this.root, '.cetus-fixed-owner.v1');
         const name = basename(this.root);
         if (!name)
@@ -54,8 +61,29 @@ export class FixedOwnerDomain {
         const key = hash(process.platform === 'win32' ? name.toLowerCase() : name);
         this.anchor = join(dirname(this.root), `.cetus-domain-${key}.sqlite`);
     }
+    /**
+     * Resolve the domain id stored on a record. Older builds hashed `st_dev`,
+     * which moves with the mount, so the same directory can carry an id that no
+     * longer recomputes after a reboot. Keep that id when the legacy formula over
+     * this inode and creation time proves it belongs to this directory; otherwise
+     * fail closed.
+     */
+    canonicalDomain(stored) {
+        if (this.enrolledDomain !== undefined) {
+            if (stored !== this.enrolledDomain)
+                throw failure('invalid-record');
+            return stored;
+        }
+        if (stored !== this.stableId && !legacyDomainMatches(stored, this.identity))
+            throw failure('invalid-record');
+        this.enrolledDomain = stored;
+        return stored;
+    }
     exists() {
-        if (realpathSync.native(this.root) !== this.root || directoryId(this.root) !== this.domainId)
+        if (realpathSync.native(this.root) !== this.root)
+            throw failure('directory-changed');
+        const now = physicalIdentity(this.root);
+        if (now.ino !== this.identity.ino || now.birthtimeNs !== this.identity.birthtimeNs)
             throw failure('directory-changed');
         const marker = present(this.marker), anchor = present(this.anchor);
         if (marker !== anchor || (!marker && this.observedClaim))
@@ -67,12 +95,12 @@ export class FixedOwnerDomain {
             throw failure('schema');
         const rows = db.prepare(`SELECT domain,claim,floor FROM ${schema}.owner`).all();
         const row = rows[0];
-        if (rows.length !== 1 || row?.domain !== this.domainId || typeof row.claim !== 'string'
+        if (rows.length !== 1 || typeof row?.domain !== 'string' || typeof row.claim !== 'string'
             || typeof row.floor !== 'number' || !Number.isSafeInteger(row.floor) || row.floor < this.observedFloor)
             throw failure('invalid-record');
         if (this.observedClaim && this.observedClaim !== row.claim)
             throw failure('claim-changed');
-        return { claim: row.claim, floor: row.floor };
+        return { domain: row.domain, claim: row.claim, floor: row.floor };
     }
     snapshot() {
         if (!this.exists())
@@ -87,8 +115,9 @@ export class FixedOwnerDomain {
             }
         };
         const marker = inspect(this.marker), anchor = inspect(this.anchor);
-        if (marker.claim !== anchor.claim || marker.floor !== anchor.floor)
+        if (marker.domain !== anchor.domain || marker.claim !== anchor.claim || marker.floor !== anchor.floor)
             throw failure('record-mismatch');
+        this.canonicalDomain(marker.domain);
         const claim = JSON.parse(marker.claim);
         if (claimText(claim) !== marker.claim)
             throw failure('invalid-claim-record');
