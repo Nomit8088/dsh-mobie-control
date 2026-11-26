@@ -152,6 +152,12 @@ export class PlatformSigning {
                 schemaVersion: 1, request, serverTime: now, issuedAt: now, expiresAt: now + PLATFORM_CHALLENGE_LIFETIME_MS,
             } }, request.audience));
     }
+    hostPolicySigningDeadline() {
+        const { state } = this.getTrust();
+        const key = state.keyset.keys.find(candidate => candidate.kid === this.kid && candidate.publicKey === this.publicKey);
+        requirePlatform(key && key.purposes.includes('host-policy'), 'authority/unavailable');
+        return Math.min(state.keyset.expiresAt, key.expiresAt);
+    }
     cachedDelivery(purpose, stableId) {
         const row = this.store.db.prepare('SELECT envelope FROM platform_signed_delivery WHERE purpose=? AND object_id=?').get(purpose, stableId);
         if (!row)

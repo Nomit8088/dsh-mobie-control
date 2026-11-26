@@ -175,6 +175,13 @@ export class PlatformSigning {
     } }, request.audience));
   }
 
+  hostPolicySigningDeadline(): number {
+    const { state } = this.getTrust();
+    const key = state.keyset.keys.find(candidate => candidate.kid === this.kid && candidate.publicKey === this.publicKey);
+    requirePlatform(key && key.purposes.includes('host-policy'), 'authority/unavailable');
+    return Math.min(state.keyset.expiresAt, key.expiresAt);
+  }
+
   cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null {
     const row = this.store.db.prepare('SELECT envelope FROM platform_signed_delivery WHERE purpose=? AND object_id=?').get(purpose, stableId);
     if (!row) return null;

@@ -16,7 +16,7 @@ import { header, htmlResponse, jsonResponse, originCheck, safeHeaders, tokenChec
 import { PlatformSigning } from "./platform-signing.js";
 import { PlatformStore } from "./platform-store.js";
 export function platformServices(store, fixture, signing) {
-    const control = new PlatformControl(store, fixture);
+    const control = new PlatformControl(store, fixture, signing && (() => signing.hostPolicySigningDeadline()));
     const auth = new PlatformAuth(store, (loginId, accountId, now, parentOperationId) => {
         control.projectLoginRevocation(now, accountId, loginId, now, parentOperationId);
         if (!signing)

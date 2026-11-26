@@ -10,7 +10,7 @@ import { auditIdCheck, consoleAudit } from './platform-console-audit.ts';
 import { consoleDevices, consoleInstance, consoleInstances, consoleOperation, consoleOperations, consoleOverview, consolePhone,
   hostPath, link, list, operationPath as consoleOperationPath, personalAccess, phoneAuthorizations, phonePath, relatedAccountAccess, section, userPath } from './platform-console-control.ts';
 import type { CredentialIssue, PlatformAuth } from './platform-auth.ts';
-import { phoneAliasMaxLength, type ControlIntent, type PlatformControl } from './platform-control.ts';
+import { ControlSyncPendingError, phoneAliasMaxLength, type ControlIntent, type PlatformControl } from './platform-control.ts';
 import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 import { wholeDomainConsent } from './platform-fixed-domain.ts';
 import { accountCheck, checkCsrf, cookie, emptyBody, exact, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, registrationCheck, roleCheck, textCheck } from './platform-http-wire.ts';
@@ -34,7 +34,7 @@ const consolePages = new Set<string>([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.us
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
 const reviewDetail = /^\/console\/(devices|instances)\/([A-Za-z0-9_-]+)\/review\/(op_[A-Za-z0-9_-]{22})$/;
-const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|op_[A-Za-z0-9_-]{22}))?)?$/;
+const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
 const workspaceOperations = new Set(['instance.approval.set', 'registration.approval.set', 'instance.member.set', 'instance.phone-grant.set', 'resource.grant.set']);
 
 type BrowserLoginRow = { login_session_id: string; client_type: 'web' | 'app'; device_key_fingerprint: string | null;
@@ -95,7 +95,7 @@ export class PlatformWeb {
 
   private redirect(res: ServerResponse, to: string): void { res.writeHead(303, { Location: to }); res.end(); }
 
-  private browserPage(context: ConsoleContext, path: string, profileError?: string, relationshipError?: string): string {
+  private browserPage(context: ConsoleContext, path: string, profileError?: string, relationshipError?: { message: string; node?: string }): string {
     const { principal } = context;
     const accountId = principal.account.accountId;
     return this.store.transaction(now => {
@@ -155,7 +155,8 @@ export class PlatformWeb {
         requirePlatform(!operationIdCheck(id) || operation || resourceOp, 'resource/not-found');
         return consoleRelationships(context, directory, hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true),
           settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now),
-        { accountId: focus?.[1], review: operation, saved: id === 'saved', resourceOperation: resourceOp ?? undefined, error: relationshipError });
+        { accountId: focus?.[1], review: operation, saved: id === 'saved', unchangedReview: id === 'review-unchanged',
+          resourceOperation: resourceOp ?? undefined, error: relationshipError });
       }
       if (path === CONSOLE_ROUTES.overview) {
         const resources = this.resources.list(accountId);
@@ -385,7 +386,9 @@ export class PlatformWeb {
       catch (error) {
         if (!(error instanceof PlatformHttpError) || error.status >= 500) throw error;
         const home = accountCheck(form.workspaceAccount) ? `${relationshipsPath}/${form.workspaceAccount}` : relationshipsPath;
-        htmlResponse(res, error.status, this.browserPage(context, home, undefined, '关联设置未保存。请核对当前账号、实例和共享目录。'));
+        htmlResponse(res, error.status, this.browserPage(context, home, undefined, {
+          message: '关联设置未保存。请核对当前账号、实例和共享目录。', node: isNasResourceId(form.resourceId) ? form.resourceId : undefined,
+        }));
       }
       return true;
     }
@@ -494,9 +497,18 @@ export class PlatformWeb {
           }
           const intent = form ? this.controlIntent(form, currentAccountId) : input as ControlIntent;
           requirePlatform(intent && typeof intent === 'object');
+          if (form && this.control.unchangedReview(intent)) return null;
           return typeof intent.type === 'string' && intent.type.startsWith('user.')
             ? this.auth.submitUserOperation(current, intent) : this.control.submit(currentAccountId, intent);
         });
+        if (!operation && form) {
+          const target = form.target!;
+          const location = workspace ? `${relationshipsPath}/${workspace}/review-unchanged#${target}`
+            : `${hostIdCheck(target) ? hostPath(target) : phonePath(target)}#review-unchanged`;
+          this.redirect(res, location);
+          return true;
+        }
+        requirePlatform(operation, 'authority/unavailable');
         if ('type' in operation && (operation.type === 'registration.status.set' || operation.type === 'registration.approval.set')) {
           await this.overlay?.drain(operation.payload.registrationId);
         } else if ('type' in operation && operation.type === 'user.status.set') await this.overlay?.drain();
@@ -504,7 +516,7 @@ export class PlatformWeb {
           jsonResponse(res, ['pending_sync', 'applying', 'submitted', 'unknown'].includes('status' in operation ? operation.status : operation.state) ? 202 : 200, operation);
         } else if (workspace) {
           const node = 'type' in operation
-            ? 'registrationId' in operation.payload ? operation.payload.registrationId : 'hostId' in operation.payload ? operation.payload.hostId : workspace
+            ? 'hostId' in operation.payload ? operation.payload.hostId : 'registrationId' in operation.payload ? operation.payload.registrationId : workspace
             : `${operation.hostId}_${operation.resourceId}`;
           this.redirect(res, `${relationshipsPath}/${workspace}/${operation.operationId}#${node}`);
         } else if ('type' in operation && operation.type === 'instance.approval.set') {
@@ -527,7 +539,8 @@ export class PlatformWeb {
           this.store.audit(now, 'control.rejected', current.account.accountId, auditIdCheck(target) ? target : operationId,
             platformCanonicalJson({ operationId, reason: error.code }));
         });
-        const reason = error.code === 'revision/conflict' ? '数据修订已变更。请打开当前详情，核对最新修订后重新提交。'
+        const reason = error instanceof ControlSyncPendingError ? '权限变更未提交。关联实例仍有操作等待 Bridge 回执，请先查看同步状态。'
+          : error.code === 'revision/conflict' ? '权限变更未提交。页面已载入最新状态，请核对后再次确认。'
           : error.code === 'account/last-admin' ? '必须保留至少一名有效管理员。'
             : error.code === 'operation/conflict' ? '此操作与已有请求冲突。请先核对原操作和当前状态。'
               : error.code === 'instance/mode-blocked' ? '当前实例模式或支持的能力限制了此操作。'
@@ -536,7 +549,9 @@ export class PlatformWeb {
                   : '请求被拒绝。请核对当前详情后重新提交。';
         if (workspace) {
           const work = this.auth.listAccounts(actor).some(account => account.accountId === workspace) ? `${relationshipsPath}/${workspace}` : relationshipsPath;
-          htmlResponse(res, error.status, this.browserPage(context, work, undefined, reason));
+          const node = host && form.type === 'resource.grant.set' && resourceIdCheck(form.resourceId) ? `${target}_${form.resourceId}`
+            : host || registrationCheck(target) ? target : undefined;
+          htmlResponse(res, error.status, this.browserPage(context, work, undefined, { message: reason, node }));
           return true;
         }
         htmlResponse(res, error.status, page('控制请求被拒绝', `<p role="alert">${reason}</p>

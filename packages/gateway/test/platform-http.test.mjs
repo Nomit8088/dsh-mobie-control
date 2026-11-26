@@ -818,6 +818,86 @@ test('approved fixture host applies signed control and a phone lease and receive
   expectError(await (await leaseProof(other.accessToken)).send(), 409, 'instance/mode-blocked');
 });
 
+test('relationship edits distinguish pending delivery from stale revisions and recover unsigned legacy policies near trust expiry', async t => {
+  const bridge = identityKey();
+  const pin = { hostId, publicKey: bridge.raw };
+  const signature = sign(null, platformControlFixtureBytes(pin), bridge.privateKey).toString('base64url');
+  const start = Date.now();
+  let elapsed = 0;
+  const env = await setup(t, verifyPlatformControlFixtures([pin], [{ ...pin, signature }]), {
+    wall: () => start + elapsed, monotonic: () => elapsed,
+  });
+  const { call } = env;
+  await activate(call, env.bootstrap().token);
+  let admin = await webLogin(call);
+  const { accountId } = admin.principal.account;
+  const board = `/console/relationships/${accountId}`;
+  const edit = (type, expectedRevision, fields) => postForm(call, '/admin/control', admin.headers, {
+    type, target: hostId, workspaceAccount: accountId, operationId: operationId(), expectedRevision, ...fields,
+  });
+  const proof = (path, body, method) => prepareProof(call, { path, body, method, key: bridge,
+    identity: path === '/api/v1/bridge/registrations' ? pin : { hostId } });
+  const poll = async afterCursor => expectJson(await (await proof('/api/v1/bridge/control', {
+    afterCursor, waitMs: 0, reconcileOperationIds: [],
+  }, 'GET')).send(), 200);
+  const ack = async delivery => {
+    const result = { operationId: delivery.operationId, controlCursor: delivery.cursor, status: 'applied',
+      resultRevision: delivery.desiredRevision, error: null };
+    return expectJson(await (await proof('/api/v1/bridge/control-acks', {
+      ...result, resultDigest: controlAckResultDigest(hostId, delivery, result),
+    })).send(), 200);
+  };
+  expectJson(await (await proof('/api/v1/bridge/registrations', { ...pin, displayName: 'Expiry fixture',
+    description: 'Isolated', osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture' })).send(), 202);
+  assert.equal((await edit('instance.approval.set', 0, { approval: 'yes' })).status, 303);
+  const mode = expectJson(await post(call, '/api/v1/admin/control-operations', {
+    type: 'instance.mode.set', payload: { hostId, mode: 'shared', exclusiveOwnerAccountId: null },
+    operationId: operationId(), expectedRevision: 1,
+  }, admin.headers), 202);
+  const first = (await poll(0)).deliveries[0];
+  assert.equal(first.operationId, mode.operationId);
+  await ack(first);
+
+  const { keyset } = expectJson(await call('/api/v1/trust/keys'), 200);
+  const deadline = keyset.payload.expiresAt;
+  elapsed = deadline - start - 6 * 60 * 60 * 1000;
+  admin = await webLogin(call);
+  const fields = { accountId, status: 'enabled' };
+  const membership = await edit('instance.member.set', 2, fields);
+  assert.equal(membership.status, 303, membership.text);
+  const id = membership.headers.location.split('/').at(-1).split('#')[0];
+  assert.equal(membership.headers.location, `${board}/${id}#${hostId}`);
+  const repeated = await edit('instance.approval.set', 3, { approval: 'yes' });
+  assert.equal(repeated.headers.location, `${board}/review-unchanged#${hostId}`);
+  assert.match(expectHtml(await call(`${board}/review-unchanged`, { headers: admin.headers })), /该审核决定已记录/);
+  assert.match(expectHtml(await edit('instance.member.set', 3, fields), 409), /仍有操作等待 Bridge 回执/);
+  const stale = expectHtml(await edit('instance.member.set', 2, fields), 409);
+  assert.match(stale, /页面已载入最新状态/);
+  assert.ok(stale.includes(`"selectedNode":"${hostId}"`));
+  assert.ok(stale.includes(`href="${board}#${hostId}"`));
+
+  const [{ body }] = env.readDb('SELECT body FROM platform_control_outbox WHERE operation_id=?', id);
+  const queued = JSON.parse(body);
+  assert.equal(queued.snapshot.expiresAt, deadline);
+  // Recreate an unsigned head written by the older gateway, with the same payload and revision.
+  const legacySnapshot = { ...queued.snapshot, expiresAt: queued.snapshot.issuedAt + 86_400_000 };
+  assert.ok(legacySnapshot.expiresAt > deadline);
+  const db = new DatabaseSync(join(env.dir, 'authority', 'platform.sqlite'));
+  try {
+    db.prepare('UPDATE platform_control_policies SET body=? WHERE host_id=? AND revision=?')
+      .run(platformCanonicalJson(legacySnapshot), hostId, queued.desiredRevision);
+    db.prepare('UPDATE platform_control_outbox SET body=? WHERE operation_id=?')
+      .run(platformCanonicalJson({ ...queued, snapshot: legacySnapshot }), id);
+  } finally { db.close(); }
+  const applied = (await poll(first.cursor)).deliveries[0];
+  assert.equal(applied.operationId, id);
+  assert.deepEqual(applied.snapshot.payload, queued.snapshot);
+  assert.ok(verify(null, platformSigningBytes(applied.snapshot), env.signing.publicKey, Buffer.from(applied.snapshot.signature, 'base64url')));
+  assert.deepEqual((await poll(first.cursor)).deliveries[0], applied);
+  assert.equal((await ack(applied)).ack.status, 'applied');
+  assert.match(expectHtml(await call(`${board}/${id}`, { headers: admin.headers })), /关联操作已提交 · 已生效/);
+});
+
 test('shared fixtures sign exact online share metadata, freeze ACL assignments and expose partial account restriction', async t => {
   const bridge = identityKey();
   const secondBridge = identityKey();

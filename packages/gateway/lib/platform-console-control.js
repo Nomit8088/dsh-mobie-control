@@ -104,7 +104,7 @@ function select(name, label, options, selected) {
     </select></label></p>`;
 }
 const accessOptions = [['enabled', '已启用'], ['disabled', '已停用'], ['revoked', '已撤销']];
-const approvals = () => select('approval', '审核决定', [['yes', '批准'], ['no', '拒绝']]);
+const approvals = (current) => select('approval', '审核决定', [['yes', '批准'], ['no', '拒绝']].filter(([value]) => current !== (value === 'yes' ? 'approved' : 'rejected')));
 const accessStatus = (selected, options = accessOptions) => select('status', '访问状态', options, selected);
 const accountOptions = (accounts) => accounts.map(account => [account.accountId, accountLabel(account)]);
 export function reviewReceipt(view) {
@@ -117,10 +117,12 @@ export function reviewReceipt(view) {
     const label = op.type.endsWith('.approval.set') ? '审核操作已提交' : '关联操作已提交';
     return `<div id="review-receipt" class="notice" role="status">${label} · ${escape(status)} <a href="${operationPath(op.operationId)}">查看操作与审计</a></div>`;
 }
-function reviewForms(context, kind, id, revision, status) {
+function reviewForms(context, kind, id, revision, status, approval) {
     if (status === 'revoked')
         return '<p>该设备身份已撤销，审核和访问控制已关闭。</p>';
-    return operationForm(context.csrf, `${kind}.approval.set`, id, revision, approvals(), '保存审核决定')
+    const review = operationForm(context.csrf, `${kind}.approval.set`, id, revision, approvals(approval), '保存审核决定');
+    return '<p id="review-unchanged" class="notice fragment-notice" role="status">该审核决定已记录。</p>'
+        + (approval === 'pending' ? review : `<details><summary>更改审核决定 · ${stateLabel(approval)}</summary>${review}</details>`)
         + operationForm(context.csrf, `${kind}.status.set`, id, revision, accessStatus(status), '保存设备访问设置');
 }
 export function consolePhone(context, phone, peers, accounts, instances, report, review) {
@@ -140,7 +142,7 @@ export function consolePhone(context, phone, peers, accounts, instances, report,
     </div>
     ${changed ? '<p role="alert"><strong>此账号的同一设备 ID 已更换密钥指纹。</strong> 批准前请核实新身份。</p>' : ''}
     ${section('审核与启用', reviewReceipt(review) + rows([['最近审核', time(phone.reviewedAt)], ['审核人', phone.reviewedBy ? userLink(phone.reviewedBy, accounts) : '尚未审核']])
-        + `<div class="edit-grid">${reviewForms(context, 'registration', phone.registrationId, phone.revision, phone.status)}</div>`)}
+        + `<div class="edit-grid">${reviewForms(context, 'registration', phone.registrationId, phone.revision, phone.status, phone.approval)}</div>`)}
     ${section('连接与版本', rows([['最近 App 活动', time(phone.lastAppActivityAt)],
         ['Overlay 状态', phone.overlayStatus ? { pending: '等待节点入网', enrolled: '已入网', revoke_pending: '节点待踢', revoked: '节点已撤销' }[phone.overlayStatus] : '尚未入网'],
         ['Overlay 主机名', phone.overlayHostname ? code(phone.overlayHostname) : '—'], ['已上报 App 版本', versionNumber(report)], ['最近版本上报', time(report?.lastReportedAt ?? null)]]))}
@@ -249,7 +251,7 @@ export function consoleInstance(context, view, peers, accounts, phones, access, 
     ${duplicates.length ? section('同名电脑', '<p><strong>请核实实例 ID 和密钥指纹。</strong> 每台电脑拥有独立身份。</p>'
         + list(duplicates.map(peer => `${hostLink(peer)} · ${code(peer.host.hostKeyFingerprint)}`), '')) : ''}
     ${section('连接与策略', hostFacts(view, host.exclusiveOwnerAccountId ? userLink(host.exclusiveOwnerAccountId, accounts) : '无'))}
-    ${section('审核与启用', `${reviewReceipt(review)}<div class="edit-grid">${reviewForms(context, 'instance', host.hostId, host.desiredRevision, host.status)}</div>`)}
+    ${section('审核与启用', `${reviewReceipt(review)}<div class="edit-grid">${reviewForms(context, 'instance', host.hostId, host.desiredRevision, host.status, host.approval)}</div>`)}
     ${section('模式变更', hostMode(context, view, mode, accounts))}
     <section id="first-assignment"><h2>会话首次分配</h2>${inventoryForms(context, view, inventory, accounts.filter(account => eligible.has(account.accountId)))}</section>`);
 }

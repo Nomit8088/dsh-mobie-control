@@ -15,7 +15,11 @@ type RelationshipSelection = {
     review?: ConsoleOperation;
     resourceOperation?: ResourceOperation;
     saved?: boolean;
-    error?: string;
+    unchangedReview?: boolean;
+    error?: {
+        message: string;
+        node?: string;
+    };
 };
 export declare function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[], resources: ResourceView[], nas: ConsoleNas[], selection?: RelationshipSelection): string;
 export {};

@@ -63,7 +63,8 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 - 手机别名按登记保存。清空后显示设备编号末八位。保存产生 `registration.alias.set` 审计，审核与授权沿用原登记。
 - 电脑别名按实例保存。清空后显示 Bridge 最近上报的名称。同一台电脑上的多套 DSH 可分别命名。
 - 管理员与普通用户均可在个人中心 `/me` 查看用户名、账号 ID、角色、状态和创建时间，并修改自己的显示名称及密码。登录沿用原用户名。改名保留现有登录，改密后所有网页登录和 App 登录都需重新认证。通过「操作与审计」追踪变更。
-- 「可关联」托盘只列出针对当前接收账号或手机能提交的项目。拖到接收节点或直接点卡片，再核对权限并确认。成功后关联出现在画布中，等待 Bridge 的操作保留待确认状态。
+- 「可关联」托盘按当前接收账号或手机筛选。拖到接收节点或点卡片，再核对权限并确认。点实例节点可查看和停用成员、变更单台手机授权。等待 Bridge 回执时，侧栏显示同步记录及刷新入口。
+- 「设备审核」处理手机和实例的登记。管理员账号可直接处理审核，已经记录的相同决定不会再次推进设备修订。管理员使用实例业务仍需账号成员资格与手机授权。
 
 ## 管理实例与扩展接入
 
@@ -87,7 +88,9 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 - **首次固定所有者独享**。在 Bridge 配置同一平台 origin、平台 ID，并显式启用 `platformProviderEnabled` 和 `platformHistoryRoot`，加载与真实历史目录匹配的 `@dsh-mobile/bridge/platform-provider`。Bridge 核验已加载的持久层与启动代次，登记物理域和带 SPKI pin 的 Tailnet `/mobile/v3` 地址。Gateway 仅在实例尚无生效模式、待处理模式、策略或成员时接受首次认领，要求实例和目标账号有效并明确授权整个物理域的既有历史和未来桌面会话。先按原 ID 确认 Bridge ACK 与生效策略，再为该所有者配置成员和手机授权。运行时还要求有效的本机物理域认领、代次与新鲜签名 checkpoint。管理员身份只授予管理操作，业务访问依赖成员、手机及实例授权。[Bridge 装配](../../packages/dsh-mobile-bridge/src/bridge.ts) · [固定域控制](../../packages/gateway/src/platform-control.ts) · [Bridge 准入](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
 - **共享、模式转换与首次分配**。正向路径需要绑定 `hostId` 和宿主公钥的测试夹具及显式注入的同根协调适配器。普通 `platform-start` 无共享夹具开关。测试环境仅在共享实例批准、启用、策略与修订有效、库存报告在 60 秒内时允许管理员用最新 `unassigned` 项的 ACL 修订和实例期望修订提交 `session.owner.assign`。实例修订变化、策略过期、报告到期或服务重启后等候新报告。`unknown` 由 Bridge 按原业务操作 ID 核验，首次分配结果以 Bridge 本机 CAS 和原操作 ID 的 ACK 为准。会话访问仍受实例与会话 ACL 约束。[中心固定域测试](../../packages/gateway/test/platform-fixed-domain.test.mjs) · [中心 HTTP 测试](../../packages/gateway/test/platform-http.test.mjs) · [宿主协调入口](../../packages/dsh-mobile-bridge/src/platform-session-service.ts)
 
-管理台和支持在线状态的 App 共用 Bridge 签名联系记录，在线窗口为 60 秒。平台重启后等待 Bridge 重新联系，相应状态暂为未知。排查「Gateway 显示在线但手机连不上」时，分别核对 Bridge 的控制轮询和手机到 Bridge 的 Tailnet/WSS 链路。Bridge 观察到更高的待处理限制修订时会持久化准入围栏，再重试较早的 ACK。核对停用或注销时，用原 ID 查看中心控制结果，并检查 Bridge 已应用的限制修订和准入围栏。[Bridge 控制实现](../../packages/dsh-mobile-bridge/src/platform-control.ts)
+管理台和支持在线状态的 App 共用 Bridge 签名联系记录，在线窗口为 60 秒。平台重启后等待 Bridge 重新联系，相应状态暂为未知。排查「Gateway 显示在线但手机连不上」时，分别核对 Bridge 的控制轮询和手机到 Bridge 的 Tailnet/WSS 链路。Bridge 观察到更高的待处理限制修订时会持久化准入围栏，再重试较早的 ACK。核对停用或注销时，用原 ID 查看中心控制结果，并检查 Bridge 已应用的限制修订和准入围栏。
+
+实例策略结束时间受当前签名密钥和平台信任清单的有效期约束。升级后，旧版已经入队、仍有效且尚未签名或发出的策略，可以在首次投递时缩短有效期，并沿用原操作 ID 和修订。已签名、已发出的策略按原字节处理。App 租约的完整签发窗口及撤销保留期仍需由信任清单覆盖。续发信任清单前预留客户端更新时间，核对 Bridge 已接受新清单，再提交需要新期限的控制操作。[Bridge 控制实现](../../packages/dsh-mobile-bridge/src/platform-control.ts)
 
 ## 独立推送
 

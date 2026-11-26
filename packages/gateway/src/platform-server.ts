@@ -21,7 +21,7 @@ import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
 
 export function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning) {
-  const control = new PlatformControl(store, fixture);
+  const control = new PlatformControl(store, fixture, signing && (() => signing.hostPolicySigningDeadline()));
   const auth = new PlatformAuth(store, (loginId, accountId, now, parentOperationId) => {
     control.projectLoginRevocation(now, accountId, loginId, now, parentOperationId);
     if (!signing) return;

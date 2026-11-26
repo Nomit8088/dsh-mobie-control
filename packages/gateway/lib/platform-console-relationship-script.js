@@ -32,7 +32,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     return element;
   };
   const badge = (text, tone = '') => make('span', 'pill ' + tone, text);
-  const model = { account: nodes.get(data.selectedAccount), selected: nodes.get(location.hash.slice(1)), view: 'instances', receiver: null, pending: null, review: false };
+  const model = { account: nodes.get(data.selectedAccount), selected: nodes.get(data.selectedNode || location.hash.slice(1)), view: 'instances', receiver: null, pending: null, review: false };
   model.account ||= data.accounts[0];
   if (model.selected?.kind === 'phone' && model.selected.accountId !== model.account.id) model.selected = null;
   model.selected ||= model.account;
@@ -48,7 +48,17 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   const validZoom = value => Number.isFinite(value) && value >= .55 && value <= 1.5;
   if (validZoom(savedViewport?.zoom)) zoom = savedViewport.zoom;
   const activeAccess = entry => entry?.current === true;
-  const edgeState = entry => entry?.current ? '当前有效' : entry?.desired === 'enabled' && entry.applied !== 'enabled' ? '待 Bridge 确认' : '受限';
+  const accessState = (entry, host) => {
+    if (!entry) return '未授权';
+    if (entry.current) return '已生效';
+    if (entry.desired !== 'enabled') return label(entry.desired);
+    if (!host.settled) return '待 Bridge 同步';
+    if (host.policy === 'expired') return '实例策略已过期';
+    if (entry.applied !== 'enabled') return '未生效';
+    return '当前不可用';
+  };
+  const accessTone = entry => entry?.current ? 'access' : entry?.desired === 'enabled' ? 'pending' : 'blocked';
+  const syncState = { synced: '已同步', pending: '待 Bridge 同步', unverified: '待 Bridge 回执', diverged: '修订未一致', unconfirmed: '待配置访问模式' };
   const nasPathState = (path, host) => {
     if (!host || host.approval !== 'approved' || host.status !== 'enabled') return '实例未启用';
     if (path.state !== 'ready') return label(path.state);
@@ -96,17 +106,23 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     if (source.kind !== 'host' || !source.settled || !source.mode || source.approval !== 'approved' || source.status !== 'enabled'
       || (source.mode === 'exclusive' && source.owner !== model.account.id)) return null;
     const membership = member(source, model.account);
-    const fields = { target: source.id, expectedRevision: source.revision, status: 'enabled' };
-    if (receiver.kind === 'account' && membership?.desired !== 'enabled') {
-      return { source, receiver, action: data.control, fields: { ...fields, type: 'instance.member.set', accountId: receiver.id },
-        title: '启用实例成员', impact: '账号获得实例成员资格。每台手机仍需单独授权。' };
-    }
+    const entry = receiver.kind === 'account' ? membership : phoneGrant(source, receiver);
+    if (entry?.desired === 'enabled' && entry.applied === 'enabled') return null;
+    if (receiver.kind === 'account') return instancePermission(source, receiver, true);
     if (receiver.kind === 'phone' && receiver.accountId === model.account.id && receiver.approval === 'approved' && receiver.status === 'enabled'
-      && activeAccess(membership) && phoneGrant(source, receiver)?.desired !== 'enabled') {
-      return { source, receiver, action: data.control, fields: { ...fields, type: 'instance.phone-grant.set', registrationId: receiver.id },
-        title: '授权此手机', impact: '只授权选中的手机访问此实例。' };
-    }
+      && activeAccess(membership)) return instancePermission(source, receiver, true);
     return null;
+  }
+
+  function instancePermission(host, receiver, enabled) {
+    const isPhone = receiver.kind === 'phone';
+    const type = isPhone ? 'instance.phone-grant.set' : 'instance.member.set';
+    const subject = isPhone ? { registrationId: receiver.id } : { accountId: receiver.id };
+    const fields = { type, target: host.id, expectedRevision: host.revision, status: enabled ? 'enabled' : 'disabled', ...subject };
+    const title = isPhone ? (enabled ? '授权此手机' : '停用手机授权') : (enabled ? '启用实例成员' : '停用实例成员');
+    const impact = isPhone ? '只变更这台手机访问所选实例的权限。'
+      : enabled ? '账号获得实例成员资格。每台手机仍需单独授权。' : '该账号及其手机将无法继续访问此实例。';
+    return { source: host, receiver, action: data.control, fields, title, impact };
   }
 
   function focus(node) {
@@ -126,7 +142,8 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   function confirm(next) {
     if (!next) return;
     model.pending = next;
-    model.selected = next.fields.type === 'nas.path.set' ? next.source : next.receiver;
+    model.selected = next.source;
+    model.view = next.source.kind === 'host' ? 'instances' : 'resources';
     model.review = false;
     render();
     get('confirm')?.focus();
@@ -148,17 +165,14 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     canvas.style.width = view.clientWidth + 'px';
     canvas.style.height = view.clientHeight + 'px';
     ctx.scale(ratio, ratio);
-    ctx.font = '600 11px system-ui';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const colors = { identity: '#3866ae', owner: '#724aa4', access: '#217565', pending: '#906015', blocked: '#a14e51' };
+    const colors = { identity: '#8799af', owner: '#6d56c0', access: '#158470', pending: '#b17925', blocked: '#8a95a7' };
     for (const edge of connections) {
       const from = marker.get(edge.from)?.getBoundingClientRect();
       const to = marker.get(edge.to)?.getBoundingClientRect();
       if (!from || !to) continue;
       const x1 = from.right - viewport.left, x2 = to.left - viewport.left;
-      const y1 = from.top - viewport.top + from.height / 2 + edge.offset;
-      const y2 = to.top - viewport.top + to.height / 2 + edge.offset;
+      const y1 = from.top - viewport.top + from.height / 2 + edge.offset * zoom;
+      const y2 = to.top - viewport.top + to.height / 2 + edge.offset * zoom;
       const middle = (x1 + x2) / 2;
       const color = colors[edge.tone];
       ctx.strokeStyle = color;
@@ -169,12 +183,10 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       const loopY = edge.loop === undefined ? null : center.bottom - viewport.top - 15 - edge.loop * 19;
       if (loopY === null) ctx.bezierCurveTo(middle, y1, middle, y2, x2, y2);
       else {
-        const step = 8 + edge.loop % 3 * 5;
-        ctx.lineTo(x1 + step, y1);
-        ctx.lineTo(x1 + step, loopY);
-        ctx.lineTo(x2 - step, loopY);
-        ctx.lineTo(x2 - step, y2);
-        ctx.lineTo(x2, y2);
+        const step = (18 + edge.loop * 6) * zoom;
+        ctx.bezierCurveTo(x1 + step, y1, x1 + step, loopY, x1 + step + 10, loopY);
+        ctx.lineTo(x2 - step - 10, loopY);
+        ctx.bezierCurveTo(x2 - step, loopY, x2 - step, y2, x2, y2);
       }
       ctx.stroke();
       ctx.fillStyle = color;
@@ -183,12 +195,6 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
         ctx.arc(x, y, 2.6, 0, 2 * Math.PI);
         ctx.fill();
       }
-      const word = ctx.measureText(edge.label).width;
-      const y = loopY ?? ((y1 + y2) / 2 - 10);
-      ctx.fillStyle = '#f8fbfc';
-      ctx.fillRect(middle - word / 2 - 3, y - 6, word + 6, 13);
-      ctx.fillStyle = color;
-      ctx.fillText(edge.label, middle, y);
     }
   }
 
@@ -200,23 +206,40 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     marker = new Map();
     connections = [];
     let loops = 0;
-    const edge = (from, to, label, tone, offset = 0, loop) => connections.push({ from: from.id, to: to.id, label, tone, offset, loop });
+    const edge = (from, to, tone, offset = 0, loop) => connections.push({ from: from.id, to: to.id, tone, offset, loop });
     const card = node => {
       const element = button('', () => focus(node), 'relationship-node');
       element.dataset.node = node.id;
       element.dataset.kind = node.kind;
       element.setAttribute('aria-pressed', String(node.id === model.selected.id));
-      element.append(make('small', 'relationship-kind', label(node.kind)), make('strong', '', node.name));
-      if (node.kind === 'account') element.append(make('small', '', '@' + node.username + ' · ' + label(node.status)));
-      if (node.kind === 'phone') element.append(make('small', '', label(node.approval) + ' · ' + label(node.status)));
-      if (node.kind === 'host') element.append(make('small', '', label(node.mode) + ' · ' + label(node.contact)));
-      if (node.kind === 'resource') element.append(make('small', '', node.type + ' · ' + label(node.status)));
+      const identity = make('span', 'relationship-node-identity');
+      identity.append(make('span', 'relationship-symbol', ({ account: '@', phone: '▯', host: '▤', resource: '▱', nas: '▱' })[node.kind]));
+      identity.firstChild.setAttribute('aria-hidden', 'true');
+      const title = make('span', 'relationship-node-title');
+      title.append(make('strong', '', node.name));
+      const subtitle = node.kind === 'account' ? '@' + node.username + ' · ' + (node.role === 'admin' ? '管理员' : '普通用户')
+        : node.kind === 'phone' ? label(node.approval) + ' · ' + label(node.status)
+        : node.kind === 'host' ? label(node.mode) + ' · ' + label(node.contact)
+        : node.kind === 'nas' ? '共享目录' : node.type + ' · ' + label(node.status);
+      title.append(make('small', '', subtitle));
+      identity.append(title);
+      element.append(identity);
+      if (node.kind === 'host' && model.view === 'instances') {
+        const tags = make('span', 'relationship-node-tags');
+        const membership = member(node, account);
+        if (node.owner === account.id) tags.append(badge('固定所有者', 'relation-owner'));
+        if (membership) tags.append(badge('成员 · ' + accessState(membership, node), 'relation-' + accessTone(membership)));
+        const phone = model.selected.kind === 'phone' ? model.selected : null;
+        const grant = phone && phoneGrant(node, phone);
+        if (grant) tags.append(badge('手机 · ' + accessState(grant, node), 'relation-' + accessTone(grant)));
+        if (tags.childElementCount) element.append(tags);
+      }
       marker.set(node.id, element);
       return element;
     };
     const column = (title, items, empty) => {
       const element = make('div', 'relationship-column');
-      element.append(make('h2', '', title + ' · ' + items.length));
+      element.append(make('h2', '', title));
       const stack = make('div', 'relationship-stack');
       stack.append(...(items.length ? items.map(card) : [make('p', 'relationship-empty', empty)]));
       element.append(stack);
@@ -233,18 +256,18 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       for (const resource of resources) {
         if (resource.kind === 'nas') {
           const granted = resource.accounts.includes(account.id);
-          edge(account, resource, granted ? '账号有权限' : '账号未授权', granted ? 'owner' : 'blocked');
+          edge(account, resource, granted ? 'owner' : 'blocked');
           for (const path of resource.paths) {
             const host = nodes.get(path.hostId);
             if (!host) continue;
             const ready = nasPathState(path, host) === '可读取';
-            edge(resource, host, ready ? '实例可读取' : '实例待就绪', ready ? 'access' : 'pending');
+            edge(resource, host, ready ? 'access' : 'pending');
           }
         } else {
           const grant = resource.grants.find(item => item.accountId === account.id);
-          edge(account, resource, grant?.applied ? '账号有权限' : grant?.pendingOperationId ? '授权待确认' : '账号未授权', grant?.applied ? 'owner' : grant?.pendingOperationId ? 'pending' : 'blocked');
+          edge(account, resource, grant?.applied ? 'owner' : grant?.pendingOperationId ? 'pending' : 'blocked');
           const host = nodes.get(resource.hostId);
-          if (host) edge(resource, host, '实例上报', 'identity');
+          if (host) edge(resource, host, 'identity');
         }
       }
     } else {
@@ -253,27 +276,35 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       column('手机登记', phoneNodes, '暂无手机登记');
       column('账号', [account], '');
       column('DSH 实例', hosts, '暂无实例关系');
-      for (const phone of phoneNodes) edge(phone, account, '登记账号', 'identity');
+      for (const phone of phoneNodes) edge(phone, account, 'identity');
       for (const host of hosts) {
         const membership = member(host, account);
-        if (host.owner === account.id) edge(account, host, '固定所有者', 'owner', membership ? -14 : 0);
-        if (membership) edge(account, host, membership.current ? '实例成员' : membership.applied === null ? '成员待确认' : '成员受限',
-          membership.current ? 'access' : membership.applied === null ? 'pending' : 'blocked', host.owner === account.id ? 14 : 0);
-        for (const phone of phoneNodes) {
-          const grant = phoneGrant(host, phone);
-          if (grant) edge(phone, host, '手机授权 · ' + edgeState(grant), grant.current ? 'access' : grant.applied === null ? 'pending' : 'blocked', 11, loops++);
+        const owns = host.owner === account.id;
+        if (owns) edge(account, host, 'owner', membership ? -6 : 0);
+        if (membership) edge(account, host, accessTone(membership), owns ? 6 : 0);
+        if (model.selected.kind === 'phone') {
+          const grant = phoneGrant(host, model.selected);
+          if (grant) edge(model.selected, host, accessTone(grant), 21, loops++);
         }
       }
     }
-    graph.style.paddingBottom = (30 + loops * 19) + 'px';
+    graph.style.paddingBottom = (24 + loops * 16) + 'px';
     graph.style.zoom = String(zoom);
     get('zoom').value = Math.round(zoom * 100) + '%';
-    get('legend').textContent = model.view === 'resources' ? '账号授权 · 实例读取 · 虚线表示待处理或条件未满足' : '登记账号 · 固定所有者 · 实例成员 · 手机授权';
+    const legend = model.view === 'resources' ? [['owner', '账号授权'], ['access', '实例读取'], ['identity', '实例上报']]
+      : [['identity', '手机登记'], ['owner', '固定所有者'], ['access', model.selected.kind === 'phone' ? '成员与手机授权' : '实例成员']];
+    get('legend').replaceChildren(...[...legend, ['pending', '待同步或不可用']].map(([tone, text]) => make('span', 'legend-' + tone, text)));
     requestAnimationFrame(draw);
   }
 
   function renderTrays() {
     const receiver = get('receiver');
+    const instances = model.view === 'instances';
+    receiver.closest('label').hidden = !instances;
+    get('host-shelf').hidden = !instances;
+    get('nas-shelf').hidden = instances;
+    get('resource-shelf').hidden = instances;
+    get('create').hidden = instances;
     const active = document.activeElement === receiver;
     receiver.replaceChildren(...[model.account, ...matchingPhones()].map(node => {
       const option = make('option', '', node.name + ' · ' + label(node.kind));
@@ -308,9 +339,11 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       }
       if (!container.childElementCount) container.append(make('small', '', empty));
     };
-    tray('host-tray', data.hosts, model.receiver, '暂无可关联实例');
-    tray('nas-tray', data.nas, model.account, '暂无待授权 NAS');
-    tray('resource-tray', data.resources, model.account, '暂无待授权资源');
+    if (instances) tray('host-tray', data.hosts, model.receiver, '暂无可关联实例。点击画布中的实例可查看和变更现有权限。');
+    else {
+      tray('nas-tray', data.nas, model.account, '暂无待授权 NAS');
+      tray('resource-tray', data.resources, model.account, '暂无待授权资源');
+    }
   }
 
   function facts(values) {
@@ -324,7 +357,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     const node = model.selected;
     details.replaceChildren();
     if (model.review) {
-      details.append(make('h2', '', '待审核登记'));
+      details.append(make('h2', '', '设备审核'), make('p', 'muted', '管理员账号无需审核。此处处理手机和实例的设备登记。'));
       for (const item of pendingReviews()) {
         details.append(button(label(item.kind) + ' · ' + item.name, () => {
           if (item.kind === 'phone') model.account = nodes.get(item.accountId);
@@ -349,36 +382,70 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       block.append(form);
       details.append(block);
     }
-    if (node.href) details.append(link('打开完整详情', node.href));
     if (node.kind === 'account') {
-      details.append(facts([['用户名', '@' + node.username], ['状态', label(node.status)]]));
-      for (const host of data.hosts) {
-        const row = member(host, node);
-        if (row) details.append(button(host.name + ' · 实例成员 · ' + edgeState(row), () => focus(host), 'relationship-item'));
-      }
+      details.append(facts([['账号角色', node.role === 'admin' ? '管理员' : '普通用户'], ['状态', label(node.status)]]));
+      const hosts = data.hosts.filter(host => member(host, node));
+      if (hosts.length) details.append(make('h3', '', '实例成员'));
+      for (const host of hosts) renderRelationLink(details, host, member(host, node));
     } else if (node.kind === 'phone') {
-      details.append(facts([['登记账号', nodes.get(node.accountId)?.name || node.accountId], ['审核状态', label(node.approval)],
-        ['访问状态', label(node.status)], ['Overlay', label(node.overlay)]]));
-      for (const host of data.hosts) {
-        const grant = phoneGrant(host, node);
-        if (grant) details.append(button(host.name + ' · 手机授权 · ' + edgeState(grant), () => focus(host), 'relationship-item'));
-      }
-    } else if (node.kind === 'host') {
-      details.append(facts([['模式', label(node.mode)], ['审核状态', label(node.approval)], ['访问状态', label(node.status)], ['连接', label(node.contact)]]));
-      for (const phone of matchingPhones()) {
-        const grant = phoneGrant(node, phone);
-        if (grant) details.append(button(phone.name + ' · 手机授权 · ' + edgeState(grant), () => focus(phone), 'relationship-item'));
-      }
-    } else if (node.kind === 'nas') renderNas(node, details);
+      details.append(facts([['登记账号', nodes.get(node.accountId)?.name || node.accountId], ['设备审核', label(node.approval)],
+        ['访问状态', label(node.status)], ['入网状态', node.overlay ? label(node.overlay) : '尚未入网']]));
+      const hosts = data.hosts.filter(host => phoneGrant(host, node) || plan(host, node));
+      if (hosts.length) details.append(make('h3', '', '实例授权'));
+      for (const host of hosts) renderRelationLink(details, host, phoneGrant(host, node));
+    } else if (node.kind === 'host') renderHostAccess(node, details);
+    else if (node.kind === 'nas') renderNas(node, details);
     else if (node.kind === 'resource') {
       details.append(facts([['类型', node.type], ['上报实例', nodes.get(node.hostId)?.name || node.hostId], ['连接', label(node.status)]]));
     }
     if ((node.kind === 'phone' || node.kind === 'host') && node.status !== 'revoked') renderReview(node, details);
+    if (node.href) {
+      const more = link('打开完整详情', node.href);
+      more.className = 'relationship-more';
+      details.append(more);
+    }
+  }
+
+  function renderRelationLink(details, host, entry) {
+    const item = button('', () => focus(host), 'relationship-item relationship-access-link');
+    item.append(make('span', '', host.name), badge(accessState(entry, host), 'relation-' + accessTone(entry)));
+    details.append(item);
+  }
+
+  function renderHostAccess(host, details) {
+    details.append(facts([['连接', label(host.contact)], ['策略同步', syncState[host.sync]], ['设备审核', label(host.approval)], ['访问状态', label(host.status)]]));
+    if (!host.settled) {
+      const sync = make('p', 'relationship-sync');
+      sync.append('恢复或新增授权需等 Bridge 回执。', link('查看同步记录', host.href + '/operations'), ' · ',
+        link('刷新状态', '/console/relationships/' + model.account.id + '#' + host.id));
+      details.append(sync);
+    }
+    const access = (receiver, entry) => {
+      const row = make('div', 'relationship-access-row');
+      const headline = make('div', 'relationship-access-link');
+      headline.append(make('strong', '', receiver.name), badge(accessState(entry, host), 'relation-' + accessTone(entry)));
+      row.append(headline);
+      const change = plan(host, receiver);
+      const stop = entry?.desired === 'enabled' ? instancePermission(host, receiver, false) : null;
+      const actions = make('div', 'relationship-form');
+      for (const action of [change, stop]) if (action) actions.append(button(action.title, () => confirm(action), stop === action ? 'button-quiet' : ''));
+      if (actions.childElementCount) row.append(actions);
+      details.append(row);
+    };
+    const membership = member(host, model.account);
+    details.append(make('h3', '', '实例成员'));
+    access(model.account, membership);
+    const phones = matchingPhones();
+    details.append(make('h3', '', '手机授权'));
+    if (!phones.length) details.append(make('p', 'muted', '该账号暂无手机登记。'));
+    else if (!activeAccess(membership)) details.append(make('p', 'muted', '新增手机授权需要已生效的实例成员资格。'));
+    for (const phone of phones) access(phone, phoneGrant(host, phone));
   }
 
   function renderReview(node, details) {
-    const wrapper = make('div', 'relationship-review-box');
-    wrapper.append(make('h3', '', '登记审核'));
+    const isPending = node.approval === 'pending';
+    const wrapper = make(isPending ? 'div' : 'details', 'relationship-review-box');
+    wrapper.append(make(isPending ? 'h3' : 'summary', '', isPending ? '处理设备登记' : '更改设备审核决定'));
     const type = node.kind === 'phone' ? 'registration.approval.set' : 'instance.approval.set';
     const form = submitForm(data.control, { type, target: node.id, expectedRevision: node.revision, operationId: controlId() }, '保存审核决定');
     const heading = make('label', '', '审核决定');
@@ -386,6 +453,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     selector.name = 'approval';
     selector.required = true;
     for (const [value, text] of [['', '选择审核决定'], ['yes', '批准'], ['no', '拒绝']]) {
+      if ((value === 'yes' && node.approval === 'approved') || (value === 'no' && node.approval === 'rejected')) continue;
       const option = make('option', '', text);
       option.value = value;
       selector.append(option);
@@ -450,7 +518,10 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     get('account').value = model.account.id;
     const create = get('create').querySelector('[name=workspaceAccount]');
     if (create) create.value = model.account.id;
-    get('review-count').textContent = String(pendingReviews().length);
+    const count = pendingReviews().length;
+    get('review-count').hidden = count === 0;
+    get('review-count').textContent = String(count);
+    get('review').setAttribute('aria-pressed', String(model.review));
     get('instances').setAttribute('aria-pressed', String(model.view === 'instances'));
     get('resources').setAttribute('aria-pressed', String(model.view === 'resources'));
     renderGraph();
@@ -497,7 +568,12 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     model.view = view;
     focus(model.account);
   });
-  get('review').addEventListener('click', () => { model.pending = null; model.review = !model.review; renderInspector(); });
+  get('review').addEventListener('click', () => {
+    model.pending = null;
+    model.review = !model.review;
+    render();
+    if (model.review && matchMedia('(max-width: 1060px)').matches) get('inspector').scrollIntoView({ block: 'start' });
+  });
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && model.pending) { model.pending = null; render(); }
   });
@@ -511,15 +587,17 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   }
   get('zoom-out').addEventListener('click', () => changeZoom(zoom / 1.15));
   get('zoom-in').addEventListener('click', () => changeZoom(zoom * 1.15));
-  get('fit').addEventListener('click', () => {
+  function fitCanvas() {
     const width = get('grid').getBoundingClientRect().width / zoom;
     changeZoom(Math.min(1, canvasView.clientWidth / width));
     canvasView.scrollTo(0, 0);
-  });
+  }
+  get('fit').addEventListener('click', fitCanvas);
   document.getElementById('relationship').addEventListener('submit', () => {
     try { sessionStorage.setItem('cetus-relationship-viewport:' + model.account.id,
       JSON.stringify({ zoom, top: canvasView.scrollTop, left: canvasView.scrollLeft })); } catch { /* optional viewport state */ }
   });
   render();
   if (Number.isFinite(savedViewport?.left) && Number.isFinite(savedViewport?.top)) canvasView.scrollTo(savedViewport.left, savedViewport.top);
+  else if (canvasView.scrollWidth > canvasView.clientWidth) fitCanvas();
 })();`;

@@ -22,6 +22,7 @@ export declare class PlatformSigning {
         keyset: PlatformSigned<'keyset'>;
     };
     time(request: PlatformTimeRequest): PlatformSigned;
+    hostPolicySigningDeadline(): number;
     cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null;
     issue<T extends Exclude<PlatformPurpose, 'keyset' | 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>, audience: PlatformAudience, stableId?: string): PlatformSigned;
 }

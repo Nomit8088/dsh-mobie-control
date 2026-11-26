@@ -1,11 +1,15 @@
 import { type BusinessEndpoint } from './platform-fixed-domain.ts';
 import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode, type PlatformComputerDirectory, type PlatformInstance, type PlatformSessionInventoryReport, type PlatformStatus } from '@dsh-mobile/protocol';
+import { PlatformHttpError } from './platform-common.ts';
 import { type PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import type { PlatformStore } from './platform-store.ts';
 export { CONTROL_SCHEMA } from './platform-control-schema.ts';
 type ControlStore = Pick<PlatformStore, 'db' | 'transaction' | 'audit' | 'origin' | 'issuer'>;
 type Intent<T> = T extends ControlOperation ? Pick<T, 'operationId' | 'type' | 'expectedRevision' | 'payload'> : never;
 export type ControlIntent = Intent<ControlOperation>;
+export declare class ControlSyncPendingError extends PlatformHttpError {
+    constructor();
+}
 export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey' | 'displayName' | 'description' | 'osVersion' | 'dshVersion' | 'bridgeVersion'> & {
     fixedOwnerDomainId?: string;
     endpoint?: BusinessEndpoint;
@@ -130,11 +134,12 @@ export declare class PlatformControl {
     private readonly store;
     private readonly domains;
     private readonly fixture;
+    private readonly policySigningDeadline;
     private readonly sessionInventories;
     private readonly hostContacts;
     /** Record only authenticated Bridge contact, after the proof transaction commits. */
     noteHostContact(hostId: string, now: number): void;
-    constructor(store: ControlStore, fixture?: PlatformControlTestCapability);
+    constructor(store: ControlStore, fixture?: PlatformControlTestCapability, policySigningDeadline?: () => number);
     private get;
     private all;
     private run;
@@ -180,6 +185,8 @@ export declare class PlatformControl {
     private consoleDeliveries;
     operation(actorAccountId: string, operationId: string): ControlOperation | null;
     private newOperation;
+    /** Treat a fresh browser operation ID for an unchanged review as a read, not an epoch change. */
+    unchangedReview(intent: ControlIntent): boolean;
     /** Submit host or registration changes. Account mutations are handled by PlatformAuth. */
     submit(actorAccountId: string, input: ControlIntent): ControlOperation;
     claimFixedOwner(actor: string, input: {
@@ -258,6 +265,7 @@ export declare class PlatformControl {
     /** Live revocations for one login, for signing within the account transaction. */
     loginRevocations(loginSessionId: string): LoginRevocation[];
     private delivery;
+    private boundUnsentPolicy;
     private materializeDelivery;
     private cleanupRevocations;
     /** One unconsumed head and one durable result for the supplied IDs, regardless of the requested limit. */

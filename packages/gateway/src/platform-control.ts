@@ -12,7 +12,7 @@ import {
   type PlatformComputerDirectory, type PlatformInstance, type PlatformInstancePresence, type PlatformRole,
   type PlatformSessionInventoryReport, type PlatformStatus, type PlatformSubject,
 } from '@dsh-mobile/protocol';
-import { LeasePermissionError, platformId, requirePlatform, sha256 } from './platform-common.ts';
+import { LeasePermissionError, PlatformHttpError, platformId, requirePlatform, sha256 } from './platform-common.ts';
 import { isVerifiedControlFixture, type PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import type { PlatformStore } from './platform-store.ts';
 
@@ -22,6 +22,10 @@ type ControlStore = Pick<PlatformStore, 'db' | 'transaction' | 'audit' | 'origin
 
 type Intent<T> = T extends ControlOperation ? Pick<T, 'operationId' | 'type' | 'expectedRevision' | 'payload'> : never;
 export type ControlIntent = Intent<ControlOperation>;
+
+export class ControlSyncPendingError extends PlatformHttpError {
+  constructor() { super('revision/conflict'); }
+}
 export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey' | 'displayName' | 'description' | 'osVersion' | 'dshVersion' | 'bridgeVersion'> & {fixedOwnerDomainId?: string; endpoint?: BusinessEndpoint};
 export type PhoneRegistrationInput = Pick<PhoneRegistration, 'deviceId' | 'publicKey'>;
 export type LeaseEligibilityInput = Pick<BusinessLease, 'hostId' | 'registrationId' | 'accountId' | 'loginSessionId'>;
@@ -145,6 +149,7 @@ export class PlatformControl {
   private readonly store: ControlStore;
   private readonly domains: FixedDomains;
   private readonly fixture: PlatformControlTestCapability | undefined;
+  private readonly policySigningDeadline: () => number;
   private readonly sessionInventories = new Map<string, SessionInventory>();
   private readonly hostContacts = new Map<string, number>();
 
@@ -153,10 +158,11 @@ export class PlatformControl {
     this.hostContacts.set(hostId, Math.max(now, this.hostContacts.get(hostId) ?? now));
   }
 
-  constructor(store: ControlStore, fixture?: PlatformControlTestCapability) {
+  constructor(store: ControlStore, fixture?: PlatformControlTestCapability, policySigningDeadline = () => Infinity) {
     this.store = store;
     this.domains = new FixedDomains(store.db);
     this.fixture = fixture;
+    this.policySigningDeadline = policySigningDeadline;
   }
 
   private get<T>(sql: string, ...parameters: SQLInputValue[]): T | undefined {
@@ -539,6 +545,17 @@ export class PlatformControl {
     return { ...operation, payloadHash };
   }
 
+  /** Treat a fresh browser operation ID for an unchanged review as a read, not an epoch change. */
+  unchangedReview(intent: ControlIntent): boolean {
+    if (intent.type !== 'instance.approval.set' && intent.type !== 'registration.approval.set') return false;
+    if (this.storedOperation(intent.operationId)) return false;
+    const approval = intent.payload.approved ? 'approved' : 'rejected';
+    if (intent.type === 'instance.approval.set') return this.host(intent.payload.hostId).approval === approval;
+    const row = this.phoneRow(intent.payload.registrationId);
+    requirePlatform(row, 'resource/not-found');
+    return this.readPhone(row).approval === approval;
+  }
+
   /** Submit host or registration changes. Account mutations are handled by PlatformAuth. */
   submit(actorAccountId: string, input: ControlIntent): ControlOperation {
     return this.store.transaction(now => {
@@ -847,7 +864,7 @@ export class PlatformControl {
 
   private requireSettled(host: PlatformInstance): void {
     requirePlatform(host.pendingModeOperationId === null, 'instance/mode-blocked');
-    requirePlatform(!this.hasPendingDelivery(host.hostId), 'revision/conflict');
+    if (this.hasPendingDelivery(host.hostId)) throw new ControlSyncPendingError();
   }
 
   private validateMode(host: PlatformInstance, operation: Extract<ControlOperation, { type: 'instance.mode.set' }>): void {
@@ -1003,13 +1020,15 @@ export class PlatformControl {
       return revocation;
     });
     const claim = this.domains.claim(host.hostId);
+    const expiresAt = Math.min(now + PLATFORM_MAX_LIFETIME_MS, this.policySigningDeadline());
+    requirePlatform(expiresAt > now, 'authority/unavailable');
     const policy = parseHostPolicySnapshot({ schemaVersion: 1, hostId: host.hostId, policyRevision: revision,
       ...(claim ? {fixedOwnerDomainId: claim.domain_id} : {}),
       mode: host.mode, exclusiveOwnerAccountId: host.exclusiveOwnerAccountId,
       hostEpoch: host.hostEpoch,
       hostStatus: old && host.status === 'enabled' && !allowance.hostStatus ? old.hostStatus : host.status,
       hostApproval: old && host.approval === 'approved' && !allowance.hostApproval ? old.hostApproval : host.approval,
-      issuedAt: now, expiresAt: now + PLATFORM_MAX_LIFETIME_MS, members, phoneGrants, subjectEpochs, revokedLoginSessions });
+      issuedAt: now, expiresAt, members, phoneGrants, subjectEpochs, revokedLoginSessions });
     if (!policy) return null;
     try {
       // Leave room for the signing context and delivery envelope within the canonical limit.
@@ -1124,8 +1143,32 @@ export class PlatformControl {
     return JSON.parse(row.body) as ControlDelivery;
   }
 
-  private materializeDelivery(host: PlatformInstance, row: DeliveryRow, now: number): ControlDelivery {
-    const delivery = this.delivery(row);
+  private boundUnsentPolicy(host: PlatformInstance, hostRow: HostRow, row: DeliveryRow, delivery: ControlDelivery, now: number): ControlDelivery {
+    const policy = delivery.snapshot;
+    if (!policy || policy.expiresAt <= now || row.ack !== null || row.projection !== null || row.cursor <= hostRow.delivered_cursor
+      || policy.policyRevision <= host.appliedRevision) return delivery;
+    const expiresAt = this.policySigningDeadline();
+    if (expiresAt >= policy.expiresAt) return delivery;
+    if (this.get(`SELECT 1 FROM platform_signed_delivery WHERE purpose='host-policy' AND object_id=?`, `${host.hostId}:${policy.policyRevision}`)) return delivery;
+    requirePlatform(expiresAt > now && policy.hostId === host.hostId && policy.policyRevision === delivery.desiredRevision
+      && row.cursor === delivery.cursor, 'authority/unavailable');
+
+    // Older gateways queued full-duration policies even when the active keyset could not sign them.
+    // Reduce only the lifetime of a policy that has never been signed or offered.
+    const bounded = parseHostPolicySnapshot({ ...policy, expiresAt });
+    requirePlatform(bounded, 'authority/unavailable');
+    const change = this.store.db.prepare('UPDATE platform_control_policies SET body=? WHERE host_id=? AND revision=? AND body=?')
+      .run(platformCanonicalJson(bounded), host.hostId, policy.policyRevision, platformCanonicalJson(policy));
+    requirePlatform(change.changes === 1, 'authority/unavailable');
+    const prepared = { ...delivery, snapshot: bounded };
+    const outboxChange = this.store.db.prepare('UPDATE platform_control_outbox SET body=? WHERE host_id=? AND cursor=? AND body=? AND ack IS NULL')
+      .run(platformCanonicalJson(prepared), host.hostId, row.cursor, row.body);
+    requirePlatform(outboxChange.changes === 1, 'authority/unavailable');
+    return prepared;
+  }
+
+  private materializeDelivery(host: PlatformInstance, hostRow: HostRow, row: DeliveryRow, now: number): ControlDelivery {
+    const delivery = this.boundUnsentPolicy(host, hostRow, row, this.delivery(row), now);
     if (delivery.kind === 'operation' && delivery.operation.type === 'instance.mode.set'
       && delivery.snapshot === null && delivery.baseAppliedRevision === host.appliedRevision) {
       // A mode result is only accepted by the host after it durably holds the exact target
@@ -1183,7 +1226,7 @@ export class PlatformControl {
       }
       const next = this.get<DeliveryRow>(`SELECT cursor,body,ack,restrictive,projection FROM platform_control_outbox
         WHERE host_id=? AND cursor>? ORDER BY cursor LIMIT 1`, hostId, row.consumed_cursor);
-      const deliveries = next ? [this.materializeDelivery(host, next, now)] : [];
+      const deliveries = next ? [this.materializeDelivery(host, row, next, now)] : [];
       const restriction = this.get<{ revision: number | null }>(`SELECT MAX(revision) AS revision
         FROM platform_control_outbox WHERE host_id=? AND restrictive=1 AND (ack IS NULL OR
           (revision>? AND json_extract(ack,'$.status')<>'applied'))`, hostId, host.appliedRevision);

@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 重做账号关系画布与实例权限侧栏，明确设备审核、成员资格、手机授权和 Bridge 同步状态。重复提交相同审核决定不会再推进修订。 [管理设备与账号](../../docs/gateway/operations.md#管理设备与账号)
+- 按签名密钥和信任清单期限生成实例策略。旧版已排队、仍有效且从未签名或发出的策略按原操作和修订重新界定期限，恢复 Bridge 投递。 [实例业务启用条件](../../docs/gateway/operations.md#实例业务启用条件)
+
 - 新增账号关系画布、按接收方筛选的拖拽托盘和就地审核回执。个人中心和 App API 支持本人改名及改密。 [管理指南](../../docs/gateway/operations.md#管理设备与账号)
 - SQLite schema 10 为 NAS 共享目录记录独立账号授权及多实例读取路径。托管 Bridge 按当前实例、设备租约和新鲜读取上报核对每次访问。 [NAS 共享目录](../../docs/gateway/operations.md#nas-共享目录)
 
