@@ -75,6 +75,24 @@ docker compose --env-file /etc/cetus/platform.env -f deploy/docker-compose.yml u
 
 Build Tools 37.0.0 生成的 APK 可以用上述 36.0.0 验签器校验。37.0.0 的验签器为 v2 签名输出 `V2 Signer:`，当前 Gateway 查找 `Signer #1 certificate SHA-256 digest:`，因此使用 37.0.0 的 JAR 校验这类 APK 时会返回 `release/apk-verifier-unavailable`。更换验签器后，按[管理台发布流程](../docs/gateway/operations.md#管理台发布与撤回)校验 App 草稿。已有 live 版本时，从生产 origin 检查匿名更新清单和实际 APK 下载。
 
+### 线上 Gateway 运维入口
+
+在已配置服务器公钥登录的工作站运行 `ssh tx_server`。线上项目 `dsh-platform` 由 `/opt/dsh-platform/docker-compose.yml` 管理，服务名为 `gateway`，Caddy 由宿主机单独运行。查看网关状态和最近日志可执行以下命令。
+
+```sh
+ssh tx_server
+sudo docker compose -f /opt/dsh-platform/docker-compose.yml ps gateway
+sudo docker compose -f /opt/dsh-platform/docker-compose.yml logs --tail 100 gateway
+```
+
+重新部署时，从指定 Git 提交构建并标记候选镜像，先用独立副本验证数据库迁移和 APK 更新入口。切换前备份 authority 数据库和独立见证，再将已验证的镜像标记为 `dsh-gateway-platform:local`，只重建 Gateway 服务。
+
+```sh
+sudo docker compose -f /opt/dsh-platform/docker-compose.yml up -d --no-deps --no-build gateway
+```
+
+使用下面的检查核对生产服务。数据库已迁移时按[网关恢复与回退约定](../docs/gateway/operations.md#回退前检查)核实镜像和见证兼容性。
+
 ## 部署后检查
 
 本地回归从仓库根目录先执行 `pnpm build:gateway`，再执行 `node --test deploy/platform.test.mjs`。设置 `CADDY_BIN` 为 Caddy 2 可执行文件的绝对路径会执行真实 TLS 反代的本地回归，包括账号激活与管理台登录。测试使用临时密钥、独立库和动态 loopback 端口。[部署测试](platform.test.mjs)
