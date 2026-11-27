@@ -3,6 +3,7 @@ import type { PlatformAuth } from './platform-auth.ts';
 import { type PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 import { PlatformVersionInventory } from './platform-version.ts';
+import { PlatformWebhook } from './platform-webhook.ts';
 export declare function platformWebSession(req: IncomingMessage): {
     token: string;
     csrf: string;
@@ -16,7 +17,10 @@ export declare class PlatformWeb {
     private readonly resources;
     private readonly nas;
     private readonly versions;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay);
+    private readonly webhooks;
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay, webhooks?: PlatformWebhook);
+    private renderWebhooksPage;
+    private parseWebhookForm;
     private versionItems;
     private appVersions;
     private origin;

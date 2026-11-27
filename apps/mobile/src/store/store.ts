@@ -37,7 +37,7 @@ import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } 
  */
 export type ScreenRoute =
   | { name: "home" }
-  | { name: "settings" | "settings_notifications" | "settings_appearance" | "settings_about" }
+  | { name: "settings" | "settings_notifications" | "settings_webhooks" | "settings_appearance" | "settings_about" }
   | { name: "platform_account" }
   | { name: "computers" }
   | { name: "computer_detail"; hostId: string }

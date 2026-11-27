@@ -157,6 +157,16 @@ export declare class PlatformControl {
     pushPolicy(hostId: string, now: number): HostPolicySnapshot;
     /** Push uses the absolute app login deadline while the device is disconnected. */
     pushEligibility(input: LeaseEligibilityInput, now: number): Omit<BusinessLease, 'leaseId'>;
+    /** Account-level host display name (alias preferred over Bridge-reported displayName). */
+    hostDisplayName(hostId: string): string;
+    /** Account-level eligibility for webhook notifications: active account + approved/enabled host + enabled membership. */
+    webhookAccountEligibility(hostId: string, accountId: string, now: number): {
+        accountEpoch: number;
+        hostEpoch: number;
+        membershipEpoch: number;
+        policyRevision: number;
+        expiresAt: number;
+    } | null;
     leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'>;
     /** Read authorization uses the authenticated connection's lease and absolute login deadline. */
     resourceEligibility(input: LeaseEligibilityInput, now: number): Omit<BusinessLease, 'leaseId'>;

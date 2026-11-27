@@ -160,7 +160,7 @@ export declare class PlatformPlane {
     /** True only after `start()` fully succeeded; fail-closed until then. */
     private healthy;
     constructor(options: PlatformPlaneOptions);
-    createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean): BridgePushReporter;
+    createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean, readyAccounts?: () => ReadonlySet<string>): BridgePushReporter;
     private currentPushPolicy;
     private authorizePush;
     /** Load durable state and, on first boot, bootstrap trust from the origin. */

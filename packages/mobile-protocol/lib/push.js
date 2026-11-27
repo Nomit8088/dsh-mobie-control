@@ -3,6 +3,8 @@ import { platformCanonicalJson } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { sha256, toHex, utf8 } from "./util.js";
 export const PUSH_CAPABILITY = 'push/v1';
+export const PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER = 'x-platform-push-version';
+export const PLATFORM_PUSH_CAPABILITIES_VERSION = '2';
 export const PLATFORM_PUSH_CAPABILITIES_PATH = '/api/v1/trust/push';
 export const PLATFORM_APP_PUSH_CHANNEL_PATH = '/api/v1/app/push/channel';
 export const PLATFORM_APP_PUSH_PREFERENCES_PATH = '/api/v1/app/push/preferences';
@@ -15,6 +17,8 @@ export const PUSH_EVENT_LIFETIME_MS = 10 * 60_000;
 export const PUSH_AUTHORIZATION_LIFETIME_MS = 30_000;
 export const PUSH_MAX_RECIPIENTS = 128;
 export const PUSH_KINDS = ['session/turn-ended', 'approval/request', 'question/request'];
+export const PUSH_DEVICE_PROVIDERS = ['fcm'];
+export const PUSH_PROVIDERS = ['fcm', 'webhook'];
 /** A durable turn sequence or a generation-scoped pending identity, shared by both delivery paths. */
 export function pushEventIdentityBytes(hostId, kind, sessionId, source) {
     if (!host(hostId) || !pushKind(kind) || !reference(sessionId)
@@ -35,7 +39,8 @@ const account = id('acc_', 16);
 const registration = id('reg_', 16);
 const deliveryId = id('pd_', 24);
 const subscriptionId = id('ps_', 24);
-const provider = literal('fcm');
+const deviceProvider = (v) => PUSH_DEVICE_PROVIDERS.includes(v);
+const anyProvider = (v) => PUSH_PROVIDERS.includes(v);
 const host = (v) => typeof v === 'string' && /^h_[0-9a-f]{32}$/.test(v);
 const reference = (v) => typeof v === 'string' && v.length > 0 && v.length <= 256
     && v === v.trim() && !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(v);
@@ -48,22 +53,33 @@ const unique = (max, check, key = value => value) => (v) => Array.isArray(v) && 
 const kinds = unique(PUSH_KINDS.length, pushKind);
 const subscription = (v) => platformExact(v, { kind: pushKind, subscriptionId });
 const recipient = (v) => platformExact(v, { accountId: account, registrationId: registration, subscriptionId });
-const authorized = (v) => platformExact(v, { revision: positive, policyRevision: positive,
-    aclRevision: value => value === null || positive(value), checkedAt: positive, expiresAt: positive,
-    subscriptionIds: unique(PUSH_MAX_RECIPIENTS, subscriptionId) })
+const accountRecipient = (v) => platformExact(v, { accountId: account });
+const accountAuthorization = (v) => platformExact(v, { accountId: account, online: boolean });
+const authorizedBase = {
+    revision: positive, policyRevision: positive,
+    aclRevision: (value) => value === null || positive(value), checkedAt: positive, expiresAt: positive,
+    subscriptionIds: unique(PUSH_MAX_RECIPIENTS, subscriptionId),
+};
+const authorized = (v) => (platformExact(v, authorizedBase)
+    || platformExact(v, { ...authorizedBase, accountAuthorizations: unique(PUSH_MAX_RECIPIENTS, accountAuthorization, x => x.accountId) }))
     && v.checkedAt < v.expiresAt
     && v.expiresAt - v.checkedAt <= PUSH_AUTHORIZATION_LIFETIME_MS;
 const channelScope = { ...schema, requestId, registrationId: registration, channelGeneration: positive };
 const turnTarget = { kind: literal('session/turn-ended'), sessionId: reference };
 const pendingTarget = { kind: (v) => v === 'approval/request' || v === 'question/request', sessionId: reference, pendingId: reference };
 export function parsePushCapabilities(value) {
-    return platformParseData(value, v => platformExact(v, { ...schema,
-        capabilities: unique(1, literal(PUSH_CAPABILITY)), providers: unique(1, provider) })
-        && v.providers.length === v.capabilities.length);
+    return platformParseData(value, v => {
+        if (!platformExact(v, { ...schema,
+            capabilities: unique(1, literal(PUSH_CAPABILITY)),
+            providers: unique(PUSH_PROVIDERS.length, anyProvider) }))
+            return false;
+        const cap = v;
+        return cap.capabilities.length === 0 ? cap.providers.length === 0 : cap.providers.length >= 1;
+    });
 }
 export function parsePushChannelRequest(value) {
     return platformParseData(value, v => platformExact(v, { ...channelScope, action: literal('retire') })
-        || platformExact(v, { ...channelScope, action: literal('bind'), provider, token }));
+        || platformExact(v, { ...channelScope, action: literal('bind'), provider: deviceProvider, token }));
 }
 export function parsePushChannelResponse(value) {
     return platformParseData(value, v => platformExact(v, { ...schema, channelGeneration: positive, active: boolean }));
@@ -80,8 +96,10 @@ export function parsePushRecipientsRequest(value) {
     return platformParseData(value, v => platformExact(v, { ...schema, kind: pushKind }));
 }
 export function parsePushRecipientsResponse(value) {
-    return platformParseData(value, v => platformExact(v, { ...schema, policyRevision: positive,
-        recipients: unique(PUSH_MAX_RECIPIENTS, recipient, x => x.subscriptionId) })
+    const base = { ...schema, policyRevision: positive,
+        recipients: unique(PUSH_MAX_RECIPIENTS, recipient, x => x.subscriptionId) };
+    return platformParseData(value, v => (platformExact(v, base)
+        || platformExact(v, { ...base, accountRecipients: unique(PUSH_MAX_RECIPIENTS, accountRecipient, x => x.accountId) }))
         && new Set(v.recipients.map(x => x.registrationId)).size === v.recipients.length);
 }
 export function parsePushEventRequest(value) {

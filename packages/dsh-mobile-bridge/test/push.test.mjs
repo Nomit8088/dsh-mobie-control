@@ -165,3 +165,71 @@ test("an interaction closed while event proof is in flight cannot publish", asyn
   await setImmediate();
   assert.deepEqual(f.sent, []);
 });
+
+test("webhook-only gateway activates push discovery and authorizes account recipients with online status", async t => {
+  const start = 1_790_000_000_000;
+  let now = start;
+  const sent = [];
+  const capHeaders = [];
+  const onlineAccounts = new Set();
+  const allowedAccounts = new Set([first.accountId, second.accountId]);
+  const reporter = new BridgePushReporter({
+    hostId, now: () => now, currentPolicyRevision: () => 3, pendingCurrent: () => true,
+    signer: { publicKey: "unused", fingerprint: "f".repeat(64), sign: () => new Uint8Array(64) },
+    transport: { origin: "https://test.example.test", async send(request) {
+      const response = (data, status = 200) => ({ status, text: "", headers: {}, json: () => data });
+      if (request.path === capabilitiesPath) {
+        capHeaders.push(request.headers);
+        return response({ schemaVersion: 1, capabilities: ["push/v1"], providers: ["webhook"] });
+      }
+      const body = JSON.parse(request.body);
+      if (request.path === "/api/v1/auth/challenges") {
+        return response({ schemaVersion: 1, challengeId: "ch_" + Buffer.alloc(16).toString("base64url"),
+          nonce: Buffer.alloc(32).toString("base64url"), purpose: "host-control", issuer: "test",
+          audience: { kind: "platform", platformId: "test" }, subject: null, loginSessionId: null, leaseId: null,
+          bindingId: null, origin: "https://test.example.test", method: "POST", path: body.path, bodyDigest: body.bodyDigest,
+          connectionNonce: null, issuedAt: now, expiresAt: now + 10_000 }, 201);
+      }
+      if (request.path === recipientsPath) {
+        return response({ schemaVersion: 1, policyRevision: 3, recipients: [], accountRecipients: [{ accountId: first.accountId }, { accountId: second.accountId }] });
+      }
+      sent.push(body);
+      return response({ schemaVersion: 1, eventId: body.eventId, ...(body.action === "revoke" ? { state: "revoked" } :
+        { state: "recorded", authorizationRevision: body.authorization.revision, queued: 1, accepted: 0, invalidated: 0 }) });
+    } },
+    authorize(_event, _candidates, accountCandidates) {
+      return {
+        checkedAt: now, policyExpiresAt: start + 100_000, policyRevision: 3, aclRevision: null,
+        subscriptionIds: [],
+        ...(accountCandidates !== undefined ? {
+          accountAuthorizations: accountCandidates
+            .filter(item => allowedAccounts.has(item.accountId))
+            .map(item => ({ accountId: item.accountId, online: onlineAccounts.has(item.accountId) })),
+        } : {}),
+      };
+    },
+  });
+  t.after(() => reporter.dispose());
+  reporter.start();
+  await setImmediate();
+  assert.equal(reporter.available, true);
+  assert.equal(capHeaders[0]?.["x-platform-push-version"], "2");
+  const event = {
+    eventId: hostPushEventId(hostId, "approval/request", "root", "p_wh"),
+    kind: "approval/request", sessionId: "root", pendingId: "p_wh", occurredAt: start, expiresAt: start + 60_000,
+  };
+  reporter.enqueue(event, new Set(), new Set([first.accountId]));
+  await setImmediate();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].authorization.subscriptionIds, []);
+  assert.deepEqual(sent[0].authorization.accountAuthorizations, [
+    { accountId: first.accountId, online: true },
+    { accountId: second.accountId, online: false },
+  ]);
+  allowedAccounts.delete(second.accountId);
+  reporter.recheck("root");
+  await setImmediate();
+  assert.deepEqual(sent[1].authorization.accountAuthorizations, [
+    { accountId: first.accountId, online: true },
+  ]);
+});

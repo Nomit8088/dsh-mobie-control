@@ -9,6 +9,7 @@ import type { OverlayCloud } from './platform-overlay-cloud.ts';
 import { PlatformApi } from './platform-api.ts';
 import { PlatformPush } from './platform-push.ts';
 import type { PushProvider } from './platform-push-provider.ts';
+import { PlatformWebhook, type PlatformWebhookOptions } from './platform-webhook.ts';
 import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { LeasePermissionError, PlatformHttpError, requirePlatform } from './platform-common.ts';
@@ -111,7 +112,8 @@ function stop(server: Server): Promise<void> {
 export async function startPlatform(options: PlatformStoreOptions & { signingKey: Buffer | string; port: number;
   overlayCloud?: OverlayCloud; fixture?: PlatformControlTestCapability; distribution?: PlatformDistributionOptions;
   timeouts?: PlatformTimeoutOptions;
-  pushProvider?: PushProvider;
+  pushProvider?: PushProvider | readonly PushProvider[] | null;
+  webhookPush?: PlatformWebhookOptions;
 }): Promise<{ port: number; distributionPort?: number; timeouts: ResolvedPlatformTimeouts; close(): Promise<void> }> {
   if (!originCheck(options.origin)) throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
   const uploadKey = options.distribution?.apkUploadKey;
@@ -138,7 +140,8 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
         { apkSignature: options.distribution.apkSignature });
       releases.recover();
     }
-    const push = new PlatformPush(store, control, options.pushProvider);
+    const webhooks = new PlatformWebhook(store, control, options.webhookPush);
+    const push = new PlatformPush(store, control, options.pushProvider, webhooks);
     const api = new PlatformApi(store, auth, control, signing, releases, overlay, push);
     const expectedHost = new URL(options.origin).host;
     const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,

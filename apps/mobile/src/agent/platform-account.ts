@@ -85,7 +85,13 @@ import {
   PLATFORM_APP_PUSH_PREFERENCES_PATH,
   PLATFORM_APP_PUSH_RESOLVE_PATH,
   PLATFORM_APP_PUSH_STATUS_PATH,
+  PLATFORM_APP_PUSH_WEBHOOKS_PATH,
+  PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH,
+  PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH,
+  PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH,
   PLATFORM_PUSH_CAPABILITIES_PATH,
+  PLATFORM_PUSH_CAPABILITIES_VERSION,
+  PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER,
   parsePushCapabilities,
   parsePushChannelRequest,
   parsePushChannelResponse,
@@ -95,8 +101,20 @@ import {
   parsePushResolveResponse,
   parsePushStatusRequest,
   parsePushStatusResponse,
+  parseWebhookDeleteRequest,
+  parseWebhookDeleteResponse,
+  parseWebhookListResponse,
+  parseWebhookSaveRequest,
+  parseWebhookSaveResponse,
+  parseWebhookTestRequest,
+  parseWebhookTestResponse,
   type PushChannelRequest,
   type PushPreferencesRequest,
+  type WebhookDeleteResponse,
+  type WebhookListResponse,
+  type WebhookSaveRequest,
+  type WebhookSaveResponse,
+  type WebhookTestResponse,
   type BusinessLease,
   type PlatformAppVersionReport,
   type PlatformClockSample,
@@ -1436,10 +1454,78 @@ export class PlatformAccountClient {
   }
 
   async getPushCapabilities(signal?: AbortSignal) {
-    const response = await this.send({ path: PLATFORM_PUSH_CAPABILITIES_PATH, method: "GET", generation: this.generation, signal });
+    const response = await this.send({
+      path: PLATFORM_PUSH_CAPABILITIES_PATH,
+      method: "GET",
+      headers: { [PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER]: PLATFORM_PUSH_CAPABILITIES_VERSION },
+      generation: this.generation,
+      signal,
+    });
     if (!response.ok) return response;
     if (response.value.status !== 200) return statusFailure(response.value.status, response.value.body);
     const value = parsePushCapabilities(safeJson(response.value.body));
+    return value ? ok(value) : fail("invalid-response", false);
+  }
+
+  async listPushWebhooks(signal?: AbortSignal): Promise<PlatformAccountResult<WebhookListResponse>> {
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    if (signal?.aborted || !platformGenerationMatches(generation, this.generation) || this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId) {
+      return fail("stale-generation", true);
+    }
+    const response = await this.proven({
+      path: PLATFORM_APP_PUSH_WEBHOOKS_PATH,
+      method: "GET",
+      body: null,
+      signal,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId: null },
+      credential: { scheme: "bearer", token: session.accessToken },
+    });
+    if (!response.ok) return response;
+    const value = response.value.origin === this.origin ? parseWebhookListResponse(safeJson(response.value.body)) : null;
+    return value ? ok(value) : fail("invalid-response", false);
+  }
+
+  savePushWebhook(input: Omit<WebhookSaveRequest, "schemaVersion">, signal?: AbortSignal): Promise<PlatformAccountResult<WebhookSaveResponse>> {
+    return this.webhookMutation(PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, { ...input, schemaVersion: 1 }, parseWebhookSaveRequest, parseWebhookSaveResponse, signal);
+  }
+
+  deletePushWebhook(webhookId: string, signal?: AbortSignal): Promise<PlatformAccountResult<WebhookDeleteResponse>> {
+    return this.webhookMutation(PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, { schemaVersion: 1, webhookId }, parseWebhookDeleteRequest, parseWebhookDeleteResponse, signal);
+  }
+
+  testPushWebhook(webhookId: string, signal?: AbortSignal): Promise<PlatformAccountResult<WebhookTestResponse>> {
+    return this.webhookMutation(PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, { schemaVersion: 1, webhookId }, parseWebhookTestRequest, parseWebhookTestResponse, signal);
+  }
+
+  private async webhookMutation<T>(
+    path: string,
+    rawInput: unknown,
+    parseRequest: (value: unknown) => object | null,
+    parseResponse: (value: unknown) => T | null,
+    signal?: AbortSignal,
+  ): Promise<PlatformAccountResult<T>> {
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    const body = parseRequest(rawInput);
+    if (!body) return fail("invalid-input", false);
+    if (signal?.aborted || !platformGenerationMatches(generation, this.generation) || this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId) {
+      return fail("stale-generation", true);
+    }
+    const response = await this.proven({
+      path,
+      method: "POST",
+      body,
+      signal,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId: null },
+      credential: { scheme: "bearer", token: session.accessToken },
+    });
+    if (!response.ok) return response;
+    const value = response.value.origin === this.origin ? parseResponse(safeJson(response.value.body)) : null;
     return value ? ok(value) : fail("invalid-response", false);
   }
 

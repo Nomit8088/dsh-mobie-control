@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 推送上报器 `BridgePushReporter` 与 `PlatformPlane` 升级支持 `X-Platform-Push-Version: 2` 多 provider 发现（无 FCM 时可直接使用 Gateway Webhook 通道），同步核验账号级候选的策略、会话 ACL 与手机在线状态（`accountAuthorizations`），并在待处理关闭或权限变更时触发复查与撤销。
 - 移除已废弃的 `mobile/v2` 独立认证、本机配对/管理网页及证书签发逻辑（`auth.ts`、`account-authority.ts`、`admin-html.ts`、`admin-shared.ts`、`web-pages.ts`）；Tailnet WebSocket 仅接受 `/mobile/v3`，loopback 管理服务保留带 `admin.token` 鉴权的 JSON 诊断接口（`/admin/health`、`/admin/info`、`/admin/debug`）与旧 `bridge-state.json` 读取兼容性；业务服务端部分定时器增加 `.unref()` 避免测试/退出阻塞。
 - 拆分 `bridge.ts`（抽出 `bridge-rpc-helpers.ts`、`bridge-rpc-extensions.ts`）与 `sessions.ts`（抽出 `sessions-organization.ts`、`sessions-budget.ts`），保持既有导出与协议行为不变。
 - 可选 `nas/read/v1` 将本机配置的 NAS 只读共享暴露给符合账号授权和当前实例准入的 App。宿主上报根目录可读性，按请求复核平台权限并读受限文件分片。 [配置与兼容范围](../../docs/bridge/development.md#nas-共享只读挂载)

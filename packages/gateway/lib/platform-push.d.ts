@@ -2,6 +2,7 @@ import { type PushCapabilities, type PushChannelRequest, type PushChannelRespons
 import type { PlatformControl } from './platform-control.ts';
 import type { PushProvider } from './platform-push-provider.ts';
 import type { PlatformStore } from './platform-store.ts';
+import { PlatformWebhook } from './platform-webhook.ts';
 export type PushAppIdentity = {
     accountId: string;
     loginId: string;
@@ -16,9 +17,12 @@ export declare class PlatformPush {
     private maintenanceAt;
     private readonly store;
     private readonly control;
-    private readonly provider?;
-    constructor(store: PlatformStore, control: PlatformControl, provider?: PushProvider);
-    capabilities(): PushCapabilities;
+    private readonly providers;
+    readonly webhooks: PlatformWebhook;
+    constructor(store: PlatformStore, control: PlatformControl, provider?: PushProvider | readonly PushProvider[] | null, webhooks?: PlatformWebhook);
+    private hasDeviceProvider;
+    private hasAnyProvider;
+    capabilities(v2?: boolean): PushCapabilities;
     private get;
     private all;
     private run;
@@ -35,7 +39,7 @@ export declare class PlatformPush {
     status(identity: PushAppIdentity, hostId: string, now: number): PushStatusResponse;
     writePreferences(identity: PushAppIdentity, input: PushPreferencesRequest, now: number): PushPreferencesResponse;
     private eligibleChannel;
-    recipients(hostId: string, kind: PushKind, now: number): PushRecipientsResponse;
+    recipients(hostId: string, kind: PushKind, now: number, v2?: boolean): PushRecipientsResponse;
     private checkNewEvent;
     writeEvent(hostId: string, input: PushEventRequest, now: number): PushEventResponse;
     private observeAcl;

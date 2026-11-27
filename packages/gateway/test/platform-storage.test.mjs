@@ -17,7 +17,7 @@ import {
 import { GatewayDb } from '../src/db.ts';
 import { PlatformSigning, verifyEd25519 } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
-import { removePushSchema } from './push-schema-fixture.mjs';
+import { removePushSchema, removeWebhookSchema } from './push-schema-fixture.mjs';
 
 const origin = 'https://platform.fixture.example.com';
 const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
@@ -177,7 +177,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       tables: db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
         AND (name LIKE 'platform_fixed_%' OR name LIKE 'platform_%_versions') ORDER BY name`).all().map(row => row.name),
-    })), { version: 10, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
+    })), { version: 11, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
   } finally { reopened.close(); }
 });
 
@@ -193,7 +193,7 @@ test('version 8 authority acquires empty push tables and retains the same author
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 10);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 11);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_deliveries').get().n, 0);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_channels').get().n, 0);
   } finally { migrated.close(); }
@@ -204,13 +204,35 @@ test('version 9 authorities migrate to the NAS catalog without importing grants'
   const original = new PlatformStore({ ...f.options, initialize: true });
   const issuer = original.issuer;
   original.close();
-  withSqlite(f.options.dbPath, db => db.exec(`DROP TABLE platform_nas_grants; DROP TABLE platform_nas_paths;
-    DROP TABLE platform_nas_resources; PRAGMA user_version=9;`));
+  withSqlite(f.options.dbPath, db => {
+    removeWebhookSchema(db);
+    db.exec(`DROP TABLE platform_nas_grants; DROP TABLE platform_nas_paths;
+      DROP TABLE platform_nas_resources; PRAGMA user_version=9;`);
+  });
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 10);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 11);
     for (const table of ['platform_nas_resources', 'platform_nas_paths', 'platform_nas_grants']) {
+      assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
+    }
+  } finally { migrated.close(); }
+});
+
+test('version 10 authorities migrate to the webhook push tables cleanly', t => {
+  const f = fixture(t);
+  const original = new PlatformStore({ ...f.options, initialize: true });
+  const issuer = original.issuer;
+  original.close();
+  withSqlite(f.options.dbPath, db => {
+    removeWebhookSchema(db);
+    db.exec('PRAGMA user_version=10;');
+  });
+  const migrated = new PlatformStore(f.options);
+  try {
+    assert.equal(migrated.issuer, issuer);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 11);
+    for (const table of ['platform_push_webhooks', 'platform_webhook_deliveries']) {
       assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }
   } finally { migrated.close(); }

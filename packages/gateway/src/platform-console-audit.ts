@@ -1,10 +1,10 @@
-import { isNasResourceId } from '@dsh-mobile/protocol';
+import { isNasResourceId, isWebhookId } from '@dsh-mobile/protocol';
 import { code, CONSOLE_ROUTES as routes, escape, form, page, time, type ConsoleContext } from './platform-console.ts';
 import { link, list, operationPath, section } from './platform-console-control.ts';
 import { accountCheck, hostIdCheck, operationIdCheck, registrationCheck } from './platform-http-wire.ts';
 import type { PlatformStore } from './platform-store.ts';
 
-export const auditIdCheck = (value: unknown): value is string => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value) || isNasResourceId(value);
+export const auditIdCheck = (value: unknown): value is string => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value) || isNasResourceId(value) || isWebhookId(value);
 
 type AuditRow = {
   at: number;

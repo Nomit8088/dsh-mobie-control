@@ -5,7 +5,8 @@ import {
   makePushEventId, parsePushCapabilities, parsePushChannelRequest, parsePushChannelResponse, parsePushEventRequest,
   parsePushEventResponse, parsePushPreferencesRequest, parsePushPreferencesResponse, parsePushProviderData,
   parsePushRecipientsRequest, parsePushRecipientsResponse, parsePushResolveRequest, parsePushResolveResponse,
-  parsePushStatusRequest, parsePushStatusResponse, pushEventIdentityBytes, PUSH_AUTHORIZATION_LIFETIME_MS,
+  parsePushStatusRequest, parsePushStatusResponse, parseWebhookDeleteRequest, parseWebhookListResponse,
+  parseWebhookSaveRequest, parseWebhookTestResponse, pushEventIdentityBytes, PUSH_AUTHORIZATION_LIFETIME_MS,
   PUSH_EVENT_LIFETIME_MS, PUSH_MAX_RECIPIENTS,
 } from '../src/index.ts';
 
@@ -103,4 +104,54 @@ test('provider receives only exact opaque data strings', () => {
     { expiresAt: '9007199254740992' }, { expiresAt: '1e5' }, { eventId: eventId.toUpperCase() }, { sessionId }, { kind }]) {
     assert.equal(parsePushProviderData({ ...wire, ...patch }), null);
   }
+});
+
+test('multi-provider capabilities, account authorizations, and webhook contracts validate strictly', () => {
+  const webhookOnly = { schemaVersion: 1, capabilities: ['push/v1'], providers: ['webhook'] };
+  const both = { schemaVersion: 1, capabilities: ['push/v1'], providers: ['fcm', 'webhook'] };
+  assert.deepEqual(parsePushCapabilities(webhookOnly), webhookOnly);
+  assert.deepEqual(parsePushCapabilities(both), both);
+  assert.equal(parsePushCapabilities({ schemaVersion: 1, capabilities: [], providers: ['webhook'] }), null);
+  assert.equal(parsePushChannelRequest({ ...app, requestId, channelGeneration: 1, action: 'bind', provider: 'webhook', token: 'fake-token-123456' }), null);
+
+  const rosterV2 = { schemaVersion: 1, policyRevision: 5, recipients: [], accountRecipients: [{ accountId }] };
+  assert.deepEqual(parsePushRecipientsResponse(rosterV2), rosterV2);
+  assert.equal(parsePushRecipientsResponse({ ...rosterV2, accountRecipients: [{ accountId }, { accountId }] }), null);
+
+  const publishV2 = {
+    schemaVersion: 1, action: 'publish', requestId, eventId, kind, sessionId, pendingId: 'p_1',
+    occurredAt: now, expiresAt: now + PUSH_EVENT_LIFETIME_MS,
+    authorization: {
+      revision: 1, policyRevision: 5, aclRevision: null, checkedAt: now,
+      expiresAt: now + PUSH_AUTHORIZATION_LIFETIME_MS, subscriptionIds: [],
+      accountAuthorizations: [{ accountId, online: false }],
+    },
+  };
+  assert.deepEqual(parsePushEventRequest(publishV2), publishV2);
+
+  const webhookId = id('wh_', 16);
+  const saveReq = {
+    schemaVersion: 1, webhookId: null, name: '飞书群通知', channel: 'feishu',
+    url: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc', secret: 'my-secret', clearSecret: false,
+    enabled: true, hostIds: [hostId], kinds: ['approval/request', 'question/request'],
+    whenOfflineOnly: true, cooldownSeconds: 60,
+  };
+  assert.deepEqual(parseWebhookSaveRequest(saveReq), saveReq);
+  assert.equal(parseWebhookSaveRequest({ ...saveReq, url: null }), null);
+  assert.equal(parseWebhookSaveRequest({ ...saveReq, clearSecret: true }), null);
+  assert.equal(parseWebhookSaveRequest({ ...saveReq, kinds: [] }), null);
+  assert.equal(parseWebhookSaveRequest({ ...saveReq, channel: 'sms' }), null);
+  assert.deepEqual(parseWebhookSaveRequest({ ...saveReq, webhookId, url: null, secret: null }), { ...saveReq, webhookId, url: null, secret: null });
+
+  const view = {
+    webhookId, name: '飞书群通知', channel: 'feishu', urlMask: 'https://open.feishu.cn/open-apis/bot/v2/hook/****cdef',
+    hasSecret: true, enabled: true, hostIds: [hostId], kinds: ['approval/request'],
+    whenOfflineOnly: true, cooldownSeconds: 60, createdAt: now, updatedAt: now,
+    consecutiveFailures: 0, circuitOpenUntil: null, lastDeliveredAt: null, lastFailedAt: null, lastErrorCode: null,
+  };
+  assert.deepEqual(parseWebhookListResponse({ schemaVersion: 1, enabled: true, maxPerAccount: 8, webhooks: [view] }),
+    { schemaVersion: 1, enabled: true, maxPerAccount: 8, webhooks: [view] });
+  assert.deepEqual(parseWebhookDeleteRequest({ schemaVersion: 1, webhookId }), { schemaVersion: 1, webhookId });
+  assert.deepEqual(parseWebhookTestResponse({ schemaVersion: 1, webhookId, ok: true, errorCode: null, httpStatus: 200, webhook: view }),
+    { schemaVersion: 1, webhookId, ok: true, errorCode: null, httpStatus: 200, webhook: view });
 });

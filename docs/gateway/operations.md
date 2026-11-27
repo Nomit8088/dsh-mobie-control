@@ -96,7 +96,9 @@ node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority -
 
 `platform-start` 可从 `CETUS_FCM_SERVICE_ACCOUNT_FILE` 读取 FCM HTTP v1 服务账号。文件由目标运行账号读取并保存在服务端密钥目录。FCM 默认关闭，部署时先在测试环境核对对应 Firebase Android 应用、Bridge 的启用配置和 App 的通道登记。[FCM provider](../../packages/gateway/src/platform-push-provider.ts) · [Android 构建](../app/development.md#可选-fcm-构建)
 
-宿主事件短期记录在 SQLite 投递账本。发送前复核登录、手机、电脑授权和当前订阅，授权证据到期后等宿主刷新。瞬时失败可有界重试，永久无效 token 结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际 Android 展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token 或会话内容。[平台协议](../shared/platform.md#独立推送)
+非 FCM 离线提醒通道（Webhook 通知桥）默认启用，可在无 GMS / 未配置 FCM 环境下独立工作，运维可通过 `CETUS_WEBHOOK_PUSH_DISABLED=1` 全局关闭。支持飞书、企业微信、钉钉、Bark、Gotify 和通用 Webhook 通道；普通用户与管理员可在个人中心 `/me/webhooks` 或 App「设置 → 通知与后台 → Webhook 离线提醒」按账号自助配置（单账号最多 8 个）、按电脑和事件类型筛选、开关「仅离线发送」及试发测试提醒。Webhook 强制公网 HTTPS、禁用 3xx 重定向并校验 DNS 解析后的公网 IP；响应、页面和审计仅显示脱敏 URL 与受控错误码。连续失败 5 次自动触发熔断（5–60 分钟退避），试发测试或保存修改后恢复。[Webhook 实现](../../packages/gateway/src/platform-webhook.ts) · [SSRF 传输层](../../packages/gateway/src/platform-webhook-net.ts)
+
+宿主事件短期记录在 SQLite 投递账本。发送前复核登录、手机、电脑授权、账号成员资格和当前订阅，授权证据到期后等宿主刷新。瞬时失败可有界重试，永久无效 token 结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token、Webhook 密钥或会话内容。[平台协议](../shared/platform.md#独立推送)
 
 ## APK 分发与旧快照
 
@@ -167,5 +169,5 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 ### 回退前检查
 
 1. 隔离远端业务准入和发布写流量，必要时隔离受影响的下载监听。备份 DSH 工程、会话、平台库、见证与发布根，保留原操作和文件现场。
-2. 在停机副本核查 `PRAGMA user_version`、主机已应用修订、控制游标、撤销高水位、见证和签名 issuer。当前平台 schema 为 10，启动可迁移受支持的 1–9。回退程序必须支持当前 schema 并通过见证校验；校验失败或高水位不明时保持远程关闭，按需重建信任并重新登记、授权。[平台存储](../../packages/gateway/src/platform-store.ts)
+2. 在停机副本核查 `PRAGMA user_version`、主机已应用修订、控制游标、撤销高水位、见证和签名 issuer。当前平台 schema 为 11，启动可迁移受支持的 1–10。回退程序必须支持当前 schema 并通过见证校验；校验失败或高水位不明时保持远程关闭，按需重建信任并重新登记、授权。[平台存储](../../packages/gateway/src/platform-store.ts)
 3. 按原操作 ID 对账未知控制或发布结果，核对确切 ACK、本机围栏、会话 ACL 及实际 live 摘要。恢复旧分发监听时仅使用经批准、摘要明确且在有效期内的快照，避开已撤回版本。无法证明时维持暂停，或按当前流程发布更高 `versionCode` 的修复版本。恢复后重复匿名下载和权限检查。

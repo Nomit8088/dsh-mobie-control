@@ -118,6 +118,7 @@ export declare class Bridge {
     private handleNasRequest;
     private notificationConnectionCurrent;
     private readyRegistrations;
+    private readyAccounts;
     private enqueuePush;
     private publishPendingReminder;
     private platformCurrent;

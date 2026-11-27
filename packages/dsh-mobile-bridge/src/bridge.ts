@@ -533,7 +533,11 @@ export class Bridge {
     const platformPlane = await this.startPlatformPlane();
     this.platformPlane = platformPlane;
     if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
-      this.push = platformPlane.createPushReporter(() => this.readyRegistrations(), (id) => pending?.reminderCurrent(id) === true);
+      this.push = platformPlane.createPushReporter(
+        () => this.readyRegistrations(),
+        (id) => pending?.reminderCurrent(id) === true,
+        () => this.readyAccounts(),
+      );
       this.push.start();
     }
 
@@ -1255,8 +1259,16 @@ export class Bridge {
     return registrations;
   }
 
+  private readyAccounts(): ReadonlySet<string> {
+    const accounts = new Set<string>();
+    for (const connection of this.transport?.readyConnections() ?? []) {
+      if (connection.platformPrincipal && this.platformCurrent(connection)) accounts.add(connection.platformPrincipal.accountId);
+    }
+    return accounts;
+  }
+
   private enqueuePush(event: LivePushEvent): void {
-    this.push?.enqueue(event, this.readyRegistrations());
+    this.push?.enqueue(event, this.readyRegistrations(), this.readyAccounts());
   }
 
   private publishPendingReminder(record: PendingRecord, state: PendingNotificationEvent["state"], expiresAt: number): void {

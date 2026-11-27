@@ -1,8 +1,8 @@
-import { isNasResourceId } from '@dsh-mobile/protocol';
+import { isNasResourceId, isWebhookId } from '@dsh-mobile/protocol';
 import { code, CONSOLE_ROUTES as routes, escape, form, page, time } from "./platform-console.js";
 import { link, list, operationPath, section } from "./platform-console-control.js";
 import { accountCheck, hostIdCheck, operationIdCheck, registrationCheck } from "./platform-http-wire.js";
-export const auditIdCheck = (value) => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value) || isNasResourceId(value);
+export const auditIdCheck = (value) => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value) || isNasResourceId(value) || isWebhookId(value);
 function summary(row) {
     const { detail, operation_id: operationId } = row;
     const resultLink = operationId ? link(operationPath(operationId), operationId) : '';

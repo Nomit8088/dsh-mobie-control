@@ -165,6 +165,8 @@ export function SettingsNotificationsScreen() {
       </ManagementGroup>
       <ManagementGroup title="独立推送">
         <ManagementRow label="推送通道" value={platformPushStatusLabel(pushState)} />
+        <ManagementRow label="Webhook 离线提醒" subtitle="飞书、企业微信、钉钉、Bark、Gotify、通用 Webhook"
+          leading={<SettingsGlyph kind="bell" />} onPress={() => navigate({ name: "settings_webhooks" })} />
         <ManagementRow label="管理各电脑的提醒" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />
       </ManagementGroup>
       <ManagementGroup title="后台连接">

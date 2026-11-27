@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest } from '@dsh-mobile/protocol';
+import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest } from '@dsh-mobile/protocol';
 import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { PlatformControl } from "./platform-control.js";
@@ -40,6 +40,10 @@ const proofRoutes = {
     [PLATFORM_APP_PUSH_PREFERENCES_PATH]: ['app-register', 'POST', false],
     [PLATFORM_APP_PUSH_RESOLVE_PATH]: ['app-register', 'POST', false],
     [PLATFORM_APP_PUSH_STATUS_PATH]: ['app-register', 'POST', false],
+    [PLATFORM_APP_PUSH_WEBHOOKS_PATH]: ['app-register', 'GET', false],
+    [PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH]: ['app-register', 'POST', false],
+    [PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH]: ['app-register', 'POST', false],
+    [PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH]: ['app-register', 'POST', false],
     '/api/v1/business-leases': ['lease-request', 'POST', false],
     [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
     '/api/v1/bridge/registrations': ['host-register', 'POST', true],
@@ -55,6 +59,9 @@ const jsonType = /^application\/json(?:;\s*charset=utf-8)?$/i;
 const requestIdCheck = (v) => operationIdCheck(v) || isPlatformBase64url(v, 16);
 const isAppPushPath = (path) => path === PLATFORM_APP_PUSH_CHANNEL_PATH || path === PLATFORM_APP_PUSH_PREFERENCES_PATH
     || path === PLATFORM_APP_PUSH_RESOLVE_PATH || path === PLATFORM_APP_PUSH_STATUS_PATH;
+const isAppWebhookPath = (path) => path === PLATFORM_APP_PUSH_WEBHOOKS_PATH
+    || path === PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH || path === PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH
+    || path === PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH;
 const targetFields = { deviceId: nullable(deviceIdCheck), publicKey: nullable(publicKeyCheck), hostId: nullable(hostIdCheck), registrationId: nullable(registrationCheck) };
 function bearer(req) {
     const value = header(req, 'authorization');
@@ -87,7 +94,7 @@ export class PlatformApi {
         this.nas = new PlatformNas(store, control);
         this.proofs = new PlatformProofs(store);
         this.versions = new PlatformVersionInventory(store, control);
-        this.web = new PlatformWeb(store, auth, control, this.versions, overlay);
+        this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks);
         this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
     }
     identity(target, req) {
@@ -114,7 +121,8 @@ export class PlatformApi {
             return { issuer: deviceId, publicKey, keyFingerprint: ed25519Fingerprint(publicKey), loginSessionId: null, subject: null };
         }
         requirePlatform(deviceId && publicKey === null);
-        if (path === PLATFORM_APP_PROFILE_PATH || path === PLATFORM_APP_PROFILE_NAME_PATH || path === PLATFORM_APP_PROFILE_PASSWORD_PATH) {
+        if (path === PLATFORM_APP_PROFILE_PATH || path === PLATFORM_APP_PROFILE_NAME_PATH || path === PLATFORM_APP_PROFILE_PASSWORD_PATH
+            || isAppWebhookPath(path)) {
             requirePlatform(header(req, 'cookie') === undefined, 'auth/invalid');
         }
         const principal = path === '/api/v1/auth/refresh' ? this.auth.appRefreshPrincipal(bearer(req))
@@ -200,7 +208,8 @@ export class PlatformApi {
         if (method === 'GET' && path === PLATFORM_PUSH_CAPABILITIES_PATH) {
             emptyBody(req);
             this.store.rate('trust:push', 600, 60_000);
-            jsonResponse(res, 200, this.push.capabilities());
+            const v2 = header(req, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER) === PLATFORM_PUSH_CAPABILITIES_VERSION;
+            jsonResponse(res, 200, this.push.capabilities(v2));
             return;
         }
         if (method === 'GET' && path === '/api/v1/trust/keys') {
@@ -326,10 +335,53 @@ export class PlatformApi {
                 jsonResponse(res, 200, consume(now => this.push.resolve(pushIdentity(input.registrationId), input.deliveryId, now)));
                 return;
             }
+            case PLATFORM_APP_PUSH_WEBHOOKS_PATH: {
+                const result = consume(() => {
+                    const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
+                    requirePlatform(current, 'auth/invalid');
+                    return this.push.webhooks.list(current.account.accountId);
+                });
+                jsonResponse(res, 200, result);
+                return;
+            }
+            case PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH: {
+                const input = parseWebhookSaveRequest(body);
+                requirePlatform(input);
+                const result = consume(() => {
+                    const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
+                    requirePlatform(current, 'auth/invalid');
+                    return this.push.webhooks.save(current.account.accountId, input);
+                });
+                jsonResponse(res, 200, result);
+                return;
+            }
+            case PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH: {
+                const input = parseWebhookDeleteRequest(body);
+                requirePlatform(input);
+                const result = consume(() => {
+                    const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
+                    requirePlatform(current, 'auth/invalid');
+                    return this.push.webhooks.remove(current.account.accountId, input.webhookId);
+                });
+                jsonResponse(res, 200, result);
+                return;
+            }
+            case PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH: {
+                const input = parseWebhookTestRequest(body);
+                requirePlatform(input);
+                const accountId = consume(() => {
+                    const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
+                    requirePlatform(current, 'auth/invalid');
+                    return current.account.accountId;
+                });
+                jsonResponse(res, 200, await this.push.webhooks.test(accountId, input.webhookId));
+                return;
+            }
             case PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH: {
                 const input = parsePushRecipientsRequest(body);
                 requirePlatform(input);
-                jsonResponse(res, 200, consume(now => this.push.recipients(identity().issuer, input.kind, now)));
+                const v2 = header(req, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER) === PLATFORM_PUSH_CAPABILITIES_VERSION;
+                jsonResponse(res, 200, consume(now => this.push.recipients(identity().issuer, input.kind, now, v2)));
                 return;
             }
             case PLATFORM_BRIDGE_PUSH_EVENTS_PATH: {

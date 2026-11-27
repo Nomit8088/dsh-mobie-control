@@ -61,3 +61,53 @@ export const PUSH_SCHEMA = `
   ) STRICT;
   CREATE INDEX platform_push_request_retention ON platform_push_requests(retain_until);
 `;
+
+export const WEBHOOK_SCHEMA = `
+  CREATE TABLE platform_push_webhooks (
+    webhook_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES platform_users(account_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('feishu','wecom','dingtalk','bark','gotify','generic')),
+    url TEXT NOT NULL,
+    url_mask TEXT NOT NULL,
+    secret TEXT,
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+    host_ids TEXT NOT NULL,
+    kinds TEXT NOT NULL,
+    when_offline_only INTEGER NOT NULL CHECK(when_offline_only IN (0,1)),
+    cooldown_seconds INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    enabled_at INTEGER NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    circuit_open_until INTEGER,
+    last_delivered_at INTEGER,
+    last_failed_at INTEGER,
+    last_error_code TEXT
+  ) STRICT;
+  CREATE INDEX platform_push_webhooks_account ON platform_push_webhooks(account_id);
+  CREATE INDEX platform_push_webhooks_enabled ON platform_push_webhooks(enabled,account_id);
+  CREATE TABLE platform_webhook_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    webhook_id TEXT NOT NULL REFERENCES platform_push_webhooks(webhook_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    account_epoch INTEGER NOT NULL,
+    host_epoch INTEGER NOT NULL,
+    membership_epoch INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','sending','accepted','failed','invalidated')),
+    next_at INTEGER NOT NULL,
+    claim_until INTEGER,
+    attempt_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    dispatched_at INTEGER,
+    accepted_at INTEGER,
+    error_code TEXT,
+    UNIQUE(host_id,event_id,webhook_id),
+    FOREIGN KEY(host_id,event_id) REFERENCES platform_push_events(host_id,event_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX platform_webhook_due ON platform_webhook_deliveries(state,next_at);
+  CREATE INDEX platform_webhook_claims ON platform_webhook_deliveries(state,claim_until);
+  CREATE INDEX platform_webhook_by_hook ON platform_webhook_deliveries(webhook_id);
+`;

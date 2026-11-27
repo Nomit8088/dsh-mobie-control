@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH,
+  PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER,
   PUSH_AUTHORIZATION_LIFETIME_MS, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS,
   parsePushCapabilities, parsePushEventResponse, parsePushRecipientsResponse, pushEventIdentityBytes,
-  type PushEventRequest, type PushRecipient, type PushTarget,
+  type PushAccountAuthorization, type PushAccountRecipient, type PushEventRequest, type PushRecipient, type PushTarget,
 } from "@dsh-mobile/protocol";
 import { signPlatformRequest, type Ed25519Signer, type PlatformHttpTransport } from "./platform-http.ts";
 
@@ -26,13 +27,14 @@ export interface LocalPushAuthorization {
   policyRevision: number;
   aclRevision: number | null;
   subscriptionIds: string[];
+  accountAuthorizations?: PushAccountAuthorization[];
 }
 
 interface Options {
   hostId: string;
   signer: Ed25519Signer;
   transport: PlatformHttpTransport;
-  authorize(event: LivePushEvent, recipients: readonly PushRecipient[]): LocalPushAuthorization | null;
+  authorize(event: LivePushEvent, recipients: readonly PushRecipient[], accountRecipients?: readonly PushAccountRecipient[]): LocalPushAuthorization | null;
   currentPolicyRevision(): number | null;
   pendingCurrent?(pendingId: string): boolean;
   now?(): number;
@@ -41,11 +43,13 @@ interface Options {
 interface Entry {
   event: LivePushEvent;
   initialOnline: ReadonlySet<string>;
+  initialOnlineAccounts: ReadonlySet<string>;
   nextAt: number;
   failures: number;
   revision: number;
   submitted: boolean;
   candidates?: ReadonlySet<string>;
+  accountCandidates?: ReadonlySet<string>;
   paused: boolean;
   revocationId?: string;
   busy: boolean;
@@ -80,12 +84,12 @@ export class BridgePushReporter {
 
   start(): void { this.tick(); }
 
-  enqueue(event: LivePushEvent, initialOnline: ReadonlySet<string>): void {
+  enqueue(event: LivePushEvent, initialOnline: ReadonlySet<string>, initialOnlineAccounts: ReadonlySet<string> = new Set()): void {
     const now = this.now();
     if (!this.available || this.entries.size >= MAX_EVENTS || this.entries.has(event.eventId)
       || event.occurredAt < 1 || event.occurredAt > now + PUSH_AUTHORIZATION_LIFETIME_MS || event.expiresAt <= now
       || event.expiresAt - event.occurredAt > PUSH_EVENT_LIFETIME_MS) return;
-    this.entries.set(event.eventId, { event, initialOnline, nextAt: now, failures: 0, revision: 0, submitted: false, paused: false, busy: false });
+    this.entries.set(event.eventId, { event, initialOnline, initialOnlineAccounts, nextAt: now, failures: 0, revision: 0, submitted: false, paused: false, busy: false });
     this.tick();
   }
 
@@ -148,7 +152,8 @@ export class BridgePushReporter {
 
   private async discover(): Promise<void> {
     try {
-      const response = await this.options.transport.send({ method: "GET", path: PLATFORM_PUSH_CAPABILITIES_PATH });
+      const v2Headers = { [PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER]: PLATFORM_PUSH_CAPABILITIES_VERSION };
+      const response = await this.options.transport.send({ method: "GET", path: PLATFORM_PUSH_CAPABILITIES_PATH, headers: v2Headers });
       if (response.status !== 200 || parsePushCapabilities(response.json())?.capabilities[0] !== PUSH_CAPABILITY) {
         this.discovered = false;
         return;
@@ -156,7 +161,7 @@ export class BridgePushReporter {
       const revision = this.options.currentPolicyRevision();
       if (revision === null) { this.discovered = false; return; }
       const raw = await this.post(PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, { schemaVersion: 1, kind: "session/turn-ended" },
-        () => !this.stopped && this.options.currentPolicyRevision() === revision);
+        () => !this.stopped && this.options.currentPolicyRevision() === revision, undefined, v2Headers);
       this.discovered = parsePushRecipientsResponse(raw)?.policyRevision === revision;
     } catch { this.discovered = false; }
   }
@@ -166,16 +171,25 @@ export class BridgePushReporter {
       && (entry.event.pendingId === undefined || this.options.pendingCurrent?.(entry.event.pendingId) === true);
   }
 
-  private async post(path: string, payload: unknown, current: () => boolean, onSend?: () => void): Promise<unknown> {
+  private async post(path: string, payload: unknown, current: () => boolean, onSend?: () => void, extraHeaders?: Record<string, string>): Promise<unknown> {
     const { transport, hostId, signer } = this.options;
     if (!current()) return undefined;
     const request = await signPlatformRequest(transport, signer, { method: "POST", path, payload,
       identity: { hostId, publicKey: null, deviceId: null, registrationId: null } });
     if (!current()) return undefined;
     onSend?.();
-    const result = await transport.send({ method: "POST", path, ...request });
+    const headers = extraHeaders ? { ...request.headers, ...extraHeaders } : request.headers;
+    const result = await transport.send({ method: "POST", path, body: request.body, headers });
     if (result.status < 200 || result.status >= 300) throw new PushHttpError(result.status);
     return result.json();
+  }
+
+  private mergeAccountOnline(entry: Entry, auths: readonly PushAccountAuthorization[] | undefined): PushAccountAuthorization[] | undefined {
+    if (auths === undefined) return undefined;
+    return auths.map(item => ({
+      accountId: item.accountId,
+      online: item.online || entry.initialOnlineAccounts.has(item.accountId),
+    }));
   }
 
   private async process(entry: Entry): Promise<void> {
@@ -187,14 +201,15 @@ export class BridgePushReporter {
         this.entries.delete(event.eventId);
         return;
       }
-      const initial = this.options.authorize(event, []);
+      const initial = this.options.authorize(event, [], []);
       // A revoke is safe even when current business authority cannot vouch for a prior report.
       if (!this.live(entry) || !initial) {
         if (!entry.submitted) this.entries.delete(event.eventId);
         else this.revoke(event.eventId);
         return;
       }
-      const raw = await this.post(PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, { schemaVersion: 1, kind: event.kind }, () => this.live(entry));
+      const v2Headers = { [PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER]: PLATFORM_PUSH_CAPABILITIES_VERSION };
+      const raw = await this.post(PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, { schemaVersion: 1, kind: event.kind }, () => this.live(entry), undefined, v2Headers);
       if (!this.live(entry)) {
         if (!entry.submitted) this.entries.delete(event.eventId);
         else this.revoke(event.eventId);
@@ -204,26 +219,45 @@ export class BridgePushReporter {
       if (!roster) throw new Error("invalid push recipient roster");
       const recipients = roster.recipients.filter(recipient => !entry.initialOnline.has(recipient.registrationId)
         && (entry.candidates?.has(recipient.subscriptionId) ?? true));
-      const authorization = this.options.authorize(event, recipients);
+      const accountRecipients = roster.accountRecipients
+        ? roster.accountRecipients.filter(item => entry.accountCandidates?.has(item.accountId) ?? true)
+        : undefined;
+      const authorization = this.options.authorize(event, recipients, accountRecipients);
       if (!authorization || authorization.policyRevision !== roster.policyRevision) throw new PushHttpError(409);
       const { checkedAt, policyRevision, aclRevision, subscriptionIds } = authorization;
-      if (!entry.submitted && subscriptionIds.length === 0) { this.entries.delete(event.eventId); return; }
+      const accountAuthorizations = this.mergeAccountOnline(entry, authorization.accountAuthorizations);
+      if (!entry.submitted && subscriptionIds.length === 0 && (accountAuthorizations?.length ?? 0) === 0) {
+        this.entries.delete(event.eventId);
+        return;
+      }
       const expiresAt = Math.min(event.expiresAt, authorization.policyExpiresAt, checkedAt + PUSH_AUTHORIZATION_LIFETIME_MS);
       if (expiresAt <= checkedAt) throw new PushHttpError(409);
       const revision = ++entry.revision;
       const payload: PushEventRequest = { schemaVersion: 1, action: "publish", requestId: randomUUID(), ...event,
-        authorization: { revision, policyRevision, aclRevision, checkedAt, expiresAt, subscriptionIds } };
+        authorization: {
+          revision, policyRevision, aclRevision, checkedAt, expiresAt, subscriptionIds,
+          ...(accountAuthorizations !== undefined ? { accountAuthorizations } : {}),
+        } };
       let submitted = false;
       const rawResponse = await this.post(PLATFORM_BRIDGE_PUSH_EVENTS_PATH, payload, () => {
         if (!this.live(entry)) return false;
-        const current = this.options.authorize(event, recipients);
+        const current = this.options.authorize(event, recipients, accountRecipients);
+        const currentAccounts = current ? this.mergeAccountOnline(entry, current.accountAuthorizations) : undefined;
+        const sameAccounts = accountAuthorizations === undefined
+          ? currentAccounts === undefined
+          : currentAccounts !== undefined
+            && currentAccounts.length === accountAuthorizations.length
+            && currentAccounts.every((item, index) => item.accountId === accountAuthorizations[index]!.accountId
+              && item.online === accountAuthorizations[index]!.online);
         submitted = !!current && current.checkedAt < expiresAt && current.policyRevision === policyRevision
           && current.aclRevision === aclRevision && current.subscriptionIds.length === subscriptionIds.length
-          && current.subscriptionIds.every((id, index) => id === subscriptionIds[index]);
+          && current.subscriptionIds.every((id, index) => id === subscriptionIds[index])
+          && sameAccounts;
         return submitted;
       }, () => {
         entry.submitted = true;
         entry.candidates ??= new Set(subscriptionIds);
+        if (accountAuthorizations !== undefined) entry.accountCandidates ??= new Set(accountAuthorizations.map(a => a.accountId));
       });
       if (entry.revocationId) return;
       if (!submitted || !this.live(entry)) throw new PushHttpError(409);

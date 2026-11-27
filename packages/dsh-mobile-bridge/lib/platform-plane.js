@@ -560,10 +560,10 @@ export class PlatformPlane {
             canApplyMode: (proposal, id) => this.claimProposal(proposal, id),
         });
     }
-    createPushReporter(readyRegistrations, pendingCurrent) {
+    createPushReporter(readyRegistrations, pendingCurrent, readyAccounts = () => new Set()) {
         return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.shortRequestTransport, now: this.now, pendingCurrent,
             currentPolicyRevision: () => this.currentPushPolicy()?.policy.policyRevision ?? null,
-            authorize: (event, recipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations()) });
+            authorize: (event, recipients, accountRecipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations(), accountRecipients, readyAccounts()) });
     }
     currentPushPolicy() {
         if (this.stopped || !this.businessAvailable || this.authority.unavailable !== undefined)
@@ -575,12 +575,16 @@ export class PlatformPlane {
             return null;
         return { policy, checkedAt: time.now };
     }
-    authorizePush(sessionId, recipients, online) {
+    authorizePush(sessionId, recipients, online, accountRecipients, onlineAccounts = new Set()) {
         const current = this.currentPushPolicy();
         if (!current)
             return null;
         const { policy, checkedAt } = current;
-        const access = this.sessions.pushAccess(policy, sessionId, recipients.map(recipient => recipient.accountId));
+        const allAccountIds = [...new Set([
+                ...recipients.map(recipient => recipient.accountId),
+                ...(accountRecipients ?? []).map(recipient => recipient.accountId),
+            ])];
+        const access = this.sessions.pushAccess(policy, sessionId, allAccountIds);
         if (!access)
             return null;
         const subscriptionIds = recipients.filter(({ accountId, registrationId }) => {
@@ -593,8 +597,21 @@ export class PlatformPlane {
                 && subject.authEpoch.host === policy.hostEpoch && member?.status === "enabled" && subject.authEpoch.membership === member.membershipEpoch
                 && grant?.status === "enabled" && subject.authEpoch.grant === grant.grantEpoch;
         }).map(recipient => recipient.subscriptionId).sort();
-        return { checkedAt, policyRevision: policy.policyRevision, policyExpiresAt: policy.expiresAt,
-            aclRevision: access.aclRevision, subscriptionIds };
+        const accountAuthorizations = accountRecipients === undefined ? undefined
+            : accountRecipients.filter(({ accountId }) => {
+                if (!access.accounts.has(accountId))
+                    return false;
+                if (policy.mode === "exclusive" && policy.exclusiveOwnerAccountId !== accountId)
+                    return false;
+                const member = policy.members.find(row => row.accountId === accountId);
+                return member?.status === "enabled";
+            }).map(({ accountId }) => ({ accountId, online: onlineAccounts.has(accountId) }))
+                .sort((a, b) => a.accountId.localeCompare(b.accountId));
+        return {
+            checkedAt, policyRevision: policy.policyRevision, policyExpiresAt: policy.expiresAt,
+            aclRevision: access.aclRevision, subscriptionIds,
+            ...(accountAuthorizations !== undefined ? { accountAuthorizations } : {}),
+        };
     }
     /** Load durable state and, on first boot, bootstrap trust from the origin. */
     async start(options = {}) {

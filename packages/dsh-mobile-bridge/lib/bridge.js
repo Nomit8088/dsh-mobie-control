@@ -453,7 +453,7 @@ export class Bridge {
         const platformPlane = await this.startPlatformPlane();
         this.platformPlane = platformPlane;
         if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
-            this.push = platformPlane.createPushReporter(() => this.readyRegistrations(), (id) => pending?.reminderCurrent(id) === true);
+            this.push = platformPlane.createPushReporter(() => this.readyRegistrations(), (id) => pending?.reminderCurrent(id) === true, () => this.readyAccounts());
             this.push.start();
         }
         const transport = new MobileTransport({
@@ -1186,8 +1186,16 @@ export class Bridge {
         }
         return registrations;
     }
+    readyAccounts() {
+        const accounts = new Set();
+        for (const connection of this.transport?.readyConnections() ?? []) {
+            if (connection.platformPrincipal && this.platformCurrent(connection))
+                accounts.add(connection.platformPrincipal.accountId);
+        }
+        return accounts;
+    }
     enqueuePush(event) {
-        this.push?.enqueue(event, this.readyRegistrations());
+        this.push?.enqueue(event, this.readyRegistrations(), this.readyAccounts());
     }
     publishPendingReminder(record, state, expiresAt) {
         const kind = record.kind === "approval" ? "approval/request" : "question/request";

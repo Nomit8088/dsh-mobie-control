@@ -1,4 +1,6 @@
 export declare const PUSH_CAPABILITY: "push/v1";
+export declare const PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER: "x-platform-push-version";
+export declare const PLATFORM_PUSH_CAPABILITIES_VERSION: "2";
 export declare const PLATFORM_PUSH_CAPABILITIES_PATH: "/api/v1/trust/push";
 export declare const PLATFORM_APP_PUSH_CHANNEL_PATH: "/api/v1/app/push/channel";
 export declare const PLATFORM_APP_PUSH_PREFERENCES_PATH: "/api/v1/app/push/preferences";
@@ -11,12 +13,15 @@ export declare const PUSH_EVENT_LIFETIME_MS: number;
 export declare const PUSH_AUTHORIZATION_LIFETIME_MS = 30000;
 export declare const PUSH_MAX_RECIPIENTS = 128;
 export declare const PUSH_KINDS: readonly ["session/turn-ended", "approval/request", "question/request"];
+export declare const PUSH_DEVICE_PROVIDERS: readonly ["fcm"];
+export declare const PUSH_PROVIDERS: readonly ["fcm", "webhook"];
 export type PushKind = typeof PUSH_KINDS[number];
-export type PushProviderName = 'fcm';
+export type PushDeviceProviderName = typeof PUSH_DEVICE_PROVIDERS[number];
+export type PushProviderName = typeof PUSH_PROVIDERS[number];
 export interface PushCapabilities {
     schemaVersion: 1;
     capabilities: [] | [typeof PUSH_CAPABILITY];
-    providers: [] | [PushProviderName];
+    providers: PushProviderName[];
 }
 type PushChannelScope = {
     schemaVersion: 1;
@@ -26,7 +31,7 @@ type PushChannelScope = {
 };
 export type PushChannelRequest = PushChannelScope & ({
     action: 'bind';
-    provider: PushProviderName;
+    provider: PushDeviceProviderName;
     token: string;
 } | {
     action: 'retire';
@@ -59,10 +64,18 @@ export interface PushRecipient {
     registrationId: string;
     subscriptionId: string;
 }
+export interface PushAccountRecipient {
+    accountId: string;
+}
 export interface PushRecipientsResponse {
     schemaVersion: 1;
     policyRevision: number;
     recipients: PushRecipient[];
+    accountRecipients?: PushAccountRecipient[];
+}
+export interface PushAccountAuthorization {
+    accountId: string;
+    online: boolean;
 }
 /** A fresh, complete list of subscriptions still authorized by the host for the event. */
 export interface PushAuthorization {
@@ -72,6 +85,7 @@ export interface PushAuthorization {
     checkedAt: number;
     expiresAt: number;
     subscriptionIds: string[];
+    accountAuthorizations?: PushAccountAuthorization[];
 }
 export type PushTarget = {
     sessionId: string;

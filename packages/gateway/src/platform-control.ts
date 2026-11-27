@@ -1358,6 +1358,39 @@ export class PlatformControl {
     return this.liveLeaseSubject(input, now, false).claims;
   }
 
+  /** Account-level host display name (alias preferred over Bridge-reported displayName). */
+  hostDisplayName(hostId: string): string {
+    const row = this.get<{ entity: string; display_alias: string | null }>(
+      'SELECT entity,display_alias FROM platform_control_hosts WHERE host_id=?', hostId);
+    if (!row) return '未命名电脑';
+    if (row.display_alias) return row.display_alias;
+    const parsed = parsePlatformInstance(JSON.parse(row.entity));
+    return parsed?.displayName || '未命名电脑';
+  }
+
+  /** Account-level eligibility for webhook notifications: active account + approved/enabled host + enabled membership. */
+  webhookAccountEligibility(hostId: string, accountId: string, now: number): {
+    accountEpoch: number; hostEpoch: number; membershipEpoch: number; policyRevision: number; expiresAt: number;
+  } | null {
+    const account = this.account(accountId);
+    if (account?.status !== 'active') return null;
+    let policy: HostPolicySnapshot;
+    try { policy = this.pushPolicy(hostId, now); } catch { return null; }
+    if (policy.mode === 'exclusive' && policy.exclusiveOwnerAccountId !== accountId) return null;
+    const member = this.member(hostId, accountId);
+    if (member?.status !== 'enabled') return null;
+    const inPolicy = policy.members.some(item => item.accountId === accountId
+      && item.status === 'enabled' && item.membershipEpoch === member.membershipEpoch);
+    if (!inPolicy) return null;
+    return {
+      accountEpoch: account.account_epoch,
+      hostEpoch: policy.hostEpoch,
+      membershipEpoch: member.membershipEpoch,
+      policyRevision: policy.policyRevision,
+      expiresAt: policy.expiresAt,
+    };
+  }
+
   leaseEligibility(input: LeaseEligibilityInput): Omit<BusinessLease, 'leaseId'> {
     return this.store.transaction(now => this.liveLeaseSubject(input, now, true).claims);
   }

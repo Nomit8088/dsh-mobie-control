@@ -1,0 +1,249 @@
+import { createHmac } from 'node:crypto';
+import type { PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
+import type { WebhookHttpRequest, WebhookHttpResult } from './platform-webhook-net.ts';
+
+export type WebhookEventKind = PushKind | 'webhook/test';
+
+export interface WebhookNotificationContext {
+  kind: WebhookEventKind;
+  hostId: string;
+  hostDisplayName: string;
+  occurredAt: number;
+  expiresAt: number;
+  deliveryId: string;
+}
+
+export interface WebhookEvaluation {
+  outcome: 'accepted' | 'retry' | 'failed';
+  errorCode: WebhookErrorCode | null;
+  httpStatus: number | null;
+  retryAfterMs?: number;
+}
+
+const EVENT_COPY: Record<WebhookEventKind, { title: string; summary: string; urgent: boolean }> = {
+  'approval/request': {
+    title: '[Cetus] 待审批提醒',
+    summary: '有新的审批请求等待处理，请打开 Cetus App 查看详情。',
+    urgent: true,
+  },
+  'question/request': {
+    title: '[Cetus] 待回答提醒',
+    summary: '有新的提问等待回答，请打开 Cetus App 查看详情。',
+    urgent: true,
+  },
+  'session/turn-ended': {
+    title: '[Cetus] 回合已完成',
+    summary: '会话回合已完成，请打开 Cetus App 查看结果。',
+    urgent: false,
+  },
+  'webhook/test': {
+    title: '[Cetus] 通知通道测试',
+    summary: '这是一条脱敏测试提醒，说明当前 Webhook 通道配置正常。',
+    urgent: false,
+  },
+};
+
+function sanitizeHostName(name: string): string {
+  const cleaned = name.replace(/[\u0000-\u001f\u007f-\u009f]/gu, '').trim();
+  if (!cleaned) return '未命名电脑';
+  return Array.from(cleaned).slice(0, 80).join('');
+}
+
+function formatUtcTime(ms: number): string {
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? String(ms) : d.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+}
+
+function humanBody(context: WebhookNotificationContext): { title: string; body: string; urgent: boolean } {
+  const copy = EVENT_COPY[context.kind];
+  const hostName = sanitizeHostName(context.hostDisplayName);
+  const when = formatUtcTime(context.occurredAt);
+  const body = `电脑：${hostName}\n时间：${when}\n${copy.summary}`;
+  return { title: copy.title, body, urgent: copy.urgent };
+}
+
+/**
+ * Formats strictly desensitized notification payloads for each supported channel.
+ * Zero session content, prompts, commands, approval details, or diffs ever leave Gateway.
+ */
+export function buildWebhookRequest(
+  channel: WebhookChannel,
+  rawUrl: string,
+  secret: string | null,
+  context: WebhookNotificationContext,
+  now: number,
+): WebhookHttpRequest {
+  const { title, body, urgent } = humanBody(context);
+  const textContent = `${title}\n${body}`;
+
+  switch (channel) {
+    case 'feishu': {
+      const payload: Record<string, unknown> = {
+        msg_type: 'text',
+        content: { text: textContent },
+      };
+      if (secret) {
+        const timestamp = String(Math.floor(now / 1000));
+        // Official Feishu bot signing: key = "${timestamp}\n${secret}", empty data, base64.
+        const sign = createHmac('sha256', `${timestamp}\n${secret}`).digest('base64');
+        payload.timestamp = timestamp;
+        payload.sign = sign;
+      }
+      return {
+        url: rawUrl,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(payload),
+      };
+    }
+
+    case 'wecom': {
+      return {
+        url: rawUrl,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          msgtype: 'text',
+          text: { content: textContent },
+        }),
+      };
+    }
+
+    case 'dingtalk': {
+      let targetUrl = rawUrl;
+      if (secret) {
+        const timestamp = String(now);
+        // Official DingTalk bot signing: key = secret, data = "${timestamp}\n${secret}", base64 + URL-encoded query params.
+        const sign = createHmac('sha256', secret).update(`${timestamp}\n${secret}`).digest('base64');
+        const parsed = new URL(rawUrl);
+        parsed.searchParams.set('timestamp', timestamp);
+        parsed.searchParams.set('sign', sign);
+        targetUrl = parsed.toString();
+      }
+      return {
+        url: targetUrl,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          msgtype: 'text',
+          text: { content: textContent },
+        }),
+      };
+    }
+
+    case 'bark': {
+      const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' };
+      if (secret) headers.authorization = `Bearer ${secret}`;
+      return {
+        url: rawUrl,
+        headers,
+        body: JSON.stringify({
+          title,
+          body,
+          group: 'Cetus',
+          level: urgent ? 'timeSensitive' : 'active',
+        }),
+      };
+    }
+
+    case 'gotify': {
+      const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' };
+      if (secret) headers['x-gotify-key'] = secret;
+      return {
+        url: rawUrl,
+        headers,
+        body: JSON.stringify({
+          title,
+          message: body,
+          priority: urgent ? 8 : 5,
+        }),
+      };
+    }
+
+    case 'generic': {
+      const hostDisplayName = sanitizeHostName(context.hostDisplayName);
+      const copy = EVENT_COPY[context.kind];
+      const payload = JSON.stringify({
+        schemaVersion: 1,
+        event: context.kind,
+        host: { hostId: context.hostId, displayName: hostDisplayName },
+        occurredAt: context.occurredAt,
+        expiresAt: context.expiresAt,
+        title: copy.title,
+        summary: copy.summary,
+      });
+      const timestamp = String(Math.floor(now / 1000));
+      const headers: Record<string, string> = {
+        'content-type': 'application/json; charset=utf-8',
+        'x-cetus-event': context.kind,
+        'x-cetus-delivery': context.deliveryId,
+        'x-cetus-timestamp': timestamp,
+      };
+      if (secret) {
+        const sig = createHmac('sha256', secret).update(`${timestamp}.${payload}`).digest('hex');
+        headers['x-cetus-signature-256'] = `sha256=${sig}`;
+      }
+      return { url: rawUrl, headers, body: payload };
+    }
+  }
+}
+
+function tryJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function evaluateWebhookResponse(channel: WebhookChannel, result: WebhookHttpResult): WebhookEvaluation {
+  if (!result.ok) {
+    const retryable = result.errorCode === 'timeout' || result.errorCode === 'network_error';
+    return {
+      outcome: retryable ? 'retry' : 'failed',
+      errorCode: result.errorCode,
+      httpStatus: result.status ?? null,
+      retryAfterMs: result.retryAfterMs,
+    };
+  }
+  const { status, body, retryAfterMs } = result;
+  if (status < 200 || status >= 300) {
+    if (status === 408 || status === 429 || status >= 500) {
+      return {
+        outcome: 'retry',
+        errorCode: status >= 500 ? 'http_5xx' : 'http_4xx',
+        httpStatus: status,
+        retryAfterMs: status === 429 ? Math.max(30_000, retryAfterMs ?? 0) : retryAfterMs,
+      };
+    }
+    return { outcome: 'failed', errorCode: 'http_4xx', httpStatus: status };
+  }
+
+  // Channel-specific application-level error checks (Feishu / WeCom / DingTalk / Bark return HTTP 200 with JSON error code)
+  const json = tryJsonObject(body);
+  switch (channel) {
+    case 'feishu': {
+      if (!json) return { outcome: 'failed', errorCode: 'provider_rejected', httpStatus: status };
+      const ok = json.code === 0 || json.StatusCode === 0;
+      return ok
+        ? { outcome: 'accepted', errorCode: null, httpStatus: status }
+        : { outcome: 'failed', errorCode: 'provider_rejected', httpStatus: status };
+    }
+    case 'wecom':
+    case 'dingtalk': {
+      if (!json || json.errcode !== 0) {
+        return { outcome: 'failed', errorCode: 'provider_rejected', httpStatus: status };
+      }
+      return { outcome: 'accepted', errorCode: null, httpStatus: status };
+    }
+    case 'bark': {
+      if (json && typeof json.code === 'number' && json.code !== 200) {
+        return { outcome: 'failed', errorCode: 'provider_rejected', httpStatus: status };
+      }
+      return { outcome: 'accepted', errorCode: null, httpStatus: status };
+    }
+    case 'gotify':
+    case 'generic':
+      return { outcome: 'accepted', errorCode: null, httpStatus: status };
+  }
+}

@@ -1,6 +1,6 @@
 import { createPrivateKey, sign, type KeyObject } from 'node:crypto';
 import { closeSync, openSync, readSync } from 'node:fs';
-import type { PushProviderData, PushProviderName } from '@dsh-mobile/protocol';
+import type { PushDeviceProviderName, PushProviderData } from '@dsh-mobile/protocol';
 
 export type PushProviderResult = { status: 'accepted' | 'invalid-token' | 'failed' }
   | { status: 'retry'; retryAfterMs?: number };
@@ -9,7 +9,7 @@ export interface PushSender {
   send(message: PushProviderMessage, signal: AbortSignal): Promise<PushProviderResult>;
 }
 export interface PushProvider {
-  readonly name: PushProviderName;
+  readonly name: PushDeviceProviderName;
   /** Acquire any remote credentials before the worker's final authorization check. */
   prepare(signal: AbortSignal): Promise<PushSender>;
 }

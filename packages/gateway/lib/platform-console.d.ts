@@ -15,6 +15,7 @@ export declare const CONSOLE_ROUTES: {
     readonly releases: "/console/releases";
     readonly versions: "/console/versions";
     readonly myVersions: "/me/versions";
+    readonly myWebhooks: "/me/webhooks";
     readonly control: "/admin/control";
     readonly changeProfile: "/me/profile";
     readonly changePassword: "/me/password";
@@ -38,6 +39,7 @@ declare const icons: {
     readonly edit: "<path d=\"m14.5 5.5 4 4M4 20l4.5-1 12-12a2.8 2.8 0 0 0-4-4l-12 12L4 20Z\"/>";
     readonly arrow: "<path d=\"M4 12h15m-6-6 6 6-6 6\"/>";
     readonly search: "<circle cx=\"10.5\" cy=\"10.5\" r=\"5.5\"/><path d=\"m15 15 4 4\"/>";
+    readonly bell: "<path d=\"M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9\"/><path d=\"M13.73 21a2 2 0 0 1-3.46 0\"/>";
 };
 export declare function icon(name: keyof typeof icons): string;
 export declare function mascot(className: string, size: number): string;

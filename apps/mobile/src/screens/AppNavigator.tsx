@@ -13,6 +13,7 @@ import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsAboutScreen, SettingsAppearanceScreen, SettingsNotificationsScreen, SettingsScreen } from "./SettingsScreen.tsx";
+import { WebhookSettingsScreen } from "./WebhookSettingsScreen.tsx";
 import { PlatformAccountScreen } from "./PlatformAccountScreen.tsx";
 import { PlatformComputersScreen, PlatformComputerDetailScreen } from "./PlatformComputersScreen.tsx";
 import { computerPresentation, emptyComputers, noComputersSubscription } from "../store/platform-computers.ts";
@@ -228,6 +229,7 @@ export function AppNavigator() {
     {route.name === "platform_nas" && business && <PlatformNasScreen route={route} business={business} />}
     {route.name === "settings" && <SettingsScreen />}
     {route.name === "settings_notifications" && <SettingsNotificationsScreen />}
+    {route.name === "settings_webhooks" && <WebhookSettingsScreen />}
     {route.name === "settings_appearance" && <SettingsAppearanceScreen />}
     {route.name === "settings_about" && <SettingsAboutScreen />}
     {route.name === "device_control" && <DeviceControlScreen />}

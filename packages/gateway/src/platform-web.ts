@@ -1,9 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isNasDisplayName, isNasResourceId, isPlatformSessionId, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH, PLATFORM_WEB_PROFILE_PATH } from '@dsh-mobile/protocol';
+import {
+  isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId,
+  parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH,
+  PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, type PushKind, type WebhookSaveRequest,
+} from '@dsh-mobile/protocol';
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from './platform-console-relationships.ts';
 import { PlatformNas } from './platform-nas.ts';
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time, type ConsoleContext } from './platform-console.ts';
+import { consoleWebhooks, WEBHOOK_CONSOLE_ROUTES } from './platform-console-webhooks.ts';
 import { PlatformResources, resourceIdCheck } from './platform-resources.ts';
 import { accountResources, resourceChanges, resourcePanel, resourceResult } from './platform-console-resources.ts';
 import { auditIdCheck, consoleAudit } from './platform-console-audit.ts';
@@ -13,9 +18,10 @@ import type { CredentialIssue, PlatformAuth } from './platform-auth.ts';
 import { ControlSyncPendingError, phoneAliasMaxLength, type ControlIntent, type PlatformControl } from './platform-control.ts';
 import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 import { wholeDomainConsent } from './platform-fixed-domain.ts';
-import { accountCheck, checkCsrf, cookie, emptyBody, exact, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, registrationCheck, roleCheck, textCheck } from './platform-http-wire.ts';
+import { accountCheck, checkCsrf, cookie, emptyBody, exact, exactWithOptional, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, registrationCheck, roleCheck, textCheck } from './platform-http-wire.ts';
 import type { PlatformStore } from './platform-store.ts';
 import { PlatformVersionInventory, type PlatformVersionInventoryItem, type PlatformVersionInventoryQuery } from './platform-version.ts';
+import { PlatformWebhook } from './platform-webhook.ts';
 
 const sessionCookie = '__Host-cetus-platform';
 const preauthCookie = '__Host-cetus-csrf';
@@ -35,6 +41,8 @@ const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|ope
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
 const reviewDetail = /^\/console\/(devices|instances)\/([A-Za-z0-9_-]+)\/review\/(op_[A-Za-z0-9_-]{22})$/;
 const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
+const webhookEditPage = /^\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})$/;
+const webhookApiItem = /^\/api\/v1\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})(?:\/(delete|test))?$/;
 const workspaceOperations = new Set(['instance.approval.set', 'registration.approval.set', 'instance.member.set', 'instance.phone-grant.set', 'resource.grant.set']);
 
 type BrowserLoginRow = { login_session_id: string; client_type: 'web' | 'app'; device_key_fingerprint: string | null;
@@ -55,8 +63,9 @@ export class PlatformWeb {
   private readonly resources: PlatformResources;
   private readonly nas: PlatformNas;
   private readonly versions: PlatformVersionInventory;
+  private readonly webhooks: PlatformWebhook;
 
-  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions = new PlatformVersionInventory(store, control), overlay?: PlatformOverlay) {
+  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions = new PlatformVersionInventory(store, control), overlay?: PlatformOverlay, webhooks = new PlatformWebhook(store, control)) {
     this.overlay = overlay;
     this.store = store;
     this.auth = auth;
@@ -64,6 +73,64 @@ export class PlatformWeb {
     this.versions = versions;
     this.resources = new PlatformResources(store, control);
     this.nas = new PlatformNas(store, control);
+    this.webhooks = webhooks;
+  }
+
+  private renderWebhooksPage(context: ConsoleContext, editId?: string, banner?: { kind: 'notice' | 'error'; message: string }): string {
+    const accountId = context.principal.account.accountId;
+    return this.store.transaction(now => {
+      const list = this.webhooks.list(accountId);
+      const edit = editId ? list.webhooks.find(item => item.webhookId === editId) : undefined;
+      requirePlatform(!editId || edit, 'resource/not-found');
+      const hosts = this.control.consoleHosts(accountId, now).map(view => ({ hostId: view.host.hostId, displayName: view.displayName }));
+      return consoleWebhooks(context, { enabled: list.enabled, webhooks: list.webhooks, hosts, now, edit, banner });
+    });
+  }
+
+  private parseWebhookForm(form: Record<string, string>): WebhookSaveRequest {
+    const parsed = exactWithOptional(form, {
+      csrf: textCheck,
+      name: textCheck,
+      channel: isWebhookChannel,
+      url: textCheck,
+      secret: textCheck,
+      cooldownSeconds: textCheck,
+    }, {
+      webhookId: isWebhookId,
+      clearSecret: literal('yes'),
+      hostId: textCheck,
+      kindApproval: literal('yes'),
+      kindQuestion: literal('yes'),
+      kindTurnEnded: literal('yes'),
+      enabled: literal('yes'),
+      whenOfflineOnly: literal('yes'),
+    });
+    const kinds: PushKind[] = [];
+    if (parsed.kindApproval === 'yes') kinds.push('approval/request');
+    if (parsed.kindQuestion === 'yes') kinds.push('question/request');
+    if (parsed.kindTurnEnded === 'yes') kinds.push('session/turn-ended');
+    const hostIds = parsed.hostId && parsed.hostId.trim() !== '' ? [parsed.hostId.trim()] : [];
+    const cooldownRaw = parsed.cooldownSeconds.trim() === '' ? '0' : parsed.cooldownSeconds.trim();
+    requirePlatform(/^\d+$/.test(cooldownRaw));
+    const urlTrimmed = parsed.url.trim();
+    const secretTrimmed = parsed.secret.trim();
+    const candidate: WebhookSaveRequest = {
+      schemaVersion: 1,
+      webhookId: parsed.webhookId ?? null,
+      name: parsed.name.trim(),
+      channel: parsed.channel,
+      url: urlTrimmed === '' ? null : urlTrimmed,
+      secret: secretTrimmed === '' ? null : secretTrimmed,
+      clearSecret: parsed.clearSecret === 'yes',
+      enabled: parsed.enabled === 'yes',
+      hostIds,
+      kinds,
+      whenOfflineOnly: parsed.whenOfflineOnly === 'yes',
+      cooldownSeconds: Number(cooldownRaw),
+    };
+    const validated = parseWebhookSaveRequest(candidate);
+    requirePlatform(validated);
+    return validated;
   }
 
   private versionItems(query: PlatformVersionInventoryQuery = {}): PlatformVersionInventoryItem[] {
@@ -334,15 +401,20 @@ export class PlatformWeb {
     const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
     const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
     const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
+    const webhookEdit = webhookEditPage.exec(path);
+    const webhookApi = webhookApiItem.exec(path);
+    const webhookPage = path === WEBHOOK_CONSOLE_ROUTES.list || webhookEdit !== null;
+    const webhookFormAction = path === WEBHOOK_CONSOLE_ROUTES.save || path === WEBHOOK_CONSOLE_ROUTES.delete || path === WEBHOOK_CONSOLE_ROUTES.test;
     const adminPage = consolePages.has(path) || consoleDetail.test(path) || instanceDetail.test(path) || reviewDetail.test(path) || relationshipDetail.test(path);
-    const known = adminPage || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
+    const known = adminPage || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
+      || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
       || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
       || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
       || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || operationPath || sessionInventoryPath
       || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
     if (!known) return false;
     const session = cookie(req, sessionCookie);
-    if (method === 'GET' && (path === '/' || path === CONSOLE_ROUTES.me || adminPage)
+    if (method === 'GET' && (path === '/' || path === CONSOLE_ROUTES.me || webhookPage || adminPage)
       && (!session || !this.auth.webPrincipal(session, false))) { this.redirect(res, CONSOLE_ROUTES.login); return true; }
     requirePlatform(session, 'auth/invalid');
     const csrf = webCsrf(session);
@@ -359,7 +431,9 @@ export class PlatformWeb {
     const adminPath = adminPage || /^\/(?:api\/v1\/)?admin\//.test(path);
     if (adminPath) requirePlatform(actor.account.role === 'admin', 'permission/denied');
     if (method === 'GET') {
-      if (path === '/' || path === CONSOLE_ROUTES.me || adminPage) htmlResponse(res, 200, this.browserPage(context, path));
+      if (webhookPage) htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
+      else if (path === PLATFORM_WEB_WEBHOOKS_PATH) jsonResponse(res, 200, this.webhooks.list(accountId));
+      else if (path === '/' || path === CONSOLE_ROUTES.me || adminPage) htmlResponse(res, 200, this.browserPage(context, path));
       else if (path === '/api/v1/me') jsonResponse(res, 200, actor);
       else if (path === '/api/v1/admin/users') jsonResponse(res, 200, this.auth.listAccounts(actor));
       else if (sessionInventoryPath) jsonResponse(res, 200, this.control.unassignedSessions(accountId, sessionInventoryPath[1]!));
@@ -381,6 +455,63 @@ export class PlatformWeb {
       return true;
     }
     const input = form ?? await jsonBody(req);
+    if (path === PLATFORM_WEB_WEBHOOKS_PATH) {
+      const payload = parseWebhookSaveRequest(input);
+      requirePlatform(payload);
+      jsonResponse(res, payload.webhookId === null ? 201 : 200, this.webhooks.save(accountId, payload));
+      return true;
+    }
+    if (webhookApi) {
+      const [, webhookId, action] = webhookApi;
+      requirePlatform(isWebhookId(webhookId));
+      if (action === 'delete') {
+        exact(input, {});
+        jsonResponse(res, 200, this.webhooks.remove(accountId, webhookId));
+      } else if (action === 'test') {
+        exact(input, {});
+        jsonResponse(res, 200, await this.webhooks.test(accountId, webhookId));
+      } else {
+        requirePlatform(input !== null && typeof input === 'object' && !Array.isArray(input));
+        const payload = parseWebhookSaveRequest({ ...(input as Record<string, unknown>), webhookId });
+        requirePlatform(payload);
+        jsonResponse(res, 200, this.webhooks.save(accountId, payload));
+      }
+      return true;
+    }
+    if (form && webhookFormAction) {
+      try {
+        if (path === WEBHOOK_CONSOLE_ROUTES.save) {
+          const payload = this.parseWebhookForm(form);
+          const saved = this.webhooks.save(accountId, payload);
+          htmlResponse(res, 200, this.renderWebhooksPage(context, undefined, {
+            kind: 'notice',
+            message: `通知通道「${saved.webhook.name}」已保存。`,
+          }));
+        } else if (path === WEBHOOK_CONSOLE_ROUTES.delete) {
+          const { webhookId } = exact(form, { csrf: textCheck, webhookId: isWebhookId });
+          this.webhooks.remove(accountId, webhookId);
+          htmlResponse(res, 200, this.renderWebhooksPage(context, undefined, {
+            kind: 'notice',
+            message: '通知通道已删除。',
+          }));
+        } else {
+          const { webhookId } = exact(form, { csrf: textCheck, webhookId: isWebhookId });
+          const result = await this.webhooks.test(accountId, webhookId);
+          htmlResponse(res, 200, this.renderWebhooksPage(context, undefined, result.ok
+            ? { kind: 'notice', message: `测试提醒已送达「${result.webhook.name}」。` }
+            : { kind: 'error', message: `测试提醒未送达（错误码：${result.errorCode ?? 'network_error'}${result.httpStatus ? `，HTTP ${result.httpStatus}` : ''}）。请检查目标地址与密钥。` }));
+        }
+      } catch (error) {
+        if (!(error instanceof PlatformHttpError) || error.status >= 500) throw error;
+        const message = error.code === 'rate/limited'
+          ? '已达到数量或频率限制，请稍后重试。'
+          : '配置无效。请确认使用公网 HTTPS 地址、已选至少一项订阅事件，且 Gotify 通道填写了 App Token。';
+        htmlResponse(res, error.status, this.renderWebhooksPage(context, isWebhookId(form.webhookId) ? form.webhookId : undefined, {
+          kind: 'error', message,
+        }));
+      }
+      return true;
+    }
     if (form && path === relationshipControlPath) {
       try { this.redirect(res, this.saveNas(form, session)); }
       catch (error) {

@@ -220,7 +220,7 @@ export class PlatformPush {
       const capability = await account.getPushCapabilities(signal);
       if (!current()) return false;
       if (!capability.ok && capability.recoverable && capability.status !== 404) return true;
-      const enabled = capability.ok && capability.value.capabilities[0] === PUSH_CAPABILITY && capability.value.providers[0] === "fcm";
+      const enabled = capability.ok && capability.value.capabilities[0] === PUSH_CAPABILITY && capability.value.providers.includes("fcm");
       this.features = { enabled, scopeKey, expiresAt: Date.now() + (enabled || capability.ok ? CAPABILITY_TTL_MS : 30_000) };
     }
     if (!this.features.enabled || state.status === "playServicesUnavailable") {

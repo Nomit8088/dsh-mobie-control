@@ -3,13 +3,14 @@ import type { SQLInputValue } from 'node:sqlite';
 import {
   PLATFORM_CLOCK_TOLERANCE_MS, platformCanonicalJson, PUSH_AUTHORIZATION_LIFETIME_MS, PUSH_CAPABILITY,
   PUSH_EVENT_LIFETIME_MS, PUSH_HOST_PRESENCE_MS, PUSH_KINDS, PUSH_MAX_RECIPIENTS, type PushCapabilities, type PushChannelRequest,
-  type PushChannelResponse, type PushEventRequest, type PushEventResponse, type PushKind, type PushPreferencesRequest,
-  type PushPreferencesResponse, type PushPublishRequest, type PushRecipientsResponse, type PushResolveResponse, type PushStatusResponse,
+  type PushChannelResponse, type PushDeviceProviderName, type PushEventRequest, type PushEventResponse, type PushKind, type PushPreferencesRequest,
+  type PushPreferencesResponse, type PushProviderName, type PushPublishRequest, type PushRecipientsResponse, type PushResolveResponse, type PushStatusResponse,
 } from '@dsh-mobile/protocol';
 import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 import type { PlatformControl } from './platform-control.ts';
 import type { PushProvider, PushProviderMessage, PushProviderResult } from './platform-push-provider.ts';
 import type { PlatformStore } from './platform-store.ts';
+import { PlatformWebhook } from './platform-webhook.ts';
 
 const MAX_CHANNELS = 4_096;
 const MAX_PREFERENCES = 16_384;
@@ -27,7 +28,7 @@ const MAX_BATCH = 24;
 export type PushAppIdentity = { accountId: string; loginId: string; deviceId: string; keyFingerprint: string; registrationId: string };
 type Channel = {
   registration_id: string; login_id: string; account_id: string; device_id: string; key_fingerprint: string;
-  registration_epoch: number; generation: number; provider: 'fcm'; token: string | null; bound_at: number; invalid_token_digest: string | null;
+  registration_epoch: number; generation: number; provider: PushDeviceProviderName; token: string | null; bound_at: number; invalid_token_digest: string | null;
 };
 type Subscription = { subscription_id: string; registration_id: string; host_id: string; kind: PushKind; enabled_at: number };
 type StoredEvent = {
@@ -71,16 +72,36 @@ export class PlatformPush {
 
   private readonly store: PlatformStore;
   private readonly control: PlatformControl;
-  private readonly provider?: PushProvider;
+  private readonly providers: ReadonlyMap<PushDeviceProviderName, PushProvider>;
+  readonly webhooks: PlatformWebhook;
 
-  constructor(store: PlatformStore, control: PlatformControl, provider?: PushProvider) {
+  constructor(store: PlatformStore, control: PlatformControl, provider?: PushProvider | readonly PushProvider[] | null,
+    webhooks = new PlatformWebhook(store, control)) {
     this.store = store;
     this.control = control;
-    this.provider = provider;
+    const list = provider == null ? [] : Array.isArray(provider) ? provider : [provider];
+    this.providers = new Map(list.map(item => [item.name, item]));
+    this.webhooks = webhooks;
   }
 
-  capabilities(): PushCapabilities {
-    return this.provider ? { schemaVersion: 1, capabilities: [PUSH_CAPABILITY], providers: [this.provider.name] }
+  private hasDeviceProvider(): boolean {
+    return this.providers.size > 0;
+  }
+
+  private hasAnyProvider(): boolean {
+    return this.providers.size > 0 || this.webhooks.enabled;
+  }
+
+  capabilities(v2 = false): PushCapabilities {
+    if (!v2) {
+      const fcm = this.providers.get('fcm');
+      return fcm ? { schemaVersion: 1, capabilities: [PUSH_CAPABILITY], providers: [fcm.name] }
+        : { schemaVersion: 1, capabilities: [], providers: [] };
+    }
+    const names: PushProviderName[] = [...this.providers.keys()];
+    if (this.webhooks.enabled) names.push('webhook');
+    return names.length > 0
+      ? { schemaVersion: 1, capabilities: [PUSH_CAPABILITY], providers: names }
       : { schemaVersion: 1, capabilities: [], providers: [] };
   }
 
@@ -163,7 +184,7 @@ export class PlatformPush {
       }
     }
     if (input.action === 'bind') {
-      requirePlatform(this.provider?.name === input.provider, 'authority/unavailable');
+      requirePlatform(this.providers.has(input.provider), 'authority/unavailable');
       requirePlatform(previous?.invalid_token_digest !== sha256(input.token), 'revision/conflict');
     }
     const active = input.action === 'bind';
@@ -186,14 +207,15 @@ export class PlatformPush {
         key_fingerprint=excluded.key_fingerprint,registration_epoch=excluded.registration_epoch,generation=excluded.generation,
         provider=excluded.provider,token=excluded.token,bound_at=excluded.bound_at,invalid_token_digest=excluded.invalid_token_digest`,
       identity.registrationId, identity.loginId, identity.accountId, identity.deviceId, identity.keyFingerprint, phone.registrationEpoch,
-      input.channelGeneration, 'fcm', input.action === 'bind' ? input.token : null, stable ? previous.bound_at : now,
+      input.channelGeneration, input.action === 'bind' ? input.provider : (previous?.provider ?? 'fcm'),
+      input.action === 'bind' ? input.token : null, stable ? previous.bound_at : now,
       input.action === 'retire' ? previous?.invalid_token_digest ?? null : null);
       return { schemaVersion: 1, channelGeneration: input.channelGeneration, active };
     });
   }
 
   private hostAvailable(hostId: string, policyRevision: number, now: number): boolean {
-    return !!this.provider && !!this.get(`SELECT 1 FROM platform_push_hosts WHERE host_id=? AND policy_revision=? AND observed_until>?`,
+    return this.hasDeviceProvider() && !!this.get(`SELECT 1 FROM platform_push_hosts WHERE host_id=? AND policy_revision=? AND observed_until>?`,
       hostId, policyRevision, now);
   }
 
@@ -219,7 +241,7 @@ export class PlatformPush {
     const kinds = PUSH_KINDS.filter(kind => input.kinds.includes(kind));
     const serialized = platformCanonicalJson(kinds);
     if (kinds.length > 0) {
-      requirePlatform(this.provider?.name === channel.provider && channel.token, 'authority/unavailable');
+      requirePlatform(this.providers.has(channel.provider) && channel.token, 'authority/unavailable');
       const policy = this.control.pushPolicy(hostId, now);
       this.control.pushEligibility({ ...identity, hostId, loginSessionId: identity.loginId }, now);
       requirePlatform(this.hostAvailable(hostId, policy.policyRevision, now), 'authority/unavailable');
@@ -260,7 +282,7 @@ export class PlatformPush {
   }
 
   private eligibleChannel(channel: Channel | undefined, hostId: string, policyRevision: number, now: number) {
-    if (!channel?.token || channel.provider !== this.provider?.name
+    if (!channel?.token || !this.providers.has(channel.provider)
       || this.latestLogin(channel.device_id, channel.key_fingerprint) !== channel.login_id) return null;
     const phone = this.control.overlayPhone(channel.account_id, channel.registration_id);
     if (phone?.deviceId !== channel.device_id || phone.deviceKeyFingerprint !== channel.key_fingerprint
@@ -272,21 +294,29 @@ export class PlatformPush {
     return claims;
   }
 
-  recipients(hostId: string, kind: PushKind, now: number): PushRecipientsResponse {
-    requirePlatform(this.provider, 'authority/unavailable');
+  recipients(hostId: string, kind: PushKind, now: number, v2 = false): PushRecipientsResponse {
+    requirePlatform(v2 ? this.hasAnyProvider() : this.hasDeviceProvider(), 'authority/unavailable');
     const policy = this.control.pushPolicy(hostId, now);
-    const subscriptions = this.all<Subscription>(`SELECT s.* FROM platform_push_subscriptions s
-      JOIN platform_push_channels c ON c.registration_id=s.registration_id
-      WHERE s.host_id=? AND s.kind=? AND c.token IS NOT NULL ORDER BY s.registration_id`, hostId, kind);
-    const recipients = subscriptions.flatMap(row => {
-      const claims = this.eligibleChannel(this.channel(row.registration_id), hostId, policy.policyRevision, now);
-      return claims ? [{ accountId: claims.accountId, registrationId: claims.registrationId, subscriptionId: row.subscription_id }] : [];
-    });
+    const recipients = this.hasDeviceProvider()
+      ? this.all<Subscription>(`SELECT s.* FROM platform_push_subscriptions s
+          JOIN platform_push_channels c ON c.registration_id=s.registration_id
+          WHERE s.host_id=? AND s.kind=? AND c.token IS NOT NULL ORDER BY s.registration_id`, hostId, kind)
+        .flatMap(row => {
+          const claims = this.eligibleChannel(this.channel(row.registration_id), hostId, policy.policyRevision, now);
+          return claims ? [{ accountId: claims.accountId, registrationId: claims.registrationId, subscriptionId: row.subscription_id }] : [];
+        })
+      : [];
     requirePlatform(recipients.length <= PUSH_MAX_RECIPIENTS, 'rate/limited');
+    const accountRecipients = v2 && this.webhooks.enabled ? this.webhooks.accountRecipients(hostId, kind, now) : undefined;
     this.run(`INSERT INTO platform_push_hosts VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET
       policy_revision=excluded.policy_revision,observed_until=excluded.observed_until`, hostId, policy.policyRevision,
     Math.min(now + PUSH_HOST_PRESENCE_MS, policy.expiresAt));
-    return { schemaVersion: 1, policyRevision: policy.policyRevision, recipients };
+    return {
+      schemaVersion: 1,
+      policyRevision: policy.policyRevision,
+      recipients,
+      ...(accountRecipients !== undefined ? { accountRecipients } : {}),
+    };
   }
 
   private checkNewEvent(hostId: string): void {
@@ -308,6 +338,7 @@ export class PlatformPush {
           this.run('UPDATE platform_push_events SET revoked=1 WHERE host_id=? AND event_id=?', hostId, input.eventId);
           this.run(`UPDATE platform_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
             WHERE host_id=? AND event_id=? AND state<>'invalidated'`, hostId, input.eventId);
+          this.webhooks.revokeEvent(hostId, input.eventId);
         }
         return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
       }
@@ -326,11 +357,12 @@ export class PlatformPush {
       this.run(`UPDATE platform_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
         WHERE host_id=? AND state<>'invalidated' AND event_id IN (SELECT event_id FROM platform_push_events
           WHERE host_id=? AND session_id=? AND acl_revision<?)`, hostId, hostId, sessionId, revision);
+      this.webhooks.invalidateByAcl(hostId, sessionId, revision);
     }
   }
 
   private publish(hostId: string, input: PushPublishRequest, previous: StoredEvent | undefined, now: number): PushEventResponse {
-    requirePlatform(this.provider, 'authority/unavailable');
+    requirePlatform(this.hasAnyProvider(), 'authority/unavailable');
     const policy = this.control.pushPolicy(hostId, now);
     const authorization = input.authorization;
     requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now
@@ -339,7 +371,14 @@ export class PlatformPush {
       && (policy.mode === 'exclusive') === (authorization.aclRevision === null), 'revision/conflict');
     const targetDigest = digest([input.kind, input.sessionId, input.pendingId ?? null, input.occurredAt, input.expiresAt]);
     const subscriptionIds = [...authorization.subscriptionIds].sort();
-    const authDigest = digest({ ...authorization, subscriptionIds });
+    const accountAuthorizations = authorization.accountAuthorizations
+      ? [...authorization.accountAuthorizations].sort((a, b) => a.accountId.localeCompare(b.accountId))
+      : undefined;
+    const authDigest = digest({
+      ...authorization,
+      subscriptionIds,
+      ...(accountAuthorizations !== undefined ? { accountAuthorizations } : {}),
+    });
     requirePlatform(!previous || previous.target_digest === targetDigest, 'operation/conflict');
     requirePlatform(!previous?.revision || authorization.revision >= previous.revision, 'revision/conflict');
     if (previous?.revision === authorization.revision) {
@@ -381,6 +420,7 @@ export class PlatformPush {
         VALUES(?,?,?,?,?,?,?,?,'queued',?)`, opaqueId('pd_'), hostId, input.eventId, subscription.subscription_id,
       channel.registration_id, channel.login_id, channel.generation, epochs, now);
     }
+    this.webhooks.enqueueForEvent(hostId, input, now);
     return this.eventStats(hostId, input.eventId, authorization.revision);
   }
 
@@ -389,7 +429,16 @@ export class PlatformPush {
       count(CASE WHEN state IN ('queued','sending') THEN 1 END) AS queued,
       count(accepted_at) AS accepted, count(CASE WHEN state='invalidated' THEN 1 END) AS invalidated
       FROM platform_push_deliveries WHERE host_id=? AND event_id=?`, hostId, eventId)!;
-    return { schemaVersion: 1, eventId, state: 'recorded', authorizationRevision, ...counts };
+    const hookCounts = this.webhooks.eventStats(hostId, eventId);
+    return {
+      schemaVersion: 1,
+      eventId,
+      state: 'recorded',
+      authorizationRevision,
+      queued: counts.queued + hookCounts.queued,
+      accepted: counts.accepted + hookCounts.accepted,
+      invalidated: counts.invalidated + hookCounts.invalidated,
+    };
   }
 
   private delivery(id: string): Delivery | undefined {
@@ -456,9 +505,10 @@ export class PlatformPush {
     this.run(`UPDATE platform_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
       WHERE state IN ('queued','sending') AND EXISTS (SELECT 1 FROM platform_push_events e WHERE e.host_id=platform_push_deliveries.host_id
         AND e.event_id=platform_push_deliveries.event_id AND e.expires_at<=?)`, now);
+    this.webhooks.reap(now);
   }
 
-  private claim(): Claim | null {
+  private claim(): (Claim & { provider: PushDeviceProviderName }) | null {
     const now = this.store.trustedNow();
     const due = `SELECT d.* FROM platform_push_deliveries d JOIN platform_push_events e USING(host_id,event_id)
       WHERE ((d.state='queued' AND d.next_at<=?) OR (d.state='sending' AND d.claim_until<=?))
@@ -467,14 +517,15 @@ export class PlatformPush {
     return this.store.transaction(time => {
       const row = this.get<Delivery>(due, time, time, time, time);
       if (!row) return null;
-      if (row.attempts >= MAX_ATTEMPTS || !this.authorizeDelivery(row, time)) {
+      const live = row.attempts < MAX_ATTEMPTS ? this.authorizeDelivery(row, time) : null;
+      if (!live) {
         this.invalidateDelivery(row.delivery_id);
         return null;
       }
       const attemptId = opaqueId('pa_');
       this.run(`UPDATE platform_push_deliveries SET state='sending',claim_until=?,attempt_id=?,attempts=attempts+1
         WHERE delivery_id=?`, time + CLAIM_MS, attemptId, row.delivery_id);
-      return { deliveryId: row.delivery_id, attemptId, attempts: row.attempts + 1 };
+      return { deliveryId: row.delivery_id, attemptId, attempts: row.attempts + 1, provider: live.channel.provider };
     });
   }
 
@@ -545,11 +596,22 @@ export class PlatformPush {
       this.store.transaction(now => this.reap(now));
       this.maintenanceAt = performance.now() + MAINTENANCE_MS;
     }
-    if (!this.provider) return;
-    for (let index = 0; index < MAX_BATCH && !this.stopping.signal.aborted; index++) {
-      const claim = this.claim();
-      if (!claim) return;
-      await this.deliver(this.provider, claim);
+    if (this.hasDeviceProvider()) {
+      for (let index = 0; index < MAX_BATCH && !this.stopping.signal.aborted; index++) {
+        const claim = this.claim();
+        if (!claim) break;
+        const provider = this.providers.get(claim.provider);
+        if (!provider) {
+          this.store.transaction(() => this.invalidateDelivery(claim.deliveryId));
+          continue;
+        }
+        await this.deliver(provider, claim);
+      }
+    }
+    if (this.webhooks.enabled) {
+      for (let index = 0; index < MAX_BATCH && !this.stopping.signal.aborted; index++) {
+        if (!await this.webhooks.drainOne(this.stopping.signal)) break;
+      }
     }
   }
 
@@ -560,7 +622,7 @@ export class PlatformPush {
         // The durable claim expires if storage or trusted time is unavailable.
       }).finally(() => { this.running = undefined; });
     };
-    this.timer = setInterval(tick, this.provider ? 1_000 : MAINTENANCE_MS);
+    this.timer = setInterval(tick, this.hasAnyProvider() ? 1_000 : MAINTENANCE_MS);
     this.timer.unref();
     tick();
   }

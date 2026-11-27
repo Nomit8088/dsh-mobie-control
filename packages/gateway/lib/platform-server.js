@@ -7,6 +7,7 @@ import { MAX_ARTIFACT_BYTES } from "./updates.js";
 import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformApi } from "./platform-api.js";
 import { PlatformPush } from "./platform-push.js";
+import { PlatformWebhook } from "./platform-webhook.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { LeasePermissionError, PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { PlatformControl } from "./platform-control.js";
@@ -112,7 +113,8 @@ export async function startPlatform(options) {
             releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey, { apkSignature: options.distribution.apkSignature });
             releases.recover();
         }
-        const push = new PlatformPush(store, control, options.pushProvider);
+        const webhooks = new PlatformWebhook(store, control, options.webhookPush);
+        const push = new PlatformPush(store, control, options.pushProvider, webhooks);
         const api = new PlatformApi(store, auth, control, signing, releases, overlay, push);
         const expectedHost = new URL(options.origin).host;
         const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,

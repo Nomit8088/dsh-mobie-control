@@ -7,7 +7,7 @@ export const CONSOLE_ROUTES = {
     home: '/', login: '/login', activate: '/activate', reset: '/reset', logout: '/logout',
     overview: '/console', users: '/console/users', devices: '/console/devices', instances: '/console/instances',
     operations: '/console/operations', audit: '/console/audit', me: '/me', releases: '/console/releases',
-    versions: '/console/versions', myVersions: '/me/versions', control: '/admin/control',
+    versions: '/console/versions', myVersions: '/me/versions', myWebhooks: '/me/webhooks', control: '/admin/control',
     changeProfile: '/me/profile', changePassword: '/me/password', createAccount: '/admin/users/create',
     account: (accountId, action) => `/admin/users/${encodeURIComponent(accountId)}/${action}`,
 };
@@ -34,6 +34,7 @@ const icons = {
     edit: '<path d="m14.5 5.5 4 4M4 20l4.5-1 12-12a2.8 2.8 0 0 0-4-4l-12 12L4 20Z"/>',
     arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
     search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/>',
+    bell: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
 };
 export function icon(name) {
     return `<svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
@@ -46,7 +47,7 @@ const sections = [
     [routes.users, '账号', 'users'], [routes.devices, '设备', 'computer'],
     [routes.instances, 'DSH 实例', 'instances'], [routes.releases, '版本管理', 'releases'], [routes.operations, '操作与审计', 'operations'],
 ];
-const personalSections = [[routes.me, '个人中心', 'users'], [routes.myVersions, '我的版本', 'releases']];
+const personalSections = [[routes.me, '个人中心', 'users'], [routes.myWebhooks, '通知通道', 'bell'], [routes.myVersions, '我的版本', 'releases']];
 const accountRoles = { admin: '管理员', user: '普通用户' };
 const accountStates = { active: '已启用', disabled: '已停用', invited: '待激活' };
 export function page(title, content, context, current, script = '', headingActions = '') {
@@ -58,7 +59,8 @@ export function page(title, content, context, current, script = '', headingActio
     const section = menu.find(([path]) => path === group)?.[1] ?? '个人中心';
     const tabs = group === routes.operations ? [[routes.operations, '操作记录'], [routes.audit, '审计日志']]
         : group === routes.releases ? [[routes.releases, '发布目录'], [routes.versions, '版本清单']]
-            : group === routes.me || group === routes.myVersions ? [[routes.me, '个人中心'], [routes.myVersions, '我的版本']] : [];
+            : group === routes.me || group === routes.myVersions || group === routes.myWebhooks
+                ? [[routes.me, '个人中心'], [routes.myWebhooks, '通知通道'], [routes.myVersions, '我的版本']] : [];
     const sidebar = account ? `<aside class="sidebar">${brand}<nav class="side" aria-label="主导航">${menu.map(([path, label, glyph]) => `<a href="${path}"${path === current ? ' aria-current="page"' : path === group ? ' class="selected"' : ''}>${icon(glyph)}<span>${label}</span></a>`).join('')}</nav>
     <a class="person" href="${routes.me}"><span class="avatar" aria-hidden="true">${escape(Array.from(account.displayName)[0] ?? '我')}</span><span class="person-name">${escape(account.displayName)}<small>${accountRoles[account.role]}</small></span>${icon('arrow')}</a></aside>` : '';
     const heading = `<div class="page-heading"><h1>${escapedTitle}</h1>${headingActions ? `<div class="actions">${headingActions}</div>` : ''}</div>`;
