@@ -37,7 +37,8 @@ import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } 
  */
 export type ScreenRoute =
   | { name: "home" }
-  | { name: "settings" | "settings_notifications" | "settings_webhooks" | "settings_appearance" | "settings_about" }
+  | { name: "settings" | "settings_notifications" | "settings_appearance" | "settings_about" }
+  | { name: "settings_webhooks"; hostId?: string }
   | { name: "platform_account" }
   | { name: "computers" }
   | { name: "computer_detail"; hostId: string }
@@ -221,7 +222,15 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
       navigate(route) {
         const routes = get().routes;
         const top = routes[routes.length - 1];
-        if (top?.name === route.name && (route.name !== "computer_detail" || (top.name === "computer_detail" && top.hostId === route.hostId))) return;
+        if (top?.name === route.name) {
+          if (route.name === "computer_detail" && top.name === "computer_detail") {
+            if (top.hostId === route.hostId) return;
+          } else if (route.name === "settings_webhooks" && top.name === "settings_webhooks") {
+            if (top.hostId === route.hostId) return;
+          } else {
+            return;
+          }
+        }
         set({ routes: [...routes, route] });
       },
 

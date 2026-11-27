@@ -45,6 +45,7 @@ const paths = {
   wifi: 'M2 8a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0m-11 4q4-4 8 0m-4 4h.01',
   battery: 'M2 7h18v10H2zm20 3v4M5 10h11v4H5z', info: 'M12 10v7m0-10h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z',
   stop: 'M7 7h10v10H7z', mic: 'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0Zm-3 6v1a6 6 0 0 0 12 0v-1m-6 7v3m-3 0h6',
+  bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',
 };
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"></path></svg>`;
@@ -72,6 +73,38 @@ function freshState(scenario = 'multiple') {
     update: 'idle', progress: 0, updateCase: 'available', files: [], assistant: [], assistantModel: '', subpageBack: 'settings',
     pendingFocus: '', approvalConfirm: false, chatScroll: new Map(), draftFiles: new Map(),
     overview: null, overviewBusy: false, ack: 'accepted', following: true, chatNotice: '', demo: null,
+    detailHostId: '', webhookBack: 'notifications', webhookHostId: '', webhookScopeFilter: 'all',
+    webhookDraft: null, computerPrefs: {},
+    webhooks: [
+      {
+        id: 'wh_demo_1',
+        name: '工作飞书群',
+        channel: 'feishu',
+        urlMask: 'https://open.feishu.cn/open-apis/***',
+        hasSecret: true,
+        enabled: true,
+        hostIds: ['desk'],
+        kinds: ['approval/request', 'question/request'],
+        whenOfflineOnly: true,
+        cooldownSeconds: 0,
+        circuitOpen: false,
+        lastError: '',
+      },
+      {
+        id: 'wh_demo_2',
+        name: '个人 Bark',
+        channel: 'bark',
+        urlMask: 'https://api.day.app/***',
+        hasSecret: false,
+        enabled: true,
+        hostIds: [],
+        kinds: ['approval/request', 'question/request', 'session/turn-ended'],
+        whenOfflineOnly: true,
+        cooldownSeconds: 30,
+        circuitOpen: false,
+        lastError: '',
+      },
+    ],
   };
 }
 let state = freshState();
@@ -83,7 +116,7 @@ const session = (id = state.session) => host()?.sessions.find((item) => item.id 
 const workspaceName = (id) => host()?.workspaces.find((item) => item.id === id)?.name ?? '未分组';
 const draftKey = () => `${state.host}/${state.session}`;
 const listedHosts = () => state.scenario === 'none' || state.scenario === 'query-error' ? [] : state.scenario === 'single' ? state.hosts.filter((item) => item.id === 'desk' || item.status === 'offline') : state.hosts;
-const stepForRoute = () => state.route === 'home' && state.host ? 'sessions' : ['device', 'assistant'].includes(state.route) ? 'settings' : state.route;
+const stepForRoute = () => state.route === 'home' && state.host ? 'sessions' : ['device', 'assistant', 'notifications', 'computers', 'computer_detail', 'webhooks'].includes(state.route) ? 'settings' : state.route;
 
 function later(fn, delay) {
   const owner = generation;
@@ -131,7 +164,7 @@ function render(focus = false) {
   const openGroups = new Set(transcriptId && screen.dataset.transcript === transcriptId ? [...screen.querySelectorAll('.tool-group[open]')].map((group) => group.dataset.message) : []);
   applyAppearance();
   drawControls();
-  const views = { login: loginPage, admission: admissionPage, home: homePage, chat: chatPage, demo: demoPage, settings: settingsPage, device: devicePage, assistant: assistantPage };
+  const views = { login: loginPage, admission: admissionPage, home: homePage, chat: chatPage, demo: demoPage, settings: settingsPage, device: devicePage, assistant: assistantPage, notifications: notificationsPage, computers: computersPage, computer_detail: computerDetailPage, webhooks: webhooksPage };
   screen.innerHTML = views[state.route]();
   screen.dataset.route = state.route;
   screen.dataset.transcript = transcriptId;
@@ -140,7 +173,7 @@ function render(focus = false) {
   if (scroller) scroller.scrollTop = routeChanged ? (state.route === 'home' ? state.scroll.get(state.host) ?? 0 : 0) : previous;
   const rail = $('.computer-rail', screen);
   if (rail) rail.scrollLeft = state.hostScroll;
-  $('#screen-caption').textContent = `Cetus · ${{ login: '登录平台账号', admission: '手机接入', home: state.host ? `${host().name} · 工作区与会话` : '选择电脑', chat: '独立会话窗口', demo: '离线演示', settings: '设置', device: '手机能力与授权', assistant: '本地助手' }[state.route]}`;
+  $('#screen-caption').textContent = `Cetus · ${{ login: '登录平台账号', admission: '手机接入', home: state.host ? `${host().name} · 工作区与会话` : '选择电脑', chat: '独立会话窗口', demo: '离线演示', settings: '设置', device: '手机能力与授权', assistant: '本地助手', notifications: '通知与后台', computers: '电脑管理', computer_detail: '电脑设置', webhooks: 'Webhook 离线提醒' }[state.route]}`;
   syncLatestShortcut();
   if (focus && !modal.open) $('h2', screen)?.focus({ preventScroll: true });
   else if (!routeChanged && editingMessage && !modal.open) {
@@ -458,9 +491,118 @@ function updateCard() {
 function settingsPage() {
   return `${titled('设置')}<div class="scroll pad stack">
     <section class="card stack tight"><h3>平台账号</h3><p class="sub">${esc(state.account)}</p><h3>托管网络</h3><p class="sub">手机已登记，托管网络就绪</p>${button('刷新托管网络状态', 'network-refresh', { style: 'small' })}${button(state.platformDiagnostics ? '收起平台诊断' : '查看平台诊断', 'platform-diagnostics', { style: 'small' })}${state.platformDiagnostics ? '<p class="sub">演示 · 平台账号会话有效<br>手机登记有效 · 托管网络就绪</p>' : ''}${button('退出平台账号', 'logout', { style: 'danger small' })}</section>
-    <section class="stack tight">${row('手机能力与授权', 'device', { arrow: true })}<div class="card stack tight"><h3>按来源管理手机权限</h3><p class="sub">在权限中心选择来源与实际资源，可分别管理文件目录、相册与日历；随时撤销。</p>${button('打开手机能力与授权', 'device', { style: 'small' })}</div></section>
+    <section class="stack tight"><h3 class="section-label">通用</h3><div class="card">${row('通知与后台', 'notifications', { note: '系统通知权限、Webhook 与后台连接', symbol: 'bell', arrow: true })}${row('手机能力与授权', 'device', { note: '按本机助手或配对电脑分别授权', symbol: 'phone', arrow: true })}</div></section>
     <section class="stack tight"><h3 class="section-label">外观与显示</h3><div class="card stack">${segment('深色模式', 'theme', state.theme, [['system','跟随系统'], ['light','浅色'], ['dark','深色']])}${segment('字号大小', 'font', state.font, [['small','小'], ['standard','标准'], ['large','大']])}<div class="split"><div><h3>简化渲染</h3><p class="sub">减少阴影与图层效果</p></div>${toggle('简化渲染', 'simplify', state.simple)}</div></div></section>
     <section class="stack tight"><h3 class="section-label">关于</h3><div class="card stack tight"><h3>Cetus v${esc(fixture.version)} (${fixture.versionCode})</h3><p class="sub">DeepSeek Harness 原生移动端控制台</p></div>${updateCard()}<div class="card stack tight"><h3>诊断</h3>${button(state.diagnostics ? '收起诊断' : '查看诊断', 'diagnostics', { style: 'small' })}${state.diagnostics ? '<p class="sub">演示运行正常 · 当前平台 Gateway 可访问</p>' : ''}</div></section></div>`;
+}
+const webhookChannelLabels = { feishu: '飞书', wecom: '企业微信', dingtalk: '钉钉', bark: 'Bark', gotify: 'Gotify', generic: '通用' };
+const webhookKindLabels = { 'approval/request': '待审批', 'question/request': '待回答', 'session/turn-ended': '回合完成' };
+const webhookMatchesHost = (hook, hostId) => hook.hostIds.length === 0 || hook.hostIds.includes(hostId);
+function summarizeWebhooks(hostId = '') {
+  const matched = hostId ? state.webhooks.filter((item) => webhookMatchesHost(item, hostId)) : state.webhooks;
+  const enabled = matched.filter((item) => item.enabled);
+  if (matched.length === 0) return { value: '未配置', note: '飞书、企业微信、钉钉、Bark、Gotify、通用 Webhook' };
+  if (enabled.length === 0) return { value: '已停用', note: `已关联 ${matched.length} 个通道，当前均已停用` };
+  const channels = [...new Set(enabled.map((item) => webhookChannelLabels[item.channel]))].join('、');
+  return { value: `${enabled.length} 个已启用`, note: hostId ? `已关联 ${channels}` : `已启用：${channels}` };
+}
+function notificationsPage() {
+  const summary = summarizeWebhooks();
+  return `${titled('通知与后台')}<div class="scroll pad stack">
+    <section class="stack tight"><h3 class="section-label">系统通知</h3><div class="card">${row('系统通知权限', 'network-refresh', { note: '已允许' })}${row('试发通知', 'test-local-notify', { note: '使用会话结果通道', symbol: 'bell' })}</div></section>
+    <section class="stack tight"><h3 class="section-label">独立推送</h3><div class="card">${row('推送通道', 'notifications', { note: 'FCM 未配置（使用 Webhook 离线提醒）' })}${row('Webhook 离线提醒', 'open-webhooks', { note: `${summary.value} · ${summary.note}`, symbol: 'bell', arrow: true })}${row('管理各电脑的提醒', 'open-computers', { symbol: 'laptop', arrow: true })}</div></section>
+    <section class="stack tight"><h3 class="section-label">后台连接</h3><div class="card">${row('本机前台服务', 'notifications', { note: '运行中' })}${row('管理各电脑的连接', 'open-computers', { symbol: 'laptop', arrow: true })}</div></section>
+  </div>`;
+}
+function computersPage() {
+  const rowsHtml = state.hosts.map((computer) => {
+    const status = computer.status === 'online' ? (computer.id === state.host ? '当前连接' : '电脑在线 · 手机未连接') : '电脑离线';
+    return row(computer.name, 'open-computer-detail', { value: computer.id, note: `${computer.mode} · ${status}`, symbol: 'laptop', arrow: true });
+  }).join('');
+  return `${titled('电脑管理', { back: 'back-notifications' })}<div class="scroll pad stack">
+    <section class="stack tight"><h3 class="section-label">当前账号的电脑</h3><div class="card">${rowsHtml}</div></section>
+  </div>`;
+}
+function computerPref(hostId) {
+  return state.computerPrefs[hostId] ?? { background: true, reminders: true, push: true };
+}
+function computerDetailPage() {
+  const target = state.hosts.find((item) => item.id === state.detailHostId) ?? state.hosts[0];
+  const pref = computerPref(target.id);
+  const summary = summarizeWebhooks(target.id);
+  const status = target.status === 'online' ? (target.id === state.host ? '当前连接' : '电脑在线 · 手机未连接') : '电脑离线';
+  return `${titled('电脑设置', { back: 'open-computers' })}<div class="scroll pad stack">
+    <section class="card stack tight"><h3>${esc(target.name)}</h3><p class="sub">${esc(target.mode)} · ${esc(status)}</p></section>
+    <section class="stack tight"><h3 class="section-label">连接</h3><div class="card stack">
+      <div class="split"><div><h3>后台长连接</h3><p class="sub">${pref.background ? '后台已连接' : '已关闭'}</p></div>${toggle('后台长连接', 'toggle-host-bg', pref.background, target.id)}</div>
+    </div></section>
+    <section class="stack tight"><h3 class="section-label">通知</h3><div class="card">
+      <div class="row"><span class="row-text"><span>提醒</span><small class="sub">${pref.reminders ? '可接收在线提醒' : '已关闭'}</small></span>${toggle('提醒', 'toggle-host-reminders', pref.reminders, target.id)}</div>
+      <div class="row"><span class="row-text"><span>独立推送</span><small class="sub">${pref.push ? '已开启' : '已关闭'}</small></span>${toggle('独立推送', 'toggle-host-push', pref.push, target.id)}</div>
+      ${row('Webhook 离线提醒', 'open-host-webhooks', { value: target.id, note: `${summary.value} · ${summary.note}`, arrow: true })}
+    </div></section>
+  </div>`;
+}
+function webhooksPage() {
+  const draft = state.webhookDraft;
+  const targetHost = state.webhookHostId ? state.hosts.find((item) => item.id === state.webhookHostId) : null;
+  if (draft) {
+    return `${titled(draft.id ? '编辑通知通道' : '新增通知通道', { back: 'webhook-cancel-draft' })}<div class="scroll pad stack">
+      <p class="sub">仅发送脱敏提醒（电脑名称、事件类型与时间），不传输任何会话正文、命令或代码 Diff。</p>
+      <form class="stack" data-form="webhook-save">
+        <section class="stack tight"><h3 class="section-label">基础配置</h3><div class="card stack">
+          <div class="stack tight"><span class="sub">通道类型</span><div class="pill-group">${Object.entries(webhookChannelLabels).map(([ch, label]) => pill(label, 'webhook-draft-channel', ch, '', draft.channel === ch)).join('')}</div></div>
+          ${textInput('name', '通道名称', { value: draft.name, placeholder: '例如：个人 Bark / 飞书群机器人', required: true })}
+          ${textInput('url', 'Webhook URL（仅公网 HTTPS）', { value: draft.url, placeholder: draft.id ? `当前：${draft.urlMask}（留空保持不变）` : 'https://...', type: 'url' })}
+          ${textInput('secret', draft.channel === 'gotify' ? 'App Token（必填）' : '签名密钥 / Token（可选）', { value: draft.secret, placeholder: draft.hasSecret ? '已配置密钥（留空保持不变）' : '可选', type: 'password' })}
+        </div></section>
+        <section class="stack tight"><h3 class="section-label">范围与事件</h3><div class="card stack">
+          <div class="stack tight"><span class="sub">订阅事件</span><div class="pill-group">${Object.entries(webhookKindLabels).map(([kind, label]) => pill(label, 'webhook-draft-kind', kind, '', draft.kinds.includes(kind))).join('')}</div></div>
+          <div class="stack tight"><span class="sub">电脑范围</span><div class="pill-group">${pill('全部电脑', 'webhook-draft-host', '', '', draft.hostIds.length === 0)}${state.hosts.map((item) => pill(item.name, 'webhook-draft-host', item.id, '', draft.hostIds.includes(item.id))).join('')}</div></div>
+        </div></section>
+        <section class="stack tight"><h3 class="section-label">触发策略</h3><div class="card">
+          <div class="row"><span class="row-text"><span>仅在手机离线时发送</span><small class="sub">当该账号的手机已连线该电脑时，避免重复推送</small></span>${toggle('仅在手机离线时发送', 'webhook-draft-offline', draft.whenOfflineOnly)}</div>
+          <div class="row"><span class="row-text"><span>启用该通道</span></span>${toggle('启用该通道', 'webhook-draft-enabled', draft.enabled)}</div>
+        </div></section>
+        <div class="split actions">${button('取消', 'webhook-cancel-draft')}${submit('保存通道')}</div>
+      </form>
+    </div>`;
+  }
+  const filtered = targetHost && state.webhookScopeFilter === 'host'
+    ? state.webhooks.filter((item) => webhookMatchesHost(item, targetHost.id))
+    : state.webhooks;
+  const filterSegment = targetHost ? `<div class="segment" role="group" aria-label="通道筛选范围">
+    <button type="button" ${data('webhook-filter', 'host')} aria-pressed="${state.webhookScopeFilter === 'host'}">覆盖「${esc(targetHost.name)}」</button>
+    <button type="button" ${data('webhook-filter', 'all')} aria-pressed="${state.webhookScopeFilter === 'all'}">全部通道（${state.webhooks.length}）</button>
+  </div>` : '';
+  const listTitle = targetHost && state.webhookScopeFilter === 'host'
+    ? `覆盖「${targetHost.name}」的通道（${filtered.length}）`
+    : `已配置通道（${state.webhooks.length} / 8）`;
+  const cards = filtered.length === 0
+    ? `<div class="row"><span class="row-text"><span>${targetHost && state.webhookScopeFilter === 'host' ? '当前电脑尚未关联通知通道' : '尚未添加通知通道'}</span><small class="sub">点击下方按钮新建一个通道</small></span></div>`
+    : filtered.map((item) => {
+      const scope = item.hostIds.length === 0 ? '全部电脑' : item.hostIds.map((id) => state.hosts.find((h) => h.id === id)?.name ?? id).join('、');
+      const events = item.kinds.map((k) => webhookKindLabels[k]).join(' / ');
+      const badgeClass = !item.enabled ? '' : item.circuitOpen ? 'danger' : 'online';
+      const badgeText = !item.enabled ? '已停用' : item.circuitOpen ? '已熔断' : '正常';
+      return `<article class="webhook-item">
+        <div class="split">
+          <div class="row-text">
+            <div class="line"><strong>${esc(item.name)}</strong><span class="badge ${badgeClass}">${badgeText}</span></div>
+            <small class="sub">${esc(webhookChannelLabels[item.channel])} · ${esc(item.urlMask)}</small>
+          </div>
+          ${toggle(`启用或停用 ${item.name}`, 'webhook-toggle', item.enabled, item.id)}
+        </div>
+        <p class="sub">范围：${esc(scope)} · 事件：${esc(events)} · ${item.whenOfflineOnly ? '仅离线发送' : '始终发送'}</p>
+        <div class="actions">${button('试发测试', 'webhook-test', { value: item.id, style: 'small' })}${button('编辑', 'webhook-edit', { value: item.id, style: 'small' })}${button('删除', 'webhook-delete', { value: item.id, style: 'danger small' })}</div>
+      </article>`;
+    }).join('');
+  return `${titled('Webhook 离线提醒', { back: 'webhook-back', extra: iconButton('刷新通知通道', 'refresh', 'webhook-refresh') })}<div class="scroll pad stack">
+    <p class="sub">在国内无 GMS / FCM 环境下，可通过飞书、企业微信、钉钉、Bark、Gotify 或通用 Webhook 接收离线待审批、待回答和回合完成提醒。Gateway 仅发送脱敏提示，绝不泄露会话正文、命令或 Diff。</p>
+    ${filterSegment}
+    <section class="stack tight"><h3 class="section-label">${esc(listTitle)}</h3><div class="card">${cards}</div></section>
+    ${button(targetHost && state.webhookScopeFilter === 'host' ? `为「${targetHost.name}」添加通知通道` : '添加通知通道', 'webhook-new', { style: 'primary' })}
+  </div>`;
 }
 const capabilities = { calendar: '日历', media: '相册', directory: '文件与目录' };
 const sources = { local: '本机助手', desk: '我的电脑' };
@@ -894,6 +1036,64 @@ const actions = {
   'sheet-close': closeSheet,
   back: () => { go('home'); state.session = ''; state.files = []; },
   settings: () => go('settings'),
+  notifications: () => go('notifications'),
+  'back-notifications': () => go('notifications'),
+  'open-computers': () => go('computers'),
+  'open-computer-detail': (id) => { state.detailHostId = id; go('computer_detail'); },
+  'test-local-notify': () => toast('已试发本地演示通知'),
+  'toggle-host-bg': (id) => { const p = computerPref(id); state.computerPrefs[id] = { ...p, background: !p.background }; render(); },
+  'toggle-host-reminders': (id) => { const p = computerPref(id); state.computerPrefs[id] = { ...p, reminders: !p.reminders }; render(); },
+  'toggle-host-push': (id) => { const p = computerPref(id); state.computerPrefs[id] = { ...p, push: !p.push }; render(); },
+  'open-webhooks': () => { state.webhookBack = 'notifications'; state.webhookHostId = ''; state.webhookScopeFilter = 'all'; state.webhookDraft = null; go('webhooks'); },
+  'open-host-webhooks': (id) => { state.webhookBack = 'computer_detail'; state.detailHostId = id; state.webhookHostId = id; state.webhookScopeFilter = 'host'; state.webhookDraft = null; go('webhooks'); },
+  'webhook-back': () => { state.webhookDraft = null; go(state.webhookBack || 'notifications'); },
+  'webhook-refresh': () => toast('已刷新通知通道'),
+  'webhook-filter': (mode) => { state.webhookScopeFilter = mode; render(); },
+  'webhook-toggle': (id) => {
+    const target = state.webhooks.find((item) => item.id === id);
+    if (!target) return;
+    target.enabled = !target.enabled;
+    render();
+    toast(target.enabled ? '已启用通知通道' : '已停用通知通道');
+  },
+  'webhook-test': (id) => {
+    const target = state.webhooks.find((item) => item.id === id);
+    if (!target) return;
+    toast(`测试提醒已送达「${target.name}」`);
+  },
+  'webhook-delete': (id) => {
+    state.webhooks = state.webhooks.filter((item) => item.id !== id);
+    render();
+    toast('已删除通知通道');
+  },
+  'webhook-new': () => {
+    const defaultHosts = state.webhookHostId && state.webhookScopeFilter === 'host' ? [state.webhookHostId] : [];
+    state.webhookDraft = { id: null, name: '', channel: 'feishu', url: '', urlMask: '', secret: '', hasSecret: false, hostIds: defaultHosts, kinds: ['approval/request', 'question/request'], whenOfflineOnly: true, enabled: true };
+    render();
+  },
+  'webhook-edit': (id) => {
+    const item = state.webhooks.find((entry) => entry.id === id);
+    if (!item) return;
+    state.webhookDraft = { id: item.id, name: item.name, channel: item.channel, url: '', urlMask: item.urlMask, secret: '', hasSecret: item.hasSecret, hostIds: [...item.hostIds], kinds: [...item.kinds], whenOfflineOnly: item.whenOfflineOnly, enabled: item.enabled };
+    render();
+  },
+  'webhook-cancel-draft': () => { state.webhookDraft = null; render(); },
+  'webhook-draft-channel': (ch) => { if (state.webhookDraft) { state.webhookDraft.channel = ch; render(); } },
+  'webhook-draft-kind': (kind) => {
+    if (!state.webhookDraft) return;
+    const has = state.webhookDraft.kinds.includes(kind);
+    state.webhookDraft.kinds = has ? state.webhookDraft.kinds.filter((k) => k !== kind) : [...state.webhookDraft.kinds, kind];
+    render();
+  },
+  'webhook-draft-host': (id) => {
+    if (!state.webhookDraft) return;
+    if (!id) { state.webhookDraft.hostIds = []; render(); return; }
+    const has = state.webhookDraft.hostIds.includes(id);
+    state.webhookDraft.hostIds = has ? state.webhookDraft.hostIds.filter((h) => h !== id) : [...state.webhookDraft.hostIds, id];
+    render();
+  },
+  'webhook-draft-offline': () => { if (state.webhookDraft) { state.webhookDraft.whenOfflineOnly = !state.webhookDraft.whenOfflineOnly; render(); } },
+  'webhook-draft-enabled': () => { if (state.webhookDraft) { state.webhookDraft.enabled = !state.webhookDraft.enabled; render(); } },
   assistant: () => go('assistant'),
   device: () => { state.subpageBack = 'settings'; go('device'); },
   'assistant-device': () => { state.subpageBack = 'assistant'; go('device'); },
@@ -1010,6 +1210,31 @@ const forms = {
     scrollMessages();
   },
   model: (values) => { state.assistantModel = String(values.get('model')).trim(); closeSheet(); toast('已保存演示模型'); },
+  'webhook-save': (values) => {
+    const draft = state.webhookDraft;
+    if (!draft) return;
+    const name = String(values.get('name')).trim();
+    const url = String(values.get('url')).trim();
+    const secret = String(values.get('secret')).trim();
+    if (!name) { toast('请填写通道名称'); return; }
+    if (!draft.id && !url) { toast('请填写 HTTPS Webhook 地址'); return; }
+    if (url && !url.startsWith('https://')) { toast('仅支持公网 HTTPS 地址'); return; }
+    if (draft.kinds.length === 0) { toast('请至少选择一种提醒事件'); return; }
+    if (draft.channel === 'gotify' && !secret && !draft.hasSecret) { toast('Gotify 通道必须填写 App Token'); return; }
+    let urlMask = draft.urlMask;
+    if (url) {
+      try { const u = new URL(url); urlMask = `${u.origin}/***`; } catch { urlMask = 'https://***'; }
+    }
+    if (draft.id) {
+      const target = state.webhooks.find((item) => item.id === draft.id);
+      if (target) Object.assign(target, { name, channel: draft.channel, urlMask, hasSecret: draft.hasSecret || !!secret, hostIds: [...draft.hostIds], kinds: [...draft.kinds], whenOfflineOnly: draft.whenOfflineOnly, enabled: draft.enabled });
+    } else {
+      state.webhooks.push({ id: `wh_demo_${++state.sequence}`, name, channel: draft.channel, urlMask, hasSecret: !!secret, enabled: draft.enabled, hostIds: [...draft.hostIds], kinds: [...draft.kinds], whenOfflineOnly: draft.whenOfflineOnly, cooldownSeconds: 0, circuitOpen: false, lastError: '' });
+    }
+    state.webhookDraft = null;
+    render();
+    toast('通知通道已保存');
+  },
 };
 
 document.addEventListener('click', (event) => {

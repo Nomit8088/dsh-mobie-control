@@ -133,6 +133,13 @@ input:focus, textarea:focus { border-color: var(--textSecondary); }
 .row-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .row.danger { color: var(--danger); }
 .row[aria-pressed="true"] { background: var(--bgRow); }
+.card > .row:last-child { border-bottom: 0; }
+.pill-group { display: flex; flex-wrap: wrap; gap: 8px; }
+.badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 11px; font-size: .76em; font-weight: 600; border: 1px solid var(--border); background: var(--bgPillIdle); color: var(--textTertiary); }
+.badge.online { background: var(--onlineSoft); border-color: var(--online); color: var(--online); }
+.badge.danger { background: var(--dangerSoft); border-color: var(--danger); color: var(--danger); }
+.webhook-item { padding: 12px 14px; display: grid; gap: 8px; border-bottom: 1px solid var(--hairline); }
+.webhook-item:last-child { border-bottom: 0; }
 .pad { padding: 14px 14px 28px; }
 .section-label { color: var(--textSecondary); font-size: .81em !important; font-weight: 650; margin: 2px 0 4px; }
 .split { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

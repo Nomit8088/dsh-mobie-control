@@ -229,7 +229,7 @@ export function AppNavigator() {
     {route.name === "platform_nas" && business && <PlatformNasScreen route={route} business={business} />}
     {route.name === "settings" && <SettingsScreen />}
     {route.name === "settings_notifications" && <SettingsNotificationsScreen />}
-    {route.name === "settings_webhooks" && <WebhookSettingsScreen />}
+    {route.name === "settings_webhooks" && <WebhookSettingsScreen key={route.hostId ?? "all"} initialHostId={route.hostId} />}
     {route.name === "settings_appearance" && <SettingsAppearanceScreen />}
     {route.name === "settings_about" && <SettingsAboutScreen />}
     {route.name === "device_control" && <DeviceControlScreen />}

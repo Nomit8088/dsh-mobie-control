@@ -1,4 +1,6 @@
 import { platformPushStatusLabel, unsupportedPlatformPush } from "../store/platform-push.ts";
+import { summarizeAccountWebhooks } from "../store/platform-webhooks.ts";
+import type { WebhookView } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Image, Pressable, Text, TextInput, View, useWindowDimensions } from "react-native";
 
@@ -66,7 +68,7 @@ export function SettingsScreen() {
   return (
     <ManagementPage title="设置" onBack={back}>
       <ManagementGroup title="通用">
-        <ManagementRow label="通知与后台" subtitle="系统通知权限、后台连接状态" leading={<SettingsGlyph kind="bell" />}
+        <ManagementRow label="通知与后台" subtitle="系统通知权限、Webhook 与后台连接" leading={<SettingsGlyph kind="bell" />}
           onPress={() => navigate({ name: "settings_notifications" })} />
         <ManagementRow label="手机能力与授权" leading={<SettingsGlyph kind="phone" />}
           onPress={() => navigate({ name: "device_control" })} />
@@ -85,12 +87,17 @@ export function SettingsNotificationsScreen() {
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
   const showToast = useAppStore((state) => state.showToast);
-  const { notificationSettings: api, platformBackground: background, platformPush: push } = useAppStore(state => state.deps);
+  const { notificationSettings: api, platformAccount: account, platformBackground: background, platformPush: push } = useAppStore(state => state.deps);
   const { snapshot, refresh } = useNotificationSettings(api);
   const runtime = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
     background?.getSnapshot ?? emptyPlatformBackground);
   const pushState = useSyncExternalStore(push?.subscribe ?? noComputersSubscription, push?.getSnapshot ?? unsupportedPlatformPush);
   const [busy, setBusy] = useState(false);
+  const [webhookStatus, setWebhookStatus] = useState<
+    | { status: "idle" }
+    | { status: "ready"; serverEnabled: boolean; webhooks: WebhookView[] }
+    | { status: "unsupported" }
+  >({ status: "idle" });
   const pending = useRef(false);
   const mounted = useRef(false);
 
@@ -98,6 +105,26 @@ export function SettingsNotificationsScreen() {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  const currentAccountId = account?.getAuthorizedSession()?.accountId ?? null;
+  useEffect(() => {
+    if (!account || !currentAccountId) {
+      setWebhookStatus({ status: "idle" });
+      return;
+    }
+    let cancelled = false;
+    void account.listPushWebhooks().then(res => {
+      if (cancelled || !mounted.current) return;
+      if (!res.ok) {
+        if (res.status === 404) setWebhookStatus({ status: "unsupported" });
+        else if (res.code === "authority/unavailable") setWebhookStatus({ status: "ready", serverEnabled: false, webhooks: [] });
+        else setWebhookStatus({ status: "idle" });
+        return;
+      }
+      setWebhookStatus({ status: "ready", serverEnabled: res.value.enabled, webhooks: res.value.webhooks });
+    });
+    return () => { cancelled = true; };
+  }, [account, currentAccountId]);
 
   async function run(action: () => Promise<void>, failure: string, reread = false) {
     if (pending.current) return;
@@ -165,8 +192,20 @@ export function SettingsNotificationsScreen() {
       </ManagementGroup>
       <ManagementGroup title="独立推送">
         <ManagementRow label="推送通道" value={platformPushStatusLabel(pushState)} />
-        <ManagementRow label="Webhook 离线提醒" subtitle="飞书、企业微信、钉钉、Bark、Gotify、通用 Webhook"
-          leading={<SettingsGlyph kind="bell" />} onPress={() => navigate({ name: "settings_webhooks" })} />
+        {(() => {
+          const summary = webhookStatus.status === "ready"
+            ? summarizeAccountWebhooks(webhookStatus.webhooks, webhookStatus.serverEnabled, Date.now())
+            : null;
+          return (
+            <ManagementRow
+              label="Webhook 离线提醒"
+              subtitle={webhookStatus.status === "unsupported" ? "当前 Gateway 版本暂不支持" : summary?.subtitle ?? "飞书、企业微信、钉钉、Bark、Gotify、通用 Webhook"}
+              value={webhookStatus.status === "unsupported" ? "暂不支持" : summary?.value}
+              leading={<SettingsGlyph kind="bell" />}
+              onPress={() => navigate({ name: "settings_webhooks" })}
+            />
+          );
+        })()}
         <ManagementRow label="管理各电脑的提醒" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />
       </ManagementGroup>
       <ManagementGroup title="后台连接">

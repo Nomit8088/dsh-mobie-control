@@ -1,7 +1,8 @@
 import { platformPushStatusLabel, unsupportedPlatformPush } from "../store/platform-push.ts";
+import { summarizeWebhooksForHost } from "../store/platform-webhooks.ts";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AppState, Keyboard, Pressable, RefreshControl, Text, TextInput, View } from "react-native";
-import type { PlatformInstance } from "@dsh-mobile/protocol";
+import type { PlatformInstance, WebhookView } from "@dsh-mobile/protocol";
 import type { PlatformOverlayState } from "../agent/platform-overlay.ts";
 import { useNotificationSettings } from "../native/notification-settings.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
@@ -115,7 +116,7 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
   const back = useAppStore(state => state.back);
   const navigate = useAppStore(state => state.navigate);
   const showToast = useAppStore(state => state.showToast);
-  const { platformBusiness: business, platformOverlay: overlay, platformBackground: background, platformPush: push,
+  const { platformAccount: account, platformBusiness: business, platformOverlay: overlay, platformBackground: background, platformPush: push,
     notificationSettings } = useAppStore(state => state.deps);
   const backgroundSnapshot = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
     background?.getSnapshot ?? emptyPlatformBackground);
@@ -130,6 +131,12 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [savingConnection, setSavingConnection] = useState(false);
+  const [webhookState, setWebhookState] = useState<
+    | { status: "idle" }
+    | { status: "loading" }
+    | { status: "ready"; serverEnabled: boolean; webhooks: WebhookView[] }
+    | { status: "unsupported" }
+  >({ status: "idle" });
   const pendingConnection = useRef(false);
   const mounted = useRef(false);
   const row = instances.rows?.find(item => item.hostId === hostId);
@@ -156,6 +163,27 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  const currentAccountId = session?.accountId ?? null;
+  useEffect(() => {
+    if (!account || !currentAccountId) {
+      setWebhookState({ status: "idle" });
+      return;
+    }
+    let cancelled = false;
+    setWebhookState({ status: "loading" });
+    void account.listPushWebhooks().then(res => {
+      if (cancelled || !mounted.current) return;
+      if (!res.ok) {
+        if (res.status === 404) setWebhookState({ status: "unsupported" });
+        else if (res.code === "authority/unavailable") setWebhookState({ status: "ready", serverEnabled: false, webhooks: [] });
+        else setWebhookState({ status: "idle" });
+        return;
+      }
+      setWebhookState({ status: "ready", serverEnabled: res.value.enabled, webhooks: res.value.webhooks });
+    });
+    return () => { cancelled = true; };
+  }, [account, currentAccountId, hostId]);
 
   if (!session || !directory || !row) return <ManagementPage title="电脑设置" onBack={back}>
     <Hint>{instances.rows === null ? "尚未核实此电脑的权限" : "平台当前未返回这台电脑，请核对账号的电脑授权。"}</Hint>
@@ -292,6 +320,24 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
             ...(enabled && backgroundHost?.preferences.reminders === null && { reminders: { enabled: true, kinds: explicitKinds } }),
           }, enabled)} />
       } />
+      {(() => {
+        const webhookSummary = webhookState.status === "ready"
+          ? summarizeWebhooksForHost(webhookState.webhooks, hostId, webhookState.serverEnabled, Date.now())
+          : null;
+        const webhookValue = webhookState.status === "loading" ? "读取中…"
+          : webhookState.status === "unsupported" ? "暂不支持"
+          : webhookSummary ? webhookSummary.value : "管理";
+        const webhookSubtitle = webhookState.status === "unsupported" ? "当前 Gateway 版本暂不支持 Webhook 离线提醒"
+          : webhookSummary ? webhookSummary.subtitle : "配置飞书、企业微信、钉钉、Bark 等离线提醒通道";
+        return (
+          <ManagementRow
+            label="Webhook 离线提醒"
+            subtitle={webhookSubtitle}
+            value={webhookValue}
+            onPress={() => navigate({ name: "settings_webhooks", hostId })}
+          />
+        );
+      })()}
       {hasReminders && REMINDERS.map(({ kind, label, channel }) => {
         const selected = reminders.kinds.includes(kind);
         const unsupported = capabilities !== undefined && !capabilities.includes(kind);

@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- 新增 Webhook 离线提醒管理页（`设置 → 通知与后台 → Webhook 离线提醒`，`WebhookSettingsScreen`）与平台持钥 API 客户端方法，支持在 App 内增删改飞书/企业微信/钉钉/Bark/Gotify/通用 Webhook、配置电脑与事件筛选、查看健康/熔断状态并一键试发测试提醒；推送能力协商兼容多 provider 列表。
+- 新增 Webhook 离线提醒管理页（`设置 → 通知与后台 → Webhook 离线提醒` 及单台电脑「电脑设置 → 通知 → Webhook 离线提醒」直达入口，`WebhookSettingsScreen` + `store/platform-webhooks.ts`）与平台持钥 API 客户端方法，支持按当前电脑筛选/预选新建通道、查看每台电脑关联状态摘要、增删改飞书/企业微信/钉钉/Bark/Gotify/通用 Webhook、查看健康/熔断状态并一键试发测试提醒；推送能力协商兼容多 provider 列表。
 - 全屏高亮 Diff 审查与横屏适配：放开 `app.json` 横屏旋转并新增可选原生 `setScreenOrientation` 能力，在交付物预览弹窗与全屏 Diff 审查弹窗支持快捷横竖屏切换；回合差异内联面板与新建 `TurnDiffModal` 接入 Prism 语法高亮、文件切换、自动换行开关，以及点击代码行框选范围引用回输入框（`diff-quote.ts`）。
 - 长粘贴自动转文本附件：在支持附件的会话与新建会话输入区取消硬截断，粘贴超过 4000 字符的长文本时保留原草稿并自动生成 `.txt` 缓存附件加入上传列表（`long-text.ts` + `createTextAttachment`）。
 - 审批分级与带理由拒绝：新增保守风险分级（`approval-risk.ts`），对只读工具与安全只读/测试命令支持一键「允许一次」，高危/写操作保留二次确认；新增「拒绝并说明」快捷短语与自定义理由输入，提交拒绝后自动向会话发送说明消息且保留当前输入草稿（`sendMessage(..., { clearDraft: false })`）。
