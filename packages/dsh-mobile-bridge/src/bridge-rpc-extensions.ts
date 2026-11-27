@@ -5,11 +5,16 @@
  */
 import {
   BridgeError,
+  CAP_DEV_PREVIEW,
   CAP_FILE_PREVIEW,
   CAP_FILE_RESOURCE,
   CAP_NOTIFICATION_SUBSCRIBE,
   CAP_PLUGIN_INTERACTIONS,
   makeResOk,
+  parseDevPreviewCloseArgs,
+  parseDevPreviewOpenArgs,
+  parseDevPreviewPortsArgs,
+  parseDevPreviewRenewArgs,
   parseNotificationSubscribeArgs,
   parsePluginInteractionsCancelArgs,
   parsePluginInteractionsInvokeArgs,
@@ -21,6 +26,7 @@ import {
   type ResFrame,
 } from "@dsh-mobile/protocol";
 import type { AttachmentScope, AttachmentService } from "./attachments.ts";
+import type { DevPreviewOwner, DevPreviewService } from "./dev-preview.ts";
 import type { DeviceConnectionInfo, DeviceToolChannel } from "./device-tools.ts";
 import type { FilePreviewService } from "./file-preview.ts";
 import type { FileService } from "./files.ts";
@@ -71,6 +77,8 @@ export interface ExtensionRpcContext {
   filePreviews(): FilePreviewService;
   deviceTools(): DeviceToolChannel;
   pending(): PendingManager;
+  devPreview(): DevPreviewService | undefined;
+  setResponseFence?(frame: ReqFrame, fence: () => void): void;
 }
 
 export async function dispatchExtensionRpc(
@@ -253,6 +261,53 @@ export async function dispatchExtensionRpc(
     case "question/respond": {
       if (!Array.isArray(args.answers)) throw new BridgeError("protocol/args-invalid", "answers must be an array");
       return makeResOk(id, await ctx.pending().respond(connection.deviceId ?? "", connection.bindingId, requireString(args, "pendingId"), "question", { answers: args.answers as Array<{ id: string; selected: string[]; custom?: string }> }));
+    }
+
+    case "dev-preview/ports":
+    case "dev-preview/open":
+    case "dev-preview/renew":
+    case "dev-preview/close": {
+      const service = ctx.devPreview();
+      if (!service || !service.available) throw new BridgeError("dev-preview/unavailable");
+      if (ctx.shared || connection.platformAuthorization?.mode !== "exclusive") {
+        throw new BridgeError("protocol/unsupported-capability");
+      }
+      const previewCtx = ctx.previewContext(connection, CAP_DEV_PREVIEW, ctx.objectGuard);
+      const generation = connection.generation;
+      const accountId = connection.platformPrincipal?.accountId;
+      if (!accountId) throw new BridgeError("protocol/not-authenticated");
+      const authorize = () => {
+        previewCtx.authorize();
+        if (connection.generation !== generation || connection.platformAuthorization?.mode !== "exclusive") {
+          throw new BridgeError("protocol/not-authenticated");
+        }
+      };
+      authorize();
+      ctx.setResponseFence?.(frame, authorize);
+      const owner: DevPreviewOwner = {
+        connectionId: connection.id,
+        generation,
+        bindingId: previewCtx.scope.bindingId,
+        deviceId: previewCtx.scope.deviceId,
+        accountId,
+        authorize,
+      };
+      if (method === "dev-preview/ports") {
+        const parsed = parseDevPreviewPortsArgs(args);
+        const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(8_000)]);
+        return makeResOk(id, await service.discoverPorts(parsed.sessionId, authorize, signal));
+      }
+      if (method === "dev-preview/open") {
+        const parsed = parseDevPreviewOpenArgs(args);
+        const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(5_000)]);
+        return makeResOk(id, await service.open(owner, parsed, signal));
+      }
+      if (method === "dev-preview/renew") {
+        const parsed = parseDevPreviewRenewArgs(args);
+        return makeResOk(id, service.renew(owner, parsed.previewId));
+      }
+      const parsed = parseDevPreviewCloseArgs(args);
+      return makeResOk(id, service.close(owner, parsed.previewId));
     }
 
     default:

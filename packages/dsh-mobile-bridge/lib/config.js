@@ -137,4 +137,20 @@ export const Config = z.object({
     platformHistoryRoot: z.string(),
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
     platformNasRoots: z.transform(z.any(), (value) => Object.fromEntries(parsePlatformNasRoots(value))),
+    /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
+    devPreviewEnabled: z
+        .boolean()
+        .default(true)
+        .description("允许手机在独占模式下安全预览宿主机本地开发服务（仅限允许端口的回环地址）。")
+        .volatile(),
+    /** Optional comma-separated allowed ports or min-max ranges (e.g. "3000-3999,5173"). */
+    devPreviewAllowedPorts: z
+        .string()
+        .description("允许预览的宿主机本地端口范围（留空使用默认开发端口段，不可绕过安全黑名单）。")
+        .volatile(),
+    /** Optional comma-separated extra blocked loopback ports. */
+    devPreviewBlockedPorts: z
+        .string()
+        .description("额外禁止预览的宿主机本地端口（逗号分隔）。")
+        .volatile(),
 });

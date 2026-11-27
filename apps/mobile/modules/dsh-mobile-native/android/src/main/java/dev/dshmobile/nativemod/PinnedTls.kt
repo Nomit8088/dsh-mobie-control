@@ -132,6 +132,37 @@ internal class PinnedClient(expectedSpkiB64: String, private val route: TailnetR
 
   fun consumePinMismatch(): TlsPinMismatchException? = trustManager.consumeMismatch()
 
+  /**
+   * Opens a raw SPKI-pinned TLS socket over the active Tailnet route (for WebSocket tunneling).
+   * The TLS handshake (and [PinnedTrustManager.checkServerTrusted]) completes before returning.
+   */
+  fun openPinnedSocket(host: String, port: Int, timeoutMs: Int = 10_000): javax.net.ssl.SSLSocket {
+    if (!isCurrent()) throw PinnedTransportException("ERR_REQUEST_CANCELLED", "网络连接已更新")
+    val rawSocket = if (route != null) {
+      TailnetSocketFactory(route).createSocket()
+    } else {
+      java.net.Socket()
+    }
+    var tlsSocket: javax.net.ssl.SSLSocket? = null
+    try {
+      rawSocket.soTimeout = timeoutMs
+      rawSocket.connect(java.net.InetSocketAddress.createUnresolved(host, port), timeoutMs)
+      val wrapped = sslSocketFactory.createSocket(rawSocket, host, port, true) as javax.net.ssl.SSLSocket
+      tlsSocket = wrapped
+      wrapped.soTimeout = timeoutMs
+      wrapped.startHandshake()
+      if (!isCurrent()) {
+        throw PinnedTransportException("ERR_REQUEST_CANCELLED", "网络连接已更新")
+      }
+      wrapped.soTimeout = 0
+      return wrapped
+    } catch (error: Throwable) {
+      runCatching { tlsSocket?.close() }
+      runCatching { rawSocket.close() }
+      throw error
+    }
+  }
+
   fun dispose() {
     httpClient.dispatcher.cancelAll()
     webSocketClient.dispatcher.cancelAll()

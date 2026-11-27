@@ -66,6 +66,12 @@ export interface BridgeConfig {
     platformHistoryRoot?: string;
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
     platformNasRoots?: Record<string, string>;
+    /** Allow exclusive mobile/v3 connections to preview host loopback dev servers (default true). */
+    devPreviewEnabled?: boolean;
+    /** Optional allowed port list / ranges (e.g. "3000-3999,5173"); hard-denied ports remain blocked. */
+    devPreviewAllowedPorts?: string | readonly number[];
+    /** Optional extra blocked loopback ports. */
+    devPreviewBlockedPorts?: string | readonly number[];
 }
 export interface TlsMaterial {
     certPem: string;

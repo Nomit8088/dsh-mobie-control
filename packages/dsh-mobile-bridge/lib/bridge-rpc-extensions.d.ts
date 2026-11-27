@@ -5,6 +5,7 @@
  */
 import { type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
 import type { AttachmentScope, AttachmentService } from "./attachments.ts";
+import type { DevPreviewService } from "./dev-preview.ts";
 import type { DeviceConnectionInfo, DeviceToolChannel } from "./device-tools.ts";
 import type { FilePreviewService } from "./file-preview.ts";
 import type { FileService } from "./files.ts";
@@ -45,5 +46,7 @@ export interface ExtensionRpcContext {
     filePreviews(): FilePreviewService;
     deviceTools(): DeviceToolChannel;
     pending(): PendingManager;
+    devPreview(): DevPreviewService | undefined;
+    setResponseFence?(frame: ReqFrame, fence: () => void): void;
 }
 export declare function dispatchExtensionRpc(ctx: ExtensionRpcContext, connection: MobileConnection, frame: ReqFrame): Promise<ResFrame | undefined>;

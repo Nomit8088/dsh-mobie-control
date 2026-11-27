@@ -2,6 +2,7 @@
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
 import type { TurnDiffArgs, TurnDiffPatch, TurnDiffPatchArgs, TurnDiffSummary } from "./turn-diff.ts";
 import type { WorkspaceReviewMethodArgsMap, WorkspaceReviewMethodValueMap } from "./workspace-review.ts";
+import type { DevPreviewMethodArgsMap, DevPreviewMethodValueMap } from "./dev-preview.ts";
 import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
 import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
@@ -300,7 +301,7 @@ export interface CommandExecuteValue {
   duplicate?: boolean;
 }
 
-export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap, WorkspaceReviewMethodArgsMap {
+export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap, WorkspaceReviewMethodArgsMap, DevPreviewMethodArgsMap {
   "account/context": Record<string, never>;
   "session/attachment": SessionAttachmentArgs;
   "session/turn-diff/summary": TurnDiffArgs;
@@ -444,7 +445,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
   "question/respond": { pendingId: string; answers: QuestionAnswerItem[] };
 }
 
-export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & WorkspaceReviewMethodValueMap & {
+export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & WorkspaceReviewMethodValueMap & DevPreviewMethodValueMap & {
   "session/attachment": SessionAttachmentValue;
   "session/turn-diff/summary": TurnDiffSummary | null;
   "session/turn-diff/patch": TurnDiffPatch | null;

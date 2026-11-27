@@ -1,6 +1,7 @@
 /** Shared protocol constants and capabilities (see docs/shared/protocol.md). */
 import { SCHEDULE_CAPABILITIES } from "./schedules.js";
 import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.js";
+import { CAP_DEV_PREVIEW } from "./dev-preview.js";
 /** Defaults announced for connection limits; the bridge may narrow them. */
 export const DEFAULT_LIMITS = {
     maxFrameBytes: 1024 * 1024,
@@ -55,6 +56,7 @@ export const BRIDGE_CAPABILITIES = [
     "workspace/remove",
     "workspace/git-diff",
     "workspace/tree",
+    CAP_DEV_PREVIEW,
     "control/catalog",
     /** Host slash-command catalog for the current session. Conditional. */
     "command/list",

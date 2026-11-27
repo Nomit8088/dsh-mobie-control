@@ -89,6 +89,12 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformNasRoots: z<Record<string, string>, {
         [k: string]: string;
     }, "plain">;
+    /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
+    devPreviewEnabled: z<boolean, boolean, "volatile-defined">;
+    /** Optional comma-separated allowed ports or min-max ranges (e.g. "3000-3999,5173"). */
+    devPreviewAllowedPorts: z<string, string, "volatile">;
+    /** Optional comma-separated extra blocked loopback ports. */
+    devPreviewBlockedPorts: z<string, string, "volatile">;
 }>>, Schemastery.ObjectT<NoInfer<{
     /**
      * Concrete local address to bind. Left unset the bridge picks the first
@@ -160,5 +166,11 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformNasRoots: z<Record<string, string>, {
         [k: string]: string;
     }, "plain">;
+    /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
+    devPreviewEnabled: z<boolean, boolean, "volatile-defined">;
+    /** Optional comma-separated allowed ports or min-max ranges (e.g. "3000-3999,5173"). */
+    devPreviewAllowedPorts: z<string, string, "volatile">;
+    /** Optional comma-separated extra blocked loopback ports. */
+    devPreviewBlockedPorts: z<string, string, "volatile">;
 }>>, "plain">;
 export type BridgeConfigSchema = ReturnType<typeof Config>;

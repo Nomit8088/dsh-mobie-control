@@ -44,10 +44,15 @@ class DshMobileNativeModule : Module() {
     Thread(task, "cetus-native-network").apply { isDaemon = true }
   }
   private val tailnet by lazy { CetusTailnet.get(appContext.applicationContext) }
-  private val tailnetRetirement: () -> Unit = { transport.retireTailnet() }
+  private val pinnedClients by lazy { PinnedClientCache(tailnet::route) }
+  private val devPreviewProxy by lazy { DevPreviewLocalProxy(pinnedClients) }
+  private val tailnetRetirement: () -> Unit = {
+    devPreviewProxy.stopAll()
+    transport.retireTailnet()
+  }
   private val transport: PinnedTransport by lazy {
     val runtime = controlRuntime()
-    PinnedTransport(PinnedClientCache(tailnet::route), runtime::stopRemote) { event ->
+    PinnedTransport(pinnedClients, runtime::stopRemote) { event ->
       if (event["event"] == "close" || event["event"] == "error")
         (event["socketId"] as? Number)?.toInt()?.let(runtime::stopRemote)
       sendEvent("onSocketEvent", event)
@@ -334,6 +339,53 @@ class DshMobileNativeModule : Module() {
       true
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("devPreviewStart") {
+      targetOrigin: String,
+      expectedSpkiB64: String,
+      previewId: String,
+      previewToken: String,
+      initialPath: String,
+      promise: Promise ->
+      val operationIsCurrent = tailnet.operationFence(targetOrigin)
+      networkWorkers.execute {
+        try {
+          promise.resolve(
+            devPreviewProxy.start(
+              targetOrigin = targetOrigin,
+              expectedSpkiB64 = expectedSpkiB64,
+              previewId = previewId,
+              previewToken = previewToken,
+              initialPath = initialPath,
+              operationIsCurrent = operationIsCurrent,
+            ),
+          )
+        } catch (error: Throwable) {
+          promise.rejectNative(error)
+        }
+      }
+    }
+
+    AsyncFunction("devPreviewStop") { localSessionId: String ->
+      devPreviewProxy.stop(localSessionId)
+    }
+
+    AsyncFunction("devPreviewStopAll") {
+      devPreviewProxy.stopAll()
+      true
+    }
+
+    AsyncFunction("captureDevPreviewScreenshot") { promise: Promise ->
+      try {
+        val activity = appContext.currentActivity
+          ?: throw IllegalStateException("请先返回前台再截屏")
+        DevPreviewScreenshot.capture(activity, appContext.applicationContext.cacheDir, networkWorkers) { result, error ->
+          if (error != null) promise.rejectNative(error) else promise.resolve(result)
+        }
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }.runOnQueue(Queues.MAIN)
+
     OnCreate {
       // A lazily created module may miss the Activity's earlier resume event.
       speechRecognizer.setForeground((appContext.reactContext as? com.facebook.react.bridge.ReactContext)?.lifecycleState == com.facebook.react.common.LifecycleState.RESUMED)
@@ -359,6 +411,7 @@ class DshMobileNativeModule : Module() {
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
       tailnet.removeRetirementListener(tailnetRetirement)
+      devPreviewProxy.dispose()
       transport.dispose()
       networkWorkers.shutdownNow()
       DeviceControlRuntime.release(controlRuntime())

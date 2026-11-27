@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 宿主机 Dev Server 内嵌 Tailnet 预览与一键截屏回传（`dev-preview/v1`）：在独占模式会话详情提供「本地网页预览」入口（自动探测候选开发端口或手动指定端口与路径，旧 Bridge 自动隐藏、旧 APK 显式提示升级）；Android 原生新增 `DevPreviewLocalProxy.kt` 每会话一次性 `127.0.0.1` 回环转发桥（Nonce 换 `HttpOnly` Cookie + 复用 `PinnedTls` 与 `TailnetSocketFactory` 代理 HTTP 与 HMR WebSocket）与 `withLoopbackCleartext.js`（仅放行 `127.0.0.1` 回环明文）；全屏预览（`DevPreviewModal`）严格锁定本地 origin 导航并支持横竖屏切换、后退/前进/刷新与手机/桌面视口切换；新增原生 `DevPreviewScreenshot.kt` 与 `createScreenshotAttachment` 支持一键「截屏发给 Agent」，将归一化压缩截图附带路径上下文加入当前聊天输入草稿（不自动静默发送）。
 - 建连 RTT 压缩：App 优先通过 `POST /api/v1/business-connect` 单次持钥请求获取 binding、lease 与 presence，遇旧版 Gateway 自动无缝降级回原有的并发 `/business-bindings` + `/business-leases` 路径并按当前登录期缓存降级标记。
 - 跨电脑全局待处理收件箱：扩展 `PlatformBusinessStore` 多机并发只读概览并新增 `openHostSession`，在 `PlatformHomeScreen` 提供「收件箱」入口与 `GlobalInboxSheet`（仅前台内存态、关闭/切后台/90 秒后清空），聚合各台可连接电脑的待审批（含风险级别）/待回答卡片、运行中会话及不可达/未知状态，点击可一键切换目标电脑并直达目标会话与对应待处理项。
 - 弱网/离线待发队列：新增按「平台 + 登录 + 设备钥 + 登记代次 + 电脑绑定 + 会话」隔离的本机加密待发队列 `PlatformOfflineOutbox`；在 `PlatformCachedChatScreen` 底部支持离线撰写、查看、编辑与删除；恢复连接进入 `PlatformChatScreen` 后严禁自动静默发送，而是在输入区上方展示 `OfflineOutboxBar` 由用户逐条显式「确认发送」、编辑或移除，登出/换号/失权/单会话撤销时自动退役清理。

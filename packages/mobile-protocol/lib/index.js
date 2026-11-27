@@ -15,6 +15,7 @@ export * from "./notifications.js";
 export * from "./session-attachment.js";
 export * from "./turn-diff.js";
 export * from "./workspace-review.js";
+export * from "./dev-preview.js";
 export * from "./tailnet.js";
 export * from "./schedules.js";
 export * from "./plugin-interactions.js";

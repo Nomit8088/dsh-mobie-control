@@ -212,6 +212,55 @@ export function pickFromLibrary(input: AttachmentPickInput): Promise<AttachmentP
 }
 
 /**
+ * Normalizes a locally captured screenshot (already stored under `Paths.cache`)
+ * through the standard JPEG size/dimension compression ladder so it enters the
+ * composer attachment dock and uploads identically to camera/library images.
+ */
+export async function createScreenshotAttachment(
+  source: { uri: string; width: number; height: number; name?: string },
+  input: AttachmentPickInput,
+): Promise<AttachmentPickResult> {
+  const maxCount = effectiveMaxCount(input);
+  if (maxCount <= 0) {
+    discardTempFile(source.uri);
+    return { attachments: [], error: attachmentCountError(1, 0) };
+  }
+  try {
+    const targetBytes = imageTargetMaxBytes(input.limits);
+    const encoded = await encodeImage(
+      {
+        uri: source.uri,
+        width: source.width,
+        height: source.height,
+        fileName: source.name ?? null,
+      } as ImagePicker.ImagePickerAsset,
+      targetBytes,
+    );
+    if (encoded.uri !== source.uri) {
+      discardTempFile(source.uri);
+    }
+    const fallbackName = `preview-${Date.now()}.jpg`;
+    return {
+      attachments: [
+        {
+          localId: makeAttachmentLocalId(),
+          kind: "image",
+          name: jpegNameFor(sanitizeDisplayName(source.name), fallbackName),
+          mediaType: "image/jpeg",
+          byteLength: encoded.byteLength,
+          uri: encoded.uri,
+          width: encoded.width,
+          height: encoded.height,
+        },
+      ],
+    };
+  } catch (cause) {
+    discardTempFile(source.uri);
+    return { attachments: [], error: `处理预览截图失败：${errorText(cause)}` };
+  }
+}
+
+/**
  * Pick arbitrary files through the system document picker.
  *
  * `expo-document-picker` is used instead of `File.pickFileAsync` because the

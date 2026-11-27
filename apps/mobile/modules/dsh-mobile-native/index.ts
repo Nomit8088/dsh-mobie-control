@@ -316,6 +316,24 @@ export interface DshMobileNativeApi {
   syncSplashTheme(mode: "light" | "dark" | "system"): Promise<void>;
   setScreenOrientation?(mode: "portrait" | "landscape" | "unspecified"): Promise<boolean>;
 
+  // ---- Tailnet dev-server WebView loopback proxy + screenshot capture -----------------
+  devPreviewStart?(
+    targetOrigin: string,
+    expectedSpkiB64: string,
+    previewId: string,
+    previewToken: string,
+    initialPath: string,
+  ): Promise<{ localSessionId: string; localOrigin: string; bootstrapUrl: string; port: number }>;
+  devPreviewStop?(localSessionId: string): Promise<boolean>;
+  devPreviewStopAll?(): Promise<boolean>;
+  captureDevPreviewScreenshot?(): Promise<{
+    uri: string;
+    width: number;
+    height: number;
+    byteLength: number;
+    mediaType: "image/jpeg";
+  }>;
+
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
   /** HTTPS GET/POST over a TLS connection whose peer SPKI must equal `expectedSpkiB64`. */
   request(

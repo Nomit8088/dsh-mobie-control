@@ -401,6 +401,10 @@ major 不等于 `mobile/v2` 时返回 `protocol/version-unsupported` / 4002。�
 | `workspace/git-diff/patch` | `{sessionId,path}` | `WorkspaceGitDiffPatch`。按工作区相对路径读取单文件累计 unified diff，二进制或超限显式返回对应状态（§5.19） |
 | `workspace/tree` | `{sessionId,path?,cursor?,limit?}` | `WorkspaceTreeResult`。协商 `workspace/tree` 后按目录分页惰性列举工作区只读文件树，自动过滤 `.git` 与符号链接越界；限独占连接（§5.19） |
 | `workspace/file/read` | `{sessionId,path}` | `WorkspaceFileReadResult`。读取工作区内受限大小的纯文本文件供只读预览；拒绝 `.git`、符号链接逃逸、二进制与超限文件（§5.19） |
+| `dev-preview/ports` | `{sessionId}` | `DevPreviewPortsValue`。协商 `dev-preview/v1` 后探测宿主机 loopback 允许范围内的候选开发端口及允许端口段；限独占连接（§5.20） |
+| `dev-preview/open` | `{sessionId,port,path?}` | `DevPreviewOpenValue`。签发短生命周期、单端口绑定的预览会话与令牌（`previewId` + `token`），经现有 Tailnet HTTPS/WSS 端点代理（§5.20） |
+| `dev-preview/renew` | `{previewId}` | `DevPreviewRenewValue`。同一连接与代次续期活跃预览会话（§5.20） |
+| `dev-preview/close` | `{previewId}` | `{closed}`。销毁预览会话并断开所有转发 HTTP/WS 套接字（§5.20） |
 | `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
 
 `ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。DSH 0.2.2-rc.4 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。独立连接继续检查 operator。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
@@ -1218,6 +1222,19 @@ effects 闭合为 `{type:"insert"|"copy"|"toast",text}` 或 `{type:"refresh"}`�
 | `workspace/file/read` | `{sessionId,path}` | `{path,name,bytes,content}` |
 
 Bridge 仅通过无 shell 拼接的 `execFile("git", [...])`（带 `--` 分隔符与超时预算）采集工作区累计改动；路径解析拒绝绝对路径、`..`、NUL、`.git` 目录及任意符号链接逃逸（逐段 `lstat` + `realpath` containment + `O_NOFOLLOW`/`fstat`）。单次 `git diff` 最多列举 200 文件、单文件 diff 复用 `TURN_DIFF_LIMITS`；文件树单页上限 200 项；只读文件读取上限 256 KiB，遇到二进制或超大文件显式返回错误而不静默截断。共享类型与校验见[工作区审查契约](../../packages/mobile-protocol/src/workspace-review.ts)。
+
+### 5.20 宿主机本地开发服务预览（可选 `dev-preview/v1`）
+
+可选能力位 `dev-preview/v1` 仅在独占模式 `mobile/v3` 连接公布（不加入共享模式白名单）。控制面经 `/mobile/v3` 发起端口探测与短生命周期会话签发；数据面直接复用 Bridge 现有的 Tailnet 自签名 SPKI-pinned HTTPS/WSS 监听器上的 `/mobile/v3/dev-preview/<previewId>/*` 路由，通过请求头 `X-Cetus-Preview-Token` 做常量时间鉴权（令牌不进入网页可见 URL），支持 HTTP 静态/API 请求与同源 WebSocket HMR 升级。
+
+| 方法 | 请求 | 结果 |
+| --- | --- | --- |
+| `dev-preview/ports` | `{sessionId}` | `{candidates:[{port,host,status?,server?}],allowedRanges:[{min,max}]}` |
+| `dev-preview/open` | `{sessionId,port,path?}` | `{previewId,token,port,initialPath,expiresAt,renewAfterMs}` |
+| `dev-preview/renew` | `{previewId}` | `{previewId,expiresAt,renewAfterMs}` |
+| `dev-preview/close` | `{previewId}` | `{closed}` |
+
+预算与安全边界：上游固定连接宿主机 loopback（`127.0.0.1` / `::1`）且端口必须落在允许范围并避开不可绕过硬禁止列表（特权端口 `< 1024`、Bridge 自身与 admin 端口、DSH 宿主端口、Gateway 上游及常见本机数据库/基础设施端口）；请求体上限 `4 MiB`、响应体流式上限 `16 MiB`、单会话并发 HTTP ≤ `16` / WS ≤ `4`、单连接活跃会话 ≤ `2`（全局 ≤ `4`）、TTL `10 分钟`（空闲 `5 分钟`）；禁止自动跟随重定向并拦截跨端口或外域 `3xx Location`。共享契约见[开发预览协议](../../packages/mobile-protocol/src/dev-preview.ts)。
 
 ## 6. 订阅、持久事件与 assistant 流
 

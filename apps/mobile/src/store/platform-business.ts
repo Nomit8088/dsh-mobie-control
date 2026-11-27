@@ -6,6 +6,7 @@ import {
   base64Decode,
   base64Encode,
   CAP_ATTACHMENT,
+  CAP_DEV_PREVIEW,
   CAP_NAS,
   CAP_NOTIFICATION_PENDING,
   CAP_PLATFORM_SESSION_ACCESS,
@@ -25,6 +26,10 @@ import {
   isDurableAttachmentId,
   isPlatformShareTargetList,
   fromUtf8,
+  parseDevPreviewCloseValue,
+  parseDevPreviewOpenValue,
+  parseDevPreviewPortsValue,
+  parseDevPreviewRenewValue,
   parseNotificationEventFrame,
   parsePendingNotificationFrame,
   parseNotificationSubscribeArgs,
@@ -51,6 +56,10 @@ import {
   type ModelSelection,
   type SessionControlSettings,
   type DeliverableTarget,
+  type DevPreviewCloseValue,
+  type DevPreviewOpenValue,
+  type DevPreviewPortsValue,
+  type DevPreviewRenewValue,
   type FileListItem,
   type FileResourceStatValue,
   type HostNotificationEvent,
@@ -175,6 +184,7 @@ import {
   type VerifiedPlatformBinding,
 } from "./platform-business/types.ts";
 import type { ViewerResource } from "../preview/viewer/model.ts";
+import { bridgeOriginFromSocketUrl } from "../dev-preview/policy.ts";
 
 export { visiblePlatformSessions };
 export type {
@@ -321,6 +331,7 @@ export class PlatformBusinessStore {
   }
 
   disconnect(): void {
+    this.options.stopDevPreviews?.();
     for (const controller of this.overviewControllers) controller.abort();
     this.overviewControllers.clear();
     for (const stop of this.attachmentStops.values()) stop.abort();
@@ -347,6 +358,7 @@ export class PlatformBusinessStore {
     Exclude<PlatformBusinessConnectResult, { ok: true }> | {
       ok: true;
       accepted: Awaited<ReturnType<typeof connectPlatformBusiness>>;
+      endpoint: { readonly httpsOrigin: string; readonly expectedSpkiB64: string };
       expiresAt: number;
       authorized: () => boolean;
     }> {
@@ -442,7 +454,16 @@ export class PlatformBusinessStore {
         return failed("stale-generation");
       }
       connected = true;
-      return { ok: true, accepted, expiresAt, authorized };
+      return {
+        ok: true,
+        accepted,
+        endpoint: {
+          httpsOrigin: bridgeOriginFromSocketUrl(binding.socketUrl),
+          expectedSpkiB64: binding.tlsSpkiSha256B64,
+        },
+        expiresAt,
+        authorized,
+      };
     } catch (error) {
       return failed(platformExceptionCode(error) ?? "connection-unavailable");
     } finally {
@@ -2925,6 +2946,72 @@ export class PlatformBusinessStore {
   /** Read viewer-discovered HTML/Markdown dependencies. The caller remounts the document without a native bridge. */
   async readPreviewResources(paths: readonly string[]): Promise<Record<string, ViewerResource>> {
     return readDeliverablePreviewResources(this.deliverableHost(), paths);
+  }
+
+  /** Returns the verified Tailnet Bridge HTTPS origin + SPKI pin for active exclusive dev-preview connections. */
+  getDevPreviewEndpoint(): { readonly httpsOrigin: string; readonly expectedSpkiB64: string } | null {
+    const active = this.active;
+    if (
+      active === null ||
+      !active.isCurrent() ||
+      this.state.mode !== "exclusive" ||
+      !this.state.caps.includes(CAP_DEV_PREVIEW)
+    ) {
+      return null;
+    }
+    return active.connection.endpoint ?? null;
+  }
+
+  async discoverDevPreviewPorts(sessionId: string, signal?: AbortSignal): Promise<DevPreviewPortsValue> {
+    const active = this.requireSessionRead();
+    if (this.state.mode !== "exclusive" || !this.state.caps.includes(CAP_DEV_PREVIEW)) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(
+      active.rpc.request("dev-preview/ports", { sessionId }, { ...guard.request, ...(signal ? { signal } : {}) }),
+      true,
+    );
+    guard.check();
+    return parseDevPreviewPortsValue(result);
+  }
+
+  async openDevPreview(
+    sessionId: string,
+    port: number,
+    path?: string,
+    signal?: AbortSignal,
+  ): Promise<DevPreviewOpenValue> {
+    const active = this.requireSessionRead();
+    if (this.state.mode !== "exclusive" || !this.state.caps.includes(CAP_DEV_PREVIEW)) throw denied();
+    const guard = this.selection(active, sessionId);
+    const result = await guard.settle(
+      active.rpc.request(
+        "dev-preview/open",
+        { sessionId, port, ...(path === undefined ? {} : { path }) },
+        { ...guard.request, ...(signal ? { signal } : {}) },
+      ),
+      true,
+    );
+    guard.check();
+    return parseDevPreviewOpenValue(result);
+  }
+
+  async renewDevPreview(previewId: string): Promise<DevPreviewRenewValue> {
+    const active = this.requireSessionRead();
+    if (this.state.mode !== "exclusive" || !this.state.caps.includes(CAP_DEV_PREVIEW)) throw denied();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request("dev-preview/renew", { previewId }, { isCurrent });
+    this.requireActive(active);
+    return parseDevPreviewRenewValue(result);
+  }
+
+  async closeDevPreview(previewId: string): Promise<DevPreviewCloseValue> {
+    const active = this.active;
+    if (active === null || !active.isCurrent() || !this.state.caps.includes(CAP_DEV_PREVIEW)) {
+      return { closed: false };
+    }
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request("dev-preview/close", { previewId }, { isCurrent });
+    return parseDevPreviewCloseValue(result);
   }
 }
 

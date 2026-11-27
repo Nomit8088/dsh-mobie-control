@@ -19,6 +19,8 @@ import { CAP_SESSION_TURN_DIFF, TURN_DIFF_LIMITS, parseTurnDiffArgs } from "@dsh
 import { TurnDiffService } from "./turn-diff.js";
 import { CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, WORKSPACE_REVIEW_LIMITS, parseWorkspaceFileReadArgs, parseWorkspaceGitDiffPatchArgs, parseWorkspaceGitDiffSummaryArgs, parseWorkspaceTreeArgs, } from "@dsh-mobile/protocol";
 import { WorkspaceReviewService } from "./workspace-review.js";
+import { CAP_DEV_PREVIEW } from "@dsh-mobile/protocol";
+import { DevPreviewService, HARD_DENIED_INFRA_PORTS, extractPortFromOrigin } from "./dev-preview.js";
 import { NotificationService } from "./notifications.js";
 import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS, parseNotificationSubscribeArgs } from "@dsh-mobile/protocol";
 import { hostPushEventId } from "./push.js";
@@ -108,6 +110,9 @@ export class Bridge {
     responseFences = new WeakMap();
     turnDiffs = new TurnDiffService(() => this.optionalService("workspaceChanges"));
     workspaceReview;
+    devPreview;
+    boundBridgePort = 3780;
+    boundAdminPort = 3781;
     platformTest;
     constructor(ctx, config, platformTest) {
         this.platformTest = platformTest;
@@ -156,6 +161,8 @@ export class Bridge {
         const port = this.config.port ?? 3780;
         const adminHost = this.config.adminHost ?? "127.0.0.1";
         const adminPort = this.config.adminPort ?? 3781;
+        this.boundBridgePort = port;
+        this.boundAdminPort = adminPort;
         let pending;
         /**
          * Bridge-owned manual session order (protocol §5.8.4). DSH's registry array
@@ -282,6 +289,32 @@ export class Bridge {
                     throw new BridgeError("session/not-found");
                 return match.cwd;
             },
+        });
+        this.devPreview = new DevPreviewService({
+            enabled: this.config.devPreviewEnabled !== false,
+            ...(this.config.devPreviewAllowedPorts === undefined ? {} : { allowedPorts: this.config.devPreviewAllowedPorts }),
+            ...(this.config.devPreviewBlockedPorts === undefined ? {} : { blockedPorts: this.config.devPreviewBlockedPorts }),
+            hardDeniedPorts: () => {
+                const denied = new Set(HARD_DENIED_INFRA_PORTS);
+                denied.add(this.boundBridgePort);
+                denied.add(this.boundAdminPort);
+                if (this.config.port !== undefined)
+                    denied.add(this.config.port);
+                if (this.config.adminPort !== undefined)
+                    denied.add(this.config.adminPort);
+                const hostWebPort = extractPortFromOrigin(this.ctx.webServer?.getOrigin?.());
+                if (hostWebPort !== undefined)
+                    denied.add(hostWebPort);
+                const platformPort = extractPortFromOrigin(this.config.platformOrigin);
+                if (platformPort !== undefined)
+                    denied.add(platformPort);
+                return denied;
+            },
+            resolveSessionExists: async (sessionId) => {
+                const { items } = await sessions.list({ archived: "show" });
+                return items.some((item) => item.sessionId === sessionId);
+            },
+            log: (level, message) => this.log(level, message),
         });
         // `fileUploads` is a Host service that exists wherever `sessionController`
         // does (implementation-facts.md §A4/§5.10). It stays optional structurally so
@@ -500,6 +533,8 @@ export class Bridge {
             isPlatformAvailable: () => platformPlane !== undefined && platformPlane.businessAvailable,
             platformUnavailableReason: () => platformPlane?.businessAvailabilityDiagnostics().reason ?? "platform-plane-uninitialized",
             onPlatformUnavailableUpgrade: () => { void platformPlane?.tryRecoverProvider().catch(() => undefined); },
+            devPreviewHttp: (request, response) => this.devPreview?.handleHttpRequest(request, response) ?? false,
+            devPreviewUpgrade: (request, socket, head) => this.devPreview?.handleUpgrade(request, socket, head) ?? false,
         }, {
             onPlatformReady: (connection, principal, context) => {
                 this.log("info", "platform business authenticated: account=" + principal.accountId + " device=" + principal.deviceId + " mode=" + context.mode);
@@ -520,6 +555,7 @@ export class Bridge {
         }, (level, message) => this.log(level, message));
         this.transport = transport;
         const started = await transport.start();
+        this.boundBridgePort = started.port;
         this.wsUrl = started.wsUrl;
         // The business WS URL only exists after the listener binds, so report the
         // endpoint now: the platform plane needs it to register a fixed-owner host
@@ -583,6 +619,7 @@ export class Bridge {
         this.maintenanceTimer = setInterval(() => {
             this.sessions?.maintainInternalWatches();
             this.attachments?.maintain();
+            this.devPreview?.maintain();
         }, 30_000);
         this.maintenanceTimer.unref?.();
         this.startOwnerWithRetry();
@@ -945,10 +982,12 @@ export class Bridge {
                     return makeResOk(id, await this.requireSessions().fork({ sessionId: requireString(args, "sessionId"), ...(atSeq === undefined ? {} : { atSeq }), ...(allowMigration === undefined ? {} : { allowMigration }) }));
                 }
                 case "session/archive": {
-                    this.pluginInteractions.revokeSession(requireString(args, "sessionId"));
+                    const archiveSessionId = requireString(args, "sessionId");
+                    this.pluginInteractions.revokeSession(archiveSessionId);
+                    this.devPreview?.revokeSession(archiveSessionId);
                     const stopActivity = optionalBoolean(args, "stopActivity");
                     return makeResOk(id, await this.withListInvalidation(this.requireWorkspaces().archiveSession({
-                        sessionId: requireString(args, "sessionId"),
+                        sessionId: archiveSessionId,
                         ...(stopActivity === undefined ? {} : { stopActivity }),
                     }, organization)));
                 }
@@ -1149,6 +1188,8 @@ export class Bridge {
                         filePreviews: () => this.requireFilePreviews(),
                         deviceTools: () => this.requireDeviceTools(),
                         pending: () => this.requirePending(),
+                        devPreview: () => this.devPreview,
+                        setResponseFence: (reqFrame, fence) => this.responseFences.set(reqFrame, fence),
                     }, connection, frame);
                     if (extensionResponse !== undefined)
                         return extensionResponse;
@@ -1325,6 +1366,7 @@ export class Bridge {
     retireSessionRecipient(accountId, sessionId) {
         this.attachments?.retireSession(accountId, sessionId);
         this.notifications?.retireRecipientSession(accountId, sessionId);
+        this.devPreview?.revokeSession(sessionId, accountId);
         this.push?.recheck(sessionId);
         for (const connection of this.transport?.readyConnections() ?? []) {
             if (connection.platformPrincipal?.accountId !== accountId)
@@ -1610,6 +1652,8 @@ export class Bridge {
                 continue;
             if ((cap === CAP_WORKSPACE_GIT_DIFF || cap === CAP_WORKSPACE_TREE) && !this.workspaceReview)
                 continue;
+            if (cap === CAP_DEV_PREVIEW && this.devPreview?.available !== true)
+                continue;
             if (cap === CAP_ATTACHMENT && this.attachments?.available !== true)
                 continue;
             if (cap === CAP_FILE && this.files?.available !== true)
@@ -1683,6 +1727,7 @@ export class Bridge {
         this.filePreviews?.releaseConnection(connection.id);
         this.sessionAttachments.releaseConnection(connection.id);
         this.deviceTools?.clearConnection(connection.id);
+        this.devPreview?.revokeConnection(connection.id);
         this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
     }
     initializePluginInteractions() {
@@ -1948,6 +1993,7 @@ export class Bridge {
             }
         }
         this.filePreviews?.dispose();
+        this.devPreview?.dispose();
         this.sessionAttachments.dispose();
         this.notifications?.dispose();
         this.pendingFreshness?.disconnect();

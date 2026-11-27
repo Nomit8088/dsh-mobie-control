@@ -15,6 +15,7 @@ export * from "./notifications.ts";
 export * from "./session-attachment.ts";
 export * from "./turn-diff.ts";
 export * from "./workspace-review.ts";
+export * from "./dev-preview.ts";
 export * from "./tailnet.ts";
 export * from "./schedules.ts";
 export * from "./plugin-interactions.ts";

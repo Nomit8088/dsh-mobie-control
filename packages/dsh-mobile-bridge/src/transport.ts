@@ -4,7 +4,9 @@
  * outbound backpressure (docs/shared/platform.md & protocol.md).
  */
 import { createServer, type Server } from "node:https";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 import { createRequire } from "node:module";
 import type { WebSocket, WebSocketServer } from "ws";
 
@@ -87,6 +89,10 @@ export interface TransportDeps {
   platformUnavailableReason?: () => string;
   /** Optional best-effort recovery trigger on rejected `/mobile/v3` upgrade. */
   onPlatformUnavailableUpgrade?: () => void;
+  /** Optional authenticated dev-preview HTTP reverse-proxy handler under `/mobile/v3/dev-preview/*`. */
+  devPreviewHttp?: (request: IncomingMessage, response: ServerResponse) => boolean;
+  /** Optional authenticated dev-preview WebSocket upgrade handler under `/mobile/v3/dev-preview/*`. */
+  devPreviewUpgrade?: (request: IncomingMessage, socket: Duplex, head: Buffer) => boolean;
 }
 
 /** Result of deciding how to route an inbound WebSocket upgrade path. */
@@ -598,12 +604,14 @@ export class MobileTransport {
   async start(): Promise<{ wsUrl: string; httpUrl: string; listenAddress: string; port: number }> {
     if (!isTailnetHost(this.deps.bindHost)) throw new Error("bridge listener requires a Tailscale IP address");
     const { certPem, keyPem } = this.deps.tls;
-    const httpsServer = createServer({ cert: certPem, key: keyPem }, (_request, response) => {
+    const httpsServer = createServer({ cert: certPem, key: keyPem }, (request, response) => {
+      if (this.deps.devPreviewHttp?.(request, response) === true) return;
       response.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       response.end(JSON.stringify({ error: new BridgeError("protocol/not-found", "not found").toWire() }));
     });
     const wss = new RealWebSocketServer({ noServer: true });
     httpsServer.on("upgrade", (request, socket, head) => {
+      if (this.deps.devPreviewUpgrade?.(request, socket, head) === true) return;
       const rawTarget = request.url ?? "/";
       const upgrade = decideTransportUpgrade(
         rawTarget,

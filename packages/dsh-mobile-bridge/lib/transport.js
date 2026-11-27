@@ -474,12 +474,16 @@ export class MobileTransport {
         if (!isTailnetHost(this.deps.bindHost))
             throw new Error("bridge listener requires a Tailscale IP address");
         const { certPem, keyPem } = this.deps.tls;
-        const httpsServer = createServer({ cert: certPem, key: keyPem }, (_request, response) => {
+        const httpsServer = createServer({ cert: certPem, key: keyPem }, (request, response) => {
+            if (this.deps.devPreviewHttp?.(request, response) === true)
+                return;
             response.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
             response.end(JSON.stringify({ error: new BridgeError("protocol/not-found", "not found").toWire() }));
         });
         const wss = new RealWebSocketServer({ noServer: true });
         httpsServer.on("upgrade", (request, socket, head) => {
+            if (this.deps.devPreviewUpgrade?.(request, socket, head) === true)
+                return;
             const rawTarget = request.url ?? "/";
             const upgrade = decideTransportUpgrade(rawTarget, this.deps.platformRequired === true, this.deps.isPlatformAvailable ? this.deps.isPlatformAvailable() : this.deps.platformTransport !== undefined);
             if (upgrade.action === "reject") {

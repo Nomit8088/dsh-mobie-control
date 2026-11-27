@@ -59,6 +59,7 @@ import { createPlatformNotificationRuntime } from "./native/platform-notificatio
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
+import { stopAllNativeDevPreviews } from "./dev-preview/native.ts";
 import { PlatformOfflineOutbox } from "./store/platform-outbox.ts";
 import { allowsCachedHost, computerPresence, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
@@ -232,6 +233,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         onHostAccessChecked: result => computers.noteHostAccess(result),
         createDownloadSink: createTempDownloadSink,
         deleteDownloadFile: deleteTempFile,
+        stopDevPreviews: () => { void stopAllNativeDevPreviews(); },
       });
       const business = platformBusiness;
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {

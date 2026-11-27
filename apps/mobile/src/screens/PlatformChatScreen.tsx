@@ -1,11 +1,11 @@
-import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import { evaluateComposerTextChange } from "../attachments/long-text.ts";
-import { createTextAttachment, pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
+import { createScreenshotAttachment, createTextAttachment, pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
 import { buildSendContent, hasSendableContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
 import { ChatRowsCache, createChatReducer, findCompactionCommand, queueStripSummary } from "../chat/index.ts";
 import { renderConversationMarkdown } from "../chat/conversation-export.ts";
@@ -41,6 +41,10 @@ import { TurnDiffModal } from "../ui/codex/TurnDiffModal.tsx";
 import { TurnDiffPanel } from "../ui/codex/TurnDiffPanel.tsx";
 import { OfflineOutboxBar } from "../ui/codex/OfflineOutboxBar.tsx";
 import { WorkspaceTreeSheet } from "../ui/codex/WorkspaceTreeSheet.tsx";
+import { DevPreviewModal, type ActiveDevPreviewSession } from "../ui/codex/DevPreviewModal.tsx";
+import { DevPreviewSheet } from "../ui/codex/DevPreviewSheet.tsx";
+import { startNativeDevPreview, stopNativeDevPreview, type NativeDevPreviewScreenshotResult } from "../dev-preview/native.ts";
+import { buildScreenshotDraftPrompt } from "../dev-preview/policy.ts";
 import type { OfflineOutboxItem } from "../store/platform-outbox.ts";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
@@ -187,6 +191,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const workspaceFileAbort = useRef<AbortController | null>(null);
   const [outboxSendingId, setOutboxSendingId] = useState<string | null>(null);
   const [outboxUnknownIds, setOutboxUnknownIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [devPreviewSession, setDevPreviewSession] = useState<ActiveDevPreviewSession | null>(null);
+  const devPreviewRef = useRef<ActiveDevPreviewSession | null>(null);
+  devPreviewRef.current = devPreviewSession;
 
   useEffect(() => () => pluginClipboard?.retire(), [pluginClipboard]);
 
@@ -348,6 +355,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const canListSkills = state.caps.includes("skill/list");
   const canReadWorkspaceGitDiff = state.caps.includes(CAP_WORKSPACE_GIT_DIFF);
   const canReadWorkspaceTree = state.caps.includes(CAP_WORKSPACE_TREE);
+  const canDevPreview = state.mode === "exclusive" && state.caps.includes(CAP_DEV_PREVIEW);
   const outboxItems = useMemo(
     () => (platformOutbox && owner ? platformOutbox.getItems(owner, sessionId) : []),
     [outboxSnap.revision, owner, platformOutbox, sessionId],
@@ -485,11 +493,24 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     setWorkspaceFilePreview(null);
     setOutboxSendingId(null);
     setOutboxUnknownIds(new Set());
+    if (devPreviewRef.current) {
+      const prev = devPreviewRef.current;
+      devPreviewRef.current = null;
+      void stopNativeDevPreview(prev.localSessionId);
+      void business.closeDevPreview(prev.previewId).catch(() => undefined);
+    }
+    setDevPreviewSession(null);
     return () => {
       imagePreviewAbort.current?.abort();
       imagePreviewAbort.current = null;
       workspaceFileAbort.current?.abort();
       workspaceFileAbort.current = null;
+      if (devPreviewRef.current) {
+        const prev = devPreviewRef.current;
+        devPreviewRef.current = null;
+        void stopNativeDevPreview(prev.localSessionId);
+        void business.closeDevPreview(prev.previewId).catch(() => undefined);
+      }
     };
   }, [business, owner, sessionId]);
   useEffect(() => { reloadModel(); }, [business, owner, sessionId, canReadModel]);
@@ -1104,6 +1125,92 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   });
   const selectFile = (seq: number, index: number) => openFile({ seq, index, mode: "preview", fromList: false });
 
+  const openDevPreviewPort = (port: number, path: string) => run(async () => {
+    const endpoint = business.getDevPreviewEndpoint();
+    if (!endpoint) return "当前连接未开放本地网页预览";
+    const opened = await business.openDevPreview(sessionId, port, path);
+    if (!current()) {
+      void business.closeDevPreview(opened.previewId).catch(() => undefined);
+      return;
+    }
+    let local: Awaited<ReturnType<typeof startNativeDevPreview>>;
+    try {
+      local = await startNativeDevPreview({
+        targetOrigin: endpoint.httpsOrigin,
+        expectedSpkiB64: endpoint.expectedSpkiB64,
+        previewId: opened.previewId,
+        previewToken: opened.token,
+        initialPath: opened.initialPath,
+      });
+    } catch (error) {
+      void business.closeDevPreview(opened.previewId).catch(() => undefined);
+      throw error;
+    }
+    if (!current()) {
+      void stopNativeDevPreview(local.localSessionId);
+      void business.closeDevPreview(opened.previewId).catch(() => undefined);
+      return;
+    }
+    if (devPreviewRef.current) {
+      void stopNativeDevPreview(devPreviewRef.current.localSessionId);
+      void business.closeDevPreview(devPreviewRef.current.previewId).catch(() => undefined);
+    }
+    closeSheet();
+    setDevPreviewSession({
+      previewId: opened.previewId,
+      port: opened.port,
+      initialPath: opened.initialPath,
+      renewAfterMs: opened.renewAfterMs,
+      localSessionId: local.localSessionId,
+      localOrigin: local.localOrigin,
+      bootstrapUrl: local.bootstrapUrl,
+    });
+  }, "无法打开宿主机本地网页预览");
+
+  const attachPreviewScreenshot = async (
+    captured: NativeDevPreviewScreenshotResult,
+    context: { port: number; path: string },
+  ) => {
+    if (!current() || !allowAttachments || !canWrite || !draftReady) {
+      showToast("当前会话无法添加图片附件", "warn");
+      return;
+    }
+    const limits = DEFAULT_ATTACHMENT_LIMITS;
+    const remaining = limits.maxCount - latestDraft.current.attachments.length;
+    if (remaining <= 0) {
+      showToast(`每条消息最多可添加 ${limits.maxCount} 个附件`, "warn");
+      return;
+    }
+    const created = await createScreenshotAttachment(
+      {
+        uri: captured.uri,
+        width: captured.width,
+        height: captured.height,
+        name: `preview-${context.port}-${Date.now()}.jpg`,
+      },
+      { limits, maxCount: remaining },
+    );
+    if (!current()) return;
+    const draftImage = created.attachments[0];
+    if (!draftImage) {
+      showToast(created.error ?? "未能处理预览截图", "error");
+      return;
+    }
+    const baseDraft = latestDraft.current;
+    const promptUpdate = buildScreenshotDraftPrompt(baseDraft.text, context, DRAFT_LIMIT);
+    changeDraft({
+      ...baseDraft,
+      text: promptUpdate.text,
+      attachments: [...baseDraft.attachments, draftImage],
+    });
+    const uploaded = await uploadDraft(draftImage);
+    if (!current()) return;
+    showToast(
+      uploaded ? "已附带预览截图，补充修改说明后可发送" : "截图已加入草稿，但上传失败，可重试",
+      uploaded ? "success" : "warn",
+    );
+  };
+
   const openWorkspaceGitDiff = () => run(async () => {
     const controller = new AbortController();
     const summary = await business.readWorkspaceGitDiffSummary(sessionId, controller.signal);
@@ -1320,8 +1427,16 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || planInDetails || queueInDetails || activitiesInDetails) && (
+        {(state.caps.includes("file") || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || planInDetails || queueInDetails || activitiesInDetails) && (
           <Card style={cardGroup}>
+            {canDevPreview && (
+              <SheetRow
+                title="本地网页预览"
+                note="经 Tailnet 预览宿主机开发服务并截屏回传"
+                onPress={() => pushSheet("dev-preview")}
+                trailing={<ChevronRightIcon color={colors.textSecondary} />}
+              />
+            )}
             {canReadWorkspaceGitDiff && (
               <SheetRow
                 title="工作区变更（Git Diff）"
@@ -1554,6 +1669,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         />
       ) : (
         <Text style={muted}>此电脑未提供工作区文件只读浏览</Text>
+      );
+      break;
+    case "dev-preview":
+      sheetBody = canDevPreview ? (
+        <DevPreviewSheet
+          business={business}
+          sessionId={sessionId}
+          busy={busy}
+          onOpenPreview={openDevPreviewPort}
+        />
+      ) : (
+        <Text style={muted}>此电脑未开放宿主机本地网页预览</Text>
       );
       break;
     case "attachments":
@@ -2031,6 +2158,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
                 })
             : undefined
         }
+      />
+    )}
+    {devPreviewSession !== null && (
+      <DevPreviewModal
+        session={devPreviewSession}
+        business={business}
+        canAttachScreenshot={allowAttachments && canWrite && draftReady}
+        onClose={() => setDevPreviewSession(null)}
+        onScreenshotCaptured={attachPreviewScreenshot}
       />
     )}
     <ToastHost bottomOffset={insets.bottom + 116} />

@@ -184,6 +184,7 @@ export interface PlatformBusinessOptions {
   onHostAccessChecked?: (result: ComputerAccessCheck) => void;
   createDownloadSink?: (rawName: string) => DownloadTempSink;
   deleteDownloadFile?: (uri: string | undefined) => void;
+  stopDevPreviews?: () => void;
 }
 
 export interface ActiveSessionState {

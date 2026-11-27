@@ -20,6 +20,7 @@ type ConnectionFailure = { readonly ok: false };
 export interface OpenedPlatformConnection {
   readonly ok: true;
   readonly accepted: { readonly context: AccountContextV2; readonly lease: BusinessLease; readonly socket: PinnedSocket };
+  readonly endpoint?: { readonly httpsOrigin: string; readonly expectedSpkiB64: string };
   readonly expiresAt: number;
   readonly authorized: () => boolean;
 }
@@ -30,6 +31,7 @@ export interface PlatformConnection {
   readonly context: AccountContextV2;
   readonly lease: BusinessLease;
   readonly rpc: PlatformBusinessRpc;
+  readonly endpoint?: { readonly httpsOrigin: string; readonly expectedSpkiB64: string };
   readonly isCurrent: () => boolean;
 }
 
@@ -174,7 +176,15 @@ export class PlatformConnections<F extends ConnectionFailure> {
         if (entry.connection && authorized()) options.onFrame?.(entry.connection, frame);
         for (const holder of [...entry.holders]) if (authorized() && entry.holders.has(holder)) holder.onFrame?.(frame);
       }, () => this.close(key, entry), (outcome, durationMs) => options.onForegroundProbe?.(subject, outcome, durationMs));
-      entry.connection = { subject, identity, context, lease, rpc, isCurrent: authorized };
+      entry.connection = {
+        subject,
+        identity,
+        context,
+        lease,
+        rpc,
+        ...(opened.endpoint ? { endpoint: opened.endpoint } : {}),
+        isCurrent: authorized,
+      };
       this.updateHeartbeat(entry);
       entry.timer = setTimeout(() => this.close(key, entry), Math.max(0, opened.expiresAt - options.now()));
       return { ok: true, connection: entry.connection };

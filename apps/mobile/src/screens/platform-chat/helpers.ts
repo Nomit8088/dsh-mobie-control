@@ -32,6 +32,11 @@ export function failureLabel(error: unknown, fallback: string): string {
     case "agent-preset/not-found": return "所选 Agent 预设已不可用，请刷新后重试";
     case "attachment/not-found":
     case "attachment/expired": return "附件已过期或不可用，请移除并重新添加";
+    case "dev-preview/unavailable": return "此电脑未开放本地网页预览";
+    case "dev-preview/port-forbidden": return "该端口不在允许预览的开发服务范围内";
+    case "dev-preview/port-unreachable": return "宿主机该端口未检测到运行中的本地服务";
+    case "dev-preview/session-not-found": return "预览会话已过期或关闭，请重新打开";
+    case "dev-preview/limit-reached": return "活跃预览会话已达上限，请关闭后重试";
     case "operation/unknown":
     case "transport/request-timeout": return "未能确认操作结果。请先刷新并核对，避免重复提交";
     default: return fallback;

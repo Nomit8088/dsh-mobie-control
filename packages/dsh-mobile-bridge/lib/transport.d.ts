@@ -1,3 +1,5 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
 import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type DeviceToolResultFrame, type DeviceControlEventFrame, type OutboundFrame, type ReqFrame, type ResFrame, type Ed25519Identity, type AccountContextV2, type Principal } from "@dsh-mobile/protocol";
 import type { BridgeStore } from "./store.ts";
@@ -40,6 +42,10 @@ export interface TransportDeps {
     platformUnavailableReason?: () => string;
     /** Optional best-effort recovery trigger on rejected `/mobile/v3` upgrade. */
     onPlatformUnavailableUpgrade?: () => void;
+    /** Optional authenticated dev-preview HTTP reverse-proxy handler under `/mobile/v3/dev-preview/*`. */
+    devPreviewHttp?: (request: IncomingMessage, response: ServerResponse) => boolean;
+    /** Optional authenticated dev-preview WebSocket upgrade handler under `/mobile/v3/dev-preview/*`. */
+    devPreviewUpgrade?: (request: IncomingMessage, socket: Duplex, head: Buffer) => boolean;
 }
 /** Result of deciding how to route an inbound WebSocket upgrade path. */
 export type TransportUpgrade = {

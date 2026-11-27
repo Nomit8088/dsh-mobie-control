@@ -28,6 +28,7 @@ type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/sea
   | "control/catalog" | "session/settings/get" | "session/references/list"
   | "session/turn-diff/summary" | "session/turn-diff/patch"
   | "workspace/git-diff/summary" | "workspace/git-diff/patch" | "workspace/tree" | "workspace/file/read"
+  | "dev-preview/ports" | "dev-preview/open" | "dev-preview/renew" | "dev-preview/close"
   | "schedule/catalog" | "schedule/get" | "schedule/history" | "plugin/interactions/list"
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
   | "file/resource/stat" | "file/resource/read" | "file/resource/abort"

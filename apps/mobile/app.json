@@ -70,7 +70,8 @@
       ],
       "./plugins/withSplashAppearance.js",
       "./plugins/withSpeechPermission.js",
-      "./plugins/withTailnet.js"
+      "./plugins/withTailnet.js",
+      "./plugins/withLoopbackCleartext.js"
     ],
     "web": {
       "favicon": "./assets/favicon.png"

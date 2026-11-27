@@ -99,6 +99,9 @@ pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet-tls.ps1
 
 这些命令分别构建原生库、验证 JVM 网络状态逻辑及实际 OkHttp HTTPS/WSS 的 pin 和取消行为。真实平台发 key、撤销、Wi-Fi/蜂窝切换、锁屏、进程恢复及目标设备上的其他 VPN 组合需要单独验收。[现状表](../shared/feature-matrix.md)
 
+- [交付物](../../apps/mobile/src/ui/codex/DeliverablePreview.tsx)与离线查看器：见下文。
+- 宿主机开发服务预览（`dev-preview/v1`）：仅在独占模式且 Bridge 声明能力时于会话详情开放「本地网页预览」（[DevPreviewSheet](../../apps/mobile/src/ui/codex/DevPreviewSheet.tsx) / [DevPreviewModal](../../apps/mobile/src/ui/codex/DevPreviewModal.tsx)）。因 Android `WebView` 不走内嵌 Tailnet SOCKS5 且不认自签名 SPKI，原生 [DevPreviewLocalProxy.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DevPreviewLocalProxy.kt) 为每次预览绑定一次性 `127.0.0.1:<ephemeralPort>` 本地转发桥（经单次 Bootstrap Nonce 换 `HttpOnly` Cookie，并复用 `PinnedClientCache` + `TailnetSocketFactory` 加密转发 HTTP 与 HMR WebSocket）；[withLoopbackCleartext.js](../../apps/mobile/plugins/withLoopbackCleartext.js) 仅对 `127.0.0.1` 放行回环明文以兼容 Release APK；一键「截屏发给 Agent」通过 [DevPreviewScreenshot.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DevPreviewScreenshot.kt)（API 26+ 优先 `PixelCopy`，回退 `WebView.draw`）写入 `Paths.cache` 并复用 `createScreenshotAttachment` 归一化加入当前草稿附件区，由用户补充说明后手动发送。
+
 ## 交付物与离线查看器
 
 当前托管面板以会话声明坐标读取可用交付物，按版本校验读取窗口。Markdown、HTML、代码、普通文本、图片和表格读取原文件后交给离线查看器；PDF 直接渲染，Word/PPT 仍走可选 `file/preview`。HTML 和 Markdown 的关联资源只在协商到 `file/resource` 后分片读取，失败或缺少该能力时正文仍可显示。视频、压缩包和其余二进制文件不进入查看器。完整下载暂存内存，经用户选择 Android 目录后写出副本。数据随会话或连接切换和撤销清理，已写出的副本由用户选择的目录管理。

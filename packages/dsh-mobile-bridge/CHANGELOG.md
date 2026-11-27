@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 新增可选宿主机本地开发服务预览能力 `dev-preview/v1`（`dev-preview/ports`、`dev-preview/open`、`dev-preview/renew`、`dev-preview/close`），仅限独占模式连接公布：在现有 Tailnet SPKI-pinned HTTPS/WSS 端点下通过 `/mobile/v3/dev-preview/<previewId>/*` 与 `X-Cetus-Preview-Token` 常量时间鉴权受控代理宿主机 loopback（`127.0.0.1`/`::1`）HTTP 与 WebSocket HMR 流量；实施不可绕过的硬端口禁止列表（`< 1024`、Bridge TLS/admin、DSH `webServer`、Gateway 及数据库/基础设施端口）、显式允许端口范围、请求/响应体积与并发/超时预算、跨端口/外域重定向拦截，以及连接代次复核与断连/撤销即时销毁。[开发预览协议](../../docs/shared/protocol.md#520-宿主机本地开发服务预览可选-dev-previewv1)
 - 新增可选工作区只读审查能力 `workspace/git-diff`（`workspace/git-diff/summary`、`workspace/git-diff/patch`）与 `workspace/tree`（`workspace/tree`、`workspace/file/read`），仅限独占模式连接公布（不加入共享模式白名单）：通过无 shell 拼接的 `execFile("git", [...])` 读取工作区累计已暂存/未暂存/未跟踪差异，并支持按目录分页惰性列举工作区文件树与受限文本读取；严格限定在会话 `cwd` 内，经逐段 `lstat`、`realpath` containment 与 `O_NOFOLLOW`/`fstat` 防符号链接逃逸，过滤 `.git` 并显式拒绝二进制与超限（256 KiB）文件。[工作区审查协议](../../docs/shared/protocol.md#519-工作区累计-git-diff-与只读文件树)
 - 推送上报器 `BridgePushReporter` 与 `PlatformPlane` 升级支持 `X-Platform-Push-Version: 2` 多 provider 发现（无 FCM 时可直接使用 Gateway Webhook 通道），同步核验账号级候选的策略、会话 ACL 与手机在线状态（`accountAuthorizations`），并在待处理关闭或权限变更时触发复查与撤销。
 - 移除已废弃的 `mobile/v2` 独立认证、本机配对/管理网页及证书签发逻辑（`auth.ts`、`account-authority.ts`、`admin-html.ts`、`admin-shared.ts`、`web-pages.ts`）；Tailnet WebSocket 仅接受 `/mobile/v3`，loopback 管理服务保留带 `admin.token` 鉴权的 JSON 诊断接口（`/admin/health`、`/admin/info`、`/admin/debug`）与旧 `bridge-state.json` 读取兼容性；业务服务端部分定时器增加 `.unref()` 避免测试/退出阻塞。
